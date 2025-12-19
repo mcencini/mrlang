@@ -1,27 +1,57 @@
 #pragma once
+#include <vector>
+#include <complex>
 
-#include <iostream>
+extern "C" {
+#include "linops/someops.h" // linop_fft_generic_create
+#include "linops/linop.h"   // linop_free, linop_forward_unchecked, linop_adjoint_unchecked
+}
 
-#include "tensor.h"
+#include "mrlang/tensor.h"  // TensorView
 
 namespace mrlang {
 
-// Base linear operator
-class LinOp {
+class FFTLinOp {
+    struct linop_s* linop_;
+    std::vector<long> shape_;
+
 public:
-    virtual ~LinOp() = default;
-    virtual TensorView forward(const TensorView& x) = 0;
-    virtual TensorView adjoint(const TensorView& x) = 0;
+    // Constructor exposes all BART linop_fft_generic_create args
+    FFTLinOp(const std::vector<long>& shape,
+             unsigned long flags = 0,
+             unsigned long center_flags = 0,
+             unsigned long unitary_flags = 0,
+             unsigned long pre_flag = 0,
+             const std::complex<float>* pre_diag = nullptr,
+             unsigned long post_flag = 0,
+             const std::complex<float>* post_diag = nullptr);
+
+    ~FFTLinOp();
+
+    TensorView forward(const TensorView& x);
+    TensorView adjoint(const TensorView& x);
 };
 
-// Example derived operator wrapping BART FFT
-class FFTLinOp : public LinOp {
-public:
-    FFTLinOp() = default;
 
-    TensorView forward(const TensorView& x) override;
-    TensorView adjoint(const TensorView& x) override;
+class iFFTLinOp {
+    struct linop_s* linop_;
+    std::vector<long> shape_;
+
+public:
+    // Constructor exposes all BART linop_ifft_generic_create args
+    iFFTLinOp(const std::vector<long>& shape,
+              unsigned long flags = 0,
+              unsigned long center_flags = 0,
+              unsigned long unitary_flags = 0,
+              unsigned long pre_flag = 0,
+              const std::complex<float>* pre_diag = nullptr,
+              unsigned long post_flag = 0,
+              const std::complex<float>* post_diag = nullptr);
+
+    ~iFFTLinOp();
+
+    TensorView forward(const TensorView& x);
+    TensorView adjoint(const TensorView& x);
 };
 
-// Additional operators (CoilCombine, etc.) can be added here in the same header
 } // namespace mrlang

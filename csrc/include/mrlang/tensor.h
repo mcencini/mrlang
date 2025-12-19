@@ -1,23 +1,79 @@
 #pragma once
-#include <cstdint>
+
 #include <vector>
+#include <complex>
+
+extern "C" {
+#include "num/multind.h"   // md_alloc, md_free
+}
 
 namespace mrlang {
 
-enum class Device { CPU, GPU };
+enum class Backend {
+    CPU,
+    GPU
+};
 
-struct TensorView {
-    void* data = nullptr;
-    int ndim = 0;
-    std::vector<int64_t> shape;
-    std::vector<int64_t> stride;
-    int dtype = 0; // 0=float32, 1=complex64
-    Device device = Device::CPU;
+class TensorView {
+    struct mdarray* data;   // underlying BART array
+    std::vector<long> shape_;
 
-    TensorView() = default;
-    TensorView(void* data_, int ndim_, const std::vector<int64_t>& shape_,
-               const std::vector<int64_t>& stride_, int dtype_, Device device_)
-        : data(data_), ndim(ndim_), shape(shape_), stride(stride_), dtype(dtype_), device(device_) {}
+public:
+    TensorView() : data(nullptr) {}
+
+    // Create new tensor with given shape and backend
+    TensorView(const std::vector<long>& shape, Backend backend)
+        : shape_(shape)
+    {
+        int N = static_cast<int>(shape.size());
+        std::vector<long> dims(shape.begin(), shape.end());
+
+        if (backend == Backend::CPU) {
+            data = md_alloc(N, dims.data(), CFL_SIZE);
+        } else {
+            data = md_alloc_gpu(N, dims.data(), CFL_SIZE);
+        }
+    }
+
+    // Wrap existing pointer
+    TensorView(void* ptr, const std::vector<long>& shape, Backend backend)
+        : shape_(shape)
+    {
+        data = new mdarray;
+        data->data = ptr;
+        data->N = static_cast<int>(shape.size());
+        data->dims = new long[shape.size()];
+        for (size_t i = 0; i < shape.size(); i++)
+            data->dims[i] = shape[i];
+        data->size = CFL_SIZE; // element size
+        data->flags = (backend == Backend::GPU) ? MD_CUDA : 0;
+    }
+
+    ~TensorView() {
+        if (!data) return;
+
+        if (data->flags & MD_CUDA)
+            md_free_gpu(data);
+        else
+            md_free(data);
+
+        delete[] data->dims;
+        delete data;
+    }
+
+    size_t ndim() const { return data->N; }
+
+    std::vector<long> shape() const {
+        return std::vector<long>(data->dims, data->dims + data->N);
+    }
+
+    std::complex<float>* ptr() const {
+        return reinterpret_cast<std::complex<float>*>(data->data);
+    }
+
+    Backend backend() const {
+        return (data->flags & MD_CUDA) ? Backend::GPU : Backend::CPU;
+    }
 };
 
 } // namespace mrlang

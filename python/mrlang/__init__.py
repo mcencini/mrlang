@@ -2,4 +2,4 @@
 
 from .linop import FFT
 
-__all__ = ["FFT"]
+__all__ = ['FFT']
