@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
-project(_mrlang LANGUAGES CXX)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,8 +17,9 @@ include_directories(
 
 # Add module
 pybind11_add_module(_mrlang
-    python/bindings.cpp
     core/linop.cpp
+    core/tensor.cpp
+    python/bindings.cpp
     python/numpy.cpp   # include numpy helpers for template instantiation
 )
 

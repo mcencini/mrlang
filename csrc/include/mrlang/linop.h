@@ -1,19 +1,26 @@
 #pragma once
-#include <vector>
-#include <complex>
 
-extern "C" {
-#include "linops/someops.h" // linop_fft_generic_create
-#include "linops/linop.h"   // linop_free, linop_forward_unchecked, linop_adjoint_unchecked
-}
+#include <vector>
+
+
 
 #include "mrlang/tensor.h"  // TensorView
 
 namespace mrlang {
 
-class FFTLinOp {
+// Abstract base class for linear operators
+class LinOp {
+public:
+    virtual ~LinOp() = default;
+    virtual TensorView forward(const TensorView& x) = 0;
+    virtual TensorView adjoint(const TensorView& x) = 0;
+};
+
+// FFT linear operator
+class FFTLinOp : public LinOp {
     struct linop_s* linop_;
     std::vector<long> shape_;
+
 
 public:
     // Constructor exposes all BART linop_fft_generic_create args
@@ -28,12 +35,12 @@ public:
 
     ~FFTLinOp();
 
-    TensorView forward(const TensorView& x);
-    TensorView adjoint(const TensorView& x);
+    TensorView forward(const TensorView& x) override;
+    TensorView adjoint(const TensorView& x) override;
 };
 
-
-class iFFTLinOp {
+// Inverse FFT linear operator
+class iFFTLinOp : public LinOp {
     struct linop_s* linop_;
     std::vector<long> shape_;
 
@@ -50,8 +57,8 @@ public:
 
     ~iFFTLinOp();
 
-    TensorView forward(const TensorView& x);
-    TensorView adjoint(const TensorView& x);
+    TensorView forward(const TensorView& x) override;
+    TensorView adjoint(const TensorView& x) override;
 };
 
 } // namespace mrlang
