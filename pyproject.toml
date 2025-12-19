@@ -1,0 +1,130 @@
+[build-system]
+build-backend = "scikit_build_core.build"
+requires = [
+    "scikit-build-core>=0.9",
+    "setuptools", 
+    "setuptools_scm[toml]",
+    "pybind11", 
+    "cmake>=3.15", 
+    "wheel",
+]
+
+[project]
+name = "mrlang"
+version = "0.0.1"
+description = "A Domain Specific Language for MR reconstruction embedded in Python."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+  { name="Matteo Cencini", email="matteo.cencini@gmail.com" }
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+dev = [
+    "ruff",
+    "black",
+    "isort",
+    "codespell",
+    "pytest", 
+    "pytest-black", 
+    "pytest-cov", 
+    "pytest-sugar", 
+    "pytest-xdist",
+]
+
+[project.urls]
+"Homepage" = "https://github.com/mcencini/mrlang"
+"Bug Reports" = "https://github.com/mcencini/mrlang/issues"
+"Source" = "https://github.com/mcencini/mrlang"
+
+[tool.scikit-build]
+wheel.expand-macos-universal-tags = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.pytest.ini_options]
+minversion = "6.0"
+pythonpath  = ["tests"]
+testpaths=["tests"]
+addopts = [
+    "--import-mode=importlib",
+    "--cov=mrlang",
+    "--cov-report=term-missing",
+    "--cov-report=xml",
+]
+
+# Formatting and linting using ruff.
+[tool.ruff]
+src = ["src", "tests"]
+line-length = 120
+extend-exclude = [ 
+    "example_*.py" , 
+    "*_version.py", 
+    "test_*.py", 
+    "tests", 
+    "python/pulserver/_server",
+    "python/pulserver/pulseq/_spsp",
+]
+
+[tool.ruff.lint]
+select = [
+  "A",   # flake8-builtins
+  "ARG", # flake8-unused-arguments
+  "B",   # flake8-bugbear
+  "C4",  # flake8-comprehensions
+  "COM", # flake8-commas
+  "F", # Pyflakes
+  "I", # isort
+  "NPY", # NumPy-specific rules
+  "RUF", # Ruff-specific rules
+  "S",   # flake8-bandit
+  "SIM", # flake8-simplify
+  "PIE", # flake8-pie
+  "PTH", # flake8-use-pathlib
+  "Q",   # flake8-quotes
+  "W",   # pycodestyle warnings
+  "YTT", # flake8-2020
+]
+
+ignore = [
+  "B028",   #  explicit "stacklevel" arg in warnings
+  "COM812", #  missing-trailing-comma (conflict with formatter)
+  "PTH123", #  use of Path.open
+  "S101",   #  use of assert
+  "S307",   #  use of possibly insecure eval function
+  "S311",   #  standard pseudo-random generators
+  "S324",   #  insecure hash function
+  "SIM108", #  if-else-block-instead-of-if-exp
+  "SIM115", #  use of context manager
+]
+
+[tool.isort]
+profile="black"
+force-single-line = false
+split-on-trailing-comma = false
+
+[tool.ruff.lint.flake8-quotes]
+docstring-quotes = "double"
+inline-quotes = "single"
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.format]
+quote-style = "single"
+skip-magic-trailing-comma = false
+
+[tool.codespell]
+skip = '.git*'
+check-hidden = true
+ignore-words-list = 'te,fo,nd,maked,datas,iten,itel,tread'
