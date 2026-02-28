@@ -9,3 +9,4 @@ build/
 .pytest_cache/
 .coverage
 coverage.xml
+_codeql_detected_source_root
