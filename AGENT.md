@@ -157,6 +157,52 @@ This gives us:
 - Batched operations (leading batch dimensions)
 - Autograd integration (register custom autograd functions for each operator)
 
+### 3.4 High-Performance Execution Model
+
+MRLang is **not** a simple collection of tools with Python and MATLAB wrappers.
+Like the [indigo](https://mbdriscoll.github.io/indigo/) language, Python and
+MATLAB are **embeddings** — the scripting layer assembles a computation graph
+of mrlang operators, and execution stays entirely in C++ with no per-operation
+roundtrips through the scripting language.
+
+**Key principle**: When a user composes mrlang operators and runs a solver, the
+entire pipeline (operator application, solver iterations, proximal steps) must
+execute in C++ on C++ tensors, as if it were a pure C++ application call. There
+should be **no multiple C++/Python (or C++/MATLAB) barriers** inside the hot
+loop. The Python/MATLAB layer is only responsible for:
+
+1. Constructing the operator graph (creating `LinOp`, `ProxOp`, `Solver` objects)
+2. Launching the computation (calling `.run()`)
+3. Receiving the result
+
+```
+Python / MATLAB               C++ core
+─────────────────              ──────────────────────────────
+E = NUFFT(...)            →    create C++ NufftOp
+reg = L1Wavelet(...)      →    create C++ L1WaveletProx
+sol = FISTA(E, reg, 100)  →    create C++ FistaSolver
+x = sol.run(kspace)       →    ENTIRE solver loop runs in C++
+                               (all 100 iterations, all operator
+                                calls, all prox steps — no return
+                                to Python/MATLAB until done)
+return x to Python/MATLAB ←   result tensor
+```
+
+**Graceful degradation**: If the user inserts a Python or MATLAB function
+in the middle of a pipeline (e.g., a custom denoiser written in pure MATLAB
+inside an mrlang solver loop), then mrlang falls back to acting as a binding —
+each iteration crosses the C++/scripting boundary. This is unavoidable but
+should be transparent to the user.
+
+**Implementation notes**:
+- In Python this is natural via pybind11: Python holds `shared_ptr<Solver>` and
+  calls `.run()` which executes entirely in C++, releasing the GIL
+- In MATLAB this is achievable via MEX: the MEX function receives handles to
+  C++ objects and calls the same C++ solver loop. This follows the indigo
+  pattern where MATLAB acts as an embedding, not just a binding
+- Global program optimization (e.g., fusing operators, reordering computations)
+  is possible when the entire graph consists of mrlang primitives
+
 ---
 
 ## 4. Proposed API Design
@@ -380,7 +426,26 @@ public:
 | torchio / monai | Data augmentation, dataset loading |
 | deepinverse | Reference model architectures (optional interop) |
 
-### 6.3 Build Approach
+### 6.3 MATLAB Optional Dependencies
+
+| MATLAB Toolbox / Package | Purpose | Python Equivalent |
+|--------------------------|---------|-------------------|
+| Deep Learning Toolbox (`trainnet`, `trainingOptions`, Experiment Manager) | Training loop, LR scheduling, validation | pytorch-lightning |
+| Medical Imaging Toolbox + Image Processing Toolbox | Medical image transforms, preprocessing | monai (transforms, metrics) |
+| `imageDatastore` / `augmentedImageDatastore` / custom `TransformDatastore` | Data loading, on-the-fly augmentation, patch sampling | torchio (subject-based 3D augmentation, patch sampling) |
+| Deep Learning Toolbox (built-in networks: `unetLayers`, `dlnetwork`) | Pre-built network architectures (UNet, etc.) | monai (networks) / deepinverse |
+
+> **Note on MONAI vs. TorchIO**: Both are supported as optional Python
+> dependencies because they serve complementary roles. **TorchIO** specializes
+> in MRI-specific augmentation (motion artifacts, bias field, ghosting, spike
+> noise) and 3D patch-based sampling — critical for training on volumetric MRI
+> data. **MONAI** provides broader medical imaging infrastructure (transforms,
+> losses, metrics, pre-built networks). MRLang integrates with both: TorchIO
+> for MRI-specific data pipelines, MONAI for general medical imaging utilities.
+> On the MATLAB side, the Deep Learning Toolbox + Medical Imaging Toolbox
+> together cover most of the functionality of both libraries.
+
+### 6.4 Build Approach
 
 ```
 CMakeLists.txt
@@ -424,9 +489,11 @@ These are questions to resolve together before writing code:
   denoiser inside an mrlang solver loop)
 
 ### Scope & Priorities
-- [ ] **What to implement first?** Suggested order: (1) LinOp base + FFT + Sense
-  on libtorch, (2) CG + FISTA solvers, (3) Python bindings, (4) NUFFT,
-  (5) Prox operators, (6) MATLAB bindings, (7) deep learning models
+- [x] **What to implement first?** Resolved — see **Section 10: Development
+  Roadmap**. The order is: (1) basic linear operators & solvers (non-MR
+  related, no FFT/NUFFT), (2) nonlinear operators & solvers (non-MR related),
+  (3) MRI-specific operators & applications, (4) deep learning models.
+  Within each phase, follow the workflow in Section 11.
 - [ ] **Testing strategy**: Unit tests per operator (adjoint consistency,
   convergence tests for solvers) — same pattern as BART's test suite?
 - [ ] **ISMRMRD**: At what layer? C++ I/O that produces `torch::Tensor`, or
@@ -547,3 +614,155 @@ implement accordingly.
 - [Gadgetron](https://github.com/gadgetron/gadgetron) / [ISMRMRD](https://ismrmrd.github.io/)
 - [MRPro](https://github.com/PTB-MR/mrpro)
 - [merlinth](https://github.com/midas-tum/merlin) / [deepinpy](https://github.com/utcsilab/deepinpy)
+
+---
+
+## 10. Development Roadmap
+
+Implementation proceeds in four phases, ordered so that each phase builds on
+the previous one. Non-MR-related foundations come first so the core operator
+algebra and solver infrastructure can be validated independently of
+domain-specific encodings.
+
+### Phase 1 — Basic Linear Operators & Solvers (non-MR)
+
+Build the core `LinOp`, `ProxOp`, and `Solver` abstractions and the simplest
+operators/solvers that do not require MRI-specific transforms (no FFT, NUFFT,
+Sense, Wavelet at this stage).
+
+| Component | Type | Priority |
+|-----------|------|----------|
+| `LinOp` base class | C++ core | P0 |
+| `Identity` | LinOp | P0 |
+| `Zero` | LinOp | P0 |
+| `Diagonal` / `Scaling` | LinOp | P0 |
+| `Finite Differences` | LinOp | P1 |
+| `VStack`, `HStack`, `Block` | LinOp | P1 |
+| `Subsampling` / `Masking` | LinOp | P0 |
+| `Reshape` / `Transpose` | LinOp | P1 |
+| Operator algebra (`compose`, `add`, `scale`, `adjoint`) | LinOp infrastructure | P0 |
+| `ProxOp` base class | C++ core | P0 |
+| `L1` (soft threshold) | ProxOp | P0 |
+| `L2` (Tikhonov) | ProxOp | P0 |
+| `Indicator` (projection onto convex sets) | ProxOp | P1 |
+| `Solver` base class | C++ core | P0 |
+| `CG` (Conjugate Gradient) | Solver | P0 |
+| `FISTA` | Solver | P0 |
+| `PGD` / `ISTA` | Solver | P0 |
+| `ADMM` | Solver | P0 |
+| `Primal-Dual` (Chambolle–Pock) | Solver | P1 |
+| `Power Iteration` (Lipschitz estimation) | Solver utility | P0 |
+| Python bindings for all above | pybind11 | P0 |
+| MATLAB bindings for all above | MEX | P0 |
+| Adjoint consistency tests for every LinOp | Tests | P0 |
+| Convergence tests for every Solver | Tests | P0 |
+
+> **Goal**: After Phase 1, users can solve generic linear inverse problems
+> (e.g., deblurring, inpainting with simple masks) from both Python and MATLAB,
+> with the entire solver loop executing in C++ (see Section 3.4).
+
+### Phase 2 — Nonlinear Operators & Solvers (non-MR)
+
+Extend the framework with nonlinear operator support and the IRGNM meta-solver,
+still without MRI-specific encodings.
+
+| Component | Type | Priority |
+|-----------|------|----------|
+| `NonLinOp` base class (with `.jacobian(x)`) | C++ core | P0 |
+| `IRGNM` (iteratively regularized Gauss–Newton method) | Meta-solver | P0 |
+| Python bindings | pybind11 | P0 |
+| MATLAB bindings | MEX | P0 |
+| Convergence tests (synthetic nonlinear problems) | Tests | P0 |
+
+> **Goal**: After Phase 2, users can solve nonlinear inverse problems where the
+> forward model is nonlinear, using IRGNM with any Phase 1 inner solver.
+
+### Phase 3 — MRI-Specific Operators & Applications
+
+Add MRI-domain operators, proximal operators, calibration tools, the decorator
+system, and ISMRMRD I/O.
+
+| Component | Type | Priority |
+|-----------|------|----------|
+| `FFT` / `iFFT` | LinOp | P0 |
+| `NUFFT` (type 1, 2, 3) | LinOp | P0 |
+| `Sense` (multi-coil) | LinOp | P0 |
+| `Wavelet` | LinOp | P0 |
+| `L1 Wavelet` | ProxOp | P0 |
+| `Total Variation` (TV) | ProxOp | P0 |
+| `Locally Low Rank` (LLR) | ProxOp | P1 |
+| `Nuclear Norm` (SVT) | ProxOp | P1 |
+| `Dictionary Learning` | ProxOp | P2 |
+| Decorator system: `with_sens`, `with_offres`, `with_motion` | LinOp decorators | P0 |
+| `ESPIRiT` (coil sensitivity estimation) | App | P0 |
+| `GCC` (geometric coil compression) | App | P0 |
+| `Whitening` (noise decorrelation) | App | P0 |
+| `ROVir` (virtual coils) | App | P1 |
+| `NLINV` (joint image + coil estimation) | App | P1 |
+| `GRAPPA` / `SPIRiT` | App | P1 |
+| ISMRMRD I/O | I/O | P0 |
+| Python bindings for all above | pybind11 | P0 |
+| MATLAB bindings for all above | MEX | P0 |
+| Per-operator adjoint consistency tests | Tests | P0 |
+| End-to-end reconstruction tests (Cartesian + non-Cartesian) | Tests | P0 |
+
+> **Goal**: After Phase 3, users can perform complete MRI reconstructions
+> (parallel imaging, compressed sensing, non-Cartesian) from both Python and
+> MATLAB.
+
+### Phase 4 — Deep Learning Models & Integration
+
+Add deep learning reconstruction architectures and integrate with training
+and data loading ecosystems (Lightning / DL Toolbox, TorchIO / MONAI).
+
+| Component | Type | Priority |
+|-----------|------|----------|
+| `PnP` (Plug-and-Play) | Model | P1 |
+| `Unrolled PGD` / `ADMM` / `HQS` | Model | P1 |
+| `DnCNN` / `UNet` (learned denoisers) | Model component | P1 |
+| `Score-based` / `Diffusion` | Model | P2 |
+| `Deep Equilibrium` (DEQ) | Model | P2 |
+| PyTorch Lightning integration (Python) | Training integration | P1 |
+| Deep Learning Toolbox integration (MATLAB) | Training integration | P1 |
+| TorchIO integration (Python) | Data pipeline | P1 |
+| MONAI integration (Python) | Data pipeline / utilities | P1 |
+| MATLAB data pipeline (`imageDatastore` + Medical Imaging Toolbox) | Data pipeline | P1 |
+| Autograd registration for all LinOps (`torch::autograd::Function`) | Infrastructure | P1 |
+| Training + inference tests | Tests | P1 |
+
+> **Goal**: After Phase 4, users can train and deploy learned MRI
+> reconstruction models, using Lightning/TorchIO/MONAI in Python and the
+> Deep Learning Toolbox in MATLAB.
+
+---
+
+## 11. Development Workflow
+
+Every item in the roadmap follows the same five-step cycle, regardless of
+phase. This ensures that the API is designed before code is written, and that
+tests exist before the implementation they validate.
+
+```
+┌─────────────┐     ┌──────────────┐     ┌─────────────┐
+│ 1. API       │ ──▶ │ 2. Docs       │ ──▶ │ 3. Tests     │
+│    Design    │     │    Update     │     │    (failing) │
+└─────────────┘     └──────────────┘     └──────┬──────┘
+                                                 │
+                    ┌──────────────┐     ┌───────▼──────┐
+                    │ 5. Example   │ ◀── │ 4. Implement │
+                    │    (runnable)│     │    (tests    │
+                    └──────────────┘     │     pass)    │
+                                         └──────────────┘
+```
+
+1. **API Design** — Define the public C++ interface and Python/MATLAB
+   signatures. Record decisions in AGENT.md (Section 4 / Section 7).
+2. **Update Docs** — Update AGENT.md and any user-facing documentation to
+   describe the new component before it exists.
+3. **Write Tests** — Write failing tests that specify the expected behavior
+   (adjoint consistency for LinOps, convergence for solvers, correctness for
+   apps). Tests go in `tests/cpp/`, `tests/python/`, `tests/matlab/`.
+4. **Implement** — Write the C++ core, then Python bindings, then MATLAB
+   bindings. Run tests until they pass.
+5. **Write Example** — Add a minimal runnable example demonstrating the new
+   component (e.g., a Jupyter notebook or MATLAB live script).
