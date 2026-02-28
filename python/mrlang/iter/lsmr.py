@@ -96,7 +96,7 @@ class LSMR(Solver):
             alphabar = c * alpha
 
             # Construct rotation \bar{Q}_k
-            rhobarold = rhobar  # noqa: F841
+            rhobarold = rhobar
             thetabar = sbar * rho
             rhotemp = cbar * rho
             rhobar = torch.sqrt(rhotemp**2 + thetanew**2)

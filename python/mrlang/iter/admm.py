@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 
 from mrlang.iter.base import Solver
@@ -10,7 +12,7 @@ from mrlang.prox.base import ProxOp
 
 
 def _symmetric_cg(
-    matvec: callable,
+    matvec: Callable[[torch.Tensor], torch.Tensor],
     rhs: torch.Tensor,
     x0: torch.Tensor,
     niter: int,
