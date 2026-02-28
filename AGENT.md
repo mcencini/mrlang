@@ -426,6 +426,14 @@ public:
 | torchio / monai | Data augmentation, dataset loading |
 | deepinverse | Reference model architectures (optional interop) |
 
+> **Note on MONAI vs. TorchIO**: Both are supported because they serve
+> complementary roles. **TorchIO** specializes in MRI-specific augmentation
+> (motion artifacts, bias field, ghosting, spike noise) and 3D patch-based
+> sampling — critical for training on volumetric MRI data. **MONAI** provides
+> broader medical imaging infrastructure (transforms, losses, metrics,
+> pre-built networks). MRLang integrates with both: TorchIO for MRI-specific
+> data pipelines, MONAI for general medical imaging utilities.
+
 ### 6.3 MATLAB Optional Dependencies
 
 | MATLAB Toolbox / Package | Purpose | Python Equivalent |
@@ -435,15 +443,8 @@ public:
 | `imageDatastore` / `augmentedImageDatastore` / custom `TransformDatastore` | Data loading, on-the-fly augmentation, patch sampling | torchio (subject-based 3D augmentation, patch sampling) |
 | Deep Learning Toolbox (built-in networks: `unetLayers`, `dlnetwork`) | Pre-built network architectures (UNet, etc.) | monai (networks) / deepinverse |
 
-> **Note on MONAI vs. TorchIO**: Both are supported as optional Python
-> dependencies because they serve complementary roles. **TorchIO** specializes
-> in MRI-specific augmentation (motion artifacts, bias field, ghosting, spike
-> noise) and 3D patch-based sampling — critical for training on volumetric MRI
-> data. **MONAI** provides broader medical imaging infrastructure (transforms,
-> losses, metrics, pre-built networks). MRLang integrates with both: TorchIO
-> for MRI-specific data pipelines, MONAI for general medical imaging utilities.
 > On the MATLAB side, the Deep Learning Toolbox + Medical Imaging Toolbox
-> together cover most of the functionality of both libraries.
+> together cover most of the functionality of both TorchIO and MONAI.
 
 ### 6.4 Build Approach
 
