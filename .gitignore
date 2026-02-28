@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.so
+
+# C++ build
+build/
+*.o
+*.a
+
+# MATLAB
+*.mex*
+*.asv
+
+# Test / coverage
+.pytest_cache/
+.coverage
+coverage.xml
+
+# IDE
+.vscode/
+.idea/
+
+# Misc
+_codeql_detected_source_root

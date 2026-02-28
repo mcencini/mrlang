@@ -1,3 +1,0 @@
-[submodule "bart"]
-	path = external/bart
-	url = https://github.com/mrirecon/bart.git
