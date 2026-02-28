@@ -2,7 +2,6 @@
 requires = [
     "scikit-build-core>=0.10",
     "pybind11>=2.12",
-    "torch>=2.0",
 ]
 build-backend = "scikit_build_core.build"
 
@@ -14,7 +13,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
-    "torch>=2.0",
+    "numpy>=1.24",
 ]
 
 [project.optional-dependencies]
@@ -34,12 +33,6 @@ docs = [
 cmake.build-type = "Release"
 wheel.packages = ["python/mrlang"]
 install.components = ["python"]
-cmake.args = [
-    "-DCMAKE_PREFIX_PATH=${TORCH_CMAKE_PREFIX}",
-]
-
-[tool.scikit-build.cmake.define]
-CMAKE_PREFIX_PATH = {env = "TORCH_CMAKE_PREFIX", default = ""}
 
 [tool.black]
 line-length = 88

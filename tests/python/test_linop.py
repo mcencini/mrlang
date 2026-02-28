@@ -311,17 +311,10 @@ class TestStack:
         d1 = torch.tensor([[2.0, 3.0]])  # 1x2
         d2 = torch.tensor([[4.0, 5.0]])  # 1x2
 
-        class ScaleOp(Identity):
-            def __init__(self, s):
-                self._s = s
+        op1 = PythonOperator(lambda x: d1 * x, lambda x: d1 * x)
+        op2 = PythonOperator(lambda x: d2 * x, lambda x: d2 * x)
 
-            def forward(self, x):
-                return self._s * x
-
-            def adjoint(self, x):
-                return self._s * x
-
-        op = Stack([ScaleOp(d1), ScaleOp(d2)], axis=1)
+        op = Stack([op1, op2], axis=1)
         x = torch.ones(1, 2)
         out = op.forward(x)
         assert out.shape == (1, 4)
@@ -384,6 +377,8 @@ class TestBlockDiag:
         d1 = torch.tensor([2.0, 3.0])
         d2 = torch.tensor([4.0, 5.0])
         op = BlockDiag([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        x = torch.tensor([1.0, 1.0, 1.0, 1.0])
+        op.forward(x)  # required to discover output split sizes
         y = torch.tensor([1.0, 1.0, 1.0, 1.0])
         out = op.adjoint(y)
         assert torch.allclose(out, torch.tensor([2.0, 3.0, 4.0, 5.0]))

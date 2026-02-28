@@ -56,6 +56,9 @@ public:
         return op_->forward(op_->adjoint(x));
     }
 
+    /// Access the wrapped inner operator (for unwrapping A.H.H → A).
+    LinOpPtr inner() const { return op_; }
+
 private:
     LinOpPtr op_;
 };
@@ -134,7 +137,12 @@ private:
 // ---------------------------------------------------------------------------
 
 /// Create the adjoint view of @p op.
+/// If @p op is already an AdjointLinOp, unwrap it (so that A.H.H == A).
 inline LinOpPtr adjoint_op(LinOpPtr op) {
+    auto adj = std::dynamic_pointer_cast<AdjointLinOp>(op);
+    if (adj) {
+        return adj->inner();
+    }
     return std::make_shared<AdjointLinOp>(std::move(op));
 }
 

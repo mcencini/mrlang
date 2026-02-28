@@ -21,5 +21,5 @@ if(pybind11_FOUND)
         target_link_libraries(_mrlang_C PRIVATE "${TORCH_PYTHON_LIB}")
     endif()
     # Install to the python package directory
-    install(TARGETS _mrlang_C DESTINATION mrlang)
+    install(TARGETS _mrlang_C DESTINATION mrlang COMPONENT python)
 endif()
