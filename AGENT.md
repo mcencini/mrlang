@@ -47,12 +47,12 @@ that delegates inner steps to any `Solver`.
 
 | Project | Strengths | Gaps |
 |---------|-----------|------|
-| **deepinverse** | PnP, unfolding, generative/adversarial, diffusion, deep equilibrium | Duplicates training schedulers (vs Lightning/Ignite) and dataset loaders (vs MONAI/TorchIO) |
+| **deepinverse** | PnP, unfolding, generative/adversarial, diffusion, deep equilibrium | Duplicates training schedulers (vs Lightning/Ignite) and dataset loaders (vs TorchIO) |
 
 **Key takeaway**: MRLang should adopt deepinverse's **model/architecture
 catalog** (PnP, unrolled, score-based, etc.) but should **not** re-implement
 training boilerplate. Instead:
-- Python: integrate with **PyTorch Lightning** for training, **TorchIO/MONAI**
+- Python: integrate with **PyTorch Lightning** for training, **TorchIO**
   for data augmentation and loading
 - MATLAB: integrate with MATLAB's Deep Learning Toolbox equivalents
 
@@ -77,7 +77,7 @@ training boilerplate. Instead:
    catalogs and solver sets, in a single consistent API
 2. **Nonlinear** — `NonLinOp` + IRGNM (from regpy), so any inner solver works
 3. **Deep learning models** — PnP, unrolling, score-based, DEQ architectures
-   (from deepinverse), but delegate training to Lightning and data to TorchIO/MONAI
+   (from deepinverse), but delegate training to Lightning and data to TorchIO
 4. **MRI encoding** — NUFFT, Sense, Wavelet, plus **decorator system** for
    extended models (from mri-nufft: off-resonance, motion, etc.) — **also in MATLAB**
 5. **Calibration & preprocessing** — GCC, ESPIRiT, ROVir, whitening, NLINV
@@ -106,7 +106,7 @@ foundation because:
 - **MATLAB interop** is achievable via MEX + libtorch C++ (similar to the
   [indigo](https://mbdriscoll.github.io/indigo/) approach), enabling the same
   compiled operators to be used from both languages
-- **Ecosystem**: direct compatibility with PyTorch Lightning, TorchIO, MONAI,
+- **Ecosystem**: direct compatibility with PyTorch Lightning, TorchIO,
   deepinverse models
 
 ### 3.2 Proposed Layer Architecture
@@ -115,7 +115,7 @@ foundation because:
 ┌─────────────────────────────────────────────────────────────┐
 │  Python embedding          │  MATLAB embedding              │
 │  (import mrlang)           │  (mrlang.FFT(...))             │
-│  Lightning/TorchIO/MONAI   │  DL Toolbox / mapVBVD          │
+│  Lightning/TorchIO         │  DL Toolbox / mapVBVD          │
 ├────────────────────────────┴────────────────────────────────┤
 │  MRLang DSL layer                                           │
 │  Operator algebra: compose(*), add(+), scale, adjoint       │
@@ -423,28 +423,16 @@ public:
 | Package | Purpose |
 |---------|---------|
 | pytorch-lightning | Training loop (MRLang does NOT reimplement) |
-| torchio / monai | Data augmentation, dataset loading |
+| torchio | MRI-specific data augmentation (motion, bias field, ghosting, spike noise), 3D patch-based sampling, dataset loading |
 | deepinverse | Reference model architectures (optional interop) |
-
-> **Note on MONAI vs. TorchIO**: Both are supported because they serve
-> complementary roles. **TorchIO** specializes in MRI-specific augmentation
-> (motion artifacts, bias field, ghosting, spike noise) and 3D patch-based
-> sampling — critical for training on volumetric MRI data. **MONAI** provides
-> broader medical imaging infrastructure (transforms, losses, metrics,
-> pre-built networks). MRLang integrates with both: TorchIO for MRI-specific
-> data pipelines, MONAI for general medical imaging utilities.
 
 ### 6.3 MATLAB Optional Dependencies
 
 | MATLAB Toolbox / Package | Purpose | Python Equivalent |
 |--------------------------|---------|-------------------|
 | Deep Learning Toolbox (`trainnet`, `trainingOptions`, Experiment Manager) | Training loop, LR scheduling, validation | pytorch-lightning |
-| Medical Imaging Toolbox + Image Processing Toolbox | Medical image transforms, preprocessing | monai (transforms, metrics) |
-| `imageDatastore` / `augmentedImageDatastore` / custom `TransformDatastore` | Data loading, on-the-fly augmentation, patch sampling | torchio (subject-based 3D augmentation, patch sampling) |
-| Deep Learning Toolbox (built-in networks: `unetLayers`, `dlnetwork`) | Pre-built network architectures (UNet, etc.) | monai (networks) / deepinverse |
-
-> On the MATLAB side, the Deep Learning Toolbox + Medical Imaging Toolbox
-> together cover most of the functionality of both TorchIO and MONAI.
+| `imageDatastore` / `augmentedImageDatastore` / custom `TransformDatastore` | Data loading, on-the-fly augmentation, patch sampling | torchio |
+| Deep Learning Toolbox (built-in networks: `unetLayers`, `dlnetwork`) | Pre-built network architectures (UNet, etc.) | deepinverse |
 
 ### 6.4 Build Approach
 
@@ -714,7 +702,7 @@ system, and ISMRMRD I/O.
 ### Phase 4 — Deep Learning Models & Integration
 
 Add deep learning reconstruction architectures and integrate with training
-and data loading ecosystems (Lightning / DL Toolbox, TorchIO / MONAI).
+and data loading ecosystems (Lightning / DL Toolbox, TorchIO).
 
 | Component | Type | Priority |
 |-----------|------|----------|
@@ -726,13 +714,12 @@ and data loading ecosystems (Lightning / DL Toolbox, TorchIO / MONAI).
 | PyTorch Lightning integration (Python) | Training integration | P1 |
 | Deep Learning Toolbox integration (MATLAB) | Training integration | P1 |
 | TorchIO integration (Python) | Data pipeline | P1 |
-| MONAI integration (Python) | Data pipeline / utilities | P1 |
-| MATLAB data pipeline (`imageDatastore` + Medical Imaging Toolbox) | Data pipeline | P1 |
+| MATLAB data pipeline (`imageDatastore` + augmentation) | Data pipeline | P1 |
 | Autograd registration for all LinOps (`torch::autograd::Function`) | Infrastructure | P1 |
 | Training + inference tests | Tests | P1 |
 
 > **Goal**: After Phase 4, users can train and deploy learned MRI
-> reconstruction models, using Lightning/TorchIO/MONAI in Python and the
+> reconstruction models, using Lightning/TorchIO in Python and the
 > Deep Learning Toolbox in MATLAB.
 
 ---
