@@ -1,3 +1,6 @@
+# Compiled C++ extension (build artifact)
+*.so
+
 # Python
 __pycache__/
 *.pyc
@@ -24,6 +27,12 @@ coverage.xml
 # IDE
 .vscode/
 .idea/
+
+# Docs build
+docs/_build/
+
+# Jupyter
+.ipynb_checkpoints/
 
 # Misc
 _codeql_detected_source_root
