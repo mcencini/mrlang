@@ -3,12 +3,12 @@
 from mrlang.linop.base import AdjointLinOp, ComposeLinOp, LinOp, ScaledLinOp, SumLinOp
 from mrlang.linop.basic import (
     BlockDiag,
+    Concat,
     Diagonal,
-    HStack,
     Identity,
     Masking,
     Scaling,
-    VStack,
+    Stack,
     Zero,
 )
 
@@ -23,7 +23,7 @@ __all__ = [
     "Diagonal",
     "Scaling",
     "Masking",
-    "VStack",
-    "HStack",
+    "Stack",
+    "Concat",
     "BlockDiag",
 ]

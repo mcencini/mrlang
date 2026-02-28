@@ -1,6 +1,6 @@
 """Basic linear operators.
 
-Includes Identity, Zero, Diagonal, Scaling, Masking, VStack, HStack,
+Includes Identity, Zero, Diagonal, Scaling, Masking, Stack, Concat,
 and BlockDiag.
 """
 
@@ -63,7 +63,9 @@ class Scaling(LinOp):
 
     def adjoint(self, x: torch.Tensor) -> torch.Tensor:
         alpha_conj = (
-            self._alpha.conjugate() if isinstance(self._alpha, complex) else self._alpha
+            self._alpha.conjugate()
+            if isinstance(self._alpha, complex)
+            else self._alpha
         )
         return alpha_conj * x
 
@@ -130,17 +132,16 @@ class Zero(LinOp):
         return torch.zeros(self._shape_in, dtype=x.dtype, device=x.device)
 
 
-class VStack(LinOp):
-    r"""Vertical stacking of linear operators.
+class Stack(LinOp):
+    r"""Stacked operator — applies each operator to the same input and
+    concatenates outputs along *axis*.
 
-    Applies each operator to the same input and concatenates the results
-    along *dim*:
+    For N-dimensional tensors, this generalises "vertical stacking":
 
     .. math::
-        y = \begin{bmatrix} A_1 \\ A_2 \\ \vdots \end{bmatrix} x
-          = \mathrm{cat}(A_1 x, A_2 x, \ldots)
+        y = \mathrm{cat}(A_1 x,\; A_2 x,\; \ldots,\; \text{axis}=k)
 
-    The adjoint splits the input and sums the individual adjoints:
+    The adjoint splits *y* along *axis* and sums the individual adjoints:
 
     .. math::
         A^H y = \sum_i A_i^H\, y_i
@@ -149,85 +150,90 @@ class VStack(LinOp):
     ----------
     ops : list[LinOp]
         Operators to stack.
-    dim : int
-        Dimension along which to concatenate outputs (default ``0``).
+    axis : int
+        Tensor dimension along which to concatenate outputs.
     """
 
-    def __init__(self, ops: list[LinOp], dim: int = 0) -> None:
+    def __init__(self, ops: list[LinOp], axis: int = 0) -> None:
         if not ops:
-            raise ValueError("VStack requires at least one operator.")
+            raise ValueError("Stack requires at least one operator.")
         self._ops = list(ops)
-        self._dim = dim
+        self._axis = axis
         self._splits: list[int] | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         outputs = [op.forward(x) for op in self._ops]
-        self._splits = [o.shape[self._dim] for o in outputs]
-        return torch.cat(outputs, dim=self._dim)
+        self._splits = [o.shape[self._axis] for o in outputs]
+        return torch.cat(outputs, dim=self._axis)
 
     def adjoint(self, y: torch.Tensor) -> torch.Tensor:
         if self._splits is None:
-            # Probe to discover sizes
             self.forward(torch.zeros_like(y))
-        chunks = torch.split(y, self._splits, dim=self._dim)
+        chunks = torch.split(y, self._splits, dim=self._axis)
         out = self._ops[0].adjoint(chunks[0])
         for op, c in zip(self._ops[1:], chunks[1:], strict=True):
             out = out + op.adjoint(c)
         return out
 
 
-class HStack(LinOp):
-    r"""Horizontal stacking of linear operators.
+class Concat(LinOp):
+    r"""Concatenation operator — splits the input along *axis* and sums
+    the individual operator outputs.
 
-    Splits the input along *dim* and sums the individual operator outputs:
+    For N-dimensional tensors, this generalises "horizontal stacking":
 
     .. math::
-        y = \begin{bmatrix} A_1 & A_2 & \cdots \end{bmatrix}
-            \begin{bmatrix} x_1 \\ x_2 \\ \vdots \end{bmatrix}
-          = \sum_i A_i\, x_i
+        y = \sum_i A_i\, x_i
 
-    The adjoint applies each operator's adjoint and concatenates the results.
+    where :math:`x = \mathrm{split}(x,\; \text{splits},\; \text{axis}=k)`.
+
+    The adjoint applies each operator's adjoint and concatenates:
+
+    .. math::
+        A^H y = \mathrm{cat}(A_1^H y,\; A_2^H y,\; \ldots,\; \text{axis}=k)
 
     Parameters
     ----------
     ops : list[LinOp]
-        Operators to stack.
+        Operators to concatenate.
     splits : list[int]
-        Size of each input block along *dim*.
-    dim : int
-        Dimension along which to split the input (default ``0``).
+        Size of each input block along *axis*.
+    axis : int
+        Tensor dimension along which to split the input.
     """
 
     def __init__(
         self,
         ops: list[LinOp],
         splits: list[int],
-        dim: int = 0,
+        axis: int = 0,
     ) -> None:
         if not ops:
-            raise ValueError("HStack requires at least one operator.")
+            raise ValueError("Concat requires at least one operator.")
         if len(ops) != len(splits):
             raise ValueError("Number of ops must equal number of splits.")
         self._ops = list(ops)
         self._splits = list(splits)
-        self._dim = dim
+        self._axis = axis
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        chunks = torch.split(x, self._splits, dim=self._dim)
+        chunks = torch.split(x, self._splits, dim=self._axis)
         out = self._ops[0].forward(chunks[0])
         for op, c in zip(self._ops[1:], chunks[1:], strict=True):
             out = out + op.forward(c)
         return out
 
     def adjoint(self, y: torch.Tensor) -> torch.Tensor:
-        return torch.cat([op.adjoint(y) for op in self._ops], dim=self._dim)
+        return torch.cat(
+            [op.adjoint(y) for op in self._ops], dim=self._axis
+        )
 
 
 class BlockDiag(LinOp):
     r"""Block-diagonal operator.
 
-    Splits the input along *dim*, applies each operator independently,
-    and concatenates the results:
+    Splits the input along *axis*, applies each operator independently,
+    and concatenates the results along the same *axis*:
 
     .. math::
         y = \mathrm{diag}(A_1, A_2, \ldots)\, x
@@ -237,16 +243,16 @@ class BlockDiag(LinOp):
     ops : list[LinOp]
         Block-diagonal operators.
     splits : list[int]
-        Size of each input block along *dim*.
-    dim : int
-        Dimension along which to split/concatenate (default ``0``).
+        Size of each input block along *axis*.
+    axis : int
+        Tensor dimension along which to split/concatenate.
     """
 
     def __init__(
         self,
         ops: list[LinOp],
         splits: list[int],
-        dim: int = 0,
+        axis: int = 0,
     ) -> None:
         if not ops:
             raise ValueError("BlockDiag requires at least one operator.")
@@ -254,26 +260,35 @@ class BlockDiag(LinOp):
             raise ValueError("Number of ops must equal number of splits.")
         self._ops = list(ops)
         self._splits = list(splits)
-        self._dim = dim
+        self._axis = axis
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        chunks = torch.split(x, self._splits, dim=self._dim)
+        chunks = torch.split(x, self._splits, dim=self._axis)
         return torch.cat(
-            [op.forward(c) for op, c in zip(self._ops, chunks, strict=True)],
-            dim=self._dim,
+            [
+                op.forward(c)
+                for op, c in zip(self._ops, chunks, strict=True)
+            ],
+            dim=self._axis,
         )
 
     def adjoint(self, y: torch.Tensor) -> torch.Tensor:
-        # For the adjoint, we need to split y according to the output sizes.
-        # Discover output sizes by probing.
         if not hasattr(self, "_osplits"):
-            dummy_chunks = torch.split(torch.zeros_like(y), self._splits, dim=self._dim)
+            dummy_chunks = torch.split(
+                torch.zeros_like(y), self._splits, dim=self._axis
+            )
             outs = [
-                op.forward(c) for op, c in zip(self._ops, dummy_chunks, strict=True)
+                op.forward(c)
+                for op, c in zip(
+                    self._ops, dummy_chunks, strict=True
+                )
             ]
-            self._osplits = [o.shape[self._dim] for o in outs]
-        chunks = torch.split(y, self._osplits, dim=self._dim)
+            self._osplits = [o.shape[self._axis] for o in outs]
+        chunks = torch.split(y, self._osplits, dim=self._axis)
         return torch.cat(
-            [op.adjoint(c) for op, c in zip(self._ops, chunks, strict=True)],
-            dim=self._dim,
+            [
+                op.adjoint(c)
+                for op, c in zip(self._ops, chunks, strict=True)
+            ],
+            dim=self._axis,
         )

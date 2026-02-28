@@ -1,10 +1,9 @@
-"""Tests for iterative solvers (CG, LSQR, LSMR, FISTA, ADMM, PowerIteration)."""
+"""Tests for iterative solvers (CG, LSQR, LSMR, FISTA, PowerIteration)."""
 
 import torch
 from mrlang.embedding import PythonSolver
-from mrlang.iter import ADMM, CG, FISTA, LSMR, LSQR, PowerIteration
+from mrlang.iter import CG, FISTA, LSMR, LSQR, PowerIteration
 from mrlang.linop import Diagonal, Identity
-from mrlang.prox import L1, L2
 
 # ------------------------------------------------------------------
 # Helpers
@@ -47,8 +46,33 @@ class TestCG:
     def test_warm_start(self):
         """Starting from a good initial guess should converge faster."""
         op, y, x_true = _make_diagonal_problem()
-        x = CG(op, niter=5).run(y, x0=x_true + 0.01 * torch.randn_like(x_true))
+        x = CG(op, niter=5).run(
+            y, x0=x_true + 0.01 * torch.randn_like(x_true)
+        )
         assert torch.allclose(x, x_true, atol=1e-2)
+
+    def test_single_damp_tikhonov(self):
+        """CG with damp>0 and no explicit regs -> Tikhonov."""
+        op, y, x_true = _make_diagonal_problem()
+        x = CG(op, niter=100, damp=1.0).run(y)
+        assert x.norm() < x_true.norm()
+
+    def test_multi_regularizer(self):
+        """CG with multiple regularizers and per-reg dampings."""
+        op, y, x_true = _make_diagonal_problem(n=32)
+        R1 = Diagonal(torch.ones(32))  # identity-like
+        R2 = Diagonal(2.0 * torch.ones(32))
+        x = CG(op, niter=100, damp=[0.5, 0.5], regs=[R1, R2]).run(y)
+        # Solution should be regularised (shrunk)
+        assert x.norm() < x_true.norm()
+
+    def test_single_damp_broadcast(self):
+        """A single damp value broadcasts to all regs."""
+        op, y, x_true = _make_diagonal_problem(n=32)
+        R1 = Identity()
+        R2 = Diagonal(torch.ones(32))
+        x = CG(op, niter=100, damp=0.5, regs=[R1, R2]).run(y)
+        assert x.norm() < x_true.norm()
 
 
 # ------------------------------------------------------------------
@@ -74,6 +98,13 @@ class TestLSQR:
         x_damped = LSQR(op, niter=100, damp=1.0).run(y)
         assert x_damped.norm() < x_true.norm()
 
+    def test_multi_regularizer(self):
+        """LSQR with explicit regularizers."""
+        op, y, x_true = _make_diagonal_problem(n=32)
+        R1 = Diagonal(torch.ones(32))
+        x = LSQR(op, niter=100, damp=0.5, regs=R1).run(y)
+        assert x.norm() < x_true.norm()
+
 
 # ------------------------------------------------------------------
 # LSMR
@@ -97,6 +128,13 @@ class TestLSMR:
         x_damped = LSMR(op, niter=100, damp=1.0).run(y)
         assert x_damped.norm() < x_true.norm()
 
+    def test_multi_regularizer(self):
+        """LSMR with explicit regularizers."""
+        op, y, x_true = _make_diagonal_problem(n=32)
+        R1 = Diagonal(torch.ones(32))
+        x = LSMR(op, niter=100, damp=0.5, regs=R1).run(y)
+        assert x.norm() < x_true.norm()
+
 
 # ------------------------------------------------------------------
 # FISTA
@@ -106,39 +144,27 @@ class TestLSMR:
 class TestFISTA:
     def test_l2_regularised(self):
         """FISTA + L2 on a diagonal problem should approximate the solution."""
+        from mrlang.prox import L2
+
         op, y, x_true = _make_diagonal_problem(n=32)
         prox = L2(lamda=0.001)
         x = FISTA(op, prox, niter=200).run(y)
-        # Not exactly x_true because of regularisation, but should be close
         assert (x - x_true).norm() / x_true.norm() < 0.1
 
     def test_l1_sparsity(self):
         """FISTA + L1 should produce a sparser solution than x_true."""
+        from mrlang.prox import L1
+
         torch.manual_seed(0)
         n = 64
         d = 1.0 + torch.rand(n)
         x_true = torch.zeros(n)
-        x_true[:5] = torch.randn(5)  # sparse ground truth
+        x_true[:5] = torch.randn(5)
         op = Diagonal(d)
         y = op.forward(x_true)
         prox = L1(lamda=0.01)
         x = FISTA(op, prox, niter=200).run(y)
-        # Most entries should be near-zero
         assert (x.abs() < 0.1).sum() > n // 2
-
-
-# ------------------------------------------------------------------
-# ADMM
-# ------------------------------------------------------------------
-
-
-class TestADMM:
-    def test_l2_regularised(self):
-        """ADMM + L2 should approximate the least-squares solution."""
-        op, y, x_true = _make_diagonal_problem(n=32)
-        prox = L2(lamda=0.001)
-        x = ADMM(op, prox, niter=50, rho=1.0, cg_niter=20).run(y)
-        assert (x - x_true).norm() / x_true.norm() < 0.1
 
 
 # ------------------------------------------------------------------
@@ -152,7 +178,6 @@ class TestPowerIteration:
         d = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
         op = Diagonal(d)
         eig = PowerIteration(op, niter=100).run(torch.randn(5))
-        # Largest eigenvalue of D^H D = max(d^2) = 25
         assert abs(eig.item() - 25.0) < 0.1
 
     def test_identity(self):

@@ -2,13 +2,13 @@
 
 from mrlang.linop import (
     BlockDiag,
+    Concat,
     Diagonal,
-    HStack,
     Identity,
     LinOp,
     Masking,
     Scaling,
-    VStack,
+    Stack,
     Zero,
 )
 from mrlang.prox import L1, L2, ProxOp
@@ -20,8 +20,8 @@ __all__ = [
     "Diagonal",
     "Scaling",
     "Masking",
-    "VStack",
-    "HStack",
+    "Stack",
+    "Concat",
     "BlockDiag",
     "ProxOp",
     "L1",

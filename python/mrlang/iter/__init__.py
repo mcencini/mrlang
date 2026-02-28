@@ -1,6 +1,5 @@
 """Iterative solvers."""
 
-from mrlang.iter.admm import ADMM
 from mrlang.iter.base import Solver
 from mrlang.iter.cg import CG
 from mrlang.iter.fista import FISTA
@@ -14,6 +13,5 @@ __all__ = [
     "LSQR",
     "LSMR",
     "FISTA",
-    "ADMM",
     "PowerIteration",
 ]

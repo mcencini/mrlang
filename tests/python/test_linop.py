@@ -4,12 +4,12 @@ import torch
 from mrlang.embedding import PythonOperator
 from mrlang.linop import (
     BlockDiag,
+    Concat,
     Diagonal,
-    HStack,
     Identity,
     Masking,
     Scaling,
-    VStack,
+    Stack,
     Zero,
 )
 from mrlang.linop.base import AdjointLinOp, ComposeLinOp, ScaledLinOp, SumLinOp
@@ -263,15 +263,15 @@ class TestZero:
 
 
 # ------------------------------------------------------------------
-# VStack
+# Stack (replaces VStack)
 # ------------------------------------------------------------------
 
 
-class TestVStack:
+class TestStack:
     def test_forward(self):
         d1 = torch.tensor([2.0, 3.0])
         d2 = torch.tensor([4.0, 5.0])
-        op = VStack([Diagonal(d1), Diagonal(d2)])
+        op = Stack([Diagonal(d1), Diagonal(d2)])
         x = torch.ones(2)
         out = op.forward(x)
         assert torch.allclose(out, torch.tensor([2.0, 3.0, 4.0, 5.0]))
@@ -279,19 +279,17 @@ class TestVStack:
     def test_adjoint(self):
         d1 = torch.tensor([2.0, 3.0])
         d2 = torch.tensor([4.0, 5.0])
-        op = VStack([Diagonal(d1), Diagonal(d2)])
-        # Probe forward first to discover splits
+        op = Stack([Diagonal(d1), Diagonal(d2)])
         op.forward(torch.ones(2))
         y = torch.tensor([1.0, 1.0, 1.0, 1.0])
         out = op.adjoint(y)
-        # adjoint: D1^H [1,1] + D2^H [1,1] = [2,3] + [4,5] = [6,8]
         assert torch.allclose(out, torch.tensor([6.0, 8.0]))
 
     def test_adjoint_consistency(self):
-        """<Ax, y> == <x, A^H y> for VStack."""
+        """<Ax, y> == <x, A^H y> for Stack."""
         d1 = torch.tensor([1.0, 2.0, 3.0])
         d2 = torch.tensor([4.0, 5.0, 6.0])
-        op = VStack([Diagonal(d1), Diagonal(d2)])
+        op = Stack([Diagonal(d1), Diagonal(d2)])
         torch.manual_seed(0)
         x = torch.randn(3)
         Ax = op.forward(x)
@@ -303,41 +301,61 @@ class TestVStack:
 
     def test_three_ops(self):
         ops = [Scaling(float(i + 1)) for i in range(3)]
-        op = VStack(ops)
+        op = Stack(ops)
         x = torch.tensor([10.0])
         out = op.forward(x)
         assert torch.allclose(out, torch.tensor([10.0, 20.0, 30.0]))
 
+    def test_axis_1(self):
+        """Stack along axis=1 for 2D tensors."""
+        d1 = torch.tensor([[2.0, 3.0]])  # 1x2
+        d2 = torch.tensor([[4.0, 5.0]])  # 1x2
+
+        class ScaleOp(Identity):
+            def __init__(self, s):
+                self._s = s
+
+            def forward(self, x):
+                return self._s * x
+
+            def adjoint(self, x):
+                return self._s * x
+
+        op = Stack([ScaleOp(d1), ScaleOp(d2)], axis=1)
+        x = torch.ones(1, 2)
+        out = op.forward(x)
+        assert out.shape == (1, 4)
+        expected = torch.tensor([[2.0, 3.0, 4.0, 5.0]])
+        assert torch.allclose(out, expected)
+
 
 # ------------------------------------------------------------------
-# HStack
+# Concat (replaces HStack)
 # ------------------------------------------------------------------
 
 
-class TestHStack:
+class TestConcat:
     def test_forward(self):
         d1 = torch.tensor([2.0, 3.0])
         d2 = torch.tensor([4.0, 5.0])
-        op = HStack([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        op = Concat([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
         x = torch.tensor([1.0, 1.0, 1.0, 1.0])
         out = op.forward(x)
-        # D1 [1,1] + D2 [1,1] = [2,3] + [4,5] = [6,8]
         assert torch.allclose(out, torch.tensor([6.0, 8.0]))
 
     def test_adjoint(self):
         d1 = torch.tensor([2.0, 3.0])
         d2 = torch.tensor([4.0, 5.0])
-        op = HStack([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        op = Concat([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
         y = torch.tensor([1.0, 1.0])
         out = op.adjoint(y)
-        # [D1^H y; D2^H y] = [2,3, 4,5]
         assert torch.allclose(out, torch.tensor([2.0, 3.0, 4.0, 5.0]))
 
     def test_adjoint_consistency(self):
-        """<Ax, y> == <x, A^H y> for HStack."""
+        """<Ax, y> == <x, A^H y> for Concat."""
         d1 = torch.tensor([1.0, 2.0])
         d2 = torch.tensor([3.0, 4.0])
-        op = HStack([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        op = Concat([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
         torch.manual_seed(0)
         x = torch.randn(4)
         y = torch.randn(2)
