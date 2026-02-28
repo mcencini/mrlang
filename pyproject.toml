@@ -12,7 +12,9 @@ description = "A domain-specific language for MRI reconstruction"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "numpy>=1.24",
+]
 
 [project.optional-dependencies]
 dev = [
