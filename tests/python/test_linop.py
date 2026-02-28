@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from mrlang.embedding import PythonOperator
-from mrlang.linop import Diagonal, Identity, Masking, Scaling
+from mrlang.linop import BlockDiag, Diagonal, HStack, Identity, Masking, Scaling, VStack, Zero
 from mrlang.linop.base import AdjointLinOp, ComposeLinOp, ScaledLinOp, SumLinOp
 
 
@@ -224,3 +224,143 @@ class TestPythonOperator:
         x = torch.ones(2)
         expected = torch.tensor([6.0, 8.0])
         assert torch.allclose(composed.forward(x), expected)
+
+
+# ------------------------------------------------------------------
+# Zero
+# ------------------------------------------------------------------
+
+class TestZero:
+    def test_forward(self):
+        op = Zero((3,), (5,))
+        x = torch.ones(3)
+        out = op.forward(x)
+        assert out.shape == (5,)
+        assert torch.equal(out, torch.zeros(5))
+
+    def test_adjoint(self):
+        op = Zero((3,), (5,))
+        y = torch.ones(5)
+        out = op.adjoint(y)
+        assert out.shape == (3,)
+        assert torch.equal(out, torch.zeros(3))
+
+
+# ------------------------------------------------------------------
+# VStack
+# ------------------------------------------------------------------
+
+class TestVStack:
+    def test_forward(self):
+        d1 = torch.tensor([2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0])
+        op = VStack([Diagonal(d1), Diagonal(d2)])
+        x = torch.ones(2)
+        out = op.forward(x)
+        assert torch.allclose(out, torch.tensor([2.0, 3.0, 4.0, 5.0]))
+
+    def test_adjoint(self):
+        d1 = torch.tensor([2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0])
+        op = VStack([Diagonal(d1), Diagonal(d2)])
+        # Probe forward first to discover splits
+        op.forward(torch.ones(2))
+        y = torch.tensor([1.0, 1.0, 1.0, 1.0])
+        out = op.adjoint(y)
+        # adjoint: D1^H [1,1] + D2^H [1,1] = [2,3] + [4,5] = [6,8]
+        assert torch.allclose(out, torch.tensor([6.0, 8.0]))
+
+    def test_adjoint_consistency(self):
+        """<Ax, y> == <x, A^H y> for VStack."""
+        d1 = torch.tensor([1.0, 2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0, 6.0])
+        op = VStack([Diagonal(d1), Diagonal(d2)])
+        torch.manual_seed(0)
+        x = torch.randn(3)
+        Ax = op.forward(x)
+        y = torch.randn(6)
+        AHy = op.adjoint(y)
+        lhs = torch.dot(Ax, y)
+        rhs = torch.dot(x, AHy)
+        assert torch.allclose(lhs, rhs, atol=1e-5)
+
+    def test_three_ops(self):
+        ops = [Scaling(float(i + 1)) for i in range(3)]
+        op = VStack(ops)
+        x = torch.tensor([10.0])
+        out = op.forward(x)
+        assert torch.allclose(out, torch.tensor([10.0, 20.0, 30.0]))
+
+
+# ------------------------------------------------------------------
+# HStack
+# ------------------------------------------------------------------
+
+class TestHStack:
+    def test_forward(self):
+        d1 = torch.tensor([2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0])
+        op = HStack([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        x = torch.tensor([1.0, 1.0, 1.0, 1.0])
+        out = op.forward(x)
+        # D1 [1,1] + D2 [1,1] = [2,3] + [4,5] = [6,8]
+        assert torch.allclose(out, torch.tensor([6.0, 8.0]))
+
+    def test_adjoint(self):
+        d1 = torch.tensor([2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0])
+        op = HStack([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        y = torch.tensor([1.0, 1.0])
+        out = op.adjoint(y)
+        # [D1^H y; D2^H y] = [2,3, 4,5]
+        assert torch.allclose(out, torch.tensor([2.0, 3.0, 4.0, 5.0]))
+
+    def test_adjoint_consistency(self):
+        """<Ax, y> == <x, A^H y> for HStack."""
+        d1 = torch.tensor([1.0, 2.0])
+        d2 = torch.tensor([3.0, 4.0])
+        op = HStack([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        torch.manual_seed(0)
+        x = torch.randn(4)
+        y = torch.randn(2)
+        Ax = op.forward(x)
+        AHy = op.adjoint(y)
+        lhs = torch.dot(Ax, y)
+        rhs = torch.dot(x, AHy)
+        assert torch.allclose(lhs, rhs, atol=1e-5)
+
+
+# ------------------------------------------------------------------
+# BlockDiag
+# ------------------------------------------------------------------
+
+class TestBlockDiag:
+    def test_forward(self):
+        d1 = torch.tensor([2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0])
+        op = BlockDiag([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        x = torch.tensor([1.0, 1.0, 1.0, 1.0])
+        out = op.forward(x)
+        assert torch.allclose(out, torch.tensor([2.0, 3.0, 4.0, 5.0]))
+
+    def test_adjoint(self):
+        d1 = torch.tensor([2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0])
+        op = BlockDiag([Diagonal(d1), Diagonal(d2)], splits=[2, 2])
+        y = torch.tensor([1.0, 1.0, 1.0, 1.0])
+        out = op.adjoint(y)
+        assert torch.allclose(out, torch.tensor([2.0, 3.0, 4.0, 5.0]))
+
+    def test_adjoint_consistency(self):
+        """<Ax, y> == <x, A^H y> for BlockDiag."""
+        d1 = torch.tensor([1.0, 2.0, 3.0])
+        d2 = torch.tensor([4.0, 5.0])
+        op = BlockDiag([Diagonal(d1), Diagonal(d2)], splits=[3, 2])
+        torch.manual_seed(0)
+        x = torch.randn(5)
+        Ax = op.forward(x)
+        y = torch.randn(5)
+        AHy = op.adjoint(y)
+        lhs = torch.dot(Ax, y)
+        rhs = torch.dot(x, AHy)
+        assert torch.allclose(lhs, rhs, atol=1e-5)
