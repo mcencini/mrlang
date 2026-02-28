@@ -51,7 +51,11 @@ struct RegPair {
 /// If @p regs is empty but @p damp is non-empty, each entry is paired with an
 /// Identity operator so that pure Tikhonov damping "just works".
 ///
-/// @throws std::runtime_error if sizes mismatch (unless @p regs is empty).
+/// If @p damp has exactly one element and @p regs has more than one, the single
+/// damp value is broadcast to all regs.
+///
+/// @throws std::runtime_error if sizes mismatch (unless @p regs is empty or
+///         @p damp has exactly one element).
 inline std::vector<RegPair> normalise_regs(
     const std::vector<double>& damp,
     const std::vector<LinOpPtr>& regs) {
@@ -62,6 +66,12 @@ inline std::vector<RegPair> normalise_regs(
         auto id = std::make_shared<Identity>();
         for (double d : damp) {
             out.push_back({d, id});
+        }
+    } else if (damp.size() == 1 && regs.size() > 1) {
+        // Broadcast single damp value to all regs.
+        out.reserve(regs.size());
+        for (const auto& r : regs) {
+            out.push_back({damp[0], r});
         }
     } else {
         TORCH_CHECK(damp.size() == regs.size(),
