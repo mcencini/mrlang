@@ -4,7 +4,7 @@ project(mrlang LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Python COMPONENTS Interpreter REQUIRED)
+find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
 # ---- libtorch ----
 # Auto-detect libtorch from the installed torch package.
