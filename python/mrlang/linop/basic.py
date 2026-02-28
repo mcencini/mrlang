@@ -1,4 +1,8 @@
-"""Basic linear operators: Identity, Zero, Diagonal, Scaling, Masking, VStack, HStack, BlockDiag."""
+"""Basic linear operators.
+
+Includes Identity, Zero, Diagonal, Scaling, Masking, VStack, HStack,
+and BlockDiag.
+"""
 
 from __future__ import annotations
 
@@ -59,9 +63,7 @@ class Scaling(LinOp):
 
     def adjoint(self, x: torch.Tensor) -> torch.Tensor:
         alpha_conj = (
-            self._alpha.conjugate()
-            if isinstance(self._alpha, complex)
-            else self._alpha
+            self._alpha.conjugate() if isinstance(self._alpha, complex) else self._alpha
         )
         return alpha_conj * x
 
@@ -166,10 +168,10 @@ class VStack(LinOp):
     def adjoint(self, y: torch.Tensor) -> torch.Tensor:
         if self._splits is None:
             # Probe to discover sizes
-            dummy = self.forward(torch.zeros_like(y))
+            self.forward(torch.zeros_like(y))
         chunks = torch.split(y, self._splits, dim=self._dim)
         out = self._ops[0].adjoint(chunks[0])
-        for op, c in zip(self._ops[1:], chunks[1:]):
+        for op, c in zip(self._ops[1:], chunks[1:], strict=True):
             out = out + op.adjoint(c)
         return out
 
@@ -213,14 +215,12 @@ class HStack(LinOp):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         chunks = torch.split(x, self._splits, dim=self._dim)
         out = self._ops[0].forward(chunks[0])
-        for op, c in zip(self._ops[1:], chunks[1:]):
+        for op, c in zip(self._ops[1:], chunks[1:], strict=True):
             out = out + op.forward(c)
         return out
 
     def adjoint(self, y: torch.Tensor) -> torch.Tensor:
-        return torch.cat(
-            [op.adjoint(y) for op in self._ops], dim=self._dim
-        )
+        return torch.cat([op.adjoint(y) for op in self._ops], dim=self._dim)
 
 
 class BlockDiag(LinOp):
@@ -259,7 +259,7 @@ class BlockDiag(LinOp):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         chunks = torch.split(x, self._splits, dim=self._dim)
         return torch.cat(
-            [op.forward(c) for op, c in zip(self._ops, chunks)],
+            [op.forward(c) for op, c in zip(self._ops, chunks, strict=True)],
             dim=self._dim,
         )
 
@@ -267,13 +267,13 @@ class BlockDiag(LinOp):
         # For the adjoint, we need to split y according to the output sizes.
         # Discover output sizes by probing.
         if not hasattr(self, "_osplits"):
-            dummy_chunks = torch.split(
-                torch.zeros_like(y), self._splits, dim=self._dim
-            )
-            outs = [op.forward(c) for op, c in zip(self._ops, dummy_chunks)]
+            dummy_chunks = torch.split(torch.zeros_like(y), self._splits, dim=self._dim)
+            outs = [
+                op.forward(c) for op, c in zip(self._ops, dummy_chunks, strict=True)
+            ]
             self._osplits = [o.shape[self._dim] for o in outs]
         chunks = torch.split(y, self._osplits, dim=self._dim)
         return torch.cat(
-            [op.adjoint(c) for op, c in zip(self._ops, chunks)],
+            [op.adjoint(c) for op, c in zip(self._ops, chunks, strict=True)],
             dim=self._dim,
         )

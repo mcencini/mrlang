@@ -25,5 +25,11 @@ coverage.xml
 .vscode/
 .idea/
 
+# Docs build
+docs/_build/
+
+# Jupyter
+.ipynb_checkpoints/
+
 # Misc
 _codeql_detected_source_root

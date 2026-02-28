@@ -1,16 +1,23 @@
 """Tests for linear operators and operator algebra."""
 
-import pytest
 import torch
-
 from mrlang.embedding import PythonOperator
-from mrlang.linop import BlockDiag, Diagonal, HStack, Identity, Masking, Scaling, VStack, Zero
+from mrlang.linop import (
+    BlockDiag,
+    Diagonal,
+    HStack,
+    Identity,
+    Masking,
+    Scaling,
+    VStack,
+    Zero,
+)
 from mrlang.linop.base import AdjointLinOp, ComposeLinOp, ScaledLinOp, SumLinOp
-
 
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
+
 
 def _adjoint_test(op, shape, dtype=torch.float32, atol=1e-5):
     """Check the adjoint identity: <Ax, y> == <x, A^H y>."""
@@ -21,7 +28,8 @@ def _adjoint_test(op, shape, dtype=torch.float32, atol=1e-5):
     AHy = op.adjoint(y)
     lhs = torch.dot(Ax.flatten(), y.flatten())
     rhs = torch.dot(x.flatten(), AHy.flatten())
-    assert torch.allclose(lhs, rhs, atol=atol), f"|<Ax,y> - <x,A^Hy>| = {abs(lhs - rhs)}"
+    err = abs(lhs - rhs)
+    assert torch.allclose(lhs, rhs, atol=atol), f"|<Ax,y> - <x,A^Hy>| = {err}"
 
 
 def _adjoint_test_complex(op, shape, atol=1e-5):
@@ -33,12 +41,14 @@ def _adjoint_test_complex(op, shape, atol=1e-5):
     AHy = op.adjoint(y)
     lhs = torch.dot(Ax.flatten().conj(), y.flatten())
     rhs = torch.dot(x.flatten().conj(), AHy.flatten())
-    assert torch.allclose(lhs, rhs, atol=atol), f"|<Ax,y> - <x,A^Hy>| = {abs(lhs - rhs)}"
+    err = abs(lhs - rhs)
+    assert torch.allclose(lhs, rhs, atol=atol), f"|<Ax,y> - <x,A^Hy>| = {err}"
 
 
 # ------------------------------------------------------------------
 # Identity
 # ------------------------------------------------------------------
+
 
 class TestIdentity:
     def test_forward(self):
@@ -59,6 +69,7 @@ class TestIdentity:
 # ------------------------------------------------------------------
 # Diagonal
 # ------------------------------------------------------------------
+
 
 class TestDiagonal:
     def test_forward(self):
@@ -87,6 +98,7 @@ class TestDiagonal:
 # Scaling
 # ------------------------------------------------------------------
 
+
 class TestScaling:
     def test_forward(self):
         op = Scaling(3.0)
@@ -105,6 +117,7 @@ class TestScaling:
 # ------------------------------------------------------------------
 # Masking
 # ------------------------------------------------------------------
+
 
 class TestMasking:
     def test_forward(self):
@@ -127,6 +140,7 @@ class TestMasking:
 # ------------------------------------------------------------------
 # Operator algebra
 # ------------------------------------------------------------------
+
 
 class TestOperatorAlgebra:
     def test_adjoint_property(self):
@@ -196,6 +210,7 @@ class TestOperatorAlgebra:
 # PythonOperator
 # ------------------------------------------------------------------
 
+
 class TestPythonOperator:
     def test_forward_adjoint(self):
         A = PythonOperator(
@@ -230,6 +245,7 @@ class TestPythonOperator:
 # Zero
 # ------------------------------------------------------------------
 
+
 class TestZero:
     def test_forward(self):
         op = Zero((3,), (5,))
@@ -249,6 +265,7 @@ class TestZero:
 # ------------------------------------------------------------------
 # VStack
 # ------------------------------------------------------------------
+
 
 class TestVStack:
     def test_forward(self):
@@ -296,6 +313,7 @@ class TestVStack:
 # HStack
 # ------------------------------------------------------------------
 
+
 class TestHStack:
     def test_forward(self):
         d1 = torch.tensor([2.0, 3.0])
@@ -333,6 +351,7 @@ class TestHStack:
 # ------------------------------------------------------------------
 # BlockDiag
 # ------------------------------------------------------------------
+
 
 class TestBlockDiag:
     def test_forward(self):

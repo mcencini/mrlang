@@ -71,9 +71,7 @@ class LSQR(Solver):
                 u = u / beta
 
             v = A.adjoint(u) - beta * v
-            alpha = torch.sqrt(
-                torch.real(torch.dot(v.flatten(), v.conj().flatten()))
-            )
+            alpha = torch.sqrt(torch.real(torch.dot(v.flatten(), v.conj().flatten())))
             if alpha > 0:
                 v = v / alpha
 

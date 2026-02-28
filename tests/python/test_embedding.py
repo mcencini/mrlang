@@ -1,7 +1,6 @@
 """Tests for the embedding module (PythonOperator inside solver pipelines)."""
 
 import torch
-
 from mrlang.embedding import PythonOperator
 from mrlang.iter import CG
 from mrlang.linop import Diagonal

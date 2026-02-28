@@ -131,5 +131,7 @@ class ScaledLinOp(LinOp):
         return self._alpha * self._op.forward(x)
 
     def adjoint(self, x: torch.Tensor) -> torch.Tensor:
-        alpha_conj = self._alpha.conjugate() if isinstance(self._alpha, complex) else self._alpha
+        alpha_conj = (
+            self._alpha.conjugate() if isinstance(self._alpha, complex) else self._alpha
+        )
         return alpha_conj * self._op.adjoint(x)

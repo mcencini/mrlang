@@ -1,17 +1,15 @@
 """Tests for iterative solvers (CG, LSQR, LSMR, FISTA, ADMM, PowerIteration)."""
 
-import pytest
 import torch
-
-from mrlang.embedding import PythonOperator, PythonSolver
+from mrlang.embedding import PythonSolver
 from mrlang.iter import ADMM, CG, FISTA, LSMR, LSQR, PowerIteration
 from mrlang.linop import Diagonal, Identity
 from mrlang.prox import L1, L2
 
-
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
+
 
 def _make_diagonal_problem(n=64, seed=42):
     """Create a well-conditioned diagonal least-squares problem.
@@ -30,6 +28,7 @@ def _make_diagonal_problem(n=64, seed=42):
 # ------------------------------------------------------------------
 # CG
 # ------------------------------------------------------------------
+
 
 class TestCG:
     def test_identity_solve(self):
@@ -56,6 +55,7 @@ class TestCG:
 # LSQR
 # ------------------------------------------------------------------
 
+
 class TestLSQR:
     def test_identity_solve(self):
         op = Identity()
@@ -79,6 +79,7 @@ class TestLSQR:
 # LSMR
 # ------------------------------------------------------------------
 
+
 class TestLSMR:
     def test_identity_solve(self):
         op = Identity()
@@ -100,6 +101,7 @@ class TestLSMR:
 # ------------------------------------------------------------------
 # FISTA
 # ------------------------------------------------------------------
+
 
 class TestFISTA:
     def test_l2_regularised(self):
@@ -129,6 +131,7 @@ class TestFISTA:
 # ADMM
 # ------------------------------------------------------------------
 
+
 class TestADMM:
     def test_l2_regularised(self):
         """ADMM + L2 should approximate the least-squares solution."""
@@ -141,6 +144,7 @@ class TestADMM:
 # ------------------------------------------------------------------
 # Power Iteration
 # ------------------------------------------------------------------
+
 
 class TestPowerIteration:
     def test_diagonal_eigenvalue(self):
@@ -160,9 +164,11 @@ class TestPowerIteration:
 # PythonSolver embedding
 # ------------------------------------------------------------------
 
+
 class TestPythonSolver:
     def test_custom_solver(self):
         """PythonSolver wraps a user-defined solve function."""
+
         def my_solve(y, x0):
             return y * 0.5
 

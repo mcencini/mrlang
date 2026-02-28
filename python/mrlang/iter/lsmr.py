@@ -78,21 +78,15 @@ class LSMR(Solver):
                 u = u / beta
 
             v = A.adjoint(u) - beta * v
-            alpha = torch.sqrt(
-                torch.real(torch.dot(v.flatten(), v.conj().flatten()))
-            )
+            alpha = torch.sqrt(torch.real(torch.dot(v.flatten(), v.conj().flatten())))
             if alpha > 0:
                 v = v / alpha
 
             # Construct rotation Q_{k-1,2k+1}
             if self._damp > 0:
                 alphahat = torch.sqrt(alphabar**2 + self._damp**2)
-                chat = alphabar / alphahat
-                shat = self._damp / alphahat
             else:
                 alphahat = alphabar
-                chat = torch.ones(1, dtype=y.real.dtype, device=y.device)
-                shat = torch.zeros(1, dtype=y.real.dtype, device=y.device)
 
             rhoold = rho
             rho = torch.sqrt(alphahat**2 + beta**2)
@@ -102,8 +96,7 @@ class LSMR(Solver):
             alphabar = c * alpha
 
             # Construct rotation \bar{Q}_k
-            rhobarold = rhobar
-            zetaold = zetabar
+            rhobarold = rhobar  # noqa: F841
             thetabar = sbar * rho
             rhotemp = cbar * rho
             rhobar = torch.sqrt(rhotemp**2 + thetanew**2)

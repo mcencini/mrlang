@@ -1,7 +1,6 @@
 """Tests for proximal operators."""
 
 import torch
-
 from mrlang.prox import L1, L2
 
 
