@@ -40,7 +40,7 @@ using ProxOpPtr = std::shared_ptr<ProxOp>;
 ///   prox(x) = sign(x) * max(|x| - threshold, 0)
 ///
 /// For complex tensors:
-///   prox(x) = x * max(0, 1 - threshold / max(|x|, eps)) 
+///   prox(x) = x * max(0, 1 - threshold / max(|x|, eps))
 ///           = x / |x| * max(|x| - threshold, 0)   (with safe division)
 class L1Prox : public ProxOp {
 public:

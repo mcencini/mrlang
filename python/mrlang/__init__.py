@@ -14,6 +14,7 @@ subclasses the C++ ``LinOp`` via a pybind11 trampoline.  When a
 
 from mrlang._mrlang_C import basic_ops as _basic_ops
 from mrlang._mrlang_C import linop as _linop
+from mrlang.prox import L1, L2, ProxOp
 
 LinOp = _linop.LinOp
 Identity = _basic_ops.Identity
@@ -24,8 +25,6 @@ Zero = _basic_ops.Zero
 Stack = _basic_ops.Stack
 Concat = _basic_ops.Concat
 BlockDiag = _basic_ops.BlockDiag
-
-from mrlang.prox import L1, L2, ProxOp
 
 __all__ = [
     "LinOp",

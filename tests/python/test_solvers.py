@@ -46,9 +46,7 @@ class TestCG:
     def test_warm_start(self):
         """Starting from a good initial guess should converge faster."""
         op, y, x_true = _make_diagonal_problem()
-        x = CG(op, niter=5).run(
-            y, x0=x_true + 0.01 * torch.randn_like(x_true)
-        )
+        x = CG(op, niter=5).run(y, x0=x_true + 0.01 * torch.randn_like(x_true))
         assert torch.allclose(x, x_true, atol=1e-2)
 
     def test_single_damp_tikhonov(self):

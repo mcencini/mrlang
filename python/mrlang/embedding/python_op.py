@@ -78,9 +78,7 @@ class PythonSolver(Solver):
 
     def __init__(
         self,
-        solve_fn: Callable[
-            [torch.Tensor, torch.Tensor | None], torch.Tensor
-        ],
+        solve_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
     ) -> None:
         super().__init__()
         self._solve_fn = solve_fn
