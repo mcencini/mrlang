@@ -19,14 +19,17 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install torch --index-url https://download.pytorch.org/whl/cu121
 ```
 
-Then install mrlang:
+Then install mrlang (build isolation must be disabled so CMake can find the
+pre-installed libtorch):
 
 ```bash
-pip install mrlang
+pip install "scikit-build-core>=0.10" "pybind11>=2.12"
+pip install --no-build-isolation mrlang
 ```
 
 For development:
 
 ```bash
-pip install -e ".[dev]"
+pip install "scikit-build-core>=0.10" "pybind11>=2.12"
+pip install --no-build-isolation -e ".[dev]"
 ```
