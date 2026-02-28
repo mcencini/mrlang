@@ -436,17 +436,96 @@ These are questions to resolve together before writing code:
 
 ---
 
-## 8. Migration Path from Current Stubs
+## 8. Repository Layout
 
-The current repo has a BART-based prototype (FFTLinOp wrapping `linop_fft_generic_create`,
-`TensorView` wrapping `md_alloc`). The migration to libtorch:
+The repo is organized as follows — all directories below are placeholders
+waiting to be populated once the design questions in Section 7 are resolved.
 
-1. Replace `TensorView` with `torch::Tensor`
-2. Replace BART FFT linop with `torch::fft::fftn` / `torch::fft::ifftn`
-3. Replace `md_alloc` / `md_free` with torch memory management
-4. Update pybind11 bindings to pass `torch::Tensor` ↔ Python `torch.Tensor`
-5. Keep BART as optional submodule for reference algorithms (ESPIRiT, etc.)
-6. Add MATLAB MEX layer
+```
+mrlang/
+├── AGENT.md                    ← This design document
+├── README.md
+├── CMakeLists.txt              ← Top-level CMake (finds libtorch, pybind11)
+├── .gitignore
+│
+├── csrc/                       ← C++ core (libtorch-based)
+│   ├── CMakeLists.txt
+│   ├── include/mrlang/         ← Public headers (LinOp, ProxOp, Solver, …)
+│   ├── core/                   ← Implementations (linop.cpp, prox.cpp, …)
+│   ├── python/                 ← pybind11 bindings
+│   └── matlab/                 ← MEX bindings (future)
+│
+├── python/mrlang/              ← Python package
+│   ├── linop/                  ← Linear operators (FFT, NUFFT, Sense, …)
+│   ├── prox/                   ← Proximal operators (L1, TV, LLR, …)
+│   ├── iter/                   ← Solvers (CG, FISTA, ADMM, IRGNM, …)
+│   ├── models/                 ← DL architectures (PnP, Unrolled, …)
+│   ├── apps/                   ← MRI applications (ESPIRiT, GCC, ROVir, …)
+│   └── io/                     ← I/O (ISMRMRD, …)
+│
+├── matlab/+mrlang/             ← MATLAB package (mirrors Python)
+│   ├── +linop/
+│   ├── +prox/
+│   ├── +iter/
+│   ├── +models/
+│   ├── +apps/
+│   └── +io/
+│
+└── tests/
+    ├── cpp/                    ← C++ unit tests (GoogleTest or Catch2)
+    ├── python/                 ← Python tests (pytest)
+    └── matlab/                 ← MATLAB tests
+```
+
+---
+
+## 8a. How to Use This Document
+
+### Answering the open design questions
+
+The checkboxes in **Section 7** are the decisions that need to be made before
+writing code. There are two ways to record your answers:
+
+**Option A — Edit this file directly** *(recommended for persistent decisions)*
+
+For each question, replace the `[ ]` with `[x]` and add your answer inline.
+For example:
+
+```markdown
+- [x] **BART interop**: Drop BART entirely. Reimplement ESPIRiT/NLINV in
+  libtorch. BART can remain as an optional comparison tool but not a build dep.
+```
+
+This way, decisions live alongside the design and any future agent session
+can read AGENT.md to know the current state of all resolved questions.
+
+**Option B — Answer in the agent session prompt**
+
+When starting a new Copilot agent session, you can paste your answers into the
+prompt directly. For example:
+
+> "Implement the LinOp base class and FFT operator. Design decisions:
+> BART interop = drop; NUFFT = FINUFFT; autograd = yes for all LinOps;
+> batching = automatic leading dims; device = follow tensor."
+
+The agent will use these answers when writing code for that session.
+
+**Recommendation**: Use **Option A** for strategic decisions that affect the
+whole project (architecture, dependencies, scope). Use **Option B** for
+tactical decisions in individual implementation sessions (e.g., "implement
+FFT first, skip MATLAB for now").
+
+### Starting new implementation sessions
+
+Once the design questions are resolved, give the agent a scoped task like:
+
+> "Implement `csrc/include/mrlang/linop.h` and `csrc/core/linop.cpp` with
+> the `LinOp` base class and `FFTLinOp` using `torch::fft::fftn`. Add a
+> basic adjoint consistency test in `tests/cpp/`. Refer to AGENT.md for
+> the API design."
+
+The agent will read AGENT.md, find the resolved design decisions, and
+implement accordingly.
 
 ---
 
