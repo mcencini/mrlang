@@ -1,3 +1,6 @@
+# Compiled C++ extension (build artifact)
+*.so
+
 # Python
 __pycache__/
 *.pyc

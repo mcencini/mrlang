@@ -72,7 +72,25 @@ PYBIND11_MODULE(_mrlang_C, m) {
         .def(py::init<>())
         .def("forward", &LinOp::forward, py::arg("x"))
         .def("adjoint", &LinOp::adjoint, py::arg("x"))
-        .def("normal", &LinOp::normal, py::arg("x"));
+        .def("normal", &LinOp::normal, py::arg("x"))
+        // Operator algebra via Python dunder methods
+        .def_property_readonly("H", [](const std::shared_ptr<LinOp>& self) {
+            return adjoint_op(self);
+        })
+        .def("__matmul__", [](const std::shared_ptr<LinOp>& self,
+                              const std::shared_ptr<LinOp>& other) {
+            return compose_op(self, other);
+        }, py::arg("other"))
+        .def("__add__", [](const std::shared_ptr<LinOp>& self,
+                           const std::shared_ptr<LinOp>& other) {
+            return sum_op(self, other);
+        }, py::arg("other"))
+        .def("__mul__", [](const std::shared_ptr<LinOp>& self, double s) {
+            return scale_op(self, s);
+        }, py::arg("scalar"))
+        .def("__rmul__", [](const std::shared_ptr<LinOp>& self, double s) {
+            return scale_op(self, s);
+        }, py::arg("scalar"));
 
     // --- AdjointLinOp ---
     py::class_<AdjointLinOp, LinOp, std::shared_ptr<AdjointLinOp>>(
@@ -158,7 +176,7 @@ PYBIND11_MODULE(_mrlang_C, m) {
     // --- Stack ---
     py::class_<Stack, LinOp, std::shared_ptr<Stack>>(m_basic, "Stack")
         .def(py::init<std::vector<LinOpPtr>, int64_t>(),
-             py::arg("ops"), py::arg("axis"))
+             py::arg("ops"), py::arg("axis") = 0)
         .def("forward", &Stack::forward, py::arg("x"))
         .def("adjoint", &Stack::adjoint, py::arg("x"))
         .def("ops", &Stack::ops)
@@ -167,7 +185,7 @@ PYBIND11_MODULE(_mrlang_C, m) {
     // --- Concat ---
     py::class_<Concat, LinOp, std::shared_ptr<Concat>>(m_basic, "Concat")
         .def(py::init<std::vector<LinOpPtr>, std::vector<int64_t>, int64_t>(),
-             py::arg("ops"), py::arg("splits"), py::arg("axis"))
+             py::arg("ops"), py::arg("splits"), py::arg("axis") = 0)
         .def("forward", &Concat::forward, py::arg("x"))
         .def("adjoint", &Concat::adjoint, py::arg("x"))
         .def("ops", &Concat::ops)
@@ -178,7 +196,7 @@ PYBIND11_MODULE(_mrlang_C, m) {
     py::class_<BlockDiag, LinOp, std::shared_ptr<BlockDiag>>(
         m_basic, "BlockDiag")
         .def(py::init<std::vector<LinOpPtr>, std::vector<int64_t>, int64_t>(),
-             py::arg("ops"), py::arg("splits"), py::arg("axis"))
+             py::arg("ops"), py::arg("splits"), py::arg("axis") = 0)
         .def("forward", &BlockDiag::forward, py::arg("x"))
         .def("adjoint", &BlockDiag::adjoint, py::arg("x"))
         .def("ops", &BlockDiag::ops)
@@ -231,15 +249,27 @@ PYBIND11_MODULE(_mrlang_C, m) {
     // --- CG ---
     py::class_<CG, Solver, std::shared_ptr<CG>>(m_solvers, "CG")
         .def(py::init([](LinOpPtr A, int niter, double tol,
-                         std::vector<double> damp,
-                         std::vector<LinOpPtr> regs) {
+                         py::object damp, py::object regs) {
+                 // Normalise damp: scalar -> vector
+                 std::vector<double> dv;
+                 if (!damp.is_none()) {
+                     try { dv = damp.cast<std::vector<double>>(); }
+                     catch (...) { dv = {damp.cast<double>()}; }
+                 }
+                 // Normalise regs: single LinOp -> vector
+                 std::vector<LinOpPtr> rv;
+                 if (!regs.is_none()) {
+                     try { rv = regs.cast<std::vector<LinOpPtr>>(); }
+                     catch (...) { rv = {regs.cast<LinOpPtr>()}; }
+                 }
                  return std::make_shared<CG>(
                      std::move(A), niter, tol,
-                     normalise_regs(damp, regs));
+                     normalise_regs(dv, rv));
              }),
-             py::arg("A"), py::arg("niter"), py::arg("tol") = 0.0,
-             py::arg("damp") = std::vector<double>{},
-             py::arg("regs") = std::vector<LinOpPtr>{})
+             py::arg("A"), py::arg("niter") = 50,
+             py::arg("tol") = 1e-6,
+             py::arg("damp") = py::none(),
+             py::arg("regs") = py::none())
         .def("run", &CG::run, py::arg("y"),
              py::arg("x0") = std::nullopt)
         .def("A", &CG::A)
@@ -250,15 +280,25 @@ PYBIND11_MODULE(_mrlang_C, m) {
     // --- LSQR ---
     py::class_<LSQR, Solver, std::shared_ptr<LSQR>>(m_solvers, "LSQR")
         .def(py::init([](LinOpPtr A, int niter, double tol,
-                         std::vector<double> damp,
-                         std::vector<LinOpPtr> regs) {
+                         py::object damp, py::object regs) {
+                 std::vector<double> dv;
+                 if (!damp.is_none()) {
+                     try { dv = damp.cast<std::vector<double>>(); }
+                     catch (...) { dv = {damp.cast<double>()}; }
+                 }
+                 std::vector<LinOpPtr> rv;
+                 if (!regs.is_none()) {
+                     try { rv = regs.cast<std::vector<LinOpPtr>>(); }
+                     catch (...) { rv = {regs.cast<LinOpPtr>()}; }
+                 }
                  return std::make_shared<LSQR>(
                      std::move(A), niter, tol,
-                     normalise_regs(damp, regs));
+                     normalise_regs(dv, rv));
              }),
-             py::arg("A"), py::arg("niter"), py::arg("tol") = 0.0,
-             py::arg("damp") = std::vector<double>{},
-             py::arg("regs") = std::vector<LinOpPtr>{})
+             py::arg("A"), py::arg("niter") = 50,
+             py::arg("tol") = 1e-6,
+             py::arg("damp") = py::none(),
+             py::arg("regs") = py::none())
         .def("run", &LSQR::run, py::arg("y"),
              py::arg("x0") = std::nullopt)
         .def("A", &LSQR::A)
@@ -269,15 +309,25 @@ PYBIND11_MODULE(_mrlang_C, m) {
     // --- LSMR ---
     py::class_<LSMR, Solver, std::shared_ptr<LSMR>>(m_solvers, "LSMR")
         .def(py::init([](LinOpPtr A, int niter, double tol,
-                         std::vector<double> damp,
-                         std::vector<LinOpPtr> regs) {
+                         py::object damp, py::object regs) {
+                 std::vector<double> dv;
+                 if (!damp.is_none()) {
+                     try { dv = damp.cast<std::vector<double>>(); }
+                     catch (...) { dv = {damp.cast<double>()}; }
+                 }
+                 std::vector<LinOpPtr> rv;
+                 if (!regs.is_none()) {
+                     try { rv = regs.cast<std::vector<LinOpPtr>>(); }
+                     catch (...) { rv = {regs.cast<LinOpPtr>()}; }
+                 }
                  return std::make_shared<LSMR>(
                      std::move(A), niter, tol,
-                     normalise_regs(damp, regs));
+                     normalise_regs(dv, rv));
              }),
-             py::arg("A"), py::arg("niter"), py::arg("tol") = 0.0,
-             py::arg("damp") = std::vector<double>{},
-             py::arg("regs") = std::vector<LinOpPtr>{})
+             py::arg("A"), py::arg("niter") = 50,
+             py::arg("tol") = 1e-6,
+             py::arg("damp") = py::none(),
+             py::arg("regs") = py::none())
         .def("run", &LSMR::run, py::arg("y"),
              py::arg("x0") = std::nullopt)
         .def("A", &LSMR::A)
@@ -288,7 +338,7 @@ PYBIND11_MODULE(_mrlang_C, m) {
     // --- FISTA ---
     py::class_<FISTA, Solver, std::shared_ptr<FISTA>>(m_solvers, "FISTA")
         .def(py::init<LinOpPtr, ProxOpPtr, int, double>(),
-             py::arg("A"), py::arg("prox"), py::arg("niter"),
+             py::arg("A"), py::arg("prox"), py::arg("niter") = 100,
              py::arg("step") = 0.0)
         .def("run", &FISTA::run, py::arg("y"),
              py::arg("x0") = std::nullopt)

@@ -340,9 +340,8 @@ torch::Tensor PowerIteration::run(
         x = Mx / Mx_norm;
     }
 
-    // σ_max(A) = sqrt(λ_max(A^H A))
-    double sigma = std::sqrt(std::max(eigenvalue, 0.0));
-    return torch::full({}, sigma,
+    // σ_max(A^H A) = λ_max(A^H A)
+    return torch::full({}, eigenvalue,
                        torch::dtype(torch::kFloat64).device(y.device()));
 }
 
@@ -353,11 +352,11 @@ torch::Tensor FISTA::run(const torch::Tensor& y,
                           std::optional<torch::Tensor> x0) const {
     torch::NoGradGuard no_grad;
 
-    // Step size: 1 / σ_max²(A) if not provided.
+    // Step size: 1 / λ_max(A^H A) if not provided.
     double tau = step_;
     if (tau <= 0.0) {
-        double sigma = PowerIteration(A_, 30).run(y).item<double>();
-        tau = (sigma > 0.0) ? 1.0 / (sigma * sigma) : 1.0;
+        double L = PowerIteration(A_, 30).run(y).item<double>();
+        tau = (L > 0.0) ? 1.0 / L : 1.0;
     }
 
     auto AHy = A_->adjoint(y);
