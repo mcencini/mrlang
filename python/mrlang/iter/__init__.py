@@ -1,21 +1,19 @@
-"""Iterative solvers."""
+"""Iterative solvers — thin wrappers around C++ implementations.
 
-try:
-    from mrlang._mrlang_C import solvers as _solvers
+When ``solver.run(y)`` is called, the entire solver loop (all iterations,
+operator applications, proximal steps) executes in C++ with no return to
+Python until the result is ready.  This is the "fast path" described in
+AGENT.md § 3.4.
+"""
 
-    Solver = _solvers.Solver
-    CG = _solvers.CG
-    LSQR = _solvers.LSQR
-    LSMR = _solvers.LSMR
-    FISTA = _solvers.FISTA
-    PowerIteration = _solvers.PowerIteration
-except ImportError:
-    from mrlang.iter.base import Solver
-    from mrlang.iter.cg import CG
-    from mrlang.iter.fista import FISTA
-    from mrlang.iter.lsmr import LSMR
-    from mrlang.iter.lsqr import LSQR
-    from mrlang.iter.power import PowerIteration
+from mrlang._mrlang_C import solvers as _solvers
+
+Solver = _solvers.Solver
+CG = _solvers.CG
+LSQR = _solvers.LSQR
+LSMR = _solvers.LSMR
+FISTA = _solvers.FISTA
+PowerIteration = _solvers.PowerIteration
 
 __all__ = [
     "Solver",

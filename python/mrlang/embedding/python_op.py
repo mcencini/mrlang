@@ -1,4 +1,31 @@
-"""PythonOperator and PythonSolver — wrappers for user-supplied callables."""
+"""PythonOperator and PythonSolver — user-callable wrappers.
+
+These are the **embedding bridge** classes described in AGENT.md § 3.4.
+They subclass the C++ ``LinOp`` / ``Solver`` base classes via the pybind11
+trampoline mechanism, allowing arbitrary Python callables to participate
+in the mrlang C++ pipeline.
+
+**Fast path vs slow path**:
+
+When a solver uses only native C++ operators (``Diagonal``, ``Stack``, etc.),
+the entire ``.run()`` loop executes in C++ with zero Python round-trips.
+
+When a ``PythonOperator`` is mixed in, the C++ solver still drives the loop,
+but each ``forward()`` / ``adjoint()`` call crosses back into Python via the
+pybind11 trampoline.  This is transparent but slower ("embedding slow path").
+
+Example — fast path (all C++):
+
+    A = mrlang.Diagonal(torch.tensor([1.0, 2.0, 3.0]))
+    x = CG(A, niter=50).run(y)
+    # ↑ entire CG loop runs in C++, no Python round-trips
+
+Example — slow path (Python callback per iteration):
+
+    custom = PythonOperator(forward_fn=my_fwd, adjoint_fn=my_adj)
+    x = CG(custom, niter=50).run(y)
+    # ↑ CG loop in C++, but forward/adjoint cross to Python each iter
+"""
 
 from __future__ import annotations
 
@@ -6,17 +33,15 @@ from collections.abc import Callable
 
 import torch
 
-from mrlang.iter import Solver
-from mrlang.linop import LinOp
+from mrlang._mrlang_C.linop import LinOp
+from mrlang._mrlang_C.solvers import Solver
 
 
 class PythonOperator(LinOp):
-    """Wrap arbitrary Python callables as a :class:`LinOp`.
+    """Wrap arbitrary Python callables as a C++ :class:`LinOp`.
 
-    This is the "low-performance" path: when a ``PythonOperator``
-    participates in a solver loop the C++ runtime calls back into
-    Python at each iteration via the pybind11 trampoline.  Use this for
-    rapid prototyping or to integrate Python code with no C++ equivalent.
+    The C++ solver can call ``forward()`` and ``adjoint()`` on this object;
+    each call crosses back into Python via the pybind11 trampoline.
 
     Parameters
     ----------
@@ -43,7 +68,7 @@ class PythonOperator(LinOp):
 
 
 class PythonSolver(Solver):
-    """Wrap an arbitrary Python callable as a :class:`Solver`.
+    """Wrap an arbitrary Python callable as a C++ :class:`Solver`.
 
     Parameters
     ----------
