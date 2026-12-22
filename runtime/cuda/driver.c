@@ -23,6 +23,7 @@
  */
 
 #include "internal.h"
+#include "puff.h"
 
 
 #include <dlfcn.h>
@@ -30,6 +31,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Bind dlopen and dlsym to their original versions in libdl, so the library
@@ -257,6 +259,26 @@ void *mgpuModuleLoadJIT(void *image, int opt_level) {
               rc);
     goto done;
   }
+  /* The libraries store a kernel's PTX text deflated (_deflate_images in
+   * src/mrlang/_compile.py): "MRZ1", the text's length, the data's length,
+   * a raw deflate stream.  Inflated here, the first time the kernel is used,
+   * and dropped again once the driver has compiled it. */
+  void *key = image;
+  char *text = NULL;
+  if (0 == memcmp(image, "MRZ1", 4)) {
+    const unsigned char *head = (const unsigned char *)image;
+    unsigned long raw = head[4] | head[5] << 8 | head[6] << 16 | (unsigned long)head[7] << 24;
+    unsigned long packed = head[8] | head[9] << 8 | head[10] << 16 | (unsigned long)head[11] << 24;
+    unsigned long want = raw;
+    text = malloc(raw + 1);
+    if (!text || puff((unsigned char *)text, &raw, head + 12, &packed) || raw != want) {
+      free(text);
+      mrlang_cuda_set_error("a kernel's stored PTX text could not be unpacked", 0);
+      goto done;
+    }
+    text[raw] = 0;
+    image = text;
+  }
   static char log[384];
   log[0] = 0;
   if (cu_ModuleLoadDataEx) {
@@ -274,10 +296,12 @@ void *mgpuModuleLoadJIT(void *image, int opt_level) {
              log[0] ? ": " : "", log);
     mrlang_cuda_set_error(what, rc);
     module = NULL;
+    free(text);
     goto done;
   }
+  free(text);
   if (n_images < MAX_IMAGES) {
-    images[n_images].image = image;
+    images[n_images].image = key;
     images[n_images].module = module;
     n_images++;
   }
