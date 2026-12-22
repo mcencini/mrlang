@@ -1,15 +1,20 @@
 // Gradient design on the CPU: the sweep along a k-space path
 // (../design/sweep.h), the nerve models with their adjoints (../design/pns.h)
-// and the reading of forbidden bands (../design/spectrum.h).
+// the reading of forbidden bands (../design/spectrum.h) and the shortest lobe
+// with given moments (../design/lobe.h).
 //
 // A waveform is a few thousand samples and every step of it needs the step
 // before, so a waveform runs on one thread; several waveforms run side by
 // side.  There is no version for cards.
 
+#include "../design/lobe.h"
 #include "../design/pns.h"
+#include "../design/remez.h"
+#include "../design/slr.h"
 #include "../design/spectrum.h"
 #include "../design/sweep.h"
 
+#include <cstdio>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -106,14 +111,15 @@ enum Setting {
 /// Time-optimal gradient along the path through `points` samples (rows of
 /// x y z), under `settings` (see Setting; the path's unit per second for
 /// gradients).  `nerve_kind` is -1 for no nerve model.  `bands` holds
-/// `band_count` rows of f_min, f_max (Hz) and tolerance.  On success `*result`
+/// `band_count` rows of f_min, f_max (Hz) and tolerance.  `grad_cap` is null
+/// or a gradient limit per sample of the path.  On success `*result`
 /// holds the waveform, of `*samples` rows, for mrlang_cpu_design_take, and
 /// `*rounds` the sweeps it took.
 MRLANG_EXPORT const char *mrlang_cpu_design_sweep(const double *path, int64_t points,
-                                                  const double *settings, int nerve_kind,
-                                                  const double *nerve_model, const double *bands,
-                                                  int64_t band_count, void **result,
-                                                  int64_t *samples, int *rounds) {
+                                                  const double *grad_cap, const double *settings,
+                                                  int nerve_kind, const double *nerve_model,
+                                                  const double *bands, int64_t band_count,
+                                                  void **result, int64_t *samples, int *rounds) {
   *result = nullptr;
   *samples = 0;
   *rounds = 0;
@@ -137,6 +143,10 @@ MRLANG_EXPORT const char *mrlang_cpu_design_sweep(const double *path, int64_t po
     Shaping shaping;
     shaping.max_slew = settings[MAX_SLEW];
     shaping.max_grad = settings[MAX_GRAD];
+    shaping.grad_cap = grad_cap;
+    for (int64_t i = 0; grad_cap && i < points; ++i)
+      if (!(grad_cap[i] > 0.0))
+        return "the gradient limit along the path must be positive";
     shaping.dt = settings[RASTER];
     shaping.oversampling = static_cast<long>(settings[OVERSAMPLING]);
     shaping.start_at_zero = settings[START_AT_ZERO] != 0.0;
@@ -181,6 +191,190 @@ MRLANG_EXPORT void mrlang_cpu_design_take(void *result, double *gradient) {
       gradient[3 * i + 2] = (*wave)[i].z;
     }
   delete wave;
+}
+
+/// The shortest lobe with the `moments` of order 0, 1, 2 (T/m s^(order + 1);
+/// NaN for one that is free).  `settings` holds the raster (s), the gradient
+/// and slew limits (T/m, T/m/s), the amplitudes before and after the lobe
+/// (T/m), whether time is counted from the lobe's end (0 or 1), the axis the
+/// nerve model is read on (0, 1, 2; -1 for the largest of the three), the
+/// nerve target, the solves per duration and the steps per solve.
+/// `nerve_kind` is -1 for no nerve model.  On success `*result` holds the
+/// waveform in its x column, of `*samples` rows, for mrlang_cpu_design_take,
+/// and `*iterations` the solver's steps over all the durations tried.
+MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const double *moments,
+                                                 int nerve_kind, const double *nerve_model,
+                                                 void **result, int64_t *samples,
+                                                 int64_t *iterations) {
+  *result = nullptr;
+  *samples = 0;
+  *iterations = 0;
+  Lobe lobe;
+  lobe.dt = settings[0];
+  lobe.max_grad = settings[1];
+  lobe.max_slew = settings[2];
+  lobe.start = settings[3];
+  lobe.end = settings[4];
+  lobe.from_end = settings[5] != 0.0;
+  lobe.axis = static_cast<int>(settings[6]);
+  lobe.pns_target = settings[7];
+  lobe.rounds = static_cast<int>(settings[8]);
+  lobe.iterations = static_cast<int>(settings[9]);
+  if (!(lobe.dt > 0.0) || !(lobe.max_grad > 0.0) || !(lobe.max_slew > 0.0))
+    return "the raster, the gradient limit and the slew limit must be positive";
+  if (std::fabs(lobe.start) > lobe.max_grad || std::fabs(lobe.end) > lobe.max_grad)
+    return "the amplitudes before and after the lobe must be within the gradient limit";
+  if (nerve_kind < -1 || nerve_kind > NerveModel::CHRONAXIE || lobe.axis < -1 || lobe.axis > 2)
+    return "the nerve model is none (-1), SAFE (0) or the chronaxie model (1), on axis 0, 1, 2 or "
+           "any (-1)";
+  if (nerve_kind >= 0 && !(lobe.pns_target > 0.0))
+    return "the nerve target must be positive";
+  for (int order = 0; order < 3; ++order) {
+    lobe.has[order] = !std::isnan(moments[order]);
+    lobe.moment[order] = lobe.has[order] ? moments[order] : 0.0;
+  }
+  const NerveModel model{nerve_kind, nerve_model};
+  if (nerve_kind >= 0)
+    lobe.model = &model;
+  try {
+    const FlushSubnormals flush;
+    std::vector<double> g;
+    if (!shortest_lobe(lobe, &g, iterations))
+      return "no lobe of up to 2 s meets these moments within these limits";
+    auto *const wave = new Wave(g.size());
+    for (size_t i = 0; i < g.size(); ++i)
+      (*wave)[i] = {g[i], 0.0, 0.0};
+    *result = wave;
+    *samples = static_cast<int64_t>(g.size());
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
+/// Root flipping of an SLR pulse: among every subset of the `flippable`
+/// roots (indices into `roots`, pairs of real and imaginary part), the one
+/// whose pulse of `n` samples, scaled to a peak |beta| of `target`, has the
+/// lowest peak.  `*pattern` receives it, bit j for `flippable[j]`, and
+/// `*peak` its peak in rad per sample.
+MRLANG_EXPORT const char *mrlang_cpu_design_root_flip(const double *roots, int64_t count,
+                                                      const int64_t *flippable,
+                                                      int64_t flippable_count, double target,
+                                                      int64_t n, uint64_t *pattern, double *peak) {
+  if (!(target > 0.0 && target < 1.0))
+    return "the target must lie in (0, 1)";
+  if (count < 0 || n < count + 1)
+    return "a pulse has more samples than its beta has roots";
+  if (flippable_count < 0 || flippable_count > 30)
+    return "too many flippable roots for an exhaustive search";
+  try {
+    std::vector<slr::Complex> values(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i)
+      values[static_cast<size_t>(i)] = {roots[2 * i], roots[2 * i + 1]};
+    std::vector<std::size_t> candidates(static_cast<size_t>(flippable_count));
+    for (int64_t j = 0; j < flippable_count; ++j) {
+      if (flippable[j] < 0 || flippable[j] >= count)
+        return "a flippable root is not one of the roots";
+      candidates[static_cast<size_t>(j)] = static_cast<std::size_t>(flippable[j]);
+    }
+    const slr::Best best = slr::lowest_peak(values, candidates, target, static_cast<size_t>(n));
+    *pattern = best.pattern;
+    *peak = best.peak;
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
+/// An equiripple FIR filter of `numtaps` taps by the Parks-McClellan
+/// program, as scipy.signal.remez(numtaps, bands, desired, weight, fs=1) with
+/// type "bandpass": `numbands` bands with edges `bands` (two per band, in
+/// cycles per sample, rising from 0 to at most 0.5), the wanted gain and the
+/// weight of each.  `taps` receives the filter.
+MRLANG_EXPORT const char *mrlang_cpu_design_remez(double *taps, int64_t numtaps,
+                                                  const double *bands, const double *desired,
+                                                  const double *weight, int64_t numbands,
+                                                  int maxiter, int grid_density) {
+  // The checks of SciPy's _sigtools_remez, with its messages.
+  if (numtaps < 3 || numtaps > (1 << 20))
+    return "a filter has at least three taps";
+  if (numbands < 1 || maxiter < 1 || grid_density < 1)
+    return "bands, iterations and grid density are positive counts";
+  double previous = 0.0;
+  for (int64_t k = 0; k < 2 * numbands; ++k) {
+    if (!(bands[k] >= previous))
+      return "Bands must be monotonic starting at zero.";
+    if (bands[k] * 2 > 1.0)
+      return "Band edges should be less than 1/2 the sampling frequency";
+    previous = bands[k];
+  }
+  try {
+    const size_t count = static_cast<size_t>(numbands);
+    std::vector<double> edge(bands, bands + 2 * count), gain(desired, desired + count),
+        weights(weight, weight + count);
+    int niter = 0, ngrid = 0, nfcns = 0;
+    const int error = scipy_remez::pre_remez(
+        taps, static_cast<int>(numtaps), static_cast<int>(numbands), edge.data(), gain.data(),
+        weights.data(), 1, maxiter, grid_density, &niter, &ngrid, &nfcns);
+    static thread_local char said[256];
+    if (error == -1) {
+      std::snprintf(said, sizeof(said),
+                    "Failure to converge at iteration %d, try reducing transition band width.",
+                    niter);
+      return said;
+    }
+    if (error == -2)
+      return "out of memory";
+    if (error == -3) {
+      std::snprintf(said, sizeof(said),
+                    "Band edges are too close together to build the dense frequency grid: it "
+                    "has only %d point(s) but at least %d (one per extremal frequency) are "
+                    "required. Widen the bands, reduce numtaps, or increase grid_density.",
+                    ngrid, nfcns + 1);
+      return said;
+    }
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
+/// The curve a sweep follows through `points` samples of a path (rows of
+/// x y z): its position and its first and second derivative at `count`
+/// places `at`, given as lengths along the polygon through the samples, each
+/// into rows of x y z where the pointer is not null.  `length` receives the
+/// polygon's length, the largest place there is.
+MRLANG_EXPORT const char *mrlang_cpu_design_curve(const double *path, int64_t points,
+                                                  const double *at, int64_t count, double *position,
+                                                  double *first, double *second, double *length) {
+  if (points < 4)
+    return "a path needs at least four samples";
+  try {
+    Wave k(static_cast<size_t>(points));
+    for (int64_t i = 0; i < points; ++i)
+      k[i] = {path[3 * i], path[3 * i + 1], path[3 * i + 2]};
+    for (int64_t i = 1; i < points; ++i)
+      if (!(norm(k[i] - k[i - 1]) > 0.0))
+        return "two neighbouring samples of the path coincide";
+    const Path curve(k);
+    *length = curve.end();
+    const auto store = [](double *rows, int64_t i, const V3 &v) {
+      if (rows) {
+        rows[3 * i] = v.x;
+        rows[3 * i + 1] = v.y;
+        rows[3 * i + 2] = v.z;
+      }
+    };
+    for (int64_t i = 0; i < count; ++i) {
+      const double p = std::min(std::max(at[i], curve.begin()), curve.end());
+      store(position, i, curve.at(p));
+      store(first, i, curve.direction(p));
+      store(second, i, curve.second(p));
+    }
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
 }
 
 /// Read a waveform of `n` samples (rows of x y z) against `count` forbidden

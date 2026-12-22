@@ -266,8 +266,12 @@ def design_library() -> ctypes.CDLL | None:
             signatures = {
                 "pns": [ctypes.c_int, p, p, n, n, d, p],
                 "pns_adjoint": [ctypes.c_int, p, p, p, n, n, d, p],
-                "sweep": [p, n, p, ctypes.c_int, p, p, n, p, p, p],
+                "sweep": [p, n, p, p, ctypes.c_int, p, p, n, p, p, p],
                 "bands": [p, n, d, p, n, p, p, p, p],
+                "curve": [p, n, p, n, p, p, p, p],
+                "lobe": [p, p, ctypes.c_int, p, p, p, p],
+                "root_flip": [p, n, p, n, d, n, p, p],
+                "remez": [p, n, p, p, p, n, ctypes.c_int, ctypes.c_int],
             }
             for name, argtypes in signatures.items():
                 fn = getattr(lib, f"mrlang_cpu_design_{name}")
@@ -361,6 +365,11 @@ def pools_library(kind: str) -> ctypes.CDLL | None:
 def pulse_library(kind: str) -> ctypes.CDLL | None:
     """Sampled pulses (runtime/pulse.h)."""
     return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
+
+
+def trains_library() -> ctypes.CDLL | None:
+    """Refocusing trains (runtime/trains.h), on the host only."""
+    return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:

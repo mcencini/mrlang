@@ -26,6 +26,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
+from mrlang import _encodings  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
     build_library,
@@ -321,6 +322,20 @@ def catalog() -> list[mr.LinearOperator]:
                     for maps in (None, torch.bfloat16):
                         C = mr.Coils(c(*stack), stack[1:], storage=maps)
                         ops.append(C.H @ Ns @ C)
+    # Several sets of maps (mr.Sense(..., sets=True)): a matrix per voxel
+    # from the sets to the coils before the transform; with a phase per set
+    # (simultaneous multislice) the sets are added after it.
+    for ndim in (2, 3):
+        small = (2,) * ndim
+        for mask in (None, r(*small)):
+            A = mr.Sense(c(2, 2, *small), mask=mask, sets=True)
+            ops.extend([A, A.H, A.N])
+            A = _encodings._slices(c(2, 2, *small), (2, *small), mask, c(2, *small))
+            ops.extend([A, A.H, A.N])
+        M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
+        for storage in (None, torch.bfloat16):
+            K = mr.Diagonal(r(*small), (2, *small), storage=storage)
+            ops.append(M.H @ phased(K, (2, *small), ndim) @ M)
     # Wave encoding (mr.Wave): readout zero-filled and transformed, the
     # point-spread function, the phase encodes transformed, the pattern;
     # with a temporal basis (wave shuffling).  Forward, adjoint and normal.

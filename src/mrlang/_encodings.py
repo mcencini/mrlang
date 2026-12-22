@@ -26,6 +26,8 @@ def Sense(  # noqa: N802
     basis: torch.Tensor | None = None,
     storage: torch.dtype | None = None,
     positions: torch.Tensor | None = None,
+    sets: bool = False,
+    slice_phase: torch.Tensor | None = None,
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
@@ -76,11 +78,28 @@ def Sense(  # noqa: N802
         of coefficients of all the bases together.
     storage : ``torch.bfloat16``, optional
         Keeps the maps in half the memory; see ``Multiply``.
+    sets : bool
+        The maps are ``(sets, coils, [z,] y, x)``: several sets of maps
+        (ESPIRiT's second map, or the slices of a simultaneous multislice
+        scan).  The image is ``(sets, [z,] y, x)`` and a coil's samples are
+        the sum over the sets.
+    slice_phase : tensor ``(sets, ...)`` broadcasting over one coil's k-space, optional
+        Cartesian only, implies ``sets``: each set's samples times its own
+        phase before the sets add up (the CAIPI shifts of simultaneous
+        multislice), as bartorch's phase-per-set form.
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
         ``stack=False`` keeps a stack of stars or spirals as the 3-D
         transform it was given as.
     """
+    if sets or slice_phase is not None:
+        if basis is not None or positions is not None:
+            raise ValueError(
+                "sets of maps go with a mask or a trajectory, without a basis"
+            )
+        return _with_sets(
+            maps, image_shape, mask, traj, weights, storage, slice_phase, nufft
+        )
     if maps.dim() not in (3, 4):
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
@@ -442,3 +461,61 @@ def FieldCorrected(  # noqa: N802
 #: (bartorch's FIELD_MAP_BINS: mri-nufft's own choice bins coarsely enough to
 #: change exp(i w t) by up to 5 %).
 FIELD_MAP_BINS = 1024
+
+
+def _with_sets(maps, image_shape, mask, traj, weights, storage, phase, nufft):
+    """``Sense`` with several sets of maps: see ``sets`` and ``slice_phase``.
+
+    bartorch contracts the sets inside its coil loop (src/bartorch/linop/
+    _sense.py, the MAPS dimension; ``_slice_layout`` in _mri.py for the phase
+    per set).  Here the contraction is an operator the compiler has: a
+    matrix per voxel from the sets to the coils (``Mix``), before the
+    transform, so the transform sees the coils and not coils times sets.
+    With a phase per set the sets go through the transform apart, and the
+    matrix that adds them is one row of phases per sample.
+    """
+    from ._shape import Reshape
+
+    if maps.dim() not in (4, 5):
+        raise ValueError(
+            f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"
+        )
+    count, coils, spatial = maps.shape[0], maps.shape[1], tuple(maps.shape[2:])
+    image = (count, *spatial)
+    if image_shape is not None and tuple(image_shape) != image:
+        raise ValueError(
+            f"with {count} sets the image is {image}, not {tuple(image_shape)}"
+        )
+    by_coil = maps.transpose(0, 1).contiguous()  # (coils, sets, *spatial)
+    full = (coils, *spatial)
+    axes = range(1, 1 + len(spatial))
+    if phase is None:
+        M = Mix(by_coil, image, axis=0)
+        if traj is not None:
+            if mask is not None:
+                raise ValueError("a trajectory takes weights, not a mask")
+            nufft.pop("stack", None)
+            return NUFFT(traj, full, weights=weights, **nufft) @ M
+        if weights is not None or nufft:
+            raise ValueError("weights and NUFFT options go with a trajectory")
+        A = FFT(full, axes=axes) @ M
+        return A if mask is None else Sampling(mask, full) @ A
+    if traj is not None or weights is not None or nufft:
+        raise ValueError("a phase per set is for Cartesian sampling")
+    # The sets are added by a matrix of one row, which leaves an axis of
+    # length one where they were; everything up to there is one kernel, and
+    # dropping the axis moves nothing.
+    inner = _slices(by_coil, image, mask, phase, storage)
+    return Reshape(full, inner.oshape) @ inner
+
+
+def _slices(by_coil, image, mask, phase, storage=None) -> LinearOperator:
+    """``Sampling @ Mix(phases) @ FFT @ Coils``: ``(sets, *spatial)`` to
+    ``(coils, 1, *spatial)``."""
+    spatial = tuple(image[1:])
+    C = Coils(by_coil, image, storage=storage)
+    each = C.oshape  # (coils, sets, *spatial)
+    row = torch.broadcast_to(torch.as_tensor(phase).to(by_coil.device), image)
+    row = row.to(torch.complex64).unsqueeze(0).contiguous()
+    A = Mix(row, each, axis=1) @ FFT(each, axes=range(2, 2 + len(spatial))) @ C
+    return A if mask is None else Sampling(mask, A.oshape) @ A

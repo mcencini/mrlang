@@ -292,6 +292,42 @@ limit on the CPU).
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim
 where it is installed.
 
+### Refocusing trains with prescribed echoes: `mr.trains`
+
+BlochSim's `blochsim.trains`, copied whole (kernels in `runtime/trains.h`,
+from its `_trains_cpu.cpp`): an ideal CPMG train of instantaneous pulses,
+forward and inverted, with derivatives, in double precision on the host.
+Angles are in degrees and times in ms, as for `mr.FSE`.
+
+    flip, achieved = mr.trains.prescribed_flips(target, ESP=4.0, T1=900.0, T2=70.0)
+    flip = mr.trains.variable_refocusing_flips(106)       # Busse: 25, 70, 120 degrees
+    flip, slopes = mr.trains.variable_refocusing_flips(106, jacobian=True)
+    te = mr.trains.effective_te(flip, 4.0, T1=1000.0, T2=100.0)
+    centre, te = mr.trains.centre_echo_for_te(60.0, 66, 3.672, max_flip=100.0)
+
+`prescribed_flips` inverts the echo recurrence pulse by pulse: the smallest
+angle that gives each echo asked for, or the nearest one when none does, and
+the echoes it does give. `signal_tangents=` returns exact derivatives along
+directions. `variable_refocusing_flips` solves Busse's prescription (a
+transient, a rise to the centre echo, a linear rise after it) for the lowest,
+centre and last angle asked for; a batch of trains is solved together.
+`effective_te` is the echo time whose T2 decay a train's contrast equals.
+
+Against BlochSim 0.0.37: the kernels give the same numbers bit for bit at
+every instruction level (they are built without fused multiply-adds for
+that), Busse trains agree to 2e-12 degrees. `mr.FSE` with all states plays a
+66-pulse Busse train to the same echoes within 1.4e-7 (it is in single
+precision). Where damped Newton steps stall, BlochSim falls back on SciPy's
+hybrid root finder; here that is MINPACK's `hybrj` written out
+(`mrlang/_hybrid.py`), so SciPy is not needed.
+
+The three functions give a gradient to tensors that require one (echoes
+asked for, first angle, flip angles, the three Busse angles), formed from the
+kernels' own derivatives. Designs on top of the trains, in radians and
+seconds, are in `mr.design`: `busse_train`, `pd_train`, and `fit_busse`,
+which fits the Busse angles with the train simulated in its sequence
+(`docs/design/gradient-design.md`).
+
 ## Priors
 
 `mr.Wavelet(shape, axes, levels, wavelet)` is a compiled orthogonal periodic wavelet
@@ -347,8 +383,94 @@ the measures a scanner limits as functions PyTorch can differentiate:
 g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6,
                            pns_model=model, forbidden_bands=bands)
 peak = mr.design.pns(g, model, 10e-6).norm(dim=-1).max()   # 1 is the limit
+g = mr.design.refine(k, g, max_grad=40e-3, max_slew=150.0, dt=10e-6,
+                     pns_model=model, forbidden_bands=bands)  # shorter
+readout = mr.design.align_adc(k, g, bandwidth=250e3)   # .gradient .start .dwell .samples .k
+flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)   # area, M1 = 0
 ```
 
 The sweep, the nerve models and the band reading are copied from pypulseqpp
-and MRArbGrad and return the same waveform.  The models predict; the
-scanner's own checks decide.  See `docs/design/gradient-design.md`.
+and MRArbGrad and return the same waveform.  `refine` then shortens that
+waveform by gradient descent on its timing, after OPTIKS: 2 to 8 % under a
+nerve model, 9 to 56 % where forbidden bands apply, in seconds.
+`align_adc` plays a readout's waveform slower by the little that makes its
+ADC (samples times dwell, on the ADC raster) cover the wanted section of the
+path exactly, and returns where each sample is taken.  `lobe` is the shortest
+lobe of free shape with given moments (area, first, second) under the same
+limits: the problem GrOpt solves, written from its paper.
+
+For pulses, in tesla:
+
+```python
+b1 = mr.design.slr(math.pi, duration=4e-3, dt=4e-6, time_bandwidth=8.0,
+                   kind="se", root_flip=True)        # 19 uT at its peak, 47 without
+cost = mr.design.rf_power(b1, 4e-6, duration=tr)     # .energy .peak_power .rms
+local = mr.design.sar(b1, vops, 4e-6, drive_per_tesla=k, shim=w).local
+```
+
+```python
+pair = mr.design.min_time_verse(b1, 9.39e-3, dt=2e-6, max_b1=15e-6,
+                                max_grad=40e-3, max_slew=150.0)
+pair.b1, pair.gradient, pair.mean_shift     # shorter, lower, and what it costs off resonance
+```
+
+`slr` is pypulseqpp's Shinnar-Le Roux design (after SigPy): small-tip,
+excitation, spin-echo, inversion and saturation pulses with a least-squares,
+equiripple (linear, minimum or maximum phase) or windowed-sinc profile, and
+root flipping for a lower peak.  `rf_power` and
+`sar` (virtual observation points) are pypulseqpp's checks as PyTorch
+functions, differentiable by the pulse and the shim.  `min_time_verse`
+reshapes a pulse and its gradient together (VERSE) into the shortest pair
+within a peak B1, a gradient and a slew limit, with the path sweep above;
+`verse` plays a pulse under a gradient you give.
+`gslider`, `hadamard` and `recursive_slr` are pypulseqpp's slab pulses with
+phased or signed sub-slices and its trains of pulses with one profile, and
+`multiband` modulates a pulse into several slices with peak-lowering phases.
+`adiabatic` gives hyperbolic-secant, WURST, BIR-4 and GOIA-WURST pulses and
+`half_passages` a pair of adiabatic half passages; `b1_selective` excites a
+band of B1 without a gradient (`b1_gslider` and `b1_hadamard` sign its
+sub-bands) and `bloch_siegert` encodes B1 in the phase.
+`spectral_spatial` excites a slice only within a band of frequencies (water
+and not fat), on an alternating gradient.  `selective_2d` excites a 2-D
+pattern under a gradient you give, such as a spiral from `traj_to_grad`.
+`small_tip` designs a pulse for any pattern at any positions against maps,
+one waveform per transmit channel, and `rf_shim` a static shim:
+
+```python
+b1 = mr.design.small_tip(             # (channels, samples), tesla
+    flip * patch,                     # the flip wanted at each position, rad
+    gradient, dt, positions,          # (samples, 3) T/m, s, (points, 3) m
+    maps=maps,                        # (channels, points): what each channel reaches
+    off_resonance=f0,                 # Hz per position
+    regularization=30.0,              # the pulse's power against the error
+)
+weights = mr.design.rf_shim(maps, mask, target=1.0)   # (channels,)
+pulse = mr.design.spokes(             # slice-selective, flip evened over the channels
+    flip, maps, fov, thickness, max_grad=40e-3, max_slew=150.0, count=3)
+pulse.b1, pulse.gradient              # (channels, samples) T, (samples, 3) T/m
+```
+
+`small_tip` is `mr.cg` on the small-tip response of `mr.spinors`: the
+simulator is the model, so the design follows what the simulator plays.
+`large_tip` continues from there for large flips: `mr.adam` on the simulated
+magnetization, with a peak limit and a power weight.
+
+`tune` raises a score by the numbers of a block (angles, times, a whole train
+of angles) within bounds and limits, against a simulation of the sequence,
+usually the steady state of a TR that repeats forever:
+
+```python
+def score(p):
+    tr = mr.Train().pulse(p["flip"]).wait(2e-3).sample().wait(8e-3).spoil()
+    return mr.EPGSequence(tr, repetitions="auto")(T1, T2).abs().sum()
+
+best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})   # the Ernst angle
+```
+
+The descent is `mr.adam`; `limits=` holds what must stay at or under 1 (a
+pulse's power over its limit), and the result is the best that holds them.
+`starts=8` runs the descent from eight points spread over the bounds and keeps
+the best, for scores with several optima (the phase increment of RF spoiling).
+
+The models predict; the scanner's own checks decide.  See
+`docs/design/gradient-design.md`.
