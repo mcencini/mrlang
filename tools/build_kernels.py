@@ -74,14 +74,15 @@ def catalog() -> list[mr.LinearOperator]:
                     for make in (c, r):
                         add(mr.Mix(make(2, 2, *shape[axis + 1 :]), shape, axis=axis))
         # Wavelet steps (so any transform at least runs step by step), and
-        # whole transforms over the trailing 1 to 3 axes, 1 to 4 levels.  The
-        # filters are data: every wavelet shares these kernels.
-        big = (16,) * rank
+        # whole transforms over the trailing 1 to 3 axes, 1 to 6 levels (BART's
+        # default is 5 at 256 and 6 at 512).  The filters are data: every
+        # wavelet shares these kernels.
+        big = (64,) * rank
         bank = torch.zeros(2, 2)
         for axis in range(rank):
             add(mr.Dwt(big, axis, big, bank))
         for naxes in range(1, min(rank, 3) + 1):
-            for levels in range(1, 5):
+            for levels in range(1, 7):
                 add(
                     mr.Wavelet(
                         big,

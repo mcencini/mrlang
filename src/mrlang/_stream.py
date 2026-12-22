@@ -404,14 +404,14 @@ class Choice:
         return self.slabs == 1 and not self.host and not self.input_on_host
 
 
-def choose(split: Split, input_device: torch.device) -> Choice:
+def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choice:
     s = _SETTINGS.get()
     device = _device(torch.device(s.device) if s.device else input_device)
     solve = _SOLVE.get()
     if solve is not None and solve.device != device:
         solve = None
     if solve is not None:
-        key = (id(split), input_device, s)
+        key = (id(split), input_device, s, lock)
         if key in solve.choices:
             return solve.choices[key]
     host = [w for w in split.weights() if w.device != device]
@@ -426,7 +426,10 @@ def choose(split: Split, input_device: torch.device) -> Choice:
     # its crossings overlap the arithmetic without the user asking.
     # (Not with ``streams=1``, which asks for no overlap.)
     if device.type == "cuda" and s.streams != 1:
-        pinned = all(_lock(w) for w in host)
+        if lock:
+            pinned = all(_lock(w) for w in host)
+        else:  # only describing the plan: nothing is locked for that
+            pinned = all(w.is_pinned() or w.is_contiguous() for w in host)
     else:
         pinned = all(w.is_pinned() for w in host)
     overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
@@ -481,7 +484,7 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
     if split is None:
         return []
     try:
-        c = choose(split, device)
+        c = choose(split, device, lock=False)
     except Exception as err:  # no such device here
         return [f"  memory: not planned ({err})"]
     kept = f"{c.headroom:.0%} of {_mib(c.free)} free is kept as headroom"
@@ -494,7 +497,7 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
         ]
     where = []
     if c.host:
-        locked = "page-locked" if all(w.is_pinned() for w in c.host) else "pageable"
+        locked = "page-locked" if c.streams == 2 else "pageable"
         where.append(
             f"{len(c.host)} weight array(s) stay in {locked} host memory and cross a slab at a time"  # noqa: E501
         )
