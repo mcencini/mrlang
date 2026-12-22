@@ -243,7 +243,7 @@ def test_compiled_low_rank_matches_eigh(device, shape, axes, joint, block, monke
     from mrlang import _priors
 
     if _priors.low_rank_library(device) is None:
-        pytest.skip("the module is not built: tools/build_low_rank.py")
+        pytest.skip("the module is not built: tools/build_modules.py")
     monkeypatch.setattr(_priors, "_COMPILED_UP_TO", {"cpu": 48, "cuda": 48})
     x = cplx(*shape).to(device)
     x[..., : shape[-1] // 2] *= 30  # singular values far apart
