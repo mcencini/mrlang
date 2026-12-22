@@ -113,3 +113,7 @@ now and their plan lines say so; `mr.Grad` (total variation) is compiled.
 frames). For `E = mask @ basis @ F @ C`, `E.N` never forms the frames: mask
 and basis collapse once into a matrix per k-space sample and the normal
 operator is one fused kernel on coefficient images (`tests/bench_subspace.py`).
+
+`mr.varpro(M, images, x0)` fits an image series with the complex amplitude
+solved in closed form per voxel (variable projection), so proton density and
+receive phase never enter the iteration.

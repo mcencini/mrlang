@@ -120,3 +120,60 @@ def gauss_newton(
         if callback is not None:
             callback(i, x)
     return x
+
+
+def varpro(
+    model: SignalModel,
+    images: torch.Tensor,
+    x0: torch.Tensor,
+    *,
+    iters: int = 10,
+    cg_iters: int = 10,
+    lam: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fit parameter maps to an image series with the complex amplitude
+    solved in closed form (variable projection).
+
+    ``images`` is ``(contrasts, *spatial)`` and ``model`` predicts the series
+    for unit amplitude (for BlochSim, a ``ModelOperator`` with
+    ``amplitude=False``).  A signal model is linear in its amplitude, so for
+    any parameters the best amplitude per voxel is ``a = <s, y> / <s, s>``;
+    only the remaining parameters are iterated on, by Gauss-Newton on the
+    projected residual (Kaufman's approximation of its Jacobian).  Proton
+    density and receive phase never enter the iteration and need no starting
+    value.  Returns the parameters and the amplitude map.
+    """
+    y = images.to(torch.complex64)
+    x = x0.clone()
+    tiny = torch.finfo(torch.float32).tiny
+
+    def amplitude(s: torch.Tensor) -> torch.Tensor:
+        return (s.conj() * y).sum(0) / (s.abs() ** 2).sum(0).clamp_(min=tiny)
+
+    for _ in range(iters):
+        s = model(x)  # (contrasts, *spatial)
+        norm = (s.abs() ** 2).sum(0).clamp_(min=tiny)
+        a = (s.conj() * y).sum(0) / norm
+        J = model.linearize(x)
+
+        def project(v: torch.Tensor, s=s, norm=norm) -> torch.Tensor:
+            return v - s * ((s.conj() * v).sum(0) / norm)
+
+        # Each voxel's step does not depend on the size of its amplitude, so
+        # the system is written for a unit-modulus amplitude: voxels with
+        # weak signal then converge as fast as the others.
+        size = a.abs().clamp_(min=tiny)
+        unit = a / size
+
+        def jac(d: torch.Tensor, J=J, unit=unit, project=project) -> torch.Tensor:
+            return project(unit * J(d))
+
+        def jac_h(v: torch.Tensor, J=J, unit=unit, project=project) -> torch.Tensor:
+            return J.H(unit.conj() * project(v))
+
+        rhs = jac_h((y - a * s) / size)
+        if lam:
+            rhs.sub_(x - x0, alpha=lam)
+        d = cg(lambda v: jac_h(jac(v)), rhs, lam=lam, iters=cg_iters)
+        x = x + d.to(x.dtype)
+    return x, amplitude(model(x))

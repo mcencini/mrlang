@@ -856,3 +856,21 @@ def test_subspace_normal_never_forms_the_frames(device):
     assert rel(E.H(frames), want) < 5e-6 and "1 fused kernel" in E.H.plan(device)
     rec = mr.cg(E.N, E.H(E(coeffs)), lam=1e-4, iters=40)
     assert rel(E(rec), E(coeffs)) < 1e-2
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_amplitude_in_closed_form_by_variable_projection(device):
+    g = torch.Generator().manual_seed(111)
+    shape, te = (10, 12), torch.tensor([10.0, 30.0, 50.0, 80.0, 120.0, 200.0])
+
+    def model(x):  # (..., [rate]) -> (..., echoes), unit amplitude
+        return torch.exp(-x * te.to(x.device) / 100.0).to(torch.complex64)
+
+    rate = (0.5 + 2 * torch.rand(*shape, 1, generator=g)).to(device)
+    amp = torch.randn(shape, dtype=torch.complex64, generator=g).to(device) * 5
+    M = mr.SignalModel(model)
+    images = amp * M(rate)
+    start = torch.full((*shape, 1), 1.0, device=device)
+    fit, a = mr.varpro(M, images, start, iters=10, cg_iters=5)
+    assert rel(fit, rate) < 1e-3
+    assert rel(a, amp) < 1e-3

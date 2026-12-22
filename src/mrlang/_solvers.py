@@ -20,6 +20,11 @@ def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.vdot(a.flatten(), b.flatten()).real
 
 
+def _ratio(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """a / b, and zero where b is zero (a converged system), on the device."""
+    return torch.where(b > 0, a / b, torch.zeros_like(a))
+
+
 def cg(
     normal: Operator,
     b: torch.Tensor,
@@ -54,12 +59,12 @@ def cg(
         q = normal(p)
         if lam:
             q.add_(p, alpha=lam)
-        alpha = rs / _dot(p, q)
+        alpha = _ratio(rs, _dot(p, q))
         x.addcmul_(p, alpha)
         r.addcmul_(q, -alpha)
         del q
         rs_new = _dot(r, r)
-        p.mul_(rs_new / rs).add_(r)
+        p.mul_(_ratio(rs_new, rs)).add_(r)
         rs = rs_new
     return x
 
