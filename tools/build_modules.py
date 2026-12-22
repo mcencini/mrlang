@@ -1,5 +1,6 @@
 """Build the hand-written modules: the locally-low-rank prior
-(runtime/low_rank.h) and the solvers (runtime/solvers.h).  Each is one small
+(runtime/low_rank.h), wavelets of any size (runtime/wavelet.h) and the solvers
+(runtime/solvers.h).  Each is one small
 library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
 for CUDA.
 
@@ -19,7 +20,7 @@ import sys
 from build_nufft import ROOT, run
 from mrlang._compile import CPU_LEVELS
 
-MODULES = ("low_rank", "solvers")
+MODULES = ("low_rank", "solvers", "wavelet")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
@@ -55,6 +56,7 @@ def main() -> None:
                 "-fopenmp",
                 "-ffp-contract=fast",
                 "-fno-math-errno",
+                "-Wno-psabi",  # vectors are only passed inside the library
                 f"-march={level}",
             ]
             run([cxx, *FLAGS, *fast, "-c", src, "-o", obj])

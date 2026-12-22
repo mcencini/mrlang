@@ -14,6 +14,7 @@ import math
 
 import torch
 
+from ._autograd import apply_live, live
 from ._linop import LinearOperator, form, resolved
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel, runtime
@@ -304,17 +305,20 @@ class _Apply(torch.autograd.Function):
         return _run(op, x)
 
     @staticmethod
-    def jvp(ctx, tangent, _):
-        return _Apply.apply(tangent, ctx.op)
-
-    @staticmethod
     def backward(ctx, grad):
         # For y = A x and a real loss, the gradient with respect to x in
         # PyTorch's convention is A^H applied to the gradient with respect to y.
         return _Apply.apply(grad, ctx.op.H), None
 
+    @staticmethod
+    def jvp(ctx, tangent, _):
+        # A linear operator is its own derivative.
+        return None if tangent is None else _Apply.apply(tangent, ctx.op)
+
 
 def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     if tuple(x.shape) != tuple(op.ishape):
         raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
+    if torch.is_grad_enabled() and live(op):
+        return apply_live(op, x)
     return _Apply.apply(x, op)

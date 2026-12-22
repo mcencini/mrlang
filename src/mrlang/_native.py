@@ -1,4 +1,5 @@
-"""Operators as programs for the C++ solvers (runtime/solvers.h).
+"""Operators, priors and solver state as the C++ solvers take them
+(runtime/solvers.h, whose structures the classes here mirror).
 
 ``Program`` turns what the planner decided to run for one application of an
 operator into a list of steps between numbered buffers.  Compiled kernels are
@@ -9,18 +10,21 @@ function, an operator the memory planner runs in slabs) is a callback here.
 from __future__ import annotations
 
 import ctypes
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _apply, _stream
+from . import _apply, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
+from ._autograd import plain
 from ._linop import LinearOperator
 from ._linop import resolved as _resolved
+from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
 KERNEL, HOST, SCALE, ADD = range(4)
 INPUT, OUTPUT = -1, -2
-MAX_ARGS = 160
+MAX_ARGS, MAX_RANK = 160, 8
 
 
 class Step(ctypes.Structure):
@@ -60,40 +64,86 @@ def _memref(t: torch.Tensor) -> list[int]:
     return [ptr, ptr, 0, *t.shape, *t.stride()]
 
 
-class Program:
-    """``op``, an operator or a function of a tensor, as steps between
-    ``buffers``: the solver's own arrays, which come first, and the
-    intermediate ones, which are added here.  Make it inside
-    ``_stream.reserve``, where the planner knows the solver's share of the
-    memory."""
+class Pool:
+    """The arrays of a solve, by the numbers the steps name them with.  All
+    programs of a solve share one, and with it the intermediate arrays, since
+    they never run at the same time."""
 
-    def __init__(self, op, buffers: list[torch.Tensor]) -> None:
-        self.device = buffers[0].device
+    def __init__(self, buffers: Sequence[torch.Tensor]) -> None:
         self.buffers = list(buffers)
+        self.device = self.buffers[0].device
+        self.free: list[int] = []
+        self.error: BaseException | None = None
+        self._pointers = None
+
+    def add(self, t: torch.Tensor) -> int:
+        self.buffers.append(t)
+        return len(self.buffers) - 1
+
+    def new(self, shape) -> int:
+        shape = tuple(shape)
+        return self.add(torch.empty(shape, dtype=torch.complex64, device=self.device))
+
+    def temporary(self, shape) -> int:
+        """A buffer for ``shape``: a free one of that size, or a new one."""
+        size = torch.Size(shape).numel()
+        for i, b in enumerate(self.free):
+            if self.buffers[b].numel() == size:
+                del self.free[i]
+                self.buffers[b] = self.buffers[b].view(tuple(shape))
+                return b
+        return self.new(shape)
+
+    def pointers(self):
+        """The addresses, once every array has been added."""
+        if self._pointers is None or len(self._pointers) != len(self.buffers):
+            self._pointers = (ctypes.c_void_p * len(self.buffers))(
+                *[b.data_ptr() for b in self.buffers]
+            )
+        return self._pointers
+
+    def guard(self, call: Callable) -> int:
+        """Run a callback of the C++ loop.  An error stops the loop, and is
+        raised again when that has returned."""
+        try:
+            with torch.no_grad():
+                call()
+            return 0
+        except BaseException as error:
+            self.error = error
+            return 1
+
+    def finish(self, result):
+        """Raise what went wrong in a loop that returned ``result``."""
+        if self.error is not None:
+            raise self.error
+        if self.device.type == "cuda":
+            said = runtime("cuda").mrlang_cuda_last_error().decode()
+            if said:
+                raise RuntimeError(f"mrlang CUDA kernel failed: {said}")
+        if result < 0:
+            raise RuntimeError("a pass of the solver failed or could not be launched")
+        return result
+
+
+class Program:
+    """``op``, an operator or a function of a tensor, as steps between the
+    arrays of ``pool``: the solver's own, and the intermediate ones, which are
+    added here.  Make it inside ``_stream.reserve``, where the planner knows
+    the solver's share of the memory."""
+
+    def __init__(self, op, pool: Pool) -> None:
+        self.pool, self.device = pool, pool.device
         self.steps: list[Step] = []
         self.calls: dict[int, Callable] = {}  # the host's steps, by number
-        self.error: BaseException | None = None
+        self.why: list[str] = []  # there are any
         self._kept: list = [op]  # what the steps point into
-        self._free: list[int] = []
         if isinstance(op, LinearOperator):
             self._add(op, INPUT, OUTPUT)
         else:
-            self._host(op, INPUT, OUTPUT)
+            self._host(op, INPUT, OUTPUT, "a Python function")
 
     # --- building ---------------------------------------------------------------
-
-    def _temporary(self, shape) -> int:
-        """A buffer for ``shape``: a free one of that size, or a new one."""
-        size = torch.Size(shape).numel()
-        for i, b in enumerate(self._free):
-            if self.buffers[b].numel() == size:
-                del self._free[i]
-                self.buffers[b] = self.buffers[b].view(tuple(shape))
-                return b
-        self.buffers.append(
-            torch.empty(tuple(shape), dtype=torch.complex64, device=self.device)
-        )
-        return len(self.buffers) - 1
 
     def _add(self, op: LinearOperator, x: int, y: int) -> None:
         if isinstance(op, _Block) and op.iaxis is None and op.oaxis is None:
@@ -101,18 +151,20 @@ class Program:
             return
         split = _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:
-            self._host(lambda v, op=op: _apply._run(op, v), x, y)
+            self._host(
+                lambda v, op=op: _apply._run(op, v), x, y, f"{op!r} runs in slabs"
+            )
             return
         plan = _apply._plan(op, self.device)
         last, at = len(plan.steps) - 1, x
         for i, step in enumerate(plan.steps):
-            to = y if i == last else self._temporary(step.op.oshape)
+            to = y if i == last else self.pool.temporary(step.op.oshape)
             if step.op is op or not isinstance(step.op, _Block):
                 self._one(step, at, to)
             else:
                 self._add(step.op, at, to)
             if at >= 0 and i:
-                self._free.append(at)
+                self.pool.free.append(at)
             at = to
 
     def _one(self, step, x: int, y: int) -> None:
@@ -122,7 +174,7 @@ class Program:
         elif isinstance(op, _Scale) and isinstance(op.value, float):
             self._combine(SCALE, op.value, x, y, op.ishape)
         elif _apply._native(op):
-            self._host(op._apply_native, x, y)
+            self._host(op._apply_native, x, y, repr(op))
         else:
             self._kernel(step, x, y)
 
@@ -136,7 +188,8 @@ class Program:
                 self._host(
                     lambda v, a=factor, t=term: _apply._run(t, v) * a,
                     x,
-                    to := y if first else self._temporary(op.oshape),
+                    to := y if first else self.pool.temporary(op.oshape),
+                    "a complex factor",
                 )
                 factor = 1.0
             elif isinstance(term, Identity):
@@ -144,11 +197,11 @@ class Program:
                 first = False
                 continue
             else:
-                to = y if first else self._temporary(op.oshape)
+                to = y if first else self.pool.temporary(op.oshape)
                 self._add(term, x, to)
             if not first:
                 self._combine(ADD, factor, to, y, op.oshape)
-                self._free.append(to)
+                self.pool.free.append(to)
             elif factor != 1.0:
                 self._combine(SCALE, factor, y, y, op.oshape)
             first = False
@@ -179,14 +232,17 @@ class Program:
         slot = len(args)
         args += [0, 0, 0, *like_y.shape, *like_y.stride()]
         if len(args) > MAX_ARGS:
-            self._host(lambda v: _apply._run(op, v), x, y)
+            self._host(
+                lambda v: _apply._run(op, v), x, y, f"{op!r} takes too many arrays"
+            )
             return
         packed = (ctypes.c_int64 * len(args))(*args)
         self._kept += [packed, step]
         fn = ctypes.cast(step.fn, ctypes.c_void_p)
         self.steps.append(Step(fn, packed, 0.0, 0, KERNEL, len(args), slot, x, y, 0))
 
-    def _host(self, call: Callable, x: int, y: int) -> None:
+    def _host(self, call: Callable, x: int, y: int, why: str) -> None:
+        self.why.append(why)
         self.calls[len(self.steps)] = call
         self.steps.append(Step(None, None, 0.0, 0, HOST, 0, 0, x, y, 0))
 
@@ -197,38 +253,495 @@ class Program:
         """Whether the loop runs without coming back to Python."""
         return not self.calls
 
-    def _call(self, _context, step: int, x: int, y: int) -> int:
-        try:
-            with torch.no_grad():
-                out = self.calls[step](self.buffers[x])
-                if out is not self.buffers[y]:
-                    self.buffers[y].copy_(out)
-            return 0
-        except BaseException as error:  # raised again when the loop has stopped
-            self.error = error
-            return 1
+    def rebind(self, old: torch.Tensor, new: torch.Tensor) -> None:
+        """Use the array ``new`` where a kernel uses ``old``, of the same shape
+        and strides, from the next run on."""
+        if (old.shape, old.stride(), old.dtype) != (new.shape, new.stride(), new.dtype):
+            raise ValueError(
+                "an array can only be replaced by one laid out the same way"
+            )
+        was, now = old.data_ptr(), new.data_ptr()
+        for step in self.steps:
+            for i in range(step.count):
+                if step.args[i] == was:
+                    step.args[i] = now
+        self._kept.append(new)
 
     def struct(self) -> _Program:
-        """The C view, valid as long as this object is."""
+        """The C view, valid as long as this object is.  Made once all the
+        programs of the pool are."""
+        calls, pool = self.calls, self.pool
+
+        # Not a method: a callback that refers to its owner is a cycle, and the
+        # arrays of the solve would wait for Python's garbage collector.
+        def host(_context, step: int, x: int, y: int) -> int:
+            def call() -> None:
+                out = calls[step](pool.buffers[x])
+                if out is not pool.buffers[y]:
+                    pool.buffers[y].copy_(out)
+
+            return pool.guard(call)
+
         self._steps = (Step * len(self.steps))(*self.steps)
-        self._pointers = (ctypes.c_void_p * len(self.buffers))(
-            *[b.data_ptr() for b in self.buffers]
-        )
-        # The callback refers back to this object: dropped again in `finish`.
-        self._callback = _HOST(self._call)
+        self._callback = _HOST(host)
         return _Program(
-            self._steps, self._pointers, self._callback, None, len(self.steps)
+            self._steps, pool.pointers(), self._callback, None, len(self.steps)
         )
 
-    def finish(self, result: int) -> int:
-        """Raise what went wrong in a loop that returned ``result``."""
-        self._callback = None
-        if self.error is not None:
-            raise self.error
-        if self.device.type == "cuda":
-            said = _apply.runtime("cuda").mrlang_cuda_last_error().decode()
-            if said:
-                raise RuntimeError(f"mrlang CUDA kernel failed: {said}")
-        if result < 0:
-            raise RuntimeError("a CUDA pass of the solver could not be launched")
-        return result
+
+# --- proximal steps -------------------------------------------------------------------
+
+
+class Layout(ctypes.Structure):
+    _fields_ = [
+        ("kept", ctypes.c_int64 * 2),
+        ("kept_stride", ctypes.c_int64 * 2),
+        ("joint", ctypes.c_int64 * 2),
+        ("joint_stride", ctypes.c_int64 * 2),
+    ]
+
+
+def layout(shape: Sequence[int], joint: Sequence[int]) -> Layout | None:
+    """How to walk a contiguous array of ``shape`` in groups of the entries
+    along the axes ``joint``; None when that takes more than two loops each."""
+    joint = {a % len(shape) for a in joint}
+    runs: list[list[int]] = []  # [joint or not, size, stride], innermost first
+    stride = 1
+    for a in reversed(range(len(shape))):
+        if shape[a] != 1:
+            if runs and runs[-1][0] == (a in joint):
+                runs[-1][1] *= shape[a]
+            else:
+                runs.append([a in joint, shape[a], stride])
+        stride *= shape[a]
+    out = Layout()
+    for name, which in (("kept", False), ("joint", True)):
+        found = [r[1:] for r in runs if r[0] == which][::-1]
+        if len(found) > 2:
+            return None
+        found = [[1, 0]] * (2 - len(found)) + found
+        for i, (size, step) in enumerate(found):
+            getattr(out, name)[i] = size
+            getattr(out, name + "_stride")[i] = step
+    return out
+
+
+class Prox(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("rank", ctypes.c_int32),
+        ("weight", ctypes.c_double),
+        ("size", ctypes.c_int64),
+        ("layout", Layout),
+        ("function", ctypes.c_void_p),
+        ("table", ctypes.POINTER(ctypes.c_int64)),
+        ("shape", ctypes.c_int64 * MAX_RANK),
+        ("whole", ctypes.c_int64 * MAX_RANK),
+        ("steps", ctypes.c_void_p),
+        ("back", ctypes.c_void_p),
+        ("count", ctypes.c_int64),
+        ("filters", ctypes.POINTER(ctypes.c_float)),
+        ("taps", ctypes.c_int32),
+        ("modes", ctypes.c_int32 * 2),
+        ("shifts", ctypes.POINTER(ctypes.c_int64)),
+        ("shift_count", ctypes.c_int64),
+        ("block", ctypes.c_int32),
+        ("coefficients", ctypes.c_int32),
+        ("point", ctypes.c_void_p),
+    ]
+
+
+(
+    PROX_HOST,
+    PROX_SOFT,
+    PROX_SCALE,
+    PROX_CLAMP,
+    PROX_LOW_RANK,
+    PROX_WAVELET,
+    PROX_TANGENT,
+) = range(7)
+
+
+class ProxStep:
+    """The proximal step of ``prior``, a prior or a function ``prox(v, step)``,
+    on arrays of ``shape``.  The library's own priors run in C++; anything
+    else, a subclass of them included, is called back.
+
+    ``turns`` applications are planned for, the first of which may be left out
+    (``skip``).  ``coefficients`` is an array of the pool for those of a
+    wavelet prior (``coefficients(prior, shape)`` says how large).
+    """
+
+    def __init__(
+        self, prior, shape, pool: Pool, turns=1, skip=False, coefficients=-1
+    ) -> None:
+        from . import priors as P
+
+        self.prior, self.shape, self.kind = prior, tuple(shape), pool.device.type
+        self.call = getattr(prior, "prox", prior)
+        self.why = "" if hasattr(prior, "prox") else "a function"
+        self.c = c = Prox()
+        c.size = math.prod(self.shape)
+        c.rank = len(self.shape)
+        kind = type(prior)
+        if kind in (P.L1, P.TotalVariation):
+            joint = prior.joint_axes if kind is P.L1 else prior._joint(c.rank)
+            self._soft(PROX_SOFT, joint)
+        elif kind is P.Tangent:
+            self._soft(PROX_TANGENT, prior.joint_axes)
+            c.point = prior.point.data_ptr()
+        elif kind is P.L2:
+            c.kind = PROX_SCALE
+        elif kind is P.NonNegative:
+            c.kind = PROX_CLAMP
+        elif kind is P.LocallyLowRank:
+            self._low_rank(turns, skip, coefficients)
+        elif kind is P.Wavelet:
+            self._wavelet(turns, skip, coefficients)
+        elif not self.why:
+            self.why = "its proximal step is Python code"
+        if c.kind != PROX_HOST:
+            c.weight = plain(getattr(prior, "weight", 0.0)) * (c.weight or 1.0)
+
+    @property
+    def native(self) -> bool:
+        return self.c.kind != PROX_HOST
+
+    def _soft(self, kind: int, joint, shape=None) -> None:
+        found = layout(shape or self.shape, joint)
+        if found is None:
+            self.why = "its joint axes alternate with the others too often"
+        else:
+            self.c.kind, self.c.layout = kind, found
+
+    def _draws(self, turns: int, skip: bool, draw: Callable[[], list[int]]) -> None:
+        """The random shifts of every application, drawn ahead."""
+        axes = [a % self.c.rank for a in self.prior.axes]
+        table = (ctypes.c_int64 * (turns * self.c.rank))()
+        for i in range(int(skip), turns):
+            for a, s in zip(axes, draw(), strict=True):
+                table[i * self.c.rank + a] = s
+        self.c.shifts, self.c.shift_count = table, turns
+
+    def _low_rank(self, turns: int, skip: bool, room: int) -> None:
+        prior, c = self.prior, self.c
+        kind = self.kind
+        block, sizes, weight = prior._grid(self.shape)
+        whole = all(self.shape[a] == n for a, n in zip(prior.axes, sizes, strict=True))
+        table = _priors._low_rank_table(
+            self.shape, kind, block, prior.axes, prior.joint_axes
+        )
+        if not whole or table is None or c.rank > MAX_RANK:
+            self.why = (
+                "blocks do not divide the image"
+                if not whole
+                else "its blocks are too large for the compiled shrinkage"
+            )
+            return
+        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
+        c.kind, c.block = PROX_LOW_RANK, block[0]
+        c.function = ctypes.cast(fn, ctypes.c_void_p)
+        c.table = table
+        c.weight = plain(weight / prior.weight) if prior.weight else 1.0
+        c.coefficients = room if prior.overlapping else -1
+        if prior.randshift and not prior.overlapping:
+            self._draws(turns, skip, lambda: [-s for s in prior._shifts(block)])
+
+    def _wavelet(self, turns: int, skip: bool, coefficients: int) -> None:
+        prior, c = self.prior, self.c
+        lib = wavelet_library(self.kind)
+        W = prior.wavelet(self.shape)
+        if c.rank > MAX_RANK or lib is None:
+            self.why = "it has too many axes" if lib else "its module is not built"
+            return
+        self._soft(PROX_WAVELET, prior.joint_axes, W.oshape)
+        if c.kind == PROX_HOST:
+            return
+        fn = getattr(lib, f"mrlang_{self.kind}_wavelet")
+        c.function = ctypes.cast(fn, ctypes.c_void_p)
+        c.shape[: c.rank], c.whole[: c.rank] = self.shape, W.oshape
+        c.steps, c.back, c.count = *map(ctypes.addressof, (W.steps, W.back)), len(
+            W.steps
+        )
+        c.filters, c.taps, c.modes[:] = W.filters, W.taps, W.modes
+        c.coefficients = coefficients
+        if prior.randshift:
+            self._draws(turns, skip, lambda: prior._shifts(W))
+
+    def struct(self) -> Prox:
+        return self.c
+
+
+_PROX = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_double
+)
+_MONITOR = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
+)
+
+
+class Hooks(ctypes.Structure):
+    _fields_ = [("prox", _PROX), ("monitor", _MONITOR), ("context", ctypes.c_void_p)]
+
+
+def _hooks(pool: Pool, steps: Sequence[ProxStep], monitor: Callable | None) -> Hooks:
+    def prox(_context, index: int, buffer: int, step: float) -> int:
+        def call() -> None:
+            z = pool.buffers[buffer]
+            out = steps[index].call(z, step)
+            if out is not z:
+                z.copy_(out)
+
+        return pool.guard(call)
+
+    def watch(_context, i: int, buffer: int) -> int:
+        return pool.guard(lambda: monitor(i, pool.buffers[buffer]))
+
+    return Hooks(_PROX(prox), _MONITOR(watch) if monitor else _MONITOR(), None)
+
+
+# --- the solvers ----------------------------------------------------------------
+
+
+class System(ctypes.Structure):
+    _fields_ = [
+        ("normal", ctypes.POINTER(_Program)),
+        ("terms", ctypes.POINTER(_Program)),
+        ("count", ctypes.c_int64),
+        ("rho", ctypes.c_double),
+        ("lam", ctypes.c_double),
+        ("t", ctypes.c_int32),
+        ("padding", ctypes.c_int32),
+    ]
+
+
+class Fista(ctypes.Structure):
+    _fields_ = [
+        ("normal", ctypes.POINTER(_Program)),
+        ("prior", ctypes.POINTER(Prox)),
+        ("hooks", Hooks),
+        *[(n, ctypes.c_int64) for n in ("n", "iters", "check")],
+        ("steps", ctypes.POINTER(ctypes.c_double)),
+        ("shrinks", ctypes.POINTER(ctypes.c_double)),
+        *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
+        ("started", ctypes.c_int32),
+        ("result", ctypes.c_int32),
+    ]
+
+
+class Split(ctypes.Structure):
+    _fields_ = [
+        ("forward", ctypes.POINTER(_Program)),
+        ("adjoint", ctypes.POINTER(_Program)),
+        ("prox", ctypes.POINTER(Prox)),
+        ("size", ctypes.c_int64),
+        *[(n, ctypes.c_int32) for n in ("z", "u", "v", "behind")],
+    ]
+
+
+class Admm(ctypes.Structure):
+    _fields_ = [
+        ("system", System),
+        ("splits", ctypes.POINTER(Split)),
+        ("hooks", Hooks),
+        *[(n, ctypes.c_int64) for n in ("count", "n", "iters")],
+        ("rhos", ctypes.POINTER(ctypes.c_double)),
+        ("rho_count", ctypes.c_int64),
+        ("alpha", ctypes.c_double),
+        ("cg_tol", ctypes.c_double),
+        ("cg_iters", ctypes.c_int64),
+        *[(n, ctypes.c_double) for n in ("abstol", "reltol", "mu", "tau_max")],
+        *[(n, ctypes.c_int32) for n in ("b", "t", "hz", "hu", "fresh")],
+        *[(n, ctypes.c_int32) for n in ("started", "residuals", "dynamic_rho")],
+        *[(n, ctypes.c_int32) for n in ("dynamic_tau", "relative_norm", "hogwild")],
+        ("padding", ctypes.c_int32),
+        ("rho", ctypes.c_double),
+        ("cg_done", ctypes.c_int64),
+    ]
+
+
+def library(like: torch.Tensor):
+    """The C++ solvers for data like this, or None."""
+    return solver_library(like.device.type) if like.dtype == torch.complex64 else None
+
+
+def _launch(name: str, pool: Pool, *args):
+    """Call a solver on the arrays of ``pool``."""
+    kind = pool.device.type
+    lib = solver_library(kind)
+    if kind == "cpu":
+        return pool.finish(
+            getattr(lib, f"mrlang_cpu_{name}")(*args, torch.get_num_threads())
+        )
+    with torch.cuda.device(pool.device):
+        runtime("cuda").mrlang_cuda_clear_error()
+        room = lib.mrlang_cuda_solver_scalars()
+        scalars = torch.empty(room, dtype=torch.float64, device=pool.device)
+        stream = torch.cuda.current_stream().cuda_stream
+        fn = getattr(lib, f"mrlang_cuda_{name}")
+        return pool.finish(fn(*args, scalars.data_ptr(), stream))
+
+
+def _doubles(values: Sequence[float]):
+    return (ctypes.c_double * len(values))(*values)
+
+
+def _start(b: torch.Tensor, x0: torch.Tensor | None) -> torch.Tensor:
+    x = torch.zeros(b.shape, dtype=b.dtype, device=b.device)
+    return x if x0 is None else x.copy_(x0)
+
+
+def cg(normal, b, lam, x0, iters, tol, check) -> torch.Tensor:
+    """See ``_solvers.cg``.  Holds x, r, p and q."""
+    r = b.detach().clone(memory_format=torch.contiguous_format)
+    x = _start(b, x0)
+    pool = Pool([x, r, torch.empty_like(r), torch.empty_like(r)])
+    program = Program(normal, pool)
+    c = program.struct()
+    system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, 0)
+    args = (x.numel(), int(x0 is not None), tol, iters, max(check, 1))
+    _launch("cg", pool, ctypes.byref(system), *args)
+    return x
+
+
+def power(normal, x: torch.Tensor, iters: int) -> float:
+    """See ``_solvers.max_eig``.  Overwrites ``x``."""
+    pool = Pool([x, torch.empty_like(x)])
+    c = Program(normal, pool)
+    s = c.struct()
+    return _launch("power", pool, ctypes.byref(s), x.numel(), iters)
+
+
+def fista(
+    normal, b, prior, x0, steps, tol, check, pqr, monitor
+) -> tuple[torch.Tensor, int]:
+    """See ``_solvers.fista``.  Holds x, z and the gradient, and for a wavelet
+    prior its coefficients."""
+    x = _start(b, x0)
+    b = b.contiguous()
+    pool = Pool([x, torch.empty_like(x), torch.empty_like(x), b])
+    whole = coefficients(prior, b.shape)
+    room = pool.new(whole) if whole else -1
+    program = Program(normal, pool)
+    started = x0 is not None
+    turns = len(steps) + 1
+    g = ProxStep(prior, b.shape, pool, turns, not started, room)
+    c, hooks = program.struct(), _hooks(pool, [g], monitor)
+    run = Fista(
+        ctypes.pointer(c),
+        ctypes.pointer(g.struct()),
+        hooks,
+        *(x.numel(), len(steps), max(check, 1)),
+        *(_doubles([s[k] for s in steps]) for k in (0, 1)),
+        *pqr,
+        tol,
+        int(started),
+        0,
+    )
+    done = _launch("fista", pool, ctypes.byref(run))
+    return pool.buffers[run.result], done
+
+
+def coefficients(prior, shape) -> tuple[int, ...] | None:
+    """The shape of the array a prior works in beside its argument: that of a
+    wavelet prior's coefficients, or of the image for overlapping low-rank
+    blocks.  None for other priors."""
+    from . import priors as P
+
+    if type(prior) is P.LocallyLowRank and prior.overlapping:
+        return tuple(shape)
+    return prior.wavelet(shape).oshape if type(prior) is P.Wavelet else None
+
+
+def admm(
+    normal, b, priors, G, rhos, iters, inner, x0, alpha, balance, hogwild, monitor
+):
+    """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
+
+    Holds x and the residual of the linear system, z and u of every prior,
+    and one block of memory for what is needed at different times: the other
+    vectors of the linear solve; ``G x`` where the residuals are wanted; the
+    coefficients of a wavelet prior.
+    """
+    n, x = b.numel(), _start(b, x0)
+    shapes = [tuple(b.shape) if g is None else tuple(g.oshape) for g in G]
+    sizes = [math.prod(s) for s in shapes]
+    linear = any(g is not None for g in G)
+    beside = [m for g, m in zip(G, sizes, strict=True) if g is not None]
+    wholes = [coefficients(p, s) for p, s in zip(priors, shapes, strict=True)]
+    beside = beside if balance.wanted else []
+    beside += [math.prod(w) for w in wholes if w]
+    room = max([(3 if linear else 2) * n, *beside])
+    room = torch.empty(room, dtype=b.dtype, device=b.device)
+
+    def part(shape, at: int = 0) -> torch.Tensor:
+        return room[at : at + math.prod(shape)].view(shape)
+
+    pool = Pool([x, torch.empty_like(x), part(b.shape), part(b.shape, n)])
+    at_b = pool.add(b.contiguous())
+    at_t = pool.add(part(b.shape, 2 * n)) if linear else -1
+    hz = hu = fresh = -1
+    if balance.wanted:
+        hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
+    N = Program(normal, pool)
+    splits, steps, programs, duals = [], [], [], []
+    for g, p, shape, size, whole in zip(G, priors, shapes, sizes, wholes, strict=True):
+        at = pool.add(part(whole)) if whole else -1
+        step = ProxStep(p, shape, pool, iters + 1, x0 is None, at)
+        steps.append(step)
+        programs.append(None if g is None else [Program(o, pool) for o in (g, g.H)])
+        z, u = pool.new(shape), pool.new(shape)
+        duals.append(u)
+        # G x: apart where there is room, so that one pass does the rest.
+        v = pool.add(part(shape)) if g is not None and size <= len(room) else -1
+        splits.append(Split(None, None, None, size, z, u, v, 0))
+    terms = [Program(g.N, pool) for g in G if g is not None]
+    # Every array is known now: the C views can be made.
+    kept = []
+    for s, step, pair in zip(splits, steps, programs, strict=True):
+        s.prox = ctypes.pointer(step.struct())
+        if pair is not None:
+            kept += [q.struct() for q in pair]
+            s.forward, s.adjoint = map(ctypes.pointer, kept[-2:])
+    c = N.struct()
+    images = (_Program * len(terms))(*[t.struct() for t in terms])
+    run = Admm(
+        System(ctypes.pointer(c), images, len(terms), 0.0, 0.0, at_t, 0),
+        (Split * len(splits))(*splits),
+        _hooks(pool, steps, monitor),
+        *(len(splits), n, iters),
+        *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner["iters"]),
+        *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),
+        *(at_b, at_t, hz, hu, fresh, int(x0 is not None), int(balance.wanted)),
+        *(int(balance.move), int(balance.dynamic_tau), int(balance.relative)),
+        *(int(hogwild), 0, 0.0, 0),
+    )
+    _launch("admm", pool, ctypes.byref(run))
+    return x, [pool.buffers[u] for u in duals], run.rho
+
+
+def describe(normal, priors, like: torch.Tensor) -> str:
+    """See ``_solvers.solver_plan``."""
+    if library(like) is None:
+        return (
+            "the whole loop is Python code: there is no C++ module for "
+            f"{like.dtype} on {like.device.type}"
+        )
+    shape, lines = tuple(like.shape), []
+    # Nothing runs, so one array stands for all.
+    pool = Pool([like.contiguous()] * 4)
+
+    def line(what: str, why: Sequence[str]) -> None:
+        lines.append(f"  {what}: " + (f"calls Python ({'; '.join(why)})" if why else "in C++"))  # fmt: skip # noqa: E501
+
+    line("normal operator", Program(normal, pool).why)
+    for p in priors:
+        G = p.transform(shape) if hasattr(p, "transform") else None
+        step = ProxStep(p, shape if G is None else G.oshape, pool, 1, True, 3)
+        why = [step.why] if step.why else []
+        if G is not None:
+            why += [w for op in (G, G.H, G.N) for w in Program(op, pool).why]
+        line(getattr(p, "__name__", None) or repr(p), why)
+    calls = any("calls Python" in text for text in lines)
+    head = "calls Python in every iteration" if calls else "stays in C++"
+    return "\n".join([f"the loop on {like.device.type} {head}", *lines])

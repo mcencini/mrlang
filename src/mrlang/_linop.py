@@ -7,6 +7,8 @@ from collections.abc import Sequence
 
 import torch
 
+from ._autograd import constant, recorded, remember, remember_adjoint
+
 _ELEM = {
     torch.complex64: "complex<f32>",
     torch.float32: "f32",
@@ -83,7 +85,7 @@ class Emitter:
 
 #: What an operator derives from itself and keeps: never copied to an operator
 #: made from it (a slab of it would otherwise inherit the plan of the whole).
-_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole", "_energy")
+_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole", "_energy", "_written")
 
 
 class LinearOperator:
@@ -91,8 +93,11 @@ class LinearOperator:
 
     ``A(x)`` applies it, ``A.H`` is its adjoint, ``A.N`` is ``A.H @ A`` and
     ``A @ B`` applies ``B`` first.  ``A + B``, ``A - B``, ``-A``, ``c * A``,
-    ``A / c`` and ``A ** n`` are operators too.  Applications are differentiable with
-    respect to the input; weights are treated as constants.
+    ``A / c`` and ``A ** n`` are operators too.  Applications are differentiable,
+    backward and forward, with respect to the input and to the tensors the
+    operator was made from (coil maps, weights, a basis, a trajectory) that
+    require a gradient; an operator made from those is made again when they
+    change, inside the training loop.
     """
 
     ishape: tuple[int, ...]
@@ -100,6 +105,13 @@ class LinearOperator:
 
     def _emit(self, e: Emitter) -> str:
         raise NotImplementedError
+
+    def _keep_live(self, weights: torch.Tensor) -> None:
+        """Keep ``weights`` as they were recorded, where a derivative with
+        respect to them is asked for, and only their values for the kernels."""
+        if recorded(weights):
+            self._live = weights
+            self.weights = constant(self.weights)
 
     def _factors(self) -> list[LinearOperator]:
         """The elementary operators this one is a product of, first to act last."""
@@ -290,10 +302,19 @@ class Multiply(LinearOperator):
         if self.pairs:
             weights = torch.view_as_real(weights)
         self.weights = weights.to(storage) if storage is not None else weights
+        self._keep_live(weights if not self.pairs else torch.view_as_complex(weights))
 
     #: Weight dimensions that may stay at size one; only patterns the catalog
     #: has kernels for.
     _shared: tuple[int, ...] = ()
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        w = self._live
+        if not adjoint:
+            return w * x
+        lead = tuple(range(len(self.oshape) - len(self.ishape)))
+        y = w.conj() * x
+        return y.sum(lead) if lead else y
 
     def _wtype(self) -> str:
         rank = self.weights.dim() - int(self.pairs)
@@ -611,6 +632,7 @@ class Mix(LinearOperator):
                 or (torch.complex64 if weights.dtype.is_complex else torch.float32)
             )
         self.weights = weights.contiguous()
+        self._keep_live(weights)
         self.oshape = (
             *self.ishape[: self.axis],
             n if self.packed else weights.shape[0],
@@ -620,6 +642,17 @@ class Mix(LinearOperator):
     @property
     def H(self) -> LinearOperator:
         return self if self.packed else super().H
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        if self.packed:
+            raise NotImplementedError("a packed matrix is not differentiated")
+        w = self._live.to(torch.complex64)
+        if adjoint:
+            w = w.transpose(0, 1).conj()
+        x = x.movedim(self.axis, 0)
+        trail = "abcdefg"[: w.dim() - 2]
+        y = torch.einsum(f"kj{trail},j...{trail}->k...{trail}", w, x)
+        return y.movedim(0, self.axis)
 
     def _emit(self, e: Emitter) -> str:
         wtype = _tensor_type(self.weights.dim(), self.weights.dtype)
@@ -768,6 +801,7 @@ class _Compose(LinearOperator):
         if "_H" not in self.__dict__:
             self._H = _Compose([f.H for f in reversed(self.factors)])
             self._H._H = self
+            remember_adjoint(self._H, self)
         return self._H
 
     @property
@@ -792,6 +826,7 @@ class _Compose(LinearOperator):
                     else _Compose(self.factors[2:])
                 )
                 self._N = _Compose([rest.H, kernel, rest])
+            remember(self._N, "product", [self.H, self])
         return self._N
 
     def _even(self) -> bool:
@@ -820,6 +855,10 @@ class _Compose(LinearOperator):
 
 
 def _product(factors: list[LinearOperator]) -> LinearOperator:
+    return remember(_simplest(factors), "product", list(factors))
+
+
+def _simplest(factors: list[LinearOperator]) -> LinearOperator:
     """The product as an operator, which is the factor itself when only one
     is left, or zero when one is."""
     from ._algebra import Zero

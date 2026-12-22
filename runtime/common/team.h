@@ -1,0 +1,57 @@
+// The threads that work on one piece of a problem together, in code written
+// once for the CPU and for cards.
+//
+// The code is a sequence of phases.  each(n, f) shares n independent items
+// among the threads, sync() ends a phase, first() is true on one of them.  On
+// a card the team is a thread block, and what it shares is in shared memory;
+// on the CPU it is one thread, and the phases are plain loops.
+
+#ifndef MRLANG_COMMON_TEAM_H
+#define MRLANG_COMMON_TEAM_H
+
+#ifdef __CUDACC__
+
+#define MRLANG_TEAM __device__
+
+namespace mrlang {
+
+struct Threads {
+  template <class F> __device__ __forceinline__ void each(int n, F f) const {
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+      f(i);
+  }
+  template <class F> __device__ __forceinline__ void each(int n, int m, F f) const {
+    for (int e = threadIdx.x; e < n * m; e += blockDim.x)
+      f(e / m, e % m);
+  }
+  __device__ __forceinline__ void sync() const { __syncthreads(); }
+  __device__ __forceinline__ bool first() const { return threadIdx.x == 0; }
+};
+
+} // namespace mrlang
+
+#else
+
+#define MRLANG_TEAM static
+
+namespace mrlang {
+
+struct Alone {
+  template <class F> void each(int n, F f) const {
+    for (int i = 0; i < n; ++i)
+      f(i);
+  }
+  template <class F> void each(int n, int m, F f) const {
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < m; ++j)
+        f(i, j);
+  }
+  void sync() const {}
+  bool first() const { return true; }
+};
+
+} // namespace mrlang
+
+#endif
+
+#endif

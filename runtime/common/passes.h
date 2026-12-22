@@ -1,0 +1,339 @@
+// The vector passes of the iterative solvers, written once for every device.
+//
+// A pass is a struct with the arrays and numbers it works on, the numbers of
+// scalars it reads (`In`) and of sums it makes (`Out`), and
+//
+//   prepare(in)       turns the scalars it reads into the factors it uses
+//   operator()(i, s)  does entry i and adds to the sums s
+//
+// A backend is one template that runs any of them: solvers.cpp in parallel
+// over fixed parts of the arrays, solvers.cu as a kernel.  There the scalars
+// never leave the card, which is why a pass, and not the loop, divides them.
+// `Passes` gives the loops of solvers.h their names on top of a backend.
+
+#ifndef MRLANG_COMMON_PASSES_H
+#define MRLANG_COMMON_PASSES_H
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+
+#include "complex.h"
+
+namespace mrlang_solvers {
+
+using namespace mrlang;
+
+/// a / b, and zero where b is: a system that is solved already.
+MRLANG_HD float ratio(double a, double b) { return b > 0 ? static_cast<float>(a / b) : 0.0f; }
+
+struct Copy {
+  static constexpr int In = 0, Out = 0;
+  float f;
+  const cx *in;
+  cx *out;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = f * in[i]; }
+};
+
+struct Add {
+  static constexpr int In = 0, Out = 0;
+  float f;
+  const cx *in;
+  cx *out;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    out[i] = out[i] + f * in[i];
+  }
+};
+
+/// |r|^2;  r -= q + rho t + lam x
+template <bool Rest> struct Residual {
+  static constexpr int In = 0, Out = 1;
+  const cx *x;
+  cx *r;
+  const cx *q, *t;
+  float rho, lam;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx a = r[i];
+    s[0] += square<S>(a);
+    cx k = q[i] + lam * x[i];
+    if (Rest)
+      k = k + rho * t[i];
+    r[i] = a - k;
+  }
+};
+
+/// p = r;  |r|^2
+struct Start {
+  static constexpr int In = 0, Out = 1;
+  const cx *r;
+  cx *p;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx a = r[i];
+    p[i] = a;
+    s[0] += square<S>(a);
+  }
+};
+
+/// q += rho t + lam p;  <p, q>
+template <bool Rest, bool Shift> struct Curvature {
+  static constexpr int In = 0, Out = 1;
+  const cx *p;
+  cx *q;
+  const cx *t;
+  float rho, lam;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx a = p[i];
+    cx b = q[i];
+    if (Shift)
+      b = b + lam * a;
+    if (Rest)
+      b = b + rho * t[i];
+    if (Rest || Shift)
+      q[i] = b;
+    s[0] += dot<S>(a, b);
+  }
+};
+
+/// In: rs, pq.  r -= (rs / pq) q;  |r|^2
+struct Reduce {
+  static constexpr int In = 2, Out = 1;
+  cx *r;
+  const cx *q;
+  float a = 0;
+  MRLANG_HD void prepare(const double *in) { a = -ratio(in[0], in[1]); }
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx v = r[i] + a * q[i];
+    r[i] = v;
+    s[0] += square<S>(v);
+  }
+};
+
+/// In: rs, pq, the new rs.  x += (rs / pq) p;  p = r + (new / rs) p
+template <bool Last> struct Turn {
+  static constexpr int In = 3, Out = 0;
+  cx *x;
+  const cx *r;
+  cx *p;
+  float a = 0, b = 0;
+  MRLANG_HD void prepare(const double *in) {
+    a = ratio(in[0], in[1]);
+    b = ratio(in[2], in[0]);
+  }
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const cx d = p[i];
+    x[i] = x[i] + a * d;
+    if (!Last)
+      p[i] = r[i] + b * d;
+  }
+};
+
+/// |x|^2
+struct Norm {
+  static constexpr int In = 0, Out = 1;
+  const cx *x;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const { s[0] += square<S>(x[i]); }
+};
+
+/// |x - y|^2
+struct Distance {
+  static constexpr int In = 0, Out = 1;
+  const cx *x, *y;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    s[0] += square<S>(x[i] - y[i]);
+  }
+};
+
+/// In: |x|^2.  y = x / |x|
+struct Normalize {
+  static constexpr int In = 1, Out = 0;
+  const cx *x;
+  cx *y;
+  float f = 0;
+  MRLANG_HD void prepare(const double *in) {
+    f = in[0] > 0 ? static_cast<float>(1.0 / sqrt(in[0])) : 0.0f;
+  }
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { y[i] = f * x[i]; }
+};
+
+/// |fresh - old|^2;  old = fresh
+struct Replace {
+  static constexpr int In = 0, Out = 1;
+  const cx *fresh;
+  cx *old;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx a = fresh[i];
+    s[0] += square<S>(a - old[i]);
+    old[i] = a;
+  }
+};
+
+/// |g - z|^2, |g|^2 and |z|^2
+struct Measure {
+  static constexpr int In = 0, Out = 3;
+  const cx *g, *z;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx a = g[i], b = z[i];
+    s[0] += square<S>(a - b);
+    s[1] += square<S>(a);
+    s[2] += square<S>(b);
+  }
+};
+
+/// z -= step (g - b)
+struct Descend {
+  static constexpr int In = 0, Out = 0;
+  cx *z;
+  const cx *g, *b;
+  float step;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    z[i] = z[i] - step * (g[i] - b[i]);
+  }
+};
+
+/// x = c x + d y
+struct Mix {
+  static constexpr int In = 0, Out = 0;
+  cx *x;
+  const cx *y;
+  float c, d;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    x[i] = c * x[i] + d * y[i];
+  }
+};
+
+/// r = b + rho (p - q), or b + rho p
+template <bool Both> struct Gap {
+  static constexpr int In = 0, Out = 0;
+  const cx *b, *p, *q;
+  float rho;
+  cx *r;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    r[i] = b[i] + rho * (Both ? p[i] - q[i] : p[i]);
+  }
+};
+
+/// What ADMM shrinks: w = of_u u + of_z z + of_g g.  g may be z.
+struct Relaxed {
+  cx *u, *z;
+  const cx *g;
+  float of_u, of_z, of_g;
+  MRLANG_HD cx operator()(int64_t i) const { return of_u * u[i] + of_z * z[i] + of_g * g[i]; }
+};
+
+/// u = z = w
+struct Absorb {
+  static constexpr int In = 0, Out = 0;
+  Relaxed w;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { w.u[i] = w.z[i] = w(i); }
+};
+
+/// Both parts of z are at least zero.
+struct Clamp {
+  static constexpr int In = 0, Out = 0;
+  cx *z;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const cx a = z[i];
+    z[i] = {a.x < 0 ? 0.0f : a.x, a.y < 0 ? 0.0f : a.y};
+  }
+};
+
+/// Where a backend keeps a scalar.
+enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, SLOTS };
+
+/// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
+/// count, out), zero(array, n) and clear(slot, count), beside the passes that
+/// are not a plain walk over the entries (shrink, tangent, roll, low_rank).
+template <class Backend> class Passes {
+  int rs = RS, next = NEXT; // they trade places
+
+  template <class P>
+  void run(P pass, int64_t n, std::array<int, P::In> in = {}, std::array<int, P::Out> out = {},
+           bool add = false) {
+    static_cast<Backend *>(this)->run(pass, n, in, out, add);
+  }
+  static cx *c(void *p) { return static_cast<cx *>(p); }
+
+public:
+  /// out = f in, or out += f in
+  void combine(bool add, double f, void *in, void *out, int64_t n) {
+    if (add)
+      run(Add{float(f), c(in), c(out)}, n);
+    else if (f == 0) // whatever `in` holds: the array may be new
+      static_cast<Backend *>(this)->zero(out, n);
+    else if (f != 1 || in != out)
+      run(Copy{float(f), c(in), c(out)}, n);
+  }
+
+  // Conjugate gradients.
+  void residual(void *x, void *r, void *q, void *t, double rho, double lam, int64_t n) {
+    if (t)
+      run(Residual<true>{c(x), c(r), c(q), c(t), float(rho), float(lam)}, n, {}, {SIZE});
+    else
+      run(Residual<false>{c(x), c(r), c(q), nullptr, 0, float(lam)}, n, {}, {SIZE});
+  }
+  void start(void *r, void *p, bool started, int64_t n) {
+    run(Start{c(r), c(p)}, n, {}, {rs});
+    if (!started)
+      static_cast<Backend *>(this)->same(rs, SIZE);
+  }
+  void curvature(void *p, void *q, void *t, double rho, double lam, int64_t n) {
+    if (t)
+      run(Curvature<true, true>{c(p), c(q), c(t), float(rho), float(lam)}, n, {}, {PQ});
+    else if (lam != 0)
+      run(Curvature<false, true>{c(p), c(q), nullptr, 0, float(lam)}, n, {}, {PQ});
+    else
+      run(Curvature<false, false>{c(p), c(q), nullptr, 0, 0}, n, {}, {PQ});
+  }
+  void reduce(void *r, void *q, int64_t n) { run(Reduce{c(r), c(q)}, n, {rs, PQ}, {next}); }
+  void turn(void *x, void *r, void *p, bool last, int64_t n) {
+    if (last)
+      run(Turn<true>{c(x), c(r), c(p)}, n, {rs, PQ, next});
+    else
+      run(Turn<false>{c(x), c(r), c(p)}, n, {rs, PQ, next});
+    std::swap(rs, next);
+  }
+  /// Whether the residual has fallen to `tol` times the right-hand side.
+  bool converged(double tol) {
+    double s[SLOTS - SIZE];
+    static_cast<Backend *>(this)->read(SIZE, SLOTS - SIZE, s);
+    return s[next - SIZE] <= tol * tol * s[0];
+  }
+
+  // Sums.
+  void norm(void *x, int slot, int64_t n) { run(Norm{c(x)}, n, {}, {slot}); }
+  void distance(void *a, void *b, int slot, int64_t n) {
+    run(Distance{c(a), c(b)}, n, {}, {slot});
+  }
+  void normalize(void *x, void *y, int slot, int64_t n) {
+    run(Normalize{c(x), c(y)}, n, {slot});
+  }
+  void replace(void *fresh, void *old, int slot, int64_t n) {
+    run(Replace{c(fresh), c(old)}, n, {}, {slot});
+  }
+  void measure(void *gx, void *z, int64_t n) {
+    run(Measure{c(gx), c(z)}, n, {}, {S0, S1, S2}, true);
+  }
+
+  // Updates.
+  void descend(void *z, void *g, void *b, double step, int64_t n) {
+    run(Descend{c(z), c(g), c(b), float(step)}, n);
+  }
+  void mix(void *x, void *y, double a, double b, int64_t n) {
+    run(Mix{c(x), c(y), float(a), float(b)}, n);
+  }
+  void gap(void *b, void *p, void *q, double rho, void *r, int64_t n) {
+    if (q)
+      run(Gap<true>{c(b), c(p), c(q), float(rho), c(r)}, n);
+    else
+      run(Gap<false>{c(b), c(p), nullptr, float(rho), c(r)}, n);
+  }
+  void absorb(void *u, void *z, void *g, double of_u, double of_z, double of_g, int64_t n) {
+    run(Absorb{{c(u), c(z), c(g), float(of_u), float(of_z), float(of_g)}}, n);
+  }
+  void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
+};
+
+} // namespace mrlang_solvers
+
+#endif
