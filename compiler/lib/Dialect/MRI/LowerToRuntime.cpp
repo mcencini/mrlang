@@ -22,6 +22,16 @@ namespace {
 
 struct LowerToRuntimePass : PassWrapper<LowerToRuntimePass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerToRuntimePass)
+  LowerToRuntimePass() = default;
+  LowerToRuntimePass(const LowerToRuntimePass &other) : PassWrapper(other) {}
+
+  // Every backend's runtime has its own symbol names, so that the CPU and
+  // the CUDA runtime can live in one process without one answering calls
+  // meant for the other.
+  Option<std::string> backend{
+      *this, "backend",
+      llvm::cl::desc("Runtime backend the calls go to: cpu or cuda"),
+      llvm::cl::init("cpu")};
 
   StringRef getArgument() const final { return "mri-lower-to-runtime"; }
   StringRef getDescription() const final {
@@ -51,11 +61,11 @@ struct LowerToRuntimePass : PassWrapper<LowerToRuntimePass, OperationPass<Module
       Location loc = op.getLoc();
       auto type = cast<MemRefType>(op.getBuffer().getType());
       auto elem = dyn_cast<ComplexType>(type.getElementType());
-      StringRef name;
+      std::string name = "mrlang_" + backend.getValue() + "_fft_c2c_";
       if (elem && elem.getElementType().isF32())
-        name = "mrlang_fft_c2c_f32";
+        name += "f32";
       else if (elem && elem.getElementType().isF64())
-        name = "mrlang_fft_c2c_f64";
+        name += "f64";
       else {
         op.emitError("no runtime FFT for element type ") << type.getElementType();
         return signalPassFailure();

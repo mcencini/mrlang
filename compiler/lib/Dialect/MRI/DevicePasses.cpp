@@ -10,6 +10,16 @@
 //                                one-dimensional, so one tiling and one grid
 //                                mapping serve any rank.
 //   mri-alloc-on-device          temporaries come from the device allocator.
+//   mri-copies-to-linalg         buffer copies become element-wise passes, so
+//                                they turn into kernels like everything else
+//                                (a memref.copy would be a host memcpy on
+//                                device pointers).
+//
+// and one used by the CPU pipeline:
+//
+//   mri-parallelize-outer-loops  keep only the outermost dimension of every
+//                                parallel loop parallel; the inner ones become
+//                                plain loops the vectorizer understands.
 //
 //===----------------------------------------------------------------------===//
 
@@ -125,9 +135,82 @@ struct AllocOnDevicePass
   }
 };
 
+struct CopiesToLinalgPass
+    : PassWrapper<CopiesToLinalgPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CopiesToLinalgPass)
+  StringRef getArgument() const final { return "mri-copies-to-linalg"; }
+  StringRef getDescription() const final {
+    return "Turn memref.copy into linalg.copy";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<linalg::LinalgDialect>();
+  }
+
+  void runOnOperation() override {
+    SmallVector<memref::CopyOp> copies;
+    getOperation().walk([&](memref::CopyOp op) { copies.push_back(op); });
+    for (memref::CopyOp op : copies) {
+      OpBuilder b(op);
+      b.create<linalg::CopyOp>(op.getLoc(), op.getSource(), op.getTarget());
+      op.erase();
+    }
+  }
+};
+
+struct ParallelizeOuterLoopsPass
+    : PassWrapper<ParallelizeOuterLoopsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ParallelizeOuterLoopsPass)
+  StringRef getArgument() const final { return "mri-parallelize-outer-loops"; }
+  StringRef getDescription() const final {
+    return "Split scf.parallel into a one-dimensional parallel loop around "
+           "sequential loops";
+  }
+
+  void runOnOperation() override {
+    SmallVector<scf::ParallelOp> loops;
+    getOperation().walk([&](scf::ParallelOp op) {
+      if (!op->getParentOfType<scf::ParallelOp>() && op.getNumLoops() > 1 &&
+          op.getNumResults() == 0)
+        loops.push_back(op);
+    });
+    for (scf::ParallelOp op : loops) {
+      OpBuilder b(op);
+      Location loc = op.getLoc();
+      SmallVector<Value> lbs(op.getLowerBound()), ubs(op.getUpperBound()),
+          steps(op.getStep());
+      scf::ForOp innermost;
+      SmallVector<Value> ivs;
+      b.create<scf::ParallelOp>(
+          loc, ArrayRef<Value>(lbs).take_front(1),
+          ArrayRef<Value>(ubs).take_front(1),
+          ArrayRef<Value>(steps).take_front(1),
+          [&](OpBuilder &nb, Location l, ValueRange outer) {
+            ivs.push_back(outer.front());
+            scf::LoopNest nest = scf::buildLoopNest(
+                nb, l, ArrayRef<Value>(lbs).drop_front(),
+                ArrayRef<Value>(ubs).drop_front(),
+                ArrayRef<Value>(steps).drop_front());
+            for (scf::ForOp loop : nest.loops)
+              ivs.push_back(loop.getInductionVar());
+            innermost = nest.loops.back();
+          });
+      // Move the body over, without its terminator.
+      Block *from = op.getBody(), *to = innermost.getBody();
+      to->getOperations().splice(Block::iterator(to->getTerminator()),
+                                 from->getOperations(), from->begin(),
+                                 Block::iterator(from->getTerminator()));
+      for (auto [oldIv, newIv] : llvm::zip(op.getInductionVars(), ivs))
+        oldIv.replaceAllUsesWith(newIv);
+      op.erase();
+    }
+  }
+};
+
 } // namespace
 
 void mrlang::mri::registerDevicePasses() {
+  PassRegistration<ParallelizeOuterLoopsPass>();
+  PassRegistration<CopiesToLinalgPass>();
   PassRegistration<ReductionsInnermostPass>();
   PassRegistration<CollapseParallelLoopsPass>();
   PassRegistration<AllocOnDevicePass>();

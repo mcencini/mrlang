@@ -43,8 +43,8 @@ static struct {
 } plans[MAX_PLANS];
 static int n_plans;
 
-uint64_t mrlang_fft_call_count(void) { return calls; }
-uint64_t mrlang_fft_unfolded_count(void) { return 0; }
+uint64_t mrlang_cuda_fft_call_count(void) { return calls; }
+uint64_t mrlang_cuda_fft_unfolded_count(void) { return 0; }
 
 static int load_cufft(void) {
   if (cufft_state)
@@ -170,10 +170,10 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
   __sync_fetch_and_add(&calls, 1);
 }
 
-void mrlang_fft_c2c_f32(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
+void mrlang_cuda_fft_c2c_f32(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
   fft(rank, descriptor, axes_mask, flags, CUFFT_C2C, 8);
 }
 
-void mrlang_fft_c2c_f64(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
+void mrlang_cuda_fft_c2c_f64(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
   fft(rank, descriptor, axes_mask, flags, CUFFT_Z2Z, 16);
 }

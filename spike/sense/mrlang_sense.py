@@ -53,8 +53,8 @@ def library(kind: str = "cpu") -> ctypes.CDLL:
             raise ValueError(f"no SENSE library for device type {kind!r}")
         name = "libmrlang_sense.so" if kind == "cpu" else "libmrlang_sense_cuda.so"
         lib = ctypes.CDLL(str(_BUILD / name))
-        lib.mrlang_fft_call_count.restype = ctypes.c_uint64
-        lib.mrlang_fft_unfolded_count.restype = ctypes.c_uint64
+        getattr(lib, f"mrlang_{kind}_fft_call_count").restype = ctypes.c_uint64
+        getattr(lib, f"mrlang_{kind}_fft_unfolded_count").restype = ctypes.c_uint64
         if kind == "cuda":
             lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
             for fn in ("launch_count", "allocation_count", "cached_bytes"):
@@ -66,7 +66,8 @@ def library(kind: str = "cpu") -> ctypes.CDLL:
 def fft_counts(kind: str = "cpu") -> tuple[int, int]:
     """FFT kernel calls so far, and how many had to center or scale themselves."""
     lib = library(kind)
-    return int(lib.mrlang_fft_call_count()), int(lib.mrlang_fft_unfolded_count())
+    return (int(getattr(lib, f"mrlang_{kind}_fft_call_count")()),
+            int(getattr(lib, f"mrlang_{kind}_fft_unfolded_count")()))
 
 
 def cuda_counts() -> dict[str, int]:

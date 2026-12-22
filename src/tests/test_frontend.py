@@ -177,3 +177,43 @@ def test_errors_are_raised_when_the_operator_is_written():
         mr.FFT((4, 16), axes=(2,))
     with pytest.raises(ValueError, match="applied to a tensor of shape"):
         C(torch.zeros(16, 15, dtype=torch.complex64))
+
+
+@pytest.mark.parametrize("order", [("cpu", "cuda"), ("cuda", "cpu")])
+def test_both_devices_in_one_process(order):
+    """Each backend's runtime answers only its own kernels, whichever loads
+    first.  Run in a fresh process, since load order is the point."""
+    import pathlib
+    import subprocess
+    import sys
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA card")
+    code = f"""
+import sys; sys.path.insert(0, {str(pathlib.Path(__file__).parent)!r})
+import torch
+from test_frontend import problem, sense, ref_adjoint, ref_forward, rel
+for device in {order!r}:
+    x, _, maps, mask = problem((8, 256, 256), device)
+    got = sense(maps, mask).N(x)
+    torch.cuda.synchronize()
+    assert rel(got, ref_adjoint(ref_forward(x, maps, mask), maps, mask)) < 2e-6, device
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_single_operators_do_not_touch_their_input(device):
+    """An operator alone works on a copy of its input, made on the device."""
+    g = torch.Generator().manual_seed(13)
+    x = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    keep = x.clone()
+    for centered in (False, True):
+        F = mr.FFT(x.shape, axes=(1, 2), centered=centered)
+        ref = torch.fft.fftn(x, dim=(1, 2), norm="ortho")
+        if centered:
+            ref = fftc(x)
+        assert rel(F(x), ref) < 2e-6
+        assert rel(F.H(F(x)), x) < 2e-6
+        assert torch.equal(x, keep)

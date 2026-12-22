@@ -33,14 +33,40 @@ def runtime(kind: str) -> ctypes.CDLL:
             raise RuntimeError(f"the mrlang runtime library {path} is missing; run tools/build_kernels.py")
         # Global, so that kernel libraries loaded afterwards bind to it.
         lib = ctypes.CDLL(str(path), mode=os.RTLD_GLOBAL | os.RTLD_NOW)
-        lib.mrlang_fft_call_count.restype = ctypes.c_uint64
-        lib.mrlang_fft_unfolded_count.restype = ctypes.c_uint64
+        getattr(lib, f"mrlang_{kind}_fft_call_count").restype = ctypes.c_uint64
+        getattr(lib, f"mrlang_{kind}_fft_unfolded_count").restype = ctypes.c_uint64
+        if kind == "cpu":
+            _attach_thread_pool(lib)
         if kind == "cuda":
             lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
             for fn in ("launch_count", "allocation_count", "cached_bytes"):
                 getattr(lib, f"mrlang_cuda_{fn}").restype = ctypes.c_uint64
         _RUNTIMES[kind] = lib
     return _RUNTIMES[kind]
+
+
+def _attach_thread_pool(lib: ctypes.CDLL) -> None:
+    """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
+    one pool serves both and torch.set_num_threads governs it.  Where PyTorch
+    uses another threading runtime, compiled code stays on one thread."""
+    import torch
+
+    names = sorted(pathlib.Path(torch.__file__).parent.glob("lib/libgomp*.so*"))
+    names += sorted(pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*"))
+    for path in names:
+        try:
+            gomp = ctypes.CDLL(str(path))
+            entries = [ctypes.cast(getattr(gomp, n), ctypes.c_void_p)
+                       for n in ("GOMP_parallel", "omp_get_thread_num", "omp_get_num_threads")]
+        except (OSError, AttributeError):
+            continue
+        lib.mrlang_set_thread_backend(*entries)
+        return
+
+
+def threads_attached() -> bool:
+    """True if compiled CPU code runs on PyTorch's thread pool."""
+    return bool(runtime("cpu").mrlang_has_thread_backend())
 
 
 def _jit(text: str, even: bool, kind: str):
@@ -90,7 +116,8 @@ def counters(kind: str = "cpu") -> dict[str, int]:
     ``allocations`` (device allocations for temporaries) and ``cached_bytes``.
     """
     lib = runtime(kind)
-    out = {"fft_calls": int(lib.mrlang_fft_call_count()), "fft_unfolded": int(lib.mrlang_fft_unfolded_count())}
+    out = {"fft_calls": int(getattr(lib, f"mrlang_{kind}_fft_call_count")()),
+           "fft_unfolded": int(getattr(lib, f"mrlang_{kind}_fft_unfolded_count")())}
     if kind == "cuda":
         out.update(launches=int(lib.mrlang_cuda_launch_count()),
                    allocations=int(lib.mrlang_cuda_allocation_count()),

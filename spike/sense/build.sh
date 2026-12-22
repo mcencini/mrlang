@@ -37,7 +37,7 @@ for v in static even dynamic; do
         --eliminate-empty-tensors --one-shot-bufferize --canonicalize \
         -o "$OUT/$v.buffers.mlir"
     "$MRLANG_OPT" "$OUT/$v.buffers.mlir" \
-        --buffer-deallocation-pipeline --mri-lower-to-runtime \
+        --buffer-deallocation-pipeline --mri-lower-to-runtime=backend=cpu \
         --convert-linalg-to-loops --lower-affine --convert-complex-to-llvm --convert-scf-to-cf \
         --convert-math-to-llvm \
         --expand-strided-metadata --lower-affine --finalize-memref-to-llvm \
@@ -62,12 +62,14 @@ FLAGS="-O3 -fPIC -std=c++17 -I$ROOT/runtime -I$ROOT/third_party/pocketfft"
 if ${PYTHON:-python3} -m ziglang version >/dev/null 2>&1; then
     CXX="${PYTHON:-python3} -m ziglang c++ -target x86_64-linux-gnu.2.17"
     $CXX $FLAGS -march=x86_64_v3 -c "$ROOT/runtime/cpu/fft.cpp" -o "$OUT/fft.o"
-    $CXX -shared -s "$OUT/static.o" "$OUT/even.o" "$OUT/dynamic.o" "$OUT/fft.o" -o "$OUT/libmrlang_sense.so"
+    $CXX $FLAGS -march=x86_64_v3 -c "$ROOT/runtime/cpu/threads.cpp" -o "$OUT/threads.o"
+    $CXX -shared -s "$OUT/static.o" "$OUT/even.o" "$OUT/dynamic.o" "$OUT/fft.o" "$OUT/threads.o" -o "$OUT/libmrlang_sense.so"
 else
     CXX=${CLANG/clang/clang++}
     "$CXX" $FLAGS -march=x86-64-v3 -c "$ROOT/runtime/cpu/fft.cpp" -o "$OUT/fft.o"
+    "$CXX" $FLAGS -march=x86-64-v3 -c "$ROOT/runtime/cpu/threads.cpp" -o "$OUT/threads.o"
     "$CXX" -shared -static-libstdc++ -static-libgcc \
-        "$OUT/static.o" "$OUT/even.o" "$OUT/dynamic.o" "$OUT/fft.o" -lm -o "$OUT/libmrlang_sense.so"
+        "$OUT/static.o" "$OUT/even.o" "$OUT/dynamic.o" "$OUT/fft.o" "$OUT/threads.o" -lm -o "$OUT/libmrlang_sense.so"
 fi
 
 echo "built $OUT/libmrlang_sense.so"
@@ -81,9 +83,9 @@ echo "newest glibc symbol: $(objdump -T "$OUT/libmrlang_sense.so" | grep -o 'GLI
 #    backend writes the PTX; no CUDA toolkit is involved.
 for v in static even dynamic; do
     "$MRLANG_OPT" "$OUT/$v.buffers.mlir" \
-        --buffer-deallocation-pipeline --mri-reductions-innermost \
+        --buffer-deallocation-pipeline --mri-copies-to-linalg --mri-reductions-innermost \
         --convert-linalg-to-parallel-loops --mri-collapse-parallel-loops \
-        --mri-alloc-on-device --mri-lower-to-runtime \
+        --mri-alloc-on-device --mri-lower-to-runtime=backend=cuda \
         --scf-parallel-loop-tiling="parallel-loop-tile-sizes=256 no-min-max-bounds=true" \
         --gpu-map-parallel-loops --convert-parallel-loops-to-gpu \
         --gpu-kernel-outlining -o "$OUT/$v.gpu.mlir"
@@ -96,7 +98,7 @@ for v in static even dynamic; do
         --gpu-module-to-binary="format=assembly" -o "$OUT/$v.cuda.mlir"
     "$TRANSLATE" --mlir-to-llvmir "$OUT/$v.cuda.mlir" -o "$OUT/$v.cuda.ll"
     echo "$v on CUDA: $(grep -c 'gpu.launch_func' "$OUT/$v.gpu.mlir") kernel launches," \
-         "$(grep -c 'call @mrlang_fft' "$OUT/$v.gpu.mlir") FFT calls," \
+         "$(grep -c 'call @mrlang_cuda_fft' "$OUT/$v.gpu.mlir") FFT calls," \
          "$(grep -c 'gpu.alloc' "$OUT/$v.gpu.mlir" || true) device temporaries in three operators"
 done
 "$CLANG" -O2 -shared -fPIC -Wno-override-module -I"$ROOT/runtime" \

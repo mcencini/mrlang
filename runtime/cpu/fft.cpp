@@ -1,8 +1,9 @@
 // CPU FFT kernels of the mrlang runtime, on pocketfft (BSD-3-Clause, vendored
-// in third_party/pocketfft).  Single-threaded for now: threading will come
-// from the host's thread pool, not from a second pool owned by this library.
+// in third_party/pocketfft).  pocketfft's own thread pool is never used
+// (every call asks for one thread): a transform with batch dimensions is
+// split over the host's pool by mrlang_parallel_for.
 
-#define POCKETFFT_NO_MULTITHREADING
+#define POCKETFFT_CACHE_SIZE 16
 #include "pocketfft_hdronly.h"
 
 #include "mrlang_runtime.h"
@@ -110,8 +111,34 @@ void fft(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
   double sign = inverse ? -1.0 : 1.0;
   if (centered)
     modulate(buf, axes, sign, 1.0);
-  pocketfft::c2c(buf.shape, strides, strides, axes, !inverse, buf.data,
-                 buf.data, scale, 1);
+  // Split along the first dimension that is not transformed, if any.
+  int64_t batch = -1;
+  for (int64_t d = 0; d < rank && batch < 0; ++d)
+    if (!(axes_mask & (int64_t(1) << d)) && buf.shape[d] > 1)
+      batch = d;
+  struct Job {
+    Buffer<std::complex<R>> *buf;
+    const std::vector<ptrdiff_t> *strides;
+    const std::vector<size_t> *axes;
+    int64_t batch;
+    bool inverse;
+    R scale;
+  } job{&buf, &strides, &axes, batch, inverse, scale};
+  auto slab = [](void *context, int64_t begin, int64_t end) {
+    auto *j = static_cast<Job *>(context);
+    std::vector<size_t> shape(j->buf->shape);
+    std::complex<R> *data = j->buf->data;
+    if (j->batch >= 0) {
+      shape[j->batch] = size_t(end - begin);
+      data += begin * j->buf->strides[j->batch];
+    }
+    pocketfft::c2c(shape, *j->strides, *j->strides, *j->axes, !j->inverse,
+                   data, data, j->scale, 1);
+  };
+  if (batch >= 0)
+    mrlang_parallel_for(slab, &job, int64_t(buf.shape[batch]));
+  else
+    slab(&job, 0, 1);
   if (centered)
     modulate(buf, axes, sign, std::polar(1.0, -sign * 2.0 * M_PI * phase));
 }
@@ -120,15 +147,15 @@ void fft(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
 
 extern "C" {
 
-void mrlang_fft_c2c_f32(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
+void mrlang_cpu_fft_c2c_f32(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
   fft<float>(rank, descriptor, axes_mask, flags);
 }
 
-void mrlang_fft_c2c_f64(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
+void mrlang_cpu_fft_c2c_f64(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags) {
   fft<double>(rank, descriptor, axes_mask, flags);
 }
 
-uint64_t mrlang_fft_call_count(void) { return g_calls.load(); }
-uint64_t mrlang_fft_unfolded_count(void) { return g_unfolded.load(); }
+uint64_t mrlang_cpu_fft_call_count(void) { return g_calls.load(); }
+uint64_t mrlang_cpu_fft_unfolded_count(void) { return g_unfolded.load(); }
 
 } // extern "C"
