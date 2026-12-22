@@ -16,7 +16,9 @@ from collections.abc import Callable
 
 import torch
 
+from . import _native, _stream
 from ._algebra import Identity
+from ._autograd import tracked
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
 from ._precond import around
@@ -244,9 +246,25 @@ class _Problem:
         return J.N if self.E is None else J.H @ self.E.N @ J
 
 
+def _native_solver(problem: _Problem, y: torch.Tensor, x0: torch.Tensor) -> bool:
+    """Whether the loop runs in C++ (``runtime/solvers.h``): in single
+    precision.  The loops here are for double, and what that is tested against."""
+    single = torch.complex64, torch.float32
+    return {y.dtype, x0.dtype, problem.b.dtype} <= {*single} and (
+        _native.library(problem.b.to(torch.complex64)) is not None
+    )
+
+
 def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
     problem = _Problem(F, y)
     b, energy = problem.b, float(_dot(y, y))
+    if _native_solver(problem, y, x0):
+        inner = {"iters": cg_iters, "tol": 0.0}
+        with _room(b, x0, 7 + (precond is not None)):
+            return _native.gauss_newton(
+                *(problem, x0, x0 if lam else None, energy, [lam] * iters),
+                *(damping, inner, precond, callback),
+            )
 
     def at(x):
         """Cost, right-hand side and derivative.  The misfit needs no other
@@ -281,6 +299,11 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
         if callback is not None:
             callback(i, x)
     return x
+
+
+def _room(b: torch.Tensor, x0: torch.Tensor, vectors: int):
+    """The solver's share of the memory: vectors of unknowns, three of images."""
+    return _stream.reserve(b, 3 + vectors * x0.numel() / max(1, b.numel()))
 
 
 class IRGNMBlock(torch.nn.Module):
@@ -411,6 +434,20 @@ def irgnm(
         precond=precond,
     )
     state = block.start(F, y, x0, xref)
+    recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref))
+    if iters > 0 and inner is None and _native_solver(state.problem, y, x0):
+        # A derivative is that of the last step, which then runs apart.
+        steps = iters - 1 if recorded else iters
+        settings = {"iters": block.cg_iters, "tol": block.cg_tol}
+        with torch.no_grad(), _room(state.problem.b, x0, 6 + (precond is not None)):
+            x = _native.gauss_newton(
+                *(state.problem, x0, xref, 0.0),
+                [float(block.weight(k)) for k in range(steps)],
+                *(0.0, settings, precond, None),
+            )
+        if not recorded:
+            return x
+        return block(dataclasses.replace(state, x=x, k=steps)).x
     with torch.no_grad():
         for _ in range(iters - 1):
             state = block(state)

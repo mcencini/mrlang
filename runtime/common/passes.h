@@ -259,6 +259,32 @@ struct Clamp {
   }
 };
 
+/// <s, a - 2 b>;  r = b - a.  For a = N s that is the misfit but for |y|^2,
+/// and what the adjoint of the derivative is applied to.  r may be a.
+struct Misfit {
+  static constexpr int In = 0, Out = 1;
+  const cx *s_, *a, *b;
+  cx *r;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx image = a[i], data = b[i];
+    s[0] += dot<S>(s_[i], image - 2.0f * data);
+    r[i] = data - image;
+  }
+};
+
+/// r -= lam (x - x0), or lam x;  the squared size of what lam weighs
+template <bool Centre> struct Pull {
+  static constexpr int In = 0, Out = 1;
+  const cx *x, *x0;
+  cx *r;
+  float lam;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx away = Centre ? x[i] - x0[i] : x[i];
+    s[0] += square<S>(away);
+    r[i] = r[i] - lam * away;
+  }
+};
+
 /// Where a backend keeps a scalar.
 enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, SLOTS };
 
@@ -371,6 +397,19 @@ public:
   }
   void measure(void *gx, void *z, int64_t n) {
     run(Measure{c(gx), c(z)}, n, {}, {S0, S1, S2}, true);
+  }
+
+  void overlap(void *a, void *b, int slot, int64_t n) {
+    run(Inner{c(a), c(b)}, n, {}, {slot});
+  }
+  void misfit(void *s, void *a, void *b, void *r, int slot, int64_t n) {
+    run(Misfit{c(s), c(a), c(b), c(r)}, n, {}, {slot});
+  }
+  void pull(void *x, void *x0, void *r, double lam, int slot, int64_t n) {
+    if (x0)
+      run(Pull<true>{c(x), c(x0), c(r), float(lam)}, n, {}, {slot});
+    else
+      run(Pull<false>{c(x), nullptr, c(r), float(lam)}, n, {}, {slot});
   }
 
   // Updates.
