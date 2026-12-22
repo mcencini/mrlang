@@ -6,7 +6,7 @@ compiled form, which ``solver_plan`` lists.  Scalars stay on the device:
 nothing reads a value back per iteration (which would make a GPU wait),
 except the stopping tests, which run only when a tolerance is asked for (in
 ``cg`` and ``fista`` every ``check`` iterations), and ADMM's residuals.  The
-same loops in PyTorch serve double precision, for which there is no module.
+same loops in PyTorch serve devices without the module, and test it.
 
 All of them are differentiable, by one more run of the same solver
 (``_autograd`` has the rules); that assumes they have converged.  For a few
@@ -45,8 +45,10 @@ def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _ratio(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """a / b, and zero where b is zero (a converged system), on the device."""
-    return torch.where(b > 0, a / b, torch.zeros_like(a))
+    """a / b, and zero once either has underflowed (a converged system), on the
+    device.  As ``ratio`` in runtime/common/passes.h."""
+    least = torch.finfo(a.dtype).tiny / torch.finfo(a.dtype).eps
+    return torch.where((a > least) & (b > least), a / b, torch.zeros_like(a))
 
 
 def cg(
@@ -161,8 +163,7 @@ def _cg(normal, b, lam, x0, iters, tol, check, precond=None) -> torch.Tensor:
 
 
 def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None):
-    """The same loop in PyTorch: for double precision, and for devices without
-    the native module."""
+    """The same loop in PyTorch: for devices without the native module."""
     if x0 is None:
         x = torch.zeros_like(b)
         r = b.clone()

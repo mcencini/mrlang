@@ -7,7 +7,7 @@ pulses (runtime/pulse.h) and gradient design (runtime/design).  Each is one smal
 library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
 for CUDA; gradient design runs on the host only.
 
-    python tools/build_modules.py [--target TARGET] [output directory]
+    python tools/build_modules.py [--target TARGET] [--only NAME ...] [output directory]
 
 The toolchains are those of tools/toolchain.py, as for tools/build_nufft.py:
 the CPU libraries bind to PyTorch's OpenMP runtime, and the CUDA one carries
@@ -31,7 +31,12 @@ from toolchain import (
     toolchain,
 )
 
-MODULES = ("design", "low_rank", "networks", "solvers", "wavelet", "epg_adjoint", "pools", "pulse")  # fmt: skip # noqa: E501
+MODULES = (
+    *("design", "low_rank", "networks", "solvers", "solvers64", "wavelet"),
+    *("epg_adjoint", "pools", "pulse"),
+)
+# Modules that are another one's sources with other settings.
+VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 # Modules with no version for cards.
 HOST_ONLY = ("design",)
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
@@ -51,6 +56,7 @@ LINK = [
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build the hand-written modules.")
     parser.add_argument("out", nargs="?", type=pathlib.Path)
+    parser.add_argument("--only", nargs="+", choices=MODULES, default=MODULES)
     parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
     args = parser.parse_args()
     target = TARGETS[args.target]
@@ -71,14 +77,15 @@ def main() -> None:
         elif target != host_target():
             parser.error(f"the {target.name} modules are built on that platform")
 
-        for name in MODULES:
-            src = ROOT / "runtime" / "cpu" / f"{name}.cpp"
+        for name in args.only:
+            source, defines = VARIANTS.get(name, (name, []))
+            src = ROOT / "runtime" / "cpu" / f"{source}.cpp"
             for level in target.levels:
                 dst = out / f"{name}_cpu_{level}{target.suffix}"
                 obj = dst.with_suffix(f".{os.getpid()}.o")
                 contract = "off" if name in EXACT else "fast"
                 fast = [f"-ffp-contract={contract}", "-fno-math-errno"]
-                fast.append("-Wno-psabi")  # vectors stay inside the library
+                fast += ["-Wno-psabi", *defines]  # vectors stay inside the library
                 fast += _level_flags(level, zig=target.name == "macos-arm64")
                 if target.name in FOREIGN:
                     cc = tools["c++"]
@@ -101,15 +108,15 @@ def main() -> None:
                 dst = out / f"{name}_cuda.so"
                 tmp = dst.with_suffix(f".{os.getpid()}.tmp")
                 obj = tmp.with_suffix(".o")
-                src = ROOT / "runtime" / "cuda" / f"{name}.cu"
+                src = ROOT / "runtime" / "cuda" / f"{source}.cu"
                 host = ["-Xcompiler", "-fPIC", "-Xcompiler", "-fvisibility=hidden"]
                 arch = ["-gencode", "arch=compute_60,code=compute_60"]
-                run([nvcc, "-O3", "-std=c++17", "-ccbin", cxx, *arch, *host, "-c", src, "-o", obj])  # fmt: skip # noqa: E501
+                run([nvcc, "-O3", "-std=c++17", "-ccbin", cxx, *arch, *host, *defines, "-c", src, "-o", obj])  # fmt: skip # noqa: E501
                 run([cxx, obj, cudart, *LINK, "-lpthread", "-ldl", "-lrt", "-o", tmp])
                 obj.unlink()
                 finish(tmp, dst)
 
-    if nvcc:
+    if nvcc and args.only == MODULES:
         paired(out, nvcc, cxx, finish)
 
 

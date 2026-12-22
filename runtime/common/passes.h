@@ -17,20 +17,39 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 #include "complex.h"
 
+#ifndef MRLANG_REAL
+#define MRLANG_REAL float
+#endif
+
 namespace mrlang_solvers {
 
-using namespace mrlang;
+using mrlang::Complex;
+using mrlang::dot;
+using mrlang::square;
 
-/// a / b, and zero where b is: a system that is solved already.
-MRLANG_HD float ratio(double a, double b) { return b > 0 ? static_cast<float>(a / b) : 0.0f; }
+/// The precision of the arrays: single, or double in a library of its own
+/// that is compiled from the same sources with MRLANG_REAL=double.
+using real = MRLANG_REAL;
+using cx = Complex<real>;
+
+/// a / b, and zero once either is so small that squares of numbers of this
+/// precision have lost digits: a system that is solved already.  Without a
+/// tolerance the iterations go on past that point, and the quotients of what
+/// is left would make the search direction grow until it overflows.
+MRLANG_HD real ratio(double a, double b) {
+  constexpr double least =
+      double(std::numeric_limits<real>::min()) / std::numeric_limits<real>::epsilon();
+  return a > least && b > least ? static_cast<real>(a / b) : real(0);
+}
 
 struct Copy {
   static constexpr int In = 0, Out = 0;
-  float f;
+  real f;
   const cx *in;
   cx *out;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = f * in[i]; }
@@ -38,7 +57,7 @@ struct Copy {
 
 struct Add {
   static constexpr int In = 0, Out = 0;
-  float f;
+  real f;
   const cx *in;
   cx *out;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
@@ -52,7 +71,7 @@ template <bool Rest> struct Residual {
   const cx *x;
   cx *r;
   const cx *q, *t;
-  float rho, lam;
+  real rho, lam;
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
     const cx a = r[i];
     s[0] += square<S>(a);
@@ -81,7 +100,7 @@ template <bool Rest, bool Shift> struct Curvature {
   const cx *p;
   cx *q;
   const cx *t;
-  float rho, lam;
+  real rho, lam;
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
     const cx a = p[i];
     cx b = q[i];
@@ -100,7 +119,7 @@ struct Reduce {
   static constexpr int In = 2, Out = 1;
   cx *r;
   const cx *q;
-  float a = 0;
+  real a = 0;
   MRLANG_HD void prepare(const double *in) { a = -ratio(in[0], in[1]); }
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
     const cx v = r[i] + a * q[i];
@@ -115,7 +134,7 @@ template <bool Last> struct Turn {
   cx *x;
   const cx *r;
   cx *p;
-  float a = 0, b = 0;
+  real a = 0, b = 0;
   MRLANG_HD void prepare(const double *in) {
     a = ratio(in[0], in[1]);
     b = ratio(in[2], in[0]);
@@ -170,9 +189,9 @@ struct Normalize {
   static constexpr int In = 1, Out = 0;
   const cx *x;
   cx *y;
-  float f = 0;
+  real f = 0;
   MRLANG_HD void prepare(const double *in) {
-    f = in[0] > 0 ? static_cast<float>(1.0 / sqrt(in[0])) : 0.0f;
+    f = in[0] > 0 ? static_cast<real>(1.0 / sqrt(in[0])) : real(0);
   }
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { y[i] = f * x[i]; }
 };
@@ -206,7 +225,7 @@ struct Descend {
   static constexpr int In = 0, Out = 0;
   cx *z;
   const cx *g, *b;
-  float step;
+  real step;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     z[i] = z[i] - step * (g[i] - b[i]);
   }
@@ -217,7 +236,7 @@ struct Mix {
   static constexpr int In = 0, Out = 0;
   cx *x;
   const cx *y;
-  float c, d;
+  real c, d;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     x[i] = c * x[i] + d * y[i];
   }
@@ -227,7 +246,7 @@ struct Mix {
 template <bool Both> struct Gap {
   static constexpr int In = 0, Out = 0;
   const cx *b, *p, *q;
-  float rho;
+  real rho;
   cx *r;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     r[i] = b[i] + rho * (Both ? p[i] - q[i] : p[i]);
@@ -238,7 +257,7 @@ template <bool Both> struct Gap {
 struct Relaxed {
   cx *u, *z;
   const cx *g;
-  float of_u, of_z, of_g;
+  real of_u, of_z, of_g;
   MRLANG_HD cx operator()(int64_t i) const { return of_u * u[i] + of_z * z[i] + of_g * g[i]; }
 };
 
@@ -255,33 +274,30 @@ struct Clamp {
   cx *z;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     const cx a = z[i];
-    z[i] = {a.x < 0 ? 0.0f : a.x, a.y < 0 ? 0.0f : a.y};
+    z[i] = {a.x < 0 ? real(0) : a.x, a.y < 0 ? real(0) : a.y};
   }
 };
 
 /// Where a backend keeps a scalar.
 enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, SLOTS };
 
-/// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
-/// count, out), zero(array, n) and clear(slot, count), beside the passes that
-/// are not a plain walk over the entries (shrink, tangent, roll, low_rank).
 /// Adam (BART's adam_update_apply, src/iter/iter6_ops.c) with the bias of the
 /// moments corrected as PyTorch does, for real numbers in either precision; a
 /// complex array is one of twice as many.
 ///
-/// m += (1 - b1) (g - m);  v = b2 v + (1 - b2) w^2;  x -= step m / (sqrt(v) / root + eps)
+/// m += (1 - b1) (g - m);  v = b2 v + (1 - b2) w^2;  x -= step m / (scale sqrt(v) + eps)
 ///
 /// w is g, or for entries that a constraint ties together their common size.
 template <class T> struct Adam {
   static constexpr int In = 0, Out = 0;
   T *x, *m, *v;
   const T *g, *w;
-  T b1, b2, step, root, eps;
+  T b1, b2, step, scale, eps;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     const T a = g[i], b = w[i];
     m[i] += b1 * (a - m[i]);
     v[i] = b2 * v[i] + (T(1) - b2) * b * b;
-    x[i] -= step * m[i] / (std::sqrt(v[i]) / root + eps);
+    x[i] -= step * m[i] / (std::sqrt(v[i]) * scale + eps);
   }
 };
 
@@ -291,9 +307,12 @@ Adam<T> adam(void *x, void *m, void *v, const void *g, const void *w, double bet
   const double first = 1 - std::pow(beta1, t), second = 1 - std::pow(beta2, t);
   return {static_cast<T *>(x), static_cast<T *>(m), static_cast<T *>(v),
           static_cast<const T *>(g), static_cast<const T *>(w), T(1 - beta1), T(beta2), T(step / first),
-          T(std::sqrt(second)), T(eps)};
+          T(1 / std::sqrt(second)), T(eps)};
 }
 
+/// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
+/// count, out), zero(array, n) and clear(slot, count), beside the passes that
+/// are not a plain walk over the entries (shrink, tangent, roll, low_rank).
 template <class Backend> class Passes {
   int rs = RS, next = NEXT; // they trade places
 
@@ -308,19 +327,19 @@ public:
   /// out = f in, or out += f in
   void combine(bool add, double f, void *in, void *out, int64_t n) {
     if (add)
-      run(Add{float(f), c(in), c(out)}, n);
+      run(Add{real(f), c(in), c(out)}, n);
     else if (f == 0) // whatever `in` holds: the array may be new
       static_cast<Backend *>(this)->zero(out, n);
     else if (f != 1 || in != out)
-      run(Copy{float(f), c(in), c(out)}, n);
+      run(Copy{real(f), c(in), c(out)}, n);
   }
 
   // Conjugate gradients.
   void residual(void *x, void *r, void *q, void *t, double rho, double lam, int64_t n) {
     if (t)
-      run(Residual<true>{c(x), c(r), c(q), c(t), float(rho), float(lam)}, n, {}, {SIZE});
+      run(Residual<true>{c(x), c(r), c(q), c(t), real(rho), real(lam)}, n, {}, {SIZE});
     else
-      run(Residual<false>{c(x), c(r), c(q), nullptr, 0, float(lam)}, n, {}, {SIZE});
+      run(Residual<false>{c(x), c(r), c(q), nullptr, 0, real(lam)}, n, {}, {SIZE});
   }
   void start(void *r, void *p, bool started, int64_t n) {
     run(Start{c(r), c(p)}, n, {}, {rs});
@@ -329,9 +348,9 @@ public:
   }
   void curvature(void *p, void *q, void *t, double rho, double lam, int64_t n) {
     if (t)
-      run(Curvature<true, true>{c(p), c(q), c(t), float(rho), float(lam)}, n, {}, {PQ});
+      run(Curvature<true, true>{c(p), c(q), c(t), real(rho), real(lam)}, n, {}, {PQ});
     else if (lam != 0)
-      run(Curvature<false, true>{c(p), c(q), nullptr, 0, float(lam)}, n, {}, {PQ});
+      run(Curvature<false, true>{c(p), c(q), nullptr, 0, real(lam)}, n, {}, {PQ});
     else
       run(Curvature<false, false>{c(p), c(q), nullptr, 0, 0}, n, {}, {PQ});
   }
@@ -375,19 +394,19 @@ public:
 
   // Updates.
   void descend(void *z, void *g, void *b, double step, int64_t n) {
-    run(Descend{c(z), c(g), c(b), float(step)}, n);
+    run(Descend{c(z), c(g), c(b), real(step)}, n);
   }
   void mix(void *x, void *y, double a, double b, int64_t n) {
-    run(Mix{c(x), c(y), float(a), float(b)}, n);
+    run(Mix{c(x), c(y), real(a), real(b)}, n);
   }
   void gap(void *b, void *p, void *q, double rho, void *r, int64_t n) {
     if (q)
-      run(Gap<true>{c(b), c(p), c(q), float(rho), c(r)}, n);
+      run(Gap<true>{c(b), c(p), c(q), real(rho), c(r)}, n);
     else
-      run(Gap<false>{c(b), c(p), nullptr, float(rho), c(r)}, n);
+      run(Gap<false>{c(b), c(p), nullptr, real(rho), c(r)}, n);
   }
   void absorb(void *u, void *z, void *g, double of_u, double of_z, double of_g, int64_t n) {
-    run(Absorb{{c(u), c(z), c(g), float(of_u), float(of_z), float(of_g)}}, n);
+    run(Absorb{{c(u), c(z), c(g), real(of_u), real(of_z), real(of_g)}}, n);
   }
   void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
 };

@@ -17,7 +17,7 @@ def device(request):
 @pytest.fixture(params=["module", "python"])
 def loop(request, monkeypatch):
     if request.param == "python":
-        monkeypatch.setattr(_adam, "solver_library", lambda kind: None)
+        monkeypatch.setattr(_adam, "solver_library", lambda *_: None)
 
 
 def random(*shape, dtype=torch.float64, seed=0):
