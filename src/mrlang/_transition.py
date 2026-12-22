@@ -98,7 +98,7 @@ def _composed(weight, theta, turn_z):
     start = torch.zeros((4, points), dtype=torch.float64)
     start[0] = 1
     drive = torch.view_as_real(weight[None].resolve_conj()).contiguous()
-    turns = turn_z.repeat_interleave(len(theta)).contiguous()
+    turns = turn_z.to(torch.float64).repeat_interleave(len(theta))
     with torch.enable_grad():
         flips.requires_grad_()
         pair = _Play.apply(drive, flips, None, None, turns, None, start)

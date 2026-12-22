@@ -77,6 +77,8 @@ class _Play(torch.autograd.Function):
     def problem(tensors) -> dict:
         drive, start = tensors[0], tensors[-1]
         points = start.shape[1]
+        if any(t is not None and t.dtype != start.dtype for t in tensors):
+            raise TypeError("a pulse takes tensors of one precision")
         return dict(
             zip(_Play.NAMES, tensors, strict=True),
             samples=drive.shape[1],
