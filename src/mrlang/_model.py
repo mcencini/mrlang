@@ -22,7 +22,7 @@ from collections.abc import Callable
 
 import torch
 
-from ._linop import Linop
+from ._linop import LinearOperator
 from ._solvers import cg
 from ._torchop import TorchOp
 
@@ -45,7 +45,7 @@ class SignalModel:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return self._frames_first(self.model(x))
 
-    def linearize(self, x: torch.Tensor) -> Linop:
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
         """The Jacobian at ``x`` as an operator from real parameter updates
         ``(*spatial, channels)`` to ``(contrasts, *spatial)``; its adjoint is
         ``Re(J^H v)``, the adjoint for real parameters."""
@@ -85,7 +85,7 @@ class SignalModel:
 
 def gauss_newton(
     model: SignalModel,
-    E: Linop,
+    E: LinearOperator,
     y: torch.Tensor,
     x0: torch.Tensor,
     *,
@@ -112,7 +112,7 @@ def gauss_newton(
         if lam:
             rhs.sub_(x - x0, alpha=lam)
 
-        def normal(d: torch.Tensor, J: Linop = J) -> torch.Tensor:
+        def normal(d: torch.Tensor, J: LinearOperator = J) -> torch.Tensor:
             return J.H(EN(J(d)))
 
         d = cg(normal, rhs, lam=lam, iters=cg_iters)

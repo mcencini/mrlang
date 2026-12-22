@@ -40,9 +40,9 @@ for nc, n in ((8, 256), (32, 320)):
     x = torch.randn(n, n, dtype=torch.complex64, device=dev)
 
     def model(storage):
-        C = mr.Multiply(maps, ishape=(n, n), storage=storage)
-        F = mr.FFT(maps.shape, axes=(1, 2), centered=True)
-        M = mr.Multiply(mask, ishape=maps.shape)
+        C = mr.Coils(maps, (n, n), storage=storage)
+        F = mr.FFT(maps.shape, axes=(1, 2), centred=True)
+        M = mr.Sampling(mask, maps.shape)
         return M @ F @ C
 
     A, B = model(None), model(torch.bfloat16)

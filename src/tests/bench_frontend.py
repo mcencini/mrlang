@@ -57,10 +57,10 @@ def main():
     maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
     T = torch.randn(big, dtype=torch.complex64, generator=g).to(device)
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
-    C = mr.Multiply(maps, ishape=shape)
-    P = mr.Pad(maps.shape, (nc, *big))
-    F = mr.FFT((nc, *big), axes=(1, 2), centered=True)
-    N = C.H @ P.H @ F.H @ mr.Multiply(T, ishape=(nc, *big)) @ F @ P @ C
+    C = mr.Coils(maps, shape)
+    P = mr.Resize((nc, *big), maps.shape)
+    F = mr.FFT((nc, *big), axes=(1, 2), centred=True)
+    N = C.H @ P.H @ F.H @ mr.Diagonal(T, (nc, *big)) @ F @ P @ C
 
     def fftc(v, inverse=False):
         f = torch.fft.ifftn if inverse else torch.fft.fftn

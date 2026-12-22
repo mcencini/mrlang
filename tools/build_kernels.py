@@ -42,8 +42,8 @@ def r(*shape):
     return torch.zeros(shape, dtype=torch.float32)
 
 
-def catalog() -> list[mr.Linop]:
-    ops: list[mr.Linop] = []
+def catalog() -> list[mr.LinearOperator]:
+    ops: list[mr.LinearOperator] = []
 
     def add(op):
         ops.extend([op, op.H])
@@ -69,10 +69,10 @@ def catalog() -> list[mr.Linop]:
             for centered in (False, True):
                 add(
                     mr.FFT(
-                        shape, axes=tuple(range(rank - naxes, rank)), centered=centered
+                        shape, axes=tuple(range(rank - naxes, rank)), centred=centered
                     )
                 )
-        add(mr.Pad(shape, tuple(2 * n for n in shape)))
+        add(mr.Resize(tuple(2 * n for n in shape), shape))
         # A matrix along an axis: a basis (one matrix), or one per sample.
         if rank >= 2:
             for axis in range(min(2, rank - 1) + 1 if rank > 2 else 1):
@@ -102,7 +102,7 @@ def catalog() -> list[mr.Linop]:
         # Differences along the trailing 1 to 3 axes (total variation), and
         # their normal operator (a periodic Laplacian) as one kernel.
         for naxes in range(1, min(rank, 3) + 1):
-            G = mr.Grad(shape, axes=tuple(range(rank - naxes, rank)))
+            G = mr.Gradient(shape, axes=tuple(range(rank - naxes, rank)))
             add(G)
             ops.append(G.N)
 
@@ -111,9 +111,9 @@ def catalog() -> list[mr.Linop]:
     for ndim in (2, 3):
         for storage in (None, torch.bfloat16):
             maps, mask = c(2, *(2,) * ndim), r(*(2,) * ndim)
-            C = mr.Multiply(maps, ishape=maps.shape[1:], storage=storage)
-            F = mr.FFT(maps.shape, axes=tuple(range(1, ndim + 1)), centered=True)
-            M = mr.Multiply(mask, ishape=maps.shape)
+            C = mr.Coils(maps, maps.shape[1:], storage=storage)
+            F = mr.FFT(maps.shape, axes=tuple(range(1, ndim + 1)), centred=True)
+            M = mr.Sampling(mask, maps.shape)
             A = M @ F @ C
             ops.extend([A, A.H, A.N])
             # The same without a mask (fully sampled).
@@ -122,21 +122,21 @@ def catalog() -> list[mr.Linop]:
         # A series of images (echoes, frames) through shared coil maps, with
         # a mask per image: what a signal model's output is encoded by.
         maps, mask = c(2, 1, *(2,) * ndim), r(2, *(2,) * ndim)
-        C = mr.Multiply(maps, ishape=(2, *(2,) * ndim))
-        F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centered=True)
-        for A in (mr.Multiply(mask, ishape=C.oshape) @ F @ C, F @ C):
+        C = mr.Coils(maps, (2, *(2,) * ndim))
+        F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
+        for A in (mr.Sampling(mask, C.oshape) @ F @ C, F @ C):
             ops.extend([A, A.H, A.N])
         # The same series written on a temporal basis (coefficients in,
         # frames sampled): forward, adjoint, and the normal operator, where
         # mask and basis collapse into a matrix per sample.
         for basis in (c(2, 2), r(2, 2)):
             B = mr.Mix(basis, C.oshape, axis=1)
-            A = mr.Multiply(mask, ishape=C.oshape) @ B @ F @ C
+            A = mr.Sampling(mask, C.oshape) @ B @ F @ C
             ops.extend([A, A.H, A.N])
         mask = r(*(2,) * ndim)
         # Single-coil.
-        F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centered=True)
-        S = mr.Multiply(mask) @ F1
+        F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centred=True)
+        S = mr.Sampling(mask) @ F1
         ops.extend([S, S.H, S.N])
     # Toeplitz normal operators (non-Cartesian A^H A without gridding): pad
     # to the doubled grid, FFT, multiply by the transfer function, inverse
@@ -145,24 +145,18 @@ def catalog() -> list[mr.Linop]:
     for ndim in (2, 3):
         small, big = (2,) * ndim, (4,) * ndim
         for transfer in (c(*big), r(*big)):
-            P = mr.Pad(small, big)
-            F = mr.FFT(big, axes=tuple(range(ndim)), centered=True)
-            ops.append(P.H @ F.H @ mr.Multiply(transfer) @ F @ P)
+            P = mr.Resize(big, small)
+            F = mr.FFT(big, axes=tuple(range(ndim)), centred=True)
+            ops.append(P.H @ F.H @ mr.Diagonal(transfer) @ F @ P)
             # A batch (coils, frames) through the same transfer function.
-            Pb = mr.Pad((2, *small), (2, *big))
-            Fb = mr.FFT((2, *big), axes=tuple(range(1, ndim + 1)), centered=True)
-            ops.append(Pb.H @ Fb.H @ mr.Multiply(transfer, ishape=(2, *big)) @ Fb @ Pb)
+            Pb = mr.Resize((2, *big), (2, *small))
+            Fb = mr.FFT((2, *big), axes=tuple(range(1, ndim + 1)), centred=True)
+            ops.append(Pb.H @ Fb.H @ mr.Diagonal(transfer, (2, *big)) @ Fb @ Pb)
             for storage in (None, torch.bfloat16):
                 maps = c(2, *small)
-                C = mr.Multiply(maps, ishape=small, storage=storage)
+                C = mr.Coils(maps, small, storage=storage)
                 ops.append(
-                    C.H
-                    @ Pb.H
-                    @ Fb.H
-                    @ mr.Multiply(transfer, ishape=(2, *big))
-                    @ Fb
-                    @ Pb
-                    @ C
+                    C.H @ Pb.H @ Fb.H @ mr.Diagonal(transfer, (2, *big)) @ Fb @ Pb @ C
                 )
     return ops
 

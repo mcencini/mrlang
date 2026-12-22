@@ -61,7 +61,7 @@ if cuda:
     torch.cuda.empty_cache()
     before = used()
 A = mr.NUFFT(traj, (nc, n, n))
-C = mr.Multiply(maps, ishape=(n, n))
+C = mr.Coils(maps, (n, n))
 E = A @ C
 y = E(x)
 sync()

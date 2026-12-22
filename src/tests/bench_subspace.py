@@ -18,10 +18,10 @@ maps = torch.randn(nc, n, n, dtype=torch.complex64, device=dev)
 basis = torch.linalg.qr(torch.randn(T, K, dtype=torch.complex64))[0].to(dev)
 mask = (torch.rand(T, n, n, device=dev) < 0.05).float()
 x = torch.randn(K, n, n, dtype=torch.complex64, device=dev)
-C = mr.Multiply(maps[:, None], ishape=(K, n, n))
-F = mr.FFT(C.oshape, axes=(2, 3), centered=True)
+C = mr.Coils(maps[:, None], (K, n, n))
+F = mr.FFT(C.oshape, axes=(2, 3), centred=True)
 B = mr.Mix(basis, C.oshape, axis=1)
-E = mr.Multiply(mask, ishape=B.oshape) @ B @ F @ C
+E = mr.Sampling(mask, B.oshape) @ B @ F @ C
 
 
 def frames(v):  # the same arithmetic in PyTorch, through the frames

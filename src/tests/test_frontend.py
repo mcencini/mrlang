@@ -29,9 +29,9 @@ def problem(shape, device, seed=0):
 
 
 def sense(maps, mask):
-    C = mr.Multiply(maps, ishape=maps.shape[1:])
-    F = mr.FFT(maps.shape, axes=(-2, -1), centered=True)
-    M = mr.Multiply(mask, ishape=maps.shape)
+    C = mr.Coils(maps, maps.shape[1:])
+    F = mr.FFT(maps.shape, axes=(-2, -1), centred=True)
+    M = mr.Sampling(mask, maps.shape)
     return M @ F @ C
 
 
@@ -117,18 +117,12 @@ def test_other_compositions(device):
     r = torch.rand(12, generator=g).to(device)  # real, broadcasts
     x = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
     F = (
-        mr.FFT((6, 10, 12), axes=(0, 1, 2))
+        mr.FFT((6, 10, 12), axes=(0, 1, 2), centred=False)
         if device == "cpu"
-        else mr.FFT((6, 10, 12), axes=(1, 2))
+        else mr.FFT((6, 10, 12), axes=(1, 2), centred=False)
     )
     dims = (0, 1, 2) if device == "cpu" else (1, 2)
-    op = (
-        mr.Multiply(a)
-        @ F.H
-        @ mr.Multiply(r, ishape=a.shape)
-        @ F
-        @ mr.Multiply(b, ishape=a.shape)
-    )
+    op = mr.Diagonal(a) @ F.H @ mr.Diagonal(r, a.shape) @ F @ mr.Diagonal(b, a.shape)
     expected = a * torch.fft.ifftn(
         r * torch.fft.fftn(b * x, dim=dims, norm="ortho"), dim=dims, norm="ortho"
     )
@@ -169,8 +163,8 @@ def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
     g = torch.Generator().manual_seed(11)
     a = torch.randn(6, 10, dtype=torch.complex64, generator=g)
     x = torch.randn(6, 10, dtype=torch.complex64, generator=g)
-    F = mr.FFT((6, 10), axes=(1,))
-    op = F @ mr.Multiply(a) @ F.H @ mr.Multiply(a) @ F
+    F = mr.FFT((6, 10), axes=(1,), centred=False)
+    op = F @ mr.Diagonal(a) @ F.H @ mr.Diagonal(a) @ F
     plan = op.plan()
     assert "5 kernels in sequence" in plan and "without fusion" in plan
     f = lambda v: torch.fft.fft(v, dim=1, norm="ortho")  # noqa: E731
@@ -183,7 +177,7 @@ def test_a_form_without_any_kernel_is_an_error_that_says_what_to_do(monkeypatch)
     monkeypatch.delenv("MRLANG_JIT", raising=False)
     w = torch.zeros((2,) * 6, dtype=torch.complex64)
     with pytest.raises(mr.MissingKernel, match="tools/build_kernels.py"):
-        mr.Multiply(w)(w)
+        mr.Diagonal(w)(w)
 
 
 def test_jit_is_an_explicit_opt_in(monkeypatch, tmp_path):
@@ -197,22 +191,22 @@ def test_jit_is_an_explicit_opt_in(monkeypatch, tmp_path):
     w = torch.randn((2,) * 6, dtype=torch.complex64, generator=g)
     x = torch.randn((2,) * 6, dtype=torch.complex64, generator=g)
     count = mr.jit_compile_count()
-    assert rel(mr.Multiply(w)(x), w * x) < 2e-6
+    assert rel(mr.Diagonal(w)(x), w * x) < 2e-6
     assert mr.jit_compile_count() == count + 1
     assert len(list(tmp_path.glob("mrlang_k_*.so"))) == 1
 
 
 def test_errors_are_raised_when_the_operator_is_written():
     maps = torch.zeros(4, 16, 16, dtype=torch.complex64)
-    C = mr.Multiply(maps, ishape=(16, 16))
+    C = mr.Coils(maps, (16, 16))
     with pytest.raises(ValueError, match="cannot compose"):
-        mr.FFT((4, 16, 8), axes=(-1,)) @ C
+        mr.FFT((4, 16, 8), axes=(-1,), centred=False) @ C
     with pytest.raises(ValueError, match="do not broadcast"):
         mr.Multiply(maps, ishape=(16, 15))
     with pytest.raises(ValueError, match="would itself be broadcast"):
         mr.Multiply(maps, ishape=(1, 16, 16))
     with pytest.raises(ValueError, match="axes"):
-        mr.FFT((4, 16), axes=(2,))
+        mr.FFT((4, 16), axes=(2,), centred=False)
     with pytest.raises(ValueError, match="applied to a tensor of shape"):
         C(torch.zeros(16, 15, dtype=torch.complex64))
 
@@ -250,7 +244,7 @@ def test_single_operators_do_not_touch_their_input(device):
     x = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
     keep = x.clone()
     for centered in (False, True):
-        F = mr.FFT(x.shape, axes=(1, 2), centered=centered)
+        F = mr.FFT(x.shape, axes=(1, 2), centred=centered)
         ref = torch.fft.fftn(x, dim=(1, 2), norm="ortho")
         if centered:
             ref = fftc(x)
@@ -314,7 +308,7 @@ def test_pad_and_crop(device, ishape, oshape):
     g = torch.Generator().manual_seed(31)
     x = torch.randn(ishape, dtype=torch.complex64, generator=g).to(device)
     y = torch.randn(oshape, dtype=torch.complex64, generator=g).to(device)
-    P = mr.Pad(ishape, oshape)
+    P = mr.Resize(oshape, ishape)
     expected, index = ref_pad(x, oshape)
     assert torch.equal(P(x), expected)
     assert torch.equal(P.H(y), y[index])
@@ -353,9 +347,9 @@ def test_toeplitz_normal_equals_the_explicit_nonuniform_transform(device, shape)
         torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
     )
 
-    P = mr.Pad(shape, big)
-    F = mr.FFT(big, axes=axes, centered=True)
-    N = P.H @ F.H @ mr.Multiply(T.to(torch.complex64).to(device)) @ F @ P
+    P = mr.Resize(big, shape)
+    F = mr.FFT(big, axes=axes, centred=True)
+    N = P.H @ F.H @ mr.Diagonal(T.to(torch.complex64).to(device)) @ F @ P
     assert "1 fused kernel" in N.plan(device)
     got = N(x.to(torch.complex64).to(device))
     assert rel(got.cpu().to(torch.complex128), expected) < 2e-5
@@ -369,10 +363,10 @@ def test_multicoil_toeplitz_normal_is_fused(device):
     maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
     T = torch.randn(big, dtype=torch.complex64, generator=g).to(device)
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
-    C = mr.Multiply(maps, ishape=shape)
-    P = mr.Pad(maps.shape, (nc, *big))
-    F = mr.FFT((nc, *big), axes=(1, 2), centered=True)
-    N = C.H @ P.H @ F.H @ mr.Multiply(T, ishape=(nc, *big)) @ F @ P @ C
+    C = mr.Coils(maps, shape)
+    P = mr.Resize((nc, *big), maps.shape)
+    F = mr.FFT((nc, *big), axes=(1, 2), centred=True)
+    N = C.H @ P.H @ F.H @ mr.Diagonal(T, (nc, *big)) @ F @ P @ C
     assert "1 fused kernel" in N.plan(device)
     padded, index = ref_pad(maps * x, (nc, *big))
     expected = (maps.conj() * fftc(T * fftc(padded), inverse=True)[index]).sum(0)
@@ -455,7 +449,7 @@ def test_nufft_normal_is_the_fused_toeplitz_kernel(device):
     maps = torch.randn(nc, *spatial, dtype=torch.complex64, generator=g).to(device)
     x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
     A = mr.NUFFT(traj, (nc, *spatial), weights=w)
-    C = mr.Multiply(maps, ishape=spatial)
+    C = mr.Coils(maps, spatial)
     E = A @ C
     N = E.H @ E
     assert (
@@ -484,8 +478,8 @@ def test_nufft_reconstruction_by_conjugate_gradients():
     traj = random_traj(spatial, (4 * 256,), 9)
     maps = torch.randn(nc, *spatial, dtype=torch.complex64, generator=g)
     truth = torch.randn(spatial, dtype=torch.complex64, generator=g)
-    E = mr.NUFFT(traj, (nc, *spatial), tolerance=1e-6, upsampling=2.0) @ mr.Multiply(
-        maps, ishape=spatial
+    E = mr.NUFFT(traj, (nc, *spatial), tolerance=1e-6, upsampling=2.0) @ mr.Coils(
+        maps, spatial
     )
     y = E(truth)
     x = mr.cg(E.H @ E, E.H(y), iters=60, tol=1e-7)
@@ -504,9 +498,9 @@ def test_bfloat16_storage_of_maps_and_mask_is_fused_and_close(device):
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
 
     def model(storage):
-        C = mr.Multiply(maps, ishape=shape, storage=storage)
-        F = mr.FFT(maps.shape, axes=(1, 2), centered=True)
-        return mr.Multiply(mask, ishape=maps.shape) @ F @ C
+        C = mr.Coils(maps, shape, storage=storage)
+        F = mr.FFT(maps.shape, axes=(1, 2), centred=True)
+        return mr.Sampling(mask, maps.shape) @ F @ C
 
     A, B = model(None), model(torch.bfloat16)
     stored = B.factors[2].weights
@@ -524,7 +518,7 @@ def test_bfloat16_storage_of_maps_and_mask_is_fused_and_close(device):
     w = torch.rand(shape, generator=g).to(device)
     assert (
         rel(
-            mr.Multiply(w.to(torch.bfloat16))(x),
+            mr.Diagonal(w.to(torch.bfloat16))(x),
             w.to(torch.bfloat16).to(torch.float32) * x,
         )
         < 1e-6
@@ -543,7 +537,7 @@ def test_nufft_transfer_function_is_stored_real():
 def test_double_precision_is_refused_without_its_kernels():
     x = torch.randn(4, 6, dtype=torch.complex128)
     with pytest.raises(mr.MissingKernel, match="double"):
-        mr.FFT((4, 6), axes=(0, 1), centered=True)(x)
+        mr.FFT((4, 6), axes=(0, 1), centred=True)(x)
 
 
 def test_double_precision_from_the_same_source(monkeypatch, tmp_path):
@@ -559,9 +553,9 @@ def test_double_precision_from_the_same_source(monkeypatch, tmp_path):
     mask = (torch.rand(shape, generator=g) < 0.5).float()
     x = torch.randn(shape, dtype=torch.complex128, generator=g)
     A = (
-        mr.Multiply(mask, ishape=maps.shape)
-        @ mr.FFT(maps.shape, axes=(1, 2), centered=True)
-        @ mr.Multiply(maps, ishape=shape)
+        mr.Sampling(mask, maps.shape)
+        @ mr.FFT(maps.shape, axes=(1, 2), centred=True)
+        @ mr.Coils(maps, shape)
     )
     got = A.N(x)
     assert got.dtype == torch.complex128
@@ -580,8 +574,8 @@ def test_a_torch_function_composes_with_compiled_operators(device):
     nc, shape = 3, (12, 10)
     maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
-    C = mr.Multiply(maps, ishape=shape)
-    F = mr.FFT(maps.shape, axes=(1, 2), centered=True)
+    C = mr.Coils(maps, shape)
+    F = mr.FFT(maps.shape, axes=(1, 2), centred=True)
     roll = mr.TorchOp(
         lambda v: torch.roll(v, 3, dims=-1) * 2.0, maps.shape, maps.shape, name="Shift"
     )
@@ -610,7 +604,7 @@ def test_cg_matches_a_direct_solve_and_fista_recovers_a_sparse_image():
     g = torch.Generator().manual_seed(52)
     shape = (16, 16)
     mask = (torch.rand(shape, generator=g) < 0.6).float()
-    A = mr.Multiply(mask) @ mr.FFT(shape, axes=(0, 1), centered=True)
+    A = mr.Sampling(mask) @ mr.FFT(shape, axes=(0, 1), centred=True)
     truth = torch.zeros(shape, dtype=torch.complex64)
     idx = torch.randperm(256, generator=g)[:12]
     truth.view(-1)[idx] = torch.randn(12, dtype=torch.complex64, generator=g) * 3
@@ -633,7 +627,7 @@ def test_cg_matches_a_direct_solve_and_fista_recovers_a_sparse_image():
 )
 def test_gradient_and_its_adjoint(device, shape, axes):
     g = torch.Generator().manual_seed(61)
-    G = mr.Grad(shape, axes=axes)
+    G = mr.Gradient(shape, axes=axes)
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
     want = torch.stack([torch.roll(x, -1, dims=a) - x for a in G.axes])
     assert rel(G(x), want) < 1e-6
@@ -660,9 +654,9 @@ def test_total_variation_reconstruction_by_admm(device):
     truth = truth.to(torch.complex64).to(device)
     mask = (torch.rand(shape, generator=g) < 0.35).float()
     mask[14:18, 14:18] = 1.0
-    A = mr.Multiply(mask.to(device)) @ mr.FFT(shape, axes=(0, 1), centered=True)
+    A = mr.Sampling(mask.to(device)) @ mr.FFT(shape, axes=(0, 1), centred=True)
     y = A(truth)
-    G = mr.Grad(shape)
+    G = mr.Gradient(shape)
     rec = mr.admm(
         A.N,
         A.H(y),
@@ -687,9 +681,9 @@ def _t2_fit(device, model_op, truth, x0, te):
     maps = (maps / maps.abs().pow(2).sum(0).sqrt()).to(device)
     mask = (torch.rand(ne, *shape, generator=g) < 0.7).float().to(device)
     full = (nc, ne, *shape)  # coils, echoes, y, x
-    C = mr.Multiply(maps[:, None], ishape=(ne, *shape))
-    F = mr.FFT(full, axes=(2, 3), centered=True)
-    E = mr.Multiply(mask, ishape=full) @ F @ C
+    C = mr.Coils(maps[:, None], (ne, *shape))
+    F = mr.FFT(full, axes=(2, 3), centred=True)
+    E = mr.Sampling(mask, full) @ F @ C
     assert "1 fused kernel" in E.N.plan(device)
     M = mr.SignalModel(model_op)
     y = E(M(truth.to(device)))
@@ -780,7 +774,7 @@ def test_wavelet_regularised_reconstruction_and_low_rank_threshold():
     )
     mask = (torch.rand(shape, generator=g) < 0.4).float()
     mask[12:20, 12:20] = 1.0
-    A = mr.Multiply(mask) @ mr.FFT(shape, axes=(0, 1), centered=True)
+    A = mr.Sampling(mask) @ mr.FFT(shape, axes=(0, 1), centred=True)
     y = A(truth)
     W = mr.Wavelet(shape, levels=3, wavelet="haar")
     # Synthesis form: solve for coefficients c with x = W^H c.
@@ -839,10 +833,10 @@ def test_subspace_normal_never_forms_the_frames(device):
     ].to(device)
     mask = (torch.rand(T, *shape, generator=g) < 0.3).float().to(device)
     coeffs = torch.randn(K, *shape, dtype=torch.complex64, generator=g).to(device)
-    C = mr.Multiply(maps[:, None], ishape=(K, *shape))
-    F = mr.FFT(C.oshape, axes=(2, 3), centered=True)
+    C = mr.Coils(maps[:, None], (K, *shape))
+    F = mr.FFT(C.oshape, axes=(2, 3), centred=True)
     B = mr.Mix(basis, C.oshape, axis=1)
-    E = mr.Multiply(mask, ishape=B.oshape) @ B @ F @ C
+    E = mr.Sampling(mask, B.oshape) @ B @ F @ C
     assert E.oshape == (nc, T, *shape)
     k = fftc(maps[:, None] * coeffs)  # (nc, K, y, x)
     frames = mask * torch.einsum("tk,ckyx->ctyx", basis, k)
@@ -900,7 +894,7 @@ def test_coil_maps_fused_into_cufinufft(spatial, weighted):
         A = mr.NUFFT(
             traj, (coils, *spatial), weights=w, toeplitz=False, max_batch=max_batch
         )
-        E = A @ mr.Multiply(maps, ishape=spatial)
+        E = A @ mr.Coils(maps, spatial)
         assert "coil maps and weights fused" in E.plan(dev)
         assert "coil maps and weights fused" in E.H.plan(dev)
         assert rel(E(x), A(maps * x)) < 1e-5
@@ -925,9 +919,9 @@ def _sense(nc, n, device, maps_device=None):
     maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
     mask = (torch.rand(n, n, generator=g) < 0.4).float()
     maps = maps.to(maps_device or device)
-    C = mr.Multiply(maps, ishape=(n, n))
-    F = mr.FFT((nc, n, n), axes=(-2, -1), centered=True)
-    P = mr.Multiply(mask.to(device), ishape=(nc, n, n))
+    C = mr.Coils(maps, (n, n))
+    F = mr.FFT((nc, n, n), axes=(-2, -1), centred=True)
+    P = mr.Sampling(mask.to(device), (nc, n, n))
     return P, F, C
 
 
@@ -981,7 +975,7 @@ def test_coil_maps_in_host_memory_are_streamed_to_the_card():
     want = A(x), A.H(y), A.N(x)
     for pinned in (True, False):
         maps = C.weights.cpu()
-        Ch = mr.Multiply(mr.pin(maps) if pinned else maps, ishape=(n, n))
+        Ch = mr.Coils(mr.pin(maps) if pinned else maps, (n, n))
         for slab in (2, 3, 8):
             with mr.memory(slab=slab):
                 B = P @ F @ Ch
@@ -994,11 +988,189 @@ def test_coil_maps_in_host_memory_are_streamed_to_the_card():
                         assert a.device.type == "cuda"
                         assert rel(a, b) < 1e-5
     # k-space in host memory, arithmetic on the card, result back on the host
-    Pm = mr.Multiply(P.weights.cpu(), ishape=(nc, n, n))
-    Bh = Pm @ F @ mr.Multiply(mr.pin(C.weights.cpu()), ishape=(n, n))
+    Pm = mr.Sampling(P.weights.cpu(), (nc, n, n))
+    Bh = Pm @ F @ mr.Coils(mr.pin(C.weights.cpu()), (n, n))
     with mr.memory(device="cuda", slab=3):
         back = Bh.H(mr.pin(y.cpu()))
         fwd = Bh(x.cpu())
     assert back.device.type == "cpu" and fwd.device.type == "cpu"
     assert rel(back, want[1].cpu()) < 1e-5
     assert rel(fwd, want[0].cpu()) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nufft_runs_in_slabs_of_coils(device):
+    """Forward, adjoint and both normal operators of a non-Cartesian SENSE
+    encoding a slab of coils at a time; on CUDA with the maps on the host."""
+    g = torch.Generator().manual_seed(104)
+    nc, n, m = 6, 24, 500
+    traj = ((torch.rand(m, 2, generator=g) - 0.5) * n).to(device)
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g).to(device)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(nc, m, dtype=torch.complex64, generator=g).to(device)
+    N = mr.NUFFT(traj, (nc, n, n))
+    G = mr.NUFFT(traj, (nc, n, n), toeplitz=False)
+    C = mr.Coils(maps, (n, n))
+    E, Eg = N @ C, G @ C
+    want = E(x), E.H(y), E.N(x), Eg.N(x)
+    banks = [maps] + ([mr.pin(maps.cpu())] if device == "cuda" else [])
+    for bank in banks:
+        Cs = mr.Coils(bank, (n, n))
+        with mr.memory(slab=4):  # 4 does not divide 6: slabs of 3
+            E2, Eg2 = N @ Cs, G @ Cs
+            assert "2 slab(s) of 3" in E2.plan(device)
+            got = E2(x), E2.H(y), E2.N(x), Eg2.N(x)
+        for a, b in zip(got, want, strict=True):
+            assert a.device.type == device
+            assert rel(a, b) < 1e-5
+
+
+# --- the names shared with bartorch -------------------------------------------
+
+
+def test_operators_under_bartorch_names():
+    x = torch.randn(6, 8, dtype=torch.complex64)
+    F = mr.FFT((6, 8), axes=(0, 1))  # centred unless told otherwise
+    want = torch.fft.fftshift(torch.fft.fft2(torch.fft.ifftshift(x), norm="ortho"))
+    assert rel(F(x), want) < 1e-6
+    inverse = mr.FFT((6, 8), axes=(0, 1), inverse=True)
+    assert rel(inverse(F(x)), x) < 1e-6
+    assert rel(inverse.H(x), F(x)) < 1e-6
+    assert rel(mr.FFT((6, 8), axes=-1, centered=False)(x), mr_fft(x, -1)) < 1e-6
+
+    column = torch.tensor([1.0, 0, 1, 0, 1, 1])[:, None]
+    for pattern in (column, column.bool(), column.to(torch.complex64)):
+        P = mr.Sampling(pattern, (6, 8))
+        assert rel(P(x), column * x) == 0 and not P.weights.is_complex()
+    with pytest.raises(ValueError, match="real"):
+        mr.Sampling(1j * column, (6, 8))
+    with pytest.raises(ValueError, match="broadcast"):
+        mr.Diagonal(torch.ones(3, 6, 8), (6, 8))  # that is Coils
+
+
+def mr_fft(x, dim):
+    return torch.fft.fft(x, dim=dim, norm="ortho")
+
+
+def test_coils_share_maps_between_the_images_of_a_series():
+    maps = torch.randn(3, 6, 8, dtype=torch.complex64)
+    x = torch.randn(5, 6, 8, dtype=torch.complex64)
+    C = mr.Coils(maps, (5, 6, 8))
+    assert rel(C(x), maps[:, None] * x) < 1e-6
+    assert rel(C.H(C(x)), (maps.abs() ** 2).sum(0) * x) < 1e-6
+    with pytest.raises(ValueError, match="maps of shape"):
+        mr.Coils(maps, (8,))
+
+
+@pytest.mark.parametrize("oshape", [(8, 12), (4, 6), (8, 6), (6, 8), (7, 5)])
+def test_resize_keeps_the_centre(oshape):
+    x = torch.zeros(6, 8, dtype=torch.complex64)
+    x[3, 4] = 1
+    R = mr.Resize(oshape, (6, 8))
+    y = R(x)
+    assert tuple(y.shape) == oshape and y[oshape[0] // 2, oshape[1] // 2] == 1
+    u, v = torch.randn(6, 8, dtype=torch.complex64), torch.randn(
+        oshape, dtype=torch.complex64
+    )
+    left = torch.vdot(R(u).flatten(), v.flatten())
+    right = torch.vdot(u.flatten(), R.H(v).flatten())
+    assert abs(left - right) < 1e-4
+
+
+def test_old_names_still_resolve_with_a_warning():
+    with pytest.warns(DeprecationWarning, match="Gradient"):
+        assert mr.Grad is mr.Gradient
+    with pytest.warns(DeprecationWarning, match="Resize"):
+        assert mr.Pad((4,), (8,)).oshape == (8,)
+
+
+def test_solver_vectors_come_out_of_the_operator_budget():
+    """One budget for the operator and the solver: inside cg the operator is
+    planned once, with what the four vectors of the solver leave."""
+    g = torch.Generator().manual_seed(105)
+    nc, n = 8, 32
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    A = mr.FFT((nc, n, n), axes=(1, 2)) @ mr.Coils(maps, (n, n))
+    b = A.H(A(x))
+    want = mr.cg(A.N, b, iters=8)
+    kib = 1024  # an image is 8 KiB, a slab entry needs 16 KiB
+    with mr.memory(budget=100 * kib):
+        N = A.N
+        assert "slab(s) of 6 " in N.plan()
+        seen = []
+
+        def normal(v):
+            seen.append(N.plan().splitlines()[-1])
+            return N(v)
+
+        got = mr.cg(normal, b, iters=8)
+        with mr.reserve(b, 100):  # more than the budget: one entry at a time
+            assert "slab(s) of 1 " in N.plan()
+            assert rel(N(x), A.N(x)) < 1e-5
+    assert all("slab(s) of 4 " in line for line in seen), seen[0]
+    assert "set aside for the solver" in seen[0]
+    assert rel(got, want) < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_pin_locks_host_memory_where_it_is():
+    import gc
+
+    a = torch.randn(1 << 16, dtype=torch.complex64)
+    ptr = a.data_ptr()
+    b = mr.pin(a)
+    assert b is a and a.is_pinned() and a.data_ptr() == ptr
+    assert mr.pin(a) is a  # once
+    on_card = a.to("cuda", non_blocking=True)
+    assert torch.equal(on_card.cpu(), a)
+    other = a.detach()  # shares the memory, does not keep ``a`` alive
+    keep = other.clone()
+    del a, b, on_card
+    gc.collect()
+    assert torch.equal(other, keep) and not other.is_pinned()  # released, still valid
+    c = mr.pin(torch.randn(64, dtype=torch.complex64), copy=True)
+    assert c.is_pinned()
+    odd = torch.randn(8, 8, dtype=torch.complex64)[:, ::2]
+    assert mr.pin(odd).is_pinned()  # not contiguous: a page-locked copy
+
+
+def test_slabs_after_the_operator_ran_whole():
+    """An operator that has run whole keeps a plan; its slabs must not
+    inherit it (they once did, and every slab but the first was wrong)."""
+    g = torch.Generator().manual_seed(106)
+    nc, n, m = 6, 24, 500
+    traj = (torch.rand(m, 2, generator=g) - 0.5) * n
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    E = mr.NUFFT(traj, (nc, n, n)) @ mr.Coils(maps, (n, n))
+    want, normal = E(x), E.N(x)
+    with mr.memory(slab=3):
+        assert rel(E(x), want) < 1e-5
+        assert rel(E.N(x), normal) < 1e-5
+        assert rel(E.H(want), E.H(want.clone())) < 1e-6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_two_streams_wait_for_work_queued_on_the_card():
+    """The copy stream must not fill staging buffers while kernels queued on
+    the main stream still use that memory (it once did: wrong results)."""
+    g = torch.Generator().manual_seed(107)
+    nc, n = 16, 128
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, n, generator=g) > 0.5).float().cuda()
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+    F = mr.FFT((nc, n, n), axes=(1, 2))
+    P = mr.Sampling(mask, (nc, n, n))
+    want = (P @ F @ mr.Coils(maps.cuda(), (n, n))).N(x)
+    bank = mr.pin(maps.clone())
+    busy = torch.randn(1024, 1024, device="cuda")
+    for _ in range(20):
+        with mr.memory(slab=4, streams=2):
+            N = (P @ F @ mr.Coils(bank, (n, n))).N  # new buffers every time
+            for _ in range(4):
+                junk = busy @ busy  # work queued on the main stream
+                del junk  # its memory is free for PyTorch to hand out again
+            first = N(x)
+            second = N(x)  # straight after, while the first is still queued
+        assert rel(first, want) < 1e-5 and rel(second, want) < 1e-5

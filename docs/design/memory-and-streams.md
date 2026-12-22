@@ -42,19 +42,32 @@ Three rules follow.
 - **Budget.** `free memory x (1 - headroom)`, capped by `budget=` or
   `MRLANG_MEMORY_BUDGET`. Expected working memory per slab entry is two
   arrays of the largest intermediate plus the staging buffers; the largest
-  slab that fits is used, and the whole operator when everything fits and is
-  resident.
+  slab that fits is used. On a card, an operator whose largest intermediate
+  is above 64 MiB runs in slabs of about 16 MiB even when it would fit whole:
+  on an RTX 4060 that was 1.4 to 1.8 times faster at 48 coils of 512 x 512,
+  with 32 MiB of working memory in place of 192.
+- **Page-locking in place.** `mr.pin(t)` registers the memory of `t` with the
+  driver where it is (the way bartorch does) and releases it when `t` is
+  collected; a page-locked copy is the fallback. On the RTX 4060 laptop:
+  6 to 19 ms for 96 MiB against 108 ms for the copy, and transfers at the
+  same 11 GB/s.
+- **Solvers share the budget.** Each solver declares its vectors
+  (`mr.reserve(like, vectors)`: four for conjugate gradients); they come out
+  of the budget of every operator applied inside, `budget=` included. Free
+  memory is read once when the outermost solver starts and each operator is
+  planned once for the iteration, so the plan cannot drift between
+  iterations and planning costs nothing per application.
+- **The NUFFT splits over coils.** A slab is a transform of fewer coils with
+  the same trajectory; the slab size divides the coil count so that the
+  library's plan is made once.
 
 ## Not done yet
 
-- The NUFFT (FINUFFT, cuFINUFFT) and PyTorch operators are not split; cuFINUFFT
-  has its own batching (`max_batch`) and the fused coil pass.
-- Host memory is page-locked by copying (`mr.pin`). bartorch registers
-  existing memory in place, which avoids the copy.
-- Solver state is not part of the budget; it is image-sized in every solver
-  that exists.
-- The default prefers the whole operator when it fits. Whether a smaller slab
-  is as fast (and should therefore be the default) is to be decided from
-  measurements on the card.
+- PyTorch operators (`TorchOp`) are not split.
+- The memory FINUFFT and cuFINUFFT take for their own grids is not in the
+  estimate of a slab.
+- The two thresholds for small slabs on a card come from one card; they
+  should be measured per device.
+- The fixed cost of a slab (about 0.15 ms on the RTX 4060) is mostly Python.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.

@@ -32,12 +32,28 @@ import math
 import os
 import subprocess
 import sys
+import weakref
 
 import torch
 
-from ._linop import FFT, Dwt, Linop, Mix, Multiply, Pad, _Adjoint, _Compose
+from ._linop import (
+    _DERIVED,
+    FFT,
+    Dwt,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Pad,
+    _Adjoint,
+    _Compose,
+)
 
 HEADROOM = 0.2  # the share of free memory that is never planned for
+#: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
+#: runs in slabs of about SLAB_TARGET even when it would fit whole.  From one
+#: set of measurements on an RTX 4060; to be refined per device.
+WHOLE_UP_TO = 64 << 20
+SLAB_TARGET = 16 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -100,17 +116,86 @@ def memory(
         _SETTINGS.reset(token)
 
 
-def release(op: Linop) -> None:
+@dataclasses.dataclass
+class _Solve:
+    device: torch.device
+    free: int  # as found when the outermost solver started
+    state: int  # bytes the solvers in progress hold or will hold there
+    choices: dict
+
+
+_SOLVE: contextvars.ContextVar[_Solve | None] = contextvars.ContextVar(
+    "mrlang_solve", default=None
+)
+
+
+def _device(device: torch.device) -> torch.device:
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+@contextlib.contextmanager
+def reserve(like: torch.Tensor, vectors: float):
+    """Around an iteration: the memory of ``vectors`` arrays like ``like``
+    (the iterate, residuals, search directions) is taken out of the budget of
+    every operator applied inside, so operators and solver state share one
+    budget.  Free memory is read once, at the start, and the plan of each
+    operator is made once and kept for the iteration.  The solvers of this
+    package do this themselves; a hand-written loop can.  Nested uses add up.
+    """
+    device = _device(like.device)
+    state = int(vectors * like.numel() * like.element_size())
+    outer = _SOLVE.get()
+    if outer is not None and outer.device == device:
+        new = _Solve(device, outer.free, outer.state + state, {})
+    else:
+        new = _Solve(device, free_memory(device), state, {})
+    token = _SOLVE.set(new)
+    try:
+        yield
+    finally:
+        _SOLVE.reset(token)
+
+
+def release(op: LinearOperator) -> None:
     """Drop the staging buffers and slab operators ``op`` keeps on the device."""
     split = op.__dict__.get("_split_plan")
     if split is not None:
         split.cache.clear()
 
 
-def pin(t: torch.Tensor) -> torch.Tensor:
+def _unregister(ptr: int, storage) -> None:
+    try:
+        torch.cuda.cudart().cudaHostUnregister(ptr)
+    except Exception:  # the driver is gone already (interpreter exit)
+        pass
+    del storage  # held until here, so the memory outlives its registration
+
+
+def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """``t`` in page-locked host memory, which the card can read while it
-    computes (a copy, unless it is page-locked already)."""
-    return t if t.is_pinned() or t.device.type != "cpu" else t.pin_memory()
+    computes.
+
+    The memory of ``t`` is page-locked where it is, without a copy, and
+    released when ``t`` is collected (on an RTX 4060 laptop: 6 to 19 ms for
+    96 MiB, against 108 ms for a page-locked copy).  Where that is refused,
+    or with ``copy=True``, a page-locked copy is returned instead.
+    """
+    if t.device.type != "cpu" or t.is_pinned() or not torch.cuda.is_available():
+        return t  # nothing to lock it for without a card
+    if not copy and t.is_contiguous() and t.numel():
+        try:
+            ptr = t.data_ptr()
+            code = torch.cuda.cudart().cudaHostRegister(
+                ptr, t.numel() * t.element_size(), 0
+            )
+            if int(code) == 0:
+                weakref.finalize(t, _unregister, ptr, t.untyped_storage())
+                return t
+        except Exception:
+            pass
+    return t.pin_memory()
 
 
 def free_memory(device: torch.device) -> int:
@@ -173,11 +258,9 @@ def _free_macos() -> int:
 # --- how each operator restricts to a slab of its leading axis ----------------
 
 
-def _clone(op: Linop, **changes) -> Linop:
+def _clone(op: LinearOperator, **changes) -> LinearOperator:
     new = object.__new__(type(op))
-    new.__dict__.update(
-        {k: v for k, v in op.__dict__.items() if k not in ("_H", "_N", "_plans")}
-    )
+    new.__dict__.update({k: v for k, v in op.__dict__.items() if k not in _DERIVED})
     new.__dict__.update(changes)
     return new
 
@@ -187,7 +270,7 @@ def _here(take, w: torch.Tensor) -> torch.Tensor:
     return getattr(take, "whole", lambda t: t)(w)
 
 
-def _restrict(f: Linop, present: bool):
+def _restrict(f: LinearOperator, present: bool):
     """How ``f`` acts on a slab of the leading axis.
 
     ``present``: whether ``f``'s input carries the axis.  Returns None when
@@ -254,10 +337,10 @@ class Split:
     entries: its input is sliced (``sliced``) or shared by the slabs, and its
     output is summed over the slabs (``summed``) or laid out along the axis."""
 
-    pre: list[Linop]
-    core: list[Linop]
+    pre: list[LinearOperator]
+    core: list[LinearOperator]
     builders: list
-    post: list[Linop]
+    post: list[LinearOperator]
     count: int
     sliced: bool
     summed: bool
@@ -289,7 +372,7 @@ class Split:
         return seen
 
 
-def find_split(op: Linop) -> Split | None:
+def find_split(op: LinearOperator) -> Split | None:
     if "_split_plan" in op.__dict__:
         return op.__dict__["_split_plan"]
     order = list(reversed(op._factors()))  # order of application
@@ -318,7 +401,7 @@ def find_split(op: Linop) -> Split | None:
     return found
 
 
-def _starts(order: list[Linop]):
+def _starts(order: list[LinearOperator]):
     """Where a separable run may start: at the first factor that creates a
     leading axis, or at the input if it carries one already."""
     for i, f in enumerate(order):
@@ -345,6 +428,7 @@ class Choice:
     free: int
     headroom: float
     why: str
+    state: int = 0  # bytes set aside for the vectors of the solver in progress
 
     @property
     def whole(self) -> bool:
@@ -353,15 +437,22 @@ class Choice:
 
 def choose(split: Split, input_device: torch.device) -> Choice:
     s = _SETTINGS.get()
-    device = torch.device(s.device) if s.device else input_device
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = _device(torch.device(s.device) if s.device else input_device)
+    solve = _SOLVE.get()
+    if solve is not None and solve.device != device:
+        solve = None
+    if solve is not None:
+        key = (id(split), input_device, s)
+        if key in solve.choices:
+            return solve.choices[key]
     host = [w for w in split.weights() if w.device != device]
     input_on_host = input_device != device and split.sliced
-    free = free_memory(device)
+    free = solve.free if solve is not None else free_memory(device)
+    state = solve.state if solve is not None else 0
     budget = int(free * (1.0 - s.headroom))
     if s.budget is not None:
         budget = min(budget, s.budget)
+    budget = max(budget - state, 0)  # what the solver's vectors leave
     pinned = all(w.is_pinned() for w in host)
     overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
     streams = 1 if not overlap else (s.streams or 2)
@@ -375,8 +466,16 @@ def choose(split: Split, input_device: torch.device) -> Choice:
     each = 2 * per + staged
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
-    elif each * split.count <= budget:
+    elif each * split.count <= budget and (
+        device.type != "cuda" or per * split.count <= WHOLE_UP_TO
+    ):
         slab, why = split.count, "fits the budget whole"
+    elif each * split.count <= budget:
+        # It would fit, but on a card a smaller working set was measured
+        # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
+        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).
+        slab = max(1, min(split.count, SLAB_TARGET // per))
+        why = "a smaller working set is faster than the whole operator"
     else:
         slab = max(1, min(split.count, budget // max(each, 1)))
         why = (
@@ -384,18 +483,24 @@ def choose(split: Split, input_device: torch.device) -> Choice:
             if each <= budget
             else "one entry at a time; even that exceeds the budget"
         )
+    if any(getattr(f, "_split_divides", False) for f in split.core):
+        while split.count % slab:
+            slab -= 1
     slabs = -(-split.count // slab)
-    return Choice(
+    c = Choice(
         device, slab, slabs, streams, host, input_on_host, each * slab, budget, free,
-        s.headroom, why,
+        s.headroom, why, state,
     )  # fmt: skip
+    if solve is not None:
+        solve.choices[key] = c
+    return c
 
 
 def _mib(n: int) -> str:
     return f"{n / 2**20:.1f} MiB" if n < 2**30 else f"{n / 2**30:.2f} GiB"
 
 
-def explain(op: Linop, device: torch.device) -> list[str]:
+def explain(op: LinearOperator, device: torch.device) -> list[str]:
     """The lines ``plan()`` adds about slabs, streams and memory."""
     split = find_split(op)
     if split is None:
@@ -404,10 +509,13 @@ def explain(op: Linop, device: torch.device) -> list[str]:
         c = choose(split, device)
     except Exception as err:  # no such device here
         return [f"  memory: not planned ({err})"]
+    kept = f"{c.headroom:.0%} of {_mib(c.free)} free is kept as headroom"
+    if c.state:
+        kept += f", {_mib(c.state)} is set aside for the solver's vectors"
     if c.whole:
         return [
             f"  memory: runs whole ({c.why}): about {_mib(c.working)} of working memory, budget "  # noqa: E501
-            f"{_mib(c.budget)} ({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"  # noqa: E501
+            f"{_mib(c.budget)} ({kept})"
         ]
     where = []
     if c.host:
@@ -420,7 +528,7 @@ def explain(op: Linop, device: torch.device) -> list[str]:
     lines = [
         f"  memory: {c.slabs} slab(s) of {c.slab} along the leading axis of {split.count} ({c.why}), "  # noqa: E501
         f"{c.streams} stream(s); about {_mib(c.working)} of working memory, budget {_mib(c.budget)} "  # noqa: E501
-        f"({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
+        f"({kept})"
     ]
     if where:
         lines.append("  " + "; ".join(where))
@@ -434,16 +542,16 @@ def explain(op: Linop, device: torch.device) -> list[str]:
 # --- running ------------------------------------------------------------------
 
 
-def _mark(op: Linop) -> Linop:
+def _mark(op: LinearOperator) -> LinearOperator:
     op.__dict__["_whole"] = True  # planned already: never split again
     return op
 
 
-def _product(factors: list[Linop]) -> Linop:
+def _product(factors: list[LinearOperator]) -> LinearOperator:
     return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
 
 
-def run(op: Linop, x: torch.Tensor, run_whole):
+def run(op: LinearOperator, x: torch.Tensor, run_whole):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
     ``run_whole(op, x)`` applies an operator without splitting it."""
     if op.__dict__.get("_whole") or x.dtype != torch.complex64:
@@ -494,6 +602,13 @@ def run(op: Linop, x: torch.Tensor, run_whole):
     stage_w, stage_x = split.cache[skey]
     copies = torch.cuda.Stream(device) if two else None
     main = torch.cuda.current_stream(device) if cuda else None
+    if two:
+        # Whatever is queued on the main stream comes first: the kernels of
+        # the application before this one may still read the staging buffers,
+        # and new buffers may be memory that queued work has not finished
+        # with.  Without this wait the copies overwrote it (wrong results in
+        # about 1 application in 5,000 on an RTX 4060, 19 in 20 when forced).
+        copies.wait_stream(main)
     ready: list = [None] * buffers
     released: list = [None] * buffers
 
@@ -562,11 +677,14 @@ def run(op: Linop, x: torch.Tensor, run_whole):
         )
     acc = None
     pending: list = []  # slabs on their way back to the host
-    stage(0)
+    if two:
+        stage(0)
     for k in range(c.slabs):
         a, b = bounds(k)
         buf = k % buffers
-        if k + 1 < c.slabs:
+        if not two:
+            stage(k)  # one buffer: filled when the slab before it is done with it
+        elif k + 1 < c.slabs:
             stage(k + 1)  # crosses while slab k is computed
         if two and ready[buf] is not None:
             main.wait_event(ready[buf])

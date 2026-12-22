@@ -68,7 +68,12 @@ class Emitter:
         return name
 
 
-class Linop:
+#: What an operator derives from itself and keeps: never copied to an operator
+#: made from it (a slab of it would otherwise inherit the plan of the whole).
+_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole")
+
+
+class LinearOperator:
     """A linear map between complex tensors of fixed shapes.
 
     ``A(x)`` applies it, ``A.H`` is its adjoint, ``A.N`` is ``A.H @ A`` and
@@ -82,7 +87,7 @@ class Linop:
     def _emit(self, e: Emitter) -> str:
         raise NotImplementedError
 
-    def _factors(self) -> list[Linop]:
+    def _factors(self) -> list[LinearOperator]:
         """The elementary operators this one is a product of, first to act last."""
         return [self]
 
@@ -102,20 +107,20 @@ class Linop:
         return f"!mri.linop<{_tensor_type(len(self.ishape))} -> {_tensor_type(len(self.oshape))}>"  # noqa: E501
 
     @property
-    def H(self) -> Linop:
+    def H(self) -> LinearOperator:
         # Cached: the compiled kernel hangs on the operator object.
         if "_H" not in self.__dict__:
             self._H = _Adjoint(self)
         return self._H
 
     @property
-    def N(self) -> Linop:
+    def N(self) -> LinearOperator:
         if "_N" not in self.__dict__:
             self._N = self.H @ self
         return self._N
 
-    def __matmul__(self, other: Linop) -> Linop:
-        if not isinstance(other, Linop):
+    def __matmul__(self, other: LinearOperator) -> LinearOperator:
+        if not isinstance(other, LinearOperator):
             return NotImplemented
         return _Compose([self, other])
 
@@ -128,8 +133,12 @@ class Linop:
         return f"{type(self).__name__.lstrip('_')}({tuple(self.ishape)} -> {tuple(self.oshape)})"  # noqa: E501
 
 
-class Multiply(Linop):
+class Multiply(LinearOperator):
     """Multiplication by ``weights``, broadcast against the input on the right.
+
+    The general form under ``Diagonal`` (same shape in and out), ``Sampling``
+    (a mask on k-space) and ``Coils`` (one image to a stack of coil images),
+    which are what a program normally names.
 
     With ``ishape`` shorter than the weights' shape the output gains the
     leading dimensions (an image times a stack of coil maps), and the adjoint
@@ -206,16 +215,104 @@ class Multiply(Linop):
         )
 
 
-class FFT(Linop):
-    """Unitary FFT of tensors of ``shape`` over ``axes`` (the adjoint is the inverse).
+class Diagonal(Multiply):
+    """Pointwise multiplication by ``diag``, on tensors of ``shape``.
 
-    ``centered`` puts the origin at index ``n // 2`` on both sides.
+    Axes of ``diag`` of size one, and leading ones it does not have, are
+    broadcast.  ``shape`` defaults to that of ``diag``.  The adjoint
+    multiplies by the conjugate.  ``storage`` as in ``Multiply``.
     """
 
     def __init__(
-        self, shape: Sequence[int], axes: Sequence[int] = (-1,), centered: bool = False
+        self,
+        diag: torch.Tensor,
+        shape: Sequence[int] | None = None,
+        storage: torch.dtype | None = None,
     ) -> None:
+        super().__init__(diag, ishape=shape, storage=storage)
+        if self.oshape != self.ishape:
+            raise ValueError(
+                f"a diagonal of shape {tuple(diag.shape)} does not broadcast to {self.ishape}"  # noqa: E501
+            )
+
+
+class Sampling(Diagonal):
+    """A sampling mask on k-space of ``shape``: one where a sample was
+    acquired and zero elsewhere.  Axes the mask does not vary along may have
+    size one or, when leading, be left out.
+
+    A mask is stored as real numbers whatever type it is given in.
+    """
+
+    def __init__(
+        self,
+        pattern: torch.Tensor,
+        shape: Sequence[int] | None = None,
+        storage: torch.dtype | None = None,
+    ) -> None:
+        if pattern.is_complex():
+            if bool((pattern.imag != 0).any()):
+                raise ValueError(
+                    "a sampling pattern is real; use Diagonal for complex weights"
+                )
+            pattern = pattern.real
+        super().__init__(pattern, shape, storage=storage)
+
+
+class Coils(Multiply):
+    """An image times each coil's sensitivity map: ``(coils, *image_shape)``
+    out.  The adjoint is the conjugate-weighted sum over the coils.
+
+    ``sensitivities`` is ``(coils, *spatial)``.  ``image_shape`` may have
+    axes before the spatial ones (echoes, frames, coefficients), which all
+    see the same maps; the maps may also be given with those axes, of size
+    one or full.  ``storage=torch.bfloat16`` halves the maps' memory.
+    """
+
+    def __init__(
+        self,
+        sensitivities: torch.Tensor,
+        image_shape: Sequence[int],
+        storage: torch.dtype | None = None,
+    ) -> None:
+        image_shape = tuple(image_shape)
+        missing = len(image_shape) + 1 - sensitivities.dim()
+        if sensitivities.dim() < 2 or missing < 0:
+            raise ValueError(
+                f"maps of shape {tuple(sensitivities.shape)} are not (coils, *spatial) for "  # noqa: E501
+                f"an image of shape {image_shape}"
+            )
+        if missing:
+            coils, *spatial = sensitivities.shape
+            sensitivities = sensitivities.reshape(coils, *(1,) * missing, *spatial)
+        super().__init__(sensitivities, ishape=image_shape, storage=storage)
+
+
+class FFT(LinearOperator):
+    """Unitary Fourier transform of tensors of ``shape`` over ``axes``; the
+    adjoint is its inverse.
+
+    ``centred`` (the default, as in bartorch) puts the zero frequency and the
+    image origin at index ``n // 2``; ``centered`` is accepted too.
+    ``inverse`` makes the inverse transform the forward direction.
+    """
+
+    def __init__(
+        self,
+        shape: Sequence[int],
+        axes: int | Sequence[int],
+        inverse: bool = False,
+        centred: bool = True,
+        *,
+        centered: bool | None = None,
+    ) -> None:
+        if centered is not None:
+            centred = centered
         self.ishape = self.oshape = tuple(shape)
+        axes = (axes,) if isinstance(axes, int) else tuple(axes)
+        #: Set for an inverse transform: the operator this one is the adjoint
+        #: of, which is how it is planned, so both spellings share a kernel.
+        self._forward = FFT(shape, axes, centred=centred) if inverse else None
         rank = len(self.ishape)
         self.axes = tuple(sorted(a % rank if -rank <= a < rank else a for a in axes))
         if (
@@ -226,7 +323,10 @@ class FFT(Linop):
             raise ValueError(
                 f"axes {tuple(axes)} are not valid for a tensor of {rank} dimensions"
             )
-        self.centered = bool(centered)
+        self.centered = bool(centred)
+
+    def _factors(self) -> list[LinearOperator]:
+        return [self] if self._forward is None else [self._forward.H]
 
     def _even(self) -> bool:
         return not self.centered or all(self.ishape[a] % 2 == 0 for a in self.axes)
@@ -265,6 +365,8 @@ class FFT(Linop):
         return cache[device]
 
     def _emit(self, e: Emitter) -> str:
+        if self._forward is not None:
+            return self._forward.H._emit(e)
         attrs = "axes = array<i64: " + ", ".join(map(str, self.axes)) + ">"
         if not self.centered or e.even:
             return e.emit(
@@ -282,8 +384,9 @@ class FFT(Linop):
         )
 
 
-class Pad(Linop):
-    """Centered zero-padding from ``ishape`` to ``oshape``; ``.H`` crops.
+class Pad(LinearOperator):
+    """Centred zero-padding from ``ishape`` to ``oshape``; ``.H`` crops.
+    What ``Resize`` is made of.
 
     Index ``n // 2`` of the input goes to index ``N // 2`` of the output, so
     the origin of a centered FFT stays where it is.
@@ -300,16 +403,41 @@ class Pad(Linop):
         names = [e.size(n) for n in (*self.ishape, *self.oshape)]
         return e.emit(f"mri.pad {', '.join(names)} : {self.type}")
 
+    def __repr__(self) -> str:
+        return f"Resize({self.ishape} -> {self.oshape})"
 
-class Grad(Linop):
+
+def Resize(
+    oshape: Sequence[int], ishape: Sequence[int]
+) -> LinearOperator:  # noqa: N802
+    """Crop or zero-fill each axis about its centre, from ``ishape`` to
+    ``oshape`` (the codomain first, as in bartorch).
+
+    Index ``n // 2`` stays the centre, which keeps the origin of a centred
+    FFT in place.
+    """
+    oshape, ishape = tuple(oshape), tuple(ishape)
+    if len(oshape) != len(ishape):
+        raise ValueError(f"cannot resize {ishape} to {oshape}: the ranks differ")
+    small = tuple(min(o, i) for o, i in zip(oshape, ishape, strict=True))
+    if small == ishape:
+        return Pad(ishape, oshape)
+    crop = Pad(small, ishape).H
+    return crop if small == oshape else Pad(small, oshape) @ crop
+
+
+class Gradient(LinearOperator):
     """Periodic forward differences along ``axes``, stacked on a new leading
     dimension: ``y[a] = roll(x, -1, axes[a]) - x``.  The adjoint is minus the
     periodic divergence.  The building block of total-variation priors."""
 
-    def __init__(self, shape: Sequence[int], axes: Sequence[int] | None = None) -> None:
+    def __init__(
+        self, shape: Sequence[int], axes: int | Sequence[int] | None = None
+    ) -> None:
         self.ishape = tuple(shape)
         rank = len(self.ishape)
         axes = range(rank) if axes is None else axes
+        axes = (axes,) if isinstance(axes, int) else axes
         self.axes = tuple(sorted(a % rank for a in axes))
         self.oshape = (len(self.axes), *self.ishape)
 
@@ -319,7 +447,7 @@ class Grad(Linop):
         )
 
 
-class Mix(Linop):
+class Mix(LinearOperator):
     """A matrix applied along one axis:
     ``y[.., k, i..] = sum_j w[k, j, i..] x[.., j, i..]``.
 
@@ -377,7 +505,7 @@ class Mix(Linop):
         )
 
 
-class Dwt(Linop):
+class Dwt(LinearOperator):
     """One periodic wavelet step along ``axis`` on the block ``[0, extents)``:
     low-pass half, then high-pass half; entries outside the block pass
     through.  ``filters`` is the real ``2 x L`` analysis bank."""
@@ -413,22 +541,22 @@ class Dwt(Linop):
         )
 
 
-class _Adjoint(Linop):
-    def __init__(self, op: Linop) -> None:
+class _Adjoint(LinearOperator):
+    def __init__(self, op: LinearOperator) -> None:
         self.op = op
         self.ishape, self.oshape = op.oshape, op.ishape
 
     @property
-    def H(self) -> Linop:
+    def H(self) -> LinearOperator:
         return self.op
 
     @property
-    def N(self) -> Linop:
+    def N(self) -> LinearOperator:
         if "_N" not in self.__dict__:
             self._N = self.op @ self
         return self._N
 
-    def _factors(self) -> list[Linop]:
+    def _factors(self) -> list[LinearOperator]:
         return [f.H for f in reversed(self.op._factors())]
 
     def _even(self) -> bool:
@@ -438,14 +566,14 @@ class _Adjoint(Linop):
         return e.emit(f"mri.adjoint {self.op._emit(e)} : {self.op.type}")
 
 
-class _Compose(Linop):
-    def __init__(self, factors: list[Linop]) -> None:
-        flat: list[Linop] = []
+class _Compose(LinearOperator):
+    def __init__(self, factors: list[LinearOperator]) -> None:
+        flat: list[LinearOperator] = []
         for f in factors:
             flat.extend(f.factors if isinstance(f, _Compose) else [f])
         # A^H A of an operator that has a cheaper normal form (the NUFFT's
         # gridding-free Toeplitz form) is replaced by it, wherever it occurs.
-        merged: list[Linop] = []
+        merged: list[LinearOperator] = []
         if any(getattr(g, "_native", False) for f in flat for g in f._factors()):
             flat = [g for f in flat for g in f._factors()]
         for f in flat:
@@ -469,11 +597,11 @@ class _Compose(Linop):
         self.factors = flat
         self.ishape, self.oshape = flat[-1].ishape, flat[0].oshape
 
-    def _factors(self) -> list[Linop]:
+    def _factors(self) -> list[LinearOperator]:
         return [g for f in self.factors for g in f._factors()]
 
     @property
-    def N(self) -> Linop:
+    def N(self) -> LinearOperator:
         """``A^H A``.  For ``A = mask @ basis @ rest`` (a temporal basis under
         a sampling pattern) the frames never appear: mask and basis collapse
         into one matrix per k-space sample, ``W = B^H |mask|^2 B``, computed
@@ -501,7 +629,7 @@ class _Compose(Linop):
         )
 
 
-def _subspace_kernel(factors: list[Linop]) -> Mix | None:
+def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
     """``B^H |m|^2 B`` as a per-sample matrix, when the factors applied last
     are a diagonal mask over (frames, samples) and a basis along the frame
     axis; None otherwise."""
@@ -524,7 +652,7 @@ def _subspace_kernel(factors: list[Linop]) -> Mix | None:
 
 
 def form(
-    op: Linop,
+    op: LinearOperator,
     even: bool | None = None,
     device: torch.device | str = "cpu",
     name: str = "mrlang_kernel",
@@ -538,7 +666,7 @@ def form(
 
 
 def _form(
-    op: Linop, even: bool | None, device: torch.device | str, name: str
+    op: LinearOperator, even: bool | None, device: torch.device | str, name: str
 ) -> tuple[str, list]:
     """The MLIR function applying ``op`` for any sizes, and the arguments its
     kernel takes between input and output: weights, then sizes (integers).
