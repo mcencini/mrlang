@@ -1882,3 +1882,158 @@ def test_spectral_spatial_is_pypulseqpps():
         assert torch.allclose(ours.amplitudes, corners, rtol=1e-11, atol=1e-15)
         area = 0.0 if rephase is None else rephase.area / gamma
         assert ours.rephase_area == pytest.approx(area, rel=1e-11)
+
+
+def closed_spiral(fov, matrix, dt):
+    """A single-shot spiral gradient from the sweep, out and back, and where
+    it goes out."""
+    reach = matrix / fov / 2.0
+    radius = torch.linspace(0.0, reach, 4000, dtype=torch.float64)
+    angle = math.pi * matrix * radius / reach
+    path = torch.stack([radius * torch.cos(angle), radius * torch.sin(angle)], -1)
+    out = mr.design.traj_to_grad(path, max_grad=40e-3, max_slew=150.0, dt=dt)
+    gradient = torch.cat([out, -out.flip(0)])
+    return gradient, torch.arange(len(gradient)) < len(out)
+
+
+def excited(b1, gradient, dt, fov, points=41):
+    """The transverse magnetization a 2-D pulse leaves on a grid, and the
+    grid's coordinates."""
+    axis = torch.linspace(-fov / 2.0, fov / 2.0, points, dtype=torch.float64)
+    x, y = torch.meshgrid(axis, axis, indexing="ij")
+    places = torch.stack([x.reshape(-1), y.reshape(-1), torch.zeros(points**2)], 1)
+    a, b = mr.spinors(b1, dt, gradient=gradient, positions=places.double())
+    return (-2.0 * (a * b).conj()).reshape(points, points), x, y
+
+
+def test_selective_2d_excites_a_disc():
+    fov, matrix, dt, flip = 0.2, 24, 10e-6, math.radians(20.0)
+    gradient, going_out = closed_spiral(fov, matrix, dt)
+    b1 = mr.design.selective_2d(
+        flip,
+        gradient[:, :2],
+        dt,
+        fov=fov,
+        matrix=matrix,
+        selective_size=0.06,
+        active=going_out,
+    )
+    assert b1.shape == (len(gradient),) and b1.dtype == torch.complex128
+    assert float(b1[~going_out].abs().max()) == 0.0
+    area = 2.0 * math.pi * mr.design.GAMMA * float(b1.sum().abs()) * dt
+    assert area == pytest.approx(flip, rel=1e-12)
+    transverse, x, y = excited(b1, gradient, dt, fov)
+    radius = (x**2 + y**2).sqrt()
+    inside, outside = transverse[radius < 0.02], transverse[radius > 0.045]
+    # A disc of 60 mm at the flip, with one phase, and little outside.
+    assert float(inside.abs().mean()) == pytest.approx(math.sin(flip), abs=0.01)
+    assert 0.30 < float(inside.abs().min()) and float(inside.abs().max()) < 0.38
+    assert float(inside.angle().max() - inside.angle().min()) < 0.15
+    assert float(outside.abs().max()) < 0.05 and float(outside.abs().mean()) < 0.015
+
+
+def test_selective_2d_follows_a_target_and_what_it_refuses():
+    fov, matrix, dt = 0.2, 24, 10e-6
+    gradient, going_out = closed_spiral(fov, matrix, dt)
+    # Two patches a quarter turn apart: one at the centre, which is where the
+    # flip is counted, and one to its side.
+    axis = (torch.arange(matrix) - (matrix - 1) / 2.0) * (fov / matrix)
+    x, y = torch.meshgrid(axis, axis, indexing="ij")
+    target = torch.zeros(matrix, matrix, dtype=torch.complex128)
+    target[(x.abs() < 0.02) & (y.abs() < 0.03)] = 1.0
+    target[((x - 0.06).abs() < 0.02) & (y.abs() < 0.03)] = 1.0j
+    b1 = mr.design.selective_2d(
+        0.2,
+        gradient[:, :2],
+        dt,
+        fov=fov,
+        matrix=matrix,
+        target=target,
+        active=going_out,
+    )
+    transverse, px, py = excited(b1, gradient, dt, fov)
+    middle = transverse[(px.abs() < 0.012) & (py.abs() < 0.02)]
+    side = transverse[((px - 0.06).abs() < 0.012) & (py.abs() < 0.02)]
+    away = transverse[py.abs() > 0.06]
+    # The flip is exact at the very centre; a patch this small on this grid
+    # rings, so its mean is not the centre's value.
+    assert float(transverse[20, 20].abs()) == pytest.approx(math.sin(0.2), abs=5e-3)
+    ratio = float(side.abs().mean() / middle.abs().mean())
+    assert 0.85 < ratio < 1.15
+    # And not at the place mirrored through the centre.
+    mirrored = transverse[((px + 0.06).abs() < 0.012) & (py.abs() < 0.02)]
+    assert float(mirrored.abs().mean()) < 0.2 * float(side.abs().mean())
+    assert float(away.abs().max()) < 0.45 * float(middle.abs().mean())
+    turn = torch.angle(side.mean() / middle.mean())
+    assert float(turn) == pytest.approx(math.pi / 2.0, abs=0.1)
+    with pytest.raises(ValueError, match="\\(samples, 2\\)"):
+        mr.design.selective_2d(0.2, gradient, dt, fov=fov, matrix=matrix)
+    with pytest.raises(ValueError, match="target of shape"):
+        mr.design.selective_2d(
+            0.2, gradient[:, :2], dt, fov=fov, matrix=matrix, target=target[:5]
+        )
+    with pytest.raises(ValueError, match="diameter lies in"):
+        mr.design.selective_2d(
+            0.2, gradient[:, :2], dt, fov=fov, matrix=matrix, selective_size=0.5
+        )
+    with pytest.raises(ValueError, match="active marks every sample"):
+        mr.design.selective_2d(
+            0.2, gradient[:, :2], dt, fov=fov, matrix=matrix, active=going_out[:9]
+        )
+
+
+def test_selective_2d_is_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    system = pp.Opts(max_grad=40, grad_unit="mT/m", max_slew=150, slew_unit="T/m/s")
+    for fov, matrix, size, arms in (
+        (0.256, 32, 0.04, None),
+        (0.256, 32, (0.06, 0.03), 8),
+        (0.3, 48, 0.1, 4),
+    ):
+        rf, gradients, _ = pp.make_2d_selective_pulse(
+            0.5,
+            fov=fov,
+            matrix=matrix,
+            selective_size=size,
+            n_interleaves=arms,
+            system=system,
+        )
+        played = torch.stack([torch.as_tensor(g.waveform) for g in gradients], 1)
+        theirs = torch.as_tensor(rf.signal) / system.gamma
+        ours = mr.design.selective_2d(
+            0.5,
+            played / system.gamma,
+            system.grad_raster_time,
+            fov=fov,
+            matrix=matrix,
+            selective_size=size,
+            active=theirs != 0,
+            gamma=system.gamma,
+        )
+        assert torch.allclose(ours, theirs, rtol=1e-11, atol=1e-20)
+    # A pattern that is not its own mirror image: pypulseqpp's pulse is the
+    # one for the pattern mirrored through the centre (its simulator, which
+    # turns the way mr.spinors does, shows its pattern mirrored).
+    generator = torch.Generator().manual_seed(0)
+    target = torch.randn(24, 24, generator=generator, dtype=torch.float64) + 2.0
+    rf, gradients, _ = pp.make_2d_selective_pulse(
+        0.5,
+        fov=0.2,
+        matrix=24,
+        target=target.flip(0, 1).numpy(),
+        n_interleaves=6,
+        system=system,
+    )
+    played = torch.stack([torch.as_tensor(g.waveform) for g in gradients], 1)
+    theirs = torch.as_tensor(rf.signal) / system.gamma
+    ours = mr.design.selective_2d(
+        0.5,
+        played / system.gamma,
+        system.grad_raster_time,
+        fov=0.2,
+        matrix=24,
+        target=target,
+        active=theirs != 0,
+        gamma=system.gamma,
+    )
+    assert torch.allclose(ours, theirs, rtol=1e-11, atol=1e-20)

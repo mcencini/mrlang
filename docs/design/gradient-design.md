@@ -383,7 +383,7 @@ Not here: SAR over the sliding windows of a whole sequence (pypulseqpp's
 `check_sar` over 10 s and 6 minutes).  It walks the blocks of a Pulseq
 sequence, and mrlang has no sequence of blocks to walk: the check stays in
 pypulseqpp, and `sar` gives the same numbers for one pulse or one repetition.
-Not here yet: 2-D selective and parallel-transmit pulses.
+Not here yet: parallel-transmit pulses.
 
 The equiripple filters and the flip: the pulse is scaled, as in pypulseqpp, so
 that the centre of the band gets the flip exactly.  A least-squares filter
@@ -442,8 +442,9 @@ nominal B1, where sin(0.5) is 0.48, and under 0.002 at 0.8 and 1.2.
 and 0.58 rad, four times for twice the B1, and tips nothing.  Both equal
 pypulseqpp's to 4e-14.
 
-The 2-D selective and parallel-transmit pulses of pypulseqpp, and its
-B1-selective gSlider and Hadamard pulses, are not copied yet.
+The parallel-transmit pulses of pypulseqpp (`_ptx.py`: shims, tailored 2-D
+pulses and spokes) and its B1-selective gSlider and Hadamard pulses are not
+copied yet.
 
 `spectral_spatial(flip, thickness, spectral_bandwidth, max_grad=, max_slew=)`
 is pypulseqpp's `make_spsp_pulse`: slice-selective subpulses, one per lobe of
@@ -460,6 +461,32 @@ magnetization from 300 to 700 Hz, and the band again at 1190 Hz, one over the
 time between subpulses; the slice is 9.6 mm wide at half height.  At the fat
 frequency of 3 T (-440 Hz) up to 6 % is excited off the slice's centre, which
 is what opposed lobes without fly-back cost.
+
+`selective_2d(flip, gradient, dt, fov=, matrix=)` is the design of
+pypulseqpp's `make_2d_selective_pulse` (with `_selective_target` and
+`_small_tip_weights`) on a gradient you give: the pulse is the Fourier
+transform of a 2-D pattern (an ellipse, or any `target`) read along the
+excitation k-space of the gradient and weighted by the length of each step.
+pypulseqpp builds its spiral with its compiled trajectory designer; here the
+gradient comes from `traj_to_grad` on any path, followed by its retrace so
+that nothing is left to rephase.  On a single-shot spiral from the sweep
+(200 mm, matrix 24, 9.94 ms, 3.2 uT at its peak) a 20 degree pulse for a
+60 mm disc leaves, played through `mr.spinors`, 0.32 to 0.36 inside the disc
+(sin 20 degrees is 0.342, the mean 0.339) with one phase to 0.08 rad, and at
+most 0.03 outside (0.008 on average).  The flip is exact at the centre of the
+field of view: that is what the pulse's area stands for.
+
+One sign differs from pypulseqpp.  With pypulseqpp's sign a pattern that is
+not its own mirror image is excited mirrored through the centre, both in
+`mr.spinors` and in pypulseqpp's own simulator (`sim_bloch`), which turn the
+same way: a patch asked for at (+60, +20) mm appears at (-60, -20) mm
+(pypulseqpp 0.0.111, `make_2d_selective_pulse(target=...)` played through
+`sim_bloch`: 0.158 there, 0.021 where it was asked for).  pypulseqpp's tests
+use centred discs, which hide it.  Here the pattern lands where it is asked
+for; for the default ellipse the two pulses are equal to 9e-16, and for any
+other pattern this pulse is pypulseqpp's for the mirrored pattern (tested).
+Which sign a scanner needs depends on the sense its gradients and its
+simulator are defined in, and is for pypulseqpp to settle.
 
 ## VERSE: trading peak B1 against time
 

@@ -94,6 +94,7 @@ __all__ = [
     "Tuned",
     "spectral_spatial",
     "SpectralSpatial",
+    "selective_2d",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -2554,3 +2555,123 @@ def spectral_spatial(
         torch.tensor(amplitudes, dtype=torch.float64) / gamma,
         area if (subpulses // 2) % 2 else 0.0,
     )
+
+
+def selective_2d(
+    flip: float,
+    gradient,
+    dt: float,
+    *,
+    fov: float,
+    matrix: int,
+    selective_size=None,
+    target=None,
+    active=None,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A small-tip pulse that excites a 2-D pattern, on a gradient you give.
+
+    The design of pypulseqpp's ``make_2d_selective_pulse``
+    (``src/pypulseqpp/_rf_pulses.py``, with ``_selective_target`` and
+    ``_small_tip_weights``) without its spiral: the pulse is the Fourier
+    transform of the pattern read along the excitation k-space of
+    ``gradient``, weighted by the length of each step, and scaled so that its
+    area is the flip.  Excitation k-space at a sample is the gradient moment
+    still to come.  One sign differs from pypulseqpp, so that the pattern is
+    excited where it is asked for when the pulse is played by ``mr.spinors``
+    or ``mr.play_pulse``: for a pattern that is not its own mirror image
+    through the centre, this pulse is pypulseqpp's for the mirrored pattern.
+
+    Parameters
+    ----------
+    flip : float
+        Flip angle of the pulse's area, in radians: the flip at the centre of
+        the field of view.
+    gradient : tensor ``(samples, 2)``
+        The gradient the pulse is played under, in T/m, on the raster ``dt``:
+        a spiral from :func:`traj_to_grad`, usually followed by its retrace
+        (``-g.flip(0)``) so that the trajectory closes and nothing is left to
+        rephase.
+    dt : float
+        Raster of the gradient and of the pulse, in seconds.
+    fov, matrix
+        The pattern's grid: ``matrix`` points a side over ``fov`` metres.
+    selective_size : float or pair, optional
+        Diameters, in metres, of the ellipse to excite: half the field of
+        view by default.
+    target : tensor ``(matrix, matrix)``, optional
+        Any pattern instead, complex or real.  The pulse's area is what the
+        centre of the field of view gets, so ``flip`` is the flip there
+        where the pattern is 1, and a pattern that is zero at the centre
+        cannot be scaled this way.
+    active : boolean tensor ``(samples,)``, optional
+        Where the pulse may play: everywhere by default; false over a retrace.
+
+    Returns
+    -------
+    tensor ``(samples,)``, in tesla
+    """
+    played = torch.as_tensor(gradient, dtype=torch.float64)
+    if played.ndim != 2 or played.shape[1] != 2:
+        raise ValueError("the gradient of a 2-D pulse is (samples, 2)")
+    count = int(matrix)
+    if fov <= 0 or count < 2:
+        raise ValueError("the field of view is positive and the matrix at least 2")
+    # Excitation k-space at a sample is the gradient moment still to come,
+    # which is what puts the final phase in the right place.
+    kspace = -(gamma * played).flip(0).cumsum(0).flip(0) * dt
+    axis = (torch.arange(count, dtype=torch.float64) - (count - 1) / 2.0) * (
+        fov / count
+    )
+    coordinates = torch.stack(
+        [a.reshape(-1) for a in torch.meshgrid(axis, axis, indexing="ij")], dim=1
+    )
+    if target is not None:
+        wanted = torch.as_tensor(target).to(torch.complex128)
+        if wanted.shape != (count, count):
+            raise ValueError(
+                f"a target of shape {tuple(wanted.shape)} on a matrix of {count}"
+            )
+        wanted = wanted.reshape(-1)
+    else:
+        if selective_size is None:
+            selective_size = (0.5 * fov, 0.5 * fov)
+        elif isinstance(selective_size, int | float):
+            selective_size = (float(selective_size),) * 2
+        if len(selective_size) != 2:
+            raise ValueError("selective_size is one diameter or two")
+        radius_squared = torch.zeros(len(coordinates), dtype=torch.float64)
+        for dim, diameter in enumerate(selective_size):
+            if not 0 < diameter <= fov:
+                raise ValueError("each diameter lies in (0, fov]")
+            radius_squared += (coordinates[:, dim] / (0.5 * diameter)) ** 2
+        wanted = (radius_squared <= 1.0).to(torch.complex128)
+
+    weights = torch.empty(len(kspace), dtype=torch.complex128)
+    # Bound the temporary to about 64 MiB however long the trajectory runs.
+    chunk = max(1, int(4_000_000 / max(1, len(coordinates))))
+    for start in range(0, len(kspace), chunk):
+        phase = coordinates @ kspace[start : start + chunk].T
+        # The sign is the one under which mr.spinors, which turns right-handed
+        # about (b1, gradient . position), excites the pattern where it is
+        # asked for.  pypulseqpp has the other sign, and its own simulator
+        # (sim_bloch, right-handed too) then shows the pattern mirrored
+        # through the centre; for a pattern that is its own mirror image, as
+        # the default ellipse, the two pulses are the same.
+        weights[start : start + chunk] = (
+            wanted @ torch.exp(2j * math.pi * phase) / len(wanted)
+        )
+    if bool(torch.allclose(weights, torch.zeros_like(weights))):
+        raise ValueError("the target has no response on this trajectory")
+    steps = torch.linalg.vector_norm(kspace.diff(dim=0), dim=1)
+    weights = weights * torch.cat([steps, steps.new_zeros(1)])
+    if active is not None:
+        on = torch.as_tensor(active, dtype=torch.bool)
+        if on.shape != (len(kspace),):
+            raise ValueError("active marks every sample of the gradient")
+        weights = torch.where(on, weights, torch.zeros_like(weights))
+    area = float(weights.sum().abs())
+    if not area > 0.0:
+        raise ValueError("the pulse has no area to scale to the flip")
+    return (weights * (flip / (2.0 * math.pi * area * dt * gamma))).to(dtype)
