@@ -49,6 +49,7 @@ from typing import NamedTuple
 
 import torch
 
+from ._ptx import rf_shim, small_tip
 from ._runtime import design_library
 from ._tune import Tuned, tune
 
@@ -95,6 +96,8 @@ __all__ = [
     "spectral_spatial",
     "SpectralSpatial",
     "selective_2d",
+    "small_tip",
+    "rf_shim",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -2567,6 +2570,10 @@ def selective_2d(
     selective_size=None,
     target=None,
     active=None,
+    maps=None,
+    off_resonance=None,
+    magnitude_only: bool = False,
+    regularization: float = 0.0,
     gamma: float = GAMMA,
     dtype: torch.dtype = torch.complex128,
 ) -> torch.Tensor:
@@ -2607,10 +2614,24 @@ def selective_2d(
         cannot be scaled this way.
     active : boolean tensor ``(samples,)``, optional
         Where the pulse may play: everywhere by default; false over a retrace.
+    maps : complex tensor ``(channels, matrix, matrix)``, optional
+        What each transmit channel reaches at each point of the grid, 1 being
+        the nominal field: one waveform per channel is then designed.
+    off_resonance : tensor ``(matrix, matrix)``, in Hz, optional
+    magnitude_only : bool
+        Leave the phase of the pattern free.
+    regularization : float
+        Weight of the pulse's power against the error.
+
+        Any of these four turns the design into least squares against the
+        simulated response, :func:`small_tip`, as in pypulseqpp
+        (``_selective_waveforms`` in ``src/pypulseqpp/_ptx.py``): ``flip``
+        is then the flip wherever the pattern is 1, not the pulse's area,
+        and the pattern may be zero at the centre.
 
     Returns
     -------
-    tensor ``(samples,)``, in tesla
+    tensor ``(samples,)``, or ``(channels, samples)`` with ``maps``, in tesla
     """
     played = torch.as_tensor(gradient, dtype=torch.float64)
     if played.ndim != 2 or played.shape[1] != 2:
@@ -2647,6 +2668,41 @@ def selective_2d(
                 raise ValueError("each diameter lies in (0, fov]")
             radius_squared += (coordinates[:, dim] / (0.5 * diameter)) ** 2
         wanted = (radius_squared <= 1.0).to(torch.complex128)
+
+    if (
+        maps is not None
+        or off_resonance is not None
+        or magnitude_only
+        or regularization
+    ):
+        fields = detuning = None
+        if maps is not None:
+            fields = torch.as_tensor(maps)
+            if fields.ndim != 3 or fields.shape[1:] != (count, count):
+                raise ValueError(f"maps are (channels, {count}, {count})")
+            fields = fields.reshape(fields.shape[0], -1)
+        if off_resonance is not None:
+            detuning = torch.as_tensor(off_resonance)
+            if detuning.shape != (count, count):
+                raise ValueError(f"off_resonance is ({count}, {count})")
+            detuning = detuning.reshape(-1)
+        # mr.spinors plays protons: another nucleus is the same design on a
+        # gradient and a pulse scaled by the ratio.
+        ratio = gamma / GAMMA
+        flat = torch.zeros((len(played), 1), dtype=torch.float64)
+        b1 = small_tip(
+            flip * wanted,
+            torch.cat([played * ratio, flat], dim=1),
+            dt,
+            torch.cat([coordinates, coordinates.new_zeros((len(coordinates), 1))], 1),
+            maps=fields,
+            off_resonance=detuning,
+            active=active,
+            regularization=regularization,
+            magnitude_only=magnitude_only,
+            dtype=dtype,
+        )
+        return b1 / ratio
 
     weights = torch.empty(len(kspace), dtype=torch.complex128)
     # Bound the temporary to about 64 MiB however long the trajectory runs.

@@ -17,6 +17,8 @@ the text is in `LICENSE`. Adapted from it, at commit 24d8c96:
 | `mr.design.b1_selective`, `bloch_siegert` | `src/pypulseqpp/_b1_pulses.py`, `design_b1_selective` in `_slr.py` |
 | `mr.design.spectral_spatial` | `make_spsp_pulse`, `_sample_trapezoid`, `_alternating_extended_trapezoid` in `src/pypulseqpp/_rf_pulses.py` |
 | `mr.design.selective_2d` | `make_2d_selective_pulse`, `_selective_target`, `_small_tip_weights` in `src/pypulseqpp/_rf_pulses.py`, without the spiral and with the opposite sign in the transform (see `docs/design/gradient-design.md`) |
+| `mr.design.small_tip`, and `selective_2d` with maps | `_selective_waveforms` in `src/pypulseqpp/_ptx.py` and `design` in `src/cpp/bindings/ptx.cpp`: the settings and the magnitude-least-squares rounds; the model is `mr.spinors` and the solver `mr.cg` instead of its `Model` and `conjugate_gradient` |
+| `mr.design.rf_shim` (`src/mrlang/_ptx.py`) | `calc_rf_shim` in `src/pypulseqpp/_ptx.py`; `rf_shim`, `magnitude_fit`, `Columns::fit`, `solve_hermitian` in `src/cpp/bindings/ptx.cpp` |
 | `mr.design.verse` | `_verse_to_trapezoid` in `src/pypulseqpp/_rf_pulses.py` |
 | `mr.design.align_adc` | `src/pypulseqpp/sequences/_readout/_trajectories.py` |
 

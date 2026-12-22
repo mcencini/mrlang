@@ -383,6 +383,22 @@ band of B1 without a gradient and `bloch_siegert` encodes B1 in the phase.
 `spectral_spatial` excites a slice only within a band of frequencies (water
 and not fat), on an alternating gradient.  `selective_2d` excites a 2-D
 pattern under a gradient you give, such as a spiral from `traj_to_grad`.
+`small_tip` designs a pulse for any pattern at any positions against maps,
+one waveform per transmit channel, and `rf_shim` a static shim:
+
+```python
+b1 = mr.design.small_tip(             # (channels, samples), tesla
+    flip * patch,                     # the flip wanted at each position, rad
+    gradient, dt, positions,          # (samples, 3) T/m, s, (points, 3) m
+    maps=maps,                        # (channels, points): what each channel reaches
+    off_resonance=f0,                 # Hz per position
+    regularization=30.0,              # the pulse's power against the error
+)
+weights = mr.design.rf_shim(maps, mask, target=1.0)   # (channels,)
+```
+
+`small_tip` is `mr.cg` on the small-tip response of `mr.spinors`: the
+simulator is the model, so the design follows what the simulator plays.
 
 `tune` raises a score by the numbers of a block (angles, times, a whole train
 of angles) within bounds and limits, against a simulation of the sequence,

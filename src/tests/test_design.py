@@ -4,6 +4,7 @@ the reading of forbidden bands, and the sweep along a k-space path.
 Where pypulseqpp or PyPulseq is installed the results are compared with
 theirs; the other tests need neither."""
 
+import cmath
 import math
 
 import mrlang as mr
@@ -2037,3 +2038,367 @@ def test_selective_2d_is_pypulseqpps():
         gamma=system.gamma,
     )
     assert torch.allclose(ours, theirs, rtol=1e-11, atol=1e-20)
+
+
+def transmit_setup(matrix=16, fov=0.2, max_grad=40e-3, max_slew=150.0):
+    """A closed spiral, a grid, three channels that each reach one side
+    best, an off-centre patch, and an off-resonance map."""
+    dt = 10e-6
+    reach = matrix / fov / 2.0
+    radius = torch.linspace(0.0, reach, 3000, dtype=torch.float64)
+    angle = math.pi * matrix * radius / reach
+    path = torch.stack([radius * torch.cos(angle), radius * torch.sin(angle)], -1)
+    out = mr.design.traj_to_grad(path, max_grad=max_grad, max_slew=max_slew, dt=dt)
+    gradient = torch.cat([out, -out.flip(0)])
+    going_out = torch.arange(len(gradient)) < len(out)
+    axis = (torch.arange(matrix, dtype=torch.float64) - (matrix - 1) / 2.0) * (
+        fov / matrix
+    )
+    x, y = torch.meshgrid(axis, axis, indexing="ij")
+    places = torch.stack([x.reshape(-1), y.reshape(-1), torch.zeros(matrix**2)], 1)
+    maps = torch.stack(
+        [
+            cmath.exp(1j * turn)
+            / (
+                0.3
+                + torch.hypot(x - 0.12 * math.cos(turn), y - 0.12 * math.sin(turn))
+                / 0.1
+            )
+            for turn in (0.0, 2.0, 4.0)
+        ]
+    ).to(torch.complex128)
+    patch = (((x - 0.03) / 0.04) ** 2 + ((y + 0.02) / 0.035) ** 2 <= 1).double()
+    detuning = 40.0 * x / 0.1 + 20.0
+    return gradient, going_out, dt, places.double(), maps, patch, detuning
+
+
+def left_by(b1, gradient, dt, places, maps=None, detuning=None):
+    """The transverse magnetization a pulse leaves, by the simulator."""
+    a, b = mr.spinors(
+        b1,
+        dt,
+        gradient=gradient,
+        positions=places,
+        off_resonance=None if detuning is None else detuning.reshape(-1),
+        maps=None if maps is None else maps.reshape(len(maps), -1),
+    )
+    return -2.0 * (a * b).conj()
+
+
+def test_the_small_tip_response_is_the_simulator_and_has_its_adjoint():
+    from mrlang import _ptx
+
+    gradient, going_out, dt, places, maps, _, detuning = transmit_setup(12)
+    flat = maps.reshape(3, -1).to(torch.complex64)
+    model = _ptx._response(
+        gradient.float(),
+        dt,
+        places.float(),
+        flat,
+        detuning.reshape(-1).float(),
+        going_out,
+        None,
+    )
+    generator = torch.Generator().manual_seed(0)
+    flips = torch.randn(model.ishape, dtype=torch.complex64, generator=generator)
+    other = torch.randn(model.ishape, dtype=torch.complex64, generator=generator)
+    moved = torch.randn(model.oshape, dtype=torch.complex64, generator=generator)
+    # Linear, although the simulator is not: it is asked at a tiny flip.
+    both = model(2.0 * flips - 3.0j * other)
+    assert torch.allclose(both, 2.0 * model(flips) - 3.0j * model(other), rtol=1e-4)
+    # <A x, y> = <x, A^H y>, the adjoint being the simulator's backward pass.
+    ahead = torch.vdot(moved, model(flips))
+    back = torch.vdot(model.H(moved).reshape(-1), flips.reshape(-1))
+    assert abs(ahead - back) < 1e-4 * abs(ahead)
+    # The simulator in double precision on a small pulse says the same.
+    unit = 2.0 * math.pi * mr.design.GAMMA * dt
+    b1 = torch.zeros(3, len(gradient), dtype=torch.complex128)
+    b1[:, going_out] = 1e-4 * flips.to(torch.complex128) / unit
+    played = left_by(b1, gradient, dt, places, maps, detuning) / 1e-4
+    assert torch.allclose(
+        model(flips).to(torch.complex128), played, rtol=2e-3, atol=2e-3
+    )
+
+
+def test_small_tip_puts_a_patch_where_it_is_asked_for():
+    gradient, going_out, dt, places, maps, patch, detuning = transmit_setup()
+    flip = math.radians(20.0)
+    inside = patch.reshape(-1) > 0.5
+    wanted = math.sin(flip) * patch.reshape(-1)
+
+    def rms(left):
+        return float((left.abs() - wanted).pow(2).mean().sqrt())
+
+    # One channel, uniform: the patch off the centre, where the closed form
+    # of selective_2d cannot be scaled.
+    b1 = mr.design.small_tip(
+        flip * patch.reshape(-1), gradient, dt, places, active=going_out
+    )
+    assert b1.shape == (len(gradient),) and b1.dtype == torch.complex128
+    assert not bool(b1[~going_out].any())
+    left = left_by(b1, gradient, dt, places)
+    assert float(left.abs()[inside].mean()) == pytest.approx(math.sin(flip), rel=0.05)
+    assert float(left.abs()[~inside].max()) < 0.25 * math.sin(flip)
+    assert rms(left) < 0.02
+    # A real target is what a real pulse leaves: Mxy = -i sin(flip).
+    assert float(torch.angle(1j * left[inside]).abs().max()) < 0.2
+    uniform = rms(left)
+
+    # On a body that detunes, the same pulse loses the phase; designed for
+    # the detuning, it keeps it.
+    blind = left_by(b1, gradient, dt, places, None, detuning)
+    aware = mr.design.small_tip(
+        flip * patch.reshape(-1),
+        gradient,
+        dt,
+        places,
+        active=going_out,
+        off_resonance=detuning.reshape(-1),
+    )
+    seen = left_by(aware, gradient, dt, places, None, detuning)
+    assert float(torch.angle(1j * blind[inside]).std()) > 0.2
+    assert float(torch.angle(1j * seen[inside]).std()) < 0.05
+    assert rms(seen) < 1.1 * uniform
+
+    # Three channels with their maps do at least as well as a uniform field,
+    # and the uniform design played through one coil's map does worse.
+    flat = maps.reshape(3, -1)
+    several = mr.design.small_tip(
+        flip * patch.reshape(-1), gradient, dt, places, maps=flat, active=going_out
+    )
+    assert several.shape == (3, len(gradient))
+    through = left_by(several, gradient, dt, places, maps)
+    one_coil = left_by(b1[None], gradient, dt, places, maps[:1])
+    assert rms(through) < 1.1 * uniform
+    assert rms(one_coil) > 1.5 * rms(through)
+
+    # A ridge trades error for power.
+    ridged = mr.design.small_tip(
+        flip * patch.reshape(-1),
+        gradient,
+        dt,
+        places,
+        maps=flat,
+        active=going_out,
+        regularization=100.0,
+    )
+    assert float(ridged.abs().pow(2).sum()) < 0.7 * float(several.abs().pow(2).sum())
+    assert rms(left_by(ridged, gradient, dt, places, maps)) < 3.0 * rms(through)
+
+    # Positions with no weight are free.
+    counted = (places[:, 0] > -0.05).double()
+    free = mr.design.small_tip(
+        flip * patch.reshape(-1),
+        gradient,
+        dt,
+        places,
+        maps=flat,
+        active=going_out,
+        weight=counted,
+        regularization=100.0,
+    )
+    there = left_by(free, gradient, dt, places, maps)
+    kept = counted > 0
+    assert float((there.abs() - wanted)[kept].pow(2).mean()) <= 1.05 * float(
+        (left_by(ridged, gradient, dt, places, maps).abs() - wanted)[kept].pow(2).mean()
+    )
+
+
+def test_small_tip_with_the_phase_left_free():
+    gradient, going_out, dt, places, maps, patch, _ = transmit_setup()
+    flip = math.radians(20.0)
+    wanted = math.sin(flip) * patch.reshape(-1)
+    flat = maps.reshape(3, -1)
+    settings = {"maps": flat, "active": going_out, "regularization": 30.0}
+    fixed = mr.design.small_tip(
+        flip * patch.reshape(-1), gradient, dt, places, **settings
+    )
+    free = mr.design.small_tip(
+        flip * patch.reshape(-1), gradient, dt, places, magnitude_only=True, **settings
+    )
+
+    def cost(b1):
+        left = left_by(b1, gradient, dt, places, maps)
+        unit = 2.0 * math.pi * mr.design.GAMMA * dt
+        power = 30.0 * float((unit * b1).abs().pow(2).sum())
+        return float((left.abs() - wanted).pow(2).sum()) + power
+
+    assert cost(free) < cost(fixed)
+
+
+def test_small_tip_agrees_with_pypulseqpp_where_the_models_do():
+    pp = pytest.importorskip("pypulseqpp")
+    from pypulseqpp._ext import ptx
+
+    assert pp is not None
+    # pypulseqpp's model plays each sample as an instant, mr.spinors turns
+    # the gradient within it: they agree on a gradient that moves little per
+    # sample.  A ridge makes the answer one both solvers can reach.
+    gradient, going_out, dt, places, maps, patch, detuning = transmit_setup(
+        10, max_grad=1e-3, max_slew=4.0
+    )
+    gamma = mr.design.GAMMA
+    flip = math.radians(15.0)
+    flat = maps.reshape(3, -1)
+    target = flip * patch.reshape(-1)
+    left = -(gamma * gradient[:, :2]).flip(0).cumsum(0).flip(0) * dt
+    # The moment still to come from the middle of each sample.
+    middle = 0.5 * (left + torch.cat([left[1:], left.new_zeros(1, 2)]))
+    times = (torch.arange(len(gradient), dtype=torch.float64) + 0.5) * dt
+    weight = 0.5 + (places[:, 0] > 0).double()
+    for detuned, weighted, free in ((False, True, False), (True, False, True)):
+        ours = mr.design.small_tip(
+            target,
+            gradient,
+            dt,
+            places,
+            maps=flat,
+            active=going_out,
+            off_resonance=detuning.reshape(-1) if detuned else None,
+            weight=weight if weighted else None,
+            regularization=5.0,
+            magnitude_only=free,
+            iters=100,
+            tol=1e-7,
+        )
+        theirs = ptx.design(
+            target.to(torch.complex128).numpy(),
+            weight.numpy() if weighted else torch.ones(len(places)).double().numpy(),
+            flat.numpy(),
+            places[:, :2].contiguous().numpy(),
+            middle[going_out].contiguous().numpy(),
+            times[going_out].contiguous().numpy(),
+            len(gradient) * dt,
+            2.0 * math.pi * dt,
+            (
+                detuning.reshape(-1).numpy()
+                if detuned
+                else torch.zeros(0).double().numpy()
+            ),
+            5.0 * (2.0 * math.pi * dt) ** 2,
+            100,
+            1e-7,
+            10 if free else 0,
+        )
+        # Their target is the magnetization, ours the flip with the pulse's
+        # phase: a quarter turn apart.
+        theirs = -1j * torch.as_tensor(theirs) / gamma
+        difference = torch.linalg.vector_norm(ours[:, going_out] - theirs)
+        assert float(difference) < 5e-3 * float(torch.linalg.vector_norm(theirs))
+
+
+def test_selective_2d_with_maps_and_what_small_tip_refuses():
+    gradient, going_out, dt, places, maps, patch, detuning = transmit_setup()
+    flip = math.radians(20.0)
+    settings = {"fov": 0.2, "matrix": 16, "target": patch, "active": going_out}
+    b1 = mr.design.selective_2d(
+        flip, gradient[:, :2], dt, maps=maps, off_resonance=detuning, **settings
+    )
+    direct = mr.design.small_tip(
+        flip * patch.reshape(-1),
+        gradient,
+        dt,
+        places,
+        maps=maps.reshape(3, -1),
+        off_resonance=detuning.reshape(-1),
+        active=going_out,
+    )
+    assert torch.equal(b1, direct)
+    # Another nucleus: the gradient turns it less, the pulse too.
+    sodium = 11.262e6
+    slow = mr.design.selective_2d(
+        flip,
+        gradient[:, :2] * mr.design.GAMMA / sodium,
+        dt,
+        maps=maps,
+        gamma=sodium,
+        **settings,
+    )
+    protons = mr.design.selective_2d(flip, gradient[:, :2], dt, maps=maps, **settings)
+    assert torch.allclose(
+        slow, protons * mr.design.GAMMA / sodium, rtol=1e-3, atol=1e-9
+    )
+    with pytest.raises(ValueError, match="maps are"):
+        mr.design.selective_2d(flip, gradient[:, :2], dt, maps=maps[:, :8], **settings)
+    with pytest.raises(ValueError, match="off_resonance is"):
+        mr.design.selective_2d(
+            flip, gradient[:, :2], dt, off_resonance=detuning[:8], **settings
+        )
+    target = flip * patch.reshape(-1)
+    with pytest.raises(ValueError, match="one value per position"):
+        mr.design.small_tip(target[:-1], gradient, dt, places)
+    with pytest.raises(ValueError, match="positions are"):
+        mr.design.small_tip(target, gradient, dt, places[:, 0])
+    with pytest.raises(ValueError, match="maps are"):
+        mr.design.small_tip(target, gradient, dt, places, maps=maps)
+    with pytest.raises(ValueError, match="zero everywhere"):
+        mr.design.small_tip(target, gradient, dt, places, maps=0 * maps.reshape(3, -1))
+    with pytest.raises(ValueError, match="at least one is on"):
+        mr.design.small_tip(target, gradient, dt, places, active=~(going_out | True))
+    with pytest.raises(ValueError, match="none negative"):
+        mr.design.small_tip(target, gradient, dt, places, weight=-patch.reshape(-1))
+    with pytest.raises(ValueError, match="not negative"):
+        mr.design.small_tip(target, gradient, dt, places, regularization=-1.0)
+
+
+def test_rf_shim_evens_the_field():
+    _, _, _, _, maps, _, _ = transmit_setup()
+    mask = maps.abs().sum(0) > 0
+    weights = mr.design.rf_shim(maps, target=1.0)
+    assert weights.shape == (3,) and weights.dtype == torch.complex128
+
+    def error(drive):
+        field = torch.einsum("c,cxy->xy", drive, maps)
+        return float((field.abs() - 1.0)[mask].pow(2).mean().sqrt())
+
+    # Better than the same drive on every channel at its best amplitude, and
+    # than each channel alone.
+    equal = torch.ones(3, dtype=torch.complex128)
+    best = min(error(scale * equal) for scale in torch.linspace(0.05, 3.0, 60))
+    assert error(weights) < 0.9 * best
+    for channel in range(3):
+        alone = torch.zeros(3, dtype=torch.complex128)
+        alone[channel] = 1.0
+        assert error(weights) < min(
+            error(scale * alone) for scale in torch.linspace(0.05, 3.0, 60)
+        )
+    # The phase of the whole drive is free, a mask and a target map are taken.
+    half = torch.zeros_like(mask)
+    half[:8] = True
+    local = mr.design.rf_shim(maps, half, target=torch.full(mask.shape, 2.0).double())
+    field = torch.einsum("c,cxy->xy", local, maps)
+    assert float((field.abs() - 2.0)[half].pow(2).mean().sqrt()) < 2.0 * error(weights)
+    ridged = mr.design.rf_shim(maps, regularization=50.0)
+    assert float(ridged.abs().pow(2).sum()) < float(weights.abs().pow(2).sum())
+    with pytest.raises(ValueError, match="mask"):
+        mr.design.rf_shim(maps, torch.zeros_like(mask))
+    with pytest.raises(ValueError, match="mask"):
+        mr.design.rf_shim(maps, mask[:4])
+    with pytest.raises(ValueError, match="channels"):
+        mr.design.rf_shim(maps[0, 0, 0])
+
+
+def test_rf_shim_is_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    generator = torch.Generator().manual_seed(1)
+    for trial in range(24):
+        channels = int(torch.randint(2, 9, (1,), generator=generator))
+        grid = tuple(int(v) for v in torch.randint(6, 20, (2,), generator=generator))
+        maps = torch.randn(channels, *grid, dtype=torch.complex128, generator=generator)
+        mask = torch.rand(grid, generator=generator) > 0.3 if trial % 2 else None
+        if trial % 5 == 0:
+            maps[0] = 0  # a channel that reaches nothing
+        target = (
+            1.0
+            if trial % 3
+            else 0.5 + torch.rand(grid, dtype=torch.float64, generator=generator)
+        )
+        ridge = 0.0 if trial % 4 else 0.3
+        ours = mr.design.rf_shim(maps, mask, target=target, regularization=ridge)
+        theirs = pp.calc_rf_shim(
+            maps.numpy(),
+            None if mask is None else mask.numpy(),
+            target=target if isinstance(target, float) else target.numpy(),
+            regularization=ridge,
+        )
+        assert torch.allclose(ours, torch.as_tensor(theirs), rtol=1e-10, atol=1e-12)

@@ -17,3 +17,4 @@ derives from SigPy, and through SigPy from John Pauly's `rf_tools`:
 | `design_gslider`, `design_hadamard`, `design_recursive_slr` | `sigpy.mri.rf.slr` (`dz_gslider_b`, `dz_hadamard_b`, `dz_recursive_rf`) |
 | the BIR-4 and GOIA-WURST shapes of `mr.design.adiabatic` | `sigpy.mri.rf.adiabatic` (`bir4`, `goia_wurst`) |
 | the Wong and Malik tables of `mr.design.band_phases` | `sigpy.mri.rf.multiband.mb_phs_tab` |
+| `mr.design.rf_shim`, and the free phase of `mr.design.small_tip` (through pypulseqpp's `ptx.cpp`) | `sigpy.mri.rf.shim` (`calc_shims`, `init_optimal_spectral`), `sigpy.mri.rf.ptx.stspa` |

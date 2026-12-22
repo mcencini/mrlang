@@ -383,7 +383,8 @@ Not here: SAR over the sliding windows of a whole sequence (pypulseqpp's
 `check_sar` over 10 s and 6 minutes).  It walks the blocks of a Pulseq
 sequence, and mrlang has no sequence of blocks to walk: the check stays in
 pypulseqpp, and `sar` gives the same numbers for one pulse or one repetition.
-Not here yet: parallel-transmit pulses.
+Parallel-transmit pulses and shims are under "Pulses designed against maps"
+below.
 
 The equiripple filters and the flip: the pulse is scaled, as in pypulseqpp, so
 that the centre of the band gets the flip exactly.  A least-squares filter
@@ -442,9 +443,8 @@ nominal B1, where sin(0.5) is 0.48, and under 0.002 at 0.8 and 1.2.
 and 0.58 rad, four times for twice the B1, and tips nothing.  Both equal
 pypulseqpp's to 4e-14.
 
-The parallel-transmit pulses of pypulseqpp (`_ptx.py`: shims, tailored 2-D
-pulses and spokes) and its B1-selective gSlider and Hadamard pulses are not
-copied yet.
+pypulseqpp's spokes pulses and its B1-selective gSlider and Hadamard pulses
+are not copied yet.
 
 `spectral_spatial(flip, thickness, spectral_bandwidth, max_grad=, max_slew=)`
 is pypulseqpp's `make_spsp_pulse`: slice-selective subpulses, one per lobe of
@@ -487,6 +487,83 @@ for; for the default ellipse the two pulses are equal to 9e-16, and for any
 other pattern this pulse is pypulseqpp's for the mirrored pattern (tested).
 Which sign a scanner needs depends on the sense its gradients and its
 simulator are defined in, and is for pypulseqpp to settle.
+
+### Pulses designed against maps: `small_tip`, `rf_shim`
+
+`small_tip(target, gradient, dt, positions, maps=, off_resonance=)` is the
+spatial-domain design (Grissom et al., 2006) behind pypulseqpp's
+`make_2d_selective_pulse(b1_maps=...)`: least squares between a pattern of
+flips at given positions and the small-tip response of the pulse, with one
+waveform per transmit channel when `maps` say what each channel reaches
+where.  It takes pypulseqpp's settings (`ptx.design` in
+`src/cpp/bindings/ptx.cpp`: 30 steps of conjugate gradients, a ridge on the
+pulse's power, weights per position, and `magnitude_only`, which leaves the
+pattern's phase free by handing the target the phase the pulse reached, ten
+times).  `selective_2d` calls it when given `maps`, `off_resonance`,
+`magnitude_only` or `regularization`.
+
+Two things are mrlang's own instead of copies, after Matteo's rules for the
+design tools:
+
+* **The model is the simulator.**  pypulseqpp writes the response out as a
+  sum of phasors, `-i sum_c S_c(x) sum_j b_c(j) exp(-2 pi i (x . k_j + f (t_j - T)))`.
+  Here the response is `mr.spinors` played on the pulse scaled down to a flip
+  of 1e-4 rad at most, where it is linear to two parts in a billion, and its
+  adjoint is the simulator's backward pass (`mr.TorchOp` derives it).  The
+  design file holds no physics.  It follows whatever the simulator plays, and
+  the pattern lands where the simulator shows it.
+* **The solver is `mr.cg`** on the normal equations of that operator.
+
+The two models are not the same, and the difference is physical.  The sum of
+phasors treats each sample as an instant; the simulator turns the spins about
+pulse and gradient together through the sample, so the pulse acts from the
+middle of the sample (half a sample of gradient later than in pypulseqpp's
+sum) and loses a little where the gradient turns the spins far within one
+sample.  On the single-shot spiral used above (40 mT/m, 150 T/m/s, samples of
+10 us) the responses to a random pulse differ by 17 %; with the gradient at
+4 mT/m by 1.9 %, at 1 mT/m by 0.14 %.  On that slow gradient, with a ridge
+and the solves run to convergence, the pulses of the two designs agree to
+1e-3 (maps, off-resonance, weights and free phase; tested where pypulseqpp is
+installed).  Without a ridge the problem has many near-solutions and the
+number of steps decides which one comes out, here as there.
+
+This also settles where pypulseqpp's mirrored 2-D pattern comes from: its
+parallel-transmit model has the sign of the simulator; only the closed
+formula for one channel (`_small_tip_weights`) has the other.
+
+On the spiral above (200 mm, matrix 24, 497 samples out), a 20 degree patch
+of 60 by 50 mm centred at (+30, -20) mm, played through `mr.spinors`
+(sin 20 degrees is 0.342):
+
+| Design | Peak B1 | Inside the patch | Most outside | Time |
+| --- | --- | --- | --- | --- |
+| one channel, uniform field | 2.96 uT | 0.270 to 0.395 | 0.068 | 0.2 to 0.5 s |
+| the same pulse on a body 40 Hz/100 mm + 20 Hz off | | 0.262 to 0.384, phase spread 0.36 rad | 0.097 | |
+| designed for that off-resonance | 3.77 uT | 0.272 to 0.392, phase spread 0.014 rad | 0.068 | 0.2 s |
+| the uniform design through one coil's map | | 0.194 to 0.372 | 0.069 | |
+| 4 channels with their maps | 2.81 uT | 0.282 to 0.388 | 0.053 | 0.3 s |
+| 4 channels, phase free | 9.73 uT | 0.298 to 0.380 | 0.045 | 3.6 s |
+| 4 channels, off-resonance, ridge 30 | 1.47 uT | 0.272 to 0.382 | 0.063 | 0.3 s |
+
+The closed formula of `selective_2d` cannot do this patch at all, since it
+scales the pulse by its area, which is the flip at the centre.  Leaving the
+phase free triples the peak here unless a ridge holds it, as in pypulseqpp
+(9.9 uT).  A step costs two plays of the pulse over all positions; on four
+cores the design takes about twice pypulseqpp's compiled sum (0.2 against
+0.1 s at 144 positions, 3 channels, 1415 samples, 30 steps).  It runs in
+single precision, the precision of mrlang's solvers on PyTorch operators.
+
+`rf_shim(maps, mask, target=)` gives one complex weight per channel so that
+the combined field has the magnitude asked for, its phase left free:
+pypulseqpp's `calc_rf_shim` with the magnitude least squares of its
+`ptx.cpp`, which follow SigPy's `sigpy.mri.rf.shim`.  One unknown per
+channel makes a small dense system, solved directly with `torch.linalg`, as
+there.  40 random cases (2 to 8 channels, masks, target maps, ridges, a
+channel that reaches nothing) equal pypulseqpp's to 2e-14.
+
+Not here yet: spokes pulses (`make_spokes_pulse`) and large-tip designs.
+`mr.spinors` is differentiable by the pulse, so a large-tip design is
+`mr.adam` on the simulated error, started from the small-tip pulse.
 
 ## VERSE: trading peak B1 against time
 
