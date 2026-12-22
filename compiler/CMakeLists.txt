@@ -1,0 +1,49 @@
+# mrlang compiler: the `mri` MLIR dialect, its passes and the mrlang-opt driver.
+#
+# Builds against an installed LLVM/MLIR (developed with 18.1):
+#   cmake -G Ninja -S compiler -B build/compiler -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir
+#   cmake --build build/compiler
+cmake_minimum_required(VERSION 3.20)
+project(mrlang-compiler LANGUAGES CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+find_package(MLIR REQUIRED CONFIG)
+message(STATUS "Using MLIRConfig.cmake in: ${MLIR_DIR}")
+message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
+
+list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}" "${LLVM_CMAKE_DIR}")
+include(TableGen)
+include(AddLLVM)
+include(AddMLIR)
+
+include_directories(SYSTEM ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+include_directories(${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
+add_definitions(${LLVM_DEFINITIONS_LIST})
+if(NOT LLVM_ENABLE_RTTI)
+  add_compile_options(-fno-rtti)
+endif()
+
+add_subdirectory(include/mrlang/Dialect/MRI)
+
+add_library(mrlang_mri STATIC
+  lib/Dialect/MRI/MRIDialect.cpp
+  lib/Dialect/MRI/LowerToLinalg.cpp)
+add_dependencies(mrlang_mri MLIRMRIOpsIncGen)
+
+# Distribution builds of LLVM ship one libMLIR; a development build ships
+# component libraries.  Link whichever exists.
+if(TARGET MLIR)
+  set(MRLANG_MLIR_LIBS MLIR LLVM)
+else()
+  get_property(_dialects GLOBAL PROPERTY MLIR_DIALECT_LIBS)
+  get_property(_conversions GLOBAL PROPERTY MLIR_CONVERSION_LIBS)
+  set(MRLANG_MLIR_LIBS ${_dialects} ${_conversions} MLIROptLib)
+endif()
+target_link_libraries(mrlang_mri PUBLIC ${MRLANG_MLIR_LIBS})
+
+add_executable(mrlang-opt tools/mrlang-opt/mrlang-opt.cpp)
+target_link_libraries(mrlang-opt PRIVATE mrlang_mri)

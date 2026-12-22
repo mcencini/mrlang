@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# Build the spike kernel: Python frontend -> MLIR -> LLVM IR -> shared library.
-# Needs mlir-opt, mlir-translate and clang (LLVM 18 was used).  Everything here
-# runs at *build* time; the resulting library has no LLVM or MLIR dependency.
+# Build the spike kernel: mri dialect -> linalg -> LLVM IR -> shared library.
+# Needs mrlang-opt (build ../../compiler first), mlir-translate and clang
+# (LLVM 18 was used).  Everything here runs at *build* time; the resulting
+# library has no LLVM or MLIR dependency.
 set -euo pipefail
 cd "$(dirname "$0")"
 LLVM_BIN="${LLVM_BIN:-/usr/lib/llvm-18/bin}"
 OUT="${OUT:-build}"
 mkdir -p "$OUT"
 
-python3 gen_mlir.py > "$OUT/diag_chain.mlir"
+MRLANG_OPT="${MRLANG_OPT:-../../build/compiler/mrlang-opt}"
+SRC=../../compiler/test/diag_chain.mlir
 
-# 1. Domain-level rewrite: fuse the two element-wise operators into one.
-"$LLVM_BIN/mlir-opt" "$OUT/diag_chain.mlir" \
-    --linalg-fuse-elementwise-ops -o "$OUT/fused.mlir"
+# 1. Operator level: push adjoints to the leaves, lower mri.apply to one
+#    linalg.generic per diagonal, then fuse the element-wise operations.
+"$MRLANG_OPT" "$SRC" --canonicalize --mri-lower-to-linalg -o "$OUT/linalg.mlir"
+"$MRLANG_OPT" "$OUT/linalg.mlir" --linalg-fuse-elementwise-ops -o "$OUT/fused.mlir"
 
 # 2. Lower to the LLVM dialect.  eliminate-empty-tensors makes the fused loop
 #    write straight into the caller's output buffer (no temporary).
-"$LLVM_BIN/mlir-opt" "$OUT/fused.mlir" \
+"$MRLANG_OPT" "$OUT/fused.mlir" \
     --eliminate-empty-tensors --one-shot-bufferize --canonicalize \
     --convert-linalg-to-loops --convert-complex-to-llvm --convert-scf-to-cf \
     --expand-strided-metadata --finalize-memref-to-llvm \
@@ -28,6 +31,7 @@ python3 gen_mlir.py > "$OUT/diag_chain.mlir"
 "$LLVM_BIN/clang" -O3 -march=x86-64-v3 -shared -fPIC \
     "$OUT/diag_chain.ll" -o "$OUT/libmrlang_spike.so"
 
-echo "generics as written: $(grep -c '= linalg.generic' "$OUT/diag_chain.mlir")"
+echo "mri ops as written: $(grep -c ' = mri\.' "$SRC")"
+echo "generics after lowering: $(grep -c '= linalg.generic' "$OUT/linalg.mlir")"
 echo "generics after fusion: $(grep -c '= linalg.generic' "$OUT/fused.mlir")"
 echo "undefined symbols: $(nm -D --undefined-only "$OUT/libmrlang_spike.so" | grep -v -E 'GLIBC|__cxa|_ITM|__gmon' | wc -l)"

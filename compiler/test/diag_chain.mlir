@@ -1,0 +1,39 @@
+// The spike operator in the mri dialect: `Diagonal(a) @ Diagonal(b)` and its
+// adjoint.  The adjoint function is not written out: it is `mri.adjoint` of
+// the same composition, and the compiler derives it.
+//
+//   mrlang-opt diag_chain.mlir --canonicalize --mri-lower-to-linalg \
+//       --linalg-fuse-elementwise-ops
+//
+// leaves one linalg.generic per function and no mri op.
+
+func.func @mrlang_diag_chain_apply(
+    %x_m: memref<?xcomplex<f32>>, %a_m: memref<?xcomplex<f32>>,
+    %b_m: memref<?xcomplex<f32>>, %out_m: memref<?xcomplex<f32>>) {
+  %x = bufferization.to_tensor %x_m restrict : memref<?xcomplex<f32>>
+  %a = bufferization.to_tensor %a_m restrict : memref<?xcomplex<f32>>
+  %b = bufferization.to_tensor %b_m restrict : memref<?xcomplex<f32>>
+  %A = mri.diagonal %a : tensor<?xcomplex<f32>>
+  %B = mri.diagonal %b : tensor<?xcomplex<f32>>
+  %AB = mri.compose %A, %B
+  %y = mri.apply %AB, %x : tensor<?xcomplex<f32>>
+  bufferization.materialize_in_destination %y in restrict writable %out_m
+      : (tensor<?xcomplex<f32>>, memref<?xcomplex<f32>>) -> ()
+  return
+}
+
+func.func @mrlang_diag_chain_adjoint(
+    %y_m: memref<?xcomplex<f32>>, %a_m: memref<?xcomplex<f32>>,
+    %b_m: memref<?xcomplex<f32>>, %out_m: memref<?xcomplex<f32>>) {
+  %y = bufferization.to_tensor %y_m restrict : memref<?xcomplex<f32>>
+  %a = bufferization.to_tensor %a_m restrict : memref<?xcomplex<f32>>
+  %b = bufferization.to_tensor %b_m restrict : memref<?xcomplex<f32>>
+  %A = mri.diagonal %a : tensor<?xcomplex<f32>>
+  %B = mri.diagonal %b : tensor<?xcomplex<f32>>
+  %AB = mri.compose %A, %B
+  %ABH = mri.adjoint %AB
+  %x = mri.apply %ABH, %y : tensor<?xcomplex<f32>>
+  bufferization.materialize_in_destination %x in restrict writable %out_m
+      : (tensor<?xcomplex<f32>>, memref<?xcomplex<f32>>) -> ()
+  return
+}

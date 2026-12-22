@@ -4,19 +4,26 @@ The smallest end-to-end test of the planned architecture. The operator is
 `Diagonal(a) @ Diagonal(b)` on complex64 data, with its adjoint.
 
 ```
-gen_mlir.py        Python stand-in for the frontend: one linalg.generic per diagonal
-   |  mlir-opt --linalg-fuse-elementwise-ops        (4 generics -> 2: one loop per function)
-   |  mlir-opt bufferize + lower to the LLVM dialect (writes into the caller's buffer)
+compiler/test/diag_chain.mlir   the operator in the mri dialect (diagonal, compose, adjoint, apply)
+   |  mrlang-opt --canonicalize            adjoint pushed to the leaves
+   |  mrlang-opt --mri-lower-to-linalg     one linalg.generic per diagonal (4 in total)
+   |  mrlang-opt --linalg-fuse-elementwise-ops   one loop per function (2 in total)
+   |  bufferize + lower to the LLVM dialect       writes into the caller's buffer
    |  mlir-translate, clang -O3
 build/libmrlang_spike.so   exports mrlang_diag_chain_apply / _adjoint, depends on libc only
    |
 mrlang_spike.py    ctypes call on torch data pointers + torch.autograd.Function
 ```
 
+The adjoint kernel is not written anywhere: the test file says
+`mri.adjoint` of the composition and the compiler derives it.
+
 Run:
 
 ```sh
-./build.sh                      # needs mlir-opt, mlir-translate, clang (LLVM 18 used)
+cmake -G Ninja -S compiler -B build/compiler -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir
+cmake --build build/compiler    # builds mrlang-opt (LLVM/MLIR 18 used)
+spike/mlir_cpu/build.sh         # needs mlir-translate and clang as well
 python -m pytest spike/mlir_cpu  # needs torch
 python spike/mlir_cpu/bench.py
 ```
@@ -45,15 +52,19 @@ Timings on the 4-core x86-64 cloud machine used for the spike (best of 7,
 
 ## What it does not show
 
-- No custom `mri` dialect and no C++ compiler driver: the MLIR is emitted as
-  text by a Python script and lowered with the stock `mlir-opt` tool.
+- The `mri` dialect (`compiler/`) has four ops and an untyped `!mri.linop`:
+  no shapes, no domain and codomain, no encoding form yet.
+- No Python frontend emits the dialect; the input is a hand-written `.mlir`
+  file.
+- No lit/FileCheck tests for the compiler; it is exercised through this
+  spike's build and tests only.
 - CPU on Linux x86-64 only. No GPU target, no Windows or macOS build.
 - No runtime (JIT) compilation. Everything is ahead of time.
 
 ## Findings for the design
 
 1. `complex.mul` in LLVM 18 lowers to C99 NaN-recovery code that needs the
-   `math` dialect and is slow. The frontend spells complex products out on
+   `math` dialect and is slow. The lowering pass spells complex products out on
    real and imaginary parts instead.
 2. A dynamic `memref` with the default layout ignores the descriptor's
    offset field, so a slab is passed by shifting the pointer.
@@ -65,3 +76,8 @@ Timings on the 4-core x86-64 cloud machine used for the spike (best of 7,
 4. `eliminate-empty-tensors` before bufferisation is what removes the
    output temporary; without it the fused loop writes to a fresh buffer
    and copies.
+5. Reading output sizes from an intermediate result (`tensor.dim` of the
+   previous generic) gives it a second use and silently blocks fusion. The
+   lowering reads sizes from the input of the whole `mri.apply` instead.
+   This is the "silent fallback" risk bartorch documents, met on day one:
+   the result was correct with four loops instead of two.
