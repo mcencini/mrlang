@@ -24,7 +24,8 @@ from ._compile import CompileError
 from ._linop import FFT, Grad, Linop, Multiply, Pad
 from ._nufft import NUFFT
 from ._solvers import admm, cg, fista, max_eig, soft_threshold
+from ._model import SignalModel, gauss_newton
 from ._torchop import TorchOp
 from ._runtime import counters, cpu_level, jit_compile_count, threads_attached
 
-__all__ = ["Linop", "Multiply", "FFT", "Pad", "Grad", "NUFFT", "cpu_level", "MissingKernel", "CompileError", "counters", "jit_compile_count", "threads_attached", "cg", "admm", "fista", "max_eig", "soft_threshold", "TorchOp"]
+__all__ = ["Linop", "Multiply", "FFT", "Pad", "Grad", "NUFFT", "cpu_level", "MissingKernel", "CompileError", "counters", "jit_compile_count", "threads_attached", "cg", "admm", "fista", "max_eig", "soft_threshold", "TorchOp", "SignalModel", "gauss_newton"]

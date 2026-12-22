@@ -88,3 +88,14 @@ differentiation.
 is one kernel), and `mr.admm(A.N, A.H(y), G, prox)` solves problems with a
 prior on a linear transform, such as total variation with `G = mr.Grad(...)`
 and `prox = soft_threshold`.
+
+## Signal models
+
+`mr.SignalModel(model)` puts a voxelwise nonlinear model in front of compiled
+encoding. `model` is a BlochSim `ModelOperator` (its own CPU and CUDA kernels
+and its `A_jvp`/`A_vjp` are used) or any PyTorch function with the same
+layout. `mr.gauss_newton(M, E, y, x0)` fits parameter maps through an
+encoding operator `E`; the encoding's normal operator is one fused kernel
+reused by every step, and only the Jacobian is rebound. This is the first
+stage of the design in `docs/design/bartorch-strategies.md`, section 20: the
+model is an external step, not yet an op the compiler rewrites around.

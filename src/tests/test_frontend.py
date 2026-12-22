@@ -549,3 +549,65 @@ def test_total_variation_reconstruction_by_admm(device):
     G = mr.Grad(shape)
     rec = mr.admm(A.N, A.H(y), G, lambda v, step: mr.soft_threshold(v, 0.01 * step), rho=0.5, iters=80)
     assert rel(rec, truth) < 0.05 < 0.3 < rel(A.H(y), truth)
+
+
+# --- nonlinear signal models in front of compiled encoding ----------------------
+
+def _t2_fit(device, model_op, truth, x0, te):
+    """Multi-echo data through coil maps, a Cartesian mask per echo and FFT;
+    fit by Gauss-Newton with the encoding's fused normal kernel."""
+    g = torch.Generator().manual_seed(81)
+    shape = truth.shape[:-1]
+    ne, nc = len(te), 3
+    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g)
+    maps = (maps / maps.abs().pow(2).sum(0).sqrt()).to(device)
+    mask = (torch.rand(ne, *shape, generator=g) < 0.7).float().to(device)
+    full = (nc, ne, *shape)                      # coils, echoes, y, x
+    C = mr.Multiply(maps[:, None], ishape=(ne, *shape))
+    F = mr.FFT(full, axes=(2, 3), centered=True)
+    E = mr.Multiply(mask, ishape=full) @ F @ C
+    assert "1 fused kernel" in E.N.plan(device)
+    M = mr.SignalModel(model_op)
+    y = E(M(truth.to(device)))
+    fit = mr.gauss_newton(M, E, y, x0.to(device), iters=12, cg_iters=15)
+    return fit, M, E
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_parameter_fit_through_compiled_encoding_with_a_torch_model(device):
+    g = torch.Generator().manual_seed(82)
+    shape, te = (12, 10), torch.tensor([10.0, 30.0, 50.0, 80.0, 120.0])
+
+    def model(x):                      # (..., [rate, re, im]) -> (..., echoes)
+        amp = torch.complex(x[..., 1], x[..., 2])
+        return amp[..., None] * torch.exp(-x[..., :1] * te.to(x.device) / 100.0)
+
+    truth = torch.stack([1.0 + torch.rand(shape, generator=g), 1 + torch.rand(shape, generator=g),
+                         torch.rand(shape, generator=g) - 0.5], -1)
+    x0 = torch.tensor([1.5, 1.0, 0.0]).expand(*shape, 3).clone()
+    fit, M, E = _t2_fit(device, model, truth, x0, te)
+    assert rel(fit.cpu(), truth) < 1e-3
+    # The Jacobian's adjoint is the adjoint for real parameters.
+    J = M.linearize(x0.to(device))
+    d = torch.randn(x0.shape, generator=g).to(device)
+    v = torch.randn(J.oshape, dtype=torch.complex64, generator=g).to(device)
+    lhs = torch.vdot(v.flatten(), J(d).flatten()).real
+    rhs = (J.H(v) * d).sum()
+    assert abs(lhs - rhs) / abs(lhs) < 1e-4
+
+
+def test_parameter_fit_with_a_blochsim_model():
+    blochsim = pytest.importorskip("blochsim")
+    try:
+        from blochsim import ModelOperator
+        from blochsim.models import MultiEchoModel
+    except Exception as err:  # the layout of blochsim's namespaces is its own
+        pytest.skip(f"blochsim's multi-echo model is not where this test looks: {err}")
+    g = torch.Generator().manual_seed(83)
+    shape, te = (8, 8), torch.tensor([10.0, 30.0, 50.0, 80.0, 120.0])
+    op = ModelOperator(MultiEchoModel(TE=te), "T2", bounds={"T2": (10.0, 300.0)}, execution="cpu")
+    truth = op.initial(shape, T2=80.0)
+    truth[..., 0] += 0.3 * torch.randn(shape, generator=g).to(truth.dtype)
+    x0 = op.initial(shape, T2=80.0)
+    fit, M, E = _t2_fit("cpu", op, truth, x0, te)
+    assert rel(M(fit), M(truth)) < 1e-3

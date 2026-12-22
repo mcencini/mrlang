@@ -73,6 +73,14 @@ def catalog() -> list[mr.Linop]:
             # The same without a mask (fully sampled).
             B = F @ C
             ops.extend([B, B.H, B.N])
+        # A series of images (echoes, frames) through shared coil maps, with
+        # a mask per image: what a signal model's output is encoded by.
+        maps, mask = c(2, 1, *(2,) * ndim), r(2, *(2,) * ndim)
+        C = mr.Multiply(maps, ishape=(2, *(2,) * ndim))
+        F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centered=True)
+        for A in (mr.Multiply(mask, ishape=C.oshape) @ F @ C, F @ C):
+            ops.extend([A, A.H, A.N])
+        mask = r(*(2,) * ndim)
         # Single-coil.
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centered=True)
         S = mr.Multiply(mask) @ F1
