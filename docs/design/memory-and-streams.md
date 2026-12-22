@@ -78,8 +78,23 @@ after a two-stream ordering bug that bartorch's code already guarded against.
 | Pages of a host result faulted in while the card works | `bartorch_host_prefault_begin` | Missing. |
 | Budget from free memory with headroom, planner, plan report | none found in bartorch (slab size is a setting there) | Written here. |
 
-The solvers (`_solvers.py`) follow the textbook forms and have not yet been
-compared line by line with BART's `iter/italgos.c`.
+The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
+`src/iter/admm.c` (2026-12-22):
+
+- `cg` is `conjgrad`: the same recurrences, the same three vectors beside
+  `x`, the same exits on a zero residual and a zero curvature (here as a
+  guarded division on the device, so that no value is read back per
+  iteration). The residual test runs every `check` iterations for the same
+  reason; BART tests every iteration.
+- `max_eig` is `power`.
+- `fista` has the plain momentum of BART's `fista`/`ravine` only. Missing
+  from BART: the stop on the residual norm (`epsilon`), continuation of the
+  threshold (`ist_continuation`), the restart options of `ravine_conf`, and
+  the monitor callback.
+- `admm` solves the same splitting with warm-started conjugate gradients.
+  Missing from BART's `admm`: the primal and dual residual stop
+  (`ABSTOL`/`RELTOL`), residual balancing of `rho` (`dynamic_rho`, `mu`,
+  `tau`), over-relaxation (`alpha`) and the `fast`/`hogwild` variants.
 
 ## Not done yet
 
