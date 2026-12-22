@@ -1364,7 +1364,8 @@ def sar(
     channels = vops.shape[1]
     if pulse.shape[-2] not in (1, channels):
         raise ValueError(
-            f"a pulse plays {pulse.shape[-2]} channels, and the points describe {channels}"
+            f"a pulse plays {pulse.shape[-2]} channels, and the points "
+            f"describe {channels}"
         )
     if min(safety_factor, global_safety_factor) < 1.0:
         raise ValueError("a safety factor is at least 1")
