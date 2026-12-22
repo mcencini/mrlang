@@ -20,7 +20,7 @@ import torch
 
 from ._linop import Gradient, LinearOperator
 from ._priors import Wavelet as _WaveletTransform
-from ._priors import low_rank_threshold, singular_values
+from ._priors import _shrink_in_place, low_rank_threshold, singular_values
 from ._solvers import soft_threshold
 
 __all__ = [
@@ -240,10 +240,19 @@ class LocallyLowRank(Prior):
         shifts = None
         if self.randshift:
             shifts = torch.randint(0, self.block, (len(self.axes),), generator=self._generator).tolist()  # fmt: skip # noqa: E501
+        t = self.weight * step
+        if t > 0 and _shrink_in_place(
+            v,
+            t,
+            self.block,
+            self.axes,
+            self.joint_axes,
+            shifts and [-s for s in shifts],
+        ):
+            return v
+        if shifts is not None:
             v = torch.roll(v, shifts, self.axes)
-        out = low_rank_threshold(
-            v, self.weight * step, self.block, self.axes, self.joint_axes
-        )
+        out = low_rank_threshold(v, t, self.block, self.axes, self.joint_axes)
         if shifts is not None:
             out = torch.roll(out, [-s for s in shifts], self.axes)
         return out

@@ -1,17 +1,20 @@
 """Sparsifying transforms and proximal operators for priors.
 
 The wavelet transform is compiled (one kernel for all levels and axes); the
-locally-low-rank threshold is PyTorch code.
+locally-low-rank threshold is compiled for small matrices and PyTorch code for
+large ones.
 """
 
 from __future__ import annotations
 
+import ctypes
 import math
 from collections.abc import Callable, Sequence
 
 import torch
 
 from ._linop import Dwt, _Compose
+from ._runtime import low_rank_library
 from ._torchop import TorchOp
 
 # Orthogonal scaling filters (Daubechies), low-pass analysis coefficients.
@@ -237,6 +240,61 @@ def _shrink(mats: torch.Tensor, t: float) -> torch.Tensor:
     return shrink @ mats if wide else mats @ shrink
 
 
+# Sides of the matrices the compiled module takes: what fits in a card's
+# shared memory; on the CPU, where it beats LAPACK (measured on 4 cores: twice
+# as fast for 5x5, three times slower for 20x20).
+_COMPILED_UP_TO = {"cuda": 48, "cpu": 8}
+
+
+def _shrink_in_place(
+    x: torch.Tensor,
+    t: float,
+    block: int,
+    axes: Sequence[int],
+    joint_axes: Sequence[int] | None,
+    shifts: Sequence[int] | None = None,
+) -> bool:
+    """``low_rank_threshold`` in the storage of ``x``, without any workspace,
+    on the grid of blocks starting at ``shifts`` (cyclically).  False, with
+    ``x`` untouched, where the compiled module does not apply."""
+    kind, rank = x.device.type, x.dim()
+    if (
+        x.dtype != torch.complex64
+        or x.is_conj()
+        or kind not in _COMPILED_UP_TO
+        or (torch.is_grad_enabled() and x.requires_grad)
+        or not x.numel()
+        or 0 in x.stride()  # expanded: entries share memory
+    ):
+        return False
+    axes = [a % rank for a in axes]
+    joint = None if joint_axes is None else [a % rank for a in joint_axes]
+    if joint is None:
+        joint = [a for a in range(rank) if a not in axes]
+    side = min(math.prod(x.shape[a] for a in joint), block ** len(axes))
+    if side > _COMPILED_UP_TO[kind] or any(x.shape[a] % block for a in axes):
+        return False
+    lib = low_rank_library(kind)
+    if lib is None:
+        return False
+    rows = []
+    for a in range(rank):
+        group = 2 if a in axes else 1 if a in joint else 0
+        shift = shifts[axes.index(a)] if shifts and a in axes else 0
+        rows += [group, x.shape[a], x.stride(a), shift]
+    table = (ctypes.c_int64 * len(rows))(*rows)
+    if kind == "cpu":
+        last = torch.get_num_threads()
+        error = lib.mrlang_cpu_low_rank(x.data_ptr(), rank, table, block, t, last)
+    else:
+        with torch.cuda.device(x.device):
+            last = torch.cuda.current_stream().cuda_stream
+            error = lib.mrlang_cuda_low_rank(x.data_ptr(), rank, table, block, t, last)
+    if error:
+        raise RuntimeError(f"low-rank shrinkage failed: {error.decode()}")
+    return True
+
+
 def low_rank_threshold(
     x: torch.Tensor,
     t: float,
@@ -253,8 +311,13 @@ def low_rank_threshold(
     ``M M^H`` and ``M^H M``, which is much cheaper than a singular value
     decomposition of ``M`` and never forms the larger set of vectors.  Blocks
     are taken a few hundred at a time, so the workspace does not grow with
-    the image.
+    the image.  Small matrices go to a compiled module that needs none.
     """
+    if t > 0:
+        out = x.detach().clone() if not x.requires_grad else x
+        if _shrink_in_place(out, t, block, axes, joint_axes):
+            return out
+        del out
     mats, back = _blocks(x, block, axes, joint_axes)
     if t <= 0:
         return back(mats)
