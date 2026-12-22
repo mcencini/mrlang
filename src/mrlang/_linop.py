@@ -18,7 +18,11 @@ def _tensor_type(rank: int, dtype: torch.dtype = torch.complex64) -> str:
 class Emitter:
     """Collects the MLIR lines of one operator and the weights it refers to."""
 
-    def __init__(self) -> None:
+    def __init__(self, even: bool = True, device: torch.device | str = "cpu") -> None:
+        #: Centered FFTs may assume even sizes (the sign trick); otherwise
+        #: they are emitted with phase weights, which any size allows.
+        self.even = even
+        self.device = torch.device(device)
         self.lines: list[str] = []
         self.weights: list[torch.Tensor] = []
         self.wtypes: list[str] = []
@@ -67,7 +71,7 @@ class Linop:
         whole operator is one fused kernel or a sequence of smaller ones."""
         from ._apply import describe
 
-        return describe(self, torch.device(device).type)
+        return describe(self, torch.device(device))
 
     @property
     def type(self) -> str:
@@ -159,9 +163,42 @@ class FFT(Linop):
     def _even(self) -> bool:
         return not self.centered or all(self.ishape[a] % 2 == 0 for a in self.axes)
 
+    def _phases(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Weights that center a plain FFT for any sizes:
+        ``centered = post * plain(pre * x)``, from
+        ``exp(-2 pi i (j-s)(k-s)/n) = exp(-2 pi i s^2/n) exp(2 pi i ks/n) exp(2 pi i js/n) exp(-2 pi i jk/n)``
+        with ``s = n // 2``.  They span the dimensions from the first
+        transformed one on and broadcast over the leading ones."""
+        cache = self.__dict__.setdefault("_phase_cache", {})
+        if device not in cache:
+            first = self.axes[0]
+            block = self.ishape[first:]
+            pre = torch.ones(block, dtype=torch.complex128)
+            constant = 0.0
+            for axis in self.axes:
+                n, s_ = self.ishape[axis], self.ishape[axis] // 2
+                j = torch.arange(n, dtype=torch.float64)
+                table = torch.polar(torch.ones(n, dtype=torch.float64), 2 * torch.pi * ((j * s_) % n) / n)
+                shape = [1] * len(block)
+                shape[axis - first] = n
+                pre = pre * table.reshape(shape)
+                constant -= 2 * torch.pi * ((s_ * s_) % n) / n
+            post = pre * torch.polar(torch.tensor(1.0, dtype=torch.float64), torch.tensor(constant, dtype=torch.float64))
+            cache[device] = (pre.to(torch.complex64).to(device), post.to(torch.complex64).to(device))
+        return cache[device]
+
     def _emit(self, e: Emitter) -> str:
-        attrs = "axes = array<i64: " + ", ".join(map(str, self.axes)) + ">" + (", centered" if self.centered else "")
-        return e.emit(f"mri.fft {{{attrs}}} : {self.type}")
+        attrs = "axes = array<i64: " + ", ".join(map(str, self.axes)) + ">"
+        if not self.centered or e.even:
+            return e.emit(f"mri.fft {{{attrs}{', centered' if self.centered else ''}}} : {self.type}")
+        # Any sizes: a plain transform between two multiplications by phases,
+        # which fuse with the neighbouring passes like any other weights.
+        pre, post = self._phases(e.device)
+        wtype = _tensor_type(pre.dim(), pre.dtype)
+        p = e.emit(f"mri.multiply {e.weight(pre, wtype)} : {wtype} as {self.type}")
+        f = e.emit(f"mri.fft {{{attrs}}} : {self.type}")
+        q = e.emit(f"mri.multiply {e.weight(post, wtype)} : {wtype} as {self.type}")
+        return e.emit(f"mri.compose {q}, {f}, {p} : {self.type}, {self.type}, {self.type}")
 
 
 class _Adjoint(Linop):
@@ -211,10 +248,14 @@ class _Compose(Linop):
         return e.emit(f"mri.compose {', '.join(names)} : {', '.join(f.type for f in self.factors)}")
 
 
-def form(op: Linop, name: str = "mrlang_kernel") -> tuple[str, list[torch.Tensor]]:
+def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu",
+         name: str = "mrlang_kernel") -> tuple[str, list[torch.Tensor]]:
     """The MLIR function applying ``op`` for any sizes, and the weights its
-    kernel takes.  Two operators of the same form share one kernel."""
-    e = Emitter()
+    kernel takes.  Two operators of the same form share one kernel.
+
+    ``even`` (default: whether the operator's centered FFT sizes are all
+    even) selects how centered FFTs are emitted; see ``Emitter``."""
+    e = Emitter(op._even() if even is None else even, device)
     top = op._emit(e)
     tin, tout = _tensor_type(len(op.ishape)), _tensor_type(len(op.oshape))
     mem = lambda t: t.replace("tensor", "memref", 1)  # noqa: E731

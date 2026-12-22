@@ -7,7 +7,7 @@ import torch
 import mrlang as mr
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-SHAPES = [(8, 256, 256), (4, 64, 48), (5, 30, 22), (3, 15, 20), (2, 9, 7), (1, 1, 1), (1, 2, 2)]
+SHAPES = [(8, 256, 256), (4, 64, 48), (5, 30, 22), (3, 15, 20), (2, 9, 7), (1, 1, 1), (1, 2, 2), (3, 1, 5)]
 
 
 def problem(shape, device, seed=0):
@@ -47,9 +47,7 @@ def rel(a, b):
 def cases():
     for device in DEVICES:
         for shape in SHAPES:
-            even = all(n % 2 == 0 for n in shape[1:])
-            marks = [] if device == "cpu" or even else [pytest.mark.skip(reason="odd sizes are not on CUDA yet")]
-            yield pytest.param(device, shape, marks=marks, id=f"{device}-{'x'.join(map(str, shape))}")
+            yield pytest.param(device, shape, id=f"{device}-{'x'.join(map(str, shape))}")
 
 
 @pytest.mark.parametrize("device,shape", list(cases()))
@@ -121,10 +119,12 @@ def test_the_plan_is_stated_and_is_what_runs():
 
     x, _, maps, mask = problem((3, 15, 20), "cpu")
     A = sense(maps, mask)
-    assert "odd FFT size" in A.N.plan()
+    assert "odd FFT size" in A.N.plan() and "1 fused kernel" in A.N.plan()
     before = mr.counters()
     A.N(x)
-    assert mr.counters()["fft_unfolded"] - before["fft_unfolded"] == 2
+    after = mr.counters()
+    assert after["fft_calls"] - before["fft_calls"] == 2
+    assert after["fft_unfolded"] == before["fft_unfolded"]  # odd sizes: still nothing left to the FFT kernel
 
 
 def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():

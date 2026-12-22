@@ -25,7 +25,7 @@ def best(fn, repeats, sync):
 def main():
     device = sys.argv[1] if len(sys.argv) > 1 else "cpu"
     sync = torch.cuda.synchronize if device == "cuda" else (lambda: None)
-    shapes = [(8, 256, 256), (8, 250, 250), (32, 320, 320), (2, 16, 16)]
+    shapes = [(8, 256, 256), (8, 250, 250), (8, 255, 255), (32, 320, 320), (32, 321, 321), (2, 16, 16)]
     print(f"device {device}, torch threads {torch.get_num_threads()}")
     for shape in shapes:
         x, _, maps, mask = problem(shape, device)

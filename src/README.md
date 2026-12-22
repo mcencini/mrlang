@@ -22,9 +22,9 @@ and contains no compiler.
   `plan()` says so. Nothing is compiled on the user's machine.
 - `MRLANG_JIT=1` is the explicit opt-in to compile a missing form locally
   (needs LLVM 18), into a cache bounded by `MRLANG_CACHE_KERNELS` files.
-- Centered FFTs over even sizes have centering and scaling folded into the
-  neighbouring passes. Odd sizes use a slower general kernel on CPU and do
-  not run on CUDA yet.
+- Centered FFTs have centering and scaling folded into the neighbouring passes:
+  a sign pattern for even sizes, phase weights for odd ones. Both run on CPU
+  and CUDA.
 
 Run the tests with `PYTHONPATH=src python -m pytest src/tests`.
 The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+).

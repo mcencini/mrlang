@@ -74,10 +74,10 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     forms = []
     for op in catalog():
-        text = form(op)[0]
         # Each form in two variants: centered FFT sizes promised even
-        # (centering folded into the passes), and any sizes.
-        forms += [(text, True), (text, False)]
+        # (centering is a sign pattern folded into the passes), and any
+        # sizes (centering by phase weights, fused the same way).
+        forms += [(form(op, even=True)[0], True), (form(op, even=False)[0], False)]
     for kind in ("cpu", "cuda"):
         t = time.perf_counter()
         build_runtime(kind, out / f"runtime_{kind}.so")

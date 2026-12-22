@@ -34,37 +34,39 @@ class Plan:
     note: str = ""
 
 
-def _step(op: Linop, kind: str) -> Step | None:
-    text, weights = form(op)
-    fn = kernel(text, op._even(), kind)
+def _step(op: Linop, device: torch.device) -> Step | None:
+    text, weights = form(op, device=device)
+    fn = kernel(text, op._even(), device.type)
     return Step(op, fn, weights) if fn is not None else None
 
 
-def _plan(op: Linop, kind: str) -> Plan:
+def _plan(op: Linop, device: torch.device) -> Plan:
     cache = op.__dict__.setdefault("_plans", {})
-    if kind not in cache:
-        whole = _step(op, kind)
+    kind = device.type
+    if device not in cache:
+        whole = _step(op, device)
         if whole is not None:
-            cache[kind] = Plan([whole], fused=True)
+            cache[device] = Plan([whole], fused=True)
         else:
             factors = op._factors()
-            steps = [_step(f, kind) for f in reversed(factors)]  # order of application
+            steps = [_step(f, device) for f in reversed(factors)]  # order of application
             if len(factors) == 1 or any(s is None for s in steps):
                 missing = next(f for f, s in zip(reversed(factors), steps) if s is None) if len(factors) > 1 else op
                 raise MissingKernel(
                     f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "
                     "or set MRLANG_JIT=1 to compile it on this machine (needs LLVM 18)."
                 )
-            cache[kind] = Plan(steps, fused=False,
+            cache[device] = Plan(steps, fused=False,
                                note="this composition is not in the kernel catalog, so its factors run one "
                                     "after the other without fusion")
-    return cache[kind]
+    return cache[device]
 
 
-def describe(op: Linop, kind: str) -> str:
-    plan = _plan(op, kind)
+def describe(op: Linop, device: torch.device) -> str:
+    kind = device.type
+    plan = _plan(op, device)
     head = f"{op!r} on {kind}: " + ("1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence")
-    lines = [head] + [f"  {i + 1}. {s.op!r}" + ("" if s.op._even() else "  [odd FFT size: the FFT kernel centers and scales]")
+    lines = [head] + [f"  {i + 1}. {s.op!r}" + ("" if s.op._even() else "  [odd FFT size: centered with phase weights, still fused]")
                       for i, s in enumerate(plan.steps)]
     if plan.note:
         lines.append(f"  note: {plan.note}")
@@ -81,7 +83,7 @@ def _memref(t: torch.Tensor) -> list:
 
 def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
     kind = x.device.type
-    plan = _plan(op, kind)
+    plan = _plan(op, x.device)
     x = x.to(torch.complex64).contiguous()
     calls = []
     for step in plan.steps:
