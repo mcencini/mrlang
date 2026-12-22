@@ -219,6 +219,7 @@ class Multiply(LinearOperator):
     ) -> None:
         if storage not in (None, torch.bfloat16):
             raise ValueError("weights are stored as given or as torch.bfloat16")
+        weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         if weights.dtype == torch.bfloat16:
             storage = torch.bfloat16
         elif weights.dtype not in _ELEM:  # stored as given where a kernel can read it
@@ -536,6 +537,7 @@ class Mix(LinearOperator):
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
         self.axis = axis % rank
+        weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         if weights.dim() < 2 or weights.shape[1] != self.ishape[self.axis]:
             raise ValueError(
                 f"a matrix of shape {tuple(weights.shape[:2])} does not apply along axis {axis} "  # noqa: E501

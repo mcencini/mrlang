@@ -1240,3 +1240,35 @@ def test_host_maps_are_page_locked_without_asking():
         A = F @ mr.Coils(maps, (n, n))
         assert "2 stream(s)" in A.plan("cuda") and "page-locked" in A.plan("cuda")
         assert rel(A(x), want) < 1e-5 and maps.is_pinned()
+
+
+def test_lazily_conjugated_tensors_are_read_as_they_are():
+    """``x.conj()`` only sets a flag, which a kernel does not see."""
+    x = torch.randn(4, 16, dtype=torch.complex64)
+    w = torch.randn(4, 16, dtype=torch.complex64)
+    m = torch.randn(3, 4, dtype=torch.complex64)
+    assert x.conj().is_conj() and x.conj().imag.is_neg()
+    ops = [mr.Diagonal(w), mr.Mix(m, (4, 16), axis=0), mr.FFT((4, 16), axes=(1,))]
+    ops += [
+        ops[1] @ ops[0],
+        mr.TorchOp(torch.conj, (4, 16), (4, 16), adjoint=torch.conj),
+    ]
+    ops.append(ops[2] @ ops[-1])
+    for A in ops:
+        torch.testing.assert_close(A(x.conj()), A(x.conj().resolve_conj()))
+        leaf = x.clone().requires_grad_()
+        v = torch.randn(A.oshape, dtype=torch.complex64)
+        (A(leaf).conj() * v).real.sum().backward()  # a gradient that is conjugated
+        torch.testing.assert_close(leaf.grad, A.H(v).resolve_conj())
+    torch.testing.assert_close(mr.Diagonal(w.conj())(x), w.conj() * x)
+    torch.testing.assert_close(mr.Mix(m.conj(), (4, 16), axis=0)(x), m.conj() @ x)
+
+
+def test_forward_mode_is_the_operator_itself():
+    from torch.autograd import forward_ad
+
+    A = mr.FFT((4, 16), axes=(1,)) @ mr.Diagonal(torch.randn(4, 16))
+    x, d = torch.randn(2, 4, 16, dtype=torch.complex64)
+    with forward_ad.dual_level():
+        y, dy = forward_ad.unpack_dual(A(forward_ad.make_dual(x, d)))
+    torch.testing.assert_close(dy, A(d))

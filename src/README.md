@@ -172,6 +172,11 @@ grow. It needs a reasonable start; `mr.varpro(M, images, x0)` fits
 reconstructed images voxel by voxel with the amplitude in closed form and is
 a good way to get one.
 
+Solutions of both are differentiable by the data and the starting point, in
+PyTorch's backward and forward modes. The iterations are not recorded: the
+equation that the solution satisfies is differentiated, which takes one more
+linear solve. This assumes a converged fit with a small remaining misfit.
+
 Limits: at most 24 orders on a CUDA card (no limit on the CPU); no flow
 or exchange; no diffusion together with shaped pulses; no derivatives with respect to the
 sequence, and no second derivatives. BlochSim covers those and can be used

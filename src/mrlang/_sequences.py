@@ -215,7 +215,8 @@ class SequenceModel(NonlinearOperator):
             if low is not None and high is not None and not low < high:
                 raise ValueError(f"the bounds of {name} are not increasing")
         self.known = {
-            k: torch.as_tensor(v, dtype=torch.float32) for k, v in known.items()
+            k: torch.as_tensor(v, dtype=torch.float32).resolve_neg()
+            for k, v in known.items()
         }
         self.kind = simulation_kind((*self.unknown, *known))
         if self.kind == "diffusion":

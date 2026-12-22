@@ -28,7 +28,8 @@ class NonlinearOperator:
 
     A subclass gives ``_evaluate(x)`` and ``linearize(x)``, and may give
     ``_evaluate_and_linearize(x)`` when the two share work.  Evaluations are
-    differentiable with respect to the input.
+    differentiable with respect to the input, in both of PyTorch's modes:
+    ``J.H`` backward and ``J`` forward.
     """
 
     ishape: tuple[int, ...]
@@ -104,12 +105,19 @@ class NonlinearOperator:
 class _Evaluate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, op):
-        ctx.op, ctx.real = op, not x.is_complex()
+        ctx.op, ctx.real, ctx.J = op, not x.is_complex(), None
+        ctx.save_for_forward(x)
         if ctx.needs_input_grad[0]:
             # One pass gives both, and the backward pass then needs no other.
             y, ctx.J = op._evaluate_and_linearize(x.detach())
             return y
         return op._evaluate(x)
+
+    @staticmethod
+    def jvp(ctx, tangent, _):
+        if ctx.J is None:
+            ctx.J = ctx.op.linearize(ctx.saved_tensors[0].detach())
+        return ctx.J(tangent)
 
     @staticmethod
     @torch.autograd.function.once_differentiable

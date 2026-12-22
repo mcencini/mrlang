@@ -691,3 +691,61 @@ def test_models_refuse_what_they_cannot_do():
         M.initial(T2=400.0)
     with pytest.raises(ValueError, match="overlap"):
         mr.FSE([180.0] * 8, 10.0, TR=50.0).tables  # noqa: B018
+
+
+# --- PyTorch's gradients of evaluations and solutions ------------------------------
+
+
+def _both_modes(solve, args, i, v):
+    """Along one direction: the change of <v, solution> by differences, by the
+    backward pass and by the forward one."""
+    g = gen(11 + i)
+    d = torch.randn(args[i].shape, dtype=args[i].dtype, generator=g)
+    leaf = [a.clone().requires_grad_(k == i) for k, a in enumerate(args)]
+    (solve(*leaf).conj() * v).real.sum().backward()
+    back = (leaf[i].grad.conj() * d).real.sum()
+    with torch.autograd.forward_ad.dual_level():
+        dual = list(args)
+        dual[i] = torch.autograd.forward_ad.make_dual(args[i], d)
+        out = torch.autograd.forward_ad.unpack_dual(solve(*dual)).tangent
+    e = 3e-3
+    up, down = list(args), list(args)
+    up[i], down[i] = args[i] + e * d, args[i] - e * d
+    change = (solve(*up) - solve(*down)) / (2 * e)
+    return [float(t) for t in ((change.conj() * v).real.sum(), back)] + [
+        float((out.conj() * v).real.sum())
+    ]
+
+
+@pytest.mark.parametrize("solver", ["evaluate", "gauss_newton", "varpro"])
+def test_solutions_are_differentiable_in_both_modes(solver):
+    n = 6
+    s = mr.MRF(60 * torch.rand(40, generator=gen(1)), 12.0, TI=20.0)
+    bounds = {"T1": (100, 5000), "T2": (5, 500)}
+    M = s.operator((n,), "T1", "T2", bounds=bounds)
+    T1, T2, _ = tissue(n)
+    true = M.initial(1 + 0.5j, T1=T1, T2=T2)
+    y = M(true)
+    # Close, so that the solution leaves little misfit, whose part in the
+    # derivative is left out.
+    x0 = true + 0.01 * torch.randn(true.shape, generator=gen(2))
+    v = torch.randn(M.ishape, dtype=torch.complex64, generator=gen(3))
+    if solver == "evaluate":
+        w = torch.randn(M.oshape, dtype=torch.complex64, generator=gen(3))
+        cases = [(M, (true,), 0, w)]
+    elif solver == "gauss_newton":
+
+        def solve(y, x0, lam):
+            return mr.gauss_newton(M, y, x0, iters=30, cg_iters=60, lam=lam)
+
+        cases = [(solve, (y, x0, torch.tensor(1e-2)), i, v) for i in (0, 1)]
+    else:
+
+        def solve(y, x0):
+            return mr.varpro(M, y, x0, iters=30, lam=1e-3)[0]
+
+        cases = [(solve, (y, x0), i, v) for i in (0, 1)]
+    for f, args, i, w in cases:
+        change, back, ahead = _both_modes(f, args, i, w)
+        assert back == pytest.approx(ahead, rel=1e-3)
+        assert back == pytest.approx(change, rel=1e-2)
