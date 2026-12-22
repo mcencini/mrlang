@@ -85,7 +85,8 @@ class Emitter:
 
 #: What an operator derives from itself and keeps: never copied to an operator
 #: made from it (a slab of it would otherwise inherit the plan of the whole).
-_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole", "_energy", "_written")
+_DERIVED = ("_H", "_N", "_plans", "_ready", "_split_plan", "_whole", "_energy")
+_DERIVED += ("_written",)
 
 
 class LinearOperator:
@@ -217,6 +218,12 @@ class LinearOperator:
     def gram(self) -> LinearOperator:
         """``A.N``, under bartorch's name."""
         return self.N
+
+    def __getstate__(self) -> dict:
+        """For copies and pickles: without what is derived, such as plans,
+        which hold addresses.  How it was written stays, for gradients."""
+        left = set(_DERIVED) - {"_written"}
+        return {k: v for k, v in self.__dict__.items() if k not in left}
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from ._apply import apply

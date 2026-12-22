@@ -29,6 +29,9 @@ def check() -> None:
     maps = torch.randn(4, n, n, dtype=torch.complex64, generator=g)
     C = mr.Multiply(maps, ishape=(n, n))
     F = mr.FFT(maps.shape, axes=(1, 2), centered=False)
+    from mrlang import _call
+
+    assert _call.extension() is not None, "the calls from Python run through ctypes"
     want = torch.fft.fftn(maps * x, dim=(1, 2), norm="ortho")
     error = rel((F @ C)(x), want)
     assert error < 1e-5, f"kernels and FFT: {error}"

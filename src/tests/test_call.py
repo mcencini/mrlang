@@ -1,0 +1,186 @@
+"""Calls into kernels without ctypes (runtime/python/call.cpp) against the
+same calls through ctypes, and when the short way must not be taken."""
+
+import copy
+import pickle
+import sys
+import threading
+
+import mrlang as mr
+import pytest
+import torch
+import torch.autograd.forward_ad as fwAD
+from mrlang import _apply, _call
+from test_algebra import DEVICES, cplx
+
+
+@pytest.fixture(params=DEVICES)
+def device(request):
+    return request.param
+
+
+@pytest.fixture(autouse=True)
+def _built():
+    if _call.extension() is None:
+        pytest.skip("the module is not built: tools/build_modules.py")
+
+
+def operators(device, shape=(12, 10)):
+    maps = cplx(3, *shape, seed=1).to(device)
+    mask = (cplx(*shape, seed=2).real > -0.3).to(device)
+    A = mr.Sense(maps, mask=mask)
+    return {
+        "forward": A,
+        "adjoint": A.H,
+        "normal": A.N,
+        "several kernels": A.N
+        @ mr.Diagonal(cplx(*shape, seed=4).to(device), shape)
+        @ A.N,
+        "gradient": mr.Gradient(shape),
+    }
+
+
+NAMES = list(operators("cpu"))
+
+
+def launch_of(op, x):
+    op(x)
+    return op.__dict__["_ready"][0]
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_the_same_bits_as_through_ctypes(name, device, monkeypatch):
+    x = cplx(*operators("cpu")[name].ishape, seed=3).to(device)
+    op = operators(device)[name]
+    launch = launch_of(op, x)
+    assert type(launch) is _call.extension().Launch
+    got = [op(x), launch.attempt(x), launch.run(x, None)]
+    out = torch.empty_like(got[0])
+    assert launch.run(x, out) is out
+    monkeypatch.setattr(_call, "extension", lambda: None)
+    other = operators(device)[name]
+    want = other(x)
+    assert type(launch_of(other, x)) is _call.Launch
+    for y in (*got, out):
+        assert torch.equal(y, want) and y.dtype == want.dtype
+
+
+def test_only_plain_tensors_go_the_short_way(device):
+    op = operators(device)["normal"]
+    x = cplx(*op.ishape, seed=3).to(device)
+    attempt = launch_of(op, x).attempt
+    want = op(x)
+    assert torch.equal(attempt(x), want)
+    recorded = x.clone().requires_grad_()
+    others = {
+        "conjugated": x.conj(),
+        "negated": x.conj().imag,
+        "strided": torch.stack([x, x], -1)[..., 0],
+        "double": x.to(torch.complex128),
+        "shape": x[:3],
+        "recorded": recorded,
+        "subclass": torch.nn.Parameter(x),
+    }
+    for name, other in others.items():
+        assert attempt(other) is None, name
+    with torch.no_grad():
+        assert torch.equal(attempt(recorded), want)
+    with fwAD.dual_level():
+        assert attempt(x) is None
+        y = op(fwAD.make_dual(x, x))
+        assert torch.equal(fwAD.unpack_dual(y).tangent, want)
+    with pytest.raises(TypeError):
+        attempt(x, x)
+    with pytest.raises(ValueError, match="shape"):
+        op(x[:3])
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_answers_do_not_depend_on_what_ran_before(device, fast):
+    op = operators(device)["normal"]
+    x = cplx(*op.ishape, seed=3).to(device)
+    want = op(x)
+    if fast:
+        op(x)
+    strided = torch.stack([x, x], -1)[..., 1]
+    assert torch.equal(op(strided), want)
+    assert torch.equal(op(x.conj().resolve_conj().conj()), want)
+    g = x.clone().requires_grad_()
+    op(g).backward(x)
+    assert torch.allclose(g.grad, want)  # it is its own adjoint
+
+
+def test_streaming_is_still_asked_for():
+    op = operators("cpu")["normal"]
+    x = cplx(*op.ishape, seed=3)
+    want = op(x)
+    assert op._ready[1] is not None  # it can be split
+    with mr.memory(slab=1):
+        calls = []
+        kept = _apply._run
+        try:
+            _apply._run = lambda *a, **k: calls.append(1) or kept(*a, **k)
+            got = op(x)
+        finally:
+            _apply._run = kept
+    assert calls and torch.allclose(got, want)
+
+
+def test_weights_with_a_gradient_never_take_it():
+    maps = cplx(3, 12, 10, seed=1).requires_grad_()
+    A = mr.Sense(maps)
+    x = cplx(12, 10, seed=3)
+    with torch.no_grad():
+        A(x), A(x)
+    assert "_ready" not in A.__dict__
+    A(x).abs().square().sum().backward()
+    assert maps.grad is not None
+
+
+def test_no_reference_is_lost_or_kept():
+    op = operators("cpu")["several kernels"]
+    x = cplx(*op.ishape, seed=3)
+    launch = launch_of(op, x)
+    watched = [x, tuple(op.oshape), torch.complex64, torch.empty, None, True]
+    launch.attempt(x)
+    before = [sys.getrefcount(o) for o in watched]
+    for _ in range(1000):
+        launch.attempt(x)
+        launch.run(x, None)
+        launch.attempt(x[:3])
+    after = [sys.getrefcount(o) for o in watched]
+    assert all(abs(a - b) < 50 for a, b in zip(after, before, strict=True))
+    y = launch.run(x, None)
+    z = torch.empty(1)
+    assert sys.getrefcount(y) == sys.getrefcount(z)
+
+
+def test_threads_share_a_plan():
+    op = operators("cpu", (64, 64))["normal"]
+    images = [cplx(64, 64, seed=s) for s in range(4)]
+    want = [op(x) for x in images]
+    wrong = []
+
+    def work(i):
+        for _ in range(200):
+            if not torch.equal(op(images[i]), want[i]):
+                wrong.append(i)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not wrong
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_an_operator_that_has_run_can_be_copied(name):
+    op = operators("cpu")[name]
+    x = cplx(*op.ishape, seed=3)
+    want = op(x)
+    op.N(x)
+    copies = [copy.copy(op), copy.deepcopy(op), pickle.loads(pickle.dumps(op))]
+    for other in copies:
+        assert "_plans" not in other.__dict__
+        assert torch.equal(other(x), want)

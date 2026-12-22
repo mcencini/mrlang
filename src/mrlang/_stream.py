@@ -28,6 +28,7 @@ import contextlib
 import contextvars
 import ctypes
 import dataclasses
+import functools
 import gc
 import math
 import os
@@ -368,7 +369,8 @@ class Split:
     summed: bool
     cache: dict = dataclasses.field(default_factory=dict)
 
-    @property
+    # Both are asked for whenever a plan is made, which every solve does.
+    @functools.cached_property
     def per_entry(self) -> int:
         """Elements of the largest array a slab of one entry passes through."""
         sizes = []
@@ -380,6 +382,7 @@ class Split:
                 sizes.append(math.prod(f.oshape[1:]))
         return max(sizes, default=1)
 
+    @functools.cached_property
     def weights(self) -> list[torch.Tensor]:
         """The weights that are sliced with the slab."""
         seen: list[torch.Tensor] = []
@@ -485,7 +488,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         now = time.monotonic()
         if kept is not None and now - kept[0] < RECHECK:
             return kept[1]
-    host = [w for w in split.weights() if w.device != device]
+    host = [w for w in split.weights if w.device != device]
     input_on_host = input_device != device and split.sliced
     free = solve.free if solve is not None else free_memory(device)
     state = solve.state if solve is not None else 0

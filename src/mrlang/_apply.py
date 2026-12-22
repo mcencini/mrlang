@@ -14,10 +14,11 @@ import math
 
 import torch
 
+from . import _call, _stream
 from ._autograd import apply_live, live
 from ._linop import LinearOperator, form, resolved
 from ._linop import _Compose as _compose
-from ._runtime import cpu_level, jit_enabled, kernel, runtime
+from ._runtime import cpu_level, jit_enabled, kernel
 
 
 class MissingKernel(RuntimeError):
@@ -29,6 +30,25 @@ class Step:
     op: LinearOperator
     fn: object
     weights: list
+    packed: tuple | None = None
+
+    def words(self, device: torch.device) -> tuple[list[int], int]:
+        """The arguments of the kernel, and where the output's begin: as they
+        are in every call but for the addresses of the input and the output,
+        which are zero here."""
+        if self.packed is None:
+            words = _call.blank(self.op.ishape)
+            for w in map(resolved, self.weights):
+                if not isinstance(w, torch.Tensor):
+                    words.append(int(w))
+                elif w.device != device:
+                    raise ValueError(
+                        f"the input is on {device} but a weight of the operator is on {w.device}"  # noqa: E501
+                    )
+                else:
+                    words += _call.memref(w)
+            self.packed = words + _call.blank(self.op.oshape), len(words)
+        return self.packed
 
 
 @dataclasses.dataclass
@@ -36,6 +56,7 @@ class Plan:
     steps: list[Step]
     fused: bool
     note: str = ""
+    launch: object = None  # its kernels, once they have run
 
 
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
@@ -271,8 +292,6 @@ def _run(
         raise NotImplementedError(
             "arrays of 2^32 elements or more are not supported on a card"
         )
-    from . import _stream
-
     streamed = _stream.run(op, x, _run)
     if streamed is not None:
         return streamed
@@ -294,45 +313,26 @@ def _run(
         return x
     if out is not None and (out.dtype != dtype or out.device != x.device):
         out = None
-    lib = runtime(kind)
-    if kind == "cuda":
-        lib.mrlang_cuda_clear_error()
-    # Kernels run on PyTorch's own stream, in order, so an intermediate array
-    # can go back to PyTorch as soon as the kernel that reads it is launched.
+    if plan.launch is None:
+        plan.launch = _launch(plan, x.device, dtype)
+    # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
-        for step in plan.steps:
-            # The weights of a step do not change: their C arguments are made once.
-            wargs = step.__dict__.get("_wargs")
-            if wargs is None:
-                wargs = []
-                for w in map(resolved, step.weights):
-                    if not isinstance(w, torch.Tensor):
-                        wargs.append(ctypes.c_int64(w))
-                    elif w.device != x.device:
-                        raise ValueError(
-                            f"the input is on {x.device} but a weight of the operator is on {w.device}"  # noqa: E501
-                        )
-                    else:
-                        wargs += _memref(w)
-                step.__dict__["_wargs"] = wargs
-            if step is plan.steps[-1] and out is not None:
-                y = out
-            else:
-                y = torch.empty(step.op.oshape, dtype=dtype, device=x.device)
-            step.fn(*_memref(x), *wargs, *_memref(y))
-            x = y
-    if kind == "cuda":
-        error = lib.mrlang_cuda_last_error().decode()
-        if error:
-            raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
-    return x
+        return plan.launch.run(x, out)
+
+
+def _launch(plan: Plan, device: torch.device, dtype: torch.dtype):
+    """The kernels of a plan with their arguments: the weights of a step do not
+    change."""
+    steps = [(s.fn, *s.words(device), s.op.oshape) for s in plan.steps]
+    return _call.launch(steps, plan.steps[0].op.ishape, dtype, device)
 
 
 class _Apply(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, op):
         ctx.op = op
-        return _run(op, x)
+        y = _attempt(op, x)
+        return _run(op, x) if y is None else y
 
     @staticmethod
     def backward(ctx, grad):
@@ -346,9 +346,33 @@ class _Apply(torch.autograd.Function):
         return None if tangent is None else _Apply.apply(tangent, ctx.op)
 
 
+def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
+    """``op(x)`` by the short way, for an operator that has run before and has
+    no weights to differentiate: whether it still runs whole is asked here,
+    and all there is to ask about ``x`` in the extension.  None: the long way."""
+    ready = op.__dict__.get("_ready")
+    if ready is None:
+        return None
+    launch, split = ready
+    if split is not None and not _stream.choose(split, x.device).whole:
+        return None
+    return launch.attempt(x)
+
+
 def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
+    y = _attempt(op, x)
+    if y is not None:
+        return y
     if tuple(x.shape) != tuple(op.ishape):
         raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
-    if torch.is_grad_enabled() and live(op):
+    ready = "_ready" in op.__dict__
+    alive = not ready and live(op)
+    if alive and torch.is_grad_enabled():
         return apply_live(op, x)
-    return _Apply.apply(x, op)
+    y = _Apply.apply(x, op)
+    if not ready and not alive:
+        plan = op.__dict__.get("_plans", {}).get(torch.complex64, {}).get(x.device)
+        if plan is not None and plan.launch is not None:
+            whole = op.__dict__.get("_whole")
+            op._ready = plan.launch, None if whole else _stream.find_split(op)
+    return y
