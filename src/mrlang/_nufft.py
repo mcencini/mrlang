@@ -518,9 +518,11 @@ class NUFFT(LinearOperator):
             for axis in axes:
                 if not whole[axis]:
                     psf.select(axis, 0).zero_()
-            return torch.fft.fftshift(
-                torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
-            )
+            # One name throughout, so each step's input is dropped as soon
+            # as its output exists: at most two doubled grids at a time.
+            psf = torch.fft.ifftshift(psf, dim=axes)
+            psf = torch.fft.fftn(psf, dim=axes)
+            return torch.fft.fftshift(psf, dim=axes)
 
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
@@ -610,9 +612,10 @@ class NUFFT(LinearOperator):
                 )
             if paired and self.toeplitz is True:
                 # By default only while the eight sets, which these kernels
-                # keep on the card, take at most a quarter of the budget.
-                # RTX 4060, 4 coils of 192^3: 72 ms against 247 ms for the
-                # generated set kernels, same result to 5e-7.
+                # keep on the card, take at most half of the budget.
+                # RTX 4060, 192^3: 4 coils 72 ms against 247 ms for the
+                # generated set kernels, same result to 5e-7; 4 coefficients
+                # (2160 MiB of function) 62 ms against 234 ms.
                 entries = count * (count + 1) // 2
                 size = 2 if self.storage is torch.bfloat16 else 4
                 need = size * 8 * entries * math.prod(self.spatial)
@@ -620,7 +623,7 @@ class NUFFT(LinearOperator):
                 budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
                 if settings.budget is not None:
                     budget = min(budget, settings.budget)
-                paired = need <= budget // 4
+                paired = need <= budget // 2
             if paired:
                 streamed = False
         # bartorch's octet kernels, by hand for now: all eight sets at once
@@ -694,6 +697,14 @@ class NUFFT(LinearOperator):
                     (count * (count + 1) // 2,),
                     kept or (torch.float32 if real else torch.complex64),
                 )
+            elif paired:
+                # Made in place in the type it is kept in: no second copy
+                # while the sets are gathered or narrowed to bfloat16.
+                parts = torch.empty(
+                    (len(every), count * (count + 1) // 2, *self.spatial),
+                    dtype=kept or torch.float32,
+                    device=device,
+                )
             else:
                 parts = [
                     torch.empty(
@@ -723,10 +734,7 @@ class NUFFT(LinearOperator):
                 walk.state["why"] = why
                 return walk
             if paired:
-                held = torch.stack(parts)
-                if self.storage is not None:
-                    held = held.to(self.storage)
-                return _paired.Pairs(self.ishape, held.contiguous())
+                return _paired.Pairs(self.ishape, parts)
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,

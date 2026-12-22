@@ -9,7 +9,7 @@ built for, against a real function; ``takes`` says whether a case is one.
 
 Measured on an RTX 4060 (4 coils, 192^3): 72 ms against 247 ms for the
 generated set kernels, the same result to 5e-7.  So they are the default
-where they exist and their eight sets fit a quarter of the memory budget;
+where they exist and their eight sets fit half of the memory budget;
 ``toeplitz="pairs"`` or ``"sets"`` decides by hand.
 """
 
