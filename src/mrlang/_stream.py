@@ -421,7 +421,14 @@ def run(op: Linop, x: torch.Tensor, run_whole):
     # Staging buffers on the device for what stays on the host.  They are
     # kept between applications (a solver applies the operator again at
     # once), and with them the slab operators bound to them.
-    skey = ("stage", c.slab, device, tuple(id(w) for w in c.host), buffers, c.input_on_host)
+    skey = (
+        "stage",
+        c.slab,
+        device,
+        tuple(id(w) for w in c.host),
+        buffers,
+        c.input_on_host,
+    )
     if skey not in split.cache:
         split.cache[skey] = (
             [
@@ -475,7 +482,10 @@ def run(op: Linop, x: torch.Tensor, run_whole):
             return w
         key = ("moved", id(w), device)
         if key not in split.cache:
-            split.cache[key] = (w, w.to(device))  # keeps w alive, so its id stays its own
+            split.cache[key] = (
+                w,
+                w.to(device),
+            )  # keeps w alive, so its id stays its own
         return split.cache[key][1]
 
     def slab_op(k):
@@ -492,7 +502,9 @@ def run(op: Linop, x: torch.Tensor, run_whole):
 
             take.whole = whole
 
-            split.cache[key] = _product([build(b - a, take) for build in split.builders])
+            split.cache[key] = _product(
+                [build(b - a, take) for build in split.builders]
+            )
         return split.cache[key]
 
     out = None
@@ -540,7 +552,9 @@ def run(op: Linop, x: torch.Tensor, run_whole):
         copies.synchronize()
     result = acc if split.summed else out
     if split.post:
-        result = run_whole(_cached(split, "post", lambda: _product(split.post)), result.to(device))
+        result = run_whole(
+            _cached(split, "post", lambda: _product(split.post)), result.to(device)
+        )
     return result.to(home)
 
 

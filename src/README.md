@@ -117,3 +117,23 @@ operator is one fused kernel on coefficient images (`tests/bench_subspace.py`).
 `mr.varpro(M, images, x0)` fits an image series with the complex amplitude
 solved in closed form per voxel (variable projection), so proton density and
 receive phase never enter the iteration.
+
+## Memory, slabs and streams
+
+Operators are planned for the memory that is free when they are applied, with
+20% of it always left as headroom. An operator that does not fit, or whose
+coil maps are kept in host memory, runs a slab of coils at a time with the
+same fused kernel; host arrays cross to the card on a second stream while the
+previous slab is computed.
+
+```python
+C = mr.Multiply(mr.pin(maps_on_host), ishape=(n, n))   # the bank stays on the host
+A = P @ F @ C
+x = mr.cg(A.N, b, iters=30)                             # x and b on the card
+print(A.N.plan("cuda"))                                 # slabs, streams, memory, headroom
+
+with mr.memory(budget="512MiB", slab=4, streams=2, device="cuda"):   # manual control
+    y = A(x_on_host)
+```
+
+See `docs/design/memory-and-streams.md`.
