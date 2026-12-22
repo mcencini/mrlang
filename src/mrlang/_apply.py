@@ -88,20 +88,28 @@ def _plan(
         if whole is not None:
             cache[device] = Plan([whole], fused=True)
         else:
-            factors = op._factors()
-            steps = [
-                _step(f, device, dtype) for f in reversed(factors)
-            ]  # order of application
-            if len(factors) == 1 or any(s is None for s in steps):
-                missing = (
-                    next(
-                        f
-                        for f, s in zip(reversed(factors), steps, strict=False)
-                        if s is None
-                    )  # noqa: E501
-                    if len(factors) > 1
-                    else op
-                )
+            order = list(reversed(op._factors()))  # order of application
+            if len(order) == 1:
+                missing = op
+                steps = [None]
+            else:
+                # The longest runs of consecutive factors the catalog holds
+                # as one kernel, taken greedily from the first factor on.
+                steps, i, missing = [], 0, None
+                while i < len(order):
+                    for j in range(len(order) if i else len(order) - 1, i, -1):
+                        run = order[i:j]
+                        sub = run[0] if len(run) == 1 else _compose(list(reversed(run)))
+                        step = _step(sub, device, dtype)
+                        if step is not None:
+                            steps.append(step)
+                            i = j
+                            break
+                    else:
+                        missing = order[i]
+                        steps.append(None)
+                        break
+            if missing is not None:
                 if double:
                     raise MissingKernel(
                         f"no double-precision {kind} kernel for {missing!r}. mrlang computes in single precision "  # noqa: E501
@@ -112,11 +120,16 @@ def _plan(
                     f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "  # noqa: E501
                     "or set MRLANG_JIT=1 to compile it on this machine (needs LLVM 18)."
                 )
+            pieces = sum(len(s.op._factors()) > 1 for s in steps)
             cache[device] = Plan(
                 steps,
                 fused=False,
-                note="this composition is not in the kernel catalog, so its factors run one "  # noqa: E501
-                "after the other without fusion",
+                note="this composition is not in the kernel catalog as a whole, so it runs as "  # noqa: E501
+                + (
+                    "the largest fused pieces the catalog holds"
+                    if pieces
+                    else "its factors one after the other, without fusion"
+                ),
             )
     return cache[device]
 

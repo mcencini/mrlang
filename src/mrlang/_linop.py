@@ -547,7 +547,18 @@ def _form(
     ``even`` (default: whether the operator's centered FFT sizes are all
     even) selects how centered FFTs are emitted; see ``Emitter``."""
     e = Emitter(op._even() if even is None else even, device)
-    top = op._emit(e)
+    # Canonical spelling: one flat product of elementary operators and
+    # adjoints of elementary operators, however the user grouped them, so
+    # that (A @ B).H, B.H @ A.H and a slice of a longer product are one form
+    # and share one kernel.
+    factors = op._factors()
+    if len(factors) == 1:
+        top = factors[0]._emit(e)
+    else:
+        names = [f._emit(e) for f in factors]
+        top = e.emit(
+            f"mri.compose {', '.join(names)} : {', '.join(f.type for f in factors)}"
+        )
     tin, tout = _tensor_type(len(op.ishape)), _tensor_type(len(op.oshape))
     mem = lambda t: t.replace("tensor", "memref", 1)  # noqa: E731
     wtypes = [(f"%w{i}", t) for i, t in enumerate(e.wtypes)]
