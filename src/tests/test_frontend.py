@@ -1565,3 +1565,57 @@ def test_samples_on_the_grid_match_a_mask_and_a_nufft():
     traj = (pos - torch.tensor([n // 2 for n in spatial])).flip(-1).to(torch.float32)
     by_nufft = mr.Sense(maps, traj=traj, tolerance=1e-6).N(x)
     assert (by_positions - by_nufft).norm() <= 1e-3 * by_nufft.norm()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "spatial, on_grid, sets",
+    [
+        ((16, 12), (), 4),
+        ((16, 12), (0,), 2),
+        ((16, 12), (0, 1), 1),
+        ((8, 10, 12), (0,), 4),  # a stack of stars or spirals
+        ((9, 10, 13), (0,), 4),
+        ((8, 10, 12), (0, 1, 2), 1),  # gridded samples, as after iGROG
+        ((9, 11, 13), (0, 1, 2), 1),
+    ],
+)
+@pytest.mark.parametrize("basis", [None, "real"])
+def test_toeplitz_does_not_double_axes_whose_samples_lie_on_the_grid(
+    device, spatial, on_grid, sets, basis
+):
+    """bartorch's Cartesian-aligned axes (composed-encodings.md): each
+    coordinate tested on its own; an axis on the grid has one frequency set,
+    so a stack has 4 instead of 8 and gridded samples a single one."""
+    g = torch.Generator().manual_seed(5)
+    ndim, frames = len(spatial), 5
+    lead = () if basis is None else (frames,)
+    comps = []
+    for i in range(ndim):  # kx first; x is the last image axis
+        axis = ndim - 1 - i
+        n = spatial[axis]
+        if axis in on_grid:
+            k = torch.randint(0, n, (*lead, 300), generator=g).float() - n // 2
+        else:
+            k = (torch.rand(*lead, 300, generator=g) - 0.5) * n
+        comps.append(k)
+    traj = torch.stack(comps, -1).to(device)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    B = None if basis is None else torch.randn(2, frames, generator=g).to(device)
+    E = mr.Sense(maps, traj=traj, basis=B, tolerance=1e-6, toeplitz="sets")
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g).to(device)
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 2e-4 * want.norm()
+    N = E.N
+    count = (
+        len(N.makers) if hasattr(N, "makers") else max(1, len(getattr(N, "terms", [])))
+    )  # noqa: E501
+    assert count == sets
+    plan = N.plan()
+    if sets == 2**ndim:
+        assert "normal:" not in plan
+    elif sets == 1:
+        assert "one frequency set on the image's own grid" in plan
+        assert "Ramp" not in plan
+    else:
+        assert f"{sets} frequency sets instead of {2**ndim}" in plan
