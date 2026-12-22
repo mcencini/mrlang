@@ -17,7 +17,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, Linop, Multiply, Pad
+from ._linop import FFT, Linop, Multiply, Pad, _Adjoint
 from ._runtime import nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
@@ -93,6 +93,38 @@ class _Points:
         else:
             failed = self._apply(
                 self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr()
+            )
+        if failed:
+            raise RuntimeError(self._error().decode())
+
+    def run_sense(
+        self,
+        adjoint: bool,
+        image: torch.Tensor,
+        samples: torch.Tensor,
+        maps: torch.Tensor,
+        weights: torch.Tensor | None,
+        scale: float,
+    ) -> None:
+        """CUDA only: the transform of ``maps * image`` for every coil, with
+        the maps and weights applied inside cuFINUFFT's own passes."""
+        fn = self.lib.mrlang_cuda_nufft_apply_sense
+        fn.argtypes = (
+            [ctypes.c_void_p]
+            + [ctypes.c_int] * 2
+            + [ctypes.c_void_p] * 4
+            + [ctypes.c_float]
+        )
+        with torch.cuda.device(self.device):
+            failed = fn(
+                self.handle,
+                int(adjoint),
+                maps.shape[0],
+                image.data_ptr(),
+                samples.data_ptr(),
+                maps.data_ptr(),
+                weights.data_ptr() if weights is not None else None,
+                scale,
             )
         if failed:
             raise RuntimeError(self._error().decode())
@@ -268,3 +300,65 @@ class NUFFT(Linop):
     def __repr__(self) -> str:
         name = "NUFFT.H" if self.adjoint else "NUFFT"
         return f"{name}({tuple(self.ishape)} -> {tuple(self.oshape)})"
+
+
+class _SenseNUFFT(Linop):
+    """``NUFFT @ Multiply(maps)`` (or its adjoint) on an NVIDIA card as one
+    step: the coil maps are applied where cuFINUFFT moves between the image
+    and its oversampled grid, and the weights on the samples in place, so the
+    stack of coil images is never stored."""
+
+    _native = True
+    _label = "cuFINUFFT, coil maps and weights fused"
+
+    def __init__(self, nufft: NUFFT, maps: torch.Tensor) -> None:
+        self.nufft, self.maps = nufft, maps
+        self.adjoint = nufft.adjoint
+        image, samples = nufft.spatial, (maps.shape[0], *nufft.samples)
+        self.ishape, self.oshape = (
+            (samples, image) if self.adjoint else (image, samples)
+        )
+
+    @staticmethod
+    def match(first: Linop, second: Linop, device: torch.device) -> _SenseNUFFT | None:
+        """The fused step for two consecutive factors (in order of
+        application), where one exists."""
+        if device.type != "cuda":
+            return None
+        if isinstance(second, NUFFT) and not second.adjoint:
+            nufft, mult = second, first
+        elif (
+            isinstance(first, NUFFT) and first.adjoint and isinstance(second, _Adjoint)
+        ):
+            nufft, mult = first, second.op
+        else:
+            return None
+        if not isinstance(mult, Multiply) or len(nufft.batch) != 1:
+            return None
+        w = mult.weights
+        if (
+            mult.pairs
+            or w.dtype != torch.complex64
+            or tuple(w.shape) != (*nufft.batch, *nufft.spatial)
+            or mult.ishape != nufft.spatial
+        ):
+            return None
+        return _SenseNUFFT(nufft, w)
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        n = self.nufft
+        if x.device != n.traj.device or self.maps.device != x.device:
+            raise ValueError(
+                f"the input is on {x.device}, the trajectory of {n!r} on {n.traj.device} "  # noqa: E501
+                f"and the coil maps on {self.maps.device}"
+            )
+        out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
+        x = x.contiguous()
+        scale = n._scale if n.weights is None else 1.0
+        image, samples = (out, x) if self.adjoint else (x, out)
+        n._points.run_sense(self.adjoint, image, samples, self.maps, n.weights, scale)
+        return out
+
+    def __repr__(self) -> str:
+        name = "NUFFT.H" if self.adjoint else "NUFFT"
+        return f"{name} with coil maps({tuple(self.ishape)} -> {tuple(self.oshape)})"

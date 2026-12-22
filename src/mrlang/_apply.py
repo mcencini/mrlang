@@ -63,7 +63,19 @@ def _plan(
                 steps.extend(_plan(sub, device, dtype).steps)
                 run.clear()
 
-        for f in reversed(op._factors()):
+        order = list(reversed(op._factors()))  # in order of application
+        # A coil-map product next to the NUFFT joins it where the library can
+        # apply the maps inside its own passes (cuFINUFFT).
+        if dtype == torch.complex64 and device.type == "cuda":
+            from ._nufft import _SenseNUFFT
+
+            i = 0
+            while i + 1 < len(order):
+                fused = _SenseNUFFT.match(order[i], order[i + 1], device)
+                if fused is not None:
+                    order[i : i + 2] = [fused]
+                i += 1
+        for f in order:
             if _native(f):
                 flush()
                 steps.append(Step(f, None, []))

@@ -126,6 +126,19 @@ def main() -> None:
         )
         cudart = next(toolkit.glob("**/libcudart_static.a"))
         build = work / "cuda"
+        # runtime/cuda/nufft_sense.cu replaces cuFINUFFT's deconvolution pass
+        # by one that also applies the coil maps; it reads the plan's private
+        # members, so it is named a friend there.  The only change to FINUFFT.
+        header = src / "include" / "cufinufft" / "cufinufft_plan_t.hpp"
+        text = header.read_text()
+        friend = "  friend struct mrlang_sense;\n"
+        anchor = "  template<typename> friend struct cufinufft_gpu_data;\n"
+        if friend not in text:
+            if anchor not in text:
+                sys.exit(
+                    "cufinufft_plan_t.hpp is not as expected: cannot add the friend"
+                )
+            header.write_text(text.replace(anchor, anchor + friend))
         run(
             [
                 "cmake",
@@ -152,6 +165,25 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
         )
         run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
+        # The fused pass, compiled exactly as cuFINUFFT's own execute.cu.
+        import json
+        import shlex
+
+        entry = next(
+            e
+            for e in json.loads((build / "compile_commands.json").read_text())
+            if e["file"].endswith("src/cuda/execute.cu")
+        )
+        sense = ROOT / "runtime" / "cuda" / "nufft_sense.cu"
+        sense_obj = build / "mrlang_nufft_sense.o"
+        cmd = shlex.split(entry["command"])
+        cmd[cmd.index("-o") + 1] = str(sense_obj)
+        cmd = [str(sense) if c == entry["file"] else c for c in cmd]
+        if "-MF" in cmd:
+            cmd[cmd.index("-MF") + 1] = str(sense_obj) + ".d"
+        if "-MT" in cmd:
+            cmd[cmd.index("-MT") + 1] = str(sense_obj)
+        subprocess.run(cmd, check=True, cwd=entry["directory"])
         dst = out / "nufft_cuda.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
         run(
@@ -165,6 +197,7 @@ def main() -> None:
                 f"-I{src / 'include'}",
                 f"-I{include}",
                 ROOT / "runtime" / "cuda" / "nufft.cpp",
+                sense_obj,
                 build / "libcufinufft.a",
                 build / "src" / "common" / "libfinufft_common.a",
                 cudart,

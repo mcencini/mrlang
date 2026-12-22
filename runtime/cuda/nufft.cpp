@@ -19,6 +19,9 @@
 
 #include <cufinufft.h>
 
+int mrlang_sense_execute(void *plan, int adjoint, void *image, void *samples, const void *maps,
+                         const void *weights, float scale, std::string &error);
+
 namespace {
 
 struct Handle {
@@ -94,11 +97,10 @@ void mrlang_cuda_nufft_destroy(void *handle) {
   delete h;
 }
 
-__attribute__((visibility("default")))
-int mrlang_cuda_nufft_apply(void *handle, int adjoint, int batch, void *image, void *samples) {
-  auto *h = static_cast<Handle *>(handle);
-  std::lock_guard<std::mutex> guard(h->lock);
+} // extern "C"
 
+// The plan of a direction for `batch` transforms, made on first use.
+static int ensure(Handle *h, int adjoint, int batch) {
   int which = adjoint ? 1 : 0;
   if (h->single_plan)
     drop(h, 1 - which);
@@ -129,6 +131,18 @@ int mrlang_cuda_nufft_apply(void *handle, int adjoint, int batch, void *image, v
     h->plans[which] = plan;
     h->batches[which] = batch;
   }
+  return 0;
+}
+
+extern "C" {
+
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_apply(void *handle, int adjoint, int batch, void *image, void *samples) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+  if (int ret = ensure(h, adjoint, batch))
+    return ret;
+  int which = adjoint ? 1 : 0;
   int ret = cufinufftf_execute(h->plans[which], static_cast<cuFloatComplex *>(samples),
                                static_cast<cuFloatComplex *>(image));
   if (ret > 1) {
@@ -136,6 +150,22 @@ int mrlang_cuda_nufft_apply(void *handle, int adjoint, int batch, void *image, v
     return ret;
   }
   return 0;
+}
+
+
+// The same transform for `coils` coils with the coil maps (coils x voxels)
+// and, when not null, the sample weights fused into cuFINUFFT's passes:
+// `image` is one image, `samples` is coils x count.  See nufft_sense.cu.
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_apply_sense(void *handle, int adjoint, int coils, void *image,
+                                  void *samples, const void *maps, const void *weights,
+                                  float scale) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+  if (int ret = ensure(h, adjoint, coils))
+    return ret;
+  return mrlang_sense_execute(h->plans[adjoint ? 1 : 0], adjoint, image, samples, maps,
+                              weights, scale, last_error);
 }
 
 } // extern "C"

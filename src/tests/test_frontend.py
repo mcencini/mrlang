@@ -878,3 +878,40 @@ def test_amplitude_in_closed_form_by_variable_projection(device):
     fit, a = mr.varpro(M, images, start, iters=10, cg_iters=5)
     assert rel(fit, rate) < 1e-3
     assert rel(a, amp) < 1e-3
+
+
+@pytest.mark.parametrize("spatial", [(24, 20), (12, 16, 10)])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_coil_maps_fused_into_cufinufft(spatial, weighted):
+    """On CUDA the coil maps and weights are applied inside cuFINUFFT's own
+    passes; the result is that of the separate steps, also when the coils
+    take several FFT batches with a partial last one."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs an NVIDIA card")
+    torch.manual_seed(0)
+    dev, ndim, coils = "cuda", len(spatial), 5
+    sizes = torch.tensor(list(reversed(spatial)), dtype=torch.float32)
+    traj = ((torch.rand(700, ndim) - 0.5) * sizes).to(dev)
+    maps = torch.randn(coils, *spatial, dtype=torch.complex64, device=dev)
+    w = torch.randn(700, dtype=torch.complex64, device=dev) if weighted else None
+    x = torch.randn(spatial, dtype=torch.complex64, device=dev)
+    y = torch.randn(coils, 700, dtype=torch.complex64, device=dev)
+    for max_batch in (0, 2):
+        A = mr.NUFFT(
+            traj, (coils, *spatial), weights=w, toeplitz=False, max_batch=max_batch
+        )
+        E = A @ mr.Multiply(maps, ishape=spatial)
+        assert "coil maps and weights fused" in E.plan(dev)
+        assert "coil maps and weights fused" in E.H.plan(dev)
+        assert rel(E(x), A(maps * x)) < 1e-5
+        assert rel(E.H(y), (maps.conj() * A.H(y)).sum(0)) < 1e-5
+        assert (
+            abs(
+                torch.vdot(E(x).flatten(), y.flatten())
+                - torch.vdot(x.flatten(), E.H(y).flatten())
+            )
+            < 1e-3 * y.norm() * x.norm()
+        )
+        both = E.H @ E
+        assert both.plan(dev).count("fused") == 2
+        assert rel(both(x), E.H(E(x))) < 1e-5
