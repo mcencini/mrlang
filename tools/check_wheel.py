@@ -28,7 +28,7 @@ def check() -> None:
     x = torch.randn(n, n, dtype=torch.complex64, generator=g)
     maps = torch.randn(4, n, n, dtype=torch.complex64, generator=g)
     C = mr.Multiply(maps, ishape=(n, n))
-    F = mr.FFT(maps.shape, axes=(1, 2))
+    F = mr.FFT(maps.shape, axes=(1, 2), centered=False)
     want = torch.fft.fftn(maps * x, dim=(1, 2), norm="ortho")
     error = rel((F @ C)(x), want)
     assert error < 1e-5, f"kernels and FFT: {error}"
@@ -55,7 +55,8 @@ def main() -> None:
     best = mr.cpu_level()
     for level in CPU_LEVELS[: CPU_LEVELS.index(best) + 1]:
         env = dict(os.environ, MRLANG_CPU_LEVEL=level)
-        subprocess.run([sys.executable, __file__, "--one"], env=env, check=True)
+        command = [sys.executable, "-X", "faulthandler", __file__, "--one"]
+        subprocess.run(command, env=env, check=True)
     torch.set_num_threads(max(2, os.cpu_count() or 2))
     check()
     assert mr.threads_attached(), "compiled code is not on PyTorch's thread pool"

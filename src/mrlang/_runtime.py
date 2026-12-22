@@ -88,6 +88,12 @@ def runtime(kind: str) -> ctypes.CDLL:
     return _RUNTIMES[kind]
 
 
+def _preload_openmp() -> None:
+    """PyTorch's OpenMP runtime, for the modules linked without one."""
+    system = ["libgomp.so.1"] if sys.platform.startswith("linux") else []
+    _preload([*map(str, _openmp_libraries()), *system], "PyTorch's OpenMP runtime")
+
+
 _NUFFT: dict[str, ctypes.CDLL] = {}
 
 
@@ -137,10 +143,7 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
                 f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py"
             )
         if kind == "cpu":
-            system = ["libgomp.so.1"] if sys.platform.startswith("linux") else []
-            _preload(
-                [*map(str, _openmp_libraries()), *system], "PyTorch's OpenMP runtime"
-            )
+            _preload_openmp()
         else:
             import torch
 
@@ -190,11 +193,8 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
         path = _file("low_rank", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             fn = getattr(lib, f"mrlang_{kind}_low_rank")
             fn.restype = ctypes.c_char_p  # null, or what went wrong
             fn.argtypes = [

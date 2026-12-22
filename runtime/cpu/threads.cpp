@@ -48,31 +48,31 @@ struct Call {
   void *data;
 };
 
-void callRegion(int32_t *gtid, int32_t *btid, ...) {
-  va_list list;
-  va_start(list, btid);
-  auto *call = static_cast<Call *>(va_arg(list, void *));
-  va_end(list);
-  call->fn(call->data);
-}
+// A runtime calls a microtask with its arguments as ordinary ones, so it is
+// declared with them, never as variadic: on Apple's arm64 the two are passed
+// differently.
+void callRegion(int32_t *, int32_t *, Call *call) { call->fn(call->data); }
 
 void kmpParallel(Region fn, void *data, unsigned, unsigned) {
   Call call{fn, data};
-  g_fork_call(&g_ident, 1, callRegion, &call);
+  g_fork_call(&g_ident, 1, reinterpret_cast<Microtask>(callRegion), &call);
+}
+
+template <typename... Args> void invoke(Fork *f, Args... args) {
+  int32_t gtid = threadNum(), btid = 0;
+  reinterpret_cast<void (*)(int32_t *, int32_t *, Args...)>(f->microtask)(&gtid, &btid, args...);
 }
 
 void runMicrotask(void *data) {
   auto *f = static_cast<Fork *>(data);
-  int32_t gtid = threadNum(), btid = 0;
   void **a = f->args;
   switch (f->argc) {
-  case 0: f->microtask(&gtid, &btid); break;
-  case 1: f->microtask(&gtid, &btid, a[0]); break;
-  case 2: f->microtask(&gtid, &btid, a[0], a[1]); break;
-  case 3: f->microtask(&gtid, &btid, a[0], a[1], a[2]); break;
-  case 4: f->microtask(&gtid, &btid, a[0], a[1], a[2], a[3]); break;
-  default:
-    f->microtask(&gtid, &btid, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+  case 0: invoke(f); break;
+  case 1: invoke(f, a[0]); break;
+  case 2: invoke(f, a[0], a[1]); break;
+  case 3: invoke(f, a[0], a[1], a[2]); break;
+  case 4: invoke(f, a[0], a[1], a[2], a[3]); break;
+  default: invoke(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
   }
 }
 

@@ -11,6 +11,7 @@ version = "0.1.0"
 description = "A domain-specific language for MRI reconstruction"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.4",

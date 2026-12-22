@@ -51,7 +51,7 @@ jobs:
           echo "linux=[$native]" >> "$GITHUB_OUTPUT"
 
   # Everything that can be built from x86-64 Linux: the generated kernels and
-  # the FFT runtime of every platform, and the macOS NUFFT.
+  # the FFT runtime of every platform, and the macOS modules.
   kernels:
     needs: platforms
     strategy:
@@ -79,19 +79,21 @@ jobs:
           cmake --build build/compiler
       - name: Build kernels and runtimes
         run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
-      - name: Build the NUFFT modules (cross)
+      - name: Build the OpenMP modules (cross)
         if: matrix.target == 'macos-arm64'
-        run: python tools/build_nufft.py --target ${{ matrix.target }} build/libs
+        run: |
+          python tools/build_nufft.py --target ${{ matrix.target }} build/libs
+          python tools/build_low_rank.py --target ${{ matrix.target }} build/libs
       - uses: actions/upload-artifact@v4
         with:
           name: kernels-${{ matrix.target }}
           path: build/libs
           retention-days: 7
 
-  # The Linux NUFFT modules, natively in the manylinux images; on x86-64 with
+  # The Linux NUFFT and low-rank modules, natively in the manylinux images; on x86-64 with
   # NVIDIA's compiler too (no GPU needed).  Image, toolkit and host compiler
   # are those of the bartorch and blochsim CUDA 12 wheels.
-  nufft-linux:
+  modules-linux:
     needs: platforms
     strategy:
       fail-fast: false
@@ -113,20 +115,21 @@ jobs:
           echo "NVCC=/usr/local/cuda-12.6/bin/nvcc" >> "$GITHUB_ENV"
           echo "CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc" >> "$GITHUB_ENV"
           echo "CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++" >> "$GITHUB_ENV"
-      - name: Build the NUFFT modules
+      - name: Build the OpenMP modules
         run: |
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install cmake ninja
           python tools/build_nufft.py build/libs
+          python tools/build_low_rank.py build/libs
       - uses: actions/upload-artifact@v4
         with:
-          name: nufft-${{ matrix.target }}
+          name: modules-${{ matrix.target }}
           path: build/libs
           retention-days: 7
 
-  # The Windows NUFFT modules, with MSYS2's CLANG64 clang as bartorch's wheels.
-  nufft-windows:
+  # The Windows modules, with MSYS2's CLANG64 clang as bartorch's wheels.
+  modules-windows:
     needs: platforms
     if: contains(needs.platforms.outputs.all, 'windows-x86_64')
     runs-on: windows-2025
@@ -150,19 +153,20 @@ jobs:
         shell: pwsh
         run: |
           "${{ steps.msys2.outputs.msys2-location }}\clang64\bin" >> $env:GITHUB_PATH
-      - name: Build the NUFFT modules
+      - name: Build the OpenMP modules
         shell: bash
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_nufft.py build/libs
+          python tools/build_low_rank.py build/libs
       - uses: actions/upload-artifact@v4
         with:
-          name: nufft-windows-x86_64
+          name: modules-windows-x86_64
           path: build/libs
           retention-days: 7
 
   wheel:
-    needs: [platforms, kernels, nufft-linux, nufft-windows]
+    needs: [platforms, kernels, modules-linux, modules-windows]
     # The Windows job is skipped when only Linux is built.
     if: ${{ !failure() && !cancelled() }}
     strategy:
@@ -247,7 +251,9 @@ jobs:
           name: wheel-linux-x86_64
           path: dist
       - run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu \
+            --extra-index-url https://pypi.org/simple
           pip install numpy pytest dist/*.whl
       - run: |
           if command -v gcc g++ clang; then echo "there is a compiler here"; exit 1; fi

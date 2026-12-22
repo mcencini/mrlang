@@ -49,7 +49,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         stage = pathlib.Path(tmp)
-        for name in ("pyproject.toml", "README.md"):
+        for name in ("pyproject.toml", "README.md", "LICENSE"):
             shutil.copy(ROOT / name, stage / name)
         package = stage / "src" / "mrlang"
         shutil.copytree(
@@ -69,7 +69,7 @@ def main() -> None:
             kernels / "LICENSE.pocketfft.md",
         )
         found = {p.name for p in kernels.glob(f"*{suffix}")}
-        for stem in ("runtime_cpu_", "kernels_cpu_", "nufft_cpu_"):
+        for stem in ("runtime_cpu_", "kernels_cpu_", "nufft_cpu_", "low_rank_cpu_"):
             if not any(name.startswith(stem) for name in found):
                 sys.exit(f"no {stem}*{suffix} in {', '.join(map(str, args.libdirs))}")
 

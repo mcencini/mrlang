@@ -2,21 +2,21 @@
 one small library per CPU instruction level and, with NVCC set to NVIDIA's
 compiler, one for CUDA.
 
-    python tools/build_low_rank.py [output directory]
+    python tools/build_low_rank.py [--target TARGET] [output directory]
 
-The toolchain is that of tools/build_nufft.py (CC, CXX, STRIP and NVCC): the
-CPU libraries bind to PyTorch's OpenMP runtime, and the CUDA one carries PTX
-for the driver to compile and the CUDA runtime, linked statically.
+The toolchains are those of tools/toolchain.py, as for tools/build_nufft.py:
+the CPU libraries bind to PyTorch's OpenMP runtime, and the CUDA one carries
+PTX for the driver to compile and the CUDA runtime, linked statically.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import pathlib
-import sys
+import tempfile
 
-from build_nufft import ROOT, run
-from mrlang._compile import CPU_LEVELS
+from toolchain import FOREIGN, ROOT, TARGETS, _level_flags, host_target, run, toolchain
 
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
@@ -29,30 +29,44 @@ LINK = [
 
 
 def main() -> None:
-    out = (
-        pathlib.Path(sys.argv[1])
-        if len(sys.argv) > 1
-        else ROOT / "src" / "mrlang" / "_kernels"
-    )
+    parser = argparse.ArgumentParser(description="Build the low-rank module.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
+    args = parser.parse_args()
+    target = TARGETS[args.target]
+    out = args.out or ROOT / "src" / "mrlang" / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
     cxx, strip = os.environ.get("CXX", "g++"), os.environ.get("STRIP", "strip")
-    nvcc = os.environ.get("NVCC")
+    nvcc = os.environ.get("NVCC") if target.name == "linux-x86_64" else None
+    src = ROOT / "runtime" / "cpu" / "low_rank.cpp"
 
     def finish(tmp: pathlib.Path, dst: pathlib.Path) -> None:
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**10:.0f} KiB")
 
-    for level in CPU_LEVELS:
-        dst = out / f"low_rank_cpu_{level}.so"
-        tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-        obj = tmp.with_suffix(".o")
-        src = ROOT / "runtime" / "cpu" / "low_rank.cpp"
-        fast = ["-fopenmp", "-ffp-contract=fast", "-fno-math-errno", f"-march={level}"]
-        run([cxx, *FLAGS, *fast, "-c", src, "-o", obj])
-        run([cxx, obj, *LINK, "-lm", "-o", tmp])  # no OpenMP runtime: PyTorch's
-        obj.unlink()
-        finish(tmp, dst)
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        if target.name in FOREIGN:
+            tools, omp, link_flags, stub = toolchain(target, work)
+        elif target != host_target():
+            parser.error(f"the {target.name} module is built on that platform")
+        for level in target.levels:
+            dst = out / f"low_rank_cpu_{level}{target.suffix}"
+            obj = work / f"{level}.o"
+            fast = ["-ffp-contract=fast", "-fno-math-errno"]
+            fast += _level_flags(level, zig=target.name == "macos-arm64")
+            if target.name in FOREIGN:
+                cc = tools["c++"]
+                flags = ["-O3", "-std=c++17", "-fvisibility=hidden", *omp.split()]
+                run([cc, *flags, *fast, "-c", src, "-o", obj])
+                run([cc, "-shared", "-s", *link_flags, obj, stub, "-o", dst])
+                print(f"{dst.name}: {dst.stat().st_size / 2**10:.0f} KiB")
+            else:  # linked without an OpenMP runtime: PyTorch's
+                tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+                run([cxx, *FLAGS, "-fopenmp", *fast, "-c", src, "-o", obj])
+                run([cxx, obj, *LINK, "-lm", "-o", tmp])
+                finish(tmp, dst)
     if nvcc:
         toolkit = pathlib.Path(nvcc).resolve().parent.parent
         cudart = next(toolkit.glob("**/libcudart_static.a"))

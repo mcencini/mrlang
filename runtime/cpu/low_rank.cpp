@@ -12,9 +12,16 @@
 
 #include <vector>
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
 using namespace mrlang_low_rank;
 
-extern "C" __attribute__((visibility("default"))) const char *
+extern "C" MRLANG_EXPORT const char *
 mrlang_cpu_low_rank(void *data, int rank, const int64_t *axes, int block, float t, int threads) {
   Problem p;
   if (const char *why = describe(p, data, rank, axes, block, t))

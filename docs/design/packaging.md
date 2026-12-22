@@ -24,6 +24,13 @@ python tools/build_wheel.py --target macos-arm64 build/libs     # into dist/
 python tools/check_wheel.py                                     # where installed
 ```
 
+## Adding a compiled library
+
+A C++ module with OpenMP gets a `tools/build_<name>.py` like
+`build_low_rank.py`, which takes `--target` and its compilers from
+`tools/toolchain.py`; add the script to the module steps of the workflow and
+the file stem to the list `build_wheel.py` requires.
+
 ## How cross-building works
 
 `mrlang-opt` produces LLVM IR that does not depend on the platform; `clang-18`
@@ -45,6 +52,11 @@ library stubs, links them. Differences between platforms:
   their symbol list, the manylinux_2_28 image.
 - From bartorch and blochsim: the CUDA 12.6 toolkit recipe.
 - mlx-nufft is pure Python on MLX, so it has no native build to reuse.
+
+- License notices in the wheel follow bartorch's list
+  (`pyproject.toml` `license-files` and the end of `cmake/finufft.cmake`):
+  FINUFFT's LICENSE and NOTICE, DUCC0's BSD-3-Clause notice, the licenses of
+  the other fetched dependencies, and pocketfft's.
 
 The kernels are not built by cibuildwheel, unlike those packages' libraries:
 they need MLIR 18, which the manylinux images do not have.

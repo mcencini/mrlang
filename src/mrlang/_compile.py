@@ -315,9 +315,9 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
     rt = _ROOT / "runtime"
     if kind == "cpu":
         inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'pocketfft'}"]
-        src = [
-            str(p) for p in (rt / "cpu").glob("*.cpp") if p.name != "nufft.cpp"
-        ]  # tools/build_nufft.py
+        # The other sources in runtime/cpu are modules of their own
+        # (tools/build_nufft.py, tools/build_low_rank.py).
+        src = [str(rt / "cpu" / name) for name in ("fft.cpp", "threads.cpp")]
         zig = (
             subprocess.run(
                 [sys.executable, "-m", "ziglang", "version"], capture_output=True
