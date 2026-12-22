@@ -1,5 +1,5 @@
-"""What intervals do to exchanging pools: BlochSim's closed forms in
-runtime/pools.h against PyTorch's matrix exponential."""
+"""What intervals do to exchanging pools: runtime/pools.h against PyTorch's
+matrix exponential, by BlochSim's closed forms or, for more pools, a series."""
 
 import mrlang as mr
 import pytest
@@ -19,13 +19,13 @@ def voxels(letters, bound, close, device):
         return (a + (b - a) * torch.rand(VOXELS, generator=g)).to(device)
 
     out = {"T1": between(300, 3000), "T2": between(20, 300)}
-    if letters:
+    for x in letters:
         out |= {
-            "poolB_fraction": between(0, 0.25),
-            "poolB_exchange": between(1, 80),
-            "poolB_T1": between(200, 1500),
-            "poolB_T2": between(5, 100),
-            "poolB_shift": between(-30, 30),
+            f"pool{x}_fraction": between(0, 0.25 / len(letters)),
+            f"pool{x}_exchange": between(1, 80),
+            f"pool{x}_T1": between(200, 1500),
+            f"pool{x}_T2": between(5, 100),
+            f"pool{x}_shift": between(-30, 30),
         }
     if bound:
         out |= {
@@ -39,14 +39,18 @@ def voxels(letters, bound, close, device):
                 out[k] = 1e-4 * out[k]
             elif k.endswith(("_T1", "_T2")):
                 out[k] = out[k[-2:]].clone()
-        out.pop("poolB_shift", None)
+        for x in letters:
+            out.pop(f"pool{x}_shift")
     return out
+
+
+KINDS = [("", True), ("B", False), ("B", True), ("BC", True), ("BCDE", True)]
 
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("close", [False, True])
-@pytest.mark.parametrize("letters, bound", [("", True), ("B", False), ("B", True)])
-def test_closed_forms(letters, bound, close, device, monkeypatch):
+@pytest.mark.parametrize("letters, bound", KINDS)
+def test_operators_in_cpp(letters, bound, close, device, monkeypatch):
     tissue = voxels(letters, bound, close, device)
     g = torch.Generator().manual_seed(2)
     along = {
@@ -55,7 +59,7 @@ def test_closed_forms(letters, bound, close, device, monkeypatch):
     }
     rows, entries = (
         2 + len(LENGTHS),
-        _pools._in_closed_form(tissue, LENGTHS, letters, bound).shape[1],
+        _pools._compiled(tissue, LENGTHS, letters, bound).shape[1],
     )
     grad = torch.randn((2, rows, entries, 304), generator=g).to(device)
 

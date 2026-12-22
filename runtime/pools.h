@@ -1,5 +1,5 @@
-// What an interval does to pools that exchange magnetization, for a free water
-// with one exchanging pool, a semisolid one, or both.
+// What an interval does to pools that exchange magnetization: a free water with
+// exchanging pools, a semisolid one, or both.
 //
 // The longitudinal magnetizations relax and exchange by the exponential of a
 // matrix of rates, and so do the transverse ones.  The exponentials are
@@ -7,7 +7,9 @@
 // two_pool_step, transverse_step and three_pool_step.  They are written over
 // the number type, so with Multi the same code is their derivative.  As there,
 // two pools are computed in single precision, and three in double where their
-// eigenvalues are apart.
+// eigenvalues are apart.  More than one exchanging pool has no closed form:
+// BlochSim leaves it to PyTorch's matrix_exp (its sequence/_pools.py), and here
+// it is the same method, a series of the scaled matrix and squarings.
 //
 // What differs, and why:
 //  - where two eigenvalues meet, the closed forms are 0 / 0.  BlochSim turns to
@@ -24,6 +26,13 @@
 #include <type_traits>
 
 #include "common/multi.h"
+
+// A function that is called, for what would be long in every place.
+#ifdef __CUDACC__
+#define MRLANG_HD_CALLED __host__ __device__ __noinline__
+#else
+#define MRLANG_HD_CALLED __attribute__((noinline))
+#endif
 
 namespace mrlang_pools {
 
@@ -258,6 +267,121 @@ template <class N> MRLANG_HD Matrix<N, 3> by_roots(const Matrix<N, 3> &x) {
   return out;
 }
 
+template <class E, int n>
+MRLANG_HD Matrix<E, n> multiplied(const Matrix<E, n> &a, const Matrix<E, n> &b) {
+  Matrix<E, n> out;
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < n; ++j) {
+      out.at[i][j] = a.at[i][0] * b.at[0][j];
+      for (int k = 1; k < n; ++k)
+        out.at[i][j] = out.at[i][j] + a.at[i][k] * b.at[k][j];
+    }
+  return out;
+}
+
+/// The exponential of a matrix whose norm is at most 2^halvings: its series, to
+/// the power 9 in single and 12 in double precision, by cubes.
+template <class E, int n>
+MRLANG_HD_CALLED Matrix<E, n> by_squares(Matrix<E, n> x, int halvings) {
+  using F = typename Innermost<E>::type;
+  F scale = F(1);
+  for (int i = 0; i < halvings; ++i)
+    scale = scale * F(0.5);
+  for (int i = 0; i < n * n; ++i)
+    x.at[i / n][i % n] = x.at[i / n][i % n] * scale;
+  const Matrix<E, n> square = multiplied(x, x), cube = multiplied(square, x);
+  constexpr int CUBES = sizeof(F) == sizeof(float) ? 3 : 4;
+  F weights[3 * CUBES + 1] = {F(1)};
+  for (int k = 1; k <= 3 * CUBES; ++k)
+    weights[k] = weights[k - 1] / F(k);
+  Matrix<E, n> out = cube;
+  for (int part = CUBES - 1; part >= 0; --part) {
+    const F *w = weights + 3 * part;
+    if (part == CUBES - 1)
+      for (int i = 0; i < n * n; ++i)
+        out.at[i / n][i % n] = out.at[i / n][i % n] * w[3];
+    else
+      out = multiplied(out, cube);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j)
+        out.at[i][j] = out.at[i][j] + x.at[i][j] * w[1] + square.at[i][j] * w[2];
+      out.at[i][i] = out.at[i][i] + w[0];
+    }
+  }
+  for (int i = 0; i < halvings; ++i)
+    out = multiplied(out, out);
+  return out;
+}
+
+// An entry's size, real or complex, at most.
+template <class N> MRLANG_HD double size_in_lane(const N &x, int w) {
+  const auto value = primal(x);
+  return fabs(Lane<decltype(+value)>::get(value, w));
+}
+template <class N> MRLANG_HD double size_in_lane(const Complex<N> &x, int w) {
+  return size_in_lane(x.re, w) + size_in_lane(x.im, w);
+}
+template <class N> struct InDouble {
+  using type = typename Lane<N>::type;
+  static constexpr int COUNT = Lane<N>::COUNT;
+  static MRLANG_HD type get(const N &x, int w) { return Lane<N>::get(x, w); }
+  static MRLANG_HD void set(N &x, int w, const type &v) { Lane<N>::set(x, w, v); }
+};
+template <class N> struct InDouble<Complex<N>> {
+  using type = Complex<typename Lane<N>::type>;
+  static constexpr int COUNT = Lane<N>::COUNT;
+  static MRLANG_HD type get(const Complex<N> &x, int w) {
+    return {Lane<N>::get(x.re, w), Lane<N>::get(x.im, w)};
+  }
+  static MRLANG_HD void set(Complex<N> &x, int w, const type &v) {
+    Lane<N>::set(x.re, w, v.re), Lane<N>::set(x.im, w, v.im);
+  }
+};
+
+/// Every squaring doubles the rounding error of what does not decay, so long
+/// intervals are computed in double precision, a voxel at a time.
+template <class E, int n>
+MRLANG_HD_CALLED Matrix<E, n> scaled_and_squared(const Matrix<E, n> &x) {
+  using L = InDouble<E>;
+  double norms[L::COUNT], most = 0;
+  for (int w = 0; w < L::COUNT; ++w) {
+    norms[w] = 0;
+    for (int i = 0; i < n; ++i) {
+      double row = 0;
+      for (int j = 0; j < n; ++j)
+        row += size_in_lane(x.at[i][j], w);
+      norms[w] = row > norms[w] ? row : norms[w];
+    }
+    most = norms[w] > most ? norms[w] : most;
+  }
+  const auto halvings = [](double norm) {
+    int count = 0;
+    for (; norm > 1.0 && count < 60; norm *= 0.5)
+      ++count;
+    return count;
+  };
+  if (!(most > 16.0))
+    return by_squares(x, halvings(most));
+  Matrix<E, n> out;
+  for (int w = 0; w < L::COUNT; ++w) {
+    Matrix<typename L::type, n> one;
+    for (int i = 0; i < n * n; ++i)
+      one.at[i / n][i % n] = L::get(x.at[i / n][i % n], w);
+    one = by_squares(one, halvings(norms[w]));
+    for (int i = 0; i < n * n; ++i)
+      L::set(out.at[i / n][i % n], w, one.at[i / n][i % n]);
+  }
+  return out;
+}
+
+template <class E, int n> MRLANG_HD Matrix<E, n> exponential(const Matrix<E, n> &x) {
+  return scaled_and_squared(x);
+}
+template <class N>
+MRLANG_HD Matrix<Complex<N>, 3> exponential(const Matrix<Complex<N>, 3> &x) {
+  return scaled_and_squared(x);
+}
+
 template <class N> MRLANG_HD Matrix<N, 3> exponential(const Matrix<N, 3> &x) {
   using F = typename Innermost<N>::type;
   using L = Lane<N>;
@@ -315,7 +439,7 @@ MRLANG_HD Matrix<Complex<N>, n> pulled(const Matrix<Complex<N>, n> &x,
 }
 
 /// Which pools there are beside the free water.
-template <bool EXCHANGING, bool BOUND> struct Pools {
+template <int EXCHANGING, bool BOUND> struct Pools {
   static constexpr int m = 1 + EXCHANGING, n = m + BOUND;
   static constexpr int PROPERTIES = 2 + 5 * EXCHANGING + 3 * BOUND;
   static constexpr int ENTRIES = n * n + n + 2 * m * m;
@@ -326,7 +450,7 @@ template <bool EXCHANGING, bool BOUND> struct Pools {
     Matrix<Complex<N>, m> c;
     N rest[n];
 
-    /// From T1, T2; the exchanging pool's fraction, exchange, T1, T2 and shift;
+    /// From T1, T2; each exchanging pool's fraction, exchange, T1, T2 and shift;
     /// the semisolid one's fraction, exchange and T1.  Times in ms.
     MRLANG_HD explicit Rates(const N *t) {
       using F = typename Innermost<N>::type;
@@ -334,10 +458,13 @@ template <bool EXCHANGING, bool BOUND> struct Pools {
       for (int i = 0; i < n; ++i)
         for (int j = 0; j < n; ++j)
           a.at[i][j] = none;
-      const N *second = t + 2, *semisolid = t + 2 + 5 * EXCHANGING;
+      for (int i = 0; i < m; ++i)
+        for (int j = 0; j < m; ++j)
+          c.at[i][j] = {none, none};
+      const N *semisolid = t + 2 + 5 * EXCHANGING;
       N free = none + F(1);
-      if constexpr (EXCHANGING)
-        free = free - second[0];
+      for (int i = 1; i < m; ++i)
+        free = free - t[5 * i - 3];
       if constexpr (BOUND)
         free = free - semisolid[0];
       rest[0] = free;
@@ -345,15 +472,16 @@ template <bool EXCHANGING, bool BOUND> struct Pools {
       N loss = F(-1000) / t[1];
       // A pool leaves the free water at its own share of the exchange rate and
       // returns at the free water's, which keeps the total.
-      if constexpr (EXCHANGING) {
-        const N out = second[1] * second[0], back = second[1] * free;
-        rest[1] = second[0];
+      for (int i = 1; i < m; ++i) {
+        const N *pool = t + 5 * i - 3;
+        const N out = pool[1] * pool[0], back = pool[1] * free;
+        rest[i] = pool[0];
         a.at[0][0] = a.at[0][0] - out;
-        a.at[0][1] = back, a.at[1][0] = out;
-        a.at[1][1] = F(-1000) / second[2] - back;
+        a.at[0][i] = back, a.at[i][0] = out;
+        a.at[i][i] = F(-1000) / pool[2] - back;
         loss = loss - out;
-        c.at[0][1] = {back, none}, c.at[1][0] = {out, none};
-        c.at[1][1] = {F(-1000) / second[3] - back, second[4] * F(-6.28318530717958647693)};
+        c.at[0][i] = {back, none}, c.at[i][0] = {out, none};
+        c.at[i][i] = {F(-1000) / pool[3] - back, pool[4] * F(-6.28318530717958647693)};
       }
       if constexpr (BOUND) {
         const N out = semisolid[1] * semisolid[0], back = semisolid[1] * free;
@@ -534,8 +662,15 @@ template <class Base, class Run> int64_t pick(const Problem &p, Run run) {
     return -1;
   };
   if (p.exchanging == 1)
-    return p.bound ? for_pools(Pools<true, true>{}) : for_pools(Pools<true, false>{});
-  return p.exchanging == 0 && p.bound ? for_pools(Pools<false, true>{}) : -1;
+    return p.bound ? for_pools(Pools<1, true>{}) : for_pools(Pools<1, false>{});
+  if (!p.bound)
+    return -1;
+  switch (p.exchanging) { // see `pools_held` in src/mrlang/_pools.py
+  case 0: return for_pools(Pools<0, true>{});
+  case 2: return for_pools(Pools<2, true>{});
+  case 4: return for_pools(Pools<4, true>{});
+  }
+  return -1;
 }
 
 } // namespace mrlang_pools

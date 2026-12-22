@@ -84,6 +84,11 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
         "two pools",
         "bound",
         "shims D v",
+        "bound D",
+        "pools shims D v",
+        "poolC",
+        "poolC shims D v",
+        "poolE D v",
     ],
 )
 @pytest.mark.parametrize("steady", [False, True])
@@ -118,14 +123,21 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
         maps["D"] = torch.linspace(0.3, 3.0, n)
     if "v" in name:
         maps["velocity"] = torch.linspace(-0.01, 0.02, n)
-    if name in ("pools", "two pools"):
+    if "pool" in name:
         maps |= {
             "poolB_fraction": torch.linspace(0.05, 0.2, n),
             "poolB_exchange": torch.linspace(3, 9, n),
             "poolB_T1": torch.linspace(300, 500, n),
             "poolB_T2": torch.linspace(10, 30, n),
         }
-    if name in ("pools", "bound"):
+    for x in "CDE"[: {"poolC": 1, "poolE": 3}.get(name.split()[0], 0)]:
+        maps |= {
+            f"pool{x}_fraction": torch.linspace(0.05, 0.1, n),
+            f"pool{x}_exchange": torch.linspace(9, 3, n),
+            f"pool{x}_T1": torch.linspace(700, 500, n),
+            f"pool{x}_T2": torch.linspace(20, 40, n),
+        }
+    if name.startswith(("pools", "bound")):
         maps |= {
             "bound_fraction": torch.linspace(0.05, 0.1, n),
             "bound_exchange": torch.linspace(3, 9, n),
@@ -182,6 +194,12 @@ def test_ill_formed_simulations_are_refused(tmp_path):
     run(formed)
     with pytest.raises(_compile.CompileError, match="at most one"):
         run(formed.replace("pools = 2", "pools = 3"))
+    moving = "pools3+semisolid+flow+diffusion+shims"
+    moving = _epg.epg_form((6, 9), True, True, False, 0, moving)
+    run(moving)
+    with pytest.raises(_compile.CompileError, match="neither"):
+        moving = moving.replace("pools = 3", "formed, pools = 2")
+        run(moving)
     flowing = _epg.epg_form((0, 1, 9), True, True, False, 0, "flow")
     run(flowing)
     run(_epg.epg_form((6, 9), True, True, False, 0, "flow+diffusion"))

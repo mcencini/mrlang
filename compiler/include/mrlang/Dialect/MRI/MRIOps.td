@@ -266,7 +266,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `shims` drives every pulse of a `profile` by a field of its own:
     `shims[3 * shim + (0:3), voxel]` is what the pulse's flip is multiplied by
     and the cos and sin of what its phase gains, for the shim in
-    `pulse_ints[i, 6]`.
+    `pulse_ints[i, 6]`; with `pools` in column 7.
 
     `pools` replaces T1 and T2 by what an interval does to several pools of
     one voxel that exchange magnetization: `pools` of them precess and are
@@ -280,6 +280,9 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     their intervals.  `absorption[2 * shape + (0:2), voxel]` is the semisolid pool's
     lineshape at the pulse and its derivative by B0, and
     `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
+    Diffusion and flow act on all pools alike, after the operators; what flows
+    in is at rest with every pool's share.  Flow's columns of `pulse_values`
+    then start at 10.
 
     With `formed` the kernel forms the operators itself, where an interval
     differs from the one before, and `exchange[row, property, voxel]` holds

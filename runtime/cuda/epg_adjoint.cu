@@ -146,7 +146,11 @@ void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
 
 template <class N> void pick(const Problem &p, int64_t at_once, cudaStream_t stream) {
   using Env = Card<N>;
-  if (p.pools == 2 && p.semisolid)
+  if (p.pools == 5) // these two always with a semisolid pool
+    launch<N, PooledSweep<N, 5, true, Env>, 32>(p, at_once, stream);
+  else if (p.pools == 3)
+    launch<N, PooledSweep<N, 3, true, Env>, 20>(p, at_once, stream);
+  else if (p.pools == 2 && p.semisolid)
     launch<N, PooledSweep<N, 2, true, Env>, 14>(p, at_once, stream);
   else if (p.pools == 2)
     launch<N, PooledSweep<N, 2, false, Env>, 12>(p, at_once, stream);

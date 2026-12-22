@@ -705,7 +705,17 @@ def test_models_refuse_what_they_cannot_do():
 
 
 def pools_of_tissue(which, n):
+    """``which`` names the exchanging pools by letters, and "bound"."""
     out = {}
+    for i, x in enumerate("CDE", 1):
+        if x in which:
+            out |= {
+                f"pool{x}_fraction": torch.linspace(0.08, 0.02, n) / i,
+                f"pool{x}_exchange": torch.linspace(20.0, 5.0, n) * i,
+                f"pool{x}_T1": torch.linspace(900, 700, n),
+                f"pool{x}_T2": torch.linspace(30, 60, n),
+                f"pool{x}_shift": torch.linspace(-30, 15, n) * i,
+            }
     if "B" in which:
         out |= {
             "poolB_fraction": torch.linspace(0.05, 0.25, n),
@@ -726,7 +736,9 @@ def pools_of_tissue(which, n):
 HANN = mr.PulseShape(torch.hann_window(100, periodic=False)[1:-1], 1e-5)
 
 
-@pytest.mark.parametrize("which", ["B", "bound", "B and bound"])
+@pytest.mark.parametrize(
+    "which", ["B", "bound", "B and bound", "B, C", "B, C and bound", "B, C, D, E"]
+)
 @pytest.mark.parametrize("sequence", ["fse", "mrf"])
 def test_blochsim_gives_the_same_pools(which, sequence):
     models = pytest.importorskip("blochsim.models")
@@ -758,6 +770,32 @@ def test_blochsim_gives_the_same_pools(which, sequence):
     got = M._simulate(M.initial(1.0, **{k: maps[k] for k in names}), True)
     for k, name in enumerate(names):
         assert rel(got[:, k], J[:, k]) < 1e-4, name
+
+
+@pytest.mark.parametrize("effect", ["diffusion", "inflow"])
+@pytest.mark.parametrize(
+    "which", ["B", "bound", "B and bound", "B, C and bound", "B, C, D and bound"]
+)
+def test_blochsim_gives_the_same_moving_pools(which, effect):
+    """Inflow without winding: see test_blochsim_gives_the_same_inflow."""
+    models = pytest.importorskip("blochsim.models")
+    n, args = 17, dict(flip=60 * torch.rand(40, generator=gen(5)), TR=12.0)
+    args |= dict(crusher_dephasing_rad=1e-6, voxel_size_m=2e-3)
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2, "B1": B1} | pools_of_tissue(which, n)
+    if effect == "inflow":
+        name, value = "v", torch.linspace(-0.03, 0.02, n)
+    else:
+        name, value = "D", torch.linspace(0.5, 3.0, n)
+        args |= dict(crusher_dephasing_rad=40.0, voxel_size_m=1e-3)
+    theirs, by = models.MRFModel(**args), "T1 poolB_fraction bound_exchange".split()
+    names = [k for k in by if k in maps] + [name]
+    J = theirs.jacobian(*names, **maps, **{name: value}).permute(2, 1, 0)
+    ours = "velocity" if name == "v" else name
+    got = mr.MRF(**args).derivatives(*names[:-1], ours, **maps, **{ours: value})
+    assert rel(got[0], theirs(**maps, **{name: value}).T) < 1e-5
+    for k, one in enumerate(names):
+        assert rel(got[1 + k], J[:, k]) < 1e-4, one
 
 
 def saturated(offset, slices=1):
@@ -894,8 +932,6 @@ def test_pools_are_checked():
     with pytest.raises(ValueError, match="one value"):
         T1 = torch.tensor([900.0, 1000.0])
         s(T1, 80.0, **bound, bound_T2=torch.tensor([0.012, 0.01]))
-    with pytest.raises(NotImplementedError, match="diffusion"):
-        mr.MRF([10.0], 10.0, **GEOMETRY)(1000.0, 80.0, D=1.0, **bound)
 
 
 # --- the steady state ----------------------------------------------------------------
@@ -1158,13 +1194,19 @@ def tissue_with(what, n):
     if "pool" in what:
         maps |= {"B0": torch.linspace(-9, 14, n)}
         maps |= {"inv_efficiency": torch.linspace(0.8, 1.0, n)}
-        maps |= pools_of_tissue(
-            {"pool B": "B", "bound pool": "bound"}.get(what, "B bound"), n
-        )
+        maps |= pools_of_tissue(POOLED[what], n)
     return maps
 
 
-POOLED = ("pool B", "bound pool", "both pools")
+POOLED = {
+    "pool B": "B",
+    "bound pool": "bound",
+    "both pools": "B bound",
+    "three pools": "B C",
+    "pool B, diffusion": "B",
+    "both pools, flow and diffusion": "B bound",
+    "all pools, flow": "B C D E bound",
+}
 
 #: Steps of the differences by each number of `design`.
 STEPS = {"fse": (1.0, 1.0, 0.05, 2.0, 1.0), "mrf": (1.0, 1.0, 0.1, 2.0, 0.02)}
@@ -1187,8 +1229,6 @@ def fenced(table):
 @pytest.mark.parametrize("device", DEVICES)
 def test_kernels_stay_inside_their_tables(device, name, what, monkeypatch):
     make, numbers = design(name)
-    if name == "shims" and what in POOLED:
-        pytest.skip("not together")
     maps = {k: v.to(device) for k, v in tissue_with(what, 21).items()}
     wrt = ("T1", "T2", "B1")
 
@@ -1214,14 +1254,14 @@ def test_kernels_stay_inside_their_tables(device, name, what, monkeypatch):
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_the_sequence(device, name, what, order):
     make, numbers = design(name)
-    if name == "shims" and what in POOLED:
-        pytest.skip("not together")
     n = 21
     maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
     wrt, scale = ("T1", "T2", "B1"), [1.0, 1e3, 1e2, 1.0]
     if "pool" in what:
-        more = "poolB_exchange" if "B" in what else "bound_exchange"
+        more = "poolB_exchange" if "B" in POOLED[what] else "bound_exchange"
         wrt, scale = (*wrt, "B0", more), [*scale, 10.0, 10.0]
+    if "diffusion" in what:
+        wrt, scale = (*wrt, "D"), [*scale, 10.0]
     if "flow" in what:
         wrt, scale = (*wrt, "velocity"), [*scale, 0.02]
     scale = torch.tensor(scale, device=device)[:, None, None]
@@ -1271,7 +1311,8 @@ def test_gradients_by_the_sequence(device, name, what, order):
         for i, k in enumerate(maps):
             want = (J[1 + i] * v.conj()).real.sum(0)
             if float(J[1 + i].abs().max()) > 1e-7:
-                assert rel(held[k].grad, want) < 1e-4, k
+                # An echo hardly sees B0.
+                assert rel(held[k].grad, want) < (2e-4 if k == "B0" else 1e-4), k
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1381,6 +1422,10 @@ def settling_mrf(repetitions, x, **more):
     return mr.MRF(flips, 12.0 + x[0], TI=20.0 + x[1], repetitions=repetitions, **more)
 
 
+def settling_moving(repetitions, x):
+    return settling_mrf(repetitions, x, **GEOMETRY)
+
+
 def settling_slice(repetitions, x):
     more = dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
     return settling_mrf(repetitions, x, **more)
@@ -1400,6 +1445,7 @@ SETTLING = {
     "slice": (settling_slice, 32, 60),
     "balanced": (settling_balanced, 6, 2500),
     "pools": (settling_mrf, 32, 60),
+    "moving pools": (settling_moving, 32, 60),
 }
 
 
@@ -1418,6 +1464,10 @@ def test_gradients_at_the_steady_state_are_those_of_many_playings(which, wrt, de
         maps["B0"] = torch.linspace(-60, 60, n, device=device)
     if which == "pools":
         maps |= {k: v.to(device) for k, v in pools_of_tissue("B bound", n).items()}
+    if which == "moving pools":
+        maps |= {k: v.to(device) for k, v in pools_of_tissue("B C", n).items()}
+        maps["velocity"] = torch.linspace(-0.004, 0.006, n, device=device)
+        maps["D"] = torch.linspace(0.5, 3.0, n, device=device)
     scale = torch.tensor([1.0, 1e3, 1e2])[: 1 + len(wrt), None, None].to(device)
     got = []
     for r in ("auto", many):
@@ -1770,7 +1820,8 @@ def shimmed(shims, repetitions=1, shape=None, pulses=12, **how):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("shape", [None, HANN])
 @pytest.mark.parametrize("count", [1, 2])
-def test_blochsim_gives_the_same_transmit_array(count, shape, device):
+@pytest.mark.parametrize("pools", ["", "B, C and bound"])
+def test_blochsim_gives_the_same_transmit_array(count, shape, device, pools):
     blochsim = pytest.importorskip("blochsim")
     operators = pytest.importorskip("blochsim.operators")
     rf = {} if shape is None else dict(waveform=shape.waveform, dwell_s=shape.dwell_s)
@@ -1789,6 +1840,7 @@ def test_blochsim_gives_the_same_transmit_array(count, shape, device):
     n = 21
     T1, T2, _ = tissue(n)
     maps = {"T1": T1, "T2": T2, "B0": torch.linspace(-40, 60, n)}
+    maps |= pools_of_tissue(pools, n)
     fields = array_of(n)
     want = Theirs()(**maps, B1=fields.abs(), B1phase=fields.angle())
     t = mr.Train()
@@ -1836,17 +1888,21 @@ def test_each_voxel_of_a_shimmed_train_is_a_train_of_its_own(more, device):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("repetitions", [1, "auto"])
 @pytest.mark.parametrize("count", [1, 2])
-def test_gradients_by_shims_and_fields(count, repetitions, device):
+@pytest.mark.parametrize("pools", ["", "B and bound"])
+def test_gradients_by_shims_and_fields(count, repetitions, device, pools):
     n = 9
     T1, T2, B1 = (x.to(device) for x in tissue(n))
+    more = {k: v.to(device) for k, v in pools_of_tissue(pools, n).items()}
     fields = array_of(n).to(device).to(torch.complex128)
     shims = [s.to(torch.complex128) for s in SHIMS[:count]]
     ways = [torch.randn(3, dtype=torch.complex128, generator=gen(i)) for i in range(2)]
+    shape = HANN if pools else None  # which a semisolid pool absorbs
     around = torch.randn((3, n), dtype=torch.complex128, generator=gen(5)).to(device)
 
     def loss(shims, fields, names=("T1",)):
-        sequence = shimmed(shims, repetitions)
-        y = sequence.derivatives(*names, T1=T1, T2=T2, B1=B1, transmit=fields)
+        sequence = shimmed(shims, repetitions, shape)
+        maps = dict(T1=T1, T2=T2, B1=B1, transmit=fields, **more)
+        y = sequence.derivatives(*names, **maps)
         v = torch.randn(y.shape, dtype=torch.complex128, generator=gen(4)).to(device)
         v[1:] *= 1e3
         return (y.to(torch.complex128) * v.conj()).real.sum()
@@ -1902,8 +1958,6 @@ def test_transmit_arrays_that_do_not_fit():
         shimmed(SHIMS)(T1, T2, transmit=array_of(4, channels=2))
     with pytest.raises(ValueError, match="channel"):
         mr.MRF([10.0], 12.0)(T1, T2, transmit=array_of(4))
-    with pytest.raises(NotImplementedError, match="several pools"):
-        shimmed(SHIMS)(T1, T2, transmit=array_of(4), bound_fraction=0.1 * torch.ones(4))
 
 
 def test_what_does_not_go_with_flow():
@@ -1911,8 +1965,6 @@ def test_what_does_not_go_with_flow():
     geometry = dict(crusher_dephasing_rad=2.0, voxel_size_m=1e-3)
     with pytest.raises(ValueError, match="crusher_dephasing_rad"):
         mr.MRF([10.0], 12.0)(800 * one, 80 * one, velocity=one)
-    for more in ("T2prime", "bound_fraction"):
-        with pytest.raises(NotImplementedError, match="flow "):
-            mr.MRF([10.0], 12.0, **geometry)(
-                800 * one, 80 * one, velocity=one, **{more: one}
-            )
+    with pytest.raises(NotImplementedError, match="flow "):
+        s = mr.MRF([10.0], 12.0, **geometry)
+        s(800 * one, 80 * one, velocity=one, T2prime=one)

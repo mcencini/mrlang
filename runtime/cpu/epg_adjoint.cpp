@@ -153,6 +153,10 @@ void adjoint(const Problem &p, int64_t groups, int threads) {
 
 template <class N> auto pick(const Problem &p) {
   using Env = Cpu<N>;
+  if (p.pools == 5) // these two always with a semisolid pool
+    return adjoint<N, PooledSweep<N, 5, true, Env>>;
+  if (p.pools == 3)
+    return adjoint<N, PooledSweep<N, 3, true, Env>>;
   if (p.pools == 2)
     return p.semisolid ? adjoint<N, PooledSweep<N, 2, true, Env>>
                        : adjoint<N, PooledSweep<N, 2, false, Env>>;

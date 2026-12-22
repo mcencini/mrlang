@@ -389,21 +389,22 @@ LogicalResult EPGOp::verify() {
   }
   if (getB0() && !getB1())
     return emitOpError("`field` needs a B1 map");
-  if (getVelocity() && (!getB0() || !getPhased() || getExchange()))
-    return emitOpError("`flow` needs `field` and `phased`, and takes no "
-                       "`pools`");
+  if (getVelocity() && (!getB0() || !getPhased()))
+    return emitOpError("`flow` needs `field` and `phased`");
   if (getProfile() && (!getB0() || !getPhased()))
     return emitOpError("`profile` needs `field` and `phased`");
-  if (getShims() && (!getProfile() || getExchange()))
-    return emitOpError("`shims` needs `profile`, and takes no `pools`");
-  if (getExchange() && (!getB0() || getDiffusion() || getPools() < 1 ||
+  if (getShims() && !getProfile())
+    return emitOpError("`shims` needs `profile`");
+  if (getExchange() && (!getB0() || getPools() < 1 ||
                         getPools() + getSemisolid() < 2 ||
                         (getPools() > 1 && !getPhased())))
     return emitOpError("`pools` needs `field`, at least two pools and, with "
-                       "two that precess, `phased`; it takes no `diffusion`");
-  if (getFormed() && (!getExchange() || getPools() > 2))
+                       "two that precess, `phased`");
+  if (getFormed() && (!getExchange() || getPools() > 2 || getDiffusion() ||
+                      getVelocity()))
     return emitOpError("`formed` needs `pools`, at most one of which "
-                       "exchanges and precesses beside the free water");
+                       "exchanges and precesses beside the free water, and "
+                       "takes neither `diffusion` nor `flow`");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");

@@ -44,8 +44,10 @@ from ._pools import (
     POOL_PROPERTIES,
     absorption,
     carried,
+    completed,
     in_kernel,
     operators,
+    pools_held,
     properties,
     uniform_t2,
 )
@@ -90,10 +92,18 @@ DERIVATIVES = {
     "flow": ((), (0, 1), (0, 1, 9), (2, 3), (4, 5)),
     "flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
     "pools": ((), (7, 8), (2, 7, 8), (2, 3), (4, 5)),
+    "pools+flow+diffusion+shims": ((), (7, 8), (2, 3), (4, 5), (6, 9)),
     "profile": ((), (0, 1), (0, 1, 2), (2, 3), (4, 5)),
     # Either effect or both: one class, as it is rare and slices are slow.
     "profile+flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
     "profile+flow+diffusion+shims": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
+}
+
+#: The pools that have kernels: how many precess, and whether one more does not
+#: (see ``_pools.pools_held``); without and with effects on the orders.
+POOL_KERNELS = {
+    "": ("pools2", "pools1+semisolid", "pools2+semisolid", "pools3+semisolid"),
+    "+flow+diffusion+shims": tuple(f"pools{m}+semisolid" for m in (1, 2, 3, 5)),
 }
 
 #: What the shims of a transmit array do to every voxel, ``(V, 1 + shims)``: a
@@ -443,15 +453,11 @@ def _tables(
     shapes: list[PulseShape] = []
     shaped = pools or shims
     shaped |= any(e[0] == "pulse" and e[3] is not None for e in events)
-    if pools and (diffusion or flow is not None):
-        raise NotImplementedError("diffusion or flow with several pools")
-    if pools and shims:
-        raise NotImplementedError(WITH_POOLS)
     phased = phased or precessing or shaped
     if shaped:
         axis = 0.0
     # The kernels of shaped pulses with diffusion read flow's columns too.
-    winds = flow is not None or shims or (diffusion and shaped and not pools)
+    winds = flow is not None or shims or pools or (diffusion and shaped)
 
     pulses: list[dict] = []
     samples: list[dict] = []
@@ -617,7 +623,7 @@ def _tables(
         if shaped:
             ints[-1].append(p.get("shape", 0))
             values[-1].append((BINS - 1) / THETA_MAX)
-        if shims:
+        if shims and not pools:
             ints[-1].append(p.get("shim", 0))
         if pools:
             shape = p.get("shape")
@@ -652,7 +658,7 @@ def _tables(
         lengths = sorted({p["dt"] for p in pulses} | {s["time"] for s in samples})
         row = {length: 1 + i for i, length in enumerate(lengths)}
         for line, p in zip(ints, pulses, strict=True):
-            line.append(row[p["dt"]])
+            line += row[p["dt"]], p.get("shim", 0)
         for line, s in zip(sample_ints, samples, strict=True):
             line.append(row[s["time"]])
         lengths = torch.tensor(lengths, dtype=torch.float64)
@@ -721,7 +727,7 @@ def epg_form(
     args += [(n, strided(1, "?")) for n in maps + ("d",) * ("diffusion" in kind)]
     args += [("v", strided(1, "?"))] * ("flow" in kind)
     formed = kind.endswith("+formed")
-    pools, _, semisolid = kind.removesuffix("+formed").partition("+")
+    pools = kind.split("+")[0]
     several = pools.startswith("pools")
     if "profile" in kind or several:
         args.append(("pr", plain(3)))
@@ -742,7 +748,7 @@ def epg_form(
     attrs += [f"capacity = {capacity} : i64"]
     if several:
         attrs += [f"pools = {pools.removeprefix('pools')} : i64"]
-        attrs += ["semisolid"] * bool(semisolid) + ["formed"] * formed
+        attrs += ["semisolid"] * ("semisolid" in kind) + ["formed"] * formed
     return "\n".join(
         [
             f"func.func @mrlang_kernel({', '.join(f'%{n}: {t}' for n, t in args)}) {{",
@@ -784,9 +790,6 @@ def kernel_wrt(wrt: tuple[int, ...], kind: str = "") -> list[tuple[int, ...]]:
     return launches
 
 
-WITH_POOLS = "more than one shim with several pools"
-
-
 def driven_rows(tissue: dict[str, torch.Tensor]) -> torch.Tensor:
     """What a kernel reads of the shims: for each its drive and the cos and
     sin of its phase, ``(3 shims, V)``."""
@@ -796,23 +799,15 @@ def driven_rows(tissue: dict[str, torch.Tensor]) -> torch.Tensor:
 
 
 def simulation_kind(names) -> str:
-    """Which class of kernels tissue with these properties needs.  With
+    """What tissue with these properties needs of the kernels and tables.  With
     several pools it says how many precess, and whether one more does not."""
-    if DRIVEN[0] in names:
-        if set(POOL_PROPERTIES) & set(names):
-            raise NotImplementedError(WITH_POOLS)
-        kind = "shims" + "+flow" * ("velocity" in names)
-        return kind + "+diffusion" * ("D" in names)
-    if "velocity" in names:
-        if set(POOL_PROPERTIES) & set(names):
-            raise NotImplementedError("flow with several pools")
-        return "flow" + "+diffusion" * ("D" in names)
+    parts = []
     if set(names) & set(POOL_PROPERTIES):
         letters, bound = carried(names)
-        return f"pools{1 + len(letters)}" + "+semisolid" * bound
-    if "D" in names:
-        return "diffusion"
-    return "field" if set(names) & set(FIELD) else ""
+        parts += [f"pools{1 + len(letters)}"] + ["semisolid"] * bound
+    parts += ["shims"] * (DRIVEN[0] in names) + ["flow"] * ("velocity" in names)
+    parts += ["diffusion"] * ("D" in names)
+    return "+".join(parts or ["field"] * bool(set(names) & set(FIELD)))
 
 
 def simulate(
@@ -990,7 +985,7 @@ def _launch(
         raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
 
 
-def _launches(wrt: tuple[str, ...]):
+def _launches(wrt: tuple[str, ...], kind: str):
     """How several pools' kernels cover ``wrt``: for each launch the kernel's
     derivatives and the property each is of, None where it is not asked for.
     Derivatives 7 and 8 are of the intervals' operators, by any property."""
@@ -999,12 +994,12 @@ def _launches(wrt: tuple[str, ...]):
     out = []
     for i in range(0, len(inside), 2):
         pair = (*inside[i : i + 2], None)[:2]
-        if "B1" in rest and "B0" not in rest:
+        if "B1" in rest and "B0" not in rest and "flow" not in kind:
             out.append(((2, 7, 8), ("B1", *pair)))
             rest.discard("B1")
         else:
             out.append(((7, 8), pair))
-    for kwrt in ((2, 3), (4, 5)):
+    for kwrt in ((2, 3), (4, 5), (6, 9)):
         names = tuple(NAMES[k] if NAMES[k] in rest else None for k in kwrt)
         if any(names):
             out.append((kwrt, names))
@@ -1016,12 +1011,19 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     here, for a bounded number of voxels at a time."""
     if "bound_T2" in wrt:
         raise ValueError("bound_T2 sizes one lineshape for all voxels: no derivative")
-    kind, device = simulation_kind(tissue), signal.device
+    device = signal.device
     letters, bound = carried(tissue)
     t2 = uniform_t2(tissue.get("bound_T2")) if bound else None
-    formed = FORMED and in_kernel(tissue, tables.lengths, letters, bound)
+    letters, semisolid, moves = pools_held(
+        letters, bound, bool({"D", "velocity", DRIVEN[0]} & set(tissue))
+    )
+    formed = (
+        FORMED and not moves and in_kernel(tissue, tables.lengths, letters, semisolid)
+    )
+    kind = f"pools{1 + len(letters)}" + "+semisolid" * semisolid
+    kind += "+flow+diffusion+shims" * moves + "+formed" * formed
     m = 1 + len(letters)
-    entries = (m + bound) * (m + bound + 1) + 2 * m * m
+    entries = (m + semisolid) * (m + semisolid + 1) + 2 * m * m
     bytes_each = 4 * 3 * entries * (1 + len(tables.lengths))
     step = max(64, POOLED[device.type] // bytes_each // 64 * 64)
     if formed:
@@ -1037,10 +1039,11 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
         some = {k: t[c] for k, t in tissue.items() if t is not None}
         count = some["T1"].shape[0]
         some = _complete(some, (), kind, device, count)
-        for kwrt, names in _launches(wrt):
+        some = completed(some, letters, semisolid)
+        for kwrt, names in _launches(wrt, kind):
             by = names[-2:] if 7 in kwrt else ()
             make = properties if formed else operators
-            made = make(some, tables.lengths, letters, bound, by)
+            made = make(some, tables.lengths, letters, semisolid, by)
             more = (None, None, None)
             if kwrt:
                 full = torch.zeros((len(kwrt), count), device=device)
@@ -1060,7 +1063,7 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
                 basis,
                 kwrt,
                 *more,
-                kind + "+formed" * formed,
+                kind,
                 (made, lines[:, c].contiguous()),
             )
             for i, name in enumerate(names):
@@ -1100,7 +1103,7 @@ def _complete(tissue, kwrt, kind, device, voxels):
     value that changes nothing."""
     needed = ["B1"] if 2 in kwrt or kind else []
     needed += FIELD if kind else ()
-    needed += ("D", "velocity") if kind.startswith("profile+flow") else ()
+    needed += ("D", "velocity") if "flow+diffusion+" in f"{kind}+" else ()
     missing = {
         name: torch.tensor(IDENTITY[name], dtype=torch.float32, device=device).expand(
             voxels
@@ -1108,6 +1111,9 @@ def _complete(tissue, kwrt, kind, device, voxels):
         for name in needed
         if tissue.get(name) is None
     }
+    if "shims" in kind and DRIVEN[0] not in tissue:
+        still = torch.zeros((voxels, 1), device=device)
+        missing |= {DRIVEN[0]: still + 1.0, DRIVEN[1]: still}
     return {**tissue, **missing} if missing else tissue
 
 

@@ -35,7 +35,9 @@ from ._pools import (
     absorption,
     back_to_tissue,
     carried,
+    completed,
     operators_and_rates,
+    pools_held,
     uniform_t2,
 )
 from ._runtime import adjoint_library
@@ -109,12 +111,10 @@ def _pooled(tables, tissue, cotangent, direction, change):
     and from those by the tissue, a bounded number of voxels at a time."""
     letters, bound = carried(tissue)
     t2 = uniform_t2(tissue.get("bound_T2")) if bound else None
+    moves = bool({"D", "velocity", DRIVEN[0]} & set(tissue))
+    letters, semisolid, _ = pools_held(letters, bound, moves)
     pools, lengths = 1 + len(letters), tables.lengths
-    if pools > 2:
-        raise NotImplementedError(
-            "derivatives by the sequence for more than one exchanging pool"
-        )
-    along = pools + bound
+    along = pools + semisolid
     entries = along * (along + 1) + 2 * pools**2
     # The operators and the gradient by them, and the derivatives of both.
     each = 4 * 2 * entries * (2 + len(lengths)) * (1 if direction is None else 2)
@@ -123,11 +123,12 @@ def _pooled(tables, tissue, cotangent, direction, change):
     for v in range(0, cotangent.shape[-1], step):
         c = slice(v, v + step)
         some = {k: t[c] for k, t in tissue.items()}
+        full = completed(some, letters, semisolid)
         moved = None if direction is None else {k: t[c] for k, t in direction.items()}
-        value, slope = operators_and_rates(some, lengths, letters, bound, moved)
+        value, slope = operators_and_rates(full, lengths, letters, semisolid, moved)
         width = 1 + (direction is not None)
         by_exchange = torch.zeros((width, *value.shape), device=value.device)
-        maps = {k: t for k, t in some.items() if k in TISSUE[2:]}
+        maps = {k: t for k, t in some.items() if k in (*TISSUE[2:], *DRIVEN)}
         ways = {k: t for k, t in (moved or {}).items() if k in TISSUE[2:]}
         if bound:
             b0 = some.get("B0", torch.zeros_like(some["T1"]))
@@ -147,9 +148,9 @@ def _pooled(tables, tissue, cotangent, direction, change):
             cotangent[..., c].contiguous(),
             None if direction is None else ways,
             None if change is None else change[..., c].contiguous(),
-            pools=(pools, bound, value, slope, by_exchange),
+            pools=(pools, semisolid, value, slope, by_exchange),
         )
-        out = back_to_tissue(some, lengths, letters, bound, by_exchange, moved)
+        out = back_to_tissue(full, lengths, letters, semisolid, by_exchange, moved)
         if bound and "B0" in some:
             values, slopes = by.pop("line")
             by["B0"] = by["B0"] + slopes * tilt
@@ -181,7 +182,11 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     held = {n: flat(t) for n, t in tissue.items() if n not in DRIVEN}
     moved = {n: flat(t) for n, t in (direction or {}).items()}
     v = cotangent.detach().resolve_conj().resolve_neg().contiguous()
-    dv = None if change is None else change.detach().resolve_conj().contiguous()
+    dv = (
+        None
+        if change is None
+        else (change.detach().resolve_conj().resolve_neg().contiguous())
+    )
     by_tissue = torch.empty((parts, len(MAPS), voxels), device=device)
     p = _Problem(pi.data_ptr(), pv.data_ptr(), si.data_ptr(), st.data_ptr())
     p.factors = f.data_ptr()

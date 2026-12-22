@@ -482,8 +482,6 @@ class SequenceModel(NonlinearOperator):
             for k, v in known.items()
         }
         self.kind = simulation_kind((*self.unknown, *known, *self._driven))
-        if "D" in (*self.unknown, *known) and "diffusion" not in self.kind:
-            raise NotImplementedError("diffusion with several pools")
         if "flow" in self.kind:
             if "T2prime" in (*self.unknown, *known):
                 raise NotImplementedError("flow together with T2'")

@@ -8,6 +8,10 @@
 // sweep gives the gradient by them, and PyTorch takes it on to the tissue.  By
 // the length of a row it is <A E, dE> + <A (g - rest), dg> + <R C, dC>, with
 // A and R the rates that E and C are the exponentials of.
+//
+// Diffusion and flow act on all pools alike, after their operators, as in
+// BlochSim's _epg_kernels.hpp: they damp and turn each order, and what flows in
+// is at rest, with every pool's share.
 
 #ifndef MRLANG_EPG_ADJOINT_POOLS_H
 #define MRLANG_EPG_ADJOINT_POOLS_H
@@ -22,6 +26,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
   using C = Complex<N>;
   using Base::at, Base::x, Base::y, Base::p, Base::r, Base::env, Base::by, Base::ints, Base::values;
   using Base::number, Base::join, Base::split, Base::b1, Base::b0, Base::efficiency;
+  using Base::drive, Base::diffusion, Base::velocity, Base::diffuses, Base::flows;
   using Base::Base;
   static constexpr int BANKS = 2 * POOLS, ALONG = POOLS + BOUND;
   static constexpr int ENTRIES = ALONG * (ALONG + 1) + 2 * POOLS * POOLS;
@@ -45,6 +50,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
   };
   Mix mix, rates;
   int64_t mixed; // the interval in `mix`
+  N shares[ALONG]; // the gradient by what the pools hold at rest
   N line, kept;  // the semisolid pool's absorption; what a pulse leaves of it
 
   /// One order of all pools: (set, pool) along, and F+ and F-.
@@ -90,11 +96,12 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
 
   MRLANG_HD void start() {
     Base::start();
+    this->rate1 = this->rate2 = number(0.0f); // the operators relax the pools
     line = p.tissue[LINE] ? env.template read<N>(p.tissue[LINE], p.direction[LINE]) : number(0.0f);
     get(p.intervals - 1, rates);
     get(0, mix), mixed = 0; // at rest, every pool holds its share
     for (int a = 0; a < ALONG; ++a) {
-      rates.g[a] = mix.g[a];
+      rates.g[a] = mix.g[a], shares[a] = number(0.0f);
       (a < POOLS ? at(x, 2 * a, Z, 0) : bound(x, 0, 0)) = mix.g[a];
     }
   }
@@ -107,7 +114,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
       for (int set = 0; set < 2; ++set)
         for (int64_t k = this->before(i); k < ints(i)[3]; ++k)
           bound(x, set, k) = number(0.0f);
-      const N angle = b1 * r.flip;
+      const N angle = b1 * drive * r.flip;
       kept = exp_(-(angle * angle * line * values(i)[9]));
     }
   }
@@ -122,6 +129,26 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
     }
     if constexpr (BOUND)
       v.z[0][POOLS] = bound(x, 0, k), v.z[1][POOLS] = bound(x, 1, k);
+    if (BOUND && flows) { // the others turned in `turn`
+      const N *w = this->wind(k);
+      const N a = v.z[0][ALONG - 1], c = v.z[1][ALONG - 1];
+      v.z[0][ALONG - 1] = a * w[0] + c * w[1], v.z[1][ALONG - 1] = c * w[0] - a * w[1];
+    }
+  }
+
+  /// What diffusion and flow leave of order k, in place.
+  MRLANG_HD void damped(int64_t k, Order &q) {
+    if (!diffuses && !flows)
+      return;
+    const N e1 = this->along(k), e2 = this->across(k);
+    for (int set = 0; set < 2; ++set)
+      for (int a = 0; a < ALONG; ++a)
+        q.z[set][a] = q.z[set][a] * e1;
+    for (int a = 0; a < POOLS; ++a)
+      q.f[a] = e2 * q.f[a], q.m[a] = e2 * q.m[a];
+    if (k == 0)
+      for (int a = 0; a < ALONG; ++a)
+        q.z[0][a] = q.z[0][a] + r.recovery * rates.g[a];
   }
 
   MRLANG_HD void exchanged(int64_t k, const Order &v, Order &q) {
@@ -146,6 +173,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
       Order v, q;
       turned(k, v);
       exchanged(k, v, q);
+      damped(k, q);
       for (int pool = 0; pool < POOLS; ++pool) {
         const C z{q.z[0][pool], -q.z[1][pool]};
         C f = q.f[pool], m = q.m[pool], along = z;
@@ -169,12 +197,15 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
     const bool shaped = !(flags & FIXED);
     const N zero = number(0.0f);
     N angle = zero, phase = zero, inverted = zero, precessed = zero, saturated = zero;
+    N lost = zero, spread = zero, winding = zero; // as cot1 + cot2 in Sweep
     Mix d;
     d.each([&](int64_t, N &v) { v = zero; });
     for (int64_t k = 0; k < ints(i)[3]; ++k) {
       Order v, q, w;
       turned(k, v);
       exchanged(k, v, q);
+      const Order mingled = q;
+      damped(k, q);
       // Back through the pulse.
       for (int pool = 0; pool < POOLS; ++pool) {
         const C z{q.z[0][pool], -q.z[1][pool]};
@@ -199,6 +230,28 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
           w.z[set][POOLS] = bound(y, set, k) * kept;
           saturated = saturated - w.z[set][POOLS] * q.z[set][POOLS];
         }
+      if (diffuses || flows) {
+        const N e1 = this->along(k), e2 = this->across(k);
+        const float l = static_cast<float>(k);
+        N longitudinal = zero, transverse = zero;
+        for (int a = 0; a < ALONG; ++a) {
+          for (int set = 0; set < 2; ++set) {
+            N &back = w.z[set][a];
+            if (k == 0 && set == 0) {
+              shares[a] = shares[a] + back * r.recovery;
+              lost = lost - back * r.e1 * rates.g[a];
+            }
+            back = back * e1;
+            longitudinal = longitudinal + back * mingled.z[set][a];
+          }
+        }
+        for (int a = 0; a < POOLS; ++a) {
+          w.f[a] = e2 * w.f[a], w.m[a] = e2 * w.m[a];
+          transverse = transverse + dot(w.f[a], mingled.f[a]) + dot(w.m[a], mingled.m[a]);
+        }
+        lost = lost + longitudinal + transverse;
+        spread = spread + longitudinal * (l * l) + transverse * (l * l + l + 1.0f / 3.0f);
+      }
       // Back through the interval.
       for (int a = 0; a < ALONG; ++a) {
         for (int b = 0; b < ALONG; ++b)
@@ -209,24 +262,42 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
       for (int a = 0; a < POOLS; ++a)
         for (int b = 0; b < POOLS; ++b)
           d.c[a][b] = d.c[a][b] + w.f[a] * conj(v.f[b]) + v.m[b] * conj(w.m[a]);
-      for (int b = 0; b < ALONG; ++b)
+      const N *wind = this->wind(k);
+      N turning = zero; // the cotangent against a quarter turn of the state
+      for (int b = 0; b < ALONG; ++b) {
+        N sum[2];
         for (int set = 0; set < 2; ++set) {
-          N sum = mix.e[0][b] * w.z[set][0];
+          sum[set] = mix.e[0][b] * w.z[set][0];
           for (int a = 1; a < ALONG; ++a)
-            sum = sum + mix.e[a][b] * w.z[set][a];
-          (b < POOLS ? at(y, 2 * b + set, Z, k) : bound(y, set, k)) = sum;
+            sum[set] = sum[set] + mix.e[a][b] * w.z[set][a];
         }
+        if (flows) {
+          const N a = sum[0], c = sum[1];
+          turning = turning + a * v.z[1][b] - c * v.z[0][b];
+          sum[0] = a * wind[0] - c * wind[1], sum[1] = c * wind[0] + a * wind[1];
+        }
+        for (int set = 0; set < 2; ++set)
+          (b < POOLS ? at(y, 2 * b + set, Z, k) : bound(y, set, k)) = sum[set];
+      }
       for (int b = 0; b < POOLS; ++b) {
         C f = conj(mix.c[0][b]) * w.f[0], m = mix.c[0][b] * w.m[0];
         for (int a = 1; a < POOLS; ++a)
           f = f + conj(mix.c[a][b]) * w.f[a], m = m + mix.c[a][b] * w.m[a];
         precessed = precessed + f.re * v.f[b].im - f.im * v.f[b].re;
         precessed = precessed - m.re * v.m[b].im + m.im * v.m[b].re;
+        if (flows) {
+          turning = turning + f.im * v.f[b].re - f.re * v.f[b].im;
+          turning = turning + m.im * v.m[b].re - m.re * v.m[b].im;
+          const C back{wind[0], wind[1]};
+          f = C{f.re * back.re + f.im * back.im, f.im * back.re - f.re * back.im};
+          m = C{m.re * back.re + m.im * back.im, m.im * back.re - m.re * back.im};
+        }
         at(y, 2 * b, P, k) = f.im * r.frameC + f.re * r.frameS;
         at(y, 2 * b + 1, P, k) = f.re * r.frameC - f.im * r.frameS;
         at(y, 2 * b, M, k) = m.im * r.frameC - m.re * r.frameS;
         at(y, 2 * b + 1, M, k) = m.re * r.frameC + m.im * r.frameS;
       }
+      winding = winding + turning * static_cast<float>(k);
     }
     this->template shiftBack<BANKS>(i);
     if constexpr (BOUND)
@@ -239,16 +310,25 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
       time = time + precessed * b0 * TWO_PI;
       by[B0] = by[B0] + precessed * (TWO_PI * values(i)[7]);
     }
+    if (diffuses) {
+      time = time - spread * diffusion;
+      by[DIFFUSION] = by[DIFFUSION] - spread * r.dt;
+    }
+    if (flows) {
+      lost = lost * r.washed;
+      time = time + winding * velocity * p.winding + lost * velocity;
+      by[VELOCITY] = by[VELOCITY] + lost * r.dt;
+      this->carried(i, winding, precessed);
+    }
     env.total(i * PER_ROW + BY_TIME, time);
     env.total(i * PER_ROW + BY_PHASE, phase);
     if (shaped) {
       if constexpr (BOUND) { // the exponent is -deposit (b1 flip)^2 line
-        const N turn = b1 * r.flip, deposited = saturated * values(i)[9];
+        const N turn = b1 * drive * r.flip, deposited = saturated * values(i)[9];
         by[LINE] = by[LINE] + deposited * turn * turn;
         angle = angle + deposited * line * turn * 2.0f;
       }
-      env.total(i * PER_ROW + BY_FLIP, angle * b1);
-      by[B1] = by[B1] + angle * r.flip;
+      this->rotated(i, angle, phase);
     } else if (flags & INVERT) { // the table holds minus the event's own
       env.total(i * PER_ROW + BY_EFFICIENCY, -(inverted * efficiency));
       by[EFFICIENCY] = by[EFFICIENCY] + inverted * values(i)[2];
@@ -258,16 +338,22 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
   /// Sample j sees the state after row i: its part of the cotangent.
   MRLANG_HD void sample(int64_t j, int64_t i) {
     const int64_t s = p.sample_ints[p.sample_width * j + 1];
-    const float t = p.sample_times[2 * j];
+    const float *times = p.sample_times + p.time_width * j;
+    const float t = times[0];
     if (s >= ints(i)[3]) // an order that is not held: zero
       return;
     C cot;
     this->recorded(j, cot.re, cot.im);
     if (this->field) {
       N sn, cs;
-      sincos_(env.wrap(b0 * t) * TWO_PI, sn, cs);
+      sincos_(env.wrap(flows ? b0 * t + velocity * times[2] : b0 * t) * TWO_PI, sn, cs);
       cot = C{cs, sn} * cot;
     }
+    N washed = number(0.0f);
+    if (diffuses)
+      cot = exp_(-(diffusion * (t / 3.0f))) * cot;
+    if (flows)
+      cot = this->staying(t, washed) * cot;
     const int64_t interval = p.sample_ints[p.sample_width * j + 3];
     need(interval);
     Mix d;
@@ -297,6 +383,16 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
       time = time + imag * b0 * TWO_PI;
       by[B0] = by[B0] + imag * (TWO_PI * t);
     }
+    const N real = dot(cot, value);
+    if (diffuses) {
+      time = time - real * diffusion * (1.0f / 3.0f);
+      by[DIFFUSION] = by[DIFFUSION] - real * (t / 3.0f);
+    }
+    if (flows) {
+      time = time + real * washed * velocity;
+      by[VELOCITY] = by[VELOCITY] + imag * (TWO_PI * times[2]) + real * washed * t;
+      env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_SWAY, imag * velocity);
+    }
     env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_DELAY, time);
     env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_TURN, imag);
   }
@@ -305,7 +401,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
     Mix d; // the state at rest is where the train starts
     d.each([&](int64_t, N &v) { v = number(0.0f); });
     for (int a = 0; a < ALONG; ++a)
-      d.g[a] = a < POOLS ? at(y, 2 * a, Z, 0) : bound(y, 0, 0);
+      d.g[a] = shares[a] + (a < POOLS ? at(y, 2 * a, Z, 0) : bound(y, 0, 0));
     d.each([&](int64_t entry, N &v) { env.give(p, entry, v); });
     Base::finish();
   }

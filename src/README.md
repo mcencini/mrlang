@@ -205,8 +205,9 @@ More pools of a voxel take part when they are named: `poolB_fraction`,
 `poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
 recorded with the free water, and `bound_fraction`, `bound_exchange` and
 `bound_T1` for a semisolid one that pulses saturate, also off resonance
-(`shape.off_resonance(1500.0)` in `Train.pulse`). Names and units are
-BlochSim's.
+(`shape.off_resonance(1500.0)` in `Train.pulse`). Further exchanging pools are
+`poolC`, `poolD` and `poolE`. All of them diffuse and flow with the water. Names
+and units are BlochSim's.
 
 A transmit array is given by the complex field of each channel and by the
 weights a pulse is played with. Both, and what they multiply, can be
@@ -286,10 +287,7 @@ equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
-limit on the CPU); no diffusion, flow or changing shims together with
-several pools; compiled kernels
-for one exchanging pool and a semisolid one. BlochSim covers those and can be used
-through `mr.SignalModel`.
+limit on the CPU).
 
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim
 where it is installed.

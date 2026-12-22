@@ -32,7 +32,15 @@ from mrlang._compile import (  # noqa: E402
     build_runtime,
     host_target,
 )
-from mrlang._epg import CAPACITIES, DERIVATIVES, POOL_CAPACITIES, epg_form  # noqa: E402
+from mrlang._epg import (
+    CAPACITIES,
+    DERIVATIVES,
+    POOL_CAPACITIES,
+    POOL_KERNELS,
+    epg_form,
+)
+
+# noqa: E402
 from mrlang._linop import form  # noqa: E402
 
 
@@ -422,10 +430,16 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
     complex states, samples or basis coefficients; on a card also how many
     orders are kept in registers."""
     out = []
-    classes = [(group, sets) for group, sets in DERIVATIVES.items() if group != "pools"]
-    for pools in ("pools2", "pools1+semisolid", "pools2+semisolid"):
-        for group in (pools, pools + "+formed"):
-            classes.append((group, DERIVATIVES["pools"]))
+    classes = [
+        (group, sets) for group, sets in DERIVATIVES.items() if "pools" not in group
+    ]
+    for effects, held in POOL_KERNELS.items():
+        for pools in held:
+            forms = (
+                (effects, "+formed") if pools < "pools3" and not effects else (effects,)
+            )
+            for more in forms:
+                classes.append((pools + more, DERIVATIVES["pools" + effects]))
     for group, sets in classes:
         sizes = POOL_CAPACITIES if group.startswith("pools") else CAPACITIES
         sizes = (0,) if kind == "cpu" else sizes

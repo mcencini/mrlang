@@ -8,9 +8,10 @@ by a matrix exponential, and so do the transverse ones.  The exponentials are
 formed in double precision, once per distinct interval and voxel, with their
 derivatives; the kernel multiplies by them.
 
-For up to one exchanging pool and a semisolid one they are BlochSim's closed
-forms, in C++ (``runtime/pools.h``).  With more exchanging pools there is no
-closed form, and PyTorch's ``matrix_exp`` makes them, as in BlochSim.
+C++ makes them (``runtime/pools.h``): by BlochSim's closed forms for up to one
+exchanging pool and a semisolid one, and by a scaled series for more, where
+BlochSim calls PyTorch's ``matrix_exp``.  That stays here for devices without
+the C++ module, and as what it is tested against.
 """
 
 from __future__ import annotations
@@ -52,6 +53,32 @@ def carried(names) -> tuple[str, bool]:
             else f"{', '.join(stray)} without the fraction of its pool"
         )
     return letters, bound
+
+
+def pools_held(letters: str, bound: bool, moves: bool) -> tuple[str, bool, bool]:
+    """The kernels that such a tissue runs in, by the pools they have and
+    whether orders are damped and turn.  Tissue has pools to spare in some,
+    which ``completed`` leaves empty: compiled kernels for every combination
+    would be many, and an empty pool costs little beside the others."""
+    if len(letters) > 1:
+        moves |= len(letters) > 2
+        letters, bound = LETTERS[: 2 if len(letters) == 2 else 4], True
+    return letters, bound or moves, moves
+
+
+EMPTY = dict(fraction=0.0, exchange=0.0, T1=1000.0, T2=100.0, shift=0.0)
+
+
+def completed(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
+    """The tissue with the pools ``letters`` and ``bound``, empty where it has
+    none."""
+    more = {f"pool{x}_{what}": v for x in letters for what, v in EMPTY.items()}
+    if bound:
+        more |= {name: EMPTY[name.removeprefix("bound_")] for name in BOUND[:3]}
+    like = tissue["T1"]
+    return tissue | {
+        k: torch.full_like(like, v) for k, v in more.items() if k not in tissue
+    }
 
 
 def generators(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
@@ -106,6 +133,10 @@ def _line(A, rest, C):
     return torch.cat(parts, -1)[None]
 
 
+#: The numbers of exchanging pools, without and with a semisolid one, in C++.
+COMPILED = ((1, False), (0, True), (1, True), (2, True), (4, True))
+
+
 class _Problem(ctypes.Structure):
     """Mirrors ``Problem`` in runtime/pools.h."""
 
@@ -119,13 +150,13 @@ class _Problem(ctypes.Structure):
     ]
 
 
-def _in_closed_form(tissue, lengths, letters, bound, along=(), rates=False, grad=None):
+def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None):
     """The operators as ``operators`` returns them, with their derivatives
     along the directions ``along``; given ``grad``, that by them, the gradient by
-    the tissue ``(parts, properties, voxels)`` instead.  None where there is no
-    closed form."""
+    the tissue ``(parts, properties, voxels)`` instead.  None where C++ has no
+    such pools."""
     kind = tissue["T1"].device.type
-    lib = pools_library(kind) if len(letters) < 2 else None
+    lib = pools_library(kind) if (len(letters), bound) in COMPILED else None
     if lib is None:
         return None
     names = _properties(letters, bound)
@@ -200,7 +231,7 @@ def operators(
     entries per property in ``wrt``, zero for None."""
     one = torch.ones_like(tissue["T1"])
     along = [{} if name is None else {name: one} for name in wrt]
-    made = _in_closed_form(tissue, lengths, letters, bound, along)
+    made = _compiled(tissue, lengths, letters, bound, along)
     if made is not None:
         return made
     tissue = _inside(tissue)
@@ -270,7 +301,7 @@ def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
     last row for the rates they are the exponentials of, and their derivative
     along the directions ``along``, or None."""
     ways = [] if along is None else [along]
-    made = _in_closed_form(tissue, lengths, letters, bound, ways, rates=True)
+    made = _compiled(tissue, lengths, letters, bound, ways, rates=True)
     if made is not None:
         parts = made.unflatten(1, (1 + len(ways), -1))
         return parts[:, 0].contiguous(), parts[:, 1].contiguous() if ways else None
@@ -298,7 +329,7 @@ def back_to_tissue(tissue, lengths, letters: str, bound: bool, grad, along=None)
     derivative of the first while the tissue moves ``along``, and so is what is
     returned."""
     ways = [] if along is None else [along]
-    out = _in_closed_form(tissue, lengths, letters, bound, ways, rates=True, grad=grad)
+    out = _compiled(tissue, lengths, letters, bound, ways, rates=True, grad=grad)
     if out is not None:
         names = _properties(letters, bound)
         return {k: g for k, g in zip(names, out[-1], strict=True) if k in tissue}
