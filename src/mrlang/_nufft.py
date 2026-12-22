@@ -11,12 +11,14 @@ crop), with the transfer function computed once from the trajectory.
 from __future__ import annotations
 
 import ctypes
+import itertools
 import math
 import weakref
 from collections.abc import Sequence
 
 import torch
 
+from ._algebra import total
 from ._linop import (
     _DERIVED,
     FFT,
@@ -24,7 +26,6 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
-    Pad,
     _Adjoint,
 )
 from ._runtime import nufft_library
@@ -307,28 +308,66 @@ class NUFFT(LinearOperator):
                 torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
             )
 
+        # The doubled grid is never transformed.  Its frequencies fall into
+        # 2^d sets, even and odd along each axis, and each set is a transform
+        # at the image's own size of the image under a linear phase: BART's
+        # low-memory Toeplitz (linear phases, src/noncart/nufft.c) and what
+        # bartorch walks a set at a time (coset_shift and coset_normal in
+        # src/csrc/substitute/nufft_finufft.c).  The work is the same, the
+        # intermediate is the size of the image instead of 2^d times it.
         lead = len(self.ishape) - ndim
-        full = (*self.ishape[:lead], *big)
+        F = FFT(self.ishape, axes=tuple(range(lead, len(self.ishape))), centred=True)
+
+        def sets(T: torch.Tensor):
+            """(phase, T restricted to the set), for the 2^d sets."""
+            for bits in itertools.product((0, 1), repeat=ndim):
+                part = T
+                phase = torch.ones(self.spatial, dtype=torch.complex64, device=device)
+                for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                    dim = part.dim() - ndim + axis
+                    index = (torch.arange(n, device=device) * 2 + n % 2 + bit) % (2 * n)
+                    part = part.index_select(dim, index)
+                    r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
+                    ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
+                    shape = [1] * ndim
+                    shape[axis] = n
+                    phase = phase * ramp.reshape(shape)
+                yield phase, (part / 2**ndim).contiguous()
+
+        terms = []
         if self.basis is None:
-            middle = Diagonal(transfer(energy).real.contiguous(), full)
+            T = transfer(energy).real
+            for phase, part in sets(T):
+                D = Diagonal(phase, self.ishape)
+                terms.append(D.H @ F.H @ Diagonal(part, self.ishape) @ F @ D)
         else:
             # y_t = sum_b B[b, t] F_t x_b, so A^H A couples coefficients a and
             # b by the point-spread function of conj(B[a, t]) B[b, t].
             B = self.basis
             count = B.shape[0]
-            T = torch.empty((count, count, *big), dtype=B.dtype, device=device)
             energy = energy.reshape(B.shape[1], -1)
+            parts = [
+                torch.empty((count, count, *self.spatial), dtype=B.dtype, device=device)
+                for _ in range(2**ndim)
+            ]
+            phases = []
             for a in range(count):
                 for b in range(a, count):
                     pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
                     t = transfer(pair)
-                    T[a, b] = t if B.is_complex() else t.real
-                    if b > a:
-                        T[b, a] = T[a, b].conj()
-            middle = Mix(T, full, axis=lead - 1)
-        P = Pad(self.ishape, full)
-        F = FFT(full, axes=tuple(range(lead, len(full))), centred=True)
-        return P.H @ F.H @ middle @ F @ P
+                    t = t if B.is_complex() else t.real
+                    for i, (phase, part) in enumerate(sets(t)):
+                        parts[i][a, b] = part
+                        if b > a:
+                            parts[i][b, a] = part.conj()
+                        if a == 0 and b == 0:
+                            phases.append(phase)
+            for phase, part in zip(phases, parts, strict=True):
+                D = Diagonal(phase, self.ishape)
+                terms.append(D.H @ F.H @ Mix(part, self.ishape, axis=lead - 1) @ F @ D)
+        out = total([(1.0, term) for term in terms])
+        out._sets = True  # see _linop._product
+        return out
 
     #: A slab must divide the coil count: the library's plan is made for one
     #: batch size, and a shorter last slab would remake it every application.

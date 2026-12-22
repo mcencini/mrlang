@@ -133,38 +133,54 @@ def catalog() -> list[mr.LinearOperator]:
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centred=True)
         S = mr.Sampling(mask) @ F1
         ops.extend([S, S.H, S.N])
-        # Non-Cartesian with a temporal basis: the Toeplitz form with a matrix
-        # over the coefficients per point of the doubled grid.
-        small, big = (2,) * ndim, (4,) * ndim
+        # Non-Cartesian with a temporal basis: a frequency set of the
+        # Toeplitz form (see below) with a matrix over the coefficients per
+        # point of the set.
+        small = (2,) * ndim
         for make in (c, r):
-            T = make(2, 2, *big)
             for lead, maps in (((2,), None), ((2, 2), c(2, *small))):
+                shape = (*lead, *small)
                 axes = tuple(range(len(lead), len(lead) + ndim))
-                P = mr.Resize((*lead, *big), (*lead, *small))
-                F = mr.FFT((*lead, *big), axes=axes)
-                W = mr.Mix(T, F.oshape, axis=len(lead) - 1)
-                N = P.H @ F.H @ W @ F @ P
+                D = mr.Diagonal(c(*small), shape)
+                F = mr.FFT(shape, axes=axes)
+                W = mr.Mix(make(2, 2, *small), shape, axis=len(lead) - 1)
+                N = D.H @ F.H @ W @ F @ D
+                ops.append(N)
                 if maps is not None:
                     C = mr.Coils(maps, (2, *small))
-                    N = C.H @ N @ C
-                ops.append(N)
-    # Toeplitz normal operators (non-Cartesian A^H A without gridding): pad
-    # to the doubled grid, FFT, multiply by the transfer function, inverse
-    # FFT, crop; alone and between coil maps.  The transfer function is real
-    # (what mr.NUFFT produces) or complex.
+                    ops.append(C.H @ N @ C)
+    # Toeplitz normal operators (non-Cartesian A^H A without gridding), a
+    # frequency set at a time: a linear phase, FFT at the image's size, the
+    # set's part of the transfer function, inverse FFT, the phase taken off;
+    # alone and between coil maps.  The transfer function is real (what
+    # mr.NUFFT produces) or complex.
+    for ndim in (2, 3):
+        small = (2,) * ndim
+        for transfer in (c(*small), r(*small)):
+            D = mr.Diagonal(c(*small))
+            F = mr.FFT(small, axes=tuple(range(ndim)), centred=True)
+            ops.append(D.H @ F.H @ mr.Diagonal(transfer) @ F @ D)
+            # A batch (coils, frames) through the same transfer function.
+            Db = mr.Diagonal(c(*small), (2, *small))
+            Fb = mr.FFT((2, *small), axes=tuple(range(1, ndim + 1)), centred=True)
+            Nb = Db.H @ Fb.H @ mr.Diagonal(transfer, (2, *small)) @ Fb @ Db
+            ops.append(Nb)
+            for storage in (None, torch.bfloat16):
+                C = mr.Coils(c(2, *small), small, storage=storage)
+                ops.append(C.H @ Nb @ C)
+    # The same on the doubled grid, as someone would write it by hand: pad,
+    # FFT, transfer function, inverse FFT, crop.
     for ndim in (2, 3):
         small, big = (2,) * ndim, (4,) * ndim
         for transfer in (c(*big), r(*big)):
             P = mr.Resize(big, small)
             F = mr.FFT(big, axes=tuple(range(ndim)), centred=True)
             ops.append(P.H @ F.H @ mr.Diagonal(transfer) @ F @ P)
-            # A batch (coils, frames) through the same transfer function.
             Pb = mr.Resize((2, *big), (2, *small))
             Fb = mr.FFT((2, *big), axes=tuple(range(1, ndim + 1)), centred=True)
             ops.append(Pb.H @ Fb.H @ mr.Diagonal(transfer, (2, *big)) @ Fb @ Pb)
             for storage in (None, torch.bfloat16):
-                maps = c(2, *small)
-                C = mr.Coils(maps, small, storage=storage)
+                C = mr.Coils(c(2, *small), small, storage=storage)
                 ops.append(
                     C.H @ Pb.H @ Fb.H @ mr.Diagonal(transfer, (2, *big)) @ Fb @ Pb @ C
                 )
