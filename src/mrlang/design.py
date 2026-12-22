@@ -80,6 +80,9 @@ __all__ = [
     "verse",
     "min_time_verse",
     "Verse",
+    "gslider",
+    "hadamard",
+    "recursive_slr",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -1676,3 +1679,205 @@ def min_time_verse(
     if given.is_complex():
         shaped = shaped.to(given.dtype)
     return Verse(shaped, swept, played, shift, mean)
+
+
+def _played(waveform, dt: float, gamma: float, dtype: torch.dtype) -> torch.Tensor:
+    """A design in radians per sample as a pulse in tesla (pypulseqpp,
+    ``_play_slr`` with ``designed=True``)."""
+    return (torch.as_tensor(waveform) / (2.0 * math.pi * dt * gamma)).to(dtype)
+
+
+def _pulse_samples(duration: float, dt: float) -> int:
+    if not duration > 0.0 or not dt > 0.0:
+        raise ValueError("a pulse's duration and raster are positive")
+    samples = round(duration / dt)
+    if samples < 4:
+        raise ValueError("a pulse spans at least four samples of its raster")
+    return samples
+
+
+def gslider(
+    flip: float,
+    subslices: int,
+    subslice: int,
+    *,
+    duration: float,
+    dt: float = 1e-6,
+    time_bandwidth: float = 12.0,
+    phase: float = math.pi,
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    cancel_alpha_phase: bool = True,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A slab pulse with one sub-slice at another phase (gSlider: Setsompop
+    et al., MRM 79:141, 2018).
+
+    pypulseqpp's ``design_gslider`` and ``make_gslider_pulse`` (after SigPy's
+    ``dz_gslider_b``).  One pulse per sub-slice, combined across
+    acquisitions, resolves the slab into ``subslices`` sub-slices.
+
+    Parameters
+    ----------
+    flip : float
+        Flip angle of the slab, in rad; the design is exact for it.
+    subslices, subslice : int
+        How many sub-slices the slab has, and which one this pulse phases,
+        counted from the lowest frequency.
+    duration, dt : float
+        Length and raster of the pulse, in seconds; an even number of samples.
+    time_bandwidth : float
+        Of the whole slab.
+    phase : float
+        Phase of ``subslice`` relative to the rest of the slab, in rad.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex, in tesla.
+    """
+    from . import _slr
+
+    waveform = _slr.design_gslider(
+        _pulse_samples(duration, dt),
+        float(time_bandwidth),
+        int(subslices),
+        int(subslice),
+        flip_angle=float(flip),
+        phase=float(phase),
+        passband_ripple=float(passband_ripple),
+        stopband_ripple=float(stopband_ripple),
+        cancel_alpha_phase=bool(cancel_alpha_phase),
+    )
+    return _played(waveform, dt, gamma, dtype)
+
+
+def hadamard(
+    flip: float,
+    order: int,
+    row: int,
+    *,
+    duration: float,
+    dt: float = 1e-6,
+    time_bandwidth: float = 12.0,
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    cancel_alpha_phase: bool = True,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A slab pulse whose sub-bands carry the signs of a row of a Hadamard
+    matrix (Souza et al., J Comput Assist Tomogr 12:1026, 1988).
+
+    pypulseqpp's ``design_hadamard`` and ``make_hadamard_pulse`` (after
+    SigPy's ``dz_hadamard_b``).  Acquiring every row and combining the images
+    resolves the slab into ``order`` sub-slices; row 0 is the plain slab.
+
+    Parameters
+    ----------
+    flip : float
+        Flip angle of the slab, in rad; the design is exact for it.
+    order, row : int
+        Size of the matrix, a power of two, and the row that signs the
+        sub-bands, which are counted from the lowest frequency.
+    duration, dt : float
+        Length and raster of the pulse, in seconds; an even number of samples.
+    time_bandwidth : float
+        Of the whole slab.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex, in tesla.
+    """
+    from . import _slr
+
+    waveform = _slr.design_hadamard(
+        _pulse_samples(duration, dt),
+        float(time_bandwidth),
+        int(order),
+        int(row),
+        flip_angle=float(flip),
+        passband_ripple=float(passband_ripple),
+        stopband_ripple=float(stopband_ripple),
+        cancel_alpha_phase=bool(cancel_alpha_phase),
+    )
+    return _played(waveform, dt, gamma, dtype)
+
+
+def recursive_slr(
+    segments: int,
+    *,
+    duration: float,
+    dt: float = 1e-6,
+    time_bandwidth: float = 4.0,
+    spin_echo: bool = False,
+    refocusing_time_bandwidth: float = 8.0,
+    relaxation: float = 0.0,
+    use_mz: bool = True,
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    cancel_alpha_phase: bool = True,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+):
+    """A train of pulses that each excite the same transverse profile from
+    magnetisation that does not recover (hyperpolarised nuclei, segmented
+    acquisitions).
+
+    pypulseqpp's ``design_recursive_slr`` and ``make_recursive_slr_pulses``
+    (after SigPy's ``dz_recursive_rf``).  The flips grow to 90 degrees at the
+    last pulse, and with ``use_mz`` each pulse is solved against the
+    longitudinal profile the earlier ones left, so that the edges of the
+    slice hold across the train too.  Only Mz is carried between pulses: the
+    transverse magnetisation is taken to be spoiled.
+
+    Parameters
+    ----------
+    segments : int
+        Pulses in the train.
+    duration, dt : float
+        Length and raster of each pulse, in seconds.  The SLR core, which
+        ``time_bandwidth`` refers to, spans ``duration / 1.75``; a Blackman
+        taper fills the rest.
+    spin_echo : bool
+        Design the train around a refocusing pulse, which is returned too.
+    refocusing_time_bandwidth : float
+        Of that refocusing pulse.
+    relaxation : float
+        Longitudinal recovery between pulses, ``1 - exp(-TR / T1)``; ignored
+        with ``spin_echo``.
+
+    Returns
+    -------
+    tensor ``(segments, samples)``, complex, in tesla; with ``spin_echo`` a
+    pair of it and the refocusing pulse ``(samples,)``.
+    """
+    from . import _slr
+
+    if segments < 1:
+        raise ValueError("a train has at least one pulse")
+    samples = _pulse_samples(duration, dt)
+    window = 1.75
+    core = min(_slr.RECURSIVE_SAMPLES, max(8, 2 * round(samples / window / 2)))
+    pulses, refocusing = _slr.design_recursive_slr(
+        int(segments),
+        core,
+        float(time_bandwidth),
+        spin_echo=bool(spin_echo),
+        refocusing_tbw=float(refocusing_time_bandwidth),
+        window=window,
+        cancel_alpha_phase=bool(cancel_alpha_phase),
+        relaxation=float(relaxation),
+        use_mz=bool(use_mz),
+        passband_ripple=float(passband_ripple),
+        stopband_ripple=float(stopband_ripple),
+    )
+    train = torch.stack(
+        [
+            _played(_slr._resampled(pulses[:, j], samples), dt, gamma, dtype)
+            for j in range(segments)
+        ]
+    )
+    if not spin_echo:
+        return train
+    return train, _played(_slr._resampled(refocusing, samples), dt, gamma, dtype)

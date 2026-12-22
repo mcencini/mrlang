@@ -332,7 +332,8 @@ What changed in the copy:
 | Equiripple filters (`"pm"`, `"min"`, `"max"`) | `scipy.signal.remez` | not here yet: they need the Parks-McClellan exchange |
 | Root-flip search | `std::thread`, compares peaks as they are | OpenMP; peaks within 1e-9 of each other are a tie and the lower pattern wins |
 | FFT in the search | product on `std::complex` | the product written out on real and imaginary parts: same digits, five times faster with GCC 12 and 13 |
-| Slab, gSlider, Hadamard, recursive and B1-selective designs | there | not copied yet |
+| gSlider, Hadamard and recursive designs | there | copied (next section) |
+| B1-selective design | there | not copied yet |
 
 The tie rule matters because a set of flips and its complement give a pulse
 and its mirror image in time, whose peaks differ by rounding alone (1e-11
@@ -371,8 +372,31 @@ by their arguments.
 
 Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
 `check_sar` over 10 s and 6 minutes), the equiripple filters, and the other
-pulse families (gSlider, Hadamard, B1-selective, adiabatic, parallel
-transmit).
+pulse families (B1-selective, multiband, spectral-spatial, adiabatic,
+parallel transmit).
+
+## Slabs in sub-slices, and trains with one profile
+
+Three more designs from pypulseqpp's `_slr.py` (after SigPy's `dz_gslider_b`,
+`dz_hadamard_b` and `dz_recursive_rf`), copied whole; they need the
+least-squares filter only, so none waits for the equiripple filters:
+
+```python
+b1 = mr.design.gslider(math.pi / 2, 5, 2, duration=6e-3, dt=4e-6)    # sub-slice 2 of 5 at pi
+b1 = mr.design.hadamard(math.pi / 2, 4, 3, duration=6e-3, dt=4e-6)   # row 3 of a 4 x 4 matrix
+train = mr.design.recursive_slr(5, duration=4e-3, dt=4e-6)           # (5, 1000): same signal each
+```
+
+| Here | From pypulseqpp | Checked |
+| --- | --- | --- |
+| `gslider` | `design_gslider`, `make_gslider_pulse` | 168 designs equal to 1.5e-14; the chosen sub-slice comes out opposite in phase to the others, excitation above 0.98 in the slab and below 0.02 outside |
+| `hadamard` | `design_hadamard`, `make_hadamard_pulse` | 87 designs equal to 6e-13; the sub-bands carry the signs of the four rows of a 4 x 4 matrix, at most 0.058 outside the slab |
+| `recursive_slr` | `design_recursive_slr`, `make_recursive_slr_pulses` | 24 trains equal to 2e-8; five pulses each excite 0.447 (1 / sqrt 5) of the magnetisation within 0.015 across the slice |
+
+SciPy's `hilbert` and `hadamard` are written out in NumPy (`_analytic`,
+`_hadamard`).  The B1-selective, multiband, spectral-spatial and 2-D
+selective pulses of pypulseqpp build Pulseq events around these designs and
+are not copied yet.
 
 ## VERSE: trading peak B1 against time
 

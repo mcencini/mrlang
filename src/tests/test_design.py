@@ -1229,3 +1229,111 @@ def test_gradient_limit_along_the_path():
         mr.design.traj_to_grad(k, max_grad=limit[:10], max_slew=150.0)
     with pytest.raises(ValueError, match="positive"):
         mr.design.traj_to_grad(k, max_grad=limit * 0.0, max_slew=150.0)
+
+
+def slab_profile(b1, dt, band, parts):
+    """The rephased transverse magnetisation a slab pulse leaves, averaged
+    over the middle of each of `parts` equal sub-bands, and the largest
+    outside the slab."""
+    freqs = torch.linspace(-1.2 * band, 1.2 * band, 481, dtype=torch.float64)
+    alpha, beta = spinors(b1, dt, freqs)
+    # The rephasing lobe after the pulse undoes the phase of its second half.
+    rephased = torch.exp(-2j * math.pi * freqs * len(b1) * dt / 2.0)
+    transverse = 2.0 * alpha.conj() * beta * rephased
+    means = []
+    for j in range(parts):
+        low = (-0.5 + (j + 0.25) / parts) * band
+        high = (-0.5 + (j + 0.75) / parts) * band
+        means.append(transverse[(freqs > low) & (freqs < high)].mean())
+    return torch.stack(means), float(transverse[freqs.abs() > 0.62 * band].abs().max())
+
+
+@pytest.mark.parametrize("subslice", [0, 1, 2])
+def test_gslider_phases_one_sub_slice(subslice):
+    duration, dt, time_bandwidth = 6e-3, 4e-6, 12.0
+    b1 = mr.design.gslider(
+        math.pi / 2.0, 3, subslice, duration=duration, dt=dt, time_bandwidth=12.0
+    )
+    assert b1.shape == (1500,)
+    means, outside = slab_profile(b1, dt, time_bandwidth / duration, 3)
+    # A full excitation everywhere in the slab, none outside.
+    assert float(means.abs().min()) > 0.98 and outside < 0.02
+    # The chosen sub-slice is opposite in phase to the other two.
+    others = [j for j in range(3) if j != subslice]
+    for other in others:
+        turned = torch.angle(means[subslice] / means[other]).abs()
+        assert float(turned) == pytest.approx(math.pi, abs=0.3)
+    assert float(torch.angle(means[others[0]] / means[others[1]]).abs()) < 0.3
+
+
+def test_hadamard_signs_the_sub_bands():
+    duration, dt, time_bandwidth = 6e-3, 4e-6, 12.0
+    rows = [[1, 1, 1, 1], [1, -1, 1, -1], [1, 1, -1, -1], [1, -1, -1, 1]]
+    for row, signs in enumerate(rows):
+        b1 = mr.design.hadamard(
+            math.pi / 2.0, 4, row, duration=duration, dt=dt, time_bandwidth=12.0
+        )
+        means, outside = slab_profile(b1, dt, time_bandwidth / duration, 4)
+        # Sub-bands of alternating sign leak most: 0.058 for row 1.
+        assert float(means.abs().min()) > 0.98 and outside < 0.07
+        relative = (means / means[0]).real
+        assert [round(float(value)) for value in relative] == signs
+
+
+def test_recursive_train_excites_the_same_signal_every_time():
+    dt = 4e-6
+    train = mr.design.recursive_slr(5, duration=4e-3, dt=dt, time_bandwidth=4.0)
+    assert train.shape == (5, 1000)
+    freqs = torch.linspace(-300.0, 300.0, 25, dtype=torch.float64)
+    longitudinal = torch.ones(25, dtype=torch.float64)
+    signals, peaks = [], []
+    for pulse in train:
+        alpha, beta = spinors(pulse, dt, freqs)
+        signals.append(longitudinal * (2.0 * alpha.conj() * beta).abs())
+        longitudinal = longitudinal * (alpha.abs() ** 2 - beta.abs() ** 2)
+        peaks.append(float(pulse.abs().max()))
+    signals = torch.stack(signals)
+    # A fifth of the magnetisation's energy each: 1 / sqrt(5) = 0.447.
+    assert float((signals - 5.0**-0.5).abs().max()) < 0.015
+    assert peaks == sorted(peaks)
+    # The last pulse uses up nearly all that is left (0.12 at most remains).
+    assert float(longitudinal.abs().max()) < 0.15
+    # Around a refocusing pulse, which comes back too.
+    train, refocusing = mr.design.recursive_slr(
+        3, duration=4e-3, dt=dt, time_bandwidth=4.0, spin_echo=True
+    )
+    assert train.shape == (3, 1000) and refocusing.shape == (1000,)
+    with pytest.raises(ValueError, match="at least one"):
+        mr.design.recursive_slr(0, duration=4e-3, dt=dt)
+
+
+def test_slab_and_train_designs_are_pypulseqpps():
+    pytest.importorskip("pypulseqpp")
+    from pypulseqpp import _slr as theirs
+
+    scale = 2.0 * math.pi * 4e-6 * mr.design.GAMMA
+    ours = mr.design.gslider(1.2, 5, 3, duration=2e-3, dt=4e-6, time_bandwidth=16.0)
+    reference = theirs.design_gslider(500, 16.0, 5, 3, flip_angle=1.2)
+    assert torch.allclose(
+        ours * scale, torch.as_tensor(reference), rtol=1e-9, atol=1e-12
+    )
+    ours = mr.design.hadamard(1.2, 8, 5, duration=2e-3, dt=4e-6, time_bandwidth=16.0)
+    reference = theirs.design_hadamard(500, 16.0, 8, 5, flip_angle=1.2)
+    assert torch.allclose(
+        ours * scale, torch.as_tensor(reference), rtol=1e-9, atol=1e-12
+    )
+    # 1000 samples: a core of 256, resampled, as make_recursive_slr_pulses.
+    ours = mr.design.recursive_slr(4, duration=4e-3, dt=4e-6, relaxation=0.05)
+    reference, _ = theirs.design_recursive_slr(4, 256, 4.0, relaxation=0.05)
+    for j in range(4):
+        resampled = torch.as_tensor(theirs._resampled(reference[:, j], 1000))
+        assert torch.allclose(ours[j] * scale, resampled, rtol=1e-6, atol=1e-9)
+
+
+def test_what_is_not_a_slab_pulse():
+    with pytest.raises(ValueError, match="subslice"):
+        mr.design.gslider(1.0, 3, 3, duration=4e-3, dt=4e-6)
+    with pytest.raises(ValueError, match="power of two"):
+        mr.design.hadamard(1.0, 3, 0, duration=4e-3, dt=4e-6)
+    with pytest.raises(ValueError, match="narrower than their transitions"):
+        mr.design.gslider(1.0, 8, 0, duration=4e-3, dt=4e-6, time_bandwidth=8.0)

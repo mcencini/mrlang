@@ -206,6 +206,10 @@ NOMINAL_FLIP = {"ex": np.pi / 2.0, "sat": np.pi / 2.0, "se": np.pi, "inv": np.pi
 #: Most flippable roots the exhaustive search accepts (``2**20`` pulses).
 MAX_ROOT_FLIP_CANDIDATES = 20
 
+#: Longest core of a recursive train's design: longer ones are resampled
+#: (pypulseqpp, ``RECURSIVE_SAMPLES``).
+RECURSIVE_SAMPLES = 256
+
 #: Longest root-flipped design: longer pulses are designed at this many
 #: samples and resampled, since root finding costs the cube of the length.
 ROOT_FLIP_SAMPLES = 256
@@ -414,3 +418,413 @@ def _design(
             time_bandwidth_product,
         )
     return _beta_to_rf(scale * beta, cancel_alpha_phase)
+
+
+# ---------------------------------------------------------------------------
+# Slabs divided into sub-slices (gSlider, Hadamard) and trains of pulses with
+# one transverse profile: copied from pypulseqpp's ``_slr.py``, which derives
+# them from SigPy's ``dz_gslider_b``, ``dz_hadamard_b`` and
+# ``dz_recursive_rf``.  Two SciPy routines are written out (``_analytic``,
+# ``_hadamard``); the Blackman window is NumPy's.
+
+
+def _analytic(x: np.ndarray) -> np.ndarray:
+    """The analytic signal of real ``x`` (SciPy's ``hilbert``)."""
+    n = x.size
+    weight = np.zeros(n)
+    if n % 2 == 0:
+        weight[0] = weight[n // 2] = 1.0
+        weight[1 : n // 2] = 2.0
+    else:
+        weight[0] = 1.0
+        weight[1 : (n + 1) // 2] = 2.0
+    return np.fft.ifft(np.fft.fft(x) * weight)
+
+
+def _hadamard(order: int) -> np.ndarray:
+    """Sylvester's Hadamard matrix of a power-of-two ``order`` (SciPy's
+    ``hadamard``)."""
+    matrix = np.array([[1]])
+    while matrix.shape[0] < order:
+        matrix = np.block([[matrix, matrix], [matrix, -matrix]])
+    return matrix
+
+
+def _to_baseband(h: np.ndarray, shift: int) -> np.ndarray:
+    """Keep the positive-frequency band of real ``h`` and move it from ``shift`` to DC.
+
+    ``shift`` is in cycles per ``h.size`` samples.
+    """
+    n = h.size
+    carrier = np.exp(-1j * 2.0 * np.pi / n * shift * np.arange(n)) / 2.0
+    return _analytic(np.real(h)) * carrier * np.exp(-1j * np.pi / n * shift)
+
+
+def _large_tip(beta: np.ndarray, flip_angle: float, cancel_alpha_phase: bool):
+    """Return the pulse tipping by ``flip_angle`` where ``|beta|`` is one."""
+    return _beta_to_rf(np.sin(flip_angle / 2) * beta, cancel_alpha_phase)
+
+
+def _check_slab(n: int, tbw: float, d1: float, d2: float, subbands: int) -> float:
+    """Validate a sub-band design and return its fractional transition width.
+
+    Raises ``ValueError`` if the slab, shifted to ``n // 4`` cycles per ``n``
+    samples, would reach DC or Nyquist, or if a sub-band is no wider than a
+    transition.
+    """
+    _check_design(n, tbw, d1, d2)
+    transition = _dinf(d1, d2) / tbw
+    if (1.0 + transition) * tbw / 2.0 >= n // 4:
+        raise ValueError(
+            f"a time-bandwidth product of {tbw} does not fit {n} samples; "
+            "lengthen the pulse or lower it"
+        )
+    if tbw / subbands <= _dinf(d1, d2):
+        raise ValueError(
+            f"{subbands} sub-slices of a time-bandwidth product of {tbw} are "
+            "narrower than their transitions; raise it above "
+            f"{_dinf(d1, d2) * subbands:.1f}"
+        )
+    return transition
+
+
+def _gslider_beta(n, tbw, g, subslice, d1, d2, ftw, phase):
+    """Return the gSlider beta: ``subslice``, in the design's band order, at
+    ``phase``."""
+    tilt = np.exp(1j * phase)
+    if g == 1:
+        beta = _least_squares(n, tbw, d1, d2)
+    elif g % 2 and subslice == g // 2:
+        # The centred sub-slice is at DC already: a notch and the band it
+        # leaves, designed together and summed with the band's phase.
+        bands = np.asarray(
+            [
+                0,
+                (1 / g - ftw) * tbw / 2,
+                (1 / g + ftw) * tbw / 2,
+                (1 - ftw) * tbw / 2,
+                (1 + ftw) * tbw / 2,
+                n / 2,
+            ]
+        ) / (n / 2)
+        weight = [1.0, 1.0, d1 / d2]
+        beta = _firls(n, bands, [0, 0, 1, 1, 0, 0], weight) + tilt * _firls(
+            n, bands, [1, 1, 0, 0, 0, 0], weight
+        )
+    else:
+        # Off-centre sub-slices are designed one-sided about ``shift`` and
+        # brought down to DC, so the band can carry a complex weight.
+        shift = n // 4
+        centre = shift + (subslice + 0.5 - g / 2) * tbw / g
+        half, edge = tbw / g / 2, ftw * tbw / 2
+        left = [shift - (1 + ftw) * tbw / 2, shift - (1 - ftw) * tbw / 2]
+        right = [shift + (1 - ftw) * tbw / 2, shift + (1 + ftw) * tbw / 2]
+        if 0 < subslice < g - 1:
+            inner = [
+                centre - half - edge,
+                centre - half + edge,
+                centre + half - edge,
+                centre + half + edge,
+            ]
+            notch, sub = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0], [0, 0, 0, 0, 1, 1, 0, 0, 0, 0]
+            weight = [d1 / d2, 1, 1, 1, d1 / d2]
+        elif subslice == 0:
+            inner = [centre + half - edge, centre + half + edge]
+            notch, sub = [0, 0, 0, 0, 1, 1, 0, 0], [0, 0, 1, 1, 0, 0, 0, 0]
+            weight = [d1 / d2, 1, 1, d1 / d2]
+        else:
+            inner = [centre - half - edge, centre - half + edge]
+            notch, sub = [0, 0, 1, 1, 0, 0, 0, 0], [0, 0, 0, 0, 1, 1, 0, 0]
+            weight = [d1 / d2, 1, 1, d1 / d2]
+        bands = np.asarray([0, *left, *inner, *right, n / 2]) / (n / 2)
+        beta = _to_baseband(
+            _firls(n, bands, notch, weight), shift
+        ) + tilt * _to_baseband(_firls(n, bands, sub, weight), shift)
+    return beta
+
+
+def _hadamard_beta(n, tbw, encode, d1, d2, ftw):
+    """Return the slab beta whose sub-bands, in the design's band order,
+    ``encode`` signs."""
+    encode = np.asarray(encode)
+    order = encode.size
+    if np.all(encode == 1):
+        return _least_squares(n, tbw, d1, d2)
+    shift = n // 4
+    half, edge = tbw / order / 2, ftw * tbw / 2
+    # Neighbouring sub-bands of one sign merge into one band with no
+    # transition between them.
+    bands, desired, weight = [0.0, shift - (1 + ftw) * tbw / 2], [0, 0], [d1 / d2]
+    for k in range(order):
+        centre = shift + (k + 0.5 - order / 2) * tbw / order
+        if k == 0 or encode[k] != encode[k - 1]:
+            bands.append(centre - half + edge)
+            desired.append(encode[k])
+        if k == order - 1 or encode[k] != encode[k + 1]:
+            bands.append(centre + half - edge)
+            desired.append(encode[k])
+            weight.append(1.0)
+    bands += [shift + (1 + ftw) * tbw / 2, n / 2]
+    desired += [0, 0]
+    weight.append(d1 / d2)
+    bands = np.asarray(bands) / (n / 2)
+    desired = np.asarray(desired)
+    positive = _firls(n, bands, (desired > 0).astype(float), weight)
+    negative = _firls(n, bands, (desired < 0).astype(float), weight)
+    beta = _to_baseband(positive - negative, shift)
+    return beta
+
+
+def design_gslider(
+    n: int,
+    time_bandwidth_product: float,
+    num_subslices: int,
+    subslice: int,
+    *,
+    flip_angle: float,
+    phase: float = np.pi,
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    cancel_alpha_phase: bool = True,
+) -> np.ndarray:
+    """Return a gSlider pulse in radians per sample: ``subslice`` at ``phase``.
+
+    Derived from SigPy's ``dz_gslider_b``. Sub-slices are counted from the
+    lowest frequency; ``phase`` (rad) is relative to the rest of the slab.
+
+    Parameters
+    ----------
+    n : int
+        Samples in the pulse; even and at least 8.
+    time_bandwidth_product : float
+        Time-bandwidth product of the whole slab.
+    num_subslices : int
+        Sub-slices the slab is divided into.
+    subslice : int
+        Which one this pulse phases, counted from 0 at the lowest frequency.
+    flip_angle : float
+        Flip angle of the slab, in radians.
+    phase : float, default=numpy.pi
+        Phase of ``subslice`` relative to the rest of the slab, in radians.
+    passband_ripple, stopband_ripple : float, default=0.01
+        Ripple of the underlying filter design.
+    cancel_alpha_phase : bool, default=True
+        Remove the alpha phase from the waveform.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``n`` complex samples, in radians per sample.
+
+    Raises
+    ------
+    ValueError
+        If ``subslice`` is outside ``[0, num_subslices)``, if ``n``, the
+        ripples or the time-bandwidth product are out of range, or if the
+        sub-slices are no wider than a transition.
+    """
+    g = int(num_subslices)
+    if g < 1 or not 0 <= subslice < g:
+        raise ValueError(f"subslice must lie in [0, {g}), got {subslice}")
+    tbw, d1, d2 = float(time_bandwidth_product), passband_ripple, stopband_ripple
+    ftw = _check_slab(n, tbw, d1, d2, g)
+    # The design's bands run opposite to the frequency the pulse selects.
+    beta = _gslider_beta(n, tbw, g, g - 1 - subslice, d1, d2, ftw, phase)
+    return _large_tip(beta, flip_angle, cancel_alpha_phase)
+
+
+def design_hadamard(
+    n: int,
+    time_bandwidth_product: float,
+    order: int,
+    row: int,
+    *,
+    flip_angle: float,
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    cancel_alpha_phase: bool = True,
+) -> np.ndarray:
+    """Return a slab pulse in radians per sample, sub-bands signed by a Hadamard row.
+
+    Derived from SigPy's ``dz_hadamard_b``. Row 0 is the plain slab; sub-bands
+    are counted from the lowest frequency.
+
+    Parameters
+    ----------
+    n : int
+        Samples in the pulse; even and at least 8.
+    time_bandwidth_product : float
+        Time-bandwidth product of the whole slab.
+    order : int
+        Size of the Hadamard matrix, a power of two, which is also the
+        sub-bands the slab is divided into.
+    row : int
+        Which row of it signs the sub-bands, counted from 0.
+    flip_angle : float
+        Flip angle of the slab, in radians.
+    passband_ripple, stopband_ripple : float, default=0.01
+        Ripple of the underlying filter design.
+    cancel_alpha_phase : bool, default=True
+        Remove the alpha phase from the waveform.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``n`` complex samples, in radians per sample.
+
+    Raises
+    ------
+    ValueError
+        If ``order`` is not a power of two, if ``row`` is outside
+        ``[0, order)``, if ``n``, the ripples or the time-bandwidth product
+        are out of range, or if the sub-bands are no wider than a transition.
+    """
+    if order < 1 or order & (order - 1):
+        raise ValueError(f"order must be a power of two, got {order}")
+    if not 0 <= row < order:
+        raise ValueError(f"row must lie in [0, {order}), got {row}")
+    tbw, d1, d2 = float(time_bandwidth_product), passband_ripple, stopband_ripple
+    ftw = _check_slab(n, tbw, d1, d2, order)
+    # The design's bands run opposite to the frequency the pulse selects.
+    beta = _hadamard_beta(n, tbw, _hadamard(order)[row][::-1], d1, d2, ftw)
+    return _large_tip(beta, flip_angle, cancel_alpha_phase)
+
+
+def _centred(transform, values):
+    return np.fft.fftshift(transform(np.fft.ifftshift(values)))
+
+
+def design_recursive_slr(
+    n_segments: int,
+    n: int,
+    time_bandwidth_product: float,
+    *,
+    spin_echo: bool = False,
+    refocusing_tbw: float = 8.0,
+    zero_pad: int = 4,
+    window: float = 1.75,
+    cancel_alpha_phase: bool = True,
+    relaxation: float = 0.0,
+    use_mz: bool = True,
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+):
+    """Return SLR pulses, in radians per sample, that each leave the same
+    transverse profile.
+
+    Only Mz is carried between segments, so transverse magnetisation is
+    assumed spoiled. The flips grow to 90 degrees at the last segment; with
+    ``use_mz`` every beta is solved against the longitudinal profile the
+    earlier pulses left, so the slice profile holds across segments too.
+    ``relaxation`` is the recovery between segments, ``1 - exp(-segment_tr /
+    t1)``, and is ignored with ``spin_echo``. Derived from SigPy's
+    ``dz_recursive_rf``.
+
+    Parameters
+    ----------
+    n_segments : int
+        Segments the train holds.
+    n : int
+        Samples in each pulse's core; even and at least 8.
+    time_bandwidth_product : float
+        Time-bandwidth product of the designed profile.
+    spin_echo : bool, default=False
+        Design the train around a refocusing pulse, which also takes
+        ``relaxation`` out of the solution.
+    refocusing_tbw : float, default=8.0
+        Time-bandwidth product of that refocusing pulse.
+    zero_pad : int, default=4
+        Padding factor the profiles are solved over.
+    window : float, default=1.75
+        Pulse length in cores, the excess being the Blackman taper.
+    cancel_alpha_phase : bool, default=True
+        Remove the alpha phase from each waveform.
+    relaxation : float, default=0.0
+        Longitudinal recovery between segments, ``1 - exp(-segment_tr / t1)``.
+    use_mz : bool, default=True
+        Solve each beta against the longitudinal profile the earlier pulses
+        left, rather than against the nominal one.
+    passband_ripple, stopband_ripple : float, default=0.01
+        Ripple of the underlying filter design.
+
+    Returns
+    -------
+    pulses : numpy.ndarray
+        One column per segment, in radians per sample: an ``n``-sample core plus
+        ``round((window - 1) * n)`` samples of Blackman taper split either side.
+    refocusing : numpy.ndarray or None
+        The spin-echo refocusing pulse over the same samples, or None.
+    """
+    fft = lambda values: _centred(np.fft.fft, values)  # noqa: E731
+    ifft = lambda values: _centred(np.fft.ifft, values)  # noqa: E731
+    length = int(zero_pad * n)
+    pad = (length - n) // 2
+    d1, d2 = passband_ripple, stopband_ripple
+
+    if spin_echo:
+        scale, d1se, d2se = _calc_ripples("se", d1, d2)
+        b_ref = np.zeros(length, dtype=np.complex128)
+        b_ref[pad : pad + n] = scale * _least_squares(n, refocusing_tbw, d1se, d2se)
+        rf_ref = _beta_to_rf(b_ref, False)
+        bref = fft(b_ref)
+        bref /= np.abs(bref).max()
+        bref_mag = np.abs(bref)
+        aref_mag = np.abs(np.sqrt(1 - bref_mag**2))
+        flip_ref = 2 * np.arcsin(bref_mag[length // 2])
+
+    flips = np.zeros(n_segments)
+    flips[-1] = np.pi / 2
+    for jj in range(n_segments - 2, -1, -1):
+        shrink = np.cos(flip_ref) if spin_echo else 1.0
+        flips[jj] = np.arctan(shrink * np.sin(flips[jj + 1]))
+
+    core = round((window - 1) * n)
+    taper = np.blackman(core)
+    shape = np.concatenate((taper[: core // 2], np.ones(n), taper[core // 2 :]))
+    left = (length - shape.size) // 2
+    windowed = np.zeros(length)
+    windowed[left : left + shape.size] = shape
+
+    beta = np.zeros((length, n_segments), dtype=np.complex128)
+    rf = np.zeros((length, n_segments), dtype=np.complex128)
+    beta[pad : pad + n, 0] = _least_squares(n, time_bandwidth_product, d1, d2)
+    spectrum = fft(beta[:, 0]) * np.exp(
+        -1j * np.pi / length * np.arange(-length / 2, length / 2)
+    )
+    beta[:, 0] = ifft(spectrum / np.abs(spectrum).max()) * np.sin(flips[0] / 2)
+    alpha = _beta_to_alpha(beta[:, 0])
+    if cancel_alpha_phase:
+        beta[:, 0] = np.fft.ifft(
+            np.fft.fft(beta[:, 0]) * np.exp(-1j * np.angle(np.fft.fft(alpha[::-1])))
+        )
+    beta[:, 0] *= windowed
+    rf[:, 0] = _beta_to_rf(beta[:, 0], False)
+    B = fft(beta[:, 0])
+    A = fft(_beta_to_alpha(beta[:, 0]))
+    wanted = 2 * A * np.conj(B) * bref**2 if spin_echo else 2 * np.conj(A) * B
+
+    mz = np.ones(length, dtype=np.complex128)
+    for jj in range(1, n_segments):
+        if spin_echo:
+            mz = mz * (1 - 2 * (np.abs(A * bref_mag) ** 2 + np.abs(aref_mag * B) ** 2))
+        else:
+            mz = mz * (1 - 2 * np.abs(B) ** 2) * (1 - relaxation) + relaxation
+        if use_mz:
+            # |Mxy| = |Mz 2 a b| with |a| = sqrt(1 - |b|^2): a quadratic in |b|^2.
+            gain = 4 * (bref_mag**4 if spin_echo else 1.0) * mz**2
+            # 0 / 0 where the earlier pulses left nothing: no beta there.
+            with np.errstate(invalid="ignore", divide="ignore"):
+                root = np.real(np.sqrt(gain**2 - 4 * gain * np.abs(wanted) ** 2))
+                magnitude = np.sqrt((-gain + root) / (-2 * gain))
+            magnitude[np.isnan(magnitude)] = 0.0
+            A = fft(_beta_to_alpha(ifft(magnitude)))
+            B = wanted / (2 * np.conj(A) * mz)
+        else:
+            B = B * np.sin(flips[jj] / 2) / np.sin(flips[jj - 1] / 2)
+        beta[:, jj] = ifft(B) * windowed
+        B = fft(beta[:, jj])
+        A = fft(_beta_to_alpha(beta[:, jj]))
+        rf[:, jj] = _beta_to_rf(beta[:, jj], False)
+
+    keep = slice(left, left + shape.size)
+    return rf[keep], (rf_ref[keep] if spin_echo else None)

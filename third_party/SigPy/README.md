@@ -14,3 +14,4 @@ derives from SigPy, and through SigPy from John Pauly's `rf_tools`:
 | `_beta_to_alpha`, `_alpha_beta_to_rf`, `_beta_to_rf` | `sigpy.mri.rf.slr` (`b2a`, `ab2rf`, `b2rf`) |
 | `_root_flip` and the search in `runtime/design/slr.h` | `sigpy.mri.rf.slr.root_flip` |
 | `_leja` | `sigpy.util.leja` |
+| `design_gslider`, `design_hadamard`, `design_recursive_slr` | `sigpy.mri.rf.slr` (`dz_gslider_b`, `dz_hadamard_b`, `dz_recursive_rf`) |
