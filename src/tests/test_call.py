@@ -184,3 +184,57 @@ def test_an_operator_that_has_run_can_be_copied(name):
     for other in copies:
         assert "_plans" not in other.__dict__
         assert torch.equal(other(x), want)
+
+
+def test_a_function_of_a_library_by_its_signature():
+    from mrlang._runtime import solver_library
+
+    library = solver_library("cpu")
+    if library is None:
+        pytest.skip("the solvers are not built")
+    fast = _call.function("cpu_adam", library.mrlang_cpu_adam)
+    numbers = (5, 0, 0.9, 0.999, 0.1, 1e-8, 1, 1)
+    runs = []
+    for call in (fast, library.mrlang_cpu_adam):
+        x, m, v = torch.ones(5), torch.zeros(5), torch.zeros(5)
+        g = torch.arange(5.0)
+        arrays = [x, m, v, g, g]
+        if call is not fast:
+            arrays = [a.data_ptr() for a in arrays]
+        assert call(*arrays, *numbers) is None
+        runs.append((x, m, v))
+    assert all(torch.equal(a, b) for a, b in zip(*runs, strict=True))
+    # Nothing runs unless every argument can be read.
+    x, m, v = runs[0]
+    kept = x.clone()
+    for wrong, error in (
+        ((x, m, v, g), TypeError),
+        ((x, m, v, g, "g", *numbers), AttributeError),
+        ((x, m, v, g, g, 5.5, *numbers[1:]), TypeError),
+        ((x, m, v, g, g, 5, 2**40, *numbers[2:]), OverflowError),
+        ((x, m, v, g, g, 5, 0, "b", *numbers[3:]), TypeError),
+    ):
+        with pytest.raises(error):
+            fast(*wrong)
+    assert torch.equal(x, kept)
+    with pytest.raises(KeyError):
+        _call.extension().function("no such", 0)
+
+
+def test_a_launch_is_made_of_what_it_can_use():
+    make = _call.extension().Launch
+    words, dtype = (0, 0, 0, 4, 1) * 2, torch.complex64
+    rest = ((4,), dtype, -1, {}, 0, 0, None)
+    make(((0, words, 5, (4,)),), *rest)
+    for stages, error in (
+        ((), ValueError),
+        (((0, words, 9, (4,)),), ValueError),
+        (((0, words, 5),), IndexError),
+        (((0, list(words), 5, (4,)),), TypeError),
+        (((0, (*words[:-1], "1"), 5, (4,)),), TypeError),
+        ([], TypeError),
+    ):
+        with pytest.raises(error):
+            make(stages, *rest)
+    with pytest.raises(TypeError):
+        make()

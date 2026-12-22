@@ -2,17 +2,20 @@
 ; list lacks is a link error on Windows.
 LIBRARY python3.dll
 EXPORTS
-    PyArg_ParseTuple
-    PyDict_Type DATA
+    PyCMethod_New
     PyErr_Format
     PyErr_NoMemory
     PyErr_Occurred
+    PyErr_SetObject
     PyErr_SetString
     PyEval_RestoreThread
     PyEval_SaveThread
+    PyExc_KeyError DATA
+    PyExc_OverflowError DATA
     PyExc_RuntimeError DATA
     PyExc_TypeError DATA
     PyExc_ValueError DATA
+    PyFloat_AsDouble
     PyLong_AsLong
     PyLong_AsLongLong
     PyLong_AsVoidPtr
@@ -27,9 +30,10 @@ EXPORTS
     PyTuple_GetItem
     PyTuple_Pack
     PyTuple_Size
-    PyTuple_Type DATA
     PyType_FromSpec
+    PyType_GetFlags
     PyType_GetSlot
+    PyUnicode_CompareWithASCIIString
     PyUnicode_InternFromString
     _Py_Dealloc
     _Py_NoneStruct DATA

@@ -94,6 +94,20 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
     )
 
 
+def function(name: str, fn):
+    """``fn``, a function of a loaded library, without ctypes.  Its signature is
+    the one of ``name`` in the list of runtime/python/call.cpp.  Where that
+    takes the address of an array, the tensor can be given."""
+    fast = extension()
+    if fast is not None:
+        return fast.function(name, _address(fn))
+
+    def call(*args):
+        return fn(*[a.data_ptr() if isinstance(a, torch.Tensor) else a for a in args])
+
+    return call
+
+
 def _address(fn) -> int:
     return ctypes.cast(fn, ctypes.c_void_p).value
 
