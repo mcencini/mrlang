@@ -1,9 +1,8 @@
 """The algebra of linear operators, against the matrices of the operators."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -125,7 +124,8 @@ def test_what_the_algebra_knows_is_not_computed():
     assert isinstance(E - E, mr.Zero) and isinstance(0 * E, mr.Zero)
     assert isinstance(E @ mr.Zero(shape), mr.Zero)
     assert len((E + F + E).terms) == 2  # applied once
-    assert -(-D) is D and 2 * (0.5 * D) is D
+    minus = -D
+    assert -minus is D and 2 * (0.5 * D) is D
     # The normal operator of a stack is made of the rows' own normal forms.
     maps = cplx(3, 8, 8)
     A = mr.Sense(maps, mask=torch.ones(8, 8))
