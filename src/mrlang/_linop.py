@@ -3,22 +3,34 @@
 from __future__ import annotations
 
 import contextvars
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 
-_ELEM = {torch.complex64: "complex<f32>", torch.float32: "f32", torch.bfloat16: "bf16",
-         torch.complex128: "complex<f64>", torch.float64: "f64"}
+_ELEM = {
+    torch.complex64: "complex<f32>",
+    torch.float32: "f32",
+    torch.bfloat16: "bf16",
+    torch.complex128: "complex<f64>",
+    torch.float64: "f64",
+}
 
 #: What is computed with while a form is being emitted.  Single precision
 #: unless a form is asked for in double; how weights are stored is separate.
-_COMPUTE: contextvars.ContextVar[torch.dtype] = contextvars.ContextVar("mrlang_compute", default=torch.complex64)
+_COMPUTE: contextvars.ContextVar[torch.dtype] = contextvars.ContextVar(
+    "mrlang_compute", default=torch.complex64
+)
 
 
 def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
     """A tensor type of ``rank`` dimensions with sizes read at run time:
     kernels are compiled per operator *form*, not per shape."""
-    return "tensor<" + "?x" * rank + _ELEM[dtype if dtype is not None else _COMPUTE.get()] + ">"
+    return (
+        "tensor<"
+        + "?x" * rank
+        + _ELEM[dtype if dtype is not None else _COMPUTE.get()]
+        + ">"
+    )
 
 
 class Emitter:
@@ -42,7 +54,7 @@ class Emitter:
 
     def weight(self, w: torch.Tensor, type_: str) -> str:
         """The argument for a weight; one tensor used twice is passed once."""
-        for i, (known, t) in enumerate(zip(self.weights, self.wtypes)):
+        for i, (known, t) in enumerate(zip(self.weights, self.wtypes, strict=False)):
             if known is w and t == type_:
                 return f"%w{i}"
         self.weights.append(w)
@@ -70,7 +82,7 @@ class Linop:
     def _emit(self, e: Emitter) -> str:
         raise NotImplementedError
 
-    def _factors(self) -> list["Linop"]:
+    def _factors(self) -> list[Linop]:
         """The elementary operators this one is a product of, first to act last."""
         return [self]
 
@@ -87,22 +99,22 @@ class Linop:
 
     @property
     def type(self) -> str:
-        return f"!mri.linop<{_tensor_type(len(self.ishape))} -> {_tensor_type(len(self.oshape))}>"
+        return f"!mri.linop<{_tensor_type(len(self.ishape))} -> {_tensor_type(len(self.oshape))}>"  # noqa: E501
 
     @property
-    def H(self) -> "Linop":
+    def H(self) -> Linop:
         # Cached: the compiled kernel hangs on the operator object.
         if "_H" not in self.__dict__:
             self._H = _Adjoint(self)
         return self._H
 
     @property
-    def N(self) -> "Linop":
+    def N(self) -> Linop:
         if "_N" not in self.__dict__:
             self._N = self.H @ self
         return self._N
 
-    def __matmul__(self, other: "Linop") -> "Linop":
+    def __matmul__(self, other: Linop) -> Linop:
         if not isinstance(other, Linop):
             return NotImplemented
         return _Compose([self, other])
@@ -113,7 +125,7 @@ class Linop:
         return apply(self, x)
 
     def __repr__(self) -> str:
-        return f"{type(self).__name__.lstrip('_')}({tuple(self.ishape)} -> {tuple(self.oshape)})"
+        return f"{type(self).__name__.lstrip('_')}({tuple(self.ishape)} -> {tuple(self.oshape)})"  # noqa: E501
 
 
 class Multiply(Linop):
@@ -130,34 +142,45 @@ class Multiply(Linop):
     error for the use at hand.  Real ``bfloat16`` weights are stored as given.
     """
 
-    def __init__(self, weights: torch.Tensor, ishape: Sequence[int] | None = None,
-                 storage: torch.dtype | None = None) -> None:
+    def __init__(
+        self,
+        weights: torch.Tensor,
+        ishape: Sequence[int] | None = None,
+        storage: torch.dtype | None = None,
+    ) -> None:
         if storage not in (None, torch.bfloat16):
             raise ValueError("weights are stored as given or as torch.bfloat16")
         if weights.dtype == torch.bfloat16:
             storage = torch.bfloat16
-        elif weights.dtype not in _ELEM:      # stored as given where a kernel can read it
-            weights = weights.to(torch.complex64 if weights.dtype.is_complex else torch.float32)
+        elif weights.dtype not in _ELEM:  # stored as given where a kernel can read it
+            weights = weights.to(
+                torch.complex64 if weights.dtype.is_complex else torch.float32
+            )
         wshape = tuple(weights.shape)
         self.ishape = tuple(ishape) if ishape is not None else wshape
         try:
             self.oshape = tuple(torch.broadcast_shapes(wshape, self.ishape))
         except RuntimeError:
-            raise ValueError(f"weights of shape {wshape} do not broadcast with an input of shape {self.ishape}") from None
-        tail = self.oshape[len(self.oshape) - len(self.ishape):]
+            raise ValueError(
+                f"weights of shape {wshape} do not broadcast with an input of shape {self.ishape}"  # noqa: E501
+            ) from None
+        tail = self.oshape[len(self.oshape) - len(self.ishape) :]
         if tail != self.ishape:
             raise ValueError(
-                f"an input of shape {self.ishape} would itself be broadcast by weights of shape {wshape}; "
+                f"an input of shape {self.ishape} would itself be broadcast by weights of shape {wshape}; "  # noqa: E501
                 "only the weights and leading output dimensions may broadcast"
             )
         # Kernels exist per (ranks, element types), not per pattern of
         # size-one dimensions.  Leading broadcast ones are dropped (free); weights that
         # broadcast along a later dimension are expanded over their own
         # dimensions once, here, which copies them.
-        while (weights.dim() > 1 and weights.shape[0] == 1
-               and self.oshape[len(self.oshape) - weights.dim()] != 1):
+        while (
+            weights.dim() > 1
+            and weights.shape[0] == 1
+            and self.oshape[len(self.oshape) - weights.dim()] != 1
+        ):
             weights = weights[0]
-        target = self.oshape[len(self.oshape) - weights.dim():]
+        target = self.oshape[len(self.oshape) - weights.dim() :]
         weights = weights.expand(target).contiguous()
         #: Complex weights kept as (re, im) pairs of a narrow real type.
         self.pairs = storage is not None and weights.dtype.is_complex
@@ -167,12 +190,20 @@ class Multiply(Linop):
 
     def _wtype(self) -> str:
         if self.pairs:
-            return "tensor<" + "?x" * (self.weights.dim() - 1) + "2x" + _ELEM[self.weights.dtype] + ">"
+            return (
+                "tensor<"
+                + "?x" * (self.weights.dim() - 1)
+                + "2x"
+                + _ELEM[self.weights.dtype]
+                + ">"
+            )
         return _tensor_type(self.weights.dim(), self.weights.dtype)
 
     def _emit(self, e: Emitter) -> str:
         attr = " {pairs}" if self.pairs else ""
-        return e.emit(f"mri.multiply {e.weight(self.weights, self._wtype())}{attr} : {self._wtype()} as {self.type}")
+        return e.emit(
+            f"mri.multiply {e.weight(self.weights, self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
+        )
 
 
 class FFT(Linop):
@@ -181,12 +212,20 @@ class FFT(Linop):
     ``centered`` puts the origin at index ``n // 2`` on both sides.
     """
 
-    def __init__(self, shape: Sequence[int], axes: Sequence[int] = (-1,), centered: bool = False) -> None:
+    def __init__(
+        self, shape: Sequence[int], axes: Sequence[int] = (-1,), centered: bool = False
+    ) -> None:
         self.ishape = self.oshape = tuple(shape)
         rank = len(self.ishape)
         self.axes = tuple(sorted(a % rank if -rank <= a < rank else a for a in axes))
-        if not self.axes or len(set(self.axes)) != len(self.axes) or not all(0 <= a < rank for a in self.axes):
-            raise ValueError(f"axes {tuple(axes)} are not valid for a tensor of {rank} dimensions")
+        if (
+            not self.axes
+            or len(set(self.axes)) != len(self.axes)
+            or not all(0 <= a < rank for a in self.axes)
+        ):
+            raise ValueError(
+                f"axes {tuple(axes)} are not valid for a tensor of {rank} dimensions"
+            )
         self.centered = bool(centered)
 
     def _even(self) -> bool:
@@ -195,7 +234,8 @@ class FFT(Linop):
     def _phases(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """Weights that center a plain FFT for any sizes:
         ``centered = post * plain(pre * x)``, from
-        ``exp(-2 pi i (j-s)(k-s)/n) = exp(-2 pi i s^2/n) exp(2 pi i ks/n) exp(2 pi i js/n) exp(-2 pi i jk/n)``
+        ``exp(-2 pi i (j-s)(k-s)/n) = exp(-2 pi i s^2/n) exp(2 pi i ks/n)
+        exp(2 pi i js/n) exp(-2 pi i jk/n)``
         with ``s = n // 2``.  They span the dimensions from the first
         transformed one on and broadcast over the leading ones."""
         cache = self.__dict__.setdefault("_phase_cache", {})
@@ -209,19 +249,27 @@ class FFT(Linop):
             for axis in self.axes:
                 n, s_ = self.ishape[axis], self.ishape[axis] // 2
                 j = torch.arange(n, dtype=torch.float64)
-                table = torch.polar(torch.ones(n, dtype=torch.float64), 2 * torch.pi * ((j * s_) % n) / n)
+                table = torch.polar(
+                    torch.ones(n, dtype=torch.float64),
+                    2 * torch.pi * ((j * s_) % n) / n,
+                )
                 shape = [1] * len(block)
                 shape[axis - first] = n
                 pre = pre * table.reshape(shape)
                 constant -= 2 * torch.pi * ((s_ * s_) % n) / n
-            post = pre * torch.polar(torch.tensor(1.0, dtype=torch.float64), torch.tensor(constant, dtype=torch.float64))
+            post = pre * torch.polar(
+                torch.tensor(1.0, dtype=torch.float64),
+                torch.tensor(constant, dtype=torch.float64),
+            )
             cache[device] = (pre.to(dtype).to(device[0]), post.to(dtype).to(device[0]))
         return cache[device]
 
     def _emit(self, e: Emitter) -> str:
         attrs = "axes = array<i64: " + ", ".join(map(str, self.axes)) + ">"
         if not self.centered or e.even:
-            return e.emit(f"mri.fft {{{attrs}{', centered' if self.centered else ''}}} : {self.type}")
+            return e.emit(
+                f"mri.fft {{{attrs}{', centered' if self.centered else ''}}} : {self.type}"  # noqa: E501
+            )
         # Any sizes: a plain transform between two multiplications by phases,
         # which fuse with the neighbouring passes like any other weights.
         pre, post = self._phases(e.device)
@@ -229,7 +277,9 @@ class FFT(Linop):
         p = e.emit(f"mri.multiply {e.weight(pre, wtype)} : {wtype} as {self.type}")
         f = e.emit(f"mri.fft {{{attrs}}} : {self.type}")
         q = e.emit(f"mri.multiply {e.weight(post, wtype)} : {wtype} as {self.type}")
-        return e.emit(f"mri.compose {q}, {f}, {p} : {self.type}, {self.type}, {self.type}")
+        return e.emit(
+            f"mri.compose {q}, {f}, {p} : {self.type}, {self.type}, {self.type}"
+        )
 
 
 class Pad(Linop):
@@ -241,7 +291,9 @@ class Pad(Linop):
 
     def __init__(self, ishape: Sequence[int], oshape: Sequence[int]) -> None:
         self.ishape, self.oshape = tuple(ishape), tuple(oshape)
-        if len(self.ishape) != len(self.oshape) or any(o < i for i, o in zip(self.ishape, self.oshape)):
+        if len(self.ishape) != len(self.oshape) or any(
+            o < i for i, o in zip(self.ishape, self.oshape, strict=False)
+        ):
             raise ValueError(f"cannot pad {self.ishape} to {self.oshape}")
 
     def _emit(self, e: Emitter) -> str:
@@ -262,38 +314,67 @@ class Grad(Linop):
         self.oshape = (len(self.axes), *self.ishape)
 
     def _emit(self, e: Emitter) -> str:
-        return e.emit(f"mri.grad {{axes = array<i64: {', '.join(map(str, self.axes))}>}} : {self.type}")
+        return e.emit(
+            f"mri.grad {{axes = array<i64: {', '.join(map(str, self.axes))}>}} : {self.type}"  # noqa: E501
+        )
 
 
 class Mix(Linop):
-    """A matrix applied along one axis: ``y[.., k, i..] = sum_j w[k, j, i..] x[.., j, i..]``.
+    """A matrix applied along one axis:
+    ``y[.., k, i..] = sum_j w[k, j, i..] x[.., j, i..]``.
 
     ``weights`` is ``(out, in)`` for one matrix everywhere (a temporal basis
     taking coefficients to frames), or ``(out, in, *trailing)`` for a matrix
     per sample, aligned with the trailing dimensions of the data.
     """
 
-    def __init__(self, weights: torch.Tensor, ishape: Sequence[int], axis: int = 0,
-                 storage: torch.dtype | None = None) -> None:
+    def __init__(
+        self,
+        weights: torch.Tensor,
+        ishape: Sequence[int],
+        axis: int = 0,
+        storage: torch.dtype | None = None,
+    ) -> None:
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
         self.axis = axis % rank
         if weights.dim() < 2 or weights.shape[1] != self.ishape[self.axis]:
-            raise ValueError(f"a matrix of shape {tuple(weights.shape[:2])} does not apply along axis {axis} "
-                             f"of an input of shape {self.ishape}")
+            raise ValueError(
+                f"a matrix of shape {tuple(weights.shape[:2])} does not apply along axis {axis} "  # noqa: E501
+                f"of an input of shape {self.ishape}"
+            )
         trail = tuple(weights.shape[2:])
-        if trail and trail != self.ishape[rank - len(trail):] or len(trail) > rank - self.axis - 1:
-            raise ValueError(f"the trailing dimensions {trail} of the weights do not match the input {self.ishape}")
+        if (
+            trail
+            and trail != self.ishape[rank - len(trail) :]
+            or len(trail) > rank - self.axis - 1
+        ):
+            raise ValueError(
+                f"the trailing dimensions {trail} of the weights do not match the input {self.ishape}"  # noqa: E501
+            )
         if storage is not None or weights.dtype not in _ELEM:
-            if storage not in (None, torch.bfloat16) or (storage is not None and weights.dtype.is_complex):
-                raise ValueError("a mixing matrix is stored as given, or real as torch.bfloat16")
-            weights = weights.to(storage or (torch.complex64 if weights.dtype.is_complex else torch.float32))
+            if storage not in (None, torch.bfloat16) or (
+                storage is not None and weights.dtype.is_complex
+            ):
+                raise ValueError(
+                    "a mixing matrix is stored as given, or real as torch.bfloat16"
+                )
+            weights = weights.to(
+                storage
+                or (torch.complex64 if weights.dtype.is_complex else torch.float32)
+            )
         self.weights = weights.contiguous()
-        self.oshape = (*self.ishape[:self.axis], weights.shape[0], *self.ishape[self.axis + 1:])
+        self.oshape = (
+            *self.ishape[: self.axis],
+            weights.shape[0],
+            *self.ishape[self.axis + 1 :],
+        )
 
     def _emit(self, e: Emitter) -> str:
         wtype = _tensor_type(self.weights.dim(), self.weights.dtype)
-        return e.emit(f"mri.mix {e.weight(self.weights, wtype)} {{axis = {self.axis}}} : {wtype} as {self.type}")
+        return e.emit(
+            f"mri.mix {e.weight(self.weights, wtype)} {{axis = {self.axis}}} : {wtype} as {self.type}"  # noqa: E501
+        )
 
 
 class _Adjoint(Linop):
@@ -332,16 +413,23 @@ class _Compose(Linop):
         if any(getattr(g, "_native", False) for f in flat for g in f._factors()):
             flat = [g for f in flat for g in f._factors()]
         for f in flat:
-            if merged and getattr(f, "_native", False) and getattr(f, "toeplitz", False) \
-                    and not f.adjoint and merged[-1] is f.H:
+            if (
+                merged
+                and getattr(f, "_native", False)
+                and getattr(f, "toeplitz", False)
+                and not f.adjoint
+                and merged[-1] is f.H
+            ):
                 merged.pop()
                 merged.extend(f.N._factors())
             else:
                 merged.append(f)
         flat = merged
-        for left, right in zip(flat, flat[1:]):
+        for left, right in zip(flat, flat[1:], strict=False):
             if right.oshape != left.ishape:
-                raise ValueError(f"cannot compose {left!r} with {right!r}: {right.oshape} is not {left.ishape}")
+                raise ValueError(
+                    f"cannot compose {left!r} with {right!r}: {right.oshape} is not {left.ishape}"  # noqa: E501
+                )
         self.factors = flat
         self.ishape, self.oshape = flat[-1].ishape, flat[0].oshape
 
@@ -359,7 +447,11 @@ class _Compose(Linop):
             if kernel is None:
                 self._N = self.H @ self
             else:
-                rest = self.factors[2] if len(self.factors) == 3 else _Compose(self.factors[2:])
+                rest = (
+                    self.factors[2]
+                    if len(self.factors) == 3
+                    else _Compose(self.factors[2:])
+                )
                 self._N = _Compose([rest.H, kernel, rest])
         return self._N
 
@@ -368,10 +460,12 @@ class _Compose(Linop):
 
     def _emit(self, e: Emitter) -> str:
         names = [f._emit(e) for f in self.factors]
-        return e.emit(f"mri.compose {', '.join(names)} : {', '.join(f.type for f in self.factors)}")
+        return e.emit(
+            f"mri.compose {', '.join(names)} : {', '.join(f.type for f in self.factors)}"  # noqa: E501
+        )
 
 
-def _subspace_kernel(factors: list[Linop]) -> "Mix | None":
+def _subspace_kernel(factors: list[Linop]) -> Mix | None:
     """``B^H |m|^2 B`` as a per-sample matrix, when the factors applied last
     are a diagonal mask over (frames, samples) and a basis along the frame
     axis; None otherwise."""
@@ -386,15 +480,20 @@ def _subspace_kernel(factors: list[Linop]) -> "Mix | None":
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
         m, B = m.to(torch.float32), B.to(torch.float32)
     rank, axis = len(basis.oshape), basis.axis
-    if m.dim() != rank - axis:                 # exactly (frames, *samples)
+    if m.dim() != rank - axis:  # exactly (frames, *samples)
         return None
     energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
     W = torch.einsum("tk,tj,t...->kj...", B.conj(), B, energy.to(B.dtype))
     return Mix(W, basis.ishape, axis=axis)
 
 
-def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu",
-         name: str = "mrlang_kernel", dtype: torch.dtype = torch.complex64) -> tuple[str, list]:
+def form(
+    op: Linop,
+    even: bool | None = None,
+    device: torch.device | str = "cpu",
+    name: str = "mrlang_kernel",
+    dtype: torch.dtype = torch.complex64,
+) -> tuple[str, list]:
     token = _COMPUTE.set(dtype)
     try:
         return _form(op, even, device, name)
@@ -402,9 +501,12 @@ def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu"
         _COMPUTE.reset(token)
 
 
-def _form(op: Linop, even: bool | None, device: torch.device | str, name: str) -> tuple[str, list]:
+def _form(
+    op: Linop, even: bool | None, device: torch.device | str, name: str
+) -> tuple[str, list]:
     """The MLIR function applying ``op`` for any sizes, and the arguments its
-    kernel takes between input and output: weights, then sizes (integers).  Two operators of the same form share one kernel.
+    kernel takes between input and output: weights, then sizes (integers).
+    Two operators of the same form share one kernel.
 
     ``even`` (default: whether the operator's centered FFT sizes are all
     even) selects how centered FFTs are emitted; see ``Emitter``."""
@@ -417,9 +519,13 @@ def _form(op: Linop, even: bool | None, device: torch.device | str, name: str) -
     args += [f"%s{i}: index" for i in range(len(e.sizes))] + [f"%out_m: {mem(tout)}"]
     lines = [f"func.func @{name}({', '.join(args)}) {{"]
     lines.append(f"  %x = bufferization.to_tensor %x_m restrict : {mem(tin)}")
-    lines += [f"  {n} = bufferization.to_tensor {n}_m restrict : {mem(t)}" for n, t in wtypes]
+    lines += [
+        f"  {n} = bufferization.to_tensor {n}_m restrict : {mem(t)}" for n, t in wtypes
+    ]
     lines += e.lines
     lines.append(f"  %y = mri.apply {top}, %x : {op.type}, {tin}")
-    lines.append(f"  bufferization.materialize_in_destination %y in restrict writable %out_m : ({tout}, {mem(tout)}) -> ()")
+    lines.append(
+        f"  bufferization.materialize_in_destination %y in restrict writable %out_m : ({tout}, {mem(tout)}) -> ()"  # noqa: E501
+    )
     lines += ["  return", "}", ""]
     return "\n".join(lines), e.weights + e.sizes

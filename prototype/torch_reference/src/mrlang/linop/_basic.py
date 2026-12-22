@@ -1,3 +1,4 @@
+# ruff: noqa: B023, E501, F821, UP038
 """General purpose leaf operators."""
 
 from __future__ import annotations
@@ -76,7 +77,9 @@ class Diagonal(Linop):
         pad = len(oshape) - len(ishape)
         padded = (1,) * pad + ishape
         self._sum_axes = tuple(
-            i - len(oshape) for i, (a, b) in enumerate(zip(padded, oshape)) if a != b
+            i - len(oshape)
+            for i, (a, b) in enumerate(zip(padded, oshape, strict=False))
+            if a != b
         )
         self._drop = pad
 
@@ -171,12 +174,14 @@ class FiniteDifference(Linop):
         return {"axes": self.axes}
 
     def _apply(self, x):
-        return torch.stack([torch.roll(x, -1, a) - x for a in self.axes], dim=-len(self.oshape))
+        return torch.stack(
+            [torch.roll(x, -1, a) - x for a in self.axes], dim=-len(self.oshape)
+        )
 
     def _adjoint(self, y):
         parts = y.unbind(dim=-len(self.oshape))
         out = None
-        for a, p in zip(self.axes, parts):
+        for a, p in zip(self.axes, parts, strict=False):
             term = torch.roll(p, 1, a) - p
             out = term if out is None else out + term
         return out
@@ -261,7 +266,7 @@ class Stack(Linop):
     def _adjoint(self, y):
         parts = y.unbind(dim=-len(self.oshape))
         out = self.ops[0]._adjoint(parts[0])
-        for op, p in zip(self.ops[1:], parts[1:]):
+        for op, p in zip(self.ops[1:], parts[1:], strict=False):
             out = out + op._adjoint(p)
         return out
 

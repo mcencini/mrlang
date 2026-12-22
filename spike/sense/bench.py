@@ -1,10 +1,10 @@
+# ruff: noqa: B023, E501, F821, UP038
 """Time the compiled SENSE normal operator against plain PyTorch on CPU."""
 
 import time
 
-import torch
-
 import mrlang_sense as ms
+import torch
 from test_sense import problem, ref_adjoint, ref_forward
 
 
@@ -23,8 +23,11 @@ def main():
     ("static"), any even sizes read at run time ("even"), any sizes
     ("general", the runtime FFT kernel centers)."""
     threads = torch.get_num_threads()
-    cases = [((8, 256, 256), ("static", "even", "general")), ((8, 250, 250), ("even", "general")),
-             ((32, 320, 320), ("even", "general"))]
+    cases = [
+        ((8, 256, 256), ("static", "even", "general")),
+        ((8, 250, 250), ("even", "general")),
+        ((32, 320, 320), ("even", "general")),
+    ]
     for shape, variants in cases:
         x, _, maps, mask = problem(shape)
         row = [f"{shape!s:>14} CPU, 1 thread:"]
@@ -46,6 +49,7 @@ def main():
         def run():
             fn()
             torch.cuda.synchronize()
+
         return best(run, repeats=200)
 
     for shape, variants in cases:
@@ -57,7 +61,9 @@ def main():
             ms.VARIANT = variant
             row.append(f"{variant} {timed(lambda: ms.normal(x, maps, mask)):6.3f} ms")
         ms.VARIANT = None
-        row.append(f"PyTorch {timed(lambda: ref_adjoint(ref_forward(x, maps, mask), maps, mask)):6.3f} ms")
+        row.append(
+            f"PyTorch {timed(lambda: ref_adjoint(ref_forward(x, maps, mask), maps, mask)):6.3f} ms"
+        )
         print("  ".join(row))
 
 

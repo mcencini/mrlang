@@ -80,7 +80,9 @@ class Wavelet(Linop):
             if not -len(shape) <= a < 0:
                 raise ValueError("axes must be negative and index into shape")
         if wavelet not in _FILTERS:
-            raise ValueError(f"unknown wavelet {wavelet!r}; choose from {sorted(_FILTERS)}")
+            raise ValueError(
+                f"unknown wavelet {wavelet!r}; choose from {sorted(_FILTERS)}"
+            )
         super().__init__(shape, shape)
         self.axes = axes
         self.wavelet = wavelet
@@ -104,7 +106,7 @@ class Wavelet(Linop):
     # One level along one axis ------------------------------------------
     def _analysis(self, x, axis):
         low = high = None
-        for n, (h, g) in enumerate(zip(self._low, self._high)):
+        for n, (h, g) in enumerate(zip(self._low, self._high, strict=False)):
             s = torch.roll(x, -n, axis)
             s = s[(Ellipsis, slice(None, None, 2)) + (slice(None),) * (-axis - 1)]
             low = s * h if low is None else low + s * h
@@ -121,7 +123,7 @@ class Wavelet(Linop):
         up_low[sel] = low
         up_high[sel] = high
         out = None
-        for n, (h, g) in enumerate(zip(self._low, self._high)):
+        for n, (h, g) in enumerate(zip(self._low, self._high, strict=False)):
             term = torch.roll(up_low, n, axis) * h + torch.roll(up_high, n, axis) * g
             out = term if out is None else out + term
         return out

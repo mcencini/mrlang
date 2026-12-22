@@ -9,7 +9,7 @@ tolerance is asked for.
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 import torch
 
@@ -20,8 +20,16 @@ def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.vdot(a.flatten(), b.flatten()).real
 
 
-def cg(normal: Operator, b: torch.Tensor, *, lam: float = 0.0, x0: torch.Tensor | None = None,
-       iters: int = 30, tol: float = 0.0, check: int = 5) -> torch.Tensor:
+def cg(
+    normal: Operator,
+    b: torch.Tensor,
+    *,
+    lam: float = 0.0,
+    x0: torch.Tensor | None = None,
+    iters: int = 30,
+    tol: float = 0.0,
+    check: int = 5,
+) -> torch.Tensor:
     """Conjugate gradients for ``(N + lam I) x = b`` with ``N`` Hermitian
     positive semi-definite, typically ``A.N`` and ``b = A.H(y)``.
 
@@ -56,12 +64,18 @@ def cg(normal: Operator, b: torch.Tensor, *, lam: float = 0.0, x0: torch.Tensor 
     return x
 
 
-def max_eig(normal: Operator, like: torch.Tensor, iters: int = 30, seed: int = 0) -> float:
+def max_eig(
+    normal: Operator, like: torch.Tensor, iters: int = 30, seed: int = 0
+) -> float:
     """The largest eigenvalue of a Hermitian positive semi-definite operator,
     by power iteration from a random vector shaped like ``like``.  The step
     of a proximal gradient method is one over it."""
     g = torch.Generator().manual_seed(seed)
-    x = torch.randn(like.shape, dtype=torch.float32, generator=g).to(like.device).to(like.dtype)
+    x = (
+        torch.randn(like.shape, dtype=torch.float32, generator=g)
+        .to(like.device)
+        .to(like.dtype)
+    )
     value = torch.linalg.vector_norm(x)
     for _ in range(iters):
         x.div_(value)
@@ -80,8 +94,15 @@ def soft_threshold(x: torch.Tensor, t: float) -> torch.Tensor:
     return x.mul_(scale)
 
 
-def fista(normal: Operator, b: torch.Tensor, prox: Callable[[torch.Tensor, float], torch.Tensor], *,
-          step: float | None = None, x0: torch.Tensor | None = None, iters: int = 50) -> torch.Tensor:
+def fista(
+    normal: Operator,
+    b: torch.Tensor,
+    prox: Callable[[torch.Tensor, float], torch.Tensor],
+    *,
+    step: float | None = None,
+    x0: torch.Tensor | None = None,
+    iters: int = 50,
+) -> torch.Tensor:
     """Accelerated proximal gradient for ``min_x 1/2 ||A x - y||^2 + g(x)``,
     given ``normal = A.N``, ``b = A.H(y)`` and ``prox(v, step)``, which
     returns ``argmin_x g(x) + ||x - v||^2 / (2 step)`` and may work in place.
@@ -98,7 +119,7 @@ def fista(normal: Operator, b: torch.Tensor, prox: Callable[[torch.Tensor, float
         grad.sub_(b)
         z.sub_(grad, alpha=step)
         del grad
-        new = prox(z, step)                 # z's storage, updated in place or replaced
+        new = prox(z, step)  # z's storage, updated in place or replaced
         t_next = (1.0 + (1.0 + 4.0 * t * t) ** 0.5) / 2.0
         momentum = (t - 1.0) / t_next
         # z <- new + momentum (new - x);  x <- new, with two vectors in play.
@@ -108,8 +129,17 @@ def fista(normal: Operator, b: torch.Tensor, prox: Callable[[torch.Tensor, float
     return x
 
 
-def admm(normal: Operator, b: torch.Tensor, G, prox: Callable[[torch.Tensor, float], torch.Tensor], *,
-         rho: float = 1.0, iters: int = 30, cg_iters: int = 5, x0: torch.Tensor | None = None) -> torch.Tensor:
+def admm(
+    normal: Operator,
+    b: torch.Tensor,
+    G,
+    prox: Callable[[torch.Tensor, float], torch.Tensor],
+    *,
+    rho: float = 1.0,
+    iters: int = 30,
+    cg_iters: int = 5,
+    x0: torch.Tensor | None = None,
+) -> torch.Tensor:
     """ADMM for ``min_x 1/2 ||A x - y||^2 + g(G x)`` with ``normal = A.N``,
     ``b = A.H(y)``, a linear operator ``G`` (for total variation,
     ``mr.Grad``) and ``prox(v, step)`` of ``g``, which may work in place.
@@ -128,11 +158,11 @@ def admm(normal: Operator, b: torch.Tensor, G, prox: Callable[[torch.Tensor, flo
     z = G(x)
     u = torch.zeros_like(z)
     for _ in range(iters):
-        rhs = GH(z.sub_(u))                 # z - u, in z's storage (z is recomputed below)
+        rhs = GH(z.sub_(u))  # z - u, in z's storage (z is recomputed below)
         rhs.mul_(rho).add_(b)
         x = cg(system, rhs, x0=x, iters=cg_iters)
         del rhs
-        v = G(x).add_(u)                    # u + G x
+        v = G(x).add_(u)  # u + G x
         z = prox(z.copy_(v), 1.0 / rho)
         u = v.sub_(z)
     return x

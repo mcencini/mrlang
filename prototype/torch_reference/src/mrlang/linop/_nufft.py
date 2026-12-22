@@ -1,3 +1,4 @@
+# ruff: noqa: B023, E501, F821, UP038
 """Non-uniform FFT.
 
 The reference kernel is written with ordinary PyTorch tensor operations
@@ -33,7 +34,9 @@ def _es_kernel(t: torch.Tensor, width: int, beta: float) -> torch.Tensor:
     z = 1.0 - (2.0 * t / width) ** 2
     inside = z > 0
     z = torch.where(inside, z, torch.zeros_like(z))
-    return torch.where(inside, torch.exp(beta * (torch.sqrt(z) - 1.0)), torch.zeros_like(z))
+    return torch.where(
+        inside, torch.exp(beta * (torch.sqrt(z) - 1.0)), torch.zeros_like(z)
+    )
 
 
 def _deapodization(n: int, grid: int, width: int, beta: float) -> torch.Tensor:
@@ -132,13 +135,15 @@ class NUFFT(Linop):
         # Per-axis interpolation tables, (M, width) each.
         offsets = torch.arange(self.width, device=device)
         index, weight, apod = [], [], []
-        for d, (n, g) in enumerate(zip(shape, self.grid)):
+        for d, (n, g) in enumerate(zip(shape, self.grid, strict=False)):
             u = pts[:, d] * (g / n) + g // 2
             j0 = torch.ceil(u - self.width / 2).to(torch.long)
             j = j0[:, None] + offsets[None, :]
             weight.append(_es_kernel(u[:, None] - j.to(rdtype), self.width, beta))
             index.append(torch.remainder(j, g))
-            apod.append(_deapodization(n, g, self.width, beta).to(device=device, dtype=rdtype))
+            apod.append(
+                _deapodization(n, g, self.width, beta).to(device=device, dtype=rdtype)
+            )
         self.index = index
         self.weight = weight
         self.apod = apod
@@ -175,14 +180,14 @@ class NUFFT(Linop):
 
     def _pad(self, x):
         pad = []
-        for n, g in zip(reversed(self.ishape), reversed(self.grid)):
+        for n, g in zip(reversed(self.ishape), reversed(self.grid), strict=False):
             lo = g // 2 - n // 2
             pad += [lo, g - n - lo]
         return torch.nn.functional.pad(x, pad)
 
     def _crop(self, x):
         idx = [Ellipsis]
-        for n, g in zip(self.ishape, self.grid):
+        for n, g in zip(self.ishape, self.grid, strict=False):
             lo = g // 2 - n // 2
             idx.append(slice(lo, lo + n))
         return x[tuple(idx)]
@@ -201,12 +206,16 @@ class NUFFT(Linop):
         if not x.is_complex():
             x = torch.complex(x, torch.zeros_like(x))
         x = self._pad(self._apodize(x) * self._scale)
-        x = torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(x, dim=axes), dim=axes), dim=axes)
+        x = torch.fft.fftshift(
+            torch.fft.fftn(torch.fft.ifftshift(x, dim=axes), dim=axes), dim=axes
+        )
         flat_grid = x.reshape(-1, math.prod(self.grid))
         out = []
         for start, stop in self._chunks(flat_grid.shape[0]):
             flat, wts = self._tables(start, stop)
-            vals = gather_last(flat_grid, flat).reshape(flat_grid.shape[0], stop - start, -1)
+            vals = gather_last(flat_grid, flat).reshape(
+                flat_grid.shape[0], stop - start, -1
+            )
             out.append((vals * wts).sum(-1))
         return torch.cat(out, dim=-1).reshape(batch + self.oshape)
 

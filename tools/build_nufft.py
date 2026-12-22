@@ -43,7 +43,11 @@ def run(cmd, **kw):
 
 
 def main() -> None:
-    out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "src" / "mrlang" / "_kernels"
+    out = (
+        pathlib.Path(sys.argv[1])
+        if len(sys.argv) > 1
+        else ROOT / "src" / "mrlang" / "_kernels"
+    )
     work = pathlib.Path(os.environ.get("MRLANG_NUFFT_BUILD", ROOT / "build" / "nufft"))
     cc, cxx = os.environ.get("CC", "gcc"), os.environ.get("CXX", "g++")
     strip = os.environ.get("STRIP", "strip")
@@ -54,42 +58,129 @@ def main() -> None:
     run(["git", "-C", src, "checkout", "-q", FINUFFT_COMMIT])
     for level in CPU_LEVELS:
         build = work / level
-        run(["cmake", "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-             f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_CXX_COMPILER={cxx}", "-DFINUFFT_USE_DUCC0=ON",
-             "-DFINUFFT_STATIC_LINKING=ON", "-DFINUFFT_USE_OPENMP=ON", f"-DFINUFFT_ARCH_FLAGS=-march={level}",
-             "-DFINUFFT_ENABLE_INSTALL=OFF", f"-DCPM_SOURCE_CACHE={work / 'cpm'}"], stdout=subprocess.DEVNULL)
+        run(
+            [
+                "cmake",
+                "-S",
+                src,
+                "-B",
+                build,
+                "-G",
+                "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DCMAKE_C_COMPILER={cc}",
+                f"-DCMAKE_CXX_COMPILER={cxx}",
+                "-DFINUFFT_USE_DUCC0=ON",
+                "-DFINUFFT_STATIC_LINKING=ON",
+                "-DFINUFFT_USE_OPENMP=ON",
+                f"-DFINUFFT_ARCH_FLAGS=-march={level}",
+                "-DFINUFFT_ENABLE_INSTALL=OFF",
+                f"-DCPM_SOURCE_CACHE={work / 'cpm'}",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
         run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
         dst = out / f"nufft_cpu_{level}.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-        run([cxx, "-O2", "-std=c++17", "-fPIC", "-shared", "-fvisibility=hidden", f"-march={level}",
-             f"-I{src / 'include'}", ROOT / "runtime" / "cpu" / "nufft.cpp",
-             build / "src" / "libfinufft.a", build / "src" / "common" / "libfinufft_common.a",
-             build / "src" / "libducc0.a", "-static-libstdc++", "-static-libgcc",
-             "-Wl,--exclude-libs,ALL", "-Wl,-z,undefs", "-lpthread", "-lm", "-o", tmp])
+        run(
+            [
+                cxx,
+                "-O2",
+                "-std=c++17",
+                "-fPIC",
+                "-shared",
+                "-fvisibility=hidden",
+                f"-march={level}",
+                f"-I{src / 'include'}",
+                ROOT / "runtime" / "cpu" / "nufft.cpp",
+                build / "src" / "libfinufft.a",
+                build / "src" / "common" / "libfinufft_common.a",
+                build / "src" / "libducc0.a",
+                "-static-libstdc++",
+                "-static-libgcc",
+                "-Wl,--exclude-libs,ALL",
+                "-Wl,-z,undefs",
+                "-lpthread",
+                "-lm",
+                "-o",
+                tmp,
+            ]
+        )
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
     nvcc = os.environ.get("NVCC")
     if nvcc:
-        toolkit = pathlib.Path(os.environ.get("CUDA_INCLUDE_ROOT", pathlib.Path(nvcc).resolve().parent.parent))
-        include = next(p for p in (toolkit / "targets" / "x86_64-linux" / "include", toolkit / "include")
-                       if (p / "cufft.h").is_file())
+        toolkit = pathlib.Path(
+            os.environ.get(
+                "CUDA_INCLUDE_ROOT", pathlib.Path(nvcc).resolve().parent.parent
+            )
+        )
+        include = next(
+            p
+            for p in (
+                toolkit / "targets" / "x86_64-linux" / "include",
+                toolkit / "include",
+            )
+            if (p / "cufft.h").is_file()
+        )
         cudart = next(toolkit.glob("**/libcudart_static.a"))
         build = work / "cuda"
-        run(["cmake", "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-             f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_CXX_COMPILER={cxx}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
-             f"-DCMAKE_CUDA_HOST_COMPILER={cxx}", "-DFINUFFT_USE_CPU=OFF", "-DFINUFFT_USE_CUDA=ON",
-             "-DFINUFFT_STATIC_LINKING=ON", "-DFINUFFT_USE_OPENMP=OFF", "-DFINUFFT_ARCH_FLAGS=-march=x86-64",
-             "-DFINUFFT_ENABLE_INSTALL=OFF", "-DCMAKE_CUDA_ARCHITECTURES=60-virtual",
-             f"-DCPM_SOURCE_CACHE={work / 'cpm'}"], stdout=subprocess.DEVNULL)
+        run(
+            [
+                "cmake",
+                "-S",
+                src,
+                "-B",
+                build,
+                "-G",
+                "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DCMAKE_C_COMPILER={cc}",
+                f"-DCMAKE_CXX_COMPILER={cxx}",
+                f"-DCMAKE_CUDA_COMPILER={nvcc}",
+                f"-DCMAKE_CUDA_HOST_COMPILER={cxx}",
+                "-DFINUFFT_USE_CPU=OFF",
+                "-DFINUFFT_USE_CUDA=ON",
+                "-DFINUFFT_STATIC_LINKING=ON",
+                "-DFINUFFT_USE_OPENMP=OFF",
+                "-DFINUFFT_ARCH_FLAGS=-march=x86-64",
+                "-DFINUFFT_ENABLE_INSTALL=OFF",
+                "-DCMAKE_CUDA_ARCHITECTURES=60-virtual",
+                f"-DCPM_SOURCE_CACHE={work / 'cpm'}",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
         run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
         dst = out / "nufft_cuda.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-        run([cxx, "-O2", "-std=c++17", "-fPIC", "-shared", "-fvisibility=hidden", f"-I{src / 'include'}",
-             f"-I{include}", ROOT / "runtime" / "cuda" / "nufft.cpp", build / "libcufinufft.a",
-             build / "src" / "common" / "libfinufft_common.a", cudart, "-static-libstdc++", "-static-libgcc",
-             "-Wl,--exclude-libs,ALL", "-Wl,-z,undefs", "-Wl,--gc-sections", "-lpthread", "-lm", "-ldl", "-lrt",
-             "-o", tmp])
+        run(
+            [
+                cxx,
+                "-O2",
+                "-std=c++17",
+                "-fPIC",
+                "-shared",
+                "-fvisibility=hidden",
+                f"-I{src / 'include'}",
+                f"-I{include}",
+                ROOT / "runtime" / "cuda" / "nufft.cpp",
+                build / "libcufinufft.a",
+                build / "src" / "common" / "libfinufft_common.a",
+                cudart,
+                "-static-libstdc++",
+                "-static-libgcc",
+                "-Wl,--exclude-libs,ALL",
+                "-Wl,-z,undefs",
+                "-Wl,--gc-sections",
+                "-lpthread",
+                "-lm",
+                "-ldl",
+                "-lrt",
+                "-o",
+                tmp,
+            ]
+        )
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")

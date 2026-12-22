@@ -2,7 +2,6 @@
 
 import pytest
 import torch
-
 from mrlang_spike import cuda_launch_count, diag_chain, diag_chain_adjoint
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -23,14 +22,22 @@ def _device(request):
 
 def _rand(*shape, seed):
     g = torch.Generator().manual_seed(seed)
-    out = torch.complex(torch.randn(shape, generator=g), torch.randn(shape, generator=g))
+    out = torch.complex(
+        torch.randn(shape, generator=g), torch.randn(shape, generator=g)
+    )
     return out.to(DEVICE)
 
 
 def test_matches_torch():
-    x, a, b = _rand(8, 33, 17, seed=0), _rand(8, 33, 17, seed=1), _rand(8, 33, 17, seed=2)
+    x, a, b = (
+        _rand(8, 33, 17, seed=0),
+        _rand(8, 33, 17, seed=1),
+        _rand(8, 33, 17, seed=2),
+    )
     assert torch.allclose(diag_chain(x, a, b), a * (b * x), rtol=1e-5, atol=1e-6)
-    assert torch.allclose(diag_chain_adjoint(x, a, b), b.conj() * (a.conj() * x), rtol=1e-5, atol=1e-6)
+    assert torch.allclose(
+        diag_chain_adjoint(x, a, b), b.conj() * (a.conj() * x), rtol=1e-5, atol=1e-6
+    )
 
 
 def test_adjoint_identity():
@@ -56,7 +63,9 @@ def test_gradient_matches_torch():
 def test_second_order_through_adjoint():
     a, b = _rand(64, seed=1), _rand(64, seed=2)
     x = _rand(64, seed=0).requires_grad_(True)
-    (g,) = torch.autograd.grad(diag_chain(x, a, b).abs().pow(2).sum(), x, create_graph=True)
+    (g,) = torch.autograd.grad(
+        diag_chain(x, a, b).abs().pow(2).sum(), x, create_graph=True
+    )
     (h,) = torch.autograd.grad(g.abs().pow(2).sum(), x)
     xr = _rand(64, seed=0).requires_grad_(True)
     (gr,) = torch.autograd.grad((a * b * xr).abs().pow(2).sum(), xr, create_graph=True)

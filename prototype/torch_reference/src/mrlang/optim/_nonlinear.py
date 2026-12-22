@@ -52,7 +52,9 @@ class IRGNM:
         self.cg_iter = int(cg_iter)
         self.callback = callback
 
-    def __call__(self, y: torch.Tensor, F, x0: torch.Tensor, x_ref: torch.Tensor | None = None):
+    def __call__(
+        self, y: torch.Tensor, F, x0: torch.Tensor, x_ref: torch.Tensor | None = None
+    ):
         x = x0
         x_ref = x0 if x_ref is None else x_ref
         for k in range(self.maxiter):

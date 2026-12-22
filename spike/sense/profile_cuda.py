@@ -8,9 +8,8 @@ import pathlib
 import sys
 import time
 
-import torch
-
 import mrlang_sense as ms
+import torch
 from test_sense import fftc, ref_adjoint, ref_forward
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "mlir_cpu"))
@@ -50,7 +49,9 @@ def main():
         "PyTorch fft2 alone, centered": lambda: fftc(y),
         "PyTorch one multiply": lambda: y * maps,
         "PyTorch empty(8,256,256)": lambda: torch.empty_like(y),
-        "1-D mrlang kernel, 524288 elements": lambda: spike.diag_chain(flat, flat, flat),
+        "1-D mrlang kernel, 524288 elements": lambda: spike.diag_chain(
+            flat, flat, flat
+        ),
         "1-D mrlang kernel, 1024 elements": lambda: spike.diag_chain(tiny, tiny, tiny),
     }
     for name, fn in rows.items():

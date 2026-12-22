@@ -1,13 +1,21 @@
 """The Python frontend: operators described in Python, run by kernels that
 were compiled ahead of time per operator form (tools/build_kernels.py)."""
 
+import mrlang as mr
 import pytest
 import torch
 
-import mrlang as mr
-
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-SHAPES = [(8, 256, 256), (4, 64, 48), (5, 30, 22), (3, 15, 20), (2, 9, 7), (1, 1, 1), (1, 2, 2), (3, 1, 5)]
+SHAPES = [
+    (8, 256, 256),
+    (4, 64, 48),
+    (5, 30, 22),
+    (3, 15, 20),
+    (2, 9, 7),
+    (1, 1, 1),
+    (1, 2, 2),
+    (3, 1, 5),
+]
 
 
 def problem(shape, device, seed=0):
@@ -29,7 +37,10 @@ def sense(maps, mask):
 
 def fftc(x, inverse=False):
     f = torch.fft.ifftn if inverse else torch.fft.fftn
-    return torch.fft.fftshift(f(torch.fft.ifftshift(x, dim=(-2, -1)), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
+    return torch.fft.fftshift(
+        f(torch.fft.ifftshift(x, dim=(-2, -1)), dim=(-2, -1), norm="ortho"),
+        dim=(-2, -1),
+    )
 
 
 def ref_forward(x, maps, mask):
@@ -47,7 +58,9 @@ def rel(a, b):
 def cases():
     for device in DEVICES:
         for shape in SHAPES:
-            yield pytest.param(device, shape, id=f"{device}-{'x'.join(map(str, shape))}")
+            yield pytest.param(
+                device, shape, id=f"{device}-{'x'.join(map(str, shape))}"
+            )
 
 
 @pytest.mark.parametrize("device,shape", list(cases()))
@@ -58,7 +71,7 @@ def test_sense_matches_pytorch(device, shape):
     assert rel(A(x), ref_forward(x, maps, mask)) < 2e-6
     assert rel(A.H(y), ref_adjoint(y, maps, mask)) < 2e-6
     assert rel(A.N(x), ref_adjoint(ref_forward(x, maps, mask), maps, mask)) < 2e-6
-    for t, c in zip((x, y, maps, mask), problem(shape, device)):
+    for t, c in zip((x, y, maps, mask), problem(shape, device), strict=False):
         assert torch.equal(t, c)  # nothing was overwritten
 
 
@@ -78,13 +91,20 @@ def test_gradients_match_pytorch(device):
 
     def grads(fwd, adj, nrm):
         xr, yr = x.clone().requires_grad_(True), y.clone().requires_grad_(True)
-        value = (fwd(xr) - y).abs().pow(2).sum() + (adj(yr) - x).abs().pow(2).sum() + nrm(xr).abs().pow(2).sum()
+        value = (
+            (fwd(xr) - y).abs().pow(2).sum()
+            + (adj(yr) - x).abs().pow(2).sum()
+            + nrm(xr).abs().pow(2).sum()
+        )
         return torch.autograd.grad(value, (xr, yr))
 
     ours = grads(A, A.H, A.N)
-    theirs = grads(lambda v: ref_forward(v, maps, mask), lambda v: ref_adjoint(v, maps, mask),
-                   lambda v: ref_adjoint(ref_forward(v, maps, mask), maps, mask))
-    for got, expected in zip(ours, theirs):
+    theirs = grads(
+        lambda v: ref_forward(v, maps, mask),
+        lambda v: ref_adjoint(v, maps, mask),
+        lambda v: ref_adjoint(ref_forward(v, maps, mask), maps, mask),
+    )
+    for got, expected in zip(ours, theirs, strict=False):
         assert rel(got, expected) < 1e-5
 
 
@@ -93,16 +113,30 @@ def test_other_compositions(device):
     """Not only SENSE: any product of the building blocks compiles."""
     g = torch.Generator().manual_seed(5)
     a = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
-    b = torch.randn(10, 1, dtype=torch.complex64, generator=g).to(device)   # broadcasts
-    r = torch.rand(12, generator=g).to(device)                              # real, broadcasts
+    b = torch.randn(10, 1, dtype=torch.complex64, generator=g).to(device)  # broadcasts
+    r = torch.rand(12, generator=g).to(device)  # real, broadcasts
     x = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
-    F = mr.FFT((6, 10, 12), axes=(0, 1, 2)) if device == "cpu" else mr.FFT((6, 10, 12), axes=(1, 2))
+    F = (
+        mr.FFT((6, 10, 12), axes=(0, 1, 2))
+        if device == "cpu"
+        else mr.FFT((6, 10, 12), axes=(1, 2))
+    )
     dims = (0, 1, 2) if device == "cpu" else (1, 2)
-    op = mr.Multiply(a) @ F.H @ mr.Multiply(r, ishape=a.shape) @ F @ mr.Multiply(b, ishape=a.shape)
-    expected = a * torch.fft.ifftn(r * torch.fft.fftn(b * x, dim=dims, norm="ortho"), dim=dims, norm="ortho")
+    op = (
+        mr.Multiply(a)
+        @ F.H
+        @ mr.Multiply(r, ishape=a.shape)
+        @ F
+        @ mr.Multiply(b, ishape=a.shape)
+    )
+    expected = a * torch.fft.ifftn(
+        r * torch.fft.fftn(b * x, dim=dims, norm="ortho"), dim=dims, norm="ortho"
+    )
     assert rel(op(x), expected) < 2e-6
     y = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
-    lhs, rhs = torch.vdot(y.flatten(), op(x).flatten()), torch.vdot(op.H(y).flatten(), x.flatten())
+    lhs, rhs = torch.vdot(y.flatten(), op(x).flatten()), torch.vdot(
+        op.H(y).flatten(), x.flatten()
+    )
     assert abs(lhs - rhs) / abs(lhs) < 1e-5
     assert rel(op.H.H(x), expected) < 2e-6
 
@@ -115,7 +149,9 @@ def test_the_plan_is_stated_and_is_what_runs():
     A.N(x)
     after = mr.counters()
     assert after["fft_calls"] - before["fft_calls"] == 2
-    assert after["fft_unfolded"] == before["fft_unfolded"]  # even sizes: centering folded
+    assert (
+        after["fft_unfolded"] == before["fft_unfolded"]
+    )  # even sizes: centering folded
 
     x, _, maps, mask = problem((3, 15, 20), "cpu")
     A = sense(maps, mask)
@@ -124,7 +160,9 @@ def test_the_plan_is_stated_and_is_what_runs():
     A.N(x)
     after = mr.counters()
     assert after["fft_calls"] - before["fft_calls"] == 2
-    assert after["fft_unfolded"] == before["fft_unfolded"]  # odd sizes: still nothing left to the FFT kernel
+    assert (
+        after["fft_unfolded"] == before["fft_unfolded"]
+    )  # odd sizes: still nothing left to the FFT kernel
 
 
 def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
@@ -199,7 +237,9 @@ for device in {order!r}:
     torch.cuda.synchronize()
     assert rel(got, ref_adjoint(ref_forward(x, maps, mask), maps, mask)) < 2e-6, device
 """
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
     assert result.returncode == 0, result.stderr[-2000:]
 
 
@@ -225,10 +265,21 @@ def test_cg_reconstruction(device):
     the PyTorch one give the same iterates, and noiseless data are recovered."""
     g = torch.Generator().manual_seed(21)
     nc, nx, ny = 6, 48, 40
-    yy, xx = torch.meshgrid(torch.linspace(-1, 1, nx), torch.linspace(-1, 1, ny), indexing="ij")
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1, 1, nx), torch.linspace(-1, 1, ny), indexing="ij"
+    )
     centres = torch.randn(nc, 2, generator=g)
-    maps = torch.stack([torch.exp(-((yy - c[0]) ** 2 + (xx - c[1]) ** 2)) * torch.exp(1j * (c[0] * yy + c[1] * xx))
-                        for c in centres]).to(torch.complex64).to(device)
+    maps = (
+        torch.stack(
+            [
+                torch.exp(-((yy - c[0]) ** 2 + (xx - c[1]) ** 2))
+                * torch.exp(1j * (c[0] * yy + c[1] * xx))
+                for c in centres
+            ]
+        )
+        .to(torch.complex64)
+        .to(device)
+    )
     truth = torch.randn(nx, ny, dtype=torch.complex64, generator=g).to(device)
     mask = (torch.rand(nx, ny, generator=g) < 0.6).float().to(device)
     A = sense(maps, mask)
@@ -246,13 +297,19 @@ def test_cg_reconstruction(device):
 
 def ref_pad(x, oshape):
     out = torch.zeros(oshape, dtype=x.dtype, device=x.device)
-    index = tuple(slice(N // 2 - n // 2, N // 2 - n // 2 + n) for n, N in zip(x.shape, oshape))
+    index = tuple(
+        slice(N // 2 - n // 2, N // 2 - n // 2 + n)
+        for n, N in zip(x.shape, oshape, strict=False)  # noqa: E501
+    )
     out[index] = x
     return out, index
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("ishape,oshape", [((6, 8), (12, 16)), ((5, 7), (10, 14)), ((3, 5, 4), (3, 9, 8)), ((7,), (7,))])
+@pytest.mark.parametrize(
+    "ishape,oshape",
+    [((6, 8), (12, 16)), ((5, 7), (10, 14)), ((3, 5, 4), (3, 9, 8)), ((7,), (7,))],
+)
 def test_pad_and_crop(device, ishape, oshape):
     g = torch.Generator().manual_seed(31)
     x = torch.randn(ishape, dtype=torch.complex64, generator=g).to(device)
@@ -272,21 +329,29 @@ def test_toeplitz_normal_equals_the_explicit_nonuniform_transform(device, shape)
     explicit matrix of the transform."""
     g = torch.Generator().manual_seed(41)
     ndim, m = len(shape), 60
-    k = (torch.rand(m, ndim, generator=g, dtype=torch.float64) - 0.5) * 2 * torch.pi  # radians per pixel
-    grids = torch.meshgrid(*[torch.arange(n, dtype=torch.float64) - n // 2 for n in shape], indexing="ij")
+    k = (
+        (torch.rand(m, ndim, generator=g, dtype=torch.float64) - 0.5) * 2 * torch.pi
+    )  # radians per pixel
+    grids = torch.meshgrid(
+        *[torch.arange(n, dtype=torch.float64) - n // 2 for n in shape], indexing="ij"
+    )
     r = torch.stack([gr.flatten() for gr in grids], 1)
-    A = torch.exp(-1j * (k @ r.T))                                    # (m, pixels)
+    A = torch.exp(-1j * (k @ r.T))  # (m, pixels)
     x = torch.randn(shape, dtype=torch.complex128, generator=g)
     expected = (A.conj().T @ (A @ x.flatten())).reshape(shape)
 
     # The transfer function: FFT of the point-spread function on the doubled grid.
     big = tuple(2 * n for n in shape)
-    lags = torch.meshgrid(*[torch.arange(N, dtype=torch.float64) - N // 2 for N in big], indexing="ij")
+    lags = torch.meshgrid(
+        *[torch.arange(N, dtype=torch.float64) - N // 2 for N in big], indexing="ij"
+    )
     d = torch.stack([lag.flatten() for lag in lags], 1)
     psf = torch.exp(1j * (d @ k.T)).sum(1).reshape(big)
     axes = tuple(range(ndim))
     count = float(torch.tensor(big).prod())
-    T = torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes)
+    T = torch.fft.fftshift(
+        torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
+    )
 
     P = mr.Pad(shape, big)
     F = mr.FFT(big, axes=axes, centered=True)
@@ -316,12 +381,15 @@ def test_multicoil_toeplitz_normal_is_fused(device):
 
 # --- non-uniform FFT (FINUFFT) -------------------------------------------------
 
+
 def nudft(traj, spatial):
     """The explicit matrix of the non-uniform transform, in double precision."""
     ndim = len(spatial)
-    grids = torch.meshgrid(*[torch.arange(n, dtype=torch.float64) - n // 2 for n in spatial], indexing="ij")
-    r = torch.stack([g.flatten() for g in grids], 1)                       # (pixels, ndim), image-axis order
-    k = traj.reshape(-1, ndim).double().flip(-1)                           # (kx, ky[, kz]) -> image-axis order
+    grids = torch.meshgrid(
+        *[torch.arange(n, dtype=torch.float64) - n // 2 for n in spatial], indexing="ij"
+    )
+    r = torch.stack([g.flatten() for g in grids], 1)  # (pixels, ndim), image-axis order
+    k = traj.reshape(-1, ndim).double().flip(-1)  # (kx, ky[, kz]) -> image-axis order
     k = k * 2 * torch.pi / torch.tensor(spatial, dtype=torch.float64)
     return torch.exp(-1j * (k @ r.T)) / (r.shape[0] ** 0.5)
 
@@ -348,7 +416,9 @@ def test_nufft_forward_and_adjoint_match_the_direct_sum(device, spatial):
     # 1.25 grid is several times the request, so the bound is loose; the
     # tight transform below is the real check.
     assert rel(A(x).cpu().to(torch.complex128), want) < 1e-2
-    back = (M.conj().T @ y.cpu().reshape(3, -1).to(torch.complex128).T).T.reshape(3, *spatial)
+    back = (M.conj().T @ y.cpu().reshape(3, -1).to(torch.complex128).T).T.reshape(
+        3, *spatial
+    )
     assert rel(A.H(y).cpu().to(torch.complex128), back) < 1e-2
     tight = mr.NUFFT(traj.to(device), (3, *spatial), tolerance=1e-6, upsampling=2.0)
     assert rel(tight(x).cpu().to(torch.complex128), want) < 2e-5
@@ -388,14 +458,24 @@ def test_nufft_normal_is_the_fused_toeplitz_kernel(device):
     C = mr.Multiply(maps, ishape=spatial)
     E = A @ C
     N = E.H @ E
-    assert "1 fused kernel" in N.plan(device) and "NUFFT" not in N.plan(device).split("\n", 1)[1]
+    assert (
+        "1 fused kernel" in N.plan(device)
+        and "NUFFT" not in N.plan(device).split("\n", 1)[1]
+    )
     M = nudft(traj.cpu(), spatial) * w.cpu().double()[:, None]
     coil = (maps.cpu() * x.cpu()).reshape(nc, -1).to(torch.complex128)
-    want = (maps.cpu().conj().to(torch.complex128)
-            * (M.conj().T @ (M @ coil.T)).T.reshape(nc, *spatial)).sum(0)
+    want = (
+        maps.cpu().conj().to(torch.complex128)
+        * (M.conj().T @ (M @ coil.T)).T.reshape(nc, *spatial)
+    ).sum(0)
     assert rel(N(x).cpu().to(torch.complex128), want) < 2e-5
-    assert rel(A.N(maps * x).cpu().to(torch.complex128),
-               (M.conj().T @ (M @ coil.T)).T.reshape(nc, *spatial)) < 2e-5
+    assert (
+        rel(
+            A.N(maps * x).cpu().to(torch.complex128),
+            (M.conj().T @ (M @ coil.T)).T.reshape(nc, *spatial),
+        )
+        < 2e-5
+    )
 
 
 def test_nufft_reconstruction_by_conjugate_gradients():
@@ -404,13 +484,16 @@ def test_nufft_reconstruction_by_conjugate_gradients():
     traj = random_traj(spatial, (4 * 256,), 9)
     maps = torch.randn(nc, *spatial, dtype=torch.complex64, generator=g)
     truth = torch.randn(spatial, dtype=torch.complex64, generator=g)
-    E = mr.NUFFT(traj, (nc, *spatial), tolerance=1e-6, upsampling=2.0) @ mr.Multiply(maps, ishape=spatial)
+    E = mr.NUFFT(traj, (nc, *spatial), tolerance=1e-6, upsampling=2.0) @ mr.Multiply(
+        maps, ishape=spatial
+    )
     y = E(truth)
     x = mr.cg(E.H @ E, E.H(y), iters=60, tol=1e-7)
     assert rel(x, truth) < 1e-3
 
 
 # --- storage narrower than the arithmetic --------------------------------------
+
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_bfloat16_storage_of_maps_and_mask_is_fused_and_close(device):
@@ -428,7 +511,9 @@ def test_bfloat16_storage_of_maps_and_mask_is_fused_and_close(device):
     A, B = model(None), model(torch.bfloat16)
     stored = B.factors[2].weights
     assert stored.dtype == torch.bfloat16 and stored.shape == (nc, *shape, 2)
-    assert stored.numel() * stored.element_size() * 2 == maps.numel() * maps.element_size()
+    assert (
+        stored.numel() * stored.element_size() * 2 == maps.numel() * maps.element_size()
+    )
     assert "1 fused kernel" in B.N.plan(device)
     # Exactly the operator of the rounded maps ...
     rounded = torch.view_as_complex(stored.to(torch.float32))
@@ -437,7 +522,13 @@ def test_bfloat16_storage_of_maps_and_mask_is_fused_and_close(device):
     # ... which is within bfloat16's three digits of the original.
     assert rel(B.N(x), A.N(x)) < 1e-2
     w = torch.rand(shape, generator=g).to(device)
-    assert rel(mr.Multiply(w.to(torch.bfloat16))(x), w.to(torch.bfloat16).to(torch.float32) * x) < 1e-6
+    assert (
+        rel(
+            mr.Multiply(w.to(torch.bfloat16))(x),
+            w.to(torch.bfloat16).to(torch.float32) * x,
+        )
+        < 1e-6
+    )
 
 
 def test_nufft_transfer_function_is_stored_real():
@@ -447,6 +538,7 @@ def test_nufft_transfer_function_is_stored_real():
 
 
 # --- double precision is an opt-in ---------------------------------------------
+
 
 def test_double_precision_is_refused_without_its_kernels():
     x = torch.randn(4, 6, dtype=torch.complex128)
@@ -462,12 +554,15 @@ def test_double_precision_from_the_same_source(monkeypatch, tmp_path):
     monkeypatch.setenv("MRLANG_JIT", "1")
     monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
     g = torch.Generator().manual_seed(31)
-    nc, shape = 3, (10, 9)                       # an odd size: phase weights in double too
-    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g)     # stored single
+    nc, shape = 3, (10, 9)  # an odd size: phase weights in double too
+    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g)  # stored single
     mask = (torch.rand(shape, generator=g) < 0.5).float()
     x = torch.randn(shape, dtype=torch.complex128, generator=g)
-    A = mr.Multiply(mask, ishape=maps.shape) @ mr.FFT(maps.shape, axes=(1, 2), centered=True) \
+    A = (
+        mr.Multiply(mask, ishape=maps.shape)
+        @ mr.FFT(maps.shape, axes=(1, 2), centered=True)
         @ mr.Multiply(maps, ishape=shape)
+    )
     got = A.N(x)
     assert got.dtype == torch.complex128
     m = maps.to(torch.complex128)
@@ -478,6 +573,7 @@ def test_double_precision_from_the_same_source(monkeypatch, tmp_path):
 
 # --- user operators written in PyTorch, and proximal solvers --------------------
 
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_a_torch_function_composes_with_compiled_operators(device):
     g = torch.Generator().manual_seed(51)
@@ -486,17 +582,27 @@ def test_a_torch_function_composes_with_compiled_operators(device):
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
     C = mr.Multiply(maps, ishape=shape)
     F = mr.FFT(maps.shape, axes=(1, 2), centered=True)
-    roll = mr.TorchOp(lambda v: torch.roll(v, 3, dims=-1) * 2.0, maps.shape, maps.shape, name="Shift")
+    roll = mr.TorchOp(
+        lambda v: torch.roll(v, 3, dims=-1) * 2.0, maps.shape, maps.shape, name="Shift"
+    )
     A = F @ roll @ C
     plan = A.plan(device)
     assert "PyTorch function, not fused" in plan and "Shift" in plan
     want = fftc(torch.roll(maps * x, 3, dims=-1) * 2.0)
     assert rel(A(x), want) < 2e-6
     y = torch.randn(maps.shape, dtype=torch.complex64, generator=g).to(device)
-    lhs, rhs = torch.vdot(y.flatten(), A(x).flatten()), torch.vdot(A.H(y).flatten(), x.flatten())
-    assert abs(lhs - rhs) / abs(lhs) < 1e-5          # adjoint derived by automatic differentiation
-    given = mr.TorchOp(lambda v: torch.roll(v, 3, dims=-1) * 2.0, maps.shape, maps.shape,
-                       adjoint=lambda v: torch.roll(v, -3, dims=-1) * 2.0)
+    lhs, rhs = torch.vdot(y.flatten(), A(x).flatten()), torch.vdot(
+        A.H(y).flatten(), x.flatten()
+    )
+    assert (
+        abs(lhs - rhs) / abs(lhs) < 1e-5
+    )  # adjoint derived by automatic differentiation
+    given = mr.TorchOp(
+        lambda v: torch.roll(v, 3, dims=-1) * 2.0,
+        maps.shape,
+        maps.shape,
+        adjoint=lambda v: torch.roll(v, -3, dims=-1) * 2.0,
+    )
     assert rel((F @ given @ C).H(y), A.H(y)) < 1e-6
 
 
@@ -515,12 +621,16 @@ def test_cg_matches_a_direct_solve_and_fista_recovers_a_sparse_image():
     want = fftc(fftc(A.H(y)) / (mask + lam), inverse=True)
     assert rel(x, want) < 1e-4
     assert abs(mr.max_eig(A.N, truth) - 1.0) < 1e-3
-    rec = mr.fista(A.N, A.H(y), lambda v, step: mr.soft_threshold(v, 0.01 * step), iters=300)
+    rec = mr.fista(
+        A.N, A.H(y), lambda v, step: mr.soft_threshold(v, 0.01 * step), iters=300
+    )
     assert rel(rec, truth) < 0.05 and rel(A.H(y), truth) > 0.3
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("shape,axes", [((9, 8), None), ((3, 6, 7, 5), (1, 2, 3)), ((4, 10), (1,))])
+@pytest.mark.parametrize(
+    "shape,axes", [((9, 8), None), ((3, 6, 7, 5), (1, 2, 3)), ((4, 10), (1,))]
+)
 def test_gradient_and_its_adjoint(device, shape, axes):
     g = torch.Generator().manual_seed(61)
     G = mr.Grad(shape, axes=axes)
@@ -531,7 +641,13 @@ def test_gradient_and_its_adjoint(device, shape, axes):
     back = sum(torch.roll(y[i], 1, dims=a) - y[i] for i, a in enumerate(G.axes))
     assert rel(G.H(y), back) < 1e-6
     assert "1 fused kernel" in G.N.plan(device)
-    assert rel(G.N(x), sum(torch.roll(want[i], 1, dims=a) - want[i] for i, a in enumerate(G.axes))) < 2e-6
+    assert (
+        rel(
+            G.N(x),
+            sum(torch.roll(want[i], 1, dims=a) - want[i] for i, a in enumerate(G.axes)),
+        )
+        < 2e-6
+    )
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -547,11 +663,19 @@ def test_total_variation_reconstruction_by_admm(device):
     A = mr.Multiply(mask.to(device)) @ mr.FFT(shape, axes=(0, 1), centered=True)
     y = A(truth)
     G = mr.Grad(shape)
-    rec = mr.admm(A.N, A.H(y), G, lambda v, step: mr.soft_threshold(v, 0.01 * step), rho=0.5, iters=80)
+    rec = mr.admm(
+        A.N,
+        A.H(y),
+        G,
+        lambda v, step: mr.soft_threshold(v, 0.01 * step),
+        rho=0.5,
+        iters=80,
+    )
     assert rel(rec, truth) < 0.05 < 0.3 < rel(A.H(y), truth)
 
 
 # --- nonlinear signal models in front of compiled encoding ----------------------
+
 
 def _t2_fit(device, model_op, truth, x0, te):
     """Multi-echo data through coil maps, a Cartesian mask per echo and FFT;
@@ -562,7 +686,7 @@ def _t2_fit(device, model_op, truth, x0, te):
     maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g)
     maps = (maps / maps.abs().pow(2).sum(0).sqrt()).to(device)
     mask = (torch.rand(ne, *shape, generator=g) < 0.7).float().to(device)
-    full = (nc, ne, *shape)                      # coils, echoes, y, x
+    full = (nc, ne, *shape)  # coils, echoes, y, x
     C = mr.Multiply(maps[:, None], ishape=(ne, *shape))
     F = mr.FFT(full, axes=(2, 3), centered=True)
     E = mr.Multiply(mask, ishape=full) @ F @ C
@@ -578,12 +702,18 @@ def test_parameter_fit_through_compiled_encoding_with_a_torch_model(device):
     g = torch.Generator().manual_seed(82)
     shape, te = (12, 10), torch.tensor([10.0, 30.0, 50.0, 80.0, 120.0])
 
-    def model(x):                      # (..., [rate, re, im]) -> (..., echoes)
+    def model(x):  # (..., [rate, re, im]) -> (..., echoes)
         amp = torch.complex(x[..., 1], x[..., 2])
         return amp[..., None] * torch.exp(-x[..., :1] * te.to(x.device) / 100.0)
 
-    truth = torch.stack([1.0 + torch.rand(shape, generator=g), 1 + torch.rand(shape, generator=g),
-                         torch.rand(shape, generator=g) - 0.5], -1)
+    truth = torch.stack(
+        [
+            1.0 + torch.rand(shape, generator=g),
+            1 + torch.rand(shape, generator=g),
+            torch.rand(shape, generator=g) - 0.5,
+        ],
+        -1,
+    )
     x0 = torch.tensor([1.5, 1.0, 0.0]).expand(*shape, 3).clone()
     fit, M, E = _t2_fit(device, model, truth, x0, te)
     assert rel(fit.cpu(), truth) < 1e-3
@@ -597,7 +727,7 @@ def test_parameter_fit_through_compiled_encoding_with_a_torch_model(device):
 
 
 def test_parameter_fit_with_a_blochsim_model():
-    blochsim = pytest.importorskip("blochsim")
+    pytest.importorskip("blochsim")
     try:
         from blochsim import ModelOperator
         from blochsim.models import MultiEchoModel
@@ -605,7 +735,9 @@ def test_parameter_fit_with_a_blochsim_model():
         pytest.skip(f"blochsim's multi-echo model is not where this test looks: {err}")
     g = torch.Generator().manual_seed(83)
     shape, te = (8, 8), torch.tensor([10.0, 30.0, 50.0, 80.0, 120.0])
-    op = ModelOperator(MultiEchoModel(TE=te), "T2", bounds={"T2": (10.0, 300.0)}, execution="cpu")
+    op = ModelOperator(
+        MultiEchoModel(TE=te), "T2", bounds={"T2": (10.0, 300.0)}, execution="cpu"
+    )
     truth = op.initial(shape, T2=80.0)
     truth[..., 0] += 0.3 * torch.randn(shape, generator=g).to(truth.dtype)
     x0 = op.initial(shape, T2=80.0)
@@ -614,6 +746,7 @@ def test_parameter_fit_with_a_blochsim_model():
 
 
 # --- priors -------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("wavelet", ["haar", "db2", "db4"])
@@ -627,14 +760,20 @@ def test_wavelet_is_orthogonal(device, wavelet):
     assert rel(W.H(c), x) < 1e-5
     smooth = torch.ones(shape, dtype=torch.complex64, device=device)
     cs = W(smooth)
-    assert float(cs[:, :4, :3].norm() / cs.norm()) > 0.9999    # a constant lives in the coarsest band
+    assert (
+        float(cs[:, :4, :3].norm() / cs.norm()) > 0.9999
+    )  # a constant lives in the coarsest band
 
 
 def test_wavelet_regularised_reconstruction_and_low_rank_threshold():
     g = torch.Generator().manual_seed(92)
     shape = (32, 32)
-    yy, xx = torch.meshgrid(torch.linspace(-1, 1, 32), torch.linspace(-1, 1, 32), indexing="ij")
-    truth = ((xx ** 2 + yy ** 2 < 0.5).float() + 0.5 * (xx.abs() < 0.3).float()).to(torch.complex64)
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1, 1, 32), torch.linspace(-1, 1, 32), indexing="ij"
+    )
+    truth = ((xx**2 + yy**2 < 0.5).float() + 0.5 * (xx.abs() < 0.3).float()).to(
+        torch.complex64
+    )
     mask = (torch.rand(shape, generator=g) < 0.4).float()
     mask[12:20, 12:20] = 1.0
     A = mr.Multiply(mask) @ mr.FFT(shape, axes=(0, 1), centered=True)
@@ -642,10 +781,18 @@ def test_wavelet_regularised_reconstruction_and_low_rank_threshold():
     W = mr.Wavelet(shape, levels=3, wavelet="haar")
     # Synthesis form: solve for coefficients c with x = W^H c.
     B = A @ W.H
-    c = mr.fista(lambda v: B.H(B(v)), B.H(y), lambda v, step: mr.soft_threshold(v, 0.02 * step), step=1.0, iters=150)
+    c = mr.fista(
+        lambda v: B.H(B(v)),
+        B.H(y),
+        lambda v, step: mr.soft_threshold(v, 0.02 * step),
+        step=1.0,
+        iters=150,
+    )
     assert rel(W.H(c), truth) < 0.6 * rel(A.H(y), truth)
 
-    series = torch.randn(6, 1, 1, dtype=torch.complex64, generator=g) * torch.randn(1, 16, 16, dtype=torch.complex64, generator=g)
+    series = torch.randn(6, 1, 1, dtype=torch.complex64, generator=g) * torch.randn(
+        1, 16, 16, dtype=torch.complex64, generator=g
+    )
     noisy = series + 0.05 * torch.randn(6, 16, 16, dtype=torch.complex64, generator=g)
     den = mr.low_rank_threshold(noisy, 0.5, block=8)
     assert rel(den, series) < rel(noisy, series)
@@ -653,6 +800,7 @@ def test_wavelet_regularised_reconstruction_and_low_rank_threshold():
 
 
 # --- temporal basis --------------------------------------------------------------
+
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_matrix_along_an_axis(device):
@@ -664,9 +812,17 @@ def test_matrix_along_an_axis(device):
     y = torch.randn(M.oshape, dtype=torch.complex64, generator=g).to(device)
     assert rel(M.H(y), torch.einsum("tk,ctyx->ckyx", B.conj(), y)) < 1e-6
     W = torch.randn(4, 4, 6, 5, dtype=torch.complex64, generator=g).to(device)
-    assert rel(mr.Mix(W, x.shape, axis=1)(x), torch.einsum("kjyx,cjyx->ckyx", W, x)) < 1e-6
+    assert (
+        rel(mr.Mix(W, x.shape, axis=1)(x), torch.einsum("kjyx,cjyx->ckyx", W, x)) < 1e-6
+    )
     R = torch.randn(7, 4, generator=g).to(device)
-    assert rel(mr.Mix(R, (4, 6, 5), axis=0)(x[0]), torch.einsum("tk,kyx->tyx", R.to(torch.complex64), x[0])) < 1e-6
+    assert (
+        rel(
+            mr.Mix(R, (4, 6, 5), axis=0)(x[0]),
+            torch.einsum("tk,kyx->tyx", R.to(torch.complex64), x[0]),
+        )
+        < 1e-6
+    )
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -674,7 +830,9 @@ def test_subspace_normal_never_forms_the_frames(device):
     g = torch.Generator().manual_seed(102)
     nc, K, T, shape = 3, 4, 20, (12, 10)
     maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
-    basis = torch.linalg.qr(torch.randn(T, K, dtype=torch.complex64, generator=g))[0].to(device)
+    basis = torch.linalg.qr(torch.randn(T, K, dtype=torch.complex64, generator=g))[
+        0
+    ].to(device)
     mask = (torch.rand(T, *shape, generator=g) < 0.3).float().to(device)
     coeffs = torch.randn(K, *shape, dtype=torch.complex64, generator=g).to(device)
     C = mr.Multiply(maps[:, None], ishape=(K, *shape))
@@ -682,13 +840,18 @@ def test_subspace_normal_never_forms_the_frames(device):
     B = mr.Mix(basis, C.oshape, axis=1)
     E = mr.Multiply(mask, ishape=B.oshape) @ B @ F @ C
     assert E.oshape == (nc, T, *shape)
-    k = fftc(maps[:, None] * coeffs)                                  # (nc, K, y, x)
+    k = fftc(maps[:, None] * coeffs)  # (nc, K, y, x)
     frames = mask * torch.einsum("tk,ckyx->ctyx", basis, k)
     assert rel(E(coeffs), frames) < 2e-6
-    want = (maps[:, None].conj() * fftc(torch.einsum("tk,ctyx->ckyx", basis.conj(), mask * frames), inverse=True)).sum(0)
+    want = (
+        maps[:, None].conj()
+        * fftc(torch.einsum("tk,ctyx->ckyx", basis.conj(), mask * frames), inverse=True)
+    ).sum(0)
     plan = E.N.plan(device)
     assert "1 fused kernel" in plan
-    assert not any(f.oshape[1] == T for f in E.N._factors() if len(f.oshape) == 4)   # no frame-sized step
+    assert not any(
+        f.oshape[1] == T for f in E.N._factors() if len(f.oshape) == 4
+    )  # no frame-sized step
     assert rel(E.N(coeffs), want) < 5e-6
     assert rel(E.H(frames), want) < 5e-6 and "1 fused kernel" in E.H.plan(device)
     rec = mr.cg(E.N, E.H(E(coeffs)), lam=1e-4, iters=40)

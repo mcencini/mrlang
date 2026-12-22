@@ -87,6 +87,9 @@ def kernels(op: str | None = None) -> dict:
     """Registered kernels as ``{op: {name: device_kinds}}``."""
     ops = [op] if op is not None else sorted(_REGISTRY)
     return {
-        o: {"torch": ("any",), **{n: k.device_kinds for n, k in _REGISTRY.get(o, {}).items()}}
+        o: {
+            "torch": ("any",),
+            **{n: k.device_kinds for n, k in _REGISTRY.get(o, {}).items()},
+        }
         for o in ops
     }

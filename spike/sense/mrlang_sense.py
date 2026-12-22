@@ -20,7 +20,11 @@ import torch
 
 _HERE = pathlib.Path(__file__).parent
 # A local build wins; otherwise the committed prebuilt library is used.
-_BUILD = _HERE / "build" if (_HERE / "build" / "libmrlang_sense.so").is_file() else _HERE / "prebuilt" / "linux-x86_64"
+_BUILD = (
+    _HERE / "build"
+    if (_HERE / "build" / "libmrlang_sense.so").is_file()
+    else _HERE / "prebuilt" / "linux-x86_64"
+)
 _STATIC_SHAPE = (8, 256, 256)
 _LIBS: dict[str, ctypes.CDLL] = {}
 #: Force a kernel variant ("static", "even" or "general") instead of letting
@@ -66,8 +70,10 @@ def library(kind: str = "cpu") -> ctypes.CDLL:
 def fft_counts(kind: str = "cpu") -> tuple[int, int]:
     """FFT kernel calls so far, and how many had to center or scale themselves."""
     lib = library(kind)
-    return (int(getattr(lib, f"mrlang_{kind}_fft_call_count")()),
-            int(getattr(lib, f"mrlang_{kind}_fft_unfolded_count")()))
+    return (
+        int(getattr(lib, f"mrlang_{kind}_fft_call_count")()),
+        int(getattr(lib, f"mrlang_{kind}_fft_unfolded_count")()),
+    )
 
 
 def cuda_counts() -> dict[str, int]:
@@ -84,12 +90,18 @@ def cuda_counts() -> dict[str, int]:
 def _memref(t: torch.Tensor) -> list:
     """The C arguments of an MLIR memref: two pointers, offset, sizes, strides."""
     ptr = ctypes.c_void_p(t.data_ptr())
-    return [ptr, ptr, ctypes.c_int64(0)] + [ctypes.c_int64(n) for n in (*t.shape, *t.stride())]
+    return [ptr, ptr, ctypes.c_int64(0)] + [
+        ctypes.c_int64(n) for n in (*t.shape, *t.stride())
+    ]
 
 
-def _call(name: str, src: torch.Tensor, maps: torch.Tensor, mask: torch.Tensor, out_shape) -> torch.Tensor:
+def _call(
+    name: str, src: torch.Tensor, maps: torch.Tensor, mask: torch.Tensor, out_shape
+) -> torch.Tensor:
     if maps.dim() != 3 or mask.shape != maps.shape[1:]:
-        raise ValueError("expected maps of shape (coils, nx, ny) and a mask of shape (nx, ny)")
+        raise ValueError(
+            "expected maps of shape (coils, nx, ny) and a mask of shape (nx, ny)"
+        )
     if not (src.device == maps.device == mask.device):
         raise ValueError("all tensors must be on the same device")
     kind = src.device.type

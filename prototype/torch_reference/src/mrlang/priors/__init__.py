@@ -1,3 +1,4 @@
+# ruff: noqa: B023, E501, F821, UP038
 """Regularisers.
 
 A prior is ``lam * g(T x)`` for a linear transform ``T`` (identity when
@@ -23,7 +24,9 @@ __all__ = ["Prior", "L1", "L2", "Wavelet", "TV", "NonNegative", "Denoiser"]
 def soft_threshold(x: torch.Tensor, t) -> torch.Tensor:
     """Complex soft thresholding: shrink the magnitude by ``t``, keep the phase."""
     mag = x.abs()
-    scale = torch.clamp(mag - t, min=0) / torch.clamp(mag, min=torch.finfo(mag.dtype).tiny)
+    scale = torch.clamp(mag - t, min=0) / torch.clamp(
+        mag, min=torch.finfo(mag.dtype).tiny
+    )
     return x * scale
 
 
@@ -80,15 +83,19 @@ class L2(Prior):
         return z / (1.0 + step * self.lam)
 
     def value(self, z):
-        return 0.5 * self.lam * (z.real**2 + z.imag**2).sum() if z.is_complex() else (
-            0.5 * self.lam * (z**2).sum()
+        return (
+            0.5 * self.lam * (z.real**2 + z.imag**2).sum()
+            if z.is_complex()
+            else (0.5 * self.lam * (z**2).sum())
         )
 
 
 class Wavelet(L1):
     """``lam * ||W x||_1`` with an orthogonal wavelet transform over ``axes``."""
 
-    def __init__(self, axes: Sequence[int], lam: float, wavelet: str = "db4", levels=None):
+    def __init__(
+        self, axes: Sequence[int], lam: float, wavelet: str = "db4", levels=None
+    ):
         super().__init__(lam)
         self.axes = tuple(axes)
         self.wavelet = wavelet
@@ -114,7 +121,9 @@ class TV(Prior):
 
     def _norm(self, z):
         # Joint magnitude over the stacked difference directions.
-        return torch.sqrt((z.real**2 + z.imag**2 if z.is_complex() else z**2).sum(0, keepdim=True))
+        return torch.sqrt(
+            (z.real**2 + z.imag**2 if z.is_complex() else z ** 2).sum(0, keepdim=True)
+        )
 
     def prox(self, z, step):
         mag = self._norm(z)

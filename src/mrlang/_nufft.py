@@ -13,15 +13,15 @@ from __future__ import annotations
 import ctypes
 import math
 import weakref
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 
 from ._linop import FFT, Linop, Multiply, Pad
 from ._runtime import nufft_library
 
-TOLERANCE = 1e-3     # bartorch's default
-UPSAMPLING = 1.25    # bartorch's default
+TOLERANCE = 1e-3  # bartorch's default
+UPSAMPLING = 1.25  # bartorch's default
 
 
 class _Points:
@@ -31,8 +31,15 @@ class _Points:
     kept, or with ``low_memory`` only the one last used (``release`` frees
     them)."""
 
-    def __init__(self, traj: torch.Tensor, spatial: tuple[int, ...], tolerance: float, upsampling: float,
-                 max_batch: int = 0, low_memory: bool = False):
+    def __init__(
+        self,
+        traj: torch.Tensor,
+        spatial: tuple[int, ...],
+        tolerance: float,
+        upsampling: float,
+        max_batch: int = 0,
+        low_memory: bool = False,
+    ):
         self.device = traj.device
         self.kind = kind = traj.device.type
         self.lib = lib = nufft_library(kind)
@@ -40,7 +47,9 @@ class _Points:
         k = traj.detach().reshape(-1, ndim).to(torch.float32)
         # Grid units (kx, ky[, kz]) to radians per pixel; x is the last image axis.
         sizes = tuple(reversed(spatial))
-        self.comps = [(k[:, i] * (2 * math.pi / sizes[i])).contiguous() for i in range(ndim)]  # kept alive
+        self.comps = [
+            (k[:, i] * (2 * math.pi / sizes[i])).contiguous() for i in range(ndim)
+        ]  # kept alive
         modes = (ctypes.c_int64 * 3)(*sizes, *([1] * (3 - ndim)))
         ptrs = [ctypes.c_void_p(c.data_ptr()) for c in self.comps] + [None] * (3 - ndim)
         self.count = k.shape[0]
@@ -49,20 +58,42 @@ class _Points:
         if kind == "cpu":
             last = (torch.get_num_threads(),)
         else:
-            last = (traj.device.index if traj.device.index is not None else torch.cuda.current_device(), max_batch,
-                    int(low_memory))
-        self.handle = getattr(lib, f"mrlang_{kind}_nufft_create")(ndim, modes, self.count, *ptrs, tolerance,
-                                                                  upsampling, *last)
+            last = (
+                (
+                    traj.device.index
+                    if traj.device.index is not None
+                    else torch.cuda.current_device()
+                ),
+                max_batch,
+                int(low_memory),
+            )
+        self.handle = getattr(lib, f"mrlang_{kind}_nufft_create")(
+            ndim, modes, self.count, *ptrs, tolerance, upsampling, *last
+        )
         if not self.handle:
             raise RuntimeError(self._error().decode())
-        weakref.finalize(self, getattr(lib, f"mrlang_{kind}_nufft_destroy"), ctypes.c_void_p(self.handle))
+        weakref.finalize(
+            self,
+            getattr(lib, f"mrlang_{kind}_nufft_destroy"),
+            ctypes.c_void_p(self.handle),
+        )
 
-    def run(self, adjoint: bool, batch: int, image: torch.Tensor, samples: torch.Tensor) -> None:
+    def run(
+        self, adjoint: bool, batch: int, image: torch.Tensor, samples: torch.Tensor
+    ) -> None:
         if self.kind == "cuda":
             with torch.cuda.device(self.device):
-                failed = self._apply(self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr())
+                failed = self._apply(
+                    self.handle,
+                    int(adjoint),
+                    batch,
+                    image.data_ptr(),
+                    samples.data_ptr(),
+                )
         else:
-            failed = self._apply(self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr())
+            failed = self._apply(
+                self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr()
+            )
         if failed:
             raise RuntimeError(self._error().decode())
 
@@ -107,12 +138,22 @@ class NUFFT(Linop):
 
     _native = True
 
-    def __init__(self, traj: torch.Tensor, image_shape: Sequence[int], weights: torch.Tensor | None = None,
-                 toeplitz: bool = True, tolerance: float = TOLERANCE, upsampling: float = UPSAMPLING,
-                 max_batch: int = 0, low_memory: bool = False) -> None:
+    def __init__(
+        self,
+        traj: torch.Tensor,
+        image_shape: Sequence[int],
+        weights: torch.Tensor | None = None,
+        toeplitz: bool = True,
+        tolerance: float = TOLERANCE,
+        upsampling: float = UPSAMPLING,
+        max_batch: int = 0,
+        low_memory: bool = False,
+    ) -> None:
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
-            raise ValueError(f"a trajectory {tuple(traj.shape)} does not sample an image of shape {tuple(image_shape)}")
+            raise ValueError(
+                f"a trajectory {tuple(traj.shape)} does not sample an image of shape {tuple(image_shape)}"  # noqa: E501
+            )
         self.traj = traj
         self.spatial = tuple(image_shape[-ndim:])
         self.batch = tuple(image_shape[:-ndim])
@@ -127,16 +168,25 @@ class NUFFT(Linop):
             self.weights = None
             self._scale = scale
         else:
-            self.weights = (torch.broadcast_to(weights, self.samples).to(traj.device, torch.complex64) * scale).contiguous()
+            self.weights = (
+                torch.broadcast_to(weights, self.samples).to(
+                    traj.device, torch.complex64
+                )
+                * scale
+            ).contiguous()
             self._scale = None
         self.max_batch = max_batch
-        self._points = _Points(traj, self.spatial, tolerance, upsampling, max_batch, low_memory)
+        self._points = _Points(
+            traj, self.spatial, tolerance, upsampling, max_batch, low_memory
+        )
 
     @property
     def H(self) -> Linop:
         if "_H" not in self.__dict__:
             other = object.__new__(NUFFT)
-            other.__dict__.update({k: v for k, v in self.__dict__.items() if k not in ("_N", "_plans")})
+            other.__dict__.update(
+                {k: v for k, v in self.__dict__.items() if k not in ("_N", "_plans")}
+            )
             other.adjoint = not self.adjoint
             other.ishape, other.oshape = self.oshape, self.ishape
             other._H = self
@@ -162,12 +212,19 @@ class NUFFT(Linop):
         psf_points = _Points(self.traj * 2.0, big, min(self.tolerance, 1e-6), 2.0)
         device = self.traj.device
         if self.weights is None:
-            energy = torch.full((self._points.count,), self._scale ** 2, dtype=torch.complex64, device=device)
+            energy = torch.full(
+                (self._points.count,),
+                self._scale**2,
+                dtype=torch.complex64,
+                device=device,
+            )
         else:
-            energy = (self.weights.abs() ** 2).to(torch.complex64).reshape(-1).contiguous()
+            energy = (
+                (self.weights.abs() ** 2).to(torch.complex64).reshape(-1).contiguous()
+            )
         psf = torch.empty(big, dtype=torch.complex64, device=device)
         psf_points.run(True, 1, psf, energy)
-        del psf_points           # its plan and fine grid leave the card now
+        del psf_points  # its plan and fine grid leave the card now
         # Lags of -N along an axis are never used by an image of size N;
         # without them the point-spread function is Hermitian and its
         # transform real, so the transfer function is stored and applied as
@@ -175,7 +232,9 @@ class NUFFT(Linop):
         for axis in range(ndim):
             psf.select(axis, 0).zero_()
         axes = tuple(range(ndim))
-        transfer = torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes)
+        transfer = torch.fft.fftshift(
+            torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
+        )
         transfer = transfer.real.contiguous()
         full = (*self.batch, *big)
         P = Pad(self.ishape, full)
@@ -188,7 +247,9 @@ class NUFFT(Linop):
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         if x.device != self.traj.device:
-            raise ValueError(f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}")
+            raise ValueError(
+                f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}"  # noqa: E501
+            )
         batch = math.prod(self.batch)
         out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
         if self.adjoint:

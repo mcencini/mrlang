@@ -8,7 +8,9 @@ import pathlib
 
 from ._compile import CPU_LEVELS, CompileError, build_library, leveled, symbol
 
-_KERNEL_DIR = pathlib.Path(os.environ.get("MRLANG_KERNELS", pathlib.Path(__file__).parent / "_kernels"))
+_KERNEL_DIR = pathlib.Path(
+    os.environ.get("MRLANG_KERNELS", pathlib.Path(__file__).parent / "_kernels")
+)
 _RUNTIMES: dict[str, ctypes.CDLL] = {}
 _CATALOGS: dict[tuple[str, bool], ctypes.CDLL | None] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
@@ -35,7 +37,9 @@ def cpu_level() -> str:
         forced = os.environ.get("MRLANG_CPU_LEVEL")
         if forced:
             if forced not in CPU_LEVELS:
-                raise ValueError(f"MRLANG_CPU_LEVEL={forced!r}: expected one of {', '.join(CPU_LEVELS)}")
+                raise ValueError(
+                    f"MRLANG_CPU_LEVEL={forced!r}: expected one of {', '.join(CPU_LEVELS)}"  # noqa: E501
+                )
             _LEVEL = forced
         else:
             have = torch.backends.cpu.get_cpu_capability().upper()
@@ -54,7 +58,9 @@ def runtime(kind: str) -> ctypes.CDLL:
             raise ValueError(f"mrlang has no backend for device type {kind!r} yet")
         path = _file("runtime", kind)
         if not path.is_file():
-            raise RuntimeError(f"the mrlang runtime library {path} is missing; run tools/build_kernels.py")
+            raise RuntimeError(
+                f"the mrlang runtime library {path} is missing; run tools/build_kernels.py"  # noqa: E501
+            )
         # Global, so that kernel libraries loaded afterwards bind to it.
         lib = ctypes.CDLL(str(path), mode=os.RTLD_GLOBAL | os.RTLD_NOW)
         getattr(lib, f"mrlang_{kind}_fft_call_count").restype = ctypes.c_uint64
@@ -76,7 +82,9 @@ def _openmp_libraries() -> list[pathlib.Path]:
     import torch
 
     names = sorted(pathlib.Path(torch.__file__).parent.glob("lib/libgomp*.so*"))
-    return names + sorted(pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*"))
+    return names + sorted(
+        pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*")
+    )
 
 
 def _preload(candidates: list[str], what: str) -> None:
@@ -88,7 +96,9 @@ def _preload(candidates: list[str], what: str) -> None:
             return
         except OSError:
             continue
-    raise RuntimeError(f"the NUFFT module needs {what}, which neither PyTorch nor the system provides")
+    raise RuntimeError(
+        f"the NUFFT module needs {what}, which neither PyTorch nor the system provides"
+    )
 
 
 def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
@@ -105,9 +115,13 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             raise ValueError(f"mrlang has no NUFFT for device type {kind!r} yet")
         path = _file("nufft", kind)
         if not path.is_file():
-            raise RuntimeError(f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py")
+            raise RuntimeError(
+                f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py"
+            )
         if kind == "cpu":
-            _preload([*map(str, _openmp_libraries()), "libgomp.so.1"], "GNU OpenMP (libgomp)")
+            _preload(
+                [*map(str, _openmp_libraries()), "libgomp.so.1"], "GNU OpenMP (libgomp)"
+            )
         else:
             import torch
 
@@ -118,16 +132,30 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
         getattr(lib, pre + "last_error").restype = ctypes.c_char_p
         create = getattr(lib, pre + "create")
         create.restype = ctypes.c_void_p
-        create.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p,
-                           ctypes.c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_int]
+        create.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_int,
+        ]
         if kind == "cuda":
             create.argtypes = create.argtypes + [ctypes.c_int, ctypes.c_int]
             lib.mrlang_cuda_nufft_release.argtypes = [ctypes.c_void_p]
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
         getattr(lib, pre + "destroy").restype = None
-        getattr(lib, pre + "apply").argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
-                                               ctypes.c_void_p]
+        getattr(lib, pre + "apply").argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
         _NUFFT[kind] = lib
     return _NUFFT[kind]
 
@@ -139,8 +167,10 @@ def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     for path in _openmp_libraries():
         try:
             gomp = ctypes.CDLL(str(path))
-            entries = [ctypes.cast(getattr(gomp, n), ctypes.c_void_p)
-                       for n in ("GOMP_parallel", "omp_get_thread_num", "omp_get_num_threads")]
+            entries = [
+                ctypes.cast(getattr(gomp, n), ctypes.c_void_p)
+                for n in ("GOMP_parallel", "omp_get_thread_num", "omp_get_num_threads")
+            ]
         except (OSError, AttributeError):
             continue
         lib.mrlang_set_thread_backend(*entries)
@@ -156,7 +186,9 @@ def _jit(text: str, even: bool, kind: str):
     """Compile a form the catalog lacks, into a bounded per-user cache."""
     global _JIT_COMPILES
     name = symbol(text, even)
-    cache = pathlib.Path(os.environ.get("MRLANG_CACHE", pathlib.Path.home() / ".cache" / "mrlang"))
+    cache = pathlib.Path(
+        os.environ.get("MRLANG_CACHE", pathlib.Path.home() / ".cache" / "mrlang")
+    )
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"{name}_{kind}.so"
     if not (leveled(path, cpu_level()) if kind == "cpu" else path).is_file():
@@ -201,10 +233,14 @@ def counters(kind: str = "cpu") -> dict[str, int]:
     ``allocations`` (device allocations for temporaries) and ``cached_bytes``.
     """
     lib = runtime(kind)
-    out = {"fft_calls": int(getattr(lib, f"mrlang_{kind}_fft_call_count")()),
-           "fft_unfolded": int(getattr(lib, f"mrlang_{kind}_fft_unfolded_count")())}
+    out = {
+        "fft_calls": int(getattr(lib, f"mrlang_{kind}_fft_call_count")()),
+        "fft_unfolded": int(getattr(lib, f"mrlang_{kind}_fft_unfolded_count")()),
+    }
     if kind == "cuda":
-        out.update(launches=int(lib.mrlang_cuda_launch_count()),
-                   allocations=int(lib.mrlang_cuda_allocation_count()),
-                   cached_bytes=int(lib.mrlang_cuda_cached_bytes()))
+        out.update(
+            launches=int(lib.mrlang_cuda_launch_count()),
+            allocations=int(lib.mrlang_cuda_allocation_count()),
+            cached_bytes=int(lib.mrlang_cuda_cached_bytes()),
+        )
     return out

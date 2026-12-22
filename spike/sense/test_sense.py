@@ -5,10 +5,9 @@ folded into the passes) and for sizes it did not know, odd ones included
 (the runtime kernel centers and scales).
 """
 
+import mrlang_sense as ms
 import pytest
 import torch
-
-import mrlang_sense as ms
 
 STATIC = (8, 256, 256)
 SHAPES = [STATIC, (4, 64, 48), (5, 30, 22), (3, 15, 20), (2, 9, 7), (1, 1, 1)]
@@ -22,7 +21,9 @@ def pytest_generate_tests(metafunc):
     if "device" in metafunc.fixturenames:
         metafunc.parametrize("device", devices, scope="module")
     if "shape" in metafunc.fixturenames and "shape" not in [
-        a for m in metafunc.definition.iter_markers("parametrize") for a in m.args[0].split(",")
+        a
+        for m in metafunc.definition.iter_markers("parametrize")
+        for a in m.args[0].split(",")
     ]:
         metafunc.parametrize("shape", SHAPES)
 
@@ -30,8 +31,12 @@ def pytest_generate_tests(metafunc):
 @pytest.fixture(autouse=True)
 def on_device(request):
     global DEVICE
-    DEVICE = request.getfixturevalue("device") if "device" in request.fixturenames else "cpu"
-    shape = request.getfixturevalue("shape") if "shape" in request.fixturenames else STATIC
+    DEVICE = (
+        request.getfixturevalue("device") if "device" in request.fixturenames else "cpu"
+    )
+    shape = (
+        request.getfixturevalue("shape") if "shape" in request.fixturenames else STATIC
+    )
     if DEVICE == "cuda" and any(n % 2 for n in shape[1:]):
         pytest.skip("odd sizes do not run on CUDA yet")
     yield
@@ -50,7 +55,10 @@ def problem(shape, seed=0):
 
 def fftc(x, inverse=False):
     f = torch.fft.ifftn if inverse else torch.fft.fftn
-    return torch.fft.fftshift(f(torch.fft.ifftshift(x, dim=(-2, -1)), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
+    return torch.fft.fftshift(
+        f(torch.fft.ifftshift(x, dim=(-2, -1)), dim=(-2, -1), norm="ortho"),
+        dim=(-2, -1),
+    )
 
 
 def ref_forward(x, maps, mask):
@@ -84,7 +92,7 @@ def test_inputs_are_not_modified(device, shape):
     x, y, maps, mask = problem(shape, seed=2)
     copies = [t.clone() for t in (x, y, maps, mask)]
     ms.forward(x, maps, mask), ms.adjoint(y, maps, mask), ms.normal(x, maps, mask)
-    for t, c in zip((x, y, maps, mask), copies):
+    for t, c in zip((x, y, maps, mask), copies, strict=False):
         assert torch.equal(t, c)
 
 
@@ -95,10 +103,14 @@ def test_gradients_match_pytorch(device, shape):
     def loss(fwd, adj):
         xr = x.clone().requires_grad_(True)
         yr = y.clone().requires_grad_(True)
-        value = (fwd(xr, maps, mask) - y).abs().pow(2).sum() + (adj(yr, maps, mask) - x).abs().pow(2).sum()
+        value = (fwd(xr, maps, mask) - y).abs().pow(2).sum() + (
+            adj(yr, maps, mask) - x
+        ).abs().pow(2).sum()
         return torch.autograd.grad(value, (xr, yr))
 
-    for got, expected in zip(loss(ms.forward, ms.adjoint), loss(ref_forward, ref_adjoint)):
+    for got, expected in zip(
+        loss(ms.forward, ms.adjoint), loss(ref_forward, ref_adjoint), strict=False
+    ):
         assert rel(got, expected) < 1e-5
 
 
@@ -107,7 +119,9 @@ def test_normal_gradient_matches_pytorch():
     xr = x.clone().requires_grad_(True)
     (g,) = torch.autograd.grad(ms.normal(xr, maps, mask).abs().pow(2).sum(), xr)
     xe = x.clone().requires_grad_(True)
-    (e,) = torch.autograd.grad(ref_adjoint(ref_forward(xe, maps, mask), maps, mask).abs().pow(2).sum(), xe)
+    (e,) = torch.autograd.grad(
+        ref_adjoint(ref_forward(xe, maps, mask), maps, mask).abs().pow(2).sum(), xe
+    )
     assert rel(g, e) < 1e-5
 
 
@@ -137,11 +151,15 @@ def test_the_three_variants_agree(device):
         try:
             if DEVICE == "cuda" and variant == "general":
                 continue
-            results[variant] = (ms.forward(x, maps, mask), ms.adjoint(y, maps, mask), ms.normal(x, maps, mask))
+            results[variant] = (
+                ms.forward(x, maps, mask),
+                ms.adjoint(y, maps, mask),
+                ms.normal(x, maps, mask),
+            )
         finally:
             ms.VARIANT = None
     for variant, got in results.items():
-        for a, b in zip(got, results["static"]):
+        for a, b in zip(got, results["static"], strict=False):
             assert rel(a, b) < 2e-6, variant
 
 

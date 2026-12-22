@@ -1,3 +1,4 @@
+# ruff: noqa: B023, E501, F821, UP038
 """Linear operator base class and the structural nodes of the operator graph.
 
 A :class:`Linop` is a *description* of a linear map between two tensor
@@ -276,7 +277,7 @@ class Compose(Linop):
         ops = list(ops)
         if not ops:
             raise ValueError("Compose needs at least one operator")
-        for left, right in zip(ops[:-1], ops[1:]):
+        for left, right in zip(ops[:-1], ops[1:], strict=False):
             if left.ishape != right.oshape:
                 raise ShapeError(
                     f"cannot compose {left!r} with {right!r}: "

@@ -15,11 +15,21 @@ import torch
 
 _HERE = pathlib.Path(__file__).parent
 # A local build wins; otherwise the committed prebuilt libraries are used.
-_BUILD = _HERE / "build" if (_HERE / "build").is_dir() else _HERE / "prebuilt" / "linux-x86_64"
+_BUILD = (
+    _HERE / "build"
+    if (_HERE / "build").is_dir()
+    else _HERE / "prebuilt" / "linux-x86_64"
+)
 
 # An MLIR `memref<?xcomplex<f32>>` argument expands to five C arguments:
 # allocated pointer, aligned pointer, offset, size, stride (in elements).
-_MEMREF = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
+_MEMREF = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.c_int64,
+]
 _KERNELS = ("mrlang_diag_chain_apply", "mrlang_diag_chain_adjoint")
 _LIBS: dict[str, ctypes.CDLL] = {}
 
@@ -63,7 +73,9 @@ def _flat(t: torch.Tensor, like: torch.Tensor | None = None) -> torch.Tensor:
     return t.to(torch.complex64).contiguous()
 
 
-def _run(name: str, src: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _run(
+    name: str, src: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
     src = _flat(src)
     a, b = _flat(a, src), _flat(b, src)
     if not (a.device == b.device == src.device):
@@ -114,6 +126,8 @@ def diag_chain(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tenso
     return _DiagChain.apply(x, a, b)
 
 
-def diag_chain_adjoint(y: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def diag_chain_adjoint(
+    y: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
     """``conj(b) * (conj(a) * y)`` in one fused pass."""
     return _DiagChainAdjoint.apply(y, a, b)

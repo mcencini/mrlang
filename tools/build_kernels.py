@@ -41,17 +41,27 @@ def catalog() -> list[mr.Linop]:
     # Elementary operators, so that any composition can at least run unfused.
     for rank in range(1, 6):
         shape = (2,) * rank
-        for lead in (0, 1):          # 1: the output gains a leading dimension (coil maps)
+        for lead in (0, 1):  # 1: the output gains a leading dimension (coil maps)
             if rank - lead < 1:
                 continue
             for wrank in range(1, rank + 1):
                 for make in (c, r):
                     add(mr.Multiply(make(*shape[:wrank]), ishape=shape[lead:]))
                     # The same weights stored as bfloat16 (complex: as pairs).
-                    add(mr.Multiply(make(*shape[:wrank]), ishape=shape[lead:], storage=torch.bfloat16))
+                    add(
+                        mr.Multiply(
+                            make(*shape[:wrank]),
+                            ishape=shape[lead:],
+                            storage=torch.bfloat16,
+                        )
+                    )
         for naxes in range(1, min(rank, 3) + 1):
             for centered in (False, True):
-                add(mr.FFT(shape, axes=tuple(range(rank - naxes, rank)), centered=centered))
+                add(
+                    mr.FFT(
+                        shape, axes=tuple(range(rank - naxes, rank)), centered=centered
+                    )
+                )
         add(mr.Pad(shape, tuple(2 * n for n in shape)))
         # A matrix along an axis: a basis (one matrix), or one per sample.
         if rank >= 2:
@@ -61,7 +71,7 @@ def catalog() -> list[mr.Linop]:
                 for make in (c, r):
                     add(mr.Mix(make(3, 2), shape, axis=axis))
                 if axis < rank - 1:
-                    add(mr.Mix(c(2, 2, *shape[axis + 1:]), shape, axis=axis))
+                    add(mr.Mix(c(2, 2, *shape[axis + 1 :]), shape, axis=axis))
         # Differences along the trailing 1 to 3 axes (total variation), and
         # their normal operator (a periodic Laplacian) as one kernel.
         for naxes in range(1, min(rank, 3) + 1):
@@ -118,7 +128,15 @@ def catalog() -> list[mr.Linop]:
             for storage in (None, torch.bfloat16):
                 maps = c(2, *small)
                 C = mr.Multiply(maps, ishape=small, storage=storage)
-                ops.append(C.H @ Pb.H @ Fb.H @ mr.Multiply(transfer, ishape=(2, *big)) @ Fb @ Pb @ C)
+                ops.append(
+                    C.H
+                    @ Pb.H
+                    @ Fb.H
+                    @ mr.Multiply(transfer, ishape=(2, *big))
+                    @ Fb
+                    @ Pb
+                    @ C
+                )
     return ops
 
 
@@ -127,7 +145,9 @@ def main() -> None:
     as ``kernels64_*`` (an opt-in: mrlang ships and defaults to single)."""
     args = [a for a in sys.argv[1:] if a != "--double"]
     double = "--double" in sys.argv[1:]
-    out = pathlib.Path(args[0]) if args else pathlib.Path(mr.__file__).parent / "_kernels"
+    out = (
+        pathlib.Path(args[0]) if args else pathlib.Path(mr.__file__).parent / "_kernels"
+    )
     out.mkdir(parents=True, exist_ok=True)
     dtype = torch.complex128 if double else torch.complex64
     stem = "kernels64" if double else "kernels"
@@ -136,7 +156,10 @@ def main() -> None:
         # Each form in two variants: centered FFT sizes promised even
         # (centering is a sign pattern folded into the passes), and any
         # sizes (centering by phase weights, fused the same way).
-        forms += [(form(op, even=True, dtype=dtype)[0], True), (form(op, even=False, dtype=dtype)[0], False)]
+        forms += [
+            (form(op, even=True, dtype=dtype)[0], True),
+            (form(op, even=False, dtype=dtype)[0], False),
+        ]
     for kind in ("cpu", "cuda"):
         t = time.perf_counter()
         if not double:
@@ -144,7 +167,9 @@ def main() -> None:
         symbols = build_library(forms, kind, out / f"{stem}_{kind}.so")
         built = sorted(out.glob(f"{stem}_{kind}*.so"))
         sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
-        print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
+        print(
+            f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s"
+        )
 
 
 if __name__ == "__main__":

@@ -22,11 +22,35 @@ a sequence of the kernels of its factors, and its plan says so.
 from ._apply import MissingKernel
 from ._compile import CompileError
 from ._linop import FFT, Grad, Linop, Mix, Multiply, Pad
-from ._nufft import NUFFT
-from ._solvers import admm, cg, fista, max_eig, soft_threshold
 from ._model import SignalModel, gauss_newton
+from ._nufft import NUFFT
 from ._priors import Wavelet, low_rank_threshold
-from ._torchop import TorchOp
 from ._runtime import counters, cpu_level, jit_compile_count, threads_attached
+from ._solvers import admm, cg, fista, max_eig, soft_threshold
+from ._torchop import TorchOp
 
-__all__ = ["Linop", "Multiply", "FFT", "Pad", "Grad", "Mix", "NUFFT", "cpu_level", "MissingKernel", "CompileError", "counters", "jit_compile_count", "threads_attached", "cg", "admm", "fista", "max_eig", "soft_threshold", "TorchOp", "Wavelet", "low_rank_threshold", "SignalModel", "gauss_newton"]
+__all__ = [
+    "Linop",
+    "Multiply",
+    "FFT",
+    "Pad",
+    "Grad",
+    "Mix",
+    "NUFFT",
+    "cpu_level",
+    "MissingKernel",
+    "CompileError",
+    "counters",
+    "jit_compile_count",
+    "threads_attached",
+    "cg",
+    "admm",
+    "fista",
+    "max_eig",
+    "soft_threshold",
+    "TorchOp",
+    "Wavelet",
+    "low_rank_threshold",
+    "SignalModel",
+    "gauss_newton",
+]

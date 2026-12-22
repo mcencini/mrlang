@@ -18,7 +18,7 @@ step.
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 import torch
 
@@ -55,14 +55,19 @@ class SignalModel:
             oshape = tuple(self(x).shape)
 
         if hasattr(model, "A_jvp") and hasattr(model, "A_vjp"):
+
             def forward(d):
                 return self._frames_first(model.A_jvp(x, d.real.to(x.dtype)))
 
             def adjoint(v):
                 return model.A_vjp(x, torch.movedim(v, 0, -1)).real.to(x.dtype)
+
         else:
+
             def forward(d):
-                return self._frames_first(torch.func.jvp(model, (x,), (d.real.to(x.dtype),))[1])
+                return self._frames_first(
+                    torch.func.jvp(model, (x,), (d.real.to(x.dtype),))[1]
+                )
 
             def adjoint(v):
                 with torch.enable_grad():
@@ -73,11 +78,22 @@ class SignalModel:
                     (grad,) = torch.autograd.grad((w.conj() * out).real.sum(), p)
                 return grad
 
-        return TorchOp(forward, tuple(x.shape), oshape, adjoint=adjoint, name="Jacobian")
+        return TorchOp(
+            forward, tuple(x.shape), oshape, adjoint=adjoint, name="Jacobian"
+        )
 
 
-def gauss_newton(model: SignalModel, E: Linop, y: torch.Tensor, x0: torch.Tensor, *, iters: int = 10,
-                 cg_iters: int = 10, lam: float = 0.0, callback: Callable | None = None) -> torch.Tensor:
+def gauss_newton(
+    model: SignalModel,
+    E: Linop,
+    y: torch.Tensor,
+    x0: torch.Tensor,
+    *,
+    iters: int = 10,
+    cg_iters: int = 10,
+    lam: float = 0.0,
+    callback: Callable | None = None,
+) -> torch.Tensor:
     """Fit parameter maps through an encoding: ``min_x ||E M(x) - y||^2 +
     lam ||x - x0||^2`` by regularised Gauss-Newton.
 
@@ -88,7 +104,7 @@ def gauss_newton(model: SignalModel, E: Linop, y: torch.Tensor, x0: torch.Tensor
     """
     x = x0.clone()
     EN, EH = E.N, E.H
-    b = EH(y)                                   # E^H y, once
+    b = EH(y)  # E^H y, once
     for i in range(iters):
         signal = model(x)
         J = model.linearize(x)
@@ -96,7 +112,7 @@ def gauss_newton(model: SignalModel, E: Linop, y: torch.Tensor, x0: torch.Tensor
         if lam:
             rhs.sub_(x - x0, alpha=lam)
 
-        def normal(d: torch.Tensor) -> torch.Tensor:
+        def normal(d: torch.Tensor, J: Linop = J) -> torch.Tensor:
             return J.H(EN(J(d)))
 
         d = cg(normal, rhs, lam=lam, iters=cg_iters)

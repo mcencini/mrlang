@@ -42,34 +42,80 @@ def tool(env: str, *candidates: str) -> str:
         found = shutil.which(name) or (name if pathlib.Path(name).is_file() else None)
         if found:
             return found
-    raise CompileError(f"compiler tool {candidates[-1]!r} not found; set {env} or install LLVM 18")
+    raise CompileError(
+        f"compiler tool {candidates[-1]!r} not found; set {env} or install LLVM 18"
+    )
 
 
 def run(cmd: list[str]) -> None:
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        raise CompileError(f"{pathlib.Path(cmd[0]).name} failed:\n{result.stderr.strip()}")
+        raise CompileError(
+            f"{pathlib.Path(cmd[0]).name} failed:\n{result.stderr.strip()}"
+        )
 
 
-_FRONT = ["--linalg-fuse-elementwise-ops", "--mri-reuse-buffers", "--eliminate-empty-tensors",
-          "--one-shot-bufferize", "--cse", "--canonicalize", "--buffer-deallocation-pipeline"]
+_FRONT = [
+    "--linalg-fuse-elementwise-ops",
+    "--mri-reuse-buffers",
+    "--eliminate-empty-tensors",
+    "--one-shot-bufferize",
+    "--cse",
+    "--canonicalize",
+    "--buffer-deallocation-pipeline",
+]
 # Each pass over the data is split over threads along its outermost
 # dimension; the inner dimensions stay plain loops for the vectorizer.
-_CPU = ["--mri-lower-to-runtime=backend=cpu", "--mri-copies-to-linalg", "--convert-linalg-to-parallel-loops", "--mri-parallelize-outer-loops",
-        "--convert-scf-to-openmp", "--canonicalize", "--lower-affine", "--convert-complex-to-llvm",
-        "--convert-scf-to-cf", "--convert-math-to-llvm", "--expand-strided-metadata", "--lower-affine",
-        "--finalize-memref-to-llvm", "--convert-arith-to-llvm", "--convert-openmp-to-llvm",
-        "--convert-func-to-llvm", "--convert-cf-to-llvm", "--reconcile-unrealized-casts"]
+_CPU = [
+    "--mri-lower-to-runtime=backend=cpu",
+    "--mri-copies-to-linalg",
+    "--convert-linalg-to-parallel-loops",
+    "--mri-parallelize-outer-loops",
+    "--convert-scf-to-openmp",
+    "--canonicalize",
+    "--lower-affine",
+    "--convert-complex-to-llvm",
+    "--convert-scf-to-cf",
+    "--convert-math-to-llvm",
+    "--expand-strided-metadata",
+    "--lower-affine",
+    "--finalize-memref-to-llvm",
+    "--convert-arith-to-llvm",
+    "--convert-openmp-to-llvm",
+    "--convert-func-to-llvm",
+    "--convert-cf-to-llvm",
+    "--reconcile-unrealized-casts",
+]
 _CUDA = [
-    ["--mri-copies-to-linalg", "--mri-reductions-innermost", "--convert-linalg-to-parallel-loops",
-     "--mri-collapse-parallel-loops", "--mri-alloc-on-device", "--mri-lower-to-runtime=backend=cuda",
-     "--scf-parallel-loop-tiling=parallel-loop-tile-sizes=256 no-min-max-bounds=true",
-     "--gpu-map-parallel-loops", "--convert-parallel-loops-to-gpu", "--gpu-kernel-outlining"],
-    ["--nvvm-attach-target=chip=sm_60 O=3", "--convert-complex-to-llvm", "--expand-strided-metadata",
-     "--lower-affine", "--convert-scf-to-cf", "--convert-gpu-to-nvvm", "--convert-math-to-llvm",
-     "--finalize-memref-to-llvm", "--convert-arith-to-llvm", "--convert-index-to-llvm", "--convert-func-to-llvm",
-     "--convert-cf-to-llvm", "--gpu-to-llvm", "--reconcile-unrealized-casts",
-     "--gpu-module-to-binary=format=assembly"],
+    [
+        "--mri-copies-to-linalg",
+        "--mri-reductions-innermost",
+        "--convert-linalg-to-parallel-loops",
+        "--mri-collapse-parallel-loops",
+        "--mri-alloc-on-device",
+        "--mri-lower-to-runtime=backend=cuda",
+        "--scf-parallel-loop-tiling=parallel-loop-tile-sizes=256 no-min-max-bounds=true",  # noqa: E501
+        "--gpu-map-parallel-loops",
+        "--convert-parallel-loops-to-gpu",
+        "--gpu-kernel-outlining",
+    ],
+    [
+        "--nvvm-attach-target=chip=sm_60 O=3",
+        "--convert-complex-to-llvm",
+        "--expand-strided-metadata",
+        "--lower-affine",
+        "--convert-scf-to-cf",
+        "--convert-gpu-to-nvvm",
+        "--convert-math-to-llvm",
+        "--finalize-memref-to-llvm",
+        "--convert-arith-to-llvm",
+        "--convert-index-to-llvm",
+        "--convert-func-to-llvm",
+        "--convert-cf-to-llvm",
+        "--gpu-to-llvm",
+        "--reconcile-unrealized-casts",
+        "--gpu-module-to-binary=format=assembly",
+    ],
 ]
 
 
@@ -80,13 +126,17 @@ CPU_LEVELS = ("x86-64", "x86-64-v3", "x86-64-v4")
 
 def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     """Lower one form to LLVM IR (its function carries its symbol name)."""
-    opt = tool("MRLANG_OPT", str(_ROOT / "build" / "compiler" / "mrlang-opt"), "mrlang-opt")
+    opt = tool(
+        "MRLANG_OPT", str(_ROOT / "build" / "compiler" / "mrlang-opt"), "mrlang-opt"
+    )
     translate = tool("MLIR_TRANSLATE", "mlir-translate-18", "mlir-translate")
     name = symbol(text, even)
     src = work / f"{name}.mlir"
     src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
     lower = "--mri-lower-to-linalg" + ("=assume-even-fft-sizes" if even else "")
-    stages = [["--canonicalize", lower] + _FRONT + (_CPU if kind == "cpu" else _CUDA[0])]
+    stages = [
+        ["--canonicalize", lower] + _FRONT + (_CPU if kind == "cpu" else _CUDA[0])
+    ]
     if kind == "cuda":
         stages.append(_CUDA[1])
     for i, passes in enumerate(stages):
@@ -101,7 +151,9 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     if kind == "cuda" and "@memcpy" in code:
         raise CompileError(f"{name}: host memcpy in code that handles device memory")
     if "@memrefCopy" in code:
-        raise CompileError(f"{name}: a buffer copy was left to MLIR's runner library, which is not shipped")
+        raise CompileError(
+            f"{name}: a buffer copy was left to MLIR's runner library, which is not shipped"  # noqa: E501
+        )
     ll.write_text(code)
     return ll
 
@@ -114,11 +166,16 @@ def _object(ll: pathlib.Path, kind: str, level: str | None) -> pathlib.Path:
     return obj
 
 
-def build_library(forms: list[tuple[str, bool]], kind: str, out: pathlib.Path,
-                  levels: tuple[str, ...] = CPU_LEVELS) -> list[str]:
+def build_library(
+    forms: list[tuple[str, bool]],
+    kind: str,
+    out: pathlib.Path,
+    levels: tuple[str, ...] = CPU_LEVELS,
+) -> list[str]:
     """Compile forms into one kernel library; returns their symbols.
 
-    For the CPU, one library is written per level in CPU_LEVELS, as ``<stem>_<level>.so`` beside ``out``.  The forms are
+    For the CPU, one library is written per level in CPU_LEVELS, as
+    ``<stem>_<level>.so`` beside ``out``.  The forms are
     lowered once; only the last step differs between levels.
 
     The runtime's symbols stay undefined: the runtime library is loaded
@@ -129,7 +186,7 @@ def build_library(forms: list[tuple[str, bool]], kind: str, out: pathlib.Path,
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
         irs = [_ir(text, even, kind, work) for text, even in unique]
-        for level in (levels if kind == "cpu" else (None,)):
+        for level in levels if kind == "cpu" else (None,):
             objects = [str(_object(ll, kind, level)) for ll in irs]
             dst = leveled(out, level)
             tmp_out = dst.with_suffix(f".{os.getpid()}.tmp")
@@ -140,7 +197,9 @@ def build_library(forms: list[tuple[str, bool]], kind: str, out: pathlib.Path,
 
 def leveled(path: pathlib.Path, level: str | None) -> pathlib.Path:
     """``kernels_cpu.so`` -> ``kernels_cpu_x86-64-v3.so``."""
-    return path if level is None else path.with_name(f"{path.stem}_{level}{path.suffix}")
+    return (
+        path if level is None else path.with_name(f"{path.stem}_{level}{path.suffix}")
+    )
 
 
 def build_runtime(kind: str, out: pathlib.Path) -> None:
@@ -148,8 +207,15 @@ def build_runtime(kind: str, out: pathlib.Path) -> None:
     rt = _ROOT / "runtime"
     if kind == "cpu":
         inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'pocketfft'}"]
-        src = [str(p) for p in (rt / "cpu").glob("*.cpp") if p.name != "nufft.cpp"]  # tools/build_nufft.py
-        zig = subprocess.run([sys.executable, "-m", "ziglang", "version"], capture_output=True).returncode == 0
+        src = [
+            str(p) for p in (rt / "cpu").glob("*.cpp") if p.name != "nufft.cpp"
+        ]  # tools/build_nufft.py
+        zig = (
+            subprocess.run(
+                [sys.executable, "-m", "ziglang", "version"], capture_output=True
+            ).returncode
+            == 0
+        )
         for level in CPU_LEVELS:
             dst = leveled(out, level)
             tmp = dst.with_suffix(f".{os.getpid()}.tmp")
@@ -158,17 +224,59 @@ def build_runtime(kind: str, out: pathlib.Path) -> None:
             # runtime of the AVX-512 level is the AVX2 build.
             level = "x86-64-v3" if level == "x86-64-v4" else level
             if zig:  # old-glibc target, C++ library linked statically
-                run([sys.executable, "-m", "ziglang", "c++", "-target", "x86_64-linux-gnu.2.17",
-                     "-march=" + level.replace("-", "_"), "-O3", "-fPIC", "-std=c++17", "-shared", "-s",
-                     *inc, *src, "-o", str(tmp)])
+                run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "ziglang",
+                        "c++",
+                        "-target",
+                        "x86_64-linux-gnu.2.17",
+                        "-march=" + level.replace("-", "_"),
+                        "-O3",
+                        "-fPIC",
+                        "-std=c++17",
+                        "-shared",
+                        "-s",
+                        *inc,
+                        *src,
+                        "-o",
+                        str(tmp),
+                    ]
+                )
             else:
                 cxx = tool("CLANGXX", "clang++-18", "clang++")
-                run([cxx, "-O3", f"-march={level}", "-fPIC", "-std=c++17", "-shared", "-static-libstdc++",
-                     "-static-libgcc", *inc, *src, "-o", str(tmp)])
+                run(
+                    [
+                        cxx,
+                        "-O3",
+                        f"-march={level}",
+                        "-fPIC",
+                        "-std=c++17",
+                        "-shared",
+                        "-static-libstdc++",
+                        "-static-libgcc",
+                        *inc,
+                        *src,
+                        "-o",
+                        str(tmp),
+                    ]
+                )
             os.replace(tmp, dst)
     else:
         tmp = out.with_suffix(f".{os.getpid()}.tmp")
         clang = tool("CLANG", "clang-18", "clang")
-        run([clang, "-O2", "-fPIC", "-shared", f"-I{rt}", *[str(p) for p in (rt / "cuda").glob("*.c")],
-             "-l:libdl.so.2", "-o", str(tmp)])
+        run(
+            [
+                clang,
+                "-O2",
+                "-fPIC",
+                "-shared",
+                f"-I{rt}",
+                *[str(p) for p in (rt / "cuda").glob("*.c")],
+                "-l:libdl.so.2",
+                "-o",
+                str(tmp),
+            ]
+        )
         os.replace(tmp, out)

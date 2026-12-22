@@ -1,3 +1,4 @@
+# ruff: noqa: B023, E501, F821, UP038
 """The mri dialect rejects ill-formed operator descriptions with a clear error.
 
 Run with pytest; needs mrlang-opt (MRLANG_OPT, or build/compiler/mrlang-opt).
@@ -9,7 +10,9 @@ import subprocess
 
 import pytest
 
-OPT = os.environ.get("MRLANG_OPT", str(pathlib.Path(__file__).parents[2] / "build/compiler/mrlang-opt"))
+OPT = os.environ.get(
+    "MRLANG_OPT", str(pathlib.Path(__file__).parents[2] / "build/compiler/mrlang-opt")
+)
 IMG, KSP = "tensor<16x16xcomplex<f32>>", "tensor<4x16x16xcomplex<f32>>"
 LIN = lambda d, c: f"!mri.linop<{d} -> {c}>"  # noqa: E731
 
@@ -84,7 +87,9 @@ def test_algebra_canonicalizes():
   %N = mri.compose %AH, %AHH : {LIN(KSP, IMG)}, {LIN(IMG, KSP)}
   %y = mri.apply %N, %x : {LIN(IMG, IMG)}, {IMG}
   "test.use"(%y) : ({IMG}) -> ()"""
-    result = run(body, f"%w: {KSP}, %x: {IMG}", "--canonicalize", "--allow-unregistered-dialect")
+    result = run(
+        body, f"%w: {KSP}, %x: {IMG}", "--canonicalize", "--allow-unregistered-dialect"
+    )
     assert result.returncode == 0, result.stderr
     out = result.stdout
     # N = (C^H F^H)(F C): one flat product of four factors, adjoints pushed

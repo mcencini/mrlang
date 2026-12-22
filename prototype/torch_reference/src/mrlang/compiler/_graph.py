@@ -1,3 +1,4 @@
+# ruff: noqa: B023, E501, F821, UP038
 """Graph traversal, IR dump and static verification."""
 
 from __future__ import annotations

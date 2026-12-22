@@ -49,7 +49,9 @@ def max_eig(N, x0: torch.Tensor, iters: int = 30) -> float:
     return eig
 
 
-def _cg(N: Callable, b: torch.Tensor, x: torch.Tensor, maxiter: int, tol: float) -> torch.Tensor:
+def _cg(
+    N: Callable, b: torch.Tensor, x: torch.Tensor, maxiter: int, tol: float
+) -> torch.Tensor:
     r = b - N(x)
     p = r
     rs = _rdot(r, r)
@@ -141,7 +143,11 @@ class FISTA:
         step = self.step
         if step is None:
             gen = torch.Generator().manual_seed(0)
-            v = torch.randn(b.shape, generator=gen, dtype=b.real.dtype).to(b.device).to(b.dtype)
+            v = (
+                torch.randn(b.shape, generator=gen, dtype=b.real.dtype)
+                .to(b.device)
+                .to(b.dtype)
+            )
             eig = max_eig(N, v)
             step = 1.0 / eig if eig > 0 else 1.0
 
@@ -220,10 +226,10 @@ class ADMM:
         us = [torch.zeros_like(z) for z in zs]
         for k in range(self.maxiter):
             rhs = b
-            for T, z, u in zip(Ts, zs, us):
+            for T, z, u in zip(Ts, zs, us, strict=False):
                 rhs = rhs + rho * T.adjoint(z - u)
             x = _cg(lhs, rhs, x, self.cg_iter, 0.0)
-            for i, (T, p) in enumerate(zip(Ts, self.priors)):
+            for i, (T, p) in enumerate(zip(Ts, self.priors, strict=False)):
                 Tx = T.apply(x)
                 zs[i] = p.prox(Tx + us[i], 1.0 / rho)
                 us[i] = us[i] + Tx - zs[i]
@@ -246,6 +252,15 @@ class PnPADMM(ADMM):
     objective is minimised and convergence is not guaranteed.
     """
 
-    def __init__(self, denoiser, rho: float = 1.0, maxiter: int = 20, cg_iter: int = 10, callback=None):
+    def __init__(
+        self,
+        denoiser,
+        rho: float = 1.0,
+        maxiter: int = 20,
+        cg_iter: int = 10,
+        callback=None,
+    ):
         prior = denoiser if isinstance(denoiser, Denoiser) else Denoiser(denoiser)
-        super().__init__(prior, rho=rho, maxiter=maxiter, cg_iter=cg_iter, callback=callback)
+        super().__init__(
+            prior, rho=rho, maxiter=maxiter, cg_iter=cg_iter, callback=callback
+        )

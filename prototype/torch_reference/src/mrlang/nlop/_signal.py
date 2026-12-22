@@ -51,7 +51,9 @@ class SignalModel(Nlop):
         scale = dict(scale or {})
         unknown = set(scale) - set(self.params)
         if unknown:
-            raise ValueError(f"scale given for parameters that are not unknowns: {sorted(unknown)}")
+            raise ValueError(
+                f"scale given for parameters that are not unknowns: {sorted(unknown)}"
+            )
         self.scale = [float(scale.get(p, 1.0)) for p in self.params]
         spatial = tuple(int(s) for s in spatial)
         super().__init__((len(self.params),) + spatial, (model.nframes,) + spatial)
@@ -59,7 +61,7 @@ class SignalModel(Nlop):
     def tissue(self, x: torch.Tensor) -> dict:
         """Physical parameter maps for the operator input ``x``."""
         out = dict(self.fixed)
-        for i, (name, s) in enumerate(zip(self.params, self.scale)):
+        for i, (name, s) in enumerate(zip(self.params, self.scale, strict=False)):
             out[name] = x[i] * s
         return out
 

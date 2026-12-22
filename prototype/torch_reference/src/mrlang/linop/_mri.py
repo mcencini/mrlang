@@ -112,7 +112,9 @@ class _Batched(Linop):
         return self.op._normal(x)
 
 
-def TimeSegmented(encoding: Linop, image_factors: torch.Tensor, sample_factors: torch.Tensor) -> Linop:
+def TimeSegmented(
+    encoding: Linop, image_factors: torch.Tensor, sample_factors: torch.Tensor
+) -> Linop:
     """Time-segmented model ``sum_l D_l @ encoding @ C_l``.
 
     This is the usual off-resonance approximation
@@ -129,9 +131,11 @@ def TimeSegmented(encoding: Linop, image_factors: torch.Tensor, sample_factors: 
         ``encoding.oshape``.
     """
     terms = []
-    for c, b in zip(image_factors, sample_factors):
+    for c, b in zip(image_factors, sample_factors, strict=False):
         terms.append(
-            Diagonal(b, ishape=encoding.oshape) @ encoding @ Diagonal(c, ishape=encoding.ishape)
+            Diagonal(b, ishape=encoding.oshape)
+            @ encoding
+            @ Diagonal(c, ishape=encoding.ishape)
         )
     out = terms[0]
     for t in terms[1:]:

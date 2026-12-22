@@ -8,14 +8,15 @@ import platform
 import time
 import traceback
 
-import torch
-
 import mrlang_spike as ms
+import torch
 
 
 def _rand(n, seed, device):
     g = torch.Generator().manual_seed(seed)
-    return torch.complex(torch.randn(n, generator=g), torch.randn(n, generator=g)).to(device)
+    return torch.complex(torch.randn(n, generator=g), torch.randn(n, generator=g)).to(
+        device
+    )
 
 
 def _sync(device):
@@ -36,7 +37,9 @@ def _best(fn, device, reps=7):
 
 def check_forward(device):
     x, a, b = (_rand(100_003, s, device) for s in range(3))
-    err = ((ms.diag_chain(x, a, b) - a * (b * x)).abs().max() / (a * b * x).abs().max()).item()
+    err = (
+        (ms.diag_chain(x, a, b) - a * (b * x)).abs().max() / (a * b * x).abs().max()
+    ).item()
     assert err < 1e-5, f"relative error {err:.2e}"
     return f"relative error {err:.1e}"
 

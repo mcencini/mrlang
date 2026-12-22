@@ -45,7 +45,9 @@ def _native(op: Linop) -> bool:
     return getattr(op, "_native", False)
 
 
-def _plan(op: Linop, device: torch.device, dtype: torch.dtype = torch.complex64) -> Plan:
+def _plan(
+    op: Linop, device: torch.device, dtype: torch.dtype = torch.complex64
+) -> Plan:
     cache = op.__dict__.setdefault("_plans", {}).setdefault(dtype, {})
     kind = device.type
     double = dtype == torch.complex128
@@ -53,7 +55,7 @@ def _plan(op: Linop, device: torch.device, dtype: torch.dtype = torch.complex64)
         # Library transforms (the NUFFT) are steps of their own; the compiled
         # factors between them are planned, and fused, as usual.
         steps: list[Step] = []
-        run: list[Linop] = []          # in order of application
+        run: list[Linop] = []  # in order of application
 
         def flush() -> None:
             if run:
@@ -75,21 +77,35 @@ def _plan(op: Linop, device: torch.device, dtype: torch.dtype = torch.complex64)
             cache[device] = Plan([whole], fused=True)
         else:
             factors = op._factors()
-            steps = [_step(f, device, dtype) for f in reversed(factors)]  # order of application
+            steps = [
+                _step(f, device, dtype) for f in reversed(factors)
+            ]  # order of application
             if len(factors) == 1 or any(s is None for s in steps):
-                missing = next(f for f, s in zip(reversed(factors), steps) if s is None) if len(factors) > 1 else op
+                missing = (
+                    next(
+                        f
+                        for f, s in zip(reversed(factors), steps, strict=False)
+                        if s is None
+                    )  # noqa: E501
+                    if len(factors) > 1
+                    else op
+                )
                 if double:
                     raise MissingKernel(
-                        f"no double-precision {kind} kernel for {missing!r}. mrlang computes in single precision "
-                        "by default and ships no double kernels: build them with `tools/build_kernels.py "
-                        "--double`, set MRLANG_JIT=1, or pass complex64 data.")
+                        f"no double-precision {kind} kernel for {missing!r}. mrlang computes in single precision "  # noqa: E501
+                        "by default and ships no double kernels: build them with `tools/build_kernels.py "  # noqa: E501
+                        "--double`, set MRLANG_JIT=1, or pass complex64 data."
+                    )
                 raise MissingKernel(
-                    f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "
+                    f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "  # noqa: E501
                     "or set MRLANG_JIT=1 to compile it on this machine (needs LLVM 18)."
                 )
-            cache[device] = Plan(steps, fused=False,
-                               note="this composition is not in the kernel catalog, so its factors run one "
-                                    "after the other without fusion")
+            cache[device] = Plan(
+                steps,
+                fused=False,
+                note="this composition is not in the kernel catalog, so its factors run one "  # noqa: E501
+                "after the other without fusion",
+            )
     return cache[device]
 
 
@@ -97,32 +113,54 @@ def describe(op: Linop, device: torch.device) -> str:
     kind = device.type
     plan = _plan(op, device)
     where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
-    head = f"{op!r} on {where}: " + ("1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence")
-    lines = [head] + [f"  {i + 1}. {s.op!r}" + (f"  [{getattr(s.op, '_label', None) or ('cuFINUFFT' if kind == 'cuda' else 'FINUFFT')}]" if _native(s.op) else "" if s.op._even()
-                                                 else "  [odd FFT size: centered with phase weights, still fused]")
-                      for i, s in enumerate(plan.steps)]
+    head = f"{op!r} on {where}: " + (
+        "1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence"
+    )
+    lines = [head] + [
+        f"  {i + 1}. {s.op!r}"
+        + (
+            f"  [{getattr(s.op, '_label', None) or ('cuFINUFFT' if kind == 'cuda' else 'FINUFFT')}]"  # noqa: E501
+            if _native(s.op)
+            else (
+                ""
+                if s.op._even()
+                else "  [odd FFT size: centered with phase weights, still fused]"
+            )
+        )
+        for i, s in enumerate(plan.steps)
+    ]
     if plan.note:
         lines.append(f"  note: {plan.note}")
     if jit_enabled():
-        lines.append("  note: MRLANG_JIT is on; missing forms are compiled on this machine")
+        lines.append(
+            "  note: MRLANG_JIT is on; missing forms are compiled on this machine"
+        )
     return "\n".join(lines)
 
 
 def _memref(t: torch.Tensor) -> list:
     """The C arguments of an MLIR memref: two pointers, offset, sizes, strides."""
     ptr = ctypes.c_void_p(t.data_ptr())
-    return [ptr, ptr, ctypes.c_int64(0)] + [ctypes.c_int64(n) for n in (*t.shape, *t.stride())]
+    return [ptr, ptr, ctypes.c_int64(0)] + [
+        ctypes.c_int64(n) for n in (*t.shape, *t.stride())
+    ]
 
 
 def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
     kind = x.device.type
     # Single precision unless the data is double: double is an opt-in.
-    dtype = torch.complex128 if x.dtype in (torch.complex128, torch.float64) else torch.complex64
+    dtype = (
+        torch.complex128
+        if x.dtype in (torch.complex128, torch.float64)
+        else torch.complex64
+    )
     plan = _plan(op, x.device, dtype)
     x = x.to(dtype).contiguous()
     if any(_native(s.op) for s in plan.steps):
         if dtype != torch.complex64:
-            raise NotImplementedError("the non-uniform FFT is built in single precision only")
+            raise NotImplementedError(
+                "the non-uniform FFT is built in single precision only"
+            )
         for step in plan.steps:
             x = step.op._apply_native(x) if _native(step.op) else _run(step.op, x)
         return x
@@ -130,7 +168,9 @@ def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
     for step in plan.steps:
         for w in step.weights:
             if isinstance(w, torch.Tensor) and w.device != x.device:
-                raise ValueError(f"the input is on {x.device} but a weight of the operator is on {w.device}")
+                raise ValueError(
+                    f"the input is on {x.device} but a weight of the operator is on {w.device}"  # noqa: E501
+                )
         out = torch.empty(step.op.oshape, dtype=dtype, device=x.device)
         args = [*_memref(x)]
         for w in step.weights:

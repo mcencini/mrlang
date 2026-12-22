@@ -1,11 +1,11 @@
+# ruff: noqa: B023, E501, F821, UP038
 """What the first compiled call on a card costs in a fresh process: the driver
 compiles the PTX of each kernel when it is first launched."""
 
 import time
 
-import torch
-
 import mrlang_sense as ms
+import torch
 from test_sense import problem
 
 x, _, maps, mask = (t.cuda() for t in problem((8, 256, 256)))
@@ -16,4 +16,6 @@ for label in ("first", "second", "third"):
     t = time.perf_counter()
     ms.normal(x, maps, mask)
     torch.cuda.synchronize()
-    print(f"{label} call of the normal operator: {(time.perf_counter() - t) * 1e3:8.3f} ms")
+    print(
+        f"{label} call of the normal operator: {(time.perf_counter() - t) * 1e3:8.3f} ms"
+    )

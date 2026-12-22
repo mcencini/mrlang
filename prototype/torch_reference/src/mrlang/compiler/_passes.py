@@ -61,7 +61,7 @@ class Pass:
         children = node.children
         if children:
             new_children = [self._rewrite(c, log, memo, budget) for c in children]
-            if any(a is not b for a, b in zip(children, new_children)):
+            if any(a is not b for a, b in zip(children, new_children, strict=False)):
                 node = node._with_children(new_children)
         new = self.visit(node, log)
         if new is not node and budget[0] > 0:
@@ -194,12 +194,18 @@ class FuseDiagonals(Pass):
                     shape = torch.broadcast_shapes(tuple(wl.shape), tuple(wr.shape))
                 except RuntimeError:
                     shape = None
-                if shape is not None and math.prod(shape) <= max(wl.numel(), wr.numel()):
+                if shape is not None and math.prod(shape) <= max(
+                    wl.numel(), wr.numel()
+                ):
                     fused = Diagonal(wl * wr, ishape=right.ishape)
                     if fused.oshape == left.oshape:
                         ops[i : i + 2] = [fused]
                         changed = True
-                        self._log(log, "fuse", f"weights {tuple(wl.shape)} * {tuple(wr.shape)}")
+                        self._log(
+                            log,
+                            "fuse",
+                            f"weights {tuple(wl.shape)} * {tuple(wr.shape)}",
+                        )
                         continue
             i += 1
         if not changed:
@@ -259,7 +265,9 @@ class MatchNormal(Pass):
                 inner = ops[i + 1]
                 ops[i : i + 2] = [Normal(inner)]
                 changed = True
-                kind = "fast kernel" if inner.has_fast_normal else "adjoint after forward"
+                kind = (
+                    "fast kernel" if inner.has_fast_normal else "adjoint after forward"
+                )
                 self._log(log, "normal", f"{inner.opname} ({kind})")
             i += 1
         if not changed:

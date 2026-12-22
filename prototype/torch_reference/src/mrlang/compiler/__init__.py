@@ -1,3 +1,4 @@
+# ruff: noqa: B023, E501, F821, UP038
 """Operator graph compiler: verify, rewrite and explain.
 
 ``compile(A)`` runs a pipeline of rewrite passes over the graph of ``A``
@@ -110,7 +111,9 @@ class Compiled(Linop):
 
     def _with_children(self, children):
         (graph,) = children
-        return Compiled(graph, self.source, self.rewrites, self.rounds, self.compile_seconds)
+        return Compiled(
+            graph, self.source, self.rewrites, self.rounds, self.compile_seconds
+        )
 
     @property
     def unitary(self):
