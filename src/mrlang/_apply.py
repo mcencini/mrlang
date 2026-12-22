@@ -7,6 +7,7 @@ otherwise it is one kernel per elementary factor, and ``LinearOperator.plan`` sa
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import dataclasses
 
@@ -134,26 +135,62 @@ def _plan(
     return cache[device]
 
 
+def _terms(op: LinearOperator) -> list:
+    """The parts of a sum or of a stack, which are planned one by one."""
+    return getattr(op, "terms", [])
+
+
+def _kernel_count(plan: Plan, device: torch.device) -> int:
+    return sum(
+        (
+            sum(_kernel_count(_plan(t, device), device) for _, t in _terms(s.op))
+            if _terms(s.op)
+            else not getattr(s.op, "_any_precision", False)
+        )  # a number, an identity
+        for s in plan.steps
+    )
+
+
+def _nested(op: LinearOperator, device: torch.device) -> list[str]:
+    """What each term of a sum or stack runs: a line for a single kernel,
+    its own plan otherwise."""
+    lines = []
+    for _, term in _terms(op):
+        text = describe(term, device).split("\n")
+        text = [line for line in text if "memory: runs whole" not in line]
+        if getattr(term, "_any_precision", False) and not _terms(term):
+            text = [f"{term!r}  [{term._label}]"]
+        elif len(text) == 2 and _plan(term, device).fused:
+            text = [f"{term!r}  [1 fused kernel]"]
+        lines += ["     - " + text[0]] + ["       " + line for line in text[1:]]
+    return lines
+
+
 def describe(op: LinearOperator, device: torch.device) -> str:
     kind = device.type
     plan = _plan(op, device)
     where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
     head = f"{op!r} on {where}: " + (
-        "1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence"
+        "1 fused kernel"
+        if plan.fused
+        else f"{_kernel_count(plan, device)} kernels in sequence"
     )
-    lines = [head] + [
-        f"  {i + 1}. {s.op!r}"
-        + (
-            f"  [{getattr(s.op, '_label', None) or ('cuFINUFFT' if kind == 'cuda' else 'FINUFFT')}]"  # noqa: E501
-            if _native(s.op)
-            else (
+    lines = [head]
+    for i, s in enumerate(plan.steps):
+        if _native(s.op):
+            label = getattr(s.op, "_label", None)
+            label = label or ("cuFINUFFT" if kind == "cuda" else "FINUFFT")
+        else:
+            label = (
                 ""
                 if s.op._even()
-                else "  [odd FFT size: centered with phase weights, still fused]"
+                else "odd FFT size: centered with phase weights, still fused"
             )
-        )
-        for i, s in enumerate(plan.steps)
-    ]
+        if _terms(s.op) and s.op is op:
+            lines.append(f"  {i + 1}. {label}")
+        else:
+            lines.append(f"  {i + 1}. {s.op!r}" + (f"  [{label}]" if label else ""))
+        lines += _nested(s.op, device)
     if plan.note:
         lines.append(f"  note: {plan.note}")
     from . import _stream
@@ -174,7 +211,12 @@ def _memref(t: torch.Tensor) -> list:
     ]
 
 
-def _run(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
+def _run(
+    op: LinearOperator, x: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``op(x)`` without recording it for autograd.  ``out``, a contiguous
+    tensor, is where the result is written when a compiled kernel makes it;
+    the caller checks whether it is what came back."""
     kind = x.device.type
     # Single precision unless the data is double: double is an opt-in.
     dtype = (
@@ -190,45 +232,56 @@ def _run(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     plan = _plan(op, x.device, dtype)
     x = x.to(dtype).contiguous()
     if any(_native(s.op) for s in plan.steps):
-        if dtype != torch.complex64:
+        if dtype != torch.complex64 and not all(
+            getattr(s.op, "_any_precision", False) for s in plan.steps if _native(s.op)
+        ):
             raise NotImplementedError(
-                "the non-uniform FFT is built in single precision only"
+                "the non-uniform FFT and PyTorch operators run in single precision only"
             )
-        for step in plan.steps:
-            x = step.op._apply_native(x) if _native(step.op) else _run(step.op, x)
+        from ._algebra import _owns_result, _Scale
+
+        last = plan.steps[-1]
+        for i, step in enumerate(plan.steps):
+            if not _native(step.op):
+                x = _run(step.op, x, out=out if step is last else None)
+            elif isinstance(step.op, _Scale) and i > 0 and _owns_result(plan.steps[i - 1].op):  # fmt: skip # noqa: E501
+                x = x.mul_(step.op.value)
+            else:
+                x = step.op._apply_native(x)
         return x
-    calls = []
-    for step in plan.steps:
-        # The weights of a step do not change: their C arguments are made once.
-        wargs = step.__dict__.get("_wargs")
-        if wargs is None:
-            wargs = []
-            for w in step.weights:
-                if isinstance(w, torch.Tensor) and w.device != x.device:
-                    raise ValueError(
-                        f"the input is on {x.device} but a weight of the operator is on {w.device}"  # noqa: E501
-                    )
-                wargs += (
-                    _memref(w) if isinstance(w, torch.Tensor) else [ctypes.c_int64(w)]
-                )
-            step.__dict__["_wargs"] = wargs
-        out = torch.empty(step.op.oshape, dtype=dtype, device=x.device)
-        # x is kept alive until the call
-        calls.append((step.fn, _memref(x) + wargs + _memref(out), x))
-        x = out
-    if kind == "cpu":
-        for fn, args, _ in calls:
-            fn(*args)
-        return x
-    lib = runtime("cuda")
-    # Make this tensor's card the current one for the driver calls.
-    with torch.cuda.device(x.device):
+    if out is not None and (out.dtype != dtype or out.device != x.device):
+        out = None
+    lib = runtime(kind)
+    if kind == "cuda":
         lib.mrlang_cuda_clear_error()
-        for fn, args, _ in calls:
-            fn(*args)
+    # Kernels run on PyTorch's own stream, in order, so an intermediate array
+    # can go back to PyTorch as soon as the kernel that reads it is launched.
+    with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
+        for step in plan.steps:
+            # The weights of a step do not change: their C arguments are made once.
+            wargs = step.__dict__.get("_wargs")
+            if wargs is None:
+                wargs = []
+                for w in step.weights:
+                    if not isinstance(w, torch.Tensor):
+                        wargs.append(ctypes.c_int64(w))
+                    elif w.device != x.device:
+                        raise ValueError(
+                            f"the input is on {x.device} but a weight of the operator is on {w.device}"  # noqa: E501
+                        )
+                    else:
+                        wargs += _memref(w)
+                step.__dict__["_wargs"] = wargs
+            if step is plan.steps[-1] and out is not None:
+                y = out
+            else:
+                y = torch.empty(step.op.oshape, dtype=dtype, device=x.device)
+            step.fn(*_memref(x), *wargs, *_memref(y))
+            x = y
+    if kind == "cuda":
         error = lib.mrlang_cuda_last_error().decode()
-    if error:
-        raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
+        if error:
+            raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
     return x
 
 

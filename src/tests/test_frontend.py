@@ -656,12 +656,10 @@ def test_total_variation_reconstruction_by_admm(device):
     mask[14:18, 14:18] = 1.0
     A = mr.Sampling(mask.to(device)) @ mr.FFT(shape, axes=(0, 1), centred=True)
     y = A(truth)
-    G = mr.Gradient(shape)
     rec = mr.admm(
         A.N,
         A.H(y),
-        G,
-        lambda v, step: mr.soft_threshold(v, 0.01 * step),
+        mr.priors.TotalVariation((0, 1), 0.01, isotropic=False),
         rho=0.5,
         iters=80,
     )
@@ -1091,7 +1089,8 @@ def test_solver_vectors_come_out_of_the_operator_budget():
     nc, n = 8, 32
     maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
     x = torch.randn(n, n, dtype=torch.complex64, generator=g)
-    A = mr.FFT((nc, n, n), axes=(1, 2)) @ mr.Coils(maps, (n, n))
+    mask = (torch.rand(n, n, generator=g) < 0.6).float()
+    A = mr.Sense(maps, mask=mask)  # fully sampled, A.N would need no slabs
     b = A.H(A(x))
     want = mr.cg(A.N, b, iters=8)
     kib = 1024  # an image is 8 KiB, a slab entry needs 16 KiB

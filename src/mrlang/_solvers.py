@@ -98,31 +98,53 @@ def max_eig(
     return float(value)
 
 
-def soft_threshold(x: torch.Tensor, t: float) -> torch.Tensor:
+def soft_threshold(
+    x: torch.Tensor, t: float, joint_axes: tuple[int, ...] = ()
+) -> torch.Tensor:
     """In place: shrink the magnitude of every (complex) entry by ``t``; the
-    proximal operator of ``t * ||x||_1``."""
+    proximal operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share
+    one magnitude, their 2-norm, and are shrunk together."""
     if t <= 0:
         return x
+    if joint_axes:
+        size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
+    else:
+        size = x.abs()
     # max(|x| - t, 0) / |x|  =  1 - t / max(|x|, t), on one real temporary.
-    scale = x.abs().clamp_(min=t).reciprocal_().mul_(-t).add_(1.0)
+    scale = size.clamp_(min=t).reciprocal_().mul_(-t).add_(1.0)
     return x.mul_(scale)
+
+
+def _prox_of(prior, shape) -> Callable[[torch.Tensor, float], torch.Tensor]:
+    """The proximal function of a prior on the image itself, or a proximal
+    function as it is."""
+    if not hasattr(prior, "prox"):
+        return prior
+    if prior.transform(shape) is not None:
+        raise ValueError(
+            f"{prior!r} acts on a transform of the image, which proximal gradient steps "  # noqa: E501
+            "cannot use: solve with mr.admm"
+        )
+    return prior.prox
 
 
 def fista(
     normal: Operator,
     b: torch.Tensor,
-    prox: Callable[[torch.Tensor, float], torch.Tensor],
+    prior,
     *,
     step: float | None = None,
     x0: torch.Tensor | None = None,
     iters: int = 50,
 ) -> torch.Tensor:
     """Accelerated proximal gradient for ``min_x 1/2 ||A x - y||^2 + g(x)``,
-    given ``normal = A.N``, ``b = A.H(y)`` and ``prox(v, step)``, which
-    returns ``argmin_x g(x) + ||x - v||^2 / (2 step)`` and may work in place.
+    given ``normal = A.N``, ``b = A.H(y)`` and ``g``: a prior from
+    ``mr.priors``, or a function ``prox(v, step)`` that returns
+    ``argmin_x g(x) + ||x - v||^2 / (2 step)`` and may work in place.
 
     ``step`` defaults to one over the largest eigenvalue of ``normal``.
     """
+    prox = _prox_of(prior, tuple(b.shape))
     with _stream.reserve(b, 4):  # x, z, the gradient and the prox's temporary
         return _fista(normal, b, prox, step, x0, iters)
 
@@ -151,44 +173,64 @@ def _fista(normal, b, prox, step, x0, iters):
 def admm(
     normal: Operator,
     b: torch.Tensor,
-    G,
-    prox: Callable[[torch.Tensor, float], torch.Tensor],
+    priors,
     *,
     rho: float = 1.0,
     iters: int = 30,
     cg_iters: int = 5,
     x0: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """ADMM for ``min_x 1/2 ||A x - y||^2 + g(G x)`` with ``normal = A.N``,
-    ``b = A.H(y)``, a linear operator ``G`` (for total variation,
-    ``mr.Gradient``) and ``prox(v, step)`` of ``g``, which may work in place.
+    """ADMM for ``min_x 1/2 ||A x - y||^2 + sum_j g_j(G_j x)`` with
+    ``normal = A.N`` and ``b = A.H(y)``.
 
-    Each iteration solves ``(A^H A + rho G^H G) x = b + rho G^H (z - u)`` by a
-    few warm-started conjugate-gradient steps, then updates ``z`` by the prox
-    and the scaled dual ``u``.  ``A.N`` and ``G.N`` are compiled kernels.
+    ``priors`` is one prior from ``mr.priors``, or several.  Any object with
+    ``prox(v, step)`` and ``transform(shape)`` (None for the identity) works.
+
+    Each iteration solves ``(A^H A + rho sum_j G_j^H G_j) x = b + rho sum_j
+    G_j^H (z_j - u_j)`` by a few warm-started conjugate-gradient steps, then
+    updates each ``z_j`` by its prox and the scaled dual ``u_j``.  ``A.N``
+    and ``G_j.N`` are compiled kernels; an identity costs none.  Per prior it
+    holds two arrays of the size of ``G_j x``.
     """
-    # x and the right-hand side, and z, u, v in the range of G.
-    ratio = math.prod(G.oshape) / max(b.numel(), 1)
-    with _stream.reserve(b, 2 + 3 * ratio):
-        return _admm(normal, b, G, prox, rho, iters, cg_iters, x0)
+    priors = [priors] if hasattr(priors, "prox") else list(priors)
+    if not priors:
+        raise ValueError("admm needs at least one prior; without one, use cg")
+    G = [p.transform(tuple(b.shape)) for p in priors]
+    # x and the right-hand side; z and u of every prior; v, one at a time.
+    sizes = [b.numel() if g is None else math.prod(g.oshape) for g in G]
+    vectors = 2 + (2 * sum(sizes) + max(sizes)) / max(b.numel(), 1)
+    with _stream.reserve(b, vectors):
+        return _admm(normal, b, priors, G, rho, iters, cg_iters, x0)
 
 
-def _admm(normal, b, G, prox, rho, iters, cg_iters, x0):
-    GN, GH = G.N, G.H
+def _admm(normal, b, priors, G, rho, iters, cg_iters, x0):
+    ridge = rho * sum(g is None for g in G)  # identities, together
 
     def system(v: torch.Tensor) -> torch.Tensor:
         out = normal(v)
-        return out.add_(GN(v), alpha=rho)
+        if ridge:
+            out.add_(v, alpha=ridge)
+        for g in G:
+            if g is not None:
+                out.add_(g.N(v), alpha=rho)
+        return out
+
+    def transformed(g, x: torch.Tensor) -> torch.Tensor:
+        return x.clone() if g is None else g(x)
 
     x = torch.zeros_like(b) if x0 is None else x0.clone()
-    z = G(x)
-    u = torch.zeros_like(z)
+    z = [transformed(g, x) for g in G]
+    u = [torch.zeros_like(v) for v in z]
     for _ in range(iters):
-        rhs = GH(z.sub_(u))  # z - u, in z's storage (z is recomputed below)
-        rhs.mul_(rho).add_(b)
+        rhs = b.clone()
+        for g, zj, uj in zip(G, z, u, strict=True):
+            d = zj.sub_(uj)  # in z's storage (z is recomputed below)
+            rhs.add_(d if g is None else g.H(d), alpha=rho)
+            del d
         x = cg(system, rhs, x0=x, iters=cg_iters)
         del rhs
-        v = G(x).add_(u)  # u + G x
-        z = prox(z.copy_(v), 1.0 / rho)
-        u = v.sub_(z)
+        for j, (g, p) in enumerate(zip(G, priors, strict=True)):
+            v = transformed(g, x).add_(u[j])  # u + G x
+            z[j] = p.prox(z[j].copy_(v), 1.0 / rho)
+            u[j] = v.sub_(z[j])
     return x
