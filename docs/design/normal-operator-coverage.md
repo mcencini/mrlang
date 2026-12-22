@@ -21,16 +21,19 @@ Each extra axis is one of three things.
 
 | Axis is | Cartesian | Non-Cartesian |
 |---|---|---|
-| sampled item by item (cine without a basis, slices) | yes: a mask per item, fused | by hand only (`mr.block_diag` of one NUFFT per item); bartorch builds a stack of kernels in one coil loop (`_item_vector`) |
+| sampled item by item (cine without a basis, slices) | yes: a mask per item, fused | yes: `basis=(None,)`, a transform and a function per item, one bank of maps |
 | weighted (soft gating) | yes: a mask with values | yes: `weights=` |
 | compressed by a subspace | yes: matrix per k-space place, never the frames | yes: packed upper triangle per frequency, real for a real basis |
-| several subspaces at once (multitasking) | only as one basis written out as their product | same |
-| subspace along one axis, items along another | missing | missing |
+| several subspaces at once (multitasking) | yes: `basis=(B1, B2)`, contracted together | yes |
+| subspace along one axis, items along another | yes: `basis=(B1, None)`, a function per item | yes |
 
-This is the largest gap.  The rule that fills it: the function has one entry
-per pair of coefficients of all contracted axes together (packed, real when
-every basis is), and one such function per item of the axes that are not
-contracted; the coil loop is shared.
+The rule (`_encodings._over_axes`, after bartorch's encoding axes): the
+function has one entry per pair of coefficients of all contracted axes
+together (packed, real when every basis is), and one such function per item
+of the axes that are not contracted.  Still to do: the items run one after
+the other, each with its own coil loop and, on a card, its own cuFINUFFT plan
+(bartorch shares one coil loop); the image is permuted (a copy) when item
+axes are not in front.
 
 ## 3. Evolution along the readout (off-resonance, T2*)
 

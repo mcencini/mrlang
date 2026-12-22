@@ -1652,3 +1652,59 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
         assert seen[-1]  # free memory was read again after collecting
     finally:
         gc.enable()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["traj", "mask", "positions"])
+@pytest.mark.parametrize(
+    "which", [(0, None, 2), (None, None, 2), (0, 1, 2), (None, None, None)]
+)  # noqa: E501
+def test_sense_over_several_extra_axes(device, kind, which):
+    """Cardiac, respiratory and contrast axes at once: a basis compresses
+    its axis, None keeps it item by item (bartorch's encoding axes).  The
+    result equals the frames written out, and the normal holds a function
+    per item with the bases contracted together: no samples at run time."""
+    g = torch.Generator().manual_seed(6)
+    spatial, sizes = (12, 10), (4, 3, 5)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    given = [torch.randn(2, n, generator=g).to(device) for n in sizes]
+    bases = tuple(None if j is None else given[j] for j in which)
+    if kind == "traj":
+        sampling = ((torch.rand(*sizes, 6, 20, 2, generator=g) - 0.5) * 10).to(device)
+        w = torch.rand(*sizes, 6, 20, generator=g).to(device)
+        extra = {"tolerance": 1e-6}
+    elif kind == "mask":
+        sampling = (torch.rand(*sizes, *spatial, generator=g) < 0.4).float().to(device)
+        w, extra = None, {}
+    else:
+        sampling = torch.stack(
+            [torch.randint(0, n, (*sizes, 30), generator=g) for n in spatial], -1
+        ).to(device)
+        w, extra = torch.rand(*sizes, 30, generator=g).to(device), {}
+    E = mr.Sense(maps, weights=w, basis=bases, **{kind: sampling}, **extra)
+    full = mr.Sense(maps, weights=w, basis=(None,) * 3, **{kind: sampling}, **extra)
+    want_shape = tuple(n if b is None else 2 for n, b in zip(sizes, bases, strict=True))
+    assert E.ishape == (*want_shape, *spatial)
+    assert E.oshape == full.oshape and E.oshape[:4] == (3, *sizes)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g).to(device)
+    frames = x
+    for j, B in enumerate(bases):
+        if B is not None:
+            frames = torch.tensordot(frames, B.to(x.dtype), dims=([j], [0])).movedim(
+                -1, j
+            )  # noqa: E501
+    ref = full(frames)
+    assert (E(x) - ref).norm() <= 1e-5 * ref.norm()
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 1e-4 * want.norm()
+    plan = E.N.plan()
+    assert "NUFFT" not in plan and "Sampled" not in plan
+    # One bank of maps, whatever the number of items.
+    banks = {
+        f.weights.data_ptr()
+        for block in E._factors()
+        for _, t in getattr(block, "terms", [])
+        for f in t._factors()
+        if type(f).__name__ == "Coils"
+    }
+    assert banks <= {maps.data_ptr()}
