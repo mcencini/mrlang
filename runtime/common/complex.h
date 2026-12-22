@@ -12,17 +12,34 @@
 
 namespace mrlang {
 
-/// Laid out as float2, std::complex<float> and torch.complex64.
-struct alignas(8) cx {
-  float x, y;
+/// A complex number whose parts are of type T: float, or several floats of
+/// as many problems done at once (lanes.h).
+template <class T> struct alignas(2 * sizeof(T)) Complex {
+  using Real = T;
+  T x, y;
 };
 
-MRLANG_HD cx operator+(cx a, cx b) { return {a.x + b.x, a.y + b.y}; }
-MRLANG_HD cx operator-(cx a, cx b) { return {a.x - b.x, a.y - b.y}; }
-MRLANG_HD cx operator*(float f, cx a) { return {f * a.x, f * a.y}; }
+/// Laid out as float2, std::complex<float> and torch.complex64.
+using cx = Complex<float>;
+
+template <class T> MRLANG_HD Complex<T> operator+(Complex<T> a, Complex<T> b) {
+  return {a.x + b.x, a.y + b.y};
+}
+template <class T> MRLANG_HD Complex<T> operator-(Complex<T> a, Complex<T> b) {
+  return {a.x - b.x, a.y - b.y};
+}
+template <class T> MRLANG_HD Complex<T> operator*(typename Complex<T>::Real f, Complex<T> a) {
+  return {f * a.x, f * a.y};
+}
+template <class T> MRLANG_HD Complex<T> operator*(Complex<T> a, Complex<T> b) {
+  return {a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
+}
+template <class T> MRLANG_HD Complex<T> conj(Complex<T> a) { return {a.x, -a.y}; }
 /// Re conj(a) b, and |a|^2, in the type sums are taken in.
-template <class S> MRLANG_HD S dot(cx a, cx b) { return S(a.x) * b.x + S(a.y) * b.y; }
-template <class S> MRLANG_HD S square(cx a) { return dot<S>(a, a); }
+template <class S, class T> MRLANG_HD S dot(Complex<T> a, Complex<T> b) {
+  return S(a.x) * b.x + S(a.y) * b.y;
+}
+template <class S, class T> MRLANG_HD S square(Complex<T> a) { return dot<S>(a, a); }
 
 } // namespace mrlang
 

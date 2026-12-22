@@ -55,6 +55,7 @@ def main() -> None:
                 "-fopenmp",
                 "-ffp-contract=fast",
                 "-fno-math-errno",
+                "-Wno-psabi",  # vectors are only passed inside the library
                 f"-march={level}",
             ]
             run([cxx, *FLAGS, *fast, "-c", src, "-o", obj])

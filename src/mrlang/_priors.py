@@ -317,9 +317,9 @@ class _SpectralShrink(torch.autograd.Function):
 
 
 # Sides of the matrices the compiled module takes: what fits in a card's
-# shared memory; on the CPU, where it beats LAPACK (measured on 4 cores: twice
-# as fast for 5x5, three times slower for 20x20).
-_COMPILED_UP_TO = {"cuda": 48, "cpu": 8}
+# shared memory.  On the CPU it is faster than LAPACK up to here (4 cores: 12
+# times for 5x5, 4 times for 20x20, equal for 48x48; without AVX2, to about 32).
+_COMPILED_UP_TO = {"cuda": 48, "cpu": 48}
 
 
 def _low_rank_table(

@@ -41,6 +41,12 @@ they consist of, each written once. `runtime/cpu/solvers.cpp` and
 What follows one another is merged into one pass over memory. An ADMM step for
 total variation relaxes, shrinks, updates the dual and prepares the next right-hand
 side in one.
+
+The low-rank step (`runtime/low_rank.h`) is one template too, over the number type.
+On a card a thread block works on one image block. On the CPU the number is a vector
+register with one value of each of 4 to 16 image blocks (`runtime/common/lanes.h`),
+so every operation is a full vector operation, however small the matrices.
+
 `src/mrlang/_native.py` describes a solve to them:
 
 - `Pool`: every array of the solve, by number. All programs share one, and with
