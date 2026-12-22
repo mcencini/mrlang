@@ -174,3 +174,94 @@ Torch stores conjugate Wirtinger gradients: the backward of `y = A x` is
 `A^H g`, not the transpose. A real-valued test cannot see the difference.
 
 Needs: complex-valued gradient tests for every operator exposed to autograd.
+
+# Learned operators: what made the mri2qmap denoiser fast
+
+Source: `mcencini/mri2qmap-bartorch` at `079d9d1` (`src/mri2qmap/denoiser.py`,
+`models/unet.py`) and `bartorch.learning` (`_patches.py`, `_groupnorm.py`,
+`_neighborhood.py`, `src/csrc/ops/groupnorm.cu`, `attention.cu`). Figures are
+the ones recorded in that code's docstrings, measured on an A40.
+
+Note that this denoiser works on real-valued weighted images, three contrasts
+per cube. Nothing in it is specific to complex data.
+
+## 13. The volume stays on the host; the card sees cubes
+
+`bartorch.learning.Patchwise` copies 64^3 cubes to the card a batch at a
+time while the 256^3 volume stays in host memory. Cubes that are zero
+throughout never reach the network. The patch grid is rolled by a random
+circular offset each iteration so seams move, with a seed of its own so two
+runs see the same seams. The intensity gain is applied to each piece as it is
+sent, not to the whole volume. After the denoiser the card's cache is
+released, because the encoding and projection run next and an 8 GB card
+would otherwise page.
+
+Needs: this is the slab executor of section 7 applied to a learned operator.
+The schedule must express tiles with a shift, a skip predicate, per-tile
+pre and post element-wise work, and a memory budget shared by all operators
+inside one solver iteration, not one per operator.
+
+## 14. Mixed precision by layer type
+
+Convolutions are held and run in float16; normalisations, embeddings and
+attention weights stay in float32. Half the weight memory, same arithmetic
+as the reference mixed-precision inference.
+
+Needs: precision as an attribute of each op and each resource, not of the
+whole graph, with a policy that says which op kinds may be reduced.
+
+## 15. Fused kernels around the convolutions, not instead of them
+
+- Group norm, its scale and shift, and SiLU run as one pass with float32
+  statistics (`group_norm_silu`), in contiguous and channels-last layouts.
+- Full attention goes through a fused kernel that never writes the
+  `(t, t)` weights out; neighbourhood attention over a 3D window has its own
+  CUDA passes with a hand-written backward.
+- The convolutions themselves stay cuDNN's.
+
+Needs: learned operators are mostly opaque external calls (cuDNN, a torch
+module) with declared workspace and precision. Generated code covers what
+sits between them: a reduction followed by an element-wise map (group norm
+plus activation) is the pattern, which is more than the element-wise fusion
+the spike shows. The fused group norm has no backward and falls back to
+PyTorch when autograd is on, so an op needs separate inference and training
+lowerings, or a VJP.
+
+## 16. Batch what shares a pass
+
+The three contrasts of a cube go through the network in one pass with their
+labels: 109 ms per cube instead of 126 ms, for about 0.8 GiB more
+activations. Conditioning tensors are kept on the card so a pass copies
+nothing small from the host.
+
+Needs: batching is a schedule choice traded against the memory budget.
+
+## 17. Measured and rejected
+
+- CUDA graphs: idle time between kernels fell from 16 % to 3 % of a call,
+  but the stage went from 74.8 s to 72.2 s while peak memory rose by about
+  700 MiB, past a 6 GiB budget. Off by default.
+- cuDNN autotune: 21 s of search in a 30 s first call, and later calls no
+  faster (8.6 s against 8.7 s). Off by default.
+
+Needs: launch overhead is not where the time goes for 3D networks; memory
+is the binding constraint. The cost model should weigh memory first, as the
+roadmap already says, and optional strategies must be measurable per card.
+
+## 18. A smaller network
+
+The distilled student is 36 MB against the 563 MB teacher. This is a
+modelling choice outside the compiler, listed because it is one of the
+larger wins.
+
+# Indigo (second-hand, not read here)
+
+From the coordinator's reading of a summary of the IPDPS 2018 paper: Indigo
+reorders the operator tree so the matrices around the FFT can be merged, and
+uses structure for adjoints. When a merged matrix has at most one nonzero
+per row its adjoint can write without atomics; the paper credits that and
+an explicit transpose, together, with 10x on that adjoint and 2x overall.
+The analogue here would be operator properties in the IR (row and column
+sparsity structure of gridding and sampling operators) that let the
+lowering pick an atomics-free scatter. The Indigo repository and its
+license were not checked.
