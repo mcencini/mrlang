@@ -22,6 +22,10 @@ the text is in `LICENSE`. Adapted from it, at commit 24d8c96:
 | `mr.design.spokes` (`src/mrlang/_ptx.py`) | `make_spokes_pulse` in `src/pypulseqpp/_ptx.py`; `spokes`, `spoke_columns`, `magnitude_fit` in `src/cpp/bindings/ptx.cpp` |
 | `mr.design.verse` | `_verse_to_trapezoid` in `src/pypulseqpp/_rf_pulses.py` |
 | `mr.design.align_adc` | `src/pypulseqpp/sequences/_readout/_trajectories.py` |
+| `mr.design.busse_train` (`src/mrlang/_train_design.py`) | `make_busse_schedule` in `src/pypulseqpp/_busse.py`; the train itself is `mrlang.trains`, BlochSim's |
+| `mr.design.pd_train`, `pd_target`, `PD_CENTRE`, `PD_PERIPHERY` | `make_pd_target_schedule`, `_pd_target`, `_check_pd_target` and the fitted constants in `src/pypulseqpp/_pd_target.py` |
+| `mr.design.psf_forms` | `psf_weights` in `src/pypulseqpp/_busse_opt.py`, with the nearest sampled point in place of the Delaunay interpolation |
+| `mr.design.fit_busse` | `fit_busse_schedule`, `_optimize_controls`, `_ForwardSignal`, `_psf_radius` in `src/pypulseqpp/_busse_opt.py`: the cost, the reach of the angles and the limits; the search is `mr.design.tune` instead of SciPy's SLSQP, and the echo time is held exactly |
 
 The SAFE model there follows `safe_pns_prediction` by Szczepankiewicz and
 Witzel, BSD 3-Clause: `safe_pns_prediction-BSD-3-Clause.txt`.

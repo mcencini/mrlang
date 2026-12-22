@@ -815,3 +815,307 @@ def test_the_hybrid_method_returns_where_it_stopped_without_a_root():
 
     stopped = hybrid_root(no_root, [3.0])
     assert abs(stopped[0]) < 1.0
+
+
+# Gradients in PyTorch, formed from the kernels' tangents.
+
+
+def test_the_inversion_is_differentiable_by_its_echoes_and_first_angle():
+    signal = random(8, 0.3, 0.7, (2, 10)).requires_grad_()
+    first = tensor([120.0, 150.0]).requires_grad_()
+    timing = {"ESP": 4.0, "T1": 900.0, "T2": 70.0}
+    settings = {"eps": 1e-6, "atol": 1e-5, "rtol": 1e-4}
+    assert torch.autograd.gradcheck(
+        lambda s, f: prescribed_flips(s, first_flip=f, **timing),
+        (signal, first),
+        **settings,
+    )
+    assert torch.autograd.gradcheck(
+        lambda s: prescribed_flips(s, maximum_flip=140.0, **timing),
+        (signal,),
+        **settings,
+    )
+    # The numbers are those of the plain call, whatever asks for the gradient.
+    plain = prescribed_flips(signal.detach(), first_flip=first.detach(), **timing)
+    linked = prescribed_flips(signal, first_flip=first, **timing)
+    same(linked[0].detach(), plain[0])
+    same(linked[1].detach(), plain[1])
+    with torch.no_grad():
+        assert not prescribed_flips(signal, **timing)[0].requires_grad
+
+
+def test_a_gradient_comes_back_in_the_kind_its_tensor_has():
+    signal = torch.full((8,), 0.5, requires_grad=True)
+    flip, _ = prescribed_flips(signal)
+    (gradient,) = torch.autograd.grad(flip.sum(), signal)
+    assert flip.dtype == F and gradient.dtype == torch.float32
+    assert gradient.shape == signal.shape
+
+
+def test_the_echo_time_is_differentiable_by_the_angles():
+    flip = random(9, 40.0, 160.0, (3, 12)).requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda f: effective_te(f, 4.0, first_ESP=5.0),
+        (flip,),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    with pytest.raises(ValueError, match="tangents or for a gradient"):
+        effective_te(flip, 4.0, flip_tangents=torch.zeros(1, 3, 12))
+    # An echo without signal has no echo time, and moves no angle.
+    silent = tensor([0.0, 90.0, 120.0]).requires_grad_()
+    times = effective_te(silent, 4.0)
+    (gradient,) = torch.autograd.grad(times[1:].sum(), silent)
+    assert torch.isfinite(gradient).all()
+
+
+def test_a_busse_train_is_differentiable_by_the_angles_asked_for():
+    controls = tensor([[25.0, 70.0, 120.0], [30.0, 65.0, 110.0]]).requires_grad_()
+
+    def trains_of(c):
+        return variable_refocusing_flips(
+            [40, 46], min_flip=c[:, 0], centre_flip=c[:, 1], max_flip=c[:, 2]
+        )
+
+    assert torch.autograd.gradcheck(
+        trains_of, (controls,), eps=1e-5, atol=1e-4, rtol=1e-3
+    )
+    flip, jacobian = variable_refocusing_flips(
+        40, min_flip=tensor(25.0).requires_grad_(), jacobian=True
+    )
+    assert flip.requires_grad and jacobian.shape == (40, 3)
+    same(flip.detach(), variable_refocusing_flips(40))
+
+
+# Trains designed for a sequence (mr.design).
+
+
+def test_a_designed_busse_train_is_the_trains_in_radians_with_a_gradient():
+    train = mr.design.busse_train(106)
+    near(torch.rad2deg(train), variable_refocusing_flips(106), 1e-12)
+    chosen = mr.design.busse_train(
+        66,
+        minimum_flip_angle=math.radians(30.0),
+        centre_flip_angle=math.radians(60.0),
+        maximum_flip_angle=math.radians(140.0),
+        centre_echo=30,
+    )
+    expected = variable_refocusing_flips(
+        66, min_flip=30.0, centre_flip=60.0, max_flip=140.0, centre_echo=30
+    )
+    near(torch.rad2deg(chosen), expected, 1e-10)
+    angles = tensor([math.radians(a) for a in (25.0, 70.0, 120.0)]).requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda a: mr.design.busse_train(
+            40, minimum_flip_angle=a[0], centre_flip_angle=a[1], maximum_flip_angle=a[2]
+        ),
+        (angles,),
+        eps=1e-7,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+    for wrong in (
+        {"length": 106.5},
+        {"startup_echoes": 106},
+        {"centre_echo": 5},
+        {"minimum_flip_angle": math.radians(80.0)},
+        {"maximum_flip_angle": math.pi},
+        {"initial_decay": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            mr.design.busse_train(**({"length": 106} | wrong))
+    with pytest.raises(ValueError, match="feasible"):
+        mr.design.busse_train(66, maximum_flip_angle=math.radians(100), centre_echo=6)
+
+
+def test_a_pd_train_gives_its_target_until_the_bound_holds_it():
+    timing = {"echo_spacing": 3.416e-3, "first_echo_time": 4.162e-3}
+    train = mr.design.pd_train(60, **timing)
+    assert train.shape == (60,) and train.dtype == F
+    degrees = torch.rad2deg(train)
+    assert float(degrees[0]) == pytest.approx(mr.design.PD_CENTRE[0])
+    assert degrees.max() <= 150.0 + 1e-9
+    target = mr.design.pd_target(60, mr.design.PD_CENTRE)
+    echoes = cpmg_echoes(degrees, ESP=3.416, first_ESP=4.162, T1=1000.0, T2=100.0)
+    free = degrees[1:] < 150.0 - 1e-6
+    reached = (echoes.real[1:] - target[1:]).abs()
+    assert free.sum() > 30
+    assert float(reached[free].max()) < 1e-10
+    # Where the bound holds an angle, the echo is below the target.
+    assert (echoes.real[1:][~free] <= target[1:][~free] + 1e-12).all()
+    for wrong in (
+        {"length": 1},
+        {"length": 40.5},
+        {"echo_spacing": 0.0},
+        {"plateau_signal": 1.5},
+        {"plateau_fraction": 1.0},
+        {"maximum_flip_angle": math.pi},
+        {"first_flip_angle": math.radians(160.0)},
+        {"reference_t2": math.inf},
+    ):
+        with pytest.raises(ValueError):
+            mr.design.pd_train(**({"length": 40, "echo_spacing": 4e-3} | wrong))
+
+
+def test_train_designs_are_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    pytest.importorskip("blochsim.trains")
+    for length, settings in (
+        (106, {}),
+        (66, {"centre_echo": 30, "minimum_flip_angle": math.radians(30.0)}),
+        (40, {"startup_echoes": 2, "initial_decay": 1.6}),
+    ):
+        theirs = torch.as_tensor(pp.make_busse_schedule(length, **settings))
+        near(mr.design.busse_train(length, **settings), theirs, 1e-12)
+    names = (
+        "first_flip_angle plateau_signal plateau_slope plateau_fraction "
+        "tail_signal tail_exponent initial_signal initial_decay"
+    ).split()
+    periphery = dict(zip(names, mr.design.PD_PERIPHERY, strict=True))
+    periphery["first_flip_angle"] = math.radians(periphery["first_flip_angle"])
+    for length, spacing, settings in (
+        (40, 0.003416, {"first_echo_time": 0.004162}),
+        (64, 0.0035, periphery),
+        (30, 0.005, {"maximum_flip_angle": math.radians(110), "reference_t2": 0.06}),
+    ):
+        theirs = pp.make_pd_target_schedule(length, spacing, **settings)
+        ours = mr.design.pd_train(length, spacing, **settings)
+        near(ours, torch.as_tensor(theirs), 1e-12)
+
+
+def echo_ordering(length: int, shape: tuple[int, int]) -> torch.Tensor:
+    """A plane whose centre is acquired at the centre echo: the echo index
+    grows with the radius on one half and falls on the other."""
+    acquired = length - 6
+    y, z = torch.meshgrid(torch.arange(shape[0]), torch.arange(shape[1]), indexing="ij")
+    radius = torch.hypot(
+        (y - shape[0] // 2) / (shape[0] / 2), (z - shape[1] // 2) / (shape[1] / 2)
+    )
+    centre = (acquired - 1) // 2
+    side = torch.where(y >= shape[0] // 2, 1, -1)
+    echo = torch.round(centre + side * radius * (acquired - 1 - centre))
+    return echo.clamp(0, acquired - 1).long()
+
+
+def test_point_spread_forms_of_an_echo_ordering():
+    plane = echo_ordering(26, (20, 16))
+    energy, moment = mr.design.psf_forms(plane, 20)
+    assert energy.shape == moment.shape == (20, 20)
+    near(energy, energy.T, 0.0)
+    near(moment, moment.T, 1e-12)
+    # A flat signal over the ellipse is the narrowest point it can make; a
+    # signal that falls off along the train makes a wider one.
+    flat = torch.ones(20, dtype=F)
+    falling = torch.linspace(1.0, 0.2, 20, dtype=F)
+
+    def radius(signal):
+        return math.sqrt(
+            float(signal @ moment @ signal) / float(signal @ energy @ signal)
+        )
+
+    assert radius(falling) > 1.1 * radius(flat)
+    # A point not sampled takes its nearest neighbour's echo: a plane with
+    # every second line dropped has the forms of the lines that fill it.
+    thinned = plane.clone()
+    thinned[:, 1::2] = -1
+    filled = plane.clone()
+    filled[:, 1::2] = plane[:, 0::2]
+    for ours, expected in zip(
+        mr.design.psf_forms(thinned, 20), mr.design.psf_forms(filled, 20), strict=True
+    ):
+        near(ours, expected, 1e-12)
+    with pytest.raises(ValueError, match="beyond"):
+        mr.design.psf_forms(plane, 19)
+    with pytest.raises(ValueError, match="two-dimensional"):
+        mr.design.psf_forms(plane[:2], 20)
+    optimizer = pytest.importorskip("pypulseqpp._busse_opt")
+    theirs = optimizer.psf_weights(plane.numpy(), 20)
+    near(energy, torch.as_tensor(theirs[0].copy()), 1e-12)
+    near(moment, torch.as_tensor(theirs[1].copy()), 1e-9 * float(moment.abs().max()))
+
+
+FIT = {
+    "echo_spacing": 5e-3,
+    "first_echo_time": 5e-3,
+    "repetition_time": 0.5,
+    "t1": (1.2, 1.4, 3.6),
+    "t2": (0.035, 0.03, 0.25),
+    "b1_scales": (0.9, 1.1),
+    "contrast_pair": (2, 0),
+}
+
+
+def test_a_fitted_busse_train_costs_less_and_keeps_what_it_must():
+    plane = echo_ordering(26, (20, 16))
+    fitted = mr.design.fit_busse(26, echo_map=plane, iters=40, **FIT)
+    assert fitted.tuned.improved and fitted.tuned.feasible
+    low, middle, high = (math.degrees(c) for c in fitted.controls.tolist())
+    assert 5.0 <= low <= 45.0 and 50.0 <= middle <= 90.0 and 100.0 <= high <= 120.0
+    assert middle - low >= 5.0 - 1e-9 and high - middle >= 5.0 - 1e-9
+    # The train is the Busse train of those angles, and plays none above the
+    # prescribed maximum.
+    again = mr.design.busse_train(
+        26,
+        minimum_flip_angle=fitted.controls[0],
+        centre_flip_angle=fitted.controls[1],
+        maximum_flip_angle=fitted.controls[2],
+        startup_echoes=6,
+    )
+    near(fitted.flip, again, 1e-9)
+    assert fitted.flip.max() <= math.radians(120.0) + 1e-9
+    # Less to pay than the prescription, within the energy and the contrast.
+    assert fitted.energy + fitted.radius < 2.0 - 0.05
+    assert fitted.energy <= 1.0 + 1e-9
+    assert fitted.contrast >= 1.0 - 0.045 - 1e-6
+    prescribed = mr.design.busse_train(26)
+    assert float((fitted.flip**2).sum() / (prescribed**2).sum()) == pytest.approx(
+        fitted.energy, rel=1e-9
+    )
+    # The echo time at the centre echo is the prescription's.
+    centre = 6 + (26 - 6 - 1) // 2
+    times = [
+        float(effective_te(torch.rad2deg(train[: centre + 1]), 5.0)[-1])
+        for train in (fitted.flip, prescribed)
+    ]
+    assert times[0] == pytest.approx(times[1], abs=1e-6)
+    assert fitted.effective_te == pytest.approx(1e-3 * times[1], abs=1e-12)
+    # The forms themselves may be given, and another echo time held.
+    forms = mr.design.psf_forms(plane, 20)
+    held = mr.design.fit_busse(
+        26, forms=forms, iters=10, effective_te=1e-3 * times[1] - 2e-3, **FIT
+    )
+    time = float(effective_te(torch.rad2deg(held.flip[: centre + 1]), 5.0)[-1])
+    assert time == pytest.approx(times[1] - 2.0, abs=1e-6)
+    with pytest.raises(ValueError, match="echo_map or forms"):
+        mr.design.fit_busse(26, **FIT)
+    with pytest.raises(ValueError, match="echo_map or forms"):
+        mr.design.fit_busse(26, echo_map=plane, forms=forms, **FIT)
+
+
+def test_a_fitted_busse_train_is_as_good_as_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    pytest.importorskip("blochsim.models")
+    pytest.importorskip("scipy.optimize")
+    plane = echo_ordering(26, (20, 16))
+    theirs = torch.as_tensor(pp.fit_busse_schedule(26, echo_map=plane.numpy(), **FIT))
+    ours = mr.design.fit_busse(26, echo_map=plane, **FIT)
+    prescribed = mr.design.busse_train(26)
+    forms = mr.design.psf_forms(plane, 20)
+    from mrlang._train_design import _echo_magnitudes, _psf_radius
+
+    def cost(train):
+        signal = _echo_magnitudes(
+            train, 5e-3, 5e-3, 0.5, [1200, 1400, 3600], [35, 30, 250], [0.9, 1.1], 8
+        )
+        return (train**2).sum(), _psf_radius(signal[:, :, 6:].reshape(-1, 20), *forms)
+
+    reference = cost(prescribed)
+    sums = [
+        float(energy / reference[0] + radius.mean() / reference[1].mean())
+        for energy, radius in (cost(theirs), cost(ours.flip))
+    ]
+    # pypulseqpp lets the echo time fall by a tenth of a millisecond, which
+    # is worth a little; the echo time is held exactly here.
+    assert sums[1] < sums[0] + 0.01
+    assert sums[1] == pytest.approx(ours.energy + ours.radius, abs=1e-6)

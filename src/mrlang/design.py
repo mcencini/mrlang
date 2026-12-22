@@ -51,6 +51,16 @@ import torch
 
 from ._ptx import Spokes, large_tip, rf_shim, small_tip, spokes
 from ._runtime import design_library
+from ._train_design import (
+    PD_CENTRE,
+    PD_PERIPHERY,
+    FittedBusse,
+    busse_train,
+    fit_busse,
+    pd_target,
+    pd_train,
+    psf_forms,
+)
 from ._tune import Tuned, tune
 
 __all__ = [
@@ -94,6 +104,14 @@ __all__ = [
     "b1_hadamard",
     "bloch_siegert",
     "tune",
+    "busse_train",
+    "pd_train",
+    "pd_target",
+    "psf_forms",
+    "fit_busse",
+    "FittedBusse",
+    "PD_CENTRE",
+    "PD_PERIPHERY",
     "Tuned",
     "spectral_spatial",
     "SpectralSpatial",

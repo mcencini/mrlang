@@ -309,6 +309,13 @@ precision). Where damped Newton steps stall, BlochSim falls back on SciPy's
 hybrid root finder; here that is MINPACK's `hybrj` written out
 (`mrlang/_hybrid.py`), so SciPy is not needed.
 
+The three functions give a gradient to tensors that require one (echoes
+asked for, first angle, flip angles, the three Busse angles), formed from the
+kernels' own derivatives. Designs on top of the trains, in radians and
+seconds, are in `mr.design`: `busse_train`, `pd_train`, and `fit_busse`,
+which fits the Busse angles with the train simulated in its sequence
+(`docs/design/gradient-design.md`).
+
 ## Priors
 
 `mr.Wavelet(shape, axes, levels, wavelet)` is a compiled orthogonal periodic wavelet

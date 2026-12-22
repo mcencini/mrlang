@@ -78,6 +78,46 @@ def _block(values, dtype=F) -> torch.Tensor:
     return values.to(dtype).contiguous()
 
 
+def _wants_gradient(*values) -> bool:
+    return torch.is_grad_enabled() and any(
+        isinstance(value, torch.Tensor) and value.requires_grad for value in values
+    )
+
+
+class _Linked(torch.autograd.Function):
+    """What the kernels computed, tied to the tensors it was computed from.
+
+    ``compute`` returns the results and the way back: a function of the
+    gradients by the results that returns those by the inputs, which it forms
+    from the kernels' tangents along every input.  A train has few echoes, so
+    the whole matrix of derivatives is small.
+    """
+
+    @staticmethod
+    def forward(ctx, compute, *inputs):
+        results, ctx.pull = compute(*inputs)
+        ctx.like = [(value.dtype, value.device) for value in inputs]
+        return results
+
+    @staticmethod
+    def backward(ctx, *by_results):
+        by_inputs = ctx.pull(*by_results)
+        moved = [
+            None if value is None else value.to(device, dtype)
+            for value, (dtype, device) in zip(by_inputs, ctx.like, strict=True)
+        ]
+        return (None, *moved)
+
+
+def _one_per_echo(shape: tuple[int, ...], echoes: int, more: int = 0) -> torch.Tensor:
+    """Directions ``(echoes + more, *shape, echoes)``: one along each echo of
+    every train, and ``more`` along none."""
+    eye = torch.eye(echoes + more, echoes, dtype=F)
+    return eye.reshape(echoes + more, *(1,) * len(shape), echoes).expand(
+        echoes + more, *shape, echoes
+    )
+
+
 def relaxation(ESP, first_ESP, T1, T2) -> tuple[float, float, float, float]:
     """Relaxation over half an echo interval: ``(e1_first, e2_first, e1, e2)``.
 
@@ -294,11 +334,30 @@ def prescribed_flips(
     echoes, and does not contribute in this model; T1 acts through the
     relaxation of the longitudinal states.
 
+    A ``signal`` or ``first_flip`` that requires a gradient gets one through
+    both results, formed from the same derivatives.
+
     >>> import torch
     >>> flip, achieved = prescribed_flips(torch.ones(8))
     >>> bool(torch.allclose(flip, torch.full((8,), 180.0, dtype=torch.float64)))
     True
     """
+    if _wants_gradient(signal, first_flip):
+        if signal_tangents is not None:
+            raise ValueError("ask for tangents or for a gradient, not for both")
+        return _prescribed_with_gradient(
+            signal,
+            first_flip,
+            dict(
+                ESP=ESP,
+                first_ESP=first_ESP,
+                T1=T1,
+                T2=T2,
+                lengths=lengths,
+                threads=threads,
+                maximum_flip=maximum_flip,
+            ),
+        )
     target, shape = _rows(signal, "signal")
     count, echoes = target.shape
     if not bool(torch.isfinite(target).all()):
@@ -357,6 +416,41 @@ def prescribed_flips(
     )
 
 
+def _prescribed_with_gradient(signal, first_flip, settings) -> tuple:
+    """:func:`prescribed_flips` for tensors that require a gradient, by the
+    echoes asked for and by the first angle."""
+    signal = torch.as_tensor(signal)
+    if signal.ndim < 1 or signal.shape[-1] < 1:
+        raise ValueError("signal needs its echoes on the last axis")
+    shape, echoes = tuple(signal.shape[:-1]), signal.shape[-1]
+    given = first_flip is not None
+    inputs = [signal]
+    if given:
+        inputs.append(torch.as_tensor(first_flip).broadcast_to(shape))
+
+    def compute(target, *first):
+        tangents = {"signal_tangents": _one_per_echo(shape, echoes, int(given))}
+        if given:
+            along = torch.zeros((echoes + 1, *shape), dtype=F)
+            along[echoes] = 1.0
+            tangents.update(first_flip=first[0], first_flip_tangents=along)
+        flip, achieved, d_flip, d_achieved = prescribed_flips(
+            target.detach(), **settings, **tangents
+        )
+
+        def pull(by_flip, by_achieved):
+            total = torch.einsum("d...e,...e->d...", d_flip, by_flip.to("cpu", F))
+            total = total + torch.einsum(
+                "d...e,...e->d...", d_achieved, by_achieved.to("cpu", F)
+            )
+            by_target = total[:echoes].movedim(0, -1)
+            return (by_target, total[echoes]) if given else (by_target,)
+
+        return (flip, achieved), pull
+
+    return _Linked.apply(compute, *inputs)
+
+
 def effective_te(
     flip,
     ESP: float,
@@ -391,11 +485,31 @@ def effective_te(
     The value depends on the reference tissue; at 180 degrees it is the echo
     time itself.
 
+    A ``flip`` that requires a gradient gets one, formed from the same
+    derivatives.
+
     >>> import torch
     >>> te = effective_te([180.0] * 3, 4.0)
     >>> bool(torch.allclose(te, torch.tensor([4.0, 8.0, 12.0], dtype=torch.float64)))
     True
     """
+    if _wants_gradient(flip):
+        if flip_tangents is not None:
+            raise ValueError("ask for tangents or for a gradient, not for both")
+        settings = dict(first_ESP=first_ESP, T1=T1, T2=T2, threads=threads)
+
+        def compute(angles):
+            along = _one_per_echo(tuple(angles.shape[:-1]), angles.shape[-1])
+            times, slopes = effective_te(
+                angles.detach(), ESP, flip_tangents=along, **settings
+            )
+            # An echo without signal has no echo time, and moves no angle.
+            slopes = torch.nan_to_num(slopes, nan=0.0)
+            return times, lambda by_times: (
+                torch.einsum("d...e,...e->...d", slopes, by_times.to("cpu", F)),
+            )
+
+        return _Linked.apply(compute, torch.as_tensor(flip))
     angles, shape = _rows(flip, "flip")
     if not bool(torch.isfinite(angles).all()) or bool(
         ((angles < 0) | (angles > 180 + 1e-6)).any()
@@ -897,6 +1011,8 @@ def variable_refocusing_flips(
     ``(..., max(length))`` for a batch, zero past each train's last pulse.
     With ``jacobian`` also their exact derivatives, ``(..., max(length), 3)``,
     in degrees per degree of ``min_flip``, ``centre_flip`` and ``max_flip``.
+    Angles given as tensors that require a gradient get one, through that
+    Jacobian.
 
     The rise to the centre has a power of 1.5 and the rise after it is linear
     [2]_. The design does not depend on the echo spacing; for its contrast
@@ -914,6 +1030,18 @@ def variable_refocusing_flips(
     >>> [round(float(v), 6) for v in (flip[1:55].min(), flip[55], flip[-1])]
     [25.0, 70.0, 120.0]
     """
+    if _wants_gradient(min_flip, centre_flip, max_flip):
+        return _busse_with_gradient(
+            length,
+            (min_flip, centre_flip, max_flip),
+            dict(
+                centre_echo=centre_echo,
+                startup_echoes=startup_echoes,
+                initial_decay=initial_decay,
+                threads=threads,
+            ),
+            jacobian,
+        )
     # The centre and the startup echoes shape the batch like the rest.
     every = [length, min_flip, centre_flip, max_flip, initial_decay, startup_echoes]
     if centre_echo is not None:
@@ -955,6 +1083,35 @@ def variable_refocusing_flips(
     if jacobian:
         return flip, trains.jacobian().reshape(*flip.shape, 3)
     return flip
+
+
+def _busse_with_gradient(length, angles, settings, jacobian: bool):
+    """:func:`variable_refocusing_flips` for angles that require a gradient:
+    the way back is the Jacobian the solver returns."""
+    every = [length, *angles, *(v for v in settings.values() if v is not None)]
+    shape = torch.broadcast_shapes(*(torch.as_tensor(v).shape for v in every))
+    inputs = [torch.as_tensor(angle).broadcast_to(shape) for angle in angles]
+    slopes = []
+
+    def compute(low, middle, high):
+        flip, matrix = variable_refocusing_flips(
+            length,
+            min_flip=low.detach(),
+            centre_flip=middle.detach(),
+            max_flip=high.detach(),
+            jacobian=True,
+            **settings,
+        )
+        slopes.append(matrix)
+
+        def pull(by_flip):
+            by_angles = torch.einsum("...ec,...e->c...", matrix, by_flip.to("cpu", F))
+            return tuple(by_angles)
+
+        return flip, pull
+
+    flip = _Linked.apply(compute, *inputs)
+    return (flip, slopes[0]) if jacobian else flip
 
 
 def centre_echo_for_te(

@@ -830,6 +830,94 @@ the score builds the whole repetition.
 Not here yet: numbers that are whole (an echo count) and a score on the
 reconstructed image.
 
+## Refocusing trains: prescribed echoes, Busse and PD trains, and a fit inside the sequence
+
+A fast spin echo train with low refocusing angles is designed backward: the
+echo amplitudes are written down and the angles that give them are solved
+for, pulse by pulse.  That inversion is BlochSim's `blochsim.trains`, copied
+whole as `mr.trains` (see `src/README.md`): it is simulation, and it keeps
+BlochSim's units, degrees and ms, as `mr.FSE` does.  What pypulseqpp builds
+on it is design, and is here in the units of `mr.design`, radians and
+seconds.
+
+| Here | Copied from (pypulseqpp 0.0.111) | Against it |
+| --- | --- | --- |
+| `busse_train(length, minimum_flip_angle=, centre_flip_angle=, maximum_flip_angle=, centre_echo=)` | `make_busse_schedule` (`_busse.py`) | equal, 2e-14 rad; also differentiable by the three angles |
+| `pd_train(length, echo_spacing, ...)`, `pd_target`, `PD_CENTRE`, `PD_PERIPHERY` | `make_pd_target_schedule`, `_pd_target` (`_pd_target.py`) | equal, exactly |
+| `mr.trains.effective_te`, `mr.trains.centre_echo_for_te` | `calc_fse_effective_te`, `select_busse_centre_echo` (`_fse_contrast.py`) are these two with seconds for ms | not repeated in `mr.design` |
+| `psf_forms(echo_map, length)` | `psf_weights` (`_busse_opt.py`) | equal on a fully sampled plane (1e-14); see below for an undersampled one |
+| `fit_busse(...)` | `fit_busse_schedule`, `_optimize_controls` (`_busse_opt.py`): the cost, the reach of the angles, the limits | another search, see below |
+
+`mr.trains.prescribed_flips`, `effective_te` and `variable_refocusing_flips`
+give a gradient to tensors that require one.  The kernels already carry
+derivatives along directions (tangents); the way back for PyTorch is formed
+from one direction per echo, which for a train of at most a few hundred
+echoes is a small matrix.  `gradcheck` passes in double precision.
+
+### Fitting the angles of a Busse train with the sequence simulated
+
+    fitted = mr.design.fit_busse(
+        106, echo_map=plane,                    # echo index of every ky, kz
+        echo_spacing=4e-3, first_echo_time=4e-3, repetition_time=2.5,
+        t1=(1.2, 1.4, 3.6), t2=(0.035, 0.03, 0.25),
+        b1_scales=(0.8, 1.0, 1.2), contrast_pair=(2, 0))
+    fitted.flip          # the train, rad
+    fitted.controls      # its minimum, centre and maximum angle
+    fitted.energy, fitted.radius, fitted.contrast
+
+This is the one place where pypulseqpp already tunes a block inside a
+repeated TR, which is what `tune` is for.  The cost is the train's RF energy
+(the sum of squared angles) plus the mean width of the point-spread function
+that the echo ordering gives the tissues' echo amplitudes, each over the
+prescribed train's, so the prescription costs 2.  The train is played by
+`mr.EPGSequence` with all its dephasing orders, eight repetitions for the
+steady state, every tissue at every B1 scale, and differentiated backward.
+Held: the contrast-equivalent echo time at the centre echo, the RF energy
+within the prescription's, each B1 case's contrast (bright minus dark tissue
+at the centre echo) within 4.5 %, the angles within 20 degrees of the
+prescription and the maximum never above it.
+
+pypulseqpp hands this to SciPy's SLSQP.  Here it runs on `tune` (`mr.adam`
+with barriers), following the rule that design uses the shared optimizers,
+with one change that a descent with barriers needs: pypulseqpp lets the echo
+time move by a tenth of a millisecond, a band that is 0.08 degrees wide in
+the minimum angle, and a barrier method cannot walk inside it.  So the echo
+time is held exactly: the centre and the maximum angle are searched, and the
+minimum angle is solved for at every step by Newton steps on the exact
+derivative (2 to 4 calls of the train kernels).  Its slopes by the two
+searched angles follow from the held echo time, so the gradient stays exact.
+
+Measured (cloud CPU, 4 threads; planes ordered so that the centre of k-space
+is acquired at the centre echo; cost of the prescription = 2):
+
+| Train | Tissue cases | pypulseqpp (SLSQP) | `fit_busse` (60 steps) |
+| --- | ---: | --- | --- |
+| 16 pulses, 10 x 8 plane | 3 | 1.6885, angles 26.35, 50.00, 100.00 degrees, 1.4 s | 1.6906, angles 26.63, 50.00, 100.00, 1.7 s |
+| 46 pulses, 40 x 32 plane | 9 | gives up: "iteration limit reached" | 1.8084, angles 25.97, 65.30, 100.00, 2.3 s |
+| 106 pulses, 64 x 48 plane | 9 | 1.8193, angles 25.53, 66.58, 100.00, 40 s | 1.8206, angles 25.61, 66.58, 100.00, 3.8 s |
+
+The two searches find the same trains.  pypulseqpp's cost is lower by 0.001
+to 0.002 because it uses the tenth of a millisecond it allows the echo time
+(89.59 ms against 89.69 ms held here).  The time differs because pypulseqpp
+differentiates the simulation forward, once per angle, through a double
+backward pass; here one backward pass serves the cost and all limits.  With
+a step of 0.02 of each angle's range, `tune`'s default, 60 steps stop half
+way (cost 1.89 on the 106-pulse train): `fit_busse` uses 0.05.
+
+A plane that is not fully sampled needs the echo amplitude at the points in
+between.  pypulseqpp interpolates linearly over a Delaunay triangulation of
+the sampled points (SciPy's Qhull); mrlang has no triangulation, and
+`psf_forms` gives a point the echo of its nearest sampled neighbour.  On a
+40 x 32 plane with half or a quarter of the points kept at random, the
+width of a falling signal is 2.33 voxels there and 2.41 here, against 2.38
+for the full plane: two approximations of an idealised reconstruction, 1 to
+3 % apart.  `forms=` takes the two matrices from any other model.
+
+Not here: a train that does not exist at an iterate ends the fit with an
+error, as in pypulseqpp (not met in the cases above); whole numbers, such as
+the centre echo, are not searched (`mr.trains.centre_echo_for_te` picks the
+centre for an echo time by trying every one).
+
 ## Where the time goes, and what a compiler could do
 
 One design of the 16-arm spiral of the benchmark (8.3 ms, 832 samples;
