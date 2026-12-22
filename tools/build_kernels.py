@@ -236,6 +236,11 @@ def catalog() -> list[mr.LinearOperator]:
                     if maps is not None:
                         C = mr.Coils(maps, (2, *small))
                         ops.append(C.H @ N @ C)
+                        # Segments along the readout (mr.Segmented): the
+                        # image times each segment's weights goes in, and
+                        # their conjugate sum comes out, in the same kernel.
+                        X = mr.Multiply(c(2, *small), small)
+                        ops.append(X.H @ C.H @ N @ C @ X)
                     # The same on the doubled grid.
                     big = (4,) * ndim
                     full = (*lead, *big)
@@ -308,6 +313,25 @@ def catalog() -> list[mr.LinearOperator]:
                     for maps in (None, torch.bfloat16):
                         C = mr.Coils(c(*stack), stack[1:], storage=maps)
                         ops.append(C.H @ Ns @ C)
+    # Wave encoding (mr.Wave): readout zero-filled and transformed, the
+    # point-spread function, the phase encodes transformed, the pattern;
+    # with a temporal basis (wave shuffling).  Forward, adjoint and normal.
+    for ndim in (2, 3):
+        encodes = (2,) * (ndim - 1)
+        for centred in (True, False):
+            for mask in (None, r(*encodes, 4)):
+                for basis in (None, c(2, 2)):
+                    if basis is not None and (mask is None or not centred):
+                        continue
+                    W = mr.Wave(
+                        c(2, *encodes, 2),
+                        4,
+                        c(*encodes, 4),
+                        mask=mask if basis is None else r(2, *encodes, 4),
+                        basis=basis,
+                        centred=centred,
+                    )
+                    ops.extend([W, W.H, W.N])
     # The same on the doubled grid, as someone would write it by hand: pad,
     # FFT, transfer function, inverse FFT, crop.
     for ndim in (2, 3):
