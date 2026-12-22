@@ -980,13 +980,16 @@ def align_adc(
 
     Playing a waveform slower keeps its area, and its amplitude and its slew
     fall by the stretch.  Its spectrum moves down by the stretch too: read
-    forbidden bands again where the stretch is not close to one.  The dwell
-    also sets how far apart neighbouring samples lie: to keep them within
-    ``1 / fov``, design the waveform with ``max_grad`` no larger than
+    forbidden bands again where the stretch is not close to one.
+
+    The dwell also sets how far apart neighbouring samples lie.  To keep them
+    within ``1 / fov``, design the waveform with ``max_grad`` no larger than
     ``1 / (fov * gamma * adc_dwell(bandwidth))`` (pypulseqpp's ``max_speed``).
-    Where the ADC's start or end is not on the gradient raster, the waveform is at the section's
-    first or last sample to within what it moves in a part of one gradient
-    raster step, since its gradient is constant over a step.
+
+    Where the ADC's start or end is not on the gradient raster, the waveform
+    is at the section's first or last sample to within what it moves in a
+    part of one gradient raster step, since its gradient is constant over a
+    step.
     """
     k = torch.as_tensor(k)
     given = _waveform(g)
