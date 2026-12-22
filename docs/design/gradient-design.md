@@ -490,7 +490,7 @@ other pattern this pulse is pypulseqpp's for the mirrored pattern (tested).
 Which sign a scanner needs depends on the sense its gradients and its
 simulator are defined in, and is for pypulseqpp to settle.
 
-### Pulses designed against maps: `small_tip`, `rf_shim`, `spokes`
+### Pulses designed against maps: `small_tip`, `rf_shim`, `spokes`, `large_tip`
 
 `small_tip(target, gradient, dt, positions, maps=, off_resonance=)` is the
 spatial-domain design (Grissom et al., 2006) behind pypulseqpp's
@@ -597,9 +597,40 @@ finds on the same maps (2.7 %): the search starts each fit from one phase
 everywhere and stops at 1 % change, as in pypulseqpp, where `rf_shim` starts
 from the most efficient drive and stops at 1e-6.
 
-Not here yet: large-tip designs.  `mr.spinors` is differentiable by the
-pulse, so a large-tip design is `mr.adam` on the simulated error, started
-from the small-tip pulse.
+`large_tip(target, gradient, dt, positions, ...)` is for flips beyond the
+small-tip range: gradient descent on the pulse against the simulated
+magnetization, from the small-tip design.  The formulation is
+AutoDiffPulses' (Luo et al., IEEE TMI 2021; MIT; `adpulses/metrics.py`,
+`penalties.py`, `optimizers.py`): squared error of the magnetization per
+position (`err_l2`; with `magnitude_only` the transverse magnitude,
+`err_ml2xy`, with the longitudinal error added so that an inversion is a
+target too) plus a penalty on power (`pen_l2`).  From mrlang: the simulator
+is `mr.spinors` with its own gradient, the descent is `mr.adam`, and a peak
+limit is the projection `mr.priors.Ball` after each step, where
+AutoDiffPulses maps the amplitude through a tangent and descends with
+L-BFGS (which mrlang's solver module does not have yet) and also moves the
+gradient waveform (not done here).  The best pulse seen is returned, so the
+result is never worse than its start.
+
+What it gains depends on the case, and on a closed spiral with the phase
+fixed it is little: such trajectories keep a small-tip design good to large
+flips, which is known (Pauly's linear class of large-tip pulses).  The
+90 degree patch of the tests, one channel, power weight 1, 300 steps:
+
+| Pulse | Peak B1 | Error of \|Mxy\|, rms | Error of Mz, rms | Time |
+| --- | --- | --- | --- | --- |
+| small-tip design | 25.0 uT | 0.047 | 0.048 | |
+| `large_tip`, phase fixed | 27.6 uT | 0.046 | 0.044 | 1.2 s |
+| `large_tip`, phase free | 24.4 uT | 0.029 | 0.010 | 1.4 s |
+| phase free, peak held at 17 uT | 17.0 uT | 0.031 | 0.011 | 1.3 s |
+| small-tip, 3 channels | 18.7 uT | 0.039 | 0.033 | |
+| `large_tip`, 3 channels, phase fixed | 28.9 uT | 0.034 | 0.029 | 1.6 s |
+
+Without the power weight the error keeps falling slowly (a third lower
+after 1000 steps) while the peak grows sixfold: a binary patch on this grid
+cannot be reached, and the descent spends B1 on its edges.  A 180 degree
+patch stays poor on this trajectory with either design (|Mxy| up to 0.5
+left inside).
 
 ## VERSE: trading peak B1 against time
 

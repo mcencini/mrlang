@@ -2632,3 +2632,62 @@ def test_spokes_are_pypulseqpps():
             assert float(ours.rephase[axis]) == pytest.approx(
                 areas.get(name, 0.0), abs=1e-12
             )
+
+
+def test_large_tip_improves_on_the_small_tip_design():
+    gradient, going_out, dt, places, maps, patch, _ = transmit_setup()
+    flip = math.radians(90.0)
+    target = flip * patch.reshape(-1)
+    across, along = torch.sin(target), torch.cos(target)
+
+    def errors(b1, fields=None):
+        b1 = b1 if b1.ndim == 2 else b1[None]
+        a, b = mr.spinors(b1, dt, gradient=gradient, positions=places, maps=fields)
+        mxy, mz = -2.0 * (a * b).conj(), a.abs() ** 2 - b.abs() ** 2
+        fixed = ((mxy + 1j * across).abs() ** 2 + (mz - along) ** 2).sum()
+        free = ((mxy.abs() - across) ** 2 + (mz - along) ** 2).sum()
+        return float(fixed), float(free)
+
+    settings = {"active": going_out, "power": 1.0, "iters": 150}
+    start = mr.design.small_tip(
+        target, gradient, dt, places, active=going_out, regularization=1.0
+    )
+    # With the phase fixed the small-tip design on a closed spiral is close
+    # already (such trajectories keep their design to large flips); the
+    # descent does not make it worse.
+    fixed = mr.design.large_tip(target, gradient, dt, places, **settings)
+    assert fixed.shape == start.shape and not bool(fixed[~going_out].any())
+    assert errors(fixed)[0] < errors(start)[0]
+    # With the phase free there is much to gain.
+    free = mr.design.large_tip(
+        target, gradient, dt, places, magnitude_only=True, **settings
+    )
+    assert errors(free)[1] < 0.5 * errors(start)[1]
+    # Under a peak limit, which the start is first brought within.
+    cap = 0.7 * float(free.abs().max())
+    held = mr.design.large_tip(
+        target, gradient, dt, places, magnitude_only=True, max_b1=cap, **settings
+    )
+    assert float(held.abs().max()) <= cap * (1 + 1e-9)
+    assert errors(held)[1] < 0.6 * errors(start)[1]
+    # Several channels, from a start that is given.
+    flat = maps.reshape(3, -1)
+    first = mr.design.small_tip(
+        target, gradient, dt, places, maps=flat, active=going_out, regularization=1.0
+    )
+    several = mr.design.large_tip(
+        target, gradient, dt, places, maps=flat, start=first, **settings
+    )
+    assert several.shape == (3, len(gradient))
+    assert errors(several, flat)[0] < errors(first, flat)[0]
+
+    with pytest.raises(ValueError, match="one value per position"):
+        mr.design.large_tip(target[:-1], gradient, dt, places)
+    with pytest.raises(ValueError, match="the start is a pulse of shape"):
+        mr.design.large_tip(target, gradient, dt, places, start=first)
+    with pytest.raises(ValueError, match="that is zero"):
+        mr.design.large_tip(target, gradient, dt, places, start=0 * start)
+    with pytest.raises(ValueError, match="max_b1 is positive"):
+        mr.design.large_tip(target, gradient, dt, places, start=start, max_b1=0.0)
+    with pytest.raises(ValueError, match="step in"):
+        mr.design.large_tip(target, gradient, dt, places, start=start, step=2.0)

@@ -633,3 +633,164 @@ def spokes(
     return Spokes(
         (b1 / GAMMA).to(dtype), played, tuple(corners), where, amounts, rephase / GAMMA
     )
+
+
+def large_tip(
+    target,
+    gradient,
+    dt: float,
+    positions,
+    *,
+    start=None,
+    maps=None,
+    off_resonance=None,
+    active=None,
+    weight=None,
+    max_b1: float | None = None,
+    power: float = 0.0,
+    magnitude_only: bool = False,
+    iters: int = 200,
+    step: float = 0.01,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A pulse for flips beyond the small-tip range: the simulated
+    magnetization is fitted to the wanted one by gradient descent on the
+    pulse, from a small-tip design.
+
+    The formulation of AutoDiffPulses (Luo et al., IEEE Trans Med Imaging
+    2021, doi:10.1109/TMI.2021.3083104; MIT; ``adpulses/metrics.py``,
+    ``penalties.py``, ``optimizers.py``): the
+    loss is the squared error between the magnetization the simulator leaves
+    and the target, weighted per position (``err_l2``, or with
+    ``magnitude_only`` the error of the transverse magnitude,
+    ``err_ml2xy``, with the longitudinal error added here so that an
+    inversion is a target too), plus a penalty on the pulse's power
+    (``pen_l2``).  Taken from mrlang instead: the simulator is
+    ``mr.spinors`` with its own gradient, the descent is ``mr.adam``, and a
+    peak limit is the projection ``mr.priors.Ball`` after every step, where
+    AutoDiffPulses maps the amplitude through a tangent and descends with
+    L-BFGS.  The gradient waveform is not changed.
+
+    Parameters
+    ----------
+    target : tensor ``(points,)``, real or complex
+        The flip wanted at each position, in radians, with the phase of the
+        pulse that would make it, as in :func:`small_tip`: the magnetization
+        fitted is ``Mxy = -i sin|t| exp(i arg t)``, ``Mz = cos|t|``.
+    gradient, dt, positions, maps, off_resonance, active, weight
+        As in :func:`small_tip`.
+    start : tensor, optional
+        The pulse to start from, ``(samples,)`` or ``(channels, samples)``
+        in tesla: by default the small-tip design for the target, which is
+        the usual start and decides which nearby optimum is found.
+    max_b1 : float, optional
+        Peak of each channel's waveform, in tesla.
+    power : float
+        Weight of the pulse's power, as ``regularization`` in
+        :func:`small_tip`: the squared flip per sample, summed, against the
+        squared error of the magnetization, summed.
+    magnitude_only : bool
+        Leave the phase of the transverse magnetization free.
+    iters, step
+        Steps of Adam, and the size of one as a fraction of the start's peak.
+
+    Returns
+    -------
+    tensor ``(samples,)``, or ``(channels, samples)`` with ``maps``, in tesla:
+    the best pulse seen, never worse by the loss than the start.
+    """
+    from ._adam import adam
+    from ._pulse import spinors
+    from .design import GAMMA
+    from .priors import Ball
+
+    wave = torch.as_tensor(gradient, dtype=torch.float64)
+    places = torch.as_tensor(positions, dtype=torch.float64)
+    wanted = torch.as_tensor(target).to(torch.complex128)
+    points = places.shape[0]
+    if wanted.shape != (points,):
+        raise ValueError("the target has one value per position")
+    fields = None if maps is None else torch.as_tensor(maps).to(torch.complex128)
+    detuning = None
+    if off_resonance is not None:
+        detuning = torch.as_tensor(off_resonance, dtype=torch.float64)
+    samples = wave.shape[0]
+    on = torch.ones(samples, dtype=torch.bool)
+    if active is not None:
+        on = torch.as_tensor(active, dtype=torch.bool)
+    if start is None:
+        first = small_tip(
+            wanted,
+            wave,
+            dt,
+            places,
+            maps=fields,
+            off_resonance=detuning,
+            active=active,
+            weight=weight,
+            regularization=power,
+        )
+    else:
+        first = torch.as_tensor(start).to(torch.complex128)
+    single = first.ndim == 1
+    first = first[None] if single else first
+    channels = 1 if fields is None else fields.shape[0]
+    if first.shape != (channels, samples):
+        raise ValueError(f"the start is a pulse of shape ({channels}, {samples})")
+    peak = float(first.abs().amax())
+    if not peak > 0:
+        raise ValueError("the start is a pulse that is zero")
+    if max_b1 is not None and not max_b1 > 0:
+        raise ValueError("max_b1 is positive")
+    if power < 0 or iters < 1 or not 0 < step < 1:
+        raise ValueError("power is not negative, iters at least 1, step in (0, 1)")
+    counts = None
+    if weight is not None:
+        counts = torch.as_tensor(weight, dtype=torch.float64)
+        if counts.shape != (points,) or bool((counts < 0).any()):
+            raise ValueError("weight has one value per position, none negative")
+
+    angle = wanted.abs()
+    across = -1j * torch.sin(angle) * torch.exp(1j * torch.angle(wanted))
+    along = torch.cos(angle)
+    unit = 2.0 * math.pi * GAMMA * dt
+    if fields is None:
+        fields = torch.ones((1, points), dtype=torch.complex128)
+
+    def loss(b1):
+        played = torch.where(on, b1, torch.zeros_like(b1))
+        a, b = spinors(
+            played,
+            dt,
+            gradient=wave,
+            positions=places,
+            off_resonance=detuning,
+            maps=fields,
+        )
+        mxy = -2.0 * (a * b).conj()
+        mz = a.abs() ** 2 - b.abs() ** 2
+        if magnitude_only:
+            error = (mxy.abs() - across.abs()) ** 2 + (mz - along) ** 2
+        else:
+            error = (mxy - across).abs() ** 2 + (mz - along) ** 2
+        if counts is not None:
+            error = error * counts
+        return error.sum() + power * (unit * played).abs().pow(2).sum()
+
+    best = {"value": math.inf, "pulse": first}
+
+    def keep_best(_, b1, value):
+        if float(value) < best["value"]:
+            best["value"], best["pulse"] = float(value), b1.detach().clone()
+
+    limit = None if max_b1 is None else Ball(float(max_b1))
+    if limit is not None:
+        first = limit.prox(first, 1.0)
+    last = adam(
+        loss, first, iters=iters, step=step * peak, prior=limit, monitor=keep_best
+    )
+    with torch.no_grad():
+        if float(loss(last)) < best["value"]:
+            best["pulse"] = last
+    out = torch.where(on, best["pulse"], torch.zeros_like(best["pulse"])).to(dtype)
+    return out[0] if single else out

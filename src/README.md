@@ -403,6 +403,8 @@ pulse.b1, pulse.gradient              # (channels, samples) T, (samples, 3) T/m
 
 `small_tip` is `mr.cg` on the small-tip response of `mr.spinors`: the
 simulator is the model, so the design follows what the simulator plays.
+`large_tip` continues from there for large flips: `mr.adam` on the simulated
+magnetization, with a peak limit and a power weight.
 
 `tune` raises a score by the numbers of a block (angles, times, a whole train
 of angles) within bounds and limits, against a simulation of the sequence,
