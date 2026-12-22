@@ -810,16 +810,17 @@ def gauss_newton(
     are lam for every step, ``centre`` what it pulls to (None: zero), ``cg`` the
     iterations and the tolerance of the linear solves.
 
-    Holds x and the four vectors of a linear solve, with ``damping`` one more and
-    a second derivative of the model, and the images twice beside the data.
+    Holds x and the four vectors of a linear solve, the images twice beside the
+    data, and the model's derivative with its point; with ``damping`` one more
+    vector and a second derivative.
     """
     real, b = not x0.is_complex(), problem.b
 
     def vector(v: torch.Tensor) -> torch.Tensor:
-        return v.detach().to(torch.complex64).resolve_conj().contiguous()
+        return v.detach().to(b.dtype).resolve_conj().contiguous()
 
     b = vector(b)
-    x = x0.detach().to(torch.complex64, copy=True).contiguous()
+    x = x0.detach().to(b.dtype, copy=True).contiguous()
     pool = Pool([torch.empty_like(x) for _ in range(4)])
     at_x, at_b, at_s = pool.add(x), pool.add(b), pool.new(b.shape)
     at_n = at_s if problem.E is None else pool.new(b.shape)
@@ -842,7 +843,8 @@ def gauss_newton(
     def evaluate(_context, i: int, at: int, derivative: int) -> int:
         def call() -> None:
             v, k = pool.buffers[at], kept[i]
-            v = v.real.contiguous() if real else v
+            # A derivative holds its point, which here is a buffer of the solver.
+            v = v.real.clone() if real else v.clone() if derivative else v
             s = pool.buffers[at_s]
             if not derivative:
                 s.copy_(problem.inner._evaluate(v))
@@ -853,7 +855,7 @@ def gauss_newton(
                 return  # the same arrays with other numbers in them
             k["J"] = J
             k["programs"] = [Program(op, pool) for op in (problem.normal(J), J.H)]
-            points[i].normal, points[i].adjoint = [p.struct() for p in k["programs"]]
+            points[i].normal, points[i].adjoint = (p.struct() for p in k["programs"])
             refresh()
 
         return pool.guard(call)

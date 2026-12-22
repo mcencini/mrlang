@@ -247,12 +247,10 @@ class _Problem:
 
 
 def _native_solver(problem: _Problem, y: torch.Tensor, x0: torch.Tensor) -> bool:
-    """Whether the loop runs in C++ (``runtime/solvers.h``): in single
-    precision.  The loops here are for double, and what that is tested against."""
-    single = torch.complex64, torch.float32
-    return {y.dtype, x0.dtype, problem.b.dtype} <= {*single} and (
-        _native.library(problem.b.to(torch.complex64)) is not None
-    )
+    """Whether the loop runs in C++ (``runtime/solvers.h``): for complex data
+    in one precision.  The loops here are for the rest, and to test it."""
+    same = {v.dtype.to_complex() for v in (y, x0, problem.b)} == {problem.b.dtype}
+    return same and _native.library(problem.b) is not None
 
 
 def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
@@ -260,7 +258,7 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
     b, energy = problem.b, float(_dot(y, y))
     if _native_solver(problem, y, x0):
         inner = {"iters": cg_iters, "tol": 0.0}
-        with _room(b, x0, 7 + (precond is not None)):
+        with _room(b, x0, 8 + (precond is not None)):
             return _native.gauss_newton(
                 *(problem, x0, x0 if lam else None, energy, [lam] * iters),
                 *(damping, inner, precond, callback),
@@ -439,7 +437,7 @@ def irgnm(
         # A derivative is that of the last step, which then runs apart.
         steps = iters - 1 if recorded else iters
         settings = {"iters": block.cg_iters, "tol": block.cg_tol}
-        with torch.no_grad(), _room(state.problem.b, x0, 6 + (precond is not None)):
+        with torch.no_grad(), _room(state.problem.b, x0, 7 + (precond is not None)):
             x = _native.gauss_newton(
                 *(state.problem, x0, xref, 0.0),
                 [float(block.weight(k)) for k in range(steps)],

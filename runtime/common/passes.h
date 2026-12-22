@@ -286,7 +286,7 @@ struct Misfit {
   cx *r;
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
     const cx image = a[i], data = b[i];
-    s[0] += dot<S>(s_[i], image - 2.0f * data);
+    s[0] += dot<S>(s_[i], image - real(2) * data);
     r[i] = data - image;
   }
 };
@@ -296,7 +296,7 @@ template <bool Centre> struct Pull {
   static constexpr int In = 0, Out = 1;
   const cx *x, *x0;
   cx *r;
-  float lam;
+  real lam;
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
     const cx away = Centre ? x[i] - x0[i] : x[i];
     s[0] += square<S>(away);
@@ -426,9 +426,9 @@ public:
   }
   void pull(void *x, void *x0, void *r, double lam, int slot, int64_t n) {
     if (x0)
-      run(Pull<true>{c(x), c(x0), c(r), float(lam)}, n, {}, {slot});
+      run(Pull<true>{c(x), c(x0), c(r), real(lam)}, n, {}, {slot});
     else
-      run(Pull<false>{c(x), nullptr, c(r), float(lam)}, n, {}, {slot});
+      run(Pull<false>{c(x), nullptr, c(r), real(lam)}, n, {}, {slot});
   }
 
   // Updates.

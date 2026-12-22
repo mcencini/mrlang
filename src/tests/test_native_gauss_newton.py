@@ -1,13 +1,20 @@
 """Gauss-Newton's loop in C++ against the one in Python (``_model.py``)."""
 
+import ctypes
+import types
+
 import card_on_host
 import mrlang as mr
 import pytest
 import torch
 from mrlang import _model, _native
 from mrlang._runtime import solver_library
+from test_native_solvers import Dense
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+C64 = torch.complex64
 
 
 def gen(seed):
@@ -34,6 +41,11 @@ def fit(device="cpu", n=24):
     true = M.initial(1.0, T1=T1.to(device), T2=T2.to(device))
     x0 = M.initial(1.0, T1=1000.0 + 0 * T1.to(device), T2=80.0 + 0 * T2.to(device))
     return E, M, E(M(true)), x0
+
+
+def near(x):
+    """Tissue some way off, so that the misfit is no rounding error."""
+    return x * torch.tensor([1.3, 0.8, 1.1], device=x.device)[:, None, None]
 
 
 def both(solve, monkeypatch):
@@ -71,7 +83,7 @@ def test_gauss_newton(device, name, encoded, monkeypatch):
         if not encoded:
             pytest.skip("nothing to precondition")
         how["precond"] = mr.Circulant(E)
-    F, y = (E @ M, y) if encoded else (M, M(x0 * 1.01))
+    F, y = (E @ M, y) if encoded else (M, M(near(x0)))
 
     def solve():
         seen = []
@@ -87,18 +99,17 @@ def test_gauss_newton(device, name, encoded, monkeypatch):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("real", [True, False])
-@pytest.mark.parametrize("lam", [0.0, 0.1])
+@pytest.mark.parametrize("lam", [0.0, 0.01])
 def test_steps_that_are_refused(device, real, lam, monkeypatch):
-    """A function in PyTorch whose first steps overshoot."""
-    dtype = torch.float32 if real else torch.complex64
-    t = torch.linspace(0, 4, 40, device=device)[:, None]
+    """Gauss-Newton overshoots on an arctangent from beyond 1.4."""
+    dtype = torch.float32 if real else C64
 
     def model(x):
-        return torch.exp(-t * x[1].abs() ** 2) * x[0] + 0.3 * torch.sin(3 * t * x[1])
+        return torch.atan(x).to(C64)
 
-    x0 = torch.full((2, 9), 0.2, dtype=dtype, device=device)
-    y = model(torch.stack([torch.linspace(1, 2, 9), torch.linspace(1, 2, 9)]).to(x0))
-    F = mr.SignalModel(model) if hasattr(mr, "SignalModel") else mr.TorchFunction(model)
+    x0 = torch.linspace(1.5, 3, 18, device=device).reshape(2, 9).to(dtype)
+    y = model(0.1 * x0)
+    F = mr.TorchFunction(model, (2, 9), (2, 9))
     taken = []
 
     def solve():
@@ -106,13 +117,46 @@ def test_steps_that_are_refused(device, real, lam, monkeypatch):
         x = mr.gauss_newton(
             *(F, y, x0), iters=12, lam=lam, callback=lambda _, v: seen.append(v)
         )
-        taken.append([not torch.equal(a, b) for a, b in zip(seen, seen[1:])])
+        taken.append(
+            [not torch.equal(a, b) for a, b in zip(seen, seen[1:], strict=False)]
+        )
         return x
 
     x, want = both(solve, monkeypatch)
     assert x.dtype == want.dtype == dtype
     assert taken[0] == taken[1] and not all(taken[0]) and any(taken[0])
     assert rel(x, want) < 1e-3
+
+
+class Quadratic(mr.NonlinearOperator):
+    """``A x + x^2`` in double precision, for which no kernels are shipped."""
+
+    def __init__(self, n=12):
+        g = gen(2)
+        self.A = torch.eye(n) + 0.1 * torch.randn(n, n, dtype=C64, generator=g)
+        self.A = self.A.to(torch.complex128)
+        self.ishape = self.oshape = (n,)
+
+    def _evaluate(self, x):
+        return self.A @ x + x**2
+
+    def linearize(self, x):
+        J = Dense(mr.Identity(self.ishape))
+        J.G = self.A + torch.diag(2 * x)
+        return J
+
+
+def test_double_precision(monkeypatch):
+    F = Quadratic()
+    true = torch.randn(12, dtype=torch.complex128, generator=gen(3))
+    y, x0 = F(true), true + 0.3
+
+    def solve():
+        return mr.gauss_newton(F, y, x0, iters=8, cg_iters=30)
+
+    x, want = both(solve, monkeypatch)
+    assert x.dtype == torch.complex128
+    assert rel(x, want) < 1e-10 and rel(F(x), y) < 1e-10
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -155,10 +199,10 @@ def test_an_error_on_the_way_comes_out(fails):
         if fails == "callback" and i == 2:
             raise KeyError("no more")
 
-    x0 = torch.ones(5, dtype=torch.complex64)
+    x0 = torch.ones(5, 1)
     F = mr.SignalModel(model)
     with pytest.raises(KeyError, match="no more"):
-        mr.gauss_newton(F, 2 * x0, x0, callback=callback)
+        mr.gauss_newton(F, 2 * x0.mT.to(C64), x0, callback=callback)
 
 
 def test_the_input_is_left_alone():
@@ -170,5 +214,30 @@ def test_the_input_is_left_alone():
 
 @pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 @pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources")
-def test_the_code_for_a_card():
-    """Compiled for the host; test_the_card_as_the_host runs it."""
+def test_the_kernels_of_a_card(tmp_path, monkeypatch):
+    """The version for a card, compiled for the CPU."""
+    lib = card_on_host.library("solvers", tmp_path)
+    fn, same = lib.mrlang_cuda_gauss_newton, solver_library("cpu")
+    fn.restype = ctypes.c_int64
+    fn.argtypes = [ctypes.c_void_p] * 3
+    room = torch.empty(lib.mrlang_cuda_solver_scalars(), dtype=torch.float64)
+    calls = []
+
+    def call(run, _threads):
+        calls.append(1)
+        return fn(run, room.data_ptr(), None)
+
+    card = types.SimpleNamespace(
+        mrlang_cpu_gauss_newton=call, mrlang_cpu_cg=same.mrlang_cpu_cg
+    )
+    E, M, y, x0 = fit(n=12)
+    solves = [
+        lambda: mr.gauss_newton(E @ M, y, x0, iters=4, cg_iters=5, lam=0.05),
+        lambda: mr.gauss_newton(M, M(near(x0)), x0, iters=4, cg_iters=5),
+        lambda: mr.irgnm(E @ M, y, x0, x0, iters=4, cg_iters=5),
+    ]
+    wanted = [solve() for solve in solves]
+    monkeypatch.setattr(_native, "solver_library", lambda kind, wide=False: card)
+    for solve, want in zip(solves, wanted, strict=True):
+        assert rel(solve(), want) < 1e-4
+    assert len(calls) == len(solves)
