@@ -11,9 +11,12 @@ The compiler is the ``mrlang-opt`` driver with ``mlir-translate`` and
 
 from __future__ import annotations
 
+import concurrent.futures
+import dataclasses
 import hashlib
 import os
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -119,9 +122,84 @@ _CUDA = [
 ]
 
 
-# Instruction levels CPU code is built for; the newest one the processor runs
-# is chosen when the libraries are loaded (see _runtime.cpu_level).
-CPU_LEVELS = ("x86-64", "x86-64-v3", "x86-64-v4")
+@dataclasses.dataclass(frozen=True)
+class Target:
+    """A platform libraries are built for.  CPU kernels and runtimes can be
+    built for any of these from x86-64 Linux: LLVM emits the objects, and
+    zig, which carries each platform's C library stubs, links them."""
+
+    name: str
+    triple: str  # clang --target
+    zig: str  # zig -target
+    suffix: str
+    # Instruction levels CPU code is built for; the newest one the processor
+    # runs is chosen when the libraries are loaded (see _runtime.cpu_level).
+    levels: tuple[str, ...]
+
+
+_X86_LEVELS = ("x86-64", "x86-64-v3", "x86-64-v4")
+
+TARGETS = {
+    t.name: t
+    for t in (
+        Target(
+            "linux-x86_64",
+            "x86_64-linux-gnu",
+            "x86_64-linux-gnu.2.17",
+            ".so",
+            _X86_LEVELS,
+        ),
+        Target(
+            "linux-aarch64",
+            "aarch64-linux-gnu",
+            "aarch64-linux-gnu.2.17",
+            ".so",
+            ("armv8-a",),
+        ),
+        Target(
+            "macos-arm64",
+            "arm64-apple-macos11",
+            "aarch64-macos.11.0",
+            ".dylib",
+            ("apple-m1",),
+        ),
+        Target(
+            "windows-x86_64",
+            "x86_64-w64-windows-gnu",
+            "x86_64-windows-gnu",
+            ".dll",
+            _X86_LEVELS,
+        ),
+    )
+}
+
+
+def host_target() -> Target:
+    """The platform this process runs on."""
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    if sys.platform == "win32" and not arm:
+        return TARGETS["windows-x86_64"]
+    if sys.platform == "darwin" and arm:
+        return TARGETS["macos-arm64"]
+    if sys.platform.startswith("linux"):
+        return TARGETS["linux-aarch64" if arm else "linux-x86_64"]
+    raise CompileError(f"mrlang is not built for {sys.platform}/{platform.machine()}")
+
+
+#: The instruction levels of the platform this process runs on.
+CPU_LEVELS = host_target().levels
+
+
+def _level_flags(level: str, zig: bool = False) -> list[str]:
+    if level.startswith("apple"):
+        return ["-mcpu=" + (level.replace("-", "_") if zig else level)]
+    if zig and level == "armv8-a":
+        return []  # zig's baseline for the target
+    return ["-march=" + (level.replace("-", "_") if zig else level)]
+
+
+def _zig(tool_name: str, target: Target) -> list[str]:
+    return [sys.executable, "-m", "ziglang", tool_name, "-target", target.zig]
 
 
 def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
@@ -158,11 +236,17 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     return ll
 
 
-def _object(ll: pathlib.Path, kind: str, level: str | None) -> pathlib.Path:
+def _object(
+    ll: pathlib.Path, kind: str, level: str | None, target: Target
+) -> pathlib.Path:
     clang = tool("CLANG", "clang-18", "clang")
-    flags = ["-O3", f"-march={level}"] if kind == "cpu" else ["-O2"]
+    flags = ["-O3", *_level_flags(level)] if kind == "cpu" else ["-O2"]
+    if target != host_target():
+        flags.append(f"--target={target.triple}")
+    if target.suffix != ".dll":  # Windows code is relocatable as it is
+        flags.append("-fPIC")
     obj = ll.with_suffix(f".{level or kind}.o")
-    run([clang, *flags, "-c", "-fPIC", "-Wno-override-module", str(ll), "-o", str(obj)])
+    run([clang, *flags, "-c", "-Wno-override-module", str(ll), "-o", str(obj)])
     return obj
 
 
@@ -170,7 +254,8 @@ def build_library(
     forms: list[tuple[str, bool]],
     kind: str,
     out: pathlib.Path,
-    levels: tuple[str, ...] = CPU_LEVELS,
+    levels: tuple[str, ...] | None = None,
+    target: Target | None = None,
 ) -> list[str]:
     """Compile forms into one kernel library; returns their symbols.
 
@@ -179,18 +264,39 @@ def build_library(
     lowered once; only the last step differs between levels.
 
     The runtime's symbols stay undefined: the runtime library is loaded
-    first, globally, and they bind to it.
+    first, globally, and they bind to it.  Windows has no undefined symbols
+    in a DLL, so there the kernels are linked against the import library of
+    the runtime of the same level, which build_runtime leaves beside it.
     """
-    clang = tool("CLANG", "clang-18", "clang")
+    target = target or host_target()
+    levels = levels or target.levels
+    # On x86-64 Linux the host's clang links; everything else goes through zig.
+    native = target == host_target() and target.name == "linux-x86_64"
+    link = [tool("CLANG", "clang-18", "clang")] if native else _zig("cc", target)
     unique = {symbol(text, even): (text, even) for text, even in forms}.values()
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
-        irs = [_ir(text, even, kind, work) for text, even in unique]
+        # Each step below is a run of the compiler tools, one form at a time.
+        pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count())
+        irs = list(pool.map(lambda form: _ir(*form, kind, work), unique))
         for level in levels if kind == "cpu" else (None,):
-            objects = [str(_object(ll, kind, level)) for ll in irs]
+            objects = list(
+                pool.map(
+                    lambda ll, level=level: str(_object(ll, kind, level, target)), irs
+                )
+            )
             dst = leveled(out, level)
+            extra = []
+            if target.suffix == ".dylib":
+                extra = ["-Wl,-undefined,dynamic_lookup"]
+            elif target.suffix == ".dll":
+                runtime = out.with_name(f"runtime_{kind}{target.suffix}")
+                extra = [
+                    str(leveled(runtime, level).with_suffix(".lib")),
+                    f"-Wl,--out-implib={work / 'kernels.lib'}",  # not shipped
+                ]
             tmp_out = dst.with_suffix(f".{os.getpid()}.tmp")
-            run([clang, "-shared", "-s", *objects, "-o", str(tmp_out)])
+            run([*link, "-shared", "-s", *objects, *extra, "-o", str(tmp_out)])
             os.replace(tmp_out, dst)
     return [symbol(text, even) for text, even in unique]
 
@@ -202,8 +308,9 @@ def leveled(path: pathlib.Path, level: str | None) -> pathlib.Path:
     )
 
 
-def build_runtime(kind: str, out: pathlib.Path) -> None:
+def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) -> None:
     """Compile the runtime library for a device kind (per level on the CPU)."""
+    target = target or host_target()
     rt = _ROOT / "runtime"
     if kind == "cpu":
         inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'pocketfft'}"]
@@ -216,30 +323,46 @@ def build_runtime(kind: str, out: pathlib.Path) -> None:
             ).returncode
             == 0
         )
-        for level in CPU_LEVELS:
+        if target != host_target() and not zig:
+            raise CompileError(
+                f"building for {target.name} needs `pip install ziglang`"
+            )
+        for level in target.levels:
             dst = leveled(out, level)
             tmp = dst.with_suffix(f".{os.getpid()}.tmp")
             # The FFT (pocketfft) measured 2.3 times slower compiled for
             # AVX-512 than for AVX2 (512 x 512 transforms, 4 cores), so the
             # runtime of the AVX-512 level is the AVX2 build.
             level = "x86-64-v3" if level == "x86-64-v4" else level
+            flags = ["-O3", "-std=c++17", "-shared", *inc, *src]
+            if target.suffix == ".dll":
+                # The DLL is named here, not renamed afterwards: its import
+                # library records the name kernels will look for.
+                flags += ["-D_USE_MATH_DEFINES", "-s"]
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    built = pathlib.Path(tmp_dir) / dst.name
+                    implib = built.with_suffix(".lib")
+                    run(
+                        [
+                            *_zig("c++", target),
+                            *_level_flags(level, zig=True),
+                            *flags,
+                            f"-Wl,--out-implib={implib}",
+                            "-o",
+                            str(built),
+                        ]
+                    )
+                    shutil.copy(implib, dst.with_suffix(".lib"))
+                    shutil.copy(built, dst)
+                continue
+            flags.append("-fPIC")
             if zig:  # old-glibc target, C++ library linked statically
                 run(
                     [
-                        sys.executable,
-                        "-m",
-                        "ziglang",
-                        "c++",
-                        "-target",
-                        "x86_64-linux-gnu.2.17",
-                        "-march=" + level.replace("-", "_"),
-                        "-O3",
-                        "-fPIC",
-                        "-std=c++17",
-                        "-shared",
+                        *_zig("c++", target),
+                        *_level_flags(level, zig=True),
+                        *flags,
                         "-s",
-                        *inc,
-                        *src,
                         "-o",
                         str(tmp),
                     ]
@@ -249,21 +372,18 @@ def build_runtime(kind: str, out: pathlib.Path) -> None:
                 run(
                     [
                         cxx,
-                        "-O3",
-                        f"-march={level}",
-                        "-fPIC",
-                        "-std=c++17",
-                        "-shared",
+                        *_level_flags(level),
+                        *flags,
                         "-static-libstdc++",
                         "-static-libgcc",
-                        *inc,
-                        *src,
                         "-o",
                         str(tmp),
                     ]
                 )
             os.replace(tmp, dst)
     else:
+        if target.name != "linux-x86_64":
+            raise CompileError(f"the CUDA runtime is not built for {target.name} yet")
         tmp = out.with_suffix(f".{os.getpid()}.tmp")
         clang = tool("CLANG", "clang-18", "clang")
         run(

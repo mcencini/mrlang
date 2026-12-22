@@ -27,7 +27,8 @@ and contains no compiler.
   and CUDA.
 
 Run the tests with `PYTHONPATH=src python -m pytest src/tests`.
-The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+).
+The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+);
+wheels for other platforms are described in `docs/design/packaging.md`.
 
 ## Non-uniform FFT
 

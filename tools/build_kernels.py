@@ -1,6 +1,10 @@
 """Build the kernel and runtime libraries the mrlang package ships.
 
     python tools/build_kernels.py            # into src/mrlang/_kernels
+    python tools/build_kernels.py --target windows-x86_64 [output directory]
+
+``--target`` builds the CPU libraries of another platform (linux-aarch64,
+macos-arm64, windows-x86_64) from x86-64 Linux.
 
 Runs at wheel-build time.  Needs build/compiler/mrlang-opt and LLVM 18; no
 GPU and no CUDA toolkit, also for the CUDA libraries.
@@ -11,6 +15,7 @@ tensors below only fix ranks and which weight dimensions broadcast.
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import sys
 import time
@@ -20,7 +25,12 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang._compile import build_library, build_runtime  # noqa: E402
+from mrlang._compile import (  # noqa: E402
+    TARGETS,
+    build_library,
+    build_runtime,
+    host_target,
+)
 from mrlang._linop import form  # noqa: E402
 
 
@@ -160,11 +170,13 @@ def catalog() -> list[mr.Linop]:
 def main() -> None:
     """``--double`` builds the same catalog computing in double precision,
     as ``kernels64_*`` (an opt-in: mrlang ships and defaults to single)."""
-    args = [a for a in sys.argv[1:] if a != "--double"]
-    double = "--double" in sys.argv[1:]
-    out = (
-        pathlib.Path(args[0]) if args else pathlib.Path(mr.__file__).parent / "_kernels"
-    )
+    parser = argparse.ArgumentParser(description="Build mrlang's libraries.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    parser.add_argument("--double", action="store_true")
+    parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
+    args = parser.parse_args()
+    double, target = args.double, TARGETS[args.target]
+    out = args.out or pathlib.Path(mr.__file__).parent / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
     dtype = torch.complex128 if double else torch.complex64
     stem = "kernels64" if double else "kernels"
@@ -177,12 +189,15 @@ def main() -> None:
             (form(op, even=True, dtype=dtype)[0], True),
             (form(op, even=False, dtype=dtype)[0], False),
         ]
-    for kind in ("cpu", "cuda"):
+    # CUDA is built for x86-64 Linux only so far.
+    for kind in ("cpu", "cuda") if target.name == "linux-x86_64" else ("cpu",):
         t = time.perf_counter()
         if not double:
-            build_runtime(kind, out / f"runtime_{kind}.so")
-        symbols = build_library(forms, kind, out / f"{stem}_{kind}.so")
-        built = sorted(out.glob(f"{stem}_{kind}*.so"))
+            build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
+        symbols = build_library(
+            forms, kind, out / f"{stem}_{kind}{target.suffix}", target=target
+        )
+        built = sorted(out.glob(f"{stem}_{kind}*{target.suffix}"))
         sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
         print(
             f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s"

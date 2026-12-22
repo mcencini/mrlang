@@ -5,8 +5,16 @@ from __future__ import annotations
 import ctypes
 import os
 import pathlib
+import sys
 
-from ._compile import CPU_LEVELS, CompileError, build_library, leveled, symbol
+from ._compile import (
+    CPU_LEVELS,
+    CompileError,
+    build_library,
+    host_target,
+    leveled,
+    symbol,
+)
 
 _KERNEL_DIR = pathlib.Path(
     os.environ.get("MRLANG_KERNELS", pathlib.Path(__file__).parent / "_kernels")
@@ -16,6 +24,9 @@ _CATALOGS: dict[tuple[str, bool], ctypes.CDLL | None] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
 _LEVEL: str | None = None
+_SUFFIX = host_target().suffix
+# Load now, symbols visible to libraries loaded later (Windows has no flags).
+_GLOBAL = ctypes.RTLD_GLOBAL | getattr(os, "RTLD_NOW", 0)
 
 
 def jit_enabled() -> bool:
@@ -43,12 +54,14 @@ def cpu_level() -> str:
             _LEVEL = forced
         else:
             have = torch.backends.cpu.get_cpu_capability().upper()
-            _LEVEL = {"AVX512": "x86-64-v4", "AVX2": "x86-64-v3"}.get(have, "x86-64")
+            _LEVEL = {"AVX512": "x86-64-v4", "AVX2": "x86-64-v3"}.get(
+                have, CPU_LEVELS[0]
+            )
     return _LEVEL
 
 
 def _file(stem: str, kind: str) -> pathlib.Path:
-    path = _KERNEL_DIR / f"{stem}_{kind}.so"
+    path = _KERNEL_DIR / f"{stem}_{kind}{_SUFFIX}"
     return leveled(path, cpu_level()) if kind == "cpu" else path
 
 
@@ -62,7 +75,7 @@ def runtime(kind: str) -> ctypes.CDLL:
                 f"the mrlang runtime library {path} is missing; run tools/build_kernels.py"  # noqa: E501
             )
         # Global, so that kernel libraries loaded afterwards bind to it.
-        lib = ctypes.CDLL(str(path), mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+        lib = ctypes.CDLL(str(path), mode=_GLOBAL)
         getattr(lib, f"mrlang_{kind}_fft_call_count").restype = ctypes.c_uint64
         getattr(lib, f"mrlang_{kind}_fft_unfolded_count").restype = ctypes.c_uint64
         if kind == "cpu":
@@ -79,12 +92,17 @@ _NUFFT: dict[str, ctypes.CDLL] = {}
 
 
 def _openmp_libraries() -> list[pathlib.Path]:
+    """PyTorch's own OpenMP runtime: GNU's on Linux, LLVM's on macOS, Intel's
+    on Windows."""
     import torch
 
-    names = sorted(pathlib.Path(torch.__file__).parent.glob("lib/libgomp*.so*"))
-    return names + sorted(
-        pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*")
-    )
+    root = pathlib.Path(torch.__file__).parent
+    if sys.platform == "darwin":
+        return sorted(root.glob("lib/libomp.dylib"))
+    if sys.platform == "win32":
+        return sorted(root.glob("lib/libiomp5md.dll"))
+    names = sorted(root.glob("lib/libgomp*.so*"))
+    return names + sorted(root.parent.glob("torch.libs/libgomp*.so*"))
 
 
 def _preload(candidates: list[str], what: str) -> None:
@@ -92,7 +110,7 @@ def _preload(candidates: list[str], what: str) -> None:
     were linked without it and bind to its symbols when they load."""
     for name in candidates:
         try:
-            ctypes.CDLL(name, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+            ctypes.CDLL(name, mode=_GLOBAL)
             return
         except OSError:
             continue
@@ -119,15 +137,16 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
                 f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py"
             )
         if kind == "cpu":
+            system = ["libgomp.so.1"] if sys.platform.startswith("linux") else []
             _preload(
-                [*map(str, _openmp_libraries()), "libgomp.so.1"], "GNU OpenMP (libgomp)"
+                [*map(str, _openmp_libraries()), *system], "PyTorch's OpenMP runtime"
             )
         else:
             import torch
 
             torch.cuda.init()
             _preload(["libcufft.so.12", "libcufft.so.11", "libcufft.so.10"], "cuFFT")
-        lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+        lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
         pre = f"mrlang_{kind}_nufft_"
         getattr(lib, pre + "last_error").restype = ctypes.c_char_p
         create = getattr(lib, pre + "create")
@@ -161,19 +180,24 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
-    """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
-    one pool serves both and torch.set_num_threads governs it.  Where PyTorch
-    uses another threading runtime, compiled code stays on one thread."""
+    """Hand the runtime PyTorch's OpenMP thread pool, so one pool serves both
+    and torch.set_num_threads governs it: through GNU's entry point on Linux,
+    through the LLVM/Intel one on macOS and Windows.  Where neither is found,
+    compiled code stays on one thread."""
+    if sys.platform.startswith("linux"):
+        setter, fork = "mrlang_set_thread_backend", "GOMP_parallel"
+    else:
+        setter, fork = "mrlang_set_openmp_fork", "__kmpc_fork_call"
     for path in _openmp_libraries():
         try:
-            gomp = ctypes.CDLL(str(path))
+            omp = ctypes.CDLL(str(path))
             entries = [
-                ctypes.cast(getattr(gomp, n), ctypes.c_void_p)
-                for n in ("GOMP_parallel", "omp_get_thread_num", "omp_get_num_threads")
+                ctypes.cast(getattr(omp, n), ctypes.c_void_p)
+                for n in (fork, "omp_get_thread_num", "omp_get_num_threads")
             ]
         except (OSError, AttributeError):
             continue
-        lib.mrlang_set_thread_backend(*entries)
+        getattr(lib, setter)(*entries)
         return
 
 
@@ -190,12 +214,14 @@ def _jit(text: str, even: bool, kind: str):
         os.environ.get("MRLANG_CACHE", pathlib.Path.home() / ".cache" / "mrlang")
     )
     cache.mkdir(parents=True, exist_ok=True)
-    path = cache / f"{name}_{kind}.so"
+    path = cache / f"{name}_{kind}{_SUFFIX}"
     if not (leveled(path, cpu_level()) if kind == "cpu" else path).is_file():
         build_library([(text, even)], kind, path, levels=(cpu_level(),))
         _JIT_COMPILES += 1
         limit = int(os.environ.get("MRLANG_CACHE_KERNELS", "256"))
-        files = sorted(cache.glob("mrlang_k_*.so"), key=lambda p: p.stat().st_atime)
+        files = sorted(
+            cache.glob(f"mrlang_k_*{_SUFFIX}"), key=lambda p: p.stat().st_atime
+        )
         for old in files[: max(0, len(files) - limit)]:
             old.unlink(missing_ok=True)
     key = str(leveled(path, cpu_level()) if kind == "cpu" else path)

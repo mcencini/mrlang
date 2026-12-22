@@ -1,0 +1,217 @@
+# Platform wheels: built here, installed and tested on the platform they are
+# for, where no compiler is used.  See docs/design/packaging.md.
+#
+# The repository is private and macOS and Windows minutes are billed at 10x
+# and 2x, so on a pull request only the Linux x86-64 wheel is built unless the
+# pull request carries the `all-platforms` label.
+name: wheels
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - pyproject.toml
+      - tools/**
+      - runtime/**
+      - src/mrlang/_compile.py
+      - src/mrlang/_runtime.py
+      - .github/workflows/wheels.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.pick.outputs.build }}
+      test: ${{ steps.pick.outputs.test }}
+    steps:
+      - id: pick
+        env:
+          ALL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'all-platforms') }}
+        run: |
+          linux='{"target":"linux-x86_64","runner":"ubuntu-24.04","sysroot":"linux-64"}'
+          arm='{"target":"linux-aarch64","runner":"ubuntu-24.04-arm","sysroot":"linux-aarch64"}'
+          mac='{"target":"macos-arm64","runner":"macos-15"}'
+          win='{"target":"windows-x86_64","runner":"windows-2025"}'
+          if [ "$ALL" = true ]; then list="$linux,$arm,$mac,$win"; else list="$linux"; fi
+          echo "build=[$list]" >> "$GITHUB_OUTPUT"
+          echo "test=[$list]" >> "$GITHUB_OUTPUT"
+
+  # Everything that can be built from x86-64 Linux: the generated kernels and
+  # the FFT runtime of every platform, and the macOS and Windows NUFFT.
+  kernels:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.build) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install LLVM and MLIR 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmlir-18-dev mlir-18-tools llvm-18-dev clang-18 libomp-18-dev ninja-build
+      - name: Install Python dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install ziglang
+      - name: Build the compiler
+        run: |
+          cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
+          cmake --build build/compiler
+      - name: Build kernels and runtimes
+        run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
+      - name: Build the NUFFT modules (cross)
+        if: matrix.target == 'macos-arm64' || matrix.target == 'windows-x86_64'
+        run: python tools/build_nufft.py --target ${{ matrix.target }} build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
+  # The Linux NUFFT modules are built natively, with conda-forge's GCC and an
+  # old-glibc sysroot; on x86-64 with NVIDIA's compiler too (no GPU needed).
+  nufft-linux:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.build) }}
+        exclude:
+          - target: macos-arm64
+          - target: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: build
+          create-args: >-
+            gcc_${{ matrix.sysroot }}=12 gxx_${{ matrix.sysroot }}=12
+            sysroot_${{ matrix.sysroot }}=2.17 cmake ninja
+            ${{ matrix.target == 'linux-x86_64' && 'cuda-version=12.4 cuda-nvcc cuda-cudart-dev cuda-cudart-static libcufft-dev' || '' }}
+          condarc: |
+            channels: [conda-forge]
+          cache-environment: true
+          init-shell: none
+          generate-run-shell: false
+      - name: Install Python dependencies
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Build the NUFFT modules
+        env:
+          ENV: ${{ env.MAMBA_ROOT_PREFIX }}/envs/build
+          TRIPLE: ${{ matrix.target == 'linux-x86_64' && 'x86_64' || 'aarch64' }}-conda-linux-gnu
+        run: |
+          python="$(command -v python)"
+          export PATH="$ENV/bin:$PATH"
+          export CC="$ENV/bin/$TRIPLE-gcc" CXX="$ENV/bin/$TRIPLE-g++" STRIP="$ENV/bin/$TRIPLE-strip"
+          if [ -x "$ENV/bin/nvcc" ]; then export NVCC="$ENV/bin/nvcc"; fi
+          "$python" tools/build_nufft.py build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nufft-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
+  wheel:
+    needs: [platforms, kernels, nufft-linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.build) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-${{ matrix.target }}"
+          path: build/libs
+          merge-multiple: true
+      - run: pip install build wheel
+      - run: python tools/build_wheel.py --target ${{ matrix.target }} build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          retention-days: 14
+
+  # Install the wheel on the platform and run the tests against it.  The
+  # sources are not on the path: the tests are copied aside first.
+  test:
+    needs: [platforms, wheel]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.test) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src/tests
+            tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist
+      - name: Install torch (CPU) and the wheel
+        run: |
+          # macOS wheels of torch are on PyPI only; elsewhere take the CPU build.
+          if [ "$RUNNER_OS" = macOS ]; then pip install torch; else
+            pip install torch --index-url https://download.pytorch.org/whl/cpu; fi
+          pip install numpy pytest dist/*.whl
+      - name: Check the installed libraries
+        run: |
+          cp tools/check_wheel.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP" && python check_wheel.py
+      - name: Tests
+        run: |
+          cp -r src/tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP/tests" && python -m pytest -q -rs -p no:cacheprovider .
+
+  # The same wheel in a bare container: no compiler, no system OpenMP.
+  test-bare:
+    needs: [wheel]
+    runs-on: ubuntu-24.04
+    container: python:3.10-slim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-linux-x86_64
+          path: dist
+      - run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pytest dist/*.whl
+      - run: |
+          if command -v gcc g++ clang; then echo "there is a compiler here"; exit 1; fi
+          cp tools/check_wheel.py /tmp/ && cp -r src/tests /tmp/tests
+          cd /tmp && python check_wheel.py
+          cd /tmp/tests && python -m pytest -q -rs -p no:cacheprovider .

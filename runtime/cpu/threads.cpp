@@ -32,6 +32,35 @@ struct Fork {
   void *args[8];
 };
 
+// The LLVM and Intel OpenMP runtimes (PyTorch's on macOS and Windows) have
+// no GOMP_parallel: a region is started with __kmpc_fork_call, wrapped here in
+// the same "run fn(data) on every thread" shape.
+struct Ident {
+  int32_t reserved1, flags, reserved2, reserved3;
+  const char *source;
+};
+Ident g_ident = {0, 2 /* KMP_IDENT_KMPC */, 0, 0, ";mrlang;mrlang;0;0;;"};
+using Microtask = void (*)(int32_t *, int32_t *, ...);
+void (*g_fork_call)(Ident *, int32_t, Microtask, ...) = nullptr;
+
+struct Call {
+  Region fn;
+  void *data;
+};
+
+void callRegion(int32_t *gtid, int32_t *btid, ...) {
+  va_list list;
+  va_start(list, btid);
+  auto *call = static_cast<Call *>(va_arg(list, void *));
+  va_end(list);
+  call->fn(call->data);
+}
+
+void kmpParallel(Region fn, void *data, unsigned, unsigned) {
+  Call call{fn, data};
+  g_fork_call(&g_ident, 1, callRegion, &call);
+}
+
 void runMicrotask(void *data) {
   auto *f = static_cast<Fork *>(data);
   int32_t gtid = threadNum(), btid = 0;
@@ -69,6 +98,13 @@ extern "C" {
 
 void mrlang_set_thread_backend(void *parallel, void *thread_num, void *num_threads) {
   g_parallel = reinterpret_cast<void (*)(Region, void *, unsigned, unsigned)>(parallel);
+  g_thread_num = reinterpret_cast<int (*)()>(thread_num);
+  g_num_threads = reinterpret_cast<int (*)()>(num_threads);
+}
+
+void mrlang_set_openmp_fork(void *fork_call, void *thread_num, void *num_threads) {
+  g_fork_call = reinterpret_cast<void (*)(Ident *, int32_t, Microtask, ...)>(fork_call);
+  g_parallel = fork_call ? kmpParallel : nullptr;
   g_thread_num = reinterpret_cast<int (*)()>(thread_num);
   g_num_threads = reinterpret_cast<int (*)()>(num_threads);
 }
