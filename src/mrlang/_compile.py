@@ -24,7 +24,7 @@ import tempfile
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 #: Bump when the pipelines below or the compiler change what they produce.
-PIPELINE_VERSION = "11"
+PIPELINE_VERSION = "13"
 
 
 class CompileError(RuntimeError):

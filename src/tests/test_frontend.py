@@ -1494,3 +1494,74 @@ def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
                 rel((A @ K2).N(x), (A @ mr.Coils(maps.to(device), shape)).N(x)) < 1e-4
             )
         assert K2._made is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "spatial, d", [((16, 12), 2), ((16, 12), 1), ((8, 10, 12), 3), ((8, 10, 12), 2)]
+)  # noqa: E501
+@pytest.mark.parametrize("basis", [None, "real", "complex"])
+def test_samples_on_the_grid_have_a_cartesian_normal(device, spatial, d, basis):
+    """Samples given as positions on the grid (a table of phase encodes, or
+    gridded non-Cartesian samples as after iGROG): bartorch's
+    _CartesianSampled.  Forward and adjoint agree, and the normal is one
+    function on the image's own grid in one fused kernel, equal to the
+    adjoint of the forward, with duplicates, weights and padding."""
+    g = torch.Generator().manual_seed(3)
+    frames, rank, shots = 5, 2, 40
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    B = None
+    if basis is not None:
+        kind = torch.float32 if basis == "real" else torch.complex64
+        B = torch.randn(rank, frames, dtype=kind, generator=g).to(device)
+    lead = () if B is None else (frames,)
+    pos = torch.stack(
+        [torch.randint(0, n, (*lead, shots), generator=g) for n in spatial[:d]], -1
+    )
+    pos[..., :4, :] = pos[..., 4:8, :]  # places sampled twice
+    pos[..., -3:, :] = -1  # padding
+    w = torch.randn(*lead, shots, dtype=torch.complex64, generator=g).to(device)
+    E = mr.Sense(maps, positions=pos, weights=w, basis=B)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(E.oshape, dtype=torch.complex64, generator=g).to(device)
+    assert E.oshape == (3, *lead, shots, *spatial[d:])
+    a, b = torch.vdot(y.flatten(), E(x).flatten()), torch.vdot(
+        E.H(y).flatten(), x.flatten()
+    )  # noqa: E501
+    assert abs(a - b) <= 1e-5 * abs(a)
+    assert (
+        float(
+            E(x)[..., -3:, :].abs().max()
+            if d < len(spatial)
+            else E(x)[..., -3:].abs().max()
+        )
+        == 0.0
+    )  # noqa: E501
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 1e-5 * want.norm()
+    assert "1 fused kernel" in E.N.plan()
+    assert "Sampled" not in E.N.plan()
+    middle = E.N._factors()[len(E.N._factors()) // 2]
+    if B is not None:
+        assert middle.packed
+        assert middle.weights.is_complex() == (basis == "complex")
+    else:
+        assert not middle.weights.is_complex()
+
+
+def test_samples_on_the_grid_match_a_mask_and_a_nufft():
+    """The same samples as a mask, as positions, and as a trajectory with
+    whole coordinates give the same normal: one set on the image's grid
+    instead of the NUFFT's eight on the doubled one."""
+    g = torch.Generator().manual_seed(4)
+    spatial = (16, 12)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(spatial, generator=g) < 0.3).to(torch.float32)
+    pos = mask.nonzero()
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g)
+    by_mask = mr.Sense(maps, mask=mask).N(x)
+    by_positions = mr.Sense(maps, positions=pos).N(x)
+    assert (by_positions - by_mask).norm() <= 1e-5 * by_mask.norm()
+    traj = (pos - torch.tensor([n // 2 for n in spatial])).flip(-1).to(torch.float32)
+    by_nufft = mr.Sense(maps, traj=traj, tolerance=1e-6).N(x)
+    assert (by_positions - by_nufft).norm() <= 1e-3 * by_nufft.norm()

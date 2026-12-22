@@ -148,6 +148,10 @@ def catalog() -> list[mr.LinearOperator]:
             # The same without a mask (fully sampled).
             B = F @ C
             ops.extend([B, B.H, B.N])
+            # The normal of samples given as positions on the grid
+            # (mr.Sampled): their count at each place, between the transforms.
+            D = mr.Diagonal(r(*(2,) * ndim), maps.shape)
+            ops.append(C.H @ F.H @ D @ F @ C)
         # A series of images (echoes, frames) through shared coil maps, with
         # a mask per image: what a signal model's output is encoded by.
         # The maps are stored once and broadcast over the images.
@@ -170,6 +174,7 @@ def catalog() -> list[mr.LinearOperator]:
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centred=True)
         S = mr.Sampling(mask) @ F1
         ops.extend([S, S.H, S.N])
+        ops.append(F1.H @ mr.Diagonal(mask) @ F1)
         # Non-Cartesian with a temporal basis: a frequency set of the
         # Toeplitz form (see below) with a matrix over the coefficients per
         # point of the set.
@@ -210,6 +215,23 @@ def catalog() -> list[mr.LinearOperator]:
                     ops.append(N)
                     if maps is not None:
                         C = mr.Coils(maps, (2, *small))
+                        ops.append(C.H @ N @ C)
+                    # And on the image's own grid, for samples that lie on
+                    # it (mr.Sampled: a table of phase encodes, or gridded
+                    # non-Cartesian samples): one set, no ramps.
+                    F = mr.FFT(
+                        shape, axes=tuple(range(len(lead), len(shape))), centred=True
+                    )
+                    W = mr.Mix(
+                        make(3, *small),
+                        shape,
+                        axis=len(lead) - 1,
+                        storage=storage,
+                        packed=True,
+                    )
+                    N = F.H @ W @ F
+                    ops.append(N)
+                    if maps is not None:
                         ops.append(C.H @ N @ C)
     # A set's ramps alone, so that a product the catalog does not hold whole
     # (two Toeplitz operators in a row) still runs, factor by factor.
