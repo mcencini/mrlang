@@ -273,6 +273,34 @@ class NUFFT(Linop):
         F = FFT(full, axes=tuple(range(len(self.batch), len(full))), centered=True)
         return P.H @ F.H @ Multiply(transfer, ishape=full) @ F @ P
 
+    #: A slab must divide the coil count: the library's plan is made for one
+    #: batch size, and a shorter last slab would remake it every application.
+    _split_divides = True
+
+    def _split(self, present: bool):
+        """Along the leading batch axis (the coils) the transform is one
+        independent transform per entry, with the same trajectory and plan."""
+        if not present or len(self.batch) != 1:
+            return None
+
+        def build(n, take):
+            other = object.__new__(NUFFT)
+            other.__dict__.update(
+                {
+                    k: v
+                    for k, v in self.__dict__.items()
+                    if k not in ("_H", "_N", "_plans")
+                }
+            )
+            other.batch = (n,)
+            if self.adjoint:
+                other.ishape, other.oshape = (n, *self.samples), (n, *self.spatial)
+            else:
+                other.ishape, other.oshape = (n, *self.spatial), (n, *self.samples)
+            return other
+
+        return True, build
+
     def release(self) -> None:
         """Free the plan cuFINUFFT keeps on the card (it is remade on the next use)."""
         self._points.release()

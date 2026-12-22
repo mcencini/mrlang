@@ -1002,3 +1002,30 @@ def test_coil_maps_in_host_memory_are_streamed_to_the_card():
     assert back.device.type == "cpu" and fwd.device.type == "cpu"
     assert rel(back, want[1].cpu()) < 1e-5
     assert rel(fwd, want[0].cpu()) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nufft_runs_in_slabs_of_coils(device):
+    """Forward, adjoint and both normal operators of a non-Cartesian SENSE
+    encoding a slab of coils at a time; on CUDA with the maps on the host."""
+    g = torch.Generator().manual_seed(104)
+    nc, n, m = 6, 24, 500
+    traj = ((torch.rand(m, 2, generator=g) - 0.5) * n).to(device)
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g).to(device)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(nc, m, dtype=torch.complex64, generator=g).to(device)
+    N = mr.NUFFT(traj, (nc, n, n))
+    G = mr.NUFFT(traj, (nc, n, n), toeplitz=False)
+    C = mr.Multiply(maps, ishape=(n, n))
+    E, Eg = N @ C, G @ C
+    want = E(x), E.H(y), E.N(x), Eg.N(x)
+    banks = [maps] + ([mr.pin(maps.cpu())] if device == "cuda" else [])
+    for bank in banks:
+        Cs = mr.Multiply(bank, ishape=(n, n))
+        with mr.memory(slab=4):  # 4 does not divide 6: slabs of 3
+            E2, Eg2 = N @ Cs, G @ Cs
+            assert "2 slab(s) of 3" in E2.plan(device)
+            got = E2(x), E2.H(y), E2.N(x), Eg2.N(x)
+        for a, b in zip(got, want, strict=True):
+            assert a.device.type == device
+            assert rel(a, b) < 1e-5

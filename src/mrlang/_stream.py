@@ -353,6 +353,9 @@ def choose(split: Split, input_device: torch.device) -> Choice:
             if each <= budget
             else "one entry at a time; even that exceeds the budget"
         )
+    if any(getattr(f, "_split_divides", False) for f in split.core):
+        while split.count % slab:
+            slab -= 1
     slabs = -(-split.count // slab)
     return Choice(
         device, slab, slabs, streams, host, input_on_host, each * slab, budget, free,
