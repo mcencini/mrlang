@@ -4,7 +4,6 @@
 // Groups of them are shared among PyTorch's OpenMP threads (the library is
 // linked without an OpenMP runtime, as the NUFFT module is).
 
-#define MRLANG_TEAM static
 #include "../low_rank.h"
 
 #include <algorithm>
@@ -16,21 +15,6 @@ using namespace mrlang_low_rank;
 namespace {
 
 using Z = Complex<Wide>;
-
-/// One thread: every phase is a loop.
-struct Alone {
-  template <class F> void each(int n, F f) const {
-    for (int i = 0; i < n; ++i)
-      f(i);
-  }
-  template <class F> void each(int n, int m, F f) const {
-    for (int i = 0; i < n; ++i)
-      for (int j = 0; j < m; ++j)
-        f(i, j);
-  }
-  void sync() const {}
-  bool first() const { return true; }
-};
 
 /// Columns of the matrices held at once: all of a group's blocks together
 /// would not stay in the cache.

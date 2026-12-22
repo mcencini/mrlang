@@ -47,6 +47,14 @@ On a card a thread block works on one image block. On the CPU the number is a ve
 register with one value of each of 4 to 16 image blocks (`runtime/common/lanes.h`),
 so every operation is a full vector operation, however small the matrices.
 
+The wavelet step (`runtime/wavelet.h`) is built the same way, a line of the image
+at a time: in shared memory on a card, several lines per vector register on the CPU.
+It takes any size, with BART's edges, and works in the array of the coefficients.
+Milliseconds for the transform on four CPU cores, three levels of `dau2`: 2.1 for
+8 x 256 x 256 (10.4 with the generated kernel of `mr.Wavelet`), 8.5 for 128^3 (69).
+With BART's edges there are more coefficients than entries, so shrinking them is not
+exactly a proximal step; `edges="periodic"` is.
+
 `src/mrlang/_native.py` describes a solve to them:
 
 - `Pool`: every array of the solve, by number. All programs share one, and with
@@ -62,7 +70,7 @@ so every operation is a full vector operation, however small the matrices.
 the others do not.
 
 Memory: ADMM keeps the image, the residual of its linear system and two arrays per
-prior. The search direction of the linear solve, the work arrays of the wavelet
+prior. The search direction of the linear solve, the coefficients of a wavelet
 prior and `G x` are needed at different times and share one block.
 
 On CUDA, scalars stay on the card as partial sums. A read makes the card wait

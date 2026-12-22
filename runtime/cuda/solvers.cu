@@ -147,19 +147,20 @@ __global__ void k_tangent(float2 *z, const float2 *p, float t, Layout l) {
 struct Turn {
   int rank;
   int64_t shape[MAX_RANK], shift[MAX_RANK]; // shifts within 0 .. shape - 1
+  int64_t from[MAX_RANK], into[MAX_RANK];   // strides
 };
 
 /// out[i] = in[(i - shift) mod shape]
 __global__ void k_roll(const float2 *in, float2 *out, Turn r, int64_t n) {
   EACH(i, n) {
-    int64_t rest = i, from = 0, stride = 1;
+    int64_t rest = i, a = 0, b = 0;
     for (int k = r.rank - 1; k >= 0; --k) {
-      int64_t j = rest % r.shape[k] - r.shift[k];
+      const int64_t j = rest % r.shape[k], o = j - r.shift[k];
       rest /= r.shape[k];
-      from += (j < 0 ? j + r.shape[k] : j) * stride;
-      stride *= r.shape[k];
+      a += (o < 0 ? o + r.shape[k] : o) * r.from[k];
+      b += j * r.into[k];
     }
-    out[i] = in[from];
+    out[b] = in[a];
   }
 }
 
@@ -219,16 +220,27 @@ struct Cuda : Passes<Cuda> {
     using Fn = const char *(*)(void *, int, const int64_t *, int, float, void *);
     return reinterpret_cast<Fn>(f)(z, rank, table, block, float(t), stream) != nullptr;
   }
-  void roll(void *in, void *out, int rank, const int64_t *shape, const int64_t *shift, int sign) {
+  int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,
+              const float *filters, int taps, int mode) {
+    using Fn = const char *(*)(void *, int, const int64_t *, const void *, int64_t, const float *,
+                               int, int, void *);
+    return reinterpret_cast<Fn>(f)(c, rank, stride, steps, count, filters, taps, mode,
+                                   stream) != nullptr;
+  }
+  void roll(const void *in, const int64_t *from, void *out, const int64_t *into, int rank,
+            const int64_t *shape, const int64_t *shift, int sign) {
     Turn r;
     r.rank = rank;
     int64_t n = 1;
     for (int k = 0; k < rank; ++k) {
       r.shape[k] = shape[k];
       r.shift[k] = ((sign * shift[k]) % shape[k] + shape[k]) % shape[k];
+      r.from[k] = from[k];
+      r.into[k] = into[k];
       n *= shape[k];
     }
-    k_roll<<<blocks(n), WIDTH, 0, stream>>>(c(in), c(out), r, n);
+    k_roll<<<blocks(n), WIDTH, 0, stream>>>(static_cast<const float2 *>(in),
+                                            static_cast<float2 *>(out), r, n);
   }
 };
 

@@ -20,7 +20,7 @@ from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._linop import LinearOperator
 from ._linop import resolved as _resolved
-from ._runtime import low_rank_library, runtime, solver_library
+from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
 KERNEL, HOST, SCALE, ADD = range(4)
 INPUT, OUTPUT = -1, -2
@@ -334,14 +334,17 @@ class Prox(ctypes.Structure):
         ("function", ctypes.c_void_p),
         ("table", ctypes.POINTER(ctypes.c_int64)),
         ("shape", ctypes.c_int64 * MAX_RANK),
+        ("whole", ctypes.c_int64 * MAX_RANK),
+        ("steps", ctypes.c_void_p),
+        ("back", ctypes.c_void_p),
+        ("count", ctypes.c_int64),
+        ("filters", ctypes.POINTER(ctypes.c_float)),
+        ("taps", ctypes.c_int32),
+        ("modes", ctypes.c_int32 * 2),
         ("shifts", ctypes.POINTER(ctypes.c_int64)),
         ("shift_count", ctypes.c_int64),
-        ("forward", ctypes.POINTER(_Program)),
-        ("adjoint", ctypes.POINTER(_Program)),
-        ("image", ctypes.c_int32),
-        ("coefficients", ctypes.c_int32),
         ("block", ctypes.c_int32),
-        ("joint", ctypes.c_int32),
+        ("coefficients", ctypes.c_int32),
         ("point", ctypes.c_void_p),
     ]
 
@@ -363,12 +366,12 @@ class ProxStep:
     else, a subclass of them included, is called back.
 
     ``turns`` applications are planned for, the first of which may be left out
-    (``skip``).  ``image`` and ``coefficients`` are two arrays of the pool to
-    work in, which only the wavelet prior uses.
+    (``skip``).  ``coefficients`` is an array of the pool for those of a
+    wavelet prior (``coefficients(prior, shape)`` says how large).
     """
 
     def __init__(
-        self, prior, shape, pool: Pool, turns=1, skip=False, image=-1, coefficients=-1
+        self, prior, shape, pool: Pool, turns=1, skip=False, coefficients=-1
     ) -> None:
         from . import priors as P
 
@@ -376,7 +379,6 @@ class ProxStep:
         self.call = getattr(prior, "prox", prior)
         self.why = "" if hasattr(prior, "prox") else "a function"
         self.c = c = Prox()
-        self.programs: list[Program] = []
         c.size = math.prod(self.shape)
         c.rank = len(self.shape)
         kind = type(prior)
@@ -393,7 +395,7 @@ class ProxStep:
         elif kind is P.LocallyLowRank:
             self._low_rank(turns, skip)
         elif kind is P.Wavelet:
-            self._wavelet(turns, skip, pool, image, coefficients)
+            self._wavelet(turns, skip, coefficients)
         elif not self.why:
             self.why = "its proximal step is Python code"
         if c.kind != PROX_HOST:
@@ -401,10 +403,10 @@ class ProxStep:
 
     @property
     def native(self) -> bool:
-        return self.c.kind != PROX_HOST and all(p.native for p in self.programs)
+        return self.c.kind != PROX_HOST
 
-    def _soft(self, kind: int, joint) -> None:
-        found = layout(self.shape, joint)
+    def _soft(self, kind: int, joint, shape=None) -> None:
+        found = layout(shape or self.shape, joint)
         if found is None:
             self.why = "its joint axes alternate with the others too often"
         else:
@@ -442,25 +444,28 @@ class ProxStep:
         if prior.randshift:
             self._draws(turns, skip, lambda: [-s for s in prior._shifts(block)])
 
-    def _wavelet(self, turns, skip, pool: Pool, image: int, coefficients: int) -> None:
+    def _wavelet(self, turns: int, skip: bool, coefficients: int) -> None:
         prior, c = self.prior, self.c
+        lib = wavelet_library(self.kind)
         W = prior.wavelet(self.shape)
-        self._soft(PROX_WAVELET, prior.joint_axes)
+        if c.rank > MAX_RANK or lib is None:
+            self.why = "it has too many axes" if lib else "its module is not built"
+            return
+        self._soft(PROX_WAVELET, prior.joint_axes, W.oshape)
         if c.kind == PROX_HOST:
             return
-        if c.rank > MAX_RANK:
-            c.kind, self.why = PROX_HOST, "it has too many axes"
-            return
-        c.shape[: c.rank] = self.shape
-        c.image, c.coefficients = image, coefficients
-        self.programs = [Program(W, pool), Program(W.H, pool)]
+        fn = getattr(lib, f"mrlang_{self.kind}_wavelet")
+        c.function = ctypes.cast(fn, ctypes.c_void_p)
+        c.shape[: c.rank], c.whole[: c.rank] = self.shape, W.oshape
+        c.steps, c.back, c.count = *map(ctypes.addressof, (W.steps, W.back)), len(
+            W.steps
+        )
+        c.filters, c.taps, c.modes[:] = W.filters, W.taps, W.modes
+        c.coefficients = coefficients
         if prior.randshift:
             self._draws(turns, skip, lambda: prior._shifts(W))
 
     def struct(self) -> Prox:
-        if self.programs:
-            self._c = [p.struct() for p in self.programs]
-            self.c.forward, self.c.adjoint = map(ctypes.pointer, self._c)
         return self.c
 
 
@@ -607,16 +612,17 @@ def power(normal, x: torch.Tensor, iters: int) -> float:
 def fista(
     normal, b, prior, x0, steps, tol, check, pqr, monitor
 ) -> tuple[torch.Tensor, int]:
-    """See ``_solvers.fista``.  Holds x, z and the gradient, whose array the
-    prox may work in, and for a wavelet prior one more."""
+    """See ``_solvers.fista``.  Holds x, z and the gradient, and for a wavelet
+    prior its coefficients."""
     x = _start(b, x0)
     b = b.contiguous()
     pool = Pool([x, torch.empty_like(x), torch.empty_like(x), b])
-    room = pool.new(b.shape) if _is_wavelet(prior) else -1
+    whole = coefficients(prior, b.shape)
+    room = pool.new(whole) if whole else -1
     program = Program(normal, pool)
     started = x0 is not None
     turns = len(steps) + 1
-    g = ProxStep(prior, b.shape, pool, turns, not started, 2, room)
+    g = ProxStep(prior, b.shape, pool, turns, not started, room)
     c, hooks = program.struct(), _hooks(pool, [g], monitor)
     run = Fista(
         ctypes.pointer(c),
@@ -633,10 +639,11 @@ def fista(
     return pool.buffers[run.result], done
 
 
-def _is_wavelet(prior) -> bool:
+def coefficients(prior, shape) -> tuple[int, ...] | None:
+    """The shape of a wavelet prior's coefficients; None for other priors."""
     from .priors import Wavelet
 
-    return type(prior) is Wavelet
+    return prior.wavelet(shape).oshape if type(prior) is Wavelet else None
 
 
 def admm(
@@ -647,14 +654,17 @@ def admm(
     Holds x and the residual of the linear system, z and u of every prior,
     and one block of memory for what is needed at different times: the other
     vectors of the linear solve; ``G x`` where the residuals are wanted; the
-    arrays the wavelet prior works in.
+    coefficients of a wavelet prior.
     """
     n, x = b.numel(), _start(b, x0)
     shapes = [tuple(b.shape) if g is None else tuple(g.oshape) for g in G]
     sizes = [math.prod(s) for s in shapes]
     linear = any(g is not None for g in G)
     beside = [m for g, m in zip(G, sizes, strict=True) if g is not None]
-    room = max([(3 if linear else 2) * n, *(beside if balance.wanted else [])])
+    wholes = [coefficients(p, s) for p, s in zip(priors, shapes, strict=True)]
+    beside = beside if balance.wanted else []
+    beside += [math.prod(w) for w in wholes if w]
+    room = max([(3 if linear else 2) * n, *beside])
     room = torch.empty(room, dtype=b.dtype, device=b.device)
 
     def part(shape, at: int = 0) -> torch.Tensor:
@@ -668,8 +678,9 @@ def admm(
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
     N = Program(normal, pool)
     splits, steps, programs, duals = [], [], [], []
-    for g, p, shape, size in zip(G, priors, shapes, sizes, strict=True):
-        step = ProxStep(p, shape, pool, iters + 1, x0 is None, 2, 3)
+    for g, p, shape, size, whole in zip(G, priors, shapes, sizes, wholes, strict=True):
+        at = pool.add(part(whole)) if whole else -1
+        step = ProxStep(p, shape, pool, iters + 1, x0 is None, at)
         steps.append(step)
         programs.append(None if g is None else [Program(o, pool) for o in (g, g.H)])
         z, u = pool.new(shape), pool.new(shape)
@@ -719,8 +730,8 @@ def describe(normal, priors, like: torch.Tensor) -> str:
     line("normal operator", Program(normal, pool).why)
     for p in priors:
         G = p.transform(shape) if hasattr(p, "transform") else None
-        step = ProxStep(p, shape if G is None else G.oshape, pool, 1, True, 2, 3)
-        why = [step.why] if step.why else [w for q in step.programs for w in q.why]
+        step = ProxStep(p, shape if G is None else G.oshape, pool, 1, True, 3)
+        why = [step.why] if step.why else []
         if G is not None:
             why += [w for op in (G, G.H, G.N) for w in Program(op, pool).why]
         line(getattr(p, "__name__", None) or repr(p), why)

@@ -236,7 +236,7 @@ def test_which_proximal_steps_are_compiled(device):
             return v
 
     def compiled(prior, shape=b.shape):
-        return _native.ProxStep(prior, shape, pool, 2, False, 2, 3).native
+        return _native.ProxStep(prior, shape, pool, 2, False, 3).native
 
     for name in ("L1", "joint", "L2", "nonnegative", "low rank", "wavelet"):
         assert compiled(PRIORS[name](0.1)), name

@@ -6,24 +6,9 @@
 
 #include <cuda_runtime.h>
 
-#define MRLANG_TEAM __device__
 #include "../low_rank.h"
 
 using namespace mrlang_low_rank;
-
-/// The threads of a thread block.
-struct Threads {
-  template <class F> __device__ __forceinline__ void each(int n, F f) const {
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-      f(i);
-  }
-  template <class F> __device__ __forceinline__ void each(int n, int m, F f) const {
-    for (int e = threadIdx.x; e < n * m; e += blockDim.x)
-      f(e / m, e % m);
-  }
-  __device__ __forceinline__ void sync() const { __syncthreads(); }
-  __device__ __forceinline__ bool first() const { return threadIdx.x == 0; }
-};
 
 extern __shared__ int64_t scratch[];
 

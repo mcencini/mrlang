@@ -199,6 +199,39 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
     return _LOW_RANK[kind]
 
 
+_WAVELET: dict[str, ctypes.CDLL | None] = {}
+
+
+def wavelet_library(kind: str) -> ctypes.CDLL | None:
+    """The module with wavelet transforms of any size (runtime/wavelet.h), or
+    None where it is not built."""
+    if kind not in _WAVELET:
+        lib = None
+        path = _file("wavelet", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload(
+                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                    "GNU OpenMP (libgomp)",
+                )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            fn = getattr(lib, f"mrlang_{kind}_wavelet")
+            fn.restype = ctypes.c_char_p  # null, or what went wrong
+            fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
+            ]
+        _WAVELET[kind] = lib
+    return _WAVELET[kind]
+
+
 _SOLVERS: dict[str, ctypes.CDLL | None] = {}
 
 

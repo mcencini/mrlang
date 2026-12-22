@@ -26,9 +26,9 @@ import torch
 
 from ._autograd import recorded
 from ._linop import Gradient, LinearOperator
-from ._priors import Wavelet as _WaveletTransform
 from ._priors import _shrink_in_place, low_rank_threshold, singular_values
 from ._solvers import soft_threshold
+from ._wavelet import AnyWavelet
 
 __all__ = [
     "Prior",
@@ -60,6 +60,8 @@ def _magnitude(x: torch.Tensor, joint_axes: tuple[int, ...]) -> torch.Tensor:
 class Prior:
     """``g(G x)``.  Subclasses give ``prox`` and, unless ``G`` is the
     identity, ``transform``."""
+
+    _symmetric = True  # the derivative of ``prox``, as that of a convex function
 
     def transform(self, shape: Sequence[int]) -> LinearOperator | None:
         """``G`` for an image of ``shape``; None for the identity."""
@@ -121,25 +123,29 @@ class L2(Prior):
 
 
 class Wavelet(Prior):
-    """``weight * ||W x||_1`` with ``W`` an orthogonal wavelet transform over
-    ``axes``.
+    """``weight * ||W x||_1`` with ``W`` a wavelet transform over ``axes``, of
+    any size: BART's, edges included.
 
     ``W`` is inside the proximal step (transform, shrink, transform back), so
-    the prior works with ``fista`` as well as ``admm``.  ``"haar"`` equals
-    BART's; ``"dau2"`` does except near the edges of the image, where BART keeps
-    a few extra coefficients and this transform is periodic.
+    the prior works with ``fista`` as well as ``admm``.
 
     Parameters
     ----------
     axes, weight, joint_axes
         ``joint_axes``: coefficients along them are shrunk together.
-    family : ``"dau2"`` (default), ``"haar"``, ``"db4"``
+    family : ``"dau2"`` (default), ``"haar"``, ``"cdf44"``, ``"db4"``
     levels : int, optional
-        By default BART's: another level as long as the band it splits has 16
-        entries or more, and the sizes are divisible.
+        By default BART's rule: an axis is split again as long as the band to
+        split has 16 entries or more along it.
     randshift : bool
         Shift the image by a random offset before each transform and back
         after it (cycle spinning), which avoids blocky artefacts.
+    edges : ``"mirror"``, as BART, or ``"periodic"``
+        With ``"mirror"`` there are a few more coefficients than entries of the
+        image, so near the edges the step is not exactly the proximal step of
+        the prior's value, and ``fista`` and ``admm`` may differ slightly: by
+        0.6 % for an image of 16 x 16.  ``"periodic"`` is exact for ``"haar"``,
+        ``"dau2"`` and ``"db4"``, and joins opposite edges; sizes must be even.
     """
 
     def __init__(
@@ -152,10 +158,14 @@ class Wavelet(Prior):
         levels: int | None = None,
         randshift: bool = True,
         seed: int = 0,
+        edges: str = "mirror",
     ) -> None:
         self.axes = _axes(axes)
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
+        self.edges = edges
+        # Of the derivative of the step.
+        self._symmetric = edges == "periodic" and family != "cdf44"
         self.family, self.levels, self.randshift = family, levels, bool(randshift)
         self._generator = torch.Generator().manual_seed(seed)
         self._transforms: dict[tuple[int, ...], LinearOperator] = {}
@@ -164,19 +174,9 @@ class Wavelet(Prior):
         """The transform ``W`` for an image of ``shape``."""
         shape = tuple(shape)
         if shape not in self._transforms:
-            levels = self.levels
-            if levels is None:
-                # BART's rule (wavelet_filter_flags in src/wavelet/wavelet.c, with
-                # the minimum size of 16 of src/grecon/optreg.c): split again
-                # while the band is not below 16.  Halving must come out even.
-                sizes = [shape[a] for a in self.axes]
-                levels = 1
-                while all(
-                    n >> levels >= 16 and n % 2 ** (levels + 1) == 0 for n in sizes
-                ):
-                    levels += 1
-            name = {"dau2": "db2"}.get(self.family, self.family)
-            self._transforms[shape] = _WaveletTransform(shape, self.axes, levels, name)
+            self._transforms[shape] = AnyWavelet(
+                shape, self.axes, self.levels, self.family, edges=self.edges
+            )
         return self._transforms[shape]
 
     def _shifts(self, W) -> list[int]:
@@ -192,7 +192,7 @@ class Wavelet(Prior):
             v = torch.roll(v, shifts, self.axes)
         c = soft_threshold(W(v), self.weight * step, self.joint_axes)
         del v
-        out = W.H(c)
+        out = W.inverse(c)
         if shifts is not None:
             out = torch.roll(out, [-s for s in shifts], self.axes)
         return out

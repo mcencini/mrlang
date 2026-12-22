@@ -157,7 +157,10 @@ PRIORS = {
     "l1": (mr.priors.L1(0.3), (6, 16, 16)),
     "joint l1": (mr.priors.L1(0.3, joint_axes=0), (6, 16, 16)),
     "l2": (mr.priors.L2(0.3), (6, 16, 16)),
-    "wavelet": (mr.priors.Wavelet((-2, -1), 0.3, randshift=False), (6, 16, 16)),
+    "wavelet": (
+        mr.priors.Wavelet((-2, -1), 0.3, randshift=False, edges="periodic"),
+        (6, 16, 16),
+    ),
     "joint wavelet": (
         mr.priors.Wavelet((-2, -1), 0.3, 0, family="haar", randshift=False),
         (6, 16, 16),
@@ -325,7 +328,7 @@ def test_solvers_take_priors(device):
 def test_admm_agrees_with_fista_on_the_same_problem():
     A = mr.Sense(cplx(3, 16, 16), mask=torch.ones(16, 16))
     b = A.H(A(cplx(16, 16, seed=4)))
-    W = mr.priors.Wavelet((-2, -1), 0.5, randshift=False)
+    W = mr.priors.Wavelet((-2, -1), 0.5, randshift=False, edges="periodic")
     x1 = mr.fista(A.N, b, W, iters=400)
     x2 = mr.admm(A.N, b, W, rho=2.0, iters=150, cg_tol=1e-5)
     assert rel(x1, x2) < 1e-3

@@ -1,0 +1,284 @@
+"""Wavelet transforms of images of any size, with BART's edges.
+
+The steps are C++ (``runtime/wavelet.h``, from BART's
+``src/wavelet/wavelet.c``); here is where every band of every level goes.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from collections.abc import Sequence
+
+import torch
+
+from ._linop import _DERIVED
+from ._runtime import wavelet_library
+from ._torchop import TorchOp
+
+_MAX_RANK = 8
+_SYNTHESIS, _MIRROR, _PERIODIC = 1, 2, 4
+
+_HAAR = [0.7071067811865476, 0.7071067811865476]
+_DB2 = [
+    -0.12940952255092145,
+    0.22414386804185735,
+    0.836516303737469,
+    0.48296291314469025,
+]
+_DB4 = [
+    -0.010597401784997278,
+    0.032883011666982945,
+    0.030841381835986965,
+    -0.18703481171888114,
+    -0.02798376941698385,
+    0.6308807679295904,
+    0.7148465705525415,
+    0.23037781330885523,
+]
+# BART's wavelet_cdf44: the analysis pair, then the synthesis pair (reversed).
+_CDF44 = (
+    [
+        [
+            0.0,
+            0.03782845550726404,
+            -0.023849465019556843,
+            -0.11062440441843718,
+            0.37740285561283066,
+            0.85269867900889385,
+            0.37740285561283066,
+            -0.11062440441843718,
+            -0.023849465019556843,
+            0.03782845550726404,
+        ],
+        [
+            0.0,
+            -0.064538882628697058,
+            0.040689417609164058,
+            0.41809227322161724,
+            -0.7884856164055829,
+            0.41809227322161724,
+            0.040689417609164058,
+            -0.064538882628697058,
+            0.0,
+            0.0,
+        ],
+    ],
+    [
+        [
+            0.0,
+            0.0,
+            -0.064538882628697058,
+            -0.040689417609164058,
+            0.41809227322161724,
+            0.7884856164055829,
+            0.41809227322161724,
+            -0.040689417609164058,
+            -0.064538882628697058,
+            0.0,
+        ],
+        [
+            -0.03782845550726404,
+            -0.023849465019556843,
+            0.11062440441843718,
+            0.37740285561283066,
+            -0.85269867900889385,
+            0.37740285561283066,
+            0.11062440441843718,
+            -0.023849465019556843,
+            -0.03782845550726404,
+            0.0,
+        ],
+    ],
+)
+
+
+def _orthogonal(low: list[float]):
+    high = [(-1) ** (r + 1) * a for r, a in enumerate(reversed(low))]
+    return [low, high], [low, high]
+
+
+#: Analysis bank and the transpose of the synthesis bank, each low-pass and
+#: high-pass: ``c[j] = sum_r f[r] x[2 j + 1 - r]``.
+BANKS = {
+    "haar": _orthogonal(_HAAR),
+    "dau2": _orthogonal(_DB2),
+    "db2": _orthogonal(_DB2),
+    "db4": _orthogonal(_DB4),
+    "cdf44": _CDF44,
+}
+
+
+class _Step(ctypes.Structure):
+    """``Step`` in runtime/wavelet.h."""
+
+    _fields_ = [
+        ("axis", ctypes.c_int64),
+        ("n", ctypes.c_int64),
+        ("high", ctypes.c_int64),
+        ("extent", ctypes.c_int64 * _MAX_RANK),
+    ]
+
+
+class AnyWavelet(TorchOp):
+    """Wavelet transform over ``axes`` of any size, as BART's.
+
+    The coefficients are an array of the image's rank, coarsest band first
+    along each axis and a few entries larger (a band of ``n`` entries becomes
+    two of ``(n + L - 1) // 2`` for a filter of ``L`` taps).  Bands of different
+    levels leave gaps between them, which hold zeros.
+
+    ``inverse`` gives the image back.  Near the edges it is not the adjoint
+    ``H``: the transform continues the image by its mirror image there, so it
+    has more coefficients than are independent.
+
+    Parameters
+    ----------
+    levels : int, optional
+        By default BART's rule: an axis is split again while its low band has
+        ``minimum`` entries or more.
+    family : ``"dau2"``, ``"haar"``, ``"cdf44"``, ``"db4"``
+    edges : ``"mirror"``, as BART, or ``"periodic"``
+        Periodic bands have half the entries, so the coefficients are as many
+        as the image has entries and there are no gaps; an axis is split only
+        while its size is even.  The inverse is then the adjoint, except for
+        ``"cdf44"``.
+    """
+
+    _label = "compiled wavelet, any size"
+
+    def __init__(
+        self,
+        shape: Sequence[int],
+        axes: Sequence[int],
+        levels: int | None = None,
+        family: str = "dau2",
+        minimum: int = 16,
+        edges: str = "mirror",
+    ) -> None:
+        if edges not in ("mirror", "periodic"):
+            raise ValueError(f"edges={edges!r}: expected 'mirror' or 'periodic'")
+        periodic = edges == "periodic"
+        #: What the C++ steps are told, for the transform and for its inverse.
+        self.modes = (_PERIODIC, _PERIODIC | _SYNTHESIS) if periodic else (_MIRROR, _SYNTHESIS)  # fmt: skip # noqa: E501
+        shape = tuple(shape)
+        rank = len(shape)
+        self.axes = tuple(sorted({a % rank for a in axes}))
+        if family not in BANKS:
+            raise ValueError(
+                f"wavelet {family!r}: expected one of {', '.join(sorted(BANKS))}"
+            )
+        self.family = family
+        self.taps = taps = len(BANKS[family][0][0])
+        #: Both pairs of filters, one after the other.
+        self.filters = (ctypes.c_float * (4 * taps))(
+            *(f for pair in BANKS[family] for band in pair for f in band)
+        )
+        # The low band's size at every level, axis by axis.
+        sizes = {a: [shape[a]] for a in self.axes}
+        plan: list[list[int]] = []
+        while levels is None or len(plan) < levels:
+            now = [
+                a
+                for a in self.axes
+                if levels is not None
+                or not plan
+                or sizes[a][-1] >= minimum
+                and not (periodic and sizes[a][-1] % 2)
+            ]
+            if not now:
+                break
+            for a in now:
+                n = sizes[a][-1]
+                if n < taps:
+                    raise ValueError(
+                        f"size {n} along axis {a} at level {len(plan) + 1} is less "
+                        f"than the {taps} taps of the {family} filter"
+                    )
+                if periodic and n % 2:
+                    raise ValueError(
+                        f"size {n} along axis {a} at level {len(plan) + 1} is odd: "
+                        "a periodic step needs an even one"
+                    )
+                sizes[a].append(n // 2 if periodic else (n + taps - 1) // 2)
+            plan.append(now)
+        self.levels = len(plan)
+        # From the coarsest: how far the bands of a level and those below reach.
+        reach = {}
+        for a, n in sizes.items():
+            ends = [n[-1]]
+            for m in reversed(n[1:]):
+                ends.append(ends[-1] + m)
+            reach[a] = ends[::-1]
+        depth = dict.fromkeys(self.axes, 0)
+        extent = list(shape)
+        steps = []
+        for now in plan:
+            for a in self.axes:
+                extent[a] = sizes[a][depth[a]]
+            for a in now:
+                d = depth[a]
+                steps.append(_Step(a, sizes[a][d], reach[a][d + 1]))
+                # Every axis done has its bands spread out to `reach`.
+                steps[-1].extent[:rank] = extent
+                extent[a] = reach[a][d]
+            for a in now:
+                depth[a] += 1
+        self.steps = (_Step * len(steps))(*steps)
+        self.back = (_Step * len(steps))(*steps[::-1])
+        self._corner = tuple(slice(0, n) for n in shape)
+        whole = tuple(reach[a][0] if a in reach else n for a, n in enumerate(shape))
+        self._dual = False
+        super().__init__(
+            self._split_up, shape, whole, adjoint=self._put_together, name="Wavelet"
+        )
+
+    @property
+    def inverse(self):
+        """The operator from coefficients to image, which undoes this one."""
+        if "_inverse" not in self.__dict__:
+            other = object.__new__(AnyWavelet)
+            other.__dict__.update(
+                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+            )
+            other._dual = True
+            TorchOp.__init__(
+                other,
+                other._split_up,
+                self.ishape,
+                self.oshape,
+                adjoint=other._put_together,
+                name="Wavelet.inverse.H",
+            )
+            self._inverse = other.H
+            self._inverse._name = lambda: "Wavelet.inverse"
+        return self._inverse
+
+    def _run(self, c: torch.Tensor, steps, mode: int) -> torch.Tensor:
+        kind, rank = c.device.type, c.dim()
+        lib = wavelet_library(kind)
+        if lib is None:
+            raise RuntimeError(f"the wavelet module is not built for {kind}")
+        # The inverse's adjoint is an analysis with the other pair of filters.
+        bank = ctypes.byref(self.filters, 8 * self.taps * int(self._dual))
+        stride = (ctypes.c_int64 * rank)(*c.stride())
+        mode |= self.modes[0] if not self._dual else self.modes[1] & _PERIODIC
+        call = (c.data_ptr(), rank, stride, steps, len(steps), bank, self.taps, mode)
+        if kind == "cpu":
+            error = lib.mrlang_cpu_wavelet(*call, torch.get_num_threads())
+        else:
+            with torch.cuda.device(c.device):
+                stream = torch.cuda.current_stream().cuda_stream
+                error = lib.mrlang_cuda_wavelet(*call, stream)
+        if error:
+            raise RuntimeError(f"wavelet transform failed: {error.decode()}")
+        return c
+
+    def _split_up(self, x: torch.Tensor) -> torch.Tensor:
+        whole = self.ishape if self.adjoint else self.oshape
+        c = torch.empty(whole, dtype=torch.complex64, device=x.device)
+        c[self._corner] = x  # the steps write the rest
+        return self._run(c, self.steps, 0)
+
+    def _put_together(self, c: torch.Tensor) -> torch.Tensor:
+        c = c.to(torch.complex64, copy=True, memory_format=torch.contiguous_format)
+        return self._run(c, self.back, _SYNTHESIS)[self._corner].contiguous()

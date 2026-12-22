@@ -47,22 +47,23 @@ def test_total_variation():
     assert rel(ours.prox(G(x), 0.7), want.reshape(G.oshape).flip(0)) < 1e-6
 
 
-@pytest.mark.parametrize("n", [16, 32, 48, 64, 256])
-def test_haar_wavelet(n):
-    make = dict(family="haar", randshift=False)
-    x = cplx(n, n)
+@pytest.mark.parametrize("family", ["haar", "dau2", "cdf44"])
+@pytest.mark.parametrize(
+    "shape", [(16, 16), (64, 64), (101, 101), (37, 150), (256, 33), (16, 200)]
+)
+def test_wavelet(shape, family):
+    make = dict(family=family, randshift=False)
+    x = cplx(*shape)
     check(mr.priors.Wavelet(S, 0.5, **make), ref.Wavelet(S, 0.5, **make), x)
-    x = cplx(3, n, n)
+    x = cplx(3, *shape)
     check(mr.priors.Wavelet(S, 0.5, 0, **make), ref.Wavelet(S, 0.5, 0, **make), x)
 
 
-def test_dau2_wavelet_away_from_the_edges():
-    x = cplx(64, 64)
-    want = ref.Wavelet(S, 0.5, randshift=False).prox(x, 1.0)
-    ours = mr.priors.Wavelet(S, 0.5, randshift=False)
-    # The grids of the two transforms differ by six entries at three levels.
-    out = torch.roll(ours.prox(torch.roll(x, (6, 6), S), 1.0), (-6, -6), S)
-    assert rel(out[24:40, 24:40], want[24:40, 24:40]) < 2e-6
+def test_wavelet_volume():
+    V = (-3, -2, -1)
+    x = cplx(33, 20, 47)
+    ours, theirs = (m.Wavelet(V, 0.5, randshift=False) for m in (mr.priors, ref))
+    check(ours, theirs, x)
 
 
 @pytest.mark.parametrize(

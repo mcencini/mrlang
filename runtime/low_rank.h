@@ -25,14 +25,12 @@
 //         with a number of each of 4 to 16 blocks, which are worked on side
 //         by side: every operation is then a full vector operation, whatever
 //         the size of the matrices.
-//   Team  the threads that work on one block together.  each(n, f) shares n
-//         independent items among them and sync() ends a phase.  On a card
-//         they are a thread block, with the matrices in shared memory; on the
-//         CPU a block has one thread, and the phases are plain loops.
+//   Team  the threads that work on one block together (common/team.h).
 
 #pragma once
 
 #include "common/lanes.h"
+#include "common/team.h"
 
 #include <cmath>
 #include <cstdint>

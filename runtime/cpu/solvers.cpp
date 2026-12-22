@@ -188,10 +188,18 @@ struct Cpu : Passes<Cpu> {
            nullptr;
   }
 
-  /// out[(i + sign shift) mod shape] = in[i]
-  void roll(void *in_, void *out_, int rank, const int64_t *shape, const int64_t *shift, int sign) {
-    auto *in = static_cast<const float *>(in_);
-    auto *out = static_cast<float *>(out_);
+  int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,
+              const float *filters, int taps, int mode) {
+    using Fn = const char *(*)(void *, int, const int64_t *, const void *, int64_t, const float *,
+                               int, int, int);
+    return reinterpret_cast<Fn>(f)(c, rank, stride, steps, count, filters, taps, mode,
+                                   threads) != nullptr;
+  }
+
+  /// out[(i + sign shift) mod shape] = in[i], for arrays whose last axis is
+  /// contiguous.
+  void roll(const void *in, const int64_t *from, void *out, const int64_t *into, int rank,
+            const int64_t *shape, const int64_t *shift, int sign) {
     const int64_t last = shape[rank - 1];
     const int64_t s = ((sign * shift[rank - 1]) % last + last) % last;
     int64_t rows = 1;
@@ -199,17 +207,17 @@ struct Cpu : Passes<Cpu> {
       rows *= shape[k];
 #pragma omp parallel for num_threads(threads) schedule(static) if (rows * last > 2 * PART)
     for (int64_t row = 0; row < rows; ++row) {
-      int64_t rest = row, to = 0, stride = 1;
+      int64_t rest = row;
+      const cx *a = static_cast<const cx *>(in);
+      cx *b = static_cast<cx *>(out);
       for (int k = rank - 2; k >= 0; --k) {
         const int64_t i = rest % shape[k];
         rest /= shape[k];
-        to += ((i + sign * shift[k]) % shape[k] + shape[k]) % shape[k] * stride;
-        stride *= shape[k];
+        a += i * from[k];
+        b += ((i + sign * shift[k]) % shape[k] + shape[k]) % shape[k] * into[k];
       }
-      const float *a = in + 2 * row * last;
-      float *b = out + 2 * to * last;
-      std::memcpy(b + 2 * s, a, 2 * (last - s) * sizeof(float));
-      std::memcpy(b, a + 2 * (last - s), 2 * s * sizeof(float));
+      std::memcpy(b + s, a, (last - s) * sizeof(cx));
+      std::memcpy(b, a + (last - s), s * sizeof(cx));
     }
   }
 };

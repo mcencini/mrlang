@@ -205,15 +205,19 @@ struct Prox {
   int64_t size;  // complex entries
   Layout layout;
   // PROX_LOW_RANK: mrlang_*_low_rank, its table of axes (four numbers each,
-  // the last being the shift), and the block.  PROX_WAVELET: the image.
+  // the last being the shift), and the block.  PROX_WAVELET: mrlang_*_wavelet,
+  // the image's shape, that of the coefficients, their steps there and back
+  // (wavelet.h), and the filters and the mode of both.
   void *function;
   int64_t *table;
-  int64_t shape[MAX_RANK];
+  int64_t shape[MAX_RANK], whole[MAX_RANK];
+  const void *steps, *back;
+  int64_t count;
+  const float *filters;
+  int32_t taps, modes[2];
   const int64_t *shifts; // rank numbers per application, or null
   int64_t shift_count;   // applications there are shifts for
-  const Program *forward, *adjoint;
-  int32_t image, coefficients; // buffers
-  int32_t block, joint;        // joint: any axis is
+  int32_t block, coefficients; // PROX_WAVELET: the buffer they go in
   void *point;                 // PROX_TANGENT: where the derivative is taken
 };
 
@@ -262,18 +266,24 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   case PROX_WAVELET: {
     if (t <= 0)
       return 0;
-    int32_t from = z;
-    if (shift) {
-      v.roll(a, buffers[g.image], g.rank, g.shape, shift, 1);
-      from = g.image;
+    void *const c = buffers[g.coefficients];
+    int64_t dense[MAX_RANK], inside[MAX_RANK], none[MAX_RANK] = {};
+    for (int64_t k = g.rank - 1, a = 1, b = 1; k >= 0; --k) {
+      dense[k] = a;
+      inside[k] = b;
+      a *= g.shape[k];
+      b *= g.whole[k];
     }
-    if (apply(v, *g.forward, from, g.coefficients))
+    if (!shift)
+      shift = none;
+    v.roll(a, dense, c, inside, g.rank, g.shape, shift, 1);
+    if (v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, g.filters, g.taps, g.modes[0]))
       return 1;
-    v.shrink(buffers[g.coefficients], t, g.layout);
-    if (apply(v, *g.adjoint, g.coefficients, from))
+    v.shrink(c, t, g.layout);
+    if (v.wavelet(g.function, c, g.rank, inside, g.back, g.count, g.filters + 2 * g.taps, g.taps,
+                  g.modes[1]))
       return 1;
-    if (shift)
-      v.roll(buffers[g.image], a, g.rank, g.shape, shift, -1);
+    v.roll(c, inside, a, dense, g.rank, g.shape, shift, -1);
     return 0;
   }
   }

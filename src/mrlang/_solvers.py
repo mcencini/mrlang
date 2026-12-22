@@ -341,7 +341,9 @@ def _linear_prox(prior, prox, point, joint_axes=None):
             joint = prior._joint(point.dim())
         native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
         return native, native.prox
-    found = Linearized(prox, point, symmetric=_library_prior(prior))
+    found = Linearized(
+        prox, point, symmetric=_library_prior(prior) and prior._symmetric
+    )
     return found.adjoint, found.tangent
 
 
