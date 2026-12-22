@@ -1111,3 +1111,25 @@ def test_solver_vectors_come_out_of_the_operator_budget():
     assert all("slab(s) of 4 " in line for line in seen), seen[0]
     assert "set aside for the solver" in seen[0]
     assert rel(got, want) < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_pin_locks_host_memory_where_it_is():
+    import gc
+
+    a = torch.randn(1 << 16, dtype=torch.complex64)
+    ptr = a.data_ptr()
+    b = mr.pin(a)
+    assert b is a and a.is_pinned() and a.data_ptr() == ptr
+    assert mr.pin(a) is a  # once
+    on_card = a.to("cuda", non_blocking=True)
+    assert torch.equal(on_card.cpu(), a)
+    view = a[:16]
+    keep = view.clone()
+    del a, b, on_card
+    gc.collect()
+    assert torch.equal(view, keep) and not view.is_pinned()  # released, still valid
+    c = mr.pin(torch.randn(64, dtype=torch.complex64), copy=True)
+    assert c.is_pinned()
+    odd = torch.randn(8, 8, dtype=torch.complex64)[:, ::2]
+    assert mr.pin(odd).is_pinned()  # not contiguous: a page-locked copy
