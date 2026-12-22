@@ -170,6 +170,28 @@ def _unregister(ptr: int, storage) -> None:
     del storage  # held until here, so the memory outlives its registration
 
 
+def _lock(t: torch.Tensor) -> bool:
+    """Page-lock the memory of a host tensor where it is; False if refused.
+    As bartorch does for what it streams from the host
+    (``bartorch_cuda_host_register``, src/csrc/abi/cuda.c, used in
+    src/csrc/substitute/nufft_finufft.c)."""
+    if t.is_pinned():
+        return True
+    if t.device.type != "cpu" or not t.is_contiguous() or not t.numel():
+        return False
+    try:
+        ptr = t.data_ptr()
+        code = torch.cuda.cudart().cudaHostRegister(
+            ptr, t.numel() * t.element_size(), 0
+        )
+        if int(code) != 0:
+            return False
+        weakref.finalize(t, _unregister, ptr, t.untyped_storage())
+        return True
+    except Exception:
+        return False
+
+
 def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """``t`` in page-locked host memory, which the card can read while it
     computes.
@@ -181,17 +203,8 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """
     if t.device.type != "cpu" or t.is_pinned() or not torch.cuda.is_available():
         return t  # nothing to lock it for without a card
-    if not copy and t.is_contiguous() and t.numel():
-        try:
-            ptr = t.data_ptr()
-            code = torch.cuda.cudart().cudaHostRegister(
-                ptr, t.numel() * t.element_size(), 0
-            )
-            if int(code) == 0:
-                weakref.finalize(t, _unregister, ptr, t.untyped_storage())
-                return t
-        except Exception:
-            pass
+    if not copy and _lock(t):
+        return t
     return t.pin_memory()
 
 
@@ -409,7 +422,13 @@ def choose(split: Split, input_device: torch.device) -> Choice:
     if s.budget is not None:
         budget = min(budget, s.budget)
     budget = max(budget - state, 0)  # what the solver's vectors leave
-    pinned = all(w.is_pinned() for w in host)
+    # What is streamed from the host is page-locked where it lies, so that
+    # its crossings overlap the arithmetic without the user asking.
+    # (Not with ``streams=1``, which asks for no overlap.)
+    if device.type == "cuda" and s.streams != 1:
+        pinned = all(_lock(w) for w in host)
+    else:
+        pinned = all(w.is_pinned() for w in host)
     overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
     streams = 1 if not overlap else (s.streams or 2)
     buffers = 2 if streams == 2 else 1

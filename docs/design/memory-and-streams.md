@@ -51,6 +51,9 @@ Three rules follow.
   collected; a page-locked copy is the fallback. On the RTX 4060 laptop:
   6 to 19 ms for 96 MiB against 108 ms for the copy, and transfers at the
   same 11 GB/s.
+  Weights an operator streams from the host are page-locked this way
+  without being asked (bartorch does the same for the function it streams,
+  `src/csrc/substitute/nufft_finufft.c`); `streams=1` leaves them alone.
 - **Solvers share the budget.** Each solver declares its vectors
   (`mr.reserve(like, vectors)`: four for conjugate gradients); they come out
   of the budget of every operator applied inside, `budget=` included. Free
