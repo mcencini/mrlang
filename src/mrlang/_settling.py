@@ -23,6 +23,7 @@ import torch
 
 from ._epg import Tables, Train, simulate
 
+ROUND = 1e-6  # relative steps below this are round-off
 SETTLED = 1e-5  # what single precision leaves after the transform
 PLAYINGS = (5, 13)
 
@@ -114,6 +115,9 @@ class _Best:
         # The same number twice says that the terms ran out, not that it is right.
         better = (moved < self.moved) & (moved > 0)
         better &= self._distance(estimate, self.last) <= self.near
+        # From there on the value could only gain by chance, and its derivatives
+        # would divide by round-off.
+        better &= self.moved > ROUND
         self.best = torch.where(better, estimate, self.best)
         self.moved = torch.where(better, moved, self.moved)
         self.reached = estimate

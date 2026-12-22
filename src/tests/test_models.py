@@ -1432,6 +1432,37 @@ def test_gradients_at_the_steady_state_are_those_of_many_playings(which, wrt, de
         assert rel(a, b) < 1e-3
 
 
+def test_gradients_at_the_steady_state_do_not_divide_by_round_off(monkeypatch):
+    """Playings that have settled differ by round-off, which depends on the
+    processor: on some, a gradient was wrong a hundredfold."""
+    from mrlang import _adjoint
+
+    go_back, (T1, T2, B1) = _adjoint.differentiable, tissue(9)
+
+    def gradient(seed):
+        g = gen(seed)
+
+        def noisy(tables, took, receiver, run, names):
+            def rounded(t):
+                y = run(t)
+                return y * (1 + 3e-7 * torch.randn(y.shape, generator=g))
+
+            return go_back(tables, took, receiver, rounded if seed else run, names)
+
+        monkeypatch.setattr(_adjoint, "differentiable", noisy)
+        shims = [w.clone().requires_grad_() for w in SHIMS]
+        maps = dict(T1=T1, T2=T2, B1=B1, transmit=array_of(9))
+        y = shimmed(shims, "auto").derivatives("T1", **maps)
+        v = torch.randn(y.shape, dtype=torch.complex64, generator=gen(4))
+        v[1:] *= 1e3
+        (y * v.conj()).real.sum().backward()
+        return torch.cat([w.grad for w in shims])
+
+    want = gradient(0)
+    for seed in range(1, 13):
+        assert rel(gradient(seed), want) < 1e-3
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_voxels_settle_the_same_some_at_a_time(device, monkeypatch):
     from mrlang import _adjoint
