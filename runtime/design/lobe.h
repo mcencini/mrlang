@@ -16,6 +16,24 @@
 // nerve model is held as the sweep holds it (sweep.h, from pypulseqpp's
 // shaped_mag.cpp), by lowering the slew limit before every sample whose
 // response is over the target.
+//
+// Diffusion encoding (Lobe::b_value above zero) is the problem of CODE
+// (Aliotta, Wu, Ennis, "Convex optimized diffusion encoding (CODE) gradient
+// waveforms for minimum echo time and bulk motion-compensated
+// diffusion-weighted MRI", Magn Reson Med 77:717, 2017): between the
+// excitation and the readout of a spin echo, silent during the refocusing
+// pulse and counted as inverted after it, with nulled moments, the waveform
+// of the largest b-value is found for an echo time, and the shortest echo
+// time that reaches the b-value asked for by halving.  Written from the
+// paper.  What is ours is how the b-value is climbed.  It is a convex
+// function, so its maximum is not a convex problem; CODE maximizes the
+// integral of F instead, which is zero for any waveform whose first moment
+// is nulled.  Here the solver is pulled along the slope of the b-value at
+// its current waveform, renewed at every step (each pull is a linear
+// objective, as in the convex-concave procedure).  Every limit is a box
+// about zero and the moments are zero, so any iterate divided by how far it
+// is outside is a waveform within every limit: a duration is accepted on a
+// waveform that exists, not on the solver having converged.
 
 #ifndef MRLANG_DESIGN_LOBE_H
 #define MRLANG_DESIGN_LOBE_H
@@ -50,6 +68,20 @@ struct Lobe {
   int rounds = 8;           ///< solves per duration while the nerve model is held
   int iterations = 4000;    ///< steps before a duration is given up
   int64_t longest = 200000; ///< samples
+  /// Diffusion encoding, where `b_value` is above zero: the lobe starts
+  /// `before` seconds after the centre of the excitation and ends `after`
+  /// seconds before the echo; the refocusing pulse, of duration `refocus`,
+  /// is centred half way to the echo.  The moments asked for must be zero.
+  double b_value = 0.0; ///< s/m^2
+  double before = 0.0, refocus = 0.0, after = 0.0;
+  double gamma = 2.0 * 3.14159265358979323846 * 42.576e6; ///< rad/s/T
+  /// Eddy currents nulled at the lobe's end: for each of these time
+  /// constants (s), the lobe's steps weighted by exp(-(time left) / constant)
+  /// sum to zero, the steps from `start` and to `end` included.  The
+  /// constraint of EN-CODE (Aliotta, Moulin, Ennis, Magn Reson Med 79:663,
+  /// 2018), which GrOpt's paper has too; from the papers.
+  int eddies = 0;
+  double eddy[3] = {};
 };
 
 namespace lobe {
@@ -58,6 +90,14 @@ namespace lobe {
 /// within TOLERANCE of them is within the limits themselves.
 constexpr double TOLERANCE = 1e-6;
 constexpr double RELAXATION = 1.7;
+/// The most equalities of the least-squares step: three moments and three
+/// eddy-current time constants.
+constexpr size_t ROWS = 6;
+/// Diffusion: the pull along the slope of the b-value, as a fraction of the
+/// gradient limit per step, and the gain over 200 steps under which the
+/// b-value counts as having stopped growing.
+constexpr double PULL = 0.05;
+constexpr double GROWTH = 1.002;
 
 /// Whether a waveform of `n` samples exists; its samples in units of the
 /// gradient limit are left in `x`.  The unknowns are the samples; z1 is the
@@ -68,7 +108,9 @@ public:
   Feasibility(const Lobe &lobe, int64_t n)
       : x(static_cast<size_t>(n), 0.0), lobe_(lobe), n_(static_cast<size_t>(n)), reach_(n_ + 1),
         fixed_(n_ + 1, 0.0), z1_(n_, 0.0), u1_(n_, 0.0), z2_(n_ + 1, 0.0), u2_(n_ + 1, 0.0),
-        rhs_(n_), upper_(n_), pivot_(n_) {
+        rhs_(n_), upper_(n_), pivot_(n_), link_(n_, 0.0), sign_(n_, 1.0), free_(n_, 1) {
+    if (lobe.b_value > 0.0)
+      refocused();
     const double shrink = 1.0 - 2.0 * TOLERANCE;
     grad_ = lobe.max_grad * shrink;
     step_ = lobe.max_slew * shrink * lobe.dt / grad_;
@@ -77,12 +119,15 @@ public:
     fixed_[n_] = lobe.end / grad_;
     // Steps and samples weigh alike when a step is measured by its limit.
     weight_ = 1.0 / (step_ * step_);
-    // I + weight D^T D is tridiagonal with a constant diagonal: factor once.
-    const double diagonal = 1.0 + 2.0 * weight_, off = -weight_;
-    pivot_[0] = diagonal;
+    // I + weight D^T D is tridiagonal: factor once.  A silent sample is
+    // taken out of it, which leaves the stretches between them on their own.
+    const double diagonal = 1.0 + 2.0 * weight_;
+    for (size_t i = 1; i < n_; ++i)
+      link_[i] = free_[i] && free_[i - 1] ? -weight_ : 0.0;
+    pivot_[0] = free_[0] ? diagonal : 1.0;
     for (size_t i = 1; i < n_; ++i) {
-      upper_[i - 1] = off / pivot_[i - 1];
-      pivot_[i] = diagonal - off * upper_[i - 1];
+      upper_[i - 1] = link_[i] / pivot_[i - 1];
+      pivot_[i] = (free_[i] ? diagonal : 1.0) - link_[i] * upper_[i - 1];
     }
     for (int order = 0; order < 3; ++order) {
       if (!lobe.has[order])
@@ -93,7 +138,7 @@ public:
         const double t =
             (static_cast<double>(i) + 0.5 - (lobe.from_end ? static_cast<double>(n_) : 0.0)) *
             lobe.dt;
-        row[i] = std::pow(t, order) * lobe.dt * grad_;
+        row[i] = free_[i] ? sign_[i] * std::pow(t, order) * lobe.dt * grad_ : 0.0;
         norm += row[i] * row[i];
       }
       norm = std::sqrt(norm);
@@ -102,18 +147,39 @@ public:
       rows_.push_back(row);
       wanted_.push_back(lobe.moment[order] / norm);
     }
+    moments_ = rows_.size();
+    for (int e = 0; e < lobe.eddies; ++e) {
+      // Step j, at the start of sample j, weighs exp(-(n - j) dt / constant):
+      // sample i adds to step i and takes from step i + 1.
+      const auto weight = [&](size_t j) {
+        return std::exp(-static_cast<double>(n_ - j) * lobe.dt / lobe.eddy[e]);
+      };
+      std::vector<double> row(n_);
+      double norm = 0.0;
+      for (size_t i = 0; i < n_; ++i) {
+        row[i] = free_[i] ? weight(i) - weight(i + 1) : 0.0;
+        norm += row[i] * row[i];
+      }
+      norm = std::sqrt(norm);
+      for (double &v : row)
+        v /= norm;
+      rows_.push_back(row);
+      wanted_.push_back((lobe.start * weight(0) - lobe.end * weight(n_)) / (grad_ * norm));
+    }
     // The moments as an equality of the least-squares step: H^-1 M^T and the
     // inverse of M H^-1 M^T.
     const size_t k = rows_.size();
     solved_rows_ = rows_;
     for (auto &row : solved_rows_)
       solve(row.data());
-    double s[3][3] = {};
+    double s[ROWS][ROWS] = {};
     for (size_t a = 0; a < k; ++a)
       for (size_t b = 0; b < k; ++b)
         for (size_t i = 0; i < n_; ++i)
           s[a][b] += rows_[a][i] * solved_rows_[b][i];
-    independent_ = invert(s, k);
+    independent_ = independent_ && invert(s, k);
+    if (lobe.b_value > 0.0 && independent_)
+      start_climb();
   }
 
   /// False where the moments asked for cannot be told apart at this length.
@@ -130,7 +196,7 @@ public:
   bool run(int64_t *iterations) {
     if (!independent_)
       return false;
-    double best = 1e300, before = 1e300;
+    double best = 1e300, before = 1e300, reached = 0.0, reached_before = 0.0;
     bool found = false;
     // x: the least-squares step, with the moments exact.
     const auto least_squares = [&] {
@@ -139,9 +205,12 @@ public:
         rhs_[i] =
             z1_[i] - u1_[i] +
             weight_ * ((z2_[i] - u2_[i] - fixed_[i]) - (z2_[i + 1] - u2_[i + 1] - fixed_[i + 1]));
+      if (lobe_.b_value > 0.0)
+        for (size_t i = 0; i < n_; ++i)
+          rhs_[i] = free_[i] ? rhs_[i] + pull_[i] : 0.0;
       solve(rhs_.data());
       const size_t k = rows_.size();
-      double miss[3] = {}, lambda[3] = {};
+      double miss[ROWS] = {}, lambda[ROWS] = {};
       for (size_t a = 0; a < k; ++a) {
         for (size_t i = 0; i < n_; ++i)
           miss[a] += rows_[a][i] * rhs_[i];
@@ -156,6 +225,25 @@ public:
       x.swap(rhs_);
     };
     const auto settled = [&](int64_t it, double worst) {
+      if (lobe_.b_value > 0.0) {
+        // x over (1 + worst) is within every limit, with the moments still
+        // zero: a waveform, whose b-value is that of x over (1 + worst)^2.
+        const double inside = 1.0 / (1.0 + std::max(worst, 0.0));
+        const double b = climb() * inside * inside;
+        if (b >= lobe_.b_value) {
+          const double scale = inside * std::sqrt(lobe_.b_value / b);
+          for (double &v : x)
+            v *= scale;
+          return found = true;
+        }
+        reached = std::max(reached, b);
+        if (it % 200 == 0) {
+          if (it >= 600 && reached < GROWTH * reached_before)
+            return true;
+          reached_before = reached;
+        }
+        return false;
+      }
       if (worst < TOLERANCE)
         return found = true;
       // Where no waveform exists the distance settles above zero.
@@ -202,20 +290,87 @@ private:
     double project(int64_t, double v) const { return std::min(std::max(v, -1.0), 1.0); }
   };
 
+  /// Diffusion: which samples are silent (the refocusing pulse, centred half
+  /// way to the echo) and which count as inverted (those after it).
+  void refocused() {
+    const double dt = lobe_.dt, slack = 1e-6 * dt;
+    const double echo = lobe_.before + static_cast<double>(n_) * dt + lobe_.after;
+    const double from = 0.5 * (echo - lobe_.refocus), to = 0.5 * (echo + lobe_.refocus);
+    // The pulse must fit between the lobe's start and its end.
+    independent_ = from >= lobe_.before - slack &&
+                   to <= lobe_.before + static_cast<double>(n_) * dt + slack;
+    size_t left = 0;
+    for (size_t i = 0; i < n_; ++i) {
+      const double start = lobe_.before + static_cast<double>(i) * dt;
+      free_[i] = !(start + dt > from + slack && start < to - slack);
+      sign_[i] = start + 0.5 * dt > 0.5 * echo ? -1.0 : 1.0;
+      left += free_[i] ? 1 : 0;
+    }
+    independent_ = independent_ && left >= 4;
+  }
+
+  /// Diffusion: the first pull.  With the area nulled F ends at zero; with
+  /// the first moment nulled too its integral is zero, and with the second
+  /// its integral against time: F is orthogonal to the polynomials of lower
+  /// degree than the number of moments, so it is pulled towards the Legendre
+  /// polynomial of that degree over the lobe.
+  void start_climb() {
+    flow_.assign(n_, 0.0);
+    slope_.assign(n_, 0.0);
+    pull_.assign(n_, 0.0);
+    const size_t degree = moments_ ? moments_ - 1 : 0;
+    double tail = 0.0, peak = 0.0;
+    for (size_t i = n_; i-- > 0;) {
+      const double at = (2.0 * static_cast<double>(i) + 1.0) / static_cast<double>(n_) - 1.0;
+      tail += degree == 0 ? 1.0 : degree == 1 ? at : 1.5 * at * at - 0.5;
+      pull_[i] = free_[i] ? sign_[i] * tail : 0.0;
+      peak = std::max(peak, std::fabs(pull_[i]));
+    }
+    for (double &v : pull_)
+      v *= PULL / peak;
+  }
+
+  /// Diffusion: the b-value of x in s/m^2, and into pull_ its slope by every
+  /// sample, scaled to PULL at its largest.  The waveform is constant over a
+  /// sample, so F = integral of the waveform (inverted after the refocusing
+  /// pulse) is linear over it and the integral of F^2 is exact.
+  double climb() {
+    double f = 0.0, sum = 0.0;
+    for (size_t i = 0; i < n_; ++i) {
+      const double last = f;
+      f += sign_[i] * x[i];
+      flow_[i] = f;
+      sum += last * last + last * f + f * f;
+    }
+    double tail = 0.0, peak = 0.0;
+    for (size_t i = n_; i-- > 0;) {
+      // The slope of `sum` by F after sample i ...
+      tail += (i ? flow_[i - 1] : 0.0) +
+              (i + 1 < n_ ? 4.0 * flow_[i] + flow_[i + 1] : 2.0 * flow_[i]);
+      // ... which every sample up to i adds to.
+      slope_[i] = free_[i] ? sign_[i] * tail : 0.0;
+      peak = std::max(peak, std::fabs(slope_[i]));
+    }
+    if (peak > 0.0)
+      for (size_t i = 0; i < n_; ++i)
+        pull_[i] = slope_[i] * (PULL / peak);
+    const double unit = lobe_.gamma * grad_ * lobe_.dt;
+    return unit * unit * lobe_.dt * sum / 3.0;
+  }
+
   /// Solves (I + weight D^T D) y = b in place.
   void solve(double *b) const {
-    const double off = -weight_;
     b[0] /= pivot_[0];
     for (size_t i = 1; i < n_; ++i)
-      b[i] = (b[i] - off * b[i - 1]) / pivot_[i];
+      b[i] = (b[i] - link_[i] * b[i - 1]) / pivot_[i];
     for (size_t i = n_ - 1; i-- > 0;)
       b[i] -= upper_[i] * b[i + 1];
   }
 
   /// Inverts the leading k x k part of a symmetric positive matrix into
   /// inverse_; false where it is singular to working precision.
-  bool invert(double s[3][3], size_t k) {
-    double a[3][6] = {};
+  bool invert(double s[ROWS][ROWS], size_t k) {
+    double a[ROWS][2 * ROWS] = {};
     for (size_t i = 0; i < k; ++i) {
       for (size_t j = 0; j < k; ++j)
         a[i][j] = s[i][j];
@@ -247,10 +402,13 @@ private:
   const Lobe &lobe_;
   size_t n_;
   double grad_ = 0.0, step_ = 0.0, weight_ = 0.0;
-  std::vector<double> reach_, fixed_, z1_, u1_, z2_, u2_, rhs_, upper_, pivot_;
+  std::vector<double> reach_, fixed_, z1_, u1_, z2_, u2_, rhs_, upper_, pivot_, link_, sign_;
+  std::vector<char> free_;
+  std::vector<double> flow_, slope_, pull_;
   std::vector<std::vector<double>> rows_, solved_rows_;
   std::vector<double> wanted_;
-  double inverse_[3][3] = {};
+  double inverse_[ROWS][ROWS] = {};
+  size_t moments_ = 0;
   bool independent_ = true;
 };
 
@@ -339,7 +497,8 @@ inline bool at_length(const Lobe &lobe, int64_t n, std::vector<double> *g, int64
 inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *iterations) {
   *iterations = 0;
   g->clear();
-  bool anything = lobe.start != 0.0 || lobe.end != 0.0;
+  // (Nulled eddy currents alone ask for nothing: no waveform leaves none.)
+  bool anything = lobe.start != 0.0 || lobe.end != 0.0 || lobe.b_value > 0.0;
   for (int order = 0; order < 3; ++order)
     anything = anything || (lobe.has[order] && lobe.moment[order] != 0.0);
   if (!anything)
@@ -350,9 +509,9 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
     if (lobe::at_length(lobe, enough, &tried, iterations))
       break;
     short_of = enough;
-    enough *= 2;
-    if (enough > lobe.longest)
+    if (enough >= lobe.longest)
       return false;
+    enough = std::min(2 * enough, lobe.longest);
   }
   *g = tried;
   while (enough - short_of > 1) {
@@ -365,6 +524,32 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
     }
   }
   return true;
+}
+
+/// The diffusion encoding of the shortest echo time (`lobe.b_value` above
+/// zero), in T/m.  Under a nerve model the rule of at_length, which slows the
+/// millisecond before a sample over the target, is no match for an encoding
+/// of tens of milliseconds that is over the target at most of its ramps: a
+/// slew limit lowered for the whole encoding can do better.  Both are used:
+/// the rule is tried under the slew limit and under fractions of it, each
+/// only for encodings shorter than the best so far.
+inline bool shortest_encoding(const Lobe &lobe, std::vector<double> *g, int64_t *iterations) {
+  *iterations = 0;
+  g->clear();
+  for (const double part : {1.0, 0.7, 0.5, 0.35, 0.25}) {
+    Lobe tried = lobe;
+    tried.max_slew = part * lobe.max_slew;
+    if (!g->empty())
+      tried.longest = static_cast<int64_t>(g->size()) - 1;
+    std::vector<double> found;
+    int64_t steps = 0;
+    if (shortest_lobe(tried, &found, &steps) && (g->empty() || found.size() < g->size()))
+      *g = found;
+    *iterations += steps;
+    if (!lobe.model)
+      break;
+  }
+  return !g->empty();
 }
 
 } // namespace mrlang_design

@@ -2770,3 +2770,410 @@ def test_large_tip_improves_on_the_small_tip_design():
         mr.design.large_tip(target, gradient, dt, places, start=start, max_b1=0.0)
     with pytest.raises(ValueError, match="step in"):
         mr.design.large_tip(target, gradient, dt, places, start=start, step=2.0)
+
+
+def test_lobes_on_three_axes_end_together():
+    wanted = [(1e-5, 0.0), (4e-6,), (-2e-5,)]
+    limits = dict(max_grad=40e-3, max_slew=150.0, dt=DT)
+    block = mr.design.lobes(wanted, **limits)
+    alone = [mr.design.lobe(row, **limits) for row in wanted]
+    # As long as the longest of the three, which is played as it is ...
+    assert block.shape == (max(len(g) for g in alone), 3) == (len(alone[0]), 3)
+    assert torch.equal(block[:, 0], alone[0])
+    # ... and the others have the same moments at a lower amplitude and slew.
+    found = mr.design.moments(block, DT)
+    assert found[0].tolist() == pytest.approx([1e-5, 4e-6, -2e-5], rel=1e-12)
+    assert abs(float(found[1, 0])) < 1e-20
+    padded = torch.cat([block.new_zeros(1, 3), block, block.new_zeros(1, 3)])
+    steps = torch.diff(padded, dim=0).abs().amax(0) / DT
+    assert float(block.abs().max()) <= 40e-3 and float(steps.max()) <= 150.0
+    for axis in (1, 2):
+        assert float(block[:, axis].abs().max()) < 0.7 * float(alone[axis].abs().max())
+        assert float(steps[axis]) < 0.9 * 150.0
+    # A lobe of a given length is the same thing on one axis.
+    again = mr.design.lobe(wanted[2], samples=len(block), **limits)
+    assert torch.equal(again, block[:, 2])
+
+    # An axis with nothing asked stays at zero; amplitudes before and after
+    # the block are per axis.
+    idle = mr.design.lobes([(), (None,), (3e-6,)], **limits)
+    assert float(idle[:, :2].abs().max()) == 0.0 and len(idle) > 0
+    bridge = mr.design.lobes(
+        [(-5e-6,), (), (0.0,)],
+        start=(25e-3, 0.0, 10e-3),
+        end=(0.0, 0.0, -5e-3),
+        **limits,
+    )
+    edges = torch.stack([bridge[0] - torch.tensor([25e-3, 0.0, 10e-3]), bridge[-1]])
+    edges[1] -= torch.tensor([0.0, 0.0, -5e-3])
+    assert float(edges.abs().max()) <= 150.0 * DT * (1 + 1e-9)
+    assert mr.design.moments(bridge, DT)[0].tolist() == pytest.approx(
+        [-5e-6, 0.0, 0.0], abs=1e-17
+    )
+    assert mr.design.lobes(wanted, dtype=torch.float32, **limits).dtype == torch.float32
+
+    with pytest.raises(ValueError, match="three rows"):
+        mr.design.lobes(wanted[:2], **limits)
+    with pytest.raises(ValueError, match="one value or one per axis"):
+        mr.design.lobes(wanted, start=(0.0, 0.0), **limits)
+    with pytest.raises(ValueError, match="between 1 and 200000"):
+        mr.design.lobe(wanted[0], samples=0, **limits)
+    with pytest.raises(ValueError, match="no lobe of this many samples"):
+        mr.design.lobe(wanted[0], samples=len(alone[0]) // 2, **limits)
+
+
+def test_lobes_together_under_a_nerve_model():
+    wanted = [(1e-5, 0.0), (4e-6,), (-2e-5,)]
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    free = mr.design.lobes(wanted, **limits)
+    held = mr.design.lobes(wanted, **limits, pns_model=EXAMPLE)
+
+    def together(block):
+        return float(mr.design.pns(block, EXAMPLE, DT).norm(dim=-1).max())
+
+    # It is the three together that are held.
+    assert together(free) > 1.0
+    assert together(held) <= 0.9 * 1.01 and len(held) > len(free)
+    assert mr.design.moments(held, DT)[0].tolist() == pytest.approx(
+        [1e-5, 4e-6, -2e-5], rel=1e-12
+    )
+
+
+def test_eddy_currents_left_by_a_waveform():
+    # A rectangle: a step up at its start and one down at its end.
+    dt, amplitude, constant = 10e-6, 0.03, 2e-3
+    g = torch.full((400,), amplitude, dtype=torch.float64)
+    left = mr.design.eddy_residual(g, dt, (constant, 1e9))
+    expected = amplitude * (math.exp(-400 * dt / constant) - 1.0)
+    assert float(left[0]) == pytest.approx(expected, rel=1e-12)
+    # A current that never decays remembers nothing of a waveform that
+    # returns to where it began.
+    assert abs(float(left[1])) < 1e-9 * amplitude
+    # From and to the rectangle's own amplitude there is no step at all.
+    held = mr.design.eddy_residual(g, dt, (constant,), start=amplitude, end=amplitude)
+    assert float(held.abs().max()) == 0.0
+    both = mr.design.eddy_residual(torch.stack([g, -2 * g]), dt, (constant,))
+    assert both[:, 0].tolist() == pytest.approx([expected, -2 * expected], rel=1e-12)
+    leaf = g.clone().requires_grad_()
+    (slope,) = torch.autograd.grad(
+        mr.design.eddy_residual(leaf, dt, (constant,)).sum(), leaf
+    )
+    assert float((slope * g).sum()) == pytest.approx(expected, rel=1e-12)
+    with pytest.raises(ValueError, match="at least one sample"):
+        mr.design.eddy_residual(torch.zeros(0), dt, (constant,))
+
+
+def test_a_lobe_that_leaves_no_eddy_currents():
+    limits = dict(max_grad=40e-3, max_slew=150.0, dt=DT)
+    plain = mr.design.lobe((1e-5,), **limits)
+    for constants in [(1e-3,), (0.3e-3, 5e-3)]:
+        g = mr.design.lobe((1e-5,), eddy_nulled=constants, **limits)
+        left = mr.design.eddy_residual(g, DT, constants)
+        before = mr.design.eddy_residual(plain, DT, constants)
+        assert float(left.abs().max()) < 1e-12 * float(before.abs().min())
+        assert float(g.sum()) * DT == pytest.approx(1e-5, rel=1e-12)
+        assert len(g) > len(plain)
+        assert float(g.abs().max()) <= 40e-3
+        assert float(steps_of(g).abs().max()) <= 150.0
+    # Between two amplitudes the steps in and out count as well.
+    bridge = mr.design.lobe((), start=20e-3, eddy_nulled=(1e-3,), **limits)
+    left = mr.design.eddy_residual(bridge, DT, (1e-3,), start=20e-3)
+    assert abs(float(left)) < 1e-14
+    with pytest.raises(ValueError, match="up to three"):
+        mr.design.lobe((1e-5,), eddy_nulled=(1e-3,) * 4, **limits)
+    with pytest.raises(ValueError, match="must be positive"):
+        mr.design.lobe((1e-5,), eddy_nulled=(0.0,), **limits)
+
+
+# Diffusion encoding ---------------------------------------------------------
+
+NEURO = dict(start=5.8e-3, refocus_duration=4.3e-3, time_to_echo=27.1e-3)
+
+
+def test_b_value_of_a_stejskal_tanner_pair():
+    # Two rectangular lobes of duration delta, their starts Delta apart, about
+    # a refocusing pulse: b = (gamma G delta)^2 (Delta - delta / 3), exactly.
+    dt, amplitude = 50e-6, 0.04
+    delta, separation = 8e-3, 21e-3
+    g = torch.zeros(700, dtype=torch.float64)
+    first, second = 20, 20 + round(separation / dt)
+    width = round(delta / dt)
+    g[first : first + width] = amplitude
+    g[second : second + width] = amplitude
+    rate = 2 * math.pi * GAMMA
+    expected = (rate * amplitude * delta) ** 2 * (separation - delta / 3)
+    middle = 0.5 * (first + width + second) * dt
+    b = mr.design.b_value(g, dt, inversions=(middle,))
+    assert float(b) == pytest.approx(expected, rel=1e-12)
+    # Without the pulse the second lobe adds to the first and F never returns.
+    assert float(mr.design.b_value(g, dt)) > 2 * expected
+    # Time is the last dimension; other nuclei have their own ratio.
+    both = torch.stack([g, 2 * g])
+    assert mr.design.b_value(both, dt, inversions=(middle,)).tolist() == pytest.approx(
+        [expected, 4 * expected], rel=1e-12
+    )
+    sodium = mr.design.b_value(g, dt, inversions=(middle,), gamma=11.262e6)
+    assert float(sodium) == pytest.approx(expected * (11.262 / 42.576) ** 2, rel=1e-12)
+    # Differentiable: the slope along the waveform itself is twice the value.
+    leaf = g.clone().requires_grad_()
+    (slope,) = torch.autograd.grad(
+        mr.design.b_value(leaf, dt, inversions=(middle,)), leaf
+    )
+    assert float((slope * g).sum()) == pytest.approx(2 * expected, rel=1e-12)
+    with pytest.raises(ValueError, match="at least one sample"):
+        mr.design.b_value(torch.zeros(0), dt)
+
+
+def encoding_facts(found, dt, nulled):
+    """The largest amplitude and slew of an encoding, the largest sample
+    inside the refocusing pulse, its moments counted with the inversion, each
+    relative to what the absolute waveform would give, and its b-value."""
+    g = found.gradient.double()
+    padded = torch.cat([g.new_zeros(1), g, g.new_zeros(1)])
+    slew = float(torch.diff(padded).abs().max()) / dt
+    start = found.start + torch.arange(len(g), dtype=torch.float64) * dt
+    inside = (start + dt > found.refocus[0] + 1e-9) & (start < found.refocus[1] - 1e-9)
+    silent = float(g[inside].abs().max())
+    middle = start + 0.5 * dt
+    sign = torch.where(middle > 0.5 * found.echo_time, -1.0, 1.0).double()
+    moments = [
+        float((sign * g * middle**k).sum() / (g.abs() * middle**k).sum())
+        for k in range(nulled + 1)
+    ]
+    inversion = 0.5 * found.echo_time - found.start
+    b = float(mr.design.b_value(g, dt, inversions=(inversion,)))
+    return float(g.abs().max()), slew, silent, moments, b
+
+
+def stejskal_tanner_echo(
+    b, *, max_grad, max_slew, start, refocus_duration, time_to_echo
+):
+    """The shortest echo time of two equal trapezoids, the first as early and
+    the second as late as the sequence lets them be."""
+    dt = 10e-6
+    echo = 2 * (time_to_echo + refocus_duration / 2)
+    while True:
+        echo += 0.1e-3
+        # Whichever side of the refocusing pulse has less room sizes the pair.
+        length = echo / 2 - refocus_duration / 2 - max(time_to_echo, start)
+        if round(length / dt) < 2:
+            continue
+        t = (torch.arange(round(length / dt), dtype=torch.float64) + 0.5) * dt
+        lobe = torch.clamp(torch.minimum(t, length - t) * max_slew, max=max_grad)
+        g = torch.zeros(round((echo - time_to_echo - start) / dt), dtype=torch.float64)
+        g[: len(lobe)] = lobe
+        g[len(g) - len(lobe) :] = lobe
+        if float(mr.design.b_value(g, dt, inversions=(echo / 2 - start,))) >= b:
+            return echo
+
+
+@pytest.mark.parametrize("nulled", [0, 1, 2])
+def test_diffusion_encoding_meets_what_it_is_asked(nulled):
+    dt, b = 100e-6, 1000e6
+    limits = dict(max_grad=74e-3, max_slew=50.0)
+    found = mr.design.diffusion_encoding(b, nulled=nulled, dt=dt, **limits, **NEURO)
+    peak, slew, silent, moments, read = encoding_facts(found, dt, nulled)
+    assert peak <= 74e-3 and slew <= 50.0
+    assert silent == 0.0
+    assert max(abs(m) for m in moments) < 1e-10
+    assert read == pytest.approx(b, rel=1e-9)
+    assert found.b_value == pytest.approx(b, rel=1e-9)
+    length = len(found.gradient) * dt
+    assert found.echo_time == pytest.approx(5.8e-3 + length + 27.1e-3, rel=1e-12)
+    centre = 0.5 * (found.refocus[0] + found.refocus[1])
+    assert centre == pytest.approx(found.echo_time / 2, rel=1e-12)
+    assert found.refocus[1] - found.refocus[0] == pytest.approx(4.3e-3, rel=1e-9)
+    # A free shape is shorter than two equal trapezoids, and each moment
+    # nulled costs echo time (measured: 70.9, 86.7 and 103.7 ms).
+    plain = stejskal_tanner_echo(b, **limits, **NEURO)
+    expected = {0: 70.9e-3, 1: 86.7e-3, 2: 103.7e-3}[nulled]
+    assert found.echo_time == pytest.approx(expected, abs=0.35e-3)
+    if nulled == 0:
+        assert plain == pytest.approx(79.1e-3, abs=0.15e-3)
+        assert found.echo_time < 0.91 * plain
+
+
+@pytest.mark.parametrize("nulled", [0, 1, 2])
+def test_diffusion_encoding_is_near_the_shortest_there_is(nulled):
+    # The largest b-value of an echo time is not a convex problem, so there
+    # is no certificate; the reference is SciPy's SLSQP from several random
+    # waveforms and from ours, three raster steps shorter: it must not reach
+    # the b-value there.
+    optimize = pytest.importorskip("scipy.optimize")
+    numpy = pytest.importorskip("numpy")
+    dt, b = 400e-6, 500e6
+    timing = dict(start=5.6e-3, refocus_duration=4.4e-3, time_to_echo=26.4e-3)
+    limits = dict(max_grad=74e-3, max_slew=50.0)
+    found = mr.design.diffusion_encoding(b, nulled=nulled, dt=dt, **limits, **timing)
+    assert encoding_facts(found, dt, nulled)[4] == pytest.approx(b, rel=1e-9)
+
+    n = len(found.gradient) - 3
+    echo = timing["start"] + n * dt + timing["time_to_echo"]
+    start = timing["start"] + numpy.arange(n) * dt
+    low, high = echo / 2 - 2.2e-3, echo / 2 + 2.2e-3
+    free = ~((start + dt > low + 1e-9) & (start < high - 1e-9))
+    middle = start + dt / 2
+    sign = numpy.where(middle > echo / 2, -1.0, 1.0)
+    steps = (numpy.eye(n + 1, n) - numpy.eye(n + 1, n, -1))[:, free] * 74e-3
+    rows = numpy.array([sign[free] * middle[free] ** k for k in range(nulled + 1)])
+    rows /= numpy.linalg.norm(rows, axis=1, keepdims=True)
+
+    def value(x):
+        g = torch.zeros(n, dtype=torch.float64)
+        g[torch.as_tensor(free)] = torch.as_tensor(x) * 74e-3
+        g.requires_grad_()
+        read = mr.design.b_value(g, dt, inversions=(echo / 2 - timing["start"],))
+        (slope,) = torch.autograd.grad(read, g)
+        return -float(read.detach()) / b, -slope.numpy()[free] * 74e-3 / b
+
+    generator = numpy.random.default_rng(0)
+    ours = found.gradient.numpy()[: n + 3][numpy.r_[free, [False] * 3]] / 74e-3
+    best = 0.0
+    for trial in range(5):
+        first = (
+            ours[: free.sum()] if trial == 0 else generator.uniform(-1, 1, free.sum())
+        )
+        result = optimize.minimize(
+            value,
+            first,
+            jac=True,
+            method="SLSQP",
+            bounds=[(-1, 1)] * int(free.sum()),
+            constraints=[
+                optimize.LinearConstraint(steps, -50.0 * dt, 50.0 * dt),
+                optimize.LinearConstraint(rows, 0.0, 0.0),
+            ],
+            options={"maxiter": 400, "ftol": 1e-10},
+        )
+        best = max(best, -result.fun)
+    assert 0.7 < best < 1.0
+
+
+def test_diffusion_encoding_under_a_nerve_model():
+    dt = 100e-6
+    asked = dict(max_grad=74e-3, max_slew=200.0, dt=dt, **NEURO)
+    fast = mr.design.diffusion_encoding(1000e6, **asked)
+    held = mr.design.diffusion_encoding(
+        1000e6, pns_model=EXAMPLE, pns_limit=0.8, **asked
+    )
+
+    def response(found):
+        waveform = torch.zeros(len(found.gradient), 3, dtype=torch.float64)
+        peaks = []
+        for axis in range(3):
+            waveform.zero_()
+            waveform[:, axis] = found.gradient
+            peaks.append(float(mr.design.pns(waveform, EXAMPLE, dt).max()))
+        return peaks
+
+    # Without the model the slew limit alone lets the response over one.
+    assert max(response(fast)) > 1.0
+    # ... and with it the response is held to a hundredth over the limit,
+    # as for a lobe.
+    assert max(response(held)) <= 0.8 * 1.01
+    assert fast.echo_time < held.echo_time < fast.echo_time + 4e-3
+    assert encoding_facts(held, dt, 0)[4] == pytest.approx(1000e6, rel=1e-9)
+    # On one axis only that axis is held.
+    x_only = mr.design.diffusion_encoding(
+        1000e6, pns_model=EXAMPLE, pns_limit=0.8, axis=0, **asked
+    )
+    assert response(x_only)[0] <= 0.8 * 1.01
+    assert x_only.echo_time <= held.echo_time
+
+
+def test_diffusion_encoding_follows_its_settings():
+    asked = dict(max_grad=40e-3, max_slew=100.0, **NEURO)
+    low = mr.design.diffusion_encoding(300e6, **asked)
+    high = mr.design.diffusion_encoding(1500e6, **asked)
+    assert low.echo_time < high.echo_time
+    # A longer readout before the echo pushes the echo out by about twice
+    # the difference, since the pulse stays half way.
+    longer = mr.design.diffusion_encoding(300e6, **{**asked, "time_to_echo": 37.1e-3})
+    assert longer.echo_time > low.echo_time + 10e-3
+    # A stronger gradient shortens it; single precision is a choice.
+    strong = mr.design.diffusion_encoding(
+        300e6, **{**asked, "max_grad": 80e-3}, dtype=torch.float32
+    )
+    assert strong.echo_time < low.echo_time
+    assert strong.gradient.dtype == torch.float32
+    # A nucleus of lower ratio needs longer for the same b-value.
+    sodium = mr.design.diffusion_encoding(300e6, gamma=11.262e6, **asked)
+    assert sodium.echo_time > low.echo_time
+    read = mr.design.b_value(
+        sodium.gradient,
+        100e-6,
+        inversions=(sodium.echo_time / 2 - sodium.start,),
+        gamma=11.262e6,
+    )
+    assert float(read) == pytest.approx(300e6, rel=1e-9)
+
+    with pytest.raises(ValueError, match="0, 1 or 2"):
+        mr.design.diffusion_encoding(300e6, nulled=3, **asked)
+    with pytest.raises(ValueError, match="b-value and the gyromagnetic"):
+        mr.design.diffusion_encoding(0.0, **asked)
+    with pytest.raises(ValueError, match="cannot be negative"):
+        mr.design.diffusion_encoding(300e6, **{**asked, "start": -1e-3})
+    with pytest.raises(ValueError, match="up to the longest allowed"):
+        mr.design.diffusion_encoding(1e14, longest=0.05, **asked)
+
+
+def test_diffusion_encoding_that_leaves_no_eddy_currents():
+    dt = 100e-6
+    asked = dict(max_grad=74e-3, max_slew=50.0, dt=dt, **NEURO)
+    plain = mr.design.diffusion_encoding(1000e6, **asked)
+    nulled = mr.design.diffusion_encoding(1000e6, eddy_nulled=(80e-3,), **asked)
+    before = float(mr.design.eddy_residual(plain.gradient, dt, (80e-3,)))
+    after = float(mr.design.eddy_residual(nulled.gradient, dt, (80e-3,)))
+    # 6.2 mT/m left by the plain encoding, none by the nulled one, which
+    # pays 8 ms of echo time for it (78.9 against 70.9 ms).
+    assert abs(before) > 5e-3 and abs(after) < 1e-12
+    assert nulled.echo_time == pytest.approx(78.9e-3, abs=0.35e-3)
+    peak, slew, silent, moments, b = encoding_facts(nulled, dt, 0)
+    assert peak <= 74e-3 and slew <= 50.0 and silent == 0.0
+    assert abs(moments[0]) < 1e-10 and b == pytest.approx(1000e6, rel=1e-9)
+    # Two constants, with velocity nulled as well.
+    both = mr.design.diffusion_encoding(
+        1000e6, nulled=1, eddy_nulled=(20e-3, 80e-3), **asked
+    )
+    left = mr.design.eddy_residual(both.gradient, dt, (20e-3, 80e-3))
+    assert float(left.abs().max()) < 1e-12
+    assert both.echo_time > nulled.echo_time
+    assert max(abs(m) for m in encoding_facts(both, dt, 1)[3]) < 1e-10
+    with pytest.raises(ValueError, match="up to three"):
+        mr.design.diffusion_encoding(1000e6, eddy_nulled=(1e-3,) * 4, **asked)
+
+
+def test_diffusion_encoding_over_many_settings():
+    # A sweep of 150 such settings found every encoding within its limits and
+    # none longer than two trapezoids; these are twenty of them.
+    import random
+
+    pick = random.Random(1)
+    for _ in range(20):
+        b = pick.choice([100e6, 350e6, 800e6, 1500e6, 3000e6])
+        dt = pick.choice([50e-6, 100e-6, 200e-6])
+        nulled = pick.choice([0, 1, 2])
+        limits = dict(
+            max_grad=pick.choice([30e-3, 40e-3, 80e-3, 200e-3]),
+            max_slew=pick.choice([50.0, 120.0, 200.0]),
+        )
+        timing = dict(
+            start=pick.uniform(1e-3, 8e-3),
+            refocus_duration=pick.uniform(2e-3, 8e-3),
+            time_to_echo=pick.uniform(2e-3, 40e-3),
+        )
+        constants = pick.choice([(), (), (50e-3,)])
+        asked = dict(nulled=nulled, dt=dt, eddy_nulled=constants, **limits, **timing)
+        found = mr.design.diffusion_encoding(b, **asked)
+        peak, slew, silent, moments, read = encoding_facts(found, dt, nulled)
+        assert peak <= limits["max_grad"] and slew <= limits["max_slew"]
+        assert silent == 0.0 and max(abs(m) for m in moments) < 1e-9
+        assert read == pytest.approx(b, rel=1e-9)
+        if constants:
+            left = mr.design.eddy_residual(found.gradient, dt, constants)
+            assert abs(float(left)) < 1e-10 * limits["max_grad"]
+        more = mr.design.diffusion_encoding(1.3 * b, **asked)
+        assert more.echo_time >= found.echo_time - 2 * dt
+        if nulled == 0 and not constants:
+            plain = stejskal_tanner_echo(b, **limits, **timing)
+            assert found.echo_time <= plain + 0.2e-3
