@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
+from . import _call
 from ._runtime import solver_library
 
 _DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
@@ -109,6 +110,7 @@ class _State:
         self.betas, self.eps, self.t = betas, eps, 0
         self.m = torch.zeros_like(self.x, requires_grad=False)
         self.v = torch.zeros_like(self.m)
+        self.call = None
 
     def update(self, g: torch.Tensor, step: float, together=None) -> None:
         self.t += 1
@@ -122,16 +124,19 @@ class _State:
             size = size.contiguous()
         if library is None:
             return self._in_python(g, size, step)
-        arrays = [t.data_ptr() for t in (self.x, self.m, self.v, g, size)]
-        numbers = self.x.numel() * (2 if self.x.is_complex() else 1)
-        wide = self.x.dtype in (torch.float64, torch.complex128)
-        call = (*arrays, numbers, int(wide), *self.betas, step, self.eps, self.t)
+        if self.call is None:
+            name = f"{kind}_adam"
+            self.call = _call.function(name, getattr(library, f"mrlang_{name}"))
+            self.numbers = self.x.numel() * (2 if self.x.is_complex() else 1)
+            self.wide = int(self.x.dtype in (torch.float64, torch.complex128))
+        args = (self.x, self.m, self.v, g, size, self.numbers, self.wide)
+        args += (*self.betas, step, self.eps, self.t)
         if kind == "cpu":
-            library.mrlang_cpu_adam(*call, torch.get_num_threads())
+            self.call(*args, torch.get_num_threads())
         else:
             with torch.cuda.device(self.x.device):
                 stream = torch.cuda.current_stream()
-                library.mrlang_cuda_adam(*call, None, stream.cuda_stream)
+                self.call(*args, None, stream.cuda_stream)
             g.record_stream(stream)
             size.record_stream(stream)
 

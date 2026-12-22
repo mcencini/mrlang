@@ -30,7 +30,10 @@ constexpr int LANES = 8;
 constexpr int LANES = 4;
 #endif
 using Lanes = float __attribute__((vector_size(4 * LANES)));
-using Ints = int32_t __attribute__((vector_size(4 * LANES)));
+/// 32-bit integers, of the type a comparison of `Lanes` has: Clang makes it of
+/// `long` on Windows, elsewhere it is of `int`.
+using Ints = decltype(Lanes{} < Lanes{});
+static_assert(sizeof(Lanes{}[0]) == 4 && sizeof(Ints) == sizeof(Lanes));
 
 /// The sum of the lanes, by halves: a sum lane after lane waits for each one.
 MRLANG_HD float sum_(const Lanes &x) {
