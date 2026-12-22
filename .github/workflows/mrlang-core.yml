@@ -1,0 +1,38 @@
+name: mrlang core
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install LLVM and MLIR 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmlir-18-dev mlir-18-tools llvm-18-dev clang-18 ninja-build
+      - name: Install Python dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install pytest ziglang
+      - name: Build the compiler
+        run: |
+          cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
+          cmake --build build/compiler
+      - name: Compiler tests
+        run: python -m pytest -q compiler/test
+      - name: Frontend tests on the shipped kernels
+        working-directory: src
+        env:
+          PYTHONPATH: .
+        run: python -m pytest -q -rs tests
