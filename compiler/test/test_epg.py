@@ -115,8 +115,10 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
     want = M._simulate(x, True)
     card_version["on"] = True
     got = M._simulate(x, True)
-    for k in range(got.shape[1]):
-        size = max(want[:, k].norm(), 1e-3 * want[:, -1].norm())  # some vanish
+    for k, unknown in enumerate([*maps, "M0"]):
+        # Some vanish; that by B0 is a hundredth of the signal where it does not.
+        least = 1e-2 if unknown == "B0" else 1e-3
+        size = max(want[:, k].norm(), least * want[:, -1].norm())
         assert (got[:, k] - want[:, k]).norm() < 5e-6 * size
 
 
