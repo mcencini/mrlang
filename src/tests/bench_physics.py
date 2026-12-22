@@ -6,35 +6,14 @@ five temporal coefficients, signal and T1, T2 derivatives.
 """
 
 import sys
-import time
 
 import mrlang as mr
 import torch
+from timing import ms
 
 device = torch.device(sys.argv[1] if len(sys.argv) > 1 else "cpu")
 cuda = device.type == "cuda"
 side = int(sys.argv[2]) if len(sys.argv) > 2 else (256 if cuda else 64)
-
-
-def ms(f, repeats=5):
-    """Median and range after a warm-up, and the peak of PyTorch's memory."""
-    sync = torch.cuda.synchronize if cuda else (lambda: None)
-    f(), f(), sync()
-    if cuda:
-        torch.cuda.reset_peak_memory_stats()
-        base = torch.cuda.memory_allocated()
-    times = []
-    for _ in range(repeats):
-        t = time.perf_counter()
-        f(), sync()
-        times.append(1e3 * (time.perf_counter() - t))
-    times.sort()
-    peak = (
-        f", {(torch.cuda.max_memory_allocated() - base) / 2**20:.1f} MiB"
-        if cuda
-        else ""
-    )
-    return f"{times[repeats // 2]:8.2f} ms ({times[0]:.2f}-{times[-1]:.2f}){peak}"
 
 
 g = torch.Generator().manual_seed(0)
@@ -88,6 +67,6 @@ for title, (options, known) in cases.items():
     )
     x = M.initial(1.0, T1=T1, T2=T2)
     print(
-        f"{title:24s} signal {ms(lambda M=M, x=x: M(x))}   derivatives {ms(lambda M=M, x=x: M.linearize(x))}",
+        f"{title:24s} signal {ms(lambda M=M, x=x: M(x), device)}   derivatives {ms(lambda M=M, x=x: M.linearize(x), device)}",
         flush=True,
     )
