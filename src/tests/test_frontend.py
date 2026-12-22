@@ -1862,3 +1862,42 @@ def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch)
     assert (E.N(x) - want).norm() <= 1e-5 * want.norm()
     plan = E.N.plan()
     assert "1 fused kernel" in plan and "the other 2 only" in plan
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
+@pytest.mark.parametrize("coefficients", [1, 4])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage):
+    """bartorch's pair kernels (paired_cuda.so) against the generated set
+    kernels, on the 32^3 grid they are built for."""
+    from mrlang import _paired
+
+    if not _paired.takes((32, 32, 32), coefficients):
+        pytest.skip("paired_cuda.so is not built for this case")
+    g = torch.Generator().manual_seed(12)
+    n, frames = 32, 6
+    lead = () if coefficients == 1 else (frames,)
+    traj = ((torch.rand(*lead, 4000, 3, generator=g) - 0.5) * n).cuda()
+    B = (
+        None
+        if coefficients == 1
+        else torch.randn(coefficients, frames, generator=g).cuda()
+    )  # noqa: E501
+    image = (n, n, n) if B is None else (coefficients, n, n, n)
+    results = {}
+    if coils:
+        maps = torch.randn(coils, n, n, n, dtype=torch.complex64, generator=g).cuda()
+    for how in ("sets", "pairs"):
+        if coils:
+            E = mr.Sense(maps, traj=traj, basis=B, toeplitz=how)
+        else:
+            E = mr.NUFFT(traj, image, basis=B, toeplitz=how, storage=storage)
+        x = torch.randn(
+            image, dtype=torch.complex64, generator=torch.Generator().manual_seed(1)
+        ).cuda()  # noqa: E501
+        results[how] = E.N(x)
+        if how == "pairs":
+            assert "pair kernels" in E.N.plan()
+    scale = results["sets"].norm()
+    assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale

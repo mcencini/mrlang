@@ -384,8 +384,8 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
     ) -> None:
-        if toeplitz not in (True, False, "sets", "grid"):
-            raise ValueError('toeplitz is True, False, "sets" or "grid"')
+        if toeplitz not in (True, False, "sets", "grid", "pairs"):
+            raise ValueError('toeplitz is True, False, "sets", "grid" or "pairs"')
         #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
         #: for half the memory at a rounding of 2^-9 of each value (bartorch
         #: keeps a streamed function that way: bf16_enabled in
@@ -585,6 +585,26 @@ class NUFFT(LinearOperator):
                 entries *= 1 if _basis_is_real(self.basis) else 2
             held = 4 * len(every) * entries * math.prod(self.spatial)
             streamed = device.type == "cuda" and len(every) > 1 and held > (16 << 20)
+        # bartorch's pair kernels, where asked for and where they exist: a
+        # real function on a cubic grid they were compiled for.
+        paired = False
+        if self.toeplitz == "pairs":
+            from . import _paired
+
+            count = 1 if self.basis is None else self.basis.shape[0]
+            paired = (
+                device.type == "cuda"
+                and len(every) == 8
+                and (self.basis is None or _basis_is_real(self.basis))
+                and _paired.takes(self.spatial, count)
+            )
+            if not paired:
+                raise ValueError(
+                    "toeplitz='pairs' needs a card, a real function, three "
+                    "axes off the grid, and a cubic size and a number of "
+                    "coefficients paired_cuda.so was built for"
+                )
+            streamed = False
 
         def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(
@@ -610,6 +630,11 @@ class NUFFT(LinearOperator):
                 walk = _SetWalk(self.ishape, host, makers, device)
                 walk.state["why"] = why
                 return walk
+            if paired:
+                held = torch.stack([restricted(T, bits) for bits in every])[:, None]
+                if self.storage is not None:
+                    held = held.to(self.storage)
+                return _paired.Pairs(self.ishape, held.contiguous())
             for bits in every:
                 K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
                 K._why = why
@@ -661,6 +686,11 @@ class NUFFT(LinearOperator):
                 walk = _SetWalk(self.ishape, parts, makers, device)
                 walk.state["why"] = why
                 return walk
+            if paired:
+                held = torch.stack(parts)
+                if self.storage is not None:
+                    held = held.to(self.storage)
+                return _paired.Pairs(self.ishape, held.contiguous())
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,
@@ -710,8 +740,8 @@ class NUFFT(LinearOperator):
         fits a tenth of the memory budget, the sets otherwise.
         ``toeplitz="sets"`` or ``"grid"`` decides by hand.
         """
-        if self.toeplitz in ("sets", "grid"):
-            return self.toeplitz == "sets"
+        if self.toeplitz in ("sets", "grid", "pairs"):
+            return self.toeplitz != "grid"
         ndim = len(self.spatial)
         if device.type != "cuda" or ndim == 3:
             return True

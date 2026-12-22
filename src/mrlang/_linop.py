@@ -946,6 +946,8 @@ def _simplest(factors: list[LinearOperator]) -> LinearOperator:
 
             if hasattr(fs[i], "_around"):  # streamed: one operator, not a sum
                 inner = fs[i]._around(fs[i - 1], fs[i + 1])
+                if inner is None:  # it does not take these maps inside
+                    continue
                 return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
             inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
             inner._sets = True
