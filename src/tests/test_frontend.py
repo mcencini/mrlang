@@ -2293,3 +2293,51 @@ def test_wave_encoding(device, spatial, centred):
     want = masks * torch.einsum("at,ca...->ct...", basis, each)
     assert (S(xs) - want).norm() <= 1e-5 * want.norm()
     assert (S.N(xs) - S.H(want)).norm() <= 1e-5 * S.H(want).norm()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 12, 16)])
+def test_sets_of_maps_and_slice_phases(device, spatial):
+    """Several sets of maps (soft SENSE, simultaneous multislice): a coil's
+    samples are the sum over the sets, each with its own phase if given."""
+    g = torch.Generator().manual_seed(9)
+    count, coils = 2, 4
+    maps = torch.randn(count, coils, *spatial, dtype=torch.complex64, generator=g).to(
+        device
+    )
+    mask = (torch.rand(spatial, generator=g) > 0.4).float().to(device)
+    x = torch.randn(count, *spatial, dtype=torch.complex64, generator=g).to(device)
+    axes = tuple(range(-len(spatial), 0))
+
+    def fft(v):
+        v = torch.fft.fftn(torch.fft.ifftshift(v, dim=axes), dim=axes, norm="ortho")
+        return torch.fft.fftshift(v, dim=axes)
+
+    def check(A, want):
+        assert A.ishape == (count, *spatial) and A.oshape == (coils, *spatial)
+        got = A(x)
+        assert (got - want).norm() <= 1e-5 * want.norm()
+        back = A.H(got)
+        energy = torch.vdot(got.flatten(), got.flatten())
+        assert abs(energy - torch.vdot(back.flatten(), x.flatten())) <= 1e-4 * abs(
+            energy
+        )
+        assert (A.N(x) - back).norm() <= 1e-5 * back.norm()
+
+    check(mr.Sense(maps, mask=mask, sets=True), mask * fft((maps * x[:, None]).sum(0)))
+    # CAIPI: the second slice shifted by half the field of view along y.
+    ky = torch.arange(spatial[-2], device=device).reshape(-1, 1)
+    phase = torch.stack([torch.ones_like(ky) + 0j, torch.exp(1j * torch.pi * ky)])
+    phase = phase.reshape(count, *(1,) * (len(spatial) - 2), spatial[-2], 1)
+    want = mask * (phase[:, None] * fft(maps * x[:, None])).sum(0)
+    check(mr.Sense(maps, mask=mask, slice_phase=phase), want)
+    # Non-Cartesian with two sets: against the transform of the summed image.
+    traj = (
+        (torch.rand(300, len(spatial), generator=g) - 0.5) * torch.tensor(spatial)
+    ).to(device)
+    N = mr.Sense(maps, traj=traj, sets=True)
+    one = mr.NUFFT(traj, (coils, *spatial))
+    want = one((maps * x[:, None]).sum(0))
+    assert (N(x) - want).norm() <= 1e-5 * want.norm()
+    back = N.H(want)
+    assert (N.N(x) - back).norm() <= 2e-2 * back.norm()

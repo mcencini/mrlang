@@ -13,7 +13,7 @@ means forward then adjoint: correct, but with samples at run time.
 | Non-Cartesian 2-D, 3-D (`traj=`) | Toeplitz: 2^d frequency sets at image size, or the doubled grid in 1-D and 2-D on a card | yes |
 | Stack (2-D non-Cartesian, Cartesian kz) | found from the trajectory: 4 sets instead of 8 | yes; a full stack (every kz, same spokes and weights, bartorch `_stack`) becomes 2-D transforms and an FFT along z, with one 2-D function for all slices; with positions missing, or with a basis, it stays 3-D with 4 sets |
 | Gridded samples given as a trajectory (after iGROG) | found from the trajectory: one set, the Cartesian normal | yes |
-| Wave | point-spread function along the readout, then Cartesian (bartorch `_WaveNative`) | missing |
+| Wave | point-spread function along the readout, then Cartesian (bartorch `_WaveNative`) | yes: `mr.Wave`, a product of existing operators, one generated kernel for forward, adjoint and normal; with a pattern and a temporal basis. The closed-form normal between the phase-encode transforms and positions are not done |
 
 ## 2. Extra axes (frames, contrasts, respiratory or cardiac phases)
 
@@ -40,8 +40,11 @@ axes are not in front.
 Segments: `sum_l diag(b_l) E diag(c_l)`.  Over a NUFFT they are a basis along
 the samples and the normal is a Toeplitz function per pair of segments
 (bartorch `_SegmentedSense`); on a grid the normal is the applications.
-Missing in mrlang as an encoding; the sum can be written by hand and runs as
-applications.
+`mr.Segmented(E, b, c)` and `mr.FieldCorrected(E, field_map, readout_time)`
+(fit by mri-nufft, as bartorch): over `Sense(maps, traj=...)` the one-operator
+form, each frequency set one kernel with the segment weights inside;
+elsewhere the sum of the chains.  Not done: segments inside the coil loop of
+a Cartesian or wave encoding (bartorch `_grid_contraction`).
 
 ## 4. Coils
 
@@ -49,7 +52,7 @@ applications.
 |---|---|
 | one set of maps, whole or in slabs, in host memory, as bfloat16 | yes |
 | maps as k-space kernels inflated per slab | yes |
-| several sets of maps, SMS slices | missing |
+| several sets of maps, SMS slices | yes: `mr.Sense(maps, sets=True)` (a matrix per voxel from sets to coils before the transform) and `slice_phase=` for Cartesian SMS; not with a basis or positions yet |
 
 ## Hand-fused kernels kept from bartorch (NVIDIA cards)
 
