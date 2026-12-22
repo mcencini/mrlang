@@ -396,9 +396,8 @@ class NUFFT(LinearOperator):
             out.mul_(self.weights if self.weights is not None else self._scale)
         return out
 
-    def __repr__(self) -> str:
-        name = "NUFFT.H" if self.adjoint else "NUFFT"
-        return f"{name}({tuple(self.ishape)} -> {tuple(self.oshape)})"
+    def _name(self) -> str:
+        return "NUFFT.H" if self.adjoint else "NUFFT"
 
 
 class _SenseNUFFT(LinearOperator):
@@ -464,6 +463,5 @@ class _SenseNUFFT(LinearOperator):
         n._points.run_sense(self.adjoint, image, samples, self.maps, n.weights, scale)
         return out
 
-    def __repr__(self) -> str:
-        name = "NUFFT.H" if self.adjoint else "NUFFT"
-        return f"{name} with coil maps({tuple(self.ishape)} -> {tuple(self.oshape)})"
+    def _name(self) -> str:
+        return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"

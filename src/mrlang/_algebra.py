@@ -1,0 +1,425 @@
+"""Sums, stacks and blocks of linear operators.
+
+``A + B``, ``A - B``, ``-A``, ``2 * A``, ``A / 2``, ``A ** 2`` and
+``concatenate``, ``stack``, ``hstack``, ``block_diag``, ``block`` give
+operators like any other: they have ``.H`` and ``.N``, compose with ``@``,
+are differentiable and say in ``plan()`` what they run.
+
+All of them are one class, ``_Block``: a list of operators, each reading the
+whole input or its own part of one axis, and adding to the whole output or
+writing its own part of one axis.  The terms are planned, fused and run in
+slabs one by one; results are accumulated in place, so beyond the output one
+term's result is held at a time.
+
+What can be known from the algebra is not computed: numbers are gathered into
+one factor (or into the terms of a sum), a term that occurs twice is applied
+once, zeros and identities cost nothing, and the normal operator of a stack is
+the sum of the normal operators of its rows, each in its own fused form.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from numbers import Number
+
+import torch
+
+from ._linop import LinearOperator, _Compose, _product
+
+
+def _plain(value) -> float | complex:
+    """A Python number, real where it is real."""
+    value = complex(value)
+    return value.real if value.imag == 0 else value
+
+
+class Identity(LinearOperator):
+    """The identity on tensors of ``shape``.  In a product it disappears and
+    in a sum it costs one vector update: ``A.N + 0.1 * mr.Identity(A.ishape)``."""
+
+    _native = True
+    _any_precision = True
+    _label = "a vector update"
+
+    def __init__(self, shape: Sequence[int]) -> None:
+        self.ishape = self.oshape = tuple(shape)
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    @property
+    def N(self) -> LinearOperator:
+        return self
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+
+class Zero(LinearOperator):
+    """The operator whose output is zero, from ``ishape`` (default: the same
+    as ``oshape``) to ``oshape``."""
+
+    _native = True
+    _any_precision = True
+    _label = "nothing to compute"
+
+    def __init__(
+        self, oshape: Sequence[int], ishape: Sequence[int] | None = None
+    ) -> None:
+        self.oshape = tuple(oshape)
+        self.ishape = self.oshape if ishape is None else tuple(ishape)
+
+    @property
+    def H(self) -> LinearOperator:
+        if "_H" not in self.__dict__:
+            self._H = Zero(self.ishape, self.oshape)
+            self._H._H = self
+        return self._H
+
+    @property
+    def N(self) -> LinearOperator:
+        return Zero(self.ishape)
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(self.oshape, dtype=x.dtype, device=x.device)
+
+
+class _Scale(LinearOperator):
+    """Multiplication by a number."""
+
+    _native = True
+    _any_precision = True
+    _label = "in place"
+
+    def __init__(self, value: float | complex, shape: Sequence[int]) -> None:
+        self.value = _plain(value)
+        self.ishape = self.oshape = tuple(shape)
+
+    @property
+    def H(self) -> LinearOperator:
+        if isinstance(self.value, float):
+            return self
+        if "_H" not in self.__dict__:
+            self._H = _Scale(self.value.conjugate(), self.ishape)
+            self._H._H = self
+        return self._H
+
+    def _split(self, present: bool):
+        if not present:
+            return None
+        return True, lambda n, take: _Scale(self.value, (n, *self.ishape[1:]))
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.value
+
+    def _name(self) -> str:
+        return _number(self.value)
+
+
+def _number(value: float | complex) -> str:
+    return f"{value:g}" if isinstance(value, float) else f"({value:g})"
+
+
+def _unscaled(op: LinearOperator) -> tuple[float | complex, LinearOperator]:
+    """``op`` as a number times an operator."""
+    if isinstance(op, _Compose) and isinstance(op.factors[0], _Scale):
+        rest = _product(op.factors[1:] or [Identity(op.ishape)])
+        return op.factors[0].value, rest
+    return 1.0, op
+
+
+def scaled(value, op: LinearOperator) -> LinearOperator:
+    """``value * op``, with the number merged into what ``op`` already has."""
+    value = _plain(value)
+    if value == 1 or isinstance(op, Zero):
+        return op
+    if value == 0:
+        return Zero(op.oshape, op.ishape)
+    if isinstance(op, _Block):
+        return op._like([(value * a, t) for a, t in op.terms])
+    a, op = _unscaled(op)
+    value = _plain(value * a)
+    return op if value == 1 else _Compose([_Scale(value, op.oshape), op])
+
+
+class _Block(LinearOperator):
+    """Terms ``a_i A_i`` between parts of an input and parts of an output.
+
+    ``iaxis``: the axis along which the terms' inputs are laid end to end, or
+    None when they all read the whole input; ``oaxis`` the same for outputs,
+    None when they add up.  With ``inew`` (``onew``) that axis is one the
+    terms do not have, with an entry per term.
+    """
+
+    _native = True
+    _any_precision = True
+
+    def __init__(
+        self,
+        terms: list[tuple[float | complex, LinearOperator]],
+        iaxis: int | None = None,
+        oaxis: int | None = None,
+        inew: bool = False,
+        onew: bool = False,
+    ) -> None:
+        self.terms = terms
+        self.iaxis, self.oaxis, self.inew, self.onew = iaxis, oaxis, inew, onew
+        self.ishape, self._iparts = _laid_out([t.ishape for _, t in terms], iaxis, inew)
+        self.oshape, self._oparts = _laid_out([t.oshape for _, t in terms], oaxis, onew)
+
+    def _like(self, terms) -> _Block:
+        return _Block(terms, self.iaxis, self.oaxis, self.inew, self.onew)
+
+    @property
+    def _label(self) -> str:
+        if self.iaxis is None and self.oaxis is None:
+            return f"sum of {len(self.terms)} terms"
+        return f"{len(self.terms)} blocks"
+
+    @property
+    def H(self) -> LinearOperator:
+        if "_H" not in self.__dict__:
+            terms = [(_plain(complex(a).conjugate()), t.H) for a, t in self.terms]
+            self._H = _Block(terms, self.oaxis, self.iaxis, self.onew, self.inew)
+            self._H._H = self
+        return self._H
+
+    @property
+    def N(self) -> LinearOperator:
+        """Blocks that do not meet in the output do not meet in ``A^H A``: it
+        is the sum (one input) or the block diagonal (an input each) of the
+        terms' own normal operators, in their own fused forms."""
+        if "_N" not in self.__dict__:
+            if self.oaxis is None:
+                self._N = self.H @ self
+            else:
+                terms = [(abs(a) ** 2, t.N) for a, t in self.terms]
+                if self.iaxis is None:
+                    self._N = total(terms)
+                else:
+                    self._N = _Block(
+                        terms, self.iaxis, self.iaxis, self.inew, self.inew
+                    )
+        return self._N
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        from ._apply import _run
+
+        out = None
+        if self.oaxis is not None:
+            out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        for (a, op), ipart, opart in zip(
+            self.terms, self._iparts, self._oparts, strict=True
+        ):
+            source = _part(x, self.iaxis, self.inew, ipart)
+            if self.oaxis is not None:
+                target = _part(out, self.oaxis, self.onew, opart)
+                if isinstance(op, Zero):
+                    target.zero_()
+                    continue
+                if isinstance(op, Identity):
+                    y = source
+                else:
+                    y = _run(op, source, out=target if target.is_contiguous() else None)
+                if y is not target:
+                    target.copy_(y)
+                if a != 1:
+                    target.mul_(a)
+            elif isinstance(op, Zero):
+                continue
+            elif out is not None:
+                y = source if isinstance(op, Identity) else _run(op, source)
+                out.add_(y, alpha=a)
+            elif isinstance(op, Identity) or not _owns_result(op):
+                y = source if isinstance(op, Identity) else _run(op, source)
+                out = y * a if a != 1 else y.clone()
+            else:
+                out = _run(op, source)
+                if a != 1:
+                    out.mul_(a)
+            y = None  # before the next term makes its own
+        if out is None:
+            out = torch.zeros(self.oshape, dtype=x.dtype, device=x.device)
+        return out
+
+    def _name(self) -> str:
+        if self.iaxis is None and self.oaxis is None:
+            text = ""
+            for i, (a, t) in enumerate(self.terms):
+                negative = isinstance(a, float) and a < 0
+                size = -a if negative else a
+                if i:
+                    text += " - " if negative else " + "
+                elif negative:
+                    text += "-"
+                text += ("" if size == 1 else _number(size) + " ") + t._name()
+            return text
+        kind = (
+            "block_diag"
+            if None not in (self.iaxis, self.oaxis)
+            else ("hstack" if self.oaxis is None else "concatenate")
+        )
+        if self.onew or self.inew:
+            kind = "stack" if self.iaxis is None else "stack.H"
+        names = [scaled(a, t)._name() for a, t in self.terms]
+        if len(names) > 4:
+            names = [*names[:2], f"... {len(names)} operators"]
+        return f"{kind}({', '.join(names)})"
+
+
+def _laid_out(shapes, axis: int | None, new: bool):
+    """The shape of parts laid along an axis, and where each part is on it."""
+    if axis is None:
+        return shapes[0], [None] * len(shapes)
+    if new:
+        first = shapes[0]
+        return (*first[:axis], len(shapes), *first[axis:]), list(range(len(shapes)))
+    parts, at = [], 0
+    for s in shapes:
+        parts.append((at, s[axis]))
+        at += s[axis]
+    first = shapes[0]
+    return (*first[:axis], at, *first[axis + 1 :]), parts
+
+
+def _part(x: torch.Tensor, axis: int | None, new: bool, part) -> torch.Tensor:
+    if axis is None:
+        return x
+    return x.select(axis, part) if new else x.narrow(axis, *part)
+
+
+def _owns_result(op: LinearOperator) -> bool:
+    """Whether what ``op`` returns may be overwritten.  A function of the
+    user's may return its input, or something it keeps."""
+    from ._torchop import TorchOp
+
+    return not isinstance(op._factors()[0], TorchOp)
+
+
+def total(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperator:
+    """The sum of ``a_i A_i``, with nested sums opened, equal terms gathered
+    and zeros dropped."""
+    shapes = {(t.ishape, t.oshape) for _, t in terms}
+    if len(shapes) > 1:
+        raise ValueError(
+            "operators that are added must have the same shapes, not "
+            + " and ".join(f"{i} -> {o}" for i, o in sorted(shapes))
+        )
+    flat: list[tuple[float | complex, LinearOperator]] = []
+
+    def add(a, op):
+        if isinstance(op, Zero):
+            return
+        if isinstance(op, _Block) and op.iaxis is None and op.oaxis is None:
+            for b, t in op.terms:
+                add(a * b, t)
+            return
+        b, op = _unscaled(op)
+        for i, (c, known) in enumerate(flat):
+            if known is op or isinstance(known, Identity) and isinstance(op, Identity):
+                flat[i] = (_plain(c + a * b), known)
+                return
+        flat.append((_plain(a * b), op))
+
+    for a, op in terms:
+        add(a, op)
+    flat = [(a, op) for a, op in flat if a != 0]
+    if not flat:
+        return Zero(terms[0][1].oshape, terms[0][1].ishape)
+    if len(flat) == 1:
+        return scaled(*flat[0])
+    return _Block(flat)
+
+
+def _operators(ops, what: str) -> list[LinearOperator]:
+    ops = list(ops)
+    if not ops:
+        raise ValueError(f"{what} needs at least one operator")
+    for op in ops:
+        if not isinstance(op, LinearOperator):
+            raise TypeError(f"{what} takes linear operators, not {type(op).__name__}")
+    return ops
+
+
+def _axis(axis: int, rank: int) -> int:
+    if not -rank <= axis < rank:
+        raise ValueError(f"axis {axis} is out of range for {rank} axes")
+    return axis % rank
+
+
+def _agree(shapes, axis: int | None, what: str) -> None:
+    """All shapes equal, except along ``axis``."""
+    seen = {
+        s if axis is None else (len(s), *s[:axis], None, *s[axis + 1 :]) for s in shapes
+    }
+    if len(seen) > 1:
+        where = "" if axis is None else f" except along axis {axis}"
+        raise ValueError(f"{what} must agree{where}, not {', '.join(map(str, shapes))}")
+
+
+def concatenate(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
+    """Every operator on the same input, outputs concatenated along ``axis``.
+
+    ``torch.cat`` of the outputs; the normal operator is the sum of the
+    operators' own.
+    """
+    ops = _operators(ops, "concatenate")
+    if len(ops) == 1:
+        return ops[0]
+    axis = _axis(axis, len(ops[0].oshape))
+    _agree([op.ishape for op in ops], None, "the inputs of concatenated operators")
+    _agree([op.oshape for op in ops], axis, "the outputs of concatenated operators")
+    return _Block([_unscaled(op) for op in ops], None, axis)
+
+
+def stack(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
+    """Every operator on the same input, outputs stacked on a new ``axis``."""
+    ops = _operators(ops, "stack")
+    axis = _axis(axis, len(ops[0].oshape) + 1)
+    _agree([op.ishape for op in ops], None, "the inputs of stacked operators")
+    _agree([op.oshape for op in ops], None, "the outputs of stacked operators")
+    return _Block([_unscaled(op) for op in ops], None, axis, onew=True)
+
+
+def hstack(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
+    """The input split between the operators along ``axis``, outputs added:
+    ``[A B] [x; y] = A x + B y``."""
+    ops = _operators(ops, "hstack")
+    if len(ops) == 1:
+        return ops[0]
+    axis = _axis(axis, len(ops[0].ishape))
+    _agree([op.ishape for op in ops], axis, "the inputs of operators in a row")
+    _agree([op.oshape for op in ops], None, "the outputs of operators in a row")
+    return _Block([_unscaled(op) for op in ops], axis, None)
+
+
+def block_diag(
+    ops: Sequence[LinearOperator], axis: int = 0, domain_axis: int | None = None
+) -> LinearOperator:
+    """Every operator from its own part of the input to its own part of the
+    output.  Outputs are laid along ``axis`` and inputs along ``domain_axis``
+    (default: the same)."""
+    ops = _operators(ops, "block_diag")
+    if len(ops) == 1:
+        return ops[0]
+    domain_axis = _axis(axis if domain_axis is None else domain_axis, len(ops[0].ishape))  # fmt: skip # noqa: E501
+    axis = _axis(axis, len(ops[0].oshape))
+    _agree([op.ishape for op in ops], domain_axis, "the inputs of diagonal blocks")
+    _agree([op.oshape for op in ops], axis, "the outputs of diagonal blocks")
+    return _Block([_unscaled(op) for op in ops], domain_axis, axis)
+
+
+def block(rows: Sequence[Sequence[LinearOperator]], axis: int = 0) -> LinearOperator:
+    """A matrix of operators: each row an ``hstack``, the rows concatenated.
+    Use ``Zero`` for empty places."""
+    rows = [list(row) for row in rows]
+    if not rows or len({len(row) for row in rows}) != 1 or not rows[0]:
+        raise ValueError("block needs rows of operators, all of the same length")
+    return concatenate([hstack(row, axis) for row in rows], axis)
+
+
+def is_number(value) -> bool:
+    return isinstance(value, Number) or (
+        isinstance(value, torch.Tensor) and value.dim() == 0
+    )

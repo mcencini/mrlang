@@ -44,10 +44,7 @@ truth, maps = phantom(n), coil_maps(nc, n)
 print("=== 1. Cartesian SENSE ===")
 mask = (torch.rand(n, n) < 0.3).float()
 mask[n // 2 - 8 : n // 2 + 8] = 1.0
-C = mr.Coils(maps, (n, n))  # image -> coil images
-F = mr.FFT((nc, n, n), axes=(-2, -1), centred=True)
-P = mr.Sampling(mask, (nc, n, n))  # sampling mask
-A = P @ F @ C
+A = mr.Sense(maps, mask=mask)
 y = A(truth)
 x = mr.cg(A.N, A.H(y), lam=1e-3, iters=30)
 print(A)
@@ -61,33 +58,19 @@ r = torch.linspace(-n / 2, n / 2, readout)
 traj = torch.stack(
     [r[None] * torch.cos(angles[:, None]), r[None] * torch.sin(angles[:, None])], -1
 )
-N = mr.NUFFT(traj, (nc, n, n))  # FINUFFT here, cuFINUFFT on an NVIDIA card
-E = N @ C
+E = mr.Sense(maps, traj=traj)  # FINUFFT here, cuFINUFFT on an NVIDIA card
 y = E(truth)
-W = mr.Wavelet((n, n), levels=3, wavelet="db4")
 print(E.plan())
 print(E.N.plan())
-lam = 2e-3
-x_ls = mr.cg(E.N, E.H(y), iters=30)
-# Synthesis form: the unknowns are wavelet coefficients c, with x = W.H(c).
-B = E @ W.H
-normal = W @ E.N @ W.H
-print(normal.plan())
-c = mr.fista(normal, B.H(y), lambda v, step: mr.soft_threshold(v, lam * step), iters=60)
-x_l1 = W.H(c)
-print(
-    f"{spokes} spokes: error with CG {rel(x_ls, truth):.3f}, with the wavelet prior {rel(x_l1, truth):.3f}"
-)
-G = mr.Gradient((n, n), axes=(0, 1))
-x_tv = mr.admm(
-    E.N,
-    E.H(y),
-    G,
-    lambda v, step: mr.soft_threshold(v, 2e-3 * step),
-    rho=0.05,
-    iters=40,
-)
-print(f"total variation by ADMM: error {rel(x_tv, truth):.3f}")
+b = E.H(y)
+wavelet = mr.priors.Wavelet((-2, -1), 2e-3, family="db4")
+tv = mr.priors.TotalVariation((-2, -1), 2e-3)
+x_ls = mr.cg(E.N, b, iters=30)
+x_l1 = mr.fista(E.N, b, wavelet, iters=60)
+x_tv = mr.admm(E.N, b, tv, rho=0.05, iters=40)
+x_both = mr.admm(E.N, b, [tv, wavelet], rho=0.05, iters=40)
+for name, x in dict(CG=x_ls, wavelet=x_l1, TV=x_tv, both=x_both).items():
+    print(f"{spokes} spokes, {name}: error {rel(x, truth):.3f}")
 
 print("=== 3. Temporal basis ===")
 T, K, m = 60, 4, 64
@@ -100,16 +83,23 @@ basis = torch.linalg.svd(curves, full_matrices=False)[0][:, :K].to(
     torch.complex64
 )  # (T, K)
 coeffs = torch.randn(K, m, m, dtype=torch.complex64) * phantom(m).abs()
-Cs = mr.Coils(maps_s, (K, m, m))  # (coils, K, y, x)
-Fs = mr.FFT(Cs.oshape, axes=(2, 3), centred=True)
-Bt = mr.Mix(basis, Cs.oshape, axis=1)  # coefficients -> frames
-Ms = mr.Sampling((torch.rand(T, m, m) < 0.15).float(), Bt.oshape)
-S = Ms @ Bt @ Fs @ Cs
+frames_mask = torch.rand(T, m, m) < 0.15
+S = mr.Sense(maps_s, mask=frames_mask, basis=basis.T)  # (coefficients, frames)
 ys = S(coeffs)
 print(S)
 print(S.N.plan())
 xs = mr.cg(S.N, S.H(ys), iters=40)
 print(f"{T} frames at 15% sampling, {K} coefficients: error {rel(xs, coeffs):.3f}")
+frame_angle = torch.arange(T * 4) * math.pi * (math.sqrt(5) - 1) / 2
+r = torch.linspace(-m / 2, m / 2, 2 * m)
+kx, ky = (r * f(frame_angle)[:, None] for f in (torch.cos, torch.sin))
+traj_t = torch.stack([kx, ky], -1).reshape(T, 4, 2 * m, 2)  # four spokes a frame
+R = mr.Sense(maps_s, traj=traj_t, basis=basis.T)
+print(R.N.plan())
+# Spokes do not reach the corners of k-space, so this one is a smooth object.
+object_t = torch.tensor([1.0, 0.5, -0.3, 0.2])[:, None, None] * phantom(m)
+xr = mr.cg(R.N, R.H(R(object_t)), iters=40)
+print(f"{T} frames of 4 spokes each: error {rel(xr, object_t):.3f}")
 
 print("=== 4. Signal model fit ===")
 from blochsim import ModelOperator
@@ -126,12 +116,8 @@ x_true[..., 0] += 0.3 * torch.randn(shape).to(
 )  # in the model's own bounded units
 M = mr.SignalModel(op)  # parameter maps -> echo images
 maps_m = coil_maps(4, 32)
-full = (4, len(te), *shape)
-Em = (
-    mr.Sampling((torch.rand(len(te), *shape) < 0.7).float(), full)
-    @ mr.FFT(full, axes=(2, 3), centred=True)
-    @ mr.Coils(maps_m, (len(te), *shape))
-)
+echo_mask = torch.rand(len(te), *shape) < 0.7
+Em = mr.Sense(maps_m, (len(te), *shape), mask=echo_mask)
 ym = Em(M(x_true))
 fit = mr.gauss_newton(M, Em, ym, op.initial(shape, T2=80.0), iters=12, cg_iters=15)
 print(
@@ -163,7 +149,7 @@ def my_forward(v):  # any PyTorch code
 
 
 U = mr.TorchOp(my_forward, (n, n), (n, n), name="MyPhaseRoll")  # adjoint by autograd
-Au = P @ F @ C @ U
+Au = A @ U
 print(Au.plan())
 u, v = torch.randn(n, n, dtype=torch.complex64), torch.randn(
     nc, n, n, dtype=torch.complex64
@@ -177,12 +163,14 @@ print(
     f"gradient through the whole chain: {tuple(xin.grad.shape)}, finite {bool(torch.isfinite(xin.grad).all())}"
 )
 
-print("=== plan of a composition that is not in the catalog ===")
-odd = (
-    mr.Sampling(mask)
-    @ mr.FFT((n, n), axes=(0, 1), centred=True)
-    @ mr.Diagonal(phase)
-    @ mr.FFT((n, n), axes=(0, 1), centred=True).H
-    @ mr.Sampling(mask)
-)
-print(odd.plan())
+print("=== 6. Sums and stacks ===")
+G = mr.Gradient((n, n), axes=(0, 1))
+H = A.N + 0.05 * G.N + 1e-3 * mr.Identity((n, n))
+print(H.plan())
+x = mr.cg(H, A.H(A(truth)), iters=30)
+print(f"smooth SENSE: error {rel(x, truth):.3f}")
+other = mr.Sense(maps, mask=torch.rand(n, n) < 0.3)  # a second acquisition
+both = mr.stack([A, 0.5 * other])
+print(both)
+print(both.N.plan())
+print("fully sampled:", mr.Sense(maps).N)

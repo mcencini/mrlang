@@ -73,5 +73,5 @@ class TorchOp(LinearOperator):
             (grad,) = torch.autograd.grad(out, v, grad_outputs=x)
         return grad
 
-    def __repr__(self) -> str:
-        return f"{self.name}{'.H' if self.adjoint else ''}({tuple(self.ishape)} -> {tuple(self.oshape)})"  # noqa: E501
+    def _name(self) -> str:
+        return f"{self.name}{'.H' if self.adjoint else ''}"
