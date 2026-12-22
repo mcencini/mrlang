@@ -19,7 +19,7 @@ no compiler.  A composition whose form is not in the shipped catalog runs as
 a sequence of the kernels of its factors, and its plan says so.
 """
 
-from . import nets, priors
+from . import design, nets, priors
 from ._algebra import (
     Identity,
     Zero,
@@ -78,6 +78,7 @@ __all__ = [
     "nets",
     "Denoiser",
     "Unrolled",
+    "design",
     "concatenate",
     "stack",
     "hstack",

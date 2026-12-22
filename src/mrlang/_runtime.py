@@ -233,6 +233,38 @@ def wavelet_library(kind: str) -> ctypes.CDLL | None:
     return _WAVELET[kind]
 
 
+_DESIGN: list[ctypes.CDLL | None] = []
+
+
+def design_library() -> ctypes.CDLL | None:
+    """The gradient design module (runtime/design), or None where it is not
+    built.  It runs on the host only."""
+    if not _DESIGN:
+        lib = None
+        path = _file("design", "cpu")
+        if path.is_file():
+            _preload(
+                [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                "GNU OpenMP (libgomp)",
+            )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            p, n, d = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double
+            signatures = {
+                "pns": [ctypes.c_int, p, p, n, n, d, p],
+                "pns_adjoint": [ctypes.c_int, p, p, p, n, n, d, p],
+                "sweep": [p, n, p, ctypes.c_int, p, p, n, p, p, p],
+                "bands": [p, n, d, p, n, p, p, p, p],
+            }
+            for name, argtypes in signatures.items():
+                fn = getattr(lib, f"mrlang_cpu_design_{name}")
+                fn.restype = ctypes.c_char_p  # null, or what went wrong
+                fn.argtypes = argtypes
+            lib.mrlang_cpu_design_take.restype = None
+            lib.mrlang_cpu_design_take.argtypes = [p, p]
+        _DESIGN.append(lib)
+    return _DESIGN[0]
+
+
 _SOLVERS: dict[str, ctypes.CDLL | None] = {}
 
 
