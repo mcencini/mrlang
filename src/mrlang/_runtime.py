@@ -283,15 +283,16 @@ def design_library() -> ctypes.CDLL | None:
     return _DESIGN[0]
 
 
-_SOLVERS: dict[str, ctypes.CDLL | None] = {}
+_SOLVERS: dict[tuple[str, bool], ctypes.CDLL | None] = {}
 
 
-def solver_library(kind: str) -> ctypes.CDLL | None:
-    """The iterative solvers in C++ (runtime/solvers.h), or None where the
-    module is not built."""
-    if kind not in _SOLVERS:
+def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
+    """The iterative solvers in C++ (runtime/solvers.h), for arrays in double
+    precision if ``wide``, or None where the module is not built."""
+    if (kind, wide) not in _SOLVERS:
         lib = None
-        path = _file("solvers", kind) if kind in ("cpu", "cuda") else None
+        name = "solvers64" if wide else "solvers"
+        path = _file(name, kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
                 _preload_openmp()
@@ -303,6 +304,7 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
                 ("power", f64, [ptr, i64, i64]),
                 ("fista", i64, [ptr]),
                 ("admm", i64, [ptr]),
+                ("gauss_newton", i64, [ptr]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
@@ -310,8 +312,8 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64
-        _SOLVERS[kind] = lib
-    return _SOLVERS[kind]
+        _SOLVERS[kind, wide] = lib
+    return _SOLVERS[kind, wide]
 
 
 _ADJOINT: dict[str, ctypes.CDLL | None] = {}
@@ -451,7 +453,13 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
             raise
     if fn is not None:
         fn.restype = None
-    if kind == "cuda" and not double and "{corner}" in text:
+    # A form with a centred transform has a line kernel in its even
+    # spelling only; one without is the same for either parity.
+    # Until they are measured on a card, the line kernels replace the plain
+    # kernel only where they were asked for: the zero-filled convolution
+    # (`toeplitz="lines"`), or everything they take with MRLANG_LINES=1.
+    wanted = "{corner}" in text or os.environ.get("MRLANG_LINES") == "1"
+    if kind == "cuda" and not double and wanted and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
         if fused is not None:
             return fused
@@ -468,16 +476,37 @@ def lines():
     lib = ctypes.CDLL(str(path))
     lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_stream.restype = None
-    lib.mrlang_lines_length.argtypes = [ctypes.c_int64]
-    lib.mrlang_lines_length.restype = ctypes.c_int64
+    lib.mrlang_lines_held_bytes.restype = ctypes.c_uint64
+    lib.mrlang_lines_release.restype = None
     return lib
 
 
-def line_length(need: int) -> int:
-    """The shortest length the line kernels were compiled for that is at
-    least ``need``, or 0."""
+def release_scratch(device=None) -> int:
+    """Hand back the card memory the line kernels keep between calls (two
+    volumes of the largest size they ran at); they take it again when they
+    next run.  Answers the bytes freed.  The planner calls this before it
+    calls memory short."""
     lib = lines()
-    return 0 if lib is None else int(lib.mrlang_lines_length(need))
+    if lib is None:
+        return 0
+    held = int(lib.mrlang_lines_held_bytes())
+    if held:
+        import torch
+
+        with torch.cuda.device(device):
+            torch.cuda.synchronize()
+            lib.mrlang_lines_release()
+    return held
+
+
+def line_length(need: int) -> int:
+    """The shortest length the line kernels transform that is at least
+    ``need``, or 0: 2^k or 3 2^k (runtime/cuda/lines/transform.h), up to the
+    768 whose tile of four lines fits a block's shared memory."""
+    if lines() is None:
+        return 0
+    fits = [p << k for k in range(2, 10) for p in (1, 3) if need <= p << k <= 768]
+    return min(fits, default=0)
 
 
 def _line_kernel(text: str, plain):
@@ -485,7 +514,6 @@ def _line_kernel(text: str, plain):
     one: it takes the arguments of the plain kernel and answers 1 when a
     length is not one it was compiled for, and the plain kernel runs."""
     lib = lines()
-    # No centred transform in these forms: one kernel for either parity.
     fused = None if lib is None else getattr(lib, symbol(text, True), None)
     if fused is None:
         return None
@@ -495,7 +523,9 @@ def _line_kernel(text: str, plain):
     def run(*args) -> None:
         lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
         code = fused(*args)
-        if code == 1 and plain is not None:
+        # 1: a length the transform does not take; 4: a launch the card
+        # refused.  Nothing but scratch was written: the plain kernel runs.
+        if code in (1, 4) and plain is not None:
             return plain(*args)
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
@@ -524,5 +554,6 @@ def counters(kind: str = "cpu") -> dict[str, int]:
             launches=int(lib.mrlang_cuda_launch_count()),
             allocations=int(lib.mrlang_cuda_allocation_count()),
             cached_bytes=int(lib.mrlang_cuda_cached_bytes()),
+            line_bytes=0 if lines() is None else int(lines().mrlang_lines_held_bytes()),
         )
     return out

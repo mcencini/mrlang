@@ -1953,9 +1953,9 @@ def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
 
 
 def _host_line_kernel(op, tmp_path):
-    """The kernel mri-emit-lines writes for ``op``, compiled for the CPU
-    against the host stand-in of the line templates (runtime/cuda/lines/host);
-    None where there is no compiler."""
+    """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
+    the line templates (runtime/cuda/lines) run every block of a pass as one
+    thread there.  None where there is no compiler."""
     import ctypes
     import pathlib
     import shutil
@@ -1975,17 +1975,19 @@ def _host_line_kernel(op, tmp_path):
     run = [str(opt), str(tmp_path / "k.mlir"), f"--pass-pipeline={pipeline}"]
     subprocess.run([*run, "-o", "/dev/null"], check=True)
     assert unit.exists(), "the pass did not take this product"
-    (tmp_path / "lines_sizes.h").write_text(
-        "#define MRLANG_LINES_SIZES(X) X(16) X(20) X(24) X(32)\n"
-    )
-    host = root / "runtime" / "cuda" / "lines" / "host"
+    # The same sources nvcc compiles for a card, as plain C++.
+    lines = root / "runtime" / "cuda" / "lines"
     lib = tmp_path / "k.so"
-    flags = ["-O1", "-std=c++17", "-shared", "-fPIC", "-x", "c++"]
+    flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{lines}", "-x", "c++"]
     subprocess.run(
-        [cxx, *flags, f"-I{host}", f"-I{tmp_path}", str(unit), "-o", str(lib)],
+        [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
         check=True,
     )
     return ctypes.CDLL(str(lib)).k, weights
+
+
+#: Lengths the line transform takes, 2^k and 3 2^k, of both kinds.
+_LONG = {(8, 10, 12): (16, 24, 32), (10, 12): (24, 32)}
 
 
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
@@ -1998,7 +2000,7 @@ def test_generated_line_kernels_on_the_host(shape, coils, storage, tmp_path):
     from mrlang._linop import Pad
 
     g = torch.Generator().manual_seed(5)
-    big = tuple(2 * n for n in shape)
+    big = _LONG[shape]
     lead = (coils,) if coils else ()
     Z = Pad((*lead, *shape), (*lead, *big), corner=True)
     axes = tuple(range(len(lead), len(lead) + len(shape)))
@@ -2040,7 +2042,7 @@ def test_generated_line_kernels_with_a_basis_on_the_host(shape, coils, basis, tm
 
     g = torch.Generator().manual_seed(6)
     count = 3
-    big = tuple(2 * n for n in shape)
+    big = _LONG[shape]
     lead = (coils,) if coils else ()
     full = (*lead, count, *big)
     Z = Pad((*lead, count, *shape), full, corner=True)
@@ -2072,3 +2074,69 @@ def ctypes_int(value):
     import ctypes
 
     return ctypes.c_int64(value)
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("middle", ["mask", "basis"])
+def test_generated_line_kernels_for_cartesian_normals(shape, coils, middle, tmp_path):
+    """Without a zero-fill and with a centred transform: the Cartesian SENSE
+    normal, and its subspace form, as line kernels at the image's own size."""
+    g = torch.Generator().manual_seed(7)
+    count = 3
+    rows = (count,) if middle == "basis" else ()
+    lead = (coils,) if coils else ()
+    full = (*lead, *rows, *shape)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    if middle == "mask":
+        K = mr.Diagonal((torch.rand(shape, generator=g) > 0.5).float(), full)
+    else:
+        T = torch.randn(count * (count + 1) // 2, *shape, generator=g)
+        K = mr.Mix(T, full, axis=len(lead), packed=True)
+    op = F.H @ K @ F
+    image = (*rows, *shape)
+    if coils:
+        maps = torch.randn(coils, *(1,) * len(rows), *shape, dtype=torch.complex64)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("middle", ["each", "shared", "basis"])
+def test_generated_line_kernels_over_items(shape, coils, middle, tmp_path):
+    """An axis of items (frames, contrasts) in front of the image's: each
+    goes through the same kernels with its own part of the weights."""
+    g = torch.Generator().manual_seed(11)
+    frames, count = 4, 2
+    rows = (count,) if middle == "basis" else ()
+    lead = (coils,) if coils else ()
+    full = (*lead, frames, *rows, *shape)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    if middle == "basis":
+        T = torch.randn(count * (count + 1) // 2, *shape, generator=g)
+        K = mr.Mix(T, full, axis=len(lead) + 1, packed=True)
+    else:
+        own = (frames,) if middle == "each" else ()
+        K = mr.Diagonal((torch.rand(*own, *shape, generator=g) > 0.5).float(), full)
+    op = F.H @ K @ F
+    image = (frames, *rows, *shape)
+    if coils:
+        maps = torch.randn(coils, 1, *(1,) * len(rows), *shape, dtype=torch.complex64)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    try:
+        _against_the_plain_way(op, made, image, g)
+    except mr.MissingKernel:
+        pytest.skip(
+            "the plain way has no shipped kernel at this rank (runs with MRLANG_JIT=1)"
+        )

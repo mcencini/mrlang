@@ -1,13 +1,17 @@
-/* What the generated line kernels share: the stream and the scratch. */
+/* What the generated line kernels share: the stream, the scratch volumes
+ * and the transform's tables.  Compiled by nvcc for a card and by the
+ * host's compiler for the tests. */
 #include "lines.cuh"
-
-#include <cuda_runtime.h>
+#include "twiddles.h"
 
 namespace mrlang_lines {
+
+#ifdef __CUDACC__
 
 static thread_local cudaStream_t current = nullptr;
 static void* held[4] = {};
 static size_t sizes[4] = {};
+static std::map<unsigned, cplx*> tables;
 
 cudaStream_t stream(void) { return current; }
 
@@ -36,7 +40,45 @@ void* scratch(int slot, size_t bytes)
 	return held[slot];
 }
 
+const cplx* twiddles(unsigned P)
+{
+	auto found = tables.find(P);
+
+	if (tables.end() != found)
+		return found->second;
+
+	std::vector<cplx> t = table_of(P);
+	cplx* d = nullptr;
+
+	if (   (cudaSuccess != cudaMalloc((void**)&d, sizeof(cplx) * P))
+	    || (cudaSuccess != cudaMemcpy(d, t.data(), sizeof(cplx) * P, cudaMemcpyHostToDevice))) {
+
+		cudaGetLastError();
+		cudaFree(d);
+		return nullptr;
+	}
+
+	return tables[P] = d;
+}
+
+#else
+
+const cplx* twiddles(unsigned P)
+{
+	static std::map<unsigned, std::vector<cplx>> tables;
+	auto found = tables.find(P);
+
+	if (tables.end() == found)
+		found = tables.emplace(P, table_of(P)).first;
+
+	return found->second.data();
+}
+
+#endif
+
 } // namespace mrlang_lines
+
+#ifdef __CUDACC__
 
 extern "C" void mrlang_lines_stream(void* s) { mrlang_lines::current = (cudaStream_t)s; }
 
@@ -48,45 +90,25 @@ extern "C" void mrlang_lines_release(void)
 		mrlang_lines::held[i] = nullptr;
 		mrlang_lines::sizes[i] = 0;
 	}
+
+	for (auto& t : mrlang_lines::tables)
+		cudaFree(t.second);
+
+	mrlang_lines::tables.clear();
+}
+
+/* What the scratch volumes hold on the card, for the planner: it hands
+ * them back (mrlang_lines_release) before it calls memory short. */
+extern "C" unsigned long long mrlang_lines_held_bytes(void)
+{
+	unsigned long long total = 0;
+
+	for (int i = 0; i < 4; i++)
+		total += mrlang_lines::sizes[i];
+
+	return total;
 }
 
 extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }
 
-#include "lines_sizes.h"
-
-namespace mrlang_lines {
-
-bool plain_in(unsigned P, const Geom& m, Plain op, cudaStream_t stream, size_t rows)
-{
-	switch (P) {
-#define MRLANG_LINES_PLAIN(n) case n: return pass_in<n>(m, op, stream, rows);
-	MRLANG_LINES_SIZES(MRLANG_LINES_PLAIN)
-#undef MRLANG_LINES_PLAIN
-	}
-
-	return false;
-}
-
-bool plain_out(unsigned P, const Geom& m, Plain op, cudaStream_t stream, size_t rows)
-{
-	switch (P) {
-#define MRLANG_LINES_PLAIN(n) case n: return pass_out<n>(m, op, stream, rows);
-	MRLANG_LINES_SIZES(MRLANG_LINES_PLAIN)
-#undef MRLANG_LINES_PLAIN
-	}
-
-	return false;
-}
-
-} // namespace mrlang_lines
-
-/* The shortest compiled length that is at least `need`, or 0. */
-
-extern "C" int64_t mrlang_lines_length(int64_t need)
-{
-	int64_t best = 0;
-#define MRLANG_LINES_LENGTH(n) if (((n) >= need) && ((0 == best) || ((n) < best))) best = (n);
-	MRLANG_LINES_SIZES(MRLANG_LINES_LENGTH)
-#undef MRLANG_LINES_LENGTH
-	return best;
-}
+#endif

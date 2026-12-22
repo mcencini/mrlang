@@ -116,7 +116,7 @@ __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t strid
   const int64_t numbers = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
   Card<N> env{first + (slot < count ? slot : count - 1), slot,        stride, slot < count,
               p.by_train + slot / 32 * numbers,          p.trajectory};
-  N x[COMPONENTS * CAPACITY], y[COMPONENTS * CAPACITY], damp[2 * CAPACITY];
+  N x[COMPONENTS * CAPACITY], y[COMPONENTS * CAPACITY], damp[4 * CAPACITY];
   N cotangent[2 * 8];
   S sweep{p, env, x, y, damp, cotangent, nullptr};
   run(sweep);

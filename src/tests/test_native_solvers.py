@@ -69,6 +69,30 @@ def test_cg_does_what_the_python_loop_does(device, name, warm):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "dtype,precond",
+    [(torch.complex64, False), (torch.complex64, True), (torch.complex128, False)],
+)
+def test_cg_can_go_on_after_it_has_converged(device, dtype, precond, monkeypatch):
+    real = dtype.to_real()
+    weight = torch.linspace(0.02, 1, 5000, device=device, dtype=real).view(50, 100)
+
+    def normal(x):
+        return weight * x
+
+    M = mr.Diagonal(1 / (weight + 0.05), weight.shape) if precond else None
+    for seed in range(4):
+        b = cplx(50, 100, seed=seed).to(device, dtype)
+
+        def solve(b=b):
+            return mr.cg(normal, b, lam=0.1, iters=3000, precond=M)
+
+        exact = b / (weight + 0.1)
+        for x in (solve(), in_python(solve, monkeypatch)):
+            assert rel(x, exact) < (1e-6 if dtype == torch.complex64 else 1e-13)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_an_error_in_a_callback_comes_out(device):
     _, b = problem(device)
     calls = []

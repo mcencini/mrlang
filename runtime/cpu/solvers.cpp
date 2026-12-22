@@ -31,7 +31,7 @@ struct Cpu : Passes<Cpu> {
 
   explicit Cpu(int count) : threads(count) {}
 
-  /// Sums are in single precision within a part, in double over the parts.
+  /// Sums are in the precision of the arrays within a part, in double over the parts.
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
     if constexpr (P::In > 0) {
@@ -46,7 +46,7 @@ struct Cpu : Passes<Cpu> {
     for (int64_t k = 0; k < parts; ++k) {
       const P mine = pass; // what the compiler can keep in registers
       const int64_t end = std::min(n, (k + 1) * PART);
-      float s[P::Out + 1] = {};
+      real s[P::Out + 1] = {};
 #pragma omp simd reduction(+ : s)
       for (int64_t i = k * PART; i < end; ++i)
         mine(i, s);
@@ -102,13 +102,13 @@ struct Cpu : Passes<Cpu> {
   /// z = the shrunk z, in place.
   void shrink(void *z_, double t, const Layout &l) {
     auto *z = static_cast<cx *>(z_);
-    const float tf = static_cast<float>(t);
+    const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
-      float m[RUN] = {};
+      real m[RUN] = {};
       joint(l, [&](int64_t o) {
 #pragma omp simd
         for (int64_t i = 0; i < count; ++i)
-          m[i] += square<float>(z[at + o + i * stride]);
+          m[i] += square<real>(z[at + o + i * stride]);
       });
       kept(m, tf, count);
       joint(l, [&](int64_t o) {
@@ -120,7 +120,7 @@ struct Cpu : Passes<Cpu> {
   }
 
   /// c = t / max(|w|, t) from |w|^2: shrinking w by t leaves (1 - c) w.
-  static void kept(float *m, float t, int64_t count) {
+  static void kept(real *m, real t, int64_t count) {
 #pragma omp simd
     for (int64_t i = 0; i < count; ++i)
       m[i] = t / std::max(std::sqrt(m[i]), t);
@@ -128,9 +128,9 @@ struct Cpu : Passes<Cpu> {
 
   /// z = the shrunk w and u = w - z;  with `ahead`, z = z - u already.
   void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    const float tf = static_cast<float>(t), k = ahead ? 2.0f : 1.0f;
+    const real tf = static_cast<real>(t), k = ahead ? real(2) : real(1);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
-      float m[RUN] = {};
+      real m[RUN] = {};
       joint(l, [&](int64_t o) {
         const Relaxed mine = w;
 #pragma omp simd
@@ -138,7 +138,7 @@ struct Cpu : Passes<Cpu> {
           const int64_t j = at + o + i * stride;
           const cx a = mine(j);
           mine.u[j] = a;
-          m[i] += square<float>(a);
+          m[i] += square<real>(a);
         }
       });
       kept(m, tf, count);
@@ -158,13 +158,13 @@ struct Cpu : Passes<Cpu> {
   /// z = the derivative of the shrinkage by t, at `point`, applied to z:
   /// (1 - c) z + c p <p, z> / |p|^2 where |p| > t, and zero elsewhere.
   void tangent(void *z_, void *point_, double t, const Layout &l) {
-    auto *z = static_cast<float *>(z_);
-    auto *p = static_cast<const float *>(point_);
-    const float tf = static_cast<float>(t);
+    auto *z = static_cast<real *>(z_);
+    auto *p = static_cast<const real *>(point_);
+    const real tf = static_cast<real>(t);
     runs(l, [=, &l](int64_t at, int64_t count, int64_t s) {
-      float m[RUN], d[RUN];
-      std::fill_n(m, count, 0.0f);
-      std::fill_n(d, count, 0.0f);
+      real m[RUN], d[RUN];
+      std::fill_n(m, count, real(0));
+      std::fill_n(d, count, real(0));
       joint(l, [&](int64_t o) {
         for (int64_t i = 0; i < count; ++i) {
           const int64_t j = 2 * (at + o + i * s);
@@ -173,9 +173,9 @@ struct Cpu : Passes<Cpu> {
         }
       });
       for (int64_t i = 0; i < count; ++i) {
-        const float size = std::sqrt(m[i]);
-        d[i] = size > tf ? tf / size * d[i] / m[i] : 0.0f;
-        m[i] = size > tf ? 1 - tf / size : 0.0f;
+        const real size = std::sqrt(m[i]);
+        d[i] = size > tf ? tf / size * d[i] / m[i] : real(0);
+        m[i] = size > tf ? 1 - tf / size : real(0);
       }
       joint(l, [&](int64_t o) {
         for (int64_t i = 0; i < count; ++i) {
@@ -265,4 +265,9 @@ EXPORT int64_t mrlang_cpu_fista(Fista *f, int threads) {
 EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
   Cpu v{threads};
   return admm(v, *f);
+}
+
+EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
+  Cpu v{threads};
+  return gauss_newton(v, *f);
 }

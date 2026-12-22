@@ -48,6 +48,13 @@ class NonlinearOperator:
     ) -> tuple[torch.Tensor, LinearOperator]:
         return self._evaluate(x), self.linearize(x)
 
+    def _relinearize(
+        self, x: torch.Tensor, J: LinearOperator | None
+    ) -> tuple[torch.Tensor, LinearOperator]:
+        """The same in a solver's loop, which has no more use for ``J``, an
+        earlier derivative: it may be written over and returned."""
+        return self._evaluate_and_linearize(x)
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         self._check(x)
         return _Evaluate.apply(x, self)

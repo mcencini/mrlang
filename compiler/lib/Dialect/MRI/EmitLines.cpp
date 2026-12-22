@@ -105,35 +105,45 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     SmallVector<Factor> factors;
     flatten(apply.getOp(), false, factors);
 
-    // right* pad fft middle fft^H pad^H left*, the middle being
+    // right* [pad] fft middle fft^H [pad^H] left*, the middle being
     // multiplications or one matrix along the axis before the transform's.
+    // Without the zero-fill the transform is at the image's own size and may
+    // be centred (a Cartesian normal): between a centred transform and its
+    // adjoint the modulations cancel, and what is left is the function read
+    // half a period on (lines.cuh, `Outer::centred`).
     SmallVector<Factor> right, middle, left;
     PadOp pad;
     FFTOp fft;
     MixOp mix;
+    // 0 right, 1 after the pad, 2 between the transforms, 3 after them,
+    // 4 after the crop.
     unsigned stage = 0;
     for (const Factor &f : factors) {
       if (auto p = dyn_cast<PadOp>(f.op)) {
-        if (!p.getCorner() || !((stage == 0 && !f.adjoint) || (stage == 3 && f.adjoint)))
+        if (!p.getCorner() || !((stage == 0 && !f.adjoint) || (stage == 3 && pad && f.adjoint)))
           return;
         if (stage == 0)
           pad = p;
         ++stage;
       } else if (auto t = dyn_cast<FFTOp>(f.op)) {
-        if (t.getCentered() || t.getInverse())
+        if (t.getInverse() || (t.getCentered() && pad))
           return;
-        if (!((stage == 1 && !f.adjoint) || (stage == 2 && f.adjoint)))
-          return;
-        if (stage == 1)
+        if (!f.adjoint && (stage == 1 || (stage == 0 && !pad))) {
           fft = t;
-        else if (t.getAxes() != fft.getAxes())
+          stage = 2;
+        } else if (f.adjoint && stage == 2 && t.getAxes() == fft.getAxes() &&
+                   t.getCentered() == fft.getCentered()) {
+          stage = 3;
+        } else {
           return;
-        ++stage;
+        }
       } else if (auto m = dyn_cast<MixOp>(f.op)) {
         if (stage != 2 || mix || !middle.empty() || !m.getPacked())
           return;
         mix = m;
       } else if (isa<MultiplyOp>(f.op)) {
+        if (stage == 3 && !pad)
+          stage = 4;
         if (stage == 0)
           right.push_back(f);
         else if (stage == 2 && !mix)
@@ -146,14 +156,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         return;
       }
     }
-    if (stage != 4)
+    if (!fft || !(stage == 4 || (stage == 3 && !pad)))
       return;
+    bool centred = fft.getCentered();
 
     // The transform is over the last `spatial` axes of the padded data.
     // Before them: the coefficients the matrix mixes, where there is one,
     // and before those the axis a multiplication makes and its adjoint sums
     // (the coils), where the image has fewer axes than the padded data.
-    unsigned rank = pad.getType().getCodomain().getRank();
+    unsigned rank = fft.getType().getCodomain().getRank();
     ArrayRef<int64_t> axes = fft.getAxes();
     unsigned d = axes.size();
     if (d < 2 || d > 3 || rank < d)
@@ -168,8 +179,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       return;
     bool coils = rank == image + 1;
     bool rows = static_cast<bool>(mix);
-    if (image != d + (rows ? 1 : 0))
+    // One more axis in front of the image's: items (frames, contrasts)
+    // that go through one after the other, each with its own weights where
+    // a weight has that axis.
+    if (image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
       return;
+    bool items = image == d + (rows ? 1 : 0) + 1;
     if (rows && mix.getAxis() != rank - d - 1)
       return;
     unsigned lead = rank - d;
@@ -250,12 +265,28 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (changes(right) != coils || changes(left) != coils || changes(middle))
       return;
 
-    SmallVector<int> small, large;
+    // The sizes: from the pad's operands (index arguments of the function)
+    // where there is one, and otherwise the image's own, read off the
+    // input; the number of coils off the weights that make that axis.
+    unsigned in = argumentOf(apply.getInput());
+    SmallVector<std::string> small(rank), large(rank);
     for (unsigned k = 0; k < rank; ++k) {
-      small.push_back(argumentOf(pad.getSizes()[k]));
-      large.push_back(argumentOf(pad.getSizes()[rank + k]));
-      if (small.back() < 0 || large.back() < 0)
-        return;
+      if (pad) {
+        int a = argumentOf(pad.getSizes()[k]), b = argumentOf(pad.getSizes()[rank + k]);
+        if (a < 0 || b < 0)
+          return;
+        small[k] = "a" + std::to_string(a);
+        large[k] = "a" + std::to_string(b);
+      } else if (coils && k == 0) {
+        for (const Pointwise &p : R)
+          if (p.rank == rank)
+            small[k] = large[k] = "z" + std::to_string(p.arg) + "_0";
+        if (small[k].empty())
+          return;
+      } else {
+        small[k] = large[k] =
+            "z" + std::to_string(in) + "_" + std::to_string(k - (coils ? 1 : 0));
+      }
     }
 
     std::error_code ec;
@@ -271,13 +302,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     };
 
     os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n"
-       << "#include \"lines.cuh\"\n#include \"lines_sizes.h\"\n\n"
-       << "#include <cuda_runtime.h>\n\n"
+       << "#include \"lines.cuh\"\n\n"
        << "using namespace mrlang_lines;\n\nnamespace " << name << "_ns {\n\n";
 
     // What the passes of one coil and one coefficient are handed.
     os << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tcplx* buf[2];\n"
-       << "\tsize_t n[3];\n\tunsigned P[3];\n\tunsigned count;\n\tsize_t apart;\n"
+       << "\tsize_t n[3];\n\tunsigned P[3];\n\tLength len[3];\n\tunsigned count;\n"
+       << "\tsize_t apart;\n"
        << "\tfloat scale;\n";
     SmallVector<unsigned> seen;
     auto each = [&](ArrayRef<Pointwise> ps, auto fnc) {
@@ -309,14 +340,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // transform; beyond the image's length a line is zero, which the pass
     // itself supplies.
     os << "struct In {\n\tRun r;\n\tcplx* out;\n"
-       << "\t__device__ cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
+       << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
     each(R, apply1);
     os << "\t\treturn v;\n\t}\n"
-       << "\t__device__ void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
+       << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
 
     if (!rows) {
       os << "struct Mid {\n\tRun r;\n"
-         << "\t__device__ cplx mid(size_t g, cplx v) const\n\t{\n";
+         << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const\n\t{\n";
       each(M, apply1);
       os << "\t\treturn v;\n\t}\n};\n\n";
     } else {
@@ -324,7 +355,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       // hi) at lo + hi (hi + 1) / 2, a block of the grid apart, the lower
       // triangle its conjugate.  Each entry is read once.
       os << "struct Mid {\n\tRun r;\n\tsize_t block;\n"
-         << "\t__device__ void mix(size_t g, cplx* v) const\n\t{\n"
+         << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
          << "\t\tcplx o[MRLANG_LINES_MOST];\n\n"
          << "\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\to[c] = czero();\n\n"
          << "\t\tfor (unsigned hi = 0; hi < r.count; hi++)\n"
@@ -346,14 +377,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     }
 
     os << "struct Out {\n\tRun r;\n\tconst cplx* in;\n"
-       << "\t__device__ cplx load(size_t g) const { return in[g]; }\n"
-       << "\t__device__ void store(size_t g, cplx v) const\n\t{\n";
+       << "\tMRLANG_DEVICE cplx load(size_t g) const { return in[g]; }\n"
+       << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
        << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n};\n\n";
 
-    // The passes, per compiled length.  Along axis i the data read is
-    // (P0 .. P(i-1), n(i) .. n(d-1)) and the data written has P(i) there.
+    // The passes.  Along axis i the data read is (P0 .. P(i-1), n(i) ..
+    // n(d-1)) and the data written has P(i) there.
     std::string nx = "r.n[" + std::to_string(d - 1) + "]";
     for (unsigned i = 0; i + 1 < d; ++i) {
       std::string S = i + 2 == d ? nx : "r.n[1] * r.n[2]";
@@ -364,51 +395,42 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       } else {
         count = "(size_t)r.P[0]";
         Oin = nx + " * r.n[1]";
-        Oout = nx + " * P";
+        Oout = nx + " * r.P[1]";
       }
       std::string from = i == 0 ? "" : "r.buf[" + std::to_string(i - 1) + "]";
       std::string to = "r.buf[" + std::to_string(i) + "]";
-      os << "template <unsigned P>\nbool in" << i
-         << "(const Run& r, cudaStream_t s)\n{\n"
+      std::string len = "r.len[" + std::to_string(i) + "]";
+      std::string P = "r.P[" + std::to_string(i) + "]";
+      os << "bool in" << i << "(const Run& r, cudaStream_t s)\n{\n"
          << "\tGeom m = { " << nx << ", " << S << ", " << Oin << ", " << S
-         << ", " << Oout << ", (unsigned)r.n[" << i << "], P };\n";
+         << ", " << Oout << ", (unsigned)r.n[" << i << "], " << P << " };\n";
       if (i == 0)
-        os << "\treturn pass_in<P>(m, In{ r, " << to << " }, s, " << count << ");\n}\n\n";
+        os << "\treturn pass(m, " << len << ", In{ r, " << to << " }, s, " << count << ", true);\n}\n\n";
       else
-        os << "\treturn plain_in(P, m, Plain{ " << from << ", " << to << " }, s, "
-           << count << ");\n}\n\n";
-      os << "template <unsigned P>\nbool out" << i
-         << "(const Run& r, cudaStream_t s)\n{\n"
+        os << "\treturn pass(m, " << len << ", Plain{ " << from << ", " << to << " }, s, "
+           << count << ", true);\n}\n\n";
+      os << "bool out" << i << "(const Run& r, cudaStream_t s)\n{\n"
          << "\tGeom m = { " << nx << ", " << S << ", " << Oout << ", " << S
-         << ", " << Oin << ", P, (unsigned)r.n[" << i << "] };\n";
+         << ", " << Oin << ", " << P << ", (unsigned)r.n[" << i << "] };\n";
       if (i == 0)
-        os << "\treturn pass_out<P>(m, Out{ r, " << to << " }, s, " << count << ");\n}\n\n";
+        os << "\treturn pass(m, " << len << ", Out{ r, " << to << " }, s, " << count << ", false);\n}\n\n";
       else
-        os << "\treturn plain_out(P, m, Plain{ " << to << ", " << from << " }, s, "
-           << count << ");\n}\n\n";
+        os << "\treturn pass(m, " << len << ", Plain{ " << to << ", " << from << " }, s, "
+           << count << ", false);\n}\n\n";
     }
-    os << "template <unsigned P>\nbool mid(const Run& r, cudaStream_t s)\n{\n"
-       << "\tsize_t lines = (size_t)r.P[0]" << (d == 3 ? " * r.P[1]" : "") << ";\n";
+    os << "bool mid(const Run& r, cudaStream_t s)\n{\n"
+       << "\tsize_t lines = (size_t)r.P[0]" << (d == 3 ? " * r.P[1]" : "") << ";\n"
+       << "\tOuter outer = { { r.len[0], r.len[1] }, " << d - 1 << ", "
+       << (centred ? 1 : 0) << " };\n";
+    std::string last = "r.len[" + std::to_string(d - 1) + "]";
     if (rows)
-      os << "\treturn pass_mixed<P>(r.buf[" << d - 2 << "], lines, " << nx
-         << ", r.count, r.apart, Mid{ r, lines * P }, s);\n}\n\n";
+      os << "\treturn pass_mixed(r.buf[" << d - 2 << "], lines, " << nx
+         << ", r.count, r.apart, " << last << ", outer, Mid{ r, lines * r.P["
+         << d - 1 << "] }, s);\n}\n\n";
     else
-      os << "\treturn pass_inner<P>(r.buf[" << d - 2 << "], lines, " << nx
-         << ", Mid{ r }, s);\n}\n\n";
-
-    os << "struct Entry {\n\tunsigned n;\n";
-    for (unsigned i = 0; i + 1 < d; ++i)
-      os << "\tbool (*in" << i << ")(const Run&, cudaStream_t);\n"
-         << "\tbool (*out" << i << ")(const Run&, cudaStream_t);\n";
-    os << "\tbool (*mid)(const Run&, cudaStream_t);\n};\n\n"
-       << "#define MRLANG_LINES_ENTRY(n) { n, ";
-    for (unsigned i = 0; i + 1 < d; ++i)
-      os << "in" << i << "<n>, out" << i << "<n>, ";
-    os << "mid<n> },\n"
-       << "const Entry table[] = { MRLANG_LINES_SIZES(MRLANG_LINES_ENTRY) };\n\n"
-       << "const Entry* entry(size_t n)\n{\n\tfor (const Entry& e : table)\n"
-       << "\t\tif (e.n == n)\n\t\t\treturn &e;\n\treturn nullptr;\n}\n\n"
-       << "} // namespace\n\n";
+      os << "\treturn pass_inner(r.buf[" << d - 2 << "], lines, " << nx << ", "
+         << last << ", outer, Mid{ r }, s);\n}\n\n";
+    os << "} // namespace\n\n";
 
     // The kernel, with the arguments of the function it stands for: a
     // memref is two pointers, an offset, its sizes and its strides.
@@ -427,30 +449,47 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         os << "int64_t a" << a;
       }
     }
-    unsigned in = argumentOf(apply.getInput());
     unsigned out = type.getNumInputs() - 1;
     os << ")\n{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
     for (unsigned i = 0; i < d; ++i)
-      os << "\tr.n[" << i << "] = (size_t)a" << small[lead + i] << ";\n"
-         << "\tr.P[" << i << "] = (unsigned)a" << large[lead + i] << ";\n";
+      os << "\tr.n[" << i << "] = (size_t)" << small[lead + i] << ";\n"
+         << "\tr.P[" << i << "] = (unsigned)" << large[lead + i] << ";\n";
     for (unsigned i = d; i < 3; ++i)
       os << "\tr.n[" << i << "] = 1;\n\tr.P[" << i << "] = 1;\n";
     os << "\n";
+    os << "\tif (";
     for (unsigned i = 0; i < d; ++i)
-      os << "\tconst Entry* e" << i << " = entry(r.P[" << i << "]);\n";
-    os << "\n\tif (";
-    for (unsigned i = 0; i < d; ++i)
-      os << (i ? " || " : "") << "(nullptr == e" << i << ")";
-    os << ")\n\t\treturn 1;\n\n"
+      os << (i ? " || " : "") << "!length_of(r.P[" << i << "], &r.len[" << i
+         << "]) || (0 == tile_of(r.P[" << i << "]))";
+    os << ")\n\t\treturn 1;\n\n";
+    for (unsigned i = d; i < 3; ++i)
+      os << "\tr.len[" << i << "] = r.len[0];\n";
+    os << "\n"
        << "\tconst size_t V = r.n[0] * r.n[1] * r.n[2];\n"
        << "\tconst size_t W = (size_t)r.P[0] * r.P[1] * r.P[2];\n"
        << "\tconst size_t A = (size_t)r.P[0] * r.n[1] * r.n[2];\n"
        << "\tconst size_t B = " << (d == 3 ? "(size_t)r.P[0] * r.P[1] * r.n[2]" : "A") << ";\n"
-       << "\tconst size_t coils = " << (coils ? "(size_t)a" + std::to_string(small[0]) : std::string("1")) << ";\n"
-       << "\tconst size_t count = " << (rows ? "(size_t)a" + std::to_string(small[lead - 1]) : std::string("1")) << ";\n"
+       << "\tconst size_t coils = " << (coils ? "(size_t)" + small[0] : std::string("1")) << ";\n"
+       << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - 1] : std::string("1")) << ";\n"
+       << "\tconst size_t items = "
+       << (items ? "(size_t)" + small[coils ? 1 : 0] : std::string("1")) << ";\n"
        << "\tcudaStream_t s = stream();\n\n";
+    // The kernels index a weight by the place in the grid: its axes along
+    // the transformed ones must be whole (not of size one, broadcast).
+    auto whole = [&](const Pointwise &p, const char *sizes) {
+      for (unsigned i = 0; i < d; ++i)
+        os << "\tif ((size_t)z" << p.arg << "_" << p.rank - d + i << " != (size_t)"
+           << sizes << "[" << i << "])\n\t\treturn 1;\n";
+    };
+    each(R, [&](const Pointwise &p) { whole(p, "r.n"); });
+    each(L, [&](const Pointwise &p) { whole(p, "r.n"); });
+    each(M, [&](const Pointwise &p) { whole(p, "r.P"); });
     if (rows)
-      os << "\tif (count > MRLANG_LINES_MOST)\n\t\treturn 1;\n\n";
+      whole(K, "r.P");
+    os << "\n";
+    if (rows)
+      os << "\tif ((count > MRLANG_LINES_MOST) || (shared_of(r.P[" << d - 1
+         << "], (unsigned)count) > MRLANG_LINES_SHARED))\n\t\treturn 1;\n\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * A * count);\n"
        << "\tcplx* second = " << (d == 3 ? "(cplx*)scratch(1, sizeof(cplx) * B * count)" : "first") << ";\n\n"
        << "\tif ((nullptr == first) || (nullptr == second))\n\t\treturn 2;\n\n"
@@ -459,7 +498,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tr.scale = 1.f / (float)W;\n\tr.count = (unsigned)count;\n"
        << "\tr.apart = B;\n\n";
     if (coils)
-      os << "\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count, s))\n\t\treturn 3;\n\n";
+      os << "\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count * items, s))\n\t\treturn 3;\n\n";
 
     // Where the weights of one coil and one coefficient start: a weight's
     // axes before the transformed ones are the last of the data's, and one
@@ -471,16 +510,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       for (unsigned k = 0; k < before; ++k) {
         unsigned axis = lead - before + k; // of the data
         bool isCoil = coils && axis == 0;
-        if (!isCoil && !perRow)
+        bool isItem = items && axis == (coils ? 1u : 0u);
+        if (!isCoil && !isItem && !perRow)
           continue;
         os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
-           << (isCoil ? "c" : "b") << ") * t" << p.arg << "_" << k;
+           << (isCoil ? "c" : isItem ? "f" : "b") << ") * t" << p.arg << "_" << k;
       }
       os << ";\n";
     };
-    os << "\tbool ok = true;\n\n\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
+    os << "\tbool ok = true;\n\n\tfor (size_t f = 0; ok && (f < items); f++)\n"
+       << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.src = src + b * V;\n"
+       << "\t\t\tr.src = src + (f * count + b) * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
@@ -489,9 +530,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         point(p, true);
       }
     });
-    os << "\t\t\tok = e0->in0(r, s)";
+    os << "\t\t\tok = in0(r, s)";
     if (d == 3)
-      os << " && e1->in1(r, s)";
+      os << " && in1(r, s)";
     os << ";\n\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
        << "\t\t\t(void)b;\n"
        << "\t\t\tr.buf[0] = first;\n\t\t\tr.buf[1] = second;\n";
@@ -505,9 +546,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (rows)
       os << "\t\t\tr.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg
          << " + o" << K.arg << ";\n";
-    os << "\t\t\tok = e" << d - 1 << "->mid(r, s);\n\t\t}\n\n"
+    os << "\t\t\tok = mid(r, s);\n\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.dst = dst + b * V;\n"
+       << "\t\t\tr.dst = dst + (f * count + b) * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {
@@ -518,8 +559,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     });
     os << "\t\t\tok = ";
     if (d == 3)
-      os << "e1->out1(r, s) && ";
-    os << "e0->out0(r, s);\n\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+      os << "out1(r, s) && ";
+    os << "out0(r, s);\n\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
   }
 };
 

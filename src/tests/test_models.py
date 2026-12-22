@@ -10,6 +10,7 @@ import re
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _epg
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 BOUNDS = {"T1": (100.0, 4000.0), "T2": (5.0, 500.0), "B1": (0.3, 2.0)}
@@ -395,9 +396,12 @@ def test_a_short_block_is_a_hard_pulse():
     block = mr.PulseShape(torch.ones(4), 1e-6)
     for TR in (12.0, torch.linspace(9, 14, 30)):
         plain, shaped = (
-            mr.MRF(flips, TR, TI=20.0, phases=phases, shape=s) for s in (None, block)
+            mr.MRF(flips, TR, TI=20.0, phases=phases, shape=s, **GEOMETRY)
+            for s in (None, block)
         )
-        for more in ({}, {"B0": B0}):
+        moving = {"velocity": torch.linspace(-0.004, 0.006, 9)}
+        damped = {"D": torch.linspace(0.5, 3.0, 9)}
+        for more in ({}, {"B0": B0}, moving, damped, {"B0": B0, **moving, **damped}):
             assert rel(shaped(T1, T2, B1, **more), plain(T1, T2, B1, **more)) < 2e-6
 
 
@@ -421,9 +425,6 @@ def test_shaped_pulses_are_checked():
         mr.MRF([10.0], 10.0, shape=shape).tables  # noqa: B018
     with pytest.raises(ValueError, match="full turn"):
         mr.Train().pulse(7.0, 0.0, lopsided())
-    with pytest.raises(NotImplementedError, match="diffusion"):
-        s = mr.MRF([10.0], 10.0, shape=lopsided(), **GEOMETRY)
-        s(T1=1000.0, T2=80.0, D=1.0)
 
 
 @pytest.mark.parametrize("which", ["fse", "mrf", "mrf-lengths"])
@@ -1023,6 +1024,7 @@ def design(name):
 
         def make(flip, phases, TR, TI, efficiency):
             slices = dict(shape=lopsided(), slice_samples=3, slice_extent=1.2)
+            slices |= GEOMETRY
             return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **slices)
 
     if name == "one axis":
@@ -1037,9 +1039,9 @@ def tissue_with(what, n):
     if what == "field":
         maps |= {"B0": torch.linspace(-9, 14, n)}
         maps |= {"inv_efficiency": torch.linspace(0.8, 1.0, n)}
-    if what == "diffusion":
+    if "diffusion" in what:
         maps |= {"D": torch.linspace(0.5, 3.0, n)}
-    if what == "flow":
+    if "flow" in what:
         maps |= {"B0": torch.linspace(-9, 14, n)}
         maps |= {"velocity": torch.linspace(-0.004, 0.006, n)}
     if "pool" in what:
@@ -1057,13 +1059,47 @@ POOLED = ("pool B", "bound pool", "both pools")
 STEPS = {"fse": (1.0, 1.0, 0.05, 2.0, 1.0), "mrf": (1.0, 1.0, 0.1, 2.0, 0.02)}
 
 
+WHATS = ("", "field", "diffusion", "flow", "flow and diffusion", *POOLED)
+
+
+def fenced(table):
+    """The same table with numbers around it that no result survives."""
+    n, room = table.numel(), 1024
+    fill = float("nan") if table.is_floating_point() else 1 << 24
+    held = table.new_full((n + 2 * room,), fill)
+    inside = held[room : room + n].view(table.shape)
+    return inside.copy_(table)
+
+
+@pytest.mark.parametrize("what", WHATS)
+@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernels_stay_inside_their_tables(device, name, what, monkeypatch):
+    make, numbers = design(name)
+    maps = {k: v.to(device) for k, v in tissue_with(what, 21).items()}
+    wrt = ("T1", "T2", "B1")
+
+    def everything():
+        leaves = [x.clone().requires_grad_(name != "one axis") for x in numbers]
+        y = make(*leaves)(**maps)
+        yield y.detach()
+        yield make(*numbers).derivatives(*wrt, **maps)
+        if name != "one axis":
+            yield from torch.autograd.grad(y.abs().square().sum(), leaves)
+
+    want = list(everything())
+    on, across = _epg.Tables.on, _epg.Tables.profile_on
+    monkeypatch.setattr(_epg.Tables, "on", lambda *a: tuple(fenced(t) for t in on(*a)))
+    monkeypatch.setattr(_epg.Tables, "profile_on", lambda *a: fenced(across(*a)))
+    for got, was in zip(everything(), want, strict=True):
+        assert torch.equal(got, was)
+
+
 @pytest.mark.parametrize("order", ["signal", "derivatives"])
-@pytest.mark.parametrize("what", ["", "field", "diffusion", "flow", *POOLED])
+@pytest.mark.parametrize("what", WHATS)
 @pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_the_sequence(device, name, what, order):
-    if name == "shaped" and what in ("diffusion", "flow"):
-        pytest.skip(f"{what} does not go with shaped pulses")
     make, numbers = design(name)
     n = 21
     maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
@@ -1071,7 +1107,7 @@ def test_gradients_by_the_sequence(device, name, what, order):
     if "pool" in what:
         more = "poolB_exchange" if "B" in what else "bound_exchange"
         wrt, scale = (*wrt, "B0", more), [*scale, 10.0, 10.0]
-    if what == "flow":
+    if "flow" in what:
         wrt, scale = (*wrt, "velocity"), [*scale, 0.02]
     scale = torch.tensor(scale, device=device)[:, None, None]
 
@@ -1342,6 +1378,14 @@ def test_flow_is_that_of_moving_spins(pulses, states, device):
     assert rel(got[:, 2], slope.to(torch.complex64)) < 1e-4
 
 
+@pytest.mark.filterwarnings("error")
+def test_a_train_takes_tensors_without_a_warning():
+    x = torch.tensor(0.5, requires_grad=True)
+    train = mr.Train().invert(x).wait(x).pulse(x, x).dephase(1, (x, x)).sample(x)
+    assert all(leaf is x for leaf in train.leaves)
+    assert [e[1] for e in train.events] == [0.5, 0.5, 0.5, 1, 0.5, 0.5]
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_how_a_gradient_is_played(device):
     """By first moments and durations, also of balanced gradients."""
@@ -1381,16 +1425,86 @@ def test_gradients_by_how_a_gradient_is_played(device):
         assert float((leaves[i].grad * d).sum()) == pytest.approx(want, rel=2e-3)
 
 
+def damped_orders(pulses, T1, T2, B0, D, velocity, wait, orders=24):
+    """The signal after each pulse and, a gradient later, at the end of its
+    interval, from complex states: F+, F- (conjugate) and Z of every order."""
+    k = torch.arange(orders, dtype=torch.float64)
+    square, turn = WINDING**2 * D * 1e-9 * wait, velocity * k * WINDING * wait
+    F = torch.zeros((3, orders), dtype=torch.complex128)
+    F[2, 0] = 1
+    longitudinal = torch.exp(-square * k**2 + 1j * turn) * math.exp(-1e3 * wait / T1)
+    transverse = torch.exp(-square * (k**2 + k + 1 / 3)) * math.exp(-1e3 * wait / T2)
+    field = 2 * math.pi * B0 * wait
+    out = []
+    for flip, phase in pulses:
+        c, s = math.cos(flip / 2) ** 2, math.sin(flip / 2) ** 2
+        half, axis = math.sin(flip), complex(math.cos(phase), math.sin(phase))
+        R = torch.tensor(
+            [
+                [c, axis**2 * s, -1j * axis * half],
+                [axis.conjugate() ** 2 * s, c, 1j * axis.conjugate() * half],
+                [-0.5j * axis.conjugate() * half, 0.5j * axis * half, math.cos(flip)],
+            ],
+            dtype=torch.complex128,
+        )
+        F = R @ F
+        out.append(F[0, 0])
+        up = transverse * torch.exp(1j * turn)
+        F = torch.stack(
+            [
+                F[0] * up * complex(math.cos(field), -math.sin(field)),
+                F[1] * up * complex(math.cos(field), math.sin(field)),
+                F[2] * longitudinal,
+            ]
+        )
+        F[2, 0] += 1 - math.exp(-1e3 * wait / T1)
+        plus, minus = F[0].clone(), F[1].clone()
+        F[0, 1:], F[0, 0] = plus[:-1], minus[1].conj()
+        F[1, :-1], F[1, -1] = minus[1:], 0
+    return torch.stack(out)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("states", [24, 40])
+def test_flow_with_diffusion(states, device):
+    g = torch.Generator().manual_seed(8)
+    pulses = (torch.rand((20, 2), generator=g) * torch.tensor([2.5, 6.0])).tolist()
+    train = mr.Train()
+    for flip, phase in pulses:
+        train.pulse(flip, phase).sample().wait(8e-3).dephase(1)
+    geometry = dict(crusher_dephasing_rad=2.0, voxel_size_m=1e-3)
+    sequence = mr.EPGSequence(train, states=states, **geometry)
+    maps = {
+        "T1": torch.full((3,), 800.0),
+        "T2": torch.full((3,), 80.0),
+        "B0": torch.tensor([0.0, 20.0, -30.0]),
+        "D": torch.tensor([3.0, 0.5, 2.0]),
+        "velocity": torch.tensor([0.02, 0.0, -0.05]),
+    }
+    names = ("T1", "T2", "D", "velocity")
+    on = {k: v.to(device) for k, v in maps.items()}
+    M = sequence.operator((3,), *names, known={"B0": on["B0"]})
+    got = M._simulate(M.initial(1.0, **{k: on[k] for k in names}), True).cpu()
+
+    def reference(**moved):
+        each = zip(*({**maps, **moved}[k].tolist() for k in maps), strict=True)
+        out = [damped_orders(pulses, *v, 8e-3, states) for v in each]
+        return torch.stack(out, 1)
+
+    assert rel(got[:, -1], reference().to(torch.complex64)) < 2e-5
+    for i, name in ((2, "D"), (3, "velocity")):
+        h, x = 1e-5, maps[name].double()
+        slope = (reference(**{name: x + h}) - reference(**{name: x - h})) / (2 * h)
+        assert rel(got[:, i], slope.to(torch.complex64)) < 1e-4
+
+
 def test_what_does_not_go_with_flow():
     one = torch.ones(1)
     geometry = dict(crusher_dephasing_rad=2.0, voxel_size_m=1e-3)
     with pytest.raises(ValueError, match="crusher_dephasing_rad"):
         mr.MRF([10.0], 12.0)(800 * one, 80 * one, velocity=one)
-    for more in ("D", "T2prime"):
-        with pytest.raises(NotImplementedError, match="flow together"):
+    for more in ("T2prime", "bound_fraction"):
+        with pytest.raises(NotImplementedError, match="flow "):
             mr.MRF([10.0], 12.0, **geometry)(
                 800 * one, 80 * one, velocity=one, **{more: one}
             )
-    shaped = mr.MRF([10.0], 12.0, shape=mr.PulseShape.sinc(1.0), **geometry)
-    with pytest.raises(NotImplementedError, match="flow with shaped"):
-        shaped(800 * one, 80 * one, velocity=one)

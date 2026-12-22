@@ -92,29 +92,29 @@ __device__ __forceinline__ int64_t place(const Layout &l, int64_t i) {
 }
 
 /// c = t / max(|w|, t): shrinking w by t leaves (1 - c) w.
-__global__ void k_shrink(cx *z, float t, Layout l) {
+__global__ void k_shrink(cx *z, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
-    float m = 0;
-    JOINT(o, l) m += square<float>(z[at + o]);
-    const float c = t / fmaxf(sqrtf(m), t);
+    real m = 0;
+    JOINT(o, l) m += square<real>(z[at + o]);
+    const real c = t / fmax(sqrt(m), t);
     JOINT(o, l) z[at + o] = (1 - c) * z[at + o];
   }
 }
 
 /// See Cpu::shrink.
-__global__ void k_shrink_split(Relaxed w, float k, float t, Layout l) {
+__global__ void k_shrink_split(Relaxed w, real k, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
-    float m = 0;
+    real m = 0;
     JOINT(o, l) {
       const cx a = w(at + o);
       w.u[at + o] = a;
-      m += square<float>(a);
+      m += square<real>(a);
     }
-    const float c = t / fmaxf(sqrtf(m), t);
+    const real c = t / fmax(sqrt(m), t);
     JOINT(o, l) {
       const cx a = w.u[at + o];
       w.z[at + o] = (1 - k * c) * a;
@@ -124,22 +124,22 @@ __global__ void k_shrink_split(Relaxed w, float k, float t, Layout l) {
 }
 
 /// See Cpu::tangent.
-__global__ void k_tangent(float2 *z, const float2 *p, float t, Layout l) {
+__global__ void k_tangent(cx *z, const cx *p, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
-    float m = 0, d = 0;
+    real m = 0, d = 0;
     JOINT(o, l) {
-      float2 a = p[at + o], b = z[at + o];
+      cx a = p[at + o], b = z[at + o];
       m += a.x * a.x + a.y * a.y;
       d += a.x * b.x + a.y * b.y;
     }
-    const float size = sqrtf(m);
-    d = size > t ? t / size * d / m : 0.0f;
-    m = size > t ? 1 - t / size : 0.0f;
+    const real size = sqrt(m);
+    d = size > t ? t / size * d / m : real(0);
+    m = size > t ? 1 - t / size : real(0);
     JOINT(o, l) {
-      float2 a = p[at + o], b = z[at + o];
-      z[at + o] = make_float2(m * b.x + d * a.x, m * b.y + d * a.y);
+      cx a = p[at + o], b = z[at + o];
+      z[at + o] = {m * b.x + d * a.x, m * b.y + d * a.y};
     }
   }
 }
@@ -151,7 +151,7 @@ struct Turn {
 };
 
 /// out[i] = in[(i - shift) mod shape]
-__global__ void k_roll(const float2 *in, float2 *out, Turn r, int64_t n) {
+__global__ void k_roll(const cx *in, cx *out, Turn r, int64_t n) {
   EACH(i, n) {
     int64_t rest = i, a = 0, b = 0;
     for (int k = r.rank - 1; k >= 0; --k) {
@@ -177,7 +177,7 @@ struct Cuda : Passes<Cuda> {
   }
 
   dim3 blocks(int64_t n) const { return dim3(static_cast<unsigned>(grid(n))); }
-  static float2 *c(void *p) { return static_cast<float2 *>(p); }
+  static cx *c(void *p) { return static_cast<cx *>(p); }
   double *at(int slot) const { return scalars + slot * PARTS; }
 
   template <class P>
@@ -204,17 +204,17 @@ struct Cuda : Passes<Cuda> {
   void same(int from, int to) {
     cudaMemcpyAsync(at(to), at(from), PARTS * sizeof(double), cudaMemcpyDeviceToDevice, stream);
   }
-  void zero(void *out, int64_t n) { cudaMemsetAsync(out, 0, n * sizeof(float2), stream); }
+  void zero(void *out, int64_t n) { cudaMemsetAsync(out, 0, n * sizeof(cx), stream); }
 
   void shrink(void *z, double t, const Layout &l) {
-    k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), float(t), l);
+    k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l);
   }
   void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, ahead ? 2.0f : 1.0f,
-                                                                        float(t), l);
+    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, ahead ? real(2) : real(1),
+                                                                        real(t), l);
   }
   void tangent(void *z, void *point, double t, const Layout &l) {
-    k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(c(z), c(point), float(t), l);
+    k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(c(z), c(point), real(t), l);
   }
   int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t,
                void *room) {
@@ -240,8 +240,8 @@ struct Cuda : Passes<Cuda> {
       r.into[k] = into[k];
       n *= shape[k];
     }
-    k_roll<<<blocks(n), WIDTH, 0, stream>>>(static_cast<const float2 *>(in),
-                                            static_cast<float2 *>(out), r, n);
+    k_roll<<<blocks(n), WIDTH, 0, stream>>>(static_cast<const cx *>(in),
+                                            static_cast<cx *>(out), r, n);
   }
 };
 
@@ -286,6 +286,11 @@ EXPORT int64_t mrlang_cuda_fista(Fista *f, void *scalars, void *stream) {
 EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(admm(v, *f));
+}
+
+EXPORT int64_t mrlang_cuda_gauss_newton(Newton *f, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(gauss_newton(v, *f));
 }
 
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }

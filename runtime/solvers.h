@@ -540,7 +540,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
       if (soft) {
         // Everything in one pass, with the next iteration's z - u.
         s.behind = s.forward && !f.residuals;
-        v.shrink(Relaxed{(cx *)u, (cx *)z, (cx *)gx, float(of_u), float(of_z), float(a)}, s.behind, t,
+        v.shrink(Relaxed{(cx *)u, (cx *)z, (cx *)gx, real(of_u), real(of_z), real(a)}, s.behind, t,
                  s.prox->layout);
       } else {
         v.absorb(u, z, gx, of_u, of_z, a, s.size); // u = of_u u + of_z z + a gx;  z = u
@@ -594,6 +594,120 @@ template <class V> int64_t admm(V &v, Admm &f) {
   }
   f.rho = rho;
   return i;
+}
+
+// --- Gauss-Newton ------------------------------------------------------------------
+
+/// The products with the derivative J of a model at one point: J^H E^H E J and
+/// J^H.  `inverse`, or null, is a preconditioner for the first.
+struct Point {
+  Program normal, adjoint;
+  const Program *inverse;
+};
+
+/// The model at the unknowns in buffer x, its images to buffer `images`; with
+/// `derivative`, points[point] too.
+using Evaluate = int (*)(void *context, int32_t point, int32_t x, int32_t derivative);
+/// points[point].inverse for a damping of lam.
+using Prepare = int (*)(void *context, int32_t point, double lam);
+
+struct Newton {
+  const Program *encoding; // E^H E on the images, or null for none
+  Point *points;           // two; one is used where every step is taken
+  Evaluate evaluate;
+  Prepare prepare; // or null
+  Monitor monitor; // or null
+  void *context;
+  int64_t n, m, iters, cg_iters, cg_check; // n unknowns, m entries of images
+  const double *weights;                   // lam of every step
+  double cg_tol, damping, energy;          // |y|^2
+  int32_t x, centre;    // centre: x0 of lam |x - x0|^2, or -1 for zero
+  int32_t held;         // damped: the right-hand side while a step is tried
+  int32_t images, normal_images; // the same buffer without an encoding
+  int32_t data;         // E^H y
+  int32_t z;            // see System
+  int32_t taken;        // on return, how many steps were
+};
+
+/// min_x |E M(x) - y|^2 + lam |x - x0|^2 in the image domain.  With no damping
+/// every step is taken: BART's irgnm (src/iter/italgos.c), whose lam falls from
+/// step to step.  With it (Levenberg and Marquardt) a step that would raise
+/// the cost is not taken, and the next is shorter.  Returns the steps tried, or
+/// -1 when a host step failed.
+template <class V> int64_t gauss_newton(V &v, Newton &f) {
+  auto at = [&](int32_t k) { return k < 0 ? nullptr : f.points[0].normal.buffers[k]; };
+  const bool damped = f.damping > 0;
+  // The cost at buffer x, and with `derivative` the right-hand side in CG_R.
+  auto look = [&](int32_t point, int32_t x, double lam, bool derivative, double &cost) {
+    if (f.evaluate(f.context, point, x, derivative))
+      return 1;
+    if (f.encoding && apply(v, *f.encoding, f.images, f.normal_images))
+      return 1;
+    v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
+    if (derivative && apply(v, f.points[point].adjoint, f.normal_images, CG_R))
+      return 1;
+    if (lam != 0) // without a derivative CG_R is of no more use
+      v.pull(at(x), at(f.centre), at(CG_R), lam, S1, f.n);
+    if (damped) {
+      double s[2] = {};
+      v.read(S0, lam != 0 ? 2 : 1, s);
+      cost = s[0] + f.energy + lam * s[1];
+    }
+    return 0;
+  };
+  int32_t point = 0;
+  double cost = 0, mu = 0;
+  f.taken = 0;
+  if (f.iters < 1)
+    return 0;
+  if (look(point, f.x, f.weights[0], true, cost))
+    return -1;
+  if (damped) { // relative to the size of the operator
+    if (apply(v, f.points[point].normal, CG_R, CG_Q))
+      return -1;
+    v.overlap(at(CG_R), at(CG_Q), S2, f.n);
+    v.norm(at(CG_R), S3, f.n);
+    double s[2];
+    v.read(S2, 2, s);
+    mu = s[1] > 0 ? f.damping * s[0] / s[1] : 0;
+  }
+  for (int64_t i = 0; i < f.iters; ++i) {
+    const bool last = i + 1 == f.iters;
+    const double lam = f.weights[i] + mu;
+    if (damped)
+      v.combine(false, 1, at(CG_R), at(f.held), f.n);
+    if (f.prepare && f.prepare(f.context, point, lam))
+      return -1;
+    const Point &here = f.points[point];
+    const System K = {&here.normal, nullptr, 0, 0.0, lam, -1, f.z, here.inverse};
+    v.combine(false, 0, at(CG_X), at(CG_X), f.n);
+    if (cg(v, K, f.n, false, f.cg_tol, f.cg_iters, f.cg_check) < 0)
+      return -1;
+    if (!damped) {
+      v.combine(true, 1, at(CG_X), at(f.x), f.n);
+      ++f.taken;
+      if (!last && look(point, f.x, f.weights[i + 1], true, cost))
+        return -1;
+    } else {
+      const int32_t trial = CG_P; // free between two solves
+      double other = 0;
+      v.gap(at(f.x), at(CG_X), nullptr, 1, at(trial), f.n);
+      if (look(1 - point, trial, f.weights[i], !last, other))
+        return -1;
+      // The misfit is a difference of large numbers: allow for rounding.
+      if (other <= cost + 1e-6 * f.energy) {
+        v.combine(false, 1, at(trial), at(f.x), f.n);
+        point = 1 - point, cost = other, mu *= 0.2;
+        ++f.taken;
+      } else {
+        v.combine(false, 1, at(f.held), at(CG_R), f.n);
+        mu *= 10;
+      }
+    }
+    if (f.monitor && f.monitor(f.context, i, f.x))
+      return -1;
+  }
+  return f.iters;
 }
 
 } // namespace mrlang_solvers
