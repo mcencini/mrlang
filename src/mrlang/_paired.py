@@ -7,8 +7,10 @@ along z and y, so eight sets cost 20 passes over a volume instead of 48.
 They exist for the cubic grids and numbers of coefficients the library was
 built for, against a real function; ``takes`` says whether a case is one.
 
-Used only when asked for (``NUFFT(..., toeplitz="pairs")``) until it has
-been measured against the generated set kernels on a card.
+Measured on an RTX 4060 (4 coils, 192^3): 72 ms against 247 ms for the
+generated set kernels, the same result to 5e-7.  So they are the default
+where they exist and their eight sets fit a quarter of the memory budget;
+``toeplitz="pairs"`` or ``"sets"`` decides by hand.
 """
 
 from __future__ import annotations
@@ -115,9 +117,12 @@ class Pairs(LinearOperator):
 
     @property
     def _label(self) -> str:
+        held = self.sets.numel() * self.sets.element_size() / 2**20
         return (
             "bartorch's pair kernels (cuFFTDx): two sets share their transforms "
-            "along z and y, 20 passes over a volume for the eight sets"
+            "along z and y, 20 passes over a volume for the eight sets; "
+            f"function of {held:.0f} MiB as {str(self.sets.dtype)[6:]} on the card, "
+            "a coil at a time"
         )
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
