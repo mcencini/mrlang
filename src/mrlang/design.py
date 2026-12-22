@@ -899,9 +899,13 @@ def refine(
 
     before = len(start) * dt
     best_duration, best = before, None
-    optimizer = torch.optim.Adam([unknown], lr=learning_rate)
-    for _ in range(steps):
-        optimizer.zero_grad()
+    # The loop is the shared optimizer's; the design gives it the loss and
+    # looks at each iterate before it is updated.
+    from ._adam import adam
+
+    seen = {}
+
+    def loss_of(unknown):
         waveform, duration = played(unknown)
         measures = measured(waveform)
         loss = time_weight * duration / before
@@ -910,12 +914,23 @@ def refine(
             loss = loss + _barrier(measures["nerve"], 2e-3).mean()
         if "band" in measures:
             loss = loss + _barrier(measures["band"], 5e-3).mean()
-        lasts = float(duration.detach())
+        seen["iterate"] = (waveform, measures, float(duration.detach()))
+        return loss
+
+    def keep_shortest(_, __, ___):
+        nonlocal best_duration, best
+        waveform, measures, lasts = seen["iterate"]
         kept = math.ceil(lasts / dt - 1e-9) + 1
         if kept * dt < best_duration and passes(waveform, measures, lasts):
             best_duration, best = kept * dt, waveform.detach()[:kept].clone()
-        loss.backward()
-        optimizer.step()
+
+    adam(
+        loss_of,
+        unknown.detach(),
+        iters=steps,
+        step=learning_rate,
+        monitor=keep_shortest,
+    )
 
     improved = best is not None
     result = best.to(given) if improved else given

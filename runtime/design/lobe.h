@@ -20,6 +20,7 @@
 #ifndef MRLANG_DESIGN_LOBE_H
 #define MRLANG_DESIGN_LOBE_H
 
+#include "../common/admm.h"
 #include "pns.h"
 #include "sweep.h"
 
@@ -130,9 +131,10 @@ public:
     if (!independent_)
       return false;
     double best = 1e300, before = 1e300;
-    for (int it = 1; it <= lobe_.iterations; ++it) {
+    bool found = false;
+    // x: the least-squares step, with the moments exact.
+    const auto least_squares = [&] {
       ++*iterations;
-      // x: the least-squares step, with the moments exact.
       for (size_t i = 0; i < n_; ++i)
         rhs_[i] =
             z1_[i] - u1_[i] +
@@ -152,37 +154,54 @@ public:
         for (size_t i = 0; i < n_; ++i)
           rhs_[i] -= solved_rows_[a][i] * lambda[a];
       x.swap(rhs_);
-      // z: into the boxes; u: what was cut off.
-      double worst = 0.0;
-      for (size_t i = 0; i <= n_; ++i) {
-        const double taken = (i < n_ ? x[i] : 0.0) - (i ? x[i - 1] : 0.0) + fixed_[i];
-        worst = std::max(worst, (std::fabs(taken) - reach_[i]) / reach_[i]);
-        const double relaxed = RELAXATION * taken + (1.0 - RELAXATION) * z2_[i];
-        z2_[i] = std::min(std::max(relaxed + u2_[i], -reach_[i]), reach_[i]);
-        u2_[i] += relaxed - z2_[i];
-      }
-      for (size_t i = 0; i < n_; ++i) {
-        worst = std::max(worst, std::fabs(x[i]) - 1.0);
-        const double relaxed = RELAXATION * x[i] + (1.0 - RELAXATION) * z1_[i];
-        z1_[i] = std::min(std::max(relaxed + u1_[i], -1.0), 1.0);
-        u1_[i] += relaxed - z1_[i];
-      }
+    };
+    const auto settled = [&](int64_t it, double worst) {
       if (worst < TOLERANCE)
-        return true;
+        return found = true;
       // Where no waveform exists the distance settles above zero.
       best = std::min(best, worst);
       if (it % 200 == 0) {
         if (it >= 600 && best > 0.98 * before)
-          return false;
+          return true;
         before = best;
       }
-    }
-    return false;
+      return false;
+    };
+    mrlang::admm(least_squares, settled, RELAXATION, lobe_.iterations, Steps{*this},
+                 Samples{*this});
+    return found;
   }
 
   std::vector<double> x;
 
 private:
+  /// The waveform's steps, each within the slew limit.
+  struct Steps {
+    const Feasibility &p;
+    double *z, *u;
+    int64_t size;
+    explicit Steps(Feasibility &f)
+        : p(f), z(f.z2_.data()), u(f.u2_.data()), size(static_cast<int64_t>(f.n_) + 1) {}
+    double at(int64_t i) const {
+      return (i + 1 < size ? p.x[i] : 0.0) - (i ? p.x[i - 1] : 0.0) + p.fixed_[i];
+    }
+    double over(int64_t i, double a) const { return (std::fabs(a) - p.reach_[i]) / p.reach_[i]; }
+    double project(int64_t i, double v) const {
+      return std::min(std::max(v, -p.reach_[i]), p.reach_[i]);
+    }
+  };
+  /// Its samples, each within the gradient limit.
+  struct Samples {
+    const Feasibility &p;
+    double *z, *u;
+    int64_t size;
+    explicit Samples(Feasibility &f)
+        : p(f), z(f.z1_.data()), u(f.u1_.data()), size(static_cast<int64_t>(f.n_)) {}
+    double at(int64_t i) const { return p.x[i]; }
+    double over(int64_t, double a) const { return std::fabs(a) - 1.0; }
+    double project(int64_t, double v) const { return std::min(std::max(v, -1.0), 1.0); }
+  };
+
   /// Solves (I + weight D^T D) y = b in place.
   void solve(double *b) const {
     const double off = -weight_;
