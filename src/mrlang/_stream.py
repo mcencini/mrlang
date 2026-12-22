@@ -170,6 +170,28 @@ def _unregister(ptr: int, storage) -> None:
     del storage  # held until here, so the memory outlives its registration
 
 
+def _lock(t: torch.Tensor) -> bool:
+    """Page-lock the memory of a host tensor where it is; False if refused.
+    As bartorch does for what it streams from the host
+    (``bartorch_cuda_host_register``, src/csrc/abi/cuda.c, used in
+    src/csrc/substitute/nufft_finufft.c)."""
+    if t.is_pinned():
+        return True
+    if t.device.type != "cpu" or not t.is_contiguous() or not t.numel():
+        return False
+    try:
+        ptr = t.data_ptr()
+        code = torch.cuda.cudart().cudaHostRegister(
+            ptr, t.numel() * t.element_size(), 0
+        )
+        if int(code) != 0:
+            return False
+        weakref.finalize(t, _unregister, ptr, t.untyped_storage())
+        return True
+    except Exception:
+        return False
+
+
 def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """``t`` in page-locked host memory, which the card can read while it
     computes.
@@ -181,17 +203,8 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """
     if t.device.type != "cpu" or t.is_pinned() or not torch.cuda.is_available():
         return t  # nothing to lock it for without a card
-    if not copy and t.is_contiguous() and t.numel():
-        try:
-            ptr = t.data_ptr()
-            code = torch.cuda.cudart().cudaHostRegister(
-                ptr, t.numel() * t.element_size(), 0
-            )
-            if int(code) == 0:
-                weakref.finalize(t, _unregister, ptr, t.untyped_storage())
-                return t
-        except Exception:
-            pass
+    if not copy and _lock(t):
+        return t
     return t.pin_memory()
 
 
@@ -409,7 +422,13 @@ def choose(split: Split, input_device: torch.device) -> Choice:
     if s.budget is not None:
         budget = min(budget, s.budget)
     budget = max(budget - state, 0)  # what the solver's vectors leave
-    pinned = all(w.is_pinned() for w in host)
+    # What is streamed from the host is page-locked where it lies, so that
+    # its crossings overlap the arithmetic without the user asking.
+    # (Not with ``streams=1``, which asks for no overlap.)
+    if device.type == "cuda" and s.streams != 1:
+        pinned = all(_lock(w) for w in host)
+    else:
+        pinned = all(w.is_pinned() for w in host)
     overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
     streams = 1 if not overlap else (s.streams or 2)
     buffers = 2 if streams == 2 else 1
@@ -554,20 +573,40 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
                 if c.input_on_host
                 else None
             ),
+            # As bartorch's `struct bartorch_stage` (src/csrc/abi/cuda.c) and
+            # `struct slab_walk` (src/csrc/ops/sense.c): the copy stream and
+            # the events that say a buffer is no longer read belong to the
+            # operator and last from one application to the next, and so
+            # does the record of which slab each buffer holds.
+            {
+                "stream": torch.cuda.Stream(device) if two else None,
+                "released": [None] * buffers,
+                "holds": [-1] * buffers,
+                "reverse": False,
+            },
         )
-    stage_w, stage_x = split.cache[skey]
-    copies = torch.cuda.Stream(device) if two else None
+    stage_w, stage_x, kept = split.cache[skey]
+    copies = kept["stream"]
     main = torch.cuda.current_stream(device) if cuda else None
     if two:
         # Whatever is queued on the main stream comes first.  New staging
         # buffers may be memory that queued work has not finished with:
         # without this wait the copies were overwritten (wrong results in
         # about 1 application in 5,000 on an RTX 4060, 19 in 20 when forced).
-        # It also orders the copies after the application before this one,
-        # which reads the same buffers (never seen to go wrong).
+        # bartorch does the same on entry (`bartorch_cuda_wait_for_stream`,
+        # src/csrc/abi/cuda.c).
         copies.wait_stream(main)
     ready: list = [None] * buffers
-    released: list = [None] * buffers
+    released, holds = kept["released"], kept["holds"]
+    # Every application walks the same slabs, so one that starts where the
+    # one before ended finds that slab of the weights already on the card:
+    # taken in alternate directions, each application after the first saves
+    # one crossing (bartorch's slab walk, src/csrc/ops/sense.c).
+    order = list(range(c.slabs))
+    if kept["reverse"]:
+        order.reverse()
+    if c.slabs > 1 and (c.host or stage_x is not None):
+        kept["reverse"] = not kept["reverse"]
 
     def bounds(k):
         return k * c.slab, min((k + 1) * c.slab, split.count)
@@ -577,19 +616,30 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
         buf = k % buffers
         if not (c.host or stage_x):
             return
+        # The weights of this slab are there already, unless they have been
+        # written to since (PyTorch counts its own in-place writes; after a
+        # write it cannot see, through NumPy for one, call mr.release).
+        mark = (k, *(w._version for w in c.host))
+        here = holds[buf] == mark
+        ready[buf] = None
+        if here and stage_x is None:
+            return
+        holds[buf] = mark
         if two:
             with torch.cuda.stream(copies):
                 if released[buf] is not None:
                     copies.wait_event(released[buf])  # the slab that used it is done
-                for dst, src in zip(stage_w[buf], c.host, strict=True):
-                    dst[: b - a].copy_(src[a:b], non_blocking=True)
+                if not here:
+                    for dst, src in zip(stage_w[buf], c.host, strict=True):
+                        dst[: b - a].copy_(src[a:b], non_blocking=True)
                 if stage_x is not None:
                     stage_x[buf][: b - a].copy_(x[a:b], non_blocking=True)
                 ready[buf] = torch.cuda.Event()
                 ready[buf].record(copies)
         else:
-            for dst, src in zip(stage_w[buf], c.host, strict=True):
-                dst[: b - a].copy_(src[a:b])
+            if not here:
+                for dst, src in zip(stage_w[buf], c.host, strict=True):
+                    dst[: b - a].copy_(src[a:b])
             if stage_x is not None:
                 stage_x[buf][: b - a].copy_(x[a:b])
 
@@ -635,14 +685,14 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
     acc = None
     pending: list = []  # slabs on their way back to the host
     if two:
-        stage(0)
-    for k in range(c.slabs):
+        stage(order[0])
+    for t, k in enumerate(order):
         a, b = bounds(k)
         buf = k % buffers
         if not two:
             stage(k)  # one buffer: filled when the slab before it is done with it
-        elif k + 1 < c.slabs:
-            stage(k + 1)  # crosses while slab k is computed
+        elif t + 1 < c.slabs:
+            stage(order[t + 1])  # crosses while slab k is computed
         if two and ready[buf] is not None:
             main.wait_event(ready[buf])
         if split.sliced:

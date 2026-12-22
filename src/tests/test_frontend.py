@@ -975,7 +975,9 @@ def test_coil_maps_in_host_memory_are_streamed_to_the_card():
         maps = C.weights.cpu()
         Ch = mr.Coils(mr.pin(maps) if pinned else maps, (n, n))
         for slab in (2, 3, 8):
-            with mr.memory(slab=slab):
+            # Pageable maps would be page-locked where they lie; one stream
+            # leaves them as they are.
+            with mr.memory(slab=slab, streams=None if pinned else 1):
                 B = P @ F @ Ch
                 plan = B.N.plan("cuda")
                 assert "host memory" in plan
@@ -1181,3 +1183,60 @@ def test_two_streams_wait_for_work_queued_on_the_card():
             first = N(x)
             second = N(x)
         assert rel(first, want) < 1e-5 and rel(second, want) < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("streams", [1, 2])
+@pytest.mark.parametrize("slab", [1, 4, 6, 16])
+def test_slab_walk_back_and_forth(streams, slab):
+    """Applications walk the slabs in alternate directions and reuse the slab
+    of maps the one before left on the card; every one gives the same result,
+    also with a shorter last slab and with a single slab."""
+    g = torch.Generator().manual_seed(108)
+    nc, n = 14, 48
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, n, generator=g) > 0.5).float().cuda()
+    F = mr.FFT((nc, n, n), axes=(1, 2))
+    P = mr.Sampling(mask, (nc, n, n))
+    A_card = P @ F @ mr.Coils(maps.cuda(), (n, n))
+    with mr.memory(slab=slab, streams=streams):
+        A = P @ F @ mr.Coils(mr.pin(maps.clone()), (n, n))
+        N = A.N
+        for i in range(5):
+            x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+            assert rel(N(x), A_card.N(x)) < 1e-5, i
+            y = A_card(x)
+            assert rel(A(x), y) < 1e-5 and rel(A.H(y), A_card.H(y)) < 1e-5, i
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("streams", [1, 2])
+def test_maps_changed_in_place_are_staged_again(streams):
+    g = torch.Generator().manual_seed(109)
+    nc, n = 8, 48
+    maps = mr.pin(torch.randn(nc, n, n, dtype=torch.complex64, generator=g))
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+    F = mr.FFT((nc, n, n), axes=(1, 2))
+    with mr.memory(slab=2, streams=streams):
+        A = F @ mr.Coils(maps, (n, n))
+        for _ in range(4):
+            want = (F @ mr.Coils(maps.cuda(), (n, n)))(x)
+            assert rel(A(x), want) < 1e-5
+            maps.mul_(1.5).add_(0.1)  # as a joint estimation of the maps would
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_host_maps_are_page_locked_without_asking():
+    g = torch.Generator().manual_seed(110)
+    nc, n = 8, 48
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)  # pageable
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+    F = mr.FFT((nc, n, n), axes=(1, 2))
+    want = (F @ mr.Coils(maps.cuda(), (n, n)))(x)
+    with mr.memory(slab=2, streams=1):
+        A = F @ mr.Coils(maps, (n, n))
+        assert rel(A(x), want) < 1e-5 and not maps.is_pinned()
+    with mr.memory(slab=2):
+        A = F @ mr.Coils(maps, (n, n))
+        assert "2 stream(s)" in A.plan("cuda") and "page-locked" in A.plan("cuda")
+        assert rel(A(x), want) < 1e-5 and maps.is_pinned()
