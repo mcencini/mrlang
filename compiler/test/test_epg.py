@@ -1,0 +1,94 @@
+"""mri.epg: both spellings of the simulation agree, and bad ones are refused.
+
+The card's version (scalars, orders unrolled into registers) is compiled for
+the host here, which is how it is tested where there is no card."""
+
+import pathlib
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
+
+import mrlang as mr  # noqa: E402
+from mrlang import _compile, _epg  # noqa: E402
+from mrlang._runtime import kernel  # noqa: E402
+
+
+@pytest.fixture()
+def card_version(monkeypatch, tmp_path):
+    """Switch between the CPU's kernels and the card's compiled for the host."""
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    state = {"on": False}
+    passes = ["--mri-lower-epg=lanes=1 unroll-orders=true", *_compile._EPG_CPU[1:]]
+
+    def pick(text, even, kind, double=False):
+        if not state["on"]:
+            return kernel(text, even, kind, double)
+        with monkeypatch.context() as m:
+            m.setattr(_compile, "_EPG_CPU", passes)
+            text = text.replace("capacity = 0", "capacity = 12")
+            return kernel(text, even, kind, double)
+
+    monkeypatch.setattr(_epg, "kernel", pick)
+    return state
+
+
+@pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.parametrize("coefficients", [None, 3, 6])
+@pytest.mark.parametrize("unknown", [("T1", "T2"), ("T1", "T2", "B1")])
+def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown):
+    g = torch.Generator().manual_seed(1)
+    n, pulses = 21, 50
+    maps = {
+        "T1": torch.linspace(300, 3000, n),
+        "T2": torch.linspace(20, 300, n),
+        "B1": torch.linspace(0.7, 1.2, n),
+    }
+    phases = torch.arange(pulses) ** 2 * 58.5 % 360 if phased else 0.0
+    angles = 60 * torch.rand(pulses, generator=g)
+    for s in (
+        mr.MRF(angles, 12.0, TI=20.0, phases=phases, states=10),
+        mr.FSE(angles[:12] + 110, 8.0, TR=900.0, states=12 if phased else 4),
+    ):
+        B = None
+        if coefficients:
+            B = torch.randn(coefficients, s.tables.samples, dtype=torch.complex64)
+        M = s.operator(
+            (n,),
+            *unknown,
+            basis=B,
+            known={k: v for k, v in maps.items() if k not in unknown},
+        )
+        x = M.initial(1 - 0.5j, **{k: maps[k] for k in unknown})
+        want = M._simulate(x, True)
+        card_version["on"] = True
+        got = M._simulate(x, True)
+        card_version["on"] = False
+        assert (got - want).norm() < 2e-6 * want.norm()
+
+
+def test_ill_formed_simulations_are_refused(tmp_path):
+    good = _epg.epg_form((1,), True, False, False, 0)
+    opt = _compile.tool(
+        "MRLANG_OPT", str(_compile._ROOT / "build" / "compiler" / "mrlang-opt")
+    )
+
+    def run(text):
+        path = tmp_path / "epg.mlir"
+        path.write_text(text)
+        _compile.run([opt, str(path), "-o", str(tmp_path / "out.mlir")])
+
+    run(good)
+    for old, new, message in (
+        ("array<i64: 1>", "array<i64: 3>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 1, 0>", "increasing order"),
+        ("array<i64: 1>", "array<i64>", "exactly when"),
+    ):
+        with pytest.raises(_compile.CompileError, match=message):
+            run(good.replace(old, new))
+    without = _epg.epg_form((1,), False, False, False, 0)
+    with pytest.raises(_compile.CompileError, match="needs a B1 map"):
+        run(without.replace("array<i64: 1>", "array<i64: 2>"))

@@ -1,0 +1,458 @@
+"""Extended-phase-graph simulation, compiled.
+
+A pulse train is data.  ``Train`` collects its events, ``Train.tables`` turns
+them into the tables the compiled kernel reads (``mri.epg``), and ``simulate``
+runs the kernel over a set of voxels: the signal and its derivatives by T1, T2
+and B1 in one pass, on the samples or on a temporal basis.
+
+Work is moved from the kernel's inner loop to these tables where it can be:
+
+* everything between two pulses is one interval.  Dephasing and relaxation
+  commute, so a pulse is one pass over the orders, whatever waits, gradients
+  and samples lie before it, and a sample reads one number;
+* exponentials and sines are flagged where they change;
+* orders that no gradient has reached yet, or that cannot refocus before the
+  last sample, are not computed;
+* when all pulses share one axis the states are real, and half as many.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+import math
+
+import torch
+
+from ._runtime import kernel, runtime
+
+# Keep in step with compiler/lib/Dialect/MRI/LowerEPG.cpp.
+NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL = 1, 2, 4, 8, 16
+NEW_TIME = 1
+COEFFICIENTS = 8  # of a temporal basis, per launch on a card
+MAX_SHIFT = 2  # orders of dephasing per table row
+
+#: Orders a card keeps in registers: a kernel exists for each.
+CAPACITIES = (12, 24)
+
+PROPERTIES = ("T1", "T2", "B1")
+
+#: Sets of derivatives that have a kernel; others use the next larger one.
+DERIVATIVES = ((), (1,), (0, 1), (1, 2), (0, 1, 2))
+
+
+class Train:
+    """A pulse train as a list of events.  Angles are in radians, times in
+    seconds.  Every method returns the train, so calls chain."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+
+    def pulse(self, flip: float, phase: float = 0.0) -> Train:
+        """A rotation by ``flip`` (times B1) about the axis at ``phase``."""
+        self.events.append(("pulse", float(flip), float(phase)))
+        return self
+
+    def invert(self, efficiency: float = 1.0) -> Train:
+        """The longitudinal magnetization times ``-efficiency``, whatever B1."""
+        self.events.append(("invert", float(efficiency)))
+        return self
+
+    def wait(self, seconds: float) -> Train:
+        if seconds < 0:
+            raise ValueError(f"a wait of {seconds} s: the events overlap")
+        self.events.append(("wait", float(seconds)))
+        return self
+
+    def dephase(self, orders: int = 1) -> Train:
+        """An unbalanced gradient: every transverse order moves up."""
+        self.events.append(("dephase", int(orders)))
+        return self
+
+    def spoil(self) -> Train:
+        """All transverse magnetization is lost."""
+        self.events.append(("spoil",))
+        return self
+
+    def sample(self, phase: float = 0.0) -> Train:
+        """Record the signal, demodulated by ``phase``."""
+        self.events.append(("sample", float(phase)))
+        return self
+
+    def repeat(self, times: int) -> Train:
+        """Play the train ``times`` times and record the last."""
+        silent = [e for e in self.events if e[0] != "sample"]
+        self.events = silent * (times - 1) + self.events
+        return self
+
+    def tables(self, states: int, receiver: complex = 1.0) -> Tables:
+        return _tables(self.events, states, receiver)
+
+
+@dataclasses.dataclass
+class Tables:
+    pulse_ints: torch.Tensor  # (pulses, 5) int32
+    pulse_values: torch.Tensor  # (pulses, 7)
+    sample_ints: torch.Tensor  # (samples, 3) int32
+    sample_times: torch.Tensor  # (samples,)
+    factors: torch.Tensor  # (samples,) complex128: what a sample is multiplied by
+    phased: bool
+    states: int
+
+    def __post_init__(self) -> None:
+        self._on: dict = {}
+        self._kept: list = []
+
+    @property
+    def samples(self) -> int:
+        return self.sample_ints.shape[0]
+
+    def on(self, device: torch.device, basis: torch.Tensor | None):
+        """The kernel's table arguments on a device; ``basis`` (samples,
+        coefficients) makes it project on it."""
+        version = 0 if basis is None or basis.is_inference() else basis._version
+        key = (str(device), None if basis is None else id(basis), version)
+        if key not in self._on:
+            f = self.factors
+            if basis is not None:
+                f = f[:, None] * basis.detach().cpu().to(torch.complex128).conj()
+            else:
+                f = f[:, None]
+            f = torch.view_as_real(f.to(torch.complex64).contiguous())
+            self._kept.append(basis)  # its id stays its own
+            self._on[key] = tuple(
+                t.to(device)
+                for t in (
+                    self.pulse_ints,
+                    self.pulse_values,
+                    self.sample_ints,
+                    self.sample_times,
+                    f,
+                )
+            )
+        return self._on[key]
+
+
+def _tables(events: list[tuple], states: int, receiver: complex) -> Tables:
+    if states < 1:
+        raise ValueError("at least one order is needed")
+    # One axis for every pulse?  A pulse half a turn away is one with the
+    # opposite sign.
+    phases = [e[2] for e in events if e[0] == "pulse"]
+    axis = phases[0] if phases else 0.0
+    turns = [(p - axis) / math.pi for p in phases]
+    phased = any(abs(t - round(t)) > 1e-6 for t in turns)
+
+    pulses: list[dict] = []
+    samples: list[dict] = []
+    dt, shifts, spoiled = 0.0, 0, False
+    frame = axis
+
+    def push(**kw) -> None:
+        nonlocal dt, shifts, spoiled
+        # Rows move at most MAX_SHIFT orders: more take rows that only move.
+        while shifts > MAX_SHIFT:
+            pulses.append(
+                dict(dt=0.0, shifts=MAX_SHIFT, spoil=False, turn=0.0, **_IDLE)
+            )
+            shifts -= MAX_SHIFT
+        kw.setdefault("turn", 0.0)
+        pulses.append(dict(dt=dt, shifts=shifts, spoil=spoiled, **kw))
+        dt, shifts, spoiled = 0.0, 0, False
+
+    for e in events:
+        if e[0] == "wait":
+            dt += e[1]
+        elif e[0] == "dephase":
+            if not spoiled:
+                shifts += e[1]
+        elif e[0] == "spoil":
+            spoiled, shifts = True, 0
+        elif e[0] == "invert":
+            push(flip=0.0, fixed=True, c=-e[1], s=0.0, sh=0.0)
+        elif e[0] == "pulse":
+            flip, phase = e[1], e[2]
+            if phased:
+                turn, frame = phase - frame, phase
+            else:
+                turn = 0.0
+                flip *= -1.0 if round((phase - axis) / math.pi) % 2 else 1.0
+            push(
+                flip=flip,
+                fixed=False,
+                c=math.cos(flip),
+                s=math.sin(flip),
+                sh=0.5 * (1 - math.cos(flip)),
+                turn=turn,
+            )
+        elif e[0] == "sample":
+            if not pulses or shifts > MAX_SHIFT:
+                push(**_IDLE)
+            samples.append(
+                dict(
+                    pulse=len(pulses) - 1,
+                    time=dt,
+                    shifts=shifts,
+                    # With one axis the states are i times what is held.
+                    factor=(
+                        0.0
+                        if spoiled
+                        else receiver
+                        * complex(math.cos(frame - e[1]), math.sin(frame - e[1]))
+                        * (1.0 if phased else 1j)
+                    ),
+                )
+            )
+    if not samples:
+        raise ValueError("the train records no sample")
+    pulses = pulses[: samples[-1]["pulse"] + 1]
+
+    # Orders worth keeping after each pulse: those a gradient has reached and
+    # that the gradients still to come can bring back to zero.
+    ahead = 0
+    for i in reversed(range(len(pulses))):
+        here = [s["shifts"] for s in samples if s["pulse"] == i]
+        ahead = max([ahead, *here])
+        pulses[i]["ahead"] = ahead
+        ahead += pulses[i]["shifts"]
+    reached = 0
+    ints, values = [], []
+    before = None
+    first = 0
+    for i, p in enumerate(pulses):
+        reached += p["shifts"]
+        end = first
+        while end < len(samples) and samples[end]["pulse"] == i:
+            end += 1
+        rotation = (p["flip"], p["fixed"], p["c"])
+        flags = (
+            (NEW_INTERVAL if before is None or p["dt"] != before["dt"] else 0)
+            | (
+                NEW_FLIP
+                if before is None
+                or rotation != (before["flip"], before["fixed"], before["c"])
+                else 0
+            )
+            | (FIXED if p["fixed"] else 0)
+            | (NEW_PHASE if p["turn"] != 0.0 else 0)
+            | (SPOIL if p["spoil"] else 0)
+        )
+        keep = max(1, min(states, reached + 1, p["ahead"] + 1))
+        ints.append([flags, p["shifts"], end, keep, first])
+        values.append(
+            [
+                p["dt"],
+                p["flip"],
+                p["c"],
+                p["s"],
+                p["sh"],
+                math.cos(p["turn"]),
+                math.sin(p["turn"]),
+            ]
+        )
+        first, before = end, p
+    sample_ints = [
+        [
+            NEW_TIME if j == 0 or s["time"] != samples[j - 1]["time"] else 0,
+            s["shifts"],
+            j,
+        ]
+        for j, s in enumerate(samples)
+    ]
+    return Tables(
+        torch.tensor(ints, dtype=torch.int32),
+        torch.tensor(values, dtype=torch.float32),
+        torch.tensor(sample_ints, dtype=torch.int32),
+        torch.tensor([s["time"] for s in samples], dtype=torch.float32),
+        torch.tensor([s["factor"] for s in samples], dtype=torch.complex128),
+        phased,
+        states,
+    )
+
+
+#: A row that rotates nothing.
+_IDLE = dict(flip=0.0, fixed=True, c=1.0, s=0.0, sh=0.0)
+
+
+# --- the kernel ---------------------------------------------------------------
+
+
+def epg_form(
+    wrt: tuple[int, ...], b1: bool, phased: bool, projected: bool, capacity: int
+) -> str:
+    """The MLIR function of one class of simulations."""
+
+    def plain(rank: int, elem: str = "f32") -> str:
+        return f"memref<{'?x' * rank}{elem}>"
+
+    def strided(rank: int, last: str) -> str:
+        strides = ", ".join(["?"] * (rank - 1) + [last])
+        return f"memref<{'?x' * rank}f32, strided<[{strides}], offset: ?>>"
+
+    args = [
+        ("pi", plain(2, "i32")),
+        ("pv", plain(2)),
+        ("si", plain(2, "i32")),
+        ("st", plain(1)),
+        ("f", plain(3)),
+        ("t1", strided(1, "?")),
+        ("t2", strided(1, "?")),
+    ]
+    if b1:
+        args.append(("b1", strided(1, "?")))
+    args += [("n", "index"), ("y", strided(2, "1"))]
+    if wrt:
+        args += [
+            ("ar", strided(1, "?")),
+            ("ai", strided(1, "?")),
+            ("ch", strided(2, "?")),
+            ("j", strided(3, "1")),
+        ]
+    attrs = [f"wrt = array<i64{': ' if wrt else ''}{', '.join(map(str, wrt))}>"]
+    attrs += ["phased"] * phased + ["projected"] * projected
+    attrs += [f"capacity = {capacity} : i64"]
+    return "\n".join(
+        [
+            f"func.func @mrlang_kernel({', '.join(f'%{n}: {t}' for n, t in args)}) {{",
+            "  mri.epg pulses(%pi, %pv) samples(%si, %st, %f)"
+            + f" tissue(%t1, %t2{', %b1' if b1 else ''}) states(%n) signal(%y)"
+            + (" jacobian(%ar, %ai, %ch, %j)" if wrt else "")
+            + f" {{{', '.join(attrs)}}} : {', '.join(t for _, t in args)}",
+            "  return",
+            "}",
+            "",
+        ]
+    )
+
+
+def _memref(t: torch.Tensor) -> list:
+    ptr = ctypes.c_void_p(t.data_ptr())
+    return [ptr, ptr, ctypes.c_int64(0)] + [
+        ctypes.c_int64(n) for n in (*t.shape, *t.stride())
+    ]
+
+
+def kernel_wrt(wrt: tuple[int, ...]) -> tuple[int, ...]:
+    return next(w for w in DERIVATIVES if set(wrt) <= set(w))
+
+
+def simulate(
+    tables: Tables,
+    tissue: dict[str, torch.Tensor],
+    signal: torch.Tensor,
+    *,
+    basis: torch.Tensor | None = None,
+    wrt: tuple[str, ...] = (),
+    amplitude: torch.Tensor | None = None,
+    chain: torch.Tensor | None = None,
+    jacobian: torch.Tensor | None = None,
+) -> None:
+    """Run the kernel over ``V`` voxels, writing into the caller's tensors.
+
+    ``tissue`` holds T1 and T2 (ms) and optionally B1, each of ``(V,)``
+    (possibly expanded).  ``signal`` is ``(rows, V)`` complex, contiguous
+    along ``V``: rows are samples, or basis coefficients.  With ``wrt``,
+    ``jacobian`` is ``(rows, len(wrt), V)`` and receives ``amplitude[v] *
+    chain[k, v] * d signal / d wrt[k]``.
+    """
+    device = signal.device
+    voxels = signal.shape[-1]
+    if voxels == 0:
+        return
+    order = tuple(PROPERTIES.index(name) for name in wrt)
+    kwrt = kernel_wrt(order)
+    if kwrt != order:
+        # Through a kernel with more derivatives, or in another order.
+        wide = torch.empty(
+            (signal.shape[0], len(kwrt), voxels), dtype=signal.dtype, device=device
+        )
+        full = torch.zeros((len(kwrt), voxels), dtype=torch.float32, device=device)
+        at = [kwrt.index(k) for k in order]
+        full[at] = chain.to(torch.float32)
+        simulate(
+            tables,
+            _with_b1(tissue, kwrt, device, voxels),
+            signal,
+            basis=basis,
+            wrt=tuple(PROPERTIES[k] for k in kwrt),
+            amplitude=amplitude,
+            chain=full,
+            jacobian=wide,
+        )
+        jacobian.copy_(wide[:, at])
+        return
+    tissue = _with_b1(tissue, kwrt, device, voxels)
+    if device.type == "cpu":
+        capacity = 0
+    else:
+        capacity = next((c for c in CAPACITIES if c >= tables.states), None)
+        if capacity is None:
+            raise NotImplementedError(
+                f"{tables.states} orders: the {device.type} kernels hold at most "
+                f"{CAPACITIES[-1]}; run on the CPU or keep fewer"
+            )
+        if basis is not None and basis.shape[1] > COEFFICIENTS:
+            for r in range(0, basis.shape[1], COEFFICIENTS):
+                part = slice(r, r + COEFFICIENTS)
+                simulate(
+                    tables,
+                    tissue,
+                    signal[part],
+                    basis=_columns(basis, part),
+                    wrt=wrt,
+                    amplitude=amplitude,
+                    chain=chain,
+                    jacobian=None if jacobian is None else jacobian[part],
+                )
+            return
+    b1 = tissue.get("B1")
+    text = epg_form(kwrt, b1 is not None, tables.phased, basis is not None, capacity)
+    fn = kernel(text, False, device.type)
+    if fn is None:
+        raise RuntimeError(
+            f"no compiled {device.type} EPG kernel for this train; run "
+            "tools/build_kernels.py --models"
+        )
+    fixed = tables.on(device, basis)
+    args: list = []
+    for t in fixed:
+        args += _memref(t)
+    keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
+    for t in keep:
+        args += _memref(t)
+    args.append(ctypes.c_int64(tables.states))
+    args += _memref(torch.view_as_real(signal).flatten(-2))
+    if kwrt:
+        one = torch.ones((), dtype=torch.float32, device=device).expand(voxels)
+        zero = torch.zeros((), dtype=torch.float32, device=device).expand(voxels)
+        if amplitude is not None:
+            parts = torch.view_as_real(amplitude)
+            one, zero = parts[..., 0], parts[..., 1]
+        args += _memref(one) + _memref(zero) + _memref(chain)
+        args += _memref(torch.view_as_real(jacobian).flatten(-2))
+    if device.type == "cpu":
+        fn(*args)
+        return
+    lib = runtime(device.type)
+    with torch.cuda.device(device):
+        lib.mrlang_cuda_clear_error()
+        fn(*args)
+        error = lib.mrlang_cuda_last_error().decode()
+    if error:
+        raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
+
+
+def _with_b1(tissue, kwrt, device, voxels):
+    if 2 in kwrt and tissue.get("B1") is None:
+        one = torch.ones((), dtype=torch.float32, device=device).expand(voxels)
+        return {**tissue, "B1": one}
+    return tissue
+
+
+def _columns(basis: torch.Tensor, part: slice) -> torch.Tensor:
+    """A slice of a basis, the same object every time (tables are cached by it)."""
+    cache = basis.__dict__.setdefault("_mrlang_columns", {})
+    key = (part.start, part.stop)
+    if key not in cache:
+        cache[key] = basis[:, part]
+    return cache[key]

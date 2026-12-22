@@ -869,7 +869,7 @@ def test_amplitude_in_closed_form_by_variable_projection(device):
     M = mr.SignalModel(model)
     images = amp * M(rate)
     start = torch.full((*shape, 1), 1.0, device=device)
-    fit, a = mr.varpro(M, images, start, iters=10, cg_iters=5)
+    fit, a = mr.varpro(M, images, start, iters=10)
     assert rel(fit, rate) < 1e-3
     assert rel(a, amp) < 1e-3
 

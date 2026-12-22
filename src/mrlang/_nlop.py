@@ -1,0 +1,344 @@
+"""Nonlinear operators: evaluate, linearize, compose.
+
+``F(x)`` evaluates, ``F.linearize(x)`` is the derivative at ``x`` as an
+ordinary ``LinearOperator`` (``J(dx)`` and ``J.H(dy)`` are its two products,
+``J.N`` the operator of a Gauss-Newton step), and ``A @ F``, ``F @ A``,
+``F @ G`` and the sums ``F + G``, ``F - G``, ``c * F`` are nonlinear operators
+again.  Because the derivative of ``A @ F`` is the product ``A @ J``, it is
+planned like any product: when ``J`` is a compiled operator, ``(A @ J).N`` is
+one fused kernel.
+
+Inner products are real, ``Re <a, b>``: ``J.H`` is the adjoint with respect
+to that one, which is what makes real parameters and complex data go together
+and what PyTorch's gradients mean.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+
+import torch
+
+from ._linop import LinearOperator
+from ._torchop import TorchOp
+
+
+class NonlinearOperator:
+    """A differentiable map from tensors of ``ishape`` to tensors of ``oshape``.
+
+    A subclass gives ``_evaluate(x)`` and ``linearize(x)``, and may give
+    ``_evaluate_and_linearize(x)`` when the two share work.  Evaluations are
+    differentiable with respect to the input.
+    """
+
+    ishape: tuple[int, ...]
+    oshape: tuple[int, ...]
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        """The derivative at ``x``.  It holds its point: later evaluations
+        elsewhere do not change it."""
+        raise NotImplementedError
+
+    def _evaluate_and_linearize(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, LinearOperator]:
+        return self._evaluate(x), self.linearize(x)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        self._check(x)
+        return _Evaluate.apply(x, self)
+
+    def _check(self, x: torch.Tensor) -> None:
+        if tuple(x.shape) != tuple(self.ishape):
+            raise ValueError(f"{self!r} applied to a tensor of shape {tuple(x.shape)}")
+
+    # -- algebra ----------------------------------------------------------------
+
+    def __matmul__(self, other) -> NonlinearOperator:
+        return _chain(self, other)
+
+    def __rmatmul__(self, other) -> NonlinearOperator:
+        return _chain(other, self)
+
+    def __add__(self, other) -> NonlinearOperator:
+        return _sum([(1.0, self), (1.0, other)])
+
+    def __radd__(self, other) -> NonlinearOperator:
+        return _sum([(1.0, other), (1.0, self)])
+
+    def __sub__(self, other) -> NonlinearOperator:
+        return _sum([(1.0, self), (-1.0, other)])
+
+    def __rsub__(self, other) -> NonlinearOperator:
+        return _sum([(1.0, other), (-1.0, self)])
+
+    def __mul__(self, scale) -> NonlinearOperator:
+        if not isinstance(scale, int | float | complex):
+            return NotImplemented
+        return _Sum([(scale, self)])
+
+    __rmul__ = __mul__
+
+    def __neg__(self) -> NonlinearOperator:
+        return _Sum([(-1.0, self)])
+
+    def plan(self, device: str = "cpu") -> str:
+        """How an evaluation runs, step by step."""
+        return "\n".join(
+            [f"{self!r}:"] + [f"  {line}" for line in self._describe(device)]
+        )
+
+    def _describe(self, device: str) -> list[str]:
+        return [f"{self!r}  [PyTorch]"]
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__.lstrip('_')}"
+            f"({tuple(self.ishape)} -> {tuple(self.oshape)})"
+        )
+
+
+class _Evaluate(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, op):
+        ctx.op, ctx.real = op, not x.is_complex()
+        if ctx.needs_input_grad[0]:
+            # One pass gives both, and the backward pass then needs no other.
+            y, ctx.J = op._evaluate_and_linearize(x.detach())
+            return y
+        return op._evaluate(x)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        g = ctx.J.H(grad)
+        return g.real if ctx.real and g.is_complex() else g, None
+
+
+class _Linear(NonlinearOperator):
+    """A linear operator among nonlinear ones: its derivative is itself."""
+
+    def __init__(self, op: LinearOperator) -> None:
+        self.op = op
+        self.ishape, self.oshape = tuple(op.ishape), tuple(op.oshape)
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        return self.op(x)
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        return self.op
+
+    def _describe(self, device: str) -> list[str]:
+        return self.op.plan(device).splitlines()
+
+    def __repr__(self) -> str:
+        return repr(self.op)
+
+
+def as_nonlinear(op) -> NonlinearOperator:
+    if isinstance(op, NonlinearOperator):
+        return op
+    if isinstance(op, LinearOperator):
+        return _Linear(op)
+    raise TypeError(f"{type(op).__name__} is not an operator")
+
+
+def _operand(op) -> bool:
+    return isinstance(op, NonlinearOperator | LinearOperator)
+
+
+def _chain(outer, inner):
+    if not (_operand(outer) and _operand(inner)):
+        return NotImplemented
+    stages: list[NonlinearOperator] = []  # in order of application
+    for op in (inner, outer):
+        for s in op.stages if isinstance(op, _Chain) else [as_nonlinear(op)]:
+            if stages and isinstance(s, _Linear) and isinstance(stages[-1], _Linear):
+                stages[-1] = _Linear(s.op @ stages[-1].op)  # planned as one
+            else:
+                stages.append(s)
+    return stages[0] if len(stages) == 1 else _Chain(stages)
+
+
+class _Chain(NonlinearOperator):
+    def __init__(self, stages: list[NonlinearOperator]) -> None:
+        for first, then in zip(stages, stages[1:], strict=False):
+            # A model that takes any shape of voxels is checked when it runs.
+            if None not in (first.oshape, then.ishape) and tuple(first.oshape) != tuple(
+                then.ishape
+            ):
+                raise ValueError(
+                    f"cannot compose {then!r} with {first!r}: "
+                    f"{tuple(first.oshape)} is not {tuple(then.ishape)}"
+                )
+        self.stages = stages
+        self.ishape, self.oshape = stages[0].ishape, stages[-1].oshape
+
+    def _check(self, x: torch.Tensor) -> None:
+        self.stages[0]._check(x)
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        for s in self.stages:
+            x = s._evaluate(x)
+        return x
+
+    def _evaluate_and_linearize(self, x):
+        J = None
+        for s in self.stages:
+            x, D = s._evaluate_and_linearize(x)
+            J = D if J is None else D @ J
+        return x, J
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        J = None
+        for i, s in enumerate(self.stages):
+            if i + 1 < len(self.stages):
+                x, D = s._evaluate_and_linearize(x)
+            else:  # the last value is not needed
+                D = s.linearize(x)
+            J = D if J is None else D @ J
+        return J
+
+    def _describe(self, device: str) -> list[str]:
+        return [line for s in self.stages for line in s._describe(device)]
+
+    def __repr__(self) -> str:
+        return " @ ".join(repr(s) for s in reversed(self.stages))
+
+
+def _sum(terms):
+    if not all(_operand(op) for _, op in terms):
+        return NotImplemented
+    flat = []
+    for c, op in terms:
+        if isinstance(op, _Sum):
+            flat.extend((c * d, o) for d, o in op.terms)
+        else:
+            flat.append((c, as_nonlinear(op)))
+    return _Sum(flat)
+
+
+class _Sum(NonlinearOperator):
+    """``sum_i c_i F_i(x)``."""
+
+    def __init__(self, terms: list[tuple[complex, NonlinearOperator]]) -> None:
+        self.terms = terms
+        first = terms[0][1]
+        for _, op in terms[1:]:
+            if (op.ishape, op.oshape) != (first.ishape, first.oshape):
+                raise ValueError(f"cannot add {first!r} and {op!r}")
+        self.ishape, self.oshape = first.ishape, first.oshape
+
+    def _check(self, x: torch.Tensor) -> None:
+        self.terms[0][1]._check(x)
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        return _combine([(c, op._evaluate(x)) for c, op in self.terms])
+
+    def _evaluate_and_linearize(self, x):
+        both = [(c, *op._evaluate_and_linearize(x)) for c, op in self.terms]
+        y = _combine([(c, v) for c, v, _ in both])
+        return y, _sum_of_linear([(c, J) for c, _, J in both])
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        return _sum_of_linear([(c, op.linearize(x)) for c, op in self.terms])
+
+    def _describe(self, device: str) -> list[str]:
+        return [line for _, op in self.terms for line in op._describe(device)]
+
+    def __repr__(self) -> str:
+        return (
+            "("
+            + " + ".join(
+                repr(op) if c == 1 else f"{c:g} * {op!r}" for c, op in self.terms
+            )
+            + ")"
+        )
+
+
+def _combine(terms: list[tuple[complex, torch.Tensor]]) -> torch.Tensor:
+    out = None
+    for c, v in terms:
+        if out is None:
+            out = v * c if c != 1 else v.clone()
+        else:
+            out = out.add_(v, alpha=c)
+    return out
+
+
+def _sum_of_linear(terms: list[tuple[complex, LinearOperator]]) -> LinearOperator:
+    if len(terms) == 1 and terms[0][0] == 1:
+        return terms[0][1]
+    first = terms[0][1]
+    return TorchOp(
+        lambda d: _combine([(c, J(d)) for c, J in terms]),
+        first.ishape,
+        first.oshape,
+        adjoint=lambda v: _combine([(c.conjugate(), J.H(v)) for c, J in terms]),
+        name="Sum of derivatives",
+    )
+
+
+class TorchFunction(NonlinearOperator):
+    """A nonlinear operator written in PyTorch, for prototyping.
+
+    ``fn`` maps a tensor of ``ishape`` to one of ``oshape`` and is
+    differentiable by PyTorch, real or complex on either side.  It composes
+    with compiled operators, which stay fused among themselves; the products
+    with its derivative come from automatic differentiation, or from
+    ``jvp(x, dx)`` and ``vjp(x, dy)`` when they are given.
+    """
+
+    def __init__(
+        self,
+        fn: Callable[[torch.Tensor], torch.Tensor],
+        ishape: Sequence[int],
+        oshape: Sequence[int],
+        jvp: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+        vjp: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+        name: str | None = None,
+    ) -> None:
+        self.fn, self._jvp, self._vjp = fn, jvp, vjp
+        self.ishape, self.oshape = tuple(ishape), tuple(oshape)
+        self.name = name or getattr(fn, "__name__", type(fn).__name__)
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fn(x)
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        x = x.detach()
+        return derivative(
+            self.fn, x, self.ishape, self.oshape, self._jvp, self._vjp, self.name
+        )
+
+    def __repr__(self) -> str:
+        return f"{self.name}({self.ishape} -> {self.oshape})"
+
+
+def derivative(
+    fn, x, ishape, oshape, jvp=None, vjp=None, name="function"
+) -> LinearOperator:
+    """The derivative of a PyTorch function at ``x`` as an operator."""
+
+    def tangent(d: torch.Tensor) -> torch.Tensor:
+        return d.to(x.dtype) if x.is_complex() else d.real.to(x.dtype)
+
+    def forward(d):
+        if jvp is not None:
+            return jvp(x, tangent(d))
+        return torch.func.jvp(fn, (x,), (tangent(d),))[1]
+
+    def adjoint(v):
+        if vjp is not None:
+            return vjp(x, v)
+        with torch.enable_grad():
+            p = x.clone().requires_grad_(True)
+            out = fn(p)
+            v = v.to(out.dtype) if out.is_complex() else v.real.to(out.dtype)
+            (g,) = torch.autograd.grad(out, p, grad_outputs=v)
+        return g
+
+    return TorchOp(forward, ishape, oshape, adjoint=adjoint, name=f"Jacobian of {name}")

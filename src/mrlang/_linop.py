@@ -505,6 +505,30 @@ class Mix(LinearOperator):
         )
 
 
+class RealPart(LinearOperator):
+    """Drops the imaginary part of the first ``count`` entries of the leading
+    axis and passes the others through.
+
+    With it the derivative of a signal model by real tissue parameters and a
+    complex amplitude is a product of operators on complex data.  It is linear
+    over the real numbers only, and its own adjoint for the real inner
+    product ``Re <a, b>``, which is the one solvers and gradients use.
+    """
+
+    def __init__(self, shape: Sequence[int], count: int) -> None:
+        self.ishape = self.oshape = tuple(shape)
+        if not 0 <= count <= self.ishape[0]:
+            raise ValueError(f"{count} is not a number of entries of {self.ishape}")
+        self.count = int(count)
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _emit(self, e: Emitter) -> str:
+        return e.emit(f"mri.real_part {e.size(self.count)} : {self.type}")
+
+
 class Dwt(LinearOperator):
     """One periodic wavelet step along ``axis`` on the block ``[0, extents)``:
     low-pass half, then high-pass half; entries outside the block pass

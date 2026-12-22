@@ -1,0 +1,852 @@
+//===- LowerEPG.cpp - mri.epg to loops ------------------------------------===//
+//
+// One emitter writes the simulation and its derivatives for every target.
+// What differs between targets is only how a number and a loop over the
+// dephasing orders are spelled:
+//
+//   CPU  a number is a vector with one voxel per lane, so every operation of
+//        the simulation is one vector instruction and no lane ever talks to
+//        another.  Orders are a loop over a small buffer on the stack, and a
+//        pulse reads one buffer and writes another, which merges dephasing,
+//        relaxation and rotation into one pass.
+//   GPU  a number is a scalar and a thread holds one voxel.  The loop over
+//        orders is unrolled, so that its buffer becomes registers.
+//
+// Derivatives are carried forward beside the state (one tangent per tissue
+// property), written with the zeros of each property left out: relaxation
+// by T1 only touches the longitudinal states, by T2 only the transverse
+// ones, and B1 only enters at pulses.
+//
+// The rotation by an angle a of the real states (p, m, z) is computed as
+//     d = p - m,  u = sh d + s z,  p' = p - u,  m' = m + u,  z' = c z + s/2 d
+// with sh = (1 - c) / 2: four products instead of nine.
+//
+//===----------------------------------------------------------------------===//
+
+#include "mrlang/Dialect/MRI/MRIOps.h"
+#include "mrlang/Dialect/MRI/Passes.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Pass/PassRegistry.h"
+
+using namespace mlir;
+using namespace mrlang::mri;
+
+namespace {
+
+// Flags of the tables.  Keep in step with src/mrlang/_epg.py.
+enum : int32_t {
+  NEW_INTERVAL = 1, // the interval is not the previous pulse's
+  NEW_FLIP = 2,     // the nominal flip is not the previous pulse's
+  FIXED = 4,        // not a rotation by B1 times the flip: use the table
+  NEW_PHASE = 8,    // the pulse phase differs from the previous pulse's
+  SPOIL = 16,       // the transverse states are lost before this pulse
+  NEW_TIME = 1,     // (samples) the time is not the previous sample's
+};
+
+// Coefficients of a temporal basis kept in registers on a GPU.
+constexpr int64_t COEFFICIENTS = 8;
+
+/// Arithmetic on the number type (a scalar, or a vector of lanes).
+struct Math {
+  OpBuilder &b;
+  Location loc;
+  FloatType real;
+  int64_t lanes;
+
+  Type number() const {
+    return lanes > 1 ? Type(VectorType::get({lanes}, real)) : Type(real);
+  }
+  Type integer() const {
+    Type i32 = b.getI32Type();
+    return lanes > 1 ? Type(VectorType::get({lanes}, i32)) : i32;
+  }
+  arith::FastMathFlagsAttr fast() const {
+    return arith::FastMathFlagsAttr::get(b.getContext(),
+                                         arith::FastMathFlags::contract);
+  }
+  Value cst(double v) const {
+    TypedAttr a = b.getFloatAttr(real, v);
+    if (lanes > 1)
+      a = SplatElementsAttr::get(cast<ShapedType>(number()), a);
+    return b.create<arith::ConstantOp>(loc, a);
+  }
+  Value icst(int32_t v) const {
+    TypedAttr a = b.getI32IntegerAttr(v);
+    if (lanes > 1)
+      a = SplatElementsAttr::get(cast<ShapedType>(integer()), a);
+    return b.create<arith::ConstantOp>(loc, a);
+  }
+  Value index(int64_t v) const {
+    return b.create<arith::ConstantIndexOp>(loc, v);
+  }
+  Value splat(Value scalar) const {
+    return lanes > 1
+               ? Value(b.create<vector::BroadcastOp>(loc, number(), scalar))
+               : scalar;
+  }
+  Value mul(Value x, Value y) const { return b.create<arith::MulFOp>(loc, x, y, fast()); }
+  Value add(Value x, Value y) const { return b.create<arith::AddFOp>(loc, x, y, fast()); }
+  Value sub(Value x, Value y) const { return b.create<arith::SubFOp>(loc, x, y, fast()); }
+  Value neg(Value x) const { return b.create<arith::NegFOp>(loc, x); }
+  Value mad(Value x, Value y, Value z) const { return add(mul(x, y), z); }
+
+  Value iadd(Value x, Value y) const { return b.create<arith::AddIOp>(loc, x, y); }
+  Value isub(Value x, Value y) const { return b.create<arith::SubIOp>(loc, x, y); }
+  Value imul(Value x, Value y) const { return b.create<arith::MulIOp>(loc, x, y); }
+  Value less(Value x, Value y) const {
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, x, y);
+  }
+  Value select(Value c, Value x, Value y) const {
+    return b.create<arith::SelectOp>(loc, c, x, y);
+  }
+
+  /// exp(x) and exp(x) - 1 for x <= 0.  The second keeps its accuracy near
+  /// zero, where the first loses the difference.
+  std::pair<Value, Value> expAndExpm1(Value x) const {
+    if (!real.isF32()) {
+      Value e = b.create<math::ExpOp>(loc, x);
+      return {e, b.create<math::ExpM1Op>(loc, x)};
+    }
+    x = b.create<arith::MaximumFOp>(loc, x, cst(-87.0));
+    Value n = b.create<arith::FPToSIOp>(
+        loc, integer(), sub(mul(x, cst(1.44269504088896341)), cst(0.5)));
+    Value nf = b.create<arith::SIToFPOp>(loc, number(), n);
+    Value r = sub(sub(x, mul(nf, cst(0.693359375))), mul(nf, cst(-2.12194440e-4)));
+    Value y = cst(1.9875691500e-4);
+    for (double c : {1.3981999507e-3, 8.3334519073e-3, 4.1665795894e-2,
+                     1.6666665459e-1, 5.0000001201e-1})
+      y = mad(y, r, cst(c));
+    Value small = add(mul(y, mul(r, r)), r); // exp(r) - 1
+    Value bits = b.create<arith::ShLIOp>(loc, iadd(n, icst(127)), icst(23));
+    Value scale = b.create<arith::BitcastOp>(loc, number(), bits);
+    // 2^n (small + 1) - 1 = 2^n small + (2^n - 1), exact in its last term.
+    Value scaled = mul(scale, small);
+    return {add(scaled, scale), add(scaled, sub(scale, cst(1.0)))};
+  }
+
+  std::pair<Value, Value> sincos(Value x) const {
+    if (!real.isF32())
+      return {b.create<math::SinOp>(loc, x), b.create<math::CosOp>(loc, x)};
+    Value half = select(b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, x, cst(0.0)),
+                        cst(-0.5), cst(0.5));
+    Value q = b.create<arith::FPToSIOp>(
+        loc, integer(), add(mul(x, cst(0.636619772367581343)), half));
+    Value qf = b.create<arith::SIToFPOp>(loc, number(), q);
+    Value r = sub(sub(x, mul(qf, cst(1.5703125))), mul(qf, cst(4.83826794896619e-4)));
+    Value z = mul(r, r);
+    Value s = mad(mad(cst(-1.9515295891e-4), z, cst(8.3321608736e-3)), z,
+                  cst(-1.6666654611e-1));
+    s = add(mul(mul(s, z), r), r);
+    Value c = mad(mad(cst(2.443315711809948e-5), z, cst(-1.388731625493765e-3)), z,
+                  cst(4.166664568298827e-2));
+    c = add(sub(mul(mul(c, z), z), mul(z, cst(0.5))), cst(1.0));
+    auto bit = [&](Value v, int32_t mask) {
+      return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
+                                     b.create<arith::AndIOp>(loc, v, icst(mask)),
+                                     icst(0)).getResult();
+    };
+    Value odd = bit(q, 1);
+    Value sine = select(odd, c, s), cosine = select(odd, s, c);
+    return {select(bit(q, 2), neg(sine), sine),
+            select(bit(iadd(q, icst(1)), 2), neg(cosine), cosine)};
+  }
+};
+
+/// Writes the body of the loop over voxels for one mri.epg.
+class Emitter {
+public:
+  Emitter(OpBuilder &b, EPGOp op, int64_t lanes, bool unroll, Value voxels)
+      : b(b), op(op), loc(op.getLoc()), unroll(unroll), voxels(voxels),
+        wrt(op.getWrt().begin(), op.getWrt().end()),
+        sets(op.getPhased() ? 2 : 1), parts(1 + wrt.size()),
+        m{b, loc,
+          cast<FloatType>(cast<MemRefType>(op.getT1().getType()).getElementType()),
+          lanes} {}
+
+  void run(Value voxel);
+
+private:
+  enum { P = 0, M = 1, Z = 2 };
+  enum { T1 = 0, T2 = 1, B1 = 2 };
+  static constexpr int64_t GHOSTS = 2; // orders -1 and -2 of p
+
+  // -- storage --------------------------------------------------------------
+  // Everything mutable lives in stack buffers of numbers.  On a GPU all
+  // their indices are constants and they become registers.
+  Value cell(int64_t n = 1) {
+    return b.create<memref::AllocaOp>(loc, MemRefType::get({n}, m.number()));
+  }
+  Value get(Value buffer, int64_t at = 0) {
+    return b.create<memref::LoadOp>(loc, buffer, ValueRange{m.index(at)});
+  }
+  void set(Value buffer, Value v, int64_t at = 0) {
+    b.create<memref::StoreOp>(loc, v, buffer, ValueRange{m.index(at)});
+  }
+  int component(int set, int part, int which) const {
+    return (set * parts + part) * 3 + which;
+  }
+  /// Address of order `k` (an index value) of a component in buffer `side`.
+  Value slot(Value side, int comp, Value k) {
+    Value row = m.iadd(m.imul(side, m.index(sets * parts * 3)), m.index(comp));
+    return m.iadd(m.iadd(m.imul(row, stride), m.index(GHOSTS)), k);
+  }
+  Value load(Value side, int comp, Value k) {
+    return b.create<memref::LoadOp>(loc, state, ValueRange{slot(side, comp, k)});
+  }
+  void store(Value side, int comp, Value k, Value v) {
+    b.create<memref::StoreOp>(loc, v, state, ValueRange{slot(side, comp, k)});
+  }
+  // With constant sizes the same addresses are folded here.
+  Value load(int comp, int64_t k) {
+    return get(state, comp * op.getCapacity() + k);
+  }
+  void store(int comp, int64_t k, Value v) {
+    set(state, v, comp * op.getCapacity() + k);
+  }
+
+  // -- tables ---------------------------------------------------------------
+  Value table(Value t, Value i, int64_t j) {
+    return b.create<memref::LoadOp>(loc, t, ValueRange{i, m.index(j)});
+  }
+  Value asIndex(Value i32) {
+    return b.create<arith::IndexCastOp>(loc, b.getIndexType(), i32);
+  }
+  Value flag(Value flags, int32_t mask) {
+    Value zero = b.create<arith::ConstantOp>(loc, b.getI32IntegerAttr(0));
+    Value bits = b.create<arith::AndIOp>(
+        loc, flags, b.create<arith::ConstantOp>(loc, b.getI32IntegerAttr(mask)));
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, bits, zero);
+  }
+  template <typename F> void when(Value condition, F &&body) {
+    auto branch = b.create<scf::IfOp>(loc, condition, /*withElse=*/false);
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    body();
+  }
+  template <typename F> void loop(Value from, Value to, F &&body) {
+    auto nest = b.create<scf::ForOp>(loc, from, to, m.index(1));
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(nest.getBody());
+    body(nest.getInductionVar());
+  }
+
+  // -- tissue maps and outputs ----------------------------------------------
+  Value gather(Value map, ArrayRef<Value> leading = {});
+  void write(Value out, SmallVector<Value> row, Value re, Value im);
+
+  // -- physics --------------------------------------------------------------
+  struct Pulse {
+    Value e1, e2, recovery, d1, d2; // relaxation and its derivatives
+    Value c, s, sh, hs, flip;       // rotation; flip for the B1 derivative
+    Value frameC, frameS;           // change of the pulse phase
+  };
+  using Triple = std::array<Value, 3>;
+  void step(const Pulse &q, bool frame, bool zeroth,
+            SmallVectorImpl<Triple> &x);
+  void pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count);
+  void pulseOnGPU(const Pulse &q, Value flags, Value shifts);
+  void sample(Value j);
+
+  OpBuilder &b;
+  EPGOp op;
+  Location loc;
+  bool unroll;
+  Value voxels;
+  SmallVector<int64_t> wrt;
+  int sets, parts;
+  Math m;
+
+  Value voxel, state, stride, side;
+  Value rate1, rate2, slope1, slope2, b1;
+  Value relax, turn, decay; // cells: { e1, e2, recovery, d1, d2 }, ...
+  Value sums;               // coefficients on the temporal basis
+  Value rows;               // how many of them
+};
+
+Value Emitter::gather(Value map, ArrayRef<Value> leading) {
+  SmallVector<Value> at(leading.begin(), leading.end());
+  at.push_back(voxel);
+  if (m.lanes == 1)
+    return b.create<memref::LoadOp>(loc, map, at);
+  // Lanes past the last voxel repeat it; they are not written back.
+  Value last = m.isub(voxels, m.index(1));
+  Value v = m.cst(0.0);
+  for (int64_t lane = 0; lane < m.lanes; ++lane) {
+    at.back() = b.create<arith::MinSIOp>(loc, m.iadd(voxel, m.index(lane)), last);
+    v = b.create<vector::InsertOp>(
+        loc, b.create<memref::LoadOp>(loc, map, at).getResult(), v,
+        ArrayRef<int64_t>{lane});
+  }
+  return v;
+}
+
+void Emitter::write(Value out, SmallVector<Value> row, Value re, Value im) {
+  Value at = m.imul(voxel, m.index(2));
+  row.push_back(at);
+  if (m.lanes == 1) {
+    b.create<memref::StoreOp>(loc, re, out, row);
+    row.back() = m.iadd(at, m.index(1));
+    b.create<memref::StoreOp>(loc, im, out, row);
+    return;
+  }
+  SmallVector<int64_t> interleave;
+  for (int64_t lane = 0; lane < m.lanes; ++lane) {
+    interleave.push_back(lane);
+    interleave.push_back(lane + m.lanes);
+  }
+  Value both = b.create<vector::ShuffleOp>(loc, re, im, interleave);
+  Value left = m.isub(voxels, voxel);
+  Value full = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, left,
+                                       m.index(m.lanes));
+  auto branch = b.create<scf::IfOp>(loc, full, /*withElse=*/true);
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToStart(branch.thenBlock());
+  b.create<vector::StoreOp>(loc, both, out, row);
+  b.setInsertionPointToStart(branch.elseBlock());
+  Value mask = b.create<vector::CreateMaskOp>(
+      loc, VectorType::get({2 * m.lanes}, b.getI1Type()),
+      ValueRange{m.imul(left, m.index(2))});
+  b.create<vector::MaskedStoreOp>(loc, out, row, mask, both);
+}
+
+/// Relax and rotate one order.  `x` holds (p, m, z) per set and part, in
+/// component order, and is replaced.
+void Emitter::step(const Pulse &q, bool frame, bool zeroth,
+                   SmallVectorImpl<Triple> &x) {
+  if (frame) {
+    // Set 0 lies across the pulse's axis, set 1 along it: F+ = b + i a and
+    // F- = b' + i a' in the frame of the pulse.  A new phase turns the frame.
+    for (int t = 0; t < parts; ++t) {
+      Triple &a = x[t], &c = x[parts + t];
+      Value ap = m.sub(m.mul(a[P], q.frameC), m.mul(c[P], q.frameS));
+      Value bp = m.mad(c[P], q.frameC, m.mul(a[P], q.frameS));
+      Value am = m.mad(a[M], q.frameC, m.mul(c[M], q.frameS));
+      Value bm = m.sub(m.mul(c[M], q.frameC), m.mul(a[M], q.frameS));
+      a[P] = ap, a[M] = am, c[P] = bp, c[M] = bm;
+    }
+  }
+  for (int set = 0; set < sets; ++set) {
+    Triple *y = &x[set * parts];
+    bool recovers = zeroth && set == 0;
+    // Tangents first: they need the state before it moves on.
+    for (int t = 1; t < parts; ++t) {
+      int64_t by = wrt[t - 1];
+      y[t][P] = m.mul(y[t][P], q.e2);
+      y[t][M] = m.mul(y[t][M], q.e2);
+      y[t][Z] = m.mul(y[t][Z], q.e1);
+      if (by == T2) {
+        y[t][P] = m.mad(y[0][P], q.d2, y[t][P]);
+        y[t][M] = m.mad(y[0][M], q.d2, y[t][M]);
+      } else if (by == T1) {
+        // d/dT1 of z e1 + (1 - e1).
+        Value z = recovers ? m.sub(y[0][Z], m.cst(1.0)) : y[0][Z];
+        y[t][Z] = m.mad(z, q.d1, y[t][Z]);
+      }
+    }
+    y[0][P] = m.mul(y[0][P], q.e2);
+    y[0][M] = m.mul(y[0][M], q.e2);
+    y[0][Z] = recovers ? m.mad(y[0][Z], q.e1, q.recovery) : m.mul(y[0][Z], q.e1);
+
+    Triple before = y[0];
+    for (int t = 0; t < parts; ++t) {
+      Value d = m.sub(y[t][P], y[t][M]);
+      Value u = m.mad(q.sh, d, m.mul(q.s, y[t][Z]));
+      Value z = m.mad(q.c, y[t][Z], m.mul(q.hs, d));
+      if (t > 0 && wrt[t - 1] == B1) {
+        // The derivative of the rotation by its angle, on the state it turned.
+        Value d0 = m.sub(before[P], before[M]);
+        Value du = m.mad(q.hs, d0, m.mul(q.c, before[Z]));
+        Value dz = m.sub(m.mul(m.mul(q.c, m.cst(0.5)), d0), m.mul(q.s, before[Z]));
+        u = m.mad(du, q.flip, u);
+        z = m.mad(dz, q.flip, z);
+      }
+      y[t][P] = m.sub(y[t][P], u);
+      y[t][M] = m.add(y[t][M], u);
+      y[t][Z] = z;
+    }
+  }
+}
+
+/// One pass per pulse from one buffer to the other: read each order where
+/// the dephasing since the last pulse moved it from, relax it, rotate it.
+/// The ghost orders p[-1], p[-2] hold what crosses zero from m.
+void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count) {
+  Value zero = m.index(0), one = m.index(1);
+  Value from = b.create<memref::LoadOp>(loc, side, ValueRange{zero});
+  Value to = m.isub(one, from);
+  when(flag(flags, SPOIL), [&] {
+    Value end = m.iadd(count, m.index(GHOSTS));
+    loop(m.index(-GHOSTS), end, [&](Value k) {
+      for (int set = 0; set < sets; ++set)
+        for (int t = 0; t < parts; ++t)
+          for (int which : {P, M})
+            store(from, component(set, t, which), k, m.cst(0.0));
+    });
+  });
+  auto order = [&](Value k, bool frame, bool zeroth) {
+    SmallVector<Triple> x;
+    for (int set = 0; set < sets; ++set)
+      for (int t = 0; t < parts; ++t)
+        x.push_back({load(from, component(set, t, P), m.isub(k, shifts)),
+                     load(from, component(set, t, M), m.iadd(k, shifts)),
+                     load(from, component(set, t, Z), k)});
+    // A shift of zero orders leaves p[0] itself; any other brings it from m
+    // through the ghosts, so both cases are the one read above.
+    step(q, frame, zeroth, x);
+    for (int set = 0; set < sets; ++set)
+      for (int t = 0; t < parts; ++t)
+        for (int which : {P, M, Z})
+          store(to, component(set, t, which), k, x[set * parts + t][which]);
+  };
+  auto pass = [&](bool frame) {
+    order(zero, frame, true);
+    loop(one, count, [&](Value k) { order(k, frame, false); });
+  };
+  if (sets == 2) {
+    auto branch = b.create<scf::IfOp>(loc, flag(flags, NEW_PHASE), true);
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPointToStart(branch.thenBlock());
+      pass(true);
+      b.setInsertionPointToStart(branch.elseBlock());
+      pass(false);
+    }
+  } else {
+    pass(false);
+  }
+  for (int set = 0; set < sets; ++set)
+    for (int t = 0; t < parts; ++t)
+      for (int64_t g = 1; g <= GHOSTS; ++g) {
+        Value v = load(to, component(set, t, M), m.index(g));
+        store(to, component(set, t, P), m.index(-g), set == 0 ? m.neg(v) : v);
+      }
+  b.create<memref::StoreOp>(loc, to, side, ValueRange{zero});
+}
+
+void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
+  int64_t n = op.getCapacity();
+  when(flag(flags, SPOIL), [&] {
+    for (int set = 0; set < sets; ++set)
+      for (int t = 0; t < parts; ++t)
+        for (int which : {P, M})
+          for (int64_t k = 0; k < n; ++k)
+            store(component(set, t, which), k, m.cst(0.0));
+  });
+  auto shift = [&](int64_t by) {
+    // Orders at and beyond the requested number stay zero.
+    SmallVector<Value> kept(n);
+    for (int64_t k = 0; k < n; ++k)
+      kept[k] = m.less(m.index(k), op.getStates());
+    for (int set = 0; set < sets; ++set)
+      for (int t = 0; t < parts; ++t) {
+        SmallVector<Value> p, q;
+        for (int64_t k = 0; k < n; ++k) {
+          p.push_back(load(component(set, t, P), k));
+          q.push_back(load(component(set, t, M), k));
+        }
+        Value zero = m.cst(0.0);
+        for (int64_t k = 0; k < n; ++k) {
+          Value up;
+          if (k >= by) {
+            up = m.select(kept[k], p[k - by], zero);
+          } else {
+            up = by - k < n ? q[by - k] : zero;
+            if (set == 0)
+              up = m.neg(up);
+            if (k > 0)
+              up = m.select(kept[k], up, zero);
+          }
+          store(component(set, t, P), k, up);
+          store(component(set, t, M), k, k + by < n ? q[k + by] : zero);
+        }
+      }
+  };
+  for (int64_t by : {1, 2})
+    when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, shifts, m.index(by)),
+         [&] { shift(by); });
+  auto pass = [&](bool frame) {
+    for (int64_t k = 0; k < n; ++k) {
+      SmallVector<Triple> x;
+      for (int set = 0; set < sets; ++set)
+        for (int t = 0; t < parts; ++t)
+          x.push_back({load(component(set, t, P), k), load(component(set, t, M), k),
+                       load(component(set, t, Z), k)});
+      step(q, frame, k == 0, x);
+      for (int set = 0; set < sets; ++set)
+        for (int t = 0; t < parts; ++t)
+          for (int which : {P, M, Z})
+            store(component(set, t, which), k, x[set * parts + t][which]);
+    }
+  };
+  if (sets == 2) {
+    auto branch = b.create<scf::IfOp>(loc, flag(flags, NEW_PHASE), true);
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    pass(true);
+    b.setInsertionPointToStart(branch.elseBlock());
+    pass(false);
+  } else {
+    pass(false);
+  }
+}
+
+void Emitter::sample(Value j) {
+  Value flags = table(op.getSampleInts(), j, 0);
+  Value shifts = asIndex(table(op.getSampleInts(), j, 1));
+  bool slopes = llvm::is_contained(wrt, int64_t(T2));
+  when(flag(flags, NEW_TIME), [&] {
+    Value t = m.splat(b.create<memref::LoadOp>(loc, op.getSampleTimes(), j));
+    Value e = m.expAndExpm1(m.neg(m.mul(rate2, t))).first;
+    set(decay, e, 0);
+    if (slopes)
+      set(decay, m.mul(m.mul(slope2, t), e), 1);
+  });
+  Value e = get(decay, 0);
+  Value now;
+  if (!unroll)
+    now = b.create<memref::LoadOp>(loc, side, ValueRange{m.index(0)});
+
+  // The zeroth transverse order at the sample: what `shifts` more orders of
+  // dephasing bring there from m.
+  SmallVector<Value> zeroth;
+  for (int set = 0; set < sets; ++set)
+    for (int t = 0; t < parts; ++t) {
+      Value v;
+      if (!unroll) {
+        v = load(now, component(set, t, P), m.isub(m.index(0), shifts));
+      } else {
+        v = load(component(set, t, P), 0);
+        for (int64_t by : {1, 2}) {
+          Value w = load(component(set, t, M), by);
+          v = m.select(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                               shifts, m.index(by)),
+                       set == 0 ? m.neg(w) : w, v);
+        }
+      }
+      zeroth.push_back(v);
+    }
+  SmallVector<Value> held(zeroth);
+  for (int set = 0; set < sets; ++set)
+    for (int t = 0; t < parts; ++t) {
+      Value &v = held[set * parts + t];
+      v = m.mul(v, e);
+      if (t > 0 && wrt[t - 1] == T2)
+        v = m.mad(zeroth[set * parts], get(decay, 1), v);
+    }
+
+  // Times the sample's factor.  With one set the factor holds the i that
+  // turns the across-axis states into signal.
+  auto contribution = [&](int t, Value r) -> std::pair<Value, Value> {
+    Value fr = m.splat(b.create<memref::LoadOp>(loc, op.getFactors(),
+                                                ValueRange{j, r, m.index(0)}));
+    Value fi = m.splat(b.create<memref::LoadOp>(loc, op.getFactors(),
+                                                ValueRange{j, r, m.index(1)}));
+    Value a = held[t];
+    if (sets == 1)
+      return {m.mul(fr, a), m.mul(fi, a)};
+    Value c = held[parts + t];
+    return {m.sub(m.mul(fr, c), m.mul(fi, a)), m.mad(fr, a, m.mul(fi, c))};
+  };
+  auto tangent = [&](int t, std::pair<Value, Value> v) -> std::pair<Value, Value> {
+    Value ar = gather(op.getAmplitudeRe()), ai = gather(op.getAmplitudeIm());
+    Value f = gather(op.getChain(), {m.index(t - 1)});
+    ar = m.mul(ar, f), ai = m.mul(ai, f);
+    return {m.sub(m.mul(ar, v.first), m.mul(ai, v.second)),
+            m.mad(ar, v.second, m.mul(ai, v.first))};
+  };
+
+  if (!op.getProjected()) {
+    Value row = asIndex(table(op.getSampleInts(), j, 2));
+    for (int t = 0; t < parts; ++t) {
+      auto v = contribution(t, m.index(0));
+      if (t == 0) {
+        write(op.getSignal(), {row}, v.first, v.second);
+      } else {
+        v = tangent(t, v);
+        write(op.getJacobian(), {row, m.index(t - 1)}, v.first, v.second);
+      }
+    }
+    return;
+  }
+  auto accumulate = [&](Value r) {
+    for (int t = 0; t < parts; ++t) {
+      auto v = contribution(t, r);
+      for (int64_t part : {0, 1}) {
+        Value at = m.iadd(m.imul(r, m.index(2 * parts)), m.index(2 * t + part));
+        Value old = b.create<memref::LoadOp>(loc, sums, at);
+        b.create<memref::StoreOp>(loc, m.add(old, part ? v.second : v.first), sums, at);
+      }
+    }
+  };
+  if (!unroll) {
+    loop(m.index(0), rows, accumulate);
+    return;
+  }
+  // Two halves: most bases need the first only.
+  for (int64_t half = 0; half < 2; ++half)
+    when(m.less(m.index(half * COEFFICIENTS / 2), rows), [&] {
+      for (int64_t r = 0; r < COEFFICIENTS / 2; ++r)
+        when(m.less(m.index(half * COEFFICIENTS / 2 + r), rows),
+             [&] { accumulate(m.index(half * COEFFICIENTS / 2 + r)); });
+    });
+}
+
+void Emitter::run(Value voxelStart) {
+  voxel = voxelStart;
+  Value zero = m.index(0), one = m.index(1);
+  bool by1 = llvm::is_contained(wrt, int64_t(T1));
+  bool by2 = llvm::is_contained(wrt, int64_t(T2));
+
+  // Rates in 1/s from times in ms; slopes are minus their derivatives.
+  Value thousand = m.cst(1000.0);
+  auto rate = [&](Value map) -> Value {
+    return b.create<arith::DivFOp>(loc, thousand, gather(map));
+  };
+  rate1 = rate(op.getT1());
+  rate2 = rate(op.getT2());
+  slope1 = m.mul(m.mul(rate1, rate1), m.cst(1e-3));
+  slope2 = m.mul(m.mul(rate2, rate2), m.cst(1e-3));
+  if (op.getB1())
+    b1 = gather(op.getB1());
+
+  // The states: at rest, so that only the longitudinal zeroth order is one.
+  int comps = sets * parts * 3;
+  relax = cell(5), turn = cell(4), decay = cell(2);
+  if (unroll) {
+    int64_t n = op.getCapacity();
+    state = cell(comps * n);
+    for (int c = 0; c < comps; ++c)
+      for (int64_t k = 0; k < n; ++k)
+        store(c, k, m.cst(c == Z && k == 0 ? 1.0 : 0.0));
+  } else {
+    // Orders -2 to n + 1, the last two always zero.
+    stride = m.iadd(op.getStates(), m.index(2 * GHOSTS));
+    Value size = m.imul(stride, m.index(2 * comps));
+    state = b.create<memref::AllocaOp>(
+        loc, MemRefType::get({ShapedType::kDynamic}, m.number()), size);
+    loop(zero, size, [&](Value i) {
+      b.create<memref::StoreOp>(loc, m.cst(0.0), state, i);
+    });
+    store(zero, component(0, 0, Z), zero, m.cst(1.0));
+    side = b.create<memref::AllocaOp>(loc, MemRefType::get({1}, b.getIndexType()));
+    b.create<memref::StoreOp>(loc, zero, side, ValueRange{zero});
+  }
+  for (int64_t i = 0; i < 5; ++i)
+    set(relax, m.cst(0.0), i);
+  for (int64_t i = 0; i < 4; ++i)
+    set(turn, m.cst(0.0), i);
+  for (int64_t i = 0; i < 2; ++i)
+    set(decay, m.cst(0.0), i);
+  if (op.getProjected()) {
+    rows = b.create<memref::DimOp>(loc, op.getFactors(), 1);
+    if (unroll) {
+      sums = cell(COEFFICIENTS * 2 * parts);
+      for (int64_t i = 0; i < COEFFICIENTS * 2 * parts; ++i)
+        set(sums, m.cst(0.0), i);
+    } else {
+      Value size = m.imul(rows, m.index(2 * parts));
+      sums = b.create<memref::AllocaOp>(
+          loc, MemRefType::get({ShapedType::kDynamic}, m.number()), size);
+      loop(zero, size, [&](Value i) {
+        b.create<memref::StoreOp>(loc, m.cst(0.0), sums, i);
+      });
+    }
+  }
+
+  Value pulses = b.create<memref::DimOp>(loc, op.getPulseInts(), 0);
+  loop(zero, pulses, [&](Value i) {
+    Value flags = table(op.getPulseInts(), i, 0);
+    Value shifts = asIndex(table(op.getPulseInts(), i, 1));
+    auto value = [&](int64_t j) { return table(op.getPulseValues(), i, j); };
+    // Exponentials only where the interval changes, sines only where the
+    // flip does: most trains repeat both.
+    when(flag(flags, NEW_INTERVAL), [&] {
+      Value dt = m.splat(value(0));
+      auto [e1, less1] = m.expAndExpm1(m.neg(m.mul(rate1, dt)));
+      Value e2 = m.expAndExpm1(m.neg(m.mul(rate2, dt))).first;
+      set(relax, e1, 0);
+      set(relax, e2, 1);
+      set(relax, m.neg(less1), 2);
+      if (by1)
+        set(relax, m.mul(m.mul(slope1, dt), e1), 3);
+      if (by2)
+        set(relax, m.mul(m.mul(slope2, dt), e2), 4);
+    });
+    Pulse q;
+    q.e1 = get(relax, 0), q.e2 = get(relax, 1), q.recovery = get(relax, 2);
+    q.d1 = get(relax, 3), q.d2 = get(relax, 4);
+    if (b1) {
+      when(flag(flags, NEW_FLIP), [&] {
+        auto branch = b.create<scf::IfOp>(loc, flag(flags, FIXED), true);
+        OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPointToStart(branch.thenBlock());
+        set(turn, m.splat(value(2)), 0);
+        set(turn, m.splat(value(3)), 1);
+        set(turn, m.splat(value(4)), 2);
+        b.setInsertionPointToStart(branch.elseBlock());
+        auto [s, c] = m.sincos(m.mul(m.splat(value(1)), b1));
+        set(turn, c, 0);
+        set(turn, s, 1);
+        set(turn, m.mul(m.cst(0.5), m.sub(m.cst(1.0), c)), 2);
+      });
+      q.c = get(turn, 0), q.s = get(turn, 1), q.sh = get(turn, 2);
+      q.flip = m.splat(value(1));
+    } else {
+      q.c = m.splat(value(2)), q.s = m.splat(value(3)), q.sh = m.splat(value(4));
+    }
+    q.hs = m.mul(m.cst(0.5), q.s);
+    if (sets == 2)
+      q.frameC = m.splat(value(5)), q.frameS = m.splat(value(6));
+
+    if (unroll)
+      pulseOnGPU(q, flags, shifts);
+    else
+      pulseOnCPU(q, flags, shifts, asIndex(table(op.getPulseInts(), i, 3)));
+
+    // Its samples run from the end of the previous pulse's.
+    Value first = asIndex(table(op.getPulseInts(), i, 4));
+    Value end = asIndex(table(op.getPulseInts(), i, 2));
+    loop(first, end, [&](Value j) { sample(j); });
+  });
+
+  if (!op.getProjected())
+    return;
+  auto finish = [&](Value r) {
+    auto sum = [&](int64_t j) -> Value {
+      return b.create<memref::LoadOp>(
+          loc, sums, m.iadd(m.imul(r, m.index(2 * parts)), m.index(j)));
+    };
+    write(op.getSignal(), {r}, sum(0), sum(1));
+    if (parts == 1)
+      return;
+    Value ar = gather(op.getAmplitudeRe()), ai = gather(op.getAmplitudeIm());
+    for (int t = 1; t < parts; ++t) {
+      Value f = gather(op.getChain(), {m.index(t - 1)});
+      Value re = m.mul(sum(2 * t), f), im = m.mul(sum(2 * t + 1), f);
+      write(op.getJacobian(), {r, m.index(t - 1)},
+            m.sub(m.mul(ar, re), m.mul(ai, im)), m.mad(ar, im, m.mul(ai, re)));
+    }
+  };
+  if (!unroll) {
+    loop(zero, rows, finish);
+    return;
+  }
+  for (int64_t r = 0; r < COEFFICIENTS; ++r)
+    when(m.less(m.index(r), rows), [&] { finish(m.index(r)); });
+}
+
+struct LowerEPGPass : PassWrapper<LowerEPGPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerEPGPass)
+  LowerEPGPass() = default;
+  LowerEPGPass(const LowerEPGPass &other) : PassWrapper(other) {}
+
+  Option<int64_t> lanes{*this, "lanes",
+                        llvm::cl::desc("Voxels per vector (1: scalar code)"),
+                        llvm::cl::init(1)};
+  Option<bool> unroll{*this, "unroll-orders",
+                      llvm::cl::desc("Keep the orders in registers"),
+                      llvm::cl::init(false)};
+
+  StringRef getArgument() const final { return "mri-lower-epg"; }
+  StringRef getDescription() const final {
+    return "Lower mri.epg to a parallel loop over voxels";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, func::FuncDialect, LLVM::LLVMDialect,
+                    math::MathDialect, memref::MemRefDialect, scf::SCFDialect,
+                    vector::VectorDialect>();
+  }
+
+  /// On a CPU the body is a function of its own, called once per vector of
+  /// voxels: its stack buffers then live in a function's entry and are
+  /// released when it returns, whatever thread runs the loop.
+  void outline(OpBuilder &b, EPGOp op, Value voxel, Value voxels) {
+    Location loc = op.getLoc();
+    SmallVector<Value> args{voxel, voxels};
+    args.append(op->operand_begin(), op->operand_end());
+    auto parent = op->getParentOfType<func::FuncOp>();
+    OpBuilder top(parent);
+    auto fn = top.create<func::FuncOp>(
+        loc, (parent.getName() + "_voxels").str(),
+        top.getFunctionType(ValueRange(args).getTypes(), {}));
+    fn.setPrivate();
+    fn->setAttr("llvm.linkage", LLVM::LinkageAttr::get(b.getContext(),
+                                                       LLVM::Linkage::Internal));
+    Block *entry = fn.addEntryBlock();
+    OpBuilder inner = OpBuilder::atBlockBegin(entry);
+    auto copy = cast<EPGOp>(inner.clone(*op));
+    copy->setOperands(entry->getArguments().drop_front(2));
+    inner.setInsertionPoint(copy);
+    Emitter(inner, copy, lanes, unroll, entry->getArgument(1)).run(entry->getArgument(0));
+    copy.erase();
+    inner.setInsertionPointToEnd(entry);
+    inner.create<func::ReturnOp>(loc);
+    b.create<func::CallOp>(loc, fn, args);
+  }
+
+  void runOnOperation() override {
+    SmallVector<EPGOp> ops;
+    getOperation().walk([&](EPGOp op) { ops.push_back(op); });
+    for (EPGOp op : ops) {
+      if (unroll && op.getCapacity() < 1) {
+        op.emitError("orders in registers need a capacity");
+        return signalPassFailure();
+      }
+      OpBuilder b(op);
+      Location loc = op.getLoc();
+      Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+      Value step = b.create<arith::ConstantIndexOp>(loc, lanes);
+      // The signal is interleaved complex, two numbers per voxel.
+      Value voxels = b.create<arith::DivUIOp>(
+          loc, b.create<memref::DimOp>(loc, op.getSignal(), 1),
+          b.create<arith::ConstantIndexOp>(loc, 2));
+      auto loop = b.create<scf::ParallelOp>(loc, ValueRange{zero}, ValueRange{voxels},
+                                            ValueRange{step});
+      b.setInsertionPointToStart(loop.getBody());
+      Value voxel = loop.getInductionVars()[0];
+      if (unroll)
+        Emitter(b, op, lanes, unroll, voxels).run(voxel);
+      else
+        outline(b, op, voxel, voxels);
+      op.erase();
+    }
+  }
+};
+
+/// Stack buffers of fixed size move to the entry of the GPU function that
+/// uses them, which is where LLVM turns them into registers.
+struct HoistAllocasPass
+    : PassWrapper<HoistAllocasPass, OperationPass<gpu::GPUModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(HoistAllocasPass)
+  StringRef getArgument() const final { return "mri-hoist-allocas"; }
+  StringRef getDescription() const final {
+    return "Move fixed-size stack buffers to the entry of their GPU function";
+  }
+  void runOnOperation() override {
+    getOperation().walk([](gpu::GPUFuncOp fn) {
+      SmallVector<memref::AllocaOp> allocas;
+      fn.walk([&](memref::AllocaOp op) {
+        if (op.getType().hasStaticShape())
+          allocas.push_back(op);
+      });
+      Block &entry = fn.getBody().front();
+      for (memref::AllocaOp op : allocas)
+        op->moveBefore(&entry, entry.begin());
+    });
+  }
+};
+
+} // namespace
+
+void mrlang::mri::registerEPGPasses() {
+  PassRegistration<LowerEPGPass>();
+  PassRegistration<HoistAllocasPass>();
+}

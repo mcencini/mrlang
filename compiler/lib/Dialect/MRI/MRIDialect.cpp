@@ -354,3 +354,46 @@ void AdjointOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
   results.add<DoubleAdjoint, AdjointOfCompose>(context);
 }
+
+//===----------------------------------------------------------------------===//
+// mri.epg
+//===----------------------------------------------------------------------===//
+
+LogicalResult EPGOp::verify() {
+  bool derivatives = !getWrt().empty();
+  if (derivatives != static_cast<bool>(getJacobian()))
+    return emitOpError("needs a jacobian buffer exactly when `wrt` names a property");
+  int64_t last = -1;
+  for (int64_t p : getWrt()) {
+    if (p <= last || p > 2)
+      return emitOpError("`wrt` lists properties 0 (T1), 1 (T2), 2 (B1) in "
+                         "increasing order");
+    last = p;
+  }
+  if (last == 2 && !getB1())
+    return emitOpError("a derivative by B1 needs a B1 map");
+  Type real = cast<MemRefType>(getT1().getType()).getElementType();
+  if (!isa<FloatType>(real))
+    return emitOpError("tissue maps must be real");
+  auto check = [&](Value v, int64_t rank, Type elem, StringRef what) -> LogicalResult {
+    auto type = cast<MemRefType>(v.getType());
+    if (type.getRank() != rank || type.getElementType() != elem)
+      return emitOpError() << what << " must have " << rank
+                           << " dimensions of " << elem << ", not " << type;
+    return success();
+  };
+  Type i32 = IntegerType::get(getContext(), 32);
+  if (failed(check(getPulseInts(), 2, i32, "pulse_ints")) ||
+      failed(check(getPulseValues(), 2, real, "pulse_values")) ||
+      failed(check(getSampleInts(), 2, i32, "sample_ints")) ||
+      failed(check(getSampleTimes(), 1, real, "sample_times")) ||
+      failed(check(getFactors(), 3, real, "factors")) ||
+      failed(check(getT2(), 1, real, "t2")) ||
+      failed(check(getSignal(), 2, real, "signal")) ||
+      (getB1() && failed(check(getB1(), 1, real, "b1"))))
+    return failure();
+  if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
+                      failed(check(getJacobian(), 3, real, "jacobian"))))
+    return failure();
+  return success();
+}

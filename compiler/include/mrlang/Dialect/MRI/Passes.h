@@ -20,6 +20,9 @@ std::unique_ptr<mlir::Pass> createReuseBuffersPass();
 /// Bufferized mri kernels -> calls into the mrlang runtime library.
 std::unique_ptr<mlir::Pass> createLowerToRuntimePass();
 
+/// mri.epg -> a parallel loop over voxels around the event loop (LowerEPG.cpp).
+void registerEPGPasses();
+
 /// Register the passes of this dialect with the global pass registry.
 void registerPasses();
 

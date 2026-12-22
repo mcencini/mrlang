@@ -1,0 +1,452 @@
+"""Nonlinear operators and the compiled signal models.
+
+The reference is a textbook extended phase graph written out below in complex
+double precision, differentiated by PyTorch, and BlochSim where installed."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+BOUNDS = {"T1": (100.0, 4000.0), "T2": (5.0, 500.0), "B1": (0.3, 2.0)}
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm().clamp_min(1e-30))
+
+
+def gen(seed):
+    return torch.Generator().manual_seed(seed)
+
+
+def textbook(train, T1, T2, B1, states, receiver=1.0):
+    """Weigel's EPG: F+, F-, Z of every order, event after event."""
+    c = torch.complex128
+    r1, r2, B1 = 1e3 / T1.double(), 1e3 / T2.double(), B1.double()
+    zero = torch.zeros((len(T1), states), dtype=c)
+    fp, fm, z = zero, zero, zero.clone()
+    z[:, 0] = 1.0
+    out = []
+    for e in train.events:
+        if e[0] == "wait":
+            e1, e2 = torch.exp(-e[1] * r1)[:, None], torch.exp(-e[1] * r2)[:, None]
+            fp, fm, z = fp * e2, fm * e2, z * e1
+            z = torch.cat([z[:, :1] + 1 - e1, z[:, 1:]], 1)
+        elif e[0] == "dephase":
+            for _ in range(e[1]):
+                fm = torch.cat([fm[:, 1:], zero[:, :1]], 1)
+                fp = torch.cat([fm[:, :1].conj(), fp[:, :-1]], 1)
+        elif e[0] == "spoil":
+            fp, fm = zero, zero
+        elif e[0] == "invert":
+            z = -e[1] * z
+        elif e[0] == "pulse":
+            a, p = (e[1] * B1)[:, None], torch.tensor(e[2], dtype=torch.float64)
+            u, v, s = torch.cos(a / 2) ** 2, torch.sin(a / 2) ** 2, torch.sin(a)
+            w = torch.polar(torch.ones_like(p), p)
+            fp, fm, z = (
+                u * fp + w**2 * v * fm - 1j * w * s * z,
+                w.conj() ** 2 * v * fp + u * fm + 1j * w.conj() * s * z,
+                -0.5j * w.conj() * s * fp + 0.5j * w * s * fm + torch.cos(a) * z,
+            )
+        else:
+            out.append(receiver * fp[:, 0] * complex(math.cos(e[1]), -math.sin(e[1])))
+    return torch.stack(out)
+
+
+def odd_train():
+    """A bit of everything: more dephasing than one table row takes, samples
+    before the first pulse, between gradients and after spoiling."""
+    t = mr.Train().sample()
+    t.pulse(1.0, 0.3).wait(4e-3).sample(0.2).dephase(3).sample().wait(3e-3)
+    t.pulse(2.0, 0.3 + math.pi).dephase(2).wait(4e-3).sample().dephase()
+    t.pulse(2.5, 0.3).dephase().sample().dephase(4).wait(2e-3).invert(0.8)
+    t.wait(20e-3).pulse(0.7, 0.3).dephase(2).sample(1.0).spoil().sample()
+    return (
+        t.wait(5e-3)
+        .pulse(1.2, 0.3)
+        .sample()
+        .dephase(5)
+        .pulse(2.8, 0.3)
+        .dephase(5)
+        .sample()
+    )
+
+
+def sequences():
+    g = gen(0)
+    flips = 100 + 80 * torch.rand(14, generator=g)
+    angles, TR = 60 * torch.rand(60, generator=g), 9 + 4 * torch.rand(60, generator=g)
+    spoiled = (torch.arange(60.0) ** 2 * 58.5) % 360
+    odd = mr.EPGSequence(odd_train(), states=9)
+    phased = odd_train().wait(1e-3).pulse(1.0, 1.1).sample()
+    return {
+        "fse": mr.FSE(flips, 8.0, TR=2000.0),
+        "fse-cpmg-off": mr.FSE(
+            flips,
+            8.0,
+            TR=900.0,
+            exc_flip=75.0,
+            phases=torch.arange(14) * 11.0,
+            states=5,
+        ),
+        "mrf": mr.MRF(angles, TR, TI=20.0),
+        "mrf-rf-spoiled": mr.MRF(
+            angles, 10.0, phases=spoiled, states=24, inv_efficiency=0.9, repetitions=2
+        ),
+        "one-order": mr.MRF(angles, 10.0, states=1),
+        "odd": odd,
+        "odd-phased": mr.EPGSequence(phased, states=12),
+    }
+
+
+SEQUENCES = sequences()
+
+
+def tissue(n, device="cpu"):
+    """n = 37 leaves a partial vector at the end on every CPU level."""
+    return (
+        torch.linspace(300, 3000, n).to(device),
+        torch.linspace(200, 20, n).to(device),
+        (torch.linspace(0.7, 1.25, n)).to(device),
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", SEQUENCES)
+def test_signal_is_the_textbook_one(device, name):
+    s = SEQUENCES[name]
+    T1, T2, B1 = tissue(37, device)
+    want = textbook(s.train(), T1.cpu(), T2.cpu(), B1.cpu(), s.states, s.receiver)
+    assert rel(s(T1, T2, B1).cpu(), want) < 3e-6
+    want = textbook(s.train(), T1.cpu(), T2.cpu(), torch.ones(37), s.states, s.receiver)
+    assert rel(s(T1, T2).cpu(), want) < 3e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", SEQUENCES)
+@pytest.mark.parametrize(
+    "unknown", [("T1", "T2"), ("T2",), ("T1",), ("T2", "B1"), ("B1", "T1", "T2")]
+)
+def test_derivatives_are_those_of_the_textbook_signal(device, name, unknown):
+    s = SEQUENCES[name]
+    n = 21
+    maps = dict(zip(("T1", "T2", "B1"), tissue(n, device), strict=True))
+    rho = torch.randn(n, dtype=torch.complex64, generator=gen(3)).to(device)
+    M = s.operator(
+        (n,),
+        *unknown,
+        known={k: v for k, v in maps.items() if k not in unknown},
+        bounds={k: BOUNDS[k] for k in unknown},
+    )
+    x = M.initial(rho, **{k: maps[k] for k in unknown})
+    y, J = M._evaluate_and_linearize(x)
+    order = ("T1", "T2", "B1")
+    p = tuple(maps[k].cpu().double() for k in order)
+
+    def signal(*p):
+        return textbook(s.train(), *p, s.states, s.receiver)
+
+    assert rel(y.cpu(), rho.cpu() * signal(*p)) < 3e-6
+    assert rel(M(x).cpu(), y.cpu()) < 1e-6
+    # Voxels do not mix: one direction gives every voxel's derivative.
+    for k, name_ in enumerate(unknown):
+        at = order.index(name_)
+        low, high = BOUNDS[name_]
+        chain = (p[at] - low) * (high - p[at]) / (high - low)
+        along = tuple(chain if i == at else torch.zeros_like(chain) for i in range(3))
+        expected = rho.cpu() * torch.func.jvp(signal, p, along)[1]
+        d = torch.zeros(x.shape, dtype=torch.complex64, device=device)
+        d[k] = 1.0
+        assert rel(J(d).cpu(), expected) < 3e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("coefficients", [3, 7, 11])
+@pytest.mark.parametrize("name", ["fse", "mrf", "mrf-rf-spoiled"])
+def test_projection_during_the_simulation(device, coefficients, name):
+    s = SEQUENCES[name]
+    n = 19
+    T1, T2, _ = tissue(n, device)
+    B = torch.randn(s.tables.samples, coefficients, dtype=torch.complex64)
+    B = torch.linalg.qr(B)[0].to(device)
+    full, small = (
+        s.operator(
+            (n,), "T1", "T2", bounds={k: BOUNDS[k] for k in ("T1", "T2")}, basis=b
+        )
+        for b in (None, B.mT)
+    )
+    x = full.initial(1 - 0.5j, T1=T1, T2=T2)
+    want = torch.einsum("tr,tkv->rkv", B.conj(), full._simulate(x, True))
+    assert rel(small._simulate(x, True), want) < 2e-6
+    assert rel(small(x), B.conj().T @ full(x)) < 2e-6
+
+
+def test_a_basis_changed_in_place_is_noticed():
+    s = SEQUENCES["fse"]
+    B = torch.eye(s.tables.samples, dtype=torch.complex64)[:3].clone()
+    M = s.operator((5,), "T2", known={"T1": 900.0}, basis=B)
+    x = M.initial(1.0, T2=80.0)
+    before = M(x)
+    B *= 2
+    assert rel(M(x), 2 * before) < 1e-6
+
+
+def test_every_instruction_level_agrees():
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import torch, mrlang as mr;"
+        "s = mr.MRF([10., 40., 60., 20.], 10., TI=15.);"
+        "T = torch.linspace(50, 300, 33);"
+        "M = s.operator((33,), 'T1', 'T2');"
+        "J = M._simulate(M.initial(1+1j, T1=8*T, T2=T), True);"
+        "print(' '.join(f'{v:.5e}' for v in torch.view_as_real(J).flatten().tolist()))"
+    )
+    have = {"AVX512": 3, "AVX2": 2}.get(torch.backends.cpu.get_cpu_capability(), 1)
+    out = []
+    for level in ("x86-64", "x86-64-v3", "x86-64-v4")[:have]:
+        env = {**os.environ, "MRLANG_CPU_LEVEL": level}
+        r = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
+        out.append(torch.tensor([float(v) for v in r.stdout.split()]))
+    for o in out[1:]:
+        assert rel(o, out[0]) < 1e-5
+
+
+# --- against BlochSim -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("which", ["fse", "mrf"])
+def test_blochsim_gives_the_same_images_and_jacobian(which):
+    blochsim = pytest.importorskip("blochsim")
+    models = pytest.importorskip("blochsim.models")
+    if not hasattr(blochsim, "ModelOperator") or not hasattr(models, "FSEModel"):
+        pytest.skip("this blochsim has no ModelOperator or no FSEModel")
+    flips = 60 * torch.rand(40, generator=gen(5))
+    if which == "fse":
+        ours = mr.FSE(flips + 110, 8.0, TR=2000.0)
+        theirs = models.FSEModel(flip=flips + 110, ESP=8.0, TR=2000.0)
+    else:
+        ours = mr.MRF(flips, 12.0, TI=20.0)
+        theirs = models.MRFModel(flip=flips, TR=12.0, TI=20.0)
+    T1, T2, _ = tissue(25)
+    rho = torch.randn(25, dtype=torch.complex64, generator=gen(6))
+    bounds = {k: BOUNDS[k] for k in ("T1", "T2")}
+    M = ours.operator((25,), "T1", "T2", bounds=bounds)
+    O = blochsim.ModelOperator(theirs, "T1", "T2", bounds=bounds)  # noqa: E741
+    x, xo = (m.initial(amplitude=rho, T1=T1, T2=T2) for m in (_Shaped(M), _Shaped(O)))
+    # The variables themselves are the same.
+    assert rel(x[:2].real, xo[:, :2].T) < 1e-5
+    assert rel(M(x), O(xo).T) < 5e-6
+    J = M.linearize(x).factors[0].weights
+    want = O.jacobian(xo).permute(2, 1, 0)[:, :3]
+    assert rel(J, want) < 1e-5
+
+
+class _Shaped:
+    """Both packages' ``initial``, with the one difference in how they are called."""
+
+    def __init__(self, m):
+        self.m = m
+
+    def initial(self, **kw):
+        if isinstance(self.m, mr.NonlinearOperator):
+            return self.m.initial(**kw)
+        return self.m.initial((25,), **kw)
+
+
+# --- the operator interface --------------------------------------------------------
+
+
+def encoded(device, coefficients=4, frames=60, shape=(12, 10), coils=3):
+    """MRF through a basis, coil maps, FFT and a mask per frame."""
+    g = gen(11)
+    s = SEQUENCES["mrf"]
+    grid = torch.meshgrid(
+        torch.linspace(200, 3000, 15), torch.linspace(20, 300, 15), indexing="ij"
+    )
+    curves = s(*[v.flatten() for v in grid])
+    B = torch.linalg.svd(curves, full_matrices=False)[0][:, :coefficients].to(device)
+    M = s.operator(
+        shape, "T1", "T2", bounds={k: BOUNDS[k] for k in ("T1", "T2")}, basis=B.mT
+    )
+    maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+    maps = (maps / maps.abs().square().sum(0).sqrt()).to(device)
+    C = mr.Coils(maps, (coefficients, *shape))
+    F = mr.FFT(C.oshape, axes=(2, 3))
+    T = mr.Mix(B, C.oshape, axis=1)
+    mask = (torch.rand(frames, *shape, generator=g) < 0.4).float().to(device)
+    E = mr.Sampling(mask, T.oshape) @ T @ F @ C
+    truth = M.initial(
+        (1 + 0.3 * torch.randn(shape, dtype=torch.complex64, generator=g)).to(device),
+        T1=(800 + 600 * torch.rand(shape, generator=g)).to(device),
+        T2=(60 + 60 * torch.rand(shape, generator=g)).to(device),
+    )
+    return M, E, truth
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_derivative_of_an_encoded_model(device):
+    M, E, x = encoded(device)
+    A = E @ M
+    assert isinstance(A, mr.NonlinearOperator)
+    assert A.ishape == M.ishape and A.oshape == E.oshape
+    y, J = A(x), A.linearize(x)
+    assert rel(y, E(M(x))) < 1e-6
+    g = gen(12)
+    d = torch.randn(x.shape, dtype=torch.complex64, generator=g).to(device)
+    d[:2] = d[:2].real.to(d.dtype)
+    v = torch.randn(y.shape, dtype=torch.complex64, generator=g).to(device)
+    h = 3e-3
+    assert rel((A(x + h * d) - A(x - h * d)) / (2 * h), J(d)) < 3e-3
+    lhs = torch.vdot(v.flatten(), J(d).flatten()).real
+    rhs = torch.vdot(J.H(v).flatten(), d.flatten()).real
+    assert abs(lhs - rhs) < 1e-4 * v.norm() * J(d).norm()
+    assert J.H(v)[:2].imag.abs().max() == 0
+    # A Gauss-Newton iteration is one kernel, simulation excluded.
+    D = M.linearize(x)
+    N = D.H @ E.N @ D
+    assert "1 fused kernel" in N.plan(device)
+    assert rel(N(d), J.H(J(d))) < 1e-5
+    # Gradients through PyTorch.
+    leaf = x.clone().requires_grad_(True)
+    (A(leaf) - 0.9 * y).abs().square().sum().backward()
+    assert rel(leaf.grad, 2 * J.H(0.1 * y)) < 1e-4
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_jacobian_is_simulated_per_application_when_it_does_not_fit(device):
+    M, E, x = encoded(device)
+    d = torch.randn(x.shape, dtype=torch.complex64, generator=gen(13)).to(device)
+    v = torch.randn(M.oshape, dtype=torch.complex64, generator=gen(14)).to(device)
+    J = M.linearize(x)
+    assert "kept" in M.plan(device)
+    with mr.memory(budget=4000):
+        assert "simulated per application" in M.plan(device)
+        K = M.linearize(x)
+        assert "chunk" in repr(K)
+        assert rel(K(d), J(d)) < 1e-6
+        assert rel(K.H(v), J.H(v)) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gauss_newton_recovers_the_maps_through_the_encoding(device):
+    M, E, truth = encoded(device)
+    y = (E @ M)(truth)
+    start, _ = mr.varpro(
+        M, mr.cg(E.N, E.H(y), iters=10), M.initial(1.0, T1=1000.0, T2=100.0).to(device)
+    )
+    costs = []
+    fit = mr.gauss_newton(
+        E @ M,
+        y,
+        start,
+        iters=8,
+        cg_iters=25,
+        callback=lambda i, x: costs.append(float((E(M(x)) - y).norm() / y.norm())),
+    )
+    assert costs[-1] < 1e-3 and all(
+        b <= a + 1e-5 for a, b in zip(costs, costs[1:], strict=False)
+    )
+    got, want = M.split(fit), M.split(truth)
+    assert rel(got["T1"], want["T1"]) < 0.02 and rel(got["T2"], want["T2"]) < 0.02
+    assert rel(got["amplitude"], want["amplitude"]) < 0.02
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_variable_projection_with_a_compiled_model(device):
+    M, _, truth = encoded(device)
+    images = M(truth)
+    start = M.initial(1.0, T1=1000.0, T2=100.0).to(device)
+    fit, a = mr.varpro(M, images, start, iters=15)
+    assert rel(M(fit), images) < 1e-4 and rel(a, truth[-1]) < 1e-3
+    with mr.memory(budget=4000):  # voxels in chunks
+        again, _ = mr.varpro(M, images, start, iters=15)
+    assert rel(again, fit) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_functions_written_in_pytorch_join_the_algebra(device):
+    g = gen(21)
+    shape = (8, 6)
+    A = mr.Sampling((torch.rand(shape, generator=g) < 0.6).float().to(device)) @ mr.FFT(
+        shape, axes=(0, 1)
+    )
+    square = mr.TorchFunction(lambda v: v * v.abs(), shape, shape, name="Square")
+    x, d, v = (
+        torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+        for _ in range(3)
+    )
+
+    def ref(v):
+        w = A(v)
+        return A.H(w * w.abs()) - 2 * (v * v.abs()) + A.N(v)
+
+    F = A.H @ square @ A - 2 * square + A.N
+    assert rel(F(x), ref(x)) < 1e-5
+    J = F.linearize(x)
+    h = 1e-2
+    assert rel(J(d), (ref(x + h * d) - ref(x - h * d)) / (2 * h)) < 2e-3
+    lhs, rhs = (
+        torch.vdot(p.flatten(), q.flatten()).real for p, q in ((v, J(d)), (J.H(v), d))
+    )
+    assert abs(lhs - rhs) < 1e-4 * v.norm() * d.norm()
+    leaf, other = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    F(leaf).abs().square().sum().backward()
+    ref(other).abs().square().sum().backward()
+    assert rel(leaf.grad, other.grad) < 1e-4
+    with pytest.raises(ValueError, match="cannot compose"):
+        square @ mr.FFT((4, 4), axes=0)
+    with pytest.raises(TypeError):
+        square @ 3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_model_written_in_pytorch_fuses_with_the_encoding(device):
+    g = gen(31)
+    te, shape = torch.tensor([10.0, 30.0, 60.0, 100.0], device=device), (10, 8)
+
+    def decay(p):  # (..., [T2, re, im]) -> (..., echoes)
+        return torch.complex(p[..., 1], p[..., 2])[..., None] * torch.exp(
+            -te / (50 * p[..., :1])
+        )
+
+    M = mr.SignalModel(decay)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g).to(device)
+    C = mr.Coils(maps, (4, *shape))
+    F = mr.FFT(C.oshape, axes=(2, 3))
+    P = mr.Sampling(
+        (torch.rand(4, *shape, generator=g) < 0.7).float().to(device), C.oshape
+    )
+    E = P @ F @ C
+    x = (1 + 0.3 * torch.rand(*shape, 3, generator=g)).to(device)
+    J = M.linearize(x)
+    N = J.H @ E.N @ J
+    assert "3 kernels in sequence" in N.plan(device)  # channels first, all else, back
+    d = torch.randn(*shape, 3, generator=g).to(device)
+    h = 1e-2
+    want = (E(M(x + h * d)) - E(M(x - h * d))) / (2 * h)
+    assert rel((E @ M).linearize(x)(d), want) < 2e-3
+    assert rel(N(d), J.H(E.N(J(d)))) < 1e-5 and not N(d).is_complex()
+
+
+def test_models_refuse_what_they_cannot_do():
+    s = SEQUENCES["fse"]
+    with pytest.raises(ValueError, match="neither unknown nor given"):
+        s.operator((4,), "T2")
+    with pytest.raises(ValueError, match="not a property"):
+        s.operator((4,), "T1", "T2", "T3")
+    with pytest.raises(ValueError, match="basis of shape"):
+        s.operator((4,), "T1", "T2", basis=torch.ones(3, 2))
+    M = s.operator((4,), "T2", known={"T1": 1000.0}, bounds={"T2": (10, 300)})
+    with pytest.raises(ValueError, match="outside its bounds"):
+        M.initial(T2=400.0)
+    with pytest.raises(ValueError, match="overlap"):
+        mr.FSE([180.0] * 8, 10.0, TR=50.0).tables  # noqa: B018

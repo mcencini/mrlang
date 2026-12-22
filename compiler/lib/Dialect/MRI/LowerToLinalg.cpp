@@ -424,6 +424,34 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// mri.real_part, in both directions.
+Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x) {
+  x = settle(b, loc, x);
+  Type elem = op.getType().getDomain().getElementType();
+  auto complexType = dyn_cast<ComplexType>(elem);
+  if (!complexType)
+    return x;
+  unsigned rank = op.getType().getDomain().getRank();
+  Value count = op.getCount();
+  Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+  SmallVector<AffineMap> maps(2, b.getMultiDimIdentityMap(rank));
+  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{x.value}, ValueRange{init}, maps,
+      iterators, [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value real = nb.create<arith::CmpIOp>(
+            l, arith::CmpIPredicate::ult, nb.create<linalg::IndexOp>(l, 0), count);
+        Value zero = nb.create<arith::ConstantOp>(
+            l, nb.getFloatAttr(complexType.getElementType(), 0.0));
+        Value im = nb.create<arith::SelectOp>(
+            l, real, zero, nb.create<complex::ImOp>(l, args[0]));
+        Value re = nb.create<complex::ReOp>(l, args[0]);
+        nb.create<linalg::YieldOp>(
+            l, nb.create<complex::CreateOp>(l, elem, re, im).getResult());
+      });
+  return Data(generic.getResult(0), x.sizes);
+}
+
 /// mri.dwt.  The loop nest is the data's dimensions plus the filter taps
 /// (and, for the adjoint, the two channels) as reductions; the source entry
 /// and the coefficient are selected per point, so entries outside the block
@@ -701,6 +729,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitGrad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<MixOp>(def))
     return emitMix(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<RealPartOp>(def))
+    return emitRealPart(b, loc, op, x);
   if (auto op = dyn_cast_or_null<DwtOp>(def))
     return emitDwt(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))
@@ -760,7 +790,7 @@ struct LowerToLinalgPass
       erased = false;
       SmallVector<Operation *> dead;
       getOperation().walk([&](Operation *op) {
-        if (isa<MRIDialect>(op->getDialect()) && !isa<FFTKernelOp>(op) &&
+        if (isa<MRIDialect>(op->getDialect()) && !isa<FFTKernelOp, EPGOp>(op) &&
             !isa<FFTKernelBufferOp>(op) && op->use_empty())
           dead.push_back(op);
       });
