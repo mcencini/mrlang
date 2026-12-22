@@ -362,27 +362,27 @@ def explain(op: Linop, device: torch.device) -> list[str]:
         return [f"  memory: not planned ({err})"]
     if c.whole:
         return [
-            f"  memory: runs whole ({c.why}): about {_mib(c.working)} of working memory, budget "
-            f"{_mib(c.budget)} ({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
+            f"  memory: runs whole ({c.why}): about {_mib(c.working)} of working memory, budget "  # noqa: E501
+            f"{_mib(c.budget)} ({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"  # noqa: E501
         ]
     where = []
     if c.host:
         locked = "page-locked" if all(w.is_pinned() for w in c.host) else "pageable"
         where.append(
-            f"{len(c.host)} weight array(s) stay in {locked} host memory and cross a slab at a time"
+            f"{len(c.host)} weight array(s) stay in {locked} host memory and cross a slab at a time"  # noqa: E501
         )
     if c.input_on_host:
         where.append("the input stays in host memory")
     lines = [
-        f"  memory: {c.slabs} slab(s) of {c.slab} along the leading axis of {split.count} ({c.why}), "
-        f"{c.streams} stream(s); about {_mib(c.working)} of working memory, budget {_mib(c.budget)} "
+        f"  memory: {c.slabs} slab(s) of {c.slab} along the leading axis of {split.count} ({c.why}), "  # noqa: E501
+        f"{c.streams} stream(s); about {_mib(c.working)} of working memory, budget {_mib(c.budget)} "  # noqa: E501
         f"({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
     ]
     if where:
         lines.append("  " + "; ".join(where))
     if c.host and c.streams == 1 and c.device.type == "cuda":
         lines.append(
-            "  transfers do not overlap the arithmetic: page-lock the host arrays with mr.pin(...)"
+            "  transfers do not overlap the arithmetic: page-lock the host arrays with mr.pin(...)"  # noqa: E501
         )
     return lines
 
