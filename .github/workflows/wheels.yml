@@ -329,6 +329,7 @@ jobs:
   macos-test:
     needs: macos-wheel
     continue-on-error: true
+    timeout-minutes: 45
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
