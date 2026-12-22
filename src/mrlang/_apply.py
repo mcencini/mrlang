@@ -199,16 +199,22 @@ def _run(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
         return x
     calls = []
     for step in plan.steps:
-        for w in step.weights:
-            if isinstance(w, torch.Tensor) and w.device != x.device:
-                raise ValueError(
-                    f"the input is on {x.device} but a weight of the operator is on {w.device}"  # noqa: E501
+        # The weights of a step do not change: their C arguments are made once.
+        wargs = step.__dict__.get("_wargs")
+        if wargs is None:
+            wargs = []
+            for w in step.weights:
+                if isinstance(w, torch.Tensor) and w.device != x.device:
+                    raise ValueError(
+                        f"the input is on {x.device} but a weight of the operator is on {w.device}"  # noqa: E501
+                    )
+                wargs += (
+                    _memref(w) if isinstance(w, torch.Tensor) else [ctypes.c_int64(w)]
                 )
+            step.__dict__["_wargs"] = wargs
         out = torch.empty(step.op.oshape, dtype=dtype, device=x.device)
-        args = [*_memref(x)]
-        for w in step.weights:
-            args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes.c_int64(w)]
-        calls.append((step.fn, args + _memref(out), x))  # keep x alive until the call
+        # x is kept alive until the call
+        calls.append((step.fn, _memref(x) + wargs + _memref(out), x))
         x = out
     if kind == "cpu":
         for fn, args, _ in calls:
