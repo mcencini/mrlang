@@ -46,6 +46,8 @@ The low-rank step (`runtime/low_rank.h`) is one template too, over the number ty
 On a card a thread block works on one image block. On the CPU the number is a vector
 register with one value of each of 4 to 16 image blocks (`runtime/common/lanes.h`),
 so every operation is a full vector operation, however small the matrices.
+`overlapping=True` averages over every place of the grid of blocks, with one more
+array the size of the image: 51 ms for 5 x 256 x 256 and 8 x 8 blocks, 870 in BART.
 
 The wavelet step (`runtime/wavelet.h`) is built the same way, a line of the image
 at a time: in shared memory on a card, several lines per vector register on the CPU.
@@ -85,7 +87,8 @@ residuals, all of them in one read.
 | `admm` | BART `src/iter/admm.c` |
 | blocks and their states | bartorch `optim/_blocks.py` |
 | implicit gradient of a linear solve | BART `src/nlops/norm_inv.c`; bartorch `optim/_autograd.py`, `_Resolvent` in `optim/_blocks.py` |
-| wavelet and low-rank proximal steps | BART `src/wavelet/`, `src/lowrank/lrthresh.c` |
+| wavelet step, any size, with its edges | BART `src/wavelet/wavelet.c` (`wavelet_down3`, `wavelet_up3`, `coord`) |
+| low-rank step, also with overlapping blocks | BART `src/lowrank/lrthresh.c`, `batchsvd.c`; blocks continue at the opposite edge here, so that the image does not fade towards its edges |
 | implicit gradients of FISTA and ADMM as the same solver, linearised | none; bartorch's `FixedPoint` (`optim/_fixed_point.py`) iterates the vector-Jacobian product of a plain step |
 | derivative of singular-value shrinkage; derivative along the trajectory | none (standard formulas) |
 | merged vector passes, shared memory between stages | none |

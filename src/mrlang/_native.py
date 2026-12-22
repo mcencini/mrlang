@@ -393,7 +393,7 @@ class ProxStep:
         elif kind is P.NonNegative:
             c.kind = PROX_CLAMP
         elif kind is P.LocallyLowRank:
-            self._low_rank(turns, skip)
+            self._low_rank(turns, skip, coefficients)
         elif kind is P.Wavelet:
             self._wavelet(turns, skip, coefficients)
         elif not self.why:
@@ -421,7 +421,7 @@ class ProxStep:
                 table[i * self.c.rank + a] = s
         self.c.shifts, self.c.shift_count = table, turns
 
-    def _low_rank(self, turns: int, skip: bool) -> None:
+    def _low_rank(self, turns: int, skip: bool, room: int) -> None:
         prior, c = self.prior, self.c
         kind = self.kind
         block, sizes, weight = prior._grid(self.shape)
@@ -441,7 +441,8 @@ class ProxStep:
         c.function = ctypes.cast(fn, ctypes.c_void_p)
         c.table = table
         c.weight = plain(weight / prior.weight) if prior.weight else 1.0
-        if prior.randshift:
+        c.coefficients = room if prior.overlapping else -1
+        if prior.randshift and not prior.overlapping:
             self._draws(turns, skip, lambda: [-s for s in prior._shifts(block)])
 
     def _wavelet(self, turns: int, skip: bool, coefficients: int) -> None:
@@ -640,10 +641,14 @@ def fista(
 
 
 def coefficients(prior, shape) -> tuple[int, ...] | None:
-    """The shape of a wavelet prior's coefficients; None for other priors."""
-    from .priors import Wavelet
+    """The shape of the array a prior works in beside its argument: that of a
+    wavelet prior's coefficients, or of the image for overlapping low-rank
+    blocks.  None for other priors."""
+    from . import priors as P
 
-    return prior.wavelet(shape).oshape if type(prior) is Wavelet else None
+    if type(prior) is P.LocallyLowRank and prior.overlapping:
+        return tuple(shape)
+    return prior.wavelet(shape).oshape if type(prior) is P.Wavelet else None
 
 
 def admm(

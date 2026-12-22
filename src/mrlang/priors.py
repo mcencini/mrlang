@@ -19,6 +19,7 @@ of one's own is a small class.
 from __future__ import annotations
 
 import copy
+import itertools
 import math
 from collections.abc import Callable, Sequence
 
@@ -251,6 +252,12 @@ class LocallyLowRank(Prior):
     divide is extended periodically, and one shorter than ``block`` is
     covered by one block.
 
+    ``overlapping`` takes the mean over every place the grid can have instead,
+    ``block ** len(axes)`` times the work: no block edges, and no randomness.
+    Blocks continue at the opposite edge of the image, so that every voxel is
+    in as many blocks.  BART's do not, and its images fade towards the edges;
+    elsewhere the two are equal.
+
     As in BART, ``weight`` is multiplied by ``sqrt(m) + sqrt(n) +
     sqrt(log(B min(m, n)))`` for ``B`` blocks of ``m`` by ``n``, about the
     largest singular value of unit noise, so that one weight serves blocks of
@@ -269,6 +276,7 @@ class LocallyLowRank(Prior):
         *,
         block: int = 8,
         randshift: bool = True,
+        overlapping: bool = False,
         scaled: bool = True,
         seed: int = 0,
     ) -> None:
@@ -276,7 +284,7 @@ class LocallyLowRank(Prior):
         self.weight = _weight(weight)
         self.joint_axes = None if joint_axes is None else _axes(joint_axes)
         self.block, self.randshift = int(block), bool(randshift)
-        self.scaled = bool(scaled)
+        self.overlapping, self.scaled = bool(overlapping), bool(scaled)
         self._generator = torch.Generator().manual_seed(seed)
 
     def _grid(self, shape: Sequence[int]) -> tuple[list[int], list[int], float]:
@@ -295,6 +303,9 @@ class LocallyLowRank(Prior):
         m, n = math.prod(shape[a] for a in joint), math.prod(block)
         rest = [d for a, d in enumerate(shape) if a not in axes and a not in joint]
         count = math.prod(rest) * math.prod(sizes) // n
+        if self.overlapping and count > 1:  # BART's: those over no edge
+            places = [s - b + 1 for s, b in zip(sizes, block, strict=True)]
+            count = math.prod(rest) * math.prod(places)
         width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
         return block, sizes, self.weight * width
 
@@ -313,16 +324,24 @@ class LocallyLowRank(Prior):
         shape, t = v.shape, weight * step
         v = self._extended(v, sizes)
         shifts = None
-        if self.randshift:
+        if self.randshift and not self.overlapping:
             shifts = self._shifts(block)
         if (
             t > 0
             and not recorded(v, t)
             and _shrink_in_place(
-                v, t, block, self.axes, self.joint_axes, shifts and [-s for s in shifts]
+                *(v, t, block, self.axes, self.joint_axes),
+                *(shifts and [-s for s in shifts], self.overlapping),
             )
         ):
             out = v
+        elif self.overlapping:
+            out = 0.0
+            for shift in itertools.product(*map(range, block)):
+                p = torch.roll(v, shift, self.axes)
+                p = low_rank_threshold(p, t, block, self.axes, self.joint_axes)
+                out = out + torch.roll(p, [-s for s in shift], self.axes)
+            out = out / math.prod(block)
         else:
             if shifts is not None:
                 v = torch.roll(v, shifts, self.axes)
@@ -337,8 +356,17 @@ class LocallyLowRank(Prior):
 
     def __call__(self, x):
         block, sizes, weight = self._grid(x.shape)
-        s = singular_values(self._extended(x, sizes), block, self.axes, self.joint_axes)
-        return weight * s.sum()
+        x = self._extended(x, sizes)
+        shifts = [[0] * len(block)]
+        if self.overlapping:
+            shifts = list(itertools.product(*map(range, block)))
+        total = 0.0
+        for s in shifts:
+            moved = torch.roll(x, s, self.axes)
+            total = (
+                total + singular_values(moved, block, self.axes, self.joint_axes).sum()
+            )
+        return weight * total / len(shifts)
 
 
 class Tangent(Prior):

@@ -53,7 +53,7 @@ __device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_
       cx sum{0.f, 0.f};
       for (int j = 0; j < k; ++j)
         sum = sum + w.G[i * n + j] * x[j];
-      column[rows[i]] = sum;
+      deliver(p, column + rows[i], sum);
     }
   });
 }
@@ -74,19 +74,30 @@ __global__ void low_rank(Problem p) {
   }
 }
 
+static void launch(const Problem &p, cudaStream_t stream) {
+  int threads = p.k <= 8 ? 32 : p.k <= 16 ? 64 : 128;
+  int64_t grid = p.blocks < 65535 ? p.blocks : 65535;
+  dim3 blocks(static_cast<unsigned>(grid)), shape(threads);
+  low_rank<<<blocks, shape, scratch_bytes(p.k, (p.k + 1) & ~1), stream>>>(p);
+}
+
+// With `room`, an array like the data (both without gaps): overlapping blocks.
 extern "C" __attribute__((visibility("default"))) const char *
-mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, int block, float t,
-                     void *stream) {
+mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, int block, float t, void *room,
+                     void *queue) {
+  const cudaStream_t stream = static_cast<cudaStream_t>(queue);
   Problem p;
   if (const char *why = describe(p, data, rank, axes, block, t))
     return why;
   if (p.blocks == 0)
     return nullptr;
-  int threads = p.k <= 8 ? 32 : p.k <= 16 ? 64 : 128;
-  int64_t grid = p.blocks < 65535 ? p.blocks : 65535;
-  dim3 blocks(static_cast<unsigned>(grid)), shape(threads);
-  low_rank<<<blocks, shape, scratch_bytes(p.k, (p.k + 1) & ~1),
-             static_cast<cudaStream_t>(stream)>>>(p);
+  if (room) {
+    const size_t bytes = p.blocks * p.voxels * p.joint * sizeof(cx);
+    cudaMemsetAsync(room, 0, bytes, stream);
+    every_grid(p, static_cast<cx *>(room), [&](const Problem &q) { launch(q, stream); });
+    cudaMemcpyAsync(data, room, bytes, cudaMemcpyDeviceToDevice, stream);
+  } else
+    launch(p, stream);
   cudaError_t err = cudaGetLastError();
   return err == cudaSuccess ? nullptr : cudaGetErrorString(err);
 }

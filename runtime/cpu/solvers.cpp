@@ -182,9 +182,11 @@ struct Cpu : Passes<Cpu> {
 
   // --- the rest -------------------------------------------------------------------------
 
-  int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t) {
-    using Fn = const char *(*)(void *, int, const int64_t *, int, float, int);
-    return reinterpret_cast<Fn>(f)(z, rank, table, block, static_cast<float>(t), threads) !=
+  int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t,
+               void *room) {
+    using Fn = const char *(*)(void *, int, const int64_t *, int, float, void *, int);
+    return reinterpret_cast<Fn>(f)(z, rank, table, block, static_cast<float>(t), room,
+                                    threads) !=
            nullptr;
   }
 

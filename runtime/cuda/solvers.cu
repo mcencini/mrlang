@@ -216,9 +216,10 @@ struct Cuda : Passes<Cuda> {
   void tangent(void *z, void *point, double t, const Layout &l) {
     k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(c(z), c(point), float(t), l);
   }
-  int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t) {
-    using Fn = const char *(*)(void *, int, const int64_t *, int, float, void *);
-    return reinterpret_cast<Fn>(f)(z, rank, table, block, float(t), stream) != nullptr;
+  int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t,
+               void *room) {
+    using Fn = const char *(*)(void *, int, const int64_t *, int, float, void *, void *);
+    return reinterpret_cast<Fn>(f)(z, rank, table, block, float(t), room, stream) != nullptr;
   }
   int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,
               const float *filters, int taps, int mode) {

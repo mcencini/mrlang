@@ -362,16 +362,19 @@ def _shrink_in_place(
     axes: Sequence[int],
     joint_axes: Sequence[int] | None,
     shifts: Sequence[int] | None = None,
+    overlapping: bool = False,
 ) -> bool:
     """``low_rank_threshold`` in the storage of ``x``, without any workspace,
-    on the grid of blocks starting at ``shifts`` (cyclically).  False, with
-    ``x`` untouched, where the compiled module does not apply."""
+    on the grid of blocks starting at ``shifts`` (cyclically); or the mean over
+    all such grids, with a workspace the size of ``x``.  False, with ``x``
+    untouched, where the compiled module does not apply."""
     kind, rank = x.device.type, x.dim()
     if (
         x.dtype != torch.complex64
         or x.is_conj()
         or (torch.is_grad_enabled() and x.requires_grad)
         or 0 in x.stride()  # expanded: entries share memory
+        or (overlapping and not x.is_contiguous())
     ):
         return False
     table = _low_rank_table(x.shape, kind, block, axes, joint_axes, x.stride(), shifts)
@@ -379,13 +382,21 @@ def _shrink_in_place(
         return False
     lib = low_rank_library(kind)
     block = block if isinstance(block, int) else block[0]
+    room = torch.empty_like(x) if overlapping else None
+    call = (
+        x.data_ptr(),
+        rank,
+        table,
+        block,
+        t,
+        None if room is None else room.data_ptr(),
+    )
     if kind == "cpu":
-        last = torch.get_num_threads()
-        error = lib.mrlang_cpu_low_rank(x.data_ptr(), rank, table, block, t, last)
+        error = lib.mrlang_cpu_low_rank(*call, torch.get_num_threads())
     else:
         with torch.cuda.device(x.device):
-            last = torch.cuda.current_stream().cuda_stream
-            error = lib.mrlang_cuda_low_rank(x.data_ptr(), rank, table, block, t, last)
+            stream = torch.cuda.current_stream().cuda_stream
+            error = lib.mrlang_cuda_low_rank(*call, stream)
     if error:
         raise RuntimeError(f"low-rank shrinkage failed: {error.decode()}")
     return True

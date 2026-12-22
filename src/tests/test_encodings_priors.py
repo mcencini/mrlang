@@ -263,6 +263,29 @@ def test_compiled_low_rank_matches_eigh(device, shape, axes, joint, block, monke
     assert not _priors._shrink_in_place(shared, 1.0, block, axes, joint)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_overlapping_low_rank_blocks(device, monkeypatch):
+    """The compiled mean over all grids, the same in PyTorch, and in a solver."""
+    make = dict(block=4, overlapping=True)
+    for shape in ((5, 16, 24), (2, 3, 13, 9)):
+        prior = mr.priors.LocallyLowRank((-2, -1), 0.4, (-3,), **make)
+        x = cplx(*shape).to(device)
+        out = prior.prox(x.clone(), 0.5)
+        with torch.enable_grad():
+            leaf = x.clone().requires_grad_()
+            want = prior.prox(leaf, 0.5)
+        assert rel(out, want.detach()) < 5e-6
+        assert 0.05 < float(out.norm() / x.norm()) < 0.95
+    prior = mr.priors.LocallyLowRank((-2, -1), 0.1, **make)
+    A = mr.Sense(cplx(4, 16, 24).to(device), (5, 16, 24))
+    b = A.H(A(cplx(5, 16, 24, seed=1).to(device)))
+    a = mr.fista(A.N, b, prior, iters=8), mr.admm(A.N, b, prior, iters=5)
+    assert "calls Python" not in mr.solver_plan(A.N, [prior], b)
+    monkeypatch.setattr("mrlang._native.library", lambda *_: None)
+    c = mr.fista(A.N, b, prior, iters=8), mr.admm(A.N, b, prior, iters=5)
+    assert rel(a[0], c[0]) < 1e-5 and rel(a[1], c[1]) < 1e-4
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 def test_low_rank_threshold_workspace_does_not_grow_with_the_image(monkeypatch):
     monkeypatch.setattr("mrlang._priors._COMPILED_UP_TO", {})

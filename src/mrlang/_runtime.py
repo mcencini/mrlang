@@ -193,6 +193,7 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
                 ctypes.c_void_p,
                 ctypes.c_int,
                 ctypes.c_float,
+                ctypes.c_void_p,
                 ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
             ]
         _LOW_RANK[kind] = lib

@@ -217,7 +217,8 @@ struct Prox {
   int32_t taps, modes[2];
   const int64_t *shifts; // rank numbers per application, or null
   int64_t shift_count;   // applications there are shifts for
-  int32_t block, coefficients; // PROX_WAVELET: the buffer they go in
+  int32_t block, coefficients; // the buffer for those of PROX_WAVELET; for
+                               // PROX_LOW_RANK one like z if its blocks overlap, else -1
   void *point;                 // PROX_TANGENT: where the derivative is taken
 };
 
@@ -260,7 +261,8 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
       if (shift)
         for (int k = 0; k < g.rank; ++k)
           g.table[4 * k + 3] = shift[k];
-      return v.low_rank(g.function, a, g.rank, g.table, g.block, t);
+      void *room = g.coefficients < 0 ? nullptr : buffers[g.coefficients];
+      return v.low_rank(g.function, a, g.rank, g.table, g.block, t, room);
     }
     return 0;
   case PROX_WAVELET: {

@@ -127,7 +127,7 @@ struct Group {
     }
     for (int r = 0; r < J; ++r)
       for (int w = 0; w < lanes; ++w)
-        base[w][rows[w][i + r] + columns[w][v + c]] = {re[r][w], im[r][w]};
+        deliver(p, base[w] + rows[w][i + r] + columns[w][v + c], {re[r][w], im[r][w]});
   }
 
   void multiply(const Z *G) {
@@ -146,13 +146,7 @@ struct Group {
   }
 };
 
-} // namespace
-
-extern "C" __attribute__((visibility("default"))) const char *
-mrlang_cpu_low_rank(void *data, int rank, const int64_t *axes, int block, float t, int threads) {
-  Problem p;
-  if (const char *why = describe(p, data, rank, axes, block, t))
-    return why;
+void shrink(const Problem &p, int threads) {
   const int n = (p.k + 1) & ~1;
 #pragma omp parallel num_threads(threads)
   {
@@ -170,5 +164,29 @@ mrlang_cpu_low_rank(void *data, int rank, const int64_t *axes, int block, float 
       g.multiply(w.G);
     }
   }
+}
+
+} // namespace
+
+// With `room`, an array like the data (both without gaps): overlapping blocks.
+extern "C" __attribute__((visibility("default"))) const char *
+mrlang_cpu_low_rank(void *data, int rank, const int64_t *axes, int block, float t, void *room,
+                    int threads) {
+  Problem p;
+  if (const char *why = describe(p, data, rank, axes, block, t))
+    return why;
+  if (!room) {
+    shrink(p, threads);
+    return nullptr;
+  }
+  const int64_t size = p.blocks * p.voxels * p.joint;
+  cx *const sum = static_cast<cx *>(room), *const x = p.data;
+#pragma omp parallel for num_threads(threads) schedule(static)
+  for (int64_t i = 0; i < size; ++i)
+    sum[i] = cx{0.f, 0.f};
+  every_grid(p, sum, [&](const Problem &q) { shrink(q, threads); });
+#pragma omp parallel for num_threads(threads) schedule(static)
+  for (int64_t i = 0; i < size; ++i)
+    x[i] = sum[i];
   return nullptr;
 }

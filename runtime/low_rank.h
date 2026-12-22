@@ -51,6 +51,8 @@ struct Axes {
 
 struct Problem {
   cx *data;
+  cx *sum;         // null: the result replaces the data; else it is added here,
+  float part;      // times this
   int64_t blocks, voxels, joint;
   int block;       // entries along each blocked axis
   int k;           // min(joint, voxels)
@@ -110,6 +112,15 @@ MRLANG_HD int64_t near(const Problem &p, const int64_t *start, int64_t i) {
 }
 MRLANG_HD int64_t far(const Problem &p, const int64_t *start, int64_t v) {
   return p.by_joint ? voxel(p, start, v) : place(p.joints, v);
+}
+
+// Where the result for the entry `at` goes.
+MRLANG_HD void deliver(const Problem &p, cx *at, cx value) {
+  if (p.sum) {
+    cx &to = p.sum[at - p.data];
+    to = to + p.part * value;
+  } else
+    *at = value;
 }
 
 // Rounds of a tournament among n (even) players: the i-th pair of a round.
@@ -293,6 +304,27 @@ inline const char *describe(Problem &p, void *data, int rank, const int64_t *axe
   if ((p.by_joint ? p.joint : p.voxels) > MAX_K)
     return "the matrices are too large";
   return nullptr;
+}
+
+// Overlapping blocks: the mean over every place the grid of blocks can have, so
+// that each entry is in as many blocks as a block has voxels.  Calls run(p) for
+// each, one after the other.
+//
+// From BART (`overlapping_blocks` in src/lowrank/lrthresh.c), except that blocks
+// here continue at the opposite edge.  BART's do not, and it divides by the
+// size of a block all the same, so that the image fades towards its edges: a
+// corner is in one block only.
+template <class F> void every_grid(Problem p, cx *sum, F run) {
+  p.sum = sum;
+  p.part = 1.f / static_cast<float>(p.voxels);
+  for (int64_t s = 0; s < p.voxels; ++s) {
+    int64_t rest = s;
+    for (int d = p.image.count - 1; d >= 0; --d) {
+      p.shift[d] = rest % p.block;
+      rest /= p.block;
+    }
+    run(p);
+  }
 }
 
 } // namespace mrlang_low_rank

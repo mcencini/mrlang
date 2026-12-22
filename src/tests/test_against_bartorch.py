@@ -89,6 +89,18 @@ def test_locally_low_rank_volume():
     check(mr.priors.LocallyLowRank(axes, 0.3, **make), theirs, cplx(5, 8, 12, 16))
 
 
+@pytest.mark.parametrize("shape", [(4, 32, 40), (20, 16, 24), (3, 30, 21)])
+def test_overlapping_low_rank_blocks(shape):
+    """Equal wherever all the blocks a voxel is in lie inside the image."""
+    make = dict(block=4, overlapping=True)
+    x = cplx(*shape)
+    want = ref.LocallyLowRank(S, 0.3, S, **make).prox(x, 0.7)
+    out = mr.priors.LocallyLowRank(S, 0.3, **make).prox(x.clone(), 0.7)
+    inside = (slice(None), slice(3, -6), slice(3, -6))
+    assert 0.05 < float(want[inside].norm() / x[inside].norm()) < 0.9
+    assert rel(out[inside], want[inside]) < 5e-6
+
+
 # --- solvers: the iterates of BART's algorithms, step by step -----------------------
 
 
