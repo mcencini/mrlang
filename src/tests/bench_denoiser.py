@@ -2,6 +2,7 @@
 """Denoisers on a card: fused norms, precision, CUDA graphs, volumes, training.
 
     PYTHONPATH=. python tests/bench_denoiser.py [steps] [nets] [volume] [train] [solver]
+    [learned]
 
 Every line has the time (median, and the range) and the peak of PyTorch's memory
 above what was held before.  With MRI2QMAP naming a checkout's ``src``, the
@@ -98,48 +99,6 @@ def steps():
                     show(f"convolution, 3 wide, channels last {what}", lambda: conv(y))
 
 
-class DRUNet(nn.Module):
-    """The published 3-D complex DRUNet's shape (64 to 512 channels, 4 blocks)."""
-
-    def __init__(self, widths=(64, 128, 256, 512), blocks=4):
-        super().__init__()
-
-        class Res(nn.Module):
-            def __init__(self, c):
-                super().__init__()
-                self.a = nn.Conv3d(c, c, 3, padding=1, bias=False)
-                self.b = nn.Conv3d(c, c, 3, padding=1, bias=False)
-
-            def forward(self, x):
-                return x + self.b(F.relu(self.a(x)))
-
-        def many(c):
-            return [Res(c) for _ in range(blocks)]
-
-        pairs = list(zip(widths, widths[1:], strict=False))
-        self.head = nn.Conv3d(3, widths[0], 3, padding=1, bias=False)
-        self.down = nn.ModuleList(
-            nn.Sequential(*many(a), nn.Conv3d(a, b, 2, stride=2, bias=False))
-            for a, b in pairs
-        )
-        self.body = nn.Sequential(*many(widths[-1]))
-        self.up = nn.ModuleList(
-            nn.Sequential(nn.ConvTranspose3d(b, a, 2, stride=2, bias=False), *many(a))
-            for a, b in reversed(pairs)
-        )
-        self.tail = nn.Conv3d(widths[0], 2, 3, padding=1, bias=False)
-
-    def forward(self, x, sigma):
-        level = sigma.reshape(-1, 1, 1, 1, 1).expand(-1, 1, *x.shape[2:])
-        h = [self.head(torch.cat([x, level], 1))]
-        for d in self.down:
-            h.append(d(h[-1]))
-        y = self.body(h[-1])
-        for u in self.up:
-            y = u(y + h.pop())
-        return self.tail(y + h.pop())
-
-
 class Teacher(nn.Module):
     """MRI2Qmap's network; the real and imaginary parts as two of its images."""
 
@@ -165,7 +124,7 @@ def networks():
         64,
         256,
     )
-    yield "DRUNet (64..512)", DRUNet, (32, 64)
+    yield "DRUNet (64..512)", mr.nets.DRUNet, (32, 64)
     if os.environ.get("MRI2QMAP"):
         sys.path.insert(0, os.environ["MRI2QMAP"])
         yield "MRI2Qmap teacher", Teacher, (32, 64)
@@ -351,9 +310,29 @@ def solver():
                         sync()
 
 
+def learned():
+    """The two networks with published MRI weights, on one volume."""
+    n = 192 if CARD else 48
+    x = torch.randn(n, n, n, dtype=torch.complex64) * 0.1
+    net = mr.nets.WCRR.pretrained()
+    prior = mr.priors.SmoothPrior(net, 0.01, 0.03, device=DEVICE)
+    with torch.no_grad():
+        show(f"{n}^3 from the host, WCRR, energy and gradient", lambda: prior._both(x))
+        near = x.to(DEVICE)
+        show(f"{n}^3 on the card, WCRR, energy and gradient", lambda: prior._both(near))
+
+        def denoise():
+            return mr.nmapg(lambda v: v.clone(), near, prior, iters=10, tol=0)
+
+        show(f"{n}^3 on the card, WCRR, 10 iterations of nmapg", denoise, warm=1)
+        if CARD:
+            D = mr.Denoiser(mr.nets.DRUNet(2))
+            show(f"{n}^3 from the host, DRUNet, once", lambda: D(x, 0.03), warm=1)
+
+
 if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name() if CARD else "CPU")
-    chosen = sys.argv[1:] or ["steps", "nets", "volume", "train", "solver"]
+    chosen = sys.argv[1:] or ["steps", "nets", "volume", "train", "solver", "learned"]
     for part in chosen:
         print(f"--- {part}", flush=True)
         start = time.perf_counter()

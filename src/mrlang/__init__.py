@@ -63,6 +63,7 @@ from ._runtime import (
 from ._sampled import Sampled
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
+from ._smooth import nmapg
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
@@ -112,6 +113,7 @@ __all__ = [
     "cg",
     "admm",
     "fista",
+    "nmapg",
     "ISTBlock",
     "FISTABlock",
     "ADMMBlock",

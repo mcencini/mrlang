@@ -2,7 +2,10 @@
 
 Any PyTorch network works in ``mr.Denoiser``; nothing here is needed for that.
 ``UNet`` is bartorch's (``src/bartorch/learning/_nets.py``), with the same
-parameters, so weights trained there load here.  ``fused()`` makes the group norms
+parameters, so weights trained there load here.  ``DRUNet`` is Zhang et al.'s
+plug-and-play denoiser and ``WCRR`` a small learned regularizer with an energy.
+
+``fused()`` makes the group norms
 of any network run with the scale, shift and SiLU after them, as ``mr.Denoiser``
 does by itself: use it around a network of one's own in a training loop.
 """
@@ -15,16 +18,20 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ._drunet import DRUNet
 from ._networks import (
     NeighborhoodAttention3d,
     fused,
     group_norm_silu,
     neighborhood_attention3d,
 )
+from ._wcrr import WCRR
 
 __all__ = [
+    "DRUNet",
     "NeighborhoodAttention3d",
     "UNet",
+    "WCRR",
     "fused",
     "group_norm_silu",
     "neighborhood_attention3d",

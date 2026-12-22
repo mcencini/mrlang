@@ -1,0 +1,213 @@
+"""Reconstruction with a smooth regularizer that has an energy and a gradient.
+
+``nmapg`` is Li and Lin's nonmonotone accelerated proximal gradient (NeurIPS 2015,
+supplement, algorithm 4) as written in ``evaluation/nmAPG3d.py`` of
+https://github.com/Shamachrist7/wcrr-noncartesian-3d-mri (MIT), where it runs WCRR.
+Different here: the data enter through the normal operator, applied once per
+iteration, since that of a combination of images is the combination of theirs; the
+original applies the encoding or its adjoint four times.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+
+import torch
+
+from . import _stream
+from ._autograd import recorded
+
+__all__ = ["nmapg"]
+
+_AT_ONCE = 1 << 22  # entries of a sum that go to double precision together
+
+
+def _real(x: torch.Tensor) -> torch.Tensor:
+    return torch.view_as_real(x) if x.is_complex() else x
+
+
+def _dot(a: torch.Tensor, b: torch.Tensor) -> float:
+    """``Re <a, b>``, summed in double precision: the line search compares energies
+    that agree in their first six digits."""
+    a, b = _real(a).reshape(-1), _real(b).reshape(-1)
+    parts = zip(a.split(_AT_ONCE), b.split(_AT_ONCE), strict=True)
+    return float(sum((p * q).sum(dtype=torch.float64) for p, q in parts))
+
+
+def _changes(a, a_old, b, b_old) -> tuple[float, float]:
+    """``|a - a_old|^2`` and ``Re <a - a_old, b - b_old>``, a part at a time."""
+    size = along = 0.0
+    parts = [_real(v).reshape(-1).split(_AT_ONCE) for v in (a, a_old, b, b_old)]
+    for p, p_old, q, q_old in zip(*parts, strict=True):
+        d = p - p_old
+        size = size + (d * d).sum(dtype=torch.float64)
+        along = along + d.mul_(q - q_old).sum(dtype=torch.float64)
+    return float(size), float(along)
+
+
+def _mix(out, a, x, b, y, c, z) -> None:
+    """``out = a x + b y + c z``, in place."""
+    torch.mul(x, a, out=out).add_(y, alpha=b).add_(z, alpha=c)
+
+
+def nmapg(
+    normal,
+    b: torch.Tensor,
+    prior,
+    *,
+    x0: torch.Tensor | None = None,
+    iters: int = 200,
+    tol: float = 1e-4,
+    step: float | None = None,
+    monitor: Callable[[int, torch.Tensor], None] | None = None,
+) -> torch.Tensor:
+    """Accelerated gradient descent with a line search for
+    ``min_x 1/2 ||A x - y||^2 + g(x)``, given ``normal = A.N``, ``b = A.H(y)`` and a
+    prior ``g`` with an energy and a gradient: ``mr.priors.SmoothPrior``.
+
+    It needs no step size: ``step`` is only the first one tried.  It stops when an
+    iteration changes ``x`` by less than ``tol`` of its norm.  ``g`` need not be
+    convex.  ``monitor(i, x)`` is called after every iteration and must not change
+    ``x``.
+
+    The result is differentiable backward in ``b``, in the prior's parameters and
+    weight, and in what ``normal`` depends on, as that of the converged solution: one
+    linear system with the second derivative of the energy, no iterates stored.
+
+    Arrays the size of ``x``: 11, next to what ``normal`` and the prior take.
+    """
+    if not hasattr(prior, "_both"):
+        raise TypeError(
+            f"{type(prior).__name__} has no gradient: use mr.fista or mr.admm, or "
+            "mr.priors.SmoothPrior"
+        )
+    if not torch.any(b):
+        return torch.zeros_like(b) if x0 is None else x0.clone()
+    with _stream.reserve(b, 11), torch.no_grad():
+        x = _nmapg(normal, b, prior, x0, iters, tol, step, monitor)
+    if not torch.is_grad_enabled():
+        return x
+    return _implicit(x, normal, b, prior, iters)
+
+
+def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
+    rho, eta = 0.9, 0.8
+    x = b.clone() if x0 is None else x0.clone()
+    Nx = normal(x)
+    if step is None:  # no more than one over the largest eigenvalue would allow
+        step = math.sqrt(_dot(x, x) / max(_dot(Nx, Nx), 1e-300))
+    least = 1e-3 / step
+    L = 1.0 / step
+
+    def energy(x, Nx):
+        return 0.5 * _dot(x, Nx) - _dot(x, b) + float(prior(x))
+
+    def slope(x, Nx):  # the energy too
+        value, g = prior._both(x)
+        g.add_(Nx).sub_(b)
+        return 0.5 * _dot(x, Nx) - _dot(x, b) + float(value), g
+
+    def descend(start, g, L, bound):
+        """The first ``start - g / L`` low enough, ``L`` rising."""
+        size = _dot(g, g)
+        for _ in range(150):
+            z = torch.add(start, g, alpha=-1.0 / L)
+            Nz = normal(z)
+            value, moved = energy(z, Nz), size / L**2
+            if value <= bound - delta * moved:
+                break
+            L /= rho
+        return z, Nz, value, moved, L
+
+    old, Nold, z, Nz = x.clone(), Nx.clone(), x.clone(), Nx.clone()
+    y, Ny, y_old = (torch.empty_like(x) for _ in range(3))
+    g_old = None
+    t, t_old, q, c = 1.0, 0.0, 1.0, energy(x, Nx)
+
+    def curvature(point, g):
+        """Barzilai and Borwein's."""
+        size, along = _changes(g, g_old, point, y_old)
+        return max(size / max(abs(along), 1e-300), least)
+
+    for i in range(iters):
+        a, m = t_old / t, (t_old - 1) / t
+        _mix(y, 1 - a + m, x, a, z, -m, old)
+        _mix(Ny, 1 - a + m, Nx, a, Nz, -m, Nold)
+        old, Nold = x, Nx
+        value, g = slope(y, Ny)
+        if i:
+            L = curvature(y, g)
+        z, Nz, low, moved, L = descend(y, g, L, max(value, c))
+        x, Nx, reached = z, Nz, low
+        if low >= c - delta * moved:  # not good enough: also from x itself
+            _, gx = slope(old, Nold)
+            if i:
+                L = curvature(old, gx)
+            v, Nv, value, _, L = descend(old, gx, L, c + 1e-4 * abs(c))
+            if value <= low:
+                x, Nx, reached = v, Nv, value
+            del v, Nv, gx
+        t_old, t = t, (math.sqrt(4 * t * t + 1) + 1) / 2
+        q_old, q = q, eta * q + 1
+        c = (eta * q_old * c + reached) / q
+        y, y_old, g_old = y_old, y, g
+        if monitor is not None:
+            monitor(i, x)
+        if i and _changes(x, old, x, old)[0] < tol**2 * _dot(x, x):
+            break
+    return x
+
+
+def _implicit(x, normal, b, prior, iters: int, tol: float = 1e-5) -> torch.Tensor:
+    """``x``, the minimizer, with the derivative of one: of the residual
+    ``N x - b + dg(x)`` with ``x`` held, through ``(N + d2g)^-1``."""
+    residual = normal(x) - b + prior.gradient(x)
+    if not residual.requires_grad:
+        return x
+    point = x.detach().requires_grad_()
+    with torch.enable_grad():
+        slope = prior.gradient(point)
+
+    def solve(w):
+        """Conjugate gradients.  The second derivative is linear over real numbers
+        only, so the dot products are real."""
+        with torch.no_grad():
+
+            def apply(p):
+                (h,) = torch.autograd.grad(slope, point, p, retain_graph=True)
+                return h.add_(normal(p))
+
+            u, r, p = torch.zeros_like(w), w.clone(), w.clone()
+            size = first = _dot(r, r)
+            for _ in range(iters):
+                if size <= tol**2 * first:
+                    break
+                Ap = apply(p)
+                along = _dot(p, Ap)
+                if along <= 0:  # not convex there
+                    break
+                u.add_(p, alpha=size / along)
+                r.add_(Ap, alpha=-size / along)
+                size, last = _dot(r, r), size
+                p.mul_(size / last).add_(r)
+            return u
+
+    residual.register_hook(solve)
+    return x - (residual - residual.detach())
+
+
+def proximal(prior, v, step, iters: int = 100, tol: float = 1e-4) -> torch.Tensor:
+    """``argmin_z g(z) + ||z - v||^2 / (2 step)``."""
+    if isinstance(step, torch.Tensor):
+        step = step if recorded(step) else float(step)
+
+    def scaled(p):
+        return p / step
+
+    b = v / step
+    if not torch.any(b):
+        return v
+    with torch.no_grad():
+        z = _nmapg(scaled, b, prior, v, iters, tol, None, None)
+    return _implicit(z, scaled, b, prior, iters) if torch.is_grad_enabled() else z

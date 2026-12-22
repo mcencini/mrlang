@@ -25,10 +25,12 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from ._autograd import recorded
+from . import _stream
+from ._autograd import plain, recorded
 from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
 from ._priors import _shrink_in_place, low_rank_threshold, singular_values
+from ._smooth import proximal
 from ._solvers import soft_threshold
 from ._wavelet import AnyWavelet
 
@@ -41,6 +43,7 @@ __all__ = [
     "LocallyLowRank",
     "NonNegative",
     "ImplicitPrior",
+    "SmoothPrior",
 ]
 
 
@@ -502,3 +505,141 @@ class _Counted(Prior):
     def prox(self, v, step):
         self._k += 1
         return self._prior._at(self._k - 1).prox(v, step)
+
+
+class SmoothPrior(Prior):
+    """``weight * scale^2 * E(x / scale, sigma)``, with ``E`` the energy a network
+    gives, such as ``mr.nets.WCRR.pretrained()``.
+
+    With its gradient, ``mr.nmapg`` minimizes it directly, which is what it is for::
+
+        prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.01, sigma=0.03)
+        x = mr.nmapg(A.N, A.H(y), prior)
+
+    In ``mr.fista`` and ``mr.admm`` every proximal step is a small such problem.
+
+    Parameters
+    ----------
+    net
+        A module with ``energy(x, sigma)``, one value per item of a real ``(n, 2,
+        *spatial)``, and, if it can do better than automatic differentiation,
+        ``gradient(x, sigma)``.  One that also has ``both(x, sigma, inside)``,
+        ``slab_bytes(area)`` and ``reach`` (WCRR has) goes through a volume in slabs,
+        as large as the free memory of ``device`` allows, from wherever the volume is.
+    weight, sigma
+        Numbers, or scalar tensors to be learned.
+    scale
+        The value of the image that is 1 to the network.
+    spatial
+        How many trailing axes are space; those in front are separate images.
+    device
+        Where the network runs; that of the image by default.
+    """
+
+    def __init__(
+        self,
+        net: torch.nn.Module,
+        weight: float | torch.Tensor,
+        sigma: float | torch.Tensor | None = None,
+        *,
+        scale: float = 1.0,
+        spatial: int = 3,
+        device: str | torch.device | None = None,
+    ) -> None:
+        self.net, self.weight, self.sigma = net, _weight(weight), sigma
+        self.scale, self.spatial = float(scale), int(spatial)
+        self.device = None if device is None else torch.device(device)
+
+    def _on(self, x) -> torch.device:
+        device = x.device if self.device is None else self.device
+        for t in itertools.chain(self.net.parameters(), self.net.buffers()):
+            if t.device != _stream._device(device):
+                self.net.to(device)
+            break
+        return device
+
+    def _enter(self, x):
+        """Real and imaginary part as channels, in units of ``scale``."""
+        planes = torch.stack([x.real, x.imag], 1) if x.is_complex() else x[:, None]
+        return planes / self.scale
+
+    def _leave(self, g, x):
+        g = g * self.scale
+        if x.is_complex():
+            return torch.complex(g[:, 0], g[:, 1])
+        return g[:, 0]
+
+    def _given(self):
+        return () if self.sigma is None else (self.sigma,)
+
+    def _slabs(self, x, device) -> list[tuple[int, int]]:
+        """Ranges of planes that go through the network together."""
+        extent = x.shape[-self.spatial :]
+        if not hasattr(self.net, "slab_bytes"):
+            return [(0, extent[0])]
+        settings = _stream._SETTINGS.get()
+        free = _stream.free_memory(_stream._device(device)) * (1 - settings.headroom)
+        solve = _stream._SOLVE.get()
+        if solve is not None and solve.device == _stream._device(device):
+            free = min(free, solve.free * (1 - settings.headroom) - solve.state)
+        fit = int(free / self.net.slab_bytes(math.prod(extent[1:])))
+        thick = max(fit - 2 * 2 * self.net.reach, 1)
+        parts = -(-extent[0] // thick)
+        thick = -(-extent[0] // parts)
+        return [(i, min(i + thick, extent[0])) for i in range(0, extent[0], thick)]
+
+    def _both(self, x):
+        """Value and gradient, nothing recorded."""
+        device = self._on(x)
+        flat = x.reshape(-1, *x.shape[-self.spatial :])
+        out = torch.empty_like(flat)
+        total = 0.0
+        # A slab is read with twice the reach of the filters around it: once for the
+        # filters, once for their adjoint.
+        reach = 2 * getattr(self.net, "reach", 0)
+        with torch.no_grad():
+            for k in range(flat.shape[0]):
+                for start, stop in self._slabs(flat, device):
+                    low, high = max(start - reach, 0), min(stop + reach, flat.shape[1])
+                    part = self._enter(flat[k : k + 1, low:high].to(device))
+                    inside = slice(start - low, stop - low)
+                    if hasattr(self.net, "both"):
+                        value, g = self.net.both(part, *self._given(), inside)
+                    else:
+                        value, g = self._by_autograd(part)
+                    total = total + value.sum()
+                    out[k, start:stop] = self._leave(g[:, :, inside], flat)[0]
+        weight = plain(self.weight)
+        return weight * self.scale**2 * total, out.mul_(weight).view(x.shape)
+
+    def _by_autograd(self, part, create_graph=False):
+        with torch.enable_grad():
+            part = part if part.requires_grad else part.detach().requires_grad_()
+            value = self.net.energy(part, *self._given())
+            (g,) = torch.autograd.grad(value.sum(), part, create_graph=create_graph)
+        return value if create_graph else value.detach(), g
+
+    def gradient(self, x: torch.Tensor) -> torch.Tensor:
+        """The gradient at ``x``; differentiable, with the whole volume at once where
+        that is recorded."""
+        held = [self.weight, self.sigma, *self.net.parameters()]
+        if not recorded(x, *held):
+            return self._both(x)[1]
+        device = self._on(x)
+        flat = x.reshape(-1, *x.shape[-self.spatial :]).to(device)
+        planes = self._enter(flat)
+        if hasattr(self.net, "gradient"):
+            g = self.net.gradient(planes, *self._given())
+        else:
+            g = self._by_autograd(planes, create_graph=True)[1]
+        return (self.weight * self._leave(g, flat)).reshape(x.shape).to(x.device)
+
+    def __call__(self, x):
+        if not recorded(x, self.weight, self.sigma, *self.net.parameters()):
+            return self._both(x)[0]
+        flat = x.reshape(-1, *x.shape[-self.spatial :]).to(self._on(x))
+        value = self.net.energy(self._enter(flat), *self._given()).sum()
+        return self.weight * self.scale**2 * value
+
+    def prox(self, v, step):
+        return proximal(self, v, step)

@@ -215,7 +215,9 @@ net = mr.nets.UNet(2, widths=(16, 32), spatial=2)  # real and imaginary part
 D = mr.Denoiser(net, patch=64, spatial=2)
 print(D.plan(truth))
 x = mr.admm(A.N, b, mr.priors.ImplicitPrior(D), rho=0.2, iters=3)
-print(f"plug and play with an untrained network: finite {bool(torch.isfinite(x).all())}")
+print(
+    f"plug and play with an untrained network: finite {bool(torch.isfinite(x).all())}"
+)
 
 model = mr.Unrolled(mr.ISTBlock(mr.priors.ImplicitPrior(D), step=0.9), iterations=4)
 opt = torch.optim.Adam(model.parameters(), lr=2e-3)
