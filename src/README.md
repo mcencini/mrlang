@@ -285,3 +285,19 @@ with mr.memory(budget="512MiB", slab=4, streams=2, device="cuda"):   # manual co
 ```
 
 See `docs/design/memory-and-streams.md`.
+
+## Gradient design
+
+`mr.design` finds the fastest gradient waveform along a k-space path, under
+limits on the gradient, its slew, a nerve model and forbidden bands, and gives
+the measures a scanner limits as functions PyTorch can differentiate:
+
+```python
+g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6,
+                           pns_model=model, forbidden_bands=bands)
+peak = mr.design.pns(g, model, 10e-6).norm(dim=-1).max()   # 1 is the limit
+```
+
+The sweep, the nerve models and the band reading are copied from pypulseqpp
+and MRArbGrad and return the same waveform.  The models predict; the
+scanner's own checks decide.  See `docs/design/gradient-design.md`.

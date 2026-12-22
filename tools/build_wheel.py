@@ -78,7 +78,9 @@ def main() -> None:
         # What is compiled in from third_party (DUCC0, BSD-3-Clause, and
         # whatever the modules vendor) ships its notices.
         for notice in sorted((ROOT / "third_party").glob("*/*")):
-            if notice.is_file() and notice.name.startswith(("LICENSE", "NOTICE")):
+            if notice.is_file() and any(
+                word in notice.name for word in ("LICENSE", "NOTICE", "BSD")
+            ):
                 name = f"LICENSE.{notice.parent.name}-{notice.name}"
                 shutil.copy(notice, kernels / name)
         found = {p.name for p in kernels.glob(f"*{suffix}")}
