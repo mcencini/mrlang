@@ -322,15 +322,15 @@ def adjoint_library(kind: str) -> ctypes.CDLL | None:
     return _ADJOINT[kind]
 
 
-_POOLS: dict[str, ctypes.CDLL | None] = {}
+_SMALL: dict[tuple[str, str], ctypes.CDLL | None] = {}
 
 
-def pools_library(kind: str) -> ctypes.CDLL | None:
-    """Operators of exchanging pools (runtime/pools.h), or None where the
-    module is not built."""
-    if kind not in _POOLS:
+def _module(name: str, kind: str, arguments: list) -> ctypes.CDLL | None:
+    """A hand-written module with one entry, ``mrlang_{kind}_{name}``, or None
+    where it is not built.  On a card a stream follows its arguments."""
+    if (name, kind) not in _SMALL:
         lib = None
-        path = _file("pools", kind) if kind in ("cpu", "cuda") else None
+        path = _file(name, kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
                 _preload(
@@ -338,11 +338,21 @@ def pools_library(kind: str) -> ctypes.CDLL | None:
                     "GNU OpenMP (libgomp)",
                 )
             lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
-            fn = getattr(lib, f"mrlang_{kind}_pools")
+            fn = getattr(lib, f"mrlang_{kind}_{name}")
             fn.restype = ctypes.c_int64
-            fn.argtypes = [ctypes.c_void_p] * (1 if kind == "cpu" else 2)
-        _POOLS[kind] = lib
-    return _POOLS[kind]
+            fn.argtypes = arguments + [ctypes.c_void_p] * (kind == "cuda")
+        _SMALL[name, kind] = lib
+    return _SMALL[name, kind]
+
+
+def pools_library(kind: str) -> ctypes.CDLL | None:
+    """Operators of exchanging pools (runtime/pools.h)."""
+    return _module("pools", kind, [ctypes.c_void_p])
+
+
+def pulse_library(kind: str) -> ctypes.CDLL | None:
+    """Sampled pulses (runtime/pulse.h)."""
+    return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:

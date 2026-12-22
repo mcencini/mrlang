@@ -202,6 +202,16 @@ slice, at the voxel's own B1, and the signal is the mean over the slice:
     seq = mr.MRF(flip, TR=12.0, TI=20.0, shape=mr.PulseShape.sinc(2.0),
                  slice_samples=21)
 
+The operator of a sampled pulse is also there on its own, for pulse design:
+
+```python
+a, b = mr.spinors(b1, dt, gradient=g, positions=r, off_resonance=f)  # rotations
+M = mr.play_pulse(b1, dt, gradient=g, positions=r, T1=t1, T2=t2)     # (points, 3)
+```
+
+`b1` (T, one waveform or one per channel with `maps=`), the gradient (T/m),
+positions, frequencies and relaxation times all get gradients.
+
 `repetitions="auto"` gives the steady state of a train that is played over and
 over, with its derivatives, from 5 or 13 recorded playings, spread far enough
 apart for the longest T1; without gradients (balanced or spoiled trains) it is
