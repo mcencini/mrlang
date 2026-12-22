@@ -80,6 +80,23 @@ after a two-stream ordering bug that bartorch's code already guarded against.
 | Bounce buffers for pageable host memory | `bartorch_cuda_copy_pageable` | Missing: pageable arrays cross without overlap. |
 | Pages of a host result faulted in while the card works | `bartorch_host_prefault_begin` | Missing. |
 | Budget from free memory with headroom, planner, plan report | none found in bartorch (slab size is a setting there) | Written here. |
+| Toeplitz by frequency sets, the doubled grid never made | `coset_shift`, `coset_normal` in `src/csrc/substitute/nufft_finufft.c`; BART's linear phases in `src/noncart/nufft.c` | Present (`NUFFT._toeplitz`); the doubled grid is kept as a second variant for 1-D and 2-D on a card, where it measured twice as fast. |
+| A set's phase computed where it is applied | `apply_phase`, same file | Present as one ramp per axis (`_Ramp`), fused into the set's kernel. |
+| Coil maps inside each set | `fused_coset`, same file | Present (`_linop._product`). |
+| Upper triangle of a subspace function | `upper_triag` in the same file, `square_basis` in `psf.c`, BART's `upper_triag_idx` | Present: `mri.mix` with `packed`, one pass that fetches the entry. bartorch contracts with dedicated kernels; MLIR's affine maps cannot index a triangle, so the entry is fetched inside the pass. |
+| Real function for a real basis, also after one turn | `basis_is_real`, same file | Present, same test and threshold (`_basis_is_real`). |
+| bfloat16 function | `bf16_enabled`, `to_bf16`, same file | Present as `storage=torch.bfloat16`, default with `low_memory`. bartorch turns it on with its paired kernels; here it is an option until the error per use is checked. |
+| Function in page-locked host memory, a set at a time into two slots | `psf_host`, `psf_slot`, `issue_coset`, `fetch_coset`, same file | Present (`_SetWalk`), default on a card. |
+| Only the places the samples reach | `compress_psf`, `spread_mask`, same file | Missing. |
+| Two and eight sets in one kernel | `ops/paired.cu`, `paired_rank.cu`, `octet.cu` | Missing. |
+
+iGROG (bartorch `src/bartorch/tools/_igrog.py`, `src/csrc/ops/grog.c`) is the
+other route bartorch studied: gridded data make the operator Cartesian, which
+cuts the transforms by eight in 3-D.  Matteo's finding on real data with
+mri2qmap-bartorch is that it usually needs ROVir beforehand to avoid
+artifacts.  So the frequency sets are the default, and iGROG is the faster
+option for data prepared with ROVir; the tool itself stays in bartorch and
+mrlang's Cartesian operators take its output.
 
 The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
 `src/iter/admm.c` (2026-12-22):
