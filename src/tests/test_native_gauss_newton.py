@@ -124,7 +124,10 @@ def test_steps_that_are_refused(device, real, lam, monkeypatch):
 
     x, want = both(solve, monkeypatch)
     assert x.dtype == want.dtype == dtype
-    assert taken[0] == taken[1] and not all(taken[0]) and any(taken[0])
+    # After 7 steps the misfit is at 1e-6 of the data and rounding decides whether
+    # the next step is taken.
+    first, second = (steps[:7] for steps in taken)
+    assert first == second and not all(first) and any(first)
     assert rel(x, want) < 1e-3
 
 
