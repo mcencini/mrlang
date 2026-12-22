@@ -1,0 +1,550 @@
+"""Slabs, streams and the memory budget.
+
+An operator whose factors never mix some axis (the coils, typically) can be
+applied a slab of that axis at a time: each slab runs the *same* kernel as
+the whole operator, on sliced weights, so nothing is compiled for it.  That
+is what lets an operator work on data larger than the card:
+
+- weights that stay in host memory (a bank of coil maps) cross a slab at a
+  time into two staging buffers, on a second stream, so the transfer of slab
+  ``k + 1`` overlaps the arithmetic of slab ``k`` (the "dual stream");
+- a fused kernel's temporary is the size of a slab, not of the bank;
+- inputs and outputs that carry the axis (k-space) may stay on the host too.
+
+This is on by default and planned from the memory that is free when the
+operator is applied, less a headroom that is always left alone.  When
+everything is on the device and fits, the operator runs whole, as before.
+``mr.memory(...)`` overrides the budget, headroom, slab size, number of
+streams and the device the arithmetic runs on; ``plan()`` reports what is
+chosen and why.
+
+How an operator splits is declared per operator class in ``_restrict``;
+anything that does not declare it runs whole.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import dataclasses
+import math
+import os
+
+import torch
+
+from ._linop import FFT, Dwt, Linop, Mix, Multiply, Pad, _Adjoint, _Compose
+
+HEADROOM = 0.2  # the share of free memory that is never planned for
+
+
+@dataclasses.dataclass(frozen=True)
+class Settings:
+    budget: int | None = None  # bytes of working memory; None: from free memory
+    headroom: float = HEADROOM
+    slab: int | None = None  # entries per slab; None: chosen
+    streams: int | None = None  # 1 or 2; None: 2 where transfers can overlap
+    device: str | None = None  # where the arithmetic runs; None: where the input is
+
+
+def _bytes(text: str | int | None) -> int | None:
+    if text is None or isinstance(text, int):
+        return text
+    t = text.strip().lower().replace("ib", "").replace("b", "")
+    scale = {"k": 2**10, "m": 2**20, "g": 2**30}.get(t[-1:], 1)
+    return int(float(t[:-1] if scale > 1 else t) * scale)
+
+
+_DEFAULT = Settings(
+    budget=_bytes(os.environ.get("MRLANG_MEMORY_BUDGET")),
+    headroom=float(os.environ.get("MRLANG_HEADROOM", HEADROOM)),
+)
+_SETTINGS: contextvars.ContextVar[Settings] = contextvars.ContextVar(
+    "mrlang_memory", default=_DEFAULT
+)
+
+
+@contextlib.contextmanager
+def memory(
+    budget: int | str | None = None,
+    headroom: float | None = None,
+    slab: int | None = None,
+    streams: int | None = None,
+    device: str | None = None,
+):
+    """Manual control of what is otherwise planned automatically.
+
+    ``budget``: working memory an operator may use on the device it runs on
+    (bytes, or text such as ``"512MiB"``); by default the memory free at the
+    time, less the headroom.  ``headroom``: the share of free memory left
+    unused (default 0.2).  ``slab``: entries of the split axis per slab.
+    ``streams``: 1 disables the overlap of transfers and arithmetic.
+    ``device``: run the arithmetic there while inputs stay where they are
+    (``"cuda"`` with k-space in host memory); results return to where the
+    input is.
+    """
+    old = _SETTINGS.get()
+    new = Settings(
+        budget=_bytes(budget) if budget is not None else old.budget,
+        headroom=old.headroom if headroom is None else float(headroom),
+        slab=slab if slab is not None else old.slab,
+        streams=streams if streams is not None else old.streams,
+        device=device if device is not None else old.device,
+    )
+    token = _SETTINGS.set(new)
+    try:
+        yield new
+    finally:
+        _SETTINGS.reset(token)
+
+
+def release(op: Linop) -> None:
+    """Drop the staging buffers and slab operators ``op`` keeps on the device."""
+    split = op.__dict__.get("_split_plan")
+    if split is not None:
+        split.cache.clear()
+
+
+def pin(t: torch.Tensor) -> torch.Tensor:
+    """``t`` in page-locked host memory, which the card can read while it
+    computes (a copy, unless it is page-locked already)."""
+    return t if t.is_pinned() or t.device.type != "cpu" else t.pin_memory()
+
+
+def free_memory(device: torch.device) -> int:
+    """Bytes an operator could take on ``device`` now."""
+    if device.type == "cuda":
+        free, _ = torch.cuda.mem_get_info(device)
+        idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        return int(free + idle)
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+
+
+# --- how each operator restricts to a slab of its leading axis ----------------
+
+
+def _clone(op: Linop, **changes) -> Linop:
+    new = object.__new__(type(op))
+    new.__dict__.update(
+        {k: v for k, v in op.__dict__.items() if k not in ("_H", "_N", "_plans")}
+    )
+    new.__dict__.update(changes)
+    return new
+
+
+def _here(take, w: torch.Tensor) -> torch.Tensor:
+    """A weight that is not sliced, where the arithmetic runs."""
+    return getattr(take, "whole", lambda t: t)(w)
+
+
+def _restrict(f: Linop, present: bool):
+    """How ``f`` acts on a slab of the leading axis.
+
+    ``present``: whether ``f``'s input carries the axis.  Returns None when
+    ``f`` mixes the axis (or does not say), else ``(present_out, build)``
+    with ``build(n, take)`` the operator for a slab of ``n`` entries, where
+    ``take(w)`` gives that slab of a weight that covers the axis.
+    """
+    custom = getattr(f, "_split", None)
+    if custom is not None:
+        return custom(present)
+    if isinstance(f, _Adjoint):
+        inner = f.op
+        if isinstance(inner, Multiply) and len(inner.ishape) < len(inner.oshape):
+            got = _restrict(inner, False) if present else None  # sums the axis away
+            return None if got is None else (False, lambda n, take: got[1](n, take).H)
+        got = _restrict(inner, True) if present else None
+        return None if got is None else (True, lambda n, take: got[1](n, take).H)
+    if isinstance(f, Multiply):
+        orank = len(f.oshape)
+        covers = f.weights.dim() - int(f.pairs) == orank
+        fan_out = len(f.ishape) < orank
+        if fan_out == present or (fan_out and not covers):
+            return None
+
+        def build(n, take, f=f):
+            return _clone(
+                f,
+                weights=take(f.weights) if covers else _here(take, f.weights),
+                ishape=f.ishape if fan_out else (n, *f.ishape[1:]),
+                oshape=(n, *f.oshape[1:]),
+            )
+
+        return True, build
+    if not present:
+        return None
+    if isinstance(f, FFT) and 0 not in f.axes:
+        return True, lambda n, take, f=f: _clone(
+            f, ishape=(n, *f.ishape[1:]), oshape=(n, *f.oshape[1:])
+        )
+    if isinstance(f, Pad) and f.ishape[0] == f.oshape[0]:
+        return True, lambda n, take, f=f: _clone(
+            f, ishape=(n, *f.ishape[1:]), oshape=(n, *f.oshape[1:])
+        )
+    if isinstance(f, Mix) and f.axis != 0:
+        return True, lambda n, take, f=f: _clone(
+            f,
+            weights=_here(take, f.weights),
+            ishape=(n, *f.ishape[1:]),
+            oshape=(n, *f.oshape[1:]),
+        )
+    if isinstance(f, Dwt) and f.axis != 0 and f.extents[0] == f.ishape[0]:
+        return True, lambda n, take, f=f: _clone(
+            f,
+            ishape=(n, *f.ishape[1:]),
+            oshape=(n, *f.oshape[1:]),
+            extents=(n, *f.extents[1:]),
+        )
+    return None
+
+
+@dataclasses.dataclass
+class Split:
+    """``post @ core @ pre`` with ``core`` separable along an axis of ``count``
+    entries: its input is sliced (``sliced``) or shared by the slabs, and its
+    output is summed over the slabs (``summed``) or laid out along the axis."""
+
+    pre: list[Linop]
+    core: list[Linop]
+    builders: list
+    post: list[Linop]
+    count: int
+    sliced: bool
+    summed: bool
+    cache: dict = dataclasses.field(default_factory=dict)
+
+    @property
+    def per_entry(self) -> int:
+        """Elements of the largest array a slab of one entry passes through."""
+        sizes = []
+        last = len(self.core) - 1
+        for i, f in enumerate(self.core):
+            if i > 0 or self.sliced:
+                sizes.append(math.prod(f.ishape[1:]))
+            if i < last or not self.summed:
+                sizes.append(math.prod(f.oshape[1:]))
+        return max(sizes, default=1)
+
+    def weights(self) -> list[torch.Tensor]:
+        """The weights that are sliced with the slab."""
+        seen: list[torch.Tensor] = []
+
+        def take(w):
+            if not any(w is s for s in seen):
+                seen.append(w)
+            return w[:1]
+
+        for build in self.builders:
+            build(1, take)
+        return seen
+
+
+def find_split(op: Linop) -> Split | None:
+    if "_split_plan" in op.__dict__:
+        return op.__dict__["_split_plan"]
+    order = list(reversed(op._factors()))  # order of application
+    found = None
+    for start, present in _starts(order):
+        builders, state, stop = [], present, start
+        while stop < len(order):
+            got = _restrict(order[stop], state)
+            if got is None:
+                break
+            state = got[0]
+            builders.append(got[1])
+            stop += 1
+            if not state:  # the axis has been summed away
+                break
+        if not builders:
+            continue
+        core = order[start:stop]
+        count = core[0].ishape[0] if present else core[0].oshape[0]
+        if count > 1:
+            found = Split(
+                order[:start], core, builders, order[stop:], count, present, not state
+            )
+            break
+    op.__dict__["_split_plan"] = found
+    return found
+
+
+def _starts(order: list[Linop]):
+    """Where a separable run may start: at the first factor that creates a
+    leading axis, or at the input if it carries one already."""
+    for i, f in enumerate(order):
+        if isinstance(f, Multiply) and len(f.ishape) < len(f.oshape):
+            yield i, False
+            break
+    if order and order[0].ishape:
+        yield 0, True
+
+
+# --- the planner --------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Choice:
+    device: torch.device  # where the arithmetic runs
+    slab: int
+    slabs: int
+    streams: int
+    host: list[torch.Tensor]  # sliced weights that stay in host memory
+    input_on_host: bool
+    working: int  # bytes, expected peak beyond what is resident
+    budget: int
+    free: int
+    headroom: float
+    why: str
+
+    @property
+    def whole(self) -> bool:
+        return self.slabs == 1 and not self.host and not self.input_on_host
+
+
+def choose(split: Split, input_device: torch.device) -> Choice:
+    s = _SETTINGS.get()
+    device = torch.device(s.device) if s.device else input_device
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    host = [w for w in split.weights() if w.device != device]
+    input_on_host = input_device != device and split.sliced
+    free = free_memory(device)
+    budget = int(free * (1.0 - s.headroom))
+    if s.budget is not None:
+        budget = min(budget, s.budget)
+    pinned = all(w.is_pinned() for w in host)
+    overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
+    streams = 1 if not overlap else (s.streams or 2)
+    buffers = 2 if streams == 2 else 1
+    per = 8 * split.per_entry  # complex64
+    staged = sum(w[:1].numel() * w.element_size() for w in host) * buffers
+    if input_on_host:
+        staged += 8 * math.prod(split.core[0].ishape[1:]) * buffers
+    # A fused slab kernel keeps one temporary; two arrays are live between
+    # the steps of one that is not fused.  Two is the safe count.
+    each = 2 * per + staged
+    if s.slab is not None:
+        slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
+    elif each * split.count <= budget:
+        slab, why = split.count, "fits the budget whole"
+    else:
+        slab = max(1, min(split.count, budget // max(each, 1)))
+        why = (
+            "the largest slab within the budget"
+            if each <= budget
+            else "one entry at a time; even that exceeds the budget"
+        )
+    slabs = -(-split.count // slab)
+    return Choice(
+        device, slab, slabs, streams, host, input_on_host, each * slab, budget, free,
+        s.headroom, why,
+    )  # fmt: skip
+
+
+def _mib(n: int) -> str:
+    return f"{n / 2**20:.1f} MiB" if n < 2**30 else f"{n / 2**30:.2f} GiB"
+
+
+def explain(op: Linop, device: torch.device) -> list[str]:
+    """The lines ``plan()`` adds about slabs, streams and memory."""
+    split = find_split(op)
+    if split is None:
+        return []
+    try:
+        c = choose(split, device)
+    except Exception as err:  # no such device here
+        return [f"  memory: not planned ({err})"]
+    if c.whole:
+        return [
+            f"  memory: runs whole ({c.why}): about {_mib(c.working)} of working memory, budget "
+            f"{_mib(c.budget)} ({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
+        ]
+    where = []
+    if c.host:
+        locked = "page-locked" if all(w.is_pinned() for w in c.host) else "pageable"
+        where.append(
+            f"{len(c.host)} weight array(s) stay in {locked} host memory and cross a slab at a time"
+        )
+    if c.input_on_host:
+        where.append("the input stays in host memory")
+    lines = [
+        f"  memory: {c.slabs} slab(s) of {c.slab} along the leading axis of {split.count} ({c.why}), "
+        f"{c.streams} stream(s); about {_mib(c.working)} of working memory, budget {_mib(c.budget)} "
+        f"({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
+    ]
+    if where:
+        lines.append("  " + "; ".join(where))
+    if c.host and c.streams == 1 and c.device.type == "cuda":
+        lines.append(
+            "  transfers do not overlap the arithmetic: page-lock the host arrays with mr.pin(...)"
+        )
+    return lines
+
+
+# --- running ------------------------------------------------------------------
+
+
+def _mark(op: Linop) -> Linop:
+    op.__dict__["_whole"] = True  # planned already: never split again
+    return op
+
+
+def _product(factors: list[Linop]) -> Linop:
+    return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
+
+
+def run(op: Linop, x: torch.Tensor, run_whole):
+    """Apply ``op`` in slabs if the plan says so; None if it runs whole.
+    ``run_whole(op, x)`` applies an operator without splitting it."""
+    if op.__dict__.get("_whole") or x.dtype != torch.complex64:
+        return None
+    split = find_split(op)
+    if split is None:
+        return None
+    c = choose(split, x.device)
+    if c.whole:
+        return None
+    device, home = c.device, x.device
+    cuda = device.type == "cuda"
+    if split.pre or not split.sliced:
+        x = x.to(device)
+    if split.pre:
+        x = run_whole(_cached(split, "pre", lambda: _product(split.pre)), x)
+    two = c.streams == 2
+    buffers = 2 if two else 1
+    # Staging buffers on the device for what stays on the host.  They are
+    # kept between applications (a solver applies the operator again at
+    # once), and with them the slab operators bound to them.
+    skey = ("stage", c.slab, device, tuple(id(w) for w in c.host), buffers, c.input_on_host)
+    if skey not in split.cache:
+        split.cache[skey] = (
+            [
+                [
+                    torch.empty((c.slab, *w.shape[1:]), dtype=w.dtype, device=device)
+                    for w in c.host
+                ]
+                for _ in range(buffers)
+            ],
+            (
+                [
+                    torch.empty((c.slab, *x.shape[1:]), dtype=x.dtype, device=device)
+                    for _ in range(buffers)
+                ]
+                if c.input_on_host
+                else None
+            ),
+        )
+    stage_w, stage_x = split.cache[skey]
+    copies = torch.cuda.Stream(device) if two else None
+    main = torch.cuda.current_stream(device) if cuda else None
+    ready: list = [None] * buffers
+    released: list = [None] * buffers
+
+    def bounds(k):
+        return k * c.slab, min((k + 1) * c.slab, split.count)
+
+    def stage(k):
+        a, b = bounds(k)
+        buf = k % buffers
+        if not (c.host or stage_x):
+            return
+        if two:
+            with torch.cuda.stream(copies):
+                if released[buf] is not None:
+                    copies.wait_event(released[buf])  # the slab that used it is done
+                for dst, src in zip(stage_w[buf], c.host, strict=True):
+                    dst[: b - a].copy_(src[a:b], non_blocking=True)
+                if stage_x is not None:
+                    stage_x[buf][: b - a].copy_(x[a:b], non_blocking=True)
+                ready[buf] = torch.cuda.Event()
+                ready[buf].record(copies)
+        else:
+            for dst, src in zip(stage_w[buf], c.host, strict=True):
+                dst[: b - a].copy_(src[a:b])
+            if stage_x is not None:
+                stage_x[buf][: b - a].copy_(x[a:b])
+
+    def whole(w):  # small weights without the axis: moved once and kept
+        if w.device == device:
+            return w
+        key = ("moved", id(w), device)
+        if key not in split.cache:
+            split.cache[key] = (w, w.to(device))  # keeps w alive, so its id stays its own
+        return split.cache[key][1]
+
+    def slab_op(k):
+        a, b = bounds(k)
+        buf = k % buffers
+        key = (c.slab, k, device, tuple(id(w) for w in c.host), buffers)
+        if key not in split.cache:
+
+            def take(w):
+                for i, h in enumerate(c.host):
+                    if h is w:
+                        return stage_w[buf][i][: b - a]
+                return w[a:b]
+
+            take.whole = whole
+
+            split.cache[key] = _product([build(b - a, take) for build in split.builders])
+        return split.cache[key]
+
+    out = None
+    if not split.summed:
+        tail = split.core[-1].oshape[1:]
+        out = torch.empty(
+            (split.count, *tail),
+            dtype=torch.complex64,
+            device=home,
+            pin_memory=bool(cuda and home.type == "cpu"),
+        )
+    acc = None
+    pending: list = []  # slabs on their way back to the host
+    stage(0)
+    for k in range(c.slabs):
+        a, b = bounds(k)
+        buf = k % buffers
+        if k + 1 < c.slabs:
+            stage(k + 1)  # crosses while slab k is computed
+        if two and ready[buf] is not None:
+            main.wait_event(ready[buf])
+        if split.sliced:
+            xin = stage_x[buf][: b - a] if stage_x is not None else x[a:b]
+        else:
+            xin = x
+        piece = run_whole(slab_op(k), xin)
+        if two:
+            released[buf] = torch.cuda.Event()
+            released[buf].record(main)
+        if split.summed:
+            acc = piece if acc is None else acc.add_(piece)
+        elif out.device == piece.device:
+            out[a:b] = piece
+        else:
+            if len(pending) >= 2:
+                pending.pop(0)[1].synchronize()
+            out[a:b].copy_(piece, non_blocking=True)
+            done = torch.cuda.Event()
+            done.record(main)
+            pending.append((piece, done))
+        del piece
+    for _, done in pending:
+        done.synchronize()
+    if two:
+        copies.synchronize()
+    result = acc if split.summed else out
+    if split.post:
+        result = run_whole(_cached(split, "post", lambda: _product(split.post)), result.to(device))
+    return result.to(home)
+
+
+def _cached(split: Split, key: str, make):
+    if key not in split.cache:
+        split.cache[key] = make()
+    return split.cache[key]

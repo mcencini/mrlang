@@ -156,6 +156,9 @@ def describe(op: Linop, device: torch.device) -> str:
     ]
     if plan.note:
         lines.append(f"  note: {plan.note}")
+    from . import _stream
+
+    lines += _stream.explain(op, device)
     if jit_enabled():
         lines.append(
             "  note: MRLANG_JIT is on; missing forms are compiled on this machine"
@@ -179,6 +182,11 @@ def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
         if x.dtype in (torch.complex128, torch.float64)
         else torch.complex64
     )
+    from . import _stream
+
+    streamed = _stream.run(op, x, _run)
+    if streamed is not None:
+        return streamed
     plan = _plan(op, x.device, dtype)
     x = x.to(dtype).contiguous()
     if any(_native(s.op) for s in plan.steps):

@@ -915,3 +915,90 @@ def test_coil_maps_fused_into_cufinufft(spatial, weighted):
         both = E.H @ E
         assert both.plan(dev).count("fused") == 2
         assert rel(both(x), E.H(E(x))) < 1e-5
+
+
+# --- slabs, streams and the memory budget ---------------------------------------
+
+
+def _sense(nc, n, device, maps_device=None):
+    g = torch.Generator().manual_seed(101)
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, n, generator=g) < 0.4).float()
+    maps = maps.to(maps_device or device)
+    C = mr.Multiply(maps, ishape=(n, n))
+    F = mr.FFT((nc, n, n), axes=(-2, -1), centered=True)
+    P = mr.Multiply(mask.to(device), ishape=(nc, n, n))
+    return P, F, C
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("slab", [1, 3, 8])
+def test_slabs_give_the_result_of_the_whole_operator(device, slab):
+    nc, n = 8, 32
+    g = torch.Generator().manual_seed(102)
+    P, F, C = _sense(nc, n, device)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(nc, n, n, dtype=torch.complex64, generator=g).to(device)
+    A = P @ F @ C
+    want = A(x), A.H(y), A.N(x), (P @ F)(y)
+    with mr.memory(slab=slab):
+        B = P @ F @ C
+        got = B(x), B.H(y), B.N(x), (P @ F)(y)
+        if slab < nc:
+            assert f"slab(s) of {slab}" in B.N.plan(device)
+        xg = x.clone().requires_grad_(True)
+        B.N(xg).abs().sum().backward()
+    for a, b in zip(got, want, strict=True):
+        assert rel(a, b) < 1e-5
+    assert torch.isfinite(xg.grad).all()
+
+
+def test_a_small_budget_makes_slabs_by_itself():
+    nc, n = 8, 32
+    P, F, C = _sense(nc, n, "cpu")
+    A = P @ F @ C
+    assert "runs whole" in A.N.plan()
+    x = torch.randn(n, n, dtype=torch.complex64)
+    want = A.N(x)
+    with mr.memory(budget=3 * 2 * 8 * n * n):  # room for three coils
+        B = P @ F @ C
+        assert "3 slab(s) of 3" in B.N.plan()
+        assert "headroom" in B.N.plan()
+        assert rel(B.N(x), want) < 1e-5
+
+
+def test_coil_maps_in_host_memory_are_streamed_to_the_card():
+    """The dual stream: maps stay in page-locked host memory and cross a slab
+    at a time while the previous slab is computed; k-space may stay there too."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs an NVIDIA card")
+    nc, n = 8, 32
+    g = torch.Generator().manual_seed(103)
+    P, F, C = _sense(nc, n, "cuda")
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+    y = torch.randn(nc, n, n, dtype=torch.complex64, generator=g).cuda()
+    A = P @ F @ C
+    want = A(x), A.H(y), A.N(x)
+    for pinned in (True, False):
+        maps = C.weights.cpu()
+        Ch = mr.Multiply(mr.pin(maps) if pinned else maps, ishape=(n, n))
+        for slab in (2, 3, 8):
+            with mr.memory(slab=slab):
+                B = P @ F @ Ch
+                plan = B.N.plan("cuda")
+                assert "host memory" in plan
+                assert ("2 stream(s)" in plan) == pinned
+                for _ in range(2):  # the second application reuses the staging buffers
+                    got = B(x), B.H(y), B.N(x)
+                    for a, b in zip(got, want, strict=True):
+                        assert a.device.type == "cuda"
+                        assert rel(a, b) < 1e-5
+    # k-space in host memory, arithmetic on the card, result back on the host
+    Pm = mr.Multiply(P.weights.cpu(), ishape=(nc, n, n))
+    Bh = Pm @ F @ mr.Multiply(mr.pin(C.weights.cpu()), ishape=(n, n))
+    with mr.memory(device="cuda", slab=3):
+        back = Bh.H(mr.pin(y.cpu()))
+        fwd = Bh(x.cpu())
+    assert back.device.type == "cpu" and fwd.device.type == "cpu"
+    assert rel(back, want[1].cpu()) < 1e-5
+    assert rel(fwd, want[0].cpu()) < 1e-5

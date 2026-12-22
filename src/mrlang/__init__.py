@@ -27,6 +27,7 @@ from ._nufft import NUFFT
 from ._priors import Wavelet, low_rank_threshold
 from ._runtime import counters, cpu_level, jit_compile_count, threads_attached
 from ._solvers import admm, cg, fista, max_eig, soft_threshold
+from ._stream import memory, pin
 from ._torchop import TorchOp
 
 __all__ = [
@@ -55,4 +56,6 @@ __all__ = [
     "SignalModel",
     "gauss_newton",
     "varpro",
+    "memory",
+    "pin",
 ]
