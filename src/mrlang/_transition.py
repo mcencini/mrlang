@@ -24,8 +24,9 @@ class PulseShape:
     """The envelope of an RF pulse, samples of ``dwell_s`` seconds.
 
     Its scale does not matter: a pulse is played at the flip angle the train
-    gives it.  The phase of its integral adds to that of the pulse.  ``bandwidth_hz`` is how far the resonance moves across one
-    slice thickness while it plays; zero selects no slice.
+    gives it.  The phase of its integral adds to that of the pulse.
+    ``bandwidth_hz`` is how far the resonance moves across one slice thickness
+    while it plays; zero selects no slice.
     """
 
     waveform: torch.Tensor
