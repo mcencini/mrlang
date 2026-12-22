@@ -384,9 +384,9 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
     ) -> None:
-        if toeplitz not in (True, False, "sets", "grid", "pairs", "octet"):
+        if toeplitz not in (True, False, "sets", "grid", "pairs", "octet", "lines"):
             raise ValueError(
-                'toeplitz is True, False, "sets", "grid", "pairs" or "octet"'
+                'toeplitz is True, False, "sets", "grid", "pairs", "octet" or "lines"'
             )
         #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
         #: for half the memory at a rounding of 2^-9 of each value (bartorch
@@ -524,6 +524,8 @@ class NUFFT(LinearOperator):
             psf = torch.fft.fftn(psf, dim=axes)
             return torch.fft.fftshift(psf, dim=axes)
 
+        if self.toeplitz == "lines":
+            return self._zero_filled(psf_points, energy, big, whole)
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
         # The doubled grid is never transformed.  Its frequencies fall into
@@ -819,7 +821,7 @@ class NUFFT(LinearOperator):
         fits a tenth of the memory budget, the sets otherwise.
         ``toeplitz="sets"`` or ``"grid"`` decides by hand.
         """
-        if self.toeplitz in ("sets", "grid", "pairs", "octet"):
+        if self.toeplitz in ("sets", "grid", "pairs", "octet", "lines"):
             return self.toeplitz != "grid"
         ndim = len(self.spatial)
         if device.type != "cuda" or ndim == 3:
@@ -832,6 +834,46 @@ class NUFFT(LinearOperator):
         if settings.budget is not None:
             budget = min(budget, settings.budget)
         return coil > budget // 10
+
+    def _zero_filled(self, psf_points, energy, big, whole) -> LinearOperator:
+        """The normal as one convolution: the image zero-filled along each
+        axis to a length of at least twice its own less one, transformed,
+        multiplied by the function, transformed back and cropped.
+
+        The schedule of bartorch's octet kernels (src/csrc/ops/octet.cu),
+        written as a product the compiler sees whole: the transform is
+        separable, so its passes along all axes but one are shared by what
+        the frequency sets would each transform on their own, and the
+        zero-fill and the crop belong to the first and the last pass.
+        """
+        if self.basis is not None or any(whole):
+            raise ValueError("toeplitz='lines' takes no basis and no axis on the grid")
+        ndim = len(self.spatial)
+        device = self.traj.device
+        lead = len(self.ishape) - ndim
+        long = tuple(_line_length(n) for n in self.spatial)
+        psf = torch.empty(big, dtype=torch.complex64, device=device)
+        psf_points.run(True, 1, psf, energy)
+        # psf holds the lags -n .. n - 1 along each axis; the image reaches
+        # -(n - 1) .. n - 1, which go to their places modulo the length.
+        for axis, (n, p) in enumerate(zip(self.spatial, long, strict=True)):
+            shape = list(psf.shape)
+            shape[axis] = p
+            h = torch.zeros(shape, dtype=psf.dtype, device=device)
+            h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
+            h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
+            psf = h
+        K = torch.fft.fftn(psf).real.contiguous()
+        del psf
+        full = (*self.ishape[:lead], *long)
+        middle = Diagonal(K, full, storage=self.storage)
+        middle._why = (
+            f"one convolution on the grid zero-filled to {long}: the passes "
+            "along all axes but one are shared"
+        )
+        Z = Pad(self.ishape, full, corner=True)
+        F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
+        return Z.H @ F.H @ middle @ F @ Z
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:
         """Pad to the doubled grid, transform, multiply, transform, crop."""
@@ -1067,6 +1109,13 @@ class _SenseNUFFT(LinearOperator):
 
     def _name(self) -> str:
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"
+
+
+def _line_length(n: int) -> int:
+    """The length an axis of ``n`` is zero-filled to for the convolution: at
+    least ``2 n - 1``, and one the transforms take without Bluestein's
+    algorithm."""
+    return 2 * n
 
 
 def share_the_card(transforms: list, device: torch.device) -> str | None:
