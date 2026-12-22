@@ -2209,8 +2209,10 @@ def test_segments_along_the_readout(device, spatial):
     w = torch.rand(shots, read, generator=g) + 0.5
     traj, maps, b, c, w = (t.to(device) for t in (traj, maps, b, c, w))
     E = mr.Sense(maps, traj=traj, weights=w)
-    A = mr.Segmented(E, b, c)
+    A = mr.Segmented(E, b, c, form="basis")
     assert A.ishape == spatial and A.oshape == (coils, shots, read)
+    # Few samples for the voxels: by itself it stays the chains.
+    assert "Mix" not in mr.Segmented(E, b, c).N.plan(device)
     assert "Mix" in A.N.plan(device) or "pair" in A.N.plan(device)
     x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
     want = sum(b[i] * E(c[i] * x) for i in range(count))
