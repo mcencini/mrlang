@@ -5,9 +5,8 @@ during one, which is where the stack of coil images shows."""
 
 import time
 
-import torch
-
 import mrlang as mr
+import torch
 
 
 def timed(f, v, reps=20):
