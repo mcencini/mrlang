@@ -13,7 +13,9 @@ import pathlib
 
 import torch
 
-_BUILD = pathlib.Path(__file__).parent / "build"
+_HERE = pathlib.Path(__file__).parent
+# A local build wins; otherwise the committed prebuilt libraries are used.
+_BUILD = _HERE / "build" if (_HERE / "build").is_dir() else _HERE / "prebuilt" / "linux-x86_64"
 
 # An MLIR `memref<?xcomplex<f32>>` argument expands to five C arguments:
 # allocated pointer, aligned pointer, offset, size, stride (in elements).
