@@ -356,7 +356,7 @@ class NUFFT(LinearOperator):
         direction.  Alternating forward and adjoint then remakes the plan
         each time (about four times slower); the Toeplitz normal operator
         is unaffected.
-    basis : tensor ``(coefficients, frames)``, optional
+    basis : tensor ``(coefficients, frames)`` or ``(coefficients, *samples)``, optional
         The image is then ``(*batch, coefficients, [z,] y, x)`` and the
         trajectory ``(frames, *samples, ndim)``: each frame samples its own
         combination of the coefficient images, ``y[t] = sum_a basis[a, t]
@@ -411,17 +411,20 @@ class NUFFT(LinearOperator):
         self.samples = tuple(traj.shape[:-1])
         self.basis = None
         if basis is not None:
+            # Along the frames, or along more of the samples' axes, down to
+            # every sample: time segments of the readout are such a basis
+            # (bartorch `_SegmentedSense`, src/bartorch/linop/_mri.py).
+            along = tuple(basis.shape[1:])
             if (
-                basis.dim() != 2
+                basis.dim() < 2
                 or not self.batch
                 or self.batch[-1] != basis.shape[0]
-                or len(self.samples) < 2
-                or self.samples[0] != basis.shape[1]
+                or self.samples[: len(along)] != along
             ):
                 raise ValueError(
-                    f"a basis {tuple(basis.shape)} is (coefficients, frames) for an image "  # noqa: E501
-                    f"(.., coefficients, *spatial) and a trajectory (frames, .., ndim), not "  # noqa: E501
-                    f"{tuple(image_shape)} and {tuple(traj.shape)}"
+                    f"a basis {tuple(basis.shape)} is (coefficients, frames) or (coefficients, "  # noqa: E501
+                    f"*samples) for an image (.., coefficients, *spatial) and a trajectory "  # noqa: E501
+                    f"(frames, .., ndim), not {tuple(image_shape)} and {tuple(traj.shape)}"  # noqa: E501
                 )
             self.batch = self.batch[:-1]
             self.basis = basis.to(
@@ -725,7 +728,7 @@ class NUFFT(LinearOperator):
             B = self.basis
             count = B.shape[0]
             real = _basis_is_real(B)
-            energy = energy.reshape(B.shape[1], -1)
+            energy = energy.reshape(*B.shape[1:], -1)
             kept = self.storage if real else None
             if streamed:
                 # Made an entry at a time and kept on the host: neither the
@@ -753,7 +756,7 @@ class NUFFT(LinearOperator):
                 ]
             for b in range(count):
                 for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
                     t = transfer(pair.to(torch.complex64))
                     t = t.real if real else t
                     for part, bits in zip(parts, every, strict=True):
@@ -884,10 +887,10 @@ class NUFFT(LinearOperator):
                 dtype=torch.float32 if real else torch.complex64,
                 device=device,
             )
-            energy = energy.reshape(B.shape[1], -1)
+            energy = energy.reshape(*B.shape[1:], -1)
             for b in range(count):
                 for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
                     t = function(pair.to(torch.complex64))
                     T[a + b * (b + 1) // 2] = t.real if real else t
             middle = Mix(
@@ -926,10 +929,10 @@ class NUFFT(LinearOperator):
                 dtype=torch.float32 if real else torch.complex64,
                 device=device,
             )
-            energy = energy.reshape(B.shape[1], -1)
+            energy = energy.reshape(*B.shape[1:], -1)
             for b in range(count):
                 for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
                     t = transfer(pair.to(torch.complex64))
                     T[a + b * (b + 1) // 2] = t.real if real else t
             middle = Mix(
@@ -1024,7 +1027,7 @@ class NUFFT(LinearOperator):
         if basis is None:
             y = Samples.apply(x, traj, self, self.adjoint)
         else:
-            frames = (basis.shape[1], *(1,) * (len(self.samples) - 1))
+            frames = (*basis.shape[1:], *(1,) * (len(self.samples) - basis.dim() + 1))
             rows = [row.reshape(frames) for row in basis.to(device)]
             if self.adjoint:
                 parts = [Samples.apply(x * r.conj(), traj, self, True) for r in rows]
@@ -1039,7 +1042,7 @@ class NUFFT(LinearOperator):
     def _expand(self, x: torch.Tensor) -> torch.Tensor:
         """With a basis: one coefficient at a time through the transform."""
         B, axis = self.basis, len(self.batch)
-        frames = (B.shape[1], *(1,) * (len(self.samples) - 1))
+        frames = (*B.shape[1:], *(1,) * (len(self.samples) - B.dim() + 1))
         out = None
         if self.adjoint:
             out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)

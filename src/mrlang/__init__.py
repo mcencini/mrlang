@@ -34,7 +34,7 @@ from ._apply import MissingKernel
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compile import CompileError
-from ._encodings import Sense
+from ._encodings import FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._linop import (
     FFT,
@@ -69,11 +69,16 @@ from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
+from ._wave import Wave, wave_psf
 
 __all__ = [
     "LinearOperator",
     "Sampled",
+    "Segmented",
+    "Wave",
+    "wave_psf",
     "Sense",
+    "FieldCorrected",
     "Circulant",
     "priors",
     "design",
