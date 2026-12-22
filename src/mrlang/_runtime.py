@@ -448,7 +448,9 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
             raise
     if fn is not None:
         fn.restype = None
-    if kind == "cuda" and not double and "{corner}" in text:
+    # A form with a centred transform has a line kernel in its even
+    # spelling only; one without is the same for either parity.
+    if kind == "cuda" and not double and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
         if fused is not None:
             return fused
@@ -465,16 +467,17 @@ def lines():
     lib = ctypes.CDLL(str(path))
     lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_stream.restype = None
-    lib.mrlang_lines_length.argtypes = [ctypes.c_int64]
-    lib.mrlang_lines_length.restype = ctypes.c_int64
     return lib
 
 
 def line_length(need: int) -> int:
-    """The shortest length the line kernels were compiled for that is at
-    least ``need``, or 0."""
-    lib = lines()
-    return 0 if lib is None else int(lib.mrlang_lines_length(need))
+    """The shortest length the line kernels transform that is at least
+    ``need``, or 0: 2^k or 3 2^k (runtime/cuda/lines/transform.h), up to the
+    768 whose tile of four lines fits a block's shared memory."""
+    if lines() is None:
+        return 0
+    fits = [p << k for k in range(2, 10) for p in (1, 3) if need <= p << k <= 768]
+    return min(fits, default=0)
 
 
 def _line_kernel(text: str, plain):
@@ -482,7 +485,6 @@ def _line_kernel(text: str, plain):
     one: it takes the arguments of the plain kernel and answers 1 when a
     length is not one it was compiled for, and the plain kernel runs."""
     lib = lines()
-    # No centred transform in these forms: one kernel for either parity.
     fused = None if lib is None else getattr(lib, symbol(text, True), None)
     if fused is None:
         return None
@@ -492,7 +494,9 @@ def _line_kernel(text: str, plain):
     def run(*args) -> None:
         lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
         code = fused(*args)
-        if code == 1 and plain is not None:
+        # 1: a length the transform does not take; 4: a launch the card
+        # refused.  Nothing but scratch was written: the plain kernel runs.
+        if code in (1, 4) and plain is not None:
             return plain(*args)
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")

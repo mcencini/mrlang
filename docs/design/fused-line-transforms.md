@@ -53,19 +53,28 @@ functions and Cartesian normals.
 
 On an NVIDIA card a line kernel is CUDA C++: the compiler emits, per fused
 kernel, a load, a middle and a store functor from the absorbed factors, and
-instantiates the templates of `runtime/cuda/lines/lines.cuh` (the tile and
+calls the passes of `runtime/cuda/lines/lines.cuh` with them (the tile and
 shared-memory staging of bartorch's `strided` and `along_x` in
-`src/csrc/ops/octet.cu`, generalised over those functors) with cuFFTDx's
-`FFT1`.  cuFFTDx needs the length at compile time, so the catalog holds each
-form for a list of lengths; an operator whose length is not in the list keeps
-the cuFFT form.  A convolution may pick any listed length that is long
-enough.  Built ahead of time by nvcc, as the pair kernels are.
+`src/csrc/ops/octet.cu`, and the exchange between coefficients of
+`paired_rank.cu`, generalised over those functors).  Built ahead of time by
+nvcc (`tools/build_lines.py`).
 
-The transform of a line is one building block behind an alias (`FFT1`).
-It is cuFFTDx today, as in bartorch.  NVIDIA's license for it carries a
-clause on medical use (see the notices), and it exists for NVIDIA cards only,
-so it is to be replaced by a transform of our own under a permissive license,
-which also opens the same kernels to AMD, Intel and Metal.
+The transform of a line is mrlang's own (`runtime/cuda/lines/transform.h`):
+lengths 2^k and 3 2^k up to 768, read at run time.  It never reorders: the
+forward transform is decimation in frequency and leaves the frequencies in
+a fixed permuted order, the inverse is decimation in time and takes that
+order back, and the middle reads its function at the permuted place.  A
+first version used cuFFTDx, as bartorch does; that needs every kernel
+compiled per length (59 MiB for twenty kernels at five lengths, against
+1.3 MiB now for every length), exists for NVIDIA cards only, and carries
+NVIDIA's clause on medical use.  Its speed against cuFFTDx is not yet
+measured: that needs the card.
+
+Each pass is written once as the work of one block.  A card's kernel calls
+it from every thread; on the host the same body runs block after block as a
+single thread, so the generated kernels are compiled with the host's
+compiler and checked against the plain lowering in the tests, without a
+card.
 
 On a CPU the schedule does not pay: measured with 4 coils of 96^3 on 4
 threads, the sets take 129 ms, the zero-filled form 138 ms and its per-axis
@@ -77,13 +86,30 @@ each set stays at the image's size.  The CPU keeps the sets.
 
 Written by the compiler today (`mri-emit-lines`, `tools/build_lines.py`):
 the zero-filled convolution in 2-D and 3-D, with and without coil maps, with
-a float or bfloat16 function.  Not yet: a subspace matrix in the middle,
-leading axes and stacks, centred transforms (Cartesian normals), and the
-scratch volumes inside the planner's budget.
+a float or bfloat16 function, or with the packed matrix of a subspace basis
+(real, bfloat16 or complex) for any number of coefficients up to 16.  Not
+yet: further leading axes and stacks, centred transforms (Cartesian
+normals), the scratch volumes inside the planner's budget, and any run on a
+card.
 
 ## Measure of success
 
 Generated kernels match the octet and pair kernels on the RTX 4060 within
 noise for the cases those cover, and cover the cases they do not (other
-sizes through the length list, any number of coefficients, stacks, Cartesian
+sizes, any number of coefficients, stacks, Cartesian
 SENSE normals).  When they do, the hand-fused copies are removed.
+
+## Cartesian normals (no zero-fill, centred transform)
+
+The pass also takes `left* fft^H middle fft right*` with no pad, at the
+image's own size, and with a centred transform: the Cartesian SENSE normal
+and its subspace form.  Between a centred transform and its adjoint the two
+modulations cancel for even lengths, so the kernel runs the uncentred
+transform and reads the middle's function half a period on
+(`place()` in `runtime/cuda/lines/lines.cuh`).  Sizes come from the input's
+memref (and the coil count from the maps) since there are no pad operands.
+`tools/build_lines.py` now runs the pass over every catalog form with a
+transform and keeps what it takes (46 kernels, 1.9 MiB); a kernel returns 1
+(plain kernel runs) for lengths other than 2^k or 3*2^k, broadcast weights
+along transformed axes, or more than 16 coefficients.  Checked on the host
+(28 cases against the plain lowering); not yet run on a card.

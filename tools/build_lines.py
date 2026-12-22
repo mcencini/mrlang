@@ -1,18 +1,15 @@
 # ruff: noqa: B023, E402, E501, F821, UP038
 """Build lines_cuda.so: the catalog's forms the compiler can write as fused
-line-transform kernels (mrlang-opt --mri-emit-lines, runtime/cuda/lines),
-each compiled for a list of transform lengths.
+line-transform kernels (mrlang-opt --mri-emit-lines, runtime/cuda/lines).
 
     NVCC=... CXX=... python tools/build_lines.py [out]
 
-Needs the compiler (build/compiler/mrlang-opt), nvcc, and the headers of
-``pip install nvidia-mathdx``.  A kernel carries the symbol of the form it
-stands for, and the arguments of the generated kernel of that form, so at
-run time it is taken in its place when the lengths are ones it was compiled
-for (mrlang._runtime.kernel).
-
-MRLANG_LINES_SIZES lists the lengths, MRLANG_LINES_ARCHS the cards'
-architectures.
+Needs the compiler (build/compiler/mrlang-opt) and nvcc, nothing else: the
+transform inside the kernels is mrlang's own (runtime/cuda/lines/transform.h)
+and reads its length at run time.  A kernel carries the symbol of the form
+it stands for, and the arguments of the generated kernel of that form, so at
+run time it is taken in its place (mrlang._runtime.kernel).  The code is
+shipped as PTX for any card (compute_60), as the other kernels are.
 """
 
 from __future__ import annotations
@@ -32,18 +29,18 @@ import build_kernels
 import build_modules
 from mrlang._compile import symbol, tool
 
-SIZES = "64 128 192 256 384"
-
 
 def emitted(work: pathlib.Path) -> list[pathlib.Path]:
     """The CUDA C++ of every catalog form the pass takes."""
     opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
     units = []
     seen = set()
-    for text, _ in build_kernels.both_parities(build_kernels.catalog()):
-        # These forms have no centred transform, so the parity of the sizes
-        # changes nothing: one kernel, under the even form's symbol.
-        if "{corner}" not in text or text in seen:
+    for text, even in build_kernels.both_parities(build_kernels.catalog()):
+        # The pass decides which forms it takes.  A form with a centred
+        # transform is taken in its even spelling (the lengths the kernels
+        # transform are even); one without is the same for either parity.
+        # Every kernel goes under the even form's symbol.
+        if not even or text in seen or "mri.fft" not in text:
             continue
         seen.add(text)
         name = symbol(text, True)
@@ -65,41 +62,14 @@ def main() -> None:
     nvcc = os.environ.get("NVCC", "nvcc")
     cxx = os.environ.get("CXX", "g++")
     strip = os.environ.get("STRIP", "strip")
-    import site
-
-    roots = [*site.getsitepackages(), site.getusersitepackages()]
-    mathdx = next(
-        (
-            pathlib.Path(r) / "nvidia" / "mathdx"
-            for r in roots
-            if (
-                pathlib.Path(r) / "nvidia" / "mathdx" / "include" / "cufftdx.hpp"
-            ).exists()
-        ),
-        None,
-    )
-    if mathdx is None:
-        raise SystemExit("lines_cuda.so needs the headers of nvidia-mathdx")
     toolkit = pathlib.Path(nvcc).resolve().parent.parent
     cudart = next(toolkit.glob("**/libcudart_static.a"))
     lines = ROOT / "runtime" / "cuda" / "lines"
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
-        sizes = os.environ.get("MRLANG_LINES_SIZES", SIZES).split()
-        (work / "lines_sizes.h").write_text(
-            "#define MRLANG_LINES_SIZES(X) " + " ".join(f"X({n})" for n in sizes) + "\n"
-        )
         units = emitted(work) + [lines / "support.cu"]
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
-        for a in os.environ.get("MRLANG_LINES_ARCHS", "86").split():
-            flags += ["-gencode", f"arch=compute_{a},code=sm_{a}"]
-        for d in (
-            lines,
-            work,
-            mathdx / "include",
-            mathdx / "external" / "cutlass" / "include",
-        ):
-            flags += ["-I", str(d)]
+        flags += ["-gencode", "arch=compute_60,code=compute_60", "-I", str(lines)]
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
@@ -110,25 +80,14 @@ def main() -> None:
             objs = list(pool.map(compile_, units))
         dst = out / "lines_cuda.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+        link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
         subprocess.run(
-            [
-                cxx,
-                *map(str, objs),
-                str(cudart),
-                *build_modules.LINK,
-                "-lpthread",
-                "-ldl",
-                "-lrt",
-                "-o",
-                str(tmp),
-            ],
-            check=True,
+            [cxx, *map(str, objs), str(cudart), *link, "-o", str(tmp)], check=True
         )
         subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
         os.replace(tmp, dst)
-        print(
-            f"lines_cuda.so: {len(units) - 1} kernels x {len(sizes)} lengths, {dst.stat().st_size / 2**20:.1f} MiB"
-        )
+        size = dst.stat().st_size / 2**20
+        print(f"lines_cuda.so: {len(units) - 1} kernels, {size:.1f} MiB")
 
 
 if __name__ == "__main__":
