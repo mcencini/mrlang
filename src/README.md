@@ -387,6 +387,11 @@ g = mr.design.refine(k, g, max_grad=40e-3, max_slew=150.0, dt=10e-6,
                      pns_model=model, forbidden_bands=bands)  # shorter
 readout = mr.design.align_adc(k, g, bandwidth=250e3)   # .gradient .start .dwell .samples .k
 flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)   # area, M1 = 0
+block = mr.design.lobes([(1e-5, 0.0), (4e-6,), (-2e-5,)],            # (samples, 3): three
+                        max_grad=40e-3, max_slew=150.0)              # axes ending together
+weighting = mr.design.diffusion_encoding(1000e6, max_grad=74e-3, max_slew=50.0,
+    start=5.8e-3, refocus_duration=4.3e-3, time_to_echo=27.1e-3, nulled=1)
+weighting.echo_time    # 0.0867 s: the shortest found for b = 1000 s/mm^2, velocity nulled
 ```
 
 The sweep, the nerve models and the band reading are copied from pypulseqpp
@@ -398,6 +403,12 @@ ADC (samples times dwell, on the ADC raster) cover the wanted section of the
 path exactly, and returns where each sample is taken.  `lobe` is the shortest
 lobe of free shape with given moments (area, first, second) under the same
 limits: the problem GrOpt solves, written from its paper.
+`diffusion_encoding` is the diffusion weighting of the shortest echo time for
+a b-value (in s/m^2), silent during the refocusing pulse and with moments
+nulled, on the same solver (CODE's problem, from its paper); `b_value` reads
+any waveform.  `lobes` designs three axes that end together, and both `lobe`
+and `diffusion_encoding` can null the eddy currents they leave
+(`eddy_nulled=`, read by `eddy_residual`).
 
 For pulses, in tesla:
 

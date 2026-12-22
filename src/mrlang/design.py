@@ -49,6 +49,7 @@ from typing import NamedTuple
 
 import torch
 
+from ._diffusion import DiffusionEncoding, b_value, diffusion_encoding
 from ._ptx import Spokes, large_tip, rf_shim, small_tip, spokes
 from ._runtime import design_library
 from ._train_design import (
@@ -79,6 +80,11 @@ __all__ = [
     "align_adc",
     "event_moments",
     "lobe",
+    "lobes",
+    "eddy_residual",
+    "diffusion_encoding",
+    "DiffusionEncoding",
+    "b_value",
     "moments",
     "pns",
     "read_bands",
@@ -1173,6 +1179,55 @@ def align_adc(
     return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch)
 
 
+def _eddies(time_constants) -> tuple[float, float, float, float]:
+    """Time constants as the library reads them: their number, then three."""
+    constants = [float(c) for c in time_constants]
+    if len(constants) > 3:
+        raise ValueError("up to three eddy-current time constants are nulled")
+    return (float(len(constants)), *constants, *[0.0] * (3 - len(constants)))
+
+
+def eddy_residual(
+    g, dt: float, time_constants, *, start: float = 0.0, end: float = 0.0
+) -> torch.Tensor:
+    """What a waveform leaves of eddy currents at its end, per time constant.
+
+    An eddy current of time constant ``c`` is driven by every step of the
+    gradient and decays as ``exp(-t / c)``; at the end of the waveform what
+    is left is ``sum_j step_j exp(-(time from step j to the end) / c)``
+    (the model of EN-CODE, Aliotta, Moulin, Ennis, Magn Reson Med 2018).
+    It is in T/m: the single step, taken at the very end, that would leave
+    as much.  Differentiable.
+
+    Parameters
+    ----------
+    g : tensor ``(..., samples)``
+        The waveform in T/m; time is the last dimension.
+    dt : float
+        The raster, in seconds.
+    time_constants : floats, in seconds
+    start, end : float
+        The amplitude before and after the waveform, in T/m.
+
+    Returns
+    -------
+    tensor ``(..., constants)``.  A real coil has several time constants and
+    amplitudes, which only a measurement gives.
+    """
+    g = torch.as_tensor(g)
+    if not g.is_floating_point():
+        g = g.to(torch.float64)
+    if g.ndim < 1 or g.shape[-1] == 0:
+        raise ValueError("a waveform is (..., samples), with at least one sample")
+    first = torch.full_like(g[..., :1], float(start))
+    last = torch.full_like(g[..., :1], float(end))
+    steps = torch.diff(torch.cat([first, g, last], dim=-1), dim=-1)
+    left = torch.arange(g.shape[-1], -1, -1, dtype=torch.float64, device=g.device) * dt
+    constants = torch.as_tensor(time_constants, dtype=torch.float64, device=g.device)
+    decay = torch.exp(-left / constants.reshape(-1, 1)).to(g.dtype)
+    return steps @ decay.T
+
+
 def lobe(
     moments: Sequence[float | None],
     *,
@@ -1185,6 +1240,8 @@ def lobe(
     pns_model=None,
     pns_limit: float = 0.9,
     axis: int | None = None,
+    samples: int | None = None,
+    eddy_nulled: Sequence[float] = (),
     dtype: torch.dtype = torch.float64,
     return_steps: bool = False,
 ):
@@ -1226,6 +1283,14 @@ def lobe(
     axis : 0, 1, 2, optional
         The scanner axis the lobe is played on, for the nerve model.  Left
         out, the response stays under the limit on whichever axis.
+    samples : int, optional
+        A lobe of exactly this many samples instead of the shortest: for a
+        lobe that has to end with another (see :func:`lobes`).  Where the
+        lobe has room it is the smoothest one, the solver's first step.  An
+        error where no lobe of this length is found.
+    eddy_nulled : up to three time constants in seconds
+        For each, the eddy currents the lobe leaves at its end are nulled, as
+        :func:`eddy_residual` reads them.
     dtype : torch.dtype
         Of the result.  Double by default: in single precision the moments
         are met to seven digits.
@@ -1249,8 +1314,10 @@ def lobe(
         raise ValueError('time is counted from the lobe\'s "start" or its "end"')
     if axis is not None and axis not in (0, 1, 2):
         raise ValueError("the axis is 0, 1 or 2")
+    if samples is not None and not 1 <= int(samples) <= 200000:
+        raise ValueError("a lobe has between 1 and 200000 samples")
     kind, coefficients = (-1, None) if pns_model is None else _coefficients(pns_model)
-    settings = (ctypes.c_double * 10)(
+    settings = (ctypes.c_double * 15)(
         float(dt),
         float(max_grad),
         float(max_slew),
@@ -1261,6 +1328,8 @@ def lobe(
         float(pns_limit),
         8.0,
         4000.0,
+        0.0 if samples is None else float(int(samples)),
+        *_eddies(eddy_nulled),
     )
     wanted = (ctypes.c_double * 3)(*(math.nan if m is None else m for m in asked))
     result, samples, steps = ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_int64()
@@ -1280,6 +1349,99 @@ def lobe(
     lib.mrlang_cpu_design_take(result, rows.data_ptr() if samples.value else None)
     g = rows[:, 0].to(dtype).contiguous()
     return (g, steps.value) if return_steps else g
+
+
+def lobes(
+    moments: Sequence[Sequence[float | None]],
+    *,
+    max_grad: float,
+    max_slew: float,
+    dt: float = 10e-6,
+    start: Sequence[float] = (0.0, 0.0, 0.0),
+    end: Sequence[float] = (0.0, 0.0, 0.0),
+    origin: str = "start",
+    pns_model=None,
+    pns_limit: float = 0.9,
+    dtype: torch.dtype = torch.float64,
+) -> torch.Tensor:
+    """Lobes on the three axes that end together.
+
+    What sits between two events of a sequence: a slice rephaser, a phase
+    encoding and a readout prephaser, or the three rewinders before a
+    spoiler.  Each axis has its own moments; the block is as long as the
+    longest of the three shortest lobes (:func:`lobe`), and the other two are
+    designed again at that length, where they come out smoother and lower
+    than their shortest.
+
+    Parameters
+    ----------
+    moments : three rows of (M0, M1, M2)
+        Per axis, as for :func:`lobe`.  An axis with nothing asked (and zero
+        ``start`` and ``end``) stays at zero.
+    max_grad, max_slew, dt
+        Limits per axis and the raster, as for :func:`lobe`.
+    start, end : three floats
+        The amplitudes before and after the block on each axis, in T/m.
+    origin : "start" or "end"
+        Where time is zero for the moments.
+    pns_model, pns_limit
+        A nerve model and the response to stay under.  The response read is
+        that of the three lobes played together, as
+        ``pns(g, model, dt).norm(dim=-1)``: each axis is first held to the
+        limit on its own, and where the three together are over it, all are
+        held lower by the ratio and designed again.
+
+    Returns
+    -------
+    tensor ``(samples, 3)``, in T/m.
+
+    The limits are per axis: a block that must stay within one limit for any
+    rotation takes ``max_grad`` and ``max_slew`` divided by the square root
+    of three.
+    """
+    rows = [tuple(row) for row in moments]
+    start, end = _per_axis(start, "start"), _per_axis(end, "end")
+    if len(rows) != 3:
+        raise ValueError("the moments are one row per axis: three rows")
+    limits = dict(max_grad=max_grad, max_slew=max_slew, dt=dt, origin=origin)
+    held = float(pns_limit)
+    for _ in range(6):
+        nerve = {} if pns_model is None else dict(pns_model=pns_model, pns_limit=held)
+
+        def one(axis, nerve=nerve, **more):
+            return lobe(
+                rows[axis],
+                start=start[axis],
+                end=end[axis],
+                axis=axis if pns_model is not None else None,
+                **limits,
+                **nerve,
+                **more,
+            )
+
+        shortest = [one(axis) for axis in range(3)]
+        length = max(len(g) for g in shortest)
+        block = torch.zeros(length, 3, dtype=torch.float64)
+        for axis in range(3):
+            asked = start[axis] != 0.0 or end[axis] != 0.0 or len(shortest[axis]) > 0
+            if len(shortest[axis]) == length:
+                block[:, axis] = shortest[axis]
+            elif asked:
+                block[:, axis] = one(axis, samples=length)
+        if pns_model is None or length == 0:
+            break
+        # Read from rest at the amplitudes before the block, as each lobe is.
+        resting = block - torch.tensor(start, dtype=torch.float64)
+        together = float(pns(resting, pns_model, dt).norm(dim=-1).max())
+        # A hundredth over is what a single lobe is held to as well.
+        if together <= 1.01 * pns_limit:
+            break
+        held *= 0.98 * pns_limit / together
+    else:
+        raise ValueError(
+            "the three lobes together stay over the nerve limit; lower the slew limit"
+        )
+    return block.to(dtype)
 
 
 class RfPower(NamedTuple):

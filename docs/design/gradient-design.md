@@ -16,6 +16,7 @@ g = mr.design.traj_to_grad(           # k: (points, 2 or 3), cycles per metre
 g = mr.design.refine(k, g, ...)                 # shorter, same limits (below)
 readout = mr.design.align_adc(k, g, bandwidth=250e3)   # ADC window on the path
 flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)  # shortest lobe, M1 = 0
+weighting = mr.design.diffusion_encoding(1000e6, ...)  # shortest echo time for a b-value
 
 r = mr.design.pns(g, model, dt=10e-6)           # nerve response, per axis
 mr.design.read_bands(g, 10e-6, bands).failing   # failing windows per band
@@ -303,10 +304,158 @@ The times are of the same order as GrOpt reports (1 to 40 ms).  Against
 lowering the slew limit of the whole lobe until the model passes, which is
 what pypulseqpp's bridges do, the lobes are 0 to 15 % shorter.
 
-**Not there yet:** forbidden bands for a lobe; several axes designed
-together to end at the same time; a b-value target, eddy-current nulling and
-moments over part of a lobe, which the paper has; the nerve model as a
-constraint of the solver.
+**Three axes that end together: `lobes`.**  What sits between two events of
+a sequence is a block on three axes (a slice rephaser, a phase encoding and a
+readout prephaser).  `mr.design.lobes(rows, ...)` takes one row of moments
+per axis and returns `(samples, 3)`: the block is as long as the longest of
+the three shortest lobes, and the other two are designed again at that
+length (`lobe(..., samples=)`), where the solver's first step, the smoothest
+waveform with those moments, is already within the limits.  For areas of
+1e-5 (with M1 = 0), 4e-6 and -2e-5 at 40 mT/m and 150 T/m/s the block is
+1.07 ms, the first axis is its shortest lobe at 40 mT/m, and the other two
+peak at 5 and 26 mT/m instead of 40; 12 ms to design.  With a nerve model
+the response read is that of the three axes together
+(`pns(...).norm(dim=-1)`): each axis is held on its own first, and where the
+three together are over the limit all are held lower by the ratio and
+designed again (at 200 T/m/s: 1.07 of the limit without a model, 0.90 held
+to 0.9, 0.08 ms longer; 17 ms).
+
+**Eddy currents nulled at the lobe's end: `eddy_nulled=`.**  An eddy current
+of time constant c is driven by every step of the gradient and decays as
+exp(-t/c); what is left at the end of a waveform is the sum of its steps,
+each weighted by the decay since.  `mr.design.eddy_residual(g, dt,
+constants)` reads it, in T/m, and `lobe(..., eddy_nulled=(c1, c2))` makes it
+zero for up to three constants: one more equality of the least-squares step
+each, next to the moments, so it is met to rounding (1e-12 of what the plain
+lobe leaves) and not to a tolerance.  It is GrOpt's constraint and the one of
+EN-CODE (Aliotta, Moulin, Ennis, Magn Reson Med 79:663, 2018), from the
+papers.  An area of 1e-5 at 40 mT/m and 150 T/m/s: 0.51 ms plain, 1.32 ms
+with a 1 ms constant nulled, 3.01 ms with 0.3 and 5 ms nulled.  A real coil
+has several constants and amplitudes, which only a measurement gives.
+
+**Not there yet:** moments over part of a lobe, which the paper has; the
+nerve model as a constraint of the solver.
+
+**Left out after measuring: forbidden bands for a lobe.**  `read_bands` on
+the lobes of the table reads 0 to 0.13 mT/m inside the two example bands
+(540 to 640 and 1030 to 1250 Hz), and 2.1 mT/m for a lobe of ten times the
+area at 80 mT/m and 200 T/m/s, against a threshold of 8 mT/m: one lobe in a
+20 ms window does not drive a resonance.  What does is a lobe repeated at a
+band's frequency (an EPI train, a spiral), which is a matter of the echo
+spacing or of `traj_to_grad` and `refine`, not of one lobe's shape.
+
+## Diffusion encoding: the shortest echo time for a b-value
+
+`mr.design.diffusion_encoding` designs the diffusion weighting of a spin
+echo, and `mr.design.b_value` reads the b-value of any waveform.
+
+```python
+found = mr.design.diffusion_encoding(
+    1000e6,                      # s/m^2, which is 1000 s/mm^2
+    max_grad=74e-3, max_slew=50.0,
+    start=5.8e-3,                # excitation's centre to where encoding may begin
+    refocus_duration=4.3e-3,     # silent about the middle of the echo time
+    time_to_echo=27.1e-3,        # readout before the centre of k-space
+    nulled=1,                    # 0: plain; 1: velocity; 2: and acceleration
+)
+found.gradient      # (samples,), T/m, on a 0.1 ms raster
+found.echo_time     # 0.0867 s
+found.refocus       # (0.0412, 0.0455): where the refocusing pulse goes
+mr.design.b_value(found.gradient, 100e-6,
+                  inversions=(found.echo_time / 2 - found.start,))  # 1.0e9
+```
+
+The problem is the one of CODE (Aliotta, Wu, Ennis, Magn Reson Med 77:717,
+2017), which GrOpt's paper takes up: one waveform of free shape from the
+excitation to the readout, zero while the refocusing pulse plays and counted
+as inverted after it, with moments nulled at its end.  For an echo time the
+largest b-value is looked for; the shortest echo time that reaches the
+b-value asked for is found by halving.  A usual encoding puts the same lobes
+on both sides of the pulse and leaves the time before it, which the readout
+makes longer than the time after, partly unused.  A free shape uses it: at
+b = 1000 s/mm^2 the plain encoding below has 27.5 ms of gradient before the
+pulse and 6.2 ms after.
+
+It runs on the solver of the lobes (`runtime/design/lobe.h`, on
+`runtime/common/admm.h`), written from the two papers; no program of either
+was used (GrOpt's is GPL and was not read).  Two things are ours.
+
+- **How the b-value is climbed.**  The b-value is a convex function of the
+  waveform, so its maximum is not a convex problem.  CODE maximizes the
+  integral of F instead (F is the running integral of the waveform), but that
+  integral is the first moment, and is zero for every velocity-compensated
+  waveform.  Here the solver's least-squares step is pulled along the slope of
+  the b-value at the current waveform, renewed at every step, from a first
+  pull shaped as the Legendre polynomial that F must resemble (constant,
+  linear or quadratic for 0, 1 or 2 nulled moments).
+- **When an echo time is accepted.**  Every limit is a box about zero and the
+  moments are zero, so an iterate divided by how far it is outside its limits
+  is a waveform within all of them.  An echo time is accepted as soon as such
+  a waveform reaches the b-value, and the waveform is scaled down to the
+  b-value exactly.  What is returned is therefore always within its limits,
+  with moments at rounding (1e-10 of what the absolute waveform would give)
+  and no sample inside the refocusing pulse.
+
+There is no certificate for a problem that is not convex.  As a reference,
+SciPy's SLSQP was run on the largest b-value of a fixed echo time, from six
+random waveforms each: the solver here reaches 99.95 % or more of its best
+in all three moment cases, and in the tests SLSQP fails to reach the b-value
+three raster steps under the echo time returned.
+Over 150 random settings (b from 100 to 3000 s/mm^2, 30 to 200 mT/m, 50 to
+200 T/m/s, readouts of 2 to 40 ms before the echo, three rasters, with and
+without a nulled eddy current) every encoding was within its limits, a larger
+b-value never came out shorter, and none was longer than the two trapezoids
+(at best equal, where the two sides of the pulse have the same room); 0.06 s
+on average, 0.3 s at most.
+
+Measured, one axis at 74 mT/m and 50 T/m/s (the limits of the CODE paper),
+0.1 ms raster, refocusing pulse 4.3 ms, with the readouts of the paper's
+three protocols.  "Two trapezoids" is the Stejskal-Tanner pair with the first
+lobe as early and the second as late as the sequence allows:
+
+| b (s/mm^2), start, time to echo | two trapezoids | free shape | velocity nulled | and acceleration | time per design |
+| --- | --- | --- | --- | --- | --- |
+| 1000, 5.8 ms, 27.1 ms | 79.1 ms | 70.9 ms | 86.7 ms | 103.7 ms | 0.03 to 0.05 s |
+| 500, 5.3 ms, 26.4 ms | 72.9 | 63.7 | 74.5 | 89.5 | 0.03 s |
+| 350, 5.4 ms, 25.3 ms | 69.0 | 59.9 | 69.7 | 82.9 | 0.02 to 0.03 s |
+
+The free shape is 10 to 13 % shorter than the two trapezoids; the paper
+reports 11 % for the first row and 9 % on average.  **The paper's echo times
+themselves are not reproduced** (it gives 75 and 67 ms for the first row, 72
+ms for the second with velocity nulled, 76 ms for the third with
+acceleration nulled): with the timing as read here, two trapezoids at 75 ms
+on one axis reach 570 s/mm^2, not 1000, so its protocols had more gradient
+or other timing than this table assumes (it encodes along oblique
+directions).  On a 10 us raster the same designs take 0.3 to 0.9 s and come
+out 0.1 to 0.2 ms longer.
+
+With a nerve model (`pns_model=`, as for a lobe) the response of the
+encoding is held to the limit.  The lobe's rule, which slows the millisecond
+before a sample over the limit, is a poor match for an encoding that is over
+the limit at most of its ramps, so the rule is also tried under 0.7, 0.5,
+0.35 and 0.25 of the slew limit and the shortest encoding is kept.  First
+row of the table at 200 T/m/s: 68.7 ms without a model (SAFE response of
+the example hardware 1.61 on its worst axis), 70.9 ms held to 0.8 on any
+axis, 69.3 ms held on the x axis alone; 0.1 to 0.25 s.
+
+With `eddy_nulled=` the eddy currents left where the readout starts are
+nulled for up to three time constants, as for a lobe (EN-CODE).  First row
+of the table: the plain encoding leaves 6.2 mT/m at a constant of 80 ms;
+nulling it costs 8 ms of echo time (78.9 ms, still under the two trapezoids'
+79.1 ms, which leave their own); 20 and 80 ms together: 83.9 ms; with
+velocity nulled as well: 105.7 ms (80 ms) and 113.1 ms (both).  The paper
+reports 78 ms against 80 ms for two trapezoids on its own protocol, whose
+timing is not the one of this table.
+
+**Not there:** the moments of the slice selection and the readout are not
+counted; an encoding that differs on the two sides of the pulse leaves a
+phase from the concomitant field, which CODE corrects on the scanner and
+which is not computed here; several refocusing pulses; a b-tensor on three
+axes.  Forbidden bands are not a constraint either, and the encodings
+above do not need one under the reading of `read_bands`: inside the two
+example bands they read 1.4 to 1.8 mT/m at 50 T/m/s and 4.2 to 5.6 mT/m at
+200 T/m/s, against 8 mT/m (windows every 1 ms).  Read your own with
+`read_bands`; a scanner with tighter thresholds may refuse what passes here.
 
 ## Pulses: what they cost, and Shinnar-Le Roux design
 

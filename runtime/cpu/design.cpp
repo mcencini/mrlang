@@ -193,12 +193,28 @@ MRLANG_EXPORT void mrlang_cpu_design_take(void *result, double *gradient) {
   delete wave;
 }
 
+/// Reads the eddy-current time constants of a lobe from `settings`: their
+/// number, then the constants.  Null, or what is wrong.
+static const char *read_eddies(const double *settings, Lobe *lobe) {
+  lobe->eddies = static_cast<int>(settings[0]);
+  if (lobe->eddies < 0 || lobe->eddies > 3)
+    return "up to three eddy-current time constants are nulled";
+  for (int e = 0; e < lobe->eddies; ++e) {
+    lobe->eddy[e] = settings[1 + e];
+    if (!(lobe->eddy[e] > 0.0))
+      return "an eddy-current time constant must be positive";
+  }
+  return nullptr;
+}
+
 /// The shortest lobe with the `moments` of order 0, 1, 2 (T/m s^(order + 1);
 /// NaN for one that is free).  `settings` holds the raster (s), the gradient
 /// and slew limits (T/m, T/m/s), the amplitudes before and after the lobe
 /// (T/m), whether time is counted from the lobe's end (0 or 1), the axis the
 /// nerve model is read on (0, 1, 2; -1 for the largest of the three), the
-/// nerve target, the solves per duration and the steps per solve.
+/// nerve target, the solves per duration, the steps per solve, and a number
+/// of samples the lobe is to have exactly (0 for the shortest), then how many
+/// eddy-current time constants are nulled (up to 3) and the constants (s).
 /// `nerve_kind` is -1 for no nerve model.  On success `*result` holds the
 /// waveform in its x column, of `*samples` rows, for mrlang_cpu_design_take,
 /// and `*iterations` the solver's steps over all the durations tried.
@@ -220,8 +236,13 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
   lobe.pns_target = settings[7];
   lobe.rounds = static_cast<int>(settings[8]);
   lobe.iterations = static_cast<int>(settings[9]);
+  const int64_t exactly = static_cast<int64_t>(settings[10]);
   if (!(lobe.dt > 0.0) || !(lobe.max_grad > 0.0) || !(lobe.max_slew > 0.0))
     return "the raster, the gradient limit and the slew limit must be positive";
+  if (exactly < 0 || exactly > lobe.longest)
+    return "a lobe has between 1 and 200000 samples";
+  if (const char *wrong = read_eddies(settings + 11, &lobe))
+    return wrong;
   if (std::fabs(lobe.start) > lobe.max_grad || std::fabs(lobe.end) > lobe.max_grad)
     return "the amplitudes before and after the lobe must be within the gradient limit";
   if (nerve_kind < -1 || nerve_kind > NerveModel::CHRONAXIE || lobe.axis < -1 || lobe.axis > 2)
@@ -239,8 +260,82 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
   try {
     const FlushSubnormals flush;
     std::vector<double> g;
-    if (!shortest_lobe(lobe, &g, iterations))
+    if (exactly) {
+      if (!lobe::at_length(lobe, exactly, &g, iterations))
+        return "no lobe of this many samples meets these moments within these limits";
+    } else if (!shortest_lobe(lobe, &g, iterations)) {
       return "no lobe of up to 2 s meets these moments within these limits";
+    }
+    auto *const wave = new Wave(g.size());
+    for (size_t i = 0; i < g.size(); ++i)
+      (*wave)[i] = {g[i], 0.0, 0.0};
+    *result = wave;
+    *samples = static_cast<int64_t>(g.size());
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
+/// The diffusion encoding of the shortest echo time for a b-value
+/// (../design/lobe.h).  `settings` holds the raster (s), the gradient and slew
+/// limits (T/m, T/m/s), the b-value (s/m^2), the time from the centre of the
+/// excitation to the first sample, the duration of the refocusing pulse and
+/// the time from the last sample to the echo (s), the highest moment nulled
+/// (0, 1 or 2), the gyromagnetic ratio (Hz/T), the axis the nerve model is
+/// read on (0, 1, 2; -1 for the largest of the three), the nerve target, the
+/// solves per duration, the steps per solve, the longest encoding tried (s),
+/// then how many eddy-current time constants are nulled (up to 3) and the
+/// constants (s).  The result is taken as that of mrlang_cpu_design_lobe.
+MRLANG_EXPORT const char *mrlang_cpu_design_diffusion(const double *settings, int nerve_kind,
+                                                      const double *nerve_model, void **result,
+                                                      int64_t *samples, int64_t *iterations) {
+  *result = nullptr;
+  *samples = 0;
+  *iterations = 0;
+  Lobe lobe;
+  lobe.dt = settings[0];
+  lobe.max_grad = settings[1];
+  lobe.max_slew = settings[2];
+  lobe.b_value = settings[3];
+  lobe.before = settings[4];
+  lobe.refocus = settings[5];
+  lobe.after = settings[6];
+  const int nulled = static_cast<int>(settings[7]);
+  lobe.gamma = 2.0 * 3.14159265358979323846 * settings[8];
+  lobe.axis = static_cast<int>(settings[9]);
+  lobe.pns_target = settings[10];
+  lobe.rounds = static_cast<int>(settings[11]);
+  lobe.iterations = static_cast<int>(settings[12]);
+  if (!(lobe.dt > 0.0) || !(lobe.max_grad > 0.0) || !(lobe.max_slew > 0.0))
+    return "the raster, the gradient limit and the slew limit must be positive";
+  if (!(lobe.b_value > 0.0) || !(lobe.gamma > 0.0))
+    return "the b-value and the gyromagnetic ratio must be positive";
+  if (!(lobe.before >= 0.0) || !(lobe.refocus >= 0.0) || !(lobe.after >= 0.0))
+    return "the times before the encoding, of the refocusing pulse and after the encoding cannot "
+           "be negative";
+  if (nulled < 0 || nulled > 2)
+    return "the highest moment nulled is 0, 1 or 2";
+  if (nerve_kind < -1 || nerve_kind > NerveModel::CHRONAXIE || lobe.axis < -1 || lobe.axis > 2)
+    return "the nerve model is none (-1), SAFE (0) or the chronaxie model (1), on axis 0, 1, 2 or "
+           "any (-1)";
+  if (nerve_kind >= 0 && !(lobe.pns_target > 0.0))
+    return "the nerve target must be positive";
+  if (!(settings[13] > 0.0))
+    return "the longest encoding tried must be positive";
+  lobe.longest = static_cast<int64_t>(std::min(1e7, std::ceil(settings[13] / lobe.dt)));
+  if (const char *wrong = read_eddies(settings + 14, &lobe))
+    return wrong;
+  for (int order = 0; order <= nulled; ++order)
+    lobe.has[order] = true;
+  const NerveModel model{nerve_kind, nerve_model};
+  if (nerve_kind >= 0)
+    lobe.model = &model;
+  try {
+    const FlushSubnormals flush;
+    std::vector<double> g;
+    if (!shortest_encoding(lobe, &g, iterations))
+      return "no encoding up to the longest allowed reaches this b-value within these limits";
     auto *const wave = new Wave(g.size());
     for (size_t i = 0; i < g.size(); ++i)
       (*wave)[i] = {g[i], 0.0, 0.0};

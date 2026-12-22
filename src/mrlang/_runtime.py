@@ -270,6 +270,7 @@ def design_library() -> ctypes.CDLL | None:
                 "bands": [p, n, d, p, n, p, p, p, p],
                 "curve": [p, n, p, n, p, p, p, p],
                 "lobe": [p, p, ctypes.c_int, p, p, p, p],
+                "diffusion": [p, ctypes.c_int, p, p, p, p],
                 "root_flip": [p, n, p, n, d, n, p, p],
                 "remez": [p, n, p, p, p, n, ctypes.c_int, ctypes.c_int],
             }
