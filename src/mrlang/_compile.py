@@ -24,7 +24,7 @@ import tempfile
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 #: Bump when the pipelines below or the compiler change what they produce.
-PIPELINE_VERSION = "10"
+PIPELINE_VERSION = "11"
 
 
 class CompileError(RuntimeError):
@@ -101,6 +101,7 @@ _CUDA = [
         "--gpu-map-parallel-loops",
         "--convert-parallel-loops-to-gpu",
         "--gpu-kernel-outlining",
+        "--mri-narrow-index-divisions",
     ],
     [
         "--nvvm-attach-target=chip=sm_60 O=3",
@@ -140,7 +141,8 @@ _EPG_CUDA = [
         "--cse",
         *_insert(
             _insert(
-                _CUDA[0],
+                # The models keep MLIR's own index arithmetic.
+                [p for p in _CUDA[0] if p != "--mri-narrow-index-divisions"],
                 "--convert-parallel-loops-to-gpu",
                 "--gpu-launch-sink-index-computations",
             ),
