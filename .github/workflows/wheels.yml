@@ -3,6 +3,10 @@
 #
 # A full run takes many runners, so on a pull request only the Linux x86-64
 # wheel is built unless the pull request carries the `all-platforms` label.
+#
+# macOS is outside the main matrix, in two jobs of its own at the end that
+# nothing waits for and whose failure does not fail the run: its runners are
+# often slow to be assigned, and it must not hold up the other platforms.
 name: wheels
 
 on:
@@ -17,6 +21,7 @@ on:
       - runtime/**
       - src/mrlang/_compile.py
       - src/mrlang/_runtime.py
+      - .github/actions/**
       - .github/workflows/wheels.yml
 
 permissions:
@@ -32,6 +37,7 @@ jobs:
     outputs:
       all: ${{ steps.pick.outputs.all }}
       linux: ${{ steps.pick.outputs.linux }}
+      all-platforms: ${{ steps.pick.outputs.all-platforms }}
     steps:
       - id: pick
         env:
@@ -39,18 +45,18 @@ jobs:
         run: |
           linux='{"target":"linux-x86_64","runner":"ubuntu-24.04","arch":"x86_64"}'
           arm='{"target":"linux-aarch64","runner":"ubuntu-24.04-arm","arch":"aarch64"}'
-          mac='{"target":"macos-arm64","runner":"macos-15"}'
           win='{"target":"windows-x86_64","runner":"windows-2025"}'
           if [ "$ALL" = true ]; then
-            all="$linux,$arm,$mac,$win" native="$linux,$arm"
+            all="$linux,$arm,$win" native="$linux,$arm"
           else
             all="$linux" native="$linux"
           fi
           echo "all=[$all]" >> "$GITHUB_OUTPUT"
           echo "linux=[$native]" >> "$GITHUB_OUTPUT"
+          echo "all-platforms=$ALL" >> "$GITHUB_OUTPUT"
 
   # Everything that can be built from x86-64 Linux: the generated kernels and
-  # the FFT runtime of every platform, and the macOS modules.
+  # the FFT runtime of every platform.
   kernels:
     needs: platforms
     strategy:
@@ -60,29 +66,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install LLVM and MLIR 18
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libmlir-18-dev mlir-18-tools llvm-18-dev clang-18 libomp-18-dev ninja-build
-      - name: Install Python dependencies
-        run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install ziglang
-      - name: Build the compiler
-        run: |
-          cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
-          cmake --build build/compiler
+      - uses: ./.github/actions/compiler
       - name: Build kernels and runtimes
         run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
-      - name: Build the OpenMP modules (cross)
-        if: matrix.target == 'macos-arm64'
-        run: |
-          python tools/build_nufft.py --target ${{ matrix.target }} build/libs
-          python tools/build_modules.py --target ${{ matrix.target }} build/libs
       - uses: actions/upload-artifact@v4
         with:
           name: kernels-${{ matrix.target }}
@@ -229,9 +215,7 @@ jobs:
           path: dist
       - name: Install torch (CPU) and the wheel
         run: |
-          # macOS wheels of torch are on PyPI only; elsewhere take the CPU build.
-          if [ "$RUNNER_OS" = macOS ]; then pip install torch; else
-            pip install torch --index-url https://download.pytorch.org/whl/cpu; fi
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install numpy pytest dist/*.whl
       - name: Check the installed libraries
         run: |
@@ -264,3 +248,57 @@ jobs:
           cp tools/check_wheel.py /tmp/ && cp -r src/tests /tmp/tests
           cd /tmp && python check_wheel.py
           cd /tmp/tests && python -m pytest -q -rs -p no:cacheprovider .
+
+  # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
+  # installed and tested on a Mac.
+  macos-wheel:
+    needs: platforms
+    if: needs.platforms.outputs.all-platforms == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - name: Build the libraries (cross)
+        run: |
+          python tools/build_kernels.py --target macos-arm64 build/libs
+          python tools/build_nufft.py --target macos-arm64 build/libs
+          python tools/build_modules.py --target macos-arm64 build/libs
+      - run: pip install build wheel
+      - run: python tools/build_wheel.py --target macos-arm64 build/libs
+      - name: Check that pip brings everything the wheel loads
+        run: python tools/check_deps.py dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/*.whl
+          retention-days: 14
+
+  macos-test:
+    needs: macos-wheel
+    continue-on-error: true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src/tests
+            tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist
+      # macOS wheels of torch are on PyPI only.
+      - name: Install torch and the wheel
+        run: pip install torch numpy pytest dist/*.whl
+      - name: Check the installed libraries
+        run: |
+          cp tools/check_wheel.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP" && python check_wheel.py
+      - name: Tests
+        run: |
+          cp -r src/tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP/tests" && python -m pytest -q -rs -p no:cacheprovider .

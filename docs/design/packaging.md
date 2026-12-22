@@ -15,6 +15,11 @@ The `wheels` workflow builds them from source (the libraries committed in
 on each platform. Pull requests build Linux x86-64 only, unless they carry the
 `all-platforms` label. Nothing is published.
 
+macOS is outside the main matrix, as it is kept from blocking elsewhere in the
+pulserver projects: `macos-wheel` and `macos-test` are jobs of their own that
+nothing waits for, and their failure does not fail the run. Look at them
+separately before relying on the macOS wheel.
+
 ## Nothing but pip
 
 Installing needs no system package manager, no compiler and no admin rights.
