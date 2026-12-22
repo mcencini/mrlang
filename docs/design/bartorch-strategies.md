@@ -7,6 +7,12 @@ inventory of *strategies*, with what each one requires from the mrlang IR and
 runtime. Kernels may be rewritten; the strategies should not be rediscovered.
 Timings quoted are bartorch's own recorded figures, not re-measured here.
 
+> **Principle (Matteo, 2026-12-22).** Reference code (BART, bartorch,
+> FINUFFT, riesling) is used for correctness and so that known performance
+> tricks need not be rediscovered. It is the starting point, not the limit:
+> bartorch, FINUFFT and PyTorch are the baselines every benchmark compares
+> against, and the aim is to beat them.
+
 ## 1. One encoding form, one executor
 
 Every supported MRI encoding reduces to

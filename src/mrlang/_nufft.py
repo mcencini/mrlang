@@ -1,4 +1,4 @@
-"""The non-uniform Fourier transform: FINUFFT on the CPU.
+"""The non-uniform Fourier transform: FINUFFT on the CPU, cuFINUFFT on NVIDIA cards.
 
 The transform itself is FINUFFT's code (the commit bartorch ships, with
 bartorch's defaults: tolerance 1e-3 and an oversampled grid of 1.25), built
@@ -25,29 +25,48 @@ UPSAMPLING = 1.25    # bartorch's default
 
 
 class _Points:
-    """The sample coordinates held by the runtime, with the FINUFFT plans
-    made for them (one per direction and batch size, made on first use)."""
+    """The sample coordinates held by the runtime, with the plans made for
+    them on first use.  On the CPU a plan per direction and batch size is
+    kept.  On CUDA a plan owns a fine grid on the card, so only the plan
+    last used is kept (``release`` frees that one too)."""
 
-    def __init__(self, traj: torch.Tensor, spatial: tuple[int, ...], tolerance: float, upsampling: float):
-        lib = nufft_library()
+    def __init__(self, traj: torch.Tensor, spatial: tuple[int, ...], tolerance: float, upsampling: float,
+                 max_batch: int = 0):
+        self.device = traj.device
+        self.kind = kind = traj.device.type
+        self.lib = lib = nufft_library(kind)
         ndim = len(spatial)
-        k = traj.detach().reshape(-1, ndim).to("cpu", torch.float32)
+        k = traj.detach().reshape(-1, ndim).to(torch.float32)
         # Grid units (kx, ky[, kz]) to radians per pixel; x is the last image axis.
         sizes = tuple(reversed(spatial))
-        comps = [(k[:, i] * (2 * math.pi / sizes[i])).contiguous() for i in range(ndim)]
+        self.comps = [(k[:, i] * (2 * math.pi / sizes[i])).contiguous() for i in range(ndim)]  # kept alive
         modes = (ctypes.c_int64 * 3)(*sizes, *([1] * (3 - ndim)))
-        ptrs = [ctypes.c_void_p(c.data_ptr()) for c in comps] + [None] * (3 - ndim)
+        ptrs = [ctypes.c_void_p(c.data_ptr()) for c in self.comps] + [None] * (3 - ndim)
         self.count = k.shape[0]
-        self.lib = lib
-        self.handle = lib.mrlang_cpu_nufft_create(ndim, modes, self.count, *ptrs, tolerance, upsampling,
-                                                  torch.get_num_threads())
+        self._apply = getattr(lib, f"mrlang_{kind}_nufft_apply")
+        self._error = getattr(lib, f"mrlang_{kind}_nufft_last_error")
+        if kind == "cpu":
+            last = (torch.get_num_threads(),)
+        else:
+            last = (traj.device.index if traj.device.index is not None else torch.cuda.current_device(), max_batch)
+        self.handle = getattr(lib, f"mrlang_{kind}_nufft_create")(ndim, modes, self.count, *ptrs, tolerance,
+                                                                  upsampling, *last)
         if not self.handle:
-            raise RuntimeError(lib.mrlang_cpu_nufft_last_error().decode())
-        weakref.finalize(self, lib.mrlang_cpu_nufft_destroy, ctypes.c_void_p(self.handle))
+            raise RuntimeError(self._error().decode())
+        weakref.finalize(self, getattr(lib, f"mrlang_{kind}_nufft_destroy"), ctypes.c_void_p(self.handle))
 
     def run(self, adjoint: bool, batch: int, image: torch.Tensor, samples: torch.Tensor) -> None:
-        if self.lib.mrlang_cpu_nufft_apply(self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr()):
-            raise RuntimeError(self.lib.mrlang_cpu_nufft_last_error().decode())
+        if self.kind == "cuda":
+            with torch.cuda.device(self.device):
+                failed = self._apply(self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr())
+        else:
+            failed = self._apply(self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr())
+        if failed:
+            raise RuntimeError(self._error().decode())
+
+    def release(self) -> None:
+        if self.kind == "cuda":
+            self.lib.mrlang_cuda_nufft_release(self.handle)
 
 
 class NUFFT(Linop):
@@ -68,13 +87,22 @@ class NUFFT(Linop):
     toeplitz : bool
         Apply ``A.N`` (and ``A.H @ A`` inside a product) without gridding.
     tolerance, upsampling : float
-        FINUFFT's requested accuracy and oversampling of its fine grid.
+        FINUFFT's requested accuracy and oversampling of its fine grid
+        (cuFINUFFT supports 1.25 and 2).
+    max_batch : int
+        CUDA only: how many batch entries share one FFT, which sets the
+        size of cuFINUFFT's fine grid on the card; 0 lets it choose.
+
+    The operator lives where ``traj`` does: FINUFFT on the CPU, cuFINUFFT
+    on an NVIDIA card.  ``release()`` frees what cuFINUFFT holds on the card
+    between applications.
     """
 
     _native = True
 
     def __init__(self, traj: torch.Tensor, image_shape: Sequence[int], weights: torch.Tensor | None = None,
-                 toeplitz: bool = True, tolerance: float = TOLERANCE, upsampling: float = UPSAMPLING) -> None:
+                 toeplitz: bool = True, tolerance: float = TOLERANCE, upsampling: float = UPSAMPLING,
+                 max_batch: int = 0) -> None:
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
             raise ValueError(f"a trajectory {tuple(traj.shape)} does not sample an image of shape {tuple(image_shape)}")
@@ -92,9 +120,10 @@ class NUFFT(Linop):
             self.weights = None
             self._scale = scale
         else:
-            self.weights = (torch.broadcast_to(weights, self.samples).to(torch.complex64) * scale).contiguous()
+            self.weights = (torch.broadcast_to(weights, self.samples).to(traj.device, torch.complex64) * scale).contiguous()
             self._scale = None
-        self._points = _Points(traj, self.spatial, tolerance, upsampling)
+        self.max_batch = max_batch
+        self._points = _Points(traj, self.spatial, tolerance, upsampling, max_batch)
 
     @property
     def H(self) -> Linop:
@@ -124,27 +153,30 @@ class NUFFT(Linop):
         # The point-spread function, once, at a tighter tolerance than the
         # transform itself: its error would otherwise repeat every iteration.
         psf_points = _Points(self.traj * 2.0, big, min(self.tolerance, 1e-6), 2.0)
+        device = self.traj.device
         if self.weights is None:
-            energy = torch.full((self._points.count,), self._scale ** 2, dtype=torch.complex64)
+            energy = torch.full((self._points.count,), self._scale ** 2, dtype=torch.complex64, device=device)
         else:
-            energy = (self.weights.cpu().abs() ** 2).to(torch.complex64).reshape(-1).contiguous()
-        psf = torch.empty(big, dtype=torch.complex64)
+            energy = (self.weights.abs() ** 2).to(torch.complex64).reshape(-1).contiguous()
+        psf = torch.empty(big, dtype=torch.complex64, device=device)
         psf_points.run(True, 1, psf, energy)
+        del psf_points           # its plan and fine grid leave the card now
         axes = tuple(range(ndim))
         transfer = torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes)
-        transfer = transfer.to(self.traj.device)
         full = (*self.batch, *big)
         P = Pad(self.ishape, full)
         F = FFT(full, axes=tuple(range(len(self.batch), len(full))), centered=True)
         return P.H @ F.H @ Multiply(transfer, ishape=full) @ F @ P
 
+    def release(self) -> None:
+        """Free the plan cuFINUFFT keeps on the card (it is remade on the next use)."""
+        self._points.release()
+
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
-        if x.device.type != "cpu":
-            raise NotImplementedError(
-                "the non-uniform FFT runs on the CPU only so far (cuFINUFFT is not built in yet); "
-                "its normal operator A.N runs on CUDA")
+        if x.device != self.traj.device:
+            raise ValueError(f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}")
         batch = math.prod(self.batch)
-        out = torch.empty(self.oshape, dtype=torch.complex64)
+        out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
         if self.adjoint:
             if self.weights is not None:
                 x = x * self.weights.conj()

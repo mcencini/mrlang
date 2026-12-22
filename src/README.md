@@ -31,7 +31,8 @@ The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+).
 
 ## Non-uniform FFT
 
-`mr.NUFFT(traj, image_shape)` is FINUFFT's code on the CPU, at the commit
+`mr.NUFFT(traj, image_shape)` is FINUFFT's code on the CPU and cuFINUFFT's on
+NVIDIA cards (the operator lives where `traj` does), at the commit
 bartorch ships and with bartorch's defaults (tolerance `1e-3`, oversampled
 grid `1.25`; both are parameters). `tools/build_nufft.py` builds it, with
 DUCC0 as its FFT, into one module per instruction level. It is linked without

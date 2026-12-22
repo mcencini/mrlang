@@ -9,6 +9,14 @@ FINUFFT is fetched at the commit bartorch ships, built with DUCC0 as its FFT
 runtime: the calls bind to the runtime PyTorch already has in the process, so
 both share one thread pool.
 
+With NVCC set to NVIDIA's compiler, cuFINUFFT is built too, into
+nufft_cuda.so.  That is the one step of mrlang that needs the CUDA toolkit,
+and only where the module is built: device code is emitted as portable PTX
+(compute_60), which the driver compiles for the card on first use, the CUDA
+runtime is linked statically, and cuFFT is the one PyTorch ships.  The
+shipped module was built with conda-forge's cuda-nvcc 12.4, cuda-cudart-static
+and libcufft-dev, and GCC 12.
+
 Needs cmake, ninja, git and a GCC.  For a library that runs on old Linux
 distributions, point CC and CXX at a toolchain with an old glibc sysroot
 (conda-forge's gcc_linux-64 with sysroot_linux-64=2.17 is what the shipped
@@ -58,6 +66,30 @@ def main() -> None:
              build / "src" / "libfinufft.a", build / "src" / "common" / "libfinufft_common.a",
              build / "src" / "libducc0.a", "-static-libstdc++", "-static-libgcc",
              "-Wl,--exclude-libs,ALL", "-Wl,-z,undefs", "-lpthread", "-lm", "-o", tmp])
+        run([strip, "--strip-unneeded", tmp])
+        os.replace(tmp, dst)
+        print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
+    nvcc = os.environ.get("NVCC")
+    if nvcc:
+        toolkit = pathlib.Path(os.environ.get("CUDA_INCLUDE_ROOT", pathlib.Path(nvcc).resolve().parent.parent))
+        include = next(p for p in (toolkit / "targets" / "x86_64-linux" / "include", toolkit / "include")
+                       if (p / "cufft.h").is_file())
+        cudart = next(toolkit.glob("**/libcudart_static.a"))
+        build = work / "cuda"
+        run(["cmake", "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+             f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_CXX_COMPILER={cxx}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
+             f"-DCMAKE_CUDA_HOST_COMPILER={cxx}", "-DFINUFFT_USE_CPU=OFF", "-DFINUFFT_USE_CUDA=ON",
+             "-DFINUFFT_STATIC_LINKING=ON", "-DFINUFFT_USE_OPENMP=OFF", "-DFINUFFT_ARCH_FLAGS=-march=x86-64",
+             "-DFINUFFT_ENABLE_INSTALL=OFF", "-DCMAKE_CUDA_ARCHITECTURES=60-virtual",
+             f"-DCPM_SOURCE_CACHE={work / 'cpm'}"], stdout=subprocess.DEVNULL)
+        run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
+        dst = out / "nufft_cuda.so"
+        tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+        run([cxx, "-O2", "-std=c++17", "-fPIC", "-shared", "-fvisibility=hidden", f"-I{src / 'include'}",
+             f"-I{include}", ROOT / "runtime" / "cuda" / "nufft.cpp", build / "libcufinufft.a",
+             build / "src" / "common" / "libfinufft_common.a", cudart, "-static-libstdc++", "-static-libgcc",
+             "-Wl,--exclude-libs,ALL", "-Wl,-z,undefs", "-Wl,--gc-sections", "-lpthread", "-lm", "-ldl", "-lrt",
+             "-o", tmp])
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")

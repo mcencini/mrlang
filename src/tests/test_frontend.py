@@ -332,22 +332,29 @@ def random_traj(spatial, samples, seed):
     return (torch.rand(*samples, len(spatial), generator=g) - 0.5) * sizes
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("spatial", [(16, 12), (15, 12), (8, 10, 6)])
-def test_nufft_forward_and_adjoint_match_the_direct_sum(spatial):
+def test_nufft_forward_and_adjoint_match_the_direct_sum(device, spatial):
     g = torch.Generator().manual_seed(5)
     traj = random_traj(spatial, (7, 30), 3)
-    A = mr.NUFFT(traj, (3, *spatial))
+    A = mr.NUFFT(traj.to(device), (3, *spatial))
     assert A.oshape == (3, 7, 30) and A.H.ishape == (3, 7, 30)
     M = nudft(traj, spatial)
     x = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
     y = torch.randn(3, 7, 30, dtype=torch.complex64, generator=g)
     want = (M @ x.reshape(3, -1).to(torch.complex128).T).T.reshape(3, 7, 30)
-    assert rel(A(x).to(torch.complex128), want) < 5e-3      # default tolerance 1e-3
-    back = (M.conj().T @ y.reshape(3, -1).to(torch.complex128).T).T.reshape(3, *spatial)
-    assert rel(A.H(y).to(torch.complex128), back) < 5e-3
-    tight = mr.NUFFT(traj, (3, *spatial), tolerance=1e-6, upsampling=2.0)
-    assert rel(tight(x).to(torch.complex128), want) < 2e-5
-    assert "[FINUFFT]" in A.plan() and mr.cpu_level() in A.plan()
+    x, y = x.to(device), y.to(device)
+    assert rel(A(x).cpu().to(torch.complex128), want) < 5e-3      # default tolerance 1e-3
+    back = (M.conj().T @ y.cpu().reshape(3, -1).to(torch.complex128).T).T.reshape(3, *spatial)
+    assert rel(A.H(y).cpu().to(torch.complex128), back) < 5e-3
+    tight = mr.NUFFT(traj.to(device), (3, *spatial), tolerance=1e-6, upsampling=2.0)
+    assert rel(tight(x).cpu().to(torch.complex128), want) < 2e-5
+    A.release()
+    assert rel(A(x).cpu().to(torch.complex128), want) < 5e-3
+    if device == "cpu":
+        assert "[FINUFFT]" in A.plan() and mr.cpu_level() in A.plan()
+    else:
+        assert "[cuFINUFFT]" in A.plan(device)
 
 
 def test_nufft_adjoint_passes_the_dot_test_and_gives_gradients():

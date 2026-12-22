@@ -69,7 +69,7 @@ def runtime(kind: str) -> ctypes.CDLL:
     return _RUNTIMES[kind]
 
 
-_NUFFT: ctypes.CDLL | None = None
+_NUFFT: dict[str, ctypes.CDLL] = {}
 
 
 def _openmp_libraries() -> list[pathlib.Path]:
@@ -79,35 +79,57 @@ def _openmp_libraries() -> list[pathlib.Path]:
     return names + sorted(pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*"))
 
 
-def nufft_library() -> ctypes.CDLL:
-    """The FINUFFT module of this processor's instruction level.  It is
-    linked without an OpenMP runtime and binds to PyTorch's, loaded globally
-    first, so FINUFFT's threads are PyTorch's pool."""
-    global _NUFFT
-    if _NUFFT is None:
-        path = _file("nufft", "cpu")
+def _preload(candidates: list[str], what: str) -> None:
+    """Make a library the process has (or can find) visible to modules that
+    were linked without it and bind to its symbols when they load."""
+    for name in candidates:
+        try:
+            ctypes.CDLL(name, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+            return
+        except OSError:
+            continue
+    raise RuntimeError(f"the NUFFT module needs {what}, which neither PyTorch nor the system provides")
+
+
+def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
+    """The NUFFT module of a device kind: FINUFFT at this processor's
+    instruction level, or cuFINUFFT.
+
+    FINUFFT is linked without an OpenMP runtime and binds to PyTorch's, so
+    its threads are PyTorch's pool.  cuFINUFFT carries the CUDA runtime
+    statically and binds to the cuFFT PyTorch ships; no CUDA toolkit is
+    needed on this machine.
+    """
+    if kind not in _NUFFT:
+        if kind not in ("cpu", "cuda"):
+            raise ValueError(f"mrlang has no NUFFT for device type {kind!r} yet")
+        path = _file("nufft", kind)
         if not path.is_file():
             raise RuntimeError(f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py")
-        for gomp in [*map(str, _openmp_libraries()), "libgomp.so.1"]:
-            try:
-                ctypes.CDLL(gomp, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
-                break
-            except OSError:
-                continue
+        if kind == "cpu":
+            _preload([*map(str, _openmp_libraries()), "libgomp.so.1"], "GNU OpenMP (libgomp)")
         else:
-            raise RuntimeError("the NUFFT module needs GNU OpenMP (libgomp), which neither PyTorch nor the system has")
+            import torch
+
+            torch.cuda.init()
+            _preload(["libcufft.so.12", "libcufft.so.11", "libcufft.so.10"], "cuFFT")
         lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
-        lib.mrlang_cpu_nufft_last_error.restype = ctypes.c_char_p
-        lib.mrlang_cpu_nufft_create.restype = ctypes.c_void_p
-        lib.mrlang_cpu_nufft_create.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
-                                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double, ctypes.c_double,
-                                                ctypes.c_int]
-        lib.mrlang_cpu_nufft_destroy.argtypes = [ctypes.c_void_p]
-        lib.mrlang_cpu_nufft_destroy.restype = None
-        lib.mrlang_cpu_nufft_apply.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        pre = f"mrlang_{kind}_nufft_"
+        getattr(lib, pre + "last_error").restype = ctypes.c_char_p
+        create = getattr(lib, pre + "create")
+        create.restype = ctypes.c_void_p
+        create.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p,
+                           ctypes.c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_int]
+        if kind == "cuda":
+            create.argtypes = create.argtypes + [ctypes.c_int]
+            lib.mrlang_cuda_nufft_release.argtypes = [ctypes.c_void_p]
+            lib.mrlang_cuda_nufft_release.restype = None
+        getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
+        getattr(lib, pre + "destroy").restype = None
+        getattr(lib, pre + "apply").argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
                                                ctypes.c_void_p]
-        _NUFFT = lib
-    return _NUFFT
+        _NUFFT[kind] = lib
+    return _NUFFT[kind]
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
