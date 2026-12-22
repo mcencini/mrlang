@@ -170,6 +170,28 @@ def _unregister(ptr: int, storage) -> None:
     del storage  # held until here, so the memory outlives its registration
 
 
+def _lock(t: torch.Tensor) -> bool:
+    """Page-lock the memory of a host tensor where it is; False if refused.
+    As bartorch does for what it streams from the host
+    (``bartorch_cuda_host_register``, src/csrc/abi/cuda.c, used in
+    src/csrc/substitute/nufft_finufft.c)."""
+    if t.is_pinned():
+        return True
+    if t.device.type != "cpu" or not t.is_contiguous() or not t.numel():
+        return False
+    try:
+        ptr = t.data_ptr()
+        code = torch.cuda.cudart().cudaHostRegister(
+            ptr, t.numel() * t.element_size(), 0
+        )
+        if int(code) != 0:
+            return False
+        weakref.finalize(t, _unregister, ptr, t.untyped_storage())
+        return True
+    except Exception:
+        return False
+
+
 def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """``t`` in page-locked host memory, which the card can read while it
     computes.
@@ -181,17 +203,8 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """
     if t.device.type != "cpu" or t.is_pinned() or not torch.cuda.is_available():
         return t  # nothing to lock it for without a card
-    if not copy and t.is_contiguous() and t.numel():
-        try:
-            ptr = t.data_ptr()
-            code = torch.cuda.cudart().cudaHostRegister(
-                ptr, t.numel() * t.element_size(), 0
-            )
-            if int(code) == 0:
-                weakref.finalize(t, _unregister, ptr, t.untyped_storage())
-                return t
-        except Exception:
-            pass
+    if not copy and _lock(t):
+        return t
     return t.pin_memory()
 
 
@@ -391,14 +404,14 @@ class Choice:
         return self.slabs == 1 and not self.host and not self.input_on_host
 
 
-def choose(split: Split, input_device: torch.device) -> Choice:
+def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choice:
     s = _SETTINGS.get()
     device = _device(torch.device(s.device) if s.device else input_device)
     solve = _SOLVE.get()
     if solve is not None and solve.device != device:
         solve = None
     if solve is not None:
-        key = (id(split), input_device, s)
+        key = (id(split), input_device, s, lock)
         if key in solve.choices:
             return solve.choices[key]
     host = [w for w in split.weights() if w.device != device]
@@ -409,7 +422,16 @@ def choose(split: Split, input_device: torch.device) -> Choice:
     if s.budget is not None:
         budget = min(budget, s.budget)
     budget = max(budget - state, 0)  # what the solver's vectors leave
-    pinned = all(w.is_pinned() for w in host)
+    # What is streamed from the host is page-locked where it lies, so that
+    # its crossings overlap the arithmetic without the user asking.
+    # (Not with ``streams=1``, which asks for no overlap.)
+    if device.type == "cuda" and s.streams != 1:
+        if lock:
+            pinned = all(_lock(w) for w in host)
+        else:  # only describing the plan: nothing is locked for that
+            pinned = all(w.is_pinned() or w.is_contiguous() for w in host)
+    else:
+        pinned = all(w.is_pinned() for w in host)
     overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
     streams = 1 if not overlap else (s.streams or 2)
     buffers = 2 if streams == 2 else 1
@@ -462,7 +484,7 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
     if split is None:
         return []
     try:
-        c = choose(split, device)
+        c = choose(split, device, lock=False)
     except Exception as err:  # no such device here
         return [f"  memory: not planned ({err})"]
     kept = f"{c.headroom:.0%} of {_mib(c.free)} free is kept as headroom"
@@ -475,7 +497,7 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
         ]
     where = []
     if c.host:
-        locked = "page-locked" if all(w.is_pinned() for w in c.host) else "pageable"
+        locked = "page-locked" if c.streams == 2 else "pageable"
         where.append(
             f"{len(c.host)} weight array(s) stay in {locked} host memory and cross a slab at a time"  # noqa: E501
         )
@@ -597,11 +619,15 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
         buf = k % buffers
         if not (c.host or stage_x):
             return
-        here = holds[buf] == k  # the weights of this slab are there already
+        # The weights of this slab are there already, unless they have been
+        # written to since (PyTorch counts its own in-place writes; after a
+        # write it cannot see, through NumPy for one, call mr.release).
+        mark = (k, *(w._version for w in c.host))
+        here = holds[buf] == mark
         ready[buf] = None
         if here and stage_x is None:
             return
-        holds[buf] = k
+        holds[buf] = mark
         if two:
             with torch.cuda.stream(copies):
                 if released[buf] is not None:

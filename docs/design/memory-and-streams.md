@@ -51,6 +51,9 @@ Three rules follow.
   collected; a page-locked copy is the fallback. On the RTX 4060 laptop:
   6 to 19 ms for 96 MiB against 108 ms for the copy, and transfers at the
   same 11 GB/s.
+  Weights an operator streams from the host are page-locked this way
+  without being asked (bartorch does the same for the function it streams,
+  `src/csrc/substitute/nufft_finufft.c`); `streams=1` leaves them alone.
 - **Solvers share the budget.** Each solver declares its vectors
   (`mr.reserve(like, vectors)`: four for conjugate gradients); they come out
   of the budget of every operator applied inside, `budget=` included. Free
@@ -110,7 +113,8 @@ The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
 - The fixed cost of a slab (about 0.15 ms on the RTX 4060) is mostly Python.
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).
-- Staged weights are assumed not to change: after changing coil maps in
-  place, call `mr.release(op)`.
+- A staged slab of weights is reused only while PyTorch's version counter
+  of the host array is unchanged; after a write PyTorch cannot see (through
+  NumPy), call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.
