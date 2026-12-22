@@ -360,4 +360,4 @@ jobs:
           mkdir -p "$RUNNER_TEMP/repo/src"
           cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
           cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
-          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider .
+          cd "$RUNNER_TEMP/repo/src/tests" && python -u -m pytest -v -rs -p no:cacheprovider -o faulthandler_timeout=900 .
