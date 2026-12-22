@@ -16,7 +16,12 @@
 
 using namespace mrlang_design;
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
 #define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
 
 namespace {
 

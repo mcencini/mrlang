@@ -10,6 +10,13 @@
 #include <new>
 #include <vector>
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
 using namespace mrlang_low_rank;
 
 namespace {
@@ -169,7 +176,7 @@ void shrink(const Problem &p, int threads) {
 } // namespace
 
 // With `room`, an array like the data (both without gaps): overlapping blocks.
-extern "C" __attribute__((visibility("default"))) const char *
+extern "C" MRLANG_EXPORT const char *
 mrlang_cpu_low_rank(void *data, int rank, const int64_t *axes, int block, float t, void *room,
                     int threads) {
   Problem p;

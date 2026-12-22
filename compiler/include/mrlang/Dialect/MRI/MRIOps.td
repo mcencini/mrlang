@@ -88,8 +88,12 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
     place.  The operands are the sizes of the domain followed by the sizes of
     the codomain, as run-time values, since neither can be read off the other.
     Every codomain size must be at least the domain size; the caller checks.
+
+    With `corner` the input keeps its place at the start of every dimension
+    and the zeros follow it: the zero-fill of a convolution taken on a longer
+    grid, where no origin has to stay centred.
   }];
-  let arguments = (ins Variadic<Index>:$sizes);
+  let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$sizes attr-dict `:` type($result)";
   let hasVerifier = 1;

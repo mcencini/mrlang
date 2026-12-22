@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import pathlib
+import sys
 
 from . import _fft
-from ._compile import CPU_LEVELS, CompileError, build_library, leveled, symbol
+from ._compile import (
+    CPU_LEVELS,
+    CompileError,
+    build_library,
+    host_target,
+    leveled,
+    symbol,
+)
 
 _KERNEL_DIR = pathlib.Path(
     os.environ.get("MRLANG_KERNELS", pathlib.Path(__file__).parent / "_kernels")
@@ -17,6 +26,9 @@ _CATALOGS: dict[tuple[str, bool], list[ctypes.CDLL]] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
 _LEVEL: str | None = None
+_SUFFIX = host_target().suffix
+# Load now, symbols visible to libraries loaded later (Windows has no flags).
+_GLOBAL = ctypes.RTLD_GLOBAL | getattr(os, "RTLD_NOW", 0)
 
 
 def jit_enabled() -> bool:
@@ -44,12 +56,14 @@ def cpu_level() -> str:
             _LEVEL = forced
         else:
             have = torch.backends.cpu.get_cpu_capability().upper()
-            _LEVEL = {"AVX512": "x86-64-v4", "AVX2": "x86-64-v3"}.get(have, "x86-64")
+            _LEVEL = {"AVX512": "x86-64-v4", "AVX2": "x86-64-v3"}.get(
+                have, CPU_LEVELS[0]
+            )
     return _LEVEL
 
 
 def _file(stem: str, kind: str) -> pathlib.Path:
-    path = _KERNEL_DIR / f"{stem}_{kind}.so"
+    path = _KERNEL_DIR / f"{stem}_{kind}{_SUFFIX}"
     return leveled(path, cpu_level()) if kind == "cpu" else path
 
 
@@ -63,7 +77,7 @@ def runtime(kind: str) -> ctypes.CDLL:
                 f"the mrlang runtime library {path} is missing; run tools/build_kernels.py"  # noqa: E501
             )
         # Global, so that kernel libraries loaded afterwards bind to it.
-        lib = ctypes.CDLL(str(path), mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+        lib = ctypes.CDLL(str(path), mode=_GLOBAL)
         getattr(lib, f"mrlang_{kind}_fft_call_count").restype = ctypes.c_uint64
         getattr(lib, f"mrlang_{kind}_fft_unfolded_count").restype = ctypes.c_uint64
         if kind == "cpu":
@@ -78,16 +92,27 @@ def runtime(kind: str) -> ctypes.CDLL:
     return _RUNTIMES[kind]
 
 
+def _preload_openmp() -> None:
+    """PyTorch's OpenMP runtime, for the modules linked without one."""
+    system = ["libgomp.so.1"] if sys.platform.startswith("linux") else []
+    _preload([*map(str, _openmp_libraries()), *system], "PyTorch's OpenMP runtime")
+
+
 _NUFFT: dict[str, ctypes.CDLL] = {}
 
 
 def _openmp_libraries() -> list[pathlib.Path]:
+    """PyTorch's own OpenMP runtime: GNU's on Linux, LLVM's on macOS, Intel's
+    on Windows."""
     import torch
 
-    names = sorted(pathlib.Path(torch.__file__).parent.glob("lib/libgomp*.so*"))
-    return names + sorted(
-        pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*")
-    )
+    root = pathlib.Path(torch.__file__).parent
+    if sys.platform == "darwin":
+        return sorted(root.glob("lib/libomp.dylib"))
+    if sys.platform == "win32":
+        return sorted(root.glob("lib/libiomp5md.dll"))
+    names = sorted(root.glob("lib/libgomp*.so*"))
+    return names + sorted(root.parent.glob("torch.libs/libgomp*.so*"))
 
 
 def _preload(candidates: list[str], what: str) -> None:
@@ -95,7 +120,7 @@ def _preload(candidates: list[str], what: str) -> None:
     were linked without it and bind to its symbols when they load."""
     for name in candidates:
         try:
-            ctypes.CDLL(name, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+            ctypes.CDLL(name, mode=_GLOBAL)
             return
         except OSError:
             continue
@@ -122,15 +147,13 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
                 f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py"
             )
         if kind == "cpu":
-            _preload(
-                [*map(str, _openmp_libraries()), "libgomp.so.1"], "GNU OpenMP (libgomp)"
-            )
+            _preload_openmp()
         else:
             import torch
 
             torch.cuda.init()
             _preload(["libcufft.so.12", "libcufft.so.11", "libcufft.so.10"], "cuFFT")
-        lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+        lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
         if kind == "cpu":
             shared = runtime("cpu")  # its FFT library, on the same threads
             lib.mrlang_cpu_nufft_set_fft(
@@ -180,11 +203,8 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
         path = _file("low_rank", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             fn = getattr(lib, f"mrlang_{kind}_low_rank")
             fn.restype = ctypes.c_char_p  # null, or what went wrong
             fn.argtypes = [
@@ -211,11 +231,8 @@ def wavelet_library(kind: str) -> ctypes.CDLL | None:
         path = _file("wavelet", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             fn = getattr(lib, f"mrlang_{kind}_wavelet")
             fn.restype = ctypes.c_char_p  # null, or what went wrong
             fn.argtypes = [
@@ -243,11 +260,8 @@ def design_library() -> ctypes.CDLL | None:
         lib = None
         path = _file("design", "cpu")
         if path.is_file():
-            _preload(
-                [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                "GNU OpenMP (libgomp)",
-            )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             p, n, d = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double
             signatures = {
                 "pns": [ctypes.c_int, p, p, n, n, d, p],
@@ -276,11 +290,8 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
         path = _file("solvers", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             i64, f64, ptr = ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
             where = [ctypes.c_int] if kind == "cpu" else [ptr, ptr]
             for name, result, args in (
@@ -309,11 +320,8 @@ def adjoint_library(kind: str) -> ctypes.CDLL | None:
         path = _file("epg_adjoint", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             i64, i32, ptr = ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p
             fn = getattr(lib, f"mrlang_{kind}_epg_adjoint")
             fn.restype = i64
@@ -333,11 +341,8 @@ def _module(name: str, kind: str, arguments: list) -> ctypes.CDLL | None:
         path = _file(name, kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             fn = getattr(lib, f"mrlang_{kind}_{name}")
             fn.restype = ctypes.c_int64
             fn.argtypes = arguments + [ctypes.c_void_p] * (kind == "cuda")
@@ -356,21 +361,26 @@ def pulse_library(kind: str) -> ctypes.CDLL | None:
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
-    """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
-    one pool serves both and torch.set_num_threads governs it.  Where PyTorch
-    uses another threading runtime, compiled code stays on one thread."""
+    """Hand the runtime PyTorch's OpenMP thread pool, so one pool serves both
+    and torch.set_num_threads governs it: through GNU's entry point on Linux,
+    through the LLVM/Intel one on macOS and Windows.  Where neither is found,
+    compiled code stays on one thread."""
+    if sys.platform.startswith("linux"):
+        setter, fork = "mrlang_set_thread_backend", "GOMP_parallel"
+    else:
+        setter, fork = "mrlang_set_openmp_fork", "__kmpc_fork_call"
     for path in _openmp_libraries():
         try:
-            gomp = ctypes.CDLL(str(path))
+            omp = ctypes.CDLL(str(path))
             entries = [
-                ctypes.cast(getattr(gomp, n), ctypes.c_void_p)
-                for n in ("GOMP_parallel", "omp_get_thread_num", "omp_get_num_threads")
+                ctypes.cast(getattr(omp, n), ctypes.c_void_p)
+                for n in (fork, "omp_get_thread_num", "omp_get_num_threads")
             ]
         except (OSError, AttributeError):
             continue
-        lib.mrlang_set_thread_backend(*entries)
+        getattr(lib, setter)(*entries)
         lib.mrlang_set_max_threads(
-            ctypes.cast(gomp.omp_get_max_threads, ctypes.c_void_p)
+            ctypes.cast(omp.omp_get_max_threads, ctypes.c_void_p)
         )
         return
 
@@ -400,12 +410,14 @@ def _jit(text: str, even: bool, kind: str):
         os.environ.get("MRLANG_CACHE", pathlib.Path.home() / ".cache" / "mrlang")
     )
     cache.mkdir(parents=True, exist_ok=True)
-    path = cache / f"{name}_{kind}.so"
+    path = cache / f"{name}_{kind}{_SUFFIX}"
     if not (leveled(path, cpu_level()) if kind == "cpu" else path).is_file():
         build_library([(text, even)], kind, path, levels=(cpu_level(),))
         _JIT_COMPILES += 1
         limit = int(os.environ.get("MRLANG_CACHE_KERNELS", "256"))
-        files = sorted(cache.glob("mrlang_k_*.so"), key=lambda p: p.stat().st_atime)
+        files = sorted(
+            cache.glob(f"mrlang_k_*{_SUFFIX}"), key=lambda p: p.stat().st_atime
+        )
         for old in files[: max(0, len(files) - limit)]:
             old.unlink(missing_ok=True)
     key = str(leveled(path, cpu_level()) if kind == "cpu" else path)
@@ -434,7 +446,57 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
             raise
     if fn is not None:
         fn.restype = None
+    if kind == "cuda" and not double and "{corner}" in text:
+        fused = _line_kernel(text, fn)
+        if fused is not None:
+            return fused
     return fn
+
+
+@functools.cache
+def lines():
+    """lines_cuda.so: forms written by the compiler as fused line-transform
+    kernels (tools/build_lines.py), or None where it was not built."""
+    path = pathlib.Path(__file__).parent / "_kernels" / "lines_cuda.so"
+    if not path.is_file():
+        return None
+    lib = ctypes.CDLL(str(path))
+    lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
+    lib.mrlang_lines_stream.restype = None
+    lib.mrlang_lines_length.argtypes = [ctypes.c_int64]
+    lib.mrlang_lines_length.restype = ctypes.c_int64
+    return lib
+
+
+def line_length(need: int) -> int:
+    """The shortest length the line kernels were compiled for that is at
+    least ``need``, or 0."""
+    lib = lines()
+    return 0 if lib is None else int(lib.mrlang_lines_length(need))
+
+
+def _line_kernel(text: str, plain):
+    """The fused line-transform kernel of a form, where the compiler wrote
+    one: it takes the arguments of the plain kernel and answers 1 when a
+    length is not one it was compiled for, and the plain kernel runs."""
+    lib = lines()
+    # No centred transform in these forms: one kernel for either parity.
+    fused = None if lib is None else getattr(lib, symbol(text, True), None)
+    if fused is None:
+        return None
+    fused.restype = ctypes.c_int
+    import torch
+
+    def run(*args) -> None:
+        lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
+        code = fused(*args)
+        if code == 1 and plain is not None:
+            return plain(*args)
+        if code:
+            raise RuntimeError(f"mrlang line kernel failed with code {code}")
+
+    run.fused = True
+    return run
 
 
 def counters(kind: str = "cpu") -> dict[str, int]:

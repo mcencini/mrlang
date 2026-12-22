@@ -5,6 +5,13 @@
 
 #include <omp.h>
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
 using namespace mrlang_pulse;
 
 namespace {
@@ -78,7 +85,7 @@ template <class N, class T> int64_t pick(const Problem<T> &p) {
 
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_pulse(const void *p,
+extern "C" MRLANG_EXPORT int64_t mrlang_cpu_pulse(const void *p,
                                                                            int32_t twice) {
   return twice ? pick<double>(*static_cast<const Problem<double> *>(p))
                : pick<Lanes>(*static_cast<const Problem<float> *>(p));
