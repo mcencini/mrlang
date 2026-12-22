@@ -71,13 +71,13 @@ inline void transform(std::vector<cplx>& line, int sign)
 }
 
 template <unsigned P, class Op>
-bool strided(const Geom& m, Op op, size_t rows, int sign)
+bool strided(const Geom& m, Op op, size_t rows, int sign, size_t length = P)
 {
 	for (size_t row = 0; row < rows; row++) {
 
 		for (size_t x = 0; x < m.nx; x++) {
 
-			std::vector<cplx> line(P, czero());
+			std::vector<cplx> line(length, czero());
 
 			for (unsigned j = 0; j < m.n_in; j++)
 				line[j] = op.load(x + row * m.O_in + (size_t)j * m.S_in);
@@ -122,6 +122,51 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Op op, cudaStream_t)
 	return true;
 }
 
+#define MRLANG_LINES_MOST 16
+
+/* The innermost pass with a matrix across `count` coefficients, `apart`
+ * from one another: every coefficient's row transformed, `op.mix(g, v)` on
+ * the `count` values at each frequency, every row transformed back. */
+template <unsigned P, class Op>
+bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, Op op, cudaStream_t)
+{
+	for (size_t row = 0; row < rows; row++) {
+
+		std::vector<std::vector<cplx>> lines(count, std::vector<cplx>(P, czero()));
+
+		for (unsigned b = 0; b < count; b++) {
+
+			for (size_t e = 0; e < nx; e++)
+				lines[b][e] = B[b * apart + row * nx + e];
+
+			transform(lines[b], -1);
+		}
+
+		for (size_t e = 0; e < P; e++) {
+
+			cplx v[MRLANG_LINES_MOST];
+
+			for (unsigned b = 0; b < count; b++)
+				v[b] = lines[b][e];
+
+			op.mix(row * P + e, v);
+
+			for (unsigned b = 0; b < count; b++)
+				lines[b][e] = v[b];
+		}
+
+		for (unsigned b = 0; b < count; b++) {
+
+			transform(lines[b], +1);
+
+			for (size_t e = 0; e < nx; e++)
+				B[b * apart + row * nx + e] = lines[b][e];
+		}
+	}
+
+	return true;
+}
+
 struct Plain {
 
 	const cplx* src;
@@ -130,6 +175,18 @@ struct Plain {
 	cplx load(size_t g) const { return src[g]; }
 	void store(size_t g, cplx v) const { dst[g] = v; }
 };
+
+inline bool plain_in(unsigned P, const Geom& m, Plain op, cudaStream_t, size_t rows)
+{
+	(void)P;
+	return strided<1, Plain>(m, op, rows, -1, m.n_out);
+}
+
+inline bool plain_out(unsigned P, const Geom& m, Plain op, cudaStream_t, size_t rows)
+{
+	(void)P;
+	return strided<1, Plain>(m, op, rows, +1, m.n_in);
+}
 
 inline void* scratch(int slot, size_t bytes)
 {

@@ -411,6 +411,52 @@ class NonNegative(Prior):
         return torch.where(inside, 0.0, torch.inf)
 
 
+class Box(Prior):
+    """Real and imaginary part each between ``low`` and ``high`` (numbers, or
+    tensors that broadcast over a real unknown)."""
+
+    def __init__(self, low, high) -> None:
+        self.low, self.high = low, high
+
+    def prox(self, v, step):
+        parts = torch.view_as_real(v) if v.is_complex() else v
+        parts = parts.clamp(self.low, self.high)
+        return torch.view_as_complex(parts) if v.is_complex() else parts
+
+    def __call__(self, x):
+        parts = torch.view_as_real(x) if x.is_complex() else x
+        inside = ((parts >= self.low) & (parts <= self.high)).all()
+        return torch.where(inside, 0.0, torch.inf)
+
+
+class Ball(Prior):
+    """Magnitudes of at most ``radius``; with ``joint_axes``, the 2-norm along
+    them (the peak of an RF pulse, per channel or over the channels)."""
+
+    def __init__(
+        self, radius: float | torch.Tensor, joint_axes: int | Sequence[int] = ()
+    ) -> None:
+        self.radius, self.joint_axes = radius, _axes(joint_axes)
+
+    def prox(self, v, step):
+        size = self._size(v)
+        tiny = torch.finfo(size.dtype).tiny
+        return v * (self.radius / size.clamp(min=tiny)).clamp(max=1.0)
+
+    def together(self, g: torch.Tensor) -> torch.Tensor:
+        """The size of what is projected as one, for every entry (``adam``)."""
+        return self._size(g).expand(g.shape)
+
+    def _size(self, x: torch.Tensor) -> torch.Tensor:
+        if self.joint_axes:
+            return torch.linalg.vector_norm(x, dim=self.joint_axes, keepdim=True)
+        return x.abs()
+
+    def __call__(self, x):
+        inside = (self._size(x) <= self.radius * (1 + 1e-6)).all()
+        return torch.where(inside, 0.0, torch.inf)
+
+
 class ImplicitPrior(Prior):
     """A denoiser used as the proximal step (plug and play).
 

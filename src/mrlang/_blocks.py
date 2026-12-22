@@ -32,7 +32,8 @@ from torch import nn
 
 from ._autograd import recorded
 from ._linop import LinearOperator
-from ._solvers import _check_untransformed, _penalised, _steps, max_eig
+from ._precond import bind
+from ._solvers import _check_untransformed, _inner, _penalised, _steps, max_eig
 
 __all__ = ["ISTBlock", "FISTABlock", "ADMMBlock"]
 
@@ -157,8 +158,9 @@ class ADMMBlock(_Block):
 
     ``rho`` is one value or one per iteration (the last is repeated);
     ``alpha`` the over-relaxation; ``cg_iters`` and ``cg_tol`` those of the
-    linear solve, which starts from the previous image.  The start gets no
-    gradient of its own.
+    linear solve, which starts from the previous image; ``precond`` its
+    preconditioner, as for ``mr.admm``.  The start gets no gradient of its
+    own.
     """
 
     @dataclasses.dataclass(frozen=True)
@@ -170,6 +172,7 @@ class ADMMBlock(_Block):
         transforms: tuple[LinearOperator | None, ...]
         rho: float | torch.Tensor | None = None
         k: int = 0
+        precond: object = None
 
     def __init__(
         self,
@@ -177,15 +180,17 @@ class ADMMBlock(_Block):
         *,
         rho: float | Sequence[float] = 0.5,
         alpha: float = 1.6,
-        cg_iters: int = 10,
+        cg_iters: int | None = None,
         cg_tol: float = 1e-5,
+        precond=None,
     ) -> None:
         super().__init__()
         self.priors = [priors] if hasattr(priors, "prox") else list(priors)
         self.rho, self.alpha = _setting(rho), _setting(alpha)
         if self.rho.dim() > 1 or not self.rho.numel() or bool((self.rho <= 0).any()):
             raise ValueError("rho is a positive value, or a sequence of them")
-        self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
+        self.cg_iters, self.cg_tol = _inner(cg_iters, precond), float(cg_tol)
+        self.precond = precond
         self._learn(self.priors)
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
@@ -193,7 +198,7 @@ class ADMMBlock(_Block):
         shapes = [b.shape if g is None else g.oshape for g in G]
         z = tuple(torch.zeros(s, dtype=b.dtype, device=b.device) for s in shapes)
         x = torch.zeros_like(b) if x0 is None else x0
-        return self.State(x, b, z, z, G)
+        return self.State(x, b, z, z, G, precond=bind(self.precond, G, b))
 
     def _rho(self, k: int):
         if not self.rho.dim():
@@ -211,7 +216,8 @@ class ADMMBlock(_Block):
             d = zj - uj
             spread = spread + (d if g is None else g.H(d))
         settings = {"iters": self.cg_iters, "tol": self.cg_tol, "check": 1}
-        x = _penalised(normal, state.b + rho * spread, G, rho, state.x, settings)
+        rhs = state.b + rho * spread
+        x = _penalised(normal, rhs, G, rho, state.x, settings, state.precond)
 
         z, duals = [], []
         for g, p, zj, uj in zip(G, self.priors, state.z, u, strict=True):
