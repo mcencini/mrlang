@@ -462,8 +462,8 @@ def simulate(
 
     ``tissue`` holds T1 and T2 (ms) and optionally other ``PROPERTIES``,
     each of ``(V,)`` (possibly expanded), with ``D`` as the rate ``k0^2 D`` in
-    1/s; ``tables`` must be made for them.  ``signal`` is ``(rows, V)``
-    complex, contiguous along ``V``: rows are samples, or basis coefficients.  With ``wrt``,
+    1/s; ``tables`` must be made for them.  ``signal`` is ``(rows, V)`` complex,
+    contiguous along ``V``: rows are samples, or basis coefficients.  With ``wrt``,
     ``jacobian`` is ``(rows, len(wrt), V)`` and receives ``amplitude[v] *
     chain[k, v] * d signal / d wrt[k]``.
     """
