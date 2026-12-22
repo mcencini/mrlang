@@ -408,7 +408,11 @@ a b-value (in s/m^2), silent during the refocusing pulse and with moments
 nulled, on the same solver (CODE's problem, from its paper); `b_value` reads
 any waveform.  `lobes` designs three axes that end together, and both `lobe`
 and `diffusion_encoding` can null the eddy currents they leave
-(`eddy_nulled=`, read by `eddy_residual`).
+(`eddy_nulled=`, read by `eddy_residual`).  Under a nerve model
+(`pns_model=`) all three hold the model itself as a constraint: checked
+against an exact linear program, a lobe is the shortest there is or one
+raster step longer.  `pns_hold="slew"` is the quicker rule of the sweep,
+with lobes 10 to 70 % longer.
 
 For pulses, in tesla:
 

@@ -1179,6 +1179,14 @@ def align_adc(
     return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch)
 
 
+def _hold(pns_hold: str) -> tuple[float, float]:
+    """How a nerve model is held, as the library reads it: the solves per
+    duration, and whether by cuts."""
+    if pns_hold not in ("cuts", "slew"):
+        raise ValueError('a nerve model is held by "cuts" or by "slew"')
+    return (60.0, 1.0) if pns_hold == "cuts" else (8.0, 0.0)
+
+
 def _eddies(time_constants) -> tuple[float, float, float, float]:
     """Time constants as the library reads them: their number, then three."""
     constants = [float(c) for c in time_constants]
@@ -1239,6 +1247,7 @@ def lobe(
     origin: str = "start",
     pns_model=None,
     pns_limit: float = 0.9,
+    pns_hold: str = "cuts",
     axis: int | None = None,
     samples: int | None = None,
     eddy_nulled: Sequence[float] = (),
@@ -1258,9 +1267,12 @@ def lobe(
     for a number of samples, find any waveform within every constraint by the
     alternating direction method of multipliers; the shortest lobe is the
     smallest number of samples for which one is found.  It is written from
-    the paper; GrOpt's code is GPL and was not read.  The nerve model is held
-    as :func:`traj_to_grad` holds it: the slew limit is lowered over the
-    millisecond before every sample whose response is over the limit.
+    the paper; GrOpt's code is GPL and was not read.  A nerve model is one
+    more constraint of that problem (``pns_hold="cuts"``): the response is
+    convex in the waveform, so wherever it is over the limit its tangent
+    there is a linear bound every lobe within the limit meets, and bounds
+    are added until none is missing.  Against an exact linear program the
+    lobes are the shortest there are, or one raster step longer.
 
     Parameters
     ----------
@@ -1280,6 +1292,12 @@ def lobe(
     pns_model, pns_limit
         A :class:`SafeModel` or :class:`ChronaxieModel`, and the response to
         stay under.  The lobe is read alone, from rest at ``start``.
+    pns_hold : "cuts" or "slew"
+        How the nerve model is held.  ``"cuts"`` holds the model itself and
+        ends at or under the limit.  ``"slew"`` is :func:`traj_to_grad`'s
+        rule, the slew limit lowered over the millisecond before every
+        sample over the limit: lobes 10 to 70 % longer, up to a hundredth
+        over the limit, and 2 to 100 times quicker to find.
     axis : 0, 1, 2, optional
         The scanner axis the lobe is played on, for the nerve model.  Left
         out, the response stays under the limit on whichever axis.
@@ -1317,7 +1335,8 @@ def lobe(
     if samples is not None and not 1 <= int(samples) <= 200000:
         raise ValueError("a lobe has between 1 and 200000 samples")
     kind, coefficients = (-1, None) if pns_model is None else _coefficients(pns_model)
-    settings = (ctypes.c_double * 15)(
+    rounds, cuts = _hold(pns_hold)
+    settings = (ctypes.c_double * 16)(
         float(dt),
         float(max_grad),
         float(max_slew),
@@ -1326,10 +1345,11 @@ def lobe(
         float(origin == "end"),
         -1.0 if axis is None else float(axis),
         float(pns_limit),
-        8.0,
+        rounds,
         4000.0,
         0.0 if samples is None else float(int(samples)),
         *_eddies(eddy_nulled),
+        cuts,
     )
     wanted = (ctypes.c_double * 3)(*(math.nan if m is None else m for m in asked))
     result, samples, steps = ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_int64()
@@ -1362,6 +1382,7 @@ def lobes(
     origin: str = "start",
     pns_model=None,
     pns_limit: float = 0.9,
+    pns_hold: str = "cuts",
     dtype: torch.dtype = torch.float64,
 ) -> torch.Tensor:
     """Lobes on the three axes that end together.
@@ -1390,6 +1411,8 @@ def lobes(
         ``pns(g, model, dt).norm(dim=-1)``: each axis is first held to the
         limit on its own, and where the three together are over it, all are
         held lower by the ratio and designed again.
+    pns_hold : "cuts" or "slew"
+        How each axis is held, as for :func:`lobe`.
 
     Returns
     -------
@@ -1406,7 +1429,9 @@ def lobes(
     limits = dict(max_grad=max_grad, max_slew=max_slew, dt=dt, origin=origin)
     held = float(pns_limit)
     for _ in range(6):
-        nerve = {} if pns_model is None else dict(pns_model=pns_model, pns_limit=held)
+        nerve = {}
+        if pns_model is not None:
+            nerve = dict(pns_model=pns_model, pns_limit=held, pns_hold=pns_hold)
 
         def one(axis, nerve=nerve, **more):
             return lobe(

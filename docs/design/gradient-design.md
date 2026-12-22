@@ -268,12 +268,27 @@ What is done differently, and why:
   exact, so every iterate has the moments to rounding and only the two boxes
   remain to be met.  GrOpt reports tolerances on the moments; here there is
   none to choose.
-- **The nerve model is held by the sweep's rule** (`sweep.h`, from
-  pypulseqpp's `shaped_mag.cpp`): the slew limit is lowered over the
+- **The nerve model is a constraint of the solver, held by cutting planes**
+  (`pns_hold="cuts"`, the default).  GrOpt has it as a constraint too; how it
+  enters there was not taken from the paper, this is ours.  Both models are
+  convex in the waveform: SAFE is a sum of magnitudes of linear filters of
+  the slew, the chronaxie model the magnitude of one.  So at a sample where
+  the response is over the target, the tangent of the response there (its
+  slope is the adjoint `pns.h` already has for `refine`) is a linear bound
+  that every waveform within the target meets and the current one does not
+  (Kelley's cutting planes).  The solver runs on limits and moments alone,
+  one bound is added per stretch over the target, on the worst axis, and it
+  runs again, until the response is under the target everywhere.  The bounds
+  are a third split of the same `admm.h` loop; in the least-squares step they
+  are a low-rank correction of the tridiagonal solve, with a Cholesky factor
+  that grows by one row per bound.  The solver stops loosely (1e-3) while
+  bounds are still being added and to 1e-6 at the end; bounds aim at 99.5 %
+  of the target, so the lobe ends under it and not on it.
+- **The sweep's rule is kept as the quick way** (`pns_hold="slew"`; `sweep.h`,
+  from pypulseqpp's `shaped_mag.cpp`): the slew limit is lowered over the
   millisecond before every sample whose response is over the target, eased,
-  and the lobe found again, up to 8 times per duration.  GrOpt has the nerve
-  model as a constraint of the solver.  The rule is a copy of what step 1
-  already does and is cautious; a constraint would be shorter still.
+  and the lobe found again, up to 8 times per duration.  It ends within 1 %
+  over the target, and longer than there is need for.
 - **A duration is given up** when the distance to the limits stops shrinking
   (2 % in 200 steps) or after 4000 steps.  The result can therefore be a
   raster step or two above the shortest there is.  It is never over a limit:
@@ -285,24 +300,50 @@ the trapezoid, to 1.5 raster steps (0.23, 0.51, 1.26 ms at 40 mT/m,
 (1.38 ms); each moment asked is met to 1e-12 of the size of what is summed;
 amplitude and every step, the first and last included, are within the
 limits; with SAFE and with the chronaxie model the response is under the
-target on every axis, or on the one axis named.
+target on every axis, or on the one axis named.  Whether a lobe of a given
+length exists under a nerve model is a linear program (for SAFE with one
+unknown more per magnitude), which SciPy's HiGHS decides exactly: for the
+six lobes of the table and both models, the lobe found with cuts is the
+shortest there is in six cases and one raster step longer in six.  The
+chronaxie half of that is a test.
 
 **Measured** (`src/tests/bench_gradient_design.py`; 40 mT/m, 200 T/m/s,
 raster 10 us, cloud CPU, one thread; nerve model: PyPulseq's example
 hardware, read on the worst of the three axes):
 
-| Moments (T/m s^(k+1)) | Limits only | its nerve response | time | With nerve model | time | Slew of the whole lobe lowered instead |
-| --- | --- | --- | --- | --- | --- | --- |
-| area 1e-5 | 0.45 ms | 116 % | 1.3 ms | 0.51 ms | 1.5 ms | 0.57 ms (121 T/m/s) |
-| area 4e-5 | 1.20 | 121 % | 8.9 ms | 1.37 | 3.2 ms | 1.37 (107) |
-| area 1e-5, M1 = 0 | 0.95 | 154 % | 4.3 ms | 1.18 | 4.8 ms | 1.31 (97) |
-| area 1e-5, M1 = M2 = 0 | 1.62 | 161 % | 8.0 ms | 2.01 | 5.8 ms | 2.36 (82) |
-| M0 = 0, M1 = 11.74e-9 | 1.30 | 154 % | 4.4 ms | 1.50 | 5.8 ms | 1.62 (87) |
-| M0 = 0, M1 = 11.74e-9, M2 = 0 | 2.54 | 166 % | 17.5 ms | 2.92 | 12.7 ms | 3.08 (81) |
+| Moments (T/m s^(k+1)) | Limits only | its nerve response | time | With nerve model (cuts) | time | Shortest by linear program | Slew rule | time | Slew of the whole lobe lowered instead |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| area 1e-5 | 0.45 ms | 116 % | 1.3 ms | 0.46 ms | 3 ms | 0.46 ms | 0.51 ms | 1.5 ms | 0.57 ms (121 T/m/s) |
+| area 4e-5 | 1.20 | 121 % | 8.9 ms | 1.25 | 10 ms | 1.25 | 1.37 | 3.2 ms | 1.37 (107) |
+| area 1e-5, M1 = 0 | 0.95 | 154 % | 4.3 ms | 1.03 | 18 ms | 1.03 | 1.18 | 4.8 ms | 1.31 (97) |
+| area 1e-5, M1 = M2 = 0 | 1.62 | 161 % | 8.0 ms | 1.78 | 84 ms | 1.78 | 2.01 | 5.8 ms | 2.36 (82) |
+| M0 = 0, M1 = 11.74e-9 | 1.30 | 154 % | 4.4 ms | 1.37 | 25 ms | 1.37 | 1.50 | 5.8 ms | 1.62 (87) |
+| M0 = 0, M1 = 11.74e-9, M2 = 0 | 2.54 | 166 % | 17.5 ms | 2.68 | 102 ms | 2.67 | 2.92 | 12.7 ms | 3.08 (81) |
 
-The times are of the same order as GrOpt reports (1 to 40 ms).  Against
-lowering the slew limit of the whole lobe until the model passes, which is
-what pypulseqpp's bridges do, the lobes are 0 to 15 % shorter.
+Held by cuts, the nerve model costs 2 to 10 % of length where the slew rule
+costs 13 to 24 % and lowering the slew of the whole lobe, which is what
+pypulseqpp's bridges do, 14 to 46 %.  The response ends between 89.6 and
+90.0 % of the limit.  The time is that of GrOpt's reports (1 to 40 ms) for
+the short lobes and above it for the long ones; the slew rule stays within
+it.
+
+The chronaxie model (example values of the tests: chronaxie 0.36 ms,
+rheobases 20, 25, 30 T/s per unit) weighs fast slewing more and binds
+harder, so the gap is wider and the cuts are more:
+
+| Moments | Limits only | Cuts | time | Shortest by linear program | Slew rule | time |
+| --- | --- | --- | --- | --- | --- | --- |
+| area 1e-5 | 0.45 ms | 0.82 ms | 18 ms | 0.81 ms | 0.99 ms | 2 ms |
+| area 4e-5 | 1.20 | 2.11 | 0.19 s | 2.10 | 3.09 | 9 ms |
+| area 1e-5, M1 = 0 | 0.95 | 1.83 | 0.18 s | 1.83 | 2.67 | 5 ms |
+| area 1e-5, M1 = M2 = 0 | 1.62 | 3.18 | 0.50 s | 3.17 | 5.44 | 9 ms |
+| M0 = 0, M1 = 11.74e-9 | 1.30 | 1.97 | 0.12 s | 1.96 | 2.25 | 6 ms |
+| M0 = 0, M1 = 11.74e-9, M2 = 0 | 2.54 | 3.80 | 0.73 s | 3.79 | 4.88 | 9 ms |
+
+Here a lobe rides the limit for most of its length, the bounds needed grow
+with the number of samples (one per sample in the end), and so does the
+time: half a second for a 3 ms lobe on a 10 us raster.  `pns_hold="slew"`
+is there for when that is too long.
 
 **Three axes that end together: `lobes`.**  What sits between two events of
 a sequence is a block on three axes (a slice rephaser, a phase encoding and a
@@ -317,8 +358,9 @@ peak at 5 and 26 mT/m instead of 40; 12 ms to design.  With a nerve model
 the response read is that of the three axes together
 (`pns(...).norm(dim=-1)`): each axis is held on its own first, and where the
 three together are over the limit all are held lower by the ratio and
-designed again (at 200 T/m/s: 1.07 of the limit without a model, 0.90 held
-to 0.9, 0.08 ms longer; 17 ms).
+designed again (at 200 T/m/s the three together read 1.07 of the limit
+without a model at 0.95 ms; held to 0.9 the block is 0.97 ms with cuts, the
+response 0.89, in 27 ms; 1.03 ms with the slew rule, in 9 ms).
 
 **Eddy currents nulled at the lobe's end: `eddy_nulled=`.**  An eddy current
 of time constant c is driven by every step of the gradient and decays as
@@ -333,8 +375,9 @@ papers.  An area of 1e-5 at 40 mT/m and 150 T/m/s: 0.51 ms plain, 1.32 ms
 with a 1 ms constant nulled, 3.01 ms with 0.3 and 5 ms nulled.  A real coil
 has several constants and amplitudes, which only a measurement gives.
 
-**Not there yet:** moments over part of a lobe, which the paper has; the
-nerve model as a constraint of the solver.
+**Not there yet:** moments over part of a lobe, which the paper has.  The
+three axes of `lobes` are still held one by one and lowered together; their
+combined response is convex too and could be cut as one.
 
 **Left out after measuring: forbidden bands for a lobe.**  `read_bands` on
 the lobes of the table reads 0 to 0.13 mT/m inside the two example bands
@@ -430,13 +473,27 @@ directions).  On a 10 us raster the same designs take 0.3 to 0.9 s and come
 out 0.1 to 0.2 ms longer.
 
 With a nerve model (`pns_model=`, as for a lobe) the response of the
-encoding is held to the limit.  The lobe's rule, which slows the millisecond
-before a sample over the limit, is a poor match for an encoding that is over
-the limit at most of its ramps, so the rule is also tried under 0.7, 0.5,
-0.35 and 0.25 of the slew limit and the shortest encoding is kept.  First
-row of the table at 200 T/m/s: 68.7 ms without a model (SAFE response of
-the example hardware 1.61 on its worst axis), 70.9 ms held to 0.8 on any
-axis, 69.3 ms held on the x axis alone; 0.1 to 0.25 s.
+encoding is held to the limit, by the lobe's cuts.  During the climb of the
+b-value the cuts stay as they are (a bound holds for every waveform under
+the limit, whatever its b-value), and new ones are added between climbs.
+With `pns_hold="slew"` it is the lobe's rule instead, which slows the
+millisecond before a sample over the limit; that is a poor match for an
+encoding that is over the limit at most of its ramps, so the rule is also
+tried under 0.7, 0.5, 0.35 and 0.25 of the slew limit and the shortest
+encoding is kept.  At 200 T/m/s, held to 0.8, raster 0.1 ms (without a
+model the first row is 68.7 ms and SAFE reads 1.61 on its worst axis):
+
+| Moments nulled | SAFE, cuts | time | SAFE, slew rule | time | Chronaxie, cuts | time | Chronaxie, slew rule | time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| M0 | 69.7 ms | 0.12 s | 70.9 ms | 0.07 s | 74.5 ms | 1.3 s | 77.5 ms | 0.05 s |
+| M0, M1 | 85.7 | 0.09 s | 86.7 | 0.14 s | 90.9 | 3.4 s | 93.6 | 0.09 s |
+| M0, M1, M2 | 102.5 | 0.28 s | 103.9 | 0.21 s | 109.7 | 5.7 s | 112.9 | 0.11 s |
+
+With cuts the response ends at 0.795 to 0.800; with the rule between 0.73
+and 0.807.  Held on the x axis alone the first SAFE encoding is 68.9 ms
+(69.3 with the rule).  The seconds under the chronaxie model are the price
+of several hundred bounds on 700 samples; no exact reference was run for
+the encodings, so how close to the shortest they are is not known.
 
 With `eddy_nulled=` the eddy currents left where the readout starts are
 nulled for up to three time constants, as for a lobe (EN-CODE).  First row
