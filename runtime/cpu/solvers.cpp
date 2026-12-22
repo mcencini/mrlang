@@ -266,3 +266,8 @@ EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
   Cpu v{threads};
   return admm(v, *f);
 }
+
+EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
+  Cpu v{threads};
+  return gauss_newton(v, *f);
+}

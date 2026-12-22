@@ -10,6 +10,7 @@ import re
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _epg
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 BOUNDS = {"T1": (100.0, 4000.0), "T2": (5.0, 500.0), "B1": (0.3, 2.0)}
@@ -1059,6 +1060,39 @@ STEPS = {"fse": (1.0, 1.0, 0.05, 2.0, 1.0), "mrf": (1.0, 1.0, 0.1, 2.0, 0.02)}
 
 
 WHATS = ("", "field", "diffusion", "flow", "flow and diffusion", *POOLED)
+
+
+def fenced(table):
+    """The same table with numbers around it that no result survives."""
+    n, room = table.numel(), 1024
+    fill = float("nan") if table.is_floating_point() else 1 << 24
+    held = table.new_full((n + 2 * room,), fill)
+    inside = held[room : room + n].view(table.shape)
+    return inside.copy_(table)
+
+
+@pytest.mark.parametrize("what", WHATS)
+@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernels_stay_inside_their_tables(device, name, what, monkeypatch):
+    make, numbers = design(name)
+    maps = {k: v.to(device) for k, v in tissue_with(what, 21).items()}
+    wrt = ("T1", "T2", "B1")
+
+    def everything():
+        leaves = [x.clone().requires_grad_(name != "one axis") for x in numbers]
+        y = make(*leaves)(**maps)
+        yield y.detach()
+        yield make(*numbers).derivatives(*wrt, **maps)
+        if name != "one axis":
+            yield from torch.autograd.grad(y.abs().square().sum(), leaves)
+
+    want = list(everything())
+    on, across = _epg.Tables.on, _epg.Tables.profile_on
+    monkeypatch.setattr(_epg.Tables, "on", lambda *a: tuple(fenced(t) for t in on(*a)))
+    monkeypatch.setattr(_epg.Tables, "profile_on", lambda *a: fenced(across(*a)))
+    for got, was in zip(everything(), want, strict=True):
+        assert torch.equal(got, was)
 
 
 @pytest.mark.parametrize("order", ["signal", "derivatives"])

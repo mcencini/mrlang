@@ -19,6 +19,7 @@ from . import _apply, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._linop import LinearOperator
+from ._precond import around, bind
 from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
 KERNEL, HOST, SCALE, ADD = range(4)
@@ -746,6 +747,135 @@ def admm(
     )
     _launch("admm", pool, ctypes.byref(run))
     return x, [pool.buffers[u] for u in duals], run.rho
+
+
+class Point(ctypes.Structure):
+    _fields_ = [
+        ("normal", _Program),
+        ("adjoint", _Program),
+        ("inverse", ctypes.POINTER(_Program)),
+    ]
+
+
+_EVALUATE = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32
+)
+_PREPARE = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int32, ctypes.c_double
+)
+
+
+class Newton(ctypes.Structure):
+    _fields_ = [
+        ("encoding", ctypes.POINTER(_Program)),
+        ("points", ctypes.POINTER(Point)),
+        ("evaluate", _EVALUATE),
+        ("prepare", _PREPARE),
+        ("monitor", _MONITOR),
+        ("context", ctypes.c_void_p),
+        *[(n, ctypes.c_int64) for n in ("n", "m", "iters", "cg_iters", "cg_check")],
+        ("weights", ctypes.POINTER(ctypes.c_double)),
+        *[(n, ctypes.c_double) for n in ("cg_tol", "damping", "energy")],
+        *[(n, ctypes.c_int32) for n in ("x", "centre", "held", "images")],
+        *[(n, ctypes.c_int32) for n in ("normal_images", "data", "z", "taken")],
+    ]
+
+
+def gauss_newton(
+    problem, x0, centre, energy, weights, damping, cg, precond, monitor
+) -> torch.Tensor:
+    """Gauss-Newton on a ``_model._Problem``, see runtime/solvers.h.  ``weights``
+    are lam for every step, ``centre`` what it pulls to (None: zero), ``cg`` the
+    iterations and the tolerance of the linear solves.
+
+    Holds x and the four vectors of a linear solve, the images twice beside the
+    data, and the model's derivative with its point; with ``damping`` one more
+    vector and a second derivative.
+    """
+    real, b = not x0.is_complex(), problem.b
+
+    def vector(v: torch.Tensor) -> torch.Tensor:
+        return v.detach().to(b.dtype).resolve_conj().contiguous()
+
+    b = vector(b)
+    x = x0.detach().to(b.dtype, copy=True).contiguous()
+    pool = Pool([torch.empty_like(x) for _ in range(4)])
+    at_x, at_b, at_s = pool.add(x), pool.add(b), pool.new(b.shape)
+    at_n = at_s if problem.E is None else pool.new(b.shape)
+    at_c = -1 if centre is None else pool.add(vector(centre))
+    held = pool.new(x.shape) if damping > 0 else -1
+    at_z = -1 if precond is None else pool.new(x.shape)
+    points, kept = (Point * 2)(), [{}, {}]
+    encoding = None if problem.E is None else Program(problem.E.N, pool)
+    whole = (_Program * 1)()
+
+    def refresh() -> None:
+        """An operator made on the way can have added arrays."""
+        now = pool.pointers()
+        for c in (whole[0], *(c for p in points for c in (p.normal, p.adjoint))):
+            c.buffers = now
+        for k in kept:
+            if "inverse" in k:
+                k["inverse"][1].buffers = now
+
+    def evaluate(_context, i: int, at: int, derivative: int) -> int:
+        def call() -> None:
+            v, k = pool.buffers[at], kept[i]
+            # A derivative holds its point, which here is a buffer of the solver.
+            v = v.real.clone() if real else v.clone() if derivative else v
+            s = pool.buffers[at_s]
+            if not derivative:
+                s.copy_(problem.inner._evaluate(v))
+                return
+            y, J = problem.inner._relinearize(v, k.get("J"))
+            s.copy_(y)
+            if J is k.get("J"):
+                return  # the same arrays with other numbers in them
+            k["J"] = J
+            k["programs"] = [Program(op, pool) for op in (problem.normal(J), J.H)]
+            points[i].normal, points[i].adjoint = (p.struct() for p in k["programs"])
+            refresh()
+
+        return pool.guard(call)
+
+    def prepare(_context, i: int, lam: float) -> int:
+        def call() -> None:
+            op = around(precond, kept[i]["J"], lam)
+            points[i].inverse = None
+            kept[i].pop("inverse", None)
+            if op is None:
+                return
+            bound = bind(op, (), pool.buffers[0])
+            bound.set(0.0, lam)
+            program = Program(bound.op, pool)
+            kept[i]["inverse"] = program, program.struct()
+            points[i].inverse = ctypes.pointer(kept[i]["inverse"][1])
+            refresh()
+
+        return pool.guard(call)
+
+    def watch(_context, i: int, at: int) -> int:
+        # The caller may keep what it is shown.
+        v = pool.buffers[at]
+        return pool.guard(lambda: monitor(i, v.real.clone() if real else v.clone()))
+
+    if encoding is not None:
+        whole[0] = encoding.struct()
+    points[0].normal.buffers = pool.pointers()
+    run = Newton(
+        ctypes.pointer(whole[0]) if encoding is not None else None,
+        points,
+        _EVALUATE(evaluate),
+        _PREPARE(prepare) if precond is not None else _PREPARE(),
+        _MONITOR(watch) if monitor else _MONITOR(),
+        None,
+        *(x.numel(), b.numel(), len(weights), cg["iters"], 5),
+        _doubles(weights),
+        *(cg["tol"], damping, energy),
+        *(at_x, at_c, held, at_s, at_n, at_b, at_z, 0),
+    )
+    _launch("gauss_newton", pool, ctypes.byref(run))
+    return x.real.to(x0.dtype).contiguous() if real else x
 
 
 def describe(normal, priors, like: torch.Tensor) -> str:

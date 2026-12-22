@@ -300,6 +300,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("power", f64, [ptr, i64, i64]),
                 ("fista", i64, [ptr]),
                 ("admm", i64, [ptr]),
+                ("gauss_newton", i64, [ptr]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
