@@ -1,0 +1,49 @@
+# Which acquisitions have which normal operator
+
+An acquisition is four independent choices.  The normal operator `E.N` follows
+from them by rule, and `E.N.plan()` says which rule applied.  "Applications"
+means forward then adjoint: correct, but with samples at run time.
+
+## 1. How space is sampled
+
+| Sampling | Normal operator | State |
+|---|---|---|
+| Cartesian 2-D, 3-D, mask | mask squared between two FFTs, one fused kernel | yes; transforms every axis, also those the mask does not vary along (bartorch `_CartesianNative` skips them) |
+| Cartesian, table of phase encodes or of single grid points (`positions=`) | counts on the image's grid between two FFTs | yes (`mr.Sampled`); gather and scatter of the forward are PyTorch calls |
+| Non-Cartesian 2-D, 3-D (`traj=`) | Toeplitz: 2^d frequency sets at image size, or the doubled grid in 1-D and 2-D on a card | yes |
+| Stack (2-D non-Cartesian, Cartesian kz) | found from the trajectory: 4 sets instead of 8 | yes; the further step, FFT along z and 2-D problems batched over it (bartorch `_stack`), is missing |
+| Gridded samples given as a trajectory (after iGROG) | found from the trajectory: one set, the Cartesian normal | yes |
+| Wave | point-spread function along the readout, then Cartesian (bartorch `_WaveNative`) | missing |
+
+## 2. Extra axes (frames, contrasts, respiratory or cardiac phases)
+
+Each extra axis is one of three things.
+
+| Axis is | Cartesian | Non-Cartesian |
+|---|---|---|
+| sampled item by item (cine without a basis, slices) | yes: a mask per item, fused | by hand only (`mr.block_diag` of one NUFFT per item); bartorch builds a stack of kernels in one coil loop (`_item_vector`) |
+| weighted (soft gating) | yes: a mask with values | yes: `weights=` |
+| compressed by a subspace | yes: matrix per k-space place, never the frames | yes: packed upper triangle per frequency, real for a real basis |
+| several subspaces at once (multitasking) | only as one basis written out as their product | same |
+| subspace along one axis, items along another | missing | missing |
+
+This is the largest gap.  The rule that fills it: the function has one entry
+per pair of coefficients of all contracted axes together (packed, real when
+every basis is), and one such function per item of the axes that are not
+contracted; the coil loop is shared.
+
+## 3. Evolution along the readout (off-resonance, T2*)
+
+Segments: `sum_l diag(b_l) E diag(c_l)`.  Over a NUFFT they are a basis along
+the samples and the normal is a Toeplitz function per pair of segments
+(bartorch `_SegmentedSense`); on a grid the normal is the applications.
+Missing in mrlang as an encoding; the sum can be written by hand and runs as
+applications.
+
+## 4. Coils
+
+| | State |
+|---|---|
+| one set of maps, whole or in slabs, in host memory, as bfloat16 | yes |
+| maps as k-space kernels inflated per slab | yes |
+| several sets of maps, SMS slices | missing |

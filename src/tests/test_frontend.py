@@ -1619,3 +1619,36 @@ def test_toeplitz_does_not_double_axes_whose_samples_lie_on_the_grid(
         assert "Ramp" not in plan
     else:
         assert f"{sets} frequency sets instead of {2**ndim}" in plan
+
+
+def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypatch):
+    """An operator and what it caches refer to each other, so its weights
+    outlive it until Python's collector runs.  The planner runs the
+    collector before it concludes that an operator does not fit whole."""
+    import gc
+    import weakref
+
+    from mrlang import _stream
+
+    maps = torch.randn(4, 32, 32, dtype=torch.complex64)
+    old = mr.Sense(maps.clone(), mask=torch.ones(32, 32))
+    old.N(torch.randn(32, 32, dtype=torch.complex64))
+    held = weakref.ref(old._factors()[-1].weights)
+    gc.collect()
+    gc.disable()
+    try:
+        del old
+        assert held() is not None  # the cycle this test is about
+        seen = []
+
+        def free(device):
+            seen.append(held() is None)
+            return 64 << 10  # too little for the operator below, whole
+
+        monkeypatch.setattr(_stream, "free_memory", free)
+        A = mr.Sense(maps, mask=torch.ones(32, 32))
+        A.N.plan()
+        assert held() is None
+        assert seen[-1]  # free memory was read again after collecting
+    finally:
+        gc.enable()
