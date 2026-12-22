@@ -5,10 +5,13 @@ its own, so each level is a separate build, chosen when mrlang loads).
     python tools/build_nufft.py [output directory]
     python tools/build_nufft.py --target windows-x86_64 [output directory]
 
-Linux builds are native (GCC).  The macOS and Windows modules are built from
-x86-64 Linux with zig (``pip install ziglang``) and the OpenMP header of
-``libomp-18-dev``; their OpenMP calls bind to the runtime PyTorch ships there
-(libomp, libiomp5md).
+Linux and Windows builds are native: GCC, and on Windows the clang of MSYS2's
+CLANG64 environment.  The macOS module is built from x86-64 Linux with zig
+(``pip install ziglang``) and the OpenMP header of ``libomp-18-dev``.  On
+Windows and macOS OpenMP binds to the runtime PyTorch ships (libiomp5md,
+libomp), through a stub naming the entry points it exports
+(runtime/compat/libiomp5md.def); this is bartorch's arrangement
+(cmake/openmp.cmake).
 
 FINUFFT is fetched at the commit bartorch ships, built with DUCC0 as its FFT
 (no FFTW, which is GPL) and with OpenMP, but linked without an OpenMP
@@ -55,9 +58,8 @@ def run(cmd, **kw):
     subprocess.run([str(c) for c in cmd], check=True, **kw)
 
 
-#: Targets built with zig from Linux, and what CMake calls their system.
-CROSS = {"macos-arm64": ("Darwin", "arm64"), "windows-x86_64": ("Windows", "AMD64")}
-NM = os.environ.get("LLVM_NM", "llvm-nm-18")
+#: The OpenMP entry points of the runtime PyTorch ships on Windows and macOS.
+OMP_DEF = ROOT / "runtime" / "compat" / "libiomp5md.def"
 
 
 def fetch(src: pathlib.Path) -> None:
@@ -67,9 +69,14 @@ def fetch(src: pathlib.Path) -> None:
     run(["git", "-C", src, "checkout", "-q", FINUFFT_COMMIT])
 
 
-def ship_license(src: pathlib.Path, out: pathlib.Path) -> None:
-    """The wheel carries the license of what it links statically."""
+def ship_licenses(src: pathlib.Path, cpm: pathlib.Path, out: pathlib.Path) -> None:
+    """The wheel carries the notices of what it links statically: FINUFFT's and
+    those of the dependencies CMake fetched for it."""
     shutil.copy(src / "LICENSE", out / "LICENSE.finufft.txt")
+    if (src / "NOTICE").is_file():
+        shutil.copy(src / "NOTICE", out / "LICENSE.finufft.NOTICE.txt")
+    for path in cpm.glob("*/*/LICENSE*"):
+        shutil.copy(path, out / f"LICENSE.{path.parts[-3]}.{path.name}")
 
 
 def zig_wrappers(work: pathlib.Path, target: Target) -> dict[str, pathlib.Path]:
@@ -102,53 +109,74 @@ def openmp_header(work: pathlib.Path) -> pathlib.Path:
     return inc
 
 
-def openmp_import_library(objects: list[pathlib.Path], work: pathlib.Path) -> str:
-    """An import library of libiomp5md.dll for the OpenMP calls in objects."""
-    text = subprocess.run(
-        [NM, "-u", *map(str, objects)], capture_output=True, text=True, check=True
-    ).stdout
-    names = sorted(
-        {
-            line.split()[-1]
-            for line in text.splitlines()
-            if line.split()
-            and line.split()[-1].startswith(("__kmpc_", "omp_"))
-            and line.split()[-1] != "__kmpc_dispatch_deinit"  # defined by us
-        }
+def openmp_stub(target: Target, work: pathlib.Path) -> pathlib.Path:
+    """What to link against in place of an OpenMP runtime: an import library of
+    libiomp5md.dll on Windows, a text stub of torch's libomp.dylib on macOS.
+    A call the list lacks is a link error, not a second runtime."""
+    work.mkdir(parents=True, exist_ok=True)
+    if target.name == "windows-x86_64":
+        lib = work / "libiomp5md.dll.a"
+        run(
+            [os.environ.get("DLLTOOL", "llvm-dlltool"), "-m", "i386:x86-64"]
+            + ["-d", OMP_DEF, "-l", lib, "-D", "libiomp5md.dll"]
+        )
+        return lib
+    names = [
+        line.strip()
+        for line in OMP_DEF.read_text().splitlines()
+        if line.startswith((" ", "\t")) and line.strip()
+    ]
+    symbols = ", ".join(f"_{name}" for name in names)
+    stub = work / "libomp.tbd"
+    stub.write_text(
+        "--- !tapi-tbd\n"
+        "tbd-version: 4\n"
+        "targets: [ arm64-macos ]\n"
+        "install-name: '@rpath/libomp.dylib'\n"
+        "current-version: 5.0.0\n"
+        "compatibility-version: 5.0.0\n"
+        "exports:\n"
+        "  - targets: [ arm64-macos ]\n"
+        f"    symbols: [ {symbols} ]\n"
+        "...\n"
     )
-    definition = work / "libiomp5md.def"
-    definition.write_text(
-        "LIBRARY libiomp5md.dll\nEXPORTS\n" + "".join(f"  {n}\n" for n in names)
-    )
-    lib = work / "libiomp5md.lib"
-    run(
-        [sys.executable, "-m", "ziglang", "dlltool", "-m", "i386:x86-64"]
-        + ["-d", definition, "-l", lib]
-    )
-    return str(lib)
+    return stub
 
 
-def cross(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
-    system, processor = CROSS[target.name]
+def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
+    """The modules that bind to PyTorch's LLVM or Intel OpenMP runtime."""
     work = work / target.name
     src = work.parent / "finufft"
+    cpm = work.parent / "cpm"
     fetch(src)
-    ship_license(src, out)
-    tools = zig_wrappers(work / "bin", target)
-    omp = f"-fopenmp -I{openmp_header(work)}"
+    if target.name == "macos-arm64":  # from x86-64 Linux, with zig
+        tools = zig_wrappers(work / "bin", target)
+        omp = f"-fopenmp -I{openmp_header(work).as_posix()}"
+        system = ["-DCMAKE_SYSTEM_NAME=Darwin", "-DCMAKE_SYSTEM_PROCESSOR=arm64"]
+        # Where torch keeps its libomp, seen from mrlang/_kernels.
+        link_flags = ["-Wl,-rpath,@loader_path/../../torch/lib"]
+    else:  # natively, with MSYS2's clang
+        if target != host_target():
+            sys.exit(f"the {target.name} modules are built on that platform")
+        names = {"cc": "clang", "c++": "clang++", "ar": "llvm-ar"}
+        names["ranlib"] = "llvm-ranlib"
+        tools = {k: pathlib.Path(shutil.which(v) or v) for k, v in names.items()}
+        omp = "-fopenmp"
+        system = []
+        # The C++ runtime goes inside: the wheel brings no DLL besides ours.
+        link_flags = ["-static"]
+    stub = openmp_stub(target, work)
     for level in target.levels:
         build = work / level
-        arch = " ".join(_level_flags(level, zig=True))
+        arch = " ".join(_level_flags(level, zig=target.name == "macos-arm64"))
         run(
-            ["cmake", "-S", src, "-B", build, "-G", "Ninja"]
+            ["cmake", "-S", src, "-B", build, "-G", "Ninja", *system]
             + [
                 "-DCMAKE_BUILD_TYPE=Release",
-                f"-DCMAKE_SYSTEM_NAME={system}",
-                f"-DCMAKE_SYSTEM_PROCESSOR={processor}",
-                f"-DCMAKE_C_COMPILER={tools['cc']}",
-                f"-DCMAKE_CXX_COMPILER={tools['c++']}",
-                f"-DCMAKE_AR={tools['ar']}",
-                f"-DCMAKE_RANLIB={tools['ranlib']}",
+                f"-DCMAKE_C_COMPILER={tools['cc'].as_posix()}",
+                f"-DCMAKE_CXX_COMPILER={tools['c++'].as_posix()}",
+                f"-DCMAKE_AR={tools['ar'].as_posix()}",
+                f"-DCMAKE_RANLIB={tools['ranlib'].as_posix()}",
                 "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
                 f"-DOpenMP_C_FLAGS={omp}",
                 f"-DOpenMP_CXX_FLAGS={omp}",
@@ -159,7 +187,7 @@ def cross(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
                 "-DFINUFFT_USE_OPENMP=ON",
                 f"-DFINUFFT_ARCH_FLAGS={arch}",
                 "-DFINUFFT_ENABLE_INSTALL=OFF",
-                f"-DCPM_SOURCE_CACHE={work.parent / 'cpm'}",
+                f"-DCPM_SOURCE_CACHE={cpm.as_posix()}",
             ],
             stdout=subprocess.DEVNULL,
         )
@@ -179,16 +207,12 @@ def cross(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
             + ["-c", ROOT / "runtime" / "cpu" / "nufft.cpp", "-o", obj]
         )
         dst = out / f"nufft_cpu_{level}{target.suffix}"
-        link = [tools["c++"], "-shared", "-s", obj, *libraries]
-        if system == "Darwin":
-            link += ["-Wl,-undefined,dynamic_lookup"]
-        else:
-            link += [
-                openmp_import_library([obj, *libraries], work),
-                f"-Wl,--out-implib={work / 'nufft.lib'}",
-            ]
-        run([*link, "-o", dst])
+        run(
+            [tools["c++"], "-shared", "-s", *link_flags, obj, *libraries, stub]
+            + ["-o", dst]
+        )
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
+    ship_licenses(src, cpm, out)
 
 
 def main() -> None:
@@ -200,8 +224,8 @@ def main() -> None:
     out = args.out or ROOT / "src" / "mrlang" / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
     work = pathlib.Path(os.environ.get("MRLANG_NUFFT_BUILD", ROOT / "build" / "nufft"))
-    if target.name in CROSS:
-        cross(target, out, work)
+    if target.name in ("macos-arm64", "windows-x86_64"):
+        foreign(target, out, work)
         return
     if target != host_target():
         sys.exit(f"the {target.name} modules are built on that platform")
@@ -209,7 +233,6 @@ def main() -> None:
     strip = os.environ.get("STRIP", "strip")
     src = work / "finufft"
     fetch(src)
-    ship_license(src, out)
     for level in target.levels:
         build = work / level
         run(
@@ -263,6 +286,7 @@ def main() -> None:
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
+    ship_licenses(src, work / "cpm", out)
     nvcc = os.environ.get("NVCC") if target.name == "linux-x86_64" else None
     if nvcc:
         toolkit = pathlib.Path(

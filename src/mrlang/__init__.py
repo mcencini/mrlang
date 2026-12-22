@@ -19,8 +19,19 @@ no compiler.  A composition whose form is not in the shipped catalog runs as
 a sequence of the kernels of its factors, and its plan says so.
 """
 
+from . import priors
+from ._algebra import (
+    Identity,
+    Zero,
+    block,
+    block_diag,
+    concatenate,
+    hstack,
+    stack,
+)
 from ._apply import MissingKernel
 from ._compile import CompileError
+from ._encodings import Sense
 from ._linop import (
     FFT,
     Coils,
@@ -38,11 +49,20 @@ from ._nufft import NUFFT
 from ._priors import Wavelet, low_rank_threshold
 from ._runtime import counters, cpu_level, jit_compile_count, threads_attached
 from ._solvers import admm, cg, fista, max_eig, soft_threshold
-from ._stream import memory, pin, reserve
+from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 
 __all__ = [
     "LinearOperator",
+    "Sense",
+    "priors",
+    "concatenate",
+    "stack",
+    "hstack",
+    "block_diag",
+    "block",
+    "Identity",
+    "Zero",
     "Diagonal",
     "Sampling",
     "Coils",
@@ -72,6 +92,7 @@ __all__ = [
     "varpro",
     "memory",
     "pin",
+    "release",
     "reserve",
 ]
 

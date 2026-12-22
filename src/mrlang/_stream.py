@@ -598,19 +598,40 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
                 if c.input_on_host
                 else None
             ),
+            # As bartorch's `struct bartorch_stage` (src/csrc/abi/cuda.c) and
+            # `struct slab_walk` (src/csrc/ops/sense.c): the copy stream and
+            # the events that say a buffer is no longer read belong to the
+            # operator and last from one application to the next, and so
+            # does the record of which slab each buffer holds.
+            {
+                "stream": torch.cuda.Stream(device) if two else None,
+                "released": [None] * buffers,
+                "holds": [-1] * buffers,
+                "reverse": False,
+            },
         )
-    stage_w, stage_x = split.cache[skey]
-    copies = torch.cuda.Stream(device) if two else None
+    stage_w, stage_x, kept = split.cache[skey]
+    copies = kept["stream"]
     main = torch.cuda.current_stream(device) if cuda else None
     if two:
-        # Whatever is queued on the main stream comes first: the kernels of
-        # the application before this one may still read the staging buffers,
-        # and new buffers may be memory that queued work has not finished
-        # with.  Without this wait the copies overwrote it (wrong results in
+        # Whatever is queued on the main stream comes first.  New staging
+        # buffers may be memory that queued work has not finished with:
+        # without this wait the copies were overwritten (wrong results in
         # about 1 application in 5,000 on an RTX 4060, 19 in 20 when forced).
+        # bartorch does the same on entry (`bartorch_cuda_wait_for_stream`,
+        # src/csrc/abi/cuda.c).
         copies.wait_stream(main)
     ready: list = [None] * buffers
-    released: list = [None] * buffers
+    released, holds = kept["released"], kept["holds"]
+    # Every application walks the same slabs, so one that starts where the
+    # one before ended finds that slab of the weights already on the card:
+    # taken in alternate directions, each application after the first saves
+    # one crossing (bartorch's slab walk, src/csrc/ops/sense.c).
+    order = list(range(c.slabs))
+    if kept["reverse"]:
+        order.reverse()
+    if c.slabs > 1 and (c.host or stage_x is not None):
+        kept["reverse"] = not kept["reverse"]
 
     def bounds(k):
         return k * c.slab, min((k + 1) * c.slab, split.count)
@@ -620,19 +641,26 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
         buf = k % buffers
         if not (c.host or stage_x):
             return
+        here = holds[buf] == k  # the weights of this slab are there already
+        ready[buf] = None
+        if here and stage_x is None:
+            return
+        holds[buf] = k
         if two:
             with torch.cuda.stream(copies):
                 if released[buf] is not None:
                     copies.wait_event(released[buf])  # the slab that used it is done
-                for dst, src in zip(stage_w[buf], c.host, strict=True):
-                    dst[: b - a].copy_(src[a:b], non_blocking=True)
+                if not here:
+                    for dst, src in zip(stage_w[buf], c.host, strict=True):
+                        dst[: b - a].copy_(src[a:b], non_blocking=True)
                 if stage_x is not None:
                     stage_x[buf][: b - a].copy_(x[a:b], non_blocking=True)
                 ready[buf] = torch.cuda.Event()
                 ready[buf].record(copies)
         else:
-            for dst, src in zip(stage_w[buf], c.host, strict=True):
-                dst[: b - a].copy_(src[a:b])
+            if not here:
+                for dst, src in zip(stage_w[buf], c.host, strict=True):
+                    dst[: b - a].copy_(src[a:b])
             if stage_x is not None:
                 stage_x[buf][: b - a].copy_(x[a:b])
 
@@ -678,14 +706,14 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
     acc = None
     pending: list = []  # slabs on their way back to the host
     if two:
-        stage(0)
-    for k in range(c.slabs):
+        stage(order[0])
+    for t, k in enumerate(order):
         a, b = bounds(k)
         buf = k % buffers
         if not two:
             stage(k)  # one buffer: filled when the slab before it is done with it
-        elif k + 1 < c.slabs:
-            stage(k + 1)  # crosses while slab k is computed
+        elif t + 1 < c.slabs:
+            stage(order[t + 1])  # crosses while slab k is computed
         if two and ready[buf] is not None:
             main.wait_event(ready[buf])
         if split.sliced:

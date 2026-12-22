@@ -17,7 +17,16 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import _DERIVED, FFT, LinearOperator, Multiply, Pad, _Adjoint
+from ._linop import (
+    _DERIVED,
+    FFT,
+    Diagonal,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Pad,
+    _Adjoint,
+)
 from ._runtime import nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
@@ -162,6 +171,13 @@ class NUFFT(LinearOperator):
         direction.  Alternating forward and adjoint then remakes the plan
         each time (about four times slower); the Toeplitz normal operator
         is unaffected.
+    basis : tensor ``(coefficients, frames)``, optional
+        The image is then ``(*batch, coefficients, [z,] y, x)`` and the
+        trajectory ``(frames, *samples, ndim)``: each frame samples its own
+        combination of the coefficient images, ``y[t] = sum_a basis[a, t]
+        F_t x[a]``.  Coefficients are transformed one at a time, so samples
+        times coefficients are never stored, and the normal operator is a
+        matrix per point of the doubled grid, without frames.
 
     The operator lives where ``traj`` does: FINUFFT on the CPU, cuFINUFFT
     on an NVIDIA card.  ``release()`` frees what cuFINUFFT holds on the card
@@ -180,6 +196,7 @@ class NUFFT(LinearOperator):
         upsampling: float = UPSAMPLING,
         max_batch: int = 0,
         low_memory: bool = False,
+        basis: torch.Tensor | None = None,
     ) -> None:
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
@@ -188,10 +205,29 @@ class NUFFT(LinearOperator):
             )
         self.traj = traj
         self.spatial = tuple(image_shape[-ndim:])
+        #: What is transformed together; with a basis, one coefficient of it.
         self.batch = tuple(image_shape[:-ndim])
         self.samples = tuple(traj.shape[:-1])
+        self.basis = None
+        if basis is not None:
+            if (
+                basis.dim() != 2
+                or not self.batch
+                or self.batch[-1] != basis.shape[0]
+                or len(self.samples) < 2
+                or self.samples[0] != basis.shape[1]
+            ):
+                raise ValueError(
+                    f"a basis {tuple(basis.shape)} is (coefficients, frames) for an image "  # noqa: E501
+                    f"(.., coefficients, *spatial) and a trajectory (frames, .., ndim), not "  # noqa: E501
+                    f"{tuple(image_shape)} and {tuple(traj.shape)}"
+                )
+            self.batch = self.batch[:-1]
+            self.basis = basis.to(
+                traj.device, torch.complex64 if basis.is_complex() else torch.float32
+            )
         self.ishape = tuple(image_shape)
-        self.oshape = (*self.batch, *self.samples)
+        self.oshape = (*self.batch, *self.samples)  # frames are samples of a basis
         self.toeplitz = toeplitz
         self.tolerance, self.upsampling = tolerance, upsampling
         self.adjoint = False
@@ -217,7 +253,7 @@ class NUFFT(LinearOperator):
         if "_H" not in self.__dict__:
             other = object.__new__(NUFFT)
             other.__dict__.update(
-                {k: v for k, v in self.__dict__.items() if k not in ("_N", "_plans")}
+                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
             )
             other.adjoint = not self.adjoint
             other.ishape, other.oshape = self.oshape, self.ishape
@@ -239,8 +275,10 @@ class NUFFT(LinearOperator):
         of twice the size: no gridding and no samples at run time."""
         ndim = len(self.spatial)
         big = tuple(2 * n for n in self.spatial)
+        axes = tuple(range(ndim))
         # The point-spread function, once, at a tighter tolerance than the
-        # transform itself: its error would otherwise repeat every iteration.
+        # transform itself: its error would otherwise repeat every iteration.  Its
+        # plan and fine grid leave the card when this function returns.
         psf_points = _Points(self.traj * 2.0, big, min(self.tolerance, 1e-6), 2.0)
         device = self.traj.device
         if self.weights is None:
@@ -254,24 +292,43 @@ class NUFFT(LinearOperator):
             energy = (
                 (self.weights.abs() ** 2).to(torch.complex64).reshape(-1).contiguous()
             )
-        psf = torch.empty(big, dtype=torch.complex64, device=device)
-        psf_points.run(True, 1, psf, energy)
-        del psf_points  # its plan and fine grid leave the card now
-        # Lags of -N along an axis are never used by an image of size N;
-        # without them the point-spread function is Hermitian and its
-        # transform real, so the transfer function is stored and applied as
-        # real numbers: half the memory and half the multiplications.
-        for axis in range(ndim):
-            psf.select(axis, 0).zero_()
-        axes = tuple(range(ndim))
-        transfer = torch.fft.fftshift(
-            torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
-        )
-        transfer = transfer.real.contiguous()
-        full = (*self.batch, *big)
+
+        def transfer(energy: torch.Tensor) -> torch.Tensor:
+            psf = torch.empty(big, dtype=torch.complex64, device=device)
+            psf_points.run(True, 1, psf, energy)
+            # Lags of -N along an axis are never used by an image of size N;
+            # without them the point-spread function of real weights is
+            # Hermitian and its transform real, so the transfer function is
+            # stored and applied as real numbers: half the memory and half
+            # the multiplications.
+            for axis in axes:
+                psf.select(axis, 0).zero_()
+            return torch.fft.fftshift(
+                torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
+            )
+
+        lead = len(self.ishape) - ndim
+        full = (*self.ishape[:lead], *big)
+        if self.basis is None:
+            middle = Diagonal(transfer(energy).real.contiguous(), full)
+        else:
+            # y_t = sum_b B[b, t] F_t x_b, so A^H A couples coefficients a and
+            # b by the point-spread function of conj(B[a, t]) B[b, t].
+            B = self.basis
+            count = B.shape[0]
+            T = torch.empty((count, count, *big), dtype=B.dtype, device=device)
+            energy = energy.reshape(B.shape[1], -1)
+            for a in range(count):
+                for b in range(a, count):
+                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    t = transfer(pair)
+                    T[a, b] = t if B.is_complex() else t.real
+                    if b > a:
+                        T[b, a] = T[a, b].conj()
+            middle = Mix(T, full, axis=lead - 1)
         P = Pad(self.ishape, full)
-        F = FFT(full, axes=tuple(range(len(self.batch), len(full))), centred=True)
-        return P.H @ F.H @ Multiply(transfer, ishape=full) @ F @ P
+        F = FFT(full, axes=tuple(range(lead, len(full))), centred=True)
+        return P.H @ F.H @ middle @ F @ P
 
     #: A slab must divide the coil count: the library's plan is made for one
     #: batch size, and a shorter last slab would remake it every application.
@@ -289,10 +346,8 @@ class NUFFT(LinearOperator):
                 {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
             )
             other.batch = (n,)
-            if self.adjoint:
-                other.ishape, other.oshape = (n, *self.samples), (n, *self.spatial)
-            else:
-                other.ishape, other.oshape = (n, *self.spatial), (n, *self.samples)
+            other.ishape = (n, *self.ishape[1:])
+            other.oshape = (n, *self.oshape[1:])
             return other
 
         return True, build
@@ -306,8 +361,28 @@ class NUFFT(LinearOperator):
             raise ValueError(
                 f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}"  # noqa: E501
             )
+        return self._transform(x) if self.basis is None else self._expand(x)
+
+    def _expand(self, x: torch.Tensor) -> torch.Tensor:
+        """With a basis: one coefficient at a time through the transform."""
+        B, axis = self.basis, len(self.batch)
+        frames = (B.shape[1], *(1,) * (len(self.samples) - 1))
+        out = None
+        if self.adjoint:
+            out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
+        for a in range(B.shape[0]):
+            row = B[a].reshape(frames)
+            if self.adjoint:
+                out.select(axis, a).copy_(self._transform(x * row.conj()))
+            else:
+                y = self._transform(x.select(axis, a).contiguous()).mul_(row)
+                out = y if out is None else out.add_(y)
+        return out
+
+    def _transform(self, x: torch.Tensor) -> torch.Tensor:
         batch = math.prod(self.batch)
-        out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
+        shape = (*self.batch, *(self.spatial if self.adjoint else self.samples))
+        out = torch.empty(shape, dtype=torch.complex64, device=x.device)
         if self.adjoint:
             if self.weights is not None:
                 x = x * self.weights.conj()
@@ -321,9 +396,8 @@ class NUFFT(LinearOperator):
             out.mul_(self.weights if self.weights is not None else self._scale)
         return out
 
-    def __repr__(self) -> str:
-        name = "NUFFT.H" if self.adjoint else "NUFFT"
-        return f"{name}({tuple(self.ishape)} -> {tuple(self.oshape)})"
+    def _name(self) -> str:
+        return "NUFFT.H" if self.adjoint else "NUFFT"
 
 
 class _SenseNUFFT(LinearOperator):
@@ -359,7 +433,11 @@ class _SenseNUFFT(LinearOperator):
             nufft, mult = first, second.op
         else:
             return None
-        if not isinstance(mult, Multiply) or len(nufft.batch) != 1:
+        if (
+            not isinstance(mult, Multiply)
+            or len(nufft.batch) != 1
+            or nufft.basis is not None
+        ):
             return None
         w = mult.weights
         if (
@@ -385,6 +463,5 @@ class _SenseNUFFT(LinearOperator):
         n._points.run_sense(self.adjoint, image, samples, self.maps, n.weights, scale)
         return out
 
-    def __repr__(self) -> str:
-        name = "NUFFT.H" if self.adjoint else "NUFFT"
-        return f"{name} with coil maps({tuple(self.ishape)} -> {tuple(self.oshape)})"
+    def _name(self) -> str:
+        return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"

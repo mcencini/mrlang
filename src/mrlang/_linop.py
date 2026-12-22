@@ -70,14 +70,15 @@ class Emitter:
 
 #: What an operator derives from itself and keeps: never copied to an operator
 #: made from it (a slab of it would otherwise inherit the plan of the whole).
-_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole")
+_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole", "_energy")
 
 
 class LinearOperator:
     """A linear map between complex tensors of fixed shapes.
 
     ``A(x)`` applies it, ``A.H`` is its adjoint, ``A.N`` is ``A.H @ A`` and
-    ``A @ B`` applies ``B`` first.  Applications are differentiable with
+    ``A @ B`` applies ``B`` first.  ``A + B``, ``A - B``, ``-A``, ``c * A``,
+    ``A / c`` and ``A ** n`` are operators too.  Applications are differentiable with
     respect to the input; weights are treated as constants.
     """
 
@@ -122,15 +123,74 @@ class LinearOperator:
     def __matmul__(self, other: LinearOperator) -> LinearOperator:
         if not isinstance(other, LinearOperator):
             return NotImplemented
-        return _Compose([self, other])
+        return _product([self, other])
+
+    def __add__(self, other: LinearOperator) -> LinearOperator:
+        from ._algebra import total
+
+        if not isinstance(other, LinearOperator):
+            return NotImplemented
+        return total([(1.0, self), (1.0, other)])
+
+    def __radd__(self, other) -> LinearOperator:
+        # sum([A, B]) starts from the number zero.
+        return self if isinstance(other, int) and other == 0 else NotImplemented
+
+    def __sub__(self, other: LinearOperator) -> LinearOperator:
+        from ._algebra import total
+
+        if not isinstance(other, LinearOperator):
+            return NotImplemented
+        return total([(1.0, self), (-1.0, other)])
+
+    def __neg__(self) -> LinearOperator:
+        return -1.0 * self
+
+    def __mul__(self, other) -> LinearOperator:
+        from ._algebra import is_number, scaled
+
+        if isinstance(other, LinearOperator):
+            raise TypeError("compose operators with @, not *")
+        return scaled(other, self) if is_number(other) else NotImplemented
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other) -> LinearOperator:
+        from ._algebra import is_number, scaled
+
+        return scaled(1.0 / complex(other), self) if is_number(other) else NotImplemented  # fmt: skip # noqa: E501
+
+    def __pow__(self, power: int) -> LinearOperator:
+        """``A ** n``: ``n`` applications of a square operator."""
+        from ._algebra import Identity
+
+        if not isinstance(power, int) or isinstance(power, bool):
+            return NotImplemented
+        if self.ishape != self.oshape:
+            raise ValueError(
+                f"a power needs a square operator, not {self.ishape} -> {self.oshape}"
+            )
+        if power < 0:
+            raise ValueError("a negative power would be an inverse: use mr.cg")
+        return _product([self] * power) if power else Identity(self.ishape)
+
+    def gram(self) -> LinearOperator:
+        """``A.N``, under bartorch's name."""
+        return self.N
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from ._apply import apply
 
         return apply(self, x)
 
+    def _name(self) -> str:
+        """What the operator is called inside a printed product."""
+        return type(self).__name__.lstrip("_")
+
     def __repr__(self) -> str:
-        return f"{type(self).__name__.lstrip('_')}({tuple(self.ishape)} -> {tuple(self.oshape)})"  # noqa: E501
+        name = self._name()
+        shapes = f"{tuple(self.ishape)} -> {tuple(self.oshape)}"
+        return f"{name}: {shapes}" if " " in name else f"{name}({shapes})"
 
 
 class Multiply(LinearOperator):
@@ -190,23 +250,28 @@ class Multiply(LinearOperator):
         ):
             weights = weights[0]
         target = self.oshape[len(self.oshape) - weights.dim() :]
-        weights = weights.expand(target).contiguous()
+        #: Dimensions of the weights kept at size one and broadcast by the
+        #: kernel (see ``Coils``) instead of being expanded.
+        self._ones = tuple(d for d in self._shared if weights.shape[d] == 1)
+        weights = weights.expand(
+            [1 if d in self._ones else n for d, n in enumerate(target)]
+        ).contiguous()
         #: Complex weights kept as (re, im) pairs of a narrow real type.
         self.pairs = storage is not None and weights.dtype.is_complex
         if self.pairs:
             weights = torch.view_as_real(weights)
         self.weights = weights.to(storage) if storage is not None else weights
 
+    #: Weight dimensions that may stay at size one; only patterns the catalog
+    #: has kernels for.
+    _shared: tuple[int, ...] = ()
+
     def _wtype(self) -> str:
+        rank = self.weights.dim() - int(self.pairs)
+        sizes = ["1x" if d in self._ones else "?x" for d in range(rank)]
         if self.pairs:
-            return (
-                "tensor<"
-                + "?x" * (self.weights.dim() - 1)
-                + "2x"
-                + _ELEM[self.weights.dtype]
-                + ">"
-            )
-        return _tensor_type(self.weights.dim(), self.weights.dtype)
+            sizes.append("2x")
+        return f"tensor<{''.join(sizes)}{_ELEM[self.weights.dtype]}>"
 
     def _emit(self, e: Emitter) -> str:
         attr = " {pairs}" if self.pairs else ""
@@ -285,6 +350,11 @@ class Coils(Multiply):
         if missing:
             coils, *spatial = sensitivities.shape
             sensitivities = sensitivities.reshape(coils, *(1,) * missing, *spatial)
+        # Maps shared by a series of 2-D or 3-D images are stored once; the
+        # kernel broadcasts them.
+        shape = sensitivities.shape
+        if len(shape) in (4, 5) and shape[1] == 1 and 1 not in (shape[0], *shape[2:]):
+            self._shared = (1,)
         super().__init__(sensitivities, ishape=image_shape, storage=storage)
 
 
@@ -403,8 +473,8 @@ class Pad(LinearOperator):
         names = [e.size(n) for n in (*self.ishape, *self.oshape)]
         return e.emit(f"mri.pad {', '.join(names)} : {self.type}")
 
-    def __repr__(self) -> str:
-        return f"Resize({self.ishape} -> {self.oshape})"
+    def _name(self) -> str:
+        return "Resize"
 
 
 def Resize(
@@ -530,6 +600,9 @@ class Dwt(LinearOperator):
             )
         self.filters = filters.to(torch.float32).contiguous()
 
+    def _name(self) -> str:
+        return "Wavelet"  # what these steps are made for
+
     def _emit(self, e: Emitter) -> str:
         wtype = "tensor<2x?xf32>"
         names = ", ".join(e.size(n) for n in self.extents)
@@ -562,6 +635,10 @@ class _Adjoint(LinearOperator):
     def _even(self) -> bool:
         return self.op._even()
 
+    def _name(self) -> str:
+        name = self.op._name()
+        return f"({name}).H" if " " in name else f"{name}.H"
+
     def _emit(self, e: Emitter) -> str:
         return e.emit(f"mri.adjoint {self.op._emit(e)} : {self.op.type}")
 
@@ -570,12 +647,16 @@ class _Compose(LinearOperator):
     def __init__(self, factors: list[LinearOperator]) -> None:
         flat: list[LinearOperator] = []
         for f in factors:
-            flat.extend(f.factors if isinstance(f, _Compose) else [f])
+            flat.extend(f._factors())
+        for left, right in zip(flat, flat[1:], strict=False):
+            if right.oshape != left.ishape:
+                raise ValueError(
+                    f"cannot compose {left!r} with {right!r}: {right.oshape} is not {left.ishape}"  # noqa: E501
+                )
+        flat = _simplified(flat)
         # A^H A of an operator that has a cheaper normal form (the NUFFT's
         # gridding-free Toeplitz form) is replaced by it, wherever it occurs.
         merged: list[LinearOperator] = []
-        if any(getattr(g, "_native", False) for f in flat for g in f._factors()):
-            flat = [g for f in flat for g in f._factors()]
         for f in flat:
             if (
                 merged
@@ -588,17 +669,18 @@ class _Compose(LinearOperator):
                 merged.extend(f.N._factors())
             else:
                 merged.append(f)
-        flat = merged
-        for left, right in zip(flat, flat[1:], strict=False):
-            if right.oshape != left.ishape:
-                raise ValueError(
-                    f"cannot compose {left!r} with {right!r}: {right.oshape} is not {left.ishape}"  # noqa: E501
-                )
-        self.factors = flat
+        self.factors = merged
         self.ishape, self.oshape = flat[-1].ishape, flat[0].oshape
 
     def _factors(self) -> list[LinearOperator]:
         return [g for f in self.factors for g in f._factors()]
+
+    @property
+    def H(self) -> LinearOperator:
+        if "_H" not in self.__dict__:
+            self._H = _Compose([f.H for f in reversed(self.factors)])
+            self._H._H = self
+        return self._H
 
     @property
     def N(self) -> LinearOperator:
@@ -606,9 +688,14 @@ class _Compose(LinearOperator):
         a sampling pattern) the frames never appear: mask and basis collapse
         into one matrix per k-space sample, ``W = B^H |mask|^2 B``, computed
         once, and ``A^H A = rest^H W rest`` works on coefficients only."""
+        from ._algebra import _unscaled, scaled
+
         if "_N" not in self.__dict__:
             kernel = _subspace_kernel(self.factors)
-            if kernel is None:
+            number, rest = _unscaled(self)
+            if rest is not self:
+                self._N = scaled(abs(number) ** 2, rest.N)
+            elif kernel is None:
                 self._N = self.H @ self
             else:
                 rest = (
@@ -622,11 +709,105 @@ class _Compose(LinearOperator):
     def _even(self) -> bool:
         return all(f._even() for f in self.factors)
 
+    def _name(self) -> str:
+        from ._algebra import _Scale
+
+        names: list[str] = []
+        for f in self.factors:
+            name = f._name()
+            if " + " in name or " - " in name:
+                name = f"({name})"
+            if name.startswith("Wavelet") and names and names[-1] == name:
+                continue  # the steps of one transform
+            names.append(name)
+        if len(names) > 1 and isinstance(self.factors[0], _Scale):
+            names[:2] = [f"{names[0]} {names[1]}"]
+        return " @ ".join(names)
+
     def _emit(self, e: Emitter) -> str:
         names = [f._emit(e) for f in self.factors]
         return e.emit(
             f"mri.compose {', '.join(names)} : {', '.join(f.type for f in self.factors)}"  # noqa: E501
         )
+
+
+def _product(factors: list[LinearOperator]) -> LinearOperator:
+    """The product as an operator, which is the factor itself when only one
+    is left, or zero when one is."""
+    from ._algebra import Zero
+
+    out = _Compose(factors)
+    for f in out.factors:
+        if isinstance(f, Zero):
+            return Zero(out.oshape, out.ishape)
+    return out.factors[0] if len(out.factors) == 1 else out
+
+
+def _inverts(a: LinearOperator, b: LinearOperator) -> bool:
+    """Whether ``a @ b`` is known to be the identity: a unitary transform next
+    to its adjoint."""
+    if isinstance(a, _Adjoint) == isinstance(b, _Adjoint):
+        return False
+    a, b = (x.op if isinstance(x, _Adjoint) else x for x in (a, b))
+    if isinstance(a, FFT) and isinstance(b, FFT):
+        return (a.ishape, a.axes, a.centered) == (b.ishape, b.axes, b.centered)
+    return isinstance(a, Dwt) and a is b
+
+
+def _fans_out(op: LinearOperator) -> bool:
+    return isinstance(op, Multiply) and len(op.ishape) < len(op.oshape)
+
+
+def _coil_energy(op: Multiply) -> Diagonal:
+    """``C^H C`` of coil maps: multiplication by the sum of their squared
+    magnitudes, computed once.  No coil image is formed."""
+    if "_energy" not in op.__dict__:
+        lead = len(op.oshape) - len(op.ishape)
+        energy: torch.Tensor | None = None
+        for coil in op.weights.flatten(0, lead - 1):  # one at a time: no copy of all
+            if op.pairs:
+                part = coil.to(torch.float32).square().sum(-1)
+            elif coil.is_complex():
+                part = coil.real.square() + coil.imag.square()
+            else:
+                part = coil.to(torch.float32).square()
+            energy = part if energy is None else energy.add_(part)
+        op._energy = Diagonal(energy, op.ishape)
+    return op._energy
+
+
+def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
+    """The same product without what cancels: identities, a unitary transform
+    against its adjoint, coil maps against theirs, and numbers, which are
+    gathered into one factor in front.  (A complex number stays where it is
+    unless it meets its conjugate: a Jacobian for real parameters does not
+    commute with it.)"""
+    from ._algebra import Identity, _plain, _Scale
+
+    number: float | complex = 1.0
+    kept: list[LinearOperator] = []
+    for f in flat:
+        if isinstance(f, Identity):
+            continue
+        if isinstance(f, _Scale):
+            value = f.value
+            if kept and isinstance(kept[-1], _Scale):
+                value = _plain(value * kept.pop().value)
+            if isinstance(value, float):
+                number *= value
+            else:
+                kept.append(_Scale(value, f.ishape))
+        elif kept and _inverts(kept[-1], f):
+            kept.pop()
+        elif kept and _fans_out(f) and kept[-1] is f.H:
+            kept[-1] = _coil_energy(f)
+        else:
+            kept.append(f)
+    if kept and isinstance(kept[0], _Scale):
+        number = _plain(number * kept.pop(0).value)
+    if number != 1:
+        kept.insert(0, _Scale(number, flat[0].oshape))
+    return kept or [Identity(flat[-1].ishape)]
 
 
 def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
@@ -644,8 +825,9 @@ def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
         m, B = m.to(torch.float32), B.to(torch.float32)
     rank, axis = len(basis.oshape), basis.axis
-    if m.dim() != rank - axis:  # exactly (frames, *samples)
+    if m.dim() > rank - axis:  # it varies along the axes before the frames
         return None
+    m = m.expand(basis.oshape[axis:])  # (frames, *samples)
     energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
     W = torch.einsum("tk,tj,t...->kj...", B.conj(), B, energy.to(B.dtype))
     return Mix(W, basis.ishape, axis=axis)

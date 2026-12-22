@@ -38,8 +38,8 @@ jobs:
         env:
           ALL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'all-platforms') }}
         run: |
-          linux='{"target":"linux-x86_64","runner":"ubuntu-24.04","sysroot":"linux-64"}'
-          arm='{"target":"linux-aarch64","runner":"ubuntu-24.04-arm","sysroot":"linux-aarch64"}'
+          linux='{"target":"linux-x86_64","runner":"ubuntu-24.04","arch":"x86_64"}'
+          arm='{"target":"linux-aarch64","runner":"ubuntu-24.04-arm","arch":"aarch64"}'
           mac='{"target":"macos-arm64","runner":"macos-15"}'
           win='{"target":"windows-x86_64","runner":"windows-2025"}'
           if [ "$ALL" = true ]; then
@@ -51,7 +51,7 @@ jobs:
           echo "linux=[$native]" >> "$GITHUB_OUTPUT"
 
   # Everything that can be built from x86-64 Linux: the generated kernels and
-  # the FFT runtime of every platform, and the macOS and Windows NUFFT.
+  # the FFT runtime of every platform, and the macOS NUFFT.
   kernels:
     needs: platforms
     strategy:
@@ -80,7 +80,7 @@ jobs:
       - name: Build kernels and runtimes
         run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
       - name: Build the NUFFT modules (cross)
-        if: matrix.target == 'macos-arm64' || matrix.target == 'windows-x86_64'
+        if: matrix.target == 'macos-arm64'
         run: python tools/build_nufft.py --target ${{ matrix.target }} build/libs
       - uses: actions/upload-artifact@v4
         with:
@@ -88,8 +88,9 @@ jobs:
           path: build/libs
           retention-days: 7
 
-  # The Linux NUFFT modules are built natively, with conda-forge's GCC and an
-  # old-glibc sysroot; on x86-64 with NVIDIA's compiler too (no GPU needed).
+  # The Linux NUFFT modules, natively in the manylinux images; on x86-64 with
+  # NVIDIA's compiler too (no GPU needed).  Image, toolkit and host compiler
+  # are those of the bartorch and blochsim CUDA 12 wheels.
   nufft-linux:
     needs: platforms
     strategy:
@@ -97,43 +98,73 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.platforms.outputs.linux) }}
     runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: mamba-org/setup-micromamba@v2
-        with:
-          environment-name: build
-          create-args: >-
-            gcc_${{ matrix.sysroot }}=12 gxx_${{ matrix.sysroot }}=12
-            sysroot_${{ matrix.sysroot }}=2.17 cmake ninja
-            ${{ matrix.target == 'linux-x86_64' && 'cuda-version=12.4 cuda-nvcc cuda-cudart-dev cuda-cudart-static libcufft-dev' || '' }}
-          condarc: |
-            channels: [conda-forge]
-          cache-environment: true
-          init-shell: none
-          generate-run-shell: false
-      - name: Install Python dependencies
-        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Build the NUFFT modules
-        env:
-          ENV: ${{ env.MAMBA_ROOT_PREFIX }}/envs/build
-          TRIPLE: ${{ matrix.target == 'linux-x86_64' && 'x86_64' || 'aarch64' }}-conda-linux-gnu
+      - name: Install the CUDA toolkit
+        if: matrix.target == 'linux-x86_64'
         run: |
-          python="$(command -v python)"
-          export PATH="$ENV/bin:$PATH"
-          export CC="$ENV/bin/$TRIPLE-gcc" CXX="$ENV/bin/$TRIPLE-g++" STRIP="$ENV/bin/$TRIPLE-strip"
-          if [ -x "$ENV/bin/nvcc" ]; then export NVCC="$ENV/bin/nvcc"; fi
-          "$python" tools/build_nufft.py build/libs
+          dnf install -y dnf-plugins-core
+          dnf config-manager --add-repo \
+            https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+          dnf install -y --nogpgcheck cuda-nvcc-12-6 cuda-cudart-devel-12-6 libcufft-devel-12-6 \
+            gcc-toolset-13-gcc-c++
+          echo "NVCC=/usr/local/cuda-12.6/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc" >> "$GITHUB_ENV"
+          echo "CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++" >> "$GITHUB_ENV"
+      - name: Build the NUFFT modules
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install cmake ninja
+          python tools/build_nufft.py build/libs
       - uses: actions/upload-artifact@v4
         with:
           name: nufft-${{ matrix.target }}
           path: build/libs
           retention-days: 7
 
+  # The Windows NUFFT modules, with MSYS2's CLANG64 clang as bartorch's wheels.
+  nufft-windows:
+    needs: platforms
+    if: contains(needs.platforms.outputs.all, 'windows-x86_64')
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-llvm-openmp
+            mingw-w64-clang-x86_64-llvm-tools
+      - name: Put CLANG64 on the path
+        shell: pwsh
+        run: |
+          "${{ steps.msys2.outputs.msys2-location }}\clang64\bin" >> $env:GITHUB_PATH
+      - name: Build the NUFFT modules
+        shell: bash
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tools/build_nufft.py build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nufft-windows-x86_64
+          path: build/libs
+          retention-days: 7
+
   wheel:
-    needs: [platforms, kernels, nufft-linux]
+    needs: [platforms, kernels, nufft-linux, nufft-windows]
+    # The Windows job is skipped when only Linux is built.
+    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -151,6 +182,11 @@ jobs:
           merge-multiple: true
       - run: pip install build wheel
       - run: python tools/build_wheel.py --target ${{ matrix.target }} build/libs
+      - name: Check the glibc the Linux wheel needs
+        if: startsWith(matrix.target, 'linux')
+        run: |
+          pip install auditwheel
+          auditwheel show dist/*.whl
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.target }}
@@ -161,6 +197,7 @@ jobs:
   # sources are not on the path: the tests are copied aside first.
   test:
     needs: [platforms, wheel]
+    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -200,6 +237,7 @@ jobs:
   # The same wheel in a bare container: no compiler, no system OpenMP.
   test-bare:
     needs: [wheel]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     container: python:3.10-slim
     steps:

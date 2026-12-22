@@ -276,28 +276,29 @@ def build_library(
     unique = {symbol(text, even): (text, even) for text, even in forms}.values()
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
-        # Each step below is a run of the compiler tools, one form at a time.
-        pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count())
-        irs = list(pool.map(lambda form: _ir(*form, kind, work), unique))
-        for level in levels if kind == "cpu" else (None,):
-            objects = list(
-                pool.map(
-                    lambda ll, level=level: str(_object(ll, kind, level, target)), irs
+        # The work is in subprocesses, so threads run it in parallel.
+        pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1)
+        with pool:
+            irs = list(pool.map(lambda f: _ir(*f, kind, work), unique))
+            for level in levels if kind == "cpu" else (None,):
+                objects = list(
+                    pool.map(
+                        lambda ll, at=level: str(_object(ll, kind, at, target)), irs
+                    )
                 )
-            )
-            dst = leveled(out, level)
-            extra = []
-            if target.suffix == ".dylib":
-                extra = ["-Wl,-undefined,dynamic_lookup"]
-            elif target.suffix == ".dll":
-                runtime = out.with_name(f"runtime_{kind}{target.suffix}")
-                extra = [
-                    str(leveled(runtime, level).with_suffix(".lib")),
-                    f"-Wl,--out-implib={work / 'kernels.lib'}",  # not shipped
-                ]
-            tmp_out = dst.with_suffix(f".{os.getpid()}.tmp")
-            run([*link, "-shared", "-s", *objects, *extra, "-o", str(tmp_out)])
-            os.replace(tmp_out, dst)
+                dst = leveled(out, level)
+                extra = []
+                if target.suffix == ".dylib":
+                    extra = ["-Wl,-undefined,dynamic_lookup"]
+                elif target.suffix == ".dll":
+                    runtime = out.with_name(f"runtime_{kind}{target.suffix}")
+                    extra = [
+                        str(leveled(runtime, level).with_suffix(".lib")),
+                        f"-Wl,--out-implib={work / 'kernels.lib'}",  # not shipped
+                    ]
+                tmp_out = dst.with_suffix(f".{os.getpid()}.tmp")
+                run([*link, "-shared", "-s", *objects, *extra, "-o", str(tmp_out)])
+                os.replace(tmp_out, dst)
     return [symbol(text, even) for text, even in unique]
 
 

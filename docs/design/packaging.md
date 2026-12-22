@@ -5,10 +5,10 @@ time, one wheel per platform. Installing it needs PyTorch and no compiler.
 
 | Target | CPU levels | NVIDIA | Where its libraries are built |
 | --- | --- | --- | --- |
-| `linux-x86_64` | x86-64, v3, v4 | yes | x86-64 Linux |
-| `linux-aarch64` | armv8-a | not yet | kernels on x86-64, NUFFT on ARM64 |
+| `linux-x86_64` | x86-64, v3, v4 | yes | kernels on Ubuntu, NUFFT in manylinux_2_28 |
+| `linux-aarch64` | armv8-a | not yet | kernels on x86-64, NUFFT in manylinux_2_28 |
 | `macos-arm64` | apple-m1 | none | x86-64 Linux (cross) |
-| `windows-x86_64` | x86-64, v3, v4 | not yet | x86-64 Linux (cross) |
+| `windows-x86_64` | x86-64, v3, v4 | not yet | kernels on Linux, NUFFT with MSYS2 clang |
 
 The `wheels` workflow builds them from source (the libraries committed in
 `src/mrlang/_kernels` are not used) and runs the tests of the installed wheel
@@ -35,5 +35,16 @@ library stubs, links them. Differences between platforms:
 - **OpenMP**: compiled code owns no threads and uses PyTorch's pool. On Linux
   it enters through `GOMP_parallel`; PyTorch's runtime on macOS (libomp) and
   Windows (libiomp5md) is entered through `__kmpc_fork_call`.
-- **FINUFFT** is compiled with zig and an `omp.h` from `libomp-18-dev`, and
-  linked without an OpenMP runtime.
+- **FINUFFT** on Windows and macOS is compiled with clang against `omp.h` and
+  linked against a stub of PyTorch's runtime
+  (`runtime/compat/libiomp5md.def`).
+
+## Taken from the other packages
+
+- From bartorch: the Windows toolchain (MSYS2 CLANG64), the OpenMP stubs and
+  their symbol list, the manylinux_2_28 image.
+- From bartorch and blochsim: the CUDA 12.6 toolkit recipe.
+- mlx-nufft is pure Python on MLX, so it has no native build to reuse.
+
+The kernels are not built by cibuildwheel, unlike those packages' libraries:
+they need MLIR 18, which the manylinux images do not have.

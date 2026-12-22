@@ -656,12 +656,10 @@ def test_total_variation_reconstruction_by_admm(device):
     mask[14:18, 14:18] = 1.0
     A = mr.Sampling(mask.to(device)) @ mr.FFT(shape, axes=(0, 1), centred=True)
     y = A(truth)
-    G = mr.Gradient(shape)
     rec = mr.admm(
         A.N,
         A.H(y),
-        G,
-        lambda v, step: mr.soft_threshold(v, 0.01 * step),
+        mr.priors.TotalVariation((0, 1), 0.01, isotropic=False),
         rho=0.5,
         iters=80,
     )
@@ -1091,7 +1089,8 @@ def test_solver_vectors_come_out_of_the_operator_budget():
     nc, n = 8, 32
     maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
     x = torch.randn(n, n, dtype=torch.complex64, generator=g)
-    A = mr.FFT((nc, n, n), axes=(1, 2)) @ mr.Coils(maps, (n, n))
+    mask = (torch.rand(n, n, generator=g) < 0.6).float()
+    A = mr.Sense(maps, mask=mask)  # fully sampled, A.N would need no slabs
     b = A.H(A(x))
     want = mr.cg(A.N, b, iters=8)
     kib = 1024  # an image is 8 KiB, a slab entry needs 16 KiB
@@ -1164,13 +1163,45 @@ def test_two_streams_wait_for_work_queued_on_the_card():
     P = mr.Sampling(mask, (nc, n, n))
     want = (P @ F @ mr.Coils(maps.cuda(), (n, n))).N(x)
     bank = mr.pin(maps.clone())
-    busy = torch.randn(1024, 1024, device="cuda")
+    busy = torch.randn(3000, 3000, device="cuda")
     for _ in range(20):
+        torch.cuda.synchronize()
         with mr.memory(slab=4, streams=2):
             N = (P @ F @ mr.Coils(bank, (n, n))).N  # new buffers every time
-            for _ in range(4):
-                junk = busy @ busy  # work queued on the main stream
-                del junk  # its memory is free for PyTorch to hand out again
+            # Blocks of the staging buffers' size (PyTorch pools by size)...
+            junk = [
+                torch.empty(4, n, n, dtype=torch.complex64, device="cuda")
+                for _ in range(4)
+            ]
+            for _ in range(3):
+                busy @ busy  # ...the main stream kept busy...
+            for j in junk:
+                j.fill_(7)  # ...and writes to them queued behind that.
+            del j, junk  # their memory is what the staging buffers get
             first = N(x)
-            second = N(x)  # straight after, while the first is still queued
+            second = N(x)
         assert rel(first, want) < 1e-5 and rel(second, want) < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("streams", [1, 2])
+@pytest.mark.parametrize("slab", [1, 4, 6, 16])
+def test_slab_walk_back_and_forth(streams, slab):
+    """Applications walk the slabs in alternate directions and reuse the slab
+    of maps the one before left on the card; every one gives the same result,
+    also with a shorter last slab and with a single slab."""
+    g = torch.Generator().manual_seed(108)
+    nc, n = 14, 48
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, n, generator=g) > 0.5).float().cuda()
+    F = mr.FFT((nc, n, n), axes=(1, 2))
+    P = mr.Sampling(mask, (nc, n, n))
+    A_card = P @ F @ mr.Coils(maps.cuda(), (n, n))
+    with mr.memory(slab=slab, streams=streams):
+        A = P @ F @ mr.Coils(mr.pin(maps.clone()), (n, n))
+        N = A.N
+        for i in range(5):
+            x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+            assert rel(N(x), A_card.N(x)) < 1e-5, i
+            y = A_card(x)
+            assert rel(A(x), y) < 1e-5 and rel(A.H(y), A_card.H(y)) < 1e-5, i

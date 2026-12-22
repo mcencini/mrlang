@@ -81,7 +81,8 @@ def catalog() -> list[mr.LinearOperator]:
                 for make in (c, r):
                     add(mr.Mix(make(3, 2), shape, axis=axis))
                 if axis < rank - 1:
-                    add(mr.Mix(c(2, 2, *shape[axis + 1 :]), shape, axis=axis))
+                    for make in (c, r):
+                        add(mr.Mix(make(2, 2, *shape[axis + 1 :]), shape, axis=axis))
         # Wavelet steps (so any transform at least runs step by step), and
         # whole transforms over the trailing 1 to 3 axes, 1 to 4 levels.  The
         # filters are data: every wavelet shares these kernels.
@@ -121,7 +122,10 @@ def catalog() -> list[mr.LinearOperator]:
             ops.extend([B, B.H, B.N])
         # A series of images (echoes, frames) through shared coil maps, with
         # a mask per image: what a signal model's output is encoded by.
-        maps, mask = c(2, 1, *(2,) * ndim), r(2, *(2,) * ndim)
+        # The maps are stored once and broadcast over the images.
+        maps, mask = c(2, *(2,) * ndim), r(2, *(2,) * ndim)
+        for storage in (None, torch.bfloat16):
+            add(mr.Coils(maps, (2, *(2,) * ndim), storage=storage))
         C = mr.Coils(maps, (2, *(2,) * ndim))
         F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
         for A in (mr.Sampling(mask, C.oshape) @ F @ C, F @ C):
@@ -138,6 +142,21 @@ def catalog() -> list[mr.LinearOperator]:
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centred=True)
         S = mr.Sampling(mask) @ F1
         ops.extend([S, S.H, S.N])
+        # Non-Cartesian with a temporal basis: the Toeplitz form with a matrix
+        # over the coefficients per point of the doubled grid.
+        small, big = (2,) * ndim, (4,) * ndim
+        for make in (c, r):
+            T = make(2, 2, *big)
+            for lead, maps in (((2,), None), ((2, 2), c(2, *small))):
+                axes = tuple(range(len(lead), len(lead) + ndim))
+                P = mr.Resize((*lead, *big), (*lead, *small))
+                F = mr.FFT((*lead, *big), axes=axes)
+                W = mr.Mix(T, F.oshape, axis=len(lead) - 1)
+                N = P.H @ F.H @ W @ F @ P
+                if maps is not None:
+                    C = mr.Coils(maps, (2, *small))
+                    N = C.H @ N @ C
+                ops.append(N)
     # Toeplitz normal operators (non-Cartesian A^H A without gridding): pad
     # to the doubled grid, FFT, multiply by the transfer function, inverse
     # FFT, crop; alone and between coil maps.  The transfer function is real

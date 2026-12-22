@@ -19,10 +19,11 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-#: The platform tag of each target.  Linux libraries need glibc 2.17.
+#: The platform tag of each target.  The Linux floor, glibc 2.28, is that of
+#: the image the NUFFT modules are built in, and of torch's own wheels.
 TAGS = {
-    "linux-x86_64": "manylinux_2_17_x86_64",
-    "linux-aarch64": "manylinux_2_17_aarch64",
+    "linux-x86_64": "manylinux_2_28_x86_64",
+    "linux-aarch64": "manylinux_2_28_aarch64",
     "macos-arm64": "macosx_11_0_arm64",
     "windows-x86_64": "win_amd64",
 }
