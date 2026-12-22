@@ -3,6 +3,7 @@ against finite differences and a dense solve."""
 
 import copy
 import ctypes
+import gc
 
 import mrlang as mr
 import pytest
@@ -304,12 +305,16 @@ DIFFERENTIATED = {
 
 
 def fista(normal, b, prior):
-    return mr.fista(normal, b, prior, step=0.08, iters=1200)
+    # The differences are taken of a converged solution; its gradient needs
+    # less, and on a card a thousand launches more are felt.
+    iters = 1200 if b.dtype == torch.complex128 else 400
+    return mr.fista(normal, b, prior, step=0.08, iters=iters)
 
 
 def admm(normal, b, prior):
-    tol = 1e-9 if b.dtype == torch.complex128 else 1e-7
-    how = {"rho": 2.0, "iters": 300, "cg_iters": 50, "cg_tol": tol}
+    how = {"rho": 2.0, "iters": 100, "cg_iters": 12, "cg_tol": 1e-6}
+    if b.dtype == torch.complex128:
+        how = {"rho": 2.0, "iters": 300, "cg_iters": 50, "cg_tol": 1e-9}
     return mr.admm(normal, b, prior, **how)
 
 
@@ -354,6 +359,33 @@ def test_gradients_of_a_solution(device, solver, name):
             dual = fwAD.make_dual(torch.tensor(w0), torch.tensor(1.0))
             out = fwAD.unpack_dual(solver(A.N, b.to(device), make(dual))).tangent
             assert rel(out.cpu(), along_w) < 1e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_solve_leaves_no_arrays_behind(device):
+    """No reference cycle holds them until Python's collector runs."""
+    A, b = problem(device, (16, 32))
+
+    def run():
+        mr.cg(A.N, b, iters=2)
+        mr.fista(A.N, b, P.Wavelet((-2, -1), 0.1), iters=2)
+        mr.fista(A.N, b, lambda v, step: v, step=0.1, iters=2)
+        mr.admm(A.N, b, P.TotalVariation((-2, -1), 0.1), iters=2)
+        x = b.clone().requires_grad_()
+        mr.fista(A.N, x, P.L1(0.1), iters=2).abs().sum().backward()
+
+    gc.collect()
+    gc.disable()
+    try:
+        run()
+        gc.set_debug(gc.DEBUG_SAVEALL)
+        gc.collect()
+        held = [o for o in gc.garbage if isinstance(o, _native.Pool)]
+    finally:
+        gc.set_debug(0)
+        gc.garbage.clear()
+        gc.enable()
+    assert not held
 
 
 # --- steps as modules -------------------------------------------------------------

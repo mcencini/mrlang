@@ -267,23 +267,25 @@ class Program:
                     step.args[i] = now
         self._kept.append(new)
 
-    def _call(self, _context, step: int, x: int, y: int) -> int:
-        buffers = self.pool.buffers
-
-        def call() -> None:
-            out = self.calls[step](buffers[x])
-            if out is not buffers[y]:
-                buffers[y].copy_(out)
-
-        return self.pool.guard(call)
-
     def struct(self) -> _Program:
         """The C view, valid as long as this object is.  Made once all the
         programs of the pool are."""
+        calls, pool = self.calls, self.pool
+
+        # Not a method: a callback that refers to its owner is a cycle, and the
+        # arrays of the solve would wait for Python's garbage collector.
+        def host(_context, step: int, x: int, y: int) -> int:
+            def call() -> None:
+                out = calls[step](pool.buffers[x])
+                if out is not pool.buffers[y]:
+                    pool.buffers[y].copy_(out)
+
+            return pool.guard(call)
+
         self._steps = (Step * len(self.steps))(*self.steps)
-        self._callback = _HOST(self._call)
+        self._callback = _HOST(host)
         return _Program(
-            self._steps, self.pool.pointers(), self._callback, None, len(self.steps)
+            self._steps, pool.pointers(), self._callback, None, len(self.steps)
         )
 
 
