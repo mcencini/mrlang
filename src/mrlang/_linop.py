@@ -174,6 +174,15 @@ class LinearOperator:
             raise ValueError("a negative power would be an inverse: use mr.cg")
         return _product([self] * power) if power else Identity(self.ishape)
 
+    def __getitem__(self, key) -> LinearOperator:
+        """``A[key]``: the operator whose output is ``A(x)[key]``, with
+        integers, slices and at most one ``...``."""
+        from ._shape import restricted
+
+        return restricted(self, key)
+
+    __iter__ = None  # indexing alone would make it look like a sequence
+
     def gram(self) -> LinearOperator:
         """``A.N``, under bartorch's name."""
         return self.N
@@ -745,7 +754,9 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
 
 def _inverts(a: LinearOperator, b: LinearOperator) -> bool:
     """Whether ``a @ b`` is known to be the identity: a unitary transform next
-    to its adjoint."""
+    to its adjoint, or a rearrangement and its reverse."""
+    if hasattr(a, "_undoes"):
+        return a._undoes(b)
     if isinstance(a, _Adjoint) == isinstance(b, _Adjoint):
         return False
     a, b = (x.op if isinstance(x, _Adjoint) else x for x in (a, b))

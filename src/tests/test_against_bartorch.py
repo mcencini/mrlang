@@ -1,10 +1,12 @@
-"""The priors against bartorch, which runs BART's own code."""
+"""The priors and solvers against bartorch: its priors run BART's own code, its
+solvers BART's own or a port of it that follows BART step by step."""
 
 import mrlang as mr
 import pytest
 import torch
 
 bartorch = pytest.importorskip("bartorch")
+from bartorch import linop  # noqa: E402
 from bartorch import priors as ref  # noqa: E402
 
 S = (-2, -1)
@@ -84,3 +86,128 @@ def test_locally_low_rank_volume():
     axes = (-3, -2, -1)
     theirs = ref.LocallyLowRank(axes, 0.3, axes, **make)
     check(mr.priors.LocallyLowRank(axes, 0.3, **make), theirs, cplx(5, 8, 12, 16))
+
+
+# --- solvers: the iterates of BART's algorithms, step by step -----------------------
+
+
+def _problem():
+    g = torch.Generator().manual_seed(3)
+    shape = (32, 24)
+    w = torch.rand(shape, generator=g) + 0.1
+    y = torch.randn(shape, dtype=torch.complex64, generator=g)
+    ours = mr.Diagonal(w.to(torch.complex64), shape)
+    theirs = linop.Diagonal(w.to(torch.complex64), shape)
+    return ours, theirs, y
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"hogwild": True}, {"pqr": (1 / 20, 1 / 2, 4.0)}],
+    ids=["plain", "hogwild", "ravine_mod"],
+)
+@pytest.mark.parametrize("warm", [False, True])
+def test_fista_iterates(options, warm):
+    optim = pytest.importorskip("bartorch.optim")
+    A, B, y = _problem()
+    x0 = y.flip(0) if warm else None
+    want = optim.fista(y, B, ref.L1(0.05), x0=x0, maxiter=25, step=0.7, **options)
+    got = mr.fista(
+        A.N, A.H(y), mr.priors.L1(0.05), x0=x0, iters=25, step=0.7, **options
+    )
+    assert rel(got, want) < 3e-6
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"alpha": 1.0},
+        {"hogwild": True},
+        {"rho": (0.5, 0.5, 1.0, 2.0)},
+        {"dynamic_rho": True},
+        {"dynamic_rho": True, "relative_norm": True},
+        {"dynamic_rho": True, "dynamic_tau": True},
+        {"abstol": 1e-3, "reltol": 0.5},
+    ],
+    ids=lambda o: "-".join(o) or "plain",
+)
+def test_admm_iterates(options):
+    optim = pytest.importorskip("bartorch.optim")
+    A, B, y = _problem()
+    axes = (-2, -1)
+    rule = [ref.TotalVariation(axes, 0.05), ref.L1(0.02)]
+    block = optim.ADMMBlock(rule, **options)
+    state = block.start(y, B)
+    limit, steps = (40 if "abstol" in options else 12), 0
+    while steps < limit and not state.done:
+        state = block(state, B)
+        steps += 1
+    seen = []
+    got = mr.admm(
+        A.N,
+        A.H(y),
+        [mr.priors.TotalVariation(axes, 0.05), mr.priors.L1(0.02)],
+        iters=limit,
+        cg_tol=1e-3,  # BART's; mrlang's default is lower
+        monitor=lambda i, x: seen.append(i),
+        **options,
+    )
+    assert len(seen) == steps
+    if "abstol" in options:
+        assert steps < limit
+    assert rel(got, block.output(state, B)) < 1e-5
+
+
+# --- operators that rearrange, and convolution ---------------------------------------
+
+
+def same_operator(ours, theirs, tol=2e-6):
+    assert (ours.ishape, ours.oshape) == (theirs.ishape, theirs.oshape)
+    x, y = cplx(*ours.ishape), cplx(*ours.oshape, seed=4)
+    assert rel(ours(x), theirs(x)) < tol
+    assert rel(ours.H(y), theirs.H(y)) < tol
+    assert rel(ours.N(x), theirs.H(theirs(x))) < tol
+
+
+def test_rearrangements():
+    same_operator(mr.Permute((3, 4, 5), (2, 0, 1)), linop.Permute((3, 4, 5), (2, 0, 1)))
+    same_operator(mr.Reshape((12, 5), (3, 4, 5)), linop.Reshape((12, 5), (3, 4, 5)))
+    args = ((1, 0, 2), (2, 4, 3), (3, 4, 5))
+    same_operator(mr.Extract(*args), linop.Extract(*args))
+
+
+@pytest.mark.parametrize("mode", ["wrap", "constant", "symmetric", "reflect"])
+@pytest.mark.parametrize("shift", [-3, -1, 0, 2, 5])
+def test_roll(mode, shift):
+    for axis in (0, 1):
+        args = ((7, 6), shift, axis, mode)
+        same_operator(mr.Roll(*args), linop.Roll(*args))
+
+
+@pytest.mark.parametrize("key", [0, -1, (slice(None), 2), (..., slice(1, 4))])
+def test_indexing(key):
+    shape = (3, 8, 6)
+    ours, theirs = mr.FFT(shape, (-2, -1)), linop.FFT(shape, (-2, -1))
+    same_operator(ours[key], theirs[key])
+
+
+CONVOLUTIONS = [("valid", None), ("full", None)] + [
+    (mode, direction)
+    for mode in ("wrap", "same")
+    for direction in ("symmetric", "causal", "anticausal")
+]
+
+
+@pytest.mark.parametrize("mode,direction", CONVOLUTIONS)
+def test_convolution(mode, direction):
+    for k, shape, axes in (
+        ((1, 5, 4), (3, 16, 15), (-2, -1)),
+        ((3, 1, 4), (3, 9, 11), -1),
+        ((3, 2, 3), (6, 7, 8), (0, 1, 2)),
+    ):
+        kernel = cplx(*k, seed=9)
+        same_operator(
+            mr.Convolve(kernel, shape, axes, mode, direction),
+            linop.Convolve(kernel, shape, axes, mode, direction),
+        )

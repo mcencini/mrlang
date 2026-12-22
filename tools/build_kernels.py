@@ -167,6 +167,15 @@ def catalog() -> list[mr.LinearOperator]:
                 ops.append(
                     C.H @ Pb.H @ Fb.H @ mr.Diagonal(transfer, (2, *big)) @ Fb @ Pb @ C
                 )
+    # Circular convolutions (mr.Convolve): an FFT that is not centred, the
+    # kernel's transform, the inverse FFT; and the normal operator.
+    for ndim in (1, 2, 3):
+        for lead in ((), (2,)):
+            shape = (*lead, *(4,) * ndim)
+            axes = tuple(range(len(lead), len(shape)))
+            F = mr.FFT(shape, axes, centred=False)
+            K = mr.Diagonal(c(*(4,) * ndim), shape)
+            ops += [F.H @ K @ F, F.H @ K.H @ F, F.H @ K.H @ K @ F]
     return ops
 
 
