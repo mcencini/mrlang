@@ -26,6 +26,7 @@ from ._adjoint import signal
 from ._epg import PROPERTIES, Tables, Train, simulate, simulation_kind
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._pools import POOL_PROPERTIES
 from ._settling import carries_one_order, probes, steady
 from ._stream import _SETTINGS, free_memory
 from ._torchop import TorchOp
@@ -160,8 +161,9 @@ class EPGSequence:
 
     @staticmethod
     def _kind_to_differentiate(properties: tuple[str, ...]) -> tuple:
-        field = bool({"B0", "inv_efficiency", "D"} & set(properties))
-        return ("field", field), ("diffusion", "D" in properties)
+        pools = bool(set(POOL_PROPERTIES) & set(properties))
+        field = pools or bool({"B0", "inv_efficiency", "D"} & set(properties))
+        return ("field", field), ("diffusion", "D" in properties), ("pools", pools)
 
     def tables_for(self, kind: str) -> Tables:
         """The tables for tissue of a kind (see ``simulation_kind``)."""

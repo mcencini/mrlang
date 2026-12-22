@@ -1035,15 +1035,23 @@ def tissue_with(what, n):
         maps |= {"inv_efficiency": torch.linspace(0.8, 1.0, n)}
     if what == "diffusion":
         maps |= {"D": torch.linspace(0.5, 3.0, n)}
+    if "pool" in what:
+        maps |= {"B0": torch.linspace(-9, 14, n)}
+        maps |= {"inv_efficiency": torch.linspace(0.8, 1.0, n)}
+        maps |= pools_of_tissue(
+            {"pool B": "B", "bound pool": "bound"}.get(what, "B bound"), n
+        )
     return maps
 
+
+POOLED = ("pool B", "bound pool", "both pools")
 
 #: Steps of the differences by each number of `design`.
 STEPS = {"fse": (1.0, 1.0, 0.05, 2.0, 1.0), "mrf": (1.0, 1.0, 0.1, 2.0, 0.02)}
 
 
 @pytest.mark.parametrize("order", ["signal", "derivatives"])
-@pytest.mark.parametrize("what", ["", "field", "diffusion"])
+@pytest.mark.parametrize("what", ["", "field", "diffusion", *POOLED])
 @pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_the_sequence(device, name, what, order):
@@ -1052,8 +1060,11 @@ def test_gradients_by_the_sequence(device, name, what, order):
     make, numbers = design(name)
     n = 21
     maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
-    wrt = ("T1", "T2", "B1")
-    scale = torch.tensor([1.0, 1e3, 1e2, 1.0], device=device)[:, None, None]
+    wrt, scale = ("T1", "T2", "B1"), [1.0, 1e3, 1e2, 1.0]
+    if "pool" in what:
+        more = "poolB_exchange" if "B" in what else "bound_exchange"
+        wrt, scale = (*wrt, "B0", more), [*scale, 10.0, 10.0]
+    scale = torch.tensor(scale, device=device)[:, None, None]
 
     def run(numbers, maps):
         if order == "signal":
@@ -1119,13 +1130,15 @@ def test_long_trains_are_replayed_in_stretches(device, states, monkeypatch):
     assert rel(grads[0], grads[1]) < 1e-5
 
 
-def test_blochsim_gives_the_same_gradient_by_the_sequence():
+@pytest.mark.parametrize("pools", ["", "B"])
+def test_blochsim_gives_the_same_gradient_by_the_sequence(pools):
     models = pytest.importorskip("blochsim.models")
     T1, T2, B1 = tissue(21)
+    more = pools_of_tissue(pools, 21)
     grads = []
     for Model in (mr.MRF, models.MRFModel):
         flips = (60 * torch.rand(80, generator=gen(1))).requires_grad_()
-        y = Model(flip=flips, TR=12.0, TI=20.0)(T1=T1, T2=T2 + 20, B1=B1)
+        y = Model(flip=flips, TR=12.0, TI=20.0)(T1=T1, T2=T2 + 20, B1=B1, **more)
         y = y if Model is mr.MRF else y.T
         v = torch.randn(y.shape, dtype=torch.complex64, generator=gen(2))
         (y * v.conj()).real.sum().backward()
@@ -1171,6 +1184,7 @@ SETTLING = {
     "mrf": (settling_mrf, 32, 60),
     "slice": (settling_slice, 32, 60),
     "balanced": (settling_balanced, 6, 2500),
+    "pools": (settling_mrf, 32, 60),
 }
 
 
@@ -1187,6 +1201,8 @@ def test_gradients_at_the_steady_state_are_those_of_many_playings(which, wrt, de
     }
     if which == "balanced":
         maps["B0"] = torch.linspace(-60, 60, n, device=device)
+    if which == "pools":
+        maps |= {k: v.to(device) for k, v in pools_of_tissue("B bound", n).items()}
     scale = torch.tensor([1.0, 1e3, 1e2])[: 1 + len(wrt), None, None].to(device)
     got = []
     for r in ("auto", many):

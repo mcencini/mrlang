@@ -8,7 +8,7 @@
 
 #include <cuda_runtime.h>
 
-#include "../epg_adjoint.h"
+#include "../epg_adjoint_pools.h"
 
 using namespace mrlang_epg;
 
@@ -92,6 +92,17 @@ template <class N> struct Card {
         totals[at * PARTS + part] += f;
     }
   }
+  template <class>
+  __device__ __forceinline__ N exchange(const Problem &p, int64_t entry) const {
+    const int64_t at = entry * p.wide + voxel;
+    return Traits<N>::make(p.exchange[at], p.exchange_direction ? p.exchange_direction[at] : 0.0f);
+  }
+  __device__ __forceinline__ void give(const Problem &p, int64_t entry, N v) const {
+    if (live)
+      for (int part = 0; part < PARTS; ++part)
+        p.by_exchange[(part * p.intervals * entries(p) + entry) * p.wide + voxel] +=
+            Traits<N>::part(v, part);
+  }
   __device__ __forceinline__ void write(const Problem &p, int which, N v) const {
     if (live)
       for (int part = 0; part < PARTS; ++part)
@@ -99,40 +110,47 @@ template <class N> struct Card {
   }
 };
 
-template <class N, int SETS, bool SHAPED, int CAPACITY>
+template <class N, class S, int COMPONENTS, int CAPACITY>
 __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t stride) {
   const int64_t slot = int64_t(blockIdx.x) * WIDTH + threadIdx.x;
-  const int64_t entries = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
+  const int64_t numbers = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
   Card<N> env{first + (slot < count ? slot : count - 1), slot,        stride, slot < count,
-              p.by_train + slot / 32 * entries,          p.trajectory};
-  N x[SETS * WHICH * CAPACITY], y[SETS * WHICH * CAPACITY], damp[2 * CAPACITY];
+              p.by_train + slot / 32 * numbers,          p.trajectory};
+  N x[COMPONENTS * CAPACITY], y[COMPONENTS * CAPACITY], damp[2 * CAPACITY];
   N cotangent[2 * 8];
-  Sweep<N, SETS, SHAPED, Card<N>> sweep{p, env, x, y, damp, cotangent, nullptr};
-  sweep.run();
+  S sweep{p, env, x, y, damp, cotangent, nullptr};
+  run(sweep);
 }
 
-template <class N, int SETS, bool SHAPED>
+template <class N, class S, int COMPONENTS>
 void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
   for (int64_t first = 0; first < p.voxels; first += at_once) {
     const int64_t count = p.voxels - first < at_once ? p.voxels - first : at_once;
     const dim3 blocks(static_cast<unsigned>((count + WIDTH - 1) / WIDTH));
     const int64_t stride = (at_once + WIDTH - 1) / WIDTH * WIDTH;
     if (p.states <= 12)
-      k_adjoint<N, SETS, SHAPED, 12><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
+      k_adjoint<N, S, COMPONENTS, 12><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
     else if (p.states <= 24)
-      k_adjoint<N, SETS, SHAPED, 24><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
+      k_adjoint<N, S, COMPONENTS, 24><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
     else
-      k_adjoint<N, SETS, SHAPED, 64><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
+      k_adjoint<N, S, COMPONENTS, 64><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
   }
 }
 
 template <class N> void pick(const Problem &p, int64_t at_once, cudaStream_t stream) {
-  if (p.sets == 1)
-    launch<N, 1, false>(p, at_once, stream);
+  using Env = Card<N>;
+  if (p.pools == 2 && p.semisolid)
+    launch<N, PooledSweep<N, 2, true, Env>, 14>(p, at_once, stream);
+  else if (p.pools == 2)
+    launch<N, PooledSweep<N, 2, false, Env>, 12>(p, at_once, stream);
+  else if (p.pools == 1)
+    launch<N, PooledSweep<N, 1, true, Env>, 8>(p, at_once, stream);
+  else if (p.sets == 1)
+    launch<N, Sweep<N, 1, false, Env>, 3>(p, at_once, stream);
   else if (p.profile)
-    launch<N, 2, true>(p, at_once, stream);
+    launch<N, Sweep<N, 2, true, Env>, 6>(p, at_once, stream);
   else
-    launch<N, 2, false>(p, at_once, stream);
+    launch<N, Sweep<N, 2, false, Env>, 6>(p, at_once, stream);
 }
 
 } // namespace

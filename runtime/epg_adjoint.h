@@ -23,7 +23,7 @@ namespace mrlang_epg {
 using namespace mrlang;
 
 enum : int32_t { FIXED = 4, SPOIL = 16, INVERT = 32 };
-enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, TISSUE };
+enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, LINE, TISSUE };
 enum { BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY, PER_ROW };
 enum { BY_DELAY, BY_TURN, PER_SAMPLE };
 enum { P, M, Z, WHICH }; // times the set
@@ -31,11 +31,14 @@ constexpr float TWO_PI = 6.283185307179586f;
 
 /// Mirrors _adjoint._Problem in Python.
 struct Problem {
-  const int32_t *row_ints;    // (rows, 5): flags, shifts, end, keep, first
-                              // with shapes (rows, 6): the pulse's
-  const float *row_values;    // (rows, 8): dt, flip, c, s, sh, cos, sin, precession
-                              // with shapes (rows, 9): knots per radian
-  const int32_t *sample_ints; // (samples, 3): flags, shifts, output
+  // (rows, int_width): flags, shifts, end, keep, first; with shapes the
+  // pulse's; with pools the interval's row in `exchange`.
+  const int32_t *row_ints;
+  // (rows, value_width): dt, flip, c, s, sh, cos, sin, precession; with shapes
+  // the knots per radian; with pools what the pulse deposits.
+  const float *row_values;
+  // (samples, sample_width): flags, shifts, output; with pools the interval's.
+  const int32_t *sample_ints;
   const float *sample_times;  // (samples, 2)
   const float *factors;       // (samples, coefficients, 2)
   const float *tissue[TISSUE], *direction[TISSUE]; // (voxels), or null
@@ -44,15 +47,32 @@ struct Problem {
   double *by_train;     // (groups, PER_ROW rows + PER_SAMPLE samples, parts)
   const float *profile; // with shapes: (shapes, knots, 8), see _transition.py
   float *trajectory;    // card: (slots, voxels of the launch)
+  // With pools (epg_adjoint_pools.h): (intervals, entries, wide), the first
+  // row being the state at rest and the last the rates; and the gradient by it.
+  const float *exchange, *exchange_direction;
+  float *by_exchange; // (parts, intervals, entries, wide)
   int64_t rows, samples, coefficients, outputs, states, voxels, stretch, knots;
-  int32_t projected, sets;
+  int64_t intervals, wide;
+  int32_t projected, sets, pools, semisolid;
+  int32_t int_width, value_width, sample_width;
 };
 
 MRLANG_HD int64_t stretches(const Problem &p) { return (p.rows + p.stretch - 1) / p.stretch; }
 
+/// Numbers per order: of each pool F+, F- and Z, and the semisolid one's Z.
+MRLANG_HD int components(const Problem &p) {
+  return p.sets * (WHICH * (p.pools ? p.pools : 1) + p.semisolid);
+}
+
+/// Numbers that describe an interval of pools: see epg_adjoint_pools.h.
+MRLANG_HD int entries(const Problem &p) {
+  const int along = p.pools + p.semisolid;
+  return along * (along + 1) + 2 * p.pools * p.pools;
+}
+
 /// Numbers kept per voxel: the state at every stretch and at each row of one.
 MRLANG_HD int64_t slots(const Problem &p) {
-  return (stretches(p) + p.stretch) * p.sets * WHICH * p.states;
+  return (stretches(p) + p.stretch) * components(p) * p.states;
 }
 
 /// A shaped pulse's rotation of (F+, F-, Z), which is linear over the complex
@@ -97,6 +117,9 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   N *damp;  // with diffusion: (along, across) per order
   N *cot;   // the cotangent on the coefficients
   N *known; // (rows, REMEMBERED) where the machine remembers
+
+  MRLANG_HD Sweep(const Problem &p, Env &env, N *x, N *y, N *damp, N *cot, N *known)
+      : p(p), env(env), x(x), y(y), damp(damp), cot(cot), known(known) {}
   static constexpr int REMEMBERED = SHAPED ? 8 : 0;
   N rate1, rate2, b1, b0, efficiency, diffusion;
   N by[TISSUE];
@@ -108,8 +131,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   MRLANG_HD N &at(N *s, int set, int which, int64_t k) {
     return s[(set * WHICH + which) * p.states + k];
   }
-  MRLANG_HD const int32_t *ints(int64_t i) const { return p.row_ints + (SHAPED ? 6 : 5) * i; }
-  MRLANG_HD const float *values(int64_t i) const { return p.row_values + (SHAPED ? 9 : 8) * i; }
+  MRLANG_HD const int32_t *ints(int64_t i) const { return p.row_ints + p.int_width * i; }
+  MRLANG_HD const float *values(int64_t i) const { return p.row_values + p.value_width * i; }
   MRLANG_HD int64_t before(int64_t i) const { return i ? ints(i - 1)[3] : 1; }
 
   MRLANG_HD void start() {
@@ -122,7 +145,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     b1 = map(B1, 1.0f), b0 = map(B0, 0.0f);
     efficiency = map(EFFICIENCY, 1.0f), diffusion = map(DIFFUSION, 0.0f);
     field = p.tissue[B0], diffuses = p.tissue[DIFFUSION];
-    for (int64_t i = 0; i < SETS * WHICH * p.states; ++i)
+    for (int64_t i = 0; i < components(p) * p.states; ++i)
       x[i] = y[i] = number(0.0f);
     at(x, 0, Z, 0) = number(1.0f);
     for (N &g : by)
@@ -231,11 +254,12 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     v[0][Z] = z.re, v[1][Z] = -z.im;
   }
 
-  /// Spoiling and dephasing, from `held` orders to `count`.
-  MRLANG_HD void shift(int64_t i) {
+  /// Spoiling and dephasing, from `held` orders to `count`.  BANKS: the sets of
+  /// every pool that precesses.
+  template <int BANKS = SETS> MRLANG_HD void shift(int64_t i) {
     const int64_t s = ints(i)[1], count = ints(i)[3], held = before(i);
     const N zero = number(0.0f);
-    for (int set = 0; set < SETS; ++set) {
+    for (int set = 0; set < BANKS; ++set) {
       if (ints(i)[0] & SPOIL)
         for (int64_t k = 0; k < held; ++k)
           at(x, set, P, k) = at(x, set, M, k) = zero;
@@ -247,24 +271,24 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
         at(x, set, P, k) = k - s < held ? at(x, set, P, k - s) : zero;
       for (int64_t k = 0; k < s && k < count; ++k) {
         const N v = s - k < held ? at(x, set, M, s - k) : zero;
-        at(x, set, P, k) = set ? v : -v;
+        at(x, set, P, k) = set % SETS ? v : -v;
       }
       for (int64_t k = 0; k < count; ++k)
         at(x, set, M, k) = k + s < held ? at(x, set, M, k + s) : zero;
     }
   }
 
-  MRLANG_HD void shiftBack(int64_t i) {
+  template <int BANKS = SETS> MRLANG_HD void shiftBack(int64_t i) {
     const int64_t s = ints(i)[1], count = ints(i)[3], held = before(i);
     const N zero = number(0.0f);
-    for (int set = 0; set < SETS; ++set) {
+    for (int set = 0; set < BANKS; ++set) {
       for (int64_t k = count; k < held; ++k)
         at(y, set, P, k) = at(y, set, M, k) = at(y, set, Z, k) = zero;
       const int64_t top = held > count ? held : count;
       if (s) {
         N low[2] = {zero, zero}; // at most two orders per row
         for (int64_t k = 0; k < s && k < count; ++k)
-          low[k] = set ? at(y, set, P, k) : -at(y, set, P, k);
+          low[k] = set % SETS ? at(y, set, P, k) : -at(y, set, P, k);
         for (int64_t k = top - 1; k >= 0; --k) {
           N v = k >= s ? at(y, set, M, k - s) : zero;
           if (k >= 1 && k <= s)
@@ -280,17 +304,18 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     }
   }
 
-  /// Order k of the state in the frame of row i's pulse, and relaxed there.
-  MRLANG_HD void turn(int64_t k, N (&v)[SETS][WHICH]) {
+  /// Order k of the state in the frame of row i's pulse, of the pool whose
+  /// first set is `base`, and relaxed there.
+  MRLANG_HD void turn(int64_t k, N (&v)[SETS][WHICH], int base = 0) {
     if constexpr (SETS == 1) {
       for (int which = 0; which < WHICH; ++which)
-        v[0][which] = at(x, 0, which, k);
+        v[0][which] = at(x, base, which, k);
     } else {
-      const N ap = at(x, 0, P, k), am = at(x, 0, M, k);
-      const N cp = at(x, 1, P, k), cm = at(x, 1, M, k);
+      const N ap = at(x, base, P, k), am = at(x, base, M, k);
+      const N cp = at(x, base + 1, P, k), cm = at(x, base + 1, M, k);
       v[0][P] = ap * r.frameC - cp * r.frameS, v[1][P] = cp * r.frameC + ap * r.frameS;
       v[0][M] = am * r.frameC + cm * r.frameS, v[1][M] = cm * r.frameC - am * r.frameS;
-      v[0][Z] = at(x, 0, Z, k), v[1][Z] = at(x, 1, Z, k);
+      v[0][Z] = at(x, base, Z, k), v[1][Z] = at(x, base + 1, Z, k);
     }
   }
   MRLANG_HD N along(int64_t k) { return diffuses ? r.e1 * damp[2 * k] : r.e1; }
@@ -431,11 +456,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     }
   }
 
-  /// Sample j sees the state after row i: its part of the cotangent.
-  MRLANG_HD void sample(int64_t j, int64_t i) {
-    const int64_t s = p.sample_ints[3 * j + 1];
-    const float t = p.sample_times[2 * j];
-    N re, im; // the cotangent of what is recorded, before its factors
+  /// The cotangent of what sample j records, before its factors.
+  MRLANG_HD void recorded(int64_t j, N &re, N &im) {
     if (p.projected) {
       re = im = number(0.0f);
       for (int64_t c = 0; c < p.coefficients; ++c) {
@@ -447,9 +469,17 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     } else {
       const float fr = p.factors[2 * j], fi = p.factors[2 * j + 1];
       N vr, vi;
-      env.template readPair<N>(p, p.sample_ints[3 * j + 2], vr, vi);
+      env.template readPair<N>(p, p.sample_ints[p.sample_width * j + 2], vr, vi);
       re = vr * fr + vi * fi, im = vi * fr - vr * fi;
     }
+  }
+
+  /// Sample j sees the state after row i: its part of the cotangent.
+  MRLANG_HD void sample(int64_t j, int64_t i) {
+    const int64_t s = p.sample_ints[p.sample_width * j + 1];
+    const float t = p.sample_times[2 * j];
+    N re, im;
+    recorded(j, re, im);
     if (s >= ints(i)[3]) // an order that is not held: zero
       return;
     N rate = rate2;
@@ -493,47 +523,56 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_TURN, imag);
   }
 
-  MRLANG_HD void run() {
-    const int64_t last = stretches(p) - 1;
-    // The state before row i, of which only the orders held then count.
-    const auto keep = [&](int64_t slot, int64_t i) {
-      env.keep(slot, x, SETS * WHICH, p.states, before(i));
-    };
-    const auto fetch = [&](int64_t slot, int64_t i) {
-      env.fetch(slot, x, SETS * WHICH, p.states, before(i));
-    };
-    start();
-    for (int64_t i = 0; i < last * p.stretch; ++i) {
-      if (i % p.stretch == 0)
-        keep(i / p.stretch, i);
-      forward<FIRST>(i);
-    }
-    keep(last, last * p.stretch);
-    for (int64_t part = last; part >= 0; --part) {
-      const int64_t from = part * p.stretch;
-      const int64_t to = from + p.stretch < p.rows ? from + p.stretch : p.rows;
-      fetch(part, from);
-      for (int64_t i = from; i < to; ++i) {
-        keep(last + 1 + i - from, i);
-        part == last ? forward<FIRST>(i) : forward<AGAIN>(i);
-      }
-      for (int64_t i = to - 1; i >= from; --i) {
-        for (int64_t j = ints(i)[2] - 1; j >= ints(i)[4]; --j)
-          sample(j, i); // x is the state after row i
-        fetch(last + 1 + i - from, i);
-        backward(i);
-        if (i > from && ints(i - 1)[2] > ints(i - 1)[4]) // the row before has samples
-          fetch(last + 1 + i - from, i);
-      }
-    }
-    if (p.by_tissue) { // the exponents are -dt 1000 / T
-      by[T1] = by[T1] * rate1 * rate1 * 1e-3f;
-      by[T2] = by[T2] * rate2 * rate2 * 1e-3f;
-      for (int which = 0; which < TISSUE; ++which)
-        env.write(p, which, by[which]);
-    }
+  /// The gradient by the tissue, in the units of the maps.
+  MRLANG_HD void finish() {
+    if (!p.by_tissue)
+      return;
+    by[T1] = by[T1] * rate1 * rate1 * 1e-3f; // the exponents are -dt 1000 / T
+    by[T2] = by[T2] * rate2 * rate2 * 1e-3f;
+    for (int which = 0; which < TISSUE; ++which)
+      env.write(p, which, by[which]);
   }
 };
+
+/// Forward keeping the state now and then, and back replaying a stretch at a
+/// time: for any sweep that has these steps.
+template <class S> MRLANG_HD void run(S &sweep) {
+  const Problem &p = sweep.p;
+  const int64_t last = stretches(p) - 1;
+  // The state before row i, of which only the orders held then count.
+  const auto keep = [&](int64_t slot, int64_t i) {
+    sweep.env.keep(slot, sweep.x, components(p), p.states, sweep.before(i));
+  };
+  const auto fetch = [&](int64_t slot, int64_t i) {
+    sweep.env.fetch(slot, sweep.x, components(p), p.states, sweep.before(i));
+  };
+  const auto ints = [&](int64_t i) { return sweep.ints(i); };
+  sweep.start();
+  for (int64_t i = 0; i < last * p.stretch; ++i) {
+    if (i % p.stretch == 0)
+      keep(i / p.stretch, i);
+    sweep.template forward<FIRST>(i);
+  }
+  keep(last, last * p.stretch);
+  for (int64_t part = last; part >= 0; --part) {
+    const int64_t from = part * p.stretch;
+    const int64_t to = from + p.stretch < p.rows ? from + p.stretch : p.rows;
+    fetch(part, from);
+    for (int64_t i = from; i < to; ++i) {
+      keep(last + 1 + i - from, i);
+      part == last ? sweep.template forward<FIRST>(i) : sweep.template forward<AGAIN>(i);
+    }
+    for (int64_t i = to - 1; i >= from; --i) {
+      for (int64_t j = ints(i)[2] - 1; j >= ints(i)[4]; --j)
+        sweep.sample(j, i); // x is the state after row i
+      fetch(last + 1 + i - from, i);
+      sweep.backward(i);
+      if (i > from && ints(i - 1)[2] > ints(i - 1)[4]) // the row before has samples
+        fetch(last + 1 + i - from, i);
+    }
+  }
+  sweep.finish();
+}
 
 } // namespace mrlang_epg
 

@@ -2,7 +2,7 @@
 // OpenMP threads (the library is linked without an OpenMP runtime).
 
 #include "../common/flush.h"
-#include "../epg_adjoint.h"
+#include "../epg_adjoint_pools.h"
 
 #include <algorithm>
 #include <memory>
@@ -17,6 +17,7 @@ template <class N> struct Cpu {
   int count; // voxels in this vector
   double *totals;
   N *kept;
+  int width; // entries of an interval
 
   static Lanes some(const float *map, int count) {
     Lanes v;
@@ -87,6 +88,25 @@ template <class N> struct Cpu {
       totals[at * PARTS + part] += sum_(Traits<N>::part(v, part));
     }
   }
+  // The pools' operators are padded to whole vectors.
+  template <class> N exchange(const Problem &p, int64_t entry) const {
+    const int64_t at = entry * p.wide + voxel;
+    Lanes v, d = {};
+    std::memcpy(&v, p.exchange + at, sizeof v);
+    if (p.exchange_direction)
+      std::memcpy(&d, p.exchange_direction + at, sizeof d);
+    return Traits<N>::make(v, d);
+  }
+  void give(const Problem &p, int64_t entry, N v) const {
+    const int64_t size = p.intervals * width * p.wide;
+    for (int part = 0; part < Traits<N>::PARTS; ++part) {
+      float *to = p.by_exchange + part * size + entry * p.wide + voxel;
+      Lanes sum;
+      std::memcpy(&sum, to, sizeof sum);
+      sum += Traits<N>::part(v, part);
+      std::memcpy(to, &sum, sizeof sum);
+    }
+  }
   void write(const Problem &p, int which, N v) const {
     for (int part = 0; part < Traits<N>::PARTS; ++part) {
       const Lanes f = Traits<N>::part(v, part);
@@ -97,11 +117,11 @@ template <class N> struct Cpu {
   }
 };
 
-template <class N, int SETS, bool SHAPED>
+template <class N, class S>
 void adjoint(const Problem &p, int64_t groups, int threads) {
   const int64_t blocks = (p.voxels + LANES - 1) / LANES;
-  const int64_t state = SETS * WHICH * p.states, kept = slots(p);
-  const int64_t known = Sweep<N, SETS, SHAPED, Cpu<N>>::REMEMBERED * p.rows;
+  const int64_t state = components(p) * p.states, kept = slots(p);
+  const int64_t known = S::REMEMBERED * p.rows;
   const int64_t size = 2 * state + 2 * p.states + 2 * p.coefficients + known + kept;
   const int64_t totals = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
 #pragma omp parallel num_threads(threads)
@@ -114,19 +134,24 @@ void adjoint(const Problem &p, int64_t groups, int threads) {
       for (int64_t b = blocks * g / groups; b < blocks * (g + 1) / groups; ++b) {
         const int64_t voxel = b * LANES;
         Cpu<N> env{voxel, static_cast<int>(std::min<int64_t>(LANES, p.voxels - voxel)),
-                   p.by_train + g * totals, x + size - kept};
-        Sweep<N, SETS, SHAPED, Cpu<N>> sweep{
-            p, env, x, x + state, x + 2 * state, x + 2 * state + 2 * p.states,
-            x + size - kept - known};
-        sweep.run();
+                   p.by_train + g * totals, x + size - kept, entries(p)};
+        S sweep{p, env, x, x + state, x + 2 * state, x + 2 * state + 2 * p.states,
+                x + size - kept - known};
+        run(sweep);
       }
   }
 }
 
 template <class N> auto pick(const Problem &p) {
-  return p.sets == 1 ? adjoint<N, 1, false>
-         : p.profile ? adjoint<N, 2, true>
-                     : adjoint<N, 2, false>;
+  using Env = Cpu<N>;
+  if (p.pools == 2)
+    return p.semisolid ? adjoint<N, PooledSweep<N, 2, true, Env>>
+                       : adjoint<N, PooledSweep<N, 2, false, Env>>;
+  if (p.pools == 1)
+    return adjoint<N, PooledSweep<N, 1, true, Env>>;
+  return p.sets == 1 ? adjoint<N, Sweep<N, 1, false, Env>>
+         : p.profile ? adjoint<N, Sweep<N, 2, true, Env>>
+                     : adjoint<N, Sweep<N, 2, false, Env>>;
 }
 
 } // namespace
