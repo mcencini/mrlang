@@ -83,8 +83,7 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
     return;
   if (flags & (MRLANG_FFT_CENTERED | MRLANG_FFT_NORMALIZED)) {
     mrlang_cuda_set_error(
-        "the CUDA FFT kernel needs centering and scaling folded by the "
-        "compiler, which takes sizes known at compile time and even", 0);
+        "a centered FFT over an odd size does not run on CUDA yet", 0);
     return;
   }
   /* The transformed axes must be the last `nt` ones, on contiguous data. */

@@ -178,7 +178,7 @@ def test_cuda_reports_what_it_cannot_do_yet(device):
     if device != "cuda":
         pytest.skip("needs a CUDA card")
     x, _, maps, mask = problem((3, 15, 20))
-    with pytest.raises(RuntimeError, match="centering and scaling folded"):
+    with pytest.raises(RuntimeError, match="odd size does not run on CUDA"):
         ms.forward(x, maps, mask)
     # and the failure does not stick
     x, _, maps, mask = problem(STATIC)

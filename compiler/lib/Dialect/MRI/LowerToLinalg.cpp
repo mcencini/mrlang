@@ -179,6 +179,11 @@ Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
   auto generic = b.create<linalg::GenericOp>(
       loc, TypeRange{init.getType()}, ValueRange{x.value}, ValueRange{init},
       maps, iterators, [&](OpBuilder &nb, Location l, ValueRange args) {
+        if (axes.empty()) { // a plain scaling
+          nb.create<linalg::YieldOp>(
+              l, emitProduct(nb, l, factor, args[0], elem, false));
+          return;
+        }
         Value sum;
         for (int64_t axis : axes) {
           Value index = nb.create<linalg::IndexOp>(l, axis);
@@ -212,14 +217,16 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
   auto type = cast<RankedTensorType>(x.value.getType());
   Type real = realTypeOf(type.getElementType());
 
-  bool foldable = op.getCentered(), allStatic = true;
+  // A plain transform only needs its scale folded, which any sizes allow.
+  bool centered = op.getCentered();
+  bool foldable = true, allStatic = true;
   for (int64_t axis : axes) {
     if (type.isDynamicDim(axis))
       allStatic = false;
-    else if (type.getDimSize(axis) % 2 != 0)
+    else if (centered && type.getDimSize(axis) % 2 != 0)
       foldable = false;
   }
-  if (!allStatic && !assumeEven)
+  if (centered && !allStatic && !assumeEven)
     foldable = false;
 
   if (!foldable) {
@@ -238,7 +245,8 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
       halves += type.getDimSize(axis) / 2;
     }
     factor = b.create<arith::ConstantOp>(
-        loc, b.getFloatAttr(real, (halves % 2 ? -1.0 : 1.0) / std::sqrt(count)));
+        loc, b.getFloatAttr(real, (centered && halves % 2 ? -1.0 : 1.0) /
+                                      std::sqrt(count)));
   } else {
     Type i64 = b.getI64Type();
     Value count, halves;
@@ -256,12 +264,17 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
         loc, arith::CmpIPredicate::ne,
         b.create<arith::RemSIOp>(loc, halves, two),
         b.create<arith::ConstantOp>(loc, b.getI64IntegerAttr(0)));
-    factor = b.create<arith::SelectOp>(
-        loc, odd, b.create<arith::NegFOp>(loc, magnitude), magnitude);
+    factor = centered
+                 ? b.create<arith::SelectOp>(
+                        loc, odd, b.create<arith::NegFOp>(loc, magnitude),
+                        magnitude).getResult()
+                 : magnitude;
   }
-  x = emitModulation(b, loc, x, axes, factor);
+  x = emitModulation(b, loc, x, centered ? axes : ArrayRef<int64_t>(), factor);
   x.value = b.create<FFTKernelOp>(loc, x.value, axes, inverse,
                                   /*centered=*/false, /*normalized=*/false);
+  if (!centered)
+    return x;
   Value one = b.create<arith::ConstantOp>(loc, b.getFloatAttr(real, 1.0));
   return emitModulation(b, loc, x, axes, one);
 }
