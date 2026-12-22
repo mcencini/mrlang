@@ -1,0 +1,129 @@
+"""Applying an operator to PyTorch tensors: plan, kernels, gradients.
+
+A plan is a list of steps, each one precompiled kernel.  When the whole
+operator's form is in the shipped catalog the plan is a single fused kernel;
+otherwise it is one kernel per elementary factor, and ``Linop.plan`` says so.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+
+import torch
+
+from ._linop import Linop, form
+from ._runtime import jit_enabled, kernel, runtime
+
+
+class MissingKernel(RuntimeError):
+    """No precompiled kernel covers an operator on this device."""
+
+
+@dataclasses.dataclass
+class Step:
+    op: Linop
+    fn: object
+    weights: list
+
+
+@dataclasses.dataclass
+class Plan:
+    steps: list[Step]
+    fused: bool
+    note: str = ""
+
+
+def _step(op: Linop, kind: str) -> Step | None:
+    text, weights = form(op)
+    fn = kernel(text, op._even(), kind)
+    return Step(op, fn, weights) if fn is not None else None
+
+
+def _plan(op: Linop, kind: str) -> Plan:
+    cache = op.__dict__.setdefault("_plans", {})
+    if kind not in cache:
+        whole = _step(op, kind)
+        if whole is not None:
+            cache[kind] = Plan([whole], fused=True)
+        else:
+            factors = op._factors()
+            steps = [_step(f, kind) for f in reversed(factors)]  # order of application
+            if len(factors) == 1 or any(s is None for s in steps):
+                missing = next(f for f, s in zip(reversed(factors), steps) if s is None) if len(factors) > 1 else op
+                raise MissingKernel(
+                    f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "
+                    "or set MRLANG_JIT=1 to compile it on this machine (needs LLVM 18)."
+                )
+            cache[kind] = Plan(steps, fused=False,
+                               note="this composition is not in the kernel catalog, so its factors run one "
+                                    "after the other without fusion")
+    return cache[kind]
+
+
+def describe(op: Linop, kind: str) -> str:
+    plan = _plan(op, kind)
+    head = f"{op!r} on {kind}: " + ("1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence")
+    lines = [head] + [f"  {i + 1}. {s.op!r}" + ("" if s.op._even() else "  [odd FFT size: the FFT kernel centers and scales]")
+                      for i, s in enumerate(plan.steps)]
+    if plan.note:
+        lines.append(f"  note: {plan.note}")
+    if jit_enabled():
+        lines.append("  note: MRLANG_JIT is on; missing forms are compiled on this machine")
+    return "\n".join(lines)
+
+
+def _memref(t: torch.Tensor) -> list:
+    """The C arguments of an MLIR memref: two pointers, offset, sizes, strides."""
+    ptr = ctypes.c_void_p(t.data_ptr())
+    return [ptr, ptr, ctypes.c_int64(0)] + [ctypes.c_int64(n) for n in (*t.shape, *t.stride())]
+
+
+def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
+    kind = x.device.type
+    plan = _plan(op, kind)
+    x = x.to(torch.complex64).contiguous()
+    calls = []
+    for step in plan.steps:
+        for w in step.weights:
+            if w.device != x.device:
+                raise ValueError(f"the input is on {x.device} but a weight of the operator is on {w.device}")
+        out = torch.empty(step.op.oshape, dtype=torch.complex64, device=x.device)
+        args = [*_memref(x)]
+        for w in step.weights:
+            args += _memref(w)
+        calls.append((step.fn, args + _memref(out), x))  # keep x alive until the call
+        x = out
+    if kind == "cpu":
+        for fn, args, _ in calls:
+            fn(*args)
+        return x
+    lib = runtime("cuda")
+    # Make this tensor's card the current one for the driver calls.
+    with torch.cuda.device(x.device):
+        lib.mrlang_cuda_clear_error()
+        for fn, args, _ in calls:
+            fn(*args)
+        error = lib.mrlang_cuda_last_error().decode()
+    if error:
+        raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
+    return x
+
+
+class _Apply(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, op):
+        ctx.op = op
+        return _run(op, x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        # For y = A x and a real loss, the gradient with respect to x in
+        # PyTorch's convention is A^H applied to the gradient with respect to y.
+        return _Apply.apply(grad, ctx.op.H), None
+
+
+def apply(op: Linop, x: torch.Tensor) -> torch.Tensor:
+    if tuple(x.shape) != tuple(op.ishape):
+        raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
+    return _Apply.apply(x, op)

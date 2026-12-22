@@ -61,7 +61,7 @@ static int driver_state; /* 0 unknown, 1 ready, -1 unavailable */
 static char last_error[512];
 static uint64_t launches;
 
-#define MAX_IMAGES 64
+#define MAX_IMAGES 4096
 static struct {
   const void *image;
   CUmodule module;

@@ -1,0 +1,90 @@
+"""Build the kernel and runtime libraries the mrlang package ships.
+
+    python tools/build_kernels.py            # into src/mrlang/_kernels
+
+Runs at wheel-build time.  Needs build/compiler/mrlang-opt and LLVM 18; no
+GPU and no CUDA toolkit, also for the CUDA libraries.
+
+The catalog lists operator *forms*.  Sizes are not part of a form, so the
+tensors below only fix ranks and which weight dimensions broadcast.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import time
+
+import torch
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+
+import mrlang as mr  # noqa: E402
+from mrlang._compile import build_library, build_runtime  # noqa: E402
+from mrlang._linop import form  # noqa: E402
+
+
+def c(*shape):
+    return torch.zeros(shape, dtype=torch.complex64)
+
+
+def r(*shape):
+    return torch.zeros(shape, dtype=torch.float32)
+
+
+def catalog() -> list[mr.Linop]:
+    ops: list[mr.Linop] = []
+
+    def add(op):
+        ops.extend([op, op.H])
+
+    # Elementary operators, so that any composition can at least run unfused.
+    for rank in range(1, 6):
+        shape = (2,) * rank
+        for lead in (0, 1):          # 1: the output gains a leading dimension (coil maps)
+            if rank - lead < 1:
+                continue
+            for wrank in range(1, rank + 1):
+                for make in (c, r):
+                    add(mr.Multiply(make(*shape[:wrank]), ishape=shape[lead:]))
+        for naxes in range(1, min(rank, 3) + 1):
+            for centered in (False, True):
+                add(mr.FFT(shape, axes=tuple(range(rank - naxes, rank)), centered=centered))
+    # Every-axis transforms of rank up to 3 (CPU; cuFFT handles them too).
+
+    # Fused models.  Cartesian SENSE, 2-D and 3-D: mask, FFT, coil maps.
+    for ndim in (2, 3):
+        maps, mask = c(2, *(2,) * ndim), r(*(2,) * ndim)
+        C = mr.Multiply(maps, ishape=maps.shape[1:])
+        F = mr.FFT(maps.shape, axes=tuple(range(1, ndim + 1)), centered=True)
+        M = mr.Multiply(mask, ishape=maps.shape)
+        A = M @ F @ C
+        ops.extend([A, A.H, A.N])
+        # The same without a mask (fully sampled), and single-coil.
+        B = F @ C
+        ops.extend([B, B.H, B.N])
+        F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centered=True)
+        S = mr.Multiply(mask) @ F1
+        ops.extend([S, S.H, S.N])
+    return ops
+
+
+def main() -> None:
+    out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(mr.__file__).parent / "_kernels"
+    out.mkdir(parents=True, exist_ok=True)
+    forms = []
+    for op in catalog():
+        text = form(op)[0]
+        # Each form in two variants: centered FFT sizes promised even
+        # (centering folded into the passes), and any sizes.
+        forms += [(text, True), (text, False)]
+    for kind in ("cpu", "cuda"):
+        t = time.perf_counter()
+        build_runtime(kind, out / f"runtime_{kind}.so")
+        symbols = build_library(forms, kind, out / f"kernels_{kind}.so")
+        size = (out / f"kernels_{kind}.so").stat().st_size / 2**20
+        print(f"{kind}: {len(symbols)} kernels, {size:.1f} MiB, {time.perf_counter() - t:.0f} s")
+
+
+if __name__ == "__main__":
+    main()

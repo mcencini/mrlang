@@ -1,0 +1,179 @@
+"""The Python frontend: operators described in Python, run by kernels that
+were compiled ahead of time per operator form (tools/build_kernels.py)."""
+
+import pytest
+import torch
+
+import mrlang as mr
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+SHAPES = [(8, 256, 256), (4, 64, 48), (5, 30, 22), (3, 15, 20), (2, 9, 7), (1, 1, 1), (1, 2, 2)]
+
+
+def problem(shape, device, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    nc, nx, ny = shape
+    x = torch.randn(nx, ny, dtype=torch.complex64, generator=g)
+    y = torch.randn(nc, nx, ny, dtype=torch.complex64, generator=g)
+    maps = torch.randn(nc, nx, ny, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(nx, ny, generator=g) < 0.4).float()
+    return tuple(t.to(device) for t in (x, y, maps, mask))
+
+
+def sense(maps, mask):
+    C = mr.Multiply(maps, ishape=maps.shape[1:])
+    F = mr.FFT(maps.shape, axes=(-2, -1), centered=True)
+    M = mr.Multiply(mask, ishape=maps.shape)
+    return M @ F @ C
+
+
+def fftc(x, inverse=False):
+    f = torch.fft.ifftn if inverse else torch.fft.fftn
+    return torch.fft.fftshift(f(torch.fft.ifftshift(x, dim=(-2, -1)), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
+
+
+def ref_forward(x, maps, mask):
+    return mask * fftc(maps * x)
+
+
+def ref_adjoint(y, maps, mask):
+    return (maps.conj() * fftc(mask * y, inverse=True)).sum(0)
+
+
+def rel(a, b):
+    return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+
+
+def cases():
+    for device in DEVICES:
+        for shape in SHAPES:
+            even = all(n % 2 == 0 for n in shape[1:])
+            marks = [] if device == "cpu" or even else [pytest.mark.skip(reason="odd sizes are not on CUDA yet")]
+            yield pytest.param(device, shape, marks=marks, id=f"{device}-{'x'.join(map(str, shape))}")
+
+
+@pytest.mark.parametrize("device,shape", list(cases()))
+def test_sense_matches_pytorch(device, shape):
+    x, y, maps, mask = problem(shape, device)
+    A = sense(maps, mask)
+    assert A.ishape == shape[1:] and A.oshape == shape
+    assert rel(A(x), ref_forward(x, maps, mask)) < 2e-6
+    assert rel(A.H(y), ref_adjoint(y, maps, mask)) < 2e-6
+    assert rel(A.N(x), ref_adjoint(ref_forward(x, maps, mask), maps, mask)) < 2e-6
+    for t, c in zip((x, y, maps, mask), problem(shape, device)):
+        assert torch.equal(t, c)  # nothing was overwritten
+
+
+@pytest.mark.parametrize("device,shape", list(cases()))
+def test_adjoint_is_the_adjoint(device, shape):
+    x, y, maps, mask = problem(shape, device, seed=1)
+    A = sense(maps, mask)
+    lhs = torch.vdot(y.flatten(), A(x).flatten())
+    rhs = torch.vdot(A.H(y).flatten(), x.flatten())
+    assert abs(lhs - rhs) / abs(lhs).clamp_min(1e-30) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gradients_match_pytorch(device):
+    x, y, maps, mask = problem((4, 64, 48), device, seed=3)
+    A = sense(maps, mask)
+
+    def grads(fwd, adj, nrm):
+        xr, yr = x.clone().requires_grad_(True), y.clone().requires_grad_(True)
+        value = (fwd(xr) - y).abs().pow(2).sum() + (adj(yr) - x).abs().pow(2).sum() + nrm(xr).abs().pow(2).sum()
+        return torch.autograd.grad(value, (xr, yr))
+
+    ours = grads(A, A.H, A.N)
+    theirs = grads(lambda v: ref_forward(v, maps, mask), lambda v: ref_adjoint(v, maps, mask),
+                   lambda v: ref_adjoint(ref_forward(v, maps, mask), maps, mask))
+    for got, expected in zip(ours, theirs):
+        assert rel(got, expected) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_other_compositions(device):
+    """Not only SENSE: any product of the building blocks compiles."""
+    g = torch.Generator().manual_seed(5)
+    a = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    b = torch.randn(10, 1, dtype=torch.complex64, generator=g).to(device)   # broadcasts
+    r = torch.rand(12, generator=g).to(device)                              # real, broadcasts
+    x = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    F = mr.FFT((6, 10, 12), axes=(0, 1, 2)) if device == "cpu" else mr.FFT((6, 10, 12), axes=(1, 2))
+    dims = (0, 1, 2) if device == "cpu" else (1, 2)
+    op = mr.Multiply(a) @ F.H @ mr.Multiply(r, ishape=a.shape) @ F @ mr.Multiply(b, ishape=a.shape)
+    expected = a * torch.fft.ifftn(r * torch.fft.fftn(b * x, dim=dims, norm="ortho"), dim=dims, norm="ortho")
+    assert rel(op(x), expected) < 2e-6
+    y = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    lhs, rhs = torch.vdot(y.flatten(), op(x).flatten()), torch.vdot(op.H(y).flatten(), x.flatten())
+    assert abs(lhs - rhs) / abs(lhs) < 1e-5
+    assert rel(op.H.H(x), expected) < 2e-6
+
+
+def test_the_plan_is_stated_and_is_what_runs():
+    x, _, maps, mask = problem((4, 64, 48), "cpu")
+    A = sense(maps, mask)
+    assert "1 fused kernel" in A.N.plan()
+    before = mr.counters()
+    A.N(x)
+    after = mr.counters()
+    assert after["fft_calls"] - before["fft_calls"] == 2
+    assert after["fft_unfolded"] == before["fft_unfolded"]  # even sizes: centering folded
+
+    x, _, maps, mask = problem((3, 15, 20), "cpu")
+    A = sense(maps, mask)
+    assert "odd FFT size" in A.N.plan()
+    before = mr.counters()
+    A.N(x)
+    assert mr.counters()["fft_unfolded"] - before["fft_unfolded"] == 2
+
+
+def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
+    g = torch.Generator().manual_seed(11)
+    a = torch.randn(6, 10, dtype=torch.complex64, generator=g)
+    x = torch.randn(6, 10, dtype=torch.complex64, generator=g)
+    F = mr.FFT((6, 10), axes=(1,))
+    op = F @ mr.Multiply(a) @ F.H @ mr.Multiply(a) @ F
+    plan = op.plan()
+    assert "5 kernels in sequence" in plan and "without fusion" in plan
+    f = lambda v: torch.fft.fft(v, dim=1, norm="ortho")  # noqa: E731
+    fi = lambda v: torch.fft.ifft(v, dim=1, norm="ortho")  # noqa: E731
+    assert rel(op(x), f(a * fi(a * f(x)))) < 2e-6
+    assert mr.jit_compile_count() == 0  # nothing was compiled on this machine
+
+
+def test_a_form_without_any_kernel_is_an_error_that_says_what_to_do(monkeypatch):
+    monkeypatch.delenv("MRLANG_JIT", raising=False)
+    w = torch.zeros((2,) * 6, dtype=torch.complex64)
+    with pytest.raises(mr.MissingKernel, match="tools/build_kernels.py"):
+        mr.Multiply(w)(w)
+
+
+def test_jit_is_an_explicit_opt_in(monkeypatch, tmp_path):
+    import shutil
+
+    if not shutil.which("mlir-translate-18"):
+        pytest.skip("needs the compiler (LLVM 18), which an installation does not have")
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    g = torch.Generator().manual_seed(12)
+    w = torch.randn((2,) * 6, dtype=torch.complex64, generator=g)
+    x = torch.randn((2,) * 6, dtype=torch.complex64, generator=g)
+    count = mr.jit_compile_count()
+    assert rel(mr.Multiply(w)(x), w * x) < 2e-6
+    assert mr.jit_compile_count() == count + 1
+    assert len(list(tmp_path.glob("mrlang_k_*.so"))) == 1
+
+
+def test_errors_are_raised_when_the_operator_is_written():
+    maps = torch.zeros(4, 16, 16, dtype=torch.complex64)
+    C = mr.Multiply(maps, ishape=(16, 16))
+    with pytest.raises(ValueError, match="cannot compose"):
+        mr.FFT((4, 16, 8), axes=(-1,)) @ C
+    with pytest.raises(ValueError, match="do not broadcast"):
+        mr.Multiply(maps, ishape=(16, 15))
+    with pytest.raises(ValueError, match="would itself be broadcast"):
+        mr.Multiply(maps, ishape=(1, 16, 16))
+    with pytest.raises(ValueError, match="axes"):
+        mr.FFT((4, 16), axes=(2,))
+    with pytest.raises(ValueError, match="applied to a tensor of shape"):
+        C(torch.zeros(16, 15, dtype=torch.complex64))
