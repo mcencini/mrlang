@@ -395,9 +395,12 @@ def test_a_short_block_is_a_hard_pulse():
     block = mr.PulseShape(torch.ones(4), 1e-6)
     for TR in (12.0, torch.linspace(9, 14, 30)):
         plain, shaped = (
-            mr.MRF(flips, TR, TI=20.0, phases=phases, shape=s) for s in (None, block)
+            mr.MRF(flips, TR, TI=20.0, phases=phases, shape=s, **GEOMETRY)
+            for s in (None, block)
         )
-        for more in ({}, {"B0": B0}):
+        moving = {"velocity": torch.linspace(-0.004, 0.006, 9)}
+        damped = {"D": torch.linspace(0.5, 3.0, 9)}
+        for more in ({}, {"B0": B0}, moving, damped, {"B0": B0, **moving, **damped}):
             assert rel(shaped(T1, T2, B1, **more), plain(T1, T2, B1, **more)) < 2e-6
 
 
@@ -421,9 +424,6 @@ def test_shaped_pulses_are_checked():
         mr.MRF([10.0], 10.0, shape=shape).tables  # noqa: B018
     with pytest.raises(ValueError, match="full turn"):
         mr.Train().pulse(7.0, 0.0, lopsided())
-    with pytest.raises(NotImplementedError, match="diffusion"):
-        s = mr.MRF([10.0], 10.0, shape=lopsided(), **GEOMETRY)
-        s(T1=1000.0, T2=80.0, D=1.0)
 
 
 @pytest.mark.parametrize("which", ["fse", "mrf", "mrf-lengths"])
@@ -1023,6 +1023,7 @@ def design(name):
 
         def make(flip, phases, TR, TI, efficiency):
             slices = dict(shape=lopsided(), slice_samples=3, slice_extent=1.2)
+            slices |= GEOMETRY
             return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **slices)
 
     if name == "one axis":
@@ -1065,8 +1066,6 @@ WHATS = ("", "field", "diffusion", "flow", "flow and diffusion", *POOLED)
 @pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_the_sequence(device, name, what, order):
-    if name == "shaped" and ("diffusion" in what or "flow" in what):
-        pytest.skip(f"{what} does not go with shaped pulses")
     make, numbers = design(name)
     n = 21
     maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
@@ -1463,10 +1462,7 @@ def test_what_does_not_go_with_flow():
     with pytest.raises(ValueError, match="crusher_dephasing_rad"):
         mr.MRF([10.0], 12.0)(800 * one, 80 * one, velocity=one)
     for more in ("T2prime", "bound_fraction"):
-        with pytest.raises(NotImplementedError, match="flow together"):
+        with pytest.raises(NotImplementedError, match="flow "):
             mr.MRF([10.0], 12.0, **geometry)(
                 800 * one, 80 * one, velocity=one, **{more: one}
             )
-    shaped = mr.MRF([10.0], 12.0, shape=mr.PulseShape.sinc(1.0), **geometry)
-    with pytest.raises(NotImplementedError, match="flow with shaped"):
-        shaped(800 * one, 80 * one, velocity=one)

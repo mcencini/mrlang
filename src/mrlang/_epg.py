@@ -90,6 +90,8 @@ DERIVATIVES = {
     "flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
     "pools": ((), (7, 8), (2, 7, 8), (2, 3), (4, 5)),
     "profile": ((), (0, 1), (0, 1, 2), (2, 3), (4, 5)),
+    # Either effect or both: one class, as it is rare and slices are slow.
+    "profile+flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
 }
 
 
@@ -219,7 +221,7 @@ class Train:
 @dataclasses.dataclass
 class Tables:
     pulse_ints: torch.Tensor  # (pulses, 5) int32, 6 with shapes
-    pulse_values: torch.Tensor  # (pulses, 8), 9 with shapes, 10 with flow
+    pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 2 with flow
     sample_ints: torch.Tensor  # (samples, 3) int32
     sample_times: torch.Tensor  # (samples, 2), 3 with flow
     factors: torch.Tensor  # (samples,) complex128: what a sample is multiplied by
@@ -364,10 +366,8 @@ def _tables(
     # itself, not its change, and the states stay in one frame.
     shapes: list[PulseShape] = []
     shaped = pools or any(e[0] == "pulse" and e[3] is not None for e in events)
-    if shaped and diffusion:
-        raise NotImplementedError("diffusion with shaped pulses or several pools")
-    if flow is not None and shaped:
-        raise NotImplementedError("flow with shaped pulses or several pools")
+    if pools and (diffusion or flow is not None):
+        raise NotImplementedError("diffusion or flow with several pools")
     phased = phased or precessing or shaped
     if shaped:
         axis = 0.0
@@ -532,15 +532,15 @@ def _tables(
                 p["dt"] if precessing else 0.0,
             ]
         )
-        if flow is not None:
-            turns = flow * p["dt"], p.get("moment", 0.0)
-            values[-1] += [v / (2 * math.pi) for v in turns]
         if shaped:
             ints[-1].append(p.get("shape", 0))
             values[-1].append((BINS - 1) / THETA_MAX)
         if pools:
             shape = p.get("shape")
             values[-1].append(0.0 if shape is None else shapes[shape].deposit)
+        if flow is not None:
+            turns = flow * p["dt"], p.get("moment", 0.0)
+            values[-1] += [v / (2 * math.pi) for v in turns]
         first, before = end, p
 
     def lapse(sample: dict) -> tuple[float, ...]:
@@ -634,7 +634,7 @@ def epg_form(
     formed = kind.endswith("+formed")
     pools, _, semisolid = kind.removesuffix("+formed").partition("+")
     several = pools.startswith("pools")
-    if kind == "profile" or several:
+    if "profile" in kind or several:
         args.append(("pr", plain(3)))
     if several:
         args += [("ex", plain(3)), ("ab", plain(2))]
@@ -660,7 +660,7 @@ def epg_form(
             + (" field(%b0, %ef, %tp)" if kind else "")
             + (" diffusion(%d)" if "diffusion" in kind else "")
             + (" flow(%v)" if "flow" in kind else "")
-            + (" profile(%pr)" if kind == "profile" or several else "")
+            + (" profile(%pr)" if "profile" in kind or several else "")
             + (" pools(%ex, %ab)" if several else "")
             + " states(%n) signal(%y)"
             + (" jacobian(%ar, %ai, %ch, %j)" if wrt else "")
@@ -697,7 +697,7 @@ def simulation_kind(names) -> str:
     several pools it says how many precess, and whether one more does not."""
     if "velocity" in names:
         if set(POOL_PROPERTIES) & set(names):
-            raise NotImplementedError("flow together with several pools")
+            raise NotImplementedError("flow with several pools")
         return "flow" + "+diffusion" * ("D" in names)
     if set(names) & set(POOL_PROPERTIES):
         letters, bound = carried(names)
@@ -738,7 +738,9 @@ def simulate(
         _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian)
         return
     order = tuple(CODES[name] for name in wrt)
-    kind = "profile" if tables.profile is not None else simulation_kind(tissue)
+    kind = simulation_kind(tissue)
+    if tables.profile is not None:
+        kind = "profile" + "+flow+diffusion" * bool({"D", "velocity"} & set(tissue))
     launches = kernel_wrt(order, kind)
     if len(launches) > 1:
         done: set[int] = set()
@@ -984,6 +986,7 @@ def _complete(tissue, kwrt, kind, device, voxels):
     value that changes nothing."""
     needed = ["B1"] if 2 in kwrt or kind else []
     needed += FIELD if kind else ()
+    needed += ("D", "velocity") if kind == "profile+flow+diffusion" else ()
     missing = {
         name: torch.tensor(IDENTITY[name], dtype=torch.float32, device=device).expand(
             voxels

@@ -128,6 +128,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   Row<N> r;
   Spinor<N> shape, byAngle, byPhase; // of a shaped pulse; its derivatives
   bool field, diffuses, flows;
+  static constexpr int WOUND = SHAPED ? 9 : 8; // flow's two columns of values
 
   MRLANG_HD static N number(float v) { return constant<N>(v); }
   MRLANG_HD N &at(N *s, int set, int which, int64_t k) {
@@ -174,7 +175,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
         }
       if (flows)
         for (int64_t k = 0; k < p.states; ++k)
-          sincos_(env.wrap(velocity * (v[8] * static_cast<float>(k))) * TWO_PI, wind(k)[1],
+          sincos_(env.wrap(velocity * (v[WOUND] * static_cast<float>(k))) * TWO_PI, wind(k)[1],
                   wind(k)[0]);
     }
     r.flip = v[1];
@@ -194,7 +195,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     r.frameC = number(SHAPED ? 1.0f : v[5]), r.frameS = number(SHAPED ? 0.0f : v[6]);
     if (field) {
       N s, c;
-      sincos_(env.wrap(flows ? b0 * v[7] + velocity * v[9] : b0 * v[7]) * TWO_PI, s, c);
+      sincos_(env.wrap(flows ? b0 * v[7] + velocity * v[WOUND + 1] : b0 * v[7]) * TWO_PI, s, c);
       const N turned = r.frameC * c - r.frameS * s;
       r.frameS = r.frameS * c + r.frameC * s;
       r.frameC = turned;
@@ -471,7 +472,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     }
     if (flows) {
       time = time + wound * velocity * p.winding;
-      by[VELOCITY] = by[VELOCITY] + (wound * values(i)[8] + turned * values(i)[9]) * TWO_PI;
+      by[VELOCITY] = by[VELOCITY] + (wound * values(i)[WOUND] + turned * values(i)[WOUND + 1]) * TWO_PI;
       env.total(i * PER_ROW + BY_MOMENT, turned * velocity);
     }
     env.total(i * PER_ROW + BY_TIME, time);

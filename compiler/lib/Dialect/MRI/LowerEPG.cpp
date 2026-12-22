@@ -1540,6 +1540,7 @@ void Emitter::run(Value voxelStart) {
     Value flags = table(op.getPulseInts(), i, 0);
     Value shifts = asIndex(table(op.getPulseInts(), i, 1));
     auto value = [&](int64_t j) { return table(op.getPulseValues(), i, j); };
+    const int64_t wound = shaped ? 9 : 8; // flow's two columns
     // Exponentials only where the interval changes, sines only where the
     // flip does: most trains repeat both.
     when(flag(flags, NEW_INTERVAL), [&] {
@@ -1563,12 +1564,12 @@ void Emitter::run(Value voxelStart) {
         set(relax, m.mul(m.mul(slope2, dt), e2), 4);
       if (b0 && sets == 2) {
         auto [cosine, sine] = precession(
-            m.splat(value(7)), velocity ? m.splat(value(9)) : Value());
+            m.splat(value(7)), velocity ? m.splat(value(wound + 1)) : Value());
         set(spin, cosine, 0);
         set(spin, sine, 1);
       }
       if (velocity) {
-        Value one = m.mul(velocity, m.splat(value(8)));
+        Value one = m.mul(velocity, m.splat(value(wound)));
         if (unroll && !looped) {
           auto [cosine, sine] = turned(one);
           set(winding, cosine, 0), set(winding, sine, 1);
@@ -1669,8 +1670,8 @@ void Emitter::run(Value voxelStart) {
         q.lapse = m.splat(b.create<arith::MulFOp>(
             loc, value(7), b.create<arith::ConstantOp>(loc, b.getFloatAttr(m.real, TWO_PI))));
         if (velocity) {
-          q.sway = m.mul(m.splat(value(9)), m.cst(TWO_PI));
-          q.wind = m.mul(m.splat(value(8)), m.cst(TWO_PI)); // of the first order
+          q.sway = m.mul(m.splat(value(wound + 1)), m.cst(TWO_PI));
+          q.wind = m.mul(m.splat(value(wound)), m.cst(TWO_PI)); // of the first order
         }
       }
     }
