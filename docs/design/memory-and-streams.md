@@ -61,6 +61,41 @@ Three rules follow.
   the same trajectory; the slab size divides the coil count so that the
   library's plan is made once.
 
+## Where each part comes from
+
+Checked against bartorch (`pulserver/bartorch` at f1f90a5) on 2026-12-22,
+after a two-stream ordering bug that bartorch's code already guarded against.
+
+| Part | Reference | State here |
+|---|---|---|
+| Copy stream of the operator's own, two slots, "filled" and "freed" events | `struct bartorch_stage`, `bartorch_cuda_stage_*` in `src/csrc/abi/cuda.c` | Same design. First written without reading it: stream and events were made anew for each application. Now kept per operator, as there. |
+| Own streams wait for what the caller has queued | `bartorch_cuda_wait_for_stream`, `_cuda.ordered` | Was missing (wrong results). Adopted. |
+| Slab walk in alternate directions, reusing the slab the walk before left | `struct slab_walk`, `drive_slabs` in `src/csrc/ops/sense.c` | Adopted. |
+| Slab size is a divisor of the coil count | `slab_size` in `sense.c` | Same rule, for the NUFFT. |
+| Page-locking memory that exists | `bartorch_cuda_host_register` | Adopted through PyTorch's handle to the same call. |
+| Sensitivities folded into the transform | `fold_maps` in `sense.c` | Present (fused kernels; `runtime/cuda/nufft_sense.cu`). |
+| Bounce buffers for pageable host memory | `bartorch_cuda_copy_pageable` | Missing: pageable arrays cross without overlap. |
+| Pages of a host result faulted in while the card works | `bartorch_host_prefault_begin` | Missing. |
+| Budget from free memory with headroom, planner, plan report | none found in bartorch (slab size is a setting there) | Written here. |
+
+The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
+`src/iter/admm.c` (2026-12-22):
+
+- `cg` is `conjgrad`: the same recurrences, the same three vectors beside
+  `x`, the same exits on a zero residual and a zero curvature (here as a
+  guarded division on the device, so that no value is read back per
+  iteration). The residual test runs every `check` iterations for the same
+  reason; BART tests every iteration.
+- `max_eig` is `power`.
+- `fista` has the plain momentum of BART's `fista`/`ravine` only. Missing
+  from BART: the stop on the residual norm (`epsilon`), continuation of the
+  threshold (`ist_continuation`), the restart options of `ravine_conf`, and
+  the monitor callback.
+- `admm` solves the same splitting with warm-started conjugate gradients.
+  Missing from BART's `admm`: the primal and dual residual stop
+  (`ABSTOL`/`RELTOL`), residual balancing of `rho` (`dynamic_rho`, `mu`,
+  `tau`), over-relaxation (`alpha`) and the `fast`/`hogwild` variants.
+
 ## Not done yet
 
 - PyTorch operators (`TorchOp`) are not split.
@@ -69,5 +104,9 @@ Three rules follow.
 - The two thresholds for small slabs on a card come from one card; they
   should be measured per device.
 - The fixed cost of a slab (about 0.15 ms on the RTX 4060) is mostly Python.
+- Bounce buffers for pageable host memory and prefaulting of host results
+  (both in bartorch, see the table above).
+- Staged weights are assumed not to change: after changing coil maps in
+  place, call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.
