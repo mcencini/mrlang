@@ -174,6 +174,15 @@ class LinearOperator:
             raise ValueError("a negative power would be an inverse: use mr.cg")
         return _product([self] * power) if power else Identity(self.ishape)
 
+    def __getitem__(self, key) -> LinearOperator:
+        """``A[key]``: the operator whose output is ``A(x)[key]``, with
+        integers, slices and at most one ``...``."""
+        from ._shape import restricted
+
+        return restricted(self, key)
+
+    __iter__ = None  # indexing alone would make it look like a sequence
+
     def gram(self) -> LinearOperator:
         """``A.N``, under bartorch's name."""
         return self.N
@@ -766,12 +775,30 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     for f in out.factors:
         if isinstance(f, Zero):
             return Zero(out.oshape, out.ishape)
+    # Coil maps on both sides of a sum over frequency sets (the NUFFT's
+    # Toeplitz form) go into every term, so that each set is one fused kernel
+    # from image to image and no bank of coil images is kept between them:
+    # bartorch's fused set (fused_coset, src/csrc/substitute/nufft_finufft.c).
+    fs = out.factors
+    for i in range(1, len(fs) - 1):
+        if (
+            getattr(fs[i], "_sets", False)
+            and _fans_out(fs[i + 1])
+            and fs[i - 1] is fs[i + 1].H
+        ):
+            from ._algebra import total
+
+            inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
+            inner._sets = True
+            return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
     return out.factors[0] if len(out.factors) == 1 else out
 
 
 def _inverts(a: LinearOperator, b: LinearOperator) -> bool:
     """Whether ``a @ b`` is known to be the identity: a unitary transform next
-    to its adjoint."""
+    to its adjoint, or a rearrangement and its reverse."""
+    if hasattr(a, "_undoes"):
+        return a._undoes(b)
     if isinstance(a, _Adjoint) == isinstance(b, _Adjoint):
         return False
     a, b = (x.op if isinstance(x, _Adjoint) else x for x in (a, b))
