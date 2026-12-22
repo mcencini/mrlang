@@ -48,6 +48,8 @@ NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
 NEW_TIME, NEW_LAPSE = 1, 2
 COEFFICIENTS = 8  # of a temporal basis, per launch on a card
 MAX_SHIFT = 2  # orders of dephasing per table row
+# Bytes, and at least voxels, of derivatives held beside those asked for.
+WIDE, WIDE_VOXELS = 1 << 27, 1 << 14
 # Bytes of the pools' operators at a time; on a CPU they are still in the cache
 # when the simulation reads them.
 POOLED = {"cuda": 1 << 26, "cpu": 1 << 23}
@@ -732,9 +734,9 @@ def simulate(
         for launch in launches:
             some = [i for i, k in enumerate(order) if k in launch and k not in done]
             done |= {order[i] for i in some}
-            part = torch.empty(
-                (signal.shape[0], len(some), voxels), dtype=signal.dtype, device=device
-            )
+            side = slice(some[0], some[-1] + 1)
+            beside = side.stop - side.start == len(some)
+            part = jacobian[:, side] if beside else jacobian[:, some]
             simulate(
                 tables,
                 tissue,
@@ -745,28 +747,36 @@ def simulate(
                 chain=chain[some],
                 jacobian=part,
             )
-            jacobian[:, some] = part
+            if not beside:
+                jacobian[:, some] = part
         return
     kwrt = launches[0]
     if kwrt != order:
-        # Through a kernel with more derivatives, or in another order.
-        wide = torch.empty(
-            (signal.shape[0], len(kwrt), voxels), dtype=signal.dtype, device=device
+        # Through a kernel with more derivatives, or in another order, for a
+        # bounded number of voxels at a time.
+        rows, at = signal.shape[0], [kwrt.index(k) for k in order]
+        step = max(WIDE_VOXELS, WIDE // (8 * rows * len(kwrt)) // 64 * 64)
+        held = torch.empty(
+            (rows, len(kwrt), min(step, voxels)), dtype=signal.dtype, device=device
         )
-        full = torch.zeros((len(kwrt), voxels), dtype=torch.float32, device=device)
-        at = [kwrt.index(k) for k in order]
-        full[at] = chain.to(torch.float32)
-        simulate(
-            tables,
-            _complete(tissue, kwrt, kind, device, voxels),
-            signal,
-            basis=basis,
-            wrt=tuple(NAMES[k] for k in kwrt),
-            amplitude=amplitude,
-            chain=full,
-            jacobian=wide,
-        )
-        jacobian.copy_(wide[:, at])
+        tissue = _complete(tissue, kwrt, kind, device, voxels)
+        for v in range(0, voxels, step):
+            c = slice(v, min(v + step, voxels))
+            wide = held[..., : c.stop - v]
+            full = torch.zeros((len(kwrt), c.stop - v), device=device)
+            full[at] = chain[:, c].to(torch.float32)
+            simulate(
+                tables,
+                {k: t[c] for k, t in tissue.items() if t is not None},
+                signal[:, c],
+                basis=basis,
+                wrt=tuple(NAMES[k] for k in kwrt),
+                amplitude=None if amplitude is None else amplitude[c],
+                chain=full,
+                jacobian=wide,
+            )
+            for i, k in enumerate(at):
+                jacobian[:, i, c] = wide[:, k]
         return
     tissue = _complete(tissue, kwrt, kind, device, voxels)
     _launch(tables, tissue, signal, basis, kwrt, amplitude, chain, jacobian, kind)

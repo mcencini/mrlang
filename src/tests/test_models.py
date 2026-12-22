@@ -783,7 +783,9 @@ def test_derivatives_by_pools_match_differences(device):
     x = M.initial(1 - 0.5j, **maps)
     J = M._simulate(x, True)
     for k, (name, v) in enumerate(maps.items()):
-        e = 1e-2 * v.abs().amax()
+        # The shift changes the signal so little that a small step is lost in
+        # the rounding of single precision.
+        e = (6e-2 if name == "poolB_shift" else 1e-2) * v.abs().amax()
         up, down = (M(M.initial(1 - 0.5j, **{**maps, name: v + d})) for d in (e, -e))
         assert rel(J[:, k], (up - down) / (2 * e)) < 1e-2, name
 
