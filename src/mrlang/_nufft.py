@@ -475,12 +475,21 @@ class NUFFT(LinearOperator):
         """A^H A as a convolution with the point-spread function, on a grid
         of twice the size: no gridding and no samples at run time."""
         ndim = len(self.spatial)
-        big = tuple(2 * n for n in self.spatial)
+        # An axis along which every sample lies on the grid is periodic at
+        # the image's own size: it is not doubled, and has one set.
+        whole = self._whole_axes()
+        by_sets = any(whole) or self._by_sets(self.traj.device)
+        if not by_sets:
+            whole = (False,) * ndim
+        big = tuple(n if w else 2 * n for n, w in zip(self.spatial, whole, strict=True))
         axes = tuple(range(ndim))
         # The point-spread function, once, at a tighter tolerance than the
         # transform itself: its error would otherwise repeat every iteration.  Its
         # plan and fine grid leave the card when this function returns.
-        psf_points = _Points(self.traj * 2.0, big, min(self.tolerance, 1e-6), 2.0)
+        double = torch.tensor(
+            [1.0 if w else 2.0 for w in reversed(whole)], device=self.traj.device
+        )
+        psf_points = _Points(self.traj * double, big, min(self.tolerance, 1e-6), 2.0)
         device = self.traj.device
         if self.weights is None:
             energy = torch.full(
@@ -503,12 +512,13 @@ class NUFFT(LinearOperator):
             # stored and applied as real numbers: half the memory and half
             # the multiplications.
             for axis in axes:
-                psf.select(axis, 0).zero_()
+                if not whole[axis]:
+                    psf.select(axis, 0).zero_()
             return torch.fft.fftshift(
                 torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
             )
 
-        if not self._by_sets(device):
+        if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
         # The doubled grid is never transformed.  Its frequencies fall into
         # 2^d sets, even and odd along each axis, and each set is a transform
@@ -523,15 +533,19 @@ class NUFFT(LinearOperator):
         def restricted(T: torch.Tensor, bits) -> torch.Tensor:
             """The part of a function on the doubled grid a set reads."""
             for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                if whole[axis]:
+                    continue
                 index = (torch.arange(n, device=device) * 2 + n % 2 + bit) % (2 * n)
                 T = T.index_select(T.dim() - ndim + axis, index)
-            return (T / 2**ndim).contiguous()
+            return (T / 2 ** (ndim - sum(whole))).contiguous()
 
         def phased(bits, middle: LinearOperator) -> LinearOperator:
             """``middle`` between a set's linear phase and its conjugate.  The
             phase is a ramp per axis, kept as that: an array per axis, not a
             volume per set (bartorch computes it where it is applied)."""
             op = F.H @ middle @ F
+            if all(whole):
+                return op  # one set, no phase: a Cartesian normal
             for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
                 r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
                 ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
@@ -539,7 +553,20 @@ class NUFFT(LinearOperator):
                 op = P.H @ op @ P
             return op
 
-        every = list(itertools.product((0, 1), repeat=ndim))
+        every = list(itertools.product(*[(0,) if w else (0, 1) for w in whole]))
+        why = None
+        if all(whole):
+            why = (
+                "every sample lies on the grid: one frequency set on the "
+                f"image's own grid instead of {2**ndim} on the doubled one"
+            )
+        elif any(whole):
+            names = ("z", "y", "x")[3 - ndim :]
+            on = ", ".join(n for n, w in zip(names, whole, strict=True) if w)
+            why = (
+                f"every sample lies on the grid along {on}: {len(every)} "
+                f"frequency sets instead of {2**ndim}, no doubling along it"
+            )
         terms = []
         # On a card the function stays in host memory and crosses a set at
         # a time (bartorch's stream_psf, on by default there: it is the
@@ -569,9 +596,12 @@ class NUFFT(LinearOperator):
                     )
                     for bits in every
                 ]
-                return _SetWalk(self.ishape, host, makers, device)
+                walk = _SetWalk(self.ishape, host, makers, device)
+                walk.state["why"] = why
+                return walk
             for bits in every:
                 K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
+                K._why = why
                 terms.append(phased(bits, K))
             del T
         else:
@@ -617,7 +647,9 @@ class NUFFT(LinearOperator):
                     )
                     for bits in every
                 ]
-                return _SetWalk(self.ishape, parts, makers, device)
+                walk = _SetWalk(self.ishape, parts, makers, device)
+                walk.state["why"] = why
+                return walk
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,
@@ -626,10 +658,30 @@ class NUFFT(LinearOperator):
                     storage=self.storage if real else None,
                     packed=True,
                 )
+                K._why = why
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
         return out
+
+    #: How far a coordinate may lie from the grid and still count as on it
+    #: (bartorch's ``_on_grid``, src/bartorch/linop/_sense.py).
+    _on_grid = 1e-4
+
+    def _whole_axes(self) -> tuple[bool, ...]:
+        """For each spatial axis, whether every sample lies on the grid along
+        it: kz of a stack of stars or spirals, every axis of gridded samples.
+
+        bartorch's test for a Cartesian-aligned axis
+        (docs/developer-guide/internals/design/composed-encodings.md): each
+        coordinate on its own, whole within ``_on_grid``.  The normal then
+        has 2^(other axes) frequency sets, 4 for a stack instead of 8, and
+        a single one on the image's own grid when every axis is whole."""
+        if "_grid_axes" not in self.__dict__:
+            k = self.traj.detach().reshape(-1, len(self.spatial))
+            off = (k - k.round()).abs().amax(0)
+            self._grid_axes = tuple(bool(v <= self._on_grid) for v in off.flip(0))
+        return self._grid_axes
 
     def _by_sets(self, device: torch.device) -> bool:
         """Whether A^H A walks the frequency sets (lean) or transforms the

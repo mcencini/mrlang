@@ -159,13 +159,32 @@ def _nested(op: LinearOperator, device: torch.device) -> list[str]:
     lines = []
     for _, term in _terms(op):
         text = describe(term, device).split("\n")
-        text = [line for line in text if "memory: runs whole" not in line]
+        text = [
+            line
+            for line in text
+            if "memory: runs whole" not in line and "  normal: " not in line
+        ]
         if getattr(term, "_any_precision", False) and not _terms(term):
             text = [f"{term!r}  [{term._label}]"]
         elif len(text) == 2 and _plan(term, device).fused:
             text = [f"{term!r}  [1 fused kernel]"]
         lines += ["     - " + text[0]] + ["       " + line for line in text[1:]]
     return lines
+
+
+def _reasons(op: LinearOperator, found: list[str]) -> list[str]:
+    """Why an operator has the form it has, from the factors that say so
+    (a normal operator's frequency sets), each reason once."""
+    why = getattr(op, "_why", None) or getattr(op, "state", {}).get("why")
+    if why and why not in found:
+        found.append(why)
+    for _, term in _terms(op):
+        _reasons(term, found)
+    factors = op._factors()
+    if len(factors) > 1:
+        for f in factors:
+            _reasons(f, found)
+    return found
 
 
 def describe(op: LinearOperator, device: torch.device) -> str:
@@ -195,6 +214,7 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         lines += _nested(s.op, device)
     if plan.note:
         lines.append(f"  note: {plan.note}")
+    lines += [f"  normal: {why}" for why in _reasons(op, [])]
     from . import _stream
 
     lines += _stream.explain(op, device)

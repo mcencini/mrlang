@@ -162,6 +162,14 @@ class _Block(LinearOperator):
 
     _native = True
     _any_precision = True
+    adjoint = False
+
+    @property
+    def toeplitz(self) -> bool:
+        """Whether ``A^H A`` in a product is replaced by ``N``: when the
+        blocks do not meet in the output, it is their own normal operators
+        (a function per item of a dynamic series, no samples)."""
+        return self.oaxis is not None
 
     def __init__(
         self,

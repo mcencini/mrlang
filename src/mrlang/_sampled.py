@@ -225,6 +225,10 @@ class Sampled(LinearOperator):
                     packed=True,
                     storage=fwd.storage if real else None,
                 )
+            fwd._N._why = (
+                "samples given on the grid: one function on the image's own "
+                "grid, summed from them once"
+            )
         return fwd._N
 
     @property
