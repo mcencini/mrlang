@@ -1708,3 +1708,101 @@ def test_sense_over_several_extra_axes(device, kind, which):
         if type(f).__name__ == "Coils"
     }
     assert banks <= {maps.data_ptr()}
+
+
+def test_items_take_turns_on_the_card_when_their_plans_do_not_fit(monkeypatch):
+    """Frames with a trajectory each: when the cuFINUFFT plans would not fit
+    together, the plan of the item last used is released before the next is
+    made.  The rule is checked here with the card stood in for."""
+    from mrlang import _nufft, _stream
+
+    g = torch.Generator().manual_seed(7)
+    maps = torch.randn(2, 12, 10, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(3, 40, 2, generator=g) - 0.5) * 10
+    E = mr.Sense(maps, traj=traj, basis=(None,))
+    block = next(f for f in E._factors() if hasattr(f, "terms"))
+    items = [t._factors()[0] for _, t in block.terms]
+    cuda = torch.device("cuda")
+    for free, resident in ((1 << 40, True), (1 << 16, False)):
+        monkeypatch.setattr(_stream, "free_memory", lambda device, free=free: free)
+        text = _nufft.share_the_card(items, cuda)
+        assert items[0]._group["resident"] is resident
+        assert ("take turns" in text) is not resident
+        released = []
+        for t in items:
+            monkeypatch.setattr(t._points, "kind", "cuda")
+            monkeypatch.setattr(
+                t._points,
+                "release",
+                lambda t=t, released=released: released.append(t),
+                raising=False,
+            )
+        for t in (items[0], items[1], items[1].H, items[2]):
+            t._take_turn()
+        assert released == ([] if resident else [items[0], items[1]])
+    assert _nufft.share_the_card(items, torch.device("cpu")) is None
+
+
+def _a_stack(g, z, spokes, samples, plane_size):
+    plane = (torch.rand(spokes, samples, 2, generator=g) - 0.5) * plane_size
+    kz = (torch.arange(z) - z // 2).float()
+    traj = torch.cat(
+        [
+            plane.expand(z, spokes, samples, 2),
+            kz[:, None, None, None].expand(z, spokes, samples, 1),
+        ],
+        -1,
+    )
+    return traj.reshape(z * spokes, samples, 3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("z", [8, 7])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_a_full_stack_is_2d_transforms_and_an_fft_along_z(device, z, weighted):
+    """bartorch's stack (linop/_sense.py, _stack): blocks of shots at whole
+    kz with the same in-plane samples.  The encoding equals the 3-D
+    transform, and the normal is the 2-D function applied to every slice."""
+    g = torch.Generator().manual_seed(8)
+    spatial = (z, 12, 10)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    traj = _a_stack(g, z, 5, 20, 10).to(device)
+    w = None
+    if weighted:
+        w = torch.rand(5, 20, generator=g).repeat(z, 1).to(device)
+    E = mr.Sense(maps, traj=traj, weights=w, tolerance=1e-6)
+    R = mr.Sense(maps, traj=traj, weights=w, tolerance=1e-6, stack=False)
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(E.oshape, dtype=torch.complex64, generator=g).to(device)
+    assert E.oshape == R.oshape
+    assert (E(x) - R(x)).norm() <= 1e-4 * R(x).norm()
+    assert (E.H(y) - R.H(y)).norm() <= 1e-4 * R.H(y).norm()
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 1e-4 * want.norm()
+    plan = E.N.plan()
+    assert "a stack" in plan and "NUFFT" not in plan
+    held = {
+        tuple(f.weights.shape)
+        for _, term in getattr(E.N, "terms", [(1, E.N)])
+        for f in term._factors()
+        if type(f).__name__ == "Diagonal"
+    }
+    assert held == {(12, 10)}  # a function of the plane, not of the volume
+
+
+def test_stacks_that_are_not_full_stay_3d():
+    g = torch.Generator().manual_seed(9)
+    maps = torch.randn(2, 8, 12, 10, dtype=torch.complex64, generator=g)
+    traj = _a_stack(g, 8, 5, 20, 10)
+    for change in ("missing", "plane", "weights"):
+        t, w = traj.clone(), None
+        if change == "missing":
+            t = t[5:]  # one position along z is absent
+        elif change == "plane":
+            t[3, :, 0] += 0.3  # one block's spokes differ
+        else:
+            w = torch.ones(40, 20)
+            w[7] = 0.5
+        E = mr.Sense(maps, traj=t, weights=w)
+        assert "a stack" not in E.plan()
+        assert "4 frequency sets instead of 8" in E.N.plan()

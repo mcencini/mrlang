@@ -13,6 +13,7 @@ import torch
 from ._linop import FFT, Coils, LinearOperator, Mix, Sampling
 from ._nufft import NUFFT
 from ._sampled import Sampled
+from ._shape import Reshape
 
 
 def Sense(  # noqa: N802
@@ -77,6 +78,8 @@ def Sense(  # noqa: N802
         Keeps the maps in half the memory; see ``Multiply``.
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
+        ``stack=False`` keeps a stack of stars or spirals as the 3-D
+        transform it was given as.
     """
     if maps.dim() not in (3, 4):
         raise ValueError(
@@ -115,6 +118,24 @@ def Sense(  # noqa: N802
             raise ValueError(
                 f"a trajectory with {traj.shape[-1]} coordinates does not sample maps over {spatial}"  # noqa: E501
             )
+        stack = None if basis is not None else _stack(traj, weights, spatial)
+        if stack is not None and nufft.get("stack", True):
+            # kz on the grid, the same spokes at every kz: a 2-D transform of
+            # every slice and an FFT along z are the same operator, and in
+            # the normal the FFT cancels (bartorch plan.cartesian).
+            nufft.pop("stack", None)
+            plane, w = stack
+            A = NUFFT(plane, C.oshape, weights=w, **nufft)
+            # Samples as (coils, z, spokes, samples); kz = z - nz // 2.
+            F = FFT(A.oshape, axes=(1,))
+            out = (coils, traj.shape[-3], *A.oshape[3:])
+            A._stack_why = A._why = A.H._stack_why = A.H._why = (
+                f"a stack: {spatial[0]} positions along z with the same "
+                "in-plane samples, so 2-D transforms and an FFT along z, and "
+                "a 2-D function shared by the slices"
+            )
+            return Reshape(out, F.oshape) @ F @ A @ C
+        nufft.pop("stack", None)
         return NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
     if positions is not None:
         if mask is not None or nufft:
@@ -210,7 +231,11 @@ def _over_axes(
         blocks[0]
         if count == 1
         else _Block([(1.0, b) for b in blocks], 0, 0, True, True)
-    )  # noqa: E501
+    )
+    if traj is not None and count > 1:
+        from ._nufft import share_the_card
+
+        E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
     # The image as (items, coefficients, *spatial), and the samples back as
     # (coils, *axes, *samples).
     order = (*items, *kept, *range(n, len(shape)))
@@ -227,3 +252,47 @@ def _over_axes(
         back[j] = len(items) + 1 + place
     out = (len(items), *back, *range(n + 1, len(laid)))
     return Permute(laid, out) @ R @ E
+
+
+#: How far a stack's kz may lie from a whole position of the image's grid
+#: (bartorch's ``_on_grid``).
+_ON_GRID = 1e-4
+
+
+def _stack(traj, weights, spatial):
+    """The in-plane trajectory and weights of a full stack, or None.
+
+    bartorch's ``_stack`` (src/bartorch/linop/_sense.py) with its conditions:
+    the shots in contiguous blocks of one length, each block at one whole kz
+    of the image's z grid, no position twice, with the same in-plane
+    trajectory and the same weights in every block.  Here also: every
+    position present, in order; a stack with positions missing or shuffled
+    stays a 3-D transform (with 4 frequency sets instead of 8).
+    """
+    if len(spatial) != 3 or traj.dim() != 3:
+        return None
+    z, shots = int(spatial[0]), int(traj.shape[0])
+    if z < 2 or shots % z:
+        return None
+    kz = traj[..., 2]
+    per_shot = kz[:, :1]
+    if float((kz - per_shot).abs().max()) > _ON_GRID:
+        return None
+    whole = per_shot[:, 0].round()
+    if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+        return None
+    spokes = shots // z
+    want = torch.arange(z, device=traj.device).repeat_interleave(spokes) - z // 2
+    if not torch.equal(whole.to(want.dtype), want):
+        return None
+    blocks = traj.reshape(z, spokes, *traj.shape[1:])
+    plane = blocks[..., :2]
+    if float((plane - plane[:1]).abs().max()) > _ON_GRID:
+        return None
+    w = None
+    if weights is not None:
+        w = weights.expand(traj.shape[:-1]).reshape(z, spokes, -1)
+        if not torch.equal(w, w[:1].expand_as(w)):
+            return None
+        w = w[0].contiguous()
+    return plane[0].contiguous(), w

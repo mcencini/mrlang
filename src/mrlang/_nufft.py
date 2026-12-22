@@ -554,7 +554,7 @@ class NUFFT(LinearOperator):
             return op
 
         every = list(itertools.product(*[(0,) if w else (0, 1) for w in whole]))
-        why = None
+        why = self.__dict__.get("_stack_why")
         if all(whole):
             why = (
                 "every sample lies on the grid: one frequency set on the "
@@ -782,7 +782,27 @@ class NUFFT(LinearOperator):
             raise ValueError(
                 f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}"  # noqa: E501
             )
+        self._take_turn()
         return self._transform(x) if self.basis is None else self._expand(x)
+
+    #: The transforms of the items of one encoding (frames of a series, each
+    #: with its trajectory), when they take turns on the card: see _take_turn.
+    _group: dict | None = None
+
+    def _take_turn(self) -> None:
+        """Among the items of one encoding, keep one cuFINUFFT plan on the
+        card when their fine grids together would not fit: the plan of the
+        item last used is released before this one's is made.  bartorch runs
+        the items of an encoding axis through one transform at a time in the
+        same way (src/bartorch/linop/_sense.py, ``_item_vector``)."""
+        group = self._group
+        if group is None or self._points.kind != "cuda":
+            return
+        last = group.get("last")
+        last = last() if last is not None else None
+        if last is not None and last is not self._points and not group["resident"]:
+            last.release()
+        group["last"] = weakref.ref(self._points)
 
     def _plain(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
         """The transform alone, scaled, for one coefficient of a basis."""
@@ -911,6 +931,7 @@ class _SenseNUFFT(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         n = self.nufft
+        n._take_turn()
         if x.device != n.traj.device or self.maps.device != x.device:
             raise ValueError(
                 f"the input is on {x.device}, the trajectory of {n!r} on {n.traj.device} "  # noqa: E501
@@ -925,3 +946,30 @@ class _SenseNUFFT(LinearOperator):
 
     def _name(self) -> str:
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"
+
+
+def share_the_card(transforms: list, device: torch.device) -> str | None:
+    """Let the items' transforms take turns on the card when their plans do
+    not fit together in a quarter of the memory budget; what the plan says."""
+    from . import _stream
+
+    if device.type != "cuda" or len(transforms) < 2:
+        return None
+    first = transforms[0]
+    grid = 8 * math.prod(math.ceil(first.upsampling * n) for n in first.spatial)
+    grid *= max(1, math.prod(first.batch))
+    settings = _stream._SETTINGS.get()
+    budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+    if settings.budget is not None:
+        budget = min(budget, settings.budget)
+    resident = 2 * grid * len(transforms) <= budget // 4
+    group = {"resident": resident, "last": None}
+    for t in transforms:
+        t._group = t.H._group = group
+    mib = grid / 2**20
+    if resident:
+        return f"{len(transforms)} items, each with its cuFINUFFT plan on the card (about {mib:.0f} MiB a plan)"  # noqa: E501
+    return (
+        f"{len(transforms)} items take turns on the card: one cuFINUFFT plan "
+        f"resident (about {mib:.0f} MiB) instead of {len(transforms)}"
+    )
