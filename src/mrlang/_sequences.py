@@ -91,7 +91,9 @@ class EPGSequence:
     raise it until the signal stops changing, or give ``"auto"`` for all the
     train reaches (8 to 64).  Diffusion and flow need the geometry of
     the gradient that makes one order: ``crusher_dephasing_rad``, the phase it
-    winds across a voxel of ``voxel_size_m``.
+    winds across a voxel of ``voxel_size_m``.  Tissue that flows leaves its
+    voxel, and what takes its place is at rest; ``inflow=False`` follows the
+    same spins all the way.
 
     Angles and times may be tensors that require a gradient.  They are read
     when the sequence is made: make it again after changing them.
@@ -116,8 +118,10 @@ class EPGSequence:
         slice_samples: int = 1,
         slice_extent: float = 2.0,
         repetitions: int | str = 1,
+        inflow: bool = True,
     ) -> None:
         self.repetitions = _repetitions(repetitions)
+        self.inflow = bool(inflow)
         self._train = train
         if states == "auto":  # BlochSim's rule: all that is reached
             wound = sum(e[1] for e in self.train().events if e[0] == "dephase")
@@ -154,6 +158,7 @@ class EPGSequence:
     ) -> Tables:
         if kind.get("flow"):
             kind["flow"] = self.dephasing_per_m
+            kind["washout"] = 1 / self.voxel_size_m if self.inflow else 0.0
         return (train or self.played()).tables(
             self.states,
             self.receiver if receiver is None else receiver,
@@ -709,6 +714,7 @@ class FSE(EPGSequence):
         *,
         states: int | str = 10,
         repetitions: int | str = 2,
+        inflow: bool = True,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
         exc_shape: PulseShape | None = None,
@@ -729,6 +735,7 @@ class FSE(EPGSequence):
             slice_samples=slice_samples,
             slice_extent=slice_extent,
             repetitions=repetitions,
+            inflow=inflow,
         )
 
     def train(self) -> Train:
@@ -763,6 +770,7 @@ class MRF(EPGSequence):
         inv_efficiency: float = 1.0,
         states: int | str = 10,
         repetitions: int | str = 1,
+        inflow: bool = True,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
         shape: PulseShape | None = None,
@@ -781,6 +789,7 @@ class MRF(EPGSequence):
             slice_samples=slice_samples,
             slice_extent=slice_extent,
             repetitions=repetitions,
+            inflow=inflow,
         )
 
     def train(self) -> Train:

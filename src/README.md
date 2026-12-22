@@ -198,6 +198,8 @@ Diffusion and flow need the sequence's `crusher_dephasing_rad` and
 `voxel_size_m`. Flow sees how a gradient is played:
 `train.dephase(1, (first_moment, seconds))`, with the moment in rad s/m about
 the gradient's start, and the signal is differentiable by both numbers.
+What flows out of a voxel is replaced by magnetization at rest, as in
+BlochSim; `inflow=False` follows the same spins all the way.
 
 More pools of a voxel take part when they are named: `poolB_fraction`,
 `poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is

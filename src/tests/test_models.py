@@ -1499,7 +1499,11 @@ def flowing_train(pulses, orders=(1, 0, 2)):
 def test_flow_is_that_of_moving_spins(pulses, states, device):
     train, events = flowing_train(pulses)  # 12 orders fit a card's registers
     sequence = mr.EPGSequence(
-        train, states=states, crusher_dephasing_rad=2.0, voxel_size_m=1e-3
+        train,
+        states=states,
+        crusher_dephasing_rad=2.0,
+        voxel_size_m=1e-3,
+        inflow=False,  # the same spins all the way
     )
     maps = {
         "T1": torch.full((4,), 800.0),
@@ -1571,15 +1575,18 @@ def test_gradients_by_how_a_gradient_is_played(device):
         assert float((leaves[i].grad * d).sum()) == pytest.approx(want, rel=2e-3)
 
 
-def damped_orders(pulses, T1, T2, B0, D, velocity, wait, orders=24):
+def damped_orders(pulses, T1, T2, B0, D, velocity, wait, orders=24, voxel=math.inf):
     """The signal after each pulse and, a gradient later, at the end of its
-    interval, from complex states: F+, F- (conjugate) and Z of every order."""
+    interval, from complex states: F+, F- (conjugate) and Z of every order.
+    What leaves a ``voxel`` is replaced by spins at rest."""
+    stays = 1 - min(abs(velocity) * wait / voxel, 1)
     k = torch.arange(orders, dtype=torch.float64)
     square, turn = WINDING**2 * D * 1e-9 * wait, velocity * k * WINDING * wait
     F = torch.zeros((3, orders), dtype=torch.complex128)
     F[2, 0] = 1
-    longitudinal = torch.exp(-square * k**2 + 1j * turn) * math.exp(-1e3 * wait / T1)
-    transverse = torch.exp(-square * (k**2 + k + 1 / 3)) * math.exp(-1e3 * wait / T2)
+    e1, e2 = (stays * math.exp(-1e3 * wait / T) for T in (T1, T2))
+    longitudinal = torch.exp(-square * k**2 + 1j * turn) * e1
+    transverse = torch.exp(-square * (k**2 + k + 1 / 3)) * e2
     field = 2 * math.pi * B0 * wait
     out = []
     for flip, phase in pulses:
@@ -1603,7 +1610,7 @@ def damped_orders(pulses, T1, T2, B0, D, velocity, wait, orders=24):
                 F[2] * longitudinal,
             ]
         )
-        F[2, 0] += 1 - math.exp(-1e3 * wait / T1)
+        F[2, 0] += 1 - e1
         plus, minus = F[0].clone(), F[1].clone()
         F[0, 1:], F[0, 0] = plus[:-1], minus[1].conj()
         F[1, :-1], F[1, -1] = minus[1:], 0
@@ -1611,15 +1618,17 @@ def damped_orders(pulses, T1, T2, B0, D, velocity, wait, orders=24):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("inflow", [True, False])
 @pytest.mark.parametrize("states", [24, 40])
-def test_flow_with_diffusion(states, device):
+def test_flow_with_diffusion(states, inflow, device):
     g = torch.Generator().manual_seed(8)
     pulses = (torch.rand((20, 2), generator=g) * torch.tensor([2.5, 6.0])).tolist()
     train = mr.Train()
     for flip, phase in pulses:
         train.pulse(flip, phase).sample().wait(8e-3).dephase(1)
     geometry = dict(crusher_dephasing_rad=2.0, voxel_size_m=1e-3)
-    sequence = mr.EPGSequence(train, states=states, **geometry)
+    sequence = mr.EPGSequence(train, states=states, inflow=inflow, **geometry)
+    voxel = 1e-3 if inflow else math.inf
     maps = {
         "T1": torch.full((3,), 800.0),
         "T2": torch.full((3,), 80.0),
@@ -1634,14 +1643,47 @@ def test_flow_with_diffusion(states, device):
 
     def reference(**moved):
         each = zip(*({**maps, **moved}[k].tolist() for k in maps), strict=True)
-        out = [damped_orders(pulses, *v, 8e-3, states) for v in each]
+        out = [damped_orders(pulses, *v, 8e-3, states, voxel) for v in each]
         return torch.stack(out, 1)
 
     assert rel(got[:, -1], reference().to(torch.complex64)) < 2e-5
     for i, name in ((2, "D"), (3, "velocity")):
-        h, x = 1e-5, maps[name].double()
+        # Speed has a corner at rest, which leaves an error of the order of h.
+        h, x = 1e-6, maps[name].double()
         slope = (reference(**{name: x + h}) - reference(**{name: x - h})) / (2 * h)
         assert rel(got[:, i], slope.to(torch.complex64)) < 1e-4
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("fastest", [0.1, 0.4])  # of 2 mm in 12 ms: all leave
+def test_blochsim_gives_the_same_inflow(fastest, device):
+    """Without winding, as BlochSim lets a gradient play over the whole wait."""
+    models = pytest.importorskip("blochsim.models")
+    n, args = 9, dict(flip=60 * torch.rand(40, generator=gen(5)), TR=12.0)
+    args |= dict(crusher_dephasing_rad=1e-6, voxel_size_m=2e-3)
+    T1, T2, _ = tissue(n)
+    maps = {"T1": T1, "T2": T2, "velocity": fastest * torch.linspace(-1, 0.8, n)}
+    names, theirs = tuple(maps), models.MRFModel(**args)
+    v = {"T1": T1, "T2": T2, "v": maps["velocity"]}
+    M = mr.MRF(**args).operator((n,), *names)
+    x = M.initial(1.0, **{k: x.to(device) for k, x in maps.items()})
+    got = M._simulate(x, True).cpu()
+    assert rel(got[:, -1], theirs(**v).T) < 5e-6
+    J = theirs.jacobian(*v, **v).permute(2, 1, 0)
+    for i, name in enumerate(names):
+        assert rel(got[:, i], J[:, i]) < 3e-5, name
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_voxel_at_rest_has_no_slope_by_inflow(device):
+    """Speed has a corner there; the middle of its two slopes is zero."""
+    at = {k: torch.full((1,), x, device=device) for k, x in (("T1", 8e2), ("T2", 80.0))}
+    v = torch.zeros(1, device=device, requires_grad=True)
+    geometry = dict(crusher_dephasing_rad=1e-6, voxel_size_m=2e-3)
+    flips = torch.full((8,), 40.0, requires_grad=True)
+    out = mr.MRF(flips, 12.0, **geometry)(**at, velocity=v)
+    out.real.sum().backward()
+    assert abs(float(v.grad)) < 1e-3
 
 
 def test_what_does_not_go_with_flow():

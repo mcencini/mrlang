@@ -57,6 +57,7 @@ struct Problem {
   int32_t projected, sets, pools, semisolid;
   int32_t int_width, value_width, sample_width, time_width;
   float winding; // with flow: of one order, in rad/m
+  float washout; // with flow: 1 / the size of a voxel in m, or 0 without inflow
 };
 
 MRLANG_HD int64_t stretches(const Problem &p) { return (p.rows + p.stretch - 1) / p.stretch; }
@@ -104,6 +105,7 @@ template <class N> struct Row {
   float dt = -1, flip = 0;
   bool first = true;
   N e1, e2, recovery, c, s, sh, frameC, frameS;
+  N washed; // see staying
 };
 
 /// When a row is worked: the first time, again to replay a stretch, or on the
@@ -159,6 +161,19 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
         env.template readPair<N>(p, c, cot[2 * c], cot[2 * c + 1]);
   }
 
+  /// The part of a voxel's spins that stay for `seconds`, and the derivative of
+  /// its logarithm by velocity times seconds.  What flows in is at rest
+  /// (BlochSim's _washout).
+  MRLANG_HD N staying(float seconds, N &washed) {
+    using Plain = typename Traits<N>::Plain;
+    const Plain v = Traits<N>::part(velocity, 0); // none of it at rest
+    const N away = Traits<N>::make(below_(-v, 0.0f) - below_(v, 0.0f), Plain{});
+    const N lost = velocity * away * (seconds * p.washout);
+    const N some = Traits<N>::make(below_(Traits<N>::part(lost, 0), 1.0f), Plain{});
+    washed = -(some * away * p.washout) / (1.0f - lost * some);
+    return (1.0f - lost) * some;
+  }
+
   /// What row i does.
   template <Pass PASS> MRLANG_HD void read(int64_t i) {
     const float *v = values(i);
@@ -166,6 +181,10 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     if (r.first || r.dt != v[0]) {
       r.dt = v[0];
       r.e1 = exp_(-(rate1 * r.dt)), r.e2 = exp_(-(rate2 * r.dt));
+      if (flows) {
+        const N stays = staying(r.dt, r.washed);
+        r.e1 = r.e1 * stays, r.e2 = r.e2 * stays;
+      }
       r.recovery = 1.0f - r.e1;
       if (diffuses)
         for (int64_t k = 0; k < p.states; ++k) {
@@ -471,7 +490,9 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       by[B0] = by[B0] + turned * (TWO_PI * values(i)[7]);
     }
     if (flows) {
-      time = time + wound * velocity * p.winding;
+      const N lost = (cot1 + cot2) * r.washed;
+      time = time + wound * velocity * p.winding + lost * velocity;
+      by[VELOCITY] = by[VELOCITY] + lost * r.dt;
       by[VELOCITY] = by[VELOCITY] + (wound * values(i)[WOUND] + turned * values(i)[WOUND + 1]) * TWO_PI;
       env.total(i * PER_ROW + BY_MOMENT, turned * velocity);
     }
@@ -516,7 +537,9 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     N rate = rate2;
     if (diffuses)
       rate = rate + diffusion * (1.0f / 3.0f);
-    const N e = exp_(-(rate * t));
+    N e = exp_(-(rate * t)), washed = number(0.0f);
+    if (flows)
+      e = e * staying(t, washed);
     N gr = e, gi = number(0.0f);
     if (field) {
       N sn, cs;
@@ -551,7 +574,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       by[B0] = by[B0] + imag * (TWO_PI * t);
     }
     if (flows) {
-      by[VELOCITY] = by[VELOCITY] + imag * (TWO_PI * times[2]);
+      time = time + real * washed * velocity;
+      by[VELOCITY] = by[VELOCITY] + imag * (TWO_PI * times[2]) + real * washed * t;
       env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_SWAY, imag * velocity);
     }
     env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_DELAY, time);

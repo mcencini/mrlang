@@ -61,6 +61,7 @@ class _Problem(ctypes.Structure):
         *((n, ctypes.c_int32) for n in ("int_width", "value_width", "sample_width")),
         ("time_width", ctypes.c_int32),
         ("winding", ctypes.c_float),
+        ("washout", ctypes.c_float),
     ]
 
 
@@ -187,6 +188,7 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     p.states, p.voxels, p.sets = states, voxels, 1 + tables.phased
     p.int_width, p.value_width, p.sample_width = pi.shape[1], pv.shape[1], si.shape[1]
     p.time_width, p.winding = st.shape[1], tables.winding
+    p.washout = tables.washout
     numbers = 3 * p.sets
     if pools is not None:
         p.pools, p.semisolid, value, slope, by_exchange = (*pools[:2], *pools[2:])

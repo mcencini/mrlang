@@ -249,7 +249,12 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     times the interval's length, both over 2 pi.  The second part turns F+, F-
     (held conjugate) and Z alike, the first acts as off-resonance does.
     `sample_times[j, 2]` is the first moment up to the sample.  With `profile`
-    both columns of `pulse_values` are one further on.
+    the columns of `pulse_values` are one further on.
+
+    Moving spins also leave the voxel: `|velocity| pulse_values[i, 10]` is the
+    part that does within the interval (all from 1 on), and what replaces it is
+    at rest, so relaxation gains a factor of 1 less that part.
+    `sample_times[j, 3]` is the same up to the sample; zeros leave inflow out.
 
     `profile` makes pulses the rotations of shaped ones at one place across
     the slice: `profile[shape, knot]` holds the Cayley-Klein pair and its

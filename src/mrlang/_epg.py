@@ -191,6 +191,7 @@ class Train:
         field: bool = False,
         diffusion: bool = False,
         flow: float | None = None,
+        washout: float = 0.0,
         positions: torch.Tensor | None = None,
         pools: bool = False,
         links: bool = False,
@@ -198,7 +199,8 @@ class Train:
         """``field``: for tissue with a field; ``diffusion``: with diffusion,
         whose damping depends on the order, so that every change of it takes
         a row; ``flow``: for tissue with a velocity, what one order winds in
-        rad/m; ``positions``: where across the slice shaped pulses are
+        rad/m; ``washout``: one over the length, in m, after which it has left
+        the voxel; ``positions``: where across the slice shaped pulses are
         followed, in slice thicknesses (its centre by default); ``pools``: for
         tissue with several pools; ``links``: to differentiate by the
         sequence, which keeps to one form of the simulation."""
@@ -212,6 +214,7 @@ class Train:
             pools,
             Links(self.leaves) if links else None,
             flow,
+            washout,
         )
 
     @property
@@ -222,9 +225,9 @@ class Train:
 @dataclasses.dataclass
 class Tables:
     pulse_ints: torch.Tensor  # (pulses, 5) int32, 6 with shapes
-    pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 2 that wind
+    pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 3 with flow
     sample_ints: torch.Tensor  # (samples, 3) int32
-    sample_times: torch.Tensor  # (samples, 2), 3 with those that wind
+    sample_times: torch.Tensor  # (samples, 2), 4 with flow
     factors: torch.Tensor  # (samples,) complex128: what a sample is multiplied by
     phased: bool
     states: int
@@ -239,6 +242,8 @@ class Tables:
     winding: float = 0.0
     #: How far off resonance each shape is played, in Hz.
     offsets: tuple[float, ...] = (0.0,)
+    #: With flow: one over what a voxel measures along it, in 1/m, or zero.
+    washout: float = 0.0
 
     def __post_init__(self) -> None:
         self._on: dict = {}
@@ -378,6 +383,7 @@ def _tables(
     pools: bool = False,
     links: Links | None = None,
     flow: float | None = None,
+    washout: float = 0.0,
 ) -> Tables:
     if states < 1:
         raise ValueError("at least one order is needed")
@@ -576,7 +582,7 @@ def _tables(
             values[-1].append(0.0 if shape is None else shapes[shape].deposit)
         if winds:
             turns = (flow or 0.0) * p["dt"], p.get("moment", 0.0)
-            values[-1] += [v / (2 * math.pi) for v in turns]
+            values[-1] += [v / (2 * math.pi) for v in turns] + [washout * p["dt"]]
         first, before = end, p
 
     def lapse(sample: dict) -> tuple[float, ...]:
@@ -612,7 +618,10 @@ def _tables(
         torch.tensor(ints, dtype=torch.int32),
         torch.tensor(values, dtype=torch.float32),
         torch.tensor(sample_ints, dtype=torch.int32),
-        torch.tensor([[s["time"], *lapse(s)] for s in samples], dtype=torch.float32),
+        torch.tensor(
+            [[s["time"], *lapse(s)] + [washout * s["time"]] * winds for s in samples],
+            dtype=torch.float32,
+        ),
         torch.tensor([s["factor"] for s in samples], dtype=torch.complex128),
         phased,
         states,
@@ -622,6 +631,7 @@ def _tables(
         links,
         flow or 0.0,
         tuple(s.offset_hz for s in shapes) or (0.0,),
+        washout,
     )
 
 
