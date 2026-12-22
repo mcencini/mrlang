@@ -33,11 +33,6 @@ def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
     )
 
 
-#: What an operator object caches about itself.  A modified copy (an adjoint,
-#: a slab) must not inherit any of it.
-_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole")
-
-
 class Emitter:
     """Collects the MLIR lines of one operator and the weights it refers to."""
 
@@ -71,6 +66,11 @@ class Emitter:
         self._n += 1
         self.lines.append(f"  {name} = {text}")
         return name
+
+
+#: What an operator derives from itself and keeps: never copied to an operator
+#: made from it (a slab of it would otherwise inherit the plan of the whole).
+_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole")
 
 
 class LinearOperator:

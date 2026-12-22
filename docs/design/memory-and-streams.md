@@ -46,6 +46,11 @@ Three rules follow.
   is above 64 MiB runs in slabs of about 16 MiB even when it would fit whole:
   on an RTX 4060 that was 1.4 to 1.8 times faster at 48 coils of 512 x 512,
   with 32 MiB of working memory in place of 192.
+- **Page-locking in place.** `mr.pin(t)` registers the memory of `t` with the
+  driver where it is (the way bartorch does) and releases it when `t` is
+  collected; a page-locked copy is the fallback. On the RTX 4060 laptop:
+  6 to 19 ms for 96 MiB against 108 ms for the copy, and transfers at the
+  same 11 GB/s.
 - **Solvers share the budget.** Each solver declares its vectors
   (`mr.reserve(like, vectors)`: four for conjugate gradients); they come out
   of the budget of every operator applied inside, `budget=` included. Free
@@ -61,8 +66,6 @@ Three rules follow.
 - PyTorch operators (`TorchOp`) are not split.
 - The memory FINUFFT and cuFINUFFT take for their own grids is not in the
   estimate of a slab.
-- Host memory is page-locked by copying (`mr.pin`). bartorch registers
-  existing memory in place, which avoids the copy.
 - The two thresholds for small slabs on a card come from one card; they
   should be measured per device.
 - The fixed cost of a slab (about 0.15 ms on the RTX 4060) is mostly Python.

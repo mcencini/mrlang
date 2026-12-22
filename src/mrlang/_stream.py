@@ -29,6 +29,7 @@ import contextvars
 import dataclasses
 import math
 import os
+import weakref
 
 import torch
 
@@ -161,10 +162,37 @@ def release(op: LinearOperator) -> None:
         split.cache.clear()
 
 
-def pin(t: torch.Tensor) -> torch.Tensor:
+def _unregister(ptr: int, storage) -> None:
+    try:
+        torch.cuda.cudart().cudaHostUnregister(ptr)
+    except Exception:  # the driver is gone already (interpreter exit)
+        pass
+    del storage  # held until here, so the memory outlives its registration
+
+
+def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     """``t`` in page-locked host memory, which the card can read while it
-    computes (a copy, unless it is page-locked already)."""
-    return t if t.is_pinned() or t.device.type != "cpu" else t.pin_memory()
+    computes.
+
+    The memory of ``t`` is page-locked where it is, without a copy, and
+    released when ``t`` is collected (on an RTX 4060 laptop: 6 to 19 ms for
+    96 MiB, against 108 ms for a page-locked copy).  Where that is refused,
+    or with ``copy=True``, a page-locked copy is returned instead.
+    """
+    if t.device.type != "cpu" or t.is_pinned() or not torch.cuda.is_available():
+        return t  # nothing to lock it for without a card
+    if not copy and t.is_contiguous() and t.numel():
+        try:
+            ptr = t.data_ptr()
+            code = torch.cuda.cudart().cudaHostRegister(
+                ptr, t.numel() * t.element_size(), 0
+            )
+            if int(code) == 0:
+                weakref.finalize(t, _unregister, ptr, t.untyped_storage())
+                return t
+        except Exception:
+            pass
+    return t.pin_memory()
 
 
 def free_memory(device: torch.device) -> int:

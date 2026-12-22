@@ -1111,15 +1111,39 @@ def test_solver_vectors_come_out_of_the_operator_budget():
     assert rel(got, want) < 1e-5
 
 
-def test_a_slab_does_not_reuse_the_split_of_the_operator_it_is_cut_from():
-    """Coil maps that ran on their own first (as a step of an unfused product)
-    remember how they split; a slab of the product must not take that over."""
-    g = torch.Generator().manual_seed(7)
-    maps = torch.randn(4, 8, 8, dtype=torch.complex64, generator=g)
-    x = torch.randn(8, 8, dtype=torch.complex64, generator=g)
-    traj = (torch.rand(30, 2, generator=g) - 0.5) * 8
-    A = mr.NUFFT(traj, maps.shape) @ mr.Coils(maps, (8, 8))
-    whole = A(x)
-    for slab in (1, 2):
-        with mr.memory(slab=slab):
-            assert rel(A(x), whole) < 1e-5
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_pin_locks_host_memory_where_it_is():
+    import gc
+
+    a = torch.randn(1 << 16, dtype=torch.complex64)
+    ptr = a.data_ptr()
+    b = mr.pin(a)
+    assert b is a and a.is_pinned() and a.data_ptr() == ptr
+    assert mr.pin(a) is a  # once
+    on_card = a.to("cuda", non_blocking=True)
+    assert torch.equal(on_card.cpu(), a)
+    view = a[:16]
+    keep = view.clone()
+    del a, b, on_card
+    gc.collect()
+    assert torch.equal(view, keep) and not view.is_pinned()  # released, still valid
+    c = mr.pin(torch.randn(64, dtype=torch.complex64), copy=True)
+    assert c.is_pinned()
+    odd = torch.randn(8, 8, dtype=torch.complex64)[:, ::2]
+    assert mr.pin(odd).is_pinned()  # not contiguous: a page-locked copy
+
+
+def test_slabs_after_the_operator_ran_whole():
+    """An operator that has run whole keeps a plan; its slabs must not
+    inherit it (they once did, and every slab but the first was wrong)."""
+    g = torch.Generator().manual_seed(106)
+    nc, n, m = 6, 24, 500
+    traj = (torch.rand(m, 2, generator=g) - 0.5) * n
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    E = mr.NUFFT(traj, (nc, n, n)) @ mr.Coils(maps, (n, n))
+    want, normal = E(x), E.N(x)
+    with mr.memory(slab=3):
+        assert rel(E(x), want) < 1e-5
+        assert rel(E.N(x), normal) < 1e-5
+        assert rel(E.H(want), E.H(want.clone())) < 1e-6
