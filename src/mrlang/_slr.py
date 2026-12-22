@@ -828,3 +828,56 @@ def design_recursive_slr(
 
     keep = slice(left, left + shape.size)
     return rf[keep], (rf_ref[keep] if spin_echo else None)
+
+
+# B1-selective pulses: pypulseqpp's ``design_b1_selective``, after SigPy's
+# ``sigpy.mri.rf.b1sel``.
+
+
+def design_b1_selective(
+    beta, dwell: float, centre_hz: float, *, split_and_reflect=True
+):
+    """Return the sign pattern and frequency sweep (Hz) of a B1-selective pulse.
+
+    In the frame tilted onto the RF field, the constant-magnitude RF plays
+    the part of a gradient -- its strength is the local B1 -- and the
+    frequency sweep plays the part of the RF, so a filter ``beta``, in
+    radians per ``dwell``, modulated to ``centre_hz`` and kept odd, selects
+    that band of B1 (Grissom, Cao and Does, J Magn Reson 242:189, 2014;
+    derived from SigPy's ``sigpy.mri.rf.b1sel``). Split and reflect keeps the
+    selectivity at large tip. Both returned arrays hold ``2 * beta.size``
+    samples: the RF is reversed over the first and last quarter, where the
+    sweep is zero without ``split_and_reflect``.
+
+    Parameters
+    ----------
+    beta : numpy.ndarray
+        The filter to select with, in radians per ``dwell``.
+    dwell : float
+        Sample spacing, in s.
+    centre_hz : float
+        Where the selected band is centred, in Hz.
+    split_and_reflect : bool, default=True
+        Split the sweep and reflect it about the pulse, which keeps the
+        selectivity at large tip.
+
+    Returns
+    -------
+    signs : numpy.ndarray
+        The sign of the constant-magnitude RF, per sample.
+    sweep : numpy.ndarray
+        The frequency sweep, in Hz, per sample.
+    """
+    n = beta.size
+    half = n // 2
+    t = np.arange(n) * dwell - n * dwell / 2
+    carrier = np.exp(2j * np.pi * centre_hz * t)
+    odd = np.imag(beta * carrier - beta[::-1] * np.conj(carrier))
+    outer = (odd[half::-1], odd[n:half:-1])
+    if not split_and_reflect:
+        outer = tuple(0.0 * part for part in outer)
+    sweep = np.concatenate((outer[0], odd, outer[1])) / (
+        2.0 if split_and_reflect else 1.0
+    )
+    signs = np.concatenate((-np.ones(half), np.ones(n), -np.ones(half)))
+    return signs, sweep / (2.0 * np.pi * dwell)

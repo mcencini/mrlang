@@ -333,7 +333,7 @@ What changed in the copy:
 | Root-flip search | `std::thread`, compares peaks as they are | OpenMP; peaks within 1e-9 of each other are a tie and the lower pattern wins |
 | FFT in the search | product on `std::complex` | the product written out on real and imaginary parts: same digits, five times faster with GCC 12 and 13 |
 | gSlider, Hadamard and recursive designs | there | copied (next section) |
-| B1-selective design | there | not copied yet |
+| B1-selective design | there | copied (below) |
 
 The tie rule matters because a set of flips and its complement give a pulse
 and its mirror image in time, whose peaks differ by rounding alone (1e-11
@@ -372,8 +372,7 @@ by their arguments.
 
 Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
 `check_sar` over 10 s and 6 minutes), the equiripple filters, and the other
-pulse families (B1-selective, spectral-spatial, 2-D selective, parallel
-transmit).
+pulse families (spectral-spatial, 2-D selective, parallel transmit).
 
 ## Slabs in sub-slices, and trains with one profile
 
@@ -413,8 +412,19 @@ tried.  In the test helper's simulation the default hyperbolic secant (10 ms,
 the BIR-4 turns by 90 degrees (transverse above 0.98) over the same range.
 For GOIA-WURST the gradient's shape comes back with the pulse.
 
-The B1-selective, spectral-spatial and 2-D selective pulses of pypulseqpp
-build Pulseq events around these designs and are not copied yet.
+`b1_selective(flip, amplitude, center=1.0, width=0.2)` is pypulseqpp's
+`make_b1_selective_pulse` (`_b1_pulses.py`, `design_b1_selective`; after
+SigPy's `b1sel`): constant amplitude, modulated frequency, no gradient.  A
+0.5 rad pulse at 10 µT (94 ms) excites 0.46 to 0.47 at 0.95 to 1.05 of the
+nominal B1, where sin(0.5) is 0.48, and under 0.002 at 0.8 and 1.2.
+`bloch_siegert(amplitude, duration)` is its `make_bloch_siegert_pulse`: at
+0.2 and 0.4 of its amplitude it phases the transverse magnetisation by 0.146
+and 0.58 rad, four times for twice the B1, and tips nothing.  Both equal
+pypulseqpp's to 4e-14.
+
+The spectral-spatial and 2-D selective pulses of pypulseqpp, and its
+B1-selective gSlider and Hadamard pulses, build Pulseq events around these
+designs and are not copied yet.
 
 ## VERSE: trading peak B1 against time
 

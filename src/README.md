@@ -338,7 +338,8 @@ within a peak B1, a gradient and a slew limit, with the path sweep above;
 phased or signed sub-slices and its trains of pulses with one profile, and
 `multiband` modulates a pulse into several slices with peak-lowering phases.
 `adiabatic` gives hyperbolic-secant, WURST, BIR-4 and GOIA-WURST pulses and
-`half_passages` a pair of adiabatic half passages.
+`half_passages` a pair of adiabatic half passages; `b1_selective` excites a
+band of B1 without a gradient and `bloch_siegert` encodes B1 in the phase.
 
 The models predict; the scanner's own checks decide.  See
 `docs/design/gradient-design.md`.

@@ -87,6 +87,8 @@ __all__ = [
     "band_phases",
     "adiabatic",
     "half_passages",
+    "b1_selective",
+    "bloch_siegert",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -2240,3 +2242,136 @@ def half_passages(
     )
     sweep = full[: len(full) // 2]
     return sweep, sweep.flip(0).conj().resolve_conj()
+
+
+#: Filter samples per period of ``centre + width`` in Hz, the highest
+#: frequency a B1-selective design carries (pypulseqpp, ``_b1_pulses.py``).
+_SAMPLES_PER_PERIOD = 32
+
+
+def b1_selective(
+    flip: float,
+    amplitude: float,
+    *,
+    center: float = 1.0,
+    width: float = 0.2,
+    time_bandwidth: float = 4.0,
+    kind: str = "st",
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    split_and_reflect: bool = True,
+    dt: float = 1e-6,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A pulse that excites a band of B1 amplitudes, with no gradient
+    (Grissom, Cao and Does, J Magn Reson 242:189, 2014).
+
+    pypulseqpp's ``make_b1_selective_pulse`` (``_b1_pulses.py``,
+    ``design_b1_selective`` in ``_slr.py``; after SigPy's
+    ``sigpy.mri.rf.b1sel``).  The pulse has a constant amplitude and a
+    modulated frequency: in the frame tilted onto the RF field the local B1
+    is the resonance frequency and the frequency modulation is the drive, as
+    position and RF are under a gradient.
+
+    Parameters
+    ----------
+    flip : float
+        Flip angle inside the band, in rad.
+    amplitude : float
+        Nominal B1 of the transmitter, in tesla: the pulse's amplitude.
+    center, width : float
+        Centre and width of the selected band, as fractions of ``amplitude``.
+    time_bandwidth, kind, passband_ripple, stopband_ripple
+        Of the selecting filter, as in `slr`.
+    split_and_reflect : bool
+        Split the sweep and reflect it about the pulse's centre, which keeps
+        the selection at large flips.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex, in tesla; about
+    ``2 * time_bandwidth / (width * amplitude * gamma)`` seconds long.
+    """
+    import numpy as np
+
+    from . import _slr
+
+    if not 0.0 < width < 2.0 * center:
+        raise ValueError(
+            "the band has a positive width and stays above zero B1: "
+            "center > width / 2"
+        )
+    peak = amplitude * gamma
+    centre_hz, width_hz = center * peak, width * peak
+    step = dt * max(
+        1, math.floor(1.0 / (_SAMPLES_PER_PERIOD * (centre_hz + width_hz)) / dt)
+    )
+    n = 2 * math.ceil(time_bandwidth / width_hz / step / 2)
+    _, d1, d2 = _slr._calc_ripples(kind, passband_ripple, stopband_ripple)
+    signs, sweep = _slr.design_b1_selective(
+        flip * _slr._least_squares(n, time_bandwidth, d1, d2),
+        step,
+        centre_hz,
+        split_and_reflect=split_and_reflect,
+    )
+    total = signs.size * step
+    times = (np.arange(round(total / dt)) + 0.5) * dt
+    sweep = np.interp(times, (np.arange(signs.size) + 0.5) * step, sweep)
+    reversed_ = (times < total / 4) | (times >= 3 * total / 4)
+    signal = (
+        amplitude
+        * np.where(reversed_, -1.0, 1.0)
+        * np.exp(2j * np.pi * np.cumsum(sweep) * dt)
+    )
+    return torch.as_tensor(signal).to(dtype)
+
+
+def bloch_siegert(
+    amplitude: float,
+    duration: float,
+    *,
+    k: float = 42.0,
+    frequency_sign: int = 1,
+    dt: float = 1e-6,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """An adiabatic Bloch-Siegert encoding pulse (Khalighi, Rutt and Kerr,
+    MRM 70:829, 2013).
+
+    pypulseqpp's ``make_bloch_siegert_pulse`` (after SigPy's
+    ``bloch_siegert_fm``): constant amplitude, the frequency swept towards
+    resonance and away again.  It leaves the longitudinal magnetisation and
+    gives the transverse one a phase that grows with the square of B1; two
+    acquisitions with opposite ``frequency_sign`` map B1 from their phase
+    difference.
+
+    Parameters
+    ----------
+    amplitude : float
+        B1 of the pulse, in tesla.
+    duration : float
+        In seconds; rounded to an even number of samples.
+    k : float
+        Sweep parameter: larger values keep the pulse further off resonance.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex, in tesla.
+    """
+    peak = amplitude * gamma
+    rate = 2.0 * math.pi * peak
+    n = 2 * round(duration / dt / 2)
+    t = (torch.arange(n // 2, dtype=torch.float64) + 0.5) * dt
+    reach = rate / k * t
+    if n < 2 or float(reach[-1]) >= 1.0:
+        raise ValueError(
+            "the sweep reaches resonance within the pulse: raise k, or shorten "
+            "the pulse or lower its amplitude"
+        )
+    sweep = rate / torch.sqrt((1.0 - reach) ** -2 - 1.0)
+    sweep = torch.cat([sweep, sweep.flip(0)])
+    sign = (frequency_sign > 0) - (frequency_sign < 0)
+    phase = sign * torch.cumsum(sweep, 0) * dt
+    return (amplitude * torch.polar(torch.ones_like(phase), phase)).to(dtype)

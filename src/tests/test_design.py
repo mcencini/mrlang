@@ -1487,3 +1487,71 @@ def test_half_passages_mirror_each_other():
         assert float((2.0 * alpha.conj() * beta).abs()) > 0.97
     with pytest.raises(ValueError, match="'hypsec' or 'wurst'"):
         mr.design.half_passages(4e-3, kind="bir4")
+
+
+def test_b1_selective_pulse_excites_a_band_of_b1():
+    dt = 4e-6
+    b1 = mr.design.b1_selective(0.5, 10e-6, dt=dt)
+    # Constant amplitude: the frequency does the selecting.
+    assert torch.allclose(b1.abs(), torch.full((len(b1),), 10e-6, dtype=torch.float64))
+    on_resonance = torch.zeros(1, dtype=torch.float64)
+    excited = {}
+    for scale in (0.6, 0.8, 0.95, 1.0, 1.05, 1.2, 1.4):
+        alpha, beta = spinors(scale * b1, dt, on_resonance)
+        excited[scale] = float((2.0 * alpha.conj() * beta).abs())
+    # The band is 0.9 to 1.1 of the nominal B1: sin(0.5) = 0.479 inside.
+    for scale in (0.95, 1.0, 1.05):
+        assert excited[scale] == pytest.approx(math.sin(0.5), abs=0.02)
+    for scale in (0.6, 0.8, 1.2, 1.4):
+        assert excited[scale] < 0.003
+    with pytest.raises(ValueError, match="above zero B1"):
+        mr.design.b1_selective(0.5, 10e-6, center=0.1, width=0.3)
+
+
+def test_bloch_siegert_pulse_leaves_mz_and_phases_by_b1_squared():
+    dt = 4e-6
+    plus = mr.design.bloch_siegert(10e-6, 6e-3, dt=dt)
+    minus = mr.design.bloch_siegert(10e-6, 6e-3, dt=dt, frequency_sign=-1)
+    assert plus.shape == (1500,) and torch.equal(minus, plus.conj())
+    on_resonance = torch.zeros(1, dtype=torch.float64)
+    phases = []
+    for scale in (0.2, 0.4, 1.0):
+        alpha, beta = spinors(scale * plus, dt, on_resonance)
+        # Nothing is tipped.
+        assert float(beta.abs()) < 0.02
+        # Transverse magnetisation is turned by the phase of alpha squared.
+        phases.append(float(torch.angle(alpha**2)))
+    # 0.146 and 0.58 rad: four times the phase at twice the B1.  (At the
+    # full amplitude it is 3.4 rad, past the wrap.)
+    assert phases[0] == pytest.approx(0.146, abs=0.005)
+    assert phases[0] / phases[1] == pytest.approx(0.25, abs=0.01)
+    with pytest.raises(ValueError, match="reaches resonance"):
+        mr.design.bloch_siegert(80e-6, 6e-3, dt=dt)
+
+
+def test_b1_pulses_are_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    event = pp.make_b1_selective_pulse(
+        flip_angle=math.pi / 2.0,
+        amplitude=15e-6,
+        passband_center=1.2,
+        passband_width=0.3,
+        time_bw_product=6.0,
+        pulse_type="ex",
+        dwell=2e-6,
+    )
+    b1 = mr.design.b1_selective(
+        math.pi / 2.0,
+        15e-6,
+        center=1.2,
+        width=0.3,
+        time_bandwidth=6.0,
+        kind="ex",
+        dt=2e-6,
+    )
+    reference = torch.as_tensor(event.signal) / mr.design.GAMMA
+    assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
+    event = pp.make_bloch_siegert_pulse(10e-6, 6e-3, dwell=4e-6, frequency_sign=-1)
+    b1 = mr.design.bloch_siegert(10e-6, 6e-3, dt=4e-6, frequency_sign=-1)
+    reference = torch.as_tensor(event.signal) / mr.design.GAMMA
+    assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
