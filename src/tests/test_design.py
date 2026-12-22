@@ -1337,3 +1337,71 @@ def test_what_is_not_a_slab_pulse():
         mr.design.hadamard(1.0, 3, 0, duration=4e-3, dt=4e-6)
     with pytest.raises(ValueError, match="narrower than their transitions"):
         mr.design.gslider(1.0, 8, 0, duration=4e-3, dt=4e-6, time_bandwidth=8.0)
+
+
+def test_multiband_excites_a_slice_at_each_band():
+    dt = 4e-6
+    b1 = mr.design.slr(0.3, duration=3e-3, dt=dt, time_bandwidth=4.0)
+    pulse, offsets, weights = mr.design.multiband(b1, dt, 3, 4000.0)
+    assert offsets.tolist() == [-4000.0, 0.0, 4000.0]
+    assert torch.allclose(weights, torch.ones(3, dtype=torch.complex128))
+    # Each band gets the single pulse's excitation; between them, nothing.
+    at = torch.tensor([-4000.0, 0.0, 4000.0, -2000.0, 2000.0], dtype=torch.float64)
+    alpha, beta = spinors(pulse, dt, at)
+    transverse = (2.0 * alpha.conj() * beta).abs()
+    assert float((transverse[:3] - math.sin(0.3)).abs().max()) < 0.01
+    assert float(transverse[3:].max()) < 0.01
+    # An even count keeps 0 Hz and puts the unpaired band above it.
+    _, offsets, _ = mr.design.multiband(b1, dt, 4, 1000.0)
+    assert offsets.tolist() == [-1000.0, 0.0, 1000.0, 2000.0]
+    # Half the power in the sidebands: amplitudes of 0.707.
+    _, _, weights = mr.design.multiband(b1, dt, 3, 4000.0, sideband_power=0.5)
+    assert torch.allclose(
+        weights.abs(), torch.tensor([0.5**0.5, 1.0, 0.5**0.5]).double()
+    )
+
+
+def test_band_phases_lower_the_peak():
+    dt = 4e-6
+    b1 = mr.design.slr(0.3, duration=3e-3, dt=dt, time_bandwidth=4.0)
+    single = float(b1.abs().max())
+    peaks = {}
+    for schedule in (None, "quadratic", "wong", "malik"):
+        pulse, _, _ = mr.design.multiband(b1, dt, 8, 1500.0, phases=schedule)
+        peaks[schedule] = float(pulse.abs().max()) / single
+    # 7.3 times the single band's peak in phase; 3.9, 3.2 and 4.0 with phases.
+    assert peaks[None] > 7.0
+    assert peaks["wong"] < peaks["quadratic"] < 4.0 and peaks["malik"] < 4.1
+    # Malik's phases are Hermitian: with symmetric bands the modulation is real.
+    pulse, _, _ = mr.design.multiband(
+        b1.real.to(torch.complex128), dt, 5, 1500.0, phases="malik"
+    )
+    assert float(pulse.imag.abs().max()) < 1e-12 * float(pulse.abs().max())
+    assert mr.design.band_phases(4, "malik").tolist() == [0.0, math.pi, math.pi, 0.0]
+    with pytest.raises(ValueError, match="tabulated for 3 to 16"):
+        mr.design.band_phases(2, "wong")
+    with pytest.raises(ValueError, match="one value per band"):
+        mr.design.band_phases(3, "other")
+    with pytest.raises(ValueError, match="positive spacing"):
+        mr.design.multiband(b1, dt, 2, 0.0)
+    with pytest.raises(ValueError, match="one per band"):
+        mr.design.multiband(b1, dt, 3, 1000.0, sideband_power=[1.0, 1.0])
+
+
+def test_multiband_is_pypulseqpps():
+    pytest.importorskip("pypulseqpp")
+    from pypulseqpp import _rf_pulses
+
+    dt = 4e-6
+    b1 = mr.design.slr(0.3, duration=3e-3, dt=dt, time_bandwidth=4.0)
+    time = (torch.arange(750, dtype=torch.float64) + 0.5) * dt
+    for bands, phases, power in ((2, None, 1.0), (5, "wong", 0.5), (6, "malik", 1.0)):
+        offsets = torch.as_tensor(_rf_pulses._band_offsets(bands, 1500.0))
+        weights = torch.as_tensor(_rf_pulses._band_weights(bands, power, phases))
+        turns = torch.exp(2j * math.pi * offsets[:, None] * time)
+        theirs = b1 * (weights[:, None] * turns).sum(dim=0)
+        ours, at, by = mr.design.multiband(
+            b1, dt, bands, 1500.0, sideband_power=power, phases=phases
+        )
+        assert torch.allclose(ours, theirs, rtol=1e-12, atol=1e-20)
+        assert torch.equal(at, offsets) and torch.allclose(by, weights)

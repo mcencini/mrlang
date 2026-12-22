@@ -372,8 +372,8 @@ by their arguments.
 
 Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
 `check_sar` over 10 s and 6 minutes), the equiripple filters, and the other
-pulse families (B1-selective, multiband, spectral-spatial, adiabatic,
-parallel transmit).
+pulse families (B1-selective, spectral-spatial, adiabatic, parallel
+transmit).
 
 ## Slabs in sub-slices, and trains with one profile
 
@@ -394,9 +394,17 @@ train = mr.design.recursive_slr(5, duration=4e-3, dt=4e-6)           # (5, 1000)
 | `recursive_slr` | `design_recursive_slr`, `make_recursive_slr_pulses` | 24 trains equal to 2e-8; five pulses each excite 0.447 (1 / sqrt 5) of the magnetisation within 0.015 across the slice |
 
 SciPy's `hilbert` and `hadamard` are written out in NumPy (`_analytic`,
-`_hadamard`).  The B1-selective, multiband, spectral-spatial and 2-D
-selective pulses of pypulseqpp build Pulseq events around these designs and
-are not copied yet.
+`_hadamard`).
+
+`multiband(b1, dt, bands, spacing, phases="wong")` is pypulseqpp's
+`make_sms_pulse` with its phase schedules (`_band_phases.py`; Wong's and
+Malik's tables through SigPy): one pulse modulated into equally spaced
+bands, equal to pypulseqpp's to 5e-16.  Eight bands in phase peak at 7.3
+times the single band; with the quadratic, Wong's and Malik's phases at 3.9,
+3.2 and 4.0 times.
+
+The B1-selective, spectral-spatial and 2-D selective pulses of pypulseqpp
+build Pulseq events around these designs and are not copied yet.
 
 ## VERSE: trading peak B1 against time
 

@@ -335,7 +335,8 @@ reshapes a pulse and its gradient together (VERSE) into the shortest pair
 within a peak B1, a gradient and a slew limit, with the path sweep above;
 `verse` plays a pulse under a gradient you give.
 `gslider`, `hadamard` and `recursive_slr` are pypulseqpp's slab pulses with
-phased or signed sub-slices and its trains of pulses with one profile.
+phased or signed sub-slices and its trains of pulses with one profile, and
+`multiband` modulates a pulse into several slices with peak-lowering phases.
 
 The models predict; the scanner's own checks decide.  See
 `docs/design/gradient-design.md`.

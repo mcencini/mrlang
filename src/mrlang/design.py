@@ -83,6 +83,8 @@ __all__ = [
     "gslider",
     "hadamard",
     "recursive_slr",
+    "multiband",
+    "band_phases",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -1881,3 +1883,154 @@ def recursive_slr(
     if not spin_echo:
         return train
     return train, _played(_slr._resampled(refocusing, samples), dt, gamma, dtype)
+
+
+# Per-band phases that lower a multiband pulse's peak: pypulseqpp's
+# ``_band_phases.py``, whose two tables are transcribed from SigPy's
+# ``sigpy.mri.rf.multiband.mb_phs_tab`` (BSD 3-Clause, third_party/SigPy):
+# Wong's optimised phases (ISMRM 2012, p. 2209) and Malik's Hermitian ones
+# (ISMRM 2015, p. 2398).
+# fmt: off
+_WONG = {
+    3: (0.0, 0.73, 4.602),
+    4: (0.0, 3.875, 5.94, 6.197),
+    5: (0.0, 3.778, 5.335, 0.872, 0.471),
+    6: (0.0, 2.005, 1.674, 5.012, 5.736, 4.123),
+    7: (0.0, 3.002, 5.998, 5.909, 2.624, 2.528, 2.44),
+    8: (0.0, 1.036, 3.414, 3.778, 3.215, 1.756, 4.555, 2.467),
+    9: (0.0, 1.25, 1.783, 3.558, 0.739, 3.319, 1.296, 0.521, 5.332),
+    10: (0.0, 4.418, 2.36, 0.677, 2.253, 3.472, 3.04, 3.974, 1.192, 2.51),
+    11: (0.0, 5.041, 4.285, 3.001, 5.765, 4.295, 0.056, 4.213, 6.04, 1.078, 2.759),
+    12: (0.0, 2.755, 5.491, 4.447, 0.231, 2.499, 3.539, 2.931, 2.759, 5.376, 4.554,
+         3.479),
+    13: (0.0, 0.603, 0.009, 4.179, 4.361, 4.837, 0.816, 5.995, 4.15, 0.417, 1.52, 4.517,
+         1.729),
+    14: (0.0, 3.997, 0.83, 5.712, 3.838, 0.084, 1.685, 5.328, 0.237, 0.506, 1.356,
+         4.025, 4.483, 4.084),
+    15: (0.0, 4.126, 2.266, 0.957, 4.603, 0.815, 3.475, 0.977, 1.449, 1.192, 0.148,
+         0.939, 2.531, 3.612, 4.801),
+    16: (0.0, 4.359, 3.51, 4.41, 1.75, 3.357, 2.061, 5.948, 3.0, 2.822, 0.627, 2.768,
+         3.875, 4.173, 4.224, 5.941),
+}
+
+_MALIK = {
+    4: (0.0, math.pi, math.pi, 0.0),
+    5: (0.0, 0.0, math.pi, 0.0, 0.0),
+    6: (1.691, 2.812, 1.157, -1.157, -2.812, -1.691),
+    7: (2.582, -0.562, 0.102, 0.0, -0.102, 0.562, -2.582),
+    8: (2.112, 0.22, 1.464, 1.992, -1.992, -1.464, -0.22, -2.112),
+    9: (0.479, -2.667, -0.646, -0.419, 0.0, 0.419, 0.646, 2.667, -0.479),
+    10: (1.683, -2.395, 2.913, 0.304, 0.737, -0.737, -0.304, -2.913, 2.395, -1.683),
+    11: (1.405, 0.887, -1.854, 0.07, -1.494, 0.0, 1.494, -0.07, 1.854, -0.887, -1.405),
+    12: (1.729, 0.444, 0.722, 2.19, -2.196, 0.984, -0.984, 2.196, -2.19, -0.722, -0.444,
+         -1.729),
+}
+# fmt: on
+
+_BAND_PHASES = {"wong": _WONG, "malik": _MALIK}
+
+
+def band_phases(bands: int, schedule: str) -> torch.Tensor:
+    """One phase per band of a multiband pulse, in rad, lowest frequency
+    first (pypulseqpp, ``band_phases``).
+
+    Bands in phase peak together at the pulse's centre, so the peak grows with
+    their number.  ``"quadratic"`` is ``3.4 / N`` times the squared distance
+    from the centre band (Grissom's closed form), ``"wong"`` a table of
+    optimised phases for 3 to 16 bands, ``"malik"`` Hermitian phases for 4 to
+    12 bands: opposite bands carry opposite phases, so the modulation of
+    symmetric bands is real.
+    """
+    if schedule == "quadratic":
+        position = torch.arange(bands, dtype=torch.float64) - (bands - 1) / 2.0
+        return (3.4 / bands) * position**2
+    table = _BAND_PHASES.get(schedule)
+    if table is None:
+        raise ValueError(
+            "phases are 'quadratic', 'wong', 'malik' or one value per band, "
+            f"not {schedule!r}"
+        )
+    if bands not in table:
+        raise ValueError(
+            f"{schedule!r} phases are tabulated for {min(table)} to {max(table)} "
+            f"bands, not {bands}"
+        )
+    return torch.tensor(table[bands], dtype=torch.float64)
+
+
+def multiband(
+    b1,
+    dt: float,
+    bands: int,
+    spacing: float,
+    *,
+    sideband_power=1.0,
+    phases=None,
+):
+    """One pulse modulated into equally spaced bands (simultaneous
+    multi-slice excitation).
+
+    pypulseqpp's ``make_sms_pulse`` (``_rf_pulses.py``): the pulse is
+    multiplied by ``sum(weights * exp(2j pi offsets t))`` with ``t`` counted
+    from the start of the pulse, at its samples' centres.  The bands include
+    0 Hz; for an even count the unpaired band is at a positive frequency.
+
+    Parameters
+    ----------
+    b1 : tensor ``(samples,)``
+        The pulse of one band.
+    dt : float
+        Its raster, in seconds.
+    bands : int
+        Number of bands, the one on resonance included.
+    spacing : float
+        Between neighbouring bands, in Hz: the slices' distance times
+        ``gamma`` times the selection gradient.
+    sideband_power : float or one per band
+        Power relative to the band on resonance; amplitudes are its square
+        roots.
+    phases : ``"quadratic"``, ``"wong"``, ``"malik"``, one value per band, or None
+        Phase of each band in rad, lowest frequency first, or a schedule that
+        lowers the peak (`band_phases`); in phase by default.
+
+    Returns
+    -------
+    pulse : tensor ``(samples,)``, complex
+    offsets : tensor ``(bands,)``, in Hz
+    weights : tensor ``(bands,)``, complex
+    """
+    pulse = torch.as_tensor(b1)
+    kind = pulse.dtype if pulse.is_complex() else torch.complex128
+    pulse = pulse.to(kind)
+    bands = int(bands)
+    if bands < 1:
+        raise ValueError("a pulse has at least one band")
+    if not spacing > 0.0 and bands > 1:
+        raise ValueError("bands are a positive spacing apart")
+    real = pulse.real.dtype
+    # An even count cannot be symmetric and include zero: the unmatched band
+    # goes to the positive side.
+    offsets = torch.arange(-((bands - 1) // 2), bands // 2 + 1, dtype=real) * spacing
+    if isinstance(sideband_power, int | float):
+        powers = torch.full((bands,), float(sideband_power), dtype=real)
+        powers[(bands - 1) // 2] = 1.0
+    else:
+        powers = torch.as_tensor(sideband_power, dtype=real)
+        if powers.shape != (bands,):
+            raise ValueError("the sidebands' power is one number, or one per band")
+    if not bool(torch.isfinite(powers).all()) or bool((powers < 0).any()):
+        raise ValueError("the bands' powers are finite and not negative")
+    if phases is None:
+        phase = torch.zeros(bands, dtype=real)
+    elif isinstance(phases, str):
+        phase = band_phases(bands, phases).to(real)
+    else:
+        phase = torch.as_tensor(phases, dtype=real)
+        if phase.shape != (bands,):
+            raise ValueError("phases are a schedule's name or one value per band")
+    weights = torch.polar(powers.sqrt(), phase)
+    time = (torch.arange(len(pulse), dtype=real) + 0.5) * dt
+    turns = torch.polar(
+        torch.ones((), dtype=real), 2.0 * math.pi * offsets[:, None] * time
+    )
+    return pulse * (weights[:, None] * turns).sum(dim=0), offsets, weights
