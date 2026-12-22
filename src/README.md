@@ -395,6 +395,9 @@ b1 = mr.design.small_tip(             # (channels, samples), tesla
     regularization=30.0,              # the pulse's power against the error
 )
 weights = mr.design.rf_shim(maps, mask, target=1.0)   # (channels,)
+pulse = mr.design.spokes(             # slice-selective, flip evened over the channels
+    flip, maps, fov, thickness, max_grad=40e-3, max_slew=150.0, count=3)
+pulse.b1, pulse.gradient              # (channels, samples) T, (samples, 3) T/m
 ```
 
 `small_tip` is `mr.cg` on the small-tip response of `mr.spinors`: the

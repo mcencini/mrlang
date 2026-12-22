@@ -1,5 +1,5 @@
 """Pulses designed against maps: small-tip pulses on any gradient, for one
-transmit channel or several, and static shims.
+transmit channel or several, static shims, and spokes.
 
 The design of pypulseqpp's parallel-transmit tools
 (``src/pypulseqpp/_ptx.py`` and ``src/cpp/bindings/ptx.cpp``, which follow
@@ -18,13 +18,15 @@ mrlang instead of copied:
   it.
 * the solver: ``mr.cg`` on the normal equations.
 
-A static shim has one unknown per channel, so its least squares is a small
-dense system solved directly (``torch.linalg``), as in pypulseqpp.
+A static shim has one unknown per channel and a spokes pulse one per
+channel and spoke, so their least squares are small dense systems solved
+directly (``torch.linalg``), as in pypulseqpp.
 """
 
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 
@@ -323,3 +325,311 @@ def _magnitude_fit(columns, magnitude, seed, ridge, tolerance, rounds):
         if settled:
             break
     return weights, wanted
+
+
+def _spoke_columns(fields, places, where):
+    """``spoke_columns``: ``S[c, s] exp(-2 pi i x_s . k_j)``, spoke-major:
+    column ``j * channels + c``."""
+    turn = torch.exp(-2j * math.pi * (places @ where.T))  # (positions, spokes)
+    columns = turn[:, :, None] * fields.T[:, None, :]
+    return columns.reshape(places.shape[0], -1)
+
+
+def _choose_spokes(fields, places, magnitude, candidates, count, ridge, tolerance):
+    """The greedy search of pypulseqpp's ``ptx.spokes``
+    (``src/cpp/bindings/ptx.cpp``; Grissom et al., Magn Reson Med 68:1553,
+    2012): from one spoke at the centre of k-space, add the candidate whose
+    own least-squares fit to what is left is largest, alternately before and
+    after the spokes already chosen, refitting all weights by magnitude
+    least squares each time.  Returns the spokes in play order ``(count, 2)``
+    and their weights ``(channels, count)``.
+    """
+    channels, positions = fields.shape
+    chosen = [torch.zeros(2, dtype=torch.float64)]
+    taken = torch.zeros(len(candidates), dtype=torch.bool)
+    seed = torch.ones(positions, dtype=torch.complex128)
+    # Every candidate has the same normal matrix, its phasors having size 1.
+    normal = fields.conj() @ fields.T
+    mean = float(normal.diagonal().real.sum()) / channels
+    normal = normal + 1e-12 * max(mean, 1e-300) * torch.eye(channels)
+    round_ = 0
+    while True:
+        columns = _spoke_columns(fields, places, torch.stack(chosen))
+        weights, wanted = _magnitude_fit(
+            columns, magnitude, seed, ridge, tolerance, 100
+        )
+        seed = wanted
+        if len(chosen) == count:
+            break
+        left = wanted - columns @ weights
+        factor, info = torch.linalg.cholesky_ex(normal)
+        if int(info) != 0:
+            raise ValueError("the normal equations are not positive definite")
+        score = torch.full((len(candidates),), -1.0, dtype=torch.float64)
+        # About 32 MiB of phasors at a time.
+        chunk = max(1, 2_000_000 // positions)
+        for start in range(0, len(candidates), chunk):
+            some = candidates[start : start + chunk]
+            turn = torch.exp(2j * math.pi * (some @ places.T))  # conjugated
+            carried = (turn * left) @ fields.conj().T  # (candidates, channels)
+            fit = torch.cholesky_solve(carried.T.contiguous(), factor)
+            score[start : start + chunk] = torch.linalg.vector_norm(fit, dim=0)
+        score[taken] = -1.0
+        best = int(torch.argmax(score))
+        taken[best] = True
+        # Alternate ends, so the trajectory grows outward from the centre.
+        if round_ % 2:
+            chosen.append(candidates[best])
+        else:
+            chosen.insert(0, candidates[best])
+        round_ += 1
+    return torch.stack(chosen), weights.reshape(count, channels).T.contiguous()
+
+
+def _shortest_trapezoid(area, max_grad, max_slew, raster):
+    """PyPulseq's ``calculate_shortest_params_for_area``
+    (``pypulseq/make_trapezoid.py``): amplitude, ramp and flat time of the
+    shortest trapezoid of an area on the raster, the two ramps alike."""
+    rise = max(math.ceil(math.sqrt(abs(area) / max_slew) / raster) * raster, raster)
+    amplitude = area / rise
+    whole = rise
+    if abs(amplitude) > max_grad + 1e-9:  # in Hz/m, PyPulseq's eps
+        whole = math.ceil(abs(area) / max_grad / raster) * raster
+        amplitude = area / whole
+        rise = max(math.ceil(abs(amplitude) / max_slew / raster) * raster, raster)
+    return amplitude, rise, whole - rise
+
+
+class Spokes(NamedTuple):
+    """What :func:`spokes` returns."""
+
+    #: One waveform per channel ``(channels, samples)``, in tesla, on the
+    #: pulse's raster.
+    b1: torch.Tensor
+    #: The gradient at the middle of each sample of the pulse ``(samples,
+    #: 3)``, in T/m: the two in-plane axes with the blips, then the slice
+    #: axis with its lobes of alternating sign.
+    gradient: torch.Tensor
+    #: The same gradient as corner points, for the three axes: times in
+    #: seconds from the pulse's start and the amplitude at each, in T/m.  An
+    #: in-plane axis without blips has one point.
+    corners: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    #: Where the spokes stand in excitation k-space ``(count, 2)``, in
+    #: cycles/m and in the order played.
+    kspace: torch.Tensor
+    #: The weight of each channel on each spoke ``(channels, count)``, in
+    #: radians.
+    weights: torch.Tensor
+    #: Areas in T s/m, per axis, of what must follow the pulse: the way back
+    #: to the centre of k-space in plane, and the slice rephaser.
+    rephase: torch.Tensor
+
+
+def spokes(
+    flip: float,
+    maps,
+    fov,
+    thickness: float,
+    *,
+    max_grad: float,
+    max_slew: float,
+    count: int = 3,
+    mask=None,
+    resolution: float | None = None,
+    time_bandwidth: float = 4.0,
+    regularization: float = 0.0,
+    dt: float = 1e-6,
+    grad_dt: float = 10e-6,
+    dtype: torch.dtype = torch.complex128,
+) -> Spokes:
+    """A slice-selective pulse that evens the flip in the slice over several
+    transmit channels: a few slice-selective subpulses ("spokes"), each with
+    its own weight per channel, with in-plane blips between them.
+
+    pypulseqpp's ``make_spokes_pulse`` (``src/pypulseqpp/_ptx.py``) with the
+    greedy search of its ``ptx.spokes`` (``src/cpp/bindings/ptx.cpp``), after
+    Grissom et al., Magn Reson Med 68:1553, 2012: the spokes are chosen one
+    at a time from a grid in excitation k-space, and the weights are fitted
+    by magnitude least squares to a uniform flip over the mask.  Each spoke
+    is a small-tip SLR pulse on the flat top of a lobe of the alternating
+    slice gradient.  The trapezoids are PyPulseq's shortest ones
+    (``pypulseq/make_trapezoid.py``).
+
+    Parameters
+    ----------
+    flip : float
+        The flip wanted over the mask, in radians (small-tip).
+    maps : complex tensor ``(channels, nx, ny)``
+        What each channel reaches in the slice, 1 being the nominal field.
+    fov : float or pair
+        In-plane field of view of the maps, in metres, centred.
+    thickness : float
+        Thickness of the slice, in metres.
+    max_grad, max_slew
+        Limits in T/m and T/m/s.
+    count : int
+        Number of spokes, one of them at the centre of k-space.
+    mask : boolean tensor ``(nx, ny)``, optional
+        Where the flip counts: everywhere by default.
+    resolution : float, optional
+        The finest in-plane scale the spokes may encode, in metres: an
+        eighth of the smaller field of view by default.  Candidates span
+        ``1 / resolution`` at a pitch of ``1 / fov``.
+    time_bandwidth : float
+        Of each spoke's slice profile.
+    regularization : float
+        Weight on the summed squared spoke weights.
+    dt, grad_dt
+        Rasters of the pulse and of the gradient's corner points, in seconds.
+
+    Returns
+    -------
+    Spokes
+    """
+    from . import _slr
+    from .design import GAMMA, _interp
+
+    fields = torch.as_tensor(maps).to(torch.complex128)
+    if fields.ndim != 3:
+        raise ValueError("maps are (channels, nx, ny)")
+    grid = tuple(fields.shape[1:])
+    extent = (float(fov),) * 2 if isinstance(fov, int | float) else tuple(fov)
+    if len(extent) != 2 or min(extent) <= 0 or thickness <= 0:
+        raise ValueError("the field of view is one or two positive sizes")
+    if mask is None:
+        inside = torch.ones(grid, dtype=torch.bool)
+    else:
+        inside = torch.as_tensor(mask, dtype=torch.bool)
+    if inside.shape != grid or not bool(inside.any()):
+        raise ValueError(f"the mask is boolean, of shape {grid}, and not empty")
+    axes = [
+        (torch.arange(n, dtype=torch.float64) - (n - 1) / 2.0) * (e / n)
+        for n, e in zip(grid, extent, strict=True)
+    ]
+    x, y = torch.meshgrid(*axes, indexing="ij")
+    places = torch.stack([x[inside], y[inside]], dim=1)
+    reach = 1.0 / (min(extent) / 8.0 if resolution is None else float(resolution))
+    pitches = [
+        torch.arange(-reach / 2, reach / 2 - 1 / e + 1e-9, 1 / e, dtype=torch.float64)
+        for e in extent
+    ]
+    a, b = torch.meshgrid(*pitches, indexing="ij")
+    candidates = torch.stack([a.reshape(-1), b.reshape(-1)], dim=1)
+    candidates = candidates[(candidates.abs() > 1e-12).any(dim=1)]
+    if not 1 <= int(count) <= len(candidates) + 1:
+        raise ValueError(f"the number of spokes lies in [1, {len(candidates) + 1}]")
+    where, amounts = _choose_spokes(
+        fields[:, inside],
+        places,
+        torch.full((len(places),), float(flip), dtype=torch.float64),
+        candidates,
+        int(count),
+        regularization,
+        0.01,
+    )
+
+    # From here in pypulseqpp's units: Hz/m, Hz/m/s and cycles/m.
+    top, slew = GAMMA * max_grad, GAMMA * max_slew
+    if round(grad_dt / dt) < 1 or abs(round(grad_dt / dt) * dt - grad_dt) > 1e-12:
+        raise ValueError("the gradient raster is a whole number of pulse samples")
+    # The minimum-time lobe whose flat top covers the slice's k-space width.
+    area = time_bandwidth / thickness
+    peak = min(top, math.sqrt(slew * area / 2.0))
+    flat = grad_dt * math.ceil(area / peak / grad_dt - 1e-9)
+    amplitude = area / flat
+    rise = math.ceil(max(amplitude / slew, grad_dt) / grad_dt) * grad_dt
+
+    samples = round(flat / dt)
+    even = max(8, samples - samples % 2)
+    sub = torch.as_tensor(
+        _slr.design_slr(even, time_bandwidth, pulse_type="st").real.copy()
+    )
+    if samples != even:
+        sub = _interp(
+            sub,
+            (torch.arange(even, dtype=torch.float64) + 0.5) / even,
+            (torch.arange(samples, dtype=torch.float64) + 0.5) / samples,
+        )
+    # Hz per radian of spoke weight.
+    sub = sub / (2.0 * math.pi * dt * float(sub.sum()))
+
+    moves = torch.cat([where, where.new_zeros((1, 2))]).diff(dim=0)
+    z_times, z_levels = [0.0], [0.0]
+    blip_corners = [([0.0], [0.0]), ([0.0], [0.0])]
+    plateaus = []
+    start, sign = 0.0, 1.0
+    for j in range(len(where)):
+        if start > z_times[-1]:
+            z_times.append(start)
+            z_levels.append(0.0)
+        plateau = start + rise
+        plateaus.append(plateau)
+        z_times += [plateau, plateau + flat, plateau + flat + rise]
+        z_levels += [sign * amplitude, sign * amplitude, 0.0]
+        end = plateau + flat + rise
+        if j == len(where) - 1:
+            start = end
+            break
+        blips = [
+            (
+                _shortest_trapezoid(float(moves[j, axis]), top, slew, grad_dt)
+                if abs(float(moves[j, axis])) > 1e-9
+                else None
+            )
+            for axis in (0, 1)
+        ]
+        lengths = [2.0 * blip[1] + blip[2] for blip in blips if blip is not None]
+        # Blips play between flat tops; the lobes part only if a blip needs room.
+        gap = grad_dt * math.ceil(
+            max(0.0, max(lengths, default=0.0) - 2.0 * rise) / grad_dt - 1e-9
+        )
+        room = 2.0 * rise + gap
+        for axis, blip in enumerate(blips):
+            if blip is None:
+                continue
+            height, ramp, top_time = blip
+            length = 2.0 * ramp + top_time
+            begin = (
+                plateau
+                + flat
+                + grad_dt * math.floor((room - length) / 2 / grad_dt + 1e-9)
+            )
+            times, levels = blip_corners[axis]
+            corners, heights = [begin, begin + ramp], [0.0, height]
+            if top_time > 0:
+                corners.append(corners[-1] + top_time)
+                heights.append(height)
+            corners.append(corners[-1] + ramp)
+            heights.append(0.0)
+            if corners[0] <= times[-1]:
+                corners, heights = corners[1:], heights[1:]
+            times += corners
+            levels += heights
+        start = end + gap
+        sign = -sign
+    total = start
+
+    count_samples = round(total / dt)
+    b1 = torch.zeros((fields.shape[0], count_samples), dtype=torch.complex128)
+    for j, plateau in enumerate(plateaus):
+        first = round(plateau / dt)
+        b1[:, first : first + samples] = amounts[:, j, None] * sub[None, :]
+    middle = (torch.arange(count_samples, dtype=torch.float64) + 0.5) * dt
+    played = torch.zeros((count_samples, 3), dtype=torch.float64)
+    corners = []
+    for axis, (times, levels) in enumerate([*blip_corners, (z_times, z_levels)]):
+        if len(times) > 1 and times[-1] < total:
+            times, levels = [*times, total], [*levels, 0.0]
+        times = torch.tensor(times, dtype=torch.float64)
+        levels = torch.tensor(levels, dtype=torch.float64) / GAMMA
+        if len(times) > 1:
+            played[:, axis] = _interp(levels, times, middle)
+        corners.append((times, levels))
+    # What the last lobe winds after its centre, and the way back to k = 0.
+    after = sign * (area / 2.0 + 0.5 * amplitude * rise)
+    rephase = torch.tensor(
+        [float(moves[-1, 0]), float(moves[-1, 1]), -after], dtype=torch.float64
+    )
+    return Spokes(
+        (b1 / GAMMA).to(dtype), played, tuple(corners), where, amounts, rephase / GAMMA
+    )

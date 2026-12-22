@@ -2402,3 +2402,168 @@ def test_rf_shim_is_pypulseqpps():
             regularization=ridge,
         )
         assert torch.allclose(ours, torch.as_tensor(theirs), rtol=1e-10, atol=1e-12)
+
+
+def ring_of_channels(channels, matrix, fov):
+    """Maps of channels around the body, each with its own phase slope."""
+    axis = (torch.arange(matrix, dtype=torch.float64) - (matrix - 1) / 2.0) * (
+        fov / matrix
+    )
+    x, y = torch.meshgrid(axis, axis, indexing="ij")
+    maps = []
+    for channel in range(channels):
+        turn = 2.0 * math.pi * channel / channels
+        along = x * math.cos(turn) + y * math.sin(turn)
+        away = torch.hypot(
+            x - 0.6 * fov * math.cos(turn), y - 0.6 * fov * math.sin(turn)
+        )
+        maps.append(
+            cmath.exp(1j * turn)
+            * torch.exp(2j * math.pi * along / (2.5 * fov))
+            / (0.3 + away / (0.4 * fov))
+        )
+    return torch.stack(maps).to(torch.complex128), x, y
+
+
+def test_spokes_even_the_flip_in_the_slice():
+    channels, matrix, fov, thickness, flip = 8, 16, 0.22, 0.005, math.radians(20.0)
+    maps, x, y = ring_of_channels(channels, matrix, fov)
+    mask = (x / (0.45 * fov)) ** 2 + (y / (0.4 * fov)) ** 2 <= 1
+    in_plane = torch.stack([x[mask], y[mask], torch.zeros(int(mask.sum()))], 1).double()
+    z = torch.linspace(-0.012, 0.012, 97, dtype=torch.float64)
+    through = torch.stack([torch.zeros(97), torch.zeros(97), z], 1).double()
+    middle = maps[:, matrix // 2, matrix // 2, None].expand(channels, 97)
+
+    def played(pulse, places, fields):
+        # The pulse, then what must follow it, as 0.2 ms of gradient.
+        after = (pulse.rephase / 200e-6).expand(200, 3)
+        gradient = torch.cat([pulse.gradient, after])
+        b1 = torch.cat([pulse.b1, pulse.b1.new_zeros((channels, 200))], 1)
+        a, b = mr.spinors(b1, 1e-6, gradient=gradient, positions=places, maps=fields)
+        return (-2.0 * (a * b).conj()).abs()
+
+    spread = {}
+    for count in (1, 3):
+        pulse = mr.design.spokes(
+            flip,
+            maps,
+            fov,
+            thickness,
+            max_grad=40e-3,
+            max_slew=150.0,
+            count=count,
+            mask=mask,
+        )
+        samples = pulse.b1.shape[1]
+        assert pulse.b1.shape == (channels, samples)
+        assert pulse.gradient.shape == (samples, 3)
+        assert pulse.kspace.shape == (count, 2)
+        assert pulse.weights.shape == (channels, count)
+        assert bool((pulse.kspace == 0).all(dim=1).any())
+        # Within the limits, corner points on the gradient raster.
+        assert float(pulse.gradient.abs().max()) <= 40e-3 * (1 + 1e-9)
+        for times, levels in pulse.corners:
+            steps = times / 10e-6
+            assert torch.allclose(steps, steps.round(), atol=1e-6)
+            if len(times) > 1:
+                slews = levels.diff() / times.diff()
+                assert float(slews.abs().max()) <= 150.0 * (1 + 1e-9)
+        flips = played(pulse, in_plane, maps[:, mask])
+        spread[count] = float(flips.std() / flips.mean())
+        assert float(flips.mean()) == pytest.approx(math.sin(flip), rel=0.03)
+        profile = played(pulse, through, middle)
+        wide = z[profile >= 0.5 * profile.max()]
+        assert float(wide.max() - wide.min()) == pytest.approx(thickness, rel=0.2)
+        assert float(profile[z.abs() > 1.5 * thickness].max()) < 0.02 * math.sin(flip)
+    assert spread[1] > 0.03
+    assert spread[3] < 0.3 * spread[1]
+
+    with pytest.raises(ValueError, match="maps are"):
+        mr.design.spokes(flip, maps[0], fov, thickness, max_grad=40e-3, max_slew=150.0)
+    with pytest.raises(ValueError, match="mask"):
+        mr.design.spokes(
+            flip, maps, fov, thickness, max_grad=40e-3, max_slew=150.0, mask=mask[:4]
+        )
+    with pytest.raises(ValueError, match="number of spokes"):
+        mr.design.spokes(
+            flip, maps, fov, thickness, max_grad=40e-3, max_slew=150.0, count=0
+        )
+    with pytest.raises(ValueError, match="whole number"):
+        mr.design.spokes(
+            flip, maps, fov, thickness, max_grad=40e-3, max_slew=150.0, dt=3e-6
+        )
+
+
+def test_spokes_are_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    gamma = mr.design.GAMMA
+    generator = torch.Generator().manual_seed(3)
+
+    def draw(low, high):
+        return low + (high - low) * float(torch.rand(1, generator=generator))
+
+    for trial in range(10):
+        channels = 2 + trial % 7
+        matrix = 10 + 2 * (trial % 6)
+        fov, thickness = draw(0.18, 0.28), draw(0.002, 0.01)
+        maps, x, y = ring_of_channels(channels, matrix, fov)
+        maps = maps * torch.exp(
+            2j * math.pi * torch.rand(channels, 1, 1, generator=generator)
+        )
+        mask = (
+            (x / (0.45 * fov)) ** 2 + (y / (0.4 * fov)) ** 2 <= 1 if trial % 2 else None
+        )
+        ridge = 0.0 if trial % 3 else 1.0
+        max_grad, max_slew = (40e-3, 150.0) if trial % 4 else (20e-3, 60.0)
+        flip, count = math.radians(draw(5.0, 30.0)), 1 + trial % 5
+        system = pp.Opts(
+            max_grad=max_grad * gamma,
+            max_slew=max_slew * gamma,
+            grad_raster_time=10e-6,
+            rf_raster_time=1e-6,
+            rf_dead_time=0.0,
+            rf_ringdown_time=0.0,
+        )
+        rf, gradients, rephasers = pp.make_spokes_pulse(
+            flip,
+            maps.numpy(),
+            fov,
+            thickness,
+            n_spokes=count,
+            mask=None if mask is None else mask.numpy(),
+            time_bw_product=3.0 if trial % 5 == 0 else 4.0,
+            regularization=ridge,
+            system=system,
+        )
+        ours = mr.design.spokes(
+            flip,
+            maps,
+            fov,
+            thickness,
+            max_grad=max_grad,
+            max_slew=max_slew,
+            count=count,
+            mask=mask,
+            time_bandwidth=3.0 if trial % 5 == 0 else 4.0,
+            regularization=ridge,
+        )
+        theirs = torch.as_tensor(pp.split_ptx_pulse(rf)) / gamma
+        assert theirs.shape == ours.b1.shape
+        assert torch.allclose(
+            ours.b1, theirs, rtol=1e-8, atol=1e-9 * float(theirs.abs().max())
+        )
+        by_axis = {event.channel: event for event in gradients}
+        for axis, name in enumerate("xyz"):
+            times, levels = ours.corners[axis]
+            if name not in by_axis:
+                assert len(times) == 1
+                continue
+            assert torch.allclose(times, torch.as_tensor(by_axis[name].tt), atol=1e-12)
+            assert torch.allclose(
+                levels, torch.as_tensor(by_axis[name].waveform) / gamma, atol=1e-12
+            )
+        areas = {event.channel: event.area / gamma for event in rephasers}
+        for axis, name in enumerate("xyz"):
+            assert float(ours.rephase[axis]) == pytest.approx(
+                areas.get(name, 0.0), abs=1e-12
+            )

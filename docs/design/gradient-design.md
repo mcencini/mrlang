@@ -443,8 +443,7 @@ nominal B1, where sin(0.5) is 0.48, and under 0.002 at 0.8 and 1.2.
 and 0.58 rad, four times for twice the B1, and tips nothing.  Both equal
 pypulseqpp's to 4e-14.
 
-pypulseqpp's spokes pulses and its B1-selective gSlider and Hadamard pulses
-are not copied yet.
+pypulseqpp's B1-selective gSlider and Hadamard pulses are not copied yet.
 
 `spectral_spatial(flip, thickness, spectral_bandwidth, max_grad=, max_slew=)`
 is pypulseqpp's `make_spsp_pulse`: slice-selective subpulses, one per lobe of
@@ -488,7 +487,7 @@ other pattern this pulse is pypulseqpp's for the mirrored pattern (tested).
 Which sign a scanner needs depends on the sense its gradients and its
 simulator are defined in, and is for pypulseqpp to settle.
 
-### Pulses designed against maps: `small_tip`, `rf_shim`
+### Pulses designed against maps: `small_tip`, `rf_shim`, `spokes`
 
 `small_tip(target, gradient, dt, positions, maps=, off_resonance=)` is the
 spatial-domain design (Grissom et al., 2006) behind pypulseqpp's
@@ -561,9 +560,43 @@ channel makes a small dense system, solved directly with `torch.linalg`, as
 there.  40 random cases (2 to 8 channels, masks, target maps, ridges, a
 channel that reaches nothing) equal pypulseqpp's to 2e-14.
 
-Not here yet: spokes pulses (`make_spokes_pulse`) and large-tip designs.
-`mr.spinors` is differentiable by the pulse, so a large-tip design is
-`mr.adam` on the simulated error, started from the small-tip pulse.
+`spokes(flip, maps, fov, thickness, max_grad=, max_slew=, count=)` is
+pypulseqpp's `make_spokes_pulse` with the greedy search of its `ptx.spokes`
+(Grissom et al., 2012): a slice-selective pulse of a few subpulses, each on
+the flat top of a lobe of the alternating slice gradient and each with its
+own weight per channel, with in-plane blips between them.  The spokes are
+picked one at a time from a grid in excitation k-space (the one whose own
+fit to what is left is largest, added alternately before and after the
+others), and all weights are refitted by magnitude least squares each time.
+It returns the waveforms, the gradient at the pulse's samples and as corner
+points, the spokes' places and weights, and the areas that must follow the
+pulse.  The trapezoids are PyPulseq's shortest ones.  30 pulses (2 to 8
+channels, 1 to 5 spokes, masks, ridges, two sets of limits) equal
+pypulseqpp's: waveforms to 3e-12, corner points and rephasing areas to the
+last digit.  The search is a few small dense solves, written with
+`torch.linalg`; scoring the candidates needs one factorisation for all of
+them, since their phasors have size 1.  A design takes 0.01 to 0.3 s
+(pypulseqpp's compiled, threaded search is about three times faster).
+
+Played through `mr.spinors` with its rephasers (8 channels around a 220 mm
+body, each with its own phase slope, a 5 mm slice, 20 degrees, sin 20 = 0.342):
+
+| Spokes | Length | Peak B1 | In the slice | Spread (std / mean) |
+| --- | --- | --- | --- | --- |
+| 1 | 1.01 ms | 3.2 uT | 0.307 to 0.376 | 5.9 % |
+| 2 | 2.02 ms | 6.2 uT | 0.333 to 0.349 | 0.8 % |
+| 3 | 3.03 ms | 6.1 uT | 0.335 to 0.348 | 0.6 % |
+| 5 | 5.05 ms | 6.2 uT | 0.340 to 0.344 | 0.2 % |
+
+The slice is 4.5 mm wide at half height and under 0.001 beyond 1.5
+thicknesses.  One spoke is a static shim, but a cruder one than `rf_shim`
+finds on the same maps (2.7 %): the search starts each fit from one phase
+everywhere and stops at 1 % change, as in pypulseqpp, where `rf_shim` starts
+from the most efficient drive and stops at 1e-6.
+
+Not here yet: large-tip designs.  `mr.spinors` is differentiable by the
+pulse, so a large-tip design is `mr.adam` on the simulated error, started
+from the small-tip pulse.
 
 ## VERSE: trading peak B1 against time
 

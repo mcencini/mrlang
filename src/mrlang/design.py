@@ -49,7 +49,7 @@ from typing import NamedTuple
 
 import torch
 
-from ._ptx import rf_shim, small_tip
+from ._ptx import Spokes, rf_shim, small_tip, spokes
 from ._runtime import design_library
 from ._tune import Tuned, tune
 
@@ -98,6 +98,8 @@ __all__ = [
     "selective_2d",
     "small_tip",
     "rf_shim",
+    "spokes",
+    "Spokes",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
