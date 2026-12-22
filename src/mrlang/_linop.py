@@ -247,6 +247,7 @@ class Multiply(LinearOperator):
     ) -> None:
         if storage not in (None, torch.bfloat16):
             raise ValueError("weights are stored as given or as torch.bfloat16")
+        weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         if weights.dtype == torch.bfloat16:
             storage = torch.bfloat16
         elif weights.dtype not in _ELEM:  # stored as given where a kernel can read it
@@ -575,6 +576,7 @@ class Mix(LinearOperator):
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
         self.axis = axis % rank
+        weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         self.packed = bool(packed)
         n = self.ishape[self.axis]
         if self.packed:
@@ -625,6 +627,30 @@ class Mix(LinearOperator):
         return e.emit(
             f"mri.mix {e.weight(self.weights, wtype)} {{{attrs}}} : {wtype} as {self.type}"  # noqa: E501
         )
+
+
+class RealPart(LinearOperator):
+    """Drops the imaginary part of the first ``count`` entries of the leading
+    axis and passes the others through.
+
+    With it the derivative of a signal model by real tissue parameters and a
+    complex amplitude is a product of operators on complex data.  It is linear
+    over the real numbers only, and its own adjoint for the real inner
+    product ``Re <a, b>``, which is the one solvers and gradients use.
+    """
+
+    def __init__(self, shape: Sequence[int], count: int) -> None:
+        self.ishape = self.oshape = tuple(shape)
+        if not 0 <= count <= self.ishape[0]:
+            raise ValueError(f"{count} is not a number of entries of {self.ishape}")
+        self.count = int(count)
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _emit(self, e: Emitter) -> str:
+        return e.emit(f"mri.real_part {e.size(self.count)} : {self.type}")
 
 
 def pack_upper(matrix: torch.Tensor) -> torch.Tensor:

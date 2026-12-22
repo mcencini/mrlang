@@ -218,6 +218,8 @@ def _run(
     tensor, is where the result is written when a compiled kernel makes it;
     the caller checks whether it is what came back."""
     kind = x.device.type
+    # PyTorch conjugates lazily: kernels read what is in memory.
+    x = x.resolve_conj().resolve_neg()
     # Single precision unless the data is double: double is an opt-in.
     dtype = (
         torch.complex128
@@ -247,7 +249,7 @@ def _run(
             elif isinstance(step.op, _Scale) and i > 0 and _owns_result(plan.steps[i - 1].op):  # fmt: skip # noqa: E501
                 x = x.mul_(step.op.value)
             else:
-                x = step.op._apply_native(x)
+                x = step.op._apply_native(x).resolve_conj().resolve_neg()
         return x
     if out is not None and (out.dtype != dtype or out.device != x.device):
         out = None
@@ -290,6 +292,10 @@ class _Apply(torch.autograd.Function):
     def forward(ctx, x, op):
         ctx.op = op
         return _run(op, x)
+
+    @staticmethod
+    def jvp(ctx, tangent, _):
+        return _Apply.apply(tangent, ctx.op)
 
     @staticmethod
     def backward(ctx, grad):

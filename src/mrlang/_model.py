@@ -1,179 +1,569 @@
-"""Nonlinear signal models (BlochSim and others) in front of compiled encoding.
+"""Voxelwise signal models written elsewhere, and fitting.
 
-A signal model maps real parameter maps ``(*spatial, channels)`` to a complex
-contrast series per voxel.  What mrlang relies on, and what BlochSim's
-``ModelOperator`` provides, is:
-
-* it is voxel-diagonal, so it composes with any per-voxel schedule;
-* its output axis is the frame axis, which is put first here, where encoding
-  operators expect coils and frames;
-* its Jacobian is available as products ``J d`` and ``Re(J^H v)`` without
-  being formed.
-
-The model runs through its own kernels (BlochSim's CPU and CUDA ones); the
-encoding around it runs through mrlang's compiled kernels, and the normal
-operator of the encoding is one fused kernel reused by every Gauss-Newton
-step.
+``SignalModel`` takes a model from BlochSim or written in PyTorch and makes it
+a ``NonlinearOperator`` like the compiled ones (``mr.FSE``, ``mr.MRF``).  What
+mrlang relies on is that a model is voxel-diagonal: its derivative is one
+small matrix per voxel.  Those matrices are computed once per linearization
+and applied by a compiled kernel, so that iterations on the linearized problem
+do not run the model again and the whole Gauss-Newton operator, encoding
+included, fuses.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 
 import torch
 
-from ._linop import LinearOperator
-from ._solvers import cg
+from ._algebra import Identity
+from ._linop import LinearOperator, Mix, RealPart
+from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
+from ._sequences import SequenceModel, jacobian_room
+from ._solvers import _dot, cg
 from ._torchop import TorchOp
 
 
-class SignalModel:
+class SignalModel(NonlinearOperator):
     """A voxelwise signal model: ``x (*spatial, channels) -> (contrasts, *spatial)``.
 
     ``model`` is a BlochSim ``ModelOperator``, or any callable with the same
-    layout (parameters last on the way in, contrasts last on the way out).
-    Its ``A_jvp(x, d)`` and ``A_vjp(x, v)`` are used when present; otherwise
-    the Jacobian products come from PyTorch's automatic differentiation.
+    layout (real parameters last on the way in, contrasts last on the way
+    out) in which each voxel's output depends on that voxel's parameters only.
+    The operator takes any ``spatial`` shape.
+
+    Derivatives use the model's ``jacobian(x)`` or ``A_jvp(x, d)`` and
+    ``A_vjp(x, v)`` when it has them, and PyTorch's automatic differentiation
+    otherwise.
     """
+
+    ishape = oshape = None  # any spatial shape
 
     def __init__(self, model: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self.model = model
+        self._contrasts: int | None = None
+
+    def _check(self, x: torch.Tensor) -> None:
+        pass
 
     def _frames_first(self, y: torch.Tensor) -> torch.Tensor:
         return torch.movedim(y, -1, 0).to(torch.complex64).contiguous()
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         return self._frames_first(self.model(x))
 
-    def linearize(self, x: torch.Tensor) -> LinearOperator:
-        """The Jacobian at ``x`` as an operator from real parameter updates
-        ``(*spatial, channels)`` to ``(contrasts, *spatial)``; its adjoint is
-        ``Re(J^H v)``, the adjoint for real parameters."""
-        model = self.model
+    def _dense(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The images, and the matrices ``(contrasts, channels, *spatial)``."""
+        y = self._evaluate(x)
+        if hasattr(self.model, "jacobian"):
+            J = self.model.jacobian(x)  # (*spatial, channels, contrasts)
+            return y, torch.movedim(J, (-1, -2), (0, 1)).to(torch.complex64)
+        columns = []
+        for k in range(x.shape[-1]):
+            # Every voxel at once along one parameter: voxels do not mix.
+            d = torch.zeros_like(x)
+            d[..., k] = 1.0
+            if hasattr(self.model, "A_jvp"):
+                columns.append(self._frames_first(self.model.A_jvp(x, d)))
+            else:
+                columns.append(
+                    self._frames_first(torch.func.jvp(self.model, (x,), (d,))[1])
+                )
+        return y, torch.stack(columns, 1)
+
+    def _evaluate_and_linearize(self, x: torch.Tensor):
         x = x.detach()
         with torch.no_grad():
-            oshape = tuple(self(x).shape)
+            spatial, channels = tuple(x.shape[:-1]), x.shape[-1]
+            if self._contrasts is None:
+                self._contrasts = self._evaluate(x).shape[0]
+            if 8 * self._contrasts * x.numel() > jacobian_room(x.device):
+                y = self._evaluate(x)
+                return y, self._per_application(x, tuple(y.shape))
+            y, J = self._dense(x)
+        first = (channels, *spatial)
+        # The compiled kernels want the channels first.
+        turn = TorchOp(
+            lambda d: torch.movedim(d, -1, 0).to(torch.complex64).contiguous(),
+            tuple(x.shape),
+            first,
+            adjoint=lambda v: torch.movedim(v, 0, -1).real.contiguous(),
+            name="Channels first",
+        )
+        return y, Mix(J.contiguous(), first, axis=0) @ RealPart(first, channels) @ turn
 
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        """The derivative at ``x``, from real parameter updates ``(*spatial,
+        channels)`` to ``(contrasts, *spatial)``; its adjoint is ``Re(J^H v)``."""
+        return self._evaluate_and_linearize(x)[1]
+
+    def _per_application(self, x: torch.Tensor, oshape: tuple) -> LinearOperator:
+        model, jvp, vjp = self.model, None, None
         if hasattr(model, "A_jvp") and hasattr(model, "A_vjp"):
 
-            def forward(d):
-                return self._frames_first(model.A_jvp(x, d.real.to(x.dtype)))
+            def jvp(x, d):
+                return self._frames_first(model.A_jvp(x, d))
 
-            def adjoint(v):
+            def vjp(x, v):
                 return model.A_vjp(x, torch.movedim(v, 0, -1)).real.to(x.dtype)
 
-        else:
-
-            def forward(d):
-                return self._frames_first(
-                    torch.func.jvp(model, (x,), (d.real.to(x.dtype),))[1]
-                )
-
-            def adjoint(v):
-                with torch.enable_grad():
-                    p = x.clone().requires_grad_(True)
-                    out = model(p)
-                    w = torch.movedim(v, 0, -1).to(out.dtype)
-                    # d/dp of Re<w, out> is Re(J^H w).
-                    (grad,) = torch.autograd.grad((w.conj() * out).real.sum(), p)
-                return grad
-
-        return TorchOp(
-            forward, tuple(x.shape), oshape, adjoint=adjoint, name="Jacobian"
+        return derivative(
+            self._evaluate, x, tuple(x.shape), oshape, jvp, vjp, repr(self)
         )
+
+    def _describe(self, device: str) -> list[str]:
+        return [f"{self!r}  [the model's own code, not compiled by mrlang]"]
+
+    def __repr__(self) -> str:
+        name = getattr(self.model, "__name__", type(self.model).__name__)
+        return f"SignalModel({name})"
 
 
 def gauss_newton(
-    model: SignalModel,
-    E: LinearOperator,
-    y: torch.Tensor,
-    x0: torch.Tensor,
-    *,
+    F: NonlinearOperator,
+    *data: torch.Tensor,
     iters: int = 10,
     cg_iters: int = 10,
-    lam: float = 0.0,
+    lam: float | torch.Tensor = 0.0,
+    damping: float = 1e-2,
     callback: Callable | None = None,
 ) -> torch.Tensor:
-    """Fit parameter maps through an encoding: ``min_x ||E M(x) - y||^2 +
-    lam ||x - x0||^2`` by regularised Gauss-Newton.
+    """``gauss_newton(F, y, x0)``: solve ``min_x ||F(x) - y||^2 + lam ||x - x0||^2``
+    by regularised Gauss-Newton.
 
-    Each step solves ``(J^H E^H E J + lam) d = J^H E^H (y - E M(x)) - lam (x - x0)``
-    by conjugate gradients.  ``E.N`` is the encoding's compiled normal
-    operator (for a NUFFT, the gridding-free Toeplitz kernel) and is the same
-    kernel in every step; only the Jacobian is rebound.
+    ``F`` is any nonlinear operator, typically ``E @ M`` with an encoding
+    ``E`` and a signal model ``M``.  Then each step solves ``(J^H E^H E J +
+    lam) d = J^H E^H (y - E M(x)) - lam (x - x0)`` by conjugate gradients, in
+    the image domain: ``E^H y`` is computed once and ``E.N`` (for a NUFFT, the
+    gridding-free kernel) is reused by every step.  With a compiled model the
+    operator on the left is one fused kernel.
+
+    Steps are damped (Levenberg-Marquardt): a step that would raise the misfit
+    is not taken, and the next one is shorter.  ``damping`` is the first
+    damping relative to the size of the operator; 0 takes every step in full.
+
+    ``gauss_newton(M, E, y, x0)`` is the same as ``gauss_newton(E @ M, y, x0)``.
+
+    The solution is differentiable by ``y``, ``x0`` and a tensor ``lam``, in
+    both of PyTorch's modes, without recording the iterations: the solution's
+    own equation is differentiated, which takes one more linear solve on the
+    same operator (``cg_iters`` steps of it, at least 30).  This assumes a
+    converged solution, and leaves out the curvature of ``F``, which weighs in
+    with the misfit that remains.
     """
-    x = x0.clone()
-    EN, EH = E.N, E.H
-    b = EH(y)  # E^H y, once
-    for i in range(iters):
-        signal = model(x)
-        J = model.linearize(x)
-        rhs = J.H(b - EN(signal))
+    if len(data) == 3:
+        E, y, x0 = data
+        F = E @ F
+    else:
+        y, x0 = data
+    settings = (iters, cg_iters, damping, callback)
+    return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
+
+
+class _GaussNewton(torch.autograd.Function):
+    """``0 = J^H (F(x) - y) + lam (x - x0)`` at the solution, so ``(J^H J +
+    lam) dx = J^H dy + lam dx0 - dlam (x - x0)``."""
+
+    @staticmethod
+    def forward(ctx, y, x0, lam, F, settings):
+        x = _gauss_newton(F, y.detach(), x0.detach(), float(lam), *settings)
+        ctx.F, ctx.lam, ctx.J = F, float(lam), None
+        ctx.iters = max(30, settings[1])
+        ctx.real = not y.is_complex(), not x0.is_complex()
+        ctx.save_for_backward(x, x0)
+        ctx.save_for_forward(x, x0)
+        return x
+
+    @staticmethod
+    def _solve(ctx, rhs):
+        x = ctx.saved_tensors[0].detach()
+        if ctx.J is None:
+            ctx.J = ctx.F.linearize(x)
+        return cg(ctx.J.N, rhs, lam=ctx.lam, iters=ctx.iters).to(x.dtype)
+
+    @staticmethod
+    def jvp(ctx, dy, dx0, dlam, *_):
+        x, x0 = (t.detach() for t in ctx.saved_tensors)
+        rhs = torch.zeros_like(x)
+        if dy is not None:
+            rhs = rhs + ctx.F.linearize(x).H(dy).to(x.dtype)
+        if dx0 is not None:
+            rhs = rhs + ctx.lam * dx0
+        if dlam is not None:
+            rhs = rhs - dlam.to(x.device) * (x - x0)
+        return _GaussNewton._solve(ctx, rhs)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        x, x0 = ctx.saved_tensors
+        w = _GaussNewton._solve(ctx, grad)
+        gy = gx = gl = None
+        if ctx.needs_input_grad[0]:
+            gy = ctx.J(w)
+            gy = gy.real if ctx.real[0] and gy.is_complex() else gy
+        if ctx.needs_input_grad[1]:
+            gx = ctx.lam * w
+            gx = gx.real if ctx.real[1] and gx.is_complex() else gx
+        if ctx.needs_input_grad[2]:
+            gl = -_dot(w, x - x0).to("cpu")
+        return gy, gx, gl, None, None
+
+
+class _Problem:
+    """``||F(x) - y||^2`` around any ``x``.  With an encoding last in ``F``
+    everything stays in the image domain: ``E^H y`` is computed once and
+    ``E.N`` serves every step."""
+
+    def __init__(self, F: NonlinearOperator, y: torch.Tensor) -> None:
+        self.E, self.inner = None, F
+        if isinstance(F, _Chain) and isinstance(F.stages[-1], _Linear):
+            self.E = F.stages[-1].op
+            rest = F.stages[:-1]
+            self.inner = rest[0] if len(rest) == 1 else _Chain(rest)
+        self.b = self.E.H(y) if self.E is not None else y
+
+    def at(self, x: torch.Tensor):
+        """The signal (or its images), what the encoding's normal operator
+        makes of it, and the derivative."""
+        s, J = self.inner._evaluate_and_linearize(x)
+        return s, self.E.N(s) if self.E is not None else s, J
+
+    def normal(self, J: LinearOperator) -> LinearOperator:
+        return J.N if self.E is None else J.H @ self.E.N @ J
+
+
+def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback):
+    problem = _Problem(F, y)
+    b, energy = problem.b, float(_dot(y, y))
+
+    def at(x):
+        """Cost, right-hand side and derivative.  The misfit needs no other
+        application: ||E s - y||^2 = <s, E^H E s - 2 E^H y> + ||y||^2."""
+        s, Ns, J = problem.at(x)
+        cost = float(_dot(s, Ns) - 2 * _dot(s, b)) + energy
+        rhs = J.H(b - Ns)
         if lam:
-            rhs.sub_(x - x0, alpha=lam)
+            away = x - x0
+            rhs.sub_(away, alpha=lam)
+            cost += lam * float(_dot(away, away))
+        return cost, rhs, J
 
-        def normal(d: torch.Tensor, J: LinearOperator = J) -> torch.Tensor:
-            return J.H(EN(J(d)))
-
-        d = cg(normal, rhs, lam=lam, iters=cg_iters)
-        x = x + d.to(x.dtype)
+    x = x0.clone()
+    cost, rhs, J = at(x)
+    mu = None
+    for i in range(iters):
+        normal = problem.normal(J)
+        if mu is None:  # relative to the size of the operator
+            size = float(_dot(rhs, normal(rhs)) / _dot(rhs, rhs).clamp_(min=1e-38))
+            mu = damping * size
+        d = cg(normal, rhs, lam=lam + mu, iters=cg_iters)
+        new = x + d.to(x.dtype)
+        tried = at(new)
+        # The misfit is a difference of large numbers: allow for rounding.
+        if damping == 0 or tried[0] <= cost + 1e-6 * energy:
+            x, (cost, rhs, J) = new, tried
+            mu *= 0.2
+        else:
+            mu *= 10.0
         if callback is not None:
             callback(i, x)
     return x
 
 
+class IRGNMBlock(torch.nn.Module):
+    """One iteratively regularized Gauss-Newton step, a module to loop over or
+    to unroll.  (bartorch ``nlop/_irgnm.py``, after BART ``src/iter/italgos.c``.)
+
+    Without ``inner``, BART's ``irgnm``:
+    ``x + (J^H J + alpha)^-1 [J^H (y - F(x)) - alpha (x - xref)]``, by
+    conjugate gradients.  With ``inner``, its ``irgnm2``: ``xref + u``, where
+    ``u = inner(N, b)`` minimizes ``||J u - r||^2 + alpha ||u||^2 + R(u)`` for
+    ``r = y - F(x) + J (x - xref)``.  ``inner`` is given ``N = J^H J + alpha``
+    and ``b = J^H r``, as mrlang's solvers take them::
+
+        mr.IRGNMBlock(inner=lambda N, b: mr.fista(N, b, prior))
+
+    ``state = block.start(F, y, x0)``, then ``state = block(state)`` as often
+    as wanted; ``state.x`` is the iterate.  Step ``k`` uses ``alpha`` decayed
+    ``k`` times by ``alpha <- (alpha - alpha_min) / redu + alpha_min``.
+
+    ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
+    A step is differentiable by the data, ``xref`` and the parameters, forward
+    and backward, by one more solve.  The curvature of ``F`` is left out, and
+    without it a Gauss-Newton step does not depend on where it starts: no
+    gradient reaches ``state.x``, and a learned prior belongs in ``xref``.
+    """
+
+    @dataclasses.dataclass(frozen=True)
+    class State:
+        x: torch.Tensor
+        xref: torch.Tensor
+        problem: _Problem
+        k: int = 0
+
+    def __init__(
+        self,
+        *,
+        alpha: float = 1.0,
+        alpha_min: float = 0.0,
+        redu: float = 2.0,
+        cg_iters: int = 30,
+        cg_tol: float = 0.0,
+        inner: Callable | None = None,
+    ) -> None:
+        super().__init__()
+        self.alpha = torch.nn.Parameter(torch.tensor(float(alpha)), False)
+        self.redu = torch.nn.Parameter(torch.tensor(float(redu)), False)
+        self.alpha_min = float(alpha_min)
+        self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
+        self.inner = inner
+
+    def start(
+        self,
+        F: NonlinearOperator,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        xref: torch.Tensor | None = None,
+    ) -> IRGNMBlock.State:
+        """``xref``, the centre of the regularization, is zero by default."""
+        xref = torch.zeros_like(x0) if xref is None else xref
+        return self.State(x0, xref, _Problem(as_nonlinear(F), y))
+
+    def weight(self, k: int) -> torch.Tensor:
+        alpha = self.alpha
+        for _ in range(k):
+            alpha = (alpha - self.alpha_min) / self.redu + self.alpha_min
+        return alpha
+
+    def forward(self, state: IRGNMBlock.State) -> IRGNMBlock.State:
+        x, xref, problem = state.x.detach(), state.xref, state.problem
+        alpha = self.weight(state.k)
+        _, Ns, J = problem.at(x)
+        gradient, normal = J.H(problem.b - Ns), problem.normal(J)
+        # On the device only for a derivative: a number costs no transfer.
+        scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
+        if self.inner is None:
+            rhs = gradient - scale * (x - xref)
+            settings = {"iters": self.cg_iters, "tol": self.cg_tol}
+            d = cg(normal, rhs, lam=scale, **settings)
+            new = x + d.to(x.dtype)
+        else:
+            damped = normal + float(alpha) * Identity(normal.ishape)
+            u = self.inner(damped, gradient + normal(x - xref))
+            new = xref + u.to(x.dtype)
+        return dataclasses.replace(state, x=new, k=state.k + 1)
+
+
+def irgnm(
+    F: NonlinearOperator,
+    y: torch.Tensor,
+    x0: torch.Tensor,
+    xref: torch.Tensor | None = None,
+    *,
+    iters: int = 8,
+    alpha: float = 1.0,
+    alpha_min: float = 0.0,
+    redu: float = 2.0,
+    cg_iters: int = 30,
+    cg_tol: float = 0.0,
+    inner: Callable | None = None,
+) -> torch.Tensor:
+    """Solve ``F(x) = y`` by iteratively regularized Gauss-Newton: full steps
+    under a Tikhonov weight that starts at ``alpha`` and falls by ``redu`` per
+    step towards ``alpha_min``, pulling towards ``xref`` (zero by default).
+    The settings are BART's and bartorch's; ``IRGNMBlock`` explains them and
+    ``inner``, which adds priors.
+
+    ``gauss_newton`` instead has a fixed weight and refuses steps that make
+    the misfit larger, and suits models that start far from the solution.
+
+    Differentiable by ``y`` and ``xref`` through the last step alone, on which
+    the solution depends once the steps have converged.
+    """
+    block = IRGNMBlock(
+        alpha=alpha,
+        alpha_min=alpha_min,
+        redu=redu,
+        cg_iters=cg_iters,
+        cg_tol=cg_tol,
+        inner=inner,
+    )
+    state = block.start(F, y, x0, xref)
+    with torch.no_grad():
+        for _ in range(iters - 1):
+            state = block(state)
+    return block(state).x if iters > 0 else x0.clone()
+
+
 def varpro(
-    model: SignalModel,
+    model: NonlinearOperator,
     images: torch.Tensor,
     x0: torch.Tensor,
     *,
     iters: int = 10,
-    cg_iters: int = 10,
     lam: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fit parameter maps to an image series with the complex amplitude
-    solved in closed form (variable projection).
+    """Fit a signal model to an image series, voxel by voxel, with the complex
+    amplitude solved in closed form (variable projection).
 
-    ``images`` is ``(contrasts, *spatial)`` and ``model`` predicts the series
-    for unit amplitude (for BlochSim, a ``ModelOperator`` with
-    ``amplitude=False``).  A signal model is linear in its amplitude, so for
-    any parameters the best amplitude per voxel is ``a = <s, y> / <s, s>``;
-    only the remaining parameters are iterated on, by Gauss-Newton on the
-    projected residual (Kaufman's approximation of its Jacobian).  Proton
-    density and receive phase never enter the iteration and need no starting
-    value.  Returns the parameters and the amplitude map.
+    ``images`` is ``(contrasts, *spatial)``.  ``model`` is a compiled sequence
+    model, whose amplitude entry in ``x0`` is ignored, or a ``SignalModel``
+    predicting the series for unit amplitude (for BlochSim, a
+    ``ModelOperator`` with ``amplitude=False``).  A signal is linear in its
+    amplitude, so for any parameters the best one per voxel is ``a = <s, y> /
+    <s, s>``; only the other parameters are iterated on.
+
+    Each voxel's step is a small system solved directly, with a damping of
+    its own that grows when a step does not reduce the misfit (Levenberg and
+    Marquardt), so a voxel with a poor start does not disturb the others.
+    ``lam`` adds ``lam ||x - x0||^2``, relative to a signal of unit norm.
+    Returns the parameters and the amplitude map, differentiable by the
+    images and ``x0`` in both of PyTorch's modes as ``gauss_newton`` is, with
+    one small solve per voxel.
     """
-    y = images.to(torch.complex64)
-    x = x0.clone()
+    compiled = isinstance(model, SequenceModel)
+    spatial = images.shape[1:]
+    if compiled:
+        p0 = x0[:-1].real.reshape(x0.shape[0] - 1, -1)
+    else:
+        p0 = torch.movedim(x0, -1, 0).reshape(x0.shape[-1], -1)
+    y = images.reshape(images.shape[0], -1)
+    x, a = _Varpro.apply(y, p0, _PerVoxel(model, spatial), iters, lam)
+    if compiled:
+        out = torch.cat([x.to(torch.complex64), a[None]])
+        return out.reshape(x0.shape), a.reshape(spatial)
+    return torch.movedim(x.reshape(-1, *spatial), 0, -1), a.reshape(spatial)
+
+
+class _PerVoxel:
+    """A model's signal ``(contrasts, V)`` at unit amplitude and derivatives
+    ``(contrasts, parameters, V)``, a chunk of voxels at a time."""
+
+    def __init__(self, model: NonlinearOperator, spatial: tuple[int, ...]) -> None:
+        self.model, self.spatial = model, spatial
+
+    def chunks(self, p: torch.Tensor) -> list[slice]:
+        voxels = p.shape[1]
+        step = max(voxels, 1)
+        if isinstance(self.model, SequenceModel):
+            step = self.model._chunk(p.device)
+        return [slice(v, v + step) for v in range(0, voxels, step)]
+
+    def __call__(self, p: torch.Tensor, c: slice):
+        if isinstance(self.model, SequenceModel):
+            q = torch.cat([p, torch.ones_like(p[:1])]).to(torch.complex64)
+            J = self.model._simulate(q, True, c, True)
+            return J[:, -1], J[:, :-1]
+        s, J = self.model._dense(torch.movedim(p.reshape(-1, *self.spatial), 0, -1))
+        return s.flatten(1), J.flatten(2)
+
+
+class _Varpro(torch.autograd.Function):
+    """Per voxel, ``min |a s(p) - y|^2 + lam |y|^2 |p - p0|^2``: its normal
+    equations at the solution give the derivatives, one small solve each."""
+
+    @staticmethod
+    def forward(ctx, y, p0, dense, iters, lam):
+        ctx.real = not y.is_complex()
+        y, p0 = y.detach().to(torch.complex64), p0.detach()
+        x = p0.clone()
+        a = torch.empty(y.shape[1], dtype=torch.complex64, device=y.device)
+        for c in dense.chunks(x):
+            x[:, c], a[c] = _fit(
+                lambda p, c=c: dense(p, c), y[:, c], x[:, c], iters, lam
+            )
+        ctx.dense, ctx.lam = dense, lam
+        ctx.save_for_backward(y, p0, x, a)
+        ctx.save_for_forward(y, p0, x, a)
+        return x, a
+
+    @staticmethod
+    def _system(ctx, c):
+        """The derivative of ``a s(p)`` by p, Re a and Im a in a chunk, and a
+        solver with its normal matrix."""
+        y, p0, x, a = (t.detach()[..., c] for t in ctx.saved_tensors)
+        s, J = ctx.dense(x, c)
+        G = torch.cat([a * J, s[:, None], 1j * s[:, None]], 1)
+        H = torch.einsum("rkv,rjv->vkj", G.conj(), G).real
+        weight = ctx.lam * y.abs().square().sum(0)
+        k = x.shape[0]
+        torch.diagonal(H, dim1=1, dim2=2)[:, :k] += weight[:, None]
+        size = torch.diagonal(H, dim1=1, dim2=2).sqrt()
+        size = torch.where(size > 0, size, 1.0)  # a voxel without signal
+        H = H / size[:, None] / size[..., None]
+        torch.diagonal(H, dim1=1, dim2=2).add_(1e-7)
+
+        def solve(rhs):
+            w, info = torch.linalg.solve_ex(H, (rhs.T / size)[..., None])
+            return torch.where(info[:, None] == 0, w[..., 0] / size, 0.0).T
+
+        return y, x - p0, G, weight, solve
+
+    @staticmethod
+    def jvp(ctx, dy, dp0, *_):
+        y, _, x, a = (t.detach() for t in ctx.saved_tensors)
+        dx, da, k = torch.zeros_like(x), torch.zeros_like(a), x.shape[0]
+        for c in ctx.dense.chunks(x):
+            y, away, G, weight, solve = _Varpro._system(ctx, c)
+            rhs = torch.zeros_like(G[0].real)
+            if dy is not None:
+                rhs += torch.einsum("rkv,rv->kv", G.conj(), dy[:, c].to(y.dtype)).real
+                grown = (y.conj() * dy[:, c]).real.sum(0)
+                rhs[:k] -= 2 * ctx.lam * grown * away
+            if dp0 is not None:
+                rhs[:k] += weight * dp0[:, c]
+            w = solve(rhs)
+            dx[:, c], da[c] = w[:k], torch.complex(w[k], w[k + 1])
+        return dx, da
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, gx, ga):
+        k = gx.shape[0]
+        gy, gp = torch.empty_like(ctx.saved_tensors[0]), torch.empty_like(gx)
+        for c in ctx.dense.chunks(gx):
+            y, away, G, weight, solve = _Varpro._system(ctx, c)
+            w = solve(torch.cat([gx[:, c], ga[None, c].real, ga[None, c].imag]))
+            gy[:, c] = torch.einsum("rkv,kv->rv", G, w.to(G.dtype))
+            gy[:, c] -= 2 * ctx.lam * (w[:k] * away).sum(0) * y
+            gp[:, c] = weight * w[:k]
+        return gy.real if ctx.real else gy, gp, None, None, None
+
+
+def _fit(dense, y, x0, iters: int, lam: float):
+    """Levenberg-Marquardt over ``(parameters, voxels)``, all voxels at once."""
     tiny = torch.finfo(torch.float32).tiny
+    size = torch.linalg.vector_norm(y, dim=0).clamp_(min=tiny)
+    y = y / size  # misfits are then comparable between voxels
 
-    def amplitude(s: torch.Tensor) -> torch.Tensor:
-        return (s.conj() * y).sum(0) / (s.abs() ** 2).sum(0).clamp_(min=tiny)
+    def project(s, J):
+        """Misfit, gradient and Gauss-Newton matrix with the amplitude
+        eliminated (Kaufman's approximation of the derivative)."""
+        n2 = s.abs().square().sum(0).clamp_(min=tiny)
+        a = (s.conj() * y).sum(0) / n2
+        r = y - a * s
+        G = a * (J - s[:, None] * ((s.conj()[:, None] * J).sum(0) / n2))
+        g = torch.einsum("rkv,rv->kv", G.conj(), r).real
+        H = torch.einsum("rkv,rjv->vkj", G.conj(), G).real
+        return a, r.abs().square().sum(0), g, H
 
+    x = x0.clone()
+    a, cost, g, H = project(*dense(x))
+    mu = torch.full_like(cost, 1e-3)
     for _ in range(iters):
-        s = model(x)  # (contrasts, *spatial)
-        norm = (s.abs() ** 2).sum(0).clamp_(min=tiny)
-        a = (s.conj() * y).sum(0) / norm
-        J = model.linearize(x)
-
-        def project(v: torch.Tensor, s=s, norm=norm) -> torch.Tensor:
-            return v - s * ((s.conj() * v).sum(0) / norm)
-
-        # Each voxel's step does not depend on the size of its amplitude, so
-        # the system is written for a unit-modulus amplitude: voxels with
-        # weak signal then converge as fast as the others.
-        size = a.abs().clamp_(min=tiny)
-        unit = a / size
-
-        def jac(d: torch.Tensor, J=J, unit=unit, project=project) -> torch.Tensor:
-            return project(unit * J(d))
-
-        def jac_h(v: torch.Tensor, J=J, unit=unit, project=project) -> torch.Tensor:
-            return J.H(unit.conj() * project(v))
-
-        rhs = jac_h((y - a * s) / size)
-        if lam:
-            rhs.sub_(x - x0, alpha=lam)
-        d = cg(lambda v: jac_h(jac(v)), rhs, lam=lam, iters=cg_iters)
-        x = x + d.to(x.dtype)
-    return x, amplitude(model(x))
+        diagonal = torch.diagonal(H, dim1=1, dim2=2)
+        damped = H + torch.diag_embed(diagonal * mu[:, None] + lam + 1e-12)
+        rhs = g - lam * (x - x0)
+        d, info = torch.linalg.solve_ex(damped, rhs.T[..., None])
+        d = torch.where(info[:, None] == 0, d[..., 0], 0.0).T
+        new = x + d
+        a1, cost1, g1, H1 = project(*dense(new))
+        total = cost1 + lam * (new - x0).square().sum(0)
+        better = total <= cost + lam * (x - x0).square().sum(0)
+        x = torch.where(better, new, x)
+        a, cost = torch.where(better, a1, a), torch.where(better, cost1, cost)
+        g = torch.where(better, g1, g)
+        H = torch.where(better[:, None, None], H1, H)
+        mu = torch.where(better, mu * 0.2, mu * 5.0).clamp_(1e-7, 1e4)
+    return x, a * size

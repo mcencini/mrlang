@@ -211,3 +211,38 @@ def test_convolution(mode, direction):
             mr.Convolve(kernel, shape, axes, mode, direction),
             linop.Convolve(kernel, shape, axes, mode, direction),
         )
+
+
+def _decay():
+    """Eight samples of ``exp(-t p)`` in each of 6 voxels, twice."""
+    from bartorch import nlop
+
+    t = torch.linspace(0.2, 3.0, 8).to(torch.complex64)[:, None].expand(8, 6)
+    F = mr.TorchFunction(lambda p: torch.exp(-t * p), (6,), (8, 6))
+    G = nlop.Exp((8, 6)) @ nlop.Multiply((8, 6), (1, 6)).partial(0, -t.contiguous())
+    y = torch.exp(-t * torch.linspace(0.4, 1.2, 6)) + 0.02 * cplx(8, 6)
+    return F, G, y, torch.full((6,), 0.3 + 0j)
+
+
+@pytest.mark.parametrize("centred", [False, True])
+@pytest.mark.parametrize("form", ["cg", "inner cg", "inner fista"])
+def test_irgnm(form, centred):
+    from bartorch import nlop, optim
+
+    F, G, y, x0 = _decay()
+    xref = 0.5 * torch.ones(6, dtype=torch.complex64) if centred else None
+    settings = dict(alpha=0.8, redu=3.0, alpha_min=0.01)
+    ours, theirs = dict(settings, iters=5), dict(settings, iterations=5)
+    if form == "inner cg":
+        ours["inner"] = lambda N, b: mr.cg(N, b, iters=30)
+        theirs |= dict(inner=optim.cg, inner_settings=dict(maxiter=30))
+    elif form == "inner fista":
+        prior, other = mr.priors.L1(0.02), ref.L1(0.02)
+        ours["inner"] = lambda N, b: mr.fista(N, b, prior, iters=200)
+        theirs |= dict(
+            inner=optim.fista,
+            inner_settings=dict(maxiter=200, regularizers=[other]),
+        )
+    got = mr.irgnm(F, y, x0, xref, **ours)
+    want = nlop.irgnm(y, G, x0=x0, xref=xref, **theirs)
+    assert rel(got, want) < 1e-5

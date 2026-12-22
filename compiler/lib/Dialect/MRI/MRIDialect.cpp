@@ -358,3 +358,73 @@ void AdjointOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
   results.add<DoubleAdjoint, AdjointOfCompose>(context);
 }
+
+//===----------------------------------------------------------------------===//
+// mri.epg
+//===----------------------------------------------------------------------===//
+
+LogicalResult EPGOp::verify() {
+  bool derivatives = !getWrt().empty();
+  if (derivatives != static_cast<bool>(getJacobian()))
+    return emitOpError("needs a jacobian buffer exactly when `wrt` names a property");
+  int64_t last = -1;
+  for (int64_t p : getWrt()) {
+    if (p <= last || p > 8)
+      return emitOpError("`wrt` lists properties 0 (T1), 1 (T2), 2 (B1), "
+                         "3 (B0), 4 (inversion efficiency), 5 (T2'), "
+                         "6 (diffusion) and 7, 8 (of `pools`) in increasing "
+                         "order");
+    if (getExchange() ? p < 2 : p > 6)
+      return emitOpError("derivatives 7 and 8 are those of `pools`, which "
+                         "take the place of T1 and T2");
+    if (p == 2 && !getB1())
+      return emitOpError("a derivative by B1 needs a B1 map");
+    if (p >= 3 && p <= 5 && !getB0())
+      return emitOpError("a derivative by a field property needs `field`");
+    if (p == 6 && !getDiffusion())
+      return emitOpError("a derivative by diffusion needs its map");
+    last = p;
+  }
+  if (getB0() && !getB1())
+    return emitOpError("`field` needs a B1 map");
+  if (getProfile() && (!getB0() || !getPhased() || getDiffusion()))
+    return emitOpError("`profile` needs `field` and `phased`, and takes no "
+                       "`diffusion`");
+  if (getExchange() && (!getB0() || getDiffusion() || getPools() < 1 ||
+                        getPools() + getSemisolid() < 2 ||
+                        (getPools() > 1 && !getPhased())))
+    return emitOpError("`pools` needs `field`, at least two pools and, with "
+                       "two that precess, `phased`; it takes no `diffusion`");
+  Type real = cast<MemRefType>(getT1().getType()).getElementType();
+  if (!isa<FloatType>(real))
+    return emitOpError("tissue maps must be real");
+  auto check = [&](Value v, int64_t rank, Type elem, StringRef what) -> LogicalResult {
+    auto type = cast<MemRefType>(v.getType());
+    if (type.getRank() != rank || type.getElementType() != elem)
+      return emitOpError() << what << " must have " << rank
+                           << " dimensions of " << elem << ", not " << type;
+    return success();
+  };
+  Type i32 = IntegerType::get(getContext(), 32);
+  if (failed(check(getPulseInts(), 2, i32, "pulse_ints")) ||
+      failed(check(getPulseValues(), 2, real, "pulse_values")) ||
+      failed(check(getSampleInts(), 2, i32, "sample_ints")) ||
+      failed(check(getSampleTimes(), 2, real, "sample_times")) ||
+      failed(check(getFactors(), 3, real, "factors")) ||
+      failed(check(getT2(), 1, real, "t2")) ||
+      failed(check(getSignal(), 2, real, "signal")) ||
+      (getB1() && failed(check(getB1(), 1, real, "b1"))) ||
+      (getB0() && (failed(check(getB0(), 1, real, "b0")) ||
+                   failed(check(getEfficiency(), 1, real, "efficiency")) ||
+                   failed(check(getT2Prime(), 1, real, "t2_prime")))) ||
+      (getExchange() &&
+       (failed(check(getExchange(), 3, real, "exchange")) ||
+        failed(check(getAbsorption(), 2, real, "absorption")))) ||
+      (getProfile() && failed(check(getProfile(), 3, real, "profile"))) ||
+      (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))))
+    return failure();
+  if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
+                      failed(check(getJacobian(), 3, real, "jacobian"))))
+    return failure();
+  return success();
+}
