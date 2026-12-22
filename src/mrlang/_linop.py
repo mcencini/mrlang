@@ -249,6 +249,22 @@ class Pad(Linop):
         return e.emit(f"mri.pad {', '.join(names)} : {self.type}")
 
 
+class Grad(Linop):
+    """Periodic forward differences along ``axes``, stacked on a new leading
+    dimension: ``y[a] = roll(x, -1, axes[a]) - x``.  The adjoint is minus the
+    periodic divergence.  The building block of total-variation priors."""
+
+    def __init__(self, shape: Sequence[int], axes: Sequence[int] | None = None) -> None:
+        self.ishape = tuple(shape)
+        rank = len(self.ishape)
+        axes = range(rank) if axes is None else axes
+        self.axes = tuple(sorted(a % rank for a in axes))
+        self.oshape = (len(self.axes), *self.ishape)
+
+    def _emit(self, e: Emitter) -> str:
+        return e.emit(f"mri.grad {{axes = array<i64: {', '.join(map(str, self.axes))}>}} : {self.type}")
+
+
 class _Adjoint(Linop):
     def __init__(self, op: Linop) -> None:
         self.op = op

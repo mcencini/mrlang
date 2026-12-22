@@ -106,3 +106,33 @@ def fista(normal: Operator, b: torch.Tensor, prox: Callable[[torch.Tensor, float
         x, z = new, x
         t = t_next
     return x
+
+
+def admm(normal: Operator, b: torch.Tensor, G, prox: Callable[[torch.Tensor, float], torch.Tensor], *,
+         rho: float = 1.0, iters: int = 30, cg_iters: int = 5, x0: torch.Tensor | None = None) -> torch.Tensor:
+    """ADMM for ``min_x 1/2 ||A x - y||^2 + g(G x)`` with ``normal = A.N``,
+    ``b = A.H(y)``, a linear operator ``G`` (for total variation,
+    ``mr.Grad``) and ``prox(v, step)`` of ``g``, which may work in place.
+
+    Each iteration solves ``(A^H A + rho G^H G) x = b + rho G^H (z - u)`` by a
+    few warm-started conjugate-gradient steps, then updates ``z`` by the prox
+    and the scaled dual ``u``.  ``A.N`` and ``G.N`` are compiled kernels.
+    """
+    GN, GH = G.N, G.H
+
+    def system(v: torch.Tensor) -> torch.Tensor:
+        out = normal(v)
+        return out.add_(GN(v), alpha=rho)
+
+    x = torch.zeros_like(b) if x0 is None else x0.clone()
+    z = G(x)
+    u = torch.zeros_like(z)
+    for _ in range(iters):
+        rhs = GH(z.sub_(u))                 # z - u, in z's storage (z is recomputed below)
+        rhs.mul_(rho).add_(b)
+        x = cg(system, rhs, x0=x, iters=cg_iters)
+        del rhs
+        v = G(x).add_(u)                    # u + G x
+        z = prox(z.copy_(v), 1.0 / rho)
+        u = v.sub_(z)
+    return x

@@ -83,3 +83,8 @@ as an operator for prototyping. It composes with compiled operators; the
 compiled factors around it are still fused among themselves, and the plan
 marks it as not fused. Without `adjoint`, the adjoint is derived by automatic
 differentiation.
+
+`mr.Grad(shape, axes)` is a compiled periodic gradient (its normal operator
+is one kernel), and `mr.admm(A.N, A.H(y), G, prox)` solves problems with a
+prior on a linear transform, such as total variation with `G = mr.Grad(...)`
+and `prox = soft_threshold`.

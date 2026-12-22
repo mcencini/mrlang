@@ -95,6 +95,20 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_GradOp : MRI_Op<"grad", [Pure]> {
+  let summary = "Periodic forward differences along the given axes, stacked.";
+  let description = [{
+    The codomain has one more leading dimension, of size `axes.size()`:
+    `out[a, i] = x[i + e(axes[a])] - x[i]`, indices wrapping around.  The
+    adjoint is minus the periodic divergence, `out[i] = sum_a x[a, i -
+    e(axes[a])] - x[a, i]`.  Each direction is one pass over the data.
+  }];
+  let arguments = (ins DenseI64ArrayAttr:$axes);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_ComposeOp : MRI_Op<"compose",
     [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let summary = "Product of operators; the last factor is applied first.";

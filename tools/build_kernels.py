@@ -53,6 +53,12 @@ def catalog() -> list[mr.Linop]:
             for centered in (False, True):
                 add(mr.FFT(shape, axes=tuple(range(rank - naxes, rank)), centered=centered))
         add(mr.Pad(shape, tuple(2 * n for n in shape)))
+        # Differences along the trailing 1 to 3 axes (total variation), and
+        # their normal operator (a periodic Laplacian) as one kernel.
+        for naxes in range(1, min(rank, 3) + 1):
+            G = mr.Grad(shape, axes=tuple(range(rank - naxes, rank)))
+            add(G)
+            ops.append(G.N)
 
     # Fused models, each with coil maps stored as complex64 and as bfloat16
     # pairs.  Cartesian SENSE, 2-D and 3-D: mask, FFT, coil maps.

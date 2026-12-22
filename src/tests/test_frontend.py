@@ -517,3 +517,35 @@ def test_cg_matches_a_direct_solve_and_fista_recovers_a_sparse_image():
     assert abs(mr.max_eig(A.N, truth) - 1.0) < 1e-3
     rec = mr.fista(A.N, A.H(y), lambda v, step: mr.soft_threshold(v, 0.01 * step), iters=300)
     assert rel(rec, truth) < 0.05 and rel(A.H(y), truth) > 0.3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape,axes", [((9, 8), None), ((3, 6, 7, 5), (1, 2, 3)), ((4, 10), (1,))])
+def test_gradient_and_its_adjoint(device, shape, axes):
+    g = torch.Generator().manual_seed(61)
+    G = mr.Grad(shape, axes=axes)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    want = torch.stack([torch.roll(x, -1, dims=a) - x for a in G.axes])
+    assert rel(G(x), want) < 1e-6
+    y = torch.randn(G.oshape, dtype=torch.complex64, generator=g).to(device)
+    back = sum(torch.roll(y[i], 1, dims=a) - y[i] for i, a in enumerate(G.axes))
+    assert rel(G.H(y), back) < 1e-6
+    assert "1 fused kernel" in G.N.plan(device)
+    assert rel(G.N(x), sum(torch.roll(want[i], 1, dims=a) - want[i] for i, a in enumerate(G.axes))) < 2e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_total_variation_reconstruction_by_admm(device):
+    g = torch.Generator().manual_seed(71)
+    shape = (32, 32)
+    truth = torch.zeros(shape)
+    truth[6:20, 8:26] = 1.0
+    truth[12:28, 4:14] += 0.5
+    truth = truth.to(torch.complex64).to(device)
+    mask = (torch.rand(shape, generator=g) < 0.35).float()
+    mask[14:18, 14:18] = 1.0
+    A = mr.Multiply(mask.to(device)) @ mr.FFT(shape, axes=(0, 1), centered=True)
+    y = A(truth)
+    G = mr.Grad(shape)
+    rec = mr.admm(A.N, A.H(y), G, lambda v, step: mr.soft_threshold(v, 0.01 * step), rho=0.5, iters=80)
+    assert rel(rec, truth) < 0.05 < 0.3 < rel(A.H(y), truth)

@@ -129,6 +129,29 @@ LogicalResult PadOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.grad
+//===----------------------------------------------------------------------===//
+
+LogicalResult GradOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  if (codomain.getRank() != domain.getRank() + 1 ||
+      domain.getElementType() != codomain.getElementType())
+    return emitOpError("the codomain has the domain's element type and one "
+                       "more leading dimension");
+  if (getAxes().empty())
+    return emitOpError("needs at least one axis");
+  if (!codomain.isDynamicDim(0) &&
+      codomain.getDimSize(0) != static_cast<int64_t>(getAxes().size()))
+    return emitOpError("the leading codomain dimension must have one entry "
+                       "per axis");
+  for (int64_t axis : getAxes())
+    if (axis < 0 || axis >= domain.getRank())
+      return emitOpError("axis ") << axis << " is out of range";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.fft_kernel
 //===----------------------------------------------------------------------===//
 

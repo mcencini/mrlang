@@ -381,6 +381,103 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
   return x;
 }
 
+/// mri.grad.  Both directions read a neighbour along an axis that depends
+/// on the leading index, so the neighbour is fetched with tensor.extract
+/// inside the pass; the pass must not write into the buffer it reads.
+Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  RankedTensorType domain = op.getType().getDomain();
+  Type elem = domain.getElementType();
+  unsigned rank = domain.getRank(), full = rank + 1;
+  ArrayRef<int64_t> axes = op.getAxes();
+  AffineMap fullMap = b.getMultiDimIdentityMap(full);
+  AffineMap smallMap = AffineMap::getMinorIdentityMap(full, rank, b.getContext());
+
+  SmallVector<OpFoldResult> small, large;
+  if (!adjoint) {
+    small.assign(x.sizes.begin(), x.sizes.end());
+  } else {
+    small.assign(x.sizes.begin() + 1, x.sizes.end());
+  }
+  refine(b, small, domain);
+  large.push_back(b.getIndexAttr(axes.size()));
+  large.append(small.begin(), small.end());
+  SmallVector<Value> extents;
+  for (OpFoldResult size : small)
+    extents.push_back(getValueOrCreateConstantIndexOp(b, loc, size));
+
+  Value source = x.value;
+  // Indices of the neighbour: +1 (forward) or -1 (adjoint) along the axis
+  // the leading index selects, wrapping around.
+  auto neighbour = [&](OpBuilder &nb, Location l) {
+    Value a = nb.create<linalg::IndexOp>(l, 0);
+    Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
+    Value one = nb.create<arith::ConstantIndexOp>(l, 1);
+    SmallVector<Value> idx;
+    if (adjoint)
+      idx.push_back(a);
+    for (unsigned d = 0; d < rank; ++d) {
+      Value i = nb.create<linalg::IndexOp>(l, d + 1);
+      for (unsigned k = 0; k < axes.size(); ++k) {
+        if (axes[k] != static_cast<int64_t>(d))
+          continue;
+        Value here = nb.create<arith::CmpIOp>(
+            l, arith::CmpIPredicate::eq, a,
+            nb.create<arith::ConstantIndexOp>(l, k));
+        Value moved;
+        if (!adjoint) {
+          Value next = nb.create<arith::AddIOp>(l, i, one);
+          Value wrap = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                                next, extents[d]);
+          moved = nb.create<arith::SelectOp>(l, wrap, zero, next);
+        } else {
+          Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                                 i, zero);
+          Value last = nb.create<arith::SubIOp>(l, extents[d], one);
+          moved = nb.create<arith::SelectOp>(
+              l, first, last, nb.create<arith::SubIOp>(l, i, one));
+        }
+        i = nb.create<arith::SelectOp>(l, here, moved, i);
+      }
+      idx.push_back(i);
+    }
+    return nb.create<tensor::ExtractOp>(l, source, idx).getResult();
+  };
+  auto difference = [&](OpBuilder &nb, Location l, Value far, Value near) {
+    if (!isa<ComplexType>(elem))
+      return Value(nb.create<arith::SubFOp>(l, far, near));
+    Value re = nb.create<arith::SubFOp>(l, nb.create<complex::ReOp>(l, far),
+                                        nb.create<complex::ReOp>(l, near));
+    Value im = nb.create<arith::SubFOp>(l, nb.create<complex::ImOp>(l, far),
+                                        nb.create<complex::ImOp>(l, near));
+    return Value(nb.create<complex::CreateOp>(l, elem, re, im));
+  };
+
+  SmallVector<utils::IteratorType> iterators(full, utils::IteratorType::parallel);
+  if (!adjoint) {
+    Value init = b.create<tensor::EmptyOp>(loc, large, elem);
+    auto generic = b.create<linalg::GenericOp>(
+        loc, TypeRange{init.getType()}, ValueRange{source}, ValueRange{init},
+        ArrayRef<AffineMap>{smallMap, fullMap}, iterators,
+        [&](OpBuilder &nb, Location l, ValueRange args) {
+          nb.create<linalg::YieldOp>(
+              l, difference(nb, l, neighbour(nb, l), args[0]));
+        });
+    return Data(generic.getResult(0), large);
+  }
+  iterators[0] = utils::IteratorType::reduction;
+  Value init = b.create<tensor::EmptyOp>(loc, small, elem);
+  init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{source}, ValueRange{init},
+      ArrayRef<AffineMap>{fullMap, smallMap}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value term = difference(nb, l, neighbour(nb, l), args[0]);
+        nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[1], term, elem));
+      });
+  return Data(generic.getResult(0), small);
+}
+
 /// mri.pad.  Forward: the input is inserted in the middle of a zero tensor;
 /// adjoint: the middle is sliced out.  Bufferization turns both into views,
 /// so the pass before a pad writes straight into the padded buffer and the
@@ -450,6 +547,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitMultiply(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<PadOp>(def))
     return emitPad(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<GradOp>(def))
+    return emitGrad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))
     return emitFFT(b, loc, op, x, adjoint, assumeEven);
 
