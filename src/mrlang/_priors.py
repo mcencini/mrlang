@@ -1,7 +1,7 @@
 """Sparsifying transforms and proximal operators for priors.
 
-These run as PyTorch operations for now (a plan marks them as not fused);
-they compose with compiled operators and solvers like any other step.
+The wavelet transform is compiled (one kernel for all levels and axes); the
+locally-low-rank threshold is PyTorch code.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 import torch
 
+from ._linop import Dwt, _Compose
 from ._torchop import TorchOp
 
 # Orthogonal scaling filters (Daubechies), low-pass analysis coefficients.
@@ -69,14 +70,9 @@ def _synthesis(c: torch.Tensor, axis: int, bank: torch.Tensor) -> torch.Tensor:
     return torch.movedim(out.reshape(shape), -1, axis)
 
 
-class Wavelet(TorchOp):
-    """Orthogonal periodic wavelet transform over ``axes``; the coefficients
-    have the shape of the input, coarsest scale first along each axis.
-
-    Its adjoint is its inverse, so with a sparsity prior on the coefficients
-    ``fista`` and ``admm`` apply directly.  Every transformed size must be
-    divisible by ``2 ** levels``.
-    """
+class TorchWavelet(TorchOp):
+    """The same transform as ``Wavelet`` written with PyTorch convolutions;
+    kept as the reference the compiled one is tested against."""
 
     _label = "PyTorch wavelet, not fused"
 
@@ -134,6 +130,48 @@ class Wavelet(TorchOp):
                 part = _synthesis(part, a, bank)
             out[block] = part
         return torch.view_as_complex(out)
+
+
+class Wavelet(_Compose):
+    """Orthogonal periodic wavelet transform over ``axes``; the coefficients
+    have the shape of the input, coarsest scale first along each axis.
+
+    Compiled: all levels and axes are one kernel, and the filters are data,
+    so every wavelet of every length shares it.  Its adjoint is its inverse,
+    so with a sparsity prior on the coefficients ``fista`` and ``admm`` apply
+    directly.  Every transformed size must be divisible by ``2 ** levels``.
+    """
+
+    def __init__(
+        self,
+        shape: Sequence[int],
+        axes: Sequence[int] | None = None,
+        levels: int = 3,
+        wavelet: str = "db4",
+    ) -> None:
+        shape = tuple(shape)
+        rank = len(shape)
+        self.axes = tuple(
+            sorted(a % rank for a in (range(rank) if axes is None else axes))
+        )
+        if wavelet not in _FILTERS:
+            raise ValueError(
+                f"wavelet {wavelet!r}: expected one of {', '.join(_FILTERS)}"
+            )
+        for a in self.axes:
+            if shape[a] % (2**levels):
+                raise ValueError(
+                    f"size {shape[a]} along axis {a} is not divisible by 2**{levels}"
+                )
+        self.levels, self.wavelet = levels, wavelet
+        bank = _bank(wavelet, torch.zeros(1))[:, 0].contiguous()
+        steps = []
+        for level in range(levels):
+            extents = tuple(
+                n >> level if d in self.axes else n for d, n in enumerate(shape)
+            )
+            steps += [Dwt(shape, a, extents, bank) for a in self.axes]
+        super().__init__(list(reversed(steps)))  # the last factor acts first
 
 
 def low_rank_threshold(x: torch.Tensor, t: float, block: int = 8) -> torch.Tensor:

@@ -424,6 +424,113 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// mri.dwt.  The loop nest is the data's dimensions plus the filter taps
+/// (and, for the adjoint, the two channels) as reductions; the source entry
+/// and the coefficient are selected per point, so entries outside the block
+/// pass through in the same pass.
+Data emitDwt(OpBuilder &b, Location loc, DwtOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  RankedTensorType type = op.getType().getDomain();
+  Type elem = type.getElementType();
+  Type real = realTypeOf(elem);
+  unsigned rank = type.getRank(), axis = op.getAxis();
+  unsigned loops = rank + (adjoint ? 2 : 1);
+  Value source = x.value, filters = op.getFilters();
+  SmallVector<Value> extents(op.getExtents().begin(), op.getExtents().end());
+  Value taps = b.create<tensor::DimOp>(loc, filters, 1);
+
+  SmallVector<OpFoldResult> sizes(x.sizes.begin(), x.sizes.end());
+  refine(b, sizes, type);
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+
+  // The reduction dimensions have no tensor of their size among the
+  // operands except the filters: taps along its second dimension, channels
+  // along its first.
+  SmallVector<AffineExpr> oexprs, fexprs;
+  for (unsigned d = 0; d < rank; ++d)
+    oexprs.push_back(b.getAffineDimExpr(d));
+  fexprs.push_back(adjoint ? b.getAffineDimExpr(rank + 1)
+                           : b.getAffineConstantExpr(0));
+  fexprs.push_back(b.getAffineDimExpr(rank));
+  AffineMap omap = AffineMap::get(loops, 0, oexprs, b.getContext());
+  AffineMap fmap = AffineMap::get(loops, 0, fexprs, b.getContext());
+  SmallVector<utils::IteratorType> iterators(loops, utils::IteratorType::parallel);
+  for (unsigned d = rank; d < loops; ++d)
+    iterators[d] = utils::IteratorType::reduction;
+
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{filters}, ValueRange{init},
+      ArrayRef<AffineMap>{fmap, omap}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
+        Value one = nb.create<arith::ConstantIndexOp>(l, 1);
+        Value two = nb.create<arith::ConstantIndexOp>(l, 2);
+        SmallVector<Value> idx;
+        Value inside;
+        for (unsigned d = 0; d < rank; ++d) {
+          idx.push_back(nb.create<linalg::IndexOp>(l, d));
+          Value in = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult,
+                                              idx[d], extents[d]);
+          inside = inside ? Value(nb.create<arith::AndIOp>(l, inside, in)) : in;
+        }
+        Value j = nb.create<linalg::IndexOp>(l, rank);
+        Value n = extents[axis];
+        Value half = nb.create<arith::DivUIOp>(l, n, two);
+        Value k = idx[axis];
+        Value channel, from, valid;
+        if (!adjoint) {
+          // out[c * half + kk] reads x[(2 kk + j) mod n] with f[c, j].
+          Value high = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::uge, k, half);
+          Value kk = nb.create<arith::SelectOp>(
+              l, high, nb.create<arith::SubIOp>(l, k, half), k);
+          channel = nb.create<arith::SelectOp>(l, high, one, zero);
+          Value at = nb.create<arith::AddIOp>(
+              l, nb.create<arith::MulIOp>(l, kk, two), j);
+          from = nb.create<arith::RemUIOp>(l, at, n);
+          valid = nb.create<arith::ConstantIntOp>(l, 1, 1);
+        } else {
+          // out[m] collects f[c, j] x[c * half + k] over 2k + j = m (mod n).
+          channel = nb.create<linalg::IndexOp>(l, rank + 1);
+          Value shifted = nb.create<arith::RemUIOp>(
+              l, nb.create<arith::SubIOp>(
+                     l, nb.create<arith::AddIOp>(l, k, nb.create<arith::MulIOp>(l, n, taps)), j),
+              n);
+          valid = nb.create<arith::CmpIOp>(
+              l, arith::CmpIPredicate::eq,
+              nb.create<arith::RemUIOp>(l, shifted, two), zero);
+          from = nb.create<arith::AddIOp>(
+              l, nb.create<arith::MulIOp>(l, channel, half),
+              nb.create<arith::DivUIOp>(l, shifted, two));
+        }
+        // Outside the block: the entry itself, once (first tap, first channel).
+        Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, j, zero);
+        if (adjoint)
+          first = nb.create<arith::AndIOp>(
+              l, first,
+              nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, channel, zero));
+        idx[axis] = nb.create<arith::SelectOp>(l, inside, from, k);
+        Value coefficient;
+        if (!adjoint) {
+          // The filter row depends on the output index, so it is fetched.
+          coefficient = nb.create<tensor::ExtractOp>(l, filters, ValueRange{channel, j});
+        } else {
+          coefficient = args[0];
+        }
+        coefficient = widen(nb, l, coefficient, real);
+        Value fzero = nb.create<arith::ConstantOp>(l, nb.getFloatAttr(real, 0.0));
+        Value fone = nb.create<arith::ConstantOp>(l, nb.getFloatAttr(real, 1.0));
+        Value use = nb.create<arith::AndIOp>(l, inside, valid);
+        Value outside = nb.create<arith::SelectOp>(l, first, fone, fzero);
+        Value pass = nb.create<arith::SelectOp>(l, inside, fzero, outside);
+        coefficient = nb.create<arith::SelectOp>(l, use, coefficient, pass);
+        Value value = nb.create<tensor::ExtractOp>(l, source, idx);
+        Value term = emitProduct(nb, l, coefficient, value, elem, false);
+        nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[1], term, elem));
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
 /// mri.grad.  Both directions read a neighbour along an axis that depends
 /// on the leading index, so the neighbour is fetched with tensor.extract
 /// inside the pass; the pass must not write into the buffer it reads.
@@ -594,6 +701,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitGrad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<MixOp>(def))
     return emitMix(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<DwtOp>(def))
+    return emitDwt(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))
     return emitFFT(b, loc, op, x, adjoint, assumeEven);
 

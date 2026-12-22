@@ -126,6 +126,24 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_DwtOp : MRI_Op<"dwt", [Pure]> {
+  let summary = "One periodic two-channel wavelet step along an axis, on a block.";
+  let description = [{
+    Inside the block `[0, extents)` the entries along `axis` are replaced by
+    their low-pass half followed by their high-pass half:
+    `out[c * n/2 + k] = sum_j f[c, j] * x[(2k + j) mod n]` with `n` the
+    block's extent along the axis and `f` the `2 x L` real filter bank.
+    Entries outside the block pass through, which is what lets the levels of
+    a transform be steps on shrinking blocks of one tensor.  The adjoint is
+    the transpose (the inverse, for an orthogonal bank).  One pass each way.
+  }];
+  let arguments = (ins AnyRankedTensor:$filters, Variadic<Index>:$extents,
+                       I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$filters `,` $extents attr-dict `:` type($filters) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_ComposeOp : MRI_Op<"compose",
     [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let summary = "Product of operators; the last factor is applied first.";

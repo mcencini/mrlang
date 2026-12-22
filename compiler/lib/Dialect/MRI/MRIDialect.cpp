@@ -153,6 +153,24 @@ LogicalResult MixOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.dwt
+//===----------------------------------------------------------------------===//
+
+LogicalResult DwtOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  if (domain != getType().getCodomain())
+    return emitOpError("domain and codomain must be the same type");
+  auto filters = cast<RankedTensorType>(getFilters().getType());
+  if (filters.getRank() != 2 || !isa<FloatType>(filters.getElementType()))
+    return emitOpError("the filter bank is a real 2 x L tensor");
+  if (static_cast<int64_t>(getExtents().size()) != domain.getRank())
+    return emitOpError("needs one block extent per dimension");
+  if (getAxis() < 0 || getAxis() >= domain.getRank())
+    return emitOpError("axis ") << getAxis() << " is out of range";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.grad
 //===----------------------------------------------------------------------===//
 

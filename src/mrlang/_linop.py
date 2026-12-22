@@ -377,6 +377,39 @@ class Mix(Linop):
         )
 
 
+class Dwt(Linop):
+    """One periodic wavelet step along ``axis`` on the block ``[0, extents)``:
+    low-pass half, then high-pass half; entries outside the block pass
+    through.  ``filters`` is the real ``2 x L`` analysis bank."""
+
+    def __init__(
+        self,
+        shape: Sequence[int],
+        axis: int,
+        extents: Sequence[int],
+        filters: torch.Tensor,
+    ) -> None:
+        self.ishape = self.oshape = tuple(shape)
+        self.axis = axis % len(self.ishape)
+        self.extents = tuple(int(n) for n in extents)
+        if self.extents[self.axis] % 2:
+            raise ValueError(
+                f"a wavelet step needs an even extent, not {self.extents[self.axis]}"
+            )
+        self.filters = filters.to(torch.float32).contiguous()
+
+    def _emit(self, e: Emitter) -> str:
+        wtype = "tensor<2x?xf32>"
+        names = ", ".join(e.size(n) for n in self.extents)
+        cache = self.__dict__.setdefault("_on", {})
+        if e.device not in cache:
+            cache[e.device] = self.filters.to(e.device)
+        f = e.weight(cache[e.device], wtype)
+        return e.emit(
+            f"mri.dwt {f}, {names} {{axis = {self.axis}}} : {wtype} as {self.type}"
+        )
+
+
 class _Adjoint(Linop):
     def __init__(self, op: Linop) -> None:
         self.op = op

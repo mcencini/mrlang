@@ -102,10 +102,10 @@ model is an external step, not yet an op the compiler rewrites around.
 
 ## Priors
 
-`mr.Wavelet(shape, axes, levels, wavelet)` is an orthogonal periodic wavelet
+`mr.Wavelet(shape, axes, levels, wavelet)` is a compiled orthogonal periodic wavelet
 transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
-of the locally-low-rank prior for an image series. Both are PyTorch code for
-now and their plan lines say so; `mr.Grad` (total variation) is compiled.
+of the locally-low-rank prior for an image series, which is PyTorch code for
+now; `mr.Grad` (total variation) is compiled.
 
 ## Temporal basis
 

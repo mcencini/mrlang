@@ -72,6 +72,23 @@ def catalog() -> list[mr.Linop]:
                     add(mr.Mix(make(3, 2), shape, axis=axis))
                 if axis < rank - 1:
                     add(mr.Mix(c(2, 2, *shape[axis + 1 :]), shape, axis=axis))
+        # Wavelet steps (so any transform at least runs step by step), and
+        # whole transforms over the trailing 1 to 3 axes, 1 to 4 levels.  The
+        # filters are data: every wavelet shares these kernels.
+        big = (16,) * rank
+        bank = torch.zeros(2, 2)
+        for axis in range(rank):
+            add(mr.Dwt(big, axis, big, bank))
+        for naxes in range(1, min(rank, 3) + 1):
+            for levels in range(1, 5):
+                add(
+                    mr.Wavelet(
+                        big,
+                        axes=tuple(range(rank - naxes, rank)),
+                        levels=levels,
+                        wavelet="haar",
+                    )
+                )
         # Differences along the trailing 1 to 3 axes (total variation), and
         # their normal operator (a periodic Laplacian) as one kernel.
         for naxes in range(1, min(rank, 3) + 1):
