@@ -1,4 +1,4 @@
-// The vector passes of ../solvers.h on the CPU, on PyTorch's OpenMP threads
+// The solvers of ../solvers.h on the CPU, on PyTorch's OpenMP threads
 // (the library is linked without an OpenMP runtime, as the NUFFT module is).
 //
 // Sums are taken in double over the parts of a fixed split, so that a result
@@ -15,268 +15,50 @@ using namespace mrlang_solvers;
 
 namespace {
 
-constexpr int64_t PART = 1 << 14; // floats
+constexpr int64_t PART = 1 << 13; // entries
 constexpr int64_t RUN = 512;      // groups shrunk at a time
 
-struct Cpu {
+struct Cpu : Passes<Cpu> {
   int threads;
-  double rs = 0, next = 0, pq = 0, size = 0;
-  float step = 0;
-  enum { S0, S1, S2, S3, S4, SLOTS };
   double slots[SLOTS] = {};
 
-  template <class F> void each(int64_t n, F f) {
-    const int64_t m = 2 * n, parts = (m + PART - 1) / PART;
-#pragma omp parallel for num_threads(threads) schedule(static) if (parts > 1)
-    for (int64_t k = 0; k < parts; ++k)
-      f(k * PART, std::min(m, (k + 1) * PART));
-  }
+  explicit Cpu(int count) : threads(count) {}
 
-  template <class F> double sum(int64_t n, F f) {
-    const int64_t m = 2 * n, parts = (m + PART - 1) / PART;
-    double total = 0;
+  /// Sums are in single precision within a part, in double over the parts.
+  template <class P>
+  void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
+    if constexpr (P::In > 0) {
+      double values[P::In];
+      for (int k = 0; k < P::In; ++k)
+        values[k] = slots[in[k]];
+      pass.prepare(values);
+    }
+    const int64_t parts = (n + PART - 1) / PART;
+    double total[P::Out + 1] = {};
 #pragma omp parallel for num_threads(threads) schedule(static) reduction(+ : total) if (parts > 1)
-    for (int64_t k = 0; k < parts; ++k)
-      total += f(k * PART, std::min(m, (k + 1) * PART));
-    return total;
-  }
-
-  void combine(bool add, double factor, void *in, void *out, int64_t n) {
-    auto *a = static_cast<const float *>(in);
-    auto *b = static_cast<float *>(out);
-    const float f = static_cast<float>(factor);
-    each(n, [=](int64_t i, int64_t end) {
-      if (add)
-        for (; i < end; ++i)
-          b[i] += f * a[i];
-      else if (f == 0) // whatever a holds: the array may be new
-        std::fill(b + i, b + end, 0.0f);
-      else
-        for (; i < end; ++i)
-          b[i] = f * a[i];
-    });
-  }
-
-  /// size = |r|^2;  r -= q + rho t + lam x.
-  void residual(void *x_, void *r_, void *q_, void *t_, double rho, double lam, int64_t n) {
-    auto *x = static_cast<const float *>(x_), *q = static_cast<const float *>(q_);
-    auto *t = static_cast<const float *>(t_);
-    auto *r = static_cast<float *>(r_);
-    const float l = static_cast<float>(lam), h = static_cast<float>(rho);
-    size = sum(n, [=](int64_t i, int64_t end) {
-      float s = 0;
+    for (int64_t k = 0; k < parts; ++k) {
+      const P mine = pass; // what the compiler can keep in registers
+      const int64_t end = std::min(n, (k + 1) * PART);
+      float s[P::Out + 1] = {};
 #pragma omp simd reduction(+ : s)
-      for (int64_t j = i; j < end; ++j) {
-        s += r[j] * r[j];
-        r[j] -= q[j] + l * x[j];
-      }
-      if (t)
-#pragma omp simd
-        for (int64_t j = i; j < end; ++j)
-          r[j] -= h * t[j];
-      return static_cast<double>(s);
-    });
-  }
-
-  void start(void *r_, void *p_, bool started, int64_t n) {
-    auto *r = static_cast<const float *>(r_);
-    auto *p = static_cast<float *>(p_);
-    rs = sum(n, [=](int64_t i, int64_t end) {
-      float s = 0;
-#pragma omp simd reduction(+ : s)
-      for (int64_t j = i; j < end; ++j) {
-        p[j] = r[j];
-        s += r[j] * r[j];
-      }
-      return static_cast<double>(s);
-    });
-    if (!started)
-      size = rs;
-  }
-
-  void curvature(void *p_, void *q_, void *t_, double rho, double lam, int64_t n) {
-    auto *p = static_cast<const float *>(p_), *t = static_cast<const float *>(t_);
-    auto *q = static_cast<float *>(q_);
-    const float l = static_cast<float>(lam), h = static_cast<float>(rho);
-    pq = sum(n, [=](int64_t i, int64_t end) {
-      float s = 0;
-      if (t) {
-#pragma omp simd reduction(+ : s)
-        for (int64_t j = i; j < end; ++j) {
-          q[j] += h * t[j] + l * p[j];
-          s += p[j] * q[j];
-        }
-      } else if (l == 0) {
-#pragma omp simd reduction(+ : s)
-        for (int64_t j = i; j < end; ++j)
-          s += p[j] * q[j];
-      } else {
-#pragma omp simd reduction(+ : s)
-        for (int64_t j = i; j < end; ++j) {
-          q[j] += l * p[j];
-          s += p[j] * q[j];
-        }
-      }
-      return static_cast<double>(s);
-    });
-  }
-
-  void reduce(void *r_, void *q_, int64_t n) {
-    auto *r = static_cast<float *>(r_);
-    auto *q = static_cast<const float *>(q_);
-    const float a = step = pq > 0 ? static_cast<float>(rs / pq) : 0.0f;
-    next = sum(n, [=](int64_t i, int64_t end) {
-      float s = 0;
-#pragma omp simd reduction(+ : s)
-      for (int64_t j = i; j < end; ++j) {
-        r[j] -= a * q[j];
-        s += r[j] * r[j];
-      }
-      return static_cast<double>(s);
-    });
-  }
-
-  bool converged(double tol) { return next <= tol * tol * size; }
-
-  void turn(void *x_, void *r_, void *p_, bool last, int64_t n) {
-    auto *x = static_cast<float *>(x_), *p = static_cast<float *>(p_);
-    auto *r = static_cast<const float *>(r_);
-    const float a = step, b = rs > 0 ? static_cast<float>(next / rs) : 0.0f;
-    rs = next;
-    each(n, [=](int64_t i, int64_t end) {
-      if (last)
-#pragma omp simd
-        for (int64_t j = i; j < end; ++j)
-          x[j] += a * p[j];
-      else
-#pragma omp simd
-        for (int64_t j = i; j < end; ++j) {
-          x[j] += a * p[j];
-          p[j] = r[j] + b * p[j];
-        }
-    });
-  }
-
-  // --- sums the loops read ---------------------------------------------------------
-
-  void norm(void *x_, int slot, int64_t n) {
-    auto *x = static_cast<const float *>(x_);
-    slots[slot] = sum(n, [=](int64_t i, int64_t end) {
-      float s = 0;
-#pragma omp simd reduction(+ : s)
-      for (int64_t j = i; j < end; ++j)
-        s += x[j] * x[j];
-      return static_cast<double>(s);
-    });
-  }
-
-  void normalize(void *x, void *y, int slot, int64_t n) {
-    combine(false, slots[slot] > 0 ? 1.0 / std::sqrt(slots[slot]) : 0.0, x, y, n);
+      for (int64_t i = k * PART; i < end; ++i)
+        mine(i, s);
+      for (int o = 0; o < P::Out; ++o)
+        total[o] += s[o];
+    }
+    for (int o = 0; o < P::Out; ++o)
+      slots[out[o]] = total[o] + (add ? slots[out[o]] : 0.0);
   }
 
   void read(int slot, int count, double *out) { std::copy_n(slots + slot, count, out); }
-
-  void clear() { slots[S0] = slots[S1] = slots[S2] = 0; }
-
-  void distance(void *a_, void *b_, int slot, int64_t n) {
-    auto *a = static_cast<const float *>(a_), *b = static_cast<const float *>(b_);
-    slots[slot] = sum(n, [=](int64_t i, int64_t end) {
-      float s = 0;
-#pragma omp simd reduction(+ : s)
-      for (int64_t j = i; j < end; ++j)
-        s += (a[j] - b[j]) * (a[j] - b[j]);
-      return static_cast<double>(s);
-    });
-  }
-
-  void replace(void *fresh, void *old, int slot, int64_t n) {
-    distance(fresh, old, slot, n);
-    combine(false, 1.0, fresh, old, n);
-  }
-
-  void measure(void *gx_, void *z_, int64_t n) {
-    auto *g = static_cast<const float *>(gx_), *z = static_cast<const float *>(z_);
-    const int64_t m = 2 * n, parts = (m + PART - 1) / PART;
-    double r2 = 0, x2 = 0, z2 = 0;
-#pragma omp parallel for num_threads(threads) schedule(static) reduction(+ : r2, x2, z2)           \
-    if (parts > 1)
-    for (int64_t k = 0; k < parts; ++k) {
-      float a = 0, b = 0, c = 0;
-      const int64_t end = std::min(m, (k + 1) * PART);
-#pragma omp simd reduction(+ : a, b, c)
-      for (int64_t j = k * PART; j < end; ++j) {
-        a += (g[j] - z[j]) * (g[j] - z[j]);
-        b += g[j] * g[j];
-        c += z[j] * z[j];
-      }
-      r2 += a, x2 += b, z2 += c;
-    }
-    slots[S0] += r2, slots[S1] += x2, slots[S2] += z2;
-  }
-
-  // --- updates ----------------------------------------------------------------------
-
-  /// z -= step (g - b)
-  void descend(void *z_, void *g_, void *b_, double step, int64_t n) {
-    auto *z = static_cast<float *>(z_);
-    auto *g = static_cast<const float *>(g_), *b = static_cast<const float *>(b_);
-    const float f = static_cast<float>(step);
-    each(n, [=](int64_t i, int64_t end) {
-#pragma omp simd
-      for (int64_t j = i; j < end; ++j)
-        z[j] -= f * (g[j] - b[j]);
-    });
-  }
-
-  /// x = c x + d y
-  void mix(void *x_, void *y_, double c, double d, int64_t n) {
-    auto *x = static_cast<float *>(x_);
-    auto *y = static_cast<const float *>(y_);
-    const float cf = static_cast<float>(c), df = static_cast<float>(d);
-    each(n, [=](int64_t i, int64_t end) {
-#pragma omp simd
-      for (int64_t j = i; j < end; ++j)
-        x[j] = cf * x[j] + df * y[j];
-    });
-  }
-
-  /// r = b + rho (p - q), q possibly absent
-  void gap(void *b_, void *p_, void *q_, double rho, void *r_, int64_t n) {
-    auto *b = static_cast<const float *>(b_), *p = static_cast<const float *>(p_);
-    auto *q = static_cast<const float *>(q_);
-    auto *r = static_cast<float *>(r_);
-    const float h = static_cast<float>(rho);
-    each(n, [=](int64_t i, int64_t end) {
-      if (q)
-#pragma omp simd
-        for (int64_t j = i; j < end; ++j)
-          r[j] = b[j] + h * (p[j] - q[j]);
-      else
-#pragma omp simd
-        for (int64_t j = i; j < end; ++j)
-          r[j] = b[j] + h * p[j];
-    });
-  }
-
-  /// u += a g + old z;  z = u.  g may be z.
-  void absorb(void *u_, void *z_, void *g_, double a, double old, int64_t n) {
-    auto *u = static_cast<float *>(u_), *z = static_cast<float *>(z_);
-    auto *g = static_cast<const float *>(g_);
-    const float af = static_cast<float>(a), of = static_cast<float>(old);
-    each(n, [=](int64_t i, int64_t end) {
-#pragma omp simd
-      for (int64_t j = i; j < end; ++j)
-        z[j] = u[j] += af * g[j] + of * z[j];
-    });
-  }
-
-  void clamp(void *z_, int64_t n) {
-    auto *z = static_cast<float *>(z_);
-    each(n, [=](int64_t i, int64_t end) {
-#pragma omp simd
-      for (int64_t j = i; j < end; ++j)
-        z[j] = z[j] < 0 ? 0.0f : z[j];
-    });
+  void clear(int slot, int count) { std::fill_n(slots + slot, count, 0.0); }
+  void same(int from, int to) { slots[to] = slots[from]; }
+  void zero(void *out, int64_t n) {
+    const int64_t parts = (n + PART - 1) / PART;
+#pragma omp parallel for num_threads(threads) schedule(static) if (parts > 1)
+    for (int64_t k = 0; k < parts; ++k)
+      std::memset(static_cast<cx *>(out) + k * PART, 0,
+                  std::min(PART, n - k * PART) * sizeof(cx));
   }
 
   // --- soft thresholding --------------------------------------------------------------
@@ -299,63 +81,70 @@ struct Cpu {
         g(a * l.joint_stride[0] + b * l.joint_stride[1]);
   }
 
-  /// With u: w = u + a g + old z, z = the shrunk w, u = w - z.  Without: z is
-  /// shrunk in place.  g may be z.
-  void shrink(void *u_, void *z_, void *g_, double a, double old, double t, const Layout &l) {
-    auto *u = static_cast<float *>(u_), *z = static_cast<float *>(z_);
-    auto *g = static_cast<const float *>(g_);
-    const float af = static_cast<float>(a), of = static_cast<float>(old);
+  /// f(first entry, count, stride) with a stride of one known to the
+  /// compiled code where it is one, as it mostly is.
+  template <class F> void strided(const Layout &l, F f) {
+    if (l.kept_stride[1] == 1)
+      runs(l, [&](int64_t at, int64_t count, int64_t) {
+        f(at, count, std::integral_constant<int64_t, 1>{});
+      });
+    else
+      runs(l, f);
+  }
+
+  /// z = the shrunk z, in place.
+  void shrink(void *z_, double t, const Layout &l) {
+    auto *z = static_cast<cx *>(z_);
     const float tf = static_cast<float>(t);
-    runs(l, [=, &l](int64_t at, int64_t count, int64_t s) {
-      float m[RUN];
-      std::fill_n(m, count, 0.0f);
-      // A stride of one is by far the usual case: let the compiler see it.
-      auto both = [&](auto stride) {
-        joint(l, [&](int64_t o) {
-          float *__restrict w = (u ? u : z) + 2 * (at + o);
-          if (u) {
-            const float *zz = z + 2 * (at + o), *gg = g + 2 * (at + o);
-#pragma omp simd
-            for (int64_t i = 0; i < count; ++i) {
-              const int64_t j = 2 * i * stride;
-              w[j] += af * gg[j] + of * zz[j];
-              w[j + 1] += af * gg[j + 1] + of * zz[j + 1];
-            }
-          }
-#pragma omp simd
-          for (int64_t i = 0; i < count; ++i) {
-            const int64_t j = 2 * i * stride;
-            m[i] += w[j] * w[j] + w[j + 1] * w[j + 1];
-          }
-        });
-        // c = t / max(|w|, t):  z = (1 - c) w  and  u = c w.
+    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
+      float m[RUN] = {};
+      joint(l, [&](int64_t o) {
 #pragma omp simd
         for (int64_t i = 0; i < count; ++i)
-          m[i] = tf / std::max(std::sqrt(m[i]), tf);
-        joint(l, [&](int64_t o) {
-          float *__restrict zz = z + 2 * (at + o);
-          float *uu = u + (u ? 2 * (at + o) : 0);
-          if (u) {
+          m[i] += square<float>(z[at + o + i * stride]);
+      });
+      kept(m, tf, count);
+      joint(l, [&](int64_t o) {
 #pragma omp simd
-            for (int64_t i = 0; i < count; ++i) {
-              const int64_t j = 2 * i * stride;
-              const float x = uu[j], y = uu[j + 1], c = m[i];
-              zz[j] = (1 - c) * x, zz[j + 1] = (1 - c) * y;
-              uu[j] = c * x, uu[j + 1] = c * y;
-            }
-          } else {
+        for (int64_t i = 0; i < count; ++i)
+          z[at + o + i * stride] = (1 - m[i]) * z[at + o + i * stride];
+      });
+    });
+  }
+
+  /// c = t / max(|w|, t) from |w|^2: shrinking w by t leaves (1 - c) w.
+  static void kept(float *m, float t, int64_t count) {
 #pragma omp simd
-            for (int64_t i = 0; i < count; ++i) {
-              const int64_t j = 2 * i * stride;
-              zz[j] *= 1 - m[i], zz[j + 1] *= 1 - m[i];
-            }
-          }
-        });
-      };
-      if (s == 1)
-        both(std::integral_constant<int64_t, 1>{});
-      else
-        both(s);
+    for (int64_t i = 0; i < count; ++i)
+      m[i] = t / std::max(std::sqrt(m[i]), t);
+  }
+
+  /// z = the shrunk w and u = w - z;  with `ahead`, z = z - u already.
+  void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
+    const float tf = static_cast<float>(t), k = ahead ? 2.0f : 1.0f;
+    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
+      float m[RUN] = {};
+      joint(l, [&](int64_t o) {
+        const Relaxed mine = w;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i) {
+          const int64_t j = at + o + i * stride;
+          const cx a = mine(j);
+          mine.u[j] = a;
+          m[i] += square<float>(a);
+        }
+      });
+      kept(m, tf, count);
+      joint(l, [&](int64_t o) {
+        cx *const u = w.u, *const z = w.z;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i) {
+          const int64_t j = at + o + i * stride;
+          const cx a = u[j];
+          z[j] = (1 - k * m[i]) * a;
+          u[j] = m[i] * a;
+        }
+      });
     });
   }
 
@@ -408,7 +197,7 @@ struct Cpu {
     int64_t rows = 1;
     for (int k = 0; k < rank - 1; ++k)
       rows *= shape[k];
-#pragma omp parallel for num_threads(threads) schedule(static) if (rows * last > PART)
+#pragma omp parallel for num_threads(threads) schedule(static) if (rows * last > 2 * PART)
     for (int64_t row = 0; row < rows; ++row) {
       int64_t rest = row, to = 0, stride = 1;
       for (int k = rank - 2; k >= 0; --k) {

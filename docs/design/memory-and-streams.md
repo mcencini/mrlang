@@ -98,7 +98,7 @@ artifacts.  So the frequency sets are the default, and iGROG is the faster
 option for data prepared with ROVir; the tool itself stays in bartorch and
 mrlang's Cartesian operators take its output.
 
-The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
+The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with BART's `src/iter/italgos.c` and
 `src/iter/admm.c` (2026-12-22):
 
 - `cg` is `conjgrad`: the same recurrences, the same three vectors beside

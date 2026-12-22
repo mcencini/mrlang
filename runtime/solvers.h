@@ -7,8 +7,9 @@
 // transform, a PyTorch function, an operator run in slabs) is a callback to
 // the host, which knows the buffers by the same numbers.
 //
-// The caller owns every buffer.  The loops are written once, here, on the few
-// vector passes that solvers.cpp (CPU) and solvers.cu (CUDA) provide.
+// The caller owns every buffer.  The loops are written once, here, and so are
+// the vector passes they consist of, in common/passes.h; solvers.cpp (CPU) and
+// solvers.cu (CUDA) run them.
 //
 // Algorithms: conjgrad, power and fista of BART's src/iter/italgos.c, and
 // admm of src/iter/admm.c.  Vector operations that follow one another are
@@ -22,6 +23,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+
+#include "common/passes.h"
 
 namespace mrlang_solvers {
 
@@ -162,17 +165,17 @@ int64_t cg(V &v, const System &K, int64_t n, bool started, double tol, int64_t i
 /// start, y its image.  Negative: a host step failed.
 template <class V> double power(V &v, const Program &A, int64_t n, int64_t iters) {
   void *x = A.buffers[0], *y = A.buffers[1];
-  v.norm(x, V::S0, n);
-  v.normalize(x, x, V::S0, n);
+  v.norm(x, S0, n);
+  v.normalize(x, x, S0, n);
   for (int64_t i = 0; i < iters; ++i) {
     if (apply(v, A, 0, 1))
       return -1;
-    v.norm(y, V::S0, n);
+    v.norm(y, S0, n);
     if (i + 1 < iters)
-      v.normalize(y, x, V::S0, n);
+      v.normalize(y, x, S0, n);
   }
   double s[1];
-  v.read(V::S0, 1, s);
+  v.read(S0, 1, s);
   return std::sqrt(s[0]);
 }
 
@@ -236,7 +239,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     return hooks.prox(hooks.context, index, z, step);
   case PROX_SOFT:
     if (t > 0)
-      v.shrink(nullptr, a, nullptr, 0, 0, t, g.layout);
+      v.shrink(a, t, g.layout);
     return 0;
   case PROX_SCALE:
     v.combine(false, 1.0 / (1.0 + t), a, a, g.size);
@@ -266,7 +269,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     }
     if (apply(v, *g.forward, from, g.coefficients))
       return 1;
-    v.shrink(nullptr, buffers[g.coefficients], nullptr, 0, 0, t, g.layout);
+    v.shrink(buffers[g.coefficients], t, g.layout);
     if (apply(v, *g.adjoint, g.coefficients, from))
       return 1;
     if (shift)
@@ -309,15 +312,15 @@ template <class V> int64_t fista(V &v, Fista &f) {
     return -1;
   v.combine(false, 1.0, buffers[x], buffers[z], f.n);
   if (f.tol > 0)
-    v.norm(b, V::S1, f.n);
+    v.norm(b, S1, f.n);
   double t = longer(1.0);
   for (int64_t i = 0; i < f.iters; ++i) {
     if (apply(v, *f.normal, z, FISTA_G))
       return -1;
     if (f.tol > 0 && i % f.check == 0) {
-      v.distance(g, b, V::S0, f.n);
+      v.distance(g, b, S0, f.n);
       double s[2];
-      v.read(V::S0, 2, s);
+      v.read(S0, 2, s);
       if (s[0] < f.tol * f.tol * s[1]) {
         f.result = z;
         return prox(v, buffers, *f.prior, 0, z, f.shrinks[i], i + 1, f.hooks) ? -1 : i;
@@ -349,8 +352,8 @@ struct Split {
   const Program *forward, *adjoint;
   Prox *prox;
   int64_t size;
-  int32_t z, u, v; // v: room for G x, only when the residuals are wanted
-  int32_t padding;
+  int32_t z, u, v; // v: room for G x, or -1
+  int32_t behind;  // z holds z - u, which the next right-hand side needs
 };
 
 struct Admm {
@@ -417,18 +420,27 @@ template <class V> int64_t admm(V &v, Admm &f) {
     }
     return 0;
   };
+  // The scaled duals carry 1 / rho.
+  auto rescale = [&](double factor) {
+    for (int64_t j = 0; j < f.count; ++j) {
+      Split &s = f.splits[j];
+      void *z = buffers[s.z], *u = buffers[s.u];
+      if (s.behind)
+        v.combine(true, 1.0, u, z, s.size);
+      s.behind = false;
+      v.combine(false, factor, u, u, s.size);
+    }
+    if (f.residuals)
+      v.combine(false, factor, buffers[f.hu], buffers[f.hu], f.n);
+  };
   if (f.residuals && (gather(false, f.hz) || gather(true, f.hu)))
     return -1;
 
   int64_t i = 0;
   for (; i < f.iters; ++i) {
     const double wanted = f.rho_count > 1 ? f.rhos[i < f.rho_count ? i : f.rho_count - 1] : rho;
-    if (wanted != rho) { // the scaled duals carry 1 / rho
-      for (int64_t j = 0; j < f.count; ++j)
-        v.combine(false, rho / wanted, buffers[f.splits[j].u], buffers[f.splits[j].u],
-                  f.splits[j].size);
-      if (f.residuals)
-        v.combine(false, rho / wanted, buffers[f.hu], buffers[f.hu], f.n);
+    if (wanted != rho) {
+      rescale(rho / wanted);
       rho = wanted;
     }
 
@@ -440,7 +452,9 @@ template <class V> int64_t admm(V &v, Admm &f) {
       for (int64_t j = 0; j < f.count; ++j) {
         Split &s = f.splits[j];
         if (s.forward) {
-          v.combine(true, -1.0, buffers[s.u], buffers[s.z], s.size); // z holds z - u
+          if (!s.behind)
+            v.combine(true, -1.0, buffers[s.u], buffers[s.z], s.size);
+          s.behind = true;
           if (apply(v, *s.adjoint, s.z, f.t))
             return -1;
           v.gap(base, image, nullptr, rho, r, f.n);
@@ -459,30 +473,40 @@ template <class V> int64_t admm(V &v, Admm &f) {
     started = true;
 
     if (f.residuals)
-      v.clear();
+      v.clear(S0, 3);
     const double a = f.alpha;
     for (int64_t j = 0; j < f.count; ++j) {
       Split &s = f.splits[j];
       void *z = buffers[s.z], *u = buffers[s.u], *gx = x;
-      // u <- the relaxed G x + u, whose prox is the new z;  u <- u - z
-      double old = 1.0 - a; // of z, in the pass below
+      const double t = s.prox->weight / rho;
+      const bool soft = s.prox->kind == PROX_SOFT && t > 0;
+      // u <- the relaxed G x + u, whose prox is the new z;  u <- u - z.
+      // The relaxation adds (1 - a) times the old z, which is z + u where z
+      // holds the difference.
+      double of_u = 1.0, of_z = 1.0 - a;
+      if (s.behind)
+        of_u += of_z;
       if (s.forward) {
-        const int32_t to = f.residuals ? s.v : s.z;
-        if (!f.residuals && old != 0) { // z holds z - u, and is about to go
-          v.mix(u, z, 1.0 + old, old, s.size);
-          old = 0;
-        } else if (!f.residuals) {
-          old = 0;
+        const bool apart = s.v >= 0 && (f.residuals || soft);
+        if (!apart) { // G x goes where z is: use that first
+          if (of_z != 0)
+            v.mix(u, z, of_u, of_z, s.size);
+          of_u = 1.0;
+          of_z = 0.0;
         }
+        const int32_t to = apart ? s.v : s.z;
         if (apply(v, *s.forward, CG_X, to))
           return -1;
         gx = buffers[to];
       }
-      const double t = s.prox->weight / rho;
-      if (s.prox->kind == PROX_SOFT && t > 0) {
-        v.shrink(u, z, gx, a, old, t, s.prox->layout);
+      s.behind = false;
+      if (soft) {
+        // Everything in one pass, with the next iteration's z - u.
+        s.behind = s.forward && !f.residuals;
+        v.shrink(Relaxed{(cx *)u, (cx *)z, (cx *)gx, float(of_u), float(of_z), float(a)}, s.behind, t,
+                 s.prox->layout);
       } else {
-        v.absorb(u, z, gx, a, old, s.size); // u += a gx + old z;  z = u
+        v.absorb(u, z, gx, of_u, of_z, a, s.size); // u = of_u u + of_z z + a gx;  z = u
         if (prox(v, buffers, *s.prox, int32_t(j), s.z, 1.0 / rho, i + 1, f.hooks))
           return -1;
         v.combine(true, -1.0, z, u, s.size);
@@ -497,12 +521,12 @@ template <class V> int64_t admm(V &v, Admm &f) {
     if (f.residuals) {
       if (gather(false, f.fresh))
         return -1;
-      v.replace(buffers[f.fresh], buffers[f.hz], V::S3, f.n); // |new - old|^2;  old = new
+      v.replace(buffers[f.fresh], buffers[f.hz], S3, f.n); // |new - old|^2;  old = new
       if (gather(true, f.hu))
         return -1;
-      v.norm(buffers[f.hu], V::S4, f.n);
+      v.norm(buffers[f.hu], S4, f.n);
       double m[5]; // one read for all of them
-      v.read(V::S0, 5, m);
+      v.read(S0, 5, m);
       const double primal = std::sqrt(m[0]), scale = std::sqrt(m[1] > m[2] ? m[1] : m[2]);
       const double dual = rho * std::sqrt(m[3]), dual_scale = rho * std::sqrt(m[4]);
       if (primal < f.abstol * std::sqrt(2.0 * splits) + f.reltol * scale &&
@@ -528,11 +552,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
       factor = 2.0;
     if (factor != 1.0 && i + 1 < f.iters) {
       rho *= factor;
-      for (int64_t j = 0; j < f.count; ++j)
-        v.combine(false, 1.0 / factor, buffers[f.splits[j].u], buffers[f.splits[j].u],
-                  f.splits[j].size);
-      if (f.residuals)
-        v.combine(false, 1.0 / factor, buffers[f.hu], buffers[f.hu], f.n);
+      rescale(1.0 / factor);
     }
   }
   f.rho = rho;

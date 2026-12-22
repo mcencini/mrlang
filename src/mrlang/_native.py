@@ -526,7 +526,7 @@ class Split(ctypes.Structure):
         ("adjoint", ctypes.POINTER(_Program)),
         ("prox", ctypes.POINTER(Prox)),
         ("size", ctypes.c_int64),
-        *[(n, ctypes.c_int32) for n in ("z", "u", "v", "padding")],
+        *[(n, ctypes.c_int32) for n in ("z", "u", "v", "behind")],
     ]
 
 
@@ -673,7 +673,8 @@ def admm(
         programs.append(None if g is None else [Program(o, pool) for o in (g, g.H)])
         z, u = pool.new(shape), pool.new(shape)
         duals.append(u)
-        v = pool.add(part(shape)) if g is not None and balance.wanted else -1
+        # G x: apart where there is room, so that one pass does the rest.
+        v = pool.add(part(shape)) if g is not None and size <= len(room) else -1
         splits.append(Split(None, None, None, size, z, u, v, 0))
     terms = [Program(g.N, pool) for g in G if g is not None]
     # Every array is known now: the C views can be made.

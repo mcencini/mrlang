@@ -1,0 +1,102 @@
+# Solvers: C++ loops, steps, gradients
+
+## Three ways to use one algorithm
+
+| | What it is | Its gradient |
+|---|---|---|
+| `mr.cg`, `mr.fista`, `mr.admm` | the whole loop, in C++ | implicit: that of the converged solution, by one more run of the same solver; no iterates stored |
+| `mr.ISTBlock`, `mr.FISTABlock`, `mr.ADMMBlock` | one step, a PyTorch module | of the step as written, through every step taken; the linear system inside an ADMM step is still implicit |
+| the operators and `prior.prox` | compiled pieces for a loop of one's own | the adjoint for an operator; the proximal step's own derivative |
+
+The implicit gradient assumes convergence. After 80 ADMM iterations on a small
+trajectory problem it was 2 % off, after 400 it was 0.07 % off. An unrolled
+network with a few fixed iterations needs the steps.
+
+Gradients reach the data, the regularization weights, a denoiser's parameters,
+and what an operator was built from: coil maps, sampling and density weights, a
+subspace basis, a convolution kernel, a trajectory. Forward mode works
+everywhere backward mode does. Second derivatives through a solver raise an
+error.
+
+## Implicit rules
+
+With `N` the normal operator and `D` the derivative of a proximal step `P` at
+the solution:
+
+- `cg`: `dx = (N + lam)^-1 (db - dN x - dlam x)`.
+- `fista`: `x = P(x - s (N x - b))`, so `dx = D (dx - s (N dx - db))`: FISTA
+  again, with `D` in the place of `P`.
+- `admm`: likewise, with `D_j` in the place of each `P_j`. The gradient of prox
+  `j`'s value is `rho (G_j w + u_j)` for the final `w` and `u_j` of that run.
+
+The adjoint of each is the same solve with `D^T`, and `D^T = D` for the proximal
+step of a convex function. Random shifts (wavelet, low rank) are left out of
+`D`, since the map to differentiate is not a different one in every iteration.
+
+## The native module
+
+`runtime/solvers.h` has the loops, and `runtime/common/passes.h` the vector passes
+they consist of, each written once. `runtime/cpu/solvers.cpp` and
+`runtime/cuda/solvers.cu` are backends: one template each that runs any pass.
+What follows one another is merged into one pass over memory. An ADMM step for
+total variation relaxes, shrinks, updates the dual and prepares the next right-hand
+side in one.
+`src/mrlang/_native.py` describes a solve to them:
+
+- `Pool`: every array of the solve, by number. All programs share one, and with
+  it the intermediate arrays.
+- `Program`: an operator as a list of steps between arrays. Compiled kernels are
+  called directly. The NUFFT, PyTorch functions and operators that run in slabs
+  are callbacks.
+- `ProxStep`: a proximal step. The library's own priors run in C++ (soft
+  thresholding with joint axes, L2, non-negativity, low rank, wavelets with
+  random shifts). Subclasses and functions are callbacks.
+
+`print(mr.solver_plan(A.N, priors, b))` says which of these stay in C++, and why
+the others do not.
+
+Memory: ADMM keeps the image, the residual of its linear system and two arrays per
+prior. The search direction of the linear solve, the work arrays of the wavelet
+prior and `G x` are needed at different times and share one block.
+
+On CUDA, scalars stay on the card as partial sums. A read makes the card wait
+(about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
+residuals, all of them in one read.
+
+## References
+
+| Piece | Reference |
+|---|---|
+| `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
+| `admm` | BART `src/iter/admm.c` |
+| blocks and their states | bartorch `optim/_blocks.py` |
+| implicit gradient of a linear solve | BART `src/nlops/norm_inv.c`; bartorch `optim/_autograd.py`, `_Resolvent` in `optim/_blocks.py` |
+| wavelet and low-rank proximal steps | BART `src/wavelet/`, `src/lowrank/lrthresh.c` |
+| implicit gradients of FISTA and ADMM as the same solver, linearised | none; bartorch's `FixedPoint` (`optim/_fixed_point.py`) iterates the vector-Jacobian product of a plain step |
+| derivative of singular-value shrinkage; derivative along the trajectory | none (standard formulas) |
+| merged vector passes, shared memory between stages | none |
+
+ADMM's residuals cost one more adjoint `G^H` per iteration here and two in BART:
+the sums of `G^H z` and `G^H u` are kept, and the next right-hand side is made from
+them.
+
+## ADMM's inner solve
+
+Ten conjugate-gradient steps with a relative tolerance of 1e-4 are the default.
+Milliseconds on four CPU cores until the image is within 1 % of the converged one,
+total variation, 128 x 128, 8 coils, `rho` 0.5 and 0.05, with operators scaled so
+that the largest eigenvalue is about one:
+
+| Inner solve | density-weighted radial | Cartesian, 30 % |
+|---|---|---|
+| 10 steps, 1e-4 (default) | 407, 91 | 287, 358 |
+| 10 steps, 1e-3 (BART) | 223, 64 | 223, 716 |
+| 5 steps, no tolerance | 374, 54 | 364, 472 |
+| 3 steps, no tolerance | 204, 38 | 498, 674 |
+| 2 steps, no tolerance | 165, 37 | never, 640 |
+
+Fewer steps win on easy problems and stall on the undersampled Cartesian one. On
+radial data without density weights, BART's tolerance did not reach 1 % within 400
+iterations at `rho` 0.5. The default is seldom the fastest but always arrives.
+`rho` matters more than any of this: on the radial data a value ten times smaller
+was four to eight times faster.
