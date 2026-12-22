@@ -11,6 +11,7 @@ lands in dist/.  Needs ``pip install build wheel``.
 from __future__ import annotations
 
 import argparse
+import ast
 import pathlib
 import shutil
 import subprocess
@@ -39,6 +40,16 @@ def run(cmd):
     subprocess.run([str(c) for c in cmd], check=True)
 
 
+def modules() -> tuple[str, ...]:
+    """MODULES of tools/build_modules.py, read without importing it: that
+    needs PyTorch, and putting a wheel together does not."""
+    source = (ROOT / "tools" / "build_modules.py").read_text()
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and node.targets[0].id == "MODULES":
+            return ast.literal_eval(node.value)
+    sys.exit("tools/build_modules.py defines no MODULES")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("libdirs", nargs="+", type=pathlib.Path)
@@ -64,21 +75,16 @@ def main() -> None:
                 # Import libraries (.lib) only serve to link; they stay out.
                 if path.suffix == suffix or path.name.startswith("LICENSE"):
                     shutil.copy(path, kernels / path.name)
-        # The runtime compiles the vendored DUCC0 in (BSD-3-Clause).
-        shutil.copy(
-            ROOT / "third_party" / "ducc0" / "LICENSE.md",
-            kernels / "LICENSE.ducc0-runtime.md",
-        )
+        # What is compiled in from third_party (DUCC0, BSD-3-Clause, and
+        # whatever the modules vendor) ships its notices.
+        for notice in sorted((ROOT / "third_party").glob("*/*")):
+            if notice.is_file() and notice.name.startswith(("LICENSE", "NOTICE")):
+                name = f"LICENSE.{notice.parent.name}-{notice.name}"
+                shutil.copy(notice, kernels / name)
         found = {p.name for p in kernels.glob(f"*{suffix}")}
-        for stem in (
-            "runtime_cpu_",
-            "kernels_cpu_",
-            "models_cpu_",
-            "nufft_cpu_",
-            "low_rank_cpu_",
-            "solvers_cpu_",
-            "wavelet_cpu_",
-        ):
+        # Every module tools/build_modules.py builds must be there too.
+        for stem in ("runtime", "kernels", "models", "nufft", *modules()):
+            stem = f"{stem}_cpu_"
             if not any(name.startswith(stem) for name in found):
                 sys.exit(f"no {stem}*{suffix} in {', '.join(map(str, args.libdirs))}")
 
