@@ -308,7 +308,7 @@ def test_solvers_take_priors(device):
     with pytest.raises(ValueError, match="mr.admm"):
         mr.fista(A.N, b, TV)
     # An L2 prior is Tikhonov regularisation, which CG solves too.
-    ridge = mr.admm(A.N, b, mr.priors.L2(0.1), rho=0.1, iters=150)
+    ridge = mr.admm(A.N, b, mr.priors.L2(0.1), rho=0.1, iters=150, cg_tol=1e-5)
     assert rel(ridge, mr.cg(A.N, b, lam=0.1, iters=60)) < 1e-3
     # A denoiser in place of a prox, and a prior of one's own.
     calls = []
@@ -326,10 +326,46 @@ def test_admm_agrees_with_fista_on_the_same_problem():
     b = A.H(A(cplx(16, 16, seed=4)))
     W = mr.priors.Wavelet((-2, -1), 0.5, randshift=False)
     x1 = mr.fista(A.N, b, W, iters=400)
-    x2 = mr.admm(A.N, b, W, rho=2.0, iters=150, cg_iters=10)
+    x2 = mr.admm(A.N, b, W, rho=2.0, iters=150, cg_tol=1e-5)
     assert rel(x1, x2) < 1e-3
 
 
 def test_priors_print_what_they_are():
     text = repr(mr.priors.Wavelet((-2, -1), 0.01))
     assert text.startswith("Wavelet(axes=(-2, -1), weight=0.01") and "_" not in text
+
+
+def test_solver_options():
+    A = mr.Sense(cplx(3, 16, 16), mask=torch.ones(16, 16))
+    b = A.H(A(cplx(16, 16, seed=4)))
+    seen, steps = [], []
+
+    def prox(v, step):
+        steps.append(step)
+        return mr.soft_threshold(v, 0.0)
+
+    # The tolerance ends the run early, at an image that satisfies it.
+    x = mr.fista(A.N, b, prox, iters=500, tol=1e-3, monitor=lambda i, x: seen.append(i))
+    assert 5 <= len(seen) < 400
+    assert rel(A.N(x), b) < 2e-3
+    # Continuation: BART's exp(log(c) i / n), and the last factor used twice.
+    steps.clear()
+    mr.fista(A.N, b, prox, step=0.5, iters=4, continuation=0.1)
+    want = [0.5 * 0.1 ** (i / 4) for i in (1, 2, 3, 3)]
+    assert steps == pytest.approx(want)
+    # Nothing to solve, and nothing that can be solved.
+    zero, L1 = torch.zeros_like(b), mr.priors.L1(0.1)
+    for solve in (mr.fista, mr.admm):
+        assert solve(A.N, zero, L1).norm() == 0
+        with pytest.raises(ValueError, match="infinite or undefined"):
+            solve(A.N, b * float("nan"), L1)
+    for bad in (
+        {"rho": 0.0},
+        {"hogwild": True, "dynamic_rho": True},
+        {"rho": (1.0, 2.0), "hogwild": True},
+        {"dynamic_tau": True},
+    ):
+        with pytest.raises(ValueError):
+            mr.admm(A.N, b, L1, **bad)
+    with pytest.raises(ValueError, match="continuation"):
+        mr.fista(A.N, b, L1, continuation=0.0)

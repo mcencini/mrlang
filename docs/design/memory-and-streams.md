@@ -84,17 +84,21 @@ The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
 - `cg` is `conjgrad`: the same recurrences, the same three vectors beside
   `x`, the same exits on a zero residual and a zero curvature (here as a
   guarded division on the device, so that no value is read back per
-  iteration). The residual test runs every `check` iterations for the same
-  reason; BART tests every iteration.
+  iteration). The residual test runs after the step, as in BART, but only
+  every `check` iterations.
 - `max_eig` is `power`.
-- `fista` has the plain momentum of BART's `fista`/`ravine` only. Missing
-  from BART: the stop on the residual norm (`epsilon`), continuation of the
-  threshold (`ist_continuation`), the restart options of `ravine_conf`, and
-  the monitor callback.
-- `admm` solves the same splitting with warm-started conjugate gradients.
-  Missing from BART's `admm`: the primal and dual residual stop
-  (`ABSTOL`/`RELTOL`), residual balancing of `rho` (`dynamic_rho`, `mu`,
-  `tau`), over-relaxation (`alpha`) and the `fast`/`hogwild` variants.
+- `fista` has BART's residual stop, continuation, momentum constants (`pqr`),
+  step halving (`hogwild`) and monitor. The default step is 0.95 over the
+  largest eigenvalue, as in BART. The loop is cut at another point, so a zero
+  start costs no prox.
+- `admm` has the over-relaxation, the primal and dual residual stop, the
+  dynamic `rho` and `tau`, `hogwild` and the warm start of BART's `admm`, and
+  the `rho` schedule of bartorch's `ADMMBlock`. Two differences: `iters` counts
+  outer iterations, not conjugate-gradient steps, and the inner tolerance is
+  1e-4, not 1e-3 (see the docstring). BART's `fast` is the default here:
+  residuals are computed only when something needs them. Not ported: biases.
+- `src/tests/test_against_bartorch.py` compares the results of both solvers
+  with bartorch's.
 
 ## Not done yet
 
