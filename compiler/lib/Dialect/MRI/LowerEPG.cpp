@@ -107,6 +107,11 @@ struct Math {
   Value mul(Value x, Value y) const { return b.create<arith::MulFOp>(loc, x, y, fast()); }
   Value add(Value x, Value y) const { return b.create<arith::AddFOp>(loc, x, y, fast()); }
   Value sub(Value x, Value y) const { return b.create<arith::SubFOp>(loc, x, y, fast()); }
+  /// |x|, spelled out: math.absf becomes a library call on a card.
+  Value magnitude(Value x) {
+    Value below = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, x, cst(0.0));
+    return b.create<arith::SelectOp>(loc, below, neg(x), x);
+  }
   Value neg(Value x) const { return b.create<arith::NegFOp>(loc, x); }
   Value mad(Value x, Value y, Value z) const { return add(mul(x, y), z); }
 
@@ -759,7 +764,7 @@ void Emitter::sample(Value j) {
     when(flag(flags, NEW_LAPSE), [&] {
       Value t = time(1);
       auto [cosine, sine] = precession(t);
-      Value size = b.create<math::AbsFOp>(loc, t);
+      Value size = m.magnitude(t);
       Value spread = m.expAndExpm1(m.neg(m.mul(rate3, size))).first;
       set(lapse, m.mul(spread, cosine), 0);
       set(lapse, m.neg(m.mul(spread, sine)), 1);
@@ -826,7 +831,7 @@ void Emitter::sample(Value j) {
         Value w = m.mul(time(1), m.cst(TWO_PI)); // times -i
         v = {m.mad(w, out[0].second, v.first), m.sub(v.second, m.mul(w, out[0].first))};
       } else if (t > 0 && wrt[t - 1] == T2_PRIME) {
-        Value w = m.mul(b.create<math::AbsFOp>(loc, time(1)), slope3);
+        Value w = m.mul(m.magnitude(time(1)), slope3);
         v = {m.mad(w, out[0].first, v.first), m.mad(w, out[0].second, v.second)};
       }
       out.push_back(v);

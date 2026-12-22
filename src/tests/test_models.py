@@ -5,6 +5,7 @@ double precision, differentiated by PyTorch, and BlochSim where installed."""
 
 import dataclasses
 import math
+import re
 
 import mrlang as mr
 import pytest
@@ -292,13 +293,15 @@ def test_projection_during_the_simulation(device, coefficients, name):
 
 
 def test_shipped_cuda_code_keeps_to_what_every_card_has():
-    """LLVM writes max.NaN for sm_60 too, and only the driver refuses it."""
+    """LLVM writes max.NaN for sm_60 too, and calls functions that no library
+    here provides (__nv_fabsf): only the driver refuses either."""
     import pathlib
 
     libraries = (pathlib.Path(mr.__file__).parent / "_kernels").glob("*_cuda.so")
     for path in libraries:
         code = path.read_bytes()
         assert b"max.NaN" not in code and b"min.NaN" not in code, path.name
+        assert not re.search(rb"\.extern\s+\.func", code), path.name
 
 
 def test_a_basis_changed_in_place_is_noticed():
