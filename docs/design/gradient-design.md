@@ -379,9 +379,11 @@ The RMS B1 changes by 12 % at most, so root flipping answers a peak B1
 limit, not a SAR limit.  A design without it takes 25 to 35 ms; designs are cached
 by their arguments.
 
-Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
-`check_sar` over 10 s and 6 minutes), and the other pulse families
-(spectral-spatial, 2-D selective, parallel transmit).
+Not here: SAR over the sliding windows of a whole sequence (pypulseqpp's
+`check_sar` over 10 s and 6 minutes).  It walks the blocks of a Pulseq
+sequence, and mrlang has no sequence of blocks to walk: the check stays in
+pypulseqpp, and `sar` gives the same numbers for one pulse or one repetition.
+Not here yet: 2-D selective and parallel-transmit pulses.
 
 The equiripple filters and the flip: the pulse is scaled, as in pypulseqpp, so
 that the centre of the band gets the flip exactly.  A least-squares filter
@@ -440,9 +442,24 @@ nominal B1, where sin(0.5) is 0.48, and under 0.002 at 0.8 and 1.2.
 and 0.58 rad, four times for twice the B1, and tips nothing.  Both equal
 pypulseqpp's to 4e-14.
 
-The spectral-spatial and 2-D selective pulses of pypulseqpp, and its
-B1-selective gSlider and Hadamard pulses, build Pulseq events around these
-designs and are not copied yet.
+The 2-D selective and parallel-transmit pulses of pypulseqpp, and its
+B1-selective gSlider and Hadamard pulses, are not copied yet.
+
+`spectral_spatial(flip, thickness, spectral_bandwidth, max_grad=, max_slew=)`
+is pypulseqpp's `make_spsp_pulse`: slice-selective subpulses, one per lobe of
+an alternating gradient, weighted by a spectral envelope, so a slice is
+excited only within a band around the carrier.  Both are small-tip SLR
+designs, and each subpulse is played over its whole lobe, ramps included,
+with `verse`.  It returns the pulse, the gradient at the pulse's samples and
+as corner points, and the area of the lobe that rephases the slice.  398
+pulses equal pypulseqpp's to 2e-14 (pulse, corner points, rephasing area) and
+178 are refused by both.  Played through `mr.spinors` (30 degrees, 10 mm,
+300 Hz, 12 subpulses, 10.08 ms, 2.5 uT at its peak): the centre of the slice
+gets the flip on resonance, half of it at +-150 Hz, under 1 % of full
+magnetization from 300 to 700 Hz, and the band again at 1190 Hz, one over the
+time between subpulses; the slice is 9.6 mm wide at half height.  At the fat
+frequency of 3 T (-440 Hz) up to 6 % is excited off the slice's centre, which
+is what opposed lobes without fly-back cost.
 
 ## VERSE: trading peak B1 against time
 

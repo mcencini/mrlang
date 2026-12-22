@@ -380,6 +380,8 @@ phased or signed sub-slices and its trains of pulses with one profile, and
 `adiabatic` gives hyperbolic-secant, WURST, BIR-4 and GOIA-WURST pulses and
 `half_passages` a pair of adiabatic half passages; `b1_selective` excites a
 band of B1 without a gradient and `bloch_siegert` encodes B1 in the phase.
+`spectral_spatial` excites a slice only within a band of frequencies (water
+and not fat), on an alternating gradient.
 
 `tune` raises a score by the numbers of a block (angles, times, a whole train
 of angles) within bounds and limits, against a simulation of the sequence,

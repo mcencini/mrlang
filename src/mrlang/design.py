@@ -92,6 +92,8 @@ __all__ = [
     "bloch_siegert",
     "tune",
     "Tuned",
+    "spectral_spatial",
+    "SpectralSpatial",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -2398,3 +2400,157 @@ def bloch_siegert(
     sign = (frequency_sign > 0) - (frequency_sign < 0)
     phase = sign * torch.cumsum(sweep, 0) * dt
     return (amplitude * torch.polar(torch.ones_like(phase), phase)).to(dtype)
+
+
+class SpectralSpatial(NamedTuple):
+    """What :func:`spectral_spatial` returns."""
+
+    #: The pulse ``(samples,)``, in tesla, on its raster.
+    b1: torch.Tensor
+    #: The gradient at each sample of the pulse, in T/m: lobes of alternating
+    #: sign, read at the middle of each sample.
+    gradient: torch.Tensor
+    #: The same gradient as corner points: times in seconds from the pulse's
+    #: start, and the amplitude at each, in T/m.
+    times: torch.Tensor
+    amplitudes: torch.Tensor
+    #: Area in T s/m of the lobe that must follow to rephase the slice: one
+    #: lobe's area when an odd number of lobes follows the pulse's centre,
+    #: otherwise 0.
+    rephase_area: float
+
+
+def spectral_spatial(
+    flip: float,
+    thickness: float,
+    spectral_bandwidth: float,
+    *,
+    max_grad: float,
+    max_slew: float,
+    spatial_time_bandwidth: float = 4.0,
+    spectral_time_bandwidth: float = 3.0,
+    subpulses: int = 10,
+    timing_thickness: float | None = None,
+    dt: float = 1e-6,
+    grad_dt: float = 10e-6,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> SpectralSpatial:
+    """A spectral-spatial pulse on an alternating slice gradient.
+
+    pypulseqpp's ``make_spsp_pulse`` (``src/pypulseqpp/_rf_pulses.py``), in
+    tesla and T/m instead of Pulseq events: a train of slice-selective
+    subpulses, one per gradient lobe, weighted by a spectral envelope, so
+    that a slice is excited only within ``spectral_bandwidth`` around the
+    carrier (water and not fat, or one metabolite).  The subpulses and the
+    envelope are small-tip SLR designs; each subpulse is played over its
+    whole lobe, ramps included, by VERSE; the pulse's area is the flip.
+
+    Parameters
+    ----------
+    flip : float
+        Flip angle at the centre of the slice and of the band, in radians.
+    thickness : float
+        Slice thickness, in metres.
+    spectral_bandwidth : float
+        Width of the excited band, in Hz.  The pulse lasts
+        ``spectral_time_bandwidth / spectral_bandwidth``.
+    max_grad, max_slew : float
+        Limits of the slice gradient, in T/m and T/m/s.
+    spatial_time_bandwidth, spectral_time_bandwidth : float
+        Time-bandwidth products of each subpulse and of the envelope.
+    subpulses : int
+        Number of subpulses, at least 8 (the envelope is an SLR design),
+        rounded up to even.
+    timing_thickness : float, optional
+        Thickness the ramps are timed for; with it, every slice at least
+        that thick gets the same pulse and timing, and only the gradient's
+        amplitude changes.
+    dt, grad_dt : float
+        Rasters of the pulse and of the gradient's corner points, in seconds.
+
+    A carrier away from the band's centre is the caller's: multiply the pulse
+    by ``exp(2j pi f t)``.
+    """
+    from . import _slr
+
+    if thickness <= 0 or spectral_bandwidth <= 0:
+        raise ValueError("the thickness and the spectral bandwidth are positive")
+    if subpulses % 2:
+        subpulses += 1
+    if subpulses < 8:
+        # pypulseqpp asks for 4, and its envelope's design then refuses under 8.
+        raise ValueError("a spectral-spatial pulse has at least 8 subpulses")
+    slew = gamma * max_slew  # in Hz/m/s, as in pypulseqpp
+    total = spectral_time_bandwidth / spectral_bandwidth
+    lobe = round(total / (subpulses * grad_dt)) * grad_dt
+    if lobe < 8 * grad_dt:
+        raise ValueError(
+            "the spectral bandwidth is too large for this number of subpulses"
+        )
+    # The subpulse is VERSEd over the whole lobe, ramps included, so the slab
+    # it selects is tbw over the lobe's area, amplitude times (lobe - r) for
+    # ramps r.  Each ramp takes a tenth of the lobe, or as much more as the
+    # slew needs: the amplitude tbw / ((lobe - r) th) is reached at the slew
+    # limit S when r (lobe - r) is tbw / (th S), and the shorter root keeps
+    # the flat top longest.
+    designed = (
+        thickness if timing_thickness is None else min(timing_thickness, thickness)
+    )
+    selectivity = spatial_time_bandwidth / (designed * slew)
+    discriminant = lobe**2 - 4.0 * selectivity
+    if discriminant < 0.0:
+        raise ValueError(
+            "the ramps of the slice gradient exceed max_slew: the slab is too "
+            "thin for subpulses this short at this slew rate"
+        )
+    shortest = (lobe - math.sqrt(discriminant)) / 2.0
+    ramp = grad_dt * max(
+        1, round(0.1 * lobe / grad_dt), math.ceil(shortest / grad_dt - 1e-9)
+    )
+    flat = lobe - 2.0 * ramp
+    if flat < 8 * dt:
+        raise ValueError("the lobes leave fewer than 8 samples of the pulse")
+    amplitude = spatial_time_bandwidth / ((flat + ramp) * thickness)  # Hz/m
+    if amplitude > gamma * max_grad:
+        raise ValueError("the slice gradient exceeds max_grad")
+    if amplitude / ramp > slew * (1.0 + 1e-9):
+        raise ValueError("the ramps of the slice gradient exceed max_slew")
+
+    # The spatial pulse on the flat top, then onto the whole lobe.
+    on_flat = slr(
+        1.0, duration=flat, dt=dt, time_bandwidth=spatial_time_bandwidth, kind="st"
+    )
+    count = round(lobe / dt)
+    middle = (torch.arange(count, dtype=torch.float64) + 0.5) * dt
+    knots = torch.tensor([0.0, ramp, ramp + flat, lobe], dtype=torch.float64)
+    levels = torch.tensor([0.0, amplitude, amplitude, 0.0], dtype=torch.float64)
+    one_lobe = _interp(levels[:, None], knots, middle)[:, 0]
+    spatial = verse(on_flat, one_lobe, dt=dt)
+    spectral = torch.as_tensor(
+        _slr.design_slr(
+            subpulses, spectral_time_bandwidth, pulse_type="st", filter_type="ls"
+        )
+    )
+    shape = torch.empty(subpulses * count, dtype=torch.complex128)
+    played = torch.empty(subpulses * count, dtype=torch.float64)
+    times, amplitudes = [0.0], [0.0]
+    for index in range(subpulses):
+        start = index * count
+        subpulse = spatial if index % 2 == 0 else spatial.flip(0)
+        shape[start : start + count] = spectral[index] * subpulse
+        sign = 1.0 if index % 2 == 0 else -1.0
+        played[start : start + count] = sign * one_lobe
+        begin = index * lobe
+        times += [begin + ramp, begin + ramp + flat, begin + lobe]
+        amplitudes += [sign * amplitude, sign * amplitude, 0.0]
+    # The area is the flip, as pypulseqpp's make_arbitrary_rf scales it.
+    shape = shape * (flip / (2.0 * math.pi * float(shape.sum().abs()) * dt * gamma))
+    area = amplitude * (flat + ramp) / gamma
+    return SpectralSpatial(
+        shape.to(dtype),
+        played / gamma,
+        torch.tensor(times, dtype=torch.float64),
+        torch.tensor(amplitudes, dtype=torch.float64) / gamma,
+        area if (subpulses // 2) % 2 else 0.0,
+    )

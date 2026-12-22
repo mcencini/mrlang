@@ -1757,3 +1757,128 @@ def test_what_tune_keeps_and_refuses():
         mr.design.tune(lambda p: p["x"] * torch.ones(2), {"x": 0.3}, bounds)
     with pytest.raises(ValueError, match="nothing to tune"):
         mr.design.tune(score, {}, {})
+
+
+def test_spectral_spatial_excites_a_slice_within_a_band():
+    flip, dt = math.radians(30.0), 2e-6
+    pulse = mr.design.spectral_spatial(
+        flip,
+        10e-3,
+        300.0,
+        max_grad=40e-3,
+        max_slew=180.0,
+        subpulses=12,
+        dt=dt,
+        grad_dt=20e-6,
+    )
+    samples = len(pulse.b1)
+    assert samples == 12 * 420 and pulse.gradient.shape == (samples,)
+    area = 2.0 * math.pi * mr.design.GAMMA * float(pulse.b1.sum().abs()) * dt
+    assert area == pytest.approx(flip, rel=1e-12)
+    # Lobes of alternating sign within the limits; an even number after the
+    # centre leaves nothing to rephase.
+    lobes = pulse.gradient.reshape(12, 420)
+    assert bool((lobes[0::2] > 0).all()) and bool((lobes[1::2] < 0).all())
+    assert float(pulse.gradient.abs().max()) <= 40e-3
+    steepest = (pulse.amplitudes.diff() / pulse.times.diff()).abs().max()
+    assert float(steepest) <= 180.0 * (1 + 1e-9)
+    assert pulse.rephase_area == 0.0
+
+    def transverse(positions, hertz):
+        a, b = mr.spinors(
+            pulse.b1,
+            dt,
+            gradient=pulse.gradient,
+            positions=positions,
+            off_resonance=hertz,
+        )
+        return (2.0 * (a * b).conj()).abs()
+
+    # At the slice's centre: the flip on resonance, half of it at the band's
+    # edges, nothing from 300 to 700 Hz, and the band again at one over the
+    # time between subpulses (1190 Hz).
+    hertz = torch.tensor(
+        [0.0, 150.0, -150.0, 300.0, -440.0, 700.0, 1.0 / (420 * dt)],
+        dtype=torch.float64,
+    )
+    centre = transverse(torch.zeros(len(hertz), dtype=torch.float64), hertz)
+    assert float(centre[0]) == pytest.approx(math.sin(flip), abs=2e-3)
+    assert 0.5 < float(centre[1]) / float(centre[0]) < 0.65
+    assert float(centre[2]) == pytest.approx(float(centre[1]), rel=1e-6)
+    assert float(centre[3:6].max()) < 0.01
+    assert float(centre[6]) == pytest.approx(float(centre[0]), abs=5e-3)
+    # Across the slice on resonance: 10 mm wide, nothing outside.
+    z = torch.linspace(-15e-3, 15e-3, 301, dtype=torch.float64)
+    profile = transverse(z, torch.zeros(301, dtype=torch.float64))
+    inside = z[profile > 0.5 * profile.max()]
+    assert 1e3 * float(inside.max() - inside.min()) == pytest.approx(10.0, abs=0.6)
+    assert float(profile[z.abs() > 7.5e-3].max()) < 0.01
+    # Off the band nothing is excited anywhere along the slice axis that
+    # compares: 6 % at the fat frequency of 3 T.
+    fat = transverse(z, torch.full((301,), -440.0, dtype=torch.float64))
+    assert float(fat.max()) < 0.07
+
+
+def test_spectral_spatial_timing_and_what_it_refuses():
+    limits = dict(max_grad=40e-3, max_slew=180.0, dt=2e-6, grad_dt=20e-6)
+    # An odd number of lobes after the centre leaves one lobe to rephase, and
+    # an odd count is rounded up.
+    ten = mr.design.spectral_spatial(0.5, 5e-3, 300.0, subpulses=9, **limits)
+    lobe = float(ten.times[3])
+    assert len(ten.b1) == 10 * round(lobe / 2e-6)
+    one = float(ten.gradient[: round(lobe / 2e-6)].sum()) * 2e-6
+    assert ten.rephase_area == pytest.approx(one, rel=1e-3)
+    # With a timing thickness, thicker slices share the pulse and the timing.
+    thin = mr.design.spectral_spatial(0.5, 5e-3, 300.0, timing_thickness=5e-3, **limits)
+    thick = mr.design.spectral_spatial(
+        0.5, 8e-3, 300.0, timing_thickness=5e-3, **limits
+    )
+    assert torch.equal(thin.times, thick.times)
+    assert float((thin.b1 - thick.b1).abs().max()) < 1e-12 * float(thin.b1.abs().max())
+    ratio = float(thick.amplitudes.abs().max() / thin.amplitudes.abs().max())
+    assert ratio == pytest.approx(5.0 / 8.0, rel=1e-12)
+    with pytest.raises(ValueError, match="at least 8 subpulses"):
+        mr.design.spectral_spatial(0.5, 5e-3, 300.0, subpulses=6, **limits)
+    with pytest.raises(ValueError, match="too large for this number"):
+        mr.design.spectral_spatial(0.5, 5e-3, 5000.0, subpulses=16, **limits)
+    with pytest.raises(ValueError, match="too\\s+thin"):
+        mr.design.spectral_spatial(0.5, 0.2e-3, 1200.0, **limits)
+    with pytest.raises(ValueError, match="positive"):
+        mr.design.spectral_spatial(0.5, 0.0, 300.0, **limits)
+
+
+def test_spectral_spatial_is_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    gamma = mr.design.GAMMA
+    system = pp.Opts(max_grad=40, grad_unit="mT/m", max_slew=180, slew_unit="T/m/s")
+    for thickness, band, count, timing in (
+        (10e-3, 300.0, 12, None),
+        (5e-3, 200.0, 10, None),
+        (8e-3, 300.0, 8, 5e-3),
+    ):
+        rf, gz, rephase = pp.make_spsp_pulse(
+            0.7,
+            thickness,
+            band,
+            n_subpulses=count,
+            timing_thickness=timing,
+            system=system,
+        )
+        ours = mr.design.spectral_spatial(
+            0.7,
+            thickness,
+            band,
+            subpulses=count,
+            timing_thickness=timing,
+            max_grad=system.max_grad / gamma,
+            max_slew=system.max_slew / gamma,
+            dt=system.rf_raster_time,
+            grad_dt=system.grad_raster_time,
+        )
+        theirs = torch.as_tensor(rf.signal) / gamma
+        assert torch.allclose(ours.b1, theirs, rtol=1e-11, atol=1e-18)
+        assert torch.allclose(ours.times, torch.as_tensor(gz.tt), rtol=0, atol=1e-12)
+        corners = torch.as_tensor(gz.waveform) / gamma
+        assert torch.allclose(ours.amplitudes, corners, rtol=1e-11, atol=1e-15)
+        area = 0.0 if rephase is None else rephase.area / gamma
+        assert ours.rephase_area == pytest.approx(area, rel=1e-11)

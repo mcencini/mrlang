@@ -15,6 +15,7 @@ the text is in `LICENSE`. Adapted from it, at commit 24d8c96:
 | `mr.design.multiband`, `band_phases` | `make_sms_pulse` in `src/pypulseqpp/_rf_pulses.py`, `_band_phases.py` |
 | `mr.design.adiabatic`, `half_passages` | `src/pypulseqpp/_adiabatic.py`, `make_half_passages` in `_rf_pulses.py` |
 | `mr.design.b1_selective`, `bloch_siegert` | `src/pypulseqpp/_b1_pulses.py`, `design_b1_selective` in `_slr.py` |
+| `mr.design.spectral_spatial` | `make_spsp_pulse`, `_sample_trapezoid`, `_alternating_extended_trapezoid` in `src/pypulseqpp/_rf_pulses.py` |
 | `mr.design.verse` | `_verse_to_trapezoid` in `src/pypulseqpp/_rf_pulses.py` |
 | `mr.design.align_adc` | `src/pypulseqpp/sequences/_readout/_trajectories.py` |
 
