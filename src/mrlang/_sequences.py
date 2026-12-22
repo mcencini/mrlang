@@ -16,6 +16,7 @@ reference for the results.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Mapping, Sequence
 
@@ -24,6 +25,7 @@ import torch
 from ._epg import PROPERTIES, Tables, Train, simulate, simulation_kind
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._settling import PLAYINGS, carries_one_order, probes, steady
 from ._stream import _SETTINGS, free_memory
 from ._torchop import TorchOp
 from ._transition import PulseShape, slice_positions
@@ -44,14 +46,26 @@ def _per_pulse(value, count: int, what: str) -> list[float]:
     return v
 
 
+def _repetitions(value: int | str) -> int | str:
+    if value == "auto":
+        return value
+    if isinstance(value, str) or int(value) != value or value < 1:
+        raise ValueError(f'repetitions is a positive number or "auto", not {value!r}')
+    return int(value)
+
+
 class EPGSequence:
     """A pulse sequence simulated with extended phase graphs.
 
     Subclass it and return a ``mr.Train`` from ``train``; or pass a train.
     ``states`` is the number of dephasing orders kept, order zero included:
-    raise it until the signal stops changing.  Diffusion needs the geometry of
+    raise it until the signal stops changing, or give ``"auto"`` for all the
+    train reaches (8 to 64).  Diffusion needs the geometry of
     the gradient that makes one order: ``crusher_dephasing_rad``, the phase it
     winds across a voxel of ``voxel_size_m``.
+
+    ``repetitions="auto"`` gives the signal of the last of infinitely many
+    playings of the train, from a few of them.
 
     Pulses with a ``mr.PulseShape`` are followed at ``slice_samples`` places
     over ``slice_extent`` slice thicknesses, and the signal is their mean.
@@ -64,13 +78,20 @@ class EPGSequence:
         self,
         train: Train | None = None,
         *,
-        states: int = 10,
+        states: int | str = 10,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
         slice_samples: int = 1,
         slice_extent: float = 2.0,
+        repetitions: int | str = 1,
     ) -> None:
-        self._train, self.states = train, int(states)
+        self.repetitions = _repetitions(repetitions)
+        self._train = train
+        if states == "auto":  # BlochSim's rule: all that is reached
+            wound = sum(e[1] for e in self.train().events if e[0] == "dephase")
+            wound *= PLAYINGS[-1] if self.settles else self.repetitions
+            states = max(8, min(64, 1 + wound))
+        self.states = int(states)
         self.slice_samples, self.slice_extent = int(slice_samples), slice_extent
         self.crusher_dephasing_rad = float(crusher_dephasing_rad)
         self.voxel_size_m = voxel_size_m
@@ -78,7 +99,17 @@ class EPGSequence:
     def train(self) -> Train:
         if self._train is None:
             raise NotImplementedError("a sequence returns its Train from train()")
-        return self._train
+        t = Train()
+        t.events = list(self._train.events)
+        return t
+
+    @property
+    def settles(self) -> bool:
+        return self.repetitions == "auto"
+
+    def played(self) -> Train:
+        """The train as often as it is played, the last playing recorded."""
+        return self.train().repeat(1 if self.settles else self.repetitions)
 
     @property
     def tables(self) -> Tables:
@@ -86,10 +117,12 @@ class EPGSequence:
             self._tables = self._make_tables()
         return self._tables
 
-    def _make_tables(self, **kind) -> Tables:
-        return self.train().tables(
+    def _make_tables(
+        self, train: Train | None = None, receiver: complex | None = None, **kind
+    ) -> Tables:
+        return (train or self.played()).tables(
             self.states,
-            self.receiver,
+            self.receiver if receiver is None else receiver,
             positions=slice_positions(self.slice_samples, self.slice_extent),
             **kind,
         )
@@ -102,6 +135,24 @@ class EPGSequence:
         if kind not in cache:
             cache[kind] = self._make_tables(field=True, diffusion=kind == "diffusion")
         return cache[kind]
+
+    def playings_for(self, kind: str, times: int):
+        """The tables of ``times`` recorded playings (see ``_settling``)."""
+        cache = self.__dict__.setdefault("_playings_for", {})
+        if (kind, times) not in cache:
+            train = self.train()
+            how = dict(field=bool(kind), diffusion=kind == "diffusion")
+            if times:
+                made = self._make_tables(train.play(times), **how)
+            elif carries_one_order(train):
+                made = [
+                    tuple(self._make_tables(t, 1.0, **how) for t in pair)
+                    for pair in probes(train)
+                ]
+            else:
+                made = None
+            cache[kind, times] = made
+        return cache[kind, times]
 
     @property
     def damping_scale(self) -> float:
@@ -221,7 +272,12 @@ class SequenceModel(NonlinearOperator):
         self.kind = simulation_kind((*self.unknown, *known))
         if self.kind == "diffusion":
             self._damping = sequence.damping_scale
-        if "T2prime" in (*self.unknown, *known) and not self.tables.analytic:
+        if (
+            "T2prime" in (*self.unknown, *known)
+            and not (
+                sequence.playings_for(self.kind, 2) if sequence.settles else self.tables
+            ).analytic
+        ):
             raise ValueError(
                 "T2prime damps each sample by how long it has gone unrefocused, "
                 "which this sequence does not say: its orders and its time do "
@@ -359,7 +415,19 @@ class SequenceModel(NonlinearOperator):
                 chain=torch.stack(slopes),
                 jacobian=J[:, :k],
             )
-        simulate(self.tables, tissue, J[:, -1], basis=self.basis, **more)
+        if self.sequence.settles:
+            most = 2**28 if x.device.type == "cuda" else 2**25
+            steady(
+                functools.partial(self.sequence.playings_for, self.kind),
+                self.sequence.receiver,
+                tissue,
+                J[:, -1],
+                room=min(most, jacobian_room(x.device) // 4),
+                basis=self.basis,
+                **more,
+            )
+        else:
+            simulate(self.tables, tissue, J[:, -1], basis=self.basis, **more)
         return J
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
@@ -443,7 +511,8 @@ class SequenceModel(NonlinearOperator):
         )
         line = (
             f"{self!r}  [compiled EPG: {t.pulse_ints.shape[0]} pulses, {t.states} "
-            f"orders, {states} states, {out}]"
+            f"orders, {states} states, {out}"
+            + (", played to its steady state]" if self.sequence.settles else "]")
         )
         how = (
             f"kept, {need / 2**20:.1f} MiB: one matrix per voxel, fuses with "
@@ -469,7 +538,8 @@ class FSE(EPGSequence):
     """Fast spin echo: an excitation and refocusing pulses between crushers,
     one sample per echo.  The arguments are those of BlochSim's ``FSEModel``:
     ``flip`` (degrees, one per echo), ``ESP`` and ``TR`` in ms, ``phases`` of
-    the refocusing pulses.  The last of ``repetitions`` trains is recorded.
+    the refocusing pulses.  The last of ``repetitions`` trains is recorded, or
+    the steady state with ``"auto"``.
     ``exc_shape`` and ``shape`` are the envelopes of the excitation and the
     refocusing pulses (``mr.PulseShape``)."""
 
@@ -482,8 +552,8 @@ class FSE(EPGSequence):
         exc_phase: float = 90.0,
         TR: float = 1e6,
         *,
-        states: int = 10,
-        repetitions: int = 2,
+        states: int | str = 10,
+        repetitions: int | str = 2,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
         exc_shape: PulseShape | None = None,
@@ -491,20 +561,20 @@ class FSE(EPGSequence):
         slice_samples: int = 1,
         slice_extent: float = 2.0,
     ) -> None:
-        super().__init__(
-            states=states,
-            crusher_dephasing_rad=crusher_dephasing_rad,
-            voxel_size_m=voxel_size_m,
-            slice_samples=slice_samples,
-            slice_extent=slice_extent,
-        )
         self.shape = shape
         self.exc_shape = exc_shape
         flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
         self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
         self.ESP, self.TR = float(ESP), float(TR)
         self.exc_flip, self.exc_phase = float(exc_flip), float(exc_phase)
-        self.repetitions = int(repetitions)
+        super().__init__(
+            states=states,
+            crusher_dephasing_rad=crusher_dephasing_rad,
+            voxel_size_m=voxel_size_m,
+            slice_samples=slice_samples,
+            slice_extent=slice_extent,
+            repetitions=repetitions,
+        )
 
     def train(self) -> Train:
         half = 0.5e-3 * self.ESP
@@ -516,7 +586,7 @@ class FSE(EPGSequence):
             t.pulse(math.radians(flip), math.radians(phase), self.shape)
             t.dephase().wait(half).sample(math.radians(phase))
         t.wait(1e-3 * self.TR - 2 * half * len(self.flip))
-        return t.repeat(self.repetitions)
+        return t
 
 
 class MRF(EPGSequence):
@@ -535,31 +605,31 @@ class MRF(EPGSequence):
         phases=0.0,
         *,
         inv_efficiency: float = 1.0,
-        states: int = 10,
-        repetitions: int = 1,
+        states: int | str = 10,
+        repetitions: int | str = 1,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
         shape: PulseShape | None = None,
         slice_samples: int = 1,
         slice_extent: float = 2.0,
     ) -> None:
+        self.shape = shape
+        flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
+        self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
+        self.TR, self.TI = _per_pulse(TR, len(flips), "TR"), float(TI)
+        self.inv_efficiency = float(inv_efficiency)
         super().__init__(
             states=states,
             crusher_dephasing_rad=crusher_dephasing_rad,
             voxel_size_m=voxel_size_m,
             slice_samples=slice_samples,
             slice_extent=slice_extent,
+            repetitions=repetitions,
         )
-        self.shape = shape
-        flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
-        self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
-        self.TR, self.TI = _per_pulse(TR, len(flips), "TR"), float(TI)
-        self.inv_efficiency = float(inv_efficiency)
-        self.repetitions = int(repetitions)
 
     def train(self) -> Train:
         t = Train().invert(self.inv_efficiency).wait(1e-3 * self.TI)
         for flip, phase, TR in zip(self.flip, self.phases, self.TR, strict=True):
             t.pulse(math.radians(flip), math.radians(phase), self.shape)
             t.sample(math.radians(phase)).dephase().wait(1e-3 * TR)
-        return t.repeat(self.repetitions)
+        return t

@@ -106,6 +106,11 @@ class Train:
         self.events = silent * (times - 1) + self.events
         return self
 
+    def play(self, times: int) -> Train:
+        """Play the train ``times`` times and record every one."""
+        self.events = self.events * times
+        return self
+
     def tables(
         self,
         states: int,

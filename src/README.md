@@ -178,6 +178,11 @@ slice, at the voxel's own B1, and the signal is the mean over the slice:
     seq = mr.MRF(flip, TR=12.0, TI=20.0, shape=mr.PulseShape.sinc(2.0),
                  slice_samples=21)
 
+`repetitions="auto"` gives the steady state of a train that is played over and
+over, with its derivatives, from 5 or 13 playings; without gradients (balanced
+or spoiled trains) it is solved for exactly. `states="auto"` keeps every order
+the train reaches, from 8 to 64.
+
 The Jacobian of a compiled model is one small matrix per voxel, so
 `J.H @ E.N @ J` is a single kernel. When those matrices do not fit in half of
 the free memory (less the headroom), the products are simulated in chunks of

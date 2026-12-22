@@ -130,9 +130,11 @@ def tissue(n, device="cpu"):
 def test_signal_is_the_textbook_one(device, name):
     s = SEQUENCES[name]
     T1, T2, B1 = tissue(37, device)
-    want = textbook(s.train(), T1.cpu(), T2.cpu(), B1.cpu(), s.states, s.receiver)
+    want = textbook(s.played(), T1.cpu(), T2.cpu(), B1.cpu(), s.states, s.receiver)
     assert rel(s(T1, T2, B1).cpu(), want) < 3e-6
-    want = textbook(s.train(), T1.cpu(), T2.cpu(), torch.ones(37), s.states, s.receiver)
+    want = textbook(
+        s.played(), T1.cpu(), T2.cpu(), torch.ones(37), s.states, s.receiver
+    )
     assert rel(s(T1, T2).cpu(), want) < 3e-6
 
 
@@ -158,7 +160,7 @@ def test_derivatives_are_those_of_the_textbook_signal(device, name, unknown):
     p = tuple(maps[k].cpu().double() for k in order)
 
     def signal(*p):
-        return textbook(s.train(), *p, s.states, s.receiver)
+        return textbook(s.played(), *p, s.states, s.receiver)
 
     assert rel(y.cpu(), rho.cpu() * signal(*p)) < 3e-6
     assert rel(M(x).cpu(), y.cpu()) < 1e-6
@@ -220,7 +222,7 @@ def test_field_and_diffusion_are_the_textbook_ones(device, name, diffusing):
 
     def signal(T1, T2, B1, B0, eff, D=None):
         rate = None if D is None else D * scale
-        return textbook(s.train(), T1, T2, B1, s.states, s.receiver, B0, eff, rate)
+        return textbook(s.played(), T1, T2, B1, s.states, s.receiver, B0, eff, rate)
 
     p = tuple(v.cpu().double() for v in maps.values())
     M = s.operator((n,), *maps)
@@ -694,6 +696,88 @@ def test_models_refuse_what_they_cannot_do():
         M.initial(T2=400.0)
     with pytest.raises(ValueError, match="overlap"):
         mr.FSE([180.0] * 8, 10.0, TR=50.0).tables  # noqa: B018
+
+
+# --- the steady state ----------------------------------------------------------------
+
+
+def spoiled(repetitions):
+    train = mr.Train().pulse(0.3).sample().wait(8e-3).spoil().pulse(0.5).sample()
+    return mr.EPGSequence(train.wait(12e-3).spoil(), states=1, repetitions=repetitions)
+
+
+def balanced(repetitions):
+    train = mr.Train()
+    for phase in (0.0, math.pi):
+        train.pulse(0.7, phase).wait(2.5e-3).sample().wait(2.5e-3)
+    return mr.EPGSequence(train, states=1, repetitions=repetitions)
+
+
+STEADY = {
+    "fse": lambda r: mr.FSE([150.0] * 8, 8.0, TR=900.0, repetitions=r),
+    "mrf": lambda r: mr.MRF(torch.linspace(5, 60, 50), 12.0, TI=20.0, repetitions=r),
+    "slice": lambda r: mr.MRF(
+        torch.linspace(5, 60, 50),
+        12.0,
+        TI=20.0,
+        repetitions=r,
+        shape=mr.PulseShape.sinc(2.0),
+        slice_samples=3,
+    ),
+    "spoiled": spoiled,
+    "balanced": balanced,
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("which", STEADY)
+def test_the_steady_state_is_that_of_many_playings(which, device):
+    n = 40
+    T1, T2 = (torch.linspace(*r, n, device=device) for r in ((300, 1500), (30, 200)))
+    more = {"B1": torch.linspace(0.8, 1.2, n, device=device)}
+    if which == "balanced":
+        more["B0"] = torch.linspace(-60, 60, n, device=device)
+    names = ("T1", "T2") if which != "spoiled" else ("T1", "B1")
+    given = {"T1": T1, "T2": T2, **more}
+    J = []
+    for r in ("auto", {"balanced": 2500, "spoiled": 800}.get(which, 60)):
+        known = {k: v for k, v in given.items() if k not in names}
+        M = STEADY[which](r).operator((n,), *names, known=known)
+        x = M.initial(1 - 0.5j, **{k: given[k] for k in names})
+        J.append(M._simulate(x, True))
+        assert rel(M._simulate(x, False)[:, 0], J[-1][:, -1]) < 2e-5
+    for k in range(3):
+        assert rel(J[0][:, k], J[1][:, k]) < 1e-4, k
+
+
+def test_the_steady_state_on_a_basis_is_its_projection():
+    s = STEADY["mrf"]("auto")
+    B = torch.linalg.qr(torch.randn(50, 4, dtype=torch.complex64, generator=gen(1)))[0]
+    T1, T2, _ = tissue(9)
+    full, small = (s.operator((9,), "T1", "T2", basis=b) for b in (None, B.mT))
+    x = full.initial(1 - 0.5j, T1=T1, T2=T2)
+    want = torch.einsum("tr,tkv->rkv", B.conj(), full._simulate(x, True))
+    assert rel(small._simulate(x, True), want) < 2e-5
+
+
+def test_blochsim_gives_the_same_steady_state():
+    models = pytest.importorskip("blochsim.models")
+    T1, T2, B1 = tissue(9)
+    args = dict(flip=torch.linspace(5, 60, 50), TR=12.0, TI=20.0, repetitions="auto")
+    want = models.MRFModel(**args)(T1=T1, T2=T2, B1=B1).T
+    assert rel(mr.MRF(**args)(T1, T2, B1), want) < 2e-4  # which it is off by
+
+
+def test_the_number_of_orders_can_follow_from_the_train():
+    flips = [150.0] * 8
+    everything = mr.FSE(flips, 8.0, states="auto", repetitions=1)
+    assert everything.states == 17
+    T1, T2, B1 = tissue(9)
+    more = mr.FSE(flips, 8.0, states=40, repetitions=1)
+    assert rel(everything(T1, T2, B1), more(T1, T2, B1)) < 1e-6
+    assert mr.MRF([10.0] * 200, 10.0, states="auto").states == 64
+    with pytest.raises(ValueError, match="auto"):
+        mr.MRF([10.0], 10.0, repetitions=0)
 
 
 # --- PyTorch's gradients of evaluations and solutions ------------------------------
