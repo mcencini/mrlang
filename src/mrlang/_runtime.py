@@ -279,15 +279,16 @@ def design_library() -> ctypes.CDLL | None:
     return _DESIGN[0]
 
 
-_SOLVERS: dict[str, ctypes.CDLL | None] = {}
+_SOLVERS: dict[tuple[str, bool], ctypes.CDLL | None] = {}
 
 
-def solver_library(kind: str) -> ctypes.CDLL | None:
-    """The iterative solvers in C++ (runtime/solvers.h), or None where the
-    module is not built."""
-    if kind not in _SOLVERS:
+def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
+    """The iterative solvers in C++ (runtime/solvers.h), for arrays in double
+    precision if ``wide``, or None where the module is not built."""
+    if (kind, wide) not in _SOLVERS:
         lib = None
-        path = _file("solvers", kind) if kind in ("cpu", "cuda") else None
+        name = "solvers64" if wide else "solvers"
+        path = _file(name, kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
                 _preload_openmp()
@@ -306,8 +307,8 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64
-        _SOLVERS[kind] = lib
-    return _SOLVERS[kind]
+        _SOLVERS[kind, wide] = lib
+    return _SOLVERS[kind, wide]
 
 
 _ADJOINT: dict[str, ctypes.CDLL | None] = {}
