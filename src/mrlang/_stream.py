@@ -32,7 +32,7 @@ import os
 
 import torch
 
-from ._linop import FFT, Dwt, Linop, Mix, Multiply, Pad, _Adjoint, _Compose
+from ._linop import FFT, Dwt, LinearOperator, Mix, Multiply, Pad, _Adjoint, _Compose
 
 HEADROOM = 0.2  # the share of free memory that is never planned for
 
@@ -97,7 +97,7 @@ def memory(
         _SETTINGS.reset(token)
 
 
-def release(op: Linop) -> None:
+def release(op: LinearOperator) -> None:
     """Drop the staging buffers and slab operators ``op`` keeps on the device."""
     split = op.__dict__.get("_split_plan")
     if split is not None:
@@ -129,7 +129,7 @@ def free_memory(device: torch.device) -> int:
 # --- how each operator restricts to a slab of its leading axis ----------------
 
 
-def _clone(op: Linop, **changes) -> Linop:
+def _clone(op: LinearOperator, **changes) -> LinearOperator:
     new = object.__new__(type(op))
     new.__dict__.update(
         {k: v for k, v in op.__dict__.items() if k not in ("_H", "_N", "_plans")}
@@ -143,7 +143,7 @@ def _here(take, w: torch.Tensor) -> torch.Tensor:
     return getattr(take, "whole", lambda t: t)(w)
 
 
-def _restrict(f: Linop, present: bool):
+def _restrict(f: LinearOperator, present: bool):
     """How ``f`` acts on a slab of the leading axis.
 
     ``present``: whether ``f``'s input carries the axis.  Returns None when
@@ -210,10 +210,10 @@ class Split:
     entries: its input is sliced (``sliced``) or shared by the slabs, and its
     output is summed over the slabs (``summed``) or laid out along the axis."""
 
-    pre: list[Linop]
-    core: list[Linop]
+    pre: list[LinearOperator]
+    core: list[LinearOperator]
     builders: list
-    post: list[Linop]
+    post: list[LinearOperator]
     count: int
     sliced: bool
     summed: bool
@@ -245,7 +245,7 @@ class Split:
         return seen
 
 
-def find_split(op: Linop) -> Split | None:
+def find_split(op: LinearOperator) -> Split | None:
     if "_split_plan" in op.__dict__:
         return op.__dict__["_split_plan"]
     order = list(reversed(op._factors()))  # order of application
@@ -274,7 +274,7 @@ def find_split(op: Linop) -> Split | None:
     return found
 
 
-def _starts(order: list[Linop]):
+def _starts(order: list[LinearOperator]):
     """Where a separable run may start: at the first factor that creates a
     leading axis, or at the input if it carries one already."""
     for i, f in enumerate(order):
@@ -351,7 +351,7 @@ def _mib(n: int) -> str:
     return f"{n / 2**20:.1f} MiB" if n < 2**30 else f"{n / 2**30:.2f} GiB"
 
 
-def explain(op: Linop, device: torch.device) -> list[str]:
+def explain(op: LinearOperator, device: torch.device) -> list[str]:
     """The lines ``plan()`` adds about slabs, streams and memory."""
     split = find_split(op)
     if split is None:
@@ -390,16 +390,16 @@ def explain(op: Linop, device: torch.device) -> list[str]:
 # --- running ------------------------------------------------------------------
 
 
-def _mark(op: Linop) -> Linop:
+def _mark(op: LinearOperator) -> LinearOperator:
     op.__dict__["_whole"] = True  # planned already: never split again
     return op
 
 
-def _product(factors: list[Linop]) -> Linop:
+def _product(factors: list[LinearOperator]) -> LinearOperator:
     return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
 
 
-def run(op: Linop, x: torch.Tensor, run_whole):
+def run(op: LinearOperator, x: torch.Tensor, run_whole):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
     ``run_whole(op, x)`` applies an operator without splitting it."""
     if op.__dict__.get("_whole") or x.dtype != torch.complex64:

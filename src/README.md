@@ -3,9 +3,9 @@
 ```python
 import mrlang as mr
 
-C = mr.Multiply(maps, ishape=maps.shape[1:])       # image -> coil images
-F = mr.FFT(maps.shape, axes=(-2, -1), centered=True)
-M = mr.Multiply(mask, ishape=maps.shape)
+C = mr.Coils(maps, maps.shape[1:])       # image -> coil images
+F = mr.FFT(maps.shape, axes=(-2, -1), centred=True)
+M = mr.Sampling(mask, maps.shape)
 A = M @ F @ C
 
 y = A(x); g = A.H(y); z = A.N(x)    # differentiable PyTorch calls
@@ -56,7 +56,7 @@ measured 2.3 times slower compiled for AVX-512.
 ## Storage narrower than the arithmetic
 
 A weight's element type is how it is stored; the operator type is what is
-computed. `mr.Multiply(maps, ishape=..., storage=torch.bfloat16)` keeps coil
+computed. `mr.Coils(maps, ..., storage=torch.bfloat16)` keeps coil
 maps as bfloat16 pairs (and real weights as bfloat16) in half the memory, and
 the fused kernel widens them as it reads them; FFTs and sums stay single
 precision. Measured on Cartesian SENSE: 0.1 to 0.25 % image difference, no
@@ -127,7 +127,7 @@ same fused kernel; host arrays cross to the card on a second stream while the
 previous slab is computed.
 
 ```python
-C = mr.Multiply(mr.pin(maps_on_host), ishape=(n, n))   # the bank stays on the host
+C = mr.Coils(mr.pin(maps_on_host), (n, n))   # the bank stays on the host
 A = P @ F @ C
 x = mr.cg(A.N, b, iters=30)                             # x and b on the card
 print(A.N.plan("cuda"))                                 # slabs, streams, memory, headroom

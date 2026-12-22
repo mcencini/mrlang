@@ -147,7 +147,7 @@ def admm(
 ) -> torch.Tensor:
     """ADMM for ``min_x 1/2 ||A x - y||^2 + g(G x)`` with ``normal = A.N``,
     ``b = A.H(y)``, a linear operator ``G`` (for total variation,
-    ``mr.Grad``) and ``prox(v, step)`` of ``g``, which may work in place.
+    ``mr.Gradient``) and ``prox(v, step)`` of ``g``, which may work in place.
 
     Each iteration solves ``(A^H A + rho G^H G) x = b + rho G^H (z - u)`` by a
     few warm-started conjugate-gradient steps, then updates ``z`` by the prox
