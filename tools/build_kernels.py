@@ -98,6 +98,16 @@ def catalog() -> list[mr.LinearOperator]:
                 if axis < rank - 1:
                     for make in (c, r):
                         add(mr.Mix(make(2, 2, *shape[axis + 1 :]), shape, axis=axis))
+                        # Hermitian, by its upper triangle.
+                        n = shape[axis]
+                        add(
+                            mr.Mix(
+                                make(n * (n + 1) // 2, *shape[axis + 1 :]),
+                                shape,
+                                axis=axis,
+                                packed=True,
+                            )
+                        )
         # Wavelet steps (so any transform at least runs step by step), and
         # whole transforms over the trailing 1 to 3 axes, 1 to 6 levels (BART's
         # default is 5 at 256 and 6 at 512).  The filters are data: every
@@ -167,10 +177,34 @@ def catalog() -> list[mr.LinearOperator]:
                 shape = (*lead, *small)
                 # The function in bfloat16, where it is real.
                 for storage in (None, torch.bfloat16) if make is r else (None,):
+                    # Hermitian, so kept as its upper triangle (3 of 4).
                     W = mr.Mix(
-                        make(2, 2, *small), shape, axis=len(lead) - 1, storage=storage
+                        make(3, *small),
+                        shape,
+                        axis=len(lead) - 1,
+                        storage=storage,
+                        packed=True,
                     )
                     N = phased(W, shape, ndim)
+                    ops.append(N)
+                    if maps is not None:
+                        C = mr.Coils(maps, (2, *small))
+                        ops.append(C.H @ N @ C)
+                    # The same on the doubled grid.
+                    big = (4,) * ndim
+                    full = (*lead, *big)
+                    P = mr.Resize(full, shape)
+                    F = mr.FFT(
+                        full, axes=tuple(range(len(lead), len(full))), centred=True
+                    )
+                    W = mr.Mix(
+                        make(3, *big),
+                        full,
+                        axis=len(lead) - 1,
+                        storage=storage,
+                        packed=True,
+                    )
+                    N = P.H @ F.H @ W @ F @ P
                     ops.append(N)
                     if maps is not None:
                         C = mr.Coils(maps, (2, *small))

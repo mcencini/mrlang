@@ -119,8 +119,16 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
     for all voxels: a temporal basis) or present (a matrix per k-space
     sample: the normal operator of a basis under a sampling pattern).  The
     adjoint applies the conjugate transpose.  One pass in each direction.
+
+    With `packed`, the matrix is Hermitian and only its upper triangle is
+    given, as one leading dimension of `n (n + 1) / 2` entries in BART's
+    order (`upper_triag_idx` in src/num/triagmat.c: entry `(i, j)` with
+    `i <= j` at `i + j (j + 1) / 2`); the lower triangle is read as the
+    conjugate.  This is how bartorch keeps the normal operator of a
+    subspace basis (`upper_triag` in src/csrc/substitute/nufft_finufft.c).
   }];
-  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$axis);
+  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$axis,
+                       DefaultValuedAttr<BoolAttr, "false">:$packed);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;
