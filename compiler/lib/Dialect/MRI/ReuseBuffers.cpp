@@ -46,7 +46,8 @@ struct ReuseBuffersPass
         Operation *def = value.getDefiningOp();
         // Only results this compiler produced on the data path: arguments
         // and caller-owned buffers must not be overwritten.
-        if (!def || !(isa<linalg::LinalgOp>(def) || isa<FFTKernelOp>(def)))
+        if (!def || !(isa<linalg::LinalgOp>(def) || isa<FFTKernelOp>(def) ||
+                      isa<tensor::InsertSliceOp>(def)))
           continue;
         if (!value.hasOneUse() || value.getType() != init->get().getType() ||
             op.getMatchingIndexingMap(input) != outMap)

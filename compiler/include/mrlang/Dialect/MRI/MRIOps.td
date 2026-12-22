@@ -73,6 +73,21 @@ def MRI_FFTOp : MRI_Op<"fft", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_PadOp : MRI_Op<"pad", [Pure]> {
+  let summary = "Centered zero-padding; the adjoint is centered cropping.";
+  let description = [{
+    The input lands in the middle of a zero tensor: along each dimension its
+    index n/2 goes to index N/2, which keeps the origin of a centered FFT in
+    place.  The operands are the sizes of the domain followed by the sizes of
+    the codomain, as run-time values, since neither can be read off the other.
+    Every codomain size must be at least the domain size; the caller checks.
+  }];
+  let arguments = (ins Variadic<Index>:$sizes);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$sizes attr-dict `:` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_ComposeOp : MRI_Op<"compose",
     [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let summary = "Product of operators; the last factor is applied first.";

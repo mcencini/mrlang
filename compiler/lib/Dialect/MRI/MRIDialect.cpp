@@ -97,6 +97,23 @@ LogicalResult FFTOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.pad
+//===----------------------------------------------------------------------===//
+
+LogicalResult PadOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  if (domain.getRank() != codomain.getRank() ||
+      domain.getElementType() != codomain.getElementType())
+    return emitOpError("domain and codomain must agree in rank and element type");
+  if (static_cast<int64_t>(getSizes().size()) != 2 * domain.getRank())
+    return emitOpError("needs the ")
+           << domain.getRank() << " domain sizes followed by the "
+           << domain.getRank() << " codomain sizes";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.fft_kernel
 //===----------------------------------------------------------------------===//
 

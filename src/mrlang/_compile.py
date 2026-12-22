@@ -21,7 +21,7 @@ import tempfile
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 #: Bump when the pipelines below or the compiler change what they produce.
-PIPELINE_VERSION = "6"
+PIPELINE_VERSION = "9"
 
 
 class CompileError(RuntimeError):
@@ -52,10 +52,10 @@ def run(cmd: list[str]) -> None:
 
 
 _FRONT = ["--linalg-fuse-elementwise-ops", "--mri-reuse-buffers", "--eliminate-empty-tensors",
-          "--one-shot-bufferize", "--canonicalize", "--buffer-deallocation-pipeline"]
+          "--one-shot-bufferize", "--cse", "--canonicalize", "--buffer-deallocation-pipeline"]
 # Each pass over the data is split over threads along its outermost
 # dimension; the inner dimensions stay plain loops for the vectorizer.
-_CPU = ["--mri-lower-to-runtime=backend=cpu", "--convert-linalg-to-parallel-loops", "--mri-parallelize-outer-loops",
+_CPU = ["--mri-lower-to-runtime=backend=cpu", "--mri-copies-to-linalg", "--convert-linalg-to-parallel-loops", "--mri-parallelize-outer-loops",
         "--convert-scf-to-openmp", "--canonicalize", "--lower-affine", "--convert-complex-to-llvm",
         "--convert-scf-to-cf", "--convert-math-to-llvm", "--expand-strided-metadata", "--lower-affine",
         "--finalize-memref-to-llvm", "--convert-arith-to-llvm", "--convert-openmp-to-llvm",
@@ -96,6 +96,8 @@ def _object(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Pat
     code = ll.read_text().replace("@__kmpc_", "@mrlang_kmpc_")
     if kind == "cuda" and "@memcpy" in code:
         raise CompileError(f"{name}: host memcpy in code that handles device memory")
+    if "@memrefCopy" in code:
+        raise CompileError(f"{name}: a buffer copy was left to MLIR's runner library, which is not shipped")
     ll.write_text(code)
     flags = ["-O3", "-march=x86-64-v3"] if kind == "cpu" else ["-O2"]
     obj = work / f"{name}.o"

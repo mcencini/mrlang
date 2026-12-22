@@ -33,6 +33,14 @@ namespace {
 struct Data {
   Value value;
   SmallVector<OpFoldResult> sizes;
+  /// A sign modulation still owed to `value` (the one that follows a
+  /// centered FFT).  It is applied by whatever comes next, which lets a crop
+  /// slice first and modulate only what it keeps.
+  SmallVector<int64_t> owedAxes;
+  Value owedFactor;
+  Data() = default;
+  Data(Value value, ArrayRef<OpFoldResult> sizes)
+      : value(value), sizes(sizes.begin(), sizes.end()) {}
   explicit operator bool() const { return static_cast<bool>(value); }
 };
 
@@ -95,10 +103,14 @@ Value emitZero(OpBuilder &b, Location l, Type elem) {
   return b.create<complex::CreateOp>(l, elem, zero, zero);
 }
 
+struct Data;
+Data settle(OpBuilder &b, Location loc, Data x);
+
 /// mri.multiply.  Forward: out[lead.., i..] = w[..] * x[i..], one parallel
 /// pass.  Adjoint: out[i..] = sum over lead of conj(w[..]) * x[lead.., i..].
 Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
                   bool adjoint) {
+  x = settle(b, loc, x);
   RankedTensorType domain = op.getType().getDomain();
   RankedTensorType codomain = op.getType().getCodomain();
   auto wtype = cast<RankedTensorType>(op.getWeights().getType());
@@ -140,7 +152,7 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
           nb.create<linalg::YieldOp>(
               l, emitProduct(nb, l, args[1], args[0], elem, false));
         });
-    return {generic.getResult(0), sizes};
+    return Data(generic.getResult(0), sizes);
   }
 
   SmallVector<OpFoldResult> sizes(x.sizes.begin() + lead, x.sizes.end());
@@ -160,7 +172,7 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
           term = emitSum(nb, l, args[2], term, elem);
         nb.create<linalg::YieldOp>(l, term);
       });
-  return {generic.getResult(0), sizes};
+  return Data(generic.getResult(0), sizes);
 }
 
 /// x[i..] * factor * (-1)^(sum of the indices along `axes`): the modulation
@@ -168,7 +180,7 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
 /// even.  An element-wise pass, so it fuses with its neighbours.  `factor`
 /// is a scalar computed outside the pass.
 Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
-                    Value factor) {
+                    Value factor, Value indexOffset = {}) {
   auto type = cast<RankedTensorType>(x.value.getType());
   Type elem = type.getElementType();
   unsigned rank = type.getRank();
@@ -184,7 +196,9 @@ Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
               l, emitProduct(nb, l, factor, args[0], elem, false));
           return;
         }
-        Value sum;
+        // `indexOffset` shifts the pattern: the tensor is a window of a
+        // larger one that starts at that (summed) offset.
+        Value sum = indexOffset;
         for (int64_t axis : axes) {
           Value index = nb.create<linalg::IndexOp>(l, axis);
           sum = sum ? nb.create<arith::AddIOp>(l, sum, index).getResult() : index;
@@ -202,7 +216,29 @@ Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
         nb.create<linalg::YieldOp>(
             l, emitProduct(nb, l, sign, args[0], elem, false));
       });
-  return {generic.getResult(0), x.sizes};
+  return Data(generic.getResult(0), x.sizes);
+}
+
+/// Apply the modulation `x` still owes, if any.
+Data settle(OpBuilder &b, Location loc, Data x) {
+  if (!x.owedFactor)
+    return x;
+  SmallVector<int64_t> axes(x.owedAxes);
+  Value factor = x.owedFactor;
+  x.owedAxes.clear();
+  x.owedFactor = {};
+  return emitModulation(b, loc, x, axes, factor);
+}
+
+/// Sum of the offsets along `axes`, as one index value.
+Value sumOffsets(OpBuilder &b, Location loc, ArrayRef<OpFoldResult> offsets,
+                 ArrayRef<int64_t> axes) {
+  Value sum;
+  for (int64_t axis : axes) {
+    Value v = getValueOrCreateConstantIndexOp(b, loc, offsets[axis]);
+    sum = sum ? b.create<arith::AddIOp>(loc, sum, v).getResult() : v;
+  }
+  return sum;
 }
 
 /// mri.fft.  A centered transform over even sizes is a plain transform
@@ -212,6 +248,7 @@ Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
 /// at run time).  Otherwise the runtime kernel centers and scales.
 Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
              bool assumeEven) {
+  x = settle(b, loc, x);
   bool inverse = op.getInverse() != adjoint;
   ArrayRef<int64_t> axes = op.getAxes();
   auto type = cast<RankedTensorType>(x.value.getType());
@@ -232,7 +269,7 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
   if (!foldable) {
     Value y = b.create<FFTKernelOp>(loc, x.value, axes, inverse,
                                     op.getCentered(), /*normalized=*/true);
-    return {y, x.sizes};
+    return Data(y, x.sizes);
   }
 
   // Y[k] = (-1)^(sum n/2) (-1)^k FFT((-1)^j x[j]) / sqrt(N).
@@ -270,13 +307,72 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
                         magnitude).getResult()
                  : magnitude;
   }
-  x = emitModulation(b, loc, x, centered ? axes : ArrayRef<int64_t>(), factor);
+  // If the input was just zero-padded, modulate the part that is not zero
+  // before it is inserted, where the pass fuses with its neighbours and
+  // touches no padding.
+  auto insert = x.value.getDefiningOp<tensor::InsertSliceOp>();
+  if (insert && insert.getDest().getDefiningOp<linalg::FillOp>() && insert->use_empty()) {
+    SmallVector<OpFoldResult> offsets = insert.getMixedOffsets();
+    Data inner(insert.getSource(), insert.getMixedSizes());
+    inner = emitModulation(b, loc, inner, centered ? axes : ArrayRef<int64_t>(), factor,
+                           centered ? sumOffsets(b, loc, offsets, axes) : Value());
+    x.value = b.create<tensor::InsertSliceOp>(loc, inner.value, insert.getDest(), offsets,
+                                              insert.getMixedSizes(), insert.getMixedStrides());
+    insert->erase();
+  } else {
+    x = emitModulation(b, loc, x, centered ? axes : ArrayRef<int64_t>(), factor);
+  }
   x.value = b.create<FFTKernelOp>(loc, x.value, axes, inverse,
                                   /*centered=*/false, /*normalized=*/false);
-  if (!centered)
-    return x;
-  Value one = b.create<arith::ConstantOp>(loc, b.getFloatAttr(real, 1.0));
-  return emitModulation(b, loc, x, axes, one);
+  if (centered) {
+    x.owedAxes.assign(axes.begin(), axes.end());
+    x.owedFactor = b.create<arith::ConstantOp>(loc, b.getFloatAttr(real, 1.0));
+  }
+  return x;
+}
+
+/// mri.pad.  Forward: the input is inserted in the middle of a zero tensor;
+/// adjoint: the middle is sliced out.  Bufferization turns both into views,
+/// so the pass before a pad writes straight into the padded buffer and the
+/// pass after a crop reads straight from the larger one.
+Data emitPad(OpBuilder &b, Location loc, PadOp op, Data x, bool adjoint) {
+  auto type = cast<RankedTensorType>(x.value.getType());
+  Type elem = type.getElementType();
+  unsigned rank = type.getRank();
+  SmallVector<OpFoldResult> small, large, offsets, strides(rank, b.getIndexAttr(1));
+  for (unsigned d = 0; d < rank; ++d) {
+    small.push_back(getAsOpFoldResult(op.getSizes()[d]));
+    large.push_back(getAsOpFoldResult(op.getSizes()[rank + d]));
+  }
+  refine(b, small, op.getType().getDomain());
+  refine(b, large, op.getType().getCodomain());
+  Value two = b.create<arith::ConstantIndexOp>(loc, 2);
+  for (unsigned d = 0; d < rank; ++d) {
+    // offset = N/2 - n/2
+    Value n = getValueOrCreateConstantIndexOp(b, loc, small[d]);
+    Value N = getValueOrCreateConstantIndexOp(b, loc, large[d]);
+    Value offset = b.create<arith::SubIOp>(
+        loc, b.create<arith::DivSIOp>(loc, N, two),
+        b.create<arith::DivSIOp>(loc, n, two));
+    offsets.push_back(offset);
+  }
+  if (adjoint) {
+    // Slice first; a modulation owed by a centered FFT then runs on the
+    // slice only, with its pattern shifted by the slice's offset.
+    Data slice(b.create<tensor::ExtractSliceOp>(loc, x.value, offsets, small, strides), small);
+    if (x.owedFactor)
+      return emitModulation(b, loc, slice, x.owedAxes, x.owedFactor,
+                            sumOffsets(b, loc, offsets, x.owedAxes));
+    return slice;
+  }
+  x = settle(b, loc, x);
+  Value zeros = b.create<linalg::FillOp>(
+      loc, emitZero(b, loc, elem), b.create<tensor::EmptyOp>(loc, large, elem).getResult())
+      .getResult(0);
+  // The slice has the sizes the input was built with (the same values, so
+  // that bufferization can see the producer writes exactly this window).
+  Value padded = b.create<tensor::InsertSliceOp>(loc, x.value, zeros, offsets, x.sizes, strides);
+  return Data(padded, large);
 }
 
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
@@ -302,6 +398,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
 
   if (auto op = dyn_cast_or_null<MultiplyOp>(def))
     return emitMultiply(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<PadOp>(def))
+    return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))
     return emitFFT(b, loc, op, x, adjoint, assumeEven);
 
@@ -340,11 +438,12 @@ struct LowerToLinalgPass
     for (ApplyOp apply : applies) {
       OpBuilder b(apply);
       Location loc = apply.getLoc();
-      Data input{apply.getInput(),
-                 tensor::getMixedSizes(b, loc, apply.getInput())};
+      Data input(apply.getInput(),
+                 tensor::getMixedSizes(b, loc, apply.getInput()));
       Data result = emitApply(b, loc, apply.getOp(), input, false, assumeEven);
       if (!result)
         return signalPassFailure();
+      result = settle(b, loc, result);
       Value value = result.value;
       if (value.getType() != apply.getType())
         value = b.create<tensor::CastOp>(loc, apply.getType(), value);

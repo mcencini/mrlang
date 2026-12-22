@@ -26,7 +26,13 @@ class Emitter:
         self.lines: list[str] = []
         self.weights: list[torch.Tensor] = []
         self.wtypes: list[str] = []
+        self.sizes: list[int] = []
         self._n = 0
+
+    def size(self, n: int) -> str:
+        """The argument for a size that the kernel needs as a run-time value."""
+        self.sizes.append(int(n))
+        return f"%s{len(self.sizes) - 1}"
 
     def weight(self, w: torch.Tensor, type_: str) -> str:
         """The argument for a weight; one tensor used twice is passed once."""
@@ -201,6 +207,23 @@ class FFT(Linop):
         return e.emit(f"mri.compose {q}, {f}, {p} : {self.type}, {self.type}, {self.type}")
 
 
+class Pad(Linop):
+    """Centered zero-padding from ``ishape`` to ``oshape``; ``.H`` crops.
+
+    Index ``n // 2`` of the input goes to index ``N // 2`` of the output, so
+    the origin of a centered FFT stays where it is.
+    """
+
+    def __init__(self, ishape: Sequence[int], oshape: Sequence[int]) -> None:
+        self.ishape, self.oshape = tuple(ishape), tuple(oshape)
+        if len(self.ishape) != len(self.oshape) or any(o < i for i, o in zip(self.ishape, self.oshape)):
+            raise ValueError(f"cannot pad {self.ishape} to {self.oshape}")
+
+    def _emit(self, e: Emitter) -> str:
+        names = [e.size(n) for n in (*self.ishape, *self.oshape)]
+        return e.emit(f"mri.pad {', '.join(names)} : {self.type}")
+
+
 class _Adjoint(Linop):
     def __init__(self, op: Linop) -> None:
         self.op = op
@@ -249,9 +272,9 @@ class _Compose(Linop):
 
 
 def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu",
-         name: str = "mrlang_kernel") -> tuple[str, list[torch.Tensor]]:
-    """The MLIR function applying ``op`` for any sizes, and the weights its
-    kernel takes.  Two operators of the same form share one kernel.
+         name: str = "mrlang_kernel") -> tuple[str, list]:
+    """The MLIR function applying ``op`` for any sizes, and the arguments its
+    kernel takes between input and output: weights, then sizes (integers).  Two operators of the same form share one kernel.
 
     ``even`` (default: whether the operator's centered FFT sizes are all
     even) selects how centered FFTs are emitted; see ``Emitter``."""
@@ -260,7 +283,8 @@ def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu"
     tin, tout = _tensor_type(len(op.ishape)), _tensor_type(len(op.oshape))
     mem = lambda t: t.replace("tensor", "memref", 1)  # noqa: E731
     wtypes = [(f"%w{i}", t) for i, t in enumerate(e.wtypes)]
-    args = [f"%x_m: {mem(tin)}"] + [f"{n}_m: {mem(t)}" for n, t in wtypes] + [f"%out_m: {mem(tout)}"]
+    args = [f"%x_m: {mem(tin)}"] + [f"{n}_m: {mem(t)}" for n, t in wtypes]
+    args += [f"%s{i}: index" for i in range(len(e.sizes))] + [f"%out_m: {mem(tout)}"]
     lines = [f"func.func @{name}({', '.join(args)}) {{"]
     lines.append(f"  %x = bufferization.to_tensor %x_m restrict : {mem(tin)}")
     lines += [f"  {n} = bufferization.to_tensor {n}_m restrict : {mem(t)}" for n, t in wtypes]
@@ -268,4 +292,4 @@ def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu"
     lines.append(f"  %y = mri.apply {top}, %x : {op.type}, {tin}")
     lines.append(f"  bufferization.materialize_in_destination %y in restrict writable %out_m : ({tout}, {mem(tout)}) -> ()")
     lines += ["  return", "}", ""]
-    return "\n".join(lines), e.weights
+    return "\n".join(lines), e.weights + e.sizes

@@ -40,6 +40,31 @@ def main():
         print(f"{shape!s:>14}  normal: mrlang {ours:8.3f} ms  PyTorch {theirs:8.3f} ms  first call {first:7.2f} ms")
     print(A.N.plan(device))
 
+    # Non-Cartesian normal operator without gridding (Toeplitz), 8 coils.
+    nc, shape, big = 8, (256, 256), (512, 512)
+    g = torch.Generator().manual_seed(0)
+    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
+    T = torch.randn(big, dtype=torch.complex64, generator=g).to(device)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    C = mr.Multiply(maps, ishape=shape)
+    P = mr.Pad(maps.shape, (nc, *big))
+    F = mr.FFT((nc, *big), axes=(1, 2), centered=True)
+    N = C.H @ P.H @ F.H @ mr.Multiply(T, ishape=(nc, *big)) @ F @ P @ C
+
+    def fftc(v, inverse=False):
+        f = torch.fft.ifftn if inverse else torch.fft.fftn
+        return torch.fft.fftshift(f(torch.fft.ifftshift(v, dim=(-2, -1)), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
+
+    def reference(v):
+        p = torch.zeros(nc, *big, dtype=v.dtype, device=v.device)
+        p[:, 128:384, 128:384] = maps * v
+        return (maps.conj() * fftc(T * fftc(p), True)[:, 128:384, 128:384]).sum(0)
+
+    n = 200 if device == "cuda" else 15
+    err = ((N(x) - reference(x)).norm() / reference(x).norm()).item()
+    print(f"Toeplitz normal, 8 x 256 x 256 on a 512 x 512 grid: mrlang {best(lambda: N(x), n, sync):8.3f} ms  "
+          f"PyTorch {best(lambda: reference(x), n, sync):8.3f} ms  (relative difference {err:.1e})")
+
 
 if __name__ == "__main__":
     main()

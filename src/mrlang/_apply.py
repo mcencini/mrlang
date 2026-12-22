@@ -88,12 +88,12 @@ def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
     calls = []
     for step in plan.steps:
         for w in step.weights:
-            if w.device != x.device:
+            if isinstance(w, torch.Tensor) and w.device != x.device:
                 raise ValueError(f"the input is on {x.device} but a weight of the operator is on {w.device}")
         out = torch.empty(step.op.oshape, dtype=torch.complex64, device=x.device)
         args = [*_memref(x)]
         for w in step.weights:
-            args += _memref(w)
+            args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes.c_int64(w)]
         calls.append((step.fn, args + _memref(out), x))  # keep x alive until the call
         x = out
     if kind == "cpu":

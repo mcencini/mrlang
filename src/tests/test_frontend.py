@@ -242,3 +242,73 @@ def test_cg_reconstruction(device):
     full = sense(maps, torch.ones_like(mask))
     recon = mr.cg(full.N, full.H(full(truth)), iters=200, tol=1e-7)
     assert rel(recon, truth) < 1e-3
+
+
+def ref_pad(x, oshape):
+    out = torch.zeros(oshape, dtype=x.dtype, device=x.device)
+    index = tuple(slice(N // 2 - n // 2, N // 2 - n // 2 + n) for n, N in zip(x.shape, oshape))
+    out[index] = x
+    return out, index
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("ishape,oshape", [((6, 8), (12, 16)), ((5, 7), (10, 14)), ((3, 5, 4), (3, 9, 8)), ((7,), (7,))])
+def test_pad_and_crop(device, ishape, oshape):
+    g = torch.Generator().manual_seed(31)
+    x = torch.randn(ishape, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(oshape, dtype=torch.complex64, generator=g).to(device)
+    P = mr.Pad(ishape, oshape)
+    expected, index = ref_pad(x, oshape)
+    assert torch.equal(P(x), expected)
+    assert torch.equal(P.H(y), y[index])
+    assert torch.equal(P.H(P(x)), x)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(8, 10), (7, 9), (4, 6, 5)])
+def test_toeplitz_normal_equals_the_explicit_nonuniform_transform(device, shape):
+    """A^H A of a non-Cartesian Fourier operator, computed without gridding
+    as pad, FFT, multiply, inverse FFT, crop in one fused kernel, against the
+    explicit matrix of the transform."""
+    g = torch.Generator().manual_seed(41)
+    ndim, m = len(shape), 60
+    k = (torch.rand(m, ndim, generator=g, dtype=torch.float64) - 0.5) * 2 * torch.pi  # radians per pixel
+    grids = torch.meshgrid(*[torch.arange(n, dtype=torch.float64) - n // 2 for n in shape], indexing="ij")
+    r = torch.stack([gr.flatten() for gr in grids], 1)
+    A = torch.exp(-1j * (k @ r.T))                                    # (m, pixels)
+    x = torch.randn(shape, dtype=torch.complex128, generator=g)
+    expected = (A.conj().T @ (A @ x.flatten())).reshape(shape)
+
+    # The transfer function: FFT of the point-spread function on the doubled grid.
+    big = tuple(2 * n for n in shape)
+    lags = torch.meshgrid(*[torch.arange(N, dtype=torch.float64) - N // 2 for N in big], indexing="ij")
+    d = torch.stack([lag.flatten() for lag in lags], 1)
+    psf = torch.exp(1j * (d @ k.T)).sum(1).reshape(big)
+    axes = tuple(range(ndim))
+    count = float(torch.tensor(big).prod())
+    T = torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes)
+
+    P = mr.Pad(shape, big)
+    F = mr.FFT(big, axes=axes, centered=True)
+    N = P.H @ F.H @ mr.Multiply(T.to(torch.complex64).to(device)) @ F @ P
+    assert "1 fused kernel" in N.plan(device)
+    got = N(x.to(torch.complex64).to(device))
+    assert rel(got.cpu().to(torch.complex128), expected) < 2e-5
+    del count
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_multicoil_toeplitz_normal_is_fused(device):
+    g = torch.Generator().manual_seed(43)
+    nc, shape, big = 4, (12, 10), (24, 20)
+    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
+    T = torch.randn(big, dtype=torch.complex64, generator=g).to(device)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    C = mr.Multiply(maps, ishape=shape)
+    P = mr.Pad(maps.shape, (nc, *big))
+    F = mr.FFT((nc, *big), axes=(1, 2), centered=True)
+    N = C.H @ P.H @ F.H @ mr.Multiply(T, ishape=(nc, *big)) @ F @ P @ C
+    assert "1 fused kernel" in N.plan(device)
+    padded, index = ref_pad(maps * x, (nc, *big))
+    expected = (maps.conj() * fftc(T * fftc(padded), inverse=True)[index]).sum(0)
+    assert rel(N(x), expected) < 2e-6
