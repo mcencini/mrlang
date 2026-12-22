@@ -1136,11 +1136,91 @@ def test_blochsim_gives_the_same_gradient_by_the_sequence():
 def test_what_has_no_gradient_by_the_sequence_says_so():
     flips = torch.full((5,), 20.0, requires_grad=True)
     T1 = torch.tensor([1000.0])
-    for more, tissue_ in (
-        (dict(repetitions="auto"), {}),
-        ({}, {"T2prime": 50.0}),
+    with pytest.raises(NotImplementedError, match="by the sequence"):
+        mr.MRF(flips, 10.0)(T1, 80.0, T2prime=50.0)
+    with torch.no_grad():
+        mr.MRF(flips, 10.0)(T1, 80.0, T2prime=50.0)
+
+
+def one_tr(repetitions, x):
+    """A gradient echo of 5 ms: 13 in a row say nothing of a T1 of seconds."""
+    t = mr.Train().pulse(0.35 + x[0]).wait(2e-3 + x[1]).sample().wait(3e-3 + x[2])
+    return mr.EPGSequence(t.dephase(), states=20, repetitions=repetitions)
+
+
+def settling_mrf(repetitions, x, **more):
+    flips = torch.linspace(5, 60, 30, dtype=torch.float64) + x[2:]
+    return mr.MRF(flips, 12.0 + x[0], TI=20.0 + x[1], repetitions=repetitions, **more)
+
+
+def settling_slice(repetitions, x):
+    more = dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
+    return settling_mrf(repetitions, x, **more)
+
+
+def settling_balanced(repetitions, x):
+    train = mr.Train()
+    for i, phase in enumerate((0.0, math.pi)):
+        train.pulse(0.7 + x[i], phase + x[2 + i]).wait(2.5e-3 + x[4])
+        train.sample().wait(2.5e-3 + x[5])
+    return mr.EPGSequence(train, states=1, repetitions=repetitions)
+
+
+SETTLING = {
+    "one TR": (one_tr, 3, 3000),
+    "mrf": (settling_mrf, 32, 60),
+    "slice": (settling_slice, 32, 60),
+    "balanced": (settling_balanced, 6, 2500),
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("wrt", [(), ("T1", "T2")], ids=["signal", "derivatives"])
+@pytest.mark.parametrize("which", SETTLING)
+def test_gradients_at_the_steady_state_are_those_of_many_playings(which, wrt, device):
+    make, count, many = SETTLING[which]
+    n = 40
+    maps = {
+        "T1": torch.linspace(300, 1500, n, device=device),
+        "T2": torch.linspace(30, 200, n, device=device),
+        "B1": torch.linspace(0.8, 1.2, n, device=device),
+    }
+    if which == "balanced":
+        maps["B0"] = torch.linspace(-60, 60, n, device=device)
+    scale = torch.tensor([1.0, 1e3, 1e2])[: 1 + len(wrt), None, None].to(device)
+    got = []
+    for r in ("auto", many):
+        x = torch.zeros(count, dtype=torch.float64, requires_grad=True)
+        held = {k: v.clone().requires_grad_() for k, v in maps.items()}
+        y = make(r, x).derivatives(*wrt, **held) * scale
+        v = torch.randn(y.shape, dtype=y.dtype, generator=gen(3)).to(device)
+        (y * v.conj()).real.sum().backward()
+        got.append([y.detach(), x.grad, *(m.grad for m in held.values())])
+    assert rel(got[0][0], got[1][0]) < 2e-5
+    for a, b in zip(*got, strict=True):
+        assert rel(a, b) < 1e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_voxels_settle_the_same_some_at_a_time(device, monkeypatch):
+    from mrlang import _adjoint
+
+    T1 = torch.linspace(300, 1500, 600, device=device)
+    grads = []
+    for room in (1 << 28, 1):
+        monkeypatch.setattr(_adjoint, "_room", lambda device, room=room: room)
+        x = torch.zeros(32, dtype=torch.float64, requires_grad=True)
+        settling_mrf("auto", x)(T1, 80.0).real.sum().backward()
+        grads.append(x.grad)
+    assert rel(*grads) < 1e-3
+
+
+def test_long_relaxation_is_waited_for():
+    """Fluid: neither 5 nor 13 playings in a row are enough."""
+    T1, T2 = torch.tensor([4000.0]), torch.tensor([1000.0])
+    for s in (
+        lambda r: one_tr(r, torch.zeros(3)),
+        lambda r: mr.MRF(torch.linspace(5, 60, 50), 12.0, TI=20.0, repetitions=r),
     ):
-        with pytest.raises(NotImplementedError, match="by the sequence"):
-            mr.MRF(flips, 10.0, **more)(T1, 80.0, **tissue_)
-        with torch.no_grad():
-            mr.MRF(flips, 10.0, **more)(T1, 80.0, **tissue_)
+        many = int(80 / s(1).duration)
+        assert rel(s("auto")(T1, T2), s(many)(T1, T2)) < 1e-4

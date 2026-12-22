@@ -135,10 +135,15 @@ class Train:
         self.events = silent * (times - 1) + self.events
         return self
 
-    def play(self, times: int) -> Train:
-        """Play the train ``times`` times and record every one."""
-        self.events = self.events * times
+    def play(self, times: int, every: int = 1) -> Train:
+        """Record ``times`` playings of the train, each the last of ``every``."""
+        self.repeat(every).events *= times
         return self
+
+    @property
+    def duration(self) -> float:
+        """In seconds."""
+        return sum(e[1] for e in self.events if e[0] == "wait")
 
     def tables(
         self,

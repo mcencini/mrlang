@@ -26,7 +26,7 @@ from ._adjoint import signal
 from ._epg import PROPERTIES, Tables, Train, simulate, simulation_kind
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
-from ._settling import PLAYINGS, carries_one_order, probes, steady
+from ._settling import carries_one_order, probes, steady
 from ._stream import _SETTINGS, free_memory
 from ._torchop import TorchOp
 from ._transition import PulseShape, slice_positions
@@ -112,7 +112,7 @@ class EPGSequence:
         self._train = train
         if states == "auto":  # BlochSim's rule: all that is reached
             wound = sum(e[1] for e in self.train().events if e[0] == "dephase")
-            wound *= PLAYINGS[-1] if self.settles else self.repetitions
+            wound *= 64 if self.settles else self.repetitions
             states = max(8, min(64, 1 + wound))
         self.states = int(states)
         self.slice_samples, self.slice_extent = int(slice_samples), slice_extent
@@ -153,19 +153,15 @@ class EPGSequence:
     def tables_to_differentiate(self, properties: tuple[str, ...]) -> Tables:
         """The tables for derivatives by the sequence (see ``_adjoint``)."""
         cache = self.__dict__.setdefault("_tables_to_differentiate", {})
-        field = bool({"B0", "inv_efficiency", "D"} & set(properties))
-        kind = field, "D" in properties
+        kind = self._kind_to_differentiate(properties)
         if kind not in cache:
-            if self.settles:
-                raise NotImplementedError(
-                    "derivatives by the sequence need a number of repetitions, "
-                    'not "auto"'
-                )
-            train = self.played()
-            cache[kind] = self._make_tables(
-                train, field=field, diffusion=kind[1], links=True
-            )
+            cache[kind] = self._make_tables(self.played(), links=True, **dict(kind))
         return cache[kind]
+
+    @staticmethod
+    def _kind_to_differentiate(properties: tuple[str, ...]) -> tuple:
+        field = bool({"B0", "inv_efficiency", "D"} & set(properties))
+        return ("field", field), ("diffusion", "D" in properties)
 
     def tables_for(self, kind: str) -> Tables:
         """The tables for tissue of a kind (see ``simulation_kind``)."""
@@ -176,23 +172,38 @@ class EPGSequence:
             cache[kind] = self._make_tables(**_tables_of(kind))
         return cache[kind]
 
-    def playings_for(self, kind: str, times: int):
+    def playings_for(self, kind: str, times: int, every: int = 1):
         """The tables of ``times`` recorded playings (see ``_settling``)."""
+        return self._playings(tuple(_tables_of(kind).items()), times, every)
+
+    def playings_to_differentiate(
+        self, properties: tuple[str, ...], times: int, every: int = 1
+    ):
+        """The same for derivatives by the sequence."""
+        kind = self._kind_to_differentiate(properties)
+        return self._playings((*kind, ("links", True)), times, every)
+
+    @functools.cached_property
+    def duration(self) -> float:
+        """Of one playing of the train, in seconds."""
+        return self.train().duration
+
+    def _playings(self, kind: tuple, times: int, every: int):
         cache = self.__dict__.setdefault("_playings_for", {})
-        if (kind, times) not in cache:
+        if (kind, times, every) not in cache:
             train = self.train()
-            how = _tables_of(kind)
+            how = dict(kind)
             if times:
-                made = self._make_tables(train.play(times), **how)
-            elif carries_one_order(train) and "pools" not in kind:
+                made = self._make_tables(train.play(times, every), **how)
+            elif carries_one_order(train) and not how.get("pools"):
                 made = [
                     tuple(self._make_tables(t, 1.0, **how) for t in pair)
                     for pair in probes(train)
                 ]
             else:
                 made = None
-            cache[kind, times] = made
-        return cache[kind, times]
+            cache[kind, times, every] = made
+        return cache[kind, times, every]
 
     @property
     def damping_scale(self) -> float:
@@ -257,9 +268,8 @@ class EPGSequence:
             raise ValueError(f"derivatives by {missing} need their values")
         shape, device = _common(maps.values())
         tissue = self._tissue(maps, shape, device)
-        y = signal(self, tissue, names).movedim(1, 0)
-        if not names:
-            y = y[None]
+        y = signal(self, tissue, names)
+        y = y.movedim(1, 0) if names else y[None]
         if "D" in names:
             scale = torch.ones(1 + len(names), device=device)
             scale[1 + names.index("D")] = self.damping_scale
@@ -527,6 +537,7 @@ class SequenceModel(NonlinearOperator):
             most = 2**28 if x.device.type == "cuda" else 2**25
             steady(
                 functools.partial(self.sequence.playings_for, self.kind),
+                self.sequence.duration,
                 self.sequence.receiver,
                 tissue,
                 J[:, -1],

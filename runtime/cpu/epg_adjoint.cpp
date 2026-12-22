@@ -1,6 +1,7 @@
 // ../epg_adjoint.h on the CPU: a vector of voxels at a time, on PyTorch's
 // OpenMP threads (the library is linked without an OpenMP runtime).
 
+#include "../common/flush.h"
 #include "../epg_adjoint.h"
 
 #include <algorithm>
@@ -105,6 +106,7 @@ void adjoint(const Problem &p, int64_t groups, int threads) {
   const int64_t totals = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
 #pragma omp parallel num_threads(threads)
   {
+    const Flush flush;
     std::unique_ptr<char[]> memory(new char[size * sizeof(N) + 64]);
     N *x = reinterpret_cast<N *>((reinterpret_cast<uintptr_t>(memory.get()) + 63) & ~uintptr_t(63));
 #pragma omp for schedule(dynamic)

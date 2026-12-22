@@ -14,13 +14,15 @@ tables; ``Train`` knows which of the user's numbers each row was made from.
 from __future__ import annotations
 
 import ctypes
+import functools
 import math
 
 import torch
 
-from ._epg import PROPERTIES, Tables, simulate
-from ._links import PER_ROW, PER_SAMPLE
+from ._epg import PROPERTIES, Tables, simulate, simulation_kind
+from ._links import PER_ROW, PER_SAMPLE, Links
 from ._runtime import adjoint_library
+from ._settling import PLAYINGS, differentiable, steady
 from ._stream import _SETTINGS, free_memory
 
 #: The properties the kernel has gradients by, in its order.
@@ -100,7 +102,7 @@ def adjoint(
     if device.type == "cpu":
         whole = rows * 3 * p.sets * states * 64 * parts
         p.stretch = rows if whole <= IN_CACHE else math.isqrt(rows - 1) + 1
-        groups = min(GROUPS, voxels)
+        groups = min(GROUPS, -(-voxels // 16))
         sums = torch.zeros((groups, entries, parts), dtype=torch.float64)
         p.by_train = sums.data_ptr()
         lib.mrlang_cpu_epg_adjoint(
@@ -136,11 +138,10 @@ class _Signal(torch.autograd.Function):
     unit amplitude, as a function of the train's numbers and the tissue."""
 
     @staticmethod
-    def forward(ctx, numbers, sequence, properties, names, *maps):
-        ctx.sequence, ctx.properties, ctx.names = sequence, properties, names
+    def forward(ctx, numbers, tables, properties, names, *maps):
+        ctx.tables, ctx.properties, ctx.names = tables, properties, names
         ctx.save_for_backward(*maps)
         tissue = dict(zip(properties, maps, strict=True))
-        tables = sequence.tables_to_differentiate(properties)
         voxels = maps[0].shape[0]
         y = torch.empty(
             (tables.samples, voxels), dtype=torch.complex64, device=maps[0].device
@@ -159,7 +160,7 @@ class _Signal(torch.autograd.Function):
     def backward(ctx, grad):
         maps = ctx.saved_tensors
         tissue = dict(zip(ctx.properties, maps, strict=True))
-        tables = ctx.sequence.tables_to_differentiate(ctx.properties)
+        tables = ctx.tables
         if not ctx.names:
             by_train, by_tissue = adjoint(tables, tissue, grad)
         else:
@@ -180,6 +181,84 @@ class _Signal(torch.autograd.Function):
         return numbers, None, None, None, *out
 
 
+class _Settled(torch.autograd.Function):
+    """``_Signal`` of the last of infinitely many playings (``_settling``)."""
+
+    @staticmethod
+    def forward(ctx, numbers, sequence, properties, names, *maps):
+        ctx.sequence, ctx.properties, ctx.names = sequence, properties, names
+        ctx.save_for_backward(numbers, *maps)
+        kind, device = simulation_kind(properties), maps[0].device
+        tables = functools.partial(sequence.playings_for, kind)
+        voxels, samples = maps[0].shape[0], tables(1).samples
+        y = torch.empty((samples, voxels), dtype=torch.complex64, device=device)
+        order = tuple(sorted(names, key=PROPERTIES.index))
+        J = y.new_empty((samples, len(names), voxels))
+        more = {}
+        if names:
+            one = torch.ones((len(names), voxels), device=device)
+            unit = torch.ones(voxels, dtype=y.dtype, device=device)
+            more = dict(wrt=order, chain=one, amplitude=unit, jacobian=J)
+        tissue = dict(zip(properties, maps, strict=True))
+        room = _room(device)
+        ctx.took = steady(
+            tables, sequence.duration, sequence.receiver, tissue, y, room=room, **more
+        )
+        if not names:
+            return y
+        return torch.cat([y[:, None], J[:, [order.index(n) for n in names]]], 1)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        # Simulated again, some voxels at a time: every playing is held.
+        numbers, *maps = ctx.saved_tensors
+        sequence, properties, names = ctx.sequence, ctx.properties, ctx.names
+        tables = functools.partial(sequence.playings_to_differentiate, properties)
+        grad = grad if names else grad[:, None]
+        voxels, threads = maps[0].shape[0], torch.get_num_threads()
+        # Two columns of the transform in double, and about 13 / 2 of each.
+        held = PLAYINGS[-1] * grad.shape[0] * grad.shape[1] * 16 * 2 * 7
+        whole = 16 * threads if grad.device.type == "cpu" else 128
+        step = max(whole, _room(grad.device) // held // whole * whole)
+        by_numbers = torch.zeros_like(numbers)
+        by_maps = [torch.empty_like(m) for m in maps]
+        for v in range(0, voxels, step):
+            c = slice(v, v + step)
+            with torch.enable_grad():
+                some = [m[c].detach().requires_grad_() for m in maps]
+                train = numbers.detach().requires_grad_()
+
+                def run(t, train=train, some=some):
+                    y = _Signal.apply(train, t, properties, names, *some)
+                    return y if names else y[:, None]
+
+                y = differentiable(
+                    tables,
+                    ctx.took,
+                    sequence.receiver,
+                    run,
+                    len(names),
+                )
+            by_train, *by_some = torch.autograd.grad(
+                y, (train, *some), grad[..., c], allow_unused=True
+            )
+            if by_train is not None:
+                by_numbers += by_train
+            for to, g in zip(by_maps, by_some, strict=True):
+                to[c] = g
+        return by_numbers, None, None, None, *by_maps
+
+
+def _room(device: torch.device) -> int:
+    """Bytes to work in at once."""
+    settings = _SETTINGS.get()
+    room = settings.budget
+    if room is None:
+        room = free_memory(device) * (1 - settings.headroom) / 8
+    return int(min(2**28, room))
+
+
 def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
     """``(samples, V)``, or ``(samples, 1 + len(names), V)`` with derivatives,
     for unit amplitude.  ``tissue`` holds tensors ``(V,)`` in mrlang's units."""
@@ -189,8 +268,9 @@ def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
             f"no derivatives by the sequence for tissue with {', '.join(others)}"
         )
     properties = tuple(n for n in TISSUE if n in tissue)
-    tables = sequence.tables_to_differentiate(properties)
     maps = [tissue[n].contiguous() for n in properties]
-    return _Signal.apply(
-        tables.links.values(), sequence, properties, tuple(names), *maps
-    )
+    if sequence.settles:
+        numbers = Links(sequence.train().leaves).values()
+        return _Settled.apply(numbers, sequence, properties, tuple(names), *maps)
+    tables = sequence.tables_to_differentiate(properties)
+    return _Signal.apply(tables.links.values(), tables, properties, tuple(names), *maps)
