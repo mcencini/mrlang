@@ -220,6 +220,23 @@ def _blocks(
     return mats, back
 
 
+# How many blocks are decomposed at a time.  On CUDA, torch.linalg.eigh takes
+# about 0.55 MiB of workspace per matrix, whatever its size (measured from 5x5
+# to 20x20 on an RTX 4060): 4096 blocks at once took 2.2 GiB, 256 take 140 MiB.
+_BLOCKS_AT_ONCE = 256
+
+
+def _shrink(mats: torch.Tensor, t: float) -> torch.Tensor:
+    """``mats`` (.., m, n) with their singular values shrunk by ``t``."""
+    wide = mats.shape[-2] <= mats.shape[-1]
+    gram = mats @ mats.mH if wide else mats.mH @ mats
+    values, vectors = torch.linalg.eigh(gram)
+    s = values.clamp(min=0).sqrt()
+    keep = 1.0 - t / s.clamp(min=t)  # max(s - t, 0) / s
+    shrink = (vectors * keep[..., None, :].to(vectors.dtype)) @ vectors.mH
+    return shrink @ mats if wide else mats @ shrink
+
+
 def low_rank_threshold(
     x: torch.Tensor,
     t: float,
@@ -234,18 +251,20 @@ def low_rank_threshold(
 
     The shrinkage is applied through the eigenvectors of the smaller of
     ``M M^H`` and ``M^H M``, which is much cheaper than a singular value
-    decomposition of ``M`` and never forms the larger set of vectors.
+    decomposition of ``M`` and never forms the larger set of vectors.  Blocks
+    are taken a few hundred at a time, so the workspace does not grow with
+    the image.
     """
     mats, back = _blocks(x, block, axes, joint_axes)
     if t <= 0:
         return back(mats)
-    wide = mats.shape[-2] <= mats.shape[-1]
-    gram = mats @ mats.mH if wide else mats.mH @ mats
-    values, vectors = torch.linalg.eigh(gram)
-    s = values.clamp_(min=0).sqrt_()
-    keep = 1.0 - t / s.clamp(min=t)  # max(s - t, 0) / s
-    shrink = (vectors * keep[..., None, :].to(vectors.dtype)) @ vectors.mH
-    return back(shrink @ mats if wide else mats @ shrink)
+    parts = mats.reshape(-1, *mats.shape[-2:]).split(_BLOCKS_AT_ONCE)
+    tracked = torch.is_grad_enabled() and x.requires_grad
+    if tracked or mats.data_ptr() == x.data_ptr():  # or cut without a copy
+        return back(torch.cat([_shrink(p, t) for p in parts]))
+    for p in parts:  # in the storage of the cut blocks
+        p.copy_(_shrink(p, t))
+    return back(mats)
 
 
 def singular_values(

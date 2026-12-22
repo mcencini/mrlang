@@ -208,6 +208,35 @@ def test_low_rank_threshold_matches_the_singular_value_decomposition():
     assert rel(out.reshape(5, 64), want) < 1e-5
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_low_rank_threshold_in_groups_of_blocks(device, monkeypatch):
+    x = cplx(5, 32, 24).to(device)
+    before = x.clone()
+    whole = mr.low_rank_threshold(x, 1.5, block=8)
+    monkeypatch.setattr("mrlang._priors._BLOCKS_AT_ONCE", 5)  # 12 blocks: 5, 5, 2
+    assert rel(mr.low_rank_threshold(x, 1.5, block=8), whole) < 1e-6
+    one = cplx(5, 64).to(device)  # a single block, cut without a copy
+    kept = one.clone()
+    mr.low_rank_threshold(one, 1.5, block=64, axes=(-1,))
+    assert torch.equal(x, before) and torch.equal(one, kept)
+    y = x.clone().requires_grad_()
+    mr.low_rank_threshold(y, 1.5, block=8).abs().sum().backward()
+    assert torch.isfinite(y.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_low_rank_threshold_workspace_does_not_grow_with_the_image():
+    def extra(n):
+        x = torch.randn(5, n, n, dtype=torch.complex64, device="cuda")
+        torch.cuda.reset_peak_memory_stats()
+        start = torch.cuda.memory_allocated()
+        mr.low_rank_threshold(x, 1.5, block=8)
+        peak = torch.cuda.max_memory_allocated() - start
+        return peak - 3 * x.numel() * 8  # beyond a few images
+
+    assert extra(512) < 1.2 * extra(128)  # 4096 blocks, and 256
+
+
 def test_random_shifts_change_the_grid_and_keep_the_image_in_place():
     x = cplx(4, 16, 16)
     for prior in (
