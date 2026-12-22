@@ -17,6 +17,7 @@ namespace {
 constexpr int WIDTH = 128; // threads per block
 
 template <class N> struct Card {
+  static constexpr bool REMEMBERS = false; // a look-up costs less than the memory
   int64_t voxel, slot, stride; // of the tissue; in the launch; voxels of it
   bool live;                   // not a repetition of the last voxel
   double *totals;              // this warp's
@@ -62,16 +63,25 @@ template <class N> struct Card {
 
   static constexpr int PARTS = Traits<N>::PARTS;
 
-  __device__ __forceinline__ void keep(int64_t to, const N *x, int64_t size) {
-    float *at = kept + to * size * PARTS * stride + slot;
-    for (int64_t i = 0; i < size; ++i)
-      for (int part = 0; part < PARTS; ++part, at += stride)
-        *at = Traits<N>::part(x[i], part);
+  __device__ __forceinline__ float *place(int64_t at, int c, int components, int64_t states) const {
+    return kept + (at * components + c) * states * PARTS * stride + slot;
   }
-  __device__ __forceinline__ void fetch(int64_t from, N *x, int64_t size) {
-    const float *at = kept + from * size * PARTS * stride + slot;
-    for (int64_t i = 0; i < size; ++i, at += PARTS * stride)
-      x[i] = Traits<N>::make(at[0], PARTS > 1 ? at[stride] : 0.0f);
+  __device__ __forceinline__ void keep(int64_t to, const N *x, int components, int64_t states,
+                                       int64_t held) {
+    for (int c = 0; c < components; ++c) {
+      float *at = place(to, c, components, states);
+      for (int64_t k = 0; k < held; ++k)
+        for (int part = 0; part < PARTS; ++part, at += stride)
+          *at = Traits<N>::part(x[c * states + k], part);
+    }
+  }
+  __device__ __forceinline__ void fetch(int64_t from, N *x, int components, int64_t states,
+                                        int64_t held) {
+    for (int c = 0; c < components; ++c) {
+      const float *at = place(from, c, components, states);
+      for (int64_t k = 0; k < held; ++k, at += PARTS * stride)
+        x[c * states + k] = Traits<N>::make(at[0], PARTS > 1 ? at[stride] : 0.0f);
+    }
   }
   __device__ __forceinline__ void total(int64_t at, N v) {
     for (int part = 0; part < PARTS; ++part) {
@@ -97,7 +107,7 @@ __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t strid
               p.by_train + slot / 32 * entries,          p.trajectory};
   N x[SETS * WHICH * CAPACITY], y[SETS * WHICH * CAPACITY], damp[2 * CAPACITY];
   N cotangent[2 * 8];
-  Sweep<N, SETS, SHAPED, Card<N>> sweep{p, env, x, y, damp, cotangent};
+  Sweep<N, SETS, SHAPED, Card<N>> sweep{p, env, x, y, damp, cotangent, nullptr};
   sweep.run();
 }
 

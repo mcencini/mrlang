@@ -11,6 +11,7 @@ using namespace mrlang_epg;
 namespace {
 
 template <class N> struct Cpu {
+  static constexpr bool REMEMBERS = true;
   int64_t voxel;
   int count; // voxels in this vector
   double *totals;
@@ -69,16 +70,20 @@ template <class N> struct Cpu {
   static Lanes wrap(Lanes x) { return x - nearest(x); }
   static Dual<Lanes> wrap(Dual<Lanes> x) { return {wrap(x.v), x.d}; }
 
-  void keep(int64_t slot, const N *x, int64_t size) { std::copy_n(x, size, kept + slot * size); }
-  void fetch(int64_t slot, N *x, int64_t size) { std::copy_n(kept + slot * size, size, x); }
+  void keep(int64_t slot, const N *x, int components, int64_t states, int64_t held) {
+    N *to = kept + slot * components * states;
+    for (int c = 0; c < components; ++c)
+      std::copy_n(x + c * states, held, to + c * states);
+  }
+  void fetch(int64_t slot, N *x, int components, int64_t states, int64_t held) {
+    const N *from = kept + slot * components * states;
+    for (int c = 0; c < components; ++c)
+      std::copy_n(from + c * states, held, x + c * states);
+  }
   void total(int64_t at, N v) {
     constexpr int PARTS = Traits<N>::PARTS;
     for (int part = 0; part < PARTS; ++part) {
-      const Lanes f = Traits<N>::part(v, part);
-      float sum = 0;
-      for (int i = 0; i < LANES; ++i)
-        sum += f[i];
-      totals[at * PARTS + part] += sum;
+      totals[at * PARTS + part] += sum_(Traits<N>::part(v, part));
     }
   }
   void write(const Problem &p, int which, N v) const {
@@ -95,7 +100,8 @@ template <class N, int SETS, bool SHAPED>
 void adjoint(const Problem &p, int64_t groups, int threads) {
   const int64_t blocks = (p.voxels + LANES - 1) / LANES;
   const int64_t state = SETS * WHICH * p.states, kept = slots(p);
-  const int64_t size = 2 * state + 2 * p.states + 2 * p.coefficients + kept;
+  const int64_t known = Sweep<N, SETS, SHAPED, Cpu<N>>::REMEMBERED * p.rows;
+  const int64_t size = 2 * state + 2 * p.states + 2 * p.coefficients + known + kept;
   const int64_t totals = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
 #pragma omp parallel num_threads(threads)
   {
@@ -108,7 +114,8 @@ void adjoint(const Problem &p, int64_t groups, int threads) {
         Cpu<N> env{voxel, static_cast<int>(std::min<int64_t>(LANES, p.voxels - voxel)),
                    p.by_train + g * totals, x + size - kept};
         Sweep<N, SETS, SHAPED, Cpu<N>> sweep{
-            p, env, x, x + state, x + 2 * state, x + 2 * state + 2 * p.states};
+            p, env, x, x + state, x + 2 * state, x + 2 * state + 2 * p.states,
+            x + size - kept - known};
         sweep.run();
       }
   }

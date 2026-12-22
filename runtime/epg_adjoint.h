@@ -84,13 +84,20 @@ template <class N> struct Row {
   N e1, e2, recovery, c, s, sh, frameC, frameS;
 };
 
-/// `Env` spells how a number is read, kept and summed on the machine.
+/// When a row is worked: the first time, again to replay a stretch, or on the
+/// way back, which needs the rotation's derivatives.
+enum Pass { FIRST, AGAIN, BACK };
+
+/// `Env` spells how a number is read, kept and summed on the machine.  Where it
+/// REMEMBERS, a shaped pulse is looked up once and not for every pass.
 template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   const Problem p; // a copy, which no store to the states can change
   Env &env;
   N *x, *y; // state and cotangent: component * states + order
   N *damp;  // with diffusion: (along, across) per order
   N *cot;   // the cotangent on the coefficients
+  N *known; // (rows, REMEMBERED) where the machine remembers
+  static constexpr int REMEMBERED = SHAPED ? 8 : 0;
   N rate1, rate2, b1, b0, efficiency, diffusion;
   N by[TISSUE];
   Row<N> r;
@@ -125,7 +132,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
         env.template readPair<N>(p, c, cot[2 * c], cot[2 * c + 1]);
   }
 
-  MRLANG_HD void read(int64_t i) {
+  /// What row i does.
+  template <Pass PASS> MRLANG_HD void read(int64_t i) {
     const float *v = values(i);
     const int32_t flags = ints(i)[0];
     if (r.first || r.dt != v[0]) {
@@ -144,7 +152,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       r.c = flags & INVERT ? efficiency * v[2] : number(v[2]);
       r.s = number(v[3]), r.sh = number(v[4]);
     } else if constexpr (SHAPED) {
-      lookUp(i);
+      lookUp<PASS>(i);
     } else {
       sincos_(b1 * r.flip, r.s, r.c);
       r.sh = 0.5f * (1.0f - r.c);
@@ -163,12 +171,11 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     }
   }
 
-  /// The rotation of row i's shaped pulse at the voxel's flip, by cubic
-  /// Hermite between the knots of its table, and its derivative by the angle.
-  MRLANG_HD void lookUp(int64_t i) {
-    using C = Complex<N>;
+  /// The pair of row i's shaped pulse at the voxel's flip, by cubic Hermite
+  /// between the knots of its table, and its derivative by the angle.
+  template <bool SLOPES> MRLANG_HD void interpolate(int64_t i, N *w, N *d) {
     using Plain = typename Traits<N>::Plain;
-    const float *v = values(i), perRadian = v[8], step = 1.0f / perRadian;
+    const float perRadian = values(i)[8], step = 1.0f / perRadian;
     N place = b1 * (r.flip * perRadian);
     Plain near[4], slope0[4], far[4], slope1[4];
     const Plain inside =
@@ -180,17 +187,32 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     const N in = Traits<N>::make(inside, Plain{});
     const N d01 = in * ((u - u2) * (6.0f * perRadian));
     const N d11 = in * (3.0f * u2 - 2.0f * u), d10 = in * (3.0f * u2 - 4.0f * u + 1.0f);
-    N w[4], d[4];
     for (int c = 0; c < 4; ++c) {
       const N n0 = Traits<N>::make(near[c], Plain{}), n1 = Traits<N>::make(far[c], Plain{});
       const N s0 = Traits<N>::make(slope0[c], Plain{}), s1 = Traits<N>::make(slope1[c], Plain{});
       w[c] = h00 * n0 + h10 * s0 + h01 * n1 + h11 * s1;
-      d[c] = d01 * (n1 - n0) + d10 * s0 + d11 * s1;
+      if constexpr (SLOPES)
+        d[c] = d01 * (n1 - n0) + d10 * s0 + d11 * s1;
     }
+  }
+
+  /// The rotation of row i's shaped pulse, and on the way back its derivatives.
+  template <Pass PASS> MRLANG_HD void lookUp(int64_t i) {
+    using C = Complex<N>;
+    const float *v = values(i);
+    N own[8];
+    N *w = own;
+    if constexpr (Env::REMEMBERS)
+      w = known + 8 * i;
+    if constexpr (!Env::REMEMBERS || PASS == FIRST)
+      interpolate<Env::REMEMBERS || PASS == BACK>(i, w, w + 4);
+    const N *d = w + 4;
     const C phase{number(v[5]), number(-v[6])};
-    const C a{w[0], w[1]}, da{d[0], d[1]};
-    const C b = C{w[2], w[3]} * phase, db = C{d[2], d[3]} * phase;
+    const C a{w[0], w[1]}, b = C{w[2], w[3]} * phase;
     shape = {a * a, b * b, a * b, conj(a) * b, dot(a, a) - dot(b, b)};
+    if constexpr (PASS != BACK)
+      return;
+    const C da{d[0], d[1]}, db = C{d[2], d[3]} * phase;
     const C ada = a * da, bdb = b * db;
     const N slope = dot(a, da) - dot(b, db);
     byAngle = {ada + ada, bdb + bdb, da * b + a * db, conj(da) * b + conj(a) * db, slope + slope};
@@ -282,8 +304,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       v[0][Z] = v[0][Z] + r.recovery;
   }
 
-  MRLANG_HD void forward(int64_t i) {
-    read(i);
+  template <Pass PASS> MRLANG_HD void forward(int64_t i) {
+    read<PASS>(i);
     shift(i);
     const N hs = 0.5f * r.s;
     const int64_t count = ints(i)[3];
@@ -316,7 +338,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   /// From the cotangent after row i to the one before it, given the state
   /// before it, which is lost.
   MRLANG_HD void backward(int64_t i) {
-    read(i);
+    read<BACK>(i);
     shift(i);
     const int32_t flags = ints(i)[0];
     const int64_t count = ints(i)[3];
@@ -409,8 +431,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     }
   }
 
-  /// Sample j sees the state after its row: its part of the cotangent.
-  MRLANG_HD void sample(int64_t j) {
+  /// Sample j sees the state after row i: its part of the cotangent.
+  MRLANG_HD void sample(int64_t j, int64_t i) {
     const int64_t s = p.sample_ints[3 * j + 1];
     const float t = p.sample_times[2 * j];
     N re, im; // the cotangent of what is recorded, before its factors
@@ -428,7 +450,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       env.template readPair<N>(p, p.sample_ints[3 * j + 2], vr, vi);
       re = vr * fr + vi * fi, im = vi * fr - vr * fi;
     }
-    if (s >= p.states)
+    if (s >= ints(i)[3]) // an order that is not held: zero
       return;
     N rate = rate2;
     if (diffuses)
@@ -472,29 +494,36 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   }
 
   MRLANG_HD void run() {
-    const int64_t size = SETS * WHICH * p.states, last = stretches(p) - 1;
+    const int64_t last = stretches(p) - 1;
+    // The state before row i, of which only the orders held then count.
+    const auto keep = [&](int64_t slot, int64_t i) {
+      env.keep(slot, x, SETS * WHICH, p.states, before(i));
+    };
+    const auto fetch = [&](int64_t slot, int64_t i) {
+      env.fetch(slot, x, SETS * WHICH, p.states, before(i));
+    };
     start();
     for (int64_t i = 0; i < last * p.stretch; ++i) {
       if (i % p.stretch == 0)
-        env.keep(i / p.stretch, x, size);
-      forward(i);
+        keep(i / p.stretch, i);
+      forward<FIRST>(i);
     }
-    env.keep(last, x, size);
+    keep(last, last * p.stretch);
     for (int64_t part = last; part >= 0; --part) {
       const int64_t from = part * p.stretch;
       const int64_t to = from + p.stretch < p.rows ? from + p.stretch : p.rows;
-      env.fetch(part, x, size);
+      fetch(part, from);
       for (int64_t i = from; i < to; ++i) {
-        env.keep(last + 1 + i - from, x, size);
-        forward(i);
+        keep(last + 1 + i - from, i);
+        part == last ? forward<FIRST>(i) : forward<AGAIN>(i);
       }
       for (int64_t i = to - 1; i >= from; --i) {
         for (int64_t j = ints(i)[2] - 1; j >= ints(i)[4]; --j)
-          sample(j); // x is the state after row i
-        env.fetch(last + 1 + i - from, x, size);
+          sample(j, i); // x is the state after row i
+        fetch(last + 1 + i - from, i);
         backward(i);
-        if (i > from) // the state after the row before this one
-          env.fetch(last + 1 + i - from, x, size);
+        if (i > from && ints(i - 1)[2] > ints(i - 1)[4]) // the row before has samples
+          fetch(last + 1 + i - from, i);
       }
     }
     if (p.by_tissue) { // the exponents are -dt 1000 / T

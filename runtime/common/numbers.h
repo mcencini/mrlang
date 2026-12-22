@@ -32,6 +32,22 @@ constexpr int LANES = 4;
 using Lanes = float __attribute__((vector_size(4 * LANES)));
 using Ints = int32_t __attribute__((vector_size(4 * LANES)));
 
+/// The sum of the lanes, by halves: a sum lane after lane waits for each one.
+MRLANG_HD float sum_(const Lanes &x) {
+  float v[LANES];
+  std::memcpy(v, &x, sizeof v);
+  if constexpr (LANES > 4) {
+    using Four = float __attribute__((vector_size(16)));
+    Four four[LANES / 4];
+    std::memcpy(four, v, sizeof v);
+    for (int half = LANES / 8; half > 0; half /= 2)
+      for (int i = 0; i < half; ++i)
+        four[i] += four[i + half];
+    std::memcpy(v, four, sizeof *four);
+  }
+  return (v[0] + v[2]) + (v[1] + v[3]);
+}
+
 MRLANG_HD Lanes exp_(Lanes x) { // for x <= 0
   const Lanes low = x - x - 87.0f;
   x = x < low ? low : x;
