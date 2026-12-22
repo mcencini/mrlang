@@ -1,4 +1,11 @@
-Copyright (C) 2010-2018 Max-Planck-Society
+DUCC0's FFT (https://github.com/mreineck/ducc, tag ducc0_0_41_1): the headers its
+complex transforms need, unmodified.  Every file here is offered under
+"BSD-3-Clause OR GPL-2.0-or-later"; mrlang uses it under BSD-3-Clause:
+
+Copyright (C) 2010-2025 Max-Planck-Society
+Copyright (C) 2019 Peter Bell
+Authors: Martin Reinecke, Peter Bell
+
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification,

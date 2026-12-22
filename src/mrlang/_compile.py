@@ -212,7 +212,7 @@ def build_runtime(kind: str, out: pathlib.Path) -> None:
     """Compile the runtime library for a device kind (per level on the CPU)."""
     rt = _ROOT / "runtime"
     if kind == "cpu":
-        inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'pocketfft'}"]
+        inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'ducc0' / 'src'}"]
         src = [
             str(p) for p in (rt / "cpu").glob("*.cpp") if p.name != "nufft.cpp"
         ]  # tools/build_nufft.py
@@ -225,9 +225,9 @@ def build_runtime(kind: str, out: pathlib.Path) -> None:
         for level in CPU_LEVELS:
             dst = leveled(out, level)
             tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-            # The FFT (pocketfft) measured 2.3 times slower compiled for
-            # AVX-512 than for AVX2 (512 x 512 transforms, 4 cores), so the
-            # runtime of the AVX-512 level is the AVX2 build.
+            # The FFT compiled in (DUCC0) works on eight floats at most, so
+            # AVX-512 gains it nothing over AVX2 (measured level, 4 cores);
+            # oneMKL, used where present, picks its own instructions.
             level = "x86-64-v3" if level == "x86-64-v4" else level
             if zig:  # old-glibc target, C++ library linked statically
                 run(

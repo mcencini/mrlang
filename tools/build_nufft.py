@@ -4,8 +4,9 @@ its own, so each level is a separate build, chosen when mrlang loads).
 
     python tools/build_nufft.py [output directory]
 
-FINUFFT is fetched at the commit bartorch ships, built with DUCC0 as its FFT
-(no FFTW, which is GPL) and with OpenMP, but linked without an OpenMP
+FINUFFT is fetched at the commit bartorch ships, built on its DUCC0 path (no
+FFTW, which is GPL) with the transforms themselves handed to the mrlang runtime
+(runtime/cpu/finufft_fft.h), and with OpenMP, but linked without an OpenMP
 runtime: the calls bind to the runtime PyTorch already has in the process, so
 both share one thread pool.
 
@@ -42,6 +43,19 @@ def run(cmd, **kw):
     subprocess.run([str(c) for c in cmd], check=True, **kw)
 
 
+def share_fft(src: pathlib.Path) -> None:
+    """Send FINUFFT's transforms to the runtime: its ducc0::c2c calls become
+    those of runtime/cpu/finufft_fft.h.  The only change to its CPU code."""
+    path = src / "src" / "fft.cpp"
+    text = path.read_text()
+    include = '#include "ducc0/fft/fftnd_impl.h"\n'
+    ours = f'#include "{ROOT / "runtime" / "cpu" / "finufft_fft.h"}"\n'
+    if include not in text or text.count("ducc0::c2c(") != 18:
+        sys.exit("finufft/src/fft.cpp is not as expected: cannot share the FFT")
+    text = text.replace(include, ours).replace("ducc0::c2c(", "mrlang_fft::c2c(")
+    path.write_text(text)
+
+
 def main() -> None:
     out = (
         pathlib.Path(sys.argv[1])
@@ -55,7 +69,9 @@ def main() -> None:
     if not (src / "CMakeLists.txt").is_file():
         work.mkdir(parents=True, exist_ok=True)
         run(["git", "clone", "-q", FINUFFT_URL, src])
-    run(["git", "-C", src, "checkout", "-q", FINUFFT_COMMIT])
+    run(["git", "-C", src, "checkout", "-q", "-f", FINUFFT_COMMIT])
+    share_fft(src)
+    ducc = None
     for level in CPU_LEVELS:
         build = work / level
         run(
@@ -80,6 +96,7 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
         )
         run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
+        ducc = ducc or next((work / "cpm").glob("ducc0/*/src"))
         dst = out / f"nufft_cpu_{level}.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
         run(
@@ -92,6 +109,7 @@ def main() -> None:
                 "-fvisibility=hidden",
                 f"-march={level}",
                 f"-I{src / 'include'}",
+                f"-I{ducc}",
                 ROOT / "runtime" / "cpu" / "nufft.cpp",
                 build / "src" / "libfinufft.a",
                 build / "src" / "common" / "libfinufft_common.a",
