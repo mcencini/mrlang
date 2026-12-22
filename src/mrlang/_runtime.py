@@ -266,6 +266,46 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
     return _SOLVERS[kind]
 
 
+_NETWORKS: dict[str, ctypes.CDLL | None] = {}
+
+
+def network_library(kind: str) -> ctypes.CDLL | None:
+    """The module with fused steps of denoising networks (runtime/group_norm.h
+    and, on CUDA, neighbourhood attention), or None where it is not built."""
+    if kind not in _NETWORKS:
+        lib = None
+        path = _file("networks", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload(
+                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                    "GNU OpenMP (libgomp)",
+                )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
+            affine = [ptr] * 4
+            norm = getattr(lib, f"mrlang_{kind}_group_norm")
+            vjp = getattr(lib, f"mrlang_{kind}_group_norm_vjp")
+            norm.argtypes = [ptr, ptr, ptr, *affine, f32, num, ptr]
+            vjp.argtypes = [ptr, ptr, ptr, ptr, *affine, num, ptr, ptr]
+            if kind == "cpu":
+                norm.restype = vjp.restype = None
+                norm.argtypes += [num]
+                vjp.argtypes += [num]
+            else:
+                norm.restype = vjp.restype = ctypes.c_char_p  # null, or what failed
+                norm.argtypes += [num, num, ptr, ptr]
+                vjp.argtypes += [num, ptr, ptr]
+                lib.mrlang_cuda_group_norm_workspace.restype = ctypes.c_int64
+                lib.mrlang_cuda_group_norm_workspace.argtypes = [ptr]
+                for name in ("gather_dot", "gather_sum", "scatter_sum"):
+                    fn = getattr(lib, f"mrlang_cuda_attention_{name}")
+                    fn.restype = ctypes.c_char_p
+                    fn.argtypes = [ptr, ptr, ptr, ptr, num, num, ptr]
+        _NETWORKS[kind] = lib
+    return _NETWORKS[kind]
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
     one pool serves both and torch.set_num_threads governs it.  Where PyTorch

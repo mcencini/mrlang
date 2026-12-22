@@ -1,8 +1,9 @@
 """One iteration of each proximal solver, as a PyTorch module.
 
 ``state = block.start(normal, b, x0)`` begins a run, ``state = block(state,
-normal)`` takes one step, and ``block.output(state)`` is the image.  Stack
-several, or call one several times, for an unrolled network::
+normal)`` takes one step, and ``block.output(state)`` is the image.
+``mr.Unrolled`` stacks several, or repeats one, for an unrolled network; by hand
+that is::
 
     block = mr.ADMMBlock(mr.priors.ImplicitPrior(network), rho=0.5)
     block.rho.requires_grad_()
@@ -48,16 +49,18 @@ def _value(p: torch.Tensor):
     return p.float() if p.requires_grad else float(p)
 
 
+def _at(prior, k: int):
+    """The prior in iteration ``k``, where that makes a difference."""
+    return prior._at(k) if hasattr(prior, "_at") else prior
+
+
 class _Block(nn.Module):
     def _learn(self, priors) -> None:
-        """Make what the priors learn part of this module: weights that are
-        parameters, and denoisers that are modules."""
+        """Make what the priors learn part of this module: weights and noise
+        levels that are parameters, and denoisers that are modules."""
+        settings = [getattr(p, n, None) for p in priors for n in ("weight", "sigma")]
         self.weights = nn.ParameterList(
-            [
-                p.weight
-                for p in priors
-                if isinstance(getattr(p, "weight", None), nn.Parameter)
-            ]
+            [s for s in settings if isinstance(s, nn.Parameter)]
         )
         inside = [getattr(p, "denoiser", p) for p in priors]
         self.modules_inside = nn.ModuleList(
@@ -96,19 +99,21 @@ class ISTBlock(_Block):
     def _tau(self, state: State, k: int):
         return _value(self.step) / state.divisor
 
-    def _prox(self, v: torch.Tensor, step) -> torch.Tensor:
+    def _prox(self, v: torch.Tensor, step, k: int) -> torch.Tensor:
         # A state is never changed, and a proximal step may work in place.
-        prox = getattr(self.prior, "prox", self.prior)
+        prior = _at(self.prior, k)
+        prox = getattr(prior, "prox", prior)
         return prox(v if recorded(v, step) else v.clone(), step)
 
     def forward(self, state: State, normal) -> State:
         tau = self._tau(state, state.k)
-        z = self._prox(state.x, tau)
+        z = self._prox(state.x, tau, state.k)
         x = z - tau * (normal(z) - state.b)
         return dataclasses.replace(state, x=x, k=state.k + 1)
 
     def output(self, state: State) -> torch.Tensor:
-        return self._prox(state.x, self._tau(state, max(state.k - 1, 0)))
+        k = max(state.k - 1, 0)
+        return self._prox(state.x, self._tau(state, k), k)
 
 
 class FISTABlock(ISTBlock):
@@ -143,7 +148,7 @@ class FISTABlock(ISTBlock):
 
     def forward(self, state: State, normal) -> State:
         tau = self._tau(state, state.k)
-        z = self._prox(state.x, tau)
+        z = self._prox(state.x, tau, state.k)
         p, q, r = self.pqr
         t = (p + (q + r * state.t**2) ** 0.5) / 2.0
         x = z + (state.t - 1.0) / t * (z - state.previous)
@@ -217,7 +222,7 @@ class ADMMBlock(_Block):
         for g, p, zj, uj in zip(G, self.priors, state.z, u, strict=True):
             w = x if g is None else g(x)
             w = alpha * w + (1.0 - alpha) * zj + uj
-            new = p.prox(w if recorded(w, rho) else w.clone(), 1.0 / rho)
+            new = _at(p, state.k).prox(w if recorded(w, rho) else w.clone(), 1.0 / rho)
             z.append(new)
             duals.append(w - new)
         return dataclasses.replace(

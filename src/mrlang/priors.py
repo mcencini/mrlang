@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from ._autograd import recorded
+from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
 from ._priors import _shrink_in_place, low_rank_threshold, singular_values
 from ._solvers import soft_threshold
@@ -415,20 +416,62 @@ class ImplicitPrior(Prior):
     """A denoiser used as the proximal step (plug and play).
 
     ``denoiser(x)``, or ``denoiser(x, sigma)`` when ``sigma`` is given, on the
-    complex image; it does not depend on the solver's step size.  With
-    ``transform`` (a linear operator) it works on ``transform(x)``, which
-    needs ``admm``.
+    complex image; it does not depend on the solver's step size.  ``mr.Denoiser``
+    makes one of any PyTorch network.  With ``transform`` (a linear operator) it
+    works on ``transform(x)``, which needs ``admm``.
+
+    ``sigma`` may be a sequence, one level per iteration with the last repeated
+    (annealing), and a tensor to be learned.  With ``step=True`` the denoiser is
+    also given the iteration's number, as ``step=k``.  The gradient of a whole
+    solver is then that of the last level.
     """
 
     def __init__(
         self,
         denoiser: Callable[..., torch.Tensor],
-        sigma: float | None = None,
+        sigma: float | Sequence[float] | torch.Tensor | None = None,
         *,
         transform: LinearOperator | None = None,
+        step: bool = False,
     ) -> None:
+        if sigma is not None and not isinstance(sigma, int | float | torch.Tensor):
+            sigma = tuple(float(s) for s in sigma)
+        if isinstance(sigma, tuple) and not sigma:
+            raise ValueError("sigma is a level, or a sequence of at least one")
         self.denoiser, self.sigma = denoiser, sigma
+        self.step = bool(step)
         self._transform = transform
+        self._k = None  # the iteration, where someone counts
+
+    @property
+    def _varies(self) -> bool:
+        many = isinstance(self.sigma, tuple) or (
+            isinstance(self.sigma, torch.Tensor) and self.sigma.dim() == 1
+        )
+        return many or self.step
+
+    def _at(self, k: int) -> ImplicitPrior:
+        """This prior in iteration ``k``."""
+        if not self._varies:
+            return self
+        other = copy.copy(self)
+        other._k = k
+        return other
+
+    def _counted(self):
+        """The proximal step of a solver that calls it once per iteration."""
+        if not self._varies:
+            return self
+        return _Counted(self)
+
+    def _steady(self):
+        inner = getattr(self.denoiser, "_steady", None)
+        other = self._at(1 << 30) if not self.step else self
+        if inner is None:
+            return other
+        other = copy.copy(other)
+        other.denoiser = inner()
+        return other
 
     def transform(self, shape):
         if self._transform is not None and self._transform.ishape != tuple(shape):
@@ -438,4 +481,24 @@ class ImplicitPrior(Prior):
         return self._transform
 
     def prox(self, v, step):
-        return self.denoiser(v) if self.sigma is None else self.denoiser(v, self.sigma)
+        k, sigma = self._k or 0, self.sigma
+        if isinstance(sigma, tuple) or getattr(sigma, "ndim", 0):
+            sigma = sigma[min(k, len(sigma) - 1)]
+        extra = {"step": k} if self.step else {}
+        if isinstance(self.denoiser, Denoiser) and not self.denoiser._forward_hooks:
+            return self.denoiser._call(v, sigma, extra, v)
+        given = () if sigma is None else (sigma,)
+        return self.denoiser(v, *given, **extra)
+
+
+class _Counted(Prior):
+    """An ``ImplicitPrior`` inside one run of a solver, which counts."""
+
+    def __init__(self, prior: ImplicitPrior) -> None:
+        self._prior, self._k = prior, 0
+        self.denoiser = prior.denoiser
+        self.transform, self._steady = prior.transform, prior._steady
+
+    def prox(self, v, step):
+        self._k += 1
+        return self._prior._at(self._k - 1).prox(v, step)
