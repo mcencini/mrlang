@@ -62,18 +62,66 @@ def kernels_to_maps(
     it, and only the last is the whole grid."""
     spatial = tuple(spatial)
     lead = kernels.dim() - len(spatial)
-    cur = kernels
+    # Each axis's centred unitary transform is a modulation, a plain
+    # transform and a modulation again.  As bartorch does on a card, the
+    # modulation before goes on the kernel, a few samples across, and the
+    # ones after go on in passes over the finished maps; no array is rolled.
+    cur, after = kernels, []
     for a, n in enumerate(spatial):
         dim = lead + a
-        cur = _resize_centre(cur, dim, n)
-        cur = torch.fft.fftshift(
-            torch.fft.ifft(torch.fft.ifftshift(cur, dim=dim), dim=dim, norm="ortho"),
-            dim=dim,
-        )
+        m = cur.shape[dim]
+        shape = [1] * cur.dim()
+        if m <= n:
+            before, post = _modulation(n, kernels.device)
+            shape[dim] = m
+            start = n // 2 - m // 2
+            cur = cur * before[start : start + m].reshape(shape)
+            cur = _resize_centre(cur, dim, n)
+            cur = torch.fft.ifft(cur, dim=dim, norm="ortho")
+            after.append((a, post))
+        else:  # a kernel wider than the grid: cropped, the plain way
+            cur = _resize_centre(cur, dim, n)
+            cur = torch.fft.fftshift(
+                torch.fft.ifft(
+                    torch.fft.ifftshift(cur, dim=dim), dim=dim, norm="ortho"
+                ),
+                dim=dim,
+            )
     if out is None:
-        return cur.contiguous()
-    out.view(cur.shape).copy_(cur)
+        out = cur if cur is not kernels else cur.clone()
+        target = out
+    else:
+        target = out.view(cur.shape)
+        target.copy_(cur)
+    for a, post in after:
+        shape = [1] * target.dim()
+        shape[lead + a] = spatial[a]
+        target.mul_(post.reshape(shape))
     return out
+
+
+_MODULATIONS: dict = {}
+
+
+def _modulation(n: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """``centred_ifft(x) = post * ifft(before * x)`` along an axis of ``n``:
+    the conjugates of the forward transform's phases (``FFT._phases``)."""
+    key = (n, device)
+    if key not in _MODULATIONS:
+        s_ = n // 2
+        j = torch.arange(n, dtype=torch.float64)
+        angle = -2 * torch.pi * ((j * s_) % n) / n
+        before = torch.polar(torch.ones(n, dtype=torch.float64), angle)
+        constant = 2 * torch.pi * ((s_ * s_) % n) / n
+        post = before * torch.polar(
+            torch.tensor(1.0, dtype=torch.float64),
+            torch.tensor(constant, dtype=torch.float64),
+        )
+        _MODULATIONS[key] = (
+            before.to(device, torch.complex64),
+            post.to(device, torch.complex64),
+        )
+    return _MODULATIONS[key]
 
 
 class CoilKernels(Coils):
@@ -149,7 +197,7 @@ class CoilKernels(Coils):
         def build(n, take):
             kernels = take(self.kernels)
             if getattr(take, "probe", False):  # the planner asking what is sliced
-                return None
+                return self  # not applied; its adjoint may be taken
             return _Slab(self, n, kernels)
 
         return True, build
