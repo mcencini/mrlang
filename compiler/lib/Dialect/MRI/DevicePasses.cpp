@@ -50,13 +50,9 @@ struct ReductionsInnermostPass
       if (reduction.empty() || parallel.empty() ||
           parallel.back() < reduction.front())
         continue;
-      // interchangeVector[old position] = new position.
-      SmallVector<unsigned> interchange(op.getNumLoops());
-      unsigned next = 0;
-      for (unsigned d : parallel)
-        interchange[d] = next++;
-      for (unsigned d : reduction)
-        interchange[d] = next++;
+      // interchangeVector[new position] = old position.
+      SmallVector<unsigned> interchange(parallel.begin(), parallel.end());
+      interchange.append(reduction.begin(), reduction.end());
       rewriter.setInsertionPoint(op);
       if (failed(linalg::interchangeGenericOp(rewriter, op, interchange))) {
         op.emitError("could not move the reduction innermost");
