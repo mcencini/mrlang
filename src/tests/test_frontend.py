@@ -1282,3 +1282,80 @@ def test_host_maps_are_page_locked_without_asking():
         A = F @ mr.Coils(maps, (n, n))
         assert "2 stream(s)" in A.plan("cuda") and "page-locked" in A.plan("cuda")
         assert rel(A(x), want) < 1e-5 and maps.is_pinned()
+
+
+def test_packed_hermitian_matrix_is_the_full_one():
+    """A Hermitian matrix by its upper triangle, in BART's order
+    (upper_triag_idx, src/num/triagmat.c)."""
+    from mrlang._linop import pack_upper
+
+    torch.manual_seed(0)
+    for dtype in (torch.complex64, torch.float32):
+        M = torch.randn(4, 4, 6, 5, dtype=dtype)
+        M = M + M.conj().transpose(0, 1)
+        packed = pack_upper(M)
+        assert tuple(packed.shape) == (10, 6, 5)
+        assert torch.equal(packed[1 + 3 * 4 // 2], M[1, 3])
+        x = torch.randn(3, 4, 6, 5, dtype=torch.complex64)
+        full = mr.Mix(M, (3, 4, 6, 5), axis=1)
+        lean = mr.Mix(packed, (3, 4, 6, 5), axis=1, packed=True)
+        assert lean.H is lean
+        assert rel(lean(x), full(x)) < 1e-6
+    with pytest.raises(ValueError, match="upper triangle"):
+        mr.Mix(torch.randn(9, 6, 5), (4, 6, 5), packed=True)
+
+
+def test_basis_realness_is_bartorchs_test():
+    """bartorch's basis_is_real (src/csrc/substitute/nufft_finufft.c): real,
+    or real after one turn, held against single precision."""
+    from mrlang._nufft import _basis_is_real
+
+    torch.manual_seed(0)
+    B = torch.randn(3, 7)
+    assert _basis_is_real(B)
+    assert _basis_is_real(B.to(torch.complex64))
+    assert _basis_is_real(B * torch.exp(torch.tensor(0.7j)))
+    assert _basis_is_real(B + 1e-6j * torch.randn(3, 7))  # float noise
+    assert not _basis_is_real(B + 1e-3j * torch.randn(3, 7))
+    assert not _basis_is_real(torch.randn(3, 7, dtype=torch.complex64))
+    assert _basis_is_real(torch.zeros(3, 7, dtype=torch.complex64))
+
+
+@pytest.mark.parametrize("mode", ["sets", "grid"])
+@pytest.mark.parametrize("kind", ["real", "turned", "complex"])
+@pytest.mark.parametrize("shape", [(12, 10), (8, 6, 6)])
+@pytest.mark.parametrize("coils", [False, True])
+def test_subspace_toeplitz_keeps_the_upper_triangle(mode, kind, shape, coils):
+    """The cases bartorch distinguishes: real and complex basis, 2-D and
+    3-D, with and without coil maps.  The function is the upper triangle,
+    real when the basis is (also after one turn), and the normal operator
+    closes with the two applications of the transform."""
+    torch.manual_seed(0)
+    n, rank, nc = len(shape), 3, 2
+    B = torch.randn(rank, 6, dtype=torch.complex64 if kind == "complex" else None)
+    if kind == "turned":
+        B = B * torch.exp(torch.tensor(0.7j))
+    traj = (torch.rand(6, 40, n) - 0.5) * torch.tensor(shape)
+    ishape = (nc, rank, *shape)
+    A = mr.NUFFT(traj, ishape, basis=B, toeplitz=mode)
+    G = mr.NUFFT(traj, ishape, basis=B, toeplitz=False, tolerance=1e-6)
+    N, x = A.N, torch.randn(*ishape, dtype=torch.complex64)
+    want = G.H(G(x))
+    if coils:
+        C = mr.Coils(torch.randn(nc, *shape, dtype=torch.complex64), (rank, *shape))
+        N, x = (A @ C).N, torch.randn(rank, *shape, dtype=torch.complex64)
+        want = C.H(G.H(G(C(x))))
+    assert rel(N(x), want) < 1e-4
+    terms = [t for _, t in N.terms] if mode == "sets" else [N]
+    assert len(terms) == (2**n if mode == "sets" else 1)
+    for term in terms:
+        (K,) = (f for f in term.factors if isinstance(f, mr.Mix))
+        assert K.packed and K.weights.shape[0] == rank * (rank + 1) // 2
+        assert K.weights.is_complex() == (kind == "complex")
+    plan = N.plan()
+    assert "not in the kernel catalog" not in plan
+    if kind != "complex":
+        lean = mr.NUFFT(traj, ishape, basis=B, toeplitz=mode, storage=torch.bfloat16)
+        Nl = (lean @ C).N if coils else lean.N
+        assert rel(Nl(x), want) < 1e-2
+        assert "not in the kernel catalog" not in Nl.plan()

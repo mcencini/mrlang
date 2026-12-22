@@ -145,6 +145,28 @@ class _Points:
             self.lib.mrlang_cuda_nufft_release(self.handle)
 
 
+def _basis_is_real(basis: torch.Tensor) -> bool:
+    """Whether a basis leaves the function A^H A convolves with real.
+
+    bartorch's ``basis_is_real`` (src/csrc/substitute/nufft_finufft.c), with
+    its conditions: ``U^H diag(m) U`` is real when ``U`` is, and a basis that
+    is real once turned through a single angle is as good, because the angle
+    cancels.  The angle is half the argument of the sum of the squares; what
+    the turn leaves in the imaginary part is held against single precision
+    (100 epsilon), since a basis computed in floats keeps that much there.
+    """
+    if not basis.is_complex():
+        return True
+    host = basis.detach().to("cpu", torch.complex128).reshape(-1)
+    squares = (host * host).sum()
+    energy = float((host.real**2 + host.imag**2).sum())
+    size = abs(squares)
+    turn = 1.0 if size == 0.0 else (squares / size).sqrt().conj()
+    left = float(((host * turn).imag ** 2).sum())
+    noise = 100.0 * torch.finfo(torch.float32).eps
+    return energy == 0.0 or left <= noise * noise * energy
+
+
 class _Ramp(Diagonal):
     """A linear phase along one axis: its values along that axis, broadcast
     by the kernel over the axes after it."""
@@ -369,25 +391,37 @@ class NUFFT(LinearOperator):
         else:
             # y_t = sum_b B[b, t] F_t x_b, so A^H A couples coefficients a and
             # b by the point-spread function of conj(B[a, t]) B[b, t].
+            # Hermitian at every frequency, so the upper triangle is the
+            # whole of it, and real when the basis is: bartorch's upper_triag
+            # and basis_is_real (src/csrc/substitute/nufft_finufft.c).
             B = self.basis
             count = B.shape[0]
+            real = _basis_is_real(B)
             energy = energy.reshape(B.shape[1], -1)
             parts = [
-                torch.empty((count, count, *self.spatial), dtype=B.dtype, device=device)
+                torch.empty(
+                    (count * (count + 1) // 2, *self.spatial),
+                    dtype=torch.float32 if real else torch.complex64,
+                    device=device,
+                )
                 for _ in every
             ]
-            for a in range(count):
-                for b in range(a, count):
+            for b in range(count):
+                for a in range(b + 1):
                     pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
-                    t = transfer(pair)
-                    t = t if B.is_complex() else t.real
+                    t = transfer(pair.to(torch.complex64))
+                    t = t.real if real else t
                     for part, bits in zip(parts, every, strict=True):
-                        part[a, b] = restricted(t, bits)
-                        if b > a:
-                            part[b, a] = part[a, b].conj()
+                        part[a + b * (b + 1) // 2] = restricted(t, bits)
+                    del t
             for part, bits in zip(parts, every, strict=True):
-                kept = None if part.is_complex() else self.storage
-                K = Mix(part, self.ishape, axis=lead - 1, storage=kept)
+                K = Mix(
+                    part,
+                    self.ishape,
+                    axis=lead - 1,
+                    storage=self.storage if real else None,
+                    packed=True,
+                )
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
@@ -401,11 +435,13 @@ class NUFFT(LinearOperator):
         (3-D, 8 coils, 4 coefficients, 64^3: 192 MiB against 1024 MiB), so
         they are always used there.  On an RTX 4060 a 2-D operator is bound
         by the number of launches and the doubled grid is about twice as
-        fast (8 x 256^2: 1.1 ms against 2.6 ms) for 10 MiB more, while in
-        3-D the two are level in time and the sets leaner.  So on a card:
-        the doubled grid in 1-D and 2-D while one coil of it fits a tenth of
-        the memory budget, the sets otherwise.  ``toeplitz="sets"`` or
-        ``"grid"`` decides by hand.
+        fast (8 x 256^2: 1.1 to 1.7 ms against 2.9 to 7.3 ms) for 12 MiB
+        more.  In 3-D (8 x 96^3) the sets are leaner, 106 MiB against 113,
+        93 with a bfloat16 function and 80 in slabs of two coils, and run
+        in 32 to 49 ms against 34 to 41: memory decides, as in bartorch.
+        So on a card: the doubled grid in 1-D and 2-D while one coil of it
+        fits a tenth of the memory budget, the sets otherwise.
+        ``toeplitz="sets"`` or ``"grid"`` decides by hand.
         """
         if self.toeplitz in ("sets", "grid"):
             return self.toeplitz == "sets"
@@ -436,17 +472,25 @@ class NUFFT(LinearOperator):
             # b by the point-spread function of conj(B[a, t]) B[b, t].
             B = self.basis
             count = B.shape[0]
-            T = torch.empty((count, count, *big), dtype=B.dtype, device=device)
+            real = _basis_is_real(B)
+            T = torch.empty(
+                (count * (count + 1) // 2, *big),
+                dtype=torch.float32 if real else torch.complex64,
+                device=device,
+            )
             energy = energy.reshape(B.shape[1], -1)
-            for a in range(count):
-                for b in range(a, count):
+            for b in range(count):
+                for a in range(b + 1):
                     pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
-                    t = transfer(pair)
-                    T[a, b] = t if B.is_complex() else t.real
-                    if b > a:
-                        T[b, a] = T[a, b].conj()
-            kept = None if T.is_complex() else self.storage
-            middle = Mix(T, full, axis=lead - 1, storage=kept)
+                    t = transfer(pair.to(torch.complex64))
+                    T[a + b * (b + 1) // 2] = t.real if real else t
+            middle = Mix(
+                T,
+                full,
+                axis=lead - 1,
+                storage=self.storage if real else None,
+                packed=True,
+            )
         P = Pad(self.ishape, full)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=True)
         return P.H @ F.H @ middle @ F @ P
