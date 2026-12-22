@@ -57,6 +57,17 @@ def _launch(device, twice, **given) -> None:
         raise RuntimeError("the simulation of the pulse failed")
 
 
+def _room(kind, points, slots, numbers, like) -> tuple[int, int, int]:
+    """For the way back: points at a time, partial sums, numbers kept."""
+    if kind == "cpu":
+        groups = torch.get_num_threads()
+        return points, groups, groups * slots * 16
+    each = slots * like.element_size() + 8 * numbers // WARP
+    step = min(points, max(128, ROOM // each // 128 * 128))
+    blocks = -(-step // 128)
+    return step, 4 * blocks, slots * 128 * blocks
+
+
 class _Play(torch.autograd.Function):
     """``start (states, points)`` after the pulse.  All tensors are real, in
     the units of runtime/pulse.h, and all but ``drive`` and ``start`` may be
@@ -107,13 +118,7 @@ class _Play(torch.autograd.Function):
         slots = -(-samples // SEGMENT) * start.shape[0]
         by_samples = torch.zeros(numbers, dtype=torch.float64, device=device)
         if points:
-            if device.type == "cpu":
-                step, groups = points, torch.get_num_threads()
-                kept = groups * slots * 16
-            else:
-                each = slots * start.element_size() + 8 * numbers // WARP
-                step = min(points, max(128, ROOM // each // 128 * 128))
-                groups, kept = -(-step // 128) * 4, slots * -(-step // 128) * 128
+            step, groups, kept = _room(device.type, points, slots, numbers, start)
             kept = torch.empty(kept, dtype=start.dtype, device=device)
             for first in range(0, points, step):
                 totals = by_samples.new_zeros((groups, numbers))
