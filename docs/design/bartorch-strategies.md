@@ -265,3 +265,93 @@ The analogue here would be operator properties in the IR (row and column
 sparsity structure of gridding and sampling operators) that let the
 lowering pick an atomics-free scatter. The Indigo repository and its
 license were not checked.
+
+# Signal models the compiler can see into
+
+Source: `pulserver/blochsim` at `66049a9` (`AGENTS.md`, `_operator.py`,
+`_subspace.py`, `sequence/_description.py`). Requirement from Matteo
+(2026-12-22): the compiler should be aware of BlochSim models.
+
+## 19. What BlochSim already separates
+
+- **A sequence is data, a kernel is code.** `SequenceDescription` is an event
+  stream (`WAIT`, `RF`, `ADC`, with gradient and spoiling actions) in the
+  numbering of Pulserver's SEQDESC streams. The EPG kernels interpret it.
+  A new sequence does not need a new kernel.
+- **Structure is compiled, values are rebound.** A "layout" fixes what is
+  compiled (pools, how a pulse is formed, per-voxel maps or not, problems
+  per thread, one train or several); every other switch is read at run time.
+  The model binding resolves a protocol's structure once and rebinds values
+  per call.
+- **One source, three modes.** The loops are written once over a number
+  type: at `float` they are the forward simulation, at a dual number the
+  Jacobian-vector product. Adjoints replay from checkpoints kept every few
+  events.
+- **Voxel-diagonal operator.** `ModelOperator` maps `(..., channels)` to
+  `(..., contrasts)`; `J d` is one forward-mode pass and `J^H v` one
+  reverse-mode pass. Proton density and receive phase are one complex
+  amplitude multiplying the output. Parameters have bounds with a
+  free-variable transform.
+- **Card kernels are also compiled for the host**, which is how the GPU path
+  is tested on a machine with no card. Physics changes are pinned to
+  references outside BlochSim.
+
+## 20. What "aware" should mean in the IR
+
+A `signal_model` op (nonlinear) that carries the sequence description as a
+resource, the tissue inputs with their roles (unknown map, fixed map,
+scalar), the amplitude channel and the bounds, and declares these
+properties:
+
+| Property | What the compiler may do with it |
+| --- | --- |
+| voxel-diagonal | run it under any slab or tile schedule; commute it with per-voxel operators |
+| output axis is the frame axis | compose with a temporal basis so the basis moves to the k-space side (section 5) and only `K` coefficients are encoded |
+| linear in the complex amplitude | solve the amplitude in closed form (variable projection) instead of iterating on it |
+| Jacobian is voxel-diagonal | in Gauss-Newton, `J^H E^H E J` reuses the encoding's normal kernel across iterations (section 11) |
+| structure versus values | a change of flip angles or timings rebinds a resource; only a change of layout recompiles |
+
+`linearize` of the op yields a linop whose apply and adjoint lower to the
+JVP and VJP kernels. Lowering in two stages: first call BlochSim's existing
+CPU and CUDA kernels as an external op; later, generate the EPG kernel from
+MLIR for the GPUs BlochSim does not cover. Because the sequence is data, that
+is a handful of kernels per device, not one per sequence. The "one source
+over a number type" structure is the thing to preserve: forward, JVP and
+VJP should come from one description.
+
+Open point: BlochSim's kernels are reached through Python extension modules
+today. A native entry point (like bartorch's C interface) is needed before a
+native solver loop can call them without returning to Python.
+
+# User-written torch operators
+
+Requirement from Matteo (2026-12-22): keep interoperability with pure torch
+operators a user writes for quick prototyping, everywhere.
+
+## 21. Three levels, one operator interface
+
+1. **Opaque (works from day one).** Any callable or `nn.Module` wraps as an
+   operator with declared shapes. For a linear one the adjoint is either
+   supplied or derived by autograd, and `check_adjoint` is the test that the
+   declaration is true. In the IR it is an `external` op: the compiler
+   assumes nothing beyond what is declared and never looks inside. The
+   reference prototype's `linop.Custom` and `nlop.Function` have these
+   semantics.
+2. **Registered.** The same operator name gets a compiled kernel through the
+   kernel registry. User code does not change; the plan changes.
+3. **Captured (to investigate).** An operator written in a restricted torch
+   subset could be imported into MLIR through torch-mlir and then fused like
+   any other. Not verified: its handling of complex tensors, and whether it
+   can be shipped in wheels. Nothing should depend on it.
+
+Execution with an opaque op: the graph runs as native segments with a
+callback between them. Tensors are PyTorch's on both sides, so the boundary
+costs a call, not a copy. A solver whose model is fully native iterates
+natively; one opaque op in the loop means the loop is driven with a callback
+per iteration. Gradients need nothing special: native segments are
+`torch.autograd.Function`s (as in the spike) and the user's operator is
+ordinary torch, so the autograd tape joins them.
+
+The plan report must show each opaque op, what fusion it interrupts
+(for example an encoding that can no longer take its normal kernel), and a
+runtime counter of callbacks, for the reason in section 3.
