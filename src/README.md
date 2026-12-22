@@ -211,13 +211,25 @@ grow. It needs a reasonable start; `mr.varpro(M, images, x0)` fits
 reconstructed images voxel by voxel with the amplitude in closed form and is
 a good way to get one.
 
-Solutions of both are differentiable by the data and the starting point, in
+`mr.irgnm(F, y, x0, xref, alpha=1.0, redu=2.0)` is BART's and bartorch's
+iteratively regularized form: full steps under a weight that falls from step to
+step. Priors enter through the solver of the linearized problem, and one step
+is a PyTorch module, `mr.IRGNMBlock`, for unrolled networks:
+
+    x = mr.irgnm(F, y, x0, inner=lambda N, b: mr.fista(N, b, prior))
+
+    block = mr.IRGNMBlock(alpha=0.1)
+    state = block.start(F, y, x0)
+    for denoise in networks:
+        state = block(dataclasses.replace(state, xref=denoise(state.x)))
+
+Solutions of `gauss_newton` and `varpro` are differentiable by the data and the starting point, in
 PyTorch's backward and forward modes. The iterations are not recorded: the
 equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
-Limits: at most 64 orders on a CUDA card, 24 with several pools (no limit on the CPU); no flow;
-no diffusion together with shaped pulses or several pools; compiled kernels
+Limits: at most 64 orders on a CUDA card, 24 with several pools (no
+limit on the CPU); no flow; no diffusion together with shaped pulses or several pools; compiled kernels
 for one exchanging pool and a semisolid one; no derivatives with respect to the
 sequence, and no second derivatives. BlochSim covers those and can be used
 through `mr.SignalModel`.

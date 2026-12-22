@@ -11,12 +11,14 @@ included, fuses.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 
 import torch
 
+from ._algebra import Identity
 from ._linop import LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator, _Chain, _Linear, derivative
+from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
 from ._sequences import SequenceModel, jacobian_room
 from ._solvers import _dot, cg
 from ._torchop import TorchOp
@@ -208,20 +210,37 @@ class _GaussNewton(torch.autograd.Function):
         return gy, gx, gl, None, None
 
 
+class _Problem:
+    """``||F(x) - y||^2`` around any ``x``.  With an encoding last in ``F``
+    everything stays in the image domain: ``E^H y`` is computed once and
+    ``E.N`` serves every step."""
+
+    def __init__(self, F: NonlinearOperator, y: torch.Tensor) -> None:
+        self.E, self.inner = None, F
+        if isinstance(F, _Chain) and isinstance(F.stages[-1], _Linear):
+            self.E = F.stages[-1].op
+            rest = F.stages[:-1]
+            self.inner = rest[0] if len(rest) == 1 else _Chain(rest)
+        self.b = self.E.H(y) if self.E is not None else y
+
+    def at(self, x: torch.Tensor):
+        """The signal (or its images), what the encoding's normal operator
+        makes of it, and the derivative."""
+        s, J = self.inner._evaluate_and_linearize(x)
+        return s, self.E.N(s) if self.E is not None else s, J
+
+    def normal(self, J: LinearOperator) -> LinearOperator:
+        return J.N if self.E is None else J.H @ self.E.N @ J
+
+
 def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback):
-    E, inner = None, F
-    if isinstance(F, _Chain) and isinstance(F.stages[-1], _Linear):
-        E = F.stages[-1].op
-        rest = F.stages[:-1]
-        inner = rest[0] if len(rest) == 1 else _Chain(rest)
-    b = E.H(y) if E is not None else y
-    energy = float(_dot(y, y))
+    problem = _Problem(F, y)
+    b, energy = problem.b, float(_dot(y, y))
 
     def at(x):
         """Cost, right-hand side and derivative.  The misfit needs no other
         application: ||E s - y||^2 = <s, E^H E s - 2 E^H y> + ||y||^2."""
-        s, J = inner._evaluate_and_linearize(x)
-        Ns = E.N(s) if E is not None else s
+        s, Ns, J = problem.at(x)
         cost = float(_dot(s, Ns) - 2 * _dot(s, b)) + energy
         rhs = J.H(b - Ns)
         if lam:
@@ -234,7 +253,7 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback):
     cost, rhs, J = at(x)
     mu = None
     for i in range(iters):
-        normal = J.N if E is None else J.H @ E.N @ J
+        normal = problem.normal(J)
         if mu is None:  # relative to the size of the operator
             size = float(_dot(rhs, normal(rhs)) / _dot(rhs, rhs).clamp_(min=1e-38))
             mu = damping * size
@@ -250,6 +269,131 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback):
         if callback is not None:
             callback(i, x)
     return x
+
+
+class IRGNMBlock(torch.nn.Module):
+    """One iteratively regularized Gauss-Newton step, a module to loop over or
+    to unroll.  (bartorch ``nlop/_irgnm.py``, after BART ``src/iter/italgos.c``.)
+
+    Without ``inner``, BART's ``irgnm``:
+    ``x + (J^H J + alpha)^-1 [J^H (y - F(x)) - alpha (x - xref)]``, by
+    conjugate gradients.  With ``inner``, its ``irgnm2``: ``xref + u``, where
+    ``u = inner(N, b)`` minimizes ``||J u - r||^2 + alpha ||u||^2 + R(u)`` for
+    ``r = y - F(x) + J (x - xref)``.  ``inner`` is given ``N = J^H J + alpha``
+    and ``b = J^H r``, as mrlang's solvers take them::
+
+        mr.IRGNMBlock(inner=lambda N, b: mr.fista(N, b, prior))
+
+    ``state = block.start(F, y, x0)``, then ``state = block(state)`` as often
+    as wanted; ``state.x`` is the iterate.  Step ``k`` uses ``alpha`` decayed
+    ``k`` times by ``alpha <- (alpha - alpha_min) / redu + alpha_min``.
+
+    ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
+    A step is differentiable by the data, ``xref`` and the parameters, forward
+    and backward, by one more solve.  The curvature of ``F`` is left out, and
+    without it a Gauss-Newton step does not depend on where it starts: no
+    gradient reaches ``state.x``, and a learned prior belongs in ``xref``.
+    """
+
+    @dataclasses.dataclass(frozen=True)
+    class State:
+        x: torch.Tensor
+        xref: torch.Tensor
+        problem: _Problem
+        k: int = 0
+
+    def __init__(
+        self,
+        *,
+        alpha: float = 1.0,
+        alpha_min: float = 0.0,
+        redu: float = 2.0,
+        cg_iters: int = 30,
+        cg_tol: float = 0.0,
+        inner: Callable | None = None,
+    ) -> None:
+        super().__init__()
+        self.alpha = torch.nn.Parameter(torch.tensor(float(alpha)), False)
+        self.redu = torch.nn.Parameter(torch.tensor(float(redu)), False)
+        self.alpha_min = float(alpha_min)
+        self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
+        self.inner = inner
+
+    def start(
+        self,
+        F: NonlinearOperator,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        xref: torch.Tensor | None = None,
+    ) -> IRGNMBlock.State:
+        """``xref``, the centre of the regularization, is zero by default."""
+        xref = torch.zeros_like(x0) if xref is None else xref
+        return self.State(x0, xref, _Problem(as_nonlinear(F), y))
+
+    def weight(self, k: int) -> torch.Tensor:
+        alpha = self.alpha
+        for _ in range(k):
+            alpha = (alpha - self.alpha_min) / self.redu + self.alpha_min
+        return alpha
+
+    def forward(self, state: IRGNMBlock.State) -> IRGNMBlock.State:
+        x, xref, problem = state.x.detach(), state.xref, state.problem
+        alpha = self.weight(state.k)
+        _, Ns, J = problem.at(x)
+        gradient, normal = J.H(problem.b - Ns), problem.normal(J)
+        # On the device only for a derivative: a number costs no transfer.
+        scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
+        if self.inner is None:
+            rhs = gradient - scale * (x - xref)
+            settings = {"iters": self.cg_iters, "tol": self.cg_tol}
+            d = cg(normal, rhs, lam=scale, **settings)
+            new = x + d.to(x.dtype)
+        else:
+            damped = normal + float(alpha) * Identity(normal.ishape)
+            u = self.inner(damped, gradient + normal(x - xref))
+            new = xref + u.to(x.dtype)
+        return dataclasses.replace(state, x=new, k=state.k + 1)
+
+
+def irgnm(
+    F: NonlinearOperator,
+    y: torch.Tensor,
+    x0: torch.Tensor,
+    xref: torch.Tensor | None = None,
+    *,
+    iters: int = 8,
+    alpha: float = 1.0,
+    alpha_min: float = 0.0,
+    redu: float = 2.0,
+    cg_iters: int = 30,
+    cg_tol: float = 0.0,
+    inner: Callable | None = None,
+) -> torch.Tensor:
+    """Solve ``F(x) = y`` by iteratively regularized Gauss-Newton: full steps
+    under a Tikhonov weight that starts at ``alpha`` and falls by ``redu`` per
+    step towards ``alpha_min``, pulling towards ``xref`` (zero by default).
+    The settings are BART's and bartorch's; ``IRGNMBlock`` explains them and
+    ``inner``, which adds priors.
+
+    ``gauss_newton`` instead has a fixed weight and refuses steps that make
+    the misfit larger, and suits models that start far from the solution.
+
+    Differentiable by ``y`` and ``xref`` through the last step alone, on which
+    the solution depends once the steps have converged.
+    """
+    block = IRGNMBlock(
+        alpha=alpha,
+        alpha_min=alpha_min,
+        redu=redu,
+        cg_iters=cg_iters,
+        cg_tol=cg_tol,
+        inner=inner,
+    )
+    state = block.start(F, y, x0, xref)
+    with torch.no_grad():
+        for _ in range(iters - 1):
+            state = block(state)
+    return block(state).x if iters > 0 else x0.clone()
 
 
 def varpro(

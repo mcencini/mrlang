@@ -47,7 +47,7 @@ from ._linop import (
     Resize,
     Sampling,
 )
-from ._model import SignalModel, gauss_newton, varpro
+from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm, varpro
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._priors import Wavelet, low_rank_threshold
@@ -120,6 +120,8 @@ __all__ = [
     "MRF",
     "SignalModel",
     "gauss_newton",
+    "irgnm",
+    "IRGNMBlock",
     "varpro",
     "memory",
     "pin",

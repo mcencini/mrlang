@@ -954,3 +954,40 @@ def test_solutions_are_differentiable_in_both_modes(solver):
         change, back, ahead = _both_modes(f, args, i, w)
         assert back == pytest.approx(ahead, rel=1e-3)
         assert back == pytest.approx(change, rel=1e-2)
+
+
+@pytest.mark.parametrize("inner", [None, lambda N, b: mr.cg(N, b, iters=60)])
+def test_irgnm_steps_can_be_unrolled(inner):
+    n = 6
+    s = mr.MRF(60 * torch.rand(40, generator=gen(1)), 12.0, TI=20.0)
+    M = s.operator((n,), "T1", "T2", bounds={"T1": (100, 5000), "T2": (5, 500)})
+    T1, T2, _ = tissue(n)
+    true = M.initial(1 + 0.5j, T1=T1, T2=T2)
+    y, x0 = M(true), true + 0.05 * torch.randn(true.shape, generator=gen(2))
+    settings = dict(alpha=0.02, redu=4.0, cg_iters=60, inner=inner)
+    assert rel(mr.irgnm(M, y, x0, x0, iters=12, **settings), true) < 2e-3
+    block = mr.IRGNMBlock(**settings)
+
+    def last(y, xref):
+        """The step from the solution, whose misfit is small."""
+        state = block.start(M, y, true, xref)
+        for _ in range(2):
+            state = block(state)
+        return state.x
+
+    v = torch.randn(M.ishape, dtype=torch.complex64, generator=gen(3))
+    near = true + 0.01 * torch.randn(true.shape, generator=gen(4))
+    for i in (0, 1):
+        change, back, ahead = _both_modes(last, (y, near), i, v)
+        assert back == pytest.approx(ahead, rel=1e-3)
+        assert back == pytest.approx(change, rel=2e-2)
+    if inner is None:  # the weight is learned
+        block.alpha.requires_grad_()
+        (last(y, near).conj() * v).real.sum().backward()
+        got, e = float(block.alpha.grad), 1e-3
+        block.alpha.requires_grad_(False)
+        ends = []
+        for change in (e, -2 * e):
+            block.alpha += change
+            ends.append(float((last(y, near).conj() * v).real.sum()))
+        assert got == pytest.approx((ends[0] - ends[1]) / (2 * e), rel=5e-2)
