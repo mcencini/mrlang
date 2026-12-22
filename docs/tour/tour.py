@@ -1,4 +1,4 @@
-# ruff: noqa: B023, E501, F821, UP038
+# ruff: noqa: B023, E402, E501, F821, UP038
 """The examples of the language tour, runnable as they stand (CPU)."""
 
 import math
