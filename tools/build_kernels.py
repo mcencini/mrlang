@@ -47,38 +47,48 @@ def catalog() -> list[mr.Linop]:
             for wrank in range(1, rank + 1):
                 for make in (c, r):
                     add(mr.Multiply(make(*shape[:wrank]), ishape=shape[lead:]))
+                    # The same weights stored as bfloat16 (complex: as pairs).
+                    add(mr.Multiply(make(*shape[:wrank]), ishape=shape[lead:], storage=torch.bfloat16))
         for naxes in range(1, min(rank, 3) + 1):
             for centered in (False, True):
                 add(mr.FFT(shape, axes=tuple(range(rank - naxes, rank)), centered=centered))
         add(mr.Pad(shape, tuple(2 * n for n in shape)))
 
-    # Fused models.  Cartesian SENSE, 2-D and 3-D: mask, FFT, coil maps.
+    # Fused models, each with coil maps stored as complex64 and as bfloat16
+    # pairs.  Cartesian SENSE, 2-D and 3-D: mask, FFT, coil maps.
     for ndim in (2, 3):
-        maps, mask = c(2, *(2,) * ndim), r(*(2,) * ndim)
-        C = mr.Multiply(maps, ishape=maps.shape[1:])
-        F = mr.FFT(maps.shape, axes=tuple(range(1, ndim + 1)), centered=True)
-        M = mr.Multiply(mask, ishape=maps.shape)
-        A = M @ F @ C
-        ops.extend([A, A.H, A.N])
-        # The same without a mask (fully sampled), and single-coil.
-        B = F @ C
-        ops.extend([B, B.H, B.N])
+        for storage in (None, torch.bfloat16):
+            maps, mask = c(2, *(2,) * ndim), r(*(2,) * ndim)
+            C = mr.Multiply(maps, ishape=maps.shape[1:], storage=storage)
+            F = mr.FFT(maps.shape, axes=tuple(range(1, ndim + 1)), centered=True)
+            M = mr.Multiply(mask, ishape=maps.shape)
+            A = M @ F @ C
+            ops.extend([A, A.H, A.N])
+            # The same without a mask (fully sampled).
+            B = F @ C
+            ops.extend([B, B.H, B.N])
+        # Single-coil.
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centered=True)
         S = mr.Multiply(mask) @ F1
         ops.extend([S, S.H, S.N])
     # Toeplitz normal operators (non-Cartesian A^H A without gridding): pad
     # to the doubled grid, FFT, multiply by the transfer function, inverse
-    # FFT, crop; alone and between coil maps.
+    # FFT, crop; alone and between coil maps.  The transfer function is real
+    # (what mr.NUFFT produces) or complex.
     for ndim in (2, 3):
         small, big = (2,) * ndim, (4,) * ndim
-        P = mr.Pad(small, big)
-        F = mr.FFT(big, axes=tuple(range(ndim)), centered=True)
-        ops.append(P.H @ F.H @ mr.Multiply(c(*big)) @ F @ P)
-        maps = c(2, *small)
-        C = mr.Multiply(maps, ishape=small)
-        Pc = mr.Pad(maps.shape, (2, *big))
-        Fc = mr.FFT((2, *big), axes=tuple(range(1, ndim + 1)), centered=True)
-        ops.append(C.H @ Pc.H @ Fc.H @ mr.Multiply(c(*big), ishape=(2, *big)) @ Fc @ Pc @ C)
+        for transfer in (c(*big), r(*big)):
+            P = mr.Pad(small, big)
+            F = mr.FFT(big, axes=tuple(range(ndim)), centered=True)
+            ops.append(P.H @ F.H @ mr.Multiply(transfer) @ F @ P)
+            # A batch (coils, frames) through the same transfer function.
+            Pb = mr.Pad((2, *small), (2, *big))
+            Fb = mr.FFT((2, *big), axes=tuple(range(1, ndim + 1)), centered=True)
+            ops.append(Pb.H @ Fb.H @ mr.Multiply(transfer, ishape=(2, *big)) @ Fb @ Pb)
+            for storage in (None, torch.bfloat16):
+                maps = c(2, *small)
+                C = mr.Multiply(maps, ishape=small, storage=storage)
+                ops.append(C.H @ Pb.H @ Fb.H @ mr.Multiply(transfer, ishape=(2, *big)) @ Fb @ Pb @ C)
     return ops
 
 

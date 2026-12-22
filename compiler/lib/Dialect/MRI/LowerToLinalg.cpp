@@ -62,19 +62,40 @@ void refine(OpBuilder &b, SmallVectorImpl<OpFoldResult> &sizes,
 /// `w * v`, or `conj(w) * v`, for a real or complex `w` and `v` of type
 /// `elem`.  Complex products are spelled out on real and imaginary parts:
 /// the stock lowering of complex.mul emits C99 NaN-recovery code.
+/// A stored real value in the type that is computed with.  bf16 is the top
+/// half of an f32, so it is widened by a shift, which needs no conversion
+/// instruction or library call on any target.
+Value widen(OpBuilder &b, Location l, Value w, Type real) {
+  if (w.getType() == real)
+    return w;
+  auto from = cast<FloatType>(w.getType());
+  if (from.isBF16() && cast<FloatType>(real).isF32()) {
+    Value bits = b.create<arith::BitcastOp>(l, b.getI16Type(), w);
+    Value wide = b.create<arith::ExtUIOp>(l, b.getI32Type(), bits);
+    Value sixteen = b.create<arith::ConstantOp>(l, b.getI32IntegerAttr(16));
+    return b.create<arith::BitcastOp>(l, real,
+                                      b.create<arith::ShLIOp>(l, wide, sixteen));
+  }
+  return b.create<arith::ExtFOp>(l, real, w);
+}
+
+/// w * v (or conj(w) * v).  `w` is complex, or real; `wim`, when given, is
+/// the imaginary part of weights stored as pairs of reals (`w` the real one).
 Value emitProduct(OpBuilder &b, Location l, Value w, Value v, Type elem,
-                  bool conjugate) {
+                  bool conjugate, Value wim = {}) {
   if (!isa<ComplexType>(elem))
-    return b.create<arith::MulFOp>(l, w, v);
+    return b.create<arith::MulFOp>(l, widen(b, l, w, elem), v);
+  Type real = cast<ComplexType>(elem).getElementType();
   Value vr = b.create<complex::ReOp>(l, v);
   Value vi = b.create<complex::ImOp>(l, v);
   Value re, im;
-  if (!isa<ComplexType>(w.getType())) {
+  if (!isa<ComplexType>(w.getType()) && !wim) {
+    w = widen(b, l, w, real);
     re = b.create<arith::MulFOp>(l, w, vr);
     im = b.create<arith::MulFOp>(l, w, vi);
   } else {
-    Value wr = b.create<complex::ReOp>(l, w);
-    Value wi = b.create<complex::ImOp>(l, w);
+    Value wr = wim ? widen(b, l, w, real) : Value(b.create<complex::ReOp>(l, w));
+    Value wi = wim ? widen(b, l, wim, real) : Value(b.create<complex::ImOp>(l, w));
     if (conjugate)
       wi = b.create<arith::NegFOp>(l, wi);
     re = b.create<arith::SubFOp>(l, b.create<arith::MulFOp>(l, wr, vr),
@@ -116,16 +137,32 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
   auto wtype = cast<RankedTensorType>(op.getWeights().getType());
   Type elem = codomain.getElementType();
   unsigned full = codomain.getRank(), small = domain.getRank();
-  unsigned lead = full - small, wlead = full - wtype.getRank();
+  bool pairs = op.getPairs();
+  unsigned wrank = wtype.getRank() - (pairs ? 1 : 0);
+  unsigned lead = full - small, wlead = full - wrank;
 
   // The weights' access: aligned on the right, size-one dimensions broadcast.
+  // Weights stored as pairs are read twice, at (.., 0) and (.., 1).
   SmallVector<AffineExpr> wexprs;
-  for (unsigned j = 0; j < wtype.getRank(); ++j)
+  for (unsigned j = 0; j < wrank; ++j)
     wexprs.push_back(wtype.getDimSize(j) == 1 ? b.getAffineConstantExpr(0)
                                               : b.getAffineDimExpr(wlead + j));
-  AffineMap wmap = AffineMap::get(full, 0, wexprs, b.getContext());
+  SmallVector<AffineMap> wmaps;
+  SmallVector<Value> winputs;
+  for (unsigned part = 0; part < (pairs ? 2u : 1u); ++part) {
+    SmallVector<AffineExpr> exprs(wexprs.begin(), wexprs.end());
+    if (pairs)
+      exprs.push_back(b.getAffineConstantExpr(part));
+    wmaps.push_back(AffineMap::get(full, 0, exprs, b.getContext()));
+    winputs.push_back(op.getWeights());
+  }
   AffineMap fullMap = b.getMultiDimIdentityMap(full);
   AffineMap smallMap = AffineMap::getMinorIdentityMap(full, small, b.getContext());
+  auto product = [&](OpBuilder &nb, Location l, ValueRange args, bool conj) {
+    return emitProduct(nb, l, args[1], args[0], elem, conj,
+                       pairs ? args[2] : Value());
+  };
+  unsigned outArg = pairs ? 3 : 2;
 
   if (!adjoint) {
     // Sizes of the leading dimensions come from the weights or the type.
@@ -145,12 +182,15 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
     refine(b, sizes, codomain);
     Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
     SmallVector<utils::IteratorType> iterators(full, utils::IteratorType::parallel);
+    SmallVector<Value> inputs{x.value};
+    inputs.append(winputs.begin(), winputs.end());
+    SmallVector<AffineMap> maps{smallMap};
+    maps.append(wmaps.begin(), wmaps.end());
+    maps.push_back(fullMap);
     auto generic = b.create<linalg::GenericOp>(
-        loc, TypeRange{init.getType()}, ValueRange{x.value, op.getWeights()},
-        ValueRange{init}, ArrayRef<AffineMap>{smallMap, wmap, fullMap},
+        loc, TypeRange{init.getType()}, inputs, ValueRange{init}, maps,
         iterators, [&](OpBuilder &nb, Location l, ValueRange args) {
-          nb.create<linalg::YieldOp>(
-              l, emitProduct(nb, l, args[1], args[0], elem, false));
+          nb.create<linalg::YieldOp>(l, product(nb, l, args, false));
         });
     return Data(generic.getResult(0), sizes);
   }
@@ -163,13 +203,17 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
     iterators[i] = utils::IteratorType::reduction;
   if (lead > 0)
     init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+  SmallVector<Value> inputs{x.value};
+  inputs.append(winputs.begin(), winputs.end());
+  SmallVector<AffineMap> maps{fullMap};
+  maps.append(wmaps.begin(), wmaps.end());
+  maps.push_back(smallMap);
   auto generic = b.create<linalg::GenericOp>(
-      loc, TypeRange{init.getType()}, ValueRange{x.value, op.getWeights()},
-      ValueRange{init}, ArrayRef<AffineMap>{fullMap, wmap, smallMap}, iterators,
+      loc, TypeRange{init.getType()}, inputs, ValueRange{init}, maps, iterators,
       [&](OpBuilder &nb, Location l, ValueRange args) {
-        Value term = emitProduct(nb, l, args[1], args[0], elem, true);
+        Value term = product(nb, l, args, true);
         if (lead > 0)
-          term = emitSum(nb, l, args[2], term, elem);
+          term = emitSum(nb, l, args[outArg], term, elem);
         nb.create<linalg::YieldOp>(l, term);
       });
   return Data(generic.getResult(0), sizes);

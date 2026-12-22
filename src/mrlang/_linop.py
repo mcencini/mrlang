@@ -6,7 +6,7 @@ from typing import Sequence
 
 import torch
 
-_ELEM = {torch.complex64: "complex<f32>", torch.float32: "f32"}
+_ELEM = {torch.complex64: "complex<f32>", torch.float32: "f32", torch.bfloat16: "bf16"}
 
 
 def _tensor_type(rank: int, dtype: torch.dtype = torch.complex64) -> str:
@@ -116,10 +116,21 @@ class Multiply(Linop):
     With ``ishape`` shorter than the weights' shape the output gains the
     leading dimensions (an image times a stack of coil maps), and the adjoint
     sums over them.  Real weights (a mask) are allowed.
+
+    ``storage=torch.bfloat16`` keeps the weights in half the memory (real
+    weights as bfloat16, complex ones as bfloat16 pairs) and widens them
+    inside the compiled pass; the arithmetic stays single precision.  The
+    weights then carry about three significant digits, so check the image
+    error for the use at hand.  Real ``bfloat16`` weights are stored as given.
     """
 
-    def __init__(self, weights: torch.Tensor, ishape: Sequence[int] | None = None) -> None:
-        if weights.dtype.is_complex:
+    def __init__(self, weights: torch.Tensor, ishape: Sequence[int] | None = None,
+                 storage: torch.dtype | None = None) -> None:
+        if storage not in (None, torch.bfloat16):
+            raise ValueError("weights are stored as given or as torch.bfloat16")
+        if weights.dtype == torch.bfloat16:
+            storage = torch.bfloat16
+        elif weights.dtype.is_complex:
             weights = weights if weights.dtype == torch.complex64 else weights.to(torch.complex64)
         elif weights.dtype != torch.float32:
             weights = weights.to(torch.float32)
@@ -143,13 +154,21 @@ class Multiply(Linop):
                and self.oshape[len(self.oshape) - weights.dim()] != 1):
             weights = weights[0]
         target = self.oshape[len(self.oshape) - weights.dim():]
-        self.weights = weights.expand(target).contiguous()
+        weights = weights.expand(target).contiguous()
+        #: Complex weights kept as (re, im) pairs of a narrow real type.
+        self.pairs = storage is not None and weights.dtype.is_complex
+        if self.pairs:
+            weights = torch.view_as_real(weights)
+        self.weights = weights.to(storage) if storage is not None else weights
 
     def _wtype(self) -> str:
+        if self.pairs:
+            return "tensor<" + "?x" * (self.weights.dim() - 1) + "2x" + _ELEM[self.weights.dtype] + ">"
         return _tensor_type(self.weights.dim(), self.weights.dtype)
 
     def _emit(self, e: Emitter) -> str:
-        return e.emit(f"mri.multiply {e.weight(self.weights, self._wtype())} : {self._wtype()} as {self.type}")
+        attr = " {pairs}" if self.pairs else ""
+        return e.emit(f"mri.multiply {e.weight(self.weights, self._wtype())}{attr} : {self._wtype()} as {self.type}")
 
 
 class FFT(Linop):

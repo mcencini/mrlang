@@ -52,8 +52,15 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
     coil images) and the adjoint sums over them after multiplying by the
     conjugate weights.  With equal domain and codomain this is a diagonal
     operator; real weights on complex data are allowed (a sampling mask).
+
+    The weights' element type is how they are *stored*; the linop type says
+    what is *computed*.  Real weights may be narrower than the data's real
+    type (`bf16`, `f16`) and are widened inside the pass that uses them.
+    With `pairs`, complex weights are stored in a real type as (re, im) along
+    a trailing dimension of size two, which is how complex weights are kept
+    in a narrow type that has no complex form of its own.
   }];
-  let arguments = (ins AnyRankedTensor:$weights);
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;

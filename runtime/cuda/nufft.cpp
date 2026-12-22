@@ -5,10 +5,13 @@
 // arrays are borrowed: the caller keeps them alive as long as the handle.
 //
 // cuFINUFFT allocates its fine grid and sort arrays itself, per plan.  A
-// handle therefore keeps at most one plan: applying the other direction, or
-// another batch size, releases the previous plan first, so the card never
-// holds two fine grids for one operator.  `max_batch` bounds how many
-// transforms share one FFT, which is what sets the size of that grid.
+// handle keeps one plan per direction, because remaking a plan costs several
+// transforms (measured: alternating forward and adjoint took 16.5 ms a pair
+// with one plan, 3.6 ms with two).  With `single_plan` it keeps only the
+// plan last used, so the card never holds two fine grids for one operator.
+// A plan for another batch size replaces the one of its direction.
+// `max_batch` bounds how many transforms share one FFT, which is what sets
+// the size of the fine grid.
 
 #include <cstdint>
 #include <mutex>
@@ -26,9 +29,10 @@ struct Handle {
   double upsampling;
   int device;
   int max_batch;
+  int single_plan;
   const float *x, *y, *z;
-  cufinufftf_plan plan = nullptr;
-  int plan_adjoint = -1, plan_batch = -1;
+  cufinufftf_plan plans[2] = {nullptr, nullptr}; // forward, adjoint
+  int batches[2] = {-1, -1};
   std::mutex lock;
 };
 
@@ -44,7 +48,8 @@ const char *mrlang_cuda_nufft_last_error() { return last_error.c_str(); }
 __attribute__((visibility("default")))
 void *mrlang_cuda_nufft_create(int dim, const int64_t *modes, int64_t count, const float *kx,
                                const float *ky, const float *kz, double tolerance,
-                               double upsampling, int device, int max_batch) {
+                               double upsampling, int device, int max_batch,
+                               int single_plan) {
   if (dim < 1 || dim > 3) {
     last_error = "a non-uniform FFT has one to three dimensions";
     return nullptr;
@@ -58,20 +63,26 @@ void *mrlang_cuda_nufft_create(int dim, const int64_t *modes, int64_t count, con
   h->upsampling = upsampling;
   h->device = device;
   h->max_batch = max_batch;
+  h->single_plan = single_plan;
   h->x = kx;
   h->y = ky;
   h->z = kz;
   return h;
 }
 
+static void drop(Handle *h, int which) {
+  if (h->plans[which])
+    cufinufftf_destroy(h->plans[which]);
+  h->plans[which] = nullptr;
+  h->batches[which] = -1;
+}
+
 __attribute__((visibility("default")))
 void mrlang_cuda_nufft_release(void *handle) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  if (h->plan)
-    cufinufftf_destroy(h->plan);
-  h->plan = nullptr;
-  h->plan_adjoint = h->plan_batch = -1;
+  drop(h, 0);
+  drop(h, 1);
 }
 
 __attribute__((visibility("default")))
@@ -88,11 +99,12 @@ int mrlang_cuda_nufft_apply(void *handle, int adjoint, int batch, void *image, v
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
 
-  if (h->plan && (h->plan_adjoint != adjoint || h->plan_batch != batch)) {
-    cufinufftf_destroy(h->plan);
-    h->plan = nullptr;
-  }
-  if (!h->plan) {
+  int which = adjoint ? 1 : 0;
+  if (h->single_plan)
+    drop(h, 1 - which);
+  if (h->plans[which] && h->batches[which] != batch)
+    drop(h, which);
+  if (!h->plans[which]) {
     cufinufft_opts opts;
     cufinufft_default_opts(&opts);
     opts.gpu_device_id = h->device;
@@ -101,24 +113,23 @@ int mrlang_cuda_nufft_apply(void *handle, int adjoint, int batch, void *image, v
       opts.upsampfac = h->upsampling;
     if (h->max_batch > 0)
       opts.gpu_maxbatchsize = h->max_batch;
+    cufinufftf_plan plan = nullptr;
     int ret = cufinufftf_makeplan(adjoint ? 1 : 2, h->dim, h->modes, adjoint ? +1 : -1, batch,
-                                  static_cast<float>(h->tolerance), &h->plan, &opts);
+                                  static_cast<float>(h->tolerance), &plan, &opts);
     if (ret > 1) {
-      h->plan = nullptr;
       last_error = "cuFINUFFT could not make a plan (error " + std::to_string(ret) + ")";
       return ret;
     }
-    ret = cufinufftf_setpts(h->plan, h->count, h->x, h->y, h->z, 0, nullptr, nullptr, nullptr);
+    ret = cufinufftf_setpts(plan, h->count, h->x, h->y, h->z, 0, nullptr, nullptr, nullptr);
     if (ret > 1) {
-      cufinufftf_destroy(h->plan);
-      h->plan = nullptr;
+      cufinufftf_destroy(plan);
       last_error = "cuFINUFFT rejected the sample coordinates (error " + std::to_string(ret) + ")";
       return ret;
     }
-    h->plan_adjoint = adjoint;
-    h->plan_batch = batch;
+    h->plans[which] = plan;
+    h->batches[which] = batch;
   }
-  int ret = cufinufftf_execute(h->plan, static_cast<cuFloatComplex *>(samples),
+  int ret = cufinufftf_execute(h->plans[which], static_cast<cuFloatComplex *>(samples),
                                static_cast<cuFloatComplex *>(image));
   if (ret > 1) {
     last_error = "cuFINUFFT failed to execute (error " + std::to_string(ret) + ")";

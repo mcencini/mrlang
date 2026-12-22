@@ -27,11 +27,12 @@ UPSAMPLING = 1.25    # bartorch's default
 class _Points:
     """The sample coordinates held by the runtime, with the plans made for
     them on first use.  On the CPU a plan per direction and batch size is
-    kept.  On CUDA a plan owns a fine grid on the card, so only the plan
-    last used is kept (``release`` frees that one too)."""
+    kept.  On CUDA a plan owns a fine grid on the card: one per direction is
+    kept, or with ``low_memory`` only the one last used (``release`` frees
+    them)."""
 
     def __init__(self, traj: torch.Tensor, spatial: tuple[int, ...], tolerance: float, upsampling: float,
-                 max_batch: int = 0):
+                 max_batch: int = 0, low_memory: bool = False):
         self.device = traj.device
         self.kind = kind = traj.device.type
         self.lib = lib = nufft_library(kind)
@@ -48,7 +49,8 @@ class _Points:
         if kind == "cpu":
             last = (torch.get_num_threads(),)
         else:
-            last = (traj.device.index if traj.device.index is not None else torch.cuda.current_device(), max_batch)
+            last = (traj.device.index if traj.device.index is not None else torch.cuda.current_device(), max_batch,
+                    int(low_memory))
         self.handle = getattr(lib, f"mrlang_{kind}_nufft_create")(ndim, modes, self.count, *ptrs, tolerance,
                                                                   upsampling, *last)
         if not self.handle:
@@ -92,6 +94,11 @@ class NUFFT(Linop):
     max_batch : int
         CUDA only: how many batch entries share one FFT, which sets the
         size of cuFINUFFT's fine grid on the card; 0 lets it choose.
+    low_memory : bool
+        CUDA only: keep one cuFINUFFT plan on the card instead of one per
+        direction.  Alternating forward and adjoint then remakes the plan
+        each time (about four times slower); the Toeplitz normal operator
+        is unaffected.
 
     The operator lives where ``traj`` does: FINUFFT on the CPU, cuFINUFFT
     on an NVIDIA card.  ``release()`` frees what cuFINUFFT holds on the card
@@ -102,7 +109,7 @@ class NUFFT(Linop):
 
     def __init__(self, traj: torch.Tensor, image_shape: Sequence[int], weights: torch.Tensor | None = None,
                  toeplitz: bool = True, tolerance: float = TOLERANCE, upsampling: float = UPSAMPLING,
-                 max_batch: int = 0) -> None:
+                 max_batch: int = 0, low_memory: bool = False) -> None:
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
             raise ValueError(f"a trajectory {tuple(traj.shape)} does not sample an image of shape {tuple(image_shape)}")
@@ -123,7 +130,7 @@ class NUFFT(Linop):
             self.weights = (torch.broadcast_to(weights, self.samples).to(traj.device, torch.complex64) * scale).contiguous()
             self._scale = None
         self.max_batch = max_batch
-        self._points = _Points(traj, self.spatial, tolerance, upsampling, max_batch)
+        self._points = _Points(traj, self.spatial, tolerance, upsampling, max_batch, low_memory)
 
     @property
     def H(self) -> Linop:
@@ -161,8 +168,15 @@ class NUFFT(Linop):
         psf = torch.empty(big, dtype=torch.complex64, device=device)
         psf_points.run(True, 1, psf, energy)
         del psf_points           # its plan and fine grid leave the card now
+        # Lags of -N along an axis are never used by an image of size N;
+        # without them the point-spread function is Hermitian and its
+        # transform real, so the transfer function is stored and applied as
+        # real numbers: half the memory and half the multiplications.
+        for axis in range(ndim):
+            psf.select(axis, 0).zero_()
         axes = tuple(range(ndim))
         transfer = torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes)
+        transfer = transfer.real.contiguous()
         full = (*self.batch, *big)
         P = Pad(self.ishape, full)
         F = FFT(full, axes=tuple(range(len(self.batch), len(full))), centered=True)

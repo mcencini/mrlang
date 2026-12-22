@@ -74,6 +74,25 @@ if cuda:
     A.release(); E2.factors[0].release(); del y, a, b; sync(); torch.cuda.empty_cache()
     print(f"card memory still held after release, Toeplitz operator kept: {(used() - before) / 2**20:.0f} MiB")
     # PyTorch reference for the Toeplitz normal: same arithmetic with torch.fft.
+# Accuracy of the defaults at this size, against a tight transform.
+T = mr.NUFFT(traj, (nc, n, n), tolerance=1e-6, upsampling=2.0)
+cx = maps * x
+fa, fb = A(cx), T(cx)
+ya = fb.clone()
+ha, hb = A.H(ya), T.H(ya)
+print(f"accuracy of the defaults: forward {float((fa - fb).norm() / fb.norm()):.1e}, adjoint {float((ha - hb).norm() / hb.norm()):.1e}")
+del T
+n3 = 64
+traj3 = ((torch.rand(100000, 3) - 0.5) * n3).to(device)
+x3 = torch.randn(2, n3, n3, n3, dtype=torch.complex64, device=device)
+A3 = mr.NUFFT(traj3, (2, n3, n3, n3)); T3 = mr.NUFFT(traj3, (2, n3, n3, n3), tolerance=1e-6, upsampling=2.0)
+fa, fb = A3(x3), T3(x3)
+print(f"3-D, 2 x {n3}^3, 100000 samples: forward {measure(lambda: A3(x3))}, adjoint {measure(lambda: A3.H(fb))}, accuracy {float((fa - fb).norm() / fb.norm()):.1e}")
+del A3, T3
+if cuda:
+    L = mr.NUFFT(traj, (nc, n, n), low_memory=True)
+    print("alternating forward and adjoint, two plans", measure(lambda: A.H(A(cx))), "| one plan (low_memory)", measure(lambda: L.H(L(cx))))
+    del L
 try:
     import bartorch  # noqa: F401
     from bartorch import linop as bl
@@ -84,6 +103,13 @@ try:
     yb = B(xb); sync()
     print("bartorch forward  ", measure(lambda: B(xb)))
     print("bartorch adjoint  ", measure(lambda: B.H(yb)))
-    print("bartorch normal   ", measure(lambda: B.N(xb)))
+    for name in ("N", "normal"):
+        if hasattr(B, name):
+            BN = getattr(B, name)
+            print("bartorch normal   ", measure(lambda: BN(xb)))
+            break
+    else:
+        print("bartorch normal not compared: no N or normal on its operator; attributes:",
+              [a for a in dir(B) if not a.startswith("_")][:20])
 except Exception as err:  # bartorch is optional here
     print(f"bartorch not compared: {type(err).__name__}: {str(err)[:120]}")

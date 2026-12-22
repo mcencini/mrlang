@@ -121,7 +121,7 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
         create.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p,
                            ctypes.c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_int]
         if kind == "cuda":
-            create.argtypes = create.argtypes + [ctypes.c_int]
+            create.argtypes = create.argtypes + [ctypes.c_int, ctypes.c_int]
             lib.mrlang_cuda_nufft_release.argtypes = [ctypes.c_void_p]
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]

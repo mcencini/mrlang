@@ -52,3 +52,13 @@ newest level the processor runs is chosen when the libraries load.
 `mr.cpu_level()` and every plan report it; `MRLANG_CPU_LEVEL` forces one.
 The FFT runtime of the AVX-512 level is the AVX2 build, because pocketfft
 measured 2.3 times slower compiled for AVX-512.
+
+## Storage narrower than the arithmetic
+
+A weight's element type is how it is stored; the operator type is what is
+computed. `mr.Multiply(maps, ishape=..., storage=torch.bfloat16)` keeps coil
+maps as bfloat16 pairs (and real weights as bfloat16) in half the memory, and
+the fused kernel widens them as it reads them; FFTs and sums stay single
+precision. Measured on Cartesian SENSE: 0.1 to 0.25 % image difference, no
+loss of speed (`tests/bench_storage.py`). A NUFFT's Toeplitz transfer function
+is real and stored as such.

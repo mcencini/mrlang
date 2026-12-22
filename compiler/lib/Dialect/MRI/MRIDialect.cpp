@@ -60,13 +60,27 @@ LogicalResult MultiplyOp::verify() {
 
   Type welem = weights.getElementType();
   auto complexElem = dyn_cast<ComplexType>(elem);
-  if (welem != elem && !(complexElem && complexElem.getElementType() == welem))
+  Type real = complexElem ? complexElem.getElementType() : elem;
+  bool narrowReal =
+      isa<FloatType>(welem) && isa<FloatType>(real) &&
+      cast<FloatType>(welem).getWidth() <= cast<FloatType>(real).getWidth();
+  ArrayRef<int64_t> wshape = weights.getShape();
+  if (getPairs()) {
+    if (!complexElem || !narrowReal)
+      return emitOpError("`pairs` stores complex weights in a real type no "
+                         "wider than the real type of complex data");
+    if (wshape.empty() || wshape.back() != 2)
+      return emitOpError("`pairs` needs weights with a trailing dimension of "
+                         "size two (re, im)");
+    wshape = wshape.drop_back();
+  } else if (welem != elem && !narrowReal) {
     return emitOpError("weights of element type ")
            << welem << " cannot multiply data of element type " << elem;
-  if (weights.getRank() > codomain.getRank())
+  }
+  if (static_cast<int64_t>(wshape.size()) > codomain.getRank())
     return emitOpError("weights have more dimensions than the codomain");
-  auto aligned = codomain.getShape().take_back(weights.getRank());
-  for (auto [w, c] : llvm::zip(weights.getShape(), aligned))
+  auto aligned = codomain.getShape().take_back(wshape.size());
+  for (auto [w, c] : llvm::zip(wshape, aligned))
     if (w != 1 && w != c && !ShapedType::isDynamic(w) &&
         !ShapedType::isDynamic(c))
       return emitOpError("weights ")
