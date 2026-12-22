@@ -776,6 +776,10 @@ Data emitPad(OpBuilder &b, Location loc, PadOp op, Data x, bool adjoint) {
     // offset = N/2 - n/2
     Value n = getValueOrCreateConstantIndexOp(b, loc, small[d]);
     Value N = getValueOrCreateConstantIndexOp(b, loc, large[d]);
+    if (op.getCorner()) {
+      offsets.push_back(b.getIndexAttr(0));
+      continue;
+    }
     Value offset = b.create<arith::SubIOp>(
         loc, b.create<arith::DivSIOp>(loc, N, two),
         b.create<arith::DivSIOp>(loc, n, two));

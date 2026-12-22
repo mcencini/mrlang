@@ -332,6 +332,29 @@ def catalog() -> list[mr.LinearOperator]:
                 for storage in (None, torch.bfloat16):
                     C = mr.Coils(c(2, 2, *small), (2, *small), storage=storage)
                     ops.append(C.H @ Ps.H @ Fs.H @ Ks @ Fs @ Ps @ C)
+    # The Toeplitz normal as one zero-filled convolution (NUFFT._zero_filled,
+    # toeplitz="lines"): zeros after the image, a transform that is not
+    # centred, the real function, back, crop.  The form the line-transform
+    # kernels are generated from; this is its plain lowering.
+    from mrlang._linop import Pad
+
+    for ndim in (2, 3):
+        small, big = (2,) * ndim, (4,) * ndim
+        for lead in ((), (2,)):
+            Z = Pad((*lead, *small), (*lead, *big), corner=True)
+            F = mr.FFT(
+                (*lead, *big),
+                axes=tuple(range(len(lead), len(lead) + ndim)),
+                centred=False,
+            )
+            for kept in (None, torch.bfloat16):
+                K = mr.Diagonal(r(*big), (*lead, *big), storage=kept)
+                N = Z.H @ F.H @ K @ F @ Z
+                ops.append(N)
+                if lead:
+                    for storage in (None, torch.bfloat16):
+                        C = mr.Coils(c(2, *small), small, storage=storage)
+                        ops.append(C.H @ N @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
     # kernel's transform, the inverse FFT; and the normal operator.
     for ndim in (1, 2, 3):
