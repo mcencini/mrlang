@@ -61,9 +61,25 @@ form for a list of lengths; an operator whose length is not in the list keeps
 the cuFFT form.  A convolution may pick any listed length that is long
 enough.  Built ahead of time by nvcc, as the pair kernels are.
 
-On a CPU the same product is lowered to lines transformed through the FFT
-library's one-dimensional plans with the load and store fused, a tile of
-lines at a time so the data stays in cache.
+The transform of a line is one building block behind an alias (`FFT1`).
+It is cuFFTDx today, as in bartorch.  NVIDIA's license for it carries a
+clause on medical use (see the notices), and it exists for NVIDIA cards only,
+so it is to be replaced by a transform of our own under a permissive license,
+which also opens the same kernels to AMD, Intel and Metal.
+
+On a CPU the schedule does not pay: measured with 4 coils of 96^3 on 4
+threads, the sets take 129 ms, the zero-filled form 138 ms and its per-axis
+split 187 ms (313 ms in PyTorch against 126 ms for the sets).  The passes
+there are bound by memory traffic on a grid eight times the image, where
+each set stays at the image's size.  The CPU keeps the sets.
+
+## State
+
+Written by the compiler today (`mri-emit-lines`, `tools/build_lines.py`):
+the zero-filled convolution in 2-D and 3-D, with and without coil maps, with
+a float or bfloat16 function.  Not yet: a subspace matrix in the middle,
+leading axes and stacks, centred transforms (Cartesian normals), and the
+scratch volumes inside the planner's budget.
 
 ## Measure of success
 
