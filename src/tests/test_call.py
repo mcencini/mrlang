@@ -149,7 +149,9 @@ def test_no_reference_is_lost_or_kept():
         launch.run(x, None)
         launch.attempt(x[:3])
     after = [sys.getrefcount(o) for o in watched]
-    assert all(abs(a - b) < 50 for a, b in zip(after, before, strict=True))
+    # None and True are counted before Python 3.12 only.
+    change = [a - b for a, b in zip(after, before, strict=True)]
+    assert max(map(abs, change)) < 50, change
     y = launch.run(x, None)
     z = torch.empty(1)
     assert sys.getrefcount(y) == sys.getrefcount(z)

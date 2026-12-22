@@ -74,6 +74,10 @@ struct Torch {
   PyObject *forward = nullptr;      // torch.autograd.forward_ad: its level
 } torch;
 
+/// A new reference to None.  Py_RETURN_NONE does not count one with the headers
+/// of Python 3.12, where None is never freed; in 3.10 and 3.11 it would be.
+PyObject *none() { return Ref::borrowed(Py_None).release(); }
+
 /// Whether `object.name()` is true; negative for an error.
 int asks(PyObject *object, PyObject *name) {
   Ref said(PyObject_CallMethodObjArgs(object, name, nullptr));
@@ -337,7 +341,7 @@ template <class... A> struct Foreign<void(A...)> {
     Py_BEGIN_ALLOW_THREADS;
     reinterpret_cast<void (*)(typename Passed<A>::type...)>(f)(pass(std::get<I>(v))...);
     Py_END_ALLOW_THREADS;
-    Py_RETURN_NONE;
+    return none();
   }
   static PyObject *fast(PyObject *self, PyObject *const *args, Py_ssize_t count) {
     return counted(count, sizeof...(A))
@@ -392,7 +396,7 @@ PyObject *attempt(const Plan &plan, PyObject *x) {
   if (yes < 0)
     return nullptr;
   if (!yes)
-    Py_RETURN_NONE;
+    return none();
   return plan.run(x, nullptr);
 }
 
@@ -507,7 +511,7 @@ PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObj
                                                     {&torch.forward, forward}};
   for (const auto &[to, given] : all)
     Ref old(std::exchange(*to, Ref::borrowed(given).release()));
-  Py_RETURN_NONE;
+  return none();
 }
 
 PyMethodDef functions[] = {

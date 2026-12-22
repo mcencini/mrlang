@@ -36,7 +36,9 @@ gives:
   not run. `mr.adam` calls its update this way.
 
 `runtime/python/python3.def` lists the Python functions in use, for Windows. A new one
-must be added there.
+must be added there. Return `none()`, not `Py_RETURN_NONE`: compiled with the
+headers of Python 3.12, the macro does not count the reference, and Python 3.10 and 3.11
+would free None after enough calls.
 
 The extension uses the stable ABI of CPython 3.10, where `METH_FASTCALL` joined it. One
 build per platform serves every later version. It is not linked to PyTorch, whose
