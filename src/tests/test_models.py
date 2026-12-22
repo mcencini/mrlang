@@ -331,7 +331,9 @@ def test_every_instruction_level_agrees():
     )
     have = {"AVX512": 3, "AVX2": 2}.get(torch.backends.cpu.get_cpu_capability(), 1)
     out = []
-    for level in ("x86-64", "x86-64-v3", "x86-64-v4")[:have]:
+    from mrlang._compile import CPU_LEVELS  # this platform's; one on ARM
+
+    for level in CPU_LEVELS[:have]:
         env = {**os.environ, "MRLANG_CPU_LEVEL": level}
         r = subprocess.run(
             [sys.executable, "-c", code], env=env, capture_output=True, text=True
