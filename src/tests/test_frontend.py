@@ -1939,3 +1939,81 @@ def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
     bare = mr.NUFFT(traj, shape, toeplitz="lines").N(x)
     sets = mr.NUFFT(traj, shape, toeplitz="sets").N(x)
     assert (bare - sets).norm() < 2e-5 * bare.norm()
+
+
+def _host_line_kernel(op, tmp_path):
+    """The kernel mri-emit-lines writes for ``op``, compiled for the CPU
+    against the host stand-in of the line templates (runtime/cuda/lines/host);
+    None where there is no compiler."""
+    import ctypes
+    import pathlib
+    import shutil
+    import subprocess
+
+    from mrlang._apply import form
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    opt = root / "build" / "compiler" / "mrlang-opt"
+    cxx = shutil.which("c++") or shutil.which("g++")
+    if not opt.exists() or cxx is None:
+        return None
+    text, weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)
+    (tmp_path / "k.mlir").write_text(text.replace("@mrlang_kernel(", "@k("))
+    unit = tmp_path / "k.cu"
+    pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
+    run = [str(opt), str(tmp_path / "k.mlir"), f"--pass-pipeline={pipeline}"]
+    subprocess.run([*run, "-o", "/dev/null"], check=True)
+    assert unit.exists(), "the pass did not take this product"
+    (tmp_path / "lines_sizes.h").write_text(
+        "#define MRLANG_LINES_SIZES(X) X(16) X(20) X(24) X(32)\n"
+    )
+    host = root / "runtime" / "cuda" / "lines" / "host"
+    lib = tmp_path / "k.so"
+    flags = ["-O1", "-std=c++17", "-shared", "-fPIC", "-x", "c++"]
+    subprocess.run(
+        [cxx, *flags, f"-I{host}", f"-I{tmp_path}", str(unit), "-o", str(lib)],
+        check=True,
+    )
+    return ctypes.CDLL(str(lib)).k, weights
+
+
+@pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_generated_line_kernels_on_the_host(shape, coils, storage, tmp_path):
+    """What the compiler writes for a card, run on the CPU: the passes'
+    geometry and the generated load, middle and store, against the product
+    applied the plain way."""
+    from mrlang._apply import _memref
+    from mrlang._linop import Pad, resolved
+
+    g = torch.Generator().manual_seed(5)
+    big = tuple(2 * n for n in shape)
+    lead = (coils,) if coils else ()
+    Z = Pad((*lead, *shape), (*lead, *big), corner=True)
+    axes = tuple(range(len(lead), len(lead) + len(shape)))
+    F = mr.FFT((*lead, *big), axes=axes, centred=False)
+    K = mr.Diagonal(torch.rand(big, generator=g), (*lead, *big), storage=storage)
+    op = Z.H @ F.H @ K @ F @ Z
+    if coils:
+        maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, shape)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    y = torch.empty(shape, dtype=torch.complex64)
+    args = []
+    for w in map(resolved, weights):
+        args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+def ctypes_int(value):
+    import ctypes
+
+    return ctypes.c_int64(value)
