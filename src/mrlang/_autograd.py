@@ -144,6 +144,8 @@ def live(op) -> bool:
     operator was built from a tensor that requires one."""
     if "_live" in op.__dict__ or "_written" in op.__dict__:
         return True
+    if "_ready" in op.__dict__:  # asked before (_apply.apply)
+        return False
     parts = getattr(op, "factors", None) or [t for _, t in getattr(op, "terms", ())]
     inner = op.__dict__.get("op")
     return any(live(p) for p in parts) or (inner is not None and live(inner))
