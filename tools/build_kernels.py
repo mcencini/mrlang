@@ -93,19 +93,26 @@ def catalog() -> list[mr.Linop]:
 
 
 def main() -> None:
-    out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(mr.__file__).parent / "_kernels"
+    """``--double`` builds the same catalog computing in double precision,
+    as ``kernels64_*`` (an opt-in: mrlang ships and defaults to single)."""
+    args = [a for a in sys.argv[1:] if a != "--double"]
+    double = "--double" in sys.argv[1:]
+    out = pathlib.Path(args[0]) if args else pathlib.Path(mr.__file__).parent / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
+    dtype = torch.complex128 if double else torch.complex64
+    stem = "kernels64" if double else "kernels"
     forms = []
     for op in catalog():
         # Each form in two variants: centered FFT sizes promised even
         # (centering is a sign pattern folded into the passes), and any
         # sizes (centering by phase weights, fused the same way).
-        forms += [(form(op, even=True)[0], True), (form(op, even=False)[0], False)]
+        forms += [(form(op, even=True, dtype=dtype)[0], True), (form(op, even=False, dtype=dtype)[0], False)]
     for kind in ("cpu", "cuda"):
         t = time.perf_counter()
-        build_runtime(kind, out / f"runtime_{kind}.so")
-        symbols = build_library(forms, kind, out / f"kernels_{kind}.so")
-        built = sorted(out.glob(f"kernels_{kind}*.so"))
+        if not double:
+            build_runtime(kind, out / f"runtime_{kind}.so")
+        symbols = build_library(forms, kind, out / f"{stem}_{kind}.so")
+        built = sorted(out.glob(f"{stem}_{kind}*.so"))
         sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
         print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
 

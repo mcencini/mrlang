@@ -10,7 +10,7 @@ from ._compile import CPU_LEVELS, CompileError, build_library, leveled, symbol
 
 _KERNEL_DIR = pathlib.Path(os.environ.get("MRLANG_KERNELS", pathlib.Path(__file__).parent / "_kernels"))
 _RUNTIMES: dict[str, ctypes.CDLL] = {}
-_CATALOGS: dict[str, ctypes.CDLL | None] = {}
+_CATALOGS: dict[tuple[str, bool], ctypes.CDLL | None] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
 _LEVEL: str | None = None
@@ -172,15 +172,17 @@ def _jit(text: str, even: bool, kind: str):
     return getattr(_JIT[key], name)
 
 
-def kernel(text: str, even: bool, kind: str):
+def kernel(text: str, even: bool, kind: str, double: bool = False):
     """The compiled kernel of a form for a device kind, or None if the
-    shipped catalog does not have it (and JIT is off)."""
+    catalog does not have it (and JIT is off).  Double-precision forms are in
+    a catalog of their own (``kernels64``), which is not shipped."""
     runtime(kind)
-    if kind not in _CATALOGS:
-        path = _file("kernels", kind)
-        _CATALOGS[kind] = ctypes.CDLL(str(path)) if path.is_file() else None
+    key = (kind, double)
+    if key not in _CATALOGS:
+        path = _file("kernels64" if double else "kernels", kind)
+        _CATALOGS[key] = ctypes.CDLL(str(path)) if path.is_file() else None
     name = symbol(text, even)
-    fn = getattr(_CATALOGS[kind], name, None) if _CATALOGS[kind] is not None else None
+    fn = getattr(_CATALOGS[key], name, None) if _CATALOGS[key] is not None else None
     if fn is None and jit_enabled():
         try:
             fn = _jit(text, even, kind)

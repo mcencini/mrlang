@@ -444,3 +444,33 @@ def test_nufft_transfer_function_is_stored_real():
     traj = random_traj((16, 12), (200,), 5)
     N = mr.NUFFT(traj, (16, 12)).N
     assert N.factors[2].weights.dtype == torch.float32
+
+
+# --- double precision is an opt-in ---------------------------------------------
+
+def test_double_precision_is_refused_without_its_kernels():
+    x = torch.randn(4, 6, dtype=torch.complex128)
+    with pytest.raises(mr.MissingKernel, match="double"):
+        mr.FFT((4, 6), axes=(0, 1), centered=True)(x)
+
+
+def test_double_precision_from_the_same_source(monkeypatch, tmp_path):
+    import shutil
+
+    if not shutil.which("mlir-translate-18"):
+        pytest.skip("needs the compiler (LLVM 18), which an installation does not have")
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    g = torch.Generator().manual_seed(31)
+    nc, shape = 3, (10, 9)                       # an odd size: phase weights in double too
+    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g)     # stored single
+    mask = (torch.rand(shape, generator=g) < 0.5).float()
+    x = torch.randn(shape, dtype=torch.complex128, generator=g)
+    A = mr.Multiply(mask, ishape=maps.shape) @ mr.FFT(maps.shape, axes=(1, 2), centered=True) \
+        @ mr.Multiply(maps, ishape=shape)
+    got = A.N(x)
+    assert got.dtype == torch.complex128
+    m = maps.to(torch.complex128)
+    want = (m.conj() * fftc(mask * fftc(m * x), inverse=True)).sum(0)
+    assert rel(got, want) < 1e-13
+    assert A.N(x.to(torch.complex64)).dtype == torch.complex64

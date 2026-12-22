@@ -62,3 +62,12 @@ the fused kernel widens them as it reads them; FFTs and sums stay single
 precision. Measured on Cartesian SENSE: 0.1 to 0.25 % image difference, no
 loss of speed (`tests/bench_storage.py`). A NUFFT's Toeplitz transfer function
 is real and stored as such.
+
+## Precision
+
+mrlang computes in single precision by default, and the shipped kernels are
+single. Double is an opt-in built from the same source: apply an operator to
+`complex128` data and it asks for the double form of its kernel, which
+`tools/build_kernels.py --double` builds into a separate `kernels64` catalog
+(or `MRLANG_JIT=1` compiles on the spot). Weights stay as stored and are
+widened in the kernel. The NUFFT is single precision only so far.

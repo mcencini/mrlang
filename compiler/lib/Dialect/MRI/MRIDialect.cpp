@@ -61,19 +61,20 @@ LogicalResult MultiplyOp::verify() {
   Type welem = weights.getElementType();
   auto complexElem = dyn_cast<ComplexType>(elem);
   Type real = complexElem ? complexElem.getElementType() : elem;
-  bool narrowReal =
-      isa<FloatType>(welem) && isa<FloatType>(real) &&
-      cast<FloatType>(welem).getWidth() <= cast<FloatType>(real).getWidth();
+  // Stored weights may be narrower or wider than what is computed with.
+  bool narrowReal = isa<FloatType>(welem) && isa<FloatType>(real);
+  bool otherComplex = complexElem && isa<ComplexType>(welem) &&
+                      isa<FloatType>(cast<ComplexType>(welem).getElementType());
   ArrayRef<int64_t> wshape = weights.getShape();
   if (getPairs()) {
     if (!complexElem || !narrowReal)
-      return emitOpError("`pairs` stores complex weights in a real type no "
-                         "wider than the real type of complex data");
+      return emitOpError("`pairs` stores complex weights in a real type and "
+                         "needs complex data");
     if (wshape.empty() || wshape.back() != 2)
       return emitOpError("`pairs` needs weights with a trailing dimension of "
                          "size two (re, im)");
     wshape = wshape.drop_back();
-  } else if (welem != elem && !narrowReal) {
+  } else if (welem != elem && !narrowReal && !otherComplex) {
     return emitOpError("weights of element type ")
            << welem << " cannot multiply data of element type " << elem;
   }

@@ -35,9 +35,9 @@ class Plan:
     note: str = ""
 
 
-def _step(op: Linop, device: torch.device) -> Step | None:
-    text, weights = form(op, device=device)
-    fn = kernel(text, op._even(), device.type)
+def _step(op: Linop, device: torch.device, dtype: torch.dtype) -> Step | None:
+    text, weights = form(op, device=device, dtype=dtype)
+    fn = kernel(text, op._even(), device.type, double=dtype == torch.complex128)
     return Step(op, fn, weights) if fn is not None else None
 
 
@@ -45,9 +45,10 @@ def _native(op: Linop) -> bool:
     return getattr(op, "_native", False)
 
 
-def _plan(op: Linop, device: torch.device) -> Plan:
-    cache = op.__dict__.setdefault("_plans", {})
+def _plan(op: Linop, device: torch.device, dtype: torch.dtype = torch.complex64) -> Plan:
+    cache = op.__dict__.setdefault("_plans", {}).setdefault(dtype, {})
     kind = device.type
+    double = dtype == torch.complex128
     if device not in cache and any(_native(f) for f in op._factors()):
         # Library transforms (the NUFFT) are steps of their own; the compiled
         # factors between them are planned, and fused, as usual.
@@ -57,7 +58,7 @@ def _plan(op: Linop, device: torch.device) -> Plan:
         def flush() -> None:
             if run:
                 sub = run[0] if len(run) == 1 else _compose(list(reversed(run)))
-                steps.extend(_plan(sub, device).steps)
+                steps.extend(_plan(sub, device, dtype).steps)
                 run.clear()
 
         for f in reversed(op._factors()):
@@ -69,14 +70,19 @@ def _plan(op: Linop, device: torch.device) -> Plan:
         flush()
         cache[device] = Plan(steps, fused=False)
     if device not in cache:
-        whole = _step(op, device)
+        whole = _step(op, device, dtype)
         if whole is not None:
             cache[device] = Plan([whole], fused=True)
         else:
             factors = op._factors()
-            steps = [_step(f, device) for f in reversed(factors)]  # order of application
+            steps = [_step(f, device, dtype) for f in reversed(factors)]  # order of application
             if len(factors) == 1 or any(s is None for s in steps):
                 missing = next(f for f, s in zip(reversed(factors), steps) if s is None) if len(factors) > 1 else op
+                if double:
+                    raise MissingKernel(
+                        f"no double-precision {kind} kernel for {missing!r}. mrlang computes in single precision "
+                        "by default and ships no double kernels: build them with `tools/build_kernels.py "
+                        "--double`, set MRLANG_JIT=1, or pass complex64 data.")
                 raise MissingKernel(
                     f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "
                     "or set MRLANG_JIT=1 to compile it on this machine (needs LLVM 18)."
@@ -110,9 +116,13 @@ def _memref(t: torch.Tensor) -> list:
 
 def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
     kind = x.device.type
-    plan = _plan(op, x.device)
-    x = x.to(torch.complex64).contiguous()
+    # Single precision unless the data is double: double is an opt-in.
+    dtype = torch.complex128 if x.dtype in (torch.complex128, torch.float64) else torch.complex64
+    plan = _plan(op, x.device, dtype)
+    x = x.to(dtype).contiguous()
     if any(_native(s.op) for s in plan.steps):
+        if dtype != torch.complex64:
+            raise NotImplementedError("the non-uniform FFT is built in single precision only")
         for step in plan.steps:
             x = step.op._apply_native(x) if _native(step.op) else _run(step.op, x)
         return x
@@ -121,7 +131,7 @@ def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
         for w in step.weights:
             if isinstance(w, torch.Tensor) and w.device != x.device:
                 raise ValueError(f"the input is on {x.device} but a weight of the operator is on {w.device}")
-        out = torch.empty(step.op.oshape, dtype=torch.complex64, device=x.device)
+        out = torch.empty(step.op.oshape, dtype=dtype, device=x.device)
         args = [*_memref(x)]
         for w in step.weights:
             args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes.c_int64(w)]

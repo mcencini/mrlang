@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import contextvars
 from typing import Sequence
 
 import torch
 
-_ELEM = {torch.complex64: "complex<f32>", torch.float32: "f32", torch.bfloat16: "bf16"}
+_ELEM = {torch.complex64: "complex<f32>", torch.float32: "f32", torch.bfloat16: "bf16",
+         torch.complex128: "complex<f64>", torch.float64: "f64"}
+
+#: What is computed with while a form is being emitted.  Single precision
+#: unless a form is asked for in double; how weights are stored is separate.
+_COMPUTE: contextvars.ContextVar[torch.dtype] = contextvars.ContextVar("mrlang_compute", default=torch.complex64)
 
 
-def _tensor_type(rank: int, dtype: torch.dtype = torch.complex64) -> str:
+def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
     """A tensor type of ``rank`` dimensions with sizes read at run time:
     kernels are compiled per operator *form*, not per shape."""
-    return "tensor<" + "?x" * rank + _ELEM[dtype] + ">"
+    return "tensor<" + "?x" * rank + _ELEM[dtype if dtype is not None else _COMPUTE.get()] + ">"
 
 
 class Emitter:
@@ -130,10 +136,8 @@ class Multiply(Linop):
             raise ValueError("weights are stored as given or as torch.bfloat16")
         if weights.dtype == torch.bfloat16:
             storage = torch.bfloat16
-        elif weights.dtype.is_complex:
-            weights = weights if weights.dtype == torch.complex64 else weights.to(torch.complex64)
-        elif weights.dtype != torch.float32:
-            weights = weights.to(torch.float32)
+        elif weights.dtype not in _ELEM:      # stored as given where a kernel can read it
+            weights = weights.to(torch.complex64 if weights.dtype.is_complex else torch.float32)
         wshape = tuple(weights.shape)
         self.ishape = tuple(ishape) if ishape is not None else wshape
         try:
@@ -195,6 +199,8 @@ class FFT(Linop):
         with ``s = n // 2``.  They span the dimensions from the first
         transformed one on and broadcast over the leading ones."""
         cache = self.__dict__.setdefault("_phase_cache", {})
+        dtype = _COMPUTE.get()
+        device = (device, dtype)
         if device not in cache:
             first = self.axes[0]
             block = self.ishape[first:]
@@ -209,7 +215,7 @@ class FFT(Linop):
                 pre = pre * table.reshape(shape)
                 constant -= 2 * torch.pi * ((s_ * s_) % n) / n
             post = pre * torch.polar(torch.tensor(1.0, dtype=torch.float64), torch.tensor(constant, dtype=torch.float64))
-            cache[device] = (pre.to(torch.complex64).to(device), post.to(torch.complex64).to(device))
+            cache[device] = (pre.to(dtype).to(device[0]), post.to(dtype).to(device[0]))
         return cache[device]
 
     def _emit(self, e: Emitter) -> str:
@@ -304,7 +310,15 @@ class _Compose(Linop):
 
 
 def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu",
-         name: str = "mrlang_kernel") -> tuple[str, list]:
+         name: str = "mrlang_kernel", dtype: torch.dtype = torch.complex64) -> tuple[str, list]:
+    token = _COMPUTE.set(dtype)
+    try:
+        return _form(op, even, device, name)
+    finally:
+        _COMPUTE.reset(token)
+
+
+def _form(op: Linop, even: bool | None, device: torch.device | str, name: str) -> tuple[str, list]:
     """The MLIR function applying ``op`` for any sizes, and the arguments its
     kernel takes between input and output: weights, then sizes (integers).  Two operators of the same form share one kernel.
 

@@ -69,13 +69,19 @@ Value widen(OpBuilder &b, Location l, Value w, Type real) {
   if (w.getType() == real)
     return w;
   auto from = cast<FloatType>(w.getType());
-  if (from.isBF16() && cast<FloatType>(real).isF32()) {
+  auto to = cast<FloatType>(real);
+  if (from.isBF16() && to.getWidth() >= 32) {
     Value bits = b.create<arith::BitcastOp>(l, b.getI16Type(), w);
     Value wide = b.create<arith::ExtUIOp>(l, b.getI32Type(), bits);
     Value sixteen = b.create<arith::ConstantOp>(l, b.getI32IntegerAttr(16));
-    return b.create<arith::BitcastOp>(l, real,
-                                      b.create<arith::ShLIOp>(l, wide, sixteen));
+    w = b.create<arith::BitcastOp>(l, b.getF32Type(),
+                                   b.create<arith::ShLIOp>(l, wide, sixteen));
+    from = cast<FloatType>(w.getType());
+    if (from == to)
+      return w;
   }
+  if (from.getWidth() > to.getWidth())
+    return b.create<arith::TruncFOp>(l, real, w);
   return b.create<arith::ExtFOp>(l, real, w);
 }
 
@@ -94,8 +100,8 @@ Value emitProduct(OpBuilder &b, Location l, Value w, Value v, Type elem,
     re = b.create<arith::MulFOp>(l, w, vr);
     im = b.create<arith::MulFOp>(l, w, vi);
   } else {
-    Value wr = wim ? widen(b, l, w, real) : Value(b.create<complex::ReOp>(l, w));
-    Value wi = wim ? widen(b, l, wim, real) : Value(b.create<complex::ImOp>(l, w));
+    Value wr = widen(b, l, wim ? w : Value(b.create<complex::ReOp>(l, w)), real);
+    Value wi = widen(b, l, wim ? wim : Value(b.create<complex::ImOp>(l, w)), real);
     if (conjugate)
       wi = b.create<arith::NegFOp>(l, wi);
     re = b.create<arith::SubFOp>(l, b.create<arith::MulFOp>(l, wr, vr),
