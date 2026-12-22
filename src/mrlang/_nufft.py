@@ -384,8 +384,10 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
     ) -> None:
-        if toeplitz not in (True, False, "sets", "grid", "pairs"):
-            raise ValueError('toeplitz is True, False, "sets", "grid" or "pairs"')
+        if toeplitz not in (True, False, "sets", "grid", "pairs", "octet"):
+            raise ValueError(
+                'toeplitz is True, False, "sets", "grid", "pairs" or "octet"'
+            )
         #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
         #: for half the memory at a rounding of 2^-9 of each value (bartorch
         #: keeps a streamed function that way: bf16_enabled in
@@ -621,6 +623,16 @@ class NUFFT(LinearOperator):
                 paired = need <= budget // 4
             if paired:
                 streamed = False
+        # bartorch's octet kernels, by hand for now: all eight sets at once
+        # for one coefficient, on a grid whose axes need not be equal.
+        octet = self.toeplitz == "octet"
+        if octet:
+            if device.type != "cuda" or len(every) != 8 or self.basis is not None:
+                raise ValueError(
+                    "toeplitz='octet' needs a card, three axes off the grid "
+                    "and no basis"
+                )
+            streamed = False
 
         def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(
@@ -646,6 +658,14 @@ class NUFFT(LinearOperator):
                 walk = _SetWalk(self.ishape, host, makers, device)
                 walk.state["why"] = why
                 return walk
+            if octet:
+                from . import _paired
+
+                host = on_host((), torch.float32)
+                for i, bits in enumerate(every):
+                    host[i] = restricted(T, bits)
+                del T
+                return _paired.Octet(self.ishape, host, device)
             if paired:
                 held = torch.stack([restricted(T, bits) for bits in every])[:, None]
                 if self.storage is not None:
@@ -756,7 +776,7 @@ class NUFFT(LinearOperator):
         fits a tenth of the memory budget, the sets otherwise.
         ``toeplitz="sets"`` or ``"grid"`` decides by hand.
         """
-        if self.toeplitz in ("sets", "grid", "pairs"):
+        if self.toeplitz in ("sets", "grid", "pairs", "octet"):
             return self.toeplitz != "grid"
         ndim = len(self.spatial)
         if device.type != "cuda" or ndim == 3:

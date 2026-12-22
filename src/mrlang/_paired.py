@@ -44,6 +44,15 @@ def library():
     for name in ("in", "fused", "back", "free"):
         getattr(lib, f"bartorch_paired_{name}").restype = None
     lib.mrlang_cuda_paired_stream.restype = None
+    if hasattr(lib, "bartorch_octet_create"):
+        lib.bartorch_octet_create.argtypes = [p, p, p]
+        lib.bartorch_octet_create.restype = p
+        lib.bartorch_octet_free.argtypes = [p]
+        lib.bartorch_octet_free.restype = None
+        lib.bartorch_octet_scratch.argtypes = [p]
+        lib.bartorch_octet_scratch.restype = q
+        lib.bartorch_octet_normal.argtypes = [p, p, p, p, p]
+        lib.bartorch_octet_normal.restype = None
     return lib
 
 
@@ -168,12 +177,117 @@ class Pairs(LinearOperator):
         return out
 
 
+class Octet(LinearOperator):
+    """The same normal through bartorch's octet kernels
+    (``src/csrc/ops/octet.cu``, copied to runtime/cuda/paired/ops): the image
+    is zero-filled along each axis to a compiled length of at least twice its
+    own less one, so the passes along z and y are taken once for all eight
+    sets.  One coefficient, a real function, axes that need not be equal.
+
+    ``sets`` are the eight sets on the host, ``(8, nz, ny, nx)`` float32, in
+    the order of ``NUFFT._toeplitz``; the kernels make their own function on
+    the card from them, once.
+    """
+
+    _native = True
+    _sets = True
+    adjoint = False
+
+    def __init__(self, ishape, sets=None, device=None, maps=None, state=None) -> None:
+        self.ishape = self.oshape = tuple(ishape)
+        self.maps = maps
+        self.state = state if state is not None else {}
+        if "handle" not in self.state:
+            lib = library()
+            if lib is None or not hasattr(lib, "bartorch_octet_create"):
+                raise RuntimeError("paired_cuda.so has no octet kernels")
+            nz, ny, nx = self.ishape[-3:]
+            dims = (ctypes.c_int64 * 3)(nx, ny, nz)
+            shifts = (ctypes.c_float * 24)()
+            for i in range(8):  # bartorch_psf_shift: -(bit / 2), x first
+                for axis in range(3):
+                    shifts[3 * i + axis] = -0.5 * ((i >> axis) & 1)
+            sets = sets.to(torch.float32).contiguous()
+            with torch.cuda.device(device):
+                lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
+                handle = lib.bartorch_octet_create(dims, sets.data_ptr(), shifts)
+            if not handle:
+                raise RuntimeError(
+                    "the octet kernels have no compiled length of at least "
+                    f"twice {(nz, ny, nx)} less one, or the card cannot hold "
+                    "their function"
+                )
+            self.state["handle"] = handle
+            self.state["free"] = _Free(lib, handle, "octet")
+            self.state["device"] = torch.device(device)
+            self.state["scratch"] = lib.bartorch_octet_scratch(handle)
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _around(self, left, right) -> LinearOperator:
+        from ._linop import Coils
+
+        maps = getattr(right, "weights", None)
+        ok = (
+            isinstance(right, Coils)
+            and maps is not None
+            and maps.dtype == torch.complex64
+            and maps.dim() == 4
+            and maps.device == self.state["device"]
+        )
+        if not ok:
+            return None
+        return Octet(right.ishape, maps=maps, state=self.state)
+
+    def _name(self) -> str:
+        return "Coils.H @ Octet @ Coils" if self.maps is not None else "Octet"
+
+    @property
+    def _label(self) -> str:
+        return (
+            "bartorch's octet kernels (cuFFTDx): the image zero-filled to "
+            "twice its size, the passes along z and y taken once for all "
+            "eight sets; function real on the card, a coil at a time"
+        )
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        lib, handle = library(), self.state["handle"]
+        x = x.resolve_conj().contiguous()
+        out = torch.zeros_like(x)
+        scratch = torch.empty(
+            self.state["scratch"], dtype=torch.complex64, device=x.device
+        )
+        with torch.cuda.device(x.device):
+            lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
+            if self.maps is not None:
+                each = [(x, out, self.maps[c]) for c in range(self.maps.shape[0])]
+            else:
+                spatial = self.ishape[-3:]
+                flat_in, flat_out = x.reshape(-1, *spatial), out.reshape(-1, *spatial)
+                each = [(flat_in[c], flat_out[c], None) for c in range(len(flat_in))]
+            for src, dst, m in each:
+                lib.bartorch_octet_normal(
+                    handle,
+                    dst.data_ptr(),
+                    src.data_ptr(),
+                    None if m is None else m.data_ptr(),
+                    scratch.data_ptr(),
+                )
+            code = lib.mrlang_cuda_paired_last_error()
+        if code:
+            raise RuntimeError(f"the octet kernels failed with CUDA error {code}")
+        return out
+
+
 class _Free:
-    def __init__(self, lib, handle) -> None:
-        self.lib, self.handle = lib, handle
+    def __init__(self, lib, handle, kind: str = "paired") -> None:
+        self.free = getattr(lib, f"bartorch_{kind}_free")
+        self.handle = handle
 
     def __del__(self) -> None:
         try:
-            self.lib.bartorch_paired_free(self.handle)
+            self.free(self.handle)
         except Exception:
             pass
