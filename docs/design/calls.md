@@ -35,6 +35,9 @@ gives:
   takes a tensor, an integer or `None`. If any argument can't be read, the function does
   not run. `mr.adam` calls its update this way.
 
+- A kernel whose arguments differ from call to call, as the simulation's do, goes
+  through `_call.call(fn, *tensors_and_integers, kind="cpu")`.
+
 `runtime/python/python3.def` lists the Python functions in use, for Windows. A new one
 must be added there. Return `none()`, not `Py_RETURN_NONE`: compiled with the
 headers of Python 3.12, the macro does not count the reference, and Python 3.10 and 3.11

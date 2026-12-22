@@ -22,13 +22,15 @@ Work is moved from the kernel's inner loop to these tables where it can be:
 from __future__ import annotations
 
 import copy
-import ctypes
 import dataclasses
+import functools
 import math
+from contextlib import nullcontext
 
 import torch
 
 from ._autograd import plain
+from ._call import call
 from ._links import (
     BY_DELAY,
     BY_EFFICIENCY,
@@ -51,7 +53,7 @@ from ._pools import (
     properties,
     uniform_t2,
 )
-from ._runtime import kernel, runtime
+from ._runtime import kernel
 from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
 # Keep in step with compiler/lib/Dialect/MRI/LowerEPG.cpp.
@@ -695,6 +697,7 @@ _IDLE = dict(flip=0.0, fixed=True, c=1.0, s=0.0, sh=0.0)
 # --- the kernel ---------------------------------------------------------------
 
 
+@functools.cache
 def epg_form(
     wrt: tuple[int, ...],
     b1: bool,
@@ -768,13 +771,6 @@ def epg_form(
             "",
         ]
     )
-
-
-def _memref(t: torch.Tensor) -> list:
-    ptr = ctypes.c_void_p(t.data_ptr())
-    return [ptr, ptr, ctypes.c_int64(0)] + [
-        ctypes.c_int64(n) for n in (*t.shape, *t.stride())
-    ]
 
 
 def kernel_wrt(wrt: tuple[int, ...], kind: str = "") -> list[tuple[int, ...]]:
@@ -951,9 +947,6 @@ def _launch(
             "tools/build_kernels.py --models"
         )
     fixed = tables.on(device, basis)
-    args: list = []
-    for t in fixed:
-        args += _memref(t)
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
     if tables.profile is not None:
@@ -961,28 +954,17 @@ def _launch(
     if "shims" in kind:
         keep.append(driven_rows(tissue))
     keep += extra
-    for t in keep:
-        args += _memref(t)
-    args.append(ctypes.c_int64(tables.states))
-    args += _memref(torch.view_as_real(signal).flatten(-2))
+    out = [torch.view_as_real(signal).flatten(-2)]
     if kwrt:
         one = torch.ones((), dtype=torch.float32, device=device).expand(voxels)
         zero = torch.zeros((), dtype=torch.float32, device=device).expand(voxels)
         if amplitude is not None:
             parts = torch.view_as_real(amplitude)
             one, zero = parts[..., 0], parts[..., 1]
-        args += _memref(one) + _memref(zero) + _memref(chain)
-        args += _memref(torch.view_as_real(jacobian).flatten(-2))
-    if device.type == "cpu":
-        fn(*args)
-        return
-    lib = runtime(device.type)
-    with torch.cuda.device(device):
-        lib.mrlang_cuda_clear_error()
-        fn(*args)
-        error = lib.mrlang_cuda_last_error().decode()
-    if error:
-        raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
+        out += [one, zero, chain, torch.view_as_real(jacobian).flatten(-2)]
+    where = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+    with where:
+        call(fn, *fixed, *keep, tables.states, *out, kind=device.type)
 
 
 def _launches(wrt: tuple[str, ...], kind: str):

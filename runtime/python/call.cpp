@@ -62,7 +62,7 @@ public:
 /// What is asked of tensors, by name; made once.
 struct Names {
   PyObject *data_ptr, *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype,
-      *shape, *level;
+      *shape, *stride, *level;
 } names;
 
 /// Objects of PyTorch, handed over by `setup`.
@@ -379,6 +379,76 @@ PyObject *function(PyObject *name, PyObject *at) {
   return nullptr;
 }
 
+// --- a kernel called once -----------------------------------------------------------
+
+/// The words of a call as they are written, at most MAX_ARGS.
+struct Words {
+  int64_t a[MAX_ARGS];
+  int count = 0;
+
+  bool add(int64_t word) {
+    if (count == MAX_ARGS) {
+      PyErr_Format(PyExc_ValueError, "a kernel of more than %d arguments", MAX_ARGS);
+      return false;
+    }
+    a[count++] = word;
+    return true;
+  }
+  /// The numbers of a tuple.
+  bool add(const Ref &numbers) {
+    if (!numbers)
+      return false;
+    const Tuple all{numbers.get()};
+    const Py_ssize_t size = all.size(); // negative, with an exception, if not a tuple
+    for (Py_ssize_t i = 0; i < size; ++i)
+      if (!add(all.at<int64_t>(i)) || PyErr_Occurred())
+        return false;
+    return size >= 0;
+  }
+  /// An integer, or a tensor's memref: its address twice, 0, shape and strides.
+  bool add(PyObject *item) {
+    if (PyLong_Check(item))
+      return add(From<int64_t>::get(item)) && !PyErr_Occurred();
+    bool failed;
+    const int64_t at = address(item, failed);
+    return !failed && add(at) && add(at) && add(int64_t(0)) &&
+           add(Ref(PyObject_GetAttr(item, names.shape))) &&
+           add(Ref(PyObject_CallMethodObjArgs(item, names.stride, nullptr)));
+  }
+};
+
+/// kernel(function, clear, error, ...): a compiled kernel with these tensors
+/// and integers; the second and third are a card's error state, or 0.
+PyObject *kernel(PyObject *, PyObject *const *args, Py_ssize_t count) {
+  if (count < 3) {
+    PyErr_SetString(PyExc_TypeError, "takes a function and a card's error state");
+    return nullptr;
+  }
+  void *at[3];
+  for (int i = 0; i < 3; ++i) {
+    at[i] = PyLong_AsVoidPtr(args[i]);
+    if (PyErr_Occurred())
+      return nullptr;
+  }
+  Words words;
+  for (Py_ssize_t i = 3; i < count; ++i)
+    if (!words.add(args[i]))
+      return nullptr;
+  const Caller how =
+      caller(std::size_t(words.count), std::make_index_sequence<MAX_ARGS + 1>{});
+  Py_BEGIN_ALLOW_THREADS;
+  if (at[1])
+    reinterpret_cast<void (*)()>(at[1])();
+  how(at[0], words.a);
+  Py_END_ALLOW_THREADS;
+  const char *said = at[2] ? reinterpret_cast<const char *(*)()>(at[2])() : nullptr;
+  if (said && *said) {
+    PyErr_Format(PyExc_RuntimeError, "mrlang CUDA kernel failed: %s", said);
+    return nullptr;
+  }
+  return none();
+}
+
 // --- the type -----------------------------------------------------------------------
 
 struct Launch {
@@ -517,6 +587,8 @@ PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObj
 PyMethodDef functions[] = {
     python<setup>("setup", "setup(Tensor, empty, is_grad_enabled, transform, forward_ad)"),
     python<function>("function", "function(name, address): a function of a loaded library"),
+    {"kernel", method(kernel), METH_FASTCALL,
+     "kernel(address, clear, error, ...): a compiled kernel with these tensors and integers"},
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,
@@ -537,7 +609,7 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
       {&names.is_conj, "is_conj"},       {&names.is_neg, "is_neg"},
       {&names.get_device, "get_device"}, {&names.requires_grad, "requires_grad"},
       {&names.dtype, "dtype"},           {&names.shape, "shape"},
-      {&names.level, "_current_level"}};
+      {&names.stride, "stride"},         {&names.level, "_current_level"}};
   for (const auto &[to, name] : all)
     if (!(*to = PyUnicode_InternFromString(name)))
       return nullptr;

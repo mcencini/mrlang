@@ -94,6 +94,32 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
     )
 
 
+@functools.cache
+def _error_state(kind: str) -> tuple[int, int]:
+    """The addresses that clear and read a card's error; zeros on a CPU."""
+    if kind != "cuda":
+        return 0, 0
+    lib = runtime(kind)
+    return _address(lib.mrlang_cuda_clear_error), _address(lib.mrlang_cuda_last_error)
+
+
+def call(fn, *given, kind: str) -> None:
+    """A compiled kernel once, with these tensors and integers: for one whose
+    arguments differ from call to call."""
+    fast = extension()
+    if fast is not None and isinstance(fn, ctypes._CFuncPtr):
+        return fast.kernel(_address(fn), *_error_state(kind), *given)
+    words: list[int] = []
+    for g in given:
+        words += memref(g) if isinstance(g, torch.Tensor) else [g]
+    if kind == "cuda":
+        lib = runtime(kind)
+        lib.mrlang_cuda_clear_error()
+    fn(*map(ctypes.c_int64, words))
+    if kind == "cuda" and (error := lib.mrlang_cuda_last_error().decode()):
+        raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
+
+
 def function(name: str, fn):
     """``fn``, a function of a loaded library, without ctypes.  Its signature is
     the one of ``name`` in the list of runtime/python/call.cpp.  Where that

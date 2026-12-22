@@ -240,3 +240,27 @@ def test_a_launch_is_made_of_what_it_can_use():
             make(stages, *rest)
     with pytest.raises(TypeError):
         make()
+
+
+def test_a_kernel_called_once(device, monkeypatch):
+    """The simulation's kernels, whose tables and maps differ by call."""
+    T1 = torch.linspace(300, 1500, 5, device=device)
+    s = mr.MRF([10.0, 40.0, 20.0], 12.0, TI=20.0)
+
+    def run():
+        return s.derivatives("T1", "B1", T1=T1, T2=0.1 * T1, B1=0.001 * T1)
+
+    want = run()
+    assert run().equal(want)
+    monkeypatch.setattr(_call, "extension", lambda: None)
+    assert run().equal(want)
+
+
+def test_kernels_with_arguments_that_do_not_fit():
+    kernel = _call.extension().kernel
+    with pytest.raises(TypeError):
+        kernel(0)
+    with pytest.raises(ValueError, match="more than 160"):
+        kernel(0, 0, 0, *range(161))
+    with pytest.raises(AttributeError):
+        kernel(0, 0, 0, 1.5)
