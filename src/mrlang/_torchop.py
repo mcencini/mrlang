@@ -44,7 +44,7 @@ class TorchOp(Linop):
     @property
     def H(self) -> Linop:
         if "_H" not in self.__dict__:
-            other = object.__new__(TorchOp)
+            other = object.__new__(type(self))
             other.__dict__.update({k: v for k, v in self.__dict__.items() if k not in ("_N", "_plans")})
             other.adjoint = not self.adjoint
             other.ishape, other.oshape = self.oshape, self.ishape

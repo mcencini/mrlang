@@ -611,3 +611,42 @@ def test_parameter_fit_with_a_blochsim_model():
     x0 = op.initial(shape, T2=80.0)
     fit, M, E = _t2_fit("cpu", op, truth, x0, te)
     assert rel(M(fit), M(truth)) < 1e-3
+
+
+# --- priors -------------------------------------------------------------------
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("wavelet", ["haar", "db2", "db4"])
+def test_wavelet_is_orthogonal(device, wavelet):
+    g = torch.Generator().manual_seed(91)
+    shape = (3, 32, 24)
+    W = mr.Wavelet(shape, axes=(1, 2), levels=3, wavelet=wavelet)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    c = W(x)
+    assert abs(float(c.norm() / x.norm()) - 1) < 1e-5
+    assert rel(W.H(c), x) < 1e-5
+    smooth = torch.ones(shape, dtype=torch.complex64, device=device)
+    cs = W(smooth)
+    assert float(cs[:, :4, :3].norm() / cs.norm()) > 0.9999    # a constant lives in the coarsest band
+
+
+def test_wavelet_regularised_reconstruction_and_low_rank_threshold():
+    g = torch.Generator().manual_seed(92)
+    shape = (32, 32)
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, 32), torch.linspace(-1, 1, 32), indexing="ij")
+    truth = ((xx ** 2 + yy ** 2 < 0.5).float() + 0.5 * (xx.abs() < 0.3).float()).to(torch.complex64)
+    mask = (torch.rand(shape, generator=g) < 0.4).float()
+    mask[12:20, 12:20] = 1.0
+    A = mr.Multiply(mask) @ mr.FFT(shape, axes=(0, 1), centered=True)
+    y = A(truth)
+    W = mr.Wavelet(shape, levels=3, wavelet="haar")
+    # Synthesis form: solve for coefficients c with x = W^H c.
+    B = A @ W.H
+    c = mr.fista(lambda v: B.H(B(v)), B.H(y), lambda v, step: mr.soft_threshold(v, 0.02 * step), step=1.0, iters=150)
+    assert rel(W.H(c), truth) < 0.6 * rel(A.H(y), truth)
+
+    series = torch.randn(6, 1, 1, dtype=torch.complex64, generator=g) * torch.randn(1, 16, 16, dtype=torch.complex64, generator=g)
+    noisy = series + 0.05 * torch.randn(6, 16, 16, dtype=torch.complex64, generator=g)
+    den = mr.low_rank_threshold(noisy, 0.5, block=8)
+    assert rel(den, series) < rel(noisy, series)
+    assert rel(mr.low_rank_threshold(series, 0.0), series) < 1e-5
