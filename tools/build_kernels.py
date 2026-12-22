@@ -210,7 +210,7 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
     for group, sets in DERIVATIVES.items():
         for wrt in sets:
             for b1 in (True,) if group or 2 in wrt else (False, True):
-                for phased in (False, True):
+                for phased in (True,) if group == "profile" else (False, True):
                     for projected in (False, True):
                         for capacity in (0,) if kind == "cpu" else CAPACITIES:
                             form_ = epg_form(

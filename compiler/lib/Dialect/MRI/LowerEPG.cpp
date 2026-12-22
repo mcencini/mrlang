@@ -27,6 +27,8 @@
 //                                     _analytic_dephasing
 //   precession of the states          _layout_complex.hpp, relax
 //   damping of an order by diffusion  _epg_cpu.cpp, Damping
+//   rotation of a shaped pulse        _layout_complex.hpp, rotate_spinor and
+//                                     the table read in pulse
 //
 //===----------------------------------------------------------------------===//
 
@@ -272,6 +274,9 @@ private:
   void step(Pulse q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
             Value order);
   /// cos and sin of 2 pi b0 t, whole turns taken off first.
+  void rotateShaped(const Pulse &q, ArrayRef<Triple> before,
+                    SmallVectorImpl<Triple> &x);
+  void readShape(Value i, Value flags);
   std::pair<Value, Value> precession(Value t) {
     Value turns = m.mul(b0, t);
     Value half = m.select(
@@ -301,6 +306,7 @@ private:
   Value rate1, rate2, slope1, slope2, b1;
   Value b0, efficiency, rate3, slope3, diffusion;
   Value relax, turn, decay; // cells: { e1, e2, recovery, d1, d2 }, ...
+  Value shaped; // cells: the rotation of a shaped pulse, then its derivative
   Value spin, lapse;        // cos and sin of the precession; of a sample
   Value damp;               // CPU: { longitudinal, transverse } per order
                             // GPU: { exp(-b), exp(-2 b), exp(-b / 3) }
@@ -388,6 +394,7 @@ void Emitter::step(Pulse q, bool frame, bool zeroth,
       c[M] = m.sub(c[M], m.mul(q.lapse, a0[M]));
     }
   }
+  SmallVector<Triple> relaxed;
   for (int set = 0; set < sets; ++set) {
     Triple *y = &x[set * parts];
     bool recovers = zeroth && set == 0;
@@ -416,6 +423,10 @@ void Emitter::step(Pulse q, bool frame, bool zeroth,
     y[0][Z] = recovers ? m.mad(y[0][Z], q.e1, q.recovery) : m.mul(y[0][Z], q.e1);
 
     Triple before = y[0];
+    if (shaped) {
+      relaxed.push_back(before);
+      continue;
+    }
     for (int t = 0; t < parts; ++t) {
       Value d = m.sub(y[t][P], y[t][M]);
       Value u = m.mad(q.sh, d, m.mul(q.s, y[t][Z]));
@@ -435,6 +446,148 @@ void Emitter::step(Pulse q, bool frame, bool zeroth,
       y[t][Z] = z;
     }
   }
+  if (shaped)
+    rotateShaped(q, relaxed, x);
+}
+
+// The rotation a pair (a, b) names, kept as the nine numbers that differ
+// between voxels: a^2, b^2, a b, conj(a) b and |a|^2 - |b|^2.
+enum { AA = 0, BB = 2, AB = 4, CROSS = 6, KEEP = 8, SHAPED = 9 };
+
+/// The pair's rotation of one order, with F+ = x1 + i x0 in both transverse
+/// components and Z = x0 - i x1 over the two real sets.
+void Emitter::rotateShaped(const Pulse &q, ArrayRef<Triple> before,
+                           SmallVectorImpl<Triple> &x) {
+  using Pair = std::pair<Value, Value>;
+  auto times = [&](Pair u, Pair v) -> Pair {
+    return {m.sub(m.mul(u.first, v.first), m.mul(u.second, v.second)),
+            m.mad(u.first, v.second, m.mul(u.second, v.first))};
+  };
+  auto plus = [&](Pair u, Pair v) -> Pair {
+    return {m.add(u.first, v.first), m.add(u.second, v.second)};
+  };
+  auto minus = [&](Pair u, Pair v) -> Pair {
+    return {m.sub(u.first, v.first), m.sub(u.second, v.second)};
+  };
+  auto conj = [&](Pair u) -> Pair { return {u.first, m.neg(u.second)}; };
+  auto turned = [&](const Triple &imag, const Triple &real, int64_t from) {
+    auto entry = [&](int64_t at) -> Pair {
+      return {get(shaped, from + at), get(shaped, from + at + 1)};
+    };
+    Pair p{real[P], imag[P]}, n{real[M], imag[M]}, z{imag[Z], m.neg(real[Z])};
+    Pair aa = entry(AA), bb = entry(BB), ab = entry(AB), cross = entry(CROSS);
+    Value keep = get(shaped, from + KEEP);
+    Pair twice{m.add(z.first, z.first), m.add(z.second, z.second)};
+    Pair np = minus(minus(times(conj(aa), p), times(conj(bb), n)), times(conj(ab), twice));
+    Pair nm = minus(minus(times(aa, n), times(bb, p)), times(ab, twice));
+    Pair nz = plus(times(cross, p), times(conj(cross), n));
+    nz = {m.mad(keep, z.first, nz.first), m.mad(keep, z.second, nz.second)};
+    return std::pair<Triple, Triple>{{np.second, nm.second, nz.first},
+                                     {np.first, nm.first, m.neg(nz.second)}};
+  };
+  for (int t = 0; t < parts; ++t) {
+    auto [a, c] = turned(x[t], x[parts + t], 0);
+    if (t > 0 && wrt[t - 1] == B1) {
+      auto [da, dc] = turned(before[0], before[1], SHAPED);
+      for (int which : {P, M, Z}) {
+        a[which] = m.add(a[which], da[which]);
+        c[which] = m.add(c[which], dc[which]);
+      }
+    } else if (t > 0 && wrt[t - 1] == INVERSION) {
+      a[Z] = m.mad(q.inverted, before[0][Z], a[Z]);
+      c[Z] = m.mad(q.inverted, before[1][Z], c[Z]);
+    }
+    x[t] = a, x[parts + t] = c;
+  }
+}
+
+/// The rotation of pulse `i` at the voxel's flip, by cubic Hermite between
+/// the knots of its shape's table.
+void Emitter::readShape(Value i, Value flags) {
+  Value table3 = op.getProfile();
+  auto value = [&](int64_t j) { return m.splat(table(op.getPulseValues(), i, j)); };
+  auto branch = b.create<scf::IfOp>(loc, flag(flags, FIXED), true);
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToStart(branch.thenBlock());
+  for (int64_t at = 0; at < 2 * SHAPED; ++at)
+    set(shaped, m.cst(at == AA ? 1.0 : 0.0), at);
+  Value inverts = flag(flags, INVERT), cosine = value(2);
+  set(shaped, m.select(inverts, m.mul(cosine, efficiency), cosine), KEEP);
+  set(turn, m.select(inverts, cosine, m.cst(0.0)), 3);
+
+  b.setInsertionPointToStart(branch.elseBlock());
+  set(turn, m.cst(0.0), 3);
+  Value shape = asIndex(table(op.getPulseInts(), i, 5));
+  Value bins = b.create<memref::DimOp>(loc, table3, 1);
+  Value perRadian = value(8), flip = value(1);
+  Value at = m.mul(m.mul(flip, b1), perRadian);
+  Value last = asNumber(m.isub(bins, m.index(1)));
+  auto below = [&](Value x, Value y) {
+    return b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, x, y).getResult();
+  };
+  // Past the grid the table is held, and has no slope.
+  Value outside = below(last, at);
+  at = m.select(outside, last, at);
+  at = m.select(below(at, m.cst(0.0)), m.cst(0.0), at);
+  Value knot = b.create<arith::FPToSIOp>(loc, m.integer(), at);
+  Value top = b.create<arith::IndexCastOp>(loc, b.getI32Type(), m.isub(bins, m.index(2)));
+  if (m.lanes > 1)
+    top = b.create<vector::BroadcastOp>(loc, m.integer(), top);
+  knot = m.select(m.less(top, knot), top, knot);
+  Value u = m.sub(at, b.create<arith::SIToFPOp>(loc, m.number(), knot));
+  Value u2 = m.mul(u, u), u3 = m.mul(u2, u);
+  Value step = b.create<arith::DivFOp>(loc, m.cst(1.0), perRadian);
+  Value h01 = m.sub(m.mul(m.cst(3.0), u2), m.mul(m.cst(2.0), u3));
+  Value h00 = m.sub(m.cst(1.0), h01);
+  Value h11 = m.mul(m.sub(u3, u2), step);
+  Value h10 = m.mul(m.add(m.sub(u3, m.add(u2, u2)), u), step);
+  // By the flip angle.
+  Value d01 = m.mul(m.mul(m.cst(6.0), m.sub(u, u2)), perRadian);
+  Value d11 = m.sub(m.mul(m.cst(3.0), u2), m.add(u, u));
+  Value d10 = m.add(m.sub(d11, m.add(u, u)), m.cst(1.0));
+  Value zero = m.index(0);
+  auto entry = [&](int64_t j) -> Value {
+    if (m.lanes == 1)
+      return b.create<memref::LoadOp>(
+          loc, table3, ValueRange{shape, m.iadd(asIndex(knot), m.index(j / 8)), m.index(j % 8)});
+    Value offset = m.iadd(m.imul(knot, m.icst(8)), m.icst(int32_t(j)));
+    Value mask = b.create<arith::ConstantOp>(
+        loc, SplatElementsAttr::get(VectorType::get({m.lanes}, b.getI1Type()), true));
+    return b.create<vector::GatherOp>(loc, cast<VectorType>(m.number()), table3,
+                                      ValueRange{shape, zero, zero}, offset, mask,
+                                      m.cst(0.0));
+  };
+  SmallVector<Value> v, d;
+  for (int64_t c = 0; c < 4; ++c) {
+    Value near = entry(c), slope = entry(4 + c), far = entry(8 + c), slope1 = entry(12 + c);
+    v.push_back(m.mad(h00, near, m.mad(h10, slope, m.mad(h01, far, m.mul(h11, slope1)))));
+    Value dv = m.mad(d01, m.sub(far, near), m.mad(d10, slope, m.mul(d11, slope1)));
+    // Times the nominal flip: the derivative by B1.
+    d.push_back(m.select(outside, m.cst(0.0), m.mul(dv, flip)));
+  }
+  using Pair = std::pair<Value, Value>;
+  auto times = [&](Pair u, Pair w) -> Pair {
+    return {m.sub(m.mul(u.first, w.first), m.mul(u.second, w.second)),
+            m.mad(u.first, w.second, m.mul(u.second, w.first))};
+  };
+  Pair phase{value(5), m.neg(value(6))};
+  Pair a{v[0], v[1]}, da{d[0], d[1]};
+  Pair s = times({v[2], v[3]}, phase), ds = times({d[2], d[3]}, phase);
+  auto put = [&](int64_t at, Pair x) { set(shaped, x.first, at), set(shaped, x.second, at + 1); };
+  auto conj = [&](Pair x) -> Pair { return {x.first, m.neg(x.second)}; };
+  auto twice = [&](Pair x) -> Pair { return {m.add(x.first, x.first), m.add(x.second, x.second)}; };
+  auto sum = [&](Pair x, Pair y) -> Pair {
+    return {m.add(x.first, y.first), m.add(x.second, y.second)};
+  };
+  auto dot = [&](Pair x, Pair y) { return m.mad(x.first, y.first, m.mul(x.second, y.second)); };
+  put(AA, times(a, a)), put(BB, times(s, s)), put(AB, times(a, s));
+  put(CROSS, times(conj(a), s));
+  set(shaped, m.sub(dot(a, a), dot(s, s)), KEEP);
+  put(SHAPED + AA, twice(times(a, da))), put(SHAPED + BB, twice(times(s, ds)));
+  put(SHAPED + AB, sum(times(da, s), times(a, ds)));
+  put(SHAPED + CROSS, sum(times(conj(da), s), times(conj(a), ds)));
+  Value slope = m.sub(dot(a, da), dot(s, ds));
+  set(shaped, m.add(slope, slope), SHAPED + KEEP);
 }
 
 /// One pass per pulse from one buffer to the other: read each order where
@@ -752,6 +905,11 @@ void Emitter::run(Value voxelStart) {
   }
   if (op.getDiffusion())
     diffusion = gather(op.getDiffusion());
+  if (op.getProfile()) {
+    shaped = cell(2 * SHAPED);
+    for (int64_t i = 0; i < 2 * SHAPED; ++i)
+      set(shaped, m.cst(0.0), i);
+  }
 
   // The states: at rest, so that only the longitudinal zeroth order is one.
   int comps = sets * parts * 3;
@@ -854,7 +1012,10 @@ void Emitter::run(Value voxelStart) {
     Pulse q;
     q.e1 = get(relax, 0), q.e2 = get(relax, 1), q.recovery = get(relax, 2);
     q.d1 = get(relax, 3), q.d2 = get(relax, 4);
-    if (b1) {
+    if (shaped) {
+      when(flag(flags, NEW_FLIP), [&] { readShape(i, flags); });
+      q.inverted = get(turn, 3);
+    } else if (b1) {
       when(flag(flags, NEW_FLIP), [&] {
         auto branch = b.create<scf::IfOp>(loc, flag(flags, FIXED), true);
         OpBuilder::InsertionGuard guard(b);
@@ -882,7 +1043,8 @@ void Emitter::run(Value voxelStart) {
     } else {
       q.c = m.splat(value(2)), q.s = m.splat(value(3)), q.sh = m.splat(value(4));
     }
-    q.hs = m.mul(m.cst(0.5), q.s);
+    if (!shaped)
+      q.hs = m.mul(m.cst(0.5), q.s);
     q.dt = m.splat(value(0));
     if (sets == 2) {
       q.frameC = m.splat(value(5)), q.frameS = m.splat(value(6));
@@ -890,6 +1052,8 @@ void Emitter::run(Value voxelStart) {
         // The states fall behind the frame of the pulses, which is one more
         // turn of it.
         Value c = get(spin, 0), s = get(spin, 1);
+        if (shaped) // the frame stands still
+          q.frameC = m.cst(1.0), q.frameS = m.cst(0.0);
         Value cosine = m.sub(m.mul(q.frameC, c), m.mul(q.frameS, s));
         q.frameS = m.mad(q.frameS, c, m.mul(q.frameC, s));
         q.frameC = cosine;

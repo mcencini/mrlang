@@ -55,6 +55,7 @@ from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._solvers import admm, cg, fista, max_eig, soft_threshold
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
+from ._transition import PulseShape
 
 __all__ = [
     "LinearOperator",
@@ -96,6 +97,7 @@ __all__ = [
     "TorchFunction",
     "Train",
     "EPGSequence",
+    "PulseShape",
     "SequenceModel",
     "FSE",
     "MRF",

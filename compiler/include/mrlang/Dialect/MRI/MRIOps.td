@@ -229,6 +229,13 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     k0^2 D in 1/s, which damps order l by l^2 while longitudinal and by
     l^2 + l + 1/3 while transverse; it needs a row per change of order.
 
+    `profile` makes pulses the rotations of shaped ones at one place across
+    the slice: `profile[shape, knot]` holds the Cayley-Klein pair and its
+    derivative by the flip angle on an even grid of flips.  `pulse_ints[i, 5]`
+    is then the shape, the last value of `pulse_values[i]` the knots per
+    radian, and the states stay in one frame: the cos and sin of
+    `pulse_values` are those of the pulse phase itself.
+
     Outputs are interleaved complex: `signal[row, 2 v]` for a unit amplitude,
     and `jacobian[row, k, 2 v]`, multiplied by the voxel's amplitude and by
     `chain[k, v]` (the derivative of the property by the variable that is
@@ -245,6 +252,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$efficiency,
                        Optional<AnyMemRef>:$t2_prime,
                        Optional<AnyMemRef>:$diffusion,
+                       Optional<AnyMemRef>:$profile,
                        Index:$states, AnyMemRef:$signal,
                        Optional<AnyMemRef>:$amplitude_re,
                        Optional<AnyMemRef>:$amplitude_im,
@@ -257,7 +265,8 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `samples` `(` $sample_ints `,` $sample_times `,` $factors `)`
     `tissue` `(` $t1 `,` $t2 (`,` $b1^)? `)`
     (`field` `(` $b0^ `,` $efficiency `,` $t2_prime `)`)?
-    (`diffusion` `(` $diffusion^ `)`)? `states` `(` $states `)`
+    (`diffusion` `(` $diffusion^ `)`)?
+    (`profile` `(` $profile^ `)`)? `states` `(` $states `)`
     `signal` `(` $signal `)`
     (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?
     attr-dict `:` type(operands)

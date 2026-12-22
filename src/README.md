@@ -156,6 +156,12 @@ respect to the tissue are computed next to the signal: T1, T2, B1, B0,
 not named are not computed. Diffusion needs the sequence's
 `crusher_dephasing_rad` and `voxel_size_m`.
 
+A pulse with an envelope is simulated as what that envelope does across the
+slice, at the voxel's own B1, and the signal is the mean over the slice:
+
+    seq = mr.MRF(flip, TR=12.0, TI=20.0, shape=mr.PulseShape.sinc(2.0),
+                 slice_samples=21)
+
 The Jacobian of a compiled model is one small matrix per voxel, so
 `J.H @ E.N @ J` is a single kernel. When those matrices do not fit in half of
 the free memory (less the headroom), the products are simulated in chunks of
@@ -166,8 +172,8 @@ grow. It needs a reasonable start; `mr.varpro(M, images, x0)` fits
 reconstructed images voxel by voxel with the amplitude in closed form and is
 a good way to get one.
 
-Limits: at most 24 orders on a CUDA card (no limit on the CPU); no flow,
-exchange or slice profiles; no derivatives with respect to the
+Limits: at most 24 orders on a CUDA card (no limit on the CPU); no flow
+or exchange; no diffusion together with shaped pulses; no derivatives with respect to the
 sequence, and no second derivatives. BlochSim covers those and can be used
 through `mr.SignalModel`.
 

@@ -3,6 +3,7 @@
 The reference is a textbook extended phase graph written out below in complex
 double precision, differentiated by PyTorch, and BlochSim where installed."""
 
+import dataclasses
 import math
 
 import mrlang as mr
@@ -368,6 +369,97 @@ def test_blochsim_gives_the_same_field_and_diffusion(which):
     M = ours.operator((n,), *names, known=known)
     x = M.initial(1.0, T1=T1, T2=T2, D=maps["D"], B1=maps["B1"])
     got = M._simulate(x, True)
+    for k in range(len(names)):
+        assert rel(got[:, k], J[:, k]) < 3e-5
+
+
+def lopsided(samples=80):
+    """A slice-selective envelope with nothing symmetric about it."""
+    t = torch.linspace(-1, 1, samples, dtype=torch.float64)
+    shape = torch.sinc(2 * t) * (1 + 0.4 * t) * torch.exp(1j * (0.5 * t + 0.8 * t**2))
+    return mr.PulseShape(shape, 2e-5, 2500.0)
+
+
+def test_a_short_block_is_a_hard_pulse():
+    T1, T2, B1 = tissue(9)
+    B0 = torch.linspace(-90, 130, 9)
+    phases = torch.arange(30) ** 2 * 58.5 % 360
+    flips = torch.linspace(5, 70, 30)
+    block = mr.PulseShape(torch.ones(4), 1e-6)
+    for TR in (12.0, torch.linspace(9, 14, 30)):
+        plain, shaped = (
+            mr.MRF(flips, TR, TI=20.0, phases=phases, shape=s) for s in (None, block)
+        )
+        for more in ({}, {"B0": B0}):
+            assert rel(shaped(T1, T2, B1, **more), plain(T1, T2, B1, **more)) < 2e-6
+
+
+def test_a_slice_is_the_mean_of_its_places():
+    T1, T2, B1 = tissue(9)
+    args = dict(flip=[30.0, 60.0, 45.0], TR=12.0, shape=mr.PulseShape.sinc(2.0))
+    whole = mr.MRF(**args, slice_samples=3, slice_extent=1.2)
+    parts = []
+    for p in (-0.6, 0.0, 0.6):
+        t = whole.train().tables(10, 1j, positions=torch.tensor([p]))
+        y = torch.empty((3, 9), dtype=torch.complex64)
+        mr._epg.simulate(t, {"T1": T1, "T2": T2, "B1": B1}, y)
+        parts.append(y)
+    assert rel(whole(T1, T2, B1), sum(parts) / 3) < 1e-6
+    assert rel(whole(T1, T2, B1), parts[1]) > 0.05
+
+
+def test_shaped_pulses_are_checked():
+    with pytest.raises(ValueError, match="integrates to nothing"):
+        shape = mr.PulseShape(torch.tensor([1.0, -1.0]), 1e-5)
+        mr.MRF([10.0], 10.0, shape=shape).tables  # noqa: B018
+    with pytest.raises(ValueError, match="full turn"):
+        mr.Train().pulse(7.0, 0.0, lopsided())
+    with pytest.raises(NotImplementedError, match="diffusion"):
+        s = mr.MRF([10.0], 10.0, shape=lopsided(), **GEOMETRY)
+        s(T1=1000.0, T2=80.0, D=1.0)
+
+
+@pytest.mark.parametrize("which", ["fse", "mrf", "mrf-lengths"])
+@pytest.mark.parametrize("places", [1, 7])
+def test_blochsim_gives_the_same_slice(which, places):
+    pytest.importorskip("blochsim")
+    models = pytest.importorskip("blochsim.models")
+    operators = pytest.importorskip("blochsim.operators")
+    shape = lopsided()
+    rf = dict(
+        waveform=shape.waveform, dwell_s=shape.dwell_s, bandwidth_hz=shape.bandwidth_hz
+    )
+
+    class Excitation(operators.Excitation):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **rf, slice_samples=places, **kwargs)
+
+    class Refocusing(operators.CrushedRefocusing):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **rf, **kwargs)
+
+    n, flips = 11, 60 * torch.rand(30, generator=gen(5))
+    maps = {"B0": torch.linspace(-60, 90, n), "B1": torch.linspace(0.7, 1.2, n)}
+    if which == "fse":
+        base, more = models.FSEModel, dict(excitation=Excitation, refocusing=Refocusing)
+        args = dict(flip=flips[:12] + 100, ESP=8.0, TR=900.0)
+        ours = mr.FSE(**args, shape=shape, exc_shape=shape, slice_samples=places)
+    else:
+        base, more = models.MRFModel, dict(excitation=Excitation)
+        TR = 12.0 if which == "mrf" else 9 + 4 * torch.rand(30, generator=gen(3))
+        args = dict(flip=flips, TR=TR, TI=20.0)
+        ours = mr.MRF(**args, shape=shape, slice_samples=places)
+
+    class Theirs(base):
+        handlers = dataclasses.replace(base.handlers, **more)
+
+    theirs = Theirs(**args)
+    T1, T2, _ = tissue(n)
+    assert rel(ours(T1, T2, **maps), theirs(T1=T1, T2=T2, **maps).T) < 5e-6
+    names = ("T1", "T2", "B1", "B0")
+    J = theirs.jacobian(*names, T1=T1, T2=T2, **maps).permute(2, 1, 0)
+    M = ours.operator((n,), *names)
+    got = M._simulate(M.initial(1.0, T1=T1, T2=T2, **maps), True)
     for k in range(len(names)):
         assert rel(got[:, k], J[:, k]) < 3e-5
 

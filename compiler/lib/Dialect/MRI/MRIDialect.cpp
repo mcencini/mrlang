@@ -379,6 +379,9 @@ LogicalResult EPGOp::verify() {
   }
   if (getB0() && !getB1())
     return emitOpError("`field` needs a B1 map");
+  if (getProfile() && (!getB0() || !getPhased() || getDiffusion()))
+    return emitOpError("`profile` needs `field` and `phased`, and takes no "
+                       "`diffusion`");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");
@@ -401,6 +404,7 @@ LogicalResult EPGOp::verify() {
       (getB0() && (failed(check(getB0(), 1, real, "b0")) ||
                    failed(check(getEfficiency(), 1, real, "efficiency")) ||
                    failed(check(getT2Prime(), 1, real, "t2_prime")))) ||
+      (getProfile() && failed(check(getProfile(), 3, real, "profile"))) ||
       (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))))
     return failure();
   if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||

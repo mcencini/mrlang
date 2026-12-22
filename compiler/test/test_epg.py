@@ -70,12 +70,14 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
         assert (got - want).norm() < 2e-6 * want.norm()
 
 
-@pytest.mark.parametrize("name", ["B0", "D"])
+@pytest.mark.parametrize("name", ["B0", "D", "shape"])
 @pytest.mark.parametrize("steady", [False, True])
 def test_registers_and_vectors_agree_with_a_field(card_version, name, steady):
     n = 19
     geometry = dict(crusher_dephasing_rad=12.0, voxel_size_m=1e-3)
     lengths = 12.0 if steady else torch.linspace(9, 14, 30)
+    if name == "shape":
+        geometry = dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
     s = mr.MRF(torch.linspace(5, 70, 30), lengths, TI=20.0, **geometry)
     maps = {
         "T1": torch.linspace(300, 3000, n),
@@ -119,6 +121,10 @@ def test_ill_formed_simulations_are_refused(tmp_path):
     ):
         with pytest.raises(_compile.CompileError, match=message):
             run(good.replace(old, new))
+    shaped = _epg.epg_form((1,), True, True, False, 0, "profile")
+    run(shaped)
+    with pytest.raises(_compile.CompileError, match="takes no"):
+        run(shaped.replace("phased, ", ""))
     without = _epg.epg_form((1,), False, False, False, 0)
     with pytest.raises(_compile.CompileError, match="needs a B1 map"):
         run(without.replace("array<i64: 1>", "array<i64: 2>"))

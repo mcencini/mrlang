@@ -26,6 +26,7 @@ from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._stream import _SETTINGS, free_memory
 from ._torchop import TorchOp
+from ._transition import PulseShape, slice_positions
 
 # Times enter the kernels as rates, and air is often exactly zero in a map: its
 # infinite rate over an interval of zero would be NaN in every sample.  A
@@ -51,6 +52,9 @@ class EPGSequence:
     raise it until the signal stops changing.  Diffusion needs the geometry of
     the gradient that makes one order: ``crusher_dephasing_rad``, the phase it
     winds across a voxel of ``voxel_size_m``.
+
+    Pulses with a ``mr.PulseShape`` are followed at ``slice_samples`` places
+    over ``slice_extent`` slice thicknesses, and the signal is their mean.
     """
 
     #: What every sample is multiplied by (the receiver's phase).
@@ -63,8 +67,11 @@ class EPGSequence:
         states: int = 10,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
+        slice_samples: int = 1,
+        slice_extent: float = 2.0,
     ) -> None:
         self._train, self.states = train, int(states)
+        self.slice_samples, self.slice_extent = int(slice_samples), slice_extent
         self.crusher_dephasing_rad = float(crusher_dephasing_rad)
         self.voxel_size_m = voxel_size_m
 
@@ -76,8 +83,16 @@ class EPGSequence:
     @property
     def tables(self) -> Tables:
         if "_tables" not in self.__dict__:
-            self._tables = self.train().tables(self.states, self.receiver)
+            self._tables = self._make_tables()
         return self._tables
+
+    def _make_tables(self, **kind) -> Tables:
+        return self.train().tables(
+            self.states,
+            self.receiver,
+            positions=slice_positions(self.slice_samples, self.slice_extent),
+            **kind,
+        )
 
     def tables_for(self, kind: str) -> Tables:
         """The tables for tissue of a kind (see ``simulation_kind``)."""
@@ -85,9 +100,7 @@ class EPGSequence:
             return self.tables
         cache = self.__dict__.setdefault("_tables_for", {})
         if kind not in cache:
-            cache[kind] = self.train().tables(
-                self.states, self.receiver, field=True, diffusion=kind == "diffusion"
-            )
+            cache[kind] = self._make_tables(field=True, diffusion=kind == "diffusion")
         return cache[kind]
 
     @property
@@ -455,7 +468,9 @@ class FSE(EPGSequence):
     """Fast spin echo: an excitation and refocusing pulses between crushers,
     one sample per echo.  The arguments are those of BlochSim's ``FSEModel``:
     ``flip`` (degrees, one per echo), ``ESP`` and ``TR`` in ms, ``phases`` of
-    the refocusing pulses.  The last of ``repetitions`` trains is recorded."""
+    the refocusing pulses.  The last of ``repetitions`` trains is recorded.
+    ``exc_shape`` and ``shape`` are the envelopes of the excitation and the
+    refocusing pulses (``mr.PulseShape``)."""
 
     def __init__(
         self,
@@ -470,12 +485,20 @@ class FSE(EPGSequence):
         repetitions: int = 2,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
+        exc_shape: PulseShape | None = None,
+        shape: PulseShape | None = None,
+        slice_samples: int = 1,
+        slice_extent: float = 2.0,
     ) -> None:
         super().__init__(
             states=states,
             crusher_dephasing_rad=crusher_dephasing_rad,
             voxel_size_m=voxel_size_m,
+            slice_samples=slice_samples,
+            slice_extent=slice_extent,
         )
+        self.shape = shape
+        self.exc_shape = exc_shape
         flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
         self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
         self.ESP, self.TR = float(ESP), float(TR)
@@ -484,9 +507,12 @@ class FSE(EPGSequence):
 
     def train(self) -> Train:
         half = 0.5e-3 * self.ESP
-        t = Train().pulse(math.radians(self.exc_flip), math.radians(self.exc_phase))
+        t = Train().pulse(
+            math.radians(self.exc_flip), math.radians(self.exc_phase), self.exc_shape
+        )
         for flip, phase in zip(self.flip, self.phases, strict=True):
-            t.wait(half).dephase().pulse(math.radians(flip), math.radians(phase))
+            t.wait(half).dephase()
+            t.pulse(math.radians(flip), math.radians(phase), self.shape)
             t.dephase().wait(half).sample(math.radians(phase))
         t.wait(1e-3 * self.TR - 2 * half * len(self.flip))
         return t.repeat(self.repetitions)
@@ -495,7 +521,8 @@ class FSE(EPGSequence):
 class MRF(EPGSequence):
     """Fingerprinting with an unbalanced SSFP train after an inversion, one
     sample per pulse.  The arguments are those of BlochSim's ``MRFModel``:
-    ``flip`` and ``phases`` in degrees, ``TR`` and ``TI`` in ms."""
+    ``flip`` and ``phases`` in degrees, ``TR`` and ``TI`` in ms; ``shape`` is
+    the envelope of the pulses (``mr.PulseShape``)."""
 
     receiver = 1j
 
@@ -511,12 +538,18 @@ class MRF(EPGSequence):
         repetitions: int = 1,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
+        shape: PulseShape | None = None,
+        slice_samples: int = 1,
+        slice_extent: float = 2.0,
     ) -> None:
         super().__init__(
             states=states,
             crusher_dephasing_rad=crusher_dephasing_rad,
             voxel_size_m=voxel_size_m,
+            slice_samples=slice_samples,
+            slice_extent=slice_extent,
         )
+        self.shape = shape
         flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
         self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
         self.TR, self.TI = _per_pulse(TR, len(flips), "TR"), float(TI)
@@ -526,6 +559,6 @@ class MRF(EPGSequence):
     def train(self) -> Train:
         t = Train().invert(self.inv_efficiency).wait(1e-3 * self.TI)
         for flip, phase, TR in zip(self.flip, self.phases, self.TR, strict=True):
-            t.pulse(math.radians(flip), math.radians(phase))
+            t.pulse(math.radians(flip), math.radians(phase), self.shape)
             t.sample(math.radians(phase)).dephase().wait(1e-3 * TR)
         return t.repeat(self.repetitions)
