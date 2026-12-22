@@ -48,6 +48,11 @@ def plain(v) -> float:
     return float(v.detach()) if isinstance(v, torch.Tensor) else float(v)
 
 
+def constant(v: torch.Tensor) -> torch.Tensor:
+    """The values, without what is recorded about them."""
+    return fwAD.unpack_dual(v).primal.detach()
+
+
 def _contiguous(g: torch.Tensor) -> torch.Tensor:
     return g.resolve_conj().contiguous()
 
@@ -128,4 +133,119 @@ class Linearized:
             w = torch.zeros_like(self.value, requires_grad=True)
             (back,) = torch.autograd.grad(self.value, self.point, w, create_graph=True)
             (out,) = torch.autograd.grad(back, w, v)
+        return out
+
+
+# --- operators whose weights are differentiated ----------------------------------
+
+
+def live(op) -> bool:
+    """Whether a derivative can reach something ``op`` is made of: the
+    operator was built from a tensor that requires one."""
+    if "_live" in op.__dict__ or "_written" in op.__dict__:
+        return True
+    parts = getattr(op, "factors", None) or [t for _, t in getattr(op, "terms", ())]
+    inner = op.__dict__.get("op")
+    return any(live(p) for p in parts) or (inner is not None and live(inner))
+
+
+def remember(op, kind: str, parts: list):
+    """Keep with ``op`` the ``"product"`` or ``"sum"`` it was written as,
+    where that has live parts.  Kernels run on what it was simplified to
+    (``C^H C`` as one array, a Toeplitz function), which no longer knows them."""
+    ops = [t for _, t in parts] if kind == "sum" else parts
+    if any(live(p) for p in ops) and not any(p is op for p in ops):
+        op._written = kind, parts
+    return op
+
+
+def remember_adjoint(adjoint, op):
+    """What ``op`` was written as, for its adjoint."""
+    if "_written" in op.__dict__:
+        kind, parts = op._written
+        if kind == "sum":
+            parts = [(complex(a).conjugate(), t.H) for a, t in parts]
+        else:
+            parts = [t.H for t in reversed(parts)]
+        remember(adjoint, kind, parts)
+    return adjoint
+
+
+def apply_live(op, x: torch.Tensor) -> torch.Tensor:
+    """``op(x)`` recorded for derivatives with respect to the weights too.
+    Every live factor is a step of its own; what is between them runs
+    compiled."""
+    if "_written" in op.__dict__:
+        kind, parts = op._written
+        if kind == "sum":
+            out = [a * t(x) for a, t in parts]
+            return sum(out[1:], start=out[0])
+        for part in reversed(parts):
+            x = part(x)
+        return x
+    if hasattr(op, "_apply_live"):
+        return op._apply_live(x, False)
+    inner = op.__dict__.get("op")
+    if inner is not None:
+        return inner._apply_live(x, True)
+    if hasattr(op, "factors"):
+        for part in reversed(op.factors):
+            x = part(x)
+        return x
+    return op._apply_native(x, lambda t, v, out=None: t(v))
+
+
+class Samples(torch.autograd.Function):
+    """The non-uniform transform, differentiable in the trajectory as well:
+    the derivative of ``exp(-2 pi i k . r / N)`` along ``k_d`` is a transform
+    of the image times ``-2 pi i r_d / N_d``.  (BART and bartorch keep the
+    trajectory constant.)"""
+
+    @staticmethod
+    def forward(ctx, x, traj, op, adjoint: bool):
+        ctx.op, ctx.adjoint = op, adjoint
+        ctx.set_materialize_grads(False)
+        out = op._plain(x, adjoint)
+        # The derivative along the trajectory needs the image, in forward
+        # mode, and the samples of the adjoint, in backward mode.
+        ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
+        return out
+
+    @staticmethod
+    def _moved(op, image, d):
+        """The derivative of the samples along coordinate ``d``."""
+        return op._plain(image * op._ramp(d), False)
+
+    @classmethod
+    @once_differentiable
+    def backward(cls, ctx, g):
+        if g is None:
+            return None, None, None, None
+        op, (x,), adjoint = ctx.op, ctx.saved_tensors, ctx.adjoint
+        dx = dk = None
+        if ctx.needs_input_grad[0]:
+            dx = op._plain(g, not adjoint)
+        if ctx.needs_input_grad[1]:
+            # Re <g, dF x> forward; Re <g, dF^H y> = Re <dF g, y> adjoint.
+            image, samples = (g, x) if adjoint else (x, g)
+            parts = []
+            for d in range(len(op.spatial)):
+                part = (samples.conj() * cls._moved(op, image, d)).real
+                parts.append(part.reshape(-1, *op.samples).sum(0))
+            dk = torch.stack(parts, -1).to(op.traj.dtype)
+        return dx, dk, None, None
+
+    @classmethod
+    def jvp(cls, ctx, dx, dk, *_):
+        op, (x,), out = ctx.op, ctx.saved_tensors, None
+        if dx is not None:
+            out = op._plain(dx, ctx.adjoint)
+        if dk is not None:
+            for d in range(len(op.spatial)):
+                if ctx.adjoint:
+                    part = op._plain(x * dk[..., d], True) * op._ramp(d).conj()
+                else:
+                    part = cls._moved(op, x, d) * dk[..., d]
+                out = part if out is None else out + part
         return out

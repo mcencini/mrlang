@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import total
+from ._autograd import Samples, constant, recorded, remember
 from ._linop import (
     _DERIVED,
     FFT,
@@ -396,6 +397,11 @@ class NUFFT(LinearOperator):
             raise ValueError(
                 f"a trajectory {tuple(traj.shape)} does not sample an image of shape {tuple(image_shape)}"  # noqa: E501
             )
+        #: What a derivative was asked for of: trajectory, weights, basis.
+        given = (traj, weights, basis)
+        if any(recorded(v) for v in given if v is not None):
+            self._live = given
+            traj, weights, basis = (v if v is None else constant(v) for v in given)
         self.traj = traj
         self.spatial = tuple(image_shape[-ndim:])
         #: What is transformed together; with a basis, one coefficient of it.
@@ -462,7 +468,7 @@ class NUFFT(LinearOperator):
             if self.adjoint or not self.toeplitz:
                 self._N = self.H @ self
             else:
-                self._N = self._toeplitz()
+                self._N = remember(self._toeplitz(), "product", [self.H, self])
         return self._N
 
     def _toeplitz(self) -> LinearOperator:
@@ -725,6 +731,45 @@ class NUFFT(LinearOperator):
                 f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}"  # noqa: E501
             )
         return self._transform(x) if self.basis is None else self._expand(x)
+
+    def _plain(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        """The transform alone, scaled, for one coefficient of a basis."""
+        batch = math.prod(self.batch)
+        shape = (*self.batch, *(self.spatial if adjoint else self.samples))
+        out = torch.empty(shape, dtype=torch.complex64, device=x.device)
+        x = x.resolve_conj().contiguous()
+        self._points.run(adjoint, batch, *((out, x) if adjoint else (x, out)))
+        return out.mul_(1.0 / math.sqrt(math.prod(self.spatial)))
+
+    def _ramp(self, d: int) -> torch.Tensor:
+        """``-2 pi i r_d / N_d`` over the image, for coordinate ``d`` of the
+        trajectory, the first of which is along the image's last axis."""
+        axis = len(self.spatial) - 1 - d
+        n = self.spatial[axis]
+        r = torch.arange(n, device=self.traj.device, dtype=torch.float32) - n // 2
+        return (-2j * math.pi / n * r).reshape(n, *(1,) * d)
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        """``_transform`` and ``_expand``, recorded."""
+        traj, weights, basis = self._live
+        device, axis = self.traj.device, len(self.batch)
+        w = None if weights is None else torch.broadcast_to(weights.to(device), self.samples)  # fmt: skip # noqa: E501
+        if self.adjoint and w is not None:
+            x = x * w.conj()
+        if basis is None:
+            y = Samples.apply(x, traj, self, self.adjoint)
+        else:
+            frames = (basis.shape[1], *(1,) * (len(self.samples) - 1))
+            rows = [row.reshape(frames) for row in basis.to(device)]
+            if self.adjoint:
+                parts = [Samples.apply(x * r.conj(), traj, self, True) for r in rows]
+                y = torch.stack(parts, axis)
+            else:
+                y = sum(
+                    r * Samples.apply(x.select(axis, a), traj, self, False)
+                    for a, r in enumerate(rows)
+                )
+        return y if self.adjoint or w is None else y * w
 
     def _expand(self, x: torch.Tensor) -> torch.Tensor:
         """With a basis: one coefficient at a time through the transform."""

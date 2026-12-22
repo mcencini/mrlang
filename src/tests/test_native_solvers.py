@@ -465,3 +465,112 @@ def test_the_arrays_of_a_program_can_be_replaced(device):
     system = _native.System(ctypes.pointer(program.struct()), None, 0, 0.0, 1.0, -1, 0)
     _native._launch("cg", pool, ctypes.byref(system), b.numel(), 0, 0.0, 200, 5)
     assert rel(pool.buffers[0], b / (second.abs() ** 2 + 1)) < 1e-4
+
+
+# --- what an operator is made of -------------------------------------------------
+
+
+def ingredients(device):
+    """A tensor, the operator made from it, and the operator's input shape."""
+    shape = (12, 10)
+    maps, basis = cplx(3, *shape, seed=1), cplx(2, 4, seed=6)
+    mask = (cplx(*shape, seed=2).real > -0.3).float()
+    g = torch.Generator().manual_seed(1)
+    traj = (torch.rand(60, 2, generator=g) - 0.5) * torch.tensor([9.0, 11.0])
+    density = torch.rand(60, generator=g)
+    maps, basis, mask, traj, density = (
+        t.to(device) for t in (maps, basis, mask, traj, density)
+    )
+    fine = {"tolerance": 1e-6} if device == "cpu" else {"tolerance": 1e-5}
+    C = mr.Coils
+    return {
+        "maps": (maps, lambda m: mr.Sense(m, mask=mask), shape),
+        "mask": (mask, lambda m: mr.Sense(maps, mask=m), shape),
+        "basis": (basis, lambda B: mr.Sense(maps, basis=B), (2, *shape)),
+        "kernel": (
+            cplx(3, 3, seed=4).to(device),
+            lambda k: mr.Convolve(k, shape, (-2, -1)),
+            shape,
+        ),
+        "sum": (maps, lambda m: 2.0 * C(m, shape) - C(maps, shape), shape),
+        "stack": (maps, lambda m: mr.stack([C(m, shape), C(maps, shape)]), shape),
+        "trajectory": (traj, lambda k: mr.Sense(maps, traj=k, **fine), shape),
+        "density": (
+            density,
+            lambda w: mr.Sense(maps, traj=traj, weights=w, **fine),
+            shape,
+        ),
+        "maps, radial": (maps, lambda m: mr.Sense(m, traj=traj, **fine), shape),
+        "basis, radial": (
+            basis,
+            lambda B: mr.Sense(maps, traj=traj.view(4, 15, 2), basis=B, **fine),
+            (2, *shape),
+        ),
+    }
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", list(ingredients("cpu")))
+@pytest.mark.parametrize("part", ["A", "A.H", "A.N", "2 A.N + 1"])
+def test_gradients_of_what_an_operator_is_made_of(device, name, part):
+    t, make, shape = ingredients(device)[name]
+    x = cplx(*shape, seed=3).to(device)
+
+    def f(t):
+        A = make(t)
+        if part == "A.H":
+            return A.H(cplx(*A.oshape, seed=5).to(device))
+        op = {"A": A, "A.N": A.N}.get(part) or 2.0 * A.N + mr.Identity(A.ishape)
+        return op(x)
+
+    d = cplx(*t.shape, seed=9).to(device)
+    d = d if t.is_complex() else d.real
+    d, e = d / d.abs().max(), 1e-2
+    with torch.no_grad():
+        plain, along = f(t), (f(t + e * d) - f(t - e * d)) / (2 * e)
+    leaf = t.clone().requires_grad_()
+    y = f(leaf)
+    assert rel(y.detach(), plain) < 1e-4  # gridding against its Toeplitz form
+    c = cplx(*y.shape, seed=7).to(device)
+    (g,) = torch.autograd.grad((c.conj() * y).sum().real, leaf)
+    want = (c.conj() * along).sum().real
+    assert abs((g.conj() * d).sum().real - want) < 1e-2 * abs(want)
+    with fwAD.dual_level():
+        out = fwAD.unpack_dual(f(fwAD.make_dual(t, d))).tangent
+        assert rel(out, along) < 5e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("solver", ["cg", "fista", "admm", "block"])
+@pytest.mark.parametrize("name", ["maps", "trajectory"])
+def test_solvers_reach_the_coil_maps_and_the_trajectory(device, solver, name):
+    t, make, shape = ingredients(device)[name]
+    y = make(t)(cplx(*shape, seed=3).to(device))
+    c = cplx(*shape, seed=7).to(device)
+
+    def loss(t):
+        A = make(t)
+        b = A.H(y)
+        if solver == "cg":
+            x = mr.cg(A.N, b, lam=0.5, iters=60, tol=1e-6, check=1)
+        elif solver == "fista":
+            x = mr.fista(A.N, b, P.L2(0.5), step=0.05, iters=400)
+        elif solver == "admm":
+            how = {"rho": 2.0, "iters": 300, "cg_iters": 30, "cg_tol": 1e-6}
+            x = mr.admm(A.N, b, P.TotalVariation((-2, -1), 0.05), **how)
+        else:
+            block = mr.ADMMBlock(P.L2(0.5), cg_iters=30, cg_tol=1e-6)
+            state = block.start(A.N, b)
+            for _ in range(3):
+                state = block(state, A.N)
+            x = block.output(state)
+        return (c.conj() * x).sum().real
+
+    leaf = t.clone().requires_grad_()
+    (g,) = torch.autograd.grad(loss(leaf), leaf)
+    d = cplx(*t.shape, seed=9).to(device)
+    d = d if t.is_complex() else d.real
+    d, e = d / d.abs().max(), 1e-2
+    with torch.no_grad():
+        want = (loss(t + e * d) - loss(t - e * d)) / (2 * e)
+    assert abs((g.conj() * d).sum().real - want) < 2e-2 * abs(want)

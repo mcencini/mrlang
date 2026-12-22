@@ -30,6 +30,7 @@ from ._autograd import (
     Linearized,
     ProximalSolution,
     Solution,
+    live,
     plain,
     recorded,
     tracked,
@@ -68,13 +69,14 @@ def cg(
 
     The loop is C++ (``runtime/solvers.h``); operators without a compiled form
     are called back in Python.  The result is differentiable in ``b``, in
-    ``lam``, and in what a function ``normal`` depends on.  The gradient is
-    that of the solution of the system, not of the iterations: it takes one
-    more solve with the same settings, stores no iterates, and is as accurate
-    as the two solves have converged.  ``x0`` gets no gradient, and there are
+    ``lam``, and in what ``normal`` depends on (coil maps, a trajectory, ...).
+    The gradient is that of the solution of the system, not of the
+    iterations: it takes one more solve with the same settings, stores no
+    iterates, and is as accurate as the two solves have converged.
+    ``x0`` gets no gradient, and there are
     no second derivatives.
     """
-    moves = torch.is_grad_enabled() and not isinstance(normal, LinearOperator)
+    moves = torch.is_grad_enabled() and _moves(normal)
     given = plain(lam)
     settings = {"iters": iters, "tol": tol, "check": check}
     with torch.no_grad():
@@ -94,7 +96,7 @@ def cg(
 def _penalised(normal, b, G, rho, x0, settings) -> torch.Tensor:
     """ADMM's linear system, ``(N + rho sum_j G_j^H G_j) x = b``, differentiable
     in ``b``, in ``rho`` and in what a function ``normal`` depends on."""
-    moves = torch.is_grad_enabled() and not isinstance(normal, LinearOperator)
+    moves = torch.is_grad_enabled() and _moves(normal)
     value, identities = plain(rho), sum(g is None for g in G)
     terms = [g.N for g in G if g is not None]
     if isinstance(normal, LinearOperator):
@@ -117,6 +119,11 @@ def _penalised(normal, b, G, rho, x0, settings) -> torch.Tensor:
     if tracked(rho):
         source = source - rho * sum((t(x) for t in terms), start=identities * x)
     return Solution.apply(source, x, solve) if tracked(source) else x
+
+
+def _moves(normal) -> bool:
+    """Whether a derivative may reach something ``normal`` is made of."""
+    return not isinstance(normal, LinearOperator) or live(normal)
 
 
 def _source(normal, b, x, moves: bool) -> torch.Tensor:
@@ -277,9 +284,10 @@ def fista(
       ``x``.
 
     The result is differentiable, backward and forward, in ``b``, in a
-    prior's weight, and in what a function ``normal`` or a prior of one's own
-    depends on.  The gradient is that of the converged solution and takes one
-    more run of as many iterations; no iterates are stored.  For the gradient
+    prior's weight, and in what ``normal`` (coil maps, a trajectory, ...) or a
+    prior of one's own depends on.  The gradient is that of the converged
+    solution and takes one more run of as many iterations; no iterates are
+    stored.  For the gradient
     of a few iterations as they were run, use ``mr.FISTABlock``.  While
     gradients are enabled, a function is applied once more at the solution, to
     see whether it depends on something that needs one.
@@ -351,7 +359,7 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     if hasattr(prior, "_steady"):
         prior = prior._steady()
     prox = getattr(prior, "prox", prior)
-    moves = not isinstance(normal, LinearOperator)
+    moves = _moves(normal)
     source = _source(normal, b, x, moves)
     x = x.detach()
 
@@ -492,9 +500,10 @@ def admm(
     computed for ``abstol``, ``reltol`` or ``dynamic_rho``.
 
     The result is differentiable, backward and forward, in ``b``, in a
-    prior's weight, and in what a function ``normal`` or a prior of one's own
-    depends on.  The gradient is that of the converged solution and takes one
-    more run of as many iterations; no iterates are stored.  For the gradient
+    prior's weight, and in what ``normal`` (coil maps, a trajectory, ...) or a
+    prior of one's own depends on.  The gradient is that of the converged
+    solution and takes one more run of as many iterations; no iterates are
+    stored.  For the gradient
     of a few iterations as they were run, use ``mr.ADMMBlock``.
     """
     priors = [priors] if hasattr(priors, "prox") else list(priors)
@@ -572,7 +581,7 @@ def _run_admm(
 
 def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     """``x`` with the derivatives of ADMM's fixed point (``_autograd``)."""
-    moves = not isinstance(normal, LinearOperator)
+    moves = _moves(normal)
     source = _source(normal, b, x, moves)
     x = x.detach()
     parts, p = [], []

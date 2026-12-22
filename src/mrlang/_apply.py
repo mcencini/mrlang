@@ -13,6 +13,7 @@ import dataclasses
 
 import torch
 
+from ._autograd import apply_live, live
 from ._linop import LinearOperator, form
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel, runtime
@@ -306,4 +307,6 @@ class _Apply(torch.autograd.Function):
 def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     if tuple(x.shape) != tuple(op.ishape):
         raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
+    if torch.is_grad_enabled() and live(op):
+        return apply_live(op, x)
     return _Apply.apply(x, op)

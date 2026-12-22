@@ -24,6 +24,7 @@ from numbers import Number
 
 import torch
 
+from ._autograd import remember, remember_adjoint
 from ._linop import LinearOperator, _Compose, _product
 
 
@@ -131,6 +132,10 @@ def _unscaled(op: LinearOperator) -> tuple[float | complex, LinearOperator]:
 
 def scaled(value, op: LinearOperator) -> LinearOperator:
     """``value * op``, with the number merged into what ``op`` already has."""
+    return remember(_scaled(value, op), "sum", [(value, op)])
+
+
+def _scaled(value, op: LinearOperator) -> LinearOperator:
     value = _plain(value)
     if value == 1 or isinstance(op, Zero):
         return op
@@ -140,7 +145,10 @@ def scaled(value, op: LinearOperator) -> LinearOperator:
         return op._like([(value * a, t) for a, t in op.terms])
     a, op = _unscaled(op)
     value = _plain(value * a)
-    return op if value == 1 else _Compose([_Scale(value, op.oshape), op])
+    if value == 1:
+        return op
+    number = _Scale(value, op.oshape)
+    return remember(_Compose([number, op]), "product", [number, op])
 
 
 class _Block(LinearOperator):
@@ -183,6 +191,7 @@ class _Block(LinearOperator):
             terms = [(_plain(complex(a).conjugate()), t.H) for a, t in self.terms]
             self._H = _Block(terms, self.oaxis, self.iaxis, self.onew, self.inew)
             self._H._H = self
+            remember_adjoint(self._H, self)
         return self._H
 
     @property
@@ -203,8 +212,9 @@ class _Block(LinearOperator):
                     )
         return self._N
 
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
-        from ._apply import _run
+    def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
+        if run is None:
+            from ._apply import _run as run
 
         out = None
         if self.oaxis is not None:
@@ -221,7 +231,7 @@ class _Block(LinearOperator):
                 if isinstance(op, Identity):
                     y = source
                 else:
-                    y = _run(op, source, out=target if target.is_contiguous() else None)
+                    y = run(op, source, out=target if target.is_contiguous() else None)
                 if y is not target:
                     target.copy_(y)
                 if a != 1:
@@ -229,13 +239,13 @@ class _Block(LinearOperator):
             elif isinstance(op, Zero):
                 continue
             elif out is not None:
-                y = source if isinstance(op, Identity) else _run(op, source)
+                y = source if isinstance(op, Identity) else run(op, source)
                 out.add_(y, alpha=a)
             elif isinstance(op, Identity) or not _owns_result(op):
-                y = source if isinstance(op, Identity) else _run(op, source)
+                y = source if isinstance(op, Identity) else run(op, source)
                 out = y * a if a != 1 else y.clone()
             else:
-                out = _run(op, source)
+                out = run(op, source)
                 if a != 1:
                     out.mul_(a)
             y = None  # before the next term makes its own
@@ -300,6 +310,10 @@ def _owns_result(op: LinearOperator) -> bool:
 def total(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperator:
     """The sum of ``a_i A_i``, with nested sums opened, equal terms gathered
     and zeros dropped."""
+    return remember(_total(terms), "sum", list(terms))
+
+
+def _total(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperator:
     shapes = {(t.ishape, t.oshape) for _, t in terms}
     if len(shapes) > 1:
         raise ValueError(
