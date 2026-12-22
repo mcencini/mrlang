@@ -1489,13 +1489,13 @@ def test_gradients_at_the_steady_state_do_not_divide_by_round_off(monkeypatch):
 
     go_back, (T1, T2, B1) = _adjoint.differentiable, tissue(9)
 
-    def gradient(seed):
+    def gradient(seed, size=0.0):
         g = gen(seed)
 
         def noisy(tables, took, receiver, run, names):
             def rounded(t):
                 y = run(t)
-                return y * (1 + 3e-7 * torch.randn(y.shape, generator=g))
+                return y * (1 + size * torch.randn(y.shape, generator=g))
 
             return go_back(tables, took, receiver, rounded if seed else run, names)
 
@@ -1509,8 +1509,9 @@ def test_gradients_at_the_steady_state_do_not_divide_by_round_off(monkeypatch):
         return torch.cat([w.grad for w in shims])
 
     want = gradient(0)
-    for seed in range(1, 13):
-        assert rel(gradient(seed), want) < 1e-3
+    for size in (3e-7, 3e-6):
+        for seed in range(1, 13):
+            assert rel(gradient(seed, size), want) < 1e-4
 
 
 @pytest.mark.parametrize("device", DEVICES)
