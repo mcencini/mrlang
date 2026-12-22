@@ -70,6 +70,35 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
         assert (got - want).norm() < 2e-6 * want.norm()
 
 
+@pytest.mark.parametrize("name", ["B0", "D"])
+@pytest.mark.parametrize("steady", [False, True])
+def test_registers_and_vectors_agree_with_a_field(card_version, name, steady):
+    n = 19
+    geometry = dict(crusher_dephasing_rad=12.0, voxel_size_m=1e-3)
+    lengths = 12.0 if steady else torch.linspace(9, 14, 30)
+    s = mr.MRF(torch.linspace(5, 70, 30), lengths, TI=20.0, **geometry)
+    maps = {
+        "T1": torch.linspace(300, 3000, n),
+        "T2": torch.linspace(20, 300, n),
+        "B1": torch.linspace(0.7, 1.2, n),
+        "B0": torch.linspace(-90, 130, n),
+        "inv_efficiency": torch.linspace(0.7, 1.0, n),
+    }
+    if steady:
+        maps["T2prime"] = torch.linspace(20, 200, n)
+    if name == "D":
+        maps["D"] = torch.linspace(0.3, 3.0, n)
+    B = torch.randn(5, s.tables.samples, dtype=torch.complex64)
+    M = s.operator((n,), *maps, basis=B)
+    x = M.initial(1.0, **maps)
+    want = M._simulate(x, True)
+    card_version["on"] = True
+    got = M._simulate(x, True)
+    for k in range(got.shape[1]):
+        size = max(want[:, k].norm(), 1e-3 * want[:, -1].norm())  # some vanish
+        assert (got[:, k] - want[:, k]).norm() < 5e-6 * size
+
+
 def test_ill_formed_simulations_are_refused(tmp_path):
     good = _epg.epg_form((1,), True, False, False, 0)
     opt = _compile.tool(
@@ -83,7 +112,8 @@ def test_ill_formed_simulations_are_refused(tmp_path):
 
     run(good)
     for old, new, message in (
-        ("array<i64: 1>", "array<i64: 3>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 7>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 3>", "needs `field`"),
         ("array<i64: 1>", "array<i64: 1, 0>", "increasing order"),
         ("array<i64: 1>", "array<i64>", "exactly when"),
     ):

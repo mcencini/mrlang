@@ -21,19 +21,28 @@ def gen(seed):
     return torch.Generator().manual_seed(seed)
 
 
-def textbook(train, T1, T2, B1, states, receiver=1.0):
-    """Weigel's EPG: F+, F-, Z of every order, event after event."""
+def textbook(train, T1, T2, B1, states, receiver=1.0, B0=None, eff=None, D=None):
+    """Weigel's EPG: F+, F-, Z of every order, event after event.  ``D`` is
+    the rate the first order is damped at, in 1/s."""
     c = torch.complex128
     r1, r2, B1 = 1e3 / T1.double(), 1e3 / T2.double(), B1.double()
     zero = torch.zeros((len(T1), states), dtype=c)
     fp, fm, z = zero, zero, zero.clone()
     z[:, 0] = 1.0
     out = []
+    order = torch.arange(states, dtype=torch.float64)
     for e in train.events:
         if e[0] == "wait":
             e1, e2 = torch.exp(-e[1] * r1)[:, None], torch.exp(-e[1] * r2)[:, None]
+            if B0 is not None:
+                turn = torch.exp(-2j * math.pi * B0.double() * e[1])[:, None]
+                fp, fm = fp * turn, fm * turn.conj()
             fp, fm, z = fp * e2, fm * e2, z * e1
             z = torch.cat([z[:, :1] + 1 - e1, z[:, 1:]], 1)
+            if D is not None:
+                b = (D.double() * e[1])[:, None]
+                across = torch.exp(-b * (order**2 + order + 1 / 3))
+                fp, fm, z = fp * across, fm * across, z * torch.exp(-b * order**2)
         elif e[0] == "dephase":
             for _ in range(e[1]):
                 fm = torch.cat([fm[:, 1:], zero[:, :1]], 1)
@@ -41,7 +50,7 @@ def textbook(train, T1, T2, B1, states, receiver=1.0):
         elif e[0] == "spoil":
             fp, fm = zero, zero
         elif e[0] == "invert":
-            z = -e[1] * z
+            z = -e[1] * z * (1.0 if eff is None else eff.double()[:, None])
         elif e[0] == "pulse":
             a, p = (e[1] * B1)[:, None], torch.tensor(e[2], dtype=torch.float64)
             u, v, s = torch.cos(a / 2) ** 2, torch.sin(a / 2) ** 2, torch.sin(a)
@@ -163,6 +172,103 @@ def test_derivatives_are_those_of_the_textbook_signal(device, name, unknown):
         assert rel(J(d).cpu(), expected) < 3e-5
 
 
+# --- field and diffusion ---------------------------------------------------------
+
+GEOMETRY = dict(crusher_dephasing_rad=4 * math.pi, voxel_size_m=1e-3)
+
+
+def field_sequences():
+    """Some where orders and time grow together, some where they do not."""
+    flips = 100 + 80 * torch.rand(12, generator=gen(1))
+    angles = 60 * torch.rand(40, generator=gen(2))
+    lengths = 9 + 4 * torch.rand(40, generator=gen(3))
+    # The echo is 4 ms after the refocusing pulse; samples 1 ms before and after.
+    off_echo = mr.Train().pulse(1.5, math.pi / 2).wait(4e-3).dephase().pulse(2.6)
+    off_echo.dephase().wait(3e-3).sample().wait(2e-3).sample(0.4)
+    return {
+        "fse": mr.FSE(flips, 8.0, TR=900.0, **GEOMETRY),
+        "mrf": mr.MRF(angles, 10.0, TI=20.0, **GEOMETRY),
+        "mrf-lengths": mr.MRF(angles, lengths, TI=20.0, **GEOMETRY),
+        "mrf-phases": mr.MRF(
+            angles, 10.0, phases=torch.arange(40) ** 2 * 58.5 % 360, **GEOMETRY
+        ),
+        "off-echo": mr.EPGSequence(off_echo, **GEOMETRY),
+    }
+
+
+FIELD_SEQUENCES = field_sequences()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", FIELD_SEQUENCES)
+@pytest.mark.parametrize("diffusing", [False, True])
+def test_field_and_diffusion_are_the_textbook_ones(device, name, diffusing):
+    s, n = FIELD_SEQUENCES[name], 21
+    T1, T2, B1 = tissue(n, device)
+    maps = {
+        "T1": T1,
+        "T2": T2,
+        "B1": B1,
+        "B0": torch.linspace(-90, 130, n).to(device),
+        "inv_efficiency": torch.linspace(0.7, 1.0, n).to(device),
+    }
+    if diffusing:
+        maps["D"] = torch.linspace(0.3, 3.0, n).to(device)
+    scale = s.damping_scale
+
+    def signal(T1, T2, B1, B0, eff, D=None):
+        rate = None if D is None else D * scale
+        return textbook(s.train(), T1, T2, B1, s.states, s.receiver, B0, eff, rate)
+
+    p = tuple(v.cpu().double() for v in maps.values())
+    M = s.operator((n,), *maps)
+    x = M.initial(1.0, **maps)
+    J = M._simulate(x, True).cpu()
+    assert rel(J[:, -1], signal(*p)) < 5e-6
+    assert rel(M(x).cpu(), J[:, -1]) < 1e-6
+    for k in range(len(p)):
+        along = tuple(
+            torch.ones(n) if i == k else torch.zeros(n) for i in range(len(p))
+        )
+        along = tuple(a.double() for a in along)
+        want = torch.func.jvp(signal, p, along)[1]
+        # A derivative that vanishes is measured against the signal's time scale.
+        size = max(float(want.norm()), 1e-3 * float(J[:, -1].norm()))
+        assert float((J[:, k] - want).norm()) < 3e-5 * size
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["fse", "mrf", "mrf-rf-spoiled"])
+def test_air_gives_finite_signals_and_derivatives(device, name):
+    T1 = torch.tensor([1000.0, 0.0, 1000.0, 0.0], device=device)
+    T2 = torch.tensor([80.0, 80.0, 0.0, 0.0], device=device)
+    M = SEQUENCES[name].operator((4,), "T1", "T2")
+    J = M._simulate(M.initial(1.0, T1=T1, T2=T2), True)
+    assert torch.isfinite(torch.view_as_real(J)).all()
+    alone = SEQUENCES[name].operator((1,), "T1", "T2")
+    want = alone._simulate(alone.initial(1.0, T1=T1[:1], T2=T2[:1]), True)
+    assert rel(J[..., :1], want) < 1e-6
+    assert J[:, 0, [1, 3]].abs().max() == 0 and J[:, 1, 2:].abs().max() == 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_spread_of_the_field_damps_by_the_unrefocused_time(device):
+    s, n = FIELD_SEQUENCES["off-echo"], 9
+    assert s.tables.analytic
+    T1, T2, _ = tissue(n, device)
+    Tp = torch.linspace(10, 200, n).to(device)
+    M = s.operator((n,), "T2prime", known={"T1": T1, "T2": T2})
+    J = M._simulate(M.initial(1.0, T2prime=Tp), True)
+    lapse = torch.tensor([[-1e-3], [1e-3]], device=device)  # before, after the echo
+    want = s(T1, T2) * torch.exp(-1e3 * lapse.abs() / Tp)
+    assert rel(J[:, 1], want) < 1e-6
+    assert rel(J[:, 0], want * 1e3 * lapse.abs() / Tp**2) < 1e-6
+    with pytest.raises(ValueError, match="do not grow together"):
+        FIELD_SEQUENCES["mrf-lengths"].operator((n,), "T1", "T2", "T2prime")
+    with pytest.raises(ValueError, match="crusher_dephasing_rad"):
+        SEQUENCES["mrf"].operator((n,), "T1", "T2", known={"D": 1.0})
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("coefficients", [3, 7, 11])
 @pytest.mark.parametrize("name", ["fse", "mrf", "mrf-rf-spoiled"])
@@ -231,6 +337,39 @@ def test_every_instruction_level_agrees():
 
 
 # --- against BlochSim -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("which", ["fse", "mrf", "mrf-lengths"])
+def test_blochsim_gives_the_same_field_and_diffusion(which):
+    pytest.importorskip("blochsim")
+    models = pytest.importorskip("blochsim.models")
+    n, flips = 25, 60 * torch.rand(40, generator=gen(5))
+    maps = {
+        "B0": torch.linspace(-90, 130, n),
+        "D": torch.linspace(0.3, 3.0, n),
+        "B1": torch.linspace(0.7, 1.2, n),
+    }
+    if which == "fse":
+        args = dict(flip=flips + 110, ESP=8.0, TR=900.0)
+        ours, theirs = mr.FSE(**args, **GEOMETRY), models.FSEModel(**args, **GEOMETRY)
+    else:
+        TR = 12.0 if which == "mrf" else 9 + 4 * torch.rand(40, generator=gen(3))
+        args = dict(flip=flips, TR=TR, TI=20.0)
+        ours, theirs = mr.MRF(**args, **GEOMETRY), models.MRFModel(**args, **GEOMETRY)
+        maps["inv_efficiency"] = torch.linspace(0.7, 1.0, n)
+        if which == "mrf":
+            maps["T2prime"] = torch.linspace(20, 200, n)
+    T1, T2, _ = tissue(n)
+    want = theirs(T1=T1, T2=T2, **maps).T
+    assert rel(ours(T1, T2, **maps), want) < 5e-6
+    names = ("T1", "T2", "D", "B1")
+    J = theirs.jacobian(*names, T1=T1, T2=T2, **maps).permute(2, 1, 0)
+    known = {k: v for k, v in maps.items() if k not in names}
+    M = ours.operator((n,), *names, known=known)
+    x = M.initial(1.0, T1=T1, T2=T2, D=maps["D"], B1=maps["B1"])
+    got = M._simulate(x, True)
+    for k in range(len(names)):
+        assert rel(got[:, k], J[:, k]) < 3e-5
 
 
 @pytest.mark.parametrize("which", ["fse", "mrf"])

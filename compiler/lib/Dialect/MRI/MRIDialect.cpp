@@ -365,13 +365,20 @@ LogicalResult EPGOp::verify() {
     return emitOpError("needs a jacobian buffer exactly when `wrt` names a property");
   int64_t last = -1;
   for (int64_t p : getWrt()) {
-    if (p <= last || p > 2)
-      return emitOpError("`wrt` lists properties 0 (T1), 1 (T2), 2 (B1) in "
-                         "increasing order");
+    if (p <= last || p > 6)
+      return emitOpError("`wrt` lists properties 0 (T1), 1 (T2), 2 (B1), "
+                         "3 (B0), 4 (inversion efficiency), 5 (T2') and "
+                         "6 (diffusion) in increasing order");
+    if (p == 2 && !getB1())
+      return emitOpError("a derivative by B1 needs a B1 map");
+    if (p >= 3 && p <= 5 && !getB0())
+      return emitOpError("a derivative by a field property needs `field`");
+    if (p == 6 && !getDiffusion())
+      return emitOpError("a derivative by diffusion needs its map");
     last = p;
   }
-  if (last == 2 && !getB1())
-    return emitOpError("a derivative by B1 needs a B1 map");
+  if (getB0() && !getB1())
+    return emitOpError("`field` needs a B1 map");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");
@@ -386,11 +393,15 @@ LogicalResult EPGOp::verify() {
   if (failed(check(getPulseInts(), 2, i32, "pulse_ints")) ||
       failed(check(getPulseValues(), 2, real, "pulse_values")) ||
       failed(check(getSampleInts(), 2, i32, "sample_ints")) ||
-      failed(check(getSampleTimes(), 1, real, "sample_times")) ||
+      failed(check(getSampleTimes(), 2, real, "sample_times")) ||
       failed(check(getFactors(), 3, real, "factors")) ||
       failed(check(getT2(), 1, real, "t2")) ||
       failed(check(getSignal(), 2, real, "signal")) ||
-      (getB1() && failed(check(getB1(), 1, real, "b1"))))
+      (getB1() && failed(check(getB1(), 1, real, "b1"))) ||
+      (getB0() && (failed(check(getB0(), 1, real, "b0")) ||
+                   failed(check(getEfficiency(), 1, real, "efficiency")) ||
+                   failed(check(getT2Prime(), 1, real, "t2_prime")))) ||
+      (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))))
     return failure();
   if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
                       failed(check(getJacobian(), 3, real, "jacobian"))))

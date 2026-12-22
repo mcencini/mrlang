@@ -207,15 +207,16 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
     complex states, samples or basis coefficients; on a card also how many
     orders are kept in registers."""
     out = []
-    for wrt in DERIVATIVES:
-        for b1 in (False, True):
-            if 2 in wrt and not b1:
-                continue
-            for phased in (False, True):
-                for projected in (False, True):
-                    for capacity in (0,) if kind == "cpu" else CAPACITIES:
-                        form_ = epg_form(wrt, b1, phased, projected, capacity)
-                        out.append((form_, False))
+    for group, sets in DERIVATIVES.items():
+        for wrt in sets:
+            for b1 in (True,) if group or 2 in wrt else (False, True):
+                for phased in (False, True):
+                    for projected in (False, True):
+                        for capacity in (0,) if kind == "cpu" else CAPACITIES:
+                            form_ = epg_form(
+                                wrt, b1, phased, projected, capacity, group
+                            )
+                            out.append((form_, False))
     return out
 
 

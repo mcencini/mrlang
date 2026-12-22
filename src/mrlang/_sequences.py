@@ -21,11 +21,17 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-from ._epg import PROPERTIES, Tables, Train, simulate
+from ._epg import PROPERTIES, Tables, Train, simulate, simulation_kind
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._stream import _SETTINGS, free_memory
 from ._torchop import TorchOp
+
+# Times enter the kernels as rates, and air is often exactly zero in a map: its
+# infinite rate over an interval of zero would be NaN in every sample.  A
+# clamped voxel has no signal after any real interval, and no derivative by the
+# clamped time.  From BlochSim, ``sequence/_simulation.py``.
+MINIMUM_RELAXATION_TIME_MS = 1e-6
 
 
 def _per_pulse(value, count: int, what: str) -> list[float]:
@@ -42,14 +48,25 @@ class EPGSequence:
 
     Subclass it and return a ``mr.Train`` from ``train``; or pass a train.
     ``states`` is the number of dephasing orders kept, order zero included:
-    raise it until the signal stops changing.
+    raise it until the signal stops changing.  Diffusion needs the geometry of
+    the gradient that makes one order: ``crusher_dephasing_rad``, the phase it
+    winds across a voxel of ``voxel_size_m``.
     """
 
     #: What every sample is multiplied by (the receiver's phase).
     receiver: complex = 1.0
 
-    def __init__(self, train: Train | None = None, *, states: int = 10) -> None:
+    def __init__(
+        self,
+        train: Train | None = None,
+        *,
+        states: int = 10,
+        crusher_dephasing_rad: float = 0.0,
+        voxel_size_m: float | None = None,
+    ) -> None:
         self._train, self.states = train, int(states)
+        self.crusher_dephasing_rad = float(crusher_dephasing_rad)
+        self.voxel_size_m = voxel_size_m
 
     def train(self) -> Train:
         if self._train is None:
@@ -62,12 +79,36 @@ class EPGSequence:
             self._tables = self.train().tables(self.states, self.receiver)
         return self._tables
 
-    def __call__(self, T1, T2, B1=None, M0=1.0) -> torch.Tensor:
-        """The signal ``(samples, *voxels)`` of tissue given in ms."""
-        given = [v for v in (T1, T2, B1, M0) if isinstance(v, torch.Tensor)]
+    def tables_for(self, kind: str) -> Tables:
+        """The tables for tissue of a kind (see ``simulation_kind``)."""
+        if not kind:
+            return self.tables
+        cache = self.__dict__.setdefault("_tables_for", {})
+        if kind not in cache:
+            cache[kind] = self.train().tables(
+                self.states, self.receiver, field=True, diffusion=kind == "diffusion"
+            )
+        return cache[kind]
+
+    @property
+    def damping_scale(self) -> float:
+        """What a diffusion coefficient in um^2/ms is multiplied by to give
+        the rate the first order is damped at, in 1/s: k0^2, in SI units."""
+        if not self.crusher_dephasing_rad or self.voxel_size_m is None:
+            raise ValueError(
+                "diffusion needs the sequence's crusher_dephasing_rad and voxel_size_m"
+            )
+        return (self.crusher_dephasing_rad / self.voxel_size_m) ** 2 * 1e-9
+
+    def __call__(self, T1, T2, B1=None, M0=1.0, **more) -> torch.Tensor:
+        """The signal ``(samples, *voxels)`` of tissue given in ms; ``more``
+        are other properties (see ``SequenceModel``)."""
+        given = [
+            v for v in (T1, T2, B1, M0, *more.values()) if isinstance(v, torch.Tensor)
+        ]
         device = given[0].device if given else torch.device("cpu")
         shape = torch.broadcast_shapes(*[v.shape for v in given])
-        M = self.operator(shape or (1,), known={"T1": T1, "T2": T2, "B1": B1})
+        M = self.operator(shape or (1,), known={"T1": T1, "T2": T2, "B1": B1, **more})
         x = torch.as_tensor(M0, device=device).to(torch.complex64)
         y = M(x.expand(shape or (1,))[None].contiguous())
         return y if shape else y[:, 0]
@@ -109,10 +150,14 @@ class SequenceModel(NonlinearOperator):
     transforms), one without in units of its ``scale``; ``initial`` and
     ``split`` convert.
 
-    ``known`` gives the other properties (T1 and T2 in ms, B1 relative), as
-    numbers or maps.  ``basis`` ``(coefficients, samples)``, with orthonormal
-    rows, makes the output the coefficients of the train on it: the train
-    is projected while it is simulated and its samples are never stored.
+    ``known`` gives the other properties, as numbers or maps: T1 and T2 in
+    ms, B1 relative, B0 in Hz, ``inv_efficiency`` (the fraction of a perfect
+    inversion), T2prime in ms and the diffusion coefficient D in um^2/ms.
+    One that is not named costs nothing.
+
+    ``basis`` ``(coefficients, samples)``, with orthonormal rows, makes the
+    output the coefficients of the train on it: the train is projected while
+    it is simulated and its samples are never stored.
 
     ``linearize(x)`` simulates once, with derivatives, and returns a compiled
     linear operator: one small matrix per voxel.  Iterations on it do not
@@ -159,6 +204,15 @@ class SequenceModel(NonlinearOperator):
         self.known = {
             k: torch.as_tensor(v, dtype=torch.float32) for k, v in known.items()
         }
+        self.kind = simulation_kind((*self.unknown, *known))
+        if self.kind == "diffusion":
+            self._damping = sequence.damping_scale
+        if "T2prime" in (*self.unknown, *known) and not self.tables.analytic:
+            raise ValueError(
+                "T2prime damps each sample by how long it has gone unrefocused, "
+                "which this sequence does not say: its orders and its time do "
+                "not grow together"
+            )
         samples = sequence.tables.samples
         if basis is not None:
             if basis.dim() != 2 or basis.shape[1] != samples:
@@ -170,6 +224,10 @@ class SequenceModel(NonlinearOperator):
         self.ishape = (len(self.unknown) + 1, *self.shape)
         self.oshape = (self.rows, *self.shape)
         self._on: dict = {}
+
+    @property
+    def tables(self) -> Tables:
+        return self.sequence.tables_for(self.kind)
 
     # -- between variables and properties ---------------------------------------
 
@@ -263,6 +321,18 @@ class SequenceModel(NonlinearOperator):
         for i, name in enumerate(self.unknown):
             tissue[name], slope = self._natural(name, x[i].real)
             slopes.append(slope)
+        for name in ("T1", "T2", "T2prime"):
+            if name in self.unknown:
+                at = self.unknown.index(name)
+                slopes[at] = slopes[at] * (tissue[name] > MINIMUM_RELAXATION_TIME_MS)
+            if name in tissue:
+                tissue[name] = tissue[name].clamp_min(MINIMUM_RELAXATION_TIME_MS)
+        if "D" in tissue:
+            tissue["D"] = tissue["D"] * self._damping
+            slopes = [
+                s * self._damping if n == "D" else s
+                for n, s in zip(self.unknown, slopes, strict=True)
+            ]
         columns = k + 1 if derivatives else 1
         J = torch.empty(
             (self.rows, columns, count), dtype=torch.complex64, device=x.device
@@ -275,7 +345,7 @@ class SequenceModel(NonlinearOperator):
                 chain=torch.stack(slopes),
                 jacobian=J[:, :k],
             )
-        simulate(self.sequence.tables, tissue, J[:, -1], basis=self.basis, **more)
+        simulate(self.tables, tissue, J[:, -1], basis=self.basis, **more)
         return J
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
@@ -351,7 +421,7 @@ class SequenceModel(NonlinearOperator):
         )
 
     def _describe(self, device: str) -> list[str]:
-        t = self.sequence.tables
+        t = self.tables
         fits, need, room = self._fits(torch.device(device))
         states = "complex" if t.phased else "real"
         out = f"{t.samples} samples" + (
@@ -398,8 +468,14 @@ class FSE(EPGSequence):
         *,
         states: int = 10,
         repetitions: int = 2,
+        crusher_dephasing_rad: float = 0.0,
+        voxel_size_m: float | None = None,
     ) -> None:
-        super().__init__(states=states)
+        super().__init__(
+            states=states,
+            crusher_dephasing_rad=crusher_dephasing_rad,
+            voxel_size_m=voxel_size_m,
+        )
         flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
         self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
         self.ESP, self.TR = float(ESP), float(TR)
@@ -433,8 +509,14 @@ class MRF(EPGSequence):
         inv_efficiency: float = 1.0,
         states: int = 10,
         repetitions: int = 1,
+        crusher_dephasing_rad: float = 0.0,
+        voxel_size_m: float | None = None,
     ) -> None:
-        super().__init__(states=states)
+        super().__init__(
+            states=states,
+            crusher_dephasing_rad=crusher_dephasing_rad,
+            voxel_size_m=voxel_size_m,
+        )
         flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
         self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
         self.TR, self.TI = _per_pulse(TR, len(flips), "TR"), float(TI)
