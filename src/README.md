@@ -131,6 +131,14 @@ differences from BART are listed in `docs/design/memory-and-streams.md`.
 x = mr.fista(A.N, b, W, tol=1e-3, continuation=0.1)      # stops early; a falling weight
 x = mr.admm(A.N, b, [TV, W], reltol=1e-2, abstol=1e-4,   # stops on its residuals
             dynamic_rho=True, relative_norm=True)        # and adapts its penalty
+
+M = mr.Circulant(A)                                      # non-Cartesian data:
+x = mr.cg(A.N, b, lam=lam, precond=M)                    # half the steps or fewer
+x = mr.admm(A.N, b, [TV, W], precond=M)                  # 2 inner steps, not 10
+x = mr.gauss_newton(E @ F, y, x0, precond=mr.Circulant(E))
+
+b1 = mr.adam(loss, b1, step=1e-7,                        # any objective in PyTorch
+             prior=mr.priors.Ball(max_b1))               # with a peak limit
 ```
 
 `mr.TorchOp(forward, ishape, oshape, adjoint=None)` wraps a PyTorch function
