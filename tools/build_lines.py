@@ -35,10 +35,12 @@ def emitted(work: pathlib.Path) -> list[pathlib.Path]:
     opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
     units = []
     seen = set()
-    for text, _ in build_kernels.both_parities(build_kernels.catalog()):
-        # These forms have no centred transform, so the parity of the sizes
-        # changes nothing: one kernel, under the even form's symbol.
-        if "{corner}" not in text or text in seen:
+    for text, even in build_kernels.both_parities(build_kernels.catalog()):
+        # The pass decides which forms it takes.  A form with a centred
+        # transform is taken in its even spelling (the lengths the kernels
+        # transform are even); one without is the same for either parity.
+        # Every kernel goes under the even form's symbol.
+        if not even or text in seen or "mri.fft" not in text:
             continue
         seen.add(text)
         name = symbol(text, True)

@@ -98,14 +98,28 @@ struct Outer {
 
 	Length l[2];
 	unsigned count;
+	unsigned centred;
 };
+
+/* The place, in the function the middle reads, of the frequency the
+ * transform leaves at `e`.  Between a centred transform and its adjoint the
+ * modulations of the two cancel, for the even lengths taken here, and what
+ * is left is the function read half a period on: F_c^H D F_c = F^H D' F
+ * with D'[k] = D[(k + P / 2) mod P]. */
+MRLANG_DEVICE unsigned place(Length l, unsigned e, unsigned centred)
+{
+	const unsigned k = order(l, e);
+
+	return centred ? (k + l.P / 2) % l.P : k;
+}
 
 MRLANG_DEVICE size_t natural(const Outer& o, size_t row)
 {
 	if (2 == o.count)
-		return (size_t)order(o.l[0], (unsigned)(row / o.l[1].P)) * o.l[1].P + order(o.l[1], (unsigned)(row % o.l[1].P));
+		return (size_t)place(o.l[0], (unsigned)(row / o.l[1].P), o.centred) * o.l[1].P
+			+ place(o.l[1], (unsigned)(row % o.l[1].P), o.centred);
 
-	return order(o.l[0], (unsigned)row);
+	return place(o.l[0], (unsigned)row, o.centred);
 }
 
 /* The table into shared memory, then the tile after it. */
@@ -180,7 +194,7 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, Length l, const 
 		const size_t row = bx * T + c;
 
 		if (row < rows)
-			tile[(size_t)e * Q + c] = op.mid(natural(outer, row) * P + order(l, e), tile[(size_t)e * Q + c]);
+			tile[(size_t)e * Q + c] = op.mid(natural(outer, row) * P + place(l, e, outer.centred), tile[(size_t)e * Q + c]);
 	}
 
 	MRLANG_SYNC();
@@ -229,7 +243,7 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 		for (unsigned c = 0; c < T; c++)
 			v[c] = tile[(size_t)e * Q + c];
 
-		op.mix(g0 + order(l, e), v);
+		op.mix(g0 + place(l, e, outer.centred), v);
 
 		for (unsigned c = 0; c < T; c++)
 			tile[(size_t)e * Q + c] = v[c];

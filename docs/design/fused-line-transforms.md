@@ -98,3 +98,18 @@ Generated kernels match the octet and pair kernels on the RTX 4060 within
 noise for the cases those cover, and cover the cases they do not (other
 sizes, any number of coefficients, stacks, Cartesian
 SENSE normals).  When they do, the hand-fused copies are removed.
+
+## Cartesian normals (no zero-fill, centred transform)
+
+The pass also takes `left* fft^H middle fft right*` with no pad, at the
+image's own size, and with a centred transform: the Cartesian SENSE normal
+and its subspace form.  Between a centred transform and its adjoint the two
+modulations cancel for even lengths, so the kernel runs the uncentred
+transform and reads the middle's function half a period on
+(`place()` in `runtime/cuda/lines/lines.cuh`).  Sizes come from the input's
+memref (and the coil count from the maps) since there are no pad operands.
+`tools/build_lines.py` now runs the pass over every catalog form with a
+transform and keeps what it takes (46 kernels, 1.9 MiB); a kernel returns 1
+(plain kernel runs) for lengths other than 2^k or 3*2^k, broadcast weights
+along transformed axes, or more than 16 coefficients.  Checked on the host
+(28 cases against the plain lowering); not yet run on a card.

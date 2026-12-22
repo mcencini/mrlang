@@ -2074,3 +2074,33 @@ def ctypes_int(value):
     import ctypes
 
     return ctypes.c_int64(value)
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("middle", ["mask", "basis"])
+def test_generated_line_kernels_for_cartesian_normals(shape, coils, middle, tmp_path):
+    """Without a zero-fill and with a centred transform: the Cartesian SENSE
+    normal, and its subspace form, as line kernels at the image's own size."""
+    g = torch.Generator().manual_seed(7)
+    count = 3
+    rows = (count,) if middle == "basis" else ()
+    lead = (coils,) if coils else ()
+    full = (*lead, *rows, *shape)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    if middle == "mask":
+        K = mr.Diagonal((torch.rand(shape, generator=g) > 0.5).float(), full)
+    else:
+        T = torch.randn(count * (count + 1) // 2, *shape, generator=g)
+        K = mr.Mix(T, full, axis=len(lead), packed=True)
+    op = F.H @ K @ F
+    image = (*rows, *shape)
+    if coils:
+        maps = torch.randn(coils, *(1,) * len(rows), *shape, dtype=torch.complex64)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)

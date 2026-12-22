@@ -447,7 +447,9 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
             raise
     if fn is not None:
         fn.restype = None
-    if kind == "cuda" and not double and "{corner}" in text:
+    # A form with a centred transform has a line kernel in its even
+    # spelling only; one without is the same for either parity.
+    if kind == "cuda" and not double and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
         if fused is not None:
             return fused
@@ -482,7 +484,6 @@ def _line_kernel(text: str, plain):
     one: it takes the arguments of the plain kernel and answers 1 when a
     length is not one it was compiled for, and the plain kernel runs."""
     lib = lines()
-    # No centred transform in these forms: one kernel for either parity.
     fused = None if lib is None else getattr(lib, symbol(text, True), None)
     if fused is None:
         return None
