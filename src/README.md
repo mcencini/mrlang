@@ -151,7 +151,10 @@ The simulation is an extended phase graph compiled by mrlang itself
 (`mri.epg`). The sequence is data and the simulation is code, so changing
 flip angles or timings compiles nothing. Other sequences are written pulse by
 pulse with `mr.Train` and wrapped by `mr.EPGSequence`. Derivatives with
-respect to T1, T2 and B1 are computed next to the signal.
+respect to the tissue are computed next to the signal: T1, T2, B1, B0,
+`inv_efficiency`, `T2prime` and the diffusion coefficient `D`. Terms that are
+not named are not computed. Diffusion needs the sequence's
+`crusher_dephasing_rad` and `voxel_size_m`.
 
 The Jacobian of a compiled model is one small matrix per voxel, so
 `J.H @ E.N @ J` is a single kernel. When those matrices do not fit in half of
@@ -163,8 +166,8 @@ grow. It needs a reasonable start; `mr.varpro(M, images, x0)` fits
 reconstructed images voxel by voxel with the amplitude in closed form and is
 a good way to get one.
 
-Limits: at most 24 orders on a CUDA card (no limit on the CPU); no diffusion,
-off-resonance, exchange or slice profiles; no derivatives with respect to the
+Limits: at most 24 orders on a CUDA card (no limit on the CPU); no flow,
+exchange or slice profiles; no derivatives with respect to the
 sequence, and no second derivatives. BlochSim covers those and can be used
 through `mr.SignalModel`.
 
