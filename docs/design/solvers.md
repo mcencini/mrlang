@@ -140,12 +140,35 @@ another objective. `fista` takes no preconditioner: the proximal step would have
 one in the preconditioner's norm. `admm` with one is faster than `fista` on the same
 wavelet problem.
 
+## Objectives of any other kind
+
+`mr.adam(loss, x0, step=, prior=, monitor=)` minimizes any real function PyTorch can
+differentiate: waveforms, pulses, whole sequences. The unknown is a tensor or a list of
+them, real or complex, in single or double precision. `loss` and what it means belong to
+the caller; the update is one pass of the solver module, with the numbers of
+`torch.optim.Adam` (equal to 1e-12 in double precision after 200 steps). It takes 10 us
+for 1000 numbers, 57 in PyTorch.
+
+Constraints are projections after every update (`mr.priors.Ball` for a peak limit,
+`Box`, or a function). Adam scales each real number by itself, and a projection onto a
+disc is not the right one in that metric: with separate scales for the real and the
+imaginary part, the descent settles away from the constrained minimum. So numbers a `Ball`
+ties together share one scale.
+
+`runtime/common/admm.h` is ADMM for small real problems in C++ without PyTorch, a
+template that the caller gives its least-squares step and projections. Gradient lobes
+(`runtime/design/lobe.h`) are such problems, a few milliseconds each. The loop in
+`runtime/solvers.h` is the one for images.
+
 ## References
 
 | Piece | Reference |
 |---|---|
 | `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
 | `admm` | BART `src/iter/admm.c` |
+| `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch |
+| one scale for numbers that a constraint ties together | none |
+| small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
 | blocks and their states | bartorch `optim/_blocks.py` |
 | implicit gradient of a linear solve | BART `src/nlops/norm_inv.c`; bartorch `optim/_autograd.py`, `_Resolvent` in `optim/_blocks.py` |
 | wavelet step, any size, with its edges | BART `src/wavelet/wavelet.c` (`wavelet_down3`, `wavelet_up3`, `coord`) |

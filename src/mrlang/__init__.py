@@ -20,6 +20,7 @@ a sequence of the kernels of its factors, and its plan says so.
 """
 
 from . import design, priors
+from ._adam import adam
 from ._algebra import (
     Identity,
     Zero,
@@ -109,6 +110,7 @@ __all__ = [
     "threads_attached",
     "cg",
     "admm",
+    "adam",
     "fista",
     "ISTBlock",
     "FISTABlock",

@@ -252,6 +252,20 @@ template <class T> T checked(T done) { return cudaGetLastError() == cudaSuccess 
 // `scalars`: room for mrlang_cuda_solver_scalars() doubles on the card.
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
+EXPORT void mrlang_cuda_adam(void *x, void *m, void *v, const void *g, const void *w, int64_t n,
+                            int wide,
+                             double beta1, double beta2, double step, double eps, int64_t t,
+                             void *, void *stream) {
+  const dim3 blocks(static_cast<unsigned>(grid(n)));
+  auto *const q = static_cast<cudaStream_t>(stream);
+  if (wide)
+    k_pass<Adam<double>><<<blocks, WIDTH, 0, q>>>(
+        adam<double>(x, m, v, g, w, beta1, beta2, step, eps, t), n, nullptr, {}, {}, false);
+  else
+    k_pass<Adam<float>><<<blocks, WIDTH, 0, q>>>(
+        adam<float>(x, m, v, g, w, beta1, beta2, step, eps, t), n, nullptr, {}, {}, false);
+}
+
 EXPORT int64_t mrlang_cuda_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                               int64_t check, void *scalars, void *stream) {
   Cuda v(scalars, stream);
