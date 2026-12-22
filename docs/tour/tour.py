@@ -209,3 +209,20 @@ print(
     f"after 20 updates: error {rel(x, truth):.3f}, "
     f"weight {weight.item():.3f}, step {step.step.item():.2f}"
 )
+
+print("=== 8. Any PyTorch network as a denoiser, and an unrolled network ===")
+net = mr.nets.UNet(2, widths=(16, 32), spatial=2)  # real and imaginary part
+D = mr.Denoiser(net, patch=64, spatial=2)
+print(D.plan(truth))
+x = mr.admm(A.N, b, mr.priors.ImplicitPrior(D), rho=0.2, iters=3)
+print(f"plug and play with an untrained network: finite {bool(torch.isfinite(x).all())}")
+
+model = mr.Unrolled(mr.ISTBlock(mr.priors.ImplicitPrior(D), step=0.9), iterations=4)
+opt = torch.optim.Adam(model.parameters(), lr=2e-3)
+print(f"before training: error {rel(model(A.N, b).detach(), truth):.3f}")
+for _ in range(30):
+    loss = (model(A.N, b) - truth).abs().pow(2).mean()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+print(f"after 30 updates: error {rel(model(A.N, b).detach(), truth):.3f}")
