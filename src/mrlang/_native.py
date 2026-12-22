@@ -16,6 +16,7 @@ import torch
 from . import _apply, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._linop import LinearOperator
+from ._linop import resolved as _resolved
 
 KERNEL, HOST, SCALE, ADD = range(4)
 INPUT, OUTPUT = -1, -2
@@ -165,7 +166,7 @@ class Program:
             for shape in (op.ishape, op.oshape)
         )
         args = [0, 0, 0, *like_x.shape, *like_x.stride()]
-        for w in step.weights:
+        for w in map(_resolved, step.weights):
             if not isinstance(w, torch.Tensor):
                 args.append(int(w))
             elif w.device != self.device:

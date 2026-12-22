@@ -13,7 +13,7 @@ import dataclasses
 
 import torch
 
-from ._linop import LinearOperator, form
+from ._linop import LinearOperator, form, resolved
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel, runtime
 
@@ -262,7 +262,7 @@ def _run(
             wargs = step.__dict__.get("_wargs")
             if wargs is None:
                 wargs = []
-                for w in step.weights:
+                for w in map(resolved, step.weights):
                     if not isinstance(w, torch.Tensor):
                         wargs.append(ctypes.c_int64(w))
                     elif w.device != x.device:

@@ -30,6 +30,7 @@ from ._algebra import (
     stack,
 )
 from ._apply import MissingKernel
+from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compile import CompileError
 from ._encodings import Sense
 from ._linop import (
@@ -72,7 +73,10 @@ __all__ = [
     "Zero",
     "Diagonal",
     "Sampling",
+    "CoilKernels",
     "Coils",
+    "coil_kernels",
+    "kernels_to_maps",
     "Multiply",
     "FFT",
     "Resize",
