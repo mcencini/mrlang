@@ -19,29 +19,29 @@
 // after 300.  So the rotations below are our own; one thread block per matrix
 // with everything in shared memory is as in calibcu.cu.
 //
-// The same source runs on both kinds of device.  It is written as phases:
-// PARALLEL(i, n) shares n independent items among the threads working on
-// one block, and SYNC ends a phase.  On CUDA a block is a thread block and
-// its matrices are in shared memory; on the CPU a block is one thread's, and
-// the phases are plain loops.
+// The same source runs on both kinds of device.  It is a template over
 //
-// The includer defines DEVICE, BODY (as DEVICE, for what synchronises),
-// PARALLEL, SYNC and ALONE (true on one thread).
+//   T     what a number is.  float on a card.  On the CPU a vector register
+//         with a number of each of 4 to 16 blocks, which are worked on side
+//         by side: every operation is then a full vector operation, whatever
+//         the size of the matrices.
+//   Team  the threads that work on one block together (common/team.h).
 
 #pragma once
+
+#include "common/lanes.h"
+#include "common/team.h"
 
 #include <cmath>
 #include <cstdint>
 
 namespace mrlang_low_rank {
 
+using namespace mrlang;
+
 constexpr int MAX_AXES = 8;   // of each group
 constexpr int MAX_K = 48;     // two matrices fit in 48 KiB of shared memory
 constexpr int MAX_SWEEPS = 14;
-
-struct cx {
-  float re, im;
-};
 
 // A group of axes, last one fastest: sizes and strides (in elements).
 struct Axes {
@@ -51,6 +51,8 @@ struct Axes {
 
 struct Problem {
   cx *data;
+  cx *sum;         // null: the result replaces the data; else it is added here,
+  float part;      // times this
   int64_t blocks, voxels, joint;
   int block;       // entries along each blocked axis
   int k;           // min(joint, voxels)
@@ -62,7 +64,7 @@ struct Problem {
   int64_t shift[MAX_AXES]; // the grid of blocks starts here, cyclically
 };
 
-DEVICE inline int64_t place(const Axes &a, int64_t i) {
+MRLANG_HD int64_t place(const Axes &a, int64_t i) {
   int64_t at = 0;
   for (int d = a.count - 1; d >= 0; --d) {
     at += (i % a.size[d]) * a.stride[d];
@@ -71,22 +73,32 @@ DEVICE inline int64_t place(const Axes &a, int64_t i) {
   return at;
 }
 
-// Where a block begins: its place along the independent axes, and its corner
-// along every blocked axis.
-DEVICE inline int64_t corner(const Problem &p, int64_t b, int64_t *start) {
+// Where a block begins: the place of its corner, and the corner itself along
+// every blocked axis.  True when the block runs over an edge of the image, to
+// continue at the opposite one.
+MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at, int64_t *start) {
+  bool around = false;
+  at = 0;
   for (int d = p.image.count - 1; d >= 0; --d) {
-    int64_t n = p.image.size[d] / p.block;
+    const int64_t n = p.image.size[d] / p.block;
     start[d] = (b % n) * p.block + p.shift[d];
+    if (start[d] >= p.image.size[d])
+      start[d] -= p.image.size[d];
+    around |= start[d] + p.block > p.image.size[d];
+    at += start[d] * p.image.stride[d];
     b /= n;
   }
-  return place(p.rest, b);
+  at += place(p.rest, b);
+  return around;
 }
 
-DEVICE inline int64_t voxel(const Problem &p, const int64_t *start, int64_t v) {
+// Voxel v of a block, from its corner; without `start`, of one that runs over
+// no edge.
+MRLANG_HD int64_t voxel(const Problem &p, const int64_t *start, int64_t v) {
   int64_t at = 0;
   for (int d = p.image.count - 1; d >= 0; --d) {
-    int64_t i = start[d] + v % p.block;
-    if (i >= p.image.size[d])
+    int64_t i = v % p.block;
+    if (start && start[d] + i >= p.image.size[d])
       i -= p.image.size[d];
     at += i * p.image.stride[d];
     v /= p.block;
@@ -94,9 +106,26 @@ DEVICE inline int64_t voxel(const Problem &p, const int64_t *start, int64_t v) {
   return at;
 }
 
+// Entry i along the shorter and entry v along the longer side of a block.
+MRLANG_HD int64_t near(const Problem &p, const int64_t *start, int64_t i) {
+  return p.by_joint ? place(p.joints, i) : voxel(p, start, i);
+}
+MRLANG_HD int64_t far(const Problem &p, const int64_t *start, int64_t v) {
+  return p.by_joint ? voxel(p, start, v) : place(p.joints, v);
+}
+
+// Where the result for the entry `at` goes.
+MRLANG_HD void deliver(const Problem &p, cx *at, cx value) {
+  if (p.sum) {
+    cx &to = p.sum[at - p.data];
+    to = to + p.part * value;
+  } else
+    *at = value;
+}
+
 // Rounds of a tournament among n (even) players: the i-th pair of a round.
 // Over n - 1 rounds every pair meets once.
-DEVICE inline void pair(int n, int round, int i, int &p, int &q) {
+MRLANG_HD void pair(int n, int round, int i, int &p, int &q) {
   int m = n - 1;
   p = i == 0 ? m : (round + i) % m;
   q = (round + m - i) % m;
@@ -107,185 +136,137 @@ DEVICE inline void pair(int n, int round, int i, int &p, int &q) {
   }
 }
 
-struct Rotation { // columns p and q; none when s is zero
-  float c, s;
-  cx phase;
+template <class T> struct Rotation { // columns p and q; none where s is zero
+  T c, s;
+  Complex<T> phase;
+  int p, q;
 };
 
 // Scratch for one block, k rounded up to even as `n`:
-//   G, V: n x n;  R: n / 2;  at: k offsets;  trace: 2;  flag: 1
-struct Work {
-  cx *G, *V;
-  Rotation *R;
-  int64_t *at;
-  float *trace;
-  int *flag;
-  const int64_t *to; // the l offsets, or null: computed as they are needed
+//   G, V: n x n;  R: n / 2;  sums: n;  bound: 2;  more: 1
+template <class T> struct Work {
+  Complex<T> *G, *V;
+  Rotation<T> *R;
+  T *sums, *bound;
+  int *more;
 };
 
-// The offset of entry v along the longer side of a block.
-DEVICE inline int64_t far(const Problem &p, const int64_t *start, int64_t v) {
-  return p.by_joint ? voxel(p, start, v) : place(p.joints, v);
-}
+/// G = M M^H, k x k in rows of n  ->  V diag(max(1 - t / sqrt(e), 0)) V^H.
+template <class T, class Team>
+MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const Work<T> &w) {
+  const int n = (k + 1) & ~1;
+  Complex<T> *const G = w.G, *const V = w.V;
+  Rotation<T> *const R = w.R;
+  T *const sums = w.sums;
+  const T zero = all<T>(0), one = all<T>(1);
 
-BODY inline void shrink_block(const Problem &p, int64_t b, const Work &w) {
-  const int k = p.k, n = (k + 1) & ~1;
-  const int64_t l = p.by_joint ? p.voxels : p.joint;
-  int64_t start[MAX_AXES];
-  cx *base = p.data + corner(p, b, start);
-  cx *G = w.G, *V = w.V;
-  Rotation *R = w.R;
-
-  PARALLEL(i, k) { w.at[i] = p.by_joint ? place(p.joints, i) : voxel(p, start, i); }
-  SYNC;
-  // The Gram matrix, one entry and its mirror per item.
-  PARALLEL(e, n * n) {
-    int i = e / n, j = e % n;
-    V[e] = cx{i == j ? 1.f : 0.f, 0.f};
-    if (i >= k || j >= k)
-      G[e] = cx{0.f, 0.f};
-  }
-  PARALLEL(e, k * (k + 1) / 2) {
-    int i = 0, j = e;
-    while (j > i)
-      j -= ++i;
-    float re = 0.f, im = 0.f;
-    const cx *a = base + w.at[i], *c = base + w.at[j];
-    for (int64_t v = 0; v < l; ++v) {
-      int64_t at = w.to ? w.to[v] : far(p, start, v);
-      cx x = a[at], y = c[at];
-      re += x.re * y.re + x.im * y.im;
-      im += x.im * y.re - x.re * y.im;
-    }
-    G[i * n + j] = cx{re, im};
-    G[j * n + i] = cx{re, -im};
-  }
-  SYNC;
   // No eigenvalue exceeds the largest row sum of |G|, nor the trace.
-  float *sums = reinterpret_cast<float *>(R);
-  PARALLEL(i, k) {
-    float sum = 0.f;
+  team.each(n, n, [&](int i, int j) {
+    V[i * n + j] = {all<T>(i == j), zero};
+    if (i >= k || j >= k)
+      G[i * n + j] = {zero, zero};
+  });
+  team.each(k, [&](int i) {
+    T sum = zero;
     for (int j = 0; j < k; ++j)
-      sum += std::sqrt(G[i * n + j].re * G[i * n + j].re + G[i * n + j].im * G[i * n + j].im);
+      sum += root(square<T>(G[i * n + j]));
     sums[i] = sum;
-  }
-  SYNC;
-  if (ALONE) {
-    float trace = 0.f, most = 0.f;
+  });
+  team.sync();
+  if (team.first()) {
+    T trace = zero, most = zero;
     for (int i = 0; i < k; ++i) {
-      trace += G[i * n + i].re;
-      most = sums[i] > most ? sums[i] : most;
+      trace += G[i * n + i].x;
+      most = select(sums[i] > most, sums[i], most);
     }
-    w.trace[0] = trace;
-    w.trace[1] = most < trace ? most : trace;
-    *w.flag = 1;
+    w.bound[0] = trace;
+    w.bound[1] = select(most < trace, most, trace);
+    *w.more = 1;
   }
-  SYNC;
-  const float trace = w.trace[0];
-  const bool nothing = !(w.trace[1] > p.t * p.t); // the block goes to zero
-  const float small = 1e-7f * trace / std::sqrt(static_cast<float>(k));
+  team.sync();
+  const auto some = w.bound[1] > t * t; // else the block goes to zero
+  // Entries this small are left; where nothing is kept, all are.
+  const T small = select(some, w.bound[0] * (1e-7f / std::sqrt(static_cast<float>(k))),
+                         all<T>(INFINITY));
 
-  for (int sweep = 0; !nothing && n > 1 && sweep < MAX_SWEEPS; ++sweep) {
-    SYNC;
-    const bool more = *w.flag != 0;
-    SYNC;
+  for (int sweep = 0; any_lane(some) && n > 1 && sweep < MAX_SWEEPS; ++sweep) {
+    team.sync();
+    const bool more = *w.more != 0;
+    team.sync();
     if (!more)
       break;
-    if (ALONE)
-      *w.flag = 0;
-    SYNC;
+    if (team.first())
+      *w.more = 0;
+    team.sync();
     for (int round = 0; round < n - 1; ++round) {
-      PARALLEL(i, n / 2) {
-        int a, c;
-        pair(n, round, i, a, c);
-        cx g = G[a * n + c];
-        float size = std::sqrt(g.re * g.re + g.im * g.im);
-        Rotation r{1.f, 0.f, cx{1.f, 0.f}};
-        if (size > small) {
-          float tau = (G[c * n + c].re - G[a * n + a].re) / (2.f * size);
-          float tan = (tau >= 0.f ? 1.f : -1.f) / (std::fabs(tau) + std::sqrt(1.f + tau * tau));
-          r.c = 1.f / std::sqrt(1.f + tan * tan);
-          r.s = tan * r.c;
-          r.phase = cx{g.re / size, g.im / size};
-          *w.flag = 1;
+      team.each(n / 2, [&](int i) {
+        Rotation<T> r{one, zero, {one, zero}, 0, 0};
+        pair(n, round, i, r.p, r.q);
+        const Complex<T> g = G[r.p * n + r.q];
+        const T length = root(square<T>(g));
+        const auto turn = length > small;
+        if (any_lane(turn)) {
+          const T by = 1.f / select(turn, length, one);
+          const T tau = 0.5f * by * (G[r.q * n + r.q].x - G[r.p * n + r.p].x);
+          const T tan = select(tau >= 0.f, one, -one) / (size(tau) + root(1.f + tau * tau));
+          const T c = 1.f / root(1.f + tan * tan);
+          r.c = select(turn, c, one);
+          r.s = select(turn, tan * c, zero);
+          r.phase = {select(turn, by * g.x, one), select(turn, by * g.y, zero)};
+          *w.more = 1;
         }
         R[i] = r;
-      }
-      SYNC;
-      // Columns of G and V:  a <- c a - s conj(phase) b,  b <- s phase a + c b
-      PARALLEL(e, n / 2 * n) {
-        int i = e / n, row = e % n, a, c;
-        Rotation r = R[i];
-        if (r.s != 0.f) {
-          pair(n, round, i, a, c);
-          for (int which = 0; which < 2; ++which) {
-            cx *M = (which ? V : G) + row * n;
-            cx x = M[a], y = M[c];
-            cx yp{y.re * r.phase.re + y.im * r.phase.im, y.im * r.phase.re - y.re * r.phase.im};
-            cx xp{x.re * r.phase.re - x.im * r.phase.im, x.im * r.phase.re + x.re * r.phase.im};
-            M[a] = cx{r.c * x.re - r.s * yp.re, r.c * x.im - r.s * yp.im};
-            M[c] = cx{r.s * xp.re + r.c * y.re, r.s * xp.im + r.c * y.im};
-          }
+      });
+      team.sync();
+      // Columns of G and V:  p <- c p - s conj(phase) q,  q <- s phase p + c q
+      team.each(n / 2, n, [&](int i, int row) {
+        const Rotation<T> &r = R[i];
+        if (!any_lane(r.s != 0.f))
+          return;
+        const Complex<T> up = r.s * r.phase, down = conj(up);
+        for (Complex<T> *M : {G + row * n, V + row * n}) {
+          const Complex<T> x = M[r.p], y = M[r.q];
+          M[r.p] = r.c * x - down * y;
+          M[r.q] = up * x + r.c * y;
         }
-      }
-      SYNC;
+      });
+      team.sync();
       // Rows of G, with the conjugate rotation.
-      PARALLEL(e, n / 2 * n) {
-        int i = e / n, col = e % n, a, c;
-        Rotation r = R[i];
-        if (r.s != 0.f) {
-          pair(n, round, i, a, c);
-          cx x = G[a * n + col], y = G[c * n + col];
-          cx yp{y.re * r.phase.re - y.im * r.phase.im, y.im * r.phase.re + y.re * r.phase.im};
-          cx xp{x.re * r.phase.re + x.im * r.phase.im, x.im * r.phase.re - x.re * r.phase.im};
-          G[a * n + col] = cx{r.c * x.re - r.s * yp.re, r.c * x.im - r.s * yp.im};
-          G[c * n + col] = cx{r.s * xp.re + r.c * y.re, r.s * xp.im + r.c * y.im};
-        }
-      }
-      SYNC;
+      team.each(n / 2, n, [&](int i, int column) {
+        const Rotation<T> &r = R[i];
+        if (!any_lane(r.s != 0.f))
+          return;
+        const Complex<T> up = r.s * r.phase, down = conj(up);
+        Complex<T> &p = G[r.p * n + column], &q = G[r.q * n + column];
+        const Complex<T> x = p, y = q;
+        p = r.c * x - up * y;
+        q = down * x + r.c * y;
+      });
+      team.sync();
     }
   }
-  SYNC;
-  // The shrink factors, in R's storage.  Rounding lets the length of the
-  // columns of V drift over hundreds of rotations, and e with its square;
-  // dividing it out here keeps the accuracy of LAPACK.
-  float *keep = reinterpret_cast<float *>(R);
-  PARALLEL(i, n) {
-    float length = 0.f;
+  team.sync();
+  // The shrink factors.  Rounding lets the length of the columns of V drift
+  // over hundreds of rotations, and e with its square; dividing it out here
+  // keeps the accuracy of LAPACK.
+  T *const keep = sums;
+  team.each(n, [&](int i) {
+    T length = zero;
     for (int m = 0; m < n; ++m)
-      length += V[m * n + i].re * V[m * n + i].re + V[m * n + i].im * V[m * n + i].im;
-    float e = G[i * n + i].re / length;
-    float s = e > 0.f ? std::sqrt(e) : 0.f;
-    keep[i] = !nothing && s > p.t ? (1.f - p.t / s) / length : 0.f;
-  }
-  SYNC;
-  // V diag(keep) V^H, over G.
-  PARALLEL(e, k * k) {
-    int i = e / k, j = e % k;
-    float re = 0.f, im = 0.f;
-    for (int m = 0; m < n; ++m) {
-      cx x = V[i * n + m], y = V[j * n + m];
-      re += keep[m] * (x.re * y.re + x.im * y.im);
-      im += keep[m] * (x.im * y.re - x.re * y.im);
-    }
-    G[i * n + j] = cx{re, im};
-  }
-  SYNC;
-  PARALLEL(v, l) {
-    int64_t at = w.to ? w.to[v] : far(p, start, v);
-    cx x[MAX_K];
-    for (int i = 0; i < k; ++i)
-      x[i] = base[at + w.at[i]];
-    for (int i = 0; i < k; ++i) {
-      float re = 0.f, im = 0.f;
-      const cx *row = G + i * n;
-      for (int j = 0; j < k; ++j) {
-        re += row[j].re * x[j].re - row[j].im * x[j].im;
-        im += row[j].re * x[j].im + row[j].im * x[j].re;
-      }
-      base[at + w.at[i]] = cx{re, im};
-    }
-  }
+      length += square<T>(V[m * n + i]);
+    const T e = G[i * n + i].x / length;
+    const T s = root(select(e > 0.f, e, zero));
+    const auto kept = s > t;
+    keep[i] = select(some, select(kept, (1.f - t / select(kept, s, one)) / length, zero), zero);
+  });
+  team.sync();
+  team.each(k, k, [&](int i, int j) {
+    Complex<T> sum{zero, zero};
+    for (int m = 0; m < n; ++m)
+      sum = sum + V[i * n + m] * conj(keep[m] * V[j * n + m]);
+    G[i * n + j] = sum;
+  });
+  team.sync();
 }
 
 // The C interface shared by both devices.  `axes` holds, for every axis of
@@ -323,6 +304,27 @@ inline const char *describe(Problem &p, void *data, int rank, const int64_t *axe
   if ((p.by_joint ? p.joint : p.voxels) > MAX_K)
     return "the matrices are too large";
   return nullptr;
+}
+
+// Overlapping blocks: the mean over every place the grid of blocks can have, so
+// that each entry is in as many blocks as a block has voxels.  Calls run(p) for
+// each, one after the other.
+//
+// From BART (`overlapping_blocks` in src/lowrank/lrthresh.c), except that blocks
+// here continue at the opposite edge.  BART's do not, and it divides by the
+// size of a block all the same, so that the image fades towards its edges: a
+// corner is in one block only.
+template <class F> void every_grid(Problem p, cx *sum, F run) {
+  p.sum = sum;
+  p.part = 1.f / static_cast<float>(p.voxels);
+  for (int64_t s = 0; s < p.voxels; ++s) {
+    int64_t rest = s;
+    for (int d = p.image.count - 1; d >= 0; --d) {
+      p.shift[d] = rest % p.block;
+      rest /= p.block;
+    }
+    run(p);
+  }
 }
 
 } // namespace mrlang_low_rank

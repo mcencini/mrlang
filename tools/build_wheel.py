@@ -77,6 +77,7 @@ def main() -> None:
             "nufft_cpu_",
             "low_rank_cpu_",
             "solvers_cpu_",
+            "wavelet_cpu_",
         ):
             if not any(name.startswith(stem) for name in found):
                 sys.exit(f"no {stem}*{suffix} in {', '.join(map(str, args.libdirs))}")

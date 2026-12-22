@@ -157,7 +157,10 @@ PRIORS = {
     "l1": (mr.priors.L1(0.3), (6, 16, 16)),
     "joint l1": (mr.priors.L1(0.3, joint_axes=0), (6, 16, 16)),
     "l2": (mr.priors.L2(0.3), (6, 16, 16)),
-    "wavelet": (mr.priors.Wavelet((-2, -1), 0.3, randshift=False), (6, 16, 16)),
+    "wavelet": (
+        mr.priors.Wavelet((-2, -1), 0.3, randshift=False, edges="periodic"),
+        (6, 16, 16),
+    ),
     "joint wavelet": (
         mr.priors.Wavelet((-2, -1), 0.3, 0, family="haar", randshift=False),
         (6, 16, 16),
@@ -260,6 +263,29 @@ def test_compiled_low_rank_matches_eigh(device, shape, axes, joint, block, monke
     assert not _priors._shrink_in_place(shared, 1.0, block, axes, joint)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_overlapping_low_rank_blocks(device, monkeypatch):
+    """The compiled mean over all grids, the same in PyTorch, and in a solver."""
+    make = dict(block=4, overlapping=True)
+    for shape in ((5, 16, 24), (2, 3, 13, 9)):
+        prior = mr.priors.LocallyLowRank((-2, -1), 0.4, (-3,), **make)
+        x = cplx(*shape).to(device)
+        out = prior.prox(x.clone(), 0.5)
+        with torch.enable_grad():
+            leaf = x.clone().requires_grad_()
+            want = prior.prox(leaf, 0.5)
+        assert rel(out, want.detach()) < 5e-6
+        assert 0.05 < float(out.norm() / x.norm()) < 0.95
+    prior = mr.priors.LocallyLowRank((-2, -1), 0.1, **make)
+    A = mr.Sense(cplx(4, 16, 24).to(device), (5, 16, 24))
+    b = A.H(A(cplx(5, 16, 24, seed=1).to(device)))
+    a = mr.fista(A.N, b, prior, iters=8), mr.admm(A.N, b, prior, iters=5)
+    assert "calls Python" not in mr.solver_plan(A.N, [prior], b)
+    monkeypatch.setattr("mrlang._native.library", lambda *_: None)
+    c = mr.fista(A.N, b, prior, iters=8), mr.admm(A.N, b, prior, iters=5)
+    assert rel(a[0], c[0]) < 1e-5 and rel(a[1], c[1]) < 1e-4
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 def test_low_rank_threshold_workspace_does_not_grow_with_the_image(monkeypatch):
     monkeypatch.setattr("mrlang._priors._COMPILED_UP_TO", {})
@@ -317,14 +343,15 @@ def test_solvers_take_priors(device):
         calls.append(sigma)
         return mr.soft_threshold(x, 0.0)
 
-    mr.fista(A.N, b, mr.priors.ImplicitPrior(denoiser, 0.05), step=1.0, iters=3)
+    with torch.no_grad():
+        mr.fista(A.N, b, mr.priors.ImplicitPrior(denoiser, 0.05), step=1.0, iters=3)
     assert calls == [0.05] * 3
 
 
 def test_admm_agrees_with_fista_on_the_same_problem():
     A = mr.Sense(cplx(3, 16, 16), mask=torch.ones(16, 16))
     b = A.H(A(cplx(16, 16, seed=4)))
-    W = mr.priors.Wavelet((-2, -1), 0.5, randshift=False)
+    W = mr.priors.Wavelet((-2, -1), 0.5, randshift=False, edges="periodic")
     x1 = mr.fista(A.N, b, W, iters=400)
     x2 = mr.admm(A.N, b, W, rho=2.0, iters=150, cg_tol=1e-5)
     assert rel(x1, x2) < 1e-3
@@ -350,7 +377,8 @@ def test_solver_options():
     assert rel(A.N(x), b) < 2e-3
     # Continuation: BART's exp(log(c) i / n), and the last factor used twice.
     steps.clear()
-    mr.fista(A.N, b, prox, step=0.5, iters=4, continuation=0.1)
+    with torch.no_grad():  # with gradients, once more: does it depend on something?
+        mr.fista(A.N, b, prox, step=0.5, iters=4, continuation=0.1)
     want = [0.5 * 0.1 ** (i / 4) for i in (1, 2, 3, 3)]
     assert steps == pytest.approx(want)
     # Nothing to solve, and nothing that can be solved.

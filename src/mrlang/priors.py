@@ -10,21 +10,26 @@ proximal function::
 
 Names and arguments follow bartorch's, and a weight means the same; the
 classes note where results differ, and src/tests/test_against_bartorch.py
-compares them where bartorch is installed.  Any object with ``prox(v, step)``
-and ``transform(shape)`` can be used, so a prior of one's own is a small class.
+compares them where bartorch is installed.  A weight may be a scalar tensor
+that requires a gradient, and every proximal step is differentiable.  Any
+object with ``prox(v, step)`` and ``transform(shape)`` can be used, so a prior
+of one's own is a small class.
 """
 
 from __future__ import annotations
 
+import copy
+import itertools
 import math
 from collections.abc import Callable, Sequence
 
 import torch
 
+from ._autograd import recorded
 from ._linop import Gradient, LinearOperator
-from ._priors import Wavelet as _WaveletTransform
 from ._priors import _shrink_in_place, low_rank_threshold, singular_values
 from ._solvers import soft_threshold
+from ._wavelet import AnyWavelet
 
 __all__ = [
     "Prior",
@@ -42,6 +47,11 @@ def _axes(axes: int | Sequence[int] | None) -> tuple[int, ...]:
     return () if axes is None else (axes,) if isinstance(axes, int) else tuple(axes)
 
 
+def _weight(w: float | torch.Tensor) -> float | torch.Tensor:
+    """A weight: a number, or a real scalar tensor to be differentiated in."""
+    return w if isinstance(w, torch.Tensor) else float(w)
+
+
 def _magnitude(x: torch.Tensor, joint_axes: tuple[int, ...]) -> torch.Tensor:
     if joint_axes:
         return torch.linalg.vector_norm(x, dim=joint_axes)
@@ -52,6 +62,8 @@ class Prior:
     """``g(G x)``.  Subclasses give ``prox`` and, unless ``G`` is the
     identity, ``transform``."""
 
+    _symmetric = True  # the derivative of ``prox``, as that of a convex function
+
     def transform(self, shape: Sequence[int]) -> LinearOperator | None:
         """``G`` for an image of ``shape``; None for the identity."""
         return None
@@ -60,6 +72,15 @@ class Prior:
         """``argmin_z g(z) + ||z - v||^2 / (2 step)``.  May overwrite ``v``
         and return it."""
         raise NotImplementedError
+
+    def _steady(self) -> Prior:
+        """This prior without random shifts: the map to differentiate where
+        the solution, not one application, is differentiated."""
+        if not getattr(self, "randshift", False):
+            return self
+        other = copy.copy(self)
+        other.randshift = False
+        return other
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         """The value ``g(G x)``, as a real scalar tensor."""
@@ -75,8 +96,10 @@ class L1(Prior):
     """``weight * ||x||_1``.  Entries along ``joint_axes`` are kept or
     shrunk together, as one 2-norm."""
 
-    def __init__(self, weight: float, joint_axes: int | Sequence[int] = ()) -> None:
-        self.weight = float(weight)
+    def __init__(
+        self, weight: float | torch.Tensor, joint_axes: int | Sequence[int] = ()
+    ) -> None:
+        self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
 
     def prox(self, v, step):
@@ -89,52 +112,61 @@ class L1(Prior):
 class L2(Prior):
     """``weight / 2 * ||x||^2`` (Tikhonov)."""
 
-    def __init__(self, weight: float) -> None:
-        self.weight = float(weight)
+    def __init__(self, weight: float | torch.Tensor) -> None:
+        self.weight = _weight(weight)
 
     def prox(self, v, step):
-        return v.mul_(1.0 / (1.0 + self.weight * step))
+        scale = 1.0 / (1.0 + self.weight * step)
+        return v * scale if recorded(v, self.weight, step) else v.mul_(scale)
 
     def __call__(self, x):
         return 0.5 * self.weight * torch.linalg.vector_norm(x) ** 2
 
 
 class Wavelet(Prior):
-    """``weight * ||W x||_1`` with ``W`` an orthogonal wavelet transform over
-    ``axes``.
+    """``weight * ||W x||_1`` with ``W`` a wavelet transform over ``axes``, of
+    any size: BART's, edges included.
 
     ``W`` is inside the proximal step (transform, shrink, transform back), so
-    the prior works with ``fista`` as well as ``admm``.  ``"haar"`` equals
-    BART's; ``"dau2"`` does except near the edges of the image, where BART keeps
-    a few extra coefficients and this transform is periodic.
+    the prior works with ``fista`` as well as ``admm``.
 
     Parameters
     ----------
     axes, weight, joint_axes
         ``joint_axes``: coefficients along them are shrunk together.
-    family : ``"dau2"`` (default), ``"haar"``, ``"db4"``
+    family : ``"dau2"`` (default), ``"haar"``, ``"cdf44"``, ``"db4"``
     levels : int, optional
-        By default BART's: another level as long as the band it splits has 16
-        entries or more, and the sizes are divisible.
+        By default BART's rule: an axis is split again as long as the band to
+        split has 16 entries or more along it.
     randshift : bool
         Shift the image by a random offset before each transform and back
         after it (cycle spinning), which avoids blocky artefacts.
+    edges : ``"mirror"``, as BART, or ``"periodic"``
+        With ``"mirror"`` there are a few more coefficients than entries of the
+        image, so near the edges the step is not exactly the proximal step of
+        the prior's value, and ``fista`` and ``admm`` may differ slightly: by
+        0.6 % for an image of 16 x 16.  ``"periodic"`` is exact for ``"haar"``,
+        ``"dau2"`` and ``"db4"``, and joins opposite edges; sizes must be even.
     """
 
     def __init__(
         self,
         axes: int | Sequence[int],
-        weight: float,
+        weight: float | torch.Tensor,
         joint_axes: int | Sequence[int] = (),
         *,
         family: str = "dau2",
         levels: int | None = None,
         randshift: bool = True,
         seed: int = 0,
+        edges: str = "mirror",
     ) -> None:
         self.axes = _axes(axes)
-        self.weight = float(weight)
+        self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
+        self.edges = edges
+        # Of the derivative of the step.
+        self._symmetric = edges == "periodic" and family != "cdf44"
         self.family, self.levels, self.randshift = family, levels, bool(randshift)
         self._generator = torch.Generator().manual_seed(seed)
         self._transforms: dict[tuple[int, ...], LinearOperator] = {}
@@ -143,30 +175,25 @@ class Wavelet(Prior):
         """The transform ``W`` for an image of ``shape``."""
         shape = tuple(shape)
         if shape not in self._transforms:
-            levels = self.levels
-            if levels is None:
-                # BART's rule (wavelet_filter_flags in src/wavelet/wavelet.c, with
-                # the minimum size of 16 of src/grecon/optreg.c): split again
-                # while the band is not below 16.  Halving must come out even.
-                sizes = [shape[a] for a in self.axes]
-                levels = 1
-                while all(
-                    n >> levels >= 16 and n % 2 ** (levels + 1) == 0 for n in sizes
-                ):
-                    levels += 1
-            name = {"dau2": "db2"}.get(self.family, self.family)
-            self._transforms[shape] = _WaveletTransform(shape, self.axes, levels, name)
+            self._transforms[shape] = AnyWavelet(
+                shape, self.axes, self.levels, self.family, edges=self.edges
+            )
         return self._transforms[shape]
+
+    def _shifts(self, W) -> list[int]:
+        """The next random shift of the image, along each of ``axes``."""
+        n = (len(self.axes),)
+        return torch.randint(0, 2**W.levels, n, generator=self._generator).tolist()
 
     def prox(self, v, step):
         W = self.wavelet(v.shape)
         shifts = None
         if self.randshift:
-            shifts = torch.randint(0, 2**W.levels, (len(self.axes),), generator=self._generator).tolist()  # fmt: skip # noqa: E501
+            shifts = self._shifts(W)
             v = torch.roll(v, shifts, self.axes)
         c = soft_threshold(W(v), self.weight * step, self.joint_axes)
         del v
-        out = W.H(c)
+        out = W.inverse(c)
         if shifts is not None:
             out = torch.roll(out, [-s for s in shifts], self.axes)
         return out
@@ -187,13 +214,13 @@ class TotalVariation(Prior):
     def __init__(
         self,
         axes: int | Sequence[int],
-        weight: float,
+        weight: float | torch.Tensor,
         joint_axes: int | Sequence[int] = (),
         *,
         isotropic: bool = True,
     ) -> None:
         self.axes = _axes(axes)
-        self.weight = float(weight)
+        self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
         self.isotropic = bool(isotropic)
 
@@ -225,6 +252,12 @@ class LocallyLowRank(Prior):
     divide is extended periodically, and one shorter than ``block`` is
     covered by one block.
 
+    ``overlapping`` takes the mean over every place the grid can have instead,
+    ``block ** len(axes)`` times the work: no block edges, and no randomness.
+    Blocks continue at the opposite edge of the image, so that every voxel is
+    in as many blocks.  BART's do not, and its images fade towards the edges;
+    elsewhere the two are equal.
+
     As in BART, ``weight`` is multiplied by ``sqrt(m) + sqrt(n) +
     sqrt(log(B min(m, n)))`` for ``B`` blocks of ``m`` by ``n``, about the
     largest singular value of unit noise, so that one weight serves blocks of
@@ -238,19 +271,20 @@ class LocallyLowRank(Prior):
     def __init__(
         self,
         axes: int | Sequence[int],
-        weight: float,
+        weight: float | torch.Tensor,
         joint_axes: int | Sequence[int] | None = None,
         *,
         block: int = 8,
         randshift: bool = True,
+        overlapping: bool = False,
         scaled: bool = True,
         seed: int = 0,
     ) -> None:
         self.axes = _axes(axes)
-        self.weight = float(weight)
+        self.weight = _weight(weight)
         self.joint_axes = None if joint_axes is None else _axes(joint_axes)
         self.block, self.randshift = int(block), bool(randshift)
-        self.scaled = bool(scaled)
+        self.overlapping, self.scaled = bool(overlapping), bool(scaled)
         self._generator = torch.Generator().manual_seed(seed)
 
     def _grid(self, shape: Sequence[int]) -> tuple[list[int], list[int], float]:
@@ -269,8 +303,15 @@ class LocallyLowRank(Prior):
         m, n = math.prod(shape[a] for a in joint), math.prod(block)
         rest = [d for a, d in enumerate(shape) if a not in axes and a not in joint]
         count = math.prod(rest) * math.prod(sizes) // n
+        if self.overlapping and count > 1:  # BART's: those over no edge
+            places = [s - b + 1 for s, b in zip(sizes, block, strict=True)]
+            count = math.prod(rest) * math.prod(places)
         width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
         return block, sizes, self.weight * width
+
+    def _shifts(self, block: Sequence[int]) -> list[int]:
+        """The next random shift of the grid of blocks, along each of ``axes``."""
+        return [int(torch.randint(0, b, (), generator=self._generator)) for b in block]
 
     def _extended(self, x: torch.Tensor, sizes: Sequence[int]) -> torch.Tensor:
         for a, size in zip(self.axes, sizes, strict=True):
@@ -283,14 +324,24 @@ class LocallyLowRank(Prior):
         shape, t = v.shape, weight * step
         v = self._extended(v, sizes)
         shifts = None
-        if self.randshift:
-            shifts = [
-                int(torch.randint(0, b, (), generator=self._generator)) for b in block
-            ]
-        if t > 0 and _shrink_in_place(
-            v, t, block, self.axes, self.joint_axes, shifts and [-s for s in shifts]
+        if self.randshift and not self.overlapping:
+            shifts = self._shifts(block)
+        if (
+            t > 0
+            and not recorded(v, t)
+            and _shrink_in_place(
+                *(v, t, block, self.axes, self.joint_axes),
+                *(shifts and [-s for s in shifts], self.overlapping),
+            )
         ):
             out = v
+        elif self.overlapping:
+            out = 0.0
+            for shift in itertools.product(*map(range, block)):
+                p = torch.roll(v, shift, self.axes)
+                p = low_rank_threshold(p, t, block, self.axes, self.joint_axes)
+                out = out + torch.roll(p, [-s for s in shift], self.axes)
+            out = out / math.prod(block)
         else:
             if shifts is not None:
                 v = torch.roll(v, shifts, self.axes)
@@ -305,15 +356,53 @@ class LocallyLowRank(Prior):
 
     def __call__(self, x):
         block, sizes, weight = self._grid(x.shape)
-        s = singular_values(self._extended(x, sizes), block, self.axes, self.joint_axes)
-        return weight * s.sum()
+        x = self._extended(x, sizes)
+        shifts = [[0] * len(block)]
+        if self.overlapping:
+            shifts = list(itertools.product(*map(range, block)))
+        total = 0.0
+        for s in shifts:
+            moved = torch.roll(x, s, self.axes)
+            total = (
+                total + singular_values(moved, block, self.axes, self.joint_axes).sum()
+            )
+        return weight * total / len(shifts)
+
+
+class Tangent(Prior):
+    """The derivative of soft thresholding at ``point``, in the place of the
+    proximal step it is the derivative of: what a solver runs with when it
+    solves for a gradient.  Not a prior by itself."""
+
+    def __init__(
+        self, point: torch.Tensor, weight: float | torch.Tensor, joint_axes=()
+    ) -> None:
+        self.point, self.weight, self.joint_axes = point, float(weight), joint_axes
+
+    def prox(self, v, step):
+        """(1 - c) v + c p <p, v> / |p|^2 where |p| exceeds the threshold t,
+        with c = t / |p|, and zero elsewhere."""
+        p, t = self.point, self.weight * step
+        inner = (p.real * v.real + p.imag * v.imag) if p.is_complex() else p * v
+        square = p.abs().square()
+        if self.joint_axes:
+            inner = inner.sum(self.joint_axes, keepdim=True)
+            square = square.sum(self.joint_axes, keepdim=True)
+        size = square.sqrt()
+        c = torch.where(size > t, t / size, 1.0)
+        along = torch.where(size > t, c * inner / square, 0.0)
+        return (1 - c) * v + along * p
 
 
 class NonNegative(Prior):
     """The real and the imaginary part are each at least zero."""
 
     def prox(self, v, step):
-        (torch.view_as_real(v) if v.is_complex() else v).clamp_(min=0)
+        parts = torch.view_as_real(v) if v.is_complex() else v
+        if recorded(v):
+            parts = parts.clamp(min=0)
+            return torch.view_as_complex(parts) if v.is_complex() else parts
+        parts.clamp_(min=0)
         return v
 
     def __call__(self, x):

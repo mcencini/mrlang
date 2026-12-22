@@ -1,5 +1,6 @@
 """Build the hand-written modules: the locally-low-rank prior
-(runtime/low_rank.h) and the solvers (runtime/solvers.h).  Each is one small
+(runtime/low_rank.h), wavelets of any size (runtime/wavelet.h) and the solvers
+(runtime/solvers.h).  Each is one small
 library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
 for CUDA.
 
@@ -27,7 +28,7 @@ from toolchain import (
     toolchain,
 )
 
-MODULES = ("low_rank", "solvers")
+MODULES = ("low_rank", "solvers", "wavelet")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
@@ -67,6 +68,7 @@ def main() -> None:
                 dst = out / f"{name}_cpu_{level}{target.suffix}"
                 obj = dst.with_suffix(f".{os.getpid()}.o")
                 fast = ["-ffp-contract=fast", "-fno-math-errno"]
+                fast.append("-Wno-psabi")  # vectors stay inside the library
                 fast += _level_flags(level, zig=target.name == "macos-arm64")
                 if target.name in FOREIGN:
                     cc = tools["c++"]

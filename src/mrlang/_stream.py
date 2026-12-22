@@ -28,6 +28,7 @@ import contextlib
 import contextvars
 import ctypes
 import dataclasses
+import gc
 import math
 import os
 import subprocess
@@ -513,6 +514,16 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         f = f.op if isinstance(f, _Adjoint) else f
         made[id(f)] = getattr(f, "_inflated_bytes", 0)
     each += sum(made.values())
+    if solve is None and each * split.count > budget:
+        # Before memory is called short: an operator the user dropped keeps
+        # its weights until Python's collector runs, because it and what it
+        # caches (adjoint, normal, plans) refer to each other.  Run it now,
+        # so that such memory is never the reason for slabs or streaming.
+        if gc.collect():
+            free = free_memory(device)
+            budget = int(free * (1.0 - s.headroom))
+            if s.budget is not None:
+                budget = min(budget, s.budget)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
     elif each * split.count <= budget and (

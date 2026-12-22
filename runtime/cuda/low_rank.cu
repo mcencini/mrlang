@@ -6,50 +6,98 @@
 
 #include <cuda_runtime.h>
 
-#define DEVICE __device__ __host__
-#define BODY __device__
-#define PARALLEL(i, n)                                                                             \
-  for (int64_t i = threadIdx.x; i < static_cast<int64_t>(n); i += blockDim.x)
-#define SYNC __syncthreads()
-#define ALONE (threadIdx.x == 0)
 #include "../low_rank.h"
 
 using namespace mrlang_low_rank;
 
 extern __shared__ int64_t scratch[];
 
+static size_t scratch_bytes(int k, int n) {
+  return n * sizeof(int64_t) + 2 * n * n * sizeof(cx) + n / 2 * sizeof(Rotation<float>) +
+         (n + 2) * sizeof(float) + sizeof(int);
+}
+
+__device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_t *rows,
+                                             const Work<float> &w) {
+  const Threads team;
+  const int k = p.k, n = (k + 1) & ~1;
+  const int l = int(p.by_joint ? p.voxels : p.joint);
+  int64_t corner_[MAX_AXES], at;
+  const int64_t *start = corner(p, b, at, corner_) ? corner_ : nullptr;
+  cx *const base = p.data + at;
+
+  team.each(k, [&](int i) { rows[i] = near(p, start, i); });
+  team.sync();
+  // The Gram matrix, one entry and its mirror per item.
+  team.each(k * (k + 1) / 2, [&](int e) {
+    int i = 0, j = e;
+    while (j > i)
+      j -= ++i;
+    const cx *a = base + rows[i], *c = base + rows[j];
+    cx sum{0.f, 0.f};
+    for (int v = 0; v < l; ++v) {
+      const int64_t o = far(p, start, v);
+      sum = sum + a[o] * conj(c[o]);
+    }
+    w.G[i * n + j] = sum;
+    w.G[j * n + i] = conj(sum);
+  });
+  team.sync();
+  shrinkage(team, k, p.t, w);
+  team.each(l, [&](int v) {
+    cx *const column = base + far(p, start, v);
+    cx x[MAX_K];
+    for (int i = 0; i < k; ++i)
+      x[i] = column[rows[i]];
+    for (int i = 0; i < k; ++i) {
+      cx sum{0.f, 0.f};
+      for (int j = 0; j < k; ++j)
+        sum = sum + w.G[i * n + j] * x[j];
+      deliver(p, column + rows[i], sum);
+    }
+  });
+}
+
 __global__ void low_rank(Problem p) {
   const int n = (p.k + 1) & ~1;
-  Work w;
-  w.at = scratch;
+  Work<float> w;
   w.G = reinterpret_cast<cx *>(scratch + n);
   w.V = w.G + n * n;
-  w.R = reinterpret_cast<Rotation *>(w.V + n * n);
-  w.trace = reinterpret_cast<float *>(w.R + n / 2);
-  w.flag = reinterpret_cast<int *>(w.trace + 2);
-  w.to = nullptr;
+  w.R = reinterpret_cast<Rotation<float> *>(w.V + n * n);
+  w.sums = reinterpret_cast<float *>(w.R + n / 2);
+  w.bound = w.sums + n;
+  w.more = reinterpret_cast<int *>(w.bound + 2);
   // More image blocks than one launch takes: each thread block does several.
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
-    shrink_block(p, b, w);
-    SYNC;
+    shrink_block(p, b, scratch, w);
+    __syncthreads();
   }
 }
 
+static void launch(const Problem &p, cudaStream_t stream) {
+  int threads = p.k <= 8 ? 32 : p.k <= 16 ? 64 : 128;
+  int64_t grid = p.blocks < 65535 ? p.blocks : 65535;
+  dim3 blocks(static_cast<unsigned>(grid)), shape(threads);
+  low_rank<<<blocks, shape, scratch_bytes(p.k, (p.k + 1) & ~1), stream>>>(p);
+}
+
+// With `room`, an array like the data (both without gaps): overlapping blocks.
 extern "C" __attribute__((visibility("default"))) const char *
-mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, int block, float t,
-                     void *stream) {
+mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, int block, float t, void *room,
+                     void *queue) {
+  const cudaStream_t stream = static_cast<cudaStream_t>(queue);
   Problem p;
   if (const char *why = describe(p, data, rank, axes, block, t))
     return why;
   if (p.blocks == 0)
     return nullptr;
-  const int n = (p.k + 1) & ~1;
-  size_t bytes = n * sizeof(int64_t) + 2 * n * n * sizeof(cx) + n / 2 * sizeof(Rotation) +
-                 2 * sizeof(float) + sizeof(int);
-  int threads = p.k <= 8 ? 32 : p.k <= 16 ? 64 : 128;
-  int64_t grid = p.blocks < 65535 ? p.blocks : 65535;
-  dim3 blocks(static_cast<unsigned>(grid)), shape(threads);
-  low_rank<<<blocks, shape, bytes, static_cast<cudaStream_t>(stream)>>>(p);
+  if (room) {
+    const size_t bytes = p.blocks * p.voxels * p.joint * sizeof(cx);
+    cudaMemsetAsync(room, 0, bytes, stream);
+    every_grid(p, static_cast<cx *>(room), [&](const Problem &q) { launch(q, stream); });
+    cudaMemcpyAsync(data, room, bytes, cudaMemcpyDeviceToDevice, stream);
+  } else
+    launch(p, stream);
   cudaError_t err = cudaGetLastError();
   return err == cudaSuccess ? nullptr : cudaGetErrorString(err);
 }
