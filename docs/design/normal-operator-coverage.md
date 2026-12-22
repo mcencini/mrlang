@@ -8,10 +8,10 @@ means forward then adjoint: correct, but with samples at run time.
 
 | Sampling | Normal operator | State |
 |---|---|---|
-| Cartesian 2-D, 3-D, mask | mask squared between two FFTs, one fused kernel | yes; transforms every axis, also those the mask does not vary along (bartorch `_CartesianNative` skips them) |
+| Cartesian 2-D, 3-D, mask | mask squared between two FFTs, one fused kernel | yes; transforms every axis. Skipping the axes the mask does not vary along (bartorch `_CartesianNative`) is written and tested (`_linop.SKIP_CONSTANT_AXES`) but off: on the CPU the transform along inner axes measured no faster, and 2.6 times slower at 96^3 |
 | Cartesian, table of phase encodes or of single grid points (`positions=`) | counts on the image's grid between two FFTs | yes (`mr.Sampled`); gather and scatter of the forward are PyTorch calls |
 | Non-Cartesian 2-D, 3-D (`traj=`) | Toeplitz: 2^d frequency sets at image size, or the doubled grid in 1-D and 2-D on a card | yes |
-| Stack (2-D non-Cartesian, Cartesian kz) | found from the trajectory: 4 sets instead of 8 | yes; the further step, FFT along z and 2-D problems batched over it (bartorch `_stack`), is missing |
+| Stack (2-D non-Cartesian, Cartesian kz) | found from the trajectory: 4 sets instead of 8 | yes; a full stack (every kz, same spokes and weights, bartorch `_stack`) becomes 2-D transforms and an FFT along z, with one 2-D function for all slices; with positions missing, or with a basis, it stays 3-D with 4 sets |
 | Gridded samples given as a trajectory (after iGROG) | found from the trajectory: one set, the Cartesian normal | yes |
 | Wave | point-spread function along the readout, then Cartesian (bartorch `_WaveNative`) | missing |
 

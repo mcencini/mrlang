@@ -384,8 +384,8 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
     ) -> None:
-        if toeplitz not in (True, False, "sets", "grid"):
-            raise ValueError('toeplitz is True, False, "sets" or "grid"')
+        if toeplitz not in (True, False, "sets", "grid", "pairs"):
+            raise ValueError('toeplitz is True, False, "sets", "grid" or "pairs"')
         #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
         #: for half the memory at a rounding of 2^-9 of each value (bartorch
         #: keeps a streamed function that way: bf16_enabled in
@@ -474,6 +474,8 @@ class NUFFT(LinearOperator):
     def _toeplitz(self) -> LinearOperator:
         """A^H A as a convolution with the point-spread function, on a grid
         of twice the size: no gridding and no samples at run time."""
+        if "_stack_plane" in self.__dict__:  # a full stack: mr.Sense
+            return self._stack_plane._toeplitz()
         ndim = len(self.spatial)
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
@@ -554,7 +556,7 @@ class NUFFT(LinearOperator):
             return op
 
         every = list(itertools.product(*[(0,) if w else (0, 1) for w in whole]))
-        why = None
+        why = self.__dict__.get("_stack_why")
         if all(whole):
             why = (
                 "every sample lies on the grid: one frequency set on the "
@@ -573,7 +575,52 @@ class NUFFT(LinearOperator):
         # largest thing a 3-D subspace reconstruction holds).
         streamed = self._stream_sets
         if streamed is None:
-            streamed = device.type == "cuda"
+            # A single set is the Cartesian normal: nothing to take turns.
+            # Nor has a function of a few MiB (a stack's plane: 0.1 MiB)
+            # anything to gain from living on the host.
+            entries = 1
+            if self.basis is not None:
+                count = self.basis.shape[0]
+                entries = count * (count + 1) // 2
+                entries *= 1 if _basis_is_real(self.basis) else 2
+            held = 4 * len(every) * entries * math.prod(self.spatial)
+            streamed = device.type == "cuda" and len(every) > 1 and held > (16 << 20)
+        # bartorch's pair kernels, where asked for and where they exist: a
+        # real function on a cubic grid they were compiled for.
+        paired = False
+        if self.toeplitz == "pairs" or (
+            self.toeplitz is True and device.type == "cuda"
+        ):
+            from . import _paired, _stream
+
+            count = 1 if self.basis is None else self.basis.shape[0]
+            paired = (
+                device.type == "cuda"
+                and len(every) == 8
+                and (self.basis is None or _basis_is_real(self.basis))
+                and _paired.takes(self.spatial, count)
+            )
+            if self.toeplitz == "pairs" and not paired:
+                raise ValueError(
+                    "toeplitz='pairs' needs a card, a real function, three "
+                    "axes off the grid, and a cubic size and a number of "
+                    "coefficients paired_cuda.so was built for"
+                )
+            if paired and self.toeplitz is True:
+                # By default only while the eight sets, which these kernels
+                # keep on the card, take at most a quarter of the budget.
+                # RTX 4060, 4 coils of 192^3: 72 ms against 247 ms for the
+                # generated set kernels, same result to 5e-7.
+                entries = count * (count + 1) // 2
+                size = 2 if self.storage is torch.bfloat16 else 4
+                need = size * 8 * entries * math.prod(self.spatial)
+                settings = _stream._SETTINGS.get()
+                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+                if settings.budget is not None:
+                    budget = min(budget, settings.budget)
+                paired = need <= budget // 4
+            if paired:
+                streamed = False
 
         def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(
@@ -599,6 +646,11 @@ class NUFFT(LinearOperator):
                 walk = _SetWalk(self.ishape, host, makers, device)
                 walk.state["why"] = why
                 return walk
+            if paired:
+                held = torch.stack([restricted(T, bits) for bits in every])[:, None]
+                if self.storage is not None:
+                    held = held.to(self.storage)
+                return _paired.Pairs(self.ishape, held.contiguous())
             for bits in every:
                 K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
                 K._why = why
@@ -650,6 +702,11 @@ class NUFFT(LinearOperator):
                 walk = _SetWalk(self.ishape, parts, makers, device)
                 walk.state["why"] = why
                 return walk
+            if paired:
+                held = torch.stack(parts)
+                if self.storage is not None:
+                    held = held.to(self.storage)
+                return _paired.Pairs(self.ishape, held.contiguous())
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,
@@ -699,8 +756,8 @@ class NUFFT(LinearOperator):
         fits a tenth of the memory budget, the sets otherwise.
         ``toeplitz="sets"`` or ``"grid"`` decides by hand.
         """
-        if self.toeplitz in ("sets", "grid"):
-            return self.toeplitz == "sets"
+        if self.toeplitz in ("sets", "grid", "pairs"):
+            return self.toeplitz != "grid"
         ndim = len(self.spatial)
         if device.type != "cuda" or ndim == 3:
             return True
@@ -749,6 +806,7 @@ class NUFFT(LinearOperator):
             )
         P = Pad(self.ishape, full)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=True)
+        middle._why = self.__dict__.get("_stack_why")
         return P.H @ F.H @ middle @ F @ P
 
     #: A slab must divide the coil count: the library's plan is made for one

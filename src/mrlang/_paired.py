@@ -1,0 +1,179 @@
+"""The Toeplitz normal through bartorch's pair kernels, on an NVIDIA card.
+
+``paired_cuda.so`` is bartorch's ``src/csrc/ops/paired.cu`` and
+``paired_rank.cu`` (copies in runtime/cuda/paired/ops): cuFFTDx kernels in
+which the two frequency sets that differ only along x share their transforms
+along z and y, so eight sets cost 20 passes over a volume instead of 48.
+They exist for the cubic grids and numbers of coefficients the library was
+built for, against a real function; ``takes`` says whether a case is one.
+
+Measured on an RTX 4060 (4 coils, 192^3): 72 ms against 247 ms for the
+generated set kernels, the same result to 5e-7.  So they are the default
+where they exist and their eight sets fit a quarter of the memory budget;
+``toeplitz="pairs"`` or ``"sets"`` decides by hand.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import math
+import pathlib
+
+import torch
+
+from ._linop import LinearOperator
+
+
+@functools.cache
+def library():
+    path = pathlib.Path(__file__).parent / "_kernels" / "paired_cuda.so"
+    if not path.exists():
+        return None
+    lib = ctypes.CDLL(str(path))
+    p, i, q = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+    lib.bartorch_paired_takes.argtypes, lib.bartorch_paired_takes.restype = [p, i], i
+    lib.bartorch_paired_create.argtypes = [p, i, i, p]
+    lib.bartorch_paired_create.restype = p
+    lib.bartorch_paired_free.argtypes = [p]
+    lib.bartorch_paired_in.argtypes = [p, i, p, q, p, p]
+    lib.bartorch_paired_fused.argtypes = [p, i, p, p, p, i, p, p, q]
+    lib.bartorch_paired_back.argtypes = [p, i, p, q, p, p]
+    lib.mrlang_cuda_paired_stream.argtypes = [p]
+    lib.mrlang_cuda_paired_last_error.restype = i
+    for name in ("in", "fused", "back", "free"):
+        getattr(lib, f"bartorch_paired_{name}").restype = None
+    lib.mrlang_cuda_paired_stream.restype = None
+    return lib
+
+
+def takes(spatial: tuple[int, ...], coefficients: int) -> bool:
+    lib = library()
+    if lib is None or len(spatial) != 3:
+        return False
+    dims = (ctypes.c_int64 * 3)(*reversed(spatial))
+    return bool(lib.bartorch_paired_takes(dims, coefficients))
+
+
+class Pairs(LinearOperator):
+    """``sum over coils of conj(map) T (map x)`` with ``T`` the Toeplitz
+    normal, a pair of sets at a time.
+
+    ``sets`` holds the eight sets' functions, ``(8, entries, n, n, n)`` real
+    (float32 or bfloat16), in the order of ``NUFFT._toeplitz`` (the last bit
+    is x), which is bartorch's: sets ``2k`` and ``2k + 1`` differ along x.
+    """
+
+    _native = True
+    _sets = True
+    adjoint = False
+
+    def __init__(self, ishape, sets: torch.Tensor, maps=None, state=None) -> None:
+        self.ishape = self.oshape = tuple(ishape)
+        self.sets, self.maps = sets, maps
+        n = self.ishape[-1]
+        entries = sets.shape[1]
+        self.count = (math.isqrt(8 * entries + 1) - 1) // 2
+        lead = self.ishape[:-3]
+        # (coils, [coefficients,] n, n, n) without maps; with them the coils
+        # are summed here and the image is ([coefficients,] n, n, n).
+        self.state = state if state is not None else {}
+        if "handle" not in self.state:
+            lib = library()
+            dims = (ctypes.c_int64 * 3)(n, n, n)
+            shifts = (ctypes.c_float * 24)()
+            for i in range(8):  # bartorch_psf_shift: -(bit / 2), x first
+                for axis in range(3):
+                    shifts[3 * i + axis] = -0.5 * ((i >> axis) & 1)
+            with torch.cuda.device(sets.device):
+                handle = lib.bartorch_paired_create(dims, self.count, 8, shifts)
+            if not handle:
+                raise RuntimeError("the pair kernels could not be made on this card")
+            self.state["handle"] = handle
+            self.state["free"] = _Free(lib, handle)
+        self._lead = lead
+
+    @property
+    def H(self) -> LinearOperator:
+        return self  # a real symmetric function: self-adjoint
+
+    def _around(self, left, right) -> LinearOperator:
+        from ._linop import Coils
+
+        maps = getattr(right, "weights", None)
+        ok = (
+            isinstance(right, Coils)
+            and maps is not None
+            and maps.dtype == torch.complex64
+            and maps.dim() == 4
+            and maps.device == self.sets.device
+        )
+        if not ok:
+            return None
+        return Pairs(right.ishape, self.sets, maps, self.state)
+
+    def _name(self) -> str:
+        return "Coils.H @ Pairs @ Coils" if self.maps is not None else "Pairs"
+
+    @property
+    def _label(self) -> str:
+        held = self.sets.numel() * self.sets.element_size() / 2**20
+        return (
+            "bartorch's pair kernels (cuFFTDx): two sets share their transforms "
+            "along z and y, 20 passes over a volume for the eight sets; "
+            f"function of {held:.0f} MiB as {str(self.sets.dtype)[6:]} on the card, "
+            "a coil at a time"
+        )
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        lib, handle = library(), self.state["handle"]
+        n, r = self.ishape[-1], self.count
+        volume = n**3
+        x = x.resolve_conj().contiguous()
+        out = torch.zeros_like(x)
+        scratch = torch.empty((r, n, n, n), dtype=torch.complex64, device=x.device)
+        bf16 = int(self.sets.dtype == torch.bfloat16)
+        sets = self.sets
+        with torch.cuda.device(x.device):
+            lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
+            if self.maps is not None:
+                each = [(x, out, self.maps[c]) for c in range(self.maps.shape[0])]
+            else:
+                flat_in = x.reshape(-1, r, n, n, n)
+                flat_out = out.reshape(-1, r, n, n, n)
+                each = [(flat_in[c], flat_out[c], None) for c in range(len(flat_in))]
+            for src, dst, m in each:
+                mp = None if m is None else m.data_ptr()
+                for k in range(4):
+                    lib.bartorch_paired_in(
+                        handle, k, src.data_ptr(), volume, mp, scratch.data_ptr()
+                    )
+                    lib.bartorch_paired_fused(
+                        handle,
+                        k,
+                        scratch.data_ptr(),
+                        sets[2 * k].data_ptr(),
+                        sets[2 * k + 1].data_ptr(),
+                        bf16,
+                        None,
+                        None,
+                        volume,
+                    )
+                    lib.bartorch_paired_back(
+                        handle, k, dst.data_ptr(), volume, mp, scratch.data_ptr()
+                    )
+            code = lib.mrlang_cuda_paired_last_error()
+        if code:
+            raise RuntimeError(f"the pair kernels failed with CUDA error {code}")
+        return out
+
+
+class _Free:
+    def __init__(self, lib, handle) -> None:
+        self.lib, self.handle = lib, handle
+
+    def __del__(self) -> None:
+        try:
+            self.lib.bartorch_paired_free(self.handle)
+        except Exception:
+            pass

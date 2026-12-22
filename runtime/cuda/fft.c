@@ -38,7 +38,7 @@ static uint64_t calls;
 #define MAX_PLANS 32
 static struct {
   CUcontext ctx;
-  int type, rank, n[3], batch;
+  int type, rank, n[3], batch, stride;
   cufftHandle handle;
 } plans[MAX_PLANS];
 static int n_plans;
@@ -86,18 +86,28 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
         "a centered FFT over an odd size does not run on CUDA yet", 0);
     return;
   }
-  /* The transformed axes must be the last `nt` ones, on contiguous data. */
+  /* The transformed axes are 1 to 3 neighbours, on contiguous data: the last
+   * ones, or with `trail` dimensions after them (kz of a stack's samples, the
+   * axes a Cartesian pattern varies along).  In the second case the entries
+   * of the dimensions after them are cuFFT's batch, at distance one and with
+   * the transform striding over them, once per entry of the dimensions in
+   * front: cufftPlanMany's advanced data layout. */
+  /* Bit d of the mask is dimension d. */
+  int64_t trail = 0;
+  while (trail < rank && !((axes_mask >> (rank - 1 - trail)) & 1))
+    trail++;
   int nt = 0;
-  while (nt < rank && (axes_mask >> (rank - 1 - nt)) & 1)
+  while (trail + nt < rank && (axes_mask >> (rank - 1 - trail - nt)) & 1)
     nt++;
-  if (nt < 1 || nt > 3 || (axes_mask >> (rank - nt)) << (rank - nt) != axes_mask) {
+  if (nt < 1 || nt > 3 ||
+      (axes_mask & (((int64_t)1 << (rank - trail - nt)) - 1)) != 0) {
     snprintf(message, sizeof message,
-             "the CUDA FFT kernel transforms the last 1 to 3 dimensions only "
+             "the CUDA FFT kernel transforms 1 to 3 neighbouring dimensions "
              "(axes mask %lld, rank %lld)", (long long)axes_mask, (long long)rank);
     mrlang_cuda_set_error(message, 0);
     return;
   }
-  int64_t expected = 1, batch = 1;
+  int64_t expected = 1, batch = 1, stride = 1;
   int n[3] = {1, 1, 1};
   for (int64_t d = rank - 1; d >= 0; d--) {
     if (shape[d] == 0)
@@ -107,12 +117,20 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
       return;
     }
     expected *= shape[d];
-    if (d >= rank - nt)
-      n[d - (rank - nt)] = (int)shape[d];
+    if (d >= rank - trail)
+      stride *= shape[d];
+    else if (d >= rank - trail - nt)
+      n[d - (rank - trail - nt)] = (int)shape[d];
     else
       batch *= shape[d];
   }
-  if (expected / batch > 0x7fffffff || batch > 0x7fffffff) {
+  int64_t block = expected / batch; /* entries of one transform with its trail */
+  int64_t repeats = 1;
+  if (stride > 1) { /* cuFFT's batch is the trail; the front is looped over */
+    repeats = batch;
+    batch = stride;
+  }
+  if (block > 0x7fffffff || batch > 0x7fffffff) {
     mrlang_cuda_set_error("transform too large for this cuFFT interface", 0);
     return;
   }
@@ -130,12 +148,17 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
   for (int i = 0; i < n_plans && !found; i++)
     if (plans[i].ctx == ctx && plans[i].type == type && plans[i].rank == nt &&
         plans[i].n[0] == n[0] && plans[i].n[1] == n[1] &&
-        plans[i].n[2] == n[2] && plans[i].batch == (int)batch) {
+        plans[i].n[2] == n[2] && plans[i].batch == (int)batch &&
+        plans[i].stride == (int)stride) {
       handle = plans[i].handle;
       found = 1;
     }
   if (!found) {
-    int rc = cufft_PlanMany(&handle, nt, n, NULL, 1, 0, NULL, 1, 0, type, (int)batch);
+    int rc = stride == 1
+                 ? cufft_PlanMany(&handle, nt, n, NULL, 1, 0, NULL, 1, 0, type,
+                                  (int)batch)
+                 : cufft_PlanMany(&handle, nt, n, n, (int)stride, 1, n,
+                                  (int)stride, 1, type, (int)batch);
     if (rc) {
       snprintf(message, sizeof message, "cufftPlanMany failed with code %d", rc);
       mrlang_cuda_set_error(message, 0);
@@ -150,6 +173,7 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
       plans[n_plans].n[1] = n[1];
       plans[n_plans].n[2] = n[2];
       plans[n_plans].batch = (int)batch;
+      plans[n_plans].stride = (int)stride;
       plans[n_plans].handle = handle;
       n_plans++;
     } /* else: the plan is leaked; 32 distinct shapes per process is ample
@@ -157,14 +181,17 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
   }
   pthread_mutex_unlock(&lock);
 
-  void *data = h->aligned + h->offset * elem_size;
+  char *data = h->aligned + h->offset * elem_size;
   int direction = (flags & MRLANG_FFT_INVERSE) ? CUFFT_INVERSE : CUFFT_FORWARD;
-  int rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, data, data, direction)
-                             : cufft_ExecZ2Z(handle, data, data, direction);
-  if (rc) {
-    snprintf(message, sizeof message, "cuFFT execution failed with code %d", rc);
-    mrlang_cuda_set_error(message, 0);
-    return;
+  for (int64_t r = 0; r < repeats; r++) {
+    void *at = data + r * block * elem_size;
+    int rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, at, at, direction)
+                               : cufft_ExecZ2Z(handle, at, at, direction);
+    if (rc) {
+      snprintf(message, sizeof message, "cuFFT execution failed with code %d", rc);
+      mrlang_cuda_set_error(message, 0);
+      return;
+    }
   }
   __sync_fetch_and_add(&calls, 1);
 }
