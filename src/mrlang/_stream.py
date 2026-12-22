@@ -35,6 +35,11 @@ import torch
 from ._linop import FFT, Dwt, Linop, Mix, Multiply, Pad, _Adjoint, _Compose
 
 HEADROOM = 0.2  # the share of free memory that is never planned for
+#: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
+#: runs in slabs of about SLAB_TARGET even when it would fit whole.  From one
+#: set of measurements on an RTX 4060; to be refined per device.
+WHOLE_UP_TO = 64 << 20
+SLAB_TARGET = 16 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -331,8 +336,16 @@ def choose(split: Split, input_device: torch.device) -> Choice:
     each = 2 * per + staged
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
-    elif each * split.count <= budget:
+    elif each * split.count <= budget and (
+        device.type != "cuda" or per * split.count <= WHOLE_UP_TO
+    ):
         slab, why = split.count, "fits the budget whole"
+    elif each * split.count <= budget:
+        # It would fit, but on a card a smaller working set was measured
+        # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
+        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).
+        slab = max(1, min(split.count, SLAB_TARGET // per))
+        why = "a smaller working set is faster than the whole operator"
     else:
         slab = max(1, min(split.count, budget // max(each, 1)))
         why = (
