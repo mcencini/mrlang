@@ -1652,3 +1652,252 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
         assert seen[-1]  # free memory was read again after collecting
     finally:
         gc.enable()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["traj", "mask", "positions"])
+@pytest.mark.parametrize(
+    "which", [(0, None, 2), (None, None, 2), (0, 1, 2), (None, None, None)]
+)  # noqa: E501
+def test_sense_over_several_extra_axes(device, kind, which):
+    """Cardiac, respiratory and contrast axes at once: a basis compresses
+    its axis, None keeps it item by item (bartorch's encoding axes).  The
+    result equals the frames written out, and the normal holds a function
+    per item with the bases contracted together: no samples at run time."""
+    g = torch.Generator().manual_seed(6)
+    spatial, sizes = (12, 10), (4, 3, 5)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    given = [torch.randn(2, n, generator=g).to(device) for n in sizes]
+    bases = tuple(None if j is None else given[j] for j in which)
+    if kind == "traj":
+        sampling = ((torch.rand(*sizes, 6, 20, 2, generator=g) - 0.5) * 10).to(device)
+        w = torch.rand(*sizes, 6, 20, generator=g).to(device)
+        extra = {"tolerance": 1e-6}
+    elif kind == "mask":
+        sampling = (torch.rand(*sizes, *spatial, generator=g) < 0.4).float().to(device)
+        w, extra = None, {}
+    else:
+        sampling = torch.stack(
+            [torch.randint(0, n, (*sizes, 30), generator=g) for n in spatial], -1
+        ).to(device)
+        w, extra = torch.rand(*sizes, 30, generator=g).to(device), {}
+    E = mr.Sense(maps, weights=w, basis=bases, **{kind: sampling}, **extra)
+    full = mr.Sense(maps, weights=w, basis=(None,) * 3, **{kind: sampling}, **extra)
+    want_shape = tuple(n if b is None else 2 for n, b in zip(sizes, bases, strict=True))
+    assert E.ishape == (*want_shape, *spatial)
+    assert E.oshape == full.oshape and E.oshape[:4] == (3, *sizes)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g).to(device)
+    frames = x
+    for j, B in enumerate(bases):
+        if B is not None:
+            frames = torch.tensordot(frames, B.to(x.dtype), dims=([j], [0])).movedim(
+                -1, j
+            )  # noqa: E501
+    ref = full(frames)
+    assert (E(x) - ref).norm() <= 1e-5 * ref.norm()
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 1e-4 * want.norm()
+    plan = E.N.plan()
+    assert "NUFFT" not in plan and "Sampled" not in plan
+    # One bank of maps, whatever the number of items.
+    banks = {
+        f.weights.data_ptr()
+        for block in E._factors()
+        for _, t in getattr(block, "terms", [])
+        for f in t._factors()
+        if type(f).__name__ == "Coils"
+    }
+    assert banks <= {maps.data_ptr()}
+
+
+def test_items_take_turns_on_the_card_when_their_plans_do_not_fit(monkeypatch):
+    """Frames with a trajectory each: when the cuFINUFFT plans would not fit
+    together, the plan of the item last used is released before the next is
+    made.  The rule is checked here with the card stood in for."""
+    from mrlang import _nufft, _stream
+
+    g = torch.Generator().manual_seed(7)
+    maps = torch.randn(2, 12, 10, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(3, 40, 2, generator=g) - 0.5) * 10
+    E = mr.Sense(maps, traj=traj, basis=(None,))
+    block = next(f for f in E._factors() if hasattr(f, "terms"))
+    items = [t._factors()[0] for _, t in block.terms]
+    cuda = torch.device("cuda")
+    for free, resident in ((1 << 40, True), (1 << 16, False)):
+        monkeypatch.setattr(_stream, "free_memory", lambda device, free=free: free)
+        text = _nufft.share_the_card(items, cuda)
+        assert items[0]._group["resident"] is resident
+        assert ("take turns" in text) is not resident
+        released = []
+        for t in items:
+            monkeypatch.setattr(t._points, "kind", "cuda")
+            monkeypatch.setattr(
+                t._points,
+                "release",
+                lambda t=t, released=released: released.append(t),
+                raising=False,
+            )
+        for t in (items[0], items[1], items[1].H, items[2]):
+            t._take_turn()
+        assert released == ([] if resident else [items[0], items[1]])
+    assert _nufft.share_the_card(items, torch.device("cpu")) is None
+
+
+def _a_stack(g, z, spokes, samples, plane_size):
+    plane = (torch.rand(spokes, samples, 2, generator=g) - 0.5) * plane_size
+    kz = (torch.arange(z) - z // 2).float()
+    traj = torch.cat(
+        [
+            plane.expand(z, spokes, samples, 2),
+            kz[:, None, None, None].expand(z, spokes, samples, 1),
+        ],
+        -1,
+    )
+    return traj.reshape(z * spokes, samples, 3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("z", [8, 7])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_a_full_stack_is_2d_transforms_and_an_fft_along_z(device, z, weighted):
+    """bartorch's stack (linop/_sense.py, _stack): blocks of shots at whole
+    kz with the same in-plane samples.  The encoding equals the 3-D
+    transform, and the normal is the 2-D function applied to every slice."""
+    g = torch.Generator().manual_seed(8)
+    spatial = (z, 12, 10)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    traj = _a_stack(g, z, 5, 20, 10).to(device)
+    w = None
+    if weighted:
+        w = torch.rand(5, 20, generator=g).repeat(z, 1).to(device)
+    E = mr.Sense(maps, traj=traj, weights=w, tolerance=1e-6)
+    R = mr.Sense(maps, traj=traj, weights=w, tolerance=1e-6, stack=False)
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(E.oshape, dtype=torch.complex64, generator=g).to(device)
+    assert E.oshape == R.oshape
+    assert (E(x) - R(x)).norm() <= 1e-4 * R(x).norm()
+    assert (E.H(y) - R.H(y)).norm() <= 1e-4 * R.H(y).norm()
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 1e-4 * want.norm()
+    plan = E.N.plan()
+    assert "a stack" in plan and "NUFFT" not in plan
+    assert "not in the kernel catalog" not in plan
+    N = E.N
+    if hasattr(N, "host"):  # sets kept in host memory for a card
+        held = {tuple(N.host.shape[1:])}
+    else:
+        held = {
+            tuple(f.weights.shape)
+            for _, term in getattr(N, "terms", [(1, N)])
+            for f in term._factors()
+            if type(f).__name__ == "Diagonal"
+        }
+    # A function of the plane, not of the volume (doubled, on a card).
+    assert held <= {(12, 10), (24, 20)}
+
+
+def test_stacks_that_are_not_full_stay_3d():
+    g = torch.Generator().manual_seed(9)
+    maps = torch.randn(2, 8, 12, 10, dtype=torch.complex64, generator=g)
+    traj = _a_stack(g, 8, 5, 20, 10)
+    for change in ("missing", "plane", "weights"):
+        t, w = traj.clone(), None
+        if change == "missing":
+            t = t[5:]  # one position along z is absent
+        elif change == "plane":
+            t[3, :, 0] += 0.3  # one block's spokes differ
+        else:
+            w = torch.ones(40, 20)
+            w[7] = 0.5
+        E = mr.Sense(maps, traj=t, weights=w)
+        assert "a stack" not in E.N.plan()
+        assert "4 frequency sets instead of 8" in E.N.plan()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "spatial, pattern, kept",
+    [
+        ((16, 12), (16, 1), 1),
+        ((8, 10, 12), (8, 10, 1), 2),
+        ((8, 10, 12), (8, 1, 1), 1),
+        ((8, 10, 12), (8, 10, 12), 3),
+        ((9, 10, 11), (9, 10, 1), 2),
+    ],
+)
+def test_cartesian_normal_transforms_only_the_axes_the_pattern_varies_along(
+    device, spatial, pattern, kept, monkeypatch
+):
+    """bartorch's _CartesianNative (varying, src/csrc/ops/grid.c): along the
+    readout of a Cartesian scan the two transforms of A^H A cancel.  The
+    rewrite is off by default until it measures faster; here it is on."""
+    from mrlang import _linop
+
+    monkeypatch.setattr(_linop, "SKIP_CONSTANT_AXES", True)
+    g = torch.Generator().manual_seed(10)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    mask = (torch.rand(pattern, generator=g) < 0.5).float().to(device)
+    A = mr.Sense(maps, mask=mask)
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
+    want = A.H(A(x))
+    assert (A.N(x) - want).norm() <= 1e-5 * want.norm()
+    plan = A.N.plan()
+    assert "1 fused kernel" in plan
+    transforms = [f for f in A.N._factors() if type(f).__name__ == "FFT"]
+    assert [len(f.axes) for f in transforms] == [kept]
+    assert ("the normal transforms the other" in plan) == (0 < kept < len(spatial))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch):
+    from mrlang import _linop
+
+    monkeypatch.setattr(_linop, "SKIP_CONSTANT_AXES", True)
+    g = torch.Generator().manual_seed(11)
+    maps = torch.randn(3, 8, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    pos = torch.stack([torch.randint(0, n, (30,), generator=g) for n in (8, 10)], -1)
+    E = mr.Sense(maps, positions=pos.to(device))
+    x = torch.randn(8, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 1e-5 * want.norm()
+    plan = E.N.plan()
+    assert "1 fused kernel" in plan and "the other 2 only" in plan
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
+@pytest.mark.parametrize("coefficients", [1, 4])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage):
+    """bartorch's pair kernels (paired_cuda.so) against the generated set
+    kernels, on the 32^3 grid they are built for."""
+    from mrlang import _paired
+
+    if not _paired.takes((32, 32, 32), coefficients):
+        pytest.skip("paired_cuda.so is not built for this case")
+    g = torch.Generator().manual_seed(12)
+    n, frames = 32, 6
+    lead = () if coefficients == 1 else (frames,)
+    traj = ((torch.rand(*lead, 4000, 3, generator=g) - 0.5) * n).cuda()
+    B = (
+        None
+        if coefficients == 1
+        else torch.randn(coefficients, frames, generator=g).cuda()
+    )  # noqa: E501
+    image = (n, n, n) if B is None else (coefficients, n, n, n)
+    results = {}
+    if coils:
+        maps = torch.randn(coils, n, n, n, dtype=torch.complex64, generator=g).cuda()
+    for how in ("sets", "pairs"):
+        if coils:
+            E = mr.Sense(maps, traj=traj, basis=B, toeplitz=how)
+        else:
+            E = mr.NUFFT(traj, image, basis=B, toeplitz=how, storage=storage)
+        x = torch.randn(
+            image, dtype=torch.complex64, generator=torch.Generator().manual_seed(1)
+        ).cuda()  # noqa: E501
+        results[how] = E.N(x)
+        if how == "pairs":
+            assert "pair kernels" in E.N.plan()
+    scale = results["sets"].norm()
+    assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale

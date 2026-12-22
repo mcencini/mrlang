@@ -178,7 +178,7 @@ class ADMMBlock(_Block):
         rho: float | Sequence[float] = 0.5,
         alpha: float = 1.6,
         cg_iters: int = 10,
-        cg_tol: float = 1e-4,
+        cg_tol: float = 1e-5,
     ) -> None:
         super().__init__()
         self.priors = [priors] if hasattr(priors, "prox") else list(priors)

@@ -457,7 +457,7 @@ def admm(
     rho: float | Sequence[float] = 0.5,
     iters: int = 30,
     cg_iters: int = 10,
-    cg_tol: float = 1e-4,
+    cg_tol: float = 1e-5,
     x0: torch.Tensor | None = None,
     alpha: float = 1.6,
     abstol: float = 0.0,
@@ -479,11 +479,13 @@ def admm(
     Each iteration solves ``(A^H A + rho sum_j G_j^H G_j) x = b + rho sum_j
     G_j^H (z_j - u_j)`` by at most ``cg_iters`` warm-started
     conjugate-gradient steps (fewer once the residual is below ``cg_tol``
-    times the right-hand side; BART's 1e-3 left a 48-spoke radial image at 5.6 %
-    error where 1e-4 reached 1.4 %), then updates each ``z_j`` by its prox and the
-    scaled dual ``u_j``.  ``A.N`` and ``G_j.N`` are compiled kernels; an
-    identity costs none.  Per prior it holds two arrays of the size of
-    ``G_j x``.  ``iters`` counts these outer iterations; ``maxiter`` of BART
+    times the right-hand side; a warm start is soon that close, and a looser
+    tolerance than this one then stalls: after 40 iterations a 48-spoke radial
+    image was 2 % from the solution with 1e-4, 0.06 % with 1e-5), then updates
+    each ``z_j`` by its prox and the scaled dual ``u_j``.  ``A.N`` and
+    ``G_j.N`` are compiled kernels; an identity costs none.  Per prior it holds
+    two arrays of the size of ``G_j x``.
+    ``iters`` counts these outer iterations; ``maxiter`` of BART
     and bartorch is a budget of conjugate-gradient steps instead.
 
     - ``rho``: one value, or one per iteration (the last is repeated).

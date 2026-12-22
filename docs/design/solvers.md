@@ -99,14 +99,14 @@ them.
 
 ## ADMM's inner solve
 
-Ten conjugate-gradient steps with a relative tolerance of 1e-4 are the default.
+Ten conjugate-gradient steps with a relative tolerance of 1e-5 are the default.
 Milliseconds on four CPU cores until the image is within 1 % of the converged one,
 total variation, 128 x 128, 8 coils, `rho` 0.5 and 0.05, with operators scaled so
 that the largest eigenvalue is about one:
 
 | Inner solve | density-weighted radial | Cartesian, 30 % |
 |---|---|---|
-| 10 steps, 1e-4 (default) | 407, 91 | 287, 358 |
+| 10 steps, 1e-4 | 407, 91 | 287, 358 |
 | 10 steps, 1e-3 (BART) | 223, 64 | 223, 716 |
 | 5 steps, no tolerance | 374, 54 | 364, 472 |
 | 3 steps, no tolerance | 204, 38 | 498, 674 |
@@ -114,6 +114,18 @@ that the largest eigenvalue is about one:
 
 Fewer steps win on easy problems and stall on the undersampled Cartesian one. On
 radial data without density weights, BART's tolerance did not reach 1 % within 400
-iterations at `rho` 0.5. The default is seldom the fastest but always arrives.
+iterations at `rho` 0.5, and 1e-4 stalled too. The reason is the warm start: the
+tolerance is relative to the right-hand side, so once the image moves little per
+iteration, the inner solve stops before it has done anything. Distance to the
+solution and time after 40 iterations, 48 radial spokes, `rho` 0.05:
+
+| Tolerance | distance | time |
+|---|---|---|
+| 1e-4 | 2.0 % | 115 ms |
+| 1e-5 (default) | 0.06 % | 204 ms |
+| 1e-6 | 0.02 % | 317 ms |
+
+On the Cartesian and noisy radial problems tried, 1e-5 was at least as close as
+1e-4 for 1.1 to 2.3 times the time, and 1e-6 was no closer.
 `rho` matters more than any of this: on the radial data a value ten times smaller
 was four to eight times faster.

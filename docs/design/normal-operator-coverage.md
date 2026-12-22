@@ -8,10 +8,10 @@ means forward then adjoint: correct, but with samples at run time.
 
 | Sampling | Normal operator | State |
 |---|---|---|
-| Cartesian 2-D, 3-D, mask | mask squared between two FFTs, one fused kernel | yes; transforms every axis, also those the mask does not vary along (bartorch `_CartesianNative` skips them) |
+| Cartesian 2-D, 3-D, mask | mask squared between two FFTs, one fused kernel | yes; transforms every axis. Skipping the axes the mask does not vary along (bartorch `_CartesianNative`) is written and tested (`_linop.SKIP_CONSTANT_AXES`) but off: on the CPU the transform along inner axes measured no faster, and 2.6 times slower at 96^3 |
 | Cartesian, table of phase encodes or of single grid points (`positions=`) | counts on the image's grid between two FFTs | yes (`mr.Sampled`); gather and scatter of the forward are PyTorch calls |
 | Non-Cartesian 2-D, 3-D (`traj=`) | Toeplitz: 2^d frequency sets at image size, or the doubled grid in 1-D and 2-D on a card | yes |
-| Stack (2-D non-Cartesian, Cartesian kz) | found from the trajectory: 4 sets instead of 8 | yes; the further step, FFT along z and 2-D problems batched over it (bartorch `_stack`), is missing |
+| Stack (2-D non-Cartesian, Cartesian kz) | found from the trajectory: 4 sets instead of 8 | yes; a full stack (every kz, same spokes and weights, bartorch `_stack`) becomes 2-D transforms and an FFT along z, with one 2-D function for all slices; with positions missing, or with a basis, it stays 3-D with 4 sets |
 | Gridded samples given as a trajectory (after iGROG) | found from the trajectory: one set, the Cartesian normal | yes |
 | Wave | point-spread function along the readout, then Cartesian (bartorch `_WaveNative`) | missing |
 
@@ -21,16 +21,19 @@ Each extra axis is one of three things.
 
 | Axis is | Cartesian | Non-Cartesian |
 |---|---|---|
-| sampled item by item (cine without a basis, slices) | yes: a mask per item, fused | by hand only (`mr.block_diag` of one NUFFT per item); bartorch builds a stack of kernels in one coil loop (`_item_vector`) |
+| sampled item by item (cine without a basis, slices) | yes: a mask per item, fused | yes: `basis=(None,)`, a transform and a function per item, one bank of maps |
 | weighted (soft gating) | yes: a mask with values | yes: `weights=` |
 | compressed by a subspace | yes: matrix per k-space place, never the frames | yes: packed upper triangle per frequency, real for a real basis |
-| several subspaces at once (multitasking) | only as one basis written out as their product | same |
-| subspace along one axis, items along another | missing | missing |
+| several subspaces at once (multitasking) | yes: `basis=(B1, B2)`, contracted together | yes |
+| subspace along one axis, items along another | yes: `basis=(B1, None)`, a function per item | yes |
 
-This is the largest gap.  The rule that fills it: the function has one entry
-per pair of coefficients of all contracted axes together (packed, real when
-every basis is), and one such function per item of the axes that are not
-contracted; the coil loop is shared.
+The rule (`_encodings._over_axes`, after bartorch's encoding axes): the
+function has one entry per pair of coefficients of all contracted axes
+together (packed, real when every basis is), and one such function per item
+of the axes that are not contracted.  Still to do: the items run one after
+the other, each with its own coil loop and, on a card, its own cuFINUFFT plan
+(bartorch shares one coil loop); the image is permuted (a copy) when item
+axes are not in front.
 
 ## 3. Evolution along the readout (off-resonance, T2*)
 
