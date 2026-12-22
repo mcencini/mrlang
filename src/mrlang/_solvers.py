@@ -483,8 +483,9 @@ def admm(
     tolerance than this one then stalls: after 40 iterations a 48-spoke radial
     image was 2 % from the solution with 1e-4, 0.06 % with 1e-5), then updates
     each ``z_j`` by its prox and the scaled dual ``u_j``.  ``A.N`` and
-    ``G_j.N`` are compiled kernels; an identity costs none.  Per prior it holds two arrays of the size of
-    ``G_j x``.  ``iters`` counts these outer iterations; ``maxiter`` of BART
+    ``G_j.N`` are compiled kernels; an identity costs none.  Per prior it holds
+    two arrays of the size of ``G_j x``.
+    ``iters`` counts these outer iterations; ``maxiter`` of BART
     and bartorch is a budget of conjugate-gradient steps instead.
 
     - ``rho``: one value, or one per iteration (the last is repeated).
