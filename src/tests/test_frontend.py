@@ -1781,13 +1781,19 @@ def test_a_full_stack_is_2d_transforms_and_an_fft_along_z(device, z, weighted):
     assert (E.N(x) - want).norm() <= 1e-4 * want.norm()
     plan = E.N.plan()
     assert "a stack" in plan and "NUFFT" not in plan
-    held = {
-        tuple(f.weights.shape)
-        for _, term in getattr(E.N, "terms", [(1, E.N)])
-        for f in term._factors()
-        if type(f).__name__ == "Diagonal"
-    }
-    assert held == {(12, 10)}  # a function of the plane, not of the volume
+    assert "not in the kernel catalog" not in plan
+    N = E.N
+    if hasattr(N, "host"):  # sets kept in host memory for a card
+        held = {tuple(N.host.shape[1:])}
+    else:
+        held = {
+            tuple(f.weights.shape)
+            for _, term in getattr(N, "terms", [(1, N)])
+            for f in term._factors()
+            if type(f).__name__ == "Diagonal"
+        }
+    # A function of the plane, not of the volume (doubled, on a card).
+    assert held <= {(12, 10), (24, 20)}
 
 
 def test_stacks_that_are_not_full_stay_3d():
@@ -1804,5 +1810,55 @@ def test_stacks_that_are_not_full_stay_3d():
             w = torch.ones(40, 20)
             w[7] = 0.5
         E = mr.Sense(maps, traj=t, weights=w)
-        assert "a stack" not in E.plan()
+        assert "a stack" not in E.N.plan()
         assert "4 frequency sets instead of 8" in E.N.plan()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "spatial, pattern, kept",
+    [
+        ((16, 12), (16, 1), 1),
+        ((8, 10, 12), (8, 10, 1), 2),
+        ((8, 10, 12), (8, 1, 1), 1),
+        ((8, 10, 12), (8, 10, 12), 3),
+        ((9, 10, 11), (9, 10, 1), 2),
+    ],
+)
+def test_cartesian_normal_transforms_only_the_axes_the_pattern_varies_along(
+    device, spatial, pattern, kept, monkeypatch
+):
+    """bartorch's _CartesianNative (varying, src/csrc/ops/grid.c): along the
+    readout of a Cartesian scan the two transforms of A^H A cancel.  The
+    rewrite is off by default until it measures faster; here it is on."""
+    from mrlang import _linop
+
+    monkeypatch.setattr(_linop, "SKIP_CONSTANT_AXES", True)
+    g = torch.Generator().manual_seed(10)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
+    mask = (torch.rand(pattern, generator=g) < 0.5).float().to(device)
+    A = mr.Sense(maps, mask=mask)
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
+    want = A.H(A(x))
+    assert (A.N(x) - want).norm() <= 1e-5 * want.norm()
+    plan = A.N.plan()
+    assert "1 fused kernel" in plan
+    transforms = [f for f in A.N._factors() if type(f).__name__ == "FFT"]
+    assert [len(f.axes) for f in transforms] == [kept]
+    assert ("the normal transforms the other" in plan) == (0 < kept < len(spatial))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch):
+    from mrlang import _linop
+
+    monkeypatch.setattr(_linop, "SKIP_CONSTANT_AXES", True)
+    g = torch.Generator().manual_seed(11)
+    maps = torch.randn(3, 8, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    pos = torch.stack([torch.randint(0, n, (30,), generator=g) for n in (8, 10)], -1)
+    E = mr.Sense(maps, positions=pos.to(device))
+    x = torch.randn(8, 10, 12, dtype=torch.complex64, generator=g).to(device)
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() <= 1e-5 * want.norm()
+    plan = E.N.plan()
+    assert "1 fused kernel" in plan and "the other 2 only" in plan

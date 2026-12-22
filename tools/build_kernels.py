@@ -79,10 +79,18 @@ def catalog() -> list[mr.LinearOperator]:
                         shape, axes=tuple(range(rank - naxes, rank)), centred=centered
                     )
                 )
-        # Along an axis that is not the last: kz of a stack's samples.
-        if rank >= 3:
-            for centered in (False, True):
-                add(mr.FFT(shape, axes=(1,), centred=centered))
+        # Neighbouring axes that are not the last: kz of a stack's samples,
+        # the axes a Cartesian pattern varies along.
+        for start in range(rank - 1):
+            for naxes in range(1, min(3, rank - 1 - start) + 1):
+                for centered in (False, True):
+                    add(
+                        mr.FFT(
+                            shape,
+                            axes=tuple(range(start, start + naxes)),
+                            centred=centered,
+                        )
+                    )
         add(mr.Resize(tuple(2 * n for n in shape), shape))
         # A matrix along an axis: a basis (one matrix), or one per sample.
         if rank >= 2:
@@ -146,6 +154,17 @@ def catalog() -> list[mr.LinearOperator]:
             # (mr.Sampled): their count at each place, between the transforms.
             D = mr.Diagonal(r(*(2,) * ndim), maps.shape)
             ops.append(C.H @ F.H @ D @ F @ C)
+            # Both normals where the pattern does not vary along some axes
+            # (the readout): the transforms along those cancel and are left
+            # out (_linop._without_cancelling_transforms).
+            ops.extend([C.H @ M.H @ M @ C, C.H @ D @ C])
+            for start in range(1, ndim + 1):
+                for stop in range(start + 1, ndim + 2):
+                    if stop - start == ndim:
+                        continue
+                    G = mr.FFT(maps.shape, axes=tuple(range(start, stop)), centred=True)
+                    ops.append(C.H @ G.H @ M.H @ M @ G @ C)
+                    ops.append(C.H @ G.H @ D @ G @ C)
         # A series of images (echoes, frames) through shared coil maps, with
         # a mask per image: what a signal model's output is encoded by.
         # The maps are stored once and broadcast over the images.
@@ -156,6 +175,14 @@ def catalog() -> list[mr.LinearOperator]:
         F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
         for A in (mr.Sampling(mask, C.oshape) @ F @ C, F @ C):
             ops.extend([A, A.H, A.N])
+        Ms = mr.Sampling(mask, C.oshape)
+        ops.append(C.H @ Ms.H @ Ms @ C)
+        for start in range(2, ndim + 2):
+            for stop in range(start + 1, ndim + 3):
+                if stop - start == ndim:
+                    continue
+                G = mr.FFT(C.oshape, axes=tuple(range(start, stop)), centred=True)
+                ops.append(C.H @ G.H @ Ms.H @ Ms @ G @ C)
         # The same series written on a temporal basis (coefficients in,
         # frames sampled): forward, adjoint, and the normal operator, where
         # mask and basis collapse into a matrix per sample.
@@ -169,6 +196,14 @@ def catalog() -> list[mr.LinearOperator]:
         S = mr.Sampling(mask) @ F1
         ops.extend([S, S.H, S.N])
         ops.append(F1.H @ mr.Diagonal(mask) @ F1)
+        M1 = mr.Sampling(mask)
+        for start in range(ndim):
+            for stop in range(start + 1, ndim + 1):
+                if stop - start == ndim:
+                    continue
+                G = mr.FFT(mask.shape, axes=tuple(range(start, stop)), centred=True)
+                ops.append(G.H @ M1.H @ M1 @ G)
+                ops.append(G.H @ mr.Diagonal(mask) @ G)
         # Non-Cartesian with a temporal basis: a frequency set of the
         # Toeplitz form (see below) with a matrix over the coefficients per
         # point of the set.
@@ -279,6 +314,14 @@ def catalog() -> list[mr.LinearOperator]:
                 ops.append(
                     C.H @ Pb.H @ Fb.H @ mr.Diagonal(transfer, (2, *big)) @ Fb @ Pb @ C
                 )
+            if ndim == 2:  # every slice of a stack through one 2-D function
+                Ps = mr.Resize((2, 2, *big), (2, 2, *small))
+                Fs = mr.FFT((2, 2, *big), axes=(2, 3), centred=True)
+                Ks = mr.Diagonal(transfer, (2, 2, *big))
+                ops.append(Ps.H @ Fs.H @ Ks @ Fs @ Ps)
+                for storage in (None, torch.bfloat16):
+                    C = mr.Coils(c(2, 2, *small), (2, *small), storage=storage)
+                    ops.append(C.H @ Ps.H @ Fs.H @ Ks @ Fs @ Ps @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
     # kernel's transform, the inverse FFT; and the normal operator.
     for ndim in (1, 2, 3):

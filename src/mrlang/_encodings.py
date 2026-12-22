@@ -13,7 +13,6 @@ import torch
 from ._linop import FFT, Coils, LinearOperator, Mix, Sampling
 from ._nufft import NUFFT
 from ._sampled import Sampled
-from ._shape import Reshape
 
 
 def Sense(  # noqa: N802
@@ -122,19 +121,20 @@ def Sense(  # noqa: N802
         if stack is not None and nufft.get("stack", True):
             # kz on the grid, the same spokes at every kz: a 2-D transform of
             # every slice and an FFT along z are the same operator, and in
-            # the normal the FFT cancels (bartorch plan.cartesian).
+            # the normal the FFT cancels (bartorch plan.cartesian).  The
+            # samples go through the 3-D transform as given (on an RTX 4060
+            # it is the faster of the two forwards); the normal is the 2-D
+            # function of the plane, applied to every slice.
             nufft.pop("stack", None)
             plane, w = stack
-            A = NUFFT(plane, C.oshape, weights=w, **nufft)
-            # Samples as (coils, z, spokes, samples); kz = z - nz // 2.
-            F = FFT(A.oshape, axes=(1,))
-            out = (coils, traj.shape[-3], *A.oshape[3:])
-            A._stack_why = A._why = A.H._stack_why = A.H._why = (
+            T = NUFFT(traj, C.oshape, weights=weights, **nufft)
+            T._stack_plane = NUFFT(plane, C.oshape, weights=w, **nufft)
+            T._stack_plane._stack_why = (
                 f"a stack: {spatial[0]} positions along z with the same "
-                "in-plane samples, so 2-D transforms and an FFT along z, and "
-                "a 2-D function shared by the slices"
+                "in-plane samples, so one 2-D function shared by the slices "
+                "and 2-D transforms"
             )
-            return Reshape(out, F.oshape) @ F @ A @ C
+            return T @ C
         nufft.pop("stack", None)
         return NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
     if positions is not None:

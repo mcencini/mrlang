@@ -474,6 +474,8 @@ class NUFFT(LinearOperator):
     def _toeplitz(self) -> LinearOperator:
         """A^H A as a convolution with the point-spread function, on a grid
         of twice the size: no gridding and no samples at run time."""
+        if "_stack_plane" in self.__dict__:  # a full stack: mr.Sense
+            return self._stack_plane._toeplitz()
         ndim = len(self.spatial)
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
@@ -573,7 +575,8 @@ class NUFFT(LinearOperator):
         # largest thing a 3-D subspace reconstruction holds).
         streamed = self._stream_sets
         if streamed is None:
-            streamed = device.type == "cuda"
+            # A single set is the Cartesian normal: nothing to take turns.
+            streamed = device.type == "cuda" and len(every) > 1
 
         def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(
@@ -749,6 +752,7 @@ class NUFFT(LinearOperator):
             )
         P = Pad(self.ishape, full)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=True)
+        middle._why = self.__dict__.get("_stack_why")
         return P.H @ F.H @ middle @ F @ P
 
     #: A slab must divide the coil count: the library's plan is made for one

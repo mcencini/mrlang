@@ -291,6 +291,12 @@ class Multiply(LinearOperator):
         ):
             weights = weights[0]
         target = self.oshape[len(self.oshape) - weights.dim() :]
+        #: Axes of the output the weights do not vary along: where they were
+        #: given with size one, or not at all.
+        lead = len(self.oshape) - weights.dim()
+        self._constant = tuple(range(lead)) + tuple(
+            lead + d for d, n in enumerate(target) if weights.shape[d] == 1 and n != 1
+        )
         #: Dimensions of the weights kept at size one and broadcast by the
         #: kernel (see ``Coils``) instead of being expanded.
         self._ones = tuple(d for d in self._shared if weights.shape[d] == 1)
@@ -790,7 +796,7 @@ class _Compose(LinearOperator):
                 merged.extend(f.N._factors())
             else:
                 merged.append(f)
-        self.factors = merged
+        self.factors = _without_cancelling_transforms(merged)
         self.ishape, self.oshape = flat[-1].ishape, flat[0].oshape
 
     def _factors(self) -> list[LinearOperator]:
@@ -852,6 +858,64 @@ class _Compose(LinearOperator):
         return e.emit(
             f"mri.compose {', '.join(names)} : {', '.join(f.type for f in self.factors)}"  # noqa: E501
         )
+
+
+#: Whether ``F^H D F`` leaves out the axes ``D`` is constant along.  Off:
+#: measured on 4 CPU cores the transform along inner axes is no faster than
+#: the full one and can be far slower (8 coils, 96^3, pattern constant along
+#: the readout: 84 ms against 32 ms; 256^2: 1.0 against 1.0), because
+#: runtime/cpu/fft.cpp walks strided lines there.  To be switched on per
+#: device once that path, and the one on a card, measure faster.
+SKIP_CONSTANT_AXES = False
+
+
+def _without_cancelling_transforms(factors: list) -> list:
+    """``F^H D F`` with ``D`` pointwise and constant along some of the axes
+    ``F`` transforms: along those the two transforms cancel, so they are left
+    out.  bartorch's Cartesian normal transforms only the axes the pattern
+    varies along (``varying`` in src/csrc/ops/grid.c, ``_CartesianNative``):
+    the readout of a Cartesian scan costs nothing in ``A^H A``."""
+    if not SKIP_CONSTANT_AXES:
+        return factors
+    for j, F in enumerate(factors):
+        if type(F) is not FFT or F._forward is not None:
+            continue
+        for i in range(j - 1, -1, -1):
+            between = factors[i + 1 : j]
+            if factors[i] is F.H and between:
+                break
+            inner = factors[i].op if isinstance(factors[i], _Adjoint) else factors[i]
+            if not isinstance(inner, Multiply) or inner.ishape != inner.oshape:
+                i = -1
+                break
+        else:
+            i = -1
+        if i < 0:
+            continue
+        constant = set(F.axes)
+        for f in between:
+            f = f.op if isinstance(f, _Adjoint) else f
+            constant &= set(getattr(f, "_constant", ()))
+        keep = tuple(a for a in F.axes if a not in constant)
+        # The kernels transform 1 to 3 neighbouring axes, and the catalog
+        # holds these forms for a pattern that varies along the first of
+        # them (phase encodes in front, the readout last).
+        if (
+            not constant
+            or F.axes[0] in constant
+            or keep != tuple(range(keep[0], keep[-1] + 1))
+        ):
+            continue
+        G = FFT(F.ishape, keep, centred=F.centered)
+        G._why = (
+            f"the pattern does not vary along {len(constant)} of the "
+            f"{len(F.axes)} transformed axes: the normal transforms the other "
+            f"{len(keep)} only"
+        )
+        return _without_cancelling_transforms(
+            factors[:i] + [G.H] + between + [G] + factors[j + 1 :]
+        )
+    return factors
 
 
 def _product(factors: list[LinearOperator]) -> LinearOperator:
