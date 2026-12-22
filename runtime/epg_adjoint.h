@@ -1,0 +1,398 @@
+// The adjoint of an extended-phase-graph simulation: from a cotangent of the
+// signal, the gradient by every row of the train's tables (interval, flip
+// angle, phase) and by the tissue, in one sweep forward and one back.
+//
+// Ported from BlochSim's src/blochsim/_layout_real_vjp.hpp: the state is kept
+// every K rows on the way forward; the way back replays K rows from there and
+// walks them in reverse.  As there, the number type makes it the gradient
+// (float) or the gradient's derivative along a direction (Dual), which is the
+// gradient of a derivative of the signal.
+//
+// The tables are those of mri.epg (src/mrlang/_epg.py), with a field
+// precessing the states.  F+ = b + i a, with one real set (a) across the axis
+// of the pulses and one (b) along it, as in LowerEPG.cpp.  When all pulses
+// share an axis b is zero and SETS is one (BlochSim's _real_subspace.hpp).
+
+#ifndef MRLANG_EPG_ADJOINT_H
+#define MRLANG_EPG_ADJOINT_H
+
+#include "common/numbers.h"
+
+namespace mrlang_epg {
+
+using namespace mrlang;
+
+enum : int32_t { FIXED = 4, SPOIL = 16, INVERT = 32 };
+enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, TISSUE };
+enum { BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY, PER_ROW };
+enum { BY_DELAY, BY_TURN, PER_SAMPLE };
+enum { P, M, Z, WHICH }; // times the set
+constexpr float TWO_PI = 6.283185307179586f;
+
+/// Mirrors _adjoint._Problem in Python.
+struct Problem {
+  const int32_t *row_ints;    // (rows, 5): flags, shifts, end, keep, first
+  const float *row_values;    // (rows, 8): dt, flip, c, s, sh, cos, sin, precession
+  const int32_t *sample_ints; // (samples, 3): flags, shifts, output
+  const float *sample_times;  // (samples, 2)
+  const float *factors;       // (samples, coefficients, 2)
+  const float *tissue[TISSUE], *direction[TISSUE]; // (voxels), or null
+  const float *cotangent, *cotangent_direction;    // (outputs, voxels, 2)
+  float *by_tissue;                                // (parts, TISSUE, voxels), or null
+  double *by_train;  // (groups, PER_ROW rows + PER_SAMPLE samples, parts)
+  float *trajectory; // card: (slots, voxels of the launch)
+  int64_t rows, samples, coefficients, outputs, states, voxels, stretch;
+  int32_t projected, sets;
+};
+
+MRLANG_HD int64_t stretches(const Problem &p) { return (p.rows + p.stretch - 1) / p.stretch; }
+
+/// Numbers kept per voxel: the state at every stretch and at each row of one.
+MRLANG_HD int64_t slots(const Problem &p) {
+  return (stretches(p) + p.stretch) * p.sets * WHICH * p.states;
+}
+
+/// What a row does to the states.  Kept while interval and flip repeat.
+template <class N> struct Row {
+  float dt = -1, flip = 0;
+  bool first = true;
+  N e1, e2, recovery, c, s, sh, frameC, frameS;
+};
+
+/// `Env` spells how a number is read, kept and summed on the machine.
+template <class N, int SETS, class Env> struct Sweep {
+  const Problem p; // a copy, which no store to the states can change
+  Env &env;
+  N *x, *y; // state and cotangent: component * states + order
+  N *damp;  // with diffusion: (along, across) per order
+  N *cot;   // the cotangent on the coefficients
+  N rate1, rate2, b1, b0, efficiency, diffusion;
+  N by[TISSUE];
+  Row<N> r;
+  bool field, diffuses;
+
+  MRLANG_HD static N number(float v) { return constant<N>(v); }
+  MRLANG_HD N &at(N *s, int set, int which, int64_t k) {
+    return s[(set * WHICH + which) * p.states + k];
+  }
+  MRLANG_HD const int32_t *ints(int64_t i) const { return p.row_ints + 5 * i; }
+  MRLANG_HD const float *values(int64_t i) const { return p.row_values + 8 * i; }
+  MRLANG_HD int64_t before(int64_t i) const { return i ? ints(i - 1)[3] : 1; }
+
+  MRLANG_HD void start() {
+    auto map = [&](int which, float otherwise) {
+      return p.tissue[which] ? env.template read<N>(p.tissue[which], p.direction[which])
+                             : number(otherwise);
+    };
+    rate1 = 1000.0f / map(T1, 1000.0f);
+    rate2 = 1000.0f / map(T2, 1000.0f);
+    b1 = map(B1, 1.0f), b0 = map(B0, 0.0f);
+    efficiency = map(EFFICIENCY, 1.0f), diffusion = map(DIFFUSION, 0.0f);
+    field = p.tissue[B0], diffuses = p.tissue[DIFFUSION];
+    for (int64_t i = 0; i < SETS * WHICH * p.states; ++i)
+      x[i] = y[i] = number(0.0f);
+    at(x, 0, Z, 0) = number(1.0f);
+    for (N &g : by)
+      g = number(0.0f);
+    if (p.projected)
+      for (int64_t c = 0; c < p.coefficients; ++c)
+        env.template readPair<N>(p, c, cot[2 * c], cot[2 * c + 1]);
+  }
+
+  MRLANG_HD void read(int64_t i) {
+    const float *v = values(i);
+    const int32_t flags = ints(i)[0];
+    if (r.first || r.dt != v[0]) {
+      r.dt = v[0];
+      r.e1 = exp_(-(rate1 * r.dt)), r.e2 = exp_(-(rate2 * r.dt));
+      r.recovery = 1.0f - r.e1;
+      if (diffuses)
+        for (int64_t k = 0; k < p.states; ++k) {
+          const float l = static_cast<float>(k);
+          damp[2 * k] = exp_(-(diffusion * (r.dt * l * l)));
+          damp[2 * k + 1] = exp_(-(diffusion * (r.dt * (l * l + l + 1.0f / 3.0f))));
+        }
+    }
+    r.flip = v[1];
+    if (flags & FIXED) {
+      r.c = flags & INVERT ? efficiency * v[2] : number(v[2]);
+      r.s = number(v[3]), r.sh = number(v[4]);
+    } else {
+      sincos_(b1 * r.flip, r.s, r.c);
+      r.sh = 0.5f * (1.0f - r.c);
+    }
+    r.first = false;
+    if (SETS == 1)
+      return;
+    r.frameC = number(v[5]), r.frameS = number(v[6]);
+    if (field) {
+      N s, c;
+      sincos_(env.wrap(b0 * v[7]) * TWO_PI, s, c);
+      const N turned = r.frameC * c - r.frameS * s;
+      r.frameS = r.frameS * c + r.frameC * s;
+      r.frameC = turned;
+    }
+  }
+
+  /// Spoiling and dephasing, from `held` orders to `count`.
+  MRLANG_HD void shift(int64_t i) {
+    const int64_t s = ints(i)[1], count = ints(i)[3], held = before(i);
+    const N zero = number(0.0f);
+    for (int set = 0; set < SETS; ++set) {
+      if (ints(i)[0] & SPOIL)
+        for (int64_t k = 0; k < held; ++k)
+          at(x, set, P, k) = at(x, set, M, k) = zero;
+      for (int64_t k = held; k < count; ++k)
+        at(x, set, P, k) = at(x, set, M, k) = at(x, set, Z, k) = zero;
+      if (!s)
+        continue;
+      for (int64_t k = count - 1; k >= s; --k)
+        at(x, set, P, k) = k - s < held ? at(x, set, P, k - s) : zero;
+      for (int64_t k = 0; k < s && k < count; ++k) {
+        const N v = s - k < held ? at(x, set, M, s - k) : zero;
+        at(x, set, P, k) = set ? v : -v;
+      }
+      for (int64_t k = 0; k < count; ++k)
+        at(x, set, M, k) = k + s < held ? at(x, set, M, k + s) : zero;
+    }
+  }
+
+  MRLANG_HD void shiftBack(int64_t i) {
+    const int64_t s = ints(i)[1], count = ints(i)[3], held = before(i);
+    const N zero = number(0.0f);
+    for (int set = 0; set < SETS; ++set) {
+      for (int64_t k = count; k < held; ++k)
+        at(y, set, P, k) = at(y, set, M, k) = at(y, set, Z, k) = zero;
+      const int64_t top = held > count ? held : count;
+      if (s) {
+        N low[2] = {zero, zero}; // at most two orders per row
+        for (int64_t k = 0; k < s && k < count; ++k)
+          low[k] = set ? at(y, set, P, k) : -at(y, set, P, k);
+        for (int64_t k = top - 1; k >= 0; --k) {
+          N v = k >= s ? at(y, set, M, k - s) : zero;
+          if (k >= 1 && k <= s)
+            v = v + low[s - k];
+          at(y, set, M, k) = v;
+        }
+        for (int64_t k = 0; k < top; ++k)
+          at(y, set, P, k) = k + s < count ? at(y, set, P, k + s) : zero;
+      }
+      if (ints(i)[0] & SPOIL)
+        for (int64_t k = 0; k < top; ++k)
+          at(y, set, P, k) = at(y, set, M, k) = zero;
+    }
+  }
+
+  /// Order k of the state in the frame of row i's pulse, and relaxed there.
+  MRLANG_HD void turn(int64_t k, N (&v)[SETS][WHICH]) {
+    if constexpr (SETS == 1) {
+      for (int which = 0; which < WHICH; ++which)
+        v[0][which] = at(x, 0, which, k);
+    } else {
+      const N ap = at(x, 0, P, k), am = at(x, 0, M, k);
+      const N cp = at(x, 1, P, k), cm = at(x, 1, M, k);
+      v[0][P] = ap * r.frameC - cp * r.frameS, v[1][P] = cp * r.frameC + ap * r.frameS;
+      v[0][M] = am * r.frameC + cm * r.frameS, v[1][M] = cm * r.frameC - am * r.frameS;
+      v[0][Z] = at(x, 0, Z, k), v[1][Z] = at(x, 1, Z, k);
+    }
+  }
+  MRLANG_HD N along(int64_t k) { return diffuses ? r.e1 * damp[2 * k] : r.e1; }
+  MRLANG_HD N across(int64_t k) { return diffuses ? r.e2 * damp[2 * k + 1] : r.e2; }
+
+  MRLANG_HD void forward(int64_t i) {
+    read(i);
+    shift(i);
+    const N hs = 0.5f * r.s;
+    const int64_t count = ints(i)[3];
+    for (int64_t k = 0; k < count; ++k) {
+      N v[SETS][WHICH];
+      turn(k, v);
+      const N e1 = along(k), e2 = across(k);
+      for (int set = 0; set < SETS; ++set) {
+        const N pl = v[set][P] * e2, mi = v[set][M] * e2;
+        N z = v[set][Z] * e1;
+        if (k == 0 && set == 0)
+          z = z + r.recovery;
+        const N d = pl - mi, u = r.sh * d + r.s * z;
+        at(x, set, P, k) = pl - u;
+        at(x, set, M, k) = mi + u;
+        at(x, set, Z, k) = r.c * z + hs * d;
+      }
+    }
+  }
+
+  /// From the cotangent after row i to the one before it, given the state
+  /// before it, which is lost.
+  MRLANG_HD void backward(int64_t i) {
+    read(i);
+    shift(i);
+    const int32_t flags = ints(i)[0];
+    const int64_t count = ints(i)[3];
+    const N hs = 0.5f * r.s, zero = number(0.0f);
+    N angle = zero, inverted = zero, cot1 = zero, cot2 = zero, spread = zero, turned = zero;
+    for (int64_t k = 0; k < count; ++k) {
+      N v[SETS][WHICH], w[SETS][WHICH];
+      turn(k, v);
+      const N e1 = along(k), e2 = across(k);
+      const float l = static_cast<float>(k);
+      for (int set = 0; set < SETS; ++set) {
+        const bool recovers = k == 0 && set == 0;
+        const N pl = v[set][P] * e2, mi = v[set][M] * e2;
+        N z = v[set][Z] * e1;
+        if (recovers)
+          z = z + r.recovery;
+        const N pb = at(y, set, P, k), mb = at(y, set, M, k), zb = at(y, set, Z, k);
+        const N ub = mb - pb, d = pl - mi;
+        // The rotation's derivative by its angle, against the cotangent.
+        angle = angle + ub * (hs * d + r.c * z) + zb * (0.5f * r.c * d - r.s * z);
+        inverted = inverted + zb * z;
+        const N db = r.sh * ub + hs * zb;
+        w[set][P] = pb + db, w[set][M] = mb - db;
+        w[set][Z] = r.c * zb + r.s * ub;
+        // The relaxation's, by the exponents.
+        const N transverse = w[set][P] * pl + w[set][M] * mi;
+        const N kept = w[set][Z] * v[set][Z] * e1;
+        cot2 = cot2 + transverse;
+        cot1 = cot1 + kept;
+        if (recovers)
+          cot1 = cot1 - w[set][Z] * r.e1;
+        if (diffuses)
+          spread = spread + kept * (l * l) + transverse * (l * l + l + 1.0f / 3.0f);
+        w[set][P] = w[set][P] * e2, w[set][M] = w[set][M] * e2, w[set][Z] = w[set][Z] * e1;
+      }
+      if constexpr (SETS == 1) {
+        for (int which = 0; which < WHICH; ++which)
+          at(y, 0, which, k) = w[0][which];
+      } else {
+        turned =
+            turned + w[1][P] * v[0][P] - w[0][P] * v[1][P] - w[1][M] * v[0][M] + w[0][M] * v[1][M];
+        at(y, 0, P, k) = w[0][P] * r.frameC + w[1][P] * r.frameS;
+        at(y, 1, P, k) = w[1][P] * r.frameC - w[0][P] * r.frameS;
+        at(y, 0, M, k) = w[0][M] * r.frameC - w[1][M] * r.frameS;
+        at(y, 1, M, k) = w[1][M] * r.frameC + w[0][M] * r.frameS;
+        at(y, 0, Z, k) = w[0][Z], at(y, 1, Z, k) = w[1][Z];
+      }
+    }
+    shiftBack(i);
+
+    N time = -(cot1 * rate1) - cot2 * rate2;
+    by[T1] = by[T1] + cot1 * r.dt, by[T2] = by[T2] + cot2 * r.dt;
+    if (diffuses) {
+      time = time - spread * diffusion;
+      by[DIFFUSION] = by[DIFFUSION] - spread * r.dt;
+    }
+    if (field) {
+      time = time + turned * b0 * TWO_PI;
+      by[B0] = by[B0] + turned * (TWO_PI * values(i)[7]);
+    }
+    env.total(i * PER_ROW + BY_TIME, time);
+    env.total(i * PER_ROW + BY_PHASE, turned);
+    if (!(flags & FIXED)) {
+      env.total(i * PER_ROW + BY_FLIP, angle * b1);
+      by[B1] = by[B1] + angle * r.flip;
+    } else if (flags & INVERT) { // the table holds minus the event's own
+      env.total(i * PER_ROW + BY_EFFICIENCY, -(inverted * efficiency));
+      by[EFFICIENCY] = by[EFFICIENCY] + inverted * values(i)[2];
+    }
+  }
+
+  /// Sample j sees the state after its row: its part of the cotangent.
+  MRLANG_HD void sample(int64_t j) {
+    const int64_t s = p.sample_ints[3 * j + 1];
+    const float t = p.sample_times[2 * j];
+    N re, im; // the cotangent of what is recorded, before its factors
+    if (p.projected) {
+      re = im = number(0.0f);
+      for (int64_t c = 0; c < p.coefficients; ++c) {
+        const float fr = p.factors[2 * (j * p.coefficients + c)];
+        const float fi = p.factors[2 * (j * p.coefficients + c) + 1];
+        re = re + cot[2 * c] * fr + cot[2 * c + 1] * fi;
+        im = im + cot[2 * c + 1] * fr - cot[2 * c] * fi;
+      }
+    } else {
+      const float fr = p.factors[2 * j], fi = p.factors[2 * j + 1];
+      N vr, vi;
+      env.template readPair<N>(p, p.sample_ints[3 * j + 2], vr, vi);
+      re = vr * fr + vi * fi, im = vi * fr - vr * fi;
+    }
+    if (s >= p.states)
+      return;
+    N rate = rate2;
+    if (diffuses)
+      rate = rate + diffusion * (1.0f / 3.0f);
+    const N e = exp_(-(rate * t));
+    N gr = e, gi = number(0.0f);
+    if (field) {
+      N sn, cs;
+      sincos_(env.wrap(b0 * t) * TWO_PI, sn, cs);
+      gr = e * cs, gi = -(e * sn);
+    }
+    N cb = gr * re + gi * im, ab = gr * im - gi * re;
+    N real, imag;              // conj(cotangent) times the recorded value
+    if constexpr (SETS == 1) { // the factor holds the i of i a
+      N &to = s ? at(y, 0, M, s) : at(y, 0, P, 0);
+      const N v = s ? -at(x, 0, M, s) : at(x, 0, P, 0);
+      to = s ? to - cb : to + cb;
+      real = cb * v, imag = -(ab * v);
+    } else {
+      const N a0 = s ? -at(x, 0, M, s) : at(x, 0, P, 0);
+      const N c0 = s ? at(x, 1, M, s) : at(x, 1, P, 0);
+      real = cb * c0 + ab * a0, imag = cb * a0 - ab * c0;
+      if (s) {
+        at(y, 0, M, s) = at(y, 0, M, s) - ab;
+        at(y, 1, M, s) = at(y, 1, M, s) + cb;
+      } else {
+        at(y, 0, P, 0) = at(y, 0, P, 0) + ab;
+        at(y, 1, P, 0) = at(y, 1, P, 0) + cb;
+      }
+    }
+    N time = -(real * rate);
+    by[T2] = by[T2] + real * t;
+    if (diffuses)
+      by[DIFFUSION] = by[DIFFUSION] - real * (t / 3.0f);
+    if (field) {
+      time = time + imag * b0 * TWO_PI;
+      by[B0] = by[B0] + imag * (TWO_PI * t);
+    }
+    env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_DELAY, time);
+    env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_TURN, imag);
+  }
+
+  MRLANG_HD void run() {
+    const int64_t size = SETS * WHICH * p.states, last = stretches(p) - 1;
+    start();
+    for (int64_t i = 0; i < last * p.stretch; ++i) {
+      if (i % p.stretch == 0)
+        env.keep(i / p.stretch, x, size);
+      forward(i);
+    }
+    env.keep(last, x, size);
+    for (int64_t part = last; part >= 0; --part) {
+      const int64_t from = part * p.stretch;
+      const int64_t to = from + p.stretch < p.rows ? from + p.stretch : p.rows;
+      env.fetch(part, x, size);
+      for (int64_t i = from; i < to; ++i) {
+        env.keep(last + 1 + i - from, x, size);
+        forward(i);
+      }
+      for (int64_t i = to - 1; i >= from; --i) {
+        for (int64_t j = ints(i)[2] - 1; j >= ints(i)[4]; --j)
+          sample(j); // x is the state after row i
+        env.fetch(last + 1 + i - from, x, size);
+        backward(i);
+        if (i > from) // the state after the row before this one
+          env.fetch(last + 1 + i - from, x, size);
+      }
+    }
+    if (p.by_tissue) { // the exponents are -dt 1000 / T
+      by[T1] = by[T1] * rate1 * rate1 * 1e-3f;
+      by[T2] = by[T2] * rate2 * rate2 * 1e-3f;
+      for (int which = 0; which < TISSUE; ++which)
+        env.write(p, which, by[which]);
+    }
+  }
+};
+
+} // namespace mrlang_epg
+
+#endif

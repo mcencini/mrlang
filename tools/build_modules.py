@@ -19,7 +19,7 @@ import sys
 from build_nufft import ROOT, run
 from mrlang._compile import CPU_LEVELS
 
-MODULES = ("low_rank", "solvers")
+MODULES = ("low_rank", "solvers", "epg_adjoint")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",

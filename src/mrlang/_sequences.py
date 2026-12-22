@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
+from ._adjoint import signal
 from ._epg import PROPERTIES, Tables, Train, simulate, simulation_kind
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
@@ -37,8 +38,23 @@ from ._transition import PulseShape, slice_positions
 MINIMUM_RELAXATION_TIME_MS = 1e-6
 
 
-def _per_pulse(value, count: int, what: str) -> list[float]:
-    v = torch.as_tensor(value, dtype=torch.float64).reshape(-1).tolist()
+def _numbers(value) -> list:
+    """Numbers as floats, or as tensors where a gradient by them is asked for."""
+    v = torch.as_tensor(value).to("cpu", torch.float64).reshape(-1)
+    return list(v.unbind()) if v.requires_grad else v.tolist()
+
+
+def _number(value):
+    (v,) = _numbers(value)
+    return v
+
+
+def _radians(degrees):
+    return degrees * (math.pi / 180.0)
+
+
+def _per_pulse(value, count: int, what: str) -> list:
+    v = _numbers(value)
     if len(v) == 1:
         v = v * count
     if len(v) != count:
@@ -67,6 +83,9 @@ class EPGSequence:
     train reaches (8 to 64).  Diffusion needs the geometry of
     the gradient that makes one order: ``crusher_dephasing_rad``, the phase it
     winds across a voxel of ``voxel_size_m``.
+
+    Angles and times may be tensors that require a gradient.  They are read
+    when the sequence is made: make it again after changing them.
 
     ``repetitions="auto"`` gives the signal of the last of infinitely many
     playings of the train, from a few of them.
@@ -104,7 +123,7 @@ class EPGSequence:
         if self._train is None:
             raise NotImplementedError("a sequence returns its Train from train()")
         t = Train()
-        t.events = list(self._train.events)
+        t.events, t.leaves = list(self._train.events), self._train.leaves
         return t
 
     @property
@@ -130,6 +149,27 @@ class EPGSequence:
             positions=slice_positions(self.slice_samples, self.slice_extent),
             **kind,
         )
+
+    def tables_to_differentiate(self, properties: tuple[str, ...]) -> Tables:
+        """The tables for derivatives by the sequence (see ``_adjoint``)."""
+        cache = self.__dict__.setdefault("_tables_to_differentiate", {})
+        field = bool({"B0", "inv_efficiency", "D"} & set(properties))
+        kind = field, "D" in properties
+        if kind not in cache:
+            if self.settles:
+                raise NotImplementedError(
+                    "derivatives by the sequence need a number of repetitions, "
+                    'not "auto"'
+                )
+            train = self.played()
+            if train.shaped:
+                raise NotImplementedError(
+                    "no derivatives by the sequence with shaped pulses"
+                )
+            cache[kind] = self._make_tables(
+                train, field=field, diffusion=kind[1], links=True
+            )
+        return cache[kind]
 
     def tables_for(self, kind: str) -> Tables:
         """The tables for tissue of a kind (see ``simulation_kind``)."""
@@ -170,16 +210,65 @@ class EPGSequence:
 
     def __call__(self, T1, T2, B1=None, M0=1.0, **more) -> torch.Tensor:
         """The signal ``(samples, *voxels)`` of tissue given in ms; ``more``
-        are other properties (see ``SequenceModel``)."""
-        given = [
-            v for v in (T1, T2, B1, M0, *more.values()) if isinstance(v, torch.Tensor)
-        ]
-        device = given[0].device if given else torch.device("cpu")
-        shape = torch.broadcast_shapes(*[v.shape for v in given])
+        are other properties (see ``SequenceModel``).
+
+        PyTorch differentiates it backward by the numbers of the sequence that
+        were given as tensors requiring a gradient, and by the tissue."""
+        maps = {"T1": T1, "T2": T2, "B1": B1, **more}
+        shape, device = _common([*maps.values(), M0])
+        if torch.is_grad_enabled() and (
+            self._designed or any(map(_wants_grad, maps.values()))
+        ):
+            y = signal(self, self._tissue(maps, shape, device))
+            y = y.reshape(-1, *shape)
+            return y * torch.as_tensor(M0, device=device)
         M = self.operator(shape or (1,), known={"T1": T1, "T2": T2, "B1": B1, **more})
         x = torch.as_tensor(M0, device=device).to(torch.complex64)
         y = M(x.expand(shape or (1,))[None].contiguous())
         return y if shape else y[:, 0]
+
+    @functools.cached_property
+    def _designed(self) -> bool:
+        """Whether a gradient by the sequence is asked for."""
+        return bool(self.train().leaves)
+
+    def _tissue(self, maps: Mapping, shape, device) -> dict[str, torch.Tensor]:
+        """Maps in the units of the kernels, flat, for ``_adjoint``."""
+        out = {}
+        for name, v in maps.items():
+            if v is None:
+                continue
+            v = torch.as_tensor(v, dtype=torch.float32, device=device)
+            v = v.expand(shape).reshape(-1)
+            if name in ("T1", "T2"):
+                v = v.clamp(min=MINIMUM_RELAXATION_TIME_MS)
+            out[name] = v * self.damping_scale if name == "D" else v
+        return out
+
+    def derivatives(self, *names: str, **maps) -> torch.Tensor:
+        """The signal of unit amplitude followed by its derivatives by the
+        tissue properties ``names``: ``(1 + names, samples, *voxels)``.
+
+        PyTorch differentiates it backward by the sequence and the tissue, as
+        the signal, so that a sequence can be designed for the precision of a
+        fit::
+
+            flips.requires_grad_()
+            J = mr.MRF(flips, TR=12.0, TI=20.0).derivatives("T1", "T2", T1=t1, T2=t2)
+        """
+        missing = [n for n in names if maps.get(n) is None]
+        if missing:
+            raise ValueError(f"derivatives by {missing} need their values")
+        shape, device = _common(maps.values())
+        tissue = self._tissue(maps, shape, device)
+        y = signal(self, tissue, names).movedim(1, 0)
+        if not names:
+            y = y[None]
+        if "D" in names:
+            scale = torch.ones(1 + len(names), device=device)
+            scale[1 + names.index("D")] = self.damping_scale
+            y = y * scale[:, None, None]
+        return y.reshape(*y.shape[:2], *shape)
 
     def operator(
         self,
@@ -192,6 +281,16 @@ class EPGSequence:
     ) -> SequenceModel:
         """The sequence as an operator from maps to images; see SequenceModel."""
         return SequenceModel(self, shape, unknown, known, bounds, scale, basis)
+
+
+def _wants_grad(v) -> bool:
+    return isinstance(v, torch.Tensor) and v.requires_grad
+
+
+def _common(values) -> tuple[torch.Size, torch.device]:
+    given = [v for v in values if isinstance(v, torch.Tensor)]
+    device = given[0].device if given else torch.device("cpu")
+    return torch.broadcast_shapes(*[v.shape for v in given]), device
 
 
 def jacobian_room(device: torch.device) -> int:
@@ -576,10 +675,10 @@ class FSE(EPGSequence):
     ) -> None:
         self.shape = shape
         self.exc_shape = exc_shape
-        flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
+        flips = _numbers(flip)
         self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
-        self.ESP, self.TR = float(ESP), float(TR)
-        self.exc_flip, self.exc_phase = float(exc_flip), float(exc_phase)
+        self.ESP, self.TR = _number(ESP), _number(TR)
+        self.exc_flip, self.exc_phase = _number(exc_flip), _number(exc_phase)
         super().__init__(
             states=states,
             crusher_dephasing_rad=crusher_dephasing_rad,
@@ -592,12 +691,13 @@ class FSE(EPGSequence):
     def train(self) -> Train:
         half = 0.5e-3 * self.ESP
         t = Train().pulse(
-            math.radians(self.exc_flip), math.radians(self.exc_phase), self.exc_shape
+            _radians(self.exc_flip), _radians(self.exc_phase), self.exc_shape
         )
         for flip, phase in zip(self.flip, self.phases, strict=True):
+            phase = _radians(phase)
             t.wait(half).dephase()
-            t.pulse(math.radians(flip), math.radians(phase), self.shape)
-            t.dephase().wait(half).sample(math.radians(phase))
+            t.pulse(_radians(flip), phase, self.shape)
+            t.dephase().wait(half).sample(phase)
         t.wait(1e-3 * self.TR - 2 * half * len(self.flip))
         return t
 
@@ -627,10 +727,10 @@ class MRF(EPGSequence):
         slice_extent: float = 2.0,
     ) -> None:
         self.shape = shape
-        flips = torch.as_tensor(flip, dtype=torch.float64).reshape(-1).tolist()
+        flips = _numbers(flip)
         self.flip, self.phases = flips, _per_pulse(phases, len(flips), "phases")
-        self.TR, self.TI = _per_pulse(TR, len(flips), "TR"), float(TI)
-        self.inv_efficiency = float(inv_efficiency)
+        self.TR, self.TI = _per_pulse(TR, len(flips), "TR"), _number(TI)
+        self.inv_efficiency = _number(inv_efficiency)
         super().__init__(
             states=states,
             crusher_dephasing_rad=crusher_dephasing_rad,
@@ -643,6 +743,7 @@ class MRF(EPGSequence):
     def train(self) -> Train:
         t = Train().invert(self.inv_efficiency).wait(1e-3 * self.TI)
         for flip, phase, TR in zip(self.flip, self.phases, self.TR, strict=True):
-            t.pulse(math.radians(flip), math.radians(phase), self.shape)
-            t.sample(math.radians(phase)).dephase().wait(1e-3 * TR)
+            phase = _radians(phase)
+            t.pulse(_radians(flip), phase, self.shape)
+            t.sample(phase).dephase().wait(1e-3 * TR)
         return t

@@ -201,6 +201,14 @@ over, with its derivatives, from 5 or 13 playings; without gradients (balanced
 or spoiled trains) it is solved for exactly. `states="auto"` keeps every order
 the train reaches, from 8 to 64.
 
+Angles and times of a sequence can be optimized. Given as tensors that require
+a gradient, they get one from the signal or from its derivatives by the tissue,
+in one sweep back through the train whatever its length:
+
+    flips.requires_grad_()
+    s = mr.MRF(flips, TR=12.0, TI=20.0).derivatives("T1", "T2", T1=t1, T2=t2)
+    loss(s).backward()                            # s: signal, d/dT1, d/dT2
+
 The Jacobian of a compiled model is one small matrix per voxel, so
 `J.H @ E.N @ J` is a single kernel. When those matrices do not fit in half of
 the free memory (less the headroom), the products are simulated in chunks of
@@ -230,8 +238,8 @@ linear solve. This assumes a converged fit with a small remaining misfit.
 
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
 limit on the CPU); no flow; no diffusion together with shaped pulses or several pools; compiled kernels
-for one exchanging pool and a semisolid one; no derivatives with respect to the
-sequence, and no second derivatives. BlochSim covers those and can be used
+for one exchanging pool and a semisolid one; no derivatives by the sequence for
+shaped pulses, several pools, T2' or `repetitions="auto"`. BlochSim covers those and can be used
 through `mr.SignalModel`.
 
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim

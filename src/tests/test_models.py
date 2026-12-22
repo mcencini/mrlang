@@ -991,3 +991,149 @@ def test_irgnm_steps_can_be_unrolled(inner):
             block.alpha += change
             ends.append(float((last(y, near).conj() * v).real.sum()))
         assert got == pytest.approx((ends[0] - ends[1]) / (2 * e), rel=5e-2)
+
+
+# --- derivatives by the sequence ----------------------------------------------------
+
+
+def double(*values):
+    return [torch.as_tensor(v, dtype=torch.float64) for v in values]
+
+
+def design(name):
+    """A sequence as a function of its numbers, and the numbers."""
+    flips = 5 + 55 * torch.rand(40, generator=gen(1), dtype=torch.float64)
+    phases = 360 * torch.rand(40, generator=gen(2), dtype=torch.float64)
+    if name == "fse":
+
+        def make(flip, phases, ESP, TR, exc_flip):
+            more = dict(TR=TR, exc_flip=exc_flip, **GEOMETRY)
+            return mr.FSE(flip, ESP, phases, **more)
+
+        return make, double(90 + flips[:12], phases[:12], 8.0, 900.0, 85.0)
+
+    def make(flip, phases, TR, TI, efficiency):
+        return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **GEOMETRY)
+
+    if name == "one axis":
+        phases = 180.0 * (torch.arange(40) % 2)
+    lengths = 10 + 3 * torch.rand(40, generator=gen(3), dtype=torch.float64)
+    return make, double(flips, phases, lengths, 20.0, 0.95)
+
+
+def tissue_with(what, n):
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2 + 20, "B1": B1}
+    if what == "field":
+        maps |= {"B0": torch.linspace(-9, 14, n)}
+        maps |= {"inv_efficiency": torch.linspace(0.8, 1.0, n)}
+    if what == "diffusion":
+        maps |= {"D": torch.linspace(0.5, 3.0, n)}
+    return maps
+
+
+#: Steps of the differences by each number of `design`.
+STEPS = {"fse": (1.0, 1.0, 0.05, 2.0, 1.0), "mrf": (1.0, 1.0, 0.1, 2.0, 0.02)}
+
+
+@pytest.mark.parametrize("order", ["signal", "derivatives"])
+@pytest.mark.parametrize("what", ["", "field", "diffusion"])
+@pytest.mark.parametrize("name", ["fse", "mrf", "one axis"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_gradients_by_the_sequence(device, name, what, order):
+    make, numbers = design(name)
+    n = 21
+    maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
+    wrt = ("T1", "T2", "B1")
+    scale = torch.tensor([1.0, 1e3, 1e2, 1.0], device=device)[:, None, None]
+
+    def run(numbers, maps):
+        if order == "signal":
+            return make(*numbers)(**maps)
+        return make(*numbers).derivatives(*wrt, **maps) * scale
+
+    def loss(numbers, maps, over=None):
+        y = run(numbers, maps)
+        g = torch.Generator().manual_seed(4)
+        v = torch.randn(y.shape, dtype=torch.complex128, generator=g).to(device)
+        part = (y.to(torch.complex128) * v.conj()).real
+        return part.sum() if over is None else part.sum(over)
+
+    # Phases of one axis stay constants, as only then the states are real.
+    moved = [i for i in range(5) if name != "one axis" or i != 1]
+    leaves = [x.clone().requires_grad_(i in moved) for i, x in enumerate(numbers)]
+    held = {k: v.clone().requires_grad_() for k, v in maps.items()}
+    loss(leaves, held).backward()
+
+    def slope(f, h):
+        return (8 * (f(h) - f(-h)) - (f(2 * h) - f(-2 * h))) / (12 * h)
+
+    size = max(
+        float(leaves[i].grad.norm()) * STEPS.get(name, STEPS["mrf"])[i] for i in moved
+    )
+    for i in moved:
+        g = torch.Generator().manual_seed(5)
+        d = torch.randn(numbers[i].shape, dtype=torch.float64, generator=g)
+        h = STEPS.get(name, STEPS["mrf"])[i]
+
+        def along(s, i=i, d=d):
+            return float(
+                loss([x + s * d if j == i else x for j, x in enumerate(numbers)], maps)
+            )
+
+        want = slope(along, h)
+        assert float((leaves[i].grad * d).sum()) == pytest.approx(
+            want, rel=5e-3, abs=2e-3 * size / h
+        ), i
+    if order == "signal":  # against the derivatives computed forwards
+        J = make(*numbers).derivatives(*maps, **maps)
+        g = torch.Generator().manual_seed(4)
+        v = torch.randn(J[0].shape, dtype=torch.complex128, generator=g).to(device)
+        for i, k in enumerate(maps):
+            want = (J[1 + i] * v.conj()).real.sum(0)
+            if float(J[1 + i].abs().max()) > 1e-7:
+                assert rel(held[k].grad, want) < 1e-4, k
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("states", [10, 30])
+def test_long_trains_are_replayed_in_stretches(device, states, monkeypatch):
+    flips = (60 * torch.rand(130, generator=gen(1))).requires_grad_()
+    T1, T2, _ = (t.to(device) for t in tissue(300))
+    grads = []
+    from mrlang import _adjoint
+
+    for bytes_ in (1 << 30, 0):
+        monkeypatch.setattr(_adjoint, "IN_CACHE", bytes_)
+        monkeypatch.setattr(_adjoint, "AT_ONCE", bytes_)  # 128 voxels at a time
+        y = mr.MRF(flips, 12.0, TI=20.0, states=states)(T1, T2 + 20)
+        grads.append(torch.autograd.grad(y.real.sum(), flips)[0])
+    assert rel(grads[0], grads[1]) < 1e-5
+
+
+def test_blochsim_gives_the_same_gradient_by_the_sequence():
+    models = pytest.importorskip("blochsim.models")
+    T1, T2, B1 = tissue(21)
+    grads = []
+    for Model in (mr.MRF, models.MRFModel):
+        flips = (60 * torch.rand(80, generator=gen(1))).requires_grad_()
+        y = Model(flip=flips, TR=12.0, TI=20.0)(T1=T1, T2=T2 + 20, B1=B1)
+        y = y if Model is mr.MRF else y.T
+        v = torch.randn(y.shape, dtype=torch.complex64, generator=gen(2))
+        (y * v.conj()).real.sum().backward()
+        grads.append(flips.grad)
+    assert rel(*grads) < 2e-5
+
+
+def test_what_has_no_gradient_by_the_sequence_says_so():
+    flips = torch.full((5,), 20.0, requires_grad=True)
+    T1 = torch.tensor([1000.0])
+    for more, tissue_ in (
+        (dict(shape=HANN), {}),
+        (dict(repetitions="auto"), {}),
+        ({}, {"T2prime": 50.0}),
+    ):
+        with pytest.raises(NotImplementedError, match="by the sequence"):
+            mr.MRF(flips, 10.0, **more)(T1, 80.0, **tissue_)
+        with torch.no_grad():
+            mr.MRF(flips, 10.0, **more)(T1, 80.0, **tissue_)

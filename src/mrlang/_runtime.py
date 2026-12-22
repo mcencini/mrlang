@@ -226,6 +226,30 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
     return _SOLVERS[kind]
 
 
+_ADJOINT: dict[str, ctypes.CDLL | None] = {}
+
+
+def adjoint_library(kind: str) -> ctypes.CDLL | None:
+    """The simulation backwards (runtime/epg_adjoint.h), or None where the
+    module is not built."""
+    if kind not in _ADJOINT:
+        lib = None
+        path = _file("epg_adjoint", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload(
+                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                    "GNU OpenMP (libgomp)",
+                )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            i64, i32, ptr = ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p
+            fn = getattr(lib, f"mrlang_{kind}_epg_adjoint")
+            fn.restype = i64
+            fn.argtypes = [ptr, i64, i32, i64 if kind == "cpu" else ptr]
+        _ADJOINT[kind] = lib
+    return _ADJOINT[kind]
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
     one pool serves both and torch.set_num_threads governs it.  Where PyTorch
