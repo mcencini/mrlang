@@ -14,12 +14,18 @@ src/tests/test_against_bartorch.py compares the iterates.
 
 from __future__ import annotations
 
+import ctypes
 import math
 from collections.abc import Callable, Sequence
 
 import torch
+import torch.autograd.forward_ad as fwAD
+from torch.autograd.function import once_differentiable
 
 from . import _stream
+from ._linop import LinearOperator
+from ._native import Program
+from ._runtime import runtime, solver_library
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
 
@@ -37,7 +43,7 @@ def cg(
     normal: Operator,
     b: torch.Tensor,
     *,
-    lam: float = 0.0,
+    lam: float | torch.Tensor = 0.0,
     x0: torch.Tensor | None = None,
     iters: int = 30,
     tol: float = 0.0,
@@ -48,14 +54,99 @@ def cg(
 
     Stops after ``iters`` iterations or, tested every ``check`` iterations,
     when the residual norm falls below ``tol`` times the norm of ``b``.  At
-    least one step is always taken.
-    Besides ``x`` it holds three vectors of the size of ``b``.
+    least one step is always taken.  Besides ``x`` it holds three vectors of
+    the size of ``b``.
+
+    The loop is C++ (``runtime/solvers.h``); operators without a compiled form
+    are called back in Python.  The result is differentiable in ``b``, in
+    ``lam``, and in what a function ``normal`` depends on.  The gradient is
+    that of the solution of the system, not of the iterations: it takes one
+    more solve with the same settings, stores no iterates, and is as accurate
+    as the two solves have converged.  ``x0`` gets no gradient, and there are
+    no second derivatives.
     """
+    moves = torch.is_grad_enabled() and not isinstance(normal, LinearOperator)
+    given = float(lam.detach()) if isinstance(lam, torch.Tensor) else float(lam)
+    settings = {"iters": iters, "tol": tol, "check": check}
+    with torch.no_grad():
+        x = _cg(normal, b, given, x0, **settings)
+    if not (moves or _tracked(b) or _tracked(lam)):
+        return x
+    # dx = (N + lam)^-1 (db - dN x - dlam x): the residual at the solution
+    # carries every dependence, and the solve is applied to its derivative.
+    source = b
+    if _tracked(lam):
+        source = source - lam * x
+    if moves:
+        image = normal(x)
+        if _tracked(image):
+            source = source - image
+    if not _tracked(source):
+        return x
+    return _Solution.apply(source, x, normal, given, settings)
+
+
+def _tracked(v) -> bool:
+    """Whether a derivative is asked for, backward or forward."""
+    if not isinstance(v, torch.Tensor):
+        return False
+    return v.requires_grad or fwAD.unpack_dual(v).tangent is not None
+
+
+class _Solution(torch.autograd.Function):
+    """``x``, the solution of ``K x = b`` found already, as a function of the
+    residual ``source``, whose derivatives are those of ``b - K x`` at fixed
+    ``x``.  Forward and backward mode are one solve with ``K`` each: it is its
+    own adjoint.  (As in bartorch ``optim/_autograd.py`` and ``_Resolvent`` in
+    ``optim/_blocks.py``, after BART ``src/nlops/norm_inv.c``.)"""
+
+    @staticmethod
+    def forward(ctx, source, x, normal, lam, settings):
+        ctx.solve = lambda g: cg(normal, g, lam=lam, **settings)
+        ctx.real = not source.is_complex()
+        return x.view_as(x)
+
+    @staticmethod
+    @once_differentiable  # x is held fixed above, so no second derivative
+    def backward(ctx, g):
+        w = ctx.solve(g.resolve_conj().contiguous())
+        return (w.real if ctx.real else w), None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, source, *_):
+        return ctx.solve(source.contiguous())
+
+
+def _cg(normal, b, lam, x0, iters, tol, check) -> torch.Tensor:
     with _stream.reserve(b, 4):  # x, r, p and q
-        return _cg(normal, b, lam, x0, iters, tol, check)
+        lib = solver_library(b.device.type) if b.dtype == torch.complex64 else None
+        if lib is None:
+            return _cg_in_python(normal, b, lam, x0, iters, tol, check)
+        x = torch.zeros_like(b, memory_format=torch.contiguous_format)
+        if x0 is not None:
+            x.copy_(x0)
+        r = b.detach().clone(memory_format=torch.contiguous_format)
+        program = Program(normal, [x, r, torch.empty_like(r), torch.empty_like(r)])
+        stop = -1.0
+        if tol > 0:
+            stop = (tol * float(torch.linalg.vector_norm(b))) ** 2
+        c = program.struct()
+        args = (ctypes.byref(c), x.numel(), int(x0 is not None))
+        args += (lam, stop, iters, max(check, 1))
+        if b.device.type == "cpu":
+            program.finish(lib.mrlang_cpu_cg(*args, torch.get_num_threads()))
+        else:
+            with torch.cuda.device(b.device):
+                runtime("cuda").mrlang_cuda_clear_error()
+                scalars = torch.empty(768, dtype=torch.float64, device=b.device)
+                stream = torch.cuda.current_stream().cuda_stream
+                program.finish(lib.mrlang_cuda_cg(*args, scalars.data_ptr(), stream))
+        return x
 
 
-def _cg(normal, b, lam, x0, iters, tol, check):
+def _cg_in_python(normal, b, lam, x0, iters, tol, check):
+    """The same loop in PyTorch: for double precision, and for devices without
+    the native module."""
     if x0 is None:
         x = torch.zeros_like(b)
         r = b.clone()

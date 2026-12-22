@@ -34,6 +34,21 @@ def r(*shape):
     return torch.zeros(shape, dtype=torch.float32)
 
 
+def phased(middle, shape, ndim):
+    """A frequency set of the Toeplitz form: ``F.H @ middle @ F`` between the
+    ramps of the set's linear phase, as ``NUFFT._toeplitz`` builds it."""
+    from mrlang._nufft import _Ramp
+
+    lead = len(shape) - ndim
+    F = mr.FFT(shape, axes=tuple(range(lead, len(shape))), centred=True)
+    op = F.H @ middle @ F
+    for axis in range(ndim):
+        ramp = torch.ones(2, *(1,) * (ndim - 1 - axis), dtype=torch.complex64)
+        P = _Ramp(ramp, shape)
+        op = P.H @ op @ P
+    return op
+
+
 def catalog() -> list[mr.LinearOperator]:
     ops: list[mr.LinearOperator] = []
 
@@ -75,6 +90,16 @@ def catalog() -> list[mr.LinearOperator]:
                 if axis < rank - 1:
                     for make in (c, r):
                         add(mr.Mix(make(2, 2, *shape[axis + 1 :]), shape, axis=axis))
+                        # Hermitian, by its upper triangle.
+                        n = shape[axis]
+                        add(
+                            mr.Mix(
+                                make(n * (n + 1) // 2, *shape[axis + 1 :]),
+                                shape,
+                                axis=axis,
+                                packed=True,
+                            )
+                        )
         # Wavelet steps (so any transform at least runs step by step), and
         # whole transforms over the trailing 1 to 3 axes, 1 to 6 levels (BART's
         # default is 5 at 256 and 6 at 512).  The filters are data: every
@@ -142,34 +167,58 @@ def catalog() -> list[mr.LinearOperator]:
         for make in (c, r):
             for lead, maps in (((2,), None), ((2, 2), c(2, *small))):
                 shape = (*lead, *small)
-                axes = tuple(range(len(lead), len(lead) + ndim))
-                D = mr.Diagonal(c(*small), shape)
-                F = mr.FFT(shape, axes=axes)
-                W = mr.Mix(make(2, 2, *small), shape, axis=len(lead) - 1)
-                N = D.H @ F.H @ W @ F @ D
-                ops.append(N)
-                if maps is not None:
-                    C = mr.Coils(maps, (2, *small))
-                    ops.append(C.H @ N @ C)
+                # The function in bfloat16, where it is real.
+                for storage in (None, torch.bfloat16) if make is r else (None,):
+                    # Hermitian, so kept as its upper triangle (3 of 4).
+                    W = mr.Mix(
+                        make(3, *small),
+                        shape,
+                        axis=len(lead) - 1,
+                        storage=storage,
+                        packed=True,
+                    )
+                    N = phased(W, shape, ndim)
+                    ops.append(N)
+                    if maps is not None:
+                        C = mr.Coils(maps, (2, *small))
+                        ops.append(C.H @ N @ C)
+                    # The same on the doubled grid.
+                    big = (4,) * ndim
+                    full = (*lead, *big)
+                    P = mr.Resize(full, shape)
+                    F = mr.FFT(
+                        full, axes=tuple(range(len(lead), len(full))), centred=True
+                    )
+                    W = mr.Mix(
+                        make(3, *big),
+                        full,
+                        axis=len(lead) - 1,
+                        storage=storage,
+                        packed=True,
+                    )
+                    N = P.H @ F.H @ W @ F @ P
+                    ops.append(N)
+                    if maps is not None:
+                        C = mr.Coils(maps, (2, *small))
+                        ops.append(C.H @ N @ C)
     # Toeplitz normal operators (non-Cartesian A^H A without gridding), a
     # frequency set at a time: a linear phase, FFT at the image's size, the
     # set's part of the transfer function, inverse FFT, the phase taken off;
     # alone and between coil maps.  The transfer function is real (what
     # mr.NUFFT produces) or complex.
-    for ndim in (2, 3):
+    for ndim in (1, 2, 3):
         small = (2,) * ndim
         for transfer in (c(*small), r(*small)):
-            D = mr.Diagonal(c(*small))
-            F = mr.FFT(small, axes=tuple(range(ndim)), centred=True)
-            ops.append(D.H @ F.H @ mr.Diagonal(transfer) @ F @ D)
-            # A batch (coils, frames) through the same transfer function.
-            Db = mr.Diagonal(c(*small), (2, *small))
-            Fb = mr.FFT((2, *small), axes=tuple(range(1, ndim + 1)), centred=True)
-            Nb = Db.H @ Fb.H @ mr.Diagonal(transfer, (2, *small)) @ Fb @ Db
-            ops.append(Nb)
-            for storage in (None, torch.bfloat16):
-                C = mr.Coils(c(2, *small), small, storage=storage)
-                ops.append(C.H @ Nb @ C)
+            storages = (None,) if transfer.is_complex() else (None, torch.bfloat16)
+            for storage in storages:  # of the function
+                ops.append(phased(mr.Diagonal(transfer, storage=storage), small, ndim))
+                # A batch (coils, frames) through the same transfer function.
+                Kb = mr.Diagonal(transfer, (2, *small), storage=storage)
+                Nb = phased(Kb, (2, *small), ndim)
+                ops.append(Nb)
+                for maps in (None, torch.bfloat16):
+                    C = mr.Coils(c(2, *small), small, storage=maps)
+                    ops.append(C.H @ Nb @ C)
     # The same on the doubled grid, as someone would write it by hand: pad,
     # FFT, transfer function, inverse FFT, crop.
     for ndim in (2, 3):

@@ -530,8 +530,20 @@ def test_nufft_transfer_function_is_stored_real():
     N = mr.NUFFT(traj, (16, 12)).N
     assert len(N.terms) == 4  # one per frequency set, at the image's size
     for _, term in N.terms:
-        assert term.factors[2].weights.dtype == torch.float32
-        assert tuple(term.factors[2].weights.shape) == (16, 12)
+        function = [f for f in term.factors if type(f) is mr.Diagonal]
+        assert len(function) == 1
+        assert function[0].weights.dtype == torch.float32
+        assert tuple(function[0].weights.shape) == (16, 12)
+        # The set's linear phase is a ramp per axis, not a volume.
+        ramps = [f for f in term.factors if type(f).__name__ == "_Ramp"]
+        assert sorted(f.weights.numel() for f in ramps) == [12, 16]
+    lean = mr.NUFFT(traj, (16, 12), storage=torch.bfloat16)
+    x = torch.randn(16, 12, dtype=torch.complex64)
+    assert rel(lean.N(x), N(x)) < 5e-3  # bfloat16 rounds at 2^-9
+    assert "not in the kernel catalog" not in lean.N.plan()
+    grid = mr.NUFFT(traj, (16, 12), toeplitz="grid")
+    assert rel(grid.N(x), N(x)) < 1e-5
+    assert "Resize" in grid.N.plan() and "1 fused kernel" in grid.N.plan()
 
 
 @pytest.mark.parametrize("shape", [(16, 12), (15, 9), (3, 8, 7), (2, 6, 5, 4)])
@@ -555,7 +567,7 @@ def test_toeplitz_by_frequency_sets_is_the_gridding_normal(shape):
         E, Eg = A @ C, G @ C
         assert rel(E.N(v), Eg.N(v)) < 5e-3
         plan = E.N.plan()  # the maps are inside every set's kernel
-        assert plan.count("Coils.H @ Diagonal.H @ FFT.H") >= 2**ndim
+        assert plan.count("     - Coils.H @ Ramp.H @") == 2**ndim
         assert "not in the kernel catalog" not in plan
 
 
@@ -1133,7 +1145,9 @@ def test_solver_vectors_come_out_of_the_operator_budget():
             seen.append(N.plan().splitlines()[-1])
             return N(v)
 
-        got = mr.cg(normal, b, iters=8)
+        with torch.no_grad():  # with gradients cg applies it once more, after the solve
+            got = mr.cg(normal, b, iters=8)
+        assert rel(mr.cg(N, b, iters=8), want) < 1e-5  # in slabs, by the planner
         with mr.reserve(b, 100):  # more than the budget: one entry at a time
             assert "slab(s) of 1 " in N.plan()
             assert rel(N(x), A.N(x)) < 1e-5
@@ -1300,3 +1314,181 @@ def test_forward_mode_is_the_operator_itself():
     with forward_ad.dual_level():
         y, dy = forward_ad.unpack_dual(A(forward_ad.make_dual(x, d)))
     torch.testing.assert_close(dy, A(d))
+
+
+def test_packed_hermitian_matrix_is_the_full_one():
+    """A Hermitian matrix by its upper triangle, in BART's order
+    (upper_triag_idx, src/num/triagmat.c)."""
+    from mrlang._linop import pack_upper
+
+    torch.manual_seed(0)
+    for dtype in (torch.complex64, torch.float32):
+        M = torch.randn(4, 4, 6, 5, dtype=dtype)
+        M = M + M.conj().transpose(0, 1)
+        packed = pack_upper(M)
+        assert tuple(packed.shape) == (10, 6, 5)
+        assert torch.equal(packed[1 + 3 * 4 // 2], M[1, 3])
+        x = torch.randn(3, 4, 6, 5, dtype=torch.complex64)
+        full = mr.Mix(M, (3, 4, 6, 5), axis=1)
+        lean = mr.Mix(packed, (3, 4, 6, 5), axis=1, packed=True)
+        assert lean.H is lean
+        assert rel(lean(x), full(x)) < 1e-6
+    with pytest.raises(ValueError, match="upper triangle"):
+        mr.Mix(torch.randn(9, 6, 5), (4, 6, 5), packed=True)
+
+
+def test_basis_realness_is_bartorchs_test():
+    """bartorch's basis_is_real (src/csrc/substitute/nufft_finufft.c): real,
+    or real after one turn, held against single precision."""
+    from mrlang._nufft import _basis_is_real
+
+    torch.manual_seed(0)
+    B = torch.randn(3, 7)
+    assert _basis_is_real(B)
+    assert _basis_is_real(B.to(torch.complex64))
+    assert _basis_is_real(B * torch.exp(torch.tensor(0.7j)))
+    assert _basis_is_real(B + 1e-6j * torch.randn(3, 7))  # float noise
+    assert not _basis_is_real(B + 1e-3j * torch.randn(3, 7))
+    assert not _basis_is_real(torch.randn(3, 7, dtype=torch.complex64))
+    assert _basis_is_real(torch.zeros(3, 7, dtype=torch.complex64))
+
+
+@pytest.mark.parametrize("mode", ["sets", "grid"])
+@pytest.mark.parametrize("kind", ["real", "turned", "complex"])
+@pytest.mark.parametrize("shape", [(12, 10), (8, 6, 6)])
+@pytest.mark.parametrize("coils", [False, True])
+def test_subspace_toeplitz_keeps_the_upper_triangle(mode, kind, shape, coils):
+    """The cases bartorch distinguishes: real and complex basis, 2-D and
+    3-D, with and without coil maps.  The function is the upper triangle,
+    real when the basis is (also after one turn), and the normal operator
+    closes with the two applications of the transform."""
+    torch.manual_seed(0)
+    n, rank, nc = len(shape), 3, 2
+    B = torch.randn(rank, 6, dtype=torch.complex64 if kind == "complex" else None)
+    if kind == "turned":
+        B = B * torch.exp(torch.tensor(0.7j))
+    traj = (torch.rand(6, 40, n) - 0.5) * torch.tensor(shape)
+    ishape = (nc, rank, *shape)
+    A = mr.NUFFT(traj, ishape, basis=B, toeplitz=mode)
+    G = mr.NUFFT(traj, ishape, basis=B, toeplitz=False, tolerance=1e-6)
+    N, x = A.N, torch.randn(*ishape, dtype=torch.complex64)
+    want = G.H(G(x))
+    if coils:
+        C = mr.Coils(torch.randn(nc, *shape, dtype=torch.complex64), (rank, *shape))
+        N, x = (A @ C).N, torch.randn(rank, *shape, dtype=torch.complex64)
+        want = C.H(G.H(G(C(x))))
+    assert rel(N(x), want) < 1e-4
+    terms = [t for _, t in N.terms] if mode == "sets" else [N]
+    assert len(terms) == (2**n if mode == "sets" else 1)
+    for term in terms:
+        (K,) = (f for f in term.factors if isinstance(f, mr.Mix))
+        assert K.packed and K.weights.shape[0] == rank * (rank + 1) // 2
+        assert K.weights.is_complex() == (kind == "complex")
+    plan = N.plan()
+    assert "not in the kernel catalog" not in plan
+    if kind != "complex":
+        lean = mr.NUFFT(traj, ishape, basis=B, toeplitz=mode, storage=torch.bfloat16)
+        Nl = (lean @ C).N if coils else lean.N
+        assert rel(Nl(x), want) < 1e-2
+        assert "not in the kernel catalog" not in Nl.plan()
+
+
+@pytest.mark.parametrize("kind", [None, "real", "complex"])
+@pytest.mark.parametrize("shape", [(12, 10), (8, 6, 6)])
+def test_toeplitz_sets_streamed_from_host_memory(kind, shape):
+    """The function stays in host memory and a set at a time is brought
+    into a slot (bartorch's psf_host, psf_slot, issue_coset and fetch_coset,
+    src/csrc/substitute/nufft_finufft.c).  Here with ordinary copies into
+    one slot, which is what bartorch does where there is no second stream;
+    on a card the default, with two slots and the copies overlapping."""
+    torch.manual_seed(0)
+    n, nc = len(shape), 2
+    B = None if kind is None else torch.randn(3, 6)
+    if kind == "complex":
+        B = torch.randn(3, 6, dtype=torch.complex64)
+    lead = (nc,) if B is None else (nc, 3)
+    traj = (torch.rand(6, 40, n) - 0.5) * torch.tensor(shape)
+    A = mr.NUFFT(traj, (*lead, *shape), basis=B, toeplitz="sets")
+    A._stream_sets = True
+    G = mr.NUFFT(traj, (*lead, *shape), basis=B, toeplitz=False, tolerance=1e-6)
+    C = mr.Coils(torch.randn(nc, *shape, dtype=torch.complex64), (*lead[1:], *shape))
+    N, E = A.N, (A @ C).N
+    assert type(N).__name__ == type(E).__name__ == "_SetWalk"
+    assert N.H is N and E.host is N.host and E.state is N.state
+    entries = () if B is None else (6,)  # upper triangle of 3 x 3
+    assert tuple(N.host.shape) == (2**n, *entries, *shape)
+    assert N.host.is_complex() == (kind == "complex")
+    x = torch.randn(*lead, *shape, dtype=torch.complex64)
+    xi = torch.randn(*lead[1:], *shape, dtype=torch.complex64)
+    for _ in range(3):  # back and forth, and starting from a held set
+        assert rel(N(x), G.H(G(x))) < 1e-4
+        assert rel(E(xi), C.H(G.H(G(C(xi))))) < 1e-4
+    slots = N.state["slots"]
+    assert len(slots) == 1 and slots[0].shape == N.host.shape[1:]
+    for _, term in E.terms:  # every set reads the slot, with the maps inside
+        (K,) = (f for f in term.factors if type(f) in (mr.Diagonal, mr.Mix))
+        assert K.weights.data_ptr() == slots[0].data_ptr()
+        assert type(term.factors[0].H).__name__ == "Coils"
+    plan = E.plan()
+    assert "in host memory" in plan and "not in the kernel catalog" not in plan
+    assert plan.count("[1 fused kernel]") == 2**n
+    # In the algebra it is one operator: a sum around it leaves it whole.
+    shifted = E + 0.1 * mr.Identity(E.ishape)
+    b = torch.randn(*E.ishape, dtype=torch.complex64)
+    resident = mr.NUFFT(traj, (*lead, *shape), basis=B, toeplitz="sets")
+    same = (resident @ C).N + 0.1 * mr.Identity(E.ishape)
+    assert rel(mr.cg(shifted, b, iters=10), mr.cg(same, b, iters=10)) < 1e-3
+    xg = xi.clone().requires_grad_(True)
+    (E(xg).abs() ** 2).sum().backward()
+    assert rel(xg.grad, 2 * E(E(xi))) < 1e-4
+    if kind != "complex":
+        lean = mr.NUFFT(
+            traj, (*lead, *shape), basis=B, toeplitz="sets", storage=torch.bfloat16
+        )
+        lean._stream_sets = True
+        assert lean.N.host.dtype == torch.bfloat16
+        assert rel(lean.N(x), G.H(G(x))) < 1e-2
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(32, 24), (12, 16, 10), (9, 7)])
+@pytest.mark.parametrize("series", [False, True])
+def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
+    """bartorch's kernels=True (fetch_slab, src/csrc/ops/sense.c), after
+    riesling: the bank is a few samples a coil, and a slab's maps are made
+    from its kernels when the slab runs.  Against the same maps held whole."""
+    torch.manual_seed(0)
+    nc, n = 6, len(shape)
+    k = torch.randn(nc, *(5,) * n, dtype=torch.complex64)
+    maps = mr.kernels_to_maps(k, shape)
+    assert rel(mr.coil_kernels(maps, 5), k) < 1e-6
+    ishape = (3, *shape) if series else shape
+    C = mr.Coils(maps.to(device), ishape)
+    K = mr.CoilKernels(k, ishape)  # the kernels stay in host memory
+    F = mr.FFT(C.oshape, axes=tuple(range(len(C.oshape) - n, len(C.oshape))))
+    S = mr.Sampling((torch.rand(*shape) > 0.5).float().to(device), C.oshape)
+    E, Ek = S @ F @ C, S @ F @ K
+    x = torch.randn(*ishape, dtype=torch.complex64, device=device)
+    y = E(x)
+    for slab in (4, 1):
+        with mr.memory(slab=slab):
+            assert rel(Ek(x), y) < 1e-5
+            assert rel(Ek.H(y), E.H(y)) < 1e-5
+            assert rel(Ek.N(x), E.N(x)) < 1e-5
+            assert f"of {slab} along the leading axis of 6" in Ek.N.plan(device)
+    assert K._made is None  # nothing the size of the bank was made
+    assert sorted(size for size, _ in K._scratch) == [1, 2, 4]
+    # Whole, the maps are made once and kept.
+    with mr.memory(slab=nc):
+        assert rel(Ek.N(x), E.N(x)) < 1e-5
+    assert K._made is not None
+    # Non-Cartesian, the kernels serve the coils the transform is given.
+    traj = ((torch.rand(200, n) - 0.5) * torch.tensor(shape)).to(device)
+    A = mr.NUFFT(traj, (nc, *shape))
+    if not series:
+        K2 = mr.CoilKernels(k, shape)
+        with mr.memory(slab=2):
+            assert (
+                rel((A @ K2).N(x), (A @ mr.Coils(maps.to(device), shape)).N(x)) < 1e-4
+            )
+        assert K2._made is None

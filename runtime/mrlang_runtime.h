@@ -31,6 +31,31 @@ void mrlang_cpu_fft_c2c_f64(int64_t rank, void *descriptor, int64_t axes_mask, i
 void mrlang_cuda_fft_c2c_f32(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags);
 void mrlang_cuda_fft_c2c_f64(int64_t rank, void *descriptor, int64_t axes_mask, int64_t flags);
 
+/* The library CPU transforms run on.  `interface` says what `entries` holds:
+ *   "dfti"        DftiCreateDescriptor_s_md, _d_md, DftiSetValue,
+ *                 DftiCommitDescriptor, DftiComputeForward, DftiComputeBackward,
+ *                 DftiFreeDescriptor
+ *   "fftw"        fftwf_plan_guru64_dft, fftwf_execute_dft, fftwf_destroy_plan,
+ *                 then the same three of fftw_
+ *   "accelerate"  vDSP_DFT_Interleaved_CreateSetup, _Execute, _DestroySetup,
+ *                 then their double-precision (D) forms
+ *   "built-in"    nothing: DUCC0, compiled in
+ * Returns -1 for any other name.  Not to be called while a transform runs. */
+int mrlang_cpu_fft_use(const char *interface, void *const *entries);
+/* Whether the processor is Intel's, where oneMKL is the fastest. */
+int mrlang_cpu_is_intel(void);
+/* Plans the library in use refused, made with DUCC0 instead. */
+uint64_t mrlang_cpu_fft_builtin_count(void);
+/* The same in-place transform on a plain strided array (strides counted in
+ * complex elements), on at most `threads` threads.  The NUFFT module is given
+ * these, so that it uses the same library and the same thread pool. */
+void mrlang_cpu_fft_strided_f32(void *data, int64_t rank, const int64_t *shape,
+                                const int64_t *strides, int64_t axes_mask, int64_t forward,
+                                double scale, int64_t threads);
+void mrlang_cpu_fft_strided_f64(void *data, int64_t rank, const int64_t *shape,
+                                const int64_t *strides, int64_t axes_mask, int64_t forward,
+                                double scale, int64_t threads);
+
 /* Number of FFT kernel calls so far, and of those the ones that had to do
  * centering or scaling themselves because the compiler could not fold it. */
 uint64_t mrlang_cpu_fft_call_count(void);
@@ -44,6 +69,10 @@ uint64_t mrlang_cuda_fft_unfolded_count(void);
  * thread's index in the team and the team's size.  All NULL = single thread. */
 void mrlang_set_thread_backend(void *parallel, void *thread_num, void *num_threads);
 int mrlang_has_thread_backend(void);
+/* How many threads the next region will have: omp_get_max_threads of the same
+ * runtime, handed over by the host; 1 without a backend. */
+void mrlang_set_max_threads(void *max_threads);
+int mrlang_max_threads(void);
 /* Run body(context, begin, end) over [0, count) split across the team. */
 void mrlang_parallel_for(void (*body)(void *, int64_t, int64_t), void *context, int64_t count);
 

@@ -142,9 +142,13 @@ LogicalResult MixOp::verify() {
     return emitOpError("domain and codomain must agree in rank and element type");
   if (axis < 0 || axis >= rank)
     return emitOpError("axis ") << axis << " is out of range";
-  if (weights.getRank() < 2 || weights.getRank() - 2 > rank - axis - 1)
-    return emitOpError("weights need the two matrix dimensions first and at "
+  int64_t matrix = getPacked() ? 1 : 2;
+  if (weights.getRank() < matrix || weights.getRank() - matrix > rank - axis - 1)
+    return emitOpError("weights need the matrix dimensions first and at "
                        "most the dimensions after the axis");
+  if (getPacked() && !domain.isDynamicDim(axis) && !codomain.isDynamicDim(axis) &&
+      domain.getDimSize(axis) != codomain.getDimSize(axis))
+    return emitOpError("a packed matrix is square");
   for (int64_t d = 0; d < rank; ++d)
     if (d != axis && !domain.isDynamicDim(d) && !codomain.isDynamicDim(d) &&
         domain.getDimSize(d) != codomain.getDimSize(d))

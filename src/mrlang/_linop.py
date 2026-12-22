@@ -33,6 +33,19 @@ def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
     )
 
 
+class Later:
+    """A weight that is made when a kernel first needs it, not when the
+    operator is described (maps kept as k-space kernels)."""
+
+    def __init__(self, make) -> None:
+        self.make = make
+
+
+def resolved(w):
+    """A kernel argument as it is passed: a :class:`Later` made now."""
+    return w.make() if isinstance(w, Later) else w
+
+
 class Emitter:
     """Collects the MLIR lines of one operator and the weights it refers to."""
 
@@ -101,7 +114,13 @@ class LinearOperator:
         whole operator is one fused kernel or a sequence of smaller ones."""
         from ._apply import describe
 
-        return describe(self, torch.device(device))
+        text = describe(self, torch.device(device))
+        if torch.device(device).type == "cpu" and "FFT" in text:
+            from . import _fft
+
+            head, *rest = text.split("\n")
+            text = "\n".join([f"{head}, FFTs by {_fft.describe()}", *rest])
+        return text
 
     @property
     def type(self) -> str:
@@ -286,8 +305,13 @@ class Multiply(LinearOperator):
     def _emit(self, e: Emitter) -> str:
         attr = " {pairs}" if self.pairs else ""
         return e.emit(
-            f"mri.multiply {e.weight(self.weights, self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
+            f"mri.multiply {e.weight(self._argument(), self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
         )
+
+    def _argument(self):
+        """What stands for the weights in a kernel's argument list: the
+        tensor, or a :class:`Later` that makes it when a kernel first runs."""
+        return self.weights
 
 
 class Diagonal(Multiply):
@@ -534,6 +558,11 @@ class Mix(LinearOperator):
     ``weights`` is ``(out, in)`` for one matrix everywhere (a temporal basis
     taking coefficients to frames), or ``(out, in, *trailing)`` for a matrix
     per sample, aligned with the trailing dimensions of the data.
+
+    ``packed=True`` gives a Hermitian matrix by its upper triangle alone:
+    ``weights`` is ``(n (n + 1) / 2, *trailing)``, entry ``(i, j)`` with
+    ``i <= j`` at ``i + j (j + 1) / 2`` (BART's ``upper_triag_idx``), and the
+    lower triangle is read as the conjugate.  :func:`pack_upper` makes one.
     """
 
     def __init__(
@@ -542,17 +571,26 @@ class Mix(LinearOperator):
         ishape: Sequence[int],
         axis: int = 0,
         storage: torch.dtype | None = None,
+        packed: bool = False,
     ) -> None:
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
         self.axis = axis % rank
         weights = weights.resolve_conj().resolve_neg()  # as kernels read them
-        if weights.dim() < 2 or weights.shape[1] != self.ishape[self.axis]:
+        self.packed = bool(packed)
+        n = self.ishape[self.axis]
+        if self.packed:
+            if weights.dim() < 1 or weights.shape[0] != n * (n + 1) // 2:
+                raise ValueError(
+                    f"the upper triangle of a {n} x {n} matrix has {n * (n + 1) // 2} "
+                    f"entries, not {tuple(weights.shape[:1])}"
+                )
+        elif weights.dim() < 2 or weights.shape[1] != n:
             raise ValueError(
                 f"a matrix of shape {tuple(weights.shape[:2])} does not apply along axis {axis} "  # noqa: E501
                 f"of an input of shape {self.ishape}"
             )
-        trail = tuple(weights.shape[2:])
+        trail = tuple(weights.shape[1 if self.packed else 2 :])
         if (
             trail
             and trail != self.ishape[rank - len(trail) :]
@@ -575,14 +613,19 @@ class Mix(LinearOperator):
         self.weights = weights.contiguous()
         self.oshape = (
             *self.ishape[: self.axis],
-            weights.shape[0],
+            n if self.packed else weights.shape[0],
             *self.ishape[self.axis + 1 :],
         )
 
+    @property
+    def H(self) -> LinearOperator:
+        return self if self.packed else super().H
+
     def _emit(self, e: Emitter) -> str:
         wtype = _tensor_type(self.weights.dim(), self.weights.dtype)
+        attrs = f"axis = {self.axis}" + (", packed = true" if self.packed else "")
         return e.emit(
-            f"mri.mix {e.weight(self.weights, wtype)} {{axis = {self.axis}}} : {wtype} as {self.type}"  # noqa: E501
+            f"mri.mix {e.weight(self.weights, wtype)} {{{attrs}}} : {wtype} as {self.type}"  # noqa: E501
         )
 
 
@@ -608,6 +651,16 @@ class RealPart(LinearOperator):
 
     def _emit(self, e: Emitter) -> str:
         return e.emit(f"mri.real_part {e.size(self.count)} : {self.type}")
+
+
+def pack_upper(matrix: torch.Tensor) -> torch.Tensor:
+    """The upper triangle of a Hermitian ``(n, n, ...)`` matrix in the order
+    :class:`Mix` reads with ``packed=True`` (BART's ``hermite_to_uppertriag``,
+    src/num/triagmat.c)."""
+    n = matrix.shape[0]
+    i, j = torch.triu_indices(n, n, device=matrix.device)
+    order = torch.argsort(i + j * (j + 1) // 2)
+    return matrix[i[order], j[order]].contiguous()
 
 
 class Dwt(LinearOperator):
@@ -788,6 +841,9 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
         ):
             from ._algebra import total
 
+            if hasattr(fs[i], "_around"):  # streamed: one operator, not a sum
+                inner = fs[i]._around(fs[i - 1], fs[i + 1])
+                return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
             inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
             inner._sets = True
             return _product([*fs[: i - 1], inner, *fs[i + 2 :]])

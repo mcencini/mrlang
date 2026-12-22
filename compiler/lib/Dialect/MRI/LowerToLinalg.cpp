@@ -383,7 +383,11 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
 
 /// mri.mix: a matrix along one axis.  The loop nest has the output's
 /// dimensions plus one reduction dimension running over the input's axis.
+Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x);
+
 Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
+  if (op.getPacked())
+    return emitPackedMix(b, loc, op, x);
   x = settle(b, loc, x);
   RankedTensorType target =
       adjoint ? op.getType().getDomain() : op.getType().getCodomain();
@@ -450,6 +454,69 @@ Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x) {
             l, nb.create<complex::CreateOp>(l, elem, re, im).getResult());
       });
   return Data(generic.getResult(0), x.sizes);
+}
+
+/// mri.mix with a packed Hermitian matrix.  The place of an entry in the
+/// upper triangle is not affine in the two indices, so the weight is fetched
+/// inside the pass; the lower triangle reads the mirrored entry, conjugated.
+/// The operator is its own adjoint.
+Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
+  x = settle(b, loc, x);
+  RankedTensorType target = op.getType().getCodomain();
+  auto wtype = cast<RankedTensorType>(op.getWeights().getType());
+  Type elem = target.getElementType();
+  unsigned rank = target.getRank(), axis = op.getAxis();
+  unsigned trail = wtype.getRank() - 1;
+  Value weights = op.getWeights();
+  bool complexWeights = isa<ComplexType>(wtype.getElementType());
+
+  SmallVector<AffineExpr> xexprs, oexprs;
+  for (unsigned d = 0; d < rank; ++d) {
+    xexprs.push_back(d == axis ? b.getAffineDimExpr(rank) : b.getAffineDimExpr(d));
+    oexprs.push_back(b.getAffineDimExpr(d));
+  }
+  AffineMap xmap = AffineMap::get(rank + 1, 0, xexprs, b.getContext());
+  AffineMap omap = AffineMap::get(rank + 1, 0, oexprs, b.getContext());
+
+  SmallVector<OpFoldResult> sizes(x.sizes.begin(), x.sizes.end());
+  refine(b, sizes, target);
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+  SmallVector<utils::IteratorType> iterators(rank + 1, utils::IteratorType::parallel);
+  iterators[rank] = utils::IteratorType::reduction;
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{x.value}, ValueRange{init},
+      ArrayRef<AffineMap>{xmap, omap}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value k = nb.create<linalg::IndexOp>(l, axis);
+        Value j = nb.create<linalg::IndexOp>(l, rank);
+        Value below = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::ugt, k, j);
+        Value lo = nb.create<arith::SelectOp>(l, below, j, k);
+        Value hi = nb.create<arith::SelectOp>(l, below, k, j);
+        Value one = nb.create<arith::ConstantIndexOp>(l, 1);
+        Value two = nb.create<arith::ConstantIndexOp>(l, 2);
+        // BART's upper_triag_idx: i + j (j + 1) / 2 for i <= j.
+        Value at = nb.create<arith::AddIOp>(
+            l, lo,
+            nb.create<arith::DivUIOp>(
+                l, nb.create<arith::MulIOp>(l, hi, nb.create<arith::AddIOp>(l, hi, one)),
+                two));
+        SmallVector<Value> idx{at};
+        for (unsigned t = 0; t < trail; ++t)
+          idx.push_back(nb.create<linalg::IndexOp>(l, rank - trail + t));
+        Value w = nb.create<tensor::ExtractOp>(l, weights, idx);
+        Value term;
+        if (complexWeights && isa<ComplexType>(elem)) {
+          Value wr = nb.create<complex::ReOp>(l, w);
+          Value wi = nb.create<complex::ImOp>(l, w);
+          wi = nb.create<arith::SelectOp>(l, below, nb.create<arith::NegFOp>(l, wi), wi);
+          term = emitProduct(nb, l, wr, args[0], elem, false, wi);
+        } else {
+          term = emitProduct(nb, l, w, args[0], elem, false);
+        }
+        nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[1], term, elem));
+      });
+  return Data(generic.getResult(0), sizes);
 }
 
 /// mri.dwt.  The loop nest is the data's dimensions plus the filter taps

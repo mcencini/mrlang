@@ -68,7 +68,7 @@ The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+).
 NVIDIA cards (the operator lives where `traj` does), at the commit
 bartorch ships and with bartorch's defaults (tolerance `1e-3`, oversampled
 grid `1.25`; both are parameters). `tools/build_nufft.py` builds it, with
-DUCC0 as its FFT, into one module per instruction level. It is linked without
+its FFTs handed to the runtime (below), into one module per instruction level. It is linked without
 an OpenMP runtime and binds to PyTorch's, so its threads are PyTorch's pool.
 
 `A.N`, and `A.H @ A` anywhere inside a product, do not grid: they become the
@@ -83,8 +83,20 @@ CPU code (generated kernels, the FFT runtime, FINUFFT) is built for x86-64
 baseline, AVX2 with FMA (`x86-64-v3`) and AVX-512 (`x86-64-v4`), and the
 newest level the processor runs is chosen when the libraries load.
 `mr.cpu_level()` and every plan report it; `MRLANG_CPU_LEVEL` forces one.
-The FFT runtime of the AVX-512 level is the AVX2 build, because pocketfft
-measured 2.3 times slower compiled for AVX-512.
+The FFT runtime of the AVX-512 level is the AVX2 build: DUCC0 gains nothing
+from AVX-512, and oneMKL picks its own instructions.
+
+## The CPU FFT library
+
+CPU FFTs, in compiled operators and inside FINUFFT, run on the fastest library
+that pip has already brought. On Intel processors that is oneMKL: the copy
+inside PyTorch on Linux, or an installed `mkl` package. Everywhere else it is
+DUCC0, compiled into the runtime. Nothing is linked and no system package is
+needed. `A.plan()` names the library, `mr.fft_library()` returns it, and
+`mr.fft_library("built-in")` or `MRLANG_FFT_LIBRARY` choose another
+(`src/mrlang/_fft.py` lists them; Accelerate is one). Work is split over
+PyTorch's threads; the library itself runs on one. `tests/bench_fft.py`
+compares what a machine has.
 
 ## Storage narrower than the arithmetic
 
@@ -220,7 +232,7 @@ transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
 of the locally-low-rank prior for an image series; `mr.Gradient` (total
 variation) is compiled too.
 
-`tools/build_low_rank.py` builds the module behind `LocallyLowRank` and
+`tools/build_modules.py` builds the module behind `LocallyLowRank` and
 `low_rank_threshold` (same toolchain as the NUFFT). It shrinks every block in
 the image's own storage, so the prior needs no extra memory: matrices with a
 shorter side up to 48 on CUDA and up to 8 on the CPU. Larger ones, gradients

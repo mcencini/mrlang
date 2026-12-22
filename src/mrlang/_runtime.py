@@ -6,6 +6,7 @@ import ctypes
 import os
 import pathlib
 
+from . import _fft
 from ._compile import CPU_LEVELS, CompileError, build_library, leveled, symbol
 
 _KERNEL_DIR = pathlib.Path(
@@ -67,6 +68,8 @@ def runtime(kind: str) -> ctypes.CDLL:
         getattr(lib, f"mrlang_{kind}_fft_unfolded_count").restype = ctypes.c_uint64
         if kind == "cpu":
             _attach_thread_pool(lib)
+            lib.mrlang_cpu_fft_builtin_count.restype = ctypes.c_uint64
+            _fft.use(lib)
         if kind == "cuda":
             lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
             for fn in ("launch_count", "allocation_count", "cached_bytes"):
@@ -128,6 +131,12 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             torch.cuda.init()
             _preload(["libcufft.so.12", "libcufft.so.11", "libcufft.so.10"], "cuFFT")
         lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+        if kind == "cpu":
+            shared = runtime("cpu")  # its FFT library, on the same threads
+            lib.mrlang_cpu_nufft_set_fft(
+                ctypes.cast(shared.mrlang_cpu_fft_strided_f32, ctypes.c_void_p),
+                ctypes.cast(shared.mrlang_cpu_fft_strided_f64, ctypes.c_void_p),
+            )
         pre = f"mrlang_{kind}_nufft_"
         getattr(lib, pre + "last_error").restype = ctypes.c_char_p
         create = getattr(lib, pre + "create")
@@ -190,6 +199,33 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
     return _LOW_RANK[kind]
 
 
+_SOLVERS: dict[str, ctypes.CDLL | None] = {}
+
+
+def solver_library(kind: str) -> ctypes.CDLL | None:
+    """The iterative solvers in C++ (runtime/solvers.h), or None where the
+    module is not built."""
+    if kind not in _SOLVERS:
+        lib = None
+        path = _file("solvers", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload(
+                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                    "GNU OpenMP (libgomp)",
+                )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            i64, f64, ptr = ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
+            fn = getattr(lib, f"mrlang_{kind}_cg")
+            fn.restype = i64
+            fn.argtypes = [ptr, i64, ctypes.c_int, f64, f64, i64, i64]
+            fn.argtypes += [ctypes.c_int] if kind == "cpu" else [ptr, ptr]
+            if kind == "cuda":
+                lib.mrlang_cuda_solver_reads.restype = i64
+        _SOLVERS[kind] = lib
+    return _SOLVERS[kind]
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
     one pool serves both and torch.set_num_threads governs it.  Where PyTorch
@@ -204,7 +240,22 @@ def _attach_thread_pool(lib: ctypes.CDLL) -> None:
         except (OSError, AttributeError):
             continue
         lib.mrlang_set_thread_backend(*entries)
+        lib.mrlang_set_max_threads(
+            ctypes.cast(gomp.omp_get_max_threads, ctypes.c_void_p)
+        )
         return
+
+
+def fft_library(name: str | None = None) -> str:
+    """The library CPU FFTs run on, inside compiled operators and the NUFFT.
+
+    The best one is chosen when mrlang loads: ``"torch"`` (the oneMKL inside
+    PyTorch), ``"mkl"``, ``"accelerate"`` or ``"built-in"`` (DUCC0).  Given a
+    name, or the path of a library with FFTW3's or DFTI's interface, switches
+    to it; ``MRLANG_FFT_LIBRARY`` does the same from outside.
+    """
+    lib = runtime("cpu")
+    return _fft.use(lib, name) if name else _fft.chosen()
 
 
 def threads_attached() -> bool:
@@ -269,6 +320,9 @@ def counters(kind: str = "cpu") -> dict[str, int]:
         "fft_calls": int(getattr(lib, f"mrlang_{kind}_fft_call_count")()),
         "fft_unfolded": int(getattr(lib, f"mrlang_{kind}_fft_unfolded_count")()),
     }
+    if kind == "cpu":
+        # Plans the chosen FFT library refused, made with DUCC0 instead.
+        out["fft_builtin"] = int(lib.mrlang_cpu_fft_builtin_count())
     if kind == "cuda":
         out.update(
             launches=int(lib.mrlang_cuda_launch_count()),
