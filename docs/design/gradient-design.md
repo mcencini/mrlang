@@ -13,6 +13,8 @@ g = mr.design.traj_to_grad(           # k: (points, 2 or 3), cycles per metre
     forbidden_bands=[mr.design.Band(540, 640), mr.design.Band(1030, 1250)],
 )                                     # (samples, 3), tesla per metre
 
+g = mr.design.refine(k, g, ...)                 # shorter, same limits (below)
+
 r = mr.design.pns(g, model, dt=10e-6)           # nerve response, per axis
 mr.design.read_bands(g, 10e-6, bands).failing   # failing windows per band
 f, a = mr.design.spectrum(g, 10e-6)             # what the bands are read from
@@ -66,12 +68,86 @@ differences (`torch.autograd.gradcheck`) for both models.  `spectrum`,
 differentiate through PyTorch.
 
 `traj_to_grad` is not differentiable: it returns a different number of
-samples when its inputs change.  Refining a waveform by its gradients (the
-timing refinement of the audit, step 3) starts from its result.
+samples when its inputs change.  `refine` starts from its result.
 
 `event_moments` is the interface agreed with the signal simulation
 (`mr.EPGSequence`): per gradient event the zeroth and first moment in rad/m
 and rad s/m, the integrals of k and of k k^T for diffusion, and the duration.
+
+## Refining the timing by gradients
+
+The sweep holds a nerve model and forbidden bands by rules.  Where the nerve
+response is over its target it lowers the slew limit over the 1 ms before;
+where the gradient turns at a forbidden frequency it caps the amplitude.  The
+rules are fast (10 ms) and cautious: the rosette of the benchmark takes
+12.7 ms under the nerve model and 31.3 ms once two bands are added.
+
+`mr.design.refine(k, g, ...)` takes the rules' waveform and the same limits
+and looks for a shorter one along the same path:
+
+```python
+limits = dict(max_grad=40e-3, max_slew=150.0, dt=10e-6,
+              pns_model=model, forbidden_bands=bands)
+g = mr.design.traj_to_grad(k, **limits)         # rosette: 31.34 ms, 10 ms to design
+g = mr.design.refine(k, g, **limits)            # 14.76 ms, 4 s to design
+```
+
+The formulation is OPTIKS's (McCready et al., IEEE TMI 2025, MIT;
+`third_party/optiks`):
+
+| Here | From OPTIKS, commit a1790d8 | Changed |
+| --- | --- | --- |
+| the unknown is the speed along the path, `fastest * sigmoid(unknown)`, where `fastest` is what the gradient limit and the path's curvature allow; time is the integral of one over the speed; the waveform is the path read at the raster's times | `src/optiks/optiks.py` | the unknowns sit where the given waveform is at every half raster, not evenly along the path (even spacing is `points=`); the number of samples is fixed and the tail past the path's end is held there |
+| `_interp` | `tensorInterp`, `src/optiks/utils.py` | none |
+| `_barrier`, and the loss: duration plus barriers on the slew and the nerve response | `leaky log barrier`, `time_min`, `slew_lim`, `safemodel_lim` in `src/optiks/loss_functions.py` | the nerve response is `mr.design.pns` (C++ adjoint) over the three axis assignments; the band term is a barrier on what `mr.design.spectrum` reads in each band, where OPTIKS penalises the norm of the spectrum |
+| the start | their `initsol` option | always the rules' waveform |
+| what is returned | the last iterate | the shortest iterate that passed every check, or the given waveform when there is none: the result is never longer and never over a limit that the given one held |
+
+The curve is the sweep's own spline (`mrlang_cpu_design_curve` evaluates
+`runtime/design/path.h`), so the refined waveform traces the same path; it
+ends on the path's last sample to 1e-12 cycles per metre and returns to rest.
+
+Measured (`src/tests/bench_gradient_design.py`; 1000 steps of Adam, cloud
+CPU, 4 threads; nerve model and bands are example values):
+
+| Path | Slew limit | Held under | Rules | Refined | Gain | Time |
+| --- | --- | --- | --- | --- | --- | --- |
+| spiral, 16 arms | 100 T/m/s | nerves | 10.34 ms | 10.34 ms | 0 % | 2.6 s |
+| | 150 | nerves | 10.02 | 9.70 | 3.2 % | 1.5 s |
+| | 200 | nerves | 10.31 | 9.70 | 5.9 % | 1.6 s |
+| | 100 | nerves, bands | 13.14 | 11.38 | 13.4 % | 3.0 s |
+| | 150 | nerves, bands | 12.63 | 10.12 | 19.9 % | 2.8 s |
+| | 200 | nerves, bands | 12.89 | 10.04 | 22.1 % | 2.7 s |
+| spiral, 1 shot | 100 | nerves | 56.03 | 56.03 | 0 % | 3.2 s |
+| | 150 | nerves | 52.27 | 51.45 | 1.6 % | 3.2 s |
+| | 200 | nerves | 52.12 | 50.80 | 2.5 % | 3.3 s |
+| | 200 | nerves, bands | 57.89 | 52.31 | 9.6 % | 6.3 s |
+| rosette | 100 | nerves | 12.67 | 12.67 | 0 % | 2.0 s |
+| | 150 | nerves | 12.71 | 11.93 | 6.1 % | 1.9 s |
+| | 200 | nerves | 12.91 | 11.81 | 8.5 % | 1.7 s |
+| | 100 | nerves, bands | 31.27 | 16.01 | 48.8 % | 4.8 s |
+| | 150 | nerves, bands | 31.34 | 14.76 | 52.9 % | 4.1 s |
+| | 200 | nerves, bands | 31.38 | 13.95 | 55.5 % | 4.6 s |
+
+What the numbers say:
+
+- Under a nerve model alone the rule is close: nothing to gain where the slew
+  limit already keeps the response under its target (100 T/m/s), 2 to 9 %
+  above.  A waveform that rides the nerve limit for most of its length (the
+  single-shot spiral) gains least.  The refined spiral no longer gets slower
+  when the slew limit is raised from 150 to 200 T/m/s, as the rule's does.
+- Bands are where the rule loses most, and the refinement recovers 10 to
+  55 %.  The rosette with bands is within 10 to 25 % of the rosette without.
+- The band check of the refinement is stricter than `read_bands`: no window
+  may read above the threshold at all (no second reading that forgives
+  leakage, no tolerance on the gradient).
+- It costs seconds where the rule costs milliseconds: 1.5 to 3 ms per step,
+  most of it PyTorch's bookkeeping on arrays of a few thousand numbers.  The
+  loop is in Python on purpose for now: the terms are the public measures, so
+  a new term (a moment, an acoustic weight, a signal from the simulation) is
+  one line.  Moving the loop to C++ is open and would be measured first.
+- 1000 steps is not the end for the band cases: 3000 steps take the rosette
+  at 150 T/m/s from 14.76 to 13.75 ms.
 
 ## Where the time goes, and what a compiler could do
 

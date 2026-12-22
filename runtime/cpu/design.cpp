@@ -178,6 +178,45 @@ MRLANG_EXPORT void mrlang_cpu_design_take(void *result, double *gradient) {
   delete wave;
 }
 
+/// The curve a sweep follows through `points` samples of a path (rows of
+/// x y z): its position and its first and second derivative at `count`
+/// places `at`, given as lengths along the polygon through the samples, each
+/// into rows of x y z where the pointer is not null.  `length` receives the
+/// polygon's length, the largest place there is.
+MRLANG_EXPORT const char *mrlang_cpu_design_curve(const double *path, int64_t points,
+                                                  const double *at, int64_t count,
+                                                  double *position, double *first,
+                                                  double *second, double *length) {
+  if (points < 4)
+    return "a path needs at least four samples";
+  try {
+    Wave k(static_cast<size_t>(points));
+    for (int64_t i = 0; i < points; ++i)
+      k[i] = {path[3 * i], path[3 * i + 1], path[3 * i + 2]};
+    for (int64_t i = 1; i < points; ++i)
+      if (!(norm(k[i] - k[i - 1]) > 0.0))
+        return "two neighbouring samples of the path coincide";
+    const Path curve(k);
+    *length = curve.end();
+    const auto store = [](double *rows, int64_t i, const V3 &v) {
+      if (rows) {
+        rows[3 * i] = v.x;
+        rows[3 * i + 1] = v.y;
+        rows[3 * i + 2] = v.z;
+      }
+    };
+    for (int64_t i = 0; i < count; ++i) {
+      const double p = std::min(std::max(at[i], curve.begin()), curve.end());
+      store(position, i, curve.at(p));
+      store(first, i, curve.direction(p));
+      store(second, i, curve.second(p));
+    }
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
 /// Read a waveform of `n` samples (rows of x y z) against `count` forbidden
 /// bands, rows of f_min, f_max (Hz), threshold and gradient limit (the
 /// waveform's unit).  `options` holds the window and the stride (s), the

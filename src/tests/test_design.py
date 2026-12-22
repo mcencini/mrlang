@@ -381,3 +381,117 @@ def test_the_sweep_is_pypulseqpp_sample_for_sample(extra, bands, interleaves):
         )
     else:
         assert torch.allclose(g[:, :2] * GAMMA, expected, rtol=1e-12, atol=0)
+
+
+def on_the_path(g, k):
+    """How far the waveform's integral leaves the curve through the samples
+    of a path that starts at the centre, and how far it ends from its end."""
+    traced = torch.cumsum(g[:, :2].double(), 0) * GAMMA * DT
+    nearest = torch.cdist(traced, k).argmin(dim=1).clamp(1, len(k) - 2)
+    distance = torch.minimum(
+        to_segment(traced, k[nearest - 1], k[nearest]),
+        to_segment(traced, k[nearest], k[nearest + 1]),
+    )
+    return float(distance.max()), float((traced[-1] - k[-1]).norm())
+
+
+def worst_nerve_response(g):
+    return max(
+        float(mr.design.pns(g.roll(shift, -1), EXAMPLE, DT).norm(dim=-1).max())
+        for shift in range(3)
+    )
+
+
+def test_refining_shortens_a_spiral_under_a_nerve_model():
+    k = spiral()
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT, pns_model=EXAMPLE)
+    g = mr.design.traj_to_grad(k, **limits)
+    refined = mr.design.refine(k, g, **limits, steps=300, return_info=True)
+    shorter = refined.gradient
+    assert refined.improved and refined.before == pytest.approx(len(g) * DT)
+    assert refined.after == pytest.approx(len(shorter) * DT)
+    # 10.31 ms from the rules; 9.8 ms after 300 steps, 9.7 after 1000.
+    assert len(shorter) < 0.97 * len(g)
+    assert shorter.dtype == g.dtype and shorter.shape[1] == 3
+    # Every limit the rules held is still held ...
+    assert float(shorter.norm(dim=-1).max()) <= 40e-3
+    assert float(mr.design.slew(shorter, DT).norm(dim=-1).max()) <= 200.0
+    assert worst_nerve_response(shorter) <= 0.9 * 1.01
+    # ... the waveform ends at rest, and it plays the same path to its end.
+    assert float(shorter[-1].abs().max()) == 0.0
+    away, short_of_end = on_the_path(shorter, k)
+    pixel = 1 / 0.22
+    assert away < 0.03 * pixel and short_of_end < 1e-6 * pixel
+
+
+def test_refining_keeps_a_waveform_out_of_forbidden_bands():
+    k = spiral()
+    limits = dict(
+        max_grad=40e-3, max_slew=150.0, dt=DT, pns_model=EXAMPLE, forbidden_bands=BANDS
+    )
+    g = mr.design.traj_to_grad(k, **limits)
+    shorter = mr.design.refine(k, g, **limits, steps=300)
+    # 12.63 ms from the rules; 10.4 ms after 300 steps, 10.1 after 1000.
+    assert len(shorter) < 0.9 * len(g)
+    assert int(mr.design.read_bands(shorter, DT, BANDS).failing.sum()) == 0
+    assert float(mr.design.slew(shorter, DT).norm(dim=-1).max()) <= 150.0
+    assert worst_nerve_response(shorter) <= 0.9 * 1.01
+    assert on_the_path(shorter, k)[1] < 1e-6 / 0.22
+
+
+def test_refining_never_returns_a_longer_or_failing_waveform():
+    k = spiral()
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    g = mr.design.traj_to_grad(k, **limits)
+    # Without a descent there is nothing shorter: the waveform comes back.
+    same = mr.design.refine(k, g, **limits, steps=0, return_info=True)
+    assert same.gradient is g and not same.improved and same.after == same.before
+    # Under the plain limits the sweep is already time-optimal; whatever the
+    # descent finds holds them and is no longer.
+    tried = mr.design.refine(k, g, **limits, steps=50)
+    assert len(tried) <= len(g)
+    assert float(mr.design.slew(tried, DT).norm(dim=-1).max()) <= 200.0
+    assert float(tried.norm(dim=-1).max()) <= 40e-3
+
+
+def test_refining_with_unknowns_spread_evenly_and_in_single_precision():
+    k = spiral().float()
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT, pns_model=EXAMPLE)
+    g = mr.design.traj_to_grad(k, **limits)
+    shorter = mr.design.refine(k, g, **limits, steps=300, points=3000)
+    assert shorter.dtype == torch.float32 and len(shorter) < len(g)
+    assert worst_nerve_response(shorter.double()) <= 0.9 * 1.01
+    assert float(mr.design.slew(shorter, DT).norm(dim=-1).max()) <= 200.0
+
+
+def test_the_curve_the_sweep_follows():
+    from mrlang.design import _curve
+
+    # A circle of radius 300, sampled evenly: the spline through it has unit
+    # speed by arc length and bends by one over the radius.
+    angle = torch.linspace(0, 1.5 * math.pi, 400, dtype=torch.float64)
+    circle = 300.0 * torch.stack([angle.cos(), angle.sin(), 0 * angle], -1)
+    length, *_ = _curve(circle, None)
+    assert length == pytest.approx(300.0 * 1.5 * math.pi, rel=1e-5)
+    at = torch.linspace(0.1, 0.9, 50, dtype=torch.float64) * length
+    _, position, first, second = _curve(circle, at)
+    assert torch.allclose(
+        position.norm(dim=-1), torch.full((50,), 300.0, dtype=torch.float64), rtol=1e-8
+    )
+    assert torch.allclose(
+        first.norm(dim=-1), torch.ones(50, dtype=torch.float64), rtol=1e-5
+    )
+    assert torch.allclose(
+        second.norm(dim=-1),
+        torch.full((50,), 1 / 300.0, dtype=torch.float64),
+        rtol=1e-3,
+    )
+
+
+def test_what_cannot_be_refined():
+    with pytest.raises(ValueError, match="points, 2 or 3"):
+        mr.design.refine(torch.zeros(10), torch.zeros(5, 3), max_grad=1.0, max_slew=1.0)
+    with pytest.raises(ValueError, match="at least four"):
+        mr.design.refine(
+            torch.zeros(3, 2), torch.zeros(5, 3), max_grad=1.0, max_slew=1.0
+        )

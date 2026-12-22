@@ -12,6 +12,9 @@ what a scanner limits about a waveform, as functions one can differentiate.
     r = mr.design.pns(g, model, dt=10e-6)  # nerve response per axis
     r.norm(dim=-1).max().backward()        # and its gradient by the waveform
 
+    g = mr.design.refine(k, g, max_grad=40e-3, max_slew=150.0, dt=10e-6,
+                         pns_model=model, forbidden_bands=bands)   # shorter
+
 Everything is in SI units: gradients in tesla per metre, slew in tesla per
 metre per second, time in seconds, k-space in cycles per metre.  A waveform is
 a tensor ``(..., samples, 3)``, the last axis being the scanner's x, y, z.
@@ -20,6 +23,8 @@ The sweep along a path, the nerve models and the reading of forbidden bands
 are those of pypulseqpp (``traj_to_grad``, ``safety.check_pns``,
 ``safety.check_mech_resonance``), copied into ``runtime/design``; the sweep
 itself is MRArbGrad's.  They give the same waveform, sample for sample.
+``refine`` shortens that waveform by gradient descent on its timing, after
+OPTIKS.
 
 **What a model can promise.**  The nerve models and the band reading predict
 what a scanner will measure; they do not replace it.  A waveform that passes
@@ -45,11 +50,13 @@ __all__ = [
     "BandReading",
     "ChronaxieModel",
     "EventMoments",
+    "Refined",
     "SafeModel",
     "event_moments",
     "moments",
     "pns",
     "read_bands",
+    "refine",
     "slew",
     "spectrum",
     "traj_to_grad",
@@ -596,3 +603,280 @@ def traj_to_grad(
     lib.mrlang_cpu_design_take(result, g.data_ptr())
     g = (g / gamma).to(k)
     return (g, sweeps.value) if return_sweeps else g
+
+
+def _interp(y: torch.Tensor, x: torch.Tensor, at: torch.Tensor) -> torch.Tensor:
+    """``y(x)`` at ``at``, linear between the samples and held past them; it
+    can be differentiated by ``y``, ``x`` and ``at`` (OPTIKS, ``tensorInterp``)."""
+    i = torch.searchsorted(x.detach(), at.detach(), right=True).clamp(1, len(x) - 1)
+    weight = ((at - x[i - 1]) / (x[i] - x[i - 1])).clamp(0.0, 1.0)
+    if y.ndim > 1:
+        weight = weight[:, None]
+    return y[i - 1] * (1.0 - weight) + y[i] * weight
+
+
+def _barrier(x: torch.Tensor, delta: float) -> torch.Tensor:
+    """OPTIKS's leaky log barrier of ``x <= 1``: ``-log(1 - x)`` up to
+    ``1 - delta``, and from there the straight line that continues it, so that
+    a step past the limit is costly but not infinite."""
+    inside = x < 1.0 - delta
+    room = torch.where(inside, 1.0 - x, torch.full_like(x, delta))
+    return torch.where(
+        inside, -torch.log(room), (x - 1.0) / delta + 1.0 - math.log(delta)
+    )
+
+
+def _curve(path: torch.Tensor, at: torch.Tensor | None):
+    """The curve the sweep follows through a path (points, 3): its length as
+    the sweep counts it, and with ``at`` its position and first and second
+    derivative there."""
+    lib = _library()
+    length = ctypes.c_double()
+    count = 0 if at is None else len(at)
+    out = [torch.empty(count, 3, dtype=torch.float64) for _ in range(3)]
+    _check(
+        lib.mrlang_cpu_design_curve(
+            path.data_ptr(),
+            path.shape[0],
+            None if at is None else at.data_ptr(),
+            count,
+            *(o.data_ptr() if count else None for o in out),
+            ctypes.byref(length),
+        )
+    )
+    return (length.value, *out)
+
+
+def _turns(model) -> int:
+    """In how many ways the readout axes are laid on the scanner's to read a
+    nerve response: one where the model's axes are alike, else the three
+    cyclic ones, as in the sweep."""
+    if isinstance(model, ChronaxieModel):
+        rheobase = _per_axis(model.rheobase, "rheobase")
+        alpha = _per_axis(model.alpha, "alpha")
+        if len(set(rheobase)) == 1 and len(set(alpha)) == 1:
+            return 1
+    return 3
+
+
+class Refined(NamedTuple):
+    """What :func:`refine` returns with ``return_info``."""
+
+    #: The waveform, ``(samples, 3)`` in T/m.
+    gradient: torch.Tensor
+    #: Whether it is shorter than the waveform that was given.
+    improved: bool
+    #: Durations of the given waveform and of this one, in seconds.
+    before: float
+    after: float
+    #: Steps of the descent that were run.
+    steps: int
+
+
+def refine(
+    k,
+    g,
+    *,
+    max_grad: float,
+    max_slew: float,
+    dt: float = 10e-6,
+    pns_model=None,
+    pns_limit: float = 0.9,
+    forbidden_bands: Iterable[Band] = (),
+    gamma: float = GAMMA,
+    steps: int = 1000,
+    learning_rate: float = 0.03,
+    time_weight: float = 30.0,
+    points: int | None = None,
+    spectrum_window: float = 20e-3,
+    spectrum_floor: float = 8e-3,
+    spectrum_line: float = 6e-3,
+    return_info: bool = False,
+):
+    """Shorten a waveform along its path by gradient descent on its timing.
+
+    :func:`traj_to_grad` holds a nerve model and forbidden bands by rules:
+    lower the slew before a response over the limit, cap the amplitude where
+    the gradient turns at a forbidden frequency.  The rules are fast and
+    cautious.  This starts from their waveform and moves the speed along the
+    path, everywhere at once, down the gradient of the duration, with the
+    limits as barriers: the measures of this module are what it
+    differentiates.  The path is not changed, only how fast each part of it
+    is played.
+
+    The formulation is OPTIKS's (McCready et al., IEEE TMI 2025): the unknown
+    is the speed along the path at a set of arc lengths, kept under what the
+    gradient limit and the path's curvature allow by a sigmoid; time is the
+    integral of one over the speed; the waveform is the path read at the
+    raster's times.  It differs in where it starts (the rules' waveform), in
+    where the unknowns are (where that waveform is at every half raster, not
+    evenly along the path), in what it keeps (the shortest waveform met that
+    passes every check, not the lowest loss), and in the nerve and band
+    measures, which are this module's.
+
+    Parameters
+    ----------
+    k : tensor ``(points, 2)`` or ``(points, 3)``
+        The path given to :func:`traj_to_grad`, in cycles per metre.
+    g : tensor ``(samples, 3)``
+        The waveform to start from, in T/m: the result of :func:`traj_to_grad`
+        for the same limits.
+    max_grad, max_slew, dt, pns_model, pns_limit, forbidden_bands, gamma
+        As for :func:`traj_to_grad`.  The nerve response is held under
+        ``pns_limit`` for the three ways the readout axes can lie on the
+        scanner's, as there.
+    steps : int
+        Steps of the descent.  A spiral under a nerve model settles within
+        about 1000; a path held out of bands can still gain after 3000.
+    learning_rate, time_weight : float
+        Step of the descent (Adam) and the weight of the duration against the
+        barriers.
+    points : int, optional
+        Place this many unknowns evenly along the path, as OPTIKS does,
+        instead of where the given waveform is at every half raster.
+    spectrum_window, spectrum_floor, spectrum_line
+        How the bands are read: see :func:`read_bands`.  A band counts as
+        passed only if no window reads above its threshold, which is stricter
+        than :func:`read_bands` (no second reading, no tolerance).
+    return_info : bool
+        Return a :class:`Refined` instead of the waveform alone.
+
+    Returns
+    -------
+    tensor ``(samples, 3)``, in T/m, like ``g``: the shortest waveform met
+    that holds every limit, or ``g`` itself when none shorter was found.  The
+    result is never longer than ``g``.
+
+    The checks it passes are this module's models.  The scanner's own
+    stimulation and resonance checks decide.
+    """
+    k = torch.as_tensor(k)
+    given = _waveform(g)
+    if k.ndim != 2 or k.shape[-1] not in (2, 3) or given.ndim != 2:
+        raise ValueError("a path is (points, 2 or 3) and its waveform (samples, 3)")
+    path = torch.zeros(k.shape[0], 3, dtype=torch.float64)
+    path[:, : k.shape[1]] = k.detach()
+    start = _host(given)
+    bands = [Band(*band) for band in forbidden_bands]
+    slew_limit = max_slew * (1.0 - _SLEW_MARGIN)
+
+    # The curve, as the sweep reads it, at 20 places per sample of the path:
+    # between them it is taken as straight.
+    span, *_ = _curve(path, None)
+    places = torch.linspace(0.0, span, 20 * len(path), dtype=torch.float64)
+    _, dense, _, _ = _curve(path, places)
+    arc = torch.cat(
+        [
+            torch.zeros(1, dtype=torch.float64),
+            (dense[1:] - dense[:-1]).norm(dim=-1).cumsum(0),
+        ]
+    )
+    length = float(arc[-1])
+    speed = gamma * start.norm(dim=-1)
+    if points:
+        s = torch.linspace(0.0, length, points, dtype=torch.float64)
+    else:
+        # Where the given waveform is at every half raster: close together
+        # where it is slow, which is where the timing has most to decide.
+        steps_taken = (speed * dt).clamp_min(1e-9 * length)
+        edges = torch.cat([torch.zeros(1, dtype=torch.float64), steps_taken.cumsum(0)])
+        edges = edges * (length / edges[-1])
+        halves = torch.linspace(
+            0.0, len(start), 2 * len(start) + 1, dtype=torch.float64
+        )
+        s = _interp(edges, torch.arange(len(start) + 1, dtype=torch.float64), halves)
+    ds = torch.diff(s)
+    _, _, first, second = _curve(path, _interp(places, arc, s))
+    bend = torch.linalg.cross(first, second).norm(dim=-1) / first.norm(dim=-1) ** 3
+    # The fastest the path may be played at each place: the gradient limit,
+    # and the slew a bend needs at that speed.
+    fastest = torch.minimum(
+        torch.full_like(s, gamma * max_grad),
+        torch.sqrt(gamma * slew_limit / bend.clamp_min(1e-12)),
+    )
+
+    # The speed of the given waveform along the path, as the unknown's start.
+    reached = torch.cumsum(speed, 0) * dt
+    slowest = 0.5 * gamma * slew_limit * dt  # half a first step from rest
+    begin = _interp(speed, reached - 0.5 * speed * dt, s)
+    begin = torch.minimum(begin.clamp_min(slowest), 0.999 * fastest) / fastest
+    unknown = torch.log(begin / (1.0 - begin)).requires_grad_()
+
+    samples = int(1.15 * len(start)) + 2
+    times = torch.arange(samples + 1, dtype=torch.float64) * dt
+    model = None if pns_model is None else _coefficients(pns_model)
+    turns = _turns(pns_model)
+
+    def played(unknown):
+        """The waveform on the raster for a speed along the path, and its duration."""
+        v = fastest * torch.sigmoid(unknown)
+        arrival = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.float64),
+                (0.5 * (1.0 / v[1:] + 1.0 / v[:-1]) * ds).cumsum(0),
+            ]
+        )
+        duration = arrival[-1]
+        place = _interp(s, arrival, times)
+        place = torch.where(times < duration, place, torch.full_like(place, length))
+        return torch.diff(_interp(dense, arc, place), dim=0) / (gamma * dt), duration
+
+    def measured(waveform):
+        """Each limited measure as a fraction of its limit."""
+        out = {"slew": slew(waveform, dt).norm(dim=-1) / slew_limit}
+        if model is not None:
+            turned = torch.stack([waveform.roll(turn, -1) for turn in range(turns)])
+            out["nerve"] = (
+                _Pns.apply(turned, *model, float(dt)).norm(dim=-1) / pns_limit
+            )
+        if bands:
+            frequency, amplitude = spectrum(waveform, dt, window=spectrum_window)
+            read = []
+            for band in bands:
+                inside = (frequency >= band.f_min - 1e-9) & (
+                    frequency <= band.f_max + 1e-9
+                )
+                limit = spectrum_line if band.tolerance > 0.0 else spectrum_floor
+                read.append(amplitude[:, inside].reshape(-1) / limit)
+            out["band"] = torch.cat(read)
+        return out
+
+    def passes(waveform, measures, duration) -> bool:
+        return (
+            duration <= (samples - 1) * dt
+            and float(waveform.detach().norm(dim=-1).max()) <= max_grad
+            and float(measures["slew"].detach().max()) <= 1.0
+            and (
+                "nerve" not in measures
+                or float(measures["nerve"].detach().max()) <= 1.01
+            )
+            and (
+                "band" not in measures or float(measures["band"].detach().max()) <= 1.0
+            )
+        )
+
+    before = len(start) * dt
+    best_duration, best = before, None
+    optimizer = torch.optim.Adam([unknown], lr=learning_rate)
+    for _ in range(steps):
+        optimizer.zero_grad()
+        waveform, duration = played(unknown)
+        measures = measured(waveform)
+        loss = time_weight * duration / before
+        loss = loss + _barrier(measures["slew"], 2e-3).mean()
+        if "nerve" in measures:
+            loss = loss + _barrier(measures["nerve"], 2e-3).mean()
+        if "band" in measures:
+            loss = loss + _barrier(measures["band"], 5e-3).mean()
+        lasts = float(duration.detach())
+        kept = math.ceil(lasts / dt - 1e-9) + 1
+        if kept * dt < best_duration and passes(waveform, measures, lasts):
+            best_duration, best = kept * dt, waveform.detach()[:kept].clone()
+        loss.backward()
+        optimizer.step()
+
+    improved = best is not None
+    result = best.to(given) if improved else given
+    if return_info:
+        return Refined(result, improved, before, len(result) * dt, steps)
+    return result

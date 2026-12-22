@@ -1,7 +1,8 @@
 # ruff: noqa: B023, E402, E501, F821, UP038
 """Gradient design: what the sweep returns for a spiral, a single-shot spiral
 and a rosette, with and without a nerve model and forbidden bands, how long it
-takes, and what pypulseqpp returns where it is installed.
+takes, and what pypulseqpp returns where it is installed; then how much
+shorter `mr.design.refine` makes those waveforms, and how long that takes.
 
     PYTHONPATH=src python src/tests/bench_gradient_design.py
 
@@ -135,3 +136,38 @@ print(
     f"\nnerve response of 64 waveforms of {len(g)} samples: {value:.2f} ms; "
     f"with its gradient {both:.2f} ms"
 )
+
+
+# Refining the timing by gradients, from the waveform the rules return.
+STEPS = 1000
+print(
+    f"\nmr.design.refine, {STEPS} steps\n"
+    f"{'path':16s} {'slew':>5s} {'held under':22s} {'rules':>9s} {'refined':>9s} {'gain':>6s} "
+    f"{'slew peak':>10s} {'PNS peak':>9s} {'failing':>8s} {'time':>7s}"
+)
+for name, k in (
+    ("spiral, 16 arms", spiral(16)),
+    ("spiral, 1 shot", spiral(1, matrix=110)),
+    ("rosette", rosette()),
+):
+    for slew in (100.0, 150.0, 200.0):
+        for label, bands in (("limits, nerves", []), ("limits, nerves, bands", BANDS)):
+            limits = dict(
+                max_grad=40e-3,
+                max_slew=slew,
+                dt=DT,
+                pns_model=MODEL,
+                forbidden_bands=bands,
+            )
+            g = mr.design.traj_to_grad(k, **limits)
+            start = time.perf_counter()
+            r = mr.design.refine(k, g, **limits, steps=STEPS)
+            seconds = time.perf_counter() - start
+            failing = (
+                int(mr.design.read_bands(r, DT, BANDS).failing.sum()) if bands else 0
+            )
+            print(
+                f"{name:16s} {slew:5.0f} {label:22s} {len(g) * DT * 1e3:6.2f} ms {len(r) * DT * 1e3:6.2f} ms "
+                f"{100 * (1 - len(r) / len(g)):4.1f} % {float(mr.design.slew(r, DT).norm(dim=-1).max()):10.1f} "
+                f"{peak_pns(r):7.1f} % {failing:8d} {seconds:5.1f} s"
+            )
