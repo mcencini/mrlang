@@ -15,6 +15,30 @@ The `wheels` workflow builds them from source (the libraries committed in
 on each platform. Pull requests build Linux x86-64 only, unless they carry the
 `all-platforms` label. Nothing is published.
 
+## Nothing but pip
+
+Installing needs no system package manager, no compiler and no admin rights.
+`tools/check_deps.py` fails the workflow if a library in a wheel names a
+dependency outside this table.
+
+| Library | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| C library | glibc 2.28 or newer (the OS) | libSystem (the OS) | Universal C Runtime (part of Windows 10+) |
+| C++ library | inside each module | the OS's | inside each module |
+| OpenMP | torch's libgomp | torch's libomp | torch's libiomp5md |
+| FFT, NUFFT | inside the wheel | inside the wheel | inside the wheel |
+
+With an NVIDIA card (Linux x86-64), opened at run time:
+
+- the CUDA runtime is linked into the modules;
+- cuFFT is the one torch's CUDA build installs through pip (`nvidia-cufft-*`);
+- `libcuda.so.1` comes with the NVIDIA driver. This is the one thing pip cannot
+  install, as for torch itself.
+
+Two things are not in the wheel and are not needed to use it: `MRLANG_JIT=1`
+needs LLVM 18, and building mrlang from source needs MLIR 18. There is no
+source distribution.
+
 ## By hand
 
 ```sh

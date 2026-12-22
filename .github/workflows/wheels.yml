@@ -186,6 +186,11 @@ jobs:
           merge-multiple: true
       - run: pip install build wheel
       - run: python tools/build_wheel.py --target ${{ matrix.target }} build/libs
+      - name: Check that pip brings everything the wheel loads
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18
+          python tools/check_deps.py dist/*.whl
       - name: Check the glibc the Linux wheel needs
         if: startsWith(matrix.target, 'linux')
         run: |
