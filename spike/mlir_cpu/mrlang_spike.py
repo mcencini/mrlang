@@ -1,7 +1,8 @@
 """Call the MLIR-generated kernel from PyTorch, with gradients.
 
-The library is loaded with ctypes.  Tensors cross as raw data pointers (no
-copy, no libtorch linkage); the backward pass is the adjoint kernel wrapped in
+The libraries are loaded with ctypes.  Tensors cross as raw data pointers (no
+copy, no libtorch linkage), host pointers for the CPU library and device
+pointers for the CUDA one; the backward pass is the adjoint kernel wrapped in
 a ``torch.autograd.Function``.
 """
 
@@ -12,15 +13,40 @@ import pathlib
 
 import torch
 
-_LIB = ctypes.CDLL(str(pathlib.Path(__file__).parent / "build" / "libmrlang_spike.so"))
+_BUILD = pathlib.Path(__file__).parent / "build"
 
 # An MLIR `memref<?xcomplex<f32>>` argument expands to five C arguments:
 # allocated pointer, aligned pointer, offset, size, stride (in elements).
 _MEMREF = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
-for _name in ("mrlang_diag_chain_apply", "mrlang_diag_chain_adjoint"):
-    _fn = getattr(_LIB, _name)
-    _fn.argtypes = _MEMREF * 4
-    _fn.restype = None
+_KERNELS = ("mrlang_diag_chain_apply", "mrlang_diag_chain_adjoint")
+_LIBS: dict[str, ctypes.CDLL] = {}
+
+
+def library(kind: str) -> ctypes.CDLL:
+    """The compiled library for a device kind (``"cpu"`` or ``"cuda"``).
+
+    Both export the same entry points with the same signatures; only the
+    pointers passed differ (host or device memory).
+    """
+    if kind not in _LIBS:
+        if kind not in ("cpu", "cuda"):
+            raise ValueError(f"no spike kernel for device type {kind!r}")
+        name = "libmrlang_spike.so" if kind == "cpu" else "libmrlang_spike_cuda.so"
+        lib = ctypes.CDLL(str(_BUILD / name))
+        for fn_name in _KERNELS:
+            fn = getattr(lib, fn_name)
+            fn.argtypes = _MEMREF * 4
+            fn.restype = None
+        if kind == "cuda":
+            lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
+            lib.mrlang_cuda_launch_count.restype = ctypes.c_uint64
+        _LIBS[kind] = lib
+    return _LIBS[kind]
+
+
+def cuda_launch_count() -> int:
+    """Kernels launched on a card so far (0 if the CUDA library never ran)."""
+    return int(library("cuda").mrlang_cuda_launch_count()) if "cuda" in _LIBS else 0
 
 
 def _memref(t: torch.Tensor):
@@ -29,19 +55,30 @@ def _memref(t: torch.Tensor):
 
 
 def _flat(t: torch.Tensor, like: torch.Tensor | None = None) -> torch.Tensor:
-    """A contiguous complex64 CPU view of ``t`` (copies only when it must)."""
-    if t.device.type != "cpu":
-        raise ValueError("this spike kernel is CPU only")
+    """A contiguous complex64 view of ``t`` (copies only when it must)."""
     if like is not None and t.shape != like.shape:
         t = t.expand(like.shape)
     return t.to(torch.complex64).contiguous()
 
 
-def _run(fn, src: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _run(name: str, src: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     src = _flat(src)
     a, b = _flat(a, src), _flat(b, src)
+    if not (a.device == b.device == src.device):
+        raise ValueError("all tensors must be on the same device")
+    kind = src.device.type
+    lib = library(kind)
     out = torch.empty_like(src)
-    fn(*_memref(src), *_memref(a), *_memref(b), *_memref(out))
+    if kind == "cuda":
+        # Make this tensor's card the current one for the driver calls.
+        with torch.cuda.device(src.device):
+            lib.mrlang_cuda_clear_error()
+            getattr(lib, name)(*_memref(src), *_memref(a), *_memref(b), *_memref(out))
+            error = lib.mrlang_cuda_last_error().decode()
+        if error:
+            raise RuntimeError(f"{name} on {src.device}: {error}")
+    else:
+        getattr(lib, name)(*_memref(src), *_memref(a), *_memref(b), *_memref(out))
     return out
 
 
@@ -49,7 +86,7 @@ class _DiagChain(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, a, b):
         ctx.save_for_backward(a, b)
-        return _run(_LIB.mrlang_diag_chain_apply, x, a, b)
+        return _run("mrlang_diag_chain_apply", x, a, b)
 
     @staticmethod
     def backward(ctx, grad):
@@ -62,7 +99,7 @@ class _DiagChainAdjoint(torch.autograd.Function):
     @staticmethod
     def forward(ctx, y, a, b):
         ctx.save_for_backward(a, b)
-        return _run(_LIB.mrlang_diag_chain_adjoint, y, a, b)
+        return _run("mrlang_diag_chain_adjoint", y, a, b)
 
     @staticmethod
     def backward(ctx, grad):

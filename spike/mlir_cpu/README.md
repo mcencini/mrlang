@@ -1,4 +1,4 @@
-# MLIR spike: one operator from MLIR to CPU, called from torch
+# MLIR spike: one operator from MLIR to CPU and CUDA, called from torch
 
 The smallest end-to-end test of the planned architecture. The operator is
 `Diagonal(a) @ Diagonal(b)` on complex64 data, with its adjoint.
@@ -50,6 +50,27 @@ Timings on the 4-core x86-64 cloud machine used for the spike (best of 7,
 | PyTorch, 4 threads | 20 to 25 ms |
 | MLIR fused kernel on 4 slabs (thread pool) | 5.6 to 8 ms |
 
+## NVIDIA
+
+The same `diag_chain.mlir` is also compiled for NVIDIA cards
+(`build/libmrlang_spike_cuda.so`): the fused loop is tiled into blocks of 256
+threads, outlined as a GPU kernel and written as PTX by LLVM's own NVPTX
+backend. No CUDA toolkit is used to build it. The library embeds the PTX and
+MLIR-generated host code that launches it through `cuda_runtime.c`, about
+150 lines over the CUDA driver API (`libcuda.so.1`, loaded with `dlopen`).
+Its entry points have the same names and signatures as the CPU library, so
+the Python side only passes device pointers instead of host pointers.
+
+**Status: built but never run.** The machine it was written on has no GPU.
+`python check_device.py` runs every check on CPU and, when PyTorch sees a
+card, on CUDA: values, adjoint, gradient, a launch counter (so a silent CPU
+fallback cannot pass), ordering against interleaved PyTorch work, and timing.
+
+Design choices to revisit: kernels run on the default stream (PyTorch's
+default too, so no synchronisation is needed, but not bartorch's two-stream
+scheme); the driver compiles the PTX at first use and the module is cached
+per process, assuming one context; Linux only (`dlopen`).
+
 ## What it does not show
 
 - The `mri` dialect (`compiler/`) has four ops and an untyped `!mri.linop`:
@@ -58,7 +79,8 @@ Timings on the 4-core x86-64 cloud machine used for the spike (best of 7,
   file.
 - No lit/FileCheck tests for the compiler; it is exercised through this
   spike's build and tests only.
-- CPU on Linux x86-64 only. No GPU target, no Windows or macOS build.
+- Linux x86-64 only: CPU verified, CUDA built but untested. No Metal, AMD or
+  Intel GPU target, no Windows or macOS build.
 - No runtime (JIT) compilation. Everything is ahead of time.
 
 ## Findings for the design

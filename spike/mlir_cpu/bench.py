@@ -38,7 +38,9 @@ def slab_parallel(n_workers=4):
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    from mrlang_spike import _LIB
+    from mrlang_spike import library
+
+    _LIB = library("cpu")
 
     g = torch.Generator().manual_seed(0)
     n = 8 * 160**3 // 4

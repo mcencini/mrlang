@@ -1,13 +1,30 @@
 """Checks for the MLIR spike kernel.  Run: python -m pytest spike/mlir_cpu."""
 
+import pytest
 import torch
 
-from mrlang_spike import diag_chain, diag_chain_adjoint
+from mrlang_spike import cuda_launch_count, diag_chain, diag_chain_adjoint
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+DEVICE = "cpu"
+
+
+@pytest.fixture(autouse=True, params=DEVICES)
+def _device(request):
+    """Run every test once per available device."""
+    global DEVICE
+    DEVICE = request.param
+    before = cuda_launch_count()
+    yield
+    if DEVICE == "cuda":
+        # The value alone cannot tell a card kernel from a fallback.
+        assert cuda_launch_count() > before
 
 
 def _rand(*shape, seed):
     g = torch.Generator().manual_seed(seed)
-    return torch.complex(torch.randn(shape, generator=g), torch.randn(shape, generator=g))
+    out = torch.complex(torch.randn(shape, generator=g), torch.randn(shape, generator=g))
+    return out.to(DEVICE)
 
 
 def test_matches_torch():
@@ -45,6 +62,13 @@ def test_second_order_through_adjoint():
     (gr,) = torch.autograd.grad((a * b * xr).abs().pow(2).sum(), xr, create_graph=True)
     (hr,) = torch.autograd.grad(gr.abs().pow(2).sum(), xr)
     assert torch.allclose(h, hr, rtol=1e-3, atol=1e-4)
+
+
+def test_sizes_around_the_block_size():
+    """The card kernel runs 256 threads per block with a bounds check."""
+    for n in (1, 255, 256, 257, 1000, 65537):
+        x, a, b = _rand(n, seed=0), _rand(n, seed=1), _rand(n, seed=2)
+        assert torch.allclose(diag_chain(x, a, b), a * (b * x), rtol=1e-5, atol=1e-6)
 
 
 def test_no_copy_of_contiguous_input():

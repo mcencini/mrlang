@@ -28,10 +28,35 @@ SRC=../../compiler/test/diag_chain.mlir
 
 # 3. LLVM IR, then an ordinary shared library.
 "$LLVM_BIN/mlir-translate" --mlir-to-llvmir "$OUT/lowered.mlir" -o "$OUT/diag_chain.ll"
-"$LLVM_BIN/clang" -O3 -march=x86-64-v3 -shared -fPIC \
+"$LLVM_BIN/clang" -O3 -march=x86-64-v3 -shared -fPIC -Wno-override-module \
     "$OUT/diag_chain.ll" -o "$OUT/libmrlang_spike.so"
+
+# 4. Same operator for NVIDIA cards.  The fused loop is tiled into blocks of
+#    256 threads and outlined as a GPU kernel; LLVM's NVPTX backend writes PTX
+#    (no CUDA toolkit involved), which is embedded in the library together
+#    with MLIR-generated host code that launches it.  The entry points keep
+#    the CPU library's names and signatures.
+"$MRLANG_OPT" "$OUT/fused.mlir" \
+    --eliminate-empty-tensors --one-shot-bufferize --canonicalize \
+    --convert-linalg-to-parallel-loops \
+    --scf-parallel-loop-tiling="parallel-loop-tile-sizes=256 no-min-max-bounds=true" \
+    --gpu-map-parallel-loops --convert-parallel-loops-to-gpu \
+    --gpu-kernel-outlining -o "$OUT/gpu.mlir"
+"$MRLANG_OPT" "$OUT/gpu.mlir" \
+    --nvvm-attach-target="chip=sm_60 O=3" \
+    --convert-complex-to-llvm --expand-strided-metadata --lower-affine \
+    --convert-scf-to-cf --convert-gpu-to-nvvm --finalize-memref-to-llvm \
+    --convert-arith-to-llvm --convert-index-to-llvm --convert-func-to-llvm \
+    --convert-cf-to-llvm --gpu-to-llvm --reconcile-unrealized-casts \
+    --gpu-module-to-binary="format=assembly" -o "$OUT/cuda.mlir"
+"$LLVM_BIN/mlir-translate" --mlir-to-llvmir "$OUT/cuda.mlir" -o "$OUT/diag_chain_cuda.ll"
+"$LLVM_BIN/clang" -O2 -shared -fPIC -Wno-override-module \
+    "$OUT/diag_chain_cuda.ll" cuda_runtime.c -o "$OUT/libmrlang_spike_cuda.so"
 
 echo "mri ops as written: $(grep -c ' = mri\.' "$SRC")"
 echo "generics after lowering: $(grep -c '= linalg.generic' "$OUT/linalg.mlir")"
 echo "generics after fusion: $(grep -c '= linalg.generic' "$OUT/fused.mlir")"
-echo "undefined symbols: $(nm -D --undefined-only "$OUT/libmrlang_spike.so" | grep -v -E 'GLIBC|__cxa|_ITM|__gmon' | wc -l)"
+echo "PTX kernels: $(grep -c 'visible .entry' "$OUT/diag_chain_cuda.ll")"
+for lib in libmrlang_spike.so libmrlang_spike_cuda.so; do
+    echo "$lib non-libc undefined symbols: $(nm -D --undefined-only "$OUT/$lib" | grep -v -E 'GLIBC|__cxa|_ITM|__gmon' | wc -l)"
+done

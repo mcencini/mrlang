@@ -2,7 +2,9 @@
 
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/InitAllDialects.h"
+#include "mlir/InitAllExtensions.h"
 #include "mlir/InitAllPasses.h"
+#include "mlir/Target/LLVMIR/Dialect/All.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 
 #include "mrlang/Dialect/MRI/MRIDialect.h"
@@ -14,6 +16,9 @@ int main(int argc, char **argv) {
 
   mlir::DialectRegistry registry;
   mlir::registerAllDialects(registry);
+  mlir::registerAllExtensions(registry);
+  // Needed to serialise gpu.module (PTX, AMD GCN) from this driver.
+  mlir::registerAllGPUToLLVMIRTranslations(registry);
   registry.insert<mrlang::mri::MRIDialect>();
 
   return mlir::asMainReturnCode(
