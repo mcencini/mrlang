@@ -1599,16 +1599,12 @@ def test_b1_pulses_are_pypulseqpps():
     assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
 
 
-TUNED = pytest.mark.filterwarnings("ignore:Converting a tensor with requires_grad")
-
-
 def steady(train, T1, T2, states=8):
     """The samples of a train that repeats forever, (samples, tissues)."""
     sequence = mr.EPGSequence(train, states=states, repetitions="auto")
     return sequence(torch.as_tensor(T1), torch.as_tensor(T2)).abs()
 
 
-@TUNED
 def test_tune_finds_the_ernst_angle():
     repetition, echo = 10e-3, 2e-3
 
@@ -1626,7 +1622,6 @@ def test_tune_finds_the_ernst_angle():
     assert best.limits == {} and best.steps == 200
 
 
-@TUNED
 def test_tune_finds_the_best_balanced_flip():
     half = 2.5e-3
 
@@ -1643,7 +1638,6 @@ def test_tune_finds_the_best_balanced_flip():
     assert best.score == pytest.approx(signal * math.sqrt(e2), rel=1e-4)
 
 
-@TUNED
 def test_tune_two_numbers_under_a_limit():
     # The contrast of two tissues per square root of time, by the flip angle
     # and the repetition time of a spoiled gradient echo, against the formula
@@ -1688,7 +1682,6 @@ def test_tune_two_numbers_under_a_limit():
     assert held.score < free.score
 
 
-@TUNED
 def test_tune_a_refocusing_train_under_a_power_limit():
     # 16 refocusing angles for the highest mean echo at 35 % of the power of
     # 180 degree pulses: more signal than the constant train of that power.

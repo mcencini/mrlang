@@ -114,22 +114,22 @@ CPU, 4 threads; nerve model and bands are example values):
 
 | Path | Slew limit | Held under | Rules | Refined | Gain | Time |
 | --- | --- | --- | --- | --- | --- | --- |
-| spiral, 16 arms | 100 T/m/s | nerves | 10.34 ms | 10.34 ms | 0 % | 2.4 s |
-| | 150 | nerves | 10.02 | 9.69 | 3.3 % | 2.2 s |
-| | 200 | nerves | 10.31 | 9.79 | 5 % | 1.7 s |
-| | 100 | nerves, bands | 13.14 | 11.85 | 9.8 % | 3.9 s |
-| | 150 | nerves, bands | 12.63 | 10.25 | 18.8 % | 5.0 s |
-| | 200 | nerves, bands | 12.89 | 10.02 | 22.3 % | 3.0 s |
-| spiral, 1 shot | 100 | nerves | 56.03 | 56.03 | 0 % | 4.3 s |
-| | 150 | nerves | 52.27 | 51.40 | 1.7 % | 4.2 s |
-| | 200 | nerves | 52.12 | 50.65 | 2.8 % | 4.8 s |
-| | 200 | nerves, bands | 57.89 | 53.51 | 7.6 % | 11.2 s |
-| rosette | 100 | nerves | 12.67 | 12.67 | 0 % | 2.4 s |
-| | 150 | nerves | 12.71 | 11.93 | 6.1 % | 2.4 s |
-| | 200 | nerves | 12.91 | 11.85 | 8.2 % | 1.7 s |
-| | 100 | nerves, bands | 31.27 | 15.54 | 50.3 % | 5.8 s |
-| | 150 | nerves, bands | 31.34 | 14.08 | 55.1 % | 4.7 s |
-| | 200 | nerves, bands | 31.38 | 13.96 | 55.5 % | 5.7 s |
+| spiral, 16 arms | 100 T/m/s | nerves | 10.34 ms | 10.34 ms | 0 % | 1.9 s |
+| | 150 | nerves | 10.02 | 9.70 | 3.2 % | 2.1 s |
+| | 200 | nerves | 10.31 | 9.74 | 5.5 % | 2.1 s |
+| | 100 | nerves, bands | 13.14 | 11.33 | 13.8 % | 3.5 s |
+| | 150 | nerves, bands | 12.63 | 10.09 | 20.1 % | 3.9 s |
+| | 200 | nerves, bands | 12.89 | 10.12 | 21.5 % | 4.1 s |
+| spiral, 1 shot | 100 | nerves | 56.03 | 56.03 | 0 % | 4.6 s |
+| | 150 | nerves | 52.27 | 51.49 | 1.5 % | 4.0 s |
+| | 200 | nerves | 52.12 | 50.88 | 2.4 % | 5.0 s |
+| | 200 | nerves, bands | 57.89 | 52.83 | 8.7 % | 6.6 s |
+| rosette | 100 | nerves | 12.67 | 12.67 | 0 % | 2.1 s |
+| | 150 | nerves | 12.71 | 11.93 | 6.1 % | 1.9 s |
+| | 200 | nerves | 12.91 | 11.84 | 8.3 % | 2.0 s |
+| | 100 | nerves, bands | 31.27 | 16.18 | 48.3 % | 4.8 s |
+| | 150 | nerves, bands | 31.34 | 14.25 | 54.5 % | 5.2 s |
+| | 200 | nerves, bands | 31.38 | 13.79 | 56.1 % | 5.5 s |
 
 What the numbers say:
 
@@ -138,8 +138,8 @@ What the numbers say:
   above.  A waveform that rides the nerve limit for most of its length (the
   single-shot spiral) gains least.  The refined spiral no longer gets slower
   when the slew limit is raised from 150 to 200 T/m/s, as the rule's does.
-- Bands are where the rule loses most, and the refinement recovers 8 to
-  55 %.  The rosette with bands is within 10 to 25 % of the rosette without.
+- Bands are where the rule loses most, and the refinement recovers 9 to
+  56 %.  The rosette with bands is within 10 to 25 % of the rosette without.
 - The band check of the refinement is stricter than `read_bands`: no window
   may read above the threshold at all (no second reading that forgives
   leakage, no tolerance on the gradient).
@@ -155,10 +155,13 @@ What the numbers say:
   PyTorch's `torch.optim.Adam`.  The two take the same steps up to rounding
   (a compiled step cannot round as PyTorch's does), and 1000 steps of this
   problem amplify the last digit: over 12 cases the refined durations moved
-  between 4.6 % shorter and 2.3 % longer, 0.1 % on average.  Read the table
-  with that spread; every result passes all limits either way.
+  between 4.6 % shorter and 2.3 % longer, 0.1 % on average.  When the solver
+  module later changed how its step rounds (it now multiplies by the
+  reciprocal, as PyTorch does), the 16 durations of the table moved again,
+  between 4.4 % shorter and 4.1 % longer.  Read the table with that spread;
+  every result passes all limits either way.
 - 1000 steps is not the end for the band cases: 3000 steps take the rosette
-  at 150 T/m/s from 14.08 to 13.52 ms.
+  at 150 T/m/s from 14.25 to 13.56 ms.
 
 ## The ADC window of a readout
 

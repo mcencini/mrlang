@@ -344,7 +344,7 @@ flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)   # area, M1 
 The sweep, the nerve models and the band reading are copied from pypulseqpp
 and MRArbGrad and return the same waveform.  `refine` then shortens that
 waveform by gradient descent on its timing, after OPTIKS: 2 to 8 % under a
-nerve model, 8 to 55 % where forbidden bands apply, in seconds.
+nerve model, 9 to 56 % where forbidden bands apply, in seconds.
 `align_adc` plays a readout's waveform slower by the little that makes its
 ADC (samples times dwell, on the ADC raster) cover the wanted section of the
 path exactly, and returns where each sample is taken.  `lobe` is the shortest
