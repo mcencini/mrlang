@@ -10,9 +10,10 @@ Pauly's ``rf_tools``.  The exhaustive root-flip search is compiled
 
 pypulseqpp calls SciPy for the filters.  mrlang does not depend on SciPy, so
 the least-squares filter is SciPy's ``signal.firls`` written out
-(``_firls_odd``; BSD 3-Clause, ``third_party/SciPy``).  The equiripple
-filters (``"pm"``, ``"min"``, ``"max"``), which need the Parks-McClellan
-exchange, are not here yet.
+(``_firls_odd``; BSD 3-Clause, ``third_party/SciPy``), and the equiripple
+filters (``"pm"``, ``"min"``, ``"max"``) call SciPy's Parks-McClellan program,
+compiled with the design module (``runtime/design/remez.h``, copied from
+SciPy's ``scipy/signal/_sigtoolsmodule.cc``).
 
 Design is a few FFTs and one small solve on a few hundred samples, in NumPy
 on the host; the public function returns a tensor.
@@ -150,6 +151,85 @@ def _minimum_phase_spectrum(magnitude: np.ndarray) -> np.ndarray:
     causal[1 : magnitude.size // 2] = 2.0 * spectrum[1 : magnitude.size // 2]
     causal[magnitude.size // 2] = spectrum[magnitude.size // 2]
     return np.exp(np.fft.ifft(causal))
+
+
+def _remez(
+    numtaps: int, bands, desired, weight, maxiter: int = 25, grid_density: int = 16
+):
+    """``scipy.signal.remez(numtaps, bands, desired, weight=weight, fs=1.0)``:
+    the equiripple filter by SciPy's own Parks-McClellan program, compiled
+    with the design module."""
+    lib = design_library()
+    if lib is None:
+        raise RuntimeError(
+            "the gradient and pulse design module is not built for this machine; "
+            "run tools/build_modules.py"
+        )
+    bands = np.ascontiguousarray(bands, dtype=np.float64)
+    desired = np.ascontiguousarray(desired, dtype=np.float64)
+    weight = np.ascontiguousarray(weight, dtype=np.float64)
+    if bands.size != 2 * desired.size or weight.size != desired.size:
+        raise ValueError(
+            "The inputs desired and weight must have same length.\n  "
+            "The input bands must have twice this length."
+        )
+    taps = np.zeros(int(numtaps), dtype=np.float64)
+    error = lib.mrlang_cpu_design_remez(
+        taps.ctypes.data,
+        int(numtaps),
+        bands.ctypes.data,
+        desired.ctypes.data,
+        weight.ctypes.data,
+        desired.size,
+        int(maxiter),
+        int(grid_density),
+    )
+    if error is not None:
+        raise ValueError(error.decode())
+    return taps
+
+
+def _transition_bands(n: int, tbw: float, transition: float) -> np.ndarray:
+    return (
+        np.asarray(
+            [
+                0.0,
+                (1.0 - transition) * tbw / 2.0,
+                (1.0 + transition) * tbw / 2.0,
+                n / 2.0,
+            ]
+        )
+        / n
+    )
+
+
+def _linear_phase(n: int, tbw: float, d1: float, d2: float) -> np.ndarray:
+    transition = _dinf(d1, d2) / tbw
+    bands = _transition_bands(n, tbw, transition)
+    return _remez(n, bands, [1.0, 0.0], [1.0, d1 / d2])
+
+
+def _factor_minimum_phase(h: np.ndarray) -> np.ndarray:
+    length = h.size
+    padded_length = int(128 * 2 ** np.ceil(np.log2(length)))
+    pad_left = int(np.ceil((padded_length - length) / 2.0))
+    pad_right = int(np.floor((padded_length - length) / 2.0))
+    # Centred, so the linear-phase filter's spectrum is its real, zero-phase
+    # amplitude: lifted above zero, that has a spectral square root.
+    padded = np.pad(h, (pad_left, pad_right))
+    spectrum = np.fft.fftshift(np.fft.fft(np.fft.ifftshift(padded)))
+    positive = spectrum - np.min(np.real(spectrum)) * 1.000001
+    minimum_phase = _minimum_phase_spectrum(np.sqrt(np.abs(positive)))
+    impulse = np.fft.ifft(np.fft.ifftshift(np.conj(minimum_phase)))
+    return impulse[: (length + 1) // 2]
+
+
+def _minimum_phase(n: int, tbw: float, d1: float, d2: float) -> np.ndarray:
+    n2 = 2 * n - 1
+    transition = 0.5 * _dinf(2.0 * d1, 0.5 * d2 * d2) / tbw
+    bands = _transition_bands(n, tbw, transition)
+    linear = _remez(n2, bands, [1.0, 0.0], [1.0, 2.0 * d1 / (0.5 * d2 * d2)])
+    return _factor_minimum_phase(linear)
 
 
 def _windowed_sinc(n: int, lobes: float) -> np.ndarray:
@@ -400,13 +480,17 @@ def _design(
         beta = _least_squares(n, time_bandwidth_product, d1, d2)
     elif filter_type == "ms":
         beta = _windowed_sinc(n, time_bandwidth_product / 4.0)
-    elif filter_type in ("pm", "min", "max"):
-        raise NotImplementedError(
-            "equiripple filters ('pm', 'min', 'max') need the Parks-McClellan "
-            "exchange, which is not in mrlang yet: use 'ls' or 'ms'"
-        )
+    elif filter_type == "pm":
+        beta = _linear_phase(n, time_bandwidth_product, d1, d2)
+    elif filter_type == "min":
+        beta = _minimum_phase(n, time_bandwidth_product, d1, d2)[::-1]
+    elif filter_type == "max":
+        beta = _minimum_phase(n, time_bandwidth_product, d1, d2)
     else:
-        raise ValueError("a filter is 'ls' (least squares) or 'ms' (windowed sinc)")
+        raise ValueError(
+            "a filter is 'ls' (least squares), 'pm' (equiripple), 'min' or 'max' "
+            "(equiripple, minimum or maximum phase) or 'ms' (windowed sinc)"
+        )
 
     if pulse_type == "st":
         return np.asarray(beta, dtype=np.complex128)

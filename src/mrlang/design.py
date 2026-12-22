@@ -1468,9 +1468,14 @@ def slr(
         Small-tip, 90 degree excitation, spin echo, inversion or saturation.
         It decides how the ripples of the profile become those of the filter,
         and all but ``"st"`` invert the full Bloch equation.
-    filter : ``"ls"`` or ``"ms"``
-        Least-squares filter, or a windowed sinc.  The equiripple filters of
-        pypulseqpp (``"pm"``, ``"min"``, ``"max"``) are not here yet.
+    filter : ``"ls"``, ``"pm"``, ``"min"``, ``"max"`` or ``"ms"``
+        Least-squares filter; equiripple filter with linear phase (``"pm"``,
+        by the Parks-McClellan program of SciPy), minimum phase (most of the
+        energy at the end, as an excitation with little to rephase wants) or
+        maximum phase (at the start); or a windowed sinc.  The centre of the
+        band gets ``flip`` exactly, and an equiripple filter ripples there as
+        much as elsewhere, so the rest of its band can lie up to twice the
+        ripple below.
     passband_ripple, stopband_ripple : float
         Ripples of the slice profile, as fractions.
     cancel_alpha_phase : bool

@@ -329,7 +329,7 @@ What changed in the copy:
 | | pypulseqpp | Here |
 | --- | --- | --- |
 | Least-squares filter | `scipy.signal.firls` | the same routine written out in NumPy (`_firls_odd`; `third_party/SciPy`), since mrlang does not depend on SciPy |
-| Equiripple filters (`"pm"`, `"min"`, `"max"`) | `scipy.signal.remez` | not here yet: they need the Parks-McClellan exchange |
+| Equiripple filters (`"pm"`, `"min"`, `"max"`) | `scipy.signal.remez` | SciPy's own Parks-McClellan program, copied into the design module (`runtime/design/remez.h` from `scipy/signal/_sigtoolsmodule.cc`): 156 filters and 296 pulses are the same to the last bit |
 | Root-flip search | `std::thread`, compares peaks as they are | OpenMP; peaks within 1e-9 of each other are a tie and the lower pattern wins |
 | FFT in the search | product on `std::complex` | the product written out on real and imaginary parts: same digits, five times faster with GCC 12 and 13 |
 | gSlider, Hadamard and recursive designs | there | copied (next section) |
@@ -371,14 +371,23 @@ limit, not a SAR limit.  A design without it takes 25 to 35 ms; designs are cach
 by their arguments.
 
 Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
-`check_sar` over 10 s and 6 minutes), the equiripple filters, and the other
-pulse families (spectral-spatial, 2-D selective, parallel transmit).
+`check_sar` over 10 s and 6 minutes), and the other pulse families
+(spectral-spatial, 2-D selective, parallel transmit).
+
+The equiripple filters and the flip: the pulse is scaled, as in pypulseqpp, so
+that the centre of the band gets the flip exactly.  A least-squares filter
+ripples least at the centre; an equiripple one ripples there as much as
+anywhere, and in this example its gain at the centre is at the top of the
+ripple.  The rest of the band then lies below: a 90 degree excitation of
+4 ms and 2 kHz has a transverse magnetization of 0.997 to 1 across its band
+with `"ls"` and of 0.953 to 1 with `"pm"`, `"min"` or `"max"`.  The minimum-phase
+pulse has its peak at 83 % of its duration and a peak B1 of 10.1 uT, against
+12.7 uT for `"ls"` and 11.3 uT for `"pm"`.
 
 ## Slabs in sub-slices, and trains with one profile
 
 Three more designs from pypulseqpp's `_slr.py` (after SigPy's `dz_gslider_b`,
-`dz_hadamard_b` and `dz_recursive_rf`), copied whole; they need the
-least-squares filter only, so none waits for the equiripple filters:
+`dz_hadamard_b` and `dz_recursive_rf`), copied whole:
 
 ```python
 b1 = mr.design.gslider(math.pi / 2, 5, 2, duration=6e-3, dt=4e-6)    # sub-slice 2 of 5 at pi

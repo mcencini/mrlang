@@ -1015,6 +1015,9 @@ def test_slr_agrees_with_pypulseqpp():
         ("ex", math.pi / 2.0, {"cancel_alpha_phase": True}),
         ("se", math.pi, {"filter_type": "ms"}),
         ("sat", math.pi / 2.0, {"passband_ripple": 0.02, "stopband_ripple": 0.002}),
+        ("ex", math.pi / 2.0, {"filter_type": "pm"}),
+        ("se", math.pi, {"filter_type": "min"}),
+        ("inv", math.pi, {"filter_type": "max"}),
     ):
         event = pp.make_slr_pulse(
             flip,
@@ -1069,6 +1072,52 @@ def test_slr_least_squares_filter_is_scipys():
         assert abs(ours - theirs).max() < 1e-10 * abs(theirs).max()
 
 
+def test_slr_equiripple_filters():
+    # The centre of the band gets the flip exactly, and an equiripple filter
+    # ripples there as much as anywhere, so the rest of the band lies up to
+    # twice the ripple below: 0.953 where the least-squares filter has 0.997.
+    b1, alpha, beta, inside, outside = slice_of("ex", math.pi / 2.0, filter="pm")
+    transverse = (2.0 * alpha.conj() * beta).abs()
+    assert 0.95 < float(transverse[inside].min()) < 0.96
+    assert float(transverse[outside].max()) < 0.015
+    assert float((b1 - b1.flip(0)).abs().max()) < 1e-9 * float(b1.abs().max())
+    # Minimum and maximum phase: the same band, the energy late or early, a
+    # lower peak than with linear phase, and one the other played backwards.
+    late, alpha, beta, inside, outside = slice_of("ex", math.pi / 2.0, filter="min")
+    early = slice_of("ex", math.pi / 2.0, filter="max")[0]
+    transverse = (2.0 * alpha.conj() * beta).abs()
+    assert float(transverse[inside].min()) > 0.95
+    assert float(transverse[outside].max()) < 0.015
+    assert int(late.abs().argmax()) > 0.8 * len(late)
+    assert int(early.abs().argmax()) < 0.2 * len(early)
+    assert float((late - early.flip(0)).abs().max()) < 1e-9 * float(late.abs().max())
+    assert float(late.abs().max()) < 0.9 * float(b1.abs().max())
+
+
+def test_slr_equiripple_filter_is_scipys():
+    signal = pytest.importorskip("scipy.signal")
+    from mrlang import _slr
+
+    for taps, edges, gains, weight in (
+        (64, [0.0, 0.05, 0.08, 0.5], [1.0, 0.0], [1.0, 10.0]),
+        (255, [0.0, 0.012, 0.02, 0.5], [1.0, 0.0], [1.0, 3.0]),
+        (1000, [0.0, 0.0033, 0.0047, 0.5], [1.0, 0.0], [1.0, 10.0]),
+        (91, [0.0, 0.1, 0.15, 0.3, 0.35, 0.5], [0.0, 1.0, 0.0], [5.0, 1.0, 5.0]),
+    ):
+        theirs = signal.remez(taps, edges, gains, weight=weight, fs=1.0)
+        ours = _slr._remez(taps, edges, gains, weight)
+        # The same program, compiled here: the same taps.
+        assert abs(ours - theirs).max() <= 1e-12 * abs(theirs).max()
+    with pytest.raises(ValueError, match="monotonic"):
+        _slr._remez(31, [0.0, 0.3, 0.2, 0.5], [1.0, 0.0], [1.0, 1.0])
+    with pytest.raises(ValueError, match="1/2 the sampling"):
+        _slr._remez(31, [0.0, 0.2, 0.3, 0.6], [1.0, 0.0], [1.0, 1.0])
+    with pytest.raises(ValueError, match="too close together"):
+        _slr._remez(301, [0.0, 0.0001, 0.3, 0.3001], [1.0, 0.0], [1.0, 1.0])
+    with pytest.raises(ValueError, match="twice this length"):
+        _slr._remez(31, [0.0, 0.2, 0.3], [1.0, 0.0], [1.0, 1.0])
+
+
 def test_what_is_not_an_slr_pulse():
     with pytest.raises(ValueError, match="four samples"):
         mr.design.slr(0.3, duration=10e-6, dt=4e-6)
@@ -1085,8 +1134,6 @@ def test_what_is_not_an_slr_pulse():
             root_flip=True,
             cancel_alpha_phase=True,
         )
-    with pytest.raises(NotImplementedError, match="equiripple"):
-        mr.design.slr(0.3, duration=2e-3, dt=4e-6, filter="pm")
     with pytest.raises(ValueError, match="filter"):
         mr.design.slr(0.3, duration=2e-3, dt=4e-6, filter="other")
     with pytest.raises(ValueError, match="wider than the band"):

@@ -327,8 +327,9 @@ pair.b1, pair.gradient, pair.mean_shift     # shorter, lower, and what it costs 
 ```
 
 `slr` is pypulseqpp's Shinnar-Le Roux design (after SigPy): small-tip,
-excitation, spin-echo, inversion and saturation pulses with a least-squares
-or windowed-sinc profile, and root flipping for a lower peak.  `rf_power` and
+excitation, spin-echo, inversion and saturation pulses with a least-squares,
+equiripple (linear, minimum or maximum phase) or windowed-sinc profile, and
+root flipping for a lower peak.  `rf_power` and
 `sar` (virtual observation points) are pypulseqpp's checks as PyTorch
 functions, differentiable by the pulse and the shim.  `min_time_verse`
 reshapes a pulse and its gradient together (VERSE) into the shortest pair

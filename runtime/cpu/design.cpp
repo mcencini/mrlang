@@ -9,10 +9,12 @@
 
 #include "../design/lobe.h"
 #include "../design/pns.h"
+#include "../design/remez.h"
 #include "../design/slr.h"
 #include "../design/spectrum.h"
 #include "../design/sweep.h"
 
+#include <cstdio>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -273,6 +275,59 @@ MRLANG_EXPORT const char *mrlang_cpu_design_root_flip(const double *roots, int64
     const slr::Best best = slr::lowest_peak(values, candidates, target, static_cast<size_t>(n));
     *pattern = best.pattern;
     *peak = best.peak;
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
+/// An equiripple FIR filter of `numtaps` taps by the Parks-McClellan
+/// program, as scipy.signal.remez(numtaps, bands, desired, weight, fs=1) with
+/// type "bandpass": `numbands` bands with edges `bands` (two per band, in
+/// cycles per sample, rising from 0 to at most 0.5), the wanted gain and the
+/// weight of each.  `taps` receives the filter.
+MRLANG_EXPORT const char *mrlang_cpu_design_remez(double *taps, int64_t numtaps,
+                                                  const double *bands, const double *desired,
+                                                  const double *weight, int64_t numbands,
+                                                  int maxiter, int grid_density) {
+  // The checks of SciPy's _sigtools_remez, with its messages.
+  if (numtaps < 3 || numtaps > (1 << 20))
+    return "a filter has at least three taps";
+  if (numbands < 1 || maxiter < 1 || grid_density < 1)
+    return "bands, iterations and grid density are positive counts";
+  double previous = 0.0;
+  for (int64_t k = 0; k < 2 * numbands; ++k) {
+    if (!(bands[k] >= previous))
+      return "Bands must be monotonic starting at zero.";
+    if (bands[k] * 2 > 1.0)
+      return "Band edges should be less than 1/2 the sampling frequency";
+    previous = bands[k];
+  }
+  try {
+    const size_t count = static_cast<size_t>(numbands);
+    std::vector<double> edge(bands, bands + 2 * count), gain(desired, desired + count),
+        weights(weight, weight + count);
+    int niter = 0, ngrid = 0, nfcns = 0;
+    const int error = scipy_remez::pre_remez(
+        taps, static_cast<int>(numtaps), static_cast<int>(numbands), edge.data(), gain.data(),
+        weights.data(), 1, maxiter, grid_density, &niter, &ngrid, &nfcns);
+    static thread_local char said[256];
+    if (error == -1) {
+      std::snprintf(said, sizeof(said),
+                    "Failure to converge at iteration %d, try reducing transition band width.",
+                    niter);
+      return said;
+    }
+    if (error == -2)
+      return "out of memory";
+    if (error == -3) {
+      std::snprintf(said, sizeof(said),
+                    "Band edges are too close together to build the dense frequency grid: it "
+                    "has only %d point(s) but at least %d (one per extremal frequency) are "
+                    "required. Widen the bands, reduce numtaps, or increase grid_density.",
+                    ngrid, nfcns + 1);
+      return said;
+    }
   } catch (const std::bad_alloc &) {
     return "out of memory";
   }
