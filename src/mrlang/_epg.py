@@ -87,6 +87,7 @@ DERIVATIVES = {
     "field": ((), (0, 1), (0, 1, 2), (0, 1, 3), (2, 3), (4, 5)),
     "diffusion": ((), (0, 1), (0, 1, 6), (2, 3), (4, 5)),
     "flow": ((), (0, 1), (0, 1, 9), (2, 3), (4, 5)),
+    "flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
     "pools": ((), (7, 8), (2, 7, 8), (2, 3), (4, 5)),
     "profile": ((), (0, 1), (0, 1, 2), (2, 3), (4, 5)),
 }
@@ -365,8 +366,8 @@ def _tables(
     shaped = pools or any(e[0] == "pulse" and e[3] is not None for e in events)
     if shaped and diffusion:
         raise NotImplementedError("diffusion with shaped pulses or several pools")
-    if flow is not None and (shaped or diffusion):
-        raise NotImplementedError("flow with shaped pulses, several pools or diffusion")
+    if flow is not None and shaped:
+        raise NotImplementedError("flow with shaped pulses or several pools")
     phased = phased or precessing or shaped
     if shaped:
         axis = 0.0
@@ -628,8 +629,8 @@ def epg_form(
     if b1:
         args.append(("b1", strided(1, "?")))
     maps = ("b0", "ef", "tp") if kind else ()
-    args += [(n, strided(1, "?")) for n in maps + ("d",) * (kind == "diffusion")]
-    args += [("v", strided(1, "?"))] * (kind == "flow")
+    args += [(n, strided(1, "?")) for n in maps + ("d",) * ("diffusion" in kind)]
+    args += [("v", strided(1, "?"))] * ("flow" in kind)
     formed = kind.endswith("+formed")
     pools, _, semisolid = kind.removesuffix("+formed").partition("+")
     several = pools.startswith("pools")
@@ -657,8 +658,8 @@ def epg_form(
             "  mri.epg pulses(%pi, %pv) samples(%si, %st, %f)"
             + f" tissue(%t1, %t2{', %b1' if b1 else ''})"
             + (" field(%b0, %ef, %tp)" if kind else "")
-            + (" diffusion(%d)" if kind == "diffusion" else "")
-            + (" flow(%v)" if kind == "flow" else "")
+            + (" diffusion(%d)" if "diffusion" in kind else "")
+            + (" flow(%v)" if "flow" in kind else "")
             + (" profile(%pr)" if kind == "profile" or several else "")
             + (" pools(%ex, %ab)" if several else "")
             + " states(%n) signal(%y)"
@@ -695,9 +696,9 @@ def simulation_kind(names) -> str:
     """Which class of kernels tissue with these properties needs.  With
     several pools it says how many precess, and whether one more does not."""
     if "velocity" in names:
-        if {"D", *POOL_PROPERTIES} & set(names):
-            raise NotImplementedError("flow together with diffusion or several pools")
-        return "flow"
+        if set(POOL_PROPERTIES) & set(names):
+            raise NotImplementedError("flow together with several pools")
+        return "flow" + "+diffusion" * ("D" in names)
     if set(names) & set(POOL_PROPERTIES):
         letters, bound = carried(names)
         return f"pools{1 + len(letters)}" + "+semisolid" * bound

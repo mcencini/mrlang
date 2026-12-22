@@ -71,7 +71,9 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
 
 
 @pytest.mark.parametrize("size", [12, 40])
-@pytest.mark.parametrize("name", ["B0", "D", "shape", "pools", "two pools", "bound"])
+@pytest.mark.parametrize(
+    "name", ["B0", "D", "v", "D v", "shape", "pools", "two pools", "bound"]
+)
 @pytest.mark.parametrize("steady", [False, True])
 def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, size):
     card_version["size"] = size  # the longer one is kept on the stack
@@ -88,10 +90,12 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
         "B0": torch.linspace(-90, 130, n),
         "inv_efficiency": torch.linspace(0.7, 1.0, n),
     }
-    if steady:
+    if steady and "v" not in name:
         maps["T2prime"] = torch.linspace(20, 200, n)
-    if name == "D":
+    if "D" in name:
         maps["D"] = torch.linspace(0.3, 3.0, n)
+    if "v" in name:
+        maps["velocity"] = torch.linspace(-0.01, 0.02, n)
     if name in ("pools", "two pools"):
         maps |= {
             "poolB_fraction": torch.linspace(0.05, 0.2, n),
@@ -154,6 +158,7 @@ def test_ill_formed_simulations_are_refused(tmp_path):
         run(formed.replace("pools = 2", "pools = 3"))
     flowing = _epg.epg_form((0, 1, 9), True, True, False, 0, "flow")
     run(flowing)
+    run(_epg.epg_form((6, 9), True, True, False, 0, "flow+diffusion"))
     with pytest.raises(_compile.CompileError, match="`flow` needs"):
         run(flowing.replace("phased, ", ""))
     without = _epg.epg_form((1,), False, False, False, 0)

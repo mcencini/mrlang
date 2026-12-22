@@ -389,10 +389,9 @@ LogicalResult EPGOp::verify() {
   }
   if (getB0() && !getB1())
     return emitOpError("`field` needs a B1 map");
-  if (getVelocity() && (!getB0() || !getPhased() || getDiffusion() ||
-                        getProfile() || getExchange()))
+  if (getVelocity() && (!getB0() || !getPhased() || getProfile() || getExchange()))
     return emitOpError("`flow` needs `field` and `phased`, and takes no "
-                       "`diffusion`, `profile` or `pools`");
+                       "`profile` or `pools`");
   if (getProfile() && (!getB0() || !getPhased() || getDiffusion()))
     return emitOpError("`profile` needs `field` and `phased`, and takes no "
                        "`diffusion`");

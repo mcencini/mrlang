@@ -116,7 +116,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   const Problem p; // a copy, which no store to the states can change
   Env &env;
   N *x, *y; // state and cotangent: component * states + order
-  N *damp;  // per order: with diffusion (along, across), with flow (cos, sin)
+  N *damp;  // per order: with diffusion (along, across); then with flow (cos, sin)
   N *cot;   // the cotangent on the coefficients
   N *known; // (rows, REMEMBERED) where the machine remembers
 
@@ -174,8 +174,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
         }
       if (flows)
         for (int64_t k = 0; k < p.states; ++k)
-          sincos_(env.wrap(velocity * (v[8] * static_cast<float>(k))) * TWO_PI, damp[2 * k + 1],
-                  damp[2 * k]);
+          sincos_(env.wrap(velocity * (v[8] * static_cast<float>(k))) * TWO_PI, wind(k)[1],
+                  wind(k)[0]);
     }
     r.flip = v[1];
     if (flags & FIXED) {
@@ -326,11 +326,12 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       if (flows) // commutes with the frame's turn
         for (int which = 0; which < WHICH; ++which) {
           const N a = v[0][which], c = v[1][which];
-          v[0][which] = a * damp[2 * k] + c * damp[2 * k + 1];
-          v[1][which] = c * damp[2 * k] - a * damp[2 * k + 1];
+          v[0][which] = a * wind(k)[0] + c * wind(k)[1];
+          v[1][which] = c * wind(k)[0] - a * wind(k)[1];
         }
     }
   }
+  MRLANG_HD N *wind(int64_t k) { return damp + 2 * (p.states + k); }
   MRLANG_HD N along(int64_t k) { return diffuses ? r.e1 * damp[2 * k] : r.e1; }
   MRLANG_HD N across(int64_t k) { return diffuses ? r.e2 * damp[2 * k + 1] : r.e2; }
 
@@ -444,8 +445,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
           for (int which = 0; which < WHICH; ++which) {
             const N a = w[0][which], c = w[1][which];
             sum = sum + a * v[1][which] - c * v[0][which];
-            w[0][which] = a * damp[2 * k] - c * damp[2 * k + 1];
-            w[1][which] = c * damp[2 * k] + a * damp[2 * k + 1];
+            w[0][which] = a * wind(k)[0] - c * wind(k)[1];
+            w[1][which] = c * wind(k)[0] + a * wind(k)[1];
           }
           wound = wound + sum * l;
         }
