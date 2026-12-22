@@ -381,6 +381,24 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
   return x;
 }
 
+/// The matrix axis of mri.mix runs inside one thread, not across threads:
+/// a thread then works a whole voxel, reading its inputs and its matrix
+/// once from memory (the rest from cache) where threads spread along the
+/// axis each read all of them.  For rank 4 with a packed matrix that is 72
+/// bytes read a voxel instead of 192; the pass was two fifths of a 3-D
+/// subspace normal on an RTX 4060.  Linalg has no "sequential" iterator, so
+/// the axis is declared as a reduction, which loops the same way; each of
+/// its iterations still writes its own output entry.
+/// The running sum a reduction adds to, or zero at its first term: the
+/// output then needs no pass of its own to be cleared first.
+Value firstOrSum(OpBuilder &b, Location l, Value j, Value sum, Type elem) {
+  Value first = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, j,
+                                        b.create<arith::ConstantIndexOp>(l, 0));
+  return b.create<arith::SelectOp>(l, first, emitZero(b, l, elem), sum);
+}
+
+utils::IteratorType sequentialAxis() { return utils::IteratorType::reduction; }
+
 /// mri.mix: a matrix along one axis.  The loop nest has the output's
 /// dimensions plus one reduction dimension running over the input's axis.
 Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x);
@@ -415,15 +433,18 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
   sizes[axis] = tensor::getMixedSize(b, loc, op.getWeights(), adjoint ? 1 : 0);
   refine(b, sizes, target);
   Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
-  init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+  // Not filled: the first term of each sum starts it (firstOrSum).
   SmallVector<utils::IteratorType> iterators(rank + 1, utils::IteratorType::parallel);
   iterators[rank] = utils::IteratorType::reduction;
+  iterators[axis] = sequentialAxis();
   auto generic = b.create<linalg::GenericOp>(
       loc, TypeRange{init.getType()}, ValueRange{x.value, op.getWeights()},
       ValueRange{init}, ArrayRef<AffineMap>{xmap, wmap, omap}, iterators,
       [&](OpBuilder &nb, Location l, ValueRange args) {
         Value term = emitProduct(nb, l, args[1], args[0], elem, adjoint);
-        nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[2], term, elem));
+        Value j = nb.create<linalg::IndexOp>(l, rank);
+        nb.create<linalg::YieldOp>(
+            l, emitSum(nb, l, firstOrSum(nb, l, j, args[2], elem), term, elem));
       });
   return Data(generic.getResult(0), sizes);
 }
@@ -481,9 +502,10 @@ Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
   SmallVector<OpFoldResult> sizes(x.sizes.begin(), x.sizes.end());
   refine(b, sizes, target);
   Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
-  init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+  // Not filled: the first term of each sum starts it (firstOrSum).
   SmallVector<utils::IteratorType> iterators(rank + 1, utils::IteratorType::parallel);
   iterators[rank] = utils::IteratorType::reduction;
+  iterators[axis] = sequentialAxis();
   auto generic = b.create<linalg::GenericOp>(
       loc, TypeRange{init.getType()}, ValueRange{x.value}, ValueRange{init},
       ArrayRef<AffineMap>{xmap, omap}, iterators,
@@ -514,7 +536,8 @@ Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
         } else {
           term = emitProduct(nb, l, w, args[0], elem, false);
         }
-        nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[1], term, elem));
+        nb.create<linalg::YieldOp>(
+            l, emitSum(nb, l, firstOrSum(nb, l, j, args[1], elem), term, elem));
       });
   return Data(generic.getResult(0), sizes);
 }
