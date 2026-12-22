@@ -161,6 +161,12 @@ template <class N> MRLANG_HD Complex<N> conj(Complex<N> a) { return {a.re, -a.im
 /// The real part of conj(a) b.
 template <class N> MRLANG_HD N dot(Complex<N> a, Complex<N> b) { return a.re * b.re + a.im * b.im; }
 
+/// One where x < y, else zero.
+MRLANG_HD float below_(float x, float y) { return x < y ? 1.0f : 0.0f; }
+#ifndef __CUDACC__
+MRLANG_HD Lanes below_(Lanes x, float y) { return x < y ? x - x + 1.0f : x - x; }
+#endif
+
 /// The same plain value in every lane, with no derivative.
 template <class N> MRLANG_HD N constant(float v) {
   using F = typename Traits<N>::Plain;

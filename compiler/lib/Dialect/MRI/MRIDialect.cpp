@@ -394,6 +394,8 @@ LogicalResult EPGOp::verify() {
                        "`pools`");
   if (getProfile() && (!getB0() || !getPhased()))
     return emitOpError("`profile` needs `field` and `phased`");
+  if (getShims() && (!getProfile() || getExchange()))
+    return emitOpError("`shims` needs `profile`, and takes no `pools`");
   if (getExchange() && (!getB0() || getDiffusion() || getPools() < 1 ||
                         getPools() + getSemisolid() < 2 ||
                         (getPools() > 1 && !getPhased())))
@@ -428,6 +430,7 @@ LogicalResult EPGOp::verify() {
        (failed(check(getExchange(), 3, real, "exchange")) ||
         failed(check(getAbsorption(), 2, real, "absorption")))) ||
       (getProfile() && failed(check(getProfile(), 3, real, "profile"))) ||
+      (getShims() && failed(check(getShims(), 2, real, "shims"))) ||
       (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))) ||
       (getVelocity() && failed(check(getVelocity(), 1, real, "velocity"))))
     return failure();
