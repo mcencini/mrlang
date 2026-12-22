@@ -8,12 +8,15 @@ proximal function::
     x = mr.admm(A.N, A.H(y), [mr.priors.TotalVariation((-2, -1), 1e-3),
                               mr.priors.L2(1e-4)])
 
-Names and arguments are bartorch's.  Any object with ``prox(v, step)`` and
-``transform(shape)`` can be used, so a prior of one's own is a small class.
+Names and arguments follow bartorch's, and a weight means the same; the
+classes note where results differ, and src/tests/test_against_bartorch.py
+compares them where bartorch is installed.  Any object with ``prox(v, step)``
+and ``transform(shape)`` can be used, so a prior of one's own is a small class.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 
 import torch
@@ -101,7 +104,9 @@ class Wavelet(Prior):
     ``axes``.
 
     ``W`` is inside the proximal step (transform, shrink, transform back), so
-    the prior works with ``fista`` as well as ``admm``.
+    the prior works with ``fista`` as well as ``admm``.  ``"haar"`` equals
+    BART's; ``"dau2"`` does except near the edges of the image, where BART keeps
+    a few extra coefficients and this transform is periodic.
 
     Parameters
     ----------
@@ -109,8 +114,8 @@ class Wavelet(Prior):
         ``joint_axes``: coefficients along them are shrunk together.
     family : ``"dau2"`` (default), ``"haar"``, ``"db4"``
     levels : int, optional
-        By default as many as leave at least 16 entries in the coarsest
-        band, up to 4, among those the sizes are divisible for.
+        By default BART's: another level as long as the band it splits has 16
+        entries or more, and the sizes are divisible.
     randshift : bool
         Shift the image by a random offset before each transform and back
         after it (cycle spinning), which avoids blocky artefacts.
@@ -140,17 +145,15 @@ class Wavelet(Prior):
         if shape not in self._transforms:
             levels = self.levels
             if levels is None:
-                levels = max(
-                    (
-                        n
-                        for n in range(1, 5)
-                        if all(
-                            shape[a] % 2**n == 0 and (n == 1 or shape[a] >> n >= 16)
-                            for a in self.axes
-                        )
-                    ),
-                    default=1,
-                )
+                # BART's rule (wavelet_filter_flags in src/wavelet/wavelet.c, with
+                # the minimum size of 16 of src/grecon/optreg.c): split again
+                # while the band is not below 16.  Halving must come out even.
+                sizes = [shape[a] for a in self.axes]
+                levels = 1
+                while all(
+                    n >> levels >= 16 and n % 2 ** (levels + 1) == 0 for n in sizes
+                ):
+                    levels += 1
             name = {"dau2": "db2"}.get(self.family, self.family)
             self._transforms[shape] = _WaveletTransform(shape, self.axes, levels, name)
         return self._transforms[shape]
@@ -211,13 +214,25 @@ class TotalVariation(Prior):
 
 
 class LocallyLowRank(Prior):
-    """``weight`` times the sum of the singular values of every image block.
+    """``weight`` times the sum of the singular values of every image block,
+    as in BART (``src/lowrank/lrthresh.c``).
 
     A block spans ``block`` entries along each of ``axes``; with
     ``joint_axes`` (echoes, frames, coefficients) it is a matrix of those by
     the block's voxels.  They default to every axis not in ``axes``; axes in
     neither are treated independently.  ``randshift`` moves the grid of
-    blocks at random at each application.
+    blocks at random at each application.  An axis that ``block`` does not
+    divide is extended periodically, and one shorter than ``block`` is
+    covered by one block.
+
+    As in BART, ``weight`` is multiplied by ``sqrt(m) + sqrt(n) +
+    sqrt(log(B min(m, n)))`` for ``B`` blocks of ``m`` by ``n``, about the
+    largest singular value of unit noise, so that one weight serves blocks of
+    any size (``scaled=False`` leaves it out).
+
+    The arguments follow bartorch's documentation.  In bartorch 0.0.63 the
+    blocks extend over ``joint_axes`` instead: its ``LocallyLowRank(axes=s,
+    joint_axes=s)`` is ``LocallyLowRank(s)`` here.
     """
 
     def __init__(
@@ -228,38 +243,70 @@ class LocallyLowRank(Prior):
         *,
         block: int = 8,
         randshift: bool = True,
+        scaled: bool = True,
         seed: int = 0,
     ) -> None:
         self.axes = _axes(axes)
         self.weight = float(weight)
         self.joint_axes = None if joint_axes is None else _axes(joint_axes)
         self.block, self.randshift = int(block), bool(randshift)
+        self.scaled = bool(scaled)
         self._generator = torch.Generator().manual_seed(seed)
 
+    def _grid(self, shape: Sequence[int]) -> tuple[list[int], list[int], float]:
+        """The block's size along each of ``axes``, the sizes the axes are
+        extended to, and the weight for blocks of that size."""
+        rank = len(shape)
+        axes = [a % rank for a in self.axes]
+        block = [min(self.block, shape[a]) for a in axes]
+        sizes = [-(-shape[a] // b) * b for a, b in zip(axes, block, strict=True)]
+        if not self.scaled:
+            return block, sizes, self.weight
+        if self.joint_axes is None:
+            joint = [a for a in range(rank) if a not in axes]
+        else:
+            joint = [a % rank for a in self.joint_axes]
+        m, n = math.prod(shape[a] for a in joint), math.prod(block)
+        rest = [d for a, d in enumerate(shape) if a not in axes and a not in joint]
+        count = math.prod(rest) * math.prod(sizes) // n
+        width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
+        return block, sizes, self.weight * width
+
+    def _extended(self, x: torch.Tensor, sizes: Sequence[int]) -> torch.Tensor:
+        for a, size in zip(self.axes, sizes, strict=True):
+            if size > x.shape[a]:
+                x = torch.cat([x, x.narrow(a, 0, size - x.shape[a])], dim=a)
+        return x
+
     def prox(self, v, step):
+        block, sizes, weight = self._grid(v.shape)
+        shape, t = v.shape, weight * step
+        v = self._extended(v, sizes)
         shifts = None
         if self.randshift:
-            shifts = torch.randint(0, self.block, (len(self.axes),), generator=self._generator).tolist()  # fmt: skip # noqa: E501
-        t = self.weight * step
+            shifts = [
+                int(torch.randint(0, b, (), generator=self._generator)) for b in block
+            ]
         if t > 0 and _shrink_in_place(
-            v,
-            t,
-            self.block,
-            self.axes,
-            self.joint_axes,
-            shifts and [-s for s in shifts],
+            v, t, block, self.axes, self.joint_axes, shifts and [-s for s in shifts]
         ):
-            return v
-        if shifts is not None:
-            v = torch.roll(v, shifts, self.axes)
-        out = low_rank_threshold(v, t, self.block, self.axes, self.joint_axes)
-        if shifts is not None:
-            out = torch.roll(out, [-s for s in shifts], self.axes)
+            out = v
+        else:
+            if shifts is not None:
+                v = torch.roll(v, shifts, self.axes)
+            out = low_rank_threshold(v, t, block, self.axes, self.joint_axes)
+            if shifts is not None:
+                out = torch.roll(out, [-s for s in shifts], self.axes)
+        if out.shape != shape:
+            for a in self.axes:
+                out = out.narrow(a, 0, shape[a])
+            out = out.contiguous()
         return out
 
     def __call__(self, x):
-        s = singular_values(x, self.block, self.axes, self.joint_axes)
-        return self.weight * s.sum()
+        block, sizes, weight = self._grid(x.shape)
+        s = singular_values(self._extended(x, sizes), block, self.axes, self.joint_axes)
+        return weight * s.sum()
 
 
 class NonNegative(Prior):

@@ -24,10 +24,10 @@ mrlang_cpu_low_rank(void *data, int rank, const int64_t *axes, int block, float 
     alignas(64) cx G[MAX_K * MAX_K], V[MAX_K * MAX_K];
     Rotation R[MAX_K / 2];
     int64_t at[MAX_K];
-    float trace;
+    float trace[2];
     int flag;
     std::vector<int64_t> to(p.by_joint ? p.voxels : p.joint);
-    Work w{G, V, R, at, &trace, &flag, to.data()};
+    Work w{G, V, R, at, trace, &flag, to.data()};
 #pragma omp for schedule(static)
     for (int64_t b = 0; b < p.blocks; ++b) {
       int64_t start[MAX_AXES];

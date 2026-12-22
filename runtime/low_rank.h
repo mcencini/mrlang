@@ -9,6 +9,16 @@
 // so what is needed beside the image is two k x k matrices.  N is
 // diagonalised by cyclic Jacobi rotations, k/2 disjoint ones at a time.
 //
+// From BART: what is computed (batch_svthresh in src/lowrank/batchsvd.c, called
+// by src/lowrank/lrthresh.c), and the bound on the largest eigenvalue that
+// skips blocks which shrink to nothing.  BART decomposes each block with
+// LAPACK on the CPU, and copies them there from a card.  Its one eigen-solver
+// for the card, orthogonal iteration for coil maps (src/calib/calibcu.cu),
+// suits the few leading vectors those need: for the whole spectrum of blocks
+// of noise it was off by 3e-3 after BART's 30 iterations and 5e-6 to 5e-5
+// after 300.  So the rotations below are our own; one thread block per matrix
+// with everything in shared memory is as in calibcu.cu.
+//
 // The same source runs on both kinds of device.  It is written as phases:
 // PARALLEL(i, n) shares n independent items among the threads working on
 // one block, and SYNC ends a phase.  On CUDA a block is a thread block and
@@ -103,7 +113,7 @@ struct Rotation { // columns p and q; none when s is zero
 };
 
 // Scratch for one block, k rounded up to even as `n`:
-//   G, V: n x n;  R: n / 2;  at: k offsets;  flag: 1
+//   G, V: n x n;  R: n / 2;  at: k offsets;  trace: 2;  flag: 1
 struct Work {
   cx *G, *V;
   Rotation *R;
@@ -151,17 +161,28 @@ BODY inline void shrink_block(const Problem &p, int64_t b, const Work &w) {
     G[j * n + i] = cx{re, -im};
   }
   SYNC;
+  // No eigenvalue exceeds the largest row sum of |G|, nor the trace.
+  float *sums = reinterpret_cast<float *>(R);
+  PARALLEL(i, k) {
+    float sum = 0.f;
+    for (int j = 0; j < k; ++j)
+      sum += std::sqrt(G[i * n + j].re * G[i * n + j].re + G[i * n + j].im * G[i * n + j].im);
+    sums[i] = sum;
+  }
+  SYNC;
   if (ALONE) {
-    float trace = 0.f;
-    for (int i = 0; i < k; ++i)
+    float trace = 0.f, most = 0.f;
+    for (int i = 0; i < k; ++i) {
       trace += G[i * n + i].re;
-    *w.trace = trace;
+      most = sums[i] > most ? sums[i] : most;
+    }
+    w.trace[0] = trace;
+    w.trace[1] = most < trace ? most : trace;
     *w.flag = 1;
   }
   SYNC;
-  const float trace = *w.trace;
-  // No singular value can exceed sqrt(trace): the whole block goes to zero.
-  const bool nothing = !(trace > p.t * p.t);
+  const float trace = w.trace[0];
+  const bool nothing = !(w.trace[1] > p.t * p.t); // the block goes to zero
   const float small = 1e-7f * trace / std::sqrt(static_cast<float>(k));
 
   for (int sweep = 0; !nothing && n > 1 && sweep < MAX_SWEEPS; ++sweep) {

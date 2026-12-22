@@ -180,7 +180,7 @@ class Wavelet(_Compose):
 
 def _blocks(
     x: torch.Tensor,
-    block: int,
+    block: int | Sequence[int],
     axes: Sequence[int],
     joint_axes: Sequence[int] | None,
 ) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
@@ -193,17 +193,19 @@ def _blocks(
     else:
         joint = [a % rank for a in joint_axes]
     rest = [a for a in range(rank) if a not in axes and a not in joint]
-    for a in axes:
-        if x.shape[a] % block:
+    edges = [block] * len(axes) if isinstance(block, int) else list(block)
+    for a, b in zip(axes, edges, strict=True):
+        if x.shape[a] % b:
             raise ValueError(
-                f"size {x.shape[a]} along axis {a} is not divisible by the block size {block}"  # noqa: E501
+                f"size {x.shape[a]} along axis {a} is not divisible by the block size {b}"  # noqa: E501
             )
     order = rest + joint + axes
     moved = x.permute(order)
     nr, nj = len(rest), len(joint)
-    grid = [n // block for n in moved.shape[nr + nj :]]
+    grid = [n // b for n, b in zip(moved.shape[nr + nj :], edges, strict=True)]
     split = moved.reshape(
-        *moved.shape[: nr + nj], *(n for g in grid for n in (g, block))
+        *moved.shape[: nr + nj],
+        *(n for pair in zip(grid, edges, strict=True) for n in pair),
     )
     counts = [nr + nj + 2 * i for i in range(len(axes))]
     inner = [c + 1 for c in counts]
@@ -212,7 +214,7 @@ def _blocks(
     mats = cut.reshape(
         *cut.shape[: nr + len(axes)],
         math.prod(moved.shape[nr : nr + nj]),
-        block ** len(axes),
+        math.prod(edges),
     )
 
     def back(m: torch.Tensor) -> torch.Tensor:
@@ -249,7 +251,7 @@ _COMPILED_UP_TO = {"cuda": 48, "cpu": 8}
 def _shrink_in_place(
     x: torch.Tensor,
     t: float,
-    block: int,
+    block: int | Sequence[int],
     axes: Sequence[int],
     joint_axes: Sequence[int] | None,
     shifts: Sequence[int] | None = None,
@@ -268,6 +270,10 @@ def _shrink_in_place(
     ):
         return False
     axes = [a % rank for a in axes]
+    if not isinstance(block, int):
+        if len(set(block)) != 1:  # blocks that are not cubes
+            return False
+        block = block[0]
     joint = None if joint_axes is None else [a % rank for a in joint_axes]
     if joint is None:
         joint = [a for a in range(rank) if a not in axes]
@@ -298,7 +304,7 @@ def _shrink_in_place(
 def low_rank_threshold(
     x: torch.Tensor,
     t: float,
-    block: int = 8,
+    block: int | Sequence[int] = 8,
     axes: Sequence[int] = (-2, -1),
     joint_axes: Sequence[int] | None = None,
 ) -> torch.Tensor:
@@ -332,7 +338,7 @@ def low_rank_threshold(
 
 def singular_values(
     x: torch.Tensor,
-    block: int = 8,
+    block: int | Sequence[int] = 8,
     axes: Sequence[int] = (-2, -1),
     joint_axes: Sequence[int] | None = None,
 ) -> torch.Tensor:

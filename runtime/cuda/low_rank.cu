@@ -26,7 +26,7 @@ __global__ void low_rank(Problem p) {
   w.V = w.G + n * n;
   w.R = reinterpret_cast<Rotation *>(w.V + n * n);
   w.trace = reinterpret_cast<float *>(w.R + n / 2);
-  w.flag = reinterpret_cast<int *>(w.trace + 1);
+  w.flag = reinterpret_cast<int *>(w.trace + 2);
   w.to = nullptr;
   // More image blocks than one launch takes: each thread block does several.
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
@@ -45,7 +45,7 @@ mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, int block, float
     return nullptr;
   const int n = (p.k + 1) & ~1;
   size_t bytes = n * sizeof(int64_t) + 2 * n * n * sizeof(cx) + n / 2 * sizeof(Rotation) +
-                 sizeof(float) + sizeof(int);
+                 2 * sizeof(float) + sizeof(int);
   int threads = p.k <= 8 ? 32 : p.k <= 16 ? 64 : 128;
   int64_t grid = p.blocks < 65535 ? p.blocks : 65535;
   dim3 blocks(static_cast<unsigned>(grid)), shape(threads);

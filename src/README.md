@@ -36,7 +36,7 @@ takes one that acts on the image; `mr.admm` takes one or several of any kind.
 | `L2(weight)` | `weight / 2 * norm(x)^2` |
 | `Wavelet(axes, weight, ...)` | L1 of the wavelet coefficients |
 | `TotalVariation(axes, weight, ...)` | L1 of the gradient magnitude |
-| `LocallyLowRank(axes, weight, ...)` | singular values of image blocks |
+| `LocallyLowRank(axes, weight, ...)` | singular values of image blocks, weight scaled by block size as in BART |
 | `NonNegative()` | real and imaginary parts at least zero |
 | `ImplicitPrior(denoiser, sigma)` | a denoiser as the proximal step |
 
