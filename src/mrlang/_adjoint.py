@@ -105,9 +105,9 @@ def _pooled(tables, tissue, cotangent, direction, change):
         )
     along = pools + bound
     entries = along * (along + 1) + 2 * pools**2
-    # In double, and what PyTorch keeps of the exponentials.
-    each = 8 * 16 * entries * (2 + len(lengths)) * (1 if direction is None else 3)
-    step = max(64, POOLED // each // 64 * 64)
+    # The operators and the gradient by them, and the derivatives of both.
+    each = 4 * 2 * entries * (2 + len(lengths)) * (1 if direction is None else 2)
+    step = max(64, POOLED[cotangent.device.type] // each // 64 * 64)
     parts = []
     for v in range(0, cotangent.shape[-1], step):
         c = slice(v, v + step)
@@ -232,6 +232,19 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     return sums.sum(0)[:, -1], by
 
 
+def _columns(samples, names, voxels, device) -> torch.Tensor:
+    """Room for the signal and its derivatives, which the kernels write in
+    place."""
+    shape = (samples, 1 + len(names), voxels)
+    return torch.empty(shape, dtype=torch.complex64, device=device)
+
+
+def _reordered(y, order, names):
+    if order != tuple(names):
+        y[:, 1:] = y[:, [1 + order.index(n) for n in names]]
+    return y
+
+
 class _Signal(torch.autograd.Function):
     """The signal and, for the properties in ``names``, its derivatives, of
     unit amplitude, as a function of the train's numbers and the tissue."""
@@ -242,17 +255,14 @@ class _Signal(torch.autograd.Function):
         ctx.save_for_backward(*maps)
         tissue = dict(zip(properties, maps, strict=True))
         voxels = maps[0].shape[0]
-        y = torch.empty(
-            (tables.samples, voxels), dtype=torch.complex64, device=maps[0].device
-        )
+        y = _columns(tables.samples, names, voxels, maps[0].device)
         if not names:
-            simulate(tables, tissue, y)
-            return y
-        J = y.new_empty((tables.samples, len(names), voxels))
+            simulate(tables, tissue, y[:, 0])
+            return y[:, 0]
         one = torch.ones((len(names), voxels), device=y.device)
         order = tuple(sorted(names, key=PROPERTIES.index))
-        simulate(tables, tissue, y, wrt=order, chain=one, jacobian=J)
-        return torch.cat([y[:, None], J[:, [order.index(n) for n in names]]], 1)
+        simulate(tables, tissue, y[:, 0], wrt=order, chain=one, jacobian=y[:, 1:])
+        return _reordered(y, order, names)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -290,22 +300,25 @@ class _Settled(torch.autograd.Function):
         kind, device = simulation_kind(properties), maps[0].device
         tables = functools.partial(sequence.playings_for, kind)
         voxels, samples = maps[0].shape[0], tables(1).samples
-        y = torch.empty((samples, voxels), dtype=torch.complex64, device=device)
+        y = _columns(samples, names, voxels, device)
         order = tuple(sorted(names, key=PROPERTIES.index))
-        J = y.new_empty((samples, len(names), voxels))
         more = {}
         if names:
             one = torch.ones((len(names), voxels), device=device)
             unit = torch.ones(voxels, dtype=y.dtype, device=device)
-            more = dict(wrt=order, chain=one, amplitude=unit, jacobian=J)
+            more = dict(wrt=order, chain=one, amplitude=unit, jacobian=y[:, 1:])
         tissue = dict(zip(properties, maps, strict=True))
         room = _room(device)
         ctx.took = steady(
-            tables, sequence.duration, sequence.receiver, tissue, y, room=room, **more
+            tables,
+            sequence.duration,
+            sequence.receiver,
+            tissue,
+            y[:, 0],
+            room=room,
+            **more,
         )
-        if not names:
-            return y
-        return torch.cat([y[:, None], J[:, [order.index(n) for n in names]]], 1)
+        return _reordered(y, order, names) if names else y[:, 0]
 
     @staticmethod
     @torch.autograd.function.once_differentiable

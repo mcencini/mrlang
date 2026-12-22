@@ -1,9 +1,10 @@
 """Build the hand-written modules: the locally-low-rank prior
 (runtime/low_rank.h), wavelets of any size (runtime/wavelet.h), the solvers
-(runtime/solvers.h), simulations backwards (runtime/epg_adjoint.h), matrix
-exponentials (runtime/expm.h) and gradient design (runtime/design).  Each is one small
-library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
-for CUDA; gradient design runs on the host only.
+(runtime/solvers.h), simulations backwards (runtime/epg_adjoint.h), exchanging
+pools (runtime/pools.h), sampled pulses (runtime/pulse.h) and gradient design
+(runtime/design).  Each is one small library per CPU instruction level and,
+with NVCC set to NVIDIA's compiler, one for CUDA; gradient design runs on the
+host only.
 
     python tools/build_modules.py [--target TARGET] [output directory]
 
@@ -29,7 +30,7 @@ from toolchain import (
     toolchain,
 )
 
-MODULES = ("design", "low_rank", "solvers", "wavelet", "epg_adjoint", "expm")
+MODULES = ("design", "low_rank", "solvers", "wavelet", "epg_adjoint", "pools", "pulse")
 # Modules with no version for cards.
 HOST_ONLY = ("design",)
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of

@@ -270,6 +270,14 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     lineshape at the pulse and its derivative by B0, and
     `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
 
+    With `formed` the kernel forms the operators itself, where an interval
+    differs from the one before, and `exchange[row, property, voxel]` holds
+    the tissue instead, in the order of runtime/pools.h: row 0 the values,
+    and a row per derivative listed as 7 and 8 the direction it is along.  At
+    most one pool may precess beside the free water.  With a semisolid one as
+    well, the squared distances of an interval's three eigenvalues from their
+    mean may add up to 16.
+
     Outputs are interleaved complex: `signal[row, 2 v]` for a unit amplitude,
     and `jacobian[row, k, 2 v]`, multiplied by the voxel's amplitude and by
     `chain[k, v]` (the derivative of the property by the variable that is
@@ -298,7 +306,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        DenseI64ArrayAttr:$wrt, UnitAttr:$phased,
                        UnitAttr:$projected, I64Attr:$capacity,
                        DefaultValuedAttr<I64Attr, "1">:$pools,
-                       UnitAttr:$semisolid);
+                       UnitAttr:$semisolid, UnitAttr:$formed);
   let assemblyFormat = [{
     `pulses` `(` $pulse_ints `,` $pulse_values `)`
     `samples` `(` $sample_ints `,` $sample_times `,` $factors `)`

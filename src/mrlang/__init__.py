@@ -54,6 +54,7 @@ from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._precond import Circulant
 from ._priors import Wavelet, low_rank_threshold
+from ._pulse import play_pulse, spinors
 from ._runtime import (
     counters,
     cpu_level,
@@ -127,6 +128,8 @@ __all__ = [
     "Train",
     "EPGSequence",
     "PulseShape",
+    "spinors",
+    "play_pulse",
     "SequenceModel",
     "FSE",
     "MRF",
