@@ -1,12 +1,15 @@
 """The C++ solver loops against their Python versions, and their gradients
 against finite differences and a dense solve."""
 
+import copy
+import ctypes
+
 import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _solvers, _stream
-from mrlang._native import Program
+from mrlang import _native, _solvers, _stream
+from mrlang._native import Pool, Program
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, cplx, matrix, rel
 
@@ -49,7 +52,7 @@ def test_cg_does_what_the_python_loop_does(device, name, warm):
     normal, native = operators(A, device)[name]
     if isinstance(normal, mr.LinearOperator):
         with _stream.reserve(b, 4):
-            assert Program(normal, [b.clone() for _ in range(4)]).native == native
+            assert Program(normal, Pool([b.clone() for _ in range(4)])).native == native
     x0 = b.flip(0) if warm else None
     kept = b.clone(), None if x0 is None else x0.clone()
     for settings in (
@@ -138,3 +141,327 @@ def test_scalars_stay_on_the_card():
     assert lib.mrlang_cuda_solver_reads() == before
     mr.cg(A.N, b, lam=0.1, iters=20, tol=1e-30, check=5)
     assert lib.mrlang_cuda_solver_reads() == before + 4
+
+
+# --- FISTA and ADMM ---------------------------------------------------------------
+
+P = mr.priors
+PRIORS = {
+    "L1": lambda w: P.L1(w),
+    "joint": lambda w: P.L1(w, -1),
+    "L2": lambda w: P.L2(w),
+    "nonnegative": lambda w: P.NonNegative(),
+    "low rank": lambda w: P.LocallyLowRank((-1,), 0.2 * w, block=8),
+    "wavelet": lambda w: P.Wavelet((-2, -1), w),
+    "denoiser": lambda w: P.ImplicitPrior(lambda v: v / (1 + v.abs())),
+}
+TV = {
+    "TV": lambda w: P.TotalVariation((-2, -1), w),
+    "TV, L1": lambda w: [P.TotalVariation((-1,), w), P.L1(w)],
+}
+TV["L1, TV, TV"] = lambda w: [P.L1(w), TV["TV"](w), TV["TV, L1"](w)[0]]
+
+
+def in_python(solve, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(_native, "library", lambda like: None)
+        return solve()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", PRIORS)
+@pytest.mark.parametrize("warm", [False, True])
+def test_fista_does_what_the_python_loop_does(device, name, warm, monkeypatch):
+    A, b = problem(device, (16, 32))
+    x0 = b.flip(0) if warm else None
+    for options in (
+        {},
+        {"tol": 0.3, "check": 2},
+        {"hogwild": True, "continuation": 0.1, "pqr": (0.05, 0.5, 4.0)},
+    ):
+        seen = []
+
+        def solve(options=options, seen=seen):
+            prior = PRIORS[name](0.05)
+            watch = {"monitor": lambda i, x: seen.append(x.clone())}
+            return mr.fista(
+                A.N, b, prior, step=0.1, iters=22, x0=x0, **options, **watch
+            )
+
+        got, want = solve(), in_python(solve, monkeypatch)
+        assert rel(got, want) < 1e-5
+        half = len(seen) // 2
+        assert half and len(seen) == 2 * half
+        assert all(rel(p, q) < 1e-5 for p, q in zip(seen, seen[half:], strict=False))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", [*PRIORS, *TV])
+@pytest.mark.parametrize("warm", [False, True])
+def test_admm_does_what_the_python_loop_does(device, name, warm, monkeypatch):
+    A, b = problem(device, (16, 32))
+    x0 = b.flip(0) if warm else None
+    for options in (
+        {},
+        {"alpha": 1.0, "hogwild": True},
+        {"dynamic_rho": True, "mu": 1.1},
+        {"dynamic_rho": True, "dynamic_tau": True, "relative_norm": True, "mu": 1.1},
+        {"rho": [0.5, 0.3, 0.2]},
+        {"abstol": 1e-3, "reltol": 0.1},
+    ):
+
+        def solve(options=options):
+            prior = {**PRIORS, **TV}[name](0.05)
+            return mr.admm(A.N, b, prior, iters=12, x0=x0, cg_tol=1e-3, **options)
+
+        assert rel(solve(), in_python(solve, monkeypatch)) < 2e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_largest_eigenvalue(device, monkeypatch):
+    A, b = problem(device)
+    want = torch.linalg.eigvalsh(matrix(A.N, device))[-1]
+    assert abs(mr.max_eig(A.N, b, iters=200) - want) < 1e-3 * want
+    python = in_python(lambda: mr.max_eig(A.N, b), monkeypatch)
+    assert abs(mr.max_eig(A.N, b) - python) < 1e-5 * python
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_which_proximal_steps_are_compiled(device):
+    b = torch.zeros(16, 32, dtype=torch.complex64, device=device)
+    pool = Pool([b] * 4)
+
+    class Mine(P.L1):
+        def prox(self, v, step):
+            return v
+
+    def compiled(prior, shape=b.shape):
+        return _native.ProxStep(prior, shape, pool, 2, False, 2, 3).native
+
+    for name in ("L1", "joint", "L2", "nonnegative", "low rank", "wavelet"):
+        assert compiled(PRIORS[name](0.1)), name
+    assert compiled(TV["TV"](0.1), (2, 16, 32))
+    for prior in (Mine(0.1), PRIORS["denoiser"](0.1), lambda v, step: v):
+        assert not compiled(prior)
+    assert not compiled(P.LocallyLowRank((-1,), 0.1, block=5))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_an_error_in_a_proximal_step_comes_out(device):
+    A, b = problem(device)
+
+    def fails(v, *step):
+        raise KeyError("mine")
+
+    with pytest.raises(KeyError, match="mine"):
+        mr.fista(A.N, b, fails, step=0.1)
+    with pytest.raises(KeyError, match="mine"):
+        mr.admm(A.N, b, P.ImplicitPrior(fails))
+    with pytest.raises(KeyError, match="mine"):
+        mr.admm(A.N, b, P.L1(0.1), monitor=fails)
+
+
+# --- gradients of the solutions ---------------------------------------------------
+
+
+class Dense:
+    """A transform for double precision, which has no kernels."""
+
+    def __init__(self, G):
+        self.G = matrix(G, "cpu").to(torch.complex128)
+        self.oshape, self.ishape = G.oshape, G.ishape
+
+    def __call__(self, x):
+        return (self.G @ x.flatten()).reshape(self.oshape)
+
+    def H(self, v):  # noqa: N802
+        return (self.G.mH @ v.flatten()).reshape(self.ishape)
+
+    def N(self, x):  # noqa: N802
+        return self.H(self(x))
+
+
+class DoubleTV(P.TotalVariation):
+    def transform(self, shape):
+        return Dense(super().transform(shape))
+
+
+def network(v):
+    parts = torch.view_as_real(v)
+    mixed = torch.stack(
+        [parts[..., 0] + 0.3 * parts[..., 1].roll(1, -1), parts[..., 1]]
+    )
+    return 0.5 * v + 0.2 * torch.complex(*torch.tanh(mixed))  # not a prox
+
+
+DIFFERENTIATED = {
+    **{k: v for k, v in PRIORS.items() if k not in ("wavelet", "denoiser")},
+    "low rank": lambda w: P.LocallyLowRank((-1,), 0.2 * w, block=8, randshift=False),
+    "function": lambda w: lambda v, step: v / (1 + w * step),
+    "network": lambda w: P.ImplicitPrior(lambda v: network(v) / (1 + w)),
+    "TV": lambda w: P.TotalVariation((-2, -1), w),
+}
+
+
+def fista(normal, b, prior):
+    return mr.fista(normal, b, prior, step=0.08, iters=1200)
+
+
+def admm(normal, b, prior):
+    tol = 1e-9 if b.dtype == torch.complex128 else 1e-7
+    how = {"rho": 2.0, "iters": 300, "cg_iters": 50, "cg_tol": tol}
+    return mr.admm(normal, b, prior, **how)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "solver,name",
+    [(fista, k) for k in DIFFERENTIATED if k != "TV"]
+    + [(admm, k) for k in DIFFERENTIATED if k != "function"],
+)
+def test_gradients_of_a_solution(device, solver, name):
+    """Against central differences of the Python loops in double precision."""
+    shape, w0, e = (8, 16), 0.3, 1e-6
+    A, b = problem("cpu", shape)
+    K = matrix(A.N, "cpu").to(torch.complex128)
+    c, db = cplx(*shape, seed=8), cplx(*shape, seed=9)
+    make = DIFFERENTIATED[name]
+    double = (lambda w: DoubleTV((-2, -1), w)) if name == "TV" else make
+
+    def solve(b, w):
+        return solver(lambda v: (K @ v.flatten()).reshape(shape), b, double(w))
+
+    with torch.no_grad():
+        B, D = b.to(K.dtype), db.to(K.dtype)
+        along_b = (solve(B + e * D, w0) - solve(B - e * D, w0)) / (2 * e)
+        along_w = (solve(B, w0 + e) - solve(B, w0 - e)) / (2 * e)
+
+    maps = cplx(3, *shape, seed=1).to(device)
+    A = mr.Sense(maps, mask=(cplx(*shape, seed=2).real > -0.3).to(device))
+    at_b, w = b.to(device).requires_grad_(), torch.tensor(w0, requires_grad=True)
+    x = solver(A.N, at_b, make(w))
+    grads = torch.autograd.grad((c.to(device).conj() * x).sum().real, (at_b, w), allow_unused=True)  # fmt: skip # noqa: E501
+    want = (c.conj() * along_b).sum().real
+    assert abs((grads[0].cpu().conj() * db).sum().real - want) < 1e-3 * abs(want)
+    want = (c.conj() * along_w).sum().real
+    if name != "nonnegative":
+        assert abs(grads[1] - want) < 1e-3 * abs(want)
+    with fwAD.dual_level():
+        dual = fwAD.make_dual(b.to(device), db.to(device))
+        out = fwAD.unpack_dual(solver(A.N, dual, make(w0))).tangent
+        assert rel(out.cpu(), along_b) < 1e-3
+        if name != "nonnegative":
+            dual = fwAD.make_dual(torch.tensor(w0), torch.tensor(1.0))
+            out = fwAD.unpack_dual(solver(A.N, b.to(device), make(dual))).tangent
+            assert rel(out.cpu(), along_w) < 1e-3
+
+
+# --- steps as modules -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["L1", "low rank", "wavelet", "TV", "TV, L1"])
+def test_blocks_repeat_the_solvers(device, name):
+    A, b = problem(device, (16, 32))
+    make = {**PRIORS, **TV}[name]
+
+    def run(block, k=9):
+        state = block.start(A.N, b)
+        for _ in range(k):
+            state = block(state, A.N)
+        return block.output(state)
+
+    options = {"rho": 0.7, "cg_iters": 4}
+    want = mr.admm(A.N, b, make(0.05), iters=9, **options)
+    assert rel(run(mr.ADMMBlock(make(0.05), **options)), want) < 1e-5
+    learned = mr.ADMMBlock(make(0.05), **options)
+    learned.rho.requires_grad_()
+    assert rel(run(learned).detach(), want) < 1e-5
+    if "TV" not in name:
+        prior = make(0.05)._steady()
+        want = mr.fista(A.N, b, prior, step=0.1, iters=9)
+        assert rel(run(mr.FISTABlock(prior, step=0.1)), want) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["ist", "fista", "admm"])
+def test_an_unrolled_network_learns_all_its_parameters(device, kind):
+    A, b = problem(device)
+    net = torch.nn.Conv2d(2, 2, 3, padding=1, device=device)
+
+    def denoise(v):
+        parts = torch.view_as_real(v).permute(2, 0, 1)[None]
+        out = parts + 0.1 * net(parts)
+        return torch.view_as_complex(out[0].permute(1, 2, 0).contiguous())
+
+    class Denoiser(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = net
+
+        def forward(self, v):
+            return denoise(v)
+
+    weight = torch.nn.Parameter(torch.tensor(0.05, device=device))
+    if kind == "admm":
+        priors = [P.ImplicitPrior(Denoiser()), P.TotalVariation((-2, -1), weight)]
+        block = mr.ADMMBlock(priors, rho=0.5)
+        block.rho.requires_grad_()
+        block.alpha.requires_grad_()
+        assert len(list(block.parameters())) == 5
+    else:
+        make = mr.ISTBlock if kind == "ist" else mr.FISTABlock
+        block = make(P.ImplicitPrior(Denoiser()), step=0.1)
+        block.step.requires_grad_()
+        assert len(list(block.parameters())) == 3
+
+    def loss():
+        state = block.start(A.N, b)
+        for _ in range(3):
+            state = block(state, A.N)
+        return block.output(state).abs().square().sum()
+
+    loss().backward()
+    for p in block.parameters():
+        g, kept, e = p.grad, p.detach().clone(), 3e-3
+        d = g / g.abs().max()
+        with torch.no_grad():
+            p.copy_(kept + e * d)
+            up = loss()
+            p.copy_(kept - e * d)
+            down = loss()
+            p.copy_(kept)
+        slope = float((up - down) / (2 * e))
+        assert abs(slope - float((g * d).sum())) < 2e-2 * abs(slope)
+
+
+def test_a_block_can_be_copied():
+    block = mr.ADMMBlock(P.L1(torch.nn.Parameter(torch.tensor(0.1))))
+    other = copy.deepcopy(block)
+    assert len(list(other.parameters())) == len(list(block.parameters())) == 3
+
+
+def test_the_plan_says_where_a_solver_calls_python():
+    A, b = problem("cpu", (16, 32))
+    text = mr.solver_plan(A.N, [P.L1(0.1), PRIORS["denoiser"](0.1)], b)
+    assert "calls Python" in text
+    lines = text.splitlines()
+    assert [line.endswith("in C++") for line in lines[1:]] == [True, True, False]
+    text = mr.solver_plan(A.N, P.TotalVariation((-2, -1), 0.1), b)
+    assert "stays in C++" in text
+    text = mr.solver_plan(lambda v: v, None, b)
+    assert "calls Python" in text and "function" in text
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_arrays_of_a_program_can_be_replaced(device):
+    A, b = problem(device)
+    first, second = (cplx(*b.shape, seed=s).to(device) for s in (1, 2))
+    D = mr.Diagonal(first, b.shape)
+    pool = Pool([torch.zeros_like(b), b.clone(), b.clone(), b.clone()])
+    program = Program(D.N, pool)
+    assert program.native
+    program.rebind(first, second)
+    system = _native.System(ctypes.pointer(program.struct()), None, 0, 0.0, 1.0, -1, 0)
+    _native._launch("cg", pool, ctypes.byref(system), b.numel(), 0, 0.0, 200, 5)
+    assert rel(pool.buffers[0], b / (second.abs() ** 2 + 1)) < 1e-4

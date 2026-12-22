@@ -1,10 +1,16 @@
 """Iterative solvers on compiled operators.
 
-Operator applications are compiled kernels; the vector updates are in-place
-PyTorch operations on the same device.  Scalars stay on the device: nothing
-here reads a value back per iteration (which would make a GPU wait), except
-the stopping tests, which run only when a tolerance is asked for (in ``cg``
-and ``fista`` every ``check`` iterations), and ADMM's residuals.
+The loops are C++ (``runtime/solvers.h``, through ``_native``): they call
+compiled kernels directly and come back to Python only for what has no
+compiled form, which ``solver_plan`` lists.  Scalars stay on the device:
+nothing reads a value back per iteration (which would make a GPU wait),
+except the stopping tests, which run only when a tolerance is asked for (in
+``cg`` and ``fista`` every ``check`` iterations), and ADMM's residuals.  The
+same loops in PyTorch serve double precision, for which there is no module.
+
+All of them are differentiable, by one more run of the same solver
+(``_autograd`` has the rules); that assumes they have converged.  For a few
+fixed iterations, as in unrolled networks, use the steps of ``_blocks``.
 
 ``cg``, ``max_eig``, ``fista`` and ``admm`` follow ``conjgrad``, ``power``,
 ``fista`` (BART ``src/iter/italgos.c``) and ``admm`` (``src/iter/admm.c``), with
@@ -14,18 +20,21 @@ src/tests/test_against_bartorch.py compares the iterates.
 
 from __future__ import annotations
 
-import ctypes
 import math
 from collections.abc import Callable, Sequence
 
 import torch
-import torch.autograd.forward_ad as fwAD
-from torch.autograd.function import once_differentiable
 
-from . import _stream
+from . import _native, _stream
+from ._autograd import (
+    Linearized,
+    ProximalSolution,
+    Solution,
+    plain,
+    recorded,
+    tracked,
+)
 from ._linop import LinearOperator
-from ._native import Program
-from ._runtime import runtime, solver_library
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
 
@@ -66,82 +75,63 @@ def cg(
     no second derivatives.
     """
     moves = torch.is_grad_enabled() and not isinstance(normal, LinearOperator)
-    given = float(lam.detach()) if isinstance(lam, torch.Tensor) else float(lam)
+    given = plain(lam)
     settings = {"iters": iters, "tol": tol, "check": check}
     with torch.no_grad():
         x = _cg(normal, b, given, x0, **settings)
-    if not (moves or _tracked(b) or _tracked(lam)):
+    if not torch.is_grad_enabled():
         return x
     # dx = (N + lam)^-1 (db - dN x - dlam x): the residual at the solution
     # carries every dependence, and the solve is applied to its derivative.
-    source = b
-    if _tracked(lam):
+    source = _source(normal, b, x, moves)
+    if tracked(lam):
         source = source - lam * x
+    if not tracked(source):
+        return x
+    return Solution.apply(source, x, lambda g: cg(normal, g, lam=given, **settings))
+
+
+def _penalised(normal, b, G, rho, x0, settings) -> torch.Tensor:
+    """ADMM's linear system, ``(N + rho sum_j G_j^H G_j) x = b``, differentiable
+    in ``b``, in ``rho`` and in what a function ``normal`` depends on."""
+    moves = torch.is_grad_enabled() and not isinstance(normal, LinearOperator)
+    value, identities = plain(rho), sum(g is None for g in G)
+    terms = [g.N for g in G if g is not None]
+    if isinstance(normal, LinearOperator):
+        system = normal
+        for term in terms:
+            system = system + value * term
+    else:
+
+        def system(v):
+            return sum((value * term(v) for term in terms), start=normal(v))
+
+    def solve(g, start=None):
+        with torch.no_grad():
+            return _cg(system, g, value * identities, start, **settings)
+
+    x = solve(b, x0)
+    if not torch.is_grad_enabled():
+        return x
+    source = _source(normal, b, x, moves)
+    if tracked(rho):
+        source = source - rho * sum((t(x) for t in terms), start=identities * x)
+    return Solution.apply(source, x, solve) if tracked(source) else x
+
+
+def _source(normal, b, x, moves: bool) -> torch.Tensor:
+    """``b``, less what ``normal(x)`` adds to its derivatives at fixed x."""
     if moves:
         image = normal(x)
-        if _tracked(image):
-            source = source - image
-    if not _tracked(source):
-        return x
-    return _Solution.apply(source, x, normal, given, settings)
-
-
-def _tracked(v) -> bool:
-    """Whether a derivative is asked for, backward or forward."""
-    if not isinstance(v, torch.Tensor):
-        return False
-    return v.requires_grad or fwAD.unpack_dual(v).tangent is not None
-
-
-class _Solution(torch.autograd.Function):
-    """``x``, the solution of ``K x = b`` found already, as a function of the
-    residual ``source``, whose derivatives are those of ``b - K x`` at fixed
-    ``x``.  Forward and backward mode are one solve with ``K`` each: it is its
-    own adjoint.  (As in bartorch ``optim/_autograd.py`` and ``_Resolvent`` in
-    ``optim/_blocks.py``, after BART ``src/nlops/norm_inv.c``.)"""
-
-    @staticmethod
-    def forward(ctx, source, x, normal, lam, settings):
-        ctx.solve = lambda g: cg(normal, g, lam=lam, **settings)
-        ctx.real = not source.is_complex()
-        return x.view_as(x)
-
-    @staticmethod
-    @once_differentiable  # x is held fixed above, so no second derivative
-    def backward(ctx, g):
-        w = ctx.solve(g.resolve_conj().contiguous())
-        return (w.real if ctx.real else w), None, None, None, None
-
-    @staticmethod
-    def jvp(ctx, source, *_):
-        return ctx.solve(source.contiguous())
+        if tracked(image):
+            return b - image
+    return b
 
 
 def _cg(normal, b, lam, x0, iters, tol, check) -> torch.Tensor:
     with _stream.reserve(b, 4):  # x, r, p and q
-        lib = solver_library(b.device.type) if b.dtype == torch.complex64 else None
-        if lib is None:
-            return _cg_in_python(normal, b, lam, x0, iters, tol, check)
-        x = torch.zeros_like(b, memory_format=torch.contiguous_format)
-        if x0 is not None:
-            x.copy_(x0)
-        r = b.detach().clone(memory_format=torch.contiguous_format)
-        program = Program(normal, [x, r, torch.empty_like(r), torch.empty_like(r)])
-        stop = -1.0
-        if tol > 0:
-            stop = (tol * float(torch.linalg.vector_norm(b))) ** 2
-        c = program.struct()
-        args = (ctypes.byref(c), x.numel(), int(x0 is not None))
-        args += (lam, stop, iters, max(check, 1))
-        if b.device.type == "cpu":
-            program.finish(lib.mrlang_cpu_cg(*args, torch.get_num_threads()))
-        else:
-            with torch.cuda.device(b.device):
-                runtime("cuda").mrlang_cuda_clear_error()
-                scalars = torch.empty(768, dtype=torch.float64, device=b.device)
-                stream = torch.cuda.current_stream().cuda_stream
-                program.finish(lib.mrlang_cuda_cg(*args, scalars.data_ptr(), stream))
-        return x
+        solve = _cg_in_python if _native.library(b) is None else _native.cg
+        return solve(normal, b, lam, x0, iters, tol, check)
 
 
 def _cg_in_python(normal, b, lam, x0, iters, tol, check):
@@ -176,6 +166,18 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check):
     return x
 
 
+def solver_plan(normal: Operator, priors, like: torch.Tensor) -> str:
+    """What ``cg`` (``priors=None``), ``fista`` or ``admm`` will run for data
+    like ``like``: which operators and proximal steps the C++ loop calls
+    directly, and for which it comes back to Python, and why."""
+    if priors is None:
+        priors = []
+    elif hasattr(priors, "prox") or callable(priors):
+        priors = [priors]
+    with _stream.reserve(like, 2 + 2 * len(priors) + 2), torch.no_grad():
+        return _native.describe(normal, priors, like)
+
+
 def max_eig(
     normal: Operator, like: torch.Tensor, iters: int = 30, seed: int = 0
 ) -> float:
@@ -188,7 +190,9 @@ def max_eig(
         .to(like.device)
         .to(like.dtype)
     )
-    with _stream.reserve(like, 2):  # the vector and its image
+    with _stream.reserve(like, 2), torch.no_grad():  # the vector and its image
+        if _native.library(like) is not None:
+            return _native.power(normal, x, iters)
         value = torch.linalg.vector_norm(x)
         for _ in range(iters):
             x.div_(value)
@@ -200,11 +204,18 @@ def max_eig(
 def soft_threshold(
     x: torch.Tensor, t: float, joint_axes: tuple[int, ...] = ()
 ) -> torch.Tensor:
-    """In place: shrink the magnitude of every (complex) entry by ``t``; the
-    proximal operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share
-    one magnitude, their 2-norm, and are shrunk together."""
+    """Shrink the magnitude of every (complex) entry by ``t``: the proximal
+    operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share one
+    magnitude, their 2-norm, and are shrunk together.  Works in place, unless
+    it is recorded for a gradient."""
     if t <= 0:
         return x
+    if recorded(x, t):
+        t = torch.as_tensor(t, dtype=x.real.dtype, device=x.device)
+        size = x.abs()
+        if joint_axes:
+            size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
+        return x * (1.0 - t / torch.maximum(size, t))
     if joint_axes:
         size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
     else:
@@ -217,23 +228,19 @@ def soft_threshold(
 def _nothing_to_solve(b: torch.Tensor) -> bool:
     """BART's ``checkeps``: True for data that is zero, where the start is
     returned as it is; an error for data that is not finite."""
-    size = float(torch.linalg.vector_norm(b))
+    size = float(torch.linalg.vector_norm(b.detach()))
     if not math.isfinite(size):
         raise ValueError("the right-hand side has infinite or undefined values")
     return size == 0.0
 
 
-def _prox_of(prior, shape) -> Callable[[torch.Tensor, float], torch.Tensor]:
-    """The proximal function of a prior on the image itself, or a proximal
-    function as it is."""
-    if not hasattr(prior, "prox"):
-        return prior
-    if prior.transform(shape) is not None:
+def _check_untransformed(prior, shape) -> None:
+    """Proximal gradient steps take a prior on the image itself."""
+    if hasattr(prior, "prox") and prior.transform(shape) is not None:
         raise ValueError(
             f"{prior!r} acts on a transform of the image, which proximal gradient steps "  # noqa: E501
             "cannot use: solve with mr.admm"
         )
-    return prior.prox
 
 
 def fista(
@@ -268,21 +275,123 @@ def fista(
     - ``hogwild``: halve the step after 10 iterations, 20 more, 40 more, ...
     - ``monitor(i, x)`` is called after every iteration; it must not change
       ``x``.
+
+    The result is differentiable, backward and forward, in ``b``, in a
+    prior's weight, and in what a function ``normal`` or a prior of one's own
+    depends on.  The gradient is that of the converged solution and takes one
+    more run of as many iterations; no iterates are stored.  For the gradient
+    of a few iterations as they were run, use ``mr.FISTABlock``.  While
+    gradients are enabled, a function is applied once more at the solution, to
+    see whether it depends on something that needs one.
     """
     if not 0.0 < continuation <= 1.0:
         raise ValueError("continuation is a fraction, above 0 and at most 1")
-    prox = _prox_of(prior, tuple(b.shape))
+    _check_untransformed(prior, tuple(b.shape))
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
-    with _stream.reserve(b, 4):  # x, z, the gradient and the prox's temporary
+    recording = torch.is_grad_enabled()
+    # x, z, the gradient and the prox's temporary
+    with _stream.reserve(b, 4), torch.no_grad():
         if step is None:
             step = 0.95 / max_eig(normal, b)
-        x = torch.zeros_like(b) if x0 is None else x0.clone()
-        stop = tol * float(torch.linalg.vector_norm(b)) if tol > 0 else None
         steps = _steps(step, iters, continuation, hogwild)
-        if steps and x0 is not None:  # BART's first prox; a zero start stays zero
-            x = prox(x, steps[0][1])
-        return _fista(normal, b, prox, x, steps, stop, check, pqr, monitor)
+        how = {"tol": tol, "check": check, "pqr": pqr}
+        x = _run_fista(normal, b, prior, x0, steps, monitor=monitor, **how)
+    if not recording or not steps:
+        return x
+    last = steps[-1][1] / steps[-1][0]  # what continuation made of the weight
+    return _fista_solution(x, normal, b, prior, step, step * last, iters, pqr)
+
+
+def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None):
+    if _native.library(b) is not None:
+        return _native.fista(normal, b, prior, x0, steps, tol, check, pqr, monitor)[0]
+    prox = getattr(prior, "prox", prior)
+    x = torch.zeros_like(b) if x0 is None else x0.clone()
+    stop = tol * float(torch.linalg.vector_norm(b)) if tol > 0 else None
+    if steps and x0 is not None:  # BART's first prox; a zero start stays zero
+        x = prox(x, steps[0][1])
+    return _fista(normal, b, prox, x, steps, stop, check, pqr, monitor)
+
+
+def _library_prior(prior) -> bool:
+    """Whether everything a derivative can reach is in the prior's weight."""
+    from .priors import Prior
+
+    known = type(prior).__module__ == Prior.__module__
+    return known and not hasattr(prior, "denoiser")
+
+
+def _linear_prox(prior, prox, point, joint_axes=None):
+    """The derivative of a proximal step at ``point``, twice: what a solver
+    takes in its place for the gradient, and for forward mode."""
+    from . import priors as P
+
+    if type(prior) in (P.L1, P.TotalVariation):
+        joint = prior.joint_axes
+        if type(prior) is P.TotalVariation:
+            joint = prior._joint(point.dim())
+        native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
+        return native, native.prox
+    found = Linearized(prox, point, symmetric=_library_prior(prior))
+    return found.adjoint, found.tangent
+
+
+def _parameters(prior, prox, point):
+    """The proximal step at a fixed ``point``, where it depends on something
+    that is differentiated; None otherwise."""
+    if _library_prior(prior) and not tracked(getattr(prior, "weight", None)):
+        return None
+    p = prox(point().clone())
+    return p if tracked(p) else None
+
+
+def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
+    """``x`` with the derivatives of FISTA's fixed point (``_autograd``)."""
+    if hasattr(prior, "_steady"):
+        prior = prior._steady()
+    prox = getattr(prior, "prox", prior)
+    moves = not isinstance(normal, LinearOperator)
+    source = _source(normal, b, x, moves)
+    x = x.detach()
+
+    @torch.no_grad()
+    def point():
+        return x - step * (normal(x) - b.detach())
+
+    def at(v):
+        return prox(v, shrink)
+
+    p = _parameters(prior, at, point)
+    if p is None and not tracked(source):
+        return x
+    back, ahead = _linear_prox(prior, at, point())
+    steps = [(step, shrink)] * iters
+
+    @torch.no_grad()
+    def adjoint(g):
+        # y = D^T (y - s (N y - g / s)), and w = g + y - s N y is the gradient
+        # of the proximal step's value.
+        with _stream.reserve(g, 4):
+            y = _run_fista(normal, g / step, back, None, steps, pqr=pqr)
+        w = None if p is None else g + y - step * normal(y)
+        return step * y, () if p is None else (w,)
+
+    @torch.no_grad()
+    def tangent(db, dp):
+        moved = dp[0] if dp else None
+
+        def linear(v, t):
+            v = ahead(v, t)
+            return v if moved is None else v + moved
+
+        db = torch.zeros_like(x) if db is None else db.contiguous()
+        with _stream.reserve(x, 4):
+            return _run_fista(normal, db, linear, None, steps, pqr=pqr)
+
+    return ProximalSolution.apply(
+        x, adjoint, tangent, source, *([] if p is None else [p])
+    )
 
 
 def _steps(step, iters, continuation, hogwild) -> list[tuple[float, float]]:
@@ -379,8 +488,14 @@ def admm(
     - ``monitor(i, x)`` is called after every iteration; it must not change
       ``x``.
 
-    The residuals cost two more adjoints ``G_j^H`` per iteration and are only
+    The residuals cost one more adjoint ``G_j^H`` per iteration and are only
     computed for ``abstol``, ``reltol`` or ``dynamic_rho``.
+
+    The result is differentiable, backward and forward, in ``b``, in a
+    prior's weight, and in what a function ``normal`` or a prior of one's own
+    depends on.  The gradient is that of the converged solution and takes one
+    more run of as many iterations; no iterates are stored.  For the gradient
+    of a few iterations as they were run, use ``mr.ADMMBlock``.
     """
     priors = [priors] if hasattr(priors, "prox") else list(priors)
     if not priors:
@@ -401,28 +516,110 @@ def admm(
         abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
     )
     G = [p.transform(tuple(b.shape)) for p in priors]
-    # x and the right-hand side; z and u of every prior; v, one at a time.
+    # x, the residual of the linear system and z and u of every prior; then
+    # what the linear solve and the priors take turns to use.
     sizes = [b.numel() if g is None else math.prod(g.oshape) for g in G]
-    vectors = 2 + (2 * sum(sizes) + max(sizes)) / max(b.numel(), 1)
-    if balance.wanted:  # G x and the change of z, one at a time; two sums
-        vectors += 2 + 2 * max(sizes) / max(b.numel(), 1)
-    with _stream.reserve(b, vectors):
-        x = None if x0 is None else x0.clone()
-        inner = {"iters": cg_iters, "tol": cg_tol, "check": 1}
-        return _admm(
-            normal,
-            b,
-            priors,
-            G,
-            rhos,
-            iters,
-            inner,
-            x,
-            alpha,
-            balance,
-            hogwild,
-            monitor,
+    linear = [n for n, g in zip(sizes, G, strict=True) if g is not None]
+    unit = max(b.numel(), 1)
+    vectors = 2 + 2 * sum(sizes) / unit + (3 if linear else 2)
+    if balance.wanted:  # G^H z and G^H u; and G x, in the shared memory
+        vectors += 2 + max(0, max(linear, default=0) / unit - 3)
+    inner = {"iters": cg_iters, "tol": cg_tol, "check": 1}
+    recording = torch.is_grad_enabled()
+    how = {"iters": iters, "inner": inner, "alpha": alpha}
+    with _stream.reserve(b, vectors), torch.no_grad():
+        x, u, rho = _run_admm(
+            normal, b, priors, G, rhos, x0, balance, hogwild, monitor, **how
         )
+    if not recording or not iters:
+        return x
+    return _admm_solution(x, u, rho, normal, b, priors, G, vectors, how)
+
+
+def _run_admm(
+    normal,
+    b,
+    priors,
+    G,
+    rhos,
+    x0=None,
+    balance=None,
+    hogwild=False,
+    monitor=None,
+    *,
+    iters,
+    inner,
+    alpha,
+):
+    """The image, the scaled duals and the last ``rho``."""
+    balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
+    run = _admm if _native.library(b) is None else _native.admm
+    return run(
+        normal,
+        b,
+        priors,
+        G,
+        rhos,
+        iters,
+        inner,
+        x0,
+        alpha,
+        balance,
+        hogwild,
+        monitor,
+    )
+
+
+def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
+    """``x`` with the derivatives of ADMM's fixed point (``_autograd``)."""
+    moves = not isinstance(normal, LinearOperator)
+    source = _source(normal, b, x, moves)
+    x = x.detach()
+    parts, p = [], []
+    for g, prior, dual in zip(G, priors, u, strict=True):
+        prior = prior._steady() if hasattr(prior, "_steady") else prior
+
+        def at(v, prox=prior.prox):
+            return prox(v, 1.0 / rho)
+
+        def point(g=g, dual=dual):
+            with torch.no_grad():
+                return (x if g is None else g(x)) + dual
+
+        p.append(_parameters(prior, at, point))
+        parts.append((prior, at, point))
+    given = [i for i, v in enumerate(p) if v is not None]
+    if not given and not tracked(source):
+        return x
+    linear = [_linear_prox(prior, at, point()) for prior, at, point in parts]
+
+    @torch.no_grad()
+    def adjoint(g):
+        with _stream.reserve(g, vectors):
+            back = [pair[0] for pair in linear]
+            w, duals, _ = _run_admm(normal, g, back, G, [rho], **how)
+        # The gradient of prox j's value is rho (G_j w + u_j), its argument.
+        return w, [
+            (duals[i] + (w if G[i] is None else G[i](w))).mul_(rho) for i in given
+        ]
+
+    @torch.no_grad()
+    def tangent(db, dp):
+        moved = dict(zip(given, dp, strict=True))
+
+        def ahead(i):
+            def prox(v, t):
+                v = linear[i][1](v, t)
+                return v if moved.get(i) is None else v + moved[i]
+
+            return prox
+
+        db = torch.zeros_like(x) if db is None else db.contiguous()
+        with _stream.reserve(x, vectors):
+            steps = [ahead(i) for i in range(len(G))]
+            return _run_admm(normal, db, steps, G, [rho], **how)[0]
+
+    return ProximalSolution.apply(x, adjoint, tangent, source, *[p[i] for i in given])
 
 
 class _Balance:
@@ -458,9 +655,12 @@ class _Balance:
 
 
 def _admm(
-    normal, b, priors, G, rhos, iters, inner, x, alpha, balance, hogwild, monitor
+    normal, b, priors, G, rhos, iters, inner, x0, alpha, balance, hogwild, monitor
 ):
+    """The same loop in PyTorch, as `_cg_in_python`."""
     rho = rhos[0]
+    x = None if x0 is None else x0.clone()
+    prox = [getattr(p, "prox", p) for p in priors]
     identities = sum(g is None for g in G)
 
     def system(v: torch.Tensor) -> torch.Tensor:
@@ -488,9 +688,9 @@ def _admm(
             z.append(transformed(g, x))
             u.append(torch.zeros_like(z[-1]))
     else:  # `do_warmstart`
-        for g, p in zip(G, priors, strict=True):
+        for g, p in zip(G, prox, strict=True):
             v = transformed(g, x)
-            z.append(p.prox(v.clone(), 1.0 / rho))
+            z.append(p(v.clone(), 1.0 / rho))
             u.append(v.sub_(z[-1]))
     real = 2 if b.is_complex() else 1
     m, n = real * sum(v.numel() for v in z), real * b.numel()
@@ -513,7 +713,7 @@ def _admm(
         if balance.wanted:
             change, duals = torch.zeros_like(b), torch.zeros_like(b)
             r2 = x2 = z2 = 0.0
-        for j, (g, p) in enumerate(zip(G, priors, strict=True)):
+        for j, (g, p) in enumerate(zip(G, prox, strict=True)):
             v = transformed(g, x)
             if balance.wanted:
                 r = v.clone()
@@ -522,10 +722,10 @@ def _admm(
                 v.mul_(alpha).add_(z[j], alpha=1.0 - alpha)
             v.add_(u[j])  # G x, relaxed, + u
             if not balance.wanted:
-                z[j] = p.prox(z[j].copy_(v), 1.0 / rho)
+                z[j] = p(z[j].copy_(v), 1.0 / rho)
                 u[j] = v.sub_(z[j])
                 continue
-            old, z[j] = z[j], p.prox(v.clone(), 1.0 / rho)
+            old, z[j] = z[j], p(v.clone(), 1.0 / rho)
             u[j] = v.sub_(z[j])
             r2 = r2 + norm(r.sub_(z[j])) ** 2
             z2 = z2 + norm(z[j]) ** 2
@@ -552,4 +752,4 @@ def _admm(
             rho *= factor
             for uj in u:
                 uj.mul_(1.0 / factor)
-    return x
+    return x, u, rho

@@ -12,7 +12,9 @@ import math
 from collections.abc import Callable, Sequence
 
 import torch
+from torch.autograd.function import once_differentiable
 
+from ._autograd import recorded
 from ._linop import Dwt, _Compose
 from ._runtime import low_rank_library
 from ._torchop import TorchOp
@@ -233,19 +235,124 @@ _BLOCKS_AT_ONCE = 256
 
 def _shrink(mats: torch.Tensor, t: float) -> torch.Tensor:
     """``mats`` (.., m, n) with their singular values shrunk by ``t``."""
+    return _spectrum(mats, t)[0]
+
+
+def _spectrum(mats: torch.Tensor, t: float):
+    """The shrunk matrices, and what their derivative needs: the eigenvalues
+    and vectors of the smaller Gram matrix, and whether that is M M^H."""
     wide = mats.shape[-2] <= mats.shape[-1]
     gram = mats @ mats.mH if wide else mats.mH @ mats
     values, vectors = torch.linalg.eigh(gram)
     s = values.clamp(min=0).sqrt()
     keep = 1.0 - t / s.clamp(min=t)  # max(s - t, 0) / s
     shrink = (vectors * keep[..., None, :].to(vectors.dtype)) @ vectors.mH
-    return shrink @ mats if wide else mats @ shrink
+    return (shrink @ mats if wide else mats @ shrink), s, vectors, wide
+
+
+class _SpectralShrink(torch.autograd.Function):
+    """``_shrink``, with the derivative of ``f(M M^H) M`` for ``f(s^2) =
+    max(1 - t / s, 0)``.  The derivative of a matrix function is written with
+    divided differences of ``f``, which stay finite where singular values
+    coincide or vanish; those of single eigenvectors, which automatic
+    differentiation of ``eigh`` uses, do not.  (Daleckii and Krein's formula;
+    neither BART nor bartorch differentiates this prior.)"""
+
+    @staticmethod
+    def forward(ctx, mats, t):
+        out, s, V, wide = _spectrum(mats, float(t))
+        ctx.save_for_backward(mats, s, V)
+        ctx.t, ctx.wide = float(t), wide
+        ctx.save_for_forward(mats, s, V)
+        ctx.set_materialize_grads(False)
+        return out
+
+    @staticmethod
+    def _differences(s: torch.Tensor, t: float) -> torch.Tensor:
+        """(f(a^2) - f(b^2)) / (a^2 - b^2) for every pair, and f' on the
+        diagonal, in a form without cancellation."""
+        a, b = s[..., :, None], s[..., None, :]
+        on_a, on_b = a > t, b > t
+        high, low = torch.maximum(a, b), torch.minimum(a, b)
+        both = t / (a * b * (a + b)).clamp(min=torch.finfo(s.dtype).tiny)
+        gap = (high.square() - low.square()).clamp(min=torch.finfo(s.dtype).tiny)
+        one = (1.0 - t / high.clamp(min=t)) / gap
+        return torch.where(on_a & on_b, both, torch.where(on_a | on_b, one, 0.0))
+
+    @classmethod
+    def _apply_derivative(cls, m, s, V, wide, t, dm, dt):
+        """The derivative along ``dm`` and ``dt``; self-adjoint in ``dm``."""
+        if not wide:  # f(M M^H) M = (f(M^H M) M^H)^H
+            out = cls._apply_derivative(m.mH, s, V, True, t, None if dm is None else dm.mH, dt)  # fmt: skip # noqa: E501
+            return out.mH
+        out = 0.0
+        if dm is not None:
+            keep = (1.0 - t / s.clamp(min=t))[..., None].to(V.dtype)
+            half = V.mH @ dm @ m.mH @ V
+            inner = cls._differences(s, t).to(V.dtype) * (half + half.mH)
+            out = V @ (keep * (V.mH @ dm) + inner @ (V.mH @ m))
+        if dt is not None:
+            slope = torch.where(s > t, -1.0 / s.clamp(min=t), 0.0)[..., None]
+            out = out + V @ (dt * slope.to(V.dtype) * (V.mH @ m))
+        return out
+
+    @classmethod
+    @once_differentiable
+    def backward(cls, ctx, g):
+        if g is None:
+            return None, None
+        m, s, V = ctx.saved_tensors
+        dm = dt = None
+        if ctx.needs_input_grad[0]:
+            dm = cls._apply_derivative(m, s, V, ctx.wide, ctx.t, g, None)
+        if ctx.needs_input_grad[1]:
+            along = cls._apply_derivative(m, s, V, ctx.wide, ctx.t, None, 1.0)
+            dt = (g.conj() * along).sum().real
+        return dm, dt
+
+    @classmethod
+    def jvp(cls, ctx, dm, dt):
+        m, s, V = ctx.saved_tensors
+        return cls._apply_derivative(m, s, V, ctx.wide, ctx.t, dm, dt)
 
 
 # Sides of the matrices the compiled module takes: what fits in a card's
 # shared memory; on the CPU, where it beats LAPACK (measured on 4 cores: twice
 # as fast for 5x5, three times slower for 20x20).
 _COMPILED_UP_TO = {"cuda": 48, "cpu": 8}
+
+
+def _low_rank_table(
+    shape, kind, block, axes, joint_axes, strides=None, shifts=None
+) -> ctypes.Array | None:
+    """The compiled shrinkage's description of an array: for every axis its
+    role (0 independent, 1 joint, 2 cut into blocks), size, stride and shift.
+    None where that module does not apply."""
+    rank = len(shape)
+    if kind not in _COMPILED_UP_TO or not math.prod(shape):
+        return None
+    if strides is None:  # contiguous
+        strides = [math.prod(shape[a + 1 :]) for a in range(rank)]
+    axes = [a % rank for a in axes]
+    if not isinstance(block, int):
+        if len(set(block)) != 1:  # blocks that are not cubes
+            return None
+        block = block[0]
+    if joint_axes is None:
+        joint = [a for a in range(rank) if a not in axes]
+    else:
+        joint = [a % rank for a in joint_axes]
+    side = min(math.prod(shape[a] for a in joint), block ** len(axes))
+    if side > _COMPILED_UP_TO[kind] or any(shape[a] % block for a in axes):
+        return None
+    if low_rank_library(kind) is None:
+        return None
+    rows = []
+    for a in range(rank):
+        group = 2 if a in axes else 1 if a in joint else 0
+        shift = shifts[axes.index(a)] if shifts and a in axes else 0
+        rows += [group, shape[a], strides[a], shift]
+    return (ctypes.c_int64 * len(rows))(*rows)
 
 
 def _shrink_in_place(
@@ -263,32 +370,15 @@ def _shrink_in_place(
     if (
         x.dtype != torch.complex64
         or x.is_conj()
-        or kind not in _COMPILED_UP_TO
         or (torch.is_grad_enabled() and x.requires_grad)
-        or not x.numel()
         or 0 in x.stride()  # expanded: entries share memory
     ):
         return False
-    axes = [a % rank for a in axes]
-    if not isinstance(block, int):
-        if len(set(block)) != 1:  # blocks that are not cubes
-            return False
-        block = block[0]
-    joint = None if joint_axes is None else [a % rank for a in joint_axes]
-    if joint is None:
-        joint = [a for a in range(rank) if a not in axes]
-    side = min(math.prod(x.shape[a] for a in joint), block ** len(axes))
-    if side > _COMPILED_UP_TO[kind] or any(x.shape[a] % block for a in axes):
+    table = _low_rank_table(x.shape, kind, block, axes, joint_axes, x.stride(), shifts)
+    if table is None:
         return False
     lib = low_rank_library(kind)
-    if lib is None:
-        return False
-    rows = []
-    for a in range(rank):
-        group = 2 if a in axes else 1 if a in joint else 0
-        shift = shifts[axes.index(a)] if shifts and a in axes else 0
-        rows += [group, x.shape[a], x.stride(a), shift]
-    table = (ctypes.c_int64 * len(rows))(*rows)
+    block = block if isinstance(block, int) else block[0]
     if kind == "cpu":
         last = torch.get_num_threads()
         error = lib.mrlang_cpu_low_rank(x.data_ptr(), rank, table, block, t, last)
@@ -319,8 +409,9 @@ def low_rank_threshold(
     are taken a few hundred at a time, so the workspace does not grow with
     the image.  Small matrices go to a compiled module that needs none.
     """
-    if t > 0:
-        out = x.detach().clone() if not x.requires_grad else x
+    tracked = recorded(x, t)
+    if t > 0 and not tracked:
+        out = x.detach().clone()
         if _shrink_in_place(out, t, block, axes, joint_axes):
             return out
         del out
@@ -328,8 +419,10 @@ def low_rank_threshold(
     if t <= 0:
         return back(mats)
     parts = mats.reshape(-1, *mats.shape[-2:]).split(_BLOCKS_AT_ONCE)
-    tracked = torch.is_grad_enabled() and x.requires_grad
-    if tracked or mats.data_ptr() == x.data_ptr():  # or cut without a copy
+    if tracked:
+        limit = t if isinstance(t, torch.Tensor) else x.real.new_tensor(t)
+        return back(torch.cat([_SpectralShrink.apply(p, limit) for p in parts]))
+    if mats.data_ptr() == x.data_ptr():  # cut without a copy
         return back(torch.cat([_shrink(p, t) for p in parts]))
     for p in parts:  # in the storage of the cut blocks
         p.copy_(_shrink(p, t))

@@ -10,17 +10,21 @@ proximal function::
 
 Names and arguments follow bartorch's, and a weight means the same; the
 classes note where results differ, and src/tests/test_against_bartorch.py
-compares them where bartorch is installed.  Any object with ``prox(v, step)``
-and ``transform(shape)`` can be used, so a prior of one's own is a small class.
+compares them where bartorch is installed.  A weight may be a scalar tensor
+that requires a gradient, and every proximal step is differentiable.  Any
+object with ``prox(v, step)`` and ``transform(shape)`` can be used, so a prior
+of one's own is a small class.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable, Sequence
 
 import torch
 
+from ._autograd import recorded
 from ._linop import Gradient, LinearOperator
 from ._priors import Wavelet as _WaveletTransform
 from ._priors import _shrink_in_place, low_rank_threshold, singular_values
@@ -42,6 +46,11 @@ def _axes(axes: int | Sequence[int] | None) -> tuple[int, ...]:
     return () if axes is None else (axes,) if isinstance(axes, int) else tuple(axes)
 
 
+def _weight(w: float | torch.Tensor) -> float | torch.Tensor:
+    """A weight: a number, or a real scalar tensor to be differentiated in."""
+    return w if isinstance(w, torch.Tensor) else float(w)
+
+
 def _magnitude(x: torch.Tensor, joint_axes: tuple[int, ...]) -> torch.Tensor:
     if joint_axes:
         return torch.linalg.vector_norm(x, dim=joint_axes)
@@ -61,6 +70,15 @@ class Prior:
         and return it."""
         raise NotImplementedError
 
+    def _steady(self) -> Prior:
+        """This prior without random shifts: the map to differentiate where
+        the solution, not one application, is differentiated."""
+        if not getattr(self, "randshift", False):
+            return self
+        other = copy.copy(self)
+        other.randshift = False
+        return other
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         """The value ``g(G x)``, as a real scalar tensor."""
         raise NotImplementedError
@@ -75,8 +93,10 @@ class L1(Prior):
     """``weight * ||x||_1``.  Entries along ``joint_axes`` are kept or
     shrunk together, as one 2-norm."""
 
-    def __init__(self, weight: float, joint_axes: int | Sequence[int] = ()) -> None:
-        self.weight = float(weight)
+    def __init__(
+        self, weight: float | torch.Tensor, joint_axes: int | Sequence[int] = ()
+    ) -> None:
+        self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
 
     def prox(self, v, step):
@@ -89,11 +109,12 @@ class L1(Prior):
 class L2(Prior):
     """``weight / 2 * ||x||^2`` (Tikhonov)."""
 
-    def __init__(self, weight: float) -> None:
-        self.weight = float(weight)
+    def __init__(self, weight: float | torch.Tensor) -> None:
+        self.weight = _weight(weight)
 
     def prox(self, v, step):
-        return v.mul_(1.0 / (1.0 + self.weight * step))
+        scale = 1.0 / (1.0 + self.weight * step)
+        return v * scale if recorded(v, self.weight, step) else v.mul_(scale)
 
     def __call__(self, x):
         return 0.5 * self.weight * torch.linalg.vector_norm(x) ** 2
@@ -124,7 +145,7 @@ class Wavelet(Prior):
     def __init__(
         self,
         axes: int | Sequence[int],
-        weight: float,
+        weight: float | torch.Tensor,
         joint_axes: int | Sequence[int] = (),
         *,
         family: str = "dau2",
@@ -133,7 +154,7 @@ class Wavelet(Prior):
         seed: int = 0,
     ) -> None:
         self.axes = _axes(axes)
-        self.weight = float(weight)
+        self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
         self.family, self.levels, self.randshift = family, levels, bool(randshift)
         self._generator = torch.Generator().manual_seed(seed)
@@ -158,11 +179,16 @@ class Wavelet(Prior):
             self._transforms[shape] = _WaveletTransform(shape, self.axes, levels, name)
         return self._transforms[shape]
 
+    def _shifts(self, W) -> list[int]:
+        """The next random shift of the image, along each of ``axes``."""
+        n = (len(self.axes),)
+        return torch.randint(0, 2**W.levels, n, generator=self._generator).tolist()
+
     def prox(self, v, step):
         W = self.wavelet(v.shape)
         shifts = None
         if self.randshift:
-            shifts = torch.randint(0, 2**W.levels, (len(self.axes),), generator=self._generator).tolist()  # fmt: skip # noqa: E501
+            shifts = self._shifts(W)
             v = torch.roll(v, shifts, self.axes)
         c = soft_threshold(W(v), self.weight * step, self.joint_axes)
         del v
@@ -187,13 +213,13 @@ class TotalVariation(Prior):
     def __init__(
         self,
         axes: int | Sequence[int],
-        weight: float,
+        weight: float | torch.Tensor,
         joint_axes: int | Sequence[int] = (),
         *,
         isotropic: bool = True,
     ) -> None:
         self.axes = _axes(axes)
-        self.weight = float(weight)
+        self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
         self.isotropic = bool(isotropic)
 
@@ -238,7 +264,7 @@ class LocallyLowRank(Prior):
     def __init__(
         self,
         axes: int | Sequence[int],
-        weight: float,
+        weight: float | torch.Tensor,
         joint_axes: int | Sequence[int] | None = None,
         *,
         block: int = 8,
@@ -247,7 +273,7 @@ class LocallyLowRank(Prior):
         seed: int = 0,
     ) -> None:
         self.axes = _axes(axes)
-        self.weight = float(weight)
+        self.weight = _weight(weight)
         self.joint_axes = None if joint_axes is None else _axes(joint_axes)
         self.block, self.randshift = int(block), bool(randshift)
         self.scaled = bool(scaled)
@@ -272,6 +298,10 @@ class LocallyLowRank(Prior):
         width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
         return block, sizes, self.weight * width
 
+    def _shifts(self, block: Sequence[int]) -> list[int]:
+        """The next random shift of the grid of blocks, along each of ``axes``."""
+        return [int(torch.randint(0, b, (), generator=self._generator)) for b in block]
+
     def _extended(self, x: torch.Tensor, sizes: Sequence[int]) -> torch.Tensor:
         for a, size in zip(self.axes, sizes, strict=True):
             if size > x.shape[a]:
@@ -284,11 +314,13 @@ class LocallyLowRank(Prior):
         v = self._extended(v, sizes)
         shifts = None
         if self.randshift:
-            shifts = [
-                int(torch.randint(0, b, (), generator=self._generator)) for b in block
-            ]
-        if t > 0 and _shrink_in_place(
-            v, t, block, self.axes, self.joint_axes, shifts and [-s for s in shifts]
+            shifts = self._shifts(block)
+        if (
+            t > 0
+            and not recorded(v, t)
+            and _shrink_in_place(
+                v, t, block, self.axes, self.joint_axes, shifts and [-s for s in shifts]
+            )
         ):
             out = v
         else:
@@ -309,11 +341,40 @@ class LocallyLowRank(Prior):
         return weight * s.sum()
 
 
+class Tangent(Prior):
+    """The derivative of soft thresholding at ``point``, in the place of the
+    proximal step it is the derivative of: what a solver runs with when it
+    solves for a gradient.  Not a prior by itself."""
+
+    def __init__(
+        self, point: torch.Tensor, weight: float | torch.Tensor, joint_axes=()
+    ) -> None:
+        self.point, self.weight, self.joint_axes = point, float(weight), joint_axes
+
+    def prox(self, v, step):
+        """(1 - c) v + c p <p, v> / |p|^2 where |p| exceeds the threshold t,
+        with c = t / |p|, and zero elsewhere."""
+        p, t = self.point, self.weight * step
+        inner = (p.real * v.real + p.imag * v.imag) if p.is_complex() else p * v
+        square = p.abs().square()
+        if self.joint_axes:
+            inner = inner.sum(self.joint_axes, keepdim=True)
+            square = square.sum(self.joint_axes, keepdim=True)
+        size = square.sqrt()
+        c = torch.where(size > t, t / size, 1.0)
+        along = torch.where(size > t, c * inner / square, 0.0)
+        return (1 - c) * v + along * p
+
+
 class NonNegative(Prior):
     """The real and the imaginary part are each at least zero."""
 
     def prox(self, v, step):
-        (torch.view_as_real(v) if v.is_complex() else v).clamp_(min=0)
+        parts = torch.view_as_real(v) if v.is_complex() else v
+        if recorded(v):
+            parts = parts.clamp(min=0)
+            return torch.view_as_complex(parts) if v.is_complex() else parts
+        parts.clamp_(min=0)
         return v
 
     def __call__(self, x):

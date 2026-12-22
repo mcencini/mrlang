@@ -297,6 +297,11 @@ class _Apply(torch.autograd.Function):
         # PyTorch's convention is A^H applied to the gradient with respect to y.
         return _Apply.apply(grad, ctx.op.H), None
 
+    @staticmethod
+    def jvp(ctx, tangent, _):
+        # A linear operator is its own derivative.
+        return None if tangent is None else _Apply.apply(tangent, ctx.op)
+
 
 def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     if tuple(x.shape) != tuple(op.ishape):

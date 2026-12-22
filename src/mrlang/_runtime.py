@@ -207,12 +207,18 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
                 )
             lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
             i64, f64, ptr = ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
-            fn = getattr(lib, f"mrlang_{kind}_cg")
-            fn.restype = i64
-            fn.argtypes = [ptr, i64, ctypes.c_int, f64, f64, i64, i64]
-            fn.argtypes += [ctypes.c_int] if kind == "cpu" else [ptr, ptr]
+            where = [ctypes.c_int] if kind == "cpu" else [ptr, ptr]
+            for name, result, args in (
+                ("cg", i64, [ptr, i64, ctypes.c_int, f64, i64, i64]),
+                ("power", f64, [ptr, i64, i64]),
+                ("fista", i64, [ptr]),
+                ("admm", i64, [ptr]),
+            ):
+                fn = getattr(lib, f"mrlang_{kind}_{name}")
+                fn.restype, fn.argtypes = result, args + where
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
+                lib.mrlang_cuda_solver_scalars.restype = i64
         _SOLVERS[kind] = lib
     return _SOLVERS[kind]
 

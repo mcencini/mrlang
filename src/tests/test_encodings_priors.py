@@ -317,7 +317,8 @@ def test_solvers_take_priors(device):
         calls.append(sigma)
         return mr.soft_threshold(x, 0.0)
 
-    mr.fista(A.N, b, mr.priors.ImplicitPrior(denoiser, 0.05), step=1.0, iters=3)
+    with torch.no_grad():
+        mr.fista(A.N, b, mr.priors.ImplicitPrior(denoiser, 0.05), step=1.0, iters=3)
     assert calls == [0.05] * 3
 
 
@@ -350,7 +351,8 @@ def test_solver_options():
     assert rel(A.N(x), b) < 2e-3
     # Continuation: BART's exp(log(c) i / n), and the last factor used twice.
     steps.clear()
-    mr.fista(A.N, b, prox, step=0.5, iters=4, continuation=0.1)
+    with torch.no_grad():  # with gradients, once more: does it depend on something?
+        mr.fista(A.N, b, prox, step=0.5, iters=4, continuation=0.1)
     want = [0.5 * 0.1 ** (i / 4) for i in (1, 2, 3, 3)]
     assert steps == pytest.approx(want)
     # Nothing to solve, and nothing that can be solved.
