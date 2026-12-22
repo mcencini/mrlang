@@ -2,7 +2,8 @@
 """Gradient design: what the sweep returns for a spiral, a single-shot spiral
 and a rosette, with and without a nerve model and forbidden bands, how long it
 takes, and what pypulseqpp returns where it is installed; then how much
-shorter `mr.design.refine` makes those waveforms, and how long that takes.
+shorter `mr.design.refine` makes those waveforms, and how long that takes;
+then the shortest lobes with given moments (`mr.design.lobe`).
 
     PYTHONPATH=src python src/tests/bench_gradient_design.py
 
@@ -171,3 +172,42 @@ for name, k in (
                 f"{100 * (1 - len(r) / len(g)):4.1f} % {float(mr.design.slew(r, DT).norm(dim=-1).max()):10.1f} "
                 f"{peak_pns(r):7.1f} % {failing:8d} {seconds:5.1f} s"
             )
+
+
+# The shortest lobe with given moments, without and with the nerve model, and
+# what lowering the slew limit of the whole lobe would give instead.
+def lobe_peak(g):
+    w = torch.zeros(len(g), 3, dtype=torch.float64)
+    peak = 0.0
+    for axis in range(3):
+        w.zero_()
+        w[:, axis] = g
+        peak = max(peak, float(mr.design.pns(w, MODEL, DT)[:, axis].max()))
+    return 100 * peak
+
+
+print(
+    f"\nmr.design.lobe, 40 mT/m, 200 T/m/s\n"
+    f"{'moments (M0, M1, M2)':28s} {'limits':>9s} {'PNS peak':>9s} {'time':>8s} "
+    f"{'nerves':>9s} {'PNS peak':>9s} {'time':>8s} {'whole slew lowered':>19s}"
+)
+for label, wanted in (
+    ("area 1e-5 T/m s", (1e-5,)),
+    ("area 4e-5", (4e-5,)),
+    ("area 1e-5, M1 = 0", (1e-5, 0.0)),
+    ("area 1e-5, M1 = M2 = 0", (1e-5, 0.0, 0.0)),
+    ("M0 = 0, M1 = 11.74e-9", (0.0, 11.74e-9)),
+    ("M0 = 0, M1 = 11.74e-9, M2 = 0", (0.0, 11.74e-9, 0.0)),
+):
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    free, free_ms = timed(lambda: mr.design.lobe(wanted, **limits))
+    held, held_ms = timed(lambda: mr.design.lobe(wanted, **limits, pns_model=MODEL))
+    slew, lowered = 200.0, free
+    while lobe_peak(lowered) > 90.0 * 1.01:
+        slew *= 0.98
+        lowered = mr.design.lobe(wanted, max_grad=40e-3, max_slew=slew, dt=DT)
+    print(
+        f"{label:28s} {len(free) * DT * 1e3:6.2f} ms {lobe_peak(free):7.1f} % {free_ms:5.1f} ms "
+        f"{len(held) * DT * 1e3:6.2f} ms {lobe_peak(held):7.1f} % {held_ms:5.1f} ms "
+        f"{len(lowered) * DT * 1e3:6.2f} ms at {slew:3.0f} T/m/s"
+    )

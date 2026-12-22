@@ -15,6 +15,7 @@ g = mr.design.traj_to_grad(           # k: (points, 2 or 3), cycles per metre
 
 g = mr.design.refine(k, g, ...)                 # shorter, same limits (below)
 readout = mr.design.align_adc(k, g, bandwidth=250e3)   # ADC window on the path
+flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)  # shortest lobe, M1 = 0
 
 r = mr.design.pns(g, model, dt=10e-6)           # nerve response, per axis
 mr.design.read_bands(g, 10e-6, bands).failing   # failing windows per band
@@ -213,6 +214,87 @@ What it cannot promise:
   design with `max_grad <= 1 / (fov * GAMMA * dwell)` (pypulseqpp's
   `max_speed`): at 250 kHz and 36 mT/m the samples of the example are
   6.1 cycles per metre apart, more than the 4.5 of a 22 cm field of view.
+
+## Lobes with given moments
+
+Matteo (2026-12-22): "Remember the gropt part for moment balancing".
+
+`mr.design.lobe` returns the shortest lobe of free shape, on one axis, whose
+moments are the ones asked, within the gradient limit, the slew limit and,
+with a nerve model, the nerve target:
+
+```python
+limits = dict(max_grad=40e-3, max_slew=200.0, dt=10e-6)
+mr.design.lobe((1e-5,), **limits)                # spoiler or rewinder: an area, 0.45 ms
+mr.design.lobe((1e-5, 0.0), **limits)            # flow compensated: M1 = 0, 0.95 ms
+mr.design.lobe((1e-5, 0.0, 0.0), **limits)       # and M2 = 0, 1.62 ms
+mr.design.lobe((0.0, 11.74e-9), **limits)        # velocity encoding, 1.30 ms
+mr.design.lobe((1e-5, 0.0), **limits, origin="end")          # moments about the lobe's end
+mr.design.lobe((-8e-6,), **limits, start=25e-3)  # from a readout's last amplitude to rest
+mr.design.lobe((1e-5, 0.0, 0.0), **limits, pns_model=model, axis=1)   # 2.01 ms on any axis
+```
+
+Moments are in T/m s^(k+1), as `mr.design.moments` returns them; the result
+is `(samples,)` in T/m, and `mr.design.event_moments` of it is what the
+signal simulation takes per gradient event.
+
+**Where it comes from.**  The problem is GrOpt's (Loecher, Middione, Ennis,
+Magn Reson Med 84:3234, 2020).  GrOpt's code is GPL-3.0, so
+`runtime/design/lobe.h` is written from the paper and the code was not read.
+From the paper: for a fixed number of samples the lobe is any point within
+all the constraints, each a bound on a linear map of the waveform (the
+samples, their steps), found by the alternating direction method of
+multipliers with projections onto the bounds; the shortest lobe is the
+smallest number of samples for which a point is found.
+
+What is done differently, and why:
+
+- **The moments are an equality inside the solver's least-squares step**, not
+  constraints with a tolerance.  The step then is a tridiagonal solve (the
+  samples and their steps) and a correction of rank three (the moments), both
+  exact, so every iterate has the moments to rounding and only the two boxes
+  remain to be met.  GrOpt reports tolerances on the moments; here there is
+  none to choose.
+- **The nerve model is held by the sweep's rule** (`sweep.h`, from
+  pypulseqpp's `shaped_mag.cpp`): the slew limit is lowered over the
+  millisecond before every sample whose response is over the target, eased,
+  and the lobe found again, up to 8 times per duration.  GrOpt has the nerve
+  model as a constraint of the solver.  The rule is a copy of what step 1
+  already does and is cautious; a constraint would be shorter still.
+- **A duration is given up** when the distance to the limits stops shrinking
+  (2 % in 200 steps) or after 4000 steps.  The result can therefore be a
+  raster step or two above the shortest there is.  It is never over a limit:
+  the solver works 2e-6 inside the limits and stops within 1e-6 of them.
+
+**Checked** (`src/tests/test_design.py`): an area alone gives the triangle or
+the trapezoid, to 1.5 raster steps (0.23, 0.51, 1.26 ms at 40 mT/m,
+150 T/m/s); velocity encoding is no longer than two trapezoids back to back
+(1.38 ms); each moment asked is met to 1e-12 of the size of what is summed;
+amplitude and every step, the first and last included, are within the
+limits; with SAFE and with the chronaxie model the response is under the
+target on every axis, or on the one axis named.
+
+**Measured** (`src/tests/bench_gradient_design.py`; 40 mT/m, 200 T/m/s,
+raster 10 us, cloud CPU, one thread; nerve model: PyPulseq's example
+hardware, read on the worst of the three axes):
+
+| Moments (T/m s^(k+1)) | Limits only | its nerve response | time | With nerve model | time | Slew of the whole lobe lowered instead |
+| --- | --- | --- | --- | --- | --- | --- |
+| area 1e-5 | 0.45 ms | 116 % | 1.3 ms | 0.51 ms | 1.5 ms | 0.57 ms (121 T/m/s) |
+| area 4e-5 | 1.20 | 121 % | 8.9 ms | 1.37 | 3.2 ms | 1.37 (107) |
+| area 1e-5, M1 = 0 | 0.95 | 154 % | 4.3 ms | 1.18 | 4.8 ms | 1.31 (97) |
+| area 1e-5, M1 = M2 = 0 | 1.62 | 161 % | 8.0 ms | 2.01 | 5.8 ms | 2.36 (82) |
+| M0 = 0, M1 = 11.74e-9 | 1.30 | 154 % | 4.4 ms | 1.50 | 5.8 ms | 1.62 (87) |
+| M0 = 0, M1 = 11.74e-9, M2 = 0 | 2.54 | 166 % | 17.5 ms | 2.92 | 12.7 ms | 3.08 (81) |
+
+The times are of the same order as GrOpt reports (1 to 40 ms).  Against
+lowering the slew limit of the whole lobe until the model passes, which is
+what pypulseqpp's bridges do, the lobes are 0 to 15 % shorter.
+
+**Not there yet:** forbidden bands for a lobe; several axes designed
+together to end at the same time; a b-value target, eddy-current nulling and
+moments over part of a lobe, which the paper has; the nerve model as a
+constraint of the solver.
 
 ## Where the time goes, and what a compiler could do
 

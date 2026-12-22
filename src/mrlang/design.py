@@ -25,7 +25,8 @@ are those of pypulseqpp (``traj_to_grad``, ``safety.check_pns``,
 itself is MRArbGrad's.  They give the same waveform, sample for sample.
 ``refine`` shortens that waveform by gradient descent on its timing, after
 OPTIKS.  ``align_adc`` lays a readout's ADC window on the section of the path
-it is to sample, as pypulseqpp's readouts do.
+it is to sample, as pypulseqpp's readouts do.  ``lobe`` is the shortest lobe
+with given moments under the same limits, the problem GrOpt solves.
 
 **What a model can promise.**  The nerve models and the band reading predict
 what a scanner will measure; they do not replace it.  A waveform that passes
@@ -57,6 +58,7 @@ __all__ = [
     "adc_dwell",
     "align_adc",
     "event_moments",
+    "lobe",
     "moments",
     "pns",
     "read_bands",
@@ -1086,3 +1088,112 @@ def align_adc(
     times = begin + (torch.arange(samples, dtype=torch.float64) + 0.5) * dwell
     taken = path[0] + _interp(position, edges, times)[:, : path.shape[1]]
     return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch)
+
+
+def lobe(
+    moments: Sequence[float | None],
+    *,
+    max_grad: float,
+    max_slew: float,
+    dt: float = 10e-6,
+    start: float = 0.0,
+    end: float = 0.0,
+    origin: str = "start",
+    pns_model=None,
+    pns_limit: float = 0.9,
+    axis: int | None = None,
+    dtype: torch.dtype = torch.float64,
+    return_steps: bool = False,
+):
+    """The shortest gradient lobe with given moments.
+
+    A lobe of free shape on one axis: a spoiler or rewinder (a given area),
+    a flow-compensated or velocity-encoding lobe (area and first moment), an
+    acceleration-compensated one (second moment too), or a bridge between two
+    amplitudes.  The moments are met exactly, to rounding; the amplitude, the
+    slew and, with a nerve model, the nerve response stay within their
+    limits.
+
+    The problem is GrOpt's (Loecher, Middione, Ennis, Magn Reson Med 2020):
+    for a number of samples, find any waveform within every constraint by the
+    alternating direction method of multipliers; the shortest lobe is the
+    smallest number of samples for which one is found.  It is written from
+    the paper; GrOpt's code is GPL and was not read.  The nerve model is held
+    as :func:`traj_to_grad` holds it: the slew limit is lowered over the
+    millisecond before every sample whose response is over the limit.
+
+    Parameters
+    ----------
+    moments : (M0, M1, M2)
+        The moments ``\\int g(t) t^k dt`` the lobe is to have, in
+        T/m s^(k+1) as :func:`moments` returns them; ``None`` for one that is
+        free, and fewer than three for the lower ones alone.  A k-space area
+        in cycles per metre is ``GAMMA`` times the zeroth.
+    max_grad, max_slew, dt : float
+        Limits on the amplitude (T/m) and the slew (T/m/s), and the raster.
+    start, end : float
+        The amplitude before and after the lobe, in T/m: the lobe's first and
+        last step are counted from and to them.
+    origin : "start" or "end"
+        Where time is zero for the moments: the lobe's start, or its end (for
+        a lobe that prepares an echo right after it).
+    pns_model, pns_limit
+        A :class:`SafeModel` or :class:`ChronaxieModel`, and the response to
+        stay under.  The lobe is read alone, from rest at ``start``.
+    axis : 0, 1, 2, optional
+        The scanner axis the lobe is played on, for the nerve model.  Left
+        out, the response stays under the limit on whichever axis.
+    dtype : torch.dtype
+        Of the result.  Double by default: in single precision the moments
+        are met to seven digits.
+    return_steps : bool
+        Also return the solver's steps, over all the durations tried.
+
+    Returns
+    -------
+    tensor ``(samples,)``, in T/m: the lobe on its axis.  Empty where nothing
+    is asked.
+
+    The duration is the shortest for which the solver found a waveform, which
+    can be a raster step or two above the shortest there is.  The nerve
+    response is a model's; the scanner's own check decides.
+    """
+    asked = [None if m is None else float(m) for m in moments]
+    if len(asked) > 3:
+        raise ValueError("the moments are of order 0, 1 and 2")
+    asked += [None] * (3 - len(asked))
+    if origin not in ("start", "end"):
+        raise ValueError('time is counted from the lobe\'s "start" or its "end"')
+    if axis is not None and axis not in (0, 1, 2):
+        raise ValueError("the axis is 0, 1 or 2")
+    kind, coefficients = (-1, None) if pns_model is None else _coefficients(pns_model)
+    settings = (ctypes.c_double * 10)(
+        float(dt),
+        float(max_grad),
+        float(max_slew),
+        float(start),
+        float(end),
+        float(origin == "end"),
+        -1.0 if axis is None else float(axis),
+        float(pns_limit),
+        8.0,
+        4000.0,
+    )
+    wanted = (ctypes.c_double * 3)(*(math.nan if m is None else m for m in asked))
+    result, samples, steps = ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_int64()
+    lib = _library()
+    _check(
+        lib.mrlang_cpu_design_lobe(
+            settings,
+            wanted,
+            kind,
+            coefficients,
+            ctypes.byref(result),
+            ctypes.byref(samples),
+            ctypes.byref(steps),
+        )
+    )
+    rows = torch.empty(samples.value, 3, dtype=torch.float64)
+    lib.mrlang_cpu_design_take(result, rows.data_ptr() if samples.value else None)
+    g = rows[:, 0].to(dtype).contiguous()
+    return (g, steps.value) if return_steps else g

@@ -633,3 +633,137 @@ def test_what_has_no_adc_window():
         mr.design.align_adc(k, torch.zeros(5, 3), bandwidth=250e3)
     with pytest.raises(ValueError, match="at least 1"):
         mr.design.align_adc(k, torch.ones(5, 3), bandwidth=250e3, samples=0)
+
+
+def on_axis(g, axis=0):
+    """A lobe as a waveform, on one axis."""
+    w = torch.zeros(len(g), 3, dtype=g.dtype)
+    w[:, axis] = g
+    return w
+
+
+def steps_of(g, start=0.0, end=0.0):
+    """The slew of every step of a lobe, the ones from and to rest included."""
+    edges = torch.cat([torch.tensor([start]), g.double(), torch.tensor([end])])
+    return torch.diff(edges) / DT
+
+
+@pytest.mark.parametrize("area", [2e-6, 1e-5, 4e-5])
+def test_the_shortest_lobe_of_an_area_is_the_triangle_or_the_trapezoid(area):
+    gmax, smax = 40e-3, 150.0
+    g = mr.design.lobe((area,), max_grad=gmax, max_slew=smax, dt=DT)
+    # A triangle while it stays under the gradient limit, then a trapezoid.
+    if area <= gmax**2 / smax:
+        shortest = 2 * math.sqrt(area / smax)
+    else:
+        shortest = area / gmax + gmax / smax
+    assert abs(len(g) * DT - shortest) <= 1.5 * DT
+    assert g.dtype == torch.float64 and g.ndim == 1
+    assert float(g.sum()) * DT == pytest.approx(area, rel=1e-12)
+    assert float(g.abs().max()) <= gmax and float(steps_of(g).abs().max()) <= smax
+
+
+@pytest.mark.parametrize(
+    "wanted, samples",
+    [
+        ((1e-5, 0.0), 107),  # flow compensated
+        ((1e-5, 0.0, 0.0), 180),  # and acceleration compensated
+        ((0.0, 11.74e-9), 138),  # velocity encoding, 100 cm/s
+        ((0.0, 11.74e-9, 0.0), 265),
+        ((1e-5, None, 0.0), 82),  # the first moment left free
+    ],
+)
+def test_a_lobe_has_its_moments_exactly(wanted, samples):
+    g = mr.design.lobe(wanted, max_grad=40e-3, max_slew=150.0, dt=DT)
+    assert len(g) == samples
+    found = mr.design.moments(on_axis(g), DT)[:, 0]
+    # Each moment to rounding, against the size of what is summed.
+    time = (torch.arange(len(g), dtype=torch.float64) + 0.5) * DT
+    for order, value in enumerate(wanted):
+        if value is not None:
+            size = float((g.abs() * time**order).sum()) * DT
+            assert abs(float(found[order]) - value) <= 1e-12 * size
+    assert float(g.abs().max()) <= 40e-3
+    assert float(steps_of(g).abs().max()) <= 150.0
+
+
+def test_velocity_encoding_is_no_longer_than_two_trapezoids():
+    gmax, smax, m1 = 40e-3, 150.0, 11.74e-9
+    g = mr.design.lobe((0.0, m1), max_grad=gmax, max_slew=smax, dt=DT)
+    # Two opposite trapezoids back to back: area A each, a lobe's length L
+    # apart, M1 = A L, with A = gmax (ramp + flat) and L = 2 ramp + flat.
+    ramp = gmax / smax
+    flat = (-3 * ramp + math.sqrt(ramp**2 + 4 * m1 / gmax)) / 2
+    assert len(g) * DT <= 2 * (2 * ramp + flat) + DT
+
+
+def test_moments_counted_from_the_end_of_a_lobe():
+    wanted = (1e-5, 0.0)
+    g = mr.design.lobe(wanted, max_grad=40e-3, max_slew=150.0, dt=DT, origin="end")
+    time = (torch.arange(len(g), dtype=torch.float64) + 0.5 - len(g)) * DT
+    assert float(g.sum()) * DT == pytest.approx(1e-5, rel=1e-12)
+    assert (
+        abs(float((g * time).sum()) * DT)
+        < 1e-12 * float((g.abs() * time.abs()).sum()) * DT
+    )
+    # It is the lobe counted from the start, played backwards.
+    forward = mr.design.lobe(wanted, max_grad=40e-3, max_slew=150.0, dt=DT)
+    assert len(g) == len(forward)
+    with pytest.raises(ValueError, match='"start" or its "end"'):
+        mr.design.lobe(wanted, max_grad=40e-3, max_slew=150.0, origin="middle")
+
+
+def test_a_lobe_between_two_amplitudes():
+    # From the end of a readout at 25 mT/m to rest, undoing its area.
+    g = mr.design.lobe((-8e-6,), max_grad=40e-3, max_slew=150.0, dt=DT, start=25e-3)
+    assert float(g.sum()) * DT == pytest.approx(-8e-6, rel=1e-12)
+    assert float(steps_of(g, start=25e-3).abs().max()) <= 150.0
+    assert float(g.abs().max()) <= 40e-3
+    # Only a ramp where no moment is asked: 25 mT/m at 150 T/m/s is 0.167 ms.
+    ramp = mr.design.lobe((), max_grad=40e-3, max_slew=150.0, dt=DT, start=25e-3)
+    assert len(ramp) == 16
+    assert float(steps_of(ramp, start=25e-3).abs().max()) <= 150.0
+    # And nothing where nothing is asked.
+    assert len(mr.design.lobe((None, None), max_grad=40e-3, max_slew=150.0)) == 0
+    assert len(mr.design.lobe((0.0,), max_grad=40e-3, max_slew=150.0)) == 0
+
+
+@pytest.mark.parametrize("model", [EXAMPLE, CHRONAXIE], ids=["safe", "chronaxie"])
+def test_a_lobe_under_a_nerve_model(model):
+    wanted, limits = (1e-5, 0.0, 0.0), dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    free = mr.design.lobe(wanted, **limits)
+    held = mr.design.lobe(wanted, **limits, pns_model=model)
+
+    def peak(g, axes=(0, 1, 2)):
+        return max(
+            float(mr.design.pns(on_axis(g, axis), model, DT)[:, axis].max())
+            for axis in axes
+        )
+
+    assert peak(free) > 0.9 * 1.01
+    assert peak(held) <= 0.9 * 1.01 and len(held) > len(free)
+    found = mr.design.moments(on_axis(held), DT)[:, 0]
+    assert float(found[0]) == pytest.approx(1e-5, rel=1e-12)
+    assert abs(float(found[1])) < 1e-20 and abs(float(found[2])) < 1e-23
+    assert float(steps_of(held).abs().max()) <= 200.0
+    # Played on one known axis it only has to pass there.
+    for axis in range(3):
+        on_one = mr.design.lobe(wanted, **limits, pns_model=model, axis=axis)
+        assert peak(on_one, [axis]) <= 0.9 * 1.01 and len(on_one) <= len(held)
+
+
+def test_what_is_not_a_lobe():
+    with pytest.raises(ValueError, match="order 0, 1 and 2"):
+        mr.design.lobe((1.0, 0.0, 0.0, 0.0), max_grad=40e-3, max_slew=150.0)
+    with pytest.raises(ValueError, match="must be positive"):
+        mr.design.lobe((1e-5,), max_grad=0.0, max_slew=150.0)
+    with pytest.raises(ValueError, match="within the gradient limit"):
+        mr.design.lobe((1e-5,), max_grad=40e-3, max_slew=150.0, start=50e-3)
+    with pytest.raises(ValueError, match="axis is 0, 1 or 2"):
+        mr.design.lobe((1e-5,), max_grad=40e-3, max_slew=150.0, axis=3)
+    assert (
+        mr.design.lobe(
+            (1e-5,), max_grad=40e-3, max_slew=150.0, dtype=torch.float32
+        ).dtype
+        == torch.float32
+    )

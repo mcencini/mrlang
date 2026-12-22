@@ -1,11 +1,13 @@
 // Gradient design on the CPU: the sweep along a k-space path
 // (../design/sweep.h), the nerve models with their adjoints (../design/pns.h)
-// and the reading of forbidden bands (../design/spectrum.h).
+// the reading of forbidden bands (../design/spectrum.h) and the shortest lobe
+// with given moments (../design/lobe.h).
 //
 // A waveform is a few thousand samples and every step of it needs the step
 // before, so a waveform runs on one thread; several waveforms run side by
 // side.  There is no version for cards.
 
+#include "../design/lobe.h"
 #include "../design/pns.h"
 #include "../design/spectrum.h"
 #include "../design/sweep.h"
@@ -178,15 +180,73 @@ MRLANG_EXPORT void mrlang_cpu_design_take(void *result, double *gradient) {
   delete wave;
 }
 
+/// The shortest lobe with the `moments` of order 0, 1, 2 (T/m s^(order + 1);
+/// NaN for one that is free).  `settings` holds the raster (s), the gradient
+/// and slew limits (T/m, T/m/s), the amplitudes before and after the lobe
+/// (T/m), whether time is counted from the lobe's end (0 or 1), the axis the
+/// nerve model is read on (0, 1, 2; -1 for the largest of the three), the
+/// nerve target, the solves per duration and the steps per solve.
+/// `nerve_kind` is -1 for no nerve model.  On success `*result` holds the
+/// waveform in its x column, of `*samples` rows, for mrlang_cpu_design_take,
+/// and `*iterations` the solver's steps over all the durations tried.
+MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const double *moments,
+                                                 int nerve_kind, const double *nerve_model,
+                                                 void **result, int64_t *samples,
+                                                 int64_t *iterations) {
+  *result = nullptr;
+  *samples = 0;
+  *iterations = 0;
+  Lobe lobe;
+  lobe.dt = settings[0];
+  lobe.max_grad = settings[1];
+  lobe.max_slew = settings[2];
+  lobe.start = settings[3];
+  lobe.end = settings[4];
+  lobe.from_end = settings[5] != 0.0;
+  lobe.axis = static_cast<int>(settings[6]);
+  lobe.pns_target = settings[7];
+  lobe.rounds = static_cast<int>(settings[8]);
+  lobe.iterations = static_cast<int>(settings[9]);
+  if (!(lobe.dt > 0.0) || !(lobe.max_grad > 0.0) || !(lobe.max_slew > 0.0))
+    return "the raster, the gradient limit and the slew limit must be positive";
+  if (std::fabs(lobe.start) > lobe.max_grad || std::fabs(lobe.end) > lobe.max_grad)
+    return "the amplitudes before and after the lobe must be within the gradient limit";
+  if (nerve_kind < -1 || nerve_kind > NerveModel::CHRONAXIE || lobe.axis < -1 || lobe.axis > 2)
+    return "the nerve model is none (-1), SAFE (0) or the chronaxie model (1), on axis 0, 1, 2 or "
+           "any (-1)";
+  if (nerve_kind >= 0 && !(lobe.pns_target > 0.0))
+    return "the nerve target must be positive";
+  for (int order = 0; order < 3; ++order) {
+    lobe.has[order] = !std::isnan(moments[order]);
+    lobe.moment[order] = lobe.has[order] ? moments[order] : 0.0;
+  }
+  const NerveModel model{nerve_kind, nerve_model};
+  if (nerve_kind >= 0)
+    lobe.model = &model;
+  try {
+    const FlushSubnormals flush;
+    std::vector<double> g;
+    if (!shortest_lobe(lobe, &g, iterations))
+      return "no lobe of up to 2 s meets these moments within these limits";
+    auto *const wave = new Wave(g.size());
+    for (size_t i = 0; i < g.size(); ++i)
+      (*wave)[i] = {g[i], 0.0, 0.0};
+    *result = wave;
+    *samples = static_cast<int64_t>(g.size());
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
 /// The curve a sweep follows through `points` samples of a path (rows of
 /// x y z): its position and its first and second derivative at `count`
 /// places `at`, given as lengths along the polygon through the samples, each
 /// into rows of x y z where the pointer is not null.  `length` receives the
 /// polygon's length, the largest place there is.
 MRLANG_EXPORT const char *mrlang_cpu_design_curve(const double *path, int64_t points,
-                                                  const double *at, int64_t count,
-                                                  double *position, double *first,
-                                                  double *second, double *length) {
+                                                  const double *at, int64_t count, double *position,
+                                                  double *first, double *second, double *length) {
   if (points < 4)
     return "a path needs at least four samples";
   try {

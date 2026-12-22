@@ -298,6 +298,7 @@ peak = mr.design.pns(g, model, 10e-6).norm(dim=-1).max()   # 1 is the limit
 g = mr.design.refine(k, g, max_grad=40e-3, max_slew=150.0, dt=10e-6,
                      pns_model=model, forbidden_bands=bands)  # shorter
 readout = mr.design.align_adc(k, g, bandwidth=250e3)   # .gradient .start .dwell .samples .k
+flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)   # area, M1 = 0
 ```
 
 The sweep, the nerve models and the band reading are copied from pypulseqpp
@@ -306,5 +307,7 @@ waveform by gradient descent on its timing, after OPTIKS: 2 to 9 % under a
 nerve model, 10 to 55 % where forbidden bands apply, in seconds.
 `align_adc` plays a readout's waveform slower by the little that makes its
 ADC (samples times dwell, on the ADC raster) cover the wanted section of the
-path exactly, and returns where each sample is taken.  The models predict; the
+path exactly, and returns where each sample is taken.  `lobe` is the shortest
+lobe of free shape with given moments (area, first, second) under the same
+limits: the problem GrOpt solves, written from its paper.  The models predict; the
 scanner's own checks decide.  See `docs/design/gradient-design.md`.
