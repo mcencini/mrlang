@@ -72,7 +72,7 @@ class Pool:
 
     def __init__(self, buffers: Sequence[torch.Tensor]) -> None:
         self.buffers = list(buffers)
-        self.device = self.buffers[0].device
+        self.device, self.dtype = self.buffers[0].device, self.buffers[0].dtype
         self.free: list[int] = []
         self.error: BaseException | None = None
         self._pointers = None
@@ -83,7 +83,7 @@ class Pool:
 
     def new(self, shape) -> int:
         shape = tuple(shape)
-        return self.add(torch.empty(shape, dtype=torch.complex64, device=self.device))
+        return self.add(torch.empty(shape, dtype=self.dtype, device=self.device))
 
     def temporary(self, shape) -> int:
         """A buffer for ``shape``: a free one of that size, or a new one."""
@@ -156,7 +156,7 @@ class Program:
                 lambda v, op=op: _apply._run(op, v), x, y, f"{op!r} runs in slabs"
             )
             return
-        plan = _apply._plan(op, self.device)
+        plan = _apply._plan(op, self.device, self.pool.dtype)
         last, at = len(plan.steps) - 1, x
         for i, step in enumerate(plan.steps):
             to = y if i == last else self.pool.temporary(step.op.oshape)
@@ -175,6 +175,7 @@ class Program:
         elif isinstance(op, _Scale) and isinstance(op.value, float):
             self._combine(SCALE, op.value, x, y, op.ishape)
         elif _apply._native(op):
+            _apply._check_precision(op, self.pool.dtype)
             self._host(op._apply_native, x, y, repr(op))
         else:
             self._kernel(step, x, y)
@@ -216,7 +217,7 @@ class Program:
     def _kernel(self, step, x: int, y: int) -> None:
         op = step.op
         like_x, like_y = (
-            torch.empty(shape, dtype=torch.complex64, device="meta")
+            torch.empty(shape, dtype=self.pool.dtype, device="meta")
             for shape in (op.ishape, op.oshape)
         )
         args = [0, 0, 0, *like_x.shape, *like_x.stride()]
@@ -395,6 +396,8 @@ class ProxStep:
             c.kind = PROX_SCALE
         elif kind is P.NonNegative:
             c.kind = PROX_CLAMP
+        elif kind in (P.LocallyLowRank, P.Wavelet) and pool.dtype != torch.complex64:
+            self.why = "its module computes in single precision"
         elif kind is P.LocallyLowRank:
             self._low_rank(turns, skip, coefficients)
         elif kind is P.Wavelet:
@@ -584,13 +587,15 @@ class Admm(ctypes.Structure):
 
 def library(like: torch.Tensor):
     """The C++ solvers for data like this, or None."""
-    return solver_library(like.device.type) if like.dtype == torch.complex64 else None
+    if like.dtype not in (torch.complex64, torch.complex128):
+        return None
+    return solver_library(like.device.type, like.dtype == torch.complex128)
 
 
 def _launch(name: str, pool: Pool, *args):
     """Call a solver on the arrays of ``pool``."""
     kind = pool.device.type
-    lib = solver_library(kind)
+    lib = solver_library(kind, pool.dtype == torch.complex128)
     if kind == "cpu":
         return pool.finish(
             getattr(lib, f"mrlang_cpu_{name}")(*args, torch.get_num_threads())

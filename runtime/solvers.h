@@ -540,7 +540,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
       if (soft) {
         // Everything in one pass, with the next iteration's z - u.
         s.behind = s.forward && !f.residuals;
-        v.shrink(Relaxed{(cx *)u, (cx *)z, (cx *)gx, float(of_u), float(of_z), float(a)}, s.behind, t,
+        v.shrink(Relaxed{(cx *)u, (cx *)z, (cx *)gx, real(of_u), real(of_z), real(a)}, s.behind, t,
                  s.prox->layout);
       } else {
         v.absorb(u, z, gx, of_u, of_z, a, s.size); // u = of_u u + of_z z + a gx;  z = u
