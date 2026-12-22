@@ -305,10 +305,6 @@ class _Apply(torch.autograd.Function):
         return _run(op, x)
 
     @staticmethod
-    def jvp(ctx, tangent, _):
-        return _Apply.apply(tangent, ctx.op)
-
-    @staticmethod
     def backward(ctx, grad):
         # For y = A x and a real loss, the gradient with respect to x in
         # PyTorch's convention is A^H applied to the gradient with respect to y.
