@@ -49,7 +49,6 @@ from typing import NamedTuple
 
 import torch
 
-from . import _slr
 from ._runtime import design_library
 
 __all__ = [
@@ -1485,6 +1484,10 @@ def slr(
     The flip and the peak reach the scanner's own checks in the end:
     `rf_power` and `sar` read what a pulse costs.
     """
+    # Here and not at the top: the design is in NumPy, which the rest of
+    # mrlang does without.
+    from . import _slr
+
     if not duration > 0.0 or not dt > 0.0:
         raise ValueError("a pulse's duration and raster are positive")
     samples = round(duration / dt)

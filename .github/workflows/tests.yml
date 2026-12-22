@@ -23,7 +23,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install pytest ziglang
+          pip install pytest ziglang numpy
       - name: Build the compiler
         run: |
           cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
