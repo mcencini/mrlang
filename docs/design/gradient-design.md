@@ -14,6 +14,7 @@ g = mr.design.traj_to_grad(           # k: (points, 2 or 3), cycles per metre
 )                                     # (samples, 3), tesla per metre
 
 g = mr.design.refine(k, g, ...)                 # shorter, same limits (below)
+readout = mr.design.align_adc(k, g, bandwidth=250e3)   # ADC window on the path
 
 r = mr.design.pns(g, model, dt=10e-6)           # nerve response, per axis
 mr.design.read_bands(g, 10e-6, bands).failing   # failing windows per band
@@ -148,6 +149,70 @@ What the numbers say:
   one line.  Moving the loop to C++ is open and would be measured first.
 - 1000 steps is not the end for the band cases: 3000 steps take the rosette
   at 150 T/m/s from 14.76 to 13.75 ms.
+
+## The ADC window of a readout
+
+Matteo (2026-12-22): for a readout, the ADC must overlap the wanted section
+of the path exactly; its duration is its number of samples times its dwell,
+and its start is on the ADC raster.
+
+A waveform from the sweep or the refinement lasts what the limits allow, on
+the gradient raster (10 us).  An ADC lasts samples times dwell, and dwell and
+start are whole numbers of ADC raster steps (100 ns).  `mr.design.align_adc`
+makes the two meet:
+
+```python
+readout = mr.design.align_adc(
+    k, g, bandwidth=250e3,        # dwell: 4 us, the longest on the ADC raster
+    samples=None,                 # the fewest that cover the section, or a given number
+    dead_time=10e-6,              # the earliest the ADC may start
+    section=None,                 # (first, last) samples of the path; the whole path
+    adc_raster=100e-9, dt=10e-6,
+)
+readout.gradient                  # the waveform, played slower by readout.stretch
+readout.start, readout.dwell, readout.samples   # the ADC
+readout.k                         # where each ADC sample is taken, cycles per metre
+```
+
+It finds when the waveform is at the section's first and last sample, picks
+the number of samples (or takes the given one), plays the whole waveform
+slower by `samples * dwell / (time the section takes)`, and lets it rest at
+the path's start until the ADC's start is on its raster and past the dead
+time.  A number of samples too small to cover the section at the limits is an
+error that names the smallest number that does.
+
+The 16-arm spiral with nerve model and bands, refined (10.12 ms): 2530
+samples of 4 us from 10 us to 10.13 ms; at the ADC's first instant the
+waveform is at the path's first sample to 1e-16 cycles per metre, at its last
+instant at the path's last sample to 3e-13; slew, nerve response and bands
+still pass.
+
+| Here | From pypulseqpp `src/pypulseqpp/sequences/_readout/_trajectories.py` | Changed |
+| --- | --- | --- |
+| `adc_dwell` | `_raster_dwell` | none |
+| the slower waveform: position at the new raster's edges read from the given waveform's, then its steps | `_stretch_gradient` | the stretch is chosen so that the section lasts the ADC exactly, where pypulseqpp fits the ADC inside and leaves the rest at the end; a rest in front, which need not be on the gradient raster |
+| `Readout.k` | `_sample_gradient_trajectory` | none |
+| number of samples as a multiple of `divisor` | `_adc_samples` | rounded up, to cover, not down |
+
+What it cannot promise:
+
+- Where the ADC's start or end is not on the gradient raster, the waveform is
+  at the section's sample to within what it moves in a part of one raster
+  step (its gradient is constant over a step): under a thousandth of a pixel
+  for a start from rest.
+- A section inside the path starts where the waveform passes nearest to that
+  sample.  The sweep's waveform traces the path to a few percent of a pixel
+  (more under a nerve model: the 16-arm spiral at 200 T/m/s ends 0.6 cycles
+  per metre, 14 % of a pixel, from the path's end; pypulseqpp's does the same,
+  the waveforms being equal).  The refined waveform traces it to 1e-12.
+  `Readout.k` is where the waveform really is, so a reconstruction should
+  use it.
+- Slower means the amplitude and the slew fall by the stretch and the
+  spectrum moves down by it.  Read the bands again after a large stretch.
+- The dwell sets how far apart samples lie.  To keep them within `1 / fov`,
+  design with `max_grad <= 1 / (fov * GAMMA * dwell)` (pypulseqpp's
+  `max_speed`): at 250 kHz and 36 mT/m the samples of the example are
+  6.1 cycles per metre apart, more than the 4.5 of a 22 cm field of view.
 
 ## Where the time goes, and what a compiler could do
 

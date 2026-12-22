@@ -495,3 +495,141 @@ def test_what_cannot_be_refined():
         mr.design.refine(
             torch.zeros(3, 2), torch.zeros(5, 3), max_grad=1.0, max_slew=1.0
         )
+
+
+def position_at(g, time, start):
+    """Where a waveform that starts at `start` is at a time: the integral of
+    its gradient, which is constant over a raster step."""
+    from mrlang.design import _interp
+
+    edges = torch.arange(len(g) + 1, dtype=torch.float64) * DT
+    k = torch.cat([torch.zeros(1, 3, dtype=torch.float64), g.double().cumsum(0)])
+    at = torch.tensor([time], dtype=torch.float64)
+    return start + (_interp(k * GAMMA * DT, edges, at)[0])[: len(start)]
+
+
+def test_the_dwell_is_on_the_adc_raster():
+    assert mr.design.adc_dwell(250e3) == pytest.approx(4e-6, rel=1e-12)
+    # 1 / 300 kHz is 3.33 us: 33 raster steps of 100 ns, or 3 of 1 us.
+    assert mr.design.adc_dwell(300e3) == pytest.approx(3.3e-6, rel=1e-12)
+    assert mr.design.adc_dwell(300e3, adc_raster=1e-6) == pytest.approx(3e-6, rel=1e-12)
+    # A raster coarser than the dwell asked for sets it.
+    assert mr.design.adc_dwell(2e6, adc_raster=1e-6) == pytest.approx(1e-6, rel=1e-12)
+    with pytest.raises(ValueError, match="positive"):
+        mr.design.adc_dwell(0.0)
+
+
+def test_the_adc_window_covers_the_whole_path():
+    k = spiral()
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT, pns_model=EXAMPLE)
+    g = mr.design.refine(k, mr.design.traj_to_grad(k, **limits), **limits, steps=100)
+    # 9.9 ms of waveform, 4 us between samples: 2473 samples last 9.892 ms,
+    # so the waveform is played 0.02 % slower and the two end together.
+    readout = mr.design.align_adc(k, g, bandwidth=250e3, dt=DT)
+    window = readout.samples * readout.dwell
+    assert readout.dwell == pytest.approx(4e-6) and readout.start == 0.0
+    assert readout.samples == math.ceil(len(g) * DT / 4e-6 - 1e-9)
+    assert readout.stretch == pytest.approx(window / (len(g) * DT))
+    assert 1.0 <= readout.stretch < 1.0 + 4e-6 / (len(g) * DT)
+    slower = readout.gradient
+    assert slower.dtype == g.dtype and len(slower) == math.ceil(window / DT - 1e-9)
+    # The ADC starts at the path's first sample and ends at its last ...
+    pixel = 1 / 0.22
+    assert float((position_at(slower, 0.0, k[0]) - k[0]).norm()) == 0.0
+    assert float((position_at(slower, window, k[0]) - k[-1]).norm()) < 1e-6 * pixel
+    # ... its samples lie along the path, half a dwell in from either end ...
+    assert readout.k.shape == (readout.samples, 2) and readout.k.dtype == k.dtype
+    assert float((readout.k[0] - position_at(slower, 2e-6, k[0])).norm()) < 1e-9
+    assert (
+        float((readout.k[-1] - position_at(slower, window - 2e-6, k[0])).norm()) < 1e-9
+    )
+    nearest = torch.cdist(readout.k, k).argmin(dim=1).clamp(1, len(k) - 2)
+    away = torch.minimum(
+        to_segment(readout.k, k[nearest - 1], k[nearest]),
+        to_segment(readout.k, k[nearest], k[nearest + 1]),
+    )
+    assert float(away.max()) < 0.03 * pixel
+    # ... and the slower waveform has the same area and holds the same limits.
+    assert torch.allclose(slower.sum(0), g.sum(0), rtol=1e-12, atol=1e-15)
+    assert float(slower.norm(dim=-1).max()) <= float(g.norm(dim=-1).max())
+    peak = float(mr.design.slew(g, DT).norm(dim=-1).max())
+    assert float(mr.design.slew(slower, DT).norm(dim=-1).max()) <= peak
+    assert worst_nerve_response(slower) <= 0.9 * 1.01
+
+
+def test_the_adc_waits_for_its_dead_time_on_its_own_raster():
+    k = spiral()
+    g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=DT)
+    # 10.05 us is not on the ADC's raster of 100 ns: the ADC starts at
+    # 10.1 us, which is not on the gradient's raster of 10 us, and the
+    # waveform rests until then.
+    readout = mr.design.align_adc(k, g, bandwidth=250e3, dt=DT, dead_time=10.05e-6)
+    assert readout.start == pytest.approx(10.1e-6, rel=1e-12)
+    slower = readout.gradient
+    assert float(slower[0].abs().max()) == 0.0
+    # At the ADC's start the waveform has moved what it moves in 1 % of a
+    # raster step from rest: less than a thousandth of a pixel.
+    moved = float((position_at(slower, readout.start, k[0]) - k[0]).norm())
+    assert moved < 1e-3 / 0.22
+    end = readout.start + readout.samples * readout.dwell
+    whole = k[0] + g[:, :2].sum(0) * GAMMA * DT
+    assert float((position_at(slower, end, k[0]) - whole).norm()) < 1e-9
+    assert float(mr.design.slew(slower, DT).norm(dim=-1).max()) <= 150.0
+
+
+def test_a_given_number_of_samples_sets_the_stretch():
+    k = spiral()
+    g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=DT)
+    # 8.35 ms of waveform; 4096 samples of 3.3 us last 13.5 ms.
+    readout = mr.design.align_adc(k, g, bandwidth=300e3, samples=4096, dt=DT)
+    assert readout.samples == 4096 and readout.dwell == pytest.approx(3.3e-6)
+    assert readout.stretch == pytest.approx(4096 * 3.3e-6 / (len(g) * DT))
+    slower = readout.gradient
+    assert len(slower) == math.ceil(4096 * 3.3e-6 / DT - 1e-9)
+    assert torch.allclose(slower.sum(0), g.sum(0), rtol=1e-12, atol=1e-15)
+    # Slower by 1.62: the amplitude and the slew fall by that.  (The slew of a
+    # smooth waveform would fall by its square; the steps of a waveform that
+    # is constant over a raster step stay steps.)
+    assert float(slower.norm(dim=-1).max()) <= float(g.norm(dim=-1).max()) / 1.618
+    peak = float(mr.design.slew(g, DT).norm(dim=-1).max())
+    assert float(mr.design.slew(slower, DT).norm(dim=-1).max()) <= peak / 1.618
+    # Too few samples cannot cover the section without breaking a limit.
+    with pytest.raises(ValueError, match="at least 2088 samples"):
+        mr.design.align_adc(k, g, bandwidth=250e3, samples=2048, dt=DT)
+    # Where the number is chosen here it is a multiple of the divisor.
+    assert mr.design.align_adc(k, g, bandwidth=250e3, divisor=64).samples == 2112
+
+
+def test_the_adc_window_covers_a_section_of_the_path():
+    k = spiral()
+    g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=DT)
+    first, last = 4000, 18000
+    readout = mr.design.align_adc(k, g, bandwidth=250e3, dt=DT, section=(first, last))
+    steps = readout.start / 100e-9
+    assert steps == pytest.approx(round(steps), abs=1e-6) and readout.start > 0
+    slower = readout.gradient
+    end = readout.start + readout.samples * readout.dwell
+    pixel = 1 / 0.22
+    # The waveform traces the path within 3 % of a pixel; so do the two ends.
+    assert (
+        float((position_at(slower, readout.start, k[0]) - k[first]).norm())
+        < 0.03 * pixel
+    )
+    assert float((position_at(slower, end, k[0]) - k[last]).norm()) < 0.03 * pixel
+    assert end < len(slower) * DT
+    assert (
+        mr.design.align_adc(k, g, bandwidth=250e3, section=(first, -1)).samples
+        > readout.samples
+    )
+    with pytest.raises(ValueError, match="earlier sample"):
+        mr.design.align_adc(k, g, bandwidth=250e3, section=(last, first))
+
+
+def test_what_has_no_adc_window():
+    k = spiral()
+    with pytest.raises(ValueError, match="points, 2 or 3"):
+        mr.design.align_adc(k[:, 0], torch.zeros(5, 3), bandwidth=250e3)
+    with pytest.raises(ValueError, match="does not move"):
+        mr.design.align_adc(k, torch.zeros(5, 3), bandwidth=250e3)
+    with pytest.raises(ValueError, match="at least 1"):
+        mr.design.align_adc(k, torch.ones(5, 3), bandwidth=250e3, samples=0)

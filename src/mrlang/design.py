@@ -24,7 +24,8 @@ are those of pypulseqpp (``traj_to_grad``, ``safety.check_pns``,
 ``safety.check_mech_resonance``), copied into ``runtime/design``; the sweep
 itself is MRArbGrad's.  They give the same waveform, sample for sample.
 ``refine`` shortens that waveform by gradient descent on its timing, after
-OPTIKS.
+OPTIKS.  ``align_adc`` lays a readout's ADC window on the section of the path
+it is to sample, as pypulseqpp's readouts do.
 
 **What a model can promise.**  The nerve models and the band reading predict
 what a scanner will measure; they do not replace it.  A waveform that passes
@@ -50,8 +51,11 @@ __all__ = [
     "BandReading",
     "ChronaxieModel",
     "EventMoments",
+    "Readout",
     "Refined",
     "SafeModel",
+    "adc_dwell",
+    "align_adc",
     "event_moments",
     "moments",
     "pns",
@@ -880,3 +884,202 @@ def refine(
     if return_info:
         return Refined(result, improved, before, len(result) * dt, steps)
     return result
+
+
+class Readout(NamedTuple):
+    """What :func:`align_adc` returns: a waveform and the ADC window on it."""
+
+    #: The waveform, ``(samples, 3)`` in T/m: the given one, played slower by
+    #: ``stretch`` and after a rest of ``start - stretch * (its own start of
+    #: the section)``.
+    gradient: torch.Tensor
+    #: When the ADC starts, in seconds from the waveform's start: a whole
+    #: number of ADC raster steps.
+    start: float
+    #: Time between ADC samples, in seconds: a whole number of ADC raster steps.
+    dwell: float
+    #: Number of ADC samples.
+    samples: int
+    #: Where each ADC sample is taken, ``(samples, 2 or 3)`` in cycles per
+    #: metre: the position at the middle of each dwell.
+    k: torch.Tensor
+    #: How much slower than given the waveform is played, 1 or more.
+    stretch: float
+
+
+def adc_dwell(bandwidth: float, adc_raster: float = 100e-9) -> float:
+    """The longest time between ADC samples that is a whole number of ADC
+    raster steps and no longer than ``1 / bandwidth`` (the sampling rate, in
+    Hz); one raster step where the raster is coarser than that.
+    (pypulseqpp, ``_raster_dwell``.)"""
+    if not bandwidth > 0 or not adc_raster > 0:
+        raise ValueError("the bandwidth and the ADC raster are positive")
+    steps = max(1, math.floor(1.0 / bandwidth / adc_raster + 1e-9))
+    return round(steps * adc_raster, 15)
+
+
+def align_adc(
+    k,
+    g,
+    *,
+    bandwidth: float,
+    samples: int | None = None,
+    dt: float = 10e-6,
+    adc_raster: float = 100e-9,
+    dead_time: float = 0.0,
+    section: tuple[int, int] | None = None,
+    divisor: int = 1,
+    gamma: float = GAMMA,
+) -> Readout:
+    """Lay the ADC window of a readout exactly on a section of its path.
+
+    An ADC lasts its number of samples times its dwell, and both the dwell and
+    its start are whole numbers of ADC raster steps.  A waveform from
+    :func:`traj_to_grad` or :func:`refine` lasts what the limits allow, on the
+    gradient raster.  The two do not meet by themselves.  This plays the
+    waveform slower by the little that is needed, and after a short rest where
+    needed, so that the ADC starts when the waveform is at the first sample of
+    the section and ends when it is at the last.
+
+    The pieces are pypulseqpp's (``sequences/_readout/_trajectories.py``): the
+    dwell on the ADC raster (``_raster_dwell``), the stretch of a waveform in
+    time that keeps its area (``_stretch_gradient``), and the positions of the
+    ADC samples (``_sample_gradient_trajectory``).  There the ADC is fitted
+    inside the readout and what is left over stays at its end; here the
+    stretch is chosen so that nothing is left over.
+
+    Parameters
+    ----------
+    k : tensor ``(points, 2)`` or ``(points, 3)``
+        The path the waveform was designed for, in cycles per metre.
+    g : tensor ``(samples, 3)``
+        The waveform, in T/m.
+    bandwidth : float
+        Sampling rate of the ADC in Hz.  The dwell is :func:`adc_dwell` of it.
+    samples : int, optional
+        Number of ADC samples.  Left out, the fewest that cover the section,
+        rounded up to a multiple of ``divisor``; the stretch is then less than
+        one dwell (times ``divisor``) over the section's duration.
+    dt, adc_raster : float
+        Gradient and ADC raster, in seconds.
+    dead_time : float
+        The earliest the ADC may start after the waveform's start, in seconds.
+        The waveform rests at the path's first sample until the ADC can start
+        there, so it is taken to start from rest, as :func:`slew` reads it.
+    section : (first, last), optional
+        Indices of the path's samples where the ADC starts and ends.  The
+        whole path by default.
+    divisor : int
+        The number of samples is made a multiple of this where it is chosen
+        here.
+
+    Returns
+    -------
+    :class:`Readout`: the waveform, the ADC's start, dwell and number of
+    samples, and the position of each sample.
+
+    Playing a waveform slower keeps its area, and its amplitude and its slew
+    fall by the stretch.  Its spectrum moves down by the stretch too: read
+    forbidden bands again where the stretch is not close to one.  The dwell
+    also sets how far apart neighbouring samples lie: to keep them within
+    ``1 / fov``, design the waveform with ``max_grad`` no larger than
+    ``1 / (fov * gamma * adc_dwell(bandwidth))`` (pypulseqpp's ``max_speed``).
+    Where the ADC's start or end is not on the gradient raster, the waveform is at the section's
+    first or last sample to within what it moves in a part of one gradient
+    raster step, since its gradient is constant over a step.
+    """
+    k = torch.as_tensor(k)
+    given = _waveform(g)
+    if k.ndim != 2 or k.shape[-1] not in (2, 3) or given.ndim != 2:
+        raise ValueError("a path is (points, 2 or 3) and its waveform (samples, 3)")
+    if len(k) < 2 or len(given) < 1:
+        raise ValueError("a path needs two samples and a waveform one")
+    if samples is not None and samples < 1 or divisor < 1 or dead_time < 0:
+        raise ValueError("samples and divisor are at least 1, the dead time 0")
+    path = k.detach().to("cpu", torch.float64)
+    start = _host(given)
+    count = len(start)
+    dwell = adc_dwell(bandwidth, adc_raster)
+
+    # When the waveform is at the section's first and last sample: where the
+    # fraction of its way equals the fraction of the path up to that sample.
+    first, last = (0, len(path) - 1) if section is None else section
+    first, last = first % len(path), last % len(path)
+    if not first < last:
+        raise ValueError(
+            "a section runs from an earlier sample of the path to a later one"
+        )
+    edges = torch.arange(count + 1, dtype=torch.float64) * dt
+    steps = start.norm(dim=-1) * gamma * dt
+    # (A step of no length would leave the time of a place undefined.)
+    steps = steps.clamp_min(1e-12 * float(steps.sum()))
+    way = torch.cat([torch.zeros(1, dtype=torch.float64), steps.cumsum(0)])
+    along = torch.cat(
+        [
+            torch.zeros(1, dtype=torch.float64),
+            (path[1:] - path[:-1]).norm(dim=-1).cumsum(0),
+        ]
+    )
+    if not float(way[-1]) > 0 or not float(along[-1]) > 0:
+        raise ValueError("the waveform or the path does not move")
+    traced = torch.cat(
+        [torch.zeros(1, 3, dtype=torch.float64), start.cumsum(0) * (gamma * dt)]
+    )
+    target = torch.zeros(len(path), 3, dtype=torch.float64)
+    target[:, : path.shape[1]] = path - path[0]
+
+    def reaches(sample: int) -> float:
+        """When the waveform is at a sample of the path."""
+        if sample == 0:
+            return 0.0
+        if sample == len(path) - 1:
+            return count * dt
+        about = _interp(edges, way / way[-1], (along[sample] / along[-1]).reshape(1))
+        # The waveform does not trace the path to the last digit, so take the
+        # nearest place of its way within a few raster steps of there.
+        step = int(float(about) / dt)
+        lo, hi = max(step - 8, 0), min(step + 9, count)
+        a, b = traced[lo:hi], traced[lo + 1 : hi + 1]
+        part = ((target[sample] - a) * (b - a)).sum(-1) / ((b - a) ** 2).sum(
+            -1
+        ).clamp_min(1e-300)
+        part = part.clamp(0.0, 1.0)
+        nearest = (target[sample] - a - part[:, None] * (b - a)).norm(dim=-1).argmin()
+        return float(edges[lo + nearest] + part[nearest] * dt)
+
+    enters, leaves = reaches(first), reaches(last)
+    lasts = leaves - enters
+
+    if samples is None:
+        samples = max(1, math.ceil(lasts / dwell - 1e-9))
+        samples = -(-samples // divisor) * divisor
+    window = samples * dwell
+    if window < lasts * (1.0 - 1e-9):
+        raise ValueError(
+            f"the section takes {lasts * 1e3:.3f} ms at the waveform's limits and "
+            f"{samples} samples of {dwell * 1e6:g} us last {window * 1e3:.3f} ms: at "
+            f"least {math.ceil(lasts / dwell - 1e-9)} samples are needed, or a lower "
+            "bandwidth"
+        )
+    stretch = window / lasts
+    if stretch - 1.0 < 1e-9:
+        stretch = 1.0
+    begin = math.ceil(max(stretch * enters, dead_time) / adc_raster - 1e-6) * adc_raster
+    begin = round(begin, 15)
+    rest = begin - stretch * enters
+    if rest < 1e-6 * adc_raster:
+        rest = 0.0
+    if stretch == 1.0 and rest == 0.0:
+        slower, position = given, traced
+    else:
+        # pypulseqpp's _stretch_gradient: the position at the new raster's
+        # edges, read from the given waveform's, and its steps.
+        total = math.ceil((rest + stretch * count * dt) / dt - 1e-9)
+        asked = (torch.arange(total + 1, dtype=torch.float64) * dt - rest) / stretch
+        position = _interp(traced, edges, asked.clamp(0.0, count * dt))
+        slower = (torch.diff(position, dim=0) / (gamma * dt)).to(given)
+        edges = torch.arange(total + 1, dtype=torch.float64) * dt
+    # pypulseqpp's _sample_gradient_trajectory: the middle of each dwell.
+    times = begin + (torch.arange(samples, dtype=torch.float64) + 0.5) * dwell
+    taken = path[0] + _interp(position, edges, times)[:, : path.shape[1]]
+    return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch)

@@ -297,10 +297,14 @@ g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6,
 peak = mr.design.pns(g, model, 10e-6).norm(dim=-1).max()   # 1 is the limit
 g = mr.design.refine(k, g, max_grad=40e-3, max_slew=150.0, dt=10e-6,
                      pns_model=model, forbidden_bands=bands)  # shorter
+readout = mr.design.align_adc(k, g, bandwidth=250e3)   # .gradient .start .dwell .samples .k
 ```
 
 The sweep, the nerve models and the band reading are copied from pypulseqpp
 and MRArbGrad and return the same waveform.  `refine` then shortens that
 waveform by gradient descent on its timing, after OPTIKS: 2 to 9 % under a
-nerve model, 10 to 55 % where forbidden bands apply, in seconds.  The models predict; the
+nerve model, 10 to 55 % where forbidden bands apply, in seconds.
+`align_adc` plays a readout's waveform slower by the little that makes its
+ADC (samples times dwell, on the ADC raster) cover the wanted section of the
+path exactly, and returns where each sample is taken.  The models predict; the
 scanner's own checks decide.  See `docs/design/gradient-design.md`.
