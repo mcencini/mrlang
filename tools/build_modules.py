@@ -111,6 +111,24 @@ def main() -> None:
         paired(out, nvcc, cxx, finish)
 
 
+def mathdx_notices(mathdx: pathlib.Path, out: pathlib.Path) -> None:
+    """What paired_cuda.so has compiled in asks to travel with it: MathDx's
+    cuFFTDx under NVIDIA's licence, which lets its headers be distributed
+    compiled into an application, and CUTLASS under BSD-3-Clause.  Both are
+    copied from the installed package, and build_wheel.py ships them."""
+    licence = next(mathdx.parent.parent.glob("nvidia_mathdx-*/licenses/LICENSE.txt"))
+    (out / "LICENSE.mathdx.txt").write_text(
+        "paired_cuda.so contains code from NVIDIA MathDx (cuFFTDx).  That code is\n"
+        "not under mrlang's MIT licence: it stays under NVIDIA's terms, below, and\n"
+        "is licensed only for use on systems with NVIDIA GPUs.\n\n"
+        + licence.read_text()
+    )
+    # CUTLASS states its licence at the head of its headers, not in a file.
+    header = mathdx / "external" / "cutlass" / "include" / "cutlass" / "cutlass.h"
+    text = header.read_text()
+    (out / "LICENSE.cutlass.txt").write_text(text[: text.index("*/") + 2] + "\n")
+
+
 def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
     """bartorch's pair kernels (runtime/cuda/paired/ops, unchanged copies of
     its src/csrc/ops/paired*.cu) as paired_cuda.so.  They are cuFFTDx
@@ -134,6 +152,7 @@ def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
     if mathdx is None:
         print("paired_cuda.so: skipped, no nvidia-mathdx headers")
         return
+    mathdx_notices(mathdx, out)
     sizes = os.environ.get("MRLANG_PAIRED_SIZES", "32 192 256").split()
     ranks = os.environ.get("MRLANG_PAIRED_RANKS", "1 4").split()
     archs = os.environ.get("MRLANG_PAIRED_ARCHS", "86 89").split()
