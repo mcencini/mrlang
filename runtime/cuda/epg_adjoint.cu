@@ -37,6 +37,29 @@ template <class N> struct Card {
   __device__ __forceinline__ static float wrap(float x) { return x - rintf(x); }
   __device__ __forceinline__ static Dual<float> wrap(Dual<float> x) { return {wrap(x.v), x.d}; }
 
+  /// The knots around `place`, which becomes the distance from the first.
+  __device__ __forceinline__ static float gather(const float *table, int64_t knots, float &place,
+                                                 float *near, float *slope0, float *far,
+                                                 float *slope1) {
+    const float last = static_cast<float>(knots - 1);
+    const float inside = place <= last ? 1.0f : 0.0f;
+    const float at = fmaxf(0.0f, fminf(place, last));
+    const int64_t knot = min(static_cast<int64_t>(at), knots - 2);
+    place = at - static_cast<float>(knot);
+    table += 8 * knot;
+    for (int c = 0; c < 4; ++c)
+      near[c] = table[c], slope0[c] = table[4 + c], far[c] = table[8 + c],
+      slope1[c] = table[12 + c];
+    return inside;
+  }
+  __device__ __forceinline__ static float gather(const float *table, int64_t knots,
+                                                 Dual<float> &place, float *near, float *slope0,
+                                                 float *far, float *slope1) {
+    const float inside = gather(table, knots, place.v, near, slope0, far, slope1);
+    place.d *= inside;
+    return inside;
+  }
+
   static constexpr int PARTS = Traits<N>::PARTS;
 
   __device__ __forceinline__ void keep(int64_t to, const N *x, int64_t size) {
@@ -66,7 +89,7 @@ template <class N> struct Card {
   }
 };
 
-template <class N, int SETS, int CAPACITY>
+template <class N, int SETS, bool SHAPED, int CAPACITY>
 __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t stride) {
   const int64_t slot = int64_t(blockIdx.x) * WIDTH + threadIdx.x;
   const int64_t entries = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
@@ -74,22 +97,32 @@ __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t strid
               p.by_train + slot / 32 * entries,          p.trajectory};
   N x[SETS * WHICH * CAPACITY], y[SETS * WHICH * CAPACITY], damp[2 * CAPACITY];
   N cotangent[2 * 8];
-  Sweep<N, SETS, Card<N>> sweep{p, env, x, y, damp, cotangent};
+  Sweep<N, SETS, SHAPED, Card<N>> sweep{p, env, x, y, damp, cotangent};
   sweep.run();
 }
 
-template <class N, int SETS> void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
+template <class N, int SETS, bool SHAPED>
+void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
   for (int64_t first = 0; first < p.voxels; first += at_once) {
     const int64_t count = p.voxels - first < at_once ? p.voxels - first : at_once;
     const dim3 blocks(static_cast<unsigned>((count + WIDTH - 1) / WIDTH));
     const int64_t stride = (at_once + WIDTH - 1) / WIDTH * WIDTH;
     if (p.states <= 12)
-      k_adjoint<N, SETS, 12><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
+      k_adjoint<N, SETS, SHAPED, 12><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
     else if (p.states <= 24)
-      k_adjoint<N, SETS, 24><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
+      k_adjoint<N, SETS, SHAPED, 24><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
     else
-      k_adjoint<N, SETS, 64><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
+      k_adjoint<N, SETS, SHAPED, 64><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
   }
+}
+
+template <class N> void pick(const Problem &p, int64_t at_once, cudaStream_t stream) {
+  if (p.sets == 1)
+    launch<N, 1, false>(p, at_once, stream);
+  else if (p.profile)
+    launch<N, 2, true>(p, at_once, stream);
+  else
+    launch<N, 2, false>(p, at_once, stream);
 }
 
 } // namespace
@@ -103,10 +136,6 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_epg_adjoin
   const auto stream = static_cast<cudaStream_t>(stream_);
   if (p->states > 64 || p->coefficients > 8)
     return -1;
-  if (dual)
-    p->sets == 1 ? launch<Dual<float>, 1>(*p, at_once, stream)
-                 : launch<Dual<float>, 2>(*p, at_once, stream);
-  else
-    p->sets == 1 ? launch<float, 1>(*p, at_once, stream) : launch<float, 2>(*p, at_once, stream);
+  dual ? pick<Dual<float>>(*p, at_once, stream) : pick<float>(*p, at_once, stream);
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }

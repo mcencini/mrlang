@@ -162,10 +162,6 @@ class EPGSequence:
                     'not "auto"'
                 )
             train = self.played()
-            if train.shaped:
-                raise NotImplementedError(
-                    "no derivatives by the sequence with shaped pulses"
-                )
             cache[kind] = self._make_tables(
                 train, field=field, diffusion=kind[1], links=True
             )

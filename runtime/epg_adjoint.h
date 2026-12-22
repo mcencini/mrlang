@@ -32,16 +32,19 @@ constexpr float TWO_PI = 6.283185307179586f;
 /// Mirrors _adjoint._Problem in Python.
 struct Problem {
   const int32_t *row_ints;    // (rows, 5): flags, shifts, end, keep, first
+                              // with shapes (rows, 6): the pulse's
   const float *row_values;    // (rows, 8): dt, flip, c, s, sh, cos, sin, precession
+                              // with shapes (rows, 9): knots per radian
   const int32_t *sample_ints; // (samples, 3): flags, shifts, output
   const float *sample_times;  // (samples, 2)
   const float *factors;       // (samples, coefficients, 2)
   const float *tissue[TISSUE], *direction[TISSUE]; // (voxels), or null
   const float *cotangent, *cotangent_direction;    // (outputs, voxels, 2)
   float *by_tissue;                                // (parts, TISSUE, voxels), or null
-  double *by_train;  // (groups, PER_ROW rows + PER_SAMPLE samples, parts)
-  float *trajectory; // card: (slots, voxels of the launch)
-  int64_t rows, samples, coefficients, outputs, states, voxels, stretch;
+  double *by_train;     // (groups, PER_ROW rows + PER_SAMPLE samples, parts)
+  const float *profile; // with shapes: (shapes, knots, 8), see _transition.py
+  float *trajectory;    // card: (slots, voxels of the launch)
+  int64_t rows, samples, coefficients, outputs, states, voxels, stretch, knots;
   int32_t projected, sets;
 };
 
@@ -52,6 +55,28 @@ MRLANG_HD int64_t slots(const Problem &p) {
   return (stretches(p) + p.stretch) * p.sets * WHICH * p.states;
 }
 
+/// A shaped pulse's rotation of (F+, F-, Z), which is linear over the complex
+/// numbers, from its pair (a, b); or a derivative of it.
+template <class N> struct Spinor {
+  using C = Complex<N>;
+  C aa, bb, ab, cross; // a^2, b^2, a b, conj(a) b
+  N keep;              // |a|^2 - |b|^2
+
+  MRLANG_HD void apply(C p, C m, C z, C &np, C &nm, C &nz) const {
+    const C twice = z + z;
+    np = conj(aa) * p - conj(bb) * m - conj(ab) * twice;
+    nm = aa * m - bb * p - ab * twice;
+    nz = cross * p + conj(cross) * m + keep * z;
+  }
+  /// Its adjoint.
+  MRLANG_HD void back(C np, C nm, C nz, C &p, C &m, C &z) const {
+    p = aa * np - conj(bb) * nm + conj(cross) * nz;
+    m = conj(aa) * nm - bb * np + cross * nz;
+    const C half = ab * np + conj(ab) * nm;
+    z = keep * nz - half - half;
+  }
+};
+
 /// What a row does to the states.  Kept while interval and flip repeat.
 template <class N> struct Row {
   float dt = -1, flip = 0;
@@ -60,7 +85,7 @@ template <class N> struct Row {
 };
 
 /// `Env` spells how a number is read, kept and summed on the machine.
-template <class N, int SETS, class Env> struct Sweep {
+template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   const Problem p; // a copy, which no store to the states can change
   Env &env;
   N *x, *y; // state and cotangent: component * states + order
@@ -69,14 +94,15 @@ template <class N, int SETS, class Env> struct Sweep {
   N rate1, rate2, b1, b0, efficiency, diffusion;
   N by[TISSUE];
   Row<N> r;
+  Spinor<N> shape, byAngle, byPhase; // of a shaped pulse; its derivatives
   bool field, diffuses;
 
   MRLANG_HD static N number(float v) { return constant<N>(v); }
   MRLANG_HD N &at(N *s, int set, int which, int64_t k) {
     return s[(set * WHICH + which) * p.states + k];
   }
-  MRLANG_HD const int32_t *ints(int64_t i) const { return p.row_ints + 5 * i; }
-  MRLANG_HD const float *values(int64_t i) const { return p.row_values + 8 * i; }
+  MRLANG_HD const int32_t *ints(int64_t i) const { return p.row_ints + (SHAPED ? 6 : 5) * i; }
+  MRLANG_HD const float *values(int64_t i) const { return p.row_values + (SHAPED ? 9 : 8) * i; }
   MRLANG_HD int64_t before(int64_t i) const { return i ? ints(i - 1)[3] : 1; }
 
   MRLANG_HD void start() {
@@ -117,6 +143,8 @@ template <class N, int SETS, class Env> struct Sweep {
     if (flags & FIXED) {
       r.c = flags & INVERT ? efficiency * v[2] : number(v[2]);
       r.s = number(v[3]), r.sh = number(v[4]);
+    } else if constexpr (SHAPED) {
+      lookUp(i);
     } else {
       sincos_(b1 * r.flip, r.s, r.c);
       r.sh = 0.5f * (1.0f - r.c);
@@ -124,7 +152,8 @@ template <class N, int SETS, class Env> struct Sweep {
     r.first = false;
     if (SETS == 1)
       return;
-    r.frameC = number(v[5]), r.frameS = number(v[6]);
+    // With shapes the frame stands still, and the phase is in the pair.
+    r.frameC = number(SHAPED ? 1.0f : v[5]), r.frameS = number(SHAPED ? 0.0f : v[6]);
     if (field) {
       N s, c;
       sincos_(env.wrap(b0 * v[7]) * TWO_PI, s, c);
@@ -132,6 +161,52 @@ template <class N, int SETS, class Env> struct Sweep {
       r.frameS = r.frameS * c + r.frameC * s;
       r.frameC = turned;
     }
+  }
+
+  /// The rotation of row i's shaped pulse at the voxel's flip, by cubic
+  /// Hermite between the knots of its table, and its derivative by the angle.
+  MRLANG_HD void lookUp(int64_t i) {
+    using C = Complex<N>;
+    using Plain = typename Traits<N>::Plain;
+    const float *v = values(i), perRadian = v[8], step = 1.0f / perRadian;
+    N place = b1 * (r.flip * perRadian);
+    Plain near[4], slope0[4], far[4], slope1[4];
+    const Plain inside =
+        env.gather(p.profile + ints(i)[5] * p.knots * 8, p.knots, place, near, slope0, far, slope1);
+    const N u = place, u2 = u * u, u3 = u2 * u;
+    const N h01 = 3.0f * u2 - 2.0f * u3, h00 = 1.0f - h01;
+    const N h11 = (u3 - u2) * step, h10 = (u3 - 2.0f * u2 + u) * step;
+    // Past the grid the table is held, and has no slope.
+    const N in = Traits<N>::make(inside, Plain{});
+    const N d01 = in * ((u - u2) * (6.0f * perRadian));
+    const N d11 = in * (3.0f * u2 - 2.0f * u), d10 = in * (3.0f * u2 - 4.0f * u + 1.0f);
+    N w[4], d[4];
+    for (int c = 0; c < 4; ++c) {
+      const N n0 = Traits<N>::make(near[c], Plain{}), n1 = Traits<N>::make(far[c], Plain{});
+      const N s0 = Traits<N>::make(slope0[c], Plain{}), s1 = Traits<N>::make(slope1[c], Plain{});
+      w[c] = h00 * n0 + h10 * s0 + h01 * n1 + h11 * s1;
+      d[c] = d01 * (n1 - n0) + d10 * s0 + d11 * s1;
+    }
+    const C phase{number(v[5]), number(-v[6])};
+    const C a{w[0], w[1]}, da{d[0], d[1]};
+    const C b = C{w[2], w[3]} * phase, db = C{d[2], d[3]} * phase;
+    shape = {a * a, b * b, a * b, conj(a) * b, dot(a, a) - dot(b, b)};
+    const C ada = a * da, bdb = b * db;
+    const N slope = dot(a, da) - dot(b, db);
+    byAngle = {ada + ada, bdb + bdb, da * b + a * db, conj(da) * b + conj(a) * db, slope + slope};
+    const auto behind = [](C x) { return C{x.im, -x.re}; }; // -i x, as b turns
+    const C none{number(0.0f), number(0.0f)}, quarter = behind(shape.bb);
+    byPhase = {none, quarter + quarter, behind(shape.ab), behind(shape.cross), number(0.0f)};
+  }
+
+  /// F+, F- and Z of the two real sets, and back.
+  using States = N[2][WHICH];
+  MRLANG_HD static void join(const States &v, Complex<N> &p, Complex<N> &m, Complex<N> &z) {
+    p = {v[1][P], v[0][P]}, m = {v[1][M], v[0][M]}, z = {v[0][Z], -v[1][Z]};
+  }
+  MRLANG_HD static void split(Complex<N> p, Complex<N> m, Complex<N> z, States &v) {
+    v[1][P] = p.re, v[0][P] = p.im, v[1][M] = m.re, v[0][M] = m.im;
+    v[0][Z] = z.re, v[1][Z] = -z.im;
   }
 
   /// Spoiling and dephasing, from `held` orders to `count`.
@@ -199,20 +274,37 @@ template <class N, int SETS, class Env> struct Sweep {
   MRLANG_HD N along(int64_t k) { return diffuses ? r.e1 * damp[2 * k] : r.e1; }
   MRLANG_HD N across(int64_t k) { return diffuses ? r.e2 * damp[2 * k + 1] : r.e2; }
 
+  MRLANG_HD void relax(int64_t k, N (&v)[SETS][WHICH]) {
+    const N e1 = along(k), e2 = across(k);
+    for (int set = 0; set < SETS; ++set)
+      v[set][P] = v[set][P] * e2, v[set][M] = v[set][M] * e2, v[set][Z] = v[set][Z] * e1;
+    if (k == 0)
+      v[0][Z] = v[0][Z] + r.recovery;
+  }
+
   MRLANG_HD void forward(int64_t i) {
     read(i);
     shift(i);
     const N hs = 0.5f * r.s;
     const int64_t count = ints(i)[3];
+    const bool shaped = SHAPED && !(ints(i)[0] & FIXED);
     for (int64_t k = 0; k < count; ++k) {
       N v[SETS][WHICH];
       turn(k, v);
-      const N e1 = along(k), e2 = across(k);
+      relax(k, v);
+      if constexpr (SHAPED)
+        if (shaped) {
+          Complex<N> q[WHICH], n[WHICH];
+          join(v, q[P], q[M], q[Z]);
+          shape.apply(q[P], q[M], q[Z], n[P], n[M], n[Z]);
+          split(n[P], n[M], n[Z], v);
+          for (int set = 0; set < SETS; ++set)
+            for (int which = 0; which < WHICH; ++which)
+              at(x, set, which, k) = v[set][which];
+          continue;
+        }
       for (int set = 0; set < SETS; ++set) {
-        const N pl = v[set][P] * e2, mi = v[set][M] * e2;
-        N z = v[set][Z] * e1;
-        if (k == 0 && set == 0)
-          z = z + r.recovery;
+        const N pl = v[set][P], mi = v[set][M], z = v[set][Z];
         const N d = pl - mi, u = r.sh * d + r.s * z;
         at(x, set, P, k) = pl - u;
         at(x, set, M, k) = mi + u;
@@ -230,27 +322,48 @@ template <class N, int SETS, class Env> struct Sweep {
     const int64_t count = ints(i)[3];
     const N hs = 0.5f * r.s, zero = number(0.0f);
     N angle = zero, inverted = zero, cot1 = zero, cot2 = zero, spread = zero, turned = zero;
+    N phase = zero;
+    const bool shaped = SHAPED && !(flags & FIXED);
     for (int64_t k = 0; k < count; ++k) {
-      N v[SETS][WHICH], w[SETS][WHICH];
+      N v[SETS][WHICH], w[SETS][WHICH], q[SETS][WHICH]; // before and after relaxation
       turn(k, v);
+      for (int set = 0; set < SETS; ++set)
+        for (int which = 0; which < WHICH; ++which)
+          q[set][which] = v[set][which];
+      relax(k, q);
+      // The rotation back, and its derivatives against the cotangent.
+      if constexpr (SHAPED)
+        if (shaped) {
+          Complex<N> s[WHICH], c[WHICH], d[WHICH];
+          for (int set = 0; set < SETS; ++set)
+            for (int which = 0; which < WHICH; ++which)
+              w[set][which] = at(y, set, which, k);
+          join(q, s[P], s[M], s[Z]);
+          join(w, c[P], c[M], c[Z]);
+          byAngle.apply(s[P], s[M], s[Z], d[P], d[M], d[Z]);
+          angle = angle + dot(c[P], d[P]) + dot(c[M], d[M]) + dot(c[Z], d[Z]);
+          byPhase.apply(s[P], s[M], s[Z], d[P], d[M], d[Z]);
+          phase = phase + dot(c[P], d[P]) + dot(c[M], d[M]) + dot(c[Z], d[Z]);
+          shape.back(c[P], c[M], c[Z], d[P], d[M], d[Z]);
+          split(d[P], d[M], d[Z], w);
+        }
+      if (!shaped)
+        for (int set = 0; set < SETS; ++set) {
+          const N z = q[set][Z], d = q[set][P] - q[set][M];
+          const N pb = at(y, set, P, k), mb = at(y, set, M, k), zb = at(y, set, Z, k);
+          const N ub = mb - pb;
+          angle = angle + ub * (hs * d + r.c * z) + zb * (0.5f * r.c * d - r.s * z);
+          inverted = inverted + zb * z;
+          const N db = r.sh * ub + hs * zb;
+          w[set][P] = pb + db, w[set][M] = mb - db;
+          w[set][Z] = r.c * zb + r.s * ub;
+        }
       const N e1 = along(k), e2 = across(k);
       const float l = static_cast<float>(k);
       for (int set = 0; set < SETS; ++set) {
         const bool recovers = k == 0 && set == 0;
-        const N pl = v[set][P] * e2, mi = v[set][M] * e2;
-        N z = v[set][Z] * e1;
-        if (recovers)
-          z = z + r.recovery;
-        const N pb = at(y, set, P, k), mb = at(y, set, M, k), zb = at(y, set, Z, k);
-        const N ub = mb - pb, d = pl - mi;
-        // The rotation's derivative by its angle, against the cotangent.
-        angle = angle + ub * (hs * d + r.c * z) + zb * (0.5f * r.c * d - r.s * z);
-        inverted = inverted + zb * z;
-        const N db = r.sh * ub + hs * zb;
-        w[set][P] = pb + db, w[set][M] = mb - db;
-        w[set][Z] = r.c * zb + r.s * ub;
-        // The relaxation's, by the exponents.
-        const N transverse = w[set][P] * pl + w[set][M] * mi;
+        // The relaxation's derivative, by its exponents.
+        const N transverse = w[set][P] * q[set][P] + w[set][M] * q[set][M];
         const N kept = w[set][Z] * v[set][Z] * e1;
         cot2 = cot2 + transverse;
         cot1 = cot1 + kept;
@@ -286,7 +399,7 @@ template <class N, int SETS, class Env> struct Sweep {
       by[B0] = by[B0] + turned * (TWO_PI * values(i)[7]);
     }
     env.total(i * PER_ROW + BY_TIME, time);
-    env.total(i * PER_ROW + BY_PHASE, turned);
+    env.total(i * PER_ROW + BY_PHASE, SHAPED ? phase : turned);
     if (!(flags & FIXED)) {
       env.total(i * PER_ROW + BY_FLIP, angle * b1);
       by[B1] = by[B1] + angle * r.flip;

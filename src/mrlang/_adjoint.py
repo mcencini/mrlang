@@ -39,9 +39,10 @@ class _Problem(ctypes.Structure):
         ("tissue", ctypes.c_void_p * len(TISSUE)),
         ("direction", ctypes.c_void_p * len(TISSUE)),
         *((n, ctypes.c_void_p) for n in ("cotangent", "cotangent_direction")),
-        *((n, ctypes.c_void_p) for n in ("by_tissue", "by_train", "trajectory")),
+        *((n, ctypes.c_void_p) for n in ("by_tissue", "by_train", "profile")),
+        ("trajectory", ctypes.c_void_p),
         *((n, ctypes.c_int64) for n in ("rows", "samples", "coefficients", "outputs")),
-        *((n, ctypes.c_int64) for n in ("states", "voxels", "stretch")),
+        *((n, ctypes.c_int64) for n in ("states", "voxels", "stretch", "knots")),
         ("projected", ctypes.c_int32),
         ("sets", ctypes.c_int32),
     ]
@@ -59,6 +60,10 @@ def adjoint(
 
     With a ``direction`` in the tissue, the derivative of that gradient along
     it, while the cotangent moves along ``change``."""
+    if tables.profile is not None and tables.profile.shape[0] > 1:
+        places = tables.across_slice()  # the signal is their mean
+        parts = [adjoint(t, tissue, cotangent, direction, change) for t in places]
+        return tuple(sum(p) / len(places) for p in zip(*parts, strict=True))
     device, voxels = cotangent.device, cotangent.shape[-1]
     lib = adjoint_library(device.type)
     if lib is None:
@@ -87,6 +92,9 @@ def adjoint(
     p.cotangent_direction = None if dv is None else dv.data_ptr()
     p.by_tissue = by_tissue.data_ptr()
     p.rows, p.samples, p.coefficients, p.outputs = rows, samples, 1, samples
+    if tables.profile is not None:
+        shapes = tables.profile_on(device)
+        p.profile, p.knots = shapes.data_ptr(), shapes.shape[1]
     p.states, p.voxels, p.sets = states, voxels, 1 + tables.phased
     entries = rows * PER_ROW + samples * PER_SAMPLE
     if device.type == "cpu":

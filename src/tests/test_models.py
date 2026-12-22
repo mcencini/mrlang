@@ -1015,6 +1015,12 @@ def design(name):
     def make(flip, phases, TR, TI, efficiency):
         return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **GEOMETRY)
 
+    if name == "shaped":
+
+        def make(flip, phases, TR, TI, efficiency):
+            slices = dict(shape=lopsided(), slice_samples=3, slice_extent=1.2)
+            return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **slices)
+
     if name == "one axis":
         phases = 180.0 * (torch.arange(40) % 2)
     lengths = 10 + 3 * torch.rand(40, generator=gen(3), dtype=torch.float64)
@@ -1038,9 +1044,11 @@ STEPS = {"fse": (1.0, 1.0, 0.05, 2.0, 1.0), "mrf": (1.0, 1.0, 0.1, 2.0, 0.02)}
 
 @pytest.mark.parametrize("order", ["signal", "derivatives"])
 @pytest.mark.parametrize("what", ["", "field", "diffusion"])
-@pytest.mark.parametrize("name", ["fse", "mrf", "one axis"])
+@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_the_sequence(device, name, what, order):
+    if (name, what) == ("shaped", "diffusion"):
+        pytest.skip("diffusion does not go with shaped pulses")
     make, numbers = design(name)
     n = 21
     maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
@@ -1129,7 +1137,6 @@ def test_what_has_no_gradient_by_the_sequence_says_so():
     flips = torch.full((5,), 20.0, requires_grad=True)
     T1 = torch.tensor([1000.0])
     for more, tissue_ in (
-        (dict(shape=HANN), {}),
         (dict(repetitions="auto"), {}),
         ({}, {"T2prime": 50.0}),
     ):

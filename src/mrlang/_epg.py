@@ -390,8 +390,9 @@ def _tables(
                 at = len(pulses) - 1
                 link(links.rows, e[4], at, BY_FLIP, 1.0 if flip == e[1] else -1.0)
                 link(links.rows, e[5], at, BY_PHASE, 1.0)
-                link(links.rows, framed, at, BY_PHASE, -1.0)
-                framed = e[5]
+                if not shaped:  # otherwise the frame stands still
+                    link(links.rows, framed, at, BY_PHASE, -1.0)
+                    framed = e[5]
         elif e[0] == "sample":
             if not pulses or shifts > MAX_SHIFT:
                 push(**_IDLE)

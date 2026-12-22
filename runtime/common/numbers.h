@@ -122,6 +122,26 @@ template <class F> struct Traits<Dual<F>> {
   static MRLANG_HD F part(Dual<F> x, int i) { return i ? x.d : x.v; }
 };
 
+/// A complex number of them.
+template <class N> struct Complex {
+  N re, im;
+};
+template <class N> MRLANG_HD Complex<N> operator+(Complex<N> a, Complex<N> b) {
+  return {a.re + b.re, a.im + b.im};
+}
+template <class N> MRLANG_HD Complex<N> operator-(Complex<N> a, Complex<N> b) {
+  return {a.re - b.re, a.im - b.im};
+}
+template <class N> MRLANG_HD Complex<N> operator*(Complex<N> a, Complex<N> b) {
+  return {a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re};
+}
+template <class N> MRLANG_HD Complex<N> operator*(N a, Complex<N> b) {
+  return {a * b.re, a * b.im};
+}
+template <class N> MRLANG_HD Complex<N> conj(Complex<N> a) { return {a.re, -a.im}; }
+/// The real part of conj(a) b.
+template <class N> MRLANG_HD N dot(Complex<N> a, Complex<N> b) { return a.re * b.re + a.im * b.im; }
+
 /// The same plain value in every lane, with no derivative.
 template <class N> MRLANG_HD N constant(float v) {
   using F = typename Traits<N>::Plain;
