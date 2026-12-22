@@ -23,7 +23,14 @@ from collections.abc import Mapping, Sequence
 import torch
 
 from ._adjoint import signal
-from ._epg import PROPERTIES, Tables, Train, simulate, simulation_kind
+from ._epg import (
+    NOT_ANALYTIC,
+    PROPERTIES,
+    Tables,
+    Train,
+    simulate,
+    simulation_kind,
+)
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._pools import POOL_PROPERTIES
@@ -417,11 +424,7 @@ class SequenceModel(NonlinearOperator):
                 sequence.playings_for(self.kind, 2) if sequence.settles else self.tables
             ).analytic
         ):
-            raise ValueError(
-                "T2prime damps each sample by how long it has gone unrefocused, "
-                "which this sequence does not say: its orders and its time do "
-                "not grow together"
-            )
+            raise ValueError(NOT_ANALYTIC)
         samples = sequence.tables.samples
         if basis is not None:
             if basis.dim() != 2 or basis.shape[1] != samples:

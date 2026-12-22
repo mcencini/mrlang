@@ -19,7 +19,7 @@ import math
 
 import torch
 
-from ._epg import POOLED, PROPERTIES, Tables, simulate, simulation_kind
+from ._epg import POOLED, PROPERTIES, Tables, lapses, simulate, simulation_kind
 from ._links import PER_ROW, PER_SAMPLE, Links
 from ._pools import (
     POOL_PROPERTIES,
@@ -374,6 +374,8 @@ def _room(device: torch.device) -> int:
 def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
     """``(samples, V)``, or ``(samples, 1 + len(names), V)`` with derivatives,
     for unit amplitude.  ``tissue`` holds tensors ``(V,)`` in mrlang's units."""
+    if "T2prime" in tissue:
+        return _spread(sequence, dict(tissue), tuple(names))
     others = sorted(set(tissue) - {*TISSUE, *POOL_PROPERTIES})
     if others:
         raise NotImplementedError(
@@ -388,3 +390,27 @@ def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
         return _Settled.apply(numbers, sequence, properties, tuple(names), *maps)
     tables = sequence.tables_to_differentiate(properties)
     return _Signal.apply(tables.links.values(), tables, properties, tuple(names), *maps)
+
+
+def _spread(sequence, tissue: dict[str, torch.Tensor], names: tuple) -> torch.Tensor:
+    """``signal`` with a spread of the field.  It damps every sample by how
+    long that has gone unrefocused (BlochSim, ``_epg_kernels.hpp``) and does
+    not reach the states, so the sweep runs without it."""
+    if "velocity" in tissue:
+        raise NotImplementedError("flow together with T2'")
+    rate = 1e3 / tissue.pop("T2prime")
+    others = tuple(n for n in names if n != "T2prime")
+    train = sequence.train().repeat(2) if sequence.settles else sequence.played()
+    numbers = Links(train.leaves).values()
+    time = lapses(train.events, numbers).abs().to(rate.device, torch.float32)
+    still = signal(sequence, tissue, others)
+    if not names:
+        return still * torch.exp(-time[:, None] * rate)
+    y = still[:, None] if not others else still
+    y = y * torch.exp(-time[:, None] * rate)[:, None]
+    if "T2prime" not in names:
+        return y
+    slope = y[:, :1] * (time[:, None] * rate**2 * 1e-3)[:, None]
+    columns = {n: y[:, 1 + i : 2 + i] for i, n in enumerate(others)}
+    columns["T2prime"] = slope
+    return torch.cat([y[:, :1], *(columns[n] for n in names)], 1)

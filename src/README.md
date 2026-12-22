@@ -273,8 +273,7 @@ linear solve. This assumes a converged fit with a small remaining misfit.
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
 limit on the CPU); no diffusion or flow together with several
 pools; compiled kernels
-for one exchanging pool and a semisolid one; no derivatives by the sequence
-with T2'. BlochSim covers those and can be used
+for one exchanging pool and a semisolid one. BlochSim covers those and can be used
 through `mr.SignalModel`.
 
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim

@@ -1191,13 +1191,68 @@ def test_blochsim_gives_the_same_gradient_by_the_sequence(pools):
     assert rel(*grads) < 2e-5
 
 
-def test_what_has_no_gradient_by_the_sequence_says_so():
-    flips = torch.full((5,), 20.0, requires_grad=True)
-    T1 = torch.tensor([1000.0])
-    with pytest.raises(NotImplementedError, match="by the sequence"):
-        mr.MRF(flips, 10.0)(T1, 80.0, T2prime=50.0)
+def off_echo(flips, half, early, repetitions):
+    """Spin echoes read ``early`` before and after they form, in seconds."""
+    t = mr.Train().pulse(flips[0], 0.0)
+    t.wait(half)
+    for flip in flips[1:]:
+        t.dephase().pulse(flip, math.pi / 2).dephase()
+        t.wait(half - early).sample(math.pi / 2)
+        t.wait(2 * early).sample(math.pi / 2).wait(half - early)
+    t.spoil().wait(0.3)
+    return mr.EPGSequence(t, repetitions=repetitions)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("repetitions", [1, 3, "auto"])
+def test_gradients_with_a_spread_of_the_field(device, repetitions):
+    n = 9
+    T1, T2, _ = tissue(n, device)
+    maps = {"T1": T1, "T2": T2, "T2prime": torch.linspace(10, 200, n).to(device)}
+    flips = [
+        torch.tensor(v, dtype=torch.float64, requires_grad=True) for v in (1.5, 2.8)
+    ]
+    timings = [
+        torch.tensor(v, dtype=torch.float64, requires_grad=True) for v in (8e-3, 1e-3)
+    ]
+    leaves = flips + timings
+    names = ("T2prime", "T2")
+
+    def sequence(flip0, flip1, half, early):
+        return off_echo([flip0, flip1, flip1], half, early, repetitions)
+
+    y = sequence(*leaves)(**maps)
     with torch.no_grad():
-        mr.MRF(flips, 10.0)(T1, 80.0, T2prime=50.0)
+        assert rel(y, sequence(*map(float, leaves))(**maps)) < 1e-5
+    # The derivatives are those of the model as an operator.
+    J = sequence(*leaves).derivatives(*names, **maps)
+    M = sequence(*map(float, leaves)).operator((n,), *names, known={"T1": T1})
+    want = M._simulate(M.initial(1.0, **{k: maps[k] for k in names}), True)
+    for got, k in ((J[0], 2), (J[1], 0), (J[2], 1)):
+        assert rel(got, want[:, k]) < 1e-4
+    # And the gradients by the sequence those of differences.
+    v = torch.randn(J.shape, dtype=torch.complex64, generator=gen(3)).to(device)
+    v = v * torch.tensor([1.0, 1e2, 1e2], device=device)[:, None, None]
+
+    def loss(*given):
+        out = sequence(*given).derivatives(*names, **maps)
+        return (out * v.conj()).real.double().sum()
+
+    grads = torch.autograd.grad(loss(*leaves), leaves)
+    for i, h in enumerate((0.02, 0.02, 1e-4, 1e-4)):
+        given = [float(x) for x in leaves]
+        ends = []
+        for step in (h, -h, 2 * h, -2 * h):
+            given[i] = float(leaves[i]) + step
+            ends.append(float(loss(*given)))
+        slope = (8 * (ends[0] - ends[1]) - (ends[2] - ends[3])) / (12 * h)
+        assert float(grads[i]) == pytest.approx(slope, rel=2e-3)
+
+
+def test_a_spread_of_the_field_needs_orders_that_tell_the_time():
+    flips = torch.full((5,), 20.0, requires_grad=True)
+    with pytest.raises(ValueError, match="do not grow together"):
+        mr.MRF(flips, [10.0, 11, 12, 13, 14])(torch.tensor([1e3]), 80.0, T2prime=50.0)
 
 
 def one_tr(repetitions, x):

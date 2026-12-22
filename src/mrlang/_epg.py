@@ -289,6 +289,12 @@ class Tables:
         return self._on[key]
 
 
+NOT_ANALYTIC = (
+    "T2prime damps each sample by how long it has gone unrefocused, which this "
+    "sequence does not say: its orders and its time do not grow together"
+)
+
+
 def _windings_are_uniform(stretches: list[tuple[int, float]], span: float) -> bool:
     """Whether the order advances at one rate through the train, so that it
     also says how long a state has dephased.  From BlochSim,
@@ -306,33 +312,58 @@ def _windings_are_uniform(stretches: list[tuple[int, float]], span: float) -> bo
     )
 
 
-def _lapses(events: list[tuple]) -> tuple[bool, list[float]]:
+def lapses(events: list[tuple], numbers: torch.Tensor) -> torch.Tensor:
+    """The unrefocused times of ``_lapses`` in seconds, as a function of the
+    train's ``numbers`` (``Links.values``)."""
+    analytic, values, terms = _lapses(events)
+    if not analytic:
+        raise ValueError(NOT_ANALYTIC)
+    by = torch.zeros((len(values), len(numbers)), dtype=torch.float64)
+    for at, leaf, factor in terms:
+        by[at, leaf] += factor
+    return torch.tensor(values, dtype=torch.float64) + by @ (numbers - numbers.detach())
+
+
+def _lapses(
+    events: list[tuple],
+) -> tuple[bool, list[float], list[tuple[int, int, float]]]:
     """Whether a field may be read off the samples, and the signed time each
-    has gone unrefocused.  From BlochSim's ``_pack_events``."""
+    has gone unrefocused.  From BlochSim's ``_pack_events``.  Last, what each
+    time depends on: (sample, number of the train, factor)."""
     now, turned_at, orders = 0.0, 0.0, 0
     turning, spoiled = False, False
     per_order = None
     stretches: list[tuple[int, float]] = []
     lapses: list[tuple[float, int]] = []
+    terms: list[tuple[int, int, float]] = []
+    waits: list[int] = []  # the numbers in the time since the last pulse
+    first: list[int] = []  # and in the first stretch between two
     for e in events:
         if e[0] == "wait":
             now += e[1]
+            waits += [] if e[2] is None else [e[2]]
         elif e[0] == "dephase":
             orders += e[1]
         elif e[0] == "spoil":
             spoiled = True
         elif e[0] == "sample":
+            terms += [(len(lapses), leaf, 1.0) for leaf in waits]
             lapses.append((now - turned_at, orders))
         elif e[0] == "pulse":  # an inversion turns nothing transverse
             span = now - turned_at
             if turning and not spoiled and span > 0.0:
                 stretches.append((orders, span))
                 if per_order is None and orders:
-                    per_order = span / orders
+                    per_order, first = span / orders, waits
+                    per_leaf = 1 / orders
+            waits = []
             turning, spoiled, orders, turned_at = True, False, 0, now
-    return _windings_are_uniform(stretches, now), [
-        since - (shifts * per_order if per_order else 0.0) for since, shifts in lapses
-    ]
+    values = []
+    for at, (since, shifts) in enumerate(lapses):
+        values.append(since - (shifts * per_order if per_order else 0.0))
+        if per_order and shifts:
+            terms += [(at, leaf, -shifts * per_leaf) for leaf in first]
+    return _windings_are_uniform(stretches, now), values, terms
 
 
 def _tables(
@@ -354,7 +385,7 @@ def _tables(
     axis = phases[0] if phases else 0.0
     turns = [(p - axis) / math.pi for p in phases]
     phased = any(abs(t - round(t)) > 1e-6 for t in turns)
-    analytic, lapses = _lapses(events)
+    analytic, lapses, _ = _lapses(events)
     if links is not None:
         analytic = False
         if any(e[5] is not None for e in events if e[0] == "pulse"):
