@@ -184,6 +184,16 @@ def test_projection_during_the_simulation(device, coefficients, name):
     assert rel(small(x), B.conj().T @ full(x)) < 2e-6
 
 
+def test_shipped_cuda_code_keeps_to_what_every_card_has():
+    """LLVM writes max.NaN for sm_60 too, and only the driver refuses it."""
+    import pathlib
+
+    libraries = (pathlib.Path(mr.__file__).parent / "_kernels").glob("*_cuda.so")
+    for path in libraries:
+        code = path.read_bytes()
+        assert b"max.NaN" not in code and b"min.NaN" not in code, path.name
+
+
 def test_a_basis_changed_in_place_is_noticed():
     s = SEQUENCES["fse"]
     B = torch.eye(s.tables.samples, dtype=torch.complex64)[:3].clone()

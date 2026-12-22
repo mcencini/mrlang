@@ -115,7 +115,10 @@ struct Math {
       Value e = b.create<math::ExpOp>(loc, x);
       return {e, b.create<math::ExpM1Op>(loc, x)};
     }
-    x = b.create<arith::MaximumFOp>(loc, x, cst(-87.0));
+    // Not arith.maximumf: on a card that is max.NaN, which needs sm_80.
+    // Written like this a NaN still comes out as one.
+    x = select(b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, x, cst(-87.0)),
+               cst(-87.0), x);
     Value n = b.create<arith::FPToSIOp>(
         loc, integer(), sub(mul(x, cst(1.44269504088896341)), cst(0.5)));
     Value nf = b.create<arith::SIToFPOp>(loc, number(), n);
