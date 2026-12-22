@@ -3,14 +3,47 @@
 ```python
 import mrlang as mr
 
-C = mr.Coils(maps, maps.shape[1:])       # image -> coil images
-F = mr.FFT(maps.shape, axes=(-2, -1), centred=True)
-M = mr.Sampling(mask, maps.shape)
-A = M @ F @ C
+A = mr.Sense(maps, mask=mask)       # Sampling @ FFT @ Coils
 
 y = A(x); g = A.H(y); z = A.N(x)    # differentiable PyTorch calls
+x = mr.fista(A.N, A.H(y), mr.priors.Wavelet((-2, -1), 2e-3))
 print(A.N.plan("cuda"))             # what runs, fused or not
 ```
+
+`mr.Sense` returns the product of elementary operators, which can also be
+written out:
+
+```python
+C = mr.Coils(maps, maps.shape[1:])       # image -> coil images
+F = mr.FFT(maps.shape, axes=(-2, -1))    # centred by default
+P = mr.Sampling(mask, maps.shape)
+A = P @ F @ C
+```
+
+Operators have bartorch's names and argument order.  `mr.Sense` also takes a
+trajectory (`traj=`, `weights=`) and a temporal basis (`basis=`, laid out
+`(coefficients, frames)`), Cartesian or not. With a basis the unknowns are
+coefficient images and `A.N` is one fused kernel that never forms a frame.
+
+## Priors
+
+A prior carries its weight and, if it has one, its transform. `mr.fista`
+takes one that acts on the image; `mr.admm` takes one or several of any kind.
+
+| prior | `g` |
+| --- | --- |
+| `L1(weight, joint_axes)` | `weight * sum abs(x)` |
+| `L2(weight)` | `weight / 2 * norm(x)^2` |
+| `Wavelet(axes, weight, ...)` | L1 of the wavelet coefficients |
+| `TotalVariation(axes, weight, ...)` | L1 of the gradient magnitude |
+| `LocallyLowRank(axes, weight, ...)` | singular values of image blocks |
+| `NonNegative()` | real and imaginary parts at least zero |
+| `ImplicitPrior(denoiser, sigma)` | a denoiser as the proximal step |
+
+Anything with `prox(v, step)` and `transform(shape)` is a prior, and `fista`
+still takes a plain function `prox(v, step)`.
+
+## Kernels
 
 Kernels are compiled **ahead of time**, by `tools/build_kernels.py`, per
 operator *form* (which operators, of which ranks, composed how) and for any

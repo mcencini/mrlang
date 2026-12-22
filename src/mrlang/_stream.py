@@ -32,7 +32,17 @@ import os
 
 import torch
 
-from ._linop import FFT, Dwt, LinearOperator, Mix, Multiply, Pad, _Adjoint, _Compose
+from ._linop import (
+    _DERIVED,
+    FFT,
+    Dwt,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Pad,
+    _Adjoint,
+    _Compose,
+)
 
 HEADROOM = 0.2  # the share of free memory that is never planned for
 #: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
@@ -178,9 +188,7 @@ def free_memory(device: torch.device) -> int:
 
 def _clone(op: LinearOperator, **changes) -> LinearOperator:
     new = object.__new__(type(op))
-    new.__dict__.update(
-        {k: v for k, v in op.__dict__.items() if k not in ("_H", "_N", "_plans")}
-    )
+    new.__dict__.update({k: v for k, v in op.__dict__.items() if k not in _DERIVED})
     new.__dict__.update(changes)
     return new
 

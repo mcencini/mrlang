@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from ._linop import LinearOperator
+from ._linop import _DERIVED, LinearOperator
 
 
 class TorchOp(LinearOperator):
@@ -51,7 +51,7 @@ class TorchOp(LinearOperator):
         if "_H" not in self.__dict__:
             other = object.__new__(type(self))
             other.__dict__.update(
-                {k: v for k, v in self.__dict__.items() if k not in ("_N", "_plans")}
+                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
             )
             other.adjoint = not self.adjoint
             other.ishape, other.oshape = self.oshape, self.ishape

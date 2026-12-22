@@ -33,6 +33,11 @@ def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
     )
 
 
+#: What an operator object caches about itself.  A modified copy (an adjoint,
+#: a slab) must not inherit any of it.
+_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole")
+
+
 class Emitter:
     """Collects the MLIR lines of one operator and the weights it refers to."""
 
@@ -185,23 +190,28 @@ class Multiply(LinearOperator):
         ):
             weights = weights[0]
         target = self.oshape[len(self.oshape) - weights.dim() :]
-        weights = weights.expand(target).contiguous()
+        #: Dimensions of the weights kept at size one and broadcast by the
+        #: kernel (see ``Coils``) instead of being expanded.
+        self._ones = tuple(d for d in self._shared if weights.shape[d] == 1)
+        weights = weights.expand(
+            [1 if d in self._ones else n for d, n in enumerate(target)]
+        ).contiguous()
         #: Complex weights kept as (re, im) pairs of a narrow real type.
         self.pairs = storage is not None and weights.dtype.is_complex
         if self.pairs:
             weights = torch.view_as_real(weights)
         self.weights = weights.to(storage) if storage is not None else weights
 
+    #: Weight dimensions that may stay at size one; only patterns the catalog
+    #: has kernels for.
+    _shared: tuple[int, ...] = ()
+
     def _wtype(self) -> str:
+        rank = self.weights.dim() - int(self.pairs)
+        sizes = ["1x" if d in self._ones else "?x" for d in range(rank)]
         if self.pairs:
-            return (
-                "tensor<"
-                + "?x" * (self.weights.dim() - 1)
-                + "2x"
-                + _ELEM[self.weights.dtype]
-                + ">"
-            )
-        return _tensor_type(self.weights.dim(), self.weights.dtype)
+            sizes.append("2x")
+        return f"tensor<{''.join(sizes)}{_ELEM[self.weights.dtype]}>"
 
     def _emit(self, e: Emitter) -> str:
         attr = " {pairs}" if self.pairs else ""
@@ -280,6 +290,11 @@ class Coils(Multiply):
         if missing:
             coils, *spatial = sensitivities.shape
             sensitivities = sensitivities.reshape(coils, *(1,) * missing, *spatial)
+        # Maps shared by a series of 2-D or 3-D images are stored once; the
+        # kernel broadcasts them.
+        shape = sensitivities.shape
+        if len(shape) in (4, 5) and shape[1] == 1 and 1 not in (shape[0], *shape[2:]):
+            self._shared = (1,)
         super().__init__(sensitivities, ishape=image_shape, storage=storage)
 
 
@@ -639,8 +654,9 @@ def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
         m, B = m.to(torch.float32), B.to(torch.float32)
     rank, axis = len(basis.oshape), basis.axis
-    if m.dim() != rank - axis:  # exactly (frames, *samples)
+    if m.dim() > rank - axis:  # it varies along the axes before the frames
         return None
+    m = m.expand(basis.oshape[axis:])  # (frames, *samples)
     energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
     W = torch.einsum("tk,tj,t...->kj...", B.conj(), B, energy.to(B.dtype))
     return Mix(W, basis.ishape, axis=axis)

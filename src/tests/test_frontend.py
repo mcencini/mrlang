@@ -656,12 +656,10 @@ def test_total_variation_reconstruction_by_admm(device):
     mask[14:18, 14:18] = 1.0
     A = mr.Sampling(mask.to(device)) @ mr.FFT(shape, axes=(0, 1), centred=True)
     y = A(truth)
-    G = mr.Gradient(shape)
     rec = mr.admm(
         A.N,
         A.H(y),
-        G,
-        lambda v, step: mr.soft_threshold(v, 0.01 * step),
+        mr.priors.TotalVariation((0, 1), 0.01, isotropic=False),
         rho=0.5,
         iters=80,
     )
@@ -1111,3 +1109,17 @@ def test_solver_vectors_come_out_of_the_operator_budget():
     assert all("slab(s) of 4 " in line for line in seen), seen[0]
     assert "set aside for the solver" in seen[0]
     assert rel(got, want) < 1e-5
+
+
+def test_a_slab_does_not_reuse_the_split_of_the_operator_it_is_cut_from():
+    """Coil maps that ran on their own first (as a step of an unfused product)
+    remember how they split; a slab of the product must not take that over."""
+    g = torch.Generator().manual_seed(7)
+    maps = torch.randn(4, 8, 8, dtype=torch.complex64, generator=g)
+    x = torch.randn(8, 8, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(30, 2, generator=g) - 0.5) * 8
+    A = mr.NUFFT(traj, maps.shape) @ mr.Coils(maps, (8, 8))
+    whole = A(x)
+    for slab in (1, 2):
+        with mr.memory(slab=slab):
+            assert rel(A(x), whole) < 1e-5
