@@ -151,16 +151,92 @@ Arguments, checks and boundary rules are bartorch's. All but the last run as
 PyTorch copies between compiled kernels. A convolution is a product of FFTs
 and a diagonal, planned as in BART's `conv.c`, so it uses compiled kernels.
 
-## Signal models
+## Nonlinear operators
 
-`mr.SignalModel(model)` puts a voxelwise nonlinear model in front of compiled
-encoding. `model` is a BlochSim `ModelOperator` (its own CPU and CUDA kernels
-and its `A_jvp`/`A_vjp` are used) or any PyTorch function with the same
-layout. `mr.gauss_newton(M, E, y, x0)` fits parameter maps through an
-encoding operator `E`; the encoding's normal operator is one fused kernel
-reused by every step, and only the Jacobian is rebound. This is the first
-stage of the design in `docs/design/bartorch-strategies.md`, section 20: the
-model is an external step, not yet an op the compiler rewrites around.
+`mr.NonlinearOperator` is a function with a derivative. `F(x)` evaluates it
+(and supports `backward`), `F.linearize(x)` returns the Jacobian at `x` as an
+ordinary linear operator with `.H`, `.N` and `.plan()`. Nonlinear operators
+compose with linear ones on either side (`E @ M`, `M @ L`) and with each
+other, and support `+`, `-` and scaling. The adjoint is the one of the real
+inner product `Re <a, b>`, which is what `backward` needs too.
+
+`mr.TorchFunction(f, ishape, oshape)` makes one from any PyTorch function; its
+Jacobian products come from automatic differentiation unless `jvp` and `vjp`
+are given. `mr.SignalModel(model)` does the same for a voxelwise model with
+the channels last, given as a PyTorch function or an external BlochSim
+`ModelOperator`.
+
+## Compiled signal models
+
+    seq = mr.MRF(flip, TR=12.0, TI=20.0)          # or mr.FSE(flip, ESP=8.0)
+    M = seq.operator((ny, nx), "T1", "T2", known={"B1": b1}, basis=basis,
+                     bounds={"T1": (100, 4000), "T2": (5, 500)})
+    F = E @ M                                     # E: compiled encoding
+    x0 = M.initial(1.0, T1=1000.0, T2=80.0)
+    x = mr.gauss_newton(F, y, x0, iters=10)
+    maps = M.split(x)                             # T1, T2 and amplitude
+
+The simulation is an extended phase graph compiled by mrlang itself
+(`mri.epg`). The sequence is data and the simulation is code, so changing
+flip angles or timings compiles nothing. Other sequences are written pulse by
+pulse with `mr.Train` and wrapped by `mr.EPGSequence`. Derivatives with
+respect to the tissue are computed next to the signal: T1, T2, B1, B0,
+`inv_efficiency`, `T2prime` and the diffusion coefficient `D`. Terms that are
+not named are not computed. Diffusion needs the sequence's
+`crusher_dephasing_rad` and `voxel_size_m`.
+
+More pools of a voxel take part when they are named: `poolB_fraction`,
+`poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
+recorded with the free water, and `bound_fraction`, `bound_exchange` and
+`bound_T1` for a semisolid one that pulses saturate. Names and units are
+BlochSim's.
+
+A pulse with an envelope is simulated as what that envelope does across the
+slice, at the voxel's own B1, and the signal is the mean over the slice:
+
+    seq = mr.MRF(flip, TR=12.0, TI=20.0, shape=mr.PulseShape.sinc(2.0),
+                 slice_samples=21)
+
+`repetitions="auto"` gives the steady state of a train that is played over and
+over, with its derivatives, from 5 or 13 playings; without gradients (balanced
+or spoiled trains) it is solved for exactly. `states="auto"` keeps every order
+the train reaches, from 8 to 64.
+
+The Jacobian of a compiled model is one small matrix per voxel, so
+`J.H @ E.N @ J` is a single kernel. When those matrices do not fit in half of
+the free memory (less the headroom), the products are simulated in chunks of
+voxels instead.
+
+`mr.gauss_newton` damps each step and rejects those that make the misfit
+grow. It needs a reasonable start; `mr.varpro(M, images, x0)` fits
+reconstructed images voxel by voxel with the amplitude in closed form and is
+a good way to get one.
+
+`mr.irgnm(F, y, x0, xref, alpha=1.0, redu=2.0)` is BART's and bartorch's
+iteratively regularized form: full steps under a weight that falls from step to
+step. Priors enter through the solver of the linearized problem, and one step
+is a PyTorch module, `mr.IRGNMBlock`, for unrolled networks:
+
+    x = mr.irgnm(F, y, x0, inner=lambda N, b: mr.fista(N, b, prior))
+
+    block = mr.IRGNMBlock(alpha=0.1)
+    state = block.start(F, y, x0)
+    for denoise in networks:
+        state = block(dataclasses.replace(state, xref=denoise(state.x)))
+
+Solutions of `gauss_newton` and `varpro` are differentiable by the data and the starting point, in
+PyTorch's backward and forward modes. The iterations are not recorded: the
+equation that the solution satisfies is differentiated, which takes one more
+linear solve. This assumes a converged fit with a small remaining misfit.
+
+Limits: at most 64 orders on a CUDA card, 24 with several pools (no
+limit on the CPU); no flow; no diffusion together with shaped pulses or several pools; compiled kernels
+for one exchanging pool and a semisolid one; no derivatives with respect to the
+sequence, and no second derivatives. BlochSim covers those and can be used
+through `mr.SignalModel`.
+
+`python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim
+where it is installed.
 
 ## Priors
 

@@ -122,6 +122,36 @@ _CUDA = [
 ]
 
 
+def _insert(passes: list[str], after: str, *new: str) -> list[str]:
+    i = passes.index(after) + 1
+    return passes[:i] + list(new) + passes[i:]
+
+
+# Signal models are loops from the start.  On a CPU they compute on vectors of
+# 16 voxels, which the older levels split; on a card their constants must
+# reach the kernel as constants, or its stack buffers never become registers.
+_EPG_CPU = [
+    "--mri-lower-epg=lanes=16",
+    *_insert(_CPU, "--convert-scf-to-cf", "--convert-vector-to-llvm"),
+]
+_EPG_CUDA = [
+    [
+        "--mri-lower-epg=lanes=1 unroll-orders=true",
+        "--cse",
+        *_insert(
+            _insert(
+                _CUDA[0],
+                "--convert-parallel-loops-to-gpu",
+                "--gpu-launch-sink-index-computations",
+            ),
+            "--gpu-kernel-outlining",
+            "--mri-hoist-allocas",
+        ),
+    ],
+    _CUDA[1],
+]
+
+
 @dataclasses.dataclass(frozen=True)
 class Target:
     """A platform libraries are built for.  CPU kernels and runtimes can be
@@ -212,11 +242,11 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     src = work / f"{name}.mlir"
     src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
     lower = "--mri-lower-to-linalg" + ("=assume-even-fft-sizes" if even else "")
-    stages = [
-        ["--canonicalize", lower] + _FRONT + (_CPU if kind == "cpu" else _CUDA[0])
-    ]
+    model = "mri.epg" in text
+    cpu, cuda = (_EPG_CPU, _EPG_CUDA) if model else (_CPU, _CUDA)
+    stages = [["--canonicalize", lower] + _FRONT + (cpu if kind == "cpu" else cuda[0])]
     if kind == "cuda":
-        stages.append(_CUDA[1])
+        stages.append(cuda[1])
     for i, passes in enumerate(stages):
         dst = work / f"{name}.{i}.mlir"
         run([opt, str(src), *passes, "-o", str(dst)])

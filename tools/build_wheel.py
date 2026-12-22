@@ -73,6 +73,7 @@ def main() -> None:
         for stem in (
             "runtime_cpu_",
             "kernels_cpu_",
+            "models_cpu_",
             "nufft_cpu_",
             "low_rank_cpu_",
             "solvers_cpu_",

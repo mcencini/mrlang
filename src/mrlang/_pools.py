@@ -1,0 +1,228 @@
+"""Pools of one voxel that exchange magnetization.
+
+Ported from BlochSim: the operators of an interval from ``sequence/_pools.py``
+(``generators``, ``tabulate``), the semisolid pool's absorption from
+``sequence/_lineshape.py`` and a pulse's power from ``sequence/_description.py``
+(``saturation``).  Over an interval the longitudinal states relax and exchange
+by a matrix exponential, and so do the transverse ones.  The exponentials are
+formed here in double precision, once per distinct interval and voxel, with
+their derivatives; the kernel multiplies by them.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+
+import torch
+
+LETTERS = "BCDE"
+BOUND = ("bound_fraction", "bound_exchange", "bound_T1", "bound_T2")
+FREE = ("fraction", "exchange", "T1", "T2", "shift")
+POOL_PROPERTIES = BOUND + tuple(f"pool{x}_{what}" for x in LETTERS for what in FREE)
+
+#: T2 of the semisolid pool in ms, for white matter.
+BOUND_T2 = 12e-3
+VECTOR = 16  # voxels the tables are padded to
+
+
+def carried(names) -> tuple[str, bool]:
+    """The letters of the exchanging pools, and whether there is a semisolid one."""
+    letters = "".join(x for x in LETTERS if f"pool{x}_fraction" in names)
+    if letters != LETTERS[: len(letters)]:
+        raise ValueError("pools are named in order: poolB, then poolC, ...")
+    bound = "bound_fraction" in names
+    needed = [f"pool{x}_{what}" for x in letters for what in FREE[:4]]
+    needed += BOUND[:3] if bound else ()
+    known = [f"pool{x}_{what}" for x in letters for what in FREE]
+    known += BOUND if bound else ()
+    missing = [n for n in needed if n not in names]
+    stray = [n for n in names if n in POOL_PROPERTIES and n not in known]
+    if missing or stray:
+        raise ValueError(
+            f"a pool needs {', '.join(missing)} too"
+            if missing
+            else f"{', '.join(stray)} without the fraction of its pool"
+        )
+    return letters, bound
+
+
+def generators(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
+    """Longitudinal ``(V, n, n)`` and transverse ``(V, m, m)`` rates in 1/s, and
+    the magnetizations at rest ``(V, n)``."""
+    zero = torch.zeros_like(tissue["T1"])
+    fraction = [tissue[f"pool{x}_fraction"] for x in letters]
+    exchange = [tissue[f"pool{x}_exchange"] for x in letters]
+    r1 = [1000.0 / tissue[f"pool{x}_T1"] for x in letters]
+    r2 = [1000.0 / tissue[f"pool{x}_T2"] for x in letters]
+    shift = [tissue.get(f"pool{x}_shift", zero) for x in letters]
+    semisolid = tissue["bound_fraction"] if bound else zero
+    free = 1.0 - sum(fraction) - semisolid
+    # A pool leaves the free water at its own share of the exchange rate and
+    # returns at the free water's, which is what conserves the total.
+    outward = [k * f for k, f in zip(exchange, fraction, strict=True)]
+    inward = [k * free for k in exchange]
+    m = 1 + len(letters)
+    n = m + bound
+    A = [[zero] * n for _ in range(n)]
+    A[0][0] = -sum(outward) - 1000.0 / tissue["T1"]
+    C = [[torch.complex(zero, zero)] * m for _ in range(m)]
+    loss = -sum(outward) - 1000.0 / tissue["T2"]
+    C[0][0] = torch.complex(loss, zero)
+    for i in range(1, m):
+        out, back = outward[i - 1], inward[i - 1]
+        A[0][i], A[i][0], A[i][i] = back, out, -back - r1[i - 1]
+        C[0][i], C[i][0] = torch.complex(back, zero), torch.complex(out, zero)
+        C[i][i] = torch.complex(-back - r2[i - 1], -2.0 * math.pi * shift[i - 1])
+    if bound:  # no transverse magnetization of its own
+        k = tissue["bound_exchange"]
+        A[0][0] = A[0][0] - k * semisolid
+        A[0][-1], A[-1][0] = k * free, k * semisolid
+        A[-1][-1] = -k * free - 1000.0 / tissue["bound_T1"]
+    rest = torch.stack([free, *fraction, *([semisolid] if bound else [])], -1)
+    A, C = (torch.stack([torch.stack(row, -1) for row in x], -2) for x in (A, C))
+    return A, C, rest
+
+
+def operators(
+    tissue: dict[str, torch.Tensor],
+    lengths: torch.Tensor,
+    letters: str,
+    bound: bool,
+    wrt: tuple[str | None, ...] = (),
+) -> torch.Tensor:
+    """What intervals of these lengths do, ``(1 + lengths, entries, voxels)``
+    as ``mri.epg`` reads it, row 0 being the state at rest.  One more group of
+    entries per property in ``wrt``, zero for None."""
+    where = tissue["T1"].device
+    voxels = tissue["T1"].shape[0]
+    tissue = {
+        k: v.to(torch.float64)
+        for k, v in tissue.items()
+        if k in ("T1", "T2") or k in POOL_PROPERTIES and k != "bound_T2"
+    }
+    tau = lengths.to(where, torch.float64)[:, None, None, None]
+
+    def table(tissue):
+        A, C, rest = generators(tissue, letters, bound)
+        E = torch.linalg.matrix_exp(A * tau)
+        F = torch.linalg.matrix_exp(C * tau)
+        grown = rest - (E @ rest[..., None])[..., 0]
+        rows = torch.cat([E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)], -1)
+        n = rest.shape[-1]
+        start = torch.zeros_like(rows[:1])
+        start = torch.cat(
+            [start[..., : n * n], rest[None], start[..., n * n + n :]], -1
+        )
+        return torch.cat([start, rows])
+
+    blocks = []
+    for name in wrt:
+        if name is None:
+            continue
+        one = torch.ones_like(tissue[name])
+        value, slope = torch.func.jvp(
+            lambda v, name=name: table({**tissue, name: v}), (tissue[name],), (one,)
+        )
+        blocks.append((name, slope))
+    first = value if blocks else table(tissue)
+    named = dict(blocks)
+    parts = [first] + [
+        torch.zeros_like(first) if name is None else named[name] for name in wrt
+    ]
+    out = torch.cat(parts, -1).movedim(1, -1)
+    pad = -voxels % VECTOR
+    if pad:
+        out = torch.cat([out, out[..., -1:].expand(*out.shape[:-1], pad)], -1)
+    return out.to(torch.float32).contiguous()
+
+
+# --- the semisolid pool's absorption ----------------------------------------------
+
+REACH_HZ, KNOTS, CUTOFF_HZ, QUADRATURE = 33e3, 128, 1e3, 20000
+
+
+def _super_lorentzian(offset: torch.Tensor, t2: float):
+    """``G(f) = int_0^1 sqrt(2/pi) T2 / |3u^2 - 1| exp(-2 (2 pi f T2 / (3u^2 -
+    1))^2) du`` and its derivative; its pole is a limit of zero."""
+    u = torch.linspace(0.0, 1.0, QUADRATURE, dtype=torch.float64)
+    bottom = 3.0 * u * u - 1.0
+    open_ = bottom.abs() > 1e-12
+    bottom = torch.where(open_, bottom, 1.0)
+    rate = 2.0 * math.pi * t2 / bottom
+    scaled = offset[:, None] * rate
+    weighted = math.sqrt(2.0 / math.pi) * t2 / bottom.abs() * torch.exp(-2 * scaled**2)
+    weighted = torch.where(open_, weighted, 0.0) / (QUADRATURE - 1)
+    return weighted.sum(-1), (weighted * (-4.0 * scaled * rate)).sum(-1)
+
+
+def _through(x: torch.Tensor, y: torch.Tensor, at: torch.Tensor):
+    """The cubic spline through points (not-a-knot) and its derivative."""
+    knots = x[2:-2]
+
+    def terms(t):
+        above = (t[:, None] - knots).clamp_min(0.0)
+        powers = [t[:, None] ** p for p in range(4)]
+        slopes = [p * t[:, None] ** max(p - 1, 0) for p in range(4)]
+        return torch.cat([*powers, above**3], 1), torch.cat([*slopes, 3 * above**2], 1)
+
+    weights = torch.linalg.solve(terms(x)[0], y)
+    value, slope = terms(at)
+    return value @ weights, slope @ weights
+
+
+@functools.lru_cache(maxsize=8)
+def _lineshape(t2: float, blocks: int) -> tuple[torch.Tensor, float]:
+    """``(knots, 2)``: the lineshape and its slope over ``|f|``."""
+    reach, count = blocks * REACH_HZ, blocks * (KNOTS - 1) + 1
+    f = torch.linspace(0.0, reach, count, dtype=torch.float64)
+    step = reach / (count - 1)
+    value, slope = _super_lorentzian(f, t2)
+    # Near resonance the integral diverges, which is the model's artefact:
+    # it is filled by an even spline through the knots further out.
+    edge = max(1, round(CUTOFF_HZ / step))
+    band = f[(f >= f[edge]) & (f < 2.0 * f[edge])]
+    y = _super_lorentzian(band, t2)[0]
+    unit = 1e3  # Hz, for the spline's conditioning
+    filled, tilt = _through(
+        torch.cat([-band.flip(0), band]) / unit,
+        torch.cat([y.flip(0), y]),
+        f[:edge] / unit,
+    )
+    value[:edge], slope[:edge] = filled, tilt / unit
+    return torch.stack([value, slope], -1), step
+
+
+def absorption(b0: torch.Tensor, t2_ms: float) -> torch.Tensor:
+    """``(2, voxels)``: the lineshape where a voxel meets the pulse, played on
+    the carrier, and its derivative by B0."""
+    far = b0.abs().to(torch.float64)
+    most = float(far.max()) if far.numel() else 0.0
+    table, step = _lineshape(1e-3 * t2_ms, max(1, math.ceil(most / REACH_HZ)))
+    table = table.to(b0.device)
+    at = far / step
+    low = at.floor().clamp_max(table.shape[0] - 2.0)
+    u, i = at - low, low.to(torch.int64)
+    (y0, d0), (y1, d1) = table[i].unbind(-1), table[i + 1].unbind(-1)
+    value = (
+        (2 * u**3 - 3 * u**2 + 1) * y0
+        + (u**3 - 2 * u**2 + u) * step * d0
+        + (3 * u**2 - 2 * u**3) * y1
+        + (u**3 - u**2) * step * d1
+    )
+    slope = (
+        (6 * u**2 - 6 * u) * (y0 - y1) / step
+        + (3 * u**2 - 4 * u + 1) * d0
+        + (3 * u**2 - 2 * u) * d1
+    )
+    return torch.stack([value, slope * torch.sign(b0)]).to(torch.float32)
+
+
+def uniform_t2(t2) -> float:
+    """The semisolid pool's T2 in ms: one value, which sizes its lineshape."""
+    values = torch.as_tensor(BOUND_T2 if t2 is None else t2).reshape(-1)
+    if values.numel() and bool((values != values[0]).any()):
+        raise ValueError("bound_T2 takes one value for all voxels")
+    if not values.numel() or not float(values[0]) > 0:
+        raise ValueError("bound_T2 must be positive")
+    return float(values[0])

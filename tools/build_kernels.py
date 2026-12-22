@@ -1,6 +1,7 @@
 """Build the kernel and runtime libraries the mrlang package ships.
 
     python tools/build_kernels.py            # into src/mrlang/_kernels
+    python tools/build_kernels.py --models   # only the signal models' libraries
     python tools/build_kernels.py --target windows-x86_64 [output directory]
 
 ``--target`` builds the CPU libraries of another platform (linux-aarch64,
@@ -31,6 +32,7 @@ from mrlang._compile import (  # noqa: E402
     build_runtime,
     host_target,
 )
+from mrlang._epg import CAPACITIES, DERIVATIVES, POOL_CAPACITIES, epg_form  # noqa: E402
 from mrlang._linop import form  # noqa: E402
 
 
@@ -255,41 +257,111 @@ def catalog() -> list[mr.LinearOperator]:
     return ops
 
 
+def model_catalog() -> list[mr.LinearOperator]:
+    """The linearized signal models: one small matrix per voxel, alone and
+    behind the encodings of an image series.  ``J^H E^H E J`` is what a
+    Gauss-Newton iteration applies."""
+    ops: list[mr.LinearOperator] = []
+    for rank in range(2, 6):
+        ops.append(mr.RealPart((2,) * rank, 1))
+    for ndim in (2, 3):
+        space = (2,) * ndim
+        J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)
+        ops.extend([J, J.H, J.N])
+        images = (2, *space)
+        C = mr.Coils(c(2, 1, *space), images)
+        F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
+        P = mr.Sampling(r(2, *space), C.oshape)
+        F1 = mr.FFT(images, axes=tuple(range(1, ndim + 1)), centred=True)
+        encodings = [F @ C, P @ F @ C, mr.Sampling(r(*images)) @ F1]
+        for basis in (c(2, 2), r(2, 2)):
+            encodings.append(P @ mr.Mix(basis, C.oshape, axis=1) @ F @ C)
+        for E in encodings:
+            ops.extend([E @ J, J.H @ E.H, J.H @ E.N @ J])
+        # A non-Cartesian series on one trajectory, without gridding.
+        big = (4,) * ndim
+        Z = mr.Resize((2, 2, *big), (2, 2, *space))
+        Fz = mr.FFT(Z.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
+        T = mr.Diagonal(r(*big), Z.oshape)
+        ops.append(J.H @ C.H @ Z.H @ Fz.H @ T @ Fz @ Z @ C @ J)
+    return ops
+
+
+def epg_forms(kind: str) -> list[tuple[str, bool]]:
+    """The simulation kernels: which derivatives, whether B1 varies, real or
+    complex states, samples or basis coefficients; on a card also how many
+    orders are kept in registers."""
+    out = []
+    classes = [(group, sets) for group, sets in DERIVATIVES.items() if group != "pools"]
+    for group in ("pools2", "pools1+semisolid", "pools2+semisolid"):
+        classes.append((group, DERIVATIVES["pools"]))
+    for group, sets in classes:
+        sizes = POOL_CAPACITIES if group.startswith("pools") else CAPACITIES
+        sizes = (0,) if kind == "cpu" else sizes
+        for wrt in sets:
+            for b1 in (True,) if group or 2 in wrt else (False, True):
+                for phased in (True,) if group.startswith("p") else (False, True):
+                    for projected in (False, True):
+                        for capacity in sizes:
+                            form_ = epg_form(
+                                wrt, b1, phased, projected, capacity, group
+                            )
+                            out.append((form_, False))
+    return out
+
+
+def both_parities(ops, dtype=torch.complex64) -> list[tuple[str, bool]]:
+    """Each form in two variants: centered FFT sizes promised even (centering
+    is a sign pattern folded into the passes), and any sizes (centering by
+    phase weights, fused the same way)."""
+    return [
+        (form(op, even=even, dtype=dtype)[0], even)
+        for op in ops
+        for even in (True, False)
+    ]
+
+
+def build(stem: str, kind: str, forms, out: pathlib.Path, target) -> None:
+    t = time.perf_counter()
+    path = out / f"{stem}_{kind}{target.suffix}"
+    symbols = build_library(forms, kind, path, target=target)
+    built = sorted(out.glob(f"{stem}_{kind}*{target.suffix}"))
+    sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
+    print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
+
+
 def main() -> None:
-    """``--double`` builds the same catalog computing in double precision,
+    """``--models`` builds only the signal models' libraries (``models_*``).
+
+    ``--double`` builds the same catalog computing in double precision,
     as ``kernels64_*`` (an opt-in: mrlang ships and defaults to single)."""
     parser = argparse.ArgumentParser(description="Build mrlang's libraries.")
     parser.add_argument("out", nargs="?", type=pathlib.Path)
     parser.add_argument("--double", action="store_true")
+    parser.add_argument("--models", action="store_true")
     parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
     args = parser.parse_args()
-    double, target = args.double, TARGETS[args.target]
+    target = TARGETS[args.target]
     out = args.out or pathlib.Path(mr.__file__).parent / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
-    dtype = torch.complex128 if double else torch.complex64
-    stem = "kernels64" if double else "kernels"
-    forms = []
-    for op in catalog():
-        # Each form in two variants: centered FFT sizes promised even
-        # (centering is a sign pattern folded into the passes), and any
-        # sizes (centering by phase weights, fused the same way).
-        forms += [
-            (form(op, even=True, dtype=dtype)[0], True),
-            (form(op, even=False, dtype=dtype)[0], False),
-        ]
     # CUDA is built for x86-64 Linux only so far.
-    for kind in ("cpu", "cuda") if target.name == "linux-x86_64" else ("cpu",):
-        t = time.perf_counter()
-        if not double:
-            build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
-        symbols = build_library(
-            forms, kind, out / f"{stem}_{kind}{target.suffix}", target=target
-        )
-        built = sorted(out.glob(f"{stem}_{kind}*{target.suffix}"))
-        sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
-        print(
-            f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s"
-        )
+    kinds = ("cpu", "cuda") if target.name == "linux-x86_64" else ("cpu",)
+    if args.double:
+        forms = both_parities(catalog(), torch.complex128)
+        for kind in kinds:
+            build("kernels64", kind, forms, out, target)
+        return
+    # The runtime first: on Windows the kernels link against its import library.
+    for kind in kinds:
+        build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
+    linear = both_parities(model_catalog())
+    for kind in kinds:
+        build("models", kind, linear + epg_forms(kind), out, target)
+    if args.models:
+        return
+    forms = both_parities(catalog())
+    for kind in kinds:
+        build("kernels", kind, forms, out, target)
 
 
 if __name__ == "__main__":

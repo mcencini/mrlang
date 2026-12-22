@@ -33,6 +33,7 @@ from ._apply import MissingKernel
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compile import CompileError
 from ._encodings import Sense
+from ._epg import Train
 from ._linop import (
     FFT,
     Coils,
@@ -42,10 +43,12 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    RealPart,
     Resize,
     Sampling,
 )
-from ._model import SignalModel, gauss_newton, varpro
+from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm, varpro
+from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._priors import Wavelet, low_rank_threshold
 from ._runtime import (
@@ -55,10 +58,12 @@ from ._runtime import (
     jit_compile_count,
     threads_attached,
 )
+from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._solvers import admm, cg, fista, max_eig, soft_threshold
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
+from ._transition import PulseShape
 
 __all__ = [
     "LinearOperator",
@@ -104,8 +109,19 @@ __all__ = [
     "TorchOp",
     "Wavelet",
     "low_rank_threshold",
+    "RealPart",
+    "NonlinearOperator",
+    "TorchFunction",
+    "Train",
+    "EPGSequence",
+    "PulseShape",
+    "SequenceModel",
+    "FSE",
+    "MRF",
     "SignalModel",
     "gauss_newton",
+    "irgnm",
+    "IRGNMBlock",
     "varpro",
     "memory",
     "pin",

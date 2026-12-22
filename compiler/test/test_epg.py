@@ -1,0 +1,149 @@
+"""mri.epg: both spellings of the simulation agree, and bad ones are refused.
+
+The card's version (scalars, orders unrolled into registers) is compiled for
+the host here, which is how it is tested where there is no card."""
+
+import pathlib
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
+
+import mrlang as mr  # noqa: E402
+from mrlang import _compile, _epg  # noqa: E402
+from mrlang._runtime import kernel  # noqa: E402
+
+
+@pytest.fixture()
+def card_version(monkeypatch, tmp_path):
+    """Switch between the CPU's kernels and the card's compiled for the host."""
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    state = {"on": False, "size": 12}
+    passes = ["--mri-lower-epg=lanes=1 unroll-orders=true", *_compile._EPG_CPU[1:]]
+
+    def pick(text, even, kind, double=False):
+        if not state["on"]:
+            return kernel(text, even, kind, double)
+        with monkeypatch.context() as m:
+            m.setattr(_compile, "_EPG_CPU", passes)
+            text = text.replace("capacity = 0", f"capacity = {state['size']}")
+            return kernel(text, even, kind, double)
+
+    monkeypatch.setattr(_epg, "kernel", pick)
+    return state
+
+
+@pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.parametrize("coefficients", [None, 3, 6])
+@pytest.mark.parametrize("unknown", [("T1", "T2"), ("T1", "T2", "B1")])
+def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown):
+    g = torch.Generator().manual_seed(1)
+    n, pulses = 21, 50
+    maps = {
+        "T1": torch.linspace(300, 3000, n),
+        "T2": torch.linspace(20, 300, n),
+        "B1": torch.linspace(0.7, 1.2, n),
+    }
+    phases = torch.arange(pulses) ** 2 * 58.5 % 360 if phased else 0.0
+    angles = 60 * torch.rand(pulses, generator=g)
+    for s in (
+        mr.MRF(angles, 12.0, TI=20.0, phases=phases, states=10),
+        mr.FSE(angles[:12] + 110, 8.0, TR=900.0, states=12 if phased else 4),
+    ):
+        B = None
+        if coefficients:
+            B = torch.randn(coefficients, s.tables.samples, dtype=torch.complex64)
+        M = s.operator(
+            (n,),
+            *unknown,
+            basis=B,
+            known={k: v for k, v in maps.items() if k not in unknown},
+        )
+        x = M.initial(1 - 0.5j, **{k: maps[k] for k in unknown})
+        want = M._simulate(x, True)
+        card_version["on"] = True
+        got = M._simulate(x, True)
+        card_version["on"] = False
+        assert (got - want).norm() < 2e-6 * want.norm()
+
+
+@pytest.mark.parametrize("size", [12, 40])
+@pytest.mark.parametrize("name", ["B0", "D", "shape", "pools"])
+@pytest.mark.parametrize("steady", [False, True])
+def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, size):
+    card_version["size"] = size  # the longer one is kept on the stack
+    n = 19
+    geometry = dict(crusher_dephasing_rad=12.0, voxel_size_m=1e-3)
+    lengths = 12.0 if steady else torch.linspace(9, 14, 30)
+    if name == "shape":
+        geometry = dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
+    s = mr.MRF(torch.linspace(5, 70, 30), lengths, TI=20.0, **geometry)
+    maps = {
+        "T1": torch.linspace(300, 3000, n),
+        "T2": torch.linspace(20, 300, n),
+        "B1": torch.linspace(0.7, 1.2, n),
+        "B0": torch.linspace(-90, 130, n),
+        "inv_efficiency": torch.linspace(0.7, 1.0, n),
+    }
+    if steady:
+        maps["T2prime"] = torch.linspace(20, 200, n)
+    if name == "D":
+        maps["D"] = torch.linspace(0.3, 3.0, n)
+    if name == "pools":
+        maps |= {
+            "poolB_fraction": torch.linspace(0.05, 0.2, n),
+            "poolB_exchange": torch.linspace(3, 9, n),
+            "poolB_T1": torch.linspace(300, 500, n),
+            "poolB_T2": torch.linspace(10, 30, n),
+            "bound_fraction": torch.linspace(0.05, 0.1, n),
+            "bound_exchange": torch.linspace(3, 9, n),
+            "bound_T1": torch.linspace(500, 900, n),
+        }
+    B = torch.randn(5, s.tables.samples, dtype=torch.complex64)
+    M = s.operator((n,), *maps, basis=B)
+    x = M.initial(1.0, **maps)
+    want = M._simulate(x, True)
+    card_version["on"] = True
+    got = M._simulate(x, True)
+    for k in range(got.shape[1]):
+        size = max(want[:, k].norm(), 1e-3 * want[:, -1].norm())  # some vanish
+        assert (got[:, k] - want[:, k]).norm() < 5e-6 * size
+
+
+def test_ill_formed_simulations_are_refused(tmp_path):
+    good = _epg.epg_form((1,), True, False, False, 0)
+    opt = _compile.tool(
+        "MRLANG_OPT", str(_compile._ROOT / "build" / "compiler" / "mrlang-opt")
+    )
+
+    def run(text):
+        path = tmp_path / "epg.mlir"
+        path.write_text(text)
+        _compile.run([opt, str(path), "-o", str(tmp_path / "out.mlir")])
+
+    run(good)
+    for old, new, message in (
+        ("array<i64: 1>", "array<i64: 9>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 7>", "those of `pools`"),
+        ("array<i64: 1>", "array<i64: 3>", "needs `field`"),
+        ("array<i64: 1>", "array<i64: 1, 0>", "increasing order"),
+        ("array<i64: 1>", "array<i64>", "exactly when"),
+    ):
+        with pytest.raises(_compile.CompileError, match=message):
+            run(good.replace(old, new))
+    shaped = _epg.epg_form((1,), True, True, False, 0, "profile")
+    run(shaped)
+    with pytest.raises(_compile.CompileError, match="takes no"):
+        run(shaped.replace("phased, ", ""))
+    several = _epg.epg_form((7, 8), True, True, False, 0, "pools2+semisolid")
+    run(several)
+    with pytest.raises(_compile.CompileError, match="take the place"):
+        run(several.replace("7, 8", "1, 8"))
+    with pytest.raises(_compile.CompileError, match="at least two pools"):
+        run(several.replace("pools = 2", "pools = 0"))
+    without = _epg.epg_form((1,), False, False, False, 0)
+    with pytest.raises(_compile.CompileError, match="needs a B1 map"):
+        run(without.replace("array<i64: 1>", "array<i64: 2>"))

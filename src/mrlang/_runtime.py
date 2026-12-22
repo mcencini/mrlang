@@ -21,7 +21,7 @@ _KERNEL_DIR = pathlib.Path(
     os.environ.get("MRLANG_KERNELS", pathlib.Path(__file__).parent / "_kernels")
 )
 _RUNTIMES: dict[str, ctypes.CDLL] = {}
-_CATALOGS: dict[tuple[str, bool], ctypes.CDLL | None] = {}
+_CATALOGS: dict[tuple[str, bool], list[ctypes.CDLL]] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
 _LEVEL: str | None = None
@@ -315,10 +315,12 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
     runtime(kind)
     key = (kind, double)
     if key not in _CATALOGS:
-        path = _file("kernels64" if double else "kernels", kind)
-        _CATALOGS[key] = ctypes.CDLL(str(path)) if path.is_file() else None
+        # The linear operators' kernels, and those of the signal models.
+        stems = ("kernels64",) if double else ("kernels", "models")
+        paths = [_file(stem, kind) for stem in stems]
+        _CATALOGS[key] = [ctypes.CDLL(str(p)) for p in paths if p.is_file()]
     name = symbol(text, even)
-    fn = getattr(_CATALOGS[key], name, None) if _CATALOGS[key] is not None else None
+    fn = next((f for c in _CATALOGS[key] if (f := getattr(c, name, None))), None)
     if fn is None and jit_enabled():
         try:
             fn = _jit(text, even, kind)

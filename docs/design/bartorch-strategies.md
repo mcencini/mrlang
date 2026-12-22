@@ -325,6 +325,15 @@ is a handful of kernels per device, not one per sequence. The "one source
 over a number type" structure is the thing to preserve: forward, JVP and
 VJP should come from one description.
 
+Status: the second stage exists for T1, T2, B1, B0, T2', inversion efficiency,
+diffusion and slice profiles. `mri.epg` carries the
+sequence as tables and lowers to vector code on the CPU (16 voxels at a time)
+and to one thread per voxel on CUDA, with signal and derivatives from one
+emitter (`LowerEPG.cpp`). `linearize` stores the Jacobian as a matrix per
+voxel, a factor like any other, so `J^H E^H E J` fuses without a special
+case. The stored Jacobian replaces the JVP and VJP kernels unless it does not
+fit in memory. Exchange and flow are not covered.
+
 Open point: BlochSim's kernels are reached through Python extension modules
 today. A native entry point (like bartorch's C interface) is needed before a
 native solver loop can call them without returning to Python.
