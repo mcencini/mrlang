@@ -1405,3 +1405,85 @@ def test_multiband_is_pypulseqpps():
         )
         assert torch.allclose(ours, theirs, rtol=1e-12, atol=1e-20)
         assert torch.equal(at, offsets) and torch.allclose(by, weights)
+
+
+def test_hyperbolic_secant_inverts_whatever_the_b1():
+    dt = 4e-6
+    b1 = mr.design.adiabatic("hypsec", duration=10e-3, dt=dt)
+    assert b1.shape == (2500,)
+    # The sweep covers mu * beta / pi = 1.25 kHz; well inside it, Mz is
+    # inverted, and half as much B1 again changes nothing.
+    freqs = torch.linspace(-400.0, 400.0, 9, dtype=torch.float64)
+    for scale in (1.0, 1.5, 2.0):
+        alpha, beta = spinors(scale * b1, dt, freqs)
+        assert float((alpha.abs() ** 2 - beta.abs() ** 2).max()) < -0.98
+    # Far outside the sweep nothing happens.
+    alpha, beta = spinors(b1, dt, torch.tensor([4000.0], dtype=torch.float64))
+    assert float(alpha.abs() ** 2 - beta.abs() ** 2) > 0.99
+    with pytest.raises(ValueError, match="'hypsec', 'wurst', 'bir4' or 'goia_wurst'"):
+        mr.design.adiabatic("other", duration=10e-3)
+    with pytest.raises(ValueError, match="eight samples"):
+        mr.design.adiabatic("hypsec", duration=20e-6, dt=4e-6)
+
+
+def test_bir4_turns_by_its_flip_over_a_range_of_b1():
+    dt = 4e-6
+    b1 = mr.design.adiabatic(
+        "bir4", duration=6e-3, dt=dt, flip=math.pi / 2.0, bandwidth=20e3
+    )
+    on_resonance = torch.zeros(1, dtype=torch.float64)
+    for scale in (1.0, 1.5, 2.0):
+        alpha, beta = spinors(scale * b1, dt, on_resonance)
+        assert float((2.0 * alpha.conj() * beta).abs()) > 0.98
+
+
+def test_adiabatic_pulses_are_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    cases = (
+        ("hypsec", {"duration": 10e-3}, {}),
+        ("hypsec", {"duration": 8.002e-3, "beta": 600.0, "mu": 6.0}, {}),
+        ("wurst", {"duration": 5e-3, "bandwidth": 20e3, "n_fac": 20}, {}),
+        ("bir4", {"duration": 6e-3, "bandwidth": 10e3, "beta": 6.0}, {"flip": 1.0}),
+    )
+    for kind, shared, ours in cases:
+        theirs = dict(shared)
+        if "flip" in ours:
+            theirs["flip_angle"] = ours["flip"]
+        event = pp.make_adiabatic_pulse(kind, dwell=4e-6, adiabaticity=5, **theirs)
+        b1 = mr.design.adiabatic(kind, dt=4e-6, adiabaticity=5, **shared, **ours)
+        reference = torch.as_tensor(event.signal) / mr.design.GAMMA
+        assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
+    event, _, _ = pp.make_adiabatic_pulse(
+        "goia_wurst",
+        bandwidth=10e3,
+        duration=5e-3,
+        dwell=4e-6,
+        return_gz=True,
+        slice_thickness=0.01,
+    )
+    b1, gradient = mr.design.adiabatic(
+        "goia_wurst", bandwidth=10e3, duration=5e-3, dt=4e-6
+    )
+    reference = torch.as_tensor(event.signal) / mr.design.GAMMA
+    assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
+    # The gradient dips to a tenth of its peak at the pulse's centre.
+    assert float(gradient.max()) == 1.0
+    assert float(gradient.min()) == pytest.approx(0.1, abs=1e-12)
+    down, up = pp.make_half_passages(4e-3)
+    ours_down, ours_up = mr.design.half_passages(4e-3)
+    reference = torch.as_tensor(down.signal) / mr.design.GAMMA
+    assert torch.allclose(ours_down, reference, rtol=1e-11, atol=1e-18)
+    reference = torch.as_tensor(up.signal) / mr.design.GAMMA
+    assert torch.allclose(ours_up, reference, rtol=1e-11, atol=1e-18)
+
+
+def test_half_passages_mirror_each_other():
+    down, up = mr.design.half_passages(4e-3)
+    assert down.shape == (400,) and torch.equal(up, down.flip(0).conj())
+    # The first one brings +z into the transverse plane, at 1 and 1.5 times
+    # the amplitude alike.
+    for scale in (1.0, 1.5):
+        alpha, beta = spinors(scale * down, 10e-6, torch.zeros(1, dtype=torch.float64))
+        assert float((2.0 * alpha.conj() * beta).abs()) > 0.97
+    with pytest.raises(ValueError, match="'hypsec' or 'wurst'"):
+        mr.design.half_passages(4e-3, kind="bir4")

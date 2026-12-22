@@ -85,6 +85,8 @@ __all__ = [
     "recursive_slr",
     "multiband",
     "band_phases",
+    "adiabatic",
+    "half_passages",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -2034,3 +2036,207 @@ def multiband(
         torch.ones((), dtype=real), 2.0 * math.pi * offsets[:, None] * time
     )
     return pulse * (weights[:, None] * turns).sum(dim=0), offsets, weights
+
+
+def _adiabatic_amplitude(envelope, sweep, phase, index: int, dt: float, adiabaticity):
+    """The scale of the envelope, in Hz, that meets ``adiabaticity`` where the
+    sweep crosses zero near ``index``, and the phase there (pypulseqpp,
+    ``_adiabatic_amplitude``; PyPulseq, ``make_adiabatic_pulse``).  A crossing
+    on a sample takes the sweep's rate across it; one between two samples is
+    bracketed and interpolated."""
+    if float(sweep[index]) == 0.0:
+        rate = abs(float(sweep[index + 1] - sweep[index - 1])) / (2.0 * dt)
+        there = abs(complex(envelope[index]))
+        phase_there = float(phase[index])
+    else:
+        step = 1 if float(sweep[index] * sweep[index + 1]) < 0.0 else -1
+        a, b = float(sweep[index]), float(sweep[index + step])
+        there = abs(
+            complex(envelope[index]) * b - complex(envelope[index + step]) * a
+        ) / abs(b - a)
+        phase_there = (float(phase[index]) * b - float(phase[index + step]) * a) / (
+            b - a
+        )
+        rate = abs(a - b) / dt
+    return math.sqrt(rate * adiabaticity) / (2.0 * math.pi * there), phase_there
+
+
+def adiabatic(
+    kind: str,
+    *,
+    duration: float,
+    dt: float = 1e-6,
+    adiabaticity: float = 4.0,
+    bandwidth: float = 40e3,
+    beta: float | None = None,
+    mu: float = 4.9,
+    n_fac: int | None = None,
+    flip: float = math.pi / 2.0,
+    kappa: float = math.atan(20.0),
+    gradient_modulation: float = 0.9,
+    gradient_order: int = 4,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+):
+    """An adiabatic pulse: a frequency sweep under an envelope, whose effect
+    does not depend on B1 above a threshold.
+
+    pypulseqpp's ``make_adiabatic_pulse`` (``_adiabatic.py``), whose
+    hyperbolic-secant and WURST pulses are PyPulseq's and whose BIR-4 and
+    GOIA-WURST follow SigPy's ``sigpy.mri.rf.adiabatic``.  The amplitude
+    where the sweep crosses resonance is set by
+    ``(gamma B1)^2 = adiabaticity * |d omega / dt|`` in rad/s.
+
+    Parameters
+    ----------
+    kind : ``"hypsec"``, ``"wurst"``, ``"bir4"`` or ``"goia_wurst"``
+        Hyperbolic-secant inversion (Baum, Tycko and Pines, 1985); WURST
+        inversion, a uniform sweep under a smoothly truncated envelope (Kupce
+        and Freeman, 1995); B1-insensitive rotation by ``flip``, which
+        selects nothing (Staewen et al., 1990); slice-selective inversion
+        whose gradient is modulated with the sweep (Andronesi et al., 2010).
+    duration, dt : float
+        Length and raster, in seconds.  The design has a multiple of four
+        samples; the rest is zeros at both ends.
+    adiabaticity : float
+        Margin of the amplitude over the adiabatic condition.
+    bandwidth : float
+        Of the sweep, in Hz (not for ``"hypsec"``, whose sweep is
+        ``mu * beta / pi``).
+    beta : float, optional
+        ``"hypsec"``: envelope parameter, in 1/s (800).  ``"bir4"``: how
+        sharply the envelope's tanh turns (10).
+    mu : float
+        ``"hypsec"``: amplitude of the sweep, in units of ``beta``.
+    n_fac : int, optional
+        Power of the WURST envelope (40; 16 for ``"goia_wurst"``).
+    flip, kappa : float
+        ``"bir4"``: the rotation, in rad, and the sweep's tangent parameter.
+    gradient_modulation, gradient_order : float, int
+        ``"goia_wurst"``: how deep the gradient dips at the pulse's centre
+        (0.9 leaves a tenth) and the power of its shape.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex, in tesla.  For ``"goia_wurst"`` a pair of
+    it and the gradient at the pulse's samples as a fraction of its peak,
+    which is the bandwidth over ``gamma`` times the slice thickness.
+    """
+    if kind not in ("hypsec", "wurst", "bir4", "goia_wurst"):
+        raise ValueError(
+            "an adiabatic pulse is 'hypsec', 'wurst', 'bir4' or 'goia_wurst', "
+            f"not {kind!r}"
+        )
+    if not (duration > 0.0 and dt > 0.0 and adiabaticity > 0.0):
+        raise ValueError("duration, raster and adiabaticity are positive")
+    raw = round(duration / dt)
+    n = raw // 4 * 4
+    if n < 8:
+        raise ValueError("an adiabatic pulse holds at least eight samples")
+    real = torch.float64
+    count = torch.arange(n, dtype=real)
+    modulation = None
+    if kind == "hypsec":
+        rate = 800.0 if beta is None else float(beta)
+        if not (rate > 0.0 and mu > 0.0):
+            raise ValueError("beta and mu are positive")
+        t = torch.arange(-(n // 2), n // 2, dtype=real) / n * duration
+        envelope = 1.0 / torch.cosh(rate * t)
+        sweep = -mu * rate * torch.tanh(rate * t)
+        crossing = int(sweep.abs().argmin())
+    elif kind == "wurst":
+        power = 40 if n_fac is None else n_fac
+        if not (bandwidth > 0.0 and power > 0):
+            raise ValueError("the bandwidth and n_fac are positive")
+        t = count * duration / n
+        envelope = 1.0 - torch.cos(math.pi * t / duration).abs() ** power
+        sweep = torch.linspace(-bandwidth / 2, bandwidth / 2, n, dtype=real)
+        sweep = sweep * 2.0 * math.pi
+        crossing = int(sweep.abs().argmin())
+    elif kind == "bir4":
+        turn = 10.0 if beta is None else float(beta)
+        t = count / n
+        q1, q2, q3 = n // 4, n // 2, 3 * n // 4
+        envelope = torch.cat(
+            [
+                torch.tanh(turn * (1 - 4 * t[:q1])),
+                torch.tanh(turn * (4 * t[q1:q2] - 1)),
+                torch.tanh(turn * (3 - 4 * t[q2:q3])),
+                torch.tanh(turn * (4 * t[q3:] - 3)),
+            ]
+        ).to(torch.complex128)
+        envelope[q1:q3] *= complex(
+            math.cos(math.pi + flip / 2), math.sin(math.pi + flip / 2)
+        )
+        sweep = (math.pi * bandwidth / math.tan(kappa)) * torch.cat(
+            [
+                torch.tan(kappa * 4 * t[:q1]),
+                torch.tan(kappa * (4 * t[q1:q2] - 2)),
+                torch.tan(kappa * (4 * t[q2:q3] - 2)),
+                torch.tan(kappa * (4 * t[q3:] - 4)),
+            ]
+        )
+        crossing = n // 2
+    else:
+        power = 16 if n_fac is None else n_fac
+        t = count * duration / n
+        s = torch.sin(math.pi / 2 * (2 * t / duration - 1)).abs()
+        envelope = 1.0 - s**power
+        modulation = (
+            1.0 - gradient_modulation
+        ) + gradient_modulation * s**gradient_order
+        sweep = torch.cumsum(envelope**2 / modulation, 0) * duration / n
+        sweep = modulation * (sweep - sweep[n // 2 + 1])
+        sweep = sweep / sweep.abs().max() * bandwidth / 2 * 2.0 * math.pi
+        crossing = n // 4 + int(sweep[n // 4 : 3 * n // 4].abs().argmin())
+    phase = torch.cumsum(sweep, 0) * dt
+    scale, phase_there = _adiabatic_amplitude(
+        envelope, sweep, phase, crossing, dt, adiabaticity
+    )
+    signal = scale * envelope * torch.polar(torch.ones_like(phase), phase - phase_there)
+    pad = raw - n
+    pulse = torch.nn.functional.pad(signal, (pad // 2, pad - pad // 2)) / gamma
+    if modulation is None:
+        return pulse.to(dtype)
+    return pulse.to(dtype), torch.nn.functional.pad(
+        modulation, (pad // 2, pad - pad // 2), value=1.0
+    )
+
+
+def half_passages(
+    duration: float,
+    *,
+    dt: float = 10e-6,
+    adiabaticity: float = 8.0,
+    kind: str = "hypsec",
+    beta: float | None = None,
+    mu: float = 4.9,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+):
+    """A pair of adiabatic half passages (pypulseqpp, ``make_half_passages``).
+
+    ``down`` is the first half of an adiabatic sweep, from far off resonance
+    to resonance: it turns magnetisation along ``+z`` into the transverse
+    plane above the adiabatic threshold.  ``up`` is its time-reversed complex
+    conjugate, which turns it back.  The default adiabaticity is twice an
+    inversion's, since a half passage covers half the sweep.
+
+    Returns
+    -------
+    down, up : tensors ``(samples,)``, complex, in tesla.
+    """
+    if kind not in ("hypsec", "wurst"):
+        raise ValueError("half passages are cut from a 'hypsec' or 'wurst' sweep")
+    full = adiabatic(
+        kind,
+        duration=2.0 * duration,
+        dt=dt,
+        adiabaticity=adiabaticity,
+        beta=beta,
+        mu=mu,
+        gamma=gamma,
+        dtype=dtype,
+    )
+    sweep = full[: len(full) // 2]
+    return sweep, sweep.flip(0).conj().resolve_conj()

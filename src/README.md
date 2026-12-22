@@ -337,6 +337,8 @@ within a peak B1, a gradient and a slew limit, with the path sweep above;
 `gslider`, `hadamard` and `recursive_slr` are pypulseqpp's slab pulses with
 phased or signed sub-slices and its trains of pulses with one profile, and
 `multiband` modulates a pulse into several slices with peak-lowering phases.
+`adiabatic` gives hyperbolic-secant, WURST, BIR-4 and GOIA-WURST pulses and
+`half_passages` a pair of adiabatic half passages.
 
 The models predict; the scanner's own checks decide.  See
 `docs/design/gradient-design.md`.

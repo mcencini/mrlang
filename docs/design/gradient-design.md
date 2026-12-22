@@ -372,7 +372,7 @@ by their arguments.
 
 Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
 `check_sar` over 10 s and 6 minutes), the equiripple filters, and the other
-pulse families (B1-selective, spectral-spatial, adiabatic, parallel
+pulse families (B1-selective, spectral-spatial, 2-D selective, parallel
 transmit).
 
 ## Slabs in sub-slices, and trains with one profile
@@ -402,6 +402,16 @@ Malik's tables through SigPy): one pulse modulated into equally spaced
 bands, equal to pypulseqpp's to 5e-16.  Eight bands in phase peak at 7.3
 times the single band; with the quadratic, Wong's and Malik's phases at 3.9,
 3.2 and 4.0 times.
+
+`adiabatic(kind, duration=...)` is pypulseqpp's `make_adiabatic_pulse`
+(`_adiabatic.py`): hyperbolic secant and WURST as PyPulseq builds them (MIT,
+`third_party/PyPulseq`), BIR-4 and GOIA-WURST after SigPy's
+`sigpy.mri.rf.adiabatic`; `half_passages` is its `make_half_passages`.
+Written in PyTorch and equal to pypulseqpp to 3e-14 in the seven cases
+tried.  In the test helper's simulation the default hyperbolic secant (10 ms,
+13.2 µT) inverts below Mz = -0.98 at 1, 1.5 and 2 times its amplitude, and
+the BIR-4 turns by 90 degrees (transverse above 0.98) over the same range.
+For GOIA-WURST the gradient's shape comes back with the pulse.
 
 The B1-selective, spectral-spatial and 2-D selective pulses of pypulseqpp
 build Pulseq events around these designs and are not copied yet.

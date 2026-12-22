@@ -13,6 +13,7 @@ the text is in `LICENSE`. Adapted from it, at commit 24d8c96:
 | `mr.design.rf_power`, `mr.design.sar` | `src/pypulseqpp/_calc_rf_power.py`, `safety/_sar.py`, `src/cpp/pulseq/rf_safety.cpp` |
 | `mr.design.gslider`, `hadamard`, `recursive_slr` | `src/pypulseqpp/_slr.py`, `_slice_encoding.py`, `make_recursive_slr_pulses` in `_rf_pulses.py` |
 | `mr.design.multiband`, `band_phases` | `make_sms_pulse` in `src/pypulseqpp/_rf_pulses.py`, `_band_phases.py` |
+| `mr.design.adiabatic`, `half_passages` | `src/pypulseqpp/_adiabatic.py`, `make_half_passages` in `_rf_pulses.py` |
 | `mr.design.verse` | `_verse_to_trapezoid` in `src/pypulseqpp/_rf_pulses.py` |
 | `mr.design.align_adc` | `src/pypulseqpp/sequences/_readout/_trajectories.py` |
 
