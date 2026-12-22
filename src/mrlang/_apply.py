@@ -98,7 +98,7 @@ def describe(op: Linop, device: torch.device) -> str:
     plan = _plan(op, device)
     where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
     head = f"{op!r} on {where}: " + ("1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence")
-    lines = [head] + [f"  {i + 1}. {s.op!r}" + (f"  [{'cuFINUFFT' if kind == 'cuda' else 'FINUFFT'}]" if _native(s.op) else "" if s.op._even()
+    lines = [head] + [f"  {i + 1}. {s.op!r}" + (f"  [{getattr(s.op, '_label', None) or ('cuFINUFFT' if kind == 'cuda' else 'FINUFFT')}]" if _native(s.op) else "" if s.op._even()
                                                  else "  [odd FFT size: centered with phase weights, still fused]")
                       for i, s in enumerate(plan.steps)]
     if plan.note:

@@ -474,3 +474,46 @@ def test_double_precision_from_the_same_source(monkeypatch, tmp_path):
     want = (m.conj() * fftc(mask * fftc(m * x), inverse=True)).sum(0)
     assert rel(got, want) < 1e-13
     assert A.N(x.to(torch.complex64)).dtype == torch.complex64
+
+
+# --- user operators written in PyTorch, and proximal solvers --------------------
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_torch_function_composes_with_compiled_operators(device):
+    g = torch.Generator().manual_seed(51)
+    nc, shape = 3, (12, 10)
+    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    C = mr.Multiply(maps, ishape=shape)
+    F = mr.FFT(maps.shape, axes=(1, 2), centered=True)
+    roll = mr.TorchOp(lambda v: torch.roll(v, 3, dims=-1) * 2.0, maps.shape, maps.shape, name="Shift")
+    A = F @ roll @ C
+    plan = A.plan(device)
+    assert "PyTorch function, not fused" in plan and "Shift" in plan
+    want = fftc(torch.roll(maps * x, 3, dims=-1) * 2.0)
+    assert rel(A(x), want) < 2e-6
+    y = torch.randn(maps.shape, dtype=torch.complex64, generator=g).to(device)
+    lhs, rhs = torch.vdot(y.flatten(), A(x).flatten()), torch.vdot(A.H(y).flatten(), x.flatten())
+    assert abs(lhs - rhs) / abs(lhs) < 1e-5          # adjoint derived by automatic differentiation
+    given = mr.TorchOp(lambda v: torch.roll(v, 3, dims=-1) * 2.0, maps.shape, maps.shape,
+                       adjoint=lambda v: torch.roll(v, -3, dims=-1) * 2.0)
+    assert rel((F @ given @ C).H(y), A.H(y)) < 1e-6
+
+
+def test_cg_matches_a_direct_solve_and_fista_recovers_a_sparse_image():
+    g = torch.Generator().manual_seed(52)
+    shape = (16, 16)
+    mask = (torch.rand(shape, generator=g) < 0.6).float()
+    A = mr.Multiply(mask) @ mr.FFT(shape, axes=(0, 1), centered=True)
+    truth = torch.zeros(shape, dtype=torch.complex64)
+    idx = torch.randperm(256, generator=g)[:12]
+    truth.view(-1)[idx] = torch.randn(12, dtype=torch.complex64, generator=g) * 3
+    y = A(truth)
+    # CG against the closed form of (A^H A + lam) x = A^H y in k-space.
+    lam = 0.1
+    x = mr.cg(A.N, A.H(y), lam=lam, iters=50, tol=1e-7, check=1)
+    want = fftc(fftc(A.H(y)) / (mask + lam), inverse=True)
+    assert rel(x, want) < 1e-4
+    assert abs(mr.max_eig(A.N, truth) - 1.0) < 1e-3
+    rec = mr.fista(A.N, A.H(y), lambda v, step: mr.soft_threshold(v, 0.01 * step), iters=300)
+    assert rel(rec, truth) < 0.05 and rel(A.H(y), truth) > 0.3

@@ -23,7 +23,8 @@ from ._apply import MissingKernel
 from ._compile import CompileError
 from ._linop import FFT, Linop, Multiply, Pad
 from ._nufft import NUFFT
-from ._solvers import cg
+from ._solvers import cg, fista, max_eig, soft_threshold
+from ._torchop import TorchOp
 from ._runtime import counters, cpu_level, jit_compile_count, threads_attached
 
-__all__ = ["Linop", "Multiply", "FFT", "Pad", "NUFFT", "cpu_level", "MissingKernel", "CompileError", "counters", "jit_compile_count", "threads_attached", "cg"]
+__all__ = ["Linop", "Multiply", "FFT", "Pad", "NUFFT", "cpu_level", "MissingKernel", "CompileError", "counters", "jit_compile_count", "threads_attached", "cg", "fista", "max_eig", "soft_threshold", "TorchOp"]

@@ -71,3 +71,15 @@ single. Double is an opt-in built from the same source: apply an operator to
 `tools/build_kernels.py --double` builds into a separate `kernels64` catalog
 (or `MRLANG_JIT=1` compiles on the spot). Weights stay as stored and are
 widened in the kernel. The NUFFT is single precision only so far.
+
+## Solvers and user operators
+
+`mr.cg`, `mr.fista` (with `mr.soft_threshold` or any proximal function) and
+`mr.max_eig` run on compiled operators with in-place vector updates and no
+per-iteration read-back from the device.
+
+`mr.TorchOp(forward, ishape, oshape, adjoint=None)` wraps a PyTorch function
+as an operator for prototyping. It composes with compiled operators; the
+compiled factors around it are still fused among themselves, and the plan
+marks it as not fused. Without `adjoint`, the adjoint is derived by automatic
+differentiation.
