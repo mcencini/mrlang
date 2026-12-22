@@ -381,6 +381,49 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
   return x;
 }
 
+/// mri.mix: a matrix along one axis.  The loop nest has the output's
+/// dimensions plus one reduction dimension running over the input's axis.
+Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  RankedTensorType target =
+      adjoint ? op.getType().getDomain() : op.getType().getCodomain();
+  auto wtype = cast<RankedTensorType>(op.getWeights().getType());
+  Type elem = target.getElementType();
+  unsigned rank = target.getRank(), axis = op.getAxis();
+  unsigned trail = wtype.getRank() - 2;
+  AffineExpr extra = b.getAffineDimExpr(rank);
+
+  SmallVector<AffineExpr> xexprs, wexprs, oexprs;
+  for (unsigned d = 0; d < rank; ++d) {
+    xexprs.push_back(d == axis ? extra : b.getAffineDimExpr(d));
+    oexprs.push_back(b.getAffineDimExpr(d));
+  }
+  // Forward: w[out, in, ..]; adjoint: conj(w[in, out, ..]).
+  wexprs.push_back(adjoint ? extra : b.getAffineDimExpr(axis));
+  wexprs.push_back(adjoint ? b.getAffineDimExpr(axis) : extra);
+  for (unsigned t = 0; t < trail; ++t)
+    wexprs.push_back(b.getAffineDimExpr(rank - trail + t));
+  AffineMap xmap = AffineMap::get(rank + 1, 0, xexprs, b.getContext());
+  AffineMap wmap = AffineMap::get(rank + 1, 0, wexprs, b.getContext());
+  AffineMap omap = AffineMap::get(rank + 1, 0, oexprs, b.getContext());
+
+  SmallVector<OpFoldResult> sizes(x.sizes.begin(), x.sizes.end());
+  sizes[axis] = tensor::getMixedSize(b, loc, op.getWeights(), adjoint ? 1 : 0);
+  refine(b, sizes, target);
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+  SmallVector<utils::IteratorType> iterators(rank + 1, utils::IteratorType::parallel);
+  iterators[rank] = utils::IteratorType::reduction;
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{x.value, op.getWeights()},
+      ValueRange{init}, ArrayRef<AffineMap>{xmap, wmap, omap}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value term = emitProduct(nb, l, args[1], args[0], elem, adjoint);
+        nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[2], term, elem));
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
 /// mri.grad.  Both directions read a neighbour along an axis that depends
 /// on the leading index, so the neighbour is fetched with tensor.extract
 /// inside the pass; the pass must not write into the buffer it reads.
@@ -549,6 +592,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<GradOp>(def))
     return emitGrad(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<MixOp>(def))
+    return emitMix(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))
     return emitFFT(b, loc, op, x, adjoint, assumeEven);
 

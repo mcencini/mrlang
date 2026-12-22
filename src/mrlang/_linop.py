@@ -265,6 +265,37 @@ class Grad(Linop):
         return e.emit(f"mri.grad {{axes = array<i64: {', '.join(map(str, self.axes))}>}} : {self.type}")
 
 
+class Mix(Linop):
+    """A matrix applied along one axis: ``y[.., k, i..] = sum_j w[k, j, i..] x[.., j, i..]``.
+
+    ``weights`` is ``(out, in)`` for one matrix everywhere (a temporal basis
+    taking coefficients to frames), or ``(out, in, *trailing)`` for a matrix
+    per sample, aligned with the trailing dimensions of the data.
+    """
+
+    def __init__(self, weights: torch.Tensor, ishape: Sequence[int], axis: int = 0,
+                 storage: torch.dtype | None = None) -> None:
+        self.ishape = tuple(ishape)
+        rank = len(self.ishape)
+        self.axis = axis % rank
+        if weights.dim() < 2 or weights.shape[1] != self.ishape[self.axis]:
+            raise ValueError(f"a matrix of shape {tuple(weights.shape[:2])} does not apply along axis {axis} "
+                             f"of an input of shape {self.ishape}")
+        trail = tuple(weights.shape[2:])
+        if trail and trail != self.ishape[rank - len(trail):] or len(trail) > rank - self.axis - 1:
+            raise ValueError(f"the trailing dimensions {trail} of the weights do not match the input {self.ishape}")
+        if storage is not None or weights.dtype not in _ELEM:
+            if storage not in (None, torch.bfloat16) or (storage is not None and weights.dtype.is_complex):
+                raise ValueError("a mixing matrix is stored as given, or real as torch.bfloat16")
+            weights = weights.to(storage or (torch.complex64 if weights.dtype.is_complex else torch.float32))
+        self.weights = weights.contiguous()
+        self.oshape = (*self.ishape[:self.axis], weights.shape[0], *self.ishape[self.axis + 1:])
+
+    def _emit(self, e: Emitter) -> str:
+        wtype = _tensor_type(self.weights.dim(), self.weights.dtype)
+        return e.emit(f"mri.mix {e.weight(self.weights, wtype)} {{axis = {self.axis}}} : {wtype} as {self.type}")
+
+
 class _Adjoint(Linop):
     def __init__(self, op: Linop) -> None:
         self.op = op
@@ -317,12 +348,49 @@ class _Compose(Linop):
     def _factors(self) -> list[Linop]:
         return [g for f in self.factors for g in f._factors()]
 
+    @property
+    def N(self) -> Linop:
+        """``A^H A``.  For ``A = mask @ basis @ rest`` (a temporal basis under
+        a sampling pattern) the frames never appear: mask and basis collapse
+        into one matrix per k-space sample, ``W = B^H |mask|^2 B``, computed
+        once, and ``A^H A = rest^H W rest`` works on coefficients only."""
+        if "_N" not in self.__dict__:
+            kernel = _subspace_kernel(self.factors)
+            if kernel is None:
+                self._N = self.H @ self
+            else:
+                rest = self.factors[2] if len(self.factors) == 3 else _Compose(self.factors[2:])
+                self._N = _Compose([rest.H, kernel, rest])
+        return self._N
+
     def _even(self) -> bool:
         return all(f._even() for f in self.factors)
 
     def _emit(self, e: Emitter) -> str:
         names = [f._emit(e) for f in self.factors]
         return e.emit(f"mri.compose {', '.join(names)} : {', '.join(f.type for f in self.factors)}")
+
+
+def _subspace_kernel(factors: list[Linop]) -> "Mix | None":
+    """``B^H |m|^2 B`` as a per-sample matrix, when the factors applied last
+    are a diagonal mask over (frames, samples) and a basis along the frame
+    axis; None otherwise."""
+    if len(factors) < 3:
+        return None
+    mask, basis = factors[0], factors[1]
+    if not (isinstance(mask, Multiply) and isinstance(basis, Mix)) or mask.pairs:
+        return None
+    if mask.ishape != mask.oshape or basis.weights.dim() != 2:
+        return None
+    m, B = mask.weights, basis.weights
+    if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
+        m, B = m.to(torch.float32), B.to(torch.float32)
+    rank, axis = len(basis.oshape), basis.axis
+    if m.dim() != rank - axis:                 # exactly (frames, *samples)
+        return None
+    energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
+    W = torch.einsum("tk,tj,t...->kj...", B.conj(), B, energy.to(B.dtype))
+    return Mix(W, basis.ishape, axis=axis)
 
 
 def form(op: Linop, even: bool | None = None, device: torch.device | str = "cpu",

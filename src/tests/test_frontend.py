@@ -650,3 +650,46 @@ def test_wavelet_regularised_reconstruction_and_low_rank_threshold():
     den = mr.low_rank_threshold(noisy, 0.5, block=8)
     assert rel(den, series) < rel(noisy, series)
     assert rel(mr.low_rank_threshold(series, 0.0), series) < 1e-5
+
+
+# --- temporal basis --------------------------------------------------------------
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_matrix_along_an_axis(device):
+    g = torch.Generator().manual_seed(101)
+    x = torch.randn(3, 4, 6, 5, dtype=torch.complex64, generator=g).to(device)
+    B = torch.randn(7, 4, dtype=torch.complex64, generator=g).to(device)
+    M = mr.Mix(B, x.shape, axis=1)
+    assert rel(M(x), torch.einsum("tk,ckyx->ctyx", B, x)) < 1e-6
+    y = torch.randn(M.oshape, dtype=torch.complex64, generator=g).to(device)
+    assert rel(M.H(y), torch.einsum("tk,ctyx->ckyx", B.conj(), y)) < 1e-6
+    W = torch.randn(4, 4, 6, 5, dtype=torch.complex64, generator=g).to(device)
+    assert rel(mr.Mix(W, x.shape, axis=1)(x), torch.einsum("kjyx,cjyx->ckyx", W, x)) < 1e-6
+    R = torch.randn(7, 4, generator=g).to(device)
+    assert rel(mr.Mix(R, (4, 6, 5), axis=0)(x[0]), torch.einsum("tk,kyx->tyx", R.to(torch.complex64), x[0])) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_subspace_normal_never_forms_the_frames(device):
+    g = torch.Generator().manual_seed(102)
+    nc, K, T, shape = 3, 4, 20, (12, 10)
+    maps = torch.randn(nc, *shape, dtype=torch.complex64, generator=g).to(device)
+    basis = torch.linalg.qr(torch.randn(T, K, dtype=torch.complex64, generator=g))[0].to(device)
+    mask = (torch.rand(T, *shape, generator=g) < 0.3).float().to(device)
+    coeffs = torch.randn(K, *shape, dtype=torch.complex64, generator=g).to(device)
+    C = mr.Multiply(maps[:, None], ishape=(K, *shape))
+    F = mr.FFT(C.oshape, axes=(2, 3), centered=True)
+    B = mr.Mix(basis, C.oshape, axis=1)
+    E = mr.Multiply(mask, ishape=B.oshape) @ B @ F @ C
+    assert E.oshape == (nc, T, *shape)
+    k = fftc(maps[:, None] * coeffs)                                  # (nc, K, y, x)
+    frames = mask * torch.einsum("tk,ckyx->ctyx", basis, k)
+    assert rel(E(coeffs), frames) < 2e-6
+    want = (maps[:, None].conj() * fftc(torch.einsum("tk,ctyx->ckyx", basis.conj(), mask * frames), inverse=True)).sum(0)
+    plan = E.N.plan(device)
+    assert "1 fused kernel" in plan
+    assert not any(f.oshape[1] == T for f in E.N._factors() if len(f.oshape) == 4)   # no frame-sized step
+    assert rel(E.N(coeffs), want) < 5e-6
+    assert rel(E.H(frames), want) < 5e-6 and "1 fused kernel" in E.H.plan(device)
+    rec = mr.cg(E.N, E.H(E(coeffs)), lam=1e-4, iters=40)
+    assert rel(E(rec), E(coeffs)) < 1e-2

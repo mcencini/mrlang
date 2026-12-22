@@ -109,6 +109,23 @@ def MRI_GradOp : MRI_Op<"grad", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_MixOp : MRI_Op<"mix", [Pure]> {
+  let summary = "A matrix applied along one axis, optionally varying per voxel.";
+  let description = [{
+    `out[.., k, i..] = sum_j w[k, j, i..] * x[.., j, i..]`, with `k` and `j`
+    indexing dimension `axis` of the codomain and of the domain.  The weights
+    have the two matrix dimensions first; their remaining dimensions align
+    with the trailing dimensions of the data and may be absent (one matrix
+    for all voxels: a temporal basis) or present (a matrix per k-space
+    sample: the normal operator of a basis under a sampling pattern).  The
+    adjoint applies the conjugate transpose.  One pass in each direction.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_ComposeOp : MRI_Op<"compose",
     [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let summary = "Product of operators; the last factor is applied first.";

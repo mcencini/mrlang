@@ -53,6 +53,15 @@ def catalog() -> list[mr.Linop]:
             for centered in (False, True):
                 add(mr.FFT(shape, axes=tuple(range(rank - naxes, rank)), centered=centered))
         add(mr.Pad(shape, tuple(2 * n for n in shape)))
+        # A matrix along an axis: a basis (one matrix), or one per sample.
+        if rank >= 2:
+            for axis in range(min(2, rank - 1) + 1 if rank > 2 else 1):
+                if axis > rank - 1:
+                    continue
+                for make in (c, r):
+                    add(mr.Mix(make(3, 2), shape, axis=axis))
+                if axis < rank - 1:
+                    add(mr.Mix(c(2, 2, *shape[axis + 1:]), shape, axis=axis))
         # Differences along the trailing 1 to 3 axes (total variation), and
         # their normal operator (a periodic Laplacian) as one kernel.
         for naxes in range(1, min(rank, 3) + 1):
@@ -79,6 +88,13 @@ def catalog() -> list[mr.Linop]:
         C = mr.Multiply(maps, ishape=(2, *(2,) * ndim))
         F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centered=True)
         for A in (mr.Multiply(mask, ishape=C.oshape) @ F @ C, F @ C):
+            ops.extend([A, A.H, A.N])
+        # The same series written on a temporal basis (coefficients in,
+        # frames sampled): forward, adjoint, and the normal operator, where
+        # mask and basis collapse into a matrix per sample.
+        for basis in (c(2, 2), r(2, 2)):
+            B = mr.Mix(basis, C.oshape, axis=1)
+            A = mr.Multiply(mask, ishape=C.oshape) @ B @ F @ C
             ops.extend([A, A.H, A.N])
         mask = r(*(2,) * ndim)
         # Single-coil.

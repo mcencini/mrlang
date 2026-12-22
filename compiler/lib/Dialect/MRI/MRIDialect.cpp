@@ -129,6 +129,30 @@ LogicalResult PadOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.mix
+//===----------------------------------------------------------------------===//
+
+LogicalResult MixOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  auto weights = cast<RankedTensorType>(getWeights().getType());
+  int64_t rank = domain.getRank(), axis = getAxis();
+  if (codomain.getRank() != rank ||
+      domain.getElementType() != codomain.getElementType())
+    return emitOpError("domain and codomain must agree in rank and element type");
+  if (axis < 0 || axis >= rank)
+    return emitOpError("axis ") << axis << " is out of range";
+  if (weights.getRank() < 2 || weights.getRank() - 2 > rank - axis - 1)
+    return emitOpError("weights need the two matrix dimensions first and at "
+                       "most the dimensions after the axis");
+  for (int64_t d = 0; d < rank; ++d)
+    if (d != axis && !domain.isDynamicDim(d) && !codomain.isDynamicDim(d) &&
+        domain.getDimSize(d) != codomain.getDimSize(d))
+      return emitOpError("domain and codomain differ away from the axis");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.grad
 //===----------------------------------------------------------------------===//
 

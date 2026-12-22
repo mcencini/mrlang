@@ -106,3 +106,10 @@ model is an external step, not yet an op the compiler rewrites around.
 transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
 of the locally-low-rank prior for an image series. Both are PyTorch code for
 now and their plan lines say so; `mr.Grad` (total variation) is compiled.
+
+## Temporal basis
+
+`mr.Mix(basis, shape, axis)` applies a matrix along one axis (coefficients to
+frames). For `E = mask @ basis @ F @ C`, `E.N` never forms the frames: mask
+and basis collapse once into a matrix per k-space sample and the normal
+operator is one fused kernel on coefficient images (`tests/bench_subspace.py`).
