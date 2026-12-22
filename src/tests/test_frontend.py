@@ -1124,11 +1124,11 @@ def test_pin_locks_host_memory_where_it_is():
     assert mr.pin(a) is a  # once
     on_card = a.to("cuda", non_blocking=True)
     assert torch.equal(on_card.cpu(), a)
-    view = a[:16]
-    keep = view.clone()
+    other = a.detach()  # shares the memory, does not keep ``a`` alive
+    keep = other.clone()
     del a, b, on_card
     gc.collect()
-    assert torch.equal(view, keep) and not view.is_pinned()  # released, still valid
+    assert torch.equal(other, keep) and not other.is_pinned()  # released, still valid
     c = mr.pin(torch.randn(64, dtype=torch.complex64), copy=True)
     assert c.is_pinned()
     odd = torch.randn(8, 8, dtype=torch.complex64)[:, ::2]
@@ -1149,3 +1149,28 @@ def test_slabs_after_the_operator_ran_whole():
         assert rel(E(x), want) < 1e-5
         assert rel(E.N(x), normal) < 1e-5
         assert rel(E.H(want), E.H(want.clone())) < 1e-6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_two_streams_wait_for_work_queued_on_the_card():
+    """The copy stream must not fill staging buffers while kernels queued on
+    the main stream still use that memory (it once did: wrong results)."""
+    g = torch.Generator().manual_seed(107)
+    nc, n = 16, 128
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, n, generator=g) > 0.5).float().cuda()
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+    F = mr.FFT((nc, n, n), axes=(1, 2))
+    P = mr.Sampling(mask, (nc, n, n))
+    want = (P @ F @ mr.Coils(maps.cuda(), (n, n))).N(x)
+    bank = mr.pin(maps.clone())
+    busy = torch.randn(1024, 1024, device="cuda")
+    for _ in range(20):
+        with mr.memory(slab=4, streams=2):
+            N = (P @ F @ mr.Coils(bank, (n, n))).N  # new buffers every time
+            for _ in range(4):
+                junk = busy @ busy  # work queued on the main stream
+                del junk  # its memory is free for PyTorch to hand out again
+            first = N(x)
+            second = N(x)  # straight after, while the first is still queued
+        assert rel(first, want) < 1e-5 and rel(second, want) < 1e-5
