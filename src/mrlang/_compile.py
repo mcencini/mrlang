@@ -11,6 +11,7 @@ The compiler is the ``mrlang-opt`` driver with ``mlir-translate`` and
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import os
 import pathlib
@@ -215,13 +216,18 @@ def build_library(
     unique = {symbol(text, even): (text, even) for text, even in forms}.values()
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
-        irs = [_ir(text, even, kind, work) for text, even in unique]
-        for level in levels if kind == "cpu" else (None,):
-            objects = [str(_object(ll, kind, level)) for ll in irs]
-            dst = leveled(out, level)
-            tmp_out = dst.with_suffix(f".{os.getpid()}.tmp")
-            run([clang, "-shared", "-s", *objects, "-o", str(tmp_out)])
-            os.replace(tmp_out, dst)
+        # The work is in subprocesses, so threads run it in parallel.
+        pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1)
+        with pool:
+            irs = list(pool.map(lambda f: _ir(*f, kind, work), unique))
+            for level in levels if kind == "cpu" else (None,):
+                objects = list(
+                    pool.map(lambda ll, at=level: str(_object(ll, kind, at)), irs)
+                )
+                dst = leveled(out, level)
+                tmp_out = dst.with_suffix(f".{os.getpid()}.tmp")
+                run([clang, "-shared", "-s", *objects, "-o", str(tmp_out)])
+                os.replace(tmp_out, dst)
     return [symbol(text, even) for text, even in unique]
 
 

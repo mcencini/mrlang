@@ -19,8 +19,19 @@ no compiler.  A composition whose form is not in the shipped catalog runs as
 a sequence of the kernels of its factors, and its plan says so.
 """
 
+from . import priors
+from ._algebra import (
+    Identity,
+    Zero,
+    block,
+    block_diag,
+    concatenate,
+    hstack,
+    stack,
+)
 from ._apply import MissingKernel
 from ._compile import CompileError
+from ._encodings import Sense
 from ._epg import Train
 from ._linop import (
     FFT,
@@ -47,6 +58,15 @@ from ._torchop import TorchOp
 
 __all__ = [
     "LinearOperator",
+    "Sense",
+    "priors",
+    "concatenate",
+    "stack",
+    "hstack",
+    "block_diag",
+    "block",
+    "Identity",
+    "Zero",
     "Diagonal",
     "Sampling",
     "Coils",

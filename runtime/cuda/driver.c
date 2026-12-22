@@ -50,6 +50,8 @@ static CUresult (*cu_MemAlloc)(CUdeviceptr *, size_t);
 static CUresult (*cu_MemFree)(CUdeviceptr);
 static CUresult (*cu_CtxSynchronize)(void);
 static CUresult (*cu_ModuleLoadData)(CUmodule *, const void *);
+/* Optional (every driver has it): the same with the compiler's error log. */
+static CUresult (*cu_ModuleLoadDataEx)(CUmodule *, const void *, unsigned, int *, void **);
 static CUresult (*cu_ModuleGetFunction)(CUfunction *, CUmodule, const char *);
 static CUresult (*cu_LaunchKernel)(CUfunction, unsigned, unsigned, unsigned,
                                    unsigned, unsigned, unsigned, unsigned,
@@ -107,6 +109,7 @@ static int load_driver(void) {
   SYM(cu_Init, "cuInit")
   SYM(cu_CtxGetCurrent, "cuCtxGetCurrent")
   SYM(cu_ModuleLoadData, "cuModuleLoadData")
+  cu_ModuleLoadDataEx = dlsym(lib, "cuModuleLoadDataEx");
   SYM(cu_ModuleGetFunction, "cuModuleGetFunction")
   SYM(cu_LaunchKernel, "cuLaunchKernel")
   SYM(cu_MemAlloc, "cuMemAlloc_v2")
@@ -254,9 +257,22 @@ void *mgpuModuleLoadJIT(void *image, int opt_level) {
               rc);
     goto done;
   }
-  rc = cu_ModuleLoadData(&module, image);
+  static char log[384];
+  log[0] = 0;
+  if (cu_ModuleLoadDataEx) {
+    /* CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6 */
+    int options[2] = {5, 6};
+    void *values[2] = {log, (void *)(uintptr_t)sizeof log};
+    rc = cu_ModuleLoadDataEx(&module, image, 2, options, values);
+    log[sizeof log - 1] = 0;
+  } else {
+    rc = cu_ModuleLoadData(&module, image);
+  }
   if (rc) {
-    mrlang_cuda_set_error("cuModuleLoadData (PTX compile)", rc);
+    static char what[448];
+    snprintf(what, sizeof what, "the driver refused a kernel (PTX compile)%s%s",
+             log[0] ? ": " : "", log);
+    mrlang_cuda_set_error(what, rc);
     module = NULL;
     goto done;
   }

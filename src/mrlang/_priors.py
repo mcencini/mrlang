@@ -6,7 +6,8 @@ locally-low-rank threshold is PyTorch code.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -174,22 +175,103 @@ class Wavelet(_Compose):
         super().__init__(list(reversed(steps)))  # the last factor acts first
 
 
-def low_rank_threshold(x: torch.Tensor, t: float, block: int = 8) -> torch.Tensor:
-    """The proximal operator of the locally-low-rank prior for an image
-    series ``(frames, y, x)``: each ``block`` by ``block`` patch, as a matrix
-    of frames by pixels, has its singular values shrunk by ``t``.  Sizes must
-    be divisible by ``block``.  Returns a new tensor."""
-    f, ny, nx = x.shape
-    if ny % block or nx % block:
-        raise ValueError(
-            f"image size {(ny, nx)} is not divisible by the block size {block}"
-        )
-    patches = x.reshape(f, ny // block, block, nx // block, block).permute(
-        1, 3, 0, 2, 4
+def _blocks(
+    x: torch.Tensor,
+    block: int,
+    axes: Sequence[int],
+    joint_axes: Sequence[int] | None,
+) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+    """``x`` cut into blocks, as matrices ``(.., joint, voxels of a block)``,
+    and the function that puts such matrices back together."""
+    rank = x.dim()
+    axes = [a % rank for a in axes]
+    if joint_axes is None:
+        joint = [a for a in range(rank) if a not in axes]
+    else:
+        joint = [a % rank for a in joint_axes]
+    rest = [a for a in range(rank) if a not in axes and a not in joint]
+    for a in axes:
+        if x.shape[a] % block:
+            raise ValueError(
+                f"size {x.shape[a]} along axis {a} is not divisible by the block size {block}"  # noqa: E501
+            )
+    order = rest + joint + axes
+    moved = x.permute(order)
+    nr, nj = len(rest), len(joint)
+    grid = [n // block for n in moved.shape[nr + nj :]]
+    split = moved.reshape(
+        *moved.shape[: nr + nj], *(n for g in grid for n in (g, block))
     )
-    mats = patches.reshape(ny // block, nx // block, f, block * block)
-    u, s, vh = torch.linalg.svd(mats, full_matrices=False)
-    s = (s - t).clamp_(min=0)
-    mats = (u * s[..., None, :].to(u.dtype)) @ vh
-    out = mats.reshape(ny // block, nx // block, f, block, block).permute(2, 0, 3, 1, 4)
-    return out.reshape(f, ny, nx).contiguous()
+    counts = [nr + nj + 2 * i for i in range(len(axes))]
+    inner = [c + 1 for c in counts]
+    perm = [*range(nr), *counts, *range(nr, nr + nj), *inner]
+    cut = split.permute(perm)
+    mats = cut.reshape(
+        *cut.shape[: nr + len(axes)],
+        math.prod(moved.shape[nr : nr + nj]),
+        block ** len(axes),
+    )
+
+    def back(m: torch.Tensor) -> torch.Tensor:
+        inverse = sorted(range(len(perm)), key=perm.__getitem__)
+        out = m.reshape(cut.shape).permute(inverse).reshape(moved.shape)
+        return out.permute(sorted(range(rank), key=order.__getitem__)).contiguous()
+
+    return mats, back
+
+
+# How many blocks are decomposed at a time.  On CUDA, torch.linalg.eigh takes
+# about 0.55 MiB of workspace per matrix, whatever its size (measured from 5x5
+# to 20x20 on an RTX 4060): 4096 blocks at once took 2.2 GiB, 256 take 140 MiB.
+_BLOCKS_AT_ONCE = 256
+
+
+def _shrink(mats: torch.Tensor, t: float) -> torch.Tensor:
+    """``mats`` (.., m, n) with their singular values shrunk by ``t``."""
+    wide = mats.shape[-2] <= mats.shape[-1]
+    gram = mats @ mats.mH if wide else mats.mH @ mats
+    values, vectors = torch.linalg.eigh(gram)
+    s = values.clamp(min=0).sqrt()
+    keep = 1.0 - t / s.clamp(min=t)  # max(s - t, 0) / s
+    shrink = (vectors * keep[..., None, :].to(vectors.dtype)) @ vectors.mH
+    return shrink @ mats if wide else mats @ shrink
+
+
+def low_rank_threshold(
+    x: torch.Tensor,
+    t: float,
+    block: int = 8,
+    axes: Sequence[int] = (-2, -1),
+    joint_axes: Sequence[int] | None = None,
+) -> torch.Tensor:
+    """The proximal operator of the locally-low-rank prior: every block of
+    ``block`` entries along each of ``axes``, as a matrix of ``joint_axes``
+    (default: all the other axes) by voxels, has its singular values shrunk
+    by ``t``.  Sizes must be divisible by ``block``.  Returns a new tensor.
+
+    The shrinkage is applied through the eigenvectors of the smaller of
+    ``M M^H`` and ``M^H M``, which is much cheaper than a singular value
+    decomposition of ``M`` and never forms the larger set of vectors.  Blocks
+    are taken a few hundred at a time, so the workspace does not grow with
+    the image.
+    """
+    mats, back = _blocks(x, block, axes, joint_axes)
+    if t <= 0:
+        return back(mats)
+    parts = mats.reshape(-1, *mats.shape[-2:]).split(_BLOCKS_AT_ONCE)
+    tracked = torch.is_grad_enabled() and x.requires_grad
+    if tracked or mats.data_ptr() == x.data_ptr():  # or cut without a copy
+        return back(torch.cat([_shrink(p, t) for p in parts]))
+    for p in parts:  # in the storage of the cut blocks
+        p.copy_(_shrink(p, t))
+    return back(mats)
+
+
+def singular_values(
+    x: torch.Tensor,
+    block: int = 8,
+    axes: Sequence[int] = (-2, -1),
+    joint_axes: Sequence[int] | None = None,
+) -> torch.Tensor:
+    """The singular values of every block, as ``low_rank_threshold`` cuts them."""
+    return torch.linalg.svdvals(_blocks(x, block, axes, joint_axes)[0])

@@ -1,0 +1,297 @@
+"""Ready-made encodings and priors: against their definitions."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+def cplx(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, dtype=torch.complex64, generator=g)
+
+
+def fftc(x, dims):
+    x = torch.fft.ifftshift(x, dim=dims)
+    return torch.fft.fftshift(torch.fft.fftn(x, dim=dims, norm="ortho"), dim=dims)
+
+
+def adjoint_gap(A, device, seed=5):
+    u = cplx(*A.ishape, seed=seed).to(device)
+    v = cplx(*A.oshape, seed=seed + 1).to(device)
+    left = torch.vdot(A(u).flatten(), v.flatten())
+    right = torch.vdot(u.flatten(), A.H(v).flatten())
+    return float((left - right).abs() / (A(u).norm() * v.norm()))
+
+
+# --- encodings ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spatial", [(12, 10), (6, 8, 10), (9, 7)])
+def test_cartesian_sense(device, spatial):
+    maps = cplx(3, *spatial).to(device)
+    mask = (torch.rand(spatial, generator=torch.Generator().manual_seed(1)) < 0.5).to(
+        device
+    )
+    x = cplx(*spatial, seed=2).to(device)
+    dims = tuple(range(-len(spatial), 0))
+    A = mr.Sense(maps, mask=mask)
+    assert rel(A(x), mask * fftc(maps * x, dims)) < 1e-6
+    assert adjoint_gap(A, device) < 1e-6
+    assert rel(A.N(x), A.H(A(x))) < 2e-6
+    assert "1 fused kernel" in A.N.plan(device)
+    assert rel(mr.Sense(maps)(x), fftc(maps * x, dims)) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("real", [True, False])
+def test_cartesian_sense_with_a_basis(device, real):
+    K, T, spatial = 3, 7, (8, 10)
+    basis = cplx(K, T, seed=3).to(device)
+    basis = basis.real.contiguous() if real else basis
+    maps, x = cplx(4, *spatial).to(device), cplx(K, *spatial, seed=2).to(device)
+    g = torch.Generator().manual_seed(4)
+    mask = (torch.rand((T, *spatial), generator=g) < 0.4).float().to(device)
+    A = mr.Sense(maps, mask=mask, basis=basis)
+    images = torch.einsum("at,ayx->tyx", basis.to(x.dtype), x)
+    want = mask * fftc(maps[:, None] * images, (-2, -1))
+    assert A.oshape == (4, T, *spatial) and rel(A(x), want) < 1e-6
+    assert adjoint_gap(A, device) < 1e-6
+    # The same mask for every frame collapses with the basis as well.
+    same = mr.Sense(maps, mask=mask[0], basis=basis)
+    for E in (A, same):
+        assert rel(E.N(x), E.H(E(x))) < 2e-6
+        assert "1 fused kernel" in E.N.plan(device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_maps_shared_by_a_series_are_stored_once(device):
+    maps = cplx(4, 8, 10).to(device)
+    A = mr.Sense(maps, (5, 8, 10))
+    C = A._factors()[-1]
+    assert C.weights.numel() == maps.numel()
+    x = cplx(5, 8, 10, seed=2).to(device)
+    assert rel(A(x), fftc(maps[:, None] * x, (-2, -1))) < 1e-6
+    assert "1 fused kernel" in A.N.plan(device)
+    half = mr.Coils(maps, (5, 8, 10), storage=torch.bfloat16)
+    assert rel(half(x), maps[:, None] * x) < 5e-3
+    with mr.memory(slab=2):  # the maps are sliced along the coils
+        assert rel(A.N(x), A.H(A(x))) < 2e-6
+
+
+def radial(spokes, readout, n, ndim=2, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    d = torch.randn(spokes, ndim, generator=g)
+    d = d / d.norm(dim=1, keepdim=True)
+    r = torch.linspace(-n / 2, n / 2 - 1, readout)
+    return r[None, :, None] * d[:, None]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("real", [True, False])
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_non_cartesian_sense_with_a_basis(device, real, ndim):
+    K, T, n = 3, 4, 8
+    spatial = (n,) * ndim
+    traj = torch.stack([radial(3, 12, n, ndim, seed=t) for t in range(T)]).to(device)
+    basis = cplx(K, T, seed=3).to(device)
+    basis = basis.real.contiguous() if real else basis
+    maps, x = cplx(2, *spatial).to(device), cplx(K, *spatial, seed=2).to(device)
+    w = torch.rand(T, 3, 12, generator=torch.Generator().manual_seed(9)).to(device)
+    A = mr.Sense(
+        maps, traj=traj, weights=w, basis=basis, tolerance=1e-6, upsampling=2.0
+    )
+    assert A.oshape == (2, T, 3, 12)
+    # Against the discrete transform, frame by frame.
+    grid = torch.stack(
+        torch.meshgrid(*[torch.arange(n) - n // 2] * ndim, indexing="ij")[::-1], -1
+    ).reshape(-1, ndim)
+    grid = grid.to(device, torch.float32)
+    images = torch.einsum("at,a...->t...", basis.to(x.dtype), x)
+    want = torch.empty(A.oshape, dtype=x.dtype, device=device)
+    for t in range(T):
+        phase = -2 * math.pi / n * (traj[t].reshape(-1, ndim) @ grid.T)
+        E = torch.polar(torch.ones_like(phase), phase) / n ** (ndim / 2)
+        y = E @ (maps * images[t]).reshape(2, -1).T
+        want[:, t] = w[t] * y.T.reshape(2, 3, 12)
+    assert rel(A(x), want) < 1e-5
+    assert adjoint_gap(A, device) < 1e-5
+    # The normal operator has no frames and no gridding.
+    assert rel(A.N(x), A.H(A(x))) < 1e-5
+    assert "1 fused kernel" in A.N.plan(device)
+    with mr.memory(slab=1):
+        assert rel(A(x), want) < 1e-5
+        assert rel(A.H(want), A.N(x)) < 1e-5
+
+
+def test_non_cartesian_sense_is_the_product_and_mistakes_are_named():
+    maps, traj = cplx(2, 8, 8), radial(5, 16, 8)
+    x = cplx(8, 8, seed=3)
+    A = mr.Sense(maps, traj=traj)
+    assert rel(A(x), mr.NUFFT(traj, (2, 8, 8))(maps * x)) < 1e-6
+    basis = torch.ones(2, 3)
+    for bad, match in [
+        (dict(traj=traj, mask=torch.ones(8, 8)), "not a mask"),
+        (dict(weights=torch.ones(5, 16)), "only for a trajectory"),
+        (dict(tolerance=1e-4), "only for a trajectory"),
+        (dict(image_shape=(8, 9)), "do not cover"),
+        (dict(basis=basis, image_shape=(3, 8, 8)), "2 coefficients"),
+        (dict(basis=basis, traj=traj), "basis"),  # five spokes are not three frames
+        (dict(traj=torch.zeros(5, 16, 3)), "3 coordinates"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            mr.Sense(maps, **bad)
+
+
+# --- priors -------------------------------------------------------------------
+
+PRIORS = {
+    "l1": (mr.priors.L1(0.3), (6, 16, 16)),
+    "joint l1": (mr.priors.L1(0.3, joint_axes=0), (6, 16, 16)),
+    "l2": (mr.priors.L2(0.3), (6, 16, 16)),
+    "wavelet": (mr.priors.Wavelet((-2, -1), 0.3, randshift=False), (6, 16, 16)),
+    "joint wavelet": (
+        mr.priors.Wavelet((-2, -1), 0.3, 0, family="haar", randshift=False),
+        (6, 16, 16),
+    ),
+    "low rank": (
+        mr.priors.LocallyLowRank((-2, -1), 0.3, randshift=False),
+        (6, 16, 16),
+    ),
+    "low rank per slice": (
+        mr.priors.LocallyLowRank((2, 3), 0.3, joint_axes=0, block=4, randshift=False),
+        (6, 2, 16, 16),
+    ),
+    "low rank, tall": (
+        mr.priors.LocallyLowRank((-1,), 0.3, block=2, randshift=False),
+        (6, 16),
+    ),
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", PRIORS)
+def test_prox_minimises_its_objective(device, name):
+    """The prox is the minimiser of a strongly convex function: no small
+    move away from it may lower the value."""
+    prior, shape = PRIORS[name]
+    v, step = cplx(*shape).to(device), 0.7
+
+    def objective(z):
+        gap = (z - v).to(torch.complex128)
+        return float(prior(z)) + float(gap.norm() ** 2) / (2 * step)
+
+    z = prior.prox(v.clone(), step)
+    best = objective(z)
+    assert best < objective(v) and best < objective(torch.zeros_like(v))
+    for seed in range(6):
+        d = cplx(*shape, seed=20 + seed).to(device)
+        for size in (1e-1, -1e-1):
+            assert objective(z + size * d) > best
+    for towards in (v, torch.zeros_like(v)):
+        assert objective(z + 0.05 * (towards - z)) > best * (1 - 1e-6)
+
+
+def test_low_rank_threshold_matches_the_singular_value_decomposition():
+    x = cplx(5, 8, 8)
+    out = mr.low_rank_threshold(x, 1.5, block=8)
+    u, s, vh = torch.linalg.svd(x.reshape(5, 64), full_matrices=False)
+    want = (u * (s - 1.5).clamp(min=0)) @ vh
+    assert rel(out.reshape(5, 64), want) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_low_rank_threshold_in_groups_of_blocks(device, monkeypatch):
+    x = cplx(5, 32, 24).to(device)
+    before = x.clone()
+    whole = mr.low_rank_threshold(x, 1.5, block=8)
+    monkeypatch.setattr("mrlang._priors._BLOCKS_AT_ONCE", 5)  # 12 blocks: 5, 5, 2
+    assert rel(mr.low_rank_threshold(x, 1.5, block=8), whole) < 1e-6
+    one = cplx(5, 64).to(device)  # a single block, cut without a copy
+    kept = one.clone()
+    mr.low_rank_threshold(one, 1.5, block=64, axes=(-1,))
+    assert torch.equal(x, before) and torch.equal(one, kept)
+    y = x.clone().requires_grad_()
+    mr.low_rank_threshold(y, 1.5, block=8).abs().sum().backward()
+    assert torch.isfinite(y.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_low_rank_threshold_workspace_does_not_grow_with_the_image():
+    def extra(n):
+        x = torch.randn(5, n, n, dtype=torch.complex64, device="cuda")
+        torch.cuda.reset_peak_memory_stats()
+        start = torch.cuda.memory_allocated()
+        mr.low_rank_threshold(x, 1.5, block=8)
+        peak = torch.cuda.max_memory_allocated() - start
+        return peak - 3 * x.numel() * 8  # beyond a few images
+
+    assert extra(512) < 1.2 * extra(128)  # 4096 blocks, and 256
+
+
+def test_random_shifts_change_the_grid_and_keep_the_image_in_place():
+    x = cplx(4, 16, 16)
+    for prior in (
+        mr.priors.Wavelet((-2, -1), 1e-6),
+        mr.priors.LocallyLowRank((-2, -1), 1e-6),
+    ):
+        assert rel(prior.prox(x.clone(), 1.0), x) < 1e-4
+    strong = mr.priors.Wavelet((-2, -1), 0.5)
+    outs = [strong.prox(x.clone(), 1.0) for _ in range(4)]
+    assert any(rel(o, outs[0]) > 1e-2 for o in outs[1:])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_solvers_take_priors(device):
+    g = torch.Generator().manual_seed(71)
+    truth = torch.zeros(32, 32)
+    truth[6:20, 8:26] = 1.0
+    truth[12:28, 4:14] += 0.5
+    truth = truth.to(torch.complex64).to(device)
+    mask = (torch.rand(32, 32, generator=g) < 0.4).float()
+    mask[12:20, 12:20] = 1.0
+    A = mr.Sense(cplx(1, 32, 32).to(device) * 0 + 1, mask=mask.to(device))
+    b = A.H(A(truth))
+    start = rel(b, truth)
+    W = mr.priors.Wavelet((-2, -1), 0.02, family="haar")
+    TV = mr.priors.TotalVariation((-2, -1), 0.01)
+    assert rel(mr.fista(A.N, b, W, step=1.0, iters=100), truth) < 0.6 * start
+    assert rel(mr.admm(A.N, b, TV, rho=0.5, iters=80), truth) < 0.05
+    both = mr.admm(A.N, b, [TV, mr.priors.NonNegative()], rho=0.5, iters=80)
+    assert rel(both, truth) < 0.05
+    with pytest.raises(ValueError, match="mr.admm"):
+        mr.fista(A.N, b, TV)
+    # An L2 prior is Tikhonov regularisation, which CG solves too.
+    ridge = mr.admm(A.N, b, mr.priors.L2(0.1), rho=0.1, iters=150)
+    assert rel(ridge, mr.cg(A.N, b, lam=0.1, iters=60)) < 1e-3
+    # A denoiser in place of a prox, and a prior of one's own.
+    calls = []
+
+    def denoiser(x, sigma):
+        calls.append(sigma)
+        return mr.soft_threshold(x, 0.0)
+
+    mr.fista(A.N, b, mr.priors.ImplicitPrior(denoiser, 0.05), step=1.0, iters=3)
+    assert calls == [0.05] * 3
+
+
+def test_admm_agrees_with_fista_on_the_same_problem():
+    A = mr.Sense(cplx(3, 16, 16), mask=torch.ones(16, 16))
+    b = A.H(A(cplx(16, 16, seed=4)))
+    W = mr.priors.Wavelet((-2, -1), 0.5, randshift=False)
+    x1 = mr.fista(A.N, b, W, iters=400)
+    x2 = mr.admm(A.N, b, W, rho=2.0, iters=150, cg_iters=10)
+    assert rel(x1, x2) < 1e-3
+
+
+def test_priors_print_what_they_are():
+    text = repr(mr.priors.Wavelet((-2, -1), 0.01))
+    assert text.startswith("Wavelet(axes=(-2, -1), weight=0.01") and "_" not in text
