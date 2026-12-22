@@ -87,6 +87,7 @@ def test_the_plan_of_a_double_solve():
 
 
 @pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
+@pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources")
 @pytest.mark.parametrize("dtype", KINDS)
 def test_the_kernels_of_a_card(dtype, tmp_path, monkeypatch):
     real = "double" if dtype == torch.complex128 else "float"
