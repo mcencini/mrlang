@@ -749,6 +749,22 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     for f in out.factors:
         if isinstance(f, Zero):
             return Zero(out.oshape, out.ishape)
+    # Coil maps on both sides of a sum over frequency sets (the NUFFT's
+    # Toeplitz form) go into every term, so that each set is one fused kernel
+    # from image to image and no bank of coil images is kept between them:
+    # bartorch's fused set (fused_coset, src/csrc/substitute/nufft_finufft.c).
+    fs = out.factors
+    for i in range(1, len(fs) - 1):
+        if (
+            getattr(fs[i], "_sets", False)
+            and _fans_out(fs[i + 1])
+            and fs[i - 1] is fs[i + 1].H
+        ):
+            from ._algebra import total
+
+            inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
+            inner._sets = True
+            return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
     return out.factors[0] if len(out.factors) == 1 else out
 
 
