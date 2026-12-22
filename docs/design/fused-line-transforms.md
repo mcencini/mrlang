@@ -113,3 +113,26 @@ transform and keeps what it takes (46 kernels, 1.9 MiB); a kernel returns 1
 (plain kernel runs) for lengths other than 2^k or 3*2^k, broadcast weights
 along transformed axes, or more than 16 coefficients.  Checked on the host
 (28 cases against the plain lowering); not yet run on a card.
+
+## Items (frames, contrasts) and what the pass covers now
+
+One more axis may stand in front of the image's: the host loop walks it and
+a weight that has the axis is read per item (a mask per frame), one that
+does not serves them all (coil maps).
+
+| Product | Zero-filled (Toeplitz) | Own size (Cartesian) |
+| --- | --- | --- |
+| one image, multiplications in the middle | yes | yes |
+| coils around it | yes | yes |
+| packed matrix in the middle (subspace) | yes | yes |
+| items in front (frames, contrasts) | yes | yes |
+| matrix per item | no: `mri.mix` has no such weights; items go through `_Block` | same |
+| transform along inner axes (stacks) | no | no |
+| lengths other than 2^k, 3*2^k, or above 768 | plain kernel | plain kernel |
+
+Selection: a `{corner}` form (asked for with `toeplitz="lines"`) always takes
+its line kernel on a card; the others only with `MRLANG_LINES=1` until they
+are measured there.  The scratch volumes (two, of the largest size run) are
+kept between calls and handed back by the planner before it calls memory
+short (`_runtime.release_scratch`); `counters("cuda")["line_bytes"]` shows
+them.

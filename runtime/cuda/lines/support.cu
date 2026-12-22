@@ -97,6 +97,18 @@ extern "C" void mrlang_lines_release(void)
 	mrlang_lines::tables.clear();
 }
 
+/* What the scratch volumes hold on the card, for the planner: it hands
+ * them back (mrlang_lines_release) before it calls memory short. */
+extern "C" unsigned long long mrlang_lines_held_bytes(void)
+{
+	unsigned long long total = 0;
+
+	for (int i = 0; i < 4; i++)
+		total += mrlang_lines::sizes[i];
+
+	return total;
+}
+
 extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }
 
 #endif
