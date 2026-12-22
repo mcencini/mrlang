@@ -219,6 +219,25 @@ def test_admm_does_what_the_python_loop_does(device, name, warm, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_admm_does_not_stall_on_radial_data(device):
+    """An inner tolerance that a warm start already meets stops the progress."""
+    n, spokes = 64, 24
+    axis = torch.linspace(-1, 1, n)
+    y, x = torch.meshgrid(axis, axis, indexing="ij")
+    image = ((x**2 + y**2 / 1.7 < 0.6) + 0.6 * ((x - 0.2) ** 2 + y**2 < 0.05)).cfloat()
+    angle = torch.arange(spokes)[:, None] * 1.9416
+    r = torch.linspace(-n / 2, n / 2, 2 * n)
+    traj = torch.stack([r * torch.cos(angle), r * torch.sin(angle)], -1)
+    maps = torch.stack([torch.exp(-((x - s) ** 2)) for s in (-1, 1)]).cfloat()
+    A = mr.Sense(maps.to(device), traj=traj.to(device))
+    b = A.H(A(image.to(device)))
+    tv = mr.priors.TotalVariation((-2, -1), 2e-3)
+    got = mr.admm(A.N, b, tv, rho=0.05, iters=60)
+    want = mr.admm(A.N, b, tv, rho=0.05, iters=600, cg_iters=20, cg_tol=1e-7)
+    assert rel(got, want) < 1e-3  # 1e-4 gave 2.5e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_the_largest_eigenvalue(device, monkeypatch):
     A, b = problem(device)
     want = torch.linalg.eigvalsh(matrix(A.N, device))[-1]

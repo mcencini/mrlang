@@ -174,3 +174,38 @@ both = mr.stack([A, 0.5 * other])
 print(both)
 print(both.N.plan())
 print("fully sampled:", mr.Sense(maps).N)
+
+print("=== 7. Gradients through a solver, and unrolled steps ===")
+b = A.H(A(truth) + 0.05 * torch.randn(nc, n, n, dtype=torch.complex64))
+
+
+def loss_of(lam):
+    tv = mr.priors.TotalVariation((-2, -1), lam)
+    x = mr.admm(A.N, b, tv, rho=0.2, iters=100)
+    return (x - truth).abs().pow(2).sum()
+
+
+lam = torch.tensor(1e-2, requires_grad=True)
+loss_of(lam).backward()  # one more solve, not a tape of 100 iterations
+print(f"d loss / d TV weight: {lam.grad.item():.0f}")
+print(f"by finite differences: {(loss_of(1.05e-2) - loss_of(0.95e-2)) / 1e-3:.0f}")
+
+weight = torch.nn.Parameter(torch.tensor(1e-3))
+step = mr.FISTABlock(mr.priors.Wavelet((-2, -1), weight, family="db4"), step=0.9)
+step.step.requires_grad_()  # learn the step size too
+opt = torch.optim.Adam(step.parameters(), lr=5e-3)
+for epoch in range(20):
+    state = step.start(A.N, b)
+    for _ in range(8):  # eight unrolled iterations
+        state = step(state, A.N)
+    x = step.output(state)
+    loss = (x - truth).abs().pow(2).mean()
+    if epoch == 0:
+        print(f"before training: error {rel(x, truth):.3f}")
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+print(
+    f"after 20 updates: error {rel(x, truth):.3f}, "
+    f"weight {weight.item():.3f}, step {step.step.item():.2f}"
+)
