@@ -105,9 +105,9 @@ def _pooled(tables, tissue, cotangent, direction, change):
         )
     along = pools + bound
     entries = along * (along + 1) + 2 * pools**2
-    # In double, and what PyTorch keeps of the exponentials.
-    each = 8 * 16 * entries * (2 + len(lengths)) * (1 if direction is None else 3)
-    step = max(64, POOLED // each // 64 * 64)
+    # The operators and the gradient by them, and the derivatives of both.
+    each = 4 * 2 * entries * (2 + len(lengths)) * (1 if direction is None else 2)
+    step = max(64, POOLED[cotangent.device.type] // each // 64 * 64)
     parts = []
     for v in range(0, cotangent.shape[-1], step):
         c = slice(v, v + step)

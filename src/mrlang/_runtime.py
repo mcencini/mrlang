@@ -322,15 +322,15 @@ def adjoint_library(kind: str) -> ctypes.CDLL | None:
     return _ADJOINT[kind]
 
 
-_EXPM: dict[str, ctypes.CDLL | None] = {}
+_POOLS: dict[str, ctypes.CDLL | None] = {}
 
 
-def expm_library(kind: str) -> ctypes.CDLL | None:
-    """Exponentials of small matrices (runtime/expm.h), or None where the
+def pools_library(kind: str) -> ctypes.CDLL | None:
+    """Operators of exchanging pools (runtime/pools.h), or None where the
     module is not built."""
-    if kind not in _EXPM:
+    if kind not in _POOLS:
         lib = None
-        path = _file("expm", kind) if kind in ("cpu", "cuda") else None
+        path = _file("pools", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
                 _preload(
@@ -338,11 +338,11 @@ def expm_library(kind: str) -> ctypes.CDLL | None:
                     "GNU OpenMP (libgomp)",
                 )
             lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
-            fn = getattr(lib, f"mrlang_{kind}_expm")
+            fn = getattr(lib, f"mrlang_{kind}_pools")
             fn.restype = ctypes.c_int64
             fn.argtypes = [ctypes.c_void_p] * (1 if kind == "cpu" else 2)
-        _EXPM[kind] = lib
-    return _EXPM[kind]
+        _POOLS[kind] = lib
+    return _POOLS[kind]
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:

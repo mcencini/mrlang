@@ -48,7 +48,9 @@ NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
 NEW_TIME, NEW_LAPSE = 1, 2
 COEFFICIENTS = 8  # of a temporal basis, per launch on a card
 MAX_SHIFT = 2  # orders of dephasing per table row
-POOLED = 1 << 26  # bytes of the pools' operators at a time
+# Bytes of the pools' operators at a time; on a CPU they are still in the cache
+# when the simulation reads them.
+POOLED = {"cuda": 1 << 26, "cpu": 1 << 23}
 AVERAGED = 1 << 16  # voxels at a time, when averaging over the slice
 
 #: Orders a card's kernels hold, one kernel for each: up to 24 in registers,
@@ -885,15 +887,16 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     m = 1 + len(letters)
     entries = (m + bound) * (m + bound + 1) + 2 * m * m
     bytes_each = 4 * 3 * entries * (1 + len(tables.lengths))
-    step = max(64, POOLED // bytes_each // 64 * 64)
+    step = max(64, POOLED[device.type] // bytes_each // 64 * 64)
+    lines = torch.zeros((2, signal.shape[-1]), device=device)
+    if bound:
+        b0 = tissue.get("B0")
+        lines = absorption(lines[0] if b0 is None else b0, t2)
     for v in range(0, signal.shape[-1], step):
         c = slice(v, min(v + step, signal.shape[-1]))
         some = {k: t[c] for k, t in tissue.items() if t is not None}
         count = some["T1"].shape[0]
         some = _complete(some, (), kind, device, count)
-        lines = torch.zeros((2, count), dtype=torch.float32, device=device)
-        if bound:
-            lines = absorption(some["B0"], t2)
         for kwrt, names in _launches(wrt):
             by = names[-2:] if 7 in kwrt else ()
             made = operators(some, tables.lengths, letters, bound, by)
@@ -917,7 +920,7 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
                 kwrt,
                 *more,
                 kind,
-                (made, lines),
+                (made, lines[:, c].contiguous()),
             )
             for i, name in enumerate(names):
                 if name is not None:

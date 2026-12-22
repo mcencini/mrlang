@@ -64,21 +64,29 @@ second = {
 }
 flips = 60 * torch.rand(500, generator=g)
 basis = torch.linalg.qr(torch.randn(500, 5, dtype=torch.complex64, generator=g))[0].mT
-sequence = mr.MRF(flips, 12.0, TI=20.0, shape=mr.PulseShape.sinc(1.0))
+shape = mr.PulseShape.sinc(1.0)
+alike = mr.MRF(flips, 12.0, TI=20.0, shape=shape)
+# As many operators as pulses: the most there is to tabulate.
+apart = mr.MRF(flips, 12.0 + 3.0 * torch.rand(500, generator=g), TI=20.0, shape=shape)
 print(
     f"{torch.cuda.get_device_name() if cuda else mr.cpu_level()}, {side} x {side}, ms"
 )
-for title, known in {
-    "bound pool": bound,
-    "second pool": second,
-    "both": {**second, **bound},
-}.items():
+for title, sequence, known in (
+    ("bound pool", alike, bound),
+    ("second pool", alike, second),
+    ("both", alike, {**second, **bound}),
+    ("bound, TR varies", apart, bound),
+    ("second, TR varies", apart, second),
+    ("both, TR varies", apart, {**second, **bound}),
+):
     M = sequence.operator(
         (side * side,), "T1", "T2", known=known, basis=basis.to(device)
     )
     x = M.initial(1.0, T1=T1, T2=T2)
     for what, call in (("signal", M), ("derivatives", M.linearize)):
         call(x)
+        if cuda:
+            torch.cuda.reset_peak_memory_stats()
         rows = []
         for _ in range(5):
             spent.clear()
@@ -86,8 +94,9 @@ for title, known in {
             start = time.perf_counter()
             call(x)
             sync()
+            peak = torch.cuda.max_memory_allocated() / 2**20 if cuda else 0.0
             rows.append({"all": time.perf_counter() - start, **spent})
         parts = "  ".join(
             f"{k} {1e3 * statistics.median(r[k] for r in rows):.1f}" for k in rows[0]
         )
-        print(f"{title:12s} {what:12s} {parts}", flush=True)
+        print(f"{title:18s} {what:12s} {parts}  peak {peak:.0f} MiB", flush=True)
