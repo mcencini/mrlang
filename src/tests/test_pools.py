@@ -1,9 +1,10 @@
 """What intervals do to exchanging pools: BlochSim's closed forms in
 runtime/pools.h against PyTorch's matrix exponential."""
 
+import mrlang as mr
 import pytest
 import torch
-from mrlang import _pools
+from mrlang import _epg, _pools
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 VOXELS = 301
@@ -72,3 +73,20 @@ def test_closed_forms(letters, bound, close, device, monkeypatch):
     for a, b in zip(ours, theirs, strict=True):
         assert a.shape == b.shape
         assert (a - b).abs().max() <= 2e-5 * b.abs().max()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("letters, bound", [("", True), ("B", False)])
+def test_operators_made_ahead_or_in_the_kernel(letters, bound, device, monkeypatch):
+    maps = voxels(letters, bound, False, device)
+    g = torch.Generator().manual_seed(3)
+    trains = 10.0 + 5.0 * torch.rand(60, generator=g)
+    s = mr.MRF(60 * torch.rand(60, generator=g), trains, TI=900.0)
+    M = s.operator((VOXELS,), *maps)
+    x = M.initial(1.0, **maps)
+    ahead, inside = [], []
+    for formed, out in ((False, ahead), (True, inside)):
+        monkeypatch.setattr(_epg, "FORMED", formed)
+        out += M._simulate(x, True).unbind(1)
+    for a, b in zip(ahead, inside, strict=True):
+        assert (a - b).norm() < 2e-5 * a.norm()

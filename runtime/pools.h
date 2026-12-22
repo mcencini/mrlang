@@ -366,6 +366,7 @@ template <bool EXCHANGING, bool BOUND> struct Pools {
   };
 };
 
+// Rates that act for a time, which is the same for every direction.
 template <class E, int n, class F>
 MRLANG_HD Matrix<E, n> lasting(const Matrix<E, n> &x, F seconds) {
   Matrix<E, n> out;

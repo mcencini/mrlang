@@ -1,8 +1,9 @@
 # ruff: noqa: B008, E402, E501
 """Where the time of several pools goes: making the intervals' operators, or
-the kernel.
+the kernel.  With "tables", two pools' operators are made ahead of the kernel
+too, instead of inside it.
 
-    python tests/bench_pools.py [cpu|cuda] [voxels per side]
+    python tests/bench_pools.py [cpu|cuda] [voxels per side] [tables]
 """
 
 import collections
@@ -17,6 +18,7 @@ from mrlang import _epg
 device = torch.device(sys.argv[1] if len(sys.argv) > 1 else "cpu")
 cuda = device.type == "cuda"
 side = int(sys.argv[2]) if len(sys.argv) > 2 else (256 if cuda else 64)
+_epg.FORMED = "tables" not in sys.argv
 spent = collections.defaultdict(float)
 
 
@@ -39,7 +41,7 @@ def timed(name):
     setattr(_epg, name, run)
 
 
-for name in ("operators", "absorption", "_launch"):
+for name in ("operators", "properties", "absorption", "_launch"):
     timed(name)
 
 g = torch.Generator().manual_seed(0)

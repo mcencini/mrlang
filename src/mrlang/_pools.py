@@ -225,6 +225,19 @@ def operators(
     return _padded(torch.cat(parts, -1))
 
 
+def properties(tissue, lengths, letters: str, bound: bool, wrt=()) -> torch.Tensor:
+    """What a kernel forms the operators from, instead of ``operators``: ``(1 +
+    wrt, properties, voxels)``, the tissue and the directions of derivatives."""
+    names = _properties(letters, bound)
+    count = tissue["T1"].shape[0]
+    zero, one = tissue["T1"].new_zeros(count), tissue["T1"].new_ones(count)
+    rows = [tissue.get(name, zero) for name in names]
+    for by in wrt:
+        rows += [one if name == by else zero for name in names]
+    table = torch.stack(rows).unflatten(0, (1 + len(wrt), len(names)))
+    return _padded(table.movedim(-1, 1))
+
+
 def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
     """The operators for a sweep back (``runtime/epg_adjoint_pools.h``), with a
     last row for the rates they are the exponentials of, and their derivative

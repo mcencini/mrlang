@@ -71,7 +71,7 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
 
 
 @pytest.mark.parametrize("size", [12, 40])
-@pytest.mark.parametrize("name", ["B0", "D", "shape", "pools"])
+@pytest.mark.parametrize("name", ["B0", "D", "shape", "pools", "two pools", "bound"])
 @pytest.mark.parametrize("steady", [False, True])
 def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, size):
     card_version["size"] = size  # the longer one is kept on the stack
@@ -92,12 +92,15 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
         maps["T2prime"] = torch.linspace(20, 200, n)
     if name == "D":
         maps["D"] = torch.linspace(0.3, 3.0, n)
-    if name == "pools":
+    if name in ("pools", "two pools"):
         maps |= {
             "poolB_fraction": torch.linspace(0.05, 0.2, n),
             "poolB_exchange": torch.linspace(3, 9, n),
             "poolB_T1": torch.linspace(300, 500, n),
             "poolB_T2": torch.linspace(10, 30, n),
+        }
+    if name in ("pools", "bound"):
+        maps |= {
             "bound_fraction": torch.linspace(0.05, 0.1, n),
             "bound_exchange": torch.linspace(3, 9, n),
             "bound_T1": torch.linspace(500, 900, n),
@@ -145,6 +148,10 @@ def test_ill_formed_simulations_are_refused(tmp_path):
         run(several.replace("7, 8", "1, 8"))
     with pytest.raises(_compile.CompileError, match="at least two pools"):
         run(several.replace("pools = 2", "pools = 0"))
+    formed = _epg.epg_form((7, 8), True, True, False, 0, "pools2+formed")
+    run(formed)
+    with pytest.raises(_compile.CompileError, match="two of them"):
+        run(formed.replace("formed", "semisolid, formed"))
     flowing = _epg.epg_form((0, 1, 9), True, True, False, 0, "flow")
     run(flowing)
     with pytest.raises(_compile.CompileError, match="`flow` needs"):

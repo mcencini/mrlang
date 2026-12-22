@@ -28,7 +28,8 @@
 //   precession of the states          _layout_complex.hpp, relax
 //   damping of an order by diffusion  _epg_cpu.cpp, Damping
 //   exchanging pools                  _pools.py and _layout_complex.hpp
-//                                     (relax_pools, SATURATES in pulse)
+//                                     (relax_pools, SATURATES in pulse);
+//                                     formed here from runtime/pools.h
 //   rotation of a shaped pulse        _layout_complex.hpp, rotate_spinor and
 //                                     the table read in pulse
 //
@@ -46,6 +47,8 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Pass/PassRegistry.h"
+
+#include "pools.h"
 
 using namespace mlir;
 using namespace mrlang::mri;
@@ -185,6 +188,108 @@ struct Math {
   }
 };
 
+} // namespace
+
+// Formulas of the run time, written over their number type, become IR when that
+// type is Symbol: its arithmetic emits the operation.  A Symbol without a value
+// is zero, and what it would add or multiply is not emitted.
+namespace mrlang::symbolic {
+
+thread_local const Math *emit = nullptr;
+struct Emitting { // the formulas in its scope go where `m` writes
+  explicit Emitting(const Math &m) { emit = &m; }
+  ~Emitting() { emit = nullptr; }
+};
+
+struct Symbol {
+  Value v;
+  Value value() const { return v ? v : emit->cst(0.0); }
+};
+struct Mask {
+  Value v;
+};
+
+inline Symbol constant(double c) { return {c == 0.0 ? Value() : emit->cst(c)}; }
+inline Symbol operator-(const Symbol &a) { return {a.v ? emit->neg(a.v) : a.v}; }
+inline Symbol operator+(const Symbol &a, const Symbol &b) {
+  return !a.v ? b : !b.v ? a : Symbol{emit->add(a.v, b.v)};
+}
+inline Symbol operator-(const Symbol &a, const Symbol &b) {
+  return !b.v ? a : !a.v ? -b : Symbol{emit->sub(a.v, b.v)};
+}
+inline Symbol operator*(const Symbol &a, const Symbol &b) {
+  return !a.v || !b.v ? Symbol{} : Symbol{emit->mul(a.v, b.v)};
+}
+inline Symbol operator/(const Symbol &a, const Symbol &b) {
+  return a.v ? Symbol{emit->b.create<arith::DivFOp>(emit->loc, a.v, b.v, emit->fast())}
+             : a;
+}
+inline Symbol operator+(const Symbol &a, double b) { return a + constant(b); }
+inline Symbol operator-(double a, const Symbol &b) { return constant(a) - b; }
+inline Symbol operator*(const Symbol &a, double b) {
+  return b == 0.0 ? Symbol{} : b == 1.0 ? a : a * constant(b);
+}
+inline Symbol operator*(double a, const Symbol &b) { return b * a; }
+inline Symbol operator/(double a, const Symbol &b) { return constant(a) / b; }
+
+inline Mask compare(arith::CmpFPredicate how, const Symbol &a, double b) {
+  return {emit->b.create<arith::CmpFOp>(emit->loc, how, a.value(), emit->cst(b))};
+}
+inline Mask operator<(const Symbol &a, double b) {
+  return compare(arith::CmpFPredicate::OLT, a, b);
+}
+inline Mask operator>=(const Symbol &a, double b) {
+  return compare(arith::CmpFPredicate::OGE, a, b);
+}
+// Known only when the kernel runs: both sides are computed.
+inline bool all_(const Mask &) { return false; }
+inline bool mixed_(const Mask &) { return true; }
+inline Symbol where_(const Mask &which, const Symbol &a, const Symbol &b) {
+  return a.v == b.v ? a : Symbol{emit->select(which.v, a.value(), b.value())};
+}
+
+inline Symbol exact_exp(const Symbol &x) { return {emit->expAndExpm1(x.value()).first}; }
+inline Symbol exact_sqrt(const Symbol &x) {
+  if (emit->lanes > 1)
+    return {emit->b.create<math::SqrtOp>(emit->loc, x.value())};
+  // By name: math.sqrt becomes a library call on a card.
+  auto name = emit->b.getStringAttr(emit->real.isF32() ? "llvm.sqrt.f32" : "llvm.sqrt.f64");
+  return {emit->b
+              .create<LLVM::CallIntrinsicOp>(emit->loc, TypeRange{emit->real}, name,
+                                             ValueRange{x.value()},
+                                             LLVM::FastmathFlagsAttr::get(
+                                                 emit->b.getContext(), {}))
+              .getResult(0)};
+}
+inline Symbol exact_sin(const Symbol &x) {
+  return x.v ? Symbol{emit->sincos(x.v).first} : x;
+}
+inline Symbol exact_cos(const Symbol &x) {
+  return x.v ? Symbol{emit->sincos(x.v).second} : constant(1.0);
+}
+
+// A time that is the same along every direction.
+template <int K> Multi<K, Symbol> operator*(Multi<K, Symbol> a, const Symbol &b) {
+  a.v = a.v * b;
+  for (Symbol &d : a.d)
+    d = d * b;
+  return a;
+}
+template <class N> Complex<N> operator*(const Complex<N> &a, const Symbol &b) {
+  return {a.re * b, a.im * b};
+}
+
+} // namespace mrlang::symbolic
+
+template <> struct mrlang::Innermost<mrlang::symbolic::Symbol> {
+  using type = double;
+};
+template <> struct mrlang::PerLane<mrlang::symbolic::Mask> : std::true_type {};
+
+namespace {
+
+using mrlang::symbolic::Symbol;
+
 /// Writes the body of the loop over voxels for one mri.epg.
 class Emitter {
 public:
@@ -313,6 +418,16 @@ private:
     return of >= POOLS && of < VELOCITY ? of - POOLS + 1 : 0;
   }
   Value operators(Value row, int64_t entry);
+  int64_t blocks() const { // of operators: their values, then derivatives
+    int64_t n = 1;
+    for (int t = 1; t < parts; ++t)
+      n += derivative(t) > 0;
+    return n;
+  }
+  template <class F> void closedForms(F &&body);
+  void formOperators(Value seconds);
+  void formSampled(Value seconds);
+  void formShares();
   void exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z, bool zeroth);
   void orders(const Pulse &q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
               SmallVectorImpl<Value> &z, Value order);
@@ -673,6 +788,95 @@ Value Emitter::operators(Value row, int64_t entry) {
                                   op.getExchange(), at);
 }
 
+/// Calls body(rates, number) with the pools' rates as formulas of the tissue in
+/// `exchange`.  They are read where they are used: kept, they would take the
+/// registers of the states.
+template <class F> void Emitter::closedForms(F &&body) {
+  mrlang::symbolic::Emitting scope(m);
+  auto with = [&](auto kind, auto number) {
+    using P = decltype(kind);
+    using N = decltype(number);
+    N tissue[P::PROPERTIES];
+    for (int q = 0; q < P::PROPERTIES; ++q)
+      tissue[q] = mrlang_pools::Parts<N>::make([&](int part) {
+        return Symbol{operators(m.index(part), q)};
+      });
+    body(typename P::template Rates<N>(tissue), kind);
+  };
+  auto of = [&](auto kind) {
+    if (blocks() == 1)
+      with(kind, Symbol{});
+    else
+      with(kind, mrlang::Multi<2, Symbol>{});
+  };
+  if (semisolid)
+    of(mrlang_pools::Pools<false, true>{});
+  else
+    of(mrlang_pools::Pools<true, false>{});
+}
+
+/// `mix` for an interval of this length.
+void Emitter::formOperators(Value seconds) {
+  closedForms([&](const auto &rates, auto kind) {
+    using P = decltype(kind);
+    using N = std::decay_t<decltype(rates.rest[0])>;
+    constexpr int n = P::n, m_ = P::m;
+    auto put = [&](int entry, const N &x) {
+      mrlang_pools::Parts<N>::split(x, [&](int part, const Symbol &v) {
+        set(mix, v.value(), part * width() + entry);
+      });
+    };
+    const Symbol time{seconds};
+    const auto e = mrlang_pools::exponential(mrlang_pools::lasting(rates.a, time));
+    const auto f = mrlang_pools::exponential(mrlang_pools::lasting(rates.c, time));
+    for (int i = 0; i < n; ++i) {
+      N grown = rates.rest[i];
+      for (int j = 0; j < n; ++j) {
+        put(i * n + j, e.at[i][j]);
+        grown = grown - e.at[i][j] * rates.rest[j];
+      }
+      put(n * n + i, grown);
+    }
+    for (int i = 0; i < m_ * m_; ++i) {
+      put(n * n + n + 2 * i, f.at[i / m_][i % m_].re);
+      put(n * n + n + 2 * i + 1, f.at[i / m_][i % m_].im);
+    }
+  });
+}
+
+/// What the pools hold at rest, where `mix` has what grows back.
+void Emitter::formShares() {
+  closedForms([&](const auto &rates, auto kind) {
+    using N = std::decay_t<decltype(rates.rest[0])>;
+    constexpr int n = decltype(kind)::n;
+    for (int i = 0; i < n; ++i)
+      mrlang_pools::Parts<N>::split(rates.rest[i], [&](int part, const Symbol &v) {
+        set(mix, v.value(), part * width() + n * n + i);
+      });
+  });
+}
+
+/// `mixed` for a sample this long after its pulse.
+void Emitter::formSampled(Value seconds) {
+  closedForms([&](const auto &rates, auto kind) {
+    using P = decltype(kind);
+    using N = std::decay_t<decltype(rates.rest[0])>;
+    constexpr int m_ = P::m;
+    const auto f =
+        mrlang_pools::exponential(mrlang_pools::lasting(rates.c, Symbol{seconds}));
+    for (int j = 0; j < m_; ++j) {
+      mrlang::Complex<N> sum = f.at[0][j];
+      for (int i = 1; i < m_; ++i)
+        sum = sum + f.at[i][j];
+      for (int which = 0; which < 2; ++which)
+        mrlang_pools::Parts<N>::split(
+            which ? sum.im : sum.re, [&](int part, const Symbol &v) {
+              set(mixed, v.value(), (part * pools + j) * 2 + which);
+            });
+    }
+  });
+}
+
 /// Relaxation and exchange of one order, `x` as in `step` for every pool and
 /// `z` the semisolid one per set and part.
 void Emitter::exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z,
@@ -1012,12 +1216,14 @@ void Emitter::sample(Value j) {
     return m.splat(table(op.getSampleTimes(), j, which));
   };
   when(flag(flags, NEW_TIME), [&] {
+    if (mix && op.getFormed()) {
+      formSampled(time(0));
+      return;
+    }
     if (mix) { // the pools are recorded together: the operators' columns
       Value row = asIndex(table(op.getSampleInts(), j, 3));
-      int64_t n = longitudinal(), w = width(), blocks = op.getExchange() ? 1 : 0;
-      for (int t = 1; t < parts; ++t)
-        blocks += derivative(t) > 0;
-      for (int64_t block = 0; block < blocks; ++block)
+      int64_t n = longitudinal(), w = width();
+      for (int64_t block = 0; block < blocks(); ++block)
         for (int64_t i = 0; i < 2 * pools; ++i) {
           Value sum;
           for (int64_t pool = 0; pool < pools; ++pool) {
@@ -1213,13 +1419,10 @@ void Emitter::run(Value voxelStart) {
   if (op.getVelocity())
     velocity = gather(op.getVelocity());
   if (op.getExchange()) {
-    int64_t blocks = 1;
-    for (int t = 1; t < parts; ++t)
-      blocks += derivative(t) > 0;
-    mix = cell(blocks * width()), mixed = cell(blocks * 2 * pools);
-    for (int64_t i = 0; i < blocks * width(); ++i)
+    mix = cell(blocks() * width()), mixed = cell(blocks() * 2 * pools);
+    for (int64_t i = 0; i < blocks() * width(); ++i)
       set(mix, m.cst(0.0), i);
-    for (int64_t i = 0; i < blocks * 2 * pools; ++i)
+    for (int64_t i = 0; i < blocks() * 2 * pools; ++i)
       set(mixed, m.cst(0.0), i);
     absorb = cell(3);
     for (int64_t i = 0; i < 3; ++i)
@@ -1261,13 +1464,16 @@ void Emitter::run(Value voxelStart) {
     side = b.create<memref::AllocaOp>(loc, MemRefType::get({1}, b.getIndexType()));
     b.create<memref::StoreOp>(loc, zero, side, ValueRange{zero});
   }
+  if (mix && op.getFormed())
+    formShares();
   if (mix) // at rest every pool holds its share, which may be an unknown
     for (int pool = 0; pool < longitudinal(); ++pool)
       for (int t = 0; t < parts; ++t) {
         if (t > 0 && derivative(t) == 0)
           continue;
         int64_t n = longitudinal();
-        Value v = operators(zero, derivative(t) * width() + n * n + pool);
+        int64_t at = derivative(t) * width() + n * n + pool;
+        Value v = op.getFormed() ? get(mix, at) : operators(zero, at);
         int comp = pool < pools ? component(pool * sets, t, Z) : bound(0, t);
         if (unroll)
           store(comp, 0, v);
@@ -1327,7 +1533,9 @@ void Emitter::run(Value voxelStart) {
     // flip does: most trains repeat both.
     when(flag(flags, NEW_INTERVAL), [&] {
       Value dt = m.splat(value(0));
-      if (mix) {
+      if (mix && op.getFormed()) {
+        formOperators(dt);
+      } else if (mix) {
         Value row = asIndex(table(op.getPulseInts(), i, 6));
         int64_t entries = cast<MemRefType>(mix.getType()).getDimSize(0);
         for (int64_t j = 0; j < entries; ++j)

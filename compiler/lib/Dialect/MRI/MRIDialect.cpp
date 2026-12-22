@@ -401,6 +401,8 @@ LogicalResult EPGOp::verify() {
                         (getPools() > 1 && !getPhased())))
     return emitOpError("`pools` needs `field`, at least two pools and, with "
                        "two that precess, `phased`; it takes no `diffusion`");
+  if (getFormed() && (!getExchange() || getPools() + getSemisolid() != 2))
+    return emitOpError("`formed` needs `pools`, two of them");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");

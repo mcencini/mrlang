@@ -39,7 +39,14 @@ from ._links import (
     BY_TURN,
     Links,
 )
-from ._pools import POOL_PROPERTIES, absorption, carried, operators, uniform_t2
+from ._pools import (
+    POOL_PROPERTIES,
+    absorption,
+    carried,
+    operators,
+    properties,
+    uniform_t2,
+)
 from ._runtime import kernel, runtime
 from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
@@ -58,6 +65,7 @@ AVERAGED = 1 << 16  # voxels at a time, when averaging over the slice
 #: Orders a card's kernels hold, one kernel for each: up to 24 in registers,
 #: more on the threads' stacks.
 CAPACITIES = (12, 24, 64)
+FORMED = True  # two pools' operators inside the kernel
 POOL_CAPACITIES = (24,)  # with several pools
 
 PROPERTIES = ("T1", "T2", "B1", "B0", "inv_efficiency", "T2prime", "D")
@@ -621,7 +629,8 @@ def epg_form(
     maps = ("b0", "ef", "tp") if kind else ()
     args += [(n, strided(1, "?")) for n in maps + ("d",) * (kind == "diffusion")]
     args += [("v", strided(1, "?"))] * (kind == "flow")
-    pools, _, semisolid = kind.partition("+")
+    formed = kind.endswith("+formed")
+    pools, _, semisolid = kind.removesuffix("+formed").partition("+")
     several = pools.startswith("pools")
     if kind == "profile" or several:
         args.append(("pr", plain(3)))
@@ -640,7 +649,7 @@ def epg_form(
     attrs += [f"capacity = {capacity} : i64"]
     if several:
         attrs += [f"pools = {pools.removeprefix('pools')} : i64"]
-        attrs += ["semisolid"] * bool(semisolid)
+        attrs += ["semisolid"] * bool(semisolid) + ["formed"] * formed
     return "\n".join(
         [
             f"func.func @mrlang_kernel({', '.join(f'%{n}: {t}' for n, t in args)}) {{",
@@ -894,10 +903,15 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     kind, device = simulation_kind(tissue), signal.device
     letters, bound = carried(tissue)
     t2 = uniform_t2(tissue.get("bound_T2")) if bound else None
+    # Two pools' operators have a short closed form, which the kernel evaluates
+    # where an interval differs from the one before.
+    formed = FORMED and len(letters) + bound == 1
     m = 1 + len(letters)
     entries = (m + bound) * (m + bound + 1) + 2 * m * m
     bytes_each = 4 * 3 * entries * (1 + len(tables.lengths))
     step = max(64, POOLED[device.type] // bytes_each // 64 * 64)
+    if formed:
+        step = signal.shape[-1]
     lines = torch.zeros((2, signal.shape[-1]), device=device)
     if bound:
         b0 = tissue.get("B0")
@@ -909,7 +923,8 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
         some = _complete(some, (), kind, device, count)
         for kwrt, names in _launches(wrt):
             by = names[-2:] if 7 in kwrt else ()
-            made = operators(some, tables.lengths, letters, bound, by)
+            make = properties if formed else operators
+            made = make(some, tables.lengths, letters, bound, by)
             more = (None, None, None)
             if kwrt:
                 full = torch.zeros((len(kwrt), count), device=device)
@@ -929,7 +944,7 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
                 basis,
                 kwrt,
                 *more,
-                kind,
+                kind + "+formed" * formed,
                 (made, lines[:, c].contiguous()),
             )
             for i, name in enumerate(names):

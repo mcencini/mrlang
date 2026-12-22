@@ -7,6 +7,8 @@
 #ifndef MRLANG_COMMON_MULTI_H
 #define MRLANG_COMMON_MULTI_H
 
+#include <type_traits>
+
 #include "numbers.h"
 
 namespace mrlang {
@@ -19,6 +21,10 @@ template <class N> struct Innermost {
 template <> struct Innermost<Lanes> {
   using type = float;
 };
+/// Whether a type is a decision that lanes take each on their own.
+template <class W> struct PerLane : std::false_type {};
+template <> struct PerLane<Ints> : std::true_type {};
+template <class W> using IfPerLane = std::enable_if_t<PerLane<W>::value, int>;
 #endif
 
 template <int K, class S> struct Multi {
@@ -128,16 +134,16 @@ MRLANG_HD bool all_(const Ints &x) {
 }
 MRLANG_HD bool mixed_(const Ints &x) { return !all_(~x); } // given that not all are
 MRLANG_HD Lanes where_(const Ints &which, const Lanes &a, const Lanes &b) { return which ? a : b; }
-template <int K, class S>
-MRLANG_HD Multi<K, S> where_(const Ints &which, const Multi<K, S> &a, const Multi<K, S> &b) {
+template <class W, int K, class S, IfPerLane<W> = 0>
+MRLANG_HD Multi<K, S> where_(const W &which, const Multi<K, S> &a, const Multi<K, S> &b) {
   Multi<K, S> out;
   out.v = where_(which, a.v, b.v);
   for (int k = 0; k < K; ++k)
     out.d[k] = where_(which, a.d[k], b.d[k]);
   return out;
 }
-template <class N>
-MRLANG_HD Complex<N> where_(const Ints &which, const Complex<N> &a, const Complex<N> &b) {
+template <class W, class N, IfPerLane<W> = 0>
+MRLANG_HD Complex<N> where_(const W &which, const Complex<N> &a, const Complex<N> &b) {
   return {where_(which, a.re, b.re), where_(which, a.im, b.im)};
 }
 MRLANG_HD Lanes exact_exp(const Lanes &x) { return exp_(x); }
