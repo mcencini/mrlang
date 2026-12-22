@@ -73,7 +73,18 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
 @pytest.mark.parametrize("size", [12, 40])
 @pytest.mark.parametrize(
     "name",
-    ["B0", "D", "v", "D v", "shape", "shape D v", "pools", "two pools", "bound"],
+    [
+        "B0",
+        "D",
+        "v",
+        "D v",
+        "shape",
+        "shape D v",
+        "pools",
+        "two pools",
+        "bound",
+        "shims D v",
+    ],
 )
 @pytest.mark.parametrize("steady", [False, True])
 def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, size):
@@ -84,6 +95,16 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
     if "shape" in name:
         geometry |= dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
     s = mr.MRF(torch.linspace(5, 70, 30), lengths, TI=20.0, **geometry)
+    known = {}
+    if "shims" in name:
+        t, s = s.train(), mr.EPGSequence(states=10, **geometry, train=s.train())
+        s._train.shims = [torch.tensor([0.5, 0.6j]), torch.tensor([0.9, -0.3j])]
+        pulses = [i for i, e in enumerate(t.events) if e[0] == "pulse"]
+        for i in pulses:
+            s._train.events[i] = (*t.events[i][:6], i % 2)
+        known["transmit"] = torch.polar(
+            torch.linspace(0.5, 1, 2 * n), torch.linspace(-2, 3, 2 * n)
+        ).view(2, n)
     maps = {
         "T1": torch.linspace(300, 3000, n),
         "T2": torch.linspace(20, 300, n),
@@ -111,7 +132,7 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
             "bound_T1": torch.linspace(500, 900, n),
         }
     B = torch.randn(5, s.tables.samples, dtype=torch.complex64)
-    M = s.operator((n,), *maps, basis=B)
+    M = s.operator((n,), *maps, basis=B, known=known)
     x = M.initial(1.0, **maps)
     want = M._simulate(x, True)
     card_version["on"] = True
@@ -150,6 +171,7 @@ def test_ill_formed_simulations_are_refused(tmp_path):
     run(shaped)
     with pytest.raises(_compile.CompileError, match="`profile` needs"):
         run(shaped.replace("phased, ", ""))
+    run(_epg.epg_form((), True, True, False, 0, "profile+flow+diffusion+shims"))
     several = _epg.epg_form((7, 8), True, True, False, 0, "pools2+semisolid")
     run(several)
     with pytest.raises(_compile.CompileError, match="take the place"):

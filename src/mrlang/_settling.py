@@ -124,7 +124,8 @@ class _Best:
             return 0.0
         # Where next to nothing is left of a signal, that is round-off.
         floor = 1e-4 * self.scale.amax(-1, keepdim=True)
-        return float((self.moved * self.scale / self.scale.maximum(floor)).max())
+        left = self.moved * self.scale / self.scale.maximum(floor)
+        return float(left.detach().max())
 
 
 def _solve(A, B, dA, dB):

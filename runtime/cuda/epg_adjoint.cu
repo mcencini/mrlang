@@ -103,6 +103,13 @@ template <class N> struct Card {
         p.by_exchange[(part * p.intervals * entries(p) + entry) * p.wide + voxel] +=
             Traits<N>::part(v, part);
   }
+  /// Adds to a row of (parts, rows, voxels).
+  __device__ __forceinline__ void gain(float *to, int64_t rows, int64_t voxels, int64_t row,
+                                       N v) const {
+    if (live)
+      for (int part = 0; part < PARTS; ++part)
+        to[(part * rows + row) * voxels + voxel] += Traits<N>::part(v, part);
+  }
   __device__ __forceinline__ void write(const Problem &p, int which, N v) const {
     if (live)
       for (int part = 0; part < PARTS; ++part)
