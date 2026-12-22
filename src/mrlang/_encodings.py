@@ -6,6 +6,7 @@ works on those (``.H``, ``.N``, ``@``, ``plan()``) works on them.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import torch
@@ -97,7 +98,7 @@ def Sense(  # noqa: N802
             nufft,  # noqa: E501
         )
     coils, spatial = maps.shape[0], tuple(maps.shape[1:])
-    if basis is not None and basis.dim() != 2:
+    if basis is not None and (basis.dim() < 2 or (basis.dim() > 2 and traj is None)):
         raise ValueError(f"a basis is (coefficients, frames), not {tuple(basis.shape)}")
     if image_shape is None:
         image_shape = spatial if basis is None else (basis.shape[0], *spatial)
@@ -296,3 +297,148 @@ def _stack(traj, weights, spatial):
             return None
         w = w[0].contiguous()
     return plane[0].contiguous(), w
+
+
+def Segmented(  # noqa: N802
+    encoding: LinearOperator, b: torch.Tensor, c: torch.Tensor
+) -> LinearOperator:
+    r"""``sum_l diag(b_l) E diag(c_l)``: an encoding with an effect along the
+    readout that separates into ``L`` terms (off-resonance, T2* decay).
+
+    ``b`` is ``(L, *samples)`` and ``c`` is ``(L, *image)``, each
+    broadcasting over the encoding's codomain and domain.
+
+    Over ``Sense(maps, traj=...)`` without a basis, with ``b`` along one
+    coil's samples and ``c`` along the voxels, the sum is one operator
+    (bartorch ``_SegmentedSense`` and ``contracted``,
+    src/bartorch/linop/_mri.py): ``c`` expands the image to one image per
+    segment, ``b`` is a basis along the samples, and the normal operator is
+    the Toeplitz one with a function per pair of segments, upper triangle
+    only, instead of two transforms per segment and coil.  Otherwise the
+    result is the sum of the ``L`` chains.
+    """
+    from ._linop import Diagonal, Multiply, _Compose
+
+    b, c = torch.as_tensor(b), torch.as_tensor(c)
+    if b.dim() < 2 or c.dim() < 2 or b.shape[0] != c.shape[0]:
+        raise ValueError(
+            f"segments are b (L, *samples) and c (L, *image) with one L, not "
+            f"{tuple(b.shape)} and {tuple(c.shape)}"
+        )
+    count = int(b.shape[0])
+    factors = encoding._factors() if isinstance(encoding, _Compose) else []
+    if (
+        len(factors) == 2
+        and isinstance(factors[0], NUFFT)
+        and type(factors[1]) is Coils
+    ):
+        T, C = factors
+        spatial = T.spatial
+        one = tuple(b.shape[1:])
+        if (
+            T.basis is None
+            and not T.adjoint
+            and getattr(T, "_stack_plane", None) is None
+            and tuple(C.ishape) == spatial
+            and len(T.batch) == 1
+            and T.samples[: len(one)] == one
+            and tuple(c.shape[1:]) == spatial
+        ):
+            kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
+            maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
+            weights = (
+                None if T.weights is None else T.weights * math.sqrt(math.prod(spatial))
+            )
+            E = NUFFT(
+                T.traj,
+                (T.batch[0], count, *spatial),
+                weights=weights,
+                toeplitz=T.toeplitz,
+                tolerance=T.tolerance,
+                upsampling=T.upsampling,
+                max_batch=T.max_batch,
+                basis=b.to(T.traj.device),
+                storage=T.storage,
+            ) @ Coils(maps.unsqueeze(1), (count, *spatial), storage=kept)
+            return E @ Multiply(c.to(T.traj.device), spatial)
+    total = None
+    for part in range(count):
+        term = (
+            Diagonal(b[part], encoding.oshape)
+            @ encoding
+            @ Diagonal(c[part], encoding.ishape)
+        )
+        total = term if total is None else total + term
+    return total
+
+
+def FieldCorrected(  # noqa: N802
+    encoding: LinearOperator,
+    field_map: torch.Tensor | None = None,
+    readout_time: torch.Tensor | None = None,
+    *,
+    mask: torch.Tensor | None = None,
+    segments: int = -1,
+    method: str = "svd",
+    coefficients: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> LinearOperator:
+    r"""Off-resonance-corrected encoding, by time segmentation.
+
+    A voxel off resonance by ``f`` Hz accrues the phase ``exp(2 pi i f t)``
+    at sample time ``t``; the exact operator is approximated by
+    ``sum_l diag(b_l) E diag(c_l)`` (see ``Segmented``).  As bartorch's
+    ``FieldCorrected`` (src/bartorch/linop/_mri.py): the factors are fitted
+    by ``mri-nufft`` (``pip install mri-nufft``) over 1024 bins of the field
+    map, or given as ``coefficients=(b, c)``.
+
+    ``field_map`` broadcasts over the image, ``readout_time`` (seconds) over
+    one coil's samples; ``mask`` is the field map's support; ``segments=-1``
+    lets the fit choose; ``method`` is "svd", "mti" or "mfi".
+    """
+    if coefficients is not None:
+        b, c = coefficients
+        return Segmented(encoding, b, c)
+    if field_map is None or readout_time is None:
+        raise ValueError("give a field map and readout times, or coefficients")
+    try:
+        import numpy as np
+        from mrinufft.extras import get_orc_factorization
+    except ImportError as e:
+        raise ImportError(
+            "fitting the segments needs mri-nufft (pip install mri-nufft); "
+            "or pass coefficients=(b, c)"
+        ) from e
+    factors = encoding._factors()
+    coil = factors[0] if isinstance(factors[0], NUFFT) else None
+    samples = coil.samples if coil is not None else tuple(encoding.oshape[1:])
+    image = tuple(encoding.ishape)
+    voxels = torch.broadcast_to(torch.as_tensor(field_map), image)
+    times = torch.broadcast_to(torch.as_tensor(readout_time), samples)
+    flat_map = voxels.reshape(-1).cpu().numpy().astype(np.float32)
+    flat_times = times.reshape(-1).cpu().numpy().astype(np.float32)
+    support = (
+        np.ones(flat_map.shape, dtype=bool)
+        if mask is None
+        else torch.broadcast_to(torch.as_tensor(mask), image)
+        .reshape(-1)
+        .cpu()
+        .numpy()
+        .astype(bool)
+    )
+    if flat_map[support].size and 0.0 == float(np.ptp(flat_map[support])):
+        raise ValueError(
+            "a field map with one value has nothing to segment: demodulate the "
+            "samples or chain one Diagonal instead"
+        )
+    b, c, _ = get_orc_factorization(method)(
+        flat_map, flat_times, support, L=segments, n_bins=FIELD_MAP_BINS
+    )
+    b = torch.from_numpy(np.asarray(b).T.copy(order="C")).reshape(-1, *samples)
+    c = torch.from_numpy(np.asarray(c).copy(order="C")).reshape(-1, *image)
+    return Segmented(encoding, b.to(torch.complex64), c.to(torch.complex64))
+
+
+#: Histogram bins of the field map the segment factors are fitted over
+#: (bartorch's FIELD_MAP_BINS: mri-nufft's own choice bins coarsely enough to
+#: change exp(i w t) by up to 5 %).
+FIELD_MAP_BINS = 1024

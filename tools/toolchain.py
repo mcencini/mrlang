@@ -28,7 +28,7 @@ from mrlang._compile import (  # noqa: E402
 )
 
 __all__ = ["FOREIGN", "ROOT", "TARGETS", "_level_flags", "host_target", "run"]
-__all__ += ["Target", "toolchain"]
+__all__ += ["Target", "python_stub", "toolchain"]
 
 #: Targets whose OpenMP runtime is LLVM's or Intel's, reached through a stub.
 FOREIGN = ("macos-arm64", "windows-x86_64")
@@ -101,6 +101,20 @@ def openmp_stub(target: Target, work: pathlib.Path) -> pathlib.Path:
         "...\n"
     )
     return stub
+
+
+def python_stub(target: Target, work: pathlib.Path) -> list:
+    """What to link an extension against: python3.dll on Windows, which has
+    the stable ABI; elsewhere the running Python's own symbols."""
+    if target.name == "macos-arm64":
+        return ["-Wl,-undefined,dynamic_lookup"]
+    work.mkdir(parents=True, exist_ok=True)
+    source, lib = ROOT / "runtime" / "python" / "python3.def", work / "python3.dll.a"
+    run(
+        [os.environ.get("DLLTOOL", "llvm-dlltool"), "-m", "i386:x86-64"]
+        + ["-d", source, "-l", lib, "-D", "python3.dll"]
+    )
+    return [lib]
 
 
 def toolchain(target: Target, work: pathlib.Path):

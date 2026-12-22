@@ -34,6 +34,7 @@ ALLOWED = {
         "KERNEL32.dll",
         "api-ms-win-crt-*.dll",  # the Universal C Runtime, part of Windows
         "libiomp5md.dll",  # torch
+        "python3.dll",  # Python: the stable ABI, for calls from it
         "runtime_cpu_*.dll",  # this wheel
     ],
 }
