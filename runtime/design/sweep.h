@@ -201,6 +201,11 @@ struct Band {
 
 struct Shaping {
   double max_slew = 0.0, max_grad = 0.0, dt = 10e-6;
+  /// A lower gradient limit at each sample of the path, or null: the limit
+  /// along the path is the lower of this, linear between samples, and
+  /// `max_grad`.  Not in pypulseqpp; a VERSE pulse's peak B1 is such a limit
+  /// (Lee, Lustig, Grissom and Pauly, MRM 61:1471, 2009).
+  const double *grad_cap = nullptr;
   long oversampling = 8;
   bool start_at_zero = true, end_at_zero = true;
   /// Nerve model the waveform is held under, at `pns_target` of its
@@ -436,6 +441,13 @@ struct Design {
       grid[i] = p0 + (p1 - p0) * static_cast<double>(i) / static_cast<double>(points - 1);
     slew.assign(points, s.max_slew);
     grad.assign(points, s.max_grad);
+    if (s.grad_cap) {
+      const std::vector<double> &places = path.places();
+      const std::vector<double> cap(s.grad_cap, s.grad_cap + places.size());
+      const PathLimit cap_at{places, cap};
+      for (size_t i = 0; i < points; ++i)
+        grad[i] = std::min(grad[i], cap_at(grid[i]));
+    }
     // Samples of the past three chronaxies (1 ms under SAFE), the stretch a
     // response is lowered over.
     window = 0;

@@ -374,6 +374,75 @@ Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
 pulse families (gSlider, Hadamard, B1-selective, adiabatic, parallel
 transmit).
 
+## VERSE: trading peak B1 against time
+
+A slice-selective pulse and its gradient can be reshaped together without
+changing the slice: play a stretch of the pulse slower and lower, with the
+gradient lowered by the same factor, and every place in excitation k-space
+receives what it received before (Conolly et al., 1988).  Two functions:
+
+```python
+onto = mr.design.verse(b1, gradient, dt=2e-6)       # the pulse under a given gradient
+pair = mr.design.min_time_verse(                    # the shortest pair within limits
+    b1, 9.39e-3, dt=2e-6, max_b1=15e-6, max_grad=40e-3, max_slew=150.0)
+pair.b1, pair.gradient                              # 2.38 ms where b1 took 4 ms at 47 uT
+pair.shift, pair.mean_shift                         # what it costs off resonance
+```
+
+| Here | From |
+| --- | --- |
+| `verse` | pypulseqpp, `_verse_to_trapezoid` in `_rf_pulses.py`, for any gradient of one sign and not only a trapezoid; equal to it on a trapezoid up to its one scale factor (it scales by the gradient over its maximum and leaves the flip to the event, here the flip is kept) |
+| `min_time_verse` | the method of Lee, Lustig, Grissom and Pauly, MRM 61:1471, 2009, from the paper; the sweep is `traj_to_grad`'s |
+| a gradient limit per sample of the path (`max_grad` as a tensor) | new in `runtime/design/sweep.h`, 12 lines: the sweep already carried a limit along the path for the forbidden bands |
+
+No code was found to copy for the limit-driven version: pypulseqpp has only
+the trapezoid mapping, SigPy's `mri/rf` has no file for it, and the MATLAB tools of the papers
+(Hargreaves's minimum-time VERSE of 2004, the time-optimal gradient tool the
+2009 paper modified) state no licence.  The 2009 paper's point is that none
+is needed beyond a time-optimal sweep: along excitation k-space the ratio
+`W` of pulse to gradient is fixed, so a peak B1 is a gradient limit
+`max_b1 / |W|` that changes along the path.  That is what the coordinator
+suggested and what is done: the path is a straight line, the limit is passed
+to the sweep copied in step 1, and the pulse follows by `verse`.  Because the
+gradient is limited at the path's samples and on the gradient raster while
+the pulse is read on its own raster, the first sweep overshoots the peak by 1
+to 2 %; the limit is lowered by that and swept again, a few sweeps in all.
+
+Measured on a 4 ms refocusing pulse for a 5 mm slice (`slr`, time-bandwidth
+8, 47.0 µT at its peak, 9.39 mT/m), limits 40 mT/m and 150 T/m/s, RF raster
+2 µs, gradient raster 10 µs; 2 to 50 ms per design:
+
+| Peak B1 allowed | Duration | Energy | Mean shift per Hz | Refocused at the slice's best place, 220 Hz off | 440 Hz off |
+| --- | --- | --- | --- | --- | --- |
+| given pulse, 47.0 µT | 4.00 ms | 1 | 1 | 1.000 | 1.000 |
+| 40 µT | 1.56 ms | 1.30 | 0.66 | 1.000 | 0.994 |
+| 25 µT | 1.83 ms | 0.90 | 1.00 | 0.997 | 0.957 |
+| 15 µT | 2.38 ms | 0.58 | 1.62 | 0.972 | 0.840 |
+| 10 µT | 3.13 ms | 0.40 | 2.40 | 0.912 | 0.823 |
+
+On resonance the refocusing profile differs from the given pulse's by 3e-4
+at most, the peak is within 0.1 % under its limit, the gradient's area is the
+given one to 7e-5 and the slew is 149.9 T/m/s.  So the same slice takes 2.4
+ms and 58 % of the energy at a third of the peak.
+
+**Off resonance.**  A spin `f` hertz off resonance is excited as if it lay
+`f / (gamma G)` away, and under a constant gradient that moves the slice
+without changing it.  Under VERSE the gradient is lowest where the pulse is
+strongest, so the middle of the pulse sees the slice further away than its
+edges do, and the profile is blurred as well as moved.  `Verse.shift` is that
+factor at each sample of the pulse, relative to the given pulse (3.2 in the
+middle of the 15 µT pulse), and `Verse.mean_shift` its average weighted by
+the pulse's amplitude.  For an excitation the mean predicts the slice's
+displacement: a 90 degree pulse of the same kind brought from 12.7 to 5 µT
+has a mean of 1.53, and its slice at 220 Hz lies 0.86 mm off where the given
+pulse's lies 0.55 mm off, while its width grows from 5.2 to 6.0 mm.  For a
+refocusing pulse the loss is the column above.  The table is from the test
+helper's hard-pulse simulation; once the simulation's `mr.spinors` is merged
+these curves come from it.
+
+The limit-driven pair starts and ends at rest, so the gradient's ramps carry
+part of the pulse.  A rephasing lobe after it is `lobe`'s job.
+
 ## Where the time goes, and what a compiler could do
 
 One design of the 16-arm spiral of the benchmark (8.3 ms, 832 samples;

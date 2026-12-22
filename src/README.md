@@ -320,11 +320,20 @@ cost = mr.design.rf_power(b1, 4e-6, duration=tr)     # .energy .peak_power .rms
 local = mr.design.sar(b1, vops, 4e-6, drive_per_tesla=k, shim=w).local
 ```
 
+```python
+pair = mr.design.min_time_verse(b1, 9.39e-3, dt=2e-6, max_b1=15e-6,
+                                max_grad=40e-3, max_slew=150.0)
+pair.b1, pair.gradient, pair.mean_shift     # shorter, lower, and what it costs off resonance
+```
+
 `slr` is pypulseqpp's Shinnar-Le Roux design (after SigPy): small-tip,
 excitation, spin-echo, inversion and saturation pulses with a least-squares
 or windowed-sinc profile, and root flipping for a lower peak.  `rf_power` and
 `sar` (virtual observation points) are pypulseqpp's checks as PyTorch
-functions, differentiable by the pulse and the shim.
+functions, differentiable by the pulse and the shim.  `min_time_verse`
+reshapes a pulse and its gradient together (VERSE) into the shortest pair
+within a peak B1, a gradient and a slew limit, with the path sweep above;
+`verse` plays a pulse under a gradient you give.
 
 The models predict; the scanner's own checks decide.  See
 `docs/design/gradient-design.md`.

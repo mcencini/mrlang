@@ -128,6 +128,8 @@ public:
 
   double begin() const { return knots_.x.front(); }
   double end() const { return knots_.x.back(); }
+  /// Where along the curve each sample lies.
+  const std::vector<double> &places() const { return knots_.x; }
 
   V3 at(double p) const {
     const int64_t i = knots_.piece(p, cached_);

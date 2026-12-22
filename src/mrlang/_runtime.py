@@ -252,7 +252,7 @@ def design_library() -> ctypes.CDLL | None:
             signatures = {
                 "pns": [ctypes.c_int, p, p, n, n, d, p],
                 "pns_adjoint": [ctypes.c_int, p, p, p, n, n, d, p],
-                "sweep": [p, n, p, ctypes.c_int, p, p, n, p, p, p],
+                "sweep": [p, n, p, p, ctypes.c_int, p, p, n, p, p, p],
                 "bands": [p, n, d, p, n, p, p, p, p],
                 "curve": [p, n, p, n, p, p, p, p],
                 "lobe": [p, p, ctypes.c_int, p, p, p, p],

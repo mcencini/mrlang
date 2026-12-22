@@ -900,13 +900,17 @@ def test_what_is_not_a_sar_model():
     assert single.local.dtype == torch.float32
 
 
-def spinors(b1, dt, freqs):
+def spinors(b1, dt, freqs, scale=None, offset=0.0):
     """What a pulse does to spins at the frequencies `freqs` (Hz), by the
-    hard-pulse approximation: the Cayley-Klein parameters (alpha, beta)."""
+    hard-pulse approximation: the Cayley-Klein parameters (alpha, beta).
+    `scale` multiplies the frequencies sample by sample, as a gradient that
+    changes during the pulse does, and `offset` (Hz) is added to all."""
     alpha = torch.ones(len(freqs), dtype=torch.complex128)
     beta = torch.zeros_like(alpha)
-    half = torch.exp(-1j * math.pi * freqs * dt / 2.0)
-    for sample in b1.to(torch.complex128).tolist():
+    scale = torch.ones(len(b1), dtype=torch.float64) if scale is None else scale
+    samples = b1.to(torch.complex128).tolist()
+    for sample, gradient in zip(samples, scale.tolist(), strict=True):
+        half = torch.exp(-1j * math.pi * (freqs * gradient + offset) * dt / 2.0)
         size = abs(sample)
         turn = 2.0 * math.pi * mr.design.GAMMA * size * dt
         axis = sample / size if size > 0.0 else 0.0
@@ -1087,3 +1091,141 @@ def test_what_is_not_an_slr_pulse():
         mr.design.slr(0.3, duration=2e-3, dt=4e-6, filter="other")
     with pytest.raises(ValueError, match="wider than the band"):
         mr.design.slr(math.pi, duration=2e-3, dt=4e-6, time_bandwidth=2.0, kind="inv")
+
+
+def refocusing_under(max_b1):
+    """A 4 ms refocusing pulse for a 5 mm slice (47 uT at its peak), its
+    constant gradient, and the shortest pair under `max_b1`."""
+    dt = 2e-6
+    b1 = mr.design.slr(math.pi, duration=4e-3, dt=dt, time_bandwidth=8.0, kind="se")
+    flat = 2000.0 / (mr.design.GAMMA * 5e-3)
+    pair = mr.design.min_time_verse(
+        b1, flat, dt=dt, max_b1=max_b1, max_grad=40e-3, max_slew=150.0
+    )
+    return b1, flat, dt, pair
+
+
+def test_verse_onto_a_gradient_keeps_the_flip_and_the_weighting():
+    dt = 2e-6
+    b1 = mr.design.slr(0.5, duration=2e-3, dt=dt, time_bandwidth=6.0)
+    # The same gradient: the same pulse.
+    same = mr.design.verse(b1, torch.full((1000,), 8e-3, dtype=torch.float64), dt=dt)
+    assert torch.allclose(same, b1, rtol=1e-12, atol=1e-18)
+    # A trapezoid of the same area, twice as long: every place in excitation
+    # k-space gets what it got, and the flip stays.
+    ramp = torch.linspace(0.0, 1.0, 400, dtype=torch.float64)
+    shape = torch.cat([ramp, torch.ones(1200, dtype=torch.float64), ramp.flip(0)])
+    gradient = shape * (8e-3 * 1000 / float(shape.sum()))
+    onto = mr.design.verse(b1, gradient, dt=dt)
+    assert onto.shape == (2000,)
+    assert float(onto.sum().abs() / b1.sum().abs()) == pytest.approx(1.0, abs=2e-5)
+    assert float(onto.abs().max()) < 0.7 * float(b1.abs().max())
+    # Half the samples at twice the raster: the same pulse, coarser.
+    coarse = mr.design.verse(
+        b1, torch.full((500,), 8e-3, dtype=torch.float64), dt=2 * dt, source_dt=dt
+    )
+    assert float(coarse.sum().abs() / b1.sum().abs()) == pytest.approx(0.5, abs=1e-4)
+    with pytest.raises(ValueError, match="one sign"):
+        mr.design.verse(b1, torch.linspace(-1.0, 1.0, 100), dt=dt)
+    with pytest.raises(ValueError, match="no area"):
+        mr.design.verse(b1, torch.zeros(100), dt=dt)
+
+
+def test_verse_onto_a_trapezoid_is_pypulseqpps():
+    pp = pytest.importorskip("pypulseqpp")
+    from pypulseqpp import _rf_pulses
+
+    dt = 2e-6
+    b1 = mr.design.slr(0.5, duration=2e-3, dt=dt, time_bandwidth=6.0)
+    trapezoid = pp.make_trapezoid(
+        "z", amplitude=300e3, rise_time=300e-6, flat_time=1.6e-3, fall_time=300e-6
+    )
+    theirs = torch.as_tensor(_rf_pulses._verse_to_trapezoid(b1.numpy(), trapezoid, dt))
+    gradient = torch.as_tensor(_rf_pulses._sample_trapezoid(trapezoid, dt))
+    ours = mr.design.verse(b1, gradient, dt=dt)
+    # pypulseqpp scales by the gradient over its maximum; here by the gradient
+    # over the constant gradient of the same area and the pulse's duration.
+    factor = float(gradient.max()) / (float(gradient.sum()) / len(b1))
+    assert torch.allclose(ours, theirs * factor, rtol=1e-12, atol=1e-20)
+
+
+@pytest.mark.parametrize("max_b1, samples", [(25e-6, 183), (15e-6, 238), (10e-6, 313)])
+def test_min_time_verse_holds_its_limits_and_keeps_the_slice(max_b1, samples):
+    b1, flat, dt, pair = refocusing_under(max_b1)
+    # 4 ms become 1.83, 2.38 and 3.13 ms.
+    assert pair.gradient.shape == (samples,) and pair.b1.shape == (5 * samples,)
+    assert float(pair.b1.abs().max()) <= max_b1
+    assert float(pair.b1.abs().max()) > 0.99 * max_b1
+    assert float(pair.gradient.abs().max()) <= 40e-3
+    steps = torch.diff(pair.gradient, prepend=torch.zeros(1), append=torch.zeros(1))
+    assert float(steps.abs().max()) / 10e-6 <= 150.0
+    # The same area, so the same thickness, and the same flip.
+    area = float(pair.played.sum()) * dt
+    assert area == pytest.approx(flat * 4e-3, rel=1e-4)
+    assert float(pair.b1.sum().abs() / b1.sum().abs()) == pytest.approx(1.0, abs=1e-4)
+    # On resonance the slice is the one of the pulse given.
+    freqs = torch.linspace(-6000.0, 6000.0, 301, dtype=torch.float64)
+    _, before = spinors(b1, dt, freqs)
+    _, after = spinors(pair.b1, dt, freqs, pair.played / flat)
+    assert float(((after**2).abs() - (before**2).abs()).abs().max()) < 1e-3
+
+
+def test_min_time_verse_says_what_off_resonance_costs():
+    b1, flat, dt, pair = refocusing_under(15e-6)
+    # The gradient is lowest where the given pulse is strongest: its middle.
+    assert float(pair.shift[len(pair.shift) // 2]) > 3.0
+    assert pair.mean_shift == pytest.approx(1.62, abs=0.02)
+    moving = pair.played.abs() > 0.0
+    assert torch.allclose(
+        (pair.shift * pair.played.abs())[moving],
+        torch.full_like(pair.shift, flat)[moving],
+    )
+    # 440 Hz off (fat at 3 T): the given pulse refocuses a displaced slice
+    # fully, the reshaped one loses a sixth at the slice's best place.
+    freqs = torch.linspace(-6000.0, 6000.0, 301, dtype=torch.float64)
+    _, given = spinors(b1, dt, freqs, None, 440.0)
+    _, reshaped = spinors(pair.b1, dt, freqs, pair.played / flat, 440.0)
+    assert float((given**2).abs().max()) > 0.999
+    assert 0.80 < float((reshaped**2).abs().max()) < 0.88
+    # A limit above the pulse's peak costs nothing off resonance on average
+    # and is still shorter: the edges of the pulse are played faster.
+    b1, flat, dt, loose = refocusing_under(50e-6)
+    assert len(loose.gradient) < 200 and loose.mean_shift < 1.0
+
+
+def test_min_time_verse_takes_a_negative_gradient_and_refuses_nonsense():
+    dt = 2e-6
+    b1 = mr.design.slr(0.5, duration=2e-3, dt=dt, time_bandwidth=6.0)
+    limits = {"max_grad": 40e-3, "max_slew": 150.0}
+    up = mr.design.min_time_verse(b1, 8e-3, dt=dt, max_b1=2e-6, **limits)
+    down = mr.design.min_time_verse(b1, -8e-3, dt=dt, max_b1=2e-6, **limits)
+    assert torch.equal(up.gradient, -down.gradient) and torch.equal(up.b1, down.b1)
+    assert float(down.played.max()) <= 0.0
+    single = mr.design.min_time_verse(
+        b1.to(torch.complex64), 8e-3, dt=dt, max_b1=2e-6, **limits
+    )
+    assert single.b1.dtype == torch.complex64
+    with pytest.raises(ValueError, match="multiple"):
+        mr.design.min_time_verse(b1, 8e-3, dt=4e-6, max_b1=2e-6, **limits)
+    with pytest.raises(ValueError, match="not zero"):
+        mr.design.min_time_verse(b1, 0.0, dt=dt, max_b1=2e-6, **limits)
+
+
+def test_gradient_limit_along_the_path():
+    # A straight path whose middle third allows a quarter of the gradient.
+    k = torch.zeros(301, 2, dtype=torch.float64)
+    k[:, 0] = torch.linspace(0.0, 3000.0, 301, dtype=torch.float64)
+    limit = torch.full((301,), 40e-3, dtype=torch.float64)
+    limit[100:201] = 10e-3
+    g = mr.design.traj_to_grad(k, max_grad=limit, max_slew=150.0)
+    free = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0)
+    assert len(g) > len(free)
+    where = torch.cumsum(g[:, 0], 0) * 10e-6 * mr.design.GAMMA
+    inside = (where > 1050.0) & (where < 1950.0)
+    assert float(g[inside, 0].max()) <= 10e-3 * (1.0 + 1e-6)
+    assert float(g[:, 0].max()) > 30e-3
+    assert float(where[-1]) == pytest.approx(3000.0, abs=1.0)
+    with pytest.raises(ValueError, match="one value per sample"):
+        mr.design.traj_to_grad(k, max_grad=limit[:10], max_slew=150.0)
+    with pytest.raises(ValueError, match="positive"):
+        mr.design.traj_to_grad(k, max_grad=limit * 0.0, max_slew=150.0)

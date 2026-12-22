@@ -104,14 +104,15 @@ enum Setting {
 /// Time-optimal gradient along the path through `points` samples (rows of
 /// x y z), under `settings` (see Setting; the path's unit per second for
 /// gradients).  `nerve_kind` is -1 for no nerve model.  `bands` holds
-/// `band_count` rows of f_min, f_max (Hz) and tolerance.  On success `*result`
+/// `band_count` rows of f_min, f_max (Hz) and tolerance.  `grad_cap` is null
+/// or a gradient limit per sample of the path.  On success `*result`
 /// holds the waveform, of `*samples` rows, for mrlang_cpu_design_take, and
 /// `*rounds` the sweeps it took.
 MRLANG_EXPORT const char *mrlang_cpu_design_sweep(const double *path, int64_t points,
-                                                  const double *settings, int nerve_kind,
-                                                  const double *nerve_model, const double *bands,
-                                                  int64_t band_count, void **result,
-                                                  int64_t *samples, int *rounds) {
+                                                  const double *grad_cap, const double *settings,
+                                                  int nerve_kind, const double *nerve_model,
+                                                  const double *bands, int64_t band_count,
+                                                  void **result, int64_t *samples, int *rounds) {
   *result = nullptr;
   *samples = 0;
   *rounds = 0;
@@ -135,6 +136,10 @@ MRLANG_EXPORT const char *mrlang_cpu_design_sweep(const double *path, int64_t po
     Shaping shaping;
     shaping.max_slew = settings[MAX_SLEW];
     shaping.max_grad = settings[MAX_GRAD];
+    shaping.grad_cap = grad_cap;
+    for (int64_t i = 0; grad_cap && i < points; ++i)
+      if (!(grad_cap[i] > 0.0))
+        return "the gradient limit along the path must be positive";
     shaping.dt = settings[RASTER];
     shaping.oversampling = static_cast<long>(settings[OVERSAMPLING]);
     shaping.start_at_zero = settings[START_AT_ZERO] != 0.0;

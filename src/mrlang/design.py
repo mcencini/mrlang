@@ -78,6 +78,9 @@ __all__ = [
     "slr",
     "spectrum",
     "traj_to_grad",
+    "verse",
+    "min_time_verse",
+    "Verse",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.
@@ -532,6 +535,10 @@ def traj_to_grad(
         Samples of the path, in cycles per metre.
     max_grad, max_slew : float
         Limits on the gradient vector's norm (T/m) and on its slew (T/m/s).
+        ``max_grad`` may also be a tensor ``(points,)``: a limit at each
+        sample of the path, linear between samples (not in pypulseqpp).  The
+        sample spacing of a readout and the peak B1 of a VERSE pulse are such
+        limits.
     dt : float
         Gradient raster, in seconds.
     pns_model : SafeModel or ChronaxieModel, optional
@@ -581,9 +588,17 @@ def traj_to_grad(
         rows[3 * b : 3 * b + 3] = (band.f_min, band.f_max, band.tolerance * gamma)
     # In the order of `Setting` in runtime/cpu/design.cpp; gradients in the
     # path's unit per second (Hz/m).
+    cap, highest = None, max_grad
+    if isinstance(max_grad, torch.Tensor) and max_grad.ndim > 0:
+        if max_grad.shape != k.shape[:1]:
+            raise ValueError(
+                "a gradient limit along the path has one value per sample of it"
+            )
+        cap = (max_grad.detach().to(torch.float64) * gamma).contiguous()
+        highest = float(max_grad.max())
     settings = (ctypes.c_double * 18)(
         max_slew * gamma * (1.0 - _SLEW_MARGIN),
-        max_grad * gamma,
+        float(highest) * gamma,
         dt,
         oversampling,
         start_at_zero,
@@ -607,6 +622,7 @@ def traj_to_grad(
         lib.mrlang_cpu_design_sweep(
             path.data_ptr(),
             path.shape[0],
+            None if cap is None else cap.data_ptr(),
             settings,
             kind,
             coefficients,
@@ -1492,3 +1508,168 @@ def slr(
         # pypulseqpp's make_arbitrary_rf: the area is the flip.
         turns = pulse / pulse.sum().abs() * (flip / (2.0 * math.pi))
     return (turns / (dt * gamma)).to(dtype)
+
+
+def verse(b1, gradient, *, dt: float, source_dt: float | None = None) -> torch.Tensor:
+    """A pulse designed under a constant gradient, played under another
+    gradient waveform (VERSE: Conolly, Nishimura, Macovski and Glover, 1988).
+
+    pypulseqpp's ``_verse_to_trapezoid`` (``_rf_pulses.py``) for any waveform:
+    the pulse is read at the place in excitation k-space each sample of the
+    gradient has reached, and scaled with the gradient there, so that every
+    place receives what it received before.  On resonance the slice is
+    unchanged; off resonance it is not (see `min_time_verse`).
+
+    Parameters
+    ----------
+    b1 : tensor ``(samples,)``, complex
+        The pulse under a constant gradient, in tesla (any unit comes back).
+    gradient : tensor ``(new samples,)``
+        The gradient the pulse will be played under, at the samples of the new
+        pulse; one sign throughout.  Its area selects the slice: the area of
+        the constant gradient times the pulse's duration keeps the thickness.
+    dt : float
+        Raster of the new pulse and of ``gradient``, in seconds.
+    source_dt : float, optional
+        Raster of ``b1``; ``dt`` by default.
+
+    Returns
+    -------
+    tensor ``(new samples,)``
+        The pulse, with the flip of ``b1``.  pypulseqpp scales by the
+        gradient over its maximum instead, and leaves the flip to the event's
+        own scaling; the two differ by one factor.
+    """
+    pulse = torch.as_tensor(b1)
+    played = torch.as_tensor(gradient).to(pulse.real.dtype)
+    if pulse.ndim != 1 or played.ndim != 1:
+        raise ValueError("a pulse and the gradient it is played under are 1-D")
+    size = played.abs()
+    total = size.sum()
+    if not float(total) > 0.0:
+        raise ValueError("the gradient of a VERSE pulse has no area")
+    if float(played.min()) < 0.0 < float(played.max()):
+        raise ValueError("the gradient of a VERSE pulse keeps one sign")
+    place = (size.cumsum(0) - 0.5 * size) / total
+    centres = (torch.arange(len(pulse), dtype=place.dtype) + 0.5) / len(pulse)
+    kind = pulse.dtype if pulse.is_complex() else torch.complex128
+    read = _interp(torch.view_as_real(pulse.to(kind)), centres, place)
+    flat = total * dt / (len(pulse) * (dt if source_dt is None else source_dt))
+    return torch.view_as_complex(read.contiguous()) * (size / flat)
+
+
+class Verse(NamedTuple):
+    """A pulse and the gradient it is played under, with what was traded."""
+
+    #: The pulse ``(samples,)``, in tesla, on its raster.
+    b1: torch.Tensor
+    #: The gradient ``(gradient samples,)``, in T/m, on the gradient raster;
+    #: it starts and ends at rest.
+    gradient: torch.Tensor
+    #: The gradient at each sample of the pulse, in T/m.
+    played: torch.Tensor
+    #: Slice shift per hertz of off-resonance at each sample of the pulse, as
+    #: a multiple of the shift under the constant gradient: where it is 3, a
+    #: spin 100 Hz off is excited as if the slice lay three times as far off
+    #: as it would for the pulse given.  A constant-gradient pulse has 1
+    #: throughout, and its slice moves without changing shape.  Infinite
+    #: where the gradient rests, which is where the pulse is zero.
+    shift: torch.Tensor
+    #: `shift` averaged over the pulse with the pulse's amplitude as weight.
+    mean_shift: float
+
+
+def min_time_verse(
+    b1,
+    gradient: float,
+    *,
+    dt: float,
+    max_b1: float,
+    max_grad: float,
+    max_slew: float,
+    grad_dt: float = 10e-6,
+    gamma: float = GAMMA,
+) -> Verse:
+    """The shortest pulse and gradient pair that excite what a given pulse
+    excites under a constant gradient, within a peak B1, a gradient and a
+    slew limit (time-optimal VERSE).
+
+    The method of Lee, Lustig, Grissom and Pauly (MRM 61:1471, 2009), written
+    from the paper: along excitation k-space the pulse-to-gradient ratio
+    ``W`` is fixed, so a peak B1 is a gradient limit ``max_b1 / |W|`` that
+    varies along the path, and the fastest gradient under it is a
+    time-optimal sweep: here the sweep of `traj_to_grad`, on a straight path,
+    with that limit.  The pulse follows by `verse`.
+
+    Where the pulse is strong the gradient is lowered, and a lower gradient
+    moves the slice further per hertz of off-resonance: the pulse's centre
+    and its edges then excite slices displaced by different amounts, which
+    blurs the profile off resonance.  `Verse.shift` says by how much.
+
+    Parameters
+    ----------
+    b1 : tensor ``(samples,)``, complex
+        The pulse under the constant gradient, in tesla.
+    gradient : float
+        That gradient, in T/m.
+    dt : float
+        Raster of the pulse, given and returned, in seconds.
+    max_b1 : float
+        Peak B1 allowed, in tesla.
+    max_grad, max_slew : float
+        Limits of the gradient, in T/m and T/m/s.
+    grad_dt : float
+        Gradient raster, in seconds: a multiple of ``dt``.
+    """
+    given = torch.as_tensor(b1)
+    pulse = given.to(torch.complex128)
+    if pulse.ndim != 1 or len(pulse) < 4:
+        raise ValueError("a pulse is (samples,), with at least four samples")
+    if not (max_b1 > 0.0 and gradient != 0.0):
+        raise ValueError("the peak B1 and the constant gradient are not zero")
+    per = grad_dt / dt
+    if abs(per - round(per)) > 1e-9 or round(per) < 1:
+        raise ValueError("the gradient raster is a multiple of the pulse's raster")
+    per = round(per)
+    samples = len(pulse)
+    flat = abs(float(gradient))
+    # The path: a straight line through excitation k-space, with a sample at
+    # each edge between two samples of the pulse.
+    length = gamma * flat * samples * dt
+    path = torch.zeros(samples + 1, 3, dtype=torch.float64)
+    path[:, 2] = torch.linspace(0.0, length, samples + 1, dtype=torch.float64)
+    centres = (torch.arange(samples, dtype=torch.float64) + 0.5) / samples
+    edges = torch.arange(samples + 1, dtype=torch.float64) / samples
+    ratio = _interp(pulse.abs(), centres, edges) / flat
+    cap = (max_b1 / ratio.clamp_min(max_b1 / max_grad)).clamp_max(max_grad)
+    for _ in range(6):
+        swept = traj_to_grad(path, max_grad=cap, max_slew=max_slew, dt=grad_dt)[:, 2]
+        # The gradient between its samples, as a scanner plays it: straight
+        # lines through the samples' centres, from and to rest.
+        times = (torch.arange(len(swept), dtype=torch.float64) + 0.5) * grad_dt
+        times = torch.cat([times.new_zeros(1), times, times[-1:] + 0.5 * grad_dt])
+        values = torch.cat([swept.new_zeros(1), swept, swept.new_zeros(1)])
+        at = (torch.arange(len(swept) * per, dtype=torch.float64) + 0.5) * dt
+        played = _interp(values.to(torch.float64), times, at)
+        shaped = verse(pulse, played, dt=dt)
+        peak = float(shaped.abs().max())
+        if peak <= max_b1:
+            break
+        # The gradient is limited at the path's samples and on its raster,
+        # the pulse is read between them on its own: lower the limit by what
+        # that let through (1 to 2 % the first time), and a little more.
+        cap = cap * (max_b1 / peak) * (1.0 - 2e-4)
+    else:
+        raise RuntimeError(
+            f"the pulse still peaks {peak / max_b1 - 1.0:.1e} above its limit "
+            "after 6 sweeps"
+        )
+    if float(gradient) < 0.0:
+        swept, played = -swept, -played
+    shift = flat / played.abs()  # infinite where the gradient rests
+    weight = shaped.abs()
+    weighted = torch.where(weight > 0.0, shift * weight, torch.zeros_like(weight))
+    mean = float(weighted.sum() / weight.sum())
+    if given.is_complex():
+        shaped = shaped.to(given.dtype)
+    return Verse(shaped, swept, played, shift, mean)

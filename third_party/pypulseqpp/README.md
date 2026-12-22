@@ -11,6 +11,7 @@ the text is in `LICENSE`. Adapted from it, at commit 24d8c96:
 | `runtime/design/slr.h` | `src/cpp/bindings/slr.cpp` (the root-flip search) |
 | `src/mrlang/_slr.py`, `mr.design.slr` | `src/pypulseqpp/_slr.py`, `make_slr_pulse` in `_rf_pulses.py` |
 | `mr.design.rf_power`, `mr.design.sar` | `src/pypulseqpp/_calc_rf_power.py`, `safety/_sar.py`, `src/cpp/pulseq/rf_safety.cpp` |
+| `mr.design.verse` | `_verse_to_trapezoid` in `src/pypulseqpp/_rf_pulses.py` |
 | `mr.design.align_adc` | `src/pypulseqpp/sequences/_readout/_trajectories.py` |
 
 The SAFE model there follows `safe_pns_prediction` by Szczepankiewicz and
