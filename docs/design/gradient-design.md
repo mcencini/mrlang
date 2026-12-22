@@ -516,6 +516,82 @@ two pairs agree to 1e-5 on a 90 degree pulse of 1000 samples.
 The limit-driven pair starts and ends at rest, so the gradient's ramps carry
 part of the pulse.  A rephasing lobe after it is `lobe`'s job.
 
+## Tuning a block inside a TR that repeats forever
+
+Matteo (2026-12-22): "a co-simulation where we can optimize individual blocks
+within a full TR (assuming it plays infinite times?) to fine tune params
+on-the-fly".  `mr.design.tune` is the first version of it:
+
+```python
+def score(p):                                  # what to raise, by the numbers of the block
+    tr = mr.Train().pulse(p["flip"]).wait(TE).sample().wait(p["tr"] - TE).spoil()
+    s = mr.EPGSequence(tr, repetitions="auto")(T1, T2).abs()[0]     # the steady state
+    return (s[0] - s[1]) / torch.sqrt(p["tr"])                      # contrast per root time
+
+best = mr.design.tune(
+    score,
+    {"flip": math.radians(8.0), "tr": 20e-3},                       # where to start
+    {"flip": (math.radians(1.0), math.pi / 2), "tr": (5e-3, 50e-3)},  # bounds
+    limits={"power": lambda p: p["flip"] ** 2 / p["tr"] / cap},     # at most 1
+)
+best.values   # {"flip": ..., "tr": ...}
+best.score, best.before, best.improved, best.feasible, best.limits
+```
+
+Three parts, each owned where it belongs:
+
+| Part | Where it lives |
+| --- | --- |
+| The simulation: the steady state of a train that repeats forever, differentiable by its angles, phases, times and moments | the simulation, `mr.EPGSequence(train, repetitions="auto")` (`src/mrlang/_sequences.py`); for a sampled pulse `mr.spinors` and `mr.play_pulse` |
+| The descent | the solver module, `mr.adam` with `mr.priors.Box` for the bounds |
+| What `tune` adds (`src/mrlang/_tune.py`, 194 lines) | the unknowns as fractions of their ranges, so an angle in radians and a time in seconds take steps of one size; the limits as the leaky log barriers of `refine`, weighing less from step to step so that the iterates end against a limit that binds; and the rule of `refine` for the result: the best iterate that holds every limit, never worse than a start that holds them |
+
+The score is the caller's function, so anything the simulation or the design
+module computes can enter it: a signal, a contrast, the derivative of a signal
+by T1, `rf_power` or `sar` of a designed pulse as a limit, the duration of a
+`lobe` as a time.
+
+Checked (`src/tests/test_design.py`; cloud CPU, 200 steps each):
+
+| Problem | Found | Known | Time |
+| --- | --- | --- | --- |
+| Flip of a spoiled gradient echo, TR 10 ms, T1 1 s | 8.088 degrees | Ernst angle 8.089 | 1.8 s |
+| Flip of a balanced SSFP, TR 5 ms, T1 1 s, T2 80 ms | 31.589 degrees | 31.591 (closed form) | 1.3 s |
+| Flip and TR for the contrast of two tissues per root time | 0.21013 | 0.21015, the best of a grid of 400,000 by the formula | 1.5 s |
+| The same with a limit on the pulse's power | 0.2061, power at 0.997 of the limit | 0.2067 on the grid | 1.3 s |
+| 16 refocusing angles for the highest mean echo at 35 % of the power of 180 degree pulses | mean echo 0.4495 (142, 96, 81, 81, 87 ... 121, 122 degrees) | constant 106.5 degree train of the same power: 0.399; 180 degree train: 0.458 | 0.9 s |
+
+What the numbers say:
+
+- The steady state of the compiled extended phase graph agrees with the
+  closed forms to 1e-4 or better, and its gradients are good enough for Adam
+  to end within 0.002 degrees of a closed-form optimum.
+- The train under a power limit takes the known variable-flip shape (a high
+  first angle, a dip, a rise to the end) and keeps 98 % of the 180 degree
+  train's mean echo at 35 % of its power.
+- Where a limit binds along a flat ridge (the contrast case: many pairs of
+  flip and TR are within 0.3 % of each other) the result is on the ridge and
+  at the limit, not at the grid's exact best.
+- A step costs 4 to 9 ms, almost all of it one simulation with its gradient.
+  200 steps fit the generation of a sequence, not every edit at the console:
+  pulserver's `evaluate` hook asks for a representative design at each edit
+  and leaves "a solve, optimization or the complete scan" to `generate`
+  (`pulserver/design/_plugin.py`).
+
+What pypulseqpp and pulserver already have of this, and what is not copied:
+pypulseqpp tunes refocusing trains against blochsim's train kernels
+(`_busse_opt.py`: Busse angle controls by a forward extended phase graph and
+SciPy's `minimize`, scored by the point spread function of an echo ordering;
+`_pd_target.py`: a train from a target signal by inverse EPG;
+`_fse_contrast.py`: the contrast-equivalent echo time).  Those are designs of
+one kind of block with their own parametrisation.  `tune` is the general loop
+under them, on mrlang's simulation and optimizer; the Busse parametrisation
+and the point-spread score would be a `score` on top of it and are not ported.
+
+Not here yet: several starts (Adam finds the nearest optimum), numbers that
+are whole (an echo count), a sequence longer than one train with different
+blocks tuned together, and a score on the reconstructed image.
+
 ## Where the time goes, and what a compiler could do
 
 One design of the 16-arm spiral of the benchmark (8.3 ms, 832 samples;

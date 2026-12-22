@@ -50,6 +50,7 @@ from typing import NamedTuple
 import torch
 
 from ._runtime import design_library
+from ._tune import Tuned, tune
 
 __all__ = [
     "GAMMA",
@@ -89,6 +90,8 @@ __all__ = [
     "half_passages",
     "b1_selective",
     "bloch_siegert",
+    "tune",
+    "Tuned",
 ]
 
 #: Gyromagnetic ratio of hydrogen, in Hz per tesla.

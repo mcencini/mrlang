@@ -342,8 +342,8 @@ flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)   # area, M1 
 
 The sweep, the nerve models and the band reading are copied from pypulseqpp
 and MRArbGrad and return the same waveform.  `refine` then shortens that
-waveform by gradient descent on its timing, after OPTIKS: 2 to 9 % under a
-nerve model, 10 to 55 % where forbidden bands apply, in seconds.
+waveform by gradient descent on its timing, after OPTIKS: 2 to 8 % under a
+nerve model, 8 to 55 % where forbidden bands apply, in seconds.
 `align_adc` plays a readout's waveform slower by the little that makes its
 ADC (samples times dwell, on the ADC raster) cover the wanted section of the
 path exactly, and returns where each sample is taken.  `lobe` is the shortest
@@ -380,6 +380,21 @@ phased or signed sub-slices and its trains of pulses with one profile, and
 `adiabatic` gives hyperbolic-secant, WURST, BIR-4 and GOIA-WURST pulses and
 `half_passages` a pair of adiabatic half passages; `b1_selective` excites a
 band of B1 without a gradient and `bloch_siegert` encodes B1 in the phase.
+
+`tune` raises a score by the numbers of a block (angles, times, a whole train
+of angles) within bounds and limits, against a simulation of the sequence,
+usually the steady state of a TR that repeats forever:
+
+```python
+def score(p):
+    tr = mr.Train().pulse(p["flip"]).wait(2e-3).sample().wait(8e-3).spoil()
+    return mr.EPGSequence(tr, repetitions="auto")(T1, T2).abs().sum()
+
+best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})   # the Ernst angle
+```
+
+The descent is `mr.adam`; `limits=` holds what must stay at or under 1 (a
+pulse's power over its limit), and the result is the best that holds them.
 
 The models predict; the scanner's own checks decide.  See
 `docs/design/gradient-design.md`.

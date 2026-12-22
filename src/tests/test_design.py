@@ -1596,3 +1596,164 @@ def test_b1_pulses_are_pypulseqpps():
     b1 = mr.design.bloch_siegert(10e-6, 6e-3, dt=4e-6, frequency_sign=-1)
     reference = torch.as_tensor(event.signal) / mr.design.GAMMA
     assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
+
+
+TUNED = pytest.mark.filterwarnings("ignore:Converting a tensor with requires_grad")
+
+
+def steady(train, T1, T2, states=8):
+    """The samples of a train that repeats forever, (samples, tissues)."""
+    sequence = mr.EPGSequence(train, states=states, repetitions="auto")
+    return sequence(torch.as_tensor(T1), torch.as_tensor(T2)).abs()
+
+
+@TUNED
+def test_tune_finds_the_ernst_angle():
+    repetition, echo = 10e-3, 2e-3
+
+    def score(p):
+        train = mr.Train().pulse(p["flip"]).wait(echo).sample()
+        return steady(train.wait(repetition - echo).spoil(), [1000.0], [80.0]).sum()
+
+    best = mr.design.tune(score, {"flip": math.radians(40.0)}, {"flip": (0.0, 1.5)})
+    e1 = math.exp(-repetition / 1.0)
+    ernst = math.acos(e1)
+    assert float(best.values["flip"]) == pytest.approx(ernst, abs=math.radians(0.05))
+    signal = math.sin(ernst) * (1 - e1) / (1 - e1 * math.cos(ernst))
+    assert best.score == pytest.approx(signal * math.exp(-echo / 0.08), rel=1e-4)
+    assert best.improved and best.feasible and best.before < 0.5 * best.score
+    assert best.limits == {} and best.steps == 200
+
+
+@TUNED
+def test_tune_finds_the_best_balanced_flip():
+    half = 2.5e-3
+
+    def score(p):
+        train = mr.Train().pulse(p["flip"], 0.0).wait(half).sample().wait(half)
+        train.pulse(p["flip"], math.pi).wait(half).sample(math.pi).wait(half)
+        return steady(train, [1000.0], [80.0]).mean()
+
+    best = mr.design.tune(score, {"flip": math.radians(20.0)}, {"flip": (0.0, 1.5)})
+    e1, e2 = math.exp(-2 * half / 1.0), math.exp(-2 * half / 0.08)
+    flip = math.acos((e1 - e2) / (1 - e1 * e2))
+    assert float(best.values["flip"]) == pytest.approx(flip, abs=math.radians(0.05))
+    signal = (1 - e1) * math.sin(flip) / (1 - (e1 - e2) * math.cos(flip) - e1 * e2)
+    assert best.score == pytest.approx(signal * math.sqrt(e2), rel=1e-4)
+
+
+@TUNED
+def test_tune_two_numbers_under_a_limit():
+    # The contrast of two tissues per square root of time, by the flip angle
+    # and the repetition time of a spoiled gradient echo, against the formula
+    # on a grid; then with a limit on the pulse's power, which binds.
+    echo, tissues = 2e-3, ((0.8, 0.07), (1.3, 0.1))
+
+    def score(p):
+        train = mr.Train().pulse(p["flip"]).wait(echo).sample()
+        train.wait(p["tr"] - echo).spoil()
+        signal = steady(train, [800.0, 1300.0], [70.0, 100.0])[0]
+        return (signal[0] - signal[1]) / torch.sqrt(p["tr"])
+
+    def formula(flip, tr):
+        signal = []
+        for t1, t2 in tissues:
+            e1 = torch.exp(-tr / t1)
+            steady_state = torch.sin(flip) * (1 - e1) / (1 - e1 * torch.cos(flip))
+            signal.append(steady_state * math.exp(-echo / t2))
+        return (signal[0] - signal[1]) / torch.sqrt(tr)
+
+    low, high = math.radians(1.0), math.pi / 2.0
+    flip, tr = torch.meshgrid(
+        torch.linspace(low, high, 891, dtype=torch.float64),
+        torch.linspace(5e-3, 50e-3, 451, dtype=torch.float64),
+        indexing="ij",
+    )
+    grid = formula(flip, tr)
+    start = {"flip": math.radians(8.0), "tr": 20e-3}
+    bounds = {"flip": (low, high), "tr": (5e-3, 50e-3)}
+    free = mr.design.tune(score, start, bounds)
+    assert free.score == pytest.approx(float(grid.max()), rel=2e-4)
+    assert free.score == pytest.approx(float(formula(**free.values)), rel=1e-4)
+    assert free.score > 2.0 * free.before
+
+    cap = math.radians(12.0) ** 2 / 10e-3  # a 12 degree pulse every 10 ms
+    held = mr.design.tune(
+        score, start, bounds, limits={"power": lambda p: p["flip"] ** 2 / p["tr"] / cap}
+    )
+    allowed = grid[flip**2 / tr <= cap].max()
+    assert 0.99 < held.limits["power"] <= 1.0 and held.feasible and held.improved
+    assert 0.995 * float(allowed) < held.score <= float(allowed) * (1 + 1e-4)
+    assert held.score < free.score
+
+
+@TUNED
+def test_tune_a_refocusing_train_under_a_power_limit():
+    # 16 refocusing angles for the highest mean echo at 35 % of the power of
+    # 180 degree pulses: more signal than the constant train of that power.
+    count, spacing, repetition = 16, 8e-3, 2.0
+
+    def echoes(flips):
+        train = mr.Train().pulse(math.pi / 2.0, 0.0)
+        for k in range(count):
+            train.wait(spacing / 2).dephase().pulse(flips[k], math.pi / 2.0)
+            train.dephase().wait(spacing / 2).sample(math.pi / 2.0)
+        train.wait(repetition - count * spacing)
+        return steady(train, [1000.0], [100.0], states=count + 2)[:, 0]
+
+    budget = 0.35 * count * math.pi**2
+    constant = torch.full((count,), math.sqrt(budget / count), dtype=torch.float64)
+    with torch.no_grad():
+        flat = float(echoes(constant).mean())
+        full = float(echoes(torch.full((count,), math.pi)).mean())
+    best = mr.design.tune(
+        lambda p: echoes(p["flips"]).mean(),
+        {"flips": 0.98 * constant},
+        {"flips": (math.radians(20.0), math.pi)},
+        limits={"power": lambda p: (p["flips"] ** 2).sum() / budget},
+    )
+    assert best.values["flips"].shape == (count,)
+    assert 0.99 < best.limits["power"] <= 1.0
+    assert best.score > 1.1 * flat and best.score > 0.97 * full
+    # The known shape: a high first angle, a dip, and a rise to the end.
+    flips = best.values["flips"]
+    assert int(flips.argmax()) == 0 and float(flips[2:5].max()) < float(
+        flips[-3:].min()
+    )
+
+
+def test_what_tune_keeps_and_refuses():
+    bounds = {"x": (0.0, 1.0)}
+
+    def score(p):
+        return -((p["x"] - 0.3) ** 2).sum()
+
+    # At the optimum already: the start is returned.
+    best = mr.design.tune(score, {"x": 0.3}, bounds, iters=20)
+    assert float(best.values["x"]) == 0.3 and not best.improved and best.feasible
+    # A limit that nothing holds: the start, marked as not feasible.
+    best = mr.design.tune(
+        score, {"x": 0.9}, bounds, limits={"never": lambda p: p["x"] + 2.0}, iters=20
+    )
+    assert float(best.values["x"]) == 0.9 and not best.feasible and not best.improved
+    assert best.limits["never"] == pytest.approx(2.9)
+    # A start over a limit that can be held: the result holds it.
+    best = mr.design.tune(
+        score, {"x": 0.9}, bounds, limits={"cap": lambda p: p["x"] / 0.6}
+    )
+    assert best.feasible and best.limits["cap"] <= 1.0
+    # Bounds are never left.
+    best = mr.design.tune(
+        lambda p: p["x"].sum(), {"x": torch.tensor([0.2, 0.9])}, bounds
+    )
+    assert float(best.values["x"].max()) <= 1.0 and float(best.values["x"].min()) > 0.9
+    with pytest.raises(ValueError, match="no bounds for y"):
+        mr.design.tune(score, {"x": 0.3, "y": 1.0}, bounds)
+    with pytest.raises(ValueError, match="outside of its bounds"):
+        mr.design.tune(score, {"x": 1.3}, bounds)
+    with pytest.raises(ValueError, match="high above low"):
+        mr.design.tune(score, {"x": 0.3}, {"x": (1.0, 0.0)})
+    with pytest.raises(ValueError, match="one real number"):
+        mr.design.tune(lambda p: p["x"] * torch.ones(2), {"x": 0.3}, bounds)
+    with pytest.raises(ValueError, match="nothing to tune"):
+        mr.design.tune(score, {}, {})
