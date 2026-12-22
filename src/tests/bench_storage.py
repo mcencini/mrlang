@@ -19,14 +19,14 @@ for nc, n in ((8, 256), (32, 320)):
     def model(storage):
         C = mr.Multiply(maps, ishape=(n, n), storage=storage)
         F = mr.FFT(maps.shape, axes=(1, 2), centered=True)
-        M = mr.Multiply(mask.to(storage) if storage else mask, ishape=maps.shape)
+        M = mr.Multiply(mask, ishape=maps.shape)
         return (M @ F @ C)
     A, B = model(None), model(torch.bfloat16)
     print(B.N.plan(dev).splitlines()[0])
     a, b = A.N(x), B.N(x)
-    wa = sum(w.numel() * w.element_size() for w in (A.factors[2].weights, A.factors[0].weights)) / 2**20
-    wb = sum(w.numel() * w.element_size() for w in (B.factors[2].weights, B.factors[0].weights)) / 2**20
-    print(f"{nc}x{n}x{n}: single {t(lambda: A.N(x)):.2f} ms, weights {wa:.1f} MiB | bfloat16 {t(lambda: B.N(x)):.2f} ms, weights {wb:.1f} MiB | relative difference of A^H A x {float((a-b).norm()/a.norm()):.2e}")
+    wa = A.factors[2].weights.numel() * A.factors[2].weights.element_size() / 2**20
+    wb = B.factors[2].weights.numel() * B.factors[2].weights.element_size() / 2**20
+    print(f"{nc}x{n}x{n}: single {t(lambda: A.N(x)):.2f} ms, maps {wa:.1f} MiB | bfloat16 {t(lambda: B.N(x)):.2f} ms, maps {wb:.1f} MiB | relative difference of A^H A x {float((a-b).norm()/a.norm()):.2e}")
     y = A(x)
     ra = mr.cg(A.N, A.H(y), lam=1e-3, iters=30); rb = mr.cg(B.N, B.H(y), lam=1e-3, iters=30)
     print(f"   reconstruction (30 CG iterations) difference {float((ra-rb).norm()/ra.norm()):.2e}")
