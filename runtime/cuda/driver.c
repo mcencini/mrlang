@@ -1,11 +1,11 @@
-/* Minimal CUDA launch runtime for MLIR-generated host code.
+/* CUDA backend of the mrlang runtime: kernel launches and device memory.
  *
- * MLIR lowers gpu.launch_func to calls to the mgpu* functions below.  This
- * file implements them on the CUDA *driver* API, loaded with dlopen, so the
+ * MLIR lowers gpu.launch_func, gpu.alloc and gpu.dealloc to calls to the
+ * mgpu* functions below.  This file implements them on the CUDA *driver* API, loaded with dlopen, so the
  * library needs no CUDA toolkit to build and no CUDA runtime library beyond
  * the driver every NVIDIA installation has (libcuda.so.1).
  *
- * Choices made for the spike:
+ * Choices:
  *  - The current context is used (PyTorch's, once it has touched the card).
  *    Nothing here creates or switches a context.
  *  - Kernels launch on the default stream, which is the stream PyTorch uses
@@ -14,7 +14,16 @@
  *  - A PTX image is compiled by the driver once and cached for the process
  *    (MLIR's generated code asks to load and unload it around every launch).
  *    The cache assumes a single context.
+ *  - Temporaries come from a small cache of device blocks.  A block handed
+ *    back is reused, never freed while work may still be queued on it:
+ *    reuse is ordered by the stream, a free would not be.
+ *  - After a failure nothing more is launched until the error is cleared, so
+ *    a failed allocation cannot turn into a kernel writing through a null
+ *    pointer (which would poison the whole CUDA context).
  */
+
+#include "internal.h"
+
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -31,11 +40,15 @@ __asm__(".symver dlopen,dlopen@GLIBC_2.2.5");
 __asm__(".symver dlsym,dlsym@GLIBC_2.2.5");
 #endif
 
-typedef int CUresult;
-typedef void *CUcontext, *CUmodule, *CUfunction, *CUstream;
+typedef void *CUmodule, *CUfunction, *CUstream;
+typedef unsigned long long CUdeviceptr;
 
 static CUresult (*cu_Init)(unsigned);
-static CUresult (*cu_CtxGetCurrent)(CUcontext *);
+CUresult (*mrlang_cu_CtxGetCurrent)(CUcontext *);
+#define cu_CtxGetCurrent mrlang_cu_CtxGetCurrent
+static CUresult (*cu_MemAlloc)(CUdeviceptr *, size_t);
+static CUresult (*cu_MemFree)(CUdeviceptr);
+static CUresult (*cu_CtxSynchronize)(void);
 static CUresult (*cu_ModuleLoadData)(CUmodule *, const void *);
 static CUresult (*cu_ModuleGetFunction)(CUfunction *, CUmodule, const char *);
 static CUresult (*cu_LaunchKernel)(CUfunction, unsigned, unsigned, unsigned,
@@ -55,7 +68,9 @@ static struct {
 } images[MAX_IMAGES];
 static int n_images;
 
-static void set_error(const char *what, CUresult code) {
+void mrlang_cuda_set_error(const char *what, int code) {
+  if (last_error[0])
+    return; /* keep the first failure */
   const char *text = NULL;
   if (code && cu_GetErrorString)
     cu_GetErrorString(code, &text);
@@ -72,6 +87,8 @@ void mrlang_cuda_clear_error(void) { last_error[0] = 0; }
 /* Number of kernels launched; lets a test assert the device path really ran. */
 uint64_t mrlang_cuda_launch_count(void) { return launches; }
 
+int mrlang_cuda_failed(void) { return last_error[0] != 0; }
+
 static int load_driver(void) {
   if (driver_state)
     return driver_state;
@@ -79,12 +96,12 @@ static int load_driver(void) {
   if (!lib)
     lib = dlopen("libcuda.so", RTLD_NOW | RTLD_GLOBAL);
   if (!lib) {
-    set_error("the NVIDIA driver library libcuda.so.1 could not be loaded", 0);
+    mrlang_cuda_set_error("the NVIDIA driver library libcuda.so.1 could not be loaded", 0);
     return driver_state = -1;
   }
 #define SYM(var, name)                                                         \
   if (!(var = dlsym(lib, name))) {                                             \
-    set_error("libcuda is missing " name, 0);                                  \
+    mrlang_cuda_set_error("libcuda is missing " name, 0);                                  \
     return driver_state = -1;                                                  \
   }
   SYM(cu_Init, "cuInit")
@@ -92,15 +109,132 @@ static int load_driver(void) {
   SYM(cu_ModuleLoadData, "cuModuleLoadData")
   SYM(cu_ModuleGetFunction, "cuModuleGetFunction")
   SYM(cu_LaunchKernel, "cuLaunchKernel")
+  SYM(cu_MemAlloc, "cuMemAlloc_v2")
+  SYM(cu_MemFree, "cuMemFree_v2")
+  SYM(cu_CtxSynchronize, "cuCtxSynchronize")
   SYM(cu_GetErrorString, "cuGetErrorString")
 #undef SYM
   CUresult rc = cu_Init(0);
   if (rc) {
-    set_error("cuInit", rc);
+    mrlang_cuda_set_error("cuInit", rc);
     return driver_state = -1;
   }
   return driver_state = 1;
 }
+
+int mrlang_cuda_current_context(CUcontext *ctx) {
+  pthread_mutex_lock(&lock);
+  int state = load_driver();
+  pthread_mutex_unlock(&lock);
+  if (state < 0)
+    return -1;
+  CUresult rc = cu_CtxGetCurrent(ctx);
+  if (rc || !*ctx) {
+    mrlang_cuda_set_error(
+        "no current CUDA context; touch the device with PyTorch first", rc);
+    return -1;
+  }
+  return 0;
+}
+
+/* ---- device memory for temporaries -------------------------------------- */
+
+#define MAX_BLOCKS 32
+static struct {
+  CUcontext ctx;
+  CUdeviceptr ptr;
+  uint64_t size;
+  int in_use;
+} blocks[MAX_BLOCKS];
+static uint64_t device_allocations;
+
+/* Device allocations made so far (cache misses), and bytes currently held. */
+uint64_t mrlang_cuda_allocation_count(void) { return device_allocations; }
+uint64_t mrlang_cuda_cached_bytes(void) {
+  uint64_t total = 0;
+  pthread_mutex_lock(&lock);
+  for (int i = 0; i < MAX_BLOCKS; i++)
+    if (blocks[i].ptr)
+      total += blocks[i].size;
+  pthread_mutex_unlock(&lock);
+  return total;
+}
+
+/* Give cached blocks that are not in use back to the driver. */
+void mrlang_cuda_release_cache(void) {
+  pthread_mutex_lock(&lock);
+  if (driver_state == 1) {
+    cu_CtxSynchronize();
+    for (int i = 0; i < MAX_BLOCKS; i++)
+      if (blocks[i].ptr && !blocks[i].in_use) {
+        cu_MemFree(blocks[i].ptr);
+        blocks[i].ptr = 0;
+      }
+  }
+  pthread_mutex_unlock(&lock);
+}
+
+void *mgpuMemAlloc(uint64_t size, void *stream, int host_shared) {
+  (void)stream;
+  (void)host_shared;
+  CUcontext ctx = NULL;
+  if (last_error[0] || mrlang_cuda_current_context(&ctx) < 0)
+    return NULL;
+  if (size == 0)
+    size = 1;
+  CUdeviceptr ptr = 0;
+  int slot = -1;
+  pthread_mutex_lock(&lock);
+  for (int i = 0; i < MAX_BLOCKS; i++) {
+    if (blocks[i].ptr && !blocks[i].in_use && blocks[i].ctx == ctx &&
+        blocks[i].size == size) {
+      blocks[i].in_use = 1;
+      ptr = blocks[i].ptr;
+      break;
+    }
+    if (!blocks[i].ptr && slot < 0)
+      slot = i;
+  }
+  if (!ptr) {
+    CUresult rc = cu_MemAlloc(&ptr, size);
+    if (rc) {
+      mrlang_cuda_set_error("device memory for a temporary (cuMemAlloc)", rc);
+      ptr = 0;
+    } else {
+      device_allocations++;
+      if (slot >= 0) {
+        blocks[slot].ctx = ctx;
+        blocks[slot].ptr = ptr;
+        blocks[slot].size = size;
+        blocks[slot].in_use = 1;
+      }
+    }
+  }
+  pthread_mutex_unlock(&lock);
+  return (void *)(uintptr_t)ptr;
+}
+
+void mgpuMemFree(void *pointer, void *stream) {
+  (void)stream;
+  CUdeviceptr ptr = (CUdeviceptr)(uintptr_t)pointer;
+  if (!ptr)
+    return;
+  pthread_mutex_lock(&lock);
+  int cached = 0;
+  for (int i = 0; i < MAX_BLOCKS; i++)
+    if (blocks[i].ptr == ptr) {
+      blocks[i].in_use = 0;
+      cached = 1;
+      break;
+    }
+  if (!cached) { /* the cache was full when this block was made */
+    cu_CtxSynchronize();
+    cu_MemFree(ptr);
+  }
+  pthread_mutex_unlock(&lock);
+}
+
+/* ---- kernels ------------------------------------------------------------ */
 
 void *mgpuModuleLoadJIT(void *image, int opt_level) {
   (void)opt_level;
@@ -116,13 +250,13 @@ void *mgpuModuleLoadJIT(void *image, int opt_level) {
   CUcontext ctx = NULL;
   CUresult rc = cu_CtxGetCurrent(&ctx);
   if (rc || !ctx) {
-    set_error("no current CUDA context; touch the device with PyTorch first",
+    mrlang_cuda_set_error("no current CUDA context; touch the device with PyTorch first",
               rc);
     goto done;
   }
   rc = cu_ModuleLoadData(&module, image);
   if (rc) {
-    set_error("cuModuleLoadData (PTX compile)", rc);
+    mrlang_cuda_set_error("cuModuleLoadData (PTX compile)", rc);
     module = NULL;
     goto done;
   }
@@ -142,7 +276,7 @@ void *mgpuModuleGetFunction(void *module, const char *name) {
     return NULL;
   CUresult rc = cu_ModuleGetFunction(&fn, module, name);
   if (rc) {
-    set_error("cuModuleGetFunction", rc);
+    mrlang_cuda_set_error("cuModuleGetFunction", rc);
     return NULL;
   }
   return fn;
@@ -158,9 +292,10 @@ void mgpuLaunchKernel(void *function, intptr_t grid_x, intptr_t grid_y,
                       intptr_t block_z, int32_t shared_bytes, void *stream,
                       void **params, void **extra, size_t n_params) {
   (void)n_params;
+  if (last_error[0])
+    return; /* an earlier step failed; do not run on its leftovers */
   if (!function) {
-    if (!last_error[0])
-      set_error("kernel was not loaded", 0);
+    mrlang_cuda_set_error("kernel was not loaded", 0);
     return;
   }
   if (grid_x <= 0 || grid_y <= 0 || grid_z <= 0)
@@ -170,7 +305,7 @@ void mgpuLaunchKernel(void *function, intptr_t grid_x, intptr_t grid_y,
                                 (unsigned)block_y, (unsigned)block_z,
                                 (unsigned)shared_bytes, stream, params, extra);
   if (rc)
-    set_error("cuLaunchKernel", rc);
+    mrlang_cuda_set_error("cuLaunchKernel", rc);
   else
     __sync_fetch_and_add(&launches, 1);
 }

@@ -56,7 +56,7 @@ The same `diag_chain.mlir` is also compiled for NVIDIA cards
 (`build/libmrlang_spike_cuda.so`): the fused loop is tiled into blocks of 256
 threads, outlined as a GPU kernel and written as PTX by LLVM's own NVPTX
 backend. No CUDA toolkit is used to build it. The library embeds the PTX and
-MLIR-generated host code that launches it through `cuda_runtime.c`, about
+MLIR-generated host code that launches it through `runtime/cuda/driver.c`, about
 150 lines over the CUDA driver API (`libcuda.so.1`, loaded with `dlopen`).
 Its entry points have the same names and signatures as the CPU library, so
 the Python side only passes device pointers instead of host pointers.

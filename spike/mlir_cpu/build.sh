@@ -51,7 +51,7 @@ SRC=../../compiler/test/diag_chain.mlir
     --gpu-module-to-binary="format=assembly" -o "$OUT/cuda.mlir"
 "$LLVM_BIN/mlir-translate" --mlir-to-llvmir "$OUT/cuda.mlir" -o "$OUT/diag_chain_cuda.ll"
 "$LLVM_BIN/clang" -O2 -shared -fPIC -Wno-override-module \
-    "$OUT/diag_chain_cuda.ll" cuda_runtime.c -l:libdl.so.2 \
+    "$OUT/diag_chain_cuda.ll" -I../../runtime ../../runtime/cuda/driver.c -l:libdl.so.2 \
     -o "$OUT/libmrlang_spike_cuda.so"
 
 echo "mri ops as written: $(grep -c ' = mri\.' "$SRC")"

@@ -4,7 +4,8 @@
 library holds the forward, adjoint and normal operators, each in two
 variants: one for any sizes and one specialised for 8 coils of 256 x 256,
 where the compiler knows the sizes and folds the FFT centering and scaling
-into the neighbouring passes.
+into the neighbouring passes.  There is a CPU library and a CUDA one; on
+CUDA only the specialised variant runs so far.
 
 Tensors cross as raw data pointers (no copy, no libtorch linkage).
 """
@@ -20,42 +21,76 @@ _HERE = pathlib.Path(__file__).parent
 # A local build wins; otherwise the committed prebuilt library is used.
 _BUILD = _HERE / "build" if (_HERE / "build" / "libmrlang_sense.so").is_file() else _HERE / "prebuilt" / "linux-x86_64"
 _STATIC_SHAPE = (8, 256, 256)
-_LIB: ctypes.CDLL | None = None
+_LIBS: dict[str, ctypes.CDLL] = {}
 
 
-def library() -> ctypes.CDLL:
-    global _LIB
-    if _LIB is None:
-        _LIB = ctypes.CDLL(str(_BUILD / "libmrlang_sense.so"))
-        _LIB.mrlang_fft_call_count.restype = ctypes.c_uint64
-        _LIB.mrlang_fft_unfolded_count.restype = ctypes.c_uint64
-    return _LIB
+def library(kind: str = "cpu") -> ctypes.CDLL:
+    """The compiled library for a device kind (``"cpu"`` or ``"cuda"``).
+
+    Both export the same entry points with the same signatures; only the
+    pointers passed differ (host or device memory).
+    """
+    if kind not in _LIBS:
+        if kind not in ("cpu", "cuda"):
+            raise ValueError(f"no SENSE library for device type {kind!r}")
+        name = "libmrlang_sense.so" if kind == "cpu" else "libmrlang_sense_cuda.so"
+        lib = ctypes.CDLL(str(_BUILD / name))
+        lib.mrlang_fft_call_count.restype = ctypes.c_uint64
+        lib.mrlang_fft_unfolded_count.restype = ctypes.c_uint64
+        if kind == "cuda":
+            lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
+            for fn in ("launch_count", "allocation_count", "cached_bytes"):
+                getattr(lib, f"mrlang_cuda_{fn}").restype = ctypes.c_uint64
+        _LIBS[kind] = lib
+    return _LIBS[kind]
 
 
-def fft_counts() -> tuple[int, int]:
+def fft_counts(kind: str = "cpu") -> tuple[int, int]:
     """FFT kernel calls so far, and how many had to center or scale themselves."""
-    lib = library()
+    lib = library(kind)
     return int(lib.mrlang_fft_call_count()), int(lib.mrlang_fft_unfolded_count())
+
+
+def cuda_counts() -> dict[str, int]:
+    """What the CUDA runtime did so far: kernel launches, device allocations
+    for temporaries (cache misses) and bytes held in its cache."""
+    lib = library("cuda")
+    return {
+        "launches": int(lib.mrlang_cuda_launch_count()),
+        "allocations": int(lib.mrlang_cuda_allocation_count()),
+        "cached_bytes": int(lib.mrlang_cuda_cached_bytes()),
+    }
 
 
 def _memref(t: torch.Tensor) -> list:
     """The C arguments of an MLIR memref: two pointers, offset, sizes, strides."""
     ptr = ctypes.c_void_p(t.data_ptr())
-    strides = [s for s in t.stride()]
-    return [ptr, ptr, ctypes.c_int64(0)] + [ctypes.c_int64(n) for n in (*t.shape, *strides)]
+    return [ptr, ptr, ctypes.c_int64(0)] + [ctypes.c_int64(n) for n in (*t.shape, *t.stride())]
 
 
 def _call(name: str, src: torch.Tensor, maps: torch.Tensor, mask: torch.Tensor, out_shape) -> torch.Tensor:
-    if src.device.type != "cpu":
-        raise ValueError("this spike has a CPU library only")
     if maps.dim() != 3 or mask.shape != maps.shape[1:]:
         raise ValueError("expected maps of shape (coils, nx, ny) and a mask of shape (nx, ny)")
+    if not (src.device == maps.device == mask.device):
+        raise ValueError("all tensors must be on the same device")
+    kind = src.device.type
+    lib = library(kind)
     src = src.to(torch.complex64).contiguous()
     maps = maps.to(torch.complex64).contiguous()
     mask = mask.to(torch.float32).contiguous()
-    out = torch.empty(out_shape, dtype=torch.complex64)
+    out = torch.empty(out_shape, dtype=torch.complex64, device=src.device)
     suffix = "_8x256x256" if tuple(maps.shape) == _STATIC_SHAPE else ""
-    getattr(library(), name + suffix)(*_memref(src), *_memref(maps), *_memref(mask), *_memref(out))
+    args = (*_memref(src), *_memref(maps), *_memref(mask), *_memref(out))
+    if kind == "cpu":
+        getattr(lib, name + suffix)(*args)
+        return out
+    # Make this tensor's card the current one for the driver calls.
+    with torch.cuda.device(src.device):
+        lib.mrlang_cuda_clear_error()
+        getattr(lib, name + suffix)(*args)
+        error = lib.mrlang_cuda_last_error().decode()
+    if error:
+        raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
     return out
 
 

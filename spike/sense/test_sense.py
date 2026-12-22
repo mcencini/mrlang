@@ -10,7 +10,32 @@ import torch
 
 import mrlang_sense as ms
 
-SHAPES = [(8, 256, 256), (4, 64, 48), (3, 15, 20), (2, 9, 7), (1, 1, 1)]
+STATIC = (8, 256, 256)
+SHAPES = [STATIC, (4, 64, 48), (3, 15, 20), (2, 9, 7), (1, 1, 1)]
+DEVICE = "cpu"
+
+
+def pytest_generate_tests(metafunc):
+    """Run everything on the CPU and, where there is one, on a CUDA card.
+    On CUDA only the specialised size runs so far."""
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    if "device" in metafunc.fixturenames:
+        metafunc.parametrize("device", devices, scope="module")
+    if "shape" in metafunc.fixturenames and "shape" not in [
+        a for m in metafunc.definition.iter_markers("parametrize") for a in m.args[0].split(",")
+    ]:
+        metafunc.parametrize("shape", SHAPES)
+
+
+@pytest.fixture(autouse=True)
+def on_device(request):
+    global DEVICE
+    DEVICE = request.getfixturevalue("device") if "device" in request.fixturenames else "cpu"
+    shape = request.getfixturevalue("shape") if "shape" in request.fixturenames else STATIC
+    if DEVICE == "cuda" and tuple(shape) != STATIC:
+        pytest.skip("on CUDA only the size the compiler specialised runs so far")
+    yield
+    DEVICE = "cpu"
 
 
 def problem(shape, seed=0):
@@ -20,7 +45,7 @@ def problem(shape, seed=0):
     y = torch.randn(nc, nx, ny, dtype=torch.complex64, generator=g)
     maps = torch.randn(nc, nx, ny, dtype=torch.complex64, generator=g)
     mask = (torch.rand(nx, ny, generator=g) < 0.4).float()
-    return x, y, maps, mask
+    return tuple(t.to(DEVICE) for t in (x, y, maps, mask))
 
 
 def fftc(x, inverse=False):
@@ -40,8 +65,7 @@ def rel(a, b):
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
 
 
-@pytest.mark.parametrize("shape", SHAPES)
-def test_forward_adjoint_normal_match_pytorch(shape):
+def test_forward_adjoint_normal_match_pytorch(device, shape):
     x, y, maps, mask = problem(shape)
     assert rel(ms.forward(x, maps, mask), ref_forward(x, maps, mask)) < 2e-6
     assert rel(ms.adjoint(y, maps, mask), ref_adjoint(y, maps, mask)) < 2e-6
@@ -49,16 +73,14 @@ def test_forward_adjoint_normal_match_pytorch(shape):
     assert rel(ms.normal(x, maps, mask), expected) < 2e-6
 
 
-@pytest.mark.parametrize("shape", SHAPES)
-def test_adjoint_is_the_adjoint(shape):
+def test_adjoint_is_the_adjoint(device, shape):
     x, y, maps, mask = problem(shape, seed=1)
     lhs = torch.vdot(y.flatten(), ms.forward(x, maps, mask).flatten())
     rhs = torch.vdot(ms.adjoint(y, maps, mask).flatten(), x.flatten())
     assert abs(lhs - rhs) / abs(lhs).clamp_min(1e-30) < 1e-5
 
 
-@pytest.mark.parametrize("shape", SHAPES)
-def test_inputs_are_not_modified(shape):
+def test_inputs_are_not_modified(device, shape):
     x, y, maps, mask = problem(shape, seed=2)
     copies = [t.clone() for t in (x, y, maps, mask)]
     ms.forward(x, maps, mask), ms.adjoint(y, maps, mask), ms.normal(x, maps, mask)
@@ -66,8 +88,8 @@ def test_inputs_are_not_modified(shape):
         assert torch.equal(t, c)
 
 
-@pytest.mark.parametrize("shape", [(8, 256, 256), (3, 15, 20)])
-def test_gradients_match_pytorch(shape):
+@pytest.mark.parametrize("shape", [STATIC, (3, 15, 20)])
+def test_gradients_match_pytorch(device, shape):
     x, y, maps, mask = problem(shape, seed=3)
 
     def loss(fwd, adj):
@@ -91,7 +113,7 @@ def test_normal_gradient_matches_pytorch():
 
 def test_centering_is_folded_only_when_sizes_are_known():
     """The plan is visible: a missed folding cannot pass silently."""
-    x, _, maps, mask = problem((8, 256, 256))
+    x, _, maps, mask = problem(STATIC)
     calls, unfolded = ms.fft_counts()
     ms.normal(x, maps, mask)
     assert ms.fft_counts() == (calls + 2, unfolded)
@@ -100,6 +122,46 @@ def test_centering_is_folded_only_when_sizes_are_known():
     calls, unfolded = ms.fft_counts()
     ms.normal(x, maps, mask)
     assert ms.fft_counts() == (calls + 2, unfolded + 2)
+
+
+def test_cuda_plan_is_what_the_compiler_promised(device):
+    """On the card: the normal operator is 4 kernels and 2 FFTs, and after
+    the first call its temporary comes from the runtime's cache."""
+    if device != "cuda":
+        pytest.skip("needs a CUDA card")
+    x, _, maps, mask = problem(STATIC)
+    ms.normal(x, maps, mask)
+    before, ffts = ms.cuda_counts(), ms.fft_counts("cuda")[0]
+    for _ in range(5):
+        ms.normal(x, maps, mask)
+    after = ms.cuda_counts()
+    assert after["launches"] - before["launches"] == 5 * 4
+    assert ms.fft_counts("cuda")[0] - ffts == 5 * 2
+    assert after["allocations"] == before["allocations"]
+    assert after["cached_bytes"] == 8 * 256 * 256 * 8
+
+
+def test_cuda_stays_in_order_with_pytorch(device):
+    """Interleaved with PyTorch work and never synchronised explicitly."""
+    if device != "cuda":
+        pytest.skip("needs a CUDA card")
+    x, _, maps, mask = problem(STATIC)
+    got, expected = x.clone(), x.clone()
+    for _ in range(10):
+        got = ms.normal(got, maps, mask) * 0.01 + x
+        expected = ref_adjoint(ref_forward(expected, maps, mask), maps, mask) * 0.01 + x
+    assert rel(got, expected) < 1e-5
+
+
+def test_cuda_reports_what_it_cannot_do_yet(device):
+    if device != "cuda":
+        pytest.skip("needs a CUDA card")
+    x, _, maps, mask = problem((3, 15, 20))
+    with pytest.raises(RuntimeError, match="centering and scaling folded"):
+        ms.forward(x, maps, mask)
+    # and the failure does not stick
+    x, _, maps, mask = problem(STATIC)
+    assert rel(ms.forward(x, maps, mask), ref_forward(x, maps, mask)) < 2e-6
 
 
 def test_non_contiguous_and_other_dtypes_are_accepted():

@@ -33,7 +33,8 @@ add_library(mrlang_mri STATIC
   lib/Dialect/MRI/MRIDialect.cpp
   lib/Dialect/MRI/LowerToLinalg.cpp
   lib/Dialect/MRI/LowerToRuntime.cpp
-  lib/Dialect/MRI/ReuseBuffers.cpp)
+  lib/Dialect/MRI/ReuseBuffers.cpp
+  lib/Dialect/MRI/DevicePasses.cpp)
 add_dependencies(mrlang_mri MLIRMRIOpsIncGen)
 
 # Distribution builds of LLVM ship one libMLIR; a development build ships

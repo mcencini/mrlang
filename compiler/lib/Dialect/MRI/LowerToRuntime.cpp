@@ -92,4 +92,5 @@ void mrlang::mri::registerPasses() {
   registerPass(createLowerToLinalgPass);
   registerPass(createReuseBuffersPass);
   registerPass(createLowerToRuntimePass);
+  registerDevicePasses();
 }

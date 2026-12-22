@@ -23,6 +23,9 @@ std::unique_ptr<mlir::Pass> createLowerToRuntimePass();
 /// Register the passes of this dialect with the global pass registry.
 void registerPasses();
 
+/// Passes that shape the data path for GPU targets (DevicePasses.cpp).
+void registerDevicePasses();
+
 } // namespace mrlang::mri
 
 #endif

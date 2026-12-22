@@ -31,6 +31,25 @@ def main():
         torch.set_num_threads(threads)
         print("  ".join(row))
 
+    if torch.cuda.is_available():
+        x, _, maps, mask = (t.cuda() for t in problem((8, 256, 256)))
+
+        def timed(fn):
+            def run():
+                fn()
+                torch.cuda.synchronize()
+            return best(run, repeats=50)
+
+        ours = timed(lambda: ms.normal(x, maps, mask))
+        theirs = timed(lambda: ref_adjoint(ref_forward(x, maps, mask), maps, mask))
+        print(f"{torch.cuda.get_device_name(0)}, (8, 256, 256): mrlang {ours:.3f} ms  PyTorch {theirs:.3f} ms")
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        ref_adjoint(ref_forward(x, maps, mask), maps, mask)
+        peak = torch.cuda.max_memory_allocated() - base
+        print(f"temporary device memory: mrlang {ms.cuda_counts()['cached_bytes'] / 2**20:.1f} MiB (cached block), "
+              f"PyTorch peak {peak / 2**20:.1f} MiB")
+
 
 if __name__ == "__main__":
     main()

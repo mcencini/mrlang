@@ -66,3 +66,36 @@ fi
 echo "built $OUT/libmrlang_sense.so"
 echo "libraries needed: $(objdump -p "$OUT/libmrlang_sense.so" | awk '/NEEDED/{printf "%s ", $2}')"
 echo "newest glibc symbol: $(objdump -T "$OUT/libmrlang_sense.so" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+
+# 5. The same fused, bufferized IR for NVIDIA cards.  Reductions move
+#    innermost so each pass is one kernel, loops become one-dimensional and
+#    are tiled into blocks of 256 threads, temporaries come from the device,
+#    and the FFT kernel calls go to the CUDA runtime (cuFFT).  LLVM's NVPTX
+#    backend writes the PTX; no CUDA toolkit is involved.
+for v in static dynamic; do
+    "$MRLANG_OPT" "$OUT/$v.buffers.mlir" \
+        --buffer-deallocation-pipeline --mri-reductions-innermost \
+        --convert-linalg-to-parallel-loops --mri-collapse-parallel-loops \
+        --mri-alloc-on-device --mri-lower-to-runtime \
+        --scf-parallel-loop-tiling="parallel-loop-tile-sizes=256 no-min-max-bounds=true" \
+        --gpu-map-parallel-loops --convert-parallel-loops-to-gpu \
+        --gpu-kernel-outlining -o "$OUT/$v.gpu.mlir"
+    "$MRLANG_OPT" "$OUT/$v.gpu.mlir" \
+        --nvvm-attach-target="chip=sm_60 O=3" \
+        --convert-complex-to-llvm --expand-strided-metadata --lower-affine \
+        --convert-scf-to-cf --convert-gpu-to-nvvm --finalize-memref-to-llvm \
+        --convert-arith-to-llvm --convert-index-to-llvm --convert-func-to-llvm \
+        --convert-cf-to-llvm --gpu-to-llvm --reconcile-unrealized-casts \
+        --gpu-module-to-binary="format=assembly" -o "$OUT/$v.cuda.mlir"
+    "$TRANSLATE" --mlir-to-llvmir "$OUT/$v.cuda.mlir" -o "$OUT/$v.cuda.ll"
+    echo "$v on CUDA: $(grep -c 'gpu.launch_func' "$OUT/$v.gpu.mlir") kernel launches," \
+         "$(grep -c 'call @mrlang_fft' "$OUT/$v.gpu.mlir") FFT calls," \
+         "$(grep -c 'gpu.alloc' "$OUT/$v.gpu.mlir" || true) device temporaries in three operators"
+done
+"$CLANG" -O2 -shared -fPIC -Wno-override-module -I"$ROOT/runtime" \
+    "$OUT/static.cuda.ll" "$OUT/dynamic.cuda.ll" \
+    "$ROOT/runtime/cuda/driver.c" "$ROOT/runtime/cuda/fft.c" -l:libdl.so.2 \
+    -o "$OUT/libmrlang_sense_cuda.so"
+echo "built $OUT/libmrlang_sense_cuda.so"
+echo "libraries needed: $(objdump -p "$OUT/libmrlang_sense_cuda.so" | awk '/NEEDED/{printf "%s ", $2}')"
+echo "newest glibc symbol: $(objdump -T "$OUT/libmrlang_sense_cuda.so" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
