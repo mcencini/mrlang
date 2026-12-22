@@ -901,24 +901,18 @@ def test_what_is_not_a_sar_model():
 
 
 def spinors(b1, dt, freqs, scale=None, offset=0.0):
-    """What a pulse does to spins at the frequencies `freqs` (Hz), by the
-    hard-pulse approximation: the Cayley-Klein parameters (alpha, beta).
-    `scale` multiplies the frequencies sample by sample, as a gradient that
-    changes during the pulse does, and `offset` (Hz) is added to all."""
-    alpha = torch.ones(len(freqs), dtype=torch.complex128)
-    beta = torch.zeros_like(alpha)
+    """What a pulse does to spins at the frequencies `freqs` (Hz): the
+    Cayley-Klein pair of the simulation's RF operator, `mr.spinors`.  `scale`
+    multiplies the frequencies sample by sample, as a gradient that changes
+    during the pulse does, and `offset` (Hz) is added to all."""
     scale = torch.ones(len(b1), dtype=torch.float64) if scale is None else scale
-    samples = b1.to(torch.complex128).tolist()
-    for sample, gradient in zip(samples, scale.tolist(), strict=True):
-        half = torch.exp(-1j * math.pi * (freqs * gradient + offset) * dt / 2.0)
-        size = abs(sample)
-        turn = 2.0 * math.pi * mr.design.GAMMA * size * dt
-        axis = sample / size if size > 0.0 else 0.0
-        c, s = math.cos(turn / 2.0), -1j * axis * math.sin(turn / 2.0)
-        alpha, beta = alpha * half, beta * half.conj()
-        alpha, beta = c * alpha - s.conjugate() * beta, s * alpha + c * beta
-        alpha, beta = alpha * half, beta * half.conj()
-    return alpha, beta
+    return mr.spinors(
+        b1.to(torch.complex128),
+        dt,
+        gradient=scale.to(torch.float64),
+        positions=freqs.to(torch.float64) / mr.design.GAMMA,
+        off_resonance=torch.full((len(freqs),), float(offset), dtype=torch.float64),
+    )
 
 
 def slice_of(kind, flip, **options):
@@ -1286,7 +1280,7 @@ def slab_profile(b1, dt, band, parts):
     alpha, beta = spinors(b1, dt, freqs)
     # The rephasing lobe after the pulse undoes the phase of its second half.
     rephased = torch.exp(-2j * math.pi * freqs * len(b1) * dt / 2.0)
-    transverse = 2.0 * alpha.conj() * beta * rephased
+    transverse = -2.0 * (alpha * beta).conj() * rephased
     means = []
     for j in range(parts):
         low = (-0.5 + (j + 0.25) / parts) * band

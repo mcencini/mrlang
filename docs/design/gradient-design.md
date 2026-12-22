@@ -354,7 +354,7 @@ pulses are sometimes the other member of a tie.
 Measured (`src/tests/test_design.py`, and a sweep of 390 designs against
 pypulseqpp 0.0.111 at 64 to 1000 samples, time-bandwidth 2 to 12, five kinds,
 two filters, with and without `cancel_alpha_phase`): the pulses without root
-flipping agree to 2e-11 of their peak.  A hard-pulse Bloch simulation of each
+flipping agree to 2e-11 of their peak.  A Bloch simulation (`mr.spinors`) of each
 kind gives the profile asked for (4 ms, time-bandwidth 8, ripples 1 %):
 
 | Pulse | In the band | Outside |
@@ -506,9 +506,12 @@ the pulse's amplitude.  For an excitation the mean predicts the slice's
 displacement: a 90 degree pulse of the same kind brought from 12.7 to 5 µT
 has a mean of 1.53, and its slice at 220 Hz lies 0.86 mm off where the given
 pulse's lies 0.55 mm off, while its width grows from 5.2 to 6.0 mm.  For a
-refocusing pulse the loss is the column above.  The table is from the test
-helper's hard-pulse simulation; once the simulation's `mr.spinors` is merged
-these curves come from it.
+refocusing pulse the loss is the column above.  The profiles in the tests
+come from the simulation's RF operator, `mr.spinors` (one exact rotation per
+sample, with a gradient that changes sample by sample and an off-resonance);
+the design module has no Bloch code of its own.  The table was computed with
+a hard-pulse product written for the tests before that operator existed; the
+two pairs agree to 1e-5 on a 90 degree pulse of 1000 samples.
 
 The limit-driven pair starts and ends at rest, so the gradient's ramps carry
 part of the pulse.  A rephasing lobe after it is `lobe`'s job.
