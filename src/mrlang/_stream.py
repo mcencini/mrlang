@@ -26,10 +26,13 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import dataclasses
 import gc
 import math
 import os
+import subprocess
+import sys
 import time
 import weakref
 
@@ -219,6 +222,10 @@ def free_memory(device: torch.device) -> int:
         free, _ = torch.cuda.mem_get_info(device)
         idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
         return int(free + idle)
+    if sys.platform == "win32":
+        return _free_windows()
+    if sys.platform == "darwin":
+        return _free_macos()
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -227,6 +234,43 @@ def free_memory(device: torch.device) -> int:
     except OSError:
         pass
     return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+
+
+def _free_windows() -> int:
+    """Physical memory available, from GlobalMemoryStatusEx."""
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+            (name, ctypes.c_uint64)
+            for name in (
+                "total",
+                "available",
+                "total_page",
+                "available_page",
+                "total_virtual",
+                "available_virtual",
+                "extended",
+            )
+        ]
+
+    status = Status(length=ctypes.sizeof(Status))
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise ctypes.WinError()
+    return int(status.available)
+
+
+def _free_macos() -> int:
+    """Free, inactive and speculative pages, as vm_stat counts them."""
+    text = subprocess.run(
+        ["/usr/bin/vm_stat"], capture_output=True, text=True, check=True
+    ).stdout
+    page = int(text.split("page size of ")[1].split()[0])
+    pages = 0
+    for line in text.splitlines():
+        name, _, value = line.partition(":")
+        if name in ("Pages free", "Pages inactive", "Pages speculative"):
+            pages += int(value.strip().rstrip("."))
+    return pages * page
 
 
 # --- how each operator restricts to a slab of its leading axis ----------------

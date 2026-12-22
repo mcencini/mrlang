@@ -68,6 +68,9 @@ uint64_t mrlang_cuda_fft_unfolded_count(void);
  * team (the signature of GOMP_parallel), and the other two return the calling
  * thread's index in the team and the team's size.  All NULL = single thread. */
 void mrlang_set_thread_backend(void *parallel, void *thread_num, void *num_threads);
+/* The same for the LLVM and Intel OpenMP runtimes: __kmpc_fork_call instead
+ * of GOMP_parallel. */
+void mrlang_set_openmp_fork(void *fork_call, void *thread_num, void *num_threads);
 int mrlang_has_thread_backend(void);
 /* How many threads the next region will have: omp_get_max_threads of the same
  * runtime, handed over by the host; 1 without a backend. */

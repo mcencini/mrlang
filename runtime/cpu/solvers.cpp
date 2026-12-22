@@ -11,6 +11,13 @@
 #include <cstring>
 #include <type_traits>
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
 using namespace mrlang_solvers;
 
 namespace {
@@ -226,7 +233,7 @@ struct Cpu : Passes<Cpu> {
 
 } // namespace
 
-#define EXPORT extern "C" __attribute__((visibility("default")))
+#define EXPORT extern "C" MRLANG_EXPORT
 
 EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                              int64_t check, int threads) {

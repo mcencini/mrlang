@@ -64,7 +64,8 @@ def _per_pulse(value, count: int, what: str) -> list:
 
 
 def _tables_of(kind: str) -> dict[str, bool]:
-    return dict(field=bool(kind), diffusion=kind == "diffusion", pools="pools" in kind)
+    of = dict(field=bool(kind), diffusion=kind == "diffusion", pools="pools" in kind)
+    return of | {"flow": True} if kind == "flow" else of
 
 
 def _repetitions(value: int | str) -> int | str:
@@ -81,7 +82,7 @@ class EPGSequence:
     Subclass it and return a ``mr.Train`` from ``train``; or pass a train.
     ``states`` is the number of dephasing orders kept, order zero included:
     raise it until the signal stops changing, or give ``"auto"`` for all the
-    train reaches (8 to 64).  Diffusion needs the geometry of
+    train reaches (8 to 64).  Diffusion and flow need the geometry of
     the gradient that makes one order: ``crusher_dephasing_rad``, the phase it
     winds across a voxel of ``voxel_size_m``.
 
@@ -144,6 +145,8 @@ class EPGSequence:
     def _make_tables(
         self, train: Train | None = None, receiver: complex | None = None, **kind
     ) -> Tables:
+        if kind.get("flow"):
+            kind["flow"] = self.dephasing_per_m
         return (train or self.played()).tables(
             self.states,
             self.receiver if receiver is None else receiver,
@@ -162,8 +165,14 @@ class EPGSequence:
     @staticmethod
     def _kind_to_differentiate(properties: tuple[str, ...]) -> tuple:
         pools = bool(set(POOL_PROPERTIES) & set(properties))
-        field = pools or bool({"B0", "inv_efficiency", "D"} & set(properties))
-        return ("field", field), ("diffusion", "D" in properties), ("pools", pools)
+        flow = "velocity" in properties
+        of_field = {"B0", "inv_efficiency", "D", "velocity"}
+        kind = [
+            ("field", pools or bool(of_field & set(properties))),
+            ("diffusion", "D" in properties),
+            ("pools", pools),
+        ]
+        return tuple(kind + [("flow", True)] * flow)
 
     def tables_for(self, kind: str) -> Tables:
         """The tables for tissue of a kind (see ``simulation_kind``)."""
@@ -211,11 +220,17 @@ class EPGSequence:
     def damping_scale(self) -> float:
         """What a diffusion coefficient in um^2/ms is multiplied by to give
         the rate the first order is damped at, in 1/s: k0^2, in SI units."""
+        return self.dephasing_per_m**2 * 1e-9
+
+    @property
+    def dephasing_per_m(self) -> float:
+        """What one order winds, in rad/m."""
         if not self.crusher_dephasing_rad or self.voxel_size_m is None:
             raise ValueError(
-                "diffusion needs the sequence's crusher_dephasing_rad and voxel_size_m"
+                "diffusion and flow need the sequence's crusher_dephasing_rad and "
+                "voxel_size_m"
             )
-        return (self.crusher_dephasing_rad / self.voxel_size_m) ** 2 * 1e-9
+        return self.crusher_dephasing_rad / self.voxel_size_m
 
     def __call__(self, T1, T2, B1=None, M0=1.0, **more) -> torch.Tensor:
         """The signal ``(samples, *voxels)`` of tissue given in ms; ``more``
@@ -327,7 +342,8 @@ class SequenceModel(NonlinearOperator):
 
     ``known`` gives the other properties, as numbers or maps: T1 and T2 in
     ms, B1 relative, B0 in Hz, ``inv_efficiency`` (the fraction of a perfect
-    inversion), T2prime in ms and the diffusion coefficient D in um^2/ms.
+    inversion), T2prime in ms the diffusion coefficient D in um^2/ms
+    and the velocity along the gradient in m/s, which adds phase as B0 does.
     One that is not named costs nothing.
 
     More pools of the voxel exchange with its free water when they are named,
@@ -389,6 +405,10 @@ class SequenceModel(NonlinearOperator):
         self.kind = simulation_kind((*self.unknown, *known))
         if "D" in (*self.unknown, *known) and self.kind != "diffusion":
             raise NotImplementedError("diffusion with several pools")
+        if self.kind == "flow":
+            if "T2prime" in (*self.unknown, *known):
+                raise NotImplementedError("flow together with T2'")
+            sequence.dephasing_per_m  # noqa: B018  (raises where it is not known)
         if self.kind == "diffusion":
             self._damping = sequence.damping_scale
         if (

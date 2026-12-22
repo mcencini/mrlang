@@ -50,3 +50,19 @@ applications.
 | one set of maps, whole or in slabs, in host memory, as bfloat16 | yes |
 | maps as k-space kernels inflated per slab | yes |
 | several sets of maps, SMS slices | missing |
+
+## Hand-fused kernels kept from bartorch (NVIDIA cards)
+
+The rule: a hand-fused combination stays only where it measures clearly
+faster than the generated form.  Both of these do (RTX 4060, 4 coils,
+results equal to 1e-6), so both are defaults; `toeplitz="sets"`, `"pairs"`
+or `"octet"` decides by hand.
+
+| Kernels | Source in bartorch | Where they apply | Measured against the generated sets |
+|---|---|---|---|
+| Octet (`mrlang._paired.Octet`) | `src/csrc/ops/octet.cu` | 3-D, all axes off the grid, no basis, each axis at most 256; function on the zero-filled grid fits half the budget | 192^3: 66 ms against 248; 128x160x192: 40 against 107; 64^3: 1.2 against 3.4 |
+| Pairs (`mrlang._paired.Pairs`) | `src/csrc/ops/paired.cu`, `paired_rank.cu` | 3-D, cubic 32, 192 or 256, real function, 1 or 4 coefficients; eight sets fit half the budget | 192^3: 72 ms against 247; with 4 coefficients 62 against 234 |
+
+Not carried over: the octet's function made from the samples in double
+precision (needs FINUFFT's spreading inside the library); streaming the
+sets through two slots for the pair kernels when eight do not fit.

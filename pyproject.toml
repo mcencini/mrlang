@@ -1,9 +1,9 @@
+# The wheel is the Python package in src/mrlang plus libraries built ahead of
+# time for one platform.  Build it with tools/build_wheel.py, which puts the
+# two together and tags the result; see docs/design/packaging.md.
 [build-system]
-requires = [
-    "scikit-build-core>=0.10",
-    "pybind11>=2.12",
-]
-build-backend = "scikit_build_core.build"
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
 
 [project]
 name = "mrlang"
@@ -11,28 +11,27 @@ version = "0.1.0"
 description = "A domain-specific language for MRI reconstruction"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
-    "numpy>=1.24",
+    "torch>=2.4",
 ]
 
 [project.optional-dependencies]
+# oneMKL for CPU FFTs on Intel processors where PyTorch does not export it
+# (Windows); it is found at run time and nothing is linked against it.
+mkl = ["mkl>=2024; sys_platform == 'win32' and platform_machine == 'AMD64'"]
 dev = [
     "pytest>=7.0",
     "black>=23.0",
     "ruff>=0.1.0",
     "pre-commit>=3.0",
 ]
-docs = [
-    "sphinx>=7.0",
-    "sphinx-rtd-theme>=2.0",
-    "nbsphinx>=0.9",
-]
 
-[tool.scikit-build]
-cmake.build-type = "Release"
-wheel.packages = ["python/mrlang"]
-install.components = ["python"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/mrlang"]
+# The libraries are build products (ignored by git), not sources.
+artifacts = ["src/mrlang/_kernels/*"]
 
 [tool.black]
 line-length = 88
@@ -53,4 +52,4 @@ select = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/python"]
+testpaths = ["src/tests"]

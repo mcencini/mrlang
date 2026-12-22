@@ -369,12 +369,12 @@ LogicalResult EPGOp::verify() {
     return emitOpError("needs a jacobian buffer exactly when `wrt` names a property");
   int64_t last = -1;
   for (int64_t p : getWrt()) {
-    if (p <= last || p > 8)
+    if (p <= last || p > 9)
       return emitOpError("`wrt` lists properties 0 (T1), 1 (T2), 2 (B1), "
                          "3 (B0), 4 (inversion efficiency), 5 (T2'), "
-                         "6 (diffusion) and 7, 8 (of `pools`) in increasing "
-                         "order");
-    if (getExchange() ? p < 2 : p > 6)
+                         "6 (diffusion), 7, 8 (of `pools`) and 9 (velocity) "
+                         "in increasing order");
+    if (getExchange() ? p < 2 : p == 7 || p == 8)
       return emitOpError("derivatives 7 and 8 are those of `pools`, which "
                          "take the place of T1 and T2");
     if (p == 2 && !getB1())
@@ -383,10 +383,16 @@ LogicalResult EPGOp::verify() {
       return emitOpError("a derivative by a field property needs `field`");
     if (p == 6 && !getDiffusion())
       return emitOpError("a derivative by diffusion needs its map");
+    if (p == 9 && !getVelocity())
+      return emitOpError("a derivative by the velocity needs `flow`");
     last = p;
   }
   if (getB0() && !getB1())
     return emitOpError("`field` needs a B1 map");
+  if (getVelocity() && (!getB0() || !getPhased() || getDiffusion() ||
+                        getProfile() || getExchange()))
+    return emitOpError("`flow` needs `field` and `phased`, and takes no "
+                       "`diffusion`, `profile` or `pools`");
   if (getProfile() && (!getB0() || !getPhased() || getDiffusion()))
     return emitOpError("`profile` needs `field` and `phased`, and takes no "
                        "`diffusion`");
@@ -421,7 +427,8 @@ LogicalResult EPGOp::verify() {
        (failed(check(getExchange(), 3, real, "exchange")) ||
         failed(check(getAbsorption(), 2, real, "absorption")))) ||
       (getProfile() && failed(check(getProfile(), 3, real, "profile"))) ||
-      (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))))
+      (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))) ||
+      (getVelocity() && failed(check(getVelocity(), 1, real, "velocity"))))
     return failure();
   if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
                       failed(check(getJacobian(), 3, real, "jacobian"))))
