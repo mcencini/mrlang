@@ -1,4 +1,4 @@
-# ruff: noqa: E501
+# ruff: noqa: B023, E501, F821
 """Gradients by the sequence: 500 flip angles of a fingerprinting train.
 
     python tests/bench_design.py [cpu|cuda] [voxels]
