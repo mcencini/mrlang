@@ -28,6 +28,7 @@ import math
 
 import torch
 
+from ._autograd import plain
 from ._links import (
     BY_DELAY,
     BY_EFFICIENCY,
@@ -123,18 +124,18 @@ class Train:
         if shape is not None and abs(flip) > THETA_MAX:
             raise ValueError("a shaped pulse is tabulated up to a full turn")
         leaves = self._leaf(flip), self._leaf(phase)
-        self.events.append(("pulse", float(flip), float(phase), shape, *leaves))
+        self.events.append(("pulse", plain(flip), plain(phase), shape, *leaves))
         return self
 
     def invert(self, efficiency: float = 1.0) -> Train:
         """The longitudinal magnetization times ``-efficiency``, whatever B1."""
-        self.events.append(("invert", float(efficiency), self._leaf(efficiency)))
+        self.events.append(("invert", plain(efficiency), self._leaf(efficiency)))
         return self
 
     def wait(self, seconds: float) -> Train:
         if seconds < 0:
             raise ValueError(f"a wait of {seconds} s: the events overlap")
-        self.events.append(("wait", float(seconds), self._leaf(seconds)))
+        self.events.append(("wait", plain(seconds), self._leaf(seconds)))
         return self
 
     def dephase(self, orders: int = 1, moments=None, along=(0.0, 0.0, 1.0)) -> Train:
@@ -153,7 +154,7 @@ class Train:
             first = whole[1] @ (way / way.norm())
         elif moments is not None:
             first, seconds = moments
-        self.events.append(("dephase", int(orders), float(first), self._leaf(first)))
+        self.events.append(("dephase", int(orders), plain(first), self._leaf(first)))
         return self.wait(seconds) if seconds else self
 
     def spoil(self) -> Train:
@@ -163,7 +164,7 @@ class Train:
 
     def sample(self, phase: float = 0.0) -> Train:
         """Record the signal, demodulated by ``phase``."""
-        self.events.append(("sample", float(phase), self._leaf(phase)))
+        self.events.append(("sample", plain(phase), self._leaf(phase)))
         return self
 
     def repeat(self, times: int) -> Train:

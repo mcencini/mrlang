@@ -1344,6 +1344,14 @@ def test_flow_is_that_of_moving_spins(pulses, states, device):
     assert rel(got[:, 2], slope.to(torch.complex64)) < 1e-4
 
 
+@pytest.mark.filterwarnings("error")
+def test_a_train_takes_tensors_without_a_warning():
+    x = torch.tensor(0.5, requires_grad=True)
+    train = mr.Train().invert(x).wait(x).pulse(x, x).dephase(1, (x, x)).sample(x)
+    assert all(leaf is x for leaf in train.leaves)
+    assert [e[1] for e in train.events] == [0.5, 0.5, 0.5, 1, 0.5, 0.5]
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_how_a_gradient_is_played(device):
     """By first moments and durations, also of balanced gradients."""
