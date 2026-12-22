@@ -28,6 +28,15 @@ import math
 
 import torch
 
+from ._links import (
+    BY_DELAY,
+    BY_EFFICIENCY,
+    BY_FLIP,
+    BY_PHASE,
+    BY_TIME,
+    BY_TURN,
+    Links,
+)
 from ._pools import POOL_PROPERTIES, absorption, carried, operators, uniform_t2
 from ._runtime import kernel, runtime
 from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
@@ -65,10 +74,23 @@ DERIVATIVES = {
 
 class Train:
     """A pulse train as a list of events.  Angles are in radians, times in
-    seconds.  Every method returns the train, so calls chain."""
+    seconds.  Every method returns the train, so calls chain.
+
+    Numbers may be tensors that require a gradient; the signal then has one by
+    them.  Events end with their places in ``leaves``, None for a constant."""
 
     def __init__(self) -> None:
         self.events: list[tuple] = []
+        self.leaves: list[torch.Tensor] = []
+
+    def _leaf(self, value) -> int | None:
+        if not (isinstance(value, torch.Tensor) and value.requires_grad):
+            return None
+        for i, known in enumerate(self.leaves[-2:], max(len(self.leaves) - 2, 0)):
+            if known is value:  # a phase, used again by its sample
+                return i
+        self.leaves.append(value)
+        return len(self.leaves) - 1
 
     def pulse(
         self, flip: float, phase: float = 0.0, shape: PulseShape | None = None
@@ -77,18 +99,19 @@ class Train:
         with a ``shape``, what a pulse of that envelope does instead."""
         if shape is not None and abs(flip) > THETA_MAX:
             raise ValueError("a shaped pulse is tabulated up to a full turn")
-        self.events.append(("pulse", float(flip), float(phase), shape))
+        leaves = self._leaf(flip), self._leaf(phase)
+        self.events.append(("pulse", float(flip), float(phase), shape, *leaves))
         return self
 
     def invert(self, efficiency: float = 1.0) -> Train:
         """The longitudinal magnetization times ``-efficiency``, whatever B1."""
-        self.events.append(("invert", float(efficiency)))
+        self.events.append(("invert", float(efficiency), self._leaf(efficiency)))
         return self
 
     def wait(self, seconds: float) -> Train:
         if seconds < 0:
             raise ValueError(f"a wait of {seconds} s: the events overlap")
-        self.events.append(("wait", float(seconds)))
+        self.events.append(("wait", float(seconds), self._leaf(seconds)))
         return self
 
     def dephase(self, orders: int = 1) -> Train:
@@ -103,7 +126,7 @@ class Train:
 
     def sample(self, phase: float = 0.0) -> Train:
         """Record the signal, demodulated by ``phase``."""
-        self.events.append(("sample", float(phase)))
+        self.events.append(("sample", float(phase), self._leaf(phase)))
         return self
 
     def repeat(self, times: int) -> Train:
@@ -112,10 +135,15 @@ class Train:
         self.events = silent * (times - 1) + self.events
         return self
 
-    def play(self, times: int) -> Train:
-        """Play the train ``times`` times and record every one."""
-        self.events = self.events * times
+    def play(self, times: int, every: int = 1) -> Train:
+        """Record ``times`` playings of the train, each the last of ``every``."""
+        self.repeat(every).events *= times
         return self
+
+    @property
+    def duration(self) -> float:
+        """In seconds."""
+        return sum(e[1] for e in self.events if e[0] == "wait")
 
     def tables(
         self,
@@ -126,14 +154,23 @@ class Train:
         diffusion: bool = False,
         positions: torch.Tensor | None = None,
         pools: bool = False,
+        links: bool = False,
     ) -> Tables:
         """``field``: for tissue with a field; ``diffusion``: with diffusion,
         whose damping depends on the order, so that every change of it takes
         a row; ``positions``: where across the slice shaped pulses are
         followed, in slice thicknesses (its centre by default); ``pools``: for
-        tissue with several pools."""
+        tissue with several pools; ``links``: to differentiate by the
+        sequence, which keeps to one form of the simulation."""
         return _tables(
-            self.events, states, receiver, field, diffusion, positions, pools
+            self.events,
+            states,
+            receiver,
+            field,
+            diffusion,
+            positions,
+            pools,
+            Links(self.leaves) if links else None,
         )
 
     @property
@@ -155,6 +192,8 @@ class Tables:
     profile: torch.Tensor | None = None
     #: With pools: the distinct intervals, in seconds.
     lengths: torch.Tensor | None = None
+    #: To differentiate by the sequence: where each number of a row is from.
+    links: Links | None = None
 
     def __post_init__(self) -> None:
         self._on: dict = {}
@@ -261,6 +300,7 @@ def _tables(
     diffusion: bool = False,
     positions: torch.Tensor | None = None,
     pools: bool = False,
+    links: Links | None = None,
 ) -> Tables:
     if states < 1:
         raise ValueError("at least one order is needed")
@@ -271,6 +311,10 @@ def _tables(
     turns = [(p - axis) / math.pi for p in phases]
     phased = any(abs(t - round(t)) > 1e-6 for t in turns)
     analytic, lapses = _lapses(events)
+    if links is not None:
+        analytic = False
+        if any(e[5] is not None for e in events if e[0] == "pulse"):
+            phased = True  # pulses may leave the common axis
     # Otherwise the states precess, off any common axis.
     precessing = field and not analytic
     # Shaped pulses are not about one axis either.  Their rows hold the phase
@@ -287,6 +331,12 @@ def _tables(
     samples: list[dict] = []
     dt, shifts, spoiled = 0.0, 0, False
     frame = axis
+    waits: list[int | None] = []  # the leaves in dt
+    framed: int | None = None  # the leaf of the frame's phase
+
+    def link(to: list, leaf: int | None, at: int, column: int, factor: float) -> None:
+        if links is not None and leaf is not None:
+            to.append((leaf, at, column, factor))
 
     def push(**kw) -> None:
         nonlocal dt, shifts, spoiled
@@ -298,11 +348,15 @@ def _tables(
             shifts -= MAX_SHIFT
         kw.setdefault("turn", 0.0)
         pulses.append(dict(dt=dt, shifts=shifts, spoil=spoiled, **kw))
+        for leaf in waits:
+            link(links and links.rows, leaf, len(pulses) - 1, BY_TIME, 1.0)
+        waits.clear()
         dt, shifts, spoiled = 0.0, 0, False
 
     for e in events:
         if e[0] == "wait":
             dt += e[1]
+            waits.append(e[2])
         elif e[0] == "dephase":
             if diffusion and dt > 0.0:
                 push(**_IDLE)  # the interval at the order it was spent at
@@ -312,6 +366,7 @@ def _tables(
             spoiled, shifts = True, 0
         elif e[0] == "invert":
             push(flip=0.0, fixed=True, invert=True, c=-e[1], s=0.0, sh=0.0)
+            link(links and links.rows, e[2], len(pulses) - 1, BY_EFFICIENCY, 1.0)
         elif e[0] == "pulse":
             flip, phase = e[1], e[2]
             shape = 0
@@ -336,9 +391,23 @@ def _tables(
                 turn=turn,
                 shape=shape,
             )
+            if links is not None:
+                at = len(pulses) - 1
+                link(links.rows, e[4], at, BY_FLIP, 1.0 if flip == e[1] else -1.0)
+                link(links.rows, e[5], at, BY_PHASE, 1.0)
+                if not shaped:  # otherwise the frame stands still
+                    link(links.rows, framed, at, BY_PHASE, -1.0)
+                    framed = e[5]
         elif e[0] == "sample":
             if not pulses or shifts > MAX_SHIFT:
                 push(**_IDLE)
+            if links is not None:
+                at = len(samples)
+                for leaf in waits:
+                    link(links.samples, leaf, at, BY_DELAY, 1.0)
+                # The recorded phase is the frame's less the receiver's.
+                link(links.samples, framed, at, BY_TURN, -1.0)
+                link(links.samples, e[2], at, BY_TURN, 1.0)
             samples.append(
                 dict(
                     pulse=len(pulses) - 1,
@@ -446,6 +515,7 @@ def _tables(
         analytic,
         profile,
         lengths,
+        links,
     )
 
 

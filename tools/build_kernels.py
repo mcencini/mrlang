@@ -270,7 +270,7 @@ def catalog() -> list[mr.LinearOperator]:
         for lead in ((), (2,), (2, 2)):
             for axis in range(ndim):
                 ramp = torch.ones(2, *(1,) * (ndim - 1 - axis), dtype=torch.complex64)
-                ops.append(_Ramp(ramp, (*lead, *(2,) * ndim)))
+                add(_Ramp(ramp, (*lead, *(2,) * ndim)))
     # Toeplitz normal operators (non-Cartesian A^H A without gridding), a
     # frequency set at a time: a linear phase, FFT at the image's size, the
     # set's part of the transfer function, inverse FFT, the phase taken off;

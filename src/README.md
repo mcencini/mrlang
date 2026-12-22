@@ -205,9 +205,26 @@ slice, at the voxel's own B1, and the signal is the mean over the slice:
                  slice_samples=21)
 
 `repetitions="auto"` gives the steady state of a train that is played over and
-over, with its derivatives, from 5 or 13 playings; without gradients (balanced
-or spoiled trains) it is solved for exactly. `states="auto"` keeps every order
+over, with its derivatives, from 5 or 13 recorded playings, spread far enough
+apart for the longest T1; without gradients (balanced or spoiled trains) it is
+solved for exactly. `states="auto"` keeps every order
 the train reaches, from 8 to 64.
+
+Angles and times of a sequence can be optimized. Given as tensors that require
+a gradient, they get one from the signal or from its derivatives by the tissue,
+in one sweep back through the train whatever its length:
+
+    flips.requires_grad_()
+    s = mr.MRF(flips, TR=12.0, TI=20.0).derivatives("T1", "T2", T1=t1, T2=t2)
+    loss(s).backward()                            # s: signal, d/dT1, d/dT2
+
+With `repetitions="auto"` these are gradients of the steady state, so a block
+can be tuned inside a TR that repeats forever:
+
+    x = torch.tensor([20.0, 5.0], requires_grad=True)       # flip, wait in ms
+    tr = mr.Train().pulse(torch.deg2rad(x[0])).wait(2e-3).sample()
+    tr.wait(1e-3 * x[1]).dephase()
+    mr.EPGSequence(tr, states=20, repetitions="auto")(T1, T2).abs().mean().backward()
 
 The Jacobian of a compiled model is one small matrix per voxel, so
 `J.H @ E.N @ J` is a single kernel. When those matrices do not fit in half of
@@ -238,8 +255,8 @@ linear solve. This assumes a converged fit with a small remaining misfit.
 
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
 limit on the CPU); no flow; no diffusion together with shaped pulses or several pools; compiled kernels
-for one exchanging pool and a semisolid one; no derivatives with respect to the
-sequence, and no second derivatives. BlochSim covers those and can be used
+for one exchanging pool and a semisolid one; no derivatives by the sequence
+with T2'. BlochSim covers those and can be used
 through `mr.SignalModel`.
 
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim
@@ -289,3 +306,19 @@ with mr.memory(budget="512MiB", slab=4, streams=2, device="cuda"):   # manual co
 ```
 
 See `docs/design/memory-and-streams.md`.
+
+## Gradient design
+
+`mr.design` finds the fastest gradient waveform along a k-space path, under
+limits on the gradient, its slew, a nerve model and forbidden bands, and gives
+the measures a scanner limits as functions PyTorch can differentiate:
+
+```python
+g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6,
+                           pns_model=model, forbidden_bands=bands)
+peak = mr.design.pns(g, model, 10e-6).norm(dim=-1).max()   # 1 is the limit
+```
+
+The sweep, the nerve models and the band reading are copied from pypulseqpp
+and MRArbGrad and return the same waveform.  The models predict; the
+scanner's own checks decide.  See `docs/design/gradient-design.md`.

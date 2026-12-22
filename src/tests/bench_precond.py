@@ -122,10 +122,10 @@ for name, A, x in problems():
                 lo, hi = 0, 1
 
                 def err(i):
-                    return rel(mr.cg(A.N, b, lam=lam, iters=i, tol=0.0, precond=pc), exact)
+                    return rel(
+                        mr.cg(A.N, b, lam=lam, iters=i, tol=0.0, precond=pc), exact
+                    )
 
-                    mr.cg(A.N, b, lam=lam, iters=i, tol=0.0, precond=pc), exact
-                )
                 while err(hi) > goal and hi < 2000:
                     lo, hi = hi, 2 * hi
                 while hi - lo > 1:
