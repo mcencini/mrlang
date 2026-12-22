@@ -106,7 +106,10 @@ def _pyfftw_libraries() -> tuple[str, str] | None:
         return None
     package = pathlib.Path(spec.submodule_search_locations[0])
     for folder in (package.with_name("pyfftw.libs"), package / ".dylibs", package):
-        found = [sorted(folder.glob(f"*{stem}[-.]*")) for stem in ("fftw3f", "fftw3")]
+        found = [
+            [p for p in sorted(folder.glob(f"*{stem}[-.]*")) if p.suffix != ".h"]
+            for stem in ("fftw3f", "fftw3")
+        ]
         if all(found):
             return str(found[0][0]), str(found[1][0])
     return None
