@@ -126,7 +126,15 @@ def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
             + " ".join(f"X({r})" for r in ranks)
             + "\n"
         )
-        units = [src / "ops" / "paired.cu", src / "glue.cu"]
+        lengths = os.environ.get(
+            "MRLANG_OCTET_SIZES", "32 64 128 192 256 384 512"
+        ).split()
+        (work / "octet_sizes.h").write_text(
+            "#define BARTORCH_OCTET_SIZES(X) "
+            + " ".join(f"X({n})" for n in lengths)
+            + "\n"
+        )
+        units = [src / "ops" / "paired.cu", src / "ops" / "octet.cu", src / "glue.cu"]
         for r in ranks:
             unit = work / f"paired_rank_{r}.cu"
             unit.write_text(
