@@ -9,6 +9,7 @@
 
 #include "../design/lobe.h"
 #include "../design/pns.h"
+#include "../design/slr.h"
 #include "../design/spectrum.h"
 #include "../design/sweep.h"
 
@@ -233,6 +234,40 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
       (*wave)[i] = {g[i], 0.0, 0.0};
     *result = wave;
     *samples = static_cast<int64_t>(g.size());
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
+/// Root flipping of an SLR pulse: among every subset of the `flippable`
+/// roots (indices into `roots`, pairs of real and imaginary part), the one
+/// whose pulse of `n` samples, scaled to a peak |beta| of `target`, has the
+/// lowest peak.  `*pattern` receives it, bit j for `flippable[j]`, and
+/// `*peak` its peak in rad per sample.
+MRLANG_EXPORT const char *mrlang_cpu_design_root_flip(const double *roots, int64_t count,
+                                                      const int64_t *flippable,
+                                                      int64_t flippable_count, double target,
+                                                      int64_t n, uint64_t *pattern, double *peak) {
+  if (!(target > 0.0 && target < 1.0))
+    return "the target must lie in (0, 1)";
+  if (count < 0 || n < count + 1)
+    return "a pulse has more samples than its beta has roots";
+  if (flippable_count < 0 || flippable_count > 30)
+    return "too many flippable roots for an exhaustive search";
+  try {
+    std::vector<slr::Complex> values(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i)
+      values[static_cast<size_t>(i)] = {roots[2 * i], roots[2 * i + 1]};
+    std::vector<std::size_t> candidates(static_cast<size_t>(flippable_count));
+    for (int64_t j = 0; j < flippable_count; ++j) {
+      if (flippable[j] < 0 || flippable[j] >= count)
+        return "a flippable root is not one of the roots";
+      candidates[static_cast<size_t>(j)] = static_cast<std::size_t>(flippable[j]);
+    }
+    const slr::Best best = slr::lowest_peak(values, candidates, target, static_cast<size_t>(n));
+    *pattern = best.pattern;
+    *peak = best.peak;
   } catch (const std::bad_alloc &) {
     return "out of memory";
   }

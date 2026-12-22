@@ -1,0 +1,16 @@
+# SigPy
+
+<https://github.com/mikgroup/sigpy>, BSD 3-Clause, Copyright 2016 Frank Ong
+and The Regents of the University of California; the text is in `LICENSE`.
+
+No file of it is shipped.  The Shinnar-Le Roux design in
+`src/mrlang/_slr.py` and `runtime/design/slr.h` was copied from pypulseqpp
+(`src/pypulseqpp/_slr.py`, `src/cpp/bindings/slr.cpp`, commit 24d8c96), which
+derives from SigPy, and through SigPy from John Pauly's `rf_tools`:
+
+| Here | In SigPy |
+| --- | --- |
+| `_dinf`, `_calc_ripples`, `_least_squares`, `_windowed_sinc` | `sigpy.mri.rf.slr` (`dinf`, `calc_ripples`, `dzls`, `dzmsinc`) |
+| `_beta_to_alpha`, `_alpha_beta_to_rf`, `_beta_to_rf` | `sigpy.mri.rf.slr` (`b2a`, `ab2rf`, `b2rf`) |
+| `_root_flip` and the search in `runtime/design/slr.h` | `sigpy.mri.rf.slr.root_flip` |
+| `_leja` | `sigpy.util.leja` |

@@ -49,6 +49,7 @@ from typing import NamedTuple
 
 import torch
 
+from . import _slr
 from ._runtime import design_library
 
 __all__ = [
@@ -74,6 +75,7 @@ __all__ = [
     "rf_power",
     "sar",
     "slew",
+    "slr",
     "spectrum",
     "traj_to_grad",
 ]
@@ -1403,3 +1405,90 @@ def sar(
             )
         whole = (taken(bodies) * global_safety_factor).amax(dim=-1)
     return Sar(local, vop, per_vop, whole)
+
+
+def slr(
+    flip: float,
+    *,
+    duration: float,
+    dt: float = 1e-6,
+    time_bandwidth: float = 4.0,
+    kind: str = "st",
+    filter: str = "ls",
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    cancel_alpha_phase: bool = False,
+    root_flip: bool = False,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A slice-selective pulse by the Shinnar-Le Roux algorithm.
+
+    pypulseqpp's ``make_slr_pulse`` (``_rf_pulses.py``, ``_slr.py``), which
+    follows SigPy's ``sigpy.mri.rf.slr`` and Pauly's ``rf_tools``: the pulse
+    whose slice profile is a filter with the given ripples.  It selects a
+    band ``time_bandwidth / duration`` wide, in Hz.
+
+    Parameters
+    ----------
+    flip : float
+        Flip angle, in rad.
+    duration : float
+        Length of the pulse, in seconds; ``round(duration / dt)`` samples.
+    dt : float
+        Raster of the pulse, in seconds.
+    time_bandwidth : float
+        Duration times bandwidth: a higher one gives sharper edges and a
+        higher peak.
+    kind : ``"st"``, ``"ex"``, ``"se"``, ``"inv"`` or ``"sat"``
+        Small-tip, 90 degree excitation, spin echo, inversion or saturation.
+        It decides how the ripples of the profile become those of the filter,
+        and all but ``"st"`` invert the full Bloch equation.
+    filter : ``"ls"`` or ``"ms"``
+        Least-squares filter, or a windowed sinc.  The equiripple filters of
+        pypulseqpp (``"pm"``, ``"min"``, ``"max"``) are not here yet.
+    passband_ripple, stopband_ripple : float
+        Ripples of the slice profile, as fractions.
+    cancel_alpha_phase : bool
+        Design an excitation whose profile's phase from the pulse itself is
+        cancelled (needs ``kind="ex"``).
+    root_flip : bool
+        Lower the peak by flipping roots of the filter (Sharma, Lustig and
+        Grissom, 2016): every subset of the passband's roots is tried.  The
+        flip keeps its profile's magnitude, not its phase, so this suits
+        refocusing between crushers, inversion and saturation.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex
+        The pulse, in tesla.  Without ``root_flip`` it is scaled so that its
+        area is ``flip``; with it, from the flip its kind is designed for
+        (90 or 180 degrees), since the area of a pulse whose phase winds is
+        no measure of its flip.
+
+    The flip and the peak reach the scanner's own checks in the end:
+    `rf_power` and `sar` read what a pulse costs.
+    """
+    if not duration > 0.0 or not dt > 0.0:
+        raise ValueError("a pulse's duration and raster are positive")
+    samples = round(duration / dt)
+    if samples < 4:
+        raise ValueError("a pulse spans at least four samples of its raster")
+    waveform = _slr.design_slr(
+        samples,
+        float(time_bandwidth),
+        pulse_type=kind,
+        filter_type=filter,
+        passband_ripple=float(passband_ripple),
+        stopband_ripple=float(stopband_ripple),
+        cancel_alpha_phase=bool(cancel_alpha_phase),
+        root_flip=bool(root_flip),
+    )
+    pulse = torch.as_tensor(waveform)
+    if root_flip:
+        # Radians per sample at the nominal flip (make_slr_pulse, _play_slr).
+        turns = pulse * (flip / _slr.NOMINAL_FLIP[kind]) / (2.0 * math.pi)
+    else:
+        # pypulseqpp's make_arbitrary_rf: the area is the flip.
+        turns = pulse / pulse.sum().abs() * (flip / (2.0 * math.pi))
+    return (turns / (dt * gamma)).to(dtype)

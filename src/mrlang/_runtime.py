@@ -256,6 +256,7 @@ def design_library() -> ctypes.CDLL | None:
                 "bands": [p, n, d, p, n, p, p, p, p],
                 "curve": [p, n, p, n, p, p, p, p],
                 "lobe": [p, p, ctypes.c_int, p, p, p, p],
+                "root_flip": [p, n, p, n, d, n, p, p],
             }
             for name, argtypes in signatures.items():
                 fn = getattr(lib, f"mrlang_cpu_design_{name}")

@@ -296,6 +296,84 @@ together to end at the same time; a b-value target, eddy-current nulling and
 moments over part of a lobe, which the paper has; the nerve model as a
 constraint of the solver.
 
+## Pulses: what they cost, and Shinnar-Le Roux design
+
+Three functions for RF pulses, in tesla on their raster, all copied from
+pypulseqpp:
+
+| Here | From pypulseqpp | What it gives |
+| --- | --- | --- |
+| `rf_power(b1, dt)` | `_calc_rf_power.py` (MATLAB Pulseq's `calcRfPower`) | energy, peak power, RMS B1 over the pulse or a repetition |
+| `sar(b1, model, dt, drive_per_tesla=...)` | `src/cpp/pulseq/rf_safety.cpp`, `safety/_sar.py` | SAR at each virtual observation point, the largest, and whole-body SAR, for a shim |
+| `slr(flip, duration=...)` | `_slr.py`, `_rf_pulses.py`, `src/cpp/bindings/slr.cpp` | a slice-selective pulse by the Shinnar-Le Roux algorithm |
+
+`rf_power` and `sar` are a few lines of PyTorch and can be differentiated by
+the pulse and by the shim, so they can sit in a loss.  The SAR model is the
+caller's: matrices `Q` with `SAR = v^H Q v` for the channels' drives `v`.
+
+```python
+b1 = mr.design.slr(math.pi, duration=4e-3, dt=4e-6, time_bandwidth=8.0,
+                   kind="se", root_flip=True)          # (1000,) complex, tesla
+cost = mr.design.rf_power(b1, 4e-6, duration=tr)       # .energy .peak_power .rms
+local = mr.design.sar(b1, model, 4e-6, drive_per_tesla=k, shim=w, duration=tr).local
+```
+
+**The design.**  pypulseqpp's `_slr.py` follows SigPy's `sigpy.mri.rf.slr`
+(BSD 3-Clause, `third_party/SigPy`), which follows Pauly's `rf_tools`: the
+slice profile is a filter, the filter's ripples follow from the profile's by
+the kind of pulse (small tip, excitation, spin echo, inversion, saturation),
+and the inverse SLR transform turns the filter into a pulse that the full
+Bloch equation, not the small-tip approximation, takes to that profile.
+What changed in the copy:
+
+| | pypulseqpp | Here |
+| --- | --- | --- |
+| Least-squares filter | `scipy.signal.firls` | the same routine written out in NumPy (`_firls_odd`; `third_party/SciPy`), since mrlang does not depend on SciPy |
+| Equiripple filters (`"pm"`, `"min"`, `"max"`) | `scipy.signal.remez` | not here yet: they need the Parks-McClellan exchange |
+| Root-flip search | `std::thread`, compares peaks as they are | OpenMP; peaks within 1e-9 of each other are a tie and the lower pattern wins |
+| FFT in the search | product on `std::complex` | the product written out on real and imaginary parts: same digits, five times faster with GCC 12 and 13 |
+| Slab, gSlider, Hadamard, recursive and B1-selective designs | there | not copied yet |
+
+The tie rule matters because a set of flips and its complement give a pulse
+and its mirror image in time, whose peaks differ by rounding alone (1e-11
+here): which of the two pypulseqpp returns depends on the machine's LAPACK
+and its thread count.  With the rule mrlang returns the same pulse at the
+three instruction levels; against pypulseqpp the peaks agree to 1e-8 and the
+pulses are sometimes the other member of a tie.
+
+Measured (`src/tests/test_design.py`, and a sweep of 390 designs against
+pypulseqpp 0.0.111 at 64 to 1000 samples, time-bandwidth 2 to 12, five kinds,
+two filters, with and without `cancel_alpha_phase`): the pulses without root
+flipping agree to 2e-11 of their peak.  A hard-pulse Bloch simulation of each
+kind gives the profile asked for (4 ms, time-bandwidth 8, ripples 1 %):
+
+| Pulse | In the band | Outside |
+| --- | --- | --- |
+| small tip, 20 degrees | transverse within 0.007 of sin(20 degrees) | below 0.002 |
+| excitation, 90 degrees | transverse 0.997 to 1.000 | below 0.012 |
+| spin echo, 180 degrees | refocused fraction above 0.98 | below 0.005 |
+| inversion | Mz below -0.97 | Mz above 0.99 |
+
+Root flipping (Sharma, Lustig and Grissom, MRM 75:227, 2016) spreads the
+pulse's energy in time by reflecting roots of the filter, which keeps the
+magnitude of the profile and gives up its phase.  The same 4 ms pulses on a
+4 µs raster, peak B1 without and with it (cloud CPU, 4 threads):
+
+| Time-bandwidth | Spin echo | Inversion | Excitation | Design time with root flip |
+| --- | --- | --- | --- | --- |
+| 4 | 22.4 to 18.3 µT | 21.8 to 18.7 µT | 6.2 to 6.3 µT | 0.1 s |
+| 8 | 46.9 to 19.2 µT | 49.0 to 19.9 µT | 12.7 to 7.6 µT | 0.1 to 0.2 s |
+| 12 | 70.2 to 22.8 µT | 74.0 to 24.2 µT | 19.3 to 9.4 µT | 0.3 to 0.65 s |
+
+The RMS B1 changes by 12 % at most, so root flipping answers a peak B1
+limit, not a SAR limit.  A design without it takes 25 to 35 ms; designs are cached
+by their arguments.
+
+Not here yet: SAR over the sliding windows of a whole sequence (pypulseqpp's
+`check_sar` over 10 s and 6 minutes), the equiripple filters, and the other
+pulse families (gSlider, Hadamard, B1-selective, adiabatic, parallel
+transmit).
+
 ## Where the time goes, and what a compiler could do
 
 One design of the 16-arm spiral of the benchmark (8.3 ms, 832 samples;

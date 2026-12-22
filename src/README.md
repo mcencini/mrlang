@@ -309,5 +309,22 @@ nerve model, 10 to 55 % where forbidden bands apply, in seconds.
 ADC (samples times dwell, on the ADC raster) cover the wanted section of the
 path exactly, and returns where each sample is taken.  `lobe` is the shortest
 lobe of free shape with given moments (area, first, second) under the same
-limits: the problem GrOpt solves, written from its paper.  The models predict; the
-scanner's own checks decide.  See `docs/design/gradient-design.md`.
+limits: the problem GrOpt solves, written from its paper.
+
+For pulses, in tesla:
+
+```python
+b1 = mr.design.slr(math.pi, duration=4e-3, dt=4e-6, time_bandwidth=8.0,
+                   kind="se", root_flip=True)        # 19 uT at its peak, 47 without
+cost = mr.design.rf_power(b1, 4e-6, duration=tr)     # .energy .peak_power .rms
+local = mr.design.sar(b1, vops, 4e-6, drive_per_tesla=k, shim=w).local
+```
+
+`slr` is pypulseqpp's Shinnar-Le Roux design (after SigPy): small-tip,
+excitation, spin-echo, inversion and saturation pulses with a least-squares
+or windowed-sinc profile, and root flipping for a lower peak.  `rf_power` and
+`sar` (virtual observation points) are pypulseqpp's checks as PyTorch
+functions, differentiable by the pulse and the shim.
+
+The models predict; the scanner's own checks decide.  See
+`docs/design/gradient-design.md`.

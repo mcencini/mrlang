@@ -898,3 +898,192 @@ def test_what_is_not_a_sar_model():
     # Single precision in, single precision out.
     single = mr.design.sar(b1.to(torch.complex64), model, 1e-6, drive_per_tesla=1.0)
     assert single.local.dtype == torch.float32
+
+
+def spinors(b1, dt, freqs):
+    """What a pulse does to spins at the frequencies `freqs` (Hz), by the
+    hard-pulse approximation: the Cayley-Klein parameters (alpha, beta)."""
+    alpha = torch.ones(len(freqs), dtype=torch.complex128)
+    beta = torch.zeros_like(alpha)
+    half = torch.exp(-1j * math.pi * freqs * dt / 2.0)
+    for sample in b1.to(torch.complex128).tolist():
+        size = abs(sample)
+        turn = 2.0 * math.pi * mr.design.GAMMA * size * dt
+        axis = sample / size if size > 0.0 else 0.0
+        c, s = math.cos(turn / 2.0), -1j * axis * math.sin(turn / 2.0)
+        alpha, beta = alpha * half, beta * half.conj()
+        alpha, beta = c * alpha - s.conjugate() * beta, s * alpha + c * beta
+        alpha, beta = alpha * half, beta * half.conj()
+    return alpha, beta
+
+
+def slice_of(kind, flip, **options):
+    """A pulse of 4 ms selecting 2 kHz, and the frequencies inside and outside
+    its band once the transition is left out."""
+    duration, dt, time_bandwidth = 4e-3, 4e-6, 8.0
+    b1 = mr.design.slr(
+        flip,
+        duration=duration,
+        dt=dt,
+        time_bandwidth=time_bandwidth,
+        kind=kind,
+        **options,
+    )
+    band = time_bandwidth / duration
+    freqs = torch.linspace(-3.0 * band, 3.0 * band, 601, dtype=torch.float64)
+    alpha, beta = spinors(b1, dt, freqs)
+    return b1, alpha, beta, freqs.abs() < 0.35 * band, freqs.abs() > 0.75 * band
+
+
+def test_slr_small_tip_pulse_selects_its_band():
+    flip = math.radians(20.0)
+    b1, alpha, beta, inside, outside = slice_of("st", flip)
+    assert b1.shape == (1000,) and b1.dtype == torch.complex128
+    # The area is the flip.
+    area = 2.0 * math.pi * mr.design.GAMMA * float(b1.sum().abs()) * 4e-6
+    assert area == pytest.approx(flip, rel=1e-12)
+    transverse = (2.0 * alpha.conj() * beta).abs()
+    assert float((transverse[inside] - math.sin(flip)).abs().max()) < 0.01
+    assert float(transverse[outside].max()) < 0.005
+
+
+@pytest.mark.parametrize("filter", ["ls", "ms"])
+def test_slr_excitation_tips_its_band_and_leaves_the_rest(filter):
+    b1, alpha, beta, inside, outside = slice_of("ex", math.pi / 2.0, filter=filter)
+    transverse = (2.0 * alpha.conj() * beta).abs()
+    assert float(transverse[inside].min()) > 0.99
+    assert float(transverse[outside].max()) < 0.02
+    longitudinal = alpha.abs() ** 2 - beta.abs() ** 2
+    assert float(longitudinal[outside].min()) > 0.999
+
+
+def test_slr_refocusing_and_inversion():
+    b1, alpha, beta, inside, outside = slice_of("se", math.pi)
+    refocused = (beta**2).abs()
+    assert float(refocused[inside].min()) > 0.98
+    assert float(refocused[outside].max()) < 0.01
+    b1, alpha, beta, inside, outside = slice_of("inv", math.pi)
+    longitudinal = alpha.abs() ** 2 - beta.abs() ** 2
+    assert float(longitudinal[inside].max()) < -0.97
+    assert float(longitudinal[outside].min()) > 0.99
+
+
+def test_slr_root_flip_keeps_the_profile_and_lowers_the_peak():
+    plain, _, beta, inside, outside = slice_of("se", math.pi)
+    flipped, _, turned, _, _ = slice_of("se", math.pi, root_flip=True)
+    # 46.9 against 19.2 uT here.
+    assert float(flipped.abs().max()) < 0.45 * float(plain.abs().max())
+    refocused = (turned**2).abs()
+    assert float(refocused[inside].min()) > 0.98
+    assert float(refocused[outside].max()) < 0.01
+    # The energy barely moves: the peak is spread, not removed.
+    before = mr.design.rf_power(plain, 4e-6)
+    after = mr.design.rf_power(flipped, 4e-6)
+    assert 0.7 < float(after.energy / before.energy) < 1.05
+    assert float(after.peak_power) < 0.2 * float(before.peak_power)
+    # Twice the same pulse, bit for bit, whatever the threads did.
+    again, *_ = slice_of("se", math.pi, root_flip=True)
+    assert torch.equal(flipped, again)
+
+
+def test_slr_scales_with_the_flip_and_takes_a_precision():
+    whole = mr.design.slr(
+        math.pi, duration=2e-3, dt=4e-6, kind="inv", root_flip=True, time_bandwidth=6.0
+    )
+    part = mr.design.slr(
+        0.8 * math.pi,
+        duration=2e-3,
+        dt=4e-6,
+        kind="inv",
+        root_flip=True,
+        time_bandwidth=6.0,
+    )
+    assert torch.allclose(part, 0.8 * whole, rtol=1e-12, atol=0.0)
+    single = mr.design.slr(0.3, duration=1e-3, dt=4e-6, dtype=torch.complex64)
+    assert single.dtype == torch.complex64 and single.shape == (250,)
+
+
+def test_slr_agrees_with_pypulseqpp():
+    pp = pytest.importorskip("pypulseqpp")
+    for kind, flip, options in (
+        ("st", 0.3, {}),
+        ("ex", math.pi / 2.0, {}),
+        ("ex", math.pi / 2.0, {"cancel_alpha_phase": True}),
+        ("se", math.pi, {"filter_type": "ms"}),
+        ("sat", math.pi / 2.0, {"passband_ripple": 0.02, "stopband_ripple": 0.002}),
+    ):
+        event = pp.make_slr_pulse(
+            flip,
+            duration=3e-3,
+            dwell=4e-6,
+            time_bw_product=6.0,
+            pulse_type=kind,
+            **options,
+        )
+        ours = dict(options)
+        if "filter_type" in ours:
+            ours["filter"] = ours.pop("filter_type")
+        b1 = mr.design.slr(
+            flip, duration=3e-3, dt=4e-6, time_bandwidth=6.0, kind=kind, **ours
+        )
+        theirs = torch.as_tensor(event.signal) / mr.design.GAMMA
+        assert float((b1 - theirs).abs().max() / theirs.abs().max()) < 1e-9
+    # Root flipping: patterns whose peaks differ by rounding are a tie, which
+    # the two break differently, so the peaks agree and the pulses may not.
+    for kind, flip in (("se", math.pi), ("inv", math.pi), ("ex", math.pi / 2.0)):
+        event = pp.make_slr_pulse(
+            flip,
+            duration=3e-3,
+            dwell=4e-6,
+            time_bw_product=8.0,
+            pulse_type=kind,
+            root_flip=True,
+        )
+        b1 = mr.design.slr(
+            flip,
+            duration=3e-3,
+            dt=4e-6,
+            time_bandwidth=8.0,
+            kind=kind,
+            root_flip=True,
+        )
+        theirs = float(torch.as_tensor(event.signal).abs().max()) / mr.design.GAMMA
+        assert float(b1.abs().max()) == pytest.approx(theirs, rel=1e-8)
+
+
+def test_slr_least_squares_filter_is_scipys():
+    signal = pytest.importorskip("scipy.signal")
+    from mrlang import _slr
+
+    for taps, edges, weight in (
+        (65, [0.0, 0.2, 0.3, 1.0], [1.0, 10.0]),
+        (129, [0.0, 0.05, 0.08, 1.0], [1.0, 1.0]),
+        (255, [0.0, 0.01, 0.02, 1.0], [3.0, 1.0]),
+    ):
+        theirs = signal.firls(taps, edges, [1.0, 1.0, 0.0, 0.0], weight=weight)
+        ours = _slr._firls_odd(taps, edges, [1.0, 1.0, 0.0, 0.0], weight)
+        assert abs(ours - theirs).max() < 1e-10 * abs(theirs).max()
+
+
+def test_what_is_not_an_slr_pulse():
+    with pytest.raises(ValueError, match="four samples"):
+        mr.design.slr(0.3, duration=10e-6, dt=4e-6)
+    with pytest.raises(ValueError, match="positive"):
+        mr.design.slr(0.3, duration=0.0)
+    with pytest.raises(ValueError, match="nominal flip"):
+        mr.design.slr(0.3, duration=2e-3, dt=4e-6, kind="st", root_flip=True)
+    with pytest.raises(ValueError, match="root flipping"):
+        mr.design.slr(
+            1.5,
+            duration=2e-3,
+            dt=4e-6,
+            kind="ex",
+            root_flip=True,
+            cancel_alpha_phase=True,
+        )
+    with pytest.raises(NotImplementedError, match="equiripple"):
+        mr.design.slr(0.3, duration=2e-3, dt=4e-6, filter="pm")
+    with pytest.raises(ValueError, match="filter"):
+        mr.design.slr(0.3, duration=2e-3, dt=4e-6, filter="other")
+    with pytest.raises(ValueError, match="wider than the band"):
+        mr.design.slr(math.pi, duration=2e-3, dt=4e-6, time_bandwidth=2.0, kind="inv")

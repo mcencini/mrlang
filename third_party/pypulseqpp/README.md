@@ -8,6 +8,10 @@ the text is in `LICENSE`. Adapted from it, at commit 24d8c96:
 | `runtime/design/pns.h` | `src/cpp/pulseq/pns.cpp` (`Safe`, `Chronaxie`, `respond_waveform`) |
 | `runtime/design/spectrum.h` | `src/cpp/pulseq/resonance.cpp`, `resonance.hpp` (what a window reads, not how a sequence is summed) |
 | `runtime/design/sweep.h` | `src/cpp/bindings/shaped_mag.cpp`, `shaped_mag.h` |
+| `runtime/design/slr.h` | `src/cpp/bindings/slr.cpp` (the root-flip search) |
+| `src/mrlang/_slr.py`, `mr.design.slr` | `src/pypulseqpp/_slr.py`, `make_slr_pulse` in `_rf_pulses.py` |
+| `mr.design.rf_power`, `mr.design.sar` | `src/pypulseqpp/_calc_rf_power.py`, `safety/_sar.py`, `src/cpp/pulseq/rf_safety.cpp` |
+| `mr.design.align_adc` | `src/pypulseqpp/sequences/_readout/_trajectories.py` |
 
 The SAFE model there follows `safe_pns_prediction` by Szczepankiewicz and
 Witzel, BSD 3-Clause: `safe_pns_prediction-BSD-3-Clause.txt`.
