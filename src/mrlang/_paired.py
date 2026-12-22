@@ -8,7 +8,10 @@ They exist for the cubic grids and numbers of coefficients the library was
 built for, against a real function; ``takes`` says whether a case is one.
 
 Measured on an RTX 4060 (4 coils, 192^3): 72 ms against 247 ms for the
-generated set kernels, the same result to 5e-7.  So they are the default
+generated set kernels, the same result to 5e-7.  The octet kernels
+(``Octet``, one coefficient, axes that need not be equal) measured 65.7 ms
+there, 40.5 against 107 ms at 128x160x192 and 1.2 against 3.4 ms at 64^3,
+so they come first where there is no basis.  So they are the default
 where they exist and their eight sets fit half of the memory budget;
 ``toeplitz="pairs"`` or ``"sets"`` decides by hand.
 """
@@ -53,6 +56,8 @@ def library():
         lib.bartorch_octet_scratch.restype = q
         lib.bartorch_octet_normal.argtypes = [p, p, p, p, p]
         lib.bartorch_octet_normal.restype = None
+        lib.mrlang_cuda_octet_length.argtypes = [q]
+        lib.mrlang_cuda_octet_length.restype = q
     return lib
 
 
@@ -62,6 +67,18 @@ def takes(spatial: tuple[int, ...], coefficients: int) -> bool:
         return False
     dims = (ctypes.c_int64 * 3)(*reversed(spatial))
     return bool(lib.bartorch_paired_takes(dims, coefficients))
+
+
+def octet_grid(spatial: tuple[int, ...]) -> tuple[int, ...] | None:
+    """The lengths the octet kernels would zero-fill an image of ``spatial``
+    to, or None where they have none long enough."""
+    lib = library()
+    if lib is None or len(spatial) != 3:
+        return None
+    if not hasattr(lib, "mrlang_cuda_octet_length"):
+        return None
+    grid = tuple(lib.mrlang_cuda_octet_length(2 * n - 1) for n in spatial)
+    return grid if all(grid) else None
 
 
 class Pairs(LinearOperator):
@@ -246,10 +263,13 @@ class Octet(LinearOperator):
 
     @property
     def _label(self) -> str:
+        grid = octet_grid(self.ishape[-3:])
+        held = 4 * math.prod(grid) / 2**20
         return (
             "bartorch's octet kernels (cuFFTDx): the image zero-filled to "
-            "twice its size, the passes along z and y taken once for all "
-            "eight sets; function real on the card, a coil at a time"
+            f"{grid}, the passes along z and y taken once for all eight "
+            f"sets; function of {held:.0f} MiB as float32 on the card, a coil "
+            "at a time"
         )
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:

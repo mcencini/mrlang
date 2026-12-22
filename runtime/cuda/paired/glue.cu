@@ -64,3 +64,16 @@ extern "C" int bartorch_finufft_spread_double(const int64_t*, int64_t, double*, 
 {
 	return 1;
 }
+
+/* The shortest length the octet kernels were compiled for that is at least
+ * `need`, or 0: what ops/octet.cu's entry_for finds, for the planner. */
+#include "octet_sizes.h"
+
+extern "C" int64_t mrlang_cuda_octet_length(int64_t need)
+{
+	int64_t best = 0;
+#define MRLANG_OCTET_LENGTH(n) if (((n) >= need) && ((0 == best) || ((n) < best))) best = (n);
+	BARTORCH_OCTET_SIZES(MRLANG_OCTET_LENGTH)
+#undef MRLANG_OCTET_LENGTH
+	return best;
+}

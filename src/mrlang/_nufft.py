@@ -628,14 +628,39 @@ class NUFFT(LinearOperator):
                 streamed = False
         # bartorch's octet kernels, by hand for now: all eight sets at once
         # for one coefficient, on a grid whose axes need not be equal.
-        octet = self.toeplitz == "octet"
-        if octet:
-            if device.type != "cuda" or len(every) != 8 or self.basis is not None:
+        # RTX 4060, 4 coils: 192^3 65.7 ms (pairs 72, sets 248); 128x160x192
+        # 40.5 ms (sets 107); 64^3 1.2 ms (sets 3.4); same result to 9e-7.
+        # So they are the default where they exist and their function, on
+        # the zero-filled grid, fits half of the budget.
+        octet = False
+        if self.toeplitz == "octet" or (
+            self.toeplitz is True and device.type == "cuda"
+        ):
+            from . import _paired, _stream
+
+            grid = (
+                _paired.octet_grid(self.spatial)
+                if device.type == "cuda" and len(every) == 8 and self.basis is None
+                else None
+            )
+            octet = grid is not None
+            if self.toeplitz == "octet" and not octet:
                 raise ValueError(
-                    "toeplitz='octet' needs a card, three axes off the grid "
-                    "and no basis"
+                    "toeplitz='octet' needs a card, three axes off the grid, "
+                    "no basis, and axes of at most half the longest length "
+                    "paired_cuda.so was built for"
                 )
-            streamed = False
+            if octet and self.toeplitz is True:
+                # The function, and what one coil's passes hold in transit.
+                need = 4 * math.prod(grid)
+                need += 8 * grid[0] * self.spatial[2] * (self.spatial[1] + grid[1])
+                settings = _stream._SETTINGS.get()
+                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+                if settings.budget is not None:
+                    budget = min(budget, settings.budget)
+                octet = need <= budget // 2
+            if octet:
+                streamed = paired = False
 
         def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(
@@ -668,7 +693,17 @@ class NUFFT(LinearOperator):
                 for i, bits in enumerate(every):
                     host[i] = restricted(T, bits)
                 del T
-                return _paired.Octet(self.ishape, host, device)
+                try:
+                    return _paired.Octet(self.ishape, host, device)
+                except RuntimeError:
+                    if self.toeplitz == "octet":
+                        raise
+                    # The card could not make them after all: the sets.
+                    self.toeplitz = "sets"
+                    try:
+                        return self._toeplitz()
+                    finally:
+                        self.toeplitz = True
             if paired:
                 held = torch.stack([restricted(T, bits) for bits in every])[:, None]
                 if self.storage is not None:
