@@ -217,3 +217,28 @@ def test_single_operators_do_not_touch_their_input(device):
         assert rel(F(x), ref) < 2e-6
         assert rel(F.H(F(x)), x) < 2e-6
         assert torch.equal(x, keep)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_cg_reconstruction(device):
+    """SENSE reconstruction by conjugate gradients: the compiled operator and
+    the PyTorch one give the same iterates, and noiseless data are recovered."""
+    g = torch.Generator().manual_seed(21)
+    nc, nx, ny = 6, 48, 40
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, nx), torch.linspace(-1, 1, ny), indexing="ij")
+    centres = torch.randn(nc, 2, generator=g)
+    maps = torch.stack([torch.exp(-((yy - c[0]) ** 2 + (xx - c[1]) ** 2)) * torch.exp(1j * (c[0] * yy + c[1] * xx))
+                        for c in centres]).to(torch.complex64).to(device)
+    truth = torch.randn(nx, ny, dtype=torch.complex64, generator=g).to(device)
+    mask = (torch.rand(nx, ny, generator=g) < 0.6).float().to(device)
+    A = sense(maps, mask)
+    y = A(truth)
+
+    ours = mr.cg(A.N, A.H(y), lam=1e-3, iters=20)
+    ref_n = lambda v: ref_adjoint(ref_forward(v, maps, mask), maps, mask)  # noqa: E731
+    theirs = mr.cg(ref_n, ref_adjoint(y, maps, mask), lam=1e-3, iters=20)
+    assert rel(ours, theirs) < 1e-3
+
+    full = sense(maps, torch.ones_like(mask))
+    recon = mr.cg(full.N, full.H(full(truth)), iters=200, tol=1e-7)
+    assert rel(recon, truth) < 1e-3
