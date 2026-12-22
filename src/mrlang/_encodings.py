@@ -12,6 +12,7 @@ import torch
 
 from ._linop import FFT, Coils, LinearOperator, Mix, Sampling
 from ._nufft import NUFFT
+from ._sampled import Sampled
 
 
 def Sense(  # noqa: N802
@@ -23,6 +24,7 @@ def Sense(  # noqa: N802
     weights: torch.Tensor | None = None,
     basis: torch.Tensor | None = None,
     storage: torch.dtype | None = None,
+    positions: torch.Tensor | None = None,
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
@@ -32,6 +34,7 @@ def Sense(  # noqa: N802
     =====================  ===============================================
     ``mask``               ``Sampling(mask) @ FFT @ Coils(maps)``
     ``mask``, ``basis``    ``Sampling(mask) @ Mix(basis) @ FFT @ Coils(maps)``
+    ``positions``          ``Sampled(positions) @ FFT @ Coils(maps)``
     ``traj``               ``NUFFT(traj) @ Coils(maps)``
     ``traj``, ``basis``    ``NUFFT(traj, basis=basis) @ Coils(maps)``
     =====================  ===============================================
@@ -48,8 +51,15 @@ def Sense(  # noqa: N802
     traj : tensor ``(*samples, ndim)``, optional
         Trajectory in grid units, as for ``NUFFT``; with a basis,
         ``(frames, *samples, ndim)``.
+    positions : integer tensor ``([frames,] shots, d)``, optional
+        The places of the grid that were sampled, as for ``Sampled``: whole
+        readouts at phase encodes, or with one index per spatial axis single
+        samples on the grid (gridded non-Cartesian data, as after iGROG).
+        The normal operator is then that of a Cartesian scan on the image's
+        own grid.
     weights : tensor broadcasting over the samples, optional
-        With ``traj``: applied on the forward, conjugated on the adjoint.
+        With ``traj`` or ``positions``: applied on the forward, conjugated on
+        the adjoint.
     basis : tensor ``(coefficients, frames)``, optional
         Temporal basis, laid out as in bartorch.  The unknowns are then
         coefficient images, and the normal operator never forms the frames.
@@ -84,9 +94,22 @@ def Sense(  # noqa: N802
                 f"a trajectory with {traj.shape[-1]} coordinates does not sample maps over {spatial}"  # noqa: E501
             )
         return NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
+    if positions is not None:
+        if mask is not None or nufft:
+            raise ValueError("positions take weights, not a mask or NUFFT options")
+        rank = len(C.oshape)
+        F = FFT(C.oshape, axes=range(rank - len(spatial), rank))
+        S = Sampled(
+            torch.as_tensor(positions).to(maps.device),
+            C.oshape,
+            ndim=len(spatial),
+            weights=weights,
+            basis=basis,
+        )
+        return S @ F @ C
     if weights is not None or nufft:
         extra = ["weights"] * (weights is not None) + sorted(nufft)
-        raise ValueError(f"{', '.join(extra)}: only for a trajectory (traj=...)")
+        raise ValueError(f"{', '.join(extra)}: only for a trajectory or positions")
     rank = len(C.oshape)
     A = FFT(C.oshape, axes=range(rank - len(spatial), rank)) @ C
     if basis is not None:

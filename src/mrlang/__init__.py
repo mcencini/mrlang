@@ -58,6 +58,7 @@ from ._runtime import (
     jit_compile_count,
     threads_attached,
 )
+from ._sampled import Sampled
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._solvers import admm, cg, fista, max_eig, soft_threshold
@@ -67,6 +68,7 @@ from ._transition import PulseShape
 
 __all__ = [
     "LinearOperator",
+    "Sampled",
     "Sense",
     "priors",
     "concatenate",

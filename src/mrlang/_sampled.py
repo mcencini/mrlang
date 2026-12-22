@@ -1,0 +1,244 @@
+"""Cartesian k-space read at a table of positions rather than under a mask.
+
+A port of bartorch's ``_CartesianSampled`` (src/bartorch/linop/_mri.py) and of
+the kernel it builds in src/csrc/ops/grid.c (``grid_kernel``,
+``grid_compress``, ``points_host_normal``): the samples are a list, nothing
+the size of the grid is held for them, and the normal operator never looks at
+the list again.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+
+import torch
+
+from ._linop import _DERIVED, Diagonal, LinearOperator, Mix
+
+
+def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
+    """Positions as int64, checked as bartorch's ``_checked_positions`` does."""
+    pos = torch.as_tensor(positions)
+    if pos.is_floating_point() or pos.is_complex():
+        raise ValueError("positions are integer indices on the grid")
+    pos = pos.to(torch.int64)
+    if pos.dim() < 2:
+        raise ValueError(f"positions are ([frames,] shots, d), not {tuple(pos.shape)}")
+    lead = tuple(pos.shape[:-2])
+    if frames is None and lead:
+        raise ValueError(f"positions over frames {lead} need a basis to contract them")
+    if frames is not None and lead != (frames,):
+        raise ValueError(f"positions over frames {lead}, and a basis of {frames}")
+    d = int(pos.shape[-1])
+    if not 1 <= d <= len(spatial):
+        raise ValueError(f"positions of {d} indices, for a grid of {spatial}")
+    padding = (pos == -1).all(-1)
+    sizes = torch.tensor(spatial[:d], device=pos.device)
+    inside = ((pos >= 0) & (pos < sizes)).all(-1)
+    if not bool((padding | inside).all()):
+        raise ValueError(
+            f"a position lies outside the grid {spatial[:d]}, and is not padding"
+        )
+    return pos
+
+
+class Sampled(LinearOperator):
+    """K-space on a grid, read at the positions that were sampled.
+
+    Parameters
+    ----------
+    positions : integer tensor ``([frames,] shots, d)``
+        Indices along the first ``d`` spatial axes; a row of ``-1`` is
+        padding.  With ``d`` the number of spatial axes every position is a
+        single sample on the grid, as non-Cartesian samples are once they are
+        gridded (iGROG), and the output is ``(*batch, [frames,] shots)``.
+        With fewer -- ``(y,)`` in 2-D, ``(z, y)`` in 3-D -- each position is a
+        phase encode with its whole readout:
+        ``(*batch, [frames,] shots, x)``.
+    shape : ``(*batch, [coefficients,] *spatial)``
+        The k-space the positions index.
+    ndim : int
+        Number of spatial axes; by default the number of indices.
+    weights : tensor ``([frames,] shots)``, optional
+        Applied to the samples, conjugated on the adjoint.
+    basis : tensor ``(coefficients, frames)``, optional
+        Frame ``t`` reads ``sum_a basis[a, t] x[a]``.
+
+    ``N`` is a function on the grid, summed from the samples once: the number
+    of samples at each place (their weights squared), or with a basis the
+    upper triangle of a matrix across the coefficients, real when the basis
+    is.  ``Sampled @ FFT @ Coils`` therefore has the normal of a Cartesian
+    scan, on the image's own grid: one set, not the eight of a NUFFT.
+    """
+
+    _native = True
+    toeplitz = True
+
+    def __init__(
+        self,
+        positions: torch.Tensor,
+        shape: Sequence[int],
+        ndim: int | None = None,
+        weights: torch.Tensor | None = None,
+        basis: torch.Tensor | None = None,
+        storage: torch.dtype | None = None,
+    ) -> None:
+        shape = tuple(int(n) for n in shape)
+        d = int(torch.as_tensor(positions).shape[-1])
+        ndim = d if ndim is None else int(ndim)
+        if basis is not None and basis.dim() != 2:
+            raise ValueError(
+                f"a basis is (coefficients, frames), not {tuple(basis.shape)}"
+            )
+        lead = len(shape) - ndim - (basis is not None)
+        if lead < 0:
+            raise ValueError(f"{shape} has no room for {ndim} spatial axes")
+        self.spatial = shape[len(shape) - ndim :]
+        frames = None if basis is None else int(basis.shape[1])
+        self.positions = _checked(positions, frames, self.spatial)
+        if basis is not None and shape[lead] != basis.shape[0]:
+            raise ValueError(
+                f"a basis of {basis.shape[0]} coefficients, for {shape[lead]} of them"
+            )
+        if weights is not None and tuple(weights.shape) != tuple(
+            self.positions.shape[:-1]
+        ):
+            raise ValueError(
+                f"weights of {tuple(weights.shape)}, "
+                f"for positions of {tuple(self.positions.shape)}"
+            )
+        self.weights, self.basis, self.storage = weights, basis, storage
+        self.batch, self.d = shape[:lead], d
+        self.rest = self.spatial[d:]
+        self.ishape = shape
+        self.oshape = (*self.batch, *self.positions.shape[:-1], *self.rest)
+        self.adjoint = False
+        # One index along the positions' axes, ravelled; padding reads place
+        # zero and is weighted by nothing.
+        strides = [math.prod(self.spatial[a + 1 : d]) for a in range(d)]
+        valid = (self.positions >= 0).all(-1)
+        flat = (self.positions.clamp(min=0) * torch.tensor(strides)).sum(-1)
+        w = valid.to(torch.complex64)
+        if weights is not None:
+            w = w * weights.to("cpu", torch.complex64)
+        self._flat, self._w = flat.reshape(-1).cpu(), w.cpu()
+        self._on: dict = {}
+
+    @property
+    def H(self) -> LinearOperator:
+        if "_H" not in self.__dict__:
+            other = object.__new__(type(self))
+            other.__dict__.update(
+                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+            )
+            other.adjoint = not self.adjoint
+            other.ishape, other.oshape = self.oshape, self.ishape
+            other._H = self
+            self._H = other
+        return self._H
+
+    def _here(self, device):
+        if device not in self._on:
+            B = None if self.basis is None else self.basis.to(device, torch.complex64)
+            self._on[device] = (self._flat.to(device), self._w.to(device), B)
+        return self._on[device]
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        flat, w, B = self._here(x.device)
+        nb, places = len(self.batch), math.prod(self.spatial[: self.d])
+        table = tuple(self.positions.shape[:-1])  # ([frames,] shots)
+        w = w.reshape(*table, *(1,) * len(self.rest))
+        if not self.adjoint:
+            out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+            if B is None:
+                grid = x.reshape(*self.batch, places, *self.rest)
+                out.copy_(grid.index_select(nb, flat).reshape(self.oshape))
+            else:
+                # A coefficient at a time: nothing of coefficients x frames x
+                # shots is made.
+                out.zero_()
+                grid = x.reshape(*self.batch, B.shape[0], places, *self.rest)
+                lift = (-1, *(1,) * (len(table) - 1 + len(self.rest)))
+                for a in range(B.shape[0]):
+                    picked = grid.select(nb, a).index_select(nb, flat)
+                    out.addcmul_(picked.reshape(self.oshape), B[a].reshape(lift))
+            return out.mul_(w)
+        y = x * w.conj()
+        if B is None:
+            grid = torch.zeros(
+                (*self.batch, places, *self.rest), dtype=x.dtype, device=x.device
+            )
+            grid.index_add_(nb, flat, y.reshape(*self.batch, -1, *self.rest))
+            return grid.reshape(self.oshape)
+        grid = torch.zeros(
+            (*self.batch, B.shape[0], places, *self.rest),
+            dtype=x.dtype,
+            device=x.device,
+        )
+        lift = (-1, *(1,) * (len(table) - 1 + len(self.rest)))
+        for a in range(B.shape[0]):
+            part = (y * B[a].conj().reshape(lift)).reshape(*self.batch, -1, *self.rest)
+            grid.select(nb, a).index_add_(nb, flat, part)
+        return grid.reshape(self.oshape)
+
+    @property
+    def N(self) -> LinearOperator:
+        """The function of the grid this reading has as its normal: bartorch's
+        ``grid_kernel`` summed from the samples, kept as ``grid_compress``
+        keeps it (the upper triangle, and real where the basis is)."""
+        from ._linop import pack_upper
+        from ._nufft import _basis_is_real
+
+        fwd = self.H if self.adjoint else self
+        if "_N" not in fwd.__dict__:
+            places = math.prod(fwd.spatial[: fwd.d])
+            energy = (fwd._w.real**2 + fwd._w.imag**2).to(torch.float64)
+            kshape = (*fwd.spatial[: fwd.d], *(1,) * len(fwd.rest))
+            device = fwd.positions.device
+            if fwd.basis is None:
+                K = torch.zeros(places, dtype=torch.float64)
+                K.index_add_(0, fwd._flat, energy.reshape(-1))
+                K = K.to(torch.float32).reshape(kshape).to(device)
+                fwd._N = Diagonal(K, fwd.ishape)
+            else:
+                B = fwd.basis.detach().to("cpu", torch.complex128)
+                real = _basis_is_real(fwd.basis)
+                R = B.shape[0]
+                K = torch.zeros((R, R, places), dtype=torch.complex128)
+                for i in range(R):
+                    for j in range(i, R):
+                        pair = (B[i].conj() * B[j])[:, None] * energy
+                        K[i, j].index_add_(0, fwd._flat, pair.reshape(-1))
+                # mri.mix reads a matrix per place and does not broadcast yet,
+                # so with whole readouts the plane is repeated along them;
+                # bartorch keeps the plane alone (grid.c, ``varying``).
+                K = pack_upper(K).reshape(-1, *kshape)
+                K = K.expand(-1, *fwd.spatial).contiguous()
+                K = (K.real.to(torch.float32) if real else K.to(torch.complex64)).to(
+                    device
+                )
+                fwd._N = Mix(
+                    K,
+                    fwd.ishape,
+                    axis=len(fwd.batch),
+                    packed=True,
+                    storage=fwd.storage if real else None,
+                )
+        return fwd._N
+
+    @property
+    def _label(self) -> str:
+        shots = math.prod(self.positions.shape[:-1])
+        what = (
+            "single samples on the grid"
+            if not self.rest
+            else "phase encodes with their readouts"
+        )
+        return (
+            f"{shots} {what}; normal by one function on the grid "
+            f"{self.spatial[: self.d]}, no samples at run time"
+        )
+
+    def _name(self) -> str:
+        return f"Sampled{'.H' if self.adjoint else ''}"

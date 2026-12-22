@@ -135,3 +135,22 @@ The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
   NumPy), call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.
+
+## Samples that lie on the grid
+
+`mr.Sampled` (`src/mrlang/_sampled.py`) reads k-space at a table of positions:
+phase encodes with their whole readouts, or single samples on the grid, which
+is what non-Cartesian samples are after iGROG.  It is a port of bartorch's
+`_CartesianSampled` (`src/bartorch/linop/_mri.py`) and of `grid_kernel`,
+`grid_compress` and `points_host_normal` in `src/csrc/ops/grid.c`.  Its normal
+is one function on the image's own grid, summed from the samples once (their
+count at each place, or with a basis the packed upper triangle across the
+coefficients, real when the basis is): one set, where a NUFFT's Toeplitz
+normal has eight in 3-D.  `mr.Sense(maps, positions=...)` builds it.
+
+Not carried over yet: bartorch keeps the function only at the places some
+sample reaches (bit mask and prefix counts), transforms only the axes the
+positions vary along, and gathers and scatters inside the coil loop in C; here
+the gather and scatter are PyTorch index calls and the function is stored over
+the whole grid.
+
