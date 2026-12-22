@@ -1,15 +1,13 @@
 # ruff: noqa: B023, E402, E501, F821, UP038
 """Denoisers on a card: fused norms, precision, CUDA graphs, volumes, training.
 
-    PYTHONPATH=. python tests/bench_denoiser.py [steps] [nets] [volume] [train] [solver]
-    [learned]
+    PYTHONPATH=. python tests/bench_denoiser.py [steps] [nets] [volume] [train] [learned]
 
 Every line has the time (median, and the range) and the peak of PyTorch's memory
 above what was held before.  With MRI2QMAP naming a checkout's ``src``, the
 MRI2Qmap teacher is measured too (random weights cost the same).
 """
 
-import contextlib
 import gc
 import os
 import sys
@@ -154,8 +152,13 @@ def nets():
                 if batch == 1:
                     ways["float16, fused"] = {"dtype": torch.float16}
                     ways["float32"] = {"fuse": False, "dtype": None}
+                ways["bfloat16, fused, channels last"] = {"channels_last": True}
                 for way, options in ways.items():
-                    options = {"dtype": HALF if CARD else None, **options}
+                    options = {
+                        "dtype": HALF if CARD else None,
+                        "graphs": False,
+                        **options,
+                    }
                     D = mr.Denoiser(
                         net,
                         patch,
@@ -215,15 +218,12 @@ def volume():
     net = mr.nets.UNet(2, noise=True)
     for what, options in (
         ("planned", {}),
-        ("1 patch per pass", {"batch": 1}),
         ("4 patches per pass", {"batch": 4}),
-        ("planned, graphs", {"graphs": True}),
-        ("patches of 32, 1 per pass", {"patch": 32, "batch": 1}),
-        (
-            "patches of 32, 1 per pass, graphs",
-            {"patch": 32, "batch": 1, "graphs": True},
-        ),
+        ("planned, channels last", {"channels_last": True}),
         ("patches of 32, planned", {"patch": 32}),
+        ("patches of 32, no graphs", {"patch": 32, "graphs": False}),
+        ("patches of 16, planned", {"patch": 16}),
+        ("patches of 16, no graphs", {"patch": 16, "graphs": False}),
         ("not fused", {"fuse": False}),
     ):
         D = mr.Denoiser(net, **options)
@@ -236,6 +236,16 @@ def volume():
             )
         if what.endswith("planned"):
             print(D.plan(x))
+    slices = torch.randn(1, 256, 256, dtype=torch.complex64, device=DEVICE)
+    net = mr.nets.UNet(2, spatial=2, noise=True)
+    for what, options in (("planned", {}), ("no graphs", {"graphs": False})):
+        D = mr.Denoiser(net, None, spatial=2, **options)
+        with torch.no_grad():
+            show(
+                f"one 256^2 image on the card, 2-D UNet, {what}",
+                lambda: D(slices, 0.1),
+                warm=8,
+            )
 
 
 def train():
@@ -264,52 +274,6 @@ def train():
                 torch.cuda.empty_cache()
 
 
-def solver():
-    """Whether the solver loops would gain from CUDA graphs."""
-    if not CARD:
-        return
-    for shape, coils in (
-        ((64, 64), 8),
-        ((128, 128), 8),
-        ((256, 256), 8),
-        ((64, 64, 64), 8),
-    ):
-        maps = torch.randn(coils, *shape, dtype=torch.complex64, device=DEVICE)
-        A = mr.Sense(
-            maps / maps.abs().square().sum(0).sqrt(),
-            mask=torch.rand(shape, device=DEVICE) > 0.6,
-        )
-        b = torch.randn(shape, dtype=torch.complex64, device=DEVICE)
-        prior = mr.priors.TotalVariation((-2, -1), 0.01)
-        for name, run in (
-            ("cg, 10 steps", lambda: mr.cg(A.N, b, lam=0.1, iters=10, tol=0)),
-            (
-                "admm, 10 steps, TV",
-                lambda: mr.admm(A.N, b, prior, iters=10, cg_iters=5, cg_tol=0),
-            ),
-        ):
-            with torch.no_grad():
-                what = f"{name}, {coils} x {'x'.join(map(str, shape))}"
-                show(what, run, seconds=0.3)
-                want = run().clone()
-                try:
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph):
-                        out = run()
-                    show(f"  from a CUDA graph, {what}", graph.replay, seconds=0.3)
-                    print(
-                        f"    differs by {float((out - want).norm() / want.norm()):.1e}",
-                        flush=True,
-                    )
-                except Exception as error:  # a finding too
-                    print(
-                        f"  no CUDA graph: {type(error).__name__}: {str(error)[:200]}",
-                        flush=True,
-                    )
-                    with contextlib.suppress(Exception):
-                        sync()
-
-
 def learned():
     """The two networks with published MRI weights, on one volume."""
     n = 192 if CARD else 48
@@ -332,7 +296,7 @@ def learned():
 
 if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name() if CARD else "CPU")
-    chosen = sys.argv[1:] or ["steps", "nets", "volume", "train", "solver", "learned"]
+    chosen = sys.argv[1:] or ["steps", "nets", "volume", "train", "learned"]
     for part in chosen:
         print(f"--- {part}", flush=True)
         start = time.perf_counter()

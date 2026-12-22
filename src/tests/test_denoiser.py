@@ -7,7 +7,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.nn.functional as F
-from mrlang import _networks
+from mrlang import _denoiser, _networks
 from mrlang._runtime import network_library
 from test_algebra import DEVICES, cplx, rel
 from torch import nn
@@ -19,6 +19,12 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA de
 def _built():
     if network_library("cpu") is None:
         pytest.skip("the module is not built: tools/build_modules.py")
+
+
+@pytest.fixture(autouse=True)
+def _exact_convolutions(monkeypatch):
+    """cuDNN rounds float32 convolutions to TF32 (three digits) by default."""
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
 
 
 def seeded(make, *args, **kwargs):
@@ -607,3 +613,77 @@ def test_against_bartorch(scale):
         # Whitening divides by eigenvalues, theirs summed in float32.
         assert rel(D(x, 0.1), net(x, 0.1)) < (1e-5 if scale == "peak" else 1e-3)
     assert math.isfinite(float(D(x, 0.1).detach().abs().sum()))
+
+
+# --- how passes are launched -------------------------------------------------------
+
+
+def test_more_patches_and_graphs_only_where_the_card_waits():
+    shape = (2, 8, 8, 8)
+    D = mr.Denoiser(nn.Identity(), 8, device="cpu")
+    busy = [D._paced(shape, False, D.net) for _ in range(20)]
+    assert not any(busy) and D._pace[shape].batch == 1 and not D._pace[shape].graph
+    # A single idle pass says nothing, nor do the first two.
+    D = mr.Denoiser(nn.Identity(), 8, device="cpu")
+    waits = [True, True, True, False, True, True]
+    assert [D._paced(shape, w, D.net) for w in waits] == 5 * [False] + [True]
+    assert D._pace[shape].graph and D._pace[shape].batch == 1
+    # Still waiting: more at once, until the most.
+    for _ in range(100):
+        D._paced(shape, True, D.net)
+    assert D._pace[shape].batch == _denoiser._MOST_AT_ONCE
+    # Neither where the caller has decided.
+    D = mr.Denoiser(nn.Identity(), 8, device="cpu", batch=2, graphs=False)
+    assert not any(D._paced(shape, True, D.net) for _ in range(20))
+    assert D._pace[shape].batch == 1 and not D._pace[shape].graph
+
+
+class Host(nn.Module):
+    """Copies from host memory in every pass, which a CUDA graph cannot."""
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(*[nn.Conv3d(2, 2, 3, padding=1) for _ in range(20)])
+
+    def forward(self, x):
+        return self.net(x) * torch.arange(1.0, 3.0).to(x.device)[:, None, None, None]
+
+
+@CUDA
+@pytest.mark.parametrize("home", ["cpu", "cuda"])
+@pytest.mark.parametrize("recordable", [True, False])
+def test_graphs_by_themselves(home, recordable):
+    whole = seeded(Host)
+    net = whole if not recordable else whole.net
+    x = cplx(48, 40, 40, seed=3).to(home)
+    options = {"patch": 8, "dtype": None, "randshift": False}
+    want = mr.Denoiser(net, graphs=False, batch=1, **options)(x)
+    D = mr.Denoiser(net, **options)
+    with torch.no_grad():
+        for _ in range(3):
+            assert rel(D(x), want) < 1e-5
+        (pace,) = D._pace.values()
+        assert pace.graph is recordable and pace.can_record is recordable
+        print(pace.batch, D.plan(x))
+        for p in net.parameters():  # a kept graph sees new weights
+            p.mul_(1.1)
+        want = mr.Denoiser(net, graphs=False, batch=1, **options)(x)
+        assert rel(D(x), want) < 1e-5
+        assert (D._recorded is not None) is recordable
+        D.release()
+        assert D._recorded is None
+
+
+@CUDA
+@pytest.mark.parametrize("spatial", [2, 3])
+def test_channels_last_is_the_same(spatial):
+    net = mr.nets.UNet(2, spatial=spatial, widths=(8, 16), groups=4, noise=True)
+    nn.init.normal_(net.tail.space.weight, std=0.1)
+    x = cplx(*(24, 16, 16)[:spatial], seed=4)
+    a, b = (
+        mr.Denoiser(net, 8, spatial=spatial, dtype=None, channels_last=last, seed=2)(
+            x, 0.1
+        )
+        for last in (False, True)
+    )
+    assert rel(a, b) < 1e-4
