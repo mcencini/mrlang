@@ -33,6 +33,19 @@ def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
     )
 
 
+class Later:
+    """A weight that is made when a kernel first needs it, not when the
+    operator is described (maps kept as k-space kernels)."""
+
+    def __init__(self, make) -> None:
+        self.make = make
+
+
+def resolved(w):
+    """A kernel argument as it is passed: a :class:`Later` made now."""
+    return w.make() if isinstance(w, Later) else w
+
+
 class Emitter:
     """Collects the MLIR lines of one operator and the weights it refers to."""
 
@@ -285,8 +298,13 @@ class Multiply(LinearOperator):
     def _emit(self, e: Emitter) -> str:
         attr = " {pairs}" if self.pairs else ""
         return e.emit(
-            f"mri.multiply {e.weight(self.weights, self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
+            f"mri.multiply {e.weight(self._argument(), self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
         )
+
+    def _argument(self):
+        """What stands for the weights in a kernel's argument list: the
+        tensor, or a :class:`Later` that makes it when a kernel first runs."""
+        return self.weights
 
 
 class Diagonal(Multiply):

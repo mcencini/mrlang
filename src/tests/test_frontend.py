@@ -1416,3 +1416,47 @@ def test_toeplitz_sets_streamed_from_host_memory(kind, shape):
         lean._stream_sets = True
         assert lean.N.host.dtype == torch.bfloat16
         assert rel(lean.N(x), G.H(G(x))) < 1e-2
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(32, 24), (12, 16, 10), (9, 7)])
+@pytest.mark.parametrize("series", [False, True])
+def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
+    """bartorch's kernels=True (fetch_slab, src/csrc/ops/sense.c), after
+    riesling: the bank is a few samples a coil, and a slab's maps are made
+    from its kernels when the slab runs.  Against the same maps held whole."""
+    torch.manual_seed(0)
+    nc, n = 6, len(shape)
+    k = torch.randn(nc, *(5,) * n, dtype=torch.complex64)
+    maps = mr.kernels_to_maps(k, shape)
+    assert rel(mr.coil_kernels(maps, 5), k) < 1e-6
+    ishape = (3, *shape) if series else shape
+    C = mr.Coils(maps.to(device), ishape)
+    K = mr.CoilKernels(k, ishape)  # the kernels stay in host memory
+    F = mr.FFT(C.oshape, axes=tuple(range(len(C.oshape) - n, len(C.oshape))))
+    S = mr.Sampling((torch.rand(*shape) > 0.5).float().to(device), C.oshape)
+    E, Ek = S @ F @ C, S @ F @ K
+    x = torch.randn(*ishape, dtype=torch.complex64, device=device)
+    y = E(x)
+    for slab in (4, 1):
+        with mr.memory(slab=slab):
+            assert rel(Ek(x), y) < 1e-5
+            assert rel(Ek.H(y), E.H(y)) < 1e-5
+            assert rel(Ek.N(x), E.N(x)) < 1e-5
+            assert f"of {slab} along the leading axis of 6" in Ek.N.plan(device)
+    assert K._made is None  # nothing the size of the bank was made
+    assert sorted(size for size, _ in K._scratch) == [1, 2, 4]
+    # Whole, the maps are made once and kept.
+    with mr.memory(slab=nc):
+        assert rel(Ek.N(x), E.N(x)) < 1e-5
+    assert K._made is not None
+    # Non-Cartesian, the kernels serve the coils the transform is given.
+    traj = ((torch.rand(200, n) - 0.5) * torch.tensor(shape)).to(device)
+    A = mr.NUFFT(traj, (nc, *shape))
+    if not series:
+        K2 = mr.CoilKernels(k, shape)
+        with mr.memory(slab=2):
+            assert (
+                rel((A @ K2).N(x), (A @ mr.Coils(maps.to(device), shape)).N(x)) < 1e-4
+            )
+        assert K2._made is None
