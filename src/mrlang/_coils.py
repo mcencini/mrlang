@@ -92,8 +92,8 @@ class CoilKernels(Coils):
         ndim = kernels.dim() - 1
         if kernels.dim() < 2 or ndim > len(image_shape):
             raise ValueError(
-                f"kernels of shape {tuple(kernels.shape)} are not (coils, *size) for an "
-                f"image of shape {image_shape}"
+                f"kernels of shape {tuple(kernels.shape)} are not (coils, *size) "
+                f"for an image of shape {image_shape}"
             )
         extra = len(image_shape) - ndim
         if extra > 1:
