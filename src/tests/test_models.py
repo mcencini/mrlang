@@ -1096,6 +1096,19 @@ def double(*values):
     return [torch.as_tensor(v, dtype=torch.float64) for v in values]
 
 
+class TakingTurns(mr.MRF):
+    """The pulses take turns with two shims and none."""
+
+    def train(self):
+        t, i = super().train(), 0
+        t.shims = [torch.tensor([0.5, 0.6j]), torch.tensor([0.9, -0.3 + 0.1j])]
+        for at, e in enumerate(t.events):
+            if e[0] == "pulse":
+                t.events[at] = (*e[:6], (0, 1, None)[i % 3])
+                i += 1
+        return t
+
+
 def design(name):
     """A sequence as a function of its numbers, and the numbers."""
     flips = 5 + 55 * torch.rand(40, generator=gen(1), dtype=torch.float64)
@@ -1117,6 +1130,13 @@ def design(name):
             slices = dict(shape=lopsided(), slice_samples=3, slice_extent=1.2)
             slices |= GEOMETRY
             return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **slices)
+
+    if name == "shims":
+
+        def make(flip, phases, TR, TI, efficiency):  # noqa: F811
+            return TakingTurns(
+                flip, TR, TI, phases, inv_efficiency=efficiency, **GEOMETRY
+            )
 
     if name == "one axis":
         phases = 180.0 * (torch.arange(40) % 2)
@@ -1163,10 +1183,12 @@ def fenced(table):
 
 
 @pytest.mark.parametrize("what", WHATS)
-@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
+@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped", "shims"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_kernels_stay_inside_their_tables(device, name, what, monkeypatch):
     make, numbers = design(name)
+    if name == "shims" and what in POOLED:
+        pytest.skip("not together")
     maps = {k: v.to(device) for k, v in tissue_with(what, 21).items()}
     wrt = ("T1", "T2", "B1")
 
@@ -1188,10 +1210,12 @@ def test_kernels_stay_inside_their_tables(device, name, what, monkeypatch):
 
 @pytest.mark.parametrize("order", ["signal", "derivatives"])
 @pytest.mark.parametrize("what", WHATS)
-@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
+@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped", "shims"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_gradients_by_the_sequence(device, name, what, order):
     make, numbers = design(name)
+    if name == "shims" and what in POOLED:
+        pytest.skip("not together")
     n = 21
     maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
     wrt, scale = ("T1", "T2", "B1"), [1.0, 1e3, 1e2, 1.0]
@@ -1684,6 +1708,171 @@ def test_a_voxel_at_rest_has_no_slope_by_inflow(device):
     out = mr.MRF(flips, 12.0, **geometry)(**at, velocity=v)
     out.real.sum().backward()
     assert abs(float(v.grad)) < 1e-3
+
+
+# --- transmit arrays --------------------------------------------------------------
+
+
+def array_of(n, channels=3, seed=7):
+    """The complex fields of a transmit array over ``n`` voxels."""
+    g = gen(seed)
+    size = 0.3 + 0.5 * torch.rand((channels, n), generator=g)
+    return torch.polar(size, 6.0 * torch.rand((channels, n), generator=g))
+
+
+SHIMS = (
+    torch.tensor([0.9, 0.5j, -0.4 + 0.3j]),
+    torch.tensor([0.2 - 0.6j, 0.8, 0.5]),
+)
+
+
+def shimmed(shims, repetitions=1, shape=None, pulses=12, **how):
+    """Pulses that take turns with the shims."""
+    t = mr.Train().invert(0.9).wait(15e-3)
+    for i in range(pulses):
+        flip, phase = 0.2 + 0.07 * i, 0.4 * i * i
+        t.pulse(flip, phase, shape, shims[i % len(shims)]).sample(phase)
+        t.wait(9e-3).dephase(1)
+    return mr.EPGSequence(t, repetitions=repetitions, **how)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [None, HANN])
+@pytest.mark.parametrize("count", [1, 2])
+def test_blochsim_gives_the_same_transmit_array(count, shape, device):
+    blochsim = pytest.importorskip("blochsim")
+    operators = pytest.importorskip("blochsim.operators")
+    rf = {} if shape is None else dict(waveform=shape.waveform, dwell_s=shape.dwell_s)
+
+    class Theirs(blochsim.EPGModel):
+        states = 10
+
+        def layout(self):
+            for i in range(12):
+                flip, phase = 0.2 + 0.07 * i, 0.4 * i * i
+                yield operators.Excitation(flip, phase, shim=SHIMS[i % count], **rf)
+                yield operators.Sample(phase)
+                yield operators.Wait(9e-3)
+                yield operators.ShiftOrder()
+
+    n = 21
+    T1, T2, _ = tissue(n)
+    maps = {"T1": T1, "T2": T2, "B0": torch.linspace(-40, 60, n)}
+    fields = array_of(n)
+    want = Theirs()(**maps, B1=fields.abs(), B1phase=fields.angle())
+    t = mr.Train()
+    for i in range(12):
+        flip, phase = 0.2 + 0.07 * i, 0.4 * i * i
+        t.pulse(flip, phase, shape, SHIMS[i % count]).sample(phase)
+        t.wait(9e-3).dephase(1)
+    on = {k: v.to(device) for k, v in maps.items()}
+    got = mr.EPGSequence(t)(**on, transmit=fields.to(device)).cpu()
+    assert rel(got, want.reshape(n, -1).T) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("more", [(), ("D", "velocity"), ("T2prime",)])
+def test_each_voxel_of_a_shimmed_train_is_a_train_of_its_own(more, device):
+    """What the shims do to a voxel, written into flips and phases."""
+    n, fields = 5, array_of(5)
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2, "B1": B1, "B0": torch.linspace(-40, 60, n)}
+    if "D" in more:
+        maps |= {
+            "D": torch.linspace(0.5, 3, n),
+            "velocity": torch.linspace(-0.1, 0.2, n),
+        }
+    if "T2prime" in more:
+        maps["T2prime"] = torch.linspace(20, 80, n)
+    how = dict(crusher_dephasing_rad=4.0, voxel_size_m=2e-3)
+    drives = torch.stack(SHIMS) @ fields  # (shims, voxels)
+    want = []
+    for v in range(n):
+        t = mr.Train().invert(0.9).wait(15e-3)
+        for i in range(12):
+            d, phase = drives[i % 2, v], 0.4 * i * i
+            flip = float((0.2 + 0.07 * i) * d.abs())
+            t.pulse(flip, phase + float(d.angle())).sample(phase)
+            t.wait(9e-3).dephase(1)
+        want.append(
+            mr.EPGSequence(t, **how)(**{k: x[v : v + 1] for k, x in maps.items()})
+        )
+    on = {k: x.to(device) for k, x in maps.items()}
+    got = shimmed(SHIMS, **how)(**on, transmit=fields.to(device)).cpu()
+    assert rel(got, torch.cat(want, 1)) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("repetitions", [1, "auto"])
+@pytest.mark.parametrize("count", [1, 2])
+def test_gradients_by_shims_and_fields(count, repetitions, device):
+    n = 9
+    T1, T2, B1 = (x.to(device) for x in tissue(n))
+    fields = array_of(n).to(device).to(torch.complex128)
+    shims = [s.to(torch.complex128) for s in SHIMS[:count]]
+    ways = [torch.randn(3, dtype=torch.complex128, generator=gen(i)) for i in range(2)]
+    around = torch.randn((3, n), dtype=torch.complex128, generator=gen(5)).to(device)
+
+    def loss(shims, fields, names=("T1",)):
+        sequence = shimmed(shims, repetitions)
+        y = sequence.derivatives(*names, T1=T1, T2=T2, B1=B1, transmit=fields)
+        v = torch.randn(y.shape, dtype=torch.complex128, generator=gen(4)).to(device)
+        v[1:] *= 1e3
+        return (y.to(torch.complex128) * v.conj()).real.sum()
+
+    leaves = [s.clone().requires_grad_() for s in shims]
+    held = fields.clone().requires_grad_()
+    loss(leaves, held).backward()
+    h = 1e-2
+
+    def slope(f):
+        return (8 * (f(h) - f(-h)) - f(2 * h) + f(-2 * h)) / (12 * h)
+
+    pairs = list(zip(shims, ways, strict=False))
+    want = slope(lambda s: float(loss([x + s * d for x, d in pairs], fields)))
+    got = sum(
+        float((x.grad.conj() * d).sum().real)
+        for x, (_, d) in zip(leaves, pairs, strict=True)
+    )
+    assert got == pytest.approx(want, rel=3e-3)
+    want = slope(lambda s: float(loss(shims, fields + s * around)))
+    assert float((held.grad.conj() * around).sum().real) == pytest.approx(
+        want, rel=3e-3
+    )
+
+
+def test_an_operator_with_a_transmit_array():
+    """Its derivative by B1 is by what multiplies the array's field."""
+    n, fields = 9, array_of(9)
+    T1, T2, B1 = tissue(n)
+    for shims in (SHIMS, SHIMS[:1]):
+        sequence = shimmed(shims)
+        whole = sequence(T1, T2, B1=B1, transmit=fields)
+        M = sequence.operator((n,), "T1", "T2", known={"B1": B1, "transmit": fields})
+        assert rel(M(M.initial(1.0, T1=T1, T2=T2)), whole) < 1e-6
+        M = sequence.operator(
+            (n,), "B1", known={"T1": T1, "T2": T2, "transmit": fields}
+        )
+        J, h = M._simulate(M.initial(1.0, B1=B1), True), 1e-2
+        assert rel(J[:, -1], whole) < 2e-6
+
+        def at(x, sequence=sequence):
+            return sequence(T1, T2, B1=B1 + x, transmit=fields)
+
+        want = (8 * (at(h) - at(-h)) - at(2 * h) + at(-2 * h)) / (12 * h)
+        assert rel(J[:, 0], want) < 1e-3
+        same = sequence.derivatives("B1", T1=T1, T2=T2, B1=B1, transmit=fields)
+        assert rel(same[1], J[:, 0]) < 1e-5
+
+
+def test_transmit_arrays_that_do_not_fit():
+    T1, T2, _ = tissue(4)
+    with pytest.raises(ValueError, match="channel"):
+        shimmed(SHIMS)(T1, T2, transmit=array_of(4, channels=2))
+    with pytest.raises(ValueError, match="channel"):
+        mr.MRF([10.0], 12.0)(T1, T2, transmit=array_of(4))
+    with pytest.raises(NotImplementedError, match="several pools"):
+        shimmed(SHIMS)(T1, T2, transmit=array_of(4), bound_fraction=0.1 * torch.ones(4))
 
 
 def test_what_does_not_go_with_flow():

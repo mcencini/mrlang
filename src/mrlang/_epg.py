@@ -93,7 +93,12 @@ DERIVATIVES = {
     "profile": ((), (0, 1), (0, 1, 2), (2, 3), (4, 5)),
     # Either effect or both: one class, as it is rare and slices are slow.
     "profile+flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
+    "profile+flow+diffusion+shims": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
 }
+
+#: What the shims of a transmit array do to every voxel, ``(V, 1 + shims)``: a
+#: factor of the flip, and what the phase gains.  The first is no shim.
+DRIVEN = ("drive", "drive_phase")
 
 
 class Train:
@@ -106,6 +111,7 @@ class Train:
     def __init__(self) -> None:
         self.events: list[tuple] = []
         self.leaves: list[torch.Tensor] = []
+        self.shims: list[torch.Tensor] = []
 
     def _leaf(self, value) -> int | None:
         if not (isinstance(value, torch.Tensor) and value.requires_grad):
@@ -116,14 +122,40 @@ class Train:
         self.leaves.append(value)
         return len(self.leaves) - 1
 
+    def _shim(self, weights) -> int | None:
+        """The place of a shim in ``shims``."""
+        if weights is None:
+            return None
+        weights = torch.as_tensor(weights)
+        if weights.dim() != 1:
+            raise ValueError("a shim is one complex weight per transmit channel")
+        for i, known in enumerate(self.shims):
+            if known is weights or not (
+                known.requires_grad
+                or weights.requires_grad
+                or known.shape != weights.shape
+                or bool((known.cpu() != weights.cpu()).any())
+            ):
+                return i
+        self.shims.append(weights)
+        return len(self.shims) - 1
+
     def pulse(
-        self, flip: float, phase: float = 0.0, shape: PulseShape | None = None
+        self,
+        flip: float,
+        phase: float = 0.0,
+        shape: PulseShape | None = None,
+        shim=None,
     ) -> Train:
         """A rotation by ``flip`` (times B1) about the axis at ``phase``;
-        with a ``shape``, what a pulse of that envelope does instead."""
+        with a ``shape``, what a pulse of that envelope does instead.
+
+        ``shim`` holds the complex weights, one per channel, that a transmit
+        array plays it with.  The channels' fields add up to what drives the
+        voxel: see ``transmit`` of ``EPGSequence``."""
         if shape is not None and abs(flip) > THETA_MAX:
             raise ValueError("a shaped pulse is tabulated up to a full turn")
-        leaves = self._leaf(flip), self._leaf(phase)
+        leaves = self._leaf(flip), self._leaf(phase), self._shim(shim)
         self.events.append(("pulse", plain(flip), plain(phase), shape, *leaves))
         return self
 
@@ -195,6 +227,7 @@ class Train:
         positions: torch.Tensor | None = None,
         pools: bool = False,
         links: bool = False,
+        shims: bool = False,
     ) -> Tables:
         """``field``: for tissue with a field; ``diffusion``: with diffusion,
         whose damping depends on the order, so that every change of it takes
@@ -202,7 +235,8 @@ class Train:
         rad/m; ``washout``: one over the length, in m, after which it has left
         the voxel; ``positions``: where across the slice shaped pulses are
         followed, in slice thicknesses (its centre by default); ``pools``: for
-        tissue with several pools; ``links``: to differentiate by the
+        tissue with several pools; ``shims``: pulses are driven by more than
+        one shim; ``links``: to differentiate by the
         sequence, which keeps to one form of the simulation."""
         return _tables(
             self.events,
@@ -215,6 +249,7 @@ class Train:
             Links(self.leaves) if links else None,
             flow,
             washout,
+            shims,
         )
 
     @property
@@ -224,7 +259,7 @@ class Train:
 
 @dataclasses.dataclass
 class Tables:
-    pulse_ints: torch.Tensor  # (pulses, 5) int32, 6 with shapes
+    pulse_ints: torch.Tensor  # (pulses, 5) int32, 6 with shapes, 7 with shims
     pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 3 with flow
     sample_ints: torch.Tensor  # (samples, 3) int32
     sample_times: torch.Tensor  # (samples, 2), 4 with flow
@@ -384,6 +419,7 @@ def _tables(
     links: Links | None = None,
     flow: float | None = None,
     washout: float = 0.0,
+    shims: bool = False,
 ) -> Tables:
     if states < 1:
         raise ValueError("at least one order is needed")
@@ -405,14 +441,17 @@ def _tables(
     # Shaped pulses are not about one axis either.  Their rows hold the phase
     # itself, not its change, and the states stay in one frame.
     shapes: list[PulseShape] = []
-    shaped = pools or any(e[0] == "pulse" and e[3] is not None for e in events)
+    shaped = pools or shims
+    shaped |= any(e[0] == "pulse" and e[3] is not None for e in events)
     if pools and (diffusion or flow is not None):
         raise NotImplementedError("diffusion or flow with several pools")
+    if pools and shims:
+        raise NotImplementedError(WITH_POOLS)
     phased = phased or precessing or shaped
     if shaped:
         axis = 0.0
     # The kernels of shaped pulses with diffusion read flow's columns too.
-    winds = flow is not None or (diffusion and shaped and not pools)
+    winds = flow is not None or shims or (diffusion and shaped and not pools)
 
     pulses: list[dict] = []
     samples: list[dict] = []
@@ -484,6 +523,7 @@ def _tables(
                 sh=0.5 * (1 - math.cos(flip)),
                 turn=turn,
                 shape=shape,
+                shim=0 if e[6] is None or not shims else 1 + e[6],
             )
             if links is not None:
                 at = len(pulses) - 1
@@ -577,6 +617,8 @@ def _tables(
         if shaped:
             ints[-1].append(p.get("shape", 0))
             values[-1].append((BINS - 1) / THETA_MAX)
+        if shims:
+            ints[-1].append(p.get("shim", 0))
         if pools:
             shape = p.get("shape")
             values[-1].append(0.0 if shape is None else shapes[shape].deposit)
@@ -636,7 +678,7 @@ def _tables(
 
 
 def _rotation(row: dict) -> tuple:
-    turned = (row["turn"], row["shape"]) if "shape" in row else ()
+    turned = (row["turn"], row["shape"], row["shim"]) if "shape" in row else ()
     return row["flip"], row["fixed"], row["c"], row.get("invert", False), turned
 
 
@@ -683,6 +725,8 @@ def epg_form(
     several = pools.startswith("pools")
     if "profile" in kind or several:
         args.append(("pr", plain(3)))
+    if "shims" in kind:
+        args.append(("sh", plain(2)))
     if several:
         args += [("ex", plain(3)), ("ab", plain(2))]
     args += [("n", "index"), ("y", strided(2, "1"))]
@@ -708,6 +752,7 @@ def epg_form(
             + (" diffusion(%d)" if "diffusion" in kind else "")
             + (" flow(%v)" if "flow" in kind else "")
             + (" profile(%pr)" if "profile" in kind or several else "")
+            + (" shims(%sh)" if "shims" in kind else "")
             + (" pools(%ex, %ab)" if several else "")
             + " states(%n) signal(%y)"
             + (" jacobian(%ar, %ai, %ch, %j)" if wrt else "")
@@ -739,9 +784,25 @@ def kernel_wrt(wrt: tuple[int, ...], kind: str = "") -> list[tuple[int, ...]]:
     return launches
 
 
+WITH_POOLS = "more than one shim with several pools"
+
+
+def driven_rows(tissue: dict[str, torch.Tensor]) -> torch.Tensor:
+    """What a kernel reads of the shims: for each its drive and the cos and
+    sin of its phase, ``(3 shims, V)``."""
+    size, phase = (tissue[name] for name in DRIVEN)
+    rows = torch.stack([size, phase.cos(), phase.sin()], 2)
+    return rows.flatten(1).mT.to(torch.float32).contiguous()
+
+
 def simulation_kind(names) -> str:
     """Which class of kernels tissue with these properties needs.  With
     several pools it says how many precess, and whether one more does not."""
+    if DRIVEN[0] in names:
+        if set(POOL_PROPERTIES) & set(names):
+            raise NotImplementedError(WITH_POOLS)
+        kind = "shims" + "+flow" * ("velocity" in names)
+        return kind + "+diffusion" * ("D" in names)
     if "velocity" in names:
         if set(POOL_PROPERTIES) & set(names):
             raise NotImplementedError("flow with several pools")
@@ -787,7 +848,9 @@ def simulate(
     order = tuple(CODES[name] for name in wrt)
     kind = simulation_kind(tissue)
     if tables.profile is not None:
-        kind = "profile" + "+flow+diffusion" * bool({"D", "velocity"} & set(tissue))
+        shims = DRIVEN[0] in tissue
+        wide = shims or bool({"D", "velocity"} & set(tissue))
+        kind = "profile" + "+flow+diffusion" * wide + "+shims" * shims
     launches = kernel_wrt(order, kind)
     if len(launches) > 1:
         done: set[int] = set()
@@ -900,6 +963,8 @@ def _launch(
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
     if tables.profile is not None:
         keep.append(tables.profile_on(device))
+    if "shims" in kind:
+        keep.append(driven_rows(tissue))
     keep += extra
     for t in keep:
         args += _memref(t)
@@ -1035,7 +1100,7 @@ def _complete(tissue, kwrt, kind, device, voxels):
     value that changes nothing."""
     needed = ["B1"] if 2 in kwrt or kind else []
     needed += FIELD if kind else ()
-    needed += ("D", "velocity") if kind == "profile+flow+diffusion" else ()
+    needed += ("D", "velocity") if kind.startswith("profile+flow") else ()
     missing = {
         name: torch.tensor(IDENTITY[name], dtype=torch.float32, device=device).expand(
             voxels

@@ -734,6 +734,16 @@ void Emitter::readShape(Value i, Value flags) {
   Value shape = asIndex(table(op.getPulseInts(), i, 5));
   Value bins = b.create<memref::DimOp>(loc, table3, 1);
   Value perRadian = value(8), flip = value(1);
+  Value across = value(5), along = value(6); // of the pulse's phase
+  if (op.getShims()) { // the voxel's own drive (BlochSim's transmit rows)
+    Value row = m.imul(asIndex(table(op.getPulseInts(), i, 6)), m.index(3));
+    flip = m.mul(flip, gather(op.getShims(), {row}));
+    Value c = gather(op.getShims(), {m.iadd(row, m.index(1))});
+    Value s = gather(op.getShims(), {m.iadd(row, m.index(2))});
+    Value turned = m.sub(m.mul(across, c), m.mul(along, s));
+    along = m.mad(along, c, m.mul(across, s));
+    across = turned;
+  }
   Value at = m.mul(m.mul(flip, b1), perRadian);
   Value last = asNumber(m.isub(bins, m.index(1)));
   auto below = [&](Value x, Value y) {
@@ -783,7 +793,7 @@ void Emitter::readShape(Value i, Value flags) {
     return {m.sub(m.mul(u.first, w.first), m.mul(u.second, w.second)),
             m.mad(u.first, w.second, m.mul(u.second, w.first))};
   };
-  Pair phase{value(5), m.neg(value(6))};
+  Pair phase{across, m.neg(along)};
   Pair a{v[0], v[1]}, da{d[0], d[1]};
   Pair s = times({v[2], v[3]}, phase), ds = times({d[2], d[3]}, phase);
   auto put = [&](int64_t at, Pair x) { set(shaped, x.first, at), set(shaped, x.second, at + 1); };

@@ -107,6 +107,15 @@ template <class N> struct Cpu {
       std::memcpy(to, &sum, sizeof sum);
     }
   }
+  /// Adds to a row of (parts, rows, voxels).
+  static void add(float *to, Lanes f, int count) {
+    for (int i = 0; i < count; ++i)
+      to[i] += f[i];
+  }
+  void gain(float *to, int64_t rows, int64_t voxels, int64_t row, N v) const {
+    for (int part = 0; part < Traits<N>::PARTS; ++part)
+      add(to + (part * rows + row) * voxels + voxel, Traits<N>::part(v, part), count);
+  }
   void write(const Problem &p, int which, N v) const {
     for (int part = 0; part < Traits<N>::PARTS; ++part) {
       const Lanes f = Traits<N>::part(v, part);

@@ -32,7 +32,7 @@ constexpr float TWO_PI = 6.283185307179586f;
 /// Mirrors _adjoint._Problem in Python.
 struct Problem {
   // (rows, int_width): flags, shifts, end, keep, first; with shapes the
-  // pulse's; with pools the interval's row in `exchange`.
+  // pulse's; with pools the interval's row in `exchange`; with shims theirs.
   const int32_t *row_ints;
   // (rows, value_width): dt, flip, c, s, sh, cos, sin, precession; with shapes
   // the knots per radian; with pools what the pulse deposits; with flow the
@@ -52,8 +52,12 @@ struct Problem {
   // row being the state at rest and the last the rates; and the gradient by it.
   const float *exchange, *exchange_direction;
   float *by_exchange; // (parts, intervals, entries, wide)
+  // With shims, for shaped pulses: (3 shims, voxels), of each its drive and the
+  // cos and sin of its phase; and the gradient by drive and phase, from zero.
+  const float *shims;
+  float *by_shims; // (parts, 2 shims, voxels)
   int64_t rows, samples, coefficients, outputs, states, voxels, stretch, knots;
-  int64_t intervals, wide;
+  int64_t intervals, wide, driven; // the last: how many shims
   int32_t projected, sets, pools, semisolid;
   int32_t int_width, value_width, sample_width, time_width;
   float winding; // with flow: of one order, in rad/m
@@ -129,6 +133,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   N by[TISSUE];
   Row<N> r;
   Spinor<N> shape, byAngle, byPhase; // of a shaped pulse; its derivatives
+  N drive;                           // what its shim multiplies the flip by
   bool field, diffuses, flows;
   static constexpr int WOUND = SHAPED ? 9 : 8; // flow's two columns of values
 
@@ -149,6 +154,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     rate2 = 1000.0f / map(T2, 1000.0f);
     b1 = map(B1, 1.0f), b0 = map(B0, 0.0f);
     efficiency = map(EFFICIENCY, 1.0f), diffusion = map(DIFFUSION, 0.0f);
+    drive = number(1.0f);
     velocity = map(VELOCITY, 0.0f), flows = SETS == 2 && p.tissue[VELOCITY];
     field = p.tissue[B0], diffuses = p.tissue[DIFFUSION];
     for (int64_t i = 0; i < components(p) * p.states; ++i)
@@ -226,7 +232,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   template <bool SLOPES> MRLANG_HD void interpolate(int64_t i, N *w, N *d) {
     using Plain = typename Traits<N>::Plain;
     const float perRadian = values(i)[8], step = 1.0f / perRadian;
-    N place = b1 * (r.flip * perRadian);
+    N place = b1 * drive * (r.flip * perRadian);
     Plain near[4], slope0[4], far[4], slope1[4];
     const Plain inside =
         env.gather(p.profile + ints(i)[5] * p.knots * 8, p.knots, place, near, slope0, far, slope1);
@@ -254,10 +260,16 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     N *w = own;
     if constexpr (Env::REMEMBERS)
       w = known + 8 * i;
+    C phase{number(v[5]), number(-v[6])};
+    if (p.shims) {
+      const float *own = p.shims + 3 * ints(i)[6] * p.voxels;
+      drive = env.template read<N>(own, nullptr);
+      phase = phase * C{env.template read<N>(own + p.voxels, nullptr),
+                        -env.template read<N>(own + 2 * p.voxels, nullptr)};
+    }
     if constexpr (!Env::REMEMBERS || PASS == FIRST)
       interpolate<Env::REMEMBERS || PASS == BACK>(i, w, w + 4);
     const N *d = w + 4;
-    const C phase{number(v[5]), number(-v[6])};
     const C a{w[0], w[1]}, b = C{w[2], w[3]} * phase;
     shape = {a * a, b * b, a * b, conj(a) * b, dot(a, a) - dot(b, b)};
     if constexpr (PASS != BACK)
@@ -499,6 +511,13 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     env.total(i * PER_ROW + BY_TIME, time);
     env.total(i * PER_ROW + BY_PHASE, SHAPED ? phase : turned);
     if (!(flags & FIXED)) {
+      if constexpr (SHAPED)
+        if (p.shims) {
+          const int64_t to = 2 * ints(i)[6];
+          env.gain(p.by_shims, 2 * p.driven, p.voxels, to, angle * b1 * r.flip);
+          env.gain(p.by_shims, 2 * p.driven, p.voxels, to + 1, phase);
+          angle = angle * drive;
+        }
       env.total(i * PER_ROW + BY_FLIP, angle * b1);
       by[B1] = by[B1] + angle * r.flip;
     } else if (flags & INVERT) { // the table holds minus the event's own

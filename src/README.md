@@ -208,6 +208,18 @@ recorded with the free water, and `bound_fraction`, `bound_exchange` and
 (`shape.off_resonance(1500.0)` in `Train.pulse`). Names and units are
 BlochSim's.
 
+A transmit array is given by the complex field of each channel and by the
+weights a pulse is played with. Both, and what they multiply, can be
+differentiated by PyTorch:
+
+    train = mr.Train()
+    for flip, shim in zip(flips, [circular, other] * 20):
+        train.pulse(flip, 0.0, shim=shim).sample().wait(10e-3).dephase()
+    y = mr.EPGSequence(train)(T1, T2, transmit=fields)    # (channels, *voxels)
+
+One shim for the whole train is a B1 and a phase of the voxel, and costs
+nothing. Pulses that differ in their shims have kernels of their own.
+
 A pulse with an envelope is simulated as what that envelope does across the
 slice, at the voxel's own B1, and the signal is the mean over the slice:
 
@@ -274,8 +286,8 @@ equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
-limit on the CPU); no diffusion or flow together with several
-pools; compiled kernels
+limit on the CPU); no diffusion, flow or changing shims together with
+several pools; compiled kernels
 for one exchanging pool and a semisolid one. BlochSim covers those and can be used
 through `mr.SignalModel`.
 

@@ -263,6 +263,11 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     radian, and the states stay in one frame: the cos and sin of
     `pulse_values` are those of the pulse phase itself.
 
+    `shims` drives every pulse of a `profile` by a field of its own:
+    `shims[3 * shim + (0:3), voxel]` is what the pulse's flip is multiplied by
+    and the cos and sin of what its phase gains, for the shim in
+    `pulse_ints[i, 6]`.
+
     `pools` replaces T1 and T2 by what an interval does to several pools of
     one voxel that exchange magnetization: `pools` of them precess and are
     recorded, and with `semisolid` one more is longitudinal only.
@@ -302,6 +307,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$diffusion,
                        Optional<AnyMemRef>:$velocity,
                        Optional<AnyMemRef>:$profile,
+                       Optional<AnyMemRef>:$shims,
                        Optional<AnyMemRef>:$exchange,
                        Optional<AnyMemRef>:$absorption,
                        Index:$states, AnyMemRef:$signal,
@@ -321,6 +327,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     (`diffusion` `(` $diffusion^ `)`)?
     (`flow` `(` $velocity^ `)`)?
     (`profile` `(` $profile^ `)`)?
+    (`shims` `(` $shims^ `)`)?
     (`pools` `(` $exchange^ `,` $absorption `)`)? `states` `(` $states `)`
     `signal` `(` $signal `)`
     (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?
