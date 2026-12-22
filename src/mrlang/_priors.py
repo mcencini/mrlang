@@ -165,12 +165,12 @@ class Wavelet(_Compose):
                 )
         self.levels, self.wavelet = levels, wavelet
         bank = _bank(wavelet, torch.zeros(1))[:, 0].contiguous()
-        steps = []
+        steps, shared = [], {}
         for level in range(levels):
             extents = tuple(
                 n >> level if d in self.axes else n for d, n in enumerate(shape)
             )
-            steps += [Dwt(shape, a, extents, bank) for a in self.axes]
+            steps += [Dwt(shape, a, extents, bank, shared) for a in self.axes]
         super().__init__(list(reversed(steps)))  # the last factor acts first
 
 

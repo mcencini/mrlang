@@ -388,7 +388,11 @@ class Dwt(Linop):
         axis: int,
         extents: Sequence[int],
         filters: torch.Tensor,
+        shared: dict | None = None,
     ) -> None:
+        # ``shared`` holds the filters per device for all the steps of one
+        # transform: one kernel input, whatever the number of steps.
+        self._on = shared if shared is not None else {}
         self.ishape = self.oshape = tuple(shape)
         self.axis = axis % len(self.ishape)
         self.extents = tuple(int(n) for n in extents)
@@ -401,10 +405,9 @@ class Dwt(Linop):
     def _emit(self, e: Emitter) -> str:
         wtype = "tensor<2x?xf32>"
         names = ", ".join(e.size(n) for n in self.extents)
-        cache = self.__dict__.setdefault("_on", {})
-        if e.device not in cache:
-            cache[e.device] = self.filters.to(e.device)
-        f = e.weight(cache[e.device], wtype)
+        if e.device not in self._on:
+            self._on[e.device] = self.filters.to(e.device)
+        f = e.weight(self._on[e.device], wtype)
         return e.emit(
             f"mri.dwt {f}, {names} {{axis = {self.axis}}} : {wtype} as {self.type}"
         )
