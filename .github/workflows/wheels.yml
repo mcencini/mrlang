@@ -69,6 +69,15 @@ jobs:
       - uses: ./.github/actions/compiler
       - name: Build kernels and runtimes
         run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
+      - name: Write the line-transform kernels' CUDA C++
+        if: matrix.target == 'linux-x86_64'
+        run: python tools/build_lines.py --emit build/lines
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'linux-x86_64'
+        with:
+          name: lines-source
+          path: build/lines/*.cu
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: kernels-${{ matrix.target }}
@@ -117,6 +126,38 @@ jobs:
           path: build/libs
           retention-days: 7
 
+  # The line-transform kernels: the compiler writes them (above), NVIDIA's
+  # compiler builds them where the glibc is old.
+  lines-linux:
+    needs: kernels
+    runs-on: ubuntu-24.04
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the CUDA toolkit
+        run: |
+          dnf install -y dnf-plugins-core
+          dnf config-manager --add-repo \
+            https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+          dnf install -y --nogpgcheck cuda-nvcc-12-6 cuda-cudart-devel-12-6 gcc-toolset-13-gcc-c++
+          echo "NVCC=/usr/local/cuda-12.6/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: lines-source
+          path: build/lines
+      - name: Build lines_cuda.so
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tools/build_lines.py --units build/lines build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lines-linux-x86_64
+          path: build/libs
+          retention-days: 7
+
   # The Windows modules, with MSYS2's CLANG64 clang as bartorch's wheels.
   modules-windows:
     needs: platforms
@@ -155,7 +196,7 @@ jobs:
           retention-days: 7
 
   wheel:
-    needs: [platforms, kernels, modules-linux, modules-windows]
+    needs: [platforms, kernels, modules-linux, lines-linux, modules-windows]
     # The Windows job is skipped when only Linux is built.
     if: ${{ !failure() && !cancelled() }}
     strategy:
@@ -210,6 +251,8 @@ jobs:
           sparse-checkout: |
             src/tests
             tools
+            runtime
+            third_party
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -227,8 +270,12 @@ jobs:
           cd "$RUNNER_TEMP" && python check_wheel.py
       - name: Tests
         run: |
-          cp -r src/tests "$RUNNER_TEMP/tests"
-          cd "$RUNNER_TEMP/tests" && python -m pytest -q -rs -p no:cacheprovider .
+          # Laid out as in the repository, without the package's sources: some
+          # tests compile the card's kernels from runtime/.
+          mkdir -p "$RUNNER_TEMP/repo/src"
+          cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
+          cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
+          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider .
 
   # The same wheel in a bare container: no compiler, no system OpenMP.
   test-bare:
@@ -249,9 +296,10 @@ jobs:
           pip install numpy pytest dist/*.whl
       - run: |
           if command -v gcc g++ clang; then echo "there is a compiler here"; exit 1; fi
-          cp tools/check_wheel.py /tmp/ && cp -r src/tests /tmp/tests
+          cp tools/check_wheel.py /tmp/ && mkdir -p /tmp/repo/src
+          cp -r src/tests /tmp/repo/src/tests && cp -r runtime third_party tools /tmp/repo/
           cd /tmp && python check_wheel.py
-          cd /tmp/tests && python -m pytest -q -rs -p no:cacheprovider .
+          cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider .
 
   # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
   # installed and tested on a Mac.
@@ -281,6 +329,7 @@ jobs:
   macos-test:
     needs: macos-wheel
     continue-on-error: true
+    timeout-minutes: 45
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -288,6 +337,8 @@ jobs:
           sparse-checkout: |
             src/tests
             tools
+            runtime
+            third_party
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -304,5 +355,9 @@ jobs:
           cd "$RUNNER_TEMP" && python check_wheel.py
       - name: Tests
         run: |
-          cp -r src/tests "$RUNNER_TEMP/tests"
-          cd "$RUNNER_TEMP/tests" && python -m pytest -q -rs -p no:cacheprovider .
+          # Laid out as in the repository, without the package's sources: some
+          # tests compile the card's kernels from runtime/.
+          mkdir -p "$RUNNER_TEMP/repo/src"
+          cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
+          cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
+          cd "$RUNNER_TEMP/repo/src/tests" && python -u -m pytest -v -rs -p no:cacheprovider -o faulthandler_timeout=900 .

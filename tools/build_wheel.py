@@ -46,7 +46,10 @@ def modules() -> tuple[str, ...]:
     source = (ROOT / "tools" / "build_modules.py").read_text()
     for node in ast.parse(source).body:
         if isinstance(node, ast.Assign) and node.targets[0].id == "MODULES":
-            return ast.literal_eval(node.value)
+            # An expression of this repository's own, names and all literals
+            # (it may unpack tuples, which literal_eval does not read).
+            code = compile(ast.Expression(node.value), "MODULES", "eval")
+            return eval(code, {"__builtins__": {}})
     sys.exit("tools/build_modules.py defines no MODULES")
 
 

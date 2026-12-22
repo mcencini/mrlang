@@ -6,6 +6,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 
 HERE = pathlib.Path(__file__).parent
 RUNTIME = HERE.parents[2] / "runtime"
@@ -31,6 +32,8 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
     source.write_text(text)
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
+    if sys.platform == "win32":
+        how.append("-static")  # MinGW's runtime DLLs are not on ctypes' path
     subprocess.run(
         [COMPILER, *how, *flags, f"-I{HERE}", source, "-o", built], check=True
     )
