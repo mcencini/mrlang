@@ -228,3 +228,17 @@ for _ in range(30):
     loss.backward()
     opt.step()
 print(f"after 30 updates: error {rel(model(A.N, b).detach(), truth):.3f}")
+
+print("=== 9. A preconditioner ===")
+spiral = torch.linspace(0, 1, 2048)
+turn = 2 * math.pi * (8 * spiral + torch.arange(8)[:, None] / 8)
+spiral = n / 2 * spiral * torch.stack([turn.cos(), turn.sin()])
+E = mr.Sense(maps, traj=spiral.permute(1, 2, 0))
+b = E.H(E(truth))
+lam = 1e-3 * float(mr.max_eig(E.N, b))
+M = mr.Circulant(E)  # a real number per frequency, made in milliseconds
+print(M)
+exact = mr.cg(E.N, b, lam=lam, iters=1000, tol=1e-7)
+for name, precond in (("plain", None), ("circulant", M)):
+    x = mr.cg(E.N, b, lam=lam, iters=15, precond=precond)
+    print(f"15 CG iterations, {name}: {rel(x, exact):.4f} from the solution")

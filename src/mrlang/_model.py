@@ -19,6 +19,7 @@ import torch
 from ._algebra import Identity
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
+from ._precond import around
 from ._sequences import SequenceModel, jacobian_room
 from ._solvers import _dot, cg
 from ._torchop import TorchOp
@@ -127,6 +128,7 @@ def gauss_newton(
     lam: float | torch.Tensor = 0.0,
     damping: float = 1e-2,
     callback: Callable | None = None,
+    precond=None,
 ) -> torch.Tensor:
     """``gauss_newton(F, y, x0)``: solve ``min_x ||F(x) - y||^2 + lam ||x - x0||^2``
     by regularised Gauss-Newton.
@@ -142,6 +144,12 @@ def gauss_newton(
     is not taken, and the next one is shorter.  ``damping`` is the first
     damping relative to the size of the operator; 0 takes every step in full.
 
+    ``precond=mr.Circulant(E)`` preconditions these solves.  It is joined
+    anew to every ``J``, a small matrix per voxel, and saves most where it
+    matters most, near the solution with little damping: three to four times
+    fewer steps for the same accuracy on radial fingerprinting data.  A model
+    that gives products but no matrices is solved without it.
+
     ``gauss_newton(M, E, y, x0)`` is the same as ``gauss_newton(E @ M, y, x0)``.
 
     The solution is differentiable by ``y``, ``x0`` and a tensor ``lam``, in
@@ -156,7 +164,7 @@ def gauss_newton(
         F = E @ F
     else:
         y, x0 = data
-    settings = (iters, cg_iters, damping, callback)
+    settings = (iters, cg_iters, damping, callback, precond)
     return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
 
 
@@ -168,7 +176,7 @@ class _GaussNewton(torch.autograd.Function):
     def forward(ctx, y, x0, lam, F, settings):
         x = _gauss_newton(F, y.detach(), x0.detach(), float(lam), *settings)
         ctx.F, ctx.lam, ctx.J = F, float(lam), None
-        ctx.iters = max(30, settings[1])
+        ctx.iters, ctx.precond = max(30, settings[1]), settings[4]
         ctx.real = not y.is_complex(), not x0.is_complex()
         ctx.save_for_backward(x, x0)
         ctx.save_for_forward(x, x0)
@@ -179,7 +187,10 @@ class _GaussNewton(torch.autograd.Function):
         x = ctx.saved_tensors[0].detach()
         if ctx.J is None:
             ctx.J = ctx.F.linearize(x)
-        return cg(ctx.J.N, rhs, lam=ctx.lam, iters=ctx.iters).to(x.dtype)
+        system = {"lam": ctx.lam, "iters": ctx.iters}
+        if ctx.precond is not None:
+            system["precond"] = around(ctx.precond, ctx.J, ctx.lam)
+        return cg(ctx.J.N, rhs, **system).to(x.dtype)
 
     @staticmethod
     def jvp(ctx, dy, dx0, dlam, *_):
@@ -233,7 +244,7 @@ class _Problem:
         return J.N if self.E is None else J.H @ self.E.N @ J
 
 
-def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback):
+def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
     problem = _Problem(F, y)
     b, energy = problem.b, float(_dot(y, y))
 
@@ -257,7 +268,8 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback):
         if mu is None:  # relative to the size of the operator
             size = float(_dot(rhs, normal(rhs)) / _dot(rhs, rhs).clamp_(min=1e-38))
             mu = damping * size
-        d = cg(normal, rhs, lam=lam + mu, iters=cg_iters)
+        M = around(precond, J, lam + mu)
+        d = cg(normal, rhs, lam=lam + mu, iters=cg_iters, precond=M)
         new = x + d.to(x.dtype)
         tried = at(new)
         # The misfit is a difference of large numbers: allow for rounding.
@@ -288,6 +300,8 @@ class IRGNMBlock(torch.nn.Module):
     as wanted; ``state.x`` is the iterate.  Step ``k`` uses ``alpha`` decayed
     ``k`` times by ``alpha <- (alpha - alpha_min) / redu + alpha_min``.
 
+    ``precond``: as for ``gauss_newton``, without ``inner``.
+
     ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
     A step is differentiable by the data, ``xref`` and the parameters, forward
     and backward, by one more solve.  The curvature of ``F`` is left out, and
@@ -311,13 +325,16 @@ class IRGNMBlock(torch.nn.Module):
         cg_iters: int = 30,
         cg_tol: float = 0.0,
         inner: Callable | None = None,
+        precond=None,
     ) -> None:
         super().__init__()
         self.alpha = torch.nn.Parameter(torch.tensor(float(alpha)), False)
         self.redu = torch.nn.Parameter(torch.tensor(float(redu)), False)
         self.alpha_min = float(alpha_min)
         self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
-        self.inner = inner
+        if inner is not None and precond is not None:
+            raise ValueError("a preconditioner goes to the solver in inner")
+        self.inner, self.precond = inner, precond
 
     def start(
         self,
@@ -345,7 +362,8 @@ class IRGNMBlock(torch.nn.Module):
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
         if self.inner is None:
             rhs = gradient - scale * (x - xref)
-            settings = {"iters": self.cg_iters, "tol": self.cg_tol}
+            M = around(self.precond, J, float(alpha))
+            settings = {"iters": self.cg_iters, "tol": self.cg_tol, "precond": M}
             d = cg(normal, rhs, lam=scale, **settings)
             new = x + d.to(x.dtype)
         else:
@@ -368,12 +386,14 @@ def irgnm(
     cg_iters: int = 30,
     cg_tol: float = 0.0,
     inner: Callable | None = None,
+    precond=None,
 ) -> torch.Tensor:
     """Solve ``F(x) = y`` by iteratively regularized Gauss-Newton: full steps
     under a Tikhonov weight that starts at ``alpha`` and falls by ``redu`` per
     step towards ``alpha_min``, pulling towards ``xref`` (zero by default).
     The settings are BART's and bartorch's; ``IRGNMBlock`` explains them and
-    ``inner``, which adds priors.
+    ``inner``, which adds priors.  ``precond=mr.Circulant(E)`` preconditions
+    the linear solves, as for ``gauss_newton``.
 
     ``gauss_newton`` instead has a fixed weight and refuses steps that make
     the misfit larger, and suits models that start far from the solution.
@@ -388,6 +408,7 @@ def irgnm(
         cg_iters=cg_iters,
         cg_tol=cg_tol,
         inner=inner,
+        precond=precond,
     )
     state = block.start(F, y, x0, xref)
     with torch.no_grad():

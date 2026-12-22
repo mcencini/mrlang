@@ -355,6 +355,26 @@ def catalog() -> list[mr.LinearOperator]:
                     for storage in (None, torch.bfloat16):
                         C = mr.Coils(c(2, *small), small, storage=storage)
                         ops.append(C.H @ N @ C)
+        # With a subspace basis: the packed matrix across coefficients.
+        for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
+            T = weights(3, *big)
+            full = (2, *big)
+            Zr = Pad((2, *small), full, corner=True)
+            Fr = mr.FFT(full, axes=tuple(range(1, ndim + 1)), centred=False)
+            ops.append(
+                Zr.H
+                @ Fr.H
+                @ mr.Mix(T, full, axis=0, storage=kept, packed=True)
+                @ Fr
+                @ Zr
+            )
+            full = (2, 2, *big)
+            Zc = Pad((2, 2, *small), full, corner=True)
+            Fc = mr.FFT(full, axes=tuple(range(2, ndim + 2)), centred=False)
+            Kc = mr.Mix(T, full, axis=1, storage=kept, packed=True)
+            for storage in (None, torch.bfloat16):
+                C = mr.Coils(c(2, 1, *small), (2, *small), storage=storage)
+                ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
     # kernel's transform, the inverse FFT; and the normal operator.
     for ndim in (1, 2, 3):
@@ -403,8 +423,9 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
     orders are kept in registers."""
     out = []
     classes = [(group, sets) for group, sets in DERIVATIVES.items() if group != "pools"]
-    for group in ("pools2", "pools1+semisolid", "pools2+semisolid"):
-        classes.append((group, DERIVATIVES["pools"]))
+    for pools in ("pools2", "pools1+semisolid", "pools2+semisolid"):
+        for group in (pools, pools + "+formed"):
+            classes.append((group, DERIVATIVES["pools"]))
     for group, sets in classes:
         sizes = POOL_CAPACITIES if group.startswith("pools") else CAPACITIES
         sizes = (0,) if kind == "cpu" else sizes

@@ -5,18 +5,23 @@ Ported from BlochSim: the operators of an interval from ``sequence/_pools.py``
 ``sequence/_lineshape.py`` and a pulse's power from ``sequence/_description.py``
 (``saturation``).  Over an interval the longitudinal states relax and exchange
 by a matrix exponential, and so do the transverse ones.  The exponentials are
-formed here in double precision, once per distinct interval and voxel, with
-their derivatives; the kernel multiplies by them.
+formed in double precision, once per distinct interval and voxel, with their
+derivatives; the kernel multiplies by them.
+
+For up to one exchanging pool and a semisolid one they are BlochSim's closed
+forms, in C++ (``runtime/pools.h``).  With more exchanging pools there is no
+closed form, and PyTorch's ``matrix_exp`` makes them, as in BlochSim.
 """
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import math
 
 import torch
 
-from ._expm import expm
+from ._runtime import pools_library
 
 LETTERS = "BCDE"
 BOUND = ("bound_fraction", "bound_exchange", "bound_T1", "bound_T2")
@@ -90,7 +95,7 @@ def _table(tissue, lengths, letters: str, bound: bool) -> torch.Tensor:
     """``(1 + lengths, voxels, entries)``; see ``operators``."""
     tau = lengths.to(tissue["T1"].device, torch.float64)[:, None, None, None]
     A, C, rest = generators(tissue, letters, bound)
-    E, F = expm(A * tau), expm(C * tau)
+    E, F = torch.linalg.matrix_exp(A * tau), torch.linalg.matrix_exp(C * tau)
     grown = rest - (E @ rest[..., None])[..., 0]
     rows = torch.cat([E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)], -1)
     return torch.cat([_line(torch.zeros_like(A), rest, torch.zeros_like(C)), rows])
@@ -99,6 +104,70 @@ def _table(tissue, lengths, letters: str, bound: bool) -> torch.Tensor:
 def _line(A, rest, C):
     parts = A.flatten(-2), rest, torch.view_as_real(C).flatten(-2).flatten(-2)
     return torch.cat(parts, -1)[None]
+
+
+class _Problem(ctypes.Structure):
+    """Mirrors ``Problem`` in runtime/pools.h."""
+
+    _fields_ = [
+        *((n, ctypes.c_void_p) for n in ("tissue", "along", "lengths", "grad", "out")),
+        *((n, ctypes.c_int64) for n in ("voxels", "padded")),
+        *(
+            (n, ctypes.c_int32)
+            for n in "intervals exchanging bound parts rates backward".split()
+        ),
+    ]
+
+
+def _in_closed_form(tissue, lengths, letters, bound, along=(), rates=False, grad=None):
+    """The operators as ``operators`` returns them, with their derivatives
+    along the directions ``along``; given ``grad``, that by them, the gradient by
+    the tissue ``(parts, properties, voxels)`` instead.  None where there is no
+    closed form."""
+    kind = tissue["T1"].device.type
+    lib = pools_library(kind) if len(letters) < 2 else None
+    if lib is None:
+        return None
+    names = _properties(letters, bound)
+    zero = torch.zeros_like(tissue["T1"])
+
+    def stacked(maps):
+        rows = [maps.get(k, zero) for k in names]
+        return torch.stack([x.to(torch.float32) for x in rows])
+
+    given = stacked(tissue)
+    moved = torch.stack([stacked(maps) for maps in along]) if along else None
+    voxels, parts = given.shape[-1], 1 + len(along)
+    times = lengths.to(given.device, torch.float64).contiguous()
+    n = 1 + len(letters) + bound
+    entries = n * (n + 1) + 2 * (1 + len(letters)) ** 2
+    if grad is None:
+        padded = voxels + -voxels % VECTOR
+        shape = (1 + len(times) + rates, parts * entries, padded)
+    else:
+        grad, padded = grad.contiguous(), grad.shape[-1]
+        shape = (parts, len(names), voxels)
+    out = torch.empty(shape, dtype=torch.float32, device=given.device)
+    if not voxels:
+        return out
+    at = [None if x is None else x.data_ptr() for x in (given, moved, times, grad, out)]
+    p = _Problem(*at, voxels, padded, len(times), len(letters), bound, parts, rates)
+    p.backward = grad is not None
+    fn = getattr(lib, f"mrlang_{kind}_pools")
+    if kind == "cpu":
+        failed = fn(ctypes.byref(p))
+    else:
+        with torch.cuda.device(given.device):
+            failed = fn(ctypes.byref(p), torch.cuda.current_stream().cuda_stream)
+    if failed:
+        raise RuntimeError("the pools' operators failed")
+    return out
+
+
+def _properties(letters: str, bound: bool) -> list[str]:
+    """The properties the operators depend on, in runtime/pools.h's order."""
+    exchanging = [f"pool{x}_{what}" for x in letters for what in FREE]
+    return ["T1", "T2", *exchanging, *(BOUND[:3] if bound else ())]
 
 
 def _padded(table: torch.Tensor) -> torch.Tensor:
@@ -129,6 +198,11 @@ def operators(
     """What intervals of these lengths do, ``(1 + lengths, entries, voxels)``
     as ``mri.epg`` reads it, row 0 being the state at rest.  One more group of
     entries per property in ``wrt``, zero for None."""
+    one = torch.ones_like(tissue["T1"])
+    along = [{} if name is None else {name: one} for name in wrt]
+    made = _in_closed_form(tissue, lengths, letters, bound, along)
+    if made is not None:
+        return made
     tissue = _inside(tissue)
 
     def table(tissue):
@@ -151,10 +225,55 @@ def operators(
     return _padded(torch.cat(parts, -1))
 
 
+SPREAD = 4.0
+
+
+def in_kernel(tissue, lengths, letters: str, bound: bool) -> bool:
+    """Whether a kernel can form the operators itself, where an interval differs
+    from the one before.  Two pools' closed form is short.  That of three is a
+    series while the eigenvalues of every interval are close together, which one
+    pass over the voxels tells: BlochSim's ``narrow_three_pool``."""
+    if len(letters) + bound < 2:
+        return True
+    if letters != "B":
+        return False
+    names = _properties(letters, bound)
+    t = {k: tissue[k].to(torch.float64) for k in names if k in tissue}
+    fb, fc = t["poolB_fraction"], t["bound_fraction"]
+    kb, kc = t["poolB_exchange"], t["bound_exchange"]
+    free = 1.0 - fb - fc
+    a = -kb * fb - kc * fc - 1000.0 / t["T1"]
+    b = -kb * free - 1000.0 / t["poolB_T1"]
+    c = -kc * free - 1000.0 / t["bound_T1"]
+    mean = (a + b + c) / 3.0
+    a, b, c = a - mean, b - mean, c - mean
+    minors = a * b + a * c + b * c - (kb**2 * fb + kc**2 * fc) * free
+    rate = torch.sqrt((-2.0 * minors).clamp_min(0.0)).max()
+    return bool(rate * float(lengths.max()) <= SPREAD)
+
+
+def properties(tissue, lengths, letters: str, bound: bool, wrt=()) -> torch.Tensor:
+    """What a kernel forms the operators from, instead of ``operators``: ``(1 +
+    wrt, properties, voxels)``, the tissue and the directions of derivatives."""
+    names = _properties(letters, bound)
+    count = tissue["T1"].shape[0]
+    zero, one = tissue["T1"].new_zeros(count), tissue["T1"].new_ones(count)
+    rows = [tissue.get(name, zero) for name in names]
+    for by in wrt:
+        rows += [one if name == by else zero for name in names]
+    table = torch.stack(rows).unflatten(0, (1 + len(wrt), len(names)))
+    return _padded(table.movedim(-1, 1))
+
+
 def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
     """The operators for a sweep back (``runtime/epg_adjoint_pools.h``), with a
     last row for the rates they are the exponentials of, and their derivative
     along the directions ``along``, or None."""
+    ways = [] if along is None else [along]
+    made = _in_closed_form(tissue, lengths, letters, bound, ways, rates=True)
+    if made is not None:
+        parts = made.unflatten(1, (1 + len(ways), -1))
+        return parts[:, 0].contiguous(), parts[:, 1].contiguous() if ways else None
     tissue = _inside(tissue)
 
     def table(tissue):
@@ -178,6 +297,11 @@ def back_to_tissue(tissue, lengths, letters: str, bound: bool, grad, along=None)
     ``(parts, 2 + lengths, entries, voxels)``.  With two parts the second is the
     derivative of the first while the tissue moves ``along``, and so is what is
     returned."""
+    ways = [] if along is None else [along]
+    out = _in_closed_form(tissue, lengths, letters, bound, ways, rates=True, grad=grad)
+    if out is not None:
+        names = _properties(letters, bound)
+        return {k: g for k, g in zip(names, out[-1], strict=True) if k in tissue}
     held = {k: v.detach().requires_grad_() for k, v in _inside(tissue).items()}
     voxels = next(iter(held.values())).shape[0]
     grad = grad[:, :-1, :, :voxels].movedim(-1, 2).to(torch.float64)

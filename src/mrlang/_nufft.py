@@ -846,27 +846,57 @@ class NUFFT(LinearOperator):
         the frequency sets would each transform on their own, and the
         zero-fill and the crop belong to the first and the last pass.
         """
-        if self.basis is not None or any(whole):
-            raise ValueError("toeplitz='lines' takes no basis and no axis on the grid")
+        if any(whole):
+            raise ValueError("toeplitz='lines' takes no axis on the grid")
         ndim = len(self.spatial)
         device = self.traj.device
         lead = len(self.ishape) - ndim
         long = _line_lengths(self.spatial, device)
-        psf = torch.empty(big, dtype=torch.complex64, device=device)
-        psf_points.run(True, 1, psf, energy)
-        # psf holds the lags -n .. n - 1 along each axis; the image reaches
-        # -(n - 1) .. n - 1, which go to their places modulo the length.
-        for axis, (n, p) in enumerate(zip(self.spatial, long, strict=True)):
-            shape = list(psf.shape)
-            shape[axis] = p
-            h = torch.zeros(shape, dtype=psf.dtype, device=device)
-            h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
-            h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
-            psf = h
-        K = torch.fft.fftn(psf).real.contiguous()
-        del psf
+
+        def function(energy: torch.Tensor) -> torch.Tensor:
+            psf = torch.empty(big, dtype=torch.complex64, device=device)
+            psf_points.run(True, 1, psf, energy)
+            # psf holds the lags -n .. n - 1 along each axis; the image
+            # reaches -(n - 1) .. n - 1, which go to their places modulo
+            # the length.
+            for axis, (n, p) in enumerate(zip(self.spatial, long, strict=True)):
+                shape = list(psf.shape)
+                shape[axis] = p
+                h = torch.zeros(shape, dtype=psf.dtype, device=device)
+                h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
+                h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
+                psf = h
+            return torch.fft.fftn(psf)
+
         full = (*self.ishape[:lead], *long)
-        middle = Diagonal(K, full, storage=self.storage)
+        if self.basis is None:
+            middle = Diagonal(
+                function(energy).real.contiguous(), full, storage=self.storage
+            )
+        else:
+            # The function of every pair of coefficients, upper triangle
+            # only, real when the basis is (as in _on_the_doubled_grid).
+            B = self.basis
+            count = B.shape[0]
+            real = _basis_is_real(B)
+            T = torch.empty(
+                (count * (count + 1) // 2, *long),
+                dtype=torch.float32 if real else torch.complex64,
+                device=device,
+            )
+            energy = energy.reshape(B.shape[1], -1)
+            for b in range(count):
+                for a in range(b + 1):
+                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    t = function(pair.to(torch.complex64))
+                    T[a + b * (b + 1) // 2] = t.real if real else t
+            middle = Mix(
+                T,
+                full,
+                axis=lead - 1,
+                storage=self.storage if real else None,
+                packed=True,
+            )
         middle._why = (
             f"one convolution on the grid zero-filled to {long}: the passes "
             "along all axes but one are shared"

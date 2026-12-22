@@ -241,6 +241,17 @@ EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol
   return cg(v, *K, n, started, tol, iters, check);
 }
 
+EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void *w, int64_t n,
+                            int wide,
+                            double beta1, double beta2, double step, double eps, int64_t t,
+                            int threads) {
+  Cpu c{threads};
+  if (wide)
+    c.run(adam<double>(x, m, v, g, w, beta1, beta2, step, eps, t), n, {}, {}, false);
+  else
+    c.run(adam<float>(x, m, v, g, w, beta1, beta2, step, eps, t), n, {}, {}, false);
+}
+
 EXPORT double mrlang_cpu_power(const Program *A, int64_t n, int64_t iters, int threads) {
   Cpu v{threads};
   return power(v, *A, n, iters);

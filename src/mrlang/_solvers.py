@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _native, _stream
+from . import _native, _precond, _stream
 from ._autograd import (
     Linearized,
     ProximalSolution,
@@ -58,6 +58,7 @@ def cg(
     iters: int = 30,
     tol: float = 0.0,
     check: int = 5,
+    precond=None,
 ) -> torch.Tensor:
     """Conjugate gradients for ``(N + lam I) x = b`` with ``N`` Hermitian
     positive semi-definite, typically ``A.N`` and ``b = A.H(y)``.
@@ -66,6 +67,11 @@ def cg(
     when the residual norm falls below ``tol`` times the norm of ``b``.  At
     least one step is always taken.  Besides ``x`` it holds three vectors of
     the size of ``b``.
+
+    ``precond`` is a preconditioner, ``mr.Circulant(A)`` or any positive
+    definite operator near the inverse of ``N + lam I``, up to a factor.  It
+    changes how fast the solution is reached, not the solution, and gets no
+    gradient.  One vector more is held.
 
     The loop is C++ (``runtime/solvers.h``); operators without a compiled form
     are called back in Python.  The result is differentiable in ``b``, in
@@ -78,7 +84,8 @@ def cg(
     """
     moves = torch.is_grad_enabled() and _moves(normal)
     given = plain(lam)
-    settings = {"iters": iters, "tol": tol, "check": check}
+    precond = _precond.bind(precond, (), b)
+    settings = {"iters": iters, "tol": tol, "check": check, "precond": precond}
     with torch.no_grad():
         x = _cg(normal, b, given, x0, **settings)
     if not torch.is_grad_enabled():
@@ -93,7 +100,7 @@ def cg(
     return Solution.apply(source, x, lambda g: cg(normal, g, lam=given, **settings))
 
 
-def _penalised(normal, b, G, rho, x0, settings) -> torch.Tensor:
+def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
     """ADMM's linear system, ``(N + rho sum_j G_j^H G_j) x = b``, differentiable
     in ``b``, in ``rho`` and in what a function ``normal`` depends on."""
     moves = torch.is_grad_enabled() and _moves(normal)
@@ -110,7 +117,8 @@ def _penalised(normal, b, G, rho, x0, settings) -> torch.Tensor:
 
     def solve(g, start=None):
         with torch.no_grad():
-            return _cg(system, g, value * identities, start, **settings)
+            at = None if precond is None else _At(precond, value)
+            return _cg(system, g, value * identities, start, **settings, precond=at)
 
     x = solve(b, x0)
     if not torch.is_grad_enabled():
@@ -135,13 +143,24 @@ def _source(normal, b, x, moves: bool) -> torch.Tensor:
     return b
 
 
-def _cg(normal, b, lam, x0, iters, tol, check) -> torch.Tensor:
-    with _stream.reserve(b, 4):  # x, r, p and q
+class _At:
+    """A preconditioner for the terms of ADMM at one ``rho``."""
+
+    def __init__(self, bound, rho: float) -> None:
+        self.bound, self.rho, self.op = bound, rho, bound.op
+
+    def set(self, _rho: float, lam: float) -> None:
+        self.bound.set(self.rho, lam)
+
+
+def _cg(normal, b, lam, x0, iters, tol, check, precond=None) -> torch.Tensor:
+    # x, r, p and q, and z.
+    with _stream.reserve(b, 4 if precond is None else 5):
         solve = _cg_in_python if _native.library(b) is None else _native.cg
-        return solve(normal, b, lam, x0, iters, tol, check)
+        return solve(normal, b, lam, x0, iters, tol, check, precond)
 
 
-def _cg_in_python(normal, b, lam, x0, iters, tol, check):
+def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None):
     """The same loop in PyTorch: for double precision, and for devices without
     the native module."""
     if x0 is None:
@@ -152,8 +171,11 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check):
         r = b - normal(x)
         if lam:
             r.sub_(x, alpha=lam)
-    p = r.clone()
-    rs = _dot(r, r)
+    if precond is not None:
+        precond.set(0.0, lam)
+    z = r if precond is None else precond.op(r)
+    p = z.clone()
+    rs = _dot(r, z)
     stop = (tol * torch.linalg.vector_norm(b)) ** 2 if tol > 0 else None
     for i in range(iters):
         q = normal(p)
@@ -163,12 +185,14 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check):
         x.addcmul_(p, alpha)
         r.addcmul_(q, -alpha)
         del q
-        rs_new = _dot(r, r)
+        size = _dot(r, r)
         # After the step, as in BART: a warm start always moves at least once,
         # which ADMM needs to keep going.
-        if stop is not None and (i + 1) % check == 0 and bool(rs_new <= stop):
+        if stop is not None and (i + 1) % check == 0 and bool(size <= stop):
             break
-        p.mul_(_ratio(rs_new, rs)).add_(r)
+        z = r if precond is None else precond.op(r)
+        rs_new = size if precond is None else _dot(r, z)
+        p.mul_(_ratio(rs_new, rs)).add_(z)
         rs = rs_new
     return x
 
@@ -274,6 +298,9 @@ def fista(
     given ``normal = A.N``, ``b = A.H(y)`` and ``g``: a prior from
     ``mr.priors``, or a function ``prox(v, step)`` that returns
     ``argmin_x g(x) + ||x - v||^2 / (2 step)`` and may work in place.
+
+    There is no ``precond``: it would change what the proximal step has to
+    solve.  ``admm`` takes one, for the same problem.
 
     ``step`` defaults to 0.95 over the largest eigenvalue of ``normal``; the
     margin is there because power iteration approaches it from below.
@@ -461,7 +488,7 @@ def admm(
     *,
     rho: float | Sequence[float] = 0.5,
     iters: int = 30,
-    cg_iters: int = 10,
+    cg_iters: int | None = None,
     cg_tol: float = 1e-5,
     x0: torch.Tensor | None = None,
     alpha: float = 1.6,
@@ -474,6 +501,7 @@ def admm(
     tau_max: float = 20.0,
     hogwild: bool = False,
     monitor: Callable[[int, torch.Tensor], None] | None = None,
+    precond=None,
 ) -> torch.Tensor:
     """ADMM for ``min_x 1/2 ||A x - y||^2 + sum_j g_j(G_j x)`` with
     ``normal = A.N`` and ``b = A.H(y)``.
@@ -482,7 +510,8 @@ def admm(
     ``prox(v, step)`` and ``transform(shape)`` (None for the identity) works.
 
     Each iteration solves ``(A^H A + rho sum_j G_j^H G_j) x = b + rho sum_j
-    G_j^H (z_j - u_j)`` by at most ``cg_iters`` warm-started
+    G_j^H (z_j - u_j)`` by at most ``cg_iters`` (10, or 2
+    with a preconditioner) warm-started
     conjugate-gradient steps (fewer once the residual is below ``cg_tol``
     times the right-hand side; a warm start is soon that close, and a looser
     tolerance than this one then stalls: after 40 iterations a 48-spoke radial
@@ -502,6 +531,11 @@ def admm(
       case.  ``relative_norm`` compares each relative to its scale;
       ``dynamic_tau`` takes tau from the residuals, up to ``tau_max``.
     - ``hogwild``: double ``rho`` after iteration 1, 3, 7, 15, ...
+    - ``precond``: a preconditioner for the linear solves, ``mr.Circulant(A)``.
+      It follows ``rho`` and takes in the priors' transforms.  On radial and
+      spiral data the image is reached with two to four times fewer
+      applications of ``A.N``.  Any other positive definite operator is used
+      as it is, whatever ``rho``.
     - ``monitor(i, x)`` is called after every iteration; it must not change
       ``x``.
 
@@ -542,9 +576,12 @@ def admm(
     vectors = 2 + 2 * sum(sizes) / unit + (3 if linear else 2)
     if balance.wanted:  # G^H z and G^H u; and G x, in the shared memory
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
-    inner = {"iters": cg_iters, "tol": cg_tol, "check": 1}
+    if precond is not None:
+        vectors += 1
+    precond = _precond.bind(precond, G, b)
+    inner = {"iters": _inner(cg_iters, precond), "tol": cg_tol, "check": 1}
     recording = torch.is_grad_enabled()
-    how = {"iters": iters, "inner": inner, "alpha": alpha}
+    how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
     with _stream.reserve(b, vectors), torch.no_grad():
         counted = [_counted(p) for p in priors]
         x, u, rho = _run_admm(
@@ -569,6 +606,7 @@ def _run_admm(
     iters,
     inner,
     alpha,
+    precond=None,
 ):
     """The image, the scaled duals and the last ``rho``."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
@@ -586,7 +624,15 @@ def _run_admm(
         balance,
         hogwild,
         monitor,
+        precond,
     )
+
+
+def _inner(cg_iters: int | None, precond) -> int:
+    """How many steps ADMM's linear solves take by default."""
+    if cg_iters is not None:
+        return int(cg_iters)
+    return 10 if precond is None else 2
 
 
 def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
@@ -674,7 +720,19 @@ class _Balance:
 
 
 def _admm(
-    normal, b, priors, G, rhos, iters, inner, x0, alpha, balance, hogwild, monitor
+    normal,
+    b,
+    priors,
+    G,
+    rhos,
+    iters,
+    inner,
+    x0,
+    alpha,
+    balance,
+    hogwild,
+    monitor,
+    precond=None,
 ):
     """The same loop in PyTorch, as `_cg_in_python`."""
     rho = rhos[0]
@@ -684,8 +742,6 @@ def _admm(
 
     def system(v: torch.Tensor) -> torch.Tensor:
         out = normal(v)
-        if identities:
-            out.add_(v, alpha=rho * identities)
         for g in G:
             if g is not None:
                 out.add_(g.N(v), alpha=rho)
@@ -726,7 +782,8 @@ def _admm(
             d = zj.sub_(uj)  # in z's storage, and undone after the use
             rhs.add_(back(g, d), alpha=rho)
             zj.add_(uj)
-        x = cg(system, rhs, x0=x, **inner)
+        at = None if precond is None else _At(precond, rho)
+        x = _cg(system, rhs, rho * identities, x, **inner, precond=at)
         del rhs
 
         if balance.wanted:

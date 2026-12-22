@@ -198,6 +198,116 @@ __global__ void __launch_bounds__(Rows<P>::F::max_threads_per_block) inner(cplx*
 	}
 }
 
+/* The most coefficients a matrix in the innermost pass couples. */
+#define MRLANG_LINES_MOST 16
+
+/* One transform to a block: the rows of the coefficients a matrix couples
+ * are transformed one after the other and meet in shared memory. */
+template <unsigned P>
+struct Mixed {
+
+	using F = FFT1<P, cufftdx::fft_direction::forward, 1>;
+	using I = FFT1<P, cufftdx::fft_direction::inverse, 1>;
+
+	/* The transforms' own shared memory, then the coefficients' rows. */
+	static constexpr size_t work = (cmax(F::shared_memory_size, I::shared_memory_size) + 15) / 16 * 16;
+
+	static constexpr size_t smem(unsigned count) { return work + sizeof(cplx) * P * count; }
+};
+
+/* The innermost pass with a matrix across `count` coefficients, `apart`
+ * from one another: per row, every coefficient's line transformed at length
+ * P, `op.mix(row * P + e, v)` on the `count` values at each frequency, and
+ * every line transformed back and its first `nx` written where they were
+ * read.  The exchange through shared memory between the transform and the
+ * matrix is bartorch's (src/csrc/ops/paired_rank.cu, `fused`); there the
+ * number of coefficients is compiled in and their transforms run side by
+ * side, here it is read at run time and they take turns, so one kernel
+ * serves any number. */
+template <unsigned P, class Op>
+__global__ void __launch_bounds__(Mixed<P>::F::max_threads_per_block) mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, Op op)
+{
+	using M = Mixed<P>;
+	using F = typename M::F;
+	using I = typename M::I;
+
+	extern __shared__ __align__(16) unsigned char smem[];
+	cplx* exch = reinterpret_cast<cplx*>(smem + M::work);
+
+	const size_t row = blockIdx.x;
+	const unsigned tid = threadIdx.x + threadIdx.y * F::block_dim.x;
+	const unsigned nthreads = F::block_dim.x * F::block_dim.y;
+
+	cplx r[F::storage_size];
+
+	for (unsigned b = 0; b < count; b++) {
+
+		const cplx* line = B + b * apart + row * nx;
+
+#pragma unroll
+		for (unsigned i = 0; i < F::storage_size; i++) {
+
+			unsigned e = threadIdx.x + i * F::stride;
+			r[i] = ((i < F::elements_per_thread) && (e < nx)) ? line[e] : czero();
+		}
+
+		__syncthreads();
+		F().execute(r, smem);
+		__syncthreads();
+
+#pragma unroll
+		for (unsigned i = 0; i < F::elements_per_thread; i++) {
+
+			unsigned e = threadIdx.x + i * F::stride;
+
+			if (e < P)
+				exch[b * P + e] = r[i];
+		}
+	}
+
+	__syncthreads();
+
+	for (unsigned e = tid; e < P; e += nthreads) {
+
+		cplx v[MRLANG_LINES_MOST];
+
+		for (unsigned b = 0; b < count; b++)
+			v[b] = exch[b * P + e];
+
+		op.mix(row * P + e, v);
+
+		for (unsigned b = 0; b < count; b++)
+			exch[b * P + e] = v[b];
+	}
+
+	__syncthreads();
+
+	for (unsigned b = 0; b < count; b++) {
+
+		cplx* line = B + b * apart + row * nx;
+
+#pragma unroll
+		for (unsigned i = 0; i < I::storage_size; i++) {
+
+			unsigned e = threadIdx.x + i * I::stride;
+			r[i] = ((i < I::elements_per_thread) && (e < P)) ? exch[b * P + e] : czero();
+		}
+
+		__syncthreads();
+		I().execute(r, smem);
+		__syncthreads();
+
+#pragma unroll
+		for (unsigned i = 0; i < I::elements_per_thread; i++) {
+
+			unsigned e = threadIdx.x + i * I::stride;
+
+			if (e < nx)
+				line[e] = r[i];
+		}
+	}
+}
+
 /* A straight copy between two passes. */
 struct Plain {
 
@@ -256,6 +366,23 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Op op, cudaStream_t stream)
 	inner<P, Op><<<(unsigned)((rows + R::lines - 1) / R::lines), R::F::block_dim, R::smem, stream>>>(B, rows, nx, op);
 	return true;
 }
+
+template <unsigned P, class Op>
+bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, Op op, cudaStream_t stream)
+{
+	using M = Mixed<P>;
+
+	if (!allow(mixed<P, Op>, M::smem(count)))
+		return false;
+
+	mixed<P, Op><<<(unsigned)rows, M::F::block_dim, M::smem(count), stream>>>(B, rows, nx, count, apart, op);
+	return true;
+}
+
+/* The passes that only copy are the same in every kernel: compiled once,
+ * in support.cu, for every length. */
+bool plain_in(unsigned P, const Geom& m, Plain op, cudaStream_t stream, size_t rows);
+bool plain_out(unsigned P, const Geom& m, Plain op, cudaStream_t stream, size_t rows);
 
 /* The scratch volumes of the kernels of this library, kept between calls
  * and grown as needed; mrlang_lines_release frees them. */
