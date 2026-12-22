@@ -300,6 +300,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("power", f64, [ptr, i64, i64]),
                 ("fista", i64, [ptr]),
                 ("admm", i64, [ptr]),
+                ("gauss_newton", i64, [ptr]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
@@ -450,7 +451,11 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
         fn.restype = None
     # A form with a centred transform has a line kernel in its even
     # spelling only; one without is the same for either parity.
-    if kind == "cuda" and not double and (even or "centered" not in text):
+    # Until they are measured on a card, the line kernels replace the plain
+    # kernel only where they were asked for: the zero-filled convolution
+    # (`toeplitz="lines"`), or everything they take with MRLANG_LINES=1.
+    wanted = "{corner}" in text or os.environ.get("MRLANG_LINES") == "1"
+    if kind == "cuda" and not double and wanted and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
         if fused is not None:
             return fused
@@ -467,7 +472,27 @@ def lines():
     lib = ctypes.CDLL(str(path))
     lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_stream.restype = None
+    lib.mrlang_lines_held_bytes.restype = ctypes.c_uint64
+    lib.mrlang_lines_release.restype = None
     return lib
+
+
+def release_scratch(device=None) -> int:
+    """Hand back the card memory the line kernels keep between calls (two
+    volumes of the largest size they ran at); they take it again when they
+    next run.  Answers the bytes freed.  The planner calls this before it
+    calls memory short."""
+    lib = lines()
+    if lib is None:
+        return 0
+    held = int(lib.mrlang_lines_held_bytes())
+    if held:
+        import torch
+
+        with torch.cuda.device(device):
+            torch.cuda.synchronize()
+            lib.mrlang_lines_release()
+    return held
 
 
 def line_length(need: int) -> int:
@@ -525,5 +550,6 @@ def counters(kind: str = "cpu") -> dict[str, int]:
             launches=int(lib.mrlang_cuda_launch_count()),
             allocations=int(lib.mrlang_cuda_allocation_count()),
             cached_bytes=int(lib.mrlang_cuda_cached_bytes()),
+            line_bytes=0 if lines() is None else int(lines().mrlang_lines_held_bytes()),
         )
     return out

@@ -288,6 +288,11 @@ EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
   return checked(admm(v, *f));
 }
 
+EXPORT int64_t mrlang_cuda_gauss_newton(Newton *f, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(gauss_newton(v, *f));
+}
+
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }

@@ -222,9 +222,9 @@ class Train:
 @dataclasses.dataclass
 class Tables:
     pulse_ints: torch.Tensor  # (pulses, 5) int32, 6 with shapes
-    pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 2 with flow
+    pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 2 that wind
     sample_ints: torch.Tensor  # (samples, 3) int32
-    sample_times: torch.Tensor  # (samples, 2), 3 with flow
+    sample_times: torch.Tensor  # (samples, 2), 3 with those that wind
     factors: torch.Tensor  # (samples,) complex128: what a sample is multiplied by
     phased: bool
     states: int
@@ -372,6 +372,8 @@ def _tables(
     phased = phased or precessing or shaped
     if shaped:
         axis = 0.0
+    # The kernels of shaped pulses with diffusion read flow's columns too.
+    winds = flow is not None or (diffusion and shaped and not pools)
 
     pulses: list[dict] = []
     samples: list[dict] = []
@@ -539,13 +541,13 @@ def _tables(
         if pools:
             shape = p.get("shape")
             values[-1].append(0.0 if shape is None else shapes[shape].deposit)
-        if flow is not None:
-            turns = flow * p["dt"], p.get("moment", 0.0)
+        if winds:
+            turns = (flow or 0.0) * p["dt"], p.get("moment", 0.0)
             values[-1] += [v / (2 * math.pi) for v in turns]
         first, before = end, p
 
     def lapse(sample: dict) -> tuple[float, ...]:
-        moment = (sample["moment"] / (2 * math.pi),) if flow is not None else ()
+        moment = (sample.get("moment", 0.0) / (2 * math.pi),) if winds else ()
         return sample["lapse"], *moment
 
     sample_ints = [

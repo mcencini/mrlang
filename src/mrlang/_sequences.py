@@ -516,6 +516,7 @@ class SequenceModel(NonlinearOperator):
         derivatives: bool,
         voxels: slice | None = None,
         sliced: bool = False,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The Jacobian ``(rows, parameters, V)`` of some voxels, whose last
         column is the signal of a unit amplitude; that column alone without
@@ -544,9 +545,10 @@ class SequenceModel(NonlinearOperator):
                 for n, s in zip(self.unknown, slopes, strict=True)
             ]
         columns = k + 1 if derivatives else 1
-        J = torch.empty(
-            (self.rows, columns, count), dtype=torch.complex64, device=x.device
-        )
+        J = out
+        if J is None:
+            shape = (self.rows, columns, count)
+            J = torch.empty(shape, dtype=torch.complex64, device=x.device)
         more = {}
         if derivatives and k:
             more = dict(
@@ -596,6 +598,15 @@ class SequenceModel(NonlinearOperator):
         J = self._simulate(x, True)
         y = (J[:, -1] * x[-1].reshape(-1)).reshape(self.oshape)
         return y, self._jacobian(J)
+
+    def _relinearize(self, x: torch.Tensor, J: LinearOperator | None):
+        if J is None or isinstance(J, TorchOp):
+            return self._evaluate_and_linearize(x)
+        held = J._factors()[0].weights
+        columns = held.reshape(self.rows, self.ishape[0], -1)
+        self._simulate(x, True, out=columns)
+        held[:0].zero_()  # what is derived from it sees that it changed
+        return (columns[:, -1] * x[-1].reshape(-1)).reshape(self.oshape), J
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         self._check(x)
