@@ -52,8 +52,35 @@ extern "C" void mrlang_lines_release(void)
 
 extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }
 
-/* The shortest compiled length that is at least `need`, or 0. */
 #include "lines_sizes.h"
+
+namespace mrlang_lines {
+
+bool plain_in(unsigned P, const Geom& m, Plain op, cudaStream_t stream, size_t rows)
+{
+	switch (P) {
+#define MRLANG_LINES_PLAIN(n) case n: return pass_in<n>(m, op, stream, rows);
+	MRLANG_LINES_SIZES(MRLANG_LINES_PLAIN)
+#undef MRLANG_LINES_PLAIN
+	}
+
+	return false;
+}
+
+bool plain_out(unsigned P, const Geom& m, Plain op, cudaStream_t stream, size_t rows)
+{
+	switch (P) {
+#define MRLANG_LINES_PLAIN(n) case n: return pass_out<n>(m, op, stream, rows);
+	MRLANG_LINES_SIZES(MRLANG_LINES_PLAIN)
+#undef MRLANG_LINES_PLAIN
+	}
+
+	return false;
+}
+
+} // namespace mrlang_lines
+
+/* The shortest compiled length that is at least `need`, or 0. */
 
 extern "C" int64_t mrlang_lines_length(int64_t need)
 {

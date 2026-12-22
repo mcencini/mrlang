@@ -1939,6 +1939,17 @@ def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
     bare = mr.NUFFT(traj, shape, toeplitz="lines").N(x)
     sets = mr.NUFFT(traj, shape, toeplitz="sets").N(x)
     assert (bare - sets).norm() < 2e-5 * bare.norm()
+    # With a subspace basis, real and complex.
+    frames = 5
+    traj = (torch.rand(frames, 400, len(shape), generator=g) - 0.5).to(device)
+    traj = traj * torch.tensor(shape, device=device)
+    v = torch.randn(3, *shape, dtype=torch.complex64, generator=g).to(device)
+    for dtype in (torch.float32, torch.complex64):
+        B = torch.randn(3, frames, dtype=dtype, generator=g).to(device)
+        want = mr.Sense(maps, traj=traj, basis=B, toeplitz="sets").N(v)
+        E = mr.Sense(maps, traj=traj, basis=B, toeplitz="lines")
+        assert (E.N(v) - want).norm() / want.norm() < 2e-5
+        assert "1 fused kernel" in E.N.plan(device)
 
 
 def _host_line_kernel(op, tmp_path):
@@ -1984,8 +1995,7 @@ def test_generated_line_kernels_on_the_host(shape, coils, storage, tmp_path):
     """What the compiler writes for a card, run on the CPU: the passes'
     geometry and the generated load, middle and store, against the product
     applied the plain way."""
-    from mrlang._apply import _memref
-    from mrlang._linop import Pad, resolved
+    from mrlang._linop import Pad
 
     g = torch.Generator().manual_seed(5)
     big = tuple(2 * n for n in shape)
@@ -2002,6 +2012,13 @@ def test_generated_line_kernels_on_the_host(shape, coils, storage, tmp_path):
     made = _host_line_kernel(op, tmp_path)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, shape, g)
+
+
+def _against_the_plain_way(op, made, shape, g):
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
     fn, weights = made
     x = torch.randn(shape, dtype=torch.complex64, generator=g)
     y = torch.empty(shape, dtype=torch.complex64)
@@ -2011,6 +2028,44 @@ def test_generated_line_kernels_on_the_host(shape, coils, storage, tmp_path):
     assert fn(*_memref(x), *args, *_memref(y)) == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
+@pytest.mark.parametrize("coils", [0, 2])
+@pytest.mark.parametrize("basis", ["real", "bfloat16", "complex"])
+def test_generated_line_kernels_with_a_basis_on_the_host(shape, coils, basis, tmp_path):
+    """The same with a matrix across coefficients in the innermost pass: the
+    subspace normal, for a number of coefficients read at run time."""
+    from mrlang._linop import Pad
+
+    g = torch.Generator().manual_seed(6)
+    count = 3
+    big = tuple(2 * n for n in shape)
+    lead = (coils,) if coils else ()
+    full = (*lead, count, *big)
+    Z = Pad((*lead, count, *shape), full, corner=True)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=False)
+    entries = count * (count + 1) // 2
+    if basis == "complex":
+        T = torch.randn(entries, *big, dtype=torch.complex64, generator=g)
+        for j in range(count):  # a Hermitian matrix has a real diagonal
+            T[j + j * (j + 1) // 2].imag = 0
+        K = mr.Mix(T, full, axis=len(lead), packed=True)
+    else:
+        T = torch.randn(entries, *big, generator=g)
+        kept = torch.bfloat16 if basis == "bfloat16" else None
+        K = mr.Mix(T, full, axis=len(lead), packed=True, storage=kept)
+    op = Z.H @ F.H @ K @ F @ Z
+    image = (count, *shape)
+    if coils:
+        maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
 
 
 def ctypes_int(value):
