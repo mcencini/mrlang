@@ -1478,10 +1478,12 @@ def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
             assert f"of {slab} along the leading axis of 6" in Ek.N.plan(device)
     assert K._made is None  # nothing the size of the bank was made
     assert sorted(size for size, _ in K._scratch) == [1, 2, 4]
-    # Whole, the maps are made once and kept.
+    # Whole, with the kernels where the arithmetic runs, the maps are made
+    # once and kept.  (Kernels in host memory always run as slabs.)
+    Kd = mr.CoilKernels(k.to(device), ishape)
     with mr.memory(slab=nc):
-        assert rel(Ek.N(x), E.N(x)) < 1e-5
-    assert K._made is not None
+        assert rel((S @ F @ Kd).N(x), E.N(x)) < 1e-5
+    assert Kd._made is not None
     # Non-Cartesian, the kernels serve the coils the transform is given.
     traj = ((torch.rand(200, n) - 0.5) * torch.tensor(shape)).to(device)
     A = mr.NUFFT(traj, (nc, *shape))
