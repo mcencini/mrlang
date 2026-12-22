@@ -518,11 +518,14 @@ def run(op: Linop, x: torch.Tensor, run_whole):
         )
     acc = None
     pending: list = []  # slabs on their way back to the host
-    stage(0)
+    if two:
+        stage(0)
     for k in range(c.slabs):
         a, b = bounds(k)
         buf = k % buffers
-        if k + 1 < c.slabs:
+        if not two:
+            stage(k)  # one buffer: filled when the slab before it is done with it
+        elif k + 1 < c.slabs:
             stage(k + 1)  # crosses while slab k is computed
         if two and ready[buf] is not None:
             main.wait_event(ready[buf])

@@ -13,6 +13,7 @@ import torch
 
 dev = "cuda"
 nc, n = (int(v) for v in sys.argv[1:3]) if len(sys.argv) > 2 else (32, 320)
+full = len(sys.argv) > 3  # also the case that needs the bank on the card
 torch.manual_seed(0)
 maps_host = mr.pin(torch.randn(nc, n, n, dtype=torch.complex64))
 mask = (torch.rand(n, n, device=dev) < 0.3).float()
@@ -65,7 +66,7 @@ for budget in (bank / 4, bank / 16):
             ms, peak, out = measure(N, x)
             line = N.plan(dev).splitlines()[-2].strip()
         print(
-            f"maps on the host, budget {budget:5.0f} MiB, {streams} stream(s): {ms:7.2f} ms, PyTorch peak {peak:6.1f} MiB, held between calls {torch.cuda.memory_allocated() / 2**20 - resident:6.1f} MiB, difference {float((out - ref).norm() / ref.norm()):.1e}"
+            f"maps on the host, budget {budget:5.0f} MiB, {streams} stream(s): {ms:7.2f} ms, PyTorch peak {peak:6.1f} MiB, difference {float((out - ref).norm() / ref.norm()):.1e}"
         )
         print("   ", line)
         del N
