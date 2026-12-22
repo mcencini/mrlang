@@ -210,7 +210,11 @@ def _over_axes(
         blocks[0]
         if count == 1
         else _Block([(1.0, b) for b in blocks], 0, 0, True, True)
-    )  # noqa: E501
+    )
+    if traj is not None and count > 1:
+        from ._nufft import share_the_card
+
+        E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
     # The image as (items, coefficients, *spatial), and the samples back as
     # (coils, *axes, *samples).
     order = (*items, *kept, *range(n, len(shape)))

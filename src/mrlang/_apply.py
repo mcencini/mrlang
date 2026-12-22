@@ -162,7 +162,9 @@ def _nested(op: LinearOperator, device: torch.device) -> list[str]:
         text = [
             line
             for line in text
-            if "memory: runs whole" not in line and "  normal: " not in line
+            if "memory: runs whole" not in line
+            and "  normal: " not in line
+            and "  items: " not in line
         ]
         if getattr(term, "_any_precision", False) and not _terms(term):
             text = [f"{term!r}  [{term._label}]"]
@@ -214,7 +216,8 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         lines += _nested(s.op, device)
     if plan.note:
         lines.append(f"  note: {plan.note}")
-    lines += [f"  normal: {why}" for why in _reasons(op, [])]
+    for why in _reasons(op, []):
+        lines.append(f"  {'items' if ' items' in why else 'normal'}: {why}")
     from . import _stream
 
     lines += _stream.explain(op, device)
