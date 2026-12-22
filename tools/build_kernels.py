@@ -201,6 +201,15 @@ def catalog() -> list[mr.LinearOperator]:
                     if maps is not None:
                         C = mr.Coils(maps, (2, *small))
                         ops.append(C.H @ N @ C)
+    # A set's ramps alone, so that a product the catalog does not hold whole
+    # (two Toeplitz operators in a row) still runs, factor by factor.
+    from mrlang._nufft import _Ramp
+
+    for ndim in (1, 2, 3):
+        for lead in ((), (2,), (2, 2)):
+            for axis in range(ndim):
+                ramp = torch.ones(2, *(1,) * (ndim - 1 - axis), dtype=torch.complex64)
+                ops.append(_Ramp(ramp, (*lead, *(2,) * ndim)))
     # Toeplitz normal operators (non-Cartesian A^H A without gridding), a
     # frequency set at a time: a linear phase, FFT at the image's size, the
     # set's part of the transfer function, inverse FFT, the phase taken off;

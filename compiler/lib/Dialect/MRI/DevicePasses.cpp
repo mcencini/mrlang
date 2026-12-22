@@ -94,6 +94,80 @@ struct CollapseParallelLoopsPass
   }
 };
 
+/// Inside a GPU kernel the collapsed loop index is taken apart again, a
+/// division and a remainder per dimension, and MLIR does both on 64-bit
+/// signed integers: eight such divisions an element for a rank-5 array,
+/// which a card does slowly (a plain multiplication ran at 1.5 times
+/// PyTorch's time on an RTX 4060 for it).  The numbers are indices of
+/// arrays on the card, never negative and below 2^32 (the frontend refuses
+/// larger arrays there), so each pair becomes one 32-bit unsigned division
+/// and a multiplication.
+struct NarrowIndexDivisionsPass
+    : PassWrapper<NarrowIndexDivisionsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NarrowIndexDivisionsPass)
+  StringRef getArgument() const final { return "mri-narrow-index-divisions"; }
+  StringRef getDescription() const final {
+    return "32-bit unsigned index divisions in GPU kernels";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect>();
+  }
+
+  void runOnOperation() override {
+    getOperation().walk([&](gpu::GPUFuncOp func) {
+      SmallVector<Operation *> divisions, remainders;
+      func.walk([&](Operation *op) {
+        if (!op->getNumResults() || !op->getResult(0).getType().isIndex())
+          return;
+        if (isa<arith::DivSIOp, arith::DivUIOp>(op))
+          divisions.push_back(op);
+        else if (isa<arith::RemSIOp, arith::RemUIOp>(op))
+          remainders.push_back(op);
+      });
+      // (dividend, divisor, block) -> the narrow quotient, as an index.
+      DenseMap<std::tuple<Value, Value, Block *>, Value> quotients;
+      Type i32 = IntegerType::get(func.getContext(), 32);
+      auto quotient = [&](Operation *op) {
+        Value a = op->getOperand(0), d = op->getOperand(1);
+        auto key = std::make_tuple(a, d, op->getBlock());
+        auto it = quotients.find(key);
+        if (it != quotients.end() &&
+            it->second.getDefiningOp()->isBeforeInBlock(op))
+          return it->second;
+        OpBuilder b(op);
+        Location loc = op->getLoc();
+        Value q = b.create<arith::DivUIOp>(
+            loc, b.create<arith::IndexCastUIOp>(loc, i32, a),
+            b.create<arith::IndexCastUIOp>(loc, i32, d));
+        Value wide = b.create<arith::IndexCastUIOp>(loc, b.getIndexType(), q);
+        quotients[key] = wide;
+        return wide;
+      };
+      // In program order, so that a quotient serves the operations after it.
+      SmallVector<Operation *> all(divisions.begin(), divisions.end());
+      all.append(remainders.begin(), remainders.end());
+      SmallVector<Operation *> ordered;
+      func.walk([&](Operation *op) {
+        if (llvm::is_contained(all, op))
+          ordered.push_back(op);
+      });
+      for (Operation *op : ordered) {
+        Value q = quotient(op);
+        if (isa<arith::DivSIOp, arith::DivUIOp>(op)) {
+          op->getResult(0).replaceAllUsesWith(q);
+        } else {
+          OpBuilder b(op);
+          Location loc = op->getLoc();
+          Value back = b.create<arith::MulIOp>(loc, q, op->getOperand(1));
+          Value r = b.create<arith::SubIOp>(loc, op->getOperand(0), back);
+          op->getResult(0).replaceAllUsesWith(r);
+        }
+        op->erase();
+      }
+    });
+  }
+};
+
 struct AllocOnDevicePass
     : PassWrapper<AllocOnDevicePass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(AllocOnDevicePass)
@@ -214,4 +288,5 @@ void mrlang::mri::registerDevicePasses() {
   PassRegistration<ReductionsInnermostPass>();
   PassRegistration<CollapseParallelLoopsPass>();
   PassRegistration<AllocOnDevicePass>();
+  PassRegistration<NarrowIndexDivisionsPass>();
 }

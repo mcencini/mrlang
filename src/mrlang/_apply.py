@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import dataclasses
+import math
 
 import torch
 
@@ -226,6 +227,15 @@ def _run(
         if x.dtype in (torch.complex128, torch.float64)
         else torch.complex64
     )
+    if (
+        x.device.type == "cuda"
+        and max(math.prod(op.ishape), math.prod(op.oshape)) >= 2**32
+    ):
+        # Kernels on a card take the element index apart in 32 bits
+        # (mri-narrow-index-divisions).
+        raise NotImplementedError(
+            "arrays of 2^32 elements or more are not supported on a card"
+        )
     from . import _stream
 
     streamed = _stream.run(op, x, _run)
