@@ -31,8 +31,8 @@ jobs:
   platforms:
     runs-on: ubuntu-24.04
     outputs:
-      build: ${{ steps.pick.outputs.build }}
-      test: ${{ steps.pick.outputs.test }}
+      all: ${{ steps.pick.outputs.all }}
+      linux: ${{ steps.pick.outputs.linux }}
     steps:
       - id: pick
         env:
@@ -42,9 +42,13 @@ jobs:
           arm='{"target":"linux-aarch64","runner":"ubuntu-24.04-arm","sysroot":"linux-aarch64"}'
           mac='{"target":"macos-arm64","runner":"macos-15"}'
           win='{"target":"windows-x86_64","runner":"windows-2025"}'
-          if [ "$ALL" = true ]; then list="$linux,$arm,$mac,$win"; else list="$linux"; fi
-          echo "build=[$list]" >> "$GITHUB_OUTPUT"
-          echo "test=[$list]" >> "$GITHUB_OUTPUT"
+          if [ "$ALL" = true ]; then
+            all="$linux,$arm,$mac,$win" native="$linux,$arm"
+          else
+            all="$linux" native="$linux"
+          fi
+          echo "all=[$all]" >> "$GITHUB_OUTPUT"
+          echo "linux=[$native]" >> "$GITHUB_OUTPUT"
 
   # Everything that can be built from x86-64 Linux: the generated kernels and
   # the FFT runtime of every platform, and the macOS and Windows NUFFT.
@@ -53,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.platforms.outputs.build) }}
+        include: ${{ fromJSON(needs.platforms.outputs.all) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -91,10 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.platforms.outputs.build) }}
-        exclude:
-          - target: macos-arm64
-          - target: windows-x86_64
+        include: ${{ fromJSON(needs.platforms.outputs.linux) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -136,7 +137,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.platforms.outputs.build) }}
+        include: ${{ fromJSON(needs.platforms.outputs.all) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -163,7 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.platforms.outputs.test) }}
+        include: ${{ fromJSON(needs.platforms.outputs.all) }}
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
