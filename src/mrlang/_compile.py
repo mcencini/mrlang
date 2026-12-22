@@ -212,7 +212,7 @@ def build_runtime(kind: str, out: pathlib.Path) -> None:
     """Compile the runtime library for a device kind (per level on the CPU)."""
     rt = _ROOT / "runtime"
     if kind == "cpu":
-        inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'pocketfft'}"]
+        inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'ducc0' / 'src'}"]
         src = [
             str(p) for p in (rt / "cpu").glob("*.cpp") if p.name != "nufft.cpp"
         ]  # tools/build_nufft.py

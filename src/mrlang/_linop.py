@@ -101,7 +101,12 @@ class LinearOperator:
         whole operator is one fused kernel or a sequence of smaller ones."""
         from ._apply import describe
 
-        return describe(self, torch.device(device))
+        text = describe(self, torch.device(device))
+        if torch.device(device).type == "cpu" and "FFT" in text:
+            from . import _fft
+
+            text += f"\n  CPU FFTs: {_fft.describe()}"
+        return text
 
     @property
     def type(self) -> str:
