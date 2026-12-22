@@ -31,9 +31,17 @@ from toolchain import (
     toolchain,
 )
 
+# A plain tuple: build_wheel.py reads it without running this file.
 MODULES = (
-    *("design", "low_rank", "networks", "solvers", "solvers64", "wavelet"),
-    *("epg_adjoint", "pools", "pulse"),
+    "design",
+    "low_rank",
+    "networks",
+    "solvers",
+    "solvers64",
+    "wavelet",
+    "epg_adjoint",
+    "pools",
+    "pulse",
 )
 # Modules that are another one's sources with other settings.
 VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
