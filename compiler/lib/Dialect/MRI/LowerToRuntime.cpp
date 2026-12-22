@@ -101,6 +101,7 @@ std::unique_ptr<Pass> mrlang::mri::createLowerToRuntimePass() {
 void mrlang::mri::registerPasses() {
   registerPass(createLowerToLinalgPass);
   registerPass(createReuseBuffersPass);
+  registerPass(createEmitLinesPass);
   registerPass(createLowerToRuntimePass);
   registerDevicePasses();
   registerEPGPasses();

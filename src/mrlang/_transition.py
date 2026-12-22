@@ -15,6 +15,8 @@ import math
 
 import torch
 
+from ._pulse import _Play
+
 BINS = 64
 THETA_MAX = 2.0 * math.pi
 
@@ -77,47 +79,6 @@ class PulseShape:
 HARD = PulseShape(torch.ones(1, dtype=torch.float64), 1e-6)
 
 
-def compose_spinor(drive: torch.Tensor, tangent: torch.Tensor, turn_z: torch.Tensor):
-    """The Cayley-Klein pair of a pulse and its derivative along ``tangent``.
-
-    One SU(2) rotation per sample (first dimension of ``drive``), in play
-    order, about ``(drive.real, drive.imag, turn_z)`` in radians per sample.
-    """
-    spins = torch.broadcast_shapes(drive.shape[1:], turn_z.shape)
-    a = torch.ones(spins, dtype=torch.complex128)
-    b, da, db = torch.zeros_like(a), torch.zeros_like(a), torch.zeros_like(a)
-    for sample, change in zip(drive, tangent, strict=True):
-        square = sample.real**2 + sample.imag**2 + turn_z**2
-        slope = 2 * (sample.real * change.real + sample.imag * change.imag)
-        # Smooth functions of the squared angle, taken by series near the
-        # origin, where the root has no derivative.
-        turning = square > 1e-6
-        safe = torch.where(turning, square, 1.0)
-        angle = torch.sqrt(safe)
-        cosine = torch.where(
-            turning, torch.cos(angle / 2), 1 - square / 8 + square**2 / 384
-        )
-        scale = torch.where(
-            turning, torch.sin(angle / 2) / angle, 0.5 - square / 48 + square**2 / 3840
-        )
-        dcosine = -0.25 * scale * slope
-        dscale = slope * torch.where(
-            turning, (0.5 * cosine - scale) / (2 * safe), -1 / 48 + square / 1920
-        )
-        across, dacross = sample.conj(), change.conj()
-        step_a = cosine - 1j * turn_z * scale
-        dstep_a = dcosine - 1j * turn_z * dscale
-        step_b = -1j * across * scale
-        dstep_b = -1j * (dacross * scale + across * dscale)
-        a, b, da, db = (
-            step_a * a - step_b * b.conj(),
-            step_b * a.conj() + step_a * b,
-            dstep_a * a + step_a * da - dstep_b * b.conj() - step_b * db.conj(),
-            dstep_b * a.conj() + step_b * da.conj() + dstep_a * b + step_a * db,
-        )
-    return a, b, da, db
-
-
 def slice_positions(points: int, extent: float) -> torch.Tensor:
     """Where across the slice, in slice thicknesses from its centre."""
     if points < 1:
@@ -125,6 +86,30 @@ def slice_positions(points: int, extent: float) -> torch.Tensor:
     if points == 1:
         return torch.zeros(1, dtype=torch.float64)
     return torch.linspace(-extent / 2, extent / 2, points, dtype=torch.float64)
+
+
+def _composed(weight, theta, turn_z):
+    """The pairs ``(turn_z, theta)`` of a pulse of samples ``weight * theta``
+    that turns spins by ``turn_z`` more in each, and their derivatives by
+    ``theta``."""
+    points = len(turn_z) * len(theta)
+    flips = torch.zeros((1, points, 2), dtype=torch.float64)
+    flips[0, :, 0] = theta.repeat(len(turn_z))
+    start = torch.zeros((4, points), dtype=torch.float64)
+    start[0] = 1
+    drive = torch.view_as_real(weight[None].resolve_conj()).contiguous()
+    turns = turn_z.to(torch.float64).repeat_interleave(len(theta))
+    with torch.enable_grad():
+        flips.requires_grad_()
+        pair = _Play.apply(drive, flips, None, None, turns, None, None, start)
+        # Points do not depend on each other: one sweep per number of a pair.
+        slopes = [
+            torch.autograd.grad(pair[i].sum(), flips, retain_graph=True)[0][0, :, 0]
+            for i in range(4)
+        ]
+    parts = [*pair.detach(), *slopes]
+    shaped = [x.reshape(len(turn_z), len(theta)) for x in parts]
+    return [torch.complex(*shaped[i : i + 2]) for i in range(0, 8, 2)]
 
 
 def transition_table(shape: PulseShape, positions: torch.Tensor) -> torch.Tensor:
@@ -137,12 +122,9 @@ def transition_table(shape: PulseShape, positions: torch.Tensor) -> torch.Tensor
         raise ValueError("a pulse that integrates to nothing has no flip angle")
     # Divided by its own integral: a spin on resonance turns through the flip
     # angle, about the axis at zero; the phase of the integral is the event's.
-    weight = (envelope / area)[:, None, None]
     theta = torch.linspace(0.0, THETA_MAX, BINS, dtype=torch.float64)
     rate = 2 * math.pi * shape.bandwidth_hz * positions[:, None]
-    a, b, da, db = compose_spinor(
-        weight * theta, weight.expand(-1, 1, BINS), rate * shape.dwell_s
-    )
+    a, b, da, db = _composed(envelope / area, theta, rate[:, 0] * shape.dwell_s)
     # Referenced to the middle of the pulse, where the instantaneous event it
     # stands for sits; what a spin turns under the slice gradient either side
     # of it is what the rephaser rewinds.

@@ -28,7 +28,8 @@
 //   precession of the states          _layout_complex.hpp, relax
 //   damping of an order by diffusion  _epg_cpu.cpp, Damping
 //   exchanging pools                  _pools.py and _layout_complex.hpp
-//                                     (relax_pools, SATURATES in pulse)
+//                                     (relax_pools, SATURATES in pulse);
+//                                     formed here from runtime/pools.h
 //   rotation of a shaped pulse        _layout_complex.hpp, rotate_spinor and
 //                                     the table read in pulse
 //
@@ -46,6 +47,8 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Pass/PassRegistry.h"
+
+#include "pools.h"
 
 using namespace mlir;
 using namespace mrlang::mri;
@@ -185,6 +188,108 @@ struct Math {
   }
 };
 
+} // namespace
+
+// Formulas of the run time, written over their number type, become IR when that
+// type is Symbol: its arithmetic emits the operation.  A Symbol without a value
+// is zero, and what it would add or multiply is not emitted.
+namespace mrlang::symbolic {
+
+thread_local const Math *emit = nullptr;
+struct Emitting { // the formulas in its scope go where `m` writes
+  explicit Emitting(const Math &m) { emit = &m; }
+  ~Emitting() { emit = nullptr; }
+};
+
+struct Symbol {
+  Value v;
+  Value value() const { return v ? v : emit->cst(0.0); }
+};
+struct Mask {
+  Value v;
+};
+
+inline Symbol constant(double c) { return {c == 0.0 ? Value() : emit->cst(c)}; }
+inline Symbol operator-(const Symbol &a) { return {a.v ? emit->neg(a.v) : a.v}; }
+inline Symbol operator+(const Symbol &a, const Symbol &b) {
+  return !a.v ? b : !b.v ? a : Symbol{emit->add(a.v, b.v)};
+}
+inline Symbol operator-(const Symbol &a, const Symbol &b) {
+  return !b.v ? a : !a.v ? -b : Symbol{emit->sub(a.v, b.v)};
+}
+inline Symbol operator*(const Symbol &a, const Symbol &b) {
+  return !a.v || !b.v ? Symbol{} : Symbol{emit->mul(a.v, b.v)};
+}
+inline Symbol operator/(const Symbol &a, const Symbol &b) {
+  return a.v ? Symbol{emit->b.create<arith::DivFOp>(emit->loc, a.v, b.v, emit->fast())}
+             : a;
+}
+inline Symbol operator+(const Symbol &a, double b) { return a + constant(b); }
+inline Symbol operator-(double a, const Symbol &b) { return constant(a) - b; }
+inline Symbol operator*(const Symbol &a, double b) {
+  return b == 0.0 ? Symbol{} : b == 1.0 ? a : a * constant(b);
+}
+inline Symbol operator*(double a, const Symbol &b) { return b * a; }
+inline Symbol operator/(double a, const Symbol &b) { return constant(a) / b; }
+
+inline Mask compare(arith::CmpFPredicate how, const Symbol &a, double b) {
+  return {emit->b.create<arith::CmpFOp>(emit->loc, how, a.value(), emit->cst(b))};
+}
+inline Mask operator<(const Symbol &a, double b) {
+  return compare(arith::CmpFPredicate::OLT, a, b);
+}
+inline Mask operator>=(const Symbol &a, double b) {
+  return compare(arith::CmpFPredicate::OGE, a, b);
+}
+// Known only when the kernel runs: both sides are computed.
+inline bool all_(const Mask &) { return false; }
+inline bool mixed_(const Mask &) { return true; }
+inline Symbol where_(const Mask &which, const Symbol &a, const Symbol &b) {
+  return a.v == b.v ? a : Symbol{emit->select(which.v, a.value(), b.value())};
+}
+
+inline Symbol exact_exp(const Symbol &x) { return {emit->expAndExpm1(x.value()).first}; }
+inline Symbol exact_sqrt(const Symbol &x) {
+  if (emit->lanes > 1)
+    return {emit->b.create<math::SqrtOp>(emit->loc, x.value())};
+  // By name: math.sqrt becomes a library call on a card.
+  auto name = emit->b.getStringAttr(emit->real.isF32() ? "llvm.sqrt.f32" : "llvm.sqrt.f64");
+  return {emit->b
+              .create<LLVM::CallIntrinsicOp>(emit->loc, TypeRange{emit->real}, name,
+                                             ValueRange{x.value()},
+                                             LLVM::FastmathFlagsAttr::get(
+                                                 emit->b.getContext(), {}))
+              .getResult(0)};
+}
+inline Symbol exact_sin(const Symbol &x) {
+  return x.v ? Symbol{emit->sincos(x.v).first} : x;
+}
+inline Symbol exact_cos(const Symbol &x) {
+  return x.v ? Symbol{emit->sincos(x.v).second} : constant(1.0);
+}
+
+// A time that is the same along every direction.
+template <int K> Multi<K, Symbol> operator*(Multi<K, Symbol> a, const Symbol &b) {
+  a.v = a.v * b;
+  for (Symbol &d : a.d)
+    d = d * b;
+  return a;
+}
+template <class N> Complex<N> operator*(const Complex<N> &a, const Symbol &b) {
+  return {a.re * b, a.im * b};
+}
+
+} // namespace mrlang::symbolic
+
+template <> struct mrlang::Innermost<mrlang::symbolic::Symbol> {
+  using type = double;
+};
+template <> struct mrlang::PerLane<mrlang::symbolic::Mask> : std::true_type {};
+
+namespace {
+
+using mrlang::symbolic::Symbol;
+
 /// Writes the body of the loop over voxels for one mri.epg.
 class Emitter {
 public:
@@ -205,7 +310,7 @@ public:
 private:
   enum { P = 0, M = 1, Z = 2 };
   enum { T1 = 0, T2 = 1, B1 = 2, B0 = 3, INVERSION = 4, T2_PRIME = 5, DIFFUSION = 6,
-         POOLS = 7 };
+         POOLS = 7, VELOCITY = 9 };
   static constexpr int64_t GHOSTS = 2; // orders -1 and -2 of p
 
   // -- storage --------------------------------------------------------------
@@ -298,6 +403,8 @@ private:
     Value lapse;                    // 2 pi times the precession time
     Value inverted;                 // derivative of c by the efficiency
     Value dt;
+    Value sway;                     // 2 pi times the interval's first moment
+    Value windC, windS, wind;       // turn of the order by its flow; 2 pi l a
   };
   using Triple = std::array<Value, 3>;
   using Pair = std::pair<Value, Value>;
@@ -307,20 +414,34 @@ private:
     return longitudinal() * (longitudinal() + 1) + 2 * pools * pools;
   }
   int derivative(int part) const { // of the operators; 0 is none
-    return part > 0 && wrt[part - 1] >= POOLS ? wrt[part - 1] - POOLS + 1 : 0;
+    int64_t of = part > 0 ? wrt[part - 1] : 0;
+    return of >= POOLS && of < VELOCITY ? of - POOLS + 1 : 0;
   }
   Value operators(Value row, int64_t entry);
+  int64_t blocks() const { // of operators: their values, then derivatives
+    int64_t n = 1;
+    for (int t = 1; t < parts; ++t)
+      n += derivative(t) > 0;
+    return n;
+  }
+  template <class F> void closedForms(F &&body);
+  void formOperators(Value seconds);
+  void formSampled(Value seconds);
+  void formShares();
   void exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z, bool zeroth);
   void orders(const Pulse &q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
               SmallVectorImpl<Value> &z, Value order);
   void step(Pulse q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
             Value order);
-  /// cos and sin of 2 pi b0 t, whole turns taken off first.
+  /// cos and sin of 2 pi (b0 t + velocity moment), whole turns taken off first.
   void rotateShaped(const Pulse &q, ArrayRef<Triple> before,
                     SmallVectorImpl<Triple> &x);
   void readShape(Value i, Value flags);
-  std::pair<Value, Value> precession(Value t) {
+  std::pair<Value, Value> precession(Value t, Value moment = {}) {
     Value turns = m.mul(b0, t);
+    return turned(velocity ? m.mad(velocity, moment, turns) : turns);
+  }
+  std::pair<Value, Value> turned(Value turns) {
     Value half = m.select(
         b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, turns, m.cst(0.0)),
         m.cst(-0.5), m.cst(0.5));
@@ -329,6 +450,13 @@ private:
         b.create<arith::FPToSIOp>(loc, m.integer(), m.add(turns, half)));
     auto [sine, cosine] = m.sincos(m.mul(m.sub(turns, whole), m.cst(TWO_PI)));
     return {cosine, sine};
+  }
+  /// What flow does to order `k`, from the table of `winding`.
+  void wound(Pulse &q, Value k) {
+    Value at = m.imul(k, m.index(2));
+    q.windC = b.create<memref::LoadOp>(loc, winding, ValueRange{at});
+    q.windS = b.create<memref::LoadOp>(loc, winding, ValueRange{m.iadd(at, m.index(1))});
+    q.wind = m.mul(q.wind, asNumber(k));
   }
   bool by(int64_t property) const { return llvm::is_contained(wrt, property); }
   void pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count);
@@ -348,14 +476,15 @@ private:
   bool looped;
   Math m;
 
-  Value voxel, state, stride, side;
+  Value voxel, state, stride, side, lower;
   Value rate1, rate2, slope1, slope2, b1;
-  Value b0, efficiency, rate3, slope3, diffusion;
+  Value b0, efficiency, rate3, slope3, diffusion, velocity;
   Value relax, turn, decay; // cells: { e1, e2, recovery, d1, d2 }, ...
   Value shaped; // cells: the rotation of a shaped pulse, then its derivative
   Value spin, lapse;        // cos and sin of the precession; of a sample
   Value damp;               // CPU: { longitudinal, transverse } per order
                             // GPU: { exp(-b), exp(-2 b), exp(-b / 3) }
+  Value winding;            // GPU: { cos, sin } of one order; else of each
   Value mix, mixed; // cells: operators of the interval; of a sample, summed
   Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0
   Value sums;               // coefficients on the temporal basis
@@ -420,6 +549,19 @@ void Emitter::step(Pulse q, bool frame, bool zeroth,
     weight1 = m.mul(q.dt, square);
     weight2 = m.mul(q.dt, m.add(m.add(square, l), m.cst(1.0 / 3.0)));
   }
+  if (velocity) {
+    // F+ = c + i a, F- likewise and Z = a - i c, all times one phase.
+    for (int t = 0; t < parts; ++t)
+      for (int which : {P, M, Z}) {
+        Value a = x[t][which], c = x[parts + t][which];
+        x[t][which] = m.mad(a, q.windC, m.mul(c, q.windS));
+        x[parts + t][which] = m.sub(m.mul(c, q.windC), m.mul(a, q.windS));
+        if (t > 0 && wrt[t - 1] == VELOCITY) {
+          x[t][which] = m.mad(q.wind, x[parts][which], x[t][which]);
+          x[parts + t][which] = m.sub(x[parts + t][which], m.mul(q.wind, x[0][which]));
+        }
+      }
+  }
   if (frame) {
     // Set 0 lies across the pulse's axis, set 1 along it: F+ = b + i a and
     // F- = b' + i a' in the frame of the pulse.  A new phase turns the frame.
@@ -432,14 +574,15 @@ void Emitter::step(Pulse q, bool frame, bool zeroth,
       a[P] = ap, a[M] = am, c[P] = bp, c[M] = bm;
     }
     for (int t = 1; t < parts; ++t) {
-      if (wrt[t - 1] != B0)
+      if (wrt[t - 1] != B0 && wrt[t - 1] != VELOCITY)
         continue;
+      Value weight = wrt[t - 1] == B0 ? q.lapse : q.sway;
       // The derivative of a turn is the turned state a quarter turn on.
       Triple &a = x[t], &c = x[parts + t], &a0 = x[0], &c0 = x[parts];
-      a[P] = m.sub(a[P], m.mul(q.lapse, c0[P]));
-      c[P] = m.mad(q.lapse, a0[P], c[P]);
-      a[M] = m.mad(q.lapse, c0[M], a[M]);
-      c[M] = m.sub(c[M], m.mul(q.lapse, a0[M]));
+      a[P] = m.sub(a[P], m.mul(weight, c0[P]));
+      c[P] = m.mad(weight, a0[P], c[P]);
+      a[M] = m.mad(weight, c0[M], a[M]);
+      c[M] = m.sub(c[M], m.mul(weight, a0[M]));
     }
   }
   SmallVector<Triple> relaxed;
@@ -645,6 +788,106 @@ Value Emitter::operators(Value row, int64_t entry) {
                                   op.getExchange(), at);
 }
 
+/// Calls body(rates, number) with the pools' rates as formulas of the tissue in
+/// `exchange`.  They are read where they are used: kept, they would take the
+/// registers of the states.
+template <class F> void Emitter::closedForms(F &&body) {
+  mrlang::symbolic::Emitting scope(m);
+  auto with = [&](auto kind, auto number) {
+    using P = decltype(kind);
+    using N = decltype(number);
+    N tissue[P::PROPERTIES];
+    for (int q = 0; q < P::PROPERTIES; ++q)
+      tissue[q] = mrlang_pools::Parts<N>::make([&](int part) {
+        return Symbol{operators(m.index(part), q)};
+      });
+    body(typename P::template Rates<N>(tissue), kind);
+  };
+  auto of = [&](auto kind) {
+    if (blocks() == 1)
+      with(kind, Symbol{});
+    else
+      with(kind, mrlang::Multi<2, Symbol>{});
+  };
+  if (semisolid && pools > 1)
+    of(mrlang_pools::Pools<true, true>{});
+  else if (semisolid)
+    of(mrlang_pools::Pools<false, true>{});
+  else
+    of(mrlang_pools::Pools<true, false>{});
+}
+
+// Which form three pools' exponential takes cannot be decided here: whoever
+// asks for `formed` has made sure that the series holds.
+template <class E, int n>
+mrlang_pools::Matrix<E, n> exponential(const mrlang_pools::Matrix<E, n> &x) {
+  if constexpr (n == 3)
+    return mrlang_pools::by_series<24>(mrlang_pools::Centred<E>(x));
+  else
+    return mrlang_pools::exponential(x);
+}
+
+/// `mix` for an interval of this length.
+void Emitter::formOperators(Value seconds) {
+  closedForms([&](const auto &rates, auto kind) {
+    using P = decltype(kind);
+    using N = std::decay_t<decltype(rates.rest[0])>;
+    constexpr int n = P::n, m_ = P::m;
+    auto put = [&](int entry, const N &x) {
+      mrlang_pools::Parts<N>::split(x, [&](int part, const Symbol &v) {
+        set(mix, v.value(), part * width() + entry);
+      });
+    };
+    const Symbol time{seconds};
+    const auto e = ::exponential(mrlang_pools::lasting(rates.a, time));
+    const auto f = ::exponential(mrlang_pools::lasting(rates.c, time));
+    for (int i = 0; i < n; ++i) {
+      N grown = rates.rest[i];
+      for (int j = 0; j < n; ++j) {
+        put(i * n + j, e.at[i][j]);
+        grown = grown - e.at[i][j] * rates.rest[j];
+      }
+      put(n * n + i, grown);
+    }
+    for (int i = 0; i < m_ * m_; ++i) {
+      put(n * n + n + 2 * i, f.at[i / m_][i % m_].re);
+      put(n * n + n + 2 * i + 1, f.at[i / m_][i % m_].im);
+    }
+  });
+}
+
+/// What the pools hold at rest, where `mix` has what grows back.
+void Emitter::formShares() {
+  closedForms([&](const auto &rates, auto kind) {
+    using N = std::decay_t<decltype(rates.rest[0])>;
+    constexpr int n = decltype(kind)::n;
+    for (int i = 0; i < n; ++i)
+      mrlang_pools::Parts<N>::split(rates.rest[i], [&](int part, const Symbol &v) {
+        set(mix, v.value(), part * width() + n * n + i);
+      });
+  });
+}
+
+/// `mixed` for a sample this long after its pulse.
+void Emitter::formSampled(Value seconds) {
+  closedForms([&](const auto &rates, auto kind) {
+    using P = decltype(kind);
+    using N = std::decay_t<decltype(rates.rest[0])>;
+    constexpr int m_ = P::m;
+    const auto f = ::exponential(mrlang_pools::lasting(rates.c, Symbol{seconds}));
+    for (int j = 0; j < m_; ++j) {
+      mrlang::Complex<N> sum = f.at[0][j];
+      for (int i = 1; i < m_; ++i)
+        sum = sum + f.at[i][j];
+      for (int which = 0; which < 2; ++which)
+        mrlang_pools::Parts<N>::split(
+            which ? sum.im : sum.re, [&](int part, const Symbol &v) {
+              set(mixed, v.value(), (part * pools + j) * 2 + which);
+            });
+    }
+  });
+}
+
 /// Relaxation and exchange of one order, `x` as in `step` for every pool and
 /// `z` the semisolid one per set and part.
 void Emitter::exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z,
@@ -765,6 +1008,8 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
       own.e2 = m.mul(q.e2, across), own.d2 = m.mul(q.d2, across);
       l = asNumber(k);
     }
+    if (velocity)
+      wound(own, k);
     orders(own, frame, zeroth, x, z, l);
     for (int i = banks * parts * 3; i < comps; ++i)
       store(to, i, k, z[i - banks * parts * 3]);
@@ -798,7 +1043,9 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
   b.create<memref::StoreOp>(loc, to, side, ValueRange{zero});
 }
 
-/// The same in place, for a GPU's stack: first the shift, then the pass.
+/// The same in place, for a GPU's stack: one walk up the orders that shifts and
+/// turns them.  F- comes from orders not reached yet; F+ from the last two,
+/// kept in registers before they are overwritten.
 void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value count) {
   Value zero = m.index(0), one = m.index(1);
   auto each = [&](llvm::function_ref<void(int, int)> body) {
@@ -814,34 +1061,35 @@ void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value coun
       });
     });
   });
-  when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, shifts, zero), [&] {
-    loop(zero, m.isub(count, shifts), [&](Value i) { // from the last order down
-      Value k = m.isub(m.isub(count, one), i), from = m.isub(k, shifts);
-      each([&](int set, int t) {
-        stack(component(set, t, P), k, stacked(component(set, t, P), from));
-      });
-    });
-    for (int64_t low = 0; low < GHOSTS; ++low)
-      when(m.less(m.index(low), shifts), [&] { // what crosses zero from m
-        each([&](int set, int t) {
-          Value v = stacked(component(set, t, M), m.isub(shifts, m.index(low)));
-          store(component(set, t, P), low, set % sets == 0 ? m.neg(v) : v);
-        });
-      });
-    loop(zero, count, [&](Value k) {
-      each([&](int set, int t) {
-        stack(component(set, t, M), k,
-              stacked(component(set, t, M), m.iadd(k, shifts)));
-      });
-    });
-  });
+  auto is = [&](int64_t by) {
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, shifts, m.index(by));
+  };
+  Value still = is(0), single = is(1);
+  /// F+ one and two orders below, as they were before this pulse.
+  auto below = [&](int set, int t, int64_t by) {
+    return 2 * (set * parts + t) + by - 1;
+  };
+  auto shifted = [&](int set, int t, Value k, bool zeroth) -> Triple {
+    Value p = stacked(component(set, t, P), k);
+    Value minus = stacked(component(set, t, M), m.iadd(k, shifts));
+    auto across = [&](Value v) { return set % sets == 0 ? m.neg(v) : v; };
+    Value up, next;
+    if (zeroth) { // what crosses zero comes from F-
+      up = across(minus);
+      next = across(stacked(component(set, t, M), one));
+    } else {
+      next = get(lower, below(set, t, 1));
+      up = b.create<arith::SelectOp>(loc, single, next, get(lower, below(set, t, 2)));
+    }
+    Emitter::set(lower, next, below(set, t, 2));
+    Emitter::set(lower, p, below(set, t, 1));
+    return {b.create<arith::SelectOp>(loc, still, p, up), minus,
+            stacked(component(set, t, Z), k)};
+  };
   auto order = [&](Value k, bool frame, bool zeroth) {
     SmallVector<Triple> x;
     SmallVector<Value> z;
-    each([&](int set, int t) {
-      x.push_back({stacked(component(set, t, P), k), stacked(component(set, t, M), k),
-                   stacked(component(set, t, Z), k)});
-    });
+    each([&](int set, int t) { x.push_back(shifted(set, t, k, zeroth)); });
     for (int i = banks * parts * 3; i < comps; ++i)
       z.push_back(stacked(i, k));
     Pulse own = q;
@@ -854,6 +1102,8 @@ void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value coun
       own.e2 = m.mul(q.e2, across), own.d2 = m.mul(q.d2, across);
       l = asNumber(k);
     }
+    if (velocity)
+      wound(own, k);
     orders(own, frame, zeroth, x, z, l);
     each([&](int set, int t) {
       for (int which : {P, M, Z})
@@ -921,6 +1171,7 @@ void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
     // Each order's damping from the one before: the exponents' second
     // differences are constant.
     Value along, across, alongStep, acrossStep, twice;
+    Value windC = m.cst(1.0), windS = m.cst(0.0);
     if (diffusion) {
       along = m.cst(1.0), across = get(damp, 2);
       alongStep = get(damp, 0), twice = acrossStep = get(damp, 1);
@@ -932,6 +1183,13 @@ void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
         own.e2 = m.mul(q.e2, across), own.d2 = m.mul(q.d2, across);
         along = m.mul(along, alongStep), across = m.mul(across, acrossStep);
         alongStep = m.mul(alongStep, twice), acrossStep = m.mul(acrossStep, twice);
+      }
+      if (velocity) {
+        own.windC = windC, own.windS = windS;
+        own.wind = m.mul(q.wind, m.cst(double(k)));
+        Value c = get(winding, 0), s = get(winding, 1);
+        Value next = m.sub(m.mul(windC, c), m.mul(windS, s));
+        windS = m.mad(windS, c, m.mul(windC, s)), windC = next;
       }
       SmallVector<Triple> x;
       for (int set = 0; set < banks; ++set)
@@ -969,12 +1227,14 @@ void Emitter::sample(Value j) {
     return m.splat(table(op.getSampleTimes(), j, which));
   };
   when(flag(flags, NEW_TIME), [&] {
+    if (mix && op.getFormed()) {
+      formSampled(time(0));
+      return;
+    }
     if (mix) { // the pools are recorded together: the operators' columns
       Value row = asIndex(table(op.getSampleInts(), j, 3));
-      int64_t n = longitudinal(), w = width(), blocks = op.getExchange() ? 1 : 0;
-      for (int t = 1; t < parts; ++t)
-        blocks += derivative(t) > 0;
-      for (int64_t block = 0; block < blocks; ++block)
+      int64_t n = longitudinal(), w = width();
+      for (int64_t block = 0; block < blocks(); ++block)
         for (int64_t i = 0; i < 2 * pools; ++i) {
           Value sum;
           for (int64_t pool = 0; pool < pools; ++pool) {
@@ -999,7 +1259,7 @@ void Emitter::sample(Value j) {
   if (b0)
     when(flag(flags, NEW_LAPSE), [&] {
       Value t = time(1);
-      auto [cosine, sine] = precession(t);
+      auto [cosine, sine] = precession(t, velocity ? time(2) : Value());
       Value size = m.magnitude(t);
       Value spread = m.expAndExpm1(m.neg(m.mul(rate3, size))).first;
       set(lapse, m.mul(spread, cosine), 0);
@@ -1084,8 +1344,8 @@ void Emitter::sample(Value j) {
         Value c = held[parts + t];
         v = {m.sub(m.mul(fr, c), m.mul(fi, a)), m.mad(fr, a, m.mul(fi, c))};
       }
-      if (t > 0 && wrt[t - 1] == B0) {
-        Value w = m.mul(time(1), m.cst(TWO_PI)); // times -i
+      if (t > 0 && (wrt[t - 1] == B0 || wrt[t - 1] == VELOCITY)) {
+        Value w = m.mul(time(wrt[t - 1] == B0 ? 1 : 2), m.cst(TWO_PI)); // times -i
         v = {m.mad(w, out[0].second, v.first), m.sub(v.second, m.mul(w, out[0].first))};
       } else if (t > 0 && wrt[t - 1] == T2_PRIME) {
         Value w = m.mul(m.magnitude(time(1)), slope3);
@@ -1167,14 +1427,13 @@ void Emitter::run(Value voxelStart) {
   }
   if (op.getDiffusion())
     diffusion = gather(op.getDiffusion());
+  if (op.getVelocity())
+    velocity = gather(op.getVelocity());
   if (op.getExchange()) {
-    int64_t blocks = 1;
-    for (int t = 1; t < parts; ++t)
-      blocks += derivative(t) > 0;
-    mix = cell(blocks * width()), mixed = cell(blocks * 2 * pools);
-    for (int64_t i = 0; i < blocks * width(); ++i)
+    mix = cell(blocks() * width()), mixed = cell(blocks() * 2 * pools);
+    for (int64_t i = 0; i < blocks() * width(); ++i)
       set(mix, m.cst(0.0), i);
-    for (int64_t i = 0; i < blocks * 2 * pools; ++i)
+    for (int64_t i = 0; i < blocks() * 2 * pools; ++i)
       set(mixed, m.cst(0.0), i);
     absorb = cell(3);
     for (int64_t i = 0; i < 3; ++i)
@@ -1192,6 +1451,7 @@ void Emitter::run(Value voxelStart) {
     int64_t n = looped ? 0 : op.getCapacity();
     state = cell(comps * row());
     if (looped) {
+      lower = cell(2 * banks * parts);
       loop(zero, m.index(comps * row()), [&](Value i) {
         b.create<memref::StoreOp>(loc, m.cst(0.0), state, ValueRange{i});
       });
@@ -1215,13 +1475,16 @@ void Emitter::run(Value voxelStart) {
     side = b.create<memref::AllocaOp>(loc, MemRefType::get({1}, b.getIndexType()));
     b.create<memref::StoreOp>(loc, zero, side, ValueRange{zero});
   }
+  if (mix && op.getFormed())
+    formShares();
   if (mix) // at rest every pool holds its share, which may be an unknown
     for (int pool = 0; pool < longitudinal(); ++pool)
       for (int t = 0; t < parts; ++t) {
         if (t > 0 && derivative(t) == 0)
           continue;
         int64_t n = longitudinal();
-        Value v = operators(zero, derivative(t) * width() + n * n + pool);
+        int64_t at = derivative(t) * width() + n * n + pool;
+        Value v = op.getFormed() ? get(mix, at) : operators(zero, at);
         int comp = pool < pools ? component(pool * sets, t, Z) : bound(0, t);
         if (unroll)
           store(comp, 0, v);
@@ -1246,6 +1509,15 @@ void Emitter::run(Value voxelStart) {
           loc, MemRefType::get({ShapedType::kDynamic}, m.number()),
           ValueRange{m.imul(op.getStates(), m.index(2))});
     }
+  }
+  if (velocity) {
+    if (looped || !unroll)
+      winding = looped ? cell(2 * op.getCapacity())
+                       : Value(b.create<memref::AllocaOp>(
+                             loc, MemRefType::get({ShapedType::kDynamic}, m.number()),
+                             ValueRange{m.imul(op.getStates(), m.index(2))}));
+    else
+      winding = cell(2), set(winding, m.cst(1.0), 0), set(winding, m.cst(0.0), 1);
   }
   if (op.getProjected()) {
     rows = b.create<memref::DimOp>(loc, op.getFactors(), 1);
@@ -1272,7 +1544,9 @@ void Emitter::run(Value voxelStart) {
     // flip does: most trains repeat both.
     when(flag(flags, NEW_INTERVAL), [&] {
       Value dt = m.splat(value(0));
-      if (mix) {
+      if (mix && op.getFormed()) {
+        formOperators(dt);
+      } else if (mix) {
         Value row = asIndex(table(op.getPulseInts(), i, 6));
         int64_t entries = cast<MemRefType>(mix.getType()).getDimSize(0);
         for (int64_t j = 0; j < entries; ++j)
@@ -1288,9 +1562,25 @@ void Emitter::run(Value voxelStart) {
       if (by(T2))
         set(relax, m.mul(m.mul(slope2, dt), e2), 4);
       if (b0 && sets == 2) {
-        auto [cosine, sine] = precession(m.splat(value(7)));
+        auto [cosine, sine] = precession(
+            m.splat(value(7)), velocity ? m.splat(value(9)) : Value());
         set(spin, cosine, 0);
         set(spin, sine, 1);
+      }
+      if (velocity) {
+        Value one = m.mul(velocity, m.splat(value(8)));
+        if (unroll && !looped) {
+          auto [cosine, sine] = turned(one);
+          set(winding, cosine, 0), set(winding, sine, 1);
+        } else {
+          loop(zero, op.getStates(), [&](Value k) {
+            auto [cosine, sine] = turned(m.mul(one, asNumber(k)));
+            Value at = m.imul(k, m.index(2));
+            b.create<memref::StoreOp>(loc, cosine, winding, ValueRange{at});
+            b.create<memref::StoreOp>(loc, sine, winding,
+                                      ValueRange{m.iadd(at, m.index(1))});
+          });
+        }
       }
       if (diffusion) {
         Value rate = m.neg(m.mul(diffusion, dt));
@@ -1378,6 +1668,10 @@ void Emitter::run(Value voxelStart) {
         q.frameC = cosine;
         q.lapse = m.splat(b.create<arith::MulFOp>(
             loc, value(7), b.create<arith::ConstantOp>(loc, b.getFloatAttr(m.real, TWO_PI))));
+        if (velocity) {
+          q.sway = m.mul(m.splat(value(9)), m.cst(TWO_PI));
+          q.wind = m.mul(m.splat(value(8)), m.cst(TWO_PI)); // of the first order
+        }
       }
     }
 

@@ -128,6 +128,27 @@ template <bool Last> struct Turn {
   }
 };
 
+/// p = z;  <r, z>
+struct Lead {
+  static constexpr int In = 0, Out = 1;
+  const cx *r, *z;
+  cx *p;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx a = z[i];
+    p[i] = a;
+    s[0] += dot<S>(r[i], a);
+  }
+};
+
+/// <r, z>
+struct Inner {
+  static constexpr int In = 0, Out = 1;
+  const cx *r, *z;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    s[0] += dot<S>(r[i], z[i]);
+  }
+};
+
 /// |x|^2
 struct Norm {
   static constexpr int In = 0, Out = 1;
@@ -244,6 +265,35 @@ enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, SLOTS };
 /// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
 /// count, out), zero(array, n) and clear(slot, count), beside the passes that
 /// are not a plain walk over the entries (shrink, tangent, roll, low_rank).
+/// Adam (BART's adam_update_apply, src/iter/iter6_ops.c) with the bias of the
+/// moments corrected as PyTorch does, for real numbers in either precision; a
+/// complex array is one of twice as many.
+///
+/// m += (1 - b1) (g - m);  v = b2 v + (1 - b2) w^2;  x -= step m / (sqrt(v) / root + eps)
+///
+/// w is g, or for entries that a constraint ties together their common size.
+template <class T> struct Adam {
+  static constexpr int In = 0, Out = 0;
+  T *x, *m, *v;
+  const T *g, *w;
+  T b1, b2, step, root, eps;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const T a = g[i], b = w[i];
+    m[i] += b1 * (a - m[i]);
+    v[i] = b2 * v[i] + (T(1) - b2) * b * b;
+    x[i] -= step * m[i] / (std::sqrt(v[i]) / root + eps);
+  }
+};
+
+template <class T>
+Adam<T> adam(void *x, void *m, void *v, const void *g, const void *w, double beta1, double beta2,
+             double step, double eps, int64_t t) {
+  const double first = 1 - std::pow(beta1, t), second = 1 - std::pow(beta2, t);
+  return {static_cast<T *>(x), static_cast<T *>(m), static_cast<T *>(v),
+          static_cast<const T *>(g), static_cast<const T *>(w), T(1 - beta1), T(beta2), T(step / first),
+          T(std::sqrt(second)), T(eps)};
+}
+
 template <class Backend> class Passes {
   int rs = RS, next = NEXT; // they trade places
 
@@ -285,6 +335,14 @@ public:
     else
       run(Curvature<false, false>{c(p), c(q), nullptr, 0, 0}, n, {}, {PQ});
   }
+  /// With a preconditioner z = M r: p = z and the scalar <r, z> in the place
+  /// of |r|^2.  The size of the right-hand side is still that of r.
+  void lead(void *r, void *z, void *p, bool started, int64_t n) {
+    if (!started)
+      run(Norm{c(r)}, n, {}, {SIZE});
+    run(Lead{c(r), c(z), c(p)}, n, {}, {rs});
+  }
+  void inner(void *r, void *z, int64_t n) { run(Inner{c(r), c(z)}, n, {}, {next}); }
   void reduce(void *r, void *q, int64_t n) { run(Reduce{c(r), c(q)}, n, {rs, PQ}, {next}); }
   void turn(void *x, void *r, void *p, bool last, int64_t n) {
     if (last)

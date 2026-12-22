@@ -104,7 +104,8 @@ struct System {
   int64_t count;
   double rho, lam;
   int32_t t; // the buffer for a term's image
-  int32_t padding;
+  int32_t z; // with a preconditioner, the buffer for its image of the residual
+  const Program *inverse; // the preconditioner, near K^-1, or null
 };
 
 /// q = K p but for the last term and for lam: the pass that follows adds
@@ -132,6 +133,9 @@ enum : int32_t { CG_X = 0, CG_R = 1, CG_P = 2, CG_Q = 3 };
 /// K x = b.  On entry x is the start and r is b; `started` says that x is not
 /// zero.  Stops when the residual falls below `tol` times b, for a positive
 /// `tol`.  Returns the iterations done, or -1 when a host step failed.
+///
+/// With a preconditioner M the search directions start from z = M r, and the
+/// scalars are <r, z>; the residual that is tested is still r.
 template <class V>
 int64_t cg(V &v, const System &K, int64_t n, bool started, double tol, int64_t iters,
            int64_t check) {
@@ -144,7 +148,15 @@ int64_t cg(V &v, const System &K, int64_t n, bool started, double tol, int64_t i
       return -1;
     v.residual(x, r, q, other(), K.rho, K.lam, n); // size = |r|^2;  r -= K x
   }
-  v.start(r, p, started, n); // p = r;  rs = |r|^2;  size = rs unless started
+  const bool plain = K.inverse == nullptr;
+  void *z = plain ? r : buffers[K.z];
+  if (plain) {
+    v.start(r, p, started, n); // p = r;  rs = |r|^2;  size = rs unless started
+  } else {
+    if (apply(v, *K.inverse, CG_R, K.z))
+      return -1;
+    v.lead(r, z, p, started, n); // p = z;  rs = <r, z>;  size = |r|^2 unless started
+  }
   for (int64_t i = 0; i < iters; ++i) {
     if (apply(v, K, CG_P, CG_Q, n, rest))
       return -1;
@@ -153,8 +165,13 @@ int64_t cg(V &v, const System &K, int64_t n, bool started, double tol, int64_t i
     // After the step, as in BART: a warm start always moves at least once.
     const bool done = tol > 0 && (i + 1) % check == 0 && v.converged(tol);
     const bool last = done || i + 1 == iters;
+    if (!plain && !last) {
+      if (apply(v, *K.inverse, CG_R, K.z))
+        return -1;
+      v.inner(r, z, n); // rs' = <r, z>
+    }
     // x waits for the pass that reads p anyway.
-    v.turn(x, r, p, last, n); // x += a p;  unless last: p = r + (rs' / rs) p
+    v.turn(x, z, p, last, n); // x += a p;  unless last: p = z + (rs' / rs) p
     if (done)
       return i + 1;
   }
@@ -224,11 +241,14 @@ struct Prox {
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
 using Monitor = int (*)(void *context, int64_t iteration, int32_t buffer);
+/// Makes the preconditioner anew for another rho.
+using Tune = int (*)(void *context, double rho, double lam);
 
 struct Hooks {
   HostProx prox;
   Monitor monitor;
   void *context;
+  Tune tune;
 };
 
 /// The buffer z becomes prox(z).
@@ -391,7 +411,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
   void **buffers = f.system.normal->buffers;
   void *x = buffers[CG_X], *r = buffers[CG_R];
   void *b = buffers[f.b], *image = f.t < 0 ? nullptr : buffers[f.t];
-  double rho = f.rhos[0], tau = 2.0;
+  double rho = f.rhos[0], tau = 2.0, tuned = -1.0;
   int64_t identities = 0, splits = 0;
   bool started = f.started;
   f.cg_done = 0;
@@ -478,6 +498,11 @@ template <class V> int64_t admm(V &v, Admm &f) {
     }
     f.system.rho = rho;
     f.system.lam = rho * double(identities);
+    if (f.system.inverse && rho != tuned) {
+      if (f.hooks.tune(f.hooks.context, rho, f.system.lam))
+        return -1;
+      tuned = rho;
+    }
     const int64_t did = cg(v, f.system, f.n, started, f.cg_tol, f.cg_iters, 1);
     if (did < 0)
       return -1;

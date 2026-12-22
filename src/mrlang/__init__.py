@@ -20,6 +20,7 @@ a sequence of the kernels of its factors, and its plan says so.
 """
 
 from . import design, priors
+from ._adam import adam
 from ._algebra import (
     Identity,
     Zero,
@@ -51,7 +52,9 @@ from ._linop import (
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm, varpro
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
+from ._precond import Circulant
 from ._priors import Wavelet, low_rank_threshold
+from ._pulse import play_pulse, spinors
 from ._runtime import (
     counters,
     cpu_level,
@@ -71,6 +74,7 @@ __all__ = [
     "LinearOperator",
     "Sampled",
     "Sense",
+    "Circulant",
     "priors",
     "design",
     "concatenate",
@@ -107,6 +111,7 @@ __all__ = [
     "threads_attached",
     "cg",
     "admm",
+    "adam",
     "fista",
     "ISTBlock",
     "FISTABlock",
@@ -123,6 +128,8 @@ __all__ = [
     "Train",
     "EPGSequence",
     "PulseShape",
+    "spinors",
+    "play_pulse",
     "SequenceModel",
     "FSE",
     "MRF",

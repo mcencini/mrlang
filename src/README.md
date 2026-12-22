@@ -60,7 +60,8 @@ and contains no compiler.
   and CUDA.
 
 Run the tests with `PYTHONPATH=src python -m pytest src/tests`.
-The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+).
+The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+);
+wheels for other platforms are described in `docs/design/packaging.md`.
 
 ## Non-uniform FFT
 
@@ -130,6 +131,14 @@ differences from BART are listed in `docs/design/memory-and-streams.md`.
 x = mr.fista(A.N, b, W, tol=1e-3, continuation=0.1)      # stops early; a falling weight
 x = mr.admm(A.N, b, [TV, W], reltol=1e-2, abstol=1e-4,   # stops on its residuals
             dynamic_rho=True, relative_norm=True)        # and adapts its penalty
+
+M = mr.Circulant(A)                                      # non-Cartesian data:
+x = mr.cg(A.N, b, lam=lam, precond=M)                    # half the steps or fewer
+x = mr.admm(A.N, b, [TV, W], precond=M)                  # 2 inner steps, not 10
+x = mr.gauss_newton(E @ F, y, x0, precond=mr.Circulant(E))
+
+b1 = mr.adam(loss, b1, step=1e-7,                        # any objective in PyTorch
+             prior=mr.priors.Ball(max_b1))               # with a peak limit
 ```
 
 `mr.TorchOp(forward, ishape, oshape, adjoint=None)` wraps a PyTorch function
@@ -183,9 +192,12 @@ The simulation is an extended phase graph compiled by mrlang itself
 flip angles or timings compiles nothing. Other sequences are written pulse by
 pulse with `mr.Train` and wrapped by `mr.EPGSequence`. Derivatives with
 respect to the tissue are computed next to the signal: T1, T2, B1, B0,
-`inv_efficiency`, `T2prime` and the diffusion coefficient `D`. Terms that are
-not named are not computed. Diffusion needs the sequence's
-`crusher_dephasing_rad` and `voxel_size_m`.
+`inv_efficiency`, `T2prime`, the diffusion coefficient `D` and the `velocity`
+along the gradient in m/s. Terms that are not named are not computed.
+Diffusion and flow need the sequence's `crusher_dephasing_rad` and
+`voxel_size_m`. Flow sees how a gradient is played:
+`train.dephase(1, (first_moment, seconds))`, with the moment in rad s/m about
+the gradient's start, and the signal is differentiable by both numbers.
 
 More pools of a voxel take part when they are named: `poolB_fraction`,
 `poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
@@ -199,10 +211,37 @@ slice, at the voxel's own B1, and the signal is the mean over the slice:
     seq = mr.MRF(flip, TR=12.0, TI=20.0, shape=mr.PulseShape.sinc(2.0),
                  slice_samples=21)
 
+The operator of a sampled pulse is also there on its own, for pulse design:
+
+```python
+a, b = mr.spinors(b1, dt, gradient=g, positions=r, off_resonance=f)  # rotations
+M = mr.play_pulse(b1, dt, gradient=g, positions=r, T1=t1, T2=t2)     # (points, 3)
+```
+
+`b1` (T, one waveform or one per channel with `maps=`), the gradient (T/m),
+positions, frequencies and relaxation times all get gradients.
+
 `repetitions="auto"` gives the steady state of a train that is played over and
-over, with its derivatives, from 5 or 13 playings; without gradients (balanced
-or spoiled trains) it is solved for exactly. `states="auto"` keeps every order
+over, with its derivatives, from 5 or 13 recorded playings, spread far enough
+apart for the longest T1; without gradients (balanced or spoiled trains) it is
+solved for exactly. `states="auto"` keeps every order
 the train reaches, from 8 to 64.
+
+Angles and times of a sequence can be optimized. Given as tensors that require
+a gradient, they get one from the signal or from its derivatives by the tissue,
+in one sweep back through the train whatever its length:
+
+    flips.requires_grad_()
+    s = mr.MRF(flips, TR=12.0, TI=20.0).derivatives("T1", "T2", T1=t1, T2=t2)
+    loss(s).backward()                            # s: signal, d/dT1, d/dT2
+
+With `repetitions="auto"` these are gradients of the steady state, so a block
+can be tuned inside a TR that repeats forever:
+
+    x = torch.tensor([20.0, 5.0], requires_grad=True)       # flip, wait in ms
+    tr = mr.Train().pulse(torch.deg2rad(x[0])).wait(2e-3).sample()
+    tr.wait(1e-3 * x[1]).dephase()
+    mr.EPGSequence(tr, states=20, repetitions="auto")(T1, T2).abs().mean().backward()
 
 The Jacobian of a compiled model is one small matrix per voxel, so
 `J.H @ E.N @ J` is a single kernel. When those matrices do not fit in half of
@@ -232,9 +271,9 @@ equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
-limit on the CPU); no flow; no diffusion together with shaped pulses or several pools; compiled kernels
-for one exchanging pool and a semisolid one; no derivatives with respect to the
-sequence, and no second derivatives. BlochSim covers those and can be used
+limit on the CPU); no diffusion or flow together with shaped pulses, several pools or each other; compiled kernels
+for one exchanging pool and a semisolid one; no derivatives by the sequence
+with T2'. BlochSim covers those and can be used
 through `mr.SignalModel`.
 
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim

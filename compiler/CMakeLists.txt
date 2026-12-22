@@ -21,6 +21,8 @@ include(AddMLIR)
 
 include_directories(SYSTEM ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
 include_directories(${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+# Formulas that the kernels share with the run time.
+include_directories(${PROJECT_SOURCE_DIR}/../runtime)
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 add_definitions(${LLVM_DEFINITIONS_LIST})
 if(NOT LLVM_ENABLE_RTTI)
@@ -35,7 +37,8 @@ add_library(mrlang_mri STATIC
   lib/Dialect/MRI/LowerToRuntime.cpp
   lib/Dialect/MRI/LowerEPG.cpp
   lib/Dialect/MRI/ReuseBuffers.cpp
-  lib/Dialect/MRI/DevicePasses.cpp)
+  lib/Dialect/MRI/DevicePasses.cpp
+  lib/Dialect/MRI/EmitLines.cpp)
 add_dependencies(mrlang_mri MLIRMRIOpsIncGen)
 
 # Distribution builds of LLVM ship one libMLIR; a development build ships

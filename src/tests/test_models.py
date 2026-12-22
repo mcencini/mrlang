@@ -331,7 +331,9 @@ def test_every_instruction_level_agrees():
     )
     have = {"AVX512": 3, "AVX2": 2}.get(torch.backends.cpu.get_cpu_capability(), 1)
     out = []
-    for level in ("x86-64", "x86-64-v3", "x86-64-v4")[:have]:
+    from mrlang._compile import CPU_LEVELS  # this platform's; one on ARM
+
+    for level in CPU_LEVELS[:have]:
         env = {**os.environ, "MRLANG_CPU_LEVEL": level}
         r = subprocess.run(
             [sys.executable, "-c", code], env=env, capture_output=True, text=True
@@ -783,7 +785,9 @@ def test_derivatives_by_pools_match_differences(device):
     x = M.initial(1 - 0.5j, **maps)
     J = M._simulate(x, True)
     for k, (name, v) in enumerate(maps.items()):
-        e = 1e-2 * v.abs().amax()
+        # The shift changes the signal so little that a small step is lost in
+        # the rounding of single precision.
+        e = (6e-2 if name == "poolB_shift" else 1e-2) * v.abs().amax()
         up, down = (M(M.initial(1 - 0.5j, **{**maps, name: v + d})) for d in (e, -e))
         assert rel(J[:, k], (up - down) / (2 * e)) < 1e-2, name
 
@@ -991,3 +995,402 @@ def test_irgnm_steps_can_be_unrolled(inner):
             block.alpha += change
             ends.append(float((last(y, near).conj() * v).real.sum()))
         assert got == pytest.approx((ends[0] - ends[1]) / (2 * e), rel=5e-2)
+
+
+# --- derivatives by the sequence ----------------------------------------------------
+
+
+def double(*values):
+    return [torch.as_tensor(v, dtype=torch.float64) for v in values]
+
+
+def design(name):
+    """A sequence as a function of its numbers, and the numbers."""
+    flips = 5 + 55 * torch.rand(40, generator=gen(1), dtype=torch.float64)
+    phases = 360 * torch.rand(40, generator=gen(2), dtype=torch.float64)
+    if name == "fse":
+
+        def make(flip, phases, ESP, TR, exc_flip):
+            more = dict(TR=TR, exc_flip=exc_flip, **GEOMETRY)
+            return mr.FSE(flip, ESP, phases, **more)
+
+        return make, double(90 + flips[:12], phases[:12], 8.0, 900.0, 85.0)
+
+    def make(flip, phases, TR, TI, efficiency):
+        return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **GEOMETRY)
+
+    if name == "shaped":
+
+        def make(flip, phases, TR, TI, efficiency):
+            slices = dict(shape=lopsided(), slice_samples=3, slice_extent=1.2)
+            return mr.MRF(flip, TR, TI, phases, inv_efficiency=efficiency, **slices)
+
+    if name == "one axis":
+        phases = 180.0 * (torch.arange(40) % 2)
+    lengths = 10 + 3 * torch.rand(40, generator=gen(3), dtype=torch.float64)
+    return make, double(flips, phases, lengths, 20.0, 0.95)
+
+
+def tissue_with(what, n):
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2 + 20, "B1": B1}
+    if what == "field":
+        maps |= {"B0": torch.linspace(-9, 14, n)}
+        maps |= {"inv_efficiency": torch.linspace(0.8, 1.0, n)}
+    if what == "diffusion":
+        maps |= {"D": torch.linspace(0.5, 3.0, n)}
+    if what == "flow":
+        maps |= {"B0": torch.linspace(-9, 14, n)}
+        maps |= {"velocity": torch.linspace(-0.004, 0.006, n)}
+    if "pool" in what:
+        maps |= {"B0": torch.linspace(-9, 14, n)}
+        maps |= {"inv_efficiency": torch.linspace(0.8, 1.0, n)}
+        maps |= pools_of_tissue(
+            {"pool B": "B", "bound pool": "bound"}.get(what, "B bound"), n
+        )
+    return maps
+
+
+POOLED = ("pool B", "bound pool", "both pools")
+
+#: Steps of the differences by each number of `design`.
+STEPS = {"fse": (1.0, 1.0, 0.05, 2.0, 1.0), "mrf": (1.0, 1.0, 0.1, 2.0, 0.02)}
+
+
+@pytest.mark.parametrize("order", ["signal", "derivatives"])
+@pytest.mark.parametrize("what", ["", "field", "diffusion", "flow", *POOLED])
+@pytest.mark.parametrize("name", ["fse", "mrf", "one axis", "shaped"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_gradients_by_the_sequence(device, name, what, order):
+    if name == "shaped" and what in ("diffusion", "flow"):
+        pytest.skip(f"{what} does not go with shaped pulses")
+    make, numbers = design(name)
+    n = 21
+    maps = {k: v.to(device) for k, v in tissue_with(what, n).items()}
+    wrt, scale = ("T1", "T2", "B1"), [1.0, 1e3, 1e2, 1.0]
+    if "pool" in what:
+        more = "poolB_exchange" if "B" in what else "bound_exchange"
+        wrt, scale = (*wrt, "B0", more), [*scale, 10.0, 10.0]
+    if what == "flow":
+        wrt, scale = (*wrt, "velocity"), [*scale, 0.02]
+    scale = torch.tensor(scale, device=device)[:, None, None]
+
+    def run(numbers, maps):
+        if order == "signal":
+            return make(*numbers)(**maps)
+        return make(*numbers).derivatives(*wrt, **maps) * scale
+
+    def loss(numbers, maps, over=None):
+        y = run(numbers, maps)
+        g = torch.Generator().manual_seed(4)
+        v = torch.randn(y.shape, dtype=torch.complex128, generator=g).to(device)
+        part = (y.to(torch.complex128) * v.conj()).real
+        return part.sum() if over is None else part.sum(over)
+
+    # Phases of one axis stay constants, as only then the states are real.
+    moved = [i for i in range(5) if name != "one axis" or i != 1]
+    leaves = [x.clone().requires_grad_(i in moved) for i, x in enumerate(numbers)]
+    held = {k: v.clone().requires_grad_() for k, v in maps.items()}
+    loss(leaves, held).backward()
+
+    def slope(f, h):
+        return (8 * (f(h) - f(-h)) - (f(2 * h) - f(-2 * h))) / (12 * h)
+
+    size = max(
+        float(leaves[i].grad.norm()) * STEPS.get(name, STEPS["mrf"])[i] for i in moved
+    )
+    for i in moved:
+        g = torch.Generator().manual_seed(5)
+        d = torch.randn(numbers[i].shape, dtype=torch.float64, generator=g)
+        h = STEPS.get(name, STEPS["mrf"])[i]
+
+        def along(s, i=i, d=d):
+            return float(
+                loss([x + s * d if j == i else x for j, x in enumerate(numbers)], maps)
+            )
+
+        want = slope(along, h)
+        assert float((leaves[i].grad * d).sum()) == pytest.approx(
+            want, rel=5e-3, abs=2e-3 * size / h
+        ), i
+    if order == "signal":  # against the derivatives computed forwards
+        J = make(*numbers).derivatives(*maps, **maps)
+        g = torch.Generator().manual_seed(4)
+        v = torch.randn(J[0].shape, dtype=torch.complex128, generator=g).to(device)
+        for i, k in enumerate(maps):
+            want = (J[1 + i] * v.conj()).real.sum(0)
+            if float(J[1 + i].abs().max()) > 1e-7:
+                assert rel(held[k].grad, want) < 1e-4, k
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("states", [10, 30])
+def test_long_trains_are_replayed_in_stretches(device, states, monkeypatch):
+    flips = (60 * torch.rand(130, generator=gen(1))).requires_grad_()
+    T1, T2, _ = (t.to(device) for t in tissue(300))
+    grads = []
+    from mrlang import _adjoint
+
+    for bytes_ in (1 << 30, 0):
+        monkeypatch.setattr(_adjoint, "IN_CACHE", bytes_)
+        monkeypatch.setattr(_adjoint, "AT_ONCE", bytes_)  # 128 voxels at a time
+        y = mr.MRF(flips, 12.0, TI=20.0, states=states)(T1, T2 + 20)
+        grads.append(torch.autograd.grad(y.real.sum(), flips)[0])
+    assert rel(grads[0], grads[1]) < 1e-5
+
+
+@pytest.mark.parametrize("pools", ["", "B"])
+def test_blochsim_gives_the_same_gradient_by_the_sequence(pools):
+    models = pytest.importorskip("blochsim.models")
+    T1, T2, B1 = tissue(21)
+    more = pools_of_tissue(pools, 21)
+    grads = []
+    for Model in (mr.MRF, models.MRFModel):
+        flips = (60 * torch.rand(80, generator=gen(1))).requires_grad_()
+        y = Model(flip=flips, TR=12.0, TI=20.0)(T1=T1, T2=T2 + 20, B1=B1, **more)
+        y = y if Model is mr.MRF else y.T
+        v = torch.randn(y.shape, dtype=torch.complex64, generator=gen(2))
+        (y * v.conj()).real.sum().backward()
+        grads.append(flips.grad)
+    assert rel(*grads) < 2e-5
+
+
+def test_what_has_no_gradient_by_the_sequence_says_so():
+    flips = torch.full((5,), 20.0, requires_grad=True)
+    T1 = torch.tensor([1000.0])
+    with pytest.raises(NotImplementedError, match="by the sequence"):
+        mr.MRF(flips, 10.0)(T1, 80.0, T2prime=50.0)
+    with torch.no_grad():
+        mr.MRF(flips, 10.0)(T1, 80.0, T2prime=50.0)
+
+
+def one_tr(repetitions, x):
+    """A gradient echo of 5 ms: 13 in a row say nothing of a T1 of seconds."""
+    t = mr.Train().pulse(0.35 + x[0]).wait(2e-3 + x[1]).sample().wait(3e-3 + x[2])
+    return mr.EPGSequence(t.dephase(), states=20, repetitions=repetitions)
+
+
+def settling_mrf(repetitions, x, **more):
+    flips = torch.linspace(5, 60, 30, dtype=torch.float64) + x[2:]
+    return mr.MRF(flips, 12.0 + x[0], TI=20.0 + x[1], repetitions=repetitions, **more)
+
+
+def settling_slice(repetitions, x):
+    more = dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
+    return settling_mrf(repetitions, x, **more)
+
+
+def settling_balanced(repetitions, x):
+    train = mr.Train()
+    for i, phase in enumerate((0.0, math.pi)):
+        train.pulse(0.7 + x[i], phase + x[2 + i]).wait(2.5e-3 + x[4])
+        train.sample().wait(2.5e-3 + x[5])
+    return mr.EPGSequence(train, states=1, repetitions=repetitions)
+
+
+SETTLING = {
+    "one TR": (one_tr, 3, 3000),
+    "mrf": (settling_mrf, 32, 60),
+    "slice": (settling_slice, 32, 60),
+    "balanced": (settling_balanced, 6, 2500),
+    "pools": (settling_mrf, 32, 60),
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("wrt", [(), ("T1", "T2")], ids=["signal", "derivatives"])
+@pytest.mark.parametrize("which", SETTLING)
+def test_gradients_at_the_steady_state_are_those_of_many_playings(which, wrt, device):
+    make, count, many = SETTLING[which]
+    n = 40
+    maps = {
+        "T1": torch.linspace(300, 1500, n, device=device),
+        "T2": torch.linspace(30, 200, n, device=device),
+        "B1": torch.linspace(0.8, 1.2, n, device=device),
+    }
+    if which == "balanced":
+        maps["B0"] = torch.linspace(-60, 60, n, device=device)
+    if which == "pools":
+        maps |= {k: v.to(device) for k, v in pools_of_tissue("B bound", n).items()}
+    scale = torch.tensor([1.0, 1e3, 1e2])[: 1 + len(wrt), None, None].to(device)
+    got = []
+    for r in ("auto", many):
+        x = torch.zeros(count, dtype=torch.float64, requires_grad=True)
+        held = {k: v.clone().requires_grad_() for k, v in maps.items()}
+        y = make(r, x).derivatives(*wrt, **held) * scale
+        v = torch.randn(y.shape, dtype=y.dtype, generator=gen(3)).to(device)
+        (y * v.conj()).real.sum().backward()
+        got.append([y.detach(), x.grad, *(m.grad for m in held.values())])
+    assert rel(got[0][0], got[1][0]) < 2e-5
+    for a, b in zip(*got, strict=True):
+        assert rel(a, b) < 1e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_voxels_settle_the_same_some_at_a_time(device, monkeypatch):
+    from mrlang import _adjoint
+
+    T1 = torch.linspace(300, 1500, 600, device=device)
+    grads = []
+    for room in (1 << 28, 1):
+        monkeypatch.setattr(_adjoint, "_room", lambda device, room=room: room)
+        x = torch.zeros(32, dtype=torch.float64, requires_grad=True)
+        settling_mrf("auto", x)(T1, 80.0).real.sum().backward()
+        grads.append(x.grad)
+    assert rel(*grads) < 1e-3
+
+
+def test_long_relaxation_is_waited_for():
+    """Fluid: neither 5 nor 13 playings in a row are enough."""
+    T1, T2 = torch.tensor([4000.0]), torch.tensor([1000.0])
+    for s in (
+        lambda r: one_tr(r, torch.zeros(3)),
+        lambda r: mr.MRF(torch.linspace(5, 60, 50), 12.0, TI=20.0, repetitions=r),
+    ):
+        many = int(80 / s(1).duration)
+        assert rel(s("auto")(T1, T2), s(many)(T1, T2)) < 1e-4
+
+
+# --- flow -------------------------------------------------------------------------
+
+WINDING = 2000.0  # rad/m of one order
+
+
+def moving_spins(events, T1, T2, B0, velocity, count=1024):
+    """The signal of ``count`` spins that move along the gradient, each
+    followed through the pulses and the gradients' samples."""
+    x = torch.arange(count, dtype=torch.float64) / count * 2 * math.pi / WINDING
+    m = torch.zeros(count, dtype=torch.complex128)
+    z, out = torch.ones(count, dtype=torch.float64), []
+    for kind, *e in events:
+        if kind == "sample":
+            out.append(m.mean())
+        elif kind == "pulse":
+            flip, axis = e[0], complex(math.cos(e[1]), math.sin(e[1]))
+            u = m * axis.conjugate()
+            c, s = math.cos(flip), math.sin(flip)
+            m = torch.complex(u.real, c * u.imag - s * z) * axis
+            z = c * z + s * u.imag
+        else:
+            dt = e[0] / len(e[1])
+            for g in e[1]:  # rad/m/s; turns with the field
+                angle = g * dt * (x + velocity * dt / 2) + 2 * math.pi * B0 * dt
+                m = m * torch.exp(-1j * angle) * math.exp(-1e3 * dt / T2)
+                z = 1 + (z - 1) * math.exp(-1e3 * dt / T1)
+                x = x + velocity * dt
+    return torch.stack(out)
+
+
+def flowing_train(pulses, orders=(1, 0, 2)):
+    """Random pulses between gradients of different shapes; the same events
+    for ``moving_spins``."""
+    g = torch.Generator().manual_seed(3)
+    shapes = torch.zeros((4, 20), dtype=torch.float64)
+    shapes[0, 2:6], shapes[1, 12:18], shapes[2] = 1.0, 1.0, 1.0
+    shapes[3, 1:5], shapes[3, 8:16] = -1.0, 1.0
+    bipolar = torch.zeros(20, dtype=torch.float64)
+    bipolar[2:6], bipolar[12:16] = 5e4, -5e4
+    train, events = mr.Train(), []
+
+    def play(n, seconds, shape):
+        dt = seconds / 20
+        shape = shape / shape.sum() * n * WINDING / dt if n else bipolar
+        at = (torch.arange(20) + 0.5) * dt
+        train.dephase(n, (float((shape * at).sum() * dt), seconds))
+        events.append(("wait", seconds, shape.tolist()))
+
+    for i in range(pulses):
+        flip, phase = torch.rand(2, generator=g).tolist()
+        train.pulse(0.3 + 2 * flip, 6 * phase)
+        events.append(("pulse", 0.3 + 2 * flip, 6 * phase))
+        play(1, 4e-3, shapes[i % 4])
+        train.sample()
+        events.append(("sample",))
+        play(orders[i % 3], 6e-3, shapes[(i + 2) % 4])
+        train.wait(1e-3)
+        events.append(("wait", 1e-3, [0.0]))
+    return train, events
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("pulses, states", [(12, 40), (4, 12)])
+def test_flow_is_that_of_moving_spins(pulses, states, device):
+    train, events = flowing_train(pulses)  # 12 orders fit a card's registers
+    sequence = mr.EPGSequence(
+        train, states=states, crusher_dephasing_rad=2.0, voxel_size_m=1e-3
+    )
+    maps = {
+        "T1": torch.full((4,), 800.0),
+        "T2": torch.full((4,), 80.0),
+        "B0": torch.tensor([0.0, 20.0, -30.0, 5.0]),
+        "velocity": torch.tensor([0.0, 0.05, -0.3, 0.8]),
+    }
+    maps = {k: v.to(device) for k, v in maps.items()}
+    names = ("T1", "T2", "velocity")
+    M = sequence.operator((4,), *names, known={"B0": maps["B0"]})
+    x = M.initial(1.0, **{k: maps[k] for k in names})
+    got = M._simulate(x, True).cpu()
+
+    def moving(velocity):
+        each = zip(maps["B0"].tolist(), velocity.tolist(), strict=True)
+        spins = [moving_spins(events, 800.0, 80.0, f, v) for f, v in each]
+        return torch.stack(spins, 1)
+
+    v, step = maps["velocity"].double().cpu(), 1e-5
+    assert rel(got[:, -1], moving(v).to(torch.complex64)) < 2e-5
+    slope = (moving(v + step) - moving(v - step)) / (2 * step)
+    assert rel(got[:, 2], slope.to(torch.complex64)) < 1e-4
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gradients_by_how_a_gradient_is_played(device):
+    """By first moments and durations, also of balanced gradients."""
+    g = torch.Generator().manual_seed(6)
+    n = 9
+    maps = {k: v.to(device) for k, v in tissue_with("flow", n).items()}
+    maps["velocity"] = 5 * maps["velocity"]  # or the differences are rounding
+    first = 2.0 * torch.rand(16, generator=g, dtype=torch.float64)
+    seconds = 2e-3 + 3e-3 * torch.rand(16, generator=g, dtype=torch.float64)
+
+    def signal(first, seconds):
+        train = mr.Train()
+        for i in range(8):
+            train.pulse(0.2 + 0.2 * i, 0.4 * i * i)
+            train.wait(1e-3).dephase(1, (first[2 * i], seconds[2 * i])).sample()
+            train.dephase(i % 2, (first[2 * i + 1], seconds[2 * i + 1]))
+        geometry = dict(crusher_dephasing_rad=2.0, voxel_size_m=1e-3)
+        return mr.EPGSequence(train, **geometry)(**maps)
+
+    def loss(first, seconds):
+        y = signal(first, seconds).to(torch.complex128)
+        g = torch.Generator().manual_seed(4)
+        v = torch.randn(y.shape, dtype=torch.complex128, generator=g).to(device)
+        return (y * v.conj()).real.sum()
+
+    leaves = [first.clone().requires_grad_(), seconds.clone().requires_grad_()]
+    loss(*leaves).backward()
+    for i, h in enumerate((0.3, 3e-4)):
+        d = torch.randn(16, generator=g, dtype=torch.float64)
+
+        def along(s, i=i, d=d):
+            moved = [first, seconds]
+            moved[i] = moved[i] + s * d
+            return float(loss(*moved))
+
+        want = (8 * (along(h) - along(-h)) - along(2 * h) + along(-2 * h)) / (12 * h)
+        assert float((leaves[i].grad * d).sum()) == pytest.approx(want, rel=2e-3)
+
+
+def test_what_does_not_go_with_flow():
+    one = torch.ones(1)
+    geometry = dict(crusher_dephasing_rad=2.0, voxel_size_m=1e-3)
+    with pytest.raises(ValueError, match="crusher_dephasing_rad"):
+        mr.MRF([10.0], 12.0)(800 * one, 80 * one, velocity=one)
+    for more in ("D", "T2prime"):
+        with pytest.raises(NotImplementedError, match="flow together"):
+            mr.MRF([10.0], 12.0, **geometry)(
+                800 * one, 80 * one, velocity=one, **{more: one}
+            )
+    shaped = mr.MRF([10.0], 12.0, shape=mr.PulseShape.sinc(1.0), **geometry)
+    with pytest.raises(NotImplementedError, match="flow with shaped"):
+        shaped(800 * one, 80 * one, velocity=one)

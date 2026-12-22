@@ -79,18 +79,105 @@ On CUDA, scalars stay on the card as partial sums. A read makes the card wait
 (about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
 residuals, all of them in one read.
 
+## Preconditioners
+
+`M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:
+`mr.cg(A.N, b, precond=M)`, `mr.admm(A.N, b, priors, precond=M)`,
+`mr.ADMMBlock(..., precond=M)`, `mr.gauss_newton(E @ M, y, x0,
+precond=mr.Circulant(E))`, `mr.irgnm(..., precond=...)`. `precond` also takes any
+positive definite operator from the image to itself, as in bartorch.
+
+It is a number per frequency of the image, exact in the least-squares sense (T. Chan's
+circulant), with the coil maps taken in through their autocorrelation. It is made from
+a few applications of the encoding's normal operator to single voxels, at the size of
+the image. The solver's own terms are put in before the inverse is taken: `lam`, and
+ADMM's `rho G^H G`, again whenever `rho` changes. With a subspace it is a Hermitian
+matrix across the coefficients per frequency, and with several extra axes one per item.
+Applying it is one pair of transforms of the image.
+
+For a Gauss-Newton step, `J^H E^H E J + lam`, every voxel's `Re(J^H J) + eps` is
+factored as `(S S^T)^-1`; the columns of `J S` are orthonormal, and `S C^-1 S^H` is the
+preconditioner, with `C` the encoding's circulant averaged over the directions of these
+columns. `S` is a `Mix` next to a `RealPart`, so all of it runs as compiled steps.
+Models that provide products only (`TorchOp`) are solved without it.
+
+The C++ loop tests the residual itself against the tolerance, not the preconditioned
+one. The implicit gradients use the same preconditioner in their solves; there is no
+gradient through it, since the solution does not depend on it.
+
+Four CPU cores, 256 x 256, 8 coils, milliseconds (steps) to a distance from the
+converged solution (`src/tests/bench_precond.py`); `lam` and `rho` relative to the
+largest eigenvalue:
+
+| | plain | circulant |
+|---|---|---|
+| 64 spokes, `cg`, `lam` 1e-3, to 0.1 % | 187 (50) | 74 (19) |
+| 16 spiral arms, the same | 204 (37) | 54 (12) |
+| 60 x 4 spokes, 4 coefficients, the same | 1770 (58) | 1219 (28) |
+| 64 spokes, `admm`, total variation, `rho` 1e-2, to 0.3 % | 755 (29) | 319 (30) |
+| 16 spiral arms, the same | 836 (29) | 464 (31) |
+| 64 spokes, `admm`, wavelet, the same | 517 (9) | 144 (9) |
+| 16 spiral arms, the same | 424 (8) | 94 (7) |
+
+ADMM takes 2 inner steps by default with a preconditioner instead of 10, for the same
+image in every iteration. Making the preconditioner took 25 ms (285 with 4
+coefficients). It holds 4 bytes per voxel (`4 K (K + 1) / 2` with `K` coefficients and
+a real basis, 8 for a complex one), as much again during a solve, and one more image.
+
+Cartesian data, 128 x 128, 25 to 30 % sampled: no gain for `cg`, up to twice the error
+after the same number of steps; `admm` with 2 inner steps about twice as fast for `rho`
+0.05 to 0.5, level for 0.005.
+
+A fingerprinting fit of T1, T2 and amplitude (128 x 128, 10 steps with 10 inner ones,
+`damping=1e-4`, starting from `mr.varpro` at median errors of 2.9 % and 5.3 %): plain
+conjugate gradients leave the errors where they were, also with 40 inner steps; with
+the preconditioner they fall to 1.9 % and 3.4 %.
+
+Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
+more applications of `A.N` than FISTA without, and changed the weighting of the data;
+k-space weights (SigPy's `kspace_precond`) reached 10 % sooner and 1 % no sooner, for
+another objective. `fista` takes no preconditioner: the proximal step would have to be
+one in the preconditioner's norm. `admm` with one is faster than `fista` on the same
+wavelet problem.
+
+## Objectives of any other kind
+
+`mr.adam(loss, x0, step=, prior=, monitor=)` minimizes any real function PyTorch can
+differentiate: waveforms, pulses, whole sequences. The unknown is a tensor or a list of
+them, real or complex, in single or double precision. `loss` and what it means belong to
+the caller; the update is one pass of the solver module, with the numbers of
+`torch.optim.Adam` (equal to 1e-12 in double precision after 200 steps). It takes 10 us
+for 1000 numbers, 57 in PyTorch.
+
+Constraints are projections after every update (`mr.priors.Ball` for a peak limit,
+`Box`, or a function). Adam scales each real number by itself, and a projection onto a
+disc is not the right one in that metric: with separate scales for the real and the
+imaginary part, the descent settles away from the constrained minimum. So numbers a `Ball`
+ties together share one scale.
+
+`runtime/common/admm.h` is ADMM for small real problems in C++ without PyTorch, a
+template that the caller gives its least-squares step and projections. Gradient lobes
+(`runtime/design/lobe.h`) are such problems, a few milliseconds each. The loop in
+`runtime/solvers.h` is the one for images.
+
 ## References
 
 | Piece | Reference |
 |---|---|
 | `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
 | `admm` | BART `src/iter/admm.c` |
+| `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch |
+| one scale for numbers that a constraint ties together | none |
+| small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
 | blocks and their states | bartorch `optim/_blocks.py` |
 | implicit gradient of a linear solve | BART `src/nlops/norm_inv.c`; bartorch `optim/_autograd.py`, `_Resolvent` in `optim/_blocks.py` |
 | wavelet step, any size, with its edges | BART `src/wavelet/wavelet.c` (`wavelet_down3`, `wavelet_up3`, `coord`) |
 | low-rank step, also with overlapping blocks | BART `src/lowrank/lrthresh.c`, `batchsvd.c`; blocks continue at the opposite edge here, so that the image does not fade towards its edges |
 | implicit gradients of FISTA and ADMM as the same solver, linearised | none; bartorch's `FixedPoint` (`optim/_fixed_point.py`) iterates the vector-Jacobian product of a plain step |
 | derivative of singular-value shrinkage; derivative along the trajectory | none (standard formulas) |
+| circulant preconditioner, by the maps' autocorrelation | SigPy `sigpy/mri/precond.py` (`circulant_precond`); BART `src/noncart/precond.c` for one coil |
+| `precond=` as an operator on the left | bartorch `optim/_linear.py` |
+| its version for subspaces, `rho G^H G` and Gauss-Newton; made without the doubled grid | none |
 | merged vector passes, shared memory between stages | none |
 
 ADMM's residuals cost one more adjoint `G^H` per iteration here and two in BART:

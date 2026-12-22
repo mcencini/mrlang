@@ -523,8 +523,13 @@ class Pad(LinearOperator):
     the origin of a centered FFT stays where it is.
     """
 
-    def __init__(self, ishape: Sequence[int], oshape: Sequence[int]) -> None:
+    def __init__(
+        self, ishape: Sequence[int], oshape: Sequence[int], corner: bool = False
+    ) -> None:
         self.ishape, self.oshape = tuple(ishape), tuple(oshape)
+        # corner: the input stays at the start of every axis and the zeros
+        # follow it (the zero-fill of a convolution on a longer grid).
+        self.corner = bool(corner)
         if len(self.ishape) != len(self.oshape) or any(
             o < i for i, o in zip(self.ishape, self.oshape, strict=False)
         ):
@@ -532,10 +537,11 @@ class Pad(LinearOperator):
 
     def _emit(self, e: Emitter) -> str:
         names = [e.size(n) for n in (*self.ishape, *self.oshape)]
-        return e.emit(f"mri.pad {', '.join(names)} : {self.type}")
+        attrs = " {corner}" if self.corner else ""
+        return e.emit(f"mri.pad {', '.join(names)}{attrs} : {self.type}")
 
     def _name(self) -> str:
-        return "Resize"
+        return "ZeroFill" if self.corner else "Resize"
 
 
 def Resize(

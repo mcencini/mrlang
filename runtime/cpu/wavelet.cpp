@@ -8,6 +8,13 @@
 #include <cstring>
 #include <vector>
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
 using namespace mrlang_wavelet;
 
 namespace {
@@ -68,7 +75,7 @@ void run(const Bundle &lines, const Step &s, int64_t stride, const Bank &bank, i
 
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) const char *
+extern "C" MRLANG_EXPORT const char *
 mrlang_cpu_wavelet(void *data, int rank, const int64_t *stride, const Step *steps, int64_t count,
                    const float *filters, int taps, int mode, int threads) {
   if (rank > MAX_RANK || taps > MAX_TAPS)
