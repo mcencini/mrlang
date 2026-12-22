@@ -30,6 +30,7 @@ from ._algebra import (
     stack,
 )
 from ._apply import MissingKernel
+from ._blocks import ADMMBlock, FISTABlock, ISTBlock
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compile import CompileError
 from ._encodings import Sense
@@ -58,15 +59,17 @@ from ._runtime import (
     jit_compile_count,
     threads_attached,
 )
+from ._sampled import Sampled
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
-from ._solvers import admm, cg, fista, max_eig, soft_threshold
+from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
 
 __all__ = [
     "LinearOperator",
+    "Sampled",
     "Sense",
     "priors",
     "concatenate",
@@ -104,7 +107,11 @@ __all__ = [
     "cg",
     "admm",
     "fista",
+    "ISTBlock",
+    "FISTABlock",
+    "ADMMBlock",
     "max_eig",
+    "solver_plan",
     "soft_threshold",
     "TorchOp",
     "Wavelet",

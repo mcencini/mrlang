@@ -7,8 +7,8 @@ determined by finitely many of them: Wynn's epsilon algorithm reads it off 5
 playings, or 13.  When these span too little of the recovery to tell the
 ``lambda_j`` apart, as 13 repetitions of a few ms do, every 4th playing is read
 instead, or every 16th and so on, until the algorithm's own estimate of its
-error is small.  (BlochSim stops at 13 playings in a row.)  A train without gradients has a state of three numbers, and
-its steady state is solved for.
+error is small.  (BlochSim stops at 13 playings in a row.)  A train without
+gradients has a state of three numbers, and its steady state is solved for.
 
 Derivatives follow the same arithmetic.  Here they are carried next to the
 values instead of being recorded, and each place across a slice is settled on
@@ -236,7 +236,8 @@ def differentiable(
     tables, took: tuple[int, int], receiver: complex, run, names: int
 ) -> torch.Tensor:
     """What ``steady`` gives, ``(samples, 1 + names, V)``, as something PyTorch
-    can go back through, from what that ``took``.  ``run`` simulates tables the same way.
+    can go back through, from what that ``took``.  ``run`` simulates tables the
+    same way.
 
     The way back through the transform is a cotangent for every playing, and
     one sweep back through all of them does the rest: as BlochSim, whose

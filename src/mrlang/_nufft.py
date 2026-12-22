@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import total
+from ._autograd import Samples, constant, recorded, remember
 from ._linop import (
     _DERIVED,
     FFT,
@@ -396,6 +397,11 @@ class NUFFT(LinearOperator):
             raise ValueError(
                 f"a trajectory {tuple(traj.shape)} does not sample an image of shape {tuple(image_shape)}"  # noqa: E501
             )
+        #: What a derivative was asked for of: trajectory, weights, basis.
+        given = (traj, weights, basis)
+        if any(recorded(v) for v in given if v is not None):
+            self._live = given
+            traj, weights, basis = (v if v is None else constant(v) for v in given)
         self.traj = traj
         self.spatial = tuple(image_shape[-ndim:])
         #: What is transformed together; with a basis, one coefficient of it.
@@ -462,19 +468,28 @@ class NUFFT(LinearOperator):
             if self.adjoint or not self.toeplitz:
                 self._N = self.H @ self
             else:
-                self._N = self._toeplitz()
+                self._N = remember(self._toeplitz(), "product", [self.H, self])
         return self._N
 
     def _toeplitz(self) -> LinearOperator:
         """A^H A as a convolution with the point-spread function, on a grid
         of twice the size: no gridding and no samples at run time."""
         ndim = len(self.spatial)
-        big = tuple(2 * n for n in self.spatial)
+        # An axis along which every sample lies on the grid is periodic at
+        # the image's own size: it is not doubled, and has one set.
+        whole = self._whole_axes()
+        by_sets = any(whole) or self._by_sets(self.traj.device)
+        if not by_sets:
+            whole = (False,) * ndim
+        big = tuple(n if w else 2 * n for n, w in zip(self.spatial, whole, strict=True))
         axes = tuple(range(ndim))
         # The point-spread function, once, at a tighter tolerance than the
         # transform itself: its error would otherwise repeat every iteration.  Its
         # plan and fine grid leave the card when this function returns.
-        psf_points = _Points(self.traj * 2.0, big, min(self.tolerance, 1e-6), 2.0)
+        double = torch.tensor(
+            [1.0 if w else 2.0 for w in reversed(whole)], device=self.traj.device
+        )
+        psf_points = _Points(self.traj * double, big, min(self.tolerance, 1e-6), 2.0)
         device = self.traj.device
         if self.weights is None:
             energy = torch.full(
@@ -497,12 +512,13 @@ class NUFFT(LinearOperator):
             # stored and applied as real numbers: half the memory and half
             # the multiplications.
             for axis in axes:
-                psf.select(axis, 0).zero_()
+                if not whole[axis]:
+                    psf.select(axis, 0).zero_()
             return torch.fft.fftshift(
                 torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
             )
 
-        if not self._by_sets(device):
+        if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
         # The doubled grid is never transformed.  Its frequencies fall into
         # 2^d sets, even and odd along each axis, and each set is a transform
@@ -517,15 +533,19 @@ class NUFFT(LinearOperator):
         def restricted(T: torch.Tensor, bits) -> torch.Tensor:
             """The part of a function on the doubled grid a set reads."""
             for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                if whole[axis]:
+                    continue
                 index = (torch.arange(n, device=device) * 2 + n % 2 + bit) % (2 * n)
                 T = T.index_select(T.dim() - ndim + axis, index)
-            return (T / 2**ndim).contiguous()
+            return (T / 2 ** (ndim - sum(whole))).contiguous()
 
         def phased(bits, middle: LinearOperator) -> LinearOperator:
             """``middle`` between a set's linear phase and its conjugate.  The
             phase is a ramp per axis, kept as that: an array per axis, not a
             volume per set (bartorch computes it where it is applied)."""
             op = F.H @ middle @ F
+            if all(whole):
+                return op  # one set, no phase: a Cartesian normal
             for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
                 r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
                 ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
@@ -533,7 +553,20 @@ class NUFFT(LinearOperator):
                 op = P.H @ op @ P
             return op
 
-        every = list(itertools.product((0, 1), repeat=ndim))
+        every = list(itertools.product(*[(0,) if w else (0, 1) for w in whole]))
+        why = None
+        if all(whole):
+            why = (
+                "every sample lies on the grid: one frequency set on the "
+                f"image's own grid instead of {2**ndim} on the doubled one"
+            )
+        elif any(whole):
+            names = ("z", "y", "x")[3 - ndim :]
+            on = ", ".join(n for n, w in zip(names, whole, strict=True) if w)
+            why = (
+                f"every sample lies on the grid along {on}: {len(every)} "
+                f"frequency sets instead of {2**ndim}, no doubling along it"
+            )
         terms = []
         # On a card the function stays in host memory and crosses a set at
         # a time (bartorch's stream_psf, on by default there: it is the
@@ -563,9 +596,12 @@ class NUFFT(LinearOperator):
                     )
                     for bits in every
                 ]
-                return _SetWalk(self.ishape, host, makers, device)
+                walk = _SetWalk(self.ishape, host, makers, device)
+                walk.state["why"] = why
+                return walk
             for bits in every:
                 K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
+                K._why = why
                 terms.append(phased(bits, K))
             del T
         else:
@@ -611,7 +647,9 @@ class NUFFT(LinearOperator):
                     )
                     for bits in every
                 ]
-                return _SetWalk(self.ishape, parts, makers, device)
+                walk = _SetWalk(self.ishape, parts, makers, device)
+                walk.state["why"] = why
+                return walk
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,
@@ -620,10 +658,30 @@ class NUFFT(LinearOperator):
                     storage=self.storage if real else None,
                     packed=True,
                 )
+                K._why = why
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
         return out
+
+    #: How far a coordinate may lie from the grid and still count as on it
+    #: (bartorch's ``_on_grid``, src/bartorch/linop/_sense.py).
+    _on_grid = 1e-4
+
+    def _whole_axes(self) -> tuple[bool, ...]:
+        """For each spatial axis, whether every sample lies on the grid along
+        it: kz of a stack of stars or spirals, every axis of gridded samples.
+
+        bartorch's test for a Cartesian-aligned axis
+        (docs/developer-guide/internals/design/composed-encodings.md): each
+        coordinate on its own, whole within ``_on_grid``.  The normal then
+        has 2^(other axes) frequency sets, 4 for a stack instead of 8, and
+        a single one on the image's own grid when every axis is whole."""
+        if "_grid_axes" not in self.__dict__:
+            k = self.traj.detach().reshape(-1, len(self.spatial))
+            off = (k - k.round()).abs().amax(0)
+            self._grid_axes = tuple(bool(v <= self._on_grid) for v in off.flip(0))
+        return self._grid_axes
 
     def _by_sets(self, device: torch.device) -> bool:
         """Whether A^H A walks the frequency sets (lean) or transforms the
@@ -724,7 +782,66 @@ class NUFFT(LinearOperator):
             raise ValueError(
                 f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}"  # noqa: E501
             )
+        self._take_turn()
         return self._transform(x) if self.basis is None else self._expand(x)
+
+    #: The transforms of the items of one encoding (frames of a series, each
+    #: with its trajectory), when they take turns on the card: see _take_turn.
+    _group: dict | None = None
+
+    def _take_turn(self) -> None:
+        """Among the items of one encoding, keep one cuFINUFFT plan on the
+        card when their fine grids together would not fit: the plan of the
+        item last used is released before this one's is made.  bartorch runs
+        the items of an encoding axis through one transform at a time in the
+        same way (src/bartorch/linop/_sense.py, ``_item_vector``)."""
+        group = self._group
+        if group is None or self._points.kind != "cuda":
+            return
+        last = group.get("last")
+        last = last() if last is not None else None
+        if last is not None and last is not self._points and not group["resident"]:
+            last.release()
+        group["last"] = weakref.ref(self._points)
+
+    def _plain(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        """The transform alone, scaled, for one coefficient of a basis."""
+        batch = math.prod(self.batch)
+        shape = (*self.batch, *(self.spatial if adjoint else self.samples))
+        out = torch.empty(shape, dtype=torch.complex64, device=x.device)
+        x = x.resolve_conj().contiguous()
+        self._points.run(adjoint, batch, *((out, x) if adjoint else (x, out)))
+        return out.mul_(1.0 / math.sqrt(math.prod(self.spatial)))
+
+    def _ramp(self, d: int) -> torch.Tensor:
+        """``-2 pi i r_d / N_d`` over the image, for coordinate ``d`` of the
+        trajectory, the first of which is along the image's last axis."""
+        axis = len(self.spatial) - 1 - d
+        n = self.spatial[axis]
+        r = torch.arange(n, device=self.traj.device, dtype=torch.float32) - n // 2
+        return (-2j * math.pi / n * r).reshape(n, *(1,) * d)
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        """``_transform`` and ``_expand``, recorded."""
+        traj, weights, basis = self._live
+        device, axis = self.traj.device, len(self.batch)
+        w = None if weights is None else torch.broadcast_to(weights.to(device), self.samples)  # fmt: skip # noqa: E501
+        if self.adjoint and w is not None:
+            x = x * w.conj()
+        if basis is None:
+            y = Samples.apply(x, traj, self, self.adjoint)
+        else:
+            frames = (basis.shape[1], *(1,) * (len(self.samples) - 1))
+            rows = [row.reshape(frames) for row in basis.to(device)]
+            if self.adjoint:
+                parts = [Samples.apply(x * r.conj(), traj, self, True) for r in rows]
+                y = torch.stack(parts, axis)
+            else:
+                y = sum(
+                    r * Samples.apply(x.select(axis, a), traj, self, False)
+                    for a, r in enumerate(rows)
+                )
+        return y if self.adjoint or w is None else y * w
 
     def _expand(self, x: torch.Tensor) -> torch.Tensor:
         """With a basis: one coefficient at a time through the transform."""
@@ -814,6 +931,7 @@ class _SenseNUFFT(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         n = self.nufft
+        n._take_turn()
         if x.device != n.traj.device or self.maps.device != x.device:
             raise ValueError(
                 f"the input is on {x.device}, the trajectory of {n!r} on {n.traj.device} "  # noqa: E501
@@ -828,3 +946,30 @@ class _SenseNUFFT(LinearOperator):
 
     def _name(self) -> str:
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"
+
+
+def share_the_card(transforms: list, device: torch.device) -> str | None:
+    """Let the items' transforms take turns on the card when their plans do
+    not fit together in a quarter of the memory budget; what the plan says."""
+    from . import _stream
+
+    if device.type != "cuda" or len(transforms) < 2:
+        return None
+    first = transforms[0]
+    grid = 8 * math.prod(math.ceil(first.upsampling * n) for n in first.spatial)
+    grid *= max(1, math.prod(first.batch))
+    settings = _stream._SETTINGS.get()
+    budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+    if settings.budget is not None:
+        budget = min(budget, settings.budget)
+    resident = 2 * grid * len(transforms) <= budget // 4
+    group = {"resident": resident, "last": None}
+    for t in transforms:
+        t._group = t.H._group = group
+    mib = grid / 2**20
+    if resident:
+        return f"{len(transforms)} items, each with its cuFINUFFT plan on the card (about {mib:.0f} MiB a plan)"  # noqa: E501
+    return (
+        f"{len(transforms)} items take turns on the card: one cuFINUFFT plan "
+        f"resident (about {mib:.0f} MiB) instead of {len(transforms)}"
+    )
