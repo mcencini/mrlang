@@ -82,7 +82,7 @@ def Sense(  # noqa: N802
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
         )
-    if isinstance(basis, (tuple, list)):
+    if isinstance(basis, tuple | list):
         return _over_axes(
             maps,
             image_shape,
