@@ -1,0 +1,383 @@
+"""Gradient design (runtime/design): the nerve models and their gradients,
+the reading of forbidden bands, and the sweep along a k-space path.
+
+Where pypulseqpp or PyPulseq is installed the results are compared with
+theirs; the other tests need neither."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+
+GAMMA = mr.design.GAMMA
+DT = 10e-6
+# PyPulseq's safe_example_hw(): made-up hardware, not a scanner's.
+EXAMPLE = mr.design.SafeModel(
+    x=(0.4, 0.1, 0.5, 0.2, 0.03, 3.0, 30.0, 0.35),
+    y=(0.55, 0.15, 0.3, 1.5, 2.5, 0.15, 15.0, 0.31),
+    z=(0.42, 0.4, 0.18, 2.0, 0.12, 1.0, 25.0, 0.25),
+)
+CHRONAXIE = mr.design.ChronaxieModel(360e-6, (20.0, 25.0, 30.0), (1.0, 0.9, 0.8))
+BANDS = [mr.design.Band(540.0, 640.0), mr.design.Band(1030.0, 1250.0)]
+
+
+def tones(n=400, amplitude=0.02, dtype=torch.float64):
+    t = torch.arange(n, dtype=dtype) * DT
+    waves = [
+        torch.sin(2 * math.pi * 900 * t),
+        torch.cos(2 * math.pi * 700 * t) - 1.0,
+        torch.sin(2 * math.pi * 400 * t + 1.0),
+    ]
+    return amplitude * torch.stack(waves, -1)
+
+
+def spiral(interleaves=16, fov=0.22, matrix=220, points=20000):
+    kmax = matrix / fov / 2
+    r = torch.linspace(0, kmax, points, dtype=torch.float64)
+    angle = 2 * math.pi * (matrix / 2 / interleaves) * r / kmax
+    return torch.stack([r * torch.cos(angle), r * torch.sin(angle)], -1)
+
+
+def to_segment(p, a, b):
+    """Distance of each point p to the segment from a to b."""
+    along = ((p - a) * (b - a)).sum(-1) / ((b - a) ** 2).sum(-1)
+    return (p - a - along.clamp(0, 1)[:, None] * (b - a)).norm(dim=-1)
+
+
+def safe_reference(g, model):
+    """SAFE as its paper states it, one sample at a time."""
+    out = torch.zeros_like(g)
+    for axis, (a1, a2, a3, t1, t2, t3, limit, scale) in enumerate(model):
+        alpha = [DT * 1e3 / (tau + DT * 1e3) for tau in (t1, t2, t3)]
+        s = [0.0, 0.0, 0.0]
+        previous = 0.0
+        for i, now in enumerate(g[:, axis].tolist()):
+            slew = (now - previous) / DT
+            previous = now
+            s[0] = alpha[0] * slew + (1 - alpha[0]) * s[0]
+            s[1] = alpha[1] * abs(slew) + (1 - alpha[1]) * s[1]
+            s[2] = alpha[2] * slew + (1 - alpha[2]) * s[2]
+            out[i, axis] = (a1 * abs(s[0]) + a2 * s[1] + a3 * abs(s[2])) / limit * scale
+    return out
+
+
+def test_safe_is_the_three_filters():
+    g = tones()
+    assert torch.allclose(
+        mr.design.pns(g, EXAMPLE, DT), safe_reference(g, EXAMPLE), rtol=1e-12
+    )
+
+
+def test_safe_agrees_with_pypulseq():
+    safe = pytest.importorskip("pypulseq.utils.safe_pns_prediction")
+    g = tones()
+    theirs, _ = safe.safe_gwf_to_pns(
+        g.numpy(),
+        torch.zeros(len(g)).numpy(),
+        DT,
+        safe.safe_example_hw(),
+        do_padding=False,
+    )
+    # Theirs differentiates between samples and so starts one sample later,
+    # in percent.
+    ours = mr.design.pns(g - g[0], EXAMPLE, DT)[1:] * 100
+    assert torch.allclose(ours, torch.as_tensor(theirs), rtol=1e-9, atol=1e-9)
+
+
+def test_chronaxie_is_the_convolution_with_its_kernel():
+    g = tones(1200)
+    c = CHRONAXIE.chronaxie
+    m = torch.arange(len(g) + 1, dtype=torch.float64) * DT
+    kernel = c / (c + m[:-1]) - c / (c + m[1:])  # the kernel over each raster interval
+    s = mr.design.slew(g, DT)
+    full = torch.nn.functional.conv1d(
+        s.T[:, None], kernel.flip(0)[None, None], padding=len(g) - 1
+    )[:, 0, : len(g)].T
+    expected = (
+        full.abs() * torch.tensor(CHRONAXIE.alpha) / torch.tensor(CHRONAXIE.rheobase)
+    )
+    found = mr.design.pns(g, CHRONAXIE, DT)
+    assert float((found - expected).abs().max() / expected.abs().max()) < 1e-4
+
+
+def test_constant_slew_reaches_the_rheobase_law():
+    # A ramp of slew S lasting tau responds S alpha tau / (rheobase (c + tau)).
+    model = mr.design.ChronaxieModel(360e-6, 20.0)
+    n, s = 100, 80.0
+    g = torch.zeros(n, 3, dtype=torch.float64)
+    g[:, 0] = s * DT * torch.arange(1, n + 1)
+    tau = n * DT
+    found = mr.design.pns(g, model, DT)[-1, 0]
+    assert float(found) == pytest.approx(s * tau / (20.0 * (360e-6 + tau)), rel=1e-4)
+
+
+@pytest.mark.parametrize("model", [EXAMPLE, CHRONAXIE], ids=["safe", "chronaxie"])
+def test_gradient_of_the_nerve_response(model):
+    g = tones(160).requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda x: mr.design.pns(x, model, DT), (g,), eps=1e-7, atol=1e-5, rtol=1e-4
+    )
+
+
+@pytest.mark.parametrize("model", [EXAMPLE, CHRONAXIE], ids=["safe", "chronaxie"])
+def test_batches_and_single_precision(model):
+    g = torch.stack([tones(), 0.5 * tones().flip(0), tones().roll(1, -1)]).reshape(
+        3, 1, -1, 3
+    )
+    together = mr.design.pns(g, model, DT)
+    assert together.shape == g.shape
+    for i in range(3):
+        assert torch.equal(together[i, 0], mr.design.pns(g[i, 0], model, DT))
+    single = mr.design.pns(g.float(), model, DT)
+    assert single.dtype == torch.float32
+    assert torch.allclose(single.double(), together, rtol=1e-4, atol=1e-6)
+
+
+def test_lowering_a_peak_through_its_gradient():
+    # What the gradient is for: a step against it lowers the peak response.
+    g = tones().requires_grad_()
+    peak = mr.design.pns(g, EXAMPLE, DT).norm(dim=-1).max()
+    (direction,) = torch.autograd.grad(peak, g)
+    lowered = mr.design.pns(g - 1e-9 * direction / direction.norm(), EXAMPLE, DT)
+    assert float(lowered.detach().norm(dim=-1).max()) < float(peak.detach())
+
+
+def test_what_is_not_a_model_or_a_waveform():
+    with pytest.raises(TypeError, match="nerve model"):
+        mr.design.pns(tones(), object(), DT)
+    with pytest.raises(ValueError, match="must be 1"):
+        mr.design.pns(tones(), mr.design.SafeModel(*[(1.0,) * 8] * 3), DT)
+    with pytest.raises(ValueError, match="samples, 3"):
+        mr.design.pns(torch.zeros(10, 2), EXAMPLE, DT)
+
+
+def test_moments_and_slew():
+    # A trapezoid of 10 mT/m: 1 ms ramps, 2 ms plateau.
+    ramp = torch.linspace(0, 1, 101, dtype=torch.float64)[:-1] + 0.005
+    lobe = 10e-3 * torch.cat([ramp, torch.ones(200, dtype=torch.float64), ramp.flip(0)])
+    g = torch.zeros(len(lobe), 3, dtype=torch.float64)
+    g[:, 0] = lobe
+    m = mr.design.moments(g, DT)
+    area, duration = 10e-3 * 3e-3, 4e-3
+    assert m.shape == (3, 3)
+    assert float(m[0, 0]) == pytest.approx(area, rel=1e-9)
+    assert float(m[1, 0]) == pytest.approx(
+        area * duration / 2, rel=1e-9
+    )  # symmetric lobe
+    assert float(m[:, 1:].abs().max()) == 0.0
+    s = mr.design.slew(g, DT)
+    assert float(s[1:100, 0].mean()) == pytest.approx(10.0, rel=1e-9)
+    bipolar = torch.cat([g, -g])
+    assert float(mr.design.moments(bipolar, DT)[0].abs().max()) < 1e-18
+
+
+def test_event_moments_give_the_stejskal_tanner_b_value():
+    # Two lobes of G lasting delta, their starts Delta apart, the second
+    # reversed: b = (2 pi gamma G delta)^2 (Delta - delta / 3).
+    amplitude, delta, apart = 30e-3, 5e-3, 12e-3
+    lobe = torch.full((round(delta / DT),), amplitude, dtype=torch.float64)
+    gap = torch.zeros(round((apart - delta) / DT), dtype=torch.float64)
+    g = torch.zeros(2 * len(lobe) + len(gap), 3, dtype=torch.float64)
+    g[:, 2] = torch.cat([lobe, gap, -lobe])
+    event = mr.design.event_moments(g, DT)
+    q = 2 * math.pi * GAMMA * amplitude * delta
+    assert event.duration == pytest.approx(apart + delta)
+    assert event.moments.shape == (2, 3) and event.b_integral.shape == (3, 3)
+    assert float(event.moments[0].abs().max()) < 1e-9 * q  # refocused
+    assert float(event.moments[1, 2]) == pytest.approx(-q * apart, rel=1e-9)  # flow
+    assert float(event.b_integral.trace()) == pytest.approx(
+        q**2 * (apart - delta / 3), rel=1e-9
+    )
+    assert float(event.b_integral[2, 2]) == float(event.b_integral.trace())
+    assert float(event.k_integral[2]) == pytest.approx(q * apart, rel=1e-9)
+    g = g.requires_grad_()
+    mr.design.event_moments(g, DT).b_integral.trace().backward()
+    assert float(g.grad[:, 2].abs().max()) > 0.0
+
+
+def tone(frequency, amplitude=10e-3, seconds=0.1):
+    t = (torch.arange(round(seconds / DT), dtype=torch.float64) + 0.5) * DT
+    g = torch.zeros(len(t), 3, dtype=torch.float64)
+    g[:, 1] = amplitude * torch.sin(2 * math.pi * frequency * t)
+    return g
+
+
+def test_a_tone_in_a_band_reads_its_amplitude():
+    g = tone(600.0)
+    reading = mr.design.read_bands(g, DT, BANDS)
+    assert reading.windows == 9
+    assert reading.failing.tolist() == [9, 0]  # above the 8 mT/m floor in every window
+    assert float(reading.peak[0, 1]) == pytest.approx(10e-3, rel=2e-2)
+    assert float(reading.frequency[0, 1]) == pytest.approx(600.0, abs=1 / (3 * 20e-3))
+    assert float(reading.peak[0, 0]) == 0.0
+    assert mr.design.read_bands(0.5 * g, DT, BANDS).failing.tolist() == [0, 0]
+
+
+def test_a_band_with_a_tolerance_needs_the_gradient_too():
+    g = tone(600.0, amplitude=7e-3)  # under the floor, over the line of 6 mT/m
+    assert mr.design.read_bands(g, DT, [mr.design.Band(540, 640)]).failing.tolist() == [
+        0
+    ]
+    assert mr.design.read_bands(
+        g, DT, [mr.design.Band(540, 640, 5e-3)]
+    ).failing.tolist() == [9]
+    assert mr.design.read_bands(
+        g, DT, [mr.design.Band(540, 640, 9e-3)]
+    ).failing.tolist() == [0]
+
+
+def test_a_line_beside_a_band_is_leakage():
+    # 30 Hz under the band: the 20 ms window smears it into the band, the
+    # longer reading finds it outside.
+    g = tone(510.0, amplitude=30e-3, seconds=0.3)
+    band = [mr.design.Band(540.0, 640.0)]
+    assert mr.design.read_bands(g, DT, band, reread=1).failing[0] > 0
+    assert mr.design.read_bands(g, DT, band).failing[0] == 0
+
+
+def test_the_spectrum_is_what_the_bands_are_read_from():
+    g = tones(9000, amplitude=5e-3) + tone(600.0, seconds=0.09)
+    reading = mr.design.read_bands(g, DT, BANDS)
+    frequency, amplitude = mr.design.spectrum(g, DT)
+    assert amplitude.shape == (reading.windows, len(frequency), 3)
+    for b, band in enumerate(BANDS):
+        inside = (frequency >= band.f_min - 1e-9) & (frequency <= band.f_max + 1e-9)
+        assert torch.allclose(
+            amplitude[:, inside].amax(dim=(0, 1)), reading.peak[b], rtol=1e-9
+        )
+    # and it can be differentiated
+    g = g.requires_grad_()
+    mr.design.spectrum(g, DT)[1][:, inside].max().backward()
+    assert float(g.grad.abs().max()) > 0.0
+
+
+@pytest.mark.parametrize("slew, samples", [(100.0, 1020), (150.0, 835), (200.0, 754)])
+def test_the_sweep_holds_the_limits_and_traces_the_path(slew, samples):
+    k = spiral()
+    g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=slew, dt=DT)
+    assert g.shape == (samples, 3) and g.dtype == torch.float64
+    assert float(g.norm(dim=-1).max()) <= 40e-3 * (1 + 1e-9)
+    assert float(mr.design.slew(g, DT).norm(dim=-1).max()) <= slew
+    assert float(g[:, 2].abs().max()) == 0.0
+    # The waveform's integral is the path: every point of it lies on the
+    # curve through the samples, within 3 % of a pixel.  (What is left is the
+    # area of the ramp from rest, which shifts the whole readout.)
+    traced = torch.cumsum(g[:, :2], 0) * GAMMA * DT
+    nearest = torch.cdist(traced, k).argmin(dim=1).clamp(1, len(k) - 2)
+    distance = torch.minimum(
+        to_segment(traced, k[nearest - 1], k[nearest]),
+        to_segment(traced, k[nearest], k[nearest + 1]),
+    )
+    pixel = 1 / 0.22
+    assert float(distance.max()) < 0.03 * pixel
+    assert float((traced[-1] - k[-1]).norm()) < 0.03 * pixel
+
+
+@pytest.mark.parametrize("slew, samples", [(100.0, 1034), (150.0, 1002), (200.0, 1031)])
+def test_the_sweep_holds_a_nerve_model(slew, samples):
+    k = spiral()
+    free = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=slew, dt=DT)
+    g, sweeps = mr.design.traj_to_grad(
+        k, max_grad=40e-3, max_slew=slew, dt=DT, pns_model=EXAMPLE, return_sweeps=True
+    )
+    assert len(g) == samples and 1 < sweeps <= 8
+
+    def peak(waveform):
+        # The worst of the three ways the readout axes can lie on the scanner's.
+        return max(
+            float(
+                mr.design.pns(waveform.roll(shift, -1), EXAMPLE, DT).norm(dim=-1).max()
+            )
+            for shift in range(3)
+        )
+
+    assert peak(free) > 0.9
+    assert peak(g) <= 0.9 * 1.01
+
+
+def test_the_sweep_leaves_forbidden_bands():
+    k = spiral()
+    free = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=100.0, dt=DT)
+    g = mr.design.traj_to_grad(
+        k, max_grad=40e-3, max_slew=100.0, dt=DT, forbidden_bands=BANDS
+    )
+    assert int(mr.design.read_bands(free, DT, BANDS).failing.sum()) > 0
+    assert int(mr.design.read_bands(g, DT, BANDS).failing.sum()) == 0
+    assert len(g) > len(free)
+
+
+def test_a_path_in_three_dimensions_and_single_precision():
+    t = torch.linspace(0, 1, 4000)
+    k = 400.0 * torch.stack(
+        [t * torch.cos(40 * t), t * torch.sin(40 * t), 0.5 * t * torch.cos(9 * t)], -1
+    )
+    g = mr.design.traj_to_grad(k, max_grad=30e-3, max_slew=120.0, dt=DT)
+    assert g.dtype == torch.float32 and g.shape[1] == 3
+    assert float(g.norm(dim=-1).max()) <= 30e-3 * (1 + 1e-6)
+    end = torch.cumsum(g.double(), 0)[-1] * GAMMA * DT
+    assert float((end - k[-1].double()).norm()) < 1.0
+
+
+def test_what_is_not_a_path():
+    with pytest.raises(ValueError, match="points, 2"):
+        mr.design.traj_to_grad(torch.zeros(10), max_grad=1.0, max_slew=1.0)
+    with pytest.raises(ValueError, match="coincide"):
+        mr.design.traj_to_grad(torch.zeros(10, 2), max_grad=1.0, max_slew=1.0)
+    with pytest.raises(ValueError, match="positive"):
+        mr.design.traj_to_grad(spiral(points=100), max_grad=0.0, max_slew=1.0)
+
+
+PYPULSEQPP_CASES = [
+    ({}, []),
+    ({"pns_model": EXAMPLE}, []),
+    ({"pns_model": CHRONAXIE, "pns_limit": 0.8}, []),
+    ({}, BANDS),
+    ({"pns_model": EXAMPLE}, [mr.design.Band(540.0, 640.0, 5e-3), BANDS[1]]),
+]
+
+
+@pytest.mark.parametrize("extra, bands", PYPULSEQPP_CASES)
+@pytest.mark.parametrize("interleaves", [16, 4])
+def test_the_sweep_is_pypulseqpp_sample_for_sample(extra, bands, interleaves):
+    pp = pytest.importorskip("pypulseqpp")
+    k = spiral(interleaves, matrix=220 if interleaves == 16 else 110)
+    theirs = {}
+    model = extra.get("pns_model")
+    if isinstance(model, mr.design.ChronaxieModel):
+        theirs["pns_model"] = pp.safety.ChronaxieModel(*model)
+    elif model is not None:
+        from types import SimpleNamespace
+
+        fields = ("a1", "a2", "a3", "tau1", "tau2", "tau3", "stim_limit", "g_scale")
+        theirs["pns_model"] = SimpleNamespace(
+            **{
+                axis: SimpleNamespace(**dict(zip(fields, values, strict=True)))
+                for axis, values in zip("xyz", model, strict=True)
+            }
+        )
+    if model is not None:
+        theirs["pns_limit"] = (
+            extra.get("pns_limit", 0.9) / 0.9
+        )  # times MAX_PNS_DERATE there
+    if bands:
+        theirs["forbidden_bands"] = [
+            pp.safety.ForbiddenBand(None, b.f_min, b.f_max, b.tolerance * 1e3)
+            for b in bands
+        ]
+    system = pp.Opts(
+        max_grad=40, grad_unit="mT/m", max_slew=150, slew_unit="T/m/s",
+        grad_raster_time=DT, gamma=GAMMA, **theirs,
+    )  # fmt: skip
+    expected = torch.as_tensor(pp.traj_to_grad(k.T.numpy(), system=system).g).T
+    g = mr.design.traj_to_grad(
+        k, max_grad=40e-3, max_slew=150.0, dt=DT, forbidden_bands=bands, **extra
+    )
+    assert g.shape[0] == expected.shape[0]
+    if model is None and not bands:
+        # pypulseqpp then calls MRArbGrad's own solver, not its copy of it.
+        assert torch.allclose(
+            g[:, :2] * GAMMA, expected, rtol=0, atol=2e-4 * 40e-3 * GAMMA
+        )
+    else:
+        assert torch.allclose(g[:, :2] * GAMMA, expected, rtol=1e-12, atol=0)
