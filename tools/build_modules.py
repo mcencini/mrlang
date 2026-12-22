@@ -45,15 +45,16 @@ MODULES = (
     "epg_adjoint",
     "pools",
     "pulse",
+    "trains",
 )
 # Modules that are another one's sources with other settings.
 VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 # Modules with no version for cards.
-HOST_ONLY = ("call", "design")
+HOST_ONLY = ("call", "design", "trains")
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
 # gradient design decides by comparisons, and gives the same waveform at every
 # instruction level, and as pypulseqpp, only if its arithmetic is the same.
-EXACT = ("design",)
+EXACT = ("design", "trains")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
