@@ -321,7 +321,9 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
         sizes = (0,) if kind == "cpu" else sizes
         for wrt in sets:
             for b1 in (True,) if group or 2 in wrt else (False, True):
-                for phased in (True,) if group.startswith("p") else (False, True):
+                for phased in (
+                    (True,) if group.startswith(("p", "flow")) else (False, True)
+                ):
                     for projected in (False, True):
                         for capacity in sizes:
                             form_ = epg_form(

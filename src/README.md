@@ -183,9 +183,12 @@ The simulation is an extended phase graph compiled by mrlang itself
 flip angles or timings compiles nothing. Other sequences are written pulse by
 pulse with `mr.Train` and wrapped by `mr.EPGSequence`. Derivatives with
 respect to the tissue are computed next to the signal: T1, T2, B1, B0,
-`inv_efficiency`, `T2prime` and the diffusion coefficient `D`. Terms that are
-not named are not computed. Diffusion needs the sequence's
-`crusher_dephasing_rad` and `voxel_size_m`.
+`inv_efficiency`, `T2prime`, the diffusion coefficient `D` and the `velocity`
+along the gradient in m/s. Terms that are not named are not computed.
+Diffusion and flow need the sequence's `crusher_dephasing_rad` and
+`voxel_size_m`. Flow sees how a gradient is played:
+`train.dephase(1, (first_moment, seconds))`, with the moment in rad s/m about
+the gradient's start, and the signal is differentiable by both numbers.
 
 More pools of a voxel take part when they are named: `poolB_fraction`,
 `poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
@@ -249,7 +252,7 @@ equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
-limit on the CPU); no flow; no diffusion together with shaped pulses or several pools; compiled kernels
+limit on the CPU); no diffusion or flow together with shaped pulses, several pools or each other; compiled kernels
 for one exchanging pool and a semisolid one; no derivatives by the sequence
 with T2'. BlochSim covers those and can be used
 through `mr.SignalModel`.

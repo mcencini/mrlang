@@ -23,9 +23,9 @@ namespace mrlang_epg {
 using namespace mrlang;
 
 enum : int32_t { FIXED = 4, SPOIL = 16, INVERT = 32 };
-enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, LINE, TISSUE };
-enum { BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY, PER_ROW };
-enum { BY_DELAY, BY_TURN, PER_SAMPLE };
+enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, VELOCITY, LINE, TISSUE };
+enum { BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY, BY_MOMENT, PER_ROW };
+enum { BY_DELAY, BY_TURN, BY_SWAY, PER_SAMPLE };
 enum { P, M, Z, WHICH }; // times the set
 constexpr float TWO_PI = 6.283185307179586f;
 
@@ -35,11 +35,12 @@ struct Problem {
   // pulse's; with pools the interval's row in `exchange`.
   const int32_t *row_ints;
   // (rows, value_width): dt, flip, c, s, sh, cos, sin, precession; with shapes
-  // the knots per radian; with pools what the pulse deposits.
+  // the knots per radian; with pools what the pulse deposits; with flow the
+  // winding of one order times dt and the first moment, both over 2 pi.
   const float *row_values;
   // (samples, sample_width): flags, shifts, output; with pools the interval's.
   const int32_t *sample_ints;
-  const float *sample_times;  // (samples, 2)
+  const float *sample_times;  // (samples, time_width): time, lapse; first moment
   const float *factors;       // (samples, coefficients, 2)
   const float *tissue[TISSUE], *direction[TISSUE]; // (voxels), or null
   const float *cotangent, *cotangent_direction;    // (outputs, voxels, 2)
@@ -54,7 +55,8 @@ struct Problem {
   int64_t rows, samples, coefficients, outputs, states, voxels, stretch, knots;
   int64_t intervals, wide;
   int32_t projected, sets, pools, semisolid;
-  int32_t int_width, value_width, sample_width;
+  int32_t int_width, value_width, sample_width, time_width;
+  float winding; // with flow: of one order, in rad/m
 };
 
 MRLANG_HD int64_t stretches(const Problem &p) { return (p.rows + p.stretch - 1) / p.stretch; }
@@ -114,18 +116,18 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   const Problem p; // a copy, which no store to the states can change
   Env &env;
   N *x, *y; // state and cotangent: component * states + order
-  N *damp;  // with diffusion: (along, across) per order
+  N *damp;  // per order: with diffusion (along, across), with flow (cos, sin)
   N *cot;   // the cotangent on the coefficients
   N *known; // (rows, REMEMBERED) where the machine remembers
 
   MRLANG_HD Sweep(const Problem &p, Env &env, N *x, N *y, N *damp, N *cot, N *known)
       : p(p), env(env), x(x), y(y), damp(damp), cot(cot), known(known) {}
   static constexpr int REMEMBERED = SHAPED ? 8 : 0;
-  N rate1, rate2, b1, b0, efficiency, diffusion;
+  N rate1, rate2, b1, b0, efficiency, diffusion, velocity;
   N by[TISSUE];
   Row<N> r;
   Spinor<N> shape, byAngle, byPhase; // of a shaped pulse; its derivatives
-  bool field, diffuses;
+  bool field, diffuses, flows;
 
   MRLANG_HD static N number(float v) { return constant<N>(v); }
   MRLANG_HD N &at(N *s, int set, int which, int64_t k) {
@@ -144,6 +146,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     rate2 = 1000.0f / map(T2, 1000.0f);
     b1 = map(B1, 1.0f), b0 = map(B0, 0.0f);
     efficiency = map(EFFICIENCY, 1.0f), diffusion = map(DIFFUSION, 0.0f);
+    velocity = map(VELOCITY, 0.0f), flows = SETS == 2 && p.tissue[VELOCITY];
     field = p.tissue[B0], diffuses = p.tissue[DIFFUSION];
     for (int64_t i = 0; i < components(p) * p.states; ++i)
       x[i] = y[i] = number(0.0f);
@@ -169,6 +172,10 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
           damp[2 * k] = exp_(-(diffusion * (r.dt * l * l)));
           damp[2 * k + 1] = exp_(-(diffusion * (r.dt * (l * l + l + 1.0f / 3.0f))));
         }
+      if (flows)
+        for (int64_t k = 0; k < p.states; ++k)
+          sincos_(env.wrap(velocity * (v[8] * static_cast<float>(k))) * TWO_PI, damp[2 * k + 1],
+                  damp[2 * k]);
     }
     r.flip = v[1];
     if (flags & FIXED) {
@@ -187,7 +194,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     r.frameC = number(SHAPED ? 1.0f : v[5]), r.frameS = number(SHAPED ? 0.0f : v[6]);
     if (field) {
       N s, c;
-      sincos_(env.wrap(b0 * v[7]) * TWO_PI, s, c);
+      sincos_(env.wrap(flows ? b0 * v[7] + velocity * v[9] : b0 * v[7]) * TWO_PI, s, c);
       const N turned = r.frameC * c - r.frameS * s;
       r.frameS = r.frameS * c + r.frameC * s;
       r.frameC = turned;
@@ -316,6 +323,12 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       v[0][P] = ap * r.frameC - cp * r.frameS, v[1][P] = cp * r.frameC + ap * r.frameS;
       v[0][M] = am * r.frameC + cm * r.frameS, v[1][M] = cm * r.frameC - am * r.frameS;
       v[0][Z] = at(x, base, Z, k), v[1][Z] = at(x, base + 1, Z, k);
+      if (flows) // commutes with the frame's turn
+        for (int which = 0; which < WHICH; ++which) {
+          const N a = v[0][which], c = v[1][which];
+          v[0][which] = a * damp[2 * k] + c * damp[2 * k + 1];
+          v[1][which] = c * damp[2 * k] - a * damp[2 * k + 1];
+        }
     }
   }
   MRLANG_HD N along(int64_t k) { return diffuses ? r.e1 * damp[2 * k] : r.e1; }
@@ -369,7 +382,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     const int64_t count = ints(i)[3];
     const N hs = 0.5f * r.s, zero = number(0.0f);
     N angle = zero, inverted = zero, cot1 = zero, cot2 = zero, spread = zero, turned = zero;
-    N phase = zero;
+    N phase = zero, wound = zero;
     const bool shaped = SHAPED && !(flags & FIXED);
     for (int64_t k = 0; k < count; ++k) {
       N v[SETS][WHICH], w[SETS][WHICH], q[SETS][WHICH]; // before and after relaxation
@@ -426,6 +439,16 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       } else {
         turned =
             turned + w[1][P] * v[0][P] - w[0][P] * v[1][P] - w[1][M] * v[0][M] + w[0][M] * v[1][M];
+        if (flows) {
+          N sum = zero;
+          for (int which = 0; which < WHICH; ++which) {
+            const N a = w[0][which], c = w[1][which];
+            sum = sum + a * v[1][which] - c * v[0][which];
+            w[0][which] = a * damp[2 * k] - c * damp[2 * k + 1];
+            w[1][which] = c * damp[2 * k] + a * damp[2 * k + 1];
+          }
+          wound = wound + sum * l;
+        }
         at(y, 0, P, k) = w[0][P] * r.frameC + w[1][P] * r.frameS;
         at(y, 1, P, k) = w[1][P] * r.frameC - w[0][P] * r.frameS;
         at(y, 0, M, k) = w[0][M] * r.frameC - w[1][M] * r.frameS;
@@ -444,6 +467,11 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     if (field) {
       time = time + turned * b0 * TWO_PI;
       by[B0] = by[B0] + turned * (TWO_PI * values(i)[7]);
+    }
+    if (flows) {
+      time = time + wound * velocity * p.winding;
+      by[VELOCITY] = by[VELOCITY] + (wound * values(i)[8] + turned * values(i)[9]) * TWO_PI;
+      env.total(i * PER_ROW + BY_MOMENT, turned * velocity);
     }
     env.total(i * PER_ROW + BY_TIME, time);
     env.total(i * PER_ROW + BY_PHASE, SHAPED ? phase : turned);
@@ -477,7 +505,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   /// Sample j sees the state after row i: its part of the cotangent.
   MRLANG_HD void sample(int64_t j, int64_t i) {
     const int64_t s = p.sample_ints[p.sample_width * j + 1];
-    const float t = p.sample_times[2 * j];
+    const float *times = p.sample_times + p.time_width * j;
+    const float t = times[0];
     N re, im;
     recorded(j, re, im);
     if (s >= ints(i)[3]) // an order that is not held: zero
@@ -489,7 +518,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     N gr = e, gi = number(0.0f);
     if (field) {
       N sn, cs;
-      sincos_(env.wrap(b0 * t) * TWO_PI, sn, cs);
+      sincos_(env.wrap(flows ? b0 * t + velocity * times[2] : b0 * t) * TWO_PI, sn, cs);
       gr = e * cs, gi = -(e * sn);
     }
     N cb = gr * re + gi * im, ab = gr * im - gi * re;
@@ -518,6 +547,10 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     if (field) {
       time = time + imag * b0 * TWO_PI;
       by[B0] = by[B0] + imag * (TWO_PI * t);
+    }
+    if (flows) {
+      by[VELOCITY] = by[VELOCITY] + imag * (TWO_PI * times[2]);
+      env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_SWAY, imag * velocity);
     }
     env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_DELAY, time);
     env.total(p.rows * PER_ROW + j * PER_SAMPLE + BY_TURN, imag);
