@@ -4,6 +4,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -29,13 +30,163 @@ void MRIDialect::initialize() {
       >();
 }
 
+bool mrlang::mri::compatible(RankedTensorType a, RankedTensorType b) {
+  if (a.getElementType() != b.getElementType() || a.getRank() != b.getRank())
+    return false;
+  for (auto [x, y] : llvm::zip(a.getShape(), b.getShape()))
+    if (x != y && !ShapedType::isDynamic(x) && !ShapedType::isDynamic(y))
+      return false;
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
+// mri.multiply
+//===----------------------------------------------------------------------===//
+
+LogicalResult MultiplyOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  auto weights = cast<RankedTensorType>(getWeights().getType());
+  Type elem = codomain.getElementType();
+
+  if (domain.getElementType() != elem)
+    return emitOpError("domain and codomain must have one element type");
+  if (codomain.getRank() < domain.getRank())
+    return emitOpError("codomain has fewer dimensions than the domain");
+  auto tail = codomain.getShape().take_back(domain.getRank());
+  if (!compatible(domain, RankedTensorType::get(tail, elem)))
+    return emitOpError("the trailing dimensions of the codomain ")
+           << codomain << " do not match the domain " << domain;
+
+  Type welem = weights.getElementType();
+  auto complexElem = dyn_cast<ComplexType>(elem);
+  if (welem != elem && !(complexElem && complexElem.getElementType() == welem))
+    return emitOpError("weights of element type ")
+           << welem << " cannot multiply data of element type " << elem;
+  if (weights.getRank() > codomain.getRank())
+    return emitOpError("weights have more dimensions than the codomain");
+  auto aligned = codomain.getShape().take_back(weights.getRank());
+  for (auto [w, c] : llvm::zip(weights.getShape(), aligned))
+    if (w != 1 && w != c && !ShapedType::isDynamic(w) &&
+        !ShapedType::isDynamic(c))
+      return emitOpError("weights ")
+             << weights << " do not broadcast to the codomain " << codomain;
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// mri.fft
+//===----------------------------------------------------------------------===//
+
+LogicalResult FFTOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  if (domain != getType().getCodomain())
+    return emitOpError("domain and codomain must be the same type");
+  if (!isa<ComplexType>(domain.getElementType()))
+    return emitOpError("needs complex data");
+  if (getAxes().empty())
+    return emitOpError("needs at least one axis");
+  llvm::SmallDenseSet<int64_t> seen;
+  for (int64_t axis : getAxes()) {
+    if (axis < 0 || axis >= domain.getRank())
+      return emitOpError("axis ") << axis << " is out of range for " << domain;
+    if (!seen.insert(axis).second)
+      return emitOpError("axis ") << axis << " is given twice";
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// mri.fft_kernel
+//===----------------------------------------------------------------------===//
+
+bool FFTKernelOp::bufferizesToMemoryRead(
+    OpOperand &, const bufferization::AnalysisState &) {
+  return true;
+}
+
+bool FFTKernelOp::bufferizesToMemoryWrite(
+    OpOperand &, const bufferization::AnalysisState &) {
+  return true;
+}
+
+bufferization::AliasingValueList
+FFTKernelOp::getAliasingValues(OpOperand &,
+                               const bufferization::AnalysisState &) {
+  return {{getResult(), bufferization::BufferRelation::Equivalent}};
+}
+
+LogicalResult
+FFTKernelOp::bufferize(RewriterBase &rewriter,
+                       const bufferization::BufferizationOptions &options) {
+  FailureOr<Value> buffer =
+      bufferization::getBuffer(rewriter, getInput(), options);
+  if (failed(buffer))
+    return failure();
+  rewriter.create<FFTKernelBufferOp>(getLoc(), *buffer, getAxes(),
+                                     getInverse(), getCentered(),
+                                     getNormalized());
+  bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(),
+                                               *buffer);
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// mri.adjoint, mri.apply
+//===----------------------------------------------------------------------===//
+
+LogicalResult AdjointOp::inferReturnTypes(
+    MLIRContext *, std::optional<Location>, ValueRange operands,
+    DictionaryAttr, OpaqueProperties, RegionRange,
+    SmallVectorImpl<Type> &inferred) {
+  auto type = cast<LinopType>(operands[0].getType());
+  inferred.push_back(LinopType::get(type.getContext(), type.getCodomain(), type.getDomain()));
+  return success();
+}
+
+LogicalResult ApplyOp::inferReturnTypes(
+    MLIRContext *, std::optional<Location>, ValueRange operands,
+    DictionaryAttr, OpaqueProperties, RegionRange,
+    SmallVectorImpl<Type> &inferred) {
+  inferred.push_back(cast<LinopType>(operands[0].getType()).getCodomain());
+  return success();
+}
+
+LogicalResult ApplyOp::verify() {
+  RankedTensorType domain = cast<LinopType>(getOp().getType()).getDomain();
+  auto input = cast<RankedTensorType>(getInput().getType());
+  if (!compatible(input, domain))
+    return emitOpError("input of type ")
+           << input << " is not in the operator's domain " << domain;
+  return success();
+}
+
 //===----------------------------------------------------------------------===//
 // mri.compose
 //===----------------------------------------------------------------------===//
 
+LogicalResult ComposeOp::inferReturnTypes(
+    MLIRContext *, std::optional<Location> location, ValueRange operands,
+    DictionaryAttr, OpaqueProperties, RegionRange,
+    SmallVectorImpl<Type> &inferred) {
+  if (operands.empty())
+    return emitOptionalError(location, "mri.compose needs at least one factor");
+  auto first = cast<LinopType>(operands.front().getType());
+  auto last = cast<LinopType>(operands.back().getType());
+  inferred.push_back(LinopType::get(first.getContext(), last.getDomain(), first.getCodomain()));
+  return success();
+}
+
 LogicalResult ComposeOp::verify() {
-  if (getFactors().empty())
-    return emitOpError("needs at least one factor");
+  // Each factor must accept what the factor to its right produces.
+  for (unsigned i = 0, e = getFactors().size(); i + 1 < e; ++i) {
+    auto left = cast<LinopType>(getFactors()[i].getType());
+    auto right = cast<LinopType>(getFactors()[i + 1].getType());
+    if (!compatible(right.getCodomain(), left.getDomain()))
+      return emitOpError("factor ")
+             << i + 1 << " produces " << right.getCodomain() << " but factor "
+             << i << " expects " << left.getDomain();
+  }
   return success();
 }
 
@@ -61,7 +212,7 @@ struct FlattenCompose : OpRewritePattern<ComposeOp> {
     }
     if (!changed)
       return failure();
-    rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), flat);
+    rewriter.replaceOpWithNewOp<ComposeOp>(op, flat);
     return success();
   }
 };
@@ -90,9 +241,8 @@ struct AdjointOfCompose : OpRewritePattern<AdjointOp> {
     SmallVector<Value> reversed;
     for (Value factor : llvm::reverse(inner.getFactors()))
       reversed.push_back(
-          rewriter.create<AdjointOp>(op.getLoc(), op.getType(), factor)
-              .getResult());
-    rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), reversed);
+          rewriter.create<AdjointOp>(op.getLoc(), factor).getResult());
+    rewriter.replaceOpWithNewOp<ComposeOp>(op, reversed);
     return success();
   }
 };

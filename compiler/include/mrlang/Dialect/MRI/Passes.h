@@ -11,7 +11,14 @@ namespace mrlang::mri {
 /// operator expression (compose, adjoint, diagonal).  One element-wise
 /// linalg.generic is emitted per diagonal; fusing them is left to the stock
 /// `linalg-fuse-elementwise-ops` pass.
+/// mri.apply -> linalg operations and mri kernels, on tensors.
 std::unique_ptr<mlir::Pass> createLowerToLinalgPass();
+
+/// Element-wise passes overwrite single-use intermediates (run after fusion).
+std::unique_ptr<mlir::Pass> createReuseBuffersPass();
+
+/// Bufferized mri kernels -> calls into the mrlang runtime library.
+std::unique_ptr<mlir::Pass> createLowerToRuntimePass();
 
 /// Register the passes of this dialect with the global pass registry.
 void registerPasses();

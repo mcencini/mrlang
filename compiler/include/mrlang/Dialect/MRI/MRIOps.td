@@ -11,7 +11,9 @@
 
 include "mlir/IR/OpBase.td"
 include "mlir/IR/AttrTypeBase.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
+include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.td"
 
 def MRI_Dialect : Dialect {
   let name = "mri";
@@ -25,43 +27,115 @@ class MRI_Op<string mnemonic, list<Trait> traits = []>
 
 def MRI_LinopType : TypeDef<MRI_Dialect, "Linop"> {
   let mnemonic = "linop";
-  let summary = "A linear operator (a map, not data).";
+  let summary = "A linear operator (a map, not data) between two tensor types.";
+  let description = [{
+    `!mri.linop<tensor<256x256xcomplex<f32>> -> tensor<8x256x256xcomplex<f32>>>`
+    maps the first tensor type (the domain) to the second (the codomain).
+    Sizes may be dynamic; whatever is static is checked when operators are
+    composed or applied.
+  }];
+  let parameters = (ins "::mlir::RankedTensorType":$domain,
+                        "::mlir::RankedTensorType":$codomain);
+  let assemblyFormat = "`<` $domain `->` $codomain `>`";
 }
 
-def MRI_DiagonalOp : MRI_Op<"diagonal", [Pure]> {
-  let summary = "Element-wise multiplication by a tensor of weights.";
+//===----------------------------------------------------------------------===//
+// Operators
+//===----------------------------------------------------------------------===//
+
+def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
+  let summary = "Multiplication by a tensor of weights, with broadcasting.";
+  let description = [{
+    Shapes are aligned on the right, as in NumPy.  The codomain may have more
+    leading dimensions than the domain: the forward map then replicates the
+    input along them (one image times a stack of coil maps gives a stack of
+    coil images) and the adjoint sums over them after multiplying by the
+    conjugate weights.  With equal domain and codomain this is a diagonal
+    operator; real weights on complex data are allowed (a sampling mask).
+  }];
   let arguments = (ins AnyRankedTensor:$weights);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$weights attr-dict `:` type($weights)";
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
+  let hasVerifier = 1;
 }
 
-def MRI_ComposeOp : MRI_Op<"compose", [Pure]> {
+def MRI_FFTOp : MRI_Op<"fft", [Pure]> {
+  let summary = "Unitary discrete Fourier transform over the given axes.";
+  let description = [{
+    `centered` puts the zero frequency and the image origin at index n/2
+    along every transformed axis.  The transform is scaled by 1/sqrt(N), so
+    the adjoint is the inverse.
+  }];
+  let arguments = (ins DenseI64ArrayAttr:$axes, UnitAttr:$centered,
+                       UnitAttr:$inverse);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
+  let hasVerifier = 1;
+}
+
+def MRI_ComposeOp : MRI_Op<"compose",
+    [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let summary = "Product of operators; the last factor is applied first.";
   let arguments = (ins Variadic<MRI_LinopType>:$factors);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$factors attr-dict";
+  let assemblyFormat = "$factors attr-dict `:` type($factors)";
   let hasCanonicalizer = 1;
   let hasVerifier = 1;
 }
 
-def MRI_AdjointOp : MRI_Op<"adjoint", [Pure]> {
+def MRI_AdjointOp : MRI_Op<"adjoint",
+    [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let summary = "Adjoint (conjugate transpose) of an operator.";
   let arguments = (ins MRI_LinopType:$input);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$input attr-dict";
+  let assemblyFormat = "$input attr-dict `:` type($input)";
   let hasCanonicalizer = 1;
 }
 
-def MRI_ApplyOp : MRI_Op<"apply", [Pure, AllTypesMatch<["input", "result"]>]> {
+def MRI_ApplyOp : MRI_Op<"apply",
+    [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let summary = "Apply an operator to a tensor.";
   let description = [{
-    The only op of the dialect that computes data.  The spike supports
-    operators that preserve the tensor type; shape-changing operators need
-    typed linops (domain and codomain), which is the next step.
+    The only operator-level op that computes data.  The input must have the
+    operator's domain type and the result has its codomain type.
   }];
   let arguments = (ins MRI_LinopType:$op, AnyRankedTensor:$input);
   let results = (outs AnyRankedTensor:$result);
-  let assemblyFormat = "$op `,` $input attr-dict `:` type($input)";
+  let assemblyFormat = "$op `,` $input attr-dict `:` type($op) `,` type($input)";
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// Kernels: what the operators are lowered to when linalg cannot express them.
+//===----------------------------------------------------------------------===//
+
+def MRI_FFTKernelOp : MRI_Op<"fft_kernel", [
+    AllTypesMatch<["input", "result"]>,
+    DeclareOpInterfaceMethods<BufferizableOpInterface, [
+        "bufferizesToMemoryRead", "bufferizesToMemoryWrite",
+        "getAliasingValues", "bufferize"]>]> {
+  let summary = "Plain FFT of a tensor, computed in place when possible.";
+  let description = [{
+    The result takes over the buffer of the input whenever the input is not
+    needed afterwards.  `centered` and `normalized` ask the runtime to do the
+    centering and the 1/sqrt(N) scaling; lowering from mri.fft leaves them
+    unset whenever it could fold that work into neighbouring passes.
+  }];
+  let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$axes,
+                       UnitAttr:$inverse, UnitAttr:$centered,
+                       UnitAttr:$normalized);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input)";
+}
+
+def MRI_FFTKernelBufferOp : MRI_Op<"fft_kernel_buffer"> {
+  let summary = "In-place FFT of a buffer (fft_kernel after bufferization).";
+  let arguments = (ins Arg<AnyStridedMemRef, "the data, transformed in place",
+                           [MemRead, MemWrite]>:$buffer,
+                       DenseI64ArrayAttr:$axes,
+                       UnitAttr:$inverse, UnitAttr:$centered,
+                       UnitAttr:$normalized);
+  let assemblyFormat = "$buffer attr-dict `:` type($buffer)";
 }
 
 #endif // MRLANG_MRI_OPS
