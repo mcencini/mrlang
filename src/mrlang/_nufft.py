@@ -588,8 +588,10 @@ class NUFFT(LinearOperator):
         # bartorch's pair kernels, where asked for and where they exist: a
         # real function on a cubic grid they were compiled for.
         paired = False
-        if self.toeplitz == "pairs":
-            from . import _paired
+        if self.toeplitz == "pairs" or (
+            self.toeplitz is True and device.type == "cuda"
+        ):
+            from . import _paired, _stream
 
             count = 1 if self.basis is None else self.basis.shape[0]
             paired = (
@@ -598,13 +600,27 @@ class NUFFT(LinearOperator):
                 and (self.basis is None or _basis_is_real(self.basis))
                 and _paired.takes(self.spatial, count)
             )
-            if not paired:
+            if self.toeplitz == "pairs" and not paired:
                 raise ValueError(
                     "toeplitz='pairs' needs a card, a real function, three "
                     "axes off the grid, and a cubic size and a number of "
                     "coefficients paired_cuda.so was built for"
                 )
-            streamed = False
+            if paired and self.toeplitz is True:
+                # By default only while the eight sets, which these kernels
+                # keep on the card, take at most a quarter of the budget.
+                # RTX 4060, 4 coils of 192^3: 72 ms against 247 ms for the
+                # generated set kernels, same result to 5e-7.
+                entries = count * (count + 1) // 2
+                size = 2 if self.storage is torch.bfloat16 else 4
+                need = size * 8 * entries * math.prod(self.spatial)
+                settings = _stream._SETTINGS.get()
+                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+                if settings.budget is not None:
+                    budget = min(budget, settings.budget)
+                paired = need <= budget // 4
+            if paired:
+                streamed = False
 
         def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(
