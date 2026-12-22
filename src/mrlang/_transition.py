@@ -28,12 +28,28 @@ class PulseShape:
     Its scale does not matter: a pulse is played at the flip angle the train
     gives it.  The phase of its integral adds to that of the pulse.
     ``bandwidth_hz`` is how far the resonance moves across one slice thickness
-    while it plays; zero selects no slice.
+    while it plays; zero selects no slice.  ``offset_hz`` is how far from the
+    spins' resonance it is played: see ``off_resonance``.
     """
 
     waveform: torch.Tensor
     dwell_s: float
     bandwidth_hz: float = 0.0
+    offset_hz: float = 0.0
+
+    def off_resonance(self, offset_hz: float) -> PulseShape:
+        """The same pulse played ``offset_hz`` above the spins' resonance.
+
+        One that selects a slice then selects another, at the position
+        ``-offset_hz / bandwidth_hz`` in thicknesses; one that does not barely turns the
+        spins once the offset is past its bandwidth, and still saturates a
+        semisolid pool.  Its phase is that at the middle of the pulse."""
+        if offset_hz == self.offset_hz:
+            return self
+        cache = self.__dict__.setdefault("_played_at", {})
+        if offset_hz not in cache:
+            cache[offset_hz] = dataclasses.replace(self, offset_hz=float(offset_hz))
+        return cache[offset_hz]
 
     @property
     def phase(self) -> float:
@@ -124,7 +140,13 @@ def transition_table(shape: PulseShape, positions: torch.Tensor) -> torch.Tensor
     # angle, about the axis at zero; the phase of the integral is the event's.
     theta = torch.linspace(0.0, THETA_MAX, BINS, dtype=torch.float64)
     rate = 2 * math.pi * shape.bandwidth_hz * positions[:, None]
-    a, b, da, db = _composed(envelope / area, theta, rate[:, 0] * shape.dwell_s)
+    # Off resonance the phase falls through the pulse, whose middle is where
+    # the event sits (BlochSim's ``carrier_ramp``).
+    samples = torch.arange(envelope.numel(), dtype=torch.float64)
+    middle = (samples - 0.5 * (envelope.numel() - 1)) * shape.dwell_s
+    turned = -2 * math.pi * shape.offset_hz * middle
+    weight = envelope / area * torch.polar(torch.ones_like(turned), turned)
+    a, b, da, db = _composed(weight, theta, rate[:, 0] * shape.dwell_s)
     # Referenced to the middle of the pulse, where the instantaneous event it
     # stands for sits; what a spin turns under the slice gradient either side
     # of it is what the rephaser rewinds.

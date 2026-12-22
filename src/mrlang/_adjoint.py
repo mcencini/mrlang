@@ -19,7 +19,7 @@ import math
 
 import torch
 
-from ._epg import POOLED, PROPERTIES, Tables, simulate, simulation_kind
+from ._epg import POOLED, PROPERTIES, Tables, lapses, simulate, simulation_kind
 from ._links import PER_ROW, PER_SAMPLE, Links
 from ._pools import (
     POOL_PROPERTIES,
@@ -61,6 +61,7 @@ class _Problem(ctypes.Structure):
         *((n, ctypes.c_int32) for n in ("int_width", "value_width", "sample_width")),
         ("time_width", ctypes.c_int32),
         ("winding", ctypes.c_float),
+        ("washout", ctypes.c_float),
     ]
 
 
@@ -187,6 +188,7 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     p.states, p.voxels, p.sets = states, voxels, 1 + tables.phased
     p.int_width, p.value_width, p.sample_width = pi.shape[1], pv.shape[1], si.shape[1]
     p.time_width, p.winding = st.shape[1], tables.winding
+    p.washout = tables.washout
     numbers = 3 * p.sets
     if pools is not None:
         p.pools, p.semisolid, value, slope, by_exchange = (*pools[:2], *pools[2:])
@@ -374,6 +376,8 @@ def _room(device: torch.device) -> int:
 def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
     """``(samples, V)``, or ``(samples, 1 + len(names), V)`` with derivatives,
     for unit amplitude.  ``tissue`` holds tensors ``(V,)`` in mrlang's units."""
+    if "T2prime" in tissue:
+        return _spread(sequence, dict(tissue), tuple(names))
     others = sorted(set(tissue) - {*TISSUE, *POOL_PROPERTIES})
     if others:
         raise NotImplementedError(
@@ -381,6 +385,14 @@ def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
         )
     if "bound_T2" in names:
         raise ValueError("bound_T2 sizes one lineshape for all voxels: no derivative")
+    if "bound_fraction" in tissue and any(
+        e[0] == "pulse" and e[3] is not None and e[3].offset_hz
+        for e in sequence.train().events
+    ):
+        raise NotImplementedError(
+            "derivatives by the sequence for a semisolid pool and pulses played "
+            "off resonance"
+        )
     properties = tuple(n for n in (*TISSUE, *POOL_PROPERTIES) if n in tissue)
     maps = [tissue[n].contiguous() for n in properties]
     if sequence.settles:
@@ -388,3 +400,27 @@ def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
         return _Settled.apply(numbers, sequence, properties, tuple(names), *maps)
     tables = sequence.tables_to_differentiate(properties)
     return _Signal.apply(tables.links.values(), tables, properties, tuple(names), *maps)
+
+
+def _spread(sequence, tissue: dict[str, torch.Tensor], names: tuple) -> torch.Tensor:
+    """``signal`` with a spread of the field.  It damps every sample by how
+    long that has gone unrefocused (BlochSim, ``_epg_kernels.hpp``) and does
+    not reach the states, so the sweep runs without it."""
+    if "velocity" in tissue:
+        raise NotImplementedError("flow together with T2'")
+    rate = 1e3 / tissue.pop("T2prime")
+    others = tuple(n for n in names if n != "T2prime")
+    train = sequence.train().repeat(2) if sequence.settles else sequence.played()
+    numbers = Links(train.leaves).values()
+    time = lapses(train.events, numbers).abs().to(rate.device, torch.float32)
+    still = signal(sequence, tissue, others)
+    if not names:
+        return still * torch.exp(-time[:, None] * rate)
+    y = still[:, None] if not others else still
+    y = y * torch.exp(-time[:, None] * rate)[:, None]
+    if "T2prime" not in names:
+        return y
+    slope = y[:, :1] * (time[:, None] * rate**2 * 1e-3)[:, None]
+    columns = {n: y[:, 1 + i : 2 + i] for i, n in enumerate(others)}
+    columns["T2prime"] = slope
+    return torch.cat([y[:, :1], *(columns[n] for n in names)], 1)

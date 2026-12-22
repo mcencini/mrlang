@@ -191,6 +191,7 @@ class Train:
         field: bool = False,
         diffusion: bool = False,
         flow: float | None = None,
+        washout: float = 0.0,
         positions: torch.Tensor | None = None,
         pools: bool = False,
         links: bool = False,
@@ -198,7 +199,8 @@ class Train:
         """``field``: for tissue with a field; ``diffusion``: with diffusion,
         whose damping depends on the order, so that every change of it takes
         a row; ``flow``: for tissue with a velocity, what one order winds in
-        rad/m; ``positions``: where across the slice shaped pulses are
+        rad/m; ``washout``: one over the length, in m, after which it has left
+        the voxel; ``positions``: where across the slice shaped pulses are
         followed, in slice thicknesses (its centre by default); ``pools``: for
         tissue with several pools; ``links``: to differentiate by the
         sequence, which keeps to one form of the simulation."""
@@ -212,6 +214,7 @@ class Train:
             pools,
             Links(self.leaves) if links else None,
             flow,
+            washout,
         )
 
     @property
@@ -222,9 +225,9 @@ class Train:
 @dataclasses.dataclass
 class Tables:
     pulse_ints: torch.Tensor  # (pulses, 5) int32, 6 with shapes
-    pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 2 that wind
+    pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 3 with flow
     sample_ints: torch.Tensor  # (samples, 3) int32
-    sample_times: torch.Tensor  # (samples, 2), 3 with those that wind
+    sample_times: torch.Tensor  # (samples, 2), 4 with flow
     factors: torch.Tensor  # (samples,) complex128: what a sample is multiplied by
     phased: bool
     states: int
@@ -237,6 +240,10 @@ class Tables:
     links: Links | None = None
     #: With flow: what one order winds, in rad/m.
     winding: float = 0.0
+    #: How far off resonance each shape is played, in Hz.
+    offsets: tuple[float, ...] = (0.0,)
+    #: With flow: one over what a voxel measures along it, in 1/m, or zero.
+    washout: float = 0.0
 
     def __post_init__(self) -> None:
         self._on: dict = {}
@@ -289,6 +296,12 @@ class Tables:
         return self._on[key]
 
 
+NOT_ANALYTIC = (
+    "T2prime damps each sample by how long it has gone unrefocused, which this "
+    "sequence does not say: its orders and its time do not grow together"
+)
+
+
 def _windings_are_uniform(stretches: list[tuple[int, float]], span: float) -> bool:
     """Whether the order advances at one rate through the train, so that it
     also says how long a state has dephased.  From BlochSim,
@@ -306,33 +319,58 @@ def _windings_are_uniform(stretches: list[tuple[int, float]], span: float) -> bo
     )
 
 
-def _lapses(events: list[tuple]) -> tuple[bool, list[float]]:
+def lapses(events: list[tuple], numbers: torch.Tensor) -> torch.Tensor:
+    """The unrefocused times of ``_lapses`` in seconds, as a function of the
+    train's ``numbers`` (``Links.values``)."""
+    analytic, values, terms = _lapses(events)
+    if not analytic:
+        raise ValueError(NOT_ANALYTIC)
+    by = torch.zeros((len(values), len(numbers)), dtype=torch.float64)
+    for at, leaf, factor in terms:
+        by[at, leaf] += factor
+    return torch.tensor(values, dtype=torch.float64) + by @ (numbers - numbers.detach())
+
+
+def _lapses(
+    events: list[tuple],
+) -> tuple[bool, list[float], list[tuple[int, int, float]]]:
     """Whether a field may be read off the samples, and the signed time each
-    has gone unrefocused.  From BlochSim's ``_pack_events``."""
+    has gone unrefocused.  From BlochSim's ``_pack_events``.  Last, what each
+    time depends on: (sample, number of the train, factor)."""
     now, turned_at, orders = 0.0, 0.0, 0
     turning, spoiled = False, False
     per_order = None
     stretches: list[tuple[int, float]] = []
     lapses: list[tuple[float, int]] = []
+    terms: list[tuple[int, int, float]] = []
+    waits: list[int] = []  # the numbers in the time since the last pulse
+    first: list[int] = []  # and in the first stretch between two
     for e in events:
         if e[0] == "wait":
             now += e[1]
+            waits += [] if e[2] is None else [e[2]]
         elif e[0] == "dephase":
             orders += e[1]
         elif e[0] == "spoil":
             spoiled = True
         elif e[0] == "sample":
+            terms += [(len(lapses), leaf, 1.0) for leaf in waits]
             lapses.append((now - turned_at, orders))
         elif e[0] == "pulse":  # an inversion turns nothing transverse
             span = now - turned_at
             if turning and not spoiled and span > 0.0:
                 stretches.append((orders, span))
                 if per_order is None and orders:
-                    per_order = span / orders
+                    per_order, first = span / orders, waits
+                    per_leaf = 1 / orders
+            waits = []
             turning, spoiled, orders, turned_at = True, False, 0, now
-    return _windings_are_uniform(stretches, now), [
-        since - (shifts * per_order if per_order else 0.0) for since, shifts in lapses
-    ]
+    values = []
+    for at, (since, shifts) in enumerate(lapses):
+        values.append(since - (shifts * per_order if per_order else 0.0))
+        if per_order and shifts:
+            terms += [(at, leaf, -shifts * per_leaf) for leaf in first]
+    return _windings_are_uniform(stretches, now), values, terms
 
 
 def _tables(
@@ -345,6 +383,7 @@ def _tables(
     pools: bool = False,
     links: Links | None = None,
     flow: float | None = None,
+    washout: float = 0.0,
 ) -> Tables:
     if states < 1:
         raise ValueError("at least one order is needed")
@@ -354,7 +393,7 @@ def _tables(
     axis = phases[0] if phases else 0.0
     turns = [(p - axis) / math.pi for p in phases]
     phased = any(abs(t - round(t)) > 1e-6 for t in turns)
-    analytic, lapses = _lapses(events)
+    analytic, lapses, _ = _lapses(events)
     if links is not None:
         analytic = False
         if any(e[5] is not None for e in events if e[0] == "pulse"):
@@ -543,7 +582,7 @@ def _tables(
             values[-1].append(0.0 if shape is None else shapes[shape].deposit)
         if winds:
             turns = (flow or 0.0) * p["dt"], p.get("moment", 0.0)
-            values[-1] += [v / (2 * math.pi) for v in turns]
+            values[-1] += [v / (2 * math.pi) for v in turns] + [washout * p["dt"]]
         first, before = end, p
 
     def lapse(sample: dict) -> tuple[float, ...]:
@@ -579,7 +618,10 @@ def _tables(
         torch.tensor(ints, dtype=torch.int32),
         torch.tensor(values, dtype=torch.float32),
         torch.tensor(sample_ints, dtype=torch.int32),
-        torch.tensor([[s["time"], *lapse(s)] for s in samples], dtype=torch.float32),
+        torch.tensor(
+            [[s["time"], *lapse(s)] + [washout * s["time"]] * winds for s in samples],
+            dtype=torch.float32,
+        ),
         torch.tensor([s["factor"] for s in samples], dtype=torch.complex128),
         phased,
         states,
@@ -588,6 +630,8 @@ def _tables(
         lengths,
         links,
         flow or 0.0,
+        tuple(s.offset_hz for s in shapes) or (0.0,),
+        washout,
     )
 
 
@@ -917,10 +961,12 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     step = max(64, POOLED[device.type] // bytes_each // 64 * 64)
     if formed:
         step = signal.shape[-1]
-    lines = torch.zeros((2, signal.shape[-1]), device=device)
+    lines = torch.zeros((2 * len(tables.offsets), signal.shape[-1]), device=device)
     if bound:
         b0 = tissue.get("B0")
-        lines = absorption(lines[0] if b0 is None else b0, t2)
+        b0 = lines[0] if b0 is None else b0
+        read = {f: absorption(b0 - f, t2) for f in set(tables.offsets)}
+        lines = torch.cat([read[f] for f in tables.offsets])
     for v in range(0, signal.shape[-1], step):
         c = slice(v, min(v + step, signal.shape[-1]))
         some = {k: t[c] for k, t in tissue.items() if t is not None}
