@@ -134,6 +134,20 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_RealPartOp : MRI_Op<"real_part", [Pure]> {
+  let summary = "Drop the imaginary part of the first entries of the leading axis.";
+  let description = [{
+    `out[k, i..] = re(x[k, i..])` for `k < count`, and `x[k, i..]` beyond.
+    This is how the Jacobian of a signal model is written as a product of
+    linear operators on complex data: real tissue parameters come first,
+    the complex amplitude last.  It is linear over the real numbers, and its
+    own adjoint for the real inner product.  One pass, which fuses.
+  }];
+  let arguments = (ins Index:$count);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$count attr-dict `:` type($result)";
+}
+
 def MRI_DwtOp : MRI_Op<"dwt", [Pure]> {
   let summary = "One periodic two-channel wavelet step along an axis, on a block.";
   let description = [{
@@ -181,6 +195,108 @@ def MRI_ApplyOp : MRI_Op<"apply",
   let arguments = (ins MRI_LinopType:$op, AnyRankedTensor:$input);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$op `,` $input attr-dict `:` type($op) `,` type($input)";
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// Signal models
+//===----------------------------------------------------------------------===//
+
+def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
+                               MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Extended-phase-graph simulation of a pulse train per voxel.";
+  let description = [{
+    Simulates one pulse train in every voxel and writes the signal and, for
+    the tissue properties named by `wrt` (0: T1, 1: T2, 2: B1, 3: B0,
+    4: inversion efficiency, 5: T2', 6: diffusion), its derivatives, in one
+    forward pass over the train.  The train is data: a
+    table of pulses, each with what happens since the pulse before, and a
+    table of samples.  What the attributes fix is the arithmetic only, so one
+    compiled form serves every sequence of its class.
+
+    For pulse `i`, `pulse_ints[i]` holds { flags, dephasing orders gained
+    since the previous pulse (0 to 2), end of its samples, orders worth
+    keeping, start of its samples } and `pulse_values[i]` holds { interval since the previous pulse
+    in s, nominal flip in rad, cos, sin, (1 - cos) / 2, cos and sin of the
+    change of pulse phase, time the states precess for before the pulse in
+    s }.  `sample_ints[j]` holds { flags, orders gained since the pulse,
+    output row } and `sample_times[j]` { time since the pulse, time the
+    sample has gone unrefocused } in s.  `factors` multiplies each sample: one complex number per
+    sample, or with `projected` one row per sample of a matrix that projects
+    the train on a temporal basis while it is simulated, so that the samples
+    themselves are never stored.
+
+    Without `phased` every pulse turns about one axis and the states are one
+    set of real numbers; with it they are two such sets (a complex state in
+    the frame of the last pulse), which any pulse phase can mix.
+
+    `field` adds off-resonance in Hz, the fraction of a perfect inversion and
+    T2' in ms.  Where dephasing orders and time grow together the field acts
+    on the samples alone, through their unrefocused time; elsewhere the
+    states precess, which takes `phased` ones.  `diffusion` adds the rate
+    k0^2 D in 1/s, which damps order l by l^2 while longitudinal and by
+    l^2 + l + 1/3 while transverse; it needs a row per change of order.
+
+    `profile` makes pulses the rotations of shaped ones at one place across
+    the slice: `profile[shape, knot]` holds the Cayley-Klein pair and its
+    derivative by the flip angle on an even grid of flips.  `pulse_ints[i, 5]`
+    is then the shape, the last value of `pulse_values[i]` the knots per
+    radian, and the states stay in one frame: the cos and sin of
+    `pulse_values` are those of the pulse phase itself.
+
+    `pools` replaces T1 and T2 by what an interval does to several pools of
+    one voxel that exchange magnetization: `pools` of them precess and are
+    recorded, and with `semisolid` one more is longitudinal only.
+    `exchange[row, entry, voxel]`, contiguous and padded to whole vectors,
+    holds for `m` pools, `n` with the semisolid one, the `n x n` operator on
+    the longitudinal states, the `n` magnetizations that grow back, and the
+    `m x m` complex operator on the transverse ones; then the same again
+    for each derivative listed as 7 and 8.  Row 0 is the state at rest, as
+    regrowth.  `pulse_ints[i, 6]` and `sample_ints[j, 3]` are the rows of
+    their intervals.  `absorption[0:2, voxel]` is the semisolid pool's
+    lineshape at the pulse and its derivative by B0, and
+    `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
+
+    Outputs are interleaved complex: `signal[row, 2 v]` for a unit amplitude,
+    and `jacobian[row, k, 2 v]`, multiplied by the voxel's amplitude and by
+    `chain[k, v]` (the derivative of the property by the variable that is
+    solved for).
+
+    `capacity` bounds the number of orders where they are kept in registers
+    (GPU targets); 0 leaves it to run time.
+  }];
+  let arguments = (ins AnyMemRef:$pulse_ints, AnyMemRef:$pulse_values,
+                       AnyMemRef:$sample_ints, AnyMemRef:$sample_times,
+                       AnyMemRef:$factors,
+                       AnyMemRef:$t1, AnyMemRef:$t2, Optional<AnyMemRef>:$b1,
+                       Optional<AnyMemRef>:$b0,
+                       Optional<AnyMemRef>:$efficiency,
+                       Optional<AnyMemRef>:$t2_prime,
+                       Optional<AnyMemRef>:$diffusion,
+                       Optional<AnyMemRef>:$profile,
+                       Optional<AnyMemRef>:$exchange,
+                       Optional<AnyMemRef>:$absorption,
+                       Index:$states, AnyMemRef:$signal,
+                       Optional<AnyMemRef>:$amplitude_re,
+                       Optional<AnyMemRef>:$amplitude_im,
+                       Optional<AnyMemRef>:$chain,
+                       Optional<AnyMemRef>:$jacobian,
+                       DenseI64ArrayAttr:$wrt, UnitAttr:$phased,
+                       UnitAttr:$projected, I64Attr:$capacity,
+                       DefaultValuedAttr<I64Attr, "1">:$pools,
+                       UnitAttr:$semisolid);
+  let assemblyFormat = [{
+    `pulses` `(` $pulse_ints `,` $pulse_values `)`
+    `samples` `(` $sample_ints `,` $sample_times `,` $factors `)`
+    `tissue` `(` $t1 `,` $t2 (`,` $b1^)? `)`
+    (`field` `(` $b0^ `,` $efficiency `,` $t2_prime `)`)?
+    (`diffusion` `(` $diffusion^ `)`)?
+    (`profile` `(` $profile^ `)`)?
+    (`pools` `(` $exchange^ `,` $absorption `)`)? `states` `(` $states `)`
+    `signal` `(` $signal `)`
+    (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?
+    attr-dict `:` type(operands)
+  }];
   let hasVerifier = 1;
 }
 

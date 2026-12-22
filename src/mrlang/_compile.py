@@ -22,7 +22,7 @@ import tempfile
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 #: Bump when the pipelines below or the compiler change what they produce.
-PIPELINE_VERSION = "10"
+PIPELINE_VERSION = "11"
 
 
 class CompileError(RuntimeError):
@@ -99,6 +99,7 @@ _CUDA = [
         "--gpu-map-parallel-loops",
         "--convert-parallel-loops-to-gpu",
         "--gpu-kernel-outlining",
+        "--mri-narrow-index-divisions",
     ],
     [
         "--nvvm-attach-target=chip=sm_60 O=3",
@@ -120,6 +121,37 @@ _CUDA = [
 ]
 
 
+def _insert(passes: list[str], after: str, *new: str) -> list[str]:
+    i = passes.index(after) + 1
+    return passes[:i] + list(new) + passes[i:]
+
+
+# Signal models are loops from the start.  On a CPU they compute on vectors of
+# 16 voxels, which the older levels split; on a card their constants must
+# reach the kernel as constants, or its stack buffers never become registers.
+_EPG_CPU = [
+    "--mri-lower-epg=lanes=16",
+    *_insert(_CPU, "--convert-scf-to-cf", "--convert-vector-to-llvm"),
+]
+_EPG_CUDA = [
+    [
+        "--mri-lower-epg=lanes=1 unroll-orders=true",
+        "--cse",
+        *_insert(
+            _insert(
+                # The models keep MLIR's own index arithmetic.
+                [p for p in _CUDA[0] if p != "--mri-narrow-index-divisions"],
+                "--convert-parallel-loops-to-gpu",
+                "--gpu-launch-sink-index-computations",
+            ),
+            "--gpu-kernel-outlining",
+            "--mri-hoist-allocas",
+        ),
+    ],
+    _CUDA[1],
+]
+
+
 # Instruction levels CPU code is built for; the newest one the processor runs
 # is chosen when the libraries are loaded (see _runtime.cpu_level).
 CPU_LEVELS = ("x86-64", "x86-64-v3", "x86-64-v4")
@@ -135,11 +167,11 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     src = work / f"{name}.mlir"
     src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
     lower = "--mri-lower-to-linalg" + ("=assume-even-fft-sizes" if even else "")
-    stages = [
-        ["--canonicalize", lower] + _FRONT + (_CPU if kind == "cpu" else _CUDA[0])
-    ]
+    model = "mri.epg" in text
+    cpu, cuda = (_EPG_CPU, _EPG_CUDA) if model else (_CPU, _CUDA)
+    stages = [["--canonicalize", lower] + _FRONT + (cpu if kind == "cpu" else cuda[0])]
     if kind == "cuda":
-        stages.append(_CUDA[1])
+        stages.append(cuda[1])
     for i, passes in enumerate(stages):
         dst = work / f"{name}.{i}.mlir"
         run([opt, str(src), *passes, "-o", str(dst)])
