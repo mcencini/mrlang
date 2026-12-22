@@ -54,6 +54,29 @@ generic centering loop eats the whole gain. That argues for compiling per
 shape (as bartorch plans per shape), or for emitting the folded passes with
 sizes read at run time.
 
+### NVIDIA
+
+The same fused IR is compiled for CUDA: each pass is one kernel (LLVM writes
+the PTX), the FFT kernel calls cuFFT, found at run time in the copy PyTorch
+has loaded, and the one temporary comes from a small cache of device blocks.
+Checked on an RTX 4060 Laptop (WSL2, torch 2.14.1+cu130, commit `7314ab3`):
+28 tests pass, including order with interleaved PyTorch work and a test that
+the normal operator is exactly 4 kernel launches and 2 FFTs.
+
+| 8 x 256 x 256, best of 200, two runs | mrlang | PyTorch |
+| --- | --- | --- |
+| forward | 0.17 ms | 0.19 ms |
+| adjoint | 0.14 ms | 0.22 ms |
+| normal | 0.19 ms | 0.35 to 0.38 ms |
+| temporary device memory, normal | 4 MiB | 20 MiB |
+
+A compiled call costs about 0.05 ms before it does any work (measured with a
+1024-element kernel), so at this size the calls are mostly overhead; larger
+problems should gain more. On the same laptop's CPU the size-specialised
+variant is 2 to 3 times faster than PyTorch on one thread, and the variants
+for unknown sizes are 1.6 to 2.1 times **slower**: the runtime's generic
+centering loop is poor. That is the case for compiling per shape.
+
 ## Limits
 
 - On CUDA only the size-specialised variant runs (the runtime FFT there does no centering).
