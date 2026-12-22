@@ -44,9 +44,9 @@ truth, maps = phantom(n), coil_maps(nc, n)
 print("=== 1. Cartesian SENSE ===")
 mask = (torch.rand(n, n) < 0.3).float()
 mask[n // 2 - 8 : n // 2 + 8] = 1.0
-C = mr.Multiply(maps, ishape=(n, n))  # image -> coil images
-F = mr.FFT((nc, n, n), axes=(-2, -1), centered=True)
-P = mr.Multiply(mask, ishape=(nc, n, n))  # sampling mask
+C = mr.Coils(maps, (n, n))  # image -> coil images
+F = mr.FFT((nc, n, n), axes=(-2, -1), centred=True)
+P = mr.Sampling(mask, (nc, n, n))  # sampling mask
 A = P @ F @ C
 y = A(truth)
 x = mr.cg(A.N, A.H(y), lam=1e-3, iters=30)
@@ -78,7 +78,7 @@ x_l1 = W.H(c)
 print(
     f"{spokes} spokes: error with CG {rel(x_ls, truth):.3f}, with the wavelet prior {rel(x_l1, truth):.3f}"
 )
-G = mr.Grad((n, n), axes=(0, 1))
+G = mr.Gradient((n, n), axes=(0, 1))
 x_tv = mr.admm(
     E.N,
     E.H(y),
@@ -100,10 +100,10 @@ basis = torch.linalg.svd(curves, full_matrices=False)[0][:, :K].to(
     torch.complex64
 )  # (T, K)
 coeffs = torch.randn(K, m, m, dtype=torch.complex64) * phantom(m).abs()
-Cs = mr.Multiply(maps_s[:, None], ishape=(K, m, m))  # (coils, K, y, x)
-Fs = mr.FFT(Cs.oshape, axes=(2, 3), centered=True)
+Cs = mr.Coils(maps_s, (K, m, m))  # (coils, K, y, x)
+Fs = mr.FFT(Cs.oshape, axes=(2, 3), centred=True)
 Bt = mr.Mix(basis, Cs.oshape, axis=1)  # coefficients -> frames
-Ms = mr.Multiply((torch.rand(T, m, m) < 0.15).float(), ishape=Bt.oshape)
+Ms = mr.Sampling((torch.rand(T, m, m) < 0.15).float(), Bt.oshape)
 S = Ms @ Bt @ Fs @ Cs
 ys = S(coeffs)
 print(S)
@@ -128,9 +128,9 @@ M = mr.SignalModel(op)  # parameter maps -> echo images
 maps_m = coil_maps(4, 32)
 full = (4, len(te), *shape)
 Em = (
-    mr.Multiply((torch.rand(len(te), *shape) < 0.7).float(), ishape=full)
-    @ mr.FFT(full, axes=(2, 3), centered=True)
-    @ mr.Multiply(maps_m[:, None], ishape=(len(te), *shape))
+    mr.Sampling((torch.rand(len(te), *shape) < 0.7).float(), full)
+    @ mr.FFT(full, axes=(2, 3), centred=True)
+    @ mr.Coils(maps_m, (len(te), *shape))
 )
 ym = Em(M(x_true))
 fit = mr.gauss_newton(M, Em, ym, op.initial(shape, T2=80.0), iters=12, cg_iters=15)
@@ -179,10 +179,10 @@ print(
 
 print("=== plan of a composition that is not in the catalog ===")
 odd = (
-    mr.Multiply(mask)
-    @ mr.FFT((n, n), axes=(0, 1), centered=True)
-    @ mr.Multiply(phase)
-    @ mr.FFT((n, n), axes=(0, 1), centered=True).H
-    @ mr.Multiply(mask)
+    mr.Sampling(mask)
+    @ mr.FFT((n, n), axes=(0, 1), centred=True)
+    @ mr.Diagonal(phase)
+    @ mr.FFT((n, n), axes=(0, 1), centred=True).H
+    @ mr.Sampling(mask)
 )
 print(odd.plan())

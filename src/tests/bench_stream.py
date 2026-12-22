@@ -18,8 +18,8 @@ torch.manual_seed(0)
 maps_host = mr.pin(torch.randn(nc, n, n, dtype=torch.complex64))
 mask = (torch.rand(n, n, device=dev) < 0.3).float()
 x = torch.randn(n, n, dtype=torch.complex64, device=dev)
-F = mr.FFT((nc, n, n), axes=(-2, -1), centered=True)
-P = mr.Multiply(mask, ishape=(nc, n, n))
+F = mr.FFT((nc, n, n), axes=(-2, -1), centred=True)
+P = mr.Sampling(mask, (nc, n, n))
 bank = maps_host.numel() * 8 / 2**20
 print(
     f"{nc} coils, {n} x {n}: the bank of coil maps is {bank:.0f} MiB; free on the card {torch.cuda.mem_get_info()[0] / 2**20:.0f} MiB"
@@ -44,7 +44,7 @@ def measure(op, v, reps=10):
 
 
 maps_dev = maps_host.to(dev)
-Cd = mr.Multiply(maps_dev, ishape=(n, n))
+Cd = mr.Coils(maps_dev, (n, n))
 ms, peak, ref = measure((P @ F @ Cd).N, x)
 print(
     f"maps on the card, whole:            {ms:7.2f} ms, PyTorch peak {peak:6.1f} MiB (plus one coil-sized temporary of {bank:.0f} MiB inside the kernel)"
@@ -58,7 +58,7 @@ for slab in (nc // 2, nc // 4, max(nc // 8, 1), 1):
 del Cd, maps_dev
 torch.cuda.empty_cache()
 resident = torch.cuda.memory_allocated() / 2**20
-Ch = mr.Multiply(maps_host, ishape=(n, n))
+Ch = mr.Coils(maps_host, (n, n))
 for budget in (bank / 4, bank / 16):
     for streams in (2, 1):
         with mr.memory(budget=int(budget * 2**20), streams=streams):

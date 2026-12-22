@@ -2,7 +2,7 @@
 
 A plan is a list of steps, each one precompiled kernel.  When the whole
 operator's form is in the shipped catalog the plan is a single fused kernel;
-otherwise it is one kernel per elementary factor, and ``Linop.plan`` says so.
+otherwise it is one kernel per elementary factor, and ``LinearOperator.plan`` says so.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import dataclasses
 
 import torch
 
-from ._linop import Linop, form
+from ._linop import LinearOperator, form
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel, runtime
 
@@ -23,7 +23,7 @@ class MissingKernel(RuntimeError):
 
 @dataclasses.dataclass
 class Step:
-    op: Linop
+    op: LinearOperator
     fn: object
     weights: list
 
@@ -35,18 +35,18 @@ class Plan:
     note: str = ""
 
 
-def _step(op: Linop, device: torch.device, dtype: torch.dtype) -> Step | None:
+def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
     text, weights = form(op, device=device, dtype=dtype)
     fn = kernel(text, op._even(), device.type, double=dtype == torch.complex128)
     return Step(op, fn, weights) if fn is not None else None
 
 
-def _native(op: Linop) -> bool:
+def _native(op: LinearOperator) -> bool:
     return getattr(op, "_native", False)
 
 
 def _plan(
-    op: Linop, device: torch.device, dtype: torch.dtype = torch.complex64
+    op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
     cache = op.__dict__.setdefault("_plans", {}).setdefault(dtype, {})
     kind = device.type
@@ -55,7 +55,7 @@ def _plan(
         # Library transforms (the NUFFT) are steps of their own; the compiled
         # factors between them are planned, and fused, as usual.
         steps: list[Step] = []
-        run: list[Linop] = []  # in order of application
+        run: list[LinearOperator] = []  # in order of application
 
         def flush() -> None:
             if run:
@@ -134,7 +134,7 @@ def _plan(
     return cache[device]
 
 
-def describe(op: Linop, device: torch.device) -> str:
+def describe(op: LinearOperator, device: torch.device) -> str:
     kind = device.type
     plan = _plan(op, device)
     where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
@@ -174,7 +174,7 @@ def _memref(t: torch.Tensor) -> list:
     ]
 
 
-def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
+def _run(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     kind = x.device.type
     # Single precision unless the data is double: double is an opt-in.
     dtype = (
@@ -239,7 +239,7 @@ class _Apply(torch.autograd.Function):
         return _Apply.apply(grad, ctx.op.H), None
 
 
-def apply(op: Linop, x: torch.Tensor) -> torch.Tensor:
+def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     if tuple(x.shape) != tuple(op.ishape):
         raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
     return _Apply.apply(x, op)

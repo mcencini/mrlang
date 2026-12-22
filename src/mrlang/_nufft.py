@@ -17,7 +17,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, Linop, Multiply, Pad, _Adjoint
+from ._linop import FFT, LinearOperator, Multiply, Pad, _Adjoint
 from ._runtime import nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
@@ -134,7 +134,7 @@ class _Points:
             self.lib.mrlang_cuda_nufft_release(self.handle)
 
 
-class NUFFT(Linop):
+class NUFFT(LinearOperator):
     """Image to non-Cartesian k-space samples.
 
     ``y_j = 1/sqrt(voxels) * w_j * sum_r x[r] exp(-2 pi i k_j . r / N)`` with
@@ -213,7 +213,7 @@ class NUFFT(Linop):
         )
 
     @property
-    def H(self) -> Linop:
+    def H(self) -> LinearOperator:
         if "_H" not in self.__dict__:
             other = object.__new__(NUFFT)
             other.__dict__.update(
@@ -226,7 +226,7 @@ class NUFFT(Linop):
         return self._H
 
     @property
-    def N(self) -> Linop:
+    def N(self) -> LinearOperator:
         if "_N" not in self.__dict__:
             if self.adjoint or not self.toeplitz:
                 self._N = self.H @ self
@@ -234,7 +234,7 @@ class NUFFT(Linop):
                 self._N = self._toeplitz()
         return self._N
 
-    def _toeplitz(self) -> Linop:
+    def _toeplitz(self) -> LinearOperator:
         """A^H A as a convolution with the point-spread function, on a grid
         of twice the size: no gridding and no samples at run time."""
         ndim = len(self.spatial)
@@ -270,7 +270,7 @@ class NUFFT(Linop):
         transfer = transfer.real.contiguous()
         full = (*self.batch, *big)
         P = Pad(self.ishape, full)
-        F = FFT(full, axes=tuple(range(len(self.batch), len(full))), centered=True)
+        F = FFT(full, axes=tuple(range(len(self.batch), len(full))), centred=True)
         return P.H @ F.H @ Multiply(transfer, ishape=full) @ F @ P
 
     #: A slab must divide the coil count: the library's plan is made for one
@@ -330,7 +330,7 @@ class NUFFT(Linop):
         return f"{name}({tuple(self.ishape)} -> {tuple(self.oshape)})"
 
 
-class _SenseNUFFT(Linop):
+class _SenseNUFFT(LinearOperator):
     """``NUFFT @ Multiply(maps)`` (or its adjoint) on an NVIDIA card as one
     step: the coil maps are applied where cuFINUFFT moves between the image
     and its oversampled grid, and the weights on the samples in place, so the
@@ -348,7 +348,9 @@ class _SenseNUFFT(Linop):
         )
 
     @staticmethod
-    def match(first: Linop, second: Linop, device: torch.device) -> _SenseNUFFT | None:
+    def match(
+        first: LinearOperator, second: LinearOperator, device: torch.device
+    ) -> _SenseNUFFT | None:
         """The fused step for two consecutive factors (in order of
         application), where one exists."""
         if device.type != "cuda":

@@ -6,10 +6,10 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from ._linop import Linop
+from ._linop import LinearOperator
 
 
-class TorchOp(Linop):
+class TorchOp(LinearOperator):
     """A linear operator given as a PyTorch function, for prototyping.
 
     It composes with compiled operators like any other: in a product, the
@@ -47,7 +47,7 @@ class TorchOp(Linop):
         self.name = name
 
     @property
-    def H(self) -> Linop:
+    def H(self) -> LinearOperator:
         if "_H" not in self.__dict__:
             other = object.__new__(type(self))
             other.__dict__.update(

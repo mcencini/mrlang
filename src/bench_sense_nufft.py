@@ -37,7 +37,7 @@ def main():
         w = torch.rand(count, device=dev)
         x = torch.randn(spatial, dtype=torch.complex64, device=dev)
         A = mr.NUFFT(traj, (coils, *spatial), weights=w, toeplitz=False)
-        M = mr.Multiply(maps, ishape=spatial)
+        M = mr.Coils(maps, spatial)
         E = A @ M
         y = E(x)
         cases = {

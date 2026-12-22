@@ -2,9 +2,9 @@
 
     import mrlang as mr
 
-    C = mr.Multiply(maps, ishape=maps.shape[1:])      # image -> coil images
-    F = mr.FFT(maps.shape, axes=(-2, -1), centered=True)
-    M = mr.Multiply(mask, ishape=maps.shape)
+    C = mr.Coils(maps, maps.shape[1:])      # image -> coil images
+    F = mr.FFT(maps.shape, axes=(-2, -1), centred=True)
+    M = mr.Sampling(mask, maps.shape)
     A = M @ F @ C
 
     y = A(x)          # one fused kernel, called on the tensors' memory
@@ -21,7 +21,18 @@ a sequence of the kernels of its factors, and its plan says so.
 
 from ._apply import MissingKernel
 from ._compile import CompileError
-from ._linop import FFT, Dwt, Grad, Linop, Mix, Multiply, Pad
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    Dwt,
+    Gradient,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Resize,
+    Sampling,
+)
 from ._model import SignalModel, gauss_newton, varpro
 from ._nufft import NUFFT
 from ._priors import Wavelet, low_rank_threshold
@@ -31,11 +42,14 @@ from ._stream import memory, pin
 from ._torchop import TorchOp
 
 __all__ = [
-    "Linop",
+    "LinearOperator",
+    "Diagonal",
+    "Sampling",
+    "Coils",
     "Multiply",
     "FFT",
-    "Pad",
-    "Grad",
+    "Resize",
+    "Gradient",
     "Dwt",
     "Mix",
     "NUFFT",
@@ -59,3 +73,23 @@ __all__ = [
     "memory",
     "pin",
 ]
+
+# Names from before the operators took bartorch's; remove once no branch uses them.
+_RENAMED = {"Linop": "LinearOperator", "Grad": "Gradient"}
+
+
+def __getattr__(name: str):
+    if name in _RENAMED or name == "Pad":
+        import warnings
+
+        from ._linop import Pad
+
+        new = _RENAMED.get(name, "Resize")
+        warnings.warn(
+            f"mrlang.{name} is now mrlang.{new}"
+            + (" (output shape first)" if name == "Pad" else ""),
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return Pad if name == "Pad" else globals()[new]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
