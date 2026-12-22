@@ -3,6 +3,13 @@
 
 #include "../expm.h"
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
 using namespace mrlang_expm;
 
 namespace {
@@ -58,6 +65,6 @@ template <class N, int n, bool COMPLEX> struct Run {
 
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_expm(const Problem *p) {
+extern "C" MRLANG_EXPORT int64_t mrlang_cpu_expm(const Problem *p) {
   return pick<Doubles, Run>(*p);
 }

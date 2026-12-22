@@ -81,6 +81,8 @@ def main() -> None:
                 if target.name in FOREIGN:
                     cc = tools["c++"]
                     flags = ["-O3", "-std=c++17", "-fvisibility=hidden", *omp.split()]
+                    compat = ROOT / "runtime" / "compat" / "dispatch_deinit.h"
+                    flags += ["-include", compat]
                     run([cc, *flags, *fast, "-c", src, "-o", obj])
                     run([cc, "-shared", "-s", *link_flags, obj, stub, "-o", dst])
                     obj.unlink()

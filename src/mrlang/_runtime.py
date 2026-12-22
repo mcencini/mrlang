@@ -319,11 +319,8 @@ def adjoint_library(kind: str) -> ctypes.CDLL | None:
         path = _file("epg_adjoint", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             i64, i32, ptr = ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p
             fn = getattr(lib, f"mrlang_{kind}_epg_adjoint")
             fn.restype = i64
@@ -343,11 +340,8 @@ def expm_library(kind: str) -> ctypes.CDLL | None:
         path = _file("expm", kind) if kind in ("cpu", "cuda") else None
         if path is not None and path.is_file():
             if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             fn = getattr(lib, f"mrlang_{kind}_expm")
             fn.restype = ctypes.c_int64
             fn.argtypes = [ctypes.c_void_p] * (1 if kind == "cpu" else 2)

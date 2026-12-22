@@ -156,7 +156,14 @@ template <class N> auto pick(const Problem &p) {
 
 } // namespace
 
-#define EXPORT extern "C" __attribute__((visibility("default")))
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
+#define EXPORT extern "C" MRLANG_EXPORT
 
 /// The gradient, or with `dual` its derivative along the directions as well.
 /// `by_train` is (groups, ...) and starts at zero; its sum over the groups is
