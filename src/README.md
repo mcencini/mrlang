@@ -124,7 +124,8 @@ Operators are planned for the memory that is free when they are applied, with
 20% of it always left as headroom. An operator that does not fit, or whose
 coil maps are kept in host memory, runs a slab of coils at a time with the
 same fused kernel; host arrays cross to the card on a second stream while the
-previous slab is computed.
+previous slab is computed. The solvers take their own vectors out of the same
+budget, and plan each operator once per solve.
 
 ```python
 C = mr.Coils(mr.pin(maps_on_host), (n, n))   # the bank stays on the host

@@ -9,9 +9,12 @@ tolerance is asked for.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import torch
+
+from . import _stream
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
 
@@ -42,6 +45,11 @@ def cg(
     when the residual norm falls below ``tol`` times the norm of ``b``.
     Besides ``x`` it holds three vectors of the size of ``b``.
     """
+    with _stream.reserve(b, 4):  # x, r, p and q
+        return _cg(normal, b, lam, x0, iters, tol, check)
+
+
+def _cg(normal, b, lam, x0, iters, tol, check):
     if x0 is None:
         x = torch.zeros_like(b)
         r = b.clone()
@@ -81,11 +89,12 @@ def max_eig(
         .to(like.device)
         .to(like.dtype)
     )
-    value = torch.linalg.vector_norm(x)
-    for _ in range(iters):
-        x.div_(value)
-        x = normal(x)
+    with _stream.reserve(like, 2):  # the vector and its image
         value = torch.linalg.vector_norm(x)
+        for _ in range(iters):
+            x.div_(value)
+            x = normal(x)
+            value = torch.linalg.vector_norm(x)
     return float(value)
 
 
@@ -114,6 +123,11 @@ def fista(
 
     ``step`` defaults to one over the largest eigenvalue of ``normal``.
     """
+    with _stream.reserve(b, 4):  # x, z, the gradient and the prox's temporary
+        return _fista(normal, b, prox, step, x0, iters)
+
+
+def _fista(normal, b, prox, step, x0, iters):
     if step is None:
         step = 1.0 / max_eig(normal, b)
     x = torch.zeros_like(b) if x0 is None else x0.clone()
@@ -153,6 +167,13 @@ def admm(
     few warm-started conjugate-gradient steps, then updates ``z`` by the prox
     and the scaled dual ``u``.  ``A.N`` and ``G.N`` are compiled kernels.
     """
+    # x and the right-hand side, and z, u, v in the range of G.
+    ratio = math.prod(G.oshape) / max(b.numel(), 1)
+    with _stream.reserve(b, 2 + 3 * ratio):
+        return _admm(normal, b, G, prox, rho, iters, cg_iters, x0)
+
+
+def _admm(normal, b, G, prox, rho, iters, cg_iters, x0):
     GN, GH = G.N, G.H
 
     def system(v: torch.Tensor) -> torch.Tensor:

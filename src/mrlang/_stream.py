@@ -102,6 +102,48 @@ def memory(
         _SETTINGS.reset(token)
 
 
+@dataclasses.dataclass
+class _Solve:
+    device: torch.device
+    free: int  # as found when the outermost solver started
+    state: int  # bytes the solvers in progress hold or will hold there
+    choices: dict
+
+
+_SOLVE: contextvars.ContextVar[_Solve | None] = contextvars.ContextVar(
+    "mrlang_solve", default=None
+)
+
+
+def _device(device: torch.device) -> torch.device:
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+@contextlib.contextmanager
+def reserve(like: torch.Tensor, vectors: float):
+    """Around an iteration: the memory of ``vectors`` arrays like ``like``
+    (the iterate, residuals, search directions) is taken out of the budget of
+    every operator applied inside, so operators and solver state share one
+    budget.  Free memory is read once, at the start, and the plan of each
+    operator is made once and kept for the iteration.  The solvers of this
+    package do this themselves; a hand-written loop can.  Nested uses add up.
+    """
+    device = _device(like.device)
+    state = int(vectors * like.numel() * like.element_size())
+    outer = _SOLVE.get()
+    if outer is not None and outer.device == device:
+        new = _Solve(device, outer.free, outer.state + state, {})
+    else:
+        new = _Solve(device, free_memory(device), state, {})
+    token = _SOLVE.set(new)
+    try:
+        yield
+    finally:
+        _SOLVE.reset(token)
+
+
 def release(op: LinearOperator) -> None:
     """Drop the staging buffers and slab operators ``op`` keeps on the device."""
     split = op.__dict__.get("_split_plan")
@@ -306,6 +348,7 @@ class Choice:
     free: int
     headroom: float
     why: str
+    state: int = 0  # bytes set aside for the vectors of the solver in progress
 
     @property
     def whole(self) -> bool:
@@ -314,15 +357,22 @@ class Choice:
 
 def choose(split: Split, input_device: torch.device) -> Choice:
     s = _SETTINGS.get()
-    device = torch.device(s.device) if s.device else input_device
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = _device(torch.device(s.device) if s.device else input_device)
+    solve = _SOLVE.get()
+    if solve is not None and solve.device != device:
+        solve = None
+    if solve is not None:
+        key = (id(split), input_device, s)
+        if key in solve.choices:
+            return solve.choices[key]
     host = [w for w in split.weights() if w.device != device]
     input_on_host = input_device != device and split.sliced
-    free = free_memory(device)
+    free = solve.free if solve is not None else free_memory(device)
+    state = solve.state if solve is not None else 0
     budget = int(free * (1.0 - s.headroom))
     if s.budget is not None:
         budget = min(budget, s.budget)
+    budget = max(budget - state, 0)  # what the solver's vectors leave
     pinned = all(w.is_pinned() for w in host)
     overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
     streams = 1 if not overlap else (s.streams or 2)
@@ -357,10 +407,13 @@ def choose(split: Split, input_device: torch.device) -> Choice:
         while split.count % slab:
             slab -= 1
     slabs = -(-split.count // slab)
-    return Choice(
+    c = Choice(
         device, slab, slabs, streams, host, input_on_host, each * slab, budget, free,
-        s.headroom, why,
+        s.headroom, why, state,
     )  # fmt: skip
+    if solve is not None:
+        solve.choices[key] = c
+    return c
 
 
 def _mib(n: int) -> str:
@@ -376,10 +429,13 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
         c = choose(split, device)
     except Exception as err:  # no such device here
         return [f"  memory: not planned ({err})"]
+    kept = f"{c.headroom:.0%} of {_mib(c.free)} free is kept as headroom"
+    if c.state:
+        kept += f", {_mib(c.state)} is set aside for the solver's vectors"
     if c.whole:
         return [
             f"  memory: runs whole ({c.why}): about {_mib(c.working)} of working memory, budget "  # noqa: E501
-            f"{_mib(c.budget)} ({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"  # noqa: E501
+            f"{_mib(c.budget)} ({kept})"
         ]
     where = []
     if c.host:
@@ -392,7 +448,7 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
     lines = [
         f"  memory: {c.slabs} slab(s) of {c.slab} along the leading axis of {split.count} ({c.why}), "  # noqa: E501
         f"{c.streams} stream(s); about {_mib(c.working)} of working memory, budget {_mib(c.budget)} "  # noqa: E501
-        f"({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
+        f"({kept})"
     ]
     if where:
         lines.append("  " + "; ".join(where))

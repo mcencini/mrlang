@@ -1082,3 +1082,32 @@ def test_old_names_still_resolve_with_a_warning():
         assert mr.Grad is mr.Gradient
     with pytest.warns(DeprecationWarning, match="Resize"):
         assert mr.Pad((4,), (8,)).oshape == (8,)
+
+
+def test_solver_vectors_come_out_of_the_operator_budget():
+    """One budget for the operator and the solver: inside cg the operator is
+    planned once, with what the four vectors of the solver leave."""
+    g = torch.Generator().manual_seed(105)
+    nc, n = 8, 32
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    A = mr.FFT((nc, n, n), axes=(1, 2)) @ mr.Coils(maps, (n, n))
+    b = A.H(A(x))
+    want = mr.cg(A.N, b, iters=8)
+    kib = 1024  # an image is 8 KiB, a slab entry needs 16 KiB
+    with mr.memory(budget=100 * kib):
+        N = A.N
+        assert "slab(s) of 6 " in N.plan()
+        seen = []
+
+        def normal(v):
+            seen.append(N.plan().splitlines()[-1])
+            return N(v)
+
+        got = mr.cg(normal, b, iters=8)
+        with mr.reserve(b, 100):  # more than the budget: one entry at a time
+            assert "slab(s) of 1 " in N.plan()
+            assert rel(N(x), A.N(x)) < 1e-5
+    assert all("slab(s) of 4 " in line for line in seen), seen[0]
+    assert "set aside for the solver" in seen[0]
+    assert rel(got, want) < 1e-5
