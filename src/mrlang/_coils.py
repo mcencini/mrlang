@@ -147,7 +147,10 @@ class CoilKernels(Coils):
             return None
 
         def build(n, take):
-            return _Slab(self, n, take(self.kernels))
+            kernels = take(self.kernels)
+            if getattr(take, "probe", False):  # the planner asking what is sliced
+                return None
+            return _Slab(self, n, kernels)
 
         return True, build
 
