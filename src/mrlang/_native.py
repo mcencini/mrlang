@@ -480,11 +480,23 @@ _MONITOR = ctypes.CFUNCTYPE(
 )
 
 
+_TUNE = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_double, ctypes.c_double
+)
+
+
 class Hooks(ctypes.Structure):
-    _fields_ = [("prox", _PROX), ("monitor", _MONITOR), ("context", ctypes.c_void_p)]
+    _fields_ = [
+        ("prox", _PROX),
+        ("monitor", _MONITOR),
+        ("context", ctypes.c_void_p),
+        ("tune", _TUNE),
+    ]
 
 
-def _hooks(pool: Pool, steps: Sequence[ProxStep], monitor: Callable | None) -> Hooks:
+def _hooks(
+    pool: Pool, steps: Sequence[ProxStep], monitor: Callable | None, precond=None
+) -> Hooks:
     def prox(_context, index: int, buffer: int, step: float) -> int:
         def call() -> None:
             z = pool.buffers[buffer]
@@ -497,7 +509,15 @@ def _hooks(pool: Pool, steps: Sequence[ProxStep], monitor: Callable | None) -> H
     def watch(_context, i: int, buffer: int) -> int:
         return pool.guard(lambda: monitor(i, pool.buffers[buffer]))
 
-    return Hooks(_PROX(prox), _MONITOR(watch) if monitor else _MONITOR(), None)
+    def tune(_context, rho: float, lam: float) -> int:
+        return pool.guard(lambda: precond.set(rho, lam))
+
+    return Hooks(
+        _PROX(prox),
+        _MONITOR(watch) if monitor else _MONITOR(),
+        None,
+        _TUNE(tune) if precond is not None else _TUNE(),
+    )
 
 
 # --- the solvers ----------------------------------------------------------------
@@ -511,7 +531,8 @@ class System(ctypes.Structure):
         ("rho", ctypes.c_double),
         ("lam", ctypes.c_double),
         ("t", ctypes.c_int32),
-        ("padding", ctypes.c_int32),
+        ("z", ctypes.c_int32),
+        ("inverse", ctypes.POINTER(_Program)),
     ]
 
 
@@ -591,14 +612,21 @@ def _start(b: torch.Tensor, x0: torch.Tensor | None) -> torch.Tensor:
     return x if x0 is None else x.copy_(x0)
 
 
-def cg(normal, b, lam, x0, iters, tol, check) -> torch.Tensor:
-    """See ``_solvers.cg``.  Holds x, r, p and q."""
+def cg(normal, b, lam, x0, iters, tol, check, precond=None) -> torch.Tensor:
+    """See ``_solvers.cg``.  Holds x, r, p and q, and with a preconditioner
+    its image of r."""
     r = b.detach().clone(memory_format=torch.contiguous_format)
     x = _start(b, x0)
     pool = Pool([x, r, torch.empty_like(r), torch.empty_like(r)])
     program = Program(normal, pool)
+    z, inverse = -1, None
+    if precond is not None:
+        precond.set(0.0, lam)
+        z, inverse = pool.new(b.shape), Program(precond.op, pool)
     c = program.struct()
-    system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, 0)
+    system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, z)
+    if inverse is not None:
+        system.inverse = ctypes.pointer(inverse.struct())
     args = (x.numel(), int(x0 is not None), tol, iters, max(check, 1))
     _launch("cg", pool, ctypes.byref(system), *args)
     return x
@@ -654,7 +682,19 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
 
 
 def admm(
-    normal, b, priors, G, rhos, iters, inner, x0, alpha, balance, hogwild, monitor
+    normal,
+    b,
+    priors,
+    G,
+    rhos,
+    iters,
+    inner,
+    x0,
+    alpha,
+    balance,
+    hogwild,
+    monitor,
+    precond=None,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
 
@@ -671,7 +711,8 @@ def admm(
     wholes = [coefficients(p, s) for p, s in zip(priors, shapes, strict=True)]
     beside = beside if balance.wanted else []
     beside += [math.prod(w) for w in wholes if w]
-    room = max([(3 if linear else 2) * n, *beside])
+    vectors = (3 if linear else 2) + (precond is not None)
+    room = max([vectors * n, *beside])
     room = torch.empty(room, dtype=b.dtype, device=b.device)
 
     def part(shape, at: int = 0) -> torch.Tensor:
@@ -680,6 +721,7 @@ def admm(
     pool = Pool([x, torch.empty_like(x), part(b.shape), part(b.shape, n)])
     at_b = pool.add(b.contiguous())
     at_t = pool.add(part(b.shape, 2 * n)) if linear else -1
+    at_z = pool.add(part(b.shape, (vectors - 1) * n)) if precond is not None else -1
     hz = hu = fresh = -1
     if balance.wanted:
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
@@ -696,6 +738,7 @@ def admm(
         v = pool.add(part(shape)) if g is not None and size <= len(room) else -1
         splits.append(Split(None, None, None, size, z, u, v, 0))
     terms = [Program(g.N, pool) for g in G if g is not None]
+    inverse = None if precond is None else Program(precond.op, pool)
     # Every array is known now: the C views can be made.
     kept = []
     for s, step, pair in zip(splits, steps, programs, strict=True):
@@ -705,10 +748,12 @@ def admm(
             s.forward, s.adjoint = map(ctypes.pointer, kept[-2:])
     c = N.struct()
     images = (_Program * len(terms))(*[t.struct() for t in terms])
+    if inverse is not None:
+        inverse = ctypes.pointer(inverse.struct())
     run = Admm(
-        System(ctypes.pointer(c), images, len(terms), 0.0, 0.0, at_t, 0),
+        System(ctypes.pointer(c), images, len(terms), 0.0, 0.0, at_t, at_z, inverse),
         (Split * len(splits))(*splits),
-        _hooks(pool, steps, monitor),
+        _hooks(pool, steps, monitor, precond),
         *(len(splits), n, iters),
         *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner["iters"]),
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),

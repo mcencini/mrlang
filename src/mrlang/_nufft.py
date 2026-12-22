@@ -384,10 +384,8 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
     ) -> None:
-        if toeplitz not in (True, False, "sets", "grid", "pairs", "octet"):
-            raise ValueError(
-                'toeplitz is True, False, "sets", "grid", "pairs" or "octet"'
-            )
+        if toeplitz not in (True, False, "sets", "grid", "pairs"):
+            raise ValueError('toeplitz is True, False, "sets", "grid" or "pairs"')
         #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
         #: for half the memory at a rounding of 2^-9 of each value (bartorch
         #: keeps a streamed function that way: bf16_enabled in
@@ -518,11 +516,9 @@ class NUFFT(LinearOperator):
             for axis in axes:
                 if not whole[axis]:
                     psf.select(axis, 0).zero_()
-            # One name throughout, so each step's input is dropped as soon
-            # as its output exists: at most two doubled grids at a time.
-            psf = torch.fft.ifftshift(psf, dim=axes)
-            psf = torch.fft.fftn(psf, dim=axes)
-            return torch.fft.fftshift(psf, dim=axes)
+            return torch.fft.fftshift(
+                torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
+            )
 
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
@@ -592,10 +588,8 @@ class NUFFT(LinearOperator):
         # bartorch's pair kernels, where asked for and where they exist: a
         # real function on a cubic grid they were compiled for.
         paired = False
-        if self.toeplitz == "pairs" or (
-            self.toeplitz is True and device.type == "cuda"
-        ):
-            from . import _paired, _stream
+        if self.toeplitz == "pairs":
+            from . import _paired
 
             count = 1 if self.basis is None else self.basis.shape[0]
             paired = (
@@ -604,36 +598,11 @@ class NUFFT(LinearOperator):
                 and (self.basis is None or _basis_is_real(self.basis))
                 and _paired.takes(self.spatial, count)
             )
-            if self.toeplitz == "pairs" and not paired:
+            if not paired:
                 raise ValueError(
                     "toeplitz='pairs' needs a card, a real function, three "
                     "axes off the grid, and a cubic size and a number of "
                     "coefficients paired_cuda.so was built for"
-                )
-            if paired and self.toeplitz is True:
-                # By default only while the eight sets, which these kernels
-                # keep on the card, take at most half of the budget.
-                # RTX 4060, 192^3: 4 coils 72 ms against 247 ms for the
-                # generated set kernels, same result to 5e-7; 4 coefficients
-                # (2160 MiB of function) 62 ms against 234 ms.
-                entries = count * (count + 1) // 2
-                size = 2 if self.storage is torch.bfloat16 else 4
-                need = size * 8 * entries * math.prod(self.spatial)
-                settings = _stream._SETTINGS.get()
-                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
-                if settings.budget is not None:
-                    budget = min(budget, settings.budget)
-                paired = need <= budget // 2
-            if paired:
-                streamed = False
-        # bartorch's octet kernels, by hand for now: all eight sets at once
-        # for one coefficient, on a grid whose axes need not be equal.
-        octet = self.toeplitz == "octet"
-        if octet:
-            if device.type != "cuda" or len(every) != 8 or self.basis is not None:
-                raise ValueError(
-                    "toeplitz='octet' needs a card, three axes off the grid "
-                    "and no basis"
                 )
             streamed = False
 
@@ -661,14 +630,6 @@ class NUFFT(LinearOperator):
                 walk = _SetWalk(self.ishape, host, makers, device)
                 walk.state["why"] = why
                 return walk
-            if octet:
-                from . import _paired
-
-                host = on_host((), torch.float32)
-                for i, bits in enumerate(every):
-                    host[i] = restricted(T, bits)
-                del T
-                return _paired.Octet(self.ishape, host, device)
             if paired:
                 held = torch.stack([restricted(T, bits) for bits in every])[:, None]
                 if self.storage is not None:
@@ -696,14 +657,6 @@ class NUFFT(LinearOperator):
                 parts = on_host(
                     (count * (count + 1) // 2,),
                     kept or (torch.float32 if real else torch.complex64),
-                )
-            elif paired:
-                # Made in place in the type it is kept in: no second copy
-                # while the sets are gathered or narrowed to bfloat16.
-                parts = torch.empty(
-                    (len(every), count * (count + 1) // 2, *self.spatial),
-                    dtype=kept or torch.float32,
-                    device=device,
                 )
             else:
                 parts = [
@@ -734,7 +687,10 @@ class NUFFT(LinearOperator):
                 walk.state["why"] = why
                 return walk
             if paired:
-                return _paired.Pairs(self.ishape, parts)
+                held = torch.stack(parts)
+                if self.storage is not None:
+                    held = held.to(self.storage)
+                return _paired.Pairs(self.ishape, held.contiguous())
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,
@@ -784,7 +740,7 @@ class NUFFT(LinearOperator):
         fits a tenth of the memory budget, the sets otherwise.
         ``toeplitz="sets"`` or ``"grid"`` decides by hand.
         """
-        if self.toeplitz in ("sets", "grid", "pairs", "octet"):
+        if self.toeplitz in ("sets", "grid", "pairs"):
             return self.toeplitz != "grid"
         ndim = len(self.spatial)
         if device.type != "cuda" or ndim == 3:

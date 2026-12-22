@@ -233,38 +233,6 @@ def wavelet_library(kind: str) -> ctypes.CDLL | None:
     return _WAVELET[kind]
 
 
-_DESIGN: list[ctypes.CDLL | None] = []
-
-
-def design_library() -> ctypes.CDLL | None:
-    """The gradient design module (runtime/design), or None where it is not
-    built.  It runs on the host only."""
-    if not _DESIGN:
-        lib = None
-        path = _file("design", "cpu")
-        if path.is_file():
-            _preload(
-                [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                "GNU OpenMP (libgomp)",
-            )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
-            p, n, d = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double
-            signatures = {
-                "pns": [ctypes.c_int, p, p, n, n, d, p],
-                "pns_adjoint": [ctypes.c_int, p, p, p, n, n, d, p],
-                "sweep": [p, n, p, ctypes.c_int, p, p, n, p, p, p],
-                "bands": [p, n, d, p, n, p, p, p, p],
-            }
-            for name, argtypes in signatures.items():
-                fn = getattr(lib, f"mrlang_cpu_design_{name}")
-                fn.restype = ctypes.c_char_p  # null, or what went wrong
-                fn.argtypes = argtypes
-            lib.mrlang_cpu_design_take.restype = None
-            lib.mrlang_cpu_design_take.argtypes = [p, p]
-        _DESIGN.append(lib)
-    return _DESIGN[0]
-
-
 _SOLVERS: dict[str, ctypes.CDLL | None] = {}
 
 
@@ -296,53 +264,6 @@ def solver_library(kind: str) -> ctypes.CDLL | None:
                 lib.mrlang_cuda_solver_scalars.restype = i64
         _SOLVERS[kind] = lib
     return _SOLVERS[kind]
-
-
-_ADJOINT: dict[str, ctypes.CDLL | None] = {}
-
-
-def adjoint_library(kind: str) -> ctypes.CDLL | None:
-    """The simulation backwards (runtime/epg_adjoint.h), or None where the
-    module is not built."""
-    if kind not in _ADJOINT:
-        lib = None
-        path = _file("epg_adjoint", kind) if kind in ("cpu", "cuda") else None
-        if path is not None and path.is_file():
-            if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
-            i64, i32, ptr = ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p
-            fn = getattr(lib, f"mrlang_{kind}_epg_adjoint")
-            fn.restype = i64
-            fn.argtypes = [ptr, i64, i32, i64 if kind == "cpu" else ptr]
-        _ADJOINT[kind] = lib
-    return _ADJOINT[kind]
-
-
-_EXPM: dict[str, ctypes.CDLL | None] = {}
-
-
-def expm_library(kind: str) -> ctypes.CDLL | None:
-    """Exponentials of small matrices (runtime/expm.h), or None where the
-    module is not built."""
-    if kind not in _EXPM:
-        lib = None
-        path = _file("expm", kind) if kind in ("cpu", "cuda") else None
-        if path is not None and path.is_file():
-            if kind == "cpu":
-                _preload(
-                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
-                    "GNU OpenMP (libgomp)",
-                )
-            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
-            fn = getattr(lib, f"mrlang_{kind}_expm")
-            fn.restype = ctypes.c_int64
-            fn.argtypes = [ctypes.c_void_p] * (1 if kind == "cpu" else 2)
-        _EXPM[kind] = lib
-    return _EXPM[kind]
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:

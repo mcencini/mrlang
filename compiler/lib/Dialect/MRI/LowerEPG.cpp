@@ -348,7 +348,7 @@ private:
   bool looped;
   Math m;
 
-  Value voxel, state, stride, side, lower;
+  Value voxel, state, stride, side;
   Value rate1, rate2, slope1, slope2, b1;
   Value b0, efficiency, rate3, slope3, diffusion;
   Value relax, turn, decay; // cells: { e1, e2, recovery, d1, d2 }, ...
@@ -798,9 +798,7 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
   b.create<memref::StoreOp>(loc, to, side, ValueRange{zero});
 }
 
-/// The same in place, for a GPU's stack: one walk up the orders that shifts and
-/// turns them.  F- comes from orders not reached yet; F+ from the last two,
-/// kept in registers before they are overwritten.
+/// The same in place, for a GPU's stack: first the shift, then the pass.
 void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value count) {
   Value zero = m.index(0), one = m.index(1);
   auto each = [&](llvm::function_ref<void(int, int)> body) {
@@ -816,35 +814,34 @@ void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value coun
       });
     });
   });
-  auto is = [&](int64_t by) {
-    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, shifts, m.index(by));
-  };
-  Value still = is(0), single = is(1);
-  /// F+ one and two orders below, as they were before this pulse.
-  auto below = [&](int set, int t, int64_t by) {
-    return 2 * (set * parts + t) + by - 1;
-  };
-  auto shifted = [&](int set, int t, Value k, bool zeroth) -> Triple {
-    Value p = stacked(component(set, t, P), k);
-    Value minus = stacked(component(set, t, M), m.iadd(k, shifts));
-    auto across = [&](Value v) { return set % sets == 0 ? m.neg(v) : v; };
-    Value up, next;
-    if (zeroth) { // what crosses zero comes from F-
-      up = across(minus);
-      next = across(stacked(component(set, t, M), one));
-    } else {
-      next = get(lower, below(set, t, 1));
-      up = b.create<arith::SelectOp>(loc, single, next, get(lower, below(set, t, 2)));
-    }
-    Emitter::set(lower, next, below(set, t, 2));
-    Emitter::set(lower, p, below(set, t, 1));
-    return {b.create<arith::SelectOp>(loc, still, p, up), minus,
-            stacked(component(set, t, Z), k)};
-  };
+  when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, shifts, zero), [&] {
+    loop(zero, m.isub(count, shifts), [&](Value i) { // from the last order down
+      Value k = m.isub(m.isub(count, one), i), from = m.isub(k, shifts);
+      each([&](int set, int t) {
+        stack(component(set, t, P), k, stacked(component(set, t, P), from));
+      });
+    });
+    for (int64_t low = 0; low < GHOSTS; ++low)
+      when(m.less(m.index(low), shifts), [&] { // what crosses zero from m
+        each([&](int set, int t) {
+          Value v = stacked(component(set, t, M), m.isub(shifts, m.index(low)));
+          store(component(set, t, P), low, set % sets == 0 ? m.neg(v) : v);
+        });
+      });
+    loop(zero, count, [&](Value k) {
+      each([&](int set, int t) {
+        stack(component(set, t, M), k,
+              stacked(component(set, t, M), m.iadd(k, shifts)));
+      });
+    });
+  });
   auto order = [&](Value k, bool frame, bool zeroth) {
     SmallVector<Triple> x;
     SmallVector<Value> z;
-    each([&](int set, int t) { x.push_back(shifted(set, t, k, zeroth)); });
+    each([&](int set, int t) {
+      x.push_back({stacked(component(set, t, P), k), stacked(component(set, t, M), k),
+                   stacked(component(set, t, Z), k)});
+    });
     for (int i = banks * parts * 3; i < comps; ++i)
       z.push_back(stacked(i, k));
     Pulse own = q;
@@ -1195,7 +1192,6 @@ void Emitter::run(Value voxelStart) {
     int64_t n = looped ? 0 : op.getCapacity();
     state = cell(comps * row());
     if (looped) {
-      lower = cell(2 * banks * parts);
       loop(zero, m.index(comps * row()), [&](Value i) {
         b.create<memref::StoreOp>(loc, m.cst(0.0), state, ValueRange{i});
       });

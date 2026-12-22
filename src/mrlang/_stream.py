@@ -370,11 +370,6 @@ def find_split(op: LinearOperator) -> Split | None:
         if not builders:
             continue
         core = order[start:stop]
-        # Pointwise factors in front of something that is not separable (the
-        # ramps of a frequency set before its transform of a single volume):
-        # slabs of those save nothing, the transform holds the volume whole.
-        if stop < len(order) and all(f.ishape == f.oshape for f in core):
-            continue
         count = core[0].ishape[0] if present else core[0].oshape[0]
         if count > 1:
             found = Split(

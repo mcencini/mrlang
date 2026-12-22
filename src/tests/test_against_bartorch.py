@@ -1,8 +1,6 @@
 """The priors and solvers against bartorch: its priors run BART's own code, its
 solvers BART's own or a port of it that follows BART step by step."""
 
-from inspect import signature
-
 import mrlang as mr
 import pytest
 import torch
@@ -244,8 +242,6 @@ def _decay():
 def test_irgnm(form, centred):
     from bartorch import nlop, optim
 
-    if form != "cg" and "inner_settings" not in signature(nlop.irgnm).parameters:
-        pytest.skip("this bartorch's irgnm takes no settings of the inner solver")
     F, G, y, x0 = _decay()
     xref = 0.5 * torch.ones(6, dtype=torch.complex64) if centred else None
     settings = dict(alpha=0.8, redu=3.0, alpha_min=0.01)

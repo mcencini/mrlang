@@ -19,7 +19,7 @@ no compiler.  A composition whose form is not in the shipped catalog runs as
 a sequence of the kernels of its factors, and its plan says so.
 """
 
-from . import design, priors
+from . import priors
 from ._algebra import (
     Identity,
     Zero,
@@ -51,6 +51,7 @@ from ._linop import (
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm, varpro
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
+from ._precond import Circulant
 from ._priors import Wavelet, low_rank_threshold
 from ._runtime import (
     counters,
@@ -71,8 +72,8 @@ __all__ = [
     "LinearOperator",
     "Sampled",
     "Sense",
+    "Circulant",
     "priors",
-    "design",
     "concatenate",
     "stack",
     "hstack",

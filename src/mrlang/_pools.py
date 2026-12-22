@@ -16,8 +16,6 @@ import math
 
 import torch
 
-from ._expm import expm
-
 LETTERS = "BCDE"
 BOUND = ("bound_fraction", "bound_exchange", "bound_T1", "bound_T2")
 FREE = ("fraction", "exchange", "T1", "T2", "shift")
@@ -86,39 +84,6 @@ def generators(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
     return A, C, rest
 
 
-def _table(tissue, lengths, letters: str, bound: bool) -> torch.Tensor:
-    """``(1 + lengths, voxels, entries)``; see ``operators``."""
-    tau = lengths.to(tissue["T1"].device, torch.float64)[:, None, None, None]
-    A, C, rest = generators(tissue, letters, bound)
-    E, F = expm(A * tau), expm(C * tau)
-    grown = rest - (E @ rest[..., None])[..., 0]
-    rows = torch.cat([E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)], -1)
-    return torch.cat([_line(torch.zeros_like(A), rest, torch.zeros_like(C)), rows])
-
-
-def _line(A, rest, C):
-    parts = A.flatten(-2), rest, torch.view_as_real(C).flatten(-2).flatten(-2)
-    return torch.cat(parts, -1)[None]
-
-
-def _padded(table: torch.Tensor) -> torch.Tensor:
-    """In single precision, voxels last and in whole vectors."""
-    out = table.movedim(1, -1)
-    pad = -out.shape[-1] % VECTOR
-    if pad:
-        out = torch.cat([out, out[..., -1:].expand(*out.shape[:-1], pad)], -1)
-    return out.to(torch.float32).contiguous()
-
-
-def _inside(tissue: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """What the operators depend on."""
-    return {
-        k: v.to(torch.float64)
-        for k, v in tissue.items()
-        if k in ("T1", "T2") or k in POOL_PROPERTIES and k != "bound_T2"
-    }
-
-
 def operators(
     tissue: dict[str, torch.Tensor],
     lengths: torch.Tensor,
@@ -129,10 +94,27 @@ def operators(
     """What intervals of these lengths do, ``(1 + lengths, entries, voxels)``
     as ``mri.epg`` reads it, row 0 being the state at rest.  One more group of
     entries per property in ``wrt``, zero for None."""
-    tissue = _inside(tissue)
+    where = tissue["T1"].device
+    voxels = tissue["T1"].shape[0]
+    tissue = {
+        k: v.to(torch.float64)
+        for k, v in tissue.items()
+        if k in ("T1", "T2") or k in POOL_PROPERTIES and k != "bound_T2"
+    }
+    tau = lengths.to(where, torch.float64)[:, None, None, None]
 
     def table(tissue):
-        return _table(tissue, lengths, letters, bound)
+        A, C, rest = generators(tissue, letters, bound)
+        E = torch.linalg.matrix_exp(A * tau)
+        F = torch.linalg.matrix_exp(C * tau)
+        grown = rest - (E @ rest[..., None])[..., 0]
+        rows = torch.cat([E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)], -1)
+        n = rest.shape[-1]
+        start = torch.zeros_like(rows[:1])
+        start = torch.cat(
+            [start[..., : n * n], rest[None], start[..., n * n + n :]], -1
+        )
+        return torch.cat([start, rows])
 
     blocks = []
     for name in wrt:
@@ -148,53 +130,11 @@ def operators(
     parts = [first] + [
         torch.zeros_like(first) if name is None else named[name] for name in wrt
     ]
-    return _padded(torch.cat(parts, -1))
-
-
-def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
-    """The operators for a sweep back (``runtime/epg_adjoint_pools.h``), with a
-    last row for the rates they are the exponentials of, and their derivative
-    along the directions ``along``, or None."""
-    tissue = _inside(tissue)
-
-    def table(tissue):
-        A, C, rest = generators(tissue, letters, bound)
-        whole = _table(tissue, lengths, letters, bound)
-        return torch.cat([whole, _line(A, torch.zeros_like(rest), C)])
-
-    moved = {k: v for k, v in _inside(along or {}).items() if k in tissue}
-    if not moved:
-        return _padded(table(tissue)), None
-    value, slope = torch.func.jvp(
-        lambda some: table({**tissue, **some}),
-        ({k: tissue[k] for k in moved},),
-        (moved,),
-    )
-    return _padded(value), _padded(slope)
-
-
-def back_to_tissue(tissue, lengths, letters: str, bound: bool, grad, along=None):
-    """The gradient by the tissue from ``grad``, that by the operators,
-    ``(parts, 2 + lengths, entries, voxels)``.  With two parts the second is the
-    derivative of the first while the tissue moves ``along``, and so is what is
-    returned."""
-    held = {k: v.detach().requires_grad_() for k, v in _inside(tissue).items()}
-    voxels = next(iter(held.values())).shape[0]
-    grad = grad[:, :-1, :, :voxels].movedim(-1, 2).to(torch.float64)
-    names, leaves = list(held), list(held.values())
-    with torch.enable_grad():
-        table = _table(held, lengths, letters, bound)
-        if along is None:
-            out = torch.autograd.grad(table, leaves, grad[0])
-        else:
-            moved = {k: v for k, v in _inside(along).items() if k in held}
-            first = torch.autograd.grad(table, leaves, grad[0], create_graph=True)
-            # The second derivative is symmetric: along, then by the leaves.
-            total = (table * grad[1]).sum()
-            for k, d in moved.items():
-                total = total + (first[names.index(k)] * d).sum()
-            out = torch.autograd.grad(total, leaves)
-    return {k: g.to(torch.float32) for k, g in zip(names, out, strict=True)}
+    out = torch.cat(parts, -1).movedim(1, -1)
+    pad = -voxels % VECTOR
+    if pad:
+        out = torch.cat([out, out[..., -1:].expand(*out.shape[:-1], pad)], -1)
+    return out.to(torch.float32).contiguous()
 
 
 # --- the semisolid pool's absorption ----------------------------------------------

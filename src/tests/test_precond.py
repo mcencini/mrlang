@@ -1,0 +1,347 @@
+"""Preconditioners: what they hold, against brute force, and what they do to
+the solvers: fewer steps, the same solutions and the same gradients."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+import torch.autograd.forward_ad as fwAD
+from mrlang import _solvers
+
+DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
+
+
+@pytest.fixture(params=DEVICES)
+def device(request):
+    return request.param
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+def random(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, dtype=torch.complex64, generator=g)
+
+
+def spokes(n, count, first=0, samples=None):
+    angle = (torch.arange(count) + first) * math.pi * (math.sqrt(5) - 1) / 2
+    r = torch.linspace(-n / 2, n / 2, samples or 2 * n)
+    return torch.stack([r * angle.cos()[:, None], r * angle.sin()[:, None]], -1)
+
+
+def smooth_maps(coils, *shape):
+    axes = [torch.linspace(-1, 1, n) for n in shape]
+    y, x = torch.meshgrid(*axes, indexing="ij")
+    out = []
+    for c in range(coils):
+        a = 2 * math.pi * c / coils
+        far = (y - math.sin(a)) ** 2 + (x - math.cos(a)) ** 2
+        out.append(torch.exp(-far / 1.2 + 1j * (a + y * math.cos(a))))
+    maps = torch.stack(out)
+    return maps / maps.abs().square().sum(0).sqrt()
+
+
+def disc(n):
+    r = torch.linspace(-1, 1, n)
+    y, x = torch.meshgrid(r, r, indexing="ij")
+    out = (y**2 + x**2 < 0.7).float() - 0.5 * ((y - 0.2) ** 2 + x**2 < 0.1).float()
+    return out.to(torch.complex64)
+
+
+def points(*shape):
+    g = torch.Generator().manual_seed(3)
+    return (torch.rand(*shape, 20, 2, generator=g) - 0.5) * 5
+
+
+def stack_of_stars():
+    kz = torch.arange(4).repeat_interleave(3) - 2.0
+    plane = points(3).repeat(4, 1, 1)
+    return torch.cat([plane, kz[:, None, None].expand(12, 20, 1)], -1)
+
+
+MAPS = random(3, 6, 5)
+B, B2 = random(2, 5, seed=1).real, random(2, 4, seed=2)
+GRIDDED = torch.stack(
+    [torch.arange(60).reshape(5, 12) % 6, torch.arange(60).reshape(5, 12) ** 2 % 5], -1
+)
+ENCODINGS = {
+    "radial": lambda: mr.Sense(MAPS, traj=points(3)),
+    "one coil": lambda: mr.NUFFT(points(3), (6, 5)),
+    "weights": lambda: mr.Sense(MAPS, traj=points(3), weights=torch.rand(3, 20)),
+    "frames": lambda: mr.Sense(MAPS, (2, 6, 5), mask=torch.eye(6)[:, :5]),
+    "basis": lambda: mr.Sense(MAPS, traj=points(5), basis=B),
+    "complex basis": lambda: mr.Sense(MAPS, traj=points(4), basis=B2),
+    "gridded basis": lambda: mr.Sense(MAPS, positions=GRIDDED, basis=B),
+    "mask basis": lambda: mr.Sense(MAPS, mask=torch.rand(5, 6, 5) < 0.3, basis=B),
+    "items": lambda: mr.Sense(MAPS, traj=points(2, 3), basis=(None, None)),
+    "items basis": lambda: mr.Sense(MAPS, traj=points(5, 3), basis=(B, None)),
+    "two bases": lambda: mr.Sense(MAPS, traj=points(5, 4), basis=(B, B2)),
+    "stack": lambda: mr.Sense(random(3, 4, 6, 5), traj=stack_of_stars()),
+    "3-D": lambda: mr.Sense(random(3, 4, 6, 5), traj=stack_of_stars(), stack=False),
+}
+
+
+@pytest.mark.parametrize("name", ENCODINGS)
+def test_it_is_the_inverse_of_the_nearest_circulant(name):
+    """F A^H A F^H, written out, with all but its diagonal (or for coupled
+    coefficients its diagonal blocks) dropped, plus lam, inverted."""
+    torch.manual_seed(0)
+    A = ENCODINGS[name]()
+    M = mr.Circulant(A, floor=1e-6)
+    lam = 0.05 * M.largest
+    op = M.inverse(lam)
+    count = math.prod(A.ishape)
+    rank = len(A.ishape)
+    voxels = math.prod(A.ishape[rank - M.ndim :])
+    F = mr.FFT(A.ishape, axes=tuple(range(rank - M.ndim, rank)))
+    eye = torch.eye(count, dtype=torch.complex64).reshape(count, *A.ishape)
+    full = torch.stack([F(A.N(F.H(e))) for e in eye]).reshape(count, count).T
+    at = torch.arange(count) % voxels
+    kept = torch.where(at[:, None] == at, full, 0) + lam * torch.eye(count)
+    want = torch.linalg.inv(kept.to(torch.complex128)).to(torch.complex64)
+    got = torch.stack([F(op(F.H(e))) for e in eye]).reshape(count, count).T
+    assert float((got - want).abs().max() / want.abs().max()) < 1e-5
+
+
+def problem(name, device, n=48):
+    maps = smooth_maps(6, n, n).to(device)
+    if name == "radial":
+        A, x = mr.Sense(maps, traj=spokes(n, 24).to(device)), disc(n)
+    else:
+        traj = torch.stack([spokes(n, 4, 4 * t) for t in range(12)]).to(device)
+        t = torch.linspace(0, 1, 12)
+        basis = torch.linalg.qr(torch.stack([t**0, t, t**2], 1))[0].T.contiguous()
+        A = mr.Sense(maps, traj=traj, basis=basis.to(device))
+        x = torch.stack([disc(n), 0.3 * disc(n).flip(0), 0.1 * disc(n)])
+    b = A.H(A(x.to(device)))
+    return A, b, float(mr.max_eig(A.N, b))
+
+
+@pytest.mark.parametrize("name", ["radial", "basis"])
+def test_cg_reaches_the_same_solution_in_fewer_steps(name, device):
+    A, b, top = problem(name, device)
+    lam, M = 1e-3 * top, mr.Circulant(A)
+    exact = mr.cg(A.N, b, lam=lam, iters=2000, tol=1e-7, precond=M)
+    assert rel(mr.cg(A.N, b, lam=lam, iters=2000, tol=1e-7), exact) < 1e-3
+    plain = rel(mr.cg(A.N, b, lam=lam, iters=20, tol=0.0), exact)
+    # 12 spokes per coefficient are close to enough, and leave less to gain.
+    gain = 8 if name == "radial" else 2.5
+    x = mr.cg(A.N, b, lam=lam, iters=20, tol=0.0, precond=M)
+    assert rel(x, exact) < plain / gain
+    # The C++ loop against the Python one, and against a fixed operator.
+    x = mr.cg(A.N, b, lam=lam, iters=8, tol=0.0, precond=M)
+    bound = M._bind((), b)
+    assert rel(_solvers._cg_in_python(A.N, b, lam, None, 8, 0.0, 5, bound), x) < 1e-4
+    assert rel(mr.cg(A.N, b, lam=lam, iters=8, tol=0.0, precond=M.inverse(lam)), x) == 0
+
+
+def test_cg_stops_at_the_tolerance_of_the_residual(device):
+    A, b, top = problem("radial", device)
+    lam, M = 1e-3 * top, mr.Circulant(A)
+    for tol in (1e-2, 1e-4):
+        x = mr.cg(A.N, b, lam=lam, iters=500, tol=tol, check=1, precond=M)
+        assert 0.02 * tol < rel(A.N(x) + lam * x, b) < 1.5 * tol
+
+
+@pytest.mark.parametrize("name", ["radial", "basis"])
+def test_two_inner_steps_do_for_admm(name, device):
+    """What ADMM makes of 2 preconditioned steps is what it makes of a linear
+    solve to convergence; 2 plain steps are further from it."""
+    A, b, top = problem(name, device)
+    M, size = mr.Circulant(A), float(b.abs().max())
+    priors = [mr.priors.TotalVariation((-2, -1), 1e-3 * size)]
+    how = {"rho": 0.01 * top, "iters": 30}
+    exact = mr.admm(A.N, b, priors, cg_iters=60, cg_tol=1e-7, precond=M, **how)
+    plain = rel(mr.admm(A.N, b, priors, cg_iters=2, **how), exact)
+    assert rel(mr.admm(A.N, b, priors, precond=M, **how), exact) < plain / 5
+    # With enough iterations it does not matter how the solves were done.
+    how["iters"] = 600
+    want = mr.admm(A.N, b, priors, cg_iters=30, **how)
+    assert rel(mr.admm(A.N, b, priors, precond=M, **how), want) < 1e-3
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_admm_in_cpp_follows_rho_as_the_python_loop_does(dynamic, device, monkeypatch):
+    A, b, top = problem("radial", device)
+    size = float(b.abs().max())
+    priors = [
+        mr.priors.TotalVariation((-2, -1), 1e-3 * size),
+        mr.priors.L1(1e-4 * size),
+    ]
+    how = {"rho": 0.05 * top, "iters": 15, "dynamic_rho": dynamic}
+    M = mr.Circulant(A)
+    x = mr.admm(A.N, b, priors, precond=M, **how)
+    monkeypatch.setattr(_solvers._native, "library", lambda b: None)
+    assert rel(mr.admm(A.N, b, priors, precond=M, **how), x) < 1e-3
+
+
+def test_gradients_are_those_of_the_solution(device):
+    """Implicit rules with the preconditioned solve: the same as those of a
+    long solve without."""
+    A, b, top = problem("radial", device)
+    M, goal = mr.Circulant(A), random(48, 48).to(device)
+    size = float(b.abs().max())
+
+    def grads(solve):
+        rhs = b.clone().requires_grad_()
+        lam = torch.tensor(1e-2, device=device, requires_grad=True)
+        (solve(rhs, lam) * goal.conj()).real.sum().backward()
+        return rhs.grad, lam.grad
+
+    def cg(precond, iters):
+        return lambda rhs, lam: mr.cg(
+            A.N, rhs, lam=lam * top, iters=iters, tol=1e-7, precond=precond
+        )
+
+    for got, want in zip(grads(cg(M, 60)), grads(cg(None, 1000)), strict=True):
+        assert rel(got, want) < 1e-3
+
+    def admm(precond, cg_iters):
+        def solve(rhs, w):
+            prior = mr.priors.TotalVariation((-2, -1), w * 0.1 * size)
+            return mr.admm(
+                A.N,
+                rhs,
+                prior,
+                rho=0.05 * top,
+                iters=400,
+                cg_iters=cg_iters,
+                precond=precond,
+            )
+
+        return solve
+
+    for got, want in zip(grads(admm(M, 4)), grads(admm(None, 30)), strict=True):
+        assert rel(got, want) < 2e-2
+
+
+def test_forward_derivative(device):
+    A, b, top = problem("radial", device)
+    M, db = mr.Circulant(A), random(48, 48).to(device)
+    how = {"lam": 1e-2 * top, "iters": 100, "tol": 1e-7, "precond": M}
+    with fwAD.dual_level():
+        tangent = fwAD.unpack_dual(mr.cg(A.N, fwAD.make_dual(b, db), **how)).tangent
+    assert rel(tangent, mr.cg(A.N, db, **how)) < 1e-4
+
+
+def test_unrolled_admm_block(device):
+    A, b, top = problem("radial", device)
+    M, size = mr.Circulant(A), float(b.abs().max())
+    prior = mr.priors.TotalVariation((-2, -1), 1e-3 * size)
+    how = {"rho": 0.05 * top, "precond": M}
+    block = mr.ADMMBlock(prior, **how)
+    state = block.start(A.N, b)
+    for _ in range(6):
+        state = block(state, A.N)
+    assert rel(state.x, mr.admm(A.N, b, prior, iters=6, **how)) < 1e-3
+
+
+def test_what_it_refuses():
+    A = ENCODINGS["radial"]()
+    b = torch.ones(6, 5, dtype=torch.complex64)
+    with pytest.raises(TypeError, match="Circulant"):
+        mr.cg(A.N, b, precond=torch.ones(6, 5))
+    with pytest.raises(ValueError, match="images of"):
+        mr.cg(ENCODINGS["basis"]().N, b.expand(2, 6, 5), precond=mr.Circulant(A))
+    with pytest.raises(ValueError, match="itself"):
+        mr.cg(A.N, b, precond=A)
+    with pytest.raises(ValueError, match="no transform"):
+        mr.Circulant(mr.Coils(MAPS, (6, 5)))
+
+
+def fingerprinting(device, n=32):
+    """An undersampled radial fit of T1, T2 and a complex amplitude."""
+    frames, r = 40, torch.linspace(-1, 1, n)
+    y, x = torch.meshgrid(r, r, indexing="ij")
+    flips = 10 + 40 * torch.sin(torch.arange(frames) * math.pi / 20).abs()
+    seq = mr.MRF(flips, TR=12.0, TI=20.0)
+    t1, t2 = torch.linspace(300, 2500, 60), torch.linspace(20, 200, 60)
+    grid = seq.operator((60, 60), "T1", "T2")
+    series = grid(
+        grid.initial(1.0, T1=t1[:, None].expand(60, 60), T2=t2.expand(60, 60))
+    )
+    basis = torch.linalg.svd(series.flatten(1).real, full_matrices=False)[0][:, :4].T
+    M = seq.operator((n, n), "T1", "T2", basis=basis.contiguous())
+    traj = torch.stack([spokes(n, 3, 3 * t) for t in range(frames)])
+    E = mr.Sense(smooth_maps(6, n, n), traj=traj, basis=basis.contiguous())
+    amplitude = disc(n) * torch.exp(1j * x)
+    true = M.initial(amplitude, T1=900 + 500 * x, T2=60 + 30 * y)
+    data = E(M(true))
+    return E, M, true, data
+
+
+def test_the_circulant_around_a_signal_model():
+    """Fewer steps for the linear solve near the solution, the same step."""
+    E, M, x, _ = fingerprinting("cpu")
+    C, J = mr.Circulant(E), M.linearize(x)
+    normal = J.H @ E.N @ J
+    rhs = J.H(random(4, 32, 32))
+    lam = 1e-3 * float(mr.max_eig(normal, rhs))
+    P = C._around(J, lam)
+    exact = mr.cg(normal, rhs, lam=lam, iters=3000, tol=1e-7)
+    assert (
+        rel(mr.cg(normal, rhs, lam=lam, iters=400, tol=1e-7, precond=P), exact) < 1e-3
+    )
+    plain = rel(mr.cg(normal, rhs, lam=lam, iters=25, tol=0.0), exact)
+    assert (
+        rel(mr.cg(normal, rhs, lam=lam, iters=25, tol=0.0, precond=P), exact)
+        < plain / 5
+    )
+    # Symmetric and positive, for the real inner product.
+    a, b = J.H(random(4, 32, 32, seed=5)), J.H(random(4, 32, 32, seed=6))
+    dot = lambda u, v: float((u.conj() * v).real.sum())  # noqa: E731
+    assert abs(dot(P(a), b) - dot(a, P(b))) < 1e-4 * abs(dot(P(a), a))
+    assert dot(P(a), a) > 0
+    # The encoding in front of the derivative, as the gradients have it.
+    assert rel((C._around(E @ J, lam))(a), P(a)) < 1e-6
+
+
+def test_orthonormal_columns():
+    from mrlang._precond import _orthonormal
+
+    for real in (2, 3):  # with and without a complex amplitude
+        w = random(5, 3, 4, 6)
+        S, R = _orthonormal(w, real, 1e-9)
+        u = torch.einsum("mp...,pq...->mq...", w, S).flatten(2)
+        parts = list(u[:, :real].unbind(1))
+        if real == 2:
+            parts += [u[:, 2], 1j * u[:, 2]]
+        columns = torch.stack(parts, 1)
+        gram = torch.einsum("mpv,mqv->pqv", columns.conj(), columns).real
+        eye = torch.eye(len(parts))[..., None].expand_as(gram)
+        assert float((gram - eye).abs().max()) < 1e-3
+        assert abs(float(R.diagonal().real.sum()) - 1) < 1e-6
+
+
+def test_gauss_newton_and_irgnm_take_it():
+    E, M, true, y = fingerprinting("cpu")
+    C, x0 = mr.Circulant(E), M.initial(1.0, T1=1000.0, T2=80.0)
+
+    def misfit(x):
+        return float((E(M(x)) - y).norm() / y.norm())
+
+    how = {"iters": 12, "cg_iters": 8}
+    plain = misfit(mr.gauss_newton(E @ M, y, x0, **how))
+    assert misfit(mr.gauss_newton(E @ M, y, x0, precond=C, **how)) < plain / 2
+    how = {"iters": 12, "cg_iters": 8, "alpha": 1.0}
+    plain = misfit(mr.irgnm(E @ M, y, x0, **how))
+    assert misfit(mr.irgnm(E @ M, y, x0, precond=C, **how)) < plain
+    with pytest.raises(ValueError, match="inner"):
+        mr.IRGNMBlock(inner=lambda N, b: b, precond=C)
+
+
+def test_gradients_of_a_fit():
+    E, M, true, y = fingerprinting("cpu")
+    C, goal = mr.Circulant(E), random(3, 32, 32)
+
+    def gradient(cg_iters, precond):
+        data = y.clone().requires_grad_()
+        how = {"iters": 1, "cg_iters": cg_iters, "lam": 1e-1, "precond": precond}
+        x = mr.gauss_newton(E @ M, data, true, **how)
+        (x * goal.conj()).real.sum().backward()
+        return data.grad
+
+    assert rel(gradient(150, C), gradient(2000, None)) < 1e-2

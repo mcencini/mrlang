@@ -1,9 +1,8 @@
 """Build the hand-written modules: the locally-low-rank prior
-(runtime/low_rank.h), wavelets of any size (runtime/wavelet.h), the solvers
-(runtime/solvers.h), simulations backwards (runtime/epg_adjoint.h), matrix
-exponentials (runtime/expm.h) and gradient design (runtime/design).  Each is one small
+(runtime/low_rank.h), wavelets of any size (runtime/wavelet.h) and the solvers
+(runtime/solvers.h).  Each is one small
 library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
-for CUDA; gradient design runs on the host only.
+for CUDA.
 
     python tools/build_modules.py [output directory]
 
@@ -21,13 +20,7 @@ import sys
 from build_nufft import ROOT, run
 from mrlang._compile import CPU_LEVELS
 
-MODULES = ("design", "low_rank", "solvers", "wavelet", "epg_adjoint", "expm")
-# Modules with no version for cards.
-HOST_ONLY = ("design",)
-# Modules whose sums are not contracted into fused multiply-adds: the sweep of
-# gradient design decides by comparisons, and gives the same waveform at every
-# instruction level, and as pypulseqpp, only if its arithmetic is the same.
-EXACT = ("design",)
+MODULES = ("low_rank", "solvers", "wavelet")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
@@ -61,7 +54,7 @@ def main() -> None:
             src = ROOT / "runtime" / "cpu" / f"{name}.cpp"
             fast = [
                 "-fopenmp",
-                "-ffp-contract=off" if name in EXACT else "-ffp-contract=fast",
+                "-ffp-contract=fast",
                 "-fno-math-errno",
                 "-Wno-psabi",  # vectors are only passed inside the library
                 f"-march={level}",
@@ -70,7 +63,7 @@ def main() -> None:
             run([cxx, obj, *LINK, "-lm", "-o", tmp])  # no OpenMP runtime: PyTorch's
             obj.unlink()
             finish(tmp, dst)
-        if nvcc and name not in HOST_ONLY:
+        if nvcc:
             toolkit = pathlib.Path(nvcc).resolve().parent.parent
             cudart = next(toolkit.glob("**/libcudart_static.a"))
             dst = out / f"{name}_cuda.so"
@@ -126,15 +119,7 @@ def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
             + " ".join(f"X({r})" for r in ranks)
             + "\n"
         )
-        lengths = os.environ.get(
-            "MRLANG_OCTET_SIZES", "32 64 128 192 256 384 512"
-        ).split()
-        (work / "octet_sizes.h").write_text(
-            "#define BARTORCH_OCTET_SIZES(X) "
-            + " ".join(f"X({n})" for n in lengths)
-            + "\n"
-        )
-        units = [src / "ops" / "paired.cu", src / "ops" / "octet.cu", src / "glue.cu"]
+        units = [src / "ops" / "paired.cu", src / "glue.cu"]
         for r in ranks:
             unit = work / f"paired_rank_{r}.cu"
             unit.write_text(

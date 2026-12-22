@@ -4,11 +4,8 @@ Ported from BlochSim, ``sequence/_settling.py`` and ``sequence/_fixed_point.py``
 A train maps the states it starts from affinely, ``x(n) = T x(n-1) + b``, so a
 sample is ``s(n) = s + sum_j a_j lambda_j^n`` over its playings, whose limit is
 determined by finitely many of them: Wynn's epsilon algorithm reads it off 5
-playings, or 13.  When these span too little of the recovery to tell the
-``lambda_j`` apart, as 13 repetitions of a few ms do, every 4th playing is read
-instead, or every 16th and so on, until the algorithm's own estimate of its
-error is small.  (BlochSim stops at 13 playings in a row.)  A train without
-gradients has a state of three numbers, and its steady state is solved for.
+playings, or 13.  A train without gradients has a state of three numbers, and
+its steady state is solved for.
 
 Derivatives follow the same arithmetic.  Here they are carried next to the
 values instead of being recorded, and each place across a slice is settled on
@@ -26,8 +23,6 @@ from ._epg import Tables, Train, simulate
 SETTLED = 1e-5  # what single precision leaves after the transform
 PLAYINGS = (5, 13)
 
-MOST = 20.0  # recoveries after which nothing is left of the start
-
 #: Equilibrium and three turns of it, which span the states of one order.
 STARTS = (
     (0.0, 0.0),
@@ -40,24 +35,6 @@ STARTS = (
 def carries_one_order(train: Train) -> bool:
     """Whether no gradient ever moves a state off order zero."""
     return all(e[0] != "dephase" for e in train.events)
-
-
-def _rungs(duration: float, tissue: dict[str, torch.Tensor]):
-    """What to simulate until it has settled: ``(playings, every)``, of which
-    ``playings`` are recorded, each the last of ``every``.  ``duration`` of the
-    train is in seconds."""
-    times = [t.max() for k, t in tissue.items() if k.endswith("T1") and t.numel()]
-    longest = 1e-3 * min(float(torch.stack(times).max()), 1e4) if times else 1.0
-    few, many = PLAYINGS
-    if few * duration >= 2 * longest:
-        yield few, 1
-    every = 1
-    while 4 * every * many * duration <= 2 * longest:
-        every *= 4
-    yield many, every
-    while duration > 0 and every * many * duration < MOST * longest:
-        every *= 4
-        yield many, every
 
 
 def limit(s: torch.Tensor, d: torch.Tensor):
@@ -102,7 +79,6 @@ class _Best:
         # to go: an estimate further out than this is round-off.
         self.last, self.near = playings[-1], 1e3 * self.moved
 
-    @torch.no_grad()  # it only decides
     def _distance(self, other: torch.Tensor, one=None) -> torch.Tensor:
         away = ((self.reached if one is None else one) - other).abs().amax(
             0
@@ -120,53 +96,29 @@ class _Best:
 
     @property
     def residual(self) -> float:
-        if not self.moved.numel():
-            return 0.0
-        # Where next to nothing is left of a signal, that is round-off.
-        floor = 1e-4 * self.scale.amax(-1, keepdim=True)
-        return float((self.moved * self.scale / self.scale.maximum(floor)).max())
+        return float(self.moved.max()) if self.moved.numel() else 0.0
 
 
-def _solve(A, B, dA, dB):
-    """``A^-1 B`` and its derivatives, one for each entry of ``dA``.  Written
-    out, since PyTorch's older versions do not differentiate a forward
-    derivative of ``solve`` correctly."""
-    X = torch.linalg.solve(A, B)
-    return X, torch.linalg.solve(A, dB - dA @ X)
-
-
-def _fixed(before, after, dbefore, dafter):
+def _fixed(before: torch.Tensor, after: torch.Tensor) -> torch.Tensor:
     """What a train records in its steady state, from the four starts'
-    ``(4, 2, V)`` probes before it and ``(4, samples + 2, V)`` with it, and its
-    derivatives from those of the probes, ``(4, ..., parameters, V)``."""
+    ``(4, 2, V)`` probes before it and ``(4, samples + 2, V)`` with it."""
 
     def state(probes):
         flat, tipped = probes[:, -2], probes[:, -1]
         return torch.stack([flat.real, flat.imag, tipped.imag], -1)
 
-    # ([parameters,] V, starts, ...): [x 1] @ map = [leaving | recorded].
-    def front(x):
-        return x.to(torch.complex128).movedim(0, -2)
-
-    def answers(after):
-        recorded = after[:, :-2].movedim(1, -1)
-        return torch.cat([front(state(after)), front(recorded)], -1)
-
-    entering, moved = front(state(before)), front(state(dbefore))
+    # (V, starts, ...): [x 1] @ map = [leaving | recorded].
+    entering = state(before.to(torch.complex128)).movedim(1, 0)
+    after = after.to(torch.complex128)
+    leaving, recorded = state(after).movedim(1, 0), after[:, :-2].movedim(2, 0)
     rows = torch.cat([entering, torch.ones_like(entering[..., :1])], -1)
-    drows = torch.cat([moved, torch.zeros_like(moved[..., :1])], -1)
-    map_, dmap = _solve(rows, answers(after), drows, answers(dafter))
-    turn, offset = map_[..., :3, :3], map_[..., 3:, :3]
-    dturn, doffset = dmap[..., :3, :3], dmap[..., 3:, :3]
+    answers = torch.cat([leaving.to(recorded.dtype), recorded], -1)
+    resolved = torch.linalg.solve(rows.to(answers.dtype), answers)
+    turn, offset = resolved[:, :3, :3], resolved[:, 3:, :3]
     away = torch.eye(3, dtype=turn.dtype, device=turn.device) - turn
-    fixed, dfixed = _solve(away.mT, offset.mT, -dturn.mT, doffset.mT)
-    read, dread = map_[..., :3, 3:], dmap[..., :3, 3:]
-    out = fixed.mT @ read + map_[..., 3:, 3:]
-    dout = dfixed.mT @ read + fixed.mT @ dread + dmap[..., 3:, 3:]
-    return (
-        out[..., 0, :].movedim(-1, 0).to(torch.complex64),
-        dout[..., 0, :].movedim(-1, 0).to(torch.complex64),
-    )
+    fixed = torch.linalg.solve(away.mT, offset.mT).mT
+    out = fixed @ resolved[:, :3, 3:] + resolved[:, 3:, 3:]
+    return out[:, 0].T.to(torch.complex64)
 
 
 def probes(train: Train) -> list[tuple[Train, Train]]:
@@ -176,7 +128,6 @@ def probes(train: Train) -> list[tuple[Train, Train]]:
         pair = []
         for body in ([], train.events):
             t = Train()
-            t.leaves = train.leaves
             if flip:
                 t.pulse(flip, phase)
             t.events += body
@@ -187,7 +138,6 @@ def probes(train: Train) -> list[tuple[Train, Train]]:
 
 def steady(
     tables,
-    duration: float,
     receiver: complex,
     tissue: dict[str, torch.Tensor],
     signal: torch.Tensor,
@@ -198,13 +148,11 @@ def steady(
     amplitude: torch.Tensor | None = None,
     chain: torch.Tensor | None = None,
     jacobian: torch.Tensor | None = None,
-) -> tuple[int, int]:
-    """``simulate``, of the last of infinitely many playings.  Returns what it
-    took, as ``_rungs`` has it.
+) -> None:
+    """``simulate``, of the last of infinitely many playings.
 
-    ``tables(n, every)`` are those of ``n`` recorded playings, each the last of
-    ``every``; ``duration`` is that of one, in seconds.  ``tables(0)`` is the
-    list of probes of a train that carries one order, or None.
+    ``tables(n)`` are those of ``n`` playings, all recorded; ``tables(0)`` is
+    the list of probes of a train that carries one order, or None.
     """
     probed = tables(0)
     one = tables(1)
@@ -216,7 +164,6 @@ def steady(
     held = 8 * rows * (len(wrt) + 1) * (4 if basis is None else 1)
     whole = 16 * (torch.get_num_threads() if signal.device.type == "cpu" else 1)
     step = max(whole, room // held // whole * whole)
-    took = PLAYINGS[0], 1
     for v in range(0, voxels, step):
         c = slice(v, min(v + step, voxels))
         some = {k: t[c] for k, t in tissue.items() if t is not None}
@@ -239,9 +186,7 @@ def steady(
         total = dtotal = 0.0
         for place in range(places):
             if probed is None:
-                rungs = _rungs(duration, some)
-                s, d, rung = _extrapolated(tables, rungs, run, place, basis)
-                took = max(took, rung, key=math.prod)
+                s, d = _extrapolated(tables, run, place, basis)
             else:
                 s, d = _solved(probed, run, place, wrt, amplitude, c)
                 s, d = _project(s * receiver, d * receiver, basis)
@@ -249,38 +194,6 @@ def steady(
         signal[:, c] = total / places
         if wrt:
             jacobian[..., c] = dtotal / places
-    return took
-
-
-def differentiable(
-    tables, took: tuple[int, int], receiver: complex, run, names: int
-) -> torch.Tensor:
-    """What ``steady`` gives, ``(samples, 1 + names, V)``, as something PyTorch
-    can go back through, from what that ``took``.  ``run`` simulates tables the
-    same way.
-
-    The way back through the transform is a cotangent for every playing, and
-    one sweep back through all of them does the rest: as BlochSim, whose
-    ``settled`` is differentiated so."""
-
-    def split(t: Tables, place: int):
-        # Double: the way back has the cubes of the differences' inverses.
-        y = run(t if t.profile is None else t.across_slice()[place])
-        y = y.to(torch.complex128)
-        return y[:, 0], y[:, 1:]
-
-    probed, one = tables(0), tables(1)
-    places = 1 if one.profile is None else one.profile.shape[0]
-    total = 0.0
-    for place in range(places):
-        if probed is None:
-            s, d, _ = _extrapolated(tables, [took], split, place, None)
-        else:
-            unit = torch.ones((), dtype=torch.complex128)
-            s, d = _solved(probed, split, place, range(names), unit, ...)
-            s, d = s * receiver, d * receiver
-        total = total + torch.cat([s[:, None], d], 1)
-    return (total / places).to(torch.complex64)
 
 
 def _project(s, d, basis):
@@ -292,25 +205,32 @@ def _project(s, d, basis):
     )
 
 
-def _extrapolated(tables, rungs, run, place, basis):
-    for playings, every in rungs:
-        s, d = run(tables(playings, every), place)
+def _extrapolated(tables, run, place, basis):
+    for playings in PLAYINGS:
+        s, d = run(tables(playings), place)
         s = s.reshape(playings, -1, s.shape[-1])
         d = d.reshape(*s.shape[:2], *d.shape[1:])
         s, d, residual = limit(*_project(s, d, basis))
         if residual < SETTLED:
             break
-    return s, d, (playings, every)
+    return s, d
 
 
 def _solved(probed, run, place, wrt, amplitude, c):
     both = [[run(t, place) for t in pair] for pair in probed]
     before, after = (torch.stack([p[i][0] for p in both]) for i in (0, 1))
     dbefore, dafter = (torch.stack([p[i][1] for p in both]) for i in (0, 1))
+    if not wrt:
+        return _fixed(before, after), after.new_zeros(after.shape[1] - 2, 0, 1)
     # The probes are of a unit amplitude; the derivatives carry their own,
     # which has to stay out of the solution (it takes real and imaginary parts).
-    a = amplitude[c] if wrt else torch.ones((), dtype=before.dtype)
+    a = amplitude[c]
     some = a.abs() > 0
     back = torch.where(some, torch.where(some, a, 1.0).reciprocal(), 0.0)
-    s, d = _fixed(before, after, dbefore * back, dafter * back)
-    return s, d * a
+    columns = []
+    for k in range(len(wrt)):
+        s, d = torch.func.jvp(
+            _fixed, (before, after), (dbefore[:, :, k] * back, dafter[:, :, k] * back)
+        )
+        columns.append(d * a)
+    return s, torch.stack(columns, 1)

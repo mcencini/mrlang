@@ -128,6 +128,27 @@ template <bool Last> struct Turn {
   }
 };
 
+/// p = z;  <r, z>
+struct Lead {
+  static constexpr int In = 0, Out = 1;
+  const cx *r, *z;
+  cx *p;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx a = z[i];
+    p[i] = a;
+    s[0] += dot<S>(r[i], a);
+  }
+};
+
+/// <r, z>
+struct Inner {
+  static constexpr int In = 0, Out = 1;
+  const cx *r, *z;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    s[0] += dot<S>(r[i], z[i]);
+  }
+};
+
 /// |x|^2
 struct Norm {
   static constexpr int In = 0, Out = 1;
@@ -285,6 +306,14 @@ public:
     else
       run(Curvature<false, false>{c(p), c(q), nullptr, 0, 0}, n, {}, {PQ});
   }
+  /// With a preconditioner z = M r: p = z and the scalar <r, z> in the place
+  /// of |r|^2.  The size of the right-hand side is still that of r.
+  void lead(void *r, void *z, void *p, bool started, int64_t n) {
+    if (!started)
+      run(Norm{c(r)}, n, {}, {SIZE});
+    run(Lead{c(r), c(z), c(p)}, n, {}, {rs});
+  }
+  void inner(void *r, void *z, int64_t n) { run(Inner{c(r), c(z)}, n, {}, {next}); }
   void reduce(void *r, void *q, int64_t n) { run(Reduce{c(r), c(q)}, n, {rs, PQ}, {next}); }
   void turn(void *x, void *r, void *p, bool last, int64_t n) {
     if (last)
