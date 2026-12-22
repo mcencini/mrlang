@@ -1901,3 +1901,41 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
             assert "pair kernels" in E.N.plan()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
+def test_octet_kernels_agree_with_the_generated_sets():
+    """bartorch's octet kernels (ops/octet.cu) against the set kernels, on a
+    grid whose axes differ, with and without coil maps."""
+    torch.manual_seed(0)
+    shape = (24, 32, 28)
+    traj = (torch.rand(4000, 3) - 0.5).cuda() * torch.tensor(shape).cuda()
+    maps = torch.randn(3, *shape, dtype=torch.complex64).cuda()
+    x = torch.randn(shape, dtype=torch.complex64).cuda()
+    for operator, v in (
+        (lambda how: mr.NUFFT(traj, shape, toeplitz=how), x),
+        (lambda how: mr.Sense(maps, traj=traj, toeplitz=how), x),
+    ):
+        want = operator("sets").N(v)
+        got = operator("octet").N(v)
+        assert (got - want).norm() / want.norm() < 2e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(12, 10, 14), (16, 18)])
+def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
+    """toeplitz="lines": the normal as one convolution on the zero-filled
+    grid (the octet kernels' schedule as a product the compiler sees)."""
+    g = torch.Generator().manual_seed(3)
+    traj = (torch.rand(3000, len(shape), generator=g) - 0.5).to(device)
+    traj = traj * torch.tensor(shape, device=device)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g).to(device)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    want = mr.Sense(maps, traj=traj, toeplitz="sets").N(x)
+    E = mr.Sense(maps, traj=traj, toeplitz="lines")
+    got = E.N(x)
+    assert (got - want).norm() / want.norm() < 2e-5
+    assert "1 fused kernel" in E.N.plan(device)
+    bare = mr.NUFFT(traj, shape, toeplitz="lines").N(x)
+    sets = mr.NUFFT(traj, shape, toeplitz="sets").N(x)
+    assert (bare - sets).norm() < 2e-5 * bare.norm()

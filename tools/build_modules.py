@@ -1,27 +1,37 @@
 """Build the hand-written modules: the locally-low-rank prior
 (runtime/low_rank.h), wavelets of any size (runtime/wavelet.h), the solvers
-(runtime/solvers.h), steps of denoising networks (runtime/group_norm.h,
-runtime/cuda/attention.cuh) and gradient design (runtime/design).  Each is one small
+(runtime/solvers.h), steps of denoising networks and learned potentials
+(runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
+backwards (runtime/epg_adjoint.h), matrix exponentials (runtime/expm.h) and gradient
+design (runtime/design).  Each is one small
 library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
 for CUDA; gradient design runs on the host only.
 
-    python tools/build_modules.py [output directory]
+    python tools/build_modules.py [--target TARGET] [output directory]
 
-The toolchain is that of tools/build_nufft.py (CC, CXX, STRIP and NVCC): the
-CPU libraries bind to PyTorch's OpenMP runtime, and the CUDA one carries PTX
-for the driver to compile and the CUDA runtime, linked statically.
+The toolchains are those of tools/toolchain.py, as for tools/build_nufft.py:
+the CPU libraries bind to PyTorch's OpenMP runtime, and the CUDA one carries
+PTX for the driver to compile and the CUDA runtime, linked statically.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import pathlib
-import sys
+import tempfile
 
-from build_nufft import ROOT, run
-from mrlang._compile import CPU_LEVELS
+from toolchain import (
+    FOREIGN,
+    ROOT,
+    TARGETS,
+    _level_flags,
+    host_target,
+    run,
+    toolchain,
+)
 
-MODULES = ("design", "low_rank", "networks", "solvers", "wavelet")
+MODULES = ("design", "low_rank", "networks", "solvers", "wavelet", "epg_adjoint", "expm")  # fmt: skip # noqa: E501
 # Modules with no version for cards.
 HOST_ONLY = ("design",)
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
@@ -39,53 +49,86 @@ LINK = [
 
 
 def main() -> None:
-    out = (
-        pathlib.Path(sys.argv[1])
-        if len(sys.argv) > 1
-        else ROOT / "src" / "mrlang" / "_kernels"
-    )
+    parser = argparse.ArgumentParser(description="Build the hand-written modules.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
+    args = parser.parse_args()
+    target = TARGETS[args.target]
+    out = args.out or ROOT / "src" / "mrlang" / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
     cxx, strip = os.environ.get("CXX", "g++"), os.environ.get("STRIP", "strip")
-    nvcc = os.environ.get("NVCC")
+    nvcc = os.environ.get("NVCC") if target.name == "linux-x86_64" else None
 
     def finish(tmp: pathlib.Path, dst: pathlib.Path) -> None:
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**10:.0f} KiB")
 
-    for name in MODULES:
-        for level in CPU_LEVELS:
-            dst = out / f"{name}_cpu_{level}.so"
-            tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-            obj = tmp.with_suffix(".o")
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        if target.name in FOREIGN:
+            tools, omp, link_flags, stub = toolchain(target, work)
+        elif target != host_target():
+            parser.error(f"the {target.name} modules are built on that platform")
+
+        for name in MODULES:
             src = ROOT / "runtime" / "cpu" / f"{name}.cpp"
-            fast = [
-                "-fopenmp",
-                "-ffp-contract=off" if name in EXACT else "-ffp-contract=fast",
-                "-fno-math-errno",
-                "-Wno-psabi",  # vectors are only passed inside the library
-                f"-march={level}",
-            ]
-            run([cxx, *FLAGS, *fast, "-c", src, "-o", obj])
-            run([cxx, obj, *LINK, "-lm", "-o", tmp])  # no OpenMP runtime: PyTorch's
-            obj.unlink()
-            finish(tmp, dst)
-        if nvcc and name not in HOST_ONLY:
-            toolkit = pathlib.Path(nvcc).resolve().parent.parent
-            cudart = next(toolkit.glob("**/libcudart_static.a"))
-            dst = out / f"{name}_cuda.so"
-            tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-            obj = tmp.with_suffix(".o")
-            src = ROOT / "runtime" / "cuda" / f"{name}.cu"
-            host = ["-Xcompiler", "-fPIC", "-Xcompiler", "-fvisibility=hidden"]
-            arch = ["-gencode", "arch=compute_60,code=compute_60"]
-            run([nvcc, "-O3", "-std=c++17", "-ccbin", cxx, *arch, *host, "-c", src, "-o", obj])  # fmt: skip # noqa: E501
-            run([cxx, obj, cudart, *LINK, "-lpthread", "-ldl", "-lrt", "-o", tmp])
-            obj.unlink()
-            finish(tmp, dst)
+            for level in target.levels:
+                dst = out / f"{name}_cpu_{level}{target.suffix}"
+                obj = dst.with_suffix(f".{os.getpid()}.o")
+                contract = "off" if name in EXACT else "fast"
+                fast = [f"-ffp-contract={contract}", "-fno-math-errno"]
+                fast.append("-Wno-psabi")  # vectors stay inside the library
+                fast += _level_flags(level, zig=target.name == "macos-arm64")
+                if target.name in FOREIGN:
+                    cc = tools["c++"]
+                    flags = ["-O3", "-std=c++17", "-fvisibility=hidden", *omp.split()]
+                    compat = ROOT / "runtime" / "compat" / "dispatch_deinit.h"
+                    flags += ["-include", compat]
+                    run([cc, *flags, *fast, "-c", src, "-o", obj])
+                    run([cc, "-shared", "-s", *link_flags, obj, stub, "-o", dst])
+                    obj.unlink()
+                    print(f"{dst.name}: {dst.stat().st_size / 2**10:.0f} KiB")
+                else:  # linked without an OpenMP runtime: PyTorch's
+                    tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+                    run([cxx, *FLAGS, "-fopenmp", *fast, "-c", src, "-o", obj])
+                    run([cxx, obj, *LINK, "-lm", "-o", tmp])
+                    obj.unlink()
+                    finish(tmp, dst)
+            if nvcc and name not in HOST_ONLY:
+                toolkit = pathlib.Path(nvcc).resolve().parent.parent
+                cudart = next(toolkit.glob("**/libcudart_static.a"))
+                dst = out / f"{name}_cuda.so"
+                tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+                obj = tmp.with_suffix(".o")
+                src = ROOT / "runtime" / "cuda" / f"{name}.cu"
+                host = ["-Xcompiler", "-fPIC", "-Xcompiler", "-fvisibility=hidden"]
+                arch = ["-gencode", "arch=compute_60,code=compute_60"]
+                run([nvcc, "-O3", "-std=c++17", "-ccbin", cxx, *arch, *host, "-c", src, "-o", obj])  # fmt: skip # noqa: E501
+                run([cxx, obj, cudart, *LINK, "-lpthread", "-ldl", "-lrt", "-o", tmp])
+                obj.unlink()
+                finish(tmp, dst)
 
     if nvcc:
         paired(out, nvcc, cxx, finish)
+
+
+def mathdx_notices(mathdx: pathlib.Path, out: pathlib.Path) -> None:
+    """What paired_cuda.so has compiled in asks to travel with it: MathDx's
+    cuFFTDx under NVIDIA's licence, which lets its headers be distributed
+    compiled into an application, and CUTLASS under BSD-3-Clause.  Both are
+    copied from the installed package, and build_wheel.py ships them."""
+    licence = next(mathdx.parent.parent.glob("nvidia_mathdx-*/licenses/LICENSE.txt"))
+    (out / "LICENSE.mathdx.txt").write_text(
+        "paired_cuda.so contains code from NVIDIA MathDx (cuFFTDx).  That code is\n"
+        "not under mrlang's MIT licence: it stays under NVIDIA's terms, below, and\n"
+        "is licensed only for use on systems with NVIDIA GPUs.\n\n"
+        + licence.read_text()
+    )
+    # CUTLASS states its licence at the head of its headers, not in a file.
+    header = mathdx / "external" / "cutlass" / "include" / "cutlass" / "cutlass.h"
+    text = header.read_text()
+    (out / "LICENSE.cutlass.txt").write_text(text[: text.index("*/") + 2] + "\n")
 
 
 def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
@@ -111,6 +154,7 @@ def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
     if mathdx is None:
         print("paired_cuda.so: skipped, no nvidia-mathdx headers")
         return
+    mathdx_notices(mathdx, out)
     sizes = os.environ.get("MRLANG_PAIRED_SIZES", "32 192 256").split()
     ranks = os.environ.get("MRLANG_PAIRED_RANKS", "1 4").split()
     archs = os.environ.get("MRLANG_PAIRED_ARCHS", "86 89").split()
@@ -126,7 +170,15 @@ def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
             + " ".join(f"X({r})" for r in ranks)
             + "\n"
         )
-        units = [src / "ops" / "paired.cu", src / "glue.cu"]
+        lengths = os.environ.get(
+            "MRLANG_OCTET_SIZES", "32 64 128 192 256 384 512"
+        ).split()
+        (work / "octet_sizes.h").write_text(
+            "#define BARTORCH_OCTET_SIZES(X) "
+            + " ".join(f"X({n})" for n in lengths)
+            + "\n"
+        )
+        units = [src / "ops" / "paired.cu", src / "ops" / "octet.cu", src / "glue.cu"]
         for r in ranks:
             unit = work / f"paired_rank_{r}.cu"
             unit.write_text(

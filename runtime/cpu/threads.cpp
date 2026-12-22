@@ -33,18 +33,47 @@ struct Fork {
   void *args[8];
 };
 
+// The LLVM and Intel OpenMP runtimes (PyTorch's on macOS and Windows) have
+// no GOMP_parallel: a region is started with __kmpc_fork_call, wrapped here in
+// the same "run fn(data) on every thread" shape.
+struct Ident {
+  int32_t reserved1, flags, reserved2, reserved3;
+  const char *source;
+};
+Ident g_ident = {0, 2 /* KMP_IDENT_KMPC */, 0, 0, ";mrlang;mrlang;0;0;;"};
+using Microtask = void (*)(int32_t *, int32_t *, ...);
+void (*g_fork_call)(Ident *, int32_t, Microtask, ...) = nullptr;
+
+struct Call {
+  Region fn;
+  void *data;
+};
+
+// A runtime calls a microtask with its arguments as ordinary ones, so it is
+// declared with them, never as variadic: on Apple's arm64 the two are passed
+// differently.
+void callRegion(int32_t *, int32_t *, Call *call) { call->fn(call->data); }
+
+void kmpParallel(Region fn, void *data, unsigned, unsigned) {
+  Call call{fn, data};
+  g_fork_call(&g_ident, 1, reinterpret_cast<Microtask>(callRegion), &call);
+}
+
+template <typename... Args> void invoke(Fork *f, Args... args) {
+  int32_t gtid = threadNum(), btid = 0;
+  reinterpret_cast<void (*)(int32_t *, int32_t *, Args...)>(f->microtask)(&gtid, &btid, args...);
+}
+
 void runMicrotask(void *data) {
   auto *f = static_cast<Fork *>(data);
-  int32_t gtid = threadNum(), btid = 0;
   void **a = f->args;
   switch (f->argc) {
-  case 0: f->microtask(&gtid, &btid); break;
-  case 1: f->microtask(&gtid, &btid, a[0]); break;
-  case 2: f->microtask(&gtid, &btid, a[0], a[1]); break;
-  case 3: f->microtask(&gtid, &btid, a[0], a[1], a[2]); break;
-  case 4: f->microtask(&gtid, &btid, a[0], a[1], a[2], a[3]); break;
-  default:
-    f->microtask(&gtid, &btid, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+  case 0: invoke(f); break;
+  case 1: invoke(f, a[0]); break;
+  case 2: invoke(f, a[0], a[1]); break;
+  case 3: invoke(f, a[0], a[1], a[2]); break;
+  case 4: invoke(f, a[0], a[1], a[2], a[3]); break;
+  default: invoke(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
   }
 }
 
@@ -70,6 +99,13 @@ extern "C" {
 
 void mrlang_set_thread_backend(void *parallel, void *thread_num, void *num_threads) {
   g_parallel = reinterpret_cast<void (*)(Region, void *, unsigned, unsigned)>(parallel);
+  g_thread_num = reinterpret_cast<int (*)()>(thread_num);
+  g_num_threads = reinterpret_cast<int (*)()>(num_threads);
+}
+
+void mrlang_set_openmp_fork(void *fork_call, void *thread_num, void *num_threads) {
+  g_fork_call = reinterpret_cast<void (*)(Ident *, int32_t, Microtask, ...)>(fork_call);
+  g_parallel = fork_call ? kmpParallel : nullptr;
   g_thread_num = reinterpret_cast<int (*)()>(thread_num);
   g_num_threads = reinterpret_cast<int (*)()>(num_threads);
 }

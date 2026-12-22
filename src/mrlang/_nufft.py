@@ -384,8 +384,10 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
     ) -> None:
-        if toeplitz not in (True, False, "sets", "grid", "pairs"):
-            raise ValueError('toeplitz is True, False, "sets", "grid" or "pairs"')
+        if toeplitz not in (True, False, "sets", "grid", "pairs", "octet", "lines"):
+            raise ValueError(
+                'toeplitz is True, False, "sets", "grid", "pairs", "octet" or "lines"'
+            )
         #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
         #: for half the memory at a rounding of 2^-9 of each value (bartorch
         #: keeps a streamed function that way: bf16_enabled in
@@ -516,10 +518,14 @@ class NUFFT(LinearOperator):
             for axis in axes:
                 if not whole[axis]:
                     psf.select(axis, 0).zero_()
-            return torch.fft.fftshift(
-                torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
-            )
+            # One name throughout, so each step's input is dropped as soon
+            # as its output exists: at most two doubled grids at a time.
+            psf = torch.fft.ifftshift(psf, dim=axes)
+            psf = torch.fft.fftn(psf, dim=axes)
+            return torch.fft.fftshift(psf, dim=axes)
 
+        if self.toeplitz == "lines":
+            return self._zero_filled(psf_points, energy, big, whole)
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
         # The doubled grid is never transformed.  Its frequencies fall into
@@ -588,8 +594,10 @@ class NUFFT(LinearOperator):
         # bartorch's pair kernels, where asked for and where they exist: a
         # real function on a cubic grid they were compiled for.
         paired = False
-        if self.toeplitz == "pairs":
-            from . import _paired
+        if self.toeplitz == "pairs" or (
+            self.toeplitz is True and device.type == "cuda"
+        ):
+            from . import _paired, _stream
 
             count = 1 if self.basis is None else self.basis.shape[0]
             paired = (
@@ -598,13 +606,63 @@ class NUFFT(LinearOperator):
                 and (self.basis is None or _basis_is_real(self.basis))
                 and _paired.takes(self.spatial, count)
             )
-            if not paired:
+            if self.toeplitz == "pairs" and not paired:
                 raise ValueError(
                     "toeplitz='pairs' needs a card, a real function, three "
                     "axes off the grid, and a cubic size and a number of "
                     "coefficients paired_cuda.so was built for"
                 )
-            streamed = False
+            if paired and self.toeplitz is True:
+                # By default only while the eight sets, which these kernels
+                # keep on the card, take at most half of the budget.
+                # RTX 4060, 192^3: 4 coils 72 ms against 247 ms for the
+                # generated set kernels, same result to 5e-7; 4 coefficients
+                # (2160 MiB of function) 62 ms against 234 ms.
+                entries = count * (count + 1) // 2
+                size = 2 if self.storage is torch.bfloat16 else 4
+                need = size * 8 * entries * math.prod(self.spatial)
+                settings = _stream._SETTINGS.get()
+                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+                if settings.budget is not None:
+                    budget = min(budget, settings.budget)
+                paired = need <= budget // 2
+            if paired:
+                streamed = False
+        # bartorch's octet kernels, by hand for now: all eight sets at once
+        # for one coefficient, on a grid whose axes need not be equal.
+        # RTX 4060, 4 coils: 192^3 65.7 ms (pairs 72, sets 248); 128x160x192
+        # 40.5 ms (sets 107); 64^3 1.2 ms (sets 3.4); same result to 9e-7.
+        # So they are the default where they exist and their function, on
+        # the zero-filled grid, fits half of the budget.
+        octet = False
+        if self.toeplitz == "octet" or (
+            self.toeplitz is True and device.type == "cuda"
+        ):
+            from . import _paired, _stream
+
+            grid = (
+                _paired.octet_grid(self.spatial)
+                if device.type == "cuda" and len(every) == 8 and self.basis is None
+                else None
+            )
+            octet = grid is not None
+            if self.toeplitz == "octet" and not octet:
+                raise ValueError(
+                    "toeplitz='octet' needs a card, three axes off the grid, "
+                    "no basis, and axes of at most half the longest length "
+                    "paired_cuda.so was built for"
+                )
+            if octet and self.toeplitz is True:
+                # The function, and what one coil's passes hold in transit.
+                need = 4 * math.prod(grid)
+                need += 8 * grid[0] * self.spatial[2] * (self.spatial[1] + grid[1])
+                settings = _stream._SETTINGS.get()
+                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+                if settings.budget is not None:
+                    budget = min(budget, settings.budget)
+                octet = need <= budget // 2
+            if octet:
+                streamed = paired = False
 
         def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(
@@ -630,6 +688,24 @@ class NUFFT(LinearOperator):
                 walk = _SetWalk(self.ishape, host, makers, device)
                 walk.state["why"] = why
                 return walk
+            if octet:
+                from . import _paired
+
+                host = on_host((), torch.float32)
+                for i, bits in enumerate(every):
+                    host[i] = restricted(T, bits)
+                del T
+                try:
+                    return _paired.Octet(self.ishape, host, device)
+                except RuntimeError:
+                    if self.toeplitz == "octet":
+                        raise
+                    # The card could not make them after all: the sets.
+                    self.toeplitz = "sets"
+                    try:
+                        return self._toeplitz()
+                    finally:
+                        self.toeplitz = True
             if paired:
                 held = torch.stack([restricted(T, bits) for bits in every])[:, None]
                 if self.storage is not None:
@@ -657,6 +733,14 @@ class NUFFT(LinearOperator):
                 parts = on_host(
                     (count * (count + 1) // 2,),
                     kept or (torch.float32 if real else torch.complex64),
+                )
+            elif paired:
+                # Made in place in the type it is kept in: no second copy
+                # while the sets are gathered or narrowed to bfloat16.
+                parts = torch.empty(
+                    (len(every), count * (count + 1) // 2, *self.spatial),
+                    dtype=kept or torch.float32,
+                    device=device,
                 )
             else:
                 parts = [
@@ -687,10 +771,7 @@ class NUFFT(LinearOperator):
                 walk.state["why"] = why
                 return walk
             if paired:
-                held = torch.stack(parts)
-                if self.storage is not None:
-                    held = held.to(self.storage)
-                return _paired.Pairs(self.ishape, held.contiguous())
+                return _paired.Pairs(self.ishape, parts)
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,
@@ -740,7 +821,7 @@ class NUFFT(LinearOperator):
         fits a tenth of the memory budget, the sets otherwise.
         ``toeplitz="sets"`` or ``"grid"`` decides by hand.
         """
-        if self.toeplitz in ("sets", "grid", "pairs"):
+        if self.toeplitz in ("sets", "grid", "pairs", "octet", "lines"):
             return self.toeplitz != "grid"
         ndim = len(self.spatial)
         if device.type != "cuda" or ndim == 3:
@@ -753,6 +834,46 @@ class NUFFT(LinearOperator):
         if settings.budget is not None:
             budget = min(budget, settings.budget)
         return coil > budget // 10
+
+    def _zero_filled(self, psf_points, energy, big, whole) -> LinearOperator:
+        """The normal as one convolution: the image zero-filled along each
+        axis to a length of at least twice its own less one, transformed,
+        multiplied by the function, transformed back and cropped.
+
+        The schedule of bartorch's octet kernels (src/csrc/ops/octet.cu),
+        written as a product the compiler sees whole: the transform is
+        separable, so its passes along all axes but one are shared by what
+        the frequency sets would each transform on their own, and the
+        zero-fill and the crop belong to the first and the last pass.
+        """
+        if self.basis is not None or any(whole):
+            raise ValueError("toeplitz='lines' takes no basis and no axis on the grid")
+        ndim = len(self.spatial)
+        device = self.traj.device
+        lead = len(self.ishape) - ndim
+        long = _line_lengths(self.spatial, device)
+        psf = torch.empty(big, dtype=torch.complex64, device=device)
+        psf_points.run(True, 1, psf, energy)
+        # psf holds the lags -n .. n - 1 along each axis; the image reaches
+        # -(n - 1) .. n - 1, which go to their places modulo the length.
+        for axis, (n, p) in enumerate(zip(self.spatial, long, strict=True)):
+            shape = list(psf.shape)
+            shape[axis] = p
+            h = torch.zeros(shape, dtype=psf.dtype, device=device)
+            h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
+            h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
+            psf = h
+        K = torch.fft.fftn(psf).real.contiguous()
+        del psf
+        full = (*self.ishape[:lead], *long)
+        middle = Diagonal(K, full, storage=self.storage)
+        middle._why = (
+            f"one convolution on the grid zero-filled to {long}: the passes "
+            "along all axes but one are shared"
+        )
+        Z = Pad(self.ishape, full, corner=True)
+        F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
+        return Z.H @ F.H @ middle @ F @ Z
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:
         """Pad to the doubled grid, transform, multiply, transform, crop."""
@@ -988,6 +1109,26 @@ class _SenseNUFFT(LinearOperator):
 
     def _name(self) -> str:
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"
+
+
+def _line_length(n: int) -> int:
+    """The length an axis of ``n`` is zero-filled to for the convolution: at
+    least ``2 n - 1``, and one the transforms take without Bluestein's
+    algorithm."""
+    return 2 * n
+
+
+def _line_lengths(spatial, device: torch.device) -> tuple[int, ...]:
+    """The zero-filled grid of the convolution: on a card the shortest
+    lengths the fused line kernels were compiled for, where they have one
+    for every axis; otherwise twice the image."""
+    if device.type == "cuda":
+        from ._runtime import line_length
+
+        long = tuple(line_length(2 * n - 1) for n in spatial)
+        if all(long):
+            return long
+    return tuple(_line_length(n) for n in spatial)
 
 
 def share_the_card(transforms: list, device: torch.device) -> str | None:

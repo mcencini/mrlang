@@ -2,6 +2,10 @@
 
     python tools/build_kernels.py            # into src/mrlang/_kernels
     python tools/build_kernels.py --models   # only the signal models' libraries
+    python tools/build_kernels.py --target windows-x86_64 [output directory]
+
+``--target`` builds the CPU libraries of another platform (linux-aarch64,
+macos-arm64, windows-x86_64) from x86-64 Linux.
 
 Runs at wheel-build time.  Needs build/compiler/mrlang-opt and LLVM 18; no
 GPU and no CUDA toolkit, also for the CUDA libraries.
@@ -12,6 +16,7 @@ tensors below only fix ranks and which weight dimensions broadcast.
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import sys
 import time
@@ -21,7 +26,12 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang._compile import build_library, build_runtime  # noqa: E402
+from mrlang._compile import (  # noqa: E402
+    TARGETS,
+    build_library,
+    build_runtime,
+    host_target,
+)
 from mrlang._epg import CAPACITIES, DERIVATIVES, POOL_CAPACITIES, epg_form  # noqa: E402
 from mrlang._linop import form  # noqa: E402
 
@@ -270,7 +280,7 @@ def catalog() -> list[mr.LinearOperator]:
         for lead in ((), (2,), (2, 2)):
             for axis in range(ndim):
                 ramp = torch.ones(2, *(1,) * (ndim - 1 - axis), dtype=torch.complex64)
-                ops.append(_Ramp(ramp, (*lead, *(2,) * ndim)))
+                add(_Ramp(ramp, (*lead, *(2,) * ndim)))
     # Toeplitz normal operators (non-Cartesian A^H A without gridding), a
     # frequency set at a time: a linear phase, FFT at the image's size, the
     # set's part of the transfer function, inverse FFT, the phase taken off;
@@ -322,6 +332,29 @@ def catalog() -> list[mr.LinearOperator]:
                 for storage in (None, torch.bfloat16):
                     C = mr.Coils(c(2, 2, *small), (2, *small), storage=storage)
                     ops.append(C.H @ Ps.H @ Fs.H @ Ks @ Fs @ Ps @ C)
+    # The Toeplitz normal as one zero-filled convolution (NUFFT._zero_filled,
+    # toeplitz="lines"): zeros after the image, a transform that is not
+    # centred, the real function, back, crop.  The form the line-transform
+    # kernels are generated from; this is its plain lowering.
+    from mrlang._linop import Pad
+
+    for ndim in (2, 3):
+        small, big = (2,) * ndim, (4,) * ndim
+        for lead in ((), (2,)):
+            Z = Pad((*lead, *small), (*lead, *big), corner=True)
+            F = mr.FFT(
+                (*lead, *big),
+                axes=tuple(range(len(lead), len(lead) + ndim)),
+                centred=False,
+            )
+            for kept in (None, torch.bfloat16):
+                K = mr.Diagonal(r(*big), (*lead, *big), storage=kept)
+                N = Z.H @ F.H @ K @ F @ Z
+                ops.append(N)
+                if lead:
+                    for storage in (None, torch.bfloat16):
+                        C = mr.Coils(c(2, *small), small, storage=storage)
+                        ops.append(C.H @ N @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
     # kernel's transform, the inverse FFT; and the normal operator.
     for ndim in (1, 2, 3):
@@ -377,7 +410,9 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
         sizes = (0,) if kind == "cpu" else sizes
         for wrt in sets:
             for b1 in (True,) if group or 2 in wrt else (False, True):
-                for phased in (True,) if group.startswith("p") else (False, True):
+                for phased in (
+                    (True,) if group.startswith(("p", "flow")) else (False, True)
+                ):
                     for projected in (False, True):
                         for capacity in sizes:
                             form_ = epg_form(
@@ -398,10 +433,11 @@ def both_parities(ops, dtype=torch.complex64) -> list[tuple[str, bool]]:
     ]
 
 
-def build(stem: str, kind: str, forms, out: pathlib.Path) -> None:
+def build(stem: str, kind: str, forms, out: pathlib.Path, target) -> None:
     t = time.perf_counter()
-    symbols = build_library(forms, kind, out / f"{stem}_{kind}.so")
-    built = sorted(out.glob(f"{stem}_{kind}*.so"))
+    path = out / f"{stem}_{kind}{target.suffix}"
+    symbols = build_library(forms, kind, path, target=target)
+    built = sorted(out.glob(f"{stem}_{kind}*{target.suffix}"))
     sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
     print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
 
@@ -411,26 +447,33 @@ def main() -> None:
 
     ``--double`` builds the same catalog computing in double precision,
     as ``kernels64_*`` (an opt-in: mrlang ships and defaults to single)."""
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    double = "--double" in sys.argv[1:]
-    out = (
-        pathlib.Path(args[0]) if args else pathlib.Path(mr.__file__).parent / "_kernels"
-    )
+    parser = argparse.ArgumentParser(description="Build mrlang's libraries.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    parser.add_argument("--double", action="store_true")
+    parser.add_argument("--models", action="store_true")
+    parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
+    args = parser.parse_args()
+    target = TARGETS[args.target]
+    out = args.out or pathlib.Path(mr.__file__).parent / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
-    if double:
+    # CUDA is built for x86-64 Linux only so far.
+    kinds = ("cpu", "cuda") if target.name == "linux-x86_64" else ("cpu",)
+    if args.double:
         forms = both_parities(catalog(), torch.complex128)
-        for kind in ("cpu", "cuda"):
-            build("kernels64", kind, forms, out)
+        for kind in kinds:
+            build("kernels64", kind, forms, out, target)
         return
+    # The runtime first: on Windows the kernels link against its import library.
+    for kind in kinds:
+        build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
     linear = both_parities(model_catalog())
-    for kind in ("cpu", "cuda"):
-        build("models", kind, linear + epg_forms(kind), out)
-    if "--models" in sys.argv[1:]:
+    for kind in kinds:
+        build("models", kind, linear + epg_forms(kind), out, target)
+    if args.models:
         return
     forms = both_parities(catalog())
-    for kind in ("cpu", "cuda"):
-        build_runtime(kind, out / f"runtime_{kind}.so")
-        build("kernels", kind, forms, out)
+    for kind in kinds:
+        build("kernels", kind, forms, out, target)
 
 
 if __name__ == "__main__":

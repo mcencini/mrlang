@@ -46,10 +46,64 @@ arrays of that size.
 - The image stays where it is. A patch over the edge of the shifted grid is read around
   the edge, so nothing the size of the volume is copied.
 - Two streams: the next patches go up and the last come down while the network runs.
-- `batch="auto"` measures the first pass and fits the rest to the free memory less the
-  headroom, up to 4. A pass that does not fit is split.
+- `batch`, `graphs` and `channels_last` are `"auto"`: the first passes over patches of a
+  shape are timed, one change is tried at a time, and one that needs more memory is kept
+  only if it is a tenth faster. A pass that does not fit the memory is split.
 - In training, only the image is kept, and each patch runs again for its gradient, so a
   volume takes the memory of one pass.
+
+## Measured
+
+RTX 4060 laptop, PyTorch 2.14.1, bfloat16, medians. "UNet" is `mr.nets.UNet` with 32 to
+256 channels; peaks are PyTorch's, above what was held before. Differences under about
+10 % are within the variation between runs.
+
+A group norm with scale, shift and SiLU, 64 channels of 64^3: 3.1 ms and 128 MiB in
+PyTorch, 0.8 ms and 32 MiB fused; with its gradient 6.1 ms and 224 MiB against 1.9 ms and
+64 MiB. A convolution there takes 3 to 4 ms.
+
+What a CUDA graph changes, one pass:
+
+| Network | Patches | From Python | From a graph | The graph holds |
+|---|---|---|---|---|
+| 2-D UNet | 1 x 64^2 | 12.0 ms | 1.1 ms | 26 MiB |
+| 3-D UNet | 1 x 16^3 | 13.5 ms | 1.6 ms | 24 MiB |
+| 3-D UNet | 1 x 32^3 | 11.1 ms | 3.3 ms | 46 MiB |
+| 3-D UNet | 4 x 32^3 | 13.8 ms | 10.6 ms | 124 MiB |
+| 3-D UNet | 1 x 64^3 | 22.0 ms | 21.8 ms | 228 MiB |
+| DRUNet | 1 x 64^3 | 112 ms | 108 ms | 290 MiB |
+
+About 11 ms of a pass of the UNet are Python launching some hundred kernels. A graph, or
+more patches at once, hides them where the kernels themselves take less; elsewhere neither
+does anything. The solver loops do not record: conjugate gradients gave wrong numbers from
+a graph and ADMM an error, since they read values back while they run.
+
+A volume of 192^3 from host memory, 3-D UNet, patches of 64^3:
+
+| | Time | Peak |
+|---|---|---|
+| 1 patch per pass | 0.68 to 0.73 s | 186 MiB |
+| 4 patches per pass | 0.67 to 0.69 s | 744 MiB |
+| not fused, 1 per pass | 1.07 s | 214 MiB |
+| DRUNet, 1 per pass | 3.1 to 3.5 s | 215 MiB |
+
+Channels last, DRUNet is 15 % faster (109 to 93 ms a patch of 64^3) in 30 % less memory;
+the UNet is 10 % slower.
+
+Forward and backward through 128^3, 3-D UNet: 1.27 s in 473 MiB with patches run again,
+0.78 s in 2693 MiB with everything recorded, and 0.95 s in 6627 MiB recorded and not fused.
+
+WCRR's energy and gradient over 192^3 took 1.16 s and 2.8 GiB with PyTorch's convolutions.
+
+### Not measured yet
+
+At commit 89e1313 or later, from `src` with `PYTHONPATH=.`:
+
+- `python -m pytest -q tests/test_denoiser.py tests/test_pretrained_nets.py`: the timed
+  choices, and WCRR's kernel on a card. Its arithmetic was checked on a CPU, by running
+  the kernel's source thread by thread: 3e-7 from PyTorch.
+- `python tests/bench_denoiser.py volume`: whether the timed choices are the fastest.
+- `python tests/bench_denoiser.py learned`: WCRR's kernel against the 1.16 s above.
 
 ## Limits
 
@@ -62,6 +116,10 @@ arrays of that size.
 - `mr.Unrolled` takes the ISTA, FISTA and ADMM steps, not `mr.IRGNMBlock`.
 - `mr.nmapg` runs in Python: each iteration is a network and a normal operator. It
   treats a stack as one problem, and has no forward mode.
+
+- Seen twice in about 20 runs on the card: `RuntimeError: unordered_map::at` from
+  PyTorch 2.14.1's autograd engine, in a gradient with `recompute=False, fuse=False`. None
+  of the compiled steps here ran in that call. The cause is not known.
 
 ## Weights
 

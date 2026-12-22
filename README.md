@@ -2,34 +2,17 @@
 
 A domain-specific language for MRI reconstruction, embedded in Python and MATLAB.
 
-Built on the **PyTorch C++ frontend (libtorch)**.
+Research use only. MRLang is not a medical device.
+
+Kernels are compiled ahead of time with MLIR; see [src/README.md](src/README.md).
 
 > **Status**: Early design phase — see [AGENT.md](AGENT.md) for the full design
 > document, development roadmap (Section 10), and open questions (Section 7).
 
 ## Installation
 
-**Prerequisites:** Install [PyTorch](https://pytorch.org/get-started/locally/) first, choosing the variant appropriate for your system (CPU-only, CUDA, ROCm, etc.):
-
-```bash
-# Example: CPU-only
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-# Example: CUDA 12.1
-pip install torch --index-url https://download.pytorch.org/whl/cu121
-```
-
-Then install mrlang (build isolation must be disabled so CMake can find the
-pre-installed libtorch):
-
-```bash
-pip install "scikit-build-core>=0.10" "pybind11>=2.12"
-pip install --no-build-isolation mrlang
-```
-
-For development:
-
-```bash
-pip install "scikit-build-core>=0.10" "pybind11>=2.12"
-pip install --no-build-isolation -e ".[dev]"
-```
+There is no release yet. The `wheels` workflow builds a wheel per platform
+(Linux x86-64 and ARM64, macOS on Apple silicon, Windows x86-64); download the
+one for your machine and `pip install` it. PyTorch is the only dependency and
+no compiler is needed. NVIDIA cards are supported on Linux x86-64 so far.
+See [docs/design/packaging.md](docs/design/packaging.md).
