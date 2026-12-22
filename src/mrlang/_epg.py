@@ -237,6 +237,8 @@ class Tables:
     links: Links | None = None
     #: With flow: what one order winds, in rad/m.
     winding: float = 0.0
+    #: How far off resonance each shape is played, in Hz.
+    offsets: tuple[float, ...] = (0.0,)
 
     def __post_init__(self) -> None:
         self._on: dict = {}
@@ -619,6 +621,7 @@ def _tables(
         lengths,
         links,
         flow or 0.0,
+        tuple(s.offset_hz for s in shapes) or (0.0,),
     )
 
 
@@ -948,10 +951,12 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     step = max(64, POOLED[device.type] // bytes_each // 64 * 64)
     if formed:
         step = signal.shape[-1]
-    lines = torch.zeros((2, signal.shape[-1]), device=device)
+    lines = torch.zeros((2 * len(tables.offsets), signal.shape[-1]), device=device)
     if bound:
         b0 = tissue.get("B0")
-        lines = absorption(lines[0] if b0 is None else b0, t2)
+        b0 = lines[0] if b0 is None else b0
+        read = {f: absorption(b0 - f, t2) for f in set(tables.offsets)}
+        lines = torch.cat([read[f] for f in tables.offsets])
     for v in range(0, signal.shape[-1], step):
         c = slice(v, min(v + step, signal.shape[-1]))
         some = {k: t[c] for k, t in tissue.items() if t is not None}

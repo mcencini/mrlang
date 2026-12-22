@@ -1613,8 +1613,10 @@ void Emitter::run(Value voxelStart) {
         // exp(-c (flip b1)^2 g(b0)); an inversion saturates nothing.
         Value power = m.select(flag(flags, FIXED), m.cst(0.0), m.splat(value(9)));
         Value flip = m.splat(value(1)), angle = m.mul(flip, b1);
-        Value line = gather(op.getAbsorption(), {m.index(0)});
-        Value slope = gather(op.getAbsorption(), {m.index(1)});
+        // Where on the lineshape a pulse is played goes with its shape.
+        Value at = m.imul(asIndex(table(op.getPulseInts(), i, 5)), m.index(2));
+        Value line = gather(op.getAbsorption(), {at});
+        Value slope = gather(op.getAbsorption(), {m.iadd(at, m.index(1))});
         Value deposit = m.mul(power, m.mul(angle, angle));
         Value kept = m.expAndExpm1(m.neg(m.mul(deposit, line))).first;
         set(absorb, kept, 0);

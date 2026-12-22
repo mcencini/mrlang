@@ -10,7 +10,7 @@ import re
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _epg
+from mrlang import _epg, _transition
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 BOUNDS = {"T1": (100.0, 4000.0), "T2": (5.0, 500.0), "B1": (0.3, 2.0)}
@@ -758,6 +758,97 @@ def test_blochsim_gives_the_same_pools(which, sequence):
     got = M._simulate(M.initial(1.0, **{k: maps[k] for k in names}), True)
     for k, name in enumerate(names):
         assert rel(got[:, k], J[:, k]) < 1e-4, name
+
+
+def saturated(offset, slices=1):
+    """A pulse off resonance before every excitation."""
+    pulse, t = HANN.off_resonance(offset), mr.Train()
+    for _ in range(6):
+        t.pulse(math.radians(200), 0.3, pulse).spoil().wait(2e-3)
+        t.pulse(math.radians(15), 0.0, HANN).sample().wait(8e-3).spoil()
+    return mr.EPGSequence(t)
+
+
+@pytest.mark.parametrize("which", ["", "bound", "B and bound"])
+@pytest.mark.parametrize("offset", [400.0, -1500.0])
+def test_blochsim_gives_the_same_saturation_off_resonance(which, offset):
+    blochsim = pytest.importorskip("blochsim")
+    operators = pytest.importorskip("blochsim.operators")
+    if not hasattr(operators, "OffResonancePulse"):
+        pytest.skip("this blochsim has no OffResonancePulse")
+    rf = dict(waveform=HANN.waveform, dwell_s=HANN.dwell_s)
+
+    class Theirs(blochsim.EPGModel):
+        states = 8
+
+        def layout(self):
+            for _ in range(6):
+                yield operators.OffResonancePulse(
+                    math.radians(200), offset_hz=offset, phase_rad=0.3, **rf
+                )
+                yield operators.SpoilTransverse()
+                yield operators.Wait(2e-3)
+                yield operators.Excitation(math.radians(15), **rf)
+                yield operators.Sample()
+                yield operators.Wait(8e-3)
+                yield operators.SpoilTransverse()
+
+    n = 21
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2 + 20, "B1": B1, "B0": torch.linspace(-40, 60, n)}
+    maps |= pools_of_tissue(which, n)
+    want = Theirs()(**maps).reshape(n, -1).T
+    assert rel(saturated(offset)(**maps), want) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_derivatives_by_the_field_where_a_pool_is_saturated_off_resonance(device):
+    n = 19
+    T1, T2, _ = tissue(n)
+    maps = {"T1": T1, "T2": T2, "B0": torch.linspace(-300, 500, n)}
+    maps |= pools_of_tissue("bound", n)
+    maps = {k: v.to(device) for k, v in maps.items()}
+    s = saturated(1500.0)
+    M = s.operator((n,), *maps)
+    J = M._simulate(M.initial(1.0, **maps), True)
+    up, down = (s(**{**maps, "B0": maps["B0"] + d}) for d in (20.0, -20.0))
+    assert rel(J[:, list(maps).index("B0")], (up - down) / 40) < 1e-2
+    flip = torch.tensor(0.5, dtype=torch.float64, requires_grad=True)
+    t = mr.Train().pulse(flip, 0.0, HANN.off_resonance(500.0)).sample()
+    with pytest.raises(NotImplementedError, match="played off"):
+        mr.EPGSequence(t)(**maps)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("flip", [90.0, 300.0])
+def test_a_rectangle_off_resonance_follows_rabi(device, flip):
+    offsets, seconds = (0.0, 300.0, -300.0, 4e3), 2e-3
+    shape = mr.PulseShape(torch.ones(2000), seconds / 2000)
+    nutation = math.radians(flip) / seconds
+    for f in offsets:
+        t = mr.Train().pulse(math.radians(flip), 0.0, shape.off_resonance(f))
+        t.spoil().pulse(math.pi / 2, 0.0).sample()  # reads what is left along z
+        left = mr.EPGSequence(t)(torch.tensor([1e9], device=device), 1e9)
+        turned = math.hypot(nutation, 2 * math.pi * f)
+        want = 1 - 2 * (nutation / turned * math.sin(turned * seconds / 2)) ** 2
+        assert float(left.abs()) == pytest.approx(abs(want), abs=2e-4)
+
+
+def test_a_selective_pulse_off_resonance_selects_another_slice():
+    shape = mr.PulseShape.sinc(2.0, 6.0)
+    beside = shape.off_resonance(1.5 * shape.bandwidth_hz)
+    assert beside is shape.off_resonance(1.5 * shape.bandwidth_hz)
+    assert shape.off_resonance(0.0) is shape
+    x = torch.linspace(-1, 1, 21, dtype=torch.float64)
+    here = _transition.transition_table(shape, x)
+    there = _transition.transition_table(beside, x - 1.5)
+    # Up to the phase that the slice gradient leaves, which goes with x.
+    for part in (0, 2, 4, 6):
+        a, b = (
+            torch.view_as_complex(t[..., part : part + 2].contiguous())
+            for t in (here, there)
+        )
+        assert rel(b.abs(), a.abs()) < 1e-2  # turns come between samples
 
 
 @pytest.mark.parametrize("device", DEVICES)

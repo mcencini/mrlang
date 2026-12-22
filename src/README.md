@@ -202,7 +202,8 @@ the gradient's start, and the signal is differentiable by both numbers.
 More pools of a voxel take part when they are named: `poolB_fraction`,
 `poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
 recorded with the free water, and `bound_fraction`, `bound_exchange` and
-`bound_T1` for a semisolid one that pulses saturate. Names and units are
+`bound_T1` for a semisolid one that pulses saturate, also off resonance
+(`shape.off_resonance(1500.0)` in `Train.pulse`). Names and units are
 BlochSim's.
 
 A pulse with an envelope is simulated as what that envelope does across the

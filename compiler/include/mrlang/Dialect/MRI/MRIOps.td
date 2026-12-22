@@ -267,7 +267,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `m x m` complex operator on the transverse ones; then the same again
     for each derivative listed as 7 and 8.  Row 0 is the state at rest, as
     regrowth.  `pulse_ints[i, 6]` and `sample_ints[j, 3]` are the rows of
-    their intervals.  `absorption[0:2, voxel]` is the semisolid pool's
+    their intervals.  `absorption[2 * shape + (0:2), voxel]` is the semisolid pool's
     lineshape at the pulse and its derivative by B0, and
     `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
 

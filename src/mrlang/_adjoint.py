@@ -383,6 +383,14 @@ def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
         )
     if "bound_T2" in names:
         raise ValueError("bound_T2 sizes one lineshape for all voxels: no derivative")
+    if "bound_fraction" in tissue and any(
+        e[0] == "pulse" and e[3] is not None and e[3].offset_hz
+        for e in sequence.train().events
+    ):
+        raise NotImplementedError(
+            "derivatives by the sequence for a semisolid pool and pulses played "
+            "off resonance"
+        )
     properties = tuple(n for n in (*TISSUE, *POOL_PROPERTIES) if n in tissue)
     maps = [tissue[n].contiguous() for n in properties]
     if sequence.settles:
