@@ -42,6 +42,21 @@ What follows one another is merged into one pass over memory. An ADMM step for
 total variation relaxes, shrinks, updates the dual and prepares the next right-hand
 side in one.
 
+The same sources compiled with `MRLANG_REAL=double` are the module for `complex128`
+(`solvers64_*.so`), loaded when such data first arrives. Low rank and wavelets compute
+in single precision only: in a double solve the loop calls their Python versions.
+Against the loops in Python, on four CPU cores with 256 x 256 `complex128` images and
+a diagonal operator: 20 iterations of cg 25 ms (34), of fista with an L1 norm 24 (43),
+10 of admm with 5 inner ones 36 (96).
+
+Without a tolerance cg goes on after it has converged. Its scalars then underflow, and
+their quotients would let the search direction grow until it is NaN. So a step is zero
+once `|r|^2` or `<p, K p>` is below 1e-31 (1e-292 in double precision).
+
+The Python loops remain for devices without a module and as what the C++ ones are
+tested against. `src/tests/card_on_host` compiles `runtime/cuda/solvers.cu` for the
+CPU, one thread for each of a card's, so its logic is tested without one.
+
 The low-rank step (`runtime/low_rank.h`) is one template too, over the number type.
 On a card a thread block works on one image block. On the CPU the number is a vector
 register with one value of each of 4 to 16 image blocks (`runtime/common/lanes.h`),

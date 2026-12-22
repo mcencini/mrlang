@@ -48,6 +48,17 @@ def _native(op: LinearOperator) -> bool:
     return getattr(op, "_native", False)
 
 
+def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
+    if (
+        dtype != torch.complex64
+        and _native(op)
+        and not getattr(op, "_any_precision", False)
+    ):
+        raise NotImplementedError(
+            "the non-uniform FFT and PyTorch operators run in single precision only"
+        )
+
+
 def _plan(
     op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
@@ -268,12 +279,8 @@ def _run(
     plan = _plan(op, x.device, dtype)
     x = x.to(dtype).contiguous()
     if any(_native(s.op) for s in plan.steps):
-        if dtype != torch.complex64 and not all(
-            getattr(s.op, "_any_precision", False) for s in plan.steps if _native(s.op)
-        ):
-            raise NotImplementedError(
-                "the non-uniform FFT and PyTorch operators run in single precision only"
-            )
+        for step in plan.steps:
+            _check_precision(step.op, dtype)
         from ._algebra import _owns_result, _Scale
 
         last = plan.steps[-1]

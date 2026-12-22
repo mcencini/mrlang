@@ -121,8 +121,8 @@ widened in the kernel. The NUFFT is single precision only so far.
 ## Solvers and user operators
 
 `mr.cg`, `mr.fista`, `mr.admm` and `mr.max_eig` run on compiled operators with
-in-place vector updates; in single precision the loops themselves are C++, on the
-CPU and on CUDA. They follow BART's algorithms and defaults, and are differentiable
+in-place vector updates; the loops themselves are C++, on the CPU and on CUDA, in
+single and in double precision. They follow BART's algorithms and defaults, and are differentiable
 by implicit rules. `mr.ISTBlock`, `mr.FISTABlock` and `mr.ADMMBlock` are single steps
 as torch modules, for unrolled networks. See `docs/design/solvers.md`; the
 differences from BART are listed in `docs/design/memory-and-streams.md`.
