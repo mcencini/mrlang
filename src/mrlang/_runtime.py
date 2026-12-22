@@ -199,6 +199,33 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
     return _LOW_RANK[kind]
 
 
+_SOLVERS: dict[str, ctypes.CDLL | None] = {}
+
+
+def solver_library(kind: str) -> ctypes.CDLL | None:
+    """The iterative solvers in C++ (runtime/solvers.h), or None where the
+    module is not built."""
+    if kind not in _SOLVERS:
+        lib = None
+        path = _file("solvers", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload(
+                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                    "GNU OpenMP (libgomp)",
+                )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            i64, f64, ptr = ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
+            fn = getattr(lib, f"mrlang_{kind}_cg")
+            fn.restype = i64
+            fn.argtypes = [ptr, i64, ctypes.c_int, f64, f64, i64, i64]
+            fn.argtypes += [ctypes.c_int] if kind == "cpu" else [ptr, ptr]
+            if kind == "cuda":
+                lib.mrlang_cuda_solver_reads.restype = i64
+        _SOLVERS[kind] = lib
+    return _SOLVERS[kind]
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
     one pool serves both and torch.set_num_threads governs it.  Where PyTorch
