@@ -36,7 +36,7 @@ takes one that acts on the image; `mr.admm` takes one or several of any kind.
 | `L2(weight)` | `weight / 2 * norm(x)^2` |
 | `Wavelet(axes, weight, ...)` | L1 of the wavelet coefficients |
 | `TotalVariation(axes, weight, ...)` | L1 of the gradient magnitude |
-| `LocallyLowRank(axes, weight, ...)` | singular values of image blocks |
+| `LocallyLowRank(axes, weight, ...)` | singular values of image blocks, weight scaled by block size as in BART |
 | `NonNegative()` | real and imaginary parts at least zero |
 | `ImplicitPrior(denoiser, sigma)` | a denoiser as the proximal step |
 
@@ -137,8 +137,14 @@ model is an external step, not yet an op the compiler rewrites around.
 
 `mr.Wavelet(shape, axes, levels, wavelet)` is a compiled orthogonal periodic wavelet
 transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
-of the locally-low-rank prior for an image series, which is PyTorch code for
-now; `mr.Grad` (total variation) is compiled.
+of the locally-low-rank prior for an image series; `mr.Gradient` (total
+variation) is compiled too.
+
+`tools/build_low_rank.py` builds the module behind `LocallyLowRank` and
+`low_rank_threshold` (same toolchain as the NUFFT). It shrinks every block in
+the image's own storage, so the prior needs no extra memory: matrices with a
+shorter side up to 48 on CUDA and up to 8 on the CPU. Larger ones, gradients
+and double precision go through `torch.linalg.eigh`, 256 blocks at a time.
 
 ## Temporal basis
 

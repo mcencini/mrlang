@@ -212,6 +212,7 @@ def test_low_rank_threshold_matches_the_singular_value_decomposition():
 def test_low_rank_threshold_in_groups_of_blocks(device, monkeypatch):
     x = cplx(5, 32, 24).to(device)
     before = x.clone()
+    monkeypatch.setattr("mrlang._priors._COMPILED_UP_TO", {})
     whole = mr.low_rank_threshold(x, 1.5, block=8)
     monkeypatch.setattr("mrlang._priors._BLOCKS_AT_ONCE", 5)  # 12 blocks: 5, 5, 2
     assert rel(mr.low_rank_threshold(x, 1.5, block=8), whole) < 1e-6
@@ -224,8 +225,45 @@ def test_low_rank_threshold_in_groups_of_blocks(device, monkeypatch):
     assert torch.isfinite(y.grad).all()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "shape, axes, joint, block",
+    [
+        ((5, 32, 24), (-2, -1), None, 8),
+        ((1, 16, 16), (-2, -1), None, 8),
+        ((2, 3, 8, 12, 4), (-3, -2, -1), (1,), 4),  # one axis independent
+        ((16, 24, 7), (0, 1), None, 4),  # the joint axis last
+        ((60, 8, 12), (-2, -1), None, 2),  # more frames than voxels
+        ((47, 16, 24), (-2, -1), None, 8),  # odd, near the largest
+        ((3, 4, 8, 8), (-2, -1), (0, 1), 8),  # two joint axes
+        ((6, 40), (-1,), None, 8),
+    ],
+)
+def test_compiled_low_rank_matches_eigh(device, shape, axes, joint, block, monkeypatch):
+    from mrlang import _priors
+
+    if _priors.low_rank_library(device) is None:
+        pytest.skip("the module is not built: tools/build_low_rank.py")
+    monkeypatch.setattr(_priors, "_COMPILED_UP_TO", {"cpu": 48, "cuda": 48})
+    x = cplx(*shape).to(device)
+    x[..., : shape[-1] // 2] *= 30  # singular values far apart
+    shifts = [3, 1, 2][: len(axes)]
+    back = [-s for s in shifts]
+    for t in (0.0001, 2.0, 60.0, 1e4):
+        rolled = torch.roll(x, back, axes).to(torch.complex128)
+        want = mr.low_rank_threshold(rolled, t, block, axes, joint)
+        want = torch.roll(want, shifts, axes)
+        out = x.clone()
+        assert _priors._shrink_in_place(out, t, block, axes, joint, shifts)
+        assert float((out - want).norm() / x.norm()) < 5e-6
+    shared = x[:1].expand(16, *shape[1:])  # entries share memory: refused
+    assert not _priors._shrink_in_place(shared, 1.0, block, axes, joint)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_low_rank_threshold_workspace_does_not_grow_with_the_image():
+def test_low_rank_threshold_workspace_does_not_grow_with_the_image(monkeypatch):
+    monkeypatch.setattr("mrlang._priors._COMPILED_UP_TO", {})
+
     def extra(n):
         x = torch.randn(5, n, n, dtype=torch.complex64, device="cuda")
         torch.cuda.reset_peak_memory_stats()
