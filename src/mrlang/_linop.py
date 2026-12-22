@@ -791,6 +791,9 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
         ):
             from ._algebra import total
 
+            if hasattr(fs[i], "_around"):  # streamed: one operator, not a sum
+                inner = fs[i]._around(fs[i - 1], fs[i + 1])
+                return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
             inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
             inner._sets = True
             return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
