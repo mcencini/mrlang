@@ -179,8 +179,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       return;
     bool coils = rank == image + 1;
     bool rows = static_cast<bool>(mix);
-    if (image != d + (rows ? 1 : 0))
+    // One more axis in front of the image's: items (frames, contrasts)
+    // that go through one after the other, each with its own weights where
+    // a weight has that axis.
+    if (image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
       return;
+    bool items = image == d + (rows ? 1 : 0) + 1;
     if (rows && mix.getAxis() != rank - d - 1)
       return;
     unsigned lead = rank - d;
@@ -467,6 +471,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tconst size_t B = " << (d == 3 ? "(size_t)r.P[0] * r.P[1] * r.n[2]" : "A") << ";\n"
        << "\tconst size_t coils = " << (coils ? "(size_t)" + small[0] : std::string("1")) << ";\n"
        << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - 1] : std::string("1")) << ";\n"
+       << "\tconst size_t items = "
+       << (items ? "(size_t)" + small[coils ? 1 : 0] : std::string("1")) << ";\n"
        << "\tcudaStream_t s = stream();\n\n";
     // The kernels index a weight by the place in the grid: its axes along
     // the transformed ones must be whole (not of size one, broadcast).
@@ -492,7 +498,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tr.scale = 1.f / (float)W;\n\tr.count = (unsigned)count;\n"
        << "\tr.apart = B;\n\n";
     if (coils)
-      os << "\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count, s))\n\t\treturn 3;\n\n";
+      os << "\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count * items, s))\n\t\treturn 3;\n\n";
 
     // Where the weights of one coil and one coefficient start: a weight's
     // axes before the transformed ones are the last of the data's, and one
@@ -504,16 +510,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       for (unsigned k = 0; k < before; ++k) {
         unsigned axis = lead - before + k; // of the data
         bool isCoil = coils && axis == 0;
-        if (!isCoil && !perRow)
+        bool isItem = items && axis == (coils ? 1u : 0u);
+        if (!isCoil && !isItem && !perRow)
           continue;
         os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
-           << (isCoil ? "c" : "b") << ") * t" << p.arg << "_" << k;
+           << (isCoil ? "c" : isItem ? "f" : "b") << ") * t" << p.arg << "_" << k;
       }
       os << ";\n";
     };
-    os << "\tbool ok = true;\n\n\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
+    os << "\tbool ok = true;\n\n\tfor (size_t f = 0; ok && (f < items); f++)\n"
+       << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.src = src + b * V;\n"
+       << "\t\t\tr.src = src + (f * count + b) * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
@@ -540,7 +548,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << " + o" << K.arg << ";\n";
     os << "\t\t\tok = mid(r, s);\n\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.dst = dst + b * V;\n"
+       << "\t\t\tr.dst = dst + (f * count + b) * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {
