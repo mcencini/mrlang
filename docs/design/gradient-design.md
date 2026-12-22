@@ -479,24 +479,47 @@ transform of a 2-D pattern (an ellipse, or any `target`) read along the
 excitation k-space of the gradient and weighted by the length of each step.
 pypulseqpp builds its spiral with its compiled trajectory designer; here the
 gradient comes from `traj_to_grad` on any path, followed by its retrace so
-that nothing is left to rephase.  On a single-shot spiral from the sweep
-(200 mm, matrix 24, 9.94 ms, 3.2 uT at its peak) a 20 degree pulse for a
-60 mm disc leaves, played through `mr.spinors`, 0.32 to 0.36 inside the disc
-(sin 20 degrees is 0.342, the mean 0.339) with one phase to 0.08 rad, and at
-most 0.03 outside (0.008 on average).  The flip is exact at the centre of the
-field of view: that is what the pulse's area stands for.
+that nothing is left to rephase.
 
-One sign differs from pypulseqpp.  With pypulseqpp's sign a pattern that is
-not its own mirror image is excited mirrored through the centre, both in
-`mr.spinors` and in pypulseqpp's own simulator (`sim_bloch`), which turn the
-same way: a patch asked for at (+60, +20) mm appears at (-60, -20) mm
-(pypulseqpp 0.0.111, `make_2d_selective_pulse(target=...)` played through
-`sim_bloch`: 0.158 there, 0.021 where it was asked for).  pypulseqpp's tests
-use centred discs, which hide it.  Here the pattern lands where it is asked
-for; for the default ellipse the two pulses are equal to 9e-16, and for any
-other pattern this pulse is pypulseqpp's for the mirrored pattern (tested).
-Which sign a scanner needs depends on the sense its gradients and its
-simulator are defined in, and is for pypulseqpp to settle.
+Three things in it differ from pypulseqpp 0.0.111, because each was a fault
+there; all three are being fixed in pypulseqpp too (its pull request 318).
+A centred disc on a gentle gradient, which is what its tests used, hides
+all of them.
+
+1. **The sign of the transform.**  An off-centre pattern came out mirrored
+   through the centre, in `mr.spinors` and in pypulseqpp's own `sim_bloch`
+   alike: a patch asked for at (+60, +20) mm appeared at (-60, -20) mm
+   (0.158 there, 0.021 where it was asked for).  Only this one-channel
+   formula had it; pypulseqpp's parallel-transmit model has the simulator's
+   sign.
+2. **The scale.**  The pulse was scaled so that its area is the flip, which
+   is the flip at the centre of the field of view.  A pattern that is small
+   or zero there got several times the flip asked for.  Here the scale is
+   fitted: the small-tip response of the shape (the simulator at a tiny
+   flip) against the pattern, by least squares over the grid.
+3. **Half a sample.**  Excitation k-space at a sample was the moment still
+   to come from the sample's start.  Pulse and gradient play through the
+   sample together, so it is the moment from its middle; the difference
+   blurs the pattern where the gradient moves far within one sample.
+
+Measured on a single-shot spiral from the sweep (200 mm, matrix 24, 40 mT/m,
+150 T/m/s, 9.94 ms with its retrace), 20 degrees (sin 20 = 0.342), played
+through `mr.spinors`; the error is the rms distance to the pattern over the
+grid, and the last row is the least-squares design `small_tip`:
+
+| | 60 mm disc at the centre | | | 60 by 50 mm patch at (+50, -30) mm | | |
+| --- | --- | --- | --- | --- | --- | --- |
+| | peak B1 | inside | error | peak B1 | inside | error |
+| as in pypulseqpp 0.0.111 (sign corrected) | 3.2 uT | 0.261 to 0.375 | 0.0148 | 82.5 uT | 0.118 to 1.000 | 0.397 |
+| k-space from the middle of the samples | 3.2 | 0.316 to 0.375 | 0.0113 | 95.0 | 0.088 to 1.000 | 0.431 |
+| and the scale fitted: `selective_2d` | 3.2 | 0.316 to 0.375 | 0.0113 | 2.8 | 0.241 to 0.366 | 0.0184 |
+| `small_tip` | 3.5 | 0.315 to 0.376 | 0.0094 | 4.2 | 0.263 to 0.373 | 0.0116 |
+
+With the scale fitted but k-space from the start of the samples the patch
+has an error of 0.036.  The closed formula takes 0.03 s and `small_tip`
+0.2 to 0.5 s; far from the centre under a fast gradient the formula is the
+less exact of the two, because it cannot account for what the gradient
+turns within a sample.
 
 ### Pulses designed against maps: `small_tip`, `rf_shim`, `spokes`, `large_tip`
 
@@ -555,8 +578,7 @@ of 60 by 50 mm centred at (+30, -20) mm, played through `mr.spinors`
 | 4 channels, phase free | 9.73 uT | 0.298 to 0.380 | 0.045 | 3.6 s |
 | 4 channels, off-resonance, ridge 30 | 1.47 uT | 0.272 to 0.382 | 0.063 | 0.3 s |
 
-The closed formula of `selective_2d` cannot do this patch at all, since it
-scales the pulse by its area, which is the flip at the centre.  Leaving the
+Leaving the
 phase free triples the peak here unless a ridge holds it, as in pypulseqpp
 (9.9 uT).  A step costs two plays of the pulse over all positions; on four
 cores the design takes about twice pypulseqpp's compiled sum (0.2 against
