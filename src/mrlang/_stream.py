@@ -50,9 +50,11 @@ from ._linop import (
 
 HEADROOM = 0.2  # the share of free memory that is never planned for
 #: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
-#: runs in slabs of about SLAB_TARGET even when it would fit whole.  From one
-#: set of measurements on an RTX 4060; to be refined per device.
-WHOLE_UP_TO = 64 << 20
+#: runs in slabs of about SLAB_TARGET even when it would fit whole.  Measured
+#: on an RTX 4060: whole is faster at 25 MiB (32 x 320^2), slabs are faster
+#: at 96 MiB (48 x 512^2) and level in time at 54 and 64 MiB (3-D Toeplitz
+#: sets, 8 x 96^3 and 8 x 4 x 64^3) for well under two thirds of the memory.
+WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
 
 
@@ -320,6 +322,10 @@ def _restrict(f: LinearOperator, present: bool):
     if not present:
         return None
     if isinstance(f, FFT) and 0 not in f.axes:
+        # The slabs' transforms share the phase weights of an odd size (they
+        # do not span the leading axis), so that a transform and its adjoint
+        # in one slab pass one array, as in the whole operator's kernel.
+        f.__dict__.setdefault("_phase_cache", {})
         return True, lambda n, take, f=f: _clone(
             f, ishape=(n, *f.ishape[1:]), oshape=(n, *f.oshape[1:])
         )
@@ -487,6 +493,12 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     # A fused slab kernel keeps one temporary; two arrays are live between
     # the steps of one that is not fused.  Two is the safe count.
     each = 2 * per + staged
+    # Maps a slab inflates from k-space kernels (CoilKernels).
+    made = {}
+    for f in split.core:
+        f = f.op if isinstance(f, _Adjoint) else f
+        made[id(f)] = getattr(f, "_inflated_bytes", 0)
+    each += sum(made.values())
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
     elif each * split.count <= budget and (
@@ -731,6 +743,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
             pin_memory=bool(cuda and home.type == "cpu"),
         )
     acc = None
+    calls = kept["calls"] = kept.get("calls", 0) + 1
     pending: list = []  # slabs on their way back to the host
     if two:
         stage(order[0])
@@ -747,7 +760,12 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
             xin = stage_x[buf][: b - a] if stage_x is not None else x[a:b]
         else:
             xin = x
-        piece = run_whole(slab_op(k), xin)
+        op_k = slab_op(k)
+        for f in op_k._factors():  # maps kept as kernels: this slab's, made now
+            f = f.op if isinstance(f, _Adjoint) else f
+            if hasattr(f, "_inflate"):
+                f._inflate((id(c), calls, k))
+        piece = run_whole(op_k, xin)
         if two:
             released[buf] = torch.cuda.Event()
             released[buf].record(main)

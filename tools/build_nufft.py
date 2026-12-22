@@ -13,8 +13,9 @@ libomp), through a stub naming the entry points it exports
 (runtime/compat/libiomp5md.def); this is bartorch's arrangement
 (cmake/openmp.cmake).
 
-FINUFFT is fetched at the commit bartorch ships, built with DUCC0 as its FFT
-(no FFTW, which is GPL) and with OpenMP, but linked without an OpenMP
+FINUFFT is fetched at the commit bartorch ships, built on its DUCC0 path (no
+FFTW, which is GPL) with the transforms themselves handed to the mrlang runtime
+(runtime/cpu/finufft_fft.h), and with OpenMP, but linked without an OpenMP
 runtime: the calls bind to the runtime PyTorch already has in the process, so
 both share one thread pool.
 
@@ -60,7 +61,8 @@ def fetch(src: pathlib.Path) -> None:
     if not (src / "CMakeLists.txt").is_file():
         src.parent.mkdir(parents=True, exist_ok=True)
         run(["git", "clone", "-q", FINUFFT_URL, src])
-    run(["git", "-C", src, "checkout", "-q", FINUFFT_COMMIT])
+    # -f: undoes share_fft and the CUDA patch of an earlier build.
+    run(["git", "-C", src, "checkout", "-q", "-f", FINUFFT_COMMIT])
 
 
 def ducc_notice(source: pathlib.Path) -> str:
@@ -100,6 +102,7 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
     src = work.parent / "finufft"
     cpm = work.parent / "cpm"
     fetch(src)
+    share_fft(src)
     tools, omp, link_flags, stub = toolchain(target, work)
     system = []
     if target.name == "macos-arm64":
@@ -137,11 +140,12 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
             next(build.glob(f"**/lib{name}.a"))
             for name in ("finufft", "finufft_common", "ducc0")
         ]
+        ducc = next(cpm.glob("ducc0/*/src"))
         obj = build / "mrlang_nufft.o"
         compile_flags = ["-O2", "-std=c++17", "-fvisibility=hidden", *arch.split()]
         compile_flags.append("-DMRLANG_FOREIGN_OPENMP")
         run(
-            [tools["c++"], *compile_flags, f"-I{src / 'include'}"]
+            [tools["c++"], *compile_flags, f"-I{src / 'include'}", f"-I{ducc}"]
             + ["-c", ROOT / "runtime" / "cpu" / "nufft.cpp", "-o", obj]
         )
         dst = out / f"nufft_cpu_{level}{target.suffix}"
@@ -151,6 +155,19 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
         )
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
     ship_licenses(src, cpm, out)
+
+
+def share_fft(src: pathlib.Path) -> None:
+    """Send FINUFFT's transforms to the runtime: its ducc0::c2c calls become
+    those of runtime/cpu/finufft_fft.h.  The only change to its CPU code."""
+    path = src / "src" / "fft.cpp"
+    text = path.read_text()
+    include = '#include "ducc0/fft/fftnd_impl.h"\n'
+    ours = f'#include "{ROOT / "runtime" / "cpu" / "finufft_fft.h"}"\n'
+    if include not in text or text.count("ducc0::c2c(") != 18:
+        sys.exit("finufft/src/fft.cpp is not as expected: cannot share the FFT")
+    text = text.replace(include, ours).replace("ducc0::c2c(", "mrlang_fft::c2c(")
+    path.write_text(text)
 
 
 def main() -> None:
@@ -171,6 +188,8 @@ def main() -> None:
     strip = os.environ.get("STRIP", "strip")
     src = work / "finufft"
     fetch(src)
+    share_fft(src)
+    ducc = None
     for level in target.levels:
         build = work / level
         run(
@@ -195,6 +214,7 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
         )
         run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
+        ducc = ducc or next((work / "cpm").glob("ducc0/*/src"))
         dst = out / f"nufft_cpu_{level}.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
         run(
@@ -207,6 +227,7 @@ def main() -> None:
                 "-fvisibility=hidden",
                 *_level_flags(level),
                 f"-I{src / 'include'}",
+                f"-I{ducc}",
                 ROOT / "runtime" / "cpu" / "nufft.cpp",
                 build / "src" / "libfinufft.a",
                 build / "src" / "common" / "libfinufft_common.a",

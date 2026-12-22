@@ -1,9 +1,8 @@
 # Platform wheels: built here, installed and tested on the platform they are
 # for, where no compiler is used.  See docs/design/packaging.md.
 #
-# The repository is private and macOS and Windows minutes are billed at 10x
-# and 2x, so on a pull request only the Linux x86-64 wheel is built unless the
-# pull request carries the `all-platforms` label.
+# A full run takes many runners, so on a pull request only the Linux x86-64
+# wheel is built unless the pull request carries the `all-platforms` label.
 name: wheels
 
 on:

@@ -22,6 +22,7 @@ using Region = void (*)(void *);
 void (*g_parallel)(Region, void *, unsigned, unsigned) = nullptr;
 int (*g_thread_num)() = nullptr;
 int (*g_num_threads)() = nullptr;
+int (*g_max_threads)() = nullptr;
 
 int threadNum() { return g_thread_num ? g_thread_num() : 0; }
 int numThreads() { return g_num_threads ? g_num_threads() : 1; }
@@ -110,6 +111,12 @@ void mrlang_set_openmp_fork(void *fork_call, void *thread_num, void *num_threads
 }
 
 int mrlang_has_thread_backend(void) { return g_parallel != nullptr; }
+
+void mrlang_set_max_threads(void *max_threads) {
+  g_max_threads = reinterpret_cast<int (*)()>(max_threads);
+}
+
+int mrlang_max_threads(void) { return g_parallel && g_max_threads ? g_max_threads() : 1; }
 
 void mrlang_parallel_for(void (*body)(void *, int64_t, int64_t), void *context, int64_t count) {
   if (count <= 0)

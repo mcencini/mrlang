@@ -30,6 +30,7 @@ from ._algebra import (
     stack,
 )
 from ._apply import MissingKernel
+from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compile import CompileError
 from ._encodings import Sense
 from ._linop import (
@@ -47,7 +48,13 @@ from ._linop import (
 from ._model import SignalModel, gauss_newton, varpro
 from ._nufft import NUFFT
 from ._priors import Wavelet, low_rank_threshold
-from ._runtime import counters, cpu_level, jit_compile_count, threads_attached
+from ._runtime import (
+    counters,
+    cpu_level,
+    fft_library,
+    jit_compile_count,
+    threads_attached,
+)
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._solvers import admm, cg, fista, max_eig, soft_threshold
 from ._stream import memory, pin, release, reserve
@@ -66,7 +73,10 @@ __all__ = [
     "Zero",
     "Diagonal",
     "Sampling",
+    "CoilKernels",
     "Coils",
+    "coil_kernels",
+    "kernels_to_maps",
     "Multiply",
     "FFT",
     "Resize",
@@ -80,6 +90,7 @@ __all__ = [
     "Mix",
     "NUFFT",
     "cpu_level",
+    "fft_library",
     "MissingKernel",
     "CompileError",
     "counters",

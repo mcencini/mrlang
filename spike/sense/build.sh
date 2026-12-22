@@ -55,7 +55,7 @@ done
 #    targets an old glibc and links its C++ library statically, so the result
 #    loads on any Linux from glibc 2.17 on.  Without zig the system clang++ is
 #    used and the library only suits systems as new as the build machine.
-FLAGS="-O3 -fPIC -std=c++17 -I$ROOT/runtime -I$ROOT/third_party/pocketfft"
+FLAGS="-O3 -fPIC -std=c++17 -I$ROOT/runtime -I$ROOT/third_party/ducc0/src"
 "$CLANG" -O3 -march=x86-64-v3 -fPIC -Wno-override-module -c "$OUT/static.ll" -o "$OUT/static.o"
 "$CLANG" -O3 -march=x86-64-v3 -fPIC -Wno-override-module -c "$OUT/dynamic.ll" -o "$OUT/dynamic.o"
 "$CLANG" -O3 -march=x86-64-v3 -fPIC -Wno-override-module -c "$OUT/even.ll" -o "$OUT/even.o"

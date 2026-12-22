@@ -10,6 +10,8 @@
 //
 // with k_j in radians per pixel.  Scaling is left to the caller.
 //
+// The FFT is the runtime's (finufft_fft.h): oneMKL or DUCC0, as chosen at load.
+//
 // Threads are FINUFFT's own OpenMP regions.  The library is linked without
 // an OpenMP runtime and binds to the one the process already has (PyTorch's),
 // so the two share one pool.
@@ -23,6 +25,10 @@
 #include <vector>
 
 #include <finufft.h>
+
+#include "finufft_fft.h"
+
+mrlang_fft::Strided mrlang_fft::strided[2] = {nullptr, nullptr};
 
 // Windows exports what says so; elsewhere, what is visible.
 #ifdef _WIN32
@@ -60,6 +66,13 @@ void __kmpc_dispatch_deinit(void *, int32_t) {}
 MRLANG_EXPORT
 const char *mrlang_cpu_nufft_last_error() { return last_error.c_str(); }
 
+// The runtime's FFT (mrlang_cpu_fft_strided_f32, _f64), which plans run on.
+MRLANG_EXPORT
+void mrlang_cpu_nufft_set_fft(void *f32, void *f64) {
+  mrlang_fft::strided[0] = reinterpret_cast<mrlang_fft::Strided>(f32);
+  mrlang_fft::strided[1] = reinterpret_cast<mrlang_fft::Strided>(f64);
+}
+
 // modes: sizes with x first; kx, ky, kz: `count` coordinates each in radians
 // per pixel (ky, kz may be null below their dimension).
 MRLANG_EXPORT
@@ -68,6 +81,10 @@ void *mrlang_cpu_nufft_create(int dim, const int64_t *modes, int64_t count, cons
                               double upsampling, int threads) {
   if (dim < 1 || dim > 3) {
     last_error = "a non-uniform FFT has one to three dimensions";
+    return nullptr;
+  }
+  if (!mrlang_fft::strided[0]) {
+    last_error = "no FFT was handed over (mrlang_cpu_nufft_set_fft)";
     return nullptr;
   }
   auto *h = new Handle;

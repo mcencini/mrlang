@@ -314,9 +314,9 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
     target = target or host_target()
     rt = _ROOT / "runtime"
     if kind == "cpu":
-        inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'pocketfft'}"]
+        inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'ducc0' / 'src'}"]
         # The other sources in runtime/cpu are modules of their own
-        # (tools/build_nufft.py, tools/build_low_rank.py).
+        # (tools/build_nufft.py, tools/build_modules.py).
         src = [str(rt / "cpu" / name) for name in ("fft.cpp", "threads.cpp")]
         zig = (
             subprocess.run(
@@ -331,9 +331,9 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
         for level in target.levels:
             dst = leveled(out, level)
             tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-            # The FFT (pocketfft) measured 2.3 times slower compiled for
-            # AVX-512 than for AVX2 (512 x 512 transforms, 4 cores), so the
-            # runtime of the AVX-512 level is the AVX2 build.
+            # The FFT compiled in (DUCC0) works on eight floats at most, so
+            # AVX-512 gains it nothing over AVX2 (measured level, 4 cores);
+            # oneMKL, used where present, picks its own instructions.
             level = "x86-64-v3" if level == "x86-64-v4" else level
             flags = ["-O3", "-std=c++17", "-shared", *inc, *src]
             if target.suffix == ".dll":

@@ -26,7 +26,7 @@ dependency outside this table.
 | C library | glibc 2.28 or newer (the OS) | libSystem (the OS) | Universal C Runtime (part of Windows 10+) |
 | C++ library | inside each module | the OS's | inside each module |
 | OpenMP | torch's libgomp | torch's libomp | torch's libiomp5md |
-| FFT, NUFFT | inside the wheel | inside the wheel | inside the wheel |
+| FFT, NUFFT | inside the wheel; torch's oneMKL on Intel | inside the wheel | inside the wheel; the `mkl` extra on Intel |
 
 With an NVIDIA card (Linux x86-64), opened at run time:
 
@@ -79,7 +79,7 @@ library stubs, links them. Differences between platforms:
 - License notices in the wheel follow bartorch's list
   (`pyproject.toml` `license-files` and the end of `cmake/finufft.cmake`):
   FINUFFT's LICENSE and NOTICE, DUCC0's BSD-3-Clause notice, the licenses of
-  the other fetched dependencies, and pocketfft's.
+  the other fetched dependencies, and that of the DUCC0 in `third_party`.
 
 The kernels are not built by cibuildwheel, unlike those packages' libraries:
 they need MLIR 18, which the manylinux images do not have.

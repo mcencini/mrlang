@@ -64,9 +64,10 @@ def main() -> None:
                 # Import libraries (.lib) only serve to link; they stay out.
                 if path.suffix == suffix or path.name.startswith("LICENSE"):
                     shutil.copy(path, kernels / path.name)
+        # The runtime compiles the vendored DUCC0 in (BSD-3-Clause).
         shutil.copy(
-            ROOT / "third_party" / "pocketfft" / "LICENSE.md",
-            kernels / "LICENSE.pocketfft.md",
+            ROOT / "third_party" / "ducc0" / "LICENSE.md",
+            kernels / "LICENSE.ducc0-runtime.md",
         )
         found = {p.name for p in kernels.glob(f"*{suffix}")}
         for stem in (
