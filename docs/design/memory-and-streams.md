@@ -153,4 +153,3 @@ sample reaches (bit mask and prefix counts), transforms only the axes the
 positions vary along, and gathers and scatters inside the coil loop in C; here
 the gather and scatter are PyTorch index calls and the function is stored over
 the whole grid.
-
