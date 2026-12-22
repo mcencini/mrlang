@@ -61,6 +61,26 @@ Three rules follow.
   the same trajectory; the slab size divides the coil count so that the
   library's plan is made once.
 
+## Where each part comes from
+
+Checked against bartorch (`pulserver/bartorch` at f1f90a5) on 2026-12-22,
+after a two-stream ordering bug that bartorch's code already guarded against.
+
+| Part | Reference | State here |
+|---|---|---|
+| Copy stream of the operator's own, two slots, "filled" and "freed" events | `struct bartorch_stage`, `bartorch_cuda_stage_*` in `src/csrc/abi/cuda.c` | Same design. First written without reading it: stream and events were made anew for each application. Now kept per operator, as there. |
+| Own streams wait for what the caller has queued | `bartorch_cuda_wait_for_stream`, `_cuda.ordered` | Was missing (wrong results). Adopted. |
+| Slab walk in alternate directions, reusing the slab the walk before left | `struct slab_walk`, `drive_slabs` in `src/csrc/ops/sense.c` | Adopted. |
+| Slab size is a divisor of the coil count | `slab_size` in `sense.c` | Same rule, for the NUFFT. |
+| Page-locking memory that exists | `bartorch_cuda_host_register` | Adopted through PyTorch's handle to the same call. |
+| Sensitivities folded into the transform | `fold_maps` in `sense.c` | Present (fused kernels; `runtime/cuda/nufft_sense.cu`). |
+| Bounce buffers for pageable host memory | `bartorch_cuda_copy_pageable` | Missing: pageable arrays cross without overlap. |
+| Pages of a host result faulted in while the card works | `bartorch_host_prefault_begin` | Missing. |
+| Budget from free memory with headroom, planner, plan report | none found in bartorch (slab size is a setting there) | Written here. |
+
+The solvers (`_solvers.py`) follow the textbook forms and have not yet been
+compared line by line with BART's `iter/italgos.c`.
+
 ## Not done yet
 
 - PyTorch operators (`TorchOp`) are not split.
@@ -69,5 +89,9 @@ Three rules follow.
 - The two thresholds for small slabs on a card come from one card; they
   should be measured per device.
 - The fixed cost of a slab (about 0.15 ms on the RTX 4060) is mostly Python.
+- Bounce buffers for pageable host memory and prefaulting of host results
+  (both in bartorch, see the table above).
+- Staged weights are assumed not to change: after changing coil maps in
+  place, call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.

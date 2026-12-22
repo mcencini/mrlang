@@ -1181,3 +1181,27 @@ def test_two_streams_wait_for_work_queued_on_the_card():
             first = N(x)
             second = N(x)
         assert rel(first, want) < 1e-5 and rel(second, want) < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("streams", [1, 2])
+@pytest.mark.parametrize("slab", [1, 4, 6, 16])
+def test_slab_walk_back_and_forth(streams, slab):
+    """Applications walk the slabs in alternate directions and reuse the slab
+    of maps the one before left on the card; every one gives the same result,
+    also with a shorter last slab and with a single slab."""
+    g = torch.Generator().manual_seed(108)
+    nc, n = 14, 48
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, n, generator=g) > 0.5).float().cuda()
+    F = mr.FFT((nc, n, n), axes=(1, 2))
+    P = mr.Sampling(mask, (nc, n, n))
+    A_card = P @ F @ mr.Coils(maps.cuda(), (n, n))
+    with mr.memory(slab=slab, streams=streams):
+        A = P @ F @ mr.Coils(mr.pin(maps.clone()), (n, n))
+        N = A.N
+        for i in range(5):
+            x = torch.randn(n, n, dtype=torch.complex64, generator=g).cuda()
+            assert rel(N(x), A_card.N(x)) < 1e-5, i
+            y = A_card(x)
+            assert rel(A(x), y) < 1e-5 and rel(A.H(y), A_card.H(y)) < 1e-5, i
