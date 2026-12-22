@@ -16,6 +16,8 @@ import math
 
 import torch
 
+from ._expm import expm
+
 LETTERS = "BCDE"
 BOUND = ("bound_fraction", "bound_exchange", "bound_T1", "bound_T2")
 FREE = ("fraction", "exchange", "T1", "T2", "shift")
@@ -88,8 +90,7 @@ def _table(tissue, lengths, letters: str, bound: bool) -> torch.Tensor:
     """``(1 + lengths, voxels, entries)``; see ``operators``."""
     tau = lengths.to(tissue["T1"].device, torch.float64)[:, None, None, None]
     A, C, rest = generators(tissue, letters, bound)
-    E = torch.linalg.matrix_exp(A * tau)
-    F = torch.linalg.matrix_exp(C * tau)
+    E, F = expm(A * tau), expm(C * tau)
     grown = rest - (E @ rest[..., None])[..., 0]
     rows = torch.cat([E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)], -1)
     return torch.cat([_line(torch.zeros_like(A), rest, torch.zeros_like(C)), rows])

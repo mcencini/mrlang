@@ -290,6 +290,29 @@ def adjoint_library(kind: str) -> ctypes.CDLL | None:
     return _ADJOINT[kind]
 
 
+_EXPM: dict[str, ctypes.CDLL | None] = {}
+
+
+def expm_library(kind: str) -> ctypes.CDLL | None:
+    """Exponentials of small matrices (runtime/expm.h), or None where the
+    module is not built."""
+    if kind not in _EXPM:
+        lib = None
+        path = _file("expm", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload(
+                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                    "GNU OpenMP (libgomp)",
+                )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            fn = getattr(lib, f"mrlang_{kind}_expm")
+            fn.restype = ctypes.c_int64
+            fn.argtypes = [ctypes.c_void_p] * (1 if kind == "cpu" else 2)
+        _EXPM[kind] = lib
+    return _EXPM[kind]
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
     one pool serves both and torch.set_num_threads governs it.  Where PyTorch

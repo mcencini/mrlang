@@ -1,6 +1,7 @@
 """Build the hand-written modules: the locally-low-rank prior
 (runtime/low_rank.h), wavelets of any size (runtime/wavelet.h) and the solvers
-(runtime/solvers.h).  Each is one small
+(runtime/solvers.h), simulations backwards (runtime/epg_adjoint.h) and matrix
+exponentials (runtime/expm.h).  Each is one small
 library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
 for CUDA.
 
@@ -20,7 +21,7 @@ import sys
 from build_nufft import ROOT, run
 from mrlang._compile import CPU_LEVELS
 
-MODULES = ("low_rank", "solvers", "wavelet", "epg_adjoint")
+MODULES = ("low_rank", "solvers", "wavelet", "epg_adjoint", "expm")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
