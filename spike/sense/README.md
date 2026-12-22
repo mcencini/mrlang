@@ -56,7 +56,7 @@ sizes read at run time.
 
 ## Limits
 
-- CPU only so far; the CUDA build of this model needs a GPU FFT kernel.
+- On CUDA only the size-specialised variant runs (the runtime FFT there does no centering).
 - Single-threaded.
 - The model is written by hand in MLIR; the Python frontend comes next.
 - FFT is pocketfft (BSD-3-Clause), vendored in `third_party/pocketfft`.
