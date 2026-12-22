@@ -11,7 +11,7 @@ import torch
 import mrlang_sense as ms
 
 STATIC = (8, 256, 256)
-SHAPES = [STATIC, (4, 64, 48), (3, 15, 20), (2, 9, 7), (1, 1, 1)]
+SHAPES = [STATIC, (4, 64, 48), (5, 30, 22), (3, 15, 20), (2, 9, 7), (1, 1, 1)]
 DEVICE = "cpu"
 
 
@@ -32,8 +32,8 @@ def on_device(request):
     global DEVICE
     DEVICE = request.getfixturevalue("device") if "device" in request.fixturenames else "cpu"
     shape = request.getfixturevalue("shape") if "shape" in request.fixturenames else STATIC
-    if DEVICE == "cuda" and tuple(shape) != STATIC:
-        pytest.skip("on CUDA only the size the compiler specialised runs so far")
+    if DEVICE == "cuda" and any(n % 2 for n in shape[1:]):
+        pytest.skip("odd sizes do not run on CUDA yet")
     yield
     DEVICE = "cpu"
 
@@ -118,10 +118,31 @@ def test_centering_is_folded_only_when_sizes_are_known():
     ms.normal(x, maps, mask)
     assert ms.fft_counts() == (calls + 2, unfolded)
 
-    x, _, maps, mask = problem((3, 15, 20))
+    x, _, maps, mask = problem((5, 30, 22))  # even, not known at compile time
+    calls, unfolded = ms.fft_counts()
+    ms.normal(x, maps, mask)
+    assert ms.fft_counts() == (calls + 2, unfolded)
+
+    x, _, maps, mask = problem((3, 15, 20))  # odd: the runtime kernel centers
     calls, unfolded = ms.fft_counts()
     ms.normal(x, maps, mask)
     assert ms.fft_counts() == (calls + 2, unfolded + 2)
+
+
+def test_the_three_variants_agree(device):
+    x, y, maps, mask = problem(STATIC, seed=9)
+    results = {}
+    for variant in ("static", "even", "general"):
+        ms.VARIANT = variant
+        try:
+            if DEVICE == "cuda" and variant == "general":
+                continue
+            results[variant] = (ms.forward(x, maps, mask), ms.adjoint(y, maps, mask), ms.normal(x, maps, mask))
+        finally:
+            ms.VARIANT = None
+    for variant, got in results.items():
+        for a, b in zip(got, results["static"]):
+            assert rel(a, b) < 2e-6, variant
 
 
 def test_cuda_plan_is_what_the_compiler_promised(device):

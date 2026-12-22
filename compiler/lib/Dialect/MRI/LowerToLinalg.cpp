@@ -11,9 +11,11 @@
 #include "mrlang/Dialect/MRI/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Complex/IR/Complex.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -163,13 +165,14 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
 
 /// x[i..] * factor * (-1)^(sum of the indices along `axes`): the modulation
 /// that turns a plain FFT into a centered one when every transformed size is
-/// even.  An element-wise pass, so it fuses with its neighbours.
+/// even.  An element-wise pass, so it fuses with its neighbours.  `factor`
+/// is a scalar computed outside the pass.
 Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
-                    double factor) {
+                    Value factor) {
   auto type = cast<RankedTensorType>(x.value.getType());
   Type elem = type.getElementType();
-  Type real = realTypeOf(elem);
   unsigned rank = type.getRank();
+  Value negated = b.create<arith::NegFOp>(loc, factor);
   Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
   SmallVector<AffineMap> maps(2, b.getMultiDimIdentityMap(rank));
   SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
@@ -190,53 +193,86 @@ Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
             nb.create<arith::CmpIOp>(
                 l, arith::CmpIPredicate::eq, bit,
                 nb.create<arith::ConstantOp>(l, nb.getI32IntegerAttr(0))),
-            nb.create<arith::ConstantOp>(l, nb.getFloatAttr(real, factor)),
-            nb.create<arith::ConstantOp>(l, nb.getFloatAttr(real, -factor)));
+            factor, negated);
         nb.create<linalg::YieldOp>(
             l, emitProduct(nb, l, sign, args[0], elem, false));
       });
   return {generic.getResult(0), x.sizes};
 }
 
-/// mri.fft.  When the transform is centered and every transformed size is
-/// static and even, centering and scaling become two modulations around a
-/// plain transform; otherwise the runtime kernel is asked to do them.
-Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint) {
+/// mri.fft.  A centered transform over even sizes is a plain transform
+/// between two sign modulations, with the 1/sqrt(N) scale in the first; they
+/// fuse with the neighbouring passes.  The sizes are even either provably
+/// (static) or by the caller's promise (`assumeEven`, sizes then being read
+/// at run time).  Otherwise the runtime kernel centers and scales.
+Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
+             bool assumeEven) {
   bool inverse = op.getInverse() != adjoint;
   ArrayRef<int64_t> axes = op.getAxes();
   auto type = cast<RankedTensorType>(x.value.getType());
+  Type real = realTypeOf(type.getElementType());
 
-  bool foldable = op.getCentered();
-  double count = 1.0;
-  int64_t halves = 0;
+  bool foldable = op.getCentered(), allStatic = true;
   for (int64_t axis : axes) {
-    if (type.isDynamicDim(axis) || type.getDimSize(axis) % 2 != 0) {
+    if (type.isDynamicDim(axis))
+      allStatic = false;
+    else if (type.getDimSize(axis) % 2 != 0)
       foldable = false;
-      break;
-    }
-    count *= static_cast<double>(type.getDimSize(axis));
-    halves += type.getDimSize(axis) / 2;
   }
+  if (!allStatic && !assumeEven)
+    foldable = false;
 
   if (!foldable) {
     Value y = b.create<FFTKernelOp>(loc, x.value, axes, inverse,
                                     op.getCentered(), /*normalized=*/true);
     return {y, x.sizes};
   }
+
   // Y[k] = (-1)^(sum n/2) (-1)^k FFT((-1)^j x[j]) / sqrt(N).
-  double factor = (halves % 2 ? -1.0 : 1.0) / std::sqrt(count);
+  Value factor;
+  if (allStatic) {
+    double count = 1.0;
+    int64_t halves = 0;
+    for (int64_t axis : axes) {
+      count *= static_cast<double>(type.getDimSize(axis));
+      halves += type.getDimSize(axis) / 2;
+    }
+    factor = b.create<arith::ConstantOp>(
+        loc, b.getFloatAttr(real, (halves % 2 ? -1.0 : 1.0) / std::sqrt(count)));
+  } else {
+    Type i64 = b.getI64Type();
+    Value count, halves;
+    Value two = b.create<arith::ConstantOp>(loc, b.getI64IntegerAttr(2));
+    for (int64_t axis : axes) {
+      Value n = b.create<arith::IndexCastOp>(
+          loc, i64, getValueOrCreateConstantIndexOp(b, loc, x.sizes[axis]));
+      Value half = b.create<arith::DivSIOp>(loc, n, two);
+      count = count ? b.create<arith::MulIOp>(loc, count, n).getResult() : n;
+      halves = halves ? b.create<arith::AddIOp>(loc, halves, half).getResult() : half;
+    }
+    Value magnitude = b.create<math::RsqrtOp>(
+        loc, b.create<arith::SIToFPOp>(loc, real, count));
+    Value odd = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ne,
+        b.create<arith::RemSIOp>(loc, halves, two),
+        b.create<arith::ConstantOp>(loc, b.getI64IntegerAttr(0)));
+    factor = b.create<arith::SelectOp>(
+        loc, odd, b.create<arith::NegFOp>(loc, magnitude), magnitude);
+  }
   x = emitModulation(b, loc, x, axes, factor);
   x.value = b.create<FFTKernelOp>(loc, x.value, axes, inverse,
                                   /*centered=*/false, /*normalized=*/false);
-  return emitModulation(b, loc, x, axes, 1.0);
+  Value one = b.create<arith::ConstantOp>(loc, b.getFloatAttr(real, 1.0));
+  return emitModulation(b, loc, x, axes, one);
 }
 
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
 /// empty Data, after reporting an error, for an operator it cannot lower.
-Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint) {
+Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
+               bool assumeEven) {
   Operation *def = linop.getDefiningOp();
   if (auto op = dyn_cast_or_null<AdjointOp>(def))
-    return emitApply(b, loc, op.getInput(), x, !adjoint);
+    return emitApply(b, loc, op.getInput(), x, !adjoint, assumeEven);
 
   if (auto op = dyn_cast_or_null<ComposeOp>(def)) {
     // Forward: the last factor acts first.  Adjoint: the first one does.
@@ -244,7 +280,7 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint) {
     if (!adjoint)
       std::reverse(order.begin(), order.end());
     for (Value factor : order) {
-      x = emitApply(b, loc, factor, x, adjoint);
+      x = emitApply(b, loc, factor, x, adjoint, assumeEven);
       if (!x)
         return {};
     }
@@ -254,7 +290,7 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint) {
   if (auto op = dyn_cast_or_null<MultiplyOp>(def))
     return emitMultiply(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))
-    return emitFFT(b, loc, op, x, adjoint);
+    return emitFFT(b, loc, op, x, adjoint, assumeEven);
 
   emitError(loc, "mri.apply: operator is not built from mri ops this pass "
                  "can lower");
@@ -264,6 +300,15 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint) {
 struct LowerToLinalgPass
     : PassWrapper<LowerToLinalgPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerToLinalgPass)
+  LowerToLinalgPass() = default;
+  LowerToLinalgPass(const LowerToLinalgPass &other) : PassWrapper(other) {}
+
+  Option<bool> assumeEven{
+      *this, "assume-even-fft-sizes",
+      llvm::cl::desc("The caller guarantees that every size a centered FFT "
+                     "transforms is even, so centering is folded into "
+                     "neighbouring passes even when sizes are not static"),
+      llvm::cl::init(false)};
 
   StringRef getArgument() const final { return "mri-lower-to-linalg"; }
   StringRef getDescription() const final {
@@ -271,7 +316,8 @@ struct LowerToLinalgPass
   }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<linalg::LinalgDialect, tensor::TensorDialect,
-                    arith::ArithDialect, complex::ComplexDialect>();
+                    arith::ArithDialect, complex::ComplexDialect,
+                    math::MathDialect>();
   }
 
   void runOnOperation() override {
@@ -283,7 +329,7 @@ struct LowerToLinalgPass
       Location loc = apply.getLoc();
       Data input{apply.getInput(),
                  tensor::getMixedSizes(b, loc, apply.getInput())};
-      Data result = emitApply(b, loc, apply.getOp(), input, false);
+      Data result = emitApply(b, loc, apply.getOp(), input, false, assumeEven);
       if (!result)
         return signalPassFailure();
       Value value = result.value;

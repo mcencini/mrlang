@@ -20,10 +20,15 @@ generate() {  # image type, k-space type, mask type, name suffix
 # One variant with sizes known to the compiler, one for any sizes.
 generate "256x256xcomplex<f32>" "8x256x256xcomplex<f32>" "256x256xf32" "_8x256x256" > "$OUT/static.mlir"
 generate "?x?xcomplex<f32>" "?x?x?xcomplex<f32>" "?x?xf32" "" > "$OUT/dynamic.mlir"
+# And one for any even sizes: sizes are read at run time, but the caller
+# promises they are even, which is all the centering fold needs.
+generate "?x?xcomplex<f32>" "?x?x?xcomplex<f32>" "?x?xf32" "_even" > "$OUT/even.mlir"
 
-for v in static dynamic; do
+for v in static even dynamic; do
+    LOWER=--mri-lower-to-linalg
+    [ $v = even ] && LOWER="--mri-lower-to-linalg=assume-even-fft-sizes"
     # 1. Operator algebra, then the data path: linalg passes and FFT kernels.
-    "$MRLANG_OPT" "$OUT/$v.mlir" --canonicalize --mri-lower-to-linalg -o "$OUT/$v.lowered.mlir"
+    "$MRLANG_OPT" "$OUT/$v.mlir" --canonicalize $LOWER -o "$OUT/$v.lowered.mlir"
     # 2. Merge neighbouring element-wise passes; let the rest work in place.
     "$MRLANG_OPT" "$OUT/$v.lowered.mlir" --linalg-fuse-elementwise-ops --mri-reuse-buffers \
         -o "$OUT/$v.fused.mlir"
@@ -34,6 +39,7 @@ for v in static dynamic; do
     "$MRLANG_OPT" "$OUT/$v.buffers.mlir" \
         --buffer-deallocation-pipeline --mri-lower-to-runtime \
         --convert-linalg-to-loops --lower-affine --convert-complex-to-llvm --convert-scf-to-cf \
+        --convert-math-to-llvm \
         --expand-strided-metadata --lower-affine --finalize-memref-to-llvm \
         --convert-arith-to-llvm --convert-func-to-llvm --convert-cf-to-llvm \
         --reconcile-unrealized-casts -o "$OUT/$v.llvm.mlir"
@@ -52,15 +58,16 @@ done
 FLAGS="-O3 -fPIC -std=c++17 -I$ROOT/runtime -I$ROOT/third_party/pocketfft"
 "$CLANG" -O3 -march=x86-64-v3 -fPIC -Wno-override-module -c "$OUT/static.ll" -o "$OUT/static.o"
 "$CLANG" -O3 -march=x86-64-v3 -fPIC -Wno-override-module -c "$OUT/dynamic.ll" -o "$OUT/dynamic.o"
+"$CLANG" -O3 -march=x86-64-v3 -fPIC -Wno-override-module -c "$OUT/even.ll" -o "$OUT/even.o"
 if ${PYTHON:-python3} -m ziglang version >/dev/null 2>&1; then
     CXX="${PYTHON:-python3} -m ziglang c++ -target x86_64-linux-gnu.2.17"
     $CXX $FLAGS -march=x86_64_v3 -c "$ROOT/runtime/cpu/fft.cpp" -o "$OUT/fft.o"
-    $CXX -shared -s "$OUT/static.o" "$OUT/dynamic.o" "$OUT/fft.o" -o "$OUT/libmrlang_sense.so"
+    $CXX -shared -s "$OUT/static.o" "$OUT/even.o" "$OUT/dynamic.o" "$OUT/fft.o" -o "$OUT/libmrlang_sense.so"
 else
     CXX=${CLANG/clang/clang++}
     "$CXX" $FLAGS -march=x86-64-v3 -c "$ROOT/runtime/cpu/fft.cpp" -o "$OUT/fft.o"
     "$CXX" -shared -static-libstdc++ -static-libgcc \
-        "$OUT/static.o" "$OUT/dynamic.o" "$OUT/fft.o" -lm -o "$OUT/libmrlang_sense.so"
+        "$OUT/static.o" "$OUT/even.o" "$OUT/dynamic.o" "$OUT/fft.o" -lm -o "$OUT/libmrlang_sense.so"
 fi
 
 echo "built $OUT/libmrlang_sense.so"
@@ -72,7 +79,7 @@ echo "newest glibc symbol: $(objdump -T "$OUT/libmrlang_sense.so" | grep -o 'GLI
 #    are tiled into blocks of 256 threads, temporaries come from the device,
 #    and the FFT kernel calls go to the CUDA runtime (cuFFT).  LLVM's NVPTX
 #    backend writes the PTX; no CUDA toolkit is involved.
-for v in static dynamic; do
+for v in static even dynamic; do
     "$MRLANG_OPT" "$OUT/$v.buffers.mlir" \
         --buffer-deallocation-pipeline --mri-reductions-innermost \
         --convert-linalg-to-parallel-loops --mri-collapse-parallel-loops \
@@ -83,7 +90,7 @@ for v in static dynamic; do
     "$MRLANG_OPT" "$OUT/$v.gpu.mlir" \
         --nvvm-attach-target="chip=sm_60 O=3" \
         --convert-complex-to-llvm --expand-strided-metadata --lower-affine \
-        --convert-scf-to-cf --convert-gpu-to-nvvm --finalize-memref-to-llvm \
+        --convert-scf-to-cf --convert-gpu-to-nvvm --convert-math-to-llvm --finalize-memref-to-llvm \
         --convert-arith-to-llvm --convert-index-to-llvm --convert-func-to-llvm \
         --convert-cf-to-llvm --gpu-to-llvm --reconcile-unrealized-casts \
         --gpu-module-to-binary="format=assembly" -o "$OUT/$v.cuda.mlir"
@@ -93,7 +100,7 @@ for v in static dynamic; do
          "$(grep -c 'gpu.alloc' "$OUT/$v.gpu.mlir" || true) device temporaries in three operators"
 done
 "$CLANG" -O2 -shared -fPIC -Wno-override-module -I"$ROOT/runtime" \
-    "$OUT/static.cuda.ll" "$OUT/dynamic.cuda.ll" \
+    "$OUT/static.cuda.ll" "$OUT/even.cuda.ll" "$OUT/dynamic.cuda.ll" \
     "$ROOT/runtime/cuda/driver.c" "$ROOT/runtime/cuda/fft.c" -l:libdl.so.2 \
     -o "$OUT/libmrlang_sense_cuda.so"
 echo "built $OUT/libmrlang_sense_cuda.so"

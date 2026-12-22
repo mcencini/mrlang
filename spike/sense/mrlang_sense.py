@@ -2,10 +2,11 @@
 
 ``A = M F C``: coil maps, centered unitary FFT, sampling mask.  The compiled
 library holds the forward, adjoint and normal operators, each in two
-variants: one for any sizes and one specialised for 8 coils of 256 x 256,
-where the compiler knows the sizes and folds the FFT centering and scaling
-into the neighbouring passes.  There is a CPU library and a CUDA one; on
-CUDA only the specialised variant runs so far.
+three variants: one specialised at compile time for 8 coils of 256 x 256,
+one for any even sizes (read at run time) and a general one.  The first two
+have the FFT centering and scaling folded into the neighbouring passes; the
+general one leaves them to the runtime FFT kernel.  There is a CPU library
+and a CUDA one; on CUDA odd sizes do not run yet.
 
 Tensors cross as raw data pointers (no copy, no libtorch linkage).
 """
@@ -22,6 +23,23 @@ _HERE = pathlib.Path(__file__).parent
 _BUILD = _HERE / "build" if (_HERE / "build" / "libmrlang_sense.so").is_file() else _HERE / "prebuilt" / "linux-x86_64"
 _STATIC_SHAPE = (8, 256, 256)
 _LIBS: dict[str, ctypes.CDLL] = {}
+#: Force a kernel variant ("static", "even" or "general") instead of letting
+#: the shapes choose; for benchmarks.
+VARIANT: str | None = None
+
+
+def _suffix(shape) -> str:
+    """Which compiled variant serves these sizes: the one specialised at
+    compile time, the one for any even sizes, or the general one."""
+    variant = VARIANT
+    if variant is None:
+        if tuple(shape) == _STATIC_SHAPE:
+            variant = "static"
+        elif all(n % 2 == 0 for n in shape[1:]):
+            variant = "even"
+        else:
+            variant = "general"
+    return {"static": "_8x256x256", "even": "_even", "general": ""}[variant]
 
 
 def library(kind: str = "cpu") -> ctypes.CDLL:
@@ -79,7 +97,7 @@ def _call(name: str, src: torch.Tensor, maps: torch.Tensor, mask: torch.Tensor, 
     maps = maps.to(torch.complex64).contiguous()
     mask = mask.to(torch.float32).contiguous()
     out = torch.empty(out_shape, dtype=torch.complex64, device=src.device)
-    suffix = "_8x256x256" if tuple(maps.shape) == _STATIC_SHAPE else ""
+    suffix = _suffix(maps.shape)
     args = (*_memref(src), *_memref(maps), *_memref(mask), *_memref(out))
     if kind == "cpu":
         getattr(lib, name + suffix)(*args)
