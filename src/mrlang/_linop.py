@@ -105,7 +105,8 @@ class LinearOperator:
         if torch.device(device).type == "cpu" and "FFT" in text:
             from . import _fft
 
-            text += f"\n  CPU FFTs: {_fft.describe()}"
+            head, *rest = text.split("\n")
+            text = "\n".join([f"{head}, FFTs by {_fft.describe()}", *rest])
         return text
 
     @property

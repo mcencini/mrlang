@@ -42,6 +42,8 @@ void mrlang_cuda_fft_c2c_f64(int64_t rank, void *descriptor, int64_t axes_mask, 
  *   "built-in"    nothing: DUCC0, compiled in
  * Returns -1 for any other name.  Not to be called while a transform runs. */
 int mrlang_cpu_fft_use(const char *interface, void *const *entries);
+/* Whether the processor is Intel's, where oneMKL is the fastest. */
+int mrlang_cpu_is_intel(void);
 /* Plans the library in use refused, made with DUCC0 instead. */
 uint64_t mrlang_cpu_fft_builtin_count(void);
 /* The same in-place transform on a plain strided array (strides counted in

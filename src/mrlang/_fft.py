@@ -1,19 +1,21 @@
 """Which library CPU FFTs run on: the fastest one the process can reach.
 
-Adapted from bartorch (``src/bartorch/_backend.py``): compiled libraries that
-are already here are asked for their entry points, and nothing is linked.
+Nothing beyond pip is needed.  A library is used where PyTorch or another
+package has brought it, by asking it for its entry points (adapted from
+bartorch, ``src/bartorch/_backend.py``); nothing is linked.
 
-============================  ================================================
-PyTorch's oneMKL (``torch``)  x86-64 Linux: ``libtorch_cpu.so`` exports DFTI
-oneMKL (``mkl``)              an installed ``mkl`` package, where PyTorch's own
-                              library exports none (Windows)
-Accelerate                    macOS 12 and later; part of the system
-DUCC0 (``built-in``)          everywhere else, compiled into the runtime
-============================  ================================================
+Intel processors
+    oneMKL: the copy inside PyTorch (``torch``; x86-64 Linux, where
+    ``libtorch_cpu.so`` exports it), or else an installed ``mkl`` package.
+Everything else, and Intel without oneMKL
+    DUCC0 (``built-in``), compiled into the runtime.  On AMD (EPYC 9V74) it
+    was faster than oneMKL, on Arm (Neoverse N2) than FFTW and ``torch.fft``,
+    and on an Apple M1 level with Accelerate (``tests/bench_fft.py``).
 
-``MRLANG_FFT_LIBRARY`` puts one first: ``torch``, ``mkl``, ``accelerate``,
+``MRLANG_FFT_LIBRARY`` or ``mr.fft_library`` choose another: ``torch``,
+``mkl``, ``accelerate`` (macOS 12), ``pyfftw`` (the FFTW in that wheel),
 ``built-in``, or the path of a library with DFTI's or FFTW3's interface, such
-as Arm Performance Libraries, AMD's AOCL or FFTW.
+as Arm Performance Libraries or AMD's AOCL.
 """
 
 from __future__ import annotations
@@ -150,7 +152,9 @@ def use(runtime: ctypes.CDLL, name: str | None = None) -> str:
             )
         _chosen = name
         return _chosen
-    for name in ("torch", "mkl", "accelerate", "built-in"):
+    # oneMKL takes about half of DUCC0's time on Intel, more than it on AMD.
+    mkl = ("torch", "mkl") if runtime.mrlang_cpu_is_intel() else ()
+    for name in (*mkl, "built-in"):
         if _install(runtime, name):
             _chosen = name
             break
@@ -167,5 +171,6 @@ def describe() -> str:
         "torch": "oneMKL (PyTorch's)",
         "mkl": "oneMKL",
         "accelerate": "Accelerate",
+        "pyfftw": "FFTW (pyfftw's)",
         "built-in": "DUCC0 (built in)",
     }.get(_chosen, _chosen)

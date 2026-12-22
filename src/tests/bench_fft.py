@@ -40,7 +40,10 @@ def main() -> None:
     fn = lib.mrlang_cpu_fft_strided_f32
     fn.restype = None
     print(f"default: {best}; CPU level {mr.cpu_level()}")
-    print(f"{'ms, best of repeats':22s}{'threads':>8s}" + "".join(f"{n[-12:]:>13s}" for n in [*have, "torch.fft"]))
+    print(
+        f"{'ms, best of repeats':22s}{'threads':>8s}"
+        + "".join(f"{n[-12:]:>13s}" for n in [*have, "torch.fft"])
+    )
     most = torch.get_num_threads()
     for threads in dict.fromkeys((1, most)):
         torch.set_num_threads(threads)

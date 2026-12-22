@@ -10,7 +10,7 @@
 //
 // with k_j in radians per pixel.  Scaling is left to the caller.
 //
-// The FFT is the runtime's (finufft_fft.h): oneMKL, Accelerate or DUCC0.
+// The FFT is the runtime's (finufft_fft.h): oneMKL or DUCC0, as chosen at load.
 //
 // Threads are FINUFFT's own OpenMP regions.  The library is linked without
 // an OpenMP runtime and binds to the one the process already has (PyTorch's),

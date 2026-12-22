@@ -138,9 +138,8 @@ def test_an_unknown_library_is_an_error():
         mr.fft_library("/nowhere/libfft.so")
 
 
-def test_pytorch_with_mkl_serves_the_transforms():
-    if not torch.backends.mkl.is_available() or torch.version.cuda is None:
-        lib = _fft._torch_library()
-        if not hasattr(ctypes.CDLL(lib), "DftiCommitDescriptor"):
-            pytest.skip("this PyTorch exports no MKL")
-    assert mr.fft_library() == "torch"
+def test_pytorchs_mkl_is_used_on_intel_processors():
+    if not hasattr(ctypes.CDLL(_fft._torch_library()), "DftiCommitDescriptor"):
+        pytest.skip("this PyTorch exports no MKL")
+    intel = mr._runtime.runtime("cpu").mrlang_cpu_is_intel()
+    assert mr.fft_library() == ("torch" if intel else "built-in")

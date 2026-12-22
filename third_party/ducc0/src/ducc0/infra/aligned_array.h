@@ -174,4 +174,3 @@ using detail_aligned_array::quick_array;
 }
 
 #endif
-

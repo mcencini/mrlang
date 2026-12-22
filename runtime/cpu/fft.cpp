@@ -1,11 +1,11 @@
 // CPU FFT kernels of the mrlang runtime.
 //
-// The transforms are computed by the fastest library the process has, chosen
-// when mrlang loads (_runtime.py): oneMKL through DFTI (PyTorch's own copy on
-// x86-64 Linux), Apple's Accelerate, any library with FFTW's interface that
-// the user names (Arm Performance Libraries, AMD's AOCL, FFTW), and otherwise
-// DUCC0, compiled in (BSD-3-Clause, third_party/ducc0), whose kernels are
-// vectorized for SSE, AVX, AVX-512 and NEON.  Nothing is linked: the host
+// The transforms are computed by the library chosen when mrlang loads
+// (src/mrlang/_fft.py): on Intel processors oneMKL through DFTI (PyTorch's own
+// copy on x86-64 Linux), elsewhere DUCC0, compiled in (BSD-3-Clause,
+// third_party/ducc0), whose kernels are vectorized for SSE, AVX and NEON.  The
+// user can name Apple's Accelerate, or any library with FFTW's interface (Arm
+// Performance Libraries, AMD's AOCL, FFTW).  Nothing is linked: the host
 // hands over the entry points.
 //
 // Adapted from bartorch, src/csrc/substitute/fft.cpp: the DFTI table, one
@@ -60,6 +60,10 @@ void execParallel(size_t, std::function<void(Scheduler &)> body) {
 }
 } // namespace detail_threading
 } // namespace ducc0
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 namespace {
 
@@ -635,6 +639,15 @@ int mrlang_cpu_fft_use(const char *interface, void *const *entries) {
   }
   g_library.store(library);
   return 0;
+}
+
+int mrlang_cpu_is_intel(void) {
+#if defined(__x86_64__) || defined(__i386__)
+  unsigned a, b, c, d;
+  return __get_cpuid(0, &a, &b, &c, &d) && b == 0x756e6547; // "Genu"ineIntel
+#else
+  return 0;
+#endif
 }
 
 uint64_t mrlang_cpu_fft_builtin_count(void) { return g_builtin.load(); }

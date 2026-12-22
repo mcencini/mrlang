@@ -68,7 +68,7 @@ The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+).
 NVIDIA cards (the operator lives where `traj` does), at the commit
 bartorch ships and with bartorch's defaults (tolerance `1e-3`, oversampled
 grid `1.25`; both are parameters). `tools/build_nufft.py` builds it, with
-DUCC0 as its FFT, into one module per instruction level. It is linked without
+its FFTs handed to the runtime (below), into one module per instruction level. It is linked without
 an OpenMP runtime and binds to PyTorch's, so its threads are PyTorch's pool.
 
 `A.N`, and `A.H @ A` anywhere inside a product, do not grid: they become the
@@ -85,6 +85,18 @@ newest level the processor runs is chosen when the libraries load.
 `mr.cpu_level()` and every plan report it; `MRLANG_CPU_LEVEL` forces one.
 The FFT runtime of the AVX-512 level is the AVX2 build: DUCC0 gains nothing
 from AVX-512, and oneMKL picks its own instructions.
+
+## The CPU FFT library
+
+CPU FFTs, in compiled operators and inside FINUFFT, run on the fastest library
+that pip has already brought. On Intel processors that is oneMKL: the copy
+inside PyTorch on Linux, or an installed `mkl` package. Everywhere else it is
+DUCC0, compiled into the runtime. Nothing is linked and no system package is
+needed. `A.plan()` names the library, `mr.fft_library()` returns it, and
+`mr.fft_library("built-in")` or `MRLANG_FFT_LIBRARY` choose another
+(`src/mrlang/_fft.py` lists them; Accelerate is one). Work is split over
+PyTorch's threads; the library itself runs on one. `tests/bench_fft.py`
+compares what a machine has.
 
 ## Storage narrower than the arithmetic
 
