@@ -280,6 +280,35 @@ through `mr.SignalModel`.
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim
 where it is installed.
 
+### Refocusing trains with prescribed echoes: `mr.trains`
+
+BlochSim's `blochsim.trains`, copied whole (kernels in `runtime/trains.h`,
+from its `_trains_cpu.cpp`): an ideal CPMG train of instantaneous pulses,
+forward and inverted, with derivatives, in double precision on the host.
+Angles are in degrees and times in ms, as for `mr.FSE`.
+
+    flip, achieved = mr.trains.prescribed_flips(target, ESP=4.0, T1=900.0, T2=70.0)
+    flip = mr.trains.variable_refocusing_flips(106)       # Busse: 25, 70, 120 degrees
+    flip, slopes = mr.trains.variable_refocusing_flips(106, jacobian=True)
+    te = mr.trains.effective_te(flip, 4.0, T1=1000.0, T2=100.0)
+    centre, te = mr.trains.centre_echo_for_te(60.0, 66, 3.672, max_flip=100.0)
+
+`prescribed_flips` inverts the echo recurrence pulse by pulse: the smallest
+angle that gives each echo asked for, or the nearest one when none does, and
+the echoes it does give. `signal_tangents=` returns exact derivatives along
+directions. `variable_refocusing_flips` solves Busse's prescription (a
+transient, a rise to the centre echo, a linear rise after it) for the lowest,
+centre and last angle asked for; a batch of trains is solved together.
+`effective_te` is the echo time whose T2 decay a train's contrast equals.
+
+Against BlochSim 0.0.37: the kernels give the same numbers bit for bit at
+every instruction level (they are built without fused multiply-adds for
+that), Busse trains agree to 2e-12 degrees. `mr.FSE` with all states plays a
+66-pulse Busse train to the same echoes within 1.4e-7 (it is in single
+precision). Where damped Newton steps stall, BlochSim falls back on SciPy's
+hybrid root finder; here that is MINPACK's `hybrj` written out
+(`mrlang/_hybrid.py`), so SciPy is not needed.
+
 ## Priors
 
 `mr.Wavelet(shape, axes, levels, wavelet)` is a compiled orthogonal periodic wavelet

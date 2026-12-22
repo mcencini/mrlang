@@ -367,6 +367,11 @@ def pulse_library(kind: str) -> ctypes.CDLL | None:
     return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
 
 
+def trains_library() -> ctypes.CDLL | None:
+    """Refocusing trains (runtime/trains.h), on the host only."""
+    return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool, so one pool serves both
     and torch.set_num_threads governs it: through GNU's entry point on Linux,
