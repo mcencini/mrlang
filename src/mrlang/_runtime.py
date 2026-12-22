@@ -97,7 +97,7 @@ def _preload(candidates: list[str], what: str) -> None:
         except OSError:
             continue
     raise RuntimeError(
-        f"the NUFFT module needs {what}, which neither PyTorch nor the system provides"
+        f"mrlang needs {what}, which neither PyTorch nor the system provides"
     )
 
 
@@ -158,6 +158,36 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
         ]
         _NUFFT[kind] = lib
     return _NUFFT[kind]
+
+
+_LOW_RANK: dict[str, ctypes.CDLL | None] = {}
+
+
+def low_rank_library(kind: str) -> ctypes.CDLL | None:
+    """The module that shrinks the singular values of image blocks in place
+    (runtime/low_rank.h), or None where it is not built."""
+    if kind not in _LOW_RANK:
+        lib = None
+        path = _file("low_rank", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload(
+                    [*map(str, _openmp_libraries()), "libgomp.so.1"],
+                    "GNU OpenMP (libgomp)",
+                )
+            lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+            fn = getattr(lib, f"mrlang_{kind}_low_rank")
+            fn.restype = ctypes.c_char_p  # null, or what went wrong
+            fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
+            ]
+        _LOW_RANK[kind] = lib
+    return _LOW_RANK[kind]
 
 
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
