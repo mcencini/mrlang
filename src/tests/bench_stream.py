@@ -45,10 +45,18 @@ def measure(op, v, reps=10):
 
 maps_dev = maps_host.to(dev)
 Cd = mr.Coils(maps_dev, (n, n))
-ms, peak, ref = measure((P @ F @ Cd).N, x)
+measure((P @ F @ Cd).N, x)  # warm the card before the first figure
+with mr.memory(slab=nc):
+    ms, peak, ref = measure((P @ F @ Cd).N, x)
 print(
     f"maps on the card, whole:            {ms:7.2f} ms, PyTorch peak {peak:6.1f} MiB (plus one coil-sized temporary of {bank:.0f} MiB inside the kernel)"
 )
+op = (P @ F @ Cd).N
+ms, peak, out = measure(op, x)
+print(
+    f"maps on the card, as planned:       {ms:7.2f} ms, PyTorch peak {peak:6.1f} MiB, difference {float((out - ref).abs().max() / ref.abs().max()):.1e}"
+)
+print("    " + op.plan(dev).splitlines()[-1].strip())
 for slab in (nc // 2, nc // 4, max(nc // 8, 1), 1):
     with mr.memory(slab=slab):
         ms, peak, out = measure((P @ F @ Cd).N, x)
