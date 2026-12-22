@@ -35,6 +35,11 @@ import torch
 from ._linop import FFT, Dwt, LinearOperator, Mix, Multiply, Pad, _Adjoint, _Compose
 
 HEADROOM = 0.2  # the share of free memory that is never planned for
+#: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
+#: runs in slabs of about SLAB_TARGET even when it would fit whole.  From one
+#: set of measurements on an RTX 4060; to be refined per device.
+WHOLE_UP_TO = 64 << 20
+SLAB_TARGET = 16 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -331,8 +336,16 @@ def choose(split: Split, input_device: torch.device) -> Choice:
     each = 2 * per + staged
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
-    elif each * split.count <= budget:
+    elif each * split.count <= budget and (
+        device.type != "cuda" or per * split.count <= WHOLE_UP_TO
+    ):
         slab, why = split.count, "fits the budget whole"
+    elif each * split.count <= budget:
+        # It would fit, but on a card a smaller working set was measured
+        # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
+        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).
+        slab = max(1, min(split.count, SLAB_TARGET // per))
+        why = "a smaller working set is faster than the whole operator"
     else:
         slab = max(1, min(split.count, budget // max(each, 1)))
         why = (
@@ -362,27 +375,27 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
         return [f"  memory: not planned ({err})"]
     if c.whole:
         return [
-            f"  memory: runs whole ({c.why}): about {_mib(c.working)} of working memory, budget "
-            f"{_mib(c.budget)} ({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
+            f"  memory: runs whole ({c.why}): about {_mib(c.working)} of working memory, budget "  # noqa: E501
+            f"{_mib(c.budget)} ({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"  # noqa: E501
         ]
     where = []
     if c.host:
         locked = "page-locked" if all(w.is_pinned() for w in c.host) else "pageable"
         where.append(
-            f"{len(c.host)} weight array(s) stay in {locked} host memory and cross a slab at a time"
+            f"{len(c.host)} weight array(s) stay in {locked} host memory and cross a slab at a time"  # noqa: E501
         )
     if c.input_on_host:
         where.append("the input stays in host memory")
     lines = [
-        f"  memory: {c.slabs} slab(s) of {c.slab} along the leading axis of {split.count} ({c.why}), "
-        f"{c.streams} stream(s); about {_mib(c.working)} of working memory, budget {_mib(c.budget)} "
+        f"  memory: {c.slabs} slab(s) of {c.slab} along the leading axis of {split.count} ({c.why}), "  # noqa: E501
+        f"{c.streams} stream(s); about {_mib(c.working)} of working memory, budget {_mib(c.budget)} "  # noqa: E501
         f"({c.headroom:.0%} of {_mib(c.free)} free is kept as headroom)"
     ]
     if where:
         lines.append("  " + "; ".join(where))
     if c.host and c.streams == 1 and c.device.type == "cuda":
         lines.append(
-            "  transfers do not overlap the arithmetic: page-lock the host arrays with mr.pin(...)"
+            "  transfers do not overlap the arithmetic: page-lock the host arrays with mr.pin(...)"  # noqa: E501
         )
     return lines
 
@@ -518,11 +531,14 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
         )
     acc = None
     pending: list = []  # slabs on their way back to the host
-    stage(0)
+    if two:
+        stage(0)
     for k in range(c.slabs):
         a, b = bounds(k)
         buf = k % buffers
-        if k + 1 < c.slabs:
+        if not two:
+            stage(k)  # one buffer: filled when the slab before it is done with it
+        elif k + 1 < c.slabs:
             stage(k + 1)  # crosses while slab k is computed
         if two and ready[buf] is not None:
             main.wait_event(ready[buf])
