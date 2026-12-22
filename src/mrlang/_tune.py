@@ -33,8 +33,10 @@ class Tuned(NamedTuple):
     feasible: bool
     #: Each limit at them, as the caller's fraction: 1 is the limit.
     limits: dict[str, float]
-    #: Steps of the descent that were run.
+    #: Steps of the descent that were run, over all starts.
     steps: int
+    #: Which start led to them: 0 is the one given.
+    start: int = 0
 
 
 def tune(
@@ -48,6 +50,9 @@ def tune(
     barrier: float = 0.02,
     limit_weight: float = 0.1,
     loosen: float = 1e-3,
+    starts: int = 1,
+    patience: int = 0,
+    tol: float = 1e-5,
 ) -> Tuned:
     """Raise ``score`` by the numbers in ``start``, within ``bounds`` and
     ``limits``.
@@ -75,6 +80,15 @@ def tune(
         :func:`refine`): from ``1 - barrier`` on a limit costs a straight
         line, and ``limit_weight`` weighs the barriers against the score
         relative to its size at the start.
+    starts : int
+        The descent finds the optimum nearest to where it starts.  With
+        ``starts`` above 1 it is run again from that many points less one,
+        spread evenly over the bounds (a Sobol sequence, the same on every
+        call), and the best result is kept: for scores with several optima,
+        such as the phase increment of RF spoiling.
+    patience, tol
+        With ``patience`` above 0 a descent ends once its best score has not
+        risen by more than ``tol`` of the score's size in that many steps.
 
     Returns
     -------
@@ -104,6 +118,8 @@ def tune(
         raise ValueError("nothing to tune")
     if not (iters >= 1 and 0.0 < step < 1.0 and 0.0 < barrier < 1.0):
         raise ValueError("iters is at least 1; step and barrier lie in (0, 1)")
+    if starts < 1 or patience < 0:
+        raise ValueError("starts is at least 1 and patience not negative")
     limits = dict(limits or {})
 
     first, lows, spans = [], [], []
@@ -149,8 +165,9 @@ def tune(
         "score": before if within(held) else -float("inf"),
         "fractions": [u.clone() for u in first],
         "feasible": within(held),
+        "start": 0,
     }
-    seen: dict = {"step": 0}
+    seen: dict = {}
 
     def loss(fractions):
         reached, held = measured(numbers(fractions))
@@ -165,20 +182,38 @@ def tune(
             value = value + weight * _barrier(h, barrier).mean()
         return value
 
-    def keep_best(_, fractions, __):
+    def keep_best(step_, fractions, __):
         reached, feasible = seen["now"]
         if feasible and reached > best["score"]:
             best["score"], best["feasible"] = reached, True
             best["fractions"] = [u.detach().clone() for u in fractions]
+            best["start"] = seen["start"]
+        if feasible and reached > seen["risen"] + tol * size:
+            seen["risen"], seen["at"] = reached, step_
+        return bool(patience) and step_ - seen["at"] >= patience
 
-    adam(
-        loss,
-        first,
-        iters=int(iters),
-        step=float(step),
-        prior=[Box(0.0, 1.0)] * len(names),
-        monitor=keep_best,
-    )
+    # The given start, then points spread evenly over the bounds.
+    points = [first]
+    if starts > 1:
+        sizes = [u.numel() for u in first]
+        engine = torch.quasirandom.SobolEngine(sum(sizes), scramble=False)
+        engine.fast_forward(1)  # its first point is the corner at zero
+        for row in engine.draw(starts - 1, dtype=torch.float64):
+            pieces = row.split(sizes)
+            points.append(
+                [p.reshape(u.shape) for p, u in zip(pieces, first, strict=True)]
+            )
+    for index, point in enumerate(points):
+        seen.update(step=0, start=index, risen=-float("inf"), at=0)
+        adam(
+            loss,
+            point,
+            iters=int(iters),
+            step=float(step),
+            prior=[Box(0.0, 1.0)] * len(names),
+            monitor=keep_best,
+        )
+        seen["steps"] = seen.get("steps", 0) + seen["step"]
 
     values = {name: v.detach() for name, v in numbers(best["fractions"]).items()}
     with torch.no_grad():
@@ -190,5 +225,6 @@ def tune(
         bool(best["feasible"] and float(reached) > before),
         bool(best["feasible"]),
         {name: float(h.max()) for name, h in held.items()},
-        int(iters),
+        int(seen["steps"]),
+        int(best["start"]),
     )

@@ -418,6 +418,8 @@ best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})   # the Ernst 
 
 The descent is `mr.adam`; `limits=` holds what must stay at or under 1 (a
 pulse's power over its limit), and the result is the best that holds them.
+`starts=8` runs the descent from eight points spread over the bounds and keeps
+the best, for scores with several optima (the phase increment of RF spoiling).
 
 The models predict; the scanner's own checks decide.  See
 `docs/design/gradient-design.md`.

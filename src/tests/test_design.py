@@ -1716,6 +1716,78 @@ def test_tune_a_refocusing_train_under_a_power_limit():
     )
 
 
+def test_tune_from_several_starts():
+    # Two optima, the lower one next to the start.
+    def score(p):
+        x = p["x"]
+        return torch.exp(-((x - 0.2) ** 2) / 0.005) + 2 * torch.exp(
+            -((x - 0.8) ** 2) / 0.005
+        )
+
+    one = mr.design.tune(score, {"x": 0.25}, {"x": (0.0, 1.0)}, step=0.005)
+    assert float(one.values["x"]) == pytest.approx(0.2, abs=2e-3)
+    assert one.start == 0 and one.steps == 200
+    several = mr.design.tune(
+        score, {"x": 0.25}, {"x": (0.0, 1.0)}, step=0.005, starts=4
+    )
+    assert float(several.values["x"]) == pytest.approx(0.8, abs=2e-3)
+    assert several.score == pytest.approx(2.0, abs=1e-3)
+    assert several.start > 0 and several.steps == 800 and several.improved
+    # The same again, each descent ending once it has stopped rising.
+    patient = mr.design.tune(
+        score, {"x": 0.25}, {"x": (0.0, 1.0)}, step=0.005, starts=4, patience=20
+    )
+    assert float(patient.values["x"]) == pytest.approx(0.8, abs=2e-3)
+    assert patient.steps < 600
+
+    # Starts spread over the bounds of every number, whatever its shape.
+    def both(p):
+        return score({"x": p["x"]}) + score({"x": p["y"]}).sum()
+
+    wide = mr.design.tune(
+        both,
+        {"x": 0.25, "y": torch.tensor([0.25, 0.3])},
+        {"x": (0.0, 1.0), "y": (0.0, 1.0)},
+        step=0.005,
+        starts=16,
+    )
+    assert wide.score > 3.9
+    with pytest.raises(ValueError, match="starts is at least 1"):
+        mr.design.tune(score, {"x": 0.25}, {"x": (0.0, 1.0)}, starts=0)
+
+
+def test_tune_the_phase_increment_of_rf_spoiling():
+    # How far a spoiled gradient echo is from ideal spoiling depends on the
+    # phase increment with many optima; the descent from 117 degrees finds
+    # the one next to it, several starts a better one.
+    T1 = torch.tensor([600.0, 900.0, 1200.0, 1600.0])
+    T2 = torch.tensor([40.0, 70.0, 100.0, 150.0])
+    TR, TE, flip, repetitions = 10e-3, 3e-3, math.radians(20.0), 200
+    decay = torch.exp(-TR * 1e3 / T1)
+    ideal = math.sin(flip) * (1 - decay) / (1 - math.cos(flip) * decay)
+    ideal = ideal * torch.exp(-TE * 1e3 / T2)
+
+    def score(p):
+        train = mr.Train()
+        for index in range(repetitions):
+            phase = 0.5 * index * (index + 1) * p["increment"]
+            train.pulse(flip, phase).wait(TE)
+            if index >= repetitions - 20:
+                train.sample(phase)
+            train.wait(TR - TE).dephase()
+        signal = mr.EPGSequence(train, states=24)(T1, T2).abs()
+        return -((signal - ideal) / ideal).pow(2).mean().sqrt()
+
+    settings = {"iters": 80, "step": 0.002, "patience": 20}
+    start, bounds = {"increment": math.radians(117.0)}, {"increment": (0.0, math.pi)}
+    near = mr.design.tune(score, start, bounds, **settings)
+    assert near.improved and near.start == 0
+    assert abs(math.degrees(float(near.values["increment"])) - 117.0) < 3.0
+    far = mr.design.tune(score, start, bounds, starts=6, **settings)
+    assert far.score > near.score and far.start > 0
+    assert -far.score < 0.5 * -near.score
+
+
 def test_what_tune_keeps_and_refuses():
     bounds = {"x": (0.0, 1.0)}
 

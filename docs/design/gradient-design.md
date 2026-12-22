@@ -745,9 +745,29 @@ one kind of block with their own parametrisation.  `tune` is the general loop
 under them, on mrlang's simulation and optimizer; the Busse parametrisation
 and the point-spread score would be a `score` on top of it and are not ported.
 
-Not here yet: several starts (Adam finds the nearest optimum), numbers that
-are whole (an echo count), a sequence longer than one train with different
-blocks tuned together, and a score on the reconstructed image.
+Several starts: the descent finds the optimum nearest to where it starts,
+and `starts=n` runs it again from `n - 1` points spread evenly over the
+bounds (a Sobol sequence, the same on every call) and keeps the best;
+`patience=` ends each descent once its score has stopped rising.  The phase
+increment of RF spoiling is such a score.  A spoiled gradient echo (20
+degrees, TR 10 ms, four tissues, 300 repetitions, 32 states, one order of
+dephasing per TR, no diffusion), scored by how far its signal is from ideal
+spoiling, has a dozen optima between 0 and 180 degrees:
+
+| | Increment | Deviation from ideal spoiling | Steps | Time |
+| --- | --- | --- | --- | --- |
+| 117 degrees | 117.00 | 5.2 % | | |
+| `tune` from 117 degrees | 117.93 | 1.4 % | 150 | 1.2 s |
+| `tune`, 8 starts, `patience=30` | 134.52 | 0.37 % | 511 | 3.4 s |
+
+These are numbers of this model, and a real choice of increment also weighs
+diffusion, motion and the range of flip angles.
+
+Several blocks are tuned together by naming their numbers in one `start`:
+the score builds the whole repetition.
+
+Not here yet: numbers that are whole (an echo count) and a score on the
+reconstructed image.
 
 ## Where the time goes, and what a compiler could do
 
