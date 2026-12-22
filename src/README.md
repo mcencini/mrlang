@@ -156,7 +156,7 @@ transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
 of the locally-low-rank prior for an image series; `mr.Gradient` (total
 variation) is compiled too.
 
-`tools/build_low_rank.py` builds the module behind `LocallyLowRank` and
+`tools/build_modules.py` builds the module behind `LocallyLowRank` and
 `low_rank_threshold` (same toolchain as the NUFFT). It shrinks every block in
 the image's own storage, so the prior needs no extra memory: matrices with a
 shorter side up to 48 on CUDA and up to 8 on the CPU. Larger ones, gradients

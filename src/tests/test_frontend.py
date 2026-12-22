@@ -1105,7 +1105,9 @@ def test_solver_vectors_come_out_of_the_operator_budget():
             seen.append(N.plan().splitlines()[-1])
             return N(v)
 
-        got = mr.cg(normal, b, iters=8)
+        with torch.no_grad():  # with gradients cg applies it once more, after the solve
+            got = mr.cg(normal, b, iters=8)
+        assert rel(mr.cg(N, b, iters=8), want) < 1e-5  # in slabs, by the planner
         with mr.reserve(b, 100):  # more than the budget: one entry at a time
             assert "slab(s) of 1 " in N.plan()
             assert rel(N(x), A.N(x)) < 1e-5
