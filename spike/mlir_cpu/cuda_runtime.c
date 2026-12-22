@@ -23,6 +23,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Bind dlopen and dlsym to their original versions in libdl, so the library
+ * loads on glibc older than 2.34 (where they moved into libc) as well as on
+ * newer ones, which keep these versions for compatibility. */
+#if defined(__x86_64__) && defined(__GLIBC__)
+__asm__(".symver dlopen,dlopen@GLIBC_2.2.5");
+__asm__(".symver dlsym,dlsym@GLIBC_2.2.5");
+#endif
+
 typedef int CUresult;
 typedef void *CUcontext, *CUmodule, *CUfunction, *CUstream;
 

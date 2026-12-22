@@ -16,7 +16,7 @@ def _device(request):
     DEVICE = request.param
     before = cuda_launch_count()
     yield
-    if DEVICE == "cuda":
+    if DEVICE == "cuda" and "no_kernel" not in request.keywords:
         # The value alone cannot tell a card kernel from a fallback.
         assert cuda_launch_count() > before
 
@@ -71,6 +71,7 @@ def test_sizes_around_the_block_size():
         assert torch.allclose(diag_chain(x, a, b), a * (b * x), rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.no_kernel
 def test_no_copy_of_contiguous_input():
     x = _rand(128, seed=0)
     from mrlang_spike import _flat

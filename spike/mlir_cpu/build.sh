@@ -51,11 +51,15 @@ SRC=../../compiler/test/diag_chain.mlir
     --gpu-module-to-binary="format=assembly" -o "$OUT/cuda.mlir"
 "$LLVM_BIN/mlir-translate" --mlir-to-llvmir "$OUT/cuda.mlir" -o "$OUT/diag_chain_cuda.ll"
 "$LLVM_BIN/clang" -O2 -shared -fPIC -Wno-override-module \
-    "$OUT/diag_chain_cuda.ll" cuda_runtime.c -o "$OUT/libmrlang_spike_cuda.so"
+    "$OUT/diag_chain_cuda.ll" cuda_runtime.c -l:libdl.so.2 \
+    -o "$OUT/libmrlang_spike_cuda.so"
 
 echo "mri ops as written: $(grep -c ' = mri\.' "$SRC")"
 echo "generics after lowering: $(grep -c '= linalg.generic' "$OUT/linalg.mlir")"
 echo "generics after fusion: $(grep -c '= linalg.generic' "$OUT/fused.mlir")"
+for lib in libmrlang_spike.so libmrlang_spike_cuda.so; do
+    echo "$lib newest glibc symbol: $(objdump -T "$OUT/$lib" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+done
 echo "PTX kernels: $(grep -c 'visible .entry' "$OUT/diag_chain_cuda.ll")"
 for lib in libmrlang_spike.so libmrlang_spike_cuda.so; do
     echo "$lib non-libc undefined symbols: $(nm -D --undefined-only "$OUT/$lib" | grep -v -E 'GLIBC|__cxa|_ITM|__gmon' | wc -l)"
