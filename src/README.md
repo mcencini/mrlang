@@ -28,3 +28,26 @@ and contains no compiler.
 
 Run the tests with `PYTHONPATH=src python -m pytest src/tests`.
 The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+).
+
+## Non-uniform FFT
+
+`mr.NUFFT(traj, image_shape)` is FINUFFT's code on the CPU, at the commit
+bartorch ships and with bartorch's defaults (tolerance `1e-3`, oversampled
+grid `1.25`; both are parameters). `tools/build_nufft.py` builds it, with
+DUCC0 as its FFT, into one module per instruction level. It is linked without
+an OpenMP runtime and binds to PyTorch's, so its threads are PyTorch's pool.
+
+`A.N`, and `A.H @ A` anywhere inside a product, do not grid: they become the
+Toeplitz form (pad, FFT, multiply, inverse FFT, crop on a grid of twice the
+size), which is one fused compiled kernel together with coil maps around it
+and runs on CUDA too. The transfer function is computed once per trajectory,
+at tolerance `1e-6`.
+
+## Instruction levels
+
+CPU code (generated kernels, the FFT runtime, FINUFFT) is built for x86-64
+baseline, AVX2 with FMA (`x86-64-v3`) and AVX-512 (`x86-64-v4`), and the
+newest level the processor runs is chosen when the libraries load.
+`mr.cpu_level()` and every plan report it; `MRLANG_CPU_LEVEL` forces one.
+The FFT runtime of the AVX-512 level is the AVX2 build, because pocketfft
+measured 2.3 times slower compiled for AVX-512.

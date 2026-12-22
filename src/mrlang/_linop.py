@@ -254,6 +254,19 @@ class _Compose(Linop):
         flat: list[Linop] = []
         for f in factors:
             flat.extend(f.factors if isinstance(f, _Compose) else [f])
+        # A^H A of an operator that has a cheaper normal form (the NUFFT's
+        # gridding-free Toeplitz form) is replaced by it, wherever it occurs.
+        merged: list[Linop] = []
+        if any(getattr(g, "_native", False) for f in flat for g in f._factors()):
+            flat = [g for f in flat for g in f._factors()]
+        for f in flat:
+            if merged and getattr(f, "_native", False) and getattr(f, "toeplitz", False) \
+                    and not f.adjoint and merged[-1] is f.H:
+                merged.pop()
+                merged.extend(f.N._factors())
+            else:
+                merged.append(f)
+        flat = merged
         for left, right in zip(flat, flat[1:]):
             if right.oshape != left.ishape:
                 raise ValueError(f"cannot compose {left!r} with {right!r}: {right.oshape} is not {left.ishape}")

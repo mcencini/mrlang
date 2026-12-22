@@ -312,3 +312,89 @@ def test_multicoil_toeplitz_normal_is_fused(device):
     padded, index = ref_pad(maps * x, (nc, *big))
     expected = (maps.conj() * fftc(T * fftc(padded), inverse=True)[index]).sum(0)
     assert rel(N(x), expected) < 2e-6
+
+
+# --- non-uniform FFT (FINUFFT) -------------------------------------------------
+
+def nudft(traj, spatial):
+    """The explicit matrix of the non-uniform transform, in double precision."""
+    ndim = len(spatial)
+    grids = torch.meshgrid(*[torch.arange(n, dtype=torch.float64) - n // 2 for n in spatial], indexing="ij")
+    r = torch.stack([g.flatten() for g in grids], 1)                       # (pixels, ndim), image-axis order
+    k = traj.reshape(-1, ndim).double().flip(-1)                           # (kx, ky[, kz]) -> image-axis order
+    k = k * 2 * torch.pi / torch.tensor(spatial, dtype=torch.float64)
+    return torch.exp(-1j * (k @ r.T)) / (r.shape[0] ** 0.5)
+
+
+def random_traj(spatial, samples, seed):
+    g = torch.Generator().manual_seed(seed)
+    sizes = torch.tensor(tuple(reversed(spatial)), dtype=torch.float32)
+    return (torch.rand(*samples, len(spatial), generator=g) - 0.5) * sizes
+
+
+@pytest.mark.parametrize("spatial", [(16, 12), (15, 12), (8, 10, 6)])
+def test_nufft_forward_and_adjoint_match_the_direct_sum(spatial):
+    g = torch.Generator().manual_seed(5)
+    traj = random_traj(spatial, (7, 30), 3)
+    A = mr.NUFFT(traj, (3, *spatial))
+    assert A.oshape == (3, 7, 30) and A.H.ishape == (3, 7, 30)
+    M = nudft(traj, spatial)
+    x = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    y = torch.randn(3, 7, 30, dtype=torch.complex64, generator=g)
+    want = (M @ x.reshape(3, -1).to(torch.complex128).T).T.reshape(3, 7, 30)
+    assert rel(A(x).to(torch.complex128), want) < 5e-3      # default tolerance 1e-3
+    back = (M.conj().T @ y.reshape(3, -1).to(torch.complex128).T).T.reshape(3, *spatial)
+    assert rel(A.H(y).to(torch.complex128), back) < 5e-3
+    tight = mr.NUFFT(traj, (3, *spatial), tolerance=1e-6, upsampling=2.0)
+    assert rel(tight(x).to(torch.complex128), want) < 2e-5
+    assert "[FINUFFT]" in A.plan() and mr.cpu_level() in A.plan()
+
+
+def test_nufft_adjoint_passes_the_dot_test_and_gives_gradients():
+    g = torch.Generator().manual_seed(6)
+    spatial = (14, 16)
+    traj = random_traj(spatial, (50,), 4)
+    w = torch.rand(50, generator=g) + 0.5
+    A = mr.NUFFT(traj, spatial, weights=w, tolerance=1e-6, upsampling=2.0)
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g)
+    y = torch.randn(50, dtype=torch.complex64, generator=g)
+    lhs, rhs = torch.vdot(y, A(x)), torch.vdot(A.H(y).flatten(), x.flatten())
+    assert abs(lhs - rhs) / abs(lhs) < 1e-4
+    x.requires_grad_(True)
+    (A(x) - y).abs().pow(2).sum().backward()
+    want = 2 * A.H(A(x.detach()) - y)
+    assert rel(x.grad, want) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nufft_normal_is_the_fused_toeplitz_kernel(device):
+    g = torch.Generator().manual_seed(7)
+    spatial, nc = (16, 12), 4
+    traj = random_traj(spatial, (200,), 5).to(device)
+    w = (torch.rand(200, generator=g) + 0.5).to(device)
+    maps = torch.randn(nc, *spatial, dtype=torch.complex64, generator=g).to(device)
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
+    A = mr.NUFFT(traj, (nc, *spatial), weights=w)
+    C = mr.Multiply(maps, ishape=spatial)
+    E = A @ C
+    N = E.H @ E
+    assert "1 fused kernel" in N.plan(device) and "NUFFT" not in N.plan(device).split("\n", 1)[1]
+    M = nudft(traj.cpu(), spatial) * w.cpu().double()[:, None]
+    coil = (maps.cpu() * x.cpu()).reshape(nc, -1).to(torch.complex128)
+    want = (maps.cpu().conj().to(torch.complex128)
+            * (M.conj().T @ (M @ coil.T)).T.reshape(nc, *spatial)).sum(0)
+    assert rel(N(x).cpu().to(torch.complex128), want) < 2e-5
+    assert rel(A.N(maps * x).cpu().to(torch.complex128),
+               (M.conj().T @ (M @ coil.T)).T.reshape(nc, *spatial)) < 2e-5
+
+
+def test_nufft_reconstruction_by_conjugate_gradients():
+    g = torch.Generator().manual_seed(8)
+    spatial, nc = (16, 16), 4
+    traj = random_traj(spatial, (4 * 256,), 9)
+    maps = torch.randn(nc, *spatial, dtype=torch.complex64, generator=g)
+    truth = torch.randn(spatial, dtype=torch.complex64, generator=g)
+    E = mr.NUFFT(traj, (nc, *spatial), tolerance=1e-6, upsampling=2.0) @ mr.Multiply(maps, ishape=spatial)
+    y = E(truth)
+    x = mr.cg(E.H @ E, E.H(y), iters=60, tol=1e-7)
+    assert rel(x, truth) < 1e-3

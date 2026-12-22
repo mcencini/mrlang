@@ -73,11 +73,15 @@ _CUDA = [
 ]
 
 
-def _object(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
-    """Compile one form (its function already carries its symbol name)."""
+# Instruction levels CPU code is built for; the newest one the processor runs
+# is chosen when the libraries are loaded (see _runtime.cpu_level).
+CPU_LEVELS = ("x86-64", "x86-64-v3", "x86-64-v4")
+
+
+def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
+    """Lower one form to LLVM IR (its function carries its symbol name)."""
     opt = tool("MRLANG_OPT", str(_ROOT / "build" / "compiler" / "mrlang-opt"), "mrlang-opt")
     translate = tool("MLIR_TRANSLATE", "mlir-translate-18", "mlir-translate")
-    clang = tool("CLANG", "clang-18", "clang")
     name = symbol(text, even)
     src = work / f"{name}.mlir"
     src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
@@ -99,14 +103,23 @@ def _object(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Pat
     if "@memrefCopy" in code:
         raise CompileError(f"{name}: a buffer copy was left to MLIR's runner library, which is not shipped")
     ll.write_text(code)
-    flags = ["-O3", "-march=x86-64-v3"] if kind == "cpu" else ["-O2"]
-    obj = work / f"{name}.o"
-    run([clang, *flags, "-c", "-fPIC", "-Wno-override-module", str(work / f"{name}.ll"), "-o", str(obj)])
+    return ll
+
+
+def _object(ll: pathlib.Path, kind: str, level: str | None) -> pathlib.Path:
+    clang = tool("CLANG", "clang-18", "clang")
+    flags = ["-O3", f"-march={level}"] if kind == "cpu" else ["-O2"]
+    obj = ll.with_suffix(f".{level or kind}.o")
+    run([clang, *flags, "-c", "-fPIC", "-Wno-override-module", str(ll), "-o", str(obj)])
     return obj
 
 
-def build_library(forms: list[tuple[str, bool]], kind: str, out: pathlib.Path) -> list[str]:
+def build_library(forms: list[tuple[str, bool]], kind: str, out: pathlib.Path,
+                  levels: tuple[str, ...] = CPU_LEVELS) -> list[str]:
     """Compile forms into one kernel library; returns their symbols.
+
+    For the CPU, one library is written per level in CPU_LEVELS, as ``<stem>_<level>.so`` beside ``out``.  The forms are
+    lowered once; only the last step differs between levels.
 
     The runtime's symbols stay undefined: the runtime library is loaded
     first, globally, and they bind to it.
@@ -115,30 +128,47 @@ def build_library(forms: list[tuple[str, bool]], kind: str, out: pathlib.Path) -
     unique = {symbol(text, even): (text, even) for text, even in forms}.values()
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
-        objects = [str(_object(text, even, kind, work)) for text, even in unique]
-        tmp_out = out.with_suffix(f".{os.getpid()}.tmp")
-        run([clang, "-shared", *objects, "-o", str(tmp_out)])
-        os.replace(tmp_out, out)
+        irs = [_ir(text, even, kind, work) for text, even in unique]
+        for level in (levels if kind == "cpu" else (None,)):
+            objects = [str(_object(ll, kind, level)) for ll in irs]
+            dst = leveled(out, level)
+            tmp_out = dst.with_suffix(f".{os.getpid()}.tmp")
+            run([clang, "-shared", "-s", *objects, "-o", str(tmp_out)])
+            os.replace(tmp_out, dst)
     return [symbol(text, even) for text, even in unique]
 
 
+def leveled(path: pathlib.Path, level: str | None) -> pathlib.Path:
+    """``kernels_cpu.so`` -> ``kernels_cpu_x86-64-v3.so``."""
+    return path if level is None else path.with_name(f"{path.stem}_{level}{path.suffix}")
+
+
 def build_runtime(kind: str, out: pathlib.Path) -> None:
-    """Compile the runtime library for a device kind."""
+    """Compile the runtime library for a device kind (per level on the CPU)."""
     rt = _ROOT / "runtime"
-    tmp = out.with_suffix(f".{os.getpid()}.tmp")
     if kind == "cpu":
         inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'pocketfft'}"]
-        src = [str(p) for p in (rt / "cpu").glob("*.cpp")]
+        src = [str(p) for p in (rt / "cpu").glob("*.cpp") if p.name != "nufft.cpp"]  # tools/build_nufft.py
         zig = subprocess.run([sys.executable, "-m", "ziglang", "version"], capture_output=True).returncode == 0
-        if zig:  # old-glibc target, C++ library linked statically
-            run([sys.executable, "-m", "ziglang", "c++", "-target", "x86_64-linux-gnu.2.17", "-march=x86_64_v3",
-                 "-O3", "-fPIC", "-std=c++17", "-shared", "-s", *inc, *src, "-o", str(tmp)])
-        else:
-            cxx = tool("CLANGXX", "clang++-18", "clang++")
-            run([cxx, "-O3", "-march=x86-64-v3", "-fPIC", "-std=c++17", "-shared", "-static-libstdc++",
-                 "-static-libgcc", *inc, *src, "-o", str(tmp)])
+        for level in CPU_LEVELS:
+            dst = leveled(out, level)
+            tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+            # The FFT (pocketfft) measured 2.3 times slower compiled for
+            # AVX-512 than for AVX2 (512 x 512 transforms, 4 cores), so the
+            # runtime of the AVX-512 level is the AVX2 build.
+            level = "x86-64-v3" if level == "x86-64-v4" else level
+            if zig:  # old-glibc target, C++ library linked statically
+                run([sys.executable, "-m", "ziglang", "c++", "-target", "x86_64-linux-gnu.2.17",
+                     "-march=" + level.replace("-", "_"), "-O3", "-fPIC", "-std=c++17", "-shared", "-s",
+                     *inc, *src, "-o", str(tmp)])
+            else:
+                cxx = tool("CLANGXX", "clang++-18", "clang++")
+                run([cxx, "-O3", f"-march={level}", "-fPIC", "-std=c++17", "-shared", "-static-libstdc++",
+                     "-static-libgcc", *inc, *src, "-o", str(tmp)])
+            os.replace(tmp, dst)
     else:
+        tmp = out.with_suffix(f".{os.getpid()}.tmp")
         clang = tool("CLANG", "clang-18", "clang")
         run([clang, "-O2", "-fPIC", "-shared", f"-I{rt}", *[str(p) for p in (rt / "cuda").glob("*.c")],
              "-l:libdl.so.2", "-o", str(tmp)])
-    os.replace(tmp, out)
+        os.replace(tmp, out)

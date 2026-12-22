@@ -6,13 +6,14 @@ import ctypes
 import os
 import pathlib
 
-from ._compile import CompileError, build_library, symbol
+from ._compile import CPU_LEVELS, CompileError, build_library, leveled, symbol
 
 _KERNEL_DIR = pathlib.Path(os.environ.get("MRLANG_KERNELS", pathlib.Path(__file__).parent / "_kernels"))
 _RUNTIMES: dict[str, ctypes.CDLL] = {}
 _CATALOGS: dict[str, ctypes.CDLL | None] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
+_LEVEL: str | None = None
 
 
 def jit_enabled() -> bool:
@@ -24,11 +25,34 @@ def jit_compile_count() -> int:
     return _JIT_COMPILES
 
 
+def cpu_level() -> str:
+    """The instruction level CPU code runs at: the newest one built that this
+    processor supports (``MRLANG_CPU_LEVEL`` overrides, for testing)."""
+    global _LEVEL
+    if _LEVEL is None:
+        import torch
+
+        forced = os.environ.get("MRLANG_CPU_LEVEL")
+        if forced:
+            if forced not in CPU_LEVELS:
+                raise ValueError(f"MRLANG_CPU_LEVEL={forced!r}: expected one of {', '.join(CPU_LEVELS)}")
+            _LEVEL = forced
+        else:
+            have = torch.backends.cpu.get_cpu_capability().upper()
+            _LEVEL = {"AVX512": "x86-64-v4", "AVX2": "x86-64-v3"}.get(have, "x86-64")
+    return _LEVEL
+
+
+def _file(stem: str, kind: str) -> pathlib.Path:
+    path = _KERNEL_DIR / f"{stem}_{kind}.so"
+    return leveled(path, cpu_level()) if kind == "cpu" else path
+
+
 def runtime(kind: str) -> ctypes.CDLL:
     if kind not in _RUNTIMES:
         if kind not in ("cpu", "cuda"):
             raise ValueError(f"mrlang has no backend for device type {kind!r} yet")
-        path = _KERNEL_DIR / f"runtime_{kind}.so"
+        path = _file("runtime", kind)
         if not path.is_file():
             raise RuntimeError(f"the mrlang runtime library {path} is missing; run tools/build_kernels.py")
         # Global, so that kernel libraries loaded afterwards bind to it.
@@ -45,15 +69,52 @@ def runtime(kind: str) -> ctypes.CDLL:
     return _RUNTIMES[kind]
 
 
+_NUFFT: ctypes.CDLL | None = None
+
+
+def _openmp_libraries() -> list[pathlib.Path]:
+    import torch
+
+    names = sorted(pathlib.Path(torch.__file__).parent.glob("lib/libgomp*.so*"))
+    return names + sorted(pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*"))
+
+
+def nufft_library() -> ctypes.CDLL:
+    """The FINUFFT module of this processor's instruction level.  It is
+    linked without an OpenMP runtime and binds to PyTorch's, loaded globally
+    first, so FINUFFT's threads are PyTorch's pool."""
+    global _NUFFT
+    if _NUFFT is None:
+        path = _file("nufft", "cpu")
+        if not path.is_file():
+            raise RuntimeError(f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py")
+        for gomp in [*map(str, _openmp_libraries()), "libgomp.so.1"]:
+            try:
+                ctypes.CDLL(gomp, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+                break
+            except OSError:
+                continue
+        else:
+            raise RuntimeError("the NUFFT module needs GNU OpenMP (libgomp), which neither PyTorch nor the system has")
+        lib = ctypes.CDLL(str(path), mode=os.RTLD_NOW)
+        lib.mrlang_cpu_nufft_last_error.restype = ctypes.c_char_p
+        lib.mrlang_cpu_nufft_create.restype = ctypes.c_void_p
+        lib.mrlang_cpu_nufft_create.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+                                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double, ctypes.c_double,
+                                                ctypes.c_int]
+        lib.mrlang_cpu_nufft_destroy.argtypes = [ctypes.c_void_p]
+        lib.mrlang_cpu_nufft_destroy.restype = None
+        lib.mrlang_cpu_nufft_apply.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                               ctypes.c_void_p]
+        _NUFFT = lib
+    return _NUFFT
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool (GNU OpenMP builds), so
     one pool serves both and torch.set_num_threads governs it.  Where PyTorch
     uses another threading runtime, compiled code stays on one thread."""
-    import torch
-
-    names = sorted(pathlib.Path(torch.__file__).parent.glob("lib/libgomp*.so*"))
-    names += sorted(pathlib.Path(torch.__file__).parent.parent.glob("torch.libs/libgomp*.so*"))
-    for path in names:
+    for path in _openmp_libraries():
         try:
             gomp = ctypes.CDLL(str(path))
             entries = [ctypes.cast(getattr(gomp, n), ctypes.c_void_p)
@@ -76,14 +137,14 @@ def _jit(text: str, even: bool, kind: str):
     cache = pathlib.Path(os.environ.get("MRLANG_CACHE", pathlib.Path.home() / ".cache" / "mrlang"))
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"{name}_{kind}.so"
-    if not path.is_file():
-        build_library([(text, even)], kind, path)
+    if not (leveled(path, cpu_level()) if kind == "cpu" else path).is_file():
+        build_library([(text, even)], kind, path, levels=(cpu_level(),))
         _JIT_COMPILES += 1
         limit = int(os.environ.get("MRLANG_CACHE_KERNELS", "256"))
         files = sorted(cache.glob("mrlang_k_*.so"), key=lambda p: p.stat().st_atime)
         for old in files[: max(0, len(files) - limit)]:
             old.unlink(missing_ok=True)
-    key = str(path)
+    key = str(leveled(path, cpu_level()) if kind == "cpu" else path)
     if key not in _JIT:
         _JIT[key] = ctypes.CDLL(key)
     return getattr(_JIT[key], name)
@@ -94,7 +155,7 @@ def kernel(text: str, even: bool, kind: str):
     shipped catalog does not have it (and JIT is off)."""
     runtime(kind)
     if kind not in _CATALOGS:
-        path = _KERNEL_DIR / f"kernels_{kind}.so"
+        path = _file("kernels", kind)
         _CATALOGS[kind] = ctypes.CDLL(str(path)) if path.is_file() else None
     name = symbol(text, even)
     fn = getattr(_CATALOGS[kind], name, None) if _CATALOGS[kind] is not None else None

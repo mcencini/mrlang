@@ -22,7 +22,8 @@ a sequence of the kernels of its factors, and its plan says so.
 from ._apply import MissingKernel
 from ._compile import CompileError
 from ._linop import FFT, Linop, Multiply, Pad
+from ._nufft import NUFFT
 from ._solvers import cg
-from ._runtime import counters, jit_compile_count, threads_attached
+from ._runtime import counters, cpu_level, jit_compile_count, threads_attached
 
-__all__ = ["Linop", "Multiply", "FFT", "Pad", "MissingKernel", "CompileError", "counters", "jit_compile_count", "threads_attached", "cg"]
+__all__ = ["Linop", "Multiply", "FFT", "Pad", "NUFFT", "cpu_level", "MissingKernel", "CompileError", "counters", "jit_compile_count", "threads_attached", "cg"]

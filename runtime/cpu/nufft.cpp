@@ -1,0 +1,131 @@
+// Non-uniform FFT on the CPU: FINUFFT, linked in statically.
+//
+// One handle holds the sample coordinates and the FINUFFT plans made for
+// them, one per direction and batch size, so repeated applications pay for
+// sorting the points once.  Conventions are those of the rest of mrlang:
+// centered images, C order with x the last axis, single precision.
+//
+//   forward (FINUFFT type 2):  y_j = sum_r x[r] exp(-i k_j . r)
+//   adjoint (FINUFFT type 1):  x[r] = sum_j y_j exp(+i k_j . r)
+//
+// with k_j in radians per pixel.  Scaling is left to the caller.
+//
+// Threads are FINUFFT's own OpenMP regions.  The library is linked without
+// an OpenMP runtime and binds to the one the process already has (PyTorch's),
+// so the two share one pool.
+
+#include <complex>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <finufft.h>
+
+namespace {
+
+struct Handle {
+  int dim;
+  int64_t modes[3];
+  int64_t count;
+  double tolerance;
+  double upsampling;
+  int threads;
+  std::vector<float> x, y, z;
+  std::map<std::pair<int, int>, finufftf_plan> plans; // (adjoint, batch)
+  std::mutex lock;
+};
+
+thread_local std::string last_error;
+
+} // namespace
+
+extern "C" {
+
+__attribute__((visibility("default")))
+const char *mrlang_cpu_nufft_last_error() { return last_error.c_str(); }
+
+// modes: sizes with x first; kx, ky, kz: `count` coordinates each in radians
+// per pixel (ky, kz may be null below their dimension).
+__attribute__((visibility("default")))
+void *mrlang_cpu_nufft_create(int dim, const int64_t *modes, int64_t count, const float *kx,
+                              const float *ky, const float *kz, double tolerance,
+                              double upsampling, int threads) {
+  if (dim < 1 || dim > 3) {
+    last_error = "a non-uniform FFT has one to three dimensions";
+    return nullptr;
+  }
+  auto *h = new Handle;
+  h->dim = dim;
+  for (int i = 0; i < 3; ++i)
+    h->modes[i] = i < dim ? modes[i] : 1;
+  h->count = count;
+  h->tolerance = tolerance;
+  h->upsampling = upsampling;
+  h->threads = threads;
+  h->x.assign(kx, kx + count);
+  if (dim > 1)
+    h->y.assign(ky, ky + count);
+  if (dim > 2)
+    h->z.assign(kz, kz + count);
+  return h;
+}
+
+__attribute__((visibility("default")))
+void mrlang_cpu_nufft_destroy(void *handle) {
+  auto *h = static_cast<Handle *>(handle);
+  if (!h)
+    return;
+  for (auto &entry : h->plans)
+    finufftf_destroy(entry.second);
+  delete h;
+}
+
+// image: batch x modes (C order, x last); samples: batch x count.
+__attribute__((visibility("default")))
+int mrlang_cpu_nufft_apply(void *handle, int adjoint, int batch, std::complex<float> *image,
+                           std::complex<float> *samples) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+
+  finufftf_plan plan;
+  auto key = std::make_pair(adjoint ? 1 : 0, batch);
+  auto found = h->plans.find(key);
+  if (found != h->plans.end()) {
+    plan = found->second;
+  } else {
+    finufft_opts opts;
+    finufftf_default_opts(&opts);
+    opts.nthreads = h->threads;
+    opts.modeord = 0;             // centered modes
+    opts.showwarn = 0;
+    opts.allow_eps_too_small = 1; // plan at what single precision reaches
+    if (h->upsampling != 0.)
+      opts.upsampfac = h->upsampling;
+    int ret = finufftf_makeplan(adjoint ? 1 : 2, h->dim, h->modes, adjoint ? +1 : -1, batch,
+                                static_cast<float>(h->tolerance), &plan, &opts);
+    if (ret > 1) {
+      last_error = "FINUFFT could not make a plan (error " + std::to_string(ret) + ")";
+      return ret;
+    }
+    ret = finufftf_setpts(plan, h->count, h->x.data(), h->dim > 1 ? h->y.data() : nullptr,
+                          h->dim > 2 ? h->z.data() : nullptr, 0, nullptr, nullptr, nullptr);
+    if (ret > 1) {
+      finufftf_destroy(plan);
+      last_error = "FINUFFT rejected the sample coordinates (error " + std::to_string(ret) + ")";
+      return ret;
+    }
+    h->plans.emplace(key, plan);
+  }
+
+  int ret = finufftf_execute(plan, samples, image);
+  if (ret > 1) {
+    last_error = "FINUFFT failed to execute (error " + std::to_string(ret) + ")";
+    return ret;
+  }
+  return 0;
+}
+
+} // extern "C"

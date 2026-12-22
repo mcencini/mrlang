@@ -13,7 +13,8 @@ import dataclasses
 import torch
 
 from ._linop import Linop, form
-from ._runtime import jit_enabled, kernel, runtime
+from ._linop import _Compose as _compose
+from ._runtime import cpu_level, jit_enabled, kernel, runtime
 
 
 class MissingKernel(RuntimeError):
@@ -40,9 +41,33 @@ def _step(op: Linop, device: torch.device) -> Step | None:
     return Step(op, fn, weights) if fn is not None else None
 
 
+def _native(op: Linop) -> bool:
+    return getattr(op, "_native", False)
+
+
 def _plan(op: Linop, device: torch.device) -> Plan:
     cache = op.__dict__.setdefault("_plans", {})
     kind = device.type
+    if device not in cache and any(_native(f) for f in op._factors()):
+        # Library transforms (the NUFFT) are steps of their own; the compiled
+        # factors between them are planned, and fused, as usual.
+        steps: list[Step] = []
+        run: list[Linop] = []          # in order of application
+
+        def flush() -> None:
+            if run:
+                sub = run[0] if len(run) == 1 else _compose(list(reversed(run)))
+                steps.extend(_plan(sub, device).steps)
+                run.clear()
+
+        for f in reversed(op._factors()):
+            if _native(f):
+                flush()
+                steps.append(Step(f, None, []))
+            else:
+                run.append(f)
+        flush()
+        cache[device] = Plan(steps, fused=False)
     if device not in cache:
         whole = _step(op, device)
         if whole is not None:
@@ -65,8 +90,10 @@ def _plan(op: Linop, device: torch.device) -> Plan:
 def describe(op: Linop, device: torch.device) -> str:
     kind = device.type
     plan = _plan(op, device)
-    head = f"{op!r} on {kind}: " + ("1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence")
-    lines = [head] + [f"  {i + 1}. {s.op!r}" + ("" if s.op._even() else "  [odd FFT size: centered with phase weights, still fused]")
+    where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
+    head = f"{op!r} on {where}: " + ("1 fused kernel" if plan.fused else f"{len(plan.steps)} kernels in sequence")
+    lines = [head] + [f"  {i + 1}. {s.op!r}" + ("  [FINUFFT]" if _native(s.op) else "" if s.op._even()
+                                                 else "  [odd FFT size: centered with phase weights, still fused]")
                       for i, s in enumerate(plan.steps)]
     if plan.note:
         lines.append(f"  note: {plan.note}")
@@ -85,6 +112,10 @@ def _run(op: Linop, x: torch.Tensor) -> torch.Tensor:
     kind = x.device.type
     plan = _plan(op, x.device)
     x = x.to(torch.complex64).contiguous()
+    if any(_native(s.op) for s in plan.steps):
+        for step in plan.steps:
+            x = step.op._apply_native(x) if _native(step.op) else _run(step.op, x)
+        return x
     calls = []
     for step in plan.steps:
         for w in step.weights:

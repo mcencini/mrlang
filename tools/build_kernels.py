@@ -95,8 +95,9 @@ def main() -> None:
         t = time.perf_counter()
         build_runtime(kind, out / f"runtime_{kind}.so")
         symbols = build_library(forms, kind, out / f"kernels_{kind}.so")
-        size = (out / f"kernels_{kind}.so").stat().st_size / 2**20
-        print(f"{kind}: {len(symbols)} kernels, {size:.1f} MiB, {time.perf_counter() - t:.0f} s")
+        built = sorted(out.glob(f"kernels_{kind}*.so"))
+        sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
+        print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
 
 
 if __name__ == "__main__":
