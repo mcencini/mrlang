@@ -1,0 +1,60 @@
+name: fft-probe
+on:
+  push:
+    branches: [claude/project-thread-70i958]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install pytest ziglang numpy pyfftw
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          [ "$RUNNER_OS" != Windows ] || pip install mkl
+      - run: |
+          (lscpu || sysctl -a | grep brand) 2>/dev/null | grep -iE 'model name|brand' || true
+          python -c "import torch; print(torch.__config__.show())"
+          python - <<'P'
+          import ctypes, pathlib, sys
+          sys.path.insert(0, "src/mrlang")
+          import torch, _fft
+          p = _fft._torch_library(); print(p)
+          lib = ctypes.CDLL(p)
+          for n in ("DftiCommitDescriptor", "fftwf_plan_guru64_dft", "fftwf_plan_many_dft", "armpl_get_num_threads", "cblas_sgemm"):
+              print(n, hasattr(lib, n))
+          print(sorted(x.name for x in pathlib.Path(p).parent.iterdir() if x.is_file()))
+          print("mkl", _fft._mkl_library(), "pyfftw", _fft._pyfftw_libraries())
+          P
+      - name: Build
+        run: |
+          mkdir -p k
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) F="-march=x86_64_v3";; Linux-ARM64) F="";; macOS-*) F="-mcpu=apple_m1";;
+            Windows-*) F="-march=x86_64_v3 -D_USE_MATH_DEFINES -target x86_64-windows-gnu -Wl,--export-all-symbols";;
+          esac
+          time python -m ziglang c++ $F -O3 -std=c++17 -shared -Iruntime -Ithird_party/ducc0/src \
+            runtime/cpu/fft.cpp runtime/cpu/threads.cpp -o k/runtime.lib_
+          for l in x86-64 x86-64-v3 x86-64-v4; do cp k/runtime.lib_ k/runtime_cpu_$l.so; done
+      - name: Test and time
+        env:
+          MRLANG_KERNELS: ${{ github.workspace }}/k
+          PYTHONPATH: .
+        working-directory: src
+        run: |
+          export MRLANG_KERNELS=../k
+          python -c "import os; os.RTLD_NOW" || sed -i 's/os.RTLD_NOW/0/; s/os.RTLD_GLOBAL/0/; s/ | os.RTLD_NOW/ /' mrlang/_runtime.py
+          python -m pytest -q tests/test_fft_library.py -k "strided or unknown" 2>&1 | tail -15
+          python tests/bench_fft.py

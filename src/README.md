@@ -83,8 +83,8 @@ CPU code (generated kernels, the FFT runtime, FINUFFT) is built for x86-64
 baseline, AVX2 with FMA (`x86-64-v3`) and AVX-512 (`x86-64-v4`), and the
 newest level the processor runs is chosen when the libraries load.
 `mr.cpu_level()` and every plan report it; `MRLANG_CPU_LEVEL` forces one.
-The FFT runtime of the AVX-512 level is the AVX2 build, because pocketfft
-measured 2.3 times slower compiled for AVX-512.
+The FFT runtime of the AVX-512 level is the AVX2 build: DUCC0 gains nothing
+from AVX-512, and oneMKL picks its own instructions.
 
 ## Storage narrower than the arithmetic
 
