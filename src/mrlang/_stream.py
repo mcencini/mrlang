@@ -527,7 +527,13 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # its weights until Python's collector runs, because it and what it
         # caches (adjoint, normal, plans) refer to each other.  Run it now,
         # so that such memory is never the reason for slabs or streaming.
-        if gc.collect():
+        freed = gc.collect()
+        if device.type == "cuda":
+            # And the scratch volumes the line kernels keep between calls.
+            from . import _runtime
+
+            freed += _runtime.release_scratch(device)
+        if freed:
             free = free_memory(device)
             budget = int(free * (1.0 - s.headroom))
             if s.budget is not None:

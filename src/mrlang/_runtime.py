@@ -471,7 +471,27 @@ def lines():
     lib = ctypes.CDLL(str(path))
     lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_stream.restype = None
+    lib.mrlang_lines_held_bytes.restype = ctypes.c_uint64
+    lib.mrlang_lines_release.restype = None
     return lib
+
+
+def release_scratch(device=None) -> int:
+    """Hand back the card memory the line kernels keep between calls (two
+    volumes of the largest size they ran at); they take it again when they
+    next run.  Answers the bytes freed.  The planner calls this before it
+    calls memory short."""
+    lib = lines()
+    if lib is None:
+        return 0
+    held = int(lib.mrlang_lines_held_bytes())
+    if held:
+        import torch
+
+        with torch.cuda.device(device):
+            torch.cuda.synchronize()
+            lib.mrlang_lines_release()
+    return held
 
 
 def line_length(need: int) -> int:
@@ -529,5 +549,6 @@ def counters(kind: str = "cpu") -> dict[str, int]:
             launches=int(lib.mrlang_cuda_launch_count()),
             allocations=int(lib.mrlang_cuda_allocation_count()),
             cached_bytes=int(lib.mrlang_cuda_cached_bytes()),
+            line_bytes=0 if lines() is None else int(lines().mrlang_lines_held_bytes()),
         )
     return out
