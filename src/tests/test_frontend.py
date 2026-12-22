@@ -1133,3 +1133,19 @@ def test_pin_locks_host_memory_where_it_is():
     assert c.is_pinned()
     odd = torch.randn(8, 8, dtype=torch.complex64)[:, ::2]
     assert mr.pin(odd).is_pinned()  # not contiguous: a page-locked copy
+
+
+def test_slabs_after_the_operator_ran_whole():
+    """An operator that has run whole keeps a plan; its slabs must not
+    inherit it (they once did, and every slab but the first was wrong)."""
+    g = torch.Generator().manual_seed(106)
+    nc, n, m = 6, 24, 500
+    traj = (torch.rand(m, 2, generator=g) - 0.5) * n
+    maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    E = mr.NUFFT(traj, (nc, n, n)) @ mr.Coils(maps, (n, n))
+    want, normal = E(x), E.N(x)
+    with mr.memory(slab=3):
+        assert rel(E(x), want) < 1e-5
+        assert rel(E.N(x), normal) < 1e-5
+        assert rel(E.H(want), E.H(want.clone())) < 1e-6

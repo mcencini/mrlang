@@ -17,7 +17,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, LinearOperator, Multiply, Pad, _Adjoint
+from ._linop import _DERIVED, FFT, LinearOperator, Multiply, Pad, _Adjoint
 from ._runtime import nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
@@ -286,11 +286,7 @@ class NUFFT(LinearOperator):
         def build(n, take):
             other = object.__new__(NUFFT)
             other.__dict__.update(
-                {
-                    k: v
-                    for k, v in self.__dict__.items()
-                    if k not in ("_H", "_N", "_plans")
-                }
+                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
             )
             other.batch = (n,)
             if self.adjoint:

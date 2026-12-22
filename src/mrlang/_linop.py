@@ -68,6 +68,11 @@ class Emitter:
         return name
 
 
+#: What an operator derives from itself and keeps: never copied to an operator
+#: made from it (a slab of it would otherwise inherit the plan of the whole).
+_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole")
+
+
 class LinearOperator:
     """A linear map between complex tensors of fixed shapes.
 
