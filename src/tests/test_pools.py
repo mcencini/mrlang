@@ -76,12 +76,17 @@ def test_closed_forms(letters, bound, close, device, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("letters, bound", [("", True), ("B", False)])
+@pytest.mark.parametrize("letters, bound", [("", True), ("B", False), ("B", True)])
 def test_operators_made_ahead_or_in_the_kernel(letters, bound, device, monkeypatch):
     maps = voxels(letters, bound, False, device)
     g = torch.Generator().manual_seed(3)
     trains = 10.0 + 5.0 * torch.rand(60, generator=g)
-    s = mr.MRF(60 * torch.rand(60, generator=g), trains, TI=900.0)
+    # As long as three pools' series allows, or any time for two.
+    TI = 60.0 if letters and bound else 900.0
+    s = mr.MRF(60 * torch.rand(60, generator=g), trains, TI=TI)
+    for ms, fits in ((TI, True), (900.0, not (letters and bound))):
+        length = torch.tensor([1e-3 * ms])
+        assert _pools.in_kernel(maps, length, letters, bound) == fits
     M = s.operator((VOXELS,), *maps)
     x = M.initial(1.0, **maps)
     ahead, inside = [], []

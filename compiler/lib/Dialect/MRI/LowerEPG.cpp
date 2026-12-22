@@ -809,10 +809,22 @@ template <class F> void Emitter::closedForms(F &&body) {
     else
       with(kind, mrlang::Multi<2, Symbol>{});
   };
-  if (semisolid)
+  if (semisolid && pools > 1)
+    of(mrlang_pools::Pools<true, true>{});
+  else if (semisolid)
     of(mrlang_pools::Pools<false, true>{});
   else
     of(mrlang_pools::Pools<true, false>{});
+}
+
+// Which form three pools' exponential takes cannot be decided here: whoever
+// asks for `formed` has made sure that the series holds.
+template <class E, int n>
+mrlang_pools::Matrix<E, n> exponential(const mrlang_pools::Matrix<E, n> &x) {
+  if constexpr (n == 3)
+    return mrlang_pools::by_series<24>(mrlang_pools::Centred<E>(x));
+  else
+    return mrlang_pools::exponential(x);
 }
 
 /// `mix` for an interval of this length.
@@ -827,8 +839,8 @@ void Emitter::formOperators(Value seconds) {
       });
     };
     const Symbol time{seconds};
-    const auto e = mrlang_pools::exponential(mrlang_pools::lasting(rates.a, time));
-    const auto f = mrlang_pools::exponential(mrlang_pools::lasting(rates.c, time));
+    const auto e = ::exponential(mrlang_pools::lasting(rates.a, time));
+    const auto f = ::exponential(mrlang_pools::lasting(rates.c, time));
     for (int i = 0; i < n; ++i) {
       N grown = rates.rest[i];
       for (int j = 0; j < n; ++j) {
@@ -862,8 +874,7 @@ void Emitter::formSampled(Value seconds) {
     using P = decltype(kind);
     using N = std::decay_t<decltype(rates.rest[0])>;
     constexpr int m_ = P::m;
-    const auto f =
-        mrlang_pools::exponential(mrlang_pools::lasting(rates.c, Symbol{seconds}));
+    const auto f = ::exponential(mrlang_pools::lasting(rates.c, Symbol{seconds}));
     for (int j = 0; j < m_; ++j) {
       mrlang::Complex<N> sum = f.at[0][j];
       for (int i = 1; i < m_; ++i)

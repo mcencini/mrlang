@@ -370,9 +370,9 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
     orders are kept in registers."""
     out = []
     classes = [(group, sets) for group, sets in DERIVATIVES.items() if group != "pools"]
-    two = ("pools2+formed", "pools1+semisolid+formed")
-    for group in (*two, "pools2", "pools1+semisolid", "pools2+semisolid"):
-        classes.append((group, DERIVATIVES["pools"]))
+    for pools in ("pools2", "pools1+semisolid", "pools2+semisolid"):
+        for group in (pools, pools + "+formed"):
+            classes.append((group, DERIVATIVES["pools"]))
     for group, sets in classes:
         sizes = POOL_CAPACITIES if group.startswith("pools") else CAPACITIES
         sizes = (0,) if kind == "cpu" else sizes

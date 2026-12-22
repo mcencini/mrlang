@@ -225,6 +225,33 @@ def operators(
     return _padded(torch.cat(parts, -1))
 
 
+SPREAD = 4.0
+
+
+def in_kernel(tissue, lengths, letters: str, bound: bool) -> bool:
+    """Whether a kernel can form the operators itself, where an interval differs
+    from the one before.  Two pools' closed form is short.  That of three is a
+    series while the eigenvalues of every interval are close together, which one
+    pass over the voxels tells: BlochSim's ``narrow_three_pool``."""
+    if len(letters) + bound < 2:
+        return True
+    if letters != "B":
+        return False
+    names = _properties(letters, bound)
+    t = {k: tissue[k].to(torch.float64) for k in names if k in tissue}
+    fb, fc = t["poolB_fraction"], t["bound_fraction"]
+    kb, kc = t["poolB_exchange"], t["bound_exchange"]
+    free = 1.0 - fb - fc
+    a = -kb * fb - kc * fc - 1000.0 / t["T1"]
+    b = -kb * free - 1000.0 / t["poolB_T1"]
+    c = -kc * free - 1000.0 / t["bound_T1"]
+    mean = (a + b + c) / 3.0
+    a, b, c = a - mean, b - mean, c - mean
+    minors = a * b + a * c + b * c - (kb**2 * fb + kc**2 * fc) * free
+    rate = torch.sqrt((-2.0 * minors).clamp_min(0.0)).max()
+    return bool(rate * float(lengths.max()) <= SPREAD)
+
+
 def properties(tissue, lengths, letters: str, bound: bool, wrt=()) -> torch.Tensor:
     """What a kernel forms the operators from, instead of ``operators``: ``(1 +
     wrt, properties, voxels)``, the tissue and the directions of derivatives."""

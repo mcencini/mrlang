@@ -269,8 +269,10 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     With `formed` the kernel forms the operators itself, where an interval
     differs from the one before, and `exchange[row, property, voxel]` holds
     the tissue instead, in the order of runtime/pools.h: row 0 the values,
-    and a row per derivative listed as 7 and 8 the direction it is along.  For
-    two pools, whose operators have a short closed form.
+    and a row per derivative listed as 7 and 8 the direction it is along.  At
+    most one pool may precess beside the free water.  With a semisolid one as
+    well, the squared distances of an interval's three eigenvalues from their
+    mean may add up to 16.
 
     Outputs are interleaved complex: `signal[row, 2 v]` for a unit amplitude,
     and `jacobian[row, k, 2 v]`, multiplied by the voxel's amplitude and by

@@ -195,14 +195,15 @@ template <class N> struct Centred {
 };
 
 // three_pool_step where the eigenvalues are close: the exponential's series,
-// each power beyond the second made of lower ones.
-template <class N> MRLANG_HD Matrix<N, 3> by_series(const Centred<N> &c) {
+// each power beyond the second made of lower ones.  As in BlochSim, 24 terms
+// hold single precision up to a spread of 4 (see spread in _pools.py).
+template <int TERMS, class N> MRLANG_HD Matrix<N, 3> by_series(const Centred<N> &c) {
   using F = typename Innermost<N>::type;
   const N none = c.third * F(0);
   N flat = none + F(1), linear = none, square = none;
   N sum_flat = flat, sum_linear = none, sum_square = none;
   F weight = F(1);
-  for (int k = 1; k < 16; ++k) {
+  for (int k = 1; k < TERMS; ++k) {
     const N next = flat - square * c.minors;
     flat = square * c.determinant;
     square = linear;
@@ -265,7 +266,7 @@ template <class N> MRLANG_HD Matrix<N, 3> exponential(const Matrix<N, 3> &x) {
   const auto near = spread < F(1);
   Matrix<N, 3> out;
   if (all_(near) || mixed_(near))
-    out = by_series(c);
+    out = by_series<16>(c);
   if (all_(near))
     return out;
   for (int w = 0; w < L::COUNT; ++w) {

@@ -43,6 +43,7 @@ from ._pools import (
     POOL_PROPERTIES,
     absorption,
     carried,
+    in_kernel,
     operators,
     properties,
     uniform_t2,
@@ -65,7 +66,7 @@ AVERAGED = 1 << 16  # voxels at a time, when averaging over the slice
 #: Orders a card's kernels hold, one kernel for each: up to 24 in registers,
 #: more on the threads' stacks.
 CAPACITIES = (12, 24, 64)
-FORMED = True  # two pools' operators inside the kernel
+FORMED = True  # operators inside the kernel where that is possible
 POOL_CAPACITIES = (24,)  # with several pools
 
 PROPERTIES = ("T1", "T2", "B1", "B0", "inv_efficiency", "T2prime", "D")
@@ -903,9 +904,7 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     kind, device = simulation_kind(tissue), signal.device
     letters, bound = carried(tissue)
     t2 = uniform_t2(tissue.get("bound_T2")) if bound else None
-    # Two pools' operators have a short closed form, which the kernel evaluates
-    # where an interval differs from the one before.
-    formed = FORMED and len(letters) + bound == 1
+    formed = FORMED and in_kernel(tissue, tables.lengths, letters, bound)
     m = 1 + len(letters)
     entries = (m + bound) * (m + bound + 1) + 2 * m * m
     bytes_each = 4 * 3 * entries * (1 + len(tables.lengths))

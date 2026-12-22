@@ -150,8 +150,8 @@ def test_ill_formed_simulations_are_refused(tmp_path):
         run(several.replace("pools = 2", "pools = 0"))
     formed = _epg.epg_form((7, 8), True, True, False, 0, "pools2+formed")
     run(formed)
-    with pytest.raises(_compile.CompileError, match="two of them"):
-        run(formed.replace("formed", "semisolid, formed"))
+    with pytest.raises(_compile.CompileError, match="at most one"):
+        run(formed.replace("pools = 2", "pools = 3"))
     flowing = _epg.epg_form((0, 1, 9), True, True, False, 0, "flow")
     run(flowing)
     with pytest.raises(_compile.CompileError, match="`flow` needs"):
