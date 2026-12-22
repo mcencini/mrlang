@@ -10,7 +10,7 @@ torch.manual_seed(0)
 
 
 def rel(a, b):
-    return float((a - b).norm() / b.norm())
+    return ((a - b).norm() / b.norm()).item()
 
 
 def phantom(n):
