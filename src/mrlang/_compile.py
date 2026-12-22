@@ -17,10 +17,13 @@ import hashlib
 import os
 import pathlib
 import platform
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 #: Bump when the pipelines below or the compiler change what they produce.
@@ -264,8 +267,37 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
         raise CompileError(
             f"{name}: a buffer copy was left to MLIR's runner library, which is not shipped"  # noqa: E501
         )
+    if kind == "cuda":
+        code = _deflate_images(code)
     ll.write_text(code)
     return ll
+
+
+_IMAGE = re.compile(r'(_kernel_bin_cst = internal constant )\[(\d+) x i8\] c"([^"]*)"')
+_ESCAPE = re.compile(rb"\\([0-9A-Fa-f]{2})")
+
+
+def _deflate_images(code: str) -> str:
+    """Store each kernel's PTX text deflated: it is most of a card's library
+    (58 of 60 MiB of the models') and shrinks about six times.  The runtime
+    inflates an image the first time its kernel is used
+    (mgpuModuleLoadJIT in runtime/cuda/driver.c, with zlib's puff): a few
+    milliseconds, once per kernel and process.  The image becomes "MRZ1",
+    the lengths of the text and of the deflated data as 32-bit little-endian
+    numbers, and the data as a raw deflate stream."""
+
+    def pack(m: re.Match) -> str:
+        raw = _ESCAPE.sub(
+            lambda e: bytes([int(e.group(1), 16)]), m.group(3).encode("latin-1")
+        )
+        assert len(raw) == int(m.group(2))
+        squeeze = zlib.compressobj(9, zlib.DEFLATED, -15)
+        data = squeeze.compress(raw) + squeeze.flush()
+        image = b"MRZ1" + struct.pack("<II", len(raw), len(data)) + data
+        text = "".join(f"\\{b:02X}" for b in image)
+        return f'{m.group(1)}[{len(image)} x i8] c"{text}"'
+
+    return _IMAGE.sub(pack, code)
 
 
 def _object(
@@ -426,7 +458,9 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
                 "-fPIC",
                 "-shared",
                 f"-I{rt}",
+                f"-I{_ROOT / 'third_party' / 'puff'}",
                 *[str(p) for p in (rt / "cuda").glob("*.c")],
+                str(_ROOT / "third_party" / "puff" / "puff.c"),
                 "-l:libdl.so.2",
                 "-o",
                 str(tmp),

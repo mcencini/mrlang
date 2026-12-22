@@ -94,6 +94,110 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 	return 3 * reversed(e % N, l.log2) + e / N;
 }
 
+/* One stage over the whole tile, by its radix.  `h` is the half span of the
+ * stage's first radix-2 step: stage<2> is the butterfly over (i, i + h) with
+ * w_(2h)^pos; stage<4> is that one and the next (half span h / 2) in a
+ * single pass over (i, i + h/2, i + h, i + 3h/2), the same arithmetic in the
+ * same order, so the frequencies come out where the radix-2 stages put them. */
+template <unsigned Radix> struct stage;
+
+template <> struct stage<2> {
+
+	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
+	{
+		const unsigned step = P / (2 * h);	/* w_(2h)^pos = tw[pos * step] */
+		const unsigned items = (P / 2) * T;
+
+		for (unsigned k = tid; k < items; k += nthreads) {
+
+			const unsigned c = k % T, m = k / T;
+			const unsigned group = m / h, pos = m % h;
+			const size_t i0 = (size_t)group * 2 * h + pos;
+			cplx* p = tile + c;
+			const cplx a = p[i0 * Q], b = p[(i0 + h) * Q];
+
+			p[i0 * Q] = cadd(a, b);
+			p[(i0 + h) * Q] = cmul(csub(a, b), tw[pos * step]);
+		}
+	}
+
+	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
+	{
+		const unsigned step = P / (2 * h);
+		const unsigned items = (P / 2) * T;
+
+		for (unsigned k = tid; k < items; k += nthreads) {
+
+			const unsigned c = k % T, m = k / T;
+			const unsigned group = m / h, pos = m % h;
+			const size_t i0 = (size_t)group * 2 * h + pos;
+			cplx* p = tile + c;
+			const cplx a = p[i0 * Q], b = cmulc(p[(i0 + h) * Q], tw[pos * step]);
+
+			p[i0 * Q] = cadd(a, b);
+			p[(i0 + h) * Q] = csub(a, b);
+		}
+	}
+};
+
+/* (a - b) (-i) and (a - b) i, the quarter turns between the two steps. */
+MRLANG_DEVICE cplx cdown(cplx a) { cplx c; c.x = a.y; c.y = -a.x; return c; }
+MRLANG_DEVICE cplx cup(cplx a) { cplx c; c.x = -a.y; c.y = a.x; return c; }
+
+template <> struct stage<4> {
+
+	/* h: half span of the first step (>= 2); quarter = h / 2. */
+	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
+	{
+		const unsigned q = h / 2;
+		const unsigned step = P / (2 * h);
+		const unsigned items = (P / 4) * T;
+
+		for (unsigned k = tid; k < items; k += nthreads) {
+
+			const unsigned c = k % T, m = k / T;
+			const unsigned group = m / q, pos = m % q;
+			const size_t i0 = (size_t)group * 2 * h + pos;
+			cplx* p = tile + c;
+			const cplx x0 = p[i0 * Q], x1 = p[(i0 + q) * Q], x2 = p[(i0 + h) * Q], x3 = p[(i0 + h + q) * Q];
+			const cplx w1 = tw[pos * step], w2 = tw[2 * pos * step];
+			const cplx s0 = cadd(x0, x2), s1 = cadd(x1, x3);
+			const cplx d0 = cmul(csub(x0, x2), w1), d1 = cmul(cdown(csub(x1, x3)), w1);
+
+			p[i0 * Q] = cadd(s0, s1);
+			p[(i0 + q) * Q] = cmul(csub(s0, s1), w2);
+			p[(i0 + h) * Q] = cadd(d0, d1);
+			p[(i0 + h + q) * Q] = cmul(csub(d0, d1), w2);
+		}
+	}
+
+	/* h: half span of the second (longer) step undone; the first has h / 2. */
+	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
+	{
+		const unsigned q = h / 2;
+		const unsigned step = P / (2 * h);
+		const unsigned items = (P / 4) * T;
+
+		for (unsigned k = tid; k < items; k += nthreads) {
+
+			const unsigned c = k % T, m = k / T;
+			const unsigned group = m / q, pos = m % q;
+			const size_t i0 = (size_t)group * 2 * h + pos;
+			cplx* p = tile + c;
+			const cplx w1 = tw[pos * step], w2 = tw[2 * pos * step];
+			const cplx y0 = p[i0 * Q], y1 = cmulc(p[(i0 + q) * Q], w2);
+			const cplx y2 = p[(i0 + h) * Q], y3 = cmulc(p[(i0 + h + q) * Q], w2);
+			const cplx s0 = cadd(y0, y1), s1 = csub(y0, y1);
+			const cplx d0 = cmulc(cadd(y2, y3), w1), d1 = cup(cmulc(csub(y2, y3), w1));
+
+			p[i0 * Q] = cadd(s0, d0);
+			p[(i0 + q) * Q] = cadd(s1, d1);
+			p[(i0 + h) * Q] = csub(s0, d0);
+			p[(i0 + h + q) * Q] = csub(s1, d1);
+		}
+	}
+};
+
 /* The tile: element j of line c at tile[j * Q + c], T lines; `tw` holds
  * exp(-2 pi i k / P) for k < P.  One call does thread `tid`'s share of
  * `nthreads` of every stage, with a synchronisation after each. */
@@ -123,29 +227,21 @@ MRLANG_DEVICE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const c
 		MRLANG_SYNC();
 	}
 
-	const unsigned thirds = P / N;
+	/* Radix 4 while two stages are left, then one of radix 2 if the count
+	 * is odd: half the synchronisations and half the passes over the tile. */
+	unsigned h = N / 2;
 
-	for (unsigned h = N / 2; h >= 1; h /= 2) {
+	for (; h >= 2; h /= 4) {
 
-		const unsigned step = P / (2 * h);	/* w_(2h)^pos = tw[pos * step] */
-		const unsigned items = (P / 2) * T;
-
-		for (unsigned k = tid; k < items; k += nthreads) {
-
-			const unsigned c = k % T, m = k / T;
-			const unsigned group = m / h, pos = m % h;
-			const size_t i0 = (size_t)group * 2 * h + pos;
-			cplx* p = tile + c;
-			const cplx a = p[i0 * Q], b = p[(i0 + h) * Q];
-
-			p[i0 * Q] = cadd(a, b);
-			p[(i0 + h) * Q] = cmul(csub(a, b), tw[pos * step]);
-		}
-
+		stage<4>::forward(tile, Q, T, P, h, tw, tid, nthreads);
 		MRLANG_SYNC();
 	}
 
-	(void)thirds;
+	if (1 == h) {
+
+		stage<2>::forward(tile, Q, T, P, h, tw, tid, nthreads);
+		MRLANG_SYNC();
+	}
 }
 
 MRLANG_DEVICE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned tid, unsigned nthreads)
@@ -153,23 +249,24 @@ MRLANG_DEVICE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const c
 	const unsigned P = l.P;
 	const unsigned N = l.three ? P / 3 : P;
 
-	for (unsigned h = 1; h <= N / 2; h *= 2) {
+	/* The forward stages undone in reverse: the radix-2 one first where
+	 * the count is odd, then radix 4 from the shortest span up. */
+	unsigned h = 1;
 
-		const unsigned step = P / (2 * h);
-		const unsigned items = (P / 2) * T;
+	if (l.log2 & 1) {
 
-		for (unsigned k = tid; k < items; k += nthreads) {
+		stage<2>::inverse(tile, Q, T, P, h, tw, tid, nthreads);
+		MRLANG_SYNC();
+		h = 4;
 
-			const unsigned c = k % T, m = k / T;
-			const unsigned group = m / h, pos = m % h;
-			const size_t i0 = (size_t)group * 2 * h + pos;
-			cplx* p = tile + c;
-			const cplx a = p[i0 * Q], b = cmulc(p[(i0 + h) * Q], tw[pos * step]);
+	} else {
 
-			p[i0 * Q] = cadd(a, b);
-			p[(i0 + h) * Q] = csub(a, b);
-		}
+		h = 2;
+	}
 
+	for (; h <= N / 2; h *= 4) {
+
+		stage<4>::inverse(tile, Q, T, P, h, tw, tid, nthreads);
 		MRLANG_SYNC();
 	}
 
