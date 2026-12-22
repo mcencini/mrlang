@@ -1164,13 +1164,21 @@ def test_two_streams_wait_for_work_queued_on_the_card():
     P = mr.Sampling(mask, (nc, n, n))
     want = (P @ F @ mr.Coils(maps.cuda(), (n, n))).N(x)
     bank = mr.pin(maps.clone())
-    busy = torch.randn(1024, 1024, device="cuda")
+    busy = torch.randn(3000, 3000, device="cuda")
     for _ in range(20):
+        torch.cuda.synchronize()
         with mr.memory(slab=4, streams=2):
             N = (P @ F @ mr.Coils(bank, (n, n))).N  # new buffers every time
-            for _ in range(4):
-                junk = busy @ busy  # work queued on the main stream
-                del junk  # its memory is free for PyTorch to hand out again
+            # Blocks of the staging buffers' size (PyTorch pools by size)...
+            junk = [
+                torch.empty(4, n, n, dtype=torch.complex64, device="cuda")
+                for _ in range(4)
+            ]
+            for _ in range(3):
+                busy @ busy  # ...the main stream kept busy...
+            for j in junk:
+                j.fill_(7)  # ...and writes to them queued behind that.
+            del j, junk  # their memory is what the staging buffers get
             first = N(x)
-            second = N(x)  # straight after, while the first is still queued
+            second = N(x)
         assert rel(first, want) < 1e-5 and rel(second, want) < 1e-5

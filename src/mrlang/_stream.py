@@ -559,11 +559,12 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
     copies = torch.cuda.Stream(device) if two else None
     main = torch.cuda.current_stream(device) if cuda else None
     if two:
-        # Whatever is queued on the main stream comes first: the kernels of
-        # the application before this one may still read the staging buffers,
-        # and new buffers may be memory that queued work has not finished
-        # with.  Without this wait the copies overwrote it (wrong results in
+        # Whatever is queued on the main stream comes first.  New staging
+        # buffers may be memory that queued work has not finished with:
+        # without this wait the copies were overwritten (wrong results in
         # about 1 application in 5,000 on an RTX 4060, 19 in 20 when forced).
+        # It also orders the copies after the application before this one,
+        # which reads the same buffers (never seen to go wrong).
         copies.wait_stream(main)
     ready: list = [None] * buffers
     released: list = [None] * buffers
