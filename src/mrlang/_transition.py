@@ -101,7 +101,7 @@ def _composed(weight, theta, turn_z):
     turns = turn_z.to(torch.float64).repeat_interleave(len(theta))
     with torch.enable_grad():
         flips.requires_grad_()
-        pair = _Play.apply(drive, flips, None, None, turns, None, start)
+        pair = _Play.apply(drive, flips, None, None, turns, None, None, start)
         # Points do not depend on each other: one sweep per number of a pair.
         slopes = [
             torch.autograd.grad(pair[i].sum(), flips, retain_graph=True)[0][0, :, 0]

@@ -46,7 +46,7 @@ template <class T> struct Point {
 
 template <class S, class T> __global__ void k_pulse(Problem<T> p) {
   const int64_t slot = int64_t(blockIdx.x) * WIDTH + threadIdx.x;
-  const int64_t numbers = p.samples * (2 * p.channels + 3);
+  const int64_t numbers = p.samples * (2 * p.channels + 4);
   Point<T> env{p.first + (slot < p.count ? slot : p.count - 1), slot,
                (p.count + WIDTH - 1) / WIDTH * WIDTH, slot < p.count,
                p.totals + slot / 32 * numbers};

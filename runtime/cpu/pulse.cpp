@@ -67,7 +67,7 @@ template <class T, class N> struct Points {
 template <class S, class N, class T> void run(const Problem<T> &p) {
   using Env = Points<T, N>;
   const int64_t slots = (p.samples + SEGMENT - 1) / SEGMENT * S::STATES;
-  const int64_t numbers = p.samples * (2 * p.channels + 3);
+  const int64_t numbers = p.samples * (2 * p.channels + 4);
 #pragma omp parallel for schedule(static) if (p.points * p.samples > 4096)
   for (int64_t first = 0; first < p.points; first += Env::WIDE) {
     const int64_t slot = omp_get_thread_num();

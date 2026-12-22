@@ -99,12 +99,14 @@ def test_gradients_match_differences(device, large):
     }
 
     def pair(**x):
-        return torch.view_as_real(torch.stack(mr.spinors(dt=DT, **x)))
+        return torch.view_as_real(torch.stack(mr.spinors(**{"dt": DT, **x})))
 
     def magnetization(**x):
         return mr.play_pulse(dt=DT, **x)
 
-    for f, inputs in ((pair, given), (magnetization, {**given, **more})):
+    dwells = DT * torch.linspace(1, 3, SAMPLES, dtype=torch.float64, device=device)
+    apart = {**given, "dt": dwells}
+    for f, inputs in ((pair, given), (pair, apart), (magnetization, {**given, **more})):
         leaves = {k: v.clone().requires_grad_() for k, v in inputs.items()}
         out = f(**leaves)
         by = torch.randn(out.shape, dtype=out.dtype, generator=g).to(device)
@@ -128,7 +130,22 @@ def test_one_axis_and_a_dwell_per_sample(device):
     slow = torch.linspace(1, 3, SAMPLES, dtype=torch.float64, device=device)
     a2, b2 = mr.spinors(b1 / slow, DT * slow, gradient=gradient / slow, positions=z)
     assert (a - a2).abs().max() < 1e-12 and (b - b2).abs().max() < 1e-12
+    # A sample of three dwells is three equal samples of one.
+    times = 1 + torch.arange(SAMPLES, device=device) % 3
+    more = {k: given[k] for k in ("positions", "off_resonance", "maps")}
+    whole = mr.spinors(
+        given["b1"], DT * times.double(), gradient=given["gradient"], **more
+    )
+    b1s, gradients = (
+        given[k].repeat_interleave(times, dim)
+        for k, dim in (("b1", 1), ("gradient", 0))
+    )
+    apart = mr.spinors(b1s, DT, gradient=gradients, **more)
+    for x, y in zip(whole, apart, strict=True):
+        assert (x - y).abs().max() < 1e-12
     alone = mr.spinors(b1, DT)
+    with pytest.raises(ValueError, match="relaxation"):
+        mr.play_pulse(b1, DT * slow, T2=50.0)
     assert alone[0].shape == (1,)
     with pytest.raises(ValueError, match="needs positions"):
         mr.spinors(b1, DT, gradient=gradient)

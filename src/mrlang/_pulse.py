@@ -26,8 +26,8 @@ class _Problem(ctypes.Structure):
     _fields_ = [
         *(
             (n, ctypes.c_void_p)
-            for n in "drive maps gradient places offset keep start out by_out totals "
-            "kept by_maps by_places by_offset by_keep by_start".split()
+            for n in "drive maps gradient places offset dwell keep start out by_out "
+            "totals kept by_maps by_places by_offset by_keep by_start".split()
         ),
         *((n, ctypes.c_int64) for n in ("samples", "points", "first", "count")),
         *(
@@ -73,7 +73,7 @@ class _Play(torch.autograd.Function):
     the units of runtime/pulse.h, and all but ``drive`` and ``start`` may be
     None."""
 
-    NAMES = "drive", "maps", "gradient", "places", "offset", "keep", "start"
+    NAMES = "drive maps gradient places offset dwell keep start".split()
 
     @staticmethod
     def forward(ctx, *tensors):
@@ -112,9 +112,9 @@ class _Play(torch.autograd.Function):
         by = {
             n: torch.zeros_like(t)
             for n, t in zip(_Play.NAMES, tensors, strict=True)
-            if t is not None and needed[n] and n not in ("drive", "gradient")
+            if t is not None and needed[n] and n not in ("drive", "gradient", "dwell")
         }
-        numbers = samples * (2 * channels + 3)
+        numbers = samples * (2 * channels + 4)
         slots = -(-samples // SEGMENT) * start.shape[0]
         by_samples = torch.zeros(numbers, dtype=torch.float64, device=device)
         if points:
@@ -136,9 +136,11 @@ class _Play(torch.autograd.Function):
                 by_samples += totals.sum(0)
         by_samples = by_samples.view(samples, -1).to(start.dtype)
         if needed["drive"]:
-            by["drive"] = by_samples[:, :-3].unflatten(1, (channels, 2)).movedim(1, 0)
+            by["drive"] = by_samples[:, :-4].unflatten(1, (channels, 2)).movedim(1, 0)
         if needed["gradient"]:
-            by["gradient"] = by_samples[:, -3:]
+            by["gradient"] = by_samples[:, -4:-1]
+        if needed["dwell"]:
+            by["dwell"] = by_samples[:, -1]
         return tuple(by.get(n) for n in _Play.NAMES)
 
 
@@ -177,7 +179,9 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
         raise ValueError(f"spins do not match: {counts} positions, frequencies, ...")
     if (gradient is None) != (positions is None):
         raise ValueError("a gradient needs positions, and positions a gradient")
-    turn = 2 * math.pi * GAMMA * on(dt)
+    turn, dwell = 2 * math.pi * GAMMA * on(dt), None
+    if turn.numel() not in (1, b1.shape[1]):
+        raise ValueError(f"{turn.numel()} dwells for {b1.shape[1]} samples")
     if gradient is not None:
         gradient = on(gradient)
         if gradient.shape[0] != b1.shape[1]:
@@ -194,15 +198,19 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
         gradient = (gradient * turn.reshape(-1, 1)).contiguous()
         positions = positions.expand(points, 3).mT.contiguous()
     if off_resonance is not None:
-        if on(dt).numel() != 1:
-            raise ValueError("off-resonance takes one dwell for all samples")
-        off_resonance = 2 * math.pi * on(dt) * off_resonance
+        off_resonance = 2 * math.pi * off_resonance
+        if on(dt).numel() == 1:
+            off_resonance = on(dt) * off_resonance
+        else:
+            dwell = on(dt).contiguous()
         off_resonance = off_resonance.expand(points).contiguous()
     if maps is not None:
         maps = torch.view_as_real(maps.expand(channels, points).resolve_conj())
         maps = maps.contiguous()
     drive = torch.view_as_real((b1 * turn).resolve_conj()).contiguous()
     keep = None
+    if (T1 is not None or T2 is not None) and on(dt).numel() != 1:
+        raise ValueError("relaxation takes one dwell for all samples")
     if T1 is not None or T2 is not None:
         # Half before the rotation of a sample and half after it.
         rows = [
@@ -219,7 +227,9 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
         start[0] = 1
     else:
         start = start.expand(points, 3).mT.contiguous()
-    return _Play.apply(drive, maps, gradient, positions, off_resonance, keep, start)
+    return _Play.apply(
+        drive, maps, gradient, positions, off_resonance, dwell, keep, start
+    )
 
 
 def spinors(
@@ -235,7 +245,7 @@ def spinors(
     Parameters
     ----------
     b1 : complex ``(samples,)`` or ``(channels, samples)``, in tesla
-    dt : seconds per sample; without off-resonance also one per sample
+    dt : seconds per sample, one for all or one each
     gradient : ``(samples,)`` or ``(samples, 3)``, in T/m
     positions : ``(points,)`` or ``(points, 3)``, in m
     off_resonance : ``(points,)``, in Hz

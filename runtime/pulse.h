@@ -30,13 +30,14 @@ template <class T> struct Problem {
   const T *maps;     // (channels, points) pairs
   const T *gradient; // (samples, 3), rad per sample and metre
   const T *places;   // (3, points), m
-  const T *offset;   // (points), rad per sample
+  const T *offset;   // (points), rad per sample, or per unit of `dwell`
+  const T *dwell;    // (samples)
   const T *keep;     // (2, points): what half a sample leaves of T1's and T2's
   const T *start;    // (states, points)
   T *out;            // (states, points)
   // Backward: the gradient by `out`, and those by the rest.
   const T *by_out;
-  double *totals;                               // (groups, samples, 2 channels + 3)
+  double *totals;                               // (groups, samples, 2 channels + 4)
   T *kept;                                      // (segments, states, points)
   T *by_maps, *by_places, *by_offset, *by_keep; // as what they are of
   T *by_start;
@@ -185,7 +186,7 @@ template <class N, class T, class Env> struct Field {
     return env.pair(p.maps + 2 * channel * p.points);
   }
   MRLANG_HD Vec<N> operator()(int64_t sample) const {
-    Vec<N> u{N{}, N{}, offset};
+    Vec<N> u{N{}, N{}, p.dwell ? offset * p.dwell[sample] : offset};
     for (int c = 0; c < p.channels; ++c) {
       const T *b = p.drive + 2 * (c * p.samples + sample);
       if (p.maps) {
@@ -238,7 +239,7 @@ MRLANG_HD void backward(const Problem<T> &p, Env &env) {
   N e1{}, e2{}, by1{}, by2{}, by_place[3]{}, by_offset{};
   if (p.keep)
     e1 = env.read(p.keep), e2 = env.read(p.keep + p.points);
-  const int64_t each = 2 * p.channels + 3;
+  const int64_t each = 2 * p.channels + 4;
   for (int64_t segment = (p.samples + SEGMENT - 1) / SEGMENT - 1; segment >= 0; --segment) {
     const int64_t begin = segment * SEGMENT;
     const int held = int(p.samples - begin < SEGMENT ? p.samples - begin : SEGMENT);
@@ -282,12 +283,16 @@ MRLANG_HD void backward(const Problem<T> &p, Env &env) {
                       {by.x * b[0] + by.y * b[1], by.y * b[0] - by.x * b[1]});
         }
       }
-      by_offset = by_offset + by.z;
       if (p.gradient)
         for (int i = 0; i < 3; ++i) {
           env.total(t * each + 2 * p.channels + i, by.z * field.place[i]);
           by_place[i] = by_place[i] + by.z * p.gradient[3 * t + i];
         }
+      if (p.dwell) {
+        env.total(t * each + 2 * p.channels + 3, by.z * field.offset);
+        by.z = by.z * p.dwell[t];
+      }
+      by_offset = by_offset + by.z;
     }
   }
   if (p.by_places)

@@ -7,7 +7,7 @@ import pytest
 import torch
 from mrlang import _pools, _pulse
 from test_pools import LENGTHS, VOXELS, voxels
-from test_pulse import DT, case
+from test_pulse import DT, SAMPLES, case
 
 pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 
@@ -42,7 +42,9 @@ def test_pulses(dtype, pulse, monkeypatch):
     def everything():
         for play, inputs in ((mr.spinors, given), (mr.play_pulse, {**given, **more})):
             leaves = {k: v.clone().requires_grad_() for k, v in inputs.items()}
-            out = play(dt=DT, **leaves)
+            if play is mr.spinors:
+                leaves["dt"] = torch.linspace(DT, 3 * DT, SAMPLES).requires_grad_()
+            out = play(**{"dt": DT, **leaves})
             out = torch.cat(out) if isinstance(out, tuple) else out
             yield out.detach()
             by = torch.cos(torch.arange(out.numel(), dtype=dtype)).view(out.shape)
