@@ -28,6 +28,7 @@ import math
 
 import torch
 
+from ._pools import POOL_PROPERTIES, absorption, carried, operators, uniform_t2
 from ._runtime import kernel, runtime
 from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
@@ -36,12 +37,16 @@ NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
 NEW_TIME, NEW_LAPSE = 1, 2
 COEFFICIENTS = 8  # of a temporal basis, per launch on a card
 MAX_SHIFT = 2  # orders of dephasing per table row
+POOLED = 1 << 26  # bytes of the pools' operators at a time
 AVERAGED = 1 << 16  # voxels at a time, when averaging over the slice
 
-#: Orders a card keeps in registers: a kernel exists for each.
-CAPACITIES = (12, 24)
+#: Orders a card's kernels hold, one kernel for each: up to 24 in registers,
+#: more on the threads' stacks.
+CAPACITIES = (12, 24, 64)
+POOL_CAPACITIES = (24,)  # with several pools
 
 PROPERTIES = ("T1", "T2", "B1", "B0", "inv_efficiency", "T2prime", "D")
+PROPERTIES += POOL_PROPERTIES  # which the kernels know as 7 and 8, see _launches
 FIELD = ("B0", "inv_efficiency", "T2prime")
 
 #: The value at which a property changes nothing.
@@ -53,6 +58,7 @@ DERIVATIVES = {
     "": ((), (1,), (0, 1), (1, 2), (0, 1, 2)),
     "field": ((), (0, 1), (0, 1, 2), (0, 1, 3), (2, 3), (4, 5)),
     "diffusion": ((), (0, 1), (0, 1, 6), (2, 3), (4, 5)),
+    "pools": ((), (7, 8), (2, 7, 8), (2, 3), (4, 5)),
     "profile": ((), (0, 1), (0, 1, 2), (2, 3), (4, 5)),
 }
 
@@ -119,12 +125,16 @@ class Train:
         field: bool = False,
         diffusion: bool = False,
         positions: torch.Tensor | None = None,
+        pools: bool = False,
     ) -> Tables:
         """``field``: for tissue with a field; ``diffusion``: with diffusion,
         whose damping depends on the order, so that every change of it takes
         a row; ``positions``: where across the slice shaped pulses are
-        followed, in slice thicknesses (its centre by default)."""
-        return _tables(self.events, states, receiver, field, diffusion, positions)
+        followed, in slice thicknesses (its centre by default); ``pools``: for
+        tissue with several pools."""
+        return _tables(
+            self.events, states, receiver, field, diffusion, positions, pools
+        )
 
     @property
     def shaped(self) -> bool:
@@ -143,6 +153,8 @@ class Tables:
     analytic: bool  # orders and time grow together: a field acts on samples
     #: Rotations of the shaped pulses, (positions, shapes, knots, 8).
     profile: torch.Tensor | None = None
+    #: With pools: the distinct intervals, in seconds.
+    lengths: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         self._on: dict = {}
@@ -248,6 +260,7 @@ def _tables(
     field: bool = False,
     diffusion: bool = False,
     positions: torch.Tensor | None = None,
+    pools: bool = False,
 ) -> Tables:
     if states < 1:
         raise ValueError("at least one order is needed")
@@ -263,9 +276,9 @@ def _tables(
     # Shaped pulses are not about one axis either.  Their rows hold the phase
     # itself, not its change, and the states stay in one frame.
     shapes: list[PulseShape] = []
-    shaped = any(e[0] == "pulse" and e[3] is not None for e in events)
+    shaped = pools or any(e[0] == "pulse" and e[3] is not None for e in events)
     if shaped and diffusion:
-        raise NotImplementedError("diffusion with shaped pulses")
+        raise NotImplementedError("diffusion with shaped pulses or several pools")
     phased = phased or precessing or shaped
     if shaped:
         axis = 0.0
@@ -393,6 +406,9 @@ def _tables(
         if shaped:
             ints[-1].append(p.get("shape", 0))
             values[-1].append((BINS - 1) / THETA_MAX)
+        if pools:
+            shape = p.get("shape")
+            values[-1].append(0.0 if shape is None else shapes[shape].deposit)
         first, before = end, p
     sample_ints = [
         [
@@ -407,7 +423,18 @@ def _tables(
     if shaped:
         if positions is None:
             positions = torch.zeros(1, dtype=torch.float64)
-        profile = torch.stack([transition_table(s, positions) for s in shapes], 1)
+        profile = torch.stack(
+            [transition_table(s, positions) for s in shapes or [HARD]], 1
+        )
+    lengths = None
+    if pools:  # the rows of the operators, after that of the state at rest
+        lengths = sorted({p["dt"] for p in pulses} | {s["time"] for s in samples})
+        row = {length: 1 + i for i, length in enumerate(lengths)}
+        for line, p in zip(ints, pulses, strict=True):
+            line.append(row[p["dt"]])
+        for line, s in zip(sample_ints, samples, strict=True):
+            line.append(row[s["time"]])
+        lengths = torch.tensor(lengths, dtype=torch.float64)
     return Tables(
         torch.tensor(ints, dtype=torch.int32),
         torch.tensor(values, dtype=torch.float32),
@@ -418,6 +445,7 @@ def _tables(
         states,
         analytic,
         profile,
+        lengths,
     )
 
 
@@ -463,8 +491,12 @@ def epg_form(
         args.append(("b1", strided(1, "?")))
     maps = ("b0", "ef", "tp") if kind else ()
     args += [(n, strided(1, "?")) for n in maps + ("d",) * (kind == "diffusion")]
-    if kind == "profile":
+    pools, _, semisolid = kind.partition("+")
+    several = pools.startswith("pools")
+    if kind == "profile" or several:
         args.append(("pr", plain(3)))
+    if several:
+        args += [("ex", plain(3)), ("ab", plain(2))]
     args += [("n", "index"), ("y", strided(2, "1"))]
     if wrt:
         args += [
@@ -476,6 +508,9 @@ def epg_form(
     attrs = [f"wrt = array<i64{': ' if wrt else ''}{', '.join(map(str, wrt))}>"]
     attrs += ["phased"] * phased + ["projected"] * projected
     attrs += [f"capacity = {capacity} : i64"]
+    if several:
+        attrs += [f"pools = {pools.removeprefix('pools')} : i64"]
+        attrs += ["semisolid"] * bool(semisolid)
     return "\n".join(
         [
             f"func.func @mrlang_kernel({', '.join(f'%{n}: {t}' for n, t in args)}) {{",
@@ -483,7 +518,8 @@ def epg_form(
             + f" tissue(%t1, %t2{', %b1' if b1 else ''})"
             + (" field(%b0, %ef, %tp)" if kind else "")
             + (" diffusion(%d)" if kind == "diffusion" else "")
-            + (" profile(%pr)" if kind == "profile" else "")
+            + (" profile(%pr)" if kind == "profile" or several else "")
+            + (" pools(%ex, %ab)" if several else "")
             + " states(%n) signal(%y)"
             + (" jacobian(%ar, %ai, %ch, %j)" if wrt else "")
             + f" {{{', '.join(attrs)}}} : {', '.join(t for _, t in args)}",
@@ -515,7 +551,11 @@ def kernel_wrt(wrt: tuple[int, ...], kind: str = "") -> list[tuple[int, ...]]:
 
 
 def simulation_kind(names) -> str:
-    """Which class of kernels tissue with these properties needs."""
+    """Which class of kernels tissue with these properties needs.  With
+    several pools it says how many precess, and whether one more does not."""
+    if set(names) & set(POOL_PROPERTIES):
+        letters, bound = carried(names)
+        return f"pools{1 + len(letters)}" + "+semisolid" * bound
     if "D" in names:
         return "diffusion"
     return "field" if set(names) & set(FIELD) else ""
@@ -547,6 +587,9 @@ def simulate(
         return
     if tables.profile is not None and tables.profile.shape[0] > 1:
         _average(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian)
+        return
+    if tables.lengths is not None:
+        _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian)
         return
     order = tuple(PROPERTIES.index(name) for name in wrt)
     kind = "profile" if tables.profile is not None else simulation_kind(tissue)
@@ -593,27 +636,47 @@ def simulate(
         jacobian.copy_(wide[:, at])
         return
     tissue = _complete(tissue, kwrt, kind, device, voxels)
+    _launch(tables, tissue, signal, basis, kwrt, amplitude, chain, jacobian, kind)
+
+
+def _launch(
+    tables,
+    tissue,
+    signal,
+    basis,
+    kwrt,
+    amplitude,
+    chain,
+    jacobian,
+    kind,
+    extra=(),
+) -> None:
+    """One kernel over all voxels, with the tissue it reads complete."""
+    device, voxels = signal.device, signal.shape[-1]
     if device.type == "cpu":
         capacity = 0
     else:
-        capacity = next((c for c in CAPACITIES if c >= tables.states), None)
+        sizes = CAPACITIES if tables.lengths is None else POOL_CAPACITIES
+        capacity = next((c for c in sizes if c >= tables.states), None)
         if capacity is None:
             raise NotImplementedError(
                 f"{tables.states} orders: the {device.type} kernels hold at most "
-                f"{CAPACITIES[-1]}; run on the CPU or keep fewer"
+                f"{sizes[-1]}; run on the CPU or keep fewer"
             )
         if basis is not None and basis.shape[1] > COEFFICIENTS:
             for r in range(0, basis.shape[1], COEFFICIENTS):
                 part = slice(r, r + COEFFICIENTS)
-                simulate(
+                _launch(
                     tables,
                     tissue,
                     signal[part],
-                    basis=_columns(basis, part),
-                    wrt=wrt,
-                    amplitude=amplitude,
-                    chain=chain,
-                    jacobian=None if jacobian is None else jacobian[part],
+                    _columns(basis, part),
+                    kwrt,
+                    amplitude,
+                    chain,
+                    None if jacobian is None else jacobian[part],
+                    kind,
+                    extra,
                 )
             return
     b1 = tissue.get("B1")
@@ -631,9 +694,10 @@ def simulate(
     for t in fixed:
         args += _memref(t)
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
-    keep += [tissue[name] for name in PROPERTIES[3:] if name in tissue]
-    if kind == "profile":
+    keep += [tissue[name] for name in PROPERTIES[3:7] if name in tissue]
+    if tables.profile is not None:
         keep.append(tables.profile_on(device))
+    keep += extra
     for t in keep:
         args += _memref(t)
     args.append(ctypes.c_int64(tables.states))
@@ -656,6 +720,77 @@ def simulate(
         error = lib.mrlang_cuda_last_error().decode()
     if error:
         raise RuntimeError(f"mrlang CUDA kernel failed: {error}")
+
+
+def _launches(wrt: tuple[str, ...]):
+    """How several pools' kernels cover ``wrt``: for each launch the kernel's
+    derivatives and the property each is of, None where it is not asked for.
+    Derivatives 7 and 8 are of the intervals' operators, by any property."""
+    inside = [n for n in wrt if n in ("T1", "T2", *POOL_PROPERTIES)]
+    rest = {n for n in wrt if n not in inside}
+    out = []
+    for i in range(0, len(inside), 2):
+        pair = (*inside[i : i + 2], None)[:2]
+        if "B1" in rest and "B0" not in rest:
+            out.append(((2, 7, 8), ("B1", *pair)))
+            rest.discard("B1")
+        else:
+            out.append(((7, 8), pair))
+    for kwrt in ((2, 3), (4, 5)):
+        names = tuple(PROPERTIES[k] if PROPERTIES[k] in rest else None for k in kwrt)
+        if any(names):
+            out.append((kwrt, names))
+    return out or [((), ())]
+
+
+def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
+    """``simulate`` for several pools: the operators of the intervals are made
+    here, for a bounded number of voxels at a time."""
+    if "bound_T2" in wrt:
+        raise ValueError("bound_T2 sizes one lineshape for all voxels: no derivative")
+    kind, device = simulation_kind(tissue), signal.device
+    letters, bound = carried(tissue)
+    t2 = uniform_t2(tissue.get("bound_T2")) if bound else None
+    m = 1 + len(letters)
+    entries = (m + bound) * (m + bound + 1) + 2 * m * m
+    bytes_each = 4 * 3 * entries * (1 + len(tables.lengths))
+    step = max(64, POOLED // bytes_each // 64 * 64)
+    for v in range(0, signal.shape[-1], step):
+        c = slice(v, min(v + step, signal.shape[-1]))
+        some = {k: t[c] for k, t in tissue.items() if t is not None}
+        count = some["T1"].shape[0]
+        some = _complete(some, (), kind, device, count)
+        lines = torch.zeros((2, count), dtype=torch.float32, device=device)
+        if bound:
+            lines = absorption(some["B0"], t2)
+        for kwrt, names in _launches(wrt):
+            by = names[-2:] if 7 in kwrt else ()
+            made = operators(some, tables.lengths, letters, bound, by)
+            more = (None, None, None)
+            if kwrt:
+                full = torch.zeros((len(kwrt), count), device=device)
+                wide = torch.empty(
+                    (signal.shape[0], len(kwrt), count),
+                    dtype=signal.dtype,
+                    device=device,
+                )
+                for i, name in enumerate(names):
+                    if name is not None:
+                        full[i] = chain[wrt.index(name), c]
+                more = (None if amplitude is None else amplitude[c], full, wide)
+            _launch(
+                tables,
+                some,
+                signal[:, c],
+                basis,
+                kwrt,
+                *more,
+                kind,
+                (made, lines),
+            )
+            for i, name in enumerate(names):
+                if name is not None:
+                    jacobian[:, wrt.index(name), c] = more[2][:, i]
 
 
 def _average(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):

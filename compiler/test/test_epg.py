@@ -21,7 +21,7 @@ def card_version(monkeypatch, tmp_path):
     """Switch between the CPU's kernels and the card's compiled for the host."""
     monkeypatch.setenv("MRLANG_JIT", "1")
     monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
-    state = {"on": False}
+    state = {"on": False, "size": 12}
     passes = ["--mri-lower-epg=lanes=1 unroll-orders=true", *_compile._EPG_CPU[1:]]
 
     def pick(text, even, kind, double=False):
@@ -29,7 +29,7 @@ def card_version(monkeypatch, tmp_path):
             return kernel(text, even, kind, double)
         with monkeypatch.context() as m:
             m.setattr(_compile, "_EPG_CPU", passes)
-            text = text.replace("capacity = 0", "capacity = 12")
+            text = text.replace("capacity = 0", f"capacity = {state['size']}")
             return kernel(text, even, kind, double)
 
     monkeypatch.setattr(_epg, "kernel", pick)
@@ -70,9 +70,11 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
         assert (got - want).norm() < 2e-6 * want.norm()
 
 
-@pytest.mark.parametrize("name", ["B0", "D", "shape"])
+@pytest.mark.parametrize("size", [12, 40])
+@pytest.mark.parametrize("name", ["B0", "D", "shape", "pools"])
 @pytest.mark.parametrize("steady", [False, True])
-def test_registers_and_vectors_agree_with_a_field(card_version, name, steady):
+def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, size):
+    card_version["size"] = size  # the longer one is kept on the stack
     n = 19
     geometry = dict(crusher_dephasing_rad=12.0, voxel_size_m=1e-3)
     lengths = 12.0 if steady else torch.linspace(9, 14, 30)
@@ -90,6 +92,16 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady):
         maps["T2prime"] = torch.linspace(20, 200, n)
     if name == "D":
         maps["D"] = torch.linspace(0.3, 3.0, n)
+    if name == "pools":
+        maps |= {
+            "poolB_fraction": torch.linspace(0.05, 0.2, n),
+            "poolB_exchange": torch.linspace(3, 9, n),
+            "poolB_T1": torch.linspace(300, 500, n),
+            "poolB_T2": torch.linspace(10, 30, n),
+            "bound_fraction": torch.linspace(0.05, 0.1, n),
+            "bound_exchange": torch.linspace(3, 9, n),
+            "bound_T1": torch.linspace(500, 900, n),
+        }
     B = torch.randn(5, s.tables.samples, dtype=torch.complex64)
     M = s.operator((n,), *maps, basis=B)
     x = M.initial(1.0, **maps)
@@ -114,7 +126,8 @@ def test_ill_formed_simulations_are_refused(tmp_path):
 
     run(good)
     for old, new, message in (
-        ("array<i64: 1>", "array<i64: 7>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 9>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 7>", "those of `pools`"),
         ("array<i64: 1>", "array<i64: 3>", "needs `field`"),
         ("array<i64: 1>", "array<i64: 1, 0>", "increasing order"),
         ("array<i64: 1>", "array<i64>", "exactly when"),
@@ -125,6 +138,12 @@ def test_ill_formed_simulations_are_refused(tmp_path):
     run(shaped)
     with pytest.raises(_compile.CompileError, match="takes no"):
         run(shaped.replace("phased, ", ""))
+    several = _epg.epg_form((7, 8), True, True, False, 0, "pools2+semisolid")
+    run(several)
+    with pytest.raises(_compile.CompileError, match="take the place"):
+        run(several.replace("7, 8", "1, 8"))
+    with pytest.raises(_compile.CompileError, match="at least two pools"):
+        run(several.replace("pools = 2", "pools = 0"))
     without = _epg.epg_form((1,), False, False, False, 0)
     with pytest.raises(_compile.CompileError, match="needs a B1 map"):
         run(without.replace("array<i64: 1>", "array<i64: 2>"))

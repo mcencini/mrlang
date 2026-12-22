@@ -46,6 +46,10 @@ def _per_pulse(value, count: int, what: str) -> list[float]:
     return v
 
 
+def _tables_of(kind: str) -> dict[str, bool]:
+    return dict(field=bool(kind), diffusion=kind == "diffusion", pools="pools" in kind)
+
+
 def _repetitions(value: int | str) -> int | str:
     if value == "auto":
         return value
@@ -133,7 +137,7 @@ class EPGSequence:
             return self.tables
         cache = self.__dict__.setdefault("_tables_for", {})
         if kind not in cache:
-            cache[kind] = self._make_tables(field=True, diffusion=kind == "diffusion")
+            cache[kind] = self._make_tables(**_tables_of(kind))
         return cache[kind]
 
     def playings_for(self, kind: str, times: int):
@@ -141,10 +145,10 @@ class EPGSequence:
         cache = self.__dict__.setdefault("_playings_for", {})
         if (kind, times) not in cache:
             train = self.train()
-            how = dict(field=bool(kind), diffusion=kind == "diffusion")
+            how = _tables_of(kind)
             if times:
                 made = self._make_tables(train.play(times), **how)
-            elif carries_one_order(train):
+            elif carries_one_order(train) and "pools" not in kind:
                 made = [
                     tuple(self._make_tables(t, 1.0, **how) for t in pair)
                     for pair in probes(train)
@@ -219,6 +223,12 @@ class SequenceModel(NonlinearOperator):
     inversion), T2prime in ms and the diffusion coefficient D in um^2/ms.
     One that is not named costs nothing.
 
+    More pools of the voxel exchange with its free water when they are named,
+    as in BlochSim: ``poolB_fraction``, ``_exchange`` (1/s), ``_T1``, ``_T2``
+    and ``_shift`` (Hz), then ``poolC`` and so on, and a semisolid pool by
+    ``bound_fraction``, ``bound_exchange``, ``bound_T1`` and ``bound_T2``.
+    Pulses saturate that one, by the power their ``mr.PulseShape`` has.
+
     ``basis`` ``(coefficients, samples)``, with orthonormal rows, makes the
     output the coefficients of the train on it: the train is projected while
     it is simulated and its samples are never stored.
@@ -270,6 +280,8 @@ class SequenceModel(NonlinearOperator):
             for k, v in known.items()
         }
         self.kind = simulation_kind((*self.unknown, *known))
+        if "D" in (*self.unknown, *known) and self.kind != "diffusion":
+            raise NotImplementedError("diffusion with several pools")
         if self.kind == "diffusion":
             self._damping = sequence.damping_scale
         if (
@@ -391,7 +403,8 @@ class SequenceModel(NonlinearOperator):
         for i, name in enumerate(self.unknown):
             tissue[name], slope = self._natural(name, x[i].real)
             slopes.append(slope)
-        for name in ("T1", "T2", "T2prime"):
+        times = [n for n in PROPERTIES if n[-2:] in ("T1", "T2") or n == "T2prime"]
+        for name in times:
             if name in self.unknown:
                 at = self.unknown.index(name)
                 slopes[at] = slopes[at] * (tissue[name] > MINIMUM_RELAXATION_TIME_MS)

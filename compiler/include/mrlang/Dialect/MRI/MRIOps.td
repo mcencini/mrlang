@@ -236,6 +236,19 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     radian, and the states stay in one frame: the cos and sin of
     `pulse_values` are those of the pulse phase itself.
 
+    `pools` replaces T1 and T2 by what an interval does to several pools of
+    one voxel that exchange magnetization: `pools` of them precess and are
+    recorded, and with `semisolid` one more is longitudinal only.
+    `exchange[row, entry, voxel]`, contiguous and padded to whole vectors,
+    holds for `m` pools, `n` with the semisolid one, the `n x n` operator on
+    the longitudinal states, the `n` magnetizations that grow back, and the
+    `m x m` complex operator on the transverse ones; then the same again
+    for each derivative listed as 7 and 8.  Row 0 is the state at rest, as
+    regrowth.  `pulse_ints[i, 6]` and `sample_ints[j, 3]` are the rows of
+    their intervals.  `absorption[0:2, voxel]` is the semisolid pool's
+    lineshape at the pulse and its derivative by B0, and
+    `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
+
     Outputs are interleaved complex: `signal[row, 2 v]` for a unit amplitude,
     and `jacobian[row, k, 2 v]`, multiplied by the voxel's amplitude and by
     `chain[k, v]` (the derivative of the property by the variable that is
@@ -253,20 +266,25 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$t2_prime,
                        Optional<AnyMemRef>:$diffusion,
                        Optional<AnyMemRef>:$profile,
+                       Optional<AnyMemRef>:$exchange,
+                       Optional<AnyMemRef>:$absorption,
                        Index:$states, AnyMemRef:$signal,
                        Optional<AnyMemRef>:$amplitude_re,
                        Optional<AnyMemRef>:$amplitude_im,
                        Optional<AnyMemRef>:$chain,
                        Optional<AnyMemRef>:$jacobian,
                        DenseI64ArrayAttr:$wrt, UnitAttr:$phased,
-                       UnitAttr:$projected, I64Attr:$capacity);
+                       UnitAttr:$projected, I64Attr:$capacity,
+                       DefaultValuedAttr<I64Attr, "1">:$pools,
+                       UnitAttr:$semisolid);
   let assemblyFormat = [{
     `pulses` `(` $pulse_ints `,` $pulse_values `)`
     `samples` `(` $sample_ints `,` $sample_times `,` $factors `)`
     `tissue` `(` $t1 `,` $t2 (`,` $b1^)? `)`
     (`field` `(` $b0^ `,` $efficiency `,` $t2_prime `)`)?
     (`diffusion` `(` $diffusion^ `)`)?
-    (`profile` `(` $profile^ `)`)? `states` `(` $states `)`
+    (`profile` `(` $profile^ `)`)?
+    (`pools` `(` $exchange^ `,` $absorption `)`)? `states` `(` $states `)`
     `signal` `(` $signal `)`
     (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?
     attr-dict `:` type(operands)

@@ -27,6 +27,8 @@
 //                                     _analytic_dephasing
 //   precession of the states          _layout_complex.hpp, relax
 //   damping of an order by diffusion  _epg_cpu.cpp, Damping
+//   exchanging pools                  _pools.py and _layout_complex.hpp
+//                                     (relax_pools, SATURATES in pulse)
 //   rotation of a shaped pulse        _layout_complex.hpp, rotate_spinor and
 //                                     the table read in pulse
 //
@@ -64,6 +66,9 @@ enum : int32_t {
 
 // Coefficients of a temporal basis kept in registers on a GPU.
 constexpr int64_t COEFFICIENTS = 8;
+// Orders a GPU keeps in registers.  With more, or with several pools, they
+// go to the thread's stack and the passes are loops.
+constexpr int64_t REGISTERS = 24;
 constexpr double TWO_PI = 6.283185307179586;
 
 /// Arithmetic on the number type (a scalar, or a vector of lanes).
@@ -187,6 +192,10 @@ public:
       : b(b), op(op), loc(op.getLoc()), unroll(unroll), voxels(voxels),
         wrt(op.getWrt().begin(), op.getWrt().end()),
         sets(op.getPhased() ? 2 : 1), parts(1 + wrt.size()),
+        pools(op.getExchange() ? op.getPools() : 1),
+        semisolid(op.getExchange() && op.getSemisolid()), banks(sets * pools),
+        comps(sets * parts * (3 * pools + semisolid)),
+        looped(unroll && (op.getExchange() || op.getCapacity() > REGISTERS)),
         m{b, loc,
           cast<FloatType>(cast<MemRefType>(op.getT1().getType()).getElementType()),
           lanes} {}
@@ -195,7 +204,8 @@ public:
 
 private:
   enum { P = 0, M = 1, Z = 2 };
-  enum { T1 = 0, T2 = 1, B1 = 2, B0 = 3, INVERSION = 4, T2_PRIME = 5, DIFFUSION = 6 };
+  enum { T1 = 0, T2 = 1, B1 = 2, B0 = 3, INVERSION = 4, T2_PRIME = 5, DIFFUSION = 6,
+         POOLS = 7 };
   static constexpr int64_t GHOSTS = 2; // orders -1 and -2 of p
 
   // -- storage --------------------------------------------------------------
@@ -210,12 +220,16 @@ private:
   void set(Value buffer, Value v, int64_t at = 0) {
     b.create<memref::StoreOp>(loc, v, buffer, ValueRange{m.index(at)});
   }
+  /// Pools that precess follow each other as further pairs of sets.
   int component(int set, int part, int which) const {
     return (set * parts + part) * 3 + which;
   }
+  int bound(int set, int part) const {
+    return banks * parts * 3 + set * parts + part;
+  }
   /// Address of order `k` (an index value) of a component in buffer `side`.
   Value slot(Value side, int comp, Value k) {
-    Value row = m.iadd(m.imul(side, m.index(sets * parts * 3)), m.index(comp));
+    Value row = m.iadd(m.imul(side, m.index(comps)), m.index(comp));
     return m.iadd(m.iadd(m.imul(row, stride), m.index(GHOSTS)), k);
   }
   Value load(Value side, int comp, Value k) {
@@ -226,10 +240,20 @@ private:
   }
   // With constant sizes the same addresses are folded here.
   Value load(int comp, int64_t k) {
-    return get(state, comp * op.getCapacity() + k);
+    return get(state, comp * row() + k);
   }
   void store(int comp, int64_t k, Value v) {
-    set(state, v, comp * op.getCapacity() + k);
+    set(state, v, comp * row() + k);
+  }
+  // Stacked orders end with GHOSTS that stay zero.
+  int64_t row() { return op.getCapacity() + (looped ? GHOSTS : 0); }
+  Value stacked(int comp, Value k) {
+    return b.create<memref::LoadOp>(loc, state,
+                                    ValueRange{m.iadd(m.index(comp * row()), k)});
+  }
+  void stack(int comp, Value k, Value v) {
+    b.create<memref::StoreOp>(loc, v, state,
+                              ValueRange{m.iadd(m.index(comp * row()), k)});
   }
 
   // -- tables ---------------------------------------------------------------
@@ -276,6 +300,19 @@ private:
     Value dt;
   };
   using Triple = std::array<Value, 3>;
+  using Pair = std::pair<Value, Value>;
+  /// What an interval does to a group of pools: see `pools` of mri.epg.
+  int longitudinal() const { return pools + semisolid; }
+  int width() const {
+    return longitudinal() * (longitudinal() + 1) + 2 * pools * pools;
+  }
+  int derivative(int part) const { // of the operators; 0 is none
+    return part > 0 && wrt[part - 1] >= POOLS ? wrt[part - 1] - POOLS + 1 : 0;
+  }
+  Value operators(Value row, int64_t entry);
+  void exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z, bool zeroth);
+  void orders(const Pulse &q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
+              SmallVectorImpl<Value> &z, Value order);
   void step(Pulse q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
             Value order);
   /// cos and sin of 2 pi b0 t, whole turns taken off first.
@@ -295,6 +332,7 @@ private:
   }
   bool by(int64_t property) const { return llvm::is_contained(wrt, property); }
   void pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count);
+  void pulseOnStack(const Pulse &q, Value flags, Value shifts, Value count);
   void pulseOnGPU(const Pulse &q, Value flags, Value shifts);
   void sample(Value j);
 
@@ -304,7 +342,10 @@ private:
   bool unroll;
   Value voxels;
   SmallVector<int64_t> wrt;
-  int sets, parts;
+  int sets, parts, pools;
+  bool semisolid;
+  int banks, comps;
+  bool looped;
   Math m;
 
   Value voxel, state, stride, side;
@@ -315,6 +356,8 @@ private:
   Value spin, lapse;        // cos and sin of the precession; of a sample
   Value damp;               // CPU: { longitudinal, transverse } per order
                             // GPU: { exp(-b), exp(-2 b), exp(-b / 3) }
+  Value mix, mixed; // cells: operators of the interval; of a sample, summed
+  Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0
   Value sums;               // coefficients on the temporal basis
   Value rows;               // how many of them
 };
@@ -463,7 +506,6 @@ enum { AA = 0, BB = 2, AB = 4, CROSS = 6, KEEP = 8, SHAPED = 9 };
 /// components and Z = x0 - i x1 over the two real sets.
 void Emitter::rotateShaped(const Pulse &q, ArrayRef<Triple> before,
                            SmallVectorImpl<Triple> &x) {
-  using Pair = std::pair<Value, Value>;
   auto times = [&](Pair u, Pair v) -> Pair {
     return {m.sub(m.mul(u.first, v.first), m.mul(u.second, v.second)),
             m.mad(u.first, v.second, m.mul(u.second, v.first))};
@@ -570,7 +612,6 @@ void Emitter::readShape(Value i, Value flags) {
     // Times the nominal flip: the derivative by B1.
     d.push_back(m.select(outside, m.cst(0.0), m.mul(dv, flip)));
   }
-  using Pair = std::pair<Value, Value>;
   auto times = [&](Pair u, Pair w) -> Pair {
     return {m.sub(m.mul(u.first, w.first), m.mul(u.second, w.second)),
             m.mad(u.first, w.second, m.mul(u.second, w.first))};
@@ -595,6 +636,97 @@ void Emitter::readShape(Value i, Value flags) {
   set(shaped, m.add(slope, slope), SHAPED + KEEP);
 }
 
+/// An entry of the pools' operators for these voxels.
+Value Emitter::operators(Value row, int64_t entry) {
+  SmallVector<Value> at{row, m.index(entry), voxel};
+  if (m.lanes == 1)
+    return b.create<memref::LoadOp>(loc, op.getExchange(), at);
+  return b.create<vector::LoadOp>(loc, cast<VectorType>(m.number()),
+                                  op.getExchange(), at);
+}
+
+/// Relaxation and exchange of one order, `x` as in `step` for every pool and
+/// `z` the semisolid one per set and part.
+void Emitter::exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z,
+                       bool zeroth) {
+  int n = longitudinal(), w = width();
+  SmallVector<Triple> x0(x.begin(), x.end());
+  SmallVector<Value> z0(z.begin(), z.end());
+  auto along = [&](int pool, int set, int t) {
+    return pool < pools ? x0[(pool * sets + set) * parts + t][Z]
+                        : z0[set * parts + t];
+  };
+  auto plus = [&](Value sum, Value factor, Value v) {
+    return sum ? m.mad(factor, v, sum) : m.mul(factor, v);
+  };
+  for (int t = 0; t < parts; ++t) {
+    // Of a derivative: the operator on it, and its own on the state.
+    SmallVector<std::pair<int, int>> terms{{0, t}};
+    if (int g = derivative(t))
+      terms.push_back({g, 0});
+    for (int pool = 0; pool < n; ++pool)
+      for (int set = 0; set < sets; ++set) {
+        Value sum;
+        for (auto [block, from] : terms) {
+          for (int other = 0; other < n; ++other)
+            sum = plus(sum, get(mix, block * w + pool * n + other),
+                       along(other, set, from));
+          if (zeroth && set == 0 && (t == 0 || block > 0))
+            sum = m.add(sum, get(mix, block * w + n * n + pool));
+        }
+        (pool < pools ? x[(pool * sets + set) * parts + t][Z]
+                      : z[set * parts + t]) = sum;
+      }
+    // F+ = b + i a is multiplied by the operator, F- by its conjugate.
+    for (int pool = 0; pool < pools; ++pool)
+      for (int which : {P, M}) {
+        Value re, im;
+        for (auto [block, from] : terms)
+          for (int other = 0; other < pools; ++other) {
+            int64_t at = block * w + n * (n + 1) + 2 * (pool * pools + other);
+            Value cr = get(mix, at), a = x0[other * sets * parts + from][which];
+            im = plus(im, cr, a);
+            if (sets == 1)
+              continue;
+            Value ci = get(mix, at + 1);
+            if (which == M)
+              ci = m.neg(ci);
+            Value c = x0[(other * sets + 1) * parts + from][which];
+            re = m.sub(plus(re, cr, c), m.mul(ci, a));
+            im = m.mad(ci, c, im);
+          }
+        x[pool * sets * parts + t][which] = im;
+        if (sets == 2)
+          x[(pool * sets + 1) * parts + t][which] = re;
+      }
+  }
+}
+
+/// `step` for every pool of an order.
+void Emitter::orders(const Pulse &q, bool frame, bool zeroth,
+                     SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z,
+                     Value order) {
+  if (!mix)
+    return step(q, frame, zeroth, x, order);
+  exchange(x, z, zeroth);
+  int each = sets * parts;
+  for (int pool = 0; pool < pools; ++pool) {
+    SmallVector<Triple> one(x.begin() + pool * each, x.begin() + (pool + 1) * each);
+    step(q, frame, false, one, order);
+    llvm::copy(one, x.begin() + pool * each);
+  }
+  if (!semisolid)
+    return;
+  Value kept = get(absorb, 0);
+  for (int set = 0; set < sets; ++set)
+    for (int t = parts - 1; t >= 0; --t) {
+      Value v = m.mul(z[set * parts + t], kept);
+      if (t > 0 && (wrt[t - 1] == B1 || wrt[t - 1] == B0))
+        v = m.mad(z[set * parts], get(absorb, wrt[t - 1] == B1 ? 1 : 2), v);
+      z[set * parts + t] = v;
+    }
+}
+
 /// One pass per pulse from one buffer to the other: read each order where
 /// the dephasing since the last pulse moved it from, relax it, rotate it.
 /// The ghost orders p[-1], p[-2] hold what crosses zero from m.
@@ -605,7 +737,7 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
   when(flag(flags, SPOIL), [&] {
     Value end = m.iadd(count, m.index(GHOSTS));
     loop(m.index(-GHOSTS), end, [&](Value k) {
-      for (int set = 0; set < sets; ++set)
+      for (int set = 0; set < banks; ++set)
         for (int t = 0; t < parts; ++t)
           for (int which : {P, M})
             store(from, component(set, t, which), k, m.cst(0.0));
@@ -613,11 +745,14 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
   });
   auto order = [&](Value k, bool frame, bool zeroth) {
     SmallVector<Triple> x;
-    for (int set = 0; set < sets; ++set)
+    for (int set = 0; set < banks; ++set)
       for (int t = 0; t < parts; ++t)
         x.push_back({load(from, component(set, t, P), m.isub(k, shifts)),
                      load(from, component(set, t, M), m.iadd(k, shifts)),
                      load(from, component(set, t, Z), k)});
+    SmallVector<Value> z;
+    for (int i = banks * parts * 3; i < comps; ++i)
+      z.push_back(load(from, i, k));
     // A shift of zero orders leaves p[0] itself; any other brings it from m
     // through the ghosts, so both cases are the one read above.
     Pulse own = q;
@@ -630,8 +765,10 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
       own.e2 = m.mul(q.e2, across), own.d2 = m.mul(q.d2, across);
       l = asNumber(k);
     }
-    step(own, frame, zeroth, x, l);
-    for (int set = 0; set < sets; ++set)
+    orders(own, frame, zeroth, x, z, l);
+    for (int i = banks * parts * 3; i < comps; ++i)
+      store(to, i, k, z[i - banks * parts * 3]);
+    for (int set = 0; set < banks; ++set)
       for (int t = 0; t < parts; ++t)
         for (int which : {P, M, Z})
           store(to, component(set, t, which), k, x[set * parts + t][which]);
@@ -652,19 +789,97 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
   } else {
     pass(false);
   }
-  for (int set = 0; set < sets; ++set)
+  for (int set = 0; set < banks; ++set)
     for (int t = 0; t < parts; ++t)
       for (int64_t g = 1; g <= GHOSTS; ++g) {
         Value v = load(to, component(set, t, M), m.index(g));
-        store(to, component(set, t, P), m.index(-g), set == 0 ? m.neg(v) : v);
+        store(to, component(set, t, P), m.index(-g), set % sets == 0 ? m.neg(v) : v);
       }
   b.create<memref::StoreOp>(loc, to, side, ValueRange{zero});
+}
+
+/// The same in place, for a GPU's stack: first the shift, then the pass.
+void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value count) {
+  Value zero = m.index(0), one = m.index(1);
+  auto each = [&](llvm::function_ref<void(int, int)> body) {
+    for (int set = 0; set < banks; ++set)
+      for (int t = 0; t < parts; ++t)
+        body(set, t);
+  };
+  when(flag(flags, SPOIL), [&] {
+    loop(zero, m.index(op.getCapacity()), [&](Value k) {
+      each([&](int set, int t) {
+        stack(component(set, t, P), k, m.cst(0.0));
+        stack(component(set, t, M), k, m.cst(0.0));
+      });
+    });
+  });
+  when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, shifts, zero), [&] {
+    loop(zero, m.isub(count, shifts), [&](Value i) { // from the last order down
+      Value k = m.isub(m.isub(count, one), i), from = m.isub(k, shifts);
+      each([&](int set, int t) {
+        stack(component(set, t, P), k, stacked(component(set, t, P), from));
+      });
+    });
+    for (int64_t low = 0; low < GHOSTS; ++low)
+      when(m.less(m.index(low), shifts), [&] { // what crosses zero from m
+        each([&](int set, int t) {
+          Value v = stacked(component(set, t, M), m.isub(shifts, m.index(low)));
+          store(component(set, t, P), low, set % sets == 0 ? m.neg(v) : v);
+        });
+      });
+    loop(zero, count, [&](Value k) {
+      each([&](int set, int t) {
+        stack(component(set, t, M), k,
+              stacked(component(set, t, M), m.iadd(k, shifts)));
+      });
+    });
+  });
+  auto order = [&](Value k, bool frame, bool zeroth) {
+    SmallVector<Triple> x;
+    SmallVector<Value> z;
+    each([&](int set, int t) {
+      x.push_back({stacked(component(set, t, P), k), stacked(component(set, t, M), k),
+                   stacked(component(set, t, Z), k)});
+    });
+    for (int i = banks * parts * 3; i < comps; ++i)
+      z.push_back(stacked(i, k));
+    Pulse own = q;
+    Value l;
+    if (diffusion) {
+      Value at = m.imul(k, m.index(2));
+      Value along = b.create<memref::LoadOp>(loc, damp, ValueRange{at});
+      Value across = b.create<memref::LoadOp>(loc, damp, ValueRange{m.iadd(at, one)});
+      own.e1 = m.mul(q.e1, along), own.d1 = m.mul(q.d1, along);
+      own.e2 = m.mul(q.e2, across), own.d2 = m.mul(q.d2, across);
+      l = asNumber(k);
+    }
+    orders(own, frame, zeroth, x, z, l);
+    each([&](int set, int t) {
+      for (int which : {P, M, Z})
+        stack(component(set, t, which), k, x[set * parts + t][which]);
+    });
+    for (int i = banks * parts * 3; i < comps; ++i)
+      stack(i, k, z[i - banks * parts * 3]);
+  };
+  auto pass = [&](bool frame) {
+    order(zero, frame, true);
+    loop(one, count, [&](Value k) { order(k, frame, false); });
+  };
+  if (sets == 1)
+    return pass(false);
+  auto branch = b.create<scf::IfOp>(loc, flag(flags, NEW_PHASE), true);
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToStart(branch.thenBlock());
+  pass(true);
+  b.setInsertionPointToStart(branch.elseBlock());
+  pass(false);
 }
 
 void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
   int64_t n = op.getCapacity();
   when(flag(flags, SPOIL), [&] {
-    for (int set = 0; set < sets; ++set)
+    for (int set = 0; set < banks; ++set)
       for (int t = 0; t < parts; ++t)
         for (int which : {P, M})
           for (int64_t k = 0; k < n; ++k)
@@ -675,7 +890,7 @@ void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
     SmallVector<Value> kept(n);
     for (int64_t k = 0; k < n; ++k)
       kept[k] = m.less(m.index(k), op.getStates());
-    for (int set = 0; set < sets; ++set)
+    for (int set = 0; set < banks; ++set)
       for (int t = 0; t < parts; ++t) {
         SmallVector<Value> p, q;
         for (int64_t k = 0; k < n; ++k) {
@@ -689,7 +904,7 @@ void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
             up = m.select(kept[k], p[k - by], zero);
           } else {
             up = by - k < n ? q[by - k] : zero;
-            if (set == 0)
+            if (set % sets == 0)
               up = m.neg(up);
             if (k > 0)
               up = m.select(kept[k], up, zero);
@@ -719,12 +934,17 @@ void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
         alongStep = m.mul(alongStep, twice), acrossStep = m.mul(acrossStep, twice);
       }
       SmallVector<Triple> x;
-      for (int set = 0; set < sets; ++set)
+      for (int set = 0; set < banks; ++set)
         for (int t = 0; t < parts; ++t)
           x.push_back({load(component(set, t, P), k), load(component(set, t, M), k),
                        load(component(set, t, Z), k)});
-      step(own, frame, k == 0, x, m.cst(double(k)));
-      for (int set = 0; set < sets; ++set)
+      SmallVector<Value> z;
+      for (int i = banks * parts * 3; i < comps; ++i)
+        z.push_back(load(i, k));
+      orders(own, frame, k == 0, x, z, m.cst(double(k)));
+      for (int i = banks * parts * 3; i < comps; ++i)
+        store(i, k, z[i - banks * parts * 3]);
+      for (int set = 0; set < banks; ++set)
         for (int t = 0; t < parts; ++t)
           for (int which : {P, M, Z})
             store(component(set, t, which), k, x[set * parts + t][which]);
@@ -749,6 +969,22 @@ void Emitter::sample(Value j) {
     return m.splat(table(op.getSampleTimes(), j, which));
   };
   when(flag(flags, NEW_TIME), [&] {
+    if (mix) { // the pools are recorded together: the operators' columns
+      Value row = asIndex(table(op.getSampleInts(), j, 3));
+      int64_t n = longitudinal(), w = width(), blocks = op.getExchange() ? 1 : 0;
+      for (int t = 1; t < parts; ++t)
+        blocks += derivative(t) > 0;
+      for (int64_t block = 0; block < blocks; ++block)
+        for (int64_t i = 0; i < 2 * pools; ++i) {
+          Value sum;
+          for (int64_t pool = 0; pool < pools; ++pool) {
+            Value v = operators(row, block * w + n * (n + 1) + 2 * pool * pools + i);
+            sum = sum ? m.add(sum, v) : v;
+          }
+          set(mixed, sum, block * 2 * pools + i);
+        }
+      return;
+    }
     Value t = time(0);
     Value rate = rate2;
     if (diffusion) // the zeroth order, while transverse
@@ -777,7 +1013,7 @@ void Emitter::sample(Value j) {
   // The zeroth transverse order at the sample: what `shifts` more orders of
   // dephasing bring there from m.
   SmallVector<Value> zeroth;
-  for (int set = 0; set < sets; ++set)
+  for (int set = 0; set < banks; ++set)
     for (int t = 0; t < parts; ++t) {
       Value v;
       if (!unroll) {
@@ -788,13 +1024,35 @@ void Emitter::sample(Value j) {
           Value w = load(component(set, t, M), by);
           v = m.select(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
                                                shifts, m.index(by)),
-                       set == 0 ? m.neg(w) : w, v);
+                       set % sets == 0 ? m.neg(w) : w, v);
         }
       }
       zeroth.push_back(v);
     }
   SmallVector<Value> held(zeroth);
-  for (int set = 0; set < sets; ++set)
+  held.resize(sets * parts);
+  for (int t = 0; mix && t < parts; ++t) {
+    SmallVector<std::pair<int, int>> terms{{0, t}};
+    if (int g = derivative(t))
+      terms.push_back({g, 0});
+    Value re = m.cst(0.0), im = m.cst(0.0);
+    for (auto [block, from] : terms)
+      for (int pool = 0; pool < pools; ++pool) {
+        Value cr = get(mixed, (block * pools + pool) * 2);
+        Value ci = get(mixed, (block * pools + pool) * 2 + 1);
+        Value a = zeroth[pool * sets * parts + from];
+        im = m.mad(cr, a, im);
+        if (sets == 1)
+          continue;
+        Value c = zeroth[(pool * sets + 1) * parts + from];
+        re = m.sub(m.mad(cr, c, re), m.mul(ci, a));
+        im = m.mad(ci, c, im);
+      }
+    held[t] = im;
+    if (sets == 2)
+      held[parts + t] = re;
+  }
+  for (int set = 0; !mix && set < sets; ++set)
     for (int t = 0; t < parts; ++t) {
       Value &v = held[set * parts + t];
       v = m.mul(v, e);
@@ -806,7 +1064,6 @@ void Emitter::sample(Value j) {
 
   // Times the sample's factor.  With one set the factor holds the i that
   // turns the across-axis states into signal.
-  using Pair = std::pair<Value, Value>;
   auto contributions = [&](Value r) {
     Value fr = m.splat(b.create<memref::LoadOp>(loc, op.getFactors(),
                                                 ValueRange{j, r, m.index(0)}));
@@ -910,6 +1167,19 @@ void Emitter::run(Value voxelStart) {
   }
   if (op.getDiffusion())
     diffusion = gather(op.getDiffusion());
+  if (op.getExchange()) {
+    int64_t blocks = 1;
+    for (int t = 1; t < parts; ++t)
+      blocks += derivative(t) > 0;
+    mix = cell(blocks * width()), mixed = cell(blocks * 2 * pools);
+    for (int64_t i = 0; i < blocks * width(); ++i)
+      set(mix, m.cst(0.0), i);
+    for (int64_t i = 0; i < blocks * 2 * pools; ++i)
+      set(mixed, m.cst(0.0), i);
+    absorb = cell(3);
+    for (int64_t i = 0; i < 3; ++i)
+      set(absorb, m.cst(i == 0 ? 1.0 : 0.0), i);
+  }
   if (op.getProfile()) {
     shaped = cell(2 * SHAPED);
     for (int64_t i = 0; i < 2 * SHAPED; ++i)
@@ -917,14 +1187,20 @@ void Emitter::run(Value voxelStart) {
   }
 
   // The states: at rest, so that only the longitudinal zeroth order is one.
-  int comps = sets * parts * 3;
   relax = cell(5), turn = cell(4), decay = cell(3);
   if (unroll) {
-    int64_t n = op.getCapacity();
-    state = cell(comps * n);
+    int64_t n = looped ? 0 : op.getCapacity();
+    state = cell(comps * row());
+    if (looped) {
+      loop(zero, m.index(comps * row()), [&](Value i) {
+        b.create<memref::StoreOp>(loc, m.cst(0.0), state, ValueRange{i});
+      });
+      if (!mix)
+        store(component(0, 0, Z), 0, m.cst(1.0));
+    }
     for (int c = 0; c < comps; ++c)
       for (int64_t k = 0; k < n; ++k)
-        store(c, k, m.cst(c == Z && k == 0 ? 1.0 : 0.0));
+        store(c, k, m.cst(!mix && c == Z && k == 0 ? 1.0 : 0.0));
   } else {
     // Orders -2 to n + 1, the last two always zero.
     stride = m.iadd(op.getStates(), m.index(2 * GHOSTS));
@@ -934,10 +1210,24 @@ void Emitter::run(Value voxelStart) {
     loop(zero, size, [&](Value i) {
       b.create<memref::StoreOp>(loc, m.cst(0.0), state, i);
     });
-    store(zero, component(0, 0, Z), zero, m.cst(1.0));
+    if (!mix)
+      store(zero, component(0, 0, Z), zero, m.cst(1.0));
     side = b.create<memref::AllocaOp>(loc, MemRefType::get({1}, b.getIndexType()));
     b.create<memref::StoreOp>(loc, zero, side, ValueRange{zero});
   }
+  if (mix) // at rest every pool holds its share, which may be an unknown
+    for (int pool = 0; pool < longitudinal(); ++pool)
+      for (int t = 0; t < parts; ++t) {
+        if (t > 0 && derivative(t) == 0)
+          continue;
+        int64_t n = longitudinal();
+        Value v = operators(zero, derivative(t) * width() + n * n + pool);
+        int comp = pool < pools ? component(pool * sets, t, Z) : bound(0, t);
+        if (unroll)
+          store(comp, 0, v);
+        else
+          store(zero, comp, zero, v);
+      }
   for (int64_t i = 0; i < 5; ++i)
     set(relax, m.cst(0.0), i);
   for (int64_t i = 0; i < 4; ++i)
@@ -945,7 +1235,9 @@ void Emitter::run(Value voxelStart) {
   for (int64_t i = 0; i < 3; ++i)
     set(decay, m.cst(0.0), i);
   if (diffusion) {
-    if (unroll) {
+    if (looped) {
+      damp = cell(2 * op.getCapacity());
+    } else if (unroll) {
       damp = cell(3);
       for (int64_t i = 0; i < 3; ++i)
         set(damp, m.cst(1.0), i);
@@ -980,6 +1272,12 @@ void Emitter::run(Value voxelStart) {
     // flip does: most trains repeat both.
     when(flag(flags, NEW_INTERVAL), [&] {
       Value dt = m.splat(value(0));
+      if (mix) {
+        Value row = asIndex(table(op.getPulseInts(), i, 6));
+        int64_t entries = cast<MemRefType>(mix.getType()).getDimSize(0);
+        for (int64_t j = 0; j < entries; ++j)
+          set(mix, operators(row, j), j);
+      }
       auto [e1, less1] = m.expAndExpm1(m.neg(m.mul(rate1, dt)));
       Value e2 = m.expAndExpm1(m.neg(m.mul(rate2, dt))).first;
       set(relax, e1, 0);
@@ -996,7 +1294,7 @@ void Emitter::run(Value voxelStart) {
       }
       if (diffusion) {
         Value rate = m.neg(m.mul(diffusion, dt));
-        if (unroll) {
+        if (unroll && !looped) {
           Value g = m.expAndExpm1(rate).first;
           set(damp, g, 0);
           set(damp, m.mul(g, g), 1);
@@ -1017,6 +1315,22 @@ void Emitter::run(Value voxelStart) {
     Pulse q;
     q.e1 = get(relax, 0), q.e2 = get(relax, 1), q.recovery = get(relax, 2);
     q.d1 = get(relax, 3), q.d2 = get(relax, 4);
+    if (mix) // `exchange` has relaxed the states
+      q.e1 = q.e2 = m.cst(1.0), q.recovery = m.cst(0.0);
+    if (semisolid)
+      when(flag(flags, NEW_FLIP), [&] {
+        // exp(-c (flip b1)^2 g(b0)); an inversion saturates nothing.
+        Value power = m.select(flag(flags, FIXED), m.cst(0.0), m.splat(value(9)));
+        Value flip = m.splat(value(1)), angle = m.mul(flip, b1);
+        Value line = gather(op.getAbsorption(), {m.index(0)});
+        Value slope = gather(op.getAbsorption(), {m.index(1)});
+        Value deposit = m.mul(power, m.mul(angle, angle));
+        Value kept = m.expAndExpm1(m.neg(m.mul(deposit, line))).first;
+        set(absorb, kept, 0);
+        Value twice = m.mul(m.mul(m.cst(-2.0), m.mul(power, m.mul(angle, flip))), line);
+        set(absorb, m.mul(twice, kept), 1);
+        set(absorb, m.neg(m.mul(m.mul(deposit, slope), kept)), 2);
+      });
     if (shaped) {
       when(flag(flags, NEW_FLIP), [&] { readShape(i, flags); });
       q.inverted = get(turn, 3);
@@ -1067,7 +1381,9 @@ void Emitter::run(Value voxelStart) {
       }
     }
 
-    if (unroll)
+    if (looped)
+      pulseOnStack(q, flags, shifts, asIndex(table(op.getPulseInts(), i, 3)));
+    else if (unroll)
       pulseOnGPU(q, flags, shifts);
     else
       pulseOnCPU(q, flags, shifts, asIndex(table(op.getPulseInts(), i, 3)));

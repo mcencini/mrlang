@@ -365,10 +365,14 @@ LogicalResult EPGOp::verify() {
     return emitOpError("needs a jacobian buffer exactly when `wrt` names a property");
   int64_t last = -1;
   for (int64_t p : getWrt()) {
-    if (p <= last || p > 6)
+    if (p <= last || p > 8)
       return emitOpError("`wrt` lists properties 0 (T1), 1 (T2), 2 (B1), "
-                         "3 (B0), 4 (inversion efficiency), 5 (T2') and "
-                         "6 (diffusion) in increasing order");
+                         "3 (B0), 4 (inversion efficiency), 5 (T2'), "
+                         "6 (diffusion) and 7, 8 (of `pools`) in increasing "
+                         "order");
+    if (getExchange() ? p < 2 : p > 6)
+      return emitOpError("derivatives 7 and 8 are those of `pools`, which "
+                         "take the place of T1 and T2");
     if (p == 2 && !getB1())
       return emitOpError("a derivative by B1 needs a B1 map");
     if (p >= 3 && p <= 5 && !getB0())
@@ -382,6 +386,11 @@ LogicalResult EPGOp::verify() {
   if (getProfile() && (!getB0() || !getPhased() || getDiffusion()))
     return emitOpError("`profile` needs `field` and `phased`, and takes no "
                        "`diffusion`");
+  if (getExchange() && (!getB0() || getDiffusion() || getPools() < 1 ||
+                        getPools() + getSemisolid() < 2 ||
+                        (getPools() > 1 && !getPhased())))
+    return emitOpError("`pools` needs `field`, at least two pools and, with "
+                       "two that precess, `phased`; it takes no `diffusion`");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");
@@ -404,6 +413,9 @@ LogicalResult EPGOp::verify() {
       (getB0() && (failed(check(getB0(), 1, real, "b0")) ||
                    failed(check(getEfficiency(), 1, real, "efficiency")) ||
                    failed(check(getT2Prime(), 1, real, "t2_prime")))) ||
+      (getExchange() &&
+       (failed(check(getExchange(), 3, real, "exchange")) ||
+        failed(check(getAbsorption(), 2, real, "absorption")))) ||
       (getProfile() && failed(check(getProfile(), 3, real, "profile"))) ||
       (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))))
     return failure();

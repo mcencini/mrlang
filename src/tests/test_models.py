@@ -698,6 +698,110 @@ def test_models_refuse_what_they_cannot_do():
         mr.FSE([180.0] * 8, 10.0, TR=50.0).tables  # noqa: B018
 
 
+# --- several pools ------------------------------------------------------------------
+
+
+def pools_of_tissue(which, n):
+    out = {}
+    if "B" in which:
+        out |= {
+            "poolB_fraction": torch.linspace(0.05, 0.25, n),
+            "poolB_exchange": torch.linspace(4.0, 12.0, n),
+            "poolB_T1": torch.linspace(300, 500, n),
+            "poolB_T2": torch.linspace(10, 25, n),
+            "poolB_shift": torch.linspace(-10, 20, n),
+        }
+    if "bound" in which:
+        out |= {
+            "bound_fraction": torch.linspace(0.05, 0.2, n),
+            "bound_exchange": torch.linspace(2.0, 6.0, n),
+            "bound_T1": torch.linspace(600, 900, n),
+        }
+    return out
+
+
+HANN = mr.PulseShape(torch.hann_window(100, periodic=False)[1:-1], 1e-5)
+
+
+@pytest.mark.parametrize("which", ["B", "bound", "B and bound"])
+@pytest.mark.parametrize("sequence", ["fse", "mrf"])
+def test_blochsim_gives_the_same_pools(which, sequence):
+    models = pytest.importorskip("blochsim.models")
+    operators = pytest.importorskip("blochsim.operators")
+
+    class Excitation(operators.Excitation):
+        def __init__(self, *args, **kwargs):
+            rf = dict(waveform=HANN.waveform, dwell_s=HANN.dwell_s)
+            super().__init__(*args, **rf, **kwargs)
+
+    class Theirs(models.MRFModel):
+        handlers = dataclasses.replace(models.MRFModel.handlers, excitation=Excitation)
+
+    n = 21
+    if sequence == "fse":
+        args = dict(flip=[150.0] * 8, ESP=8.0, TR=900.0)
+        ours, theirs = mr.FSE(**args), models.FSEModel(**args)
+    else:
+        args = dict(flip=torch.linspace(5, 60, 30), TR=12.0, TI=20.0)
+        ours, theirs = mr.MRF(**args, shape=HANN), Theirs(**args)
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2 + 20, "B1": B1, "B0": torch.linspace(-40, 60, n)}
+    maps |= pools_of_tissue(which, n)
+    assert rel(ours(**maps), theirs(**maps).T) < 5e-6
+    # Samples on the pulse do not see B0.
+    names = [k for k in maps if k != "B0" or sequence == "fse"]
+    J = theirs.jacobian(*names, **maps).permute(2, 1, 0)
+    M = ours.operator((n,), *names, known={k: maps[k] for k in maps if k not in names})
+    got = M._simulate(M.initial(1.0, **{k: maps[k] for k in names}), True)
+    for k, name in enumerate(names):
+        assert rel(got[:, k], J[:, k]) < 1e-4, name
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_pool_like_the_water_changes_nothing(device):
+    n = 21
+    T1, T2, B1 = (t.to(device) for t in tissue(n))
+    B0 = torch.linspace(-40, 60, n, device=device)
+    same = {"poolB_T1": T1, "poolB_T2": T2, "poolB_exchange": 7.0}
+    for s in (SEQUENCES["fse"], SEQUENCES["mrf"]):
+        want = s(T1, T2, B1, B0=B0)
+        assert rel(s(T1, T2, B1, B0=B0, poolB_fraction=0.3, **same), want) < 1e-5
+        empty = {"bound_fraction": 0.0, "bound_exchange": 3.0, "bound_T1": 700.0}
+        assert rel(s(T1, T2, B1, B0=B0, **empty), want) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_derivatives_by_pools_match_differences(device):
+    n = 19
+    T1, T2, B1 = (t.to(device) for t in tissue(n))
+    maps = {"T1": T1, "T2": T2 + 20, "B1": B1}
+    maps |= {k: v.to(device) for k, v in pools_of_tissue("B and bound", n).items()}
+    # Two pools' sum over a basis, whose amplitude is complex.
+    B = torch.randn(3, 8, dtype=torch.complex64, generator=gen(3)).to(device)
+    s = mr.FSE([150.0] * 8, 8.0, TR=900.0, shape=HANN)
+    M = s.operator((n,), *maps, basis=B)
+    x = M.initial(1 - 0.5j, **maps)
+    J = M._simulate(x, True)
+    for k, (name, v) in enumerate(maps.items()):
+        e = 1e-2 * v.abs().amax()
+        up, down = (M(M.initial(1 - 0.5j, **{**maps, name: v + d})) for d in (e, -e))
+        assert rel(J[:, k], (up - down) / (2 * e)) < 1e-2, name
+
+
+def test_pools_are_checked():
+    s = mr.MRF([10.0, 20.0], 10.0)
+    with pytest.raises(ValueError, match="needs poolB_exchange"):
+        s(1000.0, 80.0, poolB_fraction=0.1)
+    with pytest.raises(ValueError, match="without the fraction"):
+        s(1000.0, 80.0, bound_exchange=3.0)
+    bound = {"bound_fraction": 0.1, "bound_exchange": 3.0, "bound_T1": 900.0}
+    with pytest.raises(ValueError, match="one value"):
+        T1 = torch.tensor([900.0, 1000.0])
+        s(T1, 80.0, **bound, bound_T2=torch.tensor([0.012, 0.01]))
+    with pytest.raises(NotImplementedError, match="diffusion"):
+        mr.MRF([10.0], 10.0, **GEOMETRY)(1000.0, 80.0, D=1.0, **bound)
+
+
 # --- the steady state ----------------------------------------------------------------
 
 
@@ -748,6 +852,20 @@ def test_the_steady_state_is_that_of_many_playings(which, device):
         assert rel(M._simulate(x, False)[:, 0], J[-1][:, -1]) < 2e-5
     for k in range(3):
         assert rel(J[0][:, k], J[1][:, k]) < 1e-4, k
+
+
+def test_an_exhausted_transform_is_not_taken_for_settled():
+    """Terms that have arrived make later columns repeat a poor one."""
+    g = gen(0)
+    rate = 0.95 * torch.rand(20000, generator=g, dtype=torch.float64)
+    slope = 0.1 * torch.randn(20000, generator=g, dtype=torch.float64)
+    a, end, da, dend = torch.randn(4, 3, 20000, generator=g, dtype=torch.complex128)
+    n = torch.arange(1.0, 14.0, dtype=torch.float64)[:, None, None]
+    s = (end + a * rate**n).to(torch.complex64)
+    d = (dend + da * rate**n + a * n * rate ** (n - 1) * slope).to(torch.complex64)
+    got, dgot, _ = mr._settling.limit(s, d[:, :, None])
+    assert float(((got - end).abs().amax(0) / end.abs().amax(0)).max()) < 1e-2
+    assert float(((dgot[:, 0] - dend).abs().amax(0) / dend.abs().amax(0)).max()) < 2e-2
 
 
 def test_the_steady_state_on_a_basis_is_its_projection():

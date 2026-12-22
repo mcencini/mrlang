@@ -172,6 +172,12 @@ respect to the tissue are computed next to the signal: T1, T2, B1, B0,
 not named are not computed. Diffusion needs the sequence's
 `crusher_dephasing_rad` and `voxel_size_m`.
 
+More pools of a voxel take part when they are named: `poolB_fraction`,
+`poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
+recorded with the free water, and `bound_fraction`, `bound_exchange` and
+`bound_T1` for a semisolid one that pulses saturate. Names and units are
+BlochSim's.
+
 A pulse with an envelope is simulated as what that envelope does across the
 slice, at the voxel's own B1, and the signal is the mean over the slice:
 
@@ -198,8 +204,9 @@ PyTorch's backward and forward modes. The iterations are not recorded: the
 equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
-Limits: at most 24 orders on a CUDA card (no limit on the CPU); no flow
-or exchange; no diffusion together with shaped pulses; no derivatives with respect to the
+Limits: at most 64 orders on a CUDA card, 24 with several pools (no limit on the CPU); no flow;
+no diffusion together with shaped pulses or several pools; compiled kernels
+for one exchanging pool and a semisolid one; no derivatives with respect to the
 sequence, and no second derivatives. BlochSim covers those and can be used
 through `mr.SignalModel`.
 

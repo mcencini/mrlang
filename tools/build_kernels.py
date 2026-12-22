@@ -22,7 +22,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
 from mrlang._compile import build_library, build_runtime  # noqa: E402
-from mrlang._epg import CAPACITIES, DERIVATIVES, epg_form  # noqa: E402
+from mrlang._epg import CAPACITIES, DERIVATIVES, POOL_CAPACITIES, epg_form  # noqa: E402
 from mrlang._linop import form  # noqa: E402
 
 
@@ -233,12 +233,17 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
     complex states, samples or basis coefficients; on a card also how many
     orders are kept in registers."""
     out = []
-    for group, sets in DERIVATIVES.items():
+    classes = [(group, sets) for group, sets in DERIVATIVES.items() if group != "pools"]
+    for group in ("pools2", "pools1+semisolid", "pools2+semisolid"):
+        classes.append((group, DERIVATIVES["pools"]))
+    for group, sets in classes:
+        sizes = POOL_CAPACITIES if group.startswith("pools") else CAPACITIES
+        sizes = (0,) if kind == "cpu" else sizes
         for wrt in sets:
             for b1 in (True,) if group or 2 in wrt else (False, True):
-                for phased in (True,) if group == "profile" else (False, True):
+                for phased in (True,) if group.startswith("p") else (False, True):
                     for projected in (False, True):
-                        for capacity in (0,) if kind == "cpu" else CAPACITIES:
+                        for capacity in sizes:
                             form_ = epg_form(
                                 wrt, b1, phased, projected, capacity, group
                             )

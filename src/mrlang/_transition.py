@@ -40,6 +40,17 @@ class PulseShape:
         area = complex(torch.as_tensor(self.waveform).to(torch.complex128).sum())
         return math.atan2(area.imag, area.real)
 
+    @property
+    def deposit(self) -> float:
+        """What it deposits in a semisolid pool, per squared radian of flip
+        and unit of its lineshape: ``pi int |w|^2 dt / |int w dt|^2`` in 1/s
+        (BlochSim's ``RfDefinition.saturation``)."""
+        w = torch.as_tensor(self.waveform).detach().cpu().to(torch.complex128)
+        if w.numel() < 2:  # BlochSim's instantaneous pulse
+            return 2 * math.pi**2
+        area = torch.trapezoid(w).abs().square() * self.dwell_s
+        return math.pi * float(torch.trapezoid(w.abs().square()) / area)
+
     @staticmethod
     def sinc(
         duration_ms: float,

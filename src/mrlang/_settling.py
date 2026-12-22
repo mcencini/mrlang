@@ -75,14 +75,21 @@ class _Best:
         tiny = torch.finfo(torch.float32).tiny
         self.scale = playings[-1].abs().amax(0).clamp_(min=tiny)
         self.moved = self._distance(playings[-2])
+        # A mode that shrinks by 1 - e per playing has 1 / e of its last step
+        # to go: an estimate further out than this is round-off.
+        self.last, self.near = playings[-1], 1e3 * self.moved
 
-    def _distance(self, other: torch.Tensor) -> torch.Tensor:
-        away = (self.reached - other).abs().amax(0) / self.scale
+    def _distance(self, other: torch.Tensor, one=None) -> torch.Tensor:
+        away = ((self.reached if one is None else one) - other).abs().amax(
+            0
+        ) / self.scale
         return torch.where(torch.isfinite(away), away, math.inf)
 
     def offer(self, estimate: torch.Tensor) -> None:
         moved = self._distance(estimate)
-        better = moved < self.moved
+        # The same number twice says that the terms ran out, not that it is right.
+        better = (moved < self.moved) & (moved > 0)
+        better &= self._distance(estimate, self.last) <= self.near
         self.best = torch.where(better, estimate, self.best)
         self.moved = torch.where(better, moved, self.moved)
         self.reached = estimate
