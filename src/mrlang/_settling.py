@@ -127,26 +127,46 @@ class _Best:
         return float((self.moved * self.scale / self.scale.maximum(floor)).max())
 
 
-def _fixed(before: torch.Tensor, after: torch.Tensor) -> torch.Tensor:
+def _solve(A, B, dA, dB):
+    """``A^-1 B`` and its derivatives, one for each entry of ``dA``.  Written
+    out, since PyTorch's older versions do not differentiate a forward
+    derivative of ``solve`` correctly."""
+    X = torch.linalg.solve(A, B)
+    return X, torch.linalg.solve(A, dB - dA @ X)
+
+
+def _fixed(before, after, dbefore, dafter):
     """What a train records in its steady state, from the four starts'
-    ``(4, 2, V)`` probes before it and ``(4, samples + 2, V)`` with it."""
+    ``(4, 2, V)`` probes before it and ``(4, samples + 2, V)`` with it, and its
+    derivatives from those of the probes, ``(4, ..., parameters, V)``."""
 
     def state(probes):
         flat, tipped = probes[:, -2], probes[:, -1]
         return torch.stack([flat.real, flat.imag, tipped.imag], -1)
 
-    # (V, starts, ...): [x 1] @ map = [leaving | recorded].
-    entering = state(before.to(torch.complex128)).movedim(1, 0)
-    after = after.to(torch.complex128)
-    leaving, recorded = state(after).movedim(1, 0), after[:, :-2].movedim(2, 0)
+    # ([parameters,] V, starts, ...): [x 1] @ map = [leaving | recorded].
+    def front(x):
+        return x.to(torch.complex128).movedim(0, -2)
+
+    def answers(after):
+        recorded = after[:, :-2].movedim(1, -1)
+        return torch.cat([front(state(after)), front(recorded)], -1)
+
+    entering, moved = front(state(before)), front(state(dbefore))
     rows = torch.cat([entering, torch.ones_like(entering[..., :1])], -1)
-    answers = torch.cat([leaving.to(recorded.dtype), recorded], -1)
-    resolved = torch.linalg.solve(rows.to(answers.dtype), answers)
-    turn, offset = resolved[:, :3, :3], resolved[:, 3:, :3]
+    drows = torch.cat([moved, torch.zeros_like(moved[..., :1])], -1)
+    map_, dmap = _solve(rows, answers(after), drows, answers(dafter))
+    turn, offset = map_[..., :3, :3], map_[..., 3:, :3]
+    dturn, doffset = dmap[..., :3, :3], dmap[..., 3:, :3]
     away = torch.eye(3, dtype=turn.dtype, device=turn.device) - turn
-    fixed = torch.linalg.solve(away.mT, offset.mT).mT
-    out = fixed @ resolved[:, :3, 3:] + resolved[:, 3:, 3:]
-    return out[:, 0].T.to(torch.complex64)
+    fixed, dfixed = _solve(away.mT, offset.mT, -dturn.mT, doffset.mT)
+    read, dread = map_[..., :3, 3:], dmap[..., :3, 3:]
+    out = fixed.mT @ read + map_[..., 3:, 3:]
+    dout = dfixed.mT @ read + fixed.mT @ dread + dmap[..., 3:, 3:]
+    return (
+        out[..., 0, :].movedim(-1, 0).to(torch.complex64),
+        dout[..., 0, :].movedim(-1, 0).to(torch.complex64),
+    )
 
 
 def probes(train: Train) -> list[tuple[Train, Train]]:
@@ -287,18 +307,10 @@ def _solved(probed, run, place, wrt, amplitude, c):
     both = [[run(t, place) for t in pair] for pair in probed]
     before, after = (torch.stack([p[i][0] for p in both]) for i in (0, 1))
     dbefore, dafter = (torch.stack([p[i][1] for p in both]) for i in (0, 1))
-    if not wrt:
-        s = _fixed(before, after)
-        return s, s.new_zeros(s.shape[0], 0, s.shape[1])
     # The probes are of a unit amplitude; the derivatives carry their own,
     # which has to stay out of the solution (it takes real and imaginary parts).
-    a = amplitude[c]
+    a = amplitude[c] if wrt else torch.ones((), dtype=before.dtype)
     some = a.abs() > 0
     back = torch.where(some, torch.where(some, a, 1.0).reciprocal(), 0.0)
-    columns = []
-    for k in range(len(wrt)):
-        s, d = torch.func.jvp(
-            _fixed, (before, after), (dbefore[:, :, k] * back, dafter[:, :, k] * back)
-        )
-        columns.append(d * a)
-    return s, torch.stack(columns, 1)
+    s, d = _fixed(before, after, dbefore * back, dafter * back)
+    return s, d * a
