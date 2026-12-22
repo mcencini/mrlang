@@ -271,7 +271,8 @@ equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
 Limits: at most 64 orders on a CUDA card, 24 with several pools (no
-limit on the CPU); no diffusion or flow together with shaped pulses, several pools or each other; compiled kernels
+limit on the CPU); no diffusion or flow together with several
+pools; compiled kernels
 for one exchanging pool and a semisolid one; no derivatives by the sequence
 with T2'. BlochSim covers those and can be used
 through `mr.SignalModel`.

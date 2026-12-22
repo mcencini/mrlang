@@ -116,7 +116,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   const Problem p; // a copy, which no store to the states can change
   Env &env;
   N *x, *y; // state and cotangent: component * states + order
-  N *damp;  // per order: with diffusion (along, across), with flow (cos, sin)
+  N *damp;  // per order: with diffusion (along, across); then with flow (cos, sin)
   N *cot;   // the cotangent on the coefficients
   N *known; // (rows, REMEMBERED) where the machine remembers
 
@@ -128,6 +128,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   Row<N> r;
   Spinor<N> shape, byAngle, byPhase; // of a shaped pulse; its derivatives
   bool field, diffuses, flows;
+  static constexpr int WOUND = SHAPED ? 9 : 8; // flow's two columns of values
 
   MRLANG_HD static N number(float v) { return constant<N>(v); }
   MRLANG_HD N &at(N *s, int set, int which, int64_t k) {
@@ -174,8 +175,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
         }
       if (flows)
         for (int64_t k = 0; k < p.states; ++k)
-          sincos_(env.wrap(velocity * (v[8] * static_cast<float>(k))) * TWO_PI, damp[2 * k + 1],
-                  damp[2 * k]);
+          sincos_(env.wrap(velocity * (v[WOUND] * static_cast<float>(k))) * TWO_PI, wind(k)[1],
+                  wind(k)[0]);
     }
     r.flip = v[1];
     if (flags & FIXED) {
@@ -194,7 +195,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     r.frameC = number(SHAPED ? 1.0f : v[5]), r.frameS = number(SHAPED ? 0.0f : v[6]);
     if (field) {
       N s, c;
-      sincos_(env.wrap(flows ? b0 * v[7] + velocity * v[9] : b0 * v[7]) * TWO_PI, s, c);
+      sincos_(env.wrap(flows ? b0 * v[7] + velocity * v[WOUND + 1] : b0 * v[7]) * TWO_PI, s, c);
       const N turned = r.frameC * c - r.frameS * s;
       r.frameS = r.frameS * c + r.frameC * s;
       r.frameC = turned;
@@ -326,11 +327,12 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
       if (flows) // commutes with the frame's turn
         for (int which = 0; which < WHICH; ++which) {
           const N a = v[0][which], c = v[1][which];
-          v[0][which] = a * damp[2 * k] + c * damp[2 * k + 1];
-          v[1][which] = c * damp[2 * k] - a * damp[2 * k + 1];
+          v[0][which] = a * wind(k)[0] + c * wind(k)[1];
+          v[1][which] = c * wind(k)[0] - a * wind(k)[1];
         }
     }
   }
+  MRLANG_HD N *wind(int64_t k) { return damp + 2 * (p.states + k); }
   MRLANG_HD N along(int64_t k) { return diffuses ? r.e1 * damp[2 * k] : r.e1; }
   MRLANG_HD N across(int64_t k) { return diffuses ? r.e2 * damp[2 * k + 1] : r.e2; }
 
@@ -444,8 +446,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
           for (int which = 0; which < WHICH; ++which) {
             const N a = w[0][which], c = w[1][which];
             sum = sum + a * v[1][which] - c * v[0][which];
-            w[0][which] = a * damp[2 * k] - c * damp[2 * k + 1];
-            w[1][which] = c * damp[2 * k] + a * damp[2 * k + 1];
+            w[0][which] = a * wind(k)[0] - c * wind(k)[1];
+            w[1][which] = c * wind(k)[0] + a * wind(k)[1];
           }
           wound = wound + sum * l;
         }
@@ -470,7 +472,7 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     }
     if (flows) {
       time = time + wound * velocity * p.winding;
-      by[VELOCITY] = by[VELOCITY] + (wound * values(i)[8] + turned * values(i)[9]) * TWO_PI;
+      by[VELOCITY] = by[VELOCITY] + (wound * values(i)[WOUND] + turned * values(i)[WOUND + 1]) * TWO_PI;
       env.total(i * PER_ROW + BY_MOMENT, turned * velocity);
     }
     env.total(i * PER_ROW + BY_TIME, time);

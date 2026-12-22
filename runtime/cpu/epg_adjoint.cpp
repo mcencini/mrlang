@@ -122,7 +122,7 @@ void adjoint(const Problem &p, int64_t groups, int threads) {
   const int64_t blocks = (p.voxels + LANES - 1) / LANES;
   const int64_t state = components(p) * p.states, kept = slots(p);
   const int64_t known = S::REMEMBERED * p.rows;
-  const int64_t size = 2 * state + 2 * p.states + 2 * p.coefficients + known + kept;
+  const int64_t size = 2 * state + 4 * p.states + 2 * p.coefficients + known + kept;
   const int64_t totals = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
 #pragma omp parallel num_threads(threads)
   {
@@ -135,7 +135,7 @@ void adjoint(const Problem &p, int64_t groups, int threads) {
         const int64_t voxel = b * LANES;
         Cpu<N> env{voxel, static_cast<int>(std::min<int64_t>(LANES, p.voxels - voxel)),
                    p.by_train + g * totals, x + size - kept, entries(p)};
-        S sweep{p, env, x, x + state, x + 2 * state, x + 2 * state + 2 * p.states,
+        S sweep{p, env, x, x + state, x + 2 * state, x + 2 * state + 4 * p.states,
                 x + size - kept - known};
         run(sweep);
       }
