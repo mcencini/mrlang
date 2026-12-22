@@ -208,7 +208,8 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
   let description = [{
     Simulates one pulse train in every voxel and writes the signal and, for
     the tissue properties named by `wrt` (0: T1, 1: T2, 2: B1, 3: B0,
-    4: inversion efficiency, 5: T2', 6: diffusion), its derivatives, in one
+    4: inversion efficiency, 5: T2', 6: diffusion, 9: velocity), its
+    derivatives, in one
     forward pass over the train.  The train is data: a
     table of pulses, each with what happens since the pulse before, and a
     table of samples.  What the attributes fix is the arithmetic only, so one
@@ -236,6 +237,14 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     states precess, which takes `phased` ones.  `diffusion` adds the rate
     k0^2 D in 1/s, which damps order l by l^2 while longitudinal and by
     l^2 + l + 1/3 while transverse; it needs a row per change of order.
+
+    `flow` adds a velocity along the gradient.  Seen from where the spins are
+    at the end of an interval, order l has turned with the field by
+    `velocity (pulse_values[i, 9] - l pulse_values[i, 8])`: the first moment of
+    the interval's gradients about its start, and the winding of one order
+    times the interval's length, both over 2 pi.  The second part turns F+, F-
+    (held conjugate) and Z alike, the first acts as off-resonance does.
+    `sample_times[j, 2]` is the first moment up to the sample.
 
     `profile` makes pulses the rotations of shaped ones at one place across
     the slice: `profile[shape, knot]` holds the Cayley-Klein pair and its
@@ -273,6 +282,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$efficiency,
                        Optional<AnyMemRef>:$t2_prime,
                        Optional<AnyMemRef>:$diffusion,
+                       Optional<AnyMemRef>:$velocity,
                        Optional<AnyMemRef>:$profile,
                        Optional<AnyMemRef>:$exchange,
                        Optional<AnyMemRef>:$absorption,
@@ -291,6 +301,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `tissue` `(` $t1 `,` $t2 (`,` $b1^)? `)`
     (`field` `(` $b0^ `,` $efficiency `,` $t2_prime `)`)?
     (`diffusion` `(` $diffusion^ `)`)?
+    (`flow` `(` $velocity^ `)`)?
     (`profile` `(` $profile^ `)`)?
     (`pools` `(` $exchange^ `,` $absorption `)`)? `states` `(` $states `)`
     `signal` `(` $signal `)`

@@ -126,7 +126,8 @@ def test_ill_formed_simulations_are_refused(tmp_path):
 
     run(good)
     for old, new, message in (
-        ("array<i64: 1>", "array<i64: 9>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 10>", "wrt` lists properties"),
+        ("array<i64: 1>", "array<i64: 9>", "needs `flow`"),
         ("array<i64: 1>", "array<i64: 7>", "those of `pools`"),
         ("array<i64: 1>", "array<i64: 3>", "needs `field`"),
         ("array<i64: 1>", "array<i64: 1, 0>", "increasing order"),
@@ -144,6 +145,10 @@ def test_ill_formed_simulations_are_refused(tmp_path):
         run(several.replace("7, 8", "1, 8"))
     with pytest.raises(_compile.CompileError, match="at least two pools"):
         run(several.replace("pools = 2", "pools = 0"))
+    flowing = _epg.epg_form((0, 1, 9), True, True, False, 0, "flow")
+    run(flowing)
+    with pytest.raises(_compile.CompileError, match="`flow` needs"):
+        run(flowing.replace("phased, ", ""))
     without = _epg.epg_form((1,), False, False, False, 0)
     with pytest.raises(_compile.CompileError, match="needs a B1 map"):
         run(without.replace("array<i64: 1>", "array<i64: 2>"))

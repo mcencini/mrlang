@@ -8,9 +8,9 @@ import dataclasses
 import torch
 
 # Columns of the gradient.  Keep in step with runtime/epg_adjoint.h.
-PER_ROW, PER_SAMPLE = 4, 2
-BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY = range(4)
-BY_DELAY, BY_TURN = range(2)
+PER_ROW, PER_SAMPLE = 5, 3
+BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY, BY_MOMENT = range(5)
+BY_DELAY, BY_TURN, BY_SWAY = range(3)
 
 
 @dataclasses.dataclass
