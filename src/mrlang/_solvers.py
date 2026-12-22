@@ -66,7 +66,7 @@ def cg(
     no second derivatives.
     """
     moves = torch.is_grad_enabled() and not isinstance(normal, LinearOperator)
-    given = float(lam)
+    given = float(lam.detach()) if isinstance(lam, torch.Tensor) else float(lam)
     settings = {"iters": iters, "tol": tol, "check": check}
     with torch.no_grad():
         x = _cg(normal, b, given, x0, **settings)
