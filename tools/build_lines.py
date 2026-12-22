@@ -4,6 +4,12 @@ line-transform kernels (mrlang-opt --mri-emit-lines, runtime/cuda/lines).
 
     NVCC=... CXX=... python tools/build_lines.py [out]
 
+The two halves can run on different machines, as the wheels are built: the
+compiler where LLVM 18 is, nvcc where the oldest glibc is.
+
+    python tools/build_lines.py --emit DIR          # the kernels' CUDA C++
+    python tools/build_lines.py --units DIR [out]   # compiled into the library
+
 Needs the compiler (build/compiler/mrlang-opt) and nvcc, nothing else: the
 transform inside the kernels is mrlang's own (runtime/cuda/lines/transform.h)
 and reads its length at run time.  A kernel carries the symbol of the form
@@ -14,6 +20,7 @@ shipped as PTX for any card (compute_60), as the other kernels are.
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import os
 import pathlib
@@ -57,8 +64,18 @@ def emitted(work: pathlib.Path) -> list[pathlib.Path]:
 
 
 def main() -> None:
-    out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    out = out or ROOT / "src" / "mrlang" / "_kernels"
+    parser = argparse.ArgumentParser(description="Build lines_cuda.so.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--emit", type=pathlib.Path, help="only write the kernels")
+    stage.add_argument("--units", type=pathlib.Path, help="compile written kernels")
+    args = parser.parse_args()
+    if args.emit:
+        args.emit.mkdir(parents=True, exist_ok=True)
+        print(f"{len(emitted(args.emit.resolve()))} kernels written to {args.emit}")
+        return
+    out = args.out or ROOT / "src" / "mrlang" / "_kernels"
+    out.mkdir(parents=True, exist_ok=True)
     nvcc = os.environ.get("NVCC", "nvcc")
     cxx = os.environ.get("CXX", "g++")
     strip = os.environ.get("STRIP", "strip")
@@ -67,7 +84,10 @@ def main() -> None:
     lines = ROOT / "runtime" / "cuda" / "lines"
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
-        units = emitted(work) + [lines / "support.cu"]
+        units = sorted(args.units.glob("*.cu")) if args.units else emitted(work)
+        if not units:
+            sys.exit("no kernels to compile")
+        units.append(lines / "support.cu")
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-gencode", "arch=compute_60,code=compute_60", "-I", str(lines)]
 
