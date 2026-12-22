@@ -851,7 +851,7 @@ class NUFFT(LinearOperator):
         ndim = len(self.spatial)
         device = self.traj.device
         lead = len(self.ishape) - ndim
-        long = tuple(_line_length(n) for n in self.spatial)
+        long = _line_lengths(self.spatial, device)
         psf = torch.empty(big, dtype=torch.complex64, device=device)
         psf_points.run(True, 1, psf, energy)
         # psf holds the lags -n .. n - 1 along each axis; the image reaches
@@ -1116,6 +1116,19 @@ def _line_length(n: int) -> int:
     least ``2 n - 1``, and one the transforms take without Bluestein's
     algorithm."""
     return 2 * n
+
+
+def _line_lengths(spatial, device: torch.device) -> tuple[int, ...]:
+    """The zero-filled grid of the convolution: on a card the shortest
+    lengths the fused line kernels were compiled for, where they have one
+    for every axis; otherwise twice the image."""
+    if device.type == "cuda":
+        from ._runtime import line_length
+
+        long = tuple(line_length(2 * n - 1) for n in spatial)
+        if all(long):
+            return long
+    return tuple(_line_length(n) for n in spatial)
 
 
 def share_the_card(transforms: list, device: torch.device) -> str | None:

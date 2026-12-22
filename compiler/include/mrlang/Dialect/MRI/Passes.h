@@ -17,6 +17,10 @@ std::unique_ptr<mlir::Pass> createLowerToLinalgPass();
 /// Element-wise passes overwrite single-use intermediates (run after fusion).
 std::unique_ptr<mlir::Pass> createReuseBuffersPass();
 
+/// A product around a zero-filled transform -> fused line-transform kernels
+/// in CUDA C++, written to a file (EmitLines.cpp).
+std::unique_ptr<mlir::Pass> createEmitLinesPass();
+
 /// Bufferized mri kernels -> calls into the mrlang runtime library.
 std::unique_ptr<mlir::Pass> createLowerToRuntimePass();
 

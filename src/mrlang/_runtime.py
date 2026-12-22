@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import pathlib
 import sys
@@ -435,7 +436,57 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
             raise
     if fn is not None:
         fn.restype = None
+    if kind == "cuda" and not double and "{corner}" in text:
+        fused = _line_kernel(text, fn)
+        if fused is not None:
+            return fused
     return fn
+
+
+@functools.cache
+def lines():
+    """lines_cuda.so: forms written by the compiler as fused line-transform
+    kernels (tools/build_lines.py), or None where it was not built."""
+    path = pathlib.Path(__file__).parent / "_kernels" / "lines_cuda.so"
+    if not path.is_file():
+        return None
+    lib = ctypes.CDLL(str(path))
+    lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
+    lib.mrlang_lines_stream.restype = None
+    lib.mrlang_lines_length.argtypes = [ctypes.c_int64]
+    lib.mrlang_lines_length.restype = ctypes.c_int64
+    return lib
+
+
+def line_length(need: int) -> int:
+    """The shortest length the line kernels were compiled for that is at
+    least ``need``, or 0."""
+    lib = lines()
+    return 0 if lib is None else int(lib.mrlang_lines_length(need))
+
+
+def _line_kernel(text: str, plain):
+    """The fused line-transform kernel of a form, where the compiler wrote
+    one: it takes the arguments of the plain kernel and answers 1 when a
+    length is not one it was compiled for, and the plain kernel runs."""
+    lib = lines()
+    # No centred transform in these forms: one kernel for either parity.
+    fused = None if lib is None else getattr(lib, symbol(text, True), None)
+    if fused is None:
+        return None
+    fused.restype = ctypes.c_int
+    import torch
+
+    def run(*args) -> None:
+        lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
+        code = fused(*args)
+        if code == 1 and plain is not None:
+            return plain(*args)
+        if code:
+            raise RuntimeError(f"mrlang line kernel failed with code {code}")
+
+    run.fused = True
+    return run
 
 
 def counters(kind: str = "cpu") -> dict[str, int]:
