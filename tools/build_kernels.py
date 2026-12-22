@@ -79,6 +79,10 @@ def catalog() -> list[mr.LinearOperator]:
                         shape, axes=tuple(range(rank - naxes, rank)), centred=centered
                     )
                 )
+        # Along an axis that is not the last: kz of a stack's samples.
+        if rank >= 3:
+            for centered in (False, True):
+                add(mr.FFT(shape, axes=(1,), centred=centered))
         add(mr.Resize(tuple(2 * n for n in shape), shape))
         # A matrix along an axis: a basis (one matrix), or one per sample.
         if rank >= 2:
@@ -250,6 +254,15 @@ def catalog() -> list[mr.LinearOperator]:
                 for maps in (None, torch.bfloat16):
                     C = mr.Coils(c(2, *small), small, storage=maps)
                     ops.append(C.H @ Nb @ C)
+                # A stack of stars or spirals decoupled along z: every
+                # slice through the same 2-D function (mr.Sense finds it).
+                if ndim == 2:
+                    stack = (2, 2, *small)
+                    Ns = phased(mr.Diagonal(transfer, stack, storage=storage), stack, 2)
+                    ops.append(Ns)
+                    for maps in (None, torch.bfloat16):
+                        C = mr.Coils(c(*stack), stack[1:], storage=maps)
+                        ops.append(C.H @ Ns @ C)
     # The same on the doubled grid, as someone would write it by hand: pad,
     # FFT, transfer function, inverse FFT, crop.
     for ndim in (2, 3):

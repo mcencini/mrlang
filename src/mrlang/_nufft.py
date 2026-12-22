@@ -554,7 +554,7 @@ class NUFFT(LinearOperator):
             return op
 
         every = list(itertools.product(*[(0,) if w else (0, 1) for w in whole]))
-        why = None
+        why = self.__dict__.get("_stack_why")
         if all(whole):
             why = (
                 "every sample lies on the grid: one frequency set on the "
