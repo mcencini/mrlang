@@ -94,6 +94,28 @@ On CUDA, scalars stay on the card as partial sums. A read makes the card wait
 (about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
 residuals, all of them in one read.
 
+## Gauss-Newton
+
+`gauss_newton` and `irgnm` are one loop in `runtime/solvers.h`. With damping it refuses
+a step that would raise the cost and shortens the next one; without it every step is
+taken, with a `lam` that falls from step to step (BART). The model and its derivative
+are a callback, once per step. The products with the derivative are programs of compiled
+kernels, as for cg.
+
+The trial point uses the search direction's array, which is free between two linear
+solves, and a derivative is written over the one before it. Against the loop in Python
+(only the outer one; its cg was C++ already), on four CPU cores, a fingerprinting fit
+with 4 coils, 5 coefficients, 10 steps of 10 cg iterations:
+
+| Image | Python | C++ |
+|---|---|---|
+| 32 x 32 | 36 ms, 1.6 MiB added | 24 ms, 0.6 MiB |
+| 64 x 64 | 66 ms, 6.3 MiB | 55 ms, 2.2 MiB |
+| 192 x 192 | 418 ms, 56 MiB | 362 ms, 20 MiB |
+
+The cost is summed in double precision over parts. Near the solution the single-precision
+sums of the Python loop could refuse good steps.
+
 ## Preconditioners
 
 `M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:
@@ -181,6 +203,7 @@ template that the caller gives its least-squares step and projections. Gradient 
 |---|---|
 | `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
 | `admm` | BART `src/iter/admm.c` |
+| `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
 | `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch |
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
