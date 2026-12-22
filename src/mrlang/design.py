@@ -90,6 +90,8 @@ __all__ = [
     "adiabatic",
     "half_passages",
     "b1_selective",
+    "b1_gslider",
+    "b1_hadamard",
     "bloch_siegert",
     "tune",
     "Tuned",
@@ -2325,6 +2327,43 @@ def b1_selective(
     tensor ``(samples,)``, complex, in tesla; about
     ``2 * time_bandwidth / (width * amplitude * gamma)`` seconds long.
     """
+    from . import _slr
+
+    return _b1_selective(
+        lambda n, d1, d2: _slr._least_squares(n, time_bandwidth, d1, d2),
+        flip,
+        amplitude,
+        center,
+        width,
+        time_bandwidth,
+        kind,
+        passband_ripple,
+        stopband_ripple,
+        split_and_reflect,
+        dt,
+        gamma,
+        dtype,
+    )
+
+
+def _b1_selective(
+    beta_of,
+    flip,
+    amplitude,
+    center,
+    width,
+    time_bandwidth,
+    kind,
+    passband_ripple,
+    stopband_ripple,
+    split_and_reflect,
+    dt,
+    gamma,
+    dtype,
+) -> torch.Tensor:
+    """pypulseqpp's ``_b1_selective`` (``src/pypulseqpp/_b1_pulses.py``): the
+    B1-selective pulse of the filter ``beta_of(n, d1, d2)``, designed on a
+    coarse step and its sweep interpolated onto ``dt``."""
     import numpy as np
 
     from . import _slr
@@ -2342,7 +2381,7 @@ def b1_selective(
     n = 2 * math.ceil(time_bandwidth / width_hz / step / 2)
     _, d1, d2 = _slr._calc_ripples(kind, passband_ripple, stopband_ripple)
     signs, sweep = _slr.design_b1_selective(
-        flip * _slr._least_squares(n, time_bandwidth, d1, d2),
+        flip * beta_of(n, d1, d2),
         step,
         centre_hz,
         split_and_reflect=split_and_reflect,
@@ -2357,6 +2396,127 @@ def b1_selective(
         * np.exp(2j * np.pi * np.cumsum(sweep) * dt)
     )
     return torch.as_tensor(signal).to(dtype)
+
+
+def b1_gslider(
+    flip: float,
+    amplitude: float,
+    subslices: int,
+    subslice: int,
+    *,
+    subslice_phase: float = math.pi,
+    center: float = 1.0,
+    width: float = 0.5,
+    time_bandwidth: float = 12.0,
+    kind: str = "st",
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    split_and_reflect: bool = True,
+    dt: float = 1e-6,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A B1-selective pulse whose band of B1 is split into ``subslices``
+    sub-bands, counted from the lowest B1, with ``subslice`` excited at
+    ``subslice_phase`` relative to the rest: gSlider encoding along B1.
+
+    pypulseqpp's ``_b1_gslider_pulse`` (``src/pypulseqpp/_b1_pulses.py``),
+    the ``selection='b1'`` form of its ``make_gslider_pulse``: the filter of
+    :func:`gslider` played as the sweep of :func:`b1_selective`, whose other
+    parameters are the same.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex, in tesla.
+    """
+    from . import _slr
+
+    count = int(subslices)
+    if count < 1 or not 0 <= subslice < count:
+        raise ValueError(f"the sub-slice lies in [0, {count}), not {subslice}")
+
+    def beta_of(n, d1, d2):
+        ftw = _slr._check_slab(n, time_bandwidth, d1, d2, count)
+        # Along B1 the design's band order runs from the lowest B1.
+        return _slr._gslider_beta(
+            n, time_bandwidth, count, subslice, d1, d2, ftw, subslice_phase
+        )
+
+    return _b1_selective(
+        beta_of,
+        flip,
+        amplitude,
+        center,
+        width,
+        time_bandwidth,
+        kind,
+        passband_ripple,
+        stopband_ripple,
+        split_and_reflect,
+        dt,
+        gamma,
+        dtype,
+    )
+
+
+def b1_hadamard(
+    flip: float,
+    amplitude: float,
+    order: int,
+    row: int,
+    *,
+    center: float = 1.0,
+    width: float = 1.0,
+    time_bandwidth: float = 16.0,
+    kind: str = "st",
+    passband_ripple: float = 0.01,
+    stopband_ripple: float = 0.01,
+    split_and_reflect: bool = True,
+    dt: float = 1e-6,
+    gamma: float = GAMMA,
+    dtype: torch.dtype = torch.complex128,
+) -> torch.Tensor:
+    """A B1-selective pulse whose sub-bands of B1, counted from the lowest,
+    are signed by a row of the Hadamard matrix of ``order``; row 0 is the
+    plain band.
+
+    pypulseqpp's ``_b1_hadamard_pulse`` (``src/pypulseqpp/_b1_pulses.py``),
+    the ``selection='b1'`` form of its ``make_hadamard_pulse``: the filter of
+    :func:`hadamard` played as the sweep of :func:`b1_selective`, whose other
+    parameters are the same.
+
+    Returns
+    -------
+    tensor ``(samples,)``, complex, in tesla.
+    """
+    from . import _slr
+
+    if order < 1 or order & (order - 1):
+        raise ValueError(f"the order is a power of two, not {order}")
+    if not 0 <= row < order:
+        raise ValueError(f"the row lies in [0, {order}), not {row}")
+
+    def beta_of(n, d1, d2):
+        ftw = _slr._check_slab(n, time_bandwidth, d1, d2, order)
+        return _slr._hadamard_beta(
+            n, time_bandwidth, _slr._hadamard(order)[row], d1, d2, ftw
+        )
+
+    return _b1_selective(
+        beta_of,
+        flip,
+        amplitude,
+        center,
+        width,
+        time_bandwidth,
+        kind,
+        passband_ripple,
+        stopband_ripple,
+        split_and_reflect,
+        dt,
+        gamma,
+        dtype,
+    )
 
 
 def bloch_siegert(

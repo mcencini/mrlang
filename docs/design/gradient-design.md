@@ -446,7 +446,15 @@ nominal B1, where sin(0.5) is 0.48, and under 0.002 at 0.8 and 1.2.
 and 0.58 rad, four times for twice the B1, and tips nothing.  Both equal
 pypulseqpp's to 4e-14.
 
-pypulseqpp's B1-selective gSlider and Hadamard pulses are not copied yet.
+`b1_gslider` and `b1_hadamard` are pypulseqpp's `_b1_gslider_pulse` and
+`_b1_hadamard_pulse` (the `selection='b1'` forms of its gSlider and Hadamard
+makers): the band of B1 is split into sub-bands, one at a phase to the rest
+or all signed by a Hadamard row, by playing the filters of `gslider` and
+`hadamard` as the sweep of `b1_selective`.  35 pulses equal pypulseqpp's to
+1e-14.  Played through the simulation at 10 uT: both halves of the band get
+sin(flip) to 0.01, 180 degrees apart to 0.15 rad, and under 0.002 outside
+the band; the pulses are long (75 ms for two Hadamard sub-bands over 0.5 to
+1.5 of the nominal B1, 113 ms for two gSlider sub-bands over 0.75 to 1.25).
 
 `spectral_spatial(flip, thickness, spectral_bandwidth, max_grad=, max_slew=)`
 is pypulseqpp's `make_spsp_pulse`: slice-selective subpulses, one per lobe of

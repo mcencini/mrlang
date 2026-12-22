@@ -1550,6 +1550,49 @@ def test_b1_selective_pulse_excites_a_band_of_b1():
         mr.design.b1_selective(0.5, 10e-6, center=0.1, width=0.3)
 
 
+def test_b1_selective_sub_bands_carry_their_signs():
+    dt = 4e-6
+    on_resonance = torch.zeros(1, dtype=torch.float64)
+
+    def left(b1, scale):
+        alpha, beta = spinors(scale * b1, dt, on_resonance)
+        return complex(2.0 * alpha.conj() * beta)
+
+    def opposite(first, second):
+        return abs(abs(cmath.phase(first / second)) - math.pi) < 0.25
+
+    def alike(first, second):
+        return abs(cmath.phase(first / second)) < 0.25
+
+    # gSlider along B1: the band 0.75 to 1.25 in two halves, the lower one
+    # at 180 degrees to the upper.
+    b1 = mr.design.b1_gslider(0.5, 10e-6, 2, 0, dt=dt)
+    assert torch.allclose(b1.abs(), torch.full((len(b1),), 10e-6, dtype=torch.float64))
+    low, high = left(b1, 0.875), left(b1, 1.125)
+    assert abs(low) == pytest.approx(math.sin(0.5), abs=0.02)
+    assert abs(high) == pytest.approx(math.sin(0.5), abs=0.02)
+    assert opposite(low, high)
+    assert abs(left(b1, 0.5)) < 0.005 and abs(left(b1, 1.5)) < 0.005
+    # Hadamard along B1: row 0 is the plain band 0.5 to 1.5, row 1 signs its
+    # halves + and -.
+    plain = mr.design.b1_hadamard(0.5, 10e-6, 2, 0, dt=dt)
+    signed = mr.design.b1_hadamard(0.5, 10e-6, 2, 1, dt=dt)
+    assert alike(left(plain, 0.75), left(plain, 1.25))
+    assert opposite(left(signed, 0.75), left(signed, 1.25))
+    for pulse in (plain, signed):
+        for scale in (0.75, 1.25):
+            assert abs(left(pulse, scale)) == pytest.approx(math.sin(0.5), abs=0.02)
+        assert abs(left(pulse, 0.3)) < 0.005 and abs(left(pulse, 1.7)) < 0.005
+    with pytest.raises(ValueError, match="sub-slice lies in"):
+        mr.design.b1_gslider(0.5, 10e-6, 2, 2)
+    with pytest.raises(ValueError, match="power of two"):
+        mr.design.b1_hadamard(0.5, 10e-6, 3, 0)
+    with pytest.raises(ValueError, match="row lies in"):
+        mr.design.b1_hadamard(0.5, 10e-6, 4, 4)
+    with pytest.raises(ValueError, match="above zero B1"):
+        mr.design.b1_gslider(0.5, 10e-6, 2, 0, center=0.2, width=0.5)
+
+
 def test_bloch_siegert_pulse_leaves_mz_and_phases_by_b1_squared():
     dt = 4e-6
     plus = mr.design.bloch_siegert(10e-6, 6e-3, dt=dt)
@@ -1597,6 +1640,40 @@ def test_b1_pulses_are_pypulseqpps():
     b1 = mr.design.bloch_siegert(10e-6, 6e-3, dt=4e-6, frequency_sign=-1)
     reference = torch.as_tensor(event.signal) / mr.design.GAMMA
     assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
+    from pypulseqpp import _b1_pulses
+
+    for subslices, subslice in ((2, 0), (3, 1), (5, 4)):
+        event = _b1_pulses._b1_gslider_pulse(
+            0.6,
+            12e-6,
+            subslices,
+            subslice,
+            subslice_phase=2.0,
+            passband_center=1.2,
+            passband_width=0.4,
+            time_bw_product=16.0,
+            pulse_type="ex",
+            dwell=4e-6,
+        )
+        b1 = mr.design.b1_gslider(
+            0.6,
+            12e-6,
+            subslices,
+            subslice,
+            subslice_phase=2.0,
+            center=1.2,
+            width=0.4,
+            time_bandwidth=16.0,
+            kind="ex",
+            dt=4e-6,
+        )
+        reference = torch.as_tensor(event.signal) / mr.design.GAMMA
+        assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
+    for order, row in ((1, 0), (2, 1), (4, 2), (8, 5)):
+        event = _b1_pulses._b1_hadamard_pulse(0.6, 12e-6, order, row, dwell=4e-6)
+        b1 = mr.design.b1_hadamard(0.6, 12e-6, order, row, dt=4e-6)
+        reference = torch.as_tensor(event.signal) / mr.design.GAMMA
+        assert torch.allclose(b1, reference, rtol=1e-11, atol=1e-18)
 
 
 def steady(train, T1, T2, states=8):
