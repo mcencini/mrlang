@@ -3,6 +3,15 @@ one small library per instruction level (FINUFFT has no run-time dispatch of
 its own, so each level is a separate build, chosen when mrlang loads).
 
     python tools/build_nufft.py [output directory]
+    python tools/build_nufft.py --target windows-x86_64 [output directory]
+
+Linux and Windows builds are native: GCC, and on Windows the clang of MSYS2's
+CLANG64 environment.  The macOS module is built from x86-64 Linux with zig
+(``pip install ziglang``) and the OpenMP header of ``libomp-18-dev``.  On
+Windows and macOS OpenMP binds to the runtime PyTorch ships (libiomp5md,
+libomp), through a stub naming the entry points it exports
+(runtime/compat/libiomp5md.def); this is bartorch's arrangement
+(cmake/openmp.cmake).
 
 FINUFFT is fetched at the commit bartorch ships, built on its DUCC0 path (no
 FFTW, which is GPL) with the transforms themselves handed to the mrlang runtime
@@ -26,21 +35,126 @@ modules are built with).
 
 from __future__ import annotations
 
+import argparse
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
-from mrlang._compile import CPU_LEVELS  # noqa: E402
+from toolchain import (
+    FOREIGN,
+    ROOT,
+    TARGETS,
+    Target,
+    _level_flags,
+    host_target,
+    run,
+    toolchain,
+)
 
 FINUFFT_URL = "https://github.com/flatironinstitute/finufft.git"
 FINUFFT_COMMIT = "b3584138f9795c30bec5510f0c177deeb5aca7ee"  # the commit bartorch pins
 
 
-def run(cmd, **kw):
-    subprocess.run([str(c) for c in cmd], check=True, **kw)
+def fetch(src: pathlib.Path) -> None:
+    if not (src / "CMakeLists.txt").is_file():
+        src.parent.mkdir(parents=True, exist_ok=True)
+        run(["git", "clone", "-q", FINUFFT_URL, src])
+    # -f: undoes share_fft and the CUDA patch of an earlier build.
+    run(["git", "-C", src, "checkout", "-q", "-f", FINUFFT_COMMIT])
+
+
+def ducc_notice(source: pathlib.Path) -> str:
+    """DUCC0's LICENSE file is the GPL; the files FINUFFT compiles are each
+    BSD-3-Clause OR GPL-2.0-or-later and are used under the first, whose text
+    their headers carry (bartorch, cmake/finufft.cmake)."""
+    text = (source / "src" / "ducc0" / "fft" / "fft.h").read_text()
+    start, end = text.find("Copyright (C)"), text.find("*/")
+    bsd, bsd_end = text.find("All rights reserved."), text.find("SUCH DAMAGE.")
+    if not 0 <= start < end < bsd < bsd_end:
+        sys.exit("DUCC0's BSD-3-Clause notice is not where fft.h used to carry it")
+    return (
+        "The DUCC0 sources compiled into this library are licensed\n"
+        "BSD-3-Clause OR GPL-2.0-or-later, and are used under BSD-3-Clause.\n\n"
+        f"{text[start:end]}\n\n{text[bsd:bsd_end]}SUCH DAMAGE.\n"
+    )
+
+
+def ship_licenses(src: pathlib.Path, cpm: pathlib.Path, out: pathlib.Path) -> None:
+    """The wheel carries the notices of what it compiles in, following
+    bartorch's list (pyproject.toml's license-files and cmake/finufft.cmake):
+    FINUFFT's LICENSE and NOTICE and those of the dependencies it fetched."""
+    shutil.copy(src / "LICENSE", out / "LICENSE.finufft.txt")
+    shutil.copy(src / "NOTICE", out / "LICENSE.finufft.NOTICE.txt")
+    for dependency in sorted(cpm.glob("*")):
+        for source in sorted(dependency.glob("*/")):
+            if dependency.name.lower() == "ducc0":
+                (out / "LICENSE.ducc0.txt").write_text(ducc_notice(source))
+            elif (source / "LICENSE").is_file():
+                name = f"LICENSE.{dependency.name.lower()}.txt"
+                shutil.copy(source / "LICENSE", out / name)
+
+
+def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
+    """The modules that bind to PyTorch's LLVM or Intel OpenMP runtime."""
+    work = work / target.name
+    src = work.parent / "finufft"
+    cpm = work.parent / "cpm"
+    fetch(src)
+    share_fft(src)
+    tools, omp, link_flags, stub = toolchain(target, work)
+    system = []
+    if target.name == "macos-arm64":
+        system = ["-DCMAKE_SYSTEM_NAME=Darwin", "-DCMAKE_SYSTEM_PROCESSOR=arm64"]
+    for level in target.levels:
+        build = work / level
+        arch = " ".join(_level_flags(level, zig=target.name == "macos-arm64"))
+        run(
+            ["cmake", "-S", src, "-B", build, "-G", "Ninja", *system]
+            + [
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DCMAKE_C_COMPILER={tools['cc'].as_posix()}",
+                f"-DCMAKE_CXX_COMPILER={tools['c++'].as_posix()}",
+                f"-DCMAKE_AR={tools['ar'].as_posix()}",
+                f"-DCMAKE_RANLIB={tools['ranlib'].as_posix()}",
+                "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+                f"-DOpenMP_C_FLAGS={omp}",
+                f"-DOpenMP_CXX_FLAGS={omp}",
+                "-DOpenMP_C_LIB_NAMES=",
+                "-DOpenMP_CXX_LIB_NAMES=",
+                "-DFINUFFT_USE_DUCC0=ON",
+                "-DFINUFFT_STATIC_LINKING=ON",
+                "-DFINUFFT_USE_OPENMP=ON",
+                f"-DFINUFFT_ARCH_FLAGS={arch}",
+                "-DFINUFFT_ENABLE_INSTALL=OFF",
+                f"-DCPM_SOURCE_CACHE={cpm.as_posix()}",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+        run(
+            ["cmake", "--build", build, "--target", "finufft"],
+            stdout=subprocess.DEVNULL,
+        )
+        libraries = [
+            next(build.glob(f"**/lib{name}.a"))
+            for name in ("finufft", "finufft_common", "ducc0")
+        ]
+        ducc = next(cpm.glob("ducc0/*/src"))
+        obj = build / "mrlang_nufft.o"
+        compile_flags = ["-O2", "-std=c++17", "-fvisibility=hidden", *arch.split()]
+        compile_flags.append("-DMRLANG_FOREIGN_OPENMP")
+        run(
+            [tools["c++"], *compile_flags, f"-I{src / 'include'}", f"-I{ducc}"]
+            + ["-c", ROOT / "runtime" / "cpu" / "nufft.cpp", "-o", obj]
+        )
+        dst = out / f"nufft_cpu_{level}{target.suffix}"
+        run(
+            [tools["c++"], "-shared", "-s", *link_flags, obj, *libraries, stub]
+            + ["-o", dst]
+        )
+        print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
+    ship_licenses(src, cpm, out)
 
 
 def share_fft(src: pathlib.Path) -> None:
@@ -57,22 +171,26 @@ def share_fft(src: pathlib.Path) -> None:
 
 
 def main() -> None:
-    out = (
-        pathlib.Path(sys.argv[1])
-        if len(sys.argv) > 1
-        else ROOT / "src" / "mrlang" / "_kernels"
-    )
+    parser = argparse.ArgumentParser(description="Build mrlang's NUFFT modules.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
+    args = parser.parse_args()
+    target = TARGETS[args.target]
+    out = args.out or ROOT / "src" / "mrlang" / "_kernels"
+    out.mkdir(parents=True, exist_ok=True)
     work = pathlib.Path(os.environ.get("MRLANG_NUFFT_BUILD", ROOT / "build" / "nufft"))
+    if target.name in FOREIGN:
+        foreign(target, out, work)
+        return
+    if target != host_target():
+        sys.exit(f"the {target.name} modules are built on that platform")
     cc, cxx = os.environ.get("CC", "gcc"), os.environ.get("CXX", "g++")
     strip = os.environ.get("STRIP", "strip")
     src = work / "finufft"
-    if not (src / "CMakeLists.txt").is_file():
-        work.mkdir(parents=True, exist_ok=True)
-        run(["git", "clone", "-q", FINUFFT_URL, src])
-    run(["git", "-C", src, "checkout", "-q", "-f", FINUFFT_COMMIT])
+    fetch(src)
     share_fft(src)
     ducc = None
-    for level in CPU_LEVELS:
+    for level in target.levels:
         build = work / level
         run(
             [
@@ -89,7 +207,7 @@ def main() -> None:
                 "-DFINUFFT_USE_DUCC0=ON",
                 "-DFINUFFT_STATIC_LINKING=ON",
                 "-DFINUFFT_USE_OPENMP=ON",
-                f"-DFINUFFT_ARCH_FLAGS=-march={level}",
+                f"-DFINUFFT_ARCH_FLAGS={' '.join(_level_flags(level))}",
                 "-DFINUFFT_ENABLE_INSTALL=OFF",
                 f"-DCPM_SOURCE_CACHE={work / 'cpm'}",
             ],
@@ -107,7 +225,7 @@ def main() -> None:
                 "-fPIC",
                 "-shared",
                 "-fvisibility=hidden",
-                f"-march={level}",
+                *_level_flags(level),
                 f"-I{src / 'include'}",
                 f"-I{ducc}",
                 ROOT / "runtime" / "cpu" / "nufft.cpp",
@@ -127,7 +245,8 @@ def main() -> None:
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
-    nvcc = os.environ.get("NVCC")
+    ship_licenses(src, work / "cpm", out)
+    nvcc = os.environ.get("NVCC") if target.name == "linux-x86_64" else None
     if nvcc:
         toolkit = pathlib.Path(
             os.environ.get(
@@ -235,6 +354,7 @@ def main() -> None:
         run([strip, "--strip-unneeded", tmp])
         os.replace(tmp, dst)
         print(f"{dst.name}: {dst.stat().st_size / 2**20:.1f} MiB")
+        ship_licenses(src, work / "cpm", out)  # cuFINUFFT fetches more
 
 
 if __name__ == "__main__":

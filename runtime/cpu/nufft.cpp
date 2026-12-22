@@ -30,6 +30,13 @@
 
 mrlang_fft::Strided mrlang_fft::strided[2] = {nullptr, nullptr};
 
+// Windows exports what says so; elsewhere, what is visible.
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
 namespace {
 
 struct Handle {
@@ -50,11 +57,17 @@ thread_local std::string last_error;
 
 extern "C" {
 
-__attribute__((visibility("default")))
+#ifdef MRLANG_FOREIGN_OPENMP
+// zig's compiler ends a dynamically scheduled loop with a call that older
+// OpenMP runtimes, PyTorch's among them, do not have; it has nothing to do.
+void __kmpc_dispatch_deinit(void *, int32_t) {}
+#endif
+
+MRLANG_EXPORT
 const char *mrlang_cpu_nufft_last_error() { return last_error.c_str(); }
 
 // The runtime's FFT (mrlang_cpu_fft_strided_f32, _f64), which plans run on.
-__attribute__((visibility("default")))
+MRLANG_EXPORT
 void mrlang_cpu_nufft_set_fft(void *f32, void *f64) {
   mrlang_fft::strided[0] = reinterpret_cast<mrlang_fft::Strided>(f32);
   mrlang_fft::strided[1] = reinterpret_cast<mrlang_fft::Strided>(f64);
@@ -62,7 +75,7 @@ void mrlang_cpu_nufft_set_fft(void *f32, void *f64) {
 
 // modes: sizes with x first; kx, ky, kz: `count` coordinates each in radians
 // per pixel (ky, kz may be null below their dimension).
-__attribute__((visibility("default")))
+MRLANG_EXPORT
 void *mrlang_cpu_nufft_create(int dim, const int64_t *modes, int64_t count, const float *kx,
                               const float *ky, const float *kz, double tolerance,
                               double upsampling, int threads) {
@@ -90,7 +103,7 @@ void *mrlang_cpu_nufft_create(int dim, const int64_t *modes, int64_t count, cons
   return h;
 }
 
-__attribute__((visibility("default")))
+MRLANG_EXPORT
 void mrlang_cpu_nufft_destroy(void *handle) {
   auto *h = static_cast<Handle *>(handle);
   if (!h)
@@ -101,7 +114,7 @@ void mrlang_cpu_nufft_destroy(void *handle) {
 }
 
 // image: batch x modes (C order, x last); samples: batch x count.
-__attribute__((visibility("default")))
+MRLANG_EXPORT
 int mrlang_cpu_nufft_apply(void *handle, int adjoint, int batch, std::complex<float> *image,
                            std::complex<float> *samples) {
   auto *h = static_cast<Handle *>(handle);

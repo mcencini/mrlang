@@ -2,6 +2,10 @@
 
     python tools/build_kernels.py            # into src/mrlang/_kernels
     python tools/build_kernels.py --models   # only the signal models' libraries
+    python tools/build_kernels.py --target windows-x86_64 [output directory]
+
+``--target`` builds the CPU libraries of another platform (linux-aarch64,
+macos-arm64, windows-x86_64) from x86-64 Linux.
 
 Runs at wheel-build time.  Needs build/compiler/mrlang-opt and LLVM 18; no
 GPU and no CUDA toolkit, also for the CUDA libraries.
@@ -12,6 +16,7 @@ tensors below only fix ranks and which weight dimensions broadcast.
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import sys
 import time
@@ -21,7 +26,12 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang._compile import build_library, build_runtime  # noqa: E402
+from mrlang._compile import (  # noqa: E402
+    TARGETS,
+    build_library,
+    build_runtime,
+    host_target,
+)
 from mrlang._epg import CAPACITIES, DERIVATIVES, POOL_CAPACITIES, epg_form  # noqa: E402
 from mrlang._linop import form  # noqa: E402
 
@@ -400,10 +410,11 @@ def both_parities(ops, dtype=torch.complex64) -> list[tuple[str, bool]]:
     ]
 
 
-def build(stem: str, kind: str, forms, out: pathlib.Path) -> None:
+def build(stem: str, kind: str, forms, out: pathlib.Path, target) -> None:
     t = time.perf_counter()
-    symbols = build_library(forms, kind, out / f"{stem}_{kind}.so")
-    built = sorted(out.glob(f"{stem}_{kind}*.so"))
+    path = out / f"{stem}_{kind}{target.suffix}"
+    symbols = build_library(forms, kind, path, target=target)
+    built = sorted(out.glob(f"{stem}_{kind}*{target.suffix}"))
     sizes = ", ".join(f"{p.name} {p.stat().st_size / 2**20:.1f} MiB" for p in built)
     print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
 
@@ -413,26 +424,33 @@ def main() -> None:
 
     ``--double`` builds the same catalog computing in double precision,
     as ``kernels64_*`` (an opt-in: mrlang ships and defaults to single)."""
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    double = "--double" in sys.argv[1:]
-    out = (
-        pathlib.Path(args[0]) if args else pathlib.Path(mr.__file__).parent / "_kernels"
-    )
+    parser = argparse.ArgumentParser(description="Build mrlang's libraries.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    parser.add_argument("--double", action="store_true")
+    parser.add_argument("--models", action="store_true")
+    parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
+    args = parser.parse_args()
+    target = TARGETS[args.target]
+    out = args.out or pathlib.Path(mr.__file__).parent / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
-    if double:
+    # CUDA is built for x86-64 Linux only so far.
+    kinds = ("cpu", "cuda") if target.name == "linux-x86_64" else ("cpu",)
+    if args.double:
         forms = both_parities(catalog(), torch.complex128)
-        for kind in ("cpu", "cuda"):
-            build("kernels64", kind, forms, out)
+        for kind in kinds:
+            build("kernels64", kind, forms, out, target)
         return
+    # The runtime first: on Windows the kernels link against its import library.
+    for kind in kinds:
+        build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
     linear = both_parities(model_catalog())
-    for kind in ("cpu", "cuda"):
-        build("models", kind, linear + epg_forms(kind), out)
-    if "--models" in sys.argv[1:]:
+    for kind in kinds:
+        build("models", kind, linear + epg_forms(kind), out, target)
+    if args.models:
         return
     forms = both_parities(catalog())
-    for kind in ("cpu", "cuda"):
-        build_runtime(kind, out / f"runtime_{kind}.so")
-        build("kernels", kind, forms, out)
+    for kind in kinds:
+        build("kernels", kind, forms, out, target)
 
 
 if __name__ == "__main__":
