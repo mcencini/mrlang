@@ -26,6 +26,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    Pad,
     _Adjoint,
 )
 from ._runtime import nufft_library
@@ -144,6 +145,15 @@ class _Points:
             self.lib.mrlang_cuda_nufft_release(self.handle)
 
 
+class _Ramp(Diagonal):
+    """A linear phase along one axis: its values along that axis, broadcast
+    by the kernel over the axes after it."""
+
+    def __init__(self, ramp: torch.Tensor, shape: Sequence[int]) -> None:
+        self._shared = tuple(range(1, ramp.dim()))
+        super().__init__(ramp, shape)
+
+
 class NUFFT(LinearOperator):
     """Image to non-Cartesian k-space samples.
 
@@ -198,7 +208,16 @@ class NUFFT(LinearOperator):
         max_batch: int = 0,
         low_memory: bool = False,
         basis: torch.Tensor | None = None,
+        storage: torch.dtype | None = None,
     ) -> None:
+        if toeplitz not in (True, False, "sets", "grid"):
+            raise ValueError('toeplitz is True, False, "sets" or "grid"')
+        #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
+        #: for half the memory at a rounding of 2^-9 of each value (bartorch
+        #: keeps a streamed function that way: bf16_enabled in
+        #: src/csrc/substitute/nufft_finufft.c).  Follows ``low_memory``
+        #: unless given.
+        self.storage = storage or (torch.bfloat16 if low_memory else None)
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
             raise ValueError(
@@ -308,6 +327,8 @@ class NUFFT(LinearOperator):
                 torch.fft.fftn(torch.fft.ifftshift(psf, dim=axes), dim=axes), dim=axes
             )
 
+        if not self._by_sets(device):
+            return self._on_the_doubled_grid(transfer, energy, big)
         # The doubled grid is never transformed.  Its frequencies fall into
         # 2^d sets, even and odd along each axis, and each set is a transform
         # at the image's own size of the image under a linear phase: BART's
@@ -318,28 +339,33 @@ class NUFFT(LinearOperator):
         lead = len(self.ishape) - ndim
         F = FFT(self.ishape, axes=tuple(range(lead, len(self.ishape))), centred=True)
 
-        def sets(T: torch.Tensor):
-            """(phase, T restricted to the set), for the 2^d sets."""
-            for bits in itertools.product((0, 1), repeat=ndim):
-                part = T
-                phase = torch.ones(self.spatial, dtype=torch.complex64, device=device)
-                for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
-                    dim = part.dim() - ndim + axis
-                    index = (torch.arange(n, device=device) * 2 + n % 2 + bit) % (2 * n)
-                    part = part.index_select(dim, index)
-                    r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
-                    ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
-                    shape = [1] * ndim
-                    shape[axis] = n
-                    phase = phase * ramp.reshape(shape)
-                yield phase, (part / 2**ndim).contiguous()
+        def restricted(T: torch.Tensor, bits) -> torch.Tensor:
+            """The part of a function on the doubled grid a set reads."""
+            for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                index = (torch.arange(n, device=device) * 2 + n % 2 + bit) % (2 * n)
+                T = T.index_select(T.dim() - ndim + axis, index)
+            return (T / 2**ndim).contiguous()
 
+        def phased(bits, middle: LinearOperator) -> LinearOperator:
+            """``middle`` between a set's linear phase and its conjugate.  The
+            phase is a ramp per axis, kept as that: an array per axis, not a
+            volume per set (bartorch computes it where it is applied)."""
+            op = F.H @ middle @ F
+            for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
+                ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
+                P = _Ramp(ramp.reshape(n, *(1,) * (ndim - 1 - axis)), self.ishape)
+                op = P.H @ op @ P
+            return op
+
+        every = list(itertools.product((0, 1), repeat=ndim))
         terms = []
         if self.basis is None:
             T = transfer(energy).real
-            for phase, part in sets(T):
-                D = Diagonal(phase, self.ishape)
-                terms.append(D.H @ F.H @ Diagonal(part, self.ishape) @ F @ D)
+            for bits in every:
+                K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
+                terms.append(phased(bits, K))
+            del T
         else:
             # y_t = sum_b B[b, t] F_t x_b, so A^H A couples coefficients a and
             # b by the point-spread function of conj(B[a, t]) B[b, t].
@@ -348,26 +374,82 @@ class NUFFT(LinearOperator):
             energy = energy.reshape(B.shape[1], -1)
             parts = [
                 torch.empty((count, count, *self.spatial), dtype=B.dtype, device=device)
-                for _ in range(2**ndim)
+                for _ in every
             ]
-            phases = []
             for a in range(count):
                 for b in range(a, count):
                     pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
                     t = transfer(pair)
                     t = t if B.is_complex() else t.real
-                    for i, (phase, part) in enumerate(sets(t)):
-                        parts[i][a, b] = part
+                    for part, bits in zip(parts, every, strict=True):
+                        part[a, b] = restricted(t, bits)
                         if b > a:
-                            parts[i][b, a] = part.conj()
-                        if a == 0 and b == 0:
-                            phases.append(phase)
-            for phase, part in zip(phases, parts, strict=True):
-                D = Diagonal(phase, self.ishape)
-                terms.append(D.H @ F.H @ Mix(part, self.ishape, axis=lead - 1) @ F @ D)
+                            part[b, a] = part[a, b].conj()
+            for part, bits in zip(parts, every, strict=True):
+                kept = None if part.is_complex() else self.storage
+                K = Mix(part, self.ishape, axis=lead - 1, storage=kept)
+                terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
         return out
+
+    def _by_sets(self, device: torch.device) -> bool:
+        """Whether A^H A walks the frequency sets (lean) or transforms the
+        doubled grid (one pair of transforms instead of 2^d pairs).
+
+        Measured: on the CPU the sets are as fast or faster and far leaner
+        (3-D, 8 coils, 4 coefficients, 64^3: 192 MiB against 1024 MiB), so
+        they are always used there.  On an RTX 4060 a 2-D operator is bound
+        by the number of launches and the doubled grid is about twice as
+        fast (8 x 256^2: 1.1 ms against 2.6 ms) for 10 MiB more, while in
+        3-D the two are level in time and the sets leaner.  So on a card:
+        the doubled grid in 1-D and 2-D while one coil of it fits a tenth of
+        the memory budget, the sets otherwise.  ``toeplitz="sets"`` or
+        ``"grid"`` decides by hand.
+        """
+        if self.toeplitz in ("sets", "grid"):
+            return self.toeplitz == "sets"
+        ndim = len(self.spatial)
+        if device.type != "cuda" or ndim == 3:
+            return True
+        from . import _stream
+
+        coil = 2 * 8 * 2**ndim * math.prod(self.ishape[1:] or self.ishape)
+        settings = _stream._SETTINGS.get()
+        budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
+        if settings.budget is not None:
+            budget = min(budget, settings.budget)
+        return coil > budget // 10
+
+    def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:
+        """Pad to the doubled grid, transform, multiply, transform, crop."""
+        ndim = len(self.spatial)
+        device = self.traj.device
+        lead = len(self.ishape) - ndim
+        full = (*self.ishape[:lead], *big)
+        if self.basis is None:
+            middle = Diagonal(
+                transfer(energy).real.contiguous(), full, storage=self.storage
+            )
+        else:
+            # y_t = sum_b B[b, t] F_t x_b, so A^H A couples coefficients a and
+            # b by the point-spread function of conj(B[a, t]) B[b, t].
+            B = self.basis
+            count = B.shape[0]
+            T = torch.empty((count, count, *big), dtype=B.dtype, device=device)
+            energy = energy.reshape(B.shape[1], -1)
+            for a in range(count):
+                for b in range(a, count):
+                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    t = transfer(pair)
+                    T[a, b] = t if B.is_complex() else t.real
+                    if b > a:
+                        T[b, a] = T[a, b].conj()
+            kept = None if T.is_complex() else self.storage
+            middle = Mix(T, full, axis=lead - 1, storage=kept)
+        P = Pad(self.ishape, full)
+        F = FFT(full, axes=tuple(range(lead, len(full))), centred=True)
+        return P.H @ F.H @ middle @ F @ P
 
     #: A slab must divide the coil count: the library's plan is made for one
     #: batch size, and a shorter last slab would remake it every application.
