@@ -136,3 +136,14 @@ are measured there.  The scratch volumes (two, of the largest size run) are
 kept between calls and handed back by the planner before it calls memory
 short (`_runtime.release_scratch`); `counters("cuda")["line_bytes"]` shows
 them.
+
+## Frequency sets (the default non-Cartesian normal)
+
+A set's linear phase is a ramp along each axis: a weight that varies along
+one transformed axis only (`tensor<?x1x1xcomplex<f32>>`).  The pass takes
+such weights (`Pointwise::along`): the first and last pass read them at the
+coordinate along their axis, so a set with its coil maps, ramps, function
+(or packed matrix) is one line kernel.  With these the library holds 107
+kernels (4.1 MiB).  On a card they are what would replace the set kernels
+for sizes and ranks the cuFFTDx pair and octet kernels do not cover; still
+opt-in (`MRLANG_LINES=1`) until measured there.

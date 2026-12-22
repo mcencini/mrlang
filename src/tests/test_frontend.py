@@ -2341,3 +2341,41 @@ def test_sets_of_maps_and_slice_phases(device, spatial):
     assert (N(x) - want).norm() <= 1e-5 * want.norm()
     back = N.H(want)
     assert (N.N(x) - back).norm() <= 2e-2 * back.norm()
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("middle", ["function", "basis"])
+def test_generated_line_kernels_for_frequency_sets(shape, coils, middle, tmp_path):
+    """A frequency set of the Toeplitz normal: the set's linear phase is a
+    ramp along each axis, weights that vary along one transformed axis only,
+    fused into the kernel's first and last pass."""
+    from mrlang._nufft import _Ramp
+
+    g = torch.Generator().manual_seed(13)
+    count, ndim = 3, len(shape)
+    rows = (count,) if middle == "basis" else ()
+    lead = (coils,) if coils else ()
+    full = (*lead, *rows, *shape)
+    axes = tuple(range(len(full) - ndim, len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    if middle == "function":
+        K = mr.Diagonal(torch.rand(shape, generator=g), full)
+    else:
+        T = torch.randn(count * (count + 1) // 2, *shape, generator=g)
+        K = mr.Mix(T, full, axis=len(lead), packed=True)
+    op = F.H @ K @ F
+    for axis in range(ndim):
+        n = shape[axis]
+        ramp = torch.exp(-1j * torch.pi * torch.arange(n) / n).to(torch.complex64)
+        P = _Ramp(ramp.reshape(n, *(1,) * (ndim - 1 - axis)), full)
+        op = P.H @ op @ P
+    image = (*rows, *shape)
+    if coils:
+        maps = torch.randn(coils, *(1,) * len(rows), *shape, dtype=torch.complex64)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
