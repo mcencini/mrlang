@@ -207,8 +207,8 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
   SmallVector<utils::IteratorType> iterators(full, utils::IteratorType::parallel);
   for (unsigned i = 0; i < lead; ++i)
     iterators[i] = utils::IteratorType::reduction;
-  if (lead > 0)
-    init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+  // Not cleared first: the sum over the leading dimensions starts at its
+  // first term (see firstOrSum), which saves a pass over the output.
   SmallVector<Value> inputs{x.value};
   inputs.append(winputs.begin(), winputs.end());
   SmallVector<AffineMap> maps{fullMap};
@@ -218,8 +218,18 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
       loc, TypeRange{init.getType()}, inputs, ValueRange{init}, maps, iterators,
       [&](OpBuilder &nb, Location l, ValueRange args) {
         Value term = product(nb, l, args, true);
-        if (lead > 0)
-          term = emitSum(nb, l, args[outArg], term, elem);
+        if (lead > 0) {
+          Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
+          Value first;
+          for (unsigned i = 0; i < lead; ++i) {
+            Value at = nb.create<arith::CmpIOp>(
+                l, arith::CmpIPredicate::eq, nb.create<linalg::IndexOp>(l, i), zero);
+            first = first ? Value(nb.create<arith::AndIOp>(l, first, at)) : at;
+          }
+          Value sum = nb.create<arith::SelectOp>(l, first, emitZero(nb, l, elem),
+                                                 args[outArg]);
+          term = emitSum(nb, l, sum, term, elem);
+        }
         nb.create<linalg::YieldOp>(l, term);
       });
   return Data(generic.getResult(0), sizes);
