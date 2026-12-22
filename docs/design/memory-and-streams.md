@@ -106,7 +106,8 @@ The solvers (`_solvers.py`), compared with BART's `src/iter/italgos.c` and
 - The fixed cost of a slab (about 0.15 ms on the RTX 4060) is mostly Python.
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).
-- Staged weights are assumed not to change: after changing coil maps in
-  place, call `mr.release(op)`.
+- A staged slab of weights is reused only while PyTorch's version counter
+  of the host array is unchanged; after a write PyTorch cannot see (through
+  NumPy), call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.

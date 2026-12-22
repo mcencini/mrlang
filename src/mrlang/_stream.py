@@ -597,11 +597,15 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
         buf = k % buffers
         if not (c.host or stage_x):
             return
-        here = holds[buf] == k  # the weights of this slab are there already
+        # The weights of this slab are there already, unless they have been
+        # written to since (PyTorch counts its own in-place writes; after a
+        # write it cannot see, through NumPy for one, call mr.release).
+        mark = (k, *(w._version for w in c.host))
+        here = holds[buf] == mark
         ready[buf] = None
         if here and stage_x is None:
             return
-        holds[buf] = k
+        holds[buf] = mark
         if two:
             with torch.cuda.stream(copies):
                 if released[buf] is not None:
