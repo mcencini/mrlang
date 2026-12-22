@@ -342,6 +342,7 @@ class Split:
                 seen.append(w)
             return w[:1]
 
+        take.probe = True  # only asking which weights: nothing need be made
         for build in self.builders:
             build(1, take)
         return seen
