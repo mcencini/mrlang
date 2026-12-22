@@ -528,7 +528,47 @@ def test_bfloat16_storage_of_maps_and_mask_is_fused_and_close(device):
 def test_nufft_transfer_function_is_stored_real():
     traj = random_traj((16, 12), (200,), 5)
     N = mr.NUFFT(traj, (16, 12)).N
-    assert N.factors[2].weights.dtype == torch.float32
+    assert len(N.terms) == 4  # one per frequency set, at the image's size
+    for _, term in N.terms:
+        function = [f for f in term.factors if type(f) is mr.Diagonal]
+        assert len(function) == 1
+        assert function[0].weights.dtype == torch.float32
+        assert tuple(function[0].weights.shape) == (16, 12)
+        # The set's linear phase is a ramp per axis, not a volume.
+        ramps = [f for f in term.factors if type(f).__name__ == "_Ramp"]
+        assert sorted(f.weights.numel() for f in ramps) == [12, 16]
+    lean = mr.NUFFT(traj, (16, 12), storage=torch.bfloat16)
+    x = torch.randn(16, 12, dtype=torch.complex64)
+    assert rel(lean.N(x), N(x)) < 5e-3  # bfloat16 rounds at 2^-9
+    assert "not in the kernel catalog" not in lean.N.plan()
+    grid = mr.NUFFT(traj, (16, 12), toeplitz="grid")
+    assert rel(grid.N(x), N(x)) < 1e-5
+    assert "Resize" in grid.N.plan() and "1 fused kernel" in grid.N.plan()
+
+
+@pytest.mark.parametrize("shape", [(16, 12), (15, 9), (3, 8, 7), (2, 6, 5, 4)])
+def test_toeplitz_by_frequency_sets_is_the_gridding_normal(shape):
+    """The doubled grid is never made: 2^d transforms at the image's size
+    (BART's linear phases) give A^H A, for even and odd sizes, with a batch."""
+    ndim = 3 if len(shape) == 4 else 2
+    spatial = shape[-ndim:]
+    g = torch.Generator().manual_seed(111)
+    traj = (torch.rand(300, ndim, generator=g) - 0.5) * torch.tensor(spatial)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    A = mr.NUFFT(traj, shape)
+    G = mr.NUFFT(traj, shape, toeplitz=False)
+    assert rel(A.N(x), G.N(x)) < 5e-3
+    plan = A.N.plan()
+    assert f"sum of {2**ndim} terms" in plan and "not in the kernel catalog" not in plan
+    if len(shape) > ndim:
+        maps = torch.randn(shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, spatial)
+        v = torch.randn(spatial, dtype=torch.complex64, generator=g)
+        E, Eg = A @ C, G @ C
+        assert rel(E.N(v), Eg.N(v)) < 5e-3
+        plan = E.N.plan()  # the maps are inside every set's kernel
+        assert plan.count("     - Coils.H @ Ramp.H @") == 2**ndim
+        assert "not in the kernel catalog" not in plan
 
 
 # --- double precision is an opt-in ---------------------------------------------
@@ -1105,7 +1145,9 @@ def test_solver_vectors_come_out_of_the_operator_budget():
             seen.append(N.plan().splitlines()[-1])
             return N(v)
 
-        got = mr.cg(normal, b, iters=8)
+        with torch.no_grad():  # with gradients cg applies it once more, after the solve
+            got = mr.cg(normal, b, iters=8)
+        assert rel(mr.cg(N, b, iters=8), want) < 1e-5  # in slabs, by the planner
         with mr.reserve(b, 100):  # more than the budget: one entry at a time
             assert "slab(s) of 1 " in N.plan()
             assert rel(N(x), A.N(x)) < 1e-5

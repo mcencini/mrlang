@@ -450,6 +450,7 @@ class Choice:
 
 def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choice:
     s = _SETTINGS.get()
+    input_device = _device(input_device)
     device = _device(torch.device(s.device) if s.device else input_device)
     solve = _SOLVE.get()
     if solve is not None and solve.device != device:

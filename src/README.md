@@ -108,9 +108,15 @@ widened in the kernel. The NUFFT is single precision only so far.
 
 ## Solvers and user operators
 
-`mr.cg`, `mr.fista` (with `mr.soft_threshold` or any proximal function) and
-`mr.max_eig` run on compiled operators with in-place vector updates and no
-per-iteration read-back from the device.
+`mr.cg`, `mr.fista`, `mr.admm` and `mr.max_eig` run on compiled operators with
+in-place vector updates. They follow BART's algorithms and defaults; the
+differences are listed in `docs/design/memory-and-streams.md`.
+
+```python
+x = mr.fista(A.N, b, W, tol=1e-3, continuation=0.1)      # stops early; a falling weight
+x = mr.admm(A.N, b, [TV, W], reltol=1e-2, abstol=1e-4,   # stops on its residuals
+            dynamic_rho=True, relative_norm=True)        # and adapts its penalty
+```
 
 `mr.TorchOp(forward, ishape, oshape, adjoint=None)` wraps a PyTorch function
 as an operator for prototyping. It composes with compiled operators; the
@@ -118,10 +124,20 @@ compiled factors around it are still fused among themselves, and the plan
 marks it as not fused. Without `adjoint`, the adjoint is derived by automatic
 differentiation.
 
-`mr.Grad(shape, axes)` is a compiled periodic gradient (its normal operator
-is one kernel), and `mr.admm(A.N, A.H(y), G, prox)` solves problems with a
-prior on a linear transform, such as total variation with `G = mr.Grad(...)`
-and `prox = soft_threshold`.
+## Operators that rearrange, and convolution
+
+```python
+A[0], A[:, 4:12], A[..., 1:3]              # the operator whose output is A(x)[key]
+mr.Permute(shape, (2, 0, 1))               # as torch.permute
+mr.Reshape(oshape, ishape)
+mr.Roll(shape, 3, axis=-1, mode="wrap")    # or "constant", "symmetric", "reflect"
+mr.Extract(start, oshape, ishape)          # a block; its adjoint fills with zeros
+mr.Convolve(kernel, shape, axes, "same")   # or "wrap", "valid", "full"
+```
+
+Arguments, checks and boundary rules are bartorch's. All but the last run as
+PyTorch copies between compiled kernels. A convolution is a product of FFTs
+and a diagonal, planned as in BART's `conv.c`, so it uses compiled kernels.
 
 ## Signal models
 
@@ -141,7 +157,7 @@ transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
 of the locally-low-rank prior for an image series; `mr.Gradient` (total
 variation) is compiled too.
 
-`tools/build_low_rank.py` builds the module behind `LocallyLowRank` and
+`tools/build_modules.py` builds the module behind `LocallyLowRank` and
 `low_rank_threshold` (same toolchain as the NUFFT). It shrinks every block in
 the image's own storage, so the prior needs no extra memory: matrices with a
 shorter side up to 48 on CUDA and up to 8 on the CPU. Larger ones, gradients

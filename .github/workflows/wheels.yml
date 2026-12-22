@@ -83,14 +83,14 @@ jobs:
         if: matrix.target == 'macos-arm64'
         run: |
           python tools/build_nufft.py --target ${{ matrix.target }} build/libs
-          python tools/build_low_rank.py --target ${{ matrix.target }} build/libs
+          python tools/build_modules.py --target ${{ matrix.target }} build/libs
       - uses: actions/upload-artifact@v4
         with:
           name: kernels-${{ matrix.target }}
           path: build/libs
           retention-days: 7
 
-  # The Linux NUFFT and low-rank modules, natively in the manylinux images; on x86-64 with
+  # The Linux NUFFT and hand-written modules, natively in the manylinux images; on x86-64 with
   # NVIDIA's compiler too (no GPU needed).  Image, toolkit and host compiler
   # are those of the bartorch and blochsim CUDA 12 wheels.
   modules-linux:
@@ -121,7 +121,7 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install cmake ninja
           python tools/build_nufft.py build/libs
-          python tools/build_low_rank.py build/libs
+          python tools/build_modules.py build/libs
       - uses: actions/upload-artifact@v4
         with:
           name: modules-${{ matrix.target }}
@@ -158,7 +158,7 @@ jobs:
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_nufft.py build/libs
-          python tools/build_low_rank.py build/libs
+          python tools/build_modules.py build/libs
       - uses: actions/upload-artifact@v4
         with:
           name: modules-windows-x86_64

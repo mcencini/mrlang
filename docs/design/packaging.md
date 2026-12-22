@@ -26,10 +26,9 @@ python tools/check_wheel.py                                     # where installe
 
 ## Adding a compiled library
 
-A C++ module with OpenMP gets a `tools/build_<name>.py` like
-`build_low_rank.py`, which takes `--target` and its compilers from
-`tools/toolchain.py`; add the script to the module steps of the workflow and
-the file stem to the list `build_wheel.py` requires.
+A hand-written C++ module with OpenMP (`runtime/cpu/<name>.cpp`, and
+`runtime/cuda/<name>.cu`) is added to `MODULES` in `tools/build_modules.py`
+and to the file stems `build_wheel.py` requires; every platform then builds it.
 
 ## How cross-building works
 
