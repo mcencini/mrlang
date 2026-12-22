@@ -9,7 +9,11 @@ from mrlang import _pools, _pulse
 from test_pools import LENGTHS, VOXELS, voxels
 from test_pulse import DT, SAMPLES, case
 
-pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
+pytestmark = [
+    pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++"),
+    # An installed wheel is tested without the repository around it.
+    pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources"),
+]
 
 
 @pytest.fixture(scope="module")

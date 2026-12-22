@@ -64,8 +64,8 @@ def _per_pulse(value, count: int, what: str) -> list:
 
 
 def _tables_of(kind: str) -> dict[str, bool]:
-    of = dict(field=bool(kind), diffusion=kind == "diffusion", pools="pools" in kind)
-    return of | {"flow": True} if kind == "flow" else of
+    of = dict(field=bool(kind), diffusion="diffusion" in kind, pools="pools" in kind)
+    return of | {"flow": True} if "flow" in kind else of
 
 
 def _repetitions(value: int | str) -> int | str:
@@ -403,13 +403,13 @@ class SequenceModel(NonlinearOperator):
             for k, v in known.items()
         }
         self.kind = simulation_kind((*self.unknown, *known))
-        if "D" in (*self.unknown, *known) and self.kind != "diffusion":
+        if "D" in (*self.unknown, *known) and "diffusion" not in self.kind:
             raise NotImplementedError("diffusion with several pools")
-        if self.kind == "flow":
+        if "flow" in self.kind:
             if "T2prime" in (*self.unknown, *known):
                 raise NotImplementedError("flow together with T2'")
             sequence.dephasing_per_m  # noqa: B018  (raises where it is not known)
-        if self.kind == "diffusion":
+        if "diffusion" in self.kind:
             self._damping = sequence.damping_scale
         if (
             "T2prime" in (*self.unknown, *known)

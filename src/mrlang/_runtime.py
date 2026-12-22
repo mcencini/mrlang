@@ -450,7 +450,11 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
         fn.restype = None
     # A form with a centred transform has a line kernel in its even
     # spelling only; one without is the same for either parity.
-    if kind == "cuda" and not double and (even or "centered" not in text):
+    # Until they are measured on a card, the line kernels replace the plain
+    # kernel only where they were asked for: the zero-filled convolution
+    # (`toeplitz="lines"`), or everything they take with MRLANG_LINES=1.
+    wanted = "{corner}" in text or os.environ.get("MRLANG_LINES") == "1"
+    if kind == "cuda" and not double and wanted and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
         if fused is not None:
             return fused

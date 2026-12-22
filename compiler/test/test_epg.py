@@ -71,15 +71,18 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
 
 
 @pytest.mark.parametrize("size", [12, 40])
-@pytest.mark.parametrize("name", ["B0", "D", "shape", "pools", "two pools", "bound"])
+@pytest.mark.parametrize(
+    "name",
+    ["B0", "D", "v", "D v", "shape", "shape D v", "pools", "two pools", "bound"],
+)
 @pytest.mark.parametrize("steady", [False, True])
 def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, size):
     card_version["size"] = size  # the longer one is kept on the stack
     n = 19
     geometry = dict(crusher_dephasing_rad=12.0, voxel_size_m=1e-3)
     lengths = 12.0 if steady else torch.linspace(9, 14, 30)
-    if name == "shape":
-        geometry = dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
+    if "shape" in name:
+        geometry |= dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
     s = mr.MRF(torch.linspace(5, 70, 30), lengths, TI=20.0, **geometry)
     maps = {
         "T1": torch.linspace(300, 3000, n),
@@ -88,10 +91,12 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
         "B0": torch.linspace(-90, 130, n),
         "inv_efficiency": torch.linspace(0.7, 1.0, n),
     }
-    if steady:
+    if steady and "v" not in name:
         maps["T2prime"] = torch.linspace(20, 200, n)
-    if name == "D":
+    if "D" in name:
         maps["D"] = torch.linspace(0.3, 3.0, n)
+    if "v" in name:
+        maps["velocity"] = torch.linspace(-0.01, 0.02, n)
     if name in ("pools", "two pools"):
         maps |= {
             "poolB_fraction": torch.linspace(0.05, 0.2, n),
@@ -111,8 +116,10 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
     want = M._simulate(x, True)
     card_version["on"] = True
     got = M._simulate(x, True)
-    for k in range(got.shape[1]):
-        size = max(want[:, k].norm(), 1e-3 * want[:, -1].norm())  # some vanish
+    for k, unknown in enumerate([*maps, "M0"]):
+        # Some vanish; that by B0 is a hundredth of the signal where it does not.
+        least = 1e-2 if unknown == "B0" else 1e-3
+        size = max(want[:, k].norm(), least * want[:, -1].norm())
         assert (got[:, k] - want[:, k]).norm() < 5e-6 * size
 
 
@@ -140,7 +147,7 @@ def test_ill_formed_simulations_are_refused(tmp_path):
             run(good.replace(old, new))
     shaped = _epg.epg_form((1,), True, True, False, 0, "profile")
     run(shaped)
-    with pytest.raises(_compile.CompileError, match="takes no"):
+    with pytest.raises(_compile.CompileError, match="`profile` needs"):
         run(shaped.replace("phased, ", ""))
     several = _epg.epg_form((7, 8), True, True, False, 0, "pools2+semisolid")
     run(several)
@@ -154,6 +161,7 @@ def test_ill_formed_simulations_are_refused(tmp_path):
         run(formed.replace("pools = 2", "pools = 3"))
     flowing = _epg.epg_form((0, 1, 9), True, True, False, 0, "flow")
     run(flowing)
+    run(_epg.epg_form((6, 9), True, True, False, 0, "flow+diffusion"))
     with pytest.raises(_compile.CompileError, match="`flow` needs"):
         run(flowing.replace("phased, ", ""))
     without = _epg.epg_form((1,), False, False, False, 0)
