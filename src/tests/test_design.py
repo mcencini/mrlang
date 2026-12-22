@@ -767,3 +767,134 @@ def test_what_is_not_a_lobe():
         ).dtype
         == torch.float32
     )
+
+
+def sinc_pulse(samples=400, dtype=torch.complex128):
+    t = torch.linspace(-2, 2, samples, dtype=torch.float64)
+    return (5e-6 * torch.sinc(t) * torch.hann_window(samples, periodic=False)).to(dtype)
+
+
+def test_energy_peak_and_rms_of_a_pulse():
+    b1, dt = sinc_pulse(), 2e-6
+    power = mr.design.rf_power(b1, dt)
+    assert float(power.energy) == pytest.approx(float((b1.abs() ** 2).sum()) * dt)
+    assert float(power.peak_power) == pytest.approx(float(b1.abs().max()) ** 2)
+    assert float(power.rms) == pytest.approx(
+        math.sqrt(float(power.energy) / (400 * dt))
+    )
+    # A rectangular pulse of 10 uT for 1 ms: its RMS is its amplitude; over a
+    # repetition of 10 ms it is that over the root of ten.
+    hard = torch.full((500,), 10e-6)
+    assert float(mr.design.rf_power(hard, dt).rms) == pytest.approx(10e-6)
+    over_tr = mr.design.rf_power(hard, dt, duration=10e-3)
+    assert float(over_tr.rms) == pytest.approx(10e-6 / math.sqrt(10), rel=1e-6)
+    # Channels add their powers; batches stay batches.
+    both = torch.stack([b1, 2j * b1])
+    assert mr.design.rf_power(both, dt).energy.shape == (2,)
+    summed = mr.design.rf_power(both, dt, channel_dim=0)
+    assert float(summed.energy) == pytest.approx(5 * float(power.energy))
+    assert float(summed.peak_power) == pytest.approx(5 * float(power.peak_power))
+    with pytest.raises(ValueError, match="last axis"):
+        mr.design.rf_power(both, dt, channel_dim=-1)
+
+
+def test_the_power_of_a_pulse_agrees_with_pypulseqpp():
+    pp = pytest.importorskip("pypulseqpp")
+    from types import SimpleNamespace
+
+    b1, dt = sinc_pulse() * torch.exp(1j * torch.linspace(0, 3, 400)), 2e-6
+    times = (torch.arange(400, dtype=torch.float64) + 0.5) * dt
+    event = SimpleNamespace(
+        t=times.numpy(), signal=(b1 * GAMMA).numpy(), shape_dur=400 * dt
+    )
+    energy, peak, rms = pp.calc_rf_power(event, dt=dt)
+    power = mr.design.rf_power(b1, dt)
+    assert float(power.energy) * GAMMA**2 == pytest.approx(energy, rel=1e-12)
+    assert float(power.peak_power) * GAMMA**2 == pytest.approx(peak, rel=1e-12)
+    assert float(power.rms) * GAMMA == pytest.approx(rms, rel=1e-12)
+
+
+def example_points(channels=4, points=6, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    a = torch.randn(
+        points + 1, channels, channels, 2, generator=generator, dtype=torch.float64
+    )
+    a = torch.view_as_complex(a)
+    q = a @ a.mH  # Hermitian, positive
+    return mr.design.VopModel(vops=q[:points], global_matrix=0.1 * q[points])
+
+
+def test_sar_is_the_energy_each_point_takes_over_the_duration():
+    model, dt, drive = example_points(), 2e-6, 3e7
+    b1 = sinc_pulse()
+    shim = torch.tensor([1, 1j, -1, -1j], dtype=torch.complex128) / 2
+    found = mr.design.sar(
+        b1, model, dt, drive_per_tesla=drive, shim=shim, duration=10e-3
+    )
+    # Sample by sample: v = drive * shim * b1(t), energy = sum of v^H Q v dt.
+    energy = torch.zeros(6, dtype=torch.float64)
+    whole = 0.0
+    for sample in b1:
+        v = drive * shim * sample
+        energy += torch.einsum("i,kij,j->k", v.conj(), model.vops, v).real * dt
+        whole += float((v.conj() @ model.global_matrix @ v).real) * dt
+    assert torch.allclose(found.per_vop, energy / 10e-3, rtol=1e-12)
+    assert float(found.local) == pytest.approx(float(energy.max()) / 10e-3)
+    assert int(found.vop) == int(energy.argmax())
+    assert float(found.whole) == pytest.approx(whole / 10e-3)
+    # Twice the amplitude is four times the SAR; a safety factor multiplies it.
+    twice = mr.design.sar(
+        2 * b1,
+        model,
+        dt,
+        drive_per_tesla=drive,
+        shim=shim,
+        duration=10e-3,
+        safety_factor=1.5,
+    )
+    assert float(twice.local) == pytest.approx(6 * float(found.local))
+    assert float(twice.whole) == pytest.approx(4 * float(found.whole))
+    # One waveform per channel, with equal weights, is the shimmed pulse.
+    per_channel = (shim * 2)[:, None] * b1
+    same = mr.design.sar(
+        per_channel, model, dt, drive_per_tesla=drive, duration=10e-3, channel_dim=0
+    )
+    assert torch.allclose(same.per_vop, found.per_vop, rtol=1e-12)
+
+
+def test_sar_and_power_have_gradients_by_the_pulse_and_the_shim():
+    model, dt = example_points(channels=3, points=4), 1e-5
+    generator = torch.Generator().manual_seed(1)
+    b1 = torch.randn(12, 2, generator=generator, dtype=torch.float64)
+    b1 = torch.view_as_complex(b1).requires_grad_()
+    shim = torch.view_as_complex(
+        torch.randn(3, 2, generator=generator, dtype=torch.float64)
+    )
+    shim = shim.requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda b, s: mr.design.sar(b, model, dt, drive_per_tesla=2.0, shim=s).per_vop,
+        (b1, shim),
+    )
+    assert torch.autograd.gradcheck(lambda b: mr.design.rf_power(b, dt).energy, (b1,))
+    # Lowering the largest point's SAR by its gradient lowers it.
+    worst = mr.design.sar(b1, model, dt, drive_per_tesla=2.0, shim=shim).local
+    (slope,) = torch.autograd.grad(worst, shim)
+    moved = (shim - 1e-3 * slope / slope.abs().max()).detach()
+    lower = mr.design.sar(b1.detach(), model, dt, drive_per_tesla=2.0, shim=moved).local
+    assert float(lower) < float(worst.detach())
+
+
+def test_what_is_not_a_sar_model():
+    model, b1 = example_points(), sinc_pulse()
+    with pytest.raises(ValueError, match="Hermitian"):
+        skew = mr.design.VopModel(model.vops + 1j * torch.ones(4, 4))
+        mr.design.sar(b1, skew, 1e-6, drive_per_tesla=1.0)
+    with pytest.raises(ValueError, match="plays 3 channels"):
+        mr.design.sar(b1.repeat(3, 1), model, 1e-6, drive_per_tesla=1.0, channel_dim=0)
+    with pytest.raises(ValueError, match="at least 1"):
+        mr.design.sar(b1, model, 1e-6, drive_per_tesla=1.0, safety_factor=0.5)
+    with pytest.raises(ValueError, match="4 channels"):
+        mr.design.sar(b1, model, 1e-6, drive_per_tesla=1.0, shim=torch.ones(3))
+    # Single precision in, single precision out.
+    single = mr.design.sar(b1.to(torch.complex64), model, 1e-6, drive_per_tesla=1.0)
+    assert single.local.dtype == torch.float32

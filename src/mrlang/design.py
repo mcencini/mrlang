@@ -28,6 +28,11 @@ OPTIKS.  ``align_adc`` lays a readout's ADC window on the section of the path
 it is to sample, as pypulseqpp's readouts do.  ``lobe`` is the shortest lobe
 with given moments under the same limits, the problem GrOpt solves.
 
+For pulses, ``rf_power`` gives energy, peak power and RMS amplitude, and
+``sar`` the local and global SAR of a pulse from virtual observation points,
+as pypulseqpp's ``calc_rf_power`` and ``safety.check_sar`` compute them for
+one pulse; both can be differentiated by the pulse's samples.
+
 **What a model can promise.**  The nerve models and the band reading predict
 what a scanner will measure; they do not replace it.  A waveform that passes
 here can still be refused by the scanner's own stimulation monitor or
@@ -54,7 +59,10 @@ __all__ = [
     "EventMoments",
     "Readout",
     "Refined",
+    "RfPower",
     "SafeModel",
+    "Sar",
+    "VopModel",
     "adc_dwell",
     "align_adc",
     "event_moments",
@@ -63,6 +71,8 @@ __all__ = [
     "pns",
     "read_bands",
     "refine",
+    "rf_power",
+    "sar",
     "slew",
     "spectrum",
     "traj_to_grad",
@@ -1197,3 +1207,198 @@ def lobe(
     lib.mrlang_cpu_design_take(result, rows.data_ptr() if samples.value else None)
     g = rows[:, 0].to(dtype).contiguous()
     return (g, steps.value) if return_steps else g
+
+
+class RfPower(NamedTuple):
+    """What :func:`rf_power` returns, each ``(...)`` for pulses ``(..., samples)``."""
+
+    #: Integral of ``|b1|^2``, in T^2 s.
+    energy: torch.Tensor
+    #: Largest ``|b1|^2``, in T^2: the square of the peak B1 of one channel.
+    peak_power: torch.Tensor
+    #: ``sqrt(energy / duration)``, in T.
+    rms: torch.Tensor
+
+
+def _pulse(b1, channel_dim: int | None) -> torch.Tensor:
+    """A pulse as ``(..., channels, samples)``, complex."""
+    b1 = torch.as_tensor(b1)
+    if not b1.is_complex():
+        b1 = b1.to(torch.promote_types(b1.dtype, torch.complex64))
+    if b1.ndim < 1 or (channel_dim is not None and b1.ndim < 2):
+        raise ValueError("a pulse is (..., samples), or with channels one axis more")
+    if channel_dim is None:
+        return b1.unsqueeze(-2)
+    if channel_dim % b1.ndim == b1.ndim - 1:
+        raise ValueError("the last axis of a pulse is time")
+    return b1.movedim(channel_dim, -2)
+
+
+def rf_power(
+    b1, dt: float, *, duration: float | None = None, channel_dim: int | None = None
+) -> RfPower:
+    """Energy, peak power and RMS amplitude of a pulse.
+
+    As pypulseqpp's ``calc_rf_power`` (MATLAB Pulseq's ``calcRfPower``), for a
+    pulse already on its raster and in tesla: the power at a sample is
+    ``|b1|^2``, summed over the channels of a parallel-transmit pulse without
+    interference between them.  Everything can be differentiated by ``b1``.
+
+    Parameters
+    ----------
+    b1 : tensor ``(..., samples)``, complex or real
+        The pulse, in tesla.
+    dt : float
+        Its raster, in seconds.
+    duration : float, optional
+        What the RMS is taken over, in seconds: the pulse's own length by
+        default, or a repetition time for the RMS B1 of a sequence that plays
+        this pulse once per repetition.
+    channel_dim : int, optional
+        The axis that counts transmit channels, where there is one.
+    """
+    pulse = _pulse(b1, channel_dim)
+    power = (pulse.real**2 + pulse.imag**2).sum(dim=-2)
+    energy = power.sum(dim=-1) * dt
+    lasts = pulse.shape[-1] * dt if duration is None else float(duration)
+    if not lasts > 0.0:
+        raise ValueError("a pulse has samples, and a duration is positive")
+    return RfPower(energy, power.amax(dim=-1), torch.sqrt(energy / lasts))
+
+
+class VopModel(NamedTuple):
+    """Virtual observation points, and optional global SAR matrices
+    (pypulseqpp, ``safety.VopModel``).
+
+    SAR is ``v^H Q v`` for the channels' drives ``v`` and a matrix ``Q``.
+    """
+
+    #: Hermitian matrices ``(N, channels, channels)``, in W/kg per unit drive
+    #: squared.
+    vops: torch.Tensor
+    #: One matrix ``(channels, channels)``, or one per body model
+    #: ``(B, channels, channels)``, in the same unit.
+    global_matrix: torch.Tensor | None = None
+
+
+class Sar(NamedTuple):
+    """What :func:`sar` returns, each ``(...)`` for pulses ``(..., samples)``."""
+
+    #: The largest SAR over the virtual observation points, in W/kg: an upper
+    #: bound on the peak local SAR.
+    local: torch.Tensor
+    #: Which point has it.
+    vop: torch.Tensor
+    #: SAR of every point, ``(..., N)``.
+    per_vop: torch.Tensor
+    #: The largest global SAR over the body models, in W/kg; None without a
+    #: global matrix.
+    whole: torch.Tensor | None
+
+
+def _hermitian(matrices, what: str, like: torch.Tensor) -> torch.Tensor:
+    matrices = torch.as_tensor(matrices).to(like.device, like.dtype)
+    if matrices.ndim == 2:
+        matrices = matrices[None]
+    if (
+        matrices.ndim != 3
+        or matrices.shape[1] != matrices.shape[2]
+        or len(matrices) == 0
+    ):
+        raise ValueError(
+            f"{what} are (N, channels, channels), not {tuple(matrices.shape)}"
+        )
+    scale = max(float(matrices.detach().abs().max()), 1e-300)
+    if float((matrices - matrices.mH).detach().abs().max()) > 1e-6 * scale:
+        raise ValueError(f"{what} must be Hermitian")
+    return 0.5 * (matrices + matrices.mH)
+
+
+def sar(
+    b1,
+    model: VopModel,
+    dt: float,
+    *,
+    drive_per_tesla,
+    shim=None,
+    duration: float | None = None,
+    channel_dim: int | None = None,
+    safety_factor: float = 1.0,
+    global_safety_factor: float = 1.0,
+) -> Sar:
+    """Local and global SAR of a pulse, from virtual observation points.
+
+    As pypulseqpp's ``safety.check_sar`` computes it for the pulses of a
+    window (``src/cpp/pulseq/rf_safety.cpp``, ``deposit`` and ``take``): the
+    drive of channel ``c`` is ``drive_c * shim_c * b1_c(t)``, the energy a
+    point takes is the sum over time of ``v^H Q v dt``, and the SAR that
+    energy over the window's duration.  Everything can be differentiated by
+    ``b1`` and by the shim.
+
+    Parameters
+    ----------
+    b1 : tensor ``(..., samples)``, complex or real
+        The pulse, in tesla.  With ``channel_dim``, one waveform per channel;
+        without, the one waveform is played on every channel through the shim.
+    model : VopModel
+        The points and, optionally, the global matrices.
+    dt : float
+        The pulse's raster, in seconds.
+    drive_per_tesla : float or one per channel
+        Channel drive per tesla of pulse amplitude, in the points' drive unit.
+    shim : one complex weight per channel, optional
+        Equal weights of magnitude ``1 / sqrt(channels)`` by default, whose
+        squares sum to one as a shim's do.
+    duration : float, optional
+        The time the energy is averaged over, in seconds: the pulse's own
+        length by default (the SAR while it plays), or the repetition time of
+        a sequence that plays it once per repetition.
+    safety_factor, global_safety_factor : float
+        Factors, at least 1, the local and the global SAR are multiplied by.
+
+    The numbers are as good as the model: the scanner's own SAR supervision
+    decides.
+    """
+    pulse = _pulse(b1, channel_dim)
+    vops = _hermitian(model.vops, "the virtual observation points", pulse)
+    channels = vops.shape[1]
+    if pulse.shape[-2] not in (1, channels):
+        raise ValueError(
+            f"a pulse plays {pulse.shape[-2]} channels, and the points describe {channels}"
+        )
+    if min(safety_factor, global_safety_factor) < 1.0:
+        raise ValueError("a safety factor is at least 1")
+    weights = (
+        torch.full((channels,), channels**-0.5, dtype=pulse.dtype, device=pulse.device)
+        if shim is None
+        else torch.as_tensor(shim).to(pulse.device, pulse.dtype).reshape(-1)
+    )
+    drive = torch.as_tensor(drive_per_tesla, device=pulse.device).to(pulse.real.dtype)
+    drive = (
+        drive.reshape(-1).expand(channels) if drive.numel() == 1 else drive.reshape(-1)
+    )
+    if len(weights) != channels or len(drive) != channels:
+        raise ValueError(
+            f"the shim and the drive weigh the points' {channels} channels"
+        )
+    lasts = pulse.shape[-1] * dt if duration is None else float(duration)
+    if not lasts > 0.0:
+        raise ValueError("a pulse has samples, and a duration is positive")
+    # M = sum over time of v v^H dt; a point's energy is Re tr(Q M).
+    played = pulse * (drive * weights)[:, None]
+    deposited = torch.einsum("...it,...jt->...ij", played, played.conj()) * dt
+
+    def taken(matrices):
+        return torch.einsum("kij,...ji->...k", matrices, deposited).real / lasts
+
+    per_vop = taken(vops) * safety_factor
+    local, vop = per_vop.max(dim=-1)
+    whole = None
+    if model.global_matrix is not None:
+        bodies = _hermitian(model.global_matrix, "the global SAR matrices", pulse)
+        if bodies.shape[1] != channels:
+            raise ValueError(
+                "the global SAR matrices describe other channels than the points"
+            )
+        whole = (taken(bodies) * global_safety_factor).amax(dim=-1)
+    return Sar(local, vop, per_vop, whole)
