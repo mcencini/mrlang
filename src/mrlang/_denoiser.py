@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import itertools
 import math
+import time
 from collections.abc import Sequence
 
 import torch
@@ -136,10 +138,9 @@ class Denoiser(nn.Module):
         Of the convolutions.  ``"auto"``: bfloat16 on a card that has it, float16
         on one that does not, float32 on the CPU.  Norms are always in float32.
     batch : int or "auto"
-        Patches in one pass.  ``"auto"`` begins with one and takes more only while
-        the card waits for Python to launch the next step, and the free memory, less
-        the headroom of ``mr.memory``, allows it.  A card that is busy gains nothing
-        from more, and they take memory.
+        Patches in one pass.  ``"auto"`` begins with one and takes more where that is
+        a tenth faster and the free memory, less the headroom of ``mr.memory``,
+        allows it.
     randshift : bool
         Move the grid of patches by a random offset at every call, so that seams
         do not stay in one place over the iterations of a solver.
@@ -157,11 +158,14 @@ class Denoiser(nn.Module):
         a second derivative or forward mode needs (with ``fuse=False``).
     graphs : "auto" or bool
         On a card, record the kernels of a pass once and launch them together after
-        that (a CUDA graph), instead of one by one from Python.  ``"auto"`` does so
-        where the card waits for Python: for small patches and 2-D images.  A network
-        that cannot be recorded runs as usual.
-    channels_last : bool
-        Store features with the channels of a voxel next to each other, on a card.
+        that (a CUDA graph), instead of one by one from Python.  A network that cannot
+        be recorded runs as usual.
+    channels_last : "auto" or bool
+        On a card, store the features of a voxel next to each other.
+
+    What is ``"auto"`` is timed on the first passes over patches of a shape, and the
+    fastest is kept: a card that waits for Python, with small patches or 2-D images,
+    gains much from graphs and more patches, a busy one nothing.
     """
 
     def __init__(
@@ -182,7 +186,7 @@ class Denoiser(nn.Module):
         fuse: bool = True,
         recompute: bool | None = None,
         graphs: bool | str = "auto",
-        channels_last: bool = False,
+        channels_last: bool | str = "auto",
     ) -> None:
         super().__init__()
         if spatial not in (1, 2, 3):
@@ -208,14 +212,16 @@ class Denoiser(nn.Module):
         self.batch = batch if batch == "auto" else int(batch)
         self.randshift, self.skip_zero = bool(randshift), bool(skip_zero)
         self.fuse, self.recompute = bool(fuse), recompute
-        if graphs not in ("auto", True, False):
-            raise ValueError(f'graphs is "auto", True or False, not {graphs!r}')
-        self.graphs, self.channels_last = graphs, bool(channels_last)
+        for name, v in (("graphs", graphs), ("channels_last", channels_last)):
+            if v not in ("auto", True, False):
+                raise ValueError(f'{name} is "auto", True or False, not {v!r}')
+        self.graphs, self.channels_last = graphs, channels_last
         self._generator = torch.Generator().manual_seed(seed)
-        self._copy: tuple | None = None  # the network on the card, and of what
+        # The network on the card, of what, and whether its channels are last.
+        self._copy: list | None = None
         self._cost: dict[tuple, int] = {}  # bytes a patch of a shape takes in a pass
         self._limit: dict[tuple, int] = {}  # patches at once that did fit
-        self._pace: dict[tuple, _Pace] = {}  # whether the card waits, per shape
+        self._pace: dict[tuple, _Pace] = {}  # how passes of a shape are run
         self._recorded: tuple | None = None  # CUDA graphs kept between calls
 
     # --- the network ---------------------------------------------------------------
@@ -264,9 +270,7 @@ class Denoiser(nn.Module):
                     for p in m.parameters(recurse=False):
                         p.data = p.data.to(self.dtype)
             net = net.to(self.device).requires_grad_(False)
-            if self.channels_last:
-                net = net.to(memory_format=self._layout())
-            self._copy = net, (now, self.net.training)
+            self._copy = [net, (now, self.net.training), False]
         return self._copy[0]
 
     def _layout(self):
@@ -295,7 +299,8 @@ class Denoiser(nn.Module):
         else:
             planes = x.reshape(n, -1, *inner)
         planes = scaling.enter(planes)
-        if self.channels_last and planes.is_cuda and planes.dim() in (4, 5):
+        run = net.net if isinstance(net, _Graphed) else net
+        if self._copy is not None and self._copy[2] and run is self._copy[0]:
             planes = planes.contiguous(memory_format=self._layout())
         given = (planes,) if sigma is None else (planes, sigma)
         with self._as_run():
@@ -397,7 +402,7 @@ class Denoiser(nn.Module):
         """Patches of ``shape`` in one pass: 1 until the first has been measured."""
         most = self._limit.get(shape, _MOST_AT_ONCE)
         pace = self._pace.get(shape)
-        most = min(most, 1 if pace is None else pace.batch)
+        most = min(most, 1 if pace is None else pace.now.batch)
         if self.batch != "auto":
             return min(self.batch, self._limit.get(shape, self.batch))
         if self.device.type != "cuda":
@@ -405,49 +410,68 @@ class Denoiser(nn.Module):
         cost = self._cost.get(shape)
         if cost is None:
             return 1
-        return max(1, min(most, self._budget() // max(cost, 1)))
+        return max(1, min(most, _stream.budget(self.device) // max(cost, 1)))
 
-    def _launcher(self, net, shape: tuple, passes: int):
+    def _arranged(self, net, last: bool) -> None:
+        """The channels of the copy on the card last, or first."""
+        if self._copy is None or net is not self._copy[0] or self._copy[2] == last:
+            return
+        flat = torch.contiguous_format
+        for t in [*net.parameters(), *net.buffers()]:
+            if t.dim() in (4, 5):
+                t.data = t.data.contiguous(memory_format=self._layout() if last else flat)  # fmt: skip # noqa: E501
+        self._copy[2] = last
+
+    def _launcher(self, net, shape: tuple, patches: int):
         """``net``, or what launches it from CUDA graphs, for one call."""
-        if not self.graphs or self.device.type != "cuda":
-            return net
         if self.graphs is True:
             return _Graphed(net)
-        pace = self._pace.setdefault(shape, _Pace())
-        if not pace.graph:
+        way = self._pace[shape].now if shape in self._pace else _Way()
+        if not way.graph or not self._worth_recording(shape, way.batch, patches):
             return net
-        small = self._cost.get(shape, _KEPT + 1) * pace.batch <= _KEPT
-        if small:
-            state = [*net.parameters(), *net.buffers()]
-            now = (id(net), net.training, pace.batch, [t.data_ptr() for t in state])
-            if self._recorded is None or self._recorded[0] != now:
-                self._recorded = now, _Graphed(net, pace.batch)
-            return self._recorded[1]
-        if passes < _WORTH_RECORDING * pace.batch:
-            return net
-        return _Graphed(net, pace.batch)
+        if not self._small(shape, way.batch):
+            return _Graphed(net, way.batch)
+        state = [t.data_ptr() for t in (*net.parameters(), *net.buffers())]
+        now = (id(net), net.training, way, state)
+        if self._recorded is None or self._recorded[0] != now:
+            self._recorded = None  # before there are two
+            self._recorded = now, _Graphed(net, way.batch)
+        return self._recorded[1]
 
-    def _paced(self, shape: tuple, waits: bool, net) -> bool:
-        """Learn from a pass whether the card waited for the next; true if passes
-        are to be launched differently from here on."""
-        pace = self._pace.setdefault(shape, _Pace())
-        if isinstance(net, _Graphed) and net.failed:
-            pace.can_record = pace.graph = False
-        if not pace.waited(waits):
-            return False
-        if self.graphs == "auto" and pace.can_record and not pace.graph:
-            pace.graph = True
-            return True
-        if self.batch == "auto" and pace.batch < _MOST_AT_ONCE:
-            pace.batch *= 2
-            return True
-        return False
+    def _small(self, shape: tuple, batch: int) -> bool:
+        """Whether a graph may stay on the card between calls."""
+        return self._cost.get(shape, _KEPT + 1) * batch <= _KEPT
 
-    def _budget(self) -> int:
-        settings = _stream._SETTINGS.get()
-        if settings.budget is not None:
-            return settings.budget
-        return int(_stream.free_memory(self.device) * (1.0 - settings.headroom))
+    def _worth_recording(self, shape: tuple, batch: int, patches: int) -> bool:
+        return self._small(shape, batch) or patches >= _WORTH_RECORDING * batch
+
+    def _open(self, shape: tuple, patches: int) -> _Pace:
+        """The pace of passes of ``shape``, in a call with this many patches."""
+        pace = self._pace.get(shape)
+        if pace is None:
+            kinds = []
+            if self.channels_last == "auto" and self._copy is not None:
+                kinds.append("last")
+            if self.graphs == "auto":
+                kinds.append("graph")
+            if self.batch == "auto":
+                kinds.append("batch")
+            pace = self._pace[shape] = _Pace(kinds, self.channels_last is True)
+
+        def possible(way: _Way) -> bool:
+            if way.graph and not self._worth_recording(shape, way.batch, patches):
+                return False
+            if way.batch > min(_MOST_AT_ONCE, self._limit.get(shape, _MOST_AT_ONCE)):
+                return False
+            # Enough passes to time them.
+            if way.batch > 1 and patches < way.batch * (_Pace.LONG if pace.long else 1):
+                return False
+            return way.batch * self._cost.get(shape, 0) <= _stream.budget(self.device)
+
+        pace.long = patches >= _Pace.LONG
+        pace.possible = possible
+        pace.passes = 0
+        return pace
 
     @contextlib.contextmanager
     def _measured(self, shape: tuple, count: int):
@@ -482,13 +506,15 @@ class Denoiser(nn.Module):
         at_once = self._at_once(shape)
         text = f"  {at_once} patch(es) per pass"
         pace = self._pace.get(shape)
-        if self.graphs is True or (self.graphs and pace and pace.graph):
+        if self.graphs is True or (pace and pace.now.graph):
             text += ", launched from a CUDA graph"
+        if pace and pace.now.last:
+            text += ", channels last"
         if self.batch == "auto" and self.device.type == "cuda":
             text += (
-                " until the first pass is measured"
+                " until the first passes are measured"
                 if cost is None
-                else f": {_stream._mib(cost)} each, {_stream._mib(self._budget())} to use"  # noqa: E501
+                else f": {_stream._mib(cost)} each, {_stream._mib(_stream.budget(self.device))} to use"  # noqa: E501
             )
         lines.append(text)
         if apart:
@@ -638,32 +664,43 @@ class _Job:
 
     def _net(self, left: int):
         """The network for passes without derivatives, with ``left`` patches to go."""
-        net = self.owner._on_device(training=False)
+        owner = self.owner
+        net = owner._on_device(training=False)
+        if owner.device.type != "cuda":
+            return net
+        if self.pace is None:
+            owner._arranged(net, owner.channels_last is True)
+        else:
+            owner._arranged(net, self.pace.now.last)
         if self.random():  # numbers from a recorded generator are its own
             return net
-        return self.owner._launcher(net, self.shape, left)
+        return owner._launcher(net, self.shape, left)
 
     def run(self, out: torch.Tensor) -> None:
         """All patches, without recording anything.  ``out`` may be the images."""
+        owner = self.owner
+        self.pace = None
+        cuda = owner.device.type == "cuda"
+        if cuda and not self.random():
+            owner._on_device(training=False)
+            self.pace = owner._open(self.shape, len(self.units))
         net = self._net(len(self.units))
-        if self.flat.device.type == "cpu" and self.owner.device.type == "cuda":
+        if self.flat.device.type == "cpu" and cuda:
             self._streamed(net, out)
             # The network's activations stay with PyTorch otherwise, while the
             # encoding that runs next needs the card (mri2qmap denoiser.py).
             torch.cuda.empty_cache()
             return
-        owner = self.owner
-        cuda = owner.device.type == "cuda"
         todo = self._full(out)
         at = 0
         while at < len(todo):
-            units = todo[at : at + self.owner._at_once(self.shape)]
-            made = self._attempt(net, units)
-            waits = cuda and torch.cuda.current_stream(owner.device).query()
-            for unit, part in made:
+            units = todo[at : at + owner._at_once(self.shape)]
+            if self.pace:
+                self.pace.start(owner.device)
+            for unit, part in self._attempt(net, units):
                 self._put(unit, part, out)
             at += len(units)
-            if cuda and owner._paced(self.shape, waits, net):
+            if self.pace and self.pace.stop(owner.device, len(units), net):
                 net = self._net(len(todo) - at)
 
     def _full(self, out=None) -> list:
@@ -772,6 +809,8 @@ class _Job:
                 slot["card"][:count].copy_(slot["up"][:count], non_blocking=True)
             compute.wait_stream(copies)
             made = None
+            if self.pace:
+                self.pace.start(device)
             try:
                 with owner._measured(self.shape, count):
                     made = self._through(net, slot["card"][:count], [i for i, _ in taken], self.sigma)  # fmt: skip # noqa: E501
@@ -783,15 +822,14 @@ class _Job:
                 for unit, part in self._attempt(net, taken):
                     self._put(unit, part, out)
             else:
-                # Nothing left to do the moment the launches are over: it waited.
-                waits = compute.query()
                 slot["down"][:count].copy_(made, non_blocking=True)
                 slot["done"] = compute.record_event()
                 slot["units"] = taken
-                if owner._paced(self.shape, waits, net):
-                    net = self._net(len(self.units) - turn * size)
             del made
             turn += 1
+            if self.pace and self.pace.stop(device, count, net):
+                compute.synchronize()  # nothing in flight uses what is dropped
+                net = self._net(len(self.units))
         for slot in slots:
             settle(slot)
 
@@ -850,23 +888,88 @@ class _Job:
         return dx, dsigma, totals
 
 
+@dataclasses.dataclass(frozen=True)
+class _Way:
+    """How passes are run: patches in one, from a CUDA graph, channels last."""
+
+    batch: int = 1
+    graph: bool = False
+    last: bool = False
+
+
 class _Pace:
-    """What is known about passes of one shape: how many patches they have, whether
-    they come from a CUDA graph, and whether the card still waits for them."""
+    """Finds the fastest way to run passes over patches of one shape, by timing the
+    passes that are needed anyway: one change at a time, kept if it was worth it."""
 
-    def __init__(self) -> None:
-        self.batch, self.graph, self.can_record = 1, False, True
-        self._passes = self._waits = 0
+    LONG = 6  # passes in a call from which they are timed together, as they overlap
+    SETTLE = 2  # passes before a clock starts: kernels load, libraries set up
+    GAIN = {"last": 1.0, "graph": 1.1, "batch": 1.1}  # less memory, more, more
 
-    def waited(self, waits: bool) -> bool:
-        """Whether the card has waited twice in a row.  The first two passes do not
-        count: kernels are loaded, and libraries set themselves up."""
-        self._passes += 1
-        self._waits = self._waits + 1 if waits and self._passes > 2 else 0
-        if self._waits < 2:
+    def __init__(self, kinds: Sequence[str], last: bool = False) -> None:
+        self.kinds = list(kinds)
+        self.now = self.best = _Way(last=last)
+        self.rate = None  # patches per second, the best way
+        self.long, self.possible = False, lambda way: True
+        self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
+
+    # Only the clock touches the card, and only until the best way is known.
+    @staticmethod
+    def _clock(device) -> float:
+        torch.cuda.current_stream(device).synchronize()
+        return time.perf_counter()
+
+    def start(self, device) -> None:
+        if self.kinds and not self.long and self.passes >= self.SETTLE:
+            self._since = self._clock(device)
+
+    def stop(self, device, patches: int, net=None) -> bool:
+        """After a pass: true if the next is to be run in another way."""
+        if not self.kinds:
             return False
-        self._passes = self._waits = 0  # what is tried next starts afresh
-        return True
+        if isinstance(net, _Graphed) and net.failed:
+            return self._judge(0.0)
+        if patches != self.now.batch:
+            self.passes = 0  # the last ones of a call, or too little memory
+            return False
+        self.passes += 1
+        if self.long:
+            if self.passes == self.SETTLE:
+                self._since = self._clock(device)
+            if self.passes < self.LONG:
+                return False
+            took = self._clock(device) - self._since
+            return self._judge((self.LONG - self.SETTLE) * patches / took)
+        if self.passes > self.SETTLE:
+            self._times.append(self._clock(device) - self._since)
+        if len(self._times) < 3:
+            return False
+        return self._judge(patches / min(self._times))
+
+    def _judge(self, rate: float) -> bool:
+        """What was tried ran at ``rate``: keep it or not, and try the next."""
+        was = self.now
+        if self.rate is None:
+            self.best, self.rate = self.now, rate
+        elif rate > self.GAIN[self.kinds[0]] * self.rate:
+            self.best, self.rate = self.now, rate
+            if self.kinds[0] != "batch":
+                self.kinds.pop(0)
+        else:
+            self.kinds.pop(0)
+        while self.kinds:
+            change = {
+                "last": {"last": True},
+                "graph": {"graph": True},
+                "batch": {"batch": 2 * self.best.batch},
+            }[self.kinds[0]]
+            self.now = dataclasses.replace(self.best, **change)
+            if self.possible(self.now):
+                break
+            self.kinds.pop(0)
+        else:
+            self.now = self.best
+        self.passes, self._times = 0, []
+        return self.now != was
 
 
 class _Graphed:

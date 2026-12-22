@@ -577,12 +577,10 @@ class SmoothPrior(Prior):
         extent = x.shape[-self.spatial :]
         if not hasattr(self.net, "slab_bytes"):
             return [(0, extent[0])]
-        settings = _stream._SETTINGS.get()
-        free = _stream.free_memory(_stream._device(device)) * (1 - settings.headroom)
-        solve = _stream._SOLVE.get()
-        if solve is not None and solve.device == _stream._device(device):
-            free = min(free, solve.free * (1 - settings.headroom) - solve.state)
-        fit = int(free / self.net.slab_bytes(math.prod(extent[1:])))
+        fit = int(
+            _stream.budget(_stream._device(device))
+            / self.net.slab_bytes(math.prod(extent[1:]))
+        )
         thick = max(fit - 2 * 2 * self.net.reach, 1)
         parts = -(-extent[0] // thick)
         thick = -(-extent[0] // parts)

@@ -4,6 +4,7 @@ import mrlang as mr
 import pytest
 import torch
 
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 DEVICES = [
     "cpu",
     pytest.param(
@@ -11,6 +12,12 @@ DEVICES = [
         marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA"),
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _exact_convolutions(monkeypatch):
+    """cuDNN rounds float32 convolutions to TF32 (three digits) by default."""
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
 
 
 def rel(a, b):
@@ -97,6 +104,27 @@ def test_wcrr_energy_and_gradient(device):
 
 
 RAMP = (1.089067, 0.2647873)
+
+
+@CUDA
+@pytest.mark.parametrize("sigma", [0.03, torch.tensor([0.03, 0.07])])
+def test_the_kernel_for_few_channels_is_the_convolutions(sigma, monkeypatch):
+    net = mr.nets.WCRR.pretrained().cuda()
+    x = 0.3 * torch.randn(2, 2, 17, 13, 21, device="cuda")
+    assert net._compiled(x)
+    fast = (
+        *net.both(x, sigma, slice(3, 9)),
+        net.energy(x, sigma),
+        net.gradient(x, sigma),
+    )
+    monkeypatch.setattr(net, "_compiled", lambda x: False)
+    slow = (
+        *net.both(x, sigma, slice(3, 9)),
+        net.energy(x, sigma),
+        net.gradient(x, sigma),
+    )
+    for a, b in zip(fast, slow, strict=True):
+        assert rel(a, b) < 1e-5
 
 
 def test_wcrr_in_slabs_is_the_same(monkeypatch):

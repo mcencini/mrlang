@@ -6,12 +6,15 @@ doi:10.1002/mrm.70632), with its parameter names and its weights.  Different her
 
 - filters are rotated, not the image, so nothing the size of the volume is copied;
 - a volume goes through in slabs that give the same numbers as the whole;
+- on a card, a kernel for so few channels takes the place of PyTorch's convolutions
+  where nothing is recorded (runtime/cuda/potential.cuh);
 - the energy is divided by the four orientations, as the gradient is (the original
   leaves that out where it returns both at once).
 """
 
 from __future__ import annotations
 
+import ctypes
 import math
 import pathlib
 from collections.abc import Sequence
@@ -20,6 +23,9 @@ import torch
 import torch.nn.functional as F
 import torch.nn.utils.parametrize as parametrize
 from torch import nn
+
+from ._networks import _check, _stream
+from ._runtime import network_library
 
 __all__ = ["WCRR"]
 
@@ -102,6 +108,7 @@ class WCRR(nn.Module):
         self.weak_convexity, self.rotations = float(weak_convexity), bool(rotations)
         self.reach = (kernel // 2) * len(self.filters)  # of the filters together
         self._pad = kernel // 2
+        self._made = None
 
     @classmethod
     def pretrained(cls) -> WCRR:
@@ -162,6 +169,8 @@ class WCRR(nn.Module):
         beta, scale = self._levels(x, sigma)
         weak, total, slope = self.weak_convexity, 0.0, 0.0
         turns = len(_TURNS) if self.rotations else 1
+        if self._compiled(x):
+            return self._run_compiled(x, beta, scale, energy, gradient, inside)
         for weights in self._oriented():
             g = self._forth(x, weights) * scale
             if energy:
@@ -174,9 +183,91 @@ class WCRR(nn.Module):
                 slope = slope + self._back(g, weights) / turns
         return total, slope
 
+    # --- on a card, with nothing recorded ----------------------------------------
+
+    def _compiled(self, x) -> bool:
+        if not x.is_cuda or x.dtype != torch.float32 or self._pad != 1:
+            return False
+        held = (x, *self.parameters())
+        if torch.is_grad_enabled() and any(t.requires_grad for t in held):
+            return False
+        pairs = [(f.in_channels, f.out_channels) for f in self.filters]
+        return (
+            pairs == [(2, 4), (4, 8), (8, 16)] and network_library("cuda") is not None
+        )
+
+    def _tables(self):
+        """The filters of every orientation and their adjoints, as the kernel reads
+        them: neighbour, channel in, channel out."""
+
+        def table(w):  # (out, in, z, y, x)
+            w = F.pad(w, (0,) * 9 + (-w.shape[0] % 4,))
+            return w.permute(2, 3, 4, 1, 0).contiguous()
+
+        key = [(id(p), p._version, p.data_ptr()) for p in self.parameters()]
+        if self._made is None or self._made[0] != key:
+            tables = []
+            for weights in self._oriented():
+                back = [w.transpose(0, 1).flip(2, 3, 4) for w in reversed(weights)]
+                tables.append([table(w) for w in (*weights, *back)])
+            self._made = key, tables
+        return self._made[1]
+
+    def __getstate__(self):  # a copy has its own
+        return {**self.__dict__, "_made": None}
+
+    def _run_compiled(self, x, beta, scale, energy, gradient, inside):
+        sizes = [2, 4, 8, 16, 8, 4, 2]
+        n, _, *extent = x.shape
+        run = network_library("cuda").mrlang_cuda_filter3
+        weak = torch.tensor([self.weak_convexity], device=x.device)
+        tables = self._tables()
+        share = 1.0 / len(tables)
+        total = x.new_zeros(n, dtype=torch.float64) if energy else 0.0
+        slope = torch.empty_like(x) if gradient else 0.0
+        steps = 6 if gradient else 3
+        with _stream(x.device) as stream:
+            for k in range(n):
+                settings = torch.cat(
+                    [beta[None], weak, scale[k % len(scale)].flatten()]
+                )
+                first = x[k].movedim(0, -1).contiguous()
+                values = x.new_empty(extent) if energy else None
+                out = x.new_empty(*extent, 2) if gradient else None
+                for turn, filters in enumerate(tables):
+                    a = first
+                    for i in range(steps):
+                        shape = (ctypes.c_int64 * 5)(sizes[i], sizes[i + 1], *extent)
+                        middle, last = i == 2, i == 5
+                        b = out if last else None
+                        if b is None and (gradient or not middle):
+                            b = x.new_empty(*extent, sizes[i + 1])
+                        _check(
+                            run(
+                                a.data_ptr(),
+                                None if b is None else b.data_ptr(),
+                                filters[i].data_ptr(),
+                                shape,
+                                settings.data_ptr() if middle else None,
+                                values.data_ptr() if middle and energy else None,
+                                share if middle or last else 1.0,
+                                int(turn > 0 and (middle or last)),
+                                stream,
+                            )
+                        )
+                        a = b
+                    del a, b
+                if energy:
+                    total[k] = values[inside].sum(dtype=torch.float64)
+                if gradient:
+                    slope[k] = out.movedim(-1, 0)
+        return total, slope
+
     def slab_bytes(self, area: int) -> int:
         """About what one plane of ``area`` voxels takes on the card."""
         last = self.filters[-1].out_channels
+        if self._compiled(self.beta.detach().new_empty(0)):
+            return 4 * area * 34
         return 4 * area * (4 * last + 8 * self.filters[0].in_channels)
 
     def extra_repr(self) -> str:

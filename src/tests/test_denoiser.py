@@ -618,24 +618,32 @@ def test_against_bartorch(scale):
 # --- how passes are launched -------------------------------------------------------
 
 
-def test_more_patches_and_graphs_only_where_the_card_waits():
-    shape = (2, 8, 8, 8)
-    D = mr.Denoiser(nn.Identity(), 8, device="cpu")
-    busy = [D._paced(shape, False, D.net) for _ in range(20)]
-    assert not any(busy) and D._pace[shape].batch == 1 and not D._pace[shape].graph
-    # A single idle pass says nothing, nor do the first two.
-    D = mr.Denoiser(nn.Identity(), 8, device="cpu")
-    waits = [True, True, True, False, True, True]
-    assert [D._paced(shape, w, D.net) for w in waits] == 5 * [False] + [True]
-    assert D._pace[shape].graph and D._pace[shape].batch == 1
-    # Still waiting: more at once, until the most.
-    for _ in range(100):
-        D._paced(shape, True, D.net)
-    assert D._pace[shape].batch == _denoiser._MOST_AT_ONCE
-    # Neither where the caller has decided.
-    D = mr.Denoiser(nn.Identity(), 8, device="cpu", batch=2, graphs=False)
-    assert not any(D._paced(shape, True, D.net) for _ in range(20))
-    assert D._pace[shape].batch == 1 and not D._pace[shape].graph
+def tuned(speed, kinds=("last", "graph", "batch"), possible=None):
+    """What the denoiser settles for, where ``speed(way)`` is what it would measure."""
+    pace, tried = _denoiser._Pace(kinds), []
+    pace.possible = possible or (lambda way: way.batch <= 16)
+    while pace.kinds:
+        tried.append(pace.now)
+        pace._judge(speed(pace.now))
+    return pace.now, tried
+
+
+def test_the_fastest_way_is_kept():
+    Way = _denoiser._Way
+    # A busy card: nothing helps, and each is tried once.
+    way, tried = tuned(lambda way: 50.0)
+    assert way == Way()
+    assert tried == [Way(), Way(last=True), Way(graph=True), Way(2)]
+    # One that waits: 10 ms to launch a pass, or 1 from a graph; 1 ms a patch.
+    way, _ = tuned(lambda w: w.batch / max(w.batch, 1 if w.graph else 10))
+    assert way == Way(1, graph=True)
+    way, _ = tuned(lambda w: w.batch / max(w.batch, 10), ["batch"])
+    assert way == Way(16)
+    way, _ = tuned(lambda w: w.batch, ["batch"], lambda w: w.batch <= 5)
+    assert way == Way(4)
+    # A network that cannot be recorded.
+    way, _ = tuned(lambda w: 0.0 if w.graph else 1.0 + w.last)
+    assert way == Way(last=True)
 
 
 class Host(nn.Module):
@@ -652,7 +660,13 @@ class Host(nn.Module):
 @CUDA
 @pytest.mark.parametrize("home", ["cpu", "cuda"])
 @pytest.mark.parametrize("recordable", [True, False])
-def test_graphs_by_themselves(home, recordable):
+def test_graphs_by_themselves(home, recordable, monkeypatch):
+    judge = _denoiser._Pace._judge  # as if every change were worth it, if possible
+    monkeypatch.setattr(
+        _denoiser._Pace,
+        "_judge",
+        lambda self, rate: judge(self, rate and 2.0 * (self.rate or 1.0)),
+    )
     whole = seeded(Host)
     net = whole if not recordable else whole.net
     x = cplx(48, 40, 40, seed=3).to(home)
@@ -663,13 +677,12 @@ def test_graphs_by_themselves(home, recordable):
         for _ in range(3):
             assert rel(D(x), want) < 1e-5
         (pace,) = D._pace.values()
-        assert pace.graph is recordable and pace.can_record is recordable
-        print(pace.batch, D.plan(x))
+        assert not pace.kinds and pace.now.graph is recordable
+        assert pace.now.batch == _denoiser._MOST_AT_ONCE
         for p in net.parameters():  # a kept graph sees new weights
             p.mul_(1.1)
         want = mr.Denoiser(net, graphs=False, batch=1, **options)(x)
         assert rel(D(x), want) < 1e-5
-        assert (D._recorded is not None) is recordable
         D.release()
         assert D._recorded is None
 

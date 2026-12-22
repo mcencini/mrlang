@@ -219,7 +219,6 @@ def volume():
     for what, options in (
         ("planned", {}),
         ("4 patches per pass", {"batch": 4}),
-        ("planned, channels last", {"channels_last": True}),
         ("patches of 32, planned", {"patch": 32}),
         ("patches of 32, no graphs", {"patch": 32, "graphs": False}),
         ("patches of 16, planned", {"patch": 16}),
