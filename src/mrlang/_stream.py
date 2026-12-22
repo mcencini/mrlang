@@ -32,6 +32,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 import weakref
 
 import torch
@@ -48,6 +49,7 @@ from ._linop import (
     _Compose,
 )
 
+RECHECK = 0.25  # seconds a plan stands before free memory is read again
 HEADROOM = 0.2  # the share of free memory that is never planned for
 #: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
 #: runs in slabs of about SLAB_TARGET even when it would fit whole.  Measured
@@ -466,6 +468,17 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         key = (id(split), input_device, s, lock)
         if key in solve.choices:
             return solve.choices[key]
+    else:
+        # Outside a solve the plan of an operator is kept for a moment:
+        # asking the driver for free memory and working the plan out on
+        # every application cost a 2-D SENSE normal on an RTX 4060 four to
+        # seven times its own 0.3 ms.  A loop of applications reuses it; a
+        # card that fills up meanwhile is seen at the next look.
+        kept_key = ("choice", input_device, s, lock)
+        kept = split.cache.get(kept_key)
+        now = time.monotonic()
+        if kept is not None and now - kept[0] < RECHECK:
+            return kept[1]
     host = [w for w in split.weights() if w.device != device]
     input_on_host = input_device != device and split.sliced
     free = solve.free if solve is not None else free_memory(device)
@@ -529,6 +542,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     )  # fmt: skip
     if solve is not None:
         solve.choices[key] = c
+    else:
+        split.cache[kept_key] = (now, c)
     return c
 
 
