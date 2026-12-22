@@ -1,8 +1,8 @@
 """Build the hand-written modules: the locally-low-rank prior
-(runtime/low_rank.h), wavelets of any size (runtime/wavelet.h) and the solvers
-(runtime/solvers.h).  Each is one small
+(runtime/low_rank.h), wavelets of any size (runtime/wavelet.h), the solvers
+(runtime/solvers.h) and gradient design (runtime/design).  Each is one small
 library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
-for CUDA.
+for CUDA; gradient design runs on the host only.
 
     python tools/build_modules.py [output directory]
 
@@ -20,7 +20,13 @@ import sys
 from build_nufft import ROOT, run
 from mrlang._compile import CPU_LEVELS
 
-MODULES = ("low_rank", "solvers", "wavelet")
+MODULES = ("design", "low_rank", "solvers", "wavelet")
+# Modules with no version for cards.
+HOST_ONLY = ("design",)
+# Modules whose sums are not contracted into fused multiply-adds: the sweep of
+# gradient design decides by comparisons, and gives the same waveform at every
+# instruction level, and as pypulseqpp, only if its arithmetic is the same.
+EXACT = ("design",)
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
@@ -54,7 +60,7 @@ def main() -> None:
             src = ROOT / "runtime" / "cpu" / f"{name}.cpp"
             fast = [
                 "-fopenmp",
-                "-ffp-contract=fast",
+                "-ffp-contract=off" if name in EXACT else "-ffp-contract=fast",
                 "-fno-math-errno",
                 "-Wno-psabi",  # vectors are only passed inside the library
                 f"-march={level}",
@@ -63,7 +69,7 @@ def main() -> None:
             run([cxx, obj, *LINK, "-lm", "-o", tmp])  # no OpenMP runtime: PyTorch's
             obj.unlink()
             finish(tmp, dst)
-        if nvcc:
+        if nvcc and name not in HOST_ONLY:
             toolkit = pathlib.Path(nvcc).resolve().parent.parent
             cudart = next(toolkit.glob("**/libcudart_static.a"))
             dst = out / f"{name}_cuda.so"
