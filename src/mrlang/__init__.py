@@ -33,6 +33,7 @@ from ._algebra import (
 from ._apply import MissingKernel
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
+from ._compass import compass
 from ._compile import CompileError
 from ._encodings import FieldCorrected, Segmented, Sense
 from ._epg import Train
@@ -118,6 +119,7 @@ __all__ = [
     "cg",
     "admm",
     "adam",
+    "compass",
     "fista",
     "ISTBlock",
     "FISTABlock",

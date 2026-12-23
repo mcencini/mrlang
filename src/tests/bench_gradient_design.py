@@ -189,7 +189,8 @@ def lobe_peak(g):
 print(
     f"\nmr.design.lobe, 40 mT/m, 200 T/m/s\n"
     f"{'moments (M0, M1, M2)':28s} {'limits':>9s} {'PNS peak':>9s} {'time':>8s} "
-    f"{'nerves':>9s} {'PNS peak':>9s} {'time':>8s} {'whole slew lowered':>19s}"
+    f"{'nerves':>9s} {'PNS peak':>9s} {'time':>8s} {'slew rule':>9s} {'time':>8s} "
+    f"{'whole slew lowered':>19s}"
 )
 for label, wanted in (
     ("area 1e-5 T/m s", (1e-5,)),
@@ -202,6 +203,9 @@ for label, wanted in (
     limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
     free, free_ms = timed(lambda: mr.design.lobe(wanted, **limits))
     held, held_ms = timed(lambda: mr.design.lobe(wanted, **limits, pns_model=MODEL))
+    rule, rule_ms = timed(
+        lambda: mr.design.lobe(wanted, **limits, pns_model=MODEL, pns_hold="slew")
+    )
     slew, lowered = 200.0, free
     while lobe_peak(lowered) > 90.0 * 1.01:
         slew *= 0.98
@@ -209,5 +213,6 @@ for label, wanted in (
     print(
         f"{label:28s} {len(free) * DT * 1e3:6.2f} ms {lobe_peak(free):7.1f} % {free_ms:5.1f} ms "
         f"{len(held) * DT * 1e3:6.2f} ms {lobe_peak(held):7.1f} % {held_ms:5.1f} ms "
+        f"{len(rule) * DT * 1e3:6.2f} ms {rule_ms:5.1f} ms "
         f"{len(lowered) * DT * 1e3:6.2f} ms at {slew:3.0f} T/m/s"
     )

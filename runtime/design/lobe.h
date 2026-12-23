@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace mrlang_design {
@@ -66,6 +67,9 @@ struct Lobe {
   double slew_window = 1e-3; ///< s before a sample over target that are slowed
   double slew_ease = 0.2e-3;
   int rounds = 8;           ///< solves per duration while the nerve model is held
+  /// Hold the nerve model by cuts (cut_over_target) and not by lowering the
+  /// slew: shorter lobes, and more time to find them.
+  bool cuts = false;
   int iterations = 4000;    ///< steps before a duration is given up
   int64_t longest = 200000; ///< samples
   /// Diffusion encoding, where `b_value` is above zero: the lobe starts
@@ -93,11 +97,36 @@ constexpr double RELAXATION = 1.7;
 /// The most equalities of the least-squares step: three moments and three
 /// eddy-current time constants.
 constexpr size_t ROWS = 6;
+/// Cuts for a nerve model aim this far under the target, so that a waveform
+/// that meets them to the solver's tolerance is under the target itself.
+constexpr double CUT_AIM = 0.995;
+/// How near its limits a waveform is brought while cuts are still added.
+constexpr double COARSE = 1e-3;
+/// Steps a waveform is given to come near its limits after cuts were added,
+/// before the length is given up.
+constexpr int64_t CUT_STEPS = 400;
 /// Diffusion: the pull along the slope of the b-value, as a fraction of the
 /// gradient limit per step, and the gain over 200 steps under which the
 /// b-value counts as having stopped growing.
 constexpr double PULL = 0.05;
 constexpr double GROWTH = 1.002;
+
+/// A dot product in four partial sums, which a compiler may take four at a
+/// time without changing the result (the module is built without
+/// reassociation, so that every instruction level gives the same lobe).
+inline double dot(const double *a, const double *b, size_t n) {
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    s0 += a[i] * b[i];
+    s1 += a[i + 1] * b[i + 1];
+    s2 += a[i + 2] * b[i + 2];
+    s3 += a[i + 3] * b[i + 3];
+  }
+  for (; i < n; ++i)
+    s0 += a[i] * b[i];
+  return (s0 + s1) + (s2 + s3);
+}
 
 /// Whether a waveform of `n` samples exists; its samples in units of the
 /// gradient limit are left in `x`.  The unknowns are the samples; z1 is the
@@ -166,24 +195,59 @@ public:
       rows_.push_back(row);
       wanted_.push_back((lobe.start * weight(0) - lobe.end * weight(n_)) / (grad_ * norm));
     }
-    // The moments as an equality of the least-squares step: H^-1 M^T and the
-    // inverse of M H^-1 M^T.
-    const size_t k = rows_.size();
-    solved_rows_ = rows_;
-    for (auto &row : solved_rows_)
-      solve(row.data());
-    double s[ROWS][ROWS] = {};
-    for (size_t a = 0; a < k; ++a)
-      for (size_t b = 0; b < k; ++b)
-        for (size_t i = 0; i < n_; ++i)
-          s[a][b] += rows_[a][i] * solved_rows_[b][i];
-    independent_ = independent_ && invert(s, k);
+    equalities();
     if (lobe.b_value > 0.0 && independent_)
       start_climb();
   }
 
   /// False where the moments asked for cannot be told apart at this length.
   bool independent() const { return independent_; }
+
+  /// Adds a cut: from now on the waveform also has row . x <= bound, with x
+  /// in units of the gradient limit.  The solver goes on from where it is.
+  void cut(std::vector<double> row, double bound) {
+    double norm = 0.0;
+    for (size_t i = 0; i < n_; ++i) {
+      if (!free_[i])
+        row[i] = 0.0;
+      norm += row[i] * row[i];
+    }
+    norm = std::sqrt(norm);
+    if (!(norm > 0.0))
+      return;
+    for (size_t i = 0; i < n_; ++i)
+      row[i] /= norm;
+    const double now = dot(row.data(), x.data(), n_);
+    bound /= norm;
+    // I + C H^-1 C^T grows by a row and a column, and so does its Cholesky
+    // factor (lower, row after row): the new row is a forward substitution.
+    std::vector<double> solved = row;
+    tridiagonal(solved.data());
+    const size_t k = cut_rows_.size();
+    std::vector<double> last(k + 1);
+    for (size_t a = 0; a < k; ++a) {
+      double v = dot(cut_rows_[a].data(), solved.data(), n_);
+      for (size_t j = 0; j < a; ++j)
+        v -= cut_factor_[a][j] * last[j];
+      last[a] = v / cut_factor_[a][a];
+    }
+    double own = 1.0 + dot(row.data(), solved.data(), n_);
+    for (size_t j = 0; j < k; ++j)
+      own -= last[j] * last[j];
+    last[k] = std::sqrt(own);
+    cut_factor_.push_back(std::move(last));
+    cut_rows_.push_back(std::move(row));
+    cut_solved_.push_back(std::move(solved));
+    cut_bound_.push_back(bound);
+    cut_z_.push_back(std::min(now, bound));
+    cut_u_.push_back(0.0);
+    cut_scratch_.assign(k + 1, 0.0);
+  }
+  /// After cuts were added: the equalities are solved for again.
+  void cut_done() { equalities(); }
+  size_t cuts() const { return cut_rows_.size(); }
+  /// How close to its limits a waveform has to be for run() to end.
+  void tolerance(double t) { tolerance_ = t; }
 
   /// Limits the step into sample `i` (and out of the last, `i` = n).
   std::vector<double> &reach() { return reach_; }
@@ -193,9 +257,11 @@ public:
   /// Runs until a waveform within every limit is found (true), or until the
   /// distance to one stops shrinking or `iterations` steps are done (false).
   /// A later call goes on from where the last one stopped.
-  bool run(int64_t *iterations) {
+  bool run(int64_t *iterations, int64_t at_most = 0) {
     if (!independent_)
       return false;
+    const int64_t budget = at_most > 0 ? std::min<int64_t>(at_most, lobe_.iterations)
+                                       : static_cast<int64_t>(lobe_.iterations);
     double best = 1e300, before = 1e300, reached = 0.0, reached_before = 0.0;
     bool found = false;
     // x: the least-squares step, with the moments exact.
@@ -205,6 +271,11 @@ public:
         rhs_[i] =
             z1_[i] - u1_[i] +
             weight_ * ((z2_[i] - u2_[i] - fixed_[i]) - (z2_[i + 1] - u2_[i + 1] - fixed_[i + 1]));
+      for (size_t a = 0; a < cut_rows_.size(); ++a) {
+        const double towards = cut_z_[a] - cut_u_[a];
+        for (size_t i = 0; i < n_; ++i)
+          rhs_[i] += cut_rows_[a][i] * towards;
+      }
       if (lobe_.b_value > 0.0)
         for (size_t i = 0; i < n_; ++i)
           rhs_[i] = free_[i] ? rhs_[i] + pull_[i] : 0.0;
@@ -244,7 +315,7 @@ public:
         }
         return false;
       }
-      if (worst < TOLERANCE)
+      if (worst < tolerance_)
         return found = true;
       // Where no waveform exists the distance settles above zero.
       best = std::min(best, worst);
@@ -255,8 +326,8 @@ public:
       }
       return false;
     };
-    mrlang::admm(least_squares, settled, RELAXATION, lobe_.iterations, Steps{*this},
-                 Samples{*this});
+    mrlang::admm(least_squares, settled, RELAXATION, budget, Steps{*this},
+                 Samples{*this}, Cuts{*this});
     return found;
   }
 
@@ -289,6 +360,41 @@ private:
     double over(int64_t, double a) const { return std::fabs(a) - 1.0; }
     double project(int64_t, double v) const { return std::min(std::max(v, -1.0), 1.0); }
   };
+
+  /// The cuts, each a half-space.
+  struct Cuts {
+    const Feasibility &p;
+    double *z, *u;
+    int64_t size;
+    explicit Cuts(Feasibility &f)
+        : p(f), z(f.cut_z_.data()), u(f.cut_u_.data()),
+          size(static_cast<int64_t>(f.cut_rows_.size())) {}
+    double at(int64_t i) const {
+      return dot(p.cut_rows_[static_cast<size_t>(i)].data(), p.x.data(), p.n_);
+    }
+    double over(int64_t i, double a) const {
+      const double bound = p.cut_bound_[static_cast<size_t>(i)];
+      return (a - bound) / std::max(std::fabs(bound), 1e-9);
+    }
+    double project(int64_t i, double v) const {
+      return std::min(v, p.cut_bound_[static_cast<size_t>(i)]);
+    }
+  };
+
+  /// The moments and nulled eddy currents as equalities of the least-squares
+  /// step: H^-1 M^T and the inverse of M H^-1 M^T, H with the cuts in it.
+  void equalities() {
+    const size_t k = rows_.size();
+    solved_rows_ = rows_;
+    for (auto &row : solved_rows_)
+      solve(row.data());
+    double s[ROWS][ROWS] = {};
+    for (size_t a = 0; a < k; ++a)
+      for (size_t b = 0; b < k; ++b)
+        for (size_t i = 0; i < n_; ++i)
+          s[a][b] += rows_[a][i] * solved_rows_[b][i];
+    independent_ = independent_ && invert(s, k);
+  }
 
   /// Diffusion: which samples are silent (the refocusing pulse, centred half
   /// way to the echo) and which count as inverted (those after it).
@@ -358,8 +464,33 @@ private:
     return unit * unit * lobe_.dt * sum / 3.0;
   }
 
-  /// Solves (I + weight D^T D) y = b in place.
+  /// Solves (I + weight D^T D + C^T C) y = b in place, C the cuts: the
+  /// tridiagonal part, then the cuts by the Woodbury identity.
   void solve(double *b) const {
+    tridiagonal(b);
+    const size_t k = cut_rows_.size();
+    if (!k)
+      return;
+    std::vector<double> &t = cut_scratch_;
+    for (size_t a = 0; a < k; ++a)
+      t[a] = dot(cut_rows_[a].data(), b, n_);
+    for (size_t a = 0; a < k; ++a) {
+      for (size_t j = 0; j < a; ++j)
+        t[a] -= cut_factor_[a][j] * t[j];
+      t[a] /= cut_factor_[a][a];
+    }
+    for (size_t a = k; a-- > 0;) {
+      for (size_t j = a + 1; j < k; ++j)
+        t[a] -= cut_factor_[j][a] * t[j];
+      t[a] /= cut_factor_[a][a];
+    }
+    for (size_t a = 0; a < k; ++a)
+      for (size_t i = 0; i < n_; ++i)
+        b[i] -= cut_solved_[a][i] * t[a];
+  }
+
+  /// Solves (I + weight D^T D) y = b in place.
+  void tridiagonal(double *b) const {
     b[0] /= pivot_[0];
     for (size_t i = 1; i < n_; ++i)
       b[i] = (b[i] - link_[i] * b[i - 1]) / pivot_[i];
@@ -401,10 +532,13 @@ private:
 
   const Lobe &lobe_;
   size_t n_;
-  double grad_ = 0.0, step_ = 0.0, weight_ = 0.0;
+  double grad_ = 0.0, step_ = 0.0, weight_ = 0.0, tolerance_ = TOLERANCE;
   std::vector<double> reach_, fixed_, z1_, u1_, z2_, u2_, rhs_, upper_, pivot_, link_, sign_;
   std::vector<char> free_;
   std::vector<double> flow_, slope_, pull_;
+  std::vector<std::vector<double>> cut_rows_, cut_solved_, cut_factor_;
+  std::vector<double> cut_bound_, cut_z_, cut_u_;
+  mutable std::vector<double> cut_scratch_;
   std::vector<std::vector<double>> rows_, solved_rows_;
   std::vector<double> wanted_;
   double inverse_[ROWS][ROWS] = {};
@@ -437,6 +571,71 @@ inline std::vector<double> nerve_response(const Lobe &lobe, const std::vector<do
   return r;
 }
 
+/// Cuts for the nerve model at a waveform `g` (T/m): for every stretch of
+/// samples whose response is over the target, one cut at its highest sample,
+/// for the axis that responds most there.  The response of a sample is a
+/// convex function of the waveform (filters, magnitudes and sums with
+/// positive weights), so it is nowhere under its tangent at `g`: asking the
+/// tangent to stay under the target removes `g` and no waveform that passes.
+/// The tangent's slope is the adjoint of pns.h.  Returns how many cuts were
+/// added: none where `g` passes.
+inline int cut_over_target(const Lobe &lobe, const std::vector<double> &g, Feasibility *problem) {
+  const size_t n = g.size();
+  const int64_t count = static_cast<int64_t>(n);
+  const auto played = [&](int axis) { return lobe.axis < 0 || lobe.axis == axis; };
+  std::vector<double> rested(n), r[3], worst(n, 0.0);
+  std::vector<int> on(n, -1);
+  for (size_t i = 0; i < n; ++i)
+    rested[i] = g[i] - lobe.start;
+  lobe.model->axes(lobe.dt, [&](int axis, const auto &m) {
+    if (!played(axis))
+      return;
+    r[axis].resize(n);
+    response(m, rested.data(), count, 1, 1.0 / lobe.dt, r[axis].data(), nullptr);
+    for (size_t i = 0; i < n; ++i)
+      if (r[axis][i] > worst[i]) {
+        worst[i] = r[axis][i];
+        on[i] = axis;
+      }
+  });
+  std::vector<size_t> tops;
+  for (size_t i = 0; i < n;) {
+    if (!(worst[i] > lobe.pns_target)) {
+      ++i;
+      continue;
+    }
+    size_t top = i;
+    for (; i < n && worst[i] > lobe.pns_target; ++i)
+      if (worst[i] > worst[top])
+        top = i;
+    tops.push_back(top);
+  }
+  if (tops.empty())
+    return 0;
+  lobe.model->axes(lobe.dt, [&](int axis, const auto &m) {
+    using Model = std::decay_t<decltype(m)>;
+    std::vector<double> keep, weight(n, 0.0), slope(n);
+    for (const size_t top : tops) {
+      if (on[top] != axis)
+        continue;
+      if (keep.empty()) {
+        keep.resize(n * static_cast<size_t>(kept<Model>()));
+        response(m, rested.data(), count, 1, 1.0 / lobe.dt, nullptr, keep.data());
+      }
+      weight[top] = 1.0;
+      pull(m, rested.data(), weight.data(), keep.data(), count, 1, 1.0 / lobe.dt, slope.data());
+      weight[top] = 0.0;
+      std::vector<double> row(n);
+      for (size_t j = 0; j < n; ++j)
+        row[j] = slope[j] * problem->grad();
+      const double here = dot(slope.data(), g.data(), n);
+      problem->cut(std::move(row), CUT_AIM * lobe.pns_target - worst[top] + here);
+    }
+  });
+  problem->cut_done();
+  return static_cast<int>(tops.size());
+}
+
 /// A waveform of `n` samples that meets the lobe, in T/m, or false.  With a
 /// nerve model the slew limit is lowered over the window before every sample
 /// whose response is over the target, by the ratio it is over by, and eased
@@ -447,14 +646,31 @@ inline bool at_length(const Lobe &lobe, int64_t n, std::vector<double> *g, int64
   const long window = std::max(1L, std::lround(lobe.slew_window / lobe.dt));
   const long width = std::max(1L, std::lround(lobe.slew_ease / lobe.dt));
   const double floor = lobe.slew_floor * problem.step();
+  bool coarse = false;
   for (int round = 0; round < std::max(1, lobe.rounds); ++round) {
-    if (!problem.run(iterations))
+    if (!problem.run(iterations, coarse ? CUT_STEPS : 0))
       return false;
     g->resize(count);
     for (size_t i = 0; i < count; ++i)
       (*g)[i] = problem.x[i] * problem.grad();
     if (!lobe.model)
       return true;
+    if (lobe.cuts) {
+      // While cuts are being added the waveform only has to be near its
+      // limits; one that passes the model is then brought within them, and
+      // read again.
+      if (cut_over_target(lobe, *g, &problem)) {
+        problem.tolerance(COARSE);
+        coarse = true;
+        continue;
+      }
+      // (A diffusion encoding is brought within its limits by its scaling.)
+      if (!coarse || lobe.b_value > 0.0)
+        return true;
+      problem.tolerance(TOLERANCE);
+      coarse = false;
+      continue;
+    }
     const std::vector<double> r = nerve_response(lobe, *g);
     std::vector<double> factor(count, 1.0);
     bool over = false;
@@ -514,7 +730,12 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
     enough = std::min(2 * enough, lobe.longest);
   }
   *g = tried;
-  while (enough - short_of > 1) {
+  // With cuts for a nerve model the length is found to within a hundredth:
+  // the lengths next to the shortest are the costly ones.
+  const auto close = [&] {
+    return lobe.model && lobe.cuts ? std::max<int64_t>(1, enough / 128) : int64_t{1};
+  };
+  while (enough - short_of > close()) {
     const int64_t middle = short_of + (enough - short_of) / 2;
     if (lobe::at_length(lobe, middle, &tried, iterations)) {
       enough = middle;
@@ -527,12 +748,12 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
 }
 
 /// The diffusion encoding of the shortest echo time (`lobe.b_value` above
-/// zero), in T/m.  Under a nerve model the rule of at_length, which slows the
-/// millisecond before a sample over the target, is no match for an encoding
-/// of tens of milliseconds that is over the target at most of its ramps: a
-/// slew limit lowered for the whole encoding can do better.  Both are used:
-/// the rule is tried under the slew limit and under fractions of it, each
-/// only for encodings shorter than the best so far.
+/// zero), in T/m.  Where a nerve model is held by the slew rule of at_length,
+/// which slows the millisecond before a sample over the target, the rule is
+/// no match for an encoding of tens of milliseconds that is over the target
+/// at most of its ramps: a slew limit lowered for the whole encoding can do
+/// better.  Both are used: the rule is tried under the slew limit and under
+/// fractions of it, each only for encodings shorter than the best so far.
 inline bool shortest_encoding(const Lobe &lobe, std::vector<double> *g, int64_t *iterations) {
   *iterations = 0;
   g->clear();
@@ -546,7 +767,8 @@ inline bool shortest_encoding(const Lobe &lobe, std::vector<double> *g, int64_t 
     if (shortest_lobe(tried, &found, &steps) && (g->empty() || found.size() < g->size()))
       *g = found;
     *iterations += steps;
-    if (!lobe.model)
+    // (Cuts hold the model itself: a lower slew limit has nothing to add.)
+    if (!lobe.model || lobe.cuts)
       break;
   }
   return !g->empty();

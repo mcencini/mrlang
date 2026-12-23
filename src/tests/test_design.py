@@ -753,6 +753,82 @@ def test_a_lobe_under_a_nerve_model(model):
         assert peak(on_one, [axis]) <= 0.9 * 1.01 and len(on_one) <= len(held)
 
 
+@pytest.mark.parametrize("model", [EXAMPLE, CHRONAXIE], ids=["safe", "chronaxie"])
+def test_a_nerve_model_held_by_cuts_or_by_the_slew(model):
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT, pns_model=model)
+
+    def peak(g):
+        return max(
+            float(mr.design.pns(on_axis(g, axis), model, DT)[:, axis].max())
+            for axis in range(3)
+        )
+
+    for wanted in [(1e-5,), (1e-5, 0.0), (0.0, 11.74e-9)]:
+        cut = mr.design.lobe(wanted, **limits)
+        slowed = mr.design.lobe(wanted, pns_hold="slew", **limits)
+        # Cuts hold the model itself: under the limit with nothing to spare,
+        # and shorter than slowing the lobe down where it is over.
+        assert 0.89 < peak(cut) <= 0.9
+        assert peak(slowed) <= 0.9 * 1.01
+        assert len(cut) < 0.95 * len(slowed)
+        found = mr.design.moments(on_axis(cut), DT)[:, 0]
+        for order, moment in enumerate(wanted):
+            size = (
+                float((cut.abs() * (torch.arange(len(cut)) * DT) ** order).sum()) * DT
+            )
+            assert abs(float(found[order]) - moment) < 1e-12 * size
+        assert float(cut.abs().max()) <= 40e-3
+        assert float(steps_of(cut).abs().max()) <= 200.0
+    with pytest.raises(ValueError, match='"cuts" or by "slew"'):
+        mr.design.lobe((1e-5,), pns_hold="rule", **limits)
+
+
+@pytest.mark.parametrize("wanted", [(1e-5,), (1e-5, 0.0)])
+def test_a_lobe_under_the_chronaxie_model_is_the_shortest_there_is(wanted):
+    # Under the chronaxie model the response is the magnitude of a linear
+    # filter of the slew, so whether a lobe of a given length exists is a
+    # linear program, which SciPy's HiGHS decides exactly.
+    numpy = pytest.importorskip("numpy")
+    optimize = pytest.importorskip("scipy.optimize")
+    chronaxie, rheobase, alpha = CHRONAXIE
+    g = mr.design.lobe(
+        wanted, max_grad=40e-3, max_slew=200.0, dt=DT, pns_model=CHRONAXIE
+    )
+
+    def exists(n):
+        nodes = numpy.exp(-11.0 + 0.6 * numpy.arange(24)) / chronaxie
+        weight = chronaxie * 0.6 * nodes * numpy.exp(-nodes * chronaxie)
+        weight = weight * (1.0 - numpy.exp(-nodes * DT))
+        lag = numpy.arange(n)[:, None]
+        kernel = (weight * numpy.exp(-nodes * DT) ** lag).sum(1)
+        filtered = numpy.zeros((n, n))
+        for i in range(n):
+            filtered[i, : i + 1] = kernel[i::-1]
+        slew = (numpy.eye(n) - numpy.eye(n, k=-1)) / DT
+        rows = [filtered @ slew * (alpha[axis] / rheobase[axis]) for axis in range(3)]
+        steps = numpy.eye(n + 1, n) - numpy.eye(n + 1, n, -1)
+        response = numpy.vstack(rows)
+        upper = numpy.vstack([steps, -steps, response, -response])
+        bound = [200.0 * DT] * (2 * n + 2) + [0.9] * (6 * n)
+        t = (numpy.arange(n) + 0.5) * DT
+        equal = numpy.array([t**k * DT for k in range(len(wanted))])
+        scale = numpy.abs(equal).max(axis=1)
+        found = optimize.linprog(
+            numpy.zeros(n),
+            A_ub=upper,
+            b_ub=bound,
+            A_eq=equal / scale[:, None],
+            b_eq=numpy.array(wanted) / scale,
+            bounds=[(-40e-3, 40e-3)] * n,
+            method="highs",
+        )
+        return found.status == 0
+
+    # Ours passes the model as the program writes it, and two raster steps
+    # under it no lobe exists (measured: equal to the shortest, or one over).
+    assert exists(len(g)) and not exists(len(g) - 2)
+
+
 def test_what_is_not_a_lobe():
     with pytest.raises(ValueError, match="order 0, 1 and 2"):
         mr.design.lobe((1.0, 0.0, 0.0, 0.0), max_grad=40e-3, max_slew=150.0)
@@ -1863,6 +1939,91 @@ def test_tune_the_phase_increment_of_rf_spoiling():
     far = mr.design.tune(score, start, bounds, starts=6, **settings)
     assert far.score > near.score and far.start > 0
     assert -far.score < 0.5 * -near.score
+
+
+def test_tune_a_whole_number_with_a_flip():
+    # How many echoes after each pulse of a spoiled gradient echo, and the
+    # flip, for the T1 contrast of two tissues per square root of time, over
+    # all echoes together.  Every echo adds signal and lengthens the
+    # repetition; the formula on a grid of flips gives the best count.
+    dead, gap, tissues = 10e-3, 5e-3, ((0.8, 0.03), (1.3, 0.03))
+
+    def score(p):
+        echoes = int(p["echoes"])
+        assert p["echoes"].dtype == torch.int64
+        train = mr.Train().pulse(p["flip"])
+        for _ in range(echoes):
+            train.wait(gap).sample()
+        signal = steady(
+            train.wait(dead).spoil(),
+            [1e3 * t1 for t1, _ in tissues],
+            [1e3 * t2 for _, t2 in tissues],
+        )
+        contrast = (signal[:, 0] - signal[:, 1]).pow(2).sum().sqrt()
+        return contrast / math.sqrt(dead + echoes * gap)
+
+    flips = torch.linspace(0.0, 1.5, 15001, dtype=torch.float64)
+
+    def known(echoes):
+        repetition, total = dead + echoes * gap, 0.0
+        for k in range(1, echoes + 1):
+            apart = 0.0
+            for sign, (t1, t2) in zip((1.0, -1.0), tissues, strict=True):
+                e1 = math.exp(-repetition / t1)
+                height = torch.sin(flips) * (1 - e1) / (1 - e1 * torch.cos(flips))
+                apart = apart + sign * height * math.exp(-k * gap / t2)
+            total = total + apart**2
+        per_time = total.sqrt() / math.sqrt(repetition)
+        return float(per_time.max()), float(flips[per_time.argmax()])
+
+    best_count = max(range(1, 41), key=lambda n: known(n)[0])
+    assert best_count == 20
+    start = {"flip": 0.3, "echoes": 3}
+    bounds = {"flip": (0.0, 1.5), "echoes": (1, 40)}
+    best = mr.design.tune(
+        score, start, bounds, whole=("echoes",), tries=12, patience=20
+    )
+    # The optimum is flat (19 and 21 echoes are 3e-5 under 20).
+    assert abs(int(best.values["echoes"]) - 20) <= 1
+    assert best.values["echoes"].dtype == torch.int64
+    assert best.score == pytest.approx(known(20)[0], rel=5e-5)
+    assert float(best.values["flip"]) == pytest.approx(known(20)[1], abs=5e-3)
+    assert best.improved and best.feasible and 1 < best.tried <= 12
+    # With a limit on the repetition time the count ends against it.
+    held = mr.design.tune(
+        score,
+        start,
+        bounds,
+        whole="echoes",
+        tries=12,
+        patience=20,
+        limits={"time": lambda p: (dead + p["echoes"] * gap) / 62e-3},
+    )
+    assert int(held.values["echoes"]) == 10 and held.feasible
+    assert held.score == pytest.approx(known(10)[0], rel=5e-5)
+    assert held.limits["time"] == pytest.approx(60 / 62)
+
+
+def test_tune_whole_numbers_alone_and_what_is_refused():
+    def score(p):
+        return -float((p["n"] - torch.tensor([3, 11])).pow(2).sum())
+
+    # Few settings: all are tried.
+    start, bounds = {"n": torch.tensor([0, 0])}, {"n": (0, 6)}
+    best = mr.design.tune(score, start, {"n": (0, 6)}, whole=["n"])
+    assert best.values["n"].tolist() == [3, 6] and best.tried == 49
+    assert best.steps == 0 and best.score == -25.0 and best.before == -130.0
+    # Many: searched by steps.
+    best = mr.design.tune(score, start, {"n": (0, 200)}, whole=["n"])
+    assert best.values["n"].tolist() == [3, 11] and best.tried <= 64
+    with pytest.raises(ValueError, match="m is not among"):
+        mr.design.tune(score, start, bounds, whole=["m"])
+    with pytest.raises(ValueError, match="whole numbers"):
+        mr.design.tune(score, {"n": 1.5}, bounds, whole=["n"])
+    with pytest.raises(ValueError, match="whole numbers"):
+        mr.design.tune(score, {"n": 1}, {"n": (0.5, 6)}, whole=["n"])
+    with pytest.raises(ValueError, match="outside of its bounds"):
+        mr.design.tune(score, {"n": 9}, bounds, whole=["n"])
 
 
 def test_what_tune_keeps_and_refuses():
@@ -3073,6 +3234,13 @@ def test_diffusion_encoding_under_a_nerve_model():
     assert max(response(held)) <= 0.8 * 1.01
     assert fast.echo_time < held.echo_time < fast.echo_time + 4e-3
     assert encoding_facts(held, dt, 0)[4] == pytest.approx(1000e6, rel=1e-9)
+    # Cuts hold the model itself, the slew rule only approaches it.
+    assert max(response(held)) <= 0.8
+    slowed = mr.design.diffusion_encoding(
+        1000e6, pns_model=EXAMPLE, pns_limit=0.8, pns_hold="slew", **asked
+    )
+    assert max(response(slowed)) <= 0.8 * 1.01
+    assert held.echo_time < slowed.echo_time
     # On one axis only that axis is held.
     x_only = mr.design.diffusion_encoding(
         1000e6, pns_model=EXAMPLE, pns_limit=0.8, axis=0, **asked

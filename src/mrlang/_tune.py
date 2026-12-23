@@ -7,12 +7,14 @@ repeats forever (``mr.EPGSequence(train, repetitions="auto")``), and returns
 what to raise.  The descent is the shared optimizer, ``mr.adam``; this file
 only gives it the loss: the score, the limits as barriers, and the unknowns
 as fractions of their ranges so that an angle in radians and a time in
-seconds take steps of one size.
+seconds take steps of one size.  Unknowns that are whole numbers (how many
+echoes) are searched by ``mr.compass``, with one descent over the others at
+every point it tries.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import torch
@@ -37,6 +39,8 @@ class Tuned(NamedTuple):
     steps: int
     #: Which start led to them: 0 is the one given.
     start: int = 0
+    #: How many settings of the whole numbers were tried.
+    tried: int = 1
 
 
 def tune(
@@ -53,6 +57,8 @@ def tune(
     starts: int = 1,
     patience: int = 0,
     tol: float = 1e-5,
+    whole: Sequence[str] = (),
+    tries: int = 64,
 ) -> Tuned:
     """Raise ``score`` by the numbers in ``start``, within ``bounds`` and
     ``limits``.
@@ -89,6 +95,18 @@ def tune(
     patience, tol
         With ``patience`` above 0 a descent ends once its best score has not
         risen by more than ``tol`` of the score's size in that many steps.
+    whole : names
+        The numbers in ``start`` that are whole: how many echoes, how many
+        pulses before the first one that is read.  The score gets them as
+        integer tensors (``int(p["echoes"])`` for one), their bounds are both
+        allowed, and no gradient is asked of them.  They are searched by
+        :func:`mrlang.compass`; at every setting it tries, the other numbers
+        are tuned by a descent that starts from the best ones so far.
+    tries : int
+        The most settings of the whole numbers that are tried.  If their
+        bounds hold no more than that, all are tried and the result is the
+        best of them; otherwise the search ends where moving one whole
+        number by one does not help.
 
     Returns
     -------
@@ -107,6 +125,7 @@ def tune(
     >>> best.values["flip"]                    # the Ernst angle
     """
     from ._adam import adam
+    from ._compass import compass
     from .design import _barrier
     from .priors import Box
 
@@ -121,6 +140,27 @@ def tune(
     if starts < 1 or patience < 0:
         raise ValueError("starts is at least 1 and patience not negative")
     limits = dict(limits or {})
+    whole = [whole] if isinstance(whole, str) else list(whole)
+    unknown = [name for name in whole if name not in names]
+    if unknown:
+        raise ValueError(f"{', '.join(unknown)} is not among the numbers to tune")
+    # The whole numbers, all in one flat list for the search.
+    counted, counts, fewest, most = [], [], [], []
+    for name in whole:
+        value = torch.as_tensor(start[name], dtype=torch.float64)
+        low, high = (
+            torch.as_tensor(b, dtype=torch.float64).expand_as(value)
+            for b in bounds[name]
+        )
+        if any(bool((v != v.round()).any()) for v in (value, low, high)):
+            raise ValueError(f"{name} and its bounds are whole numbers")
+        if not bool(((value >= low) & (value <= high)).all()):
+            raise ValueError(f"{name} starts outside of its bounds")
+        counted.append((name, value.shape, value.numel()))
+        counts += [int(v) for v in value.reshape(-1)]
+        fewest += [int(v) for v in low.reshape(-1)]
+        most += [int(v) for v in high.reshape(-1)]
+    names = [name for name in names if name not in whole]
 
     first, lows, spans = [], [], []
     for name in names:
@@ -139,11 +179,17 @@ def tune(
         lows.append(low)
         spans.append(high - low)
 
-    def numbers(fractions) -> dict[str, torch.Tensor]:
-        return {
+    def numbers(fractions, setting=None) -> dict[str, torch.Tensor]:
+        values = {
             name: low + span * u
             for name, low, span, u in zip(names, lows, spans, fractions, strict=True)
         }
+        at = 0
+        for name, shape, size in counted:
+            piece = (counts if setting is None else setting)[at : at + size]
+            values[name] = torch.tensor(piece, dtype=torch.int64).reshape(shape)
+            at += size
+        return {name: values[name] for name in start}
 
     def measured(values) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         reached = torch.as_tensor(score(values))
@@ -161,40 +207,60 @@ def tune(
     with torch.no_grad():
         reached, held = measured(numbers(first))
     before, size = float(reached), max(abs(float(reached)), 1e-30)
-    best = {
-        "score": before if within(held) else -float("inf"),
-        "fractions": [u.clone() for u in first],
-        "feasible": within(held),
-        "start": 0,
-    }
-    seen: dict = {}
+    seen: dict = {"steps": 0}
 
-    def loss(fractions):
-        reached, held = measured(numbers(fractions))
-        seen["now"] = (float(reached.detach()), within(held))
-        # The barriers weigh less from step to step, as on the path of an
-        # interior-point method, so the iterates end against the limits that
-        # bind instead of at a distance the weight decides.
-        weight = limit_weight * loosen ** (seen["step"] / max(int(iters) - 1, 1))
-        seen["step"] += 1
-        value = -reached / size
-        for h in held.values():
-            value = value + weight * _barrier(h, barrier).mean()
-        return value
+    def descend(setting, points) -> dict:
+        """The best of the descents from ``points`` at one setting of the
+        whole numbers, and of the first point itself."""
+        with torch.no_grad():
+            reached, held = measured(numbers(points[0], setting))
+        best = {
+            "score": float(reached) if within(held) else -float("inf"),
+            "fractions": [u.clone() for u in points[0]],
+            "feasible": within(held),
+            "start": 0,
+            "setting": setting,
+        }
 
-    def keep_best(step_, fractions, __):
-        reached, feasible = seen["now"]
-        if feasible and reached > best["score"]:
-            best["score"], best["feasible"] = reached, True
-            best["fractions"] = [u.detach().clone() for u in fractions]
-            best["start"] = seen["start"]
-        if feasible and reached > seen["risen"] + tol * size:
-            seen["risen"], seen["at"] = reached, step_
-        return bool(patience) and step_ - seen["at"] >= patience
+        def loss(fractions):
+            reached, held = measured(numbers(fractions, setting))
+            seen["now"] = (float(reached.detach()), within(held))
+            # The barriers weigh less from step to step, as on the path of an
+            # interior-point method, so the iterates end against the limits
+            # that bind instead of at a distance the weight decides.
+            weight = limit_weight * loosen ** (seen["step"] / max(int(iters) - 1, 1))
+            seen["step"] += 1
+            value = -reached / size
+            for h in held.values():
+                value = value + weight * _barrier(h, barrier).mean()
+            return value
+
+        def keep_best(step_, fractions, __):
+            reached, feasible = seen["now"]
+            if feasible and reached > best["score"]:
+                best["score"], best["feasible"] = reached, True
+                best["fractions"] = [u.detach().clone() for u in fractions]
+                best["start"] = seen["start"]
+            if feasible and reached > seen["risen"] + tol * size:
+                seen["risen"], seen["at"] = reached, step_
+            return bool(patience) and step_ - seen["at"] >= patience
+
+        for index, point in enumerate(points if names else []):
+            seen.update(step=0, start=index, risen=-float("inf"), at=0)
+            adam(
+                loss,
+                point,
+                iters=int(iters),
+                step=float(step),
+                prior=[Box(0.0, 1.0)] * len(names),
+                monitor=keep_best,
+            )
+            seen["steps"] += seen["step"]
+        return best
 
     # The given start, then points spread evenly over the bounds.
     points = [first]
-    if starts > 1:
+    if starts > 1 and names:
         sizes = [u.numel() for u in first]
         engine = torch.quasirandom.SobolEngine(sum(sizes), scramble=False)
         engine.fast_forward(1)  # its first point is the corner at zero
@@ -203,19 +269,22 @@ def tune(
             points.append(
                 [p.reshape(u.shape) for p, u in zip(pieces, first, strict=True)]
             )
-    for index, point in enumerate(points):
-        seen.update(step=0, start=index, risen=-float("inf"), at=0)
-        adam(
-            loss,
-            point,
-            iters=int(iters),
-            step=float(step),
-            prior=[Box(0.0, 1.0)] * len(names),
-            monitor=keep_best,
-        )
-        seen["steps"] = seen.get("steps", 0) + seen["step"]
+    best, tried = descend(counts, points), 1
+    if counts:
+        # Every other setting of the whole numbers starts its descent from
+        # the best numbers found so far.
+        runs = {tuple(counts): best}
 
-    values = {name: v.detach() for name, v in numbers(best["fractions"]).items()}
+        def cost(setting):
+            leader = max(runs.values(), key=lambda run: run["score"])
+            runs[setting] = descend(list(setting), [leader["fractions"]])
+            return -runs[setting]["score"]
+
+        found = compass(cost, counts, fewest, most, evaluations=int(tries))
+        best, tried = runs[found.point], found.evaluations
+
+    chosen = numbers(best["fractions"], best["setting"])
+    values = {name: v.detach() for name, v in chosen.items()}
     with torch.no_grad():
         reached, held = measured(values)
     return Tuned(
@@ -227,4 +296,5 @@ def tune(
         {name: float(h.max()) for name, h in held.items()},
         int(seen["steps"]),
         int(best["start"]),
+        int(tried),
     )

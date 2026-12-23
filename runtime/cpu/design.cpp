@@ -214,7 +214,8 @@ static const char *read_eddies(const double *settings, Lobe *lobe) {
 /// nerve model is read on (0, 1, 2; -1 for the largest of the three), the
 /// nerve target, the solves per duration, the steps per solve, and a number
 /// of samples the lobe is to have exactly (0 for the shortest), then how many
-/// eddy-current time constants are nulled (up to 3) and the constants (s).
+/// eddy-current time constants are nulled (up to 3) and the constants (s),
+/// and whether the nerve model is held by cuts (1) or by the slew rule (0).
 /// `nerve_kind` is -1 for no nerve model.  On success `*result` holds the
 /// waveform in its x column, of `*samples` rows, for mrlang_cpu_design_take,
 /// and `*iterations` the solver's steps over all the durations tried.
@@ -235,6 +236,7 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
   lobe.axis = static_cast<int>(settings[6]);
   lobe.pns_target = settings[7];
   lobe.rounds = static_cast<int>(settings[8]);
+  lobe.cuts = settings[15] != 0.0;
   lobe.iterations = static_cast<int>(settings[9]);
   const int64_t exactly = static_cast<int64_t>(settings[10]);
   if (!(lobe.dt > 0.0) || !(lobe.max_grad > 0.0) || !(lobe.max_slew > 0.0))
@@ -286,7 +288,8 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
 /// read on (0, 1, 2; -1 for the largest of the three), the nerve target, the
 /// solves per duration, the steps per solve, the longest encoding tried (s),
 /// then how many eddy-current time constants are nulled (up to 3) and the
-/// constants (s).  The result is taken as that of mrlang_cpu_design_lobe.
+/// constants (s), and whether the nerve model is held by cuts (1) or by the
+/// slew rule (0).  The result is taken as that of mrlang_cpu_design_lobe.
 MRLANG_EXPORT const char *mrlang_cpu_design_diffusion(const double *settings, int nerve_kind,
                                                       const double *nerve_model, void **result,
                                                       int64_t *samples, int64_t *iterations) {
@@ -306,6 +309,7 @@ MRLANG_EXPORT const char *mrlang_cpu_design_diffusion(const double *settings, in
   lobe.axis = static_cast<int>(settings[9]);
   lobe.pns_target = settings[10];
   lobe.rounds = static_cast<int>(settings[11]);
+  lobe.cuts = settings[18] != 0.0;
   lobe.iterations = static_cast<int>(settings[12]);
   if (!(lobe.dt > 0.0) || !(lobe.max_grad > 0.0) || !(lobe.max_slew > 0.0))
     return "the raster, the gradient limit and the slew limit must be positive";
