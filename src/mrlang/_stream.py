@@ -764,11 +764,20 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
         key = (c.slab, k, device, tuple(id(w) for w in c.host), buffers)
         if key not in split.cache:
 
+            taken = {}
+
             def take(w):
-                for i, h in enumerate(c.host):
-                    if h is w:
-                        return stage_w[buf][i][: b - a]
-                return w[a:b]
+                # One slice for one weight, however many factors hold it
+                # (a map and its adjoint): the slab's kernel is then the
+                # whole operator's, with one operand for both.
+                if id(w) not in taken:
+                    for i, h in enumerate(c.host):
+                        if h is w:
+                            taken[id(w)] = stage_w[buf][i][: b - a]
+                            break
+                    else:
+                        taken[id(w)] = w[a:b]
+                return taken[id(w)]
 
             take.whole = whole
 

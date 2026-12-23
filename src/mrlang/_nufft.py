@@ -166,17 +166,21 @@ def _basis_is_real(basis: torch.Tensor) -> bool:
     bartorch's ``basis_is_real`` (src/csrc/substitute/nufft_finufft.c), with
     its conditions: ``U^H diag(m) U`` is real when ``U`` is, and a basis that
     is real once turned through a single angle is as good, because the angle
-    cancels.  The angle is half the argument of the sum of the squares; what
+    cancels (here: an angle for each sample of the basis, which is all the
+    products need).  The angle is half the argument of the sum of the squares; what
     the turn leaves in the imaginary part is held against single precision
     (100 epsilon), since a basis computed in floats keeps that much there.
     """
     if not basis.is_complex():
         return True
-    host = basis.detach().to("cpu", torch.complex128).reshape(-1)
-    squares = (host * host).sum()
+    # The angle may differ from one sample to the next (a phase per frame
+    # common to the coefficients): the function is made of the products
+    # conj(B[a, t]) B[b, t], in which the angle of t cancels all the same.
+    host = basis.detach().to("cpu", torch.complex128).reshape(basis.shape[0], -1)
+    squares = (host * host).sum(0)
     energy = float((host.real**2 + host.imag**2).sum())
-    size = abs(squares)
-    turn = 1.0 if size == 0.0 else (squares / size).sqrt().conj()
+    size = squares.abs()
+    turn = torch.where(size > 0, squares / size.clamp_min(1e-300), 1.0).sqrt().conj()
     left = float(((host * turn).imag ** 2).sum())
     noise = 100.0 * torch.finfo(torch.float32).eps
     return energy == 0.0 or left <= noise * noise * energy
@@ -189,6 +193,95 @@ class _Ramp(Diagonal):
     def __init__(self, ramp: torch.Tensor, shape: Sequence[int]) -> None:
         self._shared = tuple(range(1, ramp.dim()))
         super().__init__(ramp, shape)
+
+
+class _Crossing:
+    """Units of a function kept in host memory, brought to the device one
+    at a time: bartorch's ``psf_host`` and ``psf_slot``
+    (src/csrc/substitute/nufft_finufft.c).  ``host`` holds the units side
+    by side, page-locked where there is a card; ``slots`` are two arrays of
+    one unit each on the device, made once and written into thereafter
+    (``open_slots``); ``issue`` is its ``issue_coset`` and ``walk`` its
+    ``fetch_coset``: the next unit crosses on a stream of its own into the
+    slot the unit before last released, while this one is used, ordered
+    against the kernels by events.  Without such a stream it is an ordinary
+    copy into one slot.
+
+    A unit is one frequency set for the generated set kernels and the two
+    sets of a pair for the pair kernels.  ``state`` is shared by the
+    operators that read the same function.
+    """
+
+    def __init__(self, host: torch.Tensor, device: torch.device, state: dict) -> None:
+        self.host, self.device, self.state = host, device, state
+        st = state
+        if "slots" not in st:
+            from . import _stream
+
+            cuda = device.type == "cuda"
+            two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
+            st["slots"] = [
+                torch.empty(host.shape[1:], dtype=host.dtype, device=device)
+                for _ in range(2 if two and len(host) > 1 else 1)
+            ]
+            st["stream"] = torch.cuda.Stream(device) if two else None
+            st["released"] = [None, None]
+            st["holds"] = [-1, -1]
+            st["reverse"] = False
+
+    @property
+    def slots(self) -> list[torch.Tensor]:
+        return self.state["slots"]
+
+    def walk(self):
+        """The units in turn, as ``(index, slot)``: the slot holds the unit
+        when it is yielded and until the next one is asked for."""
+        st = self.state
+        slots, copies = st["slots"], st["stream"]
+        released, holds = st["released"], st["holds"]
+        host, count, n = self.host, len(self.host), len(slots)
+        ready: list = [None, None]
+        main = None
+        if copies is not None:
+            main = torch.cuda.current_stream(self.device)
+            # Queued work first: see _stream.run, and bartorch's
+            # bartorch_cuda_wait_for_stream (src/csrc/abi/cuda.c).
+            copies.wait_stream(main)
+
+        def issue(i: int) -> None:
+            slot = i % n
+            if holds[slot] == i:
+                return
+            holds[slot] = i
+            if copies is None:
+                slots[slot].copy_(host[i])
+                return
+            with torch.cuda.stream(copies):
+                if released[slot] is not None:
+                    copies.wait_event(released[slot])  # its last reader is done
+                slots[slot].copy_(host[i], non_blocking=True)
+                ready[slot] = torch.cuda.Event()
+                ready[slot].record(copies)
+
+        # Walked back and forth, an application finds the unit it starts
+        # with already in its slot (as the slab walk in _stream.run).
+        order = list(range(count))
+        if st["reverse"]:
+            order.reverse()
+        st["reverse"] = not st["reverse"]
+        for t, i in enumerate(order):
+            slot = i % n
+            issue(i)
+            if n == 2 and t + 1 < count:
+                issue(order[t + 1])  # crosses while unit i is used
+            if ready[slot] is not None:
+                main.wait_event(ready[slot])
+            yield i, slots[slot]
+            if copies is not None:
+                released[slot] = torch.cuda.Event()
+                released[slot].record(main)
+        if copies is not None:
+            copies.synchronize()
 
 
 class _SetWalk(LinearOperator):
@@ -228,25 +321,7 @@ class _SetWalk(LinearOperator):
         )
 
     def _slots(self) -> list[torch.Tensor]:
-        st = self.state
-        if "slots" not in st:
-            from . import _stream
-
-            cuda = self.device.type == "cuda"
-            two = (
-                cuda and _stream._SETTINGS.get().streams != 1 and self.host.is_pinned()
-            )
-            st["slots"] = [
-                torch.empty(
-                    self.host.shape[1:], dtype=self.host.dtype, device=self.device
-                )
-                for _ in range(2 if two and len(self.makers) > 1 else 1)
-            ]
-            st["stream"] = torch.cuda.Stream(self.device) if two else None
-            st["released"] = [None, None]
-            st["holds"] = [-1, -1]
-            st["reverse"] = False
-        return st["slots"]
+        return _Crossing(self.host, self.device, self.state).slots
 
     @property
     def terms(self):
@@ -286,59 +361,16 @@ class _SetWalk(LinearOperator):
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         from ._apply import _run
 
-        terms, st = self.terms, self.state
-        slots, copies = st["slots"], st["stream"]
-        released, holds = st["released"], st["holds"]
-        host, count, n = self.host, len(terms), len(slots)
+        terms = self.terms
         if x.device != self.device:
             raise ValueError(
                 f"this operator was built for {self.device}, the input is on {x.device}"
             )
-        ready: list = [None, None]
-        main = None
-        if copies is not None:
-            main = torch.cuda.current_stream(self.device)
-            # Queued work first: see _stream.run, and bartorch's
-            # bartorch_cuda_wait_for_stream (src/csrc/abi/cuda.c).
-            copies.wait_stream(main)
-
-        def issue(i: int) -> None:
-            slot = i % n
-            if holds[slot] == i:
-                return
-            holds[slot] = i
-            if copies is None:
-                slots[slot].copy_(host[i])
-                return
-            with torch.cuda.stream(copies):
-                if released[slot] is not None:
-                    copies.wait_event(released[slot])  # its last reader is done
-                slots[slot].copy_(host[i], non_blocking=True)
-                ready[slot] = torch.cuda.Event()
-                ready[slot].record(copies)
-
-        # Walked back and forth, an application finds the set it starts
-        # with already in its slot (as the slab walk in _stream.run).
-        order = list(range(count))
-        if st["reverse"]:
-            order.reverse()
-        st["reverse"] = not st["reverse"]
         out = None
-        for t, i in enumerate(order):
-            slot = i % n
-            issue(i)
-            if n == 2 and t + 1 < count:
-                issue(order[t + 1])  # crosses while set i is convolved
-            if ready[slot] is not None:
-                main.wait_event(ready[slot])
+        for i, _ in _Crossing(self.host, self.device, self.state).walk():
             y = _run(terms[i][1], x)
-            if copies is not None:
-                released[slot] = torch.cuda.Event()
-                released[slot].record(main)
             out = y if out is None else out.add_(y)
             del y
-        if copies is not None:
-            copies.synchronize()
         return out
 
 
@@ -474,6 +506,13 @@ class NUFFT(LinearOperator):
         self.toeplitz = toeplitz
         #: Whether the sets' function is streamed from the host: None, on a card.
         self._stream_sets: bool | None = None
+        #: The pair kernels' function in host memory, a pair on the card at a
+        #: time: None lets its size decide, True and False force it.
+        self._stream_pairs: bool | None = None
+        #: The zero-filled convolution with its leading axes split by
+        #: parity: 0 is every set at once, 3 the eight sets, 1 and 2 units
+        #: of four and of two sets whose shared axes are zero-filled.
+        self._splits = 0
         self.tolerance, self.upsampling = tolerance, upsampling
         self.adjoint = False
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
@@ -586,6 +625,8 @@ class NUFFT(LinearOperator):
             self.storage,
             self.compress,
             self._stream_sets,
+            self._stream_pairs,
+            self._splits,
             self._scale,
             repr(_stream._SETTINGS.get()),
         )
@@ -706,7 +747,7 @@ class NUFFT(LinearOperator):
             streamed = device.type == "cuda" and len(every) > 1 and held > (16 << 20)
         # bartorch's pair kernels, where asked for and where they exist: a
         # real function on a cubic grid they were compiled for.
-        paired = False
+        paired = pairs_on_host = False
         if self.toeplitz == "pairs" or (
             self.toeplitz is True and device.type == "cuda"
         ):
@@ -725,15 +766,31 @@ class NUFFT(LinearOperator):
                     "axes off the grid, and a cubic size and a number of "
                     "coefficients paired_cuda.so was built for"
                 )
-            if paired and self.toeplitz is True:
-                # By default only while the eight sets, which these kernels
-                # keep on the card, take at most half of the budget.
-                # RTX 4060, 192^3: 4 coils 72 ms against 247 ms for the
-                # generated set kernels, same result to 5e-7; 4 coefficients
-                # (2160 MiB of function) 62 ms against 234 ms.
+            if paired:
+                # As in bartorch (nufft_finufft.c: psf_host, unit 2, to_bf16):
+                # the function stays in page-locked host memory in bfloat16
+                # and a pair of sets at a time is on the card, in two slots.
+                # Only a function of a few MiB is resident whole.
                 entries = count * (count + 1) // 2
-                size = 2 if self.storage is torch.bfloat16 else 4
-                need = size * 8 * entries * math.prod(self.spatial)
+                function_bytes = 4 * 8 * entries * math.prod(self.spatial)
+                pairs_on_host = (
+                    function_bytes > (16 << 20)
+                    if self._stream_pairs is None
+                    else bool(self._stream_pairs)
+                )
+                self._pairs_kept = self.storage or (
+                    torch.bfloat16 if pairs_on_host else None
+                )
+            if paired and self.toeplitz is True:
+                # By default only while what these kernels hold on the card
+                # (two slots of a pair, or all eight sets of a small
+                # function) takes at most half of the budget.
+                # RTX 4060, 192^3, everything resident: 4 coils 72 ms
+                # against 247 ms for the generated set kernels, same result
+                # to 5e-7; 4 coefficients 62 ms against 234 ms.
+                size = 2 if self._pairs_kept is torch.bfloat16 else 4
+                sets_held = 4 if pairs_on_host else 8
+                need = size * sets_held * entries * math.prod(self.spatial)
                 settings = _stream._SETTINGS.get()
                 budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
                 if settings.budget is not None:
@@ -838,9 +895,16 @@ class NUFFT(LinearOperator):
                     finally:
                         self.toeplitz = True
             if paired:
+                kept = self._pairs_kept
+                if pairs_on_host:
+                    held = on_host((1,), kept or torch.float32)
+                    for i, bits in enumerate(every):
+                        held[i, 0] = restricted(T, bits)
+                    del T
+                    return _paired.Pairs(self.ishape, held, device=device)
                 held = torch.stack([restricted(T, bits) for bits in every])[:, None]
-                if self.storage is not None:
-                    held = held.to(self.storage)
+                if kept is not None:
+                    held = held.to(kept)
                 return _paired.Pairs(self.ishape, held.contiguous())
             for bits in every:
                 K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
@@ -889,6 +953,9 @@ class NUFFT(LinearOperator):
                     kept or (torch.float32 if real else torch.complex64),
                     tail,
                 )
+            elif paired and pairs_on_host:
+                kept = self._pairs_kept
+                parts = on_host((count * (count + 1) // 2,), kept or torch.float32)
             elif paired:
                 # Made in place in the type it is kept in: no second copy
                 # while the sets are gathered or narrowed to bfloat16.
@@ -934,7 +1001,7 @@ class NUFFT(LinearOperator):
                 walk.state["why"] = why
                 return walk
             if paired:
-                return _paired.Pairs(self.ishape, parts)
+                return _paired.Pairs(self.ishape, parts, device=device)
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
                     part,
@@ -1036,7 +1103,7 @@ class NUFFT(LinearOperator):
         # is no more than the streamed sets hold, or is free within the
         # budget (which leaves the headroom alone).
         rank = 1 if self.basis is None else int(self.basis.shape[0])
-        real = self.basis is None or not self.basis.is_complex()
+        real = self.basis is None or _basis_is_real(self.basis)
         s = _stream._SETTINGS.get()
         budget = s.budget
         if budget is None:
@@ -1049,7 +1116,7 @@ class NUFFT(LinearOperator):
             self.toeplitz is True
             and self.traj.device.type == "cpu"
             and len(self.spatial) == 3
-            and self.basis is None
+            and not getattr(self, "_sets_only", False)
             and not any(self._whole_axes())
             and self._stream_sets is None
             and cpu_lines() is not None
@@ -1102,6 +1169,14 @@ class NUFFT(LinearOperator):
         device = self.traj.device
         lead = len(self.ishape) - ndim
         long = _line_lengths(self.spatial, device)
+        # Axes split by parity are transformed at twice their length
+        # exactly, so that every second frequency is a transform at the
+        # image's own length.
+        splits = min(int(self._splits), ndim)
+        long = tuple(
+            2 * n if a < splits else p
+            for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
+        )
 
         def function(energy: torch.Tensor) -> torch.Tensor:
             psf = torch.empty(big, dtype=torch.complex64, device=device)
@@ -1118,6 +1193,8 @@ class NUFFT(LinearOperator):
                 psf = h
             return torch.fft.fftn(psf)
 
+        if splits:
+            return self._units(function, energy, long, splits)
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
             middle = Diagonal(
@@ -1154,6 +1231,98 @@ class NUFFT(LinearOperator):
         Z = Pad(self.ishape, full, corner=True)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
         return Z.H @ F.H @ middle @ F @ Z
+
+    def _units(self, function, energy, long, splits: int) -> LinearOperator:
+        """The zero-filled convolution a unit at a time: the frequencies of
+        the first ``splits`` axes taken by parity, each parity a transform
+        at the image's own length of the image under a linear phase (a
+        frequency set along those axes, as BART's and bartorch's), the
+        other axes zero-filled and shared inside the unit.
+
+        bartorch's pair kernels are the case of two split axes
+        (src/csrc/ops/paired.cu: "the two sets that differ only along x
+        share their transforms along z and y"); here it is one product for
+        any number of splits, any size and any rank, and the function is a
+        unit's worth at a time: ``2**splits`` units kept in host memory on a
+        card and brought over through two slots (``_SetWalk``).
+        """
+        ndim = len(self.spatial)
+        device = self.traj.device
+        lead = len(self.ishape) - ndim
+        size = tuple(
+            n if a < splits else p
+            for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
+        )
+        full = (*self.ishape[:lead], *size)
+        every = list(itertools.product((0, 1), repeat=splits))
+        real = self.basis is None or _basis_is_real(self.basis)
+        kept = self.storage if real else None
+        if self.basis is None:
+            entries, pairs = (), [None]
+        else:
+            B = self.basis
+            count = B.shape[0]
+            entries = (count * (count + 1) // 2,)
+            energy = energy.reshape(*B.shape[1:], -1)
+            pairs = [(a, b) for b in range(count) for a in range(b + 1)]
+        host = torch.empty(
+            (len(every), *entries, *size),
+            dtype=kept or (torch.float32 if real else torch.complex64),
+            pin_memory=device.type == "cuda",
+        )
+        for e, pair in enumerate(pairs):
+            if pair is None:
+                t = function(energy)
+            else:
+                a, b = pair
+                w = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
+                t = function(w.to(torch.complex64))
+            # A unitary transform at half the length is 2^(1/2) the larger
+            # one's at the frequencies it has, there and back: a half.
+            t = (t.real if real else t) / len(every)
+            for u, bits in enumerate(every):
+                part = t
+                for axis, bit in enumerate(bits):
+                    part = part.narrow(axis, 0, 2 * self.spatial[axis])
+                    index = torch.arange(bit, part.shape[axis], 2, device=device)
+                    part = part.index_select(axis, index)
+                if pair is None:
+                    host[u] = part
+                else:
+                    host[u, e] = part
+            del t, part
+        Z = Pad(self.ishape, full, corner=True)
+        F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
+
+        def ramps(bits) -> LinearOperator | None:
+            out = None
+            # A ramp along every split axis, of ones for the even
+            # frequencies: one form of kernel for all the units.
+            for axis, bit in enumerate(bits):
+                n = self.spatial[axis]
+                phase = -math.pi * bit * torch.arange(n, device=device) / n
+                ramp = torch.polar(torch.ones(n, device=device), phase)
+                ramp = ramp.reshape(n, *(1,) * (ndim - 1 - axis))
+                R = _Ramp(ramp.to(torch.complex64), self.ishape)
+                out = R if out is None else out @ R
+            return out
+
+        def unit(w, bits) -> LinearOperator:
+            if self.basis is None:
+                K = Diagonal(w, full, storage=kept)
+            else:
+                K = Mix(w, full, axis=lead - 1, storage=kept, packed=True)
+            core = Z.H @ F.H @ K @ F @ Z
+            R = ramps(bits)
+            return core if R is None else R.H @ core @ R
+
+        makers = [lambda w, bits=bits: unit(w, bits) for bits in every]
+        walk = _SetWalk(self.ishape, host, makers, device)
+        walk.state["why"] = (
+            f"{len(every)} units of the grid zero-filled to {long}: the first "
+            f"{splits} axes by parity at the image's length, the others shared"
+        )
+        return walk
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:
         """Pad to the doubled grid, transform, multiply, transform, crop."""

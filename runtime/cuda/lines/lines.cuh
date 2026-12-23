@@ -167,6 +167,13 @@ MRLANG_DEVICE unsigned place(Length l, unsigned e, unsigned centred)
 	return centred ? (k + l.P / 2) % l.P : k;
 }
 
+/* The other way about: where the transform leaves the frequency that the
+ * middle reads at place `f` of its function. */
+MRLANG_DEVICE unsigned spot_of(Length l, unsigned f, unsigned centred)
+{
+	return spot(l, centred ? (f + l.P / 2) % l.P : f);
+}
+
 MRLANG_DEVICE size_t natural(const Outer& o, size_t row)
 {
 	if (0 == o.count)	/* one axis: the line is the whole of it */
@@ -264,9 +271,10 @@ MRLANG_DEVICE void row_block(size_t rows, Length l, const cplx* table, const Op&
 
 		for (unsigned j = tid; j < P; j += nthreads) {
 
-			const unsigned from = fwd ? j : order(l, j);
+			/* j runs through the data as it lies in memory. */
+			const unsigned at = fwd ? j : spot(l, j);
 
-			tile[(size_t)j * Q + c] = live ? signed_at(op.load(row * P + from), from, centred) : czero();
+			tile[(size_t)at * Q + c] = live ? signed_at(op.load(row * P + j), j, centred) : czero();
 		}
 	}
 
@@ -286,9 +294,9 @@ MRLANG_DEVICE void row_block(size_t rows, Length l, const cplx* table, const Op&
 
 		for (unsigned j = tid; j < P; j += nthreads) {
 
-			const unsigned to = fwd ? order(l, j) : j;
+			const unsigned at = fwd ? spot(l, j) : j;
 
-			op.store(row * P + to, signed_at(tile[(size_t)j * Q + c], to, centred));
+			op.store(row * P + j, signed_at(tile[(size_t)at * Q + c], j, centred));
 		}
 	}
 }
@@ -329,8 +337,13 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, Length l, const 
 
 		const size_t g0 = natural(outer, row) * P;
 
-		for (unsigned e = tid; e < P; e += nthreads)
-			tile[(size_t)e * Q + c] = op.mid(g0 + place(l, e, outer.centred), tile[(size_t)e * Q + c]);
+		/* f runs through the function as it lies in memory. */
+		for (unsigned f = tid; f < P; f += nthreads) {
+
+			const unsigned e = spot_of(l, f, outer.centred);
+
+			tile[(size_t)e * Q + c] = op.mid(g0 + f, tile[(size_t)e * Q + c]);
+		}
 	}
 
 	MRLANG_SYNC();
@@ -364,8 +377,12 @@ MRLANG_DEVICE void whole_block(size_t n, Length l, unsigned centred, const cplx*
 	MRLANG_SYNC();
 	forward(tile, Q, 1, l, smem, filled, tid, nthreads);
 
-	for (unsigned e = tid; e < P; e += nthreads)
-		tile[(size_t)e * Q] = op.mid(place(l, e, centred), tile[(size_t)e * Q]);
+	for (unsigned f = tid; f < P; f += nthreads) {
+
+		const unsigned e = spot_of(l, f, centred);
+
+		tile[(size_t)e * Q] = op.mid(f, tile[(size_t)e * Q]);
+	}
 
 	MRLANG_SYNC();
 	inverse(tile, Q, 1, l, smem, filled, tid, nthreads);
@@ -400,14 +417,16 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 
 	const size_t g0 = natural(outer, row) * P;
 
-	for (unsigned e = tid; e < P; e += nthreads) {
+	for (unsigned f = tid; f < P; f += nthreads) {
+
+		const unsigned e = spot_of(l, f, outer.centred);
 
 		cplx v[MRLANG_LINES_MOST];
 
 		for (unsigned c = 0; c < T; c++)
 			v[c] = tile[(size_t)e * Q + c];
 
-		op.mix(g0 + place(l, e, outer.centred), v);
+		op.mix(g0 + f, v);
 
 		for (unsigned c = 0; c < T; c++)
 			tile[(size_t)e * Q + c] = v[c];
@@ -959,6 +978,35 @@ void middle(const Op& op, size_t g, cplx* v, unsigned, long)
 	v[0] = op.mid(g, v[0]);
 }
 
+/* The middle at the places `from` .. `to` of a row, which read the
+ * function from `g` on.  One coefficient: a plain loop. */
+template <class Op>
+auto middle_run(const Op& op, cplx* row, size_t, unsigned, size_t g, unsigned from, unsigned to) -> decltype(op.mid(g, row[0]), void())
+{
+	cplx* restrict_row = row + from;
+	const unsigned n = to - from;
+
+	for (unsigned e = 0; e < n; e++)
+		restrict_row[e] = op.mid(g + e, restrict_row[e]);
+}
+
+template <class Op>
+auto middle_run(const Op& op, cplx* row, size_t S, unsigned count, size_t g, unsigned from, unsigned to) -> decltype(op.mix(g, row), void())
+{
+	for (unsigned e = from; e < to; e++) {
+
+		cplx v[MRLANG_LINES_MOST];
+
+		for (unsigned c = 0; c < count; c++)
+			v[c] = row[c * S + e];
+
+		op.mix(g + (e - from), v);
+
+		for (unsigned c = 0; c < count; c++)
+			row[c * S + e] = v[c];
+	}
+}
+
 template <class Op>
 bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l1, Length l2, unsigned centred, unsigned count, size_t apart, Op op, cudaStream_t)
 {
@@ -999,18 +1047,14 @@ bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l
 				const size_t g1 = (g0 + place(l1, y, centred)) * P2;
 				const size_t at = (size_t)y * P2;
 
-				for (unsigned e = 0; e < P2; e++) {
+				/* The frequencies of a row lie in the function as one
+				 * run, or as two where the transform is centred (the
+				 * function is read half a period on): loops over
+				 * neighbours in memory, which the compiler vectorizes. */
+				const unsigned half = centred ? P2 / 2 : 0;
 
-					cplx v[MRLANG_LINES_MOST];
-
-					for (unsigned c = 0; c < count; c++)
-						v[c] = planes[c * S + at + e];
-
-					middle(op, g1 + place(l2, e, centred), v, count, 0);
-
-					for (unsigned c = 0; c < count; c++)
-						planes[c * S + at + e] = v[c];
-				}
+				middle_run(op, planes.data() + at, S, count, g1 + half, 0, P2 - half);
+				middle_run(op, planes.data() + at, S, count, g1, P2 - half, P2);
 			}
 
 			for (unsigned c = 0; c < count; c++) {
