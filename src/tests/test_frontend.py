@@ -3393,21 +3393,23 @@ def test_one_transform_at_a_time_in_3d_on_a_card():
 
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("complex_basis", [False, True])
-def test_fused_coil_transform_with_a_basis(weighted, complex_basis):
+@pytest.mark.parametrize("coils", [1, 3])
+def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis):
     """The step a card takes for coil maps beside a NUFFT with a basis, here
     over a stand-in for ``run_sense`` made of plain transforms."""
     from mrlang._nufft import _SenseNUFFT
 
     torch.manual_seed(0)
     traj = torch.rand(5, 60, 3) * 8 - 4
-    maps = torch.randn(3, 8, 8, 8, dtype=torch.complex64)
+    maps = torch.randn(coils, 8, 8, 8, dtype=torch.complex64)
     basis = torch.randn(2, 5, dtype=torch.complex64 if complex_basis else torch.float32)
     weights = torch.rand(5, 60) if weighted else None
     A = mr.Sense(maps, traj=traj, basis=basis, weights=weights)
-    nufft, coils = A.factors
+    nufft, C = A.factors
     cuda = torch.device("cuda")
-    steps = _SenseNUFFT.match(coils, nufft, cuda), _SenseNUFFT.match(
-        nufft.H, coils.H, cuda
+    steps = (
+        _SenseNUFFT.match(C, nufft, cuda),
+        _SenseNUFFT.match(nufft.H, C.H, cuda),
     )
     assert all(steps)
     points = nufft._points

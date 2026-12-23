@@ -1943,6 +1943,8 @@ class _SenseNUFFT(LinearOperator):
         if nufft.basis is not None:  # the maps are shared by the coefficients
             image = (nufft.basis.shape[0], *image)
             maps = (*nufft.batch, 1, *nufft.spatial)
+            if nufft.batch == (1,) and w.dim() == len(maps) and 1 in mult._constant:
+                w = w[:, :1]  # one coil: ``Multiply`` repeated it for each
         if (
             mult.pairs
             or w.dtype != torch.complex64
