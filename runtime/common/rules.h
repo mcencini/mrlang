@@ -24,8 +24,28 @@ namespace rules {
 
 enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4 };
 
+/* What a factor does along one axis of its output.  The three first are
+ * the terms of Liberman and Poser (Sci Rep 2019), who describe every
+ * linear layer of a reconstruction axis by axis: fully connected, shared
+ * weights, independent weights.  Everything a rule needs to know about an
+ * axis (may a product run in pieces along it, is a weight stored once for
+ * it, must a pass hold its whole length) is read off these, whatever the
+ * operator is called. */
+enum class Along : int32_t {
+	Same = 0,    /* shared: every place along the axis is treated alike */
+	Each = 1,    /* independent: a weight of its own at every place */
+	Mixes = 2,   /* fully connected: an output place needs the whole axis */
+	Resizes = 3, /* the axis changes length (zero-fill, crop) */
+	Unknown = 4, /* an operator that does not say: nothing may be assumed */
+};
+
 /* One factor of a product, in the order of application. */
 struct Factor {
+	/* One label for each axis of the output, first axis first.  `lead` is
+	 * the output's rank less the input's: +1 for a factor that makes a
+	 * leading axis (coil maps), -1 for one that sums it away. */
+	std::vector<Along> along;
+	int lead = 0;
 	Kind kind = Kind::Other;
 	bool adjoint = false;
 	bool corner = false;  /* Pad: the zeros follow the data */
@@ -253,6 +273,46 @@ struct Lines {
 		return finish();
 	}
 };
+
+/* Along which axes of its output a product can be applied in pieces: an
+ * axis no factor mixes or resizes, back to the input or to the factor
+ * that makes it.  This is the rule behind slabs over coils, frames or
+ * items, read off the labels alone.  `rank`: of the product's output. */
+inline std::vector<bool> separable(const std::vector<Factor>& all, int rank)
+{
+	std::vector<bool> out(rank, false);
+
+	for (int k = 0; k < rank; k++) {
+
+		int a = k;
+		bool ok = true;
+
+		for (int i = (int)all.size() - 1; ok && (i >= 0); i--) {
+
+			const Factor& f = all[i];
+
+			if ((a < 0) || (a >= (int)f.along.size())) {
+
+				ok = false;
+				break;
+			}
+
+			const Along l = f.along[a];
+
+			if ((Along::Mixes == l) || (Along::Resizes == l) || (Along::Unknown == l))
+				ok = false;
+
+			if ((f.lead > 0) && (a < f.lead))
+				break; /* made here: nothing before it has the axis */
+
+			a -= f.lead;
+		}
+
+		out[k] = ok;
+	}
+
+	return out;
+}
 
 /* What a factor became, for whoever asks from outside (Python, a plan's
  * text): its part and, for a part of a stage, which stage. */

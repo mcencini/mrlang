@@ -78,3 +78,58 @@ def test_what_the_rules_refuse():
     ax0, ax1 = mr.FFT(shape, axes=(0,)), mr.FFT(shape, axes=(1,))
     assert parts(ax0 @ w @ ax1) == ("forward", ["transform", "store", "transform"])
     assert parts(ax0.H @ ax1) is None  # directions that differ
+
+
+def labels(f):
+    return [_rules.LABELS[k] for k in _rules.along(f)]
+
+
+def test_every_operator_axis_by_axis():
+    maps = torch.randn(3, 6, 8, 10, dtype=torch.complex64)
+    assert labels(mr.Coils(maps, (6, 8, 10))) == ["each"] * 4
+    # (Multiply copies a weight out along an inner axis of length one, so
+    # "same" is seen along leading axes only, for now.)
+    one = mr.Diagonal(torch.rand(8, 10), (3, 6, 8, 10))
+    assert labels(one) == ["same", "same", "each", "each"]
+    F = mr.FFT((3, 6, 8, 10), axes=(1, 3))
+    assert labels(F) == ["same", "mixes", "same", "mixes"]
+    assert labels(F.H) == labels(F)
+    Z = Pad((3, 6, 8, 10), (3, 6, 8, 20))
+    assert labels(Z) == ["same", "same", "same", "resizes"]
+    M = mr.Mix(torch.randn(4, 2, 6, 8), (2, 6, 8), axis=0)
+    assert labels(M) == ["mixes", "each", "each"]
+    assert labels(mr.Wavelet((16, 16))) == ["unknown"] * 2
+
+
+def test_axes_a_product_can_run_in_pieces_along():
+    maps = torch.randn(3, 6, 8, 10, dtype=torch.complex64)
+    E = mr.Sense(maps, mask=torch.ones(6, 8, 10))
+    # Every coil on its own; no place of k-space without the whole image.
+    assert _rules.separable(E) == (True, False, False, False)
+    assert _rules.separable(E.H) == (False, False, False)
+    frames = mr.FFT((5, 6, 8, 10), axes=(2, 3))
+    assert _rules.separable(frames) == (True, True, False, False)
+    M = mr.Mix(torch.randn(4, 2, 6, 8), (2, 6, 8), axis=0)
+    assert _rules.separable(M) == (False, True, True)
+    psf = mr.wave_psf(20, (6, 8), 4.0, 18000.0, 3, 2.0, 0.1)
+    assert _rules.separable(mr.Wave(maps, 20, psf)) == (True, False, False, False)
+    assert _rules.separable(mr.Wavelet((16, 16))) == (False, False)
+
+
+@pytest.mark.parametrize("coils", [2, 5])
+def test_the_labels_agree_with_the_slab_planner(coils):
+    """Where today's planner (``_stream.find_split``, a method per operator
+    class) splits along a leading axis that reaches the output, the rule
+    that reads the labels allows it too."""
+    from mrlang import _stream
+
+    maps = torch.randn(coils, 8, 12, dtype=torch.complex64)
+    ops = [
+        mr.Sense(maps, mask=torch.ones(8, 12)),
+        mr.FFT((coils, 8, 12), axes=(1, 2)) @ mr.Diagonal(maps, (coils, 8, 12)),
+        mr.Diagonal(maps, (coils, 8, 12)),
+    ]
+    for op in ops:
+        split = _stream.find_split(op)
+        if split is not None and not split.summed:
+            assert _rules.separable(op)[0]

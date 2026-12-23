@@ -134,6 +134,33 @@ wheel (134 KiB), and `mrlang._rules.passes(op)` asks it about a Python
 product. Nothing at run time chooses by it yet: the next steps are the
 catalog look-up by pass, and the normal-operator rewrites written there.
 
+**One description per axis (adopted).** Every factor carries a label for
+each axis of its output, after Liberman and Poser (Sci Rep 2019, "Minimal
+linear networks for MR image reconstruction"), who describe each linear
+layer axis by axis as fully connected, shared or independent:
+
+| Label | Their term | Examples | What a rule may do along the axis |
+| --- | --- | --- | --- |
+| `mixes` | fully connected | a transform's axes, the axis of a basis or of coil compression | a pass must hold the whole axis |
+| `each` | independent | coil maps, a mask, a function, a matrix per place | run in pieces, stream the weight a piece at a time |
+| `same` | shared | a transform along the other axes, a mask without the axis | run in pieces, store the weight once, hoist it out of a loop |
+| `resizes` | | zero-fill, crop | absorbed by the neighbouring pass's load or store |
+| `unknown` | | wavelet, `TorchOp`, anything that does not say | nothing is assumed |
+
+The knowledge was spread over a `_split` method per operator class,
+broadcasting rules, `pointwiseOf` in the compiler and the planner. It is
+now one table (`rules.h`, `Along`; `mrlang._rules.along`), and the first
+rule that reads only labels is there: `separable`, the axes a product can
+be applied in pieces along (no factor mixes or resizes them). It agrees
+with today's slab planner where the axis reaches the output. Next
+consumers, in order: the planner's case of an axis made and summed inside
+a product (coils inside a normal operator), which lets `separable`
+replace `_restrict` and the `_split` methods; the cost model (a `mixes`
+axis sets a pass's working set, the cache term below); hoisting (`same`
+along a loop's axis); the readout rule below. Known loss: `Multiply`
+copies a weight out along an inner axis of length one, so `same` is seen
+on leading axes only; the operators have to keep the broadcast shape.
+
 **What stays in Python:** the classes the user writes (`mr.Sense`,
 `mr.NUFFT`, `@`, `.H`, `.N`, `plan()` as text), which become thin
 descriptions handed to the library; `TorchOp` and user torch functions,
@@ -150,6 +177,20 @@ then each normal-operator rewrite as it is turned from a Python case into
 a rule, never as a translation of the Python case as it stands, so nothing
 is ported twice. Python cases that have no rule yet keep working through
 the same call-back the library uses for `TorchOp`.
+
+## From "Clinically Deployed Distributed MRI Reconstruction"
+
+Anderson, Tamir et al., arXiv 1809.04195, section IV and Algorithm 1:
+the T2 Shuffling normal `S^H F^H Psi F S` optimised by hand on a CPU over
+BART (458 s to 150 s on one node). Each of its steps, as a rule here:
+
+| Their step | In mrlang | Where it goes |
+| --- | --- | --- |
+| The basis moved past `F` and `S`: a K x K matrix per k-space sample, real, half stored | present: `Mix.H @ Diagonal @ Mix` as a packed real triangle (from bartorch) | normal-operator rewrites, to become a rule in `rules.h` |
+| `Psi` does not care about the order of the data, so the data stay transposed between `F` and `F^H` (two of four transposes saved) | on the card: the line kernels leave lines in the transform's order between there and back, the same idea. On the CPU there is nothing to save yet: a library call transforms the whole volume | follows from the CPU schedule below; as a rule: a middle that is `each` along an axis may be read in any order along it |
+| Coils outermost, panels of 10 to 20 rows per thread, maps fused into the row transforms and `Psi` into the transforms back, K intermediates instead of C x K | missing on the CPU. The one CPU trial of shared passes (187 ms against 129 ms for the sets) went through whole-volume transforms, not panels | item 1: `mri-emit-lines` with the host as a target. The host emulation already compiles the same blocks with c++, a tile of rows at a time; it has to be timed against the plain kernels and given threads. Measurable in the cloud; it is also the cache term the CPU cost model lacks (a pass whose working set fits the cache against one that does not) |
+| Fully sampled Cartesian readout: one inverse transform along it before the solve, then independent 2-D problems, several at once with four cores each | missing. `SKIP_CONSTANT_AXES` skips the readout per application, which was slower; this rewrites the whole solve | normal-operator rewrites and `mri.each`: where the mask is `same` along an axis the transform `mixes`, the transform along it moves to the data, the axis becomes separable (`separable` then says so), and the solver runs the pieces side by side. Needs the labels to see `same` along an inner axis. Measurable in the cloud |
+| Locally low rank in one pass over shifted blocks, without shifting the image | present (`runtime/low_rank.h`: blocks start at a cyclic shift) | solver thread; nothing to do |
 
 ## Thresholds that should be a cost model
 
@@ -234,6 +275,14 @@ recorded case.
    segments, items and sets.
 4. **Catalog of passes (item 3)**, once 1 and 3 make it possible.
 5. `mri.each` and loop hoisting; fusing solver updates.
+
+State on 2026-12-23: 1 is done for one transform, a transform and its
+adjoint, and chains (wave), on the card's code and its host emulation; 2
+is reporting; the library of deciding rules exists with the pass split
+and the per-axis labels. Next, both measurable in the cloud: the host as
+a target of the line kernels in panels (1, and the CPU cache term of 2),
+then the readout rule and the first normal-operator rewrites in `rules.h`
+(3).
 
 What needs the card before it can be trusted: every default that picks a
 line kernel, and the device numbers of the cost model.

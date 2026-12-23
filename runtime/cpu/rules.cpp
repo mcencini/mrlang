@@ -59,3 +59,43 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rules(const
 
 	return 1;
 }
+
+/* Along which axes of its output a product can run in pieces.
+ *
+ * `in`: the number of factors and the rank of the product's output, then
+ * for each factor in the order of application: `lead` (its output's rank
+ * less its input's), the rank of its output (at most eight) and eight
+ * labels (rules.h, `Along`), first axis first.
+ * `out`: one value for each axis of the output, 1 where it can.
+ * Returns the number of such axes, or -1 for a description it cannot read.
+ */
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rules_separable(const int64_t* in, int32_t* out)
+{
+	const int count = (int)in[0];
+	const int rank = (int)in[1];
+	std::vector<Factor> all(count);
+
+	for (int i = 0; i < count; i++) {
+
+		const int64_t* f = in + 2 + 10 * i;
+
+		if ((f[1] < 0) || (f[1] > 8))
+			return -1;
+
+		all[i].lead = (int)f[0];
+
+		for (int k = 0; k < f[1]; k++)
+			all[i].along.push_back((Along)f[2 + k]);
+	}
+
+	int64_t found = 0;
+	const std::vector<bool> free = separable(all, rank);
+
+	for (int k = 0; k < rank; k++) {
+
+		out[k] = free[k] ? 1 : 0;
+		found += out[k];
+	}
+
+	return found;
+}

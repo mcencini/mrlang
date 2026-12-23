@@ -84,3 +84,68 @@ def passes(op: LinearOperator) -> Passes | None:
         (PARTS[found[2 + 2 * i]], found[3 + 2 * i]) for i in range(len(factors))
     )
     return Passes(STATES[found[0]], found[1], parts)
+
+
+#: ``Along`` of rules.h: what a factor does along one axis of its output.
+SAME, EACH, MIXES, RESIZES, UNKNOWN = range(5)
+LABELS = ("same", "each", "mixes", "resizes", "unknown")
+
+
+def along(f: LinearOperator) -> tuple[int, ...]:
+    """One label for each axis of ``f``'s output: the whole axis at once
+    (``mixes``), a weight of its own at every place (``each``), or every
+    place alike (``same``).  Liberman and Poser's fully connected,
+    independent and shared, for operators in place of layers.
+
+    Read off what the operator is made of; an operator this does not know
+    says ``unknown`` along every axis, and no rule assumes anything of it.
+    """
+    f, _ = _plain(f)  # an adjoint acts along the same axes
+    rank = max(len(f.oshape), len(f.ishape))
+    if isinstance(f, FFT):
+        return tuple(MIXES if a in f.axes else SAME for a in range(rank))
+    if isinstance(f, Pad):
+        return tuple(
+            RESIZES if a != b else SAME for a, b in zip(f.ishape, f.oshape, strict=True)
+        )
+    if isinstance(f, Mix):
+        varies = _varies(f.weights, rank, skip=1)
+        return tuple(MIXES if a == f.axis else varies[a] for a in range(rank))
+    if isinstance(f, Multiply) and not f.pairs:
+        return _varies(f.weights, rank)
+    return (UNKNOWN,) * rank
+
+
+def _varies(weights, rank: int, skip: int = 0) -> tuple[int, ...]:
+    """``each`` along the axes a weight has more than one value on, aligned
+    at the end as broadcasting aligns them; ``same`` along the others."""
+    from ._linop import resolved
+
+    shape = tuple(resolved(weights).shape)[skip:]
+    shape = (1,) * (rank - len(shape)) + shape[-rank:] if rank else ()
+    return tuple(EACH if n != 1 else SAME for n in shape)
+
+
+def separable(op: LinearOperator) -> tuple[bool, ...] | None:
+    """For each axis of ``op``'s output, whether the product can be applied
+    in pieces along it: no factor mixes or resizes it."""
+    lib = rules_library()
+    if lib is None or not hasattr(lib, "mrlang_cpu_rules_separable"):
+        return None
+    factors = list(reversed(op._factors()))
+    rank = len(op.oshape)
+    words = [len(factors), rank]
+    for f in factors:
+        labels = along(f)
+        if len(labels) > 8:
+            return None
+        if len(f.oshape) < len(labels):  # sums its leading axis away
+            labels = labels[len(labels) - len(f.oshape) :]
+        lead = len(f.oshape) - len(f.ishape)
+        words += [lead, len(labels), *labels, *([0] * (8 - len(labels)))]
+    given = (ctypes.c_int64 * len(words))(*words)
+    found = (ctypes.c_int32 * max(rank, 1))()
+    lib.mrlang_cpu_rules_separable.restype = ctypes.c_int64
+    if lib.mrlang_cpu_rules_separable(given, found) < 0:
+        return None
+    return tuple(bool(found[k]) for k in range(rank))
