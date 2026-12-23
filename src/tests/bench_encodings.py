@@ -28,6 +28,14 @@ CASES = (
 parser = argparse.ArgumentParser()
 parser.add_argument("--case", required=True, choices=CASES)
 parser.add_argument("--only", type=int, default=192)
+parser.add_argument(
+    "--shape",
+    type=int,
+    nargs=3,
+    default=None,
+    help="z y x of the Cartesian, subspace and wave cases, which are often "
+    "far from cubes: few partitions, a long readout",
+)
 parser.add_argument("--coils", type=int, default=8)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--budget", default=None)
@@ -49,6 +57,9 @@ g = torch.Generator().manual_seed(2)
 n, coils, rank, frames = args.only, args.coils, 4, 20
 
 
+nz, ny, nx = args.shape or (n, n, n)
+
+
 def rnd(*shape):
     return torch.randn(*shape, dtype=torch.complex64, generator=g).to(dev)
 
@@ -56,14 +67,14 @@ def rnd(*shape):
 before = card()
 t0 = time.perf_counter()
 if args.case == "cartesian":
-    mask = (torch.rand(n, n, n, generator=g) < 0.3).float().to(dev)
-    E, shape = mr.Sense(rnd(coils, n, n, n), mask=mask), (n, n, n)
+    mask = (torch.rand(nz, ny, nx, generator=g) < 0.3).float().to(dev)
+    E, shape = mr.Sense(rnd(coils, nz, ny, nx), mask=mask), (nz, ny, nx)
 elif args.case == "subspace":
-    mask = (torch.rand(frames, n, n, 1, generator=g) < 0.1).float()
-    mask = mask.expand(frames, n, n, n).contiguous().to(dev)
+    mask = (torch.rand(frames, nz, ny, 1, generator=g) < 0.1).float()
+    mask = mask.expand(frames, nz, ny, nx).contiguous().to(dev)
     basis = torch.randn(rank, frames, generator=g).to(dev)
-    E = mr.Sense(rnd(coils, n, n, n), mask=mask, basis=basis)
-    shape = (rank, n, n, n)
+    E = mr.Sense(rnd(coils, nz, ny, nx), mask=mask, basis=basis)
+    shape = (rank, nz, ny, nx)
 elif args.case == "igrog":
     count = n * n * n // (2 * frames)
     positions = torch.randint(0, n, (frames, count, 3), generator=g).to(dev)
@@ -76,11 +87,12 @@ elif args.case == "cine":
     E = mr.Sense(rnd(coils, m, m), mask=mask, basis=(None,))
     shape = (frames, m, m)
 elif args.case == "wave":
-    readout = 3 * n
-    psf = mr.wave_psf(readout, (n, n), 4.0, 18000.0, 8, 5.0, 0.1).to(dev)
-    mask = (torch.rand(n, n, 1, generator=g) < 0.3).float()
-    mask = mask.expand(n, n, readout).contiguous().to(dev)
-    E, shape = mr.Wave(rnd(coils, n, n, n), readout, psf, mask=mask), (n, n, n)
+    readout = 3 * nx
+    psf = mr.wave_psf(readout, (nz, ny), 4.0, 18000.0, 8, 5.0, 0.1).to(dev)
+    mask = (torch.rand(nz, ny, 1, generator=g) < 0.3).float()
+    mask = mask.expand(nz, ny, readout).contiguous().to(dev)
+    E = mr.Wave(rnd(coils, nz, ny, nx), readout, psf, mask=mask)
+    shape = (nz, ny, nx)
 else:
     spokes, readout = n, n
     angle = torch.rand(spokes, generator=g) * 3.14159
