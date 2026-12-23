@@ -2,7 +2,10 @@
 """Denoisers on a card: fused norms, precision, CUDA graphs, volumes, training.
 
     PYTHONPATH=. python tests/bench_denoiser.py [steps] [nets] [volume] [train] [learned]
+        [--budget 8G]
 
+``--budget``: as on a card with that much memory: what mrlang plans with, and where
+PyTorch stops.
 Every line has the time (median, and the range), the peak of PyTorch's memory above
 what was held before, and all it had taken from the card at that peak: weights, inputs
 and CUDA graphs that are kept included.  With MRI2QMAP naming a checkout's ``src``, the
@@ -284,9 +287,22 @@ def learned():
     n = 192 if CARD else 48
     x = torch.randn(n, n, n, dtype=torch.complex64) * 0.1
     net = mr.nets.WCRR.pretrained()
+    before = mr.nets.WCRR.pretrained()  # the whole volume, PyTorch's convolutions
+    before._compiled, before.planes = lambda x: False, lambda *_: n
+    old = mr.priors.SmoothPrior(before, 0.01, 0.03, device=DEVICE)
     prior = mr.priors.SmoothPrior(net, 0.01, 0.03, device=DEVICE)
     with torch.no_grad():
         show(f"{n}^3 from the host, WCRR, energy and gradient", lambda: prior._both(x))
+        what = f"{n}^3 from the host, WCRR, whole, PyTorch's convolutions"
+        try:
+            show(what, lambda: old._both(x))
+            (e, g), (e2, g2) = prior._both(x), old._both(x)
+            print(
+                f"    apart: gradient {float((g - g2).norm() / g2.norm()):.1e}, "
+                f"energy {float(e / e2 - 1):.1e}"
+            )
+        except torch.OutOfMemoryError:
+            print(f"{what}: does not fit", flush=True)
         near = x.to(DEVICE)
         show(f"{n}^3 on the card, WCRR, energy and gradient", lambda: prior._both(near))
 
@@ -301,7 +317,17 @@ def learned():
 
 if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name() if CARD else "CPU")
-    chosen = sys.argv[1:] or ["steps", "nets", "volume", "train", "learned"]
+    chosen = sys.argv[1:]
+    if "--budget" in chosen:
+        at = chosen.index("--budget")
+        room = float(chosen[at + 1].rstrip("G")) * 2**30
+        del chosen[at : at + 2]
+        mr.memory(budget=int(0.8 * room)).__enter__()
+        if CARD:
+            whole = torch.cuda.get_device_properties(0).total_memory
+            torch.cuda.set_per_process_memory_fraction(min(room / whole, 1.0))
+        print(f"as with {room / 2**30:.0f} GiB")
+    chosen = chosen or ["steps", "nets", "volume", "train", "learned"]
     for part in chosen:
         print(f"--- {part}", flush=True)
         start = time.perf_counter()
