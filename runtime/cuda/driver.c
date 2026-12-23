@@ -43,7 +43,6 @@ __asm__(".symver dlsym,dlsym@GLIBC_2.2.5");
 #endif
 
 typedef void *CUmodule, *CUfunction, *CUstream;
-typedef unsigned long long CUdeviceptr;
 
 static CUresult (*cu_Init)(unsigned);
 CUresult (*mrlang_cu_CtxGetCurrent)(CUcontext *);
@@ -140,6 +139,21 @@ int mrlang_cuda_current_context(CUcontext *ctx) {
     return -1;
   }
   return 0;
+}
+
+void mrlang_cuda_synchronize(void) {
+  if (cu_CtxSynchronize)
+    cu_CtxSynchronize();
+}
+
+CUdeviceptr mrlang_cuda_take(uint64_t size) {
+  CUdeviceptr ptr = 0;
+  return cu_MemAlloc && cu_MemAlloc(&ptr, size) == 0 ? ptr : 0;
+}
+
+void mrlang_cuda_give(CUdeviceptr ptr) {
+  if (ptr)
+    cu_MemFree(ptr);
 }
 
 /* ---- device memory for temporaries -------------------------------------- */

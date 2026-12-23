@@ -9,6 +9,7 @@ import time
 
 import mrlang as mr
 import torch
+from card_memory import peaks
 
 DEVICE = sys.argv[1] if len(sys.argv) > 1 else "cpu"
 
@@ -53,7 +54,7 @@ def main():
         ),
     }.items():
         print(
-            f"{name:36s} {micros(f, 2000 if 'iter' not in name and 'adam' not in name else 200):8.1f} us"
+            f"{name:36s} {micros(f, 2000 if 'iter' not in name and 'adam' not in name else 200):8.1f} us{peaks(f, DEVICE)}"
         )
 
 

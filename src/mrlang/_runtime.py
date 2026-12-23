@@ -86,6 +86,7 @@ def runtime(kind: str) -> ctypes.CDLL:
             _fft.use(lib)
         if kind == "cuda":
             lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
+            lib.mrlang_cuda_fft_held_bytes.restype = ctypes.c_uint64
             for fn in ("launch_count", "allocation_count", "cached_bytes"):
                 getattr(lib, f"mrlang_cuda_{fn}").restype = ctypes.c_uint64
         _RUNTIMES[kind] = lib
@@ -546,21 +547,34 @@ def lines():
 
 
 def release_scratch(device=None) -> int:
-    """Hand back the card memory the line kernels keep between calls (two
-    volumes of the largest size they ran at); they take it again when they
-    next run.  Answers the bytes freed.  The planner calls this before it
-    calls memory short."""
-    lib = lines()
-    if lib is None:
-        return 0
-    held = int(lib.mrlang_lines_held_bytes())
-    if held:
-        import torch
+    """Hand back the card memory kept between calls: the line kernels' two
+    volumes of the largest size they ran at, the cuFFT plans' work areas and
+    the generated kernels' temporaries.  All of it is taken again when next
+    needed.  Answers the bytes freed.  The planner calls this before it calls
+    memory short."""
+    import torch
 
+    freed = 0
+    lib = lines()
+    held = int(lib.mrlang_lines_held_bytes()) if lib is not None else 0
+    if held:
         with torch.cuda.device(device):
             torch.cuda.synchronize()
             lib.mrlang_lines_release()
-    return held
+        freed += held
+    lib = _RUNTIMES.get("cuda")
+    if lib is not None:
+
+        def kept():
+            return lib.mrlang_cuda_fft_held_bytes() + lib.mrlang_cuda_cached_bytes()
+
+        held = kept()
+        if held:
+            with torch.cuda.device(device):
+                lib.mrlang_cuda_fft_release()
+                lib.mrlang_cuda_release_cache()
+            freed += held - kept()
+    return freed
 
 
 def line_length(need: int) -> int:

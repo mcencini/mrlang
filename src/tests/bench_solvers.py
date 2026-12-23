@@ -12,6 +12,7 @@ import time
 
 import mrlang as mr
 import torch
+from card_memory import peak
 from mrlang import _native
 
 DEVICE = sys.argv[1] if len(sys.argv) > 1 else "cpu"
@@ -25,13 +26,12 @@ def cplx(*shape, seed):
 
 
 def timed(f, repeats=7):
-    """Median milliseconds, and MiB allocated beyond what was there."""
+    """Median milliseconds, and MiB taken on the card at the peak,
+    with what PyTorch does not count."""
     f()
     f()
     if CUDA:
         torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        before = torch.cuda.memory_allocated()
     times = []
     for _ in range(repeats):
         start = time.perf_counter()
@@ -39,8 +39,7 @@ def timed(f, repeats=7):
         if CUDA:
             torch.cuda.synchronize()
         times.append(1e3 * (time.perf_counter() - start))
-    peak = (torch.cuda.max_memory_allocated() - before) / 2**20 if CUDA else 0.0
-    return statistics.median(times), peak
+    return statistics.median(times), max(peak(f)) if CUDA else 0.0
 
 
 def problem(shape):

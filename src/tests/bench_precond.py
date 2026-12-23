@@ -15,6 +15,7 @@ import time
 
 import mrlang as mr
 import torch
+from card_memory import peaks
 from test_precond import disc, fingerprinting, rel, smooth_maps, spokes
 
 device = sys.argv[1] if len(sys.argv) > 1 else "cpu"
@@ -131,10 +132,11 @@ for name, A, x in problems():
                 while hi - lo > 1:
                     mid = (lo + hi) // 2
                     lo, hi = (lo, mid) if err(mid) <= goal else (mid, hi)
-                ms = timed(
-                    lambda: mr.cg(A.N, b, lam=lam, iters=hi, tol=0.0, precond=pc)
-                )[0]
-                line(label, goal, hi, hi + 1, ms)
+
+                def solve():
+                    return mr.cg(A.N, b, lam=lam, iters=hi, tol=0.0, precond=pc)
+
+                line(label, goal, hi, hi + 1, timed(solve)[0], peaks(solve, device))
     axes, size = tuple(range(-M.ndim, 0)), float(b.abs().max())
     priors = {
         "total variation": mr.priors.TotalVariation(axes, 1e-3 * size),
@@ -169,14 +171,18 @@ for name, A, x in problems():
                             f"    {label:34s} {goal:.0e}  not in 150 iterations ({errors[-1]:.1e})"
                         )
                         continue
-                    ms = timed(lambda: mr.admm(A.N, b, g, iters=n, **how), 3)[0]
+
+                    def solve():
+                        return mr.admm(A.N, b, g, iters=n, **how)
+
+                    ms = timed(solve, 3)[0]
                     line(
                         label,
                         goal,
                         n,
                         n * (inner + 1),
                         ms,
-                        "  (at most)" if inner == 10 else "",
+                        peaks(solve, device) + "  (at most)" * (inner == 10),
                     )
     del A, M, op, exact
 
