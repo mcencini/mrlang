@@ -403,6 +403,12 @@ def _common(maps: Mapping, *more) -> tuple[torch.Size, torch.device]:
     return torch.broadcast_shapes(*shapes), device
 
 
+#: Bytes of derivatives made at a time where they are used up on the way.  On
+#: four CPU cores 16 MiB took less time than 4 or 64; a card needs many voxels
+#: at once to be busy.
+SLAB = {"cpu": 16 << 20, "cuda": 64 << 20}
+
+
 def jacobian_room(device: torch.device) -> int:
     """Bytes a kept Jacobian may take on ``device`` (see ``mr.memory``)."""
     settings = _SETTINGS.get()
@@ -668,11 +674,16 @@ class SequenceModel(NonlinearOperator):
         room = jacobian_room(device)
         return need <= room, need, room
 
-    def _chunk(self, device: torch.device) -> int:
-        """Voxels whose matrices fit at once."""
+    def _slabs(self, device: torch.device) -> list[slice]:
+        """The voxels, as many at a time as have matrices of ``SLAB`` bytes, or
+        of what there is room for."""
         voxels = math.prod(self.shape)
         each = 8 * self.rows * (len(self.unknown) + 1)
-        return max(1, min(voxels, jacobian_room(device) // each))
+        room = min(jacobian_room(device), SLAB.get(device.type, 64 << 20))
+        step = max(1, min(voxels, room // each))
+        if step > 64:
+            step = step // 64 * 64  # whole vectors of the kernels
+        return [slice(v, min(v + step, voxels)) for v in range(0, voxels, step)]
 
     def _evaluate_and_linearize(self, x: torch.Tensor):
         x = x.detach().to(torch.complex64)
@@ -708,8 +719,7 @@ class SequenceModel(NonlinearOperator):
         """The Jacobian when it is too large to keep: each product simulates
         again, a chunk of voxels at a time."""
         voxels, k = math.prod(self.shape), len(self.unknown)
-        step = self._chunk(x.device)
-        chunks = [slice(v, min(v + step, voxels)) for v in range(0, voxels, step)]
+        chunks = self._slabs(x.device)
 
         def forward(d):
             d = d.to(torch.complex64).reshape(k + 1, voxels)
