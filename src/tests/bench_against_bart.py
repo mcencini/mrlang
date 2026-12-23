@@ -11,6 +11,7 @@ of ``A^H A``.  The samples come from neither: FINUFFT in double precision.
     python src/tests/bench_against_bart.py exact  DIR     # reference solutions
     python src/tests/bench_against_bart.py run    DIR     # everything timed
     python src/tests/bench_against_bart.py report DIR
+    python src/tests/bench_against_bart.py tolerances DIR # what accuracy costs
 
 Each timed run is a process of its own.  A solve of one iteration and one of
 ``--iters`` tell the time per iteration from the rest, which is reading the
@@ -29,7 +30,9 @@ import time
 import numpy as np
 
 parser = argparse.ArgumentParser()
-parser.add_argument("what", choices=["data", "exact", "run", "one", "report"])
+parser.add_argument(
+    "what", choices=["data", "exact", "run", "one", "report", "tolerances"]
+)
 parser.add_argument("dir", type=pathlib.Path)
 parser.add_argument("--n", type=int, default=64)
 parser.add_argument("--coils", type=int, default=8)
@@ -156,14 +159,17 @@ def data():
 
 
 def exact():
-    """The system both solve, in double precision with FINUFFT at 1e-9: its
-    iterates at ``iters`` and its solution."""
+    """The system both solve, with FINUFFT at 1e-9 in double precision: its
+    iterate at ``iters`` and its solution.  From 96^3 on, to fit in memory, the
+    transforms run in single precision (1e-7), and it stops at ``iters``."""
     import finufft
     import scipy.fft
 
     case = json.loads((D / "case.json").read_text())
     n, rank = case["n"], case["rank"]
-    maps = np.load(D / "maps.npy").astype(np.complex128)
+    large = n >= 96
+    kind = np.complex64 if large else np.complex128
+    maps = np.load(D / "maps.npy").astype(kind)
     traj, basis = np.load(D / "traj.npy"), np.load(D / "basis.npy").astype(np.float64)
     y = np.load(D / "y.npy")
     k = 2 * np.pi * traj.reshape(-1, 3).T[::-1].astype(np.float64) / n
@@ -176,7 +182,8 @@ def exact():
             h = finufft.nufft3d1(
                 *points, w.astype(np.complex128), (2 * n,) * 3, eps=1e-9, isign=1
             )
-            psf[a, b] = psf[b, a] = scipy.fft.fftn(scipy.fft.ifftshift(h)) / n**3
+            h = scipy.fft.fftn(scipy.fft.ifftshift(h), overwrite_x=True)
+            psf[a, b] = psf[b, a] = (h / n**3).astype(kind)
         rhs = np.zeros((rank, n, n, n), dtype=np.complex128)
         for s, one in zip(maps, y, strict=True):
             v = np.einsum("kt,ts->kts", basis, one).reshape(rank, -1)
@@ -186,10 +193,13 @@ def exact():
         def normal(x):
             out = np.zeros_like(x)
             for s in maps:
-                f = scipy.fft.fftn(s * x, (2 * n,) * 3, axes=(1, 2, 3))
+                f = scipy.fft.fftn((s * x).astype(kind), (2 * n,) * 3, axes=(1, 2, 3))
                 for a in range(rank):
-                    g = sum(psf[a, b] * f[b] for b in range(rank))
-                    out[a] += s.conj() * scipy.fft.ifftn(g)[:n, :n, :n]
+                    g = psf[a, 0] * f[0]
+                    for b in range(1, rank):
+                        g += psf[a, b] * f[b]
+                    g = scipy.fft.ifftn(g, overwrite_x=True)
+                    out[a] += s.conj() * g[:n, :n, :n]
             return out
 
         v = rhs / np.linalg.norm(rhs)
@@ -200,14 +210,15 @@ def exact():
         lam = case["lam"] * top
         x, r = np.zeros_like(rhs), rhs.copy()
         p, rr = r.copy(), np.vdot(r, r).real
-        for i in range(1, 400):
+        for i in range(1, case["iters"] + 1 if large else 400):
             q = normal(p) + lam * p
             a = rr / np.vdot(p, q).real
             x += a * p
             r -= a * q
             rr, was = np.vdot(r, r).real, rr
             p = r + rr / was * p
-            if i in (10, case["iters"]):
+            print(i, math.sqrt(rr) / np.linalg.norm(rhs), flush=True)
+            if i == case["iters"]:
                 np.save(D / f"exact{i}.npy", x)
             left = math.sqrt(rr) / np.linalg.norm(rhs)
             if left < 1e-7 and i > case["iters"]:
@@ -225,36 +236,88 @@ def exact():
 #: took 2 to 3 s per iteration there, ``real-psf`` changed little.
 BART = {"BART, defaults": [], "BART, low memory (-U)": ["-U"]}
 
-#: The Toeplitz function is made to 1e-6 whatever the tolerance, which so is
-#: that of the right-hand side.  The default, 1e-3, leaves an error of 0.8 % here.
-FINE = {"tolerance": 1e-5, "upsampling": 2.0}
+#: The Toeplitz function comes with the operator's tolerance.  Both at the
+#: default, 1e-3, leave an error of 0.8 %, all but 0.007 % of it from A^H y; so
+#: the finer option is for A^H y, and the function stays at the default.
+DEFAULT = [1e-3, 1.25]
+FINE = {"tolerance": 1e-5, "upsampling": 2.0, "function": DEFAULT}
 MRLANG = {
-    "mrlang, generated panels": {"toeplitz": "lines", **FINE},
-    "mrlang, automatic choice": FINE,
-    "mrlang, automatic, tolerance 1e-3": {},
+    "mrlang, defaults": {},
+    "mrlang, A^H y at 1e-5": FINE,
+    "mrlang, low memory, A^H y at 1e-5": {"low_memory": True, **FINE},
 }
 
 
+#: bartorch as it comes: samples and Toeplitz function both at 1e-3 and 1.25.
+BARTORCH = {"bartorch, defaults": {"library": "bartorch"}}
+SOLVERS = {**MRLANG, **BARTORCH}
+
+
+def peak_since():
+    """MiB at the peak of this process since the last call (Linux)."""
+    status = pathlib.Path("/proc/self/status").read_text()
+    mib = int(status.split("VmHWM:")[1].split()[0]) / 1024
+    pathlib.Path("/proc/self/clear_refs").write_text("5")
+    return mib
+
+
 def one():
-    """One mrlang solve, in this process."""
-    import mrlang as mr
+    """One solve by mrlang or bartorch, in this process, with the time and the
+    peak of each stage.  ``function`` in the options is a tolerance and an
+    upsampling to make mrlang's Toeplitz function with, instead of its own."""
     import torch
 
+    options = json.loads(args.options)
+    library, function = options.pop("library", "mrlang"), options.pop("function", None)
     torch.set_num_threads(args.threads)
     case = json.loads((D / "case.json").read_text())
 
     def load(name):
         return torch.from_numpy(np.load(D / f"{name}.npy"))
 
-    start = time.perf_counter()
-    A = mr.Sense(
-        load("maps"), traj=load("traj"), basis=load("basis"), **json.loads(args.options)
-    )
-    b = A.H(load("y").to(torch.complex64))
-    x = mr.cg(A.N, b, lam=case["lam_value"], iters=args.iters, tol=0.0)
-    seconds = time.perf_counter() - start
+    maps, traj, basis = load("maps"), load("traj"), load("basis")
+    y = load("y").to(torch.complex64)
+    lam, stages = case["lam_value"], {}
+    peak_since()
+    start = last = time.perf_counter()
+
+    def done(stage):
+        nonlocal last
+        now = time.perf_counter()
+        stages[stage] = [now - last, peak_since()]
+        last = time.perf_counter()
+
+    if library == "bartorch":
+        from bartorch import linop, optim
+
+        n = case["n"]
+        # A frame is one shot of all its samples; the penalty is on |x|^2.
+        A = linop.NoncartesianSense(
+            maps, (case["rank"], n, n, n), traj=traj[:, None], basis=basis
+        )
+        y = y.reshape(A.oshape)
+        done("operator")
+        x = optim.cg(y, A, lam, maxiter=args.iters)
+    else:
+        import mrlang as mr
+
+        if function:
+            _nufft = sys.modules["mrlang._nufft"]
+            _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = function
+        A = mr.Sense(maps, traj=traj, basis=basis, **options)
+        done("operator")
+        b = A.H(y)
+        done("A^H y")
+        N = A.N
+        N(b)
+        done("function")
+        N(b)
+        done("normal")
+        start += stages["normal"][0]  # run once more than the solve needs
+        x = mr.cg(N, b, lam=lam, iters=args.iters, tol=0.0)
+    done("cg")
     np.save(D / "out.npy", x.numpy())
-    print(json.dumps({"solve": seconds}))
+    print(json.dumps({"solve": last - start, "stages": stages}))
 
 
 def measured(command):
@@ -293,13 +356,13 @@ def run():
             return seconds, peak, read_cfl("out").squeeze()
         command = [sys.executable, "-W", "ignore", __file__, "one", str(D)]
         command += ["--iters", str(count), "--threads", str(args.threads)]
-        command += ["--options", json.dumps(MRLANG[name])]
+        command += ["--options", json.dumps(SOLVERS[name])]
         _, peak, said = measured(command)
         return json.loads(said)["solve"], peak, np.load(D / "out.npy")
 
     path = D / f"results{args.threads}.json"
     rows = json.loads(path.read_text()) if path.exists() else {}
-    names = [n for n in (*MRLANG, *BART) if args.only in n]
+    names = [n for n in (*SOLVERS, *BART) if args.only in n]
     for _ in range(args.repeats):  # in turn, so that a slow spell hits all
         for name in names:
             # Runs of an earlier call count too: the best of all is reported.
@@ -333,6 +396,39 @@ def report():
         print("|---" * (len(heads) + 1) + "|")
         for name, row in rows.items():
             print(f"| {name} | " + " | ".join(f"{row[h]:.3g}" for h in heads) + " |")
+
+
+#: (tolerance, upsampling) of a transform.
+ACCURACY = [(1e-3, 1.25), (3e-4, 1.25), (1e-4, 1.25), (1e-5, 1.25), (1e-5, 2.0)]
+
+
+def tolerances():
+    """What accuracy costs, and what it buys, apart for the Toeplitz function
+    and for ``A^H y``: one of the two varies, the other is made at its best."""
+    exact_x = np.load(D / f"exact{args.iters}.npy")
+
+    def solve(function, own):
+        options = {"tolerance": own[0], "upsampling": own[1], "function": function}
+        command = [sys.executable, "-W", "ignore", __file__, "one", str(D)]
+        command += ["--iters", str(args.iters), "--threads", str(args.threads)]
+        _, _, said = measured(command + ["--options", json.dumps(options)])
+        x = np.load(D / "out.npy")
+        off = np.linalg.norm(x - exact_x) / np.linalg.norm(exact_x)
+        return json.loads(said)["stages"], float(off)
+
+    best = (1e-6, 2.0)
+    print("| varies | tolerance, upsampling | s | peak MiB | error of the image |")
+    print("|---" * 5 + "|", flush=True)
+    for stage in ("function", "A^H y"):
+        if args.only not in stage:
+            continue
+        for how in (*ACCURACY, best):
+            given = (how, best) if stage == "function" else (best, how)
+            runs = [solve(*given) for _ in range(args.repeats)]
+            seconds = min(r[0][stage][0] for r in runs)
+            peak, off = runs[0][0][stage][1], runs[0][1]
+            text = f"{how[0]:g}, {how[1]:g} | {seconds:.2f} | {peak:.0f} | {off:.1e}"
+            print(f"| {stage} | {text} |", flush=True)
 
 
 globals()[args.what]()
