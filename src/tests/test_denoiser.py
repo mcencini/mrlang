@@ -359,6 +359,22 @@ def test_gradients_patch_by_patch(device, home):
             assert a.device == b.device and rel(a, b) < 1e-4
 
 
+def test_no_slice_is_written_in_a_recorded_call():
+    """PyTorch's engine is not safe for it with two devices (see _Assembled)."""
+    D = mr.Denoiser(seeded(Block), 6, device="cpu", dtype=None, recompute=False, seed=1)
+    x = cplx(2, 12, 10, 8, seed=5).requires_grad_()
+    y = D(x, torch.tensor(0.3, requires_grad=True))
+    todo, seen = [y.grad_fn], set()
+    while todo:
+        step = todo.pop()
+        if step is not None and step not in seen:
+            seen.add(step)
+            todo += [following for following, _ in step.next_functions]
+    names = {type(step).__name__ for step in seen}
+    assert any("Convolution" in name for name in names)
+    assert not any("CopySlices" in name for name in names)
+
+
 def test_dropout_is_the_same_the_second_time():
     class Drop(nn.Module):
         def __init__(self):

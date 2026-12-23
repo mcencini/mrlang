@@ -113,8 +113,7 @@ Free memory is a limit, not a target.
   given until the next ones come. Nothing is computed twice, as slabs with an overlap
   would. For planes of 192^2, eight go through together. The answer does not depend on
   how many do. Only where derivatives are recorded is the whole volume in memory.
-  On the card this is 100 MiB for 192^3, or any depth, counted from the arrays it makes,
-  not yet measured. On the CPU its kernel (`runtime/potential.h`) takes 0.65 s for 96^3 and
+  On the card this is 103 MiB for 192^3, whatever the depth. On the CPU its kernel (`runtime/potential.h`) takes 0.65 s for 96^3 and
   the process 321 MiB at most; with PyTorch's convolutions it was 1.9 s and 685 MiB
   (4 threads, AVX-512).
 - **`"auto"`** in the denoiser weighs speed against memory. A choice that takes less memory
@@ -123,18 +122,31 @@ Free memory is a limit, not a target.
   `graphs=` and `channels_last=` overrule it.
 - **`nmapg`** keeps 11 arrays of the image's size, `b` not counted.
 
-### On an A40, at 7199bd0
+### On an A40
+
+Images at 81463b6, training and single passes at 7199bd0. With 8 GiB as the limit all of
+them take the same time (within 2 %, one within 6 %) and the same memory.
 
 Peak above what was held, and all that PyTorch had taken from the card:
 
 | 192^3 | Time | Peak | In all |
 |---|---|---|---|
-| WCRR, energy and gradient, from the host | 162 ms | 103 MiB | 176 MiB |
+| WCRR, energy and gradient, from the host | 151 ms | 103 MiB | 176 MiB |
 | the same as before, whole, PyTorch's convolutions | 316 ms | 3992 MiB | 5560 MiB |
-| UNet, 1 patch of 64^3 per pass, from the host | 283 ms | 170 MiB | 228 MiB |
-| UNet, 4 patches per pass | 208 ms | 744 MiB | 842 MiB |
-| UNet, not fused | 480 ms | 214 MiB | 340 MiB |
-| DRUNet, 1 per pass | 628 ms | 151 MiB | 448 MiB |
+| the same on the card | 109 ms | 157 MiB | 278 MiB |
+| WCRR, 10 iterations of `nmapg` on the card | 2417 ms | 589 MiB | 704 MiB |
+| UNet, as `"auto"` runs it (1 patch of 64^3 per pass), from the host | 248 ms | 181 MiB | 250 MiB |
+| UNet, 4 patches per pass | 212 ms | 744 MiB | 842 MiB |
+| UNet, not fused | 481 ms | 214 MiB | 340 MiB |
+| UNet, patches of 32^3, `"auto"` | 234 ms | 180 MiB | 332 MiB |
+| UNet, patches of 32^3, no graphs | 308 ms | 170 MiB | 246 MiB |
+| UNet, patches of 16^3, `"auto"` | 290 ms | 3 MiB | 112 MiB |
+| UNet, patches of 16^3, no graphs | 1022 ms | 43 MiB | 84 MiB |
+| DRUNet, 1 per pass | 620 ms | 151 MiB | 448 MiB |
+| 2-D UNet, one 256^2 image, `"auto"` | 4.6 ms | 3 MiB | 92 MiB |
+| 2-D UNet, one 256^2 image, no graphs | 9.3 ms | 36 MiB | 68 MiB |
+
+What a graph holds is in the last column, not in the peak.
 
 | Forward and backward, 128^3, UNet | Time | Peak |
 |---|---|---|
@@ -147,11 +159,6 @@ One pass, from Python and from a graph: UNet 32^3 6.8 and 1.7 ms, 64^3 9.1 and 7
 2-D UNet 256^2 6.6 and 2.0 ms; DRUNet 64^3 28.5 and 28.1 ms. A graph takes about 20 MiB
 more than the pass. For small patches fusing costs time in Python (6.8 against 4.6 ms for
 32^3), which a graph hides.
-
-### Not measured yet
-
-How the choices of `"auto"` turned out after 7199bd0, on a card and as with 8 GiB, from
-`src` with `PYTHONPATH=.`: `python tests/bench_denoiser.py volume learned --budget 8G`.
 
 ## Limits
 

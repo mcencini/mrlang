@@ -865,14 +865,22 @@ class _Job:
     def recorded(self) -> torch.Tensor:
         """All patches, with everything recorded for the derivatives."""
         net = self.owner._on_device(training=True)
-        out = torch.zeros(self.flat.shape, dtype=self.type, device=self.flat.device)
-        units = self._full()
-        for unit in units:
-            x = torch.zeros(1, *self.shape, dtype=self.type, device=self.flat.device)
-            self._take(self.flat, unit, x[0])
-            made = self._through(net, x.to(self.owner.device), [unit[0]], self.sigma)
-            self._put(unit, made[0].to(out.device), out)
-        return out.to(self.flat.dtype)
+        home, whole = self.flat.device, self.flat.shape
+        places, parts = [], []
+        for i, place in self._full():
+            pieces = list(self.grid.pieces(place))
+            x = _Assembled.apply(
+                (1, *self.shape),
+                [(0, *patch) for _, patch in pieces],
+                self.type,
+                home,
+                *(self.flat[(i, *image)] for image, _ in pieces),
+            )
+            made = self._through(net, x.to(self.owner.device), [i], self.sigma)[0]
+            for image, patch in self.grid.fresh(place):
+                places.append((i, *image))
+                parts.append(made[patch].to(home, self.type))
+        return _Assembled.apply(whole, places, self.type, home, *parts).to(self.flat.dtype)  # fmt: skip # noqa: E501
 
     def pull(self, g: torch.Tensor, flat, sigma, weights, needs):
         """The gradients for ``g``: every patch runs again, and back."""
@@ -1062,6 +1070,40 @@ class _Graphed:
             self.failed = True
             return None
         return graph, held, out
+
+
+class _Assembled(torch.autograd.Function):
+    """Zeros of ``shape`` with the parts written at their places, which do not overlap.
+
+    Writing them into slices one by one would record a step for each, whose
+    gradient copies the whole array.  Those steps also add to a table of PyTorch's
+    engine that its thread for another device may be reading: now and then
+    ``RuntimeError: unordered_map::at`` (PyTorch 2.14.1, functions/tensor.cpp,
+    ``CopySlices::update_exec_info``; bench/autograd_map_at.py)."""
+
+    @staticmethod
+    def forward(shape, places, dtype, device, *parts):
+        out = torch.zeros(shape, dtype=dtype, device=device)
+        for place, part in zip(places, parts, strict=True):
+            out[place] = part
+        return out
+
+    @staticmethod
+    def setup_context(ctx, given, _out):  # apart, as torch.func asks
+        ctx.made = given[:4]
+
+    @staticmethod
+    def backward(ctx, g):
+        needs = ctx.needs_input_grad[4:]
+        places = ctx.made[1]
+        parts = (g[p] if n else None for p, n in zip(places, needs, strict=True))
+        return None, None, None, None, *parts
+
+    @staticmethod
+    def jvp(ctx, _shape, _places, _dtype, _device, *tangents):
+        shape, places, dtype, device = ctx.made
+        some = [(p, t) for p, t in zip(places, tangents, strict=True) if t is not None]
+        return _Assembled.apply(shape, [p for p, _ in some], dtype, device, *(t for _, t in some))  # fmt: skip # noqa: E501
 
 
 class _Patched(torch.autograd.Function):
