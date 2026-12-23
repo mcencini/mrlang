@@ -810,3 +810,20 @@ CPU's library transform is several times faster than the one inside); (3)
 upsampling 1.25 below 0.3 samples a voxel; (4) for few frames, a gridding
 per frame instead of per entry. Card timings of the build are in the
 benchmark now ("made in").
+
+### Audit of bartorch's lessons, preparation (2026-12-23)
+
+From the audit thread (full list: project memory, mrlang-bartorch-lessons).
+Done: the function is made at the operator's own tolerance and upsampling,
+as bartorch's `psf_conf` (psf.c); the octet's stays tight. Cloud CPU, 96^3,
+rank 4: 5.5 s to 2.4 s, a fine grid four times smaller; CG against an
+all-tight solve is as far with either function, because A^H y is made at
+the operator's tolerance (test
+`test_function_at_the_operators_tolerance_leaves_the_reconstruction`). The
+tests keep a tight function (conftest) since they compare schedules to
+1e-6. Open from the same list: bfloat16 converted on the card before the
+copy to the host; cuFINUFFT's plans freed at the first normal and the cache
+emptied when the function is made; the pairs with one slot, the wait just
+before the pass along x, the compression to the reached places, coil maps
+from the host one coil at a time; two plain transforms as a candidate;
+estimates with a basis; kernels for architectures 75 and 80.

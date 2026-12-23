@@ -51,6 +51,11 @@ parser.add_argument(
 parser.add_argument("--only", type=int, nargs=3, help="one size")
 parser.add_argument("--rank", type=int, default=0, help="a real subspace basis")
 parser.add_argument(
+    "--budget",
+    default=os.environ.get("MRLANG_BUDGET", ""),
+    help="memory the planner may use, e.g. 8G: a small card on a large one",
+)
+parser.add_argument(
     "--variants",
     default="",
     help="only these (commas); one a process gives a high-water mark that is its own",
@@ -60,6 +65,10 @@ parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
 parser.add_argument("--child", type=int, nargs=3, help=argparse.SUPPRESS)
 args = parser.parse_args()
+if args.budget:
+    # Kept for the whole run: every plan is made as on a card of this size.
+    _budget = mr.memory(budget=args.budget)
+    _budget.__enter__()
 if args.coils is None:
     args.coils = 2 if args.large else 4
 

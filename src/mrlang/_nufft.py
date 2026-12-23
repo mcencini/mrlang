@@ -190,8 +190,11 @@ def _folds(nufft, lengths, whole=None) -> int:
     """The number of axes (the first of ``lengths``) whose two parities are
     gridded apart when a Toeplitz function is made: the fewest for which
     the plan's fine grid, twice the grid per axis at the function's
-    tolerance, stays within a quarter of the memory budget, and then as
-    many more as cost no time.  ``FOLDS`` decides by hand."""
+    stays within a quarter of the memory budget.  A fold doubles the
+    griddings, which is what the time goes into where samples are many
+    (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three
+    folds), so none is taken that memory does not ask for.  ``FOLDS``
+    decides by hand."""
     from . import _stream
 
     if FOLDS is not None:
@@ -201,25 +204,27 @@ def _folds(nufft, lengths, whole=None) -> int:
     budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
     if s.budget is not None:
         budget = min(budget, s.budget)
-    fine = 8 * math.prod(4 * n for n in lengths)
+    up = 2.0 * _psf_settings(nufft)[1]
+    fine = 8 * math.prod(int(up * n) for n in lengths)
     for n, w in zip(nufft.spatial, whole or (), strict=False):
         fine *= 2 * n if w else 1
     folds = 0
     while folds < len(lengths) and fine > budget // 4:
         fine //= 2
         folds += 1
-    # Beyond what memory asks: a fold is free while the transforms of the
-    # fine grid outweigh the griddings, and those grow with the samples.
-    # Cloud CPU, 96^3: the transforms of all the sets 290 ms an entry, a
-    # gridding 11 ms for as many samples as voxels; folds are taken while
-    # the griddings they add stay within a quarter of that.  (Measured:
-    # 0.7 samples a voxel, rank 4: 5.3, 5.1, 4.8, 5.1 s for 0 to 3 folds.)
-    density = nufft.traj.reshape(-1, nufft.traj.shape[-1]).shape[0] / max(
-        math.prod(nufft.spatial), 1
-    )
-    while folds < len(lengths) and (2 ** (folds + 1) - 1) * density <= 6.0:
-        folds += 1
     return folds
+
+
+def _into(dst: torch.Tensor, value: torch.Tensor) -> None:
+    """``value`` into ``dst``.  From a card into host memory of another
+    type (a bfloat16 function), the narrowing is done on the card first:
+    PyTorch would otherwise bring the wide values into a fresh pageable
+    array and convert on the CPU, and the page-locked array would not be
+    what the card writes to (bartorch ``to_bf16``; fresh host pages were
+    0.54 GB/s there)."""
+    if value.device != dst.device and value.dtype != dst.dtype:
+        value = value.to(dst.dtype)
+    dst.copy_(value)
 
 
 class _LaterPoints:
@@ -270,7 +275,7 @@ class _Crossing:
             two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(2 if two and len(host) > 1 else 1)
+                for _ in range(SLOTS if two and len(host) > 1 else 1)
             ]
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
@@ -284,6 +289,19 @@ class _Crossing:
     def walk(self):
         """The units in turn, as ``(index, slot)``: the slot holds the unit
         when it is yielded and until the next one is asked for."""
+        for i, slot, wait, _ in self.turns():
+            wait()
+            yield i, slot
+
+    def turns(self):
+        """The units in turn, as ``(index, slot, wait, done)``.  ``wait()``
+        before the first kernel that reads the slot, and not earlier: what
+        comes before it runs while the unit is still crossing (bartorch
+        ``slot_ready``, just before ``fused``).  ``done()`` after the last
+        kernel that reads it: with one slot the next unit starts crossing
+        behind that kernel, under the passes that follow it (bartorch
+        ``slot_read``).  Not called, it is taken as done when the next unit
+        is asked for."""
         st = self.state
         slots, copies = st["slots"], st["stream"]
         released, holds = st["released"], st["holds"]
@@ -322,12 +340,24 @@ class _Crossing:
             issue(i)
             if n == 2 and t + 1 < count:
                 issue(order[t + 1])  # crosses while unit i is used
-            if ready[slot] is not None:
-                main.wait_event(ready[slot])
-            yield i, slots[slot]
-            if copies is not None:
-                released[slot] = torch.cuda.Event()
-                released[slot].record(main)
+            flag = {"done": False}
+
+            def wait(slot=slot) -> None:
+                if ready[slot] is not None:
+                    main.wait_event(ready[slot])
+
+            def done(slot=slot, t=t, flag=flag) -> None:
+                if flag["done"]:
+                    return
+                flag["done"] = True
+                if copies is not None:
+                    released[slot] = torch.cuda.Event()
+                    released[slot].record(main)
+                    if n == 1 and t + 1 < count:
+                        issue(order[t + 1])  # behind the last reader
+
+            yield i, slots[slot], wait, done
+            done()
         if copies is not None:
             copies.synchronize()
 
@@ -427,8 +457,34 @@ _FUNCTIONS: dict = {}
 #: Each frequency set made at the image's size (bartorch psf_decomposed);
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
+#: Slots a streamed function crosses through.  One, as bartorch (its second
+#: cost 6 % of the memory for 6 % of the time, d44b5d3c5); 2 overlaps every
+#: crossing with the unit before.
+SLOTS = 1
 #: The number of axes folded while a function is made; None: from memory.
 FOLDS = None
+#: The plan a function is made with; None: the operator's own tolerance
+#: and upsampling, as bartorch makes its sets (``psf_conf`` in
+#: src/csrc/substitute/psf.c).  A tighter function buys nothing while A^H y
+#: is made at the operator's tolerance (audit, 2026-12-23: CG against an
+#: all-tight solve differs 6.3e-2 with a function at 1e-6 and 6.4e-2 at
+#: 1e-3), and costs twice the time and four times the fine grid (cloud CPU,
+#: 96^3, rank 4: 5.5 s against 2.4 s).  The octet's stays tight.
+PSF_TOLERANCE = None
+PSF_UPSAMPLING = None
+
+
+def _psf_settings(nufft, tight: bool = False) -> tuple[float, float]:
+    tolerance, upsampling = nufft.tolerance, nufft.upsampling
+    if tight:
+        tolerance, upsampling = min(tolerance, 1e-6), 2.0
+    if upsampling <= 1.0:
+        upsampling = 2.0
+    if PSF_TOLERANCE is not None:
+        tolerance = PSF_TOLERANCE
+    if PSF_UPSAMPLING is not None:
+        upsampling = PSF_UPSAMPLING
+    return tolerance, upsampling
 
 
 def _digest(t: torch.Tensor) -> tuple:
@@ -617,6 +673,10 @@ class NUFFT(LinearOperator):
             out = self._toeplitz_made()
         finally:
             self.__dict__.pop("_set_plan", {}).clear()
+            if self.traj.device.type == "cuda":
+                # What making the function used goes back to the card, as
+                # bartorch empties its cache there (end of toeplitz_for).
+                torch.cuda.empty_cache()
         self._count_costs(out)
         if key is not None:
             try:
@@ -703,12 +763,14 @@ class NUFFT(LinearOperator):
         double = torch.tensor(
             [1.0 if w else 2.0 for w in reversed(whole)], device=self.traj.device
         )
-        tolerance = min(self.tolerance, 1e-6)
+        # Tight only for the octet's function (decided below, before any
+        # plan is made: the plans are made when first run).
+        tight = {"on": False}
 
         # The plan for the doubled grid, made when first run: the sets made
         # one at a time never ask for it.
         psf_points = _LaterPoints(
-            lambda: _Points(self.traj * double, big, tolerance, 2.0)
+            lambda: _Points(self.traj * double, big, *_psf_settings(self, tight["on"]))
         )
         device = self.traj.device
         if self.weights is None:
@@ -799,7 +861,9 @@ class NUFFT(LinearOperator):
                 )
                 scale = [2.0 if a in rest else 1.0 for a in reversed(range(ndim))]
                 scale = torch.tensor(scale, device=device)
-                small["points"] = _Points(self.traj * scale, grid, tolerance, 2.0)
+                small["points"] = _Points(
+                    self.traj * scale, grid, *_psf_settings(self, tight["on"])
+                )
                 small["k"] = self.traj.detach().reshape(-1, ndim)
                 small["grid"] = grid
             k = small["k"]
@@ -984,6 +1048,7 @@ class NUFFT(LinearOperator):
                 octet = need <= budget // 2
             if octet:
                 streamed = paired = False
+                tight["on"] = True
 
         def on_host(entries: tuple, dtype: torch.dtype, tail=None) -> torch.Tensor:
             return torch.empty(
@@ -998,7 +1063,7 @@ class NUFFT(LinearOperator):
                 kept = self.storage
                 host = on_host((), kept or torch.float32)
                 for i, bits in enumerate(every):
-                    host[i] = restricted(T, bits)
+                    _into(host[i], restricted(T, bits))
                 del T
                 makers = [
                     lambda w, bits=bits: phased(
@@ -1015,7 +1080,7 @@ class NUFFT(LinearOperator):
                 def sets():
                     host = on_host((), torch.float32)
                     for i, bits in enumerate(every):
-                        host[i] = restricted(T, bits)
+                        _into(host[i], restricted(T, bits))
                     return host
 
                 exact = None
@@ -1050,7 +1115,7 @@ class NUFFT(LinearOperator):
                 if pairs_on_host:
                     held = on_host((1,), kept or torch.float32)
                     for i, bits in enumerate(every):
-                        held[i, 0] = restricted(T, bits)
+                        _into(held[i, 0], restricted(T, bits))
                     del T
                     return _paired.Pairs(self.ishape, held, device=device)
                 held = torch.stack([restricted(T, bits) for bits in every])[:, None]
@@ -1130,7 +1195,9 @@ class NUFFT(LinearOperator):
                     t = later(pair.to(torch.complex64), real)
                     for part, bits in zip(parts, every, strict=True):
                         r = restricted(t, bits)
-                        part[a + b * (b + 1) // 2] = r if mask is None else r[mask]
+                        _into(
+                            part[a + b * (b + 1) // 2], r if mask is None else r[mask]
+                        )
                     del t, r
             if streamed:
                 makers = [
@@ -1416,7 +1483,7 @@ class NUFFT(LinearOperator):
         grid = tuple(n if a < splits else 2 * n for a, n in enumerate(self.spatial))
         scale = [1.0 if a < splits else 2.0 for a in reversed(range(ndim))]
         scale = torch.tensor(scale, device=device)
-        points = _Points(self.traj * scale, grid, min(self.tolerance, 1e-6), 2.0)
+        points = _Points(self.traj * scale, grid, *_psf_settings(self))
         k = self.traj.detach().reshape(-1, ndim)
 
         def unit_function(e: torch.Tensor, bits) -> torch.Tensor:
@@ -1496,9 +1563,9 @@ class NUFFT(LinearOperator):
                     part = unit_function(w, bits)
                     part = part.real if real else part
                     if pair is None:
-                        host[u] = part
+                        _into(host[u], part)
                     else:
-                        host[u, e] = part
+                        _into(host[u, e], part)
                 del part
                 continue
             t = function(w)
@@ -1512,9 +1579,9 @@ class NUFFT(LinearOperator):
                     index = torch.arange(bit, part.shape[axis], 2, device=device)
                     part = part.index_select(axis, index)
                 if pair is None:
-                    host[u] = part
+                    _into(host[u], part)
                 else:
-                    host[u, e] = part
+                    _into(host[u, e], part)
             del t, part
         Z = Pad(self.ishape, full, corner=True)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
