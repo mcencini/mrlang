@@ -142,7 +142,7 @@ class Sampled(LinearOperator):
         strides = [math.prod(self.spatial[a + 1 : d]) for a in range(d)]
         host = self.positions.cpu()  # the table is worked out on the host
         valid = (host >= 0).all(-1)
-        flat = (host.clamp(min=0) * torch.tensor(strides)).sum(-1)
+        flat = (host.clamp(min=0) * torch.tensor(strides, device="cpu")).sum(-1)
         w = valid.to(torch.complex64)
         if weights is not None:
             w = w * weights.detach().to("cpu", torch.complex64)

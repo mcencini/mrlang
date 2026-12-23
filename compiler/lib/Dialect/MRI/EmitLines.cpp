@@ -852,16 +852,25 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       // hi) at lo + hi (hi + 1) / 2, a block of the grid apart, the lower
       // triangle its conjugate.  Each entry is read once.
       os << "struct Mid {\n\tRun r;\n\tsize_t block;\n"
-         << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
-         << "\t\tcplx o[MRLANG_LINES_MOST];\n\n"
-         << "\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\to[c] = czero();\n\n";
+         // The count as a constant for the usual ranks, so that the sums
+         // are unrolled and kept in registers (bartorch compiles a unit a
+         // rank, paired_rank.cu); 0 reads it at run time.
+         << "\ttemplate <unsigned R>\n"
+         << "\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t{\n"
+         << "\t\tconst unsigned count = (0 != R) ? R : r.count;\n"
+         << "\t\tcplx o[(0 != R) ? R : MRLANG_LINES_MOST];\n\n"
+         << "\t\tMRLANG_UNROLL\n"
+         << "\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\to[c] = czero();\n\n";
       if (at >= 0)
         os << "\t\tconst int place = r.at[g];\n\n"
            << "\t\tif (place < 0) {\n\n"
-           << "\t\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\t\tv[c] = o[c];\n\n"
+           << "\t\t\tMRLANG_UNROLL\n"
+           << "\t\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\t\tv[c] = o[c];\n\n"
            << "\t\t\treturn;\n\t\t}\n\n";
       os
-         << "\t\tfor (unsigned hi = 0; hi < r.count; hi++)\n"
+         << "\t\tMRLANG_UNROLL\n"
+         << "\t\tfor (unsigned hi = 0; hi < count; hi++)\n"
+         << "\t\t\tMRLANG_UNROLL\n"
          << "\t\t\tfor (unsigned lo = 0; lo <= hi; lo++) {\n\n";
       std::string w = "r.w" + std::to_string(K.arg) +
                       "[(size_t)(lo + hi * (hi + 1) / 2) * block + " +
@@ -876,8 +885,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\t\t\to[lo] = cadd(o[lo], cscale(v[hi], m));\n\n"
            << "\t\t\t\tif (lo != hi)\n"
            << "\t\t\t\t\to[hi] = cadd(o[hi], cscale(v[lo], m));\n";
-      os << "\t\t\t}\n\n\t\tfor (unsigned c = 0; c < r.count; c++)\n"
-         << "\t\t\tv[c] = o[c];\n\t}\n};\n\n";
+      os << "\t\t\t}\n\n\t\tMRLANG_UNROLL\n"
+         << "\t\tfor (unsigned c = 0; c < count; c++)\n"
+         << "\t\t\tv[c] = o[c];\n\t}\n\n"
+         << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
+         << "\t\tswitch (r.count) {\n";
+      for (unsigned k = 2; k <= 8; k++)
+        os << "\t\tcase " << k << ": mixed<" << k << ">(g, v); return;\n";
+      os << "\t\tdefault: mixed<0>(g, v);\n\t\t}\n\t}\n};\n\n";
     }
 
     os << "struct Out {\n\tRun r;\n\tconst cplx* in;\n"

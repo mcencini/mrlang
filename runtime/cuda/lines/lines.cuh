@@ -41,6 +41,13 @@ struct __nv_bfloat16 { uint16_t bits; };
 inline int cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { memset(p, v, n); return 0; }
 #endif
 
+/* A loop of constant count, unrolled on the card. */
+#ifdef __CUDACC__
+#define MRLANG_UNROLL _Pragma("unroll")
+#else
+#define MRLANG_UNROLL
+#endif
+
 namespace mrlang_lines {
 
 MRLANG_DEVICE float widen(float w) { return w; }
@@ -787,7 +794,7 @@ __global__ void __launch_bounds__(XF::max_threads_per_block) mixed(cplx* B, size
 			v[c].y = exch[c * P + e].y;
 		}
 
-		op.mix(g0 + k, v);
+		op.template mixed<R>(g0 + k, v);
 
 #pragma unroll
 		for (unsigned c = 0; c < R; c++) {
