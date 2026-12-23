@@ -155,3 +155,24 @@ def test_a_unit_crossing_hides_behind_compute():
     # as few as wait least.
     ok, extra = _cost.hidden(function // 4, 0.060 / 4)
     assert not ok and extra > 0
+
+
+def test_what_the_plan_says_a_line_kernel_holds():
+    """The printed working memory of a zero-filled convolution on a card is
+    what its kernel keeps between passes, not a volume for every coil
+    (A40, 192^3, rank 4: 13.5 GiB was printed where 2.9 were used)."""
+    import mrlang as mr
+    from mrlang import _stream
+
+    g = torch.Generator().manual_seed(5)
+    n, rank, coils = 16, 3, 5
+    basis = torch.randn(rank, 5, generator=g)
+    traj = (torch.rand(5, 400, 3, generator=g) - 0.5) * n
+    maps = torch.randn(coils, n, n, n, dtype=torch.complex64, generator=g)
+    N = mr.Sense(maps, traj=traj, basis=basis, toeplitz="lines").N
+    split = _stream.find_split(N)
+    assert split is not None and split.zero_filled and split.count == coils
+    held = _stream._line_volumes(split)
+    assert held == 8 * rank * (2 * n * n * n + 2 * n * 2 * n * n // 4)
+    function = rank * (rank + 1) // 2 * (2 * n) ** 3 * _cost.REAL
+    assert held == _cost.shared((n,) * 3, rank) - function
