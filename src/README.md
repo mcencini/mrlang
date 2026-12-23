@@ -139,6 +139,9 @@ x = mr.gauss_newton(E @ F, y, x0, precond=mr.Circulant(E))
 
 b1 = mr.adam(loss, b1, step=1e-7,                        # any objective in PyTorch
              prior=mr.priors.Ball(max_b1))               # with a peak limit
+
+found = mr.compass(cost, [3], [1], [40])                 # whole numbers: every one
+found.point, found.cost                                  # if few, else compass search
 ```
 
 `mr.TorchOp(forward, ishape, oshape, adjoint=None)` wraps a PyTorch function
@@ -486,6 +489,14 @@ The descent is `mr.adam`; `limits=` holds what must stay at or under 1 (a
 pulse's power over its limit), and the result is the best that holds them.
 `starts=8` runs the descent from eight points spread over the bounds and keeps
 the best, for scores with several optima (the phase increment of RF spoiling).
+Numbers that are whole (how many echoes) are named in `whole=`: the score
+gets them as integers, and they are searched by `mr.compass`, with a descent
+over the other numbers at every setting tried:
+
+```python
+best = mr.design.tune(score, {"flip": 0.3, "echoes": 3},
+                      {"flip": (0.0, 1.5), "echoes": (1, 40)}, whole=["echoes"])
+```
 
 The models predict; the scanner's own checks decide.  See
 `docs/design/gradient-design.md`.

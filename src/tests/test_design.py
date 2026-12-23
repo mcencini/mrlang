@@ -1941,6 +1941,91 @@ def test_tune_the_phase_increment_of_rf_spoiling():
     assert -far.score < 0.5 * -near.score
 
 
+def test_tune_a_whole_number_with_a_flip():
+    # How many echoes after each pulse of a spoiled gradient echo, and the
+    # flip, for the T1 contrast of two tissues per square root of time, over
+    # all echoes together.  Every echo adds signal and lengthens the
+    # repetition; the formula on a grid of flips gives the best count.
+    dead, gap, tissues = 10e-3, 5e-3, ((0.8, 0.03), (1.3, 0.03))
+
+    def score(p):
+        echoes = int(p["echoes"])
+        assert p["echoes"].dtype == torch.int64
+        train = mr.Train().pulse(p["flip"])
+        for _ in range(echoes):
+            train.wait(gap).sample()
+        signal = steady(
+            train.wait(dead).spoil(),
+            [1e3 * t1 for t1, _ in tissues],
+            [1e3 * t2 for _, t2 in tissues],
+        )
+        contrast = (signal[:, 0] - signal[:, 1]).pow(2).sum().sqrt()
+        return contrast / math.sqrt(dead + echoes * gap)
+
+    flips = torch.linspace(0.0, 1.5, 15001, dtype=torch.float64)
+
+    def known(echoes):
+        repetition, total = dead + echoes * gap, 0.0
+        for k in range(1, echoes + 1):
+            apart = 0.0
+            for sign, (t1, t2) in zip((1.0, -1.0), tissues, strict=True):
+                e1 = math.exp(-repetition / t1)
+                height = torch.sin(flips) * (1 - e1) / (1 - e1 * torch.cos(flips))
+                apart = apart + sign * height * math.exp(-k * gap / t2)
+            total = total + apart**2
+        per_time = total.sqrt() / math.sqrt(repetition)
+        return float(per_time.max()), float(flips[per_time.argmax()])
+
+    best_count = max(range(1, 41), key=lambda n: known(n)[0])
+    assert best_count == 20
+    start = {"flip": 0.3, "echoes": 3}
+    bounds = {"flip": (0.0, 1.5), "echoes": (1, 40)}
+    best = mr.design.tune(
+        score, start, bounds, whole=("echoes",), tries=12, patience=20
+    )
+    # The optimum is flat (19 and 21 echoes are 3e-5 under 20).
+    assert abs(int(best.values["echoes"]) - 20) <= 1
+    assert best.values["echoes"].dtype == torch.int64
+    assert best.score == pytest.approx(known(20)[0], rel=5e-5)
+    assert float(best.values["flip"]) == pytest.approx(known(20)[1], abs=5e-3)
+    assert best.improved and best.feasible and 1 < best.tried <= 12
+    # With a limit on the repetition time the count ends against it.
+    held = mr.design.tune(
+        score,
+        start,
+        bounds,
+        whole="echoes",
+        tries=12,
+        patience=20,
+        limits={"time": lambda p: (dead + p["echoes"] * gap) / 62e-3},
+    )
+    assert int(held.values["echoes"]) == 10 and held.feasible
+    assert held.score == pytest.approx(known(10)[0], rel=5e-5)
+    assert held.limits["time"] == pytest.approx(60 / 62)
+
+
+def test_tune_whole_numbers_alone_and_what_is_refused():
+    def score(p):
+        return -float((p["n"] - torch.tensor([3, 11])).pow(2).sum())
+
+    # Few settings: all are tried.
+    start, bounds = {"n": torch.tensor([0, 0])}, {"n": (0, 6)}
+    best = mr.design.tune(score, start, {"n": (0, 6)}, whole=["n"])
+    assert best.values["n"].tolist() == [3, 6] and best.tried == 49
+    assert best.steps == 0 and best.score == -25.0 and best.before == -130.0
+    # Many: searched by steps.
+    best = mr.design.tune(score, start, {"n": (0, 200)}, whole=["n"])
+    assert best.values["n"].tolist() == [3, 11] and best.tried <= 64
+    with pytest.raises(ValueError, match="m is not among"):
+        mr.design.tune(score, start, bounds, whole=["m"])
+    with pytest.raises(ValueError, match="whole numbers"):
+        mr.design.tune(score, {"n": 1.5}, bounds, whole=["n"])
+    with pytest.raises(ValueError, match="whole numbers"):
+        mr.design.tune(score, {"n": 1}, {"n": (0.5, 6)}, whole=["n"])
+    with pytest.raises(ValueError, match="outside of its bounds"):
+        mr.design.tune(score, {"n": 9}, bounds, whole=["n"])
+
+
 def test_what_tune_keeps_and_refuses():
     bounds = {"x": (0.0, 1.0)}
 

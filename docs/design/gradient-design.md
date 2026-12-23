@@ -968,7 +968,7 @@ Three parts, each owned where it belongs:
 | --- | --- |
 | The simulation: the steady state of a train that repeats forever, differentiable by its angles, phases, times and moments | the simulation, `mr.EPGSequence(train, repetitions="auto")` (`src/mrlang/_sequences.py`); for a sampled pulse `mr.spinors` and `mr.play_pulse` |
 | The descent | the solver module, `mr.adam` with `mr.priors.Box` for the bounds |
-| What `tune` adds (`src/mrlang/_tune.py`, 194 lines) | the unknowns as fractions of their ranges, so an angle in radians and a time in seconds take steps of one size; the limits as the leaky log barriers of `refine`, weighing less from step to step so that the iterates end against a limit that binds; and the rule of `refine` for the result: the best iterate that holds every limit, never worse than a start that holds them |
+| What `tune` adds (`src/mrlang/_tune.py`, 300 lines) | the unknowns as fractions of their ranges, so an angle in radians and a time in seconds take steps of one size; the limits as the leaky log barriers of `refine`, weighing less from step to step so that the iterates end against a limit that binds; and the rule of `refine` for the result: the best iterate that holds every limit, never worse than a start that holds them |
 
 The score is the caller's function, so anything the simulation or the design
 module computes can enter it: a signal, a contrast, the derivative of a signal
@@ -1029,6 +1029,59 @@ spoiling, has a dozen optima between 0 and 180 degrees:
 
 These are numbers of this model, and a real choice of increment also weighs
 diffusion, motion and the range of flip angles.
+
+### Whole numbers
+
+How many echoes follow a pulse, how many pulses come before the first one
+that is read, which echo is the centre: numbers no descent can move.  They
+are named in `whole=`:
+
+```python
+def score(p):
+    n = int(p["echoes"])                       # an integer tensor
+    tr = mr.Train().pulse(p["flip"])
+    for _ in range(n):
+        tr.wait(gap).sample()
+    s = mr.EPGSequence(tr.wait(dead).spoil(), repetitions="auto")(T1, T2).abs()
+    return (s[:, 0] - s[:, 1]).pow(2).sum().sqrt() / math.sqrt(dead + n * gap)
+
+best = mr.design.tune(score, {"flip": 0.3, "echoes": 3},
+                      {"flip": (0.0, 1.5), "echoes": (1, 40)},
+                      whole=["echoes"], tries=12, patience=20)
+best.values["echoes"], best.tried
+```
+
+The search over them is a general one and so lives with the solvers,
+`mr.compass(cost, start, low, high, evaluations=)` (`src/mrlang/_compass.py`,
+from the paper: Kolda, Lewis, Torczon, SIAM Review 45:385, 2003).  Where the
+bounds hold no more settings than `tries`, every one is tried and the result
+is the best of them.  Otherwise it is compass search: each whole number in
+turn moves up and down by a step that starts at a quarter of its range and
+halves when no move helps, to the point where moving any one of them by one
+does not help.  `tune` gives it a cost that is one descent by `mr.adam` over
+the other numbers, started from the best ones found so far, so a setting
+next to a good one costs few steps with `patience=`.  A setting that holds
+no limit counts as infinitely bad.
+
+Checked on the sequence above (T1 contrast of two tissues per root time over
+all echoes of a spoiled gradient echo; 10 ms without echoes, 5 ms per echo;
+T1 0.8 and 1.3 s, T2 30 ms), against the closed form on a grid of flips:
+
+| | Echoes | Flip | Score | Settings tried | Steps | Time |
+| --- | --- | --- | --- | --- | --- | --- |
+| Closed form, every count from 1 to 40 | 20 | 44.09 degrees | 0.349521 | | | |
+| `tune`, `tries=12` | 20 | 44.09 | 0.349521 | 9 | 2000 | 12 s |
+| `tune`, `tries=12`, `patience=20` | 20 | 44.11 | 0.349521 | 9 | 289 | 1.7 s |
+| the same with TR held to 62 ms by a limit | 10 | 33.28 (closed form 33.32) | 0.344065 (closed form 0.344065) | 7 | 271 | 1.5 s |
+
+The optimum is flat here, as it tends to be when a count trades signal for
+time: 19 and 21 echoes are 3e-5 below 20.
+
+What it does not do: the shapes of the other numbers do not change with a
+whole one (a train of angles keeps its length; the score can use the first
+n of them); and compass search ends where no single whole number helps,
+which is not the best when only two moving together would (the test
+`test_the_end_is_a_point_no_neighbour_improves` shows such a case).
 
 Several blocks are tuned together by naming their numbers in one `start`:
 the score builds the whole repetition.
@@ -1120,9 +1173,9 @@ for the full plane: two approximations of an idealised reconstruction, 1 to
 3 % apart.  `forms=` takes the two matrices from any other model.
 
 Not here: a train that does not exist at an iterate ends the fit with an
-error, as in pypulseqpp (not met in the cases above); whole numbers, such as
-the centre echo, are not searched (`mr.trains.centre_echo_for_te` picks the
-centre for an echo time by trying every one).
+error, as in pypulseqpp (not met in the cases above); the centre echo is not
+searched by `fit_busse` (`mr.trains.centre_echo_for_te` picks the centre for
+an echo time by trying every one; `tune(..., whole=)` could, see above).
 
 ## Where the time goes, and what a compiler could do
 
