@@ -102,6 +102,8 @@ struct Tune {
 	unsigned inner;
 	unsigned bare;
 	unsigned upto;	/* timing only: the kernel stops after this pass (0: all) */
+	unsigned slabs;	/* of the first axis, for the passes along the inner ones (0: the default) */
+	unsigned keep;	/* the output is added to, not cleared and written */
 };
 
 Tune& tune(void);
@@ -109,6 +111,13 @@ Tune& tune(void);
 /* Whether pass `k` (1: along z in, 2: along y in, 3: the innermost,
  * 4: along y back, 5: along z back) is left out. */
 inline bool until(unsigned k) { return (0 != tune().upto) && (tune().upto < k); }
+
+/* Slabs of the first axis the inner passes are taken in: the volume between
+ * them is one slab's. */
+inline unsigned slabs(void) { return (0 != tune().slabs) ? tune().slabs : 4; }
+
+/* Whether a kernel adds its answer to what the output holds. */
+inline bool keeps(void) { return 0 != tune().keep; }
 
 /* Threads to a block: 0 asks for the measured choice (RTX 4060, 2026-12-23:
  * 128 up to a length of 256, 256 above). */
@@ -160,6 +169,7 @@ struct Outer {
 	Length l[2];
 	unsigned count;
 	unsigned centred;
+	size_t first;	/* the row the pass starts at, of all the rows */
 };
 
 /* The place, in the function the middle reads, of the frequency the
@@ -185,6 +195,8 @@ MRLANG_DEVICE size_t natural(const Outer& o, size_t row)
 {
 	if (0 == o.count)	/* one axis: the line is the whole of it */
 		return 0;
+
+	row += o.first;
 
 	if (2 == o.count)
 		return (size_t)place(o.l[0], (unsigned)(row / o.l[1].P), o.centred) * o.l[1].P
@@ -994,6 +1006,8 @@ void* scratch(int slot, size_t bytes);
 
 /* The stream the kernels run on: PyTorch's current one, set by the caller. */
 cudaStream_t stream(void);
+void before_middle(cudaStream_t s);
+void after_middle(cudaStream_t s);
 
 #else /* the host: the same blocks, one after the other, as one thread */
 
@@ -1381,10 +1395,12 @@ inline void* scratch(int slot, size_t bytes)
 }
 
 inline cudaStream_t stream(void) { return nullptr; }
+inline void before_middle(cudaStream_t) {}
+inline void after_middle(cudaStream_t) {}
 
 inline Tune& tune(void)
 {
-	static Tune t = { 1, 0, 0, 0, 0 };
+	static Tune t = { 1, 0, 0, 0, 0, 0, 0 };
 	return t;
 }
 

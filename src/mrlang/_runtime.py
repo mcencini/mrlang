@@ -323,6 +323,47 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
     return _SOLVERS[kind, wide]
 
 
+_NETWORKS: dict[str, ctypes.CDLL | None] = {}
+
+
+def network_library(kind: str) -> ctypes.CDLL | None:
+    """The module with fused steps of denoising networks (runtime/group_norm.h
+    and, on CUDA, neighbourhood attention), or None where it is not built."""
+    if kind not in _NETWORKS:
+        lib = None
+        path = _file("networks", kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
+            ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
+            affine = [ptr] * 4
+            norm = getattr(lib, f"mrlang_{kind}_group_norm")
+            vjp = getattr(lib, f"mrlang_{kind}_group_norm_vjp")
+            norm.argtypes = [ptr, ptr, ptr, *affine, f32, num, ptr]
+            vjp.argtypes = [ptr, ptr, ptr, ptr, *affine, num, ptr, ptr]
+            if kind == "cpu":
+                norm.restype = vjp.restype = None
+                norm.argtypes += [num]
+                vjp.argtypes += [num]
+            else:
+                norm.restype = vjp.restype = ctypes.c_char_p  # null, or what failed
+                norm.argtypes += [num, num, ptr, ptr]
+                vjp.argtypes += [num, ptr, ptr]
+                lib.mrlang_cuda_group_norm_workspace.restype = ctypes.c_int64
+                lib.mrlang_cuda_group_norm_workspace.argtypes = [ptr]
+                for name in ("gather_dot", "gather_sum", "scatter_sum"):
+                    fn = getattr(lib, f"mrlang_cuda_attention_{name}")
+                    fn.restype = ctypes.c_char_p
+                    fn.argtypes = [ptr, ptr, ptr, ptr, num, num, ptr]
+            fn = getattr(lib, f"mrlang_{kind}_filter3")  # and the stream, or threads
+            fn.restype = num if kind == "cpu" else ctypes.c_char_p
+            last = num if kind == "cpu" else ptr
+            fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, last]
+        _NETWORKS[kind] = lib
+    return _NETWORKS[kind]
+
+
 _ADJOINT: dict[str, ctypes.CDLL | None] = {}
 
 
@@ -607,14 +648,19 @@ def tune_lines(**settings: int) -> dict[str, int]:
     and along the innermost one (0 for the default, else 1 to 16), and
     ``bare``, the passes without their transforms (wrong answers; for timing
     the loads and stores alone), and ``upto``, the pass after which a
-    kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass).
+    kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass),
+    and ``slabs``, how many slabs of the first axis the passes along the
+    inner axes are taken in (0: the default of 4; 1: the whole volume), and
+    ``keep``, with which a kernel adds its answer to what the output holds.
     ``threads`` 0 is the measured choice by length."""
     lib = lines()
     if lib is None:
         raise RuntimeError("no line kernels here (lines_cuda.so)")
     lib.mrlang_lines_tune.restype = ctypes.c_int
     was = {}
-    for i, name in enumerate(("threads", "strided", "inner", "bare", "upto")):
+    for i, name in enumerate(
+        ("threads", "strided", "inner", "bare", "upto", "slabs", "keep")
+    ):
         if name in settings:
             was[name] = lib.mrlang_lines_tune(i, int(settings.pop(name)))
             if was[name] < 0:

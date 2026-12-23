@@ -317,7 +317,9 @@ def shared(
     function = entries * math.prod(lengths) * (storage if real else COMPLEX)
     transit = COMPLEX * lengths[0] * math.prod(spatial[1:])
     if len(spatial) == 3 and not host:
-        transit += COMPLEX * lengths[0] * lengths[1] * spatial[2]
+        # The inner passes go a slab of the first axis at a time
+        # (lines.cuh, ``slabs()``: four).
+        transit += COMPLEX * lengths[0] * lengths[1] * spatial[2] // 4
     return function + rank * transit
 
 
