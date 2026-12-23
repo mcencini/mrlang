@@ -1096,8 +1096,19 @@ def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
         return None
     m = m.expand(basis.oshape[axis:])  # (frames, *samples)
     energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
-    W = torch.einsum("tk,tj,t...->kj...", B.conj(), B, energy.to(B.dtype))
-    return Mix(W, basis.ishape, axis=axis)
+    # Hermitian at every sample, so the upper triangle is the whole of it,
+    # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
+    # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).
+    count = B.shape[1]
+    W = torch.empty(
+        (count * (count + 1) // 2, *energy.shape[1:]), dtype=B.dtype, device=m.device
+    )
+    lift = (-1, *(1,) * (energy.dim() - 1))
+    for hi in range(count):
+        for lo in range(hi + 1):
+            pair = (B[:, lo].conj() * B[:, hi]).reshape(lift)
+            W[lo + hi * (hi + 1) // 2] = (pair * energy).sum(0)
+    return Mix(W, basis.ishape, axis=axis, packed=True)
 
 
 def form(
