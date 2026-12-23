@@ -644,3 +644,47 @@ and 3 GiB of volumes.
    more only where it fits the budget and the estimate says it pays.
 5. Every benchmark prints the memory of the whole card beside the time
    (`bench_lines.py` does from now on).
+
+### The target, measurable (Matteo, 2026-12-23)
+
+"The goal is ultralow memory footprint and ultrahigh Speed, virtually equal
+to the 'infinite Memory' case - that's where advanced device memory
+management is crucial, and our compiler must automatize this for each case
+without the user needing to do so."
+
+Measured as a ratio: every case runs once with its function resident and
+once with a unit at a time on the device (`bench_lines.py`: `sets~` over
+`sets`, `pairs~` over `pairs`), and the report gives the time ratio with the
+memory of the whole card for both. The target is 1.
+
+What makes 1 reachable is that a unit's crossing hides behind the work on
+the unit before it: two slots, the next unit on a second stream, all coils
+applied to a unit once it is there (`_Crossing`, bartorch's `fetch_coset`).
+The cost model has the term (`_cost.hidden`, `_cost.smallest_hidden`): a
+unit's bytes over the host-to-card bandwidth against the compute time of a
+unit; the smallest unit whose crossing is hidden is taken. Both divide by
+the number of units alike, so what decides is the function's size against
+the whole application: 566 MiB of bfloat16 function (192^3, rank 4) crosses
+in about 95 ms at 6 GB/s, hidden behind 8 coils at 60 ms each, not behind
+one coil. Where it is not hidden the remedies are a smaller function (the
+places the samples reach, bfloat16) or keeping the units resident when the
+budget has room; the benchmark's probe replaces the 6 GB/s by a measurement.
+
+### Known methods the memory rules follow
+
+Matteo: "We have decades of compilers, hpc and mri literature at disposal".
+Each rule names the method it follows; a new one is invented only where none
+fits. Cited from memory of the literature, to be checked against the papers
+before any of it is quoted outside this file.
+
+| Rule here | Known method |
+| --- | --- |
+| algorithm (the product) apart from its schedule (passes, units, slabs), the schedule searched with a cost model | Halide (Ragan-Kelley et al., PLDI 2013); TVM's schedules |
+| transforms composed from small rules and chosen by measurement on the machine | FFTW's planner (Frigo and Johnson, 2005); SPIRAL (Pueschel et al., 2005) |
+| the least traffic a schedule can have for a memory of a given size; passes that keep a line's work inside fast memory | red-blue pebble game, I/O bounds for the FFT (Hong and Kung, 1981); cache-oblivious algorithms (Frigo et al., 1999) |
+| which unit to drop from the device when the order of use is known | farthest next use (Belady, 1966): the walk back and forth through the slots is this, for two slots |
+| a unit crossing while another is used; two slots | double buffering, software pipelining of I/O against compute |
+| planes and panels sized to a cache | loop tiling / blocking (Wolf and Lam, 1991); Anderson, Tamir et al. for MRI (arXiv 1809.04195) |
+| per-axis labels deciding what may be cut and fused | Liberman and Poser (2019); the polyhedral model's dependence analysis for the general case |
+| gradients through iterations with bounded memory (later) | checkpointing, revolve (Griewank and Walther, 2000); implicit differentiation for solvers |
+| function small enough to stream: sets, triangle, real, bfloat16, reach | BART's low-memory Toeplitz (nufft.c), bartorch (nufft_finufft.c) |

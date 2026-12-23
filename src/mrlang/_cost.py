@@ -349,3 +349,39 @@ def accepted(held: int, reference: int, budget: int) -> bool:
     headroom alone.  That it is correct and faster is measured, not
     counted here."""
     return held <= reference or held <= budget
+
+
+#: Page-locked host memory to the card, bytes a second, until a machine's
+#: own is measured (``tests/bench_lines.py`` prints it): PCIe 3.0 x16 moves
+#: about 12 GB/s, a laptop card on x8 half of that.
+HOST_TO_CARD = 6.0e9
+
+
+def hidden(unit_bytes: int, compute_seconds: float, bandwidth: float = HOST_TO_CARD):
+    """Whether a unit's crossing hides behind the work on the unit before
+    it (two slots, the next unit crossing on a second stream, all coils
+    applied to a unit once it is there), and the seconds it adds where it
+    does not."""
+    crossing = unit_bytes / bandwidth
+    return crossing <= compute_seconds, max(0.0, crossing - compute_seconds)
+
+
+def smallest_hidden(
+    function_bytes: int,
+    compute_seconds: float,
+    units=(8, 4, 2, 1),
+    bandwidth: float = HOST_TO_CARD,
+) -> int:
+    """Into how many units a function is cut: the most (the smallest
+    footprint) whose crossing still hides behind a unit's share of the
+    work, else the fewest crossings' worth of waiting.  Memory first: a
+    larger unit is taken only when the smaller one would cost time."""
+    for count in units:
+        ok, _ = hidden(function_bytes // count, compute_seconds / count, bandwidth)
+        if ok:
+            return count
+    return min(
+        units,
+        key=lambda c: c
+        * hidden(function_bytes // c, compute_seconds / c, bandwidth)[1],
+    )

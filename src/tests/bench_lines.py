@@ -126,6 +126,22 @@ def peak(apply, x):
     return (extra + held) / 2**20
 
 
+if device.type == "cuda" and not args.child:
+    # What a unit's crossing costs: page-locked host memory to the card.
+    block = torch.empty(256 << 20, dtype=torch.uint8, pin_memory=True)
+    there = torch.empty(256 << 20, dtype=torch.uint8, device=device)
+    took = []
+    for _ in range(5):
+        settle()
+        start = time.perf_counter()
+        there.copy_(block, non_blocking=True)
+        settle()
+        took.append(time.perf_counter() - start)
+    print(f"host to card, page-locked: {256 / 1024 / min(took):.1f} GiB/s")
+    report.append({"host_to_card_GiB_s": 256 / 1024 / min(took)})
+    del block, there
+    torch.cuda.empty_cache()
+
 for shape in sizes:
     g = torch.Generator().manual_seed(7)
     samples = 40 * shape[0] * shape[1]
@@ -145,9 +161,19 @@ for shape in sizes:
     if not args.child:
         print(f"\n{shape}, {args.coils} coils, {samples} samples")
     answers, rows = {}, {}
-    for how in ("sets", "lines") if args.child else ("sets", "pairs", "octet", "lines"):
+    # A name ending in "~" is the same kernels with the function kept in
+    # host memory and a unit at a time on the card (a set, or a pair of
+    # sets): the small footprint.  The target is its time over the
+    # resident one's = 1.
+    variants = ("sets", "sets~", "pairs", "pairs~", "octet", "lines")
+    for how in ("sets", "lines") if args.child else variants:
         try:
-            E = mr.Sense(maps, traj=traj, toeplitz=how, **more)
+            E = mr.Sense(maps, traj=traj, toeplitz=how.rstrip("~"), **more)
+            nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+            nufft._stream_sets = how == "sets~"
+            nufft._stream_pairs = how == "pairs~"
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             N = E.N
             _runtime.LINE_CALLS.update(fused=0, plain=0)
             answers[how] = N(x)
@@ -244,6 +270,14 @@ for shape in sizes:
             print("  line kernels by (threads, lines along outer axes, lines along x):")
             for k in order[:5] + order[-2:]:
                 print(f"    {k}: {best[k]:.2f} ms")
+    for small in ("sets~", "pairs~"):
+        if small in rows and small[:-1] in rows and "ms" in rows[small]:
+            ratio = rows[small]["ms"] / rows[small[:-1]]["ms"]
+            print(
+                f"  {small} over {small[:-1]}: time x{ratio:.2f}, card "
+                f"{rows[small]['card_MiB']:.0f} against "
+                f"{rows[small[:-1]]['card_MiB']:.0f} MiB (target x1.00)"
+            )
     for how, row in rows.items():
         if how == "sweep":
             continue

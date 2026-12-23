@@ -142,3 +142,16 @@ def test_the_cpu_default_gives_way_to_the_sets_under_a_small_budget():
     with mr.memory(budget=64 * 1024):
         plan = mr.Sense(maps, traj=traj).N.plan()
     assert "zero-filled" not in plan and "sum of 8 terms" in plan
+
+
+def test_a_unit_crossing_hides_behind_compute():
+    from mrlang import _cost
+
+    # 192^3, rank 4, bfloat16: 566 MiB of function; 8 coils at 60 ms each.
+    function = 10 * 8 * 192**3 * 2
+    assert _cost.smallest_hidden(function, 8 * 0.060) == 8
+    # One coil: the crossing of everything (95 ms) is longer than the work,
+    # in any number of units, since both divide alike; the units are then
+    # as few as wait least.
+    ok, extra = _cost.hidden(function // 4, 0.060 / 4)
+    assert not ok and extra > 0

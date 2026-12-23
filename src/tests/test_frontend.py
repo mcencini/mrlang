@@ -1905,6 +1905,20 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
             assert "pair kernels" in E.N.plan()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
+    # The function in host memory, a pair of sets at a time on the card
+    # (bartorch's psf_host with unit 2), in the type it was asked in.
+    if coils:
+        E = mr.Sense(maps, traj=traj, basis=B, toeplitz="pairs")
+        nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+    else:
+        E = nufft = mr.NUFFT(traj, image, basis=B, toeplitz="pairs", storage=storage)
+    nufft._stream_pairs = True
+    plan = E.N.plan()
+    assert "in host memory" in plan and "a pair of sets" in plan
+    for _ in range(3):  # back and forth through the slots
+        got = E.N(x)
+        bound = 1e-4 if storage is None and not coils else 5e-3  # bfloat16
+        assert (got - results["sets"]).norm() <= bound * scale
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
