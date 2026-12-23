@@ -2880,3 +2880,50 @@ def test_a_plan_pointed_at_another_trajectory():
     other = mr.NUFFT(second[:200], (3, *spatial))
     assert other._points.take(B._points) == 0
     assert rel(B(x), want) < 1e-6
+
+
+@pytest.mark.parametrize("sampling", ["traj", "mask"])
+def test_segments_fitted_from_a_field_map(sampling):
+    """``mr.FieldCorrected(E, field_map, readout_time)`` fits the segments
+    (mri-nufft): the result is the encoding of the image under the phase
+    ``exp(2 pi i f t)`` each voxel has at each sample's time, and what
+    bartorch's ``FieldCorrected`` gives."""
+    pytest.importorskip("mrinufft")
+    g = torch.Generator().manual_seed(41)
+    n, coils, shots, points = 24, 3, 12, 40
+    maps = torch.randn(coils, n, n, dtype=torch.complex64, generator=g)
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1, 1, n), torch.linspace(-1, 1, n), indexing="ij"
+    )
+    field = 60 * xx + 30 * yy**2  # Hz
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    if sampling == "traj":
+        traj = (torch.rand(shots, points, 2, generator=g) - 0.5) * n
+        E = mr.Sense(maps, traj=traj)
+        times = torch.linspace(0, 4e-3, points).expand(shots, points).contiguous()
+        along = times[0]
+    else:
+        E = mr.Sense(maps, mask=torch.ones(n, n))
+        times = along = torch.linspace(0, 4e-3, n)
+    A = mr.FieldCorrected(E, field, times, segments=6)
+    want = torch.zeros(A.oshape, dtype=torch.complex64)
+    for j, t in enumerate(along):
+        want[..., j] = E(x * torch.exp(2j * torch.pi * field * t))[..., j]
+    assert rel(A(x), want) < 2e-3
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    a, b = torch.vdot(A(x).flatten(), y.flatten()), torch.vdot(
+        x.flatten(), A.H(y).flatten()
+    )
+    assert abs(a - b) < 1e-4 * abs(a)
+    try:
+        import bartorch.linop as bl
+    except ImportError:
+        return
+    if sampling == "traj":
+        other = bl.NoncartesianSense(maps, (n, n), traj=traj)
+    else:
+        other = bl.CartesianSense(maps, (n, n), pattern=torch.ones(n, n))
+    theirs = bl.FieldCorrected(other, field, times, segments=6)
+    assert rel(A(x), theirs(x).reshape(A.oshape)) < 1e-5
+    with pytest.raises(ValueError, match="one value"):
+        mr.FieldCorrected(E, torch.full((n, n), 5.0), times)
