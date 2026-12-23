@@ -2855,3 +2855,28 @@ def test_function_shared_by_operators_over_the_same_samples():
     del A, B, C, D, NA, NB, NC, ND
     gc.collect()
     assert len(_nufft._FUNCTIONS) == before
+
+
+def test_a_plan_pointed_at_another_trajectory():
+    """Items taking turns hand their transform plan on instead of freeing
+    it: the plan is pointed at the next item's samples (bartorch's
+    ``side_retarget``).  The result is that of a plan made for them."""
+    g = torch.Generator().manual_seed(37)
+    spatial = (20, 24)
+    first = (torch.rand(300, 2, generator=g) - 0.5) * 20
+    second = (torch.rand(300, 2, generator=g) - 0.5) * 20
+    x = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    y = torch.randn(3, 300, dtype=torch.complex64, generator=g)
+    A, B = mr.NUFFT(first, (3, *spatial)), mr.NUFFT(second, (3, *spatial))
+    fresh = mr.NUFFT(second, (3, *spatial))
+    want, back = fresh(x), fresh.H(y)
+    A(x), A.H(y)  # makes both of A's plans
+    assert B._points.take(A._points) == 2
+    assert rel(B(x), want) < 1e-6 and rel(B.H(y), back) < 1e-6
+    # A makes its own again, and nothing is handed to one that has plans.
+    assert rel(A(x), mr.NUFFT(first, (3, *spatial))(x)) < 1e-6
+    assert B._points.take(A._points) == 0
+    # Not between transforms made differently.
+    other = mr.NUFFT(second[:200], (3, *spatial))
+    assert other._points.take(B._points) == 0
+    assert rel(B(x), want) < 1e-6

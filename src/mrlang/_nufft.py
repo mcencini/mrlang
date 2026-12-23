@@ -147,6 +147,18 @@ class _Points:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
 
+    def take(self, other: _Points) -> int:
+        """Take the plans of ``other``, pointed at these samples: the number
+        handed over, 0 where the two are not made alike (bartorch's
+        ``side_retarget``, src/csrc/substitute/nufft_finufft.c)."""
+        take = getattr(self.lib, f"mrlang_{self.kind}_nufft_take", None)
+        if take is None or other.lib is not self.lib:
+            return 0
+        if self.kind == "cuda":
+            with torch.cuda.device(self.device):
+                return int(take(self.handle, other.handle))
+        return int(take(self.handle, other.handle))
+
 
 def _basis_is_real(basis: torch.Tensor) -> bool:
     """Whether a basis leaves the function A^H A convolves with real.
@@ -1123,7 +1135,8 @@ class NUFFT(LinearOperator):
     def _take_turn(self) -> None:
         """Among the items of one encoding, keep one cuFINUFFT plan on the
         card when their fine grids together would not fit: the plan of the
-        item last used is released before this one's is made.  bartorch runs
+        item last used is handed to this one, pointed at its samples (or
+        released, where the two differ).  bartorch runs
         the items of an encoding axis through one transform at a time in the
         same way (src/bartorch/linop/_sense.py, ``_item_vector``)."""
         group = self._group
@@ -1132,7 +1145,10 @@ class NUFFT(LinearOperator):
         last = group.get("last")
         last = last() if last is not None else None
         if last is not None and last is not self._points and not group["resident"]:
-            last.release()
+            # The plan goes on to this item, pointed at its samples; where
+            # the two are not made alike it is freed and one is made.
+            if not self._points.take(last):
+                last.release()
         group["last"] = weakref.ref(self._points)
 
     def _plain(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:

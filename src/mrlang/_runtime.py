@@ -181,6 +181,10 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
         getattr(lib, pre + "destroy").restype = None
+        take = getattr(lib, pre + "take", None)  # absent from older builds
+        if take is not None:
+            take.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            take.restype = ctypes.c_int
         getattr(lib, pre + "apply").argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,
