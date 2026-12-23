@@ -808,6 +808,27 @@ def test_admm_from_host_memory(name):
         assert rel(mr.admm(A.N, b, SPLITS[name](), **how).cpu(), want) < 1e-6
         got = mr.admm(A.N, host, SPLITS[name](), device="cuda", **how)
         assert got.device.type == "cpu" and rel(got, want) < 1e-6
+    # Where a prior is given its argument, and the memory lent to it meanwhile.
+    places, taken = [], []
+
+    def look(v):
+        places.append(v.device.type)
+        taken.append(torch.cuda.memory_allocated())
+        return 0.9 * v
+
+    with torch.no_grad():
+        mr.admm(A.N, b, mr.priors.ImplicitPrior(look), **how)
+        assert set(places) == {"cuda"}
+        whole = max(taken)
+        with mr.memory(budget="1MiB"):
+            for from_host in (False, True):
+                places.clear(), taken.clear()
+                prior = mr.priors.ImplicitPrior(look, from_host=from_host)
+                x = mr.admm(A.N, b, prior, **how)
+                assert rel(x.cpu(), mr.admm(A.N, b, prior, **how).cpu()) < 1e-6
+                assert set(places) == {"cpu" if from_host else "cuda"}
+                image = b.numel() * b.element_size()
+                assert whole - max(taken) >= (5 + from_host) * image
     if name == "in place":  # autograd takes no such step
         return
     grads = []
