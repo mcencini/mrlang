@@ -613,7 +613,7 @@ using Prepare = int (*)(void *context, int32_t point, double lam);
 
 struct Newton {
   const Program *encoding; // E^H E on the images, or null for none
-  Point *points;           // two; one is used where every step is taken
+  Point *points;           // two, or one: see `single`
   Evaluate evaluate;
   Prepare prepare; // or null
   Monitor monitor; // or null
@@ -627,6 +627,9 @@ struct Newton {
   int32_t data;         // E^H y
   int32_t z;            // see System
   int32_t taken;        // on return, how many steps were
+  // Damped, with one derivative held for two: a refused step makes that of the
+  // point before it once more.
+  int32_t single;
 };
 
 /// min_x |E M(x) - y|^2 + lam |x - x0|^2 in the image domain.  With no damping
@@ -692,14 +695,17 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
       const int32_t trial = CG_P; // free between two solves
       double other = 0;
       v.gap(at(f.x), at(CG_X), nullptr, 1, at(trial), f.n);
-      if (look(1 - point, trial, f.weights[i], !last, other))
+      const int32_t next = f.single ? point : 1 - point;
+      if (look(next, trial, f.weights[i], !last, other))
         return -1;
       // The misfit is a difference of large numbers: allow for rounding.
       if (other <= cost + 1e-6 * f.energy) {
         v.combine(false, 1, at(trial), at(f.x), f.n);
-        point = 1 - point, cost = other, mu *= 0.2;
+        point = next, cost = other, mu *= 0.2;
         ++f.taken;
       } else {
+        if (f.single && !last && f.evaluate(f.context, point, f.x, true))
+          return -1;
         v.combine(false, 1, at(f.held), at(CG_R), f.n);
         mu *= 10;
       }

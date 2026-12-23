@@ -113,6 +113,26 @@ with 4 coils, 5 coefficients, 10 steps of 10 cg iterations:
 | 64 x 64 | 66 ms, 6.3 MiB | 55 ms, 2.2 MiB |
 | 192 x 192 | 418 ms, 56 MiB | 362 ms, 20 MiB |
 
+Memory comes first in what a fit keeps:
+
+- Without an encoding the voxels are apart. Each voxel's `[J, y - M(x)]` is reduced by a
+  QR factorization to a matrix with one row more than there are parameters, a slab of
+  voxels at a time (`_model._Reduced`; BlochSim's `_execution.py` cuts voxels the same
+  way). Nothing with as many rows as there are samples outlives its slab.
+- With an encoding, `J` is kept whole. Damping needs the derivative of the point before
+  when a step is refused. Two are held up to 64 MiB each; beyond, one, and a refused step
+  simulates once more.
+- `mr.varpro` and the products of a Jacobian too large to keep work in the same slabs:
+  16 MiB on a CPU, 64 on a card.
+
+A fingerprinting fit without an encoding, 500 samples, T1 and T2, 10 steps of 10 cg
+iterations on four CPU cores, peak of the process beside the data:
+
+| Image | before | in slabs |
+|---|---|---|
+| 128 x 128, `gauss_newton` | 13.0 s, 503 MiB | 3.8 s, 69 MiB |
+| 128 x 128, `varpro` | 9.9 s, 571 MiB | 6.8 s, 70 MiB |
+
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
