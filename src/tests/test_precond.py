@@ -201,7 +201,10 @@ def test_gradients_are_those_of_the_solution(device):
 
     def admm(precond, cg_iters):
         def solve(rhs, w):
-            prior = mr.priors.TotalVariation((-2, -1), w * 0.1 * size)
+            # A weight at which no difference sits at the threshold: there the
+            # derivative jumps, and at a tenth of it the same solve gave
+            # gradients up to 3 % apart with 1 to 4 threads (here 4e-4).
+            prior = mr.priors.TotalVariation((-2, -1), w * size)
             return mr.admm(
                 A.N,
                 rhs,
@@ -215,7 +218,7 @@ def test_gradients_are_those_of_the_solution(device):
         return solve
 
     for got, want in zip(grads(admm(M, 4)), grads(admm(None, 30)), strict=True):
-        assert rel(got, want) < 2e-2
+        assert rel(got, want) < 5e-3
 
 
 def test_forward_derivative(device):
