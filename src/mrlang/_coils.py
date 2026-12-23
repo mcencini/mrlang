@@ -9,6 +9,7 @@ coils in use: riesling's way, and bartorch's ``kernels=True``
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import torch
@@ -56,72 +57,59 @@ def kernels_to_maps(
     """The maps a bank of kernels stands for: each kernel zero-padded about
     index ``n // 2`` and transformed back.
 
-    Taken an axis at a time, as bartorch's ``fetch_slab`` does: an axis is
-    padded only when it is transformed, so along the first only the lines
-    through the kernel are transformed, along the second the planes through
-    it, and only the last is the whole grid."""
+    Taken an axis at a time, as bartorch's ``fetch_slab`` does (src/csrc/ops/
+    sense.c): along the first axis only the lines through the kernel, along
+    the second the planes through it, and only the last is the whole grid.
+    A kernel is a few samples across, so an axis is a product with a matrix
+    of ``n`` by those few, where bartorch zero-fills and transforms: the whole
+    grid is written once, in place of filled, transformed and modulated.
+    """
     spatial = tuple(spatial)
     lead = kernels.dim() - len(spatial)
-    # Each axis's centred unitary transform is a modulation, a plain
-    # transform and a modulation again.  As bartorch does on a card, the
-    # modulation before goes on the kernel, a few samples across, and the
-    # ones after go on in passes over the finished maps; no array is rolled.
-    cur, after = kernels, []
+    cur = kernels
+    shape = list(kernels.shape)
+    last = len(spatial) - 1
+    if out is not None:
+        out_flat = out.reshape(-1, spatial[-1])
+        if out_flat.data_ptr() != out.data_ptr() or kernels.requires_grad:
+            out_flat = None
     for a, n in enumerate(spatial):
         dim = lead + a
-        m = cur.shape[dim]
-        shape = [1] * cur.dim()
-        if m <= n:
-            before, post = _modulation(n, kernels.device)
-            shape[dim] = m
-            start = n // 2 - m // 2
-            cur = cur * before[start : start + m].reshape(shape)
-            cur = _resize_centre(cur, dim, n)
-            cur = torch.fft.ifft(cur, dim=dim, norm="ortho")
-            after.append((a, post))
-        else:  # a kernel wider than the grid: cropped, the plain way
-            cur = _resize_centre(cur, dim, n)
-            cur = torch.fft.fftshift(
-                torch.fft.ifft(
-                    torch.fft.ifftshift(cur, dim=dim), dim=dim, norm="ortho"
-                ),
-                dim=dim,
-            )
-    if out is None:
-        out = cur if cur is not kernels else cur.clone()
-        target = out
-    else:
-        target = out.view(cur.shape)
-        target.copy_(cur)
-    for a, post in after:
-        shape = [1] * target.dim()
-        shape[lead + a] = spatial[a]
-        target.mul_(post.reshape(shape))
-    return out
+        m = shape[dim]
+        shape[dim] = n
+        T = _synthesis(m, n, kernels.dtype, kernels.device)
+        before, after = math.prod(shape[:dim]), math.prod(shape[dim + 1 :])
+        if a < last:
+            cur = T @ cur.reshape(before, m, after)
+        elif out is None or out_flat is None:
+            cur = cur.reshape(before, m) @ T.T
+        else:
+            torch.matmul(cur.reshape(before, m), T.T, out=out_flat)
+            return out
+    cur = cur.reshape(shape)
+    return cur if out is None else out.copy_(cur.view(out.shape))
 
 
-_MODULATIONS: dict = {}
+_SYNTHESIS: dict = {}
 
 
-def _modulation(n: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """``centred_ifft(x) = post * ifft(before * x)`` along an axis of ``n``:
-    the conjugates of the forward transform's phases (``FFT._phases``)."""
-    key = (n, device)
-    if key not in _MODULATIONS:
-        s_ = n // 2
-        j = torch.arange(n, dtype=torch.float64)
-        angle = -2 * torch.pi * ((j * s_) % n) / n
-        before = torch.polar(torch.ones(n, dtype=torch.float64), angle)
-        constant = 2 * torch.pi * ((s_ * s_) % n) / n
-        post = before * torch.polar(
-            torch.tensor(1.0, dtype=torch.float64),
-            torch.tensor(constant, dtype=torch.float64),
+def _synthesis(
+    m: int, n: int, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """The centred unitary inverse transform of ``m`` samples about the centre
+    of ``n``, as a matrix ``(n, m)``; more samples than ``n`` are cropped."""
+    key = (m, n, dtype, device)
+    if key not in _SYNTHESIS:
+        where = torch.arange(n) - n // 2
+        frequency = torch.arange(m) - m // 2
+        turns = (where[:, None] * frequency) % n
+        T = torch.polar(
+            torch.full((n, m), 1.0 / math.sqrt(n), dtype=torch.float64),
+            2 * math.pi * turns.double() / n,
         )
-        _MODULATIONS[key] = (
-            before.to(device, torch.complex64),
-            post.to(device, torch.complex64),
-        )
-    return _MODULATIONS[key]
+        kept = (frequency >= -(n // 2)) & (frequency < n - n // 2)
+        _SYNTHESIS[key] = (T * kept).to(dtype).to(device)
+    return _SYNTHESIS[key]
 
 
 class _Bank(Later):
@@ -239,6 +227,32 @@ class _Slab(Coils):
             return
         self._hold[1] = token
         kernels_to_maps(self._kernels, self._spatial, out=self._hold[0])
+
+
+class OneByOne:
+    """The maps of a :class:`CoilKernels` for kernels that take one coil at a
+    time: each is made when it is asked for, in one buffer."""
+
+    def __init__(self, kernels: torch.Tensor, spatial, device: torch.device) -> None:
+        self.kernels = kernels.to(device)
+        self.shape = (kernels.shape[0], *spatial)
+
+    def opened(self):
+        """For one application: gives the map of a coil, until the next is asked
+        for.  The work is queued in order, so the buffer may be used again."""
+        into = torch.empty(
+            self.shape[1:], dtype=torch.complex64, device=self.kernels.device
+        )
+        there = None
+
+        def take(coil: int) -> torch.Tensor:
+            nonlocal there
+            if coil != there:
+                kernels_to_maps(self.kernels[coil], self.shape[1:], out=into)
+                there = coil
+            return into
+
+        return take
 
 
 def _is(op: LinearOperator) -> bool:

@@ -1913,6 +1913,16 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
             assert (into - results[how]).norm() <= 1e-6 * into.norm()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
+    if coils:
+        # Maps kept as k-space kernels are made for a coil at a time.
+        small = mr.coil_kernels(maps, 9)
+        whole = mr.Sense(mr.kernels_to_maps(small, (n, n, n)), traj=traj, basis=B)
+        C = mr.CoilKernels(small, image)
+        E = mr.NUFFT(traj, C.oshape, basis=B, toeplitz="pairs") @ C
+        assert "Coils.H @ Pairs @ Coils" in E.N.plan()
+        want = whole.N(x)
+        assert (E.N(x) - want).norm() <= 1e-3 * want.norm()
+        assert C._bank.made is None and not C._scratch
     # The function in host memory, a pair of sets at a time on the card
     # (bartorch's psf_host with unit 2), in the type it was asked in.
     if coils:

@@ -102,6 +102,11 @@ def octet_grid(spatial: tuple[int, ...]) -> tuple[int, ...] | None:
     return grid if all(grid) else None
 
 
+def _maps_at(maps):
+    """What gives a coil's map: a part of the bank, or made on the spot."""
+    return maps.opened() if hasattr(maps, "opened") else maps.__getitem__
+
+
 class Pairs(LinearOperator):
     """``sum over coils of conj(map) T (map x)`` with ``T`` the Toeplitz
     normal, a pair of sets at a time.
@@ -156,13 +161,14 @@ class Pairs(LinearOperator):
         return self  # a real symmetric function: self-adjoint
 
     def _around(self, left, right) -> LinearOperator:
-        from ._coils import CoilKernels
+        from ._coils import CoilKernels, OneByOne
         from ._linop import Coils
 
-        # Maps kept as k-space kernels are made a slab at a time; asking for
-        # them whole here would make and keep the bank of all coils.
         if isinstance(right, CoilKernels):
-            return None
+            if right.oshape[1:] != self.ishape[1:]:
+                return None
+            made = OneByOne(right.kernels, right.spatial, self.device)
+            return Pairs(right.ishape, self.sets, made, self.state, self.device)
         maps = getattr(right, "weights", None)
         if isinstance(right, Coils) and maps is not None and maps.dim() == 5:
             # With a basis the maps are (coils, 1, z, y, x): the same map
@@ -224,14 +230,17 @@ class Pairs(LinearOperator):
         with torch.cuda.device(x.device):
             lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
             if self.maps is not None:
-                each = [(x, out, self.maps[c]) for c in range(self.maps.shape[0])]
+                take = _maps_at(self.maps)
+                each = [(x, out, c) for c in range(self.maps.shape[0])]
             else:
                 flat_in = x.reshape(-1, r, n, n, n)
                 flat_out = out.reshape(-1, r, n, n, n)
                 each = [(flat_in[c], flat_out[c], None) for c in range(len(flat_in))]
             for k, first, second, wait, done in turns:
-                for c, (src, dst, m) in enumerate(each):
-                    mp = None if m is None else m.data_ptr()
+                if self.maps is not None and k % 2:
+                    each.reverse()  # the coil whose map is there goes first
+                for c, (src, dst, coil) in enumerate(each):
+                    mp = None if coil is None else take(coil).data_ptr()
                     lib.bartorch_paired_in(
                         handle, k, src.data_ptr(), volume, mp, scratch.data_ptr()
                     )
@@ -334,13 +343,12 @@ class Octet(LinearOperator):
         return self
 
     def _around(self, left, right) -> LinearOperator:
-        from ._coils import CoilKernels
+        from ._coils import CoilKernels, OneByOne
         from ._linop import Coils
 
-        # Maps kept as k-space kernels are made a slab at a time; asking for
-        # them whole here would make and keep the bank of all coils.
         if isinstance(right, CoilKernels):
-            return None
+            made = OneByOne(right.kernels, right.spatial, self.state["device"])
+            return Octet(right.ishape, maps=made, state=self.state)
         maps = getattr(right, "weights", None)
         ok = (
             isinstance(right, Coils)
@@ -377,17 +385,18 @@ class Octet(LinearOperator):
         with torch.cuda.device(x.device):
             lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
             if self.maps is not None:
-                each = [(x, out, self.maps[c]) for c in range(self.maps.shape[0])]
+                take = _maps_at(self.maps)
+                each = [(x, out, c) for c in range(self.maps.shape[0])]
             else:
                 spatial = self.ishape[-3:]
                 flat_in, flat_out = x.reshape(-1, *spatial), out.reshape(-1, *spatial)
                 each = [(flat_in[c], flat_out[c], None) for c in range(len(flat_in))]
-            for src, dst, m in each:
+            for src, dst, coil in each:
                 lib.bartorch_octet_normal(
                     handle,
                     dst.data_ptr(),
                     src.data_ptr(),
-                    None if m is None else m.data_ptr(),
+                    None if coil is None else take(coil).data_ptr(),
                     scratch.data_ptr(),
                 )
             code = lib.mrlang_cuda_paired_last_error()
