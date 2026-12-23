@@ -334,14 +334,28 @@ def _leja(roots: np.ndarray) -> np.ndarray:
     return a[n, :]
 
 
-def _flipped_pulse(roots, flips, target: float, n: int) -> np.ndarray:
+#: The largest |beta| a root-flipped pulse is scaled to when its centre is
+#: set: alpha is found from 1 - |beta|^2, which must stay above zero.
+BETA_CEILING = 0.999
+
+
+def _flipped_pulse(
+    roots, flips, target: float, n: int, centre: float | None = None
+) -> np.ndarray:
     """The pulse whose beta has ``roots``, ``flips`` reflected, spectral peak
-    ``target``."""
+    ``target``; or, with ``centre``, that value at the centre of the band,
+    where the peak then stays a pulse can play (``BETA_CEILING``)."""
     roots = np.where(flips, 1.0 / np.conj(roots), roots)
     beta = np.zeros(n, dtype=np.complex128)
     beta[n - roots.size - 1 :] = np.poly(roots)
     padded = 1 << int(np.ceil(np.log2(16 * n)))
-    beta *= target / np.abs(np.fft.fft(beta, padded)).max()
+    spectrum = np.abs(np.fft.fft(beta, padded))
+    scale = target / spectrum.max()
+    if centre is not None:
+        raised = centre / spectrum[0]
+        if raised * spectrum.max() <= max(target, BETA_CEILING):
+            scale = raised
+    beta *= scale
     return _beta_to_rf(beta, False)
 
 
@@ -399,7 +413,16 @@ def _root_flip(
             f"2**{MAX_ROOT_FLIP_CANDIDATES}; lower the time-bandwidth product"
         )
     flips, _ = _root_flip_search(roots, candidates, target, n)
-    return _flipped_pulse(roots, flips, target, n)
+    # The nominal flip is the one at the centre of the slice (Matteo,
+    # 2026-12-23), as for the pulses that are not root-flipped, whose beta has
+    # a gain of 1 there.  pypulseqpp 0.0.111, after SigPy, sets the peak of
+    # the profile to the top of the ripple instead, which leaves the centre
+    # of a 90 degree pulse up to 7 % over the flip or 2 % under it.  A 180
+    # degree pulse cannot be raised (|beta| is at most 1 and its profile
+    # peaks beside the centre): there nothing changes, and the centre stays
+    # under the flip by the ripple.
+    centre = float(np.sin(NOMINAL_FLIP[pulse_type] / 2.0))
+    return _flipped_pulse(roots, flips, target, n, centre)
 
 
 def _resampled(rf: np.ndarray, n: int) -> np.ndarray:

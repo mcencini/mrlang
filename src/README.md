@@ -455,6 +455,8 @@ sub-bands) and `bloch_siegert` encodes B1 in the phase.
 `spectral_spatial` excites a slice only within a band of frequencies (water
 and not fat), on an alternating gradient.  `selective_2d` excites a 2-D
 pattern under a gradient you give, such as a spiral from `traj_to_grad`.
+The flip a pulse is asked for is the one at the centre of what it selects
+(the slice, each band, the 2-D target), not a mean over it.
 `small_tip` designs a pulse for any pattern at any positions against maps,
 one waveform per transmit channel, and `rf_shim` a static shim:
 

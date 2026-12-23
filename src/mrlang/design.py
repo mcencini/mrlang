@@ -3097,13 +3097,22 @@ def selective_2d(
     centre or gradients that move far in one sample: the sign of the
     transform (its pattern came out mirrored through the centre), the moment
     is counted from the middle of each sample (not from its start), and the
-    scale is fitted to the pattern through the simulator (not set by the
-    pulse's area, which is the flip at the centre only).
+    scale is set through the simulator at the centre of the target (not by
+    the pulse's area, which is the flip at the centre of the field of view).
+    pypulseqpp does the same since its pull request 319.
 
     Parameters
     ----------
     flip : float
-        The flip, in radians, where the pattern is 1.
+        The nominal flip, in radians: the one at the centre of the target,
+        as the nominal flip of a slice-selective pulse is the one at the
+        centre of the slice.  For the disc that is its centre; for a
+        ``target``, the points farthest from its half-maximum contour (their
+        mean, if several), where the pattern's own value is reached times
+        ``flip``.  Elsewhere in the pattern the flip ripples about it.  With
+        ``maps``, ``off_resonance``, ``magnitude_only`` or a
+        ``regularization`` the pulse is instead fitted to ``flip`` times the
+        pattern by least squares (:func:`small_tip`).
     gradient : tensor ``(samples, 2)``
         The gradient the pulse is played under, in T/m, on the raster ``dt``:
         a spiral from :func:`traj_to_grad`, usually followed by its retrace
@@ -3241,12 +3250,15 @@ def selective_2d(
     size = float(weights.abs().sum())
     if not size > 0.0:
         raise ValueError("the pulse is zero wherever it may play")
-    # The scale is fitted: the small-tip response of the shape, which is the
-    # simulator played on it at a tiny flip, against the pattern, by least
-    # squares over the grid.  (pypulseqpp 0.0.111 scales by the pulse's
-    # area, the flip at the centre of the field of view, and so gives a
-    # pattern that is small or zero there several times the flip asked for.)
+    # The flip asked for is the one at the centre of the target, as the
+    # nominal flip of a slice-selective pulse is the one at the centre of the
+    # slice (pypulseqpp's _response_scale): the small-tip response of the
+    # shape there, which is the simulator played on it at a tiny flip, is
+    # brought to the pattern's value.  (The pulse's area would give the flip
+    # at the centre of the field of view, which a target need not cover.)
     from ._pulse import spinors
+
+    values, places = _flip_reference(wanted, coordinates, target, count)
 
     ratio = gamma / GAMMA  # mr.spinors plays protons
     tiny = 1e-4 / size
@@ -3255,9 +3267,39 @@ def selective_2d(
         weights * (tiny / (2.0 * math.pi * GAMMA * dt)),
         dt,
         gradient=torch.cat([played * ratio, flat], dim=1),
-        positions=torch.cat([coordinates, coordinates.new_zeros((len(wanted), 1))], 1),
+        positions=torch.cat([places, places.new_zeros((len(places), 1))], 1),
     )
-    reached = -2.0 * (a * b).conj() / tiny
-    aim = -1j * flip * wanted  # a real pulse of flip t leaves Mxy = -i t
-    scale = torch.vdot(reached, aim) / torch.vdot(reached, reached)
-    return (scale * weights / (2.0 * math.pi * gamma * dt)).to(dtype)
+    # A real pulse of flip t leaves Mxy = -i t.
+    reached = float((-2.0j * (a * b).conj() / tiny / values).real.mean())
+    if not reached > 0.0:
+        raise ValueError("the target has no response on this trajectory")
+    return (flip / reached * weights / (2.0 * math.pi * gamma * dt)).to(dtype)
+
+
+def _flip_reference(wanted, coordinates, target, count):
+    """The pattern's values and the places where its flip is the nominal one.
+
+    pypulseqpp's ``_flip_reference`` (``src/pypulseqpp/_rf_pulses.py``): a
+    disc has its centre; a target has the points farthest from its edge, its
+    half-maximum contour, which is the centre of a disc or a rectangle and
+    lies inside an L or a ring, whose centroids need not.  The border of the
+    grid counts as an edge, for a target that reaches it.  The distance is
+    SciPy's ``distance_transform_edt`` there; here every point inside is
+    measured against every point outside, which is as exact."""
+    if target is None:
+        return (
+            torch.ones(1, dtype=torch.complex128),
+            torch.zeros((1, 2), dtype=torch.float64),
+        )
+    magnitude = wanted.abs().reshape(count, count)
+    padded = torch.zeros((count + 2, count + 2), dtype=torch.bool)
+    padded[1:-1, 1:-1] = magnitude >= 0.5 * magnitude.max()
+    inside, outside = padded.nonzero(), (~padded).nonzero()
+    depth = torch.empty(len(inside), dtype=torch.int64)
+    chunk = max(1, 4_000_000 // len(outside))
+    for start in range(0, len(inside), chunk):
+        apart = inside[start : start + chunk, None, :] - outside[None, :, :]
+        depth[start : start + chunk] = apart.pow(2).sum(dim=2).min(dim=1).values
+    deepest = inside[depth == depth.max()] - 1
+    chosen = deepest[:, 0] * count + deepest[:, 1]
+    return wanted[chosen], coordinates[chosen]

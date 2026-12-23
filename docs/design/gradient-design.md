@@ -683,6 +683,46 @@ with `"ls"` and of 0.953 to 1 with `"pm"`, `"min"` or `"max"`.  The minimum-phas
 pulse has its peak at 83 % of its duration and a peak B1 of 10.1 uT, against
 12.7 uT for `"ls"` and 11.3 uT for `"pm"`.
 
+### The nominal flip is the one at the centre
+
+Matteo (2026-12-23): "for standard pulses the nominal flip angle is the one
+in center of slice, not the average over it".  Every pulse of `mr.design`
+was played through `mr.spinors` at the centre of what it selects
+(`test_the_nominal_flip_is_the_one_at_the_centre_of_the_slice`):
+
+| Pulse | Flip at the centre over the flip asked for | |
+| --- | --- | --- |
+| `slr`, every kind and filter | 1.00000 | as it was (the rule above) |
+| `multiband`, each band | 0.998 to 1.001 | as it was: the single pulse's, plus what the other bands leak |
+| `spectral_spatial`, centre of the slice on resonance | 1.0000000 | as it was |
+| `slr(root_flip=True)`, 90 degrees (`"ex"`, `"sat"`) | 1.031 to 1.065 and 0.980 to 0.992 before, 1.00000 to 1.00003 now | **changed** |
+| `selective_2d`, closed formula | fitted over the pattern before, the centre of the target now | **changed**, see its section |
+| `slr(root_flip=True)`, 180 degrees | 0.90 to 0.97 | left: see below |
+| `gslider`, `hadamard`, centres of the sub-slices | 0.976 to 0.984, 1.024 to 1.030 | left: see below |
+| `b1_selective`, centre of the band of B1 | 0.974 (small tip), 0.964 (90), 0.907 (180) | left: see below |
+| `small_tip`, `spokes`, `rf_shim`, `large_tip` | fitted to a pattern of flips | by design |
+
+Root flipping in pypulseqpp 0.0.111 (after SigPy) scales the profile's
+*peak* to the top of the ripple band, `sin(flip / 2 + atan(2 d1) / 2)`.
+For 90 degree pulses the centre is now given the flip instead, as for the
+pulses that are not root-flipped; the search for the flips is unchanged.
+The peak B1 of the excitation compared with pypulseqpp falls by 4.3 %.
+
+What is left as it is, and why:
+
+- A root-flipped 180 degree pulse cannot be raised: its profile peaks
+  beside the centre and beta cannot pass 1.  In beta the centre is 0.1 to
+  1.3 % under 1, which is 3 to 10 % in angle because the angle is steep
+  there; of the refocused signal it is at most 2.5 %.
+- `gslider` and `hadamard` fit one filter to sub-slices of both signs: the
+  centre of the slab can be a change of sign, so no one point carries the
+  flip, and the sub-slices lie within the ripple the filter was given.
+- `b1_selective` keeps a constant amplitude and selects by its frequency
+  sweep; its flip cannot be scaled by the amplitude, which is the axis it
+  selects along.  The shortfall is the accuracy of the design itself.
+
+These three are pypulseqpp's designs unchanged (equal to it in the tests).
+
 ## Slabs in sub-slices, and trains with one profile
 
 Three more designs from pypulseqpp's `_slr.py` (after SigPy's `dz_gslider_b`,
@@ -778,9 +818,14 @@ all of them.
    sign.
 2. **The scale.**  The pulse was scaled so that its area is the flip, which
    is the flip at the centre of the field of view.  A pattern that is small
-   or zero there got several times the flip asked for.  Here the scale is
-   fitted: the small-tip response of the shape (the simulator at a tiny
-   flip) against the pattern, by least squares over the grid.
+   or zero there got several times the flip asked for.  Here the flip is
+   the one at the centre of the target (pypulseqpp's `_flip_reference` and
+   `_response_scale`, its pull request 319): the small-tip response of the
+   shape there, which is the simulator at a tiny flip, is brought to the
+   pattern's value.  The centre is the centre of the disc, or for a
+   `target` the points farthest from its half-maximum contour.  (Until
+   2026-12-23 the scale was fitted over the whole pattern by least squares,
+   which is an average and sat 4 to 8 % higher.)
 3. **Half a sample.**  Excitation k-space at a sample was the moment still
    to come from the sample's start.  Pulse and gradient play through the
    sample together, so it is the moment from its middle; the difference
@@ -796,11 +841,14 @@ grid, and the last row is the least-squares design `small_tip`:
 | | peak B1 | inside | error | peak B1 | inside | error |
 | as in pypulseqpp 0.0.111 (sign corrected) | 3.2 uT | 0.261 to 0.375 | 0.0148 | 82.5 uT | 0.118 to 1.000 | 0.397 |
 | k-space from the middle of the samples | 3.2 | 0.316 to 0.375 | 0.0113 | 95.0 | 0.088 to 1.000 | 0.431 |
-| and the scale fitted: `selective_2d` | 3.2 | 0.316 to 0.375 | 0.0113 | 2.8 | 0.241 to 0.366 | 0.0184 |
+| and the scale fitted over the pattern | 3.2 | 0.316 to 0.375 | 0.0113 | 2.8 | 0.241 to 0.366 | 0.0184 |
+| and the flip at the centre of the target: `selective_2d` | 3.1 | 0.309 to 0.367 | 0.0115 | 2.7 | 0.231 to 0.352 | 0.0186 |
 | `small_tip` | 3.5 | 0.315 to 0.376 | 0.0094 | 4.2 | 0.263 to 0.373 | 0.0116 |
 
-With the scale fitted but k-space from the start of the samples the patch
-has an error of 0.036.  The closed formula takes 0.03 s and `small_tip`
+At the centre of each target the last formula reaches 0.342, the flip
+asked for; its error over the grid is 1 to 2 % above the fitted scale's,
+which minimises exactly that.  With the scale fitted but k-space from the
+start of the samples the patch has an error of 0.036.  The closed formula takes 0.03 s and `small_tip`
 0.2 to 0.5 s; far from the centre under a fast gradient the formula is the
 less exact of the two, because it cannot account for what the gradient
 turns within a sample.

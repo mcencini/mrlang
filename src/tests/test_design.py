@@ -1225,6 +1225,62 @@ def test_slr_root_flip_keeps_the_profile_and_lowers_the_peak():
     assert torch.equal(flipped, again)
 
 
+def test_the_nominal_flip_is_the_one_at_the_centre_of_the_slice():
+    # Matteo, 2026-12-23: "for standard pulses the nominal flip angle is the
+    # one in center of slice, not the average over it".
+    centre = torch.zeros(1, dtype=torch.float64)
+
+    def reached(b1, dt=4e-6):
+        _, beta = spinors(b1, dt, centre)
+        return 2.0 * math.asin(min(1.0, float(beta.abs())))
+
+    asked = {"st": 0.3, "ex": math.pi / 2, "sat": math.pi / 2}
+    asked |= {"se": math.pi, "inv": math.pi}
+    for kind, flip in asked.items():
+        for shape in ("ls", "pm", "ms", "min", "max"):
+            b1 = mr.design.slr(
+                flip,
+                duration=4e-3,
+                dt=4e-6,
+                time_bandwidth=8.0,
+                kind=kind,
+                filter=shape,
+            )
+            # (The angle is steep in beta near 180 degrees.)
+            assert reached(b1) == pytest.approx(flip, rel=2e-3 if flip > 3 else 1e-5)
+    # Root-flipped too, where a pulse can: pypulseqpp 0.0.111 leaves the
+    # centre of these up to 7 % over the flip or 2 % under it.
+    for kind, band, duration in (
+        ("ex", 6.0, 2e-3),
+        ("ex", 8.0, 4e-3),
+        ("sat", 4.0, 2e-3),
+    ):
+        b1 = mr.design.slr(
+            math.pi / 2,
+            duration=duration,
+            dt=4e-6,
+            time_bandwidth=band,
+            kind=kind,
+            root_flip=True,
+        )
+        assert reached(b1) == pytest.approx(math.pi / 2, rel=1e-4)
+    # A root-flipped 180 degree pulse cannot be raised to it: its profile
+    # peaks beside the centre and beta is at most 1.  The centre is under the
+    # flip by the ripple: 1.3 % of the refocused signal here.
+    b1 = mr.design.slr(
+        math.pi, duration=4e-3, dt=4e-6, time_bandwidth=8.0, kind="se", root_flip=True
+    )
+    _, beta = spinors(b1, 4e-6, centre)
+    assert 0.985 < float(beta.abs()) ** 2 < 1.0
+    # Each band of a multiband pulse has the single pulse's.
+    single = mr.design.slr(0.3, duration=3e-3, dt=4e-6, time_bandwidth=4.0)
+    pulse, offsets, _ = mr.design.multiband(single, 4e-6, 3, 4000.0)
+    _, beta = spinors(pulse, 4e-6, offsets.double())
+    assert torch.allclose(
+        2.0 * beta.abs().asin(), torch.full((3,), 0.3).double(), rtol=2e-3
+    )
+
+
 def test_slr_scales_with_the_flip_and_takes_a_precision():
     whole = mr.design.slr(
         math.pi, duration=2e-3, dt=4e-6, kind="inv", root_flip=True, time_bandwidth=6.0
@@ -1290,6 +1346,11 @@ def test_slr_agrees_with_pypulseqpp():
             root_flip=True,
         )
         theirs = float(torch.as_tensor(event.signal).abs().max()) / mr.design.GAMMA
+        if kind == "ex":
+            # pypulseqpp 0.0.111 sets the top of the ripple; here the centre
+            # of the slice gets the flip, which is 4.3 % less pulse.
+            assert float(b1.abs().max()) == pytest.approx(0.9565 * theirs, rel=1e-3)
+            continue
         assert float(b1.abs().max()) == pytest.approx(theirs, rel=1e-8)
 
 
@@ -2529,6 +2590,12 @@ def test_selective_2d_excites_a_disc():
     transverse, x, y = excited(b1, gradient, dt, fov)
     radius = (x**2 + y**2).sqrt()
     inside, outside = transverse[radius < 0.02], transverse[radius > 0.045]
+    # The flip asked for is the one at the centre of the disc, as the nominal
+    # flip of a slice-selective pulse is the one at the centre of the slice.
+    centre = torch.zeros((1, 3), dtype=torch.float64)
+    reached = left_by(b1[None], gradient, dt, centre)[0]
+    assert float(reached.abs()) == pytest.approx(math.sin(flip), rel=1e-3)
+    assert float(torch.angle(1j * reached).abs()) < 1e-6
     # A disc of 60 mm at the flip, with one phase, and little outside.
     assert float(inside.abs().mean()) == pytest.approx(math.sin(flip), abs=0.01)
     assert 0.30 < float(inside.abs().min()) and float(inside.abs().max()) < 0.38
@@ -2558,8 +2625,9 @@ def test_selective_2d_follows_a_target_and_what_it_refuses():
     middle = transverse[(px.abs() < 0.012) & (py.abs() < 0.02)]
     side = transverse[((px - 0.06).abs() < 0.012) & (py.abs() < 0.02)]
     away = transverse[py.abs() > 0.06]
-    # The flip is fitted over the whole pattern; patches this small on this
-    # grid ring, so a mean over part of one is near it, not on it.
+    # The flip is the one at the points deepest inside the pattern; patches
+    # this small on this grid ring, so a mean over part of one is near it,
+    # not on it.
     assert float(middle.abs().mean()) == pytest.approx(math.sin(0.2), rel=0.12)
     ratio = float(side.abs().mean() / middle.abs().mean())
     assert 0.85 < ratio < 1.15
@@ -2603,7 +2671,9 @@ def test_selective_2d_off_the_centre_and_under_a_fast_gradient():
     patch = (((x - 0.05) / 0.03) ** 2 + ((y + 0.03) / 0.025) ** 2 <= 1).double()
     middle = slice(matrix // 2 - 1, matrix // 2 + 1)
     assert float(patch[middle, middle].sum()) == 0.0
-    for target, near in ((disc, 1.35), (patch, 1.8)):
+    # Where each pattern is deepest: the patch on the grid row nearest its axis.
+    spots = (torch.zeros(2), torch.tensor([0.05, -3.5 * fov / matrix]))
+    for target, near, spot in ((disc, 1.35, spots[0]), (patch, 1.8, spots[1])):
         b1 = mr.design.selective_2d(
             flip,
             gradient[:, :2],
@@ -2624,10 +2694,21 @@ def test_selective_2d_off_the_centre_and_under_a_fast_gradient():
             return float((left - wanted).abs().pow(2).mean().sqrt())
 
         left = left_by(b1[None], gradient, dt, places)
-        # The flip asked for, where it was asked for, in the pulse's phase.
-        assert float(left.abs()[inside].mean()) == pytest.approx(
-            math.sin(flip), rel=0.05
+        # The flip asked for at the centre of the pattern (the points
+        # farthest from its edge: four about the middle of the disc, two in
+        # the patch), in the pulse's phase; the mean over the pattern, edges
+        # included, is 4 and 8 % under it.
+        values, deepest = mr.design._flip_reference(
+            target.reshape(-1).to(torch.complex128), places[:, :2], target, matrix
         )
+        assert len(deepest) == (4 if target is disc else 2)
+        assert bool((values == 1).all())
+        assert float(deepest.mean(dim=0).sub(spot).abs().max()) < 1e-8
+        deep = torch.cat([deepest, deepest.new_zeros(len(deepest), 1)], dim=1)
+        nominal = 1j * left_by(b1[None], gradient, dt, deep).mean()
+        assert float(nominal.real) == pytest.approx(math.sin(flip), rel=2e-3)
+        assert 0.90 * math.sin(flip) < float(left.abs()[inside].mean())
+        assert float(left.abs()[inside].mean()) < math.sin(flip)
         assert float(left.abs()[~inside].max()) < 0.4 * math.sin(flip)
         assert float(left.abs()[~inside].mean()) < 0.05 * math.sin(flip)
         assert float(torch.angle(1j * left[inside]).abs().max()) < 0.2
