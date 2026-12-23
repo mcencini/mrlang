@@ -166,17 +166,21 @@ def _basis_is_real(basis: torch.Tensor) -> bool:
     bartorch's ``basis_is_real`` (src/csrc/substitute/nufft_finufft.c), with
     its conditions: ``U^H diag(m) U`` is real when ``U`` is, and a basis that
     is real once turned through a single angle is as good, because the angle
-    cancels.  The angle is half the argument of the sum of the squares; what
+    cancels (here: an angle for each sample of the basis, which is all the
+    products need).  The angle is half the argument of the sum of the squares; what
     the turn leaves in the imaginary part is held against single precision
     (100 epsilon), since a basis computed in floats keeps that much there.
     """
     if not basis.is_complex():
         return True
-    host = basis.detach().to("cpu", torch.complex128).reshape(-1)
-    squares = (host * host).sum()
+    # The angle may differ from one sample to the next (a phase per frame
+    # common to the coefficients): the function is made of the products
+    # conj(B[a, t]) B[b, t], in which the angle of t cancels all the same.
+    host = basis.detach().to("cpu", torch.complex128).reshape(basis.shape[0], -1)
+    squares = (host * host).sum(0)
     energy = float((host.real**2 + host.imag**2).sum())
-    size = abs(squares)
-    turn = 1.0 if size == 0.0 else (squares / size).sqrt().conj()
+    size = squares.abs()
+    turn = torch.where(size > 0, squares / size.clamp_min(1e-300), 1.0).sqrt().conj()
     left = float(((host * turn).imag ** 2).sum())
     noise = 100.0 * torch.finfo(torch.float32).eps
     return energy == 0.0 or left <= noise * noise * energy
