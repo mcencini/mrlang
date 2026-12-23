@@ -223,3 +223,54 @@ exact = mr.cg(E.N, b, lam=lam, iters=1000, tol=1e-7)
 for name, precond in (("plain", None), ("circulant", M)):
     x = mr.cg(E.N, b, lam=lam, iters=15, precond=precond)
     print(f"15 CG iterations, {name}: {rel(x, exact):.4f} from the solution")
+
+print("=== 9. Acquisitions ===")
+# The same constructor describes the scan; what changes is the sampling,
+# the extra axes, the evolution along the readout and the coils.
+small, few = 64, 4
+img, sens = phantom(small), coil_maps(few, small)
+
+# Wave encoding: an oversampled readout and the point-spread function of
+# the wave gradients, here with the acquired phase encodes as positions.
+psf = torch.exp(
+    1j * torch.outer(torch.linspace(-1, 1, small), torch.sin(torch.linspace(0, 12, 96)))
+)
+lines = torch.randperm(small)[:24].sort().values[:, None]
+W = mr.Wave(sens, 96, psf, positions=lines)
+print(W)
+print(W.N.plan().splitlines()[0])
+
+# Off-resonance along the readout: segments, each a weight per sample and
+# a weight per voxel around the same encoding.
+t = torch.linspace(0, 5e-3, small)  # readout time, s
+field = 40 * torch.linspace(-1, 1, small)[:, None].expand(small, small)  # Hz
+times = torch.linspace(0, 5e-3, 3)
+b = torch.stack([(1 - (t - tk).abs() / 2.5e-3).clamp(min=0) for tk in times]).to(
+    torch.complex64
+)
+c = torch.stack([torch.exp(2j * math.pi * field * tk) for tk in times])
+S = mr.Segmented(mr.Sense(sens, mask=torch.ones(small, small)), b, c)
+print(S.N.plan().splitlines()[0])
+
+# Two slices excited together, each with its coil maps and its phase from
+# shot to shot (CAIPI), on a radial trajectory.
+shots, points = 32, 96
+angle = torch.arange(shots) * math.pi / shots
+radius = torch.linspace(-small / 2, small / 2, points)
+radial = torch.stack(
+    [radius[None] * angle.cos()[:, None], radius[None] * angle.sin()[:, None]], -1
+)
+two = torch.stack([sens, sens.flip(-1)])
+caipi = torch.stack([torch.ones(shots), (-1.0) ** torch.arange(shots)]).to(
+    torch.complex64
+)
+M = mr.Sense(two, traj=radial, slice_phase=caipi)
+print(M)
+print(M.N.plan().splitlines()[0])
+
+# Two sets of maps (ESPIRiT's soft SENSE) with a temporal basis.
+basis = torch.linalg.qr(torch.randn(6, 3)).Q.T.contiguous()  # (coefficients, frames)
+pattern = (torch.rand(6, small, small) < 0.4).float()
+E = mr.Sense(two, mask=pattern, sets=True, basis=basis)
+print(E)
+print(E.N.plan().splitlines()[0])
