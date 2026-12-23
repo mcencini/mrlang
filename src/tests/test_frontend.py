@@ -2458,3 +2458,50 @@ def test_function_kept_only_where_the_samples_reach(shape, streamed):
     ) * torch.tensor(shape)
     A = mr.NUFFT(full, (3, *shape), basis=B, toeplitz="sets", compress=True)
     assert "the samples reach" not in A.N.plan()
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])
+def test_generated_line_kernels_for_a_matrix_kept_at_places(
+    shape, coils, kind, tmp_path
+):
+    """The subspace normal of samples on the grid with its matrix kept only
+    where they lie: the line kernel reads it through the table of places."""
+    from mrlang._linop import keep_places
+
+    g = torch.Generator().manual_seed(8)
+    count = 3
+    lead = (coils,) if coils else ()
+    full = (*lead, count, *shape)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    entries = count * (count + 1) // 2
+    T = torch.randn(
+        entries,
+        *shape,
+        dtype=torch.complex64 if kind == "complex" else torch.float32,
+        generator=g,
+    )
+    if kind == "complex":
+        for j in range(count):  # a Hermitian matrix has a real diagonal
+            T[j + j * (j + 1) // 2].imag = 0
+    weights, places = keep_places(T, torch.rand(shape, generator=g) > 0.6)
+    K = mr.Mix(
+        weights,
+        full,
+        axis=len(lead),
+        packed=True,
+        storage=torch.bfloat16 if kind == "bfloat16" else None,
+        places=places,
+    )
+    op = F.H @ K @ F
+    image = (count, *shape)
+    if coils:
+        maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
