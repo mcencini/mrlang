@@ -177,6 +177,110 @@ def _cut(op: LinearOperator, part: Part) -> LinearOperator:
     return _product([*[b(n, take) for b in reversed(builders)], *reversed(front)])
 
 
+# --- the function of a normal operator, divided --------------------------------------
+
+
+def _toeplitz_parts(op: LinearOperator):
+    """``(transform, maps)`` where ``op`` is a NUFFT of coil images and nothing
+    of it is being differentiated, else None."""
+    from ._linop import Coils
+    from ._nufft import NUFFT
+
+    f = op._factors()
+    if (
+        len(f) == 2
+        and isinstance(f[0], NUFFT)
+        and isinstance(f[1], Coils)
+        and not f[0].adjoint
+        and not live(op)
+    ):
+        return f[0], f[1]
+    return None
+
+
+def _wish(ops, count: int, low_memory: bool | None) -> tuple | None:
+    """What this process would do about the function of ``A^H A``, and what
+    must be the same in all of them for it to be divided."""
+    found = [_toeplitz_parts(op) for op in ops]
+    if any(f is None for f in found):
+        return None
+    keys = {T._samples_key()[:3] for T, _ in found}
+    kinds = {(C.weights.dtype, C.weights.shape[1:], C.pairs) for _, C in found}
+    if len(keys) > 1 or len(kinds) > 1:
+        return None
+    T, C = found[0]
+    maps = C.weights.numel() * C.weights.element_size() // C.weights.shape[0] * count
+    maps *= max(c.weights.shape[0] for _, c in found)
+    return T._divides(count, maps, low_memory), (keys.pop(), str(kinds.pop()))
+
+
+def _neighbours_maps(mine: dict, coils: list, teams: list, here: int, group) -> dict:
+    """For each part ``k`` of this process, the maps of all the coils of its
+    team, on its device.  ``mine`` are its own by ``k``, ``coils`` how many
+    every part has, ``teams`` the range of parts each part belongs to."""
+    rank = 0 if group is None else dist.get_rank(group)
+    size = 1 if group is None else dist.get_world_size(group)
+    out, waiting, sent = {}, [], []
+
+    def flat(t):
+        t = t.contiguous()
+        t = torch.view_as_real(t) if t.is_complex() else t
+        # Bytes, as neither Gloo nor NCCL is sure to know bfloat16.
+        return t.view(torch.uint8) if t.dtype == torch.bfloat16 else t
+
+    for k, w in mine.items():
+        n = sum(coils[j] for j in teams[k])
+        out[k] = torch.empty((n, *w.shape[1:]), dtype=w.dtype, device=w.device)
+    # In one order in all processes, by receiver and then by sender, since
+    # what goes between two of them is matched in order.
+    for k in range(size * here):
+        at = 0
+        for j in teams[k]:
+            to, source = k // here, j // here
+            if to == rank:
+                place = out[k].narrow(0, at, coils[j])
+                if source == rank:
+                    place.copy_(mine[j])
+                else:
+                    peer = dist.get_global_rank(group, source)
+                    waiting.append(dist.P2POp(dist.irecv, flat(place), peer, group))
+            elif source == rank:
+                peer = dist.get_global_rank(group, to)
+                sent.append(flat(mine[j]))
+                waiting.append(dist.P2POp(dist.isend, sent[-1], peer, group))
+            at += coils[j]
+    if waiting:
+        for work in dist.batch_isend_irecv(waiting):
+            work.wait()
+    return out
+
+
+def _divided(ops, first: int, count: int, coils: list, splits: int, group):
+    """The parts with the function of ``A^H A`` divided: ``(parts, normals)``.
+
+    Neighbouring parts make teams of ``2^splits``.  In a team everybody has
+    the coils of all, and one of the parts of the function by parity
+    (``NUFFT._units``); the coils a part encodes with are a view of these."""
+    team = 2**splits
+    teams = [range(k // team * team, k // team * team + team) for k in range(count)]
+    found = {first + i: _toeplitz_parts(op) for i, op in enumerate(ops)}
+    maps = _neighbours_maps(
+        {k: C.weights for k, (_, C) in found.items()}, coils, teams, len(ops), group
+    )
+    parts, makers = [], []
+    for k, (T, C) in found.items():
+        w, n = maps[k], maps[k].shape[0]
+        at = sum(coils[j] for j in teams[k] if j < k)
+        make = _stream._restrict(C, False)[1]
+        own = make(coils[k], lambda _, w=w, at=at, k=k: w.narrow(0, at, coils[k]))
+        parts.append(T @ own)
+        unit = T._slab(n, None)
+        bits = k % team
+        unit._part = tuple(bits >> (splits - 1 - a) & 1 for a in range(splits))
+        makers.append(unit @ make(n, lambda _, w=w: w))
+    return parts, makers
+
+
 # --- the operator -------------------------------------------------------------------
 
 
@@ -212,6 +316,7 @@ class Distributed(LinearOperator):
     adjoint = False
     toeplitz = True  # A^H A in a product is the parts' own normal operators
     _total = None  # where this process's samples lie in those of all
+    _makers = None  # what the normals are made from, if not the parts: _divided
 
     def __init__(self, parts, inputs: _Side, outputs: _Side, group, share: int):
         self.parts = parts  # [(operator, device or None), ...]
@@ -235,7 +340,8 @@ class Distributed(LinearOperator):
         if self.adjoint:  # A A^H couples the parts
             return self._squared()
         with self._planned():  # how much memory a function may take
-            normals = [(op.N, d) for op, d in self.parts]
+            of = self._makers or [op for op, _ in self.parts]
+            normals = [(op.N, d) for op, (_, d) in zip(of, self.parts, strict=True)]
         new = _Normal(
             normals,
             self._inputs,
@@ -440,6 +546,7 @@ def distribute(
     group=None,
     axis: int = 0,
     image_axis: int | None = None,
+    low_memory: bool | None = None,
 ) -> LinearOperator:
     """An encoding whose parts run on several cards or in several processes.
 
@@ -470,6 +577,13 @@ def distribute(
         The axis of the image the parts lie along, for frames or slices that
         are encoded independently.  By default every part encodes the whole
         image, and ``A.H`` adds up what the parts make of it.
+    low_memory : bool, optional
+        For non-Cartesian samples ``A.N`` is a convolution with a function
+        that can be larger than all the maps.  By default pairs of
+        neighbouring devices divide it where that leaves each with less, and
+        more of them where it would not fit otherwise.  True divides it as
+        far as the number of devices allows (a multiple of 2, 4 or 8), which
+        is slower; False gives every device all of it, for its own coils.
 
     Every process holds the whole image and only its own samples: ``A(x)`` and
     the ``y`` of ``A.H(y)`` are this process's (``A.share(y)`` cuts them out of
@@ -518,7 +632,10 @@ def distribute(
         "shapes": [(op.ishape, op.oshape) for op in ops],
         "where": (socket.gethostname(), *_places(ops, devices)),
         "code": _code(),
+        "wish": None,
     }
+    if error is None and axis == 0 and image_axis is None:
+        mine["wish"] = _wish(ops, count, low_memory)
     known = [mine]
     if group is not None:
         # So that a process that failed, or was given something else, is an
@@ -545,8 +662,15 @@ def distribute(
         sum(k["where"].count(w) for k in known if k["where"][0] == mine["where"][0])
         for w in mine["where"][1:]
     )
+    makers, wishes = None, [k["wish"] for k in known]
+    if all(w is not None and w[1] == wishes[0][1] for w in wishes):
+        splits = max(w[0] for w in wishes)
+        if splits and all(w[0] for w in wishes):
+            coils = [o[0] for k in known for _, o in k["shapes"]]
+            ops, makers = _divided(ops, rank * here, count, coils, splits, group)
     parts = list(zip(ops, devices, strict=True))
     out = Distributed(parts, inputs, outputs, group, share)
+    out._makers = makers
     if group is not None:
         at, n = samples[1][rank][0][0], outputs.shape[outputs.axis]
         out._total = (at, at + n, samples[2])

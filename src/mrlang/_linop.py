@@ -494,7 +494,7 @@ class Coils(Multiply):
         # Maps shared by a series of 2-D or 3-D images are stored once; the
         # kernel broadcasts them.
         shape = sensitivities.shape
-        if len(shape) in (4, 5) and shape[1] == 1 and 1 not in (shape[0], *shape[2:]):
+        if len(shape) in (4, 5) and shape[1] == 1 and 1 not in shape[2:]:
             self._shared = (1,)
         super().__init__(sensitivities, ishape=image_shape, storage=storage)
 

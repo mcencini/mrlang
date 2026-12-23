@@ -45,16 +45,22 @@ def encodings():
     even = torch.arange(0, N, 2)
     positions = torch.cartesian_prod(even, even)
     shots = traj.reshape(6, 4, 32, 2)
+    balls = radial(48, ndim=3).reshape(6, 8, 32, 3) * torch.tensor([1.0, 1.0, 0.5])
     kernels = mr.coil_kernels(flat, 6)
 
     def from_kernels(c):
         return mr.FFT((len(c), N, N), (1, 2)) @ mr.CoilKernels(c, (N, N))
+
+    def narrow(c):
+        return mr.Sense(c, traj=balls, basis=basis, storage=torch.bfloat16)
 
     return {
         "cartesian": (flat, lambda c: mr.Sense(c, mask=mask)),
         "cartesian subspace": (flat, lambda c: mr.Sense(c, mask=frames, basis=basis)),
         "radial": (flat, lambda c: mr.Sense(c, traj=traj)),
         "radial subspace": (flat, lambda c: mr.Sense(c, traj=shots, basis=basis)),
+        "3-D subspace": (deep, lambda c: mr.Sense(c, traj=balls, basis=basis)),
+        "3-D subspace, narrow maps": (deep, narrow),
         "stack": (deep, lambda c: mr.Sense(c, traj=stack())),
         "positions": (flat, lambda c: mr.Sense(c, positions=positions)),
         "narrow maps": (flat, lambda c: mr.Sense(c, mask=mask, storage=torch.bfloat16)),
@@ -96,6 +102,51 @@ def test_parts_on_devices_agree_with_the_whole(kind):
     three = ["cpu"] * 3
     agrees(A, mr.distribute(A, devices=three))
     agrees(A, mr.distribute(lambda part: make(part(maps)), devices=three))
+
+
+@pytest.mark.parametrize(
+    ("parts", "low_memory", "splits"),
+    [(2, None, 1), (3, None, 0), (4, None, 1), (4, True, 2), (4, False, 0)],
+)
+def test_the_function_of_the_normal_is_divided(parts, low_memory, splits):
+    """Every device keeps ``2^-splits`` of the Toeplitz function, the largest
+    thing of a subspace reconstruction, and the answer is the same."""
+    maps, make = encodings()["3-D subspace"]
+    A = make(maps)
+    D = mr.distribute(A, devices=["cpu"] * parts, low_memory=low_memory)
+    agrees(A, D)
+    whole = 8 * 6 * maps[0].numel()
+    for normal, _ in D.N.parts:
+        held = [
+            f.weights.numel() for f in normal._factors() if type(f).__name__ == "Mix"
+        ]
+        assert held == [whole // 2**splits]
+
+
+def test_the_function_is_divided_when_it_does_not_fit():
+    maps, make = encodings()["3-D subspace"]
+    A = make(maps)
+    with mr.memory(budget=100_000):
+        D = mr.distribute(A, devices=["cpu"] * 4)
+    assert len(D._makers[0]._factors()[0]._part) == 2
+
+
+def test_maps_that_are_differentiated_stay_with_their_part():
+    maps, make = encodings()["3-D subspace"]
+    D = mr.distribute(make(maps.requires_grad_()), devices=["cpu"] * 2)
+    assert D._makers is None
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_one_coil_keeps_one_map_for_all_coefficients(storage):
+    """Half-precision maps of a single coil had no kernel with a basis."""
+    maps = rand(1, 8, N, N)
+    basis = torch.linalg.qr(rand(6, 3, seed=4).real)[0].T.contiguous()
+    traj = radial(48, ndim=3).reshape(6, 8, 32, 3) * torch.tensor([1.0, 1.0, 0.5])
+    A = mr.Sense(maps, traj=traj, basis=basis, storage=storage)
+    assert A._factors()[1].weights.shape[:2] == (1, 1)
+    x = rand(*A.ishape)
+    close(A.N(x), mr.Sense(maps, traj=traj, basis=basis).N(x), 5e-3)
 
 
 def test_a_slab_of_a_stack_keeps_its_own_normal():
@@ -209,6 +260,8 @@ def work_all_kinds(rank, size):
             A = make(maps)
             D = mr.distribute(A)
             assert D.oshape[0] < COILS
+            if kind.startswith("3-D subspace"):  # its function in two halves
+                assert (D._makers is not None) == (size == 2)
             agrees(A, D)
             agrees(A, mr.distribute(lambda part, m=make, c=maps: m(part(c))))
             same_everywhere(D.N(rand(*A.ishape)))

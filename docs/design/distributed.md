@@ -53,21 +53,39 @@ process, on top of what it held at the start.
 | Cartesian 48x256x192, 16 coils, 4 cores in all | 1 | 170 ms | 783 ms | 715 MiB |
 | | 2 | 195 ms | 995 ms | 435 MiB |
 | | 4 | 203 ms | 1129 ms | 290 MiB |
-| Radial, rank 4, 64x160x128, 8 coils, 4 cores in all | 1 | 1205 ms | 6313 ms | 877 MiB |
-| | 2 | 1082 ms | 5395 ms | 826 MiB |
-| | 4 | 878 ms | 4234 ms | 779 MiB |
 | Cartesian, one core a process | 1 | 379 ms | 1915 ms | 716 MiB |
 | | 4 | 135 ms | 747 ms | 291 MiB |
-| Radial, one core a process | 1 | 2804 ms | 14306 ms | 832 MiB |
-| | 4 | 857 ms | 4512 ms | 779 MiB |
 
 On one CPU a single process with threads is already as fast for Cartesian
 data: several processes pay when each brings cores or a card of its own. The
 sum of a 64 MiB image takes 38 ms with 2 processes and 72 ms with 4.
 
-The peak of the radial subspace case hardly falls, because every part holds the
-whole Toeplitz function. Giving each card some of the function's units instead
-would divide it.
+## The Toeplitz function
+
+With a subspace basis the largest thing a device holds is not its coils but the
+function of `A^H A`: rank 4 has 10 entries on a grid of 8 times the image. Split
+over the coils alone, every device holds all of it. So neighbouring devices
+divide it: one takes the even frequencies along z, the other the odd ones, each
+for the coils of both (`NUFFT._units`, bartorch's sets by parity in
+`nufft_finufft.c`). The coils a device encodes with are a view of these maps.
+
+Radial, rank 4, 64x160x128, 8 coils, one core a process, measured in one run:
+
+| Processes | Function on each | One normal | CG, 5 steps | First normal, with setup | Peak |
+|---|---|---|---|---|---|
+| 1 | whole | 3029 ms | 15.0 s | 8.1 s | 832 MiB |
+| 2 | whole | 2153 ms | 11.2 s | 10.4 s | 799 MiB |
+| 2 | half (default) | 1892 ms | 11.7 s | 5.5 s | 590 MiB |
+| 4 | whole | 1260 ms | 6.6 s | 10.4 s | 777 MiB |
+| 4 | half (default) | 1073 ms | 7.3 s | 4.9 s | 573 MiB |
+| 4 | quarter (`low_memory=True`) | 2616 ms | 12.3 s | 4.0 s | 524 MiB |
+
+Halves cost little time, since two transforms of n along z are as much work as
+one of 2n. Quarters repeat the passes along y as well, so they are taken only
+where half does not fit half of the memory budget, or by hand. The division
+needs a number of devices that is a multiple of 2 and three axes off the grid.
+It is skipped where the maps of the other coils weigh more than what it saves,
+and where the maps are being differentiated.
 
 ## Limits
 
@@ -77,6 +95,8 @@ would divide it.
 - The libraries `runtime_cuda.so`, `lines_cuda.so` and `lines_fast_cuda.so`
   must be rebuilt before two cards in one process work.
 - The image is not divided. It must fit on every card or in every host.
+- The image, the solver's vectors and the trajectory are what remains of the
+  peak above.
 - Priors and denoisers are repeated in every process, not shared out.
 - Frames that no prior couples are better solved separately, one solve a
   process.

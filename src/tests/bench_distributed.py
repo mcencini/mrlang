@@ -87,7 +87,8 @@ def process(rank, size, folder, args, name, out):
     wait = torch.cuda.synchronize if cuda else (lambda: None)
     before = held()
     make, shape = encoding(*CASES[name], device)
-    A = mr.distribute(make, devices=[device])
+    low = {"auto": None, "yes": True, "no": False}[args.low_memory]
+    A = mr.distribute(make, devices=[device], low_memory=low)
     x = rand(*shape, seed=9).to(device)
     start = time.perf_counter()
     A.N(x)
@@ -115,6 +116,7 @@ def process(rank, size, folder, args, name, out):
     peak = torch.cuda.max_memory_allocated() / 2**20 if cuda else held() - before
     row = dict(
         case=name,
+        low_memory=args.low_memory,
         processes=size,
         threads=torch.get_num_threads(),
         first_ms=first * 1e3,
@@ -148,6 +150,7 @@ if __name__ == "__main__":
     p.add_argument(
         "--each", type=int, help="threads in each process, whatever their number"
     )
+    p.add_argument("--low-memory", choices=("auto", "yes", "no"), default="auto")
     p.add_argument("--times", type=int, default=7)
     p.add_argument(
         "--cases", nargs="+", default=["cartesian", "subspace"], choices=CASES
