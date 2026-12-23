@@ -649,3 +649,32 @@ def test_solvers_reach_the_coil_maps_and_the_trajectory(device, solver, name):
     with torch.no_grad():
         want = (loss(t + e * d) - loss(t - e * d)) / (2 * e)
     assert abs((g.conj() * d).sum().real - want) < 2e-2 * abs(want)
+
+
+def test_a_kernel_started_from_python_writes_into_the_loops_array():
+    """The 3-D convolution in panels has no address a C++ loop could call; it
+    runs as a step of the host, without an array of its own or a copy."""
+    from mrlang import _apply, _runtime
+
+    if _runtime.cpu_lines() is None:
+        pytest.skip("no line kernels for this processor")
+    g = torch.Generator().manual_seed(5)
+    shape = (16, 16, 16)
+    traj = torch.rand(400, 3, generator=g) * 16 - 8
+    A = mr.Sense(torch.randn(3, *shape, dtype=torch.complex64, generator=g), traj=traj)
+    b = A.H(torch.randn(A.oshape, dtype=torch.complex64, generator=g))
+    seen, run = [], _apply._run
+
+    def watched(op, x, out=None):
+        y = run(op, x, out)
+        seen.append(out is not None and y.data_ptr() == out.data_ptr())
+        return y
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_apply, "_run", watched)
+        x = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_native, "library", lambda like: None)
+        want = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
+    assert rel(x, want) < 1e-4
+    assert seen and all(seen)

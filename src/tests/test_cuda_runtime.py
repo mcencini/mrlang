@@ -16,12 +16,13 @@ DRIVER = r"""
 #include <stddef.h>
 #include <stdlib.h>
 int waits, memory;
+void *last;
 int cuInit(unsigned f) { return 0; }
 int cuCtxGetCurrent(void **c) { *c = &waits; return 0; }
 int cuModuleLoadData(void **m, const void *i) { return 1; }
 int cuModuleGetFunction(void **f, void *m, const char *n) { return 1; }
 int cuLaunchKernel(void) { return 1; }
-int cuMemAlloc_v2(void **p, size_t n) { *p = malloc(1); memory++; return 0; }
+int cuMemAlloc_v2(void **p, size_t n) { last = *p = malloc(1); memory++; return 0; }
 int cuMemFree_v2(void *p) { free(p); memory--; return 0; }
 int cuCtxSynchronize(void) { waits++; return 0; }
 int cuGetErrorString(int c, const char **s) { *s = "stand-in"; return 0; }
@@ -30,12 +31,17 @@ int cuGetErrorString(int c, const char **s) { *s = "stand-in"; return 0; }
 CUFFT = r"""
 #include <stddef.h>
 int alive[4096], made, dead_used;
-int cufftPlanMany(int *h, int r, int *n, int *i, int is, int id, int *o, int os,
-                  int od, int t, int b) { *h = ++made; alive[made] = 1; return 0; }
-int cufftExecC2C(int h, void *a, void *b, int d) { dead_used += !alive[h]; return 0; }
+void *area[4096];
+int cufftCreate(int *h) { *h = ++made; alive[made] = 1; return 0; }
+int cufftSetAutoAllocation(int h, int on) { return on; }
+int cufftSetWorkArea(int h, void *p) { area[h] = p; return 0; }
+int cufftMakePlanMany(int h, int r, int *n, int *i, int is, int id, int *o, int os,
+                      int od, int t, int b, size_t *s) { *s = 100 * n[0]; return 0; }
+extern void *last;  /* what the driver gave out last: the area in use */
+int cufftExecC2C(int h, void *a, void *b, int d) {
+  dead_used += !alive[h] || !area[h] || area[h] != last; return 0; }
 int cufftExecZ2Z(int h, void *a, void *b, int d) { dead_used += !alive[h]; return 0; }
 int cufftDestroy(int h) { dead_used += !alive[h]; alive[h] = 0; return 0; }
-int cufftGetSize(int h, size_t *s) { *s = 100; return 0; }
 int count(void) { int k = 0; for (int i = 0; i < 4096; i++) k += alive[i]; return k; }
 """
 
@@ -72,16 +78,18 @@ assert made() == 100
 for _ in range(5):  # beyond the 32nd shape too a plan is made once
     fft(107)
 assert made() == 100 and cufft.count() == 32
-assert rt.mrlang_cuda_fft_held_bytes() == 3200
+# One work area for them all, as large as the largest needs.
+assert rt.mrlang_cuda_fft_held_bytes() == 10700
+assert ctypes.c_int.in_dll(driver, "memory").value == 1
 
 p = rt.mgpuMemAlloc(64, None, 0)
 rt.mgpuMemFree(p, None)
 rt.mrlang_cuda_fft_release()
 rt.mrlang_cuda_release_cache()
-assert cufft.count() == 0 and rt.mrlang_cuda_fft_held_bytes() == 0
+assert rt.mrlang_cuda_fft_held_bytes() == 0
 assert ctypes.c_int.in_dll(driver, "memory").value == 0
-fft(8)
-assert cufft.count() == 1
+fft(8)  # the plan is still there and takes an area of its own size
+assert made() == 100 and rt.mrlang_cuda_fft_held_bytes() == 800
 assert ctypes.c_int.in_dll(cufft, "dead_used").value == 0
 """
 

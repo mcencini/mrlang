@@ -10,11 +10,14 @@ long as new ones are met.
 """
 
 import gc
+import math
+import os
 import pathlib
 import sys
 
 import mrlang as mr
 import torch
+from mrlang._linop import LinearOperator
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
 
@@ -31,6 +34,11 @@ def spokes(n, count):
     r = torch.linspace(-n / 2, n / 2, 2 * n)
     a = torch.rand(count, 1, generator=g) * torch.pi
     return torch.stack([r * a.cos(), r * a.sin()], -1).to(device)
+
+
+def resident() -> float:
+    pages = pathlib.Path("/proc/self/statm").read_text().split()[1]
+    return int(pages) * os.sysconf("SC_PAGE_SIZE") / 2**20
 
 
 def held() -> str:
@@ -85,16 +93,33 @@ def gradients(i):
 FORMS, failed = [], []
 
 
+def moved(thing, seen):
+    """What an operator of the catalog is made of, taken to the card."""
+    if isinstance(thing, torch.Tensor):
+        return thing.to(device)
+    if isinstance(thing, list | tuple):
+        return type(thing)(moved(v, seen) for v in thing)
+    if isinstance(thing, LinearOperator) and id(thing.__dict__) not in seen:
+        seen.add(id(thing.__dict__))
+        for name, value in thing.__dict__.items():
+            thing.__dict__[name] = moved(value, seen)
+    return thing
+
+
 def kernels(i):
     """A kernel of the library nobody used so far, at each step."""
     if not FORMS:
         import build_kernels
 
-        torch.set_default_device(device)
-        FORMS.extend(build_kernels.catalog())
-        torch.set_default_device("cpu")
+        small = [  # some stand for their form at a size nobody would run
+            op
+            for op in build_kernels.catalog()
+            if math.prod(op.ishape) + math.prod(op.oshape) < 2**24
+        ]
+        FORMS.extend(small)
     if i < len(FORMS):
-        op = FORMS[i]
+        op, FORMS[i] = FORMS[i], None
+        moved(op, set())
         try:
             op(z(*op.ishape))
         except Exception as error:
@@ -107,7 +132,7 @@ STAGES = {
     "solves": (solves, 60),
     "slabs": (slabs, 100),
     "gradients": (gradients, 100),
-    "kernels": (kernels, 400),
+    "kernels": (kernels, 1200),
 }
 
 if __name__ == "__main__":
@@ -118,6 +143,9 @@ if __name__ == "__main__":
         line = []
         for i in range(count):
             step(i)
+            if i % 50 == 0 and resident() > 10000:
+                line.append(f"{i + 1}: {held()}, stopped here")
+                break
             if i + 1 in (1, count // 4, count // 2, 3 * count // 4, count):
                 line.append(f"{i + 1}: {held()}")
         print(f"{name:10s}", " | ".join(line), flush=True)
