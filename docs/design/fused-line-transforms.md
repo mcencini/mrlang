@@ -227,3 +227,22 @@ Toeplitz kernels, sm_89); they are outside the package, are not shipped,
 and go once the measurement is in. `MRLANG_LINES_LIBRARY` points the
 runtime at such a build. `bare` separates the schedule's loads and stores
 from either transform.
+
+## A transform on its own
+
+First of the rules of `docs/design/compiler-roadmap.md`: `post* fft pre*`
+and its adjoint (`Sampling @ FFT @ Coils`, `Coils.H @ FFT.H @ Sampling.H`)
+are written as one pass along each axis (`emitSingle` in `EmitLines.cpp`).
+The factors before the transform are in what the first pass loads, those
+after it in what the last pass stores, with the scale; each coil in turn on
+the way in, summed on the way out. A transform alone must leave its
+frequencies in the natural order: a pass along an outer axis writes each
+line where it belongs (`Geom::scatter`, free, since a tile's lines lie side
+by side along the innermost axis), the pass along the innermost axis
+(`row_block`) writes within its line, and the adjoint reads the same way
+(`gather`). A centred transform is a sign by the parity of the place on
+either side of each axis's pass, applied where the tile is loaded and
+stored. 36 catalog forms, 16 host cases in 1-D, 2-D and 3-D, centred and
+not, at lengths with odd factors too. Opt-in on a card (`MRLANG_LINES=1`)
+like every line kernel at the image's own size; not yet taken: an axis of
+items, a matrix (`Mix`), a zero-fill or crop beside the transform.

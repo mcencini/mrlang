@@ -76,6 +76,316 @@ int argumentOf(Value v) {
   return -1;
 }
 
+/// A multiplication as the kernels will read it: its weights cover the `d`
+/// transformed axes, or some of them (an axis of static length one is
+/// broadcast), and any of the axes before, of data of rank `rank`.
+bool pointwiseOf(const Factor &f, unsigned d, unsigned rank, Pointwise &p) {
+  auto m = dyn_cast<MultiplyOp>(f.op);
+  if (!m || m.getPairs())
+    return false;
+  int arg = argumentOf(m.getWeights());
+  if (arg < 0)
+    return false;
+  auto wtype = cast<RankedTensorType>(m.getWeights().getType());
+  Type elem = wtype.getElementType();
+  p.arg = arg;
+  p.rank = wtype.getRank();
+  p.conj = f.adjoint;
+  if (auto c = dyn_cast<ComplexType>(elem)) {
+    p.complex = true;
+    if (!c.getElementType().isF32())
+      return false;
+  } else if (elem.isBF16()) {
+    p.bf16 = true;
+  } else if (!elem.isF32()) {
+    return false;
+  }
+  for (unsigned i = 0; i < d; ++i) {
+    int k = static_cast<int>(p.rank) - static_cast<int>(d) + static_cast<int>(i);
+    if (k >= 0 && wtype.isDynamicDim(k))
+      p.along[i] = k;
+    else if (k >= 0 && wtype.getDimSize(k) != 1)
+      return false;
+    else
+      p.partial = true;
+  }
+  return p.rank <= rank;
+}
+
+const char *ctypeOf(const Pointwise &p) {
+  return p.complex ? "cplx" : p.bf16 ? "__nv_bfloat16" : "float";
+}
+
+/// The coordinates c0.. along the transformed axes of place g in a grid of
+/// the sizes `sizes`.
+void emitCoordinates(raw_ostream &os, unsigned d, const char *sizes) {
+  os << "\t\tconst size_t c" << d - 1 << " = g % " << sizes << "[" << d - 1 << "];\n";
+  if (d == 2)
+    os << "\t\tconst size_t c0 = g / " << sizes << "[1];\n";
+  else if (d == 3)
+    os << "\t\tconst size_t c1 = (g / " << sizes << "[2]) % " << sizes << "[1];\n"
+       << "\t\tconst size_t c0 = g / ((size_t)" << sizes << "[2] * " << sizes << "[1]);\n";
+  for (unsigned i = 0; i < d; ++i)
+    os << "\t\t(void)c" << i << ";\n";
+}
+
+/// v times the weight at place g, or at its coordinates where the weight
+/// does not vary along every transformed axis.
+void emitWeight(raw_ostream &os, unsigned d, const char *sizes, const Pointwise &p) {
+  std::string at = "g";
+  if (p.partial) {
+    at = "0";
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        at = "(" + at + ") * " + sizes + "[" + std::to_string(i) + "] + c" + std::to_string(i);
+  }
+  std::string w = "r.w" + std::to_string(p.arg) + "[" + at + "]";
+  if (p.complex)
+    os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
+  else
+    os << "\t\tv = cscale(v, widen(" << w << "));\n";
+}
+
+/// The kernel's signature: the arguments of the function it stands for, a
+/// memref as two pointers, an offset, its sizes and its strides.
+void emitSignature(raw_ostream &os, func::FuncOp fn) {
+  os << "extern \"C\" int " << fn.getSymName() << "(";
+  FunctionType type = fn.getFunctionType();
+  for (unsigned a = 0; a < type.getNumInputs(); ++a) {
+    if (a)
+      os << ", ";
+    if (auto mt = dyn_cast<MemRefType>(type.getInput(a))) {
+      os << "void* b" << a << ", void* a" << a << ", int64_t o" << a;
+      for (int64_t k = 0; k < mt.getRank(); ++k)
+        os << ", int64_t z" << a << "_" << k;
+      for (int64_t k = 0; k < mt.getRank(); ++k)
+        os << ", int64_t t" << a << "_" << k;
+    } else {
+      os << "int64_t a" << a;
+    }
+  }
+  os << ")\n";
+}
+
+/// The rule for a transform that stands alone, `post* fft pre*` or its
+/// adjoint: one pass along each axis, the factors before the transform in
+/// what the first pass loads and those after it in what the last stores.
+/// The transform is at the data's own size, centred or not; a coil axis may
+/// be made on the way in (each coil in turn) or summed on the way out.
+/// Returns false, having written nothing, for a product that is not that.
+bool emitSingle(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  SmallVector<Factor> pre, post;
+  FFTOp fft;
+  bool adjoint = false;
+  for (const Factor &f : factors) {
+    if (auto t = dyn_cast<FFTOp>(f.op)) {
+      if (fft || t.getInverse())
+        return false;
+      fft = t;
+      adjoint = f.adjoint;
+    } else if (isa<MultiplyOp>(f.op)) {
+      (fft ? post : pre).push_back(f);
+    } else {
+      return false;
+    }
+  }
+  if (!fft)
+    return false;
+
+  unsigned rank = fft.getType().getCodomain().getRank();
+  ArrayRef<int64_t> axes = fft.getAxes();
+  unsigned d = axes.size();
+  if (d < 1 || d > 3 || rank < d || rank > d + 1)
+    return false;
+  for (unsigned i = 0; i < d; ++i)
+    if (axes[i] != static_cast<int64_t>(rank - d + i))
+      return false;
+  unsigned inRank = cast<RankedTensorType>(apply.getInput().getType()).getRank();
+  unsigned outRank = cast<RankedTensorType>(apply.getType()).getRank();
+  if (inRank < d || inRank > rank || outRank < d || outRank > rank)
+    return false;
+  bool coilsIn = inRank == d + 1, coilsOut = outRank == d + 1;
+  bool coils = rank == d + 1;
+
+  auto changes = [](ArrayRef<Factor> fs) {
+    unsigned n = 0;
+    for (const Factor &f : fs) {
+      auto t = cast<MultiplyOp>(f.op).getType();
+      if (t.getDomain().getRank() != t.getCodomain().getRank())
+        ++n;
+    }
+    return n;
+  };
+  if (changes(pre) != (coils && !coilsIn ? 1u : 0u) || changes(post) != (coils && !coilsOut ? 1u : 0u))
+    return false;
+
+  SmallVector<Pointwise> R, L;
+  for (const Factor &f : pre) {
+    Pointwise p;
+    if (!pointwiseOf(f, d, rank, p))
+      return false;
+    R.push_back(p);
+  }
+  for (const Factor &f : post) {
+    Pointwise p;
+    if (!pointwiseOf(f, d, rank, p))
+      return false;
+    L.push_back(p);
+  }
+
+  FunctionType type = fn.getFunctionType();
+  int in = argumentOf(apply.getInput());
+  unsigned out = type.getNumInputs() - 1;
+  if (in < 0)
+    return false;
+  // The number of coils: off the data that has the axis, or off the
+  // weights that make it.
+  std::string coilCount = "1";
+  if (coilsOut) {
+    coilCount = "(size_t)z" + std::to_string(out) + "_0";
+  } else if (coilsIn) {
+    coilCount = "(size_t)z" + std::to_string(in) + "_0";
+  } else if (coils) {
+    coilCount.clear();
+    for (const Pointwise &p : R)
+      if (p.rank == rank)
+        coilCount = "(size_t)z" + std::to_string(p.arg) + "_0";
+    if (coilCount.empty())
+      return false;
+  }
+
+  std::error_code ec;
+  llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
+  if (ec)
+    return false;
+
+  std::string name = fn.getSymName().str();
+  bool centred = fft.getCentered();
+  bool fwd = !adjoint;
+
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n"
+     << "#include <math.h>\n\n#include \"lines.cuh\"\n\n"
+     << "using namespace mrlang_lines;\n\nnamespace " << name << "_ns {\n\n";
+  os << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tcplx* buf;\n"
+     << "\tsize_t n[3];\n\tLength len[3];\n\tfloat scale;\n";
+  SmallVector<unsigned> seen;
+  auto once = [&](ArrayRef<Pointwise> ps, auto fnc) {
+    for (const Pointwise &p : ps)
+      if (!llvm::is_contained(seen, p.arg)) {
+        seen.push_back(p.arg);
+        fnc(p);
+      }
+  };
+  auto declare = [&](const Pointwise &p) {
+    os << "\tconst " << ctypeOf(p) << "* w" << p.arg << ";\n";
+  };
+  once(R, declare);
+  once(L, declare);
+  os << "};\n\n";
+
+  auto partial = [](ArrayRef<Pointwise> ps) {
+    return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
+  };
+  auto loadSource = [&] {
+    os << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
+    if (partial(R))
+      emitCoordinates(os, d, "r.n");
+    for (const Pointwise &p : R)
+      emitWeight(os, d, "r.n", p);
+    os << "\t\treturn v;\n\t}\n";
+  };
+  if (d > 1) {
+    os << "struct In {\n\tRun r;\n";
+    loadSource();
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { r.buf[g] = v; }\n};\n\n";
+  }
+  os << "struct Row {\n\tRun r;\n";
+  if (d > 1)
+    os << "\tMRLANG_DEVICE cplx load(size_t g) const { return r.buf[g]; }\n";
+  else
+    loadSource();
+  os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+  if (partial(L))
+    emitCoordinates(os, d, "r.n");
+  for (const Pointwise &p : L)
+    emitWeight(os, d, "r.n", p);
+  bool sums = coils && !coilsOut;
+  os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = " << (sums ? "cadd(r.dst[g], v)" : "v")
+     << ";\n\t}\n};\n\n} // namespace\n\n";
+
+  emitSignature(os, fn);
+  os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+  for (unsigned i = 0; i < d; ++i)
+    os << "\tr.n[" << i << "] = (size_t)z" << in << "_" << inRank - d + i << ";\n";
+  for (unsigned i = d; i < 3; ++i)
+    os << "\tr.n[" << i << "] = 1;\n";
+  os << "\n\tif (";
+  for (unsigned i = 0; i < d; ++i)
+    os << (i ? " || " : "") << "!length_of((unsigned)r.n[" << i << "], &r.len[" << i
+       << "]) || (0 == tile_of((unsigned)r.n[" << i << "]))";
+  os << ")\n\t\treturn 1;\n\n";
+  auto whole = [&](const Pointwise &p) {
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != r.n[" << i
+           << "])\n\t\treturn 1;\n";
+  };
+  for (const Pointwise &p : R)
+    whole(p);
+  for (const Pointwise &p : L)
+    whole(p);
+  os << "\tconst size_t V = r.n[0] * r.n[1] * r.n[2];\n"
+     << "\tconst size_t coils = " << coilCount << ";\n";
+  os << "\tcudaStream_t s = stream();\n"
+     << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
+     << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n\n"
+     << "\tr.scale = 1.f / sqrtf((float)V);\n";
+  if (centred) {
+    os << "\n\tif ((";
+    for (unsigned i = 0; i < d; ++i)
+      os << (i ? " + " : "") << "r.n[" << i << "] / 2";
+    os << ") & 1)\n\t\tr.scale = -r.scale;\n";
+  }
+  if (d > 1)
+    os << "\n\tr.buf = (cplx*)scratch(0, sizeof(cplx) * V);\n\n"
+       << "\tif (nullptr == r.buf)\n\t\treturn 2;\n";
+  else
+    os << "\n\tr.buf = nullptr;\n";
+  if (sums)
+    os << "\n\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V, s))\n\t\treturn 3;\n";
+  os << "\n\tbool ok = true;\n\n\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
+     << "\t\tr.src = src + " << (coilsIn ? "c * V" : "0") << ";\n"
+     << "\t\tr.dst = dst + " << (coilsOut ? "c * V" : "0") << ";\n";
+  seen.clear();
+  auto point = [&](const Pointwise &p) {
+    os << "\t\tr.w" << p.arg << " = (const " << ctypeOf(p) << "*)a" << p.arg << " + o" << p.arg;
+    if (coils && p.rank == d + 1)
+      os << " + ((1 == z" << p.arg << "_0) ? 0 : c) * t" << p.arg << "_0";
+    os << ";\n";
+  };
+  once(R, point);
+  once(L, point);
+  const char *dir = fwd ? "true" : "false";
+  const char *gather = fwd ? "0" : "1", *scatter = fwd ? "1" : "0";
+  std::string flags = std::string(", ") + gather + ", " + scatter + ", " + (centred ? "1" : "0") + " }";
+  std::string nx = "r.n[" + std::to_string(d - 1) + "]";
+  os << "\n";
+  if (d == 3)
+    os << "\t\t{\n\t\t\tGeom m = { " << nx << ", r.n[1] * r.n[2], " << nx << ", r.n[1] * r.n[2], " << nx
+       << ", (unsigned)r.n[0], (unsigned)r.n[0]" << flags << ";\n"
+       << "\t\t\tok = ok && pass(m, r.len[0], In{ r }, s, r.n[1], " << dir << ");\n\t\t}\n"
+       << "\t\t{\n\t\t\tGeom m = { " << nx << ", " << nx << ", " << nx << " * r.n[1], " << nx << ", " << nx
+       << " * r.n[1], (unsigned)r.n[1], (unsigned)r.n[1]" << flags << ";\n"
+       << "\t\t\tok = ok && pass(m, r.len[1], Plain{ r.buf, r.buf }, s, r.n[0], " << dir << ");\n\t\t}\n";
+  else if (d == 2)
+    os << "\t\t{\n\t\t\tGeom m = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx
+       << ", (unsigned)r.n[0], (unsigned)r.n[0]" << flags << ";\n"
+       << "\t\t\tok = ok && pass(m, r.len[0], In{ r }, s, (size_t)1, " << dir << ");\n\t\t}\n";
+  os << "\t\tok = ok && pass_row(V / " << nx << ", r.len[" << d - 1 << "], Row{ r }, s, " << dir << ", "
+     << (centred ? 1 : 0) << ");\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+  return true;
+}
+
 struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EmitLinesPass)
   EmitLinesPass() = default;
@@ -109,6 +419,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
 
     SmallVector<Factor> factors;
     flatten(apply.getOp(), false, factors);
+
+    if (emitSingle(fn, apply, factors, output))
+      return;
 
     // right* [pad] fft middle fft^H [pad^H] left*, the middle being
     // multiplications or one matrix along the axis before the transform's.

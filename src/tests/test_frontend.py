@@ -2080,6 +2080,42 @@ def _against_the_plain_way(op, made, shape, g):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (36, 40), (24,)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("centred", [True, False])
+def test_generated_line_kernels_for_a_transform_alone(shape, coils, centred, tmp_path):
+    """Forward and adjoint on their own (sampling, transform, coil maps):
+    a pass along each axis, the maps in the first pass's load and the mask in
+    the last one's store, against the plain way."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(11)
+    lead = (coils,) if coils else ()
+    axes = tuple(range(len(lead), len(lead) + len(shape)))
+    F = mr.FFT((*lead, *shape), axes=axes, centred=centred)
+    mask = (torch.rand(shape, generator=g) < 0.6).float()
+    op = mr.Sampling(mask, (*lead, *shape)) @ F
+    if coils:
+        maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+        op = op @ mr.Coils(maps, shape)
+    for which in (op, op.H):
+        work = tmp_path / ("adjoint" if which is not op else "forward")
+        work.mkdir()
+        made = _host_line_kernel(which, work)
+        if made is None:
+            pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+        fn, weights = made
+        x = torch.randn(which.ishape, dtype=torch.complex64, generator=g)
+        y = torch.empty(which.oshape, dtype=torch.complex64)
+        args = []
+        for w in map(resolved, weights):
+            args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+        want = which(x)
+        assert (y - want).norm() / want.norm() < 1e-5
+
+
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("coils", [0, 2])
 @pytest.mark.parametrize("basis", ["real", "bfloat16", "complex"])
