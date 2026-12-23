@@ -1954,7 +1954,7 @@ def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
         assert "1 fused kernel" in E.N.plan(device)
 
 
-def _host_line_kernel(op, tmp_path):
+def _host_line_kernel(op, tmp_path, define=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
     thread there.  None where there is no compiler."""
@@ -1981,6 +1981,7 @@ def _host_line_kernel(op, tmp_path):
     lines = root / "runtime" / "cuda" / "lines"
     lib = tmp_path / "k.so"
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{lines}", "-x", "c++"]
+    flags += [f"-D{name}" for name in define]
     subprocess.run(
         [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
         check=True,
@@ -3094,3 +3095,46 @@ def test_generated_line_kernels_along_some_axes(axes, tmp_path):
                 dim=axes,
             )
         assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (9, 10, 14)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("kind", ["zero-filled", "cartesian"])
+def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
+    """The same generated kernels with the host as their target: panels of
+    lines in a cache-sized buffer, the CPU library's transform, threads
+    (lines.cuh under MRLANG_LINES_LIBRARY; any length).  Against the plain
+    kernels."""
+    from mrlang import _runtime
+    from mrlang._apply import _memref
+    from mrlang._linop import Pad, resolved
+
+    if kind == "cartesian" and any(n % 2 for n in shape):
+        pytest.skip("a centred transform is taken at even lengths")
+    _runtime.runtime("cpu")  # the kernel binds to its transform and threads
+    g = torch.Generator().manual_seed(31)
+    lead = (coils,) if coils else ()
+    big = shape if kind == "cartesian" else tuple(2 * n - 1 for n in shape)
+    axes = tuple(range(len(lead), len(lead) + len(shape)))
+    F = mr.FFT((*lead, *big), axes=axes, centred=kind == "cartesian")
+    K = mr.Diagonal(torch.rand(big, generator=g), (*lead, *big))
+    op = F.H @ K @ F
+    if kind == "zero-filled":
+        Z = Pad((*lead, *shape), (*lead, *big), corner=True)
+        op = Z.H @ op @ Z
+    if coils:
+        maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, shape)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path, define=("MRLANG_LINES_LIBRARY",))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    y = torch.empty(op.oshape, dtype=torch.complex64)
+    args = []
+    for w in map(resolved, weights):
+        args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5

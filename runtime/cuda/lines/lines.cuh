@@ -70,6 +70,10 @@ const cplx* twiddles(unsigned P);
  * the table (octet.cu's rule), or 0 where not even four do. */
 inline unsigned tile_of(unsigned P)
 {
+#ifdef MRLANG_LINES_LIBRARY
+	(void)P;
+	return 16;	/* panels are sized by the cache, below */
+#endif
 	for (unsigned T = 16; T >= 4; T /= 2)
 		if (sizeof(cplx) * P * (T + 2) <= MRLANG_LINES_SHARED)
 			return T;
@@ -772,6 +776,175 @@ cudaStream_t stream(void);
 
 #else /* the host: the same blocks, one after the other, as one thread */
 
+#ifdef MRLANG_LINES_LIBRARY
+
+/* The host as a target of its own: the same passes with the same load,
+ * middle and store, but a panel of lines gathered into a buffer that fits
+ * the cache, transformed by the CPU's library a batch at a time
+ * (runtime/cpu/fft.cpp), and the panels spread over the threads.  The
+ * schedule of Anderson, Tamir et al., "Clinically Deployed Distributed MRI
+ * Reconstruction" (arXiv 1809.04195, Algorithm 1): coils outermost, maps
+ * fused into the first transforms and the function into the innermost.
+ * The card's blocks run as one thread are 6 to 10 times slower than the
+ * plain kernels; these panels are what a CPU wants. */
+
+extern "C" void mrlang_cpu_fft_strided_f32(void* data, int64_t rank, const int64_t* shape, const int64_t* strides,
+		int64_t axes_mask, int64_t forward, double scale, int64_t threads);
+extern "C" void mrlang_parallel_for(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
+
+/* What a panel may take of the cache. */
+#ifndef MRLANG_LINES_PANEL
+#define MRLANG_LINES_PANEL (256 * 1024)
+#endif
+
+inline size_t panel_of(unsigned P, size_t most)
+{
+	size_t fit = MRLANG_LINES_PANEL / (sizeof(cplx) * P);
+
+	if (fit < 1)
+		fit = 1;
+
+	return (fit < most) ? fit : most;
+}
+
+/* `count` lines of P side by side, each transformed. */
+inline void transformed(cplx* lines, size_t count, unsigned P, bool fwd)
+{
+	const int64_t shape[2] = { (int64_t)count, (int64_t)P };
+	const int64_t strides[2] = { (int64_t)P, 1 };
+
+	mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
+}
+
+template <class F>
+void over_threads(size_t count, F f)
+{
+	mrlang_parallel_for([](void* context, int64_t begin, int64_t end) {
+
+		(*static_cast<F*>(context))((size_t)begin, (size_t)end);
+
+	}, &f, (int64_t)count);
+}
+
+template <class Op>
+bool pass_each(size_t count, Op op, cudaStream_t)
+{
+	for (size_t g = 0; g < count; g++)
+		op.store(g, op.load(g));
+
+	return true;
+}
+
+/* Lines along an outer axis: a panel is some neighbouring columns of one
+ * row, its lines gathered to lie one after the other. */
+template <class Op>
+bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
+{
+	const unsigned P = l.P;
+	const size_t T = panel_of(P, m.nx);
+	const size_t across = (m.nx + T - 1) / T;
+	const unsigned filled = (m.n_in < P) ? m.n_in : P;
+
+	over_threads(rows * across, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> buf(T * P);
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t by = u / across;
+			const size_t x0 = (u % across) * T;
+			const size_t wide = (m.nx - x0 < T) ? (m.nx - x0) : T;
+			const size_t in = x0 + by * m.O_in;
+			const size_t out = x0 + by * m.O_out;
+
+			for (unsigned j = 0; j < filled; j++)
+				for (size_t c = 0; c < wide; c++)
+					buf[c * P + j] = signed_at(op.load(in + (size_t)j * m.S_in + c), j, m.centred);
+
+			for (size_t c = 0; c < wide; c++)
+				for (unsigned j = filled; j < P; j++)
+					buf[c * P + j] = czero();
+
+			transformed(buf.data(), wide, P, fwd);
+
+			for (unsigned j = 0; j < m.n_out; j++)
+				for (size_t c = 0; c < wide; c++)
+					op.store(out + (size_t)j * m.S_out + c, signed_at(buf[c * P + j], j, m.centred));
+		}
+	});
+
+	return true;
+}
+
+/* The innermost axis: a panel is some neighbouring rows, zero-filled,
+ * transformed, through the middle and back. */
+template <class Op>
+bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t)
+{
+	const unsigned P = l.P;
+	const size_t T = panel_of(P, rows);
+	const unsigned filled = (nx < P) ? (unsigned)nx : P;
+
+	over_threads((rows + T - 1) / T, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> buf(T * P);
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t r0 = u * T;
+			const size_t high = (rows - r0 < T) ? (rows - r0) : T;
+
+			for (size_t c = 0; c < high; c++) {
+
+				for (unsigned j = 0; j < filled; j++)
+					buf[c * P + j] = B[(r0 + c) * nx + j];
+
+				for (unsigned j = filled; j < P; j++)
+					buf[c * P + j] = czero();
+			}
+
+			transformed(buf.data(), high, P, true);
+
+			for (size_t c = 0; c < high; c++) {
+
+				const size_t g0 = natural(outer, r0 + c) * P;
+
+				if (outer.centred) {
+
+					for (unsigned e = 0; e < P; e++)
+						buf[c * P + e] = op.mid(g0 + place(l, e, 1), buf[c * P + e]);
+
+				} else {
+
+					for (unsigned e = 0; e < P; e++)
+						buf[c * P + e] = op.mid(g0 + e, buf[c * P + e]);
+				}
+			}
+
+			transformed(buf.data(), high, P, false);
+
+			for (size_t c = 0; c < high; c++)
+				for (unsigned j = 0; j < filled; j++)
+					B[(r0 + c) * nx + j] = buf[c * P + j];
+		}
+	});
+
+	return true;
+}
+
+/* Not yet written for the host: the kernel answers that it does not take
+ * the product, and the plain kernels run. */
+template <class Op>
+bool pass_whole(size_t, Length, unsigned, Op, cudaStream_t) { return false; }
+
+template <class Op>
+bool pass_row(size_t, Length, Op, cudaStream_t, bool, unsigned) { return false; }
+
+template <class Op>
+bool pass_mixed(cplx*, size_t, size_t, unsigned, size_t, Length, const Outer&, Op, cudaStream_t) { return false; }
+
+#else /* the card's blocks, one after the other, as one thread: for tests */
+
 template <class Op>
 bool pass_each(size_t count, Op op, cudaStream_t)
 {
@@ -863,9 +1036,12 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	return true;
 }
 
+#endif /* MRLANG_LINES_LIBRARY */
+
+/* One caller at a time on a thread: the volumes are the thread's own. */
 inline void* scratch(int slot, size_t bytes)
 {
-	static void* held[4] = {};
+	static thread_local void* held[4] = {};
 	held[slot] = realloc(held[slot], bytes);
 	return held[slot];
 }
@@ -877,6 +1053,7 @@ inline Tune& tune(void)
 	static Tune t = { 1, 0, 0, 0 };
 	return t;
 }
+
 
 #endif
 

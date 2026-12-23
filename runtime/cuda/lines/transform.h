@@ -67,6 +67,14 @@ struct Length {
 /* Whether a length is one the transform takes, and its parts. */
 MRLANG_BOTH bool length_of(unsigned P, Length* l)
 {
+#ifdef MRLANG_LINES_LIBRARY
+	/* The host with a library's transform: any length. */
+	l->P = P;
+	l->log2 = 0;
+	l->odd = P;
+	l->bare = 0;
+	return P >= 1;
+#endif
 	unsigned rest = P, log2 = 0;
 
 	while ((rest > 1) && (0 == (rest & 1))) {
@@ -100,8 +108,8 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 {
 	const unsigned N = 1u << l.log2;
 
-#ifdef MRLANG_LINES_DX
-	return e;	/* cuFFTDx leaves the frequencies in their natural order */
+#if defined(MRLANG_LINES_DX) || defined(MRLANG_LINES_LIBRARY)
+	return e;	/* cuFFTDx and the host's library leave the frequencies in their natural order */
 #else
 	/* Part r of the odd factor's m holds the frequencies m q + r, q
 	 * bit-reversed. */

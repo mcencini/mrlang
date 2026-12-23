@@ -253,6 +253,33 @@ these times. Still to try in the trial's form: lines along y only for the
 filled columns, a packed matrix in the middle (subspace), and panels for
 the sets themselves.
 
+### The CPU schedule: written by the compiler
+
+The generated kernels need no change for this. `lines.cuh` has a second
+set of passes for the host (`MRLANG_LINES_LIBRARY`): the load, middle and
+store the compiler wrote are the same, a pass gathers a panel of lines
+into a buffer of at most 256 KiB, calls the library's transform on the
+batch, and panels go over the threads through `mrlang_parallel_for`. Any
+length is taken. The same sizes as above, generated against the trial
+and today's default:
+
+| 3-D Toeplitz normal | Sets (default) | Generated panels | Hand trial |
+| --- | --- | --- | --- |
+| 4 coils, 96^3, 4 threads | 132 ms | 66 ms | 58 ms |
+| 4 coils, 96^3, 1 thread | 434 ms | 299 ms | 204 ms |
+| 4 coils, 64^3, 4 threads | 26 ms | 20 ms | 18 ms |
+| 8 coils, 160^3, 4 threads | 1758 ms | 769 ms | 615 ms |
+| 8 coils, 160^3, 1 thread | 5117 ms | 2516 ms | 2529 ms |
+
+What is left of the trial's lead is its fusing of the y, x and back
+passes inside one z-plane (the generated kernel takes five passes over
+the volume, the trial three): a choice of schedule for the compiler to
+make on the host, next. As in the trial, a Cartesian normal at the
+image's size and 2-D lose to the plain kernels (20 against 8 ms; 5.9
+against 3.5 ms) and are not to take this path. Not yet done: building
+these into the CPU libraries, the look-up at run time, the default for
+3-D on the CPU, a packed matrix in the middle.
+
 ## Thresholds that should be a cost model
 
 Each of these is a constant set from one or two measurements, most on the
