@@ -1,33 +1,59 @@
-# Against BART on the CPU
+# Against BART and bartorch on the CPU
 
-First comparison, 2026-12-23. One case on one shared cloud machine: read the times as
-good to about 30 %.
+2026-12-23, one shared cloud machine: read the times as good to about 30 %.
 
-3-D radial, 64 x 64 x 64, 8 coils, 200 frames of 16 spokes, a real basis of rank 4, conjugate
-gradients with an l2 penalty (0.01 of the largest eigenvalue), 30 iterations, 4 threads of a
-Xeon at 2.1 GHz with AVX-512. BART 1.0.00 (commit 6d1a605 of pulserver/bart, which adds portability
-fixes), GCC 13, `-O3 -march=native`, OpenBLAS, FFTW with threads. The samples come from
-FINUFFT in double precision, the reference solution from a double-precision solver that
-is neither's (`src/tests/bench_against_bart.py`).
+3-D radial, 8 coils, 200 frames, a real basis of rank 4, conjugate gradients with an l2
+penalty (0.01 of the largest eigenvalue), 30 iterations, 4 threads of a Xeon at 2.1 GHz with
+AVX-512. BART 1.0.00 (commit 6d1a605 of pulserver/bart, which adds portability fixes),
+GCC 13, `-O3 -march=native`, OpenBLAS, FFTW with threads. bartorch 0.0.63 from its wheel.
+The samples come from FINUFFT in double precision, the reference iterate from a solver that
+is none of the three (`src/tests/bench_against_bart.py`; double precision at 64^3, transforms
+in single precision at 128^3). Peak: the whole process, about 270 MiB of it Python and PyTorch.
+
+64 x 64 x 64, 16 spokes a frame:
 
 | | total s | set-up s | iteration s | peak MiB | error against the exact 30th iterate |
 | --- | --- | --- | --- | --- | --- |
-| mrlang | 10.5 | 2.0 | 0.28 | 779 | 6e-5 |
-| mrlang before 975ddeb | 26.1 | 2.3 | 0.79 | 737 | 6e-5 |
-| BART, defaults | 51.5 to 63 | 40 | 0.39 to 0.70 | 2460 | 3.3e-4 |
-| BART, `-U` (low memory) | 57.5 | 31 | 0.88 | 703 | 3.3e-4 |
+| mrlang, defaults | 9.1 | 1.7 | 0.25 | 538 | 8.3e-3 |
+| mrlang, `A^H y` at 1e-5 / 2 | 9.4 | 1.8 | 0.25 | 535 | 7e-5 |
+| mrlang, the same with `low_memory` | 9.5 | 1.7 | 0.26 | 499 | 8e-4 |
+| BART, defaults | 51 to 66 | 40 to 44 | 0.39 to 0.72 | 2460 | 3.3e-4 |
+| BART, `-U` (low memory) | 57 to 63 | 31 to 45 | 0.62 to 0.88 | 702 | 3.3e-4 |
+| bartorch, defaults | 91 | 6.8 | 2.8 | 458 | 8.3e-3 |
 
-- mrlang is about 5 times faster on the whole, mostly because its Toeplitz function takes
-  2 s and BART's 30 to 40.
-- Per iteration it is 1.4 to 2.5 times faster. That comes from the compiler's generated
-  kernels, which this comparison made the default for a subspace (975ddeb). Without them BART's
-  iterations were the faster ones.
-- `BART -U` needs the least memory. About 270 MiB of mrlang's peak are Python and PyTorch.
-- mrlang ran with `tolerance=1e-5, upsampling=2`. With its default, 1e-3, the error is 8e-3,
-  25 times BART's. All of it comes from the right-hand side `A.H(y)`; the Toeplitz
-  function is accurate whatever the tolerance. The finer setting costs about 0.1 s, once.
-- BART's `compress-psf` and `upper-triag-psf` made its iterations slower here (2 to 3 s).
-- The error against the true object is 0.37 for both: that of the undersampled problem
-  after this penalty.
+128 x 128 x 128, 32 spokes a frame, one run each:
 
-Not covered: other sizes and thread counts, wavelet or low-rank penalties, a card.
+| | total s | set-up s | iteration s | peak MiB | error |
+| --- | --- | --- | --- | --- | --- |
+| mrlang, defaults | 94 | 9.5 | 2.8 | 1580 | 7.8e-3 |
+| mrlang, `A^H y` at 1e-5 / 2 | 96 | 12 | 2.8 | 1600 | 6e-5 |
+| mrlang, the same with `low_memory` | 95 | 11 | 2.8 | 1300 | 7e-4 |
+| BART, `-U` | 440 | 232 | 6.9 | 5040 | 1.1e-4 |
+| bartorch, defaults | 821 | 40 | 26 | 1370 | 7.8e-3 |
+
+- BART's default mode was left out at 128^3: from 64^3 it would need about 20 GB, and the
+  machine has 16.
+- bartorch's iterations are slow here with any coil batch, thread setting or compression of
+  its function. The cause was not found; its normal operator was tuned on cards.
+- BART's `compress-psf` and `upper-triag-psf` made its iterations slower (2 to 3 s at 64^3).
+
+## What the accuracy of the transforms costs
+
+Tolerance / upsampling of one of the two varies, the other is at 1e-6 / 2. 128^3, seconds:
+
+| | Toeplitz function | image error | `A^H y` | image error |
+| --- | --- | --- | --- | --- |
+| 1e-3 / 1.25 | 9.2 | 6e-5 | 2.1 | 7.7e-3 |
+| 3e-4 / 1.25 | 10.0 | 1.1e-4 | 2.4 | 3.0e-3 |
+| 1e-4 / 1.25 | 12.0 | 1.0e-4 | 2.3 | 3.0e-3 |
+| 1e-5 / 1.25 | 12.3 | 1.2e-4 | 2.6 | 8.0e-3 |
+| 1e-5 / 2 | 15.8 | 2e-5 | 4.1 | 5e-5 |
+| 1e-6 / 2 | 17.2 | 2e-5 | 4.5 | 2e-5 |
+
+- The function's tolerance hardly matters, also with a penalty 1000 times weaker. It stays at
+  1e-3 / 1.25 whatever `A^H y` is made with (3cc0e35).
+- The error at the defaults comes from `A^H y`, and bartorch at its defaults has the same.
+- An upsampling of 1.25 cannot reach below about 1e-4 in single precision: asking for more
+  makes it worse. Finer tolerances need 2.
+- The error grows with undersampling: 0.8 % above, 2 % for 0.4 M samples at 64^3
+  (`src/tests/bench_tolerance.py`).
