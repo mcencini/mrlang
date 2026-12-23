@@ -268,9 +268,31 @@ three outcomes of these rules, not three matchers; the same 212 kernels
 come out and the host cases are unchanged. A 1-D normal without a matrix
 is now one block (`whole_block`) where it was three launches.
 
-What the rules do not yet reach, in the order planned: a factor between
-passes along different axes (wave encoding: transform along the readout,
-multiply, transform along the others; needs the place of a line in the
-transform's order for a weight that varies along it), transforms that are
-not over the last axes, an axis of items or a matrix beside a transform on
-its own, a zero-fill or crop beside a transform on its own.
+## Several transforms in a row, zero-fill and crop about the centre
+
+Two more rules, and the emitter for a transform alone became one for a
+chain of stages (`emitChain`):
+
+- a transform along other axes, in the same direction, after one that
+  stands alone is a stage of its own, and what waited is stored by the
+  stage before it;
+- a centred zero-fill before the first transform is part of what the
+  first pass loads (a place off the image reads zero), a centred crop
+  after the last is part of what the last pass stores, and the
+  multiplications after the crop (coil maps, summed) follow it there.
+
+With them wave encoding is taken, forward and adjoint, as written by
+`mr.Wave` (`Sampling . FFT(phase encodes) . Diagonal(psf) . FFT(readout)
+. Resize . Coils`): the readout's pass loads map times image through the
+zero-fill and stores times the wave's phase; the passes along the phase
+encodes follow, the last storing through the mask. bartorch has a kernel
+of its own for this chain (`_WaveNative`); here it is three rules. So are
+transforms along some axes of a volume only (the first axis of the block
+may be looped over on the host as coils are). 62 more catalog forms are
+taken, 274 kernels in all, 12.5 MiB; none has run on a card.
+
+What the rules do not yet reach, in the order planned: the wave normal
+operator as one schedule (readout there, phase, encodes there, mask,
+and back: the passes of two chains with the innermost pair fused), an
+axis of items or a matrix beside a transform on its own, a corner
+zero-fill beside a transform on its own.

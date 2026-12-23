@@ -3013,3 +3013,79 @@ def test_segments_fitted_from_a_field_map(sampling):
     assert rel(A(x), theirs(x).reshape(A.oshape)) < 1e-5
     with pytest.raises(ValueError, match="one value"):
         mr.FieldCorrected(E, torch.full((n, n), 5.0), times)
+
+
+@pytest.mark.parametrize("encodes", [(8, 12), (16,)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_generated_line_kernels_for_wave_encoding(encodes, masked, tmp_path):
+    """Wave encoding forward and adjoint: coil maps and the centred
+    zero-fill of the readout in the first pass's load, the wave's phase in
+    what the readout's pass stores, the mask in the last store; the adjoint
+    crops and sums the coils in its last store.  Against the plain way."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(23)
+    readout, image = 24, 16
+    maps = torch.randn(3, *encodes, image, dtype=torch.complex64, generator=g)
+    psf = mr.wave_psf(readout, encodes, 4.0, 18000.0, 3, 2.0, 0.1)
+    mask = None
+    if masked:
+        mask = (torch.rand(encodes, generator=g) < 0.6).float()[..., None]
+    op = mr.Wave(maps, readout, psf, mask=mask)
+    for which in (op, op.H):
+        work = tmp_path / ("adjoint" if which is not op else "forward")
+        work.mkdir()
+        made = _host_line_kernel(which, work)
+        if made is None:
+            pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+        fn, weights = made
+        x = torch.randn(which.ishape, dtype=torch.complex64, generator=g)
+        y = torch.empty(which.oshape, dtype=torch.complex64)
+        args = []
+        for w in map(resolved, weights):
+            args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+        want = which(x)
+        assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("axes", [(2,), (1,), (0, 2), (0,)])
+def test_generated_line_kernels_along_some_axes(axes, tmp_path):
+    """A transform along some axes of a volume only, forward and adjoint."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(29)
+    shape = (8, 12, 16)
+    w = torch.randn(shape, dtype=torch.complex64, generator=g)
+    op = mr.FFT(shape, axes=axes) @ mr.Diagonal(w, shape)
+    for which in (op, op.H):
+        work = tmp_path / ("adjoint" if which is not op else "forward")
+        work.mkdir()
+        made = _host_line_kernel(which, work)
+        if made is None:
+            pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+        fn, weights = made
+        x = torch.randn(which.ishape, dtype=torch.complex64, generator=g)
+        y = torch.empty(which.oshape, dtype=torch.complex64)
+        args = []
+        for t in map(resolved, weights):
+            args += _memref(t) if isinstance(t, torch.Tensor) else [ctypes_int(t)]
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+        # Against torch: not every choice of axes has a plain kernel.
+        if which is op:
+            want = torch.fft.fftshift(
+                torch.fft.fftn(
+                    torch.fft.ifftshift(w * x, dim=axes), dim=axes, norm="ortho"
+                ),
+                dim=axes,
+            )
+        else:
+            want = w.conj() * torch.fft.fftshift(
+                torch.fft.ifftn(
+                    torch.fft.ifftshift(x, dim=axes), dim=axes, norm="ortho"
+                ),
+                dim=axes,
+            )
+        assert (y - want).norm() / want.norm() < 1e-5
