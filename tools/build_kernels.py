@@ -363,6 +363,16 @@ def catalog() -> list[mr.LinearOperator]:
         for storage in (None, torch.bfloat16):
             K = mr.Diagonal(r(*small), (2, *small), storage=storage)
             ops.append(M.H @ phased(K, (2, *small), ndim) @ M)
+    # Items and a subspace under one mask (mr.Sense(maps, mask=...,
+    # basis=(B, None))): the image as (coefficients, items, *spatial), one
+    # coil loop, and in the normal a matrix per item and per sample.
+    for ndim in (2, 3):
+        small = (2,) * ndim
+        for make in (r, c):
+            A = mr.Sense(
+                c(2, *small), (2, 2, *small), mask=r(2, 2, *small), basis=make(2, 2)
+            )
+            ops.extend([A, A.H, A.N])
     # Wave encoding (mr.Wave): readout zero-filled and transformed, the
     # point-spread function, the phase encodes transformed, the pattern;
     # with a temporal basis (wave shuffling).  Forward, adjoint and normal.

@@ -2505,3 +2505,38 @@ def test_generated_line_kernels_for_a_matrix_kept_at_places(
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("spatial", [(12, 10), (6, 8, 10)])
+@pytest.mark.parametrize("order", ["items first", "basis first"])
+def test_items_and_a_subspace_under_one_mask(spatial, order, monkeypatch):
+    """A mask over items and frames makes one operator for all the items:
+    the image as (coefficients, items, *spatial), one coil loop, and a
+    normal of one kernel whose matrix is per item and per sample.  It is the
+    operator the items make one by one."""
+    from mrlang import _encodings
+
+    g = torch.Generator().manual_seed(9)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    B = torch.randn(2, 6, generator=g)
+    sizes = (4, 6) if order == "items first" else (6, 4)
+    bases = (None, B) if order == "items first" else (B, None)
+    mask = (torch.rand(*sizes, *spatial, generator=g) < 0.4).float()
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", False)
+    each = mr.Sense(maps, mask=mask, basis=bases)
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", True)
+    E = mr.Sense(maps, mask=mask, basis=bases)
+    assert E.ishape == each.ishape and E.oshape == each.oshape
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(E.oshape, dtype=torch.complex64, generator=g)
+    assert rel(E(x), each(x)) < 1e-6 and rel(E.H(y), each.H(y)) < 1e-6
+    assert rel(E.N(x), each.N(x)) < 1e-5
+    plan = E.N.plan()
+    assert "Sampling" not in plan and "not in the kernel catalog" not in plan
+    (K,) = (f for f in E.N._factors() if type(f).__name__ == "Mix")
+    assert K.packed and tuple(K.weights.shape) == (3, 4, *spatial)
+    # By default together in 2-D only: see _encodings._ITEMS_TOGETHER.
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", None)
+    default = mr.Sense(maps, mask=mask, basis=bases)
+    blocks = any(hasattr(f, "terms") for f in default._factors())
+    assert blocks == (len(spatial) == 3)
