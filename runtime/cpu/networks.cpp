@@ -245,6 +245,44 @@ void responses(const float *in, const float *weights, int64_t area, int64_t nx, 
   std::memcpy(r, sum, sizeof sum);
 }
 
+struct Weights3 {
+  const float *in, *back;
+  int64_t nz, ny, nx;
+  const int32_t *turn;
+  float *partial;
+  int rows, threads;
+
+  template <int I, int O> void run() const {
+    constexpr int G = I < 4 ? I : 4;
+    using V = Lanes<O>;
+    const int64_t area = ny * nx, lines = nz * ny;
+#pragma omp parallel for num_threads(threads)
+    for (int row = 0; row < rows; ++row)
+      for (int64_t line = lines * row / rows; line < lines * (row + 1) / rows; ++line)
+        for (int tap = 0; tap < 27; ++tap) {
+          const int64_t dy = tap / 3 % 3 - 1, dx = tap % 3 - 1, y = line % ny + dy;
+          if (y < 0 || y >= ny)
+            continue;
+          const float *a = in + ((tap / 9) * area + (line + dy) * nx + dx) * I;
+          const float *b = back + line * nx * O;
+          float *to = partial + (int64_t(row) * 27 + turn[tap]) * I * O;
+          for (int from = 0; from < I; from += G) {
+            V sum[G] = {};
+            for (int64_t x = std::max<int64_t>(-dx, 0); x < nx - std::max<int64_t>(dx, 0);
+                 ++x) {
+              const V v = load<V>(b + x * O);
+              for (int i = 0; i < G; ++i)
+                sum[i] += a[x * I + from + i] * v;
+            }
+            for (int i = 0; i < G; ++i) {
+              float *t = to + (from + i) * O;
+              store<V>(t, load<V>(t) + sum[i]);
+            }
+          }
+        }
+  }
+};
+
 struct Filter3 {
   const float *in;
   float *out;
@@ -325,4 +363,27 @@ MRLANG_API int mrlang_cpu_filter3(const float *in, float *out, const float *weig
   const Filter3 step{in,       out,    weights, shape[2], shape[3], shape[4],
                      settings, energy, share,   add,      threads};
   return filter_of(shape[0], shape[1], step);
+}
+
+/// As mrlang_cuda_weights3; false for other channels than the published network's.
+MRLANG_API int mrlang_cpu_weights3(const float *in, const float *back, const int64_t *shape,
+                                   const int32_t *turn, float *partial, int rows,
+                                   int threads) {
+  const Weights3 step{in, back, shape[2], shape[3], shape[4], turn, partial, rows, threads};
+  return shape[0] < shape[1] && filter_of(shape[0], shape[1], step);
+}
+
+/// As mrlang_cuda_bend, for any number of rows.
+MRLANG_API int mrlang_cpu_bend(float *u, float *v, int64_t count, const float *settings,
+                               float energy, float share, float *partial, int rows,
+                               int threads) {
+#pragma omp parallel for num_threads(threads)
+  for (int row = 0; row < rows; ++row) {
+    float sums[17] = {};
+    for (int64_t i = count * row / rows; i < count * (row + 1) / rows; ++i)
+      bend<16>(u + i * 16, v ? v + i * 16 : nullptr, settings, energy, share, sums);
+    for (int i = 0; i < 17; ++i)
+      partial[row * 17 + i] += sums[i];
+  }
+  return 1;
 }

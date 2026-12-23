@@ -40,7 +40,7 @@ from ._pools import (
     pools_held,
     uniform_t2,
 )
-from ._runtime import adjoint_library
+from ._runtime import adjoint_library, card_hint
 from ._settling import PLAYINGS, differentiable, steady
 from ._stream import _SETTINGS, free_memory
 
@@ -170,6 +170,7 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     if lib is None:
         raise NotImplementedError(
             f"derivatives by the sequence have no module for {device.type}"
+            f"{card_hint(device.type)}"
         )
     dual = direction is not None
     parts = 1 + dual

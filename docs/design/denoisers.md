@@ -175,23 +175,24 @@ which is a sum over parts of the volume. A part needs three planes above and bel
 Where a potential turns flat its second derivative jumps, so the last digit of a voxel
 may count there; the tests avoid such images.
 
-A step on the A40 at 4179677, 192^3 (peak, and all PyTorch held). "All at once" is
+A step on the A40 at 6c44a4f, 192^3 (peak, and all PyTorch held). "All at once" is
 PyTorch's own derivatives; with 8 GiB as the limit none of those fit, and by planes takes
 the same time and memory.
 
 | Image | Gradients of | By planes | All at once |
 |---|---|---|---|
-| on the host | image | 531 ms, 169 MiB (224) | 599 ms, 8910 MiB (10058) |
-| on the host | weights | 1066 ms, 240 MiB (314) | 761 ms, 12744 MiB (14386) |
-| on the host | both | 1104 ms, 247 MiB (314) | 850 ms, 12744 MiB (14386) |
-| on the card | image | 420 ms, 278 MiB (576) | 506 ms, 8910 MiB (10220) |
-| on the card | weights | 986 ms, 294 MiB (522) | 706 ms, 12744 MiB (14494) |
-| on the card | both | 996 ms, 355 MiB (594) | 731 ms, 12744 MiB (14548) |
+| on the host | image | 425 ms, 97 MiB (170) | 608 ms, 8910 MiB (10058) |
+| on the host | weights | 646 ms, 134 MiB (210) | 770 ms, 12744 MiB (14386) |
+| on the host | both | 675 ms, 141 MiB (210) | 828 ms, 12744 MiB (14386) |
+| on the card | image | 315 ms, 202 MiB (576) | 509 ms, 8910 MiB (10220) |
+| on the card | weights | 564 ms, 189 MiB (522) | 708 ms, 12744 MiB (14494) |
+| on the card | both | 575 ms, 250 MiB (576) | 734 ms, 12744 MiB (14548) |
 
-The weights cost the difference: their gradients still come from PyTorch's convolutions
-(`_correlate`), in many small calls. A kernel for them would be the next step.
+Two kernels in `runtime/potential.h` made the difference, `weights3` for the gradients of
+the weights and `bend` for the step between the filters. With PyTorch's operations in
+their place, both from the host took 1104 ms and 247 MiB.
 
-On the CPU, 96^3, 4 threads: 4.2 s and 0.65 GB for the process at most; all at once with
+On the CPU, 96^3, 4 threads: 2.4 s and 0.42 GB for the process at most; all at once with
 PyTorch's own derivatives 4.9 s and 2.0 GB. A second derivative or forward mode still
 takes the whole volume at once.
 

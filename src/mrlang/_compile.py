@@ -145,7 +145,13 @@ _EPG_CUDA = [
         *_insert(
             _insert(
                 # The models keep MLIR's own index arithmetic.
-                [p for p in _CUDA[0] if p != "--mri-narrow-index-divisions"],
+                # Blocks of 128 threads: a voxel's states take most of a card's
+                # registers, and smaller blocks fill what is left of them.
+                [
+                    p.replace("tile-sizes=256", "tile-sizes=128")
+                    for p in _CUDA[0]
+                    if p != "--mri-narrow-index-divisions"
+                ],
                 "--convert-parallel-loops-to-gpu",
                 "--gpu-launch-sink-index-computations",
             ),

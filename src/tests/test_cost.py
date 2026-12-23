@@ -174,5 +174,13 @@ def test_what_the_plan_says_a_line_kernel_holds():
     assert split is not None and split.zero_filled and split.count == coils
     held = _stream._line_volumes(split)
     assert held == 8 * rank * (2 * n * n * n + 2 * n * 2 * n * n // 4)
+    # Taken by parity along some axes or all: fewer are zero-filled.
+    for splits in (1, 2, 3):
+        A = mr.Sense(maps, traj=traj.clone(), basis=basis, toeplitz="lines")
+        nufft = next(f for f in A._factors() if isinstance(f, mr.NUFFT))
+        nufft._splits = splits
+        unit = _stream.find_split(A.N.terms[0][1])
+        assert unit is not None and unit.zero_filled
+        assert 0 < _stream._line_volumes(unit) <= held
     function = rank * (rank + 1) // 2 * (2 * n) ** 3 * _cost.REAL
     assert held == _cost.shared((n,) * 3, rank) - function
