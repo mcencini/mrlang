@@ -1345,13 +1345,58 @@ class NUFFT(LinearOperator):
             dtype=kept or (torch.float32 if real else torch.complex64),
             pin_memory=device.type == "cuda",
         )
+        # A unit made on its own (``_toeplitz_made``'s ``set_function``,
+        # bartorch ``psf_decomposed``, along the split axes only): the plan
+        # is for a grid of the image's length along them, so 2^splits
+        # smaller than the doubled grid's, which is then never made.
+        alone = BY_SET and all(n % 2 == 0 for n in self.spatial[:splits])
+        if alone:
+            grid = tuple(n if a < splits else 2 * n for a, n in enumerate(self.spatial))
+            scale = [1.0 if a < splits else 2.0 for a in reversed(range(ndim))]
+            scale = torch.tensor(scale, device=device)
+            points = _Points(self.traj * scale, grid, min(self.tolerance, 1e-6), 2.0)
+            k = self.traj.detach().reshape(-1, ndim)
+
+        def unit_function(e: torch.Tensor, bits) -> torch.Tensor:
+            w = e.reshape(-1).clone()
+            for axis, bit in enumerate(bits):
+                w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
+            psf = torch.empty(grid, dtype=torch.complex64, device=device)
+            points.run(True, 1, psf, w.contiguous())
+            for axis, (n, p) in enumerate(zip(self.spatial, size, strict=True)):
+                if axis < splits:
+                    r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
+                    turn = torch.polar(
+                        torch.ones_like(r), -math.pi * bits[axis] * r / n
+                    )
+                    psf *= turn.reshape(n, *(1,) * (ndim - 1 - axis))
+                    continue
+                shape = list(psf.shape)
+                shape[axis] = p
+                h = torch.zeros(shape, dtype=psf.dtype, device=device)
+                h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
+                h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
+                psf = h
+            return torch.fft.fftn(psf)
+
         for e, pair in enumerate(pairs):
             if pair is None:
-                t = function(energy)
+                w = energy
             else:
                 a, b = pair
                 w = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                t = function(w.to(torch.complex64))
+                w = w.to(torch.complex64)
+            if alone:
+                for u, bits in enumerate(every):
+                    part = unit_function(w, bits)
+                    part = part.real if real else part
+                    if pair is None:
+                        host[u] = part
+                    else:
+                        host[u, e] = part
+                del part
+                continue
+            t = function(w)
             # A unitary transform at half the length is 2^(1/2) the larger
             # one's at the frequencies it has, there and back: a half.
             t = (t.real if real else t) / len(every)
