@@ -18,8 +18,7 @@ import torch
 from . import _apply, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
-from ._linop import LinearOperator
-from ._linop import resolved as _resolved
+from ._linop import LinearOperator, same
 from ._precond import around, bind
 from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
@@ -58,11 +57,6 @@ class _Program(ctypes.Structure):
         ("context", ctypes.c_void_p),
         ("count", ctypes.c_int64),
     ]
-
-
-def _memref(t: torch.Tensor) -> list[int]:
-    ptr = t.data_ptr()
-    return [ptr, ptr, 0, *t.shape, *t.stride()]
 
 
 class Pool:
@@ -160,7 +154,7 @@ class Program:
         last, at = len(plan.steps) - 1, x
         for i, step in enumerate(plan.steps):
             to = y if i == last else self.pool.temporary(step.op.oshape)
-            if step.op is op or not isinstance(step.op, _Block):
+            if same(step.op, op) or not isinstance(step.op, _Block):
                 self._one(step, at, to)
             else:
                 self._add(step.op, at, to)
@@ -216,32 +210,16 @@ class Program:
 
     def _kernel(self, step, x: int, y: int) -> None:
         op = step.op
-        like_x, like_y = (
-            torch.empty(shape, dtype=self.pool.dtype, device="meta")
-            for shape in (op.ishape, op.oshape)
-        )
-        args = [0, 0, 0, *like_x.shape, *like_x.stride()]
-        for w in map(_resolved, step.weights):
-            if not isinstance(w, torch.Tensor):
-                args.append(int(w))
-            elif w.device != self.device:
-                raise ValueError(
-                    f"the input is on {self.device} but a weight of the operator "
-                    f"is on {w.device}"
-                )
-            else:
-                args += _memref(w)
-        slot = len(args)
-        args += [0, 0, 0, *like_y.shape, *like_y.stride()]
-        if len(args) > MAX_ARGS:
+        words, slot = step.words(self.device)
+        if len(words) > MAX_ARGS:
             self._host(
                 lambda v: _apply._run(op, v), x, y, f"{op!r} takes too many arrays"
             )
             return
-        packed = (ctypes.c_int64 * len(args))(*args)
+        packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, step]
         fn = ctypes.cast(step.fn, ctypes.c_void_p)
-        self.steps.append(Step(fn, packed, 0.0, 0, KERNEL, len(args), slot, x, y, 0))
+        self.steps.append(Step(fn, packed, 0.0, 0, KERNEL, len(words), slot, x, y, 0))
 
     def _host(self, call: Callable, x: int, y: int, why: str) -> None:
         self.why.append(why)
@@ -464,8 +442,9 @@ class ProxStep:
         fn = getattr(lib, f"mrlang_{self.kind}_wavelet")
         c.function = ctypes.cast(fn, ctypes.c_void_p)
         c.shape[: c.rank], c.whole[: c.rank] = self.shape, W.oshape
-        c.steps, c.back, c.count = *map(ctypes.addressof, (W.steps, W.back)), len(
-            W.steps
+        c.steps, c.back, c.count = (
+            *map(ctypes.addressof, (W.steps, W.back)),
+            len(W.steps),
         )
         c.filters, c.taps, c.modes[:] = W.filters, W.taps, W.modes
         c.coefficients = coefficients

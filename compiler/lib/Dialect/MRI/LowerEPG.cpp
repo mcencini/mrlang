@@ -405,6 +405,7 @@ private:
     Value dt;
     Value sway;                     // 2 pi times the interval's first moment
     Value windC, windS, wind;       // turn of the order by its flow; 2 pi l a
+    Value washed;                   // derivative of log e1 and log e2 by the flow
   };
   using Triple = std::array<Value, 3>;
   using Pair = std::pair<Value, Value>;
@@ -432,7 +433,11 @@ private:
   void orders(const Pulse &q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
               SmallVectorImpl<Value> &z, Value order);
   void step(Pulse q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
-            Value order);
+            Value order, ArrayRef<Value> rest = {});
+  void along(const Pulse &q, bool zeroth, SmallVectorImpl<Value> &z, Value order,
+             ArrayRef<Value> rest);
+  template <size_t N>
+  void windings(const Pulse &q, SmallVectorImpl<std::array<Value, N>> &x);
   /// cos and sin of 2 pi (b0 t + velocity moment), whole turns taken off first.
   void rotateShaped(const Pulse &q, ArrayRef<Triple> before,
                     SmallVectorImpl<Triple> &x);
@@ -457,6 +462,23 @@ private:
     q.windC = b.create<memref::LoadOp>(loc, winding, ValueRange{at});
     q.windS = b.create<memref::LoadOp>(loc, winding, ValueRange{m.iadd(at, m.index(1))});
     q.wind = m.mul(q.wind, asNumber(k));
+  }
+  /// The part of a voxel's spins that stay while it moves `share` of its size
+  /// per unit of velocity, and the derivative of its logarithm by the velocity.
+  /// What flows in is at rest (BlochSim's `_washout`).
+  Pair staying(Value share) {
+    Value one = m.cst(1.0), zero = m.cst(0.0);
+    auto below = [&](Value x, Value y) -> Value {
+      return b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, x, y);
+    };
+    Value lost = m.mul(m.magnitude(velocity), share), some = below(lost, one);
+    Value stays = m.select(some, m.sub(one, lost), zero);
+    if (!by(VELOCITY))
+      return {stays, zero};
+    Value slope = m.select(below(zero, velocity), m.neg(share), zero);
+    slope = m.select(below(velocity, zero), share, slope); // none at rest
+    Value safe = m.select(some, stays, one);
+    return {stays, b.create<arith::DivFOp>(loc, m.select(some, slope, zero), safe)};
   }
   bool by(int64_t property) const { return llvm::is_contained(wrt, property); }
   void pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count);
@@ -486,6 +508,7 @@ private:
                             // GPU: { exp(-b), exp(-2 b), exp(-b / 3) }
   Value winding;            // GPU: { cos, sin } of one order; else of each
   Value mix, mixed; // cells: operators of the interval; of a sample, summed
+  Value rests;      // cells: what every pool holds at rest, by block
   Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0
   Value sums;               // coefficients on the temporal basis
   Value rows;               // how many of them
@@ -537,30 +560,78 @@ void Emitter::write(Value out, SmallVector<Value> row, Value re, Value im) {
   b.create<vector::MaskedStoreOp>(loc, out, row, mask, both);
 }
 
+/// The turn that flow gives an order: F+ = c + i a, F- likewise and Z = a - i c,
+/// all times one phase.
+template <size_t N>
+void Emitter::windings(const Pulse &q, SmallVectorImpl<std::array<Value, N>> &x) {
+  for (int t = 0; t < parts; ++t)
+    for (size_t which = 0; which < N; ++which) {
+      Value a = x[t][which], c = x[parts + t][which];
+      x[t][which] = m.mad(a, q.windC, m.mul(c, q.windS));
+      x[parts + t][which] = m.sub(m.mul(c, q.windC), m.mul(a, q.windS));
+      if (t > 0 && wrt[t - 1] == VELOCITY) {
+        x[t][which] = m.mad(q.wind, x[parts][which], x[t][which]);
+        x[parts + t][which] = m.sub(x[parts + t][which], m.mul(q.wind, x[0][which]));
+      }
+    }
+}
+
+/// Turn and relax the longitudinal states `z` of one order and pool, per set
+/// and part.  It holds `rest` when at rest, per part, or one.
+void Emitter::along(const Pulse &q, bool zeroth, SmallVectorImpl<Value> &z,
+                    Value order, ArrayRef<Value> rest) {
+  if (velocity) {
+    SmallVector<std::array<Value, 1>> x;
+    for (Value v : z)
+      x.push_back({v});
+    windings(q, x);
+    for (auto [v, turned] : llvm::zip(z, x))
+      v = turned[0];
+  }
+  for (int set = 0; set < sets; ++set) {
+    Value *y = &z[set * parts];
+    bool recovers = zeroth && set == 0;
+    auto away = [&]() -> Value { // from rest
+      return recovers ? m.sub(y[0], rest.empty() ? m.cst(1.0) : rest[0]) : y[0];
+    };
+    // Tangents first: they need the state before it moves on.
+    for (int t = 1; t < parts; ++t) {
+      int64_t by = wrt[t - 1];
+      y[t] = m.mul(y[t], q.e1);
+      if (by == T1) // d/dT1 of z e1 + (1 - e1)
+        y[t] = m.mad(away(), q.d1, y[t]);
+      else if (by == DIFFUSION && !zeroth) // minus dt l^2
+        y[t] = m.sub(y[t], m.mul(m.mul(m.mul(q.dt, m.mul(order, order)), q.e1), y[0]));
+      else if (by == VELOCITY)
+        y[t] = m.mad(m.mul(q.washed, q.e1), away(), y[t]);
+      if (recovers && !rest.empty() && rest[t])
+        y[t] = m.mad(q.recovery, rest[t], y[t]);
+    }
+    if (!recovers)
+      y[0] = m.mul(y[0], q.e1);
+    else
+      y[0] = m.mad(y[0], q.e1, rest.empty() ? q.recovery : m.mul(q.recovery, rest[0]));
+  }
+}
+
 /// Relax and rotate one order.  `x` holds (p, m, z) per set and part, in
 /// component order, and is replaced.
-void Emitter::step(Pulse q, bool frame, bool zeroth,
-                   SmallVectorImpl<Triple> &x, Value order) {
-  Value weight1, weight2;
-  if (diffusion && by(DIFFUSION)) {
-    // Minus the derivatives' weights: dt l^2 and dt (l^2 + l + 1/3).
-    Value l = order;
-    Value square = m.mul(l, l);
-    weight1 = m.mul(q.dt, square);
-    weight2 = m.mul(q.dt, m.add(m.add(square, l), m.cst(1.0 / 3.0)));
-  }
+void Emitter::step(Pulse q, bool frame, bool zeroth, SmallVectorImpl<Triple> &x,
+                   Value order, ArrayRef<Value> rest) {
+  Value weight; // minus the derivative by diffusion: dt (l^2 + l + 1/3)
+  if (diffusion && by(DIFFUSION))
+    weight = m.mul(q.dt, m.add(m.mad(order, order, order), m.cst(1.0 / 3.0)));
+  SmallVector<Value> z;
+  for (const Triple &v : x)
+    z.push_back(v[Z]);
+  along(q, zeroth, z, order, rest);
   if (velocity) {
-    // F+ = c + i a, F- likewise and Z = a - i c, all times one phase.
-    for (int t = 0; t < parts; ++t)
-      for (int which : {P, M, Z}) {
-        Value a = x[t][which], c = x[parts + t][which];
-        x[t][which] = m.mad(a, q.windC, m.mul(c, q.windS));
-        x[parts + t][which] = m.sub(m.mul(c, q.windC), m.mul(a, q.windS));
-        if (t > 0 && wrt[t - 1] == VELOCITY) {
-          x[t][which] = m.mad(q.wind, x[parts][which], x[t][which]);
-          x[parts + t][which] = m.sub(x[parts + t][which], m.mul(q.wind, x[0][which]));
-        }
-      }
+    SmallVector<std::array<Value, 2>> across;
+    for (const Triple &v : x)
+      across.push_back({v[P], v[M]});
+    windings(q, across);
+    for (auto [v, turned] : llvm::zip(x, across))
+      v[P] = turned[P], v[M] = turned[M];
   }
   if (frame) {
     // Set 0 lies across the pulse's axis, set 1 along it: F+ = b + i a and
@@ -588,30 +659,21 @@ void Emitter::step(Pulse q, bool frame, bool zeroth,
   SmallVector<Triple> relaxed;
   for (int set = 0; set < sets; ++set) {
     Triple *y = &x[set * parts];
-    bool recovers = zeroth && set == 0;
-    // Tangents first: they need the state before it moves on.
-    for (int t = 1; t < parts; ++t) {
-      int64_t by = wrt[t - 1];
-      y[t][P] = m.mul(y[t][P], q.e2);
-      y[t][M] = m.mul(y[t][M], q.e2);
-      y[t][Z] = m.mul(y[t][Z], q.e1);
-      if (by == T2) {
-        y[t][P] = m.mad(y[0][P], q.d2, y[t][P]);
-        y[t][M] = m.mad(y[0][M], q.d2, y[t][M]);
-      } else if (by == T1) {
-        // d/dT1 of z e1 + (1 - e1).
-        Value z = recovers ? m.sub(y[0][Z], m.cst(1.0)) : y[0][Z];
-        y[t][Z] = m.mad(z, q.d1, y[t][Z]);
-      } else if (by == DIFFUSION) {
-        y[t][P] = m.sub(y[t][P], m.mul(m.mul(weight2, q.e2), y[0][P]));
-        y[t][M] = m.sub(y[t][M], m.mul(m.mul(weight2, q.e2), y[0][M]));
-        if (!zeroth)
-          y[t][Z] = m.sub(y[t][Z], m.mul(m.mul(weight1, q.e1), y[0][Z]));
+    for (int which : {P, M}) {
+      for (int t = 1; t < parts; ++t) { // before the state itself
+        int64_t by = wrt[t - 1];
+        y[t][which] = m.mul(y[t][which], q.e2);
+        if (by == T2)
+          y[t][which] = m.mad(y[0][which], q.d2, y[t][which]);
+        else if (by == DIFFUSION)
+          y[t][which] = m.sub(y[t][which], m.mul(m.mul(weight, q.e2), y[0][which]));
+        else if (by == VELOCITY)
+          y[t][which] = m.mad(m.mul(q.washed, q.e2), y[0][which], y[t][which]);
       }
+      y[0][which] = m.mul(y[0][which], q.e2);
     }
-    y[0][P] = m.mul(y[0][P], q.e2);
-    y[0][M] = m.mul(y[0][M], q.e2);
-    y[0][Z] = recovers ? m.mad(y[0][Z], q.e1, q.recovery) : m.mul(y[0][Z], q.e1);
+    for (int t = 0; t < parts; ++t)
+      y[t][Z] = z[set * parts + t];
 
     Triple before = y[0];
     if (shaped) {
@@ -710,6 +772,16 @@ void Emitter::readShape(Value i, Value flags) {
   Value shape = asIndex(table(op.getPulseInts(), i, 5));
   Value bins = b.create<memref::DimOp>(loc, table3, 1);
   Value perRadian = value(8), flip = value(1);
+  Value across = value(5), along = value(6); // of the pulse's phase
+  if (op.getShims()) { // the voxel's own drive (BlochSim's transmit rows)
+    Value row = m.imul(asIndex(table(op.getPulseInts(), i, mix ? 7 : 6)), m.index(3));
+    flip = m.mul(flip, gather(op.getShims(), {row}));
+    Value c = gather(op.getShims(), {m.iadd(row, m.index(1))});
+    Value s = gather(op.getShims(), {m.iadd(row, m.index(2))});
+    Value turned = m.sub(m.mul(across, c), m.mul(along, s));
+    along = m.mad(along, c, m.mul(across, s));
+    across = turned;
+  }
   Value at = m.mul(m.mul(flip, b1), perRadian);
   Value last = asNumber(m.isub(bins, m.index(1)));
   auto below = [&](Value x, Value y) {
@@ -759,7 +831,7 @@ void Emitter::readShape(Value i, Value flags) {
     return {m.sub(m.mul(u.first, w.first), m.mul(u.second, w.second)),
             m.mad(u.first, w.second, m.mul(u.second, w.first))};
   };
-  Pair phase{value(5), m.neg(value(6))};
+  Pair phase{across, m.neg(along)};
   Pair a{v[0], v[1]}, da{d[0], d[1]};
   Pair s = times({v[2], v[3]}, phase), ds = times({d[2], d[3]}, phase);
   auto put = [&](int64_t at, Pair x) { set(shaped, x.first, at), set(shaped, x.second, at + 1); };
@@ -810,11 +882,11 @@ template <class F> void Emitter::closedForms(F &&body) {
       with(kind, mrlang::Multi<2, Symbol>{});
   };
   if (semisolid && pools > 1)
-    of(mrlang_pools::Pools<true, true>{});
+    of(mrlang_pools::Pools<1, true>{});
   else if (semisolid)
-    of(mrlang_pools::Pools<false, true>{});
+    of(mrlang_pools::Pools<0, true>{});
   else
-    of(mrlang_pools::Pools<true, false>{});
+    of(mrlang_pools::Pools<1, false>{});
 }
 
 // Which form three pools' exponential takes cannot be decided here: whoever
@@ -952,14 +1024,26 @@ void Emitter::orders(const Pulse &q, bool frame, bool zeroth,
   if (!mix)
     return step(q, frame, zeroth, x, order);
   exchange(x, z, zeroth);
+  // What flows in brings every pool at rest.
+  bool inflow = zeroth && velocity;
+  auto rest = [&](int pool) {
+    SmallVector<Value> out;
+    for (int t = 0; inflow && t < parts; ++t)
+      out.push_back(t == 0 || derivative(t)
+                        ? get(rests, derivative(t) * longitudinal() + pool)
+                        : Value());
+    return out;
+  };
   int each = sets * parts;
   for (int pool = 0; pool < pools; ++pool) {
     SmallVector<Triple> one(x.begin() + pool * each, x.begin() + (pool + 1) * each);
-    step(q, frame, false, one, order);
+    step(q, frame, inflow, one, order, rest(pool));
     llvm::copy(one, x.begin() + pool * each);
   }
   if (!semisolid)
     return;
+  if (velocity || diffusion)
+    along(q, inflow, z, order, rest(pools));
   Value kept = get(absorb, 0);
   for (int set = 0; set < sets; ++set)
     for (int t = parts - 1; t >= 0; --t) {
@@ -1022,7 +1106,9 @@ void Emitter::pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count)
     order(zero, frame, true);
     loop(one, count, [&](Value k) { order(k, frame, false); });
   };
-  if (sets == 2) {
+  if (sets == 2 && mix && velocity) {
+    pass(true); // the turn is little beside the rest, and a second copy large
+  } else if (sets == 2) {
     auto branch = b.create<scf::IfOp>(loc, flag(flags, NEW_PHASE), true);
     {
       OpBuilder::InsertionGuard guard(b);
@@ -1116,8 +1202,8 @@ void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value coun
     order(zero, frame, true);
     loop(one, count, [&](Value k) { order(k, frame, false); });
   };
-  if (sets == 1)
-    return pass(false);
+  if (sets == 1 || (mix && velocity)) // as on a CPU
+    return pass(sets == 2);
   auto branch = b.create<scf::IfOp>(loc, flag(flags, NEW_PHASE), true);
   OpBuilder::InsertionGuard guard(b);
   b.setInsertionPointToStart(branch.thenBlock());
@@ -1229,9 +1315,9 @@ void Emitter::sample(Value j) {
   when(flag(flags, NEW_TIME), [&] {
     if (mix && op.getFormed()) {
       formSampled(time(0));
-      return;
     }
-    if (mix) { // the pools are recorded together: the operators' columns
+    if (mix && !op.getFormed()) { // the pools are recorded together: the
+      // operators' columns.
       Value row = asIndex(table(op.getSampleInts(), j, 3));
       int64_t n = longitudinal(), w = width();
       for (int64_t block = 0; block < blocks(); ++block)
@@ -1243,24 +1329,33 @@ void Emitter::sample(Value j) {
           }
           set(mixed, sum, block * 2 * pools + i);
         }
-      return;
     }
     Value t = time(0);
     Value rate = rate2;
-    if (diffusion) // the zeroth order, while transverse
-      rate = m.mad(diffusion, m.cst(1.0 / 3.0), rate);
-    Value e = m.expAndExpm1(m.neg(m.mul(rate, t))).first;
+    if (diffusion) { // the zeroth order, while transverse
+      Value damped = m.mul(diffusion, m.cst(1.0 / 3.0));
+      rate = rate ? m.add(damped, rate) : damped;
+    }
+    Value e = rate ? m.expAndExpm1(m.neg(m.mul(rate, t))).first : m.cst(1.0);
+    if (velocity) {
+      auto [stays, washed] = staying(time(3));
+      e = m.mul(e, stays);
+      if (by(VELOCITY))
+        set(decay, m.mul(washed, e), 3);
+    }
     set(decay, e, 0);
     if (by(T2))
       set(decay, m.mul(m.mul(slope2, t), e), 1);
     if (by(DIFFUSION))
       set(decay, m.mul(m.mul(t, m.cst(-1.0 / 3.0)), e), 2);
   });
+  // Where the states carry the field, the lapse is not the unrefocused time.
+  auto unrefocused = [&] { return m.magnitude(time(velocity ? 4 : 1)); };
   if (b0)
     when(flag(flags, NEW_LAPSE), [&] {
       Value t = time(1);
       auto [cosine, sine] = precession(t, velocity ? time(2) : Value());
-      Value size = m.magnitude(t);
+      Value size = unrefocused();
       Value spread = m.expAndExpm1(m.neg(m.mul(rate3, size))).first;
       set(lapse, m.mul(spread, cosine), 0);
       set(lapse, m.neg(m.mul(spread, sine)), 1);
@@ -1312,15 +1407,19 @@ void Emitter::sample(Value j) {
     if (sets == 2)
       held[parts + t] = re;
   }
-  for (int set = 0; !mix && set < sets; ++set)
+  for (int set = 0; (!mix || diffusion || velocity) && set < sets; ++set) {
+    Value undamped = held[set * parts];
     for (int t = 0; t < parts; ++t) {
       Value &v = held[set * parts + t];
       v = m.mul(v, e);
       if (t > 0 && wrt[t - 1] == T2)
-        v = m.mad(zeroth[set * parts], get(decay, 1), v);
+        v = m.mad(undamped, get(decay, 1), v);
       if (t > 0 && wrt[t - 1] == DIFFUSION)
-        v = m.mad(zeroth[set * parts], get(decay, 2), v);
+        v = m.mad(undamped, get(decay, 2), v);
+      if (t > 0 && wrt[t - 1] == VELOCITY)
+        v = m.mad(undamped, get(decay, 3), v);
     }
+  }
 
   // Times the sample's factor.  With one set the factor holds the i that
   // turns the across-axis states into signal.
@@ -1348,7 +1447,7 @@ void Emitter::sample(Value j) {
         Value w = m.mul(time(wrt[t - 1] == B0 ? 1 : 2), m.cst(TWO_PI)); // times -i
         v = {m.mad(w, out[0].second, v.first), m.sub(v.second, m.mul(w, out[0].first))};
       } else if (t > 0 && wrt[t - 1] == T2_PRIME) {
-        Value w = m.mul(m.magnitude(time(1)), slope3);
+        Value w = m.mul(unrefocused(), slope3);
         v = {m.mad(w, out[0].first, v.first), m.mad(w, out[0].second, v.second)};
       }
       out.push_back(v);
@@ -1410,10 +1509,12 @@ void Emitter::run(Value voxelStart) {
   auto rate = [&](Value map) -> Value {
     return b.create<arith::DivFOp>(loc, thousand, gather(map));
   };
-  rate1 = rate(op.getT1());
-  rate2 = rate(op.getT2());
-  slope1 = m.mul(m.mul(rate1, rate1), m.cst(1e-3));
-  slope2 = m.mul(m.mul(rate2, rate2), m.cst(1e-3));
+  if (!op.getExchange()) { // which relaxes the pools
+    rate1 = rate(op.getT1());
+    rate2 = rate(op.getT2());
+    slope1 = m.mul(m.mul(rate1, rate1), m.cst(1e-3));
+    slope2 = m.mul(m.mul(rate2, rate2), m.cst(1e-3));
+  }
   if (op.getB1())
     b1 = gather(op.getB1());
   if (op.getB0()) {
@@ -1435,6 +1536,8 @@ void Emitter::run(Value voxelStart) {
       set(mix, m.cst(0.0), i);
     for (int64_t i = 0; i < blocks() * 2 * pools; ++i)
       set(mixed, m.cst(0.0), i);
+    if (velocity)
+      rests = cell(blocks() * longitudinal());
     absorb = cell(3);
     for (int64_t i = 0; i < 3; ++i)
       set(absorb, m.cst(i == 0 ? 1.0 : 0.0), i);
@@ -1446,7 +1549,7 @@ void Emitter::run(Value voxelStart) {
   }
 
   // The states: at rest, so that only the longitudinal zeroth order is one.
-  relax = cell(5), turn = cell(4), decay = cell(3);
+  relax = cell(6), turn = cell(4), decay = cell(4);
   if (unroll) {
     int64_t n = looped ? 0 : op.getCapacity();
     state = cell(comps * row());
@@ -1485,17 +1588,19 @@ void Emitter::run(Value voxelStart) {
         int64_t n = longitudinal();
         int64_t at = derivative(t) * width() + n * n + pool;
         Value v = op.getFormed() ? get(mix, at) : operators(zero, at);
+        if (velocity)
+          set(rests, v, derivative(t) * n + pool);
         int comp = pool < pools ? component(pool * sets, t, Z) : bound(0, t);
         if (unroll)
           store(comp, 0, v);
         else
           store(zero, comp, zero, v);
       }
-  for (int64_t i = 0; i < 5; ++i)
+  for (int64_t i = 0; i < 6; ++i)
     set(relax, m.cst(0.0), i);
   for (int64_t i = 0; i < 4; ++i)
     set(turn, m.cst(0.0), i);
-  for (int64_t i = 0; i < 3; ++i)
+  for (int64_t i = 0; i < 4; ++i)
     set(decay, m.cst(0.0), i);
   if (diffusion) {
     if (looped) {
@@ -1540,7 +1645,7 @@ void Emitter::run(Value voxelStart) {
     Value flags = table(op.getPulseInts(), i, 0);
     Value shifts = asIndex(table(op.getPulseInts(), i, 1));
     auto value = [&](int64_t j) { return table(op.getPulseValues(), i, j); };
-    const int64_t wound = shaped ? 9 : 8; // flow's two columns
+    const int64_t wound = mix ? 10 : shaped ? 9 : 8; // flow's three columns
     // Exponentials only where the interval changes, sines only where the
     // flip does: most trains repeat both.
     when(flag(flags, NEW_INTERVAL), [&] {
@@ -1553,11 +1658,22 @@ void Emitter::run(Value voxelStart) {
         for (int64_t j = 0; j < entries; ++j)
           set(mix, operators(row, j), j);
       }
-      auto [e1, less1] = m.expAndExpm1(m.neg(m.mul(rate1, dt)));
-      Value e2 = m.expAndExpm1(m.neg(m.mul(rate2, dt))).first;
+      Value e1 = m.cst(1.0), e2 = e1, recovery = m.cst(0.0);
+      if (!mix) {
+        Value less1;
+        std::tie(e1, less1) = m.expAndExpm1(m.neg(m.mul(rate1, dt)));
+        e2 = m.expAndExpm1(m.neg(m.mul(rate2, dt))).first;
+        recovery = m.neg(less1);
+      }
+      if (velocity) {
+        auto [stays, washed] = staying(m.splat(value(wound + 2)));
+        recovery = m.mad(e1, m.sub(m.cst(1.0), stays), recovery);
+        e1 = m.mul(e1, stays), e2 = m.mul(e2, stays);
+        set(relax, washed, 5);
+      }
       set(relax, e1, 0);
       set(relax, e2, 1);
-      set(relax, m.neg(less1), 2);
+      set(relax, recovery, 2);
       if (by(T1))
         set(relax, m.mul(m.mul(slope1, dt), e1), 3);
       if (by(T2))
@@ -1606,15 +1722,24 @@ void Emitter::run(Value voxelStart) {
     Pulse q;
     q.e1 = get(relax, 0), q.e2 = get(relax, 1), q.recovery = get(relax, 2);
     q.d1 = get(relax, 3), q.d2 = get(relax, 4);
-    if (mix) // `exchange` has relaxed the states
+    if (by(VELOCITY))
+      q.washed = get(relax, 5);
+    if (mix && !velocity) // `exchange` has relaxed the states
       q.e1 = q.e2 = m.cst(1.0), q.recovery = m.cst(0.0);
     if (semisolid)
       when(flag(flags, NEW_FLIP), [&] {
         // exp(-c (flip b1)^2 g(b0)); an inversion saturates nothing.
         Value power = m.select(flag(flags, FIXED), m.cst(0.0), m.splat(value(9)));
-        Value flip = m.splat(value(1)), angle = m.mul(flip, b1);
-        Value line = gather(op.getAbsorption(), {m.index(0)});
-        Value slope = gather(op.getAbsorption(), {m.index(1)});
+        Value flip = m.splat(value(1));
+        if (op.getShims()) {
+          Value shim = asIndex(table(op.getPulseInts(), i, 7));
+          flip = m.mul(flip, gather(op.getShims(), {m.imul(shim, m.index(3))}));
+        }
+        Value angle = m.mul(flip, b1);
+        // Where on the lineshape a pulse is played goes with its shape.
+        Value at = m.imul(asIndex(table(op.getPulseInts(), i, 5)), m.index(2));
+        Value line = gather(op.getAbsorption(), {at});
+        Value slope = gather(op.getAbsorption(), {m.iadd(at, m.index(1))});
         Value deposit = m.mul(power, m.mul(angle, angle));
         Value kept = m.expAndExpm1(m.neg(m.mul(deposit, line))).first;
         set(absorb, kept, 0);

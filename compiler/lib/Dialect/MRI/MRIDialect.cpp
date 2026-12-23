@@ -143,7 +143,15 @@ LogicalResult MixOp::verify() {
   if (axis < 0 || axis >= rank)
     return emitOpError("axis ") << axis << " is out of range";
   int64_t matrix = getPacked() ? 1 : 2;
-  if (weights.getRank() < matrix || weights.getRank() - matrix > rank - axis - 1)
+  if (getPlaces()) {
+    auto places = cast<RankedTensorType>(getPlaces().getType());
+    if (!getPacked() || weights.getRank() != 2)
+      return emitOpError("places go with a packed matrix of (entries, kept)");
+    if (!places.getElementType().isInteger(32) || places.getRank() < 1 ||
+        places.getRank() > rank - axis - 1)
+      return emitOpError("places are 32-bit integers over at most the "
+                         "dimensions after the axis");
+  } else if (weights.getRank() < matrix || weights.getRank() - matrix > rank - axis - 1)
     return emitOpError("weights need the matrix dimensions first and at "
                        "most the dimensions after the axis");
   if (getPacked() && !domain.isDynamicDim(axis) && !codomain.isDynamicDim(axis) &&
@@ -389,19 +397,22 @@ LogicalResult EPGOp::verify() {
   }
   if (getB0() && !getB1())
     return emitOpError("`field` needs a B1 map");
-  if (getVelocity() && (!getB0() || !getPhased() || getExchange()))
-    return emitOpError("`flow` needs `field` and `phased`, and takes no "
-                       "`pools`");
+  if (getVelocity() && (!getB0() || !getPhased()))
+    return emitOpError("`flow` needs `field` and `phased`");
   if (getProfile() && (!getB0() || !getPhased()))
     return emitOpError("`profile` needs `field` and `phased`");
-  if (getExchange() && (!getB0() || getDiffusion() || getPools() < 1 ||
+  if (getShims() && !getProfile())
+    return emitOpError("`shims` needs `profile`");
+  if (getExchange() && (!getB0() || getPools() < 1 ||
                         getPools() + getSemisolid() < 2 ||
                         (getPools() > 1 && !getPhased())))
     return emitOpError("`pools` needs `field`, at least two pools and, with "
-                       "two that precess, `phased`; it takes no `diffusion`");
-  if (getFormed() && (!getExchange() || getPools() > 2))
+                       "two that precess, `phased`");
+  if (getFormed() && (!getExchange() || getPools() > 2 || getDiffusion() ||
+                      getVelocity()))
     return emitOpError("`formed` needs `pools`, at most one of which "
-                       "exchanges and precesses beside the free water");
+                       "exchanges and precesses beside the free water, and "
+                       "takes neither `diffusion` nor `flow`");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");
@@ -428,6 +439,7 @@ LogicalResult EPGOp::verify() {
        (failed(check(getExchange(), 3, real, "exchange")) ||
         failed(check(getAbsorption(), 2, real, "absorption")))) ||
       (getProfile() && failed(check(getProfile(), 3, real, "profile"))) ||
+      (getShims() && failed(check(getShims(), 2, real, "shims"))) ||
       (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))) ||
       (getVelocity() && failed(check(getVelocity(), 1, real, "velocity"))))
     return failure();

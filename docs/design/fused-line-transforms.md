@@ -136,3 +136,163 @@ are measured there.  The scratch volumes (two, of the largest size run) are
 kept between calls and handed back by the planner before it calls memory
 short (`_runtime.release_scratch`); `counters("cuda")["line_bytes"]` shows
 them.
+
+## Frequency sets (the default non-Cartesian normal)
+
+A set's linear phase is a ramp along each axis: a weight that varies along
+one transformed axis only (`tensor<?x1x1xcomplex<f32>>`).  The pass takes
+such weights (`Pointwise::along`): the first and last pass read them at the
+coordinate along their axis, so a set with its coil maps, ramps, function
+(or packed matrix) is one line kernel.  With these the library holds 107
+kernels (4.1 MiB).  On a card they are what would replace the set kernels
+for sizes and ranks the cuFFTDx pair and octet kernels do not cover; still
+opt-in (`MRLANG_LINES=1`) until measured there.
+
+## One transformed axis, and a matrix kept at places
+
+A transform along the last axis alone (1-D Cartesian normals and zero-filled
+forms) is taken too: the line is loaded and stored by a pass without a
+transform (`pass_each`), and the innermost pass is the only transform. A
+packed matrix with a table of places (`mri.mix %w at %places`) is read
+through the table in the innermost pass and is zero where the table is
+negative. The library holds 162 kernels in 5.6 MiB; the host tests cover 68
+cases. Not taken yet, by number of catalog forms: transforms that are not
+over the last axes (stacks, 28), a matrix that is not packed (14), a matrix
+per item.
+
+## A matrix per item
+
+With the items between the coefficients and the grid (the normal of a mask
+over items and frames with a basis) the packed matrix has an axis for the
+items, and each item's coefficients go through the innermost pass with its
+own matrix. 166 kernels, 5.8 MiB, 72 host cases.
+
+Not taken: transforms that are not over the last axes. The innermost pass
+reads its lines as neighbours in memory, so an axis after the transformed
+ones needs either strides in that pass or the middle applied by a pass of
+its own between strided transforms. Nothing uses such a normal by default
+today (the Cartesian normal over only the varying axes is off, a stack uses
+the plane's function), so it waits for a measurement that asks for it.
+
+## Lengths
+
+The transform takes any length `m 2^k` with `m` odd and at most 25 and
+`k >= 2`: 2^k, 3 2^k, 5 2^k, 9 2^k, 15 2^k, 25 2^k and the odd numbers
+between (20, 36, 40, 60, 80, 100, 120, 160, 200, 240, 320, ...). The odd
+factor is one direct stage, `m` values at a time (`m` multiplications a
+value), in front of the radix-4 and radix-2 stages; the frequencies come out
+as `m q + r` with `q` bit-reversed. Checked on the host for 5, 9, 15 and 25.
+For a zero-filled length that is free to choose, `_runtime.line_length`
+prefers 2^k or 3 2^k when one lies within an eighth above what is needed.
+Speed of the odd stage on a card is not measured.
+
+## The transform inside, second version (23 December 2026)
+
+Compared with `octet.cu`, the generated kernel runs the same five passes
+over the same volumes (z in with the map, y in, x there-multiply-back, y
+out, z out with the conjugate map), so what remains between them is the
+transform of a tile. cuFFTDx keeps a thread's values in registers through
+several stages; the first version here went through shared memory at every
+stage, with a synchronisation after each and two divisions per value. Now:
+
+- the last three or four radix-2 steps run on runs of 8 or 16 neighbours in
+  one thread's registers (`local<S>`), read once and written once, and the
+  steps before them two at a time through shared memory (`shared4`): a line
+  of 384 takes 3 synchronised passes where it took 5, of 512 also 3;
+- a zero-filled line is loaded only as far as it is filled and the first
+  stage does not read the rest; a line that is cropped afterwards is not
+  written beyond the crop by the last stage;
+- no division where the tile is a power of two, and none by the length in
+  the innermost pass;
+- one copy of the transform per unit (`MRLANG_ONCE`), so the library is
+  8.3 MiB for 176 kernels.
+
+`tests/test_frontend.py::test_line_transform_against_numpy` checks it at
+every length class up to 768, with lines filled and wanted in part.
+
+What a card may want different is set at run time (`_runtime.tune_lines`):
+threads to a block, lines to a block along outer axes and along the
+innermost one, and `bare`, the passes without their transforms, to time
+loads and stores alone. `tests/bench_lines.py` is the one script for the
+card: correctness, then sets, pairs, octet, lines and bare at 64^3 to 192^3
+with peak memory, and with `--sweep` the block shapes.
+
+For the comparison of the two transforms under one schedule there is a
+second build of the same generated kernels with cuFFTDx inside
+(`tools/build_lines.py --dx P --symbols ...`, the staging of the first
+version of `lines.cuh`): one length per library, final code for one
+architecture, 9 MiB for two kernels. `bench/lines_dx` holds the two the
+script uses on the RTX 4060 (lengths 256 and 384, the coil and no-coil
+Toeplitz kernels, sm_89); they are outside the package, are not shipped,
+and go once the measurement is in. `MRLANG_LINES_LIBRARY` points the
+runtime at such a build. `bare` separates the schedule's loads and stores
+from either transform.
+
+## A transform on its own
+
+First of the rules of `docs/design/compiler-roadmap.md`: `post* fft pre*`
+and its adjoint (`Sampling @ FFT @ Coils`, `Coils.H @ FFT.H @ Sampling.H`)
+are written as one pass along each axis (`emitSingle` in `EmitLines.cpp`).
+The factors before the transform are in what the first pass loads, those
+after it in what the last pass stores, with the scale; each coil in turn on
+the way in, summed on the way out. A transform alone must leave its
+frequencies in the natural order: a pass along an outer axis writes each
+line where it belongs (`Geom::scatter`, free, since a tile's lines lie side
+by side along the innermost axis), the pass along the innermost axis
+(`row_block`) writes within its line, and the adjoint reads the same way
+(`gather`). A centred transform is a sign by the parity of the place on
+either side of each axis's pass, applied where the tile is loaded and
+stored. 36 catalog forms, 16 host cases in 1-D, 2-D and 3-D, centred and
+not, at lengths with odd factors too. Opt-in on a card (`MRLANG_LINES=1`)
+like every line kernel at the image's own size; not yet taken: an axis of
+items, a matrix (`Mix`), a zero-fill or crop beside the transform.
+
+## Rules in place of a matched shape
+
+The pass no longer looks for one product. It takes the factors one at a
+time in the order they are applied, and each is absorbed by a rule (`Plan`
+in `EmitLines.cpp`) or the product is left to the plain kernels:
+
+- a multiplication before any transform joins what the first pass loads;
+  after the last transform, what the last pass stores; after a forward
+  transform it waits, and becomes the middle of one kernel if the transform
+  back follows, or part of the store if nothing does;
+- a zero-fill joins the forward transform that follows it, a crop the
+  transform back before it;
+- a transform over several axes is a line transform along each, and one
+  followed by its own adjoint shares the pass along the innermost axis;
+- a packed matrix after a forward transform waits as multiplications do.
+
+The Toeplitz form, the Cartesian normal and the transform on its own are
+three outcomes of these rules, not three matchers; the same 212 kernels
+come out and the host cases are unchanged. A 1-D normal without a matrix
+is now one block (`whole_block`) where it was three launches.
+
+## Several transforms in a row, zero-fill and crop about the centre
+
+Two more rules, and the emitter for a transform alone became one for a
+chain of stages (`emitChain`):
+
+- a transform along other axes, in the same direction, after one that
+  stands alone is a stage of its own, and what waited is stored by the
+  stage before it;
+- a centred zero-fill before the first transform is part of what the
+  first pass loads (a place off the image reads zero), a centred crop
+  after the last is part of what the last pass stores, and the
+  multiplications after the crop (coil maps, summed) follow it there.
+
+With them wave encoding is taken, forward and adjoint, as written by
+`mr.Wave` (`Sampling . FFT(phase encodes) . Diagonal(psf) . FFT(readout)
+. Resize . Coils`): the readout's pass loads map times image through the
+zero-fill and stores times the wave's phase; the passes along the phase
+encodes follow, the last storing through the mask. bartorch has a kernel
+of its own for this chain (`_WaveNative`); here it is three rules. So are
+transforms along some axes of a volume only (the first axis of the block
+may be looped over on the host as coils are). 62 more catalog forms are
+taken, 274 kernels in all, 12.5 MiB; none has run on a card.
+
+What the rules do not yet reach, in the order planned: the wave normal
+operator as one schedule (readout there, phase, encodes there, mask,
+and back: the passes of two chains with the innermost pair fused), an
+axis of items or a matrix beside a transform on its own, a corner
+zero-fill beside a transform on its own.

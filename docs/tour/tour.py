@@ -242,3 +242,100 @@ exact = mr.cg(E.N, b, lam=lam, iters=1000, tol=1e-7)
 for name, precond in (("plain", None), ("circulant", M)):
     x = mr.cg(E.N, b, lam=lam, iters=15, precond=precond)
     print(f"15 CG iterations, {name}: {rel(x, exact):.4f} from the solution")
+
+print("=== 9. Acquisitions ===")
+# The same constructor describes the scan; what changes is the sampling,
+# the extra axes, the evolution along the readout and the coils.
+small, few = 64, 4
+img, sens = phantom(small), coil_maps(few, small)
+
+# Wave encoding: an oversampled readout and the point-spread function of
+# the wave gradients, here with the acquired phase encodes as positions.
+psf = torch.exp(
+    1j * torch.outer(torch.linspace(-1, 1, small), torch.sin(torch.linspace(0, 12, 96)))
+)
+lines = torch.randperm(small)[:24].sort().values[:, None]
+W = mr.Wave(sens, 96, psf, positions=lines)
+print(W)
+print(W.N.plan().splitlines()[0])
+
+# Off-resonance along the readout: segments, each a weight per sample and
+# a weight per voxel around the same encoding.
+t = torch.linspace(0, 5e-3, small)  # readout time, s
+field = 40 * torch.linspace(-1, 1, small)[:, None].expand(small, small)  # Hz
+times = torch.linspace(0, 5e-3, 3)
+b = torch.stack([(1 - (t - tk).abs() / 2.5e-3).clamp(min=0) for tk in times]).to(
+    torch.complex64
+)
+c = torch.stack([torch.exp(2j * math.pi * field * tk) for tk in times])
+S = mr.Segmented(mr.Sense(sens, mask=torch.ones(small, small)), b, c)
+print(S.N.plan().splitlines()[0])
+
+# Two slices excited together, each with its coil maps and its phase from
+# shot to shot (CAIPI), on a radial trajectory.
+shots, points = 32, 96
+angle = torch.arange(shots) * math.pi / shots
+radius = torch.linspace(-small / 2, small / 2, points)
+radial = torch.stack(
+    [radius[None] * angle.cos()[:, None], radius[None] * angle.sin()[:, None]], -1
+)
+two = torch.stack([sens, sens.flip(-1)])
+caipi = torch.stack([torch.ones(shots), (-1.0) ** torch.arange(shots)]).to(
+    torch.complex64
+)
+M = mr.Sense(two, traj=radial, slice_phase=caipi)
+print(M)
+print(M.N.plan().splitlines()[0])
+
+# Two sets of maps (ESPIRiT's soft SENSE) with a temporal basis.
+basis = torch.linalg.qr(torch.randn(6, 3)).Q.T.contiguous()  # (coefficients, frames)
+pattern = (torch.rand(6, small, small) < 0.4).float()
+E = mr.Sense(two, mask=pattern, sets=True, basis=basis)
+print(E)
+print(E.N.plan().splitlines()[0])
+
+print("\n=== 10. Simulating a sequence ===")
+
+# A sequence is written pulse by pulse; the simulation (extended phase
+# graphs) is compiled, and PyTorch differentiates by angles, times and tissue.
+T1 = torch.tensor([800.0, 1300.0])  # ms
+T2 = torch.tensor([70.0, 100.0])
+train = mr.Train()
+for _ in range(8):
+    train.pulse(math.radians(15)).wait(2e-3).sample().wait(8e-3).spoil()
+signal = mr.EPGSequence(train)(T1, T2)  # (echoes, tissues)
+print("8 echoes of 2 tissues:", tuple(signal.shape), "last:", signal.abs()[-1])
+
+
+# The same simulation as the score of a design: the flip angle with the most
+# signal when the block repeats forever.
+def gre(p):
+    return mr.Train().pulse(p["flip"]).wait(2e-3).sample().wait(8e-3).spoil()
+
+
+score = mr.design.signal_score(gre, T1=1000.0, T2=80.0)
+best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})
+flip = math.degrees(float(best.values["flip"]))
+ernst = math.degrees(math.acos(math.exp(-10 / 1000)))
+print(f"tuned flip {flip:.1f} degrees, Ernst angle {ernst:.1f}")
+
+print("\n=== 11. Designing gradients and pulses ===")
+
+# The fastest gradient along a spiral within the scanner's limits.
+t = torch.linspace(0, 1, 4000)
+turns = 2 * math.pi * 16 * t
+k = 500.0 * t[:, None] * torch.stack([turns.cos(), turns.sin()], -1)  # 1/m
+g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6)
+peak = 1e3 * g.norm(dim=-1).max()
+fastest = mr.design.slew(g, 10e-6).norm(dim=-1).max()
+print(
+    f"spiral: {g.shape[0] * 10e-3:.2f} ms, peak {peak:.1f} mT/m, slew {fastest:.0f} T/m/s"
+)
+
+# A 90 degree slice-selective pulse and what it costs.
+b1 = mr.design.slr(math.pi / 2, duration=2e-3, dt=4e-6, time_bandwidth=4.0)
+power = mr.design.rf_power(b1, 4e-6, duration=10e-3)
+print(
+    f"pulse: {b1.numel()} samples, peak B1 {1e6 * b1.abs().max():.1f} uT, "
+    f"rms {1e6 * power.rms:.2f} uT over a 10 ms TR"
+)

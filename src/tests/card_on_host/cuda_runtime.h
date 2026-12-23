@@ -7,9 +7,11 @@
 #pragma once
 #include <barrier>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -35,8 +37,36 @@ inline void cudaMemsetAsync(void *to, int value, size_t n, cudaStream_t) {
 }
 inline void cudaStreamSynchronize(cudaStream_t) {}
 
+// Apple's std::barrier polls, and with far more lanes than cores a test that
+// takes a second on Linux took three quarters of an hour. Waiting on a condition
+// variable sleeps at once; elsewhere std::barrier is several times faster.
+#ifdef __APPLE__
+class Barrier {
+public:
+  explicit Barrier(int count) : count(count), left(count) {}
+  void arrive_and_wait() {
+    std::unique_lock<std::mutex> lock(mutex);
+    const uint64_t round = rounds;
+    if (--left == 0) {
+      left = count, ++rounds;
+      all.notify_all();
+    } else {
+      all.wait(lock, [&] { return rounds != round; });
+    }
+  }
+
+private:
+  std::mutex mutex;
+  std::condition_variable all;
+  uint64_t rounds = 0;
+  int count, left;
+};
+#else
+using Barrier = std::barrier<>;
+#endif
+
 inline thread_local dim3 blockIdx, threadIdx, gridDim;
-inline thread_local std::barrier<> *warp, *whole;
+inline thread_local Barrier *warp, *whole;
 inline thread_local double *lanes;
 
 inline void __syncthreads() { whole->arrive_and_wait(); }
@@ -53,8 +83,8 @@ template <class T> T __shfl_xor_sync(unsigned, T x, int apart) {
 
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
   for (unsigned block = 0; block < blocks.x; ++block) {
-    std::barrier<> all(width);
-    std::deque<std::barrier<>> meet;
+    Barrier all(width);
+    std::deque<Barrier> meet;
     std::vector<double> shared(width);
     std::vector<std::thread> threads;
     for (int first = 0; first < width; first += 32)

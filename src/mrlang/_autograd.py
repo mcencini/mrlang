@@ -116,8 +116,7 @@ class Linearized:
             self.point = point.detach().clone().requires_grad_()
             # A proximal step may work in place, which a leaf does not allow.
             self.value = prox(self.point.view_as(self.point))
-        if symmetric:
-            self.tangent = self.adjoint
+        self.symmetric = symmetric
 
     def adjoint(self, w: torch.Tensor, _step=None) -> torch.Tensor:
         if not self.value.requires_grad:  # a constant
@@ -126,6 +125,8 @@ class Linearized:
         return out
 
     def tangent(self, v: torch.Tensor, _step=None) -> torch.Tensor:
+        if self.symmetric:
+            return self.adjoint(v)
         # The adjoint is linear in w: its own gradient is the derivative.
         if not self.value.requires_grad:
             return torch.zeros_like(v)
@@ -144,6 +145,8 @@ def live(op) -> bool:
     operator was built from a tensor that requires one."""
     if "_live" in op.__dict__ or "_written" in op.__dict__:
         return True
+    if "ready" in op._kept:  # asked before (_apply.apply)
+        return False
     parts = getattr(op, "factors", None) or [t for _, t in getattr(op, "terms", ())]
     inner = op.__dict__.get("op")
     return any(live(p) for p in parts) or (inner is not None and live(inner))
@@ -154,7 +157,7 @@ def remember(op, kind: str, parts: list):
     where that has live parts.  Kernels run on what it was simplified to
     (``C^H C`` as one array, a Toeplitz function), which no longer knows them."""
     ops = [t for _, t in parts] if kind == "sum" else parts
-    if any(live(p) for p in ops) and not any(p is op for p in ops):
+    if any(live(p) for p in ops) and not any(p.__dict__ is op.__dict__ for p in ops):
         op._written = kind, parts
     return op
 

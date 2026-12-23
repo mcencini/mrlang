@@ -15,6 +15,10 @@ static std::map<unsigned, cplx*> tables;
 
 cudaStream_t stream(void) { return current; }
 
+static Tune tuned = { 256, 0, 0, 0 };
+
+Tune& tune(void) { return tuned; }
+
 void* scratch(int slot, size_t bytes)
 {
 	if (sizes[slot] < bytes) {
@@ -107,6 +111,29 @@ extern "C" unsigned long long mrlang_lines_held_bytes(void)
 		total += mrlang_lines::sizes[i];
 
 	return total;
+}
+
+/* 0: threads to a block (32 to 1024, a multiple of 32); 1 and 2: lines to
+ * a block along outer axes and along the innermost (0, 1, 2, 4, 8, 16);
+ * 3: passes without their transforms.  Returns what was there, or -1. */
+extern "C" int mrlang_lines_tune(int what, int value)
+{
+	mrlang_lines::Tune& t = mrlang_lines::tune();
+	unsigned* field[4] = { &t.threads, &t.strided, &t.inner, &t.bare };
+
+	if ((what < 0) || (what > 3) || (value < 0))
+		return -1;
+
+	if ((0 == what) && ((value < 32) || (value > 1024) || (0 != value % 32)))
+		return -1;
+
+	if (((1 == what) || (2 == what)) && (value > 16))
+		return -1;
+
+	const int was = (int)*field[what];
+
+	*field[what] = (unsigned)value;
+	return was;
 }
 
 extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }

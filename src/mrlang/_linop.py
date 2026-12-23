@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import weakref
 from collections.abc import Sequence
 
 import torch
@@ -15,6 +16,7 @@ _ELEM = {
     torch.bfloat16: "bf16",
     torch.complex128: "complex<f64>",
     torch.float64: "f64",
+    torch.int32: "i32",  # tables of places, never data
 }
 
 #: What is computed with while a form is being emitted.  Single precision
@@ -83,9 +85,37 @@ class Emitter:
         return name
 
 
-#: What an operator derives from itself and keeps: never copied to an operator
-#: made from it (a slab of it would otherwise inherit the plan of the whole).
-_DERIVED = ("_H", "_N", "_plans", "_split_plan", "_whole", "_energy", "_written")
+#: What is worked out from an operator and belongs to its description: never
+#: copied to an operator made from it (a slab of it is not the whole).
+_DERIVED = ("_whole", "_energy", "_written", "_pair", "_make_normal")
+
+
+def bare(op: LinearOperator) -> LinearOperator:
+    """A second handle on ``op``: the same description, by sharing its
+    ``__dict__``, but nothing of what ``op`` keeps.
+
+    An operator keeps its adjoint, its normal operator and its plans, and all
+    of them need the operator.  They are given such a handle instead, so what
+    an operator keeps never leads back to it: weights and plans are freed when
+    the last reference to it goes, not when the garbage collector next runs."""
+    new = object.__new__(type(op))
+    new.__dict__ = op.__dict__
+    return new
+
+
+def same(a: LinearOperator, b: LinearOperator) -> bool:
+    """Whether these are one operator, by whichever handle."""
+    return a is b or a.__dict__ is b.__dict__
+
+
+def adjoint_pair(a: LinearOperator, b: LinearOperator) -> bool:
+    """Whether one of these was made as the adjoint of the other."""
+    if isinstance(a, _Adjoint):
+        return same(a.op, b)
+    if isinstance(b, _Adjoint):
+        return same(b.op, a)
+    pair = a.__dict__.get("_pair")
+    return pair is not None and pair is b.__dict__.get("_pair") and not same(a, b)
 
 
 class LinearOperator:
@@ -100,8 +130,21 @@ class LinearOperator:
     change, inside the training loop.
     """
 
+    #: What the operator keeps, outside ``__dict__``: its adjoint ("H") and its
+    #: normal operator ("N"), its plans, and weakly what it is the adjoint of
+    #: ("up").  Nothing in it may refer to the operator: see ``bare``.
+    __slots__ = ("_keeps", "__dict__", "__weakref__")
+
     ishape: tuple[int, ...]
     oshape: tuple[int, ...]
+
+    @property
+    def _kept(self) -> dict:
+        try:
+            return self._keeps
+        except AttributeError:
+            self._keeps = {}
+            return self._keeps
 
     def _emit(self, e: Emitter) -> str:
         raise NotImplementedError
@@ -140,16 +183,47 @@ class LinearOperator:
 
     @property
     def H(self) -> LinearOperator:
-        # Cached: the compiled kernel hangs on the operator object.
-        if "_H" not in self.__dict__:
-            self._H = _Adjoint(self)
-        return self._H
+        # Kept: the compiled kernel hangs on the operator object.
+        kept = self._kept
+        if "H" in kept:
+            return kept["H"]
+        up = kept["up"]() if "up" in kept else None
+        if up is not None:
+            return up
+        new = kept["H"] = self._reversed()
+        new._kept["up"] = weakref.ref(self)
+        new.__dict__["_pair"] = self.__dict__.setdefault("_pair", object())
+        return new
 
     @property
     def N(self) -> LinearOperator:
-        if "_N" not in self.__dict__:
-            self._N = self.H @ self
-        return self._N
+        kept = self._kept
+        if "N" not in kept:
+            make = self.__dict__.get("_make_normal")
+            made = make() if make is not None else None
+            kept["N"] = self._normal() if made is None else made
+        return kept["N"]
+
+    def _reversed(self) -> LinearOperator:
+        """The adjoint, made anew.  It may hold ``bare(self)``, not ``self``."""
+        return _Adjoint(bare(self))
+
+    def _turned(self) -> LinearOperator:
+        """The adjoint of an operator that has a flag for its direction."""
+        other = object.__new__(type(self))
+        other.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        other.adjoint = not self.adjoint
+        other.ishape, other.oshape = self.oshape, self.ishape
+        return other
+
+    def _normal(self) -> LinearOperator:
+        """The normal operator, made anew, under the same condition."""
+        return self._squared()
+
+    def _squared(self) -> LinearOperator:
+        return bare(self.H) @ bare(self)
 
     def __matmul__(self, other: LinearOperator) -> LinearOperator:
         if not isinstance(other, LinearOperator):
@@ -217,6 +291,12 @@ class LinearOperator:
     def gram(self) -> LinearOperator:
         """``A.N``, under bartorch's name."""
         return self.N
+
+    def __getstate__(self) -> dict:
+        """For copies and pickles: without what is derived, such as plans,
+        which hold addresses.  How it was written stays, for gradients."""
+        left = set(_DERIVED) - {"_written"}
+        return {k: v for k, v in self.__dict__.items() if k not in left}
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from ._apply import apply
@@ -596,6 +676,13 @@ class Mix(LinearOperator):
     ``weights`` is ``(n (n + 1) / 2, *trailing)``, entry ``(i, j)`` with
     ``i <= j`` at ``i + j (j + 1) / 2`` (BART's ``upper_triag_idx``), and the
     lower triangle is read as the conjugate.  :func:`pack_upper` makes one.
+
+    ``places``, with a packed matrix, keeps it only where it is not zero:
+    an ``int32`` table over the trailing dimensions giving each place its
+    column of ``weights``, now ``(n (n + 1) / 2, kept)``, or a negative
+    number where the matrix is zero.  :func:`keep_places` makes both.  This is
+    bartorch's function kept only where the samples reach (``compress_psf``
+    in src/csrc/substitute/nufft_finufft.c).
     """
 
     def __init__(
@@ -605,9 +692,19 @@ class Mix(LinearOperator):
         axis: int = 0,
         storage: torch.dtype | None = None,
         packed: bool = False,
+        places: torch.Tensor | None = None,
     ) -> None:
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
+        self.places = None
+        if places is not None:
+            if not packed or weights.dim() != 2 or places.dtype != torch.int32:
+                raise ValueError(
+                    "places are an int32 table for a packed matrix of (entries, kept)"
+                )
+            if int(places.max()) >= weights.shape[1]:
+                raise ValueError("a place lies past the entries that are kept")
+            self.places = places.contiguous()
         self.axis = axis % rank
         weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         self.packed = bool(packed)
@@ -624,6 +721,8 @@ class Mix(LinearOperator):
                 f"of an input of shape {self.ishape}"
             )
         trail = tuple(weights.shape[1 if self.packed else 2 :])
+        if self.places is not None:
+            trail = tuple(self.places.shape)
         if (
             trail
             and trail != self.ishape[rank - len(trail) :]
@@ -669,8 +768,12 @@ class Mix(LinearOperator):
     def _emit(self, e: Emitter) -> str:
         wtype = _tensor_type(self.weights.dim(), self.weights.dtype)
         attrs = f"axis = {self.axis}" + (", packed = true" if self.packed else "")
+        at = types = ""
+        if self.places is not None:
+            ptype = _tensor_type(self.places.dim(), torch.int32)
+            at, types = f" at {e.weight(self.places, ptype)}", f", {ptype}"
         return e.emit(
-            f"mri.mix {e.weight(self.weights, wtype)} {{{attrs}}} : {wtype} as {self.type}"  # noqa: E501
+            f"mri.mix {e.weight(self.weights, wtype)}{at} {{{attrs}}} : {wtype}{types} as {self.type}"  # noqa: E501
         )
 
 
@@ -706,6 +809,22 @@ def pack_upper(matrix: torch.Tensor) -> torch.Tensor:
     i, j = torch.triu_indices(n, n, device=matrix.device)
     order = torch.argsort(i + j * (j + 1) // 2)
     return matrix[i[order], j[order]].contiguous()
+
+
+def keep_places(
+    packed: torch.Tensor, mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A packed matrix ``(entries, *trailing)`` down to the places where
+    ``mask`` holds, and the table :class:`Mix` reads it through: its
+    ``weights`` and ``places``.  BART's ``md_compress`` with the index of
+    ``md_compress_mask_to_index`` (src/num/multind.c), as bartorch's
+    ``compress_psf`` uses them."""
+    mask = mask.to(torch.bool)
+    flat = mask.reshape(-1)
+    places = torch.cumsum(flat, 0, dtype=torch.int32) - 1
+    places[~flat] = -1
+    kept = packed.reshape(packed.shape[0], -1)[:, flat].contiguous()
+    return kept, places.reshape(mask.shape).contiguous()
 
 
 class Dwt(LinearOperator):
@@ -752,18 +871,14 @@ class _Adjoint(LinearOperator):
         self.op = op
         self.ishape, self.oshape = op.oshape, op.ishape
 
-    @property
-    def H(self) -> LinearOperator:
-        return self.op
-
-    @property
-    def N(self) -> LinearOperator:
-        if "_N" not in self.__dict__:
-            self._N = self.op @ self
-        return self._N
+    def _reversed(self) -> LinearOperator:
+        return bare(self.op)
 
     def _factors(self) -> list[LinearOperator]:
-        return [f.H for f in reversed(self.op._factors())]
+        factors = self.op._factors()
+        if len(factors) == 1 and factors[0] is self.op:
+            return [self]
+        return [f.H for f in reversed(factors)]
 
     def _even(self) -> bool:
         return self.op._even()
@@ -796,7 +911,7 @@ class _Compose(LinearOperator):
                 and getattr(f, "_native", False)
                 and getattr(f, "toeplitz", False)
                 and not f.adjoint
-                and merged[-1] is f.H
+                and adjoint_pair(merged[-1], f)
             ):
                 merged.pop()
                 merged.extend(f.N._factors())
@@ -808,38 +923,30 @@ class _Compose(LinearOperator):
     def _factors(self) -> list[LinearOperator]:
         return [g for f in self.factors for g in f._factors()]
 
-    @property
-    def H(self) -> LinearOperator:
-        if "_H" not in self.__dict__:
-            self._H = _Compose([f.H for f in reversed(self.factors)])
-            self._H._H = self
-            remember_adjoint(self._H, self)
-        return self._H
+    def _reversed(self) -> LinearOperator:
+        return remember_adjoint(_Compose([f.H for f in reversed(self.factors)]), self)
 
-    @property
-    def N(self) -> LinearOperator:
+    def _normal(self) -> LinearOperator:
         """``A^H A``.  For ``A = mask @ basis @ rest`` (a temporal basis under
         a sampling pattern) the frames never appear: mask and basis collapse
         into one matrix per k-space sample, ``W = B^H |mask|^2 B``, computed
         once, and ``A^H A = rest^H W rest`` works on coefficients only."""
         from ._algebra import _unscaled, scaled
 
-        if "_N" not in self.__dict__:
-            kernel = _subspace_kernel(self.factors)
-            number, rest = _unscaled(self)
-            if rest is not self:
-                self._N = scaled(abs(number) ** 2, rest.N)
-            elif kernel is None:
-                self._N = self.H @ self
-            else:
-                rest = (
-                    self.factors[2]
-                    if len(self.factors) == 3
-                    else _Compose(self.factors[2:])
-                )
-                self._N = _Compose([rest.H, kernel, rest])
-            remember(self._N, "product", [self.H, self])
-        return self._N
+        kernel = _subspace_kernel(self.factors)
+        number, rest = _unscaled(self)
+        if rest is not self:
+            out = scaled(abs(number) ** 2, rest.N)
+        elif kernel is None:
+            out = self._squared()
+        else:
+            rest = (
+                self.factors[2]
+                if len(self.factors) == 3
+                else _Compose(self.factors[2:])
+            )
+            out = _Compose([rest.H, kernel, rest])
+        return remember(out, "product", [bare(self.H), bare(self)])
 
     def _even(self) -> bool:
         return all(f._even() for f in self.factors)
@@ -888,7 +995,7 @@ def _without_cancelling_transforms(factors: list) -> list:
             continue
         for i in range(j - 1, -1, -1):
             between = factors[i + 1 : j]
-            if factors[i] is F.H and between:
+            if adjoint_pair(factors[i], F) and between:
                 break
             inner = factors[i].op if isinstance(factors[i], _Adjoint) else factors[i]
             if not isinstance(inner, Multiply) or inner.ishape != inner.oshape:
@@ -946,7 +1053,7 @@ def _simplest(factors: list[LinearOperator]) -> LinearOperator:
         if (
             getattr(fs[i], "_sets", False)
             and _fans_out(fs[i + 1])
-            and fs[i - 1] is fs[i + 1].H
+            and adjoint_pair(fs[i - 1], fs[i + 1])
         ):
             from ._algebra import total
 
@@ -954,11 +1061,24 @@ def _simplest(factors: list[LinearOperator]) -> LinearOperator:
                 inner = fs[i]._around(fs[i - 1], fs[i + 1])
                 if inner is None:  # it does not take these maps inside
                     continue
+                _keep_costs(inner, fs[i])
                 return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
             inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
             inner._sets = True
+            _keep_costs(inner, fs[i])
             return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
     return out.factors[0] if len(out.factors) == 1 else out
+
+
+def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:
+    """The estimates that came with a normal operator (``_cost.py``) stay
+    with what it becomes once coil maps are inside it."""
+    costs = getattr(sets, "_costs", None)
+    if costs is not None and getattr(inner, "_costs", None) is None:
+        try:
+            inner._costs = costs
+        except AttributeError:
+            pass
 
 
 def _inverts(a: LinearOperator, b: LinearOperator) -> bool:
@@ -971,7 +1091,7 @@ def _inverts(a: LinearOperator, b: LinearOperator) -> bool:
     a, b = (x.op if isinstance(x, _Adjoint) else x for x in (a, b))
     if isinstance(a, FFT) and isinstance(b, FFT):
         return (a.ishape, a.axes, a.centered) == (b.ishape, b.axes, b.centered)
-    return isinstance(a, Dwt) and a is b
+    return isinstance(a, Dwt) and same(a, b)
 
 
 def _fans_out(op: LinearOperator) -> bool:
@@ -1019,7 +1139,7 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
                 kept.append(_Scale(value, f.ishape))
         elif kept and _inverts(kept[-1], f):
             kept.pop()
-        elif kept and _fans_out(f) and kept[-1] is f.H:
+        elif kept and _fans_out(f) and adjoint_pair(kept[-1], f):
             kept[-1] = _coil_energy(f)
         else:
             kept.append(f)
@@ -1049,8 +1169,19 @@ def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
         return None
     m = m.expand(basis.oshape[axis:])  # (frames, *samples)
     energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
-    W = torch.einsum("tk,tj,t...->kj...", B.conj(), B, energy.to(B.dtype))
-    return Mix(W, basis.ishape, axis=axis)
+    # Hermitian at every sample, so the upper triangle is the whole of it,
+    # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
+    # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).
+    count = B.shape[1]
+    W = torch.empty(
+        (count * (count + 1) // 2, *energy.shape[1:]), dtype=B.dtype, device=m.device
+    )
+    lift = (-1, *(1,) * (energy.dim() - 1))
+    for hi in range(count):
+        for lo in range(hi + 1):
+            pair = (B[:, lo].conj() * B[:, hi]).reshape(lift)
+            W[lo + hi * (hi + 1) // 2] = (pair * energy).sum(0)
+    return Mix(W, basis.ishape, axis=axis, packed=True)
 
 
 def form(

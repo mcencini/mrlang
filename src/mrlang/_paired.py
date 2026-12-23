@@ -58,7 +58,28 @@ def library():
         lib.bartorch_octet_normal.restype = None
         lib.mrlang_cuda_octet_length.argtypes = [q]
         lib.mrlang_cuda_octet_length.restype = q
+    if hasattr(lib, "mrlang_cuda_paired_set_spread"):
+        d = ctypes.c_double
+        lib.bartorch_octet_create_exact.argtypes = [p, q, p, p, d, d]
+        lib.bartorch_octet_create_exact.restype = p
+        lib.mrlang_cuda_paired_set_spread.argtypes = [p]
+        lib.mrlang_cuda_paired_set_spread.restype = None
+        # cuFINUFFT in double precision lives in the NUFFT module.
+        from ._runtime import nufft_library
+
+        entry = getattr(nufft_library("cuda"), "mrlang_cuda_nufft_spread_double", None)
+        if entry is not None:
+            lib.mrlang_cuda_paired_set_spread(ctypes.cast(entry, p))
+            lib._exact = True
     return lib
+
+
+#: Make the octet's function from the samples themselves, in double
+#: precision (bartorch_octet_create_exact), instead of from the eight sets.
+#: bartorch does where the operator has its samples: made in single precision
+#: the function comes no closer than 1e-4 to the exact one at a few hundred
+#: points an axis.  Off until it has run on a card.
+EXACT = False
 
 
 def takes(spatial: tuple[int, ...], coefficients: int) -> bool:
@@ -202,15 +223,18 @@ class Octet(LinearOperator):
     sets.  One coefficient, a real function, axes that need not be equal.
 
     ``sets`` are the eight sets on the host, ``(8, nz, ny, nx)`` float32, in
-    the order of ``NUFFT._toeplitz``; the kernels make their own function on
-    the card from them, once.
+    the order of ``NUFFT._toeplitz``, given as a function that makes them;
+    the kernels make their own function on the card from them, once, or with
+    ``exact`` from the samples themselves in double precision.
     """
 
     _native = True
     _sets = True
     adjoint = False
 
-    def __init__(self, ishape, sets=None, device=None, maps=None, state=None) -> None:
+    def __init__(
+        self, ishape, sets=None, device=None, maps=None, state=None, exact=None
+    ) -> None:
         self.ishape = self.oshape = tuple(ishape)
         self.maps = maps
         self.state = state if state is not None else {}
@@ -224,10 +248,27 @@ class Octet(LinearOperator):
             for i in range(8):  # bartorch_psf_shift: -(bit / 2), x first
                 for axis in range(3):
                     shifts[3 * i + axis] = -0.5 * ((i >> axis) & 1)
-            sets = sets.to(torch.float32).contiguous()
+            handle = None
             with torch.cuda.device(device):
                 lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
-                handle = lib.bartorch_octet_create(dims, sets.data_ptr(), shifts)
+                if exact is not None and getattr(lib, "_exact", False):
+                    # (radians (3, M) with x first, |weights|^2 or None,
+                    # tolerance, upsampling), on the host in double precision.
+                    radians, energy, eps, upsampling = exact
+                    radians = radians.to("cpu", torch.float64).contiguous()
+                    if energy is not None:
+                        energy = energy.to("cpu", torch.float64).contiguous()
+                    handle = lib.bartorch_octet_create_exact(
+                        dims,
+                        radians.shape[1],
+                        radians.data_ptr(),
+                        None if energy is None else energy.data_ptr(),
+                        eps,
+                        upsampling,
+                    )
+                if not handle:
+                    sets = sets().to(torch.float32).contiguous()
+                    handle = lib.bartorch_octet_create(dims, sets.data_ptr(), shifts)
             if not handle:
                 raise RuntimeError(
                     "the octet kernels have no compiled length of at least "

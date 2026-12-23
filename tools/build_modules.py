@@ -3,9 +3,11 @@
 (runtime/solvers.h), steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
-pulses (runtime/pulse.h) and gradient design (runtime/design).  Each is one small
-library per CPU instruction level and, with NVCC set to NVIDIA's compiler, one
-for CUDA; gradient design runs on the host only.
+pulses (runtime/pulse.h), gradient design (runtime/design) and the calls from
+Python (runtime/python).  Each is one small library per CPU instruction level
+and, with NVCC set to NVIDIA's compiler, one for CUDA; gradient design and the
+calls run on the host only.  The calls are an extension in the stable ABI of
+Python 3.10, so any Python from there on builds it for all.
 
     python tools/build_modules.py [--target TARGET] [--only NAME ...] [output directory]
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import sysconfig
 import tempfile
 
 from toolchain import (
@@ -27,12 +30,14 @@ from toolchain import (
     TARGETS,
     _level_flags,
     host_target,
+    python_stub,
     run,
     toolchain,
 )
 
 # A plain tuple: build_wheel.py reads it without running this file.
 MODULES = (
+    "call",
     "design",
     "low_rank",
     "networks",
@@ -42,15 +47,18 @@ MODULES = (
     "epg_adjoint",
     "pools",
     "pulse",
+    "sampled",
+    "trains",
+    "rules",
 )
 # Modules that are another one's sources with other settings.
 VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 # Modules with no version for cards.
-HOST_ONLY = ("design",)
+HOST_ONLY = ("call", "design", "trains", "rules")
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
 # gradient design decides by comparisons, and gives the same waveform at every
 # instruction level, and as pypulseqpp, only if its arithmetic is the same.
-EXACT = ("design",)
+EXACT = ("design", "trains")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
@@ -88,6 +96,9 @@ def main() -> None:
         for name in args.only:
             source, defines = VARIANTS.get(name, (name, []))
             src = ROOT / "runtime" / "cpu" / f"{source}.cpp"
+            if name == "call":
+                src = ROOT / "runtime" / "python" / "call.cpp"
+                defines = [f"-I{sysconfig.get_path('include')}"]
             for level in target.levels:
                 dst = out / f"{name}_cpu_{level}{target.suffix}"
                 obj = dst.with_suffix(f".{os.getpid()}.o")
@@ -101,7 +112,8 @@ def main() -> None:
                     compat = ROOT / "runtime" / "compat" / "dispatch_deinit.h"
                     flags += ["-include", compat]
                     run([cc, *flags, *fast, "-c", src, "-o", obj])
-                    run([cc, "-shared", "-s", *link_flags, obj, stub, "-o", dst])
+                    libs = python_stub(target, work) if name == "call" else [stub]
+                    run([cc, "-shared", "-s", *link_flags, obj, *libs, "-o", dst])
                     obj.unlink()
                     print(f"{dst.name}: {dst.stat().st_size / 2**10:.0f} KiB")
                 else:  # linked without an OpenMP runtime: PyTorch's

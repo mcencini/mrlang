@@ -16,7 +16,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import _DERIVED, FFT, Diagonal, LinearOperator
+from ._linop import FFT, Diagonal, LinearOperator
 
 
 class _Moves(LinearOperator):
@@ -27,21 +27,8 @@ class _Moves(LinearOperator):
     _label = "a copy"
     adjoint = False
 
-    @property
-    def H(self) -> LinearOperator:
-        if "_H" not in self.__dict__:
-            self._H = self._reversed()
-            self._H._H = self
-        return self._H
-
     def _reversed(self) -> LinearOperator:
-        other = object.__new__(type(self))
-        other.__dict__.update(
-            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
-        )
-        other.adjoint = not self.adjoint
-        other.ishape, other.oshape = self.oshape, self.ishape
-        return other
+        return self._turned()
 
     def _name(self) -> str:
         return type(self).__name__ + (".H" if self.adjoint else "")

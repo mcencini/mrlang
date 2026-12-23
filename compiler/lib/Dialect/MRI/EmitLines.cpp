@@ -15,6 +15,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "common/rules.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
 
@@ -26,6 +27,7 @@
 
 #include <string>
 
+namespace rules = mrlang::rules;
 using namespace mlir;
 using namespace mrlang::mri;
 
@@ -38,6 +40,11 @@ struct Pointwise {
   bool complex = false;   // complex<f32>, else a real type
   bool bf16 = false;
   bool conj = false;      // the adjoint of a multiplication
+  // For each transformed axis, the weights' own axis along it, or -1 where
+  // they do not vary along it (an axis of length one, or none): a ramp along
+  // one axis is such a weight.
+  int along[3] = {-1, -1, -1};
+  bool partial = false;
 };
 
 /// One factor of the product, in the order of application.
@@ -69,6 +76,504 @@ int argumentOf(Value v) {
   if (auto arg = dyn_cast<BlockArgument>(v))
     return static_cast<int>(arg.getArgNumber());
   return -1;
+}
+
+/// What a product becomes, built by taking its factors one at a time in
+/// the order they are applied.  Each factor is absorbed by a rule, or the
+/// product is not one this pass writes:
+///
+///  - a multiplication before any transform joins what the first pass
+///    loads; after the last transform, what the last pass stores; after a
+///    forward transform it waits, and becomes the middle of one kernel if
+///    the transform back follows, or part of the store if nothing does;
+///  - a zero-fill at the end of the axes joins the forward transform that
+///    follows it (lines are read short), a crop the transform back before it
+///    (lines are written short);
+///  - a transform over several axes is a line transform along each; one
+///    followed by its own adjoint, with only waiting factors between, shares
+///    the pass along the innermost axis with it;
+///  - a packed matrix after a forward transform waits as the multiplications
+///    do, alone.
+///  - a transform along other axes after one that stands alone is a stage
+///    of its own: what waited is stored by the stage before (wave encoding:
+///    along the readout, the wave's phase, along the phase encodes);
+///  - a centred zero-fill before the first transform is part of what the
+///    first pass loads, a centred crop after the last of what the last
+///    stores, and multiplications after the crop follow it there.
+struct Stage {
+  mutable FFTOp fft;
+  SmallVector<Factor> after;
+};
+
+struct Plan {
+  enum Lines { None, Forward, Inverse, Both };
+
+  SmallVector<Factor> load, waiting, store, tail;
+  SmallVector<Stage> stages;
+  PadOp resize, crop;
+  PadOp fill;
+  FFTOp fft;
+  MixOp mix;
+  Lines lines = None;
+  bool cropped = false;
+
+  /// The rules are those of runtime/common/rules.h, which the run time
+  /// asks too: the factors are described to them, and what they answer by
+  /// place in the product is read back as operations.
+  bool take(ArrayRef<Factor> factors) {
+    std::vector<rules::Factor> all;
+    for (const Factor &f : factors) {
+      rules::Factor r;
+      r.adjoint = f.adjoint;
+      if (auto p = dyn_cast<PadOp>(f.op)) {
+        r.kind = rules::Kind::Pad;
+        r.corner = p.getCorner();
+      } else if (auto t = dyn_cast<FFTOp>(f.op)) {
+        r.kind = rules::Kind::FFT;
+        r.centred = t.getCentered();
+        r.inverse = t.getInverse();
+        r.axes.assign(t.getAxes().begin(), t.getAxes().end());
+      } else if (auto m = dyn_cast<MixOp>(f.op)) {
+        r.kind = rules::Kind::Mix;
+        r.packed = m.getPacked();
+      } else if (isa<MultiplyOp>(f.op)) {
+        r.kind = rules::Kind::Multiply;
+      }
+      all.push_back(std::move(r));
+    }
+    rules::Lines found;
+    if (!found.take(all))
+      return false;
+
+    auto some = [&](const std::vector<int> &from, SmallVectorImpl<Factor> &to) {
+      for (int i : from)
+        to.push_back(factors[i]);
+    };
+    some(found.load, load);
+    some(found.waiting, waiting);
+    some(found.store, store);
+    some(found.tail, tail);
+    for (const rules::Stage &st : found.stages) {
+      stages.push_back({cast<FFTOp>(factors[st.fft].op), {}});
+      some(st.after, stages.back().after);
+    }
+    if (found.resize >= 0)
+      resize = cast<PadOp>(factors[found.resize].op);
+    if (found.crop >= 0)
+      crop = cast<PadOp>(factors[found.crop].op);
+    if (found.fill >= 0)
+      fill = cast<PadOp>(factors[found.fill].op);
+    if (found.fft >= 0)
+      fft = cast<FFTOp>(factors[found.fft].op);
+    if (found.mix >= 0)
+      mix = cast<MixOp>(factors[found.mix].op);
+    lines = static_cast<Lines>(found.lines);
+    cropped = found.cropped;
+    return true;
+  }
+};
+
+/// A multiplication as the kernels will read it: its weights cover the `d`
+/// transformed axes, or some of them (an axis of static length one is
+/// broadcast), and any of the axes before, of data of rank `rank`.
+bool pointwiseOf(const Factor &f, unsigned d, unsigned rank, Pointwise &p) {
+  auto m = dyn_cast<MultiplyOp>(f.op);
+  if (!m || m.getPairs())
+    return false;
+  int arg = argumentOf(m.getWeights());
+  if (arg < 0)
+    return false;
+  auto wtype = cast<RankedTensorType>(m.getWeights().getType());
+  Type elem = wtype.getElementType();
+  p.arg = arg;
+  p.rank = wtype.getRank();
+  p.conj = f.adjoint;
+  if (auto c = dyn_cast<ComplexType>(elem)) {
+    p.complex = true;
+    if (!c.getElementType().isF32())
+      return false;
+  } else if (elem.isBF16()) {
+    p.bf16 = true;
+  } else if (!elem.isF32()) {
+    return false;
+  }
+  for (unsigned i = 0; i < d; ++i) {
+    int k = static_cast<int>(p.rank) - static_cast<int>(d) + static_cast<int>(i);
+    if (k >= 0 && wtype.isDynamicDim(k))
+      p.along[i] = k;
+    else if (k >= 0 && wtype.getDimSize(k) != 1)
+      return false;
+    else
+      p.partial = true;
+  }
+  return p.rank <= rank;
+}
+
+const char *ctypeOf(const Pointwise &p) {
+  return p.complex ? "cplx" : p.bf16 ? "__nv_bfloat16" : "float";
+}
+
+/// The coordinates c0.. along the transformed axes of place g in a grid of
+/// the sizes `sizes`.
+void emitCoordinates(raw_ostream &os, unsigned d, const char *sizes) {
+  os << "\t\tconst size_t c" << d - 1 << " = g % " << sizes << "[" << d - 1 << "];\n";
+  if (d == 2)
+    os << "\t\tconst size_t c0 = g / " << sizes << "[1];\n";
+  else if (d == 3)
+    os << "\t\tconst size_t c1 = (g / " << sizes << "[2]) % " << sizes << "[1];\n"
+       << "\t\tconst size_t c0 = g / ((size_t)" << sizes << "[2] * " << sizes << "[1]);\n";
+  for (unsigned i = 0; i < d; ++i)
+    os << "\t\t(void)c" << i << ";\n";
+}
+
+/// v times the weight at place g, or at its coordinates where the weight
+/// does not vary along every transformed axis.
+void emitWeight(raw_ostream &os, unsigned d, const char *sizes, const Pointwise &p) {
+  std::string at = "g";
+  if (p.partial) {
+    at = "0";
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        at = "(" + at + ") * " + sizes + "[" + std::to_string(i) + "] + c" + std::to_string(i);
+  }
+  std::string w = "r.w" + std::to_string(p.arg) + "[" + at + "]";
+  if (p.complex)
+    os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
+  else
+    os << "\t\tv = cscale(v, widen(" << w << "));\n";
+}
+
+/// The kernel's signature: the arguments of the function it stands for, a
+/// memref as two pointers, an offset, its sizes and its strides.
+void emitSignature(raw_ostream &os, func::FuncOp fn) {
+  os << "extern \"C\" int " << fn.getSymName() << "(";
+  FunctionType type = fn.getFunctionType();
+  for (unsigned a = 0; a < type.getNumInputs(); ++a) {
+    if (a)
+      os << ", ";
+    if (auto mt = dyn_cast<MemRefType>(type.getInput(a))) {
+      os << "void* b" << a << ", void* a" << a << ", int64_t o" << a;
+      for (int64_t k = 0; k < mt.getRank(); ++k)
+        os << ", int64_t z" << a << "_" << k;
+      for (int64_t k = 0; k < mt.getRank(); ++k)
+        os << ", int64_t t" << a << "_" << k;
+    } else {
+      os << "int64_t a" << a;
+    }
+  }
+  os << ")\n";
+}
+
+/// Transforms that stand alone, forward or adjoint, each a stage: one pass
+/// along each of its axes.  What comes before the first is in what the
+/// first pass loads (through a centred zero-fill, if there is one); what
+/// follows a stage is in what its last pass stores; the last pass of all
+/// scales, crops, and writes the result.  The data is a block of up to
+/// three axes, with a leading axis (coils) looped over on the host that
+/// may be made on the way in or summed on the way out.
+/// Returns false, having written nothing, for a product that is not that.
+bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef output) {
+  bool adjoint = plan.lines == Plan::Inverse;
+  bool fwd = !adjoint;
+  FFTOp first = plan.stages.front().fft;
+  unsigned rank = first.getType().getCodomain().getRank();
+
+  int64_t low = rank;
+  for (const Stage &st : plan.stages) {
+    if (st.fft.getType().getCodomain().getRank() != rank || st.fft.getAxes().empty())
+      return false;
+    for (int64_t a : st.fft.getAxes())
+      low = std::min(low, a);
+  }
+  unsigned lead = low >= 1 ? 1 : 0;
+  if (rank < 1 + lead || rank > 3 + lead)
+    return false;
+  unsigned d = rank - lead;
+  bool coils = lead == 1;
+  unsigned inRank = cast<RankedTensorType>(apply.getInput().getType()).getRank();
+  unsigned outRank = cast<RankedTensorType>(apply.getType()).getRank();
+  if (inRank < d || inRank > rank || outRank < d || outRank > rank)
+    return false;
+  bool coilsIn = inRank == d + 1, coilsOut = outRank == d + 1;
+  if (plan.resize && plan.crop)
+    return false;
+
+  // The passes, in the order they are taken.
+  struct Pass {
+    unsigned axis;
+    bool centred;
+    ArrayRef<Factor> after;
+  };
+  SmallVector<Pass> passes;
+  for (const Stage &st : plan.stages) {
+    SmallVector<int64_t> axes(st.fft.getAxes().begin(), st.fft.getAxes().end());
+    llvm::sort(axes);
+    for (int64_t a : axes)
+      passes.push_back({static_cast<unsigned>(a - lead), st.fft.getCentered(), {}});
+    passes.back().after = st.after;
+  }
+
+  auto changes = [](ArrayRef<Factor> fs) {
+    unsigned n = 0;
+    for (const Factor &f : fs) {
+      auto t = cast<MultiplyOp>(f.op).getType();
+      if (t.getDomain().getRank() != t.getCodomain().getRank())
+        ++n;
+    }
+    return n;
+  };
+  for (size_t i = 0; i + 1 < passes.size(); ++i)
+    if (changes(passes[i].after))
+      return false;
+  if (changes(plan.load) != (coils && !coilsIn ? 1u : 0u) ||
+      changes(passes.back().after) + changes(plan.tail) != (coils && !coilsOut ? 1u : 0u))
+    return false;
+
+  auto pointwiseAll = [&](ArrayRef<Factor> fs, SmallVectorImpl<Pointwise> &out) {
+    for (const Factor &f : fs) {
+      Pointwise p;
+      if (!pointwiseOf(f, d, rank, p))
+        return false;
+      out.push_back(p);
+    }
+    return true;
+  };
+  SmallVector<Pointwise> R, Tl;
+  SmallVector<SmallVector<Pointwise>> A(passes.size());
+  if (!pointwiseAll(plan.load, R) || !pointwiseAll(plan.tail, Tl))
+    return false;
+  for (size_t i = 0; i < passes.size(); ++i)
+    if (!pointwiseAll(passes[i].after, A[i]))
+      return false;
+
+  FunctionType type = fn.getFunctionType();
+  int in = argumentOf(apply.getInput());
+  unsigned out = type.getNumInputs() - 1;
+  if (in < 0)
+    return false;
+  // The number of coils: off the data that has the axis, or off the
+  // weights that make it.
+  std::string coilCount = "1";
+  if (coilsOut) {
+    coilCount = "(size_t)z" + std::to_string(out) + "_0";
+  } else if (coilsIn) {
+    coilCount = "(size_t)z" + std::to_string(in) + "_0";
+  } else if (coils) {
+    coilCount.clear();
+    for (const Pointwise &p : R)
+      if (p.rank == rank)
+        coilCount = "(size_t)z" + std::to_string(p.arg) + "_0";
+    if (coilCount.empty())
+      return false;
+  }
+
+  std::error_code ec;
+  llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
+  if (ec)
+    return false;
+
+  std::string name = fn.getSymName().str();
+  bool resized = static_cast<bool>(plan.resize), cropped = static_cast<bool>(plan.crop);
+  bool sums = coils && !coilsOut;
+  bool buffered = passes.size() > 1;
+
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n"
+     << "#include <math.h>\n\n#include \"lines.cuh\"\n\n"
+     << "using namespace mrlang_lines;\n\nnamespace " << name << "_ns {\n\n";
+  // n: the block the passes run over; m: the image a zero-fill reads from
+  // or a crop writes to, which lies `off` into the block.
+  os << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tcplx* buf;\n"
+     << "\tsize_t n[3];\n\tsize_t m[3];\n\tsize_t off[3];\n\tLength len[3];\n\tfloat scale;\n";
+  SmallVector<unsigned> seen;
+  auto once = [&](ArrayRef<Pointwise> ps, auto fnc) {
+    for (const Pointwise &p : ps)
+      if (!llvm::is_contained(seen, p.arg)) {
+        seen.push_back(p.arg);
+        fnc(p);
+      }
+  };
+  auto everywhere = [&](auto fnc) {
+    once(R, fnc);
+    for (auto &a : A)
+      once(a, fnc);
+    once(Tl, fnc);
+  };
+  everywhere([&](const Pointwise &p) { os << "\tconst " << ctypeOf(p) << "* w" << p.arg << ";\n"; });
+  os << "};\n\n";
+
+  auto partial = [](ArrayRef<Pointwise> ps) {
+    return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
+  };
+  // Place G of the block as place g of the image, with its coordinates
+  // there; `outside` is what a place off the image gives.
+  auto intoImage = [&](const char *outside) {
+    os << "\t\tsize_t g = 0;\n";
+    for (unsigned i = 0; i < d; ++i) {
+      std::string c = "G";
+      if (d == 2)
+        c = i == 0 ? "(G / r.n[1])" : "(G % r.n[1])";
+      else if (d == 3)
+        c = i == 0 ? "(G / (r.n[1] * r.n[2]))" : i == 1 ? "((G / r.n[2]) % r.n[1])" : "(G % r.n[2])";
+      os << "\t\tconst size_t c" << i << " = " << c << " - r.off[" << i << "];\n"
+         << "\t\tif (c" << i << " >= r.m[" << i << "])\n\t\t\t" << outside << ";\n"
+         << "\t\tg = g * r.m[" << i << "] + c" << i << ";\n";
+    }
+  };
+  auto loadSource = [&] {
+    if (resized) {
+      os << "\tMRLANG_DEVICE cplx load(size_t G) const\n\t{\n";
+      intoImage("return cplx{ 0.f, 0.f }");
+      os << "\t\tcplx v = r.src[g];\n";
+      for (const Pointwise &p : R)
+        emitWeight(os, d, "r.m", p);
+    } else {
+      os << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
+      if (partial(R))
+        emitCoordinates(os, d, "r.n");
+      for (const Pointwise &p : R)
+        emitWeight(os, d, "r.n", p);
+    }
+    os << "\t\treturn v;\n\t}\n";
+  };
+  for (size_t i = 0; i < passes.size(); ++i) {
+    bool last = i + 1 == passes.size();
+    os << "struct P" << i << " {\n\tRun r;\n";
+    if (i == 0)
+      loadSource();
+    else
+      os << "\tMRLANG_DEVICE cplx load(size_t g) const { return r.buf[g]; }\n";
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+    if (partial(A[i]))
+      emitCoordinates(os, d, "r.n");
+    for (const Pointwise &p : A[i])
+      emitWeight(os, d, "r.n", p);
+    if (!last) {
+      os << "\t\tr.buf[g] = v;\n\t}\n};\n\n";
+      continue;
+    }
+    os << "\t\tv = cscale(v, r.scale);\n";
+    const char *write = sums ? "\t\tr.dst[g] = cadd(r.dst[g], v);\n" : "\t\tr.dst[g] = v;\n";
+    if (cropped) {
+      os << "\t\tput(g, v);\n\t}\n"
+         << "\tMRLANG_DEVICE void put(size_t G, cplx v) const\n\t{\n";
+      intoImage("return");
+      for (const Pointwise &p : Tl)
+        emitWeight(os, d, "r.m", p);
+      os << write;
+    } else {
+      os << write;
+    }
+    os << "\t}\n};\n\n";
+  }
+  os << "} // namespace\n\n";
+
+  emitSignature(os, fn);
+  os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+  // The block's sizes: the input's, or the output's after a zero-fill.
+  unsigned big = resized ? out : static_cast<unsigned>(in);
+  unsigned bigRank = resized ? outRank : inRank;
+  unsigned small = resized ? static_cast<unsigned>(in) : out;
+  unsigned smallRank = resized ? inRank : outRank;
+  for (unsigned i = 0; i < 3; ++i) {
+    if (i < d) {
+      os << "\tr.n[" << i << "] = (size_t)z" << big << "_" << bigRank - d + i << ";\n";
+      if (resized || cropped)
+        os << "\tr.m[" << i << "] = (size_t)z" << small << "_" << smallRank - d + i << ";\n";
+      else
+        os << "\tr.m[" << i << "] = r.n[" << i << "];\n";
+    } else {
+      os << "\tr.n[" << i << "] = 1;\n\tr.m[" << i << "] = 1;\n";
+    }
+    os << "\tif (r.m[" << i << "] > r.n[" << i << "])\n\t\treturn 1;\n"
+       << "\tr.off[" << i << "] = r.n[" << i << "] / 2 - r.m[" << i << "] / 2;\n";
+  }
+  os << "\n\tif (";
+  for (size_t i = 0; i < passes.size(); ++i) {
+    unsigned a = passes[i].axis;
+    os << (i ? " || " : "") << "!length_of((unsigned)r.n[" << a << "], &r.len[" << a
+       << "]) || (0 == tile_of((unsigned)r.n[" << a << "]))";
+    if (passes[i].centred)
+      os << " || (r.n[" << a << "] & 1)";
+  }
+  os << ")\n\t\treturn 1;\n\n";
+  auto whole = [&](const Pointwise &p, const char *sizes) {
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != " << sizes << "[" << i
+           << "])\n\t\treturn 1;\n";
+  };
+  for (const Pointwise &p : R)
+    whole(p, resized ? "r.m" : "r.n");
+  for (auto &a : A)
+    for (const Pointwise &p : a)
+      whole(p, "r.n");
+  for (const Pointwise &p : Tl)
+    whole(p, "r.m");
+  os << "\tconst size_t V = r.n[0] * r.n[1] * r.n[2];\n"
+     << "\tconst size_t M = r.m[0] * r.m[1] * r.m[2];\n"
+     << "\tconst size_t Vin = " << (resized ? "M" : "V") << ", Vout = " << (cropped ? "M" : "V") << ";\n"
+     << "\t(void)M;\n\t(void)Vin;\n"
+     << "\tconst size_t coils = " << coilCount << ";\n";
+  os << "\tcudaStream_t s = stream();\n"
+     << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
+     << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n\n"
+     << "\tr.scale = 1.f / sqrtf((float)(1";
+  for (const Pass &p : passes)
+    os << " * r.n[" << p.axis << "]";
+  os << "));\n";
+  std::string halves;
+  for (const Pass &p : passes)
+    if (p.centred)
+      halves += (halves.empty() ? "" : " + ") + ("r.n[" + std::to_string(p.axis) + "] / 2");
+  if (!halves.empty())
+    os << "\n\tif ((" << halves << ") & 1)\n\t\tr.scale = -r.scale;\n";
+  if (buffered)
+    os << "\n\tr.buf = (cplx*)scratch(0, sizeof(cplx) * V);\n\n"
+       << "\tif (nullptr == r.buf)\n\t\treturn 2;\n";
+  else
+    os << "\n\tr.buf = nullptr;\n";
+  if (sums)
+    os << "\n\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * Vout, s))\n\t\treturn 3;\n";
+  os << "\n\tbool ok = true;\n\n\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
+     << "\t\tr.src = src + " << (coilsIn ? "c * Vin" : "0") << ";\n"
+     << "\t\tr.dst = dst + " << (coilsOut ? "c * Vout" : "0") << ";\n";
+  seen.clear();
+  everywhere([&](const Pointwise &p) {
+    os << "\t\tr.w" << p.arg << " = (const " << ctypeOf(p) << "*)a" << p.arg << " + o" << p.arg;
+    if (coils && p.rank == d + 1)
+      os << " + ((1 == z" << p.arg << "_0) ? 0 : c) * t" << p.arg << "_0";
+    os << ";\n";
+  });
+  const char *dir = fwd ? "true" : "false";
+  const char *gather = fwd ? "0" : "1", *scatter = fwd ? "1" : "0";
+  std::string nx = "r.n[" + std::to_string(d - 1) + "]";
+  os << "\n";
+  for (size_t i = 0; i < passes.size(); ++i) {
+    unsigned a = passes[i].axis;
+    const char *centred = passes[i].centred ? "1" : "0";
+    std::string op = "P" + std::to_string(i) + "{ r }";
+    if (a == d - 1) {
+      os << "\t\tok = ok && pass_row(V / " << nx << ", r.len[" << a << "], " << op << ", s, " << dir << ", "
+         << centred << ");\n";
+      continue;
+    }
+    // Lines along an outer axis: `apart` between their places, `rows` of
+    // them side by side in each of the nx columns' planes.
+    std::string apart, offset, rows;
+    if (d == 2) {
+      apart = nx, offset = nx, rows = "(size_t)1";
+    } else if (a == 0) {
+      apart = "r.n[1] * r.n[2]", offset = nx, rows = "r.n[1]";
+    } else {
+      apart = nx, offset = nx + " * r.n[1]", rows = "r.n[0]";
+    }
+    os << "\t\t{\n\t\t\tGeom m = { " << nx << ", " << apart << ", " << offset << ", " << apart << ", " << offset
+       << ", (unsigned)r.n[" << a << "], (unsigned)r.n[" << a << "], " << gather << ", " << scatter << ", "
+       << centred << " };\n"
+       << "\t\t\tok = ok && pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
+  }
+  os << "\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+  return true;
 }
 
 struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
@@ -105,59 +610,25 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     SmallVector<Factor> factors;
     flatten(apply.getOp(), false, factors);
 
-    // right* [pad] fft middle fft^H [pad^H] left*, the middle being
-    // multiplications or one matrix along the axis before the transform's.
-    // Without the zero-fill the transform is at the image's own size and may
-    // be centred (a Cartesian normal): between a centred transform and its
-    // adjoint the modulations cancel, and what is left is the function read
-    // half a period on (lines.cuh, `Outer::centred`).
-    SmallVector<Factor> right, middle, left;
-    PadOp pad;
-    FFTOp fft;
-    MixOp mix;
-    // 0 right, 1 after the pad, 2 between the transforms, 3 after them,
-    // 4 after the crop.
-    unsigned stage = 0;
-    for (const Factor &f : factors) {
-      if (auto p = dyn_cast<PadOp>(f.op)) {
-        if (!p.getCorner() || !((stage == 0 && !f.adjoint) || (stage == 3 && pad && f.adjoint)))
-          return;
-        if (stage == 0)
-          pad = p;
-        ++stage;
-      } else if (auto t = dyn_cast<FFTOp>(f.op)) {
-        if (t.getInverse() || (t.getCentered() && pad))
-          return;
-        if (!f.adjoint && (stage == 1 || (stage == 0 && !pad))) {
-          fft = t;
-          stage = 2;
-        } else if (f.adjoint && stage == 2 && t.getAxes() == fft.getAxes() &&
-                   t.getCentered() == fft.getCentered()) {
-          stage = 3;
-        } else {
-          return;
-        }
-      } else if (auto m = dyn_cast<MixOp>(f.op)) {
-        if (stage != 2 || mix || !middle.empty() || !m.getPacked())
-          return;
-        mix = m;
-      } else if (isa<MultiplyOp>(f.op)) {
-        if (stage == 3 && !pad)
-          stage = 4;
-        if (stage == 0)
-          right.push_back(f);
-        else if (stage == 2 && !mix)
-          middle.push_back(f);
-        else if (stage == 4)
-          left.push_back(f);
-        else
-          return;
-      } else {
-        return;
-      }
-    }
-    if (!fft || !(stage == 4 || (stage == 3 && !pad)))
+    Plan plan;
+    if (!plan.take(factors))
       return;
+    if (plan.lines != Plan::Both) {
+      emitChain(fn, apply, plan, output);
+      return;
+    }
+
+    // A transform and its adjoint around a middle: the passes along the
+    // outer axes there, one kernel along the innermost axis that
+    // transforms, applies the middle and transforms back, and the passes
+    // back.  Without a zero-fill the transform is at the image's own size
+    // and may be centred (a Cartesian normal): between a centred transform
+    // and its adjoint the modulations cancel, and what is left is the
+    // function read half a period on (lines.cuh, `Outer::centred`).
+    ArrayRef<Factor> right = plan.load, middle = plan.waiting, left = plan.store;
+    PadOp pad = plan.fill;
+    FFTOp fft = plan.fft;
+    MixOp mix = plan.mix;
     bool centred = fft.getCentered();
 
     // The transform is over the last `spatial` axes of the padded data.
@@ -167,7 +638,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     unsigned rank = fft.getType().getCodomain().getRank();
     ArrayRef<int64_t> axes = fft.getAxes();
     unsigned d = axes.size();
-    if (d < 2 || d > 3 || rank < d)
+    if (d < 1 || d > 3 || rank < d)
       return;
     for (unsigned i = 0; i < d; ++i)
       if (axes[i] != static_cast<int64_t>(rank - d + i))
@@ -185,33 +656,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
       return;
     bool items = image == d + (rows ? 1 : 0) + 1;
-    if (rows && mix.getAxis() != rank - d - 1)
+    // The items lie in front of the coefficients, or between them and the
+    // grid: then the matrix has an axis for them, a matrix per item.
+    bool inside = rows && items && mix.getAxis() == rank - d - 2;
+    if (rows && !inside && mix.getAxis() != rank - d - 1)
       return;
     unsigned lead = rank - d;
 
     auto pointwise = [&](const Factor &f, Pointwise &p) {
-      auto m = dyn_cast<MultiplyOp>(f.op);
-      if (!m || m.getPairs())
-        return false;
-      int arg = argumentOf(m.getWeights());
-      if (arg < 0)
-        return false;
-      auto wtype = cast<RankedTensorType>(m.getWeights().getType());
-      Type elem = wtype.getElementType();
-      p.arg = arg;
-      p.rank = wtype.getRank();
-      p.conj = f.adjoint;
-      if (auto c = dyn_cast<ComplexType>(elem)) {
-        p.complex = true;
-        if (!c.getElementType().isF32())
-          return false;
-      } else if (elem.isBF16()) {
-        p.bf16 = true;
-      } else if (!elem.isF32()) {
-        return false;
-      }
-      // The weights cover the transformed axes and any of the axes before.
-      return p.rank >= d && p.rank <= rank;
+      return pointwiseOf(f, d, rank, p);
     };
 
     SmallVector<Pointwise> R, M, L;
@@ -234,14 +687,24 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       L.push_back(p);
     }
     Pointwise K; // the matrix: one block per entry of the upper triangle
+    int at = -1; // the argument with its table of places, if it has one
     if (rows) {
       int arg = argumentOf(mix.getWeights());
       auto wtype = cast<RankedTensorType>(mix.getWeights().getType());
       Type elem = wtype.getElementType();
-      if (arg < 0 || wtype.getRank() != d + 1)
+      // Kept only at some places: (entries, kept) and a table over the
+      // grid, a negative place for a matrix of zeros.
+      if (Value places = mix.getPlaces()) {
+        at = argumentOf(places);
+        if (at < 0 || cast<RankedTensorType>(places.getType()).getRank() != d)
+          return;
+      }
+      if (inside && at >= 0)
+        return;
+      if (arg < 0 || wtype.getRank() != (at >= 0 ? 2 : inside ? d + 2 : d + 1))
         return;
       K.arg = arg;
-      K.rank = d + 1;
+      K.rank = wtype.getRank();
       if (auto c = dyn_cast<ComplexType>(elem)) {
         K.complex = true;
         if (!c.getElementType().isF32())
@@ -326,10 +789,38 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     each(L, once);
     if (rows)
       once(K);
+    if (at >= 0)
+      os << "\tconst int* at;\n\tsize_t kept;\n";
+    if (inside)
+      os << "\tsize_t entry;\n";
     os << "};\n\n";
 
+    // The place in a weight that does not vary along every transformed
+    // axis, from the coordinates c0.. of the place in the grid.
+    auto partialAny = [&](ArrayRef<Pointwise> ps) {
+      return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
+    };
+    auto coordinates = [&](const char *sizes) {
+      os << "\t\tconst size_t c" << d - 1 << " = g % " << sizes << "[" << d - 1 << "];\n";
+      if (d == 2)
+        os << "\t\tconst size_t c0 = g / " << sizes << "[1];\n";
+      else
+        os << "\t\tconst size_t c1 = (g / " << sizes << "[2]) % " << sizes << "[1];\n"
+           << "\t\tconst size_t c0 = g / ((size_t)" << sizes << "[2] * " << sizes << "[1]);\n";
+      for (unsigned i = 0; i < d; ++i)
+        os << "\t\t(void)c" << i << ";\n";
+    };
+    const char *sizesNow = "r.n";
     auto apply1 = [&](const Pointwise &p) {
-      std::string w = "r.w" + std::to_string(p.arg) + "[g]";
+      std::string at = "g";
+      if (p.partial) {
+        at = "0";
+        for (unsigned i = 0; i < d; ++i)
+          if (p.along[i] >= 0)
+            at = "(" + at + ") * " + sizesNow + "[" + std::to_string(i) + "] + c" +
+                 std::to_string(i);
+      }
+      std::string w = "r.w" + std::to_string(p.arg) + "[" + at + "]";
       if (p.complex)
         os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
       else
@@ -341,6 +832,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // itself supplies.
     os << "struct In {\n\tRun r;\n\tcplx* out;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
+    if (partialAny(R))
+      coordinates("r.n");
     each(R, apply1);
     os << "\t\treturn v;\n\t}\n"
        << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
@@ -348,7 +841,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (!rows) {
       os << "struct Mid {\n\tRun r;\n"
          << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const\n\t{\n";
+      sizesNow = "r.P";
+      if (partialAny(M))
+        coordinates("r.P");
       each(M, apply1);
+      sizesNow = "r.n";
       os << "\t\treturn v;\n\t}\n};\n\n";
     } else {
       // out[k] = sum_j w[k, j] v[j], the upper triangle given: entry (lo,
@@ -357,11 +854,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "struct Mid {\n\tRun r;\n\tsize_t block;\n"
          << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
          << "\t\tcplx o[MRLANG_LINES_MOST];\n\n"
-         << "\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\to[c] = czero();\n\n"
+         << "\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\to[c] = czero();\n\n";
+      if (at >= 0)
+        os << "\t\tconst int place = r.at[g];\n\n"
+           << "\t\tif (place < 0) {\n\n"
+           << "\t\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\t\tv[c] = o[c];\n\n"
+           << "\t\t\treturn;\n\t\t}\n\n";
+      os
          << "\t\tfor (unsigned hi = 0; hi < r.count; hi++)\n"
          << "\t\t\tfor (unsigned lo = 0; lo <= hi; lo++) {\n\n";
       std::string w = "r.w" + std::to_string(K.arg) +
-                      "[(size_t)(lo + hi * (hi + 1) / 2) * block + g]";
+                      "[(size_t)(lo + hi * (hi + 1) / 2) * block + " +
+                      (at >= 0 ? "(size_t)place]" : "g]");
       if (K.complex)
         os << "\t\t\t\tcplx m = " << w << ";\n"
            << "\t\t\t\to[lo] = cadd(o[lo], cmul(v[hi], m));\n\n"
@@ -379,6 +883,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "struct Out {\n\tRun r;\n\tconst cplx* in;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const { return in[g]; }\n"
        << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+    if (partialAny(L))
+      coordinates("r.n");
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
        << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n};\n\n";
@@ -418,17 +924,41 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         os << "\treturn pass(m, " << len << ", Plain{ " << to << ", " << from << " }, s, "
            << count << ", false);\n}\n\n";
     }
+    // One axis: the line is loaded and stored by passes of their own, and
+    // the innermost pass is the only transform.
+    // Without a matrix the three are one block: the line is the whole of
+    // the data, loaded, transformed, multiplied, transformed back and
+    // stored by the same kernel.
+    const bool oneBlock = d == 1 && !rows;
+    if (oneBlock)
+      os << "struct Whole {\n\tIn in;\n\tMid m;\n\tOut out;\n"
+         << "\tMRLANG_DEVICE cplx load(size_t g) const { return in.load(g); }\n"
+         << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const { return m.mid(g, v); }\n"
+         << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out.store(g, v); }\n};\n\n"
+         << "bool whole(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_whole(r.n[0], r.len[0], " << (centred ? 1 : 0)
+         << ", Whole{ In{ r, nullptr }, Mid{ r }, Out{ r, nullptr } }, s);\n}\n\n";
+    if (d == 1)
+      os << "bool in0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], In{ r, r.buf[0] }, s);\n}\n\n"
+         << "bool out0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], Out{ r, r.buf[0] }, s);\n}\n\n";
+    const unsigned inner = d > 1 ? d - 2 : 0; // the buffer of the last pass
     os << "bool mid(const Run& r, cudaStream_t s)\n{\n"
-       << "\tsize_t lines = (size_t)r.P[0]" << (d == 3 ? " * r.P[1]" : "") << ";\n"
+       << "\tsize_t lines = " << (d == 1 ? "1" : "(size_t)r.P[0]")
+       << (d == 3 ? " * r.P[1]" : "") << ";\n"
        << "\tOuter outer = { { r.len[0], r.len[1] }, " << d - 1 << ", "
        << (centred ? 1 : 0) << " };\n";
     std::string last = "r.len[" + std::to_string(d - 1) + "]";
     if (rows)
-      os << "\treturn pass_mixed(r.buf[" << d - 2 << "], lines, " << nx
-         << ", r.count, r.apart, " << last << ", outer, Mid{ r, lines * r.P["
-         << d - 1 << "] }, s);\n}\n\n";
+      os << "\treturn pass_mixed(r.buf[" << inner << "], lines, " << nx
+         << ", r.count, r.apart, " << last << ", outer, Mid{ r, "
+         << (at >= 0 ? std::string("r.kept")
+             : inside ? std::string("r.entry")
+                      : "lines * r.P[" + std::to_string(d - 1) + "]")
+         << " }, s);\n}\n\n";
     else
-      os << "\treturn pass_inner(r.buf[" << d - 2 << "], lines, " << nx << ", "
+      os << "\treturn pass_inner(r.buf[" << inner << "], lines, " << nx << ", "
          << last << ", outer, Mid{ r }, s);\n}\n\n";
     os << "} // namespace\n\n";
 
@@ -470,22 +1000,30 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tconst size_t A = (size_t)r.P[0] * r.n[1] * r.n[2];\n"
        << "\tconst size_t B = " << (d == 3 ? "(size_t)r.P[0] * r.P[1] * r.n[2]" : "A") << ";\n"
        << "\tconst size_t coils = " << (coils ? "(size_t)" + small[0] : std::string("1")) << ";\n"
-       << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - 1] : std::string("1")) << ";\n"
+       << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - (inside ? 2 : 1)] : std::string("1")) << ";\n"
        << "\tconst size_t items = "
-       << (items ? "(size_t)" + small[coils ? 1 : 0] : std::string("1")) << ";\n"
+       << (items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
        << "\tcudaStream_t s = stream();\n\n";
     // The kernels index a weight by the place in the grid: its axes along
     // the transformed ones must be whole (not of size one, broadcast).
     auto whole = [&](const Pointwise &p, const char *sizes) {
       for (unsigned i = 0; i < d; ++i)
-        os << "\tif ((size_t)z" << p.arg << "_" << p.rank - d + i << " != (size_t)"
-           << sizes << "[" << i << "])\n\t\treturn 1;\n";
+        if (p.along[i] >= 0)
+          os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != (size_t)"
+             << sizes << "[" << i << "])\n\t\treturn 1;\n";
     };
     each(R, [&](const Pointwise &p) { whole(p, "r.n"); });
     each(L, [&](const Pointwise &p) { whole(p, "r.n"); });
     each(M, [&](const Pointwise &p) { whole(p, "r.P"); });
     if (rows)
       whole(K, "r.P");
+    if (at >= 0) {
+      for (unsigned i = 0; i < d; ++i)
+        os << "\tif ((size_t)z" << at << "_" << i << " != (size_t)r.P[" << i
+           << "])\n\t\treturn 1;\n";
+      os << "\tr.at = (const int*)a" << at << " + o" << at << ";\n"
+         << "\tr.kept = (size_t)z" << K.arg << "_1;\n";
+    }
     os << "\n";
     if (rows)
       os << "\tif ((count > MRLANG_LINES_MOST) || (shared_of(r.P[" << d - 1
@@ -506,11 +1044,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     auto point = [&](const Pointwise &p, bool perRow) {
       os << "\t\t\tr.w" << p.arg << " = (const " << ctype(p) << "*)a" << p.arg
          << " + o" << p.arg;
-      unsigned before = p.rank - d;
+      unsigned before = p.rank > d ? p.rank - d : 0;
       for (unsigned k = 0; k < before; ++k) {
         unsigned axis = lead - before + k; // of the data
         bool isCoil = coils && axis == 0;
-        bool isItem = items && axis == (coils ? 1u : 0u);
+        bool isItem = items && axis == (inside ? lead - 1 : coils ? 1u : 0u);
         if (!isCoil && !isItem && !perRow)
           continue;
         os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
@@ -521,7 +1059,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "\tbool ok = true;\n\n\tfor (size_t f = 0; ok && (f < items); f++)\n"
        << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.src = src + (f * count + b) * V;\n"
+       << "\t\t\tr.src = src + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
@@ -530,10 +1068,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         point(p, true);
       }
     });
-    os << "\t\t\tok = in0(r, s)";
-    if (d == 3)
-      os << " && in1(r, s)";
-    os << ";\n\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
+    if (!oneBlock) {
+      os << "\t\t\tok = in0(r, s)";
+      if (d == 3)
+        os << " && in1(r, s)";
+      os << ";\n";
+    }
+    os << "\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
        << "\t\t\t(void)b;\n"
        << "\t\t\tr.buf[0] = first;\n\t\t\tr.buf[1] = second;\n";
     seen.clear();
@@ -545,10 +1086,16 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     });
     if (rows)
       os << "\t\t\tr.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg
-         << " + o" << K.arg << ";\n";
-    os << "\t\t\tok = mid(r, s);\n\t\t}\n\n"
+         << " + o" << K.arg
+         << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string())
+         << ";\n";
+    if (inside)
+      os << "\t\t\tr.entry = (size_t)t" << K.arg << "_0;\n";
+    if (!oneBlock)
+      os << "\t\t\tok = mid(r, s);\n";
+    os << "\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.dst = dst + (f * count + b) * V;\n"
+       << "\t\t\tr.dst = dst + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {
@@ -558,9 +1105,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       }
     });
     os << "\t\t\tok = ";
-    if (d == 3)
-      os << "out1(r, s) && ";
-    os << "out0(r, s);\n\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+    if (oneBlock)
+      os << "whole(r, s);\n";
+    else
+      os << (d == 3 ? "out1(r, s) && " : "") << "out0(r, s);\n";
+    os << "\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
   }
 };
 

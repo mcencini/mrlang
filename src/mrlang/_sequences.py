@@ -23,7 +23,16 @@ from collections.abc import Mapping, Sequence
 import torch
 
 from ._adjoint import signal
-from ._epg import PROPERTIES, Tables, Train, simulate, simulation_kind
+from ._epg import (
+    DRIVEN,
+    NOT_ANALYTIC,
+    PROPERTIES,
+    Tables,
+    Train,
+    _lapses,
+    simulate,
+    simulation_kind,
+)
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._pools import POOL_PROPERTIES
@@ -65,7 +74,7 @@ def _per_pulse(value, count: int, what: str) -> list:
 
 def _tables_of(kind: str) -> dict[str, bool]:
     of = dict(field=bool(kind), diffusion="diffusion" in kind, pools="pools" in kind)
-    return of | {"flow": True} if "flow" in kind else of
+    return of | {k: True for k in ("flow", "shims") if k in kind}
 
 
 def _repetitions(value: int | str) -> int | str:
@@ -84,13 +93,20 @@ class EPGSequence:
     raise it until the signal stops changing, or give ``"auto"`` for all the
     train reaches (8 to 64).  Diffusion and flow need the geometry of
     the gradient that makes one order: ``crusher_dephasing_rad``, the phase it
-    winds across a voxel of ``voxel_size_m``.
+    winds across a voxel of ``voxel_size_m``.  Tissue that flows leaves its
+    voxel, and what takes its place is at rest; ``inflow=False`` follows the
+    same spins all the way.
 
     Angles and times may be tensors that require a gradient.  They are read
     when the sequence is made: make it again after changing them.
 
     ``repetitions="auto"`` gives the signal of the last of infinitely many
     playings of the train, from a few of them.
+
+    A transmit array is given as ``transmit``, the complex field of each
+    channel, ``(channels, *voxels)``, and by the ``shim`` its pulses are
+    played with; B1 multiplies what they add up to.  One channel, without a
+    shim, is a B1 with a phase.  PyTorch differentiates by both.
 
     Pulses with a ``mr.PulseShape`` are followed at ``slice_samples`` places
     over ``slice_extent`` slice thicknesses, and the signal is their mean.
@@ -109,8 +125,10 @@ class EPGSequence:
         slice_samples: int = 1,
         slice_extent: float = 2.0,
         repetitions: int | str = 1,
+        inflow: bool = True,
     ) -> None:
         self.repetitions = _repetitions(repetitions)
+        self.inflow = bool(inflow)
         self._train = train
         if states == "auto":  # BlochSim's rule: all that is reached
             wound = sum(e[1] for e in self.train().events if e[0] == "dephase")
@@ -126,6 +144,7 @@ class EPGSequence:
             raise NotImplementedError("a sequence returns its Train from train()")
         t = Train()
         t.events, t.leaves = list(self._train.events), self._train.leaves
+        t.shims = self._train.shims
         return t
 
     @property
@@ -147,6 +166,7 @@ class EPGSequence:
     ) -> Tables:
         if kind.get("flow"):
             kind["flow"] = self.dephasing_per_m
+            kind["washout"] = 1 / self.voxel_size_m if self.inflow else 0.0
         return (train or self.played()).tables(
             self.states,
             self.receiver if receiver is None else receiver,
@@ -172,7 +192,8 @@ class EPGSequence:
             ("diffusion", "D" in properties),
             ("pools", pools),
         ]
-        return tuple(kind + [("flow", True)] * flow)
+        shims = DRIVEN[0] in properties
+        return tuple(kind + [("flow", True)] * flow + [("shims", True)] * shims)
 
     def tables_for(self, kind: str) -> Tables:
         """The tables for tissue of a kind (see ``simulation_kind``)."""
@@ -193,6 +214,13 @@ class EPGSequence:
         """The same for derivatives by the sequence."""
         kind = self._kind_to_differentiate(properties)
         return self._playings((*kind, ("links", True)), times, every)
+
+    @functools.cached_property
+    def tells_unrefocused_time(self) -> bool:
+        """Whether orders and time grow together, which T2' needs."""
+        return _lapses(
+            (self.train().repeat(2) if self.settles else self.played()).events
+        )[0]
 
     @functools.cached_property
     def duration(self) -> float:
@@ -232,21 +260,68 @@ class EPGSequence:
             )
         return self.crusher_dephasing_rad / self.voxel_size_m
 
+    @functools.cached_property
+    def _played_shims(self) -> tuple[list[torch.Tensor], bool]:
+        """The shims, and whether every pulse has the same one."""
+        train = self.train()
+        used = {e[6] for e in train.events if e[0] == "pulse"}
+        return train.shims, len(used) < 2
+
+    def _drive(self, maps: Mapping, by=()) -> tuple[dict, torch.Tensor | None]:
+        """The maps with ``transmit`` resolved, and the phase it gives the
+        signal, or None (BlochSim, ``sequence/_transmit.py``).
+
+        One shim for the whole train is a B1 and a phase of the voxel.  Several
+        take ``DRIVEN`` maps, whose last axis is the shim; so does one where a
+        derivative ``by`` B1 is asked for."""
+        maps = {k: v for k, v in maps.items() if v is not None}
+        fields, (shims, alike) = maps.pop("transmit", None), self._played_shims
+        if fields is None and not shims:
+            return maps, None
+        given = [v for v in (fields, *maps.values()) if isinstance(v, torch.Tensor)]
+        device = given[0].device if given else torch.device("cpu")
+        if not shims:
+            shims = [torch.ones(1)]
+        if len({w.shape for w in shims}) > 1:
+            raise ValueError("the shims have different numbers of channels")
+        weights = torch.stack([w.to(device, torch.complex64) for w in shims])
+        if fields is None:
+            field = weights.sum(1)
+        else:
+            fields = torch.as_tensor(fields, device=device).to(torch.complex64)
+            if fields.dim() == 0 or fields.shape[0] != weights.shape[1]:
+                raise ValueError(
+                    f"transmit of shape {tuple(fields.shape)} for shims of "
+                    f"{weights.shape[1]} channel(s), which are its first axis"
+                )
+            field = torch.tensordot(weights, fields, 1)
+        size, phase = field.abs(), field.angle()
+        if alike and "B1" not in by:
+            maps["B1"] = maps.get("B1", 1.0) * size[0]
+            return maps, torch.polar(torch.ones_like(phase[0]), phase[0])
+        none = torch.zeros_like(phase[:1])  # for pulses without a shim
+        for name, v in zip(DRIVEN, (none + 1, none), strict=True):
+            v = torch.cat([v, size if name == DRIVEN[0] else phase])
+            maps[name] = v.movedim(0, -1)
+        return maps, None
+
     def __call__(self, T1, T2, B1=None, M0=1.0, **more) -> torch.Tensor:
         """The signal ``(samples, *voxels)`` of tissue given in ms; ``more``
         are other properties (see ``SequenceModel``).
 
         PyTorch differentiates it backward by the numbers of the sequence that
         were given as tensors requiring a gradient, and by the tissue."""
-        maps = {"T1": T1, "T2": T2, "B1": B1, **more}
-        shape, device = _common([*maps.values(), M0])
+        maps, phase = self._drive(given := {"T1": T1, "T2": T2, "B1": B1, **more})
+        shape, device = _common(maps, M0, phase)
         if torch.is_grad_enabled() and (
-            self._designed or any(map(_wants_grad, maps.values()))
+            self._designed or any(map(_wants_grad, (*maps.values(), phase)))
         ):
             y = signal(self, self._tissue(maps, shape, device))
             y = y.reshape(-1, *shape)
+            if phase is not None:
+                y = y * phase
             return y * torch.as_tensor(M0, device=device)
-        M = self.operator(shape or (1,), known={"T1": T1, "T2": T2, "B1": B1, **more})
+        M = self.operator(shape or (1,), known=given)
         x = torch.as_tensor(M0, device=device).to(torch.complex64)
         y = M(x.expand(shape or (1,))[None].contiguous())
         return y if shape else y[:, 0]
@@ -263,6 +338,9 @@ class EPGSequence:
             if v is None:
                 continue
             v = torch.as_tensor(v, dtype=torch.float32, device=device)
+            if name in DRIVEN:
+                out[name] = v.expand(*shape, v.shape[-1]).reshape(-1, v.shape[-1])
+                continue
             v = v.expand(shape).reshape(-1)
             if name in ("T1", "T2"):
                 v = v.clamp(min=MINIMUM_RELAXATION_TIME_MS)
@@ -283,7 +361,8 @@ class EPGSequence:
         missing = [n for n in names if maps.get(n) is None]
         if missing:
             raise ValueError(f"derivatives by {missing} need their values")
-        shape, device = _common(maps.values())
+        maps, phase = self._drive(maps, names)
+        shape, device = _common(maps, phase)
         tissue = self._tissue(maps, shape, device)
         y = signal(self, tissue, names)
         y = y.movedim(1, 0) if names else y[None]
@@ -291,6 +370,8 @@ class EPGSequence:
             scale = torch.ones(1 + len(names), device=device)
             scale[1 + names.index("D")] = self.damping_scale
             y = y * scale[:, None, None]
+        if phase is not None:
+            y = y * phase.expand(shape).reshape(-1)
         return y.reshape(*y.shape[:2], *shape)
 
     def operator(
@@ -310,10 +391,15 @@ def _wants_grad(v) -> bool:
     return isinstance(v, torch.Tensor) and v.requires_grad
 
 
-def _common(values) -> tuple[torch.Size, torch.device]:
-    given = [v for v in values if isinstance(v, torch.Tensor)]
+def _common(maps: Mapping, *more) -> tuple[torch.Size, torch.device]:
+    """The voxels of the maps, and where they are."""
+    given = [v for v in (*maps.values(), *more) if isinstance(v, torch.Tensor)]
     device = given[0].device if given else torch.device("cpu")
-    return torch.broadcast_shapes(*[v.shape for v in given]), device
+    shapes = [v.shape for v in more if isinstance(v, torch.Tensor)]
+    for name, v in maps.items():
+        if isinstance(v, torch.Tensor):
+            shapes.append(v.shape[:-1] if name in DRIVEN else v.shape)
+    return torch.broadcast_shapes(*shapes), device
 
 
 def jacobian_room(device: torch.device) -> int:
@@ -376,7 +462,8 @@ class SequenceModel(NonlinearOperator):
         self.sequence, self.shape = sequence, tuple(shape)
         self.unknown = tuple(unknown)
         self.bounds, self.scale = dict(bounds or {}), dict(scale or {})
-        known = {k: v for k, v in (known or {}).items() if v is not None}
+        known, self._phase = sequence._drive(known or {}, self.unknown)
+        self._driven = {k: known.pop(k) for k in DRIVEN if k in known}
         for name in (*self.unknown, *known):
             if name not in PROPERTIES:
                 raise ValueError(
@@ -402,26 +489,13 @@ class SequenceModel(NonlinearOperator):
             k: torch.as_tensor(v, dtype=torch.float32).resolve_neg()
             for k, v in known.items()
         }
-        self.kind = simulation_kind((*self.unknown, *known))
-        if "D" in (*self.unknown, *known) and "diffusion" not in self.kind:
-            raise NotImplementedError("diffusion with several pools")
+        self.kind = simulation_kind((*self.unknown, *known, *self._driven))
         if "flow" in self.kind:
-            if "T2prime" in (*self.unknown, *known):
-                raise NotImplementedError("flow together with T2'")
             sequence.dephasing_per_m  # noqa: B018  (raises where it is not known)
         if "diffusion" in self.kind:
             self._damping = sequence.damping_scale
-        if (
-            "T2prime" in (*self.unknown, *known)
-            and not (
-                sequence.playings_for(self.kind, 2) if sequence.settles else self.tables
-            ).analytic
-        ):
-            raise ValueError(
-                "T2prime damps each sample by how long it has gone unrefocused, "
-                "which this sequence does not say: its orders and its time do "
-                "not grow together"
-            )
+        if "T2prime" in (*self.unknown, *known) and not sequence.tells_unrefocused_time:
+            raise ValueError(NOT_ANALYTIC)
         samples = sequence.tables.samples
         if basis is not None:
             if basis.dim() != 2 or basis.shape[1] != samples:
@@ -508,6 +582,10 @@ class SequenceModel(NonlinearOperator):
                 )
                 for k, v in self.known.items()
             }
+            for k, v in self._driven.items():
+                v = v.detach().to(device, torch.float32)
+                v = v.expand(*self.shape, v.shape[-1]).reshape(-1, v.shape[-1])
+                self._on[device][k] = v
         return self._on[device]
 
     def _simulate(
@@ -571,6 +649,9 @@ class SequenceModel(NonlinearOperator):
             )
         else:
             simulate(self.tables, tissue, J[:, -1], basis=self.basis, **more)
+        if self._phase is not None:
+            phase = self._phase.detach().to(x.device).expand(self.shape)
+            J.mul_(phase.reshape(-1)[voxels])
         return J
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
@@ -706,6 +787,7 @@ class FSE(EPGSequence):
         *,
         states: int | str = 10,
         repetitions: int | str = 2,
+        inflow: bool = True,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
         exc_shape: PulseShape | None = None,
@@ -726,6 +808,7 @@ class FSE(EPGSequence):
             slice_samples=slice_samples,
             slice_extent=slice_extent,
             repetitions=repetitions,
+            inflow=inflow,
         )
 
     def train(self) -> Train:
@@ -760,6 +843,7 @@ class MRF(EPGSequence):
         inv_efficiency: float = 1.0,
         states: int | str = 10,
         repetitions: int | str = 1,
+        inflow: bool = True,
         crusher_dephasing_rad: float = 0.0,
         voxel_size_m: float | None = None,
         shape: PulseShape | None = None,
@@ -778,6 +862,7 @@ class MRF(EPGSequence):
             slice_samples=slice_samples,
             slice_extent=slice_extent,
             repetitions=repetitions,
+            inflow=inflow,
         )
 
     def train(self) -> Train:

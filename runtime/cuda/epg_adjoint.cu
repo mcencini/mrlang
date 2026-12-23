@@ -103,6 +103,13 @@ template <class N> struct Card {
         p.by_exchange[(part * p.intervals * entries(p) + entry) * p.wide + voxel] +=
             Traits<N>::part(v, part);
   }
+  /// Adds to a row of (parts, rows, voxels).
+  __device__ __forceinline__ void gain(float *to, int64_t rows, int64_t voxels, int64_t row,
+                                       N v) const {
+    if (live)
+      for (int part = 0; part < PARTS; ++part)
+        to[(part * rows + row) * voxels + voxel] += Traits<N>::part(v, part);
+  }
   __device__ __forceinline__ void write(const Problem &p, int which, N v) const {
     if (live)
       for (int part = 0; part < PARTS; ++part)
@@ -139,7 +146,11 @@ void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
 
 template <class N> void pick(const Problem &p, int64_t at_once, cudaStream_t stream) {
   using Env = Card<N>;
-  if (p.pools == 2 && p.semisolid)
+  if (p.pools == 5) // these two always with a semisolid pool
+    launch<N, PooledSweep<N, 5, true, Env>, 32>(p, at_once, stream);
+  else if (p.pools == 3)
+    launch<N, PooledSweep<N, 3, true, Env>, 20>(p, at_once, stream);
+  else if (p.pools == 2 && p.semisolid)
     launch<N, PooledSweep<N, 2, true, Env>, 14>(p, at_once, stream);
   else if (p.pools == 2)
     launch<N, PooledSweep<N, 2, false, Env>, 12>(p, at_once, stream);

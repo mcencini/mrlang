@@ -555,7 +555,9 @@ def test_toeplitz_by_frequency_sets_is_the_gridding_normal(shape):
     g = torch.Generator().manual_seed(111)
     traj = (torch.rand(300, ndim, generator=g) - 0.5) * torch.tensor(spatial)
     x = torch.randn(shape, dtype=torch.complex64, generator=g)
-    A = mr.NUFFT(traj, shape)
+    # By name: in 3-D the CPU's default is the zero-filled convolution in
+    # panels (test_the_cpu_default_in_3d_is_the_convolution_in_panels).
+    A = mr.NUFFT(traj, shape, toeplitz="sets")
     G = mr.NUFFT(traj, shape, toeplitz=False)
     assert rel(A.N(x), G.N(x)) < 5e-3
     plan = A.N.plan()
@@ -1476,14 +1478,14 @@ def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
             assert rel(Ek.H(y), E.H(y)) < 1e-5
             assert rel(Ek.N(x), E.N(x)) < 1e-5
             assert f"of {slab} along the leading axis of 6" in Ek.N.plan(device)
-    assert K._made is None  # nothing the size of the bank was made
+    assert K._bank.made is None  # nothing the size of the bank was made
     assert sorted(size for size, _ in K._scratch) == [1, 2, 4]
     # Whole, with the kernels where the arithmetic runs, the maps are made
     # once and kept.  (Kernels in host memory always run as slabs.)
     Kd = mr.CoilKernels(k.to(device), ishape)
     with mr.memory(slab=nc):
         assert rel((S @ F @ Kd).N(x), E.N(x)) < 1e-5
-    assert Kd._made is not None
+    assert Kd._bank.made is not None
     # Non-Cartesian, the kernels serve the coils the transform is given.
     traj = ((torch.rand(200, n) - 0.5) * torch.tensor(shape)).to(device)
     A = mr.NUFFT(traj, (nc, *shape))
@@ -1493,7 +1495,7 @@ def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
             assert (
                 rel((A @ K2).N(x), (A @ mr.Coils(maps.to(device), shape)).N(x)) < 1e-4
             )
-        assert K2._made is None
+        assert K2._bank.made is None
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1622,9 +1624,9 @@ def test_toeplitz_does_not_double_axes_whose_samples_lie_on_the_grid(
 
 
 def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypatch):
-    """An operator and what it caches refer to each other, so its weights
-    outlive it until Python's collector runs.  The planner runs the
-    collector before it concludes that an operator does not fit whole."""
+    """An operator in a reference cycle of the user's own outlives its last
+    use until Python's collector runs.  The planner runs the collector before
+    it concludes that an operator does not fit whole."""
     import gc
     import weakref
 
@@ -1634,10 +1636,12 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
     old = mr.Sense(maps.clone(), mask=torch.ones(32, 32))
     old.N(torch.randn(32, 32, dtype=torch.complex64))
     held = weakref.ref(old._factors()[-1].weights)
+    cycle = [old]
+    cycle.append(cycle)
     gc.collect()
     gc.disable()
     try:
-        del old
+        del old, cycle
         assert held() is not None  # the cycle this test is about
         seen = []
 
@@ -1952,7 +1956,7 @@ def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
         assert "1 fused kernel" in E.N.plan(device)
 
 
-def _host_line_kernel(op, tmp_path):
+def _host_line_kernel(op, tmp_path, define=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
     thread there.  None where there is no compiler."""
@@ -1979,11 +1983,58 @@ def _host_line_kernel(op, tmp_path):
     lines = root / "runtime" / "cuda" / "lines"
     lib = tmp_path / "k.so"
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{lines}", "-x", "c++"]
+    flags += [f"-D{name}" for name in define]
     subprocess.run(
         [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
         check=True,
     )
     return ctypes.CDLL(str(lib)).k, weights
+
+
+@pytest.mark.parametrize("lines", [1, 3, 4, 16])
+def test_line_transform_against_numpy(lines, tmp_path):
+    """The kernels' own transform at the lengths a card runs, also where a
+    line is filled or wanted only in part (zero-filled, cropped)."""
+    import ctypes
+    import pathlib
+    import shutil
+    import subprocess
+
+    import numpy as np
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    cxx = shutil.which("c++") or shutil.which("g++")
+    if cxx is None:
+        pytest.skip("needs c++")
+    source = root / "runtime" / "cuda" / "lines"
+    lib = tmp_path / "t.so"
+    flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{source}", "-x", "c++"]
+    driver = pathlib.Path(__file__).with_name("line_transform_driver.cpp")
+    subprocess.run(
+        [cxx, *flags, str(driver), str(source / "support.cu"), "-o", str(lib)],
+        check=True,
+    )
+    lib = ctypes.CDLL(str(lib))
+    rng = np.random.default_rng(3)
+    lengths = [4, 8, 16, 32, 64, 128, 256, 512, 12, 24, 48, 96, 192, 384, 768]
+    lengths += [20, 40, 80, 160, 36, 72, 60, 100, 200, 400]
+    for P in lengths:
+        order = np.empty(P, np.uint32)
+        assert lib.mrlang_test_order(P, order.ctypes) == 0
+        assert sorted(order) == list(range(P))
+        for part in sorted({P, P // 2 + 1, P // 2, P // 4 + 1, 1}):
+            x = rng.standard_normal((lines, P)) + 1j * rng.standard_normal((lines, P))
+            x = x.astype(np.complex64)
+            x[:, part:] = 0
+            y = x.copy()
+            assert lib.mrlang_test_transform(P, lines, part, 1, y.ctypes) == 0
+            want = np.fft.fft(x.astype(np.complex128), axis=1)[:, order]
+            assert np.abs(y - want).max() < 2e-4 * np.abs(want).max(), (P, part)
+            z = np.ascontiguousarray(want, dtype=np.complex64)
+            assert lib.mrlang_test_transform(P, lines, part, 0, z.ctypes) == 0
+            back = P * x.astype(np.complex128)
+            err = np.abs(z[:, :part] - back[:, :part]).max()
+            assert err < 2e-4 * np.abs(back).max(), (P, part)
 
 
 #: Lengths the line transform takes, 2^k and 3 2^k, of both kinds.
@@ -2032,6 +2083,42 @@ def _against_the_plain_way(op, made, shape, g):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (36, 40), (24,)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("centred", [True, False])
+def test_generated_line_kernels_for_a_transform_alone(shape, coils, centred, tmp_path):
+    """Forward and adjoint on their own (sampling, transform, coil maps):
+    a pass along each axis, the maps in the first pass's load and the mask in
+    the last one's store, against the plain way."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(11)
+    lead = (coils,) if coils else ()
+    axes = tuple(range(len(lead), len(lead) + len(shape)))
+    F = mr.FFT((*lead, *shape), axes=axes, centred=centred)
+    mask = (torch.rand(shape, generator=g) < 0.6).float()
+    op = mr.Sampling(mask, (*lead, *shape)) @ F
+    if coils:
+        maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+        op = op @ mr.Coils(maps, shape)
+    for which in (op, op.H):
+        work = tmp_path / ("adjoint" if which is not op else "forward")
+        work.mkdir()
+        made = _host_line_kernel(which, work)
+        if made is None:
+            pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+        fn, weights = made
+        x = torch.randn(which.ishape, dtype=torch.complex64, generator=g)
+        y = torch.empty(which.oshape, dtype=torch.complex64)
+        args = []
+        for w in map(resolved, weights):
+            args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+        want = which(x)
+        assert (y - want).norm() / want.norm() < 1e-5
+
+
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("coils", [0, 2])
 @pytest.mark.parametrize("basis", ["real", "bfloat16", "complex"])
@@ -2076,7 +2163,11 @@ def ctypes_int(value):
     return ctypes.c_int64(value)
 
 
-@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize(
+    "shape",
+    # The last three have odd factors of 5, 9, 15 and 25.
+    [(16, 24, 32), (24, 32), (48,), (20, 36, 40), (60, 100), (80,)],
+)
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("middle", ["mask", "basis"])
 def test_generated_line_kernels_for_cartesian_normals(shape, coils, middle, tmp_path):
@@ -2192,3 +2283,888 @@ def test_card_kernels_store_their_text_deflated(tmp_path):
         assert inflate(out, ctypes.byref(got), image[12:], ctypes.byref(used)) == 0
         assert got.value == raw and out.raw == zlib.decompress(image[12:], -15)
         assert b"Generated by LLVM NVPTX" in out.raw and len(image) < raw
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spatial", [(16, 20), (8, 10, 12)])
+def test_segments_along_the_readout(device, spatial):
+    """sum_l diag(b_l) E diag(c_l) over a non-Cartesian SENSE as one operator
+    (a basis along the samples, a function per pair of segments), against
+    the sum of the chains."""
+    g = torch.Generator().manual_seed(3)
+    d, coils, count, shots, read = len(spatial), 3, 3, 5, 40
+    traj = (torch.rand(shots, read, d, generator=g) - 0.5) * torch.tensor(spatial)
+    maps = torch.randn(coils, *spatial, dtype=torch.complex64, generator=g)
+    b = torch.randn(count, shots, read, dtype=torch.complex64, generator=g)
+    c = torch.randn(count, *spatial, dtype=torch.complex64, generator=g)
+    w = torch.rand(shots, read, generator=g) + 0.5
+    traj, maps, b, c, w = (t.to(device) for t in (traj, maps, b, c, w))
+    E = mr.Sense(maps, traj=traj, weights=w)
+    A = mr.Segmented(E, b, c, form="basis")
+    assert A.ishape == spatial and A.oshape == (coils, shots, read)
+    # Few samples for the voxels: by itself it stays the chains.
+    assert "Mix" not in mr.Segmented(E, b, c).N.plan(device)
+    assert "Mix" in A.N.plan(device) or "pair" in A.N.plan(device)
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
+    want = sum(b[i] * E(c[i] * x) for i in range(count))
+    got = A(x)
+    assert (got - want).norm() <= 2e-3 * want.norm()
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g).to(device)
+    left, right = torch.vdot(y.flatten(), got.flatten()), torch.vdot(
+        A.H(y).flatten(), x.flatten()
+    )
+    assert abs(left - right) <= 1e-4 * abs(left)
+    back = A.H(got)
+    assert (A.N(x) - back).norm() <= 2e-2 * back.norm()
+    # What does not fit the form stays the sum of the chains.
+    C = mr.Sense(maps, mask=torch.ones(spatial, device=device))
+    bc = torch.randn(count, *spatial, dtype=torch.complex64, generator=g).to(device)
+    S = mr.Segmented(C, bc, c)
+    want = sum(bc[i] * C(c[i] * x) for i in range(count))
+    assert (S(x) - want).norm() <= 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spatial", [(16, 16), (8, 16, 16)])
+@pytest.mark.parametrize("centred", [True, False])
+def test_wave_encoding(device, spatial, centred):
+    """mr.Wave against its chain written out with torch (BART's src/wave.c:
+    resize, transform the readout, point-spread function, transform the
+    phase encodes, pattern), one fused kernel each way and for the normal."""
+    g = torch.Generator().manual_seed(5)
+    coils, readout = 4, 48
+    wave = dict(max_grad=2.0, max_slew=18000.0, cycles=3, adc=4.0, resolution=0.15)
+    maps = torch.randn(coils, *spatial, dtype=torch.complex64, generator=g).to(device)
+    mask = (torch.rand(*spatial[:-1], readout, generator=g) > 0.5).float().to(device)
+    W = mr.Wave(maps, readout, mask=mask, centred=centred, **wave)
+    assert W.ishape == spatial and W.oshape == (coils, *spatial[:-1], readout)
+    psf = mr.wave_psf(readout, spatial[:-1], **wave).to(device)
+    assert psf.shape == (*spatial[:-1], readout) and torch.allclose(
+        psf.abs(), torch.ones(())
+    )
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
+
+    def fft(v, axes):
+        if centred:
+            v = torch.fft.ifftshift(v, dim=axes)
+        v = torch.fft.fftn(v, dim=axes, norm="ortho")
+        return torch.fft.fftshift(v, dim=axes) if centred else v
+
+    start = readout // 2 - spatial[-1] // 2
+    wide = torch.zeros(
+        coils, *spatial[:-1], readout, dtype=torch.complex64, device=device
+    )
+    wide[..., start : start + spatial[-1]] = maps * x
+    encodes = tuple(range(1, len(spatial)))
+    want = mask * fft(psf * fft(wide, (-1,)), encodes)
+    got = W(x)
+    assert (got - want).norm() <= 1e-5 * want.norm()
+    back = W.H(got)
+    energy = torch.vdot(got.flatten(), got.flatten())
+    assert abs(energy - torch.vdot(back.flatten(), x.flatten())) <= 1e-4 * abs(energy)
+    assert (W.N(x) - back).norm() <= 1e-5 * back.norm()
+    for op in (W, W.H, W.N):
+        assert "1 fused kernel" in op.plan(device).splitlines()[0]
+    # Wave shuffling: a temporal basis after the transforms.
+    frames, count = 5, 2
+    basis = torch.randn(count, frames, dtype=torch.complex64, generator=g).to(device)
+    masks = (
+        (torch.rand(frames, *spatial[:-1], readout, generator=g) > 0.5)
+        .float()
+        .to(device)
+    )
+    S = mr.Wave(maps, readout, psf, mask=masks, basis=basis)
+    assert S.ishape == (count, *spatial) and S.oshape == (
+        coils,
+        frames,
+        *spatial[:-1],
+        readout,
+    )
+    xs = torch.randn(S.ishape, dtype=torch.complex64, generator=g).to(device)
+    one = mr.Wave(maps, readout, psf)
+    each = torch.stack([one(xs[a]) for a in range(count)], 1)
+    want = masks * torch.einsum("at,ca...->ct...", basis, each)
+    assert (S(xs) - want).norm() <= 1e-5 * want.norm()
+    assert (S.N(xs) - S.H(want)).norm() <= 1e-5 * S.H(want).norm()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 12, 16)])
+def test_sets_of_maps_and_slice_phases(device, spatial):
+    """Several sets of maps (soft SENSE, simultaneous multislice): a coil's
+    samples are the sum over the sets, each with its own phase if given."""
+    g = torch.Generator().manual_seed(9)
+    count, coils = 2, 4
+    maps = torch.randn(count, coils, *spatial, dtype=torch.complex64, generator=g).to(
+        device
+    )
+    mask = (torch.rand(spatial, generator=g) > 0.4).float().to(device)
+    x = torch.randn(count, *spatial, dtype=torch.complex64, generator=g).to(device)
+    axes = tuple(range(-len(spatial), 0))
+
+    def fft(v):
+        v = torch.fft.fftn(torch.fft.ifftshift(v, dim=axes), dim=axes, norm="ortho")
+        return torch.fft.fftshift(v, dim=axes)
+
+    def check(A, want):
+        assert A.ishape == (count, *spatial) and A.oshape == (coils, *spatial)
+        got = A(x)
+        assert (got - want).norm() <= 1e-5 * want.norm()
+        back = A.H(got)
+        energy = torch.vdot(got.flatten(), got.flatten())
+        assert abs(energy - torch.vdot(back.flatten(), x.flatten())) <= 1e-4 * abs(
+            energy
+        )
+        assert (A.N(x) - back).norm() <= 1e-5 * back.norm()
+
+    check(mr.Sense(maps, mask=mask, sets=True), mask * fft((maps * x[:, None]).sum(0)))
+    # CAIPI: the second slice shifted by half the field of view along y.
+    ky = torch.arange(spatial[-2], device=device).reshape(-1, 1)
+    phase = torch.stack([torch.ones_like(ky) + 0j, torch.exp(1j * torch.pi * ky)])
+    phase = phase.reshape(count, *(1,) * (len(spatial) - 2), spatial[-2], 1)
+    want = mask * (phase[:, None] * fft(maps * x[:, None])).sum(0)
+    check(mr.Sense(maps, mask=mask, slice_phase=phase), want)
+    # Non-Cartesian with two sets: against the transform of the summed image.
+    traj = (
+        (torch.rand(300, len(spatial), generator=g) - 0.5) * torch.tensor(spatial)
+    ).to(device)
+    N = mr.Sense(maps, traj=traj, sets=True)
+    one = mr.NUFFT(traj, (coils, *spatial))
+    want = one((maps * x[:, None]).sum(0))
+    assert (N(x) - want).norm() <= 1e-5 * want.norm()
+    back = N.H(want)
+    assert (N.N(x) - back).norm() <= 2e-2 * back.norm()
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32), (20, 40)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("middle", ["function", "basis"])
+def test_generated_line_kernels_for_frequency_sets(shape, coils, middle, tmp_path):
+    """A frequency set of the Toeplitz normal: the set's linear phase is a
+    ramp along each axis, weights that vary along one transformed axis only,
+    fused into the kernel's first and last pass."""
+    from mrlang._nufft import _Ramp
+
+    g = torch.Generator().manual_seed(13)
+    count, ndim = 3, len(shape)
+    rows = (count,) if middle == "basis" else ()
+    lead = (coils,) if coils else ()
+    full = (*lead, *rows, *shape)
+    axes = tuple(range(len(full) - ndim, len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    if middle == "function":
+        K = mr.Diagonal(torch.rand(shape, generator=g), full)
+    else:
+        T = torch.randn(count * (count + 1) // 2, *shape, generator=g)
+        K = mr.Mix(T, full, axis=len(lead), packed=True)
+    op = F.H @ K @ F
+    for axis in range(ndim):
+        n = shape[axis]
+        ramp = torch.exp(-1j * torch.pi * torch.arange(n) / n).to(torch.complex64)
+        P = _Ramp(ramp.reshape(n, *(1,) * (ndim - 1 - axis)), full)
+        op = P.H @ op @ P
+    image = (*rows, *shape)
+    if coils:
+        maps = torch.randn(coils, *(1,) * len(rows), *shape, dtype=torch.complex64)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])
+def test_a_packed_matrix_kept_at_some_places(kind):
+    """``Mix(..., packed=True, places=table)`` reads the matrix through a
+    table of places and takes it as zero where the table is negative: BART's
+    ``md_compress`` index, as bartorch's ``compress_psf`` keeps a function
+    (src/csrc/substitute/nufft_finufft.c)."""
+    from mrlang._linop import keep_places, pack_upper
+
+    torch.manual_seed(0)
+    n, shape = 3, (3, 6, 10)
+    A = torch.randn(
+        n, n, 6, 10, dtype=torch.complex64 if kind == "complex" else torch.float32
+    )
+    mask = torch.rand(6, 10) > 0.5
+    A = (A + A.transpose(0, 1).conj()) * mask
+    storage = torch.bfloat16 if kind == "bfloat16" else None
+    P = pack_upper(A)
+    whole = mr.Mix(P, shape, axis=0, packed=True, storage=storage)
+    weights, places = keep_places(P, mask)
+    assert tuple(weights.shape) == (6, int(mask.sum())) and places.dtype == torch.int32
+    assert int(places.min()) == -1 and (places >= 0).eq(mask).all()
+    K = mr.Mix(weights, shape, axis=0, packed=True, storage=storage, places=places)
+    x = torch.randn(shape, dtype=torch.complex64)
+    F = mr.FFT(shape, axes=(1, 2))
+    N = F.H @ K @ F  # as the normal of samples on the grid has it
+    assert torch.equal(N(x), (F.H @ whole @ F)(x)) and K.H is K
+    assert "1 fused kernel" in N.plan()
+    if kind != "bfloat16":  # alone, the catalog has it in single precision
+        assert torch.equal(K(x), whole(x))
+    with pytest.raises(ValueError):
+        mr.Mix(weights, shape, axis=0, packed=True, places=places.long())
+    with pytest.raises(ValueError):
+        mr.Mix(weights[:, :-1], shape, axis=0, packed=True, places=places)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("shape", [(32, 32), (16, 16, 16)])
+def test_function_kept_only_where_the_samples_reach(shape, streamed):
+    """``compress=True`` (the default with ``low_memory``) keeps a subspace
+    function at the places of the grid the samples reach in any frequency
+    set: bartorch's ``spread_mask`` and ``compress_psf``.  What it drops is
+    small, not zero."""
+    torch.manual_seed(0)
+    n = len(shape)
+    r = torch.linspace(0, shape[0] / 2 - 1, shape[0])
+    d = torch.nn.functional.normalize(torch.rand(40, n), dim=-1)
+    traj = d[:, None, :] * r[None, :, None]  # centre out, one corner of k-space
+    B = torch.randn(3, 40)
+    out = []
+    for compress in (False, True):
+        A = mr.NUFFT(traj, (3, *shape), basis=B, toeplitz="sets", compress=compress)
+        A._stream_sets = streamed
+        out.append(A.N)
+    whole, kept = out
+    grid = torch.stack(
+        torch.meshgrid(*[torch.linspace(-1, 1, s) for s in shape], indexing="ij")
+    )
+    x = torch.randn(3, *shape, dtype=torch.complex64) * torch.exp(
+        -6 * grid.pow(2).sum(0)
+    )
+    assert rel(kept(x), whole(x)) < 3e-2
+    plan = kept.plan()
+    assert "of the grid the samples reach" in plan
+    assert "not in the kernel catalog" not in plan
+    if streamed:
+        assert kept.host.dim() == 3 and kept.host.shape[2] < 0.6 * int(
+            torch.tensor(shape).prod()
+        )
+        assert whole.host.shape[2:] == shape
+    # A trajectory that fills the grid gives nothing back: kept whole.
+    full = (
+        torch.rand(40, 4 * int(torch.tensor(shape).prod()) // 40, n) - 0.5
+    ) * torch.tensor(shape)
+    A = mr.NUFFT(full, (3, *shape), basis=B, toeplitz="sets", compress=True)
+    assert "the samples reach" not in A.N.plan()
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])
+def test_generated_line_kernels_for_a_matrix_kept_at_places(
+    shape, coils, kind, tmp_path
+):
+    """The subspace normal of samples on the grid with its matrix kept only
+    where they lie: the line kernel reads it through the table of places."""
+    from mrlang._linop import keep_places
+
+    g = torch.Generator().manual_seed(8)
+    count = 3
+    lead = (coils,) if coils else ()
+    full = (*lead, count, *shape)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    entries = count * (count + 1) // 2
+    T = torch.randn(
+        entries,
+        *shape,
+        dtype=torch.complex64 if kind == "complex" else torch.float32,
+        generator=g,
+    )
+    if kind == "complex":
+        for j in range(count):  # a Hermitian matrix has a real diagonal
+            T[j + j * (j + 1) // 2].imag = 0
+    weights, places = keep_places(T, torch.rand(shape, generator=g) > 0.6)
+    K = mr.Mix(
+        weights,
+        full,
+        axis=len(lead),
+        packed=True,
+        storage=torch.bfloat16 if kind == "bfloat16" else None,
+        places=places,
+    )
+    op = F.H @ K @ F
+    image = (count, *shape)
+    if coils:
+        maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("spatial", [(12, 10), (6, 8, 10)])
+@pytest.mark.parametrize("order", ["items first", "basis first"])
+def test_items_and_a_subspace_under_one_mask(spatial, order, monkeypatch):
+    """A mask over items and frames makes one operator for all the items:
+    the image as (coefficients, items, *spatial), one coil loop, and a
+    normal of one kernel whose matrix is per item and per sample.  It is the
+    operator the items make one by one."""
+    from mrlang import _encodings
+
+    g = torch.Generator().manual_seed(9)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    B = torch.randn(2, 6, generator=g)
+    sizes = (4, 6) if order == "items first" else (6, 4)
+    bases = (None, B) if order == "items first" else (B, None)
+    mask = (torch.rand(*sizes, *spatial, generator=g) < 0.4).float()
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", False)
+    each = mr.Sense(maps, mask=mask, basis=bases)
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", True)
+    E = mr.Sense(maps, mask=mask, basis=bases)
+    assert E.ishape == each.ishape and E.oshape == each.oshape
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(E.oshape, dtype=torch.complex64, generator=g)
+    assert rel(E(x), each(x)) < 1e-6 and rel(E.H(y), each.H(y)) < 1e-6
+    assert rel(E.N(x), each.N(x)) < 1e-5
+    plan = E.N.plan()
+    assert "Sampling" not in plan and "not in the kernel catalog" not in plan
+    (K,) = (f for f in E.N._factors() if type(f).__name__ == "Mix")
+    assert K.packed and tuple(K.weights.shape) == (3, 4, *spatial)
+    # By default together in 2-D only: see _encodings._ITEMS_TOGETHER.
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", None)
+    default = mr.Sense(maps, mask=mask, basis=bases)
+    blocks = any(hasattr(f, "terms") for f in default._factors())
+    assert blocks == (len(spatial) == 3)
+
+
+@pytest.mark.parametrize("spatial", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("kind", ["real", "complex"])
+def test_generated_line_kernels_for_a_matrix_per_item(spatial, kind, tmp_path):
+    """Items between the coefficients and the grid: the normal of a mask
+    over items and frames with a basis, whose matrix is per item."""
+    g = torch.Generator().manual_seed(10)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    B = torch.randn(
+        2, 5, dtype=torch.complex64 if kind == "complex" else torch.float32, generator=g
+    )
+    mask = (torch.rand(5, 4, *spatial, generator=g) < 0.4).float()
+    image = (2, 4, *spatial)
+    op = mr.Sense(maps, image, mask=mask, basis=B).N
+    assert [type(f).__name__ for f in op._factors()][2] == "Mix"
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("case", ["points", "phase encodes", "points with a basis"])
+def test_samples_gathered_and_scattered_by_the_module(device, case, monkeypatch):
+    """``mr.Sampled`` reads and writes its table in the module of
+    runtime/sampled.h (bartorch's sampled_gather and sampled_scatter,
+    src/csrc/ops/grid.c); the index calls of PyTorch, kept for where the
+    module is not built, give the same."""
+    from mrlang._runtime import sampled_library
+    from mrlang._sampled import Sampled
+
+    if sampled_library(torch.device(device).type) is None:
+        pytest.skip("the module is not built here")
+    g = torch.Generator().manual_seed(11)
+    spatial = (6, 8, 10)
+    d = 2 if case == "phase encodes" else 3
+    frames = 4 if "basis" in case else None
+    lead = (frames,) if frames else ()
+    pos = torch.stack(
+        [torch.randint(0, n, (*lead, 50), generator=g) for n in spatial[:d]], -1
+    )
+    pos[..., :2, :] = -1  # padding
+    pos[..., 2, :] = pos[..., 3, :]  # a place sampled twice
+    w = torch.randn(*lead, 50, dtype=torch.complex64, generator=g).to(device)
+    B = None
+    if frames:
+        B = torch.randn(3, frames, dtype=torch.complex64, generator=g).to(device)
+    shape = (2, *((3,) if frames else ()), *spatial)
+    S = Sampled(pos.to(device), shape, ndim=3, weights=w, basis=B)
+    x = torch.randn(S.ishape, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(S.oshape, dtype=torch.complex64, generator=g).to(device)
+    got = S(x), S.H(y)
+    assert (
+        abs(
+            torch.vdot(got[0].flatten(), y.flatten())
+            - torch.vdot(x.flatten(), got[1].flatten())
+        )
+        < 1e-3
+    )
+    monkeypatch.setattr(Sampled, "_run_compiled", lambda self, x: None)
+    assert rel(got[0], S(x)) < 1e-6 and rel(got[1], S.H(y)) < 1e-6
+
+
+@pytest.mark.parametrize("spatial", [(16, 12), (8, 10, 12)])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_non_cartesian_items_share_one_coil_loop(spatial, low_memory, monkeypatch):
+    """Items with a trajectory each and no basis: in the normal a frequency
+    set is one kernel for all the items, their functions side by side, and
+    the coils are looped once (bartorch's kernel per item under one coil
+    loop).  It is the normal the items make one by one."""
+    from mrlang import _encodings
+
+    g = torch.Generator().manual_seed(12)
+    n = len(spatial)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(4, 200, n, generator=g) - 0.5) * torch.tensor(spatial)
+    w = torch.rand(4, 200, generator=g)
+    kw = {"toeplitz": "sets", "low_memory": low_memory}
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", False)
+    each = mr.Sense(maps, traj=traj, weights=w, basis=(None,), **kw)
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", True)
+    E = mr.Sense(maps, traj=traj, weights=w, basis=(None,), **kw)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    assert torch.equal(E(x), each(x))
+    assert "N" not in E._kept  # the functions are made when asked for
+    assert rel(E.N(x), each.N(x)) < 1e-5
+    plan = E.N.plan()
+    assert "not in the kernel catalog" not in plan
+    assert plan.count("[1 fused kernel]") == 2**n
+    assert each.N.plan().count("[1 fused kernel]") == 4 * 2**n
+
+
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_cartesian_segments_through_one_coil_loop(spatial, masked):
+    """``mr.Segmented`` over ``Sense(maps, mask=...)``: the image times each
+    segment's ``c`` is a stack through one coil loop and one transform, and
+    ``b`` adds the segments at every sample.  It is the sum of the chains;
+    by default only while the stack is small (``SEGMENTS_TOGETHER``)."""
+    from mrlang import _encodings
+
+    g = torch.Generator().manual_seed(13)
+    L = 3
+    maps = torch.randn(4, *spatial, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(spatial, generator=g) > 0.5).float() if masked else None
+    b = torch.randn(L, spatial[-1], dtype=torch.complex64, generator=g)
+    c = torch.randn(L, *spatial, dtype=torch.complex64, generator=g)
+    E = mr.Sense(maps, mask=mask)
+    one = mr.Segmented(E, b, c)
+    chains = mr.Segmented(E, b, c, form="chains")
+    assert "Mix" in one._name() and "Mix" not in chains._name()
+    assert one.ishape == chains.ishape and one.oshape == chains.oshape
+    x = torch.randn(one.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(one.oshape, dtype=torch.complex64, generator=g)
+    assert rel(one(x), chains(x)) < 1e-6 and rel(one.H(y), chains.H(y)) < 1e-6
+    assert rel(one.N(x), chains.N(x)) < 1e-5
+    for op in (one, one.H, one.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert "1 fused kernel" in one.N.plan()
+    # A large stack stays as chains unless asked for.
+    big = (64,) * len(spatial)
+    maps = torch.randn(8, *big, dtype=torch.complex64, generator=g)
+    c = torch.randn(L, *big, dtype=torch.complex64, generator=g)
+    b = torch.randn(L, 64, dtype=torch.complex64, generator=g)
+    stack = 8 * 8 * L * 64 ** len(spatial)
+    auto = mr.Segmented(mr.Sense(maps), b, c)
+    assert ("Mix" in auto._name()) == (stack <= _encodings.SEGMENTS_TOGETHER)
+    assert "Mix" in mr.Segmented(mr.Sense(maps), b, c, form="basis")._name()
+
+
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("centred", [True, False])
+def test_wave_segments_through_one_coil_loop(spatial, masked, centred):
+    """``mr.Segmented`` over ``mr.Wave``: the segments are a stack through
+    the wave encoding's coil loop, transforms and point-spread function,
+    and ``b`` adds them at every sample.  It is the sum of the chains."""
+    g = torch.Generator().manual_seed(17)
+    L, readout = 3, spatial[-1] + 8
+    over = (*spatial[:-1], readout)
+    maps = torch.randn(4, *spatial, dtype=torch.complex64, generator=g)
+    psf = torch.exp(1j * torch.randn(over, generator=g))
+    mask = (torch.rand(over, generator=g) > 0.5).float() if masked else None
+    b = torch.randn(L, readout, dtype=torch.complex64, generator=g)
+    c = torch.randn(L, *spatial, dtype=torch.complex64, generator=g)
+    E = mr.Wave(maps, readout, psf, mask=mask, centred=centred)
+    one = mr.Segmented(E, b, c)
+    chains = mr.Segmented(E, b, c, form="chains")
+    assert "Mix" in one._name() and "Mix" not in chains._name()
+    assert one.ishape == chains.ishape and one.oshape == chains.oshape
+    x = torch.randn(one.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(one.oshape, dtype=torch.complex64, generator=g)
+    assert rel(one(x), chains(x)) < 1e-6 and rel(one.H(y), chains.H(y)) < 1e-6
+    assert rel(one.N(x), chains.N(x)) < 1e-5
+    for op in (one, one.H, one.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert "1 fused kernel" in one.N.plan()
+
+
+@pytest.mark.parametrize("spatial", [(16, 16), (8, 12, 12)])
+@pytest.mark.parametrize("sampling", ["mask", "all", "traj"])
+@pytest.mark.parametrize("real", [True, False])
+def test_sets_of_maps_with_a_basis(spatial, sampling, real):
+    """``mr.Sense(maps, sets=True, basis=...)``: the image is ``(sets,
+    coefficients, *spatial)``, the matrix from sets to coils serves every
+    coefficient, and what follows is the subspace encoding of the coils.
+    It is the sum of each set's own subspace encoding."""
+    g = torch.Generator().manual_seed(19)
+    S, C, K, T = 2, 4, 3, 6
+    maps = torch.randn(S, C, *spatial, dtype=torch.complex64, generator=g)
+    B = torch.randn(K, T, dtype=torch.float32 if real else torch.complex64, generator=g)
+    if sampling == "traj":
+        traj = (torch.rand(T, 40, len(spatial), generator=g) - 0.5) * torch.tensor(
+            spatial
+        )
+        how = {"traj": traj, "weights": torch.rand(T, 40, generator=g) + 0.5}
+    elif sampling == "mask":
+        how = {"mask": (torch.rand(T, *spatial, generator=g) > 0.5).float()}
+    else:
+        how = {}
+    A = mr.Sense(maps, sets=True, basis=B, **how)
+    each = [mr.Sense(maps[s], basis=B, **how) for s in range(S)]
+    assert A.ishape == (S, K, *spatial) and A.oshape == each[0].oshape
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    assert rel(A(x), sum(each[s](x[s]) for s in range(S))) < 1e-5
+    assert rel(A.H(y), torch.stack([e.H(y) for e in each])) < 1e-5
+    assert rel(A.N(x), A.H(A(x))) < (1e-2 if sampling == "traj" else 1e-5)
+    for op in (A, A.H, A.N):
+        assert "not in the kernel catalog" not in op.plan()
+    if sampling != "traj":
+        assert "1 fused kernel" in A.N.plan()
+    with pytest.raises(ValueError, match="without a basis"):
+        mr.Sense(maps, slice_phase=torch.ones(S, *spatial), basis=B)
+
+
+@pytest.mark.parametrize("spatial", [(16, 16), (8, 12, 12)])
+@pytest.mark.parametrize("per_shot", [False, True])
+def test_simultaneous_slices_of_a_non_cartesian_scan(spatial, per_shot):
+    """``mr.Sense(maps, traj=..., slice_phase=...)``: each slice's samples
+    times its own phase before the slices add up.  The phases are a basis
+    along the samples, so the normal is the frequency sets with a function
+    per pair of slices and the maps inside."""
+    g = torch.Generator().manual_seed(23)
+    S, C, shots, points = 3, 4, 10, 40
+    maps = torch.randn(S, C, *spatial, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(shots, points, len(spatial), generator=g) - 0.5) * torch.tensor(
+        spatial
+    )
+    w = torch.rand(shots, points, generator=g) + 0.5
+    shape = (S, shots) if per_shot else (S, shots, points)
+    phase = torch.exp(1j * torch.randn(shape, generator=g))
+    A = mr.Sense(maps, traj=traj, weights=w, slice_phase=phase)
+    each = [mr.Sense(maps[s], traj=traj, weights=w) for s in range(S)]
+    assert A.ishape == (S, *spatial) and A.oshape == each[0].oshape
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    p = phase.unsqueeze(-1) if per_shot else phase
+    assert rel(A(x), sum(p[s] * each[s](x[s]) for s in range(S))) < 1e-5
+    back = torch.stack([each[s].H(p[s].conj() * y) for s in range(S)])
+    assert rel(A.H(y), back) < 1e-5
+    assert rel(A.N(x), A.H(A(x))) < 1e-2
+    for op in (A, A.H, A.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert f"{2 ** len(spatial)} kernels" in A.N.plan()
+    with pytest.raises(ValueError, match="phase per set along the samples"):
+        mr.Sense(maps, traj=traj, slice_phase=phase[:, :3])
+
+
+@pytest.mark.parametrize("spatial", [(16, 24), (6, 8, 12)])
+@pytest.mark.parametrize("basis", [None, "real", "complex"])
+def test_wave_with_acquired_phase_encodes(spatial, basis):
+    """``mr.Wave(..., positions=...)``: the acquired phase encodes, each a
+    whole oversampled readout, instead of a mask (bartorch ``_WaveNative``).
+    The samples are those of the full encoding at the positions, and the
+    normal is one function on the grid between the same kernels."""
+    g = torch.Generator().manual_seed(29)
+    readout = spatial[-1] + 8
+    over = (*spatial[:-1], readout)
+    maps = torch.randn(4, *spatial, dtype=torch.complex64, generator=g)
+    psf = torch.exp(1j * torch.randn(over, generator=g))
+    frames = 5
+    B = None
+    if basis is not None:
+        kind = torch.float32 if basis == "real" else torch.complex64
+        B = torch.randn(3, frames, dtype=kind, generator=g)
+    lead = () if B is None else (frames,)
+    pos = torch.stack(
+        [torch.randint(0, n, (*lead, 7), generator=g) for n in spatial[:-1]], -1
+    )
+    W = mr.Wave(maps, readout, psf, positions=pos, basis=B)
+    whole = mr.Wave(
+        maps,
+        readout,
+        psf,
+        basis=B,
+        mask=None if B is None else torch.ones(frames, *over),
+    )
+    x = torch.randn(W.ishape, dtype=torch.complex64, generator=g)
+    k = whole(x)
+    if B is None:
+        want = k[(slice(None), *pos.unbind(-1))]
+    else:
+        want = torch.stack(
+            [k[(slice(None), f, *pos[f].unbind(-1))] for f in range(frames)], 1
+        )
+    assert rel(W(x), want) < 1e-6
+    y = torch.randn(W.oshape, dtype=torch.complex64, generator=g)
+    a, b = torch.vdot(W(x).flatten(), y.flatten()), torch.vdot(
+        x.flatten(), W.H(y).flatten()
+    )
+    assert abs(a - b) < 1e-4 * abs(a)
+    assert rel(W.N(x), W.H(W(x))) < 1e-5
+    for op in (W, W.H, W.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert "1 fused kernel" in W.N.plan()
+    with pytest.raises(ValueError, match="mask or positions"):
+        mr.Wave(maps, readout, psf, positions=pos, mask=torch.ones(over))
+
+
+def test_function_shared_by_operators_over_the_same_samples():
+    """The Toeplitz function depends on the samples and their weights, not
+    on the maps: a second operator over the same samples takes the first's
+    (bartorch ``octet_kept``), and it goes when the last of them does."""
+    import gc
+
+    from mrlang import _nufft
+
+    g = torch.Generator().manual_seed(31)
+    spatial = (24, 24)
+    traj = (torch.rand(500, 2, generator=g) - 0.5) * 24
+    w = torch.rand(500, generator=g) + 0.5
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    before = len(_nufft._FUNCTIONS)
+    A = mr.Sense(maps, traj=traj, weights=w)
+    B = mr.Sense(2 * maps, traj=traj.clone(), weights=w.clone())
+    NA, NB = A.N, B.N
+    assert len(_nufft._FUNCTIONS) == before + 1
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g)
+    assert rel(NB(x), 4 * NA(x)) < 1e-6
+    assert rel(NB(x), B.H(B(x))) < 1e-2
+    # Other weights, another tolerance or a live trajectory: its own.
+    C = mr.Sense(maps, traj=traj, weights=2 * w)
+    NC = C.N
+    assert len(_nufft._FUNCTIONS) == before + 2
+    assert rel(NC(x), 4 * NA(x)) < 1e-5
+    D = mr.Sense(maps, traj=traj.clone().requires_grad_(), weights=w)
+    ND = D.N
+    assert len(_nufft._FUNCTIONS) == before + 2
+    del A, B, C, D, NA, NB, NC, ND
+    gc.collect()
+    assert len(_nufft._FUNCTIONS) == before
+
+
+def test_a_plan_pointed_at_another_trajectory():
+    """Items taking turns hand their transform plan on instead of freeing
+    it: the plan is pointed at the next item's samples (bartorch's
+    ``side_retarget``).  The result is that of a plan made for them."""
+    g = torch.Generator().manual_seed(37)
+    spatial = (20, 24)
+    first = (torch.rand(300, 2, generator=g) - 0.5) * 20
+    second = (torch.rand(300, 2, generator=g) - 0.5) * 20
+    x = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    y = torch.randn(3, 300, dtype=torch.complex64, generator=g)
+    A, B = mr.NUFFT(first, (3, *spatial)), mr.NUFFT(second, (3, *spatial))
+    fresh = mr.NUFFT(second, (3, *spatial))
+    want, back = fresh(x), fresh.H(y)
+    A(x), A.H(y)  # makes both of A's plans
+    assert B._points.take(A._points) == 2
+    assert rel(B(x), want) < 1e-6 and rel(B.H(y), back) < 1e-6
+    # A makes its own again, and nothing is handed to one that has plans.
+    assert rel(A(x), mr.NUFFT(first, (3, *spatial))(x)) < 1e-6
+    assert B._points.take(A._points) == 0
+    # Not between transforms made differently.
+    other = mr.NUFFT(second[:200], (3, *spatial))
+    assert other._points.take(B._points) == 0
+    assert rel(B(x), want) < 1e-6
+
+
+@pytest.mark.parametrize("sampling", ["traj", "mask"])
+def test_segments_fitted_from_a_field_map(sampling):
+    """``mr.FieldCorrected(E, field_map, readout_time)`` fits the segments
+    (mri-nufft): the result is the encoding of the image under the phase
+    ``exp(2 pi i f t)`` each voxel has at each sample's time, and what
+    bartorch's ``FieldCorrected`` gives."""
+    pytest.importorskip("mrinufft")
+    g = torch.Generator().manual_seed(41)
+    n, coils, shots, points = 24, 3, 12, 40
+    maps = torch.randn(coils, n, n, dtype=torch.complex64, generator=g)
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1, 1, n), torch.linspace(-1, 1, n), indexing="ij"
+    )
+    field = 60 * xx + 30 * yy**2  # Hz
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    if sampling == "traj":
+        traj = (torch.rand(shots, points, 2, generator=g) - 0.5) * n
+        E = mr.Sense(maps, traj=traj)
+        times = torch.linspace(0, 4e-3, points).expand(shots, points).contiguous()
+        along = times[0]
+    else:
+        E = mr.Sense(maps, mask=torch.ones(n, n))
+        times = along = torch.linspace(0, 4e-3, n)
+    A = mr.FieldCorrected(E, field, times, segments=6)
+    want = torch.zeros(A.oshape, dtype=torch.complex64)
+    for j, t in enumerate(along):
+        want[..., j] = E(x * torch.exp(2j * torch.pi * field * t))[..., j]
+    assert rel(A(x), want) < 2e-3
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    a, b = torch.vdot(A(x).flatten(), y.flatten()), torch.vdot(
+        x.flatten(), A.H(y).flatten()
+    )
+    assert abs(a - b) < 1e-4 * abs(a)
+    try:
+        import bartorch.linop as bl
+    except ImportError:
+        return
+    if sampling == "traj":
+        other = bl.NoncartesianSense(maps, (n, n), traj=traj)
+    else:
+        other = bl.CartesianSense(maps, (n, n), pattern=torch.ones(n, n))
+    theirs = bl.FieldCorrected(other, field, times, segments=6)
+    assert rel(A(x), theirs(x).reshape(A.oshape)) < 1e-5
+    with pytest.raises(ValueError, match="one value"):
+        mr.FieldCorrected(E, torch.full((n, n), 5.0), times)
+
+
+@pytest.mark.parametrize("encodes", [(8, 12), (16,)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_generated_line_kernels_for_wave_encoding(encodes, masked, tmp_path):
+    """Wave encoding forward and adjoint: coil maps and the centred
+    zero-fill of the readout in the first pass's load, the wave's phase in
+    what the readout's pass stores, the mask in the last store; the adjoint
+    crops and sums the coils in its last store.  Against the plain way."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(23)
+    readout, image = 24, 16
+    maps = torch.randn(3, *encodes, image, dtype=torch.complex64, generator=g)
+    psf = mr.wave_psf(readout, encodes, 4.0, 18000.0, 3, 2.0, 0.1)
+    mask = None
+    if masked:
+        mask = (torch.rand(encodes, generator=g) < 0.6).float()[..., None]
+    op = mr.Wave(maps, readout, psf, mask=mask)
+    for which in (op, op.H):
+        work = tmp_path / ("adjoint" if which is not op else "forward")
+        work.mkdir()
+        made = _host_line_kernel(which, work)
+        if made is None:
+            pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+        fn, weights = made
+        # The run time's copy of the rules takes what the compiler took.
+        from mrlang import _rules
+
+        if _rules.rules_library() is not None:
+            assert _rules.passes(which).stages == 2
+        x = torch.randn(which.ishape, dtype=torch.complex64, generator=g)
+        y = torch.empty(which.oshape, dtype=torch.complex64)
+        args = []
+        for w in map(resolved, weights):
+            args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+        want = which(x)
+        assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("axes", [(2,), (1,), (0, 2), (0,)])
+def test_generated_line_kernels_along_some_axes(axes, tmp_path):
+    """A transform along some axes of a volume only, forward and adjoint."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(29)
+    shape = (8, 12, 16)
+    w = torch.randn(shape, dtype=torch.complex64, generator=g)
+    op = mr.FFT(shape, axes=axes) @ mr.Diagonal(w, shape)
+    for which in (op, op.H):
+        work = tmp_path / ("adjoint" if which is not op else "forward")
+        work.mkdir()
+        made = _host_line_kernel(which, work)
+        if made is None:
+            pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+        fn, weights = made
+        x = torch.randn(which.ishape, dtype=torch.complex64, generator=g)
+        y = torch.empty(which.oshape, dtype=torch.complex64)
+        args = []
+        for t in map(resolved, weights):
+            args += _memref(t) if isinstance(t, torch.Tensor) else [ctypes_int(t)]
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+        # Against torch: not every choice of axes has a plain kernel.
+        if which is op:
+            want = torch.fft.fftshift(
+                torch.fft.fftn(
+                    torch.fft.ifftshift(w * x, dim=axes), dim=axes, norm="ortho"
+                ),
+                dim=axes,
+            )
+        else:
+            want = w.conj() * torch.fft.fftshift(
+                torch.fft.ifftn(
+                    torch.fft.ifftshift(x, dim=axes), dim=axes, norm="ortho"
+                ),
+                dim=axes,
+            )
+        assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (9, 10, 14)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("kind", ["zero-filled", "cartesian"])
+def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
+    """The same generated kernels with the host as their target: panels of
+    lines in a cache-sized buffer, the CPU library's transform, threads
+    (lines.cuh under MRLANG_LINES_LIBRARY; any length).  Against the plain
+    kernels."""
+    from mrlang import _runtime
+    from mrlang._apply import _memref
+    from mrlang._linop import Pad, resolved
+
+    if kind == "cartesian" and any(n % 2 for n in shape):
+        pytest.skip("a centred transform is taken at even lengths")
+    _runtime.runtime("cpu")  # the kernel binds to its transform and threads
+    g = torch.Generator().manual_seed(31)
+    lead = (coils,) if coils else ()
+    big = shape if kind == "cartesian" else tuple(2 * n - 1 for n in shape)
+    axes = tuple(range(len(lead), len(lead) + len(shape)))
+    F = mr.FFT((*lead, *big), axes=axes, centred=kind == "cartesian")
+    K = mr.Diagonal(torch.rand(big, generator=g), (*lead, *big))
+    op = F.H @ K @ F
+    if kind == "zero-filled":
+        Z = Pad((*lead, *shape), (*lead, *big), corner=True)
+        op = Z.H @ op @ Z
+    if coils:
+        maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, shape)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path, define=("MRLANG_LINES_LIBRARY",))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    y = torch.empty(op.oshape, dtype=torch.complex64)
+    args = []
+    for w in map(resolved, weights):
+        args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
+    """In 3-D on the CPU the Toeplitz normal is the zero-filled convolution,
+    run by the generated line kernels as panels (lines_cpu_*.so): the same
+    operator as the sets and as the gridding, and the fused kernel runs."""
+    from mrlang import _runtime
+
+    if _runtime.cpu_lines() is None:
+        pytest.skip("lines_cpu_*.so is not built")
+    g = torch.Generator().manual_seed(41)
+    shape = (10, 12, 14)
+    traj = (torch.rand(900, 3, generator=g) - 0.5) * torch.tensor(shape)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    E = mr.Sense(maps, traj=traj)
+    N = E.N
+    assert "zero-filled" in N.plan() and "1 fused kernel" in N.plan()
+    before = _runtime.LINE_CALLS["fused"]
+    got = N(x)
+    assert _runtime.LINE_CALLS["fused"] == before + 1
+    sets = mr.Sense(maps, traj=traj, toeplitz="sets").N(x)
+    assert (got - sets).norm() / sets.norm() < 1e-5
+    slow = E.H(E(x))
+    assert (got - slow).norm() / slow.norm() < 5e-3
+    # 2-D keeps the sets there.
+    flat = mr.NUFFT(traj[:, 1:], shape[1:]).N
+    assert "zero-filled" not in flat.plan()

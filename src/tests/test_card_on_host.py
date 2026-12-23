@@ -6,7 +6,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _pools, _pulse
-from test_pools import LENGTHS, VOXELS, voxels
+from test_pools import KINDS, LENGTHS, VOXELS, voxels
 from test_pulse import DT, SAMPLES, case
 
 pytestmark = [
@@ -63,13 +63,13 @@ def test_pulses(dtype, pulse, monkeypatch):
         assert (a - b).norm() < (1e-5 if dtype == torch.float32 else 1e-12) * b.norm()
 
 
-@pytest.mark.parametrize("letters, bound", [("", True), ("B", False), ("B", True)])
+@pytest.mark.parametrize("letters, bound", KINDS)
 def test_pools(letters, bound, pools, monkeypatch):
     tissue = voxels(letters, bound, False, "cpu")
     g = torch.Generator().manual_seed(2)
     along = {k: 0.1 * v * torch.randn(VOXELS, generator=g) for k, v in tissue.items()}
     given = tissue, LENGTHS, letters, bound
-    entries = _pools._in_closed_form(*given).shape[1]
+    entries = _pools._compiled(*given).shape[1]
     grad = torch.randn((2, 2 + len(LENGTHS), entries, 304), generator=g)
 
     def everything():

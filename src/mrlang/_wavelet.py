@@ -228,9 +228,16 @@ class AnyWavelet(TorchOp):
         self._corner = tuple(slice(0, n) for n in shape)
         whole = tuple(reach[a][0] if a in reach else n for a, n in enumerate(shape))
         self._dual = False
-        super().__init__(
-            self._split_up, shape, whole, adjoint=self._put_together, name="Wavelet"
-        )
+        # The functions are methods: kept as attributes they would hold ``self``.
+        super().__init__(None, shape, whole, name="Wavelet")
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        return self._put_together(x) if self.adjoint else self._split_up(x)
+
+    def _name(self) -> str:
+        if self._dual:
+            return "Wavelet.inverse" if self.adjoint else "Wavelet.inverse.H"
+        return super()._name()
 
     @property
     def inverse(self):
@@ -241,16 +248,8 @@ class AnyWavelet(TorchOp):
                 {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
             )
             other._dual = True
-            TorchOp.__init__(
-                other,
-                other._split_up,
-                self.ishape,
-                self.oshape,
-                adjoint=other._put_together,
-                name="Wavelet.inverse.H",
-            )
+            other.adjoint = False
             self._inverse = other.H
-            self._inverse._name = lambda: "Wavelet.inverse"
         return self._inverse
 
     def _run(self, c: torch.Tensor, steps, mode: int) -> torch.Tensor:

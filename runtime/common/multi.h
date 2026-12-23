@@ -22,8 +22,11 @@ template <> struct Innermost<Lanes> {
   using type = float;
 };
 /// Whether a type is a decision that lanes take each on their own.
-template <class W> struct PerLane : std::false_type {};
-template <> struct PerLane<Ints> : std::true_type {};
+// What comparing two Lanes gives is named apart from Ints: where long is 32
+// bits wide (Windows) the compiler makes it a vector of long.
+template <class W>
+struct PerLane : std::integral_constant<bool, std::is_same<W, Ints>::value ||
+                                                  std::is_same<W, decltype(Lanes{} < Lanes{})>::value> {};
 template <class W> using IfPerLane = std::enable_if_t<PerLane<W>::value, int>;
 #endif
 

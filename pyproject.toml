@@ -21,6 +21,8 @@ dependencies = [
 # oneMKL for CPU FFTs on Intel processors where PyTorch does not export it
 # (Windows); it is found at run time and nothing is linked against it.
 mkl = ["mkl>=2024; sys_platform == 'win32' and platform_machine == 'AMD64'"]
+# Fitting readout segments from a field map (mr.FieldCorrected).
+field = ["mri-nufft>=1.0"]
 dev = [
     "pytest>=7.0",
     "black>=23.0",

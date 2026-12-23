@@ -130,11 +130,18 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
     `i <= j` at `i + j (j + 1) / 2`); the lower triangle is read as the
     conjugate.  This is how bartorch keeps the normal operator of a
     subspace basis (`upper_triag` in src/csrc/substitute/nufft_finufft.c).
+
+    A packed matrix may be kept only at some places of the trailing
+    dimensions: `places` holds, for each of them, where its entries lie in
+    the weights' second dimension, or a negative number where the matrix is
+    zero.  The weights are then `(n (n + 1) / 2, kept)`.  This is bartorch's
+    function kept only where the samples reach (`compress_psf`, same file).
   }];
-  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$axis,
+  let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$places,
+                       I64Attr:$axis,
                        DefaultValuedAttr<BoolAttr, "false">:$packed);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
+  let assemblyFormat = "$weights (`at` $places^)? attr-dict `:` type($weights) (`,` type($places)^)? `as` type($result)";
   let hasVerifier = 1;
 }
 
@@ -249,7 +256,14 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     times the interval's length, both over 2 pi.  The second part turns F+, F-
     (held conjugate) and Z alike, the first acts as off-resonance does.
     `sample_times[j, 2]` is the first moment up to the sample.  With `profile`
-    both columns of `pulse_values` are one further on.
+    the columns of `pulse_values` are one further on.
+
+    Moving spins also leave the voxel: `|velocity| pulse_values[i, 10]` is the
+    part that does within the interval (all from 1 on), and what replaces it is
+    at rest, so relaxation gains a factor of 1 less that part.
+    `sample_times[j, 3]` is the same up to the sample; zeros leave inflow out.
+    `sample_times[j, 4]` is the time the sample has gone unrefocused, which T2'
+    damps it by.
 
     `profile` makes pulses the rotations of shaped ones at one place across
     the slice: `profile[shape, knot]` holds the Cayley-Klein pair and its
@@ -257,6 +271,11 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     is then the shape, `pulse_values[i, 8]` the knots per
     radian, and the states stay in one frame: the cos and sin of
     `pulse_values` are those of the pulse phase itself.
+
+    `shims` drives every pulse of a `profile` by a field of its own:
+    `shims[3 * shim + (0:3), voxel]` is what the pulse's flip is multiplied by
+    and the cos and sin of what its phase gains, for the shim in
+    `pulse_ints[i, 6]`; with `pools` in column 7.
 
     `pools` replaces T1 and T2 by what an interval does to several pools of
     one voxel that exchange magnetization: `pools` of them precess and are
@@ -267,9 +286,12 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `m x m` complex operator on the transverse ones; then the same again
     for each derivative listed as 7 and 8.  Row 0 is the state at rest, as
     regrowth.  `pulse_ints[i, 6]` and `sample_ints[j, 3]` are the rows of
-    their intervals.  `absorption[0:2, voxel]` is the semisolid pool's
+    their intervals.  `absorption[2 * shape + (0:2), voxel]` is the semisolid pool's
     lineshape at the pulse and its derivative by B0, and
     `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
+    Diffusion and flow act on all pools alike, after the operators; what flows
+    in is at rest with every pool's share.  Flow's columns of `pulse_values`
+    then start at 10.
 
     With `formed` the kernel forms the operators itself, where an interval
     differs from the one before, and `exchange[row, property, voxel]` holds
@@ -297,6 +319,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$diffusion,
                        Optional<AnyMemRef>:$velocity,
                        Optional<AnyMemRef>:$profile,
+                       Optional<AnyMemRef>:$shims,
                        Optional<AnyMemRef>:$exchange,
                        Optional<AnyMemRef>:$absorption,
                        Index:$states, AnyMemRef:$signal,
@@ -316,6 +339,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     (`diffusion` `(` $diffusion^ `)`)?
     (`flow` `(` $velocity^ `)`)?
     (`profile` `(` $profile^ `)`)?
+    (`shims` `(` $shims^ `)`)?
     (`pools` `(` $exchange^ `,` $absorption `)`)? `states` `(` $states `)`
     `signal` `(` $signal `)`
     (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?

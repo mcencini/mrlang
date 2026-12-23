@@ -107,6 +107,15 @@ template <class N> struct Cpu {
       std::memcpy(to, &sum, sizeof sum);
     }
   }
+  /// Adds to a row of (parts, rows, voxels).
+  static void add(float *to, Lanes f, int count) {
+    for (int i = 0; i < count; ++i)
+      to[i] += f[i];
+  }
+  void gain(float *to, int64_t rows, int64_t voxels, int64_t row, N v) const {
+    for (int part = 0; part < Traits<N>::PARTS; ++part)
+      add(to + (part * rows + row) * voxels + voxel, Traits<N>::part(v, part), count);
+  }
   void write(const Problem &p, int which, N v) const {
     for (int part = 0; part < Traits<N>::PARTS; ++part) {
       const Lanes f = Traits<N>::part(v, part);
@@ -144,6 +153,10 @@ void adjoint(const Problem &p, int64_t groups, int threads) {
 
 template <class N> auto pick(const Problem &p) {
   using Env = Cpu<N>;
+  if (p.pools == 5) // these two always with a semisolid pool
+    return adjoint<N, PooledSweep<N, 5, true, Env>>;
+  if (p.pools == 3)
+    return adjoint<N, PooledSweep<N, 3, true, Env>>;
   if (p.pools == 2)
     return p.semisolid ? adjoint<N, PooledSweep<N, 2, true, Env>>
                        : adjoint<N, PooledSweep<N, 2, false, Env>>;

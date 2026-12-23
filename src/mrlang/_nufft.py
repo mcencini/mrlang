@@ -11,6 +11,7 @@ crop), with the transfer function computed once from the trajectory.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import itertools
 import math
 import weakref
@@ -29,6 +30,7 @@ from ._linop import (
     Multiply,
     Pad,
     _Adjoint,
+    bare,
 )
 from ._runtime import nufft_library
 
@@ -144,6 +146,18 @@ class _Points:
     def release(self) -> None:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
+
+    def take(self, other: _Points) -> int:
+        """Take the plans of ``other``, pointed at these samples: the number
+        handed over, 0 where the two are not made alike (bartorch's
+        ``side_retarget``, src/csrc/substitute/nufft_finufft.c)."""
+        take = getattr(self.lib, f"mrlang_{self.kind}_nufft_take", None)
+        if take is None or other.lib is not self.lib:
+            return 0
+        if self.kind == "cuda":
+            with torch.cuda.device(self.device):
+                return int(take(self.handle, other.handle))
+        return int(take(self.handle, other.handle))
 
 
 def _basis_is_real(basis: torch.Tensor) -> bool:
@@ -328,6 +342,20 @@ class _SetWalk(LinearOperator):
         return out
 
 
+#: The Toeplitz normals alive now, by what they were made from.
+_FUNCTIONS: dict = {}
+
+
+def _digest(t: torch.Tensor) -> tuple:
+    data = t.detach().resolve_conj().cpu().contiguous()
+    raw = torch.view_as_real(data) if data.is_complex() else data
+    return (
+        tuple(t.shape),
+        str(t.dtype),
+        hashlib.blake2b(raw.numpy().tobytes(), digest_size=16).digest(),
+    )
+
+
 class NUFFT(LinearOperator):
     """Image to non-Cartesian k-space samples.
 
@@ -356,7 +384,7 @@ class NUFFT(LinearOperator):
         direction.  Alternating forward and adjoint then remakes the plan
         each time (about four times slower); the Toeplitz normal operator
         is unaffected.
-    basis : tensor ``(coefficients, frames)``, optional
+    basis : tensor ``(coefficients, frames)`` or ``(coefficients, *samples)``, optional
         The image is then ``(*batch, coefficients, [z,] y, x)`` and the
         trajectory ``(frames, *samples, ndim)``: each frame samples its own
         combination of the coefficient images, ``y[t] = sum_a basis[a, t]
@@ -383,6 +411,7 @@ class NUFFT(LinearOperator):
         low_memory: bool = False,
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
+        compress: bool | None = None,
     ) -> None:
         if toeplitz not in (True, False, "sets", "grid", "pairs", "octet", "lines"):
             raise ValueError(
@@ -394,6 +423,13 @@ class NUFFT(LinearOperator):
         #: src/csrc/substitute/nufft_finufft.c).  Follows ``low_memory``
         #: unless given.
         self.storage = storage or (torch.bfloat16 if low_memory else None)
+        #: Whether a subspace function is kept only where the samples reach
+        #: (bartorch's ``compress_psf``).  What is dropped is small but not
+        #: zero: measured here on radial samples it costs 0.3 to 0.9 % of
+        #: A^H A on an image that fills the field of view to its edges, and
+        #: 1e-8 on one that does not.  So it follows ``low_memory`` unless
+        #: given, where bartorch has it on throughout.
+        self.compress = bool(low_memory) if compress is None else bool(compress)
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
             raise ValueError(
@@ -411,17 +447,20 @@ class NUFFT(LinearOperator):
         self.samples = tuple(traj.shape[:-1])
         self.basis = None
         if basis is not None:
+            # Along the frames, or along more of the samples' axes, down to
+            # every sample: time segments of the readout are such a basis
+            # (bartorch `_SegmentedSense`, src/bartorch/linop/_mri.py).
+            along = tuple(basis.shape[1:])
             if (
-                basis.dim() != 2
+                basis.dim() < 2
                 or not self.batch
                 or self.batch[-1] != basis.shape[0]
-                or len(self.samples) < 2
-                or self.samples[0] != basis.shape[1]
+                or self.samples[: len(along)] != along
             ):
                 raise ValueError(
-                    f"a basis {tuple(basis.shape)} is (coefficients, frames) for an image "  # noqa: E501
-                    f"(.., coefficients, *spatial) and a trajectory (frames, .., ndim), not "  # noqa: E501
-                    f"{tuple(image_shape)} and {tuple(traj.shape)}"
+                    f"a basis {tuple(basis.shape)} is (coefficients, frames) or (coefficients, "  # noqa: E501
+                    f"*samples) for an image (.., coefficients, *spatial) and a trajectory "  # noqa: E501
+                    f"(frames, .., ndim), not {tuple(image_shape)} and {tuple(traj.shape)}"  # noqa: E501
                 )
             self.batch = self.batch[:-1]
             self.basis = basis.to(
@@ -451,33 +490,104 @@ class NUFFT(LinearOperator):
             traj, self.spatial, tolerance, upsampling, max_batch, low_memory
         )
 
-    @property
-    def H(self) -> LinearOperator:
-        if "_H" not in self.__dict__:
-            other = object.__new__(NUFFT)
-            other.__dict__.update(
-                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
-            )
-            other.adjoint = not self.adjoint
-            other.ishape, other.oshape = self.oshape, self.ishape
-            other._H = self
-            self._H = other
-        return self._H
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
 
-    @property
-    def N(self) -> LinearOperator:
-        if "_N" not in self.__dict__:
-            if self.adjoint or not self.toeplitz:
-                self._N = self.H @ self
-            else:
-                self._N = remember(self._toeplitz(), "product", [self.H, self])
-        return self._N
+    def _normal(self) -> LinearOperator:
+        if self.adjoint or not self.toeplitz:
+            return self._squared()
+        # The bare handle, as the sets are made later by functions that hold it.
+        out = bare(self)._toeplitz()
+        return remember(out, "product", [bare(self.H), bare(self)])
 
     def _toeplitz(self) -> LinearOperator:
         """A^H A as a convolution with the point-spread function, on a grid
-        of twice the size: no gridding and no samples at run time."""
+        of twice the size: no gridding and no samples at run time.
+
+        The function depends on where the samples lie and what they weigh,
+        not on the maps or the data, so operators over the same samples
+        share it (bartorch keeps the last one made, ``octet_kept`` in
+        src/csrc/substitute/nufft_finufft.c).  Here it is shared for as long
+        as one of them lives, and goes with the last, as every operator's
+        memory does (docs/design/ownership.md)."""
         if "_stack_plane" in self.__dict__:  # a full stack: mr.Sense
             return self._stack_plane._toeplitz()
+        key = self._samples_key()
+        if key is not None:
+            found = _FUNCTIONS.get(key)
+            out = None if found is None else found()
+            if out is not None:
+                return out
+        out = self._toeplitz_made()
+        self._count_costs(out)
+        if key is not None:
+            try:
+                _FUNCTIONS[key] = weakref.ref(
+                    out, lambda _, key=key: _FUNCTIONS.pop(key, None)
+                )
+            except TypeError:  # an operator that takes no weak reference
+                pass
+        return out
+
+    def _count_costs(self, out: LinearOperator) -> None:
+        """What every schedule this normal operator could have taken is
+        estimated to cost (``_cost.py``), kept with the one that was taken
+        for ``plan()`` to print.  It decides nothing."""
+        from . import _paired, _runtime
+
+        if self.basis is not None or any(self._whole_axes()):
+            return
+        device = self.traj.device
+        has = {}
+        if device.type == "cuda":
+            if len(self.spatial) == 3:
+                has["pairs"] = _paired.takes(self.spatial, 1)
+                has["octet"] = _paired.octet_grid(self.spatial)
+            long = tuple(_runtime.line_length(2 * n - 1) for n in self.spatial)
+            has["lines"] = long if all(long) else None
+        if isinstance(out, _paired.Pairs):
+            chosen = "pairs"
+        elif isinstance(out, _paired.Octet):
+            chosen = "octet"
+        elif self.toeplitz == "lines" or self._panels():
+            chosen = "lines"
+        elif getattr(out, "_sets", False) or isinstance(out, _SetWalk):
+            chosen = "sets"
+        else:
+            chosen = "doubled grid"
+        try:
+            out._costs = {
+                "spatial": self.spatial,
+                "has": has,
+                "chosen": chosen,
+                "device": device.type,
+            }
+        except AttributeError:
+            pass
+
+    def _samples_key(self):
+        """What the function is made from, or None where it is not shared
+        (samples or weights that are being differentiated)."""
+        from . import _stream
+
+        parts = [self.traj, self.weights, self.basis]
+        if any(t is not None and t.requires_grad for t in parts):
+            return None
+        return (
+            *(None if t is None else _digest(t) for t in parts),
+            self.ishape,
+            str(self.traj.device),
+            self.toeplitz,
+            self.tolerance,
+            self.upsampling,
+            self.storage,
+            self.compress,
+            self._stream_sets,
+            self._scale,
+            repr(_stream._SETTINGS.get()),
+        )
+
+    def _toeplitz_made(self) -> LinearOperator:
         ndim = len(self.spatial)
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
@@ -524,7 +634,7 @@ class NUFFT(LinearOperator):
             psf = torch.fft.fftn(psf, dim=axes)
             return torch.fft.fftshift(psf, dim=axes)
 
-        if self.toeplitz == "lines":
+        if self.toeplitz == "lines" or self._panels():
             return self._zero_filled(psf_points, energy, big, whole)
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
@@ -664,9 +774,9 @@ class NUFFT(LinearOperator):
             if octet:
                 streamed = paired = False
 
-        def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
+        def on_host(entries: tuple, dtype: torch.dtype, tail=None) -> torch.Tensor:
             return torch.empty(
-                (len(every), *entries, *self.spatial),
+                (len(every), *entries, *(tail or self.spatial)),
                 dtype=dtype,
                 pin_memory=torch.cuda.is_available(),
             )
@@ -691,12 +801,30 @@ class NUFFT(LinearOperator):
             if octet:
                 from . import _paired
 
-                host = on_host((), torch.float32)
-                for i, bits in enumerate(every):
-                    host[i] = restricted(T, bits)
-                del T
+                def sets():
+                    host = on_host((), torch.float32)
+                    for i, bits in enumerate(every):
+                        host[i] = restricted(T, bits)
+                    return host
+
+                exact = None
+                if _paired.EXACT:
+                    volume = math.prod(self.spatial)
+                    # Positions in radians per pixel, x first, from the
+                    # trajectory as given and not from its floats; bartorch's
+                    # tolerance (nufft_finufft.c, 1e-6).
+                    k = self.traj.detach().reshape(-1, ndim).double()
+                    sizes = tuple(reversed(self.spatial))
+                    exact = (
+                        torch.stack(
+                            [k[:, i] * (2 * math.pi / sizes[i]) for i in range(ndim)]
+                        ),
+                        None if self.weights is None else energy.real.double() * volume,
+                        1e-6,
+                        float(self.upsampling),
+                    )
                 try:
-                    return _paired.Octet(self.ishape, host, device)
+                    return _paired.Octet(self.ishape, sets, device, exact=exact)
                 except RuntimeError:
                     if self.toeplitz == "octet":
                         raise
@@ -725,14 +853,38 @@ class NUFFT(LinearOperator):
             B = self.basis
             count = B.shape[0]
             real = _basis_is_real(B)
-            energy = energy.reshape(B.shape[1], -1)
+            energy = energy.reshape(*B.shape[1:], -1)
             kept = self.storage if real else None
+            # Only the places the samples reach, where that pays: bartorch's
+            # rule in ``install_psf``, what is given back against what the
+            # table of places costs.  The table here is 4 bytes a place and
+            # one for all the sets.
+            mask = places = None
+            tail = self.spatial
+            if self.compress and not paired and not all(whole):
+                mask = self._reach(whole)
+                element = (2 if kept is torch.bfloat16 else 4) * (1 if real else 2)
+                dropped = 1.0 - float(mask.sum()) / mask.numel()
+                gain = dropped * (count * (count + 1) // 2) * element * len(every)
+                if gain <= 4.0:
+                    mask = None
+            if mask is not None:
+                from ._linop import keep_places
+
+                _, places = keep_places(mask[None].to(torch.float32), mask)
+                tail = (int(mask.sum()),)
+                why = (
+                    f"function kept at the {100.0 * tail[0] / mask.numel():.0f} % "
+                    "of the grid the samples reach"
+                    + ("" if why is None else "; " + why)
+                )
             if streamed:
                 # Made an entry at a time and kept on the host: neither the
                 # function nor any entry but the one being made is resident.
                 parts = on_host(
                     (count * (count + 1) // 2,),
                     kept or (torch.float32 if real else torch.complex64),
+                    tail,
                 )
             elif paired:
                 # Made in place in the type it is kept in: no second copy
@@ -745,7 +897,7 @@ class NUFFT(LinearOperator):
             else:
                 parts = [
                     torch.empty(
-                        (count * (count + 1) // 2, *self.spatial),
+                        (count * (count + 1) // 2, *tail),
                         dtype=torch.float32 if real else torch.complex64,
                         device=device,
                     )
@@ -753,17 +905,25 @@ class NUFFT(LinearOperator):
                 ]
             for b in range(count):
                 for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
                     t = transfer(pair.to(torch.complex64))
                     t = t.real if real else t
                     for part, bits in zip(parts, every, strict=True):
-                        part[a + b * (b + 1) // 2] = restricted(t, bits)
-                    del t
+                        r = restricted(t, bits)
+                        part[a + b * (b + 1) // 2] = r if mask is None else r[mask]
+                    del t, r
             if streamed:
                 makers = [
                     lambda w, bits=bits: phased(
                         bits,
-                        Mix(w, self.ishape, axis=lead - 1, storage=kept, packed=True),
+                        Mix(
+                            w,
+                            self.ishape,
+                            axis=lead - 1,
+                            storage=kept,
+                            packed=True,
+                            places=places,
+                        ),
                     )
                     for bits in every
                 ]
@@ -779,12 +939,57 @@ class NUFFT(LinearOperator):
                     axis=lead - 1,
                     storage=self.storage if real else None,
                     packed=True,
+                    places=places,
                 )
                 K._why = why
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
         return out
+
+    def _reach(self, whole: tuple[bool, ...]) -> torch.Tensor:
+        """Which places of the image's grid the samples reach in any of the
+        frequency sets: the mask a compressed function keeps.
+
+        bartorch's ``spread_mask`` (src/csrc/substitute/nufft_finufft.c): a
+        set carries the samples shifted by its fraction of a cell, a kernel
+        of ``ns`` cells on a grid oversampled by sigma covers ``ns / sigma``
+        cells of the grid under it, at least two, and a place any set
+        reaches is kept.  bartorch has FINUFFT spread the pattern to find
+        the footprint; here the same cells are marked directly, the first
+        one of a sample and then the width along each axis, which needs no
+        transform and no second plan on a card.
+        """
+        ndim = len(self.spatial)
+        sigma = self.upsampling if self.upsampling > 1.0 else 2.0
+        # FINUFFT's width for a tolerance (theoretical_kernel_ns,
+        # src/common/kernel.cpp), without its factor per dimension.
+        ns = math.log(1.0 / self.tolerance) / (math.pi * math.sqrt(1.0 - 1.0 / sigma))
+        width = max(2, math.ceil((ns + 1.0) / sigma))
+        device = self.traj.device
+        k = self.traj.detach().reshape(-1, ndim).to(torch.float64)
+        mask = torch.zeros(self.spatial, dtype=torch.bool, device=device)
+        for bits in itertools.product(*[(0,) if w else (0, 1) for w in whole]):
+            flat = torch.zeros(k.shape[0], dtype=torch.long, device=device)
+            for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                # Where a frequency lies among a set's: see ``restricted``.
+                x = k[:, ndim - 1 - axis] + n // 2 - bit / 2
+                first = x.round() if whole[axis] else torch.ceil(x - width / 2)
+                flat = flat * n + first.long() % n
+            hit = torch.zeros(mask.numel(), dtype=torch.bool, device=device)
+            hit[flat] = True
+            hit = hit.reshape(self.spatial)
+            for axis in range(ndim):
+                if whole[axis] or self.spatial[axis] < 2 * width:
+                    if not whole[axis]:  # too short an axis is kept whole
+                        hit = hit.any(axis, keepdim=True).expand(self.spatial)
+                    continue
+                wide = hit.clone()
+                for step in range(1, width):
+                    wide |= torch.roll(hit, step, dims=axis)
+                hit = wide
+            mask |= hit
+        return mask
 
     #: How far a coordinate may lie from the grid and still count as on it
     #: (bartorch's ``_on_grid``, src/bartorch/linop/_sense.py).
@@ -804,6 +1009,28 @@ class NUFFT(LinearOperator):
             off = (k - k.round()).abs().amax(0)
             self._grid_axes = tuple(bool(v <= self._on_grid) for v in off.flip(0))
         return self._grid_axes
+
+    def _panels(self) -> bool:
+        """Whether A^H A is, by default, the convolution on the zero-filled
+        grid run as panels of lines: on the CPU, in 3-D, without a basis.
+
+        Measured on four cores (docs/design/compiler-roadmap.md, "The CPU
+        schedule"): 4 coils 96^3, 66 ms against 132 ms for the sets; 8 coils
+        160^3, 769 against 1758; one thread 299 against 434.  The function
+        takes what the eight sets take.  In 2-D the plain kernels are
+        faster, and a matrix in the middle is not written for the host yet.
+        """
+        from ._runtime import cpu_lines
+
+        return (
+            self.toeplitz is True
+            and self.traj.device.type == "cpu"
+            and len(self.spatial) == 3
+            and self.basis is None
+            and not any(self._whole_axes())
+            and self._stream_sets is None
+            and cpu_lines() is not None
+        )
 
     def _by_sets(self, device: torch.device) -> bool:
         """Whether A^H A walks the frequency sets (lean) or transforms the
@@ -884,10 +1111,10 @@ class NUFFT(LinearOperator):
                 dtype=torch.float32 if real else torch.complex64,
                 device=device,
             )
-            energy = energy.reshape(B.shape[1], -1)
+            energy = energy.reshape(*B.shape[1:], -1)
             for b in range(count):
                 for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
                     t = function(pair.to(torch.complex64))
                     T[a + b * (b + 1) // 2] = t.real if real else t
             middle = Mix(
@@ -926,10 +1153,10 @@ class NUFFT(LinearOperator):
                 dtype=torch.float32 if real else torch.complex64,
                 device=device,
             )
-            energy = energy.reshape(B.shape[1], -1)
+            energy = energy.reshape(*B.shape[1:], -1)
             for b in range(count):
                 for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[:, None]).contiguous()
+                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
                     t = transfer(pair.to(torch.complex64))
                     T[a + b * (b + 1) // 2] = t.real if real else t
             middle = Mix(
@@ -985,7 +1212,8 @@ class NUFFT(LinearOperator):
     def _take_turn(self) -> None:
         """Among the items of one encoding, keep one cuFINUFFT plan on the
         card when their fine grids together would not fit: the plan of the
-        item last used is released before this one's is made.  bartorch runs
+        item last used is handed to this one, pointed at its samples (or
+        released, where the two differ).  bartorch runs
         the items of an encoding axis through one transform at a time in the
         same way (src/bartorch/linop/_sense.py, ``_item_vector``)."""
         group = self._group
@@ -994,7 +1222,10 @@ class NUFFT(LinearOperator):
         last = group.get("last")
         last = last() if last is not None else None
         if last is not None and last is not self._points and not group["resident"]:
-            last.release()
+            # The plan goes on to this item, pointed at its samples; where
+            # the two are not made alike it is freed and one is made.
+            if not self._points.take(last):
+                last.release()
         group["last"] = weakref.ref(self._points)
 
     def _plain(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
@@ -1024,7 +1255,7 @@ class NUFFT(LinearOperator):
         if basis is None:
             y = Samples.apply(x, traj, self, self.adjoint)
         else:
-            frames = (basis.shape[1], *(1,) * (len(self.samples) - 1))
+            frames = (*basis.shape[1:], *(1,) * (len(self.samples) - basis.dim() + 1))
             rows = [row.reshape(frames) for row in basis.to(device)]
             if self.adjoint:
                 parts = [Samples.apply(x * r.conj(), traj, self, True) for r in rows]
@@ -1039,7 +1270,7 @@ class NUFFT(LinearOperator):
     def _expand(self, x: torch.Tensor) -> torch.Tensor:
         """With a basis: one coefficient at a time through the transform."""
         B, axis = self.basis, len(self.batch)
-        frames = (B.shape[1], *(1,) * (len(self.samples) - 1))
+        frames = (*B.shape[1:], *(1,) * (len(self.samples) - B.dim() + 1))
         out = None
         if self.adjoint:
             out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)

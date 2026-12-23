@@ -113,6 +113,44 @@ void mrlang_cpu_nufft_destroy(void *handle) {
   delete h;
 }
 
+// The plans of `from`, pointed at the samples of `to` and handed to it.
+//
+// As bartorch's side_retarget (src/csrc/substitute/nufft_finufft.c): making a
+// plan is the large allocation, and another trajectory with the same number
+// of samples on the same grid is what a plan is made for, so the points are
+// replaced and the plan is kept, which is what setpts is for.  Returns the
+// number of plans handed over; 0 where the two differ in anything a plan is
+// made from, or `to` has plans of its own.
+MRLANG_EXPORT
+int mrlang_cpu_nufft_take(void *to_handle, void *from_handle) {
+  auto *to = static_cast<Handle *>(to_handle);
+  auto *from = static_cast<Handle *>(from_handle);
+  if (!to || !from || to == from)
+    return 0;
+  std::scoped_lock guard(to->lock, from->lock);
+  bool same = to->dim == from->dim && to->count == from->count &&
+              to->tolerance == from->tolerance && to->upsampling == from->upsampling &&
+              to->threads == from->threads;
+  for (int i = 0; i < 3; ++i)
+    same = same && to->modes[i] == from->modes[i];
+  if (!same || !to->plans.empty())
+    return 0;
+  int moved = 0;
+  for (auto &entry : from->plans) {
+    int ret = finufftf_setpts(entry.second, to->count, to->x.data(),
+                              to->dim > 1 ? to->y.data() : nullptr,
+                              to->dim > 2 ? to->z.data() : nullptr, 0, nullptr, nullptr, nullptr);
+    if (ret > 1) {
+      finufftf_destroy(entry.second);
+      continue;
+    }
+    to->plans.emplace(entry.first, entry.second);
+    ++moved;
+  }
+  from->plans.clear();
+  return moved;
+}
+
 // image: batch x modes (C order, x last); samples: batch x count.
 MRLANG_EXPORT
 int mrlang_cpu_nufft_apply(void *handle, int adjoint, int batch, std::complex<float> *image,

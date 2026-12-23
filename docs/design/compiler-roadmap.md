@@ -1,0 +1,384 @@
+# Compiler roadmap
+
+Where the compiler stands on 23 December 2026, read from the code, and what
+would make it the centre of mrlang instead of one of its parts. Libraries
+for the building blocks (FINUFFT and cuFINUFFT, oneMKL, cuFFT, DUCC0) stay.
+
+## What decides the code that runs today
+
+| Decision | Where it is taken | How |
+| --- | --- | --- |
+| Algebra: flattening products, adjoints of products, double adjoints | compiler, `MRIDialect.cpp` (3 rewrite patterns) | small rules |
+| Fusing element-wise factors into the passes beside a transform | compiler, `LowerToLinalg.cpp` | general over any product |
+| Reusing buffers, device placement, threads | compiler, `ReuseBuffers.cpp`, `DevicePasses.cpp` | general |
+| Normal operator `A.H @ A` and its simplifications (mask times mask, mask and basis into one matrix per sample, Toeplitz, sets, shared coil loop) | Python, `_linop._product`, `_linop._subspace_kernel`, `NUFFT._toeplitz`, `_encodings._items_normal`, `_with_sets`, `_slices` | hand-written per case, before the compiler sees anything |
+| Transforms fused through (line kernels) | compiler, `EmitLines.cpp` | one fixed shape: `left* [pad^H] fft^H middle fft [pad] right*` |
+| Coil maps inside the gridding | Python, `_SenseNUFFT.match` in `_apply._plan`, and `runtime/cuda/nufft_sense.cu` | one fixed pair, card only |
+| Which kernel a product maps to | Python, `_apply._plan` | exact text of the product, then longest runs the catalog holds |
+| Sets or doubled grid, pairs, octet, lines, slabs, streams, segments together or apart | Python | fixed thresholds, below |
+
+So the compiler proper is general for one transform at a time and for
+element-wise work. Everything that makes MRI fast beyond that is decided in
+Python by recognising a whole operator, or in a pass that recognises a whole
+product.
+
+## Still fused by hand, and why
+
+| Code | Why it is by hand | Could the compiler write it |
+| --- | --- | --- |
+| Pair and octet kernels (`runtime/cuda/paired`, from bartorch) | the compiler could not fuse through a transform or share passes between sets | yes: `mri-emit-lines` writes the same five passes; never timed on a card |
+| Coil maps in cuFINUFFT's deconvolution (`nufft_sense.cu`) | gridding is a library; its last pass is patched | only with gridding as an operator of the dialect; keep |
+| Solver loops (`runtime/*/solvers`) | a loop over operators, not a kernel | fusing the vector updates of an iteration with the operator's last pass is a compiler job; later |
+| Wavelet, low rank, EPG, pools | written as lowerings of their own ops (`mri.dwt`, `mri.epg`) or as C++ modules | they are building blocks; fusing neighbours into their first and last pass is the open part |
+| Gather and scatter of `mr.Sampled` (`runtime/sampled.h`) | index tables | an `mri.gather` op would let masks and bases fuse into it; small |
+
+## Whole shapes that should become rules that combine
+
+1. **`mri-emit-lines` matches one product.** It should be three rules:
+   `mri.fft` over several axes becomes one line transform per axis; an
+   element-wise or per-line factor is absorbed by the line transform next to
+   it (load, store, or middle); two line transforms along the same axis with
+   only absorbed factors between them become one kernel. The fixed shape
+   then falls out, and so do the cases it refuses today: forward or adjoint
+   alone (`Sampling @ FFT @ Coils`, 124 catalog forms with one transform),
+   transforms along inner axes (28), an unpacked matrix in the middle (14),
+   wave encoding (a transform, a multiplication, a transform along other
+   axes), and sums of such products sharing their outer passes.
+2. **The normal operator is built in Python.** `A.H @ A` should reach the
+   compiler as written, with rewrite rules there: `Sampling.H @ Sampling`
+   is a diagonal; `Mix.H @ Diagonal @ Mix` is a packed matrix per sample;
+   `NUFFT.H @ NUFFT` is a convolution on the zero-filled grid, or a sum of
+   frequency sets; a sum of products that share factors on both ends is one
+   loop over the shared part (sets inside the coil loop, items in one coil
+   loop, segments in one coil loop). Today each of these is a Python
+   function, some keyed on the names of an operator's factors
+   (`mr.Segmented` over wave encoding looks for
+   `["FFT", "Diagonal", "FFT", "Pad", "Coils"]`).
+3. **Catalog lookup is by exact text.** Canonical forms exist, but a
+   product outside the catalog falls back to pieces. With rules instead of
+   whole shapes the catalog can hold fused *passes* (a load with these
+   factors, a middle with those) and a product is assembled from them, so
+   the number of kernels stops growing with every acquisition (1,556 per
+   device now, 35.6 MiB for the card).
+4. **Slabs are planned in Python around a finished kernel.** The split axis
+   and the loop over coils or items should be an op (`mri.each`) so the
+   compiler can hoist what does not depend on the loop (shared passes,
+   functions) and choose the loop order.
+
+## The larger patterns are the goal, and which rule covers each
+
+None of the larger patterns is out of scope. They work today, assembled
+case by case, and stay the default and as fast while the rules replace the
+assembly; a rule takes over a pattern only when it gives the same kernels
+or faster ones. What each rule has to reproduce before it is done:
+
+| Rule | Larger patterns it has to cover |
+| --- | --- |
+| Line transforms that absorb their neighbours (item 1) | Cartesian forward, adjoint and normal with coil maps, mask and weights; zero-filled Toeplitz with coils (the octet's five passes) and with a packed subspace matrix in the middle; transforms along inner axes (stack of stars along z, Cartesian over varying axes only); wave encoding (readout transform, wave phase, transforms along the other axes); frames and items beside the transform |
+| Normal-operator rewrites (item 2) | `Sampling.H @ Sampling` as a diagonal or a table of sampled phase encodes; subspace: `Mix.H @ Diagonal @ Mix` as a packed upper triangle, real for a real basis, bfloat16 storage; `NUFFT.H @ NUFFT` as frequency sets, doubled grid, pairs, octet or zero-filled lines, with whole-coordinate axes (stack, samples on the grid after iGROG: one set); bases along several axes (Kronecker); one kernel per item (cine, multiphase, multicontrast) and their combinations (multitasking); readout segments (off-resonance, T2*) as a basis along samples; map sets and SMS; coil maps as k-space kernels |
+| Sums that share both ends as one loop (items 2 and 4, `mri.each`) | the sets inside the coil loop; items in one coil loop; segments in one coil loop; map sets in one loop; slabs over coils with the function streamed a set at a time; what does not depend on the loop (shared passes along z and y, the function) hoisted out of it |
+| Catalog of passes (item 3) | every combination of the above without a list of whole products: a new acquisition is new attributes on known passes, not new kernels |
+| Cost model | the nine thresholds: sets or grid, pairs, octet, lines, slab size, streams, segments or items together, constant axes skipped, zero-filled length, compression |
+| Fusing into building blocks (later) | the first and last pass of wavelet, low rank, EPG and gridding; a solver's vector updates with the operator's last pass |
+
+The hand-written pair, octet, coil-gridding and solver code stays as the
+benchmark each rule is measured against.
+
+## Where the rules run: C++, with kernels built ahead of time
+
+The assembly of these patterns is in Python today because that was the
+quick way to get each case working and measured. It does not stay there.
+The user has no MLIR compiler, and nothing is compiled on the user's
+machine, so the rules split in two by when they can run.
+
+**When the wheel is built** (the MLIR compiler, `compiler/`): everything
+that writes code. Lowering, `mri-emit-lines`, fusing a factor into a
+pass's load, middle or store, vector levels, PTX. Its output is the
+catalog: today whole products, after item 3 the fused passes.
+
+**On the user's machine** (a small C++ library without MLIR or LLVM, a few
+hundred KiB, in the wheel beside the runtime): everything that decides,
+given the product the user wrote, the sizes and the device.
+
+1. the canonical form of a product (flattening, adjoints pushed inward,
+   one order for commuting factors): `_linop._form` today;
+2. the rewrite rules of the normal operator and of sums that share ends:
+   `_linop._product`, `NUFFT._toeplitz_made`, `_encodings`, `mr.Segmented`
+   today;
+3. the split into passes and which factor each absorbs: the same rule
+   table `mri-emit-lines` uses (`Plan::absorb`), so that what the run time
+   asks for is by construction what the build wrote;
+4. the cost model and the choice among candidates: `_cost.py`,
+   `_stream.py`'s planner and the thresholds today;
+5. the look-up of each pass in the catalog and the list of calls with
+   their buffers: `_apply._plan` today;
+6. running that list: already C++ for compiled solvers, Python for a
+   single application.
+
+For 1 to 3 to be one piece of code in both places, the rules are written
+over a plain description of a product (kind, shapes, attributes of each
+factor; no MLIR types) in `runtime/common/`. The compiler links the same
+source and reads its factors out of `mri.compose`; the build enumerates
+the passes those rules can ask for. This is the reason to do it, more than
+speed: assembling an operator happens once, not per application, so C++
+gains little time there, but two copies of the rules (Python at run time,
+C++ at build time) would drift, and the first rule already has both
+(`Plan::absorb` and the Python that builds the same product).
+
+**Started:** `runtime/common/rules.h` holds the first deciding rule, the
+split of a product into passes (what was `Plan::absorb` in the compiler),
+over a plain description of the factors. `EmitLines.cpp` describes its
+`mri.compose` to it and reads the answer back as operations;
+`runtime/cpu/rules.cpp` is the same source as `rules_cpu_*.so` in the
+wheel (134 KiB), and `mrlang._rules.passes(op)` asks it about a Python
+product. Nothing at run time chooses by it yet: the next steps are the
+catalog look-up by pass, and the normal-operator rewrites written there.
+
+**One description per axis (adopted).** Every factor carries a label for
+each axis of its output, after Liberman and Poser (Sci Rep 2019, "Minimal
+linear networks for MR image reconstruction"), who describe each linear
+layer axis by axis as fully connected, shared or independent:
+
+| Label | Their term | Examples | What a rule may do along the axis |
+| --- | --- | --- | --- |
+| `mixes` | fully connected | a transform's axes, the axis of a basis or of coil compression | a pass must hold the whole axis |
+| `each` | independent | coil maps, a mask, a function, a matrix per place | run in pieces, stream the weight a piece at a time |
+| `same` | shared | a transform along the other axes, a mask without the axis | run in pieces, store the weight once, hoist it out of a loop |
+| `resizes` | | zero-fill, crop | absorbed by the neighbouring pass's load or store |
+| `unknown` | | wavelet, `TorchOp`, anything that does not say | nothing is assumed |
+
+The knowledge was spread over a `_split` method per operator class,
+broadcasting rules, `pointwiseOf` in the compiler and the planner. It is
+now one table (`rules.h`, `Along`; `mrlang._rules.along`), and the first
+rule that reads only labels is there: `separable`, the axes a product can
+be applied in pieces along (no factor mixes or resizes them). It agrees
+with today's slab planner where the axis reaches the output. Next
+consumers, in order: the planner's case of an axis made and summed inside
+a product (coils inside a normal operator), which lets `separable`
+replace `_restrict` and the `_split` methods; the cost model (a `mixes`
+axis sets a pass's working set, the cache term below); hoisting (`same`
+along a loop's axis); the readout rule below. Known loss: `Multiply`
+copies a weight out along an inner axis of length one, so `same` is seen
+on leading axes only; the operators have to keep the broadcast shape.
+
+**What stays in Python:** the classes the user writes (`mr.Sense`,
+`mr.NUFFT`, `@`, `.H`, `.N`, `plan()` as text), which become thin
+descriptions handed to the library; `TorchOp` and user torch functions,
+which the library calls back; autograd registration; and reading facts
+out of tensors with torch (is the basis real, which coordinates are
+whole, counts of samples), handed over as attributes. Making a function
+from samples (the point-spread function through FINUFFT) is numerical
+set-up on torch tensors and moves last, if at all: it calls a library
+either way.
+
+**Order of the move:** the description of a product and the canonical
+form first (they are stable); then rule 3, which exists in C++ already;
+then each normal-operator rewrite as it is turned from a Python case into
+a rule, never as a translation of the Python case as it stands, so nothing
+is ported twice. Python cases that have no rule yet keep working through
+the same call-back the library uses for `TorchOp`.
+
+## From "Clinically Deployed Distributed MRI Reconstruction"
+
+Anderson, Tamir et al., arXiv 1809.04195, section IV and Algorithm 1:
+the T2 Shuffling normal `S^H F^H Psi F S` optimised by hand on a CPU over
+BART (458 s to 150 s on one node). Each of its steps, as a rule here:
+
+| Their step | In mrlang | Where it goes |
+| --- | --- | --- |
+| The basis moved past `F` and `S`: a K x K matrix per k-space sample, real, half stored | present: `Mix.H @ Diagonal @ Mix` as a packed real triangle (from bartorch) | normal-operator rewrites, to become a rule in `rules.h` |
+| `Psi` does not care about the order of the data, so the data stay transposed between `F` and `F^H` (two of four transposes saved) | on the card: the line kernels leave lines in the transform's order between there and back, the same idea. On the CPU there is nothing to save yet: a library call transforms the whole volume | follows from the CPU schedule below; as a rule: a middle that is `each` along an axis may be read in any order along it |
+| Coils outermost, panels of 10 to 20 rows per thread, maps fused into the row transforms and `Psi` into the transforms back, K intermediates instead of C x K | missing on the CPU. The one CPU trial of shared passes (187 ms against 129 ms for the sets) went through whole-volume transforms, not panels | item 1: `mri-emit-lines` with the host as a target. The host emulation already compiles the same blocks with c++, a tile of rows at a time; it has to be timed against the plain kernels and given threads. Measurable in the cloud; it is also the cache term the CPU cost model lacks (a pass whose working set fits the cache against one that does not) |
+| Fully sampled Cartesian readout: one inverse transform along it before the solve, then independent 2-D problems, several at once with four cores each | missing. `SKIP_CONSTANT_AXES` skips the readout per application, which was slower; this rewrites the whole solve | normal-operator rewrites and `mri.each`: where the mask is `same` along an axis the transform `mixes`, the transform along it moves to the data, the axis becomes separable (`separable` then says so), and the solver runs the pieces side by side. Needs the labels to see `same` along an inner axis. Measurable in the cloud |
+| Locally low rank in one pass over shifted blocks, without shifting the image | present (`runtime/low_rank.h`: blocks start at a cyclic shift) | solver thread; nothing to do |
+
+### The CPU schedule: first measurement
+
+The card's blocks compiled as C++ (`src/tests/bench_lines_cpu.py`; one
+thread, `-O3 -march=native`, 4-core cloud machine, same results to 2e-7):
+
+| Operator | Plain CPU kernels | Card's blocks on the CPU |
+| --- | --- | --- |
+| Cartesian normal, 4 x 96^3 | 34 ms | 348 ms |
+| zero-filled convolution, 4 x 96^3 to 192^3 | 318 ms | 1987 ms |
+| Cartesian normal, 8 x 256^2 | 3.1 ms | 23 ms |
+| zero-filled convolution, 8 x 256^2 to 512^2 | 17 ms | 123 ms |
+
+Six to ten times slower, although every tile stays within 48 KiB. So the
+panels are not gained by reusing the card's blocks: those spend their time
+in a radix-2 transform written for threads of a block (strides over a
+thread index, shared-memory stages), where the plain kernels call oneMKL.
+The schedule of Algorithm 1 has to be written for the host as its own
+target of the pass: the same rules and the same load, middle and store
+code, but a panel of rows gathered into a buffer that fits the cache,
+transformed by the library a batch of lines at a time, and panels spread
+over threads. That is the next measurement; until it exists the cost
+model keeps no CPU numbers.
+
+### The CPU schedule: the panels written for the host
+
+A hand-written trial (`bench/panels/panel.cpp`, 90 lines; timed by
+`bench/panels/bench.py`) of the schedule for
+`sum over coils of conj(map) Z^H F^H K F Z map x`: coils outermost; lines
+along z a row of columns at a time, gathered into a buffer with the map
+fused into the load and transformed by the library (`runtime/cpu/fft.cpp`,
+oneMKL here); then every z-plane on its own, zero-filled, transformed
+along y and x, multiplied by the function and transformed back, in a
+buffer that fits the cache; then z back with the conjugate map and the
+sum fused into the store. Threads over rows and over planes. 4-core cloud
+machine, results equal to 1e-7:
+
+| 3-D Toeplitz normal | Sets (today's CPU default) | Zero-filled, whole-volume transforms | Panels |
+| --- | --- | --- | --- |
+| 4 coils, 96^3, 4 threads | 132 ms | 96 ms | 58 ms |
+| 4 coils, 96^3, 1 thread | 434 ms | 317 ms | 204 ms |
+| 4 coils, 64^3, 4 threads | 26 ms | 21 ms | 18 ms |
+| 4 coils, 64^3, 1 thread | 81 ms | 101 ms | 53 ms |
+| 8 coils, 160^3, 4 threads | 1758 ms | 969 ms | 615 ms |
+| 8 coils, 160^3, 1 thread | 5117 ms | 3614 ms | 2529 ms |
+
+So 1.5 to 2.9 times over today's default in 3-D, with the same function
+memory as the eight sets and two image volumes in transit per coil. Where
+it does not win: a Cartesian normal at the image's own size (the plain
+kernel is one fused pass around a transform of the same size: 11 against
+23 ms at 4 x 96^3, 4 threads) and 2-D (a plane already fits the cache;
+the trial also has no threads over coils there).
+
+Consequences: the host becomes a target of `mri-emit-lines` for products
+with a zero-fill (the rules and the load, middle and store code are the
+ones the card uses; the passes are these panels, threads through
+`mrlang_parallel_for`), built into the CPU catalog, and the Toeplitz
+normal takes it on the CPU in 3-D once the generated version reproduces
+these times. Still to try in the trial's form: lines along y only for the
+filled columns, a packed matrix in the middle (subspace), and panels for
+the sets themselves.
+
+### The CPU schedule: written by the compiler
+
+The generated kernels need no change for this. `lines.cuh` has a second
+set of passes for the host (`MRLANG_LINES_LIBRARY`): the load, middle and
+store the compiler wrote are the same, a pass gathers a panel of lines
+into a buffer of at most 256 KiB, calls the library's transform on the
+batch, and panels go over the threads through `mrlang_parallel_for`. Any
+length is taken. The same sizes as above, generated against the trial
+and today's default:
+
+| 3-D Toeplitz normal | Sets (default) | Generated panels | Hand trial |
+| --- | --- | --- | --- |
+| 4 coils, 96^3, 4 threads | 132 ms | 66 ms | 58 ms |
+| 4 coils, 96^3, 1 thread | 434 ms | 299 ms | 204 ms |
+| 4 coils, 64^3, 4 threads | 26 ms | 20 ms | 18 ms |
+| 8 coils, 160^3, 4 threads | 1758 ms | 769 ms | 615 ms |
+| 8 coils, 160^3, 1 thread | 5117 ms | 2516 ms | 2529 ms |
+
+What is left of the trial's lead is its fusing of the y, x and back
+passes inside one z-plane (the generated kernel takes five passes over
+the volume, the trial three): a choice of schedule for the compiler to
+make on the host, next. As in the trial, a Cartesian normal at the
+image's size and 2-D lose to the plain kernels (20 against 8 ms; 5.9
+against 3.5 ms) and do not take this path.
+
+In the library since: `tools/build_lines.py --host` builds
+`lines_cpu_<level>.so` (the 24 zero-filled forms, 0.4 to 0.5 MiB a level),
+`_runtime.kernel` looks a form up there on the CPU, and `NUFFT._panels`
+makes the zero-filled convolution the CPU default in 3-D without a basis.
+Through `mr.Sense(...).N`, 4 threads: 4 coils 96^3 70 ms (sets 117 to
+132), 4 coils 64^3 24 ms (40), 8 coils 48 x 64 x 80 39 ms (72); the same
+operator to 2e-7. Not yet: a packed matrix in the middle (subspace keeps
+the sets), three passes instead of five, other platforms' libraries
+(built by the packaging jobs).
+
+## Thresholds that should be a cost model
+
+Each of these is a constant set from one or two measurements, most on the
+RTX 4060 or on a 4-core cloud CPU:
+
+| Choice | Constant today |
+| --- | --- |
+| whole or in slabs; slab size | `_stream.WHOLE_UP_TO` 32 MiB, `SLAB_TARGET` 16 MiB |
+| doubled grid or frequency sets | `NUFFT._by_sets`: card and 1-D or 2-D and a tenth of the budget |
+| pairs, octet | function fits a quarter or half of the budget; fixed lengths |
+| line kernels or cuFFT kernels | `MRLANG_LINES=1`, off by default |
+| segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
+| items in one coil loop | `_ITEMS_TOGETHER`: 2-D only |
+| Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
+| zero-filled length | 2^k or 3 2^k within an eighth, else an odd factor |
+| compressing the function to where samples reach | follows `low_memory` |
+
+One model can replace them. For each candidate schedule it counts what
+the measurements keep pointing at: passes over a volume and the bytes each
+moves (the CPU results follow this almost alone: sets at image size beat
+the zero-filled grid), transform stages and their length, kernel launches
+(what bounds 2-D on a card), and peak bytes against the budget. A device
+is four numbers: memory bandwidth, cache or shared-memory size, launch
+cost, transform throughput. They are measured once per machine by a
+one-second probe and cached, with the present constants as the fallback.
+`plan()` then prints the candidates and their estimated costs, so a wrong
+choice is visible.
+
+### The model, reporting only (first version)
+
+`src/mrlang/_cost.py` counts, for the sets, the doubled grid, the pairs,
+the octet and the generated line kernels: bytes read and written by the
+passes, transform work (points times log2 of the length, kept apart for a
+library transform and for one inside a line kernel), launches, and bytes
+held. `plan()` of a normal operator prints the candidates per coil,
+cheapest first, with the one the thresholds took marked; kernels that do
+not exist at that size are listed with the reason. Nothing is decided by
+it.
+
+A device is four numbers. For the card they are fitted
+(`tools/fit_cost.py`) to the thirteen RTX 4060 timings on record:
+bandwidth 3.1e11 bytes/s, library transform 7.8e10, in-kernel transform
+2.8e11, launch 25 microseconds. With them every measured order comes out
+right (octet < pairs < sets in 3-D, doubled grid < sets in 2-D) and
+ten of thirteen times are within a factor 1.4; the three that are not, in
+two cases:
+
+- 64^3, 4 coils: the model says 2.1 and 6.9 ms where 1.2 and 3.4 were
+  measured; at that size everything fits the cache of the card, which the
+  counts do not know;
+- 2-D sets, 8 x 256^2: 1.9 ms against 2.9 to 7.3 measured on a shared
+  card; four sets cost more there than their bytes and launches say.
+
+One timing pair the fit cannot see through: the octet at 192^3 took 9.4 ms
+for one coil and 65.7 for four, seven times as long, where the counts say
+four. To be looked at on the card.
+
+On the CPU the two timings on record (sets 129 ms, zero-filled passes
+187 ms at 4 coils, 96^3) cannot both be met by these counts with positive
+numbers: something the counts miss decides there, most likely the cache
+(a set stays at image size; the zero-filled grid is eight times larger).
+So no CPU estimate is printed, and the next version counts passes whose
+working set exceeds a cache size apart from those that fit.
+
+Next: a probe that measures the four numbers on the user's machine (one
+second, cached), the cache term, coils run together, a basis, and only
+then letting the model choose where it and the thresholds agree on every
+recorded case.
+
+## Order
+
+1. **Line transforms as rules (item 1).** It is the largest speed lever
+   found so far (3 to 4 times on the card for 3-D), it is where the
+   compiler is least general, and the host emulation checks it without a
+   card. First step: forward and adjoint alone, through the same passes.
+2. **The cost model with pass and byte counts**, first only reporting
+   beside the present thresholds, so the two can be compared on every
+   machine a tester runs before the model decides anything.
+3. **Normal-operator rules in the compiler (item 2)**, starting with the
+   sums that share both ends, which removes the Python special cases of
+   segments, items and sets.
+4. **Catalog of passes (item 3)**, once 1 and 3 make it possible.
+5. `mri.each` and loop hoisting; fusing solver updates.
+
+State on 2026-12-23: 1 is done for one transform, a transform and its
+adjoint, and chains (wave), on the card's code and its host emulation; 2
+is reporting; the library of deciding rules exists with the pass split
+and the per-axis labels. Next, both measurable in the cloud: the host as
+a target of the line kernels in panels (1, and the CPU cache term of 2),
+then the readout rule and the first normal-operator rewrites in `rules.h`
+(3).
+
+What needs the card before it can be trusted: every default that picks a
+line kernel, and the device numbers of the cost model.

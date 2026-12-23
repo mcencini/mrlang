@@ -229,7 +229,11 @@ class TotalVariation(Prior):
         self.isotropic = bool(isotropic)
 
     def transform(self, shape):
-        return Gradient(shape, self.axes)
+        # Kept, with its plans, for the next solve.
+        made = self.__dict__.get("_gradient")
+        if made is None or made.ishape != tuple(shape):
+            made = self._gradient = Gradient(shape, self.axes)
+        return made
 
     def _joint(self, ndim: int) -> tuple[int, ...]:
         # The differences are stacked on a new axis in front of the image's.

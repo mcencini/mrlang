@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 
+#include <cuda_runtime.h>
 #include <cufinufft.h>
 
 int mrlang_sense_execute(void *plan, int adjoint, void *image, void *samples, const void *maps,
@@ -86,6 +87,75 @@ void mrlang_cuda_nufft_release(void *handle) {
   std::lock_guard<std::mutex> guard(h->lock);
   drop(h, 0);
   drop(h, 1);
+}
+
+// The plans of `from`, pointed at the samples of `to` and handed to it, so
+// that items taking turns on the card keep one plan and its fine grid instead
+// of freeing and making one at every turn.  As bartorch's side_retarget
+// (src/csrc/substitute/nufft_finufft.c).  Returns the number handed over; 0
+// where the two differ in anything a plan is made from, or `to` has its own.
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_take(void *to_handle, void *from_handle) {
+  auto *to = static_cast<Handle *>(to_handle);
+  auto *from = static_cast<Handle *>(from_handle);
+  if (!to || !from || to == from)
+    return 0;
+  std::scoped_lock guard(to->lock, from->lock);
+  bool same = to->dim == from->dim && to->count == from->count &&
+              to->tolerance == from->tolerance && to->upsampling == from->upsampling &&
+              to->device == from->device && to->max_batch == from->max_batch &&
+              to->single_plan == from->single_plan;
+  for (int i = 0; i < 3; ++i)
+    same = same && to->modes[i] == from->modes[i];
+  if (!same || to->plans[0] || to->plans[1])
+    return 0;
+  int moved = 0;
+  for (int which = 0; which < 2; ++which) {
+    cufinufftf_plan plan = from->plans[which];
+    if (!plan)
+      continue;
+    int ret = cufinufftf_setpts(plan, to->count, to->x, to->y, to->z, 0, nullptr, nullptr, nullptr);
+    if (ret > 1) {
+      cufinufftf_destroy(plan);
+    } else {
+      to->plans[which] = plan;
+      to->batches[which] = from->batches[which];
+      ++moved;
+    }
+    from->plans[which] = nullptr;
+    from->batches[which] = -1;
+  }
+  return moved;
+}
+
+// A type 1 transform in double precision, with a plan made, run and let go
+// in one call: f(k) = sum_j c_j exp(+i (x_j k0 + y_j k1 + z_j k2)) over the
+// modes n_modes, centred and with k0 fastest; every array on the card.  It is
+// how the octet kernels make their function from the samples themselves
+// (bartorch_finufft_spread_double, src/csrc/substitute/finufft.c of bartorch,
+// copied): made in single precision a function a few hundred points along an
+// axis comes no closer than 1e-4 to the exact one.  Returns 0, or -1.
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_spread_double(const int64_t n_modes[3], int64_t M, double *x, double *y,
+                                    double *z, cuDoubleComplex *c, double eps,
+                                    double upsampling, cuDoubleComplex *f) {
+  cufinufft_opts opts;
+  cufinufft_default_opts(&opts);
+  int which = 0;
+  if (cudaGetDevice(&which) == cudaSuccess && which > 0)
+    opts.gpu_device_id = which;
+  if (upsampling != 0.)
+    opts.upsampfac = upsampling;
+  int64_t modes[3] = {n_modes[0], n_modes[1], n_modes[2]};
+  cufinufft_plan q = nullptr;
+  int ret = cufinufft_makeplan(1, 3, modes, +1, 1, eps, &q, &opts);
+  if (ret > 1 || !q)
+    return -1;
+  ret = cufinufft_setpts(q, M, x, y, z, 0, nullptr, nullptr, nullptr);
+  if (ret <= 1)
+    ret = cufinufft_execute(q, c, f);
+  cufinufft_destroy(q);
+  return ret <= 1 ? 0 : -1;
 }
 
 __attribute__((visibility("default")))

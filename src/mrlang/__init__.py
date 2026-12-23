@@ -19,7 +19,7 @@ no compiler.  A composition whose form is not in the shipped catalog runs as
 a sequence of the kernels of its factors, and its plan says so.
 """
 
-from . import design, nets, priors
+from . import design, nets, priors, trains
 from ._adam import adam
 from ._algebra import (
     Identity,
@@ -33,9 +33,10 @@ from ._algebra import (
 from ._apply import MissingKernel
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
+from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
-from ._encodings import Sense
+from ._encodings import FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._linop import (
     FFT,
@@ -72,17 +73,23 @@ from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
 from ._unrolled import Unrolled
+from ._wave import Wave, wave_psf
 
 __all__ = [
     "LinearOperator",
     "Sampled",
+    "Segmented",
+    "Wave",
+    "wave_psf",
     "Sense",
+    "FieldCorrected",
     "Circulant",
     "priors",
     "nets",
     "Denoiser",
     "Unrolled",
     "design",
+    "trains",
     "concatenate",
     "stack",
     "hstack",
@@ -118,6 +125,7 @@ __all__ = [
     "cg",
     "admm",
     "adam",
+    "compass",
     "fista",
     "nmapg",
     "ISTBlock",

@@ -56,13 +56,25 @@ extern "C" cufftResult cufftDestroy(cufftHandle plan)
 	return f ? f(plan) : CUFFT_SETUP_FAILED;
 }
 
-/* The function made from the samples in double precision needs FINUFFT's
- * spreading, which this library does not carry: mrlang makes the octet's
- * function from the eight sets (bartorch_octet_create). */
-extern "C" int bartorch_finufft_spread_double(const int64_t*, int64_t, double*, double*, double*,
-		cufftDoubleComplex*, double, double, cufftDoubleComplex*)
+/* The function made from the samples in double precision needs cuFINUFFT's
+ * double-precision transform, which is in the NUFFT module and not in this
+ * library: mrlang hands its entry over (mrlang_cuda_nufft_spread_double), and
+ * until it does the octet's function is made from the eight sets
+ * (bartorch_octet_create). */
+typedef int (*spread_fn)(const int64_t*, int64_t, double*, double*, double*,
+		cufftDoubleComplex*, double, double, cufftDoubleComplex*);
+
+static spread_fn spread_double = nullptr;
+
+extern "C" __attribute__((visibility("default"))) void mrlang_cuda_paired_set_spread(void* entry)
 {
-	return 1;
+	spread_double = (spread_fn)entry;
+}
+
+extern "C" int bartorch_finufft_spread_double(const int64_t* modes, int64_t M, double* x, double* y, double* z,
+		cufftDoubleComplex* c, double eps, double upsampling, cufftDoubleComplex* f)
+{
+	return (nullptr == spread_double) ? 1 : spread_double(modes, M, x, y, z, c, eps, upsampling, f);
 }
 
 /* The shortest length the octet kernels were compiled for that is at least

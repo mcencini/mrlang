@@ -181,6 +181,10 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
         getattr(lib, pre + "destroy").restype = None
+        take = getattr(lib, pre + "take", None)  # absent from older builds
+        if take is not None:
+            take.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            take.restype = ctypes.c_int
         getattr(lib, pre + "apply").argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,
@@ -266,8 +270,14 @@ def design_library() -> ctypes.CDLL | None:
             signatures = {
                 "pns": [ctypes.c_int, p, p, n, n, d, p],
                 "pns_adjoint": [ctypes.c_int, p, p, p, n, n, d, p],
-                "sweep": [p, n, p, ctypes.c_int, p, p, n, p, p, p],
+                "sweep": [p, n, p, p, ctypes.c_int, p, p, n, p, p, p],
                 "bands": [p, n, d, p, n, p, p, p, p],
+                "curve": [p, n, p, n, p, p, p, p],
+                "lobe": [p, p, ctypes.c_int, p, p, p, p],
+                "lobes": [p, p, ctypes.c_int, p, p, p, p],
+                "diffusion": [p, ctypes.c_int, p, p, p, p],
+                "root_flip": [p, n, p, n, d, n, p, p],
+                "remez": [p, n, p, p, p, n, ctypes.c_int, ctypes.c_int],
             }
             for name, argtypes in signatures.items():
                 fn = getattr(lib, f"mrlang_cpu_design_{name}")
@@ -403,6 +413,21 @@ def pulse_library(kind: str) -> ctypes.CDLL | None:
     return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
 
 
+def sampled_library(kind: str) -> ctypes.CDLL | None:
+    """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
+    return _module("sampled", kind, [ctypes.c_void_p])
+
+
+def trains_library() -> ctypes.CDLL | None:
+    """Refocusing trains (runtime/trains.h), on the host only."""
+    return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
+
+
+def rules_library() -> ctypes.CDLL | None:
+    """The rules that decide (runtime/common/rules.h), on the host."""
+    return _module("rules", "cpu", [ctypes.c_void_p, ctypes.c_void_p])
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool, so one pool serves both
     and torch.set_num_threads governs it: through GNU's entry point on Linux,
@@ -499,7 +524,47 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
         fused = _line_kernel(text, fn)
         if fused is not None:
             return fused
+    # On the CPU the same generated kernels run as panels of lines
+    # (lines_cpu_*.so), for the zero-filled convolution only: measured
+    # faster there in 3-D, slower for a product at the image's own size.
+    if kind == "cpu" and not double and "{corner}" in text:
+        fused = _panel_kernel(text, fn)
+        if fused is not None:
+            return fused
     return fn
+
+
+@functools.cache
+def cpu_lines():
+    """lines_cpu_<level>.so (tools/build_lines.py --host), or None."""
+    path = _file("lines", "cpu")
+    if not path.is_file() or os.environ.get("MRLANG_LINES_CPU") == "0":
+        return None
+    runtime("cpu")  # its transform and its threads
+    return ctypes.CDLL(str(path))
+
+
+def _panel_kernel(text: str, plain):
+    """The line kernel of a form with the host as its target, where one was
+    built: the plain kernel's arguments, and 1 or 4 where it does not take
+    the product (a pass not written for the host), when the plain one runs."""
+    lib = cpu_lines()
+    fused = None if lib is None else getattr(lib, symbol(text, True), None)
+    if fused is None:
+        return None
+    fused.restype = ctypes.c_int
+
+    def run(*args) -> None:
+        code = fused(*args)
+        if code in (1, 4) and plain is not None:
+            LINE_CALLS["plain"] += 1
+            return plain(*args)
+        LINE_CALLS["fused"] += 1
+        if code:
+            raise RuntimeError(f"mrlang line kernel failed with code {code}")
+
+    run.fused = True
+    return run
 
 
 @functools.cache
@@ -507,6 +572,9 @@ def lines():
     """lines_cuda.so: forms written by the compiler as fused line-transform
     kernels (tools/build_lines.py), or None where it was not built."""
     path = pathlib.Path(__file__).parent / "_kernels" / "lines_cuda.so"
+    # Another build of the same kernels, for comparisons on a card
+    # (tools/build_lines.py --dx: cuFFTDx as the transform).
+    path = pathlib.Path(os.environ.get("MRLANG_LINES_LIBRARY", path))
     if not path.is_file():
         return None
     lib = ctypes.CDLL(str(path))
@@ -537,12 +605,47 @@ def release_scratch(device=None) -> int:
 
 def line_length(need: int) -> int:
     """The shortest length the line kernels transform that is at least
-    ``need``, or 0: 2^k or 3 2^k (runtime/cuda/lines/transform.h), up to the
-    768 whose tile of four lines fits a block's shared memory."""
+    ``need``, or 0: an odd number up to 25 times 2^k with k at least 2
+    (runtime/cuda/lines/transform.h), up to the 768 whose tile of four lines
+    fits a block's shared memory.  Among them the lengths with the smallest
+    odd part are the faster ones, so a length is taken only if no 2^k or
+    3 2^k lies within an eighth above what is needed."""
     if lines() is None:
         return 0
     fits = [p << k for k in range(2, 10) for p in (1, 3) if need <= p << k <= 768]
+    if fits and min(fits) * 8 <= need * 9:
+        return min(fits)
+    fits += [
+        p << k for k in range(2, 10) for p in (5, 9, 15, 25) if need <= p << k <= 768
+    ]
     return min(fits, default=0)
+
+
+#: How often a line kernel ran, and how often it handed over to the plain
+#: kernel instead (a length it does not take, a launch the card refused).
+LINE_CALLS = {"fused": 0, "plain": 0}
+
+
+def tune_lines(**settings: int) -> dict[str, int]:
+    """Set what a card may want different in the line kernels, without a
+    rebuild, and return what was there: ``threads`` to a block (a multiple
+    of 32), ``strided`` and ``inner``, the lines to a block along outer axes
+    and along the innermost one (0 for the default, else 1 to 16), and
+    ``bare``, the passes without their transforms (wrong answers; for timing
+    the loads and stores alone)."""
+    lib = lines()
+    if lib is None:
+        raise RuntimeError("no line kernels here (lines_cuda.so)")
+    lib.mrlang_lines_tune.restype = ctypes.c_int
+    was = {}
+    for i, name in enumerate(("threads", "strided", "inner", "bare")):
+        if name in settings:
+            was[name] = lib.mrlang_lines_tune(i, int(settings.pop(name)))
+            if was[name] < 0:
+                raise ValueError(f"line kernels do not take this {name}")
+    if settings:
+        raise TypeError(f"unknown settings: {sorted(settings)}")
+    return was
 
 
 def _line_kernel(text: str, plain):
@@ -562,7 +665,9 @@ def _line_kernel(text: str, plain):
         # 1: a length the transform does not take; 4: a launch the card
         # refused.  Nothing but scratch was written: the plain kernel runs.
         if code in (1, 4) and plain is not None:
+            LINE_CALLS["plain"] += 1
             return plain(*args)
+        LINE_CALLS["fused"] += 1
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
 

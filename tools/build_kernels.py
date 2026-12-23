@@ -17,6 +17,8 @@ tensors below only fix ranks and which weight dimensions broadcast.
 from __future__ import annotations
 
 import argparse
+import functools
+import operator
 import pathlib
 import sys
 import time
@@ -26,13 +28,22 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
+from mrlang import _encodings  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
     build_library,
     build_runtime,
     host_target,
 )
-from mrlang._epg import CAPACITIES, DERIVATIVES, POOL_CAPACITIES, epg_form  # noqa: E402
+from mrlang._epg import (
+    CAPACITIES,
+    DERIVATIVES,
+    POOL_CAPACITIES,
+    POOL_KERNELS,
+    epg_form,
+)
+
+# noqa: E402
 from mrlang._linop import form  # noqa: E402
 
 
@@ -120,6 +131,18 @@ def catalog() -> list[mr.LinearOperator]:
                                 shape,
                                 axis=axis,
                                 packed=True,
+                            )
+                        )
+                        # Kept only at some places, through a table of them.
+                        add(
+                            mr.Mix(
+                                make(n * (n + 1) // 2, 1),
+                                shape,
+                                axis=axis,
+                                packed=True,
+                                places=torch.zeros(
+                                    shape[axis + 1 :], dtype=torch.int32
+                                ),
                             )
                         )
         # Wavelet steps (so any transform at least runs step by step), and
@@ -236,6 +259,16 @@ def catalog() -> list[mr.LinearOperator]:
                     if maps is not None:
                         C = mr.Coils(maps, (2, *small))
                         ops.append(C.H @ N @ C)
+                        # Simultaneous slices of a non-Cartesian scan
+                        # (mr.Sense(maps, traj=, slice_phase=)): maps per
+                        # slice, a function per pair of slices.
+                        Cs = mr.Coils(c(2, 2, *small), (2, *small))
+                        ops.append(Cs.H @ N @ Cs)
+                        # Segments along the readout (mr.Segmented): the
+                        # image times each segment's weights goes in, and
+                        # their conjugate sum comes out, in the same kernel.
+                        X = mr.Multiply(c(2, *small), small)
+                        ops.append(X.H @ C.H @ N @ C @ X)
                     # The same on the doubled grid.
                     big = (4,) * ndim
                     full = (*lead, *big)
@@ -272,6 +305,21 @@ def catalog() -> list[mr.LinearOperator]:
                     ops.append(N)
                     if maps is not None:
                         ops.append(C.H @ N @ C)
+                    # Both with the function kept only where the samples
+                    # reach, read through a table of places (bartorch's
+                    # compress_psf): a set, and the image's own grid.
+                    W = mr.Mix(
+                        make(3, 1),
+                        shape,
+                        axis=len(lead) - 1,
+                        storage=storage,
+                        packed=True,
+                        places=torch.zeros(small, dtype=torch.int32),
+                    )
+                    for N in (phased(W, shape, ndim), F.H @ W @ F):
+                        ops.append(N)
+                        if maps is not None:
+                            ops.append(C.H @ N @ C)
     # A set's ramps alone, so that a product the catalog does not hold whole
     # (two Toeplitz operators in a row) still runs, factor by factor.
     from mrlang._nufft import _Ramp
@@ -299,6 +347,14 @@ def catalog() -> list[mr.LinearOperator]:
                 for maps in (None, torch.bfloat16):
                     C = mr.Coils(c(2, *small), small, storage=maps)
                     ops.append(C.H @ Nb @ C)
+                # Items with a function each, side by side under one coil
+                # loop (mrlang._encodings._items_normal).
+                if not transfer.is_complex() and ndim > 1:
+                    Ki = mr.Diagonal(r(2, *small), (2, 2, *small), storage=storage)
+                    Ni = phased(Ki, (2, 2, *small), ndim)
+                    for maps in (None, torch.bfloat16):
+                        Ci = mr.Coils(c(2, *small), (2, *small), storage=maps)
+                        ops.append(Ci.H @ Ni @ Ci)
                 # A stack of stars or spirals decoupled along z: every
                 # slice through the same 2-D function (mr.Sense finds it).
                 if ndim == 2:
@@ -308,6 +364,95 @@ def catalog() -> list[mr.LinearOperator]:
                     for maps in (None, torch.bfloat16):
                         C = mr.Coils(c(*stack), stack[1:], storage=maps)
                         ops.append(C.H @ Ns @ C)
+    # Several sets of maps (mr.Sense(..., sets=True)): a matrix per voxel
+    # from the sets to the coils before the transform; with a phase per set
+    # (simultaneous multislice) the sets are added after it.
+    for ndim in (2, 3):
+        small = (2,) * ndim
+        for mask in (None, r(*small)):
+            A = mr.Sense(c(2, 2, *small), mask=mask, sets=True)
+            ops.extend([A, A.H, A.N])
+            A = _encodings._slices(c(2, 2, *small), (2, *small), mask, c(2, *small))
+            ops.extend([A, A.H, A.N])
+            # The sets with a basis: image (sets, coefficients, *spatial).
+            for basis in (r(2, 2), c(2, 2)):
+                A = mr.Sense(
+                    c(2, 2, *small),
+                    mask=mask if mask is None else r(2, *small),
+                    sets=True,
+                    basis=basis,
+                )
+                ops.extend([A, A.H, A.N])
+        # Their matrix alone, in front of a NUFFT with a basis.
+        M = mr.Mix(c(2, 2, *small), (2, 2, *small), axis=0)
+        ops.extend([M, M.H])
+        # Segments along the readout of a Cartesian scan (mr.Segmented):
+        # the image times each segment's weights in front of the same.
+        X = mr.Multiply(c(2, *small), small)
+        for mask in (None, r(*small)):
+            A = _encodings._slices(c(2, 1, *small), (2, *small), mask, c(2, *small))
+            ops.extend([A @ X, X.H @ A.H, X.H @ A.N @ X])
+        M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
+        for storage in (None, torch.bfloat16):
+            K = mr.Diagonal(r(*small), (2, *small), storage=storage)
+            ops.append(M.H @ phased(K, (2, *small), ndim) @ M)
+    # Items and a subspace under one mask (mr.Sense(maps, mask=...,
+    # basis=(B, None))): the image as (coefficients, items, *spatial), one
+    # coil loop, and in the normal a matrix per item and per sample.
+    for ndim in (2, 3):
+        small = (2,) * ndim
+        for make in (r, c):
+            A = mr.Sense(
+                c(2, *small), (2, 2, *small), mask=r(2, 2, *small), basis=make(2, 2)
+            )
+            ops.extend([A, A.H, A.N])
+    # Wave encoding (mr.Wave): readout zero-filled and transformed, the
+    # point-spread function, the phase encodes transformed, the pattern;
+    # with a temporal basis (wave shuffling).  Forward, adjoint and normal.
+    for ndim in (2, 3):
+        encodes = (2,) * (ndim - 1)
+        for centred in (True, False):
+            for mask in (None, r(*encodes, 4)):
+                for basis in (None, c(2, 2)):
+                    if basis is not None and (mask is None or not centred):
+                        continue
+                    W = mr.Wave(
+                        c(2, *encodes, 2),
+                        4,
+                        c(*encodes, 4),
+                        mask=mask if basis is None else r(2, *encodes, 4),
+                        basis=basis,
+                        centred=centred,
+                    )
+                    ops.extend([W, W.H, W.N])
+                    if basis is None:
+                        # Segments along the readout in the same coil loop
+                        # (mr.Segmented over mr.Wave).
+                        S = mr.Segmented(W, c(2, 4), c(2, *encodes, 2), form="basis")
+                        # Without the reshape that drops the unit axis.
+                        S = functools.reduce(operator.matmul, S._factors()[1:])
+                        ops.extend([S, S.H, S.N])
+    # Wave with the acquired phase encodes given as positions: the chain in
+    # front of the gather, and the normal with one function on the grid.
+    for ndim in (2, 3):
+        encodes = (2,) * (ndim - 1)
+        for centred in (True, False):
+            # A basis whose function on the grid is not real.
+            turned = torch.tensor([[1, 1j], [1, 1]], dtype=torch.complex64)
+            for basis in (None, r(2, 2), turned):
+                if basis is not None and not centred:
+                    continue
+                lead = () if basis is None else (2,)
+                W = mr.Wave(
+                    c(2, *encodes, 2),
+                    4,
+                    c(*encodes, 4),
+                    positions=torch.zeros(*lead, 2, ndim - 1, dtype=torch.long),
+                    basis=basis,
+                    centred=centred,
+                )
+                chain = functools.reduce(operator.matmul, W._factors()[1:])
+                ops.extend([chain, chain.H, W.N])
     # The same on the doubled grid, as someone would write it by hand: pad,
     # FFT, transfer function, inverse FFT, crop.
     for ndim in (2, 3):
@@ -422,10 +567,16 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
     complex states, samples or basis coefficients; on a card also how many
     orders are kept in registers."""
     out = []
-    classes = [(group, sets) for group, sets in DERIVATIVES.items() if group != "pools"]
-    for pools in ("pools2", "pools1+semisolid", "pools2+semisolid"):
-        for group in (pools, pools + "+formed"):
-            classes.append((group, DERIVATIVES["pools"]))
+    classes = [
+        (group, sets) for group, sets in DERIVATIVES.items() if "pools" not in group
+    ]
+    for effects, held in POOL_KERNELS.items():
+        for pools in held:
+            forms = (
+                (effects, "+formed") if pools < "pools3" and not effects else (effects,)
+            )
+            for more in forms:
+                classes.append((pools + more, DERIVATIVES["pools" + effects]))
     for group, sets in classes:
         sizes = POOL_CAPACITIES if group.startswith("pools") else CAPACITIES
         sizes = (0,) if kind == "cpu" else sizes

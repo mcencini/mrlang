@@ -30,7 +30,10 @@ constexpr int LANES = 8;
 constexpr int LANES = 4;
 #endif
 using Lanes = float __attribute__((vector_size(4 * LANES)));
-using Ints = int32_t __attribute__((vector_size(4 * LANES)));
+/// 32-bit integers, of the type a comparison of `Lanes` has: Clang makes it of
+/// `long` on Windows, elsewhere it is of `int`.
+using Ints = decltype(Lanes{} < Lanes{});
+static_assert(sizeof(Lanes{}[0]) == 4 && sizeof(Ints) == sizeof(Lanes));
 
 /// The sum of the lanes, by halves: a sum lane after lane waits for each one.
 MRLANG_HD float sum_(const Lanes &x) {
@@ -157,6 +160,12 @@ template <class N> MRLANG_HD Complex<N> operator*(N a, Complex<N> b) {
 template <class N> MRLANG_HD Complex<N> conj(Complex<N> a) { return {a.re, -a.im}; }
 /// The real part of conj(a) b.
 template <class N> MRLANG_HD N dot(Complex<N> a, Complex<N> b) { return a.re * b.re + a.im * b.im; }
+
+/// One where x < y, else zero.
+MRLANG_HD float below_(float x, float y) { return x < y ? 1.0f : 0.0f; }
+#ifndef __CUDACC__
+MRLANG_HD Lanes below_(Lanes x, float y) { return x < y ? x - x + 1.0f : x - x; }
+#endif
 
 /// The same plain value in every lane, with no derivative.
 template <class N> MRLANG_HD N constant(float v) {

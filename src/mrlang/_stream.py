@@ -28,6 +28,7 @@ import contextlib
 import contextvars
 import ctypes
 import dataclasses
+import functools
 import gc
 import math
 import os
@@ -48,6 +49,7 @@ from ._linop import (
     Pad,
     _Adjoint,
     _Compose,
+    bare,
 )
 
 RECHECK = 0.25  # seconds a plan stands before free memory is read again
@@ -165,7 +167,7 @@ def reserve(like: torch.Tensor, vectors: float):
 
 def release(op: LinearOperator) -> None:
     """Drop the staging buffers and slab operators ``op`` keeps on the device."""
-    split = op.__dict__.get("_split_plan")
+    split = op._kept.get("split")
     if split is not None:
         split.cache.clear()
 
@@ -356,6 +358,7 @@ def _restrict(f: LinearOperator, present: bool):
         return True, lambda n, take, f=f: _clone(
             f,
             weights=_here(take, f.weights),
+            places=None if f.places is None else _here(take, f.places),
             ishape=(n, *f.ishape[1:]),
             oshape=(n, *f.oshape[1:]),
         )
@@ -384,7 +387,8 @@ class Split:
     summed: bool
     cache: dict = dataclasses.field(default_factory=dict)
 
-    @property
+    # Both are asked for whenever a plan is made, which every solve does.
+    @functools.cached_property
     def per_entry(self) -> int:
         """Elements of the largest array a slab of one entry passes through."""
         sizes = []
@@ -396,6 +400,7 @@ class Split:
                 sizes.append(math.prod(f.oshape[1:]))
         return max(sizes, default=1)
 
+    @functools.cached_property
     def weights(self) -> list[torch.Tensor]:
         """The weights that are sliced with the slab."""
         seen: list[torch.Tensor] = []
@@ -412,9 +417,10 @@ class Split:
 
 
 def find_split(op: LinearOperator) -> Split | None:
-    if "_split_plan" in op.__dict__:
-        return op.__dict__["_split_plan"]
-    order = list(reversed(op._factors()))  # order of application
+    if "split" in op._kept:
+        return op._kept["split"]
+    # In order of application; the split is kept, so not ``op`` itself.
+    order = [bare(f) if f is op else f for f in reversed(op._factors())]
     found = None
     for start, present in _starts(order):
         builders, state, stop = [], present, start
@@ -441,7 +447,7 @@ def find_split(op: LinearOperator) -> Split | None:
                 order[:start], core, builders, order[stop:], count, present, not state
             )
             break
-    op.__dict__["_split_plan"] = found
+    op._kept["split"] = found
     return found
 
 
@@ -501,7 +507,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         now = time.monotonic()
         if kept is not None and now - kept[0] < RECHECK:
             return kept[1]
-    host = [w for w in split.weights() if w.device != device]
+    host = [w for w in split.weights if w.device != device]
     input_on_host = input_device != device and split.sliced
     free = solve.free if solve is not None else free_memory(device)
     state = solve.state if solve is not None else 0
@@ -531,13 +537,13 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     made = {}
     for f in split.core:
         f = f.op if isinstance(f, _Adjoint) else f
-        made[id(f)] = getattr(f, "_inflated_bytes", 0)
+        made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
     each += sum(made.values())
     if solve is None and each * split.count > budget:
-        # Before memory is called short: an operator the user dropped keeps
-        # its weights until Python's collector runs, because it and what it
-        # caches (adjoint, normal, plans) refer to each other.  Run it now,
-        # so that such memory is never the reason for slabs or streaming.
+        # Before memory is called short: an operator goes when it is dropped,
+        # but one in a reference cycle of the user's own (a module, a closure)
+        # keeps its weights until Python's collector runs.  Run it now, so
+        # that such memory is never the reason for slabs or streaming.
         freed = gc.collect()
         if device.type == "cuda":
             # And the scratch volumes the line kernels keep between calls.

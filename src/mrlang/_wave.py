@@ -1,0 +1,232 @@
+"""Wave-CAIPI encoding.
+
+Ported from bartorch ``src/bartorch/linop/_mri.py`` (``WaveSense``,
+``_wave_psf``, ``_wave_phase_per_cm``), itself BART's ``src/wave.c`` and
+``wavepsf``.  bartorch needs a kernel of its own for the chain
+(``_WaveNative``); here it is a product of operators the compiler already
+has, and the kernels are generated from it::
+
+    Sampling . FFT(phase encodes) . Diagonal(psf) . FFT(readout) . Resize . Coils
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+
+import torch
+
+from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, Resize, Sampling
+
+#: The gyromagnetic ratio of hydrogen, in Hz per Gauss, as BART's ``wavepsf`` has it.
+_LARMOR = 4257.56
+
+
+def _fftc1(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
+    """The centred unitary transform of a vector of even length."""
+    fn = torch.fft.ifft if inverse else torch.fft.fft
+    return torch.fft.fftshift(fn(torch.fft.ifftshift(x), norm="ortho"))
+
+
+def _wave_phase_per_cm(
+    readout, cycles, max_grad, max_slew, adc, cosine, delay=0.0, scale=1.0
+) -> torch.Tensor:
+    """Phase per cm along an oversampled readout of a sine or cosine gradient wave.
+
+    BART's ``wavepsf``: the wave on a 10 us raster over ``adc`` milliseconds,
+    as strong as the amplitude and the slew allow, its phase integrated with
+    the trapezoid rule from the pre-phase that centres the sine, and resampled
+    to ``readout`` points by zero-filling its centred spectrum.
+
+    ``scale`` multiplies the phase and ``delay``, in milliseconds, moves it
+    later in time: a linear phase on its spectrum, so a delay need not fall on
+    the raster.  At their defaults the function is BART's.
+    """
+    dt = 1e-5
+    points = int(round(adc * 1e-3 / dt))
+    w = 2 * math.pi * cycles / (points * dt)
+    amp = max_grad if max_slew >= w * max_grad else max_slew / w
+
+    t = torch.arange(points, dtype=torch.float64) * dt
+    g = amp * (torch.cos(w * t) if cosine else torch.sin(w * t))
+    before = torch.cumsum(g, 0) - g
+    phase = 2 * math.pi * _LARMOR * ((before + g / 2) * dt - amp / w)
+
+    spectrum = _fftc1(phase.to(torch.complex128))
+    if delay:
+        frequency = (torch.arange(points, dtype=torch.float64) - points // 2) / (
+            points * dt
+        )
+        spectrum = spectrum * torch.exp(-2j * math.pi * frequency * (delay * 1e-3))
+    start = abs(readout // 2 - points // 2)
+    if readout >= points:
+        resized = torch.zeros(readout, dtype=torch.complex128)
+        resized[start : start + points] = spectrum
+    else:
+        resized = spectrum[start : start + readout]
+    return scale * _fftc1(resized, inverse=True).real * math.sqrt(readout / points)
+
+
+def _per_axis(value, n: int, what: str) -> tuple[float, ...]:
+    """One value for each of ``n`` phase-encode axes, ``(z, y)`` or ``(y,)``."""
+    values = (
+        tuple(float(v) for v in value)
+        if isinstance(value, tuple | list)
+        else (float(value),) * n
+    )
+    if len(values) != n:
+        raise ValueError(f"{what} has {len(values)} values for {n} phase-encode axes")
+    return values
+
+
+def wave_psf(
+    readout: int,
+    encodes: Sequence[int],
+    max_grad: float,
+    max_slew: float,
+    cycles: int,
+    adc: float,
+    resolution,
+    offset=0.0,
+    delay=0.0,
+    scale=1.0,
+) -> torch.Tensor:
+    """The wave point-spread function over ``(*encodes, readout)``.
+
+    A sine wave drives y and, in 3-D, a cosine wave drives z; each axis
+    contributes ``exp(-i phase_per_cm * location)``, with a location in cm
+    measured from the middle voxel and shifted by ``offset``.  ``max_grad``
+    in G/cm, ``max_slew`` in G/cm/s, ``adc`` in ms, ``resolution`` in cm;
+    ``delay`` (ms) and ``scale`` are each axis's gradient delay and
+    amplitude error.
+    """
+    encodes = tuple(int(n) for n in encodes)
+    resolutions = _per_axis(resolution, len(encodes), "resolution")
+    offsets = _per_axis(offset, len(encodes), "offset")
+    delays = _per_axis(delay, len(encodes), "delay")
+    scales = _per_axis(scale, len(encodes), "scale")
+
+    out = torch.ones((*encodes, readout), dtype=torch.complex128)
+    for axis, (n, step, shift) in enumerate(
+        zip(encodes, resolutions, offsets, strict=True)
+    ):
+        cosine = len(encodes) == 2 and axis == 0
+        ppcm = _wave_phase_per_cm(
+            readout, cycles, max_grad, max_slew, adc, cosine, delays[axis], scales[axis]
+        )
+        location = step * (torch.arange(n, dtype=torch.float64) - n // 2) - shift
+        shape = [1] * len(encodes) + [readout]
+        shape[axis] = n
+        out = out * torch.exp(-1j * location[:, None] * ppcm[None, :]).reshape(shape)
+    return out.to(torch.complex64)
+
+
+def Wave(  # noqa: N802
+    maps: torch.Tensor,
+    readout: int,
+    psf: torch.Tensor | None = None,
+    *,
+    mask: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    weights: torch.Tensor | None = None,
+    basis: torch.Tensor | None = None,
+    centred: bool = True,
+    storage: torch.dtype | None = None,
+    **wave,
+) -> LinearOperator:
+    """Wave-CAIPI encoding: image to every coil's oversampled k-space.
+
+    ``Sampling(mask) @ [Mix(basis) @] FFT(phase encodes) @ Diagonal(psf) @
+    FFT(readout) @ Resize @ Coils(maps)``: the readout is zero-filled about
+    its centre to ``readout`` points and transformed, the point-spread
+    function of the wave gradients multiplies it in the hybrid space, and
+    the phase encodes are transformed.
+
+    Parameters
+    ----------
+    maps : tensor ``(coils, [z,] y, x)``
+    readout : int
+        Oversampled readout length (BART's ``wx``), at least ``x``.
+    psf : tensor ``([z,] y, readout)``, optional
+        Point-spread function.  Without it, give the gradient wave as for
+        ``wave_psf``: ``max_grad``, ``max_slew``, ``cycles``, ``adc``,
+        ``resolution`` and optionally ``offset``, ``delay``, ``scale``.
+    mask : tensor broadcasting over ``([frames,] [z,] y, readout)``, optional
+    positions : integer tensor ``([frames,] shots, 1 or 2)``, optional
+        Instead of a mask: the phase encodes that were acquired, each a
+        whole oversampled readout (``-1`` pads), as ``mr.Sense(...,
+        positions=...)`` and bartorch's ``_WaveNative`` take them.  The
+        samples are then ``(coils, [frames,] shots, readout)``.
+    weights : tensor over the shots, optional
+        With positions.
+    basis : tensor ``(coefficients, frames)``, optional
+        Temporal basis (wave shuffling): the image is then
+        ``(coefficients, [z,] y, x)`` and the samples have frames.
+    centred : bool
+        Centred transforms.  They are unitary either way, as every FFT of
+        mrlang (BART's ``wave`` is uncentred and unnormalised, ``wshfl``
+        centred).
+    """
+    if maps.dim() not in (3, 4):
+        raise ValueError(
+            f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
+        )
+    coils, spatial = maps.shape[0], tuple(maps.shape[1:])
+    readout = int(readout)
+    if readout < spatial[-1]:
+        raise ValueError(
+            f"an oversampled readout of {readout} is shorter than "
+            f"the image's {spatial[-1]}"
+        )
+    over = (*spatial[:-1], readout)
+    if psf is None:
+        missing = [
+            k
+            for k in ("max_grad", "max_slew", "cycles", "adc", "resolution")
+            if k not in wave
+        ]
+        if missing:
+            raise ValueError(
+                f"give psf, or the gradient wave: {', '.join(missing)} missing"
+            )
+        psf = wave_psf(readout, spatial[:-1], **wave).to(maps.device)
+    elif wave:
+        raise ValueError(
+            "psf is the point-spread function the gradient wave would make; "
+            "give one or the other"
+        )
+    psf = torch.broadcast_to(psf, over).to(torch.complex64).contiguous()
+    lead = () if basis is None else (int(basis.shape[0]),)
+    image = (*lead, *spatial)
+    C = Coils(maps, image, storage=storage)
+    full = (coils, *lead, *over)
+    rank = len(full)
+    A = (
+        FFT(full, axes=range(rank - len(over), rank - 1), centred=centred)
+        @ Diagonal(psf, full)
+        @ FFT(full, axes=rank - 1, centred=centred)
+        @ Resize(full, C.oshape)
+        @ C
+    )
+    if positions is not None:
+        if mask is not None:
+            raise ValueError("give a mask or positions, not both")
+        from ._sampled import Sampled
+
+        S = Sampled(
+            torch.as_tensor(positions).to(maps.device),
+            full,
+            ndim=len(over),
+            weights=weights,
+            basis=basis,
+        )
+        return S @ A
+    if weights is not None:
+        raise ValueError("weights go with positions")
+    if basis is not None:
+        if basis.dim() != 2:
+            raise ValueError(
+                f"a basis is (coefficients, frames), not {tuple(basis.shape)}"
+            )
+        A = Mix(basis.T, full, axis=1) @ A
+    return A if mask is None else Sampling(mask, A.oshape) @ A
