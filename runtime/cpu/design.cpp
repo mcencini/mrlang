@@ -207,6 +207,29 @@ static const char *read_eddies(const double *settings, Lobe *lobe) {
   return nullptr;
 }
 
+/// The parts of a lobe that have moments of their own: how many (up to 4),
+/// then for each its start, its end and its time zero (s, on the lobe's time
+/// axis) and its moments of order 0, 1, 2 (NaN for one that is free).
+static const char *read_parts(const double *asked, Lobe *lobe) {
+  lobe->parts = static_cast<int>(asked[0]);
+  if (lobe->parts < 0 || lobe->parts > 4)
+    return "moments are asked over four parts of a lobe at most";
+  for (int w = 0; w < lobe->parts; ++w) {
+    const double *const one = asked + 1 + 6 * w;
+    Lobe::Part &part = lobe->part[w];
+    part.from = one[0];
+    part.to = one[1];
+    part.zero = one[2];
+    for (int order = 0; order < 3; ++order) {
+      part.has[order] = !std::isnan(one[3 + order]);
+      part.moment[order] = part.has[order] ? one[3 + order] : 0.0;
+    }
+    if (!(part.to > part.from) || !std::isfinite(part.zero))
+      return "a part of a lobe ends after it starts";
+  }
+  return nullptr;
+}
+
 /// The shortest lobe with the `moments` of order 0, 1, 2 (T/m s^(order + 1);
 /// NaN for one that is free).  `settings` holds the raster (s), the gradient
 /// and slew limits (T/m, T/m/s), the amplitudes before and after the lobe
@@ -216,9 +239,7 @@ static const char *read_eddies(const double *settings, Lobe *lobe) {
 /// of samples the lobe is to have exactly (0 for the shortest), then how many
 /// eddy-current time constants are nulled (up to 3) and the constants (s),
 /// and whether the nerve model is held by cuts (1) or by the slew rule (0),
-/// then how many parts of the lobe have moments of their own (up to 4) and
-/// for each its start, its end and its time zero (s, on the lobe's time
-/// axis) and its moments of order 0, 1, 2 (NaN for one that is free).
+/// then the parts of the lobe that have moments of their own (read_parts).
 /// `nerve_kind` is -1 for no nerve model.  On success `*result` holds the
 /// waveform in its x column, of `*samples` rows, for mrlang_cpu_design_take,
 /// and `*iterations` the solver's steps over all the durations tried.
@@ -248,22 +269,8 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
     return "a lobe has between 1 and 200000 samples";
   if (const char *wrong = read_eddies(settings + 11, &lobe))
     return wrong;
-  lobe.parts = static_cast<int>(settings[16]);
-  if (lobe.parts < 0 || lobe.parts > 4)
-    return "moments are asked over four parts of a lobe at most";
-  for (int w = 0; w < lobe.parts; ++w) {
-    const double *const asked = settings + 17 + 6 * w;
-    Lobe::Part &part = lobe.part[w];
-    part.from = asked[0];
-    part.to = asked[1];
-    part.zero = asked[2];
-    for (int order = 0; order < 3; ++order) {
-      part.has[order] = !std::isnan(asked[3 + order]);
-      part.moment[order] = part.has[order] ? asked[3 + order] : 0.0;
-    }
-    if (!(part.to > part.from) || !std::isfinite(part.zero))
-      return "a part of a lobe ends after it starts";
-  }
+  if (const char *wrong = read_parts(settings + 16, &lobe))
+    return wrong;
   if (std::fabs(lobe.start) > lobe.max_grad || std::fabs(lobe.end) > lobe.max_grad)
     return "the amplitudes before and after the lobe must be within the gradient limit";
   if (nerve_kind < -1 || nerve_kind > NerveModel::CHRONAXIE || lobe.axis < -1 || lobe.axis > 2)
@@ -304,7 +311,8 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
 /// limits (T/m, T/m/s), whether time is counted from the end (1) or the start
 /// (0), the nerve target, the solves per duration and the steps per solve;
 /// `axes` holds, for x, y and z, the amplitude before and after the block
-/// (T/m) and the moments of order 0, 1, 2 (NaN for one that is free).
+/// (T/m), the moments of order 0, 1, 2 (NaN for one that is free) and the
+/// parts of its lobe with moments of their own (read_parts): 30 numbers.
 /// `*result` holds the block, of `*samples` rows with a column per axis, for
 /// mrlang_cpu_design_take.
 MRLANG_EXPORT const char *mrlang_cpu_design_lobes(const double *settings, const double *axes,
@@ -324,7 +332,7 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobes(const double *settings, const 
   Lobe lobes[3];
   for (int axis = 0; axis < 3; ++axis) {
     Lobe &lobe = lobes[axis];
-    const double *const asked = axes + 5 * axis;
+    const double *const asked = axes + 30 * axis;
     lobe.dt = settings[0];
     lobe.max_grad = settings[1];
     lobe.max_slew = settings[2];
@@ -343,6 +351,8 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobes(const double *settings, const 
       lobe.has[order] = !std::isnan(asked[2 + order]);
       lobe.moment[order] = lobe.has[order] ? asked[2 + order] : 0.0;
     }
+    if (const char *wrong = read_parts(asked + 5, &lobe))
+      return wrong;
   }
   try {
     const FlushSubnormals flush;

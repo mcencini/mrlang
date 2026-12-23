@@ -3193,6 +3193,89 @@ def test_lobes_held_together_between_amplitudes_and_with_an_idle_axis():
         mr.design.lobes([(1e-5, 0.0, 0.0, 0.0), (), ()], **limits)
 
 
+# Blocks whose axes have moments over parts of them: the moments of each
+# axis, its parts, and the fewest samples for which the block exists without
+# a nerve model and under the chronaxie model at 0.9 (linear and cone
+# programs, the latter by Clarabel outside of the tests).
+PARTED_BLOCKS = {
+    "one axis encodes a velocity, then spoils": (
+        [(3e-5,), (4e-6,), (-2e-5,)],
+        [[(0.0, 2.5e-3, (0.0, 11.74e-9))], [], []],
+        (335, 394),
+    ),
+    "flow compensated at two echoes, and a bipolar axis": (
+        [(None,), (0.0,), (1e-5,)],
+        [
+            [(0.0, 2e-3, (5e-6, 0.0), 2e-3), (0.0, 4e-3, (1e-5, 0.0), 4e-3)],
+            [(0.0, 1.5e-3, (1e-5,))],
+            [],
+        ],
+        (400, 422),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", PARTED_BLOCKS)
+@pytest.mark.parametrize(
+    "model", [None, EXAMPLE, CHRONAXIE], ids=["free", "safe", "chronaxie"]
+)
+def test_lobes_with_moments_over_parts_of_their_axes(name, model):
+    wanted, parts, (free, held) = PARTED_BLOCKS[name]
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    block = mr.design.lobes(wanted, parts=parts, pns_model=model, **limits)
+    n = len(block)
+    at = (torch.arange(n, dtype=torch.float64) + 0.5) * DT
+    for axis in range(3):
+        g = block[:, axis]
+        asked = [(0, n, wanted[axis], 0.0)]
+        for part in parts[axis]:
+            part = mr.design.Part(*part)
+            asked.append(
+                (round(part.start / DT), round(part.end / DT), part.moments, part.zero)
+            )
+        for first, last, moments, zero in asked:
+            for order, moment in enumerate(moments):
+                if moment is None:
+                    continue
+                weights = (at[first:last] - zero) ** order * DT
+                size = float(weights.abs() @ g[first:last].abs())
+                assert abs(float(weights @ g[first:last]) - moment) < 1e-11 * size
+    assert float(block.abs().max()) <= 40e-3
+    ends = torch.zeros(1, 3, dtype=block.dtype)
+    assert float(torch.cat([ends, block, ends]).diff(dim=0).abs().max()) <= 200.0 * DT
+    if model is None:
+        assert n == free
+    elif model is EXAMPLE:
+        # SAFE lets these blocks be as short as the limits do.
+        assert n == free
+        assert float(mr.design.pns(block, model, DT).norm(dim=-1).max()) <= 0.9
+    else:
+        assert held <= n <= held + held // 100
+        assert 0.89 < float(mr.design.pns(block, model, DT).norm(dim=-1).max()) <= 0.9
+
+
+def test_what_lobes_refuse_of_parts():
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    wanted = [(1e-5,), (), ()]
+    with pytest.raises(ValueError, match="three lists"):
+        mr.design.lobes(wanted, parts=[[], []], **limits)
+    with pytest.raises(ValueError, match="on the raster"):
+        mr.design.lobes(wanted, parts=[[(0.0, 1.0001e-3, (1e-5,))], [], []], **limits)
+    # A part the nerve model leaves no room for: no block, with cuts or without.
+    part = [[(0.0, 1.5e-3, (0.0, 11.74e-9))], [], []]
+    for hold in ("cuts", "slew"):
+        with pytest.raises(ValueError, match="no (block|lobe)"):
+            mr.design.lobes(
+                wanted, parts=part, pns_model=CHRONAXIE, pns_hold=hold, **limits
+            )
+    # An axis with parts alone is played.
+    alone = mr.design.lobes(
+        [(), (), ()], parts=[[], [(0.0, 1e-3, (1e-5,))], []], **limits
+    )
+    assert float(alone[:100, 1].sum()) * DT == pytest.approx(1e-5, rel=1e-11)
+    assert float(alone[:, [0, 2]].abs().max()) == 0.0
+
+
 def test_eddy_currents_left_by_a_waveform():
     # A rectangle: a step up at its start and one down at its end.
     dt, amplitude, constant = 10e-6, 0.03, 2e-3

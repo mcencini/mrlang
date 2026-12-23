@@ -1250,6 +1250,33 @@ def eddy_residual(
     return steps @ decay.T
 
 
+def _parts(parts, dt: float, origin: str) -> list[float]:
+    """Parts of a lobe as the library reads them: how many, then for each of
+    four its start, end and time zero and its three moments (NaN: free)."""
+    parts = list(parts)
+    if len(parts) > 4:
+        raise ValueError("moments are asked over four parts of a lobe at most")
+    windows = [float(len(parts))]
+    for part in parts:
+        part = Part(*part)
+        inside = [None if m is None else float(m) for m in part.moments]
+        if len(inside) > 3 or not inside:
+            raise ValueError("the moments of a part are of order 0, 1 and 2")
+        edges = (float(part.start), float(part.end))
+        if any(abs(t / dt - round(t / dt)) > 1e-6 for t in edges):
+            raise ValueError("a part starts and ends on the raster")
+        late = origin == "end"
+        if not edges[0] < edges[1] or (edges[1] > 0.0 if late else edges[0] < 0.0):
+            raise ValueError(
+                "a part ends after it starts, at times from the lobe's start "
+                'or, with origin="end", before its end'
+            )
+        inside += [None] * (3 - len(inside))
+        windows += [*edges, float(part.zero)]
+        windows += [math.nan if m is None else m for m in inside]
+    return windows + [0.0] * (25 - len(windows))
+
+
 def lobe(
     moments: Sequence[float | None],
     *,
@@ -1360,25 +1387,6 @@ def lobe(
         raise ValueError("a lobe has between 1 and 200000 samples")
     kind, coefficients = (-1, None) if pns_model is None else _coefficients(pns_model)
     rounds, cuts = _hold(pns_hold)
-    windows = []
-    for part in parts:
-        part = Part(*part)
-        inside = [None if m is None else float(m) for m in part.moments]
-        if len(inside) > 3 or not inside:
-            raise ValueError("the moments of a part are of order 0, 1 and 2")
-        edges = (float(part.start), float(part.end))
-        if any(abs(t / dt - round(t / dt)) > 1e-6 for t in edges):
-            raise ValueError("a part starts and ends on the raster")
-        if not edges[0] < edges[1] or (edges[1] > 0.0) == (origin == "end"):
-            raise ValueError(
-                "a part ends after it starts, at times from the lobe's start "
-                'or, with origin="end", before its end'
-            )
-        inside += [None] * (3 - len(inside))
-        windows += [*edges, float(part.zero)]
-        windows += [math.nan if m is None else m for m in inside]
-    if len(parts) > 4:
-        raise ValueError("moments are asked over four parts of a lobe at most")
     settings = (ctypes.c_double * 41)(
         float(dt),
         float(max_grad),
@@ -1393,8 +1401,7 @@ def lobe(
         0.0 if samples is None else float(int(samples)),
         *_eddies(eddy_nulled),
         cuts,
-        float(len(parts)),
-        *windows,
+        *_parts(parts, dt, origin),
     )
     wanted = (ctypes.c_double * 3)(*(math.nan if m is None else m for m in asked))
     result, samples, steps = ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_int64()
@@ -1428,6 +1435,7 @@ def lobes(
     pns_model=None,
     pns_limit: float = 0.9,
     pns_hold: str = "cuts",
+    parts: Sequence[Sequence[Part]] = ((), (), ()),
     dtype: torch.dtype = torch.float64,
 ) -> torch.Tensor:
     """Lobes on the three axes that end together.
@@ -1464,6 +1472,9 @@ def lobes(
         and where the three together are over the limit all are held lower
         by the ratio and designed again; quicker, and up to 60 % longer.
 
+    parts : three lists of :class:`Part`
+        Per axis, moments over parts of its lobe, as for :func:`lobe`.
+
     Returns
     -------
     tensor ``(samples, 3)``, in T/m.
@@ -1476,6 +1487,9 @@ def lobes(
     start, end = _per_axis(start, "start"), _per_axis(end, "end")
     if len(rows) != 3:
         raise ValueError("the moments are one row per axis: three rows")
+    parts = [list(axis) for axis in parts]
+    if len(parts) != 3:
+        raise ValueError("the parts are one list per axis: three lists")
     limits = dict(max_grad=max_grad, max_slew=max_slew, dt=dt, origin=origin)
     if origin not in ("start", "end"):
         raise ValueError('time is counted from the block\'s "start" or its "end"')
@@ -1487,6 +1501,7 @@ def lobes(
                 raise ValueError("the moments are of order 0, 1 and 2")
             wanted = [math.nan if m is None else float(m) for m in rows[axis]]
             asked += [start[axis], end[axis], *wanted, *[math.nan] * (3 - len(wanted))]
+            asked += _parts(parts[axis], dt, origin)
         kind, coefficients = _coefficients(pns_model)
         settings = (ctypes.c_double * 7)(
             float(dt),
@@ -1502,7 +1517,7 @@ def lobes(
         _check(
             lib.mrlang_cpu_design_lobes(
                 settings,
-                (ctypes.c_double * 15)(*asked),
+                (ctypes.c_double * 90)(*asked),
                 kind,
                 coefficients,
                 ctypes.byref(result),
@@ -1524,6 +1539,7 @@ def lobes(
                 rows[axis],
                 start=start[axis],
                 end=end[axis],
+                parts=parts[axis],
                 axis=axis if pns_model is not None else None,
                 **limits,
                 **nerve,
@@ -1535,6 +1551,7 @@ def lobes(
         block = torch.zeros(length, 3, dtype=torch.float64)
         for axis in range(3):
             asked = start[axis] != 0.0 or end[axis] != 0.0 or len(shortest[axis]) > 0
+            asked = asked or bool(parts[axis])
             if len(shortest[axis]) == length:
                 block[:, axis] = shortest[axis]
             elif asked:
