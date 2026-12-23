@@ -104,7 +104,10 @@ for threads in (1, 4):
                         if isinstance(w, torch.Tensor)
                         else [ctypes.c_int64(w)]
                     )
-                call = lambda: fn(*_memref(x), *args, *_memref(y))
+
+                def call(fn=fn, args=args, y=y):
+                    return fn(*_memref(x), *args, *_memref(y))
+
                 assert call() == 0
                 want = op(x)
                 err = float((y - want).norm() / want.norm())
