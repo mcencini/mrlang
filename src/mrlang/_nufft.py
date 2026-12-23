@@ -466,7 +466,8 @@ _FUNCTIONS: dict = {}
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
 #: Slots a streamed function crosses through; None: two while a slot is
-#: within a sixteenth of the budget, else one.  bartorch has one (its second
+#: within an eighth of the budget (a sixteenth left the pairs at 256^3 with
+#: one under 8 GB: 166 against 119 ms for 0.6 GiB), else one.  bartorch has one (its second
 #: cost 6 % of the memory for 6 % of the time there, d44b5d3c5); on the A40
 #: at rank 4 one slot was 17 % slower at 192^3 and 40 % at 256^3 for 14 to
 #: 16 % of the memory, since every crossing then waits for the unit before.
@@ -483,7 +484,7 @@ def _slots(host: torch.Tensor, device: torch.device) -> int:
     if s.budget is not None:
         budget = min(budget, s.budget)
     slot = host[0].numel() * host.element_size()
-    return 2 if slot <= budget // 16 else 1
+    return 2 if slot <= budget // 8 else 1
 
 
 #: The number of axes folded while a function is made; None: from memory.
