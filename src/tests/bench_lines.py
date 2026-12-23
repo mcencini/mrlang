@@ -42,11 +42,20 @@ from mrlang import _runtime
 parser = argparse.ArgumentParser()
 parser.add_argument("--quick", action="store_true")
 parser.add_argument("--sweep", action="store_true")
-parser.add_argument("--coils", type=int, default=4)
+parser.add_argument(
+    "--passes", action="store_true", help="time the kernel pass by pass"
+)
+parser.add_argument(
+    "--large", action="store_true", help="256^3 only (2 coils unless --coils)"
+)
+parser.add_argument("--only", type=int, nargs=3, help="one size")
+parser.add_argument("--coils", type=int, default=None)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
 parser.add_argument("--child", type=int, nargs=3, help=argparse.SUPPRESS)
 args = parser.parse_args()
+if args.coils is None:
+    args.coils = 2 if args.large else 4
 
 if args.cpu:
     device = torch.device("cpu")
@@ -70,6 +79,10 @@ if args.child:
     sizes = [tuple(args.child)]
 elif args.cpu:
     sizes = [(24, 24, 24)]
+elif args.large:
+    sizes = [(256, 256, 256)]
+elif args.only:
+    sizes = [tuple(args.only)]
 elif not args.quick:
     sizes += [(128, 128, 128), (128, 160, 192), (160, 160, 160), (192, 192, 192)]
 report = []
@@ -145,7 +158,10 @@ for shape in sizes:
         continue
     # The same kernels with cuFFTDx inside, where a comparison build exists
     # for this size's zero-filled length.
-    length = {(128, 128, 128): 256, (192, 192, 192): 384}.get(shape)
+    length = {64: 128, 128: 256, 192: 384, 256: 512}.get(
+        shape[0] if len(set(shape)) == 1 else 0
+    )
+
     built = pathlib.Path(__file__).resolve().parents[2] / "bench" / "lines_dx"
     library = built / f"lines_dx{length}_cuda.so"
     if length and library.is_file() and device.type == "cuda":
@@ -170,16 +186,35 @@ for shape in sizes:
         _runtime.tune_lines(bare=1)
         rows["bare"] = dict(zip(("ms", "min", "max"), timed(lines_op, x), strict=False))
         _runtime.tune_lines(bare=0)
+        if args.passes:
+            # The kernel stopped after each pass in turn: what each adds,
+            # with its transform and without (answers are wrong; timing).
+            rows["passes"] = {}
+            for bare in (0, 1):
+                _runtime.tune_lines(bare=bare)
+                took = []
+                for upto in (1, 2, 3, 4, 5):
+                    _runtime.tune_lines(upto=upto)
+                    took.append(timed(lines_op, x)[0])
+                _runtime.tune_lines(upto=0)
+                rows["passes"]["bare" if bare else "whole"] = took
+                steps = [took[0]] + [b - a for a, b in zip(took, took[1:], strict=False)]
+                print(
+                    f"  passes {'bare ' if bare else 'whole'} z in, y in, x, y back, z back:",
+                    " ".join(f"{t:7.2f}" for t in steps),
+                    "ms",
+                )
+            _runtime.tune_lines(bare=0)
         if args.sweep:
             best = {}
-            for threads in (128, 256, 512):
+            for threads in (64, 96, 128, 192, 256):
                 for strided in (4, 8, 16):
                     for inner in (1, 2, 4, 8, 16):
                         _runtime.tune_lines(
                             threads=threads, strided=strided, inner=inner
                         )
                         best[(threads, strided, inner)] = timed(lines_op, x)[0]
-            _runtime.tune_lines(threads=256, strided=0, inner=0)
+            _runtime.tune_lines(threads=0, strided=0, inner=0)
             order = sorted(best, key=best.get)
             rows["sweep"] = {str(k): best[k] for k in order}
             print("  line kernels by (threads, lines along outer axes, lines along x):")

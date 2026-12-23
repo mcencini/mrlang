@@ -3168,3 +3168,19 @@ def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
     # 2-D keeps the sets there.
     flat = mr.NUFFT(traj[:, 1:], shape[1:]).N
     assert "zero-filled" not in flat.plan()
+
+
+def test_compiled_solver_over_the_cpu_line_kernels():
+    """The 3-D Toeplitz normal runs through a wrapped kernel on the CPU; the
+    compiled loop calls it back instead of asking for its address (found on
+    the RTX 4060 with the line kernels forced on)."""
+    g = torch.Generator().manual_seed(5)
+    n = 12
+    maps = torch.randn(3, n, n, n, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(4000, 3, generator=g) - 0.5) * n
+    x = torch.randn(n, n, n, dtype=torch.complex64, generator=g)
+    got, want = (
+        mr.cg(mr.Sense(maps, traj=traj, toeplitz=how).N, x, lam=0.1, iters=8)
+        for how in (True, "sets")
+    )
+    assert rel(got, want) < 1e-4
