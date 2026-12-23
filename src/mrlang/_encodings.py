@@ -124,7 +124,12 @@ def Sense(  # noqa: N802
     image_shape = tuple(image_shape)
     if image_shape[-len(spatial) :] != spatial:
         raise ValueError(f"maps over {spatial} do not cover an image of {image_shape}")
-    if basis is not None and image_shape != (basis.shape[0], *spatial):
+    # With a mask, axes between the coefficients and the grid are items
+    # (see ``_over_axes``): the basis acts along the first axis.
+    between = (
+        basis is not None and mask is not None and image_shape[:1] == (basis.shape[0],)
+    )
+    if basis is not None and image_shape != (basis.shape[0], *spatial) and not between:
         raise ValueError(
             f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)}, "  # noqa: E501
             f"not {image_shape}"
@@ -180,6 +185,16 @@ def Sense(  # noqa: N802
     return A if mask is None else Sampling(mask, A.oshape) @ A
 
 
+#: Whether a mask over items and frames makes one operator for all the
+#: items (one coil loop, one normal kernel) or an operator per item.  None:
+#: together in 2-D only.  Measured on 4 CPU cores, 5 items, 6 frames, 3
+#: coefficients, the normal: 16^2 0.17 ms together against 0.39 ms item by
+#: item, 192^2 with 8 coils 32 against 34 ms; in 3-D, 48x64x64 with 8 coils,
+#: 229 against 183 ms (all the items make a larger working set).  Not
+#: measured on a card.
+_ITEMS_TOGETHER: bool | None = None
+
+
 def _over_axes(
     maps, image_shape, mask, traj, weights, bases, storage, positions, nufft
 ):  # noqa: E501
@@ -227,6 +242,38 @@ def _over_axes(
         a = a.permute(*items, *kept, *rest)
         return a.reshape(count, *((frames,) if kept else ()), *a.shape[n:])
 
+    if (
+        mask is not None
+        and kept
+        and items
+        and (len(spatial) < 3 if _ITEMS_TOGETHER is None else _ITEMS_TOGETHER)
+    ):
+        # A mask over items and frames: one operator for all the items, the
+        # image laid (coefficients, items, *spatial), so the coils are
+        # looped once and the normal is one kernel whose matrix is per item
+        # and per sample (bartorch keeps a kernel per item, `_item_vector`;
+        # here the items are an axis of one function).
+        rest = tuple(range(n, mask.dim()))
+        table = mask.permute(*kept, *items, *rest)
+        table = table.reshape(frames, count, *spatial)
+        together = (B.shape[0], count, *spatial)
+        inner = Sense(maps, together, mask=table, basis=B, storage=storage)
+        order = (*kept, *items, *range(n, len(shape)))
+        P = Permute(shape, order)
+        lay = Reshape(together, P.oshape) @ P
+        E = inner @ lay
+        coils = E.oshape[0]
+        laid = (coils, *(sizes[j] for j in kept), *(sizes[j] for j in items), *spatial)
+        back = [0] * n
+        for place, j in enumerate((*kept, *items)):
+            back[j] = 1 + place
+        out = (0, *back, *range(n + 1, len(laid)))
+        whole = Permute(laid, out) @ Reshape(laid, E.oshape) @ E
+        # What is done to the samples after the mask only moves them, so the
+        # normal is the inner one, mask and basis collapsed, between the
+        # two layouts of the image.
+        whole._N = lay.H @ inner.N @ lay
+        return whole
     if weights is not None:
         target = sampling.shape[:-1] if mask is None else sampling.shape
         weights = per_item(weights.expand(target))
