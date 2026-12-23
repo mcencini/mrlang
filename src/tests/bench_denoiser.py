@@ -315,6 +315,40 @@ def learned():
             show(f"{n}^3 from the host, DRUNet, once", lambda: D(x, 0.03), warm=1)
 
 
+def wcrr():
+    """A training step through WCRR: loss and gradients of its gradient."""
+    from mrlang._wcrr import _Job
+
+    n = 192 if CARD else 64
+    for home in ("cpu", DEVICE) if CARD else ("cpu",):
+        x = (0.1 * torch.randn(n, n, n, dtype=torch.complex64)).to(home)
+        for what, learned, asked in (
+            ("image", False, True),
+            ("weights", True, False),
+            ("image and weights", True, True),
+        ):
+            net = mr.nets.WCRR.pretrained().to(DEVICE).requires_grad_(learned)
+            prior = mr.priors.SmoothPrior(net, 0.01, 0.03, device=DEVICE)
+            y = x.clone().requires_grad_(asked)
+
+            def whole(y):
+                job = _Job(net, y[None], 0.03, False, True, 1.0, DEVICE)
+                given = *net._levels(net.beta, 0.03), *net._weights()
+                return 0.01 * job.whole(y[None], *given)[1][0]
+
+            def step(f):
+                f(y).abs().square().sum().backward()
+
+            name = f"{n}^3 on {home}, WCRR, forward and back to the {what}"
+            show(f"{name}, by planes", lambda: step(prior.gradient), warm=1)
+            try:
+                show(f"{name}, all at once", lambda: step(whole), warm=1)
+            except torch.OutOfMemoryError:
+                print(f"{name}, all at once: does not fit", flush=True)
+            if CARD:
+                torch.cuda.empty_cache()
+
+
 if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name() if CARD else "CPU")
     chosen = sys.argv[1:]
@@ -328,7 +362,7 @@ if __name__ == "__main__":
             whole = torch.cuda.get_device_properties(0).total_memory
             torch.cuda.set_per_process_memory_fraction(min(room / whole, 1.0))
         print(f"as with {room / 2**30:.0f} GiB")
-    chosen = chosen or ["steps", "nets", "volume", "train", "learned"]
+    chosen = chosen or ["steps", "nets", "volume", "train", "learned", "wcrr"]
     for part in chosen:
         print(f"--- {part}", flush=True)
         start = time.perf_counter()

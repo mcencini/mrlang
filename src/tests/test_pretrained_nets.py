@@ -6,6 +6,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
+import torch.autograd.forward_ad as fwAD
 from mrlang import _wcrr
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
@@ -111,10 +112,45 @@ RAMP = (1.089067, 0.2647873)
 
 
 def recorded_whole(net, x, sigma):
-    """With PyTorch's convolutions of the whole volume, as for a gradient."""
-    y = x.clone().requires_grad_()
-    energy, g = net.both(y, sigma)
-    return energy.detach(), g.detach()
+    """With PyTorch's convolutions of the whole volume."""
+    with torch.no_grad():
+        return all_at_once(net, x, sigma)
+
+
+def all_at_once(net, x, sigma, dtype=torch.float32):
+    given = [*net._levels(x, sigma), *net._weights()]
+    beta, scale, *weights = (v.to(dtype) for v in given)
+    return net._all_at_once(x.to(dtype), beta, scale, weights, True, True)
+
+
+def exactly(net, x, sigma):
+    return all_at_once(net, x, sigma, torch.float64)
+
+
+def same_derivatives(got, want):
+    for a, b in zip(got, want, strict=True):
+        assert a.device == b.device
+        assert rel(a, b) < (5e-3 if a.dim() == 0 else ROUNDING)  # beta: mostly cancels
+
+
+def noise(net, shape, sigma):
+    """An image that filters to nothing near a corner of the potentials: there the
+    derivatives jump, and the last digit of a voxel decides."""
+    device = net.beta.device
+    for seed in range(100):
+        torch.manual_seed(seed)
+        x = 0.3 * torch.randn(shape, device=device)
+        with torch.no_grad():
+            beta, scale = net._levels(x, sigma)
+            nearest = min(
+                float(((t * k).abs() - 1).abs().min())
+                for w in net._oriented([w.double() for w in net._weights()])
+                for t in [net._forth(x.double(), w) * scale.double()]
+                for k in (1.0, beta.double())
+            )
+        if nearest > 3e-6:
+            return x
+    raise AssertionError("no such image")
 
 
 #: Where noise saturates the potentials, their small gradient is the difference of two
@@ -198,6 +234,120 @@ def test_a_prior_in_parts_is_the_same(monkeypatch):
         monkeypatch.setattr(prior.net, "planes", lambda *_, n=together: n)
         value2, g2 = prior._both(x)
         assert rel(g2, g) < ROUNDING and rel(value2, value) < ROUNDING
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("asked", ["energy", "gradient", "both"])
+@pytest.mark.parametrize("together", [1, 5, 40])
+@pytest.mark.parametrize("compiled", [True, False])
+def test_training_wcrr_a_few_planes_at_a_time(
+    device, asked, together, compiled, monkeypatch
+):
+    """The derivatives of the image, the noise level and every weight."""
+    net = mr.nets.WCRR.pretrained().to(device).requires_grad_()
+    if not compiled:
+        monkeypatch.setattr(net, "_compiled", lambda x: False)
+    monkeypatch.setattr(net, "planes", lambda *_: together)
+    x = noise(net, (2, 2, 10, 5, 6), torch.tensor([0.03, 0.07]))
+    other = torch.randn_like(x)
+
+    def grads(f):
+        y, sigma = x.clone().requires_grad_(), torch.tensor([0.03, 0.07])
+        energy, g = f(net, y, sigma.requires_grad_())
+        loss = 0.0
+        if asked != "gradient":
+            loss = loss + energy[0] - 0.5 * energy[1]
+        if asked != "energy":
+            loss = loss + (g * other).sum()
+        return torch.autograd.grad(loss, [y, sigma, *net.parameters()])
+
+    def by_planes(net, y, sigma):
+        return net.by_planes(y, sigma, asked != "gradient", asked != "energy")
+
+    same_derivatives(grads(by_planes), grads(exactly))
+
+
+@pytest.mark.parametrize("needs", ["x", "sigma", "weights"])
+def test_only_what_is_asked_for_is_differentiated(needs, monkeypatch):
+    net = mr.nets.WCRR.pretrained().requires_grad_(needs == "weights")
+    monkeypatch.setattr(net, "planes", lambda *_: 3)
+    x = noise(net, (1, 2, 7, 6, 5), 0.05).requires_grad_(needs == "x")
+    sigma = torch.tensor(0.05, requires_grad=needs == "sigma")
+    given = {"x": [x], "sigma": [sigma], "weights": list(net.parameters())}[needs]
+    g = torch.autograd.grad(net.gradient(x, sigma).square().sum(), given)
+    want = exactly(net, x, sigma)[1].square().sum()
+    same_derivatives(g, torch.autograd.grad(want, given))
+
+
+def test_training_wcrr_with_wider_filters(monkeypatch):
+    torch.manual_seed(0)
+    net = mr.nets.WCRR((2, 3, 5), kernel=5, rotations=False)
+    x = noise(net, (1, 2, 12, 9, 10), 0.03)
+    want = exactly(net, x, 0.03)[1].square().sum()
+    want = torch.autograd.grad(want, list(net.parameters()))
+    for together in (1, 5, 12):
+        monkeypatch.setattr(net, "planes", lambda *_, n=together: n)
+        got = net.gradient(x, 0.03).square().sum()
+        same_derivatives(torch.autograd.grad(got, list(net.parameters())), want)
+
+
+def test_second_derivatives_and_forward_mode_of_wcrr():
+    net = mr.nets.WCRR.pretrained().requires_grad_()
+    x, t, w = 0.1 * torch.randn(3, 1, 2, 7, 6, 5)
+
+    def twice(f):
+        y = x.clone().requires_grad_()
+        g = f(net, y, 0.05)[1]
+        (h,) = torch.autograd.grad((g * g * w).sum(), y, create_graph=True)
+        return torch.autograd.grad(h.square().sum(), [y, *net.parameters()])
+
+    for a, b in zip(twice(type(net).both), twice(all_at_once), strict=True):
+        assert rel(a, b) < 1e-4
+    with fwAD.dual_level():
+        g = net.gradient(fwAD.make_dual(x, t), 0.05)
+        moved = fwAD.unpack_dual(g).tangent
+    y = x.clone().requires_grad_()  # the Hessian is symmetric
+    (h,) = torch.autograd.grad((net.gradient(y, 0.05) * t).sum(), y)
+    assert rel(moved.detach(), h) < 1e-4
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_prior_is_trained_from_where_the_image_is(device):
+    net = mr.nets.WCRR.pretrained().requires_grad_()
+    weight, sigma = torch.tensor(0.5), torch.tensor(0.04)
+    given = [weight.requires_grad_(), sigma.requires_grad_(), *net.parameters()]
+    prior = mr.priors.SmoothPrior(net, weight, sigma, scale=2.0, device=device)
+    x = 2 * noise(net, (2, 2, 11, 5, 6), 0.04).cpu()
+    x = torch.complex(x[:, 0], x[:, 1]).requires_grad_()
+    other = torch.randn_like(x.detach())
+
+    def loss(f):
+        return (f(x) * other.conj()).real.sum() + prior(x)
+
+    def whole(v):
+        near = torch.stack([v.real, v.imag], 1).to(device) / 2
+        g = 2 * exactly(net, near, sigma)[1]
+        return weight * torch.complex(g[:, 0], g[:, 1]).cpu()
+
+    g = prior.gradient(x)
+    assert g.device == x.device and rel(g.detach(), whole(x).detach()) < ROUNDING
+    got = torch.autograd.grad(loss(prior.gradient), [x, *given])
+    same_derivatives(got, torch.autograd.grad(loss(whole), [x, *given]))
+
+
+@CUDA
+def test_memory_of_training_does_not_grow_with_the_volume():
+    net = mr.nets.WCRR.pretrained().requires_grad_()
+    prior = mr.priors.SmoothPrior(net, 0.5, 0.04, device="cuda")
+    peaks = []
+    for depth in (64, 64, 128):  # the first one loads libraries
+        x = torch.randn(depth, 192, 192, dtype=torch.complex64)
+        torch.cuda.empty_cache()
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        prior.gradient(x).abs().square().sum().backward()
+        peaks.append(torch.cuda.max_memory_allocated() - before)
+    assert peaks[2] <= 1.02 * peaks[1] and peaks[2] < 400 << 20
 
 
 def test_few_planes_even_with_much_memory():

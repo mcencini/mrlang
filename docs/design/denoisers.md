@@ -112,7 +112,8 @@ Free memory is a limit, not a target.
   A filter needs one plane above and one below, so each keeps the last two planes it was
   given until the next ones come. Nothing is computed twice, as slabs with an overlap
   would. For planes of 192^2, eight go through together. The answer does not depend on
-  how many do. Only where derivatives are recorded is the whole volume in memory.
+  how many do. Training goes through it in the
+  same way, see below.
   On the card this is 103 MiB for 192^3, whatever the depth. On the CPU its kernel (`runtime/potential.h`) takes 0.65 s for 96^3 and
   the process 321 MiB at most; with PyTorch's convolutions it was 1.9 s and 685 MiB
   (4 threads, AVX-512).
@@ -159,6 +160,24 @@ One pass, from Python and from a graph: UNet 32^3 6.8 and 1.7 ms, 64^3 9.1 and 7
 2-D UNet 256^2 6.6 and 2.0 ms; DRUNet 64^3 28.5 and 28.1 ms. A graph takes about 20 MiB
 more than the pass. For small patches fusing costs time in Python (6.8 against 4.6 ms for
 32^3), which a graph hides.
+
+### Training through WCRR
+
+Only the image is kept for the derivatives, as in `CheckpointFunction` of
+mri2qmap-bartorch (`models/nn.py`), but the volume is not made again as it does. WCRR's
+gradient is `W^T phi(W x)`, `W` the filters. For a cotangent `g` its derivatives, of the
+image, `beta`, the scales and the filters, are those of the number
+
+    sum over voxels of  phi(W x) * (W g)
+
+which is a sum over parts of the volume. A part needs three planes above and below, of
+`x` and `g` (`_Pull` in `_wcrr.py`). The derivatives match float64 to 5e-5 or better.
+Where a potential turns flat its second derivative jumps, so the last digit of a voxel
+may count there; the tests avoid such images.
+
+On the CPU, 96^3, 4 threads: 4.2 s and 0.65 GB for the process at most; all at once with
+PyTorch's own derivatives 4.9 s and 2.0 GB. A second derivative or forward mode still
+takes the whole volume at once.
 
 ## Limits
 
