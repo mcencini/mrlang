@@ -388,7 +388,8 @@ g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6,
 peak = mr.design.pns(g, model, 10e-6).norm(dim=-1).max()   # 1 is the limit
 g = mr.design.refine(k, g, max_grad=40e-3, max_slew=150.0, dt=10e-6,
                      pns_model=model, forbidden_bands=bands)  # shorter
-readout = mr.design.align_adc(k, g, bandwidth=250e3)   # .gradient .start .dwell .samples .k
+readout = mr.design.align_adc(k, g, bandwidth=250e3,    # .gradient .start .dwell .samples .k
+                              fov=0.22)                # warns if samples lie over 1/fov apart
 flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)   # area, M1 = 0
 block = mr.design.lobes([(1e-5, 0.0), (4e-6,), (-2e-5,)],            # (samples, 3): three
                         max_grad=40e-3, max_slew=150.0)              # axes ending together

@@ -182,10 +182,12 @@ readout = mr.design.align_adc(
     dead_time=10e-6,              # the earliest the ADC may start
     section=None,                 # (first, last) samples of the path; the whole path
     adc_raster=100e-9, dt=10e-6,
+    fov=0.22,                     # warn where samples lie over 1 / fov apart
 )
 readout.gradient                  # the waveform, played slower by readout.stretch
 readout.start, readout.dwell, readout.samples   # the ADC
 readout.k                         # where each ADC sample is taken, cycles per metre
+readout.spacing                   # the farthest two neighbouring samples lie apart
 ```
 
 It finds when the waveform is at the section's first and last sample, picks
@@ -227,6 +229,12 @@ What it cannot promise:
   design with `max_grad <= 1 / (fov * GAMMA * dwell)` (pypulseqpp's
   `max_speed`): at 250 kHz and 36 mT/m the samples of the example are
   6.1 cycles per metre apart, more than the 4.5 of a 22 cm field of view.
+  `align_adc` does not do this for the caller (Matteo, 2026-12-23: "Only
+  warn").  Given `fov=` (one number, or one per axis of the path) it warns
+  where neighbouring samples lie farther apart than the field of view
+  allows, says by how much and names that gradient limit, and returns the
+  same readout as without `fov`.  `Readout.spacing` is the number itself,
+  for a check that a warning cannot slip past.
 
 ## Lobes with given moments
 

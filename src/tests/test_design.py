@@ -558,6 +558,49 @@ def test_the_adc_window_covers_the_whole_path():
     assert worst_nerve_response(slower) <= 0.9 * 1.01
 
 
+def test_samples_too_far_apart_for_the_field_of_view_are_warned_of():
+    import warnings
+
+    k = spiral()
+    g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=200.0, dt=DT)
+    plain = mr.design.align_adc(k, g, bandwidth=250e3, dt=DT)
+    # 40 mT/m for 4 us is 6.8 cycles/m; a field of view of 22 cm allows 4.5.
+    assert plain.spacing == pytest.approx(
+        float(torch.diff(plain.k, dim=0).norm(dim=-1).max())
+    )
+    assert plain.spacing > 1 / 0.22
+    assert plain.spacing <= mr.design.GAMMA * 40e-3 * 4e-6 * (1 + 1e-9)
+    with pytest.warns(UserWarning, match=r"1\.\d\d times 1 / fov apart") as caught:
+        warned = mr.design.align_adc(k, g, bandwidth=250e3, dt=DT, fov=0.22)
+    # The remedy it names: 1 / (fov gamma dwell).
+    assert "26.7 mT/m" in str(caught[0].message)
+    # Only a warning: the readout is the same.
+    assert torch.equal(warned.gradient, plain.gradient)
+    assert torch.equal(warned.k, plain.k)
+    assert warned[1:4] == plain[1:4] and warned.spacing == plain.spacing
+    # Samples twice as often are close enough, and so is a waveform designed
+    # under the gradient the warning names.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fine = mr.design.align_adc(k, g, bandwidth=500e3, dt=DT, fov=0.22)
+        assert fine.spacing <= 1 / 0.22
+        slow = mr.design.traj_to_grad(k, max_grad=26.6e-3, max_slew=200.0, dt=DT)
+        assert (
+            mr.design.align_adc(k, slow, bandwidth=250e3, dt=DT, fov=0.22).spacing
+            < 1 / 0.22
+        )
+        # A field of view per axis: a short one along y alone is no reason
+        # to warn where the samples there lie close enough ...
+        mr.design.align_adc(k, g, bandwidth=500e3, dt=DT, fov=(0.22, 0.25))
+    # ... and a long one is.
+    with pytest.warns(UserWarning, match="aliases along its path"):
+        mr.design.align_adc(k, g, bandwidth=500e3, dt=DT, fov=(0.22, 0.6))
+    with pytest.raises(ValueError, match="field of view is positive"):
+        mr.design.align_adc(k, g, bandwidth=250e3, dt=DT, fov=0.0)
+    with pytest.raises(ValueError, match="field of view is positive"):
+        mr.design.align_adc(k, g, bandwidth=250e3, dt=DT, fov=(0.2, 0.2, 0.2))
+
+
 def test_the_adc_waits_for_its_dead_time_on_its_own_raster():
     k = spiral()
     g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=DT)

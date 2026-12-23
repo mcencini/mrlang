@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import warnings
 from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
@@ -1010,6 +1011,9 @@ class Readout(NamedTuple):
     k: torch.Tensor
     #: How much slower than given the waveform is played, 1 or more.
     stretch: float
+    #: The farthest two neighbouring ADC samples lie apart, in cycles per
+    #: metre.  Over ``1 / fov`` the readout aliases along its path.
+    spacing: float = 0.0
 
 
 def adc_dwell(bandwidth: float, adc_raster: float = 100e-9) -> float:
@@ -1035,6 +1039,7 @@ def align_adc(
     section: tuple[int, int] | None = None,
     divisor: int = 1,
     gamma: float = GAMMA,
+    fov: float | Sequence[float] | None = None,
 ) -> Readout:
     """Lay the ADC window of a readout exactly on a section of its path.
 
@@ -1077,11 +1082,17 @@ def align_adc(
     divisor : int
         The number of samples is made a multiple of this where it is chosen
         here.
+    fov : float, or one per axis of the path, optional
+        The field of view in metres.  Given, a warning is raised where two
+        neighbouring ADC samples lie farther apart than ``1 / fov``, which
+        aliases along the readout.  Nothing is changed for it: the waveform
+        and the window are the same with and without ``fov``.
 
     Returns
     -------
     :class:`Readout`: the waveform, the ADC's start, dwell and number of
-    samples, and the position of each sample.
+    samples, the position of each sample, and the farthest two neighbouring
+    samples lie apart (``spacing``, to check without the warning).
 
     Playing a waveform slower keeps its area, and its amplitude and its slew
     fall by the stretch.  Its spectrum moves down by the stretch too: read
@@ -1089,7 +1100,9 @@ def align_adc(
 
     The dwell also sets how far apart neighbouring samples lie.  To keep them
     within ``1 / fov``, design the waveform with ``max_grad`` no larger than
-    ``1 / (fov * gamma * adc_dwell(bandwidth))`` (pypulseqpp's ``max_speed``).
+    ``1 / (fov * gamma * adc_dwell(bandwidth))`` (pypulseqpp's ``max_speed``),
+    or raise the bandwidth.  This function does neither by itself; with
+    ``fov`` it says when it would have been needed.
 
     Where the ADC's start or end is not on the gradient raster, the waveform
     is at the section's first or last sample to within what it moves in a
@@ -1190,7 +1203,27 @@ def align_adc(
     # pypulseqpp's _sample_gradient_trajectory: the middle of each dwell.
     times = begin + (torch.arange(samples, dtype=torch.float64) + 0.5) * dwell
     taken = path[0] + _interp(position, edges, times)[:, : path.shape[1]]
-    return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch)
+    apart = torch.diff(taken, dim=0)
+    spacing = float(apart.norm(dim=-1).max()) if samples > 1 else 0.0
+    if fov is not None:
+        if isinstance(fov, int | float):
+            fov = (float(fov),) * path.shape[1]
+        extent = torch.tensor([float(f) for f in fov], dtype=torch.float64)
+        if extent.shape != (path.shape[1],) or not bool((extent > 0).all()):
+            raise ValueError("the field of view is positive, one or one per axis")
+        # In units of what the field of view allows: 1 is the limit.
+        over = float((apart * extent).norm(dim=-1).max()) if samples > 1 else 0.0
+        if over > 1.0 + 1e-9:
+            allowed = 1.0 / (float(extent.max()) * gamma * dwell)
+            warnings.warn(
+                f"neighbouring ADC samples lie up to {over:.2f} times 1 / fov "
+                f"apart ({spacing:.3g} cycles/m), so the readout aliases along "
+                "its path.  Raise the bandwidth, or design the waveform with "
+                f"max_grad no larger than {allowed * 1e3:.3g} mT/m "
+                "(1 / (fov * gamma * dwell)).  The waveform is returned as it is.",
+                stacklevel=2,
+            )
+    return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch, spacing)
 
 
 def _hold(pns_hold: str) -> tuple[float, float]:
