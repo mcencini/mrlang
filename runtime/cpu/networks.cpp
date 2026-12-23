@@ -1,0 +1,328 @@
+// Steps of a denoising network on the CPU: see ../group_norm.h.
+//
+// PyTorch runs a norm, its scale and shift and the activation as four or more
+// passes, each into a new array.  Here the statistics take one read and the
+// rest one read and one write.  Its convolutions with few channels
+// (../potential.h) read them one after the other; here a voxel's channels are one
+// vector.
+
+#include "../common/lanes.h"
+#include "../group_norm.h"
+#include "../potential.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+using namespace mrlang;
+using namespace mrlang_networks;
+
+namespace {
+
+/// Voxels of a channel, or entries of a group, one thread takes at a time.
+constexpr int64_t BLOCK = 16384;
+
+template <class T> T load(const float *p) {
+  T v;
+  std::memcpy(&v, p, sizeof v);
+  return v;
+}
+template <class T> void store(float *p, T v) { std::memcpy(p, &v, sizeof v); }
+
+float total(float v) { return v; }
+float total(Wide v) {
+  float s = 0;
+  for (int i = 0; i < LANES; ++i)
+    s += v[i];
+  return s;
+}
+
+MRLANG_HD float power_of_two(float n) {
+  const int32_t bits = (static_cast<int32_t>(n) + 127) << 23;
+  return load<float>(reinterpret_cast<const float *>(&bits));
+}
+MRLANG_HD Wide power_of_two(Wide n) {
+  const WideMask bits = (__builtin_convertvector(n, WideMask) + 127) << 23;
+  return reinterpret_cast<Wide>(bits);
+}
+
+/// exp, by the polynomial of Cephes' expf; about 2e-7 relative.
+template <class T> MRLANG_HD T exponential(T x) {
+  x = select(x > 88.f, all<T>(88.f), select(x < -87.f, all<T>(-87.f), x));
+  const float round = 12582912.f; // 1.5 * 2^23: what is added has no fraction left
+  const T n = (x * 1.44269504088896341f + round) - round;
+  x = x - n * 0.693359375f;
+  x = x - n * -2.12194440e-4f;
+  T p = all<T>(1.9875691500e-4f);
+  p = p * x + 1.3981999507e-3f;
+  p = p * x + 8.3334519073e-3f;
+  p = p * x + 4.1665795894e-2f;
+  p = p * x + 1.6666665459e-1f;
+  p = p * x + 5.0000001201e-1f;
+  p = p * x * x + x + 1.f;
+  return p * power_of_two(n);
+}
+
+template <bool Silu, class T> MRLANG_HD T activation(T y) {
+  return Silu ? y / (1.f + exponential<T>(-y)) : y;
+}
+template <bool Silu, class T> MRLANG_HD T slope(T y) {
+  if (!Silu)
+    return all<T>(1.f);
+  const T s = 1.f / (1.f + exponential<T>(-y));
+  return s * (1.f + y * (1.f - s));
+}
+
+/// f(i, T{}) for the entries [0, n): registers first, then one by one.
+template <class F> MRLANG_HD void entries(int64_t n, F f) {
+  int64_t i = 0;
+  for (; i + LANES <= n; i += LANES)
+    f(i, Wide{});
+  for (; i < n; ++i)
+    f(i, float{});
+}
+
+struct Moments {
+  double count = 0, mean = 0, m2 = 0;
+  void merge(const Moments &o) {
+    const double n = count + o.count, delta = o.mean - mean;
+    if (n == 0)
+      return;
+    m2 += o.m2 + delta * delta * count * o.count / n;
+    mean += delta * o.count / n;
+    count = n;
+  }
+};
+
+/// About a value near the mean, so that a large offset costs no digits.
+Moments moments(const float *x, int64_t n) {
+  float near = 0;
+  const int64_t first = std::min<int64_t>(n, 64);
+  for (int64_t i = 0; i < first; ++i)
+    near += x[i] / first;
+  Wide s{}, q{};
+  float s1 = 0, q1 = 0;
+  int64_t i = 0;
+  for (; i + LANES <= n; i += LANES) {
+    const Wide v = load<Wide>(x + i) - near;
+    s += v;
+    q += v * v;
+  }
+  for (; i < n; ++i) {
+    const float v = x[i] - near;
+    s1 += v;
+    q1 += v * v;
+  }
+  const double sum = double(total(s)) + s1, squares = double(total(q)) + q1;
+  return {double(n), near + sum / n, squares - sum * sum / n};
+}
+
+struct Shape {
+  int64_t items, channels, voxels, groups;
+  int64_t rows() const { return items * channels; }
+  int64_t per_group() const { return channels / groups; }
+  int64_t group(int64_t row) const {
+    return row / channels * groups + row % channels / per_group();
+  }
+};
+
+void statistics(const float *x, const Shape &n, float eps, float *stats, int threads) {
+  const int64_t size = n.per_group() * n.voxels, parts = (size + BLOCK - 1) / BLOCK;
+  const int64_t groups = n.items * n.groups;
+  std::vector<Moments> partial(groups * parts);
+#pragma omp parallel for num_threads(threads)
+  for (int64_t e = 0; e < groups * parts; ++e) {
+    const int64_t from = e % parts * BLOCK;
+    partial[e] = moments(x + e / parts * size + from, std::min(BLOCK, size - from));
+  }
+  for (int64_t g = 0; g < groups; ++g) {
+    Moments all;
+    for (int64_t p = 0; p < parts; ++p)
+      all.merge(partial[g * parts + p]);
+    stats[2 * g] = static_cast<float>(all.mean);
+    stats[2 * g + 1] = static_cast<float>(1.0 / std::sqrt(all.m2 / size + eps));
+  }
+}
+
+template <bool Silu>
+void apply(const float *x, float *y, const Shape &n, const Affine &affine, const float *stats,
+           int threads) {
+  const int64_t parts = (n.voxels + BLOCK - 1) / BLOCK;
+#pragma omp parallel for num_threads(threads)
+  for (int64_t e = 0; e < n.rows() * parts; ++e) {
+    const int64_t row = e / parts, from = e % parts * BLOCK;
+    const Channel c = affine.channel(stats, row, row % n.channels, n.group(row));
+    const float a = c.a(), d = c.d();
+    const float *in = x + row * n.voxels + from;
+    float *out = y + row * n.voxels + from;
+    entries(std::min(BLOCK, n.voxels - from), [&](int64_t i, auto lane) {
+      using T = decltype(lane);
+      store<T>(out + i, activation<Silu, T>(load<T>(in + i) * a + d));
+    });
+  }
+}
+
+template <bool Silu>
+void pull(const float *x, const float *g, float *dx, const Shape &n, const Affine &affine,
+          const float *stats, float *sums, int threads) {
+  const int64_t parts = (n.voxels + BLOCK - 1) / BLOCK;
+  std::vector<float> partial(2 * n.rows() * parts), back(2 * n.items * n.groups);
+#pragma omp parallel for num_threads(threads)
+  for (int64_t e = 0; e < n.rows() * parts; ++e) {
+    const int64_t row = e / parts, from = e % parts * BLOCK;
+    const Channel c = affine.channel(stats, row, row % n.channels, n.group(row));
+    const float a = c.a(), d = c.d(), mean = c.mean, rstd = c.rstd;
+    const float *in = x + row * n.voxels + from, *by = g + row * n.voxels + from;
+    Wide s0{}, s1{};
+    float r0 = 0, r1 = 0;
+    auto add = [&](int64_t i, auto lane, auto &sum0, auto &sum1) {
+      using T = decltype(lane);
+      const T v = load<T>(in + i), h = load<T>(by + i) * slope<Silu, T>(v * a + d);
+      sum0 += h;
+      sum1 += h * ((v - mean) * rstd);
+    };
+    const int64_t count = std::min(BLOCK, n.voxels - from);
+    int64_t i = 0;
+    for (; i + LANES <= count; i += LANES)
+      add(i, Wide{}, s0, s1);
+    for (; i < count; ++i)
+      add(i, float{}, r0, r1);
+    partial[2 * e] = total(s0) + r0;
+    partial[2 * e + 1] = total(s1) + r1;
+  }
+  const double size = double(n.per_group()) * n.voxels;
+  for (int64_t row = 0; row < n.rows(); ++row) {
+    double s0 = 0, s1 = 0;
+    for (int64_t p = 0; p < parts; ++p) {
+      s0 += partial[2 * (row * parts + p)];
+      s1 += partial[2 * (row * parts + p) + 1];
+    }
+    sums[2 * row] = static_cast<float>(s0);
+    sums[2 * row + 1] = static_cast<float>(s1);
+    const int64_t group = n.group(row);
+    const Channel c = affine.channel(stats, row, row % n.channels, group);
+    back[2 * group] += static_cast<float>(c.w * c.s * s0 / size);
+    back[2 * group + 1] += static_cast<float>(c.w * c.s * s1 / size);
+  }
+#pragma omp parallel for num_threads(threads)
+  for (int64_t e = 0; e < n.rows() * parts; ++e) {
+    const int64_t row = e / parts, from = e % parts * BLOCK, group = n.group(row);
+    const Channel c = affine.channel(stats, row, row % n.channels, group);
+    const float a = c.a(), d = c.d(), mean = c.mean, rstd = c.rstd;
+    const float m0 = rstd * back[2 * group], m1 = rstd * back[2 * group + 1];
+    const float *in = x + row * n.voxels + from, *by = g + row * n.voxels + from;
+    float *out = dx + row * n.voxels + from;
+    entries(std::min(BLOCK, n.voxels - from), [&](int64_t i, auto lane) {
+      using T = decltype(lane);
+      const T v = load<T>(in + i), h = load<T>(by + i) * slope<Silu, T>(v * a + d);
+      store<T>(out + i, h * a - m0 - (v - mean) * rstd * m1);
+    });
+  }
+}
+
+/// The responses of `N` neighbouring voxels, all of whose neighbours along x are there
+/// (or of one, with those from `lo` to `hi`).
+template <int I, int O, int N>
+void responses(const float *in, const float *weights, int64_t area, int64_t nx, const bool *row,
+               int lo, int hi, float *r) {
+  constexpr int Q = (O + 3) / 4 * 4;
+  using V = Lanes<Q>;
+  V sum[N] = {};
+  for (int dz = 0; dz < 3; ++dz)
+    for (int dy = -1; dy <= 1; ++dy) {
+      if (!row[dy + 1])
+        continue;
+      for (int dx = lo; dx <= hi; ++dx) {
+        const float *w = weights + ((dz * 3 + dy + 1) * 3 + dx + 1) * I * Q;
+        const float *v = in + (dz * area + dy * nx + dx) * I;
+        for (int i = 0; i < I; ++i) {
+          const V a = load<V>(w + i * Q);
+          for (int n = 0; n < N; ++n)
+            sum[n] += v[n * I + i] * a;
+        }
+      }
+    }
+  std::memcpy(r, sum, sizeof sum);
+}
+
+struct Filter3 {
+  const float *in;
+  float *out;
+  const float *weights;
+  int64_t nz, ny, nx;
+  const float *settings;
+  float *energy, share;
+  int add, threads;
+
+  template <int I, int O> void run() const {
+    constexpr int Q = (O + 3) / 4 * 4, N = 4;
+    const int64_t area = ny * nx;
+#pragma omp parallel for num_threads(threads)
+    for (int64_t line = 0; line < nz * ny; ++line) {
+      const int64_t y = line % ny;
+      const bool row[3] = {y > 0, true, y + 1 < ny};
+      float r[N * Q];
+      for (int64_t x = 0; x < nx;) {
+        const int64_t here = line * nx + x;
+        const bool many = x > 0 && x + N < nx;
+        if (many)
+          responses<I, O, N>(in + here * I, weights, area, nx, row, -1, 1, r);
+        else
+          responses<I, O, 1>(in + here * I, weights, area, nx, row, x > 0 ? -1 : 0,
+                             x + 1 < nx ? 1 : 0, r);
+        const int count = many ? N : 1;
+        for (int n = 0; n < count; ++n)
+          write<O>(r + n * Q, here + n);
+        x += count;
+      }
+    }
+  }
+
+  template <int O> void write(float *r, int64_t at) const {
+    if (settings) {
+      const float e = respond<O>(r, settings);
+      if (energy)
+        energy[at] = (add ? energy[at] : 0.f) + share * e;
+      if (out)
+        std::memcpy(out + at * O, r, O * sizeof(float));
+      return;
+    }
+    float *to = out + at * O;
+    for (int o = 0; o < O; ++o)
+      to[o] = (add ? to[o] : 0.f) + share * r[o];
+  }
+};
+
+} // namespace
+
+#define MRLANG_API extern "C" __attribute__((visibility("default")))
+
+/// y (which may be x), and the mean and reciprocal deviation of every group.
+MRLANG_API void mrlang_cpu_group_norm(const float *x, float *y, const int64_t *shape,
+                                      const float *weight, const float *bias, const float *scale,
+                                      const float *shift, float eps, int silu, float *stats,
+                                      int threads) {
+  const Shape n{shape[0], shape[1], shape[2], shape[3]};
+  statistics(x, n, eps, stats, threads);
+  (silu ? apply<true> : apply<false>)(x, y, n, {weight, bias, scale, shift}, stats, threads);
+}
+
+/// The gradient by x (dx may be g), and S0 and S1 of every item and channel.
+MRLANG_API void mrlang_cpu_group_norm_vjp(const float *x, const float *g, float *dx,
+                                          const int64_t *shape, const float *weight,
+                                          const float *bias, const float *scale, const float *shift,
+                                          int silu, const float *stats, float *sums, int threads) {
+  const Shape n{shape[0], shape[1], shape[2], shape[3]};
+  (silu ? pull<true> : pull<false>)(x, g, dx, n, {weight, bias, scale, shift}, stats, sums,
+                                    threads);
+}
+
+/// As mrlang_cuda_filter3; false for other channels than the published network's.
+MRLANG_API int mrlang_cpu_filter3(const float *in, float *out, const float *weights,
+                                  const int64_t *shape /* channels in, out; z of out, y, x */,
+                                  const float *settings, float *energy, float share, int add,
+                                  int threads) {
+  const Filter3 step{in,       out,    weights, shape[2], shape[3], shape[4],
+                     settings, energy, share,   add,      threads};
+  return filter_of(shape[0], shape[1], step);
+}

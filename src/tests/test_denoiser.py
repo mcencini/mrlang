@@ -1,0 +1,813 @@
+"""Networks as denoisers: patches, half precision, fused norms, unrolling."""
+
+import copy
+import math
+
+import mrlang as mr
+import pytest
+import torch
+import torch.nn.functional as F
+from mrlang import _denoiser, _networks
+from mrlang._runtime import network_library
+from test_algebra import DEVICES, cplx, rel
+from torch import nn
+
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+
+
+@pytest.fixture(autouse=True)
+def _built():
+    if network_library("cpu") is None:
+        pytest.skip("the module is not built: tools/build_modules.py")
+
+
+@pytest.fixture(autouse=True)
+def _exact_convolutions(monkeypatch):
+    """cuDNN rounds float32 convolutions to TF32 (three digits) by default."""
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+
+
+def seeded(make, *args, **kwargs):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        return make(*args, **kwargs)
+
+
+class Block(nn.Module):
+    """What diffusion networks repeat, with the ways people write it."""
+
+    def __init__(self, c=8, features=6):
+        super().__init__()
+        self.head = nn.Conv3d(2, c, 3, padding=1)
+        self.norm1, self.norm2 = nn.GroupNorm(4, c), nn.GroupNorm(2, c)
+        self.conv1 = nn.Conv3d(c, c, 3, padding=1)
+        self.film = nn.Linear(features, 2 * c)
+        self.instance = nn.InstanceNorm3d(c, affine=True)
+        self.act = nn.SiLU(inplace=True)
+        self.tail = nn.Conv3d(c, 2, 3, padding=1)
+        self.features = features
+
+    def forward(self, x, sigma=None):
+        n = x.shape[0]
+        sigma = torch.ones(n, device=x.device) if sigma is None else sigma
+        e = self.film(sigma[:, None] * torch.arange(1, self.features + 1, device=x.device))  # fmt: skip # noqa: E501
+        scale, shift = e[..., None, None, None].chunk(2, 1)
+        h = self.head(x)
+        h = self.conv1(self.act(self.norm1(h.float()).type(h.dtype)))
+        h = self.act(self.norm2(h) * (1 + scale) + shift)
+        h = h + F.leaky_relu(self.instance(h))
+        return x + self.tail(self.norm2(h) + 0.5)
+
+
+# --- the fused step -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("silu", [True, False])
+@pytest.mark.parametrize("shape", [(2, 12, 7, 9, 11), (1, 32, 40, 40), (3, 8, 5)])
+def test_fused_norm_and_its_gradient(device, silu, shape):
+    n, c = shape[:2]
+    g = torch.Generator().manual_seed(0)
+    x = 3 * torch.randn(shape, generator=g) + 5
+    rest = [torch.randn(s, generator=g) for s in ((c,), (c,), (n, c), (n, c))]
+    by = torch.randn(shape, generator=g)
+
+    def run(f, dtype, where):
+        ts = [t.to(where, dtype, copy=True).requires_grad_() for t in (x, *rest)]
+        y = f(ts[0], 4, *ts[1:])
+        return [y, *torch.autograd.grad(y, ts, by.to(y))]
+
+    def exact(x, groups, w, b, s, t):
+        one = (...,) + (None,) * (x.dim() - 2)
+        y = F.group_norm(x, groups, w, b) * (1 + s[one]) + t[one]
+        return F.silu(y) if silu else y
+
+    def ours(*a):
+        return mr.nets.group_norm_silu(*a, silu=silu)
+
+    want = run(exact, torch.float64, "cpu")
+    for a, b in zip(run(ours, torch.float32, device), want, strict=True):
+        assert rel(a.cpu().double(), b) < 3e-5
+    with torch.no_grad():
+        given = [t.to(device) for t in (x, *rest)]
+        assert rel(ours(given[0], 4, *given[1:]).cpu().double(), want[0]) < 1e-5
+        plain = ours(given[0], 4).cpu().double()
+    y = F.group_norm(x.double(), 4)
+    assert rel(plain, F.silu(y) if silu else y) < 1e-5
+
+
+@CUDA
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("last", [False, True])
+def test_fused_norm_in_half_precision(dtype, last):
+    x = seeded(torch.randn, 2, 16, 12, 10, 8).cuda().to(dtype)
+    if last:
+        x = x.to(memory_format=torch.channels_last_3d)
+    s, t = seeded(torch.randn, 2, 2, 16).cuda()
+    x.requires_grad_()
+    y = mr.nets.group_norm_silu(x, 4, None, None, s, t)
+    want = _networks._in_torch(x.float(), 4, None, None, s, t, 1e-5, True)
+    (a,) = torch.autograd.grad(y.float().square().sum(), x)
+    (b,) = torch.autograd.grad(want.square().sum(), x)
+    off = 1e-2 if dtype == torch.bfloat16 else 2e-3
+    assert y.dtype == dtype and rel(y.float(), want) < off and rel(a, b) < off
+    with torch.no_grad():
+        z = mr.nets.group_norm_silu(x, 4, None, None, s, t)
+    assert z.is_contiguous(memory_format=torch.channels_last_3d) == last
+    assert rel(z.float(), want) < off
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_network_is_fused_without_changing_it(device, monkeypatch):
+    net = seeded(Block).to(device)
+    x = seeded(torch.randn, 2, 2, 8, 9, 10).to(device)
+    sigma = torch.tensor([0.1, 0.7], device=device)
+    joined = []
+    step = _networks.group_norm_silu
+    monkeypatch.setattr(
+        _networks,
+        "group_norm_silu",
+        lambda *a, **k: joined.append((a[4] is not None, k["silu"])) or step(*a, **k),
+    )
+
+    def run(around=None):
+        x_ = x.clone().requires_grad_()
+        if around is None:
+            y = net(x_, sigma)
+        else:
+            with around:
+                y = _networks.computed(net(x_, sigma))
+        return [y, *torch.autograd.grad(y.square().sum(), [x_, *net.parameters()])]
+
+    want = run()
+    assert not joined
+    mode = mr.nets.fused()
+    got = run(mode)
+    # The first norm with SiLU, the second with everything, two on their own.
+    assert joined == [(False, True), (True, True), (False, False), (False, False)]
+    assert mode.norms == 4
+    for a, b in zip(got, want, strict=True):
+        assert rel(a, b) < 2e-5
+
+
+def test_a_pending_norm_never_loses_a_gradient():
+    class Hidden(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x * 2
+
+        @staticmethod
+        def backward(ctx, g):
+            return 2 * g
+
+    x = torch.randn(1, 4, 8, requires_grad=True)
+    with mr.nets.fused():
+        h = F.group_norm(x, 2)
+        with torch.no_grad():
+            h.mean()  # looked at without a gradient, and used with one
+        (a,) = torch.autograd.grad((h * h.detach()).sum() + h.sum(), x)
+        y = Hidden.apply(F.group_norm(x, 2))
+    k = F.group_norm(x, 2)
+    (b,) = torch.autograd.grad((k * k.detach()).sum() + k.sum(), x)
+    assert (a - b).abs().max() < 1e-5
+    with pytest.raises(_networks.CannotFuse, match="fuse=False"):
+        y.sum().backward()
+
+
+def test_in_place_steps_on_a_pending_norm():
+    x = torch.randn(1, 4, 8)
+    with mr.nets.fused():
+        h = F.group_norm(x, 2)
+        h += 1
+        k = F.group_norm(x, 2)
+        F.silu(k, inplace=True)
+        k = k + 0
+    assert rel(h + 0, F.group_norm(x, 2) + 1) < 1e-5
+    assert rel(k, F.silu(F.group_norm(x, 2))) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_neighbourhood_attention(device):
+    # A window as wide as the volume is attention over everything.
+    q, k, v = (t.to(device) for t in seeded(torch.randn, 3, 2, 3, 5, 5, 5, 8))
+    ts = [t.clone().requires_grad_() for t in (q, k, v)]
+    y = mr.nets.neighborhood_attention3d(*ts, window=5)
+    flat = [t.reshape(2, 3, 125, 8) for t in ts]
+    want = F.scaled_dot_product_attention(*flat).reshape(y.shape)
+    assert rel(y, want) < 1e-5
+    for a, b in zip(
+        torch.autograd.grad(y.square().sum(), ts),
+        torch.autograd.grad(want.square().sum(), ts),
+        strict=True,
+    ):
+        assert rel(a, b) < 1e-4
+    net = mr.nets.NeighborhoodAttention3d(16, window=3).to(device)
+    x = torch.randn(1, 16, 6, 7, 5, device=device)
+    alike = _networks._attend_in_torch
+    qkv = net.qkv(x).reshape(1, 3, 1, 16, 210).permute(1, 0, 2, 4, 3).flatten(1, 2)
+    want = alike(*qkv, (6, 7, 5), 3, net.bias, 1).mT.reshape(x.shape)
+    assert rel(net(x), net.project(want)) < 1e-5
+
+
+# --- patches ----------------------------------------------------------------------------  # fmt: skip  # noqa: E501
+
+
+class Local(nn.Module):
+    """Sees where the patch ends, so that seams show."""
+
+    def __init__(self, channels=2, spatial=3, stacked=1):
+        super().__init__()
+        conv = {1: nn.Conv1d, 2: nn.Conv2d, 3: nn.Conv3d}[spatial]
+        self.conv = conv(channels, channels, 3, padding=1)
+        self.shapes = []
+
+    def forward(self, x, sigma=None, label=None):
+        self.shapes.append(tuple(x.shape))
+        y = self.conv(x)
+        for v in (sigma, label):
+            if v is not None:
+                y = y * (1 + v.reshape(-1, *(1,) * (x.dim() - 1)))
+        return y
+
+
+def by_hand(net, x, patch, offset, scale):
+    """Roll, cut, apply, put together and roll back, one image."""
+    space = tuple(range(-len(patch), 0))
+    x = torch.roll(x / scale, offset, space)
+    out = torch.zeros_like(x)
+    grid = [range(0, n, p) for n, p in zip(x.shape[-len(patch) :], patch, strict=True)]
+    for corner in torch.cartesian_prod(*map(torch.tensor, grid)).reshape(-1, len(patch)):  # fmt: skip # noqa: E501
+        at = (..., *(slice(int(c), int(c) + p) for c, p in zip(corner, patch, strict=True)))  # fmt: skip # noqa: E501
+        planes = torch.stack([x[at].real, x[at].imag]).reshape(1, -1, *patch)
+        made = net(planes)[0].reshape(2, *x[at].shape)
+        out[at] = torch.complex(made[0], made[1])
+    return scale * torch.roll(out, [-o for o in offset], space)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("home", DEVICES)
+@pytest.mark.parametrize("batch", [1, 3, "auto"])
+def test_patches_are_those_of_a_rolled_volume(device, home, batch):
+    net = seeded(Local, 6)
+    x = cplx(3, 16, 12, 8, seed=1)
+    D = mr.Denoiser(net, (8, 6, 4), channels=1, device=device, batch=batch, dtype=None, seed=5)  # fmt: skip # noqa: E501
+    g = torch.Generator().manual_seed(5)
+    for _ in range(2):  # other seams the second time
+        offset = [int(torch.randint(p, (), generator=g)) for p in (8, 6, 4)]
+        with torch.no_grad():
+            want = by_hand(copy.deepcopy(net), x, (8, 6, 4), offset, x.abs().max())
+            got = D(x.to(home))
+        assert got.device == torch.device(home) or got.is_cuda
+        assert rel(got.cpu(), want) < 2e-5
+    assert net.conv.weight.device.type == "cpu"
+
+
+@pytest.mark.parametrize("home", DEVICES)
+@pytest.mark.parametrize(
+    "shape, patch",
+    [((10, 11), 4), ((5, 20), 8), ((8, 8), 8), ((7, 3), None), ((9, 6), (4, 6))],
+)
+def test_every_entry_is_made_once_for_any_size(home, shape, patch):
+    x = cplx(2, *shape, seed=2).to(home)
+    D = mr.Denoiser(nn.Identity(), patch, spatial=2)
+    with torch.no_grad():
+        for _ in range(4):
+            assert rel(D(x), x) < 1e-6
+        assert torch.equal(D(x.real) != 0, x.real != 0)
+    y = x.clone().requires_grad_()  # and its gradient is taken once
+    (g,) = torch.autograd.grad(D(y), y, x)
+    assert rel(g, x) < 1e-6
+
+
+@pytest.mark.parametrize("home", DEVICES)
+def test_noise_levels_and_labels_follow_their_images(home):
+    net = Local(2, 2)
+    with torch.no_grad():
+        net.conv.weight.zero_()
+        net.conv.bias.fill_(1.0)
+    x = torch.ones(3, 8, 8, dtype=torch.complex64, device=home)
+    D = mr.Denoiser(net, 4, spatial=2, batch=2, scale=None)
+    with torch.no_grad():
+        y = D(x, torch.tensor([0.0, 1.0, 2.0]), label=torch.tensor([1.0, 2.0, 3.0]))
+    for i, want in enumerate((2.0, 6.0, 12.0)):
+        assert torch.allclose(y[i].real, torch.full((8, 8), want, device=home))
+    with pytest.raises(ValueError, match="noise levels"):
+        D(x, torch.tensor([0.0, 1.0]))
+    with pytest.raises(ValueError, match="fewer than"):
+        D(x[0, 0])
+
+
+def test_frames_and_channels_reach_the_network_whole():
+    net = Local(6)
+    D = mr.Denoiser(net, 4, spatial=2, channels=1, frames=True, device="cpu")
+    with torch.no_grad():
+        D(cplx(2, 3, 5, 8, 8, seed=3))  # images, coefficients, frames, y, x
+    assert set(net.shapes) == {(1, 6, 5, 4, 4)} and len(net.shapes) == 8
+
+
+@pytest.mark.parametrize("home", DEVICES)
+def test_empty_patches_are_left_out(home):
+    net = Local(2, 2)
+    x = torch.zeros(16, 16, dtype=torch.complex64, device=home)
+    x[2:5, 2:5] = 1
+    D = mr.Denoiser(net, 8, spatial=2, randshift=False, batch=1)
+    with torch.no_grad():
+        y = D(x)
+    assert not y[8:].any() and not y[:, 8:].any() and y[:8, :8].any()
+    if D.device.type == "cpu":
+        assert len(net.shapes) == 1
+    assert not D(torch.zeros_like(x)).any()
+
+
+def test_whitening():
+    x = cplx(3, 16, 16, seed=4) * torch.tensor([1.0, 1e-2, 1e-4])[:, None, None] + 2
+    seen = []
+
+    class Look(nn.Module):
+        def forward(self, planes):
+            seen.append(planes)
+            return planes
+
+    D = mr.Denoiser(Look(), None, spatial=2, channels=1, scale="whiten", device="cpu")
+    with torch.no_grad():
+        assert rel(D(x), x) < 1e-5
+    flat = seen[0][0].flatten(1)
+    assert rel(flat @ flat.T / 256, torch.eye(6)) < 1e-2 and flat.mean(1).abs().max() < 1e-2  # fmt: skip # noqa: E501
+
+
+# --- derivatives --------------------------------------------------------------------------  # fmt: skip  # noqa: E501
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("home", DEVICES)
+def test_gradients_patch_by_patch(device, home):
+    net = seeded(Block)
+    x = cplx(2, 12, 10, 8, seed=5).to(home)
+    x[:, :4] = 0
+
+    def run(**options):
+        D = mr.Denoiser(copy.deepcopy(net), 6, device=device, dtype=None, seed=1, **options)  # fmt: skip # noqa: E501
+        x_, sigma = x.clone().requires_grad_(), torch.tensor(0.3, requires_grad=True)
+        y = D(x_, sigma)
+        loss = (y - 1).abs().square().sum()
+        grads = torch.autograd.grad(loss, [x_, sigma, *D.net.parameters()])
+        return [y, *grads]
+
+    want = run(recompute=False, fuse=False)
+    for options in ({}, {"recompute": False}, {"fuse": False}):
+        for a, b in zip(run(**options), want, strict=True):
+            assert a.device == b.device and rel(a, b) < 1e-4
+
+
+def test_no_slice_is_written_in_a_recorded_call():
+    """PyTorch's engine is not safe for it with two devices (see _Assembled)."""
+    D = mr.Denoiser(seeded(Block), 6, device="cpu", dtype=None, recompute=False, seed=1)
+    x = cplx(2, 12, 10, 8, seed=5).requires_grad_()
+    y = D(x, torch.tensor(0.3, requires_grad=True))
+    todo, seen = [y.grad_fn], set()
+    while todo:
+        step = todo.pop()
+        if step is not None and step not in seen:
+            seen.add(step)
+            todo += [following for following, _ in step.next_functions]
+    names = {type(step).__name__ for step in seen}
+    assert any("Convolution" in name for name in names)
+    assert not any("CopySlices" in name for name in names)
+
+
+def test_dropout_is_the_same_the_second_time():
+    class Drop(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(()))
+
+        def forward(self, x):
+            return F.dropout(self.w * x, 0.5, self.training)
+
+    net = nn.Sequential(Drop(), nn.Dropout(0.0))
+    D = mr.Denoiser(net, 4, spatial=2, device="cpu", randshift=False, scale=None)
+    x = cplx(8, 8, seed=6)
+    y = D(x)
+    y_then = y.detach().clone()
+    (g,) = torch.autograd.grad(y, net[0].w, y_then)
+    assert rel(g, y_then.abs().square().sum()) < 1e-5  # y is linear in w
+
+
+def test_forward_mode_and_second_derivatives_when_recorded():
+    net = seeded(Block)
+    D = mr.Denoiser(net, 6, device="cpu", recompute=False, fuse=False, scale=None, randshift=False)  # fmt: skip # noqa: E501
+    x, v = cplx(6, 6, 6, seed=7), cplx(6, 6, 6, seed=8)
+    _, ahead = torch.func.jvp(D, (x,), (v,))
+    h = 1e-2
+    with torch.no_grad():
+        assert rel(ahead, (D(x + h * v) - D(x - h * v)) / (2 * h)) < 3e-2
+
+
+# --- on a card ----------------------------------------------------------------------------  # fmt: skip  # noqa: E501
+
+
+@CUDA
+def test_the_card_has_a_half_precision_copy_that_follows_the_weights():
+    net = seeded(Block)
+    x = cplx(16, 16, 16, seed=9)
+    D = mr.Denoiser(net, 8, randshift=False)
+    with torch.no_grad():
+        a = D(x, 0.1)
+        held = D._copy[0]
+        assert held.conv1.weight.dtype in (torch.bfloat16, torch.float16)
+        assert held.norm1.weight.dtype == held.film.weight.dtype == torch.float32
+        assert net.conv1.weight.dtype == torch.float32
+        assert net.conv1.weight.device.type == "cpu"
+        exact = mr.Denoiser(net, 8, randshift=False, dtype=None)
+        assert rel(a, exact(x, 0.1)) < 2e-2
+        D(x, 0.1)
+        assert D._copy[0] is held
+        net.tail.weight.mul_(2)
+        assert rel(D(x, 0.1), exact(x, 0.1)) < 2e-2
+        assert D._copy[0] is not held
+    D.release()
+    assert D._copy is None
+
+
+@CUDA
+@pytest.mark.parametrize("home", ["cpu", "cuda"])
+def test_a_pass_that_does_not_fit_is_split(home):
+    class Greedy(nn.Module):
+        def forward(self, x):
+            if x.shape[0] > 1:
+                raise torch.OutOfMemoryError("too much")
+            return 2 * x
+
+    x = cplx(16, 16, seed=10).to(home)
+    D = mr.Denoiser(Greedy(), 4, spatial=2, batch=4)
+    with torch.no_grad():
+        assert rel(D(x), 2 * x) < 1e-5
+    assert "1 patch(es) per pass" in D.plan(x)
+
+
+@CUDA
+def test_streaming_with_work_queued_on_the_card():
+    # Staging buffers must not be filled while earlier work still uses the memory.
+    net, x = seeded(Block), cplx(24, 16, 16, seed=11)
+    D = mr.Denoiser(net, 8, randshift=False, batch=2, dtype=None)
+    busy = torch.randn(3000, 3000, device="cuda")
+    with torch.no_grad():
+        want = D(x)
+        for _ in range(20):
+            for _ in range(10):
+                busy = torch.nn.functional.normalize(busy @ busy)
+            block = torch.ones(2, 8, 8, 8, dtype=torch.complex64, device="cuda")
+            block.mul_(busy.sum())
+            del block
+            assert rel(D(x), want) < 1e-5
+
+
+# --- in solvers -----------------------------------------------------------------------------  # fmt: skip  # noqa: E501
+
+
+def problem(device="cpu", shape=(16, 16)):
+    maps = cplx(3, *shape, seed=1).to(device)
+    mask = (cplx(*shape, seed=2).real > -0.3).to(device)
+    A = mr.Sense(maps / maps.abs().square().sum(0).sqrt(), mask=mask)
+    return A, A.H(A(cplx(*shape, seed=3).to(device)))
+
+
+class Shrink(nn.Module):
+    """A network that is a proximal step: of ``w / 2 |x|^2``."""
+
+    def __init__(self, w=0.3):
+        super().__init__()
+        self.f = nn.Parameter(torch.tensor(1 / (1 + w / 0.5)))
+        self.levels, self.numbers = [], []
+
+    def forward(self, x, sigma=None, step=None):
+        if sigma is not None:
+            self.levels.append(round(float(sigma[0]), 6))
+        self.numbers.append(step)
+        return self.f * x
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_as_a_prior(device):
+    A, b = problem(device)
+    D = mr.Denoiser(Shrink(), 8, spatial=2)
+    want = mr.admm(A.N, b, mr.priors.L2(0.3), rho=0.5, iters=10)
+    kept = b.clone()
+    with torch.no_grad():
+        got = mr.admm(A.N, b, mr.priors.ImplicitPrior(D), rho=0.5, iters=10)
+    assert rel(got, want) < 1e-5 and torch.equal(b, kept)
+    # And the gradient of the solution, by the network's weight.
+    x = mr.admm(A.N, b, mr.priors.ImplicitPrior(D), rho=0.5, iters=60)
+    (g,) = torch.autograd.grad(x.abs().square().sum(), D.net.f)
+    values = []
+    for h in (1e-3, -1e-3):
+        with torch.no_grad():
+            other = mr.Denoiser(Shrink(), 8, spatial=2)
+            other.net.f.add_(h)
+            x = mr.admm(A.N, b, mr.priors.ImplicitPrior(other), rho=0.5, iters=60)
+            values.append(float(x.abs().square().sum()))
+    assert float(g) == pytest.approx((values[0] - values[1]) / 2e-3, rel=1e-2)
+
+
+def test_levels_and_numbers_of_the_iterations():
+    A, b = problem()
+    levels = (0.4, 0.2, 0.1)
+
+    def prior(iters=None):
+        D = mr.Denoiser(Shrink(), None, spatial=2, device="cpu", skip_zero=False)
+        return mr.priors.ImplicitPrior(D, levels, step=True), D.net
+
+    want = [0.4, 0.2, 0.1, 0.1]
+    for solve in (mr.admm, mr.fista):
+        p, net = prior()
+        for _ in range(2):  # a second run starts over
+            net.levels.clear(), net.numbers.clear()
+            with torch.no_grad():
+                solve(A.N, b, p, iters=4)
+            assert net.levels == pytest.approx(want) and net.numbers == [0, 1, 2, 3]
+    p, net = prior()
+    with torch.no_grad():
+        mr.Unrolled(mr.ADMMBlock(p), 4)(A.N, b)
+    assert net.levels == pytest.approx(want)
+    p, net = prior()
+    with torch.no_grad():
+        mr.Unrolled(mr.ISTBlock(p), 4)(A.N, b)
+    assert net.levels == pytest.approx([*want, 0.1])  # the output's own step
+
+
+def test_an_unrolled_solver_is_the_solver():
+    A, b = problem()
+    prior = mr.priors.L1(0.02)
+    with torch.no_grad():
+        want = mr.admm(A.N, b, prior, iters=5)
+        model = mr.Unrolled(mr.ADMMBlock(prior), 5)
+        assert rel(model(A.N, b), want) < 1e-5
+        images = list(model.steps(A.N, b))
+        assert len(images) == 5 and rel(images[-1], want) < 1e-5
+        blocks = mr.Unrolled([mr.ADMMBlock(prior) for _ in range(5)])
+        assert rel(blocks(A.N, b), want) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("block", [mr.ADMMBlock, mr.FISTABlock, mr.ISTBlock])
+def test_unrolled_checkpoints_keep_the_gradient(device, block):
+    A, b = problem(device)
+
+    def run(checkpoint):
+        net = seeded(mr.nets.UNet, 2, spatial=2, widths=(8, 16), groups=4, noise=True)
+        nn.init.normal_(net.tail.space.weight, std=0.1)
+        priors = [
+            mr.priors.ImplicitPrior(
+                mr.Denoiser(net, 8, spatial=2, device=device, dtype=None),
+                nn.Parameter(torch.tensor(0.1)),
+            )
+        ]
+        if block is mr.ADMMBlock:  # with random shifts of its own
+            priors.append(mr.priors.Wavelet((-2, -1), nn.Parameter(torch.tensor(0.05))))
+        priors = priors if len(priors) > 1 else priors[0]
+        model = mr.Unrolled(block(priors), 3, checkpoint=checkpoint).to(device)
+        start = b.clone().requires_grad_()
+        y = model(A.N, start)
+        wanted = [p for p in model.parameters() if p.requires_grad]
+        assert len(wanted) >= len(list(net.parameters())) + 1
+        return [y, *torch.autograd.grad((y - 1).abs().square().sum(), [start, *wanted])]
+
+    torch.manual_seed(0)
+    want = run(False)
+    torch.manual_seed(0)
+    for a, b_ in zip(run(True), want, strict=True):
+        assert rel(a, b_) < 1e-4
+
+
+def test_detached_steps():
+    A, b = problem()
+    net = Shrink()
+    D = mr.Denoiser(net, None, spatial=2, device="cpu")
+    model = mr.Unrolled(mr.ADMMBlock(mr.priors.ImplicitPrior(D)), 3, detach=True)
+    model.block(0).rho.requires_grad_()
+    for image in model.steps(A.N, b):
+        if image.requires_grad:
+            image.abs().square().sum().backward()
+    assert model.block(0).rho.grad is not None
+    with pytest.raises(ValueError, match="how many"):
+        mr.Unrolled(mr.ADMMBlock(mr.priors.L1(1.0)))
+
+
+# --- saving, and bartorch -----------------------------------------------------------------  # fmt: skip  # noqa: E501
+
+
+def test_copies_and_pickles():
+    import io
+
+    D = mr.Denoiser(nn.Conv2d(2, 2, 3, padding=1), 4, spatial=2, device="cpu", seed=3)
+    x = cplx(8, 8, seed=12)
+    with torch.no_grad():
+        D(x)
+        file = io.BytesIO()
+        torch.save(D, file)
+        file.seek(0)
+        others = [copy.deepcopy(D), torch.load(file, weights_only=False)]
+        want = D(x)
+        for other in others:
+            assert torch.equal(other(x), want)
+    assert set(D.state_dict()) == {"net.weight", "net.bias"}
+
+
+@pytest.mark.parametrize("scale", ["peak", "whiten"])
+def test_against_bartorch(scale):
+    learning = pytest.importorskip("bartorch.learning")
+    options = {"spatial": 2, "widths": (8, 16), "groups": 4, "noise": True}
+    theirs = learning.UNet(6, **options)
+    ours = mr.nets.UNet(6, **options)
+    nn.init.normal_(theirs.tail.space.weight)
+    ours.load_state_dict(theirs.state_dict())
+    x = cplx(2, 3, 16, 16, seed=13)
+    patchwise = learning.Patchwise(theirs, (16, 16), device="cpu", shift=False)
+    net = learning.ComplexNet(patchwise, spatial=2, channels=1, normalize=scale)
+    D = mr.Denoiser(ours, 16, spatial=2, channels=1, scale=scale, device="cpu")
+    with torch.no_grad():
+        # Whitening divides by eigenvalues, theirs summed in float32.
+        assert rel(D(x, 0.1), net(x, 0.1)) < (1e-5 if scale == "peak" else 1e-3)
+    assert math.isfinite(float(D(x, 0.1).detach().abs().sum()))
+
+
+@pytest.mark.parametrize("heads", [True, False])
+@pytest.mark.parametrize("masked", [True, False])
+def test_attention_is_given_what_the_fused_kernels_take(heads, masked, monkeypatch):
+    """Four axes, dense: for others PyTorch writes all weights out."""
+    given = []
+
+    class Attention(nn.Module):
+        def forward(self, x):
+            q, k, v = (x * s for s in (1.0, 2.0, 0.5))
+            mask = (torch.eye(6) > 0).expand(2, 6, 6) if masked else None
+            if heads:
+                q, k, v = (t.unflatten(-1, (2, 4)).transpose(1, 2) for t in (q, k, v))
+                mask = None if mask is None else mask[:, None]
+            return kernel(q, key=k, value=v, attn_mask=mask)
+
+    kernel = F.scaled_dot_product_attention
+    x = torch.randn(2, 8, 6).mT  # not dense
+    want = Attention()(x)
+    monkeypatch.setattr(_networks, "_on_card", lambda t: True)
+
+    class Watch(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is kernel:
+                given.append(args[:3])
+            return func(*args, **(kwargs or {}))
+
+    with Watch(), _networks.fused():
+        out = Attention()(x)
+    assert rel(out, want) < 1e-6
+    ((q, k, v),) = given
+    assert all(t.dim() == 4 and t.is_contiguous() for t in (q, k, v))
+
+
+# --- how passes are launched -------------------------------------------------------
+
+
+def tuned(speed, kinds=("last", "graph", "batch"), possible=None, takes=None):
+    """What the denoiser settles for, where ``speed(way)`` is what it would measure."""
+    pace, tried = _denoiser._Pace(kinds), []
+    pace.possible = possible or (lambda way: way.batch <= 16)
+    # A patch of 1 MiB, unless told otherwise.
+    pace.takes = takes or (lambda w: w.batch * (1 + w.graph) << 20)
+    while pace.kinds:
+        tried.append(pace.now)
+        pace._judge(speed(pace.now))
+    return pace.now, tried
+
+
+def test_the_fastest_way_is_kept():
+    Way = _denoiser._Way
+    # A busy card: nothing helps, and each is tried once.
+    way, tried = tuned(lambda way: 50.0)
+    assert way == Way()
+    assert tried == [Way(), Way(last=True), Way(graph=True), Way(2)]
+    # One that waits: 10 ms to launch a pass, or 1 from a graph; 1 ms a patch.
+    way, _ = tuned(lambda w: w.batch / max(w.batch, 1 if w.graph else 10))
+    assert way == Way(1, graph=True)
+    way, _ = tuned(lambda w: w.batch / max(w.batch, 10), ["batch"])
+    assert way == Way(16)
+    way, _ = tuned(lambda w: w.batch, ["batch"], lambda w: w.batch <= 5)
+    assert way == Way(4)
+    # A network that cannot be recorded.
+    way, _ = tuned(lambda w: 0.0 if w.graph else 1.0 + w.last)
+    assert way == Way(last=True)
+
+
+def test_low_memory_comes_first():
+    Way = _denoiser._Way
+
+    def takes(each, last=1.0):  # MiB of a patch, and what channels last make of it
+        return lambda w: int(
+            each * w.batch * (1.25 if w.graph else 1) * (last if w.last else 1) * 2**20
+            + w.graph * _denoiser._POOL
+        )
+
+    # A UNet on an A40, 1/ms. Patches of 64 in 183 MiB: a graph is a fifth faster and
+    # fits, two patches at once are not even tried.
+    way, tried = tuned(lambda w: 1.2**w.graph * w.batch, takes=takes(183))
+    assert way == Way(graph=True)
+    assert tried == [Way(), Way(last=True), Way(graph=True)]
+    # Patches of 32 in 23 MiB: up to four at once, 115 MiB of activations.
+    ms = {(1, 0): 6.8, (1, 1): 1.7, (2, 1): 2.6, (4, 1): 4.3, (8, 1): 8.2}
+    way, tried = tuned(lambda w: w.batch / ms[w.batch, w.graph], takes=takes(23))
+    assert way == Way(4, graph=True) and max(w.batch for w in tried) == 8
+    # A little faster is not worth more memory.
+    assert tuned(lambda w: 1.05**w.graph * w.batch**0.1, takes=takes(50))[0] == Way()
+    # Less memory at about the same speed is taken, but not at a real loss.
+    assert tuned(lambda w: 0.97**w.last, takes=takes(186, 0.7))[0] == Way(last=True)
+    assert tuned(lambda w: 0.9**w.last, takes=takes(186, 0.7))[0] == Way()
+    assert tuned(lambda w: 1.05**w.last, takes=takes(100, 1.3))[0] == Way()
+
+
+@pytest.mark.parametrize("patches", [1, 3, 27])
+def test_the_way_is_found_over_many_calls(patches, monkeypatch):
+    """Also where a call is a single pass, as for one slice."""
+    now = [0.0]
+    monkeypatch.setattr(_denoiser._Pace, "_clock", staticmethod(lambda _: now[0]))
+    D = mr.Denoiser(nn.Identity(), 8, graphs="auto", batch="auto")
+    shape = (8, 8, 8)
+    D._cost[shape, False] = 1 << 20
+    for _ in range(40):
+        pace, left = D._open(shape, patches), patches
+        while left:
+            count = min(pace.now.batch, left)
+            pace.start(None)
+            now[0] += 1.0 + count / 8 if pace.now.graph else 6.0 + count / 8
+            pace.stop(None, count)
+            left -= count
+    assert not pace.kinds and pace.now.graph
+    assert pace.now.batch == {1: 1, 3: 2, 27: 4}[patches]
+
+
+class Host(nn.Module):
+    """Copies from host memory in every pass, which a CUDA graph cannot."""
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(*[nn.Conv3d(2, 2, 3, padding=1) for _ in range(20)])
+
+    def forward(self, x):
+        return self.net(x) * torch.arange(1.0, 3.0).to(x.device)[:, None, None, None]
+
+
+@CUDA
+@pytest.mark.parametrize("home", ["cpu", "cuda"])
+@pytest.mark.parametrize("recordable", [True, False])
+def test_graphs_by_themselves(home, recordable, monkeypatch):
+    judge = _denoiser._Pace._judge  # as if every change were worth it, if possible
+    monkeypatch.setattr(
+        _denoiser._Pace,
+        "_judge",
+        lambda self, rate: judge(self, rate and 2.0 * (self.rate or 1.0)),
+    )
+    whole = seeded(Host)
+    net = whole if not recordable else whole.net
+    x = cplx(48, 40, 40, seed=3).to(home)
+    options = {"patch": 8, "dtype": None, "randshift": False}
+    want = mr.Denoiser(net, graphs=False, batch=1, **options)(x)
+    D = mr.Denoiser(net, **options)
+    with torch.no_grad():
+        for _ in range(3):
+            assert rel(D(x), want) < 1e-5
+        (pace,) = D._pace.values()
+        assert not pace.kinds and pace.now.graph is recordable
+        assert pace.now.batch == _denoiser._MOST_AT_ONCE
+        for p in net.parameters():  # a kept graph sees new weights
+            p.mul_(1.1)
+        want = mr.Denoiser(net, graphs=False, batch=1, **options)(x)
+        assert rel(D(x), want) < 1e-5
+        D.release()
+        assert D._recorded is None
+
+
+@CUDA
+@pytest.mark.parametrize("home", ["cpu", "cuda"])
+def test_activations_are_handed_back(home):
+    """What runs next in a solver, a library's plan perhaps, may need the card."""
+    net = mr.nets.UNet(2, widths=(32, 64), noise=True)
+    x = cplx(96, 64, 64, seed=3).to(home)
+    D = mr.Denoiser(net, 64)
+    with torch.no_grad():
+        D(x, 0.1)
+        D(x, 0.1)
+    idle = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    assert idle <= _denoiser._KEPT
+
+
+@CUDA
+@pytest.mark.parametrize("spatial", [2, 3])
+def test_channels_last_is_the_same(spatial):
+    net = mr.nets.UNet(2, spatial=spatial, widths=(8, 16), groups=4, noise=True)
+    nn.init.normal_(net.tail.space.weight, std=0.1)
+    x = cplx(*(24, 16, 16)[:spatial], seed=4)
+    a, b = (
+        mr.Denoiser(net, 8, spatial=spatial, dtype=None, channels_last=last, seed=2)(
+            x, 0.1
+        )
+        for last in (False, True)
+    )
+    assert rel(a, b) < 1e-4

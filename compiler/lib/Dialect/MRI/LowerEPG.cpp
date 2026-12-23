@@ -10,7 +10,10 @@
 //        pulse reads one buffer and writes another, which merges dephasing,
 //        relaxation and rotation into one pass.
 //   GPU  a number is a scalar and a thread holds one voxel.  The loop over
-//        orders is unrolled, so that its buffer becomes registers.
+//        orders is unrolled, so that its buffer becomes registers.  Where that
+//        takes more registers than there are, `spread` threads of a warp hold
+//        one voxel, each an order or two, and dephasing passes the states on
+//        from thread to thread (BlochSim's _layout_complex.hpp).
 //
 // Derivatives are carried forward beside the state (one tangent per tissue
 // property), written with the zeros of each property left out: relaxation
@@ -65,6 +68,7 @@ enum : int32_t {
   INVERT = 32,      // the table's cosine is times the inversion efficiency
   NEW_TIME = 1,     // (samples) the time is not the previous sample's
   NEW_LAPSE = 2,    // (samples) nor is the unrefocused time
+  LAST = 4,         // (samples) of its part, when projected
 };
 
 // Coefficients of a temporal basis kept in registers on a GPU.
@@ -72,6 +76,8 @@ constexpr int64_t COEFFICIENTS = 8;
 // Orders a GPU keeps in registers.  With more, or with several pools, they
 // go to the thread's stack and the passes are loops.
 constexpr int64_t REGISTERS = 24;
+// Threads in a block: the tile size of the card's pipeline (_compile.py).
+constexpr int64_t BLOCK = 256;
 constexpr double TWO_PI = 6.283185307179586;
 
 /// Arithmetic on the number type (a scalar, or a vector of lanes).
@@ -293,17 +299,23 @@ using mrlang::symbolic::Symbol;
 /// Writes the body of the loop over voxels for one mri.epg.
 class Emitter {
 public:
-  Emitter(OpBuilder &b, EPGOp op, int64_t lanes, bool unroll, Value voxels)
+  /// `place`: where the thread stands among those that share a voxel.  Without
+  /// one a voxel's threads are the lanes of a vector, which is how a CPU runs
+  /// that form in the tests.
+  Emitter(OpBuilder &b, EPGOp op, int64_t lanes, bool unroll, Value voxels,
+          Value place = {})
       : b(b), op(op), loc(op.getLoc()), unroll(unroll), voxels(voxels),
         wrt(op.getWrt().begin(), op.getWrt().end()),
         sets(op.getPhased() ? 2 : 1), parts(1 + wrt.size()),
         pools(op.getExchange() ? op.getPools() : 1),
         semisolid(op.getExchange() && op.getSemisolid()), banks(sets * pools),
         comps(sets * parts * (3 * pools + semisolid)),
-        looped(unroll && (op.getExchange() || op.getCapacity() > REGISTERS)),
+        spread(unroll ? op.getSpread() : 0),
+        looped(unroll && !spread && (op.getExchange() || op.getCapacity() > REGISTERS)),
         m{b, loc,
           cast<FloatType>(cast<MemRefType>(op.getT1().getType()).getElementType()),
-          lanes} {}
+          spread ? (place ? 1 : spread) : lanes},
+        thread(place) {}
 
   void run(Value voxel);
 
@@ -351,7 +363,39 @@ private:
     set(state, v, comp * row() + k);
   }
   // Stacked orders end with GHOSTS that stay zero.
-  int64_t row() { return op.getCapacity() + (looped ? GHOSTS : 0); }
+  int64_t row() { return slots() + (looped ? GHOSTS : 0); }
+  // Orders a thread holds.
+  int64_t slots() { return op.getCapacity() / (spread ? spread : 1); }
+  /// The number of the order in slot `i`.
+  Value orderAt(int64_t i) {
+    if (!spread)
+      return m.cst(double(i));
+    Value first = slots() == 1 ? place : m.mul(place, m.cst(double(slots())));
+    return i ? m.add(first, m.cst(double(i))) : first;
+  }
+  /// `v` as the thread `by` places on holds it; past the last one, anything.
+  Value beyond(Value v, int64_t by) {
+    if (by == 0)
+      return v;
+    if (thread) {
+      auto constant = [&](int64_t c) -> Value {
+        return b.create<arith::ConstantOp>(loc, b.getI32IntegerAttr(c));
+      };
+      return b.create<gpu::ShuffleOp>(loc, v, constant(std::abs(by)), constant(32),
+                                      by > 0 ? gpu::ShuffleMode::DOWN
+                                             : gpu::ShuffleMode::UP)
+          .getShuffleResult();
+    }
+    SmallVector<int64_t> from;
+    for (int64_t lane = 0; lane < spread; ++lane)
+      from.push_back(std::clamp<int64_t>(lane + by, 0, spread - 1));
+    return b.create<vector::ShuffleOp>(loc, v, v, from);
+  }
+  Value ordered(arith::CmpFPredicate how, Value x, Value y) {
+    return b.create<arith::CmpFOp>(loc, how, x, y);
+  }
+  /// What only the zeroth order gains.
+  Value resting(Value v) { return spread ? m.mul(v, first) : v; }
   Value stacked(int comp, Value k) {
     return b.create<memref::LoadOp>(loc, state,
                                     ValueRange{m.iadd(m.index(comp * row()), k)});
@@ -484,7 +528,10 @@ private:
   void pulseOnCPU(const Pulse &q, Value flags, Value shifts, Value count);
   void pulseOnStack(const Pulse &q, Value flags, Value shifts, Value count);
   void pulseOnGPU(const Pulse &q, Value flags, Value shifts);
+  void pulseSpread(const Pulse &q, Value flags, Value shifts);
   void sample(Value j);
+  void compare(Value row, SmallVector<Pair> v);
+  void finishPart(Value part);
 
   OpBuilder &b;
   EPGOp op;
@@ -495,8 +542,12 @@ private:
   int sets, parts, pools;
   bool semisolid;
   int banks, comps;
+  int64_t spread;
   bool looped;
   Math m;
+  Value thread;       // of a spread voxel, on a card
+  Value place, first; // spread: the thread's number, and 1 in the zeroth, else 0
+  Value mine;         // spread: whether this thread writes the voxel's results
 
   Value voxel, state, stride, side, lower;
   Value rate1, rate2, slope1, slope2, b1;
@@ -512,13 +563,14 @@ private:
   Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0
   Value sums;               // coefficients on the temporal basis
   Value rows;               // how many of them
+  Value products;           // of a fit: see `compare`
 };
 
 Value Emitter::gather(Value map, ArrayRef<Value> leading) {
   SmallVector<Value> at(leading.begin(), leading.end());
   at.push_back(voxel);
-  if (m.lanes == 1)
-    return b.create<memref::LoadOp>(loc, map, at);
+  if (m.lanes == 1 || spread)
+    return m.splat(b.create<memref::LoadOp>(loc, map, at));
   // Lanes past the last voxel repeat it; they are not written back.
   Value last = m.isub(voxels, m.index(1));
   Value v = m.cst(0.0);
@@ -534,7 +586,19 @@ Value Emitter::gather(Value map, ArrayRef<Value> leading) {
 void Emitter::write(Value out, SmallVector<Value> row, Value re, Value im) {
   Value at = m.imul(voxel, m.index(2));
   row.push_back(at);
-  if (m.lanes == 1) {
+  if (spread && !thread) {
+    re = b.create<vector::ExtractOp>(loc, re, 0);
+    im = b.create<vector::ExtractOp>(loc, im, 0);
+  }
+  if (thread) {
+    when(mine, [&] {
+      b.create<memref::StoreOp>(loc, re, out, row);
+      row.back() = m.iadd(at, m.index(1));
+      b.create<memref::StoreOp>(loc, im, out, row);
+    });
+    return;
+  }
+  if (m.lanes == 1 || spread) {
     b.create<memref::StoreOp>(loc, re, out, row);
     row.back() = m.iadd(at, m.index(1));
     b.create<memref::StoreOp>(loc, im, out, row);
@@ -592,7 +656,8 @@ void Emitter::along(const Pulse &q, bool zeroth, SmallVectorImpl<Value> &z,
     Value *y = &z[set * parts];
     bool recovers = zeroth && set == 0;
     auto away = [&]() -> Value { // from rest
-      return recovers ? m.sub(y[0], rest.empty() ? m.cst(1.0) : rest[0]) : y[0];
+      return recovers ? m.sub(y[0], resting(rest.empty() ? m.cst(1.0) : rest[0]))
+                      : y[0];
     };
     // Tangents first: they need the state before it moves on.
     for (int t = 1; t < parts; ++t) {
@@ -600,17 +665,18 @@ void Emitter::along(const Pulse &q, bool zeroth, SmallVectorImpl<Value> &z,
       y[t] = m.mul(y[t], q.e1);
       if (by == T1) // d/dT1 of z e1 + (1 - e1)
         y[t] = m.mad(away(), q.d1, y[t]);
-      else if (by == DIFFUSION && !zeroth) // minus dt l^2
+      else if (by == DIFFUSION && (!zeroth || spread)) // minus dt l^2
         y[t] = m.sub(y[t], m.mul(m.mul(m.mul(q.dt, m.mul(order, order)), q.e1), y[0]));
       else if (by == VELOCITY)
         y[t] = m.mad(m.mul(q.washed, q.e1), away(), y[t]);
       if (recovers && !rest.empty() && rest[t])
-        y[t] = m.mad(q.recovery, rest[t], y[t]);
+        y[t] = m.mad(resting(q.recovery), rest[t], y[t]);
     }
     if (!recovers)
       y[0] = m.mul(y[0], q.e1);
     else
-      y[0] = m.mad(y[0], q.e1, rest.empty() ? q.recovery : m.mul(q.recovery, rest[0]));
+      y[0] = m.mad(y[0], q.e1,
+                   resting(rest.empty() ? q.recovery : m.mul(q.recovery, rest[0])));
   }
 }
 
@@ -854,8 +920,8 @@ void Emitter::readShape(Value i, Value flags) {
 /// An entry of the pools' operators for these voxels.
 Value Emitter::operators(Value row, int64_t entry) {
   SmallVector<Value> at{row, m.index(entry), voxel};
-  if (m.lanes == 1)
-    return b.create<memref::LoadOp>(loc, op.getExchange(), at);
+  if (m.lanes == 1 || spread)
+    return m.splat(b.create<memref::LoadOp>(loc, op.getExchange(), at));
   return b.create<vector::LoadOp>(loc, cast<VectorType>(m.number()),
                                   op.getExchange(), at);
 }
@@ -987,7 +1053,7 @@ void Emitter::exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z,
             sum = plus(sum, get(mix, block * w + pool * n + other),
                        along(other, set, from));
           if (zeroth && set == 0 && (t == 0 || block > 0))
-            sum = m.add(sum, get(mix, block * w + n * n + pool));
+            sum = m.add(sum, resting(get(mix, block * w + n * n + pool)));
         }
         (pool < pools ? x[(pool * sets + set) * parts + t][Z]
                       : z[set * parts + t]) = sum;
@@ -1212,6 +1278,100 @@ void Emitter::pulseOnStack(const Pulse &q, Value flags, Value shifts, Value coun
   pass(false);
 }
 
+/// The same with a voxel's orders spread over threads: a shift is a pass of
+/// states to the next thread.
+void Emitter::pulseSpread(const Pulse &q, Value flags, Value shifts) {
+  using arith::CmpFPredicate;
+  int64_t n = slots();
+  auto across = [&](llvm::function_ref<void(int, int)> body) {
+    for (int set = 0; set < banks; ++set)
+      for (int t = 0; t < parts; ++t)
+        body(set, t);
+  };
+  when(flag(flags, SPOIL), [&] {
+    across([&](int set, int t) {
+      for (int which : {P, M})
+        for (int64_t i = 0; i < n; ++i)
+          store(component(set, t, which), i, m.cst(0.0));
+    });
+  });
+  Value states = m.splat(b.create<arith::SIToFPOp>(
+      loc, m.real,
+      b.create<arith::IndexCastOp>(loc, b.getI32Type(), op.getStates())));
+  auto shift = [&](int64_t by) {
+    Value zero = m.cst(0.0);
+    SmallVector<Value> kept, comes;
+    for (int64_t i = 0; i < n; ++i) {
+      kept.push_back(ordered(CmpFPredicate::OLT, orderAt(i), states));
+      comes.push_back(ordered(CmpFPredicate::OLT,
+                              m.add(orderAt(i), m.cst(double(by))), states));
+    }
+    across([&](int set, int t) {
+      SmallVector<Value> p, q;
+      for (int64_t i = 0; i < n; ++i) {
+        p.push_back(load(component(set, t, P), i));
+        q.push_back(load(component(set, t, M), i));
+      }
+      // Slot `at` of this thread, counted on into the next ones'.
+      auto held = [&](ArrayRef<Value> v, int64_t at) {
+        int64_t threads = at < 0 ? -((n - 1 - at) / n) : at / n;
+        return beyond(v[at - threads * n], threads);
+      };
+      for (int64_t i = 0; i < n; ++i) {
+        Value up = held(p, i - by);
+        // What crosses zero comes from the order as far on its other side.
+        for (int64_t k = i; k < by; k += n) {
+          Value w = held(q, by - k - (k - i));
+          up = m.select(ordered(CmpFPredicate::OEQ, orderAt(i), m.cst(double(k))),
+                        set % sets == 0 ? m.neg(w) : w, up);
+        }
+        store(component(set, t, P), i, m.select(kept[i], up, zero));
+        store(component(set, t, M), i, m.select(comes[i], held(q, i + by), zero));
+      }
+    });
+  };
+  for (int64_t by : {1, 2})
+    when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, shifts, m.index(by)),
+         [&] { shift(by); });
+  auto pass = [&](bool frame) {
+    for (int64_t i = 0; i < n; ++i) {
+      Pulse own = q;
+      if (diffusion) {
+        own.e1 = m.mul(q.e1, get(damp, 2 * i)), own.d1 = m.mul(q.d1, get(damp, 2 * i));
+        own.e2 = m.mul(q.e2, get(damp, 2 * i + 1));
+        own.d2 = m.mul(q.d2, get(damp, 2 * i + 1));
+      }
+      if (velocity) {
+        own.windC = get(winding, 2 * i), own.windS = get(winding, 2 * i + 1);
+        own.wind = m.mul(q.wind, orderAt(i));
+      }
+      SmallVector<Triple> x;
+      SmallVector<Value> z;
+      across([&](int set, int t) {
+        x.push_back({load(component(set, t, P), i), load(component(set, t, M), i),
+                     load(component(set, t, Z), i)});
+      });
+      for (int c = banks * parts * 3; c < comps; ++c)
+        z.push_back(load(c, i));
+      orders(own, frame, i == 0, x, z, orderAt(i));
+      for (int c = banks * parts * 3; c < comps; ++c)
+        store(c, i, z[c - banks * parts * 3]);
+      across([&](int set, int t) {
+        for (int which : {P, M, Z})
+          store(component(set, t, which), i, x[set * parts + t][which]);
+      });
+    }
+  };
+  if (sets == 1)
+    return pass(false);
+  auto branch = b.create<scf::IfOp>(loc, flag(flags, NEW_PHASE), true);
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToStart(branch.thenBlock());
+  pass(true);
+  b.setInsertionPointToStart(branch.elseBlock());
+  pass(false);
+}
+
 void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
   int64_t n = op.getCapacity();
   when(flag(flags, SPOIL), [&] {
@@ -1306,6 +1466,61 @@ void Emitter::pulseOnGPU(const Pulse &q, Value flags, Value shifts) {
   }
 }
 
+/// One sample of a fit: the misfit beside the signal and its derivatives, and
+/// their products added to the sums so far.  Column b's start at b^2: with
+/// itself, then real and imaginary part with each column before.
+void Emitter::compare(Value row, SmallVector<Pair> v) {
+  Value ar = gather(op.getGuessRe()), ai = gather(op.getGuessIm());
+  auto [re, im] = v[0];
+  v.push_back({m.sub(m.sub(m.mul(ar, re), m.mul(ai, im)), gather(op.getDataRe(), {row})),
+               m.sub(m.mad(ar, im, m.mul(ai, re)), gather(op.getDataIm(), {row}))});
+  auto grow = [&](int64_t at, Value by) { set(products, m.add(get(products, at), by), at); };
+  for (int64_t n = 0, count = v.size(); n < count; ++n) {
+    auto [br, bi] = v[n];
+    grow(n * n, m.mad(br, br, m.mul(bi, bi)));
+    for (int64_t k = 0; k < n; ++k) {
+      auto [cr, ci] = v[k];
+      grow(n * n + 1 + 2 * k, m.mad(cr, br, m.mul(ci, bi)));
+      grow(n * n + 2 + 2 * k, m.sub(m.mul(cr, bi), m.mul(ci, br)));
+    }
+  }
+}
+
+/// Write the coefficients of a part of the train, and start the next one's.
+void Emitter::finishPart(Value part) {
+  Value all = b.create<arith::DivUIOp>(
+      loc, b.create<memref::DimOp>(loc, op.getSignal(), 0), rows);
+  auto finish = [&](Value r) {
+    auto sum = [&](int64_t j) -> Value {
+      return b.create<memref::LoadOp>(
+          loc, sums, m.iadd(m.imul(r, m.index(2 * parts)), m.index(j)));
+    };
+    // The parts of one coefficient follow each other.
+    Value row = m.iadd(m.imul(r, all), part);
+    write(op.getSignal(), {row}, sum(0), sum(1));
+    if (parts == 1)
+      return;
+    Value ar = gather(op.getAmplitudeRe()), ai = gather(op.getAmplitudeIm());
+    for (int t = 1; t < parts; ++t) {
+      Value f = gather(op.getChain(), {m.index(t - 1)});
+      Value re = m.mul(sum(2 * t), f), im = m.mul(sum(2 * t + 1), f);
+      write(op.getJacobian(), {row, m.index(t - 1)},
+            m.sub(m.mul(ar, re), m.mul(ai, im)), m.mad(ar, im, m.mul(ai, re)));
+    }
+  };
+  if (!unroll) {
+    loop(m.index(0), rows, finish);
+    loop(m.index(0), m.imul(rows, m.index(2 * parts)), [&](Value i) {
+      b.create<memref::StoreOp>(loc, m.cst(0.0), sums, i);
+    });
+    return;
+  }
+  for (int64_t r = 0; r < COEFFICIENTS; ++r)
+    when(m.less(m.index(r), rows), [&] { finish(m.index(r)); });
+  for (int64_t i = 0; i < COEFFICIENTS * 2 * parts; ++i)
+    set(sums, m.cst(0.0), i);
+}
+
 void Emitter::sample(Value j) {
   Value flags = table(op.getSampleInts(), j, 0);
   Value shifts = asIndex(table(op.getSampleInts(), j, 1));
@@ -1373,6 +1588,17 @@ void Emitter::sample(Value j) {
       Value v;
       if (!unroll) {
         v = load(now, component(set, t, P), m.isub(m.index(0), shifts));
+      } else if (spread) {
+        Value held = cell();
+        Emitter::set(held, load(component(set, t, P), 0));
+        for (int64_t by : {1, 2})
+          when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, shifts,
+                                       m.index(by)),
+               [&] {
+                 Value w = beyond(load(component(set, t, M), by % slots()), by / slots());
+                 Emitter::set(held, set % sets == 0 ? m.neg(w) : w);
+               });
+        v = get(held);
       } else {
         v = load(component(set, t, P), 0);
         for (int64_t by : {1, 2}) {
@@ -1384,6 +1610,11 @@ void Emitter::sample(Value j) {
       }
       zeroth.push_back(v);
     }
+  // The zeroth order's thread alone has the sample.
+  OpBuilder::InsertionGuard guard(b);
+  if (thread)
+    b.setInsertionPointToStart(
+        b.create<scf::IfOp>(loc, mine, /*withElse=*/false).thenBlock());
   SmallVector<Value> held(zeroth);
   held.resize(sets * parts);
   for (int t = 0; mix && t < parts; ++t) {
@@ -1465,6 +1696,8 @@ void Emitter::sample(Value j) {
   if (!op.getProjected()) {
     Value row = asIndex(table(op.getSampleInts(), j, 2));
     auto all = contributions(m.index(0));
+    if (products)
+      return compare(row, all);
     for (int t = 0; t < parts; ++t) {
       auto v = all[t];
       if (t == 0) {
@@ -1487,22 +1720,42 @@ void Emitter::sample(Value j) {
       }
     }
   };
-  if (!unroll) {
+  if (!unroll)
     loop(m.index(0), rows, accumulate);
-    return;
-  }
   // Two halves: most bases need the first only.
-  for (int64_t half = 0; half < 2; ++half)
+  for (int64_t half = 0; unroll && half < 2; ++half)
     when(m.less(m.index(half * COEFFICIENTS / 2), rows), [&] {
       for (int64_t r = 0; r < COEFFICIENTS / 2; ++r)
         when(m.less(m.index(half * COEFFICIENTS / 2 + r), rows),
              [&] { accumulate(m.index(half * COEFFICIENTS / 2 + r)); });
     });
+  when(flag(flags, LAST), [&] {
+    finishPart(asIndex(table(op.getSampleInts(), j, 2)));
+  });
 }
 
 void Emitter::run(Value voxelStart) {
   voxel = voxelStart;
   Value zero = m.index(0), one = m.index(1);
+  if (thread) { // threads past the last voxel's repeat it and write nothing
+    Value last = m.isub(voxels, one);
+    Value i = b.create<arith::IndexCastOp>(loc, b.getI32Type(), thread);
+    place = b.create<arith::SIToFPOp>(loc, m.real, i);
+    mine = b.create<arith::AndIOp>(
+        loc, m.less(voxel, voxels),
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, thread, zero));
+    voxel = b.create<arith::MinSIOp>(loc, voxel, last);
+  } else if (spread) {
+    place = m.cst(0.0);
+    for (int64_t lane = 0; lane < spread; ++lane)
+      place = b.create<vector::InsertOp>(
+          loc, b.create<arith::ConstantOp>(loc, b.getFloatAttr(m.real, double(lane)))
+                   .getResult(),
+          place, ArrayRef<int64_t>{lane});
+  }
+  if (spread)
+    first = m.select(ordered(arith::CmpFPredicate::OLT, place, m.cst(0.5)),
+                     m.cst(1.0), m.cst(0.0));
 
   // Rates in 1/s from times in ms; slopes are minus their derivatives.
   Value thousand = m.cst(1000.0);
@@ -1551,7 +1804,7 @@ void Emitter::run(Value voxelStart) {
   // The states: at rest, so that only the longitudinal zeroth order is one.
   relax = cell(6), turn = cell(4), decay = cell(4);
   if (unroll) {
-    int64_t n = looped ? 0 : op.getCapacity();
+    int64_t n = looped ? 0 : slots();
     state = cell(comps * row());
     if (looped) {
       lower = cell(2 * banks * parts);
@@ -1563,7 +1816,7 @@ void Emitter::run(Value voxelStart) {
     }
     for (int c = 0; c < comps; ++c)
       for (int64_t k = 0; k < n; ++k)
-        store(c, k, m.cst(!mix && c == Z && k == 0 ? 1.0 : 0.0));
+        store(c, k, !mix && c == Z && k == 0 ? resting(m.cst(1.0)) : m.cst(0.0));
   } else {
     // Orders -2 to n + 1, the last two always zero.
     stride = m.iadd(op.getStates(), m.index(2 * GHOSTS));
@@ -1592,7 +1845,7 @@ void Emitter::run(Value voxelStart) {
           set(rests, v, derivative(t) * n + pool);
         int comp = pool < pools ? component(pool * sets, t, Z) : bound(0, t);
         if (unroll)
-          store(comp, 0, v);
+          store(comp, 0, resting(v));
         else
           store(zero, comp, zero, v);
       }
@@ -1603,8 +1856,10 @@ void Emitter::run(Value voxelStart) {
   for (int64_t i = 0; i < 4; ++i)
     set(decay, m.cst(0.0), i);
   if (diffusion) {
-    if (looped) {
-      damp = cell(2 * op.getCapacity());
+    if (looped || spread) {
+      damp = cell(2 * slots());
+      for (int64_t i = 0; spread && i < 2 * slots(); ++i)
+        set(damp, m.cst(1.0), i);
     } else if (unroll) {
       damp = cell(3);
       for (int64_t i = 0; i < 3; ++i)
@@ -1616,7 +1871,11 @@ void Emitter::run(Value voxelStart) {
     }
   }
   if (velocity) {
-    if (looped || !unroll)
+    if (spread) {
+      winding = cell(2 * slots());
+      for (int64_t i = 0; i < 2 * slots(); ++i)
+        set(winding, m.cst(i % 2 ? 0.0 : 1.0), i);
+    } else if (looped || !unroll)
       winding = looped ? cell(2 * op.getCapacity())
                        : Value(b.create<memref::AllocaOp>(
                              loc, MemRefType::get({ShapedType::kDynamic}, m.number()),
@@ -1638,6 +1897,13 @@ void Emitter::run(Value voxelStart) {
         b.create<memref::StoreOp>(loc, m.cst(0.0), sums, i);
       });
     }
+  }
+
+  if (op.getDataRe()) {
+    int64_t count = (parts + 1) * (parts + 1);
+    products = cell(count);
+    for (int64_t i = 0; i < count; ++i)
+      set(products, m.cst(0.0), i);
   }
 
   Value pulses = b.create<memref::DimOp>(loc, op.getPulseInts(), 0);
@@ -1686,7 +1952,12 @@ void Emitter::run(Value voxelStart) {
       }
       if (velocity) {
         Value one = m.mul(velocity, m.splat(value(wound)));
-        if (unroll && !looped) {
+        if (spread) {
+          for (int64_t i = 0; i < slots(); ++i) {
+            auto [cosine, sine] = turned(m.mul(one, orderAt(i)));
+            set(winding, cosine, 2 * i), set(winding, sine, 2 * i + 1);
+          }
+        } else if (unroll && !looped) {
           auto [cosine, sine] = turned(one);
           set(winding, cosine, 0), set(winding, sine, 1);
         } else {
@@ -1701,20 +1972,29 @@ void Emitter::run(Value voxelStart) {
       }
       if (diffusion) {
         Value rate = m.neg(m.mul(diffusion, dt));
-        if (unroll && !looped) {
+        auto spreads = [&](Value l) -> Pair { // of order l: along, across
+          Value square = m.mul(l, l);
+          Value across = m.add(m.add(square, l), m.cst(1.0 / 3.0));
+          return {m.expAndExpm1(m.mul(rate, square)).first,
+                  m.expAndExpm1(m.mul(rate, across)).first};
+        };
+        if (spread) {
+          for (int64_t i = 0; i < slots(); ++i) {
+            auto [along, across] = spreads(orderAt(i));
+            set(damp, along, 2 * i), set(damp, across, 2 * i + 1);
+          }
+        } else if (unroll && !looped) {
           Value g = m.expAndExpm1(rate).first;
           set(damp, g, 0);
           set(damp, m.mul(g, g), 1);
           set(damp, m.expAndExpm1(m.mul(rate, m.cst(1.0 / 3.0))).first, 2);
         } else {
           loop(zero, op.getStates(), [&](Value k) {
-            Value l = asNumber(k), square = m.mul(l, l);
-            Value across = m.add(m.add(square, l), m.cst(1.0 / 3.0));
+            auto [along, across] = spreads(asNumber(k));
             Value at = m.imul(k, m.index(2));
-            b.create<memref::StoreOp>(loc, m.expAndExpm1(m.mul(rate, square)).first,
-                                      damp, ValueRange{at});
-            b.create<memref::StoreOp>(loc, m.expAndExpm1(m.mul(rate, across)).first,
-                                      damp, ValueRange{m.iadd(at, m.index(1))});
+            b.create<memref::StoreOp>(loc, along, damp, ValueRange{at});
+            b.create<memref::StoreOp>(loc, across, damp,
+                                      ValueRange{m.iadd(at, m.index(1))});
           });
         }
       }
@@ -1801,7 +2081,9 @@ void Emitter::run(Value voxelStart) {
       }
     }
 
-    if (looped)
+    if (spread)
+      pulseSpread(q, flags, shifts);
+    else if (looped)
       pulseOnStack(q, flags, shifts, asIndex(table(op.getPulseInts(), i, 3)));
     else if (unroll)
       pulseOnGPU(q, flags, shifts);
@@ -1814,30 +2096,13 @@ void Emitter::run(Value voxelStart) {
     loop(first, end, [&](Value j) { sample(j); });
   });
 
-  if (!op.getProjected())
-    return;
-  auto finish = [&](Value r) {
-    auto sum = [&](int64_t j) -> Value {
-      return b.create<memref::LoadOp>(
-          loc, sums, m.iadd(m.imul(r, m.index(2 * parts)), m.index(j)));
-    };
-    write(op.getSignal(), {r}, sum(0), sum(1));
-    if (parts == 1)
-      return;
-    Value ar = gather(op.getAmplitudeRe()), ai = gather(op.getAmplitudeIm());
-    for (int t = 1; t < parts; ++t) {
-      Value f = gather(op.getChain(), {m.index(t - 1)});
-      Value re = m.mul(sum(2 * t), f), im = m.mul(sum(2 * t + 1), f);
-      write(op.getJacobian(), {r, m.index(t - 1)},
-            m.sub(m.mul(ar, re), m.mul(ai, im)), m.mad(ar, im, m.mul(ai, re)));
+  for (int64_t n = 0; products && n <= parts; ++n)
+    for (int64_t k = 0; k <= n; ++k) {
+      bool same = k == n;
+      write(op.getSignal(), {m.index(n * (n + 1) / 2 + k)},
+            get(products, same ? n * n : n * n + 1 + 2 * k),
+            same ? m.cst(0.0) : get(products, n * n + 2 + 2 * k));
     }
-  };
-  if (!unroll) {
-    loop(zero, rows, finish);
-    return;
-  }
-  for (int64_t r = 0; r < COEFFICIENTS; ++r)
-    when(m.less(m.index(r), rows), [&] { finish(m.index(r)); });
 }
 
 struct LowerEPGPass : PassWrapper<LowerEPGPass, OperationPass<ModuleOp>> {
@@ -1851,6 +2116,9 @@ struct LowerEPGPass : PassWrapper<LowerEPGPass, OperationPass<ModuleOp>> {
   Option<bool> unroll{*this, "unroll-orders",
                       llvm::cl::desc("Keep the orders in registers"),
                       llvm::cl::init(false)};
+  Option<bool> vectors{*this, "threads-as-lanes",
+                       llvm::cl::desc("A CPU's vector for the threads that share a voxel"),
+                       llvm::cl::init(false)};
 
   StringRef getArgument() const final { return "mri-lower-epg"; }
   StringRef getDescription() const final {
@@ -1900,16 +2168,32 @@ struct LowerEPGPass : PassWrapper<LowerEPGPass, OperationPass<ModuleOp>> {
       OpBuilder b(op);
       Location loc = op.getLoc();
       Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
-      Value step = b.create<arith::ConstantIndexOp>(loc, lanes);
+      int64_t spread = unroll ? op.getSpread() : 0;
+      bool warps = spread && !vectors;
+      Value step = b.create<arith::ConstantIndexOp>(loc, spread ? 1 : lanes);
       // The signal is interleaved complex, two numbers per voxel.
       Value voxels = b.create<arith::DivUIOp>(
           loc, b.create<memref::DimOp>(loc, op.getSignal(), 1),
           b.create<arith::ConstantIndexOp>(loc, 2));
-      auto loop = b.create<scf::ParallelOp>(loc, ValueRange{zero}, ValueRange{voxels},
+      Value count = voxels, shared;
+      if (warps) { // whole blocks, so that no thread of a warp stays away
+        auto index = [&](int64_t v) -> Value {
+          return b.create<arith::ConstantIndexOp>(loc, v);
+        };
+        shared = index(spread);
+        Value threads = b.create<arith::MulIOp>(loc, voxels, shared);
+        Value blocks = b.create<arith::DivUIOp>(
+            loc, b.create<arith::AddIOp>(loc, threads, index(BLOCK - 1)), index(BLOCK));
+        count = b.create<arith::MulIOp>(loc, blocks, index(BLOCK));
+      }
+      auto loop = b.create<scf::ParallelOp>(loc, ValueRange{zero}, ValueRange{count},
                                             ValueRange{step});
       b.setInsertionPointToStart(loop.getBody());
       Value voxel = loop.getInductionVars()[0];
-      if (unroll)
+      if (warps)
+        Emitter(b, op, 1, true, voxels, b.create<arith::RemUIOp>(loc, voxel, shared))
+            .run(b.create<arith::DivUIOp>(loc, voxel, shared));
+      else if (unroll)
         Emitter(b, op, lanes, unroll, voxels).run(voxel);
       else
         outline(b, op, voxel, voxels);

@@ -125,23 +125,38 @@ with 4 coils, 5 coefficients, 10 steps of 10 cg iterations:
 
 Memory comes first in what a fit keeps:
 
-- Without an encoding the voxels are apart. Each voxel's `[J, y - M(x)]` is reduced by a
-  QR factorization to a matrix with one row more than there are parameters, a slab of
-  voxels at a time (`_model._Reduced`; BlochSim's `_execution.py` cuts voxels the same
-  way). Nothing with as many rows as there are samples outlives its slab.
+- Without an encoding the voxels are apart, and neither signal nor derivative is stored.
+  The simulation kernel compares each sample with the data as it is made and adds up the
+  products of the columns `[J, M(x) - y]` (`fit` of `mri.epg`, `_epg.products`): 64 bytes
+  per voxel for T1, T2 and the amplitude, whatever the number of samples. Gauss-Newton
+  takes their triangular factor, with one row more than there are parameters
+  (`_model._Reduced`); `mr.varpro` eliminates the amplitude from them. The misfit itself
+  is a column, not `y`: near the solution its products with the derivatives would
+  otherwise be differences of large numbers.
+- Slice profiles, several pools and trains run to their steady state have no such kernel.
+  They get the factor by a QR factorization, a slab of voxels at a time (BlochSim's
+  `_execution.py` cuts voxels the same way).
 - With an encoding, `J` is kept whole. Damping needs the derivative of the point before
   when a step is refused. Two are held up to 64 MiB each; beyond, one, and a refused step
   simulates once more.
-- `mr.varpro` and the products of a Jacobian too large to keep work in the same slabs:
+- The gradients of `mr.varpro` and the products of a Jacobian too large to keep work in
+  the same slabs:
   16 MiB on a CPU, 64 on a card.
 
 A fingerprinting fit without an encoding, 500 samples, T1 and T2, 10 steps of 10 cg
 iterations on four CPU cores, peak of the process beside the data:
 
-| Image | before | in slabs |
+| 128 x 128 | derivatives kept | in slabs | summed in the kernel |
+|---|---|---|---|
+| `gauss_newton` | 13.0 s, 503 MiB | 3.8 s, 69 MiB | 0.6 s, 13 MiB |
+| `varpro` | 9.9 s, 571 MiB | 6.8 s, 70 MiB | 0.7 s, 11 MiB |
+
+The same on an A40, 256 x 256 (the images themselves are 250 MiB):
+
+| 256 x 256 | in slabs of 64 MiB | summed in the kernel |
 |---|---|---|
-| 128 x 128, `gauss_newton` | 13.0 s, 503 MiB | 3.8 s, 69 MiB |
-| 128 x 128, `varpro` | 9.9 s, 571 MiB | 6.8 s, 70 MiB |
+| `gauss_newton` | 514 ms, 184 MiB | 53 ms, 49 MiB |
+| `varpro` | 574 ms, 236 MiB | 48 ms, 27 MiB |
 
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.

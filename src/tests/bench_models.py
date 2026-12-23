@@ -77,6 +77,11 @@ cases = {
         "MRFModel",
         dict(flip=mrf_flips, TR=12.0, TI=20.0, phases=spoil),
     ),
+    "MRF, RF spoiled, 24 orders": (
+        mr.MRF(mrf_flips, 12.0, TI=20.0, phases=spoil, states=24),
+        "MRFModel",
+        dict(flip=mrf_flips, TR=12.0, TI=20.0, phases=spoil, states=24),
+    ),
 }
 name = (
     torch.cuda.get_device_name()

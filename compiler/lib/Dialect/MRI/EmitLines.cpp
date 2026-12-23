@@ -1176,13 +1176,19 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\t\t\t\t\tr.buf[0] = first + k * A;\n\t\t\t\t\tr.buf[1] = second + k * Bs;\n"
          << "\t\t\t\t\tok = until(2) || in1(r, s);\n\t\t\t\t}\n\n"
          << "\t\t\t\tr.buf[0] = first;\n\t\t\t\tr.buf[1] = second;\n"
+         << "\t\t\t\tif (ok)\n\t\t\t\t\tbefore_middle(s);\n\n"
          << "\t\t\t\tok = ok && (until(3) || mid(r, s));\n\n"
+         << "\t\t\t\tif (ok && (f + 1 == items) && (c + 1 == coils) && (z0 + zs >= r.P[0]))\n"
+         << "\t\t\t\t\tafter_middle(s);\n\n"
          << "\t\t\t\tfor (size_t k = 0; ok && (k < count); k++) {\n\n"
          << "\t\t\t\t\tr.buf[0] = first + k * A;\n\t\t\t\t\tr.buf[1] = second + k * Bs;\n"
          << "\t\t\t\t\tok = until(4) || out1(r, s);\n\t\t\t\t}\n\t\t\t}\n\n"
          << "\t\t\tr.z0 = 0;\n\t\t\tr.zs = zs;\n#endif\n";
     else if (!oneBlock)
-      os << "\t\t\tok = mid(r, s);\n";
+      os << "\t\t\tbefore_middle(s);\n\t\t\tok = mid(r, s);\n\n"
+         << "\t\t\tif (ok && (f + 1 == items) && (c + 1 == coils))\n\t\t\t\tafter_middle(s);\n";
+    else
+      os << "\t\t\tbefore_middle(s);\n";
     os << "\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.dst = dst + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"

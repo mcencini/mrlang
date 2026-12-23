@@ -25,9 +25,12 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from ._autograd import recorded
+from . import _stream
+from ._autograd import plain, recorded
+from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
 from ._priors import _shrink_in_place, low_rank_threshold, singular_values
+from ._smooth import proximal
 from ._solvers import soft_threshold
 from ._wavelet import AnyWavelet
 
@@ -40,6 +43,7 @@ __all__ = [
     "LocallyLowRank",
     "NonNegative",
     "ImplicitPrior",
+    "SmoothPrior",
 ]
 
 
@@ -465,20 +469,62 @@ class ImplicitPrior(Prior):
     """A denoiser used as the proximal step (plug and play).
 
     ``denoiser(x)``, or ``denoiser(x, sigma)`` when ``sigma`` is given, on the
-    complex image; it does not depend on the solver's step size.  With
-    ``transform`` (a linear operator) it works on ``transform(x)``, which
-    needs ``admm``.
+    complex image; it does not depend on the solver's step size.  ``mr.Denoiser``
+    makes one of any PyTorch network.  With ``transform`` (a linear operator) it
+    works on ``transform(x)``, which needs ``admm``.
+
+    ``sigma`` may be a sequence, one level per iteration with the last repeated
+    (annealing), and a tensor to be learned.  With ``step=True`` the denoiser is
+    also given the iteration's number, as ``step=k``.  The gradient of a whole
+    solver is then that of the last level.
     """
 
     def __init__(
         self,
         denoiser: Callable[..., torch.Tensor],
-        sigma: float | None = None,
+        sigma: float | Sequence[float] | torch.Tensor | None = None,
         *,
         transform: LinearOperator | None = None,
+        step: bool = False,
     ) -> None:
+        if sigma is not None and not isinstance(sigma, int | float | torch.Tensor):
+            sigma = tuple(float(s) for s in sigma)
+        if isinstance(sigma, tuple) and not sigma:
+            raise ValueError("sigma is a level, or a sequence of at least one")
         self.denoiser, self.sigma = denoiser, sigma
+        self.step = bool(step)
         self._transform = transform
+        self._k = None  # the iteration, where someone counts
+
+    @property
+    def _varies(self) -> bool:
+        many = isinstance(self.sigma, tuple) or (
+            isinstance(self.sigma, torch.Tensor) and self.sigma.dim() == 1
+        )
+        return many or self.step
+
+    def _at(self, k: int) -> ImplicitPrior:
+        """This prior in iteration ``k``."""
+        if not self._varies:
+            return self
+        other = copy.copy(self)
+        other._k = k
+        return other
+
+    def _counted(self):
+        """The proximal step of a solver that calls it once per iteration."""
+        if not self._varies:
+            return self
+        return _Counted(self)
+
+    def _steady(self):
+        inner = getattr(self.denoiser, "_steady", None)
+        other = self._at(1 << 30) if not self.step else self
+        if inner is None:
+            return other
+        other = copy.copy(other)
+        other.denoiser = inner()
+        return other
 
     def transform(self, shape):
         if self._transform is not None and self._transform.ishape != tuple(shape):
@@ -488,4 +534,158 @@ class ImplicitPrior(Prior):
         return self._transform
 
     def prox(self, v, step):
-        return self.denoiser(v) if self.sigma is None else self.denoiser(v, self.sigma)
+        k, sigma = self._k or 0, self.sigma
+        if isinstance(sigma, tuple) or getattr(sigma, "ndim", 0):
+            sigma = sigma[min(k, len(sigma) - 1)]
+        extra = {"step": k} if self.step else {}
+        if isinstance(self.denoiser, Denoiser) and not self.denoiser._forward_hooks:
+            return self.denoiser._call(v, sigma, extra, v)
+        given = () if sigma is None else (sigma,)
+        return self.denoiser(v, *given, **extra)
+
+
+class _Counted(Prior):
+    """An ``ImplicitPrior`` inside one run of a solver, which counts."""
+
+    def __init__(self, prior: ImplicitPrior) -> None:
+        self._prior, self._k = prior, 0
+        self.denoiser = prior.denoiser
+        self.transform, self._steady = prior.transform, prior._steady
+
+    def prox(self, v, step):
+        self._k += 1
+        return self._prior._at(self._k - 1).prox(v, step)
+
+
+class SmoothPrior(Prior):
+    """``weight * scale^2 * E(x / scale, sigma)``, with ``E`` the energy a network
+    gives, such as ``mr.nets.WCRR.pretrained()``.
+
+    With its gradient, ``mr.nmapg`` minimizes it directly, which is what it is for::
+
+        prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.01, sigma=0.03)
+        x = mr.nmapg(A.N, A.H(y), prior)
+
+    In ``mr.fista`` and ``mr.admm`` every proximal step is a small such problem.
+
+    Parameters
+    ----------
+    net
+        A module with ``energy(x, sigma)``, one value per item of a real ``(n, 2,
+        *spatial)``, and, if it can do better than automatic differentiation,
+        ``gradient(x, sigma)``.  Through one that also has ``planes(area, budget)`` and
+        ``roll(sigma, plane, device)`` (WCRR has), a volume goes a few planes at a time,
+        from wherever it is; no more of it than those is on ``device``.
+    weight, sigma
+        Numbers, or scalar tensors to be learned.
+    scale
+        The value of the image that is 1 to the network.
+    spatial
+        How many trailing axes are space; those in front are separate images.
+    device
+        Where the network runs; that of the image by default.
+    """
+
+    def __init__(
+        self,
+        net: torch.nn.Module,
+        weight: float | torch.Tensor,
+        sigma: float | torch.Tensor | None = None,
+        *,
+        scale: float = 1.0,
+        spatial: int = 3,
+        device: str | torch.device | None = None,
+    ) -> None:
+        self.net, self.weight, self.sigma = net, _weight(weight), sigma
+        self.scale, self.spatial = float(scale), int(spatial)
+        self.device = None if device is None else torch.device(device)
+
+    def _on(self, x) -> torch.device:
+        device = x.device if self.device is None else self.device
+        for t in itertools.chain(self.net.parameters(), self.net.buffers()):
+            if t.device != _stream._device(device):
+                self.net.to(device)
+            break
+        return device
+
+    def _enter(self, x):
+        """Real and imaginary part as channels, in units of ``scale``."""
+        planes = torch.stack([x.real, x.imag], 1) if x.is_complex() else x[:, None]
+        return planes / self.scale
+
+    def _leave(self, g, x):
+        g = g * self.scale
+        if x.is_complex():
+            return torch.complex(g[:, 0], g[:, 1])
+        return g[:, 0]
+
+    def _given(self):
+        return () if self.sigma is None else (self.sigma,)
+
+    def _both(self, x):
+        """Value and gradient, nothing recorded."""
+        device = self._on(x)
+        flat = x.reshape(-1, *x.shape[-self.spatial :])
+        out = torch.empty_like(flat)
+        total = 0.0
+        with torch.no_grad():
+            for image, into in zip(flat, out, strict=True):
+                if hasattr(self.net, "roll"):
+                    total = total + self._rolled(image, into, device)
+                    continue
+                part = self._enter(image[None].to(device))
+                if hasattr(self.net, "both"):
+                    value, g = self.net.both(part, *self._given())
+                else:
+                    value, g = self._by_autograd(part)
+                total = total + value.sum()
+                into.copy_(self._leave(g, flat)[0])
+        weight = plain(self.weight)
+        return weight * self.scale**2 * total, out.mul_(weight).view(x.shape)
+
+    def _rolled(self, image, into, device):
+        plane, depth = image.shape[1:], image.shape[0]
+        budget = _stream.budget(_stream._device(device))
+        step = self.net.planes(math.prod(plane), budget)
+        roll = self.net.roll(*self._given(), plane, device)
+        total, at = 0.0, 0
+        for start in range(0, depth, step):
+            part = self._enter(image[None, start : start + step].to(device))[0]
+            value, g = roll.push(part, start + step >= depth)
+            total = total + value
+            count = g.shape[1]
+            into[at : at + count] = self._leave(g[None], image)[0]
+            at += count
+        return total
+
+    def _by_autograd(self, part, create_graph=False):
+        with torch.enable_grad():
+            part = part if part.requires_grad else part.detach().requires_grad_()
+            value = self.net.energy(part, *self._given())
+            (g,) = torch.autograd.grad(value.sum(), part, create_graph=create_graph)
+        return value if create_graph else value.detach(), g
+
+    def gradient(self, x: torch.Tensor) -> torch.Tensor:
+        """The gradient at ``x``; differentiable, with the whole volume at once where
+        that is recorded."""
+        held = [self.weight, self.sigma, *self.net.parameters()]
+        if not recorded(x, *held):
+            return self._both(x)[1]
+        device = self._on(x)
+        flat = x.reshape(-1, *x.shape[-self.spatial :]).to(device)
+        planes = self._enter(flat)
+        if hasattr(self.net, "gradient"):
+            g = self.net.gradient(planes, *self._given())
+        else:
+            g = self._by_autograd(planes, create_graph=True)[1]
+        return (self.weight * self._leave(g, flat)).reshape(x.shape).to(x.device)
+
+    def __call__(self, x):
+        if not recorded(x, self.weight, self.sigma, *self.net.parameters()):
+            return self._both(x)[0]
+        flat = x.reshape(-1, *x.shape[-self.spatial :]).to(self._on(x))
+        value = self.net.energy(self._enter(flat), *self._given()).sum()
+        return self.weight * self.scale**2 * value
+
+    def prox(self, v, step):
+        return proximal(self, v, step)

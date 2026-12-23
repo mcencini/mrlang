@@ -373,7 +373,14 @@ void AdjointOp::getCanonicalizationPatterns(RewritePatternSet &results,
 
 LogicalResult EPGOp::verify() {
   bool derivatives = !getWrt().empty();
-  if (derivatives != static_cast<bool>(getJacobian()))
+  if (int64_t n = getSpread();
+      n && ((n != 4 && n != 8 && n != 16 && n != 32) || getCapacity() < 1 ||
+            getCapacity() % n))
+    return emitOpError("`spread` divides a warp and the capacity");
+  if (getDataRe() && (getJacobian() || getProjected()))
+    return emitOpError("`fit` keeps no jacobian and compares samples, not their "
+                       "projection");
+  if (!getDataRe() && derivatives != static_cast<bool>(getJacobian()))
     return emitOpError("needs a jacobian buffer exactly when `wrt` names a property");
   int64_t last = -1;
   for (int64_t p : getWrt()) {
@@ -443,7 +450,13 @@ LogicalResult EPGOp::verify() {
       (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))) ||
       (getVelocity() && failed(check(getVelocity(), 1, real, "velocity"))))
     return failure();
-  if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
+  if (getDataRe()) {
+    if (failed(check(getDataRe(), 2, real, "data")) ||
+        failed(check(getDataIm(), 2, real, "data")) ||
+        failed(check(getGuessRe(), 1, real, "guess")) ||
+        failed(check(getGuessIm(), 1, real, "guess")))
+      return failure();
+  } else if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
                       failed(check(getJacobian(), 3, real, "jacobian"))))
     return failure();
   return success();

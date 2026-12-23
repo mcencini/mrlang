@@ -295,6 +295,11 @@ def _nothing_to_solve(b: torch.Tensor) -> bool:
     return size == 0.0
 
 
+def _counted(prior):
+    """``prior`` for one run, where its step changes with the iteration."""
+    return prior._counted() if hasattr(prior, "_counted") else prior
+
+
 def _check_untransformed(prior, shape) -> None:
     """Proximal gradient steps take a prior on the image itself."""
     if hasattr(prior, "prox") and prior.transform(shape) is not None:
@@ -361,7 +366,7 @@ def fista(
             step = 0.95 / max_eig(normal, b)
         steps = _steps(step, iters, continuation, hogwild)
         how = {"tol": tol, "check": check, "pqr": pqr}
-        x = _run_fista(normal, b, prior, x0, steps, monitor=monitor, **how)
+        x = _run_fista(normal, b, _counted(prior), x0, steps, monitor=monitor, **how)
     if not recording or not steps:
         return x
     last = steps[-1][1] / steps[-1][0]  # what continuation made of the weight
@@ -608,8 +613,9 @@ def admm(
     recording = torch.is_grad_enabled()
     how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
     with _stream.reserve(b, vectors), torch.no_grad():
+        counted = [_counted(p) for p in priors]
         x, u, rho = _run_admm(
-            normal, b, priors, G, rhos, x0, balance, hogwild, monitor, **how
+            normal, b, counted, G, rhos, x0, balance, hogwild, monitor, **how
         )
     if not recording or not iters:
         return x

@@ -1006,6 +1006,8 @@ void* scratch(int slot, size_t bytes);
 
 /* The stream the kernels run on: PyTorch's current one, set by the caller. */
 cudaStream_t stream(void);
+void before_middle(cudaStream_t s);
+void after_middle(cudaStream_t s);
 
 #else /* the host: the same blocks, one after the other, as one thread */
 
@@ -1393,6 +1395,8 @@ inline void* scratch(int slot, size_t bytes)
 }
 
 inline cudaStream_t stream(void) { return nullptr; }
+inline void before_middle(cudaStream_t) {}
+inline void after_middle(cudaStream_t) {}
 
 inline Tune& tune(void)
 {

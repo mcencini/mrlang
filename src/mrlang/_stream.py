@@ -276,6 +276,22 @@ def free_memory(device: torch.device) -> int:
     return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
 
+def _allowed(free: int, settings) -> int:
+    """What of ``free`` bytes may be taken: less the headroom, or as set by hand."""
+    budget = int(free * (1.0 - settings.headroom))
+    return budget if settings.budget is None else min(budget, settings.budget)
+
+
+def budget(device: torch.device) -> int:
+    """Bytes a step that is no operator (a denoiser, a learned prior) may take on
+    ``device`` now, inside a solver less what its vectors will."""
+    settings, solve = _SETTINGS.get(), _SOLVE.get()
+    left = _allowed(free_memory(device), settings)
+    if solve is not None and solve.device == device:
+        left = min(left, _allowed(solve.free, settings) - solve.state)
+    return max(left, 0)
+
+
 def _free_windows() -> int:
     """Physical memory available, from GlobalMemoryStatusEx."""
 
@@ -533,9 +549,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     input_on_host = input_device != device and split.sliced
     free = solve.free if solve is not None else free_memory(device)
     state = solve.state if solve is not None else 0
-    budget = int(free * (1.0 - s.headroom))
-    if s.budget is not None:
-        budget = min(budget, s.budget)
+    budget = _allowed(free, s)
     budget = max(budget - state, 0)  # what the solver's vectors leave
     # What is streamed from the host is page-locked where it lies, so that
     # its crossings overlap the arithmetic without the user asking.
@@ -581,9 +595,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             freed += _runtime.release_scratch(device)
         if freed:
             free = free_memory(device)
-            budget = int(free * (1.0 - s.headroom))
-            if s.budget is not None:
-                budget = min(budget, s.budget)
+            budget = _allowed(free, s)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
     elif each * split.count <= budget and (
