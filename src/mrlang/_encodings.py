@@ -318,8 +318,22 @@ def _stack(traj, weights, spatial):
     return plane[0].contiguous(), w
 
 
+#: The one-operator form of segments along the readout is taken when the
+#: samples of one coil are at least this many times the voxels, for L
+#: segments: ``SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * L``.  Its normal costs
+#: transforms per segment and a matrix per pair, whatever the samples; the
+#: chains cost two NUFFTs per segment.  Measured on 4 CPU cores, 8 coils,
+#: 64^3: 1,024k samples, L = 2, 4, 8: 269, 675, 2103 ms against 743, 1553,
+#: 2738 ms; 102k samples, L = 4: 658 against 221 ms.  Not yet measured on a
+#: card.
+SEGMENTS_FROM = (0.9, 0.2)
+
+
 def Segmented(  # noqa: N802
-    encoding: LinearOperator, b: torch.Tensor, c: torch.Tensor
+    encoding: LinearOperator,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    form: str = "auto",
 ) -> LinearOperator:
     r"""``sum_l diag(b_l) E diag(c_l)``: an encoding with an effect along the
     readout that separates into ``L`` terms (off-resonance, T2* decay).
@@ -335,7 +349,13 @@ def Segmented(  # noqa: N802
     the Toeplitz one with a function per pair of segments, upper triangle
     only, instead of two transforms per segment and coil.  Otherwise the
     result is the sum of the ``L`` chains.
+
+    ``form`` is "auto" (the one operator where it fits and the samples are
+    many enough for it to be the faster normal, see ``SEGMENTS_FROM``),
+    "basis" (the one operator wherever it fits) or "chains".
     """
+    if form not in ("auto", "basis", "chains"):
+        raise ValueError('form is "auto", "basis" or "chains"')
     from ._linop import Diagonal, Multiply, _Compose
 
     b, c = torch.as_tensor(b), torch.as_tensor(c)
@@ -362,6 +382,12 @@ def Segmented(  # noqa: N802
             and len(T.batch) == 1
             and T.samples[: len(one)] == one
             and tuple(c.shape[1:]) == spatial
+            and form != "chains"
+            and (
+                form == "basis"
+                or math.prod(T.samples)
+                >= (SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * count) * math.prod(spatial)
+            )
         ):
             kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
             maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights

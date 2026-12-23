@@ -115,6 +115,9 @@ MRLANG_DEVICE unsigned place(Length l, unsigned e, unsigned centred)
 
 MRLANG_DEVICE size_t natural(const Outer& o, size_t row)
 {
+	if (0 == o.count)	/* one axis: the line is the whole of it */
+		return 0;
+
 	if (2 == o.count)
 		return (size_t)place(o.l[0], (unsigned)(row / o.l[1].P), o.centred) * o.l[1].P
 			+ place(o.l[1], (unsigned)(row % o.l[1].P), o.centred);
@@ -295,6 +298,24 @@ __global__ void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, L
 }
 
 template <class Op>
+__global__ void each_kernel(size_t count, Op op)
+{
+	const size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+
+	if (g < count)
+		op.store(g, op.load(g));
+}
+
+/* No transform: every place loaded and stored, as a transform along one
+ * axis has its line brought in and taken out. */
+template <class Op>
+bool pass_each(size_t count, Op op, cudaStream_t stream)
+{
+	each_kernel<Op><<<(unsigned)((count + MRLANG_LINES_THREADS - 1) / MRLANG_LINES_THREADS), MRLANG_LINES_THREADS, 0, stream>>>(count, op);
+	return true;
+}
+
+template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
 {
 	const unsigned T = tile_of(l.P);
@@ -341,6 +362,15 @@ void* scratch(int slot, size_t bytes);
 cudaStream_t stream(void);
 
 #else /* the host: the same blocks, one after the other, as one thread */
+
+template <class Op>
+bool pass_each(size_t count, Op op, cudaStream_t)
+{
+	for (size_t g = 0; g < count; g++)
+		op.store(g, op.load(g));
+
+	return true;
+}
 
 template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)

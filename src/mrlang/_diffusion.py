@@ -101,6 +101,7 @@ def diffusion_encoding(
     dt: float = 100e-6,
     pns_model=None,
     pns_limit: float = 0.9,
+    pns_hold: str = "cuts",
     axis: int | None = None,
     gamma: float | None = None,
     longest: float = 1.0,
@@ -157,7 +158,12 @@ def diffusion_encoding(
         0.1 ms is CODE's choice.
     pns_model, pns_limit, axis
         As in :func:`lobe`: the nerve response of the encoding, read alone
-        and from rest, is held to the limit (a hundredth over it at most).
+        and from rest, is held to the limit.
+    pns_hold : "cuts" or "slew"
+        As in :func:`lobe`.  ``"cuts"`` holds the model itself; ``"slew"``
+        lowers the slew where the response is over the limit, ends up to a
+        hundredth over it and 1 to 4 % longer, in a tenth of a second where
+        the cuts can take seconds.
     gamma : float
         Gyromagnetic ratio in Hz/T; hydrogen's by default.
     longest : float
@@ -175,14 +181,15 @@ def diffusion_encoding(
     symmetric one cancels (CODE corrects it on the scanner).  The nerve
     response is a model's; the scanner's own check decides.
     """
-    from .design import GAMMA, _check, _coefficients, _eddies, _library
+    from .design import GAMMA, _check, _coefficients, _eddies, _hold, _library
 
     if nulled not in (0, 1, 2):
         raise ValueError("the highest moment nulled is 0, 1 or 2")
     if axis is not None and axis not in (0, 1, 2):
         raise ValueError("the axis is 0, 1 or 2")
     kind, coefficients = (-1, None) if pns_model is None else _coefficients(pns_model)
-    settings = (ctypes.c_double * 18)(
+    rounds, cuts = _hold(pns_hold)
+    settings = (ctypes.c_double * 19)(
         float(dt),
         float(max_grad),
         float(max_slew),
@@ -194,10 +201,11 @@ def diffusion_encoding(
         GAMMA if gamma is None else float(gamma),
         -1.0 if axis is None else float(axis),
         float(pns_limit),
-        8.0,
+        rounds,
         4000.0,
         float(longest),
         *_eddies(eddy_nulled),
+        cuts,
     )
     result, samples, steps = ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_int64()
     lib = _library()

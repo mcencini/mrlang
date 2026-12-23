@@ -383,6 +383,7 @@ class NUFFT(LinearOperator):
         low_memory: bool = False,
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
+        compress: bool | None = None,
     ) -> None:
         if toeplitz not in (True, False, "sets", "grid", "pairs", "octet", "lines"):
             raise ValueError(
@@ -394,6 +395,13 @@ class NUFFT(LinearOperator):
         #: src/csrc/substitute/nufft_finufft.c).  Follows ``low_memory``
         #: unless given.
         self.storage = storage or (torch.bfloat16 if low_memory else None)
+        #: Whether a subspace function is kept only where the samples reach
+        #: (bartorch's ``compress_psf``).  What is dropped is small but not
+        #: zero: measured here on radial samples it costs 0.3 to 0.9 % of
+        #: A^H A on an image that fills the field of view to its edges, and
+        #: 1e-8 on one that does not.  So it follows ``low_memory`` unless
+        #: given, where bartorch has it on throughout.
+        self.compress = bool(low_memory) if compress is None else bool(compress)
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
             raise ValueError(
@@ -667,9 +675,9 @@ class NUFFT(LinearOperator):
             if octet:
                 streamed = paired = False
 
-        def on_host(entries: tuple, dtype: torch.dtype) -> torch.Tensor:
+        def on_host(entries: tuple, dtype: torch.dtype, tail=None) -> torch.Tensor:
             return torch.empty(
-                (len(every), *entries, *self.spatial),
+                (len(every), *entries, *(tail or self.spatial)),
                 dtype=dtype,
                 pin_memory=torch.cuda.is_available(),
             )
@@ -730,12 +738,36 @@ class NUFFT(LinearOperator):
             real = _basis_is_real(B)
             energy = energy.reshape(*B.shape[1:], -1)
             kept = self.storage if real else None
+            # Only the places the samples reach, where that pays: bartorch's
+            # rule in ``install_psf``, what is given back against what the
+            # table of places costs.  The table here is 4 bytes a place and
+            # one for all the sets.
+            mask = places = None
+            tail = self.spatial
+            if self.compress and not paired and not all(whole):
+                mask = self._reach(whole)
+                element = (2 if kept is torch.bfloat16 else 4) * (1 if real else 2)
+                dropped = 1.0 - float(mask.sum()) / mask.numel()
+                gain = dropped * (count * (count + 1) // 2) * element * len(every)
+                if gain <= 4.0:
+                    mask = None
+            if mask is not None:
+                from ._linop import keep_places
+
+                _, places = keep_places(mask[None].to(torch.float32), mask)
+                tail = (int(mask.sum()),)
+                why = (
+                    f"function kept at the {100.0 * tail[0] / mask.numel():.0f} % "
+                    "of the grid the samples reach"
+                    + ("" if why is None else "; " + why)
+                )
             if streamed:
                 # Made an entry at a time and kept on the host: neither the
                 # function nor any entry but the one being made is resident.
                 parts = on_host(
                     (count * (count + 1) // 2,),
                     kept or (torch.float32 if real else torch.complex64),
+                    tail,
                 )
             elif paired:
                 # Made in place in the type it is kept in: no second copy
@@ -748,7 +780,7 @@ class NUFFT(LinearOperator):
             else:
                 parts = [
                     torch.empty(
-                        (count * (count + 1) // 2, *self.spatial),
+                        (count * (count + 1) // 2, *tail),
                         dtype=torch.float32 if real else torch.complex64,
                         device=device,
                     )
@@ -760,13 +792,21 @@ class NUFFT(LinearOperator):
                     t = transfer(pair.to(torch.complex64))
                     t = t.real if real else t
                     for part, bits in zip(parts, every, strict=True):
-                        part[a + b * (b + 1) // 2] = restricted(t, bits)
-                    del t
+                        r = restricted(t, bits)
+                        part[a + b * (b + 1) // 2] = r if mask is None else r[mask]
+                    del t, r
             if streamed:
                 makers = [
                     lambda w, bits=bits: phased(
                         bits,
-                        Mix(w, self.ishape, axis=lead - 1, storage=kept, packed=True),
+                        Mix(
+                            w,
+                            self.ishape,
+                            axis=lead - 1,
+                            storage=kept,
+                            packed=True,
+                            places=places,
+                        ),
                     )
                     for bits in every
                 ]
@@ -782,12 +822,57 @@ class NUFFT(LinearOperator):
                     axis=lead - 1,
                     storage=self.storage if real else None,
                     packed=True,
+                    places=places,
                 )
                 K._why = why
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
         return out
+
+    def _reach(self, whole: tuple[bool, ...]) -> torch.Tensor:
+        """Which places of the image's grid the samples reach in any of the
+        frequency sets: the mask a compressed function keeps.
+
+        bartorch's ``spread_mask`` (src/csrc/substitute/nufft_finufft.c): a
+        set carries the samples shifted by its fraction of a cell, a kernel
+        of ``ns`` cells on a grid oversampled by sigma covers ``ns / sigma``
+        cells of the grid under it, at least two, and a place any set
+        reaches is kept.  bartorch has FINUFFT spread the pattern to find
+        the footprint; here the same cells are marked directly, the first
+        one of a sample and then the width along each axis, which needs no
+        transform and no second plan on a card.
+        """
+        ndim = len(self.spatial)
+        sigma = self.upsampling if self.upsampling > 1.0 else 2.0
+        # FINUFFT's width for a tolerance (theoretical_kernel_ns,
+        # src/common/kernel.cpp), without its factor per dimension.
+        ns = math.log(1.0 / self.tolerance) / (math.pi * math.sqrt(1.0 - 1.0 / sigma))
+        width = max(2, math.ceil((ns + 1.0) / sigma))
+        device = self.traj.device
+        k = self.traj.detach().reshape(-1, ndim).to(torch.float64)
+        mask = torch.zeros(self.spatial, dtype=torch.bool, device=device)
+        for bits in itertools.product(*[(0,) if w else (0, 1) for w in whole]):
+            flat = torch.zeros(k.shape[0], dtype=torch.long, device=device)
+            for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                # Where a frequency lies among a set's: see ``restricted``.
+                x = k[:, ndim - 1 - axis] + n // 2 - bit / 2
+                first = x.round() if whole[axis] else torch.ceil(x - width / 2)
+                flat = flat * n + first.long() % n
+            hit = torch.zeros(mask.numel(), dtype=torch.bool, device=device)
+            hit[flat] = True
+            hit = hit.reshape(self.spatial)
+            for axis in range(ndim):
+                if whole[axis] or self.spatial[axis] < 2 * width:
+                    if not whole[axis]:  # too short an axis is kept whole
+                        hit = hit.any(axis, keepdim=True).expand(self.spatial)
+                    continue
+                wide = hit.clone()
+                for step in range(1, width):
+                    wide |= torch.roll(hit, step, dims=axis)
+                hit = wide
+            mask |= hit
+        return mask
 
     #: How far a coordinate may lie from the grid and still count as on it
     #: (bartorch's ``_on_grid``, src/bartorch/linop/_sense.py).

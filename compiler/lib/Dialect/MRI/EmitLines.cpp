@@ -38,6 +38,11 @@ struct Pointwise {
   bool complex = false;   // complex<f32>, else a real type
   bool bf16 = false;
   bool conj = false;      // the adjoint of a multiplication
+  // For each transformed axis, the weights' own axis along it, or -1 where
+  // they do not vary along it (an axis of length one, or none): a ramp along
+  // one axis is such a weight.
+  int along[3] = {-1, -1, -1};
+  bool partial = false;
 };
 
 /// One factor of the product, in the order of application.
@@ -167,7 +172,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     unsigned rank = fft.getType().getCodomain().getRank();
     ArrayRef<int64_t> axes = fft.getAxes();
     unsigned d = axes.size();
-    if (d < 2 || d > 3 || rank < d)
+    if (d < 1 || d > 3 || rank < d)
       return;
     for (unsigned i = 0; i < d; ++i)
       if (axes[i] != static_cast<int64_t>(rank - d + i))
@@ -210,8 +215,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       } else if (!elem.isF32()) {
         return false;
       }
-      // The weights cover the transformed axes and any of the axes before.
-      return p.rank >= d && p.rank <= rank;
+      // The weights cover the transformed axes, or some of them (an axis
+      // of static length one is broadcast), and any of the axes before.
+      for (unsigned i = 0; i < d; ++i) {
+        int k = static_cast<int>(p.rank) - static_cast<int>(d) + static_cast<int>(i);
+        if (k >= 0 && wtype.isDynamicDim(k))
+          p.along[i] = k;
+        else if (k >= 0 && wtype.getDimSize(k) != 1)
+          return false;
+        else
+          p.partial = true;
+      }
+      return p.rank <= rank;
     };
 
     SmallVector<Pointwise> R, M, L;
@@ -234,14 +249,22 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       L.push_back(p);
     }
     Pointwise K; // the matrix: one block per entry of the upper triangle
+    int at = -1; // the argument with its table of places, if it has one
     if (rows) {
       int arg = argumentOf(mix.getWeights());
       auto wtype = cast<RankedTensorType>(mix.getWeights().getType());
       Type elem = wtype.getElementType();
-      if (arg < 0 || wtype.getRank() != d + 1)
+      // Kept only at some places: (entries, kept) and a table over the
+      // grid, a negative place for a matrix of zeros.
+      if (Value places = mix.getPlaces()) {
+        at = argumentOf(places);
+        if (at < 0 || cast<RankedTensorType>(places.getType()).getRank() != d)
+          return;
+      }
+      if (arg < 0 || wtype.getRank() != (at < 0 ? d + 1 : 2))
         return;
       K.arg = arg;
-      K.rank = d + 1;
+      K.rank = wtype.getRank();
       if (auto c = dyn_cast<ComplexType>(elem)) {
         K.complex = true;
         if (!c.getElementType().isF32())
@@ -326,10 +349,36 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     each(L, once);
     if (rows)
       once(K);
+    if (at >= 0)
+      os << "\tconst int* at;\n\tsize_t kept;\n";
     os << "};\n\n";
 
+    // The place in a weight that does not vary along every transformed
+    // axis, from the coordinates c0.. of the place in the grid.
+    auto partialAny = [&](ArrayRef<Pointwise> ps) {
+      return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
+    };
+    auto coordinates = [&](const char *sizes) {
+      os << "\t\tconst size_t c" << d - 1 << " = g % " << sizes << "[" << d - 1 << "];\n";
+      if (d == 2)
+        os << "\t\tconst size_t c0 = g / " << sizes << "[1];\n";
+      else
+        os << "\t\tconst size_t c1 = (g / " << sizes << "[2]) % " << sizes << "[1];\n"
+           << "\t\tconst size_t c0 = g / ((size_t)" << sizes << "[2] * " << sizes << "[1]);\n";
+      for (unsigned i = 0; i < d; ++i)
+        os << "\t\t(void)c" << i << ";\n";
+    };
+    const char *sizesNow = "r.n";
     auto apply1 = [&](const Pointwise &p) {
-      std::string w = "r.w" + std::to_string(p.arg) + "[g]";
+      std::string at = "g";
+      if (p.partial) {
+        at = "0";
+        for (unsigned i = 0; i < d; ++i)
+          if (p.along[i] >= 0)
+            at = "(" + at + ") * " + sizesNow + "[" + std::to_string(i) + "] + c" +
+                 std::to_string(i);
+      }
+      std::string w = "r.w" + std::to_string(p.arg) + "[" + at + "]";
       if (p.complex)
         os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
       else
@@ -341,6 +390,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // itself supplies.
     os << "struct In {\n\tRun r;\n\tcplx* out;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
+    if (partialAny(R))
+      coordinates("r.n");
     each(R, apply1);
     os << "\t\treturn v;\n\t}\n"
        << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
@@ -348,7 +399,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (!rows) {
       os << "struct Mid {\n\tRun r;\n"
          << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const\n\t{\n";
+      sizesNow = "r.P";
+      if (partialAny(M))
+        coordinates("r.P");
       each(M, apply1);
+      sizesNow = "r.n";
       os << "\t\treturn v;\n\t}\n};\n\n";
     } else {
       // out[k] = sum_j w[k, j] v[j], the upper triangle given: entry (lo,
@@ -357,11 +412,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "struct Mid {\n\tRun r;\n\tsize_t block;\n"
          << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
          << "\t\tcplx o[MRLANG_LINES_MOST];\n\n"
-         << "\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\to[c] = czero();\n\n"
+         << "\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\to[c] = czero();\n\n";
+      if (at >= 0)
+        os << "\t\tconst int place = r.at[g];\n\n"
+           << "\t\tif (place < 0) {\n\n"
+           << "\t\t\tfor (unsigned c = 0; c < r.count; c++)\n\t\t\t\tv[c] = o[c];\n\n"
+           << "\t\t\treturn;\n\t\t}\n\n";
+      os
          << "\t\tfor (unsigned hi = 0; hi < r.count; hi++)\n"
          << "\t\t\tfor (unsigned lo = 0; lo <= hi; lo++) {\n\n";
       std::string w = "r.w" + std::to_string(K.arg) +
-                      "[(size_t)(lo + hi * (hi + 1) / 2) * block + g]";
+                      "[(size_t)(lo + hi * (hi + 1) / 2) * block + " +
+                      (at >= 0 ? "(size_t)place]" : "g]");
       if (K.complex)
         os << "\t\t\t\tcplx m = " << w << ";\n"
            << "\t\t\t\to[lo] = cadd(o[lo], cmul(v[hi], m));\n\n"
@@ -379,6 +441,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "struct Out {\n\tRun r;\n\tconst cplx* in;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const { return in[g]; }\n"
        << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+    if (partialAny(L))
+      coordinates("r.n");
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
        << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n};\n\n";
@@ -418,17 +482,28 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         os << "\treturn pass(m, " << len << ", Plain{ " << to << ", " << from << " }, s, "
            << count << ", false);\n}\n\n";
     }
+    // One axis: the line is loaded and stored by passes of their own, and
+    // the innermost pass is the only transform.
+    if (d == 1)
+      os << "bool in0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], In{ r, r.buf[0] }, s);\n}\n\n"
+         << "bool out0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], Out{ r, r.buf[0] }, s);\n}\n\n";
+    const unsigned inner = d > 1 ? d - 2 : 0; // the buffer of the last pass
     os << "bool mid(const Run& r, cudaStream_t s)\n{\n"
-       << "\tsize_t lines = (size_t)r.P[0]" << (d == 3 ? " * r.P[1]" : "") << ";\n"
+       << "\tsize_t lines = " << (d == 1 ? "1" : "(size_t)r.P[0]")
+       << (d == 3 ? " * r.P[1]" : "") << ";\n"
        << "\tOuter outer = { { r.len[0], r.len[1] }, " << d - 1 << ", "
        << (centred ? 1 : 0) << " };\n";
     std::string last = "r.len[" + std::to_string(d - 1) + "]";
     if (rows)
-      os << "\treturn pass_mixed(r.buf[" << d - 2 << "], lines, " << nx
-         << ", r.count, r.apart, " << last << ", outer, Mid{ r, lines * r.P["
-         << d - 1 << "] }, s);\n}\n\n";
+      os << "\treturn pass_mixed(r.buf[" << inner << "], lines, " << nx
+         << ", r.count, r.apart, " << last << ", outer, Mid{ r, "
+         << (at >= 0 ? std::string("r.kept")
+                     : "lines * r.P[" + std::to_string(d - 1) + "]")
+         << " }, s);\n}\n\n";
     else
-      os << "\treturn pass_inner(r.buf[" << d - 2 << "], lines, " << nx << ", "
+      os << "\treturn pass_inner(r.buf[" << inner << "], lines, " << nx << ", "
          << last << ", outer, Mid{ r }, s);\n}\n\n";
     os << "} // namespace\n\n";
 
@@ -478,14 +553,22 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // the transformed ones must be whole (not of size one, broadcast).
     auto whole = [&](const Pointwise &p, const char *sizes) {
       for (unsigned i = 0; i < d; ++i)
-        os << "\tif ((size_t)z" << p.arg << "_" << p.rank - d + i << " != (size_t)"
-           << sizes << "[" << i << "])\n\t\treturn 1;\n";
+        if (p.along[i] >= 0)
+          os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != (size_t)"
+             << sizes << "[" << i << "])\n\t\treturn 1;\n";
     };
     each(R, [&](const Pointwise &p) { whole(p, "r.n"); });
     each(L, [&](const Pointwise &p) { whole(p, "r.n"); });
     each(M, [&](const Pointwise &p) { whole(p, "r.P"); });
     if (rows)
       whole(K, "r.P");
+    if (at >= 0) {
+      for (unsigned i = 0; i < d; ++i)
+        os << "\tif ((size_t)z" << at << "_" << i << " != (size_t)r.P[" << i
+           << "])\n\t\treturn 1;\n";
+      os << "\tr.at = (const int*)a" << at << " + o" << at << ";\n"
+         << "\tr.kept = (size_t)z" << K.arg << "_1;\n";
+    }
     os << "\n";
     if (rows)
       os << "\tif ((count > MRLANG_LINES_MOST) || (shared_of(r.P[" << d - 1
@@ -506,7 +589,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     auto point = [&](const Pointwise &p, bool perRow) {
       os << "\t\t\tr.w" << p.arg << " = (const " << ctype(p) << "*)a" << p.arg
          << " + o" << p.arg;
-      unsigned before = p.rank - d;
+      unsigned before = p.rank > d ? p.rank - d : 0;
       for (unsigned k = 0; k < before; ++k) {
         unsigned axis = lead - before + k; // of the data
         bool isCoil = coils && axis == 0;

@@ -341,6 +341,7 @@ def _restrict(f: LinearOperator, present: bool):
         return True, lambda n, take, f=f: _clone(
             f,
             weights=_here(take, f.weights),
+            places=None if f.places is None else _here(take, f.places),
             ishape=(n, *f.ishape[1:]),
             oshape=(n, *f.oshape[1:]),
         )

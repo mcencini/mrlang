@@ -131,6 +131,18 @@ def catalog() -> list[mr.LinearOperator]:
                                 packed=True,
                             )
                         )
+                        # Kept only at some places, through a table of them.
+                        add(
+                            mr.Mix(
+                                make(n * (n + 1) // 2, 1),
+                                shape,
+                                axis=axis,
+                                packed=True,
+                                places=torch.zeros(
+                                    shape[axis + 1 :], dtype=torch.int32
+                                ),
+                            )
+                        )
         # Wavelet steps (so any transform at least runs step by step), and
         # whole transforms over the trailing 1 to 3 axes, 1 to 6 levels (BART's
         # default is 5 at 256 and 6 at 512).  The filters are data: every
@@ -286,6 +298,21 @@ def catalog() -> list[mr.LinearOperator]:
                     ops.append(N)
                     if maps is not None:
                         ops.append(C.H @ N @ C)
+                    # Both with the function kept only where the samples
+                    # reach, read through a table of places (bartorch's
+                    # compress_psf): a set, and the image's own grid.
+                    W = mr.Mix(
+                        make(3, 1),
+                        shape,
+                        axis=len(lead) - 1,
+                        storage=storage,
+                        packed=True,
+                        places=torch.zeros(small, dtype=torch.int32),
+                    )
+                    for N in (phased(W, shape, ndim), F.H @ W @ F):
+                        ops.append(N)
+                        if maps is not None:
+                            ops.append(C.H @ N @ C)
     # A set's ramps alone, so that a product the catalog does not hold whole
     # (two Toeplitz operators in a row) still runs, factor by factor.
     from mrlang._nufft import _Ramp
