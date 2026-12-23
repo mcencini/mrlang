@@ -92,6 +92,18 @@ OPERATORS = {
         [mr.Sense(maps(d), mask=mask(d)), mr.Coils(maps(d), (N, N))]
     ),
     "wave": lambda d: mr.Wave(maps(d, 8, N, N), 2 * N, cplx(8, N, 2 * N, seed=9).to(d)),
+    "segments in one loop": lambda d: mr.Segmented(
+        mr.Sense(maps(d), mask=mask(d)),
+        cplx(3, N, seed=8).to(d),
+        cplx(3, N, N, seed=9).to(d),
+        form="basis",
+    ),
+    "segments in chains": lambda d: mr.Segmented(
+        mr.Sense(maps(d), mask=mask(d)),
+        cplx(3, N, seed=8).to(d),
+        cplx(3, N, N, seed=9).to(d),
+        form="chains",
+    ),
     "maps as kernels": lambda d: mr.Sampling(mask(d), (COILS, N, N))
     @ mr.FFT((COILS, N, N), axes=(1, 2))
     @ mr.CoilKernels(cplx(COILS, 5, 5, seed=1).to(d), (N, N)),
