@@ -1903,6 +1903,10 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
         results[how] = E.N(x)
         if how == "pairs":
             assert "pair kernels" in E.N.plan()
+            if coils:
+                # The maps go through the kernels a coil at a time, with a
+                # basis too: no image of all coils before or after.
+                assert "Coils.H @ Pairs @ Coils" in E.N.plan()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
     # The function in host memory, a pair of sets at a time on the card

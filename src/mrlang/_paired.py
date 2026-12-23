@@ -163,6 +163,12 @@ class Pairs(LinearOperator):
         if isinstance(right, CoilKernels):
             return None
         maps = getattr(right, "weights", None)
+        if isinstance(right, Coils) and maps is not None and maps.dim() == 5:
+            # With a basis the maps are (coils, 1, z, y, x): the same map
+            # for every coefficient, which is what the kernels apply
+            # (bartorch paired_rank.cu, ``coil_in``).  Refusing them left
+            # every coil's image on the card at once, before and after.
+            maps = maps[:, 0] if maps.shape[1] == 1 else None
         ok = (
             isinstance(right, Coils)
             and maps is not None
@@ -210,9 +216,10 @@ class Pairs(LinearOperator):
 
             units = sets.view(4, 2, *sets.shape[1:])
             turns = _Crossing(units, x.device, self.state.setdefault("slots_", {}))
-            turns = ((k, unit[0], unit[1]) for k, unit in turns.walk())
+            turns = ((k, u[0], u[1], wait, done) for k, u, wait, done in turns.turns())
         else:
-            turns = ((k, sets[2 * k], sets[2 * k + 1]) for k in range(4))
+            idle = lambda: None  # noqa: E731
+            turns = ((k, sets[2 * k], sets[2 * k + 1], idle, idle) for k in range(4))
         with torch.cuda.device(x.device):
             lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
             if self.maps is not None:
@@ -221,12 +228,16 @@ class Pairs(LinearOperator):
                 flat_in = x.reshape(-1, r, n, n, n)
                 flat_out = out.reshape(-1, r, n, n, n)
                 each = [(flat_in[c], flat_out[c], None) for c in range(len(flat_in))]
-            for k, first, second in turns:
-                for src, dst, m in each:
+            for k, first, second, wait, done in turns:
+                for c, (src, dst, m) in enumerate(each):
                     mp = None if m is None else m.data_ptr()
                     lib.bartorch_paired_in(
                         handle, k, src.data_ptr(), volume, mp, scratch.data_ptr()
                     )
+                    if c == 0:
+                        # The first coil's passes along z and y have run
+                        # while the pair crossed (bartorch slot_ready).
+                        wait()
                     lib.bartorch_paired_fused(
                         handle,
                         k,
@@ -238,6 +249,10 @@ class Pairs(LinearOperator):
                         None,
                         volume,
                     )
+                    if c == len(each) - 1:
+                        # The pair's last reader is queued: the next pair
+                        # crosses behind it (bartorch slot_read).
+                        done()
                     lib.bartorch_paired_back(
                         handle, k, dst.data_ptr(), volume, mp, scratch.data_ptr()
                     )

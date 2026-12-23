@@ -275,7 +275,7 @@ class _Crossing:
             two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(2 if two and len(host) > 1 else 1)
+                for _ in range(SLOTS if two and len(host) > 1 else 1)
             ]
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
@@ -289,6 +289,19 @@ class _Crossing:
     def walk(self):
         """The units in turn, as ``(index, slot)``: the slot holds the unit
         when it is yielded and until the next one is asked for."""
+        for i, slot, wait, _ in self.turns():
+            wait()
+            yield i, slot
+
+    def turns(self):
+        """The units in turn, as ``(index, slot, wait, done)``.  ``wait()``
+        before the first kernel that reads the slot, and not earlier: what
+        comes before it runs while the unit is still crossing (bartorch
+        ``slot_ready``, just before ``fused``).  ``done()`` after the last
+        kernel that reads it: with one slot the next unit starts crossing
+        behind that kernel, under the passes that follow it (bartorch
+        ``slot_read``).  Not called, it is taken as done when the next unit
+        is asked for."""
         st = self.state
         slots, copies = st["slots"], st["stream"]
         released, holds = st["released"], st["holds"]
@@ -327,12 +340,24 @@ class _Crossing:
             issue(i)
             if n == 2 and t + 1 < count:
                 issue(order[t + 1])  # crosses while unit i is used
-            if ready[slot] is not None:
-                main.wait_event(ready[slot])
-            yield i, slots[slot]
-            if copies is not None:
-                released[slot] = torch.cuda.Event()
-                released[slot].record(main)
+            flag = {"done": False}
+
+            def wait(slot=slot) -> None:
+                if ready[slot] is not None:
+                    main.wait_event(ready[slot])
+
+            def done(slot=slot, t=t, flag=flag) -> None:
+                if flag["done"]:
+                    return
+                flag["done"] = True
+                if copies is not None:
+                    released[slot] = torch.cuda.Event()
+                    released[slot].record(main)
+                    if n == 1 and t + 1 < count:
+                        issue(order[t + 1])  # behind the last reader
+
+            yield i, slots[slot], wait, done
+            done()
         if copies is not None:
             copies.synchronize()
 
@@ -432,6 +457,10 @@ _FUNCTIONS: dict = {}
 #: Each frequency set made at the image's size (bartorch psf_decomposed);
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
+#: Slots a streamed function crosses through.  One, as bartorch (its second
+#: cost 6 % of the memory for 6 % of the time, d44b5d3c5); 2 overlaps every
+#: crossing with the unit before.
+SLOTS = 1
 #: The number of axes folded while a function is made; None: from memory.
 FOLDS = None
 #: The plan a function is made with; None: the operator's own tolerance
