@@ -102,6 +102,17 @@ def timed(apply, x):
     return statistics.median(times), min(times), max(times)
 
 
+def card_used():
+    """MiB in use on the whole card, whoever allocated it (PyTorch, the
+    line kernels' volumes, cuFFT's plans, the pair kernels' function)."""
+    if device.type != "cuda":
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    free, total = torch.cuda.mem_get_info()
+    return (total - free) / 2**20
+
+
 def peak(apply, x):
     if device.type != "cuda":
         return 0.0
@@ -145,6 +156,7 @@ for shape in sizes:
                 raise RuntimeError("the line kernel handed over to the plain one")
             rows[how] = dict(zip(("ms", "min", "max"), timed(N, x), strict=False))
             rows[how]["MiB"] = peak(N, x)
+            rows[how]["card_MiB"] = card_used()
             rows[how]["plan"] = first
             if how == "lines":
                 lines_op = N
@@ -241,6 +253,9 @@ for shape in sizes:
             else " " * 12
         )
         mem = f"{row['MiB']:8.1f} MiB" if "MiB" in row else ""
+        if "card_MiB" in row:
+            where = "card" if device.type == "cuda" else "process peak"
+            mem += f" ({where} {row['card_MiB']:.0f} MiB)"
         err = (
             f"  vs gridding {row['against_gridding']:.1e}, vs sets {row.get('against_sets', float('nan')):.1e}"
             if "against_gridding" in row

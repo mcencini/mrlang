@@ -1029,8 +1029,22 @@ class NUFFT(LinearOperator):
         zero-filled forms for sets of maps and slice phases with a basis,
         which the sets have.
         """
+        from . import _cost, _stream
         from ._runtime import cpu_lines
 
+        # Memory first: every set at once is taken only where what it holds
+        # is no more than the streamed sets hold, or is free within the
+        # budget (which leaves the headroom alone).
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        real = self.basis is None or not self.basis.is_complex()
+        s = _stream._SETTINGS.get()
+        budget = s.budget
+        if budget is None:
+            free = _stream.free_memory(self.traj.device)
+            budget = int(free * (1.0 - s.headroom))
+        held = _cost.shared(self.spatial, rank, real, host=True)
+        if not _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget):
+            return False
         return (
             self.toeplitz is True
             and self.traj.device.type == "cpu"
