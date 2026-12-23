@@ -760,3 +760,17 @@ GCC stays on Linux. The 15 to 35 % clang loses is in the loops around the
 library transform (load, middle, store), so it is worth a look on Windows
 and macOS, where clang is what we have: the next vectorization report to
 read is clang's (`-Rpass-missed=loop-vectorize`) on the same file.
+
+### Contiguity of the pass along x on the card (written 2026-12-23)
+
+Check asked for: do the threads of a warp load and store neighbours? In
+the passes along z and y they do (a line a thread column, neighbours across
+lines). In the pass along x they did not for the largest read of all, the
+function: the middle visited the tile in the transform's order and read the
+function at `order(e)`, bit-reversed, so a warp touched 32 scattered
+elements of a row. cuFFTDx leaves natural order, which is one reason its
+build was faster even than ours with no transform. Now the middle (and the
+loads and stores of a lone transform) run through global memory in memory
+order and through the tile, in shared memory, at `spot()`, the inverse
+permutation (`transform.h`). Same results on the host emulation (121
+cases). Card timing owed.

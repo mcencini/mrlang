@@ -117,6 +117,23 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 #endif
 }
 
+/* The place at which the forward transform leaves the frequency `k`: the
+ * inverse of `order()`.  Passes along the innermost axis go through global
+ * memory in ITS order and through the tile (shared memory, where order
+ * costs nothing) in this one, so that the threads of a warp read and write
+ * neighbours: one 128-byte line a warp, not a scattered element a thread. */
+MRLANG_DEVICE unsigned spot(Length l, unsigned k)
+{
+#if defined(MRLANG_LINES_DX) || defined(MRLANG_LINES_LIBRARY)
+	return k;
+#else
+	if (1 == l.odd)
+		return reversed(k, l.log2);
+
+	return (k % l.odd) * (1u << l.log2) + reversed(k / l.odd, l.log2);
+#endif
+}
+
 /* k = m * T + c, without a division where T is a power of two (the tiles
  * of 4, 8 and 16; the coefficients of a matrix may be any count). */
 MRLANG_DEVICE unsigned log2_of(unsigned v)

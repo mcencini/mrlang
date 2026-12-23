@@ -167,6 +167,13 @@ MRLANG_DEVICE unsigned place(Length l, unsigned e, unsigned centred)
 	return centred ? (k + l.P / 2) % l.P : k;
 }
 
+/* The other way about: where the transform leaves the frequency that the
+ * middle reads at place `f` of its function. */
+MRLANG_DEVICE unsigned spot_of(Length l, unsigned f, unsigned centred)
+{
+	return spot(l, centred ? (f + l.P / 2) % l.P : f);
+}
+
 MRLANG_DEVICE size_t natural(const Outer& o, size_t row)
 {
 	if (0 == o.count)	/* one axis: the line is the whole of it */
@@ -264,9 +271,10 @@ MRLANG_DEVICE void row_block(size_t rows, Length l, const cplx* table, const Op&
 
 		for (unsigned j = tid; j < P; j += nthreads) {
 
-			const unsigned from = fwd ? j : order(l, j);
+			/* j runs through the data as it lies in memory. */
+			const unsigned at = fwd ? j : spot(l, j);
 
-			tile[(size_t)j * Q + c] = live ? signed_at(op.load(row * P + from), from, centred) : czero();
+			tile[(size_t)at * Q + c] = live ? signed_at(op.load(row * P + j), j, centred) : czero();
 		}
 	}
 
@@ -286,9 +294,9 @@ MRLANG_DEVICE void row_block(size_t rows, Length l, const cplx* table, const Op&
 
 		for (unsigned j = tid; j < P; j += nthreads) {
 
-			const unsigned to = fwd ? order(l, j) : j;
+			const unsigned at = fwd ? spot(l, j) : j;
 
-			op.store(row * P + to, signed_at(tile[(size_t)j * Q + c], to, centred));
+			op.store(row * P + j, signed_at(tile[(size_t)at * Q + c], j, centred));
 		}
 	}
 }
@@ -329,8 +337,13 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, Length l, const 
 
 		const size_t g0 = natural(outer, row) * P;
 
-		for (unsigned e = tid; e < P; e += nthreads)
-			tile[(size_t)e * Q + c] = op.mid(g0 + place(l, e, outer.centred), tile[(size_t)e * Q + c]);
+		/* f runs through the function as it lies in memory. */
+		for (unsigned f = tid; f < P; f += nthreads) {
+
+			const unsigned e = spot_of(l, f, outer.centred);
+
+			tile[(size_t)e * Q + c] = op.mid(g0 + f, tile[(size_t)e * Q + c]);
+		}
 	}
 
 	MRLANG_SYNC();
@@ -364,8 +377,12 @@ MRLANG_DEVICE void whole_block(size_t n, Length l, unsigned centred, const cplx*
 	MRLANG_SYNC();
 	forward(tile, Q, 1, l, smem, filled, tid, nthreads);
 
-	for (unsigned e = tid; e < P; e += nthreads)
-		tile[(size_t)e * Q] = op.mid(place(l, e, centred), tile[(size_t)e * Q]);
+	for (unsigned f = tid; f < P; f += nthreads) {
+
+		const unsigned e = spot_of(l, f, centred);
+
+		tile[(size_t)e * Q] = op.mid(f, tile[(size_t)e * Q]);
+	}
 
 	MRLANG_SYNC();
 	inverse(tile, Q, 1, l, smem, filled, tid, nthreads);
@@ -400,14 +417,16 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 
 	const size_t g0 = natural(outer, row) * P;
 
-	for (unsigned e = tid; e < P; e += nthreads) {
+	for (unsigned f = tid; f < P; f += nthreads) {
+
+		const unsigned e = spot_of(l, f, outer.centred);
 
 		cplx v[MRLANG_LINES_MOST];
 
 		for (unsigned c = 0; c < T; c++)
 			v[c] = tile[(size_t)e * Q + c];
 
-		op.mix(g0 + place(l, e, outer.centred), v);
+		op.mix(g0 + f, v);
 
 		for (unsigned c = 0; c < T; c++)
 			tile[(size_t)e * Q + c] = v[c];
