@@ -163,24 +163,25 @@ def test_a_network_is_trained_saved_and_copied(given):
     names = {k for k, _ in model.named_parameters()}
     assert any(k.endswith("rho") for k in names)
     assert sum(k.endswith("weight") for k in names) == 3
-    before = loss_of(model, *given)
+    # Gridding with several threads adds up in no fixed order (4e-7 of A^H y).
+    before = pytest.approx(float(loss_of(model, *given)), rel=1e-5)
     other = Model(1)
-    assert loss_of(other, *given) != before
+    assert loss_of(other, *given).item() != before
     other.load_state_dict(model.state_dict())
     file = io.BytesIO()
     torch.save(model, file)
     file.seek(0)
     whole = torch.load(file, weights_only=False)
     for twin in (other, whole, copy.deepcopy(model)):
-        assert loss_of(twin, *given) == before
+        assert loss_of(twin, *given).item() == before
     optimizer = torch.optim.Adam(model.parameters(), 1e-2)
     for _ in range(5):
         optimizer.zero_grad()
         loss = loss_of(model, *given)
         loss.backward()
         optimizer.step()
-    assert loss < 0.95 * before
-    assert loss_of(other, *given) == before  # nothing is shared
+    assert loss < 0.95 * before.expected
+    assert loss_of(other, *given).item() == before  # nothing is shared
 
 
 def test_weights_given_from_outside(given):
