@@ -2737,3 +2737,36 @@ def test_sets_of_maps_with_a_basis(spatial, sampling, real):
         assert "1 fused kernel" in A.N.plan()
     with pytest.raises(ValueError, match="without a basis"):
         mr.Sense(maps, slice_phase=torch.ones(S, *spatial), basis=B)
+
+
+@pytest.mark.parametrize("spatial", [(16, 16), (8, 12, 12)])
+@pytest.mark.parametrize("per_shot", [False, True])
+def test_simultaneous_slices_of_a_non_cartesian_scan(spatial, per_shot):
+    """``mr.Sense(maps, traj=..., slice_phase=...)``: each slice's samples
+    times its own phase before the slices add up.  The phases are a basis
+    along the samples, so the normal is the frequency sets with a function
+    per pair of slices and the maps inside."""
+    g = torch.Generator().manual_seed(23)
+    S, C, shots, points = 3, 4, 10, 40
+    maps = torch.randn(S, C, *spatial, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(shots, points, len(spatial), generator=g) - 0.5) * torch.tensor(
+        spatial
+    )
+    w = torch.rand(shots, points, generator=g) + 0.5
+    shape = (S, shots) if per_shot else (S, shots, points)
+    phase = torch.exp(1j * torch.randn(shape, generator=g))
+    A = mr.Sense(maps, traj=traj, weights=w, slice_phase=phase)
+    each = [mr.Sense(maps[s], traj=traj, weights=w) for s in range(S)]
+    assert A.ishape == (S, *spatial) and A.oshape == each[0].oshape
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    p = phase.unsqueeze(-1) if per_shot else phase
+    assert rel(A(x), sum(p[s] * each[s](x[s]) for s in range(S))) < 1e-5
+    back = torch.stack([each[s].H(p[s].conj() * y) for s in range(S)])
+    assert rel(A.H(y), back) < 1e-5
+    assert rel(A.N(x), A.H(A(x))) < 1e-2
+    for op in (A, A.H, A.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert f"{2 ** len(spatial)} kernels" in A.N.plan()
+    with pytest.raises(ValueError, match="phase per set along the samples"):
+        mr.Sense(maps, traj=traj, slice_phase=phase[:, :3])

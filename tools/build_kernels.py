@@ -259,6 +259,11 @@ def catalog() -> list[mr.LinearOperator]:
                     if maps is not None:
                         C = mr.Coils(maps, (2, *small))
                         ops.append(C.H @ N @ C)
+                        # Simultaneous slices of a non-Cartesian scan
+                        # (mr.Sense(maps, traj=, slice_phase=)): maps per
+                        # slice, a function per pair of slices.
+                        Cs = mr.Coils(c(2, 2, *small), (2, *small))
+                        ops.append(Cs.H @ N @ Cs)
                         # Segments along the readout (mr.Segmented): the
                         # image times each segment's weights goes in, and
                         # their conjugate sum comes out, in the same kernel.

@@ -85,9 +85,11 @@ def Sense(  # noqa: N802
         the sum over the sets.  With a ``basis`` the image is
         ``(sets, coefficients, [z,] y, x)``.
     slice_phase : tensor ``(sets, ...)`` broadcasting over one coil's k-space, optional
-        Cartesian only, implies ``sets``: each set's samples times its own
-        phase before the sets add up (the CAIPI shifts of simultaneous
-        multislice), as bartorch's phase-per-set form.
+        Implies ``sets``: each set's samples times its own phase before the
+        sets add up (the CAIPI shifts of simultaneous multislice), as
+        bartorch's phase-per-set form.  With a trajectory it is
+        ``(sets, *samples)``, or over the leading sample axes alone (a
+        phase per shot).
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
         ``stack=False`` keeps a stack of stars or spirals as the 3-D
@@ -767,8 +769,26 @@ def _with_sets(
                 )
             A = Mix(basis.T, full, axis=1) @ A
         return A if mask is None else Sampling(mask, A.oshape) @ A
-    if traj is not None or weights is not None or nufft:
-        raise ValueError("a phase per set is for Cartesian sampling")
+    if traj is not None:
+        # Non-Cartesian: the phases are a basis along the samples, one
+        # coefficient per set, as the segments of ``Segmented`` are (bartorch
+        # ``_nufft_contraction``, src/bartorch/linop/_mri.py).  The normal is
+        # then a function per pair of sets.
+        if mask is not None:
+            raise ValueError("a trajectory takes weights, not a mask")
+        nufft.pop("stack", None)
+        along = torch.as_tensor(phase).to(maps.device).to(torch.complex64)
+        if along.shape[0] != count or tuple(along.shape[1:]) != tuple(
+            traj.shape[: along.dim() - 1]
+        ):
+            raise ValueError(
+                f"a phase per set along the samples is ({count}, *leading sample "
+                f"axes of {tuple(traj.shape[:-1])}), not {tuple(along.shape)}"
+            )
+        C = Coils(by_coil, image, storage=storage)
+        return NUFFT(traj, C.oshape, weights=weights, basis=along, **nufft) @ C
+    if weights is not None or nufft:
+        raise ValueError("weights and NUFFT options go with a trajectory")
     # The sets are added by a matrix of one row, which leaves an axis of
     # length one where they were; everything up to there is one kernel, and
     # dropping the axis moves nothing.
