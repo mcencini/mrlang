@@ -163,9 +163,10 @@ def main() -> None:
     parser.add_argument("--target", help="with --host: macos-arm64 from Linux")
     parser.add_argument(
         "--dx",
-        type=int,
+        type=lambda v: [int(n) for n in v.split(",")],
         help="for comparison on a card, not shipped: cuFFTDx as the transform, "
-        "at this one length (lines_dx<length>_cuda.so; zero-filled forms only)",
+        "at these lengths, commas between (lines_dx<the largest>_cuda.so; "
+        "zero-filled forms only)",
     )
     parser.add_argument("--symbols", default="", help="only these kernels (commas)")
     parser.add_argument(
@@ -215,7 +216,10 @@ def main() -> None:
                 if (pathlib.Path(r) / "mathdx" / "include" / "cufftdx.hpp").exists()
             )
             cutlass = mathdx / "external" / "cutlass" / "include"
-            flags += [f"-DMRLANG_LINES_DX={args.dx}", "-I", str(mathdx / "include")]
+            sizes = " ".join(f"X({n})" for n in args.dx)
+            flags += [f"-DMRLANG_LINES_DX={max(args.dx)}"]
+            flags += [f"-DMRLANG_LINES_DX_SIZES(X)={sizes}"]
+            flags += ["-I", str(mathdx / "include")]
             flags += ["-I", str(cutlass)]
             for a in os.environ.get("MRLANG_LINES_ARCHS", "86 89").split():
                 flags += ["-gencode", f"arch=compute_{a},code=sm_{a}"]
@@ -229,7 +233,7 @@ def main() -> None:
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             objs = list(pool.map(compile_, units))
-        dst = out / (f"lines_dx{args.dx}_cuda.so" if args.dx else "lines_cuda.so")
+        dst = out / (f"lines_dx{max(args.dx)}_cuda.so" if args.dx else "lines_cuda.so")
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
         link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
         subprocess.run(

@@ -598,36 +598,45 @@ namespace mrlang_lines {
 
 namespace dx {
 
-constexpr unsigned P = MRLANG_LINES_DX;
+/* The lengths compiled: MRLANG_LINES_DX_SIZES(X) names them, by default the
+ * one of MRLANG_LINES_DX.  A kernel whose passes are all among them runs. */
+#ifndef MRLANG_LINES_DX_SIZES
+#define MRLANG_LINES_DX_SIZES(X) X(MRLANG_LINES_DX)
+#endif
 
-template <cufftdx::fft_direction D, unsigned F>
+template <unsigned P, cufftdx::fft_direction D, unsigned F>
 using FFT1 = decltype(cufftdx::Size<P>() + cufftdx::Precision<float>() + cufftdx::Type<cufftdx::fft_type::c2c>()
 		+ cufftdx::Direction<D>() + cufftdx::FFTsPerBlock<F>() + cufftdx::SM<MRLANG_LINES_SM>() + cufftdx::Block());
 
-using value = typename FFT1<cufftdx::fft_direction::forward, 1>::value_type;
+using value = typename FFT1<MRLANG_LINES_DX, cufftdx::fft_direction::forward, 1>::value_type;
 
 constexpr size_t cmax(size_t a, size_t b) { return (a > b) ? a : b; }
 
-constexpr unsigned tile = (sizeof(cplx) * P * 17 <= MRLANG_LINES_SHARED) ? 16 : ((sizeof(cplx) * P * 9 <= MRLANG_LINES_SHARED) ? 8 : 4);
-constexpr unsigned pitch = tile + 1;
-
-using LF = FFT1<cufftdx::fft_direction::forward, tile>;
-using LI = FFT1<cufftdx::fft_direction::inverse, tile>;
-constexpr size_t lines_smem = cmax(sizeof(cplx) * P * pitch, cmax(LF::shared_memory_size, LI::shared_memory_size));
-
 constexpr unsigned rows_per_block = 2;	/* octet.cu: four and eight measured slower */
 
-using RF = FFT1<cufftdx::fft_direction::forward, rows_per_block>;
-using RI = FFT1<cufftdx::fft_direction::inverse, rows_per_block>;
-constexpr size_t rows_smem = cmax(RF::shared_memory_size, RI::shared_memory_size);
+/* What a length's blocks are made of. */
+template <unsigned P>
+struct Shape {
+
+	static constexpr unsigned tile = (sizeof(cplx) * P * 17 <= MRLANG_LINES_SHARED) ? 16 : ((sizeof(cplx) * P * 9 <= MRLANG_LINES_SHARED) ? 8 : 4);
+	static constexpr unsigned pitch = tile + 1;
+
+	using LF = FFT1<P, cufftdx::fft_direction::forward, tile>;
+	using LI = FFT1<P, cufftdx::fft_direction::inverse, tile>;
+	static constexpr size_t lines_smem = cmax(sizeof(cplx) * P * pitch, cmax(LF::shared_memory_size, LI::shared_memory_size));
+
+	using RF = FFT1<P, cufftdx::fft_direction::forward, rows_per_block>;
+	using RI = FFT1<P, cufftdx::fft_direction::inverse, rows_per_block>;
+	static constexpr size_t rows_smem = cmax(RF::shared_memory_size, RI::shared_memory_size);
+};
 
 __device__ inline value zero(void) { value z; z.x = 0.f; z.y = 0.f; return z; }
 
-template <class FFT, class Op>
+template <unsigned P, class FFT, class Op>
 __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op op)
 {
-	constexpr unsigned T = tile;
-	constexpr unsigned Q = pitch;
+	constexpr unsigned T = Shape<P>::tile;
+	constexpr unsigned Q = Shape<P>::pitch;
 
 	extern __shared__ __align__(16) unsigned char smem[];
 	value* held = reinterpret_cast<value*>(smem);
@@ -686,9 +695,12 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 	}
 }
 
-template <class Op>
-__global__ void __launch_bounds__(RF::max_threads_per_block) inner(cplx* B, size_t rows, size_t nx, Length l, Outer outer, Op op)
+template <unsigned P, class Op>
+__global__ void __launch_bounds__(Shape<P>::RF::max_threads_per_block) inner(cplx* B, size_t rows, size_t nx, Length l, Outer outer, Op op)
 {
+	using RF = typename Shape<P>::RF;
+	using RI = typename Shape<P>::RI;
+
 	extern __shared__ __align__(16) unsigned char smem[];
 
 	const size_t row = (size_t)blockIdx.x * rows_per_block + threadIdx.y;
@@ -761,13 +773,20 @@ __global__ void __launch_bounds__(RF::max_threads_per_block) inner(cplx* B, size
 
 constexpr unsigned R = MRLANG_LINES_DX_RANK;
 
-using XF = FFT1<cufftdx::fft_direction::forward, R>;
-using XI = FFT1<cufftdx::fft_direction::inverse, R>;
-constexpr size_t mixed_smem = cmax(sizeof(cplx) * R * P, cmax(XF::shared_memory_size, XI::shared_memory_size));
+template <unsigned P>
+struct Mixed {
 
-template <class Op>
-__global__ void __launch_bounds__(XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+	using XF = FFT1<P, cufftdx::fft_direction::forward, R>;
+	using XI = FFT1<P, cufftdx::fft_direction::inverse, R>;
+	static constexpr size_t smem = cmax(sizeof(cplx) * R * P, cmax(XF::shared_memory_size, XI::shared_memory_size));
+};
+
+template <unsigned P, class Op>
+__global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
 {
+	using XF = typename Mixed<P>::XF;
+	using XI = typename Mixed<P>::XI;
+
 	extern __shared__ __align__(16) unsigned char smem[];
 	value* exch = reinterpret_cast<value*>(smem);
 
@@ -864,42 +883,62 @@ __global__ void __launch_bounds__(XF::max_threads_per_block) mixed(cplx* B, size
 template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
 {
-	if (dx::P != l.P)
+	switch (l.P) {
+#define MRLANG_LINES_DX_CASE(N) \
+	case N: { \
+		using S = dx::Shape<N>; \
+		dim3 grid((unsigned)((m.nx + S::tile - 1) / S::tile), (unsigned)rows); \
+		if (fwd) \
+			dx::strided<N, typename S::LF, Op><<<grid, S::LF::block_dim, S::lines_smem, stream>>>(m, op); \
+		else \
+			dx::strided<N, typename S::LI, Op><<<grid, S::LI::block_dim, S::lines_smem, stream>>>(m, op); \
+		return true; \
+	}
+	MRLANG_LINES_DX_SIZES(MRLANG_LINES_DX_CASE)
+#undef MRLANG_LINES_DX_CASE
+	default:
 		return false;
-
-	dim3 grid((unsigned)((m.nx + dx::tile - 1) / dx::tile), (unsigned)rows);
-
-	if (fwd)
-		dx::strided<dx::LF, Op><<<grid, dx::LF::block_dim, dx::lines_smem, stream>>>(m, op);
-	else
-		dx::strided<dx::LI, Op><<<grid, dx::LI::block_dim, dx::lines_smem, stream>>>(m, op);
-
-	return true;
+	}
 }
 
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	if (dx::P != l.P)
+	switch (l.P) {
+#define MRLANG_LINES_DX_CASE(N) \
+	case N: { \
+		using S = dx::Shape<N>; \
+		dx::inner<N, Op><<<(unsigned)((rows + dx::rows_per_block - 1) / dx::rows_per_block), S::RF::block_dim, S::rows_smem, stream>>>(B, rows, nx, l, outer, op); \
+		return true; \
+	}
+	MRLANG_LINES_DX_SIZES(MRLANG_LINES_DX_CASE)
+#undef MRLANG_LINES_DX_CASE
+	default:
 		return false;
-
-	dx::inner<Op><<<(unsigned)((rows + dx::rows_per_block - 1) / dx::rows_per_block), dx::RF::block_dim, dx::rows_smem, stream>>>(B, rows, nx, l, outer, op);
-	return true;
+	}
 }
 
 template <class Op>
 bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	if ((dx::P != l.P) || (dx::R != count))
+	if (dx::R != count)
 		return false;
 
-	static const bool sized = (cudaSuccess == cudaFuncSetAttribute(dx::mixed<Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dx::mixed_smem));
-
-	if (!sized)
+	switch (l.P) {
+#define MRLANG_LINES_DX_CASE(N) \
+	case N: { \
+		using S = dx::Mixed<N>; \
+		static const bool sized = (cudaSuccess == cudaFuncSetAttribute(dx::mixed<N, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)S::smem)); \
+		if (!sized) \
+			return false; \
+		dx::mixed<N, Op><<<(unsigned)rows, S::XF::block_dim, S::smem, stream>>>(B, nx, apart, l, outer, op); \
+		return true; \
+	}
+	MRLANG_LINES_DX_SIZES(MRLANG_LINES_DX_CASE)
+#undef MRLANG_LINES_DX_CASE
+	default:
 		return false;
-
-	dx::mixed<Op><<<(unsigned)rows, dx::XF::block_dim, dx::mixed_smem, stream>>>(B, nx, apart, l, outer, op);
-	return true;
+	}
 }
 
 #else /* mrlang's own transform */
