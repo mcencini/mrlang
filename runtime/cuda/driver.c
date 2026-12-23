@@ -142,6 +142,11 @@ int mrlang_cuda_current_context(CUcontext *ctx) {
   return 0;
 }
 
+void mrlang_cuda_synchronize(void) {
+  if (cu_CtxSynchronize)
+    cu_CtxSynchronize();
+}
+
 /* ---- device memory for temporaries -------------------------------------- */
 
 #define MAX_BLOCKS 32

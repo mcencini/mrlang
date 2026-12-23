@@ -12,5 +12,7 @@ void mrlang_cuda_set_error(const char *what, int code);
 int mrlang_cuda_failed(void);
 /* The calling thread's CUDA context; -1 (with the error recorded) if none. */
 int mrlang_cuda_current_context(CUcontext *ctx);
+/* Wait for what the current context was given to do. */
+void mrlang_cuda_synchronize(void);
 
 #endif

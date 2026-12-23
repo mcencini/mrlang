@@ -30,18 +30,54 @@ static int (*cufft_PlanMany)(cufftHandle *, int, int *, int *, int, int, int *,
                              int, int, int, int);
 static int (*cufft_ExecC2C)(cufftHandle, void *, void *, int);
 static int (*cufft_ExecZ2Z)(cufftHandle, void *, void *, int);
+static int (*cufft_Destroy)(cufftHandle);
+static int (*cufft_GetSize)(cufftHandle, size_t *);
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int cufft_state; /* 0 unknown, 1 ready, -1 unavailable */
 static uint64_t calls;
 
+/* The plans kept, the least recently used one replaced.  Each holds host
+ * memory and a work area on the card. */
 #define MAX_PLANS 32
 static struct {
   CUcontext ctx;
   int type, rank, n[3], batch, stride;
   cufftHandle handle;
+  uint64_t used, bytes;
 } plans[MAX_PLANS];
 static int n_plans;
+static uint64_t clock_;
+
+int mrlang_cuda_fft_plan_count(void) { return n_plans; }
+
+/* What the plans kept take on the card. */
+uint64_t mrlang_cuda_fft_held_bytes(void) {
+  uint64_t total = 0;
+  pthread_mutex_lock(&lock);
+  for (int i = 0; i < n_plans; i++)
+    total += plans[i].bytes;
+  pthread_mutex_unlock(&lock);
+  return total;
+}
+
+/* Destroy the plans of the current context; they are made again when next
+ * needed. */
+void mrlang_cuda_fft_release(void) {
+  CUcontext ctx = NULL;
+  pthread_mutex_lock(&lock);
+  if (n_plans && mrlang_cuda_current_context(&ctx) == 0) {
+    mrlang_cuda_synchronize();
+    int kept = 0;
+    for (int i = 0; i < n_plans; i++)
+      if (plans[i].ctx == ctx)
+        cufft_Destroy(plans[i].handle);
+      else
+        plans[kept++] = plans[i];
+    n_plans = kept;
+  }
+  pthread_mutex_unlock(&lock);
+}
 
 uint64_t mrlang_cuda_fft_call_count(void) { return calls; }
 uint64_t mrlang_cuda_fft_unfolded_count(void) { return 0; }
@@ -61,7 +97,10 @@ static int load_cufft(void) {
   cufft_PlanMany = dlsym(lib, "cufftPlanMany");
   cufft_ExecC2C = dlsym(lib, "cufftExecC2C");
   cufft_ExecZ2Z = dlsym(lib, "cufftExecZ2Z");
-  if (!cufft_PlanMany || !cufft_ExecC2C || !cufft_ExecZ2Z) {
+  cufft_Destroy = dlsym(lib, "cufftDestroy");
+  cufft_GetSize = dlsym(lib, "cufftGetSize");
+  if (!cufft_PlanMany || !cufft_ExecC2C || !cufft_ExecZ2Z || !cufft_Destroy ||
+      !cufft_GetSize) {
     mrlang_cuda_set_error("the cuFFT library is missing an expected function", 0);
     return cufft_state = -1;
   }
@@ -151,9 +190,25 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
         plans[i].n[2] == n[2] && plans[i].batch == (int)batch &&
         plans[i].stride == (int)stride) {
       handle = plans[i].handle;
+      plans[i].used = ++clock_;
       found = 1;
     }
   if (!found) {
+    /* Room first, so that the new plan can have the old one's memory. */
+    int slot = n_plans;
+    if (n_plans == MAX_PLANS) {
+      slot = 0;
+      for (int i = 1; i < n_plans; i++)
+        /* One of this card first: that is the one waited for. */
+        if ((plans[i].ctx == ctx) != (plans[slot].ctx == ctx)
+                ? plans[i].ctx == ctx
+                : plans[i].used < plans[slot].used)
+          slot = i;
+      mrlang_cuda_synchronize(); /* it may still be running */
+      cufft_Destroy(plans[slot].handle);
+      plans[slot] = plans[--n_plans];
+      slot = n_plans;
+    }
     int rc = stride == 1
                  ? cufft_PlanMany(&handle, nt, n, NULL, 1, 0, NULL, 1, 0, type,
                                   (int)batch)
@@ -165,33 +220,37 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
       pthread_mutex_unlock(&lock);
       return;
     }
-    if (n_plans < MAX_PLANS) {
-      plans[n_plans].ctx = ctx;
-      plans[n_plans].type = type;
-      plans[n_plans].rank = nt;
-      plans[n_plans].n[0] = n[0];
-      plans[n_plans].n[1] = n[1];
-      plans[n_plans].n[2] = n[2];
-      plans[n_plans].batch = (int)batch;
-      plans[n_plans].stride = (int)stride;
-      plans[n_plans].handle = handle;
-      n_plans++;
-    } /* else: the plan is leaked; 32 distinct shapes per process is ample
-         for the spike and a real cache with eviction comes with plans */
+    size_t bytes = 0;
+    cufft_GetSize(handle, &bytes);
+    plans[slot].ctx = ctx;
+    plans[slot].type = type;
+    plans[slot].rank = nt;
+    plans[slot].n[0] = n[0];
+    plans[slot].n[1] = n[1];
+    plans[slot].n[2] = n[2];
+    plans[slot].batch = (int)batch;
+    plans[slot].stride = (int)stride;
+    plans[slot].handle = handle;
+    plans[slot].used = ++clock_;
+    plans[slot].bytes = bytes;
+    n_plans++;
   }
-  pthread_mutex_unlock(&lock);
 
+  /* Still locked: another thread must not destroy the plan before the
+   * transform is on its way. */
   char *data = h->aligned + h->offset * elem_size;
   int direction = (flags & MRLANG_FFT_INVERSE) ? CUFFT_INVERSE : CUFFT_FORWARD;
-  for (int64_t r = 0; r < repeats; r++) {
+  int rc = 0;
+  for (int64_t r = 0; r < repeats && !rc; r++) {
     void *at = data + r * block * elem_size;
-    int rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, at, at, direction)
-                               : cufft_ExecZ2Z(handle, at, at, direction);
-    if (rc) {
-      snprintf(message, sizeof message, "cuFFT execution failed with code %d", rc);
-      mrlang_cuda_set_error(message, 0);
-      return;
-    }
+    rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, at, at, direction)
+                           : cufft_ExecZ2Z(handle, at, at, direction);
+  }
+  pthread_mutex_unlock(&lock);
+  if (rc) {
+    snprintf(message, sizeof message, "cuFFT execution failed with code %d", rc);
+    mrlang_cuda_set_error(message, 0);
+    return;
   }
   __sync_fetch_and_add(&calls, 1);
 }
