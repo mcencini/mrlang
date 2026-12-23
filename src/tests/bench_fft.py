@@ -1,77 +1,66 @@
-"""CPU FFT libraries side by side, in place on batches of images.
+"""The transform alone on a card: cuFFT (through torch) against the line
+kernels' own transform, a volume at a time, with the card's peak beside the
+time.  Run once plain and once with MRLANG_LINES=1 (the operator then runs
+the generated kernel).
 
-    PYTHONPATH=. python tests/bench_fft.py [library ...]
-
-Every library runs through the runtime's own split over threads, so the
-numbers are what compiled operators get.  ``torch.fft`` is shown for scale.
+    python tests/bench_fft.py --only 192 --batch 4
 """
 
-# ruff: noqa: B023, E402, E501, F821, UP038
-import ctypes
-import sys
+import argparse
+import json
+import statistics
 import time
 
 import mrlang as mr
 import torch
+from mrlang import _runtime
 
-SHAPES = [
-    ((8, 256, 256), 2),
-    ((32, 320, 320), 2),
-    ((1, 512, 512), 2),
-    ((8, 512, 512), 2),
-    ((16, 384, 240), 2),
-    ((16, 218, 170), 2),
-    ((8, 96, 96, 96), 3),
-    ((1, 160, 160, 160), 3),
-]
+parser = argparse.ArgumentParser()
+parser.add_argument("--only", type=int, default=192)
+parser.add_argument("--batch", type=int, default=4)
+parser.add_argument("--repeats", type=int, default=20)
+parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
+args = parser.parse_args()
+dev = "cpu" if args.cpu else "cuda"
 
 
-def main() -> None:
-    names = sys.argv[1:] or ["torch", "mkl", "accelerate", "pyfftw", "built-in"]
-    lib = mr._runtime.runtime("cpu")
-    best = mr.fft_library()
-    have = []
-    for name in names:
-        try:
-            mr.fft_library(name)
-            have.append(name)
-        except RuntimeError:
-            pass
-    fn = lib.mrlang_cpu_fft_strided_f32
-    fn.restype = None
-    print(f"default: {best}; CPU level {mr.cpu_level()}")
-    print(
-        f"{'ms, best of repeats':22s}{'threads':>8s}"
-        + "".join(f"{n[-12:]:>13s}" for n in [*have, "torch.fft"])
-    )
-    most = torch.get_num_threads()
-    for threads in dict.fromkeys((1, most)):
-        torch.set_num_threads(threads)
-        for shape, dim in SHAPES:
-            x = torch.randn(shape, dtype=torch.complex64)
-            y = x.clone()
-            ints = ctypes.c_int64 * len(shape)
-            mask = ((1 << dim) - 1) << (len(shape) - dim)
-            args = (
-                ctypes.c_void_p(y.data_ptr()), ctypes.c_int64(len(shape)), ints(*shape), ints(*y.stride()),
-                ctypes.c_int64(mask), ctypes.c_int64(1), ctypes.c_double(1.0), ctypes.c_int64(threads),
-            )  # fmt: skip
-            times = {n: [] for n in [*have, "torch.fft"]}
-            stop = time.perf_counter() + 1.5
-            while time.perf_counter() < stop or len(times["torch.fft"]) < 5:
-                for name in have:
-                    mr.fft_library(name)
-                    y.copy_(x)
-                    t = time.perf_counter()
-                    fn(*args)
-                    times[name].append(time.perf_counter() - t)
-                t = time.perf_counter()
-                torch.fft.fftn(x, dim=tuple(range(-dim, 0)))
-                times["torch.fft"].append(time.perf_counter() - t)
-            row = "".join(f"{min(v) * 1e3:13.2f}" for v in times.values())
-            print(f"{'x'.join(map(str, shape)):22s}{threads:8d}{row}")
-    mr.fft_library(best)
+def card() -> float:
+    if dev == "cpu":
+        return 0.0
+    free, total = torch.cuda.mem_get_info()
+    return (total - free) / 2**20
 
 
-if __name__ == "__main__":
-    main()
+def timed(run) -> dict:
+    run()
+    held = card()
+    times, peak = [], held
+    for _ in range(args.repeats):
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        t = time.perf_counter()
+        run()
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        times.append(1e3 * (time.perf_counter() - t))
+        peak = max(peak, card())
+    return {
+        "ms": round(statistics.median(times), 2),
+        "min": round(min(times), 2),
+        "max": round(max(times), 2),
+        "card_MiB": round(peak),
+    }
+
+
+n = args.only
+shape = (args.batch, n, n, n)
+x = torch.randn(shape, dtype=torch.complex64, device=dev)
+out = {"n": n, "batch": args.batch, "before_MiB": round(card())}
+out["cufft"] = timed(lambda: torch.fft.fftn(x, dim=(-3, -2, -1), norm="ortho"))
+F = mr.FFT(shape, (-3, -2, -1), centred=False)
+was = dict(_runtime.LINE_CALLS)
+out["operator"] = timed(lambda: F(x))
+out["operator_ran"] = {k: _runtime.LINE_CALLS[k] - was[k] for k in was}
+want = torch.fft.fftn(x, dim=(-3, -2, -1), norm="ortho")
+out["error"] = float((F(x) - want).norm() / want.norm())
+print(json.dumps(out))
