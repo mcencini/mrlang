@@ -190,7 +190,8 @@ def _folds(nufft, lengths, whole=None) -> int:
     """The number of axes (the first of ``lengths``) whose two parities are
     gridded apart when a Toeplitz function is made: the fewest for which
     the plan's fine grid, twice the grid per axis at the function's
-    stays within a quarter of the memory budget.  A fold doubles the
+    stays within a sixteenth of the memory budget, and all of them
+    where the samples are no more than the voxels.  A fold doubles the
     griddings, which is what the time goes into where samples are many
     (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three
     folds), so none is taken that memory does not ask for.  ``FOLDS``
@@ -208,8 +209,15 @@ def _folds(nufft, lengths, whole=None) -> int:
     fine = 8 * math.prod(int(up * n) for n in lengths)
     for n, w in zip(nufft.spatial, whole or (), strict=False):
         fine *= 2 * n if w else 1
+    # With no more samples than voxels the griddings are the smaller part
+    # and folding is free: A40, 192^3, rank 4, 0.2 samples a voxel: 1.87 s
+    # and a peak of 3464 MiB unfolded, 2.01 s and 1285 MiB with three
+    # folds.  bartorch always makes its sets at the image's size.
+    samples = nufft.traj.numel() // nufft.traj.shape[-1]
+    if samples <= math.prod(nufft.spatial):
+        return len(lengths)
     folds = 0
-    while folds < len(lengths) and fine > budget // 4:
+    while folds < len(lengths) and fine > budget // 16:
         fine //= 2
         folds += 1
     return folds
@@ -275,7 +283,7 @@ class _Crossing:
             two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(SLOTS if two and len(host) > 1 else 1)
+                for _ in range(_slots(host, device) if two and len(host) > 1 else 1)
             ]
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
@@ -457,10 +465,25 @@ _FUNCTIONS: dict = {}
 #: Each frequency set made at the image's size (bartorch psf_decomposed);
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
-#: Slots a streamed function crosses through.  One, as bartorch (its second
-#: cost 6 % of the memory for 6 % of the time, d44b5d3c5); 2 overlaps every
-#: crossing with the unit before.
-SLOTS = 1
+#: Slots a streamed function crosses through; None: two while a slot is
+#: within a sixteenth of the budget, else one.  bartorch has one (its second
+#: cost 6 % of the memory for 6 % of the time there, d44b5d3c5); on the A40
+#: at rank 4 one slot was 17 % slower at 192^3 and 40 % at 256^3 for 14 to
+#: 16 % of the memory, since every crossing then waits for the unit before.
+SLOTS = None
+
+
+def _slots(host: torch.Tensor, device: torch.device) -> int:
+    if SLOTS is not None:
+        return SLOTS
+    from . import _stream
+
+    s = _stream._SETTINGS.get()
+    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+    if s.budget is not None:
+        budget = min(budget, s.budget)
+    slot = host[0].numel() * host.element_size()
+    return 2 if slot <= budget // 16 else 1
 #: The number of axes folded while a function is made; None: from memory.
 FOLDS = None
 #: The plan a function is made with; None: the operator's own tolerance
@@ -744,6 +767,18 @@ class NUFFT(LinearOperator):
             }
         except AttributeError:
             pass
+
+    def _narrow(self, places: int):
+        """The type a real function across coefficients is kept in on a
+        card: bfloat16 unless asked, as bartorch keeps its sets (``to_bf16``
+        in src/csrc/substitute/nufft_finufft.c), once it is large enough to
+        matter.  The x pass reads the function once for every coil, so it
+        is half of that traffic too."""
+        if self.storage is not None or self.basis is None:
+            return self.storage
+        count = self.basis.shape[0]
+        large = 4 * places * count * (count + 1) // 2 > (16 << 20)
+        return torch.bfloat16 if large and self.traj.device.type == "cuda" else None
 
     def _samples_key(self):
         """What the function is made from, or None where it is not shared
@@ -1478,7 +1513,7 @@ class NUFFT(LinearOperator):
                 T,
                 full,
                 axis=lead - 1,
-                storage=self.storage if real else None,
+                storage=self._narrow(math.prod(full[lead:])) if real else None,
                 packed=True,
             )
         middle._why = (
@@ -1557,7 +1592,7 @@ class NUFFT(LinearOperator):
         full = (*self.ishape[:lead], *size)
         every = list(itertools.product((0, 1), repeat=splits))
         real = self.basis is None or _basis_is_real(self.basis)
-        kept = self.storage if real else None
+        kept = self._narrow(math.prod(size)) if real else None
         if self.basis is None:
             entries, pairs = (), [None]
         else:
