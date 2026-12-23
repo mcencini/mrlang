@@ -349,10 +349,13 @@ _FUNCTIONS: dict = {}
 def _digest(t: torch.Tensor) -> tuple:
     data = t.detach().resolve_conj().cpu().contiguous()
     raw = torch.view_as_real(data) if data.is_complex() else data
+    # The tensor's own memory, read without NumPy, which mrlang does not need.
+    size = raw.numel() * raw.element_size()
+    held = (ctypes.c_char * size).from_address(raw.data_ptr()) if size else b""
     return (
         tuple(t.shape),
         str(t.dtype),
-        hashlib.blake2b(raw.numpy().tobytes(), digest_size=16).digest(),
+        hashlib.blake2b(held, digest_size=16).digest(),
     )
 
 

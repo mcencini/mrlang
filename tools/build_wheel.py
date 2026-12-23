@@ -88,7 +88,7 @@ def main() -> None:
                 shutil.copy(notice, kernels / name)
         found = {p.name for p in kernels.glob(f"*{suffix}")}
         # Every module tools/build_modules.py builds must be there too.
-        for stem in ("runtime", "kernels", "models", "nufft", *modules()):
+        for stem in ("runtime", "kernels", "models", "nufft", "lines", *modules()):
             stem = f"{stem}_cpu_"
             if not any(name.startswith(stem) for name in found):
                 sys.exit(f"no {stem}*{suffix} in {', '.join(map(str, args.libdirs))}")
