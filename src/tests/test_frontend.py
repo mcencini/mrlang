@@ -2633,3 +2633,41 @@ def test_non_cartesian_items_share_one_coil_loop(spatial, low_memory, monkeypatc
     assert "not in the kernel catalog" not in plan
     assert plan.count("[1 fused kernel]") == 2**n
     assert each.N.plan().count("[1 fused kernel]") == 4 * 2**n
+
+
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_cartesian_segments_through_one_coil_loop(spatial, masked):
+    """``mr.Segmented`` over ``Sense(maps, mask=...)``: the image times each
+    segment's ``c`` is a stack through one coil loop and one transform, and
+    ``b`` adds the segments at every sample.  It is the sum of the chains;
+    by default only while the stack is small (``SEGMENTS_TOGETHER``)."""
+    from mrlang import _encodings
+
+    g = torch.Generator().manual_seed(13)
+    L = 3
+    maps = torch.randn(4, *spatial, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(spatial, generator=g) > 0.5).float() if masked else None
+    b = torch.randn(L, spatial[-1], dtype=torch.complex64, generator=g)
+    c = torch.randn(L, *spatial, dtype=torch.complex64, generator=g)
+    E = mr.Sense(maps, mask=mask)
+    one = mr.Segmented(E, b, c)
+    chains = mr.Segmented(E, b, c, form="chains")
+    assert "Mix" in one._name() and "Mix" not in chains._name()
+    assert one.ishape == chains.ishape and one.oshape == chains.oshape
+    x = torch.randn(one.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(one.oshape, dtype=torch.complex64, generator=g)
+    assert rel(one(x), chains(x)) < 1e-6 and rel(one.H(y), chains.H(y)) < 1e-6
+    assert rel(one.N(x), chains.N(x)) < 1e-5
+    for op in (one, one.H, one.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert "1 fused kernel" in one.N.plan()
+    # A large stack stays as chains unless asked for.
+    big = (64,) * len(spatial)
+    maps = torch.randn(8, *big, dtype=torch.complex64, generator=g)
+    c = torch.randn(L, *big, dtype=torch.complex64, generator=g)
+    b = torch.randn(L, 64, dtype=torch.complex64, generator=g)
+    stack = 8 * 8 * L * 64 ** len(spatial)
+    auto = mr.Segmented(mr.Sense(maps), b, c)
+    assert ("Mix" in auto._name()) == (stack <= _encodings.SEGMENTS_TOGETHER)
+    assert "Mix" in mr.Segmented(mr.Sense(maps), b, c, form="basis")._name()

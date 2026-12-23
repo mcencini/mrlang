@@ -43,8 +43,14 @@ the samples and the normal is a Toeplitz function per pair of segments
 `mr.Segmented(E, b, c)` and `mr.FieldCorrected(E, field_map, readout_time)`
 (fit by mri-nufft, as bartorch): over `Sense(maps, traj=...)` the one-operator
 form, each frequency set one kernel with the segment weights inside;
-elsewhere the sum of the chains.  Not done: segments inside the coil loop of
-a Cartesian or wave encoding (bartorch `_grid_contraction`).
+elsewhere the sum of the chains.  Over a Cartesian `Sense(maps, mask=...)` the segments go through one coil
+loop and one transform (`b` adds them at every sample, a matrix of one row),
+forward, adjoint and normal each one kernel. On the CPU that is faster only
+while the stack of coils x segments x voxels is small (4 coils, 32^2, 8
+segments: 0.2 against 0.8 ms; 8 coils, 192^2: 2 to 3 times slower than the
+chains), so it is the default under 1 MiB and `form="basis"` asks for it;
+not measured on a card. Not done: segments inside the coil loop of a wave
+encoding.
 
 ## 4. Coils
 

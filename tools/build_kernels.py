@@ -367,6 +367,12 @@ def catalog() -> list[mr.LinearOperator]:
             ops.extend([A, A.H, A.N])
             A = _encodings._slices(c(2, 2, *small), (2, *small), mask, c(2, *small))
             ops.extend([A, A.H, A.N])
+        # Segments along the readout of a Cartesian scan (mr.Segmented):
+        # the image times each segment's weights in front of the same.
+        X = mr.Multiply(c(2, *small), small)
+        for mask in (None, r(*small)):
+            A = _encodings._slices(c(2, 1, *small), (2, *small), mask, c(2, *small))
+            ops.extend([A @ X, X.H @ A.H, X.H @ A.N @ X])
         M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
         for storage in (None, torch.bfloat16):
             K = mr.Diagonal(r(*small), (2, *small), storage=storage)
