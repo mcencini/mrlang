@@ -115,6 +115,22 @@ rank 4; `bench_tolerance.py cuda case=delics only=vectors`), MiB held + added:
 The images are equal bit for bit. With 8 GB free the operator's function is in host
 memory as well, which is most of the difference between the columns.
 
+ADMM places its duals first, then the splits of priors without a transform, the image
+and the residual. The same sizes, 8 iterations of 3 steps with one prior, MiB added:
+
+| In host memory | Whole card | 8 GB free | Added |
+|---|---|---|---|
+| nothing | 11.2 s | 12.7 s | 3851 |
+| one array | 11.8 s | 13.4 s | 3339 |
+| two | 12.6 s | 14.1 s | 2827 |
+| three | 13.6 s | 15.1 s | 2315 |
+| four | 14.8 s | 16.3 s | 1803 |
+
+The images agree to 2e-7. A prior that is called back, such as a network, gets the
+card memory of the block the linear solve shares for as long as it runs. An
+`mr.Denoiser` takes its patches from host memory itself; any other gets a copy of the
+volume on the card (`ImplicitPrior(from_host=)`).
+
 ADMM's linear solves start from the image of the one before, which costs one product
 with the normal operator more than the steps themselves. But a solve ends with its
 residual, and the next right-hand side differs only in the splits and in `rho`. So the
