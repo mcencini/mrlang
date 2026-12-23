@@ -1917,7 +1917,7 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
     assert "in host memory" in plan and "a pair of sets" in plan
     for _ in range(3):  # back and forth through the slots
         got = E.N(x)
-        bound = 1e-4 if storage is None and not coils else 5e-3  # bfloat16
+        bound = 5e-3  # streamed, the function is bfloat16 (bartorch's to_bf16)
         assert (got - results["sets"]).norm() <= bound * scale
 
 

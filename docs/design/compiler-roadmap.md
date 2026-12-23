@@ -612,10 +612,10 @@ E = K(K+1)/2.
 
 So bartorch's subspace schedule already is the "parity split": two axes by
 parity (four units), the third shared inside the kernel, the function in
-bfloat16 streamed a unit at a time. At 256^3 and rank 4 it holds about 1.6
-GiB on the card (two slots of 10 x 2 x 256^3 bfloat16 values, 640 MiB each,
-and two volumes a coefficient); every set at once holds 5 GiB of function
-and 3 GiB of volumes.
+bfloat16 streamed a unit at a time. At 256^3 and rank 4 it holds about 2.3
+GiB on the card for a coil (two slots of 10 x 2 x 256^3 bfloat16 values, 640
+MiB each, and two complex volumes a coefficient, 1 GiB: `_cost.streamed`);
+every set at once holds 5 GiB of function and 3 GiB of volumes.
 
 ### Where mrlang stands against that
 
@@ -735,3 +735,9 @@ of the pass along x in registers, where ours stages them through shared
 memory. The pass along x is half of our time (12 of 24 ms at 128^3, 45 of
 89 at 192^3). Streaming the sets from host memory costs 0.99 to 1.04 in
 time at every size; host to card moved 11.7 GiB/s.
+
+Host middle (GCC's report, `-fopt-info-vec-missed`): the product with the
+function was a call per frequency through `place()`, which GCC would not
+vectorize. Now a row is one run in the function, or two where the transform
+is centred (`middle_run`): 4 coils 96^3 39 ms (43), 8 coils 160^3 452 (459).
+The time left is the library transform and the copies around it.

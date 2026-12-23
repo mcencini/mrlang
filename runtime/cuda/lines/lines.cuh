@@ -959,6 +959,35 @@ void middle(const Op& op, size_t g, cplx* v, unsigned, long)
 	v[0] = op.mid(g, v[0]);
 }
 
+/* The middle at the places `from` .. `to` of a row, which read the
+ * function from `g` on.  One coefficient: a plain loop. */
+template <class Op>
+auto middle_run(const Op& op, cplx* row, size_t, unsigned, size_t g, unsigned from, unsigned to) -> decltype(op.mid(g, row[0]), void())
+{
+	cplx* restrict_row = row + from;
+	const unsigned n = to - from;
+
+	for (unsigned e = 0; e < n; e++)
+		restrict_row[e] = op.mid(g + e, restrict_row[e]);
+}
+
+template <class Op>
+auto middle_run(const Op& op, cplx* row, size_t S, unsigned count, size_t g, unsigned from, unsigned to) -> decltype(op.mix(g, row), void())
+{
+	for (unsigned e = from; e < to; e++) {
+
+		cplx v[MRLANG_LINES_MOST];
+
+		for (unsigned c = 0; c < count; c++)
+			v[c] = row[c * S + e];
+
+		op.mix(g + (e - from), v);
+
+		for (unsigned c = 0; c < count; c++)
+			row[c * S + e] = v[c];
+	}
+}
+
 template <class Op>
 bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l1, Length l2, unsigned centred, unsigned count, size_t apart, Op op, cudaStream_t)
 {
@@ -999,18 +1028,14 @@ bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l
 				const size_t g1 = (g0 + place(l1, y, centred)) * P2;
 				const size_t at = (size_t)y * P2;
 
-				for (unsigned e = 0; e < P2; e++) {
+				/* The frequencies of a row lie in the function as one
+				 * run, or as two where the transform is centred (the
+				 * function is read half a period on): loops over
+				 * neighbours in memory, which the compiler vectorizes. */
+				const unsigned half = centred ? P2 / 2 : 0;
 
-					cplx v[MRLANG_LINES_MOST];
-
-					for (unsigned c = 0; c < count; c++)
-						v[c] = planes[c * S + at + e];
-
-					middle(op, g1 + place(l2, e, centred), v, count, 0);
-
-					for (unsigned c = 0; c < count; c++)
-						planes[c * S + at + e] = v[c];
-				}
+				middle_run(op, planes.data() + at, S, count, g1 + half, 0, P2 - half);
+				middle_run(op, planes.data() + at, S, count, g1, P2 - half, P2);
 			}
 
 			for (unsigned c = 0; c < count; c++) {
