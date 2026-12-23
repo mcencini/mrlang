@@ -15,7 +15,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import Diagonal, LinearOperator, Mix
+from ._linop import _DERIVED, Diagonal, LinearOperator, Mix
 
 
 def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
@@ -162,6 +162,26 @@ class Sampled(LinearOperator):
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
+
+    def _split(self, present: bool):
+        """Along the coils: the same table for every one."""
+        if not present or not self.batch:
+            return None
+
+        def build(n, take):
+            other = object.__new__(Sampled)
+            other.__dict__.update(
+                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+            )
+            other.batch = (n, *self.batch[1:])
+            other.ishape = (n, *self.ishape[1:])
+            other.oshape = (n, *self.oshape[1:])
+            device = getattr(take, "device", None)
+            if device is not None:  # where the normal's function is made
+                other.positions = self.positions.to(device)
+            return other
+
+        return True, build
 
     def _here(self, device):
         if device not in self._on:

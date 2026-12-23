@@ -208,6 +208,8 @@ class CoilKernels(Coils):
             kernels = take(self.kernels)
             if getattr(take, "probe", False):  # the planner asking what is sliced
                 return self  # not applied; its adjoint may be taken
+            if hasattr(take, "device"):  # a part of its own (_distributed)
+                return CoilKernels(kernels, self.ishape)
             return _Slab(self, n, kernels)
 
         return True, build

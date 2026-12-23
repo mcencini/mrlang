@@ -1,0 +1,384 @@
+"""``mr.distribute``: an encoding in parts gives what the whole one gives, with
+the parts in one process and in several (Gloo, on the CPU)."""
+
+import math
+import os
+import traceback
+
+import mrlang as mr
+import pytest
+import torch
+import torch.autograd.forward_ad as fwAD
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+COILS, N = 5, 16  # coils that no number of parts here divides
+
+
+def rand(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, dtype=torch.complex64, generator=g)
+
+
+def radial(spokes=24, samples=32, ndim=2):
+    angle = torch.arange(spokes) * 2.39996
+    r = (torch.arange(samples) - samples // 2) * (N / samples)
+    k = torch.stack([r * torch.cos(angle)[:, None], r * torch.sin(angle)[:, None]], -1)
+    if ndim == 3:
+        k = torch.cat([k, (angle.cos() * 0.9)[:, None, None] * r[:, None]], -1)
+    return k
+
+
+def stack():
+    k = radial(12)
+    z = (torch.arange(8) - 4.0).reshape(8, 1, 1, 1).expand(8, *k.shape[:-1], 1)
+    return torch.cat([k.expand(8, *k.shape), z], -1)
+
+
+def encodings():
+    """Every kind of encoding: its maps, and what makes it from some of them."""
+    flat, deep = rand(COILS, N, N), rand(COILS, 8, N, N)
+    mask = (rand(N, N, seed=3).real > 0).float()
+    basis = torch.linalg.qr(rand(6, 3, seed=4).real)[0].T.contiguous()
+    frames = (rand(6, N, N, seed=5).real > 0).float()
+    traj = radial()
+    positions = torch.stack(torch.meshgrid(*[torch.arange(0, N, 2)] * 2, indexing="ij"), -1)  # fmt: skip # noqa: E501
+    positions = positions.reshape(-1, 2)
+    kernels = mr.coil_kernels(flat, 6)
+    return {
+        "cartesian": (flat, lambda c: mr.Sense(c, mask=mask)),
+        "cartesian subspace": (flat, lambda c: mr.Sense(c, mask=frames, basis=basis)),
+        "radial": (flat, lambda c: mr.Sense(c, traj=traj)),
+        "radial subspace": (flat, lambda c: mr.Sense(c, traj=radial(24).reshape(6, 4, 32, 2), basis=basis)),  # fmt: skip # noqa: E501
+        "stack": (deep, lambda c: mr.Sense(c, traj=stack())),
+        "positions": (flat, lambda c: mr.Sense(c, positions=positions)),
+        "narrow maps": (flat, lambda c: mr.Sense(c, mask=mask, storage=torch.bfloat16)),
+        "kernels": (kernels, lambda c: mr.FFT((len(c), N, N), (1, 2)) @ mr.CoilKernels(c, (N, N))),  # fmt: skip # noqa: E501
+    }
+
+
+KINDS = list(encodings())
+
+
+def close(a, b, tol=2e-6):
+    a, b = torch.as_tensor(a), torch.as_tensor(b)
+    assert a.shape == b.shape
+    error = float(torch.linalg.vector_norm(a - b) / torch.linalg.vector_norm(b))
+    assert error < tol, error
+
+
+def agrees(A, D, tol=2e-6):
+    """``D`` is ``A``, wherever its samples are."""
+    x, y = rand(*A.ishape, seed=7), rand(*A.oshape, seed=8)
+    close(D(x), D.share(A(x)), tol)
+    close(D.H(D.share(y)), A.H(y), tol)
+    close(D.N(x), A.N(x), tol)
+    b = A.H(y)
+    assert torch.equal(D.N.H(x), D.N(x))
+    close(mr.cg(D.N, b, iters=4, lam=0.1), mr.cg(A.N, b, iters=4, lam=0.1), 1e-4)
+
+
+# --- several parts in one process -----------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_parts_on_devices_agree_with_the_whole(kind):
+    maps, make = encodings()[kind]
+    A = make(maps)
+    three = ["cpu"] * 3
+    agrees(A, mr.distribute(A, devices=three))
+    agrees(A, mr.distribute(lambda part: make(part(maps)), devices=three))
+
+
+def test_a_slab_of_a_stack_keeps_its_own_normal():
+    """The normal of some of the coils of a stack is that of these coils."""
+    from mrlang import _stream
+
+    maps, make = encodings()["stack"]
+    A = make(maps)
+    order = list(reversed(A._factors()))
+    builders = [_stream._restrict(f, i > 0)[1] for i, f in enumerate(order)]
+    some = [b(2, lambda w: w[1:3]) for b in builders]
+    x = rand(*A.ishape)
+    close((some[1] @ some[0]).N(x), make(maps[1:3]).N(x))
+
+
+def test_one_part_is_the_operator_itself():
+    maps, make = encodings()["cartesian"]
+    A = make(maps)
+    assert mr.distribute(A, devices=["cpu"]) is A
+    if torch.cuda.device_count() < 2:
+        assert mr.distribute(A) is A
+
+
+def test_what_cannot_be_divided_says_so():
+    maps, make = encodings()["cartesian"]
+    with pytest.raises(ValueError, match="5 entries cannot be shared by 6 parts"):
+        mr.distribute(make(maps), devices=["cpu"] * 6)
+    with pytest.raises(ValueError, match="no axis along which"):
+        mr.distribute(mr.FFT((N, N), (0, 1)), devices=["cpu"] * 2)
+
+
+def frames_of(maps, mask):
+    """Frames of a series, each under its own mask, all with every coil."""
+    frames = mask.shape[0]
+    whole = mr.Sense(maps, (frames, N, N), mask=mask)
+    return whole, lambda part: mr.Sense(
+        part.whole(maps), (part(mask).shape[0], N, N), mask=part(mask)
+    )
+
+
+def test_parts_along_an_axis_of_the_image():
+    maps, mask = rand(COILS, N, N), (rand(7, N, N, seed=3).real > 0).float()
+    A, make = frames_of(maps, mask)
+    D = mr.distribute(make, devices=["cpu"] * 3, axis=1, image_axis=0)
+    agrees(A, D)
+
+
+def test_the_plan_names_the_parts():
+    maps, make = encodings()["cartesian"]
+    D = mr.distribute(make(maps), devices=["cpu"] * 2)
+    text = D.N.plan()
+    assert "2 parts on cpu, cpu; results added up" in text
+    assert text.count("1 fused kernel") == 2
+
+
+def test_nothing_is_left_when_it_goes():
+    import gc
+    import weakref
+
+    maps, make = encodings()["radial"]
+    gc.disable()
+    try:
+        D = mr.distribute(make(maps), devices=["cpu"] * 2)
+        D.H(D(rand(N, N))), D.N(rand(N, N))
+        seen = [weakref.ref(op) for op, _ in D.parts] + [weakref.ref(D.N)]
+        del D
+        assert [r() for r in seen] == [None] * len(seen)
+    finally:
+        gc.enable()
+
+
+# --- several processes ----------------------------------------------------------------
+
+
+def _process(rank, size, folder, work, given):
+    torch.set_num_threads(1)
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        "gloo", init_method=f"file://{folder}/store", rank=rank, world_size=size
+    )
+    error = None
+    try:
+        globals()[work](rank, size, *given)
+    except BaseException:
+        error = traceback.format_exc()
+    if error:
+        raise RuntimeError(error)
+    dist.destroy_process_group()
+
+
+def processes(size, work, tmp_path, *given):
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("PyTorch without Gloo")
+    args = (size, str(tmp_path), work.__name__, given)
+    mp.spawn(_process, args, size)
+
+
+def same_everywhere(x):
+    """Equal to the last bit in all processes."""
+    first = x.detach().clone()
+    dist.broadcast(torch.view_as_real(first), 0)
+    assert torch.equal(first, x)
+
+
+def work_all_kinds(rank, size):
+    from mrlang import _nufft
+
+    _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = 1e-6, 2.0
+    for kind, (maps, make) in encodings().items():
+        try:
+            A = make(maps)
+            D = mr.distribute(A)
+            assert D.oshape[0] < COILS
+            agrees(A, D)
+            agrees(A, mr.distribute(lambda part, m=make, c=maps: m(part(c))))
+            same_everywhere(D.N(rand(*A.ishape)))
+        except Exception as error:
+            raise AssertionError(kind) from error
+
+
+@pytest.mark.parametrize("size", [2, 3])
+def test_processes_agree_with_the_whole(size, tmp_path):
+    processes(size, work_all_kinds, tmp_path)
+
+
+def work_solvers(rank, size):
+    maps, make = encodings()["radial"]
+    A = make(maps)
+    D = mr.distribute(lambda part: make(part(maps)))
+    y = A(rand(N, N, seed=2))
+    b = D.H(D.share(y))
+    step = 0.9 / mr.max_eig(A.N, b)
+    tv = mr.priors.TotalVariation((-2, -1), 0.01)
+
+    def wavelet():
+        return mr.priors.Wavelet((-2, -1), 0.01)
+
+    for solve in (
+        lambda E: mr.cg(E.N, b, tol=1e-3, iters=30),
+        lambda E: mr.admm(E.N, b, tv, iters=8),
+        lambda E: mr.fista(E.N, b, wavelet(), step=step, iters=8),
+        lambda E: mr.cg(E.N, b, iters=6, precond=mr.Circulant(E)),
+    ):
+        x = solve(D)
+        same_everywhere(x)
+        close(x, solve(A), 1e-3)
+
+    # Frames: each process has some, and everybody all the images.
+    mask = (rand(7, N, N, seed=3).real > 0).float()
+    A, make = frames_of(maps, mask)
+    D = mr.distribute(make, axis=1, image_axis=0)
+    agrees(A, D)
+    same_everywhere(D.N(rand(7, N, N)))
+    # Two parts in each process, as with several cards to a computer.
+    D = mr.distribute(make, axis=1, image_axis=0, devices=["cpu"] * 2)
+    agrees(A, D)
+
+
+def test_solvers_run_the_same_in_every_process(tmp_path):
+    processes(2, work_solvers, tmp_path)
+
+
+def work_gradients(rank, size):
+    maps, make = encodings()["radial"]
+    y = make(maps)(rand(N, N, seed=2)) + 0.1 * rand(COILS, 24, 32, seed=5)
+    target = rand(N, N, seed=6)
+
+    def everything(E, share, c, lam):
+        """An image and two losses, one of them on the samples."""
+        b = E.H(share(y))
+        x = mr.cg(E.N, b, lam=lam, iters=60, tol=1e-7)
+        fit = (E(x) - share(y)).abs().square().sum()
+        return x, (x - target).abs().square().sum(), fit
+
+    grads = []
+    for cut in (False, True):
+        c = maps.clone().requires_grad_()
+        lam = torch.tensor(0.5, requires_grad=True)
+        if cut:
+            E = mr.distribute(lambda part, c=c: make(part(c)))
+            x, loss, fit = everything(E, E.share, c, lam)
+            same_everywhere(x)
+        else:
+            x, loss, fit = everything(make(c), lambda v: v, c, lam)
+        first = torch.autograd.grad(loss, (c, lam), retain_graph=True)
+        # The samples' loss is each process's share: only the sum is whole.
+        (second,) = torch.autograd.grad(fit, c)
+        grads.append((*first, second))
+    for whole, parts in zip(*grads, strict=True):
+        close(parts, whole, 2e-3)
+
+    # Weights that are not differentiated: the image alone.
+    A = make(maps)
+    D = mr.distribute(A)
+    v = [rand(N, N, seed=9).requires_grad_() for _ in range(2)]
+    for x, E, share in zip(v, (A, D), (lambda s: s, D.share), strict=True):
+        (E(x) - share(y)).abs().square().sum().backward()
+    close(v[1].grad, v[0].grad)
+
+    # Forward mode.
+    x, dx = rand(N, N), rand(N, N, seed=1)
+    with fwAD.dual_level():
+        there = fwAD.unpack_dual(D.N(fwAD.make_dual(x, dx))).tangent
+    close(there, A.N(dx))
+
+
+def test_gradients_are_those_of_the_whole(tmp_path):
+    processes(2, work_gradients, tmp_path)
+
+
+def work_training(rank, size):
+    """An unrolled network under DistributedDataParallel (each process its own
+    subjects), and the same on one encoding shared by the processes."""
+    maps, make = encodings()["cartesian"]
+
+    def network():
+        torch.manual_seed(0)
+        net = torch.nn.Conv2d(2, 2, 3, padding=1)
+
+        class Two(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.net = net
+
+            def forward(self, x, sigma=None):
+                both = torch.view_as_real(x).movedim(-1, -3)
+                both = both.reshape(-1, 2, *x.shape[-2:])
+                out = self.net(both).movedim(1, -1).contiguous()
+                return x + torch.view_as_complex(out).reshape(x.shape)
+
+        prior = mr.priors.ImplicitPrior(Two(), sigma=0.05)
+        return mr.Unrolled(mr.ADMMBlock(prior, cg_iters=5), iterations=2)
+
+    subjects = [rand(N, N, seed=20 + s) for s in range(size)]
+    A = make(maps)
+
+    def loss(model, E, s, share=lambda v: v):
+        x = subjects[s]
+        return (model(E.N, E.H(share(A(x)))) - x).abs().square().mean()
+
+    alone = network()
+    (sum(loss(alone, A, s) for s in range(size)) / size).backward()
+    data = torch.nn.parallel.DistributedDataParallel(network())
+    loss(data, A, rank).backward()
+    for a, b in zip(data.parameters(), alone.parameters(), strict=True):
+        if b.grad is not None:
+            close(a.grad, b.grad, 1e-3)
+
+    alone, shared = network(), network()
+    loss(alone, A, 0).backward()
+    D = mr.distribute(A)
+    loss(shared, D, 0, D.share).backward()
+    for a, b in zip(shared.parameters(), alone.parameters(), strict=True):
+        if b.grad is not None:
+            close(a.grad, b.grad, 1e-3)
+
+
+def test_networks_train_in_parallel(tmp_path):
+    processes(2, work_training, tmp_path)
+
+
+def work_errors(rank, size):
+    maps, make = encodings()["cartesian"]
+
+    def broken(part):
+        if part.index == 1:
+            raise OSError("no such file")
+        return make(part(maps))
+
+    with pytest.raises((OSError, RuntimeError), match="no such file"):
+        mr.distribute(broken)
+    with pytest.raises(ValueError, match="do not fit"):
+        mr.distribute(lambda part: mr.FFT((2, 8 + part.index), (1,)))
+    # And the processes still agree on what comes next.
+    agrees(make(maps), mr.distribute(make(maps)))
+    # A group of one's own: nothing to share.
+    alone = dist.new_subgroups(group_size=1)[0]
+    A = make(maps)
+    assert mr.distribute(A, group=alone) is A
+
+
+def test_a_process_that_fails_is_an_error_in_all(tmp_path):
+    processes(2, work_errors, tmp_path)
+
+
+def test_part_ranges_cover_everything_once():
+    from mrlang._distributed import Part
+
+    for n in (4, 5, 17):
+        for count in (1, 2, 4):
+            seen = [i for k in range(count) for i in range(n)[Part(k, count).range(n)]]
+            assert seen == list(range(n))
+            sizes = [len(range(n)[Part(k, count).range(n)]) for k in range(count)]
+            assert max(sizes) == math.ceil(n / count) and max(sizes) - min(sizes) <= 1

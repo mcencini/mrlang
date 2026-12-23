@@ -9,9 +9,29 @@ namespace mrlang_lines {
 #ifdef __CUDACC__
 
 static thread_local cudaStream_t current = nullptr;
-static void* held[4] = {};
-static size_t sizes[4] = {};
-static std::map<unsigned, cplx*> tables;
+
+/* What is kept on a card.  A process may compute on several (mr.distribute),
+ * and none can use another's memory or events. */
+struct Card {
+
+	void* held[4] = {};
+	size_t sizes[4] = {};
+	std::map<unsigned, cplx*> tables;
+	cudaEvent_t marked = nullptr;
+};
+
+static std::map<int, Card> cards;
+
+/* That of the current device. */
+static Card& card(void)
+{
+	int device = 0;
+
+	if (cudaSuccess != cudaGetDevice(&device))
+		cudaGetLastError();
+
+	return cards[device];
+}
 
 cudaStream_t stream(void) { return current; }
 
@@ -26,9 +46,8 @@ Tune& tune(void) { return tuned; }
  * kernel records `marked` behind its last middle pass, the function's last
  * reader, so that the next crossing starts under the passes after it. */
 static cudaEvent_t awaited = nullptr;
-static cudaEvent_t marked = nullptr;
 static bool marks = false;
-static bool did_mark = false;
+static cudaEvent_t did_mark = nullptr;	/* the event it recorded, on whichever card it ran */
 
 void before_middle(cudaStream_t s)
 {
@@ -45,6 +64,8 @@ void after_middle(cudaStream_t s)
 
 	marks = false;
 
+	cudaEvent_t& marked = card().marked;
+
 	if ((nullptr == marked) && (cudaSuccess != cudaEventCreateWithFlags(&marked, cudaEventDisableTiming))) {
 
 		cudaGetLastError();
@@ -52,11 +73,13 @@ void after_middle(cudaStream_t s)
 		return;
 	}
 
-	did_mark = (cudaSuccess == cudaEventRecord(marked, s));
+	did_mark = (cudaSuccess == cudaEventRecord(marked, s)) ? marked : nullptr;
 }
 
 void* scratch(int slot, size_t bytes)
 {
+	auto& [held, sizes, tables, marked] = card();
+
 	if (sizes[slot] < bytes) {
 
 		if (nullptr != held[slot]) {
@@ -82,6 +105,7 @@ void* scratch(int slot, size_t bytes)
 
 const cplx* twiddles(unsigned P)
 {
+	auto& tables = card().tables;
 	auto found = tables.find(P);
 
 	if (tables.end() != found)
@@ -129,7 +153,7 @@ extern "C" void mrlang_lines_middle_waits(void* event) { mrlang_lines::awaited =
 extern "C" void mrlang_lines_middle_marks(void)
 {
 	mrlang_lines::marks = true;
-	mrlang_lines::did_mark = false;
+	mrlang_lines::did_mark = nullptr;
 }
 
 /* A kernel that did not run forgets what was asked of it. */
@@ -145,36 +169,42 @@ extern "C" int mrlang_lines_marked_wait(void* stream)
 	mrlang_lines::marks = false;
 	mrlang_lines::awaited = nullptr;
 
-	if (!mrlang_lines::did_mark)
+	cudaEvent_t event = mrlang_lines::did_mark;
+
+	if (nullptr == event)
 		return 0;
 
-	mrlang_lines::did_mark = false;
-	return (cudaSuccess == cudaStreamWaitEvent((cudaStream_t)stream, mrlang_lines::marked, 0)) ? 1 : 0;
+	mrlang_lines::did_mark = nullptr;
+	return (cudaSuccess == cudaStreamWaitEvent((cudaStream_t)stream, event, 0)) ? 1 : 0;
 }
 
+/* Hands back what the current card holds. */
 extern "C" void mrlang_lines_release(void)
 {
+	mrlang_lines::Card& c = mrlang_lines::card();
+
 	for (int i = 0; i < 4; i++) {
 
-		cudaFree(mrlang_lines::held[i]);
-		mrlang_lines::held[i] = nullptr;
-		mrlang_lines::sizes[i] = 0;
+		cudaFree(c.held[i]);
+		c.held[i] = nullptr;
+		c.sizes[i] = 0;
 	}
 
-	for (auto& t : mrlang_lines::tables)
+	for (auto& t : c.tables)
 		cudaFree(t.second);
 
-	mrlang_lines::tables.clear();
+	c.tables.clear();
 }
 
-/* What the scratch volumes hold on the card, for the planner: it hands
+/* What the scratch volumes hold on the cards, for the planner: it hands
  * them back (mrlang_lines_release) before it calls memory short. */
 extern "C" unsigned long long mrlang_lines_held_bytes(void)
 {
 	unsigned long long total = 0;
 
-	for (int i = 0; i < 4; i++)
-		total += mrlang_lines::sizes[i];
+	for (const auto& [device, c] : mrlang_lines::cards)
+		for (int i = 0; i < 4; i++)
+			total += c.sizes[i];
 
 	return total;
 }
