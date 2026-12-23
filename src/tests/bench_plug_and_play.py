@@ -23,8 +23,8 @@ iGROG would put it, which the experiment did with its data: the normal operator 
 takes one set of transforms in place of eight.  What gridding costs is not in it.
 ``maps=24`` keeps the coils as k-space kernels of that size, as the experiment does, in
 place of the maps.  ``loop=admm`` is ``mr.admm`` with the same counts instead.
-``loop=passes`` is the network alone: the time of a patch in passes of several sizes, and
-which of PyTorch's operations take it.
+``loop=passes`` is the network alone: the time of a patch in passes of several sizes,
+and which of PyTorch's operations take it.
 
 Peak: of the whole card, read from the driver while each stage runs.
 """
