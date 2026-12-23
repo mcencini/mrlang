@@ -3234,3 +3234,25 @@ def test_zero_filled_normal_a_unit_at_a_time(splits, rank):
     assert f"{2**splits} units" in plan and "host memory" in plan
     for _ in range(2):  # there and back through the slots
         assert rel(N(x), want) < 1e-5
+
+
+@pytest.mark.parametrize("slab", [1, 2])
+@pytest.mark.parametrize("splits", [0, 2])
+def test_a_coil_slab_runs_the_whole_operators_kernel(slab, splits):
+    """A slab's maps and their adjoint are one slice, so the slab finds the
+    fused kernel of the whole operator (found on the RTX: at rank 4 the
+    planner took one coil at a time and no kernel matched)."""
+    torch.manual_seed(0)
+    n = 16
+    maps = torch.randn(4, n, n, n, dtype=torch.complex64)
+    basis = torch.randn(4, 16)
+    traj = (torch.rand(16, 500, 3) - 0.5) * n
+    x = torch.randn(4, n, n, n, dtype=torch.complex64)
+    ref = mr.Sense(maps, traj=traj, basis=basis, toeplitz="sets").N(x)
+    E = mr.Sense(maps, traj=traj, basis=basis, toeplitz="lines")
+    nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+    nufft._splits = splits
+    N = E.N
+    with mr.memory(slab=slab):
+        y = N(x)
+    assert float((y - ref).norm() / ref.norm()) < 1e-5
