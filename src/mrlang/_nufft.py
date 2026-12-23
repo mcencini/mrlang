@@ -763,9 +763,9 @@ class NUFFT(LinearOperator):
                 # and a pair of sets at a time is on the card, in two slots.
                 # Only a function of a few MiB is resident whole.
                 entries = count * (count + 1) // 2
-                whole = 4 * 8 * entries * math.prod(self.spatial)
+                function_bytes = 4 * 8 * entries * math.prod(self.spatial)
                 pairs_on_host = (
-                    whole > (16 << 20)
+                    function_bytes > (16 << 20)
                     if self._stream_pairs is None
                     else bool(self._stream_pairs)
                 )

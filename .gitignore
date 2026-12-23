@@ -36,3 +36,4 @@ docs/_build/
 
 # Misc
 _codeql_detected_source_root
+bench_lines*.json
