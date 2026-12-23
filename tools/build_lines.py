@@ -177,7 +177,7 @@ def main() -> None:
         type=lambda v: [int(n) for n in v.split(",")],
         help="for comparison on a card, not shipped: cuFFTDx as the transform, "
         "at these lengths, commas between (lines_dx<the largest>_cuda.so; "
-        "zero-filled forms only)",
+        "without --symbols the zero-filled forms only)",
     )
     parser.add_argument(
         "--fast",
@@ -212,7 +212,7 @@ def main() -> None:
     lines = ROOT / "runtime" / "cuda" / "lines"
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
-        only = "corner" if args.dx else ""
+        only = "corner" if args.dx and not args.symbols else ""
         units = (
             sorted(args.units.glob("*.cu"))
             if args.units

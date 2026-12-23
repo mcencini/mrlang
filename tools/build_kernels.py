@@ -222,8 +222,10 @@ def catalog() -> list[mr.LinearOperator]:
         # mask and basis collapse into a matrix per sample.
         for basis in (c(2, 2), r(2, 2)):
             B = mr.Mix(basis, C.oshape, axis=1)
-            A = mr.Sampling(mask, C.oshape) @ B @ F @ C
-            ops.extend([A, A.H, A.N])
+            for storage in (None, torch.bfloat16):
+                Cs = mr.Coils(maps, (2, *(2,) * ndim), storage=storage)
+                A = mr.Sampling(mask, C.oshape) @ B @ F @ Cs
+                ops.extend([A, A.H, A.N])
         mask = r(*(2,) * ndim)
         # Single-coil.
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centred=True)
@@ -419,7 +421,7 @@ def catalog() -> list[mr.LinearOperator]:
         encodes = (2,) * (ndim - 1)
         for centred in (True, False):
             for mask in (None, r(*encodes, 4)):
-                for basis in (None, c(2, 2)):
+                for basis in (None, r(2, 2), c(2, 2)):
                     if basis is not None and (mask is None or not centred):
                         continue
                     W = mr.Wave(

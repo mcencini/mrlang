@@ -29,7 +29,12 @@ import time
 import torch
 
 SOURCE = r"""
-struct Info { const float2* maps; const float* mask; float2* dst; unsigned long long V, coil; };
+struct Info {
+	const float2* maps;
+	const float* mask;
+	float2* dst;
+	unsigned long long V, coil;
+};
 
 __device__ float2 coil_load(void* in, unsigned long long at, void* info, void*)
 {
@@ -41,7 +46,8 @@ __device__ float2 coil_load(void* in, unsigned long long at, void* info, void*)
 	return v;
 }
 
-__device__ void mask_store(void* out, unsigned long long at, float2 v, void* info, void*)
+__device__ void
+mask_store(void* out, unsigned long long at, float2 v, void* info, void*)
 {
 	const float m = ((const Info*)info)->mask[at];
 	v.x *= m;

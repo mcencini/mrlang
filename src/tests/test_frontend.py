@@ -3202,6 +3202,41 @@ def test_generated_line_kernels_for_the_wave_normal(encodes, readout, masked, tm
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("spatial", [(8, 12, 16), (12, 32)])
+@pytest.mark.parametrize("kind", ["cartesian", "basis", "zero-filled"])
+def test_generated_line_kernels_with_half_precision_maps(spatial, kind, tmp_path):
+    """Coil maps kept as pairs of bfloat16, half the memory of complex64,
+    are read by the same first load and last store."""
+    from mrlang._linop import Pad
+
+    g = torch.Generator().manual_seed(43)
+
+    def c(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    maps, half, image = c(3, *spatial), torch.bfloat16, spatial
+    if kind == "cartesian":
+        mask = (torch.rand(spatial, generator=g) < 0.5).float()
+        op = mr.Sense(maps, mask=mask, storage=half).N
+    elif kind == "basis":
+        mask = (torch.rand(5, *spatial, generator=g) < 0.5).float()
+        basis = torch.randn(4, 5, generator=g)
+        op = mr.Sense(maps, mask=mask, basis=basis, storage=half).N
+        image = (4, *spatial)
+    else:
+        big = tuple(2 * n for n in spatial)
+        Z = Pad((3, *spatial), (3, *big), corner=True)
+        axes = tuple(range(1, 1 + len(spatial)))
+        F = mr.FFT((3, *big), axes=axes, centred=False)
+        K = mr.Diagonal(torch.rand(big, generator=g), (3, *big), storage=half)
+        C = mr.Coils(maps, spatial, storage=half)
+        op = C.H @ Z.H @ F.H @ K @ F @ Z @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
 @pytest.mark.parametrize("encodes", [(8, 12), (16,)])
 @pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize("which", ["real basis", "complex basis", "segments"])

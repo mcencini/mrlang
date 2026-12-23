@@ -645,9 +645,7 @@ def Segmented(  # noqa: N802
             Cs = Coils(maps.unsqueeze(1), (count, *spatial))
             full = (coils, count, *over)
             lift = (1,) * (len(over) + 1 - b.dim())
-            row = _row(
-                b.reshape(count, *lift, *b.shape[1:]).to(device), (count, *over)
-            )
+            row = _row(b.reshape(count, *lift, *b.shape[1:]).to(device), (count, *over))
             psf = Dp.weights.reshape(over)
             inner = (
                 Mix(row, full, axis=1)
