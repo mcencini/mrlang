@@ -75,18 +75,24 @@ x' = solve LinearSolve(...)(b, 0.5 %2, 0.5 z[1], -0.5 z[1], x)
 z[0]', u[0]' = prox TotalVariation(...)(1.6 %3, -0.6 z[0], u[0])
 ```
 
-Eight steps on the CPU with 4 threads, against the blocks before, which were made
-of separate PyTorch operations (ms; training is forward and backward):
+Eight steps at 64^3 with 4 coils on the CPU, 4 threads (`bench/layers.py`; `A.N`
+takes 2.4 ms), against the same steps with every operation done by PyTorch.
+Training is forward and backward; the images are those kept for the gradient, per
+step:
 
-| 64^3, 4 coils | before: forward | training | images kept per step | now: forward | training | images kept per step |
+| | PyTorch: forward | training | images | C++: forward | training | images |
 |---|---|---|---|---|---|---|
-| IST, L1 | 24 to 33 | 53 to 76 | 2.5 | 23 to 30 | 41 to 43 | 1 |
-| FISTA, L1 | 22 to 28 | 68 to 83 | 2.5 | 23 to 27 | 44 to 46 | 1 |
-| ADMM, total variation | 745 | 1034 | 4.5 | 165 | 311 | 3 |
-| ADMM, L1 | 132 | 274 | 2.5 | 142 | 244 | 1 |
+| IST, L1 | 32 ms | 65 ms | 2.7 | 36 ms | 61 ms | 1.2 |
+| FISTA, L1 | 27 | 67 | 2.7 | 26 | 48 | 1.2 |
+| ADMM, L1 | 138 | 277 | 2.6 | 130 | 244 to 369 | 1.2 |
+| ADMM, total variation | 737 | 955 | 4.6 | 154 | 312 | 3.2 |
+| PRIDU, total variation | 479 | 655 | 4.1 | 56 | 107 | 2.8 |
 
-A forward step of IST is mostly `A.N` (2.2 ms of 2.9), hence no gain there. Nothing
-of this has been timed on a card yet.
+Times of repeated runs differ by up to a third on this machine. IST and ADMM with an
+L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
+there the gain is memory. A step costs about 80 us of Python, whatever its size, and
+its lists take 1 to 3 ms to make for a new operator. Nothing of this has been timed on
+a card yet.
 
 ## Deep equilibrium
 

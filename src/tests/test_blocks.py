@@ -221,6 +221,20 @@ def test_learned_maps_reach_through_a_step(device):
         assert rel(made[1], made[3]) < 1e-4
 
 
+def test_a_step_on_several_images():
+    A, b = problem("cpu", (16, 12))
+    many = torch.stack([b, 2 * b.flip(0)]).requires_grad_()
+    block = mr.ISTBlock(P.L1(0.1), step=0.2)
+    out = block.output(block(block.start(A.N, many), A.N))
+    out.abs().square().sum().backward()
+    for one, x, g in zip(many.detach(), out.detach(), many.grad, strict=True):
+        one = one.clone().requires_grad_()
+        want = block.output(block(block.start(A.N, one), A.N))
+        want.abs().square().sum().backward()
+        assert rel(x, want.detach()) < 1e-6
+        assert rel(g, one.grad) < 1e-6
+
+
 # --- fixed points ---------------------------------------------------------------------
 
 

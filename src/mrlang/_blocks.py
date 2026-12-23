@@ -256,7 +256,8 @@ class FISTABlock(ISTBlock):
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         state = super().start(normal, b, x0)
-        return dataclasses.replace(state, previous=state.x)
+        # Not the same array twice: that would be a list of its own for one step.
+        return dataclasses.replace(state, previous=state.x.clone())
 
     def _tau(self, state: State, k: int):
         tau = super()._tau(state, k)
@@ -319,11 +320,14 @@ class ADMMBlock(ProximalBlock):
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         G = tuple(p.transform(tuple(b.shape)) for p in self.priors)
         shapes = [b.shape if g is None else g.oshape for g in G]
-        z = tuple(torch.zeros(s, dtype=b.dtype, device=b.device) for s in shapes)
+        z, u = (
+            tuple(torch.zeros(s, dtype=b.dtype, device=b.device) for s in shapes)
+            for _ in range(2)  # apart, so that every step is the same list
+        )
         x = torch.zeros_like(b) if x0 is None else x0
         precond = bind(self.precond, G, b)
         linear = LinearSolve(G, self.cg_iters, self.cg_tol, precond)
-        return self.State(x, b, z, z, linear)
+        return self.State(x, b, z, u, linear)
 
     def recorded(self, state: State, tol: float) -> State:
         # A step of the gradient starts its solve from zero, and has to finish it.

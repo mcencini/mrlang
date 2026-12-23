@@ -69,7 +69,7 @@ class PRIDUBlock(ProximalBlock):
             for g in G
         )
         zero = torch.zeros_like(b)
-        return self.State(x, b, x, zero, duals, tuple(G), divisor or 1.0)
+        return self.State(x, b, x.clone(), zero, duals, tuple(G), divisor or 1.0)
 
     def iterate(self, t, s: State) -> dict:
         sigma = self.value(self.sigma) / s.divisor

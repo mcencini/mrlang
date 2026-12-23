@@ -18,6 +18,7 @@ operator is made of, in forward mode, and for real arrays.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import dataclasses
 import math
@@ -242,14 +243,17 @@ class Native:
     def apply(self, op, v):
         return self._apply(op, v)
 
-    def _apart(self, op) -> bool:
+    def _apart(self, op, shape) -> bool:
         """Whether PyTorch has to run ``op``: a gradient reaches what it is
-        made of, or may, in a function."""
+        made of, or may, in a function; or the array has axes ahead of the
+        operator's own, over which that goes one by one."""
         known = isinstance(op, LinearOperator)
+        if known and op.ishape != tuple(shape):
+            return True
         return torch.is_grad_enabled() and (not known or live(op))
 
     def _apply(self, op, v):
-        if self._apart(op):
+        if self._apart(op, v.shape):
             return op(self.materialize(v))
         at = self._in(v)
         out = self._new(getattr(op, "oshape", self.shapes[at]))
@@ -286,7 +290,8 @@ class Native:
         return self._made(z), self._made(u) if dual else None
 
     def solve(self, b, rho, linear: LinearSolve, start=None):
-        if any(map(self._apart, (self._normal, *filter(None, linear.G)))):
+        ops = self._normal, *(g for g in linear.G if g is not None)
+        if any(self._apart(op, b.shape) for op in ops):
             b = self.materialize(b)
             start = None if start is None else self.materialize(start)
             return Plain(self._normal).solve(b, rho, linear, start)
@@ -434,7 +439,7 @@ class Listing(Native):
     def __init__(self, normal, like: torch.Tensor) -> None:
         super().__init__(normal, like, {})
 
-    def _apart(self, op) -> bool:
+    def _apart(self, op, shape) -> bool:
         return False
 
     def _prox(self, prior, v, step, dual: bool):
@@ -952,7 +957,10 @@ class Compiled:
         pool = self.pool
         empty = pool.buffers
         given = {self.cell[v]: t for v, t in zip(self.inputs, inputs, strict=True)}
-        with _stream.reserve(self.like, self.vectors):
+        # Only an operator that Python starts asks what memory there is.
+        alone = all(p.native for p in self._programs.values())
+        room = _stream.reserve(self.like, self.vectors)
+        with contextlib.nullcontext() if alone else room:
             pool.buffers = [
                 (
                     given[i].detach().resolve_conj().contiguous()
