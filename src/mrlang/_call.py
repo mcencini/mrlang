@@ -26,6 +26,7 @@ from collections.abc import Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
+from ._autograd import plain_tensor
 from ._runtime import _file, runtime
 
 MAX_ARGS = 160
@@ -54,7 +55,7 @@ def extension():
 
 def memref(t: torch.Tensor) -> list[int]:
     """A tensor as a kernel takes it."""
-    at = t.data_ptr()
+    at = plain_tensor(t).data_ptr()
     return [at, at, 0, *t.shape, *t.stride()]
 
 

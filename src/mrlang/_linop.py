@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import weakref
 from collections.abc import Sequence
 
 import torch
 
-from ._autograd import constant, recorded, remember, remember_adjoint
+from ._autograd import (
+    constant,
+    live,
+    outside_transforms,
+    recorded,
+    remember,
+    remember_adjoint,
+)
 
 _ELEM = {
     torch.complex64: "complex<f32>",
@@ -200,8 +208,10 @@ class LinearOperator:
         kept = self._kept
         if "N" not in kept:
             make = self.__dict__.get("_make_normal")
-            made = make() if make is not None else None
-            kept["N"] = self._normal() if made is None else made
+            # Kept, so nothing of a torch.func transform around it may be in it.
+            with contextlib.nullcontext() if live(self) else outside_transforms():
+                made = make() if make is not None else None
+                kept["N"] = self._normal() if made is None else made
         return kept["N"]
 
     def _reversed(self) -> LinearOperator:
@@ -292,11 +302,35 @@ class LinearOperator:
         """``A.N``, under bartorch's name."""
         return self.N
 
+    #: A normal operator whose kernels keep state on the card they run on.
+    _stays = False
+
     def __getstate__(self) -> dict:
         """For copies and pickles: without what is derived, such as plans,
         which hold addresses.  How it was written stays, for gradients."""
+        if self._stays:
+            raise TypeError(
+                f"{self._name()} belongs to the card it was made on: copy, "
+                "pickle or move the operator it is the normal of, and take .N there"
+            )
         left = set(_DERIVED) - {"_written"}
         return {k: v for k, v in self.__dict__.items() if k not in left}
+
+    def to(
+        self, device, non_blocking: bool = False, copy: bool = False
+    ) -> LinearOperator:
+        """This operator on ``device``: itself if it is there already.
+
+        What it was made of moves (maps, weights, a trajectory, a basis); plans
+        and the normal operator are made there on first use.  PyTorch's and
+        Lightning's loops move the operators of a batch this way."""
+        return _moved(self, torch.device(device), non_blocking, copy)
+
+    def cpu(self) -> LinearOperator:
+        return self.to("cpu")
+
+    def cuda(self, device=None) -> LinearOperator:
+        return self.to("cuda" if device is None else device)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from ._apply import apply
@@ -311,6 +345,44 @@ class LinearOperator:
         name = self._name()
         shapes = f"{tuple(self.ishape)} -> {tuple(self.oshape)}"
         return f"{name}: {shapes}" if " " in name else f"{name}({shapes})"
+
+
+def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = False):
+    """``op`` with every tensor it is made of on ``device``.  Parts that several
+    operators share are moved once, and shared after."""
+    done: dict[int, object] = {}
+    changed = False
+
+    def move(v):
+        nonlocal changed
+        if id(v) in done:
+            return done[id(v)][1]
+        if isinstance(v, torch.Tensor):
+            new = v.to(device, non_blocking=non_blocking, copy=copy)
+            changed = changed or new is not v
+        elif isinstance(v, LinearOperator):
+            state = v.__dict__  # copies share it
+            if id(state) not in done:  # handles on one operator share its state
+                fresh: dict = {}
+                done[id(state)] = state, fresh
+                fresh.update({k: move(x) for k, x in v.__getstate__().items()})
+            new = object.__new__(type(v))
+            new.__dict__ = done[id(state)][1]
+        elif hasattr(v, "_moved"):  # what keeps more than tensors
+            new = v._moved(move)
+        elif type(v) in (list, tuple):
+            new = type(v)(move(x) for x in v)
+        elif type(v) is dict:
+            new = {k: move(x) for k, x in v.items()}
+        elif isinstance(v, torch.device):
+            new = device
+        else:
+            return v
+        done[id(v)] = v, new  # kept, so that its id is not used again
+        return new
+
+    new = move(op)
+    return new if changed else op
 
 
 class Multiply(LinearOperator):

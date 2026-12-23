@@ -26,6 +26,9 @@ compiled loops.
 
 from __future__ import annotations
 
+import functools
+import sys
+
 import torch
 import torch.autograd.forward_ad as fwAD
 from torch.autograd.function import once_differentiable
@@ -51,6 +54,40 @@ def plain(v) -> float:
 def constant(v: torch.Tensor) -> torch.Tensor:
     """The values, without what is recorded about them."""
     return fwAD.unpack_dual(v).primal.detach()
+
+
+def apart(forward):
+    """For the ``forward`` of a module that runs kernels of ours: ``torch.compile``
+    around it leaves it, and what it calls, as it is.  The compiler would look into
+    the network while its steps are being fused.  It costs a look-up until
+    ``torch.compile`` has been used, which is what loads its part of PyTorch."""
+    outside = None
+
+    @functools.wraps(forward)
+    def run(self, *args, **keywords):
+        nonlocal outside
+        if "torch._dynamo" not in sys.modules:
+            return forward(self, *args, **keywords)
+        if outside is None:
+            outside = torch.compiler.disable(forward)
+        return outside(self, *args, **keywords)
+
+    return run
+
+
+def outside_transforms():
+    """Where a library is told about samples: what is computed there is no part of
+    what ``torch.func``'s transforms around it follow, and has an address."""
+    return torch._C._DisableFuncTorch()
+
+
+def plain_tensor(v: torch.Tensor) -> torch.Tensor:
+    """The tensor with an address under what ``torch.func``'s transforms wrap
+    around it, for what a library keeps of it (sample positions)."""
+    inside = torch._C._functorch
+    while inside.is_gradtrackingtensor(v):
+        v = inside.get_unwrapped(v)
+    return v
 
 
 def _contiguous(g: torch.Tensor) -> torch.Tensor:

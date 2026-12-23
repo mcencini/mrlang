@@ -120,6 +120,9 @@ class _Bank(Later):
         self.kernels, self.spatial, self.tail = kernels, spatial, tail
         self.made: torch.Tensor | None = None
 
+    def _moved(self, move) -> _Bank:
+        return _Bank(move(self.kernels), self.spatial, self.tail)
+
     def make(self) -> torch.Tensor:
         if self.made is None:
             maps = kernels_to_maps(self.kernels, self.spatial)
@@ -164,6 +167,12 @@ class CoilKernels(Coils):
         self.pairs = False
         self._bank = _Bank(self.kernels, self.spatial, self._tail)
         self._scratch: dict = {}
+
+    def __getstate__(self) -> dict:
+        """Without the maps that were made."""
+        kept = super().__getstate__()
+        bank = _Bank(self.kernels, self.spatial, self._tail)
+        return {**kept, "_bank": bank, "_scratch": {}}
 
     #: What the memory planner adds per coil of a slab: its maps.
     @property

@@ -32,6 +32,7 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 
 from . import _networks, _stream
+from ._autograd import apart
 
 __all__ = ["Denoiser"]
 
@@ -351,6 +352,14 @@ class Denoiser(nn.Module):
                 inside.enter_context(_networks.fused())
             yield
 
+    @staticmethod
+    def _cast_whole(net) -> torch.dtype | None:
+        """The type of a network that was cast as a whole (``.half()``), which takes
+        nothing else; the copy on a card has norms in float32."""
+        held = {p.dtype for p in net.parameters() if p.is_floating_point()}
+        whole = held.pop() if len(held) == 1 else torch.float32
+        return None if whole == torch.float32 else whole
+
     def _pass(self, net, x, scaling, sigma, keywords) -> torch.Tensor:
         """Patches ``(n, *channel axes, [frames,] *patch)`` through the network."""
         n, inner = x.shape[0], x.shape[1 + self.channels :]
@@ -363,6 +372,9 @@ class Denoiser(nn.Module):
         if self._copy is not None and self._copy[2] and run is self._copy[0]:
             planes = planes.contiguous(memory_format=self._layout())
         given = (planes,) if sigma is None else (planes, sigma)
+        cast = self._cast_whole(run)
+        if cast is not None:
+            given = tuple(v.to(cast) for v in given)
         with self._as_run():
             made = _networks.computed(net(*given, **keywords))
         if made.shape != planes.shape:
@@ -377,6 +389,7 @@ class Denoiser(nn.Module):
 
     # --- one call --------------------------------------------------------------------
 
+    @apart
     def forward(self, x: torch.Tensor, sigma=None, **keywords) -> torch.Tensor:
         """Denoise ``x``: the result has its shape and type and is where it is.
 

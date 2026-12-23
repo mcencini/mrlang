@@ -15,7 +15,7 @@ import math
 import torch
 
 from . import _call, _stream
-from ._autograd import apply_live, live
+from ._autograd import apply_live, live, outside_transforms
 from ._linop import LinearOperator, bare, form, resolved, same
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel
@@ -379,6 +379,34 @@ class _Apply(torch.autograd.Function):
         return None if tangent is None else _Apply.apply(tangent, ctx.op)
 
 
+class _Followed(torch.autograd.Function):
+    """``_Apply`` for ``torch.func``'s transforms (``grad``, ``vmap``, ``jvp``), which
+    ask for the form with a context of its own.  Outside them that form makes a
+    recorded call take 30 us in place of 11, so there it is not used."""
+
+    @staticmethod
+    def forward(x, op):
+        with outside_transforms():
+            return _run(op, x)
+
+    @staticmethod
+    def setup_context(ctx, given, _out):
+        ctx.op = given[1]
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _Followed.apply(grad, ctx.op.H), None
+
+    @staticmethod
+    def jvp(ctx, tangent, _):
+        return None if tangent is None else _Followed.apply(tangent, ctx.op)
+
+    @staticmethod
+    def vmap(info, axes, x, op):
+        # An item at a time: an operator has one shape.
+        return torch.stack([_Followed.apply(v, op) for v in x.unbind(axes[0])]), 0
+
+
 def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     """``op(x)`` by the short way, for an operator that has run before and has
     no weights to differentiate: whether it still runs whole is asked here,
@@ -393,7 +421,8 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
 
 
 def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
-    y = _attempt(op, x)
+    followed = torch._C._are_functorch_transforms_active()
+    y = None if followed else _attempt(op, x)
     if y is not None:
         return y
     if tuple(x.shape) != tuple(op.ishape):
@@ -402,6 +431,8 @@ def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     alive = not ready and live(op)
     if alive and torch.is_grad_enabled():
         return apply_live(op, x)
+    if followed:
+        return _Followed.apply(x, op)
     y = _Apply.apply(x, op)
     if not ready and not alive:
         plan = op._kept.get("plans", {}).get(torch.complex64, {}).get(x.device)

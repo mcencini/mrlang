@@ -20,7 +20,14 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import total
-from ._autograd import Samples, constant, recorded, remember
+from ._autograd import (
+    Samples,
+    constant,
+    outside_transforms,
+    plain_tensor,
+    recorded,
+    remember,
+)
 from ._linop import (
     _DERIVED,
     FFT,
@@ -54,6 +61,9 @@ class _Points:
         max_batch: int = 0,
         low_memory: bool = False,
     ):
+        traj = plain_tensor(traj)
+        #: What it was made from: a copy, a pickle or a move makes it anew.
+        self.given = (traj, spatial, tolerance, upsampling, max_batch, low_memory)
         self.device = traj.device
         self.kind = kind = traj.device.type
         self.lib = lib = nufft_library(kind)
@@ -91,6 +101,12 @@ class _Points:
             getattr(lib, f"mrlang_{kind}_nufft_destroy"),
             ctypes.c_void_p(self.handle),
         )
+
+    def __reduce__(self):
+        return type(self), self.given
+
+    def _moved(self, move) -> _Points:
+        return type(self)(*move(self.given))
 
     def run(
         self, adjoint: bool, batch: int, image: torch.Tensor, samples: torch.Tensor
@@ -405,6 +421,7 @@ class _SetWalk(LinearOperator):
     _native = True
     _into = True  # writes where it is told to, if its first unit can
     _sets = True  # coil maps around it go into every set: _linop._product
+    _stays = True
 
     def __init__(self, shape, host, makers, device, around=None, state=None):
         self.ishape = self.oshape = tuple(shape)
@@ -754,9 +771,10 @@ class NUFFT(LinearOperator):
             ).contiguous()
             self._scale = None
         self.max_batch = max_batch
-        self._points = _Points(
-            traj, self.spatial, tolerance, upsampling, max_batch, low_memory
-        )
+        with outside_transforms():
+            self._points = _Points(
+                traj, self.spatial, tolerance, upsampling, max_batch, low_memory
+            )
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
@@ -765,7 +783,8 @@ class NUFFT(LinearOperator):
         if self.adjoint or not self.toeplitz:
             return self._squared()
         # The bare handle, as the sets are made later by functions that hold it.
-        out = bare(self)._toeplitz()
+        with outside_transforms():
+            out = bare(self)._toeplitz()
         return remember(out, "product", [bare(self.H), bare(self)])
 
     def _toeplitz(self) -> LinearOperator:

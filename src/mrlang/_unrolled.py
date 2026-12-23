@@ -15,6 +15,8 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from ._autograd import apart
+
 __all__ = ["Unrolled"]
 
 
@@ -127,6 +129,7 @@ class Unrolled(nn.Module):
             state = self._step(block, state, normal, names)
             yield block.output(state)
 
+    @apart
     def forward(
         self, normal, b: torch.Tensor, x0: torch.Tensor | None = None
     ) -> torch.Tensor:

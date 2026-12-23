@@ -126,6 +126,7 @@ class Pairs(LinearOperator):
     _native = True
     _into = True  # writes where it is told to
     _sets = True
+    _stays = True  # the kernels' own state lives on the card
     adjoint = False
 
     def __init__(
@@ -288,6 +289,7 @@ class Octet(LinearOperator):
     _native = True
     _into = True  # writes where it is told to
     _sets = True
+    _stays = True  # the kernels' own state lives on the card
     adjoint = False
 
     def __init__(
