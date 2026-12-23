@@ -4,6 +4,7 @@ collector: nothing an operator keeps leads back to it."""
 import contextlib
 import copy
 import gc
+import weakref
 
 import mrlang as mr
 import pytest
@@ -217,6 +218,20 @@ def test_nothing_is_left_of_a_fit(device):
     once()
     with nothing_left():
         once()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("coefficients", [5, 12])
+def test_a_temporal_basis_is_freed(device, coefficients):
+    """What a model keeps on its basis does not hold it."""
+    basis = cplx(coefficients, 40).to(device)
+    s = mr.MRF([10.0] * 40, 12.0)
+    M = s.operator((2, 2), "T1", "T2", basis=basis)
+    x = M.initial(1.0, T1=torch.full((2, 2), 800.0), T2=torch.full((2, 2), 80.0))
+    M(x.to(device))
+    held = [weakref.ref(t) for t in (basis, M.basis)]
+    del basis, s, M
+    assert [t() for t in held] == [None, None]
 
 
 def test_two_handles_are_one_operator():
