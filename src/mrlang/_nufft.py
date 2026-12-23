@@ -1529,24 +1529,33 @@ class NUFFT(LinearOperator):
             B = self.basis
             count = B.shape[0]
             real = _basis_is_real(B)
+            kept = self._narrow(math.prod(full[lead:])) if real else None
+            # Made in the type it is kept in, a set at a time into its
+            # places (bartorch ``to_bf16``): a whole function in float32
+            # beside its bfloat16 copy was the peak of the setup (A40,
+            # 192^3, rank 4: 5202 MiB).
             T = torch.empty(
                 (count * (count + 1) // 2, *long),
-                dtype=torch.float32 if real else torch.complex64,
+                dtype=kept or (torch.float32 if real else torch.complex64),
                 device=device,
             )
             energy = energy.reshape(*B.shape[1:], -1)
             for b in range(count):
                 for a in range(b + 1):
                     pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                    t = function(pair.to(torch.complex64))
-                    T[a + b * (b + 1) // 2] = t.real if real else t
-            middle = Mix(
-                T,
-                full,
-                axis=lead - 1,
-                storage=self._narrow(math.prod(full[lead:])) if real else None,
-                packed=True,
-            )
+                    pair = pair.to(torch.complex64)
+                    entry = T[a + b * (b + 1) // 2]
+                    if one_set is None:
+                        t = function(pair)
+                        entry.copy_(t.real if real else t)
+                        del t
+                        continue
+                    for bits in itertools.product((0, 1), repeat=folds):
+                        places = tuple(slice(bit, None, 2) for bit in bits)
+                        t = one_set(pair, bits) * 2**folds
+                        entry[places] = t.real if real else t
+                        del t
+            middle = Mix(T, full, axis=lead - 1, storage=kept, packed=True)
         middle._why = (
             f"one convolution on the grid zero-filled to {long}: the passes "
             "along all axes but one are shared"
