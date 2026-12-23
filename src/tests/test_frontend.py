@@ -3373,3 +3373,81 @@ def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
         assert A._units_for(fake) == 1
     with mr.memory(budget=1 << 10):
         assert A._units_for(fake) == 3
+
+
+def test_one_transform_at_a_time_in_3d_on_a_card():
+    """The default follows bartorch, and a choice made by hand stands."""
+    from types import SimpleNamespace
+
+    from mrlang._nufft import _batch
+
+    card = SimpleNamespace(device=torch.device("cuda"))
+    host = SimpleNamespace(device=torch.device("cpu"))
+    assert _batch(card, (8, 8, 8)) == 1
+    assert _batch(card, (8, 8)) == 0
+    assert _batch(host, (8, 8, 8)) == 0
+    traj = torch.rand(20, 3) * 8 - 4
+    assert mr.NUFFT(traj, (8, 8, 8)).max_batch == 0
+    assert mr.NUFFT(traj, (8, 8, 8), max_batch=3).max_batch == 3
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("complex_basis", [False, True])
+def test_fused_coil_transform_with_a_basis(weighted, complex_basis):
+    """The step a card takes for coil maps beside a NUFFT with a basis, here
+    over a stand-in for ``run_sense`` made of plain transforms."""
+    from mrlang._nufft import _SenseNUFFT
+
+    torch.manual_seed(0)
+    traj = torch.rand(5, 60, 3) * 8 - 4
+    maps = torch.randn(3, 8, 8, 8, dtype=torch.complex64)
+    basis = torch.randn(2, 5, dtype=torch.complex64 if complex_basis else torch.float32)
+    weights = torch.rand(5, 60) if weighted else None
+    A = mr.Sense(maps, traj=traj, basis=basis, weights=weights)
+    nufft, coils = A.factors
+    cuda = torch.device("cuda")
+    steps = _SenseNUFFT.match(coils, nufft, cuda), _SenseNUFFT.match(
+        nufft.H, coils.H, cuda
+    )
+    assert all(steps)
+    points = nufft._points
+
+    def run_sense(adjoint, image, samples, maps, weights, scale):
+        w = 1.0 if weights is None else weights
+        if adjoint:
+            each = torch.empty_like(maps)
+            points.run(True, len(maps), each, (samples * torch.conj(w)).contiguous())
+            image.copy_((each * maps.conj()).sum(0) * scale)
+        else:
+            points.run(False, len(maps), (image * maps).contiguous(), samples)
+            samples.mul_(w * scale)
+
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    y = torch.randn(A.oshape, dtype=torch.complex64)
+    for step, given, wanted in zip(steps, (x, y), (A(x), A.H(y)), strict=True):
+        assert tuple(step.ishape) == tuple(given.shape)
+        points.run_sense = run_sense
+        out = step._apply_native(given)
+        del points.run_sense
+        assert out.shape == wanted.shape
+        assert (out - wanted).norm() < 1e-5 * wanted.norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no card")
+@pytest.mark.parametrize("coils", [1, 3])
+def test_coil_transform_with_a_basis_on_a_card(coils):
+    """Fused there, and the same numbers as on the CPU."""
+    torch.manual_seed(0)
+    n = 16
+    traj = torch.rand(5, 900, 3) * n - n / 2
+    maps = torch.randn(coils, n, n, n, dtype=torch.complex64)
+    given = dict(basis=torch.randn(2, 5), weights=torch.rand(5, 900))
+    settings = dict(tolerance=1e-5, upsampling=2.0)
+    A = mr.Sense(maps, traj=traj, **given, **settings)
+    given = {k: v.cuda() for k, v in given.items()}
+    B = mr.Sense(maps.cuda(), traj=traj.cuda(), **given, **settings)
+    assert "coil maps and weights fused" in B.H.plan()
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    y = torch.randn(A.oshape, dtype=torch.complex64)
+    assert (B(x.cuda()).cpu() - A(x)).norm() < 1e-4 * A(x).norm()
+    assert (B.H(y.cuda()).cpu() - A.H(y)).norm() < 1e-4 * A.H(y).norm()

@@ -117,6 +117,20 @@ def problem(frames=200):
     return maps, traj, basis, weights, x
 
 
+def fresh(f):
+    """What the card holds before ``f`` and what it adds, in MiB, where ``f``
+    makes the operator too: plans and fine grids that an operator keeps after a
+    first use are left out by a peak taken around a later one."""
+    if device != "cuda":
+        return ""
+    if "bartorch" in given:
+        import bartorch
+
+        bartorch.empty_cuda_memcache()
+    kept = torch.cuda.memory_allocated() / 2**20
+    return f"{kept:.0f} + {peak(f)[1]:.0f}"
+
+
 def seconds(f, repeats=3):
     """Best time of ``f``, what it returns, and its peak on the card."""
     best = math.inf
@@ -243,26 +257,21 @@ def main():
             A = encoding(how)
             took, this, taken = seconds(lambda: A.H(y))  # noqa: B023
             errors = f"{off(this, b):.1e} | {off(solve(N, this), exact):.1e}"
+            del A
+            taken = fresh(lambda: encoding(how).H(y))  # noqa: B023
             print(
                 f"| A^H y | {how[0]:g}, {how[1]:g} | {took:.3f} | {taken} | {errors} |"
             )
-            del A, this
+            del this
     if only in "A^H y bartorch" and "bartorch" in given:
         A = theirs(maps, traj, basis, weights)
         ours = y.reshape(A.oshape)
         took, this, taken = seconds(lambda: A.adjoint(ours))
         errors = f"{off(this, b):.1e} | {off(solve(N, this), exact):.1e}"
+        del A
+        taken = fresh(lambda: theirs(maps, traj, basis, weights).adjoint(ours))
         print(f"| A^H y | bartorch, defaults | {took:.3f} | {taken} | {errors} |")
-        # Its own normal and conjugate gradients from there: all of it at its defaults.
-        from bartorch import optim
-
-        if not delics:
-            took, x, taken = seconds(
-                lambda: optim.cg_normal(this, A, lam, maxiter=iters), 1
-            )
-            text = f"{took:.3f} | {taken} | | {off(x.to(device), exact):.1e}"
-            print(f"| cg | bartorch, defaults | {text} |", flush=True)
-        del A, this, ours
+        del this, ours
     reference = N(b)
     N = None
     for how in (*SETTINGS, BEST):
