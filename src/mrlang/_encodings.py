@@ -218,9 +218,9 @@ def _items_normal(transforms, maps, count, spatial, storage):
                 new = FFT(shape, axes=axes, centred=base.centered)
             elif type(base) is _Ramp:
                 # One operator for a ramp and its adjoint: one argument.
-                if id(base) not in ramps:
-                    ramps[id(base)] = _Ramp(base.weights, shape)
-                new = ramps[id(base)]
+                if id(base.weights) not in ramps:
+                    ramps[id(base.weights)] = _Ramp(base.weights, shape)
+                new = ramps[id(base.weights)]
             elif type(base) is Diagonal and not adjoint:
                 parts = []
                 for N in normals:
@@ -331,7 +331,7 @@ def _over_axes(
         # What is done to the samples after the mask only moves them, so the
         # normal is the inner one, mask and basis collapsed, between the
         # two layouts of the image.
-        whole._N = lay.H @ inner.N @ lay
+        whole._make_normal = lambda: lay.H @ inner.N @ lay
         return whole
     if weights is not None:
         target = sampling.shape[:-1] if mask is None else sampling.shape
@@ -392,15 +392,11 @@ def _over_axes(
     if together is not None:
         # The samples are only moved after the transforms.  Made when the
         # normal is first asked for, as the items' functions are.
-        kind = type(whole)
+        def normal():
+            inner = together()
+            return None if inner is None else lay.H @ inner @ lay
 
-        def normal(self):
-            if "_N" not in self.__dict__:
-                inner = together()
-                self._N = kind.N.fget(self) if inner is None else lay.H @ inner @ lay
-            return self._N
-
-        whole.__class__ = type(kind.__name__, (kind,), {"N": property(normal)})
+        whole._make_normal = normal
     return whole
 
 

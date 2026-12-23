@@ -16,7 +16,7 @@ import torch
 
 from . import _call, _stream
 from ._autograd import apply_live, live
-from ._linop import LinearOperator, form, resolved
+from ._linop import LinearOperator, bare, form, resolved, same
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel
 
@@ -27,7 +27,7 @@ class MissingKernel(RuntimeError):
 
 @dataclasses.dataclass
 class Step:
-    op: LinearOperator
+    op: LinearOperator  # a bare handle where it is the planned operator itself
     fn: object
     weights: list
     packed: tuple | None = None
@@ -83,10 +83,14 @@ def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
 def _plan(
     op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
-    cache = op.__dict__.setdefault("_plans", {}).setdefault(dtype, {})
+    cache = op._kept.setdefault("plans", {}).setdefault(dtype, {})
+    if device in cache:
+        return cache[device]
+    # The plan is kept by ``op``, so its steps must not hold it.
+    factors = [bare(f) if f is op else f for f in op._factors()]
     kind = device.type
     double = dtype == torch.complex128
-    if device not in cache and any(_native(f) for f in op._factors()):
+    if any(_native(f) for f in factors):
         # Library transforms (the NUFFT) are steps of their own; the compiled
         # factors between them are planned, and fused, as usual.
         steps: list[Step] = []
@@ -98,7 +102,7 @@ def _plan(
                 steps.extend(_plan(sub, device, dtype).steps)
                 run.clear()
 
-        order = list(reversed(op._factors()))  # in order of application
+        order = list(reversed(factors))  # in order of application
         # A coil-map product next to the NUFFT joins it where the library can
         # apply the maps inside its own passes (cuFINUFFT).
         if dtype == torch.complex64 and device.type == "cuda":
@@ -119,11 +123,11 @@ def _plan(
         flush()
         cache[device] = Plan(steps, fused=False)
     if device not in cache:
-        whole = _step(op, device, dtype)
+        whole = _step(bare(op), device, dtype)
         if whole is not None:
             cache[device] = Plan([whole], fused=True)
         else:
-            order = list(reversed(op._factors()))  # order of application
+            order = list(reversed(factors))  # order of application
             if len(order) == 1:
                 missing = op
                 steps = [None]
@@ -241,7 +245,7 @@ def describe(op: LinearOperator, device: torch.device) -> str:
                 if s.op._even()
                 else "odd FFT size: centered with phase weights, still fused"
             )
-        if _terms(s.op) and s.op is op:
+        if _terms(s.op) and same(s.op, op):
             lines.append(f"  {i + 1}. {label}")
         else:
             lines.append(f"  {i + 1}. {s.op!r}" + (f"  [{label}]" if label else ""))
@@ -350,7 +354,7 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     """``op(x)`` by the short way, for an operator that has run before and has
     no weights to differentiate: whether it still runs whole is asked here,
     and all there is to ask about ``x`` in the extension.  None: the long way."""
-    ready = op.__dict__.get("_ready")
+    ready = op._kept.get("ready")
     if ready is None:
         return None
     launch, split = ready
@@ -365,14 +369,14 @@ def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
         return y
     if tuple(x.shape) != tuple(op.ishape):
         raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
-    ready = "_ready" in op.__dict__
+    ready = "ready" in op._kept
     alive = not ready and live(op)
     if alive and torch.is_grad_enabled():
         return apply_live(op, x)
     y = _Apply.apply(x, op)
     if not ready and not alive:
-        plan = op.__dict__.get("_plans", {}).get(torch.complex64, {}).get(x.device)
+        plan = op._kept.get("plans", {}).get(torch.complex64, {}).get(x.device)
         if plan is not None and plan.launch is not None:
             whole = op.__dict__.get("_whole")
-            op._ready = plan.launch, None if whole else _stream.find_split(op)
+            op._kept["ready"] = plan.launch, None if whole else _stream.find_split(op)
     return y

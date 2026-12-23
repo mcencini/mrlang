@@ -1476,14 +1476,14 @@ def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
             assert rel(Ek.H(y), E.H(y)) < 1e-5
             assert rel(Ek.N(x), E.N(x)) < 1e-5
             assert f"of {slab} along the leading axis of 6" in Ek.N.plan(device)
-    assert K._made is None  # nothing the size of the bank was made
+    assert K._bank.made is None  # nothing the size of the bank was made
     assert sorted(size for size, _ in K._scratch) == [1, 2, 4]
     # Whole, with the kernels where the arithmetic runs, the maps are made
     # once and kept.  (Kernels in host memory always run as slabs.)
     Kd = mr.CoilKernels(k.to(device), ishape)
     with mr.memory(slab=nc):
         assert rel((S @ F @ Kd).N(x), E.N(x)) < 1e-5
-    assert Kd._made is not None
+    assert Kd._bank.made is not None
     # Non-Cartesian, the kernels serve the coils the transform is given.
     traj = ((torch.rand(200, n) - 0.5) * torch.tensor(shape)).to(device)
     A = mr.NUFFT(traj, (nc, *shape))
@@ -1493,7 +1493,7 @@ def test_coil_maps_kept_as_kspace_kernels(device, shape, series):
             assert (
                 rel((A @ K2).N(x), (A @ mr.Coils(maps.to(device), shape)).N(x)) < 1e-4
             )
-        assert K2._made is None
+        assert K2._bank.made is None
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1622,9 +1622,9 @@ def test_toeplitz_does_not_double_axes_whose_samples_lie_on_the_grid(
 
 
 def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypatch):
-    """An operator and what it caches refer to each other, so its weights
-    outlive it until Python's collector runs.  The planner runs the
-    collector before it concludes that an operator does not fit whole."""
+    """An operator in a reference cycle of the user's own outlives its last
+    use until Python's collector runs.  The planner runs the collector before
+    it concludes that an operator does not fit whole."""
     import gc
     import weakref
 
@@ -1634,10 +1634,12 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
     old = mr.Sense(maps.clone(), mask=torch.ones(32, 32))
     old.N(torch.randn(32, 32, dtype=torch.complex64))
     held = weakref.ref(old._factors()[-1].weights)
+    cycle = [old]
+    cycle.append(cycle)
     gc.collect()
     gc.disable()
     try:
-        del old
+        del old, cycle
         assert held() is not None  # the cycle this test is about
         seen = []
 
@@ -2625,7 +2627,7 @@ def test_non_cartesian_items_share_one_coil_loop(spatial, low_memory, monkeypatc
     E = mr.Sense(maps, traj=traj, weights=w, basis=(None,), **kw)
     x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
     assert torch.equal(E(x), each(x))
-    assert "_N" not in E.__dict__  # the functions are made when asked for
+    assert "N" not in E._kept  # the functions are made when asked for
     assert rel(E.N(x), each.N(x)) < 1e-5
     plan = E.N.plan()
     assert "not in the kernel catalog" not in plan

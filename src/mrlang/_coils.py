@@ -124,6 +124,21 @@ def _modulation(n: int, device: torch.device) -> tuple[torch.Tensor, torch.Tenso
     return _MODULATIONS[key]
 
 
+class _Bank(Later):
+    """The maps of all the coils as a kernel's argument, made on first use and
+    kept.  It has the kernels, not the operator, which keeps it."""
+
+    def __init__(self, kernels, spatial, tail) -> None:
+        self.kernels, self.spatial, self.tail = kernels, spatial, tail
+        self.made: torch.Tensor | None = None
+
+    def make(self) -> torch.Tensor:
+        if self.made is None:
+            maps = kernels_to_maps(self.kernels, self.spatial)
+            self.made = maps.reshape(maps.shape[0], *self.tail)
+        return self.made
+
+
 class CoilKernels(Coils):
     """:class:`Coils` with the sensitivities given as k-space kernels
     ``(coils, *size)`` (see :func:`coil_kernels`).
@@ -159,7 +174,7 @@ class CoilKernels(Coils):
             self._shared = (1,)
         self._ones = (1,) if extra else ()
         self.pairs = False
-        self._made: torch.Tensor | None = None
+        self._bank = _Bank(self.kernels, self.spatial, self._tail)
         self._scratch: dict = {}
 
     #: What the memory planner adds per coil of a slab: its maps.
@@ -171,14 +186,11 @@ class CoilKernels(Coils):
     def weights(self) -> torch.Tensor:
         """The whole bank, made on first use and kept: only what a whole
         application reads."""
-        if self._made is None:
-            maps = kernels_to_maps(self.kernels, self.spatial)
-            self._made = maps.reshape(maps.shape[0], *self._tail)
-        return self._made
+        return self._bank.make()
 
     @weights.setter
     def weights(self, value: torch.Tensor) -> None:
-        self._made = value
+        self._bank.made = value
 
     def _wtype(self) -> str:
         rank = 1 + len(self._tail)
@@ -186,9 +198,7 @@ class CoilKernels(Coils):
         return f"tensor<{''.join(sizes)}complex<f32>>"
 
     def _argument(self):
-        if "_later" not in self.__dict__:
-            self._later = Later(lambda: self.weights)
-        return self._later
+        return self._bank
 
     def _split(self, present: bool):
         if present:
@@ -218,7 +228,6 @@ class _Slab(Coils):
             ]
         self._hold = parent._scratch[key]
         self._kernels, self._spatial = kernels, parent.spatial
-        self.__dict__["_made"] = None
         # As the parent says, whatever the slab's size: Coils' own reading
         # of the shape would expand the maps of a slab of one coil.
         self._shared = parent._shared

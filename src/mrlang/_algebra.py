@@ -25,7 +25,7 @@ from numbers import Number
 import torch
 
 from ._autograd import remember, remember_adjoint
-from ._linop import LinearOperator, _Compose, _product
+from ._linop import LinearOperator, _Compose, _product, same
 
 
 def _plain(value) -> float | complex:
@@ -71,12 +71,8 @@ class Zero(LinearOperator):
         self.oshape = tuple(oshape)
         self.ishape = self.oshape if ishape is None else tuple(ishape)
 
-    @property
-    def H(self) -> LinearOperator:
-        if "_H" not in self.__dict__:
-            self._H = Zero(self.ishape, self.oshape)
-            self._H._H = self
-        return self._H
+    def _reversed(self) -> LinearOperator:
+        return Zero(self.ishape, self.oshape)
 
     @property
     def N(self) -> LinearOperator:
@@ -101,10 +97,10 @@ class _Scale(LinearOperator):
     def H(self) -> LinearOperator:
         if isinstance(self.value, float):
             return self
-        if "_H" not in self.__dict__:
-            self._H = _Scale(self.value.conjugate(), self.ishape)
-            self._H._H = self
-        return self._H
+        return super().H
+
+    def _reversed(self) -> LinearOperator:
+        return _Scale(self.value.conjugate(), self.ishape)
 
     def _split(self, present: bool):
         if not present:
@@ -193,32 +189,21 @@ class _Block(LinearOperator):
             return f"sum of {len(self.terms)} terms"
         return f"{len(self.terms)} blocks"
 
-    @property
-    def H(self) -> LinearOperator:
-        if "_H" not in self.__dict__:
-            terms = [(_plain(complex(a).conjugate()), t.H) for a, t in self.terms]
-            self._H = _Block(terms, self.oaxis, self.iaxis, self.onew, self.inew)
-            self._H._H = self
-            remember_adjoint(self._H, self)
-        return self._H
+    def _reversed(self) -> LinearOperator:
+        terms = [(_plain(complex(a).conjugate()), t.H) for a, t in self.terms]
+        new = _Block(terms, self.oaxis, self.iaxis, self.onew, self.inew)
+        return remember_adjoint(new, self)
 
-    @property
-    def N(self) -> LinearOperator:
+    def _normal(self) -> LinearOperator:
         """Blocks that do not meet in the output do not meet in ``A^H A``: it
         is the sum (one input) or the block diagonal (an input each) of the
         terms' own normal operators, in their own fused forms."""
-        if "_N" not in self.__dict__:
-            if self.oaxis is None:
-                self._N = self.H @ self
-            else:
-                terms = [(abs(a) ** 2, t.N) for a, t in self.terms]
-                if self.iaxis is None:
-                    self._N = total(terms)
-                else:
-                    self._N = _Block(
-                        terms, self.iaxis, self.iaxis, self.inew, self.inew
-                    )
-        return self._N
+        if self.oaxis is None:
+            return self._squared()
+        terms = [(abs(a) ** 2, t.N) for a, t in self.terms]
+        if self.iaxis is None:
+            return total(terms)
+        return _Block(terms, self.iaxis, self.iaxis, self.inew, self.inew)
 
     def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
         if run is None:
@@ -330,22 +315,25 @@ def _total(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperato
         )
     flat: list[tuple[float | complex, LinearOperator]] = []
 
-    def add(a, op):
+    # A list of what is left to add, not a function that calls itself: that one
+    # would keep the operators until the garbage collector runs.
+    left = list(reversed(terms))
+    while left:
+        a, op = left.pop()
         if isinstance(op, Zero):
-            return
+            continue
         if isinstance(op, _Block) and op.iaxis is None and op.oaxis is None:
-            for b, t in op.terms:
-                add(a * b, t)
-            return
+            left += [(a * b, t) for b, t in reversed(op.terms)]
+            continue
         b, op = _unscaled(op)
         for i, (c, known) in enumerate(flat):
-            if known is op or isinstance(known, Identity) and isinstance(op, Identity):
+            if same(known, op) or (
+                isinstance(known, Identity) and isinstance(op, Identity)
+            ):
                 flat[i] = (_plain(c + a * b), known)
-                return
-        flat.append((_plain(a * b), op))
-
-    for a, op in terms:
-        add(a, op)
+                break
+        else:
+            flat.append((_plain(a * b), op))
     flat = [(a, op) for a, op in flat if a != 0]
     if not flat:
         return Zero(terms[0][1].oshape, terms[0][1].ishape)
