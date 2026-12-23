@@ -688,3 +688,50 @@ before any of it is quoted outside this file.
 | per-axis labels deciding what may be cut and fused | Liberman and Poser (2019); the polyhedral model's dependence analysis for the general case |
 | gradients through iterations with bounded memory (later) | checkpointing, revolve (Griewank and Walther, 2000); implicit differentiation for solvers |
 | function small enough to stream: sets, triangle, real, bfloat16, reach | BART's low-memory Toeplitz (nufft.c), bartorch (nufft_finufft.c) |
+
+### The generated unit schedule (written 2026-12-23)
+
+`NUFFT._units` (`toeplitz="lines"` with `_splits` 1, 2 or 3; 0 is every set
+at once): the leading axes are split by parity, each parity a transform at
+the image's length of the image under a ramp, the other axes zero-filled and
+shared inside the unit. Two splits are bartorch's pair of sets (paired.cu),
+written as a product, so the rules place the ramps in the first load and the
+last store and the same line kernels serve any size and rank. The function
+is kept in host memory in `2**splits` units and crosses through two slots
+(`_Crossing`). One form of kernel for all the units of a split (a ramp of
+ones for the even frequencies). Agrees with the sets to 2e-7 for every
+split, with and without a basis.
+
+Cloud CPU, 4 threads, 4 coils (memory on a CPU is the same for all; the
+point of the units is the card, measured in the next slot):
+
+| | sets | 1 unit | 2 units | 4 units | 8 units |
+| --- | --- | --- | --- | --- | --- |
+| rank 1, 96^3 | 92 ms | 55 | 72 | 134 | 289 |
+| rank 4, 64^3 | 267 ms | 101 | 128 | 236 | 341 |
+
+The host passes are written for the zero-filled case; with four and eight
+units they repeat the pass along the outer axis for every unit, which the
+card's kernels do not need to (bartorch shares it within a pair). To do
+next: the cost model's choice of the number of units from memory and the
+transfer term, and the same schedule as the default where the acceptance
+rule allows.
+
+### RTX 4060, 2026-12-23: our transform against cuFFTDx
+
+Same generated kernel, 4 coils, rank 1, idle card (commit 2a8bbcd):
+
+| | our transform | cuFFTDx inside | octet (handmade) | ours without transform |
+| --- | --- | --- | --- | --- |
+| 64^3 | 1.84 ms | 1.40 | 0.97 | 1.82 |
+| 128^3 | 24.5 | 12.3 | 11.6 | 19.6 |
+| 192^3 | 89.2 | 53.6 | 63.1 | 54.1 |
+
+With cuFFTDx inside, the generated kernel equals the octet at 128^3 and
+beats it at 192^3. The cuFFTDx build is also faster than ours with no
+transform at all at 64^3 and 128^3, so the difference is not the butterflies
+alone: that build has block sizes fixed at compile time and keeps the lines
+of the pass along x in registers, where ours stages them through shared
+memory. The pass along x is half of our time (12 of 24 ms at 128^3, 45 of
+89 at 192^3). Streaming the sets from host memory costs 0.99 to 1.04 in
+time at every size; host to card moved 11.7 GiB/s.

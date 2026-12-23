@@ -505,6 +505,10 @@ class NUFFT(LinearOperator):
         #: The pair kernels' function in host memory, a pair on the card at a
         #: time: None lets its size decide, True and False force it.
         self._stream_pairs: bool | None = None
+        #: The zero-filled convolution with its leading axes split by
+        #: parity: 0 is every set at once, 3 the eight sets, 1 and 2 units
+        #: of four and of two sets whose shared axes are zero-filled.
+        self._splits = 0
         self.tolerance, self.upsampling = tolerance, upsampling
         self.adjoint = False
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
@@ -618,6 +622,7 @@ class NUFFT(LinearOperator):
             self.compress,
             self._stream_sets,
             self._stream_pairs,
+            self._splits,
             self._scale,
             repr(_stream._SETTINGS.get()),
         )
@@ -1160,6 +1165,14 @@ class NUFFT(LinearOperator):
         device = self.traj.device
         lead = len(self.ishape) - ndim
         long = _line_lengths(self.spatial, device)
+        # Axes split by parity are transformed at twice their length
+        # exactly, so that every second frequency is a transform at the
+        # image's own length.
+        splits = min(int(self._splits), ndim)
+        long = tuple(
+            2 * n if a < splits else p
+            for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
+        )
 
         def function(energy: torch.Tensor) -> torch.Tensor:
             psf = torch.empty(big, dtype=torch.complex64, device=device)
@@ -1176,6 +1189,8 @@ class NUFFT(LinearOperator):
                 psf = h
             return torch.fft.fftn(psf)
 
+        if splits:
+            return self._units(function, energy, long, splits)
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
             middle = Diagonal(
@@ -1212,6 +1227,98 @@ class NUFFT(LinearOperator):
         Z = Pad(self.ishape, full, corner=True)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
         return Z.H @ F.H @ middle @ F @ Z
+
+    def _units(self, function, energy, long, splits: int) -> LinearOperator:
+        """The zero-filled convolution a unit at a time: the frequencies of
+        the first ``splits`` axes taken by parity, each parity a transform
+        at the image's own length of the image under a linear phase (a
+        frequency set along those axes, as BART's and bartorch's), the
+        other axes zero-filled and shared inside the unit.
+
+        bartorch's pair kernels are the case of two split axes
+        (src/csrc/ops/paired.cu: "the two sets that differ only along x
+        share their transforms along z and y"); here it is one product for
+        any number of splits, any size and any rank, and the function is a
+        unit's worth at a time: ``2**splits`` units kept in host memory on a
+        card and brought over through two slots (``_SetWalk``).
+        """
+        ndim = len(self.spatial)
+        device = self.traj.device
+        lead = len(self.ishape) - ndim
+        size = tuple(
+            n if a < splits else p
+            for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
+        )
+        full = (*self.ishape[:lead], *size)
+        every = list(itertools.product((0, 1), repeat=splits))
+        real = self.basis is None or _basis_is_real(self.basis)
+        kept = self.storage if real else None
+        if self.basis is None:
+            entries, pairs = (), [None]
+        else:
+            B = self.basis
+            count = B.shape[0]
+            entries = (count * (count + 1) // 2,)
+            energy = energy.reshape(*B.shape[1:], -1)
+            pairs = [(a, b) for b in range(count) for a in range(b + 1)]
+        host = torch.empty(
+            (len(every), *entries, *size),
+            dtype=kept or (torch.float32 if real else torch.complex64),
+            pin_memory=device.type == "cuda",
+        )
+        for e, pair in enumerate(pairs):
+            if pair is None:
+                t = function(energy)
+            else:
+                a, b = pair
+                w = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
+                t = function(w.to(torch.complex64))
+            # A unitary transform at half the length is 2^(1/2) the larger
+            # one's at the frequencies it has, there and back: a half.
+            t = (t.real if real else t) / len(every)
+            for u, bits in enumerate(every):
+                part = t
+                for axis, bit in enumerate(bits):
+                    part = part.narrow(axis, 0, 2 * self.spatial[axis])
+                    index = torch.arange(bit, part.shape[axis], 2, device=device)
+                    part = part.index_select(axis, index)
+                if pair is None:
+                    host[u] = part
+                else:
+                    host[u, e] = part
+            del t, part
+        Z = Pad(self.ishape, full, corner=True)
+        F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
+
+        def ramps(bits) -> LinearOperator | None:
+            out = None
+            # A ramp along every split axis, of ones for the even
+            # frequencies: one form of kernel for all the units.
+            for axis, bit in enumerate(bits):
+                n = self.spatial[axis]
+                phase = -math.pi * bit * torch.arange(n, device=device) / n
+                ramp = torch.polar(torch.ones(n, device=device), phase)
+                ramp = ramp.reshape(n, *(1,) * (ndim - 1 - axis))
+                R = _Ramp(ramp.to(torch.complex64), self.ishape)
+                out = R if out is None else out @ R
+            return out
+
+        def unit(w, bits) -> LinearOperator:
+            if self.basis is None:
+                K = Diagonal(w, full, storage=kept)
+            else:
+                K = Mix(w, full, axis=lead - 1, storage=kept, packed=True)
+            core = Z.H @ F.H @ K @ F @ Z
+            R = ramps(bits)
+            return core if R is None else R.H @ core @ R
+
+        makers = [lambda w, bits=bits: unit(w, bits) for bits in every]
+        walk = _SetWalk(self.ishape, host, makers, device)
+        walk.state["why"] = (
+            f"{len(every)} units of the grid zero-filled to {long}: the first "
+            f"{splits} axes by parity at the image's length, the others shared"
+        )
+        return walk
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:
         """Pad to the doubled grid, transform, multiply, transform, crop."""

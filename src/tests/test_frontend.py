@@ -3208,3 +3208,29 @@ def test_compiled_solver_over_the_cpu_line_kernels():
         for how in (True, "sets")
     )
     assert rel(got, want) < 1e-4
+
+
+@pytest.mark.parametrize("splits", [1, 2, 3])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_zero_filled_normal_a_unit_at_a_time(splits, rank):
+    """The generated low-memory schedule: the leading axes split by parity
+    (two splits are bartorch's pair of sets, paired.cu), the others
+    zero-filled and shared, the function a unit at a time through the
+    slots.  Any size and rank; the same answer as the sets."""
+    g = torch.Generator().manual_seed(21)
+    n = (8, 12, 10)
+    basis = torch.randn(rank, 5, generator=g) if rank else None
+    lead = (5,) if rank else ()
+    scale = torch.tensor(n[::-1], dtype=torch.float32)
+    traj = (torch.rand(*lead, 700, 3, generator=g) - 0.5) * scale
+    maps = torch.randn(2, *n, dtype=torch.complex64, generator=g)
+    x = torch.randn(*((rank,) if rank else ()), *n, dtype=torch.complex64, generator=g)
+    want = mr.Sense(maps, traj=traj, basis=basis, toeplitz="sets").N(x)
+    E = mr.Sense(maps, traj=traj, basis=basis, toeplitz="lines")
+    nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+    nufft._splits = splits
+    N = E.N
+    plan = N.plan()
+    assert f"{2**splits} units" in plan and "host memory" in plan
+    for _ in range(2):  # there and back through the slots
+        assert rel(N(x), want) < 1e-5
