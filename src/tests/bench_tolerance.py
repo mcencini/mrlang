@@ -3,6 +3,7 @@ Toeplitz function and a solve, 3-D radial data with a real temporal basis.
 
     python src/tests/bench_tolerance.py [cpu|cuda] [n=192] [coils=8] [rank=4]
         [spokes=32] [iters=30] [budget=8G] [only=A^H|function|none] [bartorch=1]
+        [batch=1]
     python src/tests/bench_tolerance.py cuda case=delics [data=DIR]
     python src/tests/bench_tolerance.py cpu case=delics solve=0
 
@@ -187,6 +188,8 @@ def main():
 
     def encoding(how):
         how = dict(tolerance=how[0], upsampling=how[1])
+        if "batch" in given:
+            how["max_batch"] = int(given["batch"])
         return mr.Sense(maps, traj=traj, basis=basis, weights=weights, **how)
 
     def normal(how):
