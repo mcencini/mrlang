@@ -69,6 +69,47 @@ class PulseShape:
         area = torch.trapezoid(w).abs().square() * self.dwell_s
         return math.pi * float(torch.trapezoid(w.abs().square()) / area)
 
+    def pieces(self, count: int) -> list[tuple[float, float, PulseShape]]:
+        """The pulse in ``count`` pieces of equal length: for each the fraction
+        of the flip angle, how long it lasts in seconds, and its shape.
+
+        A piece is as long as the whole pulse, and zero but for its own
+        samples.  Every shape turns spins off resonance about the middle of its
+        pulse, so pieces that share the middle multiply to the whole pulse.
+        One whose samples cancel has no flip angle and joins the next."""
+        cache = self.__dict__.setdefault("_pieces", {})  # one table a piece
+        if count not in cache:
+            cache[count] = self._cut(count)
+        return cache[count]
+
+    def _cut(self, count: int) -> list[tuple[float, float, PulseShape]]:
+        w = torch.as_tensor(self.waveform)
+        if not 1 <= count <= w.numel():
+            raise ValueError(f"{count} pieces of a pulse of {w.numel()} samples")
+        area = complex(w.sum())
+        edges = [w.numel() * i // count for i in range(count + 1)]
+        found, start = [], 0
+        for i, stop in enumerate(edges[1:], 1):
+            own = w[start:stop]
+            if abs(complex(own.sum())) < 1e-2 * float(own.abs().sum()):
+                if i < count:
+                    continue
+                if float(own.abs().sum()) and not found:
+                    raise ValueError("the samples of the pulse cancel")
+                if float(own.abs().sum()):  # the last joins the one before
+                    start = found.pop()[0]
+                    own = w[start:stop]
+            found.append((start, stop))
+            start = stop
+        out = []
+        for start, stop in found:
+            piece = torch.zeros_like(w)
+            piece[start:stop] = w[start:stop]
+            fraction = abs(complex(piece.sum())) / abs(area)
+            seconds = (stop - start) * self.dwell_s
+            out.append((fraction, seconds, dataclasses.replace(self, waveform=piece)))
+        return out
+
     @staticmethod
     def sinc(
         duration_ms: float,

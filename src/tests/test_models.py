@@ -2087,3 +2087,38 @@ def test_a_model_inside_the_toeplitz_normal(device, splits, basis, coils, rounde
         assert "1 fused kernel" in N.plan()
     else:
         assert "_SetWalk" in type(N).__name__
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_pulse_played_in_parts_relaxes_while_it_plays(device):
+    """Against the Bloch equations through the pulse at the slice's centre,
+    and against the whole pulse where nothing relaxes."""
+    shape, seconds, flip = mr.PulseShape.sinc(2.0, 4.0, samples=240), 2e-3, 1.2
+    b1 = shape.waveform / shape.waveform.sum() * flip
+    b1 = b1.to(torch.float32) / (2 * math.pi * 42.577478518e6 * shape.dwell_s)
+    T1, T2 = torch.tensor([50.0, 800.0]), torch.tensor([1.0, 5.0])
+    want = mr.play_pulse(
+        *(b1.to(torch.complex64), shape.dwell_s),
+        positions=torch.zeros(2, 3),
+        gradient=torch.zeros(240, 3),
+        T1=T1,
+        T2=T2,
+    )
+    want = want[:, 0] + 1j * want[:, 1]
+
+    def signal(parts, T1, T2, spins=1):
+        train = mr.Train()
+        if parts == 1:
+            train.wait(seconds / 2).pulse(flip, 0.0, shape).wait(seconds / 2)
+        else:
+            train.pulse(flip, 0.0, shape, parts=parts)
+        assert train.duration == pytest.approx(seconds)
+        s = mr.EPGSequence(train.sample(), states=1, slice_samples=spins)
+        return s(T1.to(device), T2.to(device))[0].cpu()
+
+    off = [rel(signal(n, T1, T2).abs(), want.abs()) for n in (1, 6, 24)]
+    assert off[2] < 2e-4 and off[2] < 0.2 * off[1] < 0.1 * off[0]
+    slow = torch.tensor([1e9])
+    assert rel(signal(6, slow, slow, 11), signal(1, slow, slow, 11)) < 1e-4
+    with pytest.raises(ValueError, match="with a shape"):
+        mr.Train().pulse(flip, parts=2)

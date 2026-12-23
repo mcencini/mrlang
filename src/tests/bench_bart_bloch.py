@@ -29,6 +29,7 @@ SIDE, PULSES, COILS = 192, 1000, 3
 FLIP, TR, TE, RF, SPOILER = 45.0, 4.88e-3, 2.44e-3, 1e-3, 15e-3
 GRADIENT, THICKNESS, NOMINAL, SPINS = 0.012, 0.02, 0.005, 21  # T/m, m, m
 T2_SCALE = 30.0
+PARTS = 6  # of a pulse, between which the tissue relaxes
 #: Seconds, tube by tube, the water around them first (``simulation.sh``).
 T1 = "3 2.965 2.224 1.934 1.582 1.529 1.047 0.839 0.630 0.455 0.310 0.327 0.196"
 T1 = [float(t) for t in (T1 + " 0.139 0.116").split()]
@@ -81,20 +82,19 @@ def run_bart(device: str) -> None:
     print(f"BART, {device}: {time.time() - start:.1f} s, peak {peak:.0f} MiB of RAM")
 
 
-def sequence(spins: int = SPINS):
+def sequence():
     """The train, its slice profile and BART's scale of the signal."""
     import mrlang as mr
 
-    shape = mr.PulseShape.sinc(1e3 * RF, 4.0) if spins > 1 else None
-    a, half = math.radians(FLIP), RF / 2
-    train = mr.Train().invert().wait(SPOILER + half)
-    train.pulse(a / 2, math.pi, shape).wait(TE)
+    shape, a = mr.PulseShape.sinc(1e3 * RF, 4.0, samples=240), math.radians(FLIP)
+    train = mr.Train().invert().wait(SPOILER)
+    train.pulse(a / 2, math.pi, shape, parts=PARTS).wait(TE - RF)
     for i in range(PULSES):
-        train.pulse(a, math.pi * (i % 2), shape).wait(TE - half)
-        train.sample(math.pi * (i % 2)).wait(TR - TE + half)
+        train.pulse(a, math.pi * (i % 2), shape, parts=PARTS).wait(TE - RF)
+        train.sample(math.pi * (i % 2)).wait(TR - TE)
     selected = 4 / RF / (42.577478e6 * GRADIENT)  # m
     made = mr.EPGSequence(
-        train, states=1, slice_samples=spins, slice_extent=THICKNESS / selected
+        train, states=1, slice_samples=SPINS, slice_extent=THICKNESS / selected
     )
     # Relative to 1 mm of slice and to the steady state (``blochfun.c``), and
     # turned from the imaginary axis, where these pulses leave it, to the real.
