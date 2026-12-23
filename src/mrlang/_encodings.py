@@ -758,7 +758,9 @@ def _with_sets(
             if mask is not None:
                 raise ValueError("a trajectory takes weights, not a mask")
             nufft.pop("stack", None)
-            return NUFFT(traj, full, weights=weights, basis=basis, **nufft) @ M
+            F = NUFFT(traj, full, weights=weights, basis=basis, **nufft)
+            F._sets_only = True  # no catalog form of the convolution here yet
+            return F @ M
         if weights is not None or nufft:
             raise ValueError("weights and NUFFT options go with a trajectory")
         A = FFT(full, axes=axes) @ M
@@ -786,7 +788,9 @@ def _with_sets(
                 f"axes of {tuple(traj.shape[:-1])}), not {tuple(along.shape)}"
             )
         C = Coils(by_coil, image, storage=storage)
-        return NUFFT(traj, C.oshape, weights=weights, basis=along, **nufft) @ C
+        F = NUFFT(traj, C.oshape, weights=weights, basis=along, **nufft)
+        F._sets_only = True  # a phase per slice: no catalog form of the convolution yet
+        return F @ C
     if weights is not None or nufft:
         raise ValueError("weights and NUFFT options go with a trajectory")
     # The sets are added by a matrix of one row, which leaves an axis of

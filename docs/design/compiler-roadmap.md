@@ -612,10 +612,10 @@ E = K(K+1)/2.
 
 So bartorch's subspace schedule already is the "parity split": two axes by
 parity (four units), the third shared inside the kernel, the function in
-bfloat16 streamed a unit at a time. At 256^3 and rank 4 it holds about 1.6
-GiB on the card (two slots of 10 x 2 x 256^3 bfloat16 values, 640 MiB each,
-and two volumes a coefficient); every set at once holds 5 GiB of function
-and 3 GiB of volumes.
+bfloat16 streamed a unit at a time. At 256^3 and rank 4 it holds about 2.3
+GiB on the card for a coil (two slots of 10 x 2 x 256^3 bfloat16 values, 640
+MiB each, and two complex volumes a coefficient, 1 GiB: `_cost.streamed`);
+every set at once holds 5 GiB of function and 3 GiB of volumes.
 
 ### Where mrlang stands against that
 
@@ -688,3 +688,125 @@ before any of it is quoted outside this file.
 | per-axis labels deciding what may be cut and fused | Liberman and Poser (2019); the polyhedral model's dependence analysis for the general case |
 | gradients through iterations with bounded memory (later) | checkpointing, revolve (Griewank and Walther, 2000); implicit differentiation for solvers |
 | function small enough to stream: sets, triangle, real, bfloat16, reach | BART's low-memory Toeplitz (nufft.c), bartorch (nufft_finufft.c) |
+
+### The generated unit schedule (written 2026-12-23)
+
+`NUFFT._units` (`toeplitz="lines"` with `_splits` 1, 2 or 3; 0 is every set
+at once): the leading axes are split by parity, each parity a transform at
+the image's length of the image under a ramp, the other axes zero-filled and
+shared inside the unit. Two splits are bartorch's pair of sets (paired.cu),
+written as a product, so the rules place the ramps in the first load and the
+last store and the same line kernels serve any size and rank. The function
+is kept in host memory in `2**splits` units and crosses through two slots
+(`_Crossing`). One form of kernel for all the units of a split (a ramp of
+ones for the even frequencies). Agrees with the sets to 2e-7 for every
+split, with and without a basis.
+
+Cloud CPU, 4 threads, 4 coils (memory on a CPU is the same for all; the
+point of the units is the card, measured in the next slot):
+
+| | sets | 1 unit | 2 units | 4 units | 8 units |
+| --- | --- | --- | --- | --- | --- |
+| rank 1, 96^3 | 92 ms | 55 | 72 | 134 | 289 |
+| rank 4, 64^3 | 267 ms | 101 | 128 | 236 | 341 |
+
+The host passes are written for the zero-filled case; with four and eight
+units they repeat the pass along the outer axis for every unit, which the
+card's kernels do not need to (bartorch shares it within a pair). To do
+next: the cost model's choice of the number of units from memory and the
+transfer term, and the same schedule as the default where the acceptance
+rule allows.
+
+### RTX 4060, 2026-12-23: our transform against cuFFTDx
+
+Same generated kernel, 4 coils, rank 1, idle card (commit 2a8bbcd):
+
+| | our transform | cuFFTDx inside | octet (handmade) | ours without transform |
+| --- | --- | --- | --- | --- |
+| 64^3 | 1.84 ms | 1.40 | 0.97 | 1.82 |
+| 128^3 | 24.5 | 12.3 | 11.6 | 19.6 |
+| 192^3 | 89.2 | 53.6 | 63.1 | 54.1 |
+
+With cuFFTDx inside, the generated kernel equals the octet at 128^3 and
+beats it at 192^3. The cuFFTDx build is also faster than ours with no
+transform at all at 64^3 and 128^3, so the difference is not the butterflies
+alone: that build has block sizes fixed at compile time and keeps the lines
+of the pass along x in registers, where ours stages them through shared
+memory. The pass along x is half of our time (12 of 24 ms at 128^3, 45 of
+89 at 192^3). Streaming the sets from host memory costs 0.99 to 1.04 in
+time at every size; host to card moved 11.7 GiB/s.
+
+Host middle (GCC's report, `-fopt-info-vec-missed`): the product with the
+function was a call per frequency through `place()`, which GCC would not
+vectorize. Now a row is one run in the function, or two where the transform
+is centred (`middle_run`): 4 coils 96^3 39 ms (43), 8 coils 160^3 452 (459).
+The time left is the library transform and the copies around it.
+
+### GCC against clang for our C++ on Linux (2026-12-23)
+
+The hand-written modules and the generated host line kernels were already
+built with GCC on Linux (GCC 13 in the manylinux_2_28 image for the wheels,
+so glibc 2.28 and later load them; GCC 12 in the development container);
+the kernels lowered from MLIR are LLVM's, and Windows and macOS use clang.
+Same generated sources, cloud CPU, 4 threads, 3-D Toeplitz normal:
+
+| | GCC 12 | clang 18 |
+| --- | --- | --- |
+| 4 coils, 96^3, rank 1 | 40 ms | 46 |
+| 8 coils, 160^3, rank 1 | 453 ms | 547 |
+| 4 coils, 64^3, rank 4 | 100 ms | 137 |
+
+GCC stays on Linux. The 15 to 35 % clang loses is in the loops around the
+library transform (load, middle, store), so it is worth a look on Windows
+and macOS, where clang is what we have: the next vectorization report to
+read is clang's (`-Rpass-missed=loop-vectorize`) on the same file.
+
+### Contiguity of the pass along x on the card (written 2026-12-23)
+
+Check asked for: do the threads of a warp load and store neighbours? In
+the passes along z and y they do (a line a thread column, neighbours across
+lines). In the pass along x they did not for the largest read of all, the
+function: the middle visited the tile in the transform's order and read the
+function at `order(e)`, bit-reversed, so a warp touched 32 scattered
+elements of a row. cuFFTDx leaves natural order, which is one reason its
+build was faster even than ours with no transform. Now the middle (and the
+loads and stores of a lone transform) run through global memory in memory
+order and through the tile, in shared memory, at `spot()`, the inverse
+permutation (`transform.h`). Same results on the host emulation (121
+cases). Card timing owed.
+
+### The function made a set at a time (2026-12-23)
+
+RTX, rank 4, 192^3, one variant a process: sets and pairs, streamed, both
+rose 5.7 GiB while the operator was MADE, far above what applying it holds.
+Cause: the function was gridded on the doubled grid (384^3 at upsampling 2:
+a 3.6 GiB fine grid in cuFINUFFT, plus the doubled grid and its transform)
+and then cut into sets. Now each set is its own transform at the image's
+size, as in BART and bartorch (`psf_decomposed`, src/csrc/substitute/psf.c):
+the lags m and m - n fold onto one, a cosine on the samples' weights, and
+the set's shift is a linear phase on the output (`set_function` in
+`_nufft.py`; even lengths, others keep the doubled grid). Same operator to
+1e-6. The fine grid is an eighth, and no doubled grid exists. Still made on
+the doubled or zero-filled grid: the octet's and the generated kernels'
+function (next: a unit at a time, the same way).
+
+### Making the function: memory against time (2026-12-23)
+
+Matteo: making the Toeplitz function takes long at its tighter tolerance.
+Measured on the cloud CPU (96^3, rank 4, 16 frames, 0.7 samples a voxel):
+5.3 s on the doubled grid, 5.1 s a set at a time; ten entries, 0.5 s each.
+One transform at the image's size is 44 ms, of which 36 are FINUFFT's
+transform of its fine grid and 8 the gridding; a tolerance of 1e-4 saves a
+quarter; upsampling 1.25 makes the transform 10 ms and the gridding 58.
+
+The build is now one dial (`_folds`): each folded axis halves the plan's
+fine grid and doubles the griddings; the transforms' total work does not
+change. As few folds as keep the fine grid within a quarter of the budget,
+then as many more as the sample density makes free. To make it faster, in
+order of expected gain: (1) entries in one batch per set where memory
+allows (10 at once: 44 to 36 ms each on the CPU; the card unknown); (2) the
+gridding alone from FINUFFT and our own transform of the fine grid (the
+CPU's library transform is several times faster than the one inside); (3)
+upsampling 1.25 below 0.3 samples a voxel; (4) for few frames, a gridding
+per frame instead of per entry. Card timings of the build are in the
+benchmark now ("made in").

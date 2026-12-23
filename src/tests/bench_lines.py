@@ -50,6 +50,11 @@ parser.add_argument(
 )
 parser.add_argument("--only", type=int, nargs=3, help="one size")
 parser.add_argument("--rank", type=int, default=0, help="a real subspace basis")
+parser.add_argument(
+    "--variants",
+    default="",
+    help="only these (commas); one a process gives a high-water mark that is its own",
+)
 parser.add_argument("--coils", type=int, default=None)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
@@ -100,6 +105,42 @@ def timed(apply, x):
         settle()
         times.append(1e3 * (time.perf_counter() - start))
     return statistics.median(times), min(times), max(times)
+
+
+class HighWater:
+    """The most the whole card held while this ran, above what it held
+    before: read from the driver every few milliseconds, so it counts
+    what PyTorch does not track and not what PyTorch only keeps cached
+    from an earlier variant (run one variant a process for that)."""
+
+    def __enter__(self):
+        import threading
+
+        self.on = device.type == "cuda"
+        self.most = self.base = self.read()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+        return self
+
+    def read(self) -> float:
+        if not self.on:
+            return 0.0
+        free, total = torch.cuda.mem_get_info()
+        return (total - free) / 2**20
+
+    def watch(self) -> None:
+        while not self.stop.wait(0.003):
+            self.most = max(self.most, self.read())
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+        self.thread.join()
+        self.most = max(self.most, self.read())
+
+    @property
+    def MiB(self) -> float:
+        return self.most - self.base
 
 
 def card_used():
@@ -165,24 +206,48 @@ for shape in sizes:
     # host memory and a unit at a time on the card (a set, or a pair of
     # sets): the small footprint.  The target is its time over the
     # resident one's = 1.
+    # "lines/N": the generated kernels with the function in N units (the
+    # leading axes split by parity), a unit at a time on the card.
     variants = ("sets", "sets~", "pairs", "pairs~", "octet", "lines")
+    variants += ("lines/2", "lines/4", "lines/8")
+    if args.variants:
+        variants = tuple(args.variants.split(","))
     for how in ("sets", "lines") if args.child else variants:
         try:
-            E = mr.Sense(maps, traj=traj, toeplitz=how.rstrip("~"), **more)
+            name, _, units = how.rstrip("~").partition("/")
+            E = mr.Sense(maps, traj=traj, toeplitz=name, **more)
             nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+            nufft._splits = {"": 0, "2": 1, "4": 2, "8": 3}[units]
             nufft._stream_sets = how == "sets~"
             nufft._stream_pairs = how == "pairs~"
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            N = E.N
-            _runtime.LINE_CALLS.update(fused=0, plain=0)
-            answers[how] = N(x)
+            # Two marks: making the operator (the function from the
+            # samples, cuFINUFFT's plans), and applying it once that is
+            # over and PyTorch's cache has been handed back.
+            began = time.perf_counter()
+            with HighWater() as made:
+                N = E.N
+                _runtime.LINE_CALLS.update(fused=0, plain=0)
+                answers[how] = N(x)
+                settle()
+            took = time.perf_counter() - began
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            with HighWater() as water:
+                for _ in range(3):
+                    N(x)
+                settle()
             first = N.plan().splitlines()[0]
-            if how == "lines" and _runtime.LINE_CALLS["fused"] == 0:
+            if name == "lines" and _runtime.LINE_CALLS["fused"] == 0:
                 raise RuntimeError("the line kernel handed over to the plain one")
             rows[how] = dict(zip(("ms", "min", "max"), timed(N, x), strict=False))
             rows[how]["MiB"] = peak(N, x)
             rows[how]["card_MiB"] = card_used()
+            rows[how]["high_water_MiB"] = water.MiB
+            rows[how]["made_MiB"] = made.MiB
+            rows[how]["made_s"] = took
+            rows[how]["resident_MiB"] = water.base
             rows[how]["plan"] = first
             if how == "lines":
                 lines_op = N
@@ -270,13 +335,19 @@ for shape in sizes:
             print("  line kernels by (threads, lines along outer axes, lines along x):")
             for k in order[:5] + order[-2:]:
                 print(f"    {k}: {best[k]:.2f} ms")
-    for small in ("sets~", "pairs~"):
-        if small in rows and small[:-1] in rows and "ms" in rows[small]:
-            ratio = rows[small]["ms"] / rows[small[:-1]]["ms"]
+    for small, large in (
+        ("sets~", "sets"),
+        ("pairs~", "pairs"),
+        ("lines/2", "lines"),
+        ("lines/4", "lines"),
+        ("lines/8", "lines"),
+    ):
+        if small in rows and large in rows and "ms" in rows[small]:
+            ratio = rows[small]["ms"] / rows[large]["ms"]
             print(
-                f"  {small} over {small[:-1]}: time x{ratio:.2f}, card "
+                f"  {small} over {large}: time x{ratio:.2f}, card "
                 f"{rows[small]['card_MiB']:.0f} against "
-                f"{rows[small[:-1]]['card_MiB']:.0f} MiB (target x1.00)"
+                f"{rows[large]['card_MiB']:.0f} MiB (target x1.00)"
             )
     for how, row in rows.items():
         if how == "sweep":
@@ -287,7 +358,13 @@ for shape in sizes:
             else " " * 12
         )
         mem = f"{row['MiB']:8.1f} MiB" if "MiB" in row else ""
-        if "card_MiB" in row:
+        if device.type == "cuda" and "high_water_MiB" in row:
+            mem += (
+                f" (card: {row['resident_MiB']:.0f} MiB held before an application,"
+                f" +{row['high_water_MiB']:.0f} during; +{row['made_MiB']:.0f} while made,"
+                f" in {row['made_s']:.1f} s)"
+            )
+        elif "card_MiB" in row:
             where = "card" if device.type == "cuda" else "process peak"
             mem += f" ({where} {row['card_MiB']:.0f} MiB)"
         err = (

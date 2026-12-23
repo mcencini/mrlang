@@ -166,20 +166,72 @@ def _basis_is_real(basis: torch.Tensor) -> bool:
     bartorch's ``basis_is_real`` (src/csrc/substitute/nufft_finufft.c), with
     its conditions: ``U^H diag(m) U`` is real when ``U`` is, and a basis that
     is real once turned through a single angle is as good, because the angle
-    cancels.  The angle is half the argument of the sum of the squares; what
+    cancels (here: an angle for each sample of the basis, which is all the
+    products need).  The angle is half the argument of the sum of the squares; what
     the turn leaves in the imaginary part is held against single precision
     (100 epsilon), since a basis computed in floats keeps that much there.
     """
     if not basis.is_complex():
         return True
-    host = basis.detach().to("cpu", torch.complex128).reshape(-1)
-    squares = (host * host).sum()
+    # The angle may differ from one sample to the next (a phase per frame
+    # common to the coefficients): the function is made of the products
+    # conj(B[a, t]) B[b, t], in which the angle of t cancels all the same.
+    host = basis.detach().to("cpu", torch.complex128).reshape(basis.shape[0], -1)
+    squares = (host * host).sum(0)
     energy = float((host.real**2 + host.imag**2).sum())
-    size = abs(squares)
-    turn = 1.0 if size == 0.0 else (squares / size).sqrt().conj()
+    size = squares.abs()
+    turn = torch.where(size > 0, squares / size.clamp_min(1e-300), 1.0).sqrt().conj()
     left = float(((host * turn).imag ** 2).sum())
     noise = 100.0 * torch.finfo(torch.float32).eps
     return energy == 0.0 or left <= noise * noise * energy
+
+
+def _folds(nufft, lengths, whole=None) -> int:
+    """The number of axes (the first of ``lengths``) whose two parities are
+    gridded apart when a Toeplitz function is made: the fewest for which
+    the plan's fine grid, twice the grid per axis at the function's
+    tolerance, stays within a quarter of the memory budget, and then as
+    many more as cost no time.  ``FOLDS`` decides by hand."""
+    from . import _stream
+
+    if FOLDS is not None:
+        return min(FOLDS, len(lengths))
+    device = nufft.traj.device
+    s = _stream._SETTINGS.get()
+    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+    if s.budget is not None:
+        budget = min(budget, s.budget)
+    fine = 8 * math.prod(4 * n for n in lengths)
+    for n, w in zip(nufft.spatial, whole or (), strict=False):
+        fine *= 2 * n if w else 1
+    folds = 0
+    while folds < len(lengths) and fine > budget // 4:
+        fine //= 2
+        folds += 1
+    # Beyond what memory asks: a fold is free while the transforms of the
+    # fine grid outweigh the griddings, and those grow with the samples.
+    # Cloud CPU, 96^3: the transforms of all the sets 290 ms an entry, a
+    # gridding 11 ms for as many samples as voxels; folds are taken while
+    # the griddings they add stay within a quarter of that.  (Measured:
+    # 0.7 samples a voxel, rank 4: 5.3, 5.1, 4.8, 5.1 s for 0 to 3 folds.)
+    density = nufft.traj.reshape(-1, nufft.traj.shape[-1]).shape[0] / max(
+        math.prod(nufft.spatial), 1
+    )
+    while folds < len(lengths) and (2 ** (folds + 1) - 1) * density <= 6.0:
+        folds += 1
+    return folds
+
+
+class _LaterPoints:
+    """A plan made when it is first run."""
+
+    def __init__(self, make) -> None:
+        self.make, self.plan = make, None
+
+    def run(self, *args) -> None:
+        if self.plan is None:
+            self.plan, self.make = self.make(), None
+        self.plan.run(*args)
 
 
 class _Ramp(Diagonal):
@@ -372,6 +424,11 @@ class _SetWalk(LinearOperator):
 
 #: The Toeplitz normals alive now, by what they were made from.
 _FUNCTIONS: dict = {}
+#: Each frequency set made at the image's size (bartorch psf_decomposed);
+#: False makes the doubled grid and cuts it, for tests.
+BY_SET = True
+#: The number of axes folded while a function is made; None: from memory.
+FOLDS = None
 
 
 def _digest(t: torch.Tensor) -> tuple:
@@ -505,6 +562,10 @@ class NUFFT(LinearOperator):
         #: The pair kernels' function in host memory, a pair on the card at a
         #: time: None lets its size decide, True and False force it.
         self._stream_pairs: bool | None = None
+        #: The zero-filled convolution with its leading axes split by
+        #: parity: 0 is every set at once, 3 the eight sets, 1 and 2 units
+        #: of four and of two sets whose shared axes are zero-filled.
+        self._splits = 0
         self.tolerance, self.upsampling = tolerance, upsampling
         self.adjoint = False
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
@@ -552,7 +613,10 @@ class NUFFT(LinearOperator):
             out = None if found is None else found()
             if out is not None:
                 return out
-        out = self._toeplitz_made()
+        try:
+            out = self._toeplitz_made()
+        finally:
+            self.__dict__.pop("_set_plan", {}).clear()
         self._count_costs(out)
         if key is not None:
             try:
@@ -618,6 +682,7 @@ class NUFFT(LinearOperator):
             self.compress,
             self._stream_sets,
             self._stream_pairs,
+            self._splits,
             self._scale,
             repr(_stream._SETTINGS.get()),
         )
@@ -638,7 +703,13 @@ class NUFFT(LinearOperator):
         double = torch.tensor(
             [1.0 if w else 2.0 for w in reversed(whole)], device=self.traj.device
         )
-        psf_points = _Points(self.traj * double, big, min(self.tolerance, 1e-6), 2.0)
+        tolerance = min(self.tolerance, 1e-6)
+
+        # The plan for the doubled grid, made when first run: the sets made
+        # one at a time never ask for it.
+        psf_points = _LaterPoints(
+            lambda: _Points(self.traj * double, big, tolerance, 2.0)
+        )
         device = self.traj.device
         if self.weights is None:
             energy = torch.full(
@@ -683,14 +754,103 @@ class NUFFT(LinearOperator):
         lead = len(self.ishape) - ndim
         F = FFT(self.ishape, axes=tuple(range(lead, len(self.ishape))), centred=True)
 
-        def restricted(T: torch.Tensor, bits) -> torch.Tensor:
+        def restricted(T, bits) -> torch.Tensor:
             """The part of a function on the doubled grid a set reads."""
+            if isinstance(T, list):
+                made = set_function(T, bits)
+                return (made.real if T[1] else made).contiguous()
             for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
                 if whole[axis]:
                     continue
                 index = (torch.arange(n, device=device) * 2 + n % 2 + bit) % (2 * n)
                 T = T.index_select(T.dim() - ndim + axis, index)
             return (T / 2 ** (ndim - sum(whole))).contiguous()
+
+        # A set made on its own, at the image's size: the doubled grid is
+        # never made, nor the plan and fine grid for it (eight times the
+        # image's).  BART's and bartorch's decomposed function
+        # (``psf_decomposed`` in src/csrc/substitute/psf.c): the lags m and
+        # m - n fold onto one, which is a cosine on the samples' weights;
+        # the set's shift is a linear phase on the transform's output.  The
+        # real part takes lag -n and +n by halves, where the doubled grid
+        # dropped the one: neither is ever used by an image of n.
+        by_set = all(w or n % 2 == 0 for n, w in zip(self.spatial, whole, strict=True))
+        # Emptied when the function is made (``_toeplitz``): the plan and
+        # the positions do not outlive that.
+        small = self.__dict__.setdefault("_set_plan", {})
+
+        # How many axes are folded: every folded axis halves the plan's
+        # fine grid and doubles the number of griddings (2^folds for all
+        # the sets, against one on the doubled grid).  Time is the same in
+        # the transforms and grows with the griddings, so: as few folds as
+        # leave the fine grid within a quarter of the budget.
+        free_axes = [a for a in range(ndim) if not whole[a]]
+        folds = _folds(self, [self.spatial[a] for a in free_axes], whole)
+        folded = free_axes[:folds]
+        rest = free_axes[folds:]
+
+        def part_function(e: torch.Tensor, head) -> torch.Tensor:
+            """The function for the parities ``head`` of the folded axes,
+            at the image's length along them and on the doubled grid along
+            the rest."""
+            if "points" not in small:
+                grid = tuple(
+                    2 * n if a in rest else n for a, n in enumerate(self.spatial)
+                )
+                scale = [2.0 if a in rest else 1.0 for a in reversed(range(ndim))]
+                scale = torch.tensor(scale, device=device)
+                small["points"] = _Points(self.traj * scale, grid, tolerance, 2.0)
+                small["k"] = self.traj.detach().reshape(-1, ndim)
+                small["grid"] = grid
+            k = small["k"]
+            w = e.reshape(-1).clone()
+            for axis, bit in zip(folded, head, strict=True):
+                w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
+            g = torch.empty(small["grid"], dtype=torch.complex64, device=device)
+            small["points"].run(True, 1, g, w.contiguous())
+            del w
+            for axis, bit in zip(folded, head, strict=True):
+                n = self.spatial[axis]
+                r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
+                turn = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
+                g *= turn.reshape(n, *(1,) * (ndim - 1 - axis))
+            for axis in rest:
+                g.select(axis, 0).zero_()  # the lag -n, as on the doubled grid
+            g = torch.fft.ifftshift(g, dim=axes)
+            g = torch.fft.fftn(g, dim=axes)
+            g = torch.fft.fftshift(g, dim=axes)
+            for axis in folded:
+                n = self.spatial[axis]
+                sign = 1.0 - 2.0 * ((torch.arange(n, device=device) - n // 2) % 2)
+                g *= sign.reshape(n, *(1,) * (ndim - 1 - axis))
+            return g
+
+        def set_function(T: list, bits) -> torch.Tensor:
+            # T: [weights, real, parities made, what was made for them];
+            # the sets come with the first axes' parities slowest, so one
+            # making serves all the sets that share them.
+            head = tuple(bits[a] for a in folded)
+            if T[2] != head:
+                T[3] = None
+                T[3] = part_function(T[0], head)
+                T[2] = head
+            out = T[3]
+            for axis in rest:
+                n = self.spatial[axis]
+                index = (torch.arange(n, device=device) * 2 + bits[axis]) % (2 * n)
+                out = out.index_select(axis, index)
+            if rest:
+                out = out / 2 ** len(rest)
+            return out
+
+        def later(e: torch.Tensor, real: bool):
+            """The function of ``e``, to be cut into its sets by
+            ``restricted``: on the doubled grid, or put off until each set
+            is asked for."""
+            if by_set and BY_SET:
+                return [e, real, None, None]
+            T = transfer(e)
+            return T.real if real else T
 
         def phased(bits, middle: LinearOperator) -> LinearOperator:
             """``middle`` between a set's linear phase and its conjugate.  The
@@ -763,9 +923,9 @@ class NUFFT(LinearOperator):
                 # and a pair of sets at a time is on the card, in two slots.
                 # Only a function of a few MiB is resident whole.
                 entries = count * (count + 1) // 2
-                whole = 4 * 8 * entries * math.prod(self.spatial)
+                function_bytes = 4 * 8 * entries * math.prod(self.spatial)
                 pairs_on_host = (
-                    whole > (16 << 20)
+                    function_bytes > (16 << 20)
                     if self._stream_pairs is None
                     else bool(self._stream_pairs)
                 )
@@ -833,7 +993,7 @@ class NUFFT(LinearOperator):
             )
 
         if self.basis is None:
-            T = transfer(energy).real
+            T = later(energy, True)
             if streamed:
                 kept = self.storage
                 host = on_host((), kept or torch.float32)
@@ -967,8 +1127,7 @@ class NUFFT(LinearOperator):
             for b in range(count):
                 for a in range(b + 1):
                     pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                    t = transfer(pair.to(torch.complex64))
-                    t = t.real if real else t
+                    t = later(pair.to(torch.complex64), real)
                     for part, bits in zip(parts, every, strict=True):
                         r = restricted(t, bits)
                         part[a + b * (b + 1) // 2] = r if mask is None else r[mask]
@@ -1094,7 +1253,7 @@ class NUFFT(LinearOperator):
         # is no more than the streamed sets hold, or is free within the
         # budget (which leaves the headroom alone).
         rank = 1 if self.basis is None else int(self.basis.shape[0])
-        real = self.basis is None or not self.basis.is_complex()
+        real = self.basis is None or _basis_is_real(self.basis)
         s = _stream._SETTINGS.get()
         budget = s.budget
         if budget is None:
@@ -1107,7 +1266,7 @@ class NUFFT(LinearOperator):
             self.toeplitz is True
             and self.traj.device.type == "cpu"
             and len(self.spatial) == 3
-            and self.basis is None
+            and not getattr(self, "_sets_only", False)
             and not any(self._whole_axes())
             and self._stream_sets is None
             and cpu_lines() is not None
@@ -1160,6 +1319,14 @@ class NUFFT(LinearOperator):
         device = self.traj.device
         lead = len(self.ishape) - ndim
         long = _line_lengths(self.spatial, device)
+        # Axes split by parity are transformed at twice their length
+        # exactly, so that every second frequency is a transform at the
+        # image's own length.
+        splits = min(int(self._splits), ndim)
+        long = tuple(
+            2 * n if a < splits else p
+            for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
+        )
 
         def function(energy: torch.Tensor) -> torch.Tensor:
             psf = torch.empty(big, dtype=torch.complex64, device=device)
@@ -1175,6 +1342,25 @@ class NUFFT(LinearOperator):
                 h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
                 psf = h
             return torch.fft.fftn(psf)
+
+        if splits:
+            return self._units(function, energy, long, splits)
+        # Where every axis is zero-filled to twice its length, the function
+        # is the 2^d frequency sets interleaved: made a set at a time at
+        # the image's size, the plan for the doubled grid is not (which was
+        # the peak of a whole CPU reconstruction: solver thread, 64^3, rank
+        # 4, 802 MiB while made against 555 in the iterations).
+        doubled = all(p == 2 * n for n, p in zip(self.spatial, long, strict=True))
+        folds = _folds(self, self.spatial) if doubled else 0
+        one_set = self._alone(folds, long) if folds else None
+        if one_set is not None:
+
+            def function(e: torch.Tensor) -> torch.Tensor:  # noqa: F811
+                out = torch.empty(long, dtype=torch.complex64, device=device)
+                for bits in itertools.product((0, 1), repeat=folds):
+                    places = tuple(slice(bit, None, 2) for bit in bits)
+                    out[places] = one_set(e, bits) * 2**folds
+                return out
 
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
@@ -1212,6 +1398,156 @@ class NUFFT(LinearOperator):
         Z = Pad(self.ishape, full, corner=True)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
         return Z.H @ F.H @ middle @ F @ Z
+
+    def _alone(self, splits: int, size):
+        """``unit_function(e, bits)``: the function of the weights ``e`` for
+        one unit, the first ``splits`` axes at the image's length and by
+        parity ``bits``, the others zero-filled to ``size``; None where a
+        split axis is odd (the doubled grid is made then).
+
+        ``_toeplitz_made``'s ``set_function`` along the split axes only
+        (bartorch ``psf_decomposed``): the plan is for a grid of the
+        image's length along them, 2^splits smaller than the doubled
+        grid's, which is then never made."""
+        ndim = len(self.spatial)
+        device = self.traj.device
+        if not (BY_SET and all(n % 2 == 0 for n in self.spatial[:splits])):
+            return None
+        grid = tuple(n if a < splits else 2 * n for a, n in enumerate(self.spatial))
+        scale = [1.0 if a < splits else 2.0 for a in reversed(range(ndim))]
+        scale = torch.tensor(scale, device=device)
+        points = _Points(self.traj * scale, grid, min(self.tolerance, 1e-6), 2.0)
+        k = self.traj.detach().reshape(-1, ndim)
+
+        def unit_function(e: torch.Tensor, bits) -> torch.Tensor:
+            w = e.reshape(-1).clone()
+            for axis, bit in enumerate(bits):
+                w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
+            psf = torch.empty(grid, dtype=torch.complex64, device=device)
+            points.run(True, 1, psf, w.contiguous())
+            for axis, (n, p) in enumerate(zip(self.spatial, size, strict=True)):
+                if axis < splits:
+                    r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
+                    turn = torch.polar(
+                        torch.ones_like(r), -math.pi * bits[axis] * r / n
+                    )
+                    psf *= turn.reshape(n, *(1,) * (ndim - 1 - axis))
+                    continue
+                shape = list(psf.shape)
+                shape[axis] = p
+                h = torch.zeros(shape, dtype=psf.dtype, device=device)
+                h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
+                h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
+                psf = h
+            return torch.fft.fftn(psf)
+
+        return unit_function
+
+    def _units(self, function, energy, long, splits: int) -> LinearOperator:
+        """The zero-filled convolution a unit at a time: the frequencies of
+        the first ``splits`` axes taken by parity, each parity a transform
+        at the image's own length of the image under a linear phase (a
+        frequency set along those axes, as BART's and bartorch's), the
+        other axes zero-filled and shared inside the unit.
+
+        bartorch's pair kernels are the case of two split axes
+        (src/csrc/ops/paired.cu: "the two sets that differ only along x
+        share their transforms along z and y"); here it is one product for
+        any number of splits, any size and any rank, and the function is a
+        unit's worth at a time: ``2**splits`` units kept in host memory on a
+        card and brought over through two slots (``_SetWalk``).
+        """
+        ndim = len(self.spatial)
+        device = self.traj.device
+        lead = len(self.ishape) - ndim
+        size = tuple(
+            n if a < splits else p
+            for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
+        )
+        full = (*self.ishape[:lead], *size)
+        every = list(itertools.product((0, 1), repeat=splits))
+        real = self.basis is None or _basis_is_real(self.basis)
+        kept = self.storage if real else None
+        if self.basis is None:
+            entries, pairs = (), [None]
+        else:
+            B = self.basis
+            count = B.shape[0]
+            entries = (count * (count + 1) // 2,)
+            energy = energy.reshape(*B.shape[1:], -1)
+            pairs = [(a, b) for b in range(count) for a in range(b + 1)]
+        host = torch.empty(
+            (len(every), *entries, *size),
+            dtype=kept or (torch.float32 if real else torch.complex64),
+            pin_memory=device.type == "cuda",
+        )
+        unit_function = self._alone(splits, size)
+        alone = unit_function is not None
+
+        for e, pair in enumerate(pairs):
+            if pair is None:
+                w = energy
+            else:
+                a, b = pair
+                w = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
+                w = w.to(torch.complex64)
+            if alone:
+                for u, bits in enumerate(every):
+                    part = unit_function(w, bits)
+                    part = part.real if real else part
+                    if pair is None:
+                        host[u] = part
+                    else:
+                        host[u, e] = part
+                del part
+                continue
+            t = function(w)
+            # A unitary transform at half the length is 2^(1/2) the larger
+            # one's at the frequencies it has, there and back: a half.
+            t = (t.real if real else t) / len(every)
+            for u, bits in enumerate(every):
+                part = t
+                for axis, bit in enumerate(bits):
+                    part = part.narrow(axis, 0, 2 * self.spatial[axis])
+                    index = torch.arange(bit, part.shape[axis], 2, device=device)
+                    part = part.index_select(axis, index)
+                if pair is None:
+                    host[u] = part
+                else:
+                    host[u, e] = part
+            del t, part
+        Z = Pad(self.ishape, full, corner=True)
+        F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
+
+        def ramps(bits) -> LinearOperator | None:
+            out = None
+            # A ramp along every split axis, of ones for the even
+            # frequencies: one form of kernel for all the units.
+            for axis, bit in enumerate(bits):
+                n = self.spatial[axis]
+                phase = -math.pi * bit * torch.arange(n, device=device) / n
+                ramp = torch.polar(torch.ones(n, device=device), phase)
+                ramp = ramp.reshape(n, *(1,) * (ndim - 1 - axis))
+                R = _Ramp(ramp.to(torch.complex64), self.ishape)
+                out = R if out is None else out @ R
+            return out
+
+        def unit(w, bits) -> LinearOperator:
+            if self.basis is None:
+                K = Diagonal(w, full, storage=kept)
+            else:
+                K = Mix(w, full, axis=lead - 1, storage=kept, packed=True)
+            core = Z.H @ F.H @ K @ F @ Z
+            R = ramps(bits)
+            return core if R is None else R.H @ core @ R
+
+        makers = [lambda w, bits=bits: unit(w, bits) for bits in every]
+        walk = _SetWalk(self.ishape, host, makers, device)
+        walk.state["why"] = (
+            f"{len(every)} units of the grid zero-filled to {long}: the first "
+            f"{splits} axes by parity at the image's length, the others shared"
+        )
+        return walk
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:
         """Pad to the doubled grid, transform, multiply, transform, crop."""

@@ -7,6 +7,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
+import torch.autograd.forward_ad as forward_ad
 from mrlang import _model, _native
 from mrlang._runtime import solver_library
 from test_native_solvers import Dense
@@ -100,8 +101,12 @@ def test_gauss_newton(device, name, encoded, monkeypatch):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("real", [True, False])
 @pytest.mark.parametrize("lam", [0.0, 0.01])
-def test_steps_that_are_refused(device, real, lam, monkeypatch):
-    """Gauss-Newton overshoots on an arctangent from beyond 1.4."""
+@pytest.mark.parametrize("held", [1, 2])
+def test_steps_that_are_refused(device, real, lam, held, monkeypatch):
+    """Gauss-Newton overshoots on an arctangent from beyond 1.4.  With one
+    derivative held for two, that of the point before is made again."""
+    if held == 1:
+        monkeypatch.setattr(_native, "SINGLE", 0)
     dtype = torch.float32 if real else C64
 
     def model(x):
@@ -129,6 +134,46 @@ def test_steps_that_are_refused(device, real, lam, monkeypatch):
     first, second = (steps[:7] for steps in taken)
     assert first == second and not all(first) and any(first)
     assert rel(x, want) < 1e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("solver", [mr.gauss_newton, mr.irgnm])
+def test_voxels_on_their_own_keep_small_matrices(solver, device, monkeypatch):
+    """The same fit as with an encoding that does nothing, where the Jacobian is
+    kept whole; also its gradients, and a few voxels at a time."""
+    from mrlang import _sequences
+
+    g, n = gen(4), 24
+    T1 = (300 + 2700 * torch.rand(n, n, generator=g)).to(device)
+    T2 = (20 + 280 * torch.rand(n, n, generator=g)).to(device)
+    M = mr.MRF(60 * torch.rand(60, generator=g), 12.0, TI=20.0).operator(
+        (n, n), "T1", "T2", bounds={"T1": (100.0, 4000.0), "T2": (5.0, 500.0)}
+    )
+    x0 = M.initial(1.0, T1=T1, T2=T2)
+    y = M(near(x0))
+    way = torch.randn(y.shape, dtype=C64, generator=g).to(device)
+    how = {"iters": 6, "cg_iters": 8}
+    if solver is mr.gauss_newton:
+        how["lam"] = 0.01
+
+    def solve(F):
+        data = y.clone().requires_grad_()
+        x = solver(F, data, x0, **how)
+        x.abs().square().sum().backward()
+        ahead = None
+        if solver is mr.gauss_newton:
+            with forward_ad.dual_level():
+                ahead = solver(F, forward_ad.make_dual(y, way), x0, **how)
+                ahead = forward_ad.unpack_dual(ahead).tangent
+        with torch.no_grad():
+            return x.detach(), data.grad, ahead, solver(F, y, x0, **how)
+
+    want = solve(mr.Identity(M.oshape) @ M)
+    for slab in (1 << 26, 1 << 17):
+        monkeypatch.setattr(_sequences, "SLAB", {device: slab})
+        assert (len(M._slabs(torch.device(device))) > 1) == (slab < 1 << 26)
+        for a, b in zip(solve(M), want, strict=True):
+            assert (a is None and b is None) or rel(a, b) < 1e-3
 
 
 class Quadratic(mr.NonlinearOperator):

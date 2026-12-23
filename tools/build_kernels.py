@@ -525,6 +525,53 @@ def catalog() -> list[mr.LinearOperator]:
             # size is one).
             C = mr.Coils(c(2, 2, *small), (2, *small))
             ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
+    # The same convolution a unit at a time (NUFFT._units): the first
+    # `splits` axes by parity, under a ramp each and at the image's own
+    # length, the others zero-filled.  Two splits are bartorch's pair of
+    # sets (src/csrc/ops/paired.cu) as a product the compiler sees whole.
+    from mrlang._nufft import _Ramp
+
+    for splits in (1, 2, 3):
+        small = (2, 2, 2)
+        big = tuple(2 if a < splits else 4 for a in range(3))
+
+        def ramped(core, ishape, splits=splits):
+            R = None
+            for axis in range(splits):
+                one = _Ramp(c(2, *(1,) * (2 - axis)), ishape)
+                R = one if R is None else R @ one
+            return R.H @ core @ R
+
+        for kept in (None, torch.bfloat16):
+            Z = Pad(small, big, corner=True)
+            F = mr.FFT(big, axes=(0, 1, 2), centred=False)
+            K = mr.Diagonal(r(*big), big, storage=kept)
+            N = ramped(Z.H @ F.H @ K @ F @ Z, small)
+            ops.append(N)
+            for storage in (None, torch.bfloat16):
+                C = mr.Coils(c(2, *small), small, storage=storage)
+                Zl = Pad((2, *small), (2, *big), corner=True)
+                Fl = mr.FFT((2, *big), axes=(1, 2, 3), centred=False)
+                Kl = mr.Diagonal(r(*big), (2, *big), storage=kept)
+                ops.append(C.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ C)
+        for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
+            T = weights(3, *big)
+            full = (2, *big)
+            Zr = Pad((2, *small), full, corner=True)
+            Fr = mr.FFT(full, axes=(1, 2, 3), centred=False)
+            Kr = mr.Mix(T, full, axis=0, storage=kept, packed=True)
+            ops.append(ramped(Zr.H @ Fr.H @ Kr @ Fr @ Zr, (2, *small)))
+            full = (2, 2, *big)
+            Zc = Pad((2, 2, *small), full, corner=True)
+            Fc = mr.FFT(full, axes=(2, 3, 4), centred=False)
+            Kc = mr.Mix(T, full, axis=1, storage=kept, packed=True)
+            core = ramped(Zc.H @ Fc.H @ Kc @ Fc @ Zc, (2, 2, *small))
+            for C in (
+                mr.Coils(c(2, 1, *small), (2, *small)),
+                mr.Coils(c(2, 1, *small), (2, *small), storage=torch.bfloat16),
+                mr.Coils(c(2, 2, *small), (2, *small)),
+            ):
+                ops.append(C.H @ core @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
     # kernel's transform, the inverse FFT; and the normal operator.
     for ndim in (1, 2, 3):

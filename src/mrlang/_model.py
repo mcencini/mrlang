@@ -12,6 +12,7 @@ included, fuses.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable
 
 import torch
@@ -187,19 +188,34 @@ class _GaussNewton(torch.autograd.Function):
     @staticmethod
     def _solve(ctx, rhs):
         x = ctx.saved_tensors[0].detach()
-        if ctx.J is None:
-            ctx.J = ctx.F.linearize(x)
+        _GaussNewton._linearize(ctx, x)
         system = {"lam": ctx.lam, "iters": ctx.iters}
         if ctx.precond is not None:
-            system["precond"] = around(ctx.precond, ctx.J, ctx.lam)
-        return cg(ctx.J.N, rhs, **system).to(x.dtype)
+            system["precond"] = around(ctx.precond, ctx.held, ctx.lam)
+        return cg(ctx.held.N, rhs, **system).to(x.dtype)
+
+    @staticmethod
+    def _linearize(ctx, x):
+        """``ctx.J``, which is applied once, and ``ctx.held``, of which a solve
+        applies the normal operator."""
+        if ctx.J is not None:
+            return
+        F = ctx.F
+        nothing = torch.zeros((), dtype=torch.complex64, device=x.device)
+        if _Reduced.serves(F, nothing):
+            zero = nothing.expand(F.rows, math.prod(F.shape))
+            ctx.held = _Reduced(F, zero).linearize(x)
+            ctx.J = F._per_application(x.to(torch.complex64))
+        else:
+            ctx.J = ctx.held = F.linearize(x)
 
     @staticmethod
     def jvp(ctx, dy, dx0, dlam, *_):
         x, x0 = (t.detach() for t in ctx.saved_tensors)
         rhs = torch.zeros_like(x)
         if dy is not None:
-            rhs = rhs + ctx.F.linearize(x).H(dy).to(x.dtype)
+            _GaussNewton._linearize(ctx, x)
+            rhs = rhs + ctx.J.H(dy).to(x.dtype)
         if dx0 is not None:
             rhs = rhs + ctx.lam * dx0
         if dlam is not None:
@@ -223,13 +239,98 @@ class _GaussNewton(torch.autograd.Function):
         return gy, gx, gl, None, None
 
 
+class _Reduced(NonlinearOperator):
+    """``M(x) - y`` in a few numbers per voxel, for fits without an encoding.
+
+    By a QR factorization of each voxel's ``[J, y - M(x)]``, which takes the
+    ``rows`` of the signal down to one more than the parameters and keeps every
+    product a fit is made of: ``J^H J``, ``J^H r`` and ``|r|``.  The signal and
+    its Jacobian exist for a slab of voxels at a time, where kept whole they
+    take most of a fit's memory: 750 MiB for 500 samples of 256 x 256 voxels.
+    (BlochSim cuts voxels into chunks the same way, ``_execution.py``.)"""
+
+    def __init__(self, model: SequenceModel, y: torch.Tensor) -> None:
+        self.model, self.y = model, y.reshape(model.rows, -1)
+        self.ishape = model.ishape
+        self.oshape = (self.ishape[0] + 1, *self.ishape[1:])
+
+    @staticmethod
+    def serves(F: NonlinearOperator, y: torch.Tensor) -> bool:
+        return (
+            isinstance(F, SequenceModel)
+            and F.rows > F.ishape[0] + 1
+            and y.dtype.to_complex() == torch.complex64
+            and not tracked(y)
+        )
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        x, out = x.to(torch.complex64), self._zeros(x, 1)[:, 0]
+        for c in self.model._slabs(x.device):
+            r = self.model._simulate(x, False, c)[:, 0]
+            r.mul_(x[-1].reshape(-1)[c]).sub_(self.y[:, c])
+            out[-1, c] = torch.linalg.vector_norm(r, dim=0).to(out.dtype)
+        return out.reshape(self.oshape)
+
+    def _evaluate_and_linearize(self, x: torch.Tensor):
+        return self._relinearize(x, None)
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        return self._relinearize(x, None)[1]
+
+    def _relinearize(self, x: torch.Tensor, J: LinearOperator | None):
+        x, k = x.detach().to(torch.complex64), self.ishape[0]
+        R, amplitude = self._zeros(x, k + 1), x[-1].reshape(-1)
+        for c in self.model._slabs(x.device):
+            A = self.model._simulate(x, True, c)
+            r = (A[:, -1] * amplitude[c]).sub_(self.y[:, c])
+            _triangle(A, r, R[..., c])
+        s, R = R[:, k].reshape(self.oshape), R[:, :k].reshape(k + 1, *self.ishape)
+        if J is not None:
+            J._factors()[0].weights.copy_(R)
+            return s, J
+        J = Mix(R.contiguous(), self.ishape, axis=0)
+        return s, J @ RealPart(self.ishape, k - 1)
+
+    def _zeros(self, x: torch.Tensor, columns: int) -> torch.Tensor:
+        shape = (self.oshape[0], columns, self.y.shape[1])
+        return torch.zeros(shape, dtype=torch.complex64, device=x.device)
+
+    def __repr__(self) -> str:
+        return f"{self.model!r}, a small matrix per voxel"
+
+
+def _triangle(A: torch.Tensor, r: torch.Tensor, R: torch.Tensor) -> None:
+    """The factor of ``[A, r]``, ``(rows, columns, V)`` and ``(rows, V)``, for
+    every voxel, by modified Gram-Schmidt; writes over both."""
+    count = A.shape[1]
+    tiny = torch.finfo(torch.float32).tiny
+    for i in range(count):
+        size = torch.linalg.vector_norm(A[:, i], dim=0)
+        R[i, i] = size.to(R.dtype)
+        # A column that is nothing but round-off of the others stays zero.
+        q = A[:, i].mul_(torch.where(size > tiny, size, math.inf).reciprocal())
+        for j in range(i + 1, count + 1):
+            v = A[:, j] if j < count else r
+            c = torch.linalg.vecdot(q, v, dim=0)
+            R[i, j] = c
+            v.sub_(q * c)
+    R[count, count] = torch.linalg.vector_norm(r, dim=0).to(R.dtype)
+
+
 class _Problem:
     """``||F(x) - y||^2`` around any ``x``.  With an encoding last in ``F``
     everything stays in the image domain: ``E^H y`` is computed once and
-    ``E.N`` serves every step."""
+    ``E.N`` serves every step.  Without one the voxels are apart, and stay
+    small matrices (``_Reduced``)."""
 
     def __init__(self, F: NonlinearOperator, y: torch.Tensor) -> None:
         self.E, self.inner = None, F
+        if _Reduced.serves(F, y):
+            self.inner = _Reduced(F, y)
+            self.b = torch.zeros(
+                self.inner.oshape, dtype=torch.complex64, device=y.device
+            )
+            return
         if isinstance(F, _Chain) and isinstance(F.stages[-1], _Linear):
             self.E = F.stages[-1].op
             rest = F.stages[:-1]
@@ -500,11 +601,9 @@ class _PerVoxel:
         self.model, self.spatial = model, spatial
 
     def chunks(self, p: torch.Tensor) -> list[slice]:
-        voxels = p.shape[1]
-        step = max(voxels, 1)
         if isinstance(self.model, SequenceModel):
-            step = self.model._chunk(p.device)
-        return [slice(v, v + step) for v in range(0, voxels, step)]
+            return self.model._slabs(p.device)
+        return [slice(0, p.shape[1])]
 
     def __call__(self, p: torch.Tensor, c: slice):
         if isinstance(self.model, SequenceModel):
