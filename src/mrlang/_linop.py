@@ -372,7 +372,7 @@ def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = Fa
             new = v._moved(move)
         elif type(v) in (list, tuple):
             new = type(v)(move(x) for x in v)
-        elif type(v) is dict:
+        elif isinstance(v, dict):
             new = {k: move(x) for k, x in v.items()}
         elif isinstance(v, torch.device):
             new = device
