@@ -439,7 +439,7 @@ class _Fused(TorchFunctionMode):
                 if _library(x) is not None:
                     return _Pending(x, torch.float32)
         if func is F.scaled_dot_product_attention:
-            args = tuple(self._dense(a) for a in args)
+            return self._attend(func, *args, **kwargs)
         if func is F.linear and x.dim() == 2 and torch.is_autocast_enabled(x.device.type):  # fmt: skip # noqa: E501
             # What a network computes from its noise level and labels: small, and
             # everything depends on it, so it stays in float32.
@@ -455,13 +455,24 @@ class _Fused(TorchFunctionMode):
         return _remember(input, input.shape[1], weight, bias, eps)
 
     @staticmethod
-    def _dense(t):
-        """Queries, keys and values as the fused attention kernels take them:
-        otherwise PyTorch falls back to one that writes all weights out, in
-        float32 (mri2qmap ``models/unet.py``, ``_attend``)."""
-        if type(t) is torch.Tensor and t.is_cuda and t.is_floating_point():
-            return t.contiguous()
-        return t
+    def _attend(func, query, key, value, attn_mask=None, *args, **kwargs):
+        """Queries, keys and values as the fused attention kernels take them, dense and
+        with an axis of heads: otherwise PyTorch falls back to one that writes all
+        weights out, in float32 (mri2qmap ``models/unet.py``, ``_attend``)."""
+        three = (query, key, value)
+        if not all(type(t) is torch.Tensor and _on_card(t) for t in three):
+            return func(*three, attn_mask, *args, **kwargs)
+        heads = all(t.dim() == 3 for t in three)
+        if heads:
+            three = [t[:, None] for t in three]
+            if attn_mask is not None and attn_mask.dim() == 3:
+                attn_mask = attn_mask[:, None]
+        out = func(*[t.contiguous() for t in three], attn_mask, *args, **kwargs)
+        return out[:, 0] if heads else out
+
+
+def _on_card(t: torch.Tensor) -> bool:
+    return t.is_cuda
 
 
 def fused() -> _Fused:

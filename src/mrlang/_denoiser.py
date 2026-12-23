@@ -702,10 +702,17 @@ class _Job:
         net = self._net(len(self.units))
         if self.flat.device.type == "cpu" and cuda:
             self._streamed(net, out)
-            # The network's activations stay with PyTorch otherwise, while the
-            # encoding that runs next needs the card (mri2qmap denoiser.py).
+        else:
+            self._in_place(net, out)
+        # The network's activations stay with PyTorch otherwise, while the encoding
+        # that runs next needs the card (mri2qmap denoiser.py).  Little is not worth
+        # the wait.
+        if cuda and not owner._small(self.shape, owner._at_once(self.shape)):
             torch.cuda.empty_cache()
-            return
+
+    def _in_place(self, net, out: torch.Tensor) -> None:
+        """Images where the network is."""
+        owner = self.owner
         todo = self._full(out)
         at = 0
         while at < len(todo):

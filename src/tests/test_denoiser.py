@@ -615,6 +615,39 @@ def test_against_bartorch(scale):
     assert math.isfinite(float(D(x, 0.1).detach().abs().sum()))
 
 
+@pytest.mark.parametrize("heads", [True, False])
+@pytest.mark.parametrize("masked", [True, False])
+def test_attention_is_given_what_the_fused_kernels_take(heads, masked, monkeypatch):
+    """Four axes, dense: for others PyTorch writes all weights out."""
+    given = []
+
+    class Attention(nn.Module):
+        def forward(self, x):
+            q, k, v = (x * s for s in (1.0, 2.0, 0.5))
+            mask = (torch.eye(6) > 0).expand(2, 6, 6) if masked else None
+            if heads:
+                q, k, v = (t.unflatten(-1, (2, 4)).transpose(1, 2) for t in (q, k, v))
+                mask = None if mask is None else mask[:, None]
+            return kernel(q, key=k, value=v, attn_mask=mask)
+
+    kernel = F.scaled_dot_product_attention
+    x = torch.randn(2, 8, 6).mT  # not dense
+    want = Attention()(x)
+    monkeypatch.setattr(_networks, "_on_card", lambda t: True)
+
+    class Watch(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is kernel:
+                given.append(args[:3])
+            return func(*args, **(kwargs or {}))
+
+    with Watch(), _networks.fused():
+        out = Attention()(x)
+    assert rel(out, want) < 1e-6
+    ((q, k, v),) = given
+    assert all(t.dim() == 4 and t.is_contiguous() for t in (q, k, v))
+
+
 # --- how passes are launched -------------------------------------------------------
 
 
@@ -707,6 +740,20 @@ def test_graphs_by_themselves(home, recordable, monkeypatch):
         assert rel(D(x), want) < 1e-5
         D.release()
         assert D._recorded is None
+
+
+@CUDA
+@pytest.mark.parametrize("home", ["cpu", "cuda"])
+def test_activations_are_handed_back(home):
+    """What runs next in a solver, a library's plan perhaps, may need the card."""
+    net = mr.nets.UNet(2, widths=(32, 64), noise=True)
+    x = cplx(96, 64, 64, seed=3).to(home)
+    D = mr.Denoiser(net, 64)
+    with torch.no_grad():
+        D(x, 0.1)
+        D(x, 0.1)
+    idle = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    assert idle <= _denoiser._KEPT
 
 
 @CUDA

@@ -28,6 +28,14 @@ New here: the gradient of the fused norm, its CPU version, fusing in any network
 patches read around the edge without rolling the volume, the gradient patch by patch,
 WCRR a few planes at a time, one normal operator per iteration in `nmapg`.
 
+## Attention, and memory between steps
+
+- PyTorch's `scaled_dot_product_attention` has a fused kernel only for dense queries, keys
+  and values with an axis of heads. Inside `mr.Denoiser` those of any network are made so
+  (mri2qmap `models/unet.py`: 123 to 42 ms a patch of 64^3 for an attention UNet, A40).
+- After a call the denoiser gives its activations back to the card if they were more than
+  64 MiB, wherever the images are: a solver's next step may need the memory.
+
 ## The fused norm
 
 `GroupNorm`, a scale and shift made from the noise level, and `SiLU` are three passes
