@@ -412,7 +412,7 @@ def absorption(b0: torch.Tensor, t2_ms: float) -> torch.Tensor:
     """``(2, voxels)``: the lineshape where a voxel meets the pulse, played on
     the carrier, and its derivative by B0."""
     far = b0.abs().to(torch.float64)
-    most = float(far.max()) if far.numel() else 0.0
+    most = float(far.detach().max()) if far.numel() else 0.0
     table, step = _lineshape(1e-3 * t2_ms, max(1, math.ceil(most / REACH_HZ)))
     table = table.to(b0.device)
     at = far / step
