@@ -298,3 +298,90 @@ def estimate(name: str, spatial: tuple[int, ...], coils: int, together: int):
         built = (32, 64, 128, 192, 256, 384, 512)
         lengths = tuple(min(p for p in built if p >= 2 * n - 1) for n in spatial)
     return octet(spatial, coils, lengths, name=name)
+
+
+def shared(
+    spatial: tuple[int, ...],
+    rank: int = 1,
+    real: bool = True,
+    storage: int = REAL,
+    host: bool = False,
+) -> int:
+    """Bytes the shared schedule (every set at once on the zero-filled
+    grid: the generated line kernels) holds for one coil: all of the packed
+    function, and for each coefficient the volumes after the passes along
+    the outer axes.  On the host only the first of them is a volume; the
+    inner axes go a plane at a time."""
+    entries = rank * (rank + 1) // 2
+    lengths = tuple(2 * n for n in spatial)
+    function = entries * math.prod(lengths) * (storage if real else COMPLEX)
+    transit = COMPLEX * lengths[0] * math.prod(spatial[1:])
+    if len(spatial) == 3 and not host:
+        transit += COMPLEX * lengths[0] * lengths[1] * spatial[2]
+    return function + rank * transit
+
+
+def streamed(
+    spatial: tuple[int, ...],
+    rank: int = 1,
+    real: bool = True,
+    storage: int = REAL,
+    unit: int = 1,
+    slots: int = 2,
+) -> int:
+    """Bytes bartorch's schedule holds on the device for one coil
+    (``nufft_finufft.c``, ``open_slots`` and ``fetch_coset``): ``slots``
+    slots of ``unit`` sets of the packed function, the rest waiting in
+    page-locked host memory, and two volumes at the image's size for each
+    coefficient.  ``unit`` 2 with ``storage`` 2 is its pair kernels with a
+    bfloat16 function."""
+    entries = rank * (rank + 1) // 2
+    v = math.prod(spatial)
+    function = slots * unit * entries * v * (storage if real else COMPLEX)
+    return function + rank * 2 * COMPLEX * v
+
+
+def accepted(held: int, reference: int, budget: int) -> bool:
+    """The rule a generated schedule must meet to be a default (Matteo,
+    2026-12-23: memory first, as bartorch's handmade kernels are): it holds
+    no more than bartorch's schedule for the same problem, or what it holds
+    beyond that is free within the budget, which already leaves the
+    headroom alone.  That it is correct and faster is measured, not
+    counted here."""
+    return held <= reference or held <= budget
+
+
+#: Page-locked host memory to the card, bytes a second, until a machine's
+#: own is measured (``tests/bench_lines.py`` prints it): PCIe 3.0 x16 moves
+#: about 12 GB/s, a laptop card on x8 half of that.
+HOST_TO_CARD = 6.0e9
+
+
+def hidden(unit_bytes: int, compute_seconds: float, bandwidth: float = HOST_TO_CARD):
+    """Whether a unit's crossing hides behind the work on the unit before
+    it (two slots, the next unit crossing on a second stream, all coils
+    applied to a unit once it is there), and the seconds it adds where it
+    does not."""
+    crossing = unit_bytes / bandwidth
+    return crossing <= compute_seconds, max(0.0, crossing - compute_seconds)
+
+
+def smallest_hidden(
+    function_bytes: int,
+    compute_seconds: float,
+    units=(8, 4, 2, 1),
+    bandwidth: float = HOST_TO_CARD,
+) -> int:
+    """Into how many units a function is cut: the most (the smallest
+    footprint) whose crossing still hides behind a unit's share of the
+    work, else the fewest crossings' worth of waiting.  Memory first: a
+    larger unit is taken only when the smaller one would cost time."""
+    for count in units:
+        ok, _ = hidden(function_bytes // count, compute_seconds / count, bandwidth)
+        if ok:
+            return count
+    return min(
+        units,
+        key=lambda c: c
+        * hidden(function_bytes // c, compute_seconds / c, bandwidth)[1],
+    )

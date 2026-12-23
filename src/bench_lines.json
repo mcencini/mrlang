@@ -8,27 +8,39 @@
   "coils": 4,
   "rows": {
    "sets": {
-    "ms": 13.37863800017658,
-    "min": 9.349084999939805,
-    "max": 16.552133999994112,
+    "ms": 3.176192999490013,
+    "min": 2.8180430008433177,
+    "max": 3.6832349996984703,
     "MiB": 0.0,
-    "plan": "Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Mix @ FFT @ Ramp @ Ramp @ Ramp @ Coils: (3, 24, 24, 24) -> (3, 24, 24, 24) on cpu [x86-64-v4]: 8 kernels in sequence, FFTs by oneMKL (PyTorch's)",
-    "against_gridding": 0.0005522689898498356,
+    "card_MiB": 289.3984375,
+    "plan": "Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils + Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils: (24, 24, 24) -> (24, 24, 24) on cpu [x86-64-v4]: 8 kernels in sequence, FFTs by oneMKL (PyTorch's)",
+    "against_gridding": 0.0003369970654603094,
     "against_sets": 0.0
    },
-   "lines": {
-    "ms": 5.885965999823384,
-    "min": 5.704275999960373,
-    "max": 6.8233580000196525,
+   "sets~": {
+    "ms": 2.964454999528243,
+    "min": 2.723435000007157,
+    "max": 4.905396000140172,
     "MiB": 0.0,
-    "plan": "Coils.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ Coils: (3, 24, 24, 24) -> (3, 24, 24, 24) on cpu [x86-64-v4]: 1 fused kernel, FFTs by oneMKL (PyTorch's)",
-    "against_gridding": 0.0005522703868336976,
-    "against_sets": 2.138387316108492e-07
+    "card_MiB": 296.578125,
+    "plan": "8 sets streamed: Coils.H @ Ramp.H @ Ramp.H @ Ramp.H @ FFT.H @ Diagonal @ FFT @ Ramp @ Ramp @ Ramp @ Coils: (24, 24, 24) -> (24, 24, 24) on cpu [x86-64-v4]: 8 kernels in sequence, FFTs by oneMKL (PyTorch's)",
+    "against_gridding": 0.00033699694904498756,
+    "against_sets": 1.0994981636258672e-07
+   },
+   "lines": {
+    "ms": 1.1538160006239195,
+    "min": 1.07969399959984,
+    "max": 1.4178480005284655,
+    "MiB": 0.0,
+    "card_MiB": 298.69921875,
+    "plan": "Coils.H @ ZeroFill.H @ FFT.H @ Diagonal @ FFT @ ZeroFill @ Coils: (24, 24, 24) -> (24, 24, 24) on cpu [x86-64-v4]: 1 fused kernel, FFTs by oneMKL (PyTorch's)",
+    "against_gridding": 0.00033699869527481496,
+    "against_sets": 1.6615686604382063e-07
    },
    "bare": {
-    "ms": 3.8088120004431403,
-    "min": 3.709002000050532,
-    "max": 4.647367999950802
+    "ms": 1.176466000288201,
+    "min": 1.1265739994996693,
+    "max": 1.2874650001322152
    }
   }
  }
