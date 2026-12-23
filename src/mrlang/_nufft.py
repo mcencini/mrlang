@@ -761,7 +761,7 @@ class NUFFT(LinearOperator):
                 * scale
             ).contiguous()
             self._scale = None
-        self.max_batch = max_batch
+        self.max_batch, self.low_memory = max_batch, low_memory
         self._points = _Points(
             traj, self.spatial, tolerance, upsampling, max_batch, low_memory
         )
@@ -1880,17 +1880,39 @@ class NUFFT(LinearOperator):
         if not present or len(self.batch) != 1:
             return None
 
-        def build(n, take):
-            other = object.__new__(NUFFT)
-            other.__dict__.update(
-                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
-            )
-            other.batch = (n,)
-            other.ishape = (n, *self.ishape[1:])
-            other.oshape = (n, *self.oshape[1:])
-            return other
+        return True, self._slab
 
-        return True, build
+    def _slab(self, n: int, take) -> NUFFT:
+        """This transform of ``n`` entries along the first batch axis."""
+        other = object.__new__(NUFFT)
+        other.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        other.batch = (n, *self.batch[1:])
+        other.ishape = (n, *self.ishape[1:])
+        other.oshape = (n, *self.oshape[1:])
+        if "_stack_plane" in self.__dict__:  # its normal: the same coils
+            other._stack_plane = self._stack_plane._slab(n, take)
+        device = getattr(take, "device", None)
+        if device is not None and device != self.traj.device:
+            other._move(device)
+        return other
+
+    def _move(self, device: torch.device) -> None:
+        """Make this transform, a copy of another, one of its own on
+        ``device`` (a part on another card: ``_distributed``)."""
+        for name in ("traj", "weights", "basis"):
+            value = getattr(self, name)
+            if value is not None:
+                setattr(self, name, value.to(device))
+        self._points = _Points(
+            self.traj,
+            self.spatial,
+            self.tolerance,
+            self.upsampling,
+            self.max_batch,
+            self.low_memory,
+        )
 
     def release(self) -> None:
         """Free the plan cuFINUFFT keeps on the card (it is remade on the next use)."""

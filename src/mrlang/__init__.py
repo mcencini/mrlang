@@ -36,6 +36,7 @@ from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
+from ._distributed import distribute
 from ._encodings import FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._joint import JointCoils, LookLocker, SmoothMaps
@@ -85,6 +86,7 @@ __all__ = [
     "Sense",
     "FieldCorrected",
     "Circulant",
+    "distribute",
     "priors",
     "nets",
     "Denoiser",
