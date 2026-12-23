@@ -1103,7 +1103,7 @@ class NUFFT(LinearOperator):
         # is no more than the streamed sets hold, or is free within the
         # budget (which leaves the headroom alone).
         rank = 1 if self.basis is None else int(self.basis.shape[0])
-        real = self.basis is None or not self.basis.is_complex()
+        real = self.basis is None or _basis_is_real(self.basis)
         s = _stream._SETTINGS.get()
         budget = s.budget
         if budget is None:
@@ -1116,7 +1116,7 @@ class NUFFT(LinearOperator):
             self.toeplitz is True
             and self.traj.device.type == "cpu"
             and len(self.spatial) == 3
-            and self.basis is None
+            and not getattr(self, "_sets_only", False)
             and not any(self._whole_axes())
             and self._stream_sets is None
             and cpu_lines() is not None

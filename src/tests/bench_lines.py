@@ -222,10 +222,17 @@ for shape in sizes:
             nufft._stream_pairs = how == "pairs~"
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            with HighWater() as water:
+            # Two marks: making the operator (the function from the
+            # samples, cuFINUFFT's plans), and applying it once that is
+            # over and PyTorch's cache has been handed back.
+            with HighWater() as made:
                 N = E.N
                 _runtime.LINE_CALLS.update(fused=0, plain=0)
                 answers[how] = N(x)
+                settle()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            with HighWater() as water:
                 for _ in range(3):
                     N(x)
                 settle()
@@ -236,6 +243,8 @@ for shape in sizes:
             rows[how]["MiB"] = peak(N, x)
             rows[how]["card_MiB"] = card_used()
             rows[how]["high_water_MiB"] = water.MiB
+            rows[how]["made_MiB"] = made.MiB
+            rows[how]["resident_MiB"] = water.base
             rows[how]["plan"] = first
             if how == "lines":
                 lines_op = N
@@ -347,7 +356,10 @@ for shape in sizes:
         )
         mem = f"{row['MiB']:8.1f} MiB" if "MiB" in row else ""
         if device.type == "cuda" and "high_water_MiB" in row:
-            mem += f" (high water +{row['high_water_MiB']:.0f} MiB)"
+            mem += (
+                f" (card: {row['resident_MiB']:.0f} MiB held before an application,"
+                f" +{row['high_water_MiB']:.0f} during; +{row['made_MiB']:.0f} while made)"
+            )
         elif "card_MiB" in row:
             where = "card" if device.type == "cuda" else "process peak"
             mem += f" ({where} {row['card_MiB']:.0f} MiB)"
