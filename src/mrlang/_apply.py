@@ -392,12 +392,78 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     return launch.attempt(x)
 
 
+def _leading(op: LinearOperator, x: torch.Tensor) -> tuple[int, ...] | None:
+    """The axes of ``x`` in front of the operator's own, or None when ``x``
+    does not end in the operator's input shape."""
+    own = len(op.ishape)
+    if x.ndim <= own or tuple(x.shape[x.ndim - own :]) != tuple(op.ishape):
+        return None
+    return tuple(x.shape[: x.ndim - own])
+
+
+class _Each(torch.autograd.Function):
+    """An operator over every entry of the leading axes of its input, as
+    PyTorch's own layers broadcast over a batch.  The entries run one after
+    the other through the kernels of one entry, each written straight into
+    its place in the answer: the working memory is that of one entry, and
+    what the planner chose for one entry (slabs, streams) holds for all."""
+
+    @staticmethod
+    def forward(ctx, x, op):
+        ctx.op = op
+        lead = _leading(op, x)
+        x = x.resolve_conj().resolve_neg()
+        dtype = (
+            torch.complex128
+            if x.dtype in (torch.complex128, torch.float64)
+            else torch.complex64
+        )
+        flat = x.reshape(-1, *op.ishape)
+        y = torch.empty((flat.shape[0], *op.oshape), dtype=dtype, device=x.device)
+        for i in range(flat.shape[0]):
+            into = y[i]
+            got = _attempt(op, flat[i])
+            if got is None:
+                got = _run(op, flat[i], out=into)
+            if got is not into:
+                into.copy_(got)
+        if "ready" not in op._kept:
+            plan = op._kept.get("plans", {}).get(torch.complex64, {}).get(x.device)
+            if plan is not None and plan.launch is not None:
+                whole = op.__dict__.get("_whole")
+                op._kept["ready"] = (
+                    plan.launch,
+                    None if whole else _stream.find_split(op),
+                )
+        return y.reshape(*lead, *op.oshape)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _Each.apply(grad, ctx.op.H), None
+
+    @staticmethod
+    def jvp(ctx, tangent, _):
+        return None if tangent is None else _Each.apply(tangent, ctx.op)
+
+
+def _each(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
+    if live(op) and torch.is_grad_enabled():
+        # Weights that are being differentiated: every entry is recorded.
+        lead = _leading(op, x)
+        flat = x.reshape(-1, *op.ishape)
+        y = torch.stack([apply_live(op, flat[i]) for i in range(flat.shape[0])])
+        return y.reshape(*lead, *op.oshape)
+    return _Each.apply(x, op)
+
+
 def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     y = _attempt(op, x)
     if y is not None:
         return y
     if tuple(x.shape) != tuple(op.ishape):
-        raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
+        if _leading(op, x) is None:
+            raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
+        return _each(op, x)
     ready = "ready" in op._kept
     alive = not ready and live(op)
     if alive and torch.is_grad_enabled():
