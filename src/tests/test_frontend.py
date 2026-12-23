@@ -2540,3 +2540,23 @@ def test_items_and_a_subspace_under_one_mask(spatial, order, monkeypatch):
     default = mr.Sense(maps, mask=mask, basis=bases)
     blocks = any(hasattr(f, "terms") for f in default._factors())
     assert blocks == (len(spatial) == 3)
+
+
+@pytest.mark.parametrize("spatial", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("kind", ["real", "complex"])
+def test_generated_line_kernels_for_a_matrix_per_item(spatial, kind, tmp_path):
+    """Items between the coefficients and the grid: the normal of a mask
+    over items and frames with a basis, whose matrix is per item."""
+    g = torch.Generator().manual_seed(10)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    B = torch.randn(
+        2, 5, dtype=torch.complex64 if kind == "complex" else torch.float32, generator=g
+    )
+    mask = (torch.rand(5, 4, *spatial, generator=g) < 0.4).float()
+    image = (2, 4, *spatial)
+    op = mr.Sense(maps, image, mask=mask, basis=B).N
+    assert [type(f).__name__ for f in op._factors()][2] == "Mix"
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)

@@ -190,7 +190,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
       return;
     bool items = image == d + (rows ? 1 : 0) + 1;
-    if (rows && mix.getAxis() != rank - d - 1)
+    // The items lie in front of the coefficients, or between them and the
+    // grid: then the matrix has an axis for them, a matrix per item.
+    bool inside = rows && items && mix.getAxis() == rank - d - 2;
+    if (rows && !inside && mix.getAxis() != rank - d - 1)
       return;
     unsigned lead = rank - d;
 
@@ -261,7 +264,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         if (at < 0 || cast<RankedTensorType>(places.getType()).getRank() != d)
           return;
       }
-      if (arg < 0 || wtype.getRank() != (at < 0 ? d + 1 : 2))
+      if (inside && at >= 0)
+        return;
+      if (arg < 0 || wtype.getRank() != (at >= 0 ? 2 : inside ? d + 2 : d + 1))
         return;
       K.arg = arg;
       K.rank = wtype.getRank();
@@ -351,6 +356,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       once(K);
     if (at >= 0)
       os << "\tconst int* at;\n\tsize_t kept;\n";
+    if (inside)
+      os << "\tsize_t entry;\n";
     os << "};\n\n";
 
     // The place in a weight that does not vary along every transformed
@@ -500,7 +507,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\treturn pass_mixed(r.buf[" << inner << "], lines, " << nx
          << ", r.count, r.apart, " << last << ", outer, Mid{ r, "
          << (at >= 0 ? std::string("r.kept")
-                     : "lines * r.P[" + std::to_string(d - 1) + "]")
+             : inside ? std::string("r.entry")
+                      : "lines * r.P[" + std::to_string(d - 1) + "]")
          << " }, s);\n}\n\n";
     else
       os << "\treturn pass_inner(r.buf[" << inner << "], lines, " << nx << ", "
@@ -545,9 +553,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tconst size_t A = (size_t)r.P[0] * r.n[1] * r.n[2];\n"
        << "\tconst size_t B = " << (d == 3 ? "(size_t)r.P[0] * r.P[1] * r.n[2]" : "A") << ";\n"
        << "\tconst size_t coils = " << (coils ? "(size_t)" + small[0] : std::string("1")) << ";\n"
-       << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - 1] : std::string("1")) << ";\n"
+       << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - (inside ? 2 : 1)] : std::string("1")) << ";\n"
        << "\tconst size_t items = "
-       << (items ? "(size_t)" + small[coils ? 1 : 0] : std::string("1")) << ";\n"
+       << (items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
        << "\tcudaStream_t s = stream();\n\n";
     // The kernels index a weight by the place in the grid: its axes along
     // the transformed ones must be whole (not of size one, broadcast).
@@ -593,7 +601,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       for (unsigned k = 0; k < before; ++k) {
         unsigned axis = lead - before + k; // of the data
         bool isCoil = coils && axis == 0;
-        bool isItem = items && axis == (coils ? 1u : 0u);
+        bool isItem = items && axis == (inside ? lead - 1 : coils ? 1u : 0u);
         if (!isCoil && !isItem && !perRow)
           continue;
         os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
@@ -604,7 +612,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "\tbool ok = true;\n\n\tfor (size_t f = 0; ok && (f < items); f++)\n"
        << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.src = src + (f * count + b) * V;\n"
+       << "\t\t\tr.src = src + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
@@ -628,10 +636,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     });
     if (rows)
       os << "\t\t\tr.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg
-         << " + o" << K.arg << ";\n";
+         << " + o" << K.arg
+         << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string())
+         << ";\n";
+    if (inside)
+      os << "\t\t\tr.entry = (size_t)t" << K.arg << "_0;\n";
     os << "\t\t\tok = mid(r, s);\n\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.dst = dst + (f * count + b) * V;\n"
+       << "\t\t\tr.dst = dst + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {
