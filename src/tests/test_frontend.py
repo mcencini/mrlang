@@ -3446,7 +3446,7 @@ def test_coil_transform_with_a_basis_on_a_card(coils):
     A = mr.Sense(maps, traj=traj, **given, **settings)
     given = {k: v.cuda() for k, v in given.items()}
     B = mr.Sense(maps.cuda(), traj=traj.cuda(), **given, **settings)
-    assert "coil maps and weights fused" in B.H.plan()
+    assert "coil maps and weights fused" in B.H.plan("cuda")
     x = torch.randn(A.ishape, dtype=torch.complex64)
     y = torch.randn(A.oshape, dtype=torch.complex64)
     assert (B(x.cuda()).cpu() - A(x)).norm() < 1e-4 * A(x).norm()
