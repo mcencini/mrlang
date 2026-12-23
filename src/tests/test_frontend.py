@@ -1956,6 +1956,14 @@ def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
         assert "1 fused kernel" in E.N.plan(device)
 
 
+def _loadable() -> list[str]:
+    """What a library a test compiles needs for ctypes to load it: on Windows
+    MinGW's runtime DLLs are not on its path, so they go inside."""
+    import sys
+
+    return ["-static"] if sys.platform == "win32" else []
+
+
 def _host_line_kernel(op, tmp_path, define=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
@@ -1984,6 +1992,7 @@ def _host_line_kernel(op, tmp_path, define=()):
     lib = tmp_path / "k.so"
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{lines}", "-x", "c++"]
     flags += [f"-D{name}" for name in define]
+    flags += _loadable()
     subprocess.run(
         [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
         check=True,
@@ -2009,6 +2018,7 @@ def test_line_transform_against_numpy(lines, tmp_path):
     source = root / "runtime" / "cuda" / "lines"
     lib = tmp_path / "t.so"
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{source}", "-x", "c++"]
+    flags += _loadable()
     driver = pathlib.Path(__file__).with_name("line_transform_driver.cpp")
     subprocess.run(
         [cxx, *flags, str(driver), str(source / "support.cu"), "-o", str(lib)],
