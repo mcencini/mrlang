@@ -616,7 +616,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # call adds into the answer.  A40, 192^3, rank 4, 4 coils, four
         # units: 115 ms and 2006 MiB whole against 136 ms and 2438 MiB a
         # coil at a time.
-        slab, why = split.count, "one line kernel walks the entries itself"
+        slab, why = split.count, _WALKS
     elif each * split.count <= budget and (
         device.type != "cuda" or per * split.count <= WHOLE_UP_TO
     ):
@@ -638,8 +638,11 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         while split.count % slab:
             slab -= 1
     slabs = -(-split.count // slab)
+    working = each * slab
+    if why == _WALKS:
+        working = _line_volumes(split)
     c = Choice(
-        device, slab, slabs, streams, host, input_on_host, each * slab, budget, free,
+        device, slab, slabs, streams, host, input_on_host, working, budget, free,
         s.headroom, why, state,
     )  # fmt: skip
     if solve is not None:
@@ -647,6 +650,26 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     else:
         split.cache[kept_key] = (now, c)
     return c
+
+
+_WALKS = "one line kernel walks the entries itself"
+
+
+def _line_volumes(split: Split) -> int:
+    """Bytes the generated line kernel of a zero-filled convolution keeps
+    between its passes, whatever the number of entries: the volume after
+    the pass along the first axis and, in 3-D, a quarter of the one after
+    the second (lines.cuh, ``slabs()``), as ``_cost.shared`` counts them."""
+    ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
+    fill = next(f for f in ops if getattr(f, "corner", False))
+    small, big = fill.ishape, fill.oshape
+    ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
+    lead = math.prod(big[1 : len(big) - ndim])
+    n, long = small[len(small) - ndim :], big[len(big) - ndim :]
+    held = long[0] * math.prod(n[1:])
+    if ndim == 3:
+        held += long[0] * long[1] * n[2] // 4
+    return 8 * lead * held
 
 
 def _walks(split: Split, device, host, input_on_host: bool) -> bool:

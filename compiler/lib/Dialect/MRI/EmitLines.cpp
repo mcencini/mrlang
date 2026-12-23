@@ -103,6 +103,7 @@ int argumentOf(Value v) {
 struct Stage {
   mutable FFTOp fft;
   SmallVector<Factor> after;
+  bool back = false; // the transform's adjoint
 };
 
 struct Plan {
@@ -154,7 +155,7 @@ struct Plan {
     some(found.store, store);
     some(found.tail, tail);
     for (const rules::Stage &st : found.stages) {
-      stages.push_back({cast<FFTOp>(factors[st.fft].op), {}});
+      stages.push_back({cast<FFTOp>(factors[st.fft].op), {}, factors[st.fft].adjoint});
       some(st.after, stages.back().after);
     }
     if (found.resize >= 0)
@@ -273,8 +274,6 @@ void emitSignature(raw_ostream &os, func::FuncOp fn) {
 /// may be made on the way in or summed on the way out.
 /// Returns false, having written nothing, for a product that is not that.
 bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef output) {
-  bool adjoint = plan.lines == Plan::Inverse;
-  bool fwd = !adjoint;
   FFTOp first = plan.stages.front().fft;
   unsigned rank = first.getType().getCodomain().getRank();
 
@@ -295,13 +294,11 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   if (inRank < d || inRank > rank || outRank < d || outRank > rank)
     return false;
   bool coilsIn = inRank == d + 1, coilsOut = outRank == d + 1;
-  if (plan.resize && plan.crop)
-    return false;
-
   // The passes, in the order they are taken.
   struct Pass {
     unsigned axis;
     bool centred;
+    bool fwd;
     ArrayRef<Factor> after;
   };
   SmallVector<Pass> passes;
@@ -309,7 +306,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     SmallVector<int64_t> axes(st.fft.getAxes().begin(), st.fft.getAxes().end());
     llvm::sort(axes);
     for (int64_t a : axes)
-      passes.push_back({static_cast<unsigned>(a - lead), st.fft.getCentered(), {}});
+      passes.push_back({static_cast<unsigned>(a - lead), st.fft.getCentered(), !st.back, {}});
     passes.back().after = st.after;
   }
 
@@ -364,6 +361,19 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
       if (p.rank == rank)
         coilCount = "(size_t)z" + std::to_string(p.arg) + "_0";
     if (coilCount.empty())
+      return false;
+  }
+
+  // Zero-filled and cropped again: the block is neither the input nor the
+  // output, and its sizes are read off a weight between the passes that
+  // covers every axis.
+  const Pointwise *between = nullptr;
+  if (plan.resize && plan.crop) {
+    for (auto &a : A)
+      for (const Pointwise &p : a)
+        if (!between && llvm::all_of(ArrayRef<int>(p.along, d), [](int x) { return x >= 0; }))
+          between = &p;
+    if (!between)
       return false;
   }
 
@@ -476,7 +486,12 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   unsigned smallRank = resized ? inRank : outRank;
   for (unsigned i = 0; i < 3; ++i) {
     if (i < d) {
-      os << "\tr.n[" << i << "] = (size_t)z" << big << "_" << bigRank - d + i << ";\n";
+      if (between)
+        os << "\tr.n[" << i << "] = (size_t)z" << between->arg << "_" << between->along[i] << ";\n"
+           << "\tif ((size_t)z" << out << "_" << outRank - d + i << " != (size_t)z" << in << "_" << inRank - d + i
+           << ")\n\t\treturn 1;\n";
+      else
+        os << "\tr.n[" << i << "] = (size_t)z" << big << "_" << bigRank - d + i << ";\n";
       if (resized || cropped)
         os << "\tr.m[" << i << "] = (size_t)z" << small << "_" << smallRank - d + i << ";\n";
       else
@@ -544,13 +559,14 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
       os << " + ((1 == z" << p.arg << "_0) ? 0 : c) * t" << p.arg << "_0";
     os << ";\n";
   });
-  const char *dir = fwd ? "true" : "false";
-  const char *gather = fwd ? "0" : "1", *scatter = fwd ? "1" : "0";
   std::string nx = "r.n[" + std::to_string(d - 1) + "]";
   os << "\n";
   for (size_t i = 0; i < passes.size(); ++i) {
     unsigned a = passes[i].axis;
     const char *centred = passes[i].centred ? "1" : "0";
+    const bool fwd = passes[i].fwd;
+    const char *dir = fwd ? "true" : "false";
+    const char *gather = fwd ? "0" : "1", *scatter = fwd ? "1" : "0";
     std::string op = "P" + std::to_string(i) + "{ r }";
     if (a == d - 1) {
       os << "\t\tok = ok && pass_row(V / " << nx << ", r.len[" << a << "], " << op << ", s, " << dir << ", "

@@ -77,7 +77,8 @@ def test_what_the_rules_refuse():
     assert parts(F @ F) is None  # the same axes twice
     ax0, ax1 = mr.FFT(shape, axes=(0,)), mr.FFT(shape, axes=(1,))
     assert parts(ax0 @ w @ ax1) == ("forward", ["transform", "store", "transform"])
-    assert parts(ax0.H @ ax1) is None  # directions that differ
+    # Directions that differ: a chain that turns, a stage for each.
+    assert _rules.passes(ax0.H @ ax1).stages == 2
 
 
 def labels(f):

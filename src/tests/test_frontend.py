@@ -3090,6 +3090,40 @@ def test_generated_line_kernels_for_wave_encoding(encodes, masked, tmp_path):
         assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("encodes", [(8, 12), (16,)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_generated_line_kernels_for_the_wave_normal(encodes, masked, tmp_path):
+    """The wave encoding's normal as one chain of line passes that turns:
+    zero-fill and coil maps in the first load, readout, the wave's phase,
+    phase encodes, the mask, and the same back, the crop and the coil sum
+    in the last store.  The block is neither the image nor the answer: its
+    sizes are read off the point-spread function.  Against the plain way."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(29)
+    readout, image = 24, 16
+    maps = torch.randn(3, *encodes, image, dtype=torch.complex64, generator=g)
+    psf = mr.wave_psf(readout, encodes, 4.0, 18000.0, 3, 2.0, 0.1)
+    mask = None
+    if masked:
+        mask = (torch.rand(encodes, generator=g) < 0.6).float()[..., None]
+        mask = mask.expand(*encodes, readout).contiguous()
+    N = mr.Wave(maps, readout, psf, mask=mask).N
+    made = _host_line_kernel(N, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
+    y = torch.empty(N.oshape, dtype=torch.complex64)
+    args = []
+    for w in map(resolved, weights):
+        args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    want = N(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
 @pytest.mark.parametrize("axes", [(2,), (1,), (0, 2), (0,)])
 def test_generated_line_kernels_along_some_axes(axes, tmp_path):
     """A transform along some axes of a volume only, forward and adjoint."""
@@ -3379,6 +3413,20 @@ def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
         assert A._units_for(fake) == 3
 
 
+def test_the_line_libraries_are_here():
+    """Both card libraries of line kernels ship (they load without a card),
+    and the one with cuFFTDx is tried first."""
+    import pathlib
+
+    from mrlang import _runtime
+
+    kernels = pathlib.Path(_runtime.__file__).parent / "_kernels"
+    if not (kernels / "lines_cuda.so").is_file():
+        pytest.skip("no card libraries in this build")
+    assert (kernels / "lines_fast_cuda.so").is_file()
+    assert _runtime.line_libraries() == [_runtime.fast_lines(), _runtime.lines()]
+
+
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("complex_basis", [False, True])
 @pytest.mark.parametrize("coils", [1, 3])
@@ -3441,20 +3489,6 @@ def test_coil_transform_with_a_basis_on_a_card(coils):
     y = torch.randn(A.oshape, dtype=torch.complex64)
     assert (B(x.cuda()).cpu() - A(x)).norm() < 1e-4 * A(x).norm()
     assert (B.H(y.cuda()).cpu() - A.H(y)).norm() < 1e-4 * A.H(y).norm()
-
-
-def test_the_line_libraries_are_here():
-    """Both card libraries of line kernels ship (they load without a card),
-    and the one with cuFFTDx is tried first."""
-    import pathlib
-
-    from mrlang import _runtime
-
-    kernels = pathlib.Path(_runtime.__file__).parent / "_kernels"
-    if not (kernels / "lines_cuda.so").is_file():
-        pytest.skip("no card libraries in this build")
-    assert (kernels / "lines_fast_cuda.so").is_file()
-    assert _runtime.line_libraries() == [_runtime.fast_lines(), _runtime.lines()]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
