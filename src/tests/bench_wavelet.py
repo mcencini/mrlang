@@ -11,6 +11,7 @@ import time
 
 import mrlang as mr
 import torch
+from card_memory import peaks
 from mrlang._wavelet import AnyWavelet
 
 DEVICE = sys.argv[1] if len(sys.argv) > 1 else "cpu"
@@ -50,4 +51,7 @@ for shape, axes in (
             *(f"{t:7.2f}" for t in new),
             " |",
             *(f"{t:7.2f}" for t in old),
+            peaks(lambda: W(x), DEVICE),
+            " |",
+            peaks(lambda: P(x), DEVICE),
         )

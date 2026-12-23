@@ -131,6 +131,7 @@ class Program:
         self.pool, self.device = pool, pool.device
         self.steps: list[Step] = []
         self.calls: dict[int, Callable] = {}  # the host's steps, by number
+        self.direct: set[int] = set()  # those that are given their output
         self.why: list[str] = []  # there are any
         self._kept: list = [op]  # what the steps point into
         if isinstance(op, LinearOperator):
@@ -212,22 +213,24 @@ class Program:
         op = step.op
         words, slot = step.words(self.device)
         if len(words) > MAX_ARGS:
-            self._host(
-                lambda v: _apply._run(op, v), x, y, f"{op!r} takes too many arrays"
-            )
+            self._through(op, x, y, "takes too many arrays")
             return
         if not isinstance(step.fn, ctypes._CFuncPtr):
             # A kernel behind a Python wrapper (the line kernels set their
             # stream and hand over to the plain kernel for a length they
             # do not take): it has no address to call from the loop.
-            self._host(
-                lambda v: _apply._run(op, v), x, y, f"{op!r} is called through Python"
-            )
+            self._through(op, x, y, "is called through Python")
             return
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, step]
         fn = ctypes.cast(step.fn, ctypes.c_void_p)
         self.steps.append(Step(fn, packed, 0.0, 0, KERNEL, len(words), slot, x, y, 0))
+
+    def _through(self, op: LinearOperator, x: int, y: int, why: str) -> None:
+        """A kernel the host starts, writing where the loop wants its result:
+        no array of its own, and no copy."""
+        self.direct.add(len(self.steps))
+        self._host(lambda v, out: _apply._run(op, v, out), x, y, f"{op!r} {why}")
 
     def _host(self, call: Callable, x: int, y: int, why: str) -> None:
         self.why.append(why)
@@ -258,15 +261,17 @@ class Program:
     def struct(self) -> _Program:
         """The C view, valid as long as this object is.  Made once all the
         programs of the pool are."""
-        calls, pool = self.calls, self.pool
+        calls, direct, pool = self.calls, self.direct, self.pool
 
         # Not a method: a callback that refers to its owner is a cycle, and the
         # arrays of the solve would wait for Python's garbage collector.
         def host(_context, step: int, x: int, y: int) -> int:
             def call() -> None:
-                out = calls[step](pool.buffers[x])
-                if out is not pool.buffers[y]:
-                    pool.buffers[y].copy_(out)
+                to = pool.buffers[y]
+                give = (to,) if step in direct else ()
+                out = calls[step](pool.buffers[x], *give)
+                if out is not to:
+                    to.copy_(out)
 
             return pool.guard(call)
 

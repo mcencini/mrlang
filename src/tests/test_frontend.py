@@ -3332,3 +3332,44 @@ def test_function_at_the_operators_tolerance_leaves_the_reconstruction():
     tight = solve((1e-6, 2.0), 1e-3)
     default = solve((None, None), 1e-3)
     assert rel(default, exact) < 1.5 * rel(tight, exact) + 1e-3
+
+
+def test_a_tighter_operator_keeps_its_function_at_the_defaults():
+    """The function is no tighter than the defaults unless asked: twice
+    the time for nothing otherwise (solver thread's sweep, 2026-12-23)."""
+    from mrlang import _nufft
+
+    traj = (torch.rand(100, 3) - 0.5) * 8
+    was = _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING
+    _nufft.PSF_TOLERANCE = _nufft.PSF_UPSAMPLING = None
+    try:
+        tight = mr.NUFFT(traj, (8, 8, 8), tolerance=1e-5, upsampling=2.0)
+        assert _nufft._psf_settings(tight) == (1e-3, 1.25)
+        loose = mr.NUFFT(traj, (8, 8, 8), tolerance=1e-2)
+        assert _nufft._psf_settings(loose) == (1e-2, 1.25)
+        asked = mr.NUFFT(traj, (8, 8, 8), psf_tolerance=1e-5)
+        assert _nufft._psf_settings(asked) == (1e-5, 2.0)  # not 1.25 below 1e-4
+        assert _nufft._psf_settings(tight, True) == (1e-6, 2.0)  # the octet's
+    finally:
+        _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = was
+
+
+def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
+    """``toeplitz="lines"`` under a budget its function does not fit takes
+    units by parity until it does."""
+    from mrlang import _stream
+
+    traj = (torch.rand(4, 200, 3) - 0.5) * 16
+    basis = torch.randn(2, 4)
+    A = mr.NUFFT(traj, (2, 16, 16, 16), basis=basis, toeplitz="lines")
+    cpu = torch.device("cpu")
+    assert A._units_for(cpu) == 0
+    # As on a card: the count is the same arithmetic.
+    fake = type("D", (), {"type": "cuda"})()
+    monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 40)
+    with mr.memory(budget=1 << 30):
+        assert A._units_for(fake) == 0
+    with mr.memory(budget=1200 << 10):
+        assert A._units_for(fake) == 1
+    with mr.memory(budget=1 << 10):
+        assert A._units_for(fake) == 3

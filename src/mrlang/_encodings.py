@@ -546,6 +546,8 @@ def Segmented(  # noqa: N802
                 toeplitz=T.toeplitz,
                 tolerance=T.tolerance,
                 upsampling=T.upsampling,
+                psf_tolerance=T.psf_tolerance,
+                psf_upsampling=T.psf_upsampling,
                 max_batch=T.max_batch,
                 basis=b.to(T.traj.device),
                 storage=T.storage,

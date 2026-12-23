@@ -190,7 +190,8 @@ def _folds(nufft, lengths, whole=None) -> int:
     """The number of axes (the first of ``lengths``) whose two parities are
     gridded apart when a Toeplitz function is made: the fewest for which
     the plan's fine grid, twice the grid per axis at the function's
-    stays within a quarter of the memory budget.  A fold doubles the
+    stays within a sixteenth of the memory budget, and all of them
+    where the samples are no more than the voxels.  A fold doubles the
     griddings, which is what the time goes into where samples are many
     (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three
     folds), so none is taken that memory does not ask for.  ``FOLDS``
@@ -208,8 +209,15 @@ def _folds(nufft, lengths, whole=None) -> int:
     fine = 8 * math.prod(int(up * n) for n in lengths)
     for n, w in zip(nufft.spatial, whole or (), strict=False):
         fine *= 2 * n if w else 1
+    # With no more samples than voxels the griddings are the smaller part
+    # and folding is free: A40, 192^3, rank 4, 0.2 samples a voxel: 1.87 s
+    # and a peak of 3464 MiB unfolded, 2.01 s and 1285 MiB with three
+    # folds.  bartorch always makes its sets at the image's size.
+    samples = nufft.traj.numel() // nufft.traj.shape[-1]
+    if samples <= math.prod(nufft.spatial):
+        return len(lengths)
     folds = 0
-    while folds < len(lengths) and fine > budget // 4:
+    while folds < len(lengths) and fine > budget // 16:
         fine //= 2
         folds += 1
     return folds
@@ -275,7 +283,7 @@ class _Crossing:
             two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(SLOTS if two and len(host) > 1 else 1)
+                for _ in range(_slots(host, device) if two and len(host) > 1 else 1)
             ]
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
@@ -457,10 +465,27 @@ _FUNCTIONS: dict = {}
 #: Each frequency set made at the image's size (bartorch psf_decomposed);
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
-#: Slots a streamed function crosses through.  One, as bartorch (its second
-#: cost 6 % of the memory for 6 % of the time, d44b5d3c5); 2 overlaps every
-#: crossing with the unit before.
-SLOTS = 1
+#: Slots a streamed function crosses through; None: two while a slot is
+#: within a sixteenth of the budget, else one.  bartorch has one (its second
+#: cost 6 % of the memory for 6 % of the time there, d44b5d3c5); on the A40
+#: at rank 4 one slot was 17 % slower at 192^3 and 40 % at 256^3 for 14 to
+#: 16 % of the memory, since every crossing then waits for the unit before.
+SLOTS = None
+
+
+def _slots(host: torch.Tensor, device: torch.device) -> int:
+    if SLOTS is not None:
+        return SLOTS
+    from . import _stream
+
+    s = _stream._SETTINGS.get()
+    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+    if s.budget is not None:
+        budget = min(budget, s.budget)
+    slot = host[0].numel() * host.element_size()
+    return 2 if slot <= budget // 16 else 1
+
+
 #: The number of axes folded while a function is made; None: from memory.
 FOLDS = None
 #: The plan a function is made with; None: the operator's own tolerance
@@ -475,7 +500,22 @@ PSF_UPSAMPLING = None
 
 
 def _psf_settings(nufft, tight: bool = False) -> tuple[float, float]:
-    tolerance, upsampling = nufft.tolerance, nufft.upsampling
+    # No tighter than the defaults unless asked: a function at 1e-6 against
+    # 1e-3 costs twice the time (solver thread, 128^3, rank 4: 17.2 s against
+    # 9.2 s) for an image error of 2e-5 against 6e-5.  A looser operator's
+    # is followed (bartorch ``psf_conf``).
+    tolerance = max(nufft.tolerance, TOLERANCE)
+    upsampling = nufft.upsampling if nufft.tolerance >= TOLERANCE else UPSAMPLING
+    asked = getattr(nufft, "psf_tolerance", None), getattr(
+        nufft, "psf_upsampling", None
+    )
+    if asked[0] is not None:
+        tolerance = asked[0]
+    if asked[1] is not None:
+        upsampling = asked[1]
+    elif tolerance < 1e-4:
+        # At 1.25 the error grows again below 1e-4 (8e-3 at 1e-5).
+        upsampling = 2.0
     if tight:
         tolerance, upsampling = min(tolerance, 1e-6), 2.0
     if upsampling <= 1.0:
@@ -517,6 +557,10 @@ class NUFFT(LinearOperator):
         Applied on the forward and conjugated on the adjoint.
     toeplitz : bool
         Apply ``A.N`` (and ``A.H @ A`` inside a product) without gridding.
+    psf_tolerance, psf_upsampling : float, optional
+        The settings the Toeplitz function is made with: the defaults
+        (1e-3, 1.25) unless the operator's are looser; a tighter operator
+        does not tighten its function unless asked here.
     tolerance, upsampling : float
         FINUFFT's requested accuracy and oversampling of its fine grid
         (cuFINUFFT supports 1.25 and 2).
@@ -556,6 +600,8 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
         compress: bool | None = None,
+        psf_tolerance: float | None = None,
+        psf_upsampling: float | None = None,
     ) -> None:
         if toeplitz not in (True, False, "sets", "grid", "pairs", "octet", "lines"):
             raise ValueError(
@@ -623,6 +669,7 @@ class NUFFT(LinearOperator):
         #: of four and of two sets whose shared axes are zero-filled.
         self._splits = 0
         self.tolerance, self.upsampling = tolerance, upsampling
+        self.psf_tolerance, self.psf_upsampling = psf_tolerance, psf_upsampling
         self.adjoint = False
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
         if weights is None:
@@ -723,6 +770,18 @@ class NUFFT(LinearOperator):
         except AttributeError:
             pass
 
+    def _narrow(self, places: int):
+        """The type a real function across coefficients is kept in on a
+        card: bfloat16 unless asked, as bartorch keeps its sets (``to_bf16``
+        in src/csrc/substitute/nufft_finufft.c), once it is large enough to
+        matter.  The x pass reads the function once for every coil, so it
+        is half of that traffic too."""
+        if self.storage is not None or self.basis is None:
+            return self.storage
+        count = self.basis.shape[0]
+        large = 4 * places * count * (count + 1) // 2 > (16 << 20)
+        return torch.bfloat16 if large and self.traj.device.type == "cuda" else None
+
     def _samples_key(self):
         """What the function is made from, or None where it is not shared
         (samples or weights that are being differentiated)."""
@@ -738,6 +797,7 @@ class NUFFT(LinearOperator):
             self.toeplitz,
             self.tolerance,
             self.upsampling,
+            *_psf_settings(self),
             self.storage,
             self.compress,
             self._stream_sets,
@@ -1369,6 +1429,35 @@ class NUFFT(LinearOperator):
             budget = min(budget, settings.budget)
         return coil > budget // 10
 
+    def _units_for(self, device: torch.device) -> int:
+        """The fewest axes taken by parity for which what the zero-filled
+        convolution holds on a card for one coil stays within half of the
+        memory budget: none is every set at once, each one more halves the
+        function on the card (its units cross from host memory through the
+        slots) and the volumes between the passes.  A schedule asked for by
+        name is still held to the budget (A40, 256^3, rank 4: ``lines``
+        took 10.7 GiB under a budget of 8)."""
+        if device.type != "cuda":
+            return 0
+        from . import _cost, _stream
+
+        s = _stream._SETTINGS.get()
+        budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+        if s.budget is not None:
+            budget = min(budget, s.budget)
+        ndim = len(self.spatial)
+        rank = 1 if self.basis is None else self.basis.shape[0]
+        real = self.basis is None or _basis_is_real(self.basis)
+        narrow = self._narrow(math.prod(2 * n for n in self.spatial))
+        each = 2 if narrow == torch.bfloat16 else _cost.REAL
+        held = _cost.shared(self.spatial, rank, real, each)
+        splits = 0
+        while held > budget // 2 and splits < ndim:
+            splits += 1
+            unit = 2 ** (ndim - splits)
+            held = _cost.streamed(self.spatial, rank, real, each, unit=unit)
+        return splits
+
     def _zero_filled(self, psf_points, energy, big, whole) -> LinearOperator:
         """The normal as one convolution: the image zero-filled along each
         axis to a length of at least twice its own less one, transformed,
@@ -1389,7 +1478,7 @@ class NUFFT(LinearOperator):
         # Axes split by parity are transformed at twice their length
         # exactly, so that every second frequency is a transform at the
         # image's own length.
-        splits = min(int(self._splits), ndim)
+        splits = max(min(int(self._splits), ndim), self._units_for(device))
         long = tuple(
             2 * n if a < splits else p
             for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
@@ -1455,7 +1544,7 @@ class NUFFT(LinearOperator):
                 T,
                 full,
                 axis=lead - 1,
-                storage=self.storage if real else None,
+                storage=self._narrow(math.prod(full[lead:])) if real else None,
                 packed=True,
             )
         middle._why = (
@@ -1534,7 +1623,7 @@ class NUFFT(LinearOperator):
         full = (*self.ishape[:lead], *size)
         every = list(itertools.product((0, 1), repeat=splits))
         real = self.basis is None or _basis_is_real(self.basis)
-        kept = self.storage if real else None
+        kept = self._narrow(math.prod(size)) if real else None
         if self.basis is None:
             entries, pairs = (), [None]
         else:

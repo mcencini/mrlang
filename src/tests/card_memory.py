@@ -1,0 +1,47 @@
+"""Peak card memory of a call, for the benchmarks."""
+
+import threading
+
+import torch
+from mrlang import _runtime
+
+
+def peak(f) -> tuple[float, float]:
+    """MiB that ``f()`` adds at its highest: what PyTorch counts, and what is
+    gone from the card, which takes in what PyTorch does not count (FFT plans,
+    kernels and their temporaries, NUFFT handles).  The second is read from
+    the driver over and over in a thread while ``f`` runs, so a very short
+    peak can be missed, and it holds for a card nobody else uses."""
+    torch.cuda.synchronize()
+    _runtime.release_scratch("cuda")  # kept between calls, but taken by this one
+    torch.cuda.empty_cache()
+    start = torch.cuda.memory_allocated()
+    free = torch.cuda.mem_get_info()[0]
+    torch.cuda.reset_peak_memory_stats()
+    lowest, done = [free], threading.Event()
+
+    def watch():
+        while not done.is_set():
+            lowest[0] = min(lowest[0], torch.cuda.mem_get_info()[0])
+            done.wait(1e-4)
+
+    thread = threading.Thread(target=watch)
+    thread.start()
+    try:
+        f()
+        torch.cuda.synchronize()
+    finally:
+        done.set()
+        thread.join()
+    lowest[0] = min(lowest[0], torch.cuda.mem_get_info()[0])
+    counted = torch.cuda.max_memory_allocated() - start
+    return counted / 2**20, (free - lowest[0]) / 2**20
+
+
+def peaks(f, device: str) -> str:
+    """The same as text for a line of a table; nothing on the CPU."""
+    if device != "cuda":
+        return ""
+    f()  # kernels are loaded once, for the life of the process
+    counted, taken = peak(f)
+    return f"  peak {counted:.1f} MiB (card {taken:.1f})"

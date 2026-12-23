@@ -41,6 +41,13 @@ struct __nv_bfloat16 { uint16_t bits; };
 inline int cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { memset(p, v, n); return 0; }
 #endif
 
+/* A loop of constant count, unrolled on the card. */
+#ifdef __CUDACC__
+#define MRLANG_UNROLL _Pragma("unroll")
+#else
+#define MRLANG_UNROLL
+#endif
+
 namespace mrlang_lines {
 
 MRLANG_DEVICE float widen(float w) { return w; }
@@ -714,6 +721,117 @@ __global__ void __launch_bounds__(RF::max_threads_per_block) inner(cplx* B, size
 	}
 }
 
+/* The innermost pass with a matrix across the coefficients: bartorch's
+ * `fused` (src/csrc/ops/paired_rank.cu) with the compiler's functor in the
+ * place of its function read.  The coefficients' lines of a row are read
+ * where they lie into registers, transformed there, exchanged through
+ * shared memory only for the matrix, which runs through the function as it
+ * lies in memory, transformed back in registers and stored once.  The rank
+ * is compiled in (MRLANG_LINES_DX_RANK), as there. */
+#ifndef MRLANG_LINES_DX_RANK
+#define MRLANG_LINES_DX_RANK 4
+#endif
+
+constexpr unsigned R = MRLANG_LINES_DX_RANK;
+
+using XF = FFT1<cufftdx::fft_direction::forward, R>;
+using XI = FFT1<cufftdx::fft_direction::inverse, R>;
+constexpr size_t mixed_smem = cmax(sizeof(cplx) * R * P, cmax(XF::shared_memory_size, XI::shared_memory_size));
+
+template <class Op>
+__global__ void __launch_bounds__(XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	value* exch = reinterpret_cast<value*>(smem);
+
+	const unsigned f = threadIdx.y;
+	const unsigned tid = threadIdx.x + threadIdx.y * XF::block_dim.x;
+	const unsigned nthreads = XF::block_dim.x * XF::block_dim.y;
+	const size_t row = blockIdx.x;
+	cplx* line = B + (size_t)f * apart + row * nx;
+	const size_t g0 = natural(outer, row) * P;
+
+	value r[XF::storage_size];
+
+#pragma unroll
+	for (unsigned i = 0; i < XF::storage_size; i++) {
+
+		unsigned e = threadIdx.x + i * XF::stride;
+
+		r[i] = zero();
+
+		if ((i < XF::elements_per_thread) && (e < nx)) {
+
+			r[i].x = line[e].x;
+			r[i].y = line[e].y;
+		}
+	}
+
+	XF().execute(r, smem);
+	__syncthreads();
+
+#pragma unroll
+	for (unsigned i = 0; i < XF::elements_per_thread; i++) {
+
+		unsigned e = threadIdx.x + i * XF::stride;
+
+		if (e < P)
+			exch[f * P + e] = r[i];
+	}
+
+	__syncthreads();
+
+	/* k runs through the function as it lies in memory. */
+	for (unsigned k = tid; k < P; k += nthreads) {
+
+		const unsigned e = spot_of(l, k, outer.centred);
+		cplx v[MRLANG_LINES_MOST];
+
+#pragma unroll
+		for (unsigned c = 0; c < R; c++) {
+
+			v[c].x = exch[c * P + e].x;
+			v[c].y = exch[c * P + e].y;
+		}
+
+		op.template mixed<R>(g0 + k, v);
+
+#pragma unroll
+		for (unsigned c = 0; c < R; c++) {
+
+			exch[c * P + e].x = v[c].x;
+			exch[c * P + e].y = v[c].y;
+		}
+	}
+
+	__syncthreads();
+
+#pragma unroll
+	for (unsigned i = 0; i < XI::storage_size; i++) {
+
+		unsigned e = threadIdx.x + i * XI::stride;
+
+		r[i] = ((i < XI::elements_per_thread) && (e < P)) ? exch[f * P + e] : zero();
+	}
+
+	__syncthreads();
+	XI().execute(r, smem);
+
+#pragma unroll
+	for (unsigned i = 0; i < XI::elements_per_thread; i++) {
+
+		unsigned e = threadIdx.x + i * XI::stride;
+
+		if (e < nx) {
+
+			cplx v;
+			v.x = r[i].x;
+			v.y = r[i].y;
+			line[e] = v;
+		}
+	}
+}
+
 } // namespace dx
 
 template <class Op>
@@ -743,9 +861,18 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 }
 
 template <class Op>
-bool pass_mixed(cplx*, size_t, size_t, unsigned, size_t, Length, const Outer&, Op, cudaStream_t)
+bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	return false;
+	if ((dx::P != l.P) || (dx::R != count))
+		return false;
+
+	static const bool sized = (cudaSuccess == cudaFuncSetAttribute(dx::mixed<Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dx::mixed_smem));
+
+	if (!sized)
+		return false;
+
+	dx::mixed<Op><<<(unsigned)rows, dx::XF::block_dim, dx::mixed_smem, stream>>>(B, nx, apart, l, outer, op);
+	return true;
 }
 
 #else /* mrlang's own transform */

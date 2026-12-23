@@ -26,22 +26,105 @@ __asm__(".symver dlsym,dlsym@GLIBC_2.2.5");
 enum { CUFFT_C2C = 0x29, CUFFT_Z2Z = 0x69, CUFFT_FORWARD = -1, CUFFT_INVERSE = 1 };
 typedef int cufftHandle;
 
-static int (*cufft_PlanMany)(cufftHandle *, int, int *, int *, int, int, int *,
-                             int, int, int, int);
+static int (*cufft_Create)(cufftHandle *);
+static int (*cufft_MakePlanMany)(cufftHandle, int, int *, int *, int, int, int *,
+                                 int, int, int, int, size_t *);
+static int (*cufft_SetAutoAllocation)(cufftHandle, int);
+static int (*cufft_SetWorkArea)(cufftHandle, void *);
 static int (*cufft_ExecC2C)(cufftHandle, void *, void *, int);
 static int (*cufft_ExecZ2Z)(cufftHandle, void *, void *, int);
+static int (*cufft_Destroy)(cufftHandle);
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int cufft_state; /* 0 unknown, 1 ready, -1 unavailable */
 static uint64_t calls;
 
+/* The plans kept, the least recently used one replaced.  They transform one
+ * after the other on the default stream, so those of a card share one work
+ * area, as large as the largest of them needs. */
 #define MAX_PLANS 32
+#define MAX_CARDS 16
 static struct {
   CUcontext ctx;
   int type, rank, n[3], batch, stride;
   cufftHandle handle;
+  uint64_t used, bytes;
+  CUdeviceptr area; /* the one it was last told of */
 } plans[MAX_PLANS];
 static int n_plans;
+static uint64_t clock_;
+static struct {
+  CUcontext ctx;
+  CUdeviceptr ptr;
+  uint64_t size;
+} areas[MAX_CARDS];
+static int n_areas;
+
+int mrlang_cuda_fft_plan_count(void) { return n_plans; }
+
+/* What the work areas take on the cards. */
+uint64_t mrlang_cuda_fft_held_bytes(void) {
+  uint64_t total = 0;
+  pthread_mutex_lock(&lock);
+  for (int i = 0; i < n_areas; i++)
+    total += areas[i].size;
+  pthread_mutex_unlock(&lock);
+  return total;
+}
+
+static void give_area(int i) {
+  if (!areas[i].ptr)
+    return;
+  mrlang_cuda_synchronize(); /* a transform may still be using it */
+  mrlang_cuda_give(areas[i].ptr);
+  areas[i].ptr = 0;
+  areas[i].size = 0;
+  for (int k = 0; k < n_plans; k++)
+    if (plans[k].ctx == areas[i].ctx)
+      plans[k].area = 0;
+}
+
+/* Give the current context's work area back; it is taken again when a
+ * transform next needs one. */
+void mrlang_cuda_fft_release(void) {
+  CUcontext ctx = NULL;
+  pthread_mutex_lock(&lock);
+  if (n_areas && mrlang_cuda_current_context(&ctx) == 0)
+    for (int i = 0; i < n_areas; i++)
+      if (areas[i].ctx == ctx)
+        give_area(i);
+  pthread_mutex_unlock(&lock);
+}
+
+/* Point a plan at its card's work area, enlarged if that is too small. */
+static int with_area(int plan) {
+  uint64_t bytes = plans[plan].bytes;
+  int i = 0;
+  if (!bytes)
+    return 0;
+  while (i < n_areas && areas[i].ctx != plans[plan].ctx)
+    i++;
+  if (i == n_areas) {
+    if (n_areas == MAX_CARDS)
+      return -1;
+    areas[n_areas].ctx = plans[plan].ctx;
+    areas[n_areas].ptr = 0;
+    areas[n_areas++].size = 0;
+  }
+  if (areas[i].size < bytes) {
+    give_area(i);
+    areas[i].ptr = mrlang_cuda_take(bytes);
+    if (!areas[i].ptr)
+      return -1;
+    areas[i].size = bytes;
+  }
+  if (plans[plan].area != areas[i].ptr) {
+    if (cufft_SetWorkArea(plans[plan].handle, (void *)(uintptr_t)areas[i].ptr))
+      return -1;
+    plans[plan].area = areas[i].ptr;
+  }
+  return 0;
+}
 
 uint64_t mrlang_cuda_fft_call_count(void) { return calls; }
 uint64_t mrlang_cuda_fft_unfolded_count(void) { return 0; }
@@ -58,10 +141,15 @@ static int load_cufft(void) {
     mrlang_cuda_set_error("the cuFFT library (libcufft.so) could not be loaded", 0);
     return cufft_state = -1;
   }
-  cufft_PlanMany = dlsym(lib, "cufftPlanMany");
+  cufft_Create = dlsym(lib, "cufftCreate");
+  cufft_MakePlanMany = dlsym(lib, "cufftMakePlanMany");
+  cufft_SetAutoAllocation = dlsym(lib, "cufftSetAutoAllocation");
+  cufft_SetWorkArea = dlsym(lib, "cufftSetWorkArea");
   cufft_ExecC2C = dlsym(lib, "cufftExecC2C");
   cufft_ExecZ2Z = dlsym(lib, "cufftExecZ2Z");
-  if (!cufft_PlanMany || !cufft_ExecC2C || !cufft_ExecZ2Z) {
+  cufft_Destroy = dlsym(lib, "cufftDestroy");
+  if (!cufft_Create || !cufft_MakePlanMany || !cufft_SetAutoAllocation ||
+      !cufft_SetWorkArea || !cufft_ExecC2C || !cufft_ExecZ2Z || !cufft_Destroy) {
     mrlang_cuda_set_error("the cuFFT library is missing an expected function", 0);
     return cufft_state = -1;
   }
@@ -139,59 +227,93 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
   if (mrlang_cuda_current_context(&ctx) < 0)
     return;
   cufftHandle handle = 0;
-  int found = 0;
+  int found = -1;
   pthread_mutex_lock(&lock);
   if (load_cufft() < 0) {
     pthread_mutex_unlock(&lock);
     return;
   }
-  for (int i = 0; i < n_plans && !found; i++)
+  for (int i = 0; i < n_plans && found < 0; i++)
     if (plans[i].ctx == ctx && plans[i].type == type && plans[i].rank == nt &&
         plans[i].n[0] == n[0] && plans[i].n[1] == n[1] &&
         plans[i].n[2] == n[2] && plans[i].batch == (int)batch &&
         plans[i].stride == (int)stride) {
-      handle = plans[i].handle;
-      found = 1;
+      plans[i].used = ++clock_;
+      found = i;
     }
-  if (!found) {
-    int rc = stride == 1
-                 ? cufft_PlanMany(&handle, nt, n, NULL, 1, 0, NULL, 1, 0, type,
-                                  (int)batch)
-                 : cufft_PlanMany(&handle, nt, n, n, (int)stride, 1, n,
-                                  (int)stride, 1, type, (int)batch);
+  if (found < 0) {
+    /* Room first, so that the new plan can have the old one's memory. */
+    int slot = n_plans;
+    if (n_plans == MAX_PLANS) {
+      slot = 0;
+      for (int i = 1; i < n_plans; i++)
+        /* One of this card first: that is the one waited for. */
+        if ((plans[i].ctx == ctx) != (plans[slot].ctx == ctx)
+                ? plans[i].ctx == ctx
+                : plans[i].used < plans[slot].used)
+          slot = i;
+      mrlang_cuda_synchronize(); /* it may still be running */
+      cufft_Destroy(plans[slot].handle);
+      plans[slot] = plans[--n_plans];
+      slot = n_plans;
+    }
+    size_t bytes = 0;
+    int *embed = stride == 1 ? NULL : n;
+    int rc = cufft_Create(&handle);
+    if (!rc) {
+      rc = cufft_SetAutoAllocation(handle, 0);
+      if (!rc)
+        rc = cufft_MakePlanMany(handle, nt, n, embed, (int)stride, stride != 1,
+                                embed, (int)stride, stride != 1, type,
+                                (int)batch, &bytes);
+      if (rc)
+        cufft_Destroy(handle);
+    }
     if (rc) {
-      snprintf(message, sizeof message, "cufftPlanMany failed with code %d", rc);
+      snprintf(message, sizeof message, "making a cuFFT plan failed with code %d", rc);
       mrlang_cuda_set_error(message, 0);
       pthread_mutex_unlock(&lock);
       return;
     }
-    if (n_plans < MAX_PLANS) {
-      plans[n_plans].ctx = ctx;
-      plans[n_plans].type = type;
-      plans[n_plans].rank = nt;
-      plans[n_plans].n[0] = n[0];
-      plans[n_plans].n[1] = n[1];
-      plans[n_plans].n[2] = n[2];
-      plans[n_plans].batch = (int)batch;
-      plans[n_plans].stride = (int)stride;
-      plans[n_plans].handle = handle;
-      n_plans++;
-    } /* else: the plan is leaked; 32 distinct shapes per process is ample
-         for the spike and a real cache with eviction comes with plans */
+    plans[slot].ctx = ctx;
+    plans[slot].type = type;
+    plans[slot].rank = nt;
+    plans[slot].n[0] = n[0];
+    plans[slot].n[1] = n[1];
+    plans[slot].n[2] = n[2];
+    plans[slot].batch = (int)batch;
+    plans[slot].stride = (int)stride;
+    plans[slot].handle = handle;
+    plans[slot].used = ++clock_;
+    plans[slot].bytes = bytes;
+    plans[slot].area = 0;
+    found = n_plans++;
   }
-  pthread_mutex_unlock(&lock);
+  handle = plans[found].handle;
+  if (with_area(found) < 0) {
+    snprintf(message, sizeof message,
+             "no card memory for a transform's work area (%llu bytes)",
+             (unsigned long long)plans[found].bytes);
+    mrlang_cuda_set_error(message, 0);
+    pthread_mutex_unlock(&lock);
+    return;
+  }
 
+  /* Still locked: another thread must not destroy the plan before the
+   * transform is on its way. */
   char *data = h->aligned + h->offset * elem_size;
   int direction = (flags & MRLANG_FFT_INVERSE) ? CUFFT_INVERSE : CUFFT_FORWARD;
-  for (int64_t r = 0; r < repeats; r++) {
+  int rc = 0;
+  for (int64_t r = 0; r < repeats && !rc; r++) {
     void *at = data + r * block * elem_size;
-    int rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, at, at, direction)
-                               : cufft_ExecZ2Z(handle, at, at, direction);
-    if (rc) {
-      snprintf(message, sizeof message, "cuFFT execution failed with code %d", rc);
-      mrlang_cuda_set_error(message, 0);
-      return;
-    }
+    rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, at, at, direction)
+                           : cufft_ExecZ2Z(handle, at, at, direction);
+  }
+  pthread_mutex_unlock(&lock);
+  if (rc) {
+    snprintf(message, sizeof message, "cuFFT execution failed with code %d", rc);
+    mrlang_cuda_set_error(message, 0);
+    return;
   }
   __sync_fetch_and_add(&calls, 1);
 }
