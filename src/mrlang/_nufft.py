@@ -475,7 +475,22 @@ PSF_UPSAMPLING = None
 
 
 def _psf_settings(nufft, tight: bool = False) -> tuple[float, float]:
-    tolerance, upsampling = nufft.tolerance, nufft.upsampling
+    # No tighter than the defaults unless asked: a function at 1e-6 against
+    # 1e-3 costs twice the time (solver thread, 128^3, rank 4: 17.2 s against
+    # 9.2 s) for an image error of 2e-5 against 6e-5.  A looser operator's
+    # is followed (bartorch ``psf_conf``).
+    tolerance = max(nufft.tolerance, TOLERANCE)
+    upsampling = nufft.upsampling if nufft.tolerance >= TOLERANCE else UPSAMPLING
+    asked = getattr(nufft, "psf_tolerance", None), getattr(
+        nufft, "psf_upsampling", None
+    )
+    if asked[0] is not None:
+        tolerance = asked[0]
+    if asked[1] is not None:
+        upsampling = asked[1]
+    elif tolerance < 1e-4:
+        # At 1.25 the error grows again below 1e-4 (8e-3 at 1e-5).
+        upsampling = 2.0
     if tight:
         tolerance, upsampling = min(tolerance, 1e-6), 2.0
     if upsampling <= 1.0:
@@ -517,6 +532,10 @@ class NUFFT(LinearOperator):
         Applied on the forward and conjugated on the adjoint.
     toeplitz : bool
         Apply ``A.N`` (and ``A.H @ A`` inside a product) without gridding.
+    psf_tolerance, psf_upsampling : float, optional
+        The settings the Toeplitz function is made with: the defaults
+        (1e-3, 1.25) unless the operator's are looser; a tighter operator
+        does not tighten its function unless asked here.
     tolerance, upsampling : float
         FINUFFT's requested accuracy and oversampling of its fine grid
         (cuFINUFFT supports 1.25 and 2).
@@ -556,6 +575,8 @@ class NUFFT(LinearOperator):
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
         compress: bool | None = None,
+        psf_tolerance: float | None = None,
+        psf_upsampling: float | None = None,
     ) -> None:
         if toeplitz not in (True, False, "sets", "grid", "pairs", "octet", "lines"):
             raise ValueError(
@@ -623,6 +644,7 @@ class NUFFT(LinearOperator):
         #: of four and of two sets whose shared axes are zero-filled.
         self._splits = 0
         self.tolerance, self.upsampling = tolerance, upsampling
+        self.psf_tolerance, self.psf_upsampling = psf_tolerance, psf_upsampling
         self.adjoint = False
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
         if weights is None:
@@ -738,6 +760,7 @@ class NUFFT(LinearOperator):
             self.toeplitz,
             self.tolerance,
             self.upsampling,
+            *_psf_settings(self),
             self.storage,
             self.compress,
             self._stream_sets,
