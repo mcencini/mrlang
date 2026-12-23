@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import warnings
 from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
@@ -52,6 +53,7 @@ import torch
 from ._diffusion import DiffusionEncoding, b_value, diffusion_encoding
 from ._ptx import Spokes, large_tip, rf_shim, small_tip, spokes
 from ._runtime import design_library
+from ._scores import contrast_score, signal_score, train_duration
 from ._train_design import (
     PD_CENTRE,
     PD_PERIPHERY,
@@ -111,6 +113,9 @@ __all__ = [
     "b1_hadamard",
     "bloch_siegert",
     "tune",
+    "signal_score",
+    "contrast_score",
+    "train_duration",
     "busse_train",
     "pd_train",
     "pd_target",
@@ -1010,6 +1015,9 @@ class Readout(NamedTuple):
     k: torch.Tensor
     #: How much slower than given the waveform is played, 1 or more.
     stretch: float
+    #: The farthest two neighbouring ADC samples lie apart, in cycles per
+    #: metre.  Over ``1 / fov`` the readout aliases along its path.
+    spacing: float = 0.0
 
 
 def adc_dwell(bandwidth: float, adc_raster: float = 100e-9) -> float:
@@ -1035,6 +1043,7 @@ def align_adc(
     section: tuple[int, int] | None = None,
     divisor: int = 1,
     gamma: float = GAMMA,
+    fov: float | Sequence[float] | None = None,
 ) -> Readout:
     """Lay the ADC window of a readout exactly on a section of its path.
 
@@ -1077,11 +1086,17 @@ def align_adc(
     divisor : int
         The number of samples is made a multiple of this where it is chosen
         here.
+    fov : float, or one per axis of the path, optional
+        The field of view in metres.  Given, a warning is raised where two
+        neighbouring ADC samples lie farther apart than ``1 / fov``, which
+        aliases along the readout.  Nothing is changed for it: the waveform
+        and the window are the same with and without ``fov``.
 
     Returns
     -------
     :class:`Readout`: the waveform, the ADC's start, dwell and number of
-    samples, and the position of each sample.
+    samples, the position of each sample, and the farthest two neighbouring
+    samples lie apart (``spacing``, to check without the warning).
 
     Playing a waveform slower keeps its area, and its amplitude and its slew
     fall by the stretch.  Its spectrum moves down by the stretch too: read
@@ -1089,7 +1104,9 @@ def align_adc(
 
     The dwell also sets how far apart neighbouring samples lie.  To keep them
     within ``1 / fov``, design the waveform with ``max_grad`` no larger than
-    ``1 / (fov * gamma * adc_dwell(bandwidth))`` (pypulseqpp's ``max_speed``).
+    ``1 / (fov * gamma * adc_dwell(bandwidth))`` (pypulseqpp's ``max_speed``),
+    or raise the bandwidth.  This function does neither by itself; with
+    ``fov`` it says when it would have been needed.
 
     Where the ADC's start or end is not on the gradient raster, the waveform
     is at the section's first or last sample to within what it moves in a
@@ -1190,7 +1207,27 @@ def align_adc(
     # pypulseqpp's _sample_gradient_trajectory: the middle of each dwell.
     times = begin + (torch.arange(samples, dtype=torch.float64) + 0.5) * dwell
     taken = path[0] + _interp(position, edges, times)[:, : path.shape[1]]
-    return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch)
+    apart = torch.diff(taken, dim=0)
+    spacing = float(apart.norm(dim=-1).max()) if samples > 1 else 0.0
+    if fov is not None:
+        if isinstance(fov, int | float):
+            fov = (float(fov),) * path.shape[1]
+        extent = torch.tensor([float(f) for f in fov], dtype=torch.float64)
+        if extent.shape != (path.shape[1],) or not bool((extent > 0).all()):
+            raise ValueError("the field of view is positive, one or one per axis")
+        # In units of what the field of view allows: 1 is the limit.
+        over = float((apart * extent).norm(dim=-1).max()) if samples > 1 else 0.0
+        if over > 1.0 + 1e-9:
+            allowed = 1.0 / (float(extent.max()) * gamma * dwell)
+            warnings.warn(
+                f"neighbouring ADC samples lie up to {over:.2f} times 1 / fov "
+                f"apart ({spacing:.3g} cycles/m), so the readout aliases along "
+                "its path.  Raise the bandwidth, or design the waveform with "
+                f"max_grad no larger than {allowed * 1e3:.3g} mT/m "
+                "(1 / (fov * gamma * dwell)).  The waveform is returned as it is.",
+                stacklevel=2,
+            )
+    return Readout(slower, begin, dwell, int(samples), taken.to(k), stretch, spacing)
 
 
 def _hold(pns_hold: str) -> tuple[float, float]:
@@ -3060,13 +3097,22 @@ def selective_2d(
     centre or gradients that move far in one sample: the sign of the
     transform (its pattern came out mirrored through the centre), the moment
     is counted from the middle of each sample (not from its start), and the
-    scale is fitted to the pattern through the simulator (not set by the
-    pulse's area, which is the flip at the centre only).
+    scale is set through the simulator at the centre of the target (not by
+    the pulse's area, which is the flip at the centre of the field of view).
+    pypulseqpp does the same since its pull request 319.
 
     Parameters
     ----------
     flip : float
-        The flip, in radians, where the pattern is 1.
+        The nominal flip, in radians: the one at the centre of the target,
+        as the nominal flip of a slice-selective pulse is the one at the
+        centre of the slice.  For the disc that is its centre; for a
+        ``target``, the points farthest from its half-maximum contour (their
+        mean, if several), where the pattern's own value is reached times
+        ``flip``.  Elsewhere in the pattern the flip ripples about it.  With
+        ``maps``, ``off_resonance``, ``magnitude_only`` or a
+        ``regularization`` the pulse is instead fitted to ``flip`` times the
+        pattern by least squares (:func:`small_tip`).
     gradient : tensor ``(samples, 2)``
         The gradient the pulse is played under, in T/m, on the raster ``dt``:
         a spiral from :func:`traj_to_grad`, usually followed by its retrace
@@ -3204,12 +3250,15 @@ def selective_2d(
     size = float(weights.abs().sum())
     if not size > 0.0:
         raise ValueError("the pulse is zero wherever it may play")
-    # The scale is fitted: the small-tip response of the shape, which is the
-    # simulator played on it at a tiny flip, against the pattern, by least
-    # squares over the grid.  (pypulseqpp 0.0.111 scales by the pulse's
-    # area, the flip at the centre of the field of view, and so gives a
-    # pattern that is small or zero there several times the flip asked for.)
+    # The flip asked for is the one at the centre of the target, as the
+    # nominal flip of a slice-selective pulse is the one at the centre of the
+    # slice (pypulseqpp's _response_scale): the small-tip response of the
+    # shape there, which is the simulator played on it at a tiny flip, is
+    # brought to the pattern's value.  (The pulse's area would give the flip
+    # at the centre of the field of view, which a target need not cover.)
     from ._pulse import spinors
+
+    values, places = _flip_reference(wanted, coordinates, target, count)
 
     ratio = gamma / GAMMA  # mr.spinors plays protons
     tiny = 1e-4 / size
@@ -3218,9 +3267,39 @@ def selective_2d(
         weights * (tiny / (2.0 * math.pi * GAMMA * dt)),
         dt,
         gradient=torch.cat([played * ratio, flat], dim=1),
-        positions=torch.cat([coordinates, coordinates.new_zeros((len(wanted), 1))], 1),
+        positions=torch.cat([places, places.new_zeros((len(places), 1))], 1),
     )
-    reached = -2.0 * (a * b).conj() / tiny
-    aim = -1j * flip * wanted  # a real pulse of flip t leaves Mxy = -i t
-    scale = torch.vdot(reached, aim) / torch.vdot(reached, reached)
-    return (scale * weights / (2.0 * math.pi * gamma * dt)).to(dtype)
+    # A real pulse of flip t leaves Mxy = -i t.
+    reached = float((-2.0j * (a * b).conj() / tiny / values).real.mean())
+    if not reached > 0.0:
+        raise ValueError("the target has no response on this trajectory")
+    return (flip / reached * weights / (2.0 * math.pi * gamma * dt)).to(dtype)
+
+
+def _flip_reference(wanted, coordinates, target, count):
+    """The pattern's values and the places where its flip is the nominal one.
+
+    pypulseqpp's ``_flip_reference`` (``src/pypulseqpp/_rf_pulses.py``): a
+    disc has its centre; a target has the points farthest from its edge, its
+    half-maximum contour, which is the centre of a disc or a rectangle and
+    lies inside an L or a ring, whose centroids need not.  The border of the
+    grid counts as an edge, for a target that reaches it.  The distance is
+    SciPy's ``distance_transform_edt`` there; here every point inside is
+    measured against every point outside, which is as exact."""
+    if target is None:
+        return (
+            torch.ones(1, dtype=torch.complex128),
+            torch.zeros((1, 2), dtype=torch.float64),
+        )
+    magnitude = wanted.abs().reshape(count, count)
+    padded = torch.zeros((count + 2, count + 2), dtype=torch.bool)
+    padded[1:-1, 1:-1] = magnitude >= 0.5 * magnitude.max()
+    inside, outside = padded.nonzero(), (~padded).nonzero()
+    depth = torch.empty(len(inside), dtype=torch.int64)
+    chunk = max(1, 4_000_000 // len(outside))
+    for start in range(0, len(inside), chunk):
+        apart = inside[start : start + chunk, None, :] - outside[None, :, :]
+        depth[start : start + chunk] = apart.pow(2).sum(dim=2).min(dim=1).values
+    deepest = inside[depth == depth.max()] - 1
+    chosen = deepest[:, 0] * count + deepest[:, 1]
+    return wanted[chosen], coordinates[chosen]

@@ -388,7 +388,8 @@ g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6,
 peak = mr.design.pns(g, model, 10e-6).norm(dim=-1).max()   # 1 is the limit
 g = mr.design.refine(k, g, max_grad=40e-3, max_slew=150.0, dt=10e-6,
                      pns_model=model, forbidden_bands=bands)  # shorter
-readout = mr.design.align_adc(k, g, bandwidth=250e3)   # .gradient .start .dwell .samples .k
+readout = mr.design.align_adc(k, g, bandwidth=250e3,    # .gradient .start .dwell .samples .k
+                              fov=0.22)                # warns if samples lie over 1/fov apart
 flow = mr.design.lobe((1e-5, 0.0), max_grad=40e-3, max_slew=150.0)   # area, M1 = 0
 block = mr.design.lobes([(1e-5, 0.0), (4e-6,), (-2e-5,)],            # (samples, 3): three
                         max_grad=40e-3, max_slew=150.0)              # axes ending together
@@ -454,6 +455,8 @@ sub-bands) and `bloch_siegert` encodes B1 in the phase.
 `spectral_spatial` excites a slice only within a band of frequencies (water
 and not fat), on an alternating gradient.  `selective_2d` excites a 2-D
 pattern under a gradient you give, such as a spiral from `traj_to_grad`.
+The flip a pulse is asked for is the one at the centre of what it selects
+(the slice, each band, the 2-D target), not a mean over it.
 `small_tip` designs a pulse for any pattern at any positions against maps,
 one waveform per transmit channel, and `rf_shim` a static shim:
 
@@ -487,6 +490,26 @@ def score(p):
 
 best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})   # the Ernst angle
 ```
+
+The common scores are ready made, from a function that only makes the
+sequence (a `mr.Train`, played forever, or a `mr.EPGSequence`, simulated as it
+is); tissue is in ms:
+
+```python
+def gre(p):
+    return mr.Train().pulse(p["flip"]).wait(2e-3).sample().wait(p["tr"] - 2e-3).spoil()
+
+signal = mr.design.signal_score(gre, T1=1000.0, T2=80.0)             # mean |signal|
+contrast = mr.design.contrast_score(gre, T1=(800.0, 1300.0), T2=(70.0, 100.0),
+                                    per_time=True)                   # per sqrt(TR)
+best = mr.design.tune(contrast, {"flip": 0.14, "tr": 20e-3},
+                      {"flip": (0.02, 1.57), "tr": (5e-3, 50e-3)})
+```
+
+`per_time=True` divides by the square root of the train's duration,
+`combine=` says how several echoes count ("mean", "rss", "min"), and
+`magnitude=True` compares magnitudes instead of complex signals.  They are
+plain functions of the tuned numbers, as a score written by hand is.
 
 The descent is `mr.adam`; `limits=` holds what must stay at or under 1 (a
 pulse's power over its limit), and the result is the best that holds them.
