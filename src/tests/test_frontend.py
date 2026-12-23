@@ -3375,22 +3375,6 @@ def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
         assert A._units_for(fake) == 3
 
 
-def test_one_transform_at_a_time_in_3d_on_a_card():
-    """The default follows bartorch, and a choice made by hand stands."""
-    from types import SimpleNamespace
-
-    from mrlang._nufft import _batch
-
-    card = SimpleNamespace(device=torch.device("cuda"))
-    host = SimpleNamespace(device=torch.device("cpu"))
-    assert _batch(card, (8, 8, 8)) == 1
-    assert _batch(card, (8, 8)) == 0
-    assert _batch(host, (8, 8, 8)) == 0
-    traj = torch.rand(20, 3) * 8 - 4
-    assert mr.NUFFT(traj, (8, 8, 8)).max_batch == 0
-    assert mr.NUFFT(traj, (8, 8, 8), max_batch=3).max_batch == 3
-
-
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("complex_basis", [False, True])
 @pytest.mark.parametrize("coils", [1, 3])

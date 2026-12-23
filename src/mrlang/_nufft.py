@@ -186,14 +186,6 @@ def _basis_is_real(basis: torch.Tensor) -> bool:
     return energy == 0.0 or left <= noise * noise * energy
 
 
-def _batch(traj: torch.Tensor, spatial: Sequence[int]) -> int:
-    """Transforms that share one FFT, where it was not asked for: one in 3-D
-    on a card, as bartorch (``s->ntrans = which ? 1 : batch``,
-    src/csrc/substitute/nufft_finufft.c), 0 for cuFINUFFT's choice elsewhere.
-    Several share a fine grid that many times larger."""
-    return int(traj.device.type == "cuda" and len(spatial) == 3)
-
-
 def _folds(nufft, lengths, whole=None) -> int:
     """The number of axes (the first of ``lengths``) whose two parities are
     gridded apart when a Toeplitz function is made: the fewest for which
@@ -574,10 +566,9 @@ class NUFFT(LinearOperator):
     tolerance, upsampling : float
         FINUFFT's requested accuracy and oversampling of its fine grid
         (cuFINUFFT supports 1.25 and 2).
-    max_batch : int, optional
+    max_batch : int
         CUDA only: how many batch entries share one FFT, which sets the
-        size of cuFINUFFT's fine grid on the card; 0 lets it choose.  By
-        default one in 3-D, and its own choice in 2-D.
+        size of cuFINUFFT's fine grid on the card; 0 lets it choose.
     low_memory : bool
         CUDA only: keep one cuFINUFFT plan on the card instead of one per
         direction.  Alternating forward and adjoint then remakes the plan
@@ -606,7 +597,7 @@ class NUFFT(LinearOperator):
         toeplitz: bool = True,
         tolerance: float = TOLERANCE,
         upsampling: float = UPSAMPLING,
-        max_batch: int | None = None,
+        max_batch: int = 0,
         low_memory: bool = False,
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
@@ -694,8 +685,6 @@ class NUFFT(LinearOperator):
                 * scale
             ).contiguous()
             self._scale = None
-        if max_batch is None:
-            max_batch = _batch(traj, self.spatial)
         self.max_batch = max_batch
         self._points = _Points(
             traj, self.spatial, tolerance, upsampling, max_batch, low_memory
