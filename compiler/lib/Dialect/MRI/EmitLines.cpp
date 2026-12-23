@@ -1074,7 +1074,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "], (unsigned)count) > MRLANG_LINES_SHARED))\n\t\treturn 1;\n\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * A * count);\n"
        << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
-       << "\tcplx* second = " << (d == 3 ? "(cplx*)scratch(1, sizeof(cplx) * B * count)" : "first") << ";\n"
+       << "\tcplx* second = " << (d == 3 ? "(B == A) ? first : (cplx*)scratch(1, sizeof(cplx) * B * count) /* in place where the second axis keeps its length, as bartorch's pass along y (paired.cu, run_in) */" : "first") << ";\n"
        << (d == 3 ? "#endif\n\n" : "\n")
        << "\tif ((nullptr == first) || (nullptr == second))\n\t\treturn 2;\n\n"
        << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
