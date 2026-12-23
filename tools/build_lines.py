@@ -46,7 +46,8 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
     units = []
     seen = set()
-    for text, even in build_kernels.both_parities(build_kernels.catalog()):
+    ops = build_kernels.catalog() + build_kernels.model_catalog()
+    for text, even in build_kernels.both_parities(ops):
         # The pass decides which forms it takes.  A form with a centred
         # transform is taken in its even spelling (the lengths the kernels
         # transform are even); one without is the same for either parity.

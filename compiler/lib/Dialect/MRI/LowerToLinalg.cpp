@@ -460,7 +460,7 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
 }
 
 /// mri.real_part, in both directions.
-Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x) {
+Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x, bool adjoint) {
   x = settle(b, loc, x);
   Type elem = op.getType().getDomain().getElementType();
   auto complexType = dyn_cast<ComplexType>(elem);
@@ -470,17 +470,40 @@ Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x) {
   Value count = op.getCount();
   Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
   SmallVector<AffineMap> maps(2, b.getMultiDimIdentityMap(rank));
+  SmallVector<Value> inputs{x.value};
+  Value scale = op.getScale();
+  if (scale) {
+    unsigned trail = cast<RankedTensorType>(scale.getType()).getRank();
+    SmallVector<AffineExpr> at;
+    for (unsigned d = rank - trail; d < rank; ++d)
+      at.push_back(b.getAffineDimExpr(d));
+    maps.insert(maps.begin() + 1, AffineMap::get(rank, 0, at, b.getContext()));
+    inputs.push_back(scale);
+  }
   SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
   auto generic = b.create<linalg::GenericOp>(
-      loc, TypeRange{init.getType()}, ValueRange{x.value}, ValueRange{init}, maps,
+      loc, TypeRange{init.getType()}, inputs, ValueRange{init}, maps,
       iterators, [&](OpBuilder &nb, Location l, ValueRange args) {
         Value real = nb.create<arith::CmpIOp>(
             l, arith::CmpIPredicate::ult, nb.create<linalg::IndexOp>(l, 0), count);
         Value zero = nb.create<arith::ConstantOp>(
             l, nb.getFloatAttr(complexType.getElementType(), 0.0));
-        Value im = nb.create<arith::SelectOp>(
-            l, real, zero, nb.create<complex::ImOp>(l, args[0]));
+        Value im = nb.create<complex::ImOp>(l, args[0]);
         Value re = nb.create<complex::ReOp>(l, args[0]);
+        if (scale) {
+          Value sr = nb.create<complex::ReOp>(l, args[1]);
+          Value si = nb.create<complex::ImOp>(l, args[1]);
+          // scale * re(x), or re(conj(scale) * x)
+          Value a = nb.create<arith::MulFOp>(l, sr, re), other = zero;
+          if (adjoint)
+            a = nb.create<arith::AddFOp>(l, a, nb.create<arith::MulFOp>(l, si, im));
+          else
+            other = nb.create<arith::MulFOp>(l, si, re);
+          re = nb.create<arith::SelectOp>(l, real, a, re);
+          im = nb.create<arith::SelectOp>(l, real, other, im);
+        } else {
+          im = nb.create<arith::SelectOp>(l, real, zero, im);
+        }
         nb.create<linalg::YieldOp>(
             l, nb.create<complex::CreateOp>(l, elem, re, im).getResult());
       });
@@ -852,7 +875,7 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
   if (auto op = dyn_cast_or_null<MixOp>(def))
     return emitMix(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<RealPartOp>(def))
-    return emitRealPart(b, loc, op, x);
+    return emitRealPart(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<DwtOp>(def))
     return emitDwt(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))

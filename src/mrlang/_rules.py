@@ -11,7 +11,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 
-from ._linop import FFT, LinearOperator, Mix, Multiply, Pad, _Adjoint
+from ._linop import FFT, LinearOperator, Mix, Multiply, Pad, RealPart, _Adjoint
 from ._runtime import rules_library
 
 #: ``Part`` of rules.h.
@@ -60,6 +60,8 @@ def describe(factors) -> list[int]:
             kind, flags = 4, 8 if f.packed else 0
         elif isinstance(f, Multiply) and not f.pairs:
             kind = 1
+        elif isinstance(f, RealPart):
+            kind = 5
         if len(axes) > 4:
             kind, axes = 0, ()
         out += [kind, int(adjoint), flags, len(axes), *axes, *([0] * (4 - len(axes)))]

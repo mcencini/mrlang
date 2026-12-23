@@ -749,6 +749,54 @@ class SequenceModel(NonlinearOperator):
         held[:0].zero_()  # what is derived from it sees that it changed
         return (columns[:, -1] * x[-1].reshape(-1)).reshape(self.oshape), J
 
+    #: How a solver keeps the derivative where it is real but for the
+    #: amplitude: a rounding of 2^-9 of each entry changes the way to the
+    #: solution, not where the data are met, and takes a third of the memory.
+    #: None: complex, in single precision.
+    storage: torch.dtype | None = torch.bfloat16
+    _turns = False  # whether a signal turned out not to be real
+
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        self._check(x)
+        x = x.detach().to(torch.complex64)
+        plain = self._phase is None and not self.tables.phased
+        if not 1 <= len(self.shape) <= 3:  # the ranks that have kernels
+            plain = False
+        if not plain or self._turns or self.storage is None:
+            return self._relinearize(x, J)
+        voxels = math.prod(self.shape)
+        need = 2 * self.rows * self.ishape[0] * voxels
+        if need > jacobian_room(x.device):
+            return self._relinearize(x, J)
+        kept = None if J is None or isinstance(J, TorchOp) else J._factors()
+        if kept is not None and kept[1].scale is None:
+            return self._relinearize(x, J)
+        flat = x.reshape(self.ishape[0], -1)
+        amplitude = flat[-1].clone()
+        if kept is None:
+            w = torch.empty(
+                (self.rows, *self.ishape), dtype=self.storage, device=x.device
+            )
+        else:
+            w = kept[0].weights
+        y = torch.empty((self.rows, voxels), dtype=x.dtype, device=x.device)
+        for part in self._slabs(x.device):
+            at = flat[:, part].clone()
+            at[-1] = 1.0
+            columns = self._simulate(at, True, part, sliced=True)
+            if bool(columns.imag.any()):
+                self._turns = True
+                return self._relinearize(x, None)
+            torch.mul(columns[:, -1], amplitude[part], out=y[:, part])
+            w.view(self.rows, self.ishape[0], -1)[:, :, part] = columns.real
+        y, amplitude = y.reshape(self.oshape), amplitude.reshape(self.shape)
+        if kept is not None:
+            kept[1].scale.copy_(amplitude)
+            w[:0].zero_()
+            return y, J
+        real = RealPart(self.ishape, len(self.unknown), amplitude)
+        return y, Mix(w, self.ishape, axis=0) @ real
+
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         self._check(x)
         x = x.detach().to(torch.complex64)

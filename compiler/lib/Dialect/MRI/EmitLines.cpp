@@ -99,7 +99,10 @@ int argumentOf(Value v) {
 ///    along the readout, the wave's phase, along the phase encodes);
 ///  - a centred zero-fill before the first transform is part of what the
 ///    first pass loads, a centred crop after the last of what the last
-///    stores, and multiplications after the crop follow it there.
+///    stores, and multiplications after the crop follow it there;
+///  - the Jacobian of a signal model before everything else, a full matrix
+///    for every voxel, is part of what the first pass loads, and its adjoint
+///    after a transform and its adjoint part of what the last one stores.
 struct Stage {
   mutable FFTOp fft;
   SmallVector<Factor> after;
@@ -115,8 +118,11 @@ struct Plan {
   PadOp fill;
   FFTOp fft;
   MixOp mix;
+  MixOp into, from; // the matrix loaded through, and its adjoint
+  RealPartOp real, realBack;
   Lines lines = None;
   bool cropped = false;
+  int scale = -1; // the argument that multiplies the real maps
 
   /// The rules are those of runtime/common/rules.h, which the run time
   /// asks too: the factors are described to them, and what they answer by
@@ -139,6 +145,8 @@ struct Plan {
         r.packed = m.getPacked();
       } else if (isa<MultiplyOp>(f.op)) {
         r.kind = rules::Kind::Multiply;
+      } else if (isa<RealPartOp>(f.op)) {
+        r.kind = rules::Kind::RealPart;
       }
       all.push_back(std::move(r));
     }
@@ -168,6 +176,29 @@ struct Plan {
       fft = cast<FFTOp>(factors[found.fft].op);
     if (found.mix >= 0)
       mix = cast<MixOp>(factors[found.mix].op);
+    if (found.into >= 0) {
+      into = cast<MixOp>(factors[found.into].op);
+      from = cast<MixOp>(factors[found.from].op);
+    }
+    if (found.real_in >= 0) {
+      real = cast<RealPartOp>(factors[found.real_in].op);
+      realBack = cast<RealPartOp>(factors[found.real_out].op);
+      if (argumentOf(real.getCount()) < 0 || argumentOf(realBack.getCount()) < 0)
+        return false;
+      if (real.getScale()) {
+        // The same scale back, and as an adjoint.
+        scale = argumentOf(real.getScale());
+        if (scale < 0 || !realBack.getScale() || argumentOf(realBack.getScale()) != scale ||
+            factors[found.real_in].adjoint || !factors[found.real_out].adjoint)
+          return false;
+        auto c = dyn_cast<ComplexType>(
+            cast<RankedTensorType>(real.getScale().getType()).getElementType());
+        if (!c || !c.getElementType().isF32())
+          return false;
+      } else if (realBack.getScale()) {
+        return false;
+      }
+    }
     lines = static_cast<Lines>(found.lines);
     cropped = found.cropped;
     return true;
@@ -731,6 +762,37 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         return;
       }
     }
+    // The matrix that the image is loaded through and the answer stored
+    // through: (images, maps, *grid), the same one on both sides.  What the
+    // kernel is given and gives are then maps, and the images are nowhere.
+    Pointwise J;
+    const bool model = static_cast<bool>(plan.into);
+    if (model) {
+      MixOp j = plan.into;
+      auto wtype = cast<RankedTensorType>(j.getWeights().getType());
+      int arg = argumentOf(j.getWeights());
+      if (arg < 0 || arg != argumentOf(plan.from.getWeights()) || j.getPlaces() ||
+          image != d + 1 || j.getAxis() != 0 || plan.from.getAxis() != 0 ||
+          wtype.getRank() != d + 2 || (coils && lead < 2))
+        return;
+      J.arg = arg;
+      J.rank = wtype.getRank();
+      Type elem = wtype.getElementType();
+      if (auto c = dyn_cast<ComplexType>(elem)) {
+        J.complex = true;
+        if (!c.getElementType().isF32())
+          return;
+      } else if (elem.isBF16()) {
+        J.bf16 = true;
+      } else if (!elem.isF32()) {
+        return;
+      }
+      for (unsigned i = 0; i < d; ++i) {
+        if (!wtype.isDynamicDim(2 + i))
+          return;
+        J.along[i] = 2 + i;
+      }
+    }
     // The coil axis exists exactly when a multiplication on the way in is
     // typed to make it and an adjoint on the way out to sum it.
     auto changes = [&](ArrayRef<Factor> fs) {
@@ -767,6 +829,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
             "z" + std::to_string(in) + "_" + std::to_string(k - (coils ? 1 : 0));
       }
     }
+
+    if (model && !pad)
+      small[lead - 1] = large[lead - 1] = "z" + std::to_string(J.arg) + "_0";
 
     std::error_code ec;
     llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
@@ -807,6 +872,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     each(L, once);
     if (rows)
       once(K);
+    if (model)
+      os << "\tconst " << ctype(J) << "* jac; /* of this image, a map after the other */\n"
+         << "\tsize_t step, V;\n\tunsigned maps, reals;\n"
+         << (plan.scale >= 0 ? "\tconst cplx* amp;\n" : "");
     if (at >= 0)
       os << "\tconst int* at;\n\tsize_t kept;\n";
     if (inside)
@@ -862,15 +931,59 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // The first pass loads the image through the factors before the
     // transform; beyond the image's length a line is zero, which the pass
     // itself supplies.
+    if (model) {
+      // An image's value from the maps, and what it adds to each of them.
+      // The first `reals` maps are real numbers.
+      auto times = [&](const char *f) {
+        return J.complex ? std::string("cmul") + f : std::string("cscale");
+      };
+      std::string value = J.complex ? "r.jac[k * r.step + g]" : "widen(r.jac[k * r.step + g])";
+      auto choose = [&](const char *kind, const char *args) {
+        for (unsigned k : {2u, 3u, 4u, 5u, 6u, 0u})
+          os << (k ? "\tcase " + std::to_string(k) : std::string("\tdefault")) << ": return " << kind
+             << "<" << k << ">(r, " << args << ");\n";
+      };
+      const bool scaled = plan.scale >= 0;
+      // With a scale the real maps add up apart, and are multiplied once.
+      os << "template <unsigned K>\nMRLANG_DEVICE cplx image_of(const Run& r, size_t g)\n{\n"
+         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n\tcplx v = czero();\n"
+         << (scaled ? "\tcplx u = czero();\n\n" : "\n")
+         << "\tMRLANG_UNROLL\n\tfor (unsigned k = 0; k < maps; k++) {\n\n"
+         << "\t\tcplx x = r.src[k * r.V + g];\n\n\t\tif (k < r.reals)\n\t\t\tx.y = 0.f;\n\n"
+         << "\t\tx = " << times("") << "(x, " << value << ");\n\n"
+         << (scaled ? "\t\tif (k < r.reals)\n\t\t\tu = cadd(u, x);\n\t\telse\n\t\t\tv = cadd(v, x);\n\t}\n\n"
+                      "\treturn cadd(v, cmul(u, r.amp[g]));\n}\n\n"
+                    : "\t\tv = cadd(v, x);\n\t}\n\n\treturn v;\n}\n\n")
+         << "MRLANG_DEVICE cplx image_at(const Run& r, size_t g)\n{\n\tswitch (r.maps) {\n";
+      choose("image_of", "g");
+      os << "\t}\n}\n\n"
+         << "template <unsigned K>\nMRLANG_DEVICE void add_to(const Run& r, size_t g, cplx v)\n{\n"
+         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n"
+         << (scaled ? "\tconst cplx u = cmulc(v, r.amp[g]);\n\n" : "\n")
+         << "\tMRLANG_UNROLL\n\tfor (unsigned k = 0; k < maps; k++) {\n\n"
+         << "\t\tcplx x = " << times(J.complex ? "c" : "")
+         << (scaled ? "((k < r.reals) ? u : v, " : "(v, ") << value << ");\n\n"
+         << "\t\tif (k < r.reals)\n\t\t\tx.y = 0.f;\n\n"
+         << "\t\tr.dst[k * r.V + g] = cadd(r.dst[k * r.V + g], x);\n\t}\n}\n\n"
+         << "MRLANG_DEVICE void add_at(const Run& r, size_t g, cplx v)\n{\n\tswitch (r.maps) {\n";
+      choose("add_to", "g, v");
+      os << "\t}\n}\n\n";
+    }
+    const char *read = model ? "image_at(r, g)" : "r.src[g]";
+    std::string write =
+        model ? "add_at(r, g, v);\n\t}\n"
+              : std::string("r.dst[g] = ") +
+                    (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") +
+                    ";\n\t}\n";
     os << "struct In {\n\tRun r;\n\tcplx* out;\n"
-       << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
+       << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = " << read << ";\n";
     if (partialAny(R))
       coordinates("r.n");
     each(R, apply1);
     os << "\t\treturn v;\n\t}\n";
     if (d >= 2 && partialAny(R)) {
       os << "\tMRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const\n"
-         << "\t{\n\t\tcplx v = r.src[g];\n";
+         << "\t{\n\t\tcplx v = " << read << ";\n";
       handed();
       each(R, apply1);
       os << "\t\treturn v;\n\t}\n";
@@ -940,14 +1053,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (partialAny(L))
       coordinates("r.n");
     each(L, apply1);
-    os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
-       << (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") << ";\n\t}\n";
+    os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     if (d >= 2 && partialAny(L)) {
       os << "\tMRLANG_DEVICE void store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
       handed();
       each(L, apply1);
-      os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
-         << (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") << ";\n\t}\n";
+      os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     }
     os << "};\n\n";
 
@@ -1082,6 +1193,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     each(M, [&](const Pointwise &p) { whole(p, "r.P"); });
     if (rows)
       whole(K, "r.P");
+    if (model)
+      whole(J, "r.n");
     if (at >= 0) {
       for (unsigned i = 0; i < d; ++i)
         os << "\tif ((size_t)z" << at << "_" << i << " != (size_t)r.P[" << i
@@ -1115,7 +1228,23 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // A sum over units adds into one output (bartorch ZOut::store sums into
     // the answer): the caller asks for it and clears the output itself.
     os << "\tr.adds = keeps();\n\n";
-    if (coils)
+    if (model) {
+      std::string a = std::to_string(J.arg);
+      os << "\tr.maps = (unsigned)z" << a << "_1;\n\tr.reals = "
+         << (plan.real ? "(unsigned)a" + std::to_string(argumentOf(plan.real.getCount())) : std::string("0"))
+         << ";\n";
+      if (plan.real)
+        os << "\n\tif ((int64_t)r.reals != a" << argumentOf(plan.realBack.getCount()) << ")\n\t\treturn 1;\n\n";
+      if (plan.scale >= 0) {
+        const std::string w = std::to_string(plan.scale);
+        os << "\tr.amp = (const cplx*)a" << w << " + o" << w << ";\n";
+        for (unsigned i = 0; i < d; ++i)
+          os << "\tif ((size_t)z" << w << "_" << i << " != (size_t)r.n[" << i
+             << "])\n\t\treturn 1;\n";
+      }
+      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n"
+         << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * r.maps, s)))\n\t\treturn 3;\n\n";
+    } else if (coils)
       os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count * items, s)))\n\t\treturn 3;\n\n";
 
     // Where the weights of one coil and one coefficient start: a weight's
@@ -1136,10 +1265,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       }
       os << ";\n";
     };
+    const std::string a = std::to_string(J.arg);
+    const std::string jacAt = std::string("(const ") + ctype(J) + "*)a" + a + " + o" + a +
+                              " + (f * count + b) * t" + a + "_0";
     os << "\tbool ok = true;\n\n\tfor (size_t f = 0; ok && (f < items); f++)\n"
        << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.src = src + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
+       << "\t\t\tr.src = src"
+       << (model ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string())
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
@@ -1207,7 +1341,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\t\tbefore_middle(s);\n";
     os << "\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
-       << "\t\t\tr.dst = dst + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
+       << "\t\t\tr.dst = dst"
+       << (model ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string())
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {

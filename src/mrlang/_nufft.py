@@ -418,9 +418,17 @@ class _SetWalk(LinearOperator):
         return self  # A^H A, and R^H A^H A R
 
     def _around(self, left, right) -> LinearOperator:
+        if self.around is not None:
+            left, right = left @ self.around[0], self.around[1] @ right
         return _SetWalk(
             right.ishape, self.host, self.makers, self.device, (left, right), self.state
         )
+
+    @property
+    def _adds(self) -> str:
+        """Where it is kept whether the units add into one answer, which is
+        a kernel's own: with other factors around it is another kernel."""
+        return f"adds {len(self.around[1]._factors()) if self.around else 0}"
 
     def _slots(self) -> list[torch.Tensor]:
         return _Crossing(self.host, self.device, self.state).slots
@@ -475,7 +483,7 @@ class _SetWalk(LinearOperator):
         # Where a unit is one generated line kernel, the units after the
         # first add into its answer (bartorch ZOut::store, paired.cu): no
         # volume of a unit's own, and no pass to add it.
-        sure = self.state.get("adds")
+        sure = self.state.get(self._adds)
         crossing = _Crossing(self.host, self.device, self.state)
         for i, _, wait, done in crossing.turns():
             before = (calls["fused"], calls["plain"])
@@ -501,14 +509,14 @@ class _SetWalk(LinearOperator):
                 # The answer was made elsewhere (a plan in slabs): it is
                 # untouched, and the unit is taken again the plain way.
                 del y
-                sure = self.state["adds"] = False
+                sure = self.state[self._adds] = False
                 before = (calls["fused"], calls["plain"])
             wait()
             y = _run(terms[i][1], x, out=into if out is None else None)
             if sure is None:
                 one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
                 # On a card: the switch is the card library's.
-                sure = self.state["adds"] = bool(
+                sure = self.state[self._adds] = bool(
                     one
                     and x.device.type == "cuda"
                     and y.is_contiguous()
@@ -1815,6 +1823,8 @@ class NUFFT(LinearOperator):
 
         makers = [lambda w, bits=bits: unit(w, bits) for bits in every]
         walk = _SetWalk(self.ishape, host, makers, device)
+        # Each unit has a kernel that loads through a model's Jacobian.
+        walk.state["matrix"] = self.basis is not None and ndim == 3
         walk.state["why"] = (
             f"{len(every)} units of the grid zero-filled to {long}: the first "
             f"{splits} axes by parity at the image's length, the others shared"

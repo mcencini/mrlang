@@ -153,10 +153,16 @@ def MRI_RealPartOp : MRI_Op<"real_part", [Pure]> {
     linear operators on complex data: real tissue parameters come first,
     the complex amplitude last.  It is linear over the real numbers, and its
     own adjoint for the real inner product.  One pass, which fuses.
+
+    With `scale`, over the trailing dimensions, the first entries are then
+    multiplied by it: `out[k, i..] = scale[i..] re(x[k, i..])`, and the
+    adjoint takes `re(conj(scale[i..]) y[k, i..])`.  The derivative of
+    `amplitude * signal(tissue)` by the tissue is the amplitude times a real
+    matrix, so the matrix behind it needs a third or less of the memory.
   }];
-  let arguments = (ins Index:$count);
+  let arguments = (ins Index:$count, Optional<AnyRankedTensor>:$scale);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$count attr-dict `:` type($result)";
+  let assemblyFormat = "$count (`scale` $scale^ `:` type($scale))? attr-dict `as` type($result)";
 }
 
 def MRI_DwtOp : MRI_Op<"dwt", [Pure]> {
