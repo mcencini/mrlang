@@ -246,3 +246,31 @@ stored. 36 catalog forms, 16 host cases in 1-D, 2-D and 3-D, centred and
 not, at lengths with odd factors too. Opt-in on a card (`MRLANG_LINES=1`)
 like every line kernel at the image's own size; not yet taken: an axis of
 items, a matrix (`Mix`), a zero-fill or crop beside the transform.
+
+## Rules in place of a matched shape
+
+The pass no longer looks for one product. It takes the factors one at a
+time in the order they are applied, and each is absorbed by a rule (`Plan`
+in `EmitLines.cpp`) or the product is left to the plain kernels:
+
+- a multiplication before any transform joins what the first pass loads;
+  after the last transform, what the last pass stores; after a forward
+  transform it waits, and becomes the middle of one kernel if the transform
+  back follows, or part of the store if nothing does;
+- a zero-fill joins the forward transform that follows it, a crop the
+  transform back before it;
+- a transform over several axes is a line transform along each, and one
+  followed by its own adjoint shares the pass along the innermost axis;
+- a packed matrix after a forward transform waits as multiplications do.
+
+The Toeplitz form, the Cartesian normal and the transform on its own are
+three outcomes of these rules, not three matchers; the same 212 kernels
+come out and the host cases are unchanged. A 1-D normal without a matrix
+is now one block (`whole_block`) where it was three launches.
+
+What the rules do not yet reach, in the order planned: a factor between
+passes along different axes (wave encoding: transform along the readout,
+multiply, transform along the others; needs the place of a line in the
+transform's order for a weight that varies along it), transforms that are
+not over the last axes, an axis of items or a matrix beside a transform on
+its own, a zero-fill or crop beside a transform on its own.

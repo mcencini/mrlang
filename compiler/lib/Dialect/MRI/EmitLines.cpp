@@ -76,6 +76,111 @@ int argumentOf(Value v) {
   return -1;
 }
 
+/// What a product becomes, built by taking its factors one at a time in
+/// the order they are applied.  Each factor is absorbed by a rule, or the
+/// product is not one this pass writes:
+///
+///  - a multiplication before any transform joins what the first pass
+///    loads; after the last transform, what the last pass stores; after a
+///    forward transform it waits, and becomes the middle of one kernel if
+///    the transform back follows, or part of the store if nothing does;
+///  - a zero-fill at the end of the axes joins the forward transform that
+///    follows it (lines are read short), a crop the transform back before it
+///    (lines are written short);
+///  - a transform over several axes is a line transform along each; one
+///    followed by its own adjoint, with only waiting factors between, shares
+///    the pass along the innermost axis with it;
+///  - a packed matrix after a forward transform waits as the multiplications
+///    do, alone.
+struct Plan {
+  enum Lines { None, Forward, Inverse, Both };
+
+  SmallVector<Factor> load, waiting, store;
+  PadOp fill;
+  FFTOp fft;
+  MixOp mix;
+  Lines lines = None;
+  bool cropped = false;
+
+  bool absorb(const Factor &f) {
+    if (auto p = dyn_cast<PadOp>(f.op)) {
+      if (!p.getCorner())
+        return false;
+      if (!f.adjoint) {
+        if (lines != None || fill)
+          return false;
+        fill = p;
+        return true;
+      }
+      if (lines != Both || !fill || cropped || !store.empty())
+        return false;
+      cropped = true;
+      return true;
+    }
+    if (auto t = dyn_cast<FFTOp>(f.op)) {
+      if (t.getInverse())
+        return false;
+      if (lines == None) {
+        // Zero-filled lines are transformed uncentred, there and back.
+        if (fill && (f.adjoint || t.getCentered()))
+          return false;
+        fft = t;
+        lines = f.adjoint ? Inverse : Forward;
+        return true;
+      }
+      if (lines == Forward && f.adjoint && t.getAxes() == fft.getAxes() &&
+          t.getCentered() == fft.getCentered()) {
+        lines = Both;
+        return true;
+      }
+      return false;
+    }
+    if (auto m = dyn_cast<MixOp>(f.op)) {
+      if (lines != Forward || mix || !waiting.empty() || !m.getPacked())
+        return false;
+      mix = m;
+      return true;
+    }
+    if (isa<MultiplyOp>(f.op)) {
+      switch (lines) {
+      case None:
+        if (fill)
+          return false;
+        load.push_back(f);
+        return true;
+      case Forward:
+        if (mix)
+          return false;
+        waiting.push_back(f);
+        return true;
+      case Inverse:
+        store.push_back(f);
+        return true;
+      case Both:
+        if (fill && !cropped)
+          return false;
+        store.push_back(f);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Nothing follows: what waited after a transform that stands alone is
+  /// stored with it.
+  bool finish() {
+    if (lines == None || (fill && !(lines == Both && cropped)))
+      return false;
+    if (lines == Forward) {
+      if (mix)
+        return false;
+      store = std::move(waiting);
+      waiting.clear();
+    }
+    return true;
+  }
+};
+
 /// A multiplication as the kernels will read it: its weights cover the `d`
 /// transformed axes, or some of them (an axis of static length one is
 /// broadcast), and any of the axes before, of data of rank `rank`.
@@ -173,24 +278,10 @@ void emitSignature(raw_ostream &os, func::FuncOp fn) {
 /// The transform is at the data's own size, centred or not; a coil axis may
 /// be made on the way in (each coil in turn) or summed on the way out.
 /// Returns false, having written nothing, for a product that is not that.
-bool emitSingle(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
-  SmallVector<Factor> pre, post;
-  FFTOp fft;
-  bool adjoint = false;
-  for (const Factor &f : factors) {
-    if (auto t = dyn_cast<FFTOp>(f.op)) {
-      if (fft || t.getInverse())
-        return false;
-      fft = t;
-      adjoint = f.adjoint;
-    } else if (isa<MultiplyOp>(f.op)) {
-      (fft ? post : pre).push_back(f);
-    } else {
-      return false;
-    }
-  }
-  if (!fft)
-    return false;
+bool emitSingle(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef output) {
+  ArrayRef<Factor> pre = plan.load, post = plan.store;
+  FFTOp fft = plan.fft;
+  bool adjoint = plan.lines == Plan::Inverse;
 
   unsigned rank = fft.getType().getCodomain().getRank();
   ArrayRef<int64_t> axes = fft.getAxes();
@@ -420,62 +511,28 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     SmallVector<Factor> factors;
     flatten(apply.getOp(), false, factors);
 
-    if (emitSingle(fn, apply, factors, output))
-      return;
-
-    // right* [pad] fft middle fft^H [pad^H] left*, the middle being
-    // multiplications or one matrix along the axis before the transform's.
-    // Without the zero-fill the transform is at the image's own size and may
-    // be centred (a Cartesian normal): between a centred transform and its
-    // adjoint the modulations cancel, and what is left is the function read
-    // half a period on (lines.cuh, `Outer::centred`).
-    SmallVector<Factor> right, middle, left;
-    PadOp pad;
-    FFTOp fft;
-    MixOp mix;
-    // 0 right, 1 after the pad, 2 between the transforms, 3 after them,
-    // 4 after the crop.
-    unsigned stage = 0;
-    for (const Factor &f : factors) {
-      if (auto p = dyn_cast<PadOp>(f.op)) {
-        if (!p.getCorner() || !((stage == 0 && !f.adjoint) || (stage == 3 && pad && f.adjoint)))
-          return;
-        if (stage == 0)
-          pad = p;
-        ++stage;
-      } else if (auto t = dyn_cast<FFTOp>(f.op)) {
-        if (t.getInverse() || (t.getCentered() && pad))
-          return;
-        if (!f.adjoint && (stage == 1 || (stage == 0 && !pad))) {
-          fft = t;
-          stage = 2;
-        } else if (f.adjoint && stage == 2 && t.getAxes() == fft.getAxes() &&
-                   t.getCentered() == fft.getCentered()) {
-          stage = 3;
-        } else {
-          return;
-        }
-      } else if (auto m = dyn_cast<MixOp>(f.op)) {
-        if (stage != 2 || mix || !middle.empty() || !m.getPacked())
-          return;
-        mix = m;
-      } else if (isa<MultiplyOp>(f.op)) {
-        if (stage == 3 && !pad)
-          stage = 4;
-        if (stage == 0)
-          right.push_back(f);
-        else if (stage == 2 && !mix)
-          middle.push_back(f);
-        else if (stage == 4)
-          left.push_back(f);
-        else
-          return;
-      } else {
+    Plan plan;
+    for (const Factor &f : factors)
+      if (!plan.absorb(f))
         return;
-      }
-    }
-    if (!fft || !(stage == 4 || (stage == 3 && !pad)))
+    if (!plan.finish())
       return;
+    if (plan.lines != Plan::Both) {
+      emitSingle(fn, apply, plan, output);
+      return;
+    }
+
+    // A transform and its adjoint around a middle: the passes along the
+    // outer axes there, one kernel along the innermost axis that
+    // transforms, applies the middle and transforms back, and the passes
+    // back.  Without a zero-fill the transform is at the image's own size
+    // and may be centred (a Cartesian normal): between a centred transform
+    // and its adjoint the modulations cancel, and what is left is the
+    // function read half a period on (lines.cuh, `Outer::centred`).
+    ArrayRef<Factor> right = plan.load, middle = plan.waiting, left = plan.store;
+    PadOp pad = plan.fill;
+    FFTOp fft = plan.fft;
+    MixOp mix = plan.mix;
     bool centred = fft.getCentered();
 
     // The transform is over the last `spatial` axes of the padded data.
@@ -511,38 +568,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     unsigned lead = rank - d;
 
     auto pointwise = [&](const Factor &f, Pointwise &p) {
-      auto m = dyn_cast<MultiplyOp>(f.op);
-      if (!m || m.getPairs())
-        return false;
-      int arg = argumentOf(m.getWeights());
-      if (arg < 0)
-        return false;
-      auto wtype = cast<RankedTensorType>(m.getWeights().getType());
-      Type elem = wtype.getElementType();
-      p.arg = arg;
-      p.rank = wtype.getRank();
-      p.conj = f.adjoint;
-      if (auto c = dyn_cast<ComplexType>(elem)) {
-        p.complex = true;
-        if (!c.getElementType().isF32())
-          return false;
-      } else if (elem.isBF16()) {
-        p.bf16 = true;
-      } else if (!elem.isF32()) {
-        return false;
-      }
-      // The weights cover the transformed axes, or some of them (an axis
-      // of static length one is broadcast), and any of the axes before.
-      for (unsigned i = 0; i < d; ++i) {
-        int k = static_cast<int>(p.rank) - static_cast<int>(d) + static_cast<int>(i);
-        if (k >= 0 && wtype.isDynamicDim(k))
-          p.along[i] = k;
-        else if (k >= 0 && wtype.getDimSize(k) != 1)
-          return false;
-        else
-          p.partial = true;
-      }
-      return p.rank <= rank;
+      return pointwiseOf(f, d, rank, p);
     };
 
     SmallVector<Pointwise> R, M, L;
@@ -804,6 +830,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     }
     // One axis: the line is loaded and stored by passes of their own, and
     // the innermost pass is the only transform.
+    // Without a matrix the three are one block: the line is the whole of
+    // the data, loaded, transformed, multiplied, transformed back and
+    // stored by the same kernel.
+    const bool oneBlock = d == 1 && !rows;
+    if (oneBlock)
+      os << "struct Whole {\n\tIn in;\n\tMid m;\n\tOut out;\n"
+         << "\tMRLANG_DEVICE cplx load(size_t g) const { return in.load(g); }\n"
+         << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const { return m.mid(g, v); }\n"
+         << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out.store(g, v); }\n};\n\n"
+         << "bool whole(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_whole(r.n[0], r.len[0], " << (centred ? 1 : 0)
+         << ", Whole{ In{ r, nullptr }, Mid{ r }, Out{ r, nullptr } }, s);\n}\n\n";
     if (d == 1)
       os << "bool in0(const Run& r, cudaStream_t s)\n{\n"
          << "\treturn pass_each(r.n[0], In{ r, r.buf[0] }, s);\n}\n\n"
@@ -934,10 +972,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         point(p, true);
       }
     });
-    os << "\t\t\tok = in0(r, s)";
-    if (d == 3)
-      os << " && in1(r, s)";
-    os << ";\n\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
+    if (!oneBlock) {
+      os << "\t\t\tok = in0(r, s)";
+      if (d == 3)
+        os << " && in1(r, s)";
+      os << ";\n";
+    }
+    os << "\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
        << "\t\t\t(void)b;\n"
        << "\t\t\tr.buf[0] = first;\n\t\t\tr.buf[1] = second;\n";
     seen.clear();
@@ -954,7 +995,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << ";\n";
     if (inside)
       os << "\t\t\tr.entry = (size_t)t" << K.arg << "_0;\n";
-    os << "\t\t\tok = mid(r, s);\n\t\t}\n\n"
+    if (!oneBlock)
+      os << "\t\t\tok = mid(r, s);\n";
+    os << "\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.dst = dst + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
@@ -966,9 +1009,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       }
     });
     os << "\t\t\tok = ";
-    if (d == 3)
-      os << "out1(r, s) && ";
-    os << "out0(r, s);\n\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+    if (oneBlock)
+      os << "whole(r, s);\n";
+    else
+      os << (d == 3 ? "out1(r, s) && " : "") << "out0(r, s);\n";
+    os << "\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
   }
 };
 

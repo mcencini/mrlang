@@ -333,6 +333,34 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, Length l, const 
 	}
 }
 
+/* One line that is the whole of the data (a transform along one axis):
+ * loaded through `op.load(j)`, transformed, `op.mid(g, v)` at every
+ * frequency, transformed back and stored through `op.store(j, v)`, all in
+ * one block. */
+template <class Op>
+MRLANG_DEVICE void whole_block(size_t n, Length l, unsigned centred, const cplx* table, const Op& op, cplx* smem, unsigned tid, unsigned nthreads)
+{
+	const unsigned Q = 2;
+	const unsigned P = l.P;
+	cplx* tile = staged(smem, table, P, tid, nthreads);
+	const unsigned filled = (n < P) ? (unsigned)n : P;
+
+	for (unsigned j = tid; j < filled; j += nthreads)
+		tile[(size_t)j * Q] = op.load(j);
+
+	MRLANG_SYNC();
+	forward(tile, Q, 1, l, smem, filled, tid, nthreads);
+
+	for (unsigned e = tid; e < P; e += nthreads)
+		tile[(size_t)e * Q] = op.mid(place(l, e, centred), tile[(size_t)e * Q]);
+
+	MRLANG_SYNC();
+	inverse(tile, Q, 1, l, smem, filled, tid, nthreads);
+
+	for (unsigned j = tid; j < filled; j += nthreads)
+		op.store(j, tile[(size_t)j * Q]);
+}
+
 /* The innermost pass with a matrix across `count` coefficients, `apart`
  * from one another: a block holds the coefficients' lines of one row side
  * by side, transforms them, applies `op.mix(g, v)` to the `count` values at
@@ -414,6 +442,13 @@ __global__ void row_kernel(size_t rows, Length l, const cplx* table, Op op, int 
 }
 
 template <class Op>
+__global__ void whole_kernel(size_t n, Length l, unsigned centred, const cplx* table, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	whole_block(n, l, centred, table, op, reinterpret_cast<cplx*>(smem), threadIdx.x, blockDim.x);
+}
+
+template <class Op>
 __global__ void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, Length l, Outer outer, const cplx* table, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
@@ -454,6 +489,23 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsig
 
 	l.bare = tune().bare;
 	row_kernel<Op><<<(unsigned)((rows + T - 1) / T), tune().threads, shared_of(l.P, T), stream>>>(rows, l, table, op, fwd ? 1 : 0, centred, T);
+	return true;
+#endif
+}
+
+template <class Op>
+bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t stream)
+{
+#ifdef MRLANG_LINES_DX
+	return false;
+#else
+	const cplx* table = twiddles(l.P);
+
+	if ((nullptr == table) || (shared_of(l.P, 1) > MRLANG_LINES_SHARED))
+		return false;
+
+	l.bare = tune().bare;
+	whole_kernel<Op><<<1, tune().threads, shared_of(l.P, 1), stream>>>(n, l, centred, table, op);
 	return true;
 #endif
 }
@@ -761,6 +813,20 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 	for (size_t bx = 0; bx < (rows + T - 1) / T; bx++)
 		inner_block(B, rows, nx, l, outer, table, op, T, smem.data(), bx, 0, 1);
 
+	return true;
+}
+
+template <class Op>
+bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t)
+{
+	const cplx* table = twiddles(l.P);
+
+	if (shared_of(l.P, 1) > MRLANG_LINES_SHARED)
+		return false;
+
+	std::vector<cplx> smem(shared_of(l.P, 1) / sizeof(cplx));
+
+	whole_block(n, l, centred, table, op, smem.data(), 0, 1);
 	return true;
 }
 
