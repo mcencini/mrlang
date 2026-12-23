@@ -45,6 +45,11 @@ _KEPT = 64 << 20
 #: what one plain pass needs.
 _COMFORTABLE = 256 << 20
 _POOL = 20 << 20
+#: The network's copy leaves the card after a call if moving it back takes less than
+#: this part of the call, at so many bytes a second (half of what PCIe 3 gives).
+_MOVING, _LANE = 0.02, 6e9
+#: The most that was allocated on a card before a pass's own peak was read.
+_HIGHEST: dict = {}
 #: Passes that pay for recording one that is not.
 _WORTH_RECORDING = 8
 
@@ -55,6 +60,22 @@ def _precision(dtype, device: torch.device) -> torch.dtype | None:
     if device.type != "cuda":
         return None
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+def _count_afresh(device: torch.device) -> None:
+    """Resets PyTorch's count of the peak, and remembers what it was."""
+    highest = torch.cuda.max_memory_allocated(device)
+    _HIGHEST[device] = max(_HIGHEST.get(device, 0), highest)
+    torch.cuda.reset_peak_memory_stats(device)
+
+
+def _unnoticed(device: torch.device) -> int:
+    """Bytes that can be taken on a card without a higher peak than the program has
+    already had there, in the encoding for one."""
+    if device.type != "cuda":
+        return 0
+    highest = max(_HIGHEST.get(device, 0), torch.cuda.max_memory_allocated(device))
+    return highest - torch.cuda.memory_allocated(device)
 
 
 class _Grid:
@@ -274,8 +295,43 @@ class Denoiser(nn.Module):
                     for p in m.parameters(recurse=False):
                         p.data = p.data.to(self.dtype)
             net = net.to(self.device).requires_grad_(False)
-            self._copy = [net, (now, self.net.training), False]
+            self._copy = [net, (now, self.net.training), False, None]
+        elif self._copy[3] is not None and self._copy[3][0]:  # parked
+            for t, host in zip(self._parts(), self._copy[3][2], strict=True):
+                t.data = host.to(self.device, non_blocking=True)
+            self._copy[3][0] = False
         return self._copy[0]
+
+    def _parts(self) -> list:
+        """The tensors of the copy."""
+        return [*self._copy[0].parameters(), *self._copy[0].buffers()]
+
+    def _park(self, took: float) -> bool:
+        """After a call of ``took`` seconds: the network's copy moves to page-locked
+        memory, where the encoding that runs next has the card to itself, if it is
+        large and its way back is short beside the call."""
+        if self._copy is None or self._recorded is not None:
+            return False
+        size = sum(t.numel() * t.element_size() for t in self._parts())
+        if size <= _KEPT or size > _MOVING * _LANE * took:
+            return False
+        last = self._copy[2]
+        kept = self._copy[3]
+        if kept is None or kept[1] != last:
+            try:
+                hosts = [torch.empty_like(t, device="cpu", pin_memory=True) for t in self._parts()]  # fmt: skip # noqa: E501
+            except RuntimeError:  # no more memory may be page-locked
+                return False
+            for t, host in zip(self._parts(), hosts, strict=True):
+                host.copy_(t.data)
+            kept = self._copy[3] = [True, last, hosts]
+        count = len(list(self._copy[0].parameters()))
+        for i, (t, host) in enumerate(zip(self._parts(), kept[2], strict=True)):
+            if i >= count:  # a buffer, which the network may have written
+                host.copy_(t.data)
+            t.data = host
+        kept[0] = True
+        return True
 
     def _layout(self):
         flat = self.spatial + int(self.frames) == 2
@@ -485,6 +541,8 @@ class Denoiser(nn.Module):
             return int(each * way.batch * (1.25 if way.graph else 1)) + way.graph * _POOL  # fmt: skip # noqa: E501
 
         pace.possible, pace.takes = possible, takes
+        # What a pass takes now is there already, in this count.
+        pace.comfortable = lambda: max(_COMFORTABLE, _unnoticed(self.device))
         long = patches >= _Pace.LONG
         if long or long != pace.long:  # short calls are counted, and timed, together
             pace.passes, pace._times = 0, []
@@ -501,7 +559,7 @@ class Denoiser(nn.Module):
             return
         before = torch.cuda.memory_allocated(self.device)
         # The peak is counted from here: there is no other way to read one pass's.
-        torch.cuda.reset_peak_memory_stats(self.device)
+        _count_afresh(self.device)
         yield
         peak = torch.cuda.max_memory_allocated(self.device) - before
         self._cost[shape, last] = max(peak // count, 1)
@@ -701,6 +759,7 @@ class _Job:
         owner = self.owner
         self.pace = None
         cuda = owner.device.type == "cuda"
+        start = time.perf_counter()
         if cuda and not self.random():
             owner._on_device(training=False)
             self.pace = owner._open(self.shape, len(self.units))
@@ -713,6 +772,10 @@ class _Job:
         # that runs next needs the card (mri2qmap denoiser.py).  Little is not worth
         # the wait.
         if cuda and not owner._small(self.shape, owner._at_once(self.shape)):
+            if len(self.units) >= _Pace.LONG:
+                torch.cuda.current_stream(owner.device).synchronize()
+                del net
+                owner._park(time.perf_counter() - start)
             torch.cuda.empty_cache()
 
     def _in_place(self, net, out: torch.Tensor) -> None:
@@ -937,7 +1000,8 @@ class _Pace:
     are needed anyway: one change at a time, kept if it was worth its memory.
 
     Low memory comes first: what takes more must be clearly faster and stay below
-    _COMFORTABLE, and what takes less may be a little slower."""
+    _COMFORTABLE, or below the peak the program has had already (the encoding of a
+    reconstruction, usually), and what takes less may be a little slower."""
 
     LONG = 6  # passes in a call from which they are timed together, as they overlap
     SETTLE = 2  # passes before a clock starts: kernels load, libraries set up
@@ -950,6 +1014,7 @@ class _Pace:
         self.rate = None  # patches per second, the best way
         self.long, self.possible = False, lambda way: True
         self.takes = lambda way: 0  # bytes on the card
+        self.comfortable = lambda: _COMFORTABLE  # bytes that need no asking
         self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
 
     # Only the clock touches the card, and only until the best way is known.
@@ -1011,7 +1076,7 @@ class _Pace:
                 "batch": {"batch": 2 * self.best.batch},
             }[self.kinds[0]]
             self.now = dataclasses.replace(self.best, **change)
-            most = max(_COMFORTABLE, self.takes(self.best))
+            most = max(self.comfortable(), self.takes(self.best))
             if self.takes(self.now) <= most and self.possible(self.now):
                 break
             self.kinds.pop(0)

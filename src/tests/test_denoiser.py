@@ -430,6 +430,29 @@ def test_the_card_has_a_half_precision_copy_that_follows_the_weights():
 
 
 @CUDA
+@pytest.mark.parametrize("last", [False, True])
+def test_a_large_network_leaves_the_card_between_long_calls(monkeypatch, last):
+    monkeypatch.setattr(_denoiser, "_KEPT", 0)
+    monkeypatch.setattr(_denoiser, "_MOVING", 1e6)  # however short the call
+    net, x = seeded(Block), cplx(16, 16, 16, seed=9)
+    how = {"randshift": False, "graphs": False, "channels_last": last}
+    D = mr.Denoiser(net, 8, **how)
+    with torch.no_grad():
+        a = D(x, 0.1)
+        held = D._copy[0]
+        assert {t.device.type for t in D._parts()} == {"cpu"}
+        assert all(t.is_pinned() for t in D._parts())
+        first = D._copy[3][2]
+        assert rel(D(x, 0.1), a) < 1e-6
+        assert D._copy[0] is held and D._copy[3][2] is first
+        net.tail.weight.mul_(2)  # seen, as before
+        assert rel(D(x, 0.1), mr.Denoiser(net, 8, **how)(x, 0.1)) < 1e-6
+        monkeypatch.setattr(_denoiser, "_MOVING", 0)
+        D(x, 0.1)
+        assert {t.device.type for t in D._parts()} == {"cuda"}
+
+
+@CUDA
 @pytest.mark.parametrize("home", ["cpu", "cuda"])
 def test_a_pass_that_does_not_fit_is_split(home):
     class Greedy(nn.Module):
@@ -670,12 +693,14 @@ def test_attention_is_given_what_the_fused_kernels_take(heads, masked, monkeypat
 # --- how passes are launched -------------------------------------------------------
 
 
-def tuned(speed, kinds=("last", "graph", "batch"), possible=None, takes=None):
+def tuned(speed, kinds=("last", "graph", "batch"), possible=None, takes=None, room=0):
     """What the denoiser settles for, where ``speed(way)`` is what it would measure."""
     pace, tried = _denoiser._Pace(kinds), []
     pace.possible = possible or (lambda way: way.batch <= 16)
     # A patch of 1 MiB, unless told otherwise.
     pace.takes = takes or (lambda w: w.batch * (1 + w.graph) << 20)
+    if room:
+        pace.comfortable = lambda: room << 20
     while pace.kinds:
         tried.append(pace.now)
         pace._judge(speed(pace.now))
@@ -724,6 +749,11 @@ def test_low_memory_comes_first():
     assert tuned(lambda w: 0.97**w.last, takes=takes(186, 0.7))[0] == Way(last=True)
     assert tuned(lambda w: 0.9**w.last, takes=takes(186, 0.7))[0] == Way()
     assert tuned(lambda w: 1.05**w.last, takes=takes(100, 1.3))[0] == Way()
+    # A large network, 502 MiB a patch: alone it stays at one at a time; after an
+    # encoding with a higher peak it may use what was needed there.
+    large = {"takes": takes(502), "kinds": ("batch",)}
+    assert tuned(lambda w: w.batch**0.35, **large)[0] == Way()
+    assert tuned(lambda w: w.batch**0.35, room=3000, **large)[0] == Way(batch=4)
 
 
 @pytest.mark.parametrize("patches", [1, 3, 27])
