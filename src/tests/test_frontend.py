@@ -1875,7 +1875,7 @@ def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch)
 def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage):
     """bartorch's pair kernels (paired_cuda.so) against the generated set
     kernels, on the 32^3 grid they are built for."""
-    from mrlang import _paired
+    from mrlang import _apply, _paired
 
     if not _paired.takes((32, 32, 32), coefficients):
         pytest.skip("paired_cuda.so is not built for this case")
@@ -1907,6 +1907,10 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
                 # The maps go through the kernels a coil at a time, with a
                 # basis too: no image of all coils before or after.
                 assert "Coils.H @ Pairs @ Coils" in E.N.plan()
+            # Written where a solver wants it, whatever was there.
+            pairs, into = _apply._plan(E.N, x.device).steps[-1].op, x + 3
+            assert pairs._apply_native(x, into) is into
+            assert (into - results[how]).norm() <= 1e-6 * into.norm()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
     # The function in host memory, a pair of sets at a time on the card

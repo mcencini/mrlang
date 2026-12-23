@@ -23,6 +23,7 @@ from ._precond import around, bind
 from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
 KERNEL, HOST, SCALE, ADD = range(4)
+APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
 MAX_ARGS, MAX_RANK = 160, 8
 
@@ -64,9 +65,11 @@ class Pool:
     programs of a solve share one, and with it the intermediate arrays, since
     they never run at the same time."""
 
-    def __init__(self, buffers: Sequence[torch.Tensor]) -> None:
+    def __init__(self, buffers: Sequence[torch.Tensor], device=None) -> None:
         self.buffers = list(buffers)
-        self.device, self.dtype = self.buffers[0].device, self.buffers[0].dtype
+        self.dtype = self.buffers[0].dtype
+        #: Where the loop runs; an array may be in page-locked memory instead.
+        self.device = self.buffers[0].device if device is None else device
         self.free: list[int] = []
         self.error: BaseException | None = None
         self._pointers = None
@@ -171,6 +174,8 @@ class Program:
             self._combine(SCALE, op.value, x, y, op.ishape)
         elif _apply._native(op):
             _apply._check_precision(op, self.pool.dtype)
+            if getattr(op, "_into", False):  # writes where the loop wants it
+                self.direct.add(len(self.steps))
             self._host(op._apply_native, x, y, repr(op))
         else:
             self._kernel(step, x, y)
@@ -577,11 +582,12 @@ class Admm(ctypes.Structure):
     ]
 
 
-def library(like: torch.Tensor):
-    """The C++ solvers for data like this, or None."""
+def library(like: torch.Tensor, device: torch.device | None = None):
+    """The C++ solvers for data like this, on its device or another, or None."""
     if like.dtype not in (torch.complex64, torch.complex128):
         return None
-    return solver_library(like.device.type, like.dtype == torch.complex128)
+    device = like.device if device is None else device
+    return solver_library(device.type, like.dtype == torch.complex128)
 
 
 def _launch(name: str, pool: Pool, *args):
@@ -610,12 +616,29 @@ def _start(b: torch.Tensor, x0: torch.Tensor | None) -> torch.Tensor:
     return x if x0 is None else x.copy_(x0)
 
 
-def cg(normal, b, lam, x0, iters, tol, check, precond=None) -> torch.Tensor:
+def cg(
+    normal, b, lam, x0, iters, tol, check, precond=None, device=None, apart=0
+) -> torch.Tensor:
     """See ``_solvers.cg``.  Holds x, r, p and q, and with a preconditioner
-    its image of r."""
-    r = b.detach().clone(memory_format=torch.contiguous_format)
-    x = _start(b, x0)
-    pool = Pool([x, r, torch.empty_like(r), torch.empty_like(r)])
+    its image of r.
+
+    ``apart`` of them, x and then r, are kept in page-locked host memory,
+    which the passes of a card read and write where it is.  An operator never
+    sees these two: x is touched once an iteration and r three times, always
+    front to back.  bartorch has all four on one side (``CG(device=)``,
+    src/bartorch/optim/_linear.py; mri2qmap-bartorch's ``--cg host``)."""
+    device = b.device if device is None else device
+
+    def room(i: int) -> torch.Tensor:
+        if i < apart and device.type == "cuda":
+            return torch.empty(b.shape, dtype=b.dtype, pin_memory=True)
+        return torch.empty(b.shape, dtype=b.dtype, device=device)
+
+    x, r = room(0), room(1)
+    r.copy_(b.detach())
+    x = x.zero_() if x0 is None else x.copy_(x0)
+    pool = Pool([x, r, room(2), room(3)], device)
+    started = 0 if x0 is None else APART if apart else 1
     program = Program(normal, pool)
     z, inverse = -1, None
     if precond is not None:
@@ -625,8 +648,12 @@ def cg(normal, b, lam, x0, iters, tol, check, precond=None) -> torch.Tensor:
     system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, z)
     if inverse is not None:
         system.inverse = ctypes.pointer(inverse.struct())
-    args = (x.numel(), int(x0 is not None), tol, iters, max(check, 1))
-    _launch("cg", pool, ctypes.byref(system), *args)
+    args = (x.numel(), started, tol, iters, max(check, 1))
+    try:
+        _launch("cg", pool, ctypes.byref(system), *args)
+    finally:
+        if x.device != device:  # the host reads x next, and may reuse r
+            torch.cuda.current_stream(device).synchronize()
     return x
 
 

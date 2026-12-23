@@ -74,7 +74,7 @@ for shape in ((64, 64), (256, 256), (64, 64, 64)):
         with torch.no_grad():
             fast = timed(solve)
             got = solve()
-            _native.library = lambda like: None
+            _native.library = lambda *_: None
             slow = timed(solve)
             want = solve()
             _native.library = LIBRARY

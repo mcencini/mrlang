@@ -388,6 +388,7 @@ class _SetWalk(LinearOperator):
     """
 
     _native = True
+    _into = True  # writes where it is told to, if its first unit can
     _sets = True  # coil maps around it go into every set: _linop._product
 
     def __init__(self, shape, host, makers, device, around=None, state=None):
@@ -444,7 +445,7 @@ class _SetWalk(LinearOperator):
             f"on {self.device.type}; {how}"
         )
 
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
         from ._apply import _run
 
         terms = self.terms
@@ -478,7 +479,7 @@ class _SetWalk(LinearOperator):
                 del y
                 sure = self.state["adds"] = False
                 before = (calls["fused"], calls["plain"])
-            y = _run(terms[i][1], x)
+            y = _run(terms[i][1], x, out=into if out is None else None)
             if sure is None:
                 one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
                 # On a card: the switch is the card library's.

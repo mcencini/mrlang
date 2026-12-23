@@ -90,6 +90,16 @@ Memory: ADMM keeps the image, the residual of its linear system and two arrays p
 prior. The search direction of the linear solve, the coefficients of a wavelet
 prior and `G x` are needed at different times and share one block.
 
+On a card that is short of memory cg keeps two of its four vectors in page-locked
+host memory: the image, and then the residual. Only the solver's own passes touch
+these, front to back, and a card reads and writes such memory where it is, so the
+passes are the same and no staging buffer is needed. The operator's input and output
+stay on the card. How many go is planned from the free memory (`_stream.apart`).
+bartorch puts all four on one side (`CG(device=)`), and mri2qmap-bartorch chooses
+between them with `--cg card|host`. `mr.cg(N, b, device="cuda")` takes `b` from host
+memory and returns the image there. The Toeplitz normals write into the solver's
+vector, instead of a volume of their own that is then copied.
+
 On CUDA, scalars stay on the card as partial sums. A read makes the card wait
 (about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
 residuals, all of them in one read.
