@@ -2076,7 +2076,7 @@ def ctypes_int(value):
     return ctypes.c_int64(value)
 
 
-@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32), (48,)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("middle", ["mask", "basis"])
 def test_generated_line_kernels_for_cartesian_normals(shape, coils, middle, tmp_path):

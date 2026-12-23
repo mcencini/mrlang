@@ -172,7 +172,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     unsigned rank = fft.getType().getCodomain().getRank();
     ArrayRef<int64_t> axes = fft.getAxes();
     unsigned d = axes.size();
-    if (d < 2 || d > 3 || rank < d)
+    if (d < 1 || d > 3 || rank < d)
       return;
     for (unsigned i = 0; i < d; ++i)
       if (axes[i] != static_cast<int64_t>(rank - d + i))
@@ -482,19 +482,28 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         os << "\treturn pass(m, " << len << ", Plain{ " << to << ", " << from << " }, s, "
            << count << ", false);\n}\n\n";
     }
+    // One axis: the line is loaded and stored by passes of their own, and
+    // the innermost pass is the only transform.
+    if (d == 1)
+      os << "bool in0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], In{ r, r.buf[0] }, s);\n}\n\n"
+         << "bool out0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], Out{ r, r.buf[0] }, s);\n}\n\n";
+    const unsigned inner = d > 1 ? d - 2 : 0; // the buffer of the last pass
     os << "bool mid(const Run& r, cudaStream_t s)\n{\n"
-       << "\tsize_t lines = (size_t)r.P[0]" << (d == 3 ? " * r.P[1]" : "") << ";\n"
+       << "\tsize_t lines = " << (d == 1 ? "1" : "(size_t)r.P[0]")
+       << (d == 3 ? " * r.P[1]" : "") << ";\n"
        << "\tOuter outer = { { r.len[0], r.len[1] }, " << d - 1 << ", "
        << (centred ? 1 : 0) << " };\n";
     std::string last = "r.len[" + std::to_string(d - 1) + "]";
     if (rows)
-      os << "\treturn pass_mixed(r.buf[" << d - 2 << "], lines, " << nx
+      os << "\treturn pass_mixed(r.buf[" << inner << "], lines, " << nx
          << ", r.count, r.apart, " << last << ", outer, Mid{ r, "
          << (at >= 0 ? std::string("r.kept")
                      : "lines * r.P[" + std::to_string(d - 1) + "]")
          << " }, s);\n}\n\n";
     else
-      os << "\treturn pass_inner(r.buf[" << d - 2 << "], lines, " << nx << ", "
+      os << "\treturn pass_inner(r.buf[" << inner << "], lines, " << nx << ", "
          << last << ", outer, Mid{ r }, s);\n}\n\n";
     os << "} // namespace\n\n";
 

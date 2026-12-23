@@ -147,3 +147,15 @@ coordinate along their axis, so a set with its coil maps, ramps, function
 kernels (4.1 MiB).  On a card they are what would replace the set kernels
 for sizes and ranks the cuFFTDx pair and octet kernels do not cover; still
 opt-in (`MRLANG_LINES=1`) until measured there.
+
+## One transformed axis, and a matrix kept at places
+
+A transform along the last axis alone (1-D Cartesian normals and zero-filled
+forms) is taken too: the line is loaded and stored by a pass without a
+transform (`pass_each`), and the innermost pass is the only transform. A
+packed matrix with a table of places (`mri.mix %w at %places`) is read
+through the table in the innermost pass and is zero where the table is
+negative. The library holds 162 kernels in 5.6 MiB; the host tests cover 68
+cases. Not taken yet, by number of catalog forms: transforms that are not
+over the last axes (stacks, 28), a matrix that is not packed (14), a matrix
+per item.
