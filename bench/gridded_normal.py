@@ -4,7 +4,7 @@ and on samples that iGROG moved to the grid, by mrlang and by bartorch.
 
     python bench/gridded_normal.py [cuda|cpu] [form=toeplitz|gridded]
         [who=mrlang|bartorch] [mq=DIR] [maps=24] [card=8G]
-        [n=256] [keep=DIR]
+        [normal=lines] [n=256] [keep=DIR]
 
 The gridding is mri2qmap-bartorch's ``gridded_encoding`` (src/mri2qmap/encoding.py,
 over bartorch's ``igrog``), from its sources in ``mq``: mrlang gets the
@@ -34,6 +34,7 @@ from mrlang import _stream
 
 form, who = given.get("form", "gridded"), given.get("who", "mrlang")
 edge = int(given["maps"]) if "maps" in given else None
+normal = given.get("normal", True)  # "lines", "pairs": the kernels of mrlang's
 B.n = int(given.get("n", 256))
 cuda = device == "cuda"
 if cuda:
@@ -128,7 +129,8 @@ def main():
                 y = y.to(device)
         elif who == "mrlang":
             w = weights.to(device)
-            A = mr.NUFFT(traj.to(device).contiguous(), shape, weights=w, **how) @ C
+            k = traj.to(device).contiguous()
+            A = mr.NUFFT(k, shape, weights=w, toeplitz=normal, **how) @ C
             y = kspace.to(device) * w
         else:
             from mri2qmap.encoding import encoding
@@ -170,7 +172,8 @@ def main():
     A = N = b = None
     first = highest(prepare)
     print(
-        f"| {form} | {who} | card {given.get('card', 'whole')} | "
+        f"| {form} | {who} {given.get('normal', '')} | "
+        f"card {given.get('card', 'whole')} | "
         f"maps {edge or 'whole'} | prepare {took:.2f} s, "
         f"{first:.0f} MiB | normal {1e3 * once:.1f} ms | 34 steps {solved:.2f} s, "
         f"{top:.0f} MiB | error {B.off(z, x):.2e} |",
