@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import importlib.metadata
+import importlib.util
 import os
 import pathlib
+import platform
 import sys
 
 from . import _fft
@@ -63,8 +66,59 @@ def cpu_level() -> str:
 
 
 def _file(stem: str, kind: str) -> pathlib.Path:
-    path = _KERNEL_DIR / f"{stem}_{kind}{_SUFFIX}"
-    return leveled(path, cpu_level()) if kind == "cpu" else path
+    name = f"{stem}_{kind}{_SUFFIX}"
+    if kind == "cpu":
+        return leveled(_KERNEL_DIR / name, cpu_level())
+    return kernel_path(name)
+
+
+@functools.cache
+def _cuda_package() -> pathlib.Path | None:
+    """The libraries of the installed mrlang-cuda (src/cuda/), or None."""
+    spec = importlib.util.find_spec("mrlang_cuda")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    try:
+        ours = importlib.metadata.version("mrlang")
+        theirs = importlib.metadata.version("mrlang-cuda")
+    except importlib.metadata.PackageNotFoundError:  # a source checkout
+        pass
+    else:
+        if ours != theirs:
+            raise RuntimeError(
+                f"mrlang {ours} cannot load the libraries of mrlang-cuda {theirs}; "
+                f"run `pip install mrlang[cuda]=={ours}`"
+            )
+    return pathlib.Path(spec.submodule_search_locations[0]) / "_kernels"
+
+
+def kernel_path(name: str) -> pathlib.Path:
+    """Where the library ``name`` is: beside the package or, for a card's, in
+    the mrlang-cuda package.  A path that is no file where there is none."""
+    path = _KERNEL_DIR / name
+    # A folder named by MRLANG_KERNELS is used alone.
+    if path.is_file() or "MRLANG_KERNELS" in os.environ or "_cuda." not in name:
+        return path
+    folder = _cuda_package()
+    return folder / name if folder and (folder / name).is_file() else path
+
+
+def card_libraries() -> list[pathlib.Path]:
+    """Every card library here."""
+    folders = [_KERNEL_DIR]
+    if "MRLANG_KERNELS" not in os.environ and _cuda_package() is not None:
+        folders.append(_cuda_package())
+    return sorted(p for folder in folders for p in folder.glob("*_cuda.so"))
+
+
+def card_hint(kind: str) -> str:
+    """What to add to an error about a missing library of ``kind``: how to
+    get the card's, where they are not installed."""
+    if kind != "cuda" or kernel_path(f"runtime_cuda{_SUFFIX}").is_file():
+        return ""
+    if sys.platform.startswith("linux") and platform.machine() == "x86_64":
+        return "; the CUDA libraries are not installed: run `pip install mrlang[cuda]`"
+    return "; mrlang's CUDA libraries are built for Linux x86-64 only"
 
 
 def runtime(kind: str) -> ctypes.CDLL:
@@ -74,7 +128,8 @@ def runtime(kind: str) -> ctypes.CDLL:
         path = _file("runtime", kind)
         if not path.is_file():
             raise RuntimeError(
-                f"the mrlang runtime library {path} is missing; run tools/build_kernels.py"  # noqa: E501
+                f"the mrlang runtime library {path} is missing"
+                f"{card_hint(kind)} (in a source checkout, run tools/build_kernels.py)"
             )
         # Global, so that kernel libraries loaded afterwards bind to it.
         lib = ctypes.CDLL(str(path), mode=_GLOBAL)
@@ -145,7 +200,8 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
         path = _file("nufft", kind)
         if not path.is_file():
             raise RuntimeError(
-                f"the mrlang NUFFT module {path} is missing; run tools/build_nufft.py"
+                f"the mrlang NUFFT module {path} is missing"
+                f"{card_hint(kind)} (in a source checkout, run tools/build_nufft.py)"
             )
         if kind == "cpu":
             _preload_openmp()
@@ -578,7 +634,7 @@ def _panel_kernel(text: str, plain):
 def lines():
     """lines_cuda.so: forms written by the compiler as fused line-transform
     kernels (tools/build_lines.py), or None where it was not built."""
-    path = pathlib.Path(__file__).parent / "_kernels" / "lines_cuda.so"
+    path = kernel_path("lines_cuda.so")
     # Another build of the same kernels, for comparisons on a card
     # (tools/build_lines.py --dx: cuFFTDx as the transform).
     path = pathlib.Path(os.environ.get("MRLANG_LINES_LIBRARY", path))
@@ -613,7 +669,7 @@ def fast_lines():
     None where it was not built, with MRLANG_LINES_FAST=0, or beside another
     build named by MRLANG_LINES_LIBRARY.  A kernel of it answers 1 for what
     it was not compiled for, and the one of lines_cuda.so runs."""
-    path = pathlib.Path(__file__).parent / "_kernels" / "lines_fast_cuda.so"
+    path = kernel_path("lines_fast_cuda.so")
     off = os.environ.get("MRLANG_LINES_FAST") == "0"
     if off or "MRLANG_LINES_LIBRARY" in os.environ or not path.is_file():
         return None

@@ -1,0 +1,23 @@
+# mrlang's libraries for NVIDIA cards, which `pip install mrlang[cuda]` installs
+# (the arrangement of bartorch's src/cuda/).  tools/build_wheel.py fills
+# mrlang_cuda/_kernels and builds it beside mrlang's own wheel.  One serves
+# every CUDA version: the libraries carry PTX or their own code, link the CUDA
+# runtime statically and open the cuFFT that torch brings.
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mrlang-cuda"
+version = "0.1.0"
+description = "mrlang's libraries for NVIDIA cards, for mrlang[cuda]"
+readme = { text = "mrlang's libraries for NVIDIA cards. Install them as `pip install mrlang[cuda]`.", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+# The libraries follow mrlang's own interface, so the versions are the same.
+dependencies = ["mrlang==0.1.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["mrlang_cuda"]
+artifacts = ["mrlang_cuda/_kernels/*"]

@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import torch
 
 from ._linop import _DERIVED
-from ._runtime import wavelet_library
+from ._runtime import card_hint, wavelet_library
 from ._torchop import TorchOp
 
 _MAX_RANK = 8
@@ -256,7 +256,9 @@ class AnyWavelet(TorchOp):
         kind, rank = c.device.type, c.dim()
         lib = wavelet_library(kind)
         if lib is None:
-            raise RuntimeError(f"the wavelet module is not built for {kind}")
+            raise RuntimeError(
+                f"the wavelet module is not built for {kind}{card_hint(kind)}"
+            )
         # The inverse's adjoint is an analysis with the other pair of filters.
         bank = ctypes.byref(self.filters, 8 * self.taps * int(self._dual))
         stride = (ctypes.c_int64 * rank)(*c.stride())

@@ -298,10 +298,9 @@ def test_projection_during_the_simulation(device, coefficients, name):
 def test_shipped_cuda_code_keeps_to_what_every_card_has():
     """LLVM writes max.NaN for sm_60 too, and calls functions that no library
     here provides (__nv_fabsf): only the driver refuses either."""
-    import pathlib
+    from mrlang import _runtime
 
-    libraries = (pathlib.Path(mr.__file__).parent / "_kernels").glob("*_cuda.so")
-    for path in libraries:
+    for path in _runtime.card_libraries():
         code = path.read_bytes()
         assert b"max.NaN" not in code and b"min.NaN" not in code, path.name
         assert not re.search(rb"\.extern\s+\.func", code), path.name
