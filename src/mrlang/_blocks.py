@@ -292,6 +292,9 @@ class ADMMBlock(ProximalBlock):
         z: tuple[torch.Tensor, ...]
         u: tuple[torch.Tensor, ...]
         linear: LinearSolve
+        #: b - (N + rho sum_j G_j^H G_j) x, unless rho changes: the next solve
+        #: starts with one ``A^H A`` less, as in ``mr.admm``
+        e: torch.Tensor | None = None
         rho: float | torch.Tensor | None = None
         k: int = 0
         plans: dict = _plans()
@@ -327,7 +330,14 @@ class ADMMBlock(ProximalBlock):
         x = torch.zeros_like(b) if x0 is None else x0
         precond = bind(self.precond, G, b)
         linear = LinearSolve(G, self.cg_iters, self.cg_tol, precond)
-        return self.State(x, b, z, u, linear)
+        e = None
+        if self.rho.numel() == 1:
+            with torch.no_grad():
+                e = b.detach()
+                if x0 is not None:
+                    K = _tape.Plain(normal)
+                    e = K.left(b.detach(), x0.detach(), float(self.rho), linear)
+        return self.State(x, b, z, u, linear, e)
 
     def recorded(self, state: State, tol: float) -> State:
         # A step of the gradient starts its solve from zero, and has to finish it.
@@ -347,17 +357,20 @@ class ADMMBlock(ProximalBlock):
         # The duals carry 1 / rho.
         same = not self.rho.dim() or s.rho is None
         scale = 1.0 if same else s.rho / rho
-        rhs = [(1.0, s.b)]
+        rhs = []
         for g, z, u in zip(G, s.z, s.u, strict=True):
             if g is None:
                 rhs += [(rho, z), (-rho * scale, u)]
             else:
                 rhs.append((rho, t.apply(g.H, t.sum((1.0, z), (-scale, u)))))
-        x = t.solve(t.sum(*rhs), rho, s.linear, s.x)
+        if s.e is None:
+            x, e = t.solve(t.sum((1.0, s.b), *rhs), rho, s.linear, s.x), None
+        else:
+            x, e = t.resume(s.b, rhs, rho, s.linear, s.x, s.e)
         made = []
         for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
             image = x if g is None else t.apply(g, x)
             w = t.sum((alpha, image), (1.0 - alpha, z), (scale, u))
             made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
         z, u = zip(*made, strict=True) if made else ((), ())
-        return {"x": x, "z": z, "u": u, "rho": rho}
+        return {"x": x, "z": z, "u": u, "e": e, "rho": rho}

@@ -255,6 +255,15 @@ struct Mix {
 };
 
 /// r = b + rho (p - q), or b + rho p
+/// |w|^2
+template <class W> struct NormOf {
+  static constexpr int In = 0, Out = 1;
+  W w;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    s[0] += square<S>(w(i));
+  }
+};
+
 template <bool Both> struct Gap {
   static constexpr int In = 0, Out = 0;
   const cx *b, *p, *q;
@@ -483,6 +492,9 @@ public:
     run(Absorb{{c(u), c(z), c(g), real(of_u), real(of_z), real(of_g)}}, n);
   }
   void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
+  template <class W> void norm_of(W w, int slot, int64_t n) {
+    run(NormOf<W>{w}, n, {}, {slot});
+  }
   void mask(void *z, void *p, int64_t n) { run(Mask{c(z), c(p)}, n); }
   template <class W> void assign(W w, void *out, int64_t n) { run(Assign<W>{w, c(out)}, n); }
 };

@@ -34,8 +34,10 @@ enum OpKind : int32_t {
 
 /// Mirrors _tape.Op.
 struct Op {
-  int32_t kind, terms;
-  int32_t in[TERMS]; // TANGENT and MASK: in[0] is what the step returned
+  int32_t kind, terms; // SOLVE: how it starts, as for `cg`
+  // TANGENT and MASK: in[0] is what the step returned.  SOLVE from READY: the
+  // right-hand side is the residual less in[0] plus in[1].
+  int32_t in[TERMS];
   int32_t out, dual; // dual: or -1
   double c[TERMS];
   double t;
@@ -53,7 +55,6 @@ struct Layer {
   int64_t count;
   double tol; // of the linear solves, as are:
   int64_t iters, check;
-  int32_t started, padding; // the start is not zero
 };
 
 /// sum_i c_i in_i
@@ -162,7 +163,13 @@ template <class V> int64_t layer(V &v, Layer &f) {
       v.clear(S0, ROOM);
       o.system->rho = o.c[0];
       o.system->lam = o.c[1];
-      if (cg(v, *o.system, o.size, f.started, f.tol, f.iters, f.check) < 0)
+      if (o.terms == READY && f.tol > 0) {
+        const cx *r = static_cast<const cx *>(buffers[CG_R]);
+        const cx *e = static_cast<const cx *>(buffers[o.in[0]]);
+        const cx *b = static_cast<const cx *>(buffers[o.in[1]]);
+        v.norm_of(Sum<3>{{r, e, b}, {1, -1, 1}}, SIZE, o.size);
+      }
+      if (cg(v, *o.system, o.size, o.terms, f.tol, f.iters, f.check) < 0)
         return -1;
       break;
     default:
