@@ -524,7 +524,10 @@ def test_levels_and_numbers_of_the_iterations():
             net.levels.clear(), net.numbers.clear()
             with torch.no_grad():
                 solve(A.N, b, p, iters=4)
-            assert net.levels == pytest.approx(want) and net.numbers == [0, 1, 2, 3]
+            # admm ends with a linear solve: a step after it reaches no image.
+            n = 3 if solve is mr.admm else 4
+            assert net.levels == pytest.approx(want[:n])
+            assert net.numbers == [0, 1, 2, 3][:n]
     p, net = prior()
     with torch.no_grad():
         mr.Unrolled(mr.ADMMBlock(p), 4)(A.N, b)
