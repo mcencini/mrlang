@@ -2700,3 +2700,40 @@ def test_wave_segments_through_one_coil_loop(spatial, masked, centred):
     for op in (one, one.H, one.N):
         assert "not in the kernel catalog" not in op.plan()
     assert "1 fused kernel" in one.N.plan()
+
+
+@pytest.mark.parametrize("spatial", [(16, 16), (8, 12, 12)])
+@pytest.mark.parametrize("sampling", ["mask", "all", "traj"])
+@pytest.mark.parametrize("real", [True, False])
+def test_sets_of_maps_with_a_basis(spatial, sampling, real):
+    """``mr.Sense(maps, sets=True, basis=...)``: the image is ``(sets,
+    coefficients, *spatial)``, the matrix from sets to coils serves every
+    coefficient, and what follows is the subspace encoding of the coils.
+    It is the sum of each set's own subspace encoding."""
+    g = torch.Generator().manual_seed(19)
+    S, C, K, T = 2, 4, 3, 6
+    maps = torch.randn(S, C, *spatial, dtype=torch.complex64, generator=g)
+    B = torch.randn(K, T, dtype=torch.float32 if real else torch.complex64, generator=g)
+    if sampling == "traj":
+        traj = (torch.rand(T, 40, len(spatial), generator=g) - 0.5) * torch.tensor(
+            spatial
+        )
+        how = {"traj": traj, "weights": torch.rand(T, 40, generator=g) + 0.5}
+    elif sampling == "mask":
+        how = {"mask": (torch.rand(T, *spatial, generator=g) > 0.5).float()}
+    else:
+        how = {}
+    A = mr.Sense(maps, sets=True, basis=B, **how)
+    each = [mr.Sense(maps[s], basis=B, **how) for s in range(S)]
+    assert A.ishape == (S, K, *spatial) and A.oshape == each[0].oshape
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    assert rel(A(x), sum(each[s](x[s]) for s in range(S))) < 1e-5
+    assert rel(A.H(y), torch.stack([e.H(y) for e in each])) < 1e-5
+    assert rel(A.N(x), A.H(A(x))) < (1e-2 if sampling == "traj" else 1e-5)
+    for op in (A, A.H, A.N):
+        assert "not in the kernel catalog" not in op.plan()
+    if sampling != "traj":
+        assert "1 fused kernel" in A.N.plan()
+    with pytest.raises(ValueError, match="without a basis"):
+        mr.Sense(maps, slice_phase=torch.ones(S, *spatial), basis=B)

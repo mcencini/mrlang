@@ -369,6 +369,18 @@ def catalog() -> list[mr.LinearOperator]:
             ops.extend([A, A.H, A.N])
             A = _encodings._slices(c(2, 2, *small), (2, *small), mask, c(2, *small))
             ops.extend([A, A.H, A.N])
+            # The sets with a basis: image (sets, coefficients, *spatial).
+            for basis in (r(2, 2), c(2, 2)):
+                A = mr.Sense(
+                    c(2, 2, *small),
+                    mask=mask if mask is None else r(2, *small),
+                    sets=True,
+                    basis=basis,
+                )
+                ops.extend([A, A.H, A.N])
+        # Their matrix alone, in front of a NUFFT with a basis.
+        M = mr.Mix(c(2, 2, *small), (2, 2, *small), axis=0)
+        ops.extend([M, M.H])
         # Segments along the readout of a Cartesian scan (mr.Segmented):
         # the image times each segment's weights in front of the same.
         X = mr.Multiply(c(2, *small), small)

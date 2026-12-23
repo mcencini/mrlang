@@ -82,7 +82,8 @@ def Sense(  # noqa: N802
         The maps are ``(sets, coils, [z,] y, x)``: several sets of maps
         (ESPIRiT's second map, or the slices of a simultaneous multislice
         scan).  The image is ``(sets, [z,] y, x)`` and a coil's samples are
-        the sum over the sets.
+        the sum over the sets.  With a ``basis`` the image is
+        ``(sets, coefficients, [z,] y, x)``.
     slice_phase : tensor ``(sets, ...)`` broadcasting over one coil's k-space, optional
         Cartesian only, implies ``sets``: each set's samples times its own
         phase before the sets add up (the CAIPI shifts of simultaneous
@@ -93,12 +94,14 @@ def Sense(  # noqa: N802
         transform it was given as.
     """
     if sets or slice_phase is not None:
-        if basis is not None or positions is not None:
+        if positions is not None or isinstance(basis, tuple | list):
             raise ValueError(
-                "sets of maps go with a mask or a trajectory, without a basis"
+                "sets of maps go with a mask or a trajectory and at most one basis"
             )
+        if basis is not None and slice_phase is not None:
+            raise ValueError("a phase per set goes without a basis")
         return _with_sets(
-            maps, image_shape, mask, traj, weights, storage, slice_phase, nufft
+            maps, image_shape, mask, traj, weights, storage, slice_phase, nufft, basis
         )
     if maps.dim() not in (3, 4):
         raise ValueError(
@@ -713,7 +716,9 @@ def FieldCorrected(  # noqa: N802
 FIELD_MAP_BINS = 1024
 
 
-def _with_sets(maps, image_shape, mask, traj, weights, storage, phase, nufft):
+def _with_sets(
+    maps, image_shape, mask, traj, weights, storage, phase, nufft, basis=None
+):
     """``Sense`` with several sets of maps: see ``sets`` and ``slice_phase``.
 
     bartorch contracts the sets inside its coil loop (src/bartorch/linop/
@@ -723,6 +728,11 @@ def _with_sets(maps, image_shape, mask, traj, weights, storage, phase, nufft):
     transform, so the transform sees the coils and not coils times sets.
     With a phase per set the sets go through the transform apart, and the
     matrix that adds them is one row of phases per sample.
+
+    With a basis the image is ``(sets, coefficients, *spatial)``: the same
+    matrix per voxel serves every coefficient, and what follows is the
+    subspace encoding of the coils, so its normal keeps the packed function
+    (Cartesian) or the Toeplitz sets with the maps of every set inside.
     """
     from ._shape import Reshape
 
@@ -731,25 +741,32 @@ def _with_sets(maps, image_shape, mask, traj, weights, storage, phase, nufft):
             f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"
         )
     count, coils, spatial = maps.shape[0], maps.shape[1], tuple(maps.shape[2:])
-    image = (count, *spatial)
+    lead = () if basis is None else (int(basis.shape[0]),)
+    image = (count, *lead, *spatial)
     if image_shape is not None and tuple(image_shape) != image:
         raise ValueError(
             f"with {count} sets the image is {image}, not {tuple(image_shape)}"
         )
     by_coil = maps.transpose(0, 1).contiguous()  # (coils, sets, *spatial)
-    full = (coils, *spatial)
-    axes = range(1, 1 + len(spatial))
+    full = (coils, *lead, *spatial)
+    axes = range(len(full) - len(spatial), len(full))
     if phase is None:
         M = Mix(by_coil, image, axis=0)
         if traj is not None:
             if mask is not None:
                 raise ValueError("a trajectory takes weights, not a mask")
             nufft.pop("stack", None)
-            return NUFFT(traj, full, weights=weights, **nufft) @ M
+            return NUFFT(traj, full, weights=weights, basis=basis, **nufft) @ M
         if weights is not None or nufft:
             raise ValueError("weights and NUFFT options go with a trajectory")
         A = FFT(full, axes=axes) @ M
-        return A if mask is None else Sampling(mask, full) @ A
+        if basis is not None:
+            if basis.dim() != 2:
+                raise ValueError(
+                    f"a basis is (coefficients, frames), not {tuple(basis.shape)}"
+                )
+            A = Mix(basis.T, full, axis=1) @ A
+        return A if mask is None else Sampling(mask, A.oshape) @ A
     if traj is not None or weights is not None or nufft:
         raise ValueError("a phase per set is for Cartesian sampling")
     # The sets are added by a matrix of one row, which leaves an axis of
