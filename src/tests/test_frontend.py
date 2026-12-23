@@ -3629,3 +3629,35 @@ def test_the_generated_shared_form_is_the_default_on_a_card():
     with mr.memory(budget="4M"):
         lean = mr.Sense(maps, traj=traj.clone(), basis=basis)
         assert "zero-filled" not in lean.N.plan("cuda")
+
+
+@pytest.mark.parametrize("lead", [(3,), (2, 2)])
+def test_operators_broadcast_over_leading_axes(lead):
+    """An input with axes in front of the operator's own is a batch, as for
+    PyTorch's layers: every entry through the kernels of one entry, forward,
+    adjoint, normal and in a gradient."""
+    g = torch.Generator().manual_seed(5)
+
+    def c(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    space = (4, 12, 20)
+    mask = (torch.rand(space, generator=g) < 0.4).float()
+    traj = (torch.rand(200, 3, generator=g) - 0.5) * torch.tensor(space)
+    maps = c(3, *space)
+    for E in (mr.Sense(maps, mask=mask), mr.Sense(maps, traj=traj)):
+        for op in (E, E.H, E.N):
+            x = c(*lead, *op.ishape)
+            each = torch.stack([op(v) for v in x.reshape(-1, *op.ishape)])
+            for _ in range(2):  # the second time by the short way
+                y = op(x)
+                assert y.shape == (*lead, *op.oshape)
+                assert torch.allclose(y.reshape(each.shape), each, atol=1e-4)
+        x = c(*lead, *E.ishape).requires_grad_()
+        (E(x).abs() ** 2).sum().backward()
+        assert torch.allclose(x.grad, 2 * E.N(x.detach()), atol=1e-2, rtol=1e-3)
+    with pytest.raises(ValueError):
+        E(c(3, 5, 12, 20))
+    live = maps.clone().requires_grad_()
+    (mr.Sense(live, mask=mask)(c(*lead, *space)).abs() ** 2).sum().backward()
+    assert live.grad.shape == maps.shape
