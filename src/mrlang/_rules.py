@@ -112,7 +112,11 @@ def along(f: LinearOperator) -> tuple[int, ...]:
         varies = _varies(f.weights, rank, skip=1)
         return tuple(MIXES if a == f.axis else varies[a] for a in range(rank))
     if isinstance(f, Multiply) and not f.pairs:
-        return _varies(f.weights, rank)
+        # the weights as they were given: an axis they were expanded along
+        # for the kernel's sake is still one they do not vary along
+        constant = getattr(f, "_constant", ())
+        varies = _varies(f.weights, rank)
+        return tuple(SAME if a in constant else v for a, v in enumerate(varies))
     return (UNKNOWN,) * rank
 
 
@@ -149,3 +153,76 @@ def separable(op: LinearOperator) -> tuple[bool, ...] | None:
     if lib.mrlang_cpu_rules_separable(given, found) < 0:
         return None
     return tuple(bool(found[k]) for k in range(rank))
+
+
+def readout(op: LinearOperator) -> tuple[int | None, ...] | None:
+    """For each axis of ``op``'s output, the factor (counted in the order
+    of application) whose transform along it can be applied to the data
+    instead: everything after it treats the axis alike at every place, and
+    nothing before it mixes the axis.  None along the other axes."""
+    lib = rules_library()
+    if lib is None or not hasattr(lib, "mrlang_cpu_rules_readout"):
+        return None
+    factors = list(reversed(op._factors()))
+    rank = len(op.oshape)
+    words = [len(factors), rank]
+    for f in factors:
+        labels = along(f)
+        if len(labels) > 8:
+            return None
+        if len(f.oshape) < len(labels):
+            labels = labels[len(labels) - len(f.oshape) :]
+        lead = len(f.oshape) - len(f.ishape)
+        plain, adjoint = _plain(f)
+        kind = 2 if isinstance(plain, FFT) else 0
+        words += [lead, len(labels), *labels, *([0] * (8 - len(labels)))]
+        words += [kind, int(adjoint)]
+    given = (ctypes.c_int64 * len(words))(*words)
+    found = (ctypes.c_int32 * max(rank, 1))()
+    lib.mrlang_cpu_rules_readout.restype = ctypes.c_int64
+    if lib.mrlang_cpu_rules_readout(given, found) < 0:
+        return None
+    return tuple(found[k] if found[k] >= 0 else None for k in range(rank))
+
+
+def decouple(op: LinearOperator):
+    """``(reduced, to_data, axes)`` with ``op = to_data.H @ reduced``:
+    the transforms along ``axes`` (of the output) taken out of ``op`` and
+    applied to the data once, ``to_data(y)``.  ``reduced`` no longer mixes
+    those axes, so a reconstruction is one independent problem for each
+    place along them.  None where the readout rule finds no such axis.
+
+    The transform is unitary, so least squares with ``reduced`` and
+    ``to_data(y)`` is least squares with ``op`` and ``y``.
+    """
+    from ._linop import _product
+
+    found = readout(op)
+    if found is None or all(i is None for i in found):
+        return None
+    factors = list(reversed(op._factors()))
+    moved: dict[int, list[int]] = {}
+    for axis, i in enumerate(found):
+        if i is not None:
+            # the axis as the factor numbers it: no factor after the
+            # transform makes or sums a leading axis and mixes nothing
+            shift = sum(len(f.oshape) - len(f.ishape) for f in factors[i + 1 :])
+            moved.setdefault(i, []).append(axis - shift)
+    kept, axes, back = [], [], None
+    for i, f in enumerate(factors):
+        if i not in moved:
+            kept.append(f)
+            continue
+        plain, adjoint = _plain(f)
+        if adjoint or back is not None:
+            return None
+        rest = tuple(a for a in plain.axes if a not in moved[i])
+        if rest:
+            kept.append(FFT(plain.ishape, rest, centred=plain.centered))
+        shift = len(op.oshape) - len(plain.oshape)
+        axes = tuple(a + shift for a in moved[i])
+        back = FFT(op.oshape, axes, centred=plain.centered).H
+    if back is None or not kept:
+        return None
+    reduced = _product(list(reversed(kept)))
+    return reduced, back, axes

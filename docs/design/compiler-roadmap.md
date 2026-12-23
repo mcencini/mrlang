@@ -398,3 +398,130 @@ written by `mri-emit-lines`; the card keeps its five passes.
 | 4 coils, 96^3, through `mr.Sense(...).N` | 115 ms | 70 ms | 43 ms |
 | 4 coils, 64^3 | 25 ms | 24 ms | 12 ms |
 | 8 coils, 160^3 (kernel alone) | 1758 ms | 769 ms | 459 ms |
+
+### A matrix in the middle on the host
+
+`pass_planes` also holds the planes of every coefficient together and applies
+the packed matrix between their transforms. Measured through
+`mr.Sense(..., basis=, toeplitz="lines").N` (cloud CPU, 4 threads, 4 coils,
+4 coefficients): 96^3 404 ms against 1023 ms for the sets; 64^3 164 against
+274 (real basis) and 130 against 318 (complex); the two agree to 3e-7.
+It is not the default yet: with it as default 7 tests fail because the
+catalog has no zero-filled form for coil slabs of one, sets of maps and slice
+phases with a basis. Those forms come first, then the default.
+
+### The readout rule
+
+`rules::readout` (runtime/common/rules.h; `_rules.readout`, `_rules.decouple`
+in Python): along an axis that a transform mixes and that every factor after
+it treats alike (a mask given with size one along the readout), the transform
+moves to the data, `to_data(y)`, and the reduced operator no longer mixes the
+axis: `separable` then says the reconstruction is one independent problem for
+each place along the readout (Anderson, Tamir et al., arXiv 1809.04195). To
+read this, a weight's label is now `same` along the axes it was given with
+size one, also where the kernel had it expanded.
+
+Nothing applies the rule by itself yet, because with the present kernels the
+reduced operator is slower: 8 coils, 96 x 96 x 128, normal operator 28 ms
+whole against 183 ms reduced (the transform along two inner axes is strided),
+and with the readout leading 51 against 55 ms (no fused form). The gain the
+paper reports comes from the schedule, not the operator: each place along the
+readout solved as its own 2-D problem on one core, the whole solve inside the
+cache. That needs the solver's loop inside the piece, which is the next
+section.
+
+## Firm goals added on 2026-12-23 (Matteo)
+
+"of course the compiler shall be able to fuse the bloch model together with
+other operators, and also fuse with optimizer - IMO that is where it would
+clearly outperform existing high performance libraries", and "if a custom
+torch operator is set in between, it should fuse before and after".
+
+### A torch operator in the middle (holds today)
+
+Checked and now tested (`test_a_torch_operator_in_the_middle_leaves_both_sides_fused`,
+`..._keeps_the_toeplitz_normal_between_its_sides`): the factors before and
+after a `TorchOp` are each one kernel, forward and adjoint, and in the normal
+operator everything between the function and its adjoint is the one kernel
+`E.N` is by itself (the Toeplitz function for a NUFFT, never the gridding).
+The limit that remains is not the function's: a side that is not a catalog
+form as a whole, such as `Diagonal @ Diagonal`, runs as the largest catalog
+pieces. The catalog of passes removes it and therefore moves up, to directly
+after the model and solver interfaces below.
+
+### Signal models and solver steps as parts of passes
+
+Both are the same step for the compiler: something per voxel that joins a
+pass which is already there.
+
+| What | Where it joins | Kernels it adds |
+| --- | --- | --- |
+| model Jacobian `J` (per voxel, parameters to contrasts) | the first load: the loaded value is `J p` in place of the image | one load functor per model, not per product |
+| `J^H` | the last store | one store functor per model |
+| CG / FISTA / ADMM update (`x += a p`, `r -= a q`, threshold) | the last store of `A^H A p`, which already writes every voxel | one store functor per update |
+| dot products (`p^H A^H A p`, `r^H r`) | the same store, summed per block or thread and reduced at the end | none (a flag on the store) |
+| the next direction `p = r + b p` | the first load of the next application | one load functor |
+
+The number of kernels stays a sum, not a product, because the passes are
+templates over their load, middle and store (lines.cuh): a model or an update
+is one functor, and the catalog of passes holds passes and functors apart
+(pass kinds x functors written once, joined when the library is built for the
+combinations in use, or at load by a table of entry points for the host).
+Today the models with `J^H E^H E J` in one kernel are fixed catalog forms,
+and the solver's updates are passes of their own.
+
+Order by estimated gain (bytes moved per iteration, 3-D, card):
+
+1. Solver updates and dot products in the last store. A CG iteration on a
+   volume moves the image about 10 times outside the operator (two updates,
+   two dot products, the new direction) against 5 passes inside; fusing
+   leaves the operator's passes alone. Largest gain for Cartesian and
+   Toeplitz normals, where the operator is cheap; this is also what makes the
+   readout rule pay (the whole solve of one 2-D problem in cache).
+2. Catalog of passes (any run of pointwise factors, with a model or a user's
+   weights, is one kernel).
+3. Model Jacobians in load and store, generalising the fixed forms.
+
+Interfaces to agree: with the models thread, a per-voxel functor
+(`load(g)`, `store(g, v)` over parameter maps, with the Jacobian's columns)
+emitted from the model's own code; with the solver thread, the updates as
+store functors and the scalars returned by the kernel, so its loops call one
+entry point per iteration.
+
+### Labels beyond Liberman and Poser
+
+Matteo asked whether newer representations than fully connected, shared and
+independent help. Present labels: same, each, mixes, resizes, unknown. Three
+more are foreseen, each added only when a rule reads it:
+
+| Label | Operators | What a rule gains |
+| --- | --- | --- |
+| neighbours (reach r) | finite differences, wavelets, convolutions | pieces with an overlap of r instead of the whole axis |
+| in sequence | Bloch / EPG along the echo train | order fixed along the axis, voxels in parallel: the model as a load functor |
+| scattered | gridding and interpolation | the trajectory decides; pieces only after sorting into bins |
+
+A weight is also marked as changing at each iteration (a Jacobian) for the
+cost model. For the transform passes themselves, Monarch matrices (Dao et
+al., arXiv 2204.00595: products of block-diagonal matrices and permutations)
+describe exactly what a pass along one axis is, a block-diagonal factor
+between two permutations, so a schedule of passes could be written and
+compared as such a product; to be read before the catalog of passes is laid
+out.
+
+### One construct for "a step that carries a state"? (to weigh)
+
+Raised after Matteo asked about recurrent networks: an echo train (state =
+the magnetisation of a voxel, step = one pulse and its relaxation) and a
+solver (state = x, r, p, step = one iteration) are both a step applied again
+and again to a state. As one construct, fusing the optimizer is merging the
+end of one step with the start of the next, and fusing the model is merging
+a per-voxel recurrence into a neighbouring pass.
+
+First reading, to be settled with the solver and models threads: the two
+differ in the one property the rules read. The train's state is per voxel
+(`in sequence` along the train, `each` along space), so the whole recurrence
+fits inside one load or store functor. A solver's state is the whole image
+and its step contains passes that mix axes, so only the step's ends can join
+a pass. One description of the step (state, body, how many times) is worth
+having for both, since unrolled networks and autograd through iterations
+need it too; the fusion rules stay two, chosen by the labels of the state.

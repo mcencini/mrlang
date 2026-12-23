@@ -99,3 +99,46 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rules_separ
 
 	return found;
 }
+
+/* The readout rule: transforms that move to the data.
+ *
+ * `in`: as for `mrlang_cpu_rules_separable`, with two more values for each
+ * factor (twelve in all): its kind (rules.h, `Kind`) and whether it is an
+ * adjoint.
+ * `out`: for each axis of the output, the factor (in the order of
+ * application) whose transform along it moves to the data, or -1.
+ * Returns the number of such axes, or -1 for a description it cannot read.
+ */
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rules_readout(const int64_t* in, int32_t* out)
+{
+	const int count = (int)in[0];
+	const int rank = (int)in[1];
+	std::vector<Factor> all(count);
+
+	for (int i = 0; i < count; i++) {
+
+		const int64_t* f = in + 2 + 12 * i;
+
+		if ((f[1] < 0) || (f[1] > 8))
+			return -1;
+
+		all[i].lead = (int)f[0];
+
+		for (int a = 0; a < (int)f[1]; a++)
+			all[i].along.push_back((Along)f[2 + a]);
+
+		all[i].kind = (Kind)f[10];
+		all[i].adjoint = 0 != f[11];
+	}
+
+	const std::vector<int> found = readout(all, rank);
+	int64_t n = 0;
+
+	for (int k = 0; k < rank; k++) {
+
+		out[k] = found[k];
+		n += found[k] >= 0;
+	}
+
+	return n;
+}

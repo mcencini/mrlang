@@ -314,6 +314,65 @@ inline std::vector<bool> separable(const std::vector<Factor>& all, int rank)
 	return out;
 }
 
+/* The readout rule (Anderson, Tamir et al., arXiv 1809.04195, section on
+ * the fully sampled readout): along an axis that a transform mixes and
+ * that everything applied after it treats alike at every place (a mask
+ * that is the same along the readout), the transform commutes with what
+ * follows and can be applied to the data once, F_x^H y.  If nothing before
+ * the transform mixes the axis either, the product then runs in pieces
+ * along it: one problem for each place along the readout, independent of
+ * the others.
+ *
+ * For each axis of the output: the factor whose transform along it moves
+ * to the data, or -1. */
+inline std::vector<int> readout(const std::vector<Factor>& all, int rank)
+{
+	std::vector<int> out(rank, -1);
+
+	for (int k = 0; k < rank; k++) {
+
+		int a = k;
+		int found = -1;
+		bool ok = true;
+
+		for (int i = (int)all.size() - 1; ok && (i >= 0); i--) {
+
+			const Factor& f = all[i];
+
+			if ((a < 0) || (a >= (int)f.along.size())) {
+
+				ok = false;
+				break;
+			}
+
+			const Along l = f.along[a];
+
+			if (found < 0) {
+
+				/* after the transform: alike at every place */
+				if ((Along::Mixes == l) && (Kind::FFT == f.kind) && (0 == f.lead))
+					found = i;
+				else if (Along::Same != l)
+					ok = false;
+
+			} else if ((Along::Same != l) && (Along::Each != l)) {
+
+				ok = false; /* before it: in pieces */
+			}
+
+			if ((f.lead > 0) && (a < f.lead))
+				break;
+
+			a -= f.lead;
+		}
+
+		if (ok && (found >= 0))
+			out[k] = found;
+	}
+
+	return out;
+}
+
 /* What a factor became, for whoever asks from outside (Python, a plan's
  * text): its part and, for a part of a stage, which stage. */
 enum class Part : int32_t {

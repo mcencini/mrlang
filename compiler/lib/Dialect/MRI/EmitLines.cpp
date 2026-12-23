@@ -1072,7 +1072,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // the two inner axes, the middle and the way back are taken a plane at
     // a time (lines.cuh, `pass_planes`), three passes over the volume in
     // place of five.
-    const bool planes = d == 3 && !rows;
+    const bool planes = d == 3;
     if (!oneBlock) {
       os << "\t\t\tok = in0(r, s);\n";
       if (planes)
@@ -1100,7 +1100,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (planes)
       os << "#ifdef MRLANG_LINES_LIBRARY\n"
          << "\t\t\tok = pass_planes(r.buf[0], r.P[0], r.n[1], r.n[2], r.len[0], r.len[1], r.len[2], "
-         << (centred ? 1 : 0) << ", Mid{ r }, s);\n"
+         << (centred ? 1 : 0) << ", "
+         << (rows ? "r.count, A, Mid{ r, " +
+                        (at >= 0 ? std::string("r.kept")
+                         : inside ? std::string("r.entry")
+                                  : std::string("W")) +
+                        " }"
+                  : std::string("1, A, Mid{ r }"))
+         << ", s);\n"
          << "#else\n\t\t\tok = mid(r, s);\n#endif\n";
     else if (!oneBlock)
       os << "\t\t\tok = mid(r, s);\n";

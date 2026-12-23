@@ -1018,7 +1018,13 @@ class NUFFT(LinearOperator):
         schedule"): 4 coils 96^3, 66 ms against 132 ms for the sets; 8 coils
         160^3, 769 against 1758; one thread 299 against 434.  The function
         takes what the eight sets take.  In 2-D the plain kernels are
-        faster, and a matrix in the middle is not written for the host yet.
+        faster.  With a basis the host kernels hold the planes of all
+        coefficients together and apply the matrix between their transforms
+        (``toeplitz="lines"``): 4 coils, 4 coefficients, 96^3, 404 ms
+        against 1023 for the sets; 64^3, 164 against 274 (real basis), 130
+        against 318 (complex).  Not the default yet: the catalog lacks the
+        zero-filled forms for coil slabs, sets of maps and slice phases
+        with a basis, which the sets have.
         """
         from ._runtime import cpu_lines
 

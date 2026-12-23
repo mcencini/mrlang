@@ -936,55 +936,84 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
  * (P0, n1, n2) is zero-filled to (P1, P2), transformed along both, through
  * the middle and back, and its corner returned, in a buffer of its own.
  * What the passes along y, the innermost pass and the passes back do in
- * three trips over the volume, in one. */
+ * three trips over the volume, in one.  With a matrix in the middle the
+ * plane of every coefficient is held, `apart` from one to the next. */
 template <class Op>
-bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l1, Length l2, unsigned centred, Op op, cudaStream_t)
+auto middle(const Op& op, size_t g, cplx* v, unsigned, int) -> decltype(op.mix(g, v), void())
+{
+	op.mix(g, v);
+}
+
+template <class Op>
+void middle(const Op& op, size_t g, cplx* v, unsigned, long)
+{
+	v[0] = op.mid(g, v[0]);
+}
+
+template <class Op>
+bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l1, Length l2, unsigned centred, unsigned count, size_t apart, Op op, cudaStream_t)
 {
 	const unsigned P1 = l1.P, P2 = l2.P;
+	const size_t S = (size_t)P1 * P2;
+
+	if (count > MRLANG_LINES_MOST)
+		return false;
 
 	over_threads(P0, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> plane((size_t)P1 * P2);
+		std::vector<cplx> planes(S * count);
 		const int64_t shape[2] = { (int64_t)P1, (int64_t)P2 };
 		const int64_t strides[2] = { (int64_t)P2, 1 };
 
 		for (size_t z = begin; z < end; z++) {
 
-			cplx* w = B + z * n1 * n2;
+			for (unsigned c = 0; c < count; c++) {
 
-			for (size_t y = 0; y < n1; y++) {
+				cplx* plane = planes.data() + c * S;
+				const cplx* w = B + c * apart + z * n1 * n2;
 
-				memcpy(plane.data() + y * P2, w + y * n2, sizeof(cplx) * n2);
-				memset((void*)(plane.data() + y * P2 + n2), 0, sizeof(cplx) * (P2 - n2));
+				for (size_t y = 0; y < n1; y++) {
+
+					memcpy(plane + y * P2, w + y * n2, sizeof(cplx) * n2);
+					memset((void*)(plane + y * P2 + n2), 0, sizeof(cplx) * (P2 - n2));
+				}
+
+				memset((void*)(plane + n1 * P2), 0, sizeof(cplx) * (P1 - n1) * P2);
+
+				mrlang_cpu_fft_strided_f32(plane, 2, shape, strides, 3, 1, 1.0, 1);
 			}
-
-			memset((void*)(plane.data() + n1 * P2), 0, sizeof(cplx) * (P1 - n1) * P2);
-
-			mrlang_cpu_fft_strided_f32(plane.data(), 2, shape, strides, 3, 1, 1.0, 1);
 
 			const size_t g0 = (size_t)place(l0, (unsigned)z, centred) * P1;
 
 			for (unsigned y = 0; y < P1; y++) {
 
 				const size_t g1 = (g0 + place(l1, y, centred)) * P2;
-				cplx* row = plane.data() + (size_t)y * P2;
+				const size_t at = (size_t)y * P2;
 
-				if (centred) {
+				for (unsigned e = 0; e < P2; e++) {
 
-					for (unsigned e = 0; e < P2; e++)
-						row[e] = op.mid(g1 + place(l2, e, 1), row[e]);
+					cplx v[MRLANG_LINES_MOST];
 
-				} else {
+					for (unsigned c = 0; c < count; c++)
+						v[c] = planes[c * S + at + e];
 
-					for (unsigned e = 0; e < P2; e++)
-						row[e] = op.mid(g1 + e, row[e]);
+					middle(op, g1 + place(l2, e, centred), v, count, 0);
+
+					for (unsigned c = 0; c < count; c++)
+						planes[c * S + at + e] = v[c];
 				}
 			}
 
-			mrlang_cpu_fft_strided_f32(plane.data(), 2, shape, strides, 3, 0, 1.0, 1);
+			for (unsigned c = 0; c < count; c++) {
 
-			for (size_t y = 0; y < n1; y++)
-				memcpy(w + y * n2, plane.data() + y * P2, sizeof(cplx) * n2);
+				cplx* plane = planes.data() + c * S;
+				cplx* w = B + c * apart + z * n1 * n2;
+
+				mrlang_cpu_fft_strided_f32(plane, 2, shape, strides, 3, 0, 1.0, 1);
+
+				for (size_t y = 0; y < n1; y++)
+					memcpy(w + y * n2, plane + y * P2, sizeof(cplx) * n2);
+			}
 		}
 	});
 
