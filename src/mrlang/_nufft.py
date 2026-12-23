@@ -11,6 +11,7 @@ crop), with the transfer function computed once from the trajectory.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import itertools
 import math
 import weakref
@@ -329,6 +330,20 @@ class _SetWalk(LinearOperator):
         return out
 
 
+#: The Toeplitz normals alive now, by what they were made from.
+_FUNCTIONS: dict = {}
+
+
+def _digest(t: torch.Tensor) -> tuple:
+    data = t.detach().resolve_conj().cpu().contiguous()
+    raw = torch.view_as_real(data) if data.is_complex() else data
+    return (
+        tuple(t.shape),
+        str(t.dtype),
+        hashlib.blake2b(raw.numpy().tobytes(), digest_size=16).digest(),
+    )
+
+
 class NUFFT(LinearOperator):
     """Image to non-Cartesian k-space samples.
 
@@ -475,9 +490,55 @@ class NUFFT(LinearOperator):
 
     def _toeplitz(self) -> LinearOperator:
         """A^H A as a convolution with the point-spread function, on a grid
-        of twice the size: no gridding and no samples at run time."""
+        of twice the size: no gridding and no samples at run time.
+
+        The function depends on where the samples lie and what they weigh,
+        not on the maps or the data, so operators over the same samples
+        share it (bartorch keeps the last one made, ``octet_kept`` in
+        src/csrc/substitute/nufft_finufft.c).  Here it is shared for as long
+        as one of them lives, and goes with the last, as every operator's
+        memory does (docs/design/ownership.md)."""
         if "_stack_plane" in self.__dict__:  # a full stack: mr.Sense
             return self._stack_plane._toeplitz()
+        key = self._samples_key()
+        if key is not None:
+            found = _FUNCTIONS.get(key)
+            out = None if found is None else found()
+            if out is not None:
+                return out
+        out = self._toeplitz_made()
+        if key is not None:
+            try:
+                _FUNCTIONS[key] = weakref.ref(
+                    out, lambda _, key=key: _FUNCTIONS.pop(key, None)
+                )
+            except TypeError:  # an operator that takes no weak reference
+                pass
+        return out
+
+    def _samples_key(self):
+        """What the function is made from, or None where it is not shared
+        (samples or weights that are being differentiated)."""
+        from . import _stream
+
+        parts = [self.traj, self.weights, self.basis]
+        if any(t is not None and t.requires_grad for t in parts):
+            return None
+        return (
+            *(None if t is None else _digest(t) for t in parts),
+            self.ishape,
+            str(self.traj.device),
+            self.toeplitz,
+            self.tolerance,
+            self.upsampling,
+            self.storage,
+            self.compress,
+            self._stream_sets,
+            self._scale,
+            repr(_stream._SETTINGS.get()),
+        )
+
+    def _toeplitz_made(self) -> LinearOperator:
         ndim = len(self.spatial)
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.

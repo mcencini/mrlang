@@ -2821,3 +2821,37 @@ def test_wave_with_acquired_phase_encodes(spatial, basis):
     assert "1 fused kernel" in W.N.plan()
     with pytest.raises(ValueError, match="mask or positions"):
         mr.Wave(maps, readout, psf, positions=pos, mask=torch.ones(over))
+
+
+def test_function_shared_by_operators_over_the_same_samples():
+    """The Toeplitz function depends on the samples and their weights, not
+    on the maps: a second operator over the same samples takes the first's
+    (bartorch ``octet_kept``), and it goes when the last of them does."""
+    import gc
+
+    from mrlang import _nufft
+
+    g = torch.Generator().manual_seed(31)
+    spatial = (24, 24)
+    traj = (torch.rand(500, 2, generator=g) - 0.5) * 24
+    w = torch.rand(500, generator=g) + 0.5
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    before = len(_nufft._FUNCTIONS)
+    A = mr.Sense(maps, traj=traj, weights=w)
+    B = mr.Sense(2 * maps, traj=traj.clone(), weights=w.clone())
+    NA, NB = A.N, B.N
+    assert len(_nufft._FUNCTIONS) == before + 1
+    x = torch.randn(spatial, dtype=torch.complex64, generator=g)
+    assert rel(NB(x), 4 * NA(x)) < 1e-6
+    assert rel(NB(x), B.H(B(x))) < 1e-2
+    # Other weights, another tolerance or a live trajectory: its own.
+    C = mr.Sense(maps, traj=traj, weights=2 * w)
+    NC = C.N
+    assert len(_nufft._FUNCTIONS) == before + 2
+    assert rel(NC(x), 4 * NA(x)) < 1e-5
+    D = mr.Sense(maps, traj=traj.clone().requires_grad_(), weights=w)
+    ND = D.N
+    assert len(_nufft._FUNCTIONS) == before + 2
+    del A, B, C, D, NA, NB, NC, ND
+    gc.collect()
+    assert len(_nufft._FUNCTIONS) == before
