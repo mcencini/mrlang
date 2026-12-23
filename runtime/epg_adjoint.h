@@ -23,7 +23,7 @@ namespace mrlang_epg {
 using namespace mrlang;
 
 enum : int32_t { FIXED = 4, SPOIL = 16, INVERT = 32 };
-enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, VELOCITY, LINE, TISSUE };
+enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, VELOCITY, TISSUE };
 enum { BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY, BY_MOMENT, PER_ROW };
 enum { BY_DELAY, BY_TURN, BY_SWAY, PER_SAMPLE };
 enum { P, M, Z, WHICH }; // times the set
@@ -40,7 +40,7 @@ struct Problem {
   const float *row_values;
   // (samples, sample_width): flags, shifts, output; with pools the interval's.
   const int32_t *sample_ints;
-  const float *sample_times;  // (samples, time_width): time, lapse; first moment
+  const float *sample_times;  // (samples, time_width): time, lapse; with flow the first moment
   const float *factors;       // (samples, coefficients, 2)
   const float *tissue[TISSUE], *direction[TISSUE]; // (voxels), or null
   const float *cotangent, *cotangent_direction;    // (outputs, voxels, 2)
@@ -56,6 +56,9 @@ struct Problem {
   // cos and sin of its phase; and the gradient by drive and phase, from zero.
   const float *shims;
   float *by_shims; // (parts, 2 shims, voxels)
+  // With a semisolid pool: (2 shapes, voxels), what it absorbs of each shape of
+  // pulse and the derivative of that by the field.
+  const float *lines, *lines_direction;
   int64_t rows, samples, coefficients, outputs, states, voxels, stretch, knots;
   int64_t intervals, wide, driven; // the last: how many shims
   int32_t projected, sets, pools, semisolid;

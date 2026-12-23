@@ -1349,11 +1349,13 @@ void Emitter::sample(Value j) {
     if (by(DIFFUSION))
       set(decay, m.mul(m.mul(t, m.cst(-1.0 / 3.0)), e), 2);
   });
+  // Where the states carry the field, the lapse is not the unrefocused time.
+  auto unrefocused = [&] { return m.magnitude(time(velocity ? 4 : 1)); };
   if (b0)
     when(flag(flags, NEW_LAPSE), [&] {
       Value t = time(1);
       auto [cosine, sine] = precession(t, velocity ? time(2) : Value());
-      Value size = m.magnitude(t);
+      Value size = unrefocused();
       Value spread = m.expAndExpm1(m.neg(m.mul(rate3, size))).first;
       set(lapse, m.mul(spread, cosine), 0);
       set(lapse, m.neg(m.mul(spread, sine)), 1);
@@ -1445,7 +1447,7 @@ void Emitter::sample(Value j) {
         Value w = m.mul(time(wrt[t - 1] == B0 ? 1 : 2), m.cst(TWO_PI)); // times -i
         v = {m.mad(w, out[0].second, v.first), m.sub(v.second, m.mul(w, out[0].first))};
       } else if (t > 0 && wrt[t - 1] == T2_PRIME) {
-        Value w = m.mul(m.magnitude(time(1)), slope3);
+        Value w = m.mul(unrefocused(), slope3);
         v = {m.mad(w, out[0].first, v.first), m.mad(w, out[0].second, v.second)};
       }
       out.push_back(v);

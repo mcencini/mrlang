@@ -262,6 +262,8 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     part that does within the interval (all from 1 on), and what replaces it is
     at rest, so relaxation gains a factor of 1 less that part.
     `sample_times[j, 3]` is the same up to the sample; zeros leave inflow out.
+    `sample_times[j, 4]` is the time the sample has gone unrefocused, which T2'
+    damps it by.
 
     `profile` makes pulses the rotations of shaped ones at one place across
     the slice: `profile[shape, knot]` holds the Cayley-Klein pair and its
