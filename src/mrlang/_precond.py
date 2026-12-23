@@ -280,8 +280,8 @@ def bind(precond, G, like: torch.Tensor):
 def _orthonormal(w: torch.Tensor, real: int, eps: float, scale=None):
     """For matrices ``w (outputs, inputs, *spatial)`` whose first ``real``
     inputs are real numbers (times ``scale``, if given) and whose last, if any
-    more, is complex: ``S`` with ``S S^T = (Re(w^H w) + eps)^-1`` as real matrices, and the mean over
-    voxels of ``w S (w S)^H``, for a trace of one.
+    more, is complex: ``S`` with ``S S^T = (Re(w^H w) + eps)^-1`` as real
+    matrices, and the mean over voxels of ``w S (w S)^H``, for a trace of one.
 
     Eliminating the complex input first leaves its block a multiple of the
     identity on real and imaginary parts, so ``S`` acts on complex numbers: a
