@@ -1029,7 +1029,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\tif ((count > MRLANG_LINES_MOST) || (shared_of(r.P[" << d - 1
          << "], (unsigned)count) > MRLANG_LINES_SHARED))\n\t\treturn 1;\n\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * A * count);\n"
-       << "\tcplx* second = " << (d == 3 ? "(cplx*)scratch(1, sizeof(cplx) * B * count)" : "first") << ";\n\n"
+       << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
+       << "\tcplx* second = " << (d == 3 ? "(cplx*)scratch(1, sizeof(cplx) * B * count)" : "first") << ";\n"
+       << (d == 3 ? "#endif\n\n" : "\n")
        << "\tif ((nullptr == first) || (nullptr == second))\n\t\treturn 2;\n\n"
        << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
        << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n"
@@ -1076,7 +1078,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (!oneBlock) {
       os << "\t\t\tok = in0(r, s);\n";
       if (planes)
-        os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = ok && in1(r, s);\n#endif\n";
+        os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = ok && (until(2) || in1(r, s));\n#endif\n";
       else if (d == 3)
         os << "\t\t\tok = ok && in1(r, s);\n";
     }
@@ -1108,7 +1110,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                         " }"
                   : std::string("1, A, Mid{ r }"))
          << ", s);\n"
-         << "#else\n\t\t\tok = mid(r, s);\n#endif\n";
+         << "#else\n\t\t\tok = until(3) || mid(r, s);\n#endif\n";
     else if (!oneBlock)
       os << "\t\t\tok = mid(r, s);\n";
     os << "\t\t}\n\n"
@@ -1123,7 +1125,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       }
     });
     if (planes)
-      os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = out1(r, s);\n#endif\n\t\t\tok = ok && ";
+      os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = until(4) || out1(r, s);\n#endif\n\t\t\tok = ok && ";
     else if (d == 3)
       os << "\t\t\tok = out1(r, s) && ";
     else
@@ -1131,7 +1133,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (oneBlock)
       os << "whole(r, s);\n";
     else
-      os << "out0(r, s);\n";
+      os << (planes ? "(until(5) || out0(r, s));\n" : "out0(r, s);\n");
     os << "\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
   }
 };

@@ -549,3 +549,98 @@ an MRI encoding. It still runs as 3 kernels today, because the catalog holds
 that product only with a complex kernel (`mr.Convolve`), not with real
 weights: one more case for the catalog of passes. No susceptibility
 operator is asked for now.
+
+### Memory decides for a subspace in 3-D (Matteo, 2026-12-23)
+
+"double grid means we store volumes 8 times larger ... using cosets was the
+only way to make subspace toeplitz feasible in 3D". Hard requirement: the
+memory-tight sets, their function streamed from page-locked host memory a
+set at a time (`_SetWalk`), stay available and are what runs when the shared
+schedule does not fit the budget with its headroom.
+
+What the shared schedule holds, as the code stands (n^3 image of I bytes,
+rank K, K(K+1)/2 = E entries in the packed function):
+
+| | function on the device | intermediates for one coil |
+| --- | --- | --- |
+| sets, streamed | 2 sets of E n^3 values (two slots) | K images |
+| shared schedule on a card | all of it: 8 E n^3 values | K (2 I + 4 I): the volumes after the passes along z and y |
+| shared schedule on the host | all of it | K 2 I, and a plane for each thread |
+
+At 256^3 and rank 4 the function is 5.0 GiB as float32 (2.5 GiB as
+bfloat16) and the card's intermediates 3 GiB: it cannot run on an 8 GB card,
+and does not: on a card the generated kernels are opt-in, and the default is
+the pair kernels where they fit half the budget, else the sets, streamed.
+On the host the shared schedule is the default only without a basis.
+
+A schedule in between, as a rule (not written yet): the zero-filled
+transform along the outermost axis split by parity, which is two transforms
+at the image's length, of the image and of the image under a ramp; the inner
+axes keep their shared passes. One split halves the function and the
+intermediates held at once, two splits quarter them, three are the sets.
+The number of splits is then the cost model's choice of memory against
+passes, and the function of the part not in use can be streamed as the sets
+are.
+
+## Memory first (Matteo, 2026-12-23)
+
+"My point is that compiler must be able to optimize these things ... 0.2GB is
+super comfortable pretty much everywhere whereas a few gigs is not
+guaranteed", and: "the handmade bartorch version was exactly driven by these
+principles". The generated kernels were developed against time alone. That
+was wrong, and this section replaces "fallback" above: the small footprint is
+the starting point, and memory is spent only where it is free and buys time.
+
+### What bartorch does, and what each choice saves
+
+Read again in `src/csrc/substitute/nufft_finufft.c`, `ops/paired.cu`,
+`ops/paired_rank.cu`, `ops/octet.cu` (bartorch f1f90a5). n^3 image, rank K,
+E = K(K+1)/2.
+
+| Choice in bartorch | Where | What it saves |
+| --- | --- | --- |
+| eight sets at the image's size in place of the doubled grid | `coset_shift`, `coset_normal` | intermediates of 1 image a coefficient in place of 8 |
+| upper triangle of the function only | `upper_triag`, `md_tenmul_upper_triag2` | E entries in place of K^2 (10 for 16 at rank 4) |
+| real function for a real basis | `conf.real`, `psf_size` | half |
+| bfloat16 where sets are paired | `to_bf16`, converted in place and the copy shrunk | half again, on the host too |
+| the function stays in page-locked host memory; a unit at a time crosses into a slot | `psf_host`, `open_slots`, `issue_coset`, `fetch_coset` | on the card 1/8 (sets) or 1/4 (pairs) of the function, in two slots so the next crosses while this one is convolved |
+| only the places the samples reach | `compress_psf`, `spread_mask` | 14 to 87 % of the function for spokes |
+| the unit is a pair of sets that differ along x | `paired.cu`: z and y at length n shared, x for each set | 20 passes for 48 with intermediates still at the image's size: speed without leaving the small footprint |
+| coil slab at a time, maps made per slab | `fetch_slab`, `sense.c` | the maps of the slab in use only |
+| one transform to an execute on a card | `fi_side.ntrans` | cuFINUFFT's working set flat |
+| all eight on the card (octet) | `exact_octet`, only for one coefficient, a real function kept whole | nothing: the one place it spends memory, where the function is small |
+
+So bartorch's subspace schedule already is the "parity split": two axes by
+parity (four units), the third shared inside the kernel, the function in
+bfloat16 streamed a unit at a time. At 256^3 and rank 4 it holds about 1.6
+GiB on the card (two slots of 10 x 2 x 256^3 bfloat16 values, 640 MiB each,
+and two volumes a coefficient); every set at once holds 5 GiB of function
+and 3 GiB of volumes.
+
+### Where mrlang stands against that
+
+| | mrlang today |
+| --- | --- |
+| sets, triangle, real, bfloat16 (`low_memory`), reach, coil kernels | ported |
+| function streamed a set at a time, two slots (`_SetWalk`) | ported, with the plain set kernels (cuFFT between passes) |
+| pair kernels (`_paired.Pairs`) | ported, but the port keeps all eight sets on the card: bartorch's slots and bfloat16-by-default were left out. A regression against bartorch, to be closed first. |
+| generated line kernels | every set at once only; never the default on a card |
+
+### What follows
+
+1. Acceptance rule, in code (`_cost.accepted`, `_cost.shared`,
+   `_cost.streamed`; tests at rank 4 for 192^3 and 256^3 and under a budget
+   set by hand): a generated schedule is a default only where it holds no
+   more than bartorch's schedule for the same problem, or the extra is free
+   within the budget. The CPU default now asks it.
+2. Pair kernels streamed as in bartorch: units of two sets in bfloat16
+   through `_SetWalk`'s slots.
+3. The generated low-memory schedule: `mri-emit-lines` for a unit (ramps
+   along the split axes in load and store, zero-fill along the shared ones),
+   so the fused passes exist at every number of splits, 0 to 3, with the
+   function of the unit streamed. Any rank and size, where the pair kernels
+   have ranks 1 and 4 and three cubic sizes.
+4. The cost model chooses the number of splits: smallest footprint first,
+   more only where it fits the budget and the estimate says it pays.
+5. Every benchmark prints the memory of the whole card beside the time
+   (`bench_lines.py` does from now on).

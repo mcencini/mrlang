@@ -44,7 +44,24 @@ def check() -> None:
     direct = torch.einsum("ji,jk,ik->j", ey, ex, x.to(torch.complex128)) / n
     error = rel(A(x).to(torch.complex128), direct)
     assert error < 1e-2, f"non-uniform FFT: {error}"
-    print(f"{mr.cpu_level()}: kernels, FFT and NUFFT ok")
+
+    # The rules that decide, and the line kernels: in 3-D the Toeplitz normal
+    # runs as one of them.
+    from mrlang import _rules, _runtime
+
+    assert _rules.rules_library() is not None, "no rules module"
+    assert _runtime.cpu_lines() is not None, "no CPU line kernels"
+    shape = (10, 12, 14)
+    traj = (torch.rand(900, 3, generator=g) - 0.5) * torch.tensor(shape)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    volume = torch.randn(shape, dtype=torch.complex64, generator=g)
+    E = mr.Sense(maps, traj=traj)
+    before = _runtime.LINE_CALLS["fused"]
+    got = E.N(volume)
+    assert _runtime.LINE_CALLS["fused"] == before + 1, E.N.plan()
+    error = rel(got, E.H(E(volume)))
+    assert error < 5e-3, f"line kernels: {error}"
+    print(f"{mr.cpu_level()}: kernels, FFT, NUFFT and line kernels ok")
 
 
 def main() -> None:

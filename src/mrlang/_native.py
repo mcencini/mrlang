@@ -216,6 +216,14 @@ class Program:
                 lambda v: _apply._run(op, v), x, y, f"{op!r} takes too many arrays"
             )
             return
+        if not isinstance(step.fn, ctypes._CFuncPtr):
+            # A kernel behind a Python wrapper (the line kernels set their
+            # stream and hand over to the plain kernel for a length they
+            # do not take): it has no address to call from the loop.
+            self._host(
+                lambda v: _apply._run(op, v), x, y, f"{op!r} is called through Python"
+            )
+            return
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, step]
         fn = ctypes.cast(step.fn, ctypes.c_void_p)

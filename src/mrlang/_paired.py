@@ -145,8 +145,13 @@ class Pairs(LinearOperator):
         return self  # a real symmetric function: self-adjoint
 
     def _around(self, left, right) -> LinearOperator:
+        from ._coils import CoilKernels
         from ._linop import Coils
 
+        # Maps kept as k-space kernels are made a slab at a time; asking for
+        # them whole here would make and keep the bank of all coils.
+        if isinstance(right, CoilKernels):
+            return None
         maps = getattr(right, "weights", None)
         ok = (
             isinstance(right, Coils)
@@ -285,8 +290,13 @@ class Octet(LinearOperator):
         return self
 
     def _around(self, left, right) -> LinearOperator:
+        from ._coils import CoilKernels
         from ._linop import Coils
 
+        # Maps kept as k-space kernels are made a slab at a time; asking for
+        # them whole here would make and keep the bank of all coils.
+        if isinstance(right, CoilKernels):
+            return None
         maps = getattr(right, "weights", None)
         ok = (
             isinstance(right, Coils)

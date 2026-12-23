@@ -349,10 +349,13 @@ _FUNCTIONS: dict = {}
 def _digest(t: torch.Tensor) -> tuple:
     data = t.detach().resolve_conj().cpu().contiguous()
     raw = torch.view_as_real(data) if data.is_complex() else data
+    # The tensor's own memory, read without NumPy, which mrlang does not need.
+    size = raw.numel() * raw.element_size()
+    held = (ctypes.c_char * size).from_address(raw.data_ptr()) if size else b""
     return (
         tuple(t.shape),
         str(t.dtype),
-        hashlib.blake2b(raw.numpy().tobytes(), digest_size=16).digest(),
+        hashlib.blake2b(held, digest_size=16).digest(),
     )
 
 
@@ -1023,11 +1026,25 @@ class NUFFT(LinearOperator):
         (``toeplitz="lines"``): 4 coils, 4 coefficients, 96^3, 404 ms
         against 1023 for the sets; 64^3, 164 against 274 (real basis), 130
         against 318 (complex).  Not the default yet: the catalog lacks the
-        zero-filled forms for coil slabs, sets of maps and slice phases
-        with a basis, which the sets have.
+        zero-filled forms for sets of maps and slice phases with a basis,
+        which the sets have.
         """
+        from . import _cost, _stream
         from ._runtime import cpu_lines
 
+        # Memory first: every set at once is taken only where what it holds
+        # is no more than the streamed sets hold, or is free within the
+        # budget (which leaves the headroom alone).
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        real = self.basis is None or not self.basis.is_complex()
+        s = _stream._SETTINGS.get()
+        budget = s.budget
+        if budget is None:
+            free = _stream.free_memory(self.traj.device)
+            budget = int(free * (1.0 - s.headroom))
+        held = _cost.shared(self.spatial, rank, real, host=True)
+        if not _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget):
+            return False
         return (
             self.toeplitz is True
             and self.traj.device.type == "cpu"

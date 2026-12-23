@@ -10,6 +10,9 @@ compiler where LLVM 18 is, nvcc where the oldest glibc is.
     python tools/build_lines.py --emit DIR          # the kernels' CUDA C++
     python tools/build_lines.py --units DIR [out]   # compiled into the library
 
+With --host they build the CPU libraries in its place (--emit DIR --host
+writes only the forms those take).
+
 Needs the compiler (build/compiler/mrlang-opt) and nvcc, nothing else: the
 transform inside the kernels is mrlang's own (runtime/cuda/lines/transform.h)
 and reads its length at run time.  A kernel carries the symbol of the form
@@ -66,16 +69,37 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     return units
 
 
-def host(out: pathlib.Path, given: pathlib.Path | None) -> None:
-    """lines_cpu_<level>.so: the zero-filled forms with the host as the
-    target of the same generated code (lines.cuh under
-    MRLANG_LINES_LIBRARY: panels of lines, the CPU library's transform,
-    the runtime's threads).  They bind to runtime_cpu_<level>.so when
-    loaded, as the plain kernels do."""
-    from toolchain import TARGETS, _level_flags, host_target
+#: What the CPU line kernels call in the runtime library.
+RUNTIME_CALLS = ("mrlang_cpu_fft_strided_f32", "mrlang_parallel_for")
 
-    target = host_target()
-    assert target == TARGETS[target.name]
+
+def runtime_implib(work: pathlib.Path, level: str) -> pathlib.Path:
+    """An import library of runtime_cpu_<level>.dll naming RUNTIME_CALLS
+    alone: the one the runtime is built with also exports its C runtime,
+    which clashes with the one linked into a C++ library."""
+    name = f"runtime_cpu_{level}.dll"
+    listed = work / f"runtime.{level}.def"
+    calls = "".join(f"  {call}\n" for call in RUNTIME_CALLS)
+    listed.write_text(f"LIBRARY {name}\nEXPORTS\n{calls}")
+    lib = work / f"runtime.{level}.lib"
+    dlltool = os.environ.get("DLLTOOL", "llvm-dlltool")
+    run = [dlltool, "-m", "i386:x86-64", "-d", str(listed), "-l", str(lib)]
+    subprocess.run([*run, "-D", name], check=True)
+    return lib
+
+
+def host(
+    out: pathlib.Path, given: pathlib.Path | None, target_name: str | None = None
+) -> None:
+    """lines_cpu_<level>.so (.dylib, .dll): the zero-filled forms with the host
+    as the target of the same generated code (lines.cuh under
+    MRLANG_LINES_LIBRARY: panels of lines, the CPU library's transform,
+    the runtime's threads).  They bind to the runtime library of their level
+    when loaded, as the plain kernels do; on Windows, which has no undefined
+    symbols in a DLL, they are linked against an import library of it."""
+    from toolchain import FOREIGN, TARGETS, _level_flags, host_target, toolchain
+
+    target = TARGETS[target_name] if target_name else host_target()
     cxx = os.environ.get("CXX", "g++")
     strip = os.environ.get("STRIP", "strip")
     lines = ROOT / "runtime" / "cuda" / "lines"
@@ -85,14 +109,23 @@ def host(out: pathlib.Path, given: pathlib.Path | None) -> None:
         if not units:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
+        if target.name in FOREIGN:
+            cxx = toolchain(target, work)[0]["c++"]
+        elif target != host_target():
+            sys.exit(f"the {target.name} line kernels are built on that platform")
         for level in target.levels:
-            flags = ["-O3", "-std=c++17", "-fPIC", "-DMRLANG_LINES_LIBRARY"]
+            flags = ["-O3", "-std=c++17", "-DMRLANG_LINES_LIBRARY"]
             flags += ["-ffp-contract=fast", "-fno-math-errno", "-Wno-psabi"]
-            flags += ["-I", str(lines), *_level_flags(level)]
+            flags += ["-I", str(lines)]
+            flags += _level_flags(level, zig=target.name == "macos-arm64")
+            if target.suffix == ".dll":
+                flags.append("-D_USE_MATH_DEFINES")
+            else:
+                flags.append("-fPIC")
 
             def compile_(unit: pathlib.Path, flags=flags, level=level) -> pathlib.Path:
                 obj = work / f"{unit.stem}.{level}.o"
-                run = [cxx, *flags, "-x", "c++", "-c", str(unit), "-o", str(obj)]
+                run = [str(cxx), *flags, "-x", "c++", "-c", str(unit), "-o", str(obj)]
                 subprocess.run(run, check=True)
                 return obj
 
@@ -100,9 +133,17 @@ def host(out: pathlib.Path, given: pathlib.Path | None) -> None:
                 objs = list(pool.map(compile_, units))
             dst = out / f"lines_cpu_{level}{target.suffix}"
             tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-            link = [*build_modules.LINK, "-lm"]
-            subprocess.run([cxx, *map(str, objs), *link, "-o", str(tmp)], check=True)
-            subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
+            if target.name == "macos-arm64":
+                link = ["-shared", "-s", "-Wl,-undefined,dynamic_lookup"]
+            elif target.suffix == ".dll":
+                link = ["-shared", "-s", "-static", str(runtime_implib(work, level))]
+            else:
+                link = [*build_modules.LINK, "-lm"]
+            subprocess.run(
+                [str(cxx), *map(str, objs), *link, "-o", str(tmp)], check=True
+            )
+            if target.name not in FOREIGN:
+                subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
             os.replace(tmp, dst)
             size = dst.stat().st_size / 2**10
             print(f"{dst.name}: {len(units) - 1} kernels, {size:.0f} KiB")
@@ -119,6 +160,7 @@ def main() -> None:
         action="store_true",
         help="the CPU libraries (lines_cpu_<level>.so) in place of the card's",
     )
+    parser.add_argument("--target", help="with --host: macos-arm64 from Linux")
     parser.add_argument(
         "--dx",
         type=int,
@@ -129,12 +171,14 @@ def main() -> None:
     args = parser.parse_args()
     if args.emit:
         args.emit.mkdir(parents=True, exist_ok=True)
-        print(f"{len(emitted(args.emit.resolve()))} kernels written to {args.emit}")
+        only = "corner" if args.host else ""
+        found = emitted(args.emit.resolve(), only)
+        print(f"{len(found)} kernels written to {args.emit}")
         return
     out = args.out or ROOT / "src" / "mrlang" / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
     if args.host:
-        host(out, args.units)
+        host(out, args.units, args.target)
         return
     nvcc = os.environ.get("NVCC", "nvcc")
     cxx = os.environ.get("CXX", "g++")

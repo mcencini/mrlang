@@ -520,6 +520,11 @@ def catalog() -> list[mr.LinearOperator]:
             for storage in (None, torch.bfloat16):
                 C = mr.Coils(c(2, 1, *small), (2, *small), storage=storage)
                 ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
+            # Maps with a value for every coefficient, which is also what a
+            # slab of one coil is (Coils shares its maps only when no other
+            # size is one).
+            C = mr.Coils(c(2, 2, *small), (2, *small))
+            ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
     # kernel's transform, the inverse FFT; and the normal operator.
     for ndim in (1, 2, 3):

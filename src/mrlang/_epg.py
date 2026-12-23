@@ -1099,10 +1099,17 @@ def _complete(tissue, kwrt, kind, device, voxels):
     return {**tissue, **missing} if missing else tissue
 
 
+def beside(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as a tensor of its own on the same memory, of the same version.  A
+    view made from it may be kept on ``t``: a view of ``t`` itself refers back
+    to it, inside PyTorch where the collector cannot see, and neither is freed."""
+    return t.detach()
+
+
 def _columns(basis: torch.Tensor, part: slice) -> torch.Tensor:
     """A slice of a basis, the same object every time (tables are cached by it)."""
     cache = basis.__dict__.setdefault("_mrlang_columns", {})
     key = (part.start, part.stop)
     if key not in cache:
-        cache[key] = basis[:, part]
+        cache[key] = beside(basis)[:, part]
     return cache[key]

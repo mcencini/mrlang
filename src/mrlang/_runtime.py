@@ -606,13 +606,15 @@ def tune_lines(**settings: int) -> dict[str, int]:
     of 32), ``strided`` and ``inner``, the lines to a block along outer axes
     and along the innermost one (0 for the default, else 1 to 16), and
     ``bare``, the passes without their transforms (wrong answers; for timing
-    the loads and stores alone)."""
+    the loads and stores alone), and ``upto``, the pass after which a
+    kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass).
+    ``threads`` 0 is the measured choice by length."""
     lib = lines()
     if lib is None:
         raise RuntimeError("no line kernels here (lines_cuda.so)")
     lib.mrlang_lines_tune.restype = ctypes.c_int
     was = {}
-    for i, name in enumerate(("threads", "strided", "inner", "bare")):
+    for i, name in enumerate(("threads", "strided", "inner", "bare", "upto")):
         if name in settings:
             was[name] = lib.mrlang_lines_tune(i, int(settings.pop(name)))
             if was[name] < 0:

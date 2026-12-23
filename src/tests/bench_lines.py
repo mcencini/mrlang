@@ -42,11 +42,21 @@ from mrlang import _runtime
 parser = argparse.ArgumentParser()
 parser.add_argument("--quick", action="store_true")
 parser.add_argument("--sweep", action="store_true")
-parser.add_argument("--coils", type=int, default=4)
+parser.add_argument(
+    "--passes", action="store_true", help="time the kernel pass by pass"
+)
+parser.add_argument(
+    "--large", action="store_true", help="256^3 only (2 coils unless --coils)"
+)
+parser.add_argument("--only", type=int, nargs=3, help="one size")
+parser.add_argument("--rank", type=int, default=0, help="a real subspace basis")
+parser.add_argument("--coils", type=int, default=None)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
 parser.add_argument("--child", type=int, nargs=3, help=argparse.SUPPRESS)
 args = parser.parse_args()
+if args.coils is None:
+    args.coils = 2 if args.large else 4
 
 if args.cpu:
     device = torch.device("cpu")
@@ -70,6 +80,10 @@ if args.child:
     sizes = [tuple(args.child)]
 elif args.cpu:
     sizes = [(24, 24, 24)]
+elif args.large:
+    sizes = [(256, 256, 256)]
+elif args.only:
+    sizes = [tuple(args.only)]
 elif not args.quick:
     sizes += [(128, 128, 128), (128, 160, 192), (160, 160, 160), (192, 192, 192)]
 report = []
@@ -86,6 +100,17 @@ def timed(apply, x):
         settle()
         times.append(1e3 * (time.perf_counter() - start))
     return statistics.median(times), min(times), max(times)
+
+
+def card_used():
+    """MiB in use on the whole card, whoever allocated it (PyTorch, the
+    line kernels' volumes, cuFFT's plans, the pair kernels' function)."""
+    if device.type != "cuda":
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    free, total = torch.cuda.mem_get_info()
+    return (total - free) / 2**20
 
 
 def peak(apply, x):
@@ -109,12 +134,20 @@ for shape in sizes:
     maps = torch.randn(args.coils, *shape, dtype=torch.complex64, generator=g)
     maps = (maps / maps.norm(dim=0)).to(device)
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    more = {}
+    if args.rank:
+        frames = 16
+        traj = traj.reshape(frames, samples // frames, 3)
+        more["basis"] = torch.randn(args.rank, frames, generator=g).to(device)
+        x = torch.randn(args.rank, *shape, dtype=torch.complex64, generator=g)
+        x = x.to(device)
+        print(f"  real basis of rank {args.rank}, {frames} frames")
     if not args.child:
         print(f"\n{shape}, {args.coils} coils, {samples} samples")
     answers, rows = {}, {}
     for how in ("sets", "lines") if args.child else ("sets", "pairs", "octet", "lines"):
         try:
-            E = mr.Sense(maps, traj=traj, toeplitz=how)
+            E = mr.Sense(maps, traj=traj, toeplitz=how, **more)
             N = E.N
             _runtime.LINE_CALLS.update(fused=0, plain=0)
             answers[how] = N(x)
@@ -123,6 +156,7 @@ for shape in sizes:
                 raise RuntimeError("the line kernel handed over to the plain one")
             rows[how] = dict(zip(("ms", "min", "max"), timed(N, x), strict=False))
             rows[how]["MiB"] = peak(N, x)
+            rows[how]["card_MiB"] = card_used()
             rows[how]["plan"] = first
             if how == "lines":
                 lines_op = N
@@ -130,7 +164,7 @@ for shape in sizes:
             print(f"  {how:6s} not run: {str(error).splitlines()[0][:100]}")
     # Correctness: gridding there and back is the reference (its own error
     # is the NUFFT tolerance, 1e-3), then the variants against one another.
-    E = mr.Sense(maps, traj=traj)
+    E = mr.Sense(maps, traj=traj, **{k: v for k, v in more.items() if k == "basis"})
     want = E.H(E(x))
     for how, got in answers.items():
         rows.setdefault(how, {})["against_gridding"] = float(
@@ -145,7 +179,10 @@ for shape in sizes:
         continue
     # The same kernels with cuFFTDx inside, where a comparison build exists
     # for this size's zero-filled length.
-    length = {(128, 128, 128): 256, (192, 192, 192): 384}.get(shape)
+    length = {64: 128, 128: 256, 192: 384, 256: 512}.get(
+        shape[0] if len(set(shape)) == 1 else 0
+    )
+
     built = pathlib.Path(__file__).resolve().parents[2] / "bench" / "lines_dx"
     library = built / f"lines_dx{length}_cuda.so"
     if length and library.is_file() and device.type == "cuda":
@@ -154,7 +191,8 @@ for shape in sizes:
         answers = {}
         child = subprocess.run(
             [sys.executable, __file__, "--child", *map(str, shape)]
-            + ["--coils", str(args.coils), "--repeats", str(args.repeats)],
+            + ["--coils", str(args.coils), "--repeats", str(args.repeats)]
+            + ["--rank", str(args.rank)],
             env={**os.environ, "MRLANG_LINES_LIBRARY": str(library)},
             capture_output=True,
             text=True,
@@ -170,16 +208,37 @@ for shape in sizes:
         _runtime.tune_lines(bare=1)
         rows["bare"] = dict(zip(("ms", "min", "max"), timed(lines_op, x), strict=False))
         _runtime.tune_lines(bare=0)
+        if args.passes:
+            # The kernel stopped after each pass in turn: what each adds,
+            # with its transform and without (answers are wrong; timing).
+            rows["passes"] = {}
+            for bare in (0, 1):
+                _runtime.tune_lines(bare=bare)
+                took = []
+                for upto in (1, 2, 3, 4, 5):
+                    _runtime.tune_lines(upto=upto)
+                    took.append(timed(lines_op, x)[0])
+                _runtime.tune_lines(upto=0)
+                rows["passes"]["bare" if bare else "whole"] = took
+                steps = [took[0]] + [
+                    b - a for a, b in zip(took, took[1:], strict=False)
+                ]
+                print(
+                    f"  passes {'bare ' if bare else 'whole'} z in, y in, x, y back, z back:",
+                    " ".join(f"{t:7.2f}" for t in steps),
+                    "ms",
+                )
+            _runtime.tune_lines(bare=0)
         if args.sweep:
             best = {}
-            for threads in (128, 256, 512):
+            for threads in (64, 96, 128, 192, 256):
                 for strided in (4, 8, 16):
                     for inner in (1, 2, 4, 8, 16):
                         _runtime.tune_lines(
                             threads=threads, strided=strided, inner=inner
                         )
                         best[(threads, strided, inner)] = timed(lines_op, x)[0]
-            _runtime.tune_lines(threads=256, strided=0, inner=0)
+            _runtime.tune_lines(threads=0, strided=0, inner=0)
             order = sorted(best, key=best.get)
             rows["sweep"] = {str(k): best[k] for k in order}
             print("  line kernels by (threads, lines along outer axes, lines along x):")
@@ -194,6 +253,9 @@ for shape in sizes:
             else " " * 12
         )
         mem = f"{row['MiB']:8.1f} MiB" if "MiB" in row else ""
+        if "card_MiB" in row:
+            where = "card" if device.type == "cuda" else "process peak"
+            mem += f" ({where} {row['card_MiB']:.0f} MiB)"
         err = (
             f"  vs gridding {row['against_gridding']:.1e}, vs sets {row.get('against_sets', float('nan')):.1e}"
             if "against_gridding" in row
