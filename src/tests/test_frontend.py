@@ -3536,3 +3536,23 @@ def test_cartesian_items_through_one_coil_loop(spatial, monkeypatch):
     assert (E(x) - y).norm() <= 1e-6 * y.norm()
     assert (E.H(y) - each.H(y)).norm() <= 1e-6 * each.H(y).norm()
     assert (E.N(x) - each.N(x)).norm() <= 1e-6 * each.N(x).norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
+def test_the_generated_shared_form_is_the_default_on_a_card():
+    """3-D, a real subspace basis, memory to spare: the convolution on the
+    zero-filled grid, written by the compiler; within a budget its function
+    does not fit, bartorch's pair kernels or the streamed sets."""
+    g = torch.Generator().manual_seed(37)
+    n, rank = 32, 4
+    basis = torch.randn(rank, 6, generator=g).cuda()
+    traj = ((torch.rand(6, 3000, 3, generator=g) - 0.5) * n).cuda()
+    maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g).cuda()
+    x = torch.randn(rank, n, n, n, dtype=torch.complex64, generator=g).cuda()
+    E = mr.Sense(maps, traj=traj, basis=basis)
+    assert "zero-filled" in E.N.plan("cuda")
+    want = mr.Sense(maps, traj=traj.clone(), basis=basis, toeplitz="sets").N(x)
+    assert (E.N(x) - want).norm() <= 5e-3 * want.norm()
+    with mr.memory(budget="4M"):
+        lean = mr.Sense(maps, traj=traj.clone(), basis=basis)
+        assert "zero-filled" not in lean.N.plan("cuda")
