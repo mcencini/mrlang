@@ -25,7 +25,7 @@ Each extra axis is one of three things.
 | weighted (soft gating) | yes: a mask with values | yes: `weights=` |
 | compressed by a subspace | yes: matrix per k-space place, never the frames | yes: packed upper triangle per frequency, real for a real basis |
 | several subspaces at once (multitasking) | yes: `basis=(B1, B2)`, contracted together | yes |
-| subspace along one axis, items along another | yes: `basis=(B1, None)`, a function per item | yes |
+| subspace along one axis, items along another | yes: `basis=(B1, None)`. In 2-D one operator for all the items: the image as (coefficients, items, grid), one coil loop, one kernel with a packed matrix per item and sample (CPU: 0.17 against 0.39 ms at 16^2, 32 against 34 ms at 192^2 with 8 coils). In 3-D item by item, which is 25 % faster on the CPU (48x64x64); not measured on a card | yes: a function per item |
 
 The rule (`_encodings._over_axes`, after bartorch's encoding axes): the
 function has one entry per pair of coefficients of all contracted axes

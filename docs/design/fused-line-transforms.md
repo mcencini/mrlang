@@ -159,3 +159,17 @@ negative. The library holds 162 kernels in 5.6 MiB; the host tests cover 68
 cases. Not taken yet, by number of catalog forms: transforms that are not
 over the last axes (stacks, 28), a matrix that is not packed (14), a matrix
 per item.
+
+## A matrix per item
+
+With the items between the coefficients and the grid (the normal of a mask
+over items and frames with a basis) the packed matrix has an axis for the
+items, and each item's coefficients go through the innermost pass with its
+own matrix. 166 kernels, 5.8 MiB, 72 host cases.
+
+Not taken: transforms that are not over the last axes. The innermost pass
+reads its lines as neighbours in memory, so an axis after the transformed
+ones needs either strides in that pass or the middle applied by a pass of
+its own between strided transforms. Nothing uses such a normal by default
+today (the Cartesian normal over only the varying axes is off, a stack uses
+the plane's function), so it waits for a measurement that asks for it.
