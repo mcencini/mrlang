@@ -18,7 +18,7 @@ import torch
 from . import _apply, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
-from ._linop import LinearOperator
+from ._linop import LinearOperator, same
 from ._precond import around, bind
 from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
@@ -154,7 +154,7 @@ class Program:
         last, at = len(plan.steps) - 1, x
         for i, step in enumerate(plan.steps):
             to = y if i == last else self.pool.temporary(step.op.oshape)
-            if step.op is op or not isinstance(step.op, _Block):
+            if same(step.op, op) or not isinstance(step.op, _Block):
                 self._one(step, at, to)
             else:
                 self._add(step.op, at, to)
@@ -442,8 +442,9 @@ class ProxStep:
         fn = getattr(lib, f"mrlang_{self.kind}_wavelet")
         c.function = ctypes.cast(fn, ctypes.c_void_p)
         c.shape[: c.rank], c.whole[: c.rank] = self.shape, W.oshape
-        c.steps, c.back, c.count = *map(ctypes.addressof, (W.steps, W.back)), len(
-            W.steps
+        c.steps, c.back, c.count = (
+            *map(ctypes.addressof, (W.steps, W.back)),
+            len(W.steps),
         )
         c.filters, c.taps, c.modes[:] = W.filters, W.taps, W.modes
         c.coefficients = coefficients

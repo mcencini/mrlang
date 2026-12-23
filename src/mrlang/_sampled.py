@@ -15,7 +15,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import _DERIVED, Diagonal, LinearOperator, Mix
+from ._linop import Diagonal, LinearOperator, Mix
 
 
 def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
@@ -160,18 +160,8 @@ class Sampled(LinearOperator):
         self._table = (place.contiguous(), reached, start, order.contiguous())
         self._compiled: dict = {}
 
-    @property
-    def H(self) -> LinearOperator:
-        if "_H" not in self.__dict__:
-            other = object.__new__(type(self))
-            other.__dict__.update(
-                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
-            )
-            other.adjoint = not self.adjoint
-            other.ishape, other.oshape = self.oshape, self.ishape
-            other._H = self
-            self._H = other
-        return self._H
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
 
     def _here(self, device):
         if device not in self._on:
@@ -265,69 +255,68 @@ class Sampled(LinearOperator):
             grid.select(nb, a).index_add_(nb, flat, part)
         return grid.reshape(self.oshape)
 
-    @property
-    def N(self) -> LinearOperator:
+    def _normal(self) -> LinearOperator:
         """The function of the grid this reading has as its normal: bartorch's
         ``grid_kernel`` summed from the samples, kept as ``grid_compress``
         keeps it (the upper triangle, and real where the basis is)."""
         from ._linop import keep_places, pack_upper
         from ._nufft import _basis_is_real
 
-        fwd = self.H if self.adjoint else self
-        if "_N" not in fwd.__dict__:
-            places = math.prod(fwd.spatial[: fwd.d])
-            energy = (fwd._w.real**2 + fwd._w.imag**2).to(torch.float64)
-            kshape = (*fwd.spatial[: fwd.d], *(1,) * len(fwd.rest))
-            device = fwd.positions.device
-            if fwd.basis is None:
-                K = torch.zeros(places, dtype=torch.float64)
-                K.index_add_(0, fwd._flat, energy.reshape(-1))
-                K = K.to(torch.float32).reshape(kshape).to(device)
-                fwd._N = Diagonal(K, fwd.ishape)
+        if self.adjoint:
+            return self._squared()
+        places = math.prod(self.spatial[: self.d])
+        energy = (self._w.real**2 + self._w.imag**2).to(torch.float64)
+        kshape = (*self.spatial[: self.d], *(1,) * len(self.rest))
+        device = self.positions.device
+        if self.basis is None:
+            K = torch.zeros(places, dtype=torch.float64)
+            K.index_add_(0, self._flat, energy.reshape(-1))
+            K = K.to(torch.float32).reshape(kshape).to(device)
+            out = Diagonal(K, self.ishape)
+        else:
+            B = self.basis.detach().to("cpu", torch.complex128)
+            real = _basis_is_real(self.basis)
+            R = B.shape[0]
+            K = torch.zeros((R, R, places), dtype=torch.complex128)
+            for i in range(R):
+                for j in range(i, R):
+                    pair = (B[i].conj() * B[j])[:, None] * energy
+                    K[i, j].index_add_(0, self._flat, pair.reshape(-1))
+            # Only the places that were sampled hold a matrix, and with
+            # whole readouts a place stands for its readout: the matrix
+            # is kept there alone and read through a table of places
+            # (bartorch keeps the plane alone, grid.c ``varying``, and
+            # only where it is not zero, ``compress_psf``).  The table
+            # is 4 bytes a voxel, so it is used where that is less than
+            # what it saves.
+            K = pack_upper(K)
+            K = K.real.to(torch.float32) if real else K.to(torch.complex64)
+            sampled = torch.zeros(places, dtype=torch.bool)
+            sampled[self._flat] = True
+            storage = self.storage if real else None
+            element = (2 if storage is torch.bfloat16 else 4) * (1 if real else 2)
+            voxels = math.prod(self.spatial)
+            saved = (voxels - int(sampled.sum())) * K.shape[0] * element
+            table = None
+            if saved > 4 * voxels:
+                K, table = keep_places(K, sampled)
+                table = table.reshape(kshape).expand(self.spatial).contiguous()
+                table = table.to(device)
             else:
-                B = fwd.basis.detach().to("cpu", torch.complex128)
-                real = _basis_is_real(fwd.basis)
-                R = B.shape[0]
-                K = torch.zeros((R, R, places), dtype=torch.complex128)
-                for i in range(R):
-                    for j in range(i, R):
-                        pair = (B[i].conj() * B[j])[:, None] * energy
-                        K[i, j].index_add_(0, fwd._flat, pair.reshape(-1))
-                # Only the places that were sampled hold a matrix, and with
-                # whole readouts a place stands for its readout: the matrix
-                # is kept there alone and read through a table of places
-                # (bartorch keeps the plane alone, grid.c ``varying``, and
-                # only where it is not zero, ``compress_psf``).  The table
-                # is 4 bytes a voxel, so it is used where that is less than
-                # what it saves.
-                K = pack_upper(K)
-                K = K.real.to(torch.float32) if real else K.to(torch.complex64)
-                sampled = torch.zeros(places, dtype=torch.bool)
-                sampled[fwd._flat] = True
-                storage = fwd.storage if real else None
-                element = (2 if storage is torch.bfloat16 else 4) * (1 if real else 2)
-                voxels = math.prod(fwd.spatial)
-                saved = (voxels - int(sampled.sum())) * K.shape[0] * element
-                table = None
-                if saved > 4 * voxels:
-                    K, table = keep_places(K, sampled)
-                    table = table.reshape(kshape).expand(fwd.spatial).contiguous()
-                    table = table.to(device)
-                else:
-                    K = K.reshape(-1, *kshape).expand(-1, *fwd.spatial).contiguous()
-                fwd._N = Mix(
-                    K.to(device),
-                    fwd.ishape,
-                    axis=len(fwd.batch),
-                    packed=True,
-                    storage=storage,
-                    places=table,
-                )
-            fwd._N._why = (
-                "samples given on the grid: one function on the image's own "
-                "grid, summed from them once"
+                K = K.reshape(-1, *kshape).expand(-1, *self.spatial).contiguous()
+            out = Mix(
+                K.to(device),
+                self.ishape,
+                axis=len(self.batch),
+                packed=True,
+                storage=storage,
+                places=table,
             )
-        return fwd._N
+        out._why = (
+            "samples given on the grid: one function on the image's own "
+            "grid, summed from them once"
+        )
+        return out
 
     @property
     def _label(self) -> str:

@@ -45,7 +45,7 @@ NAMES = list(operators("cpu"))
 
 def launch_of(op, x):
     op(x)
-    return op.__dict__["_ready"][0]
+    return op._kept["ready"][0]
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -114,7 +114,7 @@ def test_streaming_is_still_asked_for():
     op = operators("cpu")["normal"]
     x = cplx(*op.ishape, seed=3)
     want = op(x)
-    assert op._ready[1] is not None  # it can be split
+    assert op._kept["ready"][1] is not None  # it can be split
     with mr.memory(slab=1):
         calls = []
         kept = _apply._run
@@ -132,7 +132,7 @@ def test_weights_with_a_gradient_never_take_it():
     x = cplx(12, 10, seed=3)
     with torch.no_grad():
         A(x), A(x)
-    assert "_ready" not in A.__dict__
+    assert "ready" not in A._kept
     A(x).abs().square().sum().backward()
     assert maps.grad is not None
 
@@ -184,7 +184,7 @@ def test_an_operator_that_has_run_can_be_copied(name):
     op.N(x)
     copies = [copy.copy(op), copy.deepcopy(op), pickle.loads(pickle.dumps(op))]
     for other in copies:
-        assert "_plans" not in other.__dict__
+        assert "plans" not in other._kept
         assert torch.equal(other(x), want)
 
 

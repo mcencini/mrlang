@@ -29,6 +29,7 @@ from ._linop import (
     Multiply,
     Pad,
     _Adjoint,
+    bare,
 )
 from ._runtime import nufft_library
 
@@ -462,27 +463,15 @@ class NUFFT(LinearOperator):
             traj, self.spatial, tolerance, upsampling, max_batch, low_memory
         )
 
-    @property
-    def H(self) -> LinearOperator:
-        if "_H" not in self.__dict__:
-            other = object.__new__(NUFFT)
-            other.__dict__.update(
-                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
-            )
-            other.adjoint = not self.adjoint
-            other.ishape, other.oshape = self.oshape, self.ishape
-            other._H = self
-            self._H = other
-        return self._H
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
 
-    @property
-    def N(self) -> LinearOperator:
-        if "_N" not in self.__dict__:
-            if self.adjoint or not self.toeplitz:
-                self._N = self.H @ self
-            else:
-                self._N = remember(self._toeplitz(), "product", [self.H, self])
-        return self._N
+    def _normal(self) -> LinearOperator:
+        if self.adjoint or not self.toeplitz:
+            return self._squared()
+        # The bare handle, as the sets are made later by functions that hold it.
+        out = bare(self)._toeplitz()
+        return remember(out, "product", [bare(self.H), bare(self)])
 
     def _toeplitz(self) -> LinearOperator:
         """A^H A as a convolution with the point-spread function, on a grid
