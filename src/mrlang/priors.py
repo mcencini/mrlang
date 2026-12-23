@@ -42,6 +42,9 @@ __all__ = [
     "TotalVariation",
     "LocallyLowRank",
     "NonNegative",
+    "RealAbove",
+    "Successive",
+    "Parts",
     "ImplicitPrior",
     "SmoothPrior",
 ]
@@ -417,6 +420,80 @@ class NonNegative(Prior):
         parts = torch.view_as_real(x) if x.is_complex() else x
         inside = (parts >= 0).all()
         return torch.where(inside, 0.0, torch.inf)
+
+
+class RealAbove(Prior):
+    """Real numbers, none below ``minimum``: a rate, in a complex unknown."""
+
+    def __init__(self, minimum: float = 0.0) -> None:
+        self.minimum = float(minimum)
+
+    def prox(self, v, step):
+        part = (v.real if v.is_complex() else v).clamp(min=self.minimum)
+        if recorded(v):
+            return part.to(v.dtype)
+        return v.copy_(part)
+
+    def __call__(self, x):
+        part, rest = (x.real, x.imag) if x.is_complex() else (x, x.new_zeros(()))
+        inside = (part >= self.minimum).all() & (rest == 0).all()
+        return torch.where(inside, 0.0, torch.inf)
+
+
+class Successive(Prior):
+    """The proximal steps of several priors one after the other, the first
+    given first.  That is the step of their sum where they do not interact,
+    and otherwise what BART does with a sparse map that is bounded, too
+    (``combined_prox`` in ``src/moba/iter_l1.c``)."""
+
+    def __init__(self, *priors: Prior) -> None:
+        self.priors = priors
+        self._symmetric = False
+
+    def _steady(self) -> Prior:
+        return Successive(*(p._steady() for p in self.priors))
+
+    def prox(self, v, step):
+        for p in self.priors:
+            v = p.prox(v, step)
+        return v
+
+    def __call__(self, x):
+        return sum(p(x) for p in self.priors)
+
+
+class Parts(Prior):
+    """A prior for each part of an unknown whose leading axis holds several
+    things: ``Parts((3, Wavelet(...)), (8, None))`` for 3 maps under a prior
+    and 8 coils without.  A part keeps the axis."""
+
+    def __init__(self, *parts: tuple[int, Prior | None]) -> None:
+        self.parts = parts
+        self._symmetric = all(p is None or p._symmetric for _, p in parts)
+
+    def _steady(self) -> Prior:
+        return Parts(*((n, p and p._steady()) for n, p in self.parts))
+
+    def _each(self, v):
+        sizes = [n for n, _ in self.parts]
+        if sum(sizes) != v.shape[0]:
+            raise ValueError(f"parts of {sizes} do not make up {tuple(v.shape)}")
+        return zip(v.split(sizes), (p for _, p in self.parts), strict=True)
+
+    def prox(self, v, step):
+        if recorded(v):
+            return torch.cat(
+                [a if p is None else p.prox(a, step) for a, p in self._each(v)]
+            )
+        for a, p in self._each(v):
+            if p is not None:
+                new = p.prox(a, step)
+                if new is not a:
+                    a.copy_(new)
+        return v
+
+    def __call__(self, x):
+        return sum(p(a) for a, p in self._each(x) if p is not None)
 
 
 class Box(Prior):

@@ -38,6 +38,7 @@ from ._compile import CompileError
 from ._denoiser import Denoiser
 from ._encodings import FieldCorrected, Segmented, Sense
 from ._epg import Train
+from ._joint import JointCoils, LookLocker, SmoothMaps
 from ._linop import (
     FFT,
     Coils,
@@ -149,6 +150,9 @@ __all__ = [
     "FSE",
     "MRF",
     "SignalModel",
+    "LookLocker",
+    "JointCoils",
+    "SmoothMaps",
     "gauss_newton",
     "irgnm",
     "IRGNMBlock",
