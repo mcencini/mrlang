@@ -3369,7 +3369,7 @@ def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
     monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 40)
     with mr.memory(budget=1 << 30):
         assert A._units_for(fake) == 0
-    with mr.memory(budget=1200 << 10):
+    with mr.memory(budget=1100 << 10):
         assert A._units_for(fake) == 1
     with mr.memory(budget=1 << 10):
         assert A._units_for(fake) == 3

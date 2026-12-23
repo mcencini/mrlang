@@ -772,6 +772,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tcplx* buf[2];\n"
        << "\tsize_t n[3];\n\tunsigned P[3];\n\tLength len[3];\n\tunsigned count;\n"
        << "\tsize_t apart;\n"
+       << "\tsize_t z0;\n\tunsigned zs; /* the slab of the first axis the inner passes are at */\n"
        << "\tfloat scale;\n";
     SmallVector<unsigned> seen;
     auto each = [&](ArrayRef<Pointwise> ps, auto fnc) {
@@ -943,11 +944,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         count = d == 3 ? "r.n[1]" : "(size_t)1";
         Oin = Oout = nx;
       } else {
-        count = "(size_t)r.P[0]";
+        // A slab of the first axis at a time: the volume after this pass
+        // is as large as the slab, not as the grid.
+        count = "(size_t)r.zs";
         Oin = nx + " * r.n[1]";
         Oout = nx + " * r.P[1]";
       }
-      std::string from = i == 0 ? "" : "r.buf[" + std::to_string(i - 1) + "]";
+      std::string from = i == 0 ? "" : "r.buf[" + std::to_string(i - 1) + "] + r.z0 * " + Oin;
       std::string to = "r.buf[" + std::to_string(i) + "]";
       std::string len = "r.len[" + std::to_string(i) + "]";
       std::string P = "r.P[" + std::to_string(i) + "]";
@@ -989,17 +992,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\treturn pass_each(r.n[0], Out{ r, r.buf[0] }, s);\n}\n\n";
     const unsigned inner = d > 1 ? d - 2 : 0; // the buffer of the last pass
     os << "bool mid(const Run& r, cudaStream_t s)\n{\n"
-       << "\tsize_t lines = " << (d == 1 ? "1" : "(size_t)r.P[0]")
+       << "\tsize_t lines = " << (d == 1 ? "1" : d == 3 ? "(size_t)r.zs" : "(size_t)r.P[0]")
        << (d == 3 ? " * r.P[1]" : "") << ";\n"
        << "\tOuter outer = { { r.len[0], r.len[1] }, " << d - 1 << ", "
-       << (centred ? 1 : 0) << " };\n";
+       << (centred ? 1 : 0) << ", " << (d == 3 ? "r.z0 * r.P[1]" : "0") << " };\n";
     std::string last = "r.len[" + std::to_string(d - 1) + "]";
     if (rows)
       os << "\treturn pass_mixed(r.buf[" << inner << "], lines, " << nx
          << ", r.count, r.apart, " << last << ", outer, Mid{ r, "
          << (at >= 0 ? std::string("r.kept")
              : inside ? std::string("r.entry")
-                      : "lines * r.P[" + std::to_string(d - 1) + "]")
+                      : d == 3 ? std::string("(size_t)r.P[0] * r.P[1] * r.P[2]")
+                               : "lines * r.P[" + std::to_string(d - 1) + "]")
          << " }, s);\n}\n\n";
     else
       os << "\treturn pass_inner(r.buf[" << inner << "], lines, " << nx << ", "
@@ -1072,15 +1076,25 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (rows)
       os << "\tif ((count > MRLANG_LINES_MOST) || (shared_of(r.P[" << d - 1
          << "], (unsigned)count) > MRLANG_LINES_SHARED))\n\t\treturn 1;\n\n";
-    os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * A * count);\n"
+    // The passes along the inner axes go a slab of the first axis at a
+    // time, so the volume between them is a slab's: the largest of what a
+    // kernel held (A40, 192^3, rank 4: 864 MiB of 3.1 GiB).
+    if (d == 3)
+      os << "#ifdef MRLANG_LINES_LIBRARY\n\tconst unsigned zs = r.P[0];\n#else\n"
+         << "\tconst unsigned zs = (B == A) ? r.P[0] : (r.P[0] + slabs() - 1) / slabs();\n#endif\n"
+         << "\tconst size_t Bs = (size_t)zs * r.P[1] * r.n[2];\n";
+    else
+      os << "\tconst unsigned zs = r.P[0];\n\tconst size_t Bs = B;\n";
+    os << "\tr.z0 = 0;\n\tr.zs = zs;\n"
+       << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * A * count);\n"
        << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
-       << "\tcplx* second = " << (d == 3 ? "(B == A) ? first : (cplx*)scratch(1, sizeof(cplx) * B * count) /* in place where the second axis keeps its length, as bartorch's pass along y (paired.cu, run_in) */" : "first") << ";\n"
+       << "\tcplx* second = " << (d == 3 ? "(B == A) ? first : (cplx*)scratch(1, sizeof(cplx) * Bs * count) /* in place where the second axis keeps its length, as bartorch's pass along y (paired.cu, run_in) */" : "first") << ";\n"
        << (d == 3 ? "#endif\n\n" : "\n")
        << "\tif ((nullptr == first) || (nullptr == second))\n\t\treturn 2;\n\n"
        << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
        << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n"
        << "\tr.scale = 1.f / (float)W;\n\tr.count = (unsigned)count;\n"
-       << "\tr.apart = B;\n\n";
+       << "\tr.apart = Bs;\n\n";
     if (coils)
       os << "\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count * items, s))\n\t\treturn 3;\n\n";
 
@@ -1106,7 +1120,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.src = src + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
-       << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
+       << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
       if (!llvm::is_contained(seen, p.arg)) {
@@ -1121,10 +1135,6 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     const bool planes = d == 3;
     if (!oneBlock) {
       os << "\t\t\tok = in0(r, s);\n";
-      if (planes)
-        os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = ok && (until(2) || in1(r, s));\n#endif\n";
-      else if (d == 3)
-        os << "\t\t\tok = ok && in1(r, s);\n";
     }
     os << "\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
        << "\t\t\t(void)b;\n"
@@ -1154,13 +1164,25 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                         " }"
                   : std::string("1, A, Mid{ r }"))
          << ", s);\n"
-         << "#else\n\t\t\tok = until(3) || mid(r, s);\n#endif\n";
+         << "#else\n"
+         << "\t\t\tfor (size_t z0 = 0; ok && (z0 < r.P[0]); z0 += zs) {\n\n"
+         << "\t\t\t\tr.z0 = z0;\n"
+         << "\t\t\t\tr.zs = (unsigned)((z0 + zs <= r.P[0]) ? zs : r.P[0] - z0);\n\n"
+         << "\t\t\t\tfor (size_t k = 0; ok && (k < count); k++) {\n\n"
+         << "\t\t\t\t\tr.buf[0] = first + k * A;\n\t\t\t\t\tr.buf[1] = second + k * Bs;\n"
+         << "\t\t\t\t\tok = until(2) || in1(r, s);\n\t\t\t\t}\n\n"
+         << "\t\t\t\tr.buf[0] = first;\n\t\t\t\tr.buf[1] = second;\n"
+         << "\t\t\t\tok = ok && (until(3) || mid(r, s));\n\n"
+         << "\t\t\t\tfor (size_t k = 0; ok && (k < count); k++) {\n\n"
+         << "\t\t\t\t\tr.buf[0] = first + k * A;\n\t\t\t\t\tr.buf[1] = second + k * Bs;\n"
+         << "\t\t\t\t\tok = until(4) || out1(r, s);\n\t\t\t\t}\n\t\t\t}\n\n"
+         << "\t\t\tr.z0 = 0;\n\t\t\tr.zs = zs;\n#endif\n";
     else if (!oneBlock)
       os << "\t\t\tok = mid(r, s);\n";
     os << "\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.dst = dst + " << (inside ? "(b * items + f)" : "(f * count + b)") << " * V;\n"
-       << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * B;\n";
+       << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {
       if (!llvm::is_contained(seen, p.arg)) {
@@ -1169,9 +1191,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       }
     });
     if (planes)
-      os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = until(4) || out1(r, s);\n#endif\n\t\t\tok = ok && ";
-    else if (d == 3)
-      os << "\t\t\tok = out1(r, s) && ";
+      os << "\t\t\tok = ";
     else
       os << "\t\t\tok = ";
     if (oneBlock)

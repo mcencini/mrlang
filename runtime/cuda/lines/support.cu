@@ -15,7 +15,7 @@ static std::map<unsigned, cplx*> tables;
 
 cudaStream_t stream(void) { return current; }
 
-static Tune tuned = { 0, 0, 0, 0, 0 };
+static Tune tuned = { 0, 0, 0, 0, 0, 0 };
 
 Tune& tune(void) { return tuned; }
 
@@ -120,9 +120,9 @@ extern "C" unsigned long long mrlang_lines_held_bytes(void)
 extern "C" int mrlang_lines_tune(int what, int value)
 {
 	mrlang_lines::Tune& t = mrlang_lines::tune();
-	unsigned* field[5] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto };
+	unsigned* field[6] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs };
 
-	if ((what < 0) || (what > 4) || (value < 0))
+	if ((what < 0) || (what > 5) || (value < 0))
 		return -1;
 
 	if ((0 == what) && (0 != value) && ((value < 32) || (value > 1024) || (0 != value % 32)))
