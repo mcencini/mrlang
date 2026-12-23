@@ -75,9 +75,15 @@ def process(rank, size, folder, args, name, out):
     if size > 1:
         backend = "nccl" if cuda and not args.one_card else "gloo"
         dist.init_process_group(
-            backend, init_method=f"file://{folder}/s{size}{name}", rank=rank, world_size=size
+            backend,
+            init_method=f"file://{folder}/s{size}{name}",
+            rank=rank,
+            world_size=size,
         )
-    held = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+
+    def held():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+
     wait = torch.cuda.synchronize if cuda else (lambda: None)
     before = held()
     make, shape = encoding(*CASES[name], device)
@@ -107,15 +113,28 @@ def process(rank, size, folder, args, name, out):
         flat = torch.view_as_real(x.clone())
         share = timed(lambda: dist.all_reduce(flat), args.times)
     peak = torch.cuda.max_memory_allocated() / 2**20 if cuda else held() - before
-    row = dict(case=name, processes=size, threads=torch.get_num_threads(), first_ms=first * 1e3,
-               normal_ms=normal * 1e3, sum_ms=share * 1e3, cg5_ms=solve * 1e3, peak_mib=peak,
-               image_mib=math.prod(shape) * 8 / 2**20)
+    row = dict(
+        case=name,
+        processes=size,
+        threads=torch.get_num_threads(),
+        first_ms=first * 1e3,
+        normal_ms=normal * 1e3,
+        sum_ms=share * 1e3,
+        cg5_ms=solve * 1e3,
+        peak_mib=peak,
+        image_mib=math.prod(shape) * 8 / 2**20,
+    )
     if size > 1:
         peaks = [None] * size
         dist.all_gather_object(peaks, peak)
         row["peak_mib"] = max(peaks)
     if rank == 0:
-        print(json.dumps({k: round(v, 1) if isinstance(v, float) else v for k, v in row.items()}), flush=True)
+        print(
+            json.dumps(
+                {k: round(v, 1) if isinstance(v, float) else v for k, v in row.items()}
+            ),
+            flush=True,
+        )
     if size > 1:
         dist.destroy_process_group()
 
@@ -126,9 +145,13 @@ if __name__ == "__main__":
     p.add_argument("--one-card", action="store_true")
     p.add_argument("--sizes", type=int, nargs="+", default=[1, 2, 4])
     p.add_argument("--threads", type=int, default=os.cpu_count())
-    p.add_argument("--each", type=int, help="threads in each process, whatever their number")
+    p.add_argument(
+        "--each", type=int, help="threads in each process, whatever their number"
+    )
     p.add_argument("--times", type=int, default=7)
-    p.add_argument("--cases", nargs="+", default=["cartesian", "subspace"], choices=CASES)
+    p.add_argument(
+        "--cases", nargs="+", default=["cartesian", "subspace"], choices=CASES
+    )
     args = p.parse_args()
     for name in args.cases:
         for size in args.sizes:

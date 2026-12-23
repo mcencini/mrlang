@@ -311,7 +311,9 @@ class Distributed(LinearOperator):
         pieces = []
         for k, (op, device) in enumerate(self.parts):
             given = self._inputs.of(x, k)
-            pieces.append(op(given if device is None else given.to(device)).to(x.device))
+            pieces.append(
+                op(given if device is None else given.to(device)).to(x.device)
+            )
         if side.axis is None:
             out = sum(pieces[1:], start=pieces[0])
             return out if self.group is None else _Leave.apply(out, self.group)
@@ -584,7 +586,9 @@ def _laid(shapes: list[list[tuple]], axis: int | None, what: str):
         places.append([])
         for s in one:
             same = len(s) == len(first) and all(
-                a == b for d, (a, b) in enumerate(zip(s, first, strict=True)) if d != axis
+                a == b
+                for d, (a, b) in enumerate(zip(s, first, strict=True))
+                if d != axis
             )
             if not same:
                 raise ValueError(f"the parts have {what} that do not fit: {first} and {s}")  # fmt: skip # noqa: E501

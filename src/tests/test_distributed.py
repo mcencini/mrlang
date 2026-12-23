@@ -42,18 +42,23 @@ def encodings():
     basis = torch.linalg.qr(rand(6, 3, seed=4).real)[0].T.contiguous()
     frames = (rand(6, N, N, seed=5).real > 0).float()
     traj = radial()
-    positions = torch.stack(torch.meshgrid(*[torch.arange(0, N, 2)] * 2, indexing="ij"), -1)  # fmt: skip # noqa: E501
-    positions = positions.reshape(-1, 2)
+    even = torch.arange(0, N, 2)
+    positions = torch.cartesian_prod(even, even)
+    shots = traj.reshape(6, 4, 32, 2)
     kernels = mr.coil_kernels(flat, 6)
+
+    def from_kernels(c):
+        return mr.FFT((len(c), N, N), (1, 2)) @ mr.CoilKernels(c, (N, N))
+
     return {
         "cartesian": (flat, lambda c: mr.Sense(c, mask=mask)),
         "cartesian subspace": (flat, lambda c: mr.Sense(c, mask=frames, basis=basis)),
         "radial": (flat, lambda c: mr.Sense(c, traj=traj)),
-        "radial subspace": (flat, lambda c: mr.Sense(c, traj=radial(24).reshape(6, 4, 32, 2), basis=basis)),  # fmt: skip # noqa: E501
+        "radial subspace": (flat, lambda c: mr.Sense(c, traj=shots, basis=basis)),
         "stack": (deep, lambda c: mr.Sense(c, traj=stack())),
         "positions": (flat, lambda c: mr.Sense(c, positions=positions)),
         "narrow maps": (flat, lambda c: mr.Sense(c, mask=mask, storage=torch.bfloat16)),
-        "kernels": (kernels, lambda c: mr.FFT((len(c), N, N), (1, 2)) @ mr.CoilKernels(c, (N, N))),  # fmt: skip # noqa: E501
+        "kernels": (kernels, from_kernels),
     }
 
 
@@ -75,6 +80,9 @@ def agrees(A, D, tol=2e-6):
     close(D.N(x), A.N(x), tol)
     b = A.H(y)
     assert torch.equal(D.N.H(x), D.N(x))
+    several = torch.stack([x, b])  # a batch in front of the operator's axes
+    close(D.N(several), A.N(several), tol)
+    close(D.H(D(several)), A.H(A(several)), tol)
     close(mr.cg(D.N, b, iters=4, lam=0.1), mr.cg(A.N, b, iters=4, lam=0.1), 1e-4)
 
 

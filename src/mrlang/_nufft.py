@@ -1872,7 +1872,7 @@ class NUFFT(LinearOperator):
 
         return True, self._slab
 
-    def _slab(self, n: int, take) -> "NUFFT":
+    def _slab(self, n: int, take) -> NUFFT:
         """This transform of ``n`` entries along the first batch axis."""
         other = object.__new__(NUFFT)
         other.__dict__.update(

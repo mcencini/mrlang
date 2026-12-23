@@ -176,7 +176,8 @@ inline cudaError_t cudaGetLastError() { return cudaSuccess; }
 inline cudaError_t cudaMalloc(void** p, size_t n) {
   *p = malloc(n); where[*p] = device; return cudaSuccess; }
 inline cudaError_t cudaFree(void* p) {
-  if (p) { strays += where.at(p) != device; where.erase(p); free(p); } return cudaSuccess; }
+  if (p) { strays += where.at(p) != device; where.erase(p); free(p); }
+  return cudaSuccess; }
 inline cudaError_t cudaMemcpy(void* a, const void* b, size_t n, int) {
   memcpy(a, b, n); return cudaSuccess; }
 inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
@@ -190,7 +191,10 @@ inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t e, int) {
 
 DRIVE = r"""
 #include "lines.cuh"
-namespace mrlang_lines { void after_middle(cudaStream_t); void before_middle(cudaStream_t); }
+namespace mrlang_lines {
+void after_middle(cudaStream_t);
+void before_middle(cudaStream_t);
+}
 extern "C" void mrlang_lines_middle_marks(void);
 extern "C" int mrlang_lines_marked_wait(void*);
 extern "C" void mrlang_lines_release(void);
