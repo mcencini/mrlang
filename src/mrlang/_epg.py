@@ -274,7 +274,7 @@ class Tables:
     pulse_ints: torch.Tensor  # (pulses, 5) int32, 6 with shapes, 7 with shims
     pulse_values: torch.Tensor  # (pulses, 8), 1 more with shapes, 3 with flow
     sample_ints: torch.Tensor  # (samples, 3) int32
-    sample_times: torch.Tensor  # (samples, 2), 4 with flow
+    sample_times: torch.Tensor  # (samples, 2), 5 with flow
     factors: torch.Tensor  # (samples,) complex128: what a sample is multiplied by
     phased: bool
     states: int
@@ -558,6 +558,7 @@ def _tables(
                     time=dt,
                     moment=moment,
                     lapse=dt if precessing else lapses[len(samples)],
+                    unrefocused=lapses[len(samples)],
                     shifts=shifts,
                     # With one axis the states are i times what is held.
                     factor=(
@@ -636,8 +637,10 @@ def _tables(
         first, before = end, p
 
     def lapse(sample: dict) -> tuple[float, ...]:
-        moment = (sample.get("moment", 0.0) / (2 * math.pi),) if winds else ()
-        return sample["lapse"], *moment
+        if not winds:
+            return (sample["lapse"],)
+        moment, away = sample["moment"] / (2 * math.pi), washout * sample["time"]
+        return sample["lapse"], moment, away, sample["unrefocused"]
 
     sample_ints = [
         [
@@ -668,10 +671,7 @@ def _tables(
         torch.tensor(ints, dtype=torch.int32),
         torch.tensor(values, dtype=torch.float32),
         torch.tensor(sample_ints, dtype=torch.int32),
-        torch.tensor(
-            [[s["time"], *lapse(s)] + [washout * s["time"]] * winds for s in samples],
-            dtype=torch.float32,
-        ),
+        torch.tensor([[s["time"], *lapse(s)] for s in samples], dtype=torch.float32),
         torch.tensor([s["factor"] for s in samples], dtype=torch.complex128),
         phased,
         states,

@@ -798,11 +798,11 @@ def test_blochsim_gives_the_same_moving_pools(which, effect):
         assert rel(got[1 + k], J[:, k]) < 1e-4, one
 
 
-def saturated(offset, slices=1):
+def saturated(offset, flip=math.radians(200)):
     """A pulse off resonance before every excitation."""
     pulse, t = HANN.off_resonance(offset), mr.Train()
     for _ in range(6):
-        t.pulse(math.radians(200), 0.3, pulse).spoil().wait(2e-3)
+        t.pulse(flip, 0.3, pulse).spoil().wait(2e-3)
         t.pulse(math.radians(15), 0.0, HANN).sample().wait(8e-3).spoil()
     return mr.EPGSequence(t)
 
@@ -851,10 +851,36 @@ def test_derivatives_by_the_field_where_a_pool_is_saturated_off_resonance(device
     J = M._simulate(M.initial(1.0, **maps), True)
     up, down = (s(**{**maps, "B0": maps["B0"] + d}) for d in (20.0, -20.0))
     assert rel(J[:, list(maps).index("B0")], (up - down) / 40) < 1e-2
-    flip = torch.tensor(0.5, dtype=torch.float64, requires_grad=True)
-    t = mr.Train().pulse(flip, 0.0, HANN.off_resonance(500.0)).sample()
-    with pytest.raises(NotImplementedError, match="played off"):
-        mr.EPGSequence(t)(**maps)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("names", [(), ("B0", "bound_fraction")])
+@pytest.mark.parametrize("which", ["bound", "B and bound"])
+def test_gradients_where_a_pool_is_saturated_off_resonance(which, names, device):
+    n = 9
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2, "B1": B1, "B0": torch.linspace(-300, 500, n)}
+    maps |= pools_of_tissue(which, n)
+    maps = {k: v.to(device) for k, v in maps.items()}
+    v = torch.randn((3, 6, n), dtype=torch.complex64, generator=gen(3))
+    v = (v * torch.tensor([1.0, 1e3, 1.0])[:, None, None]).to(device)
+
+    def loss(flip, b0):
+        y = saturated(1500.0, flip).derivatives(*names, **{**maps, "B0": b0})
+        return (y * v[: 1 + len(names)].conj()).real.double().sum()
+
+    flip = torch.tensor(3.5, dtype=torch.float64, requires_grad=True)
+    b0 = maps["B0"].clone().requires_grad_()
+    by_flip, by_field = torch.autograd.grad(loss(flip, b0), (flip, b0))
+
+    def slope(f, h):
+        return (8 * (f(h) - f(-h)) - f(2 * h) + f(-2 * h)) / (12 * h)
+
+    want = slope(lambda s: float(loss(3.5 + s, maps["B0"])), 0.05)
+    assert float(by_flip) == pytest.approx(want, rel=3e-3)
+    way = torch.randn(n, generator=gen(5)).to(device)
+    want = slope(lambda s: float(loss(3.5, maps["B0"] + s * way)), 20.0)
+    assert float((by_field * way).sum()) == pytest.approx(want, rel=1e-2)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1347,7 +1373,7 @@ def test_blochsim_gives_the_same_gradient_by_the_sequence(pools):
     assert rel(*grads) < 2e-5
 
 
-def off_echo(flips, half, early, repetitions):
+def off_echo(flips, half, early, repetitions, **how):
     """Spin echoes read ``early`` before and after they form, in seconds."""
     t = mr.Train().pulse(flips[0], 0.0)
     t.wait(half)
@@ -1356,15 +1382,20 @@ def off_echo(flips, half, early, repetitions):
         t.wait(half - early).sample(math.pi / 2)
         t.wait(2 * early).sample(math.pi / 2).wait(half - early)
     t.spoil().wait(0.3)
-    return mr.EPGSequence(t, repetitions=repetitions)
+    return mr.EPGSequence(t, repetitions=repetitions, **how)
 
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("repetitions", [1, 3, "auto"])
-def test_gradients_with_a_spread_of_the_field(device, repetitions):
+@pytest.mark.parametrize("moves", [False, True])
+def test_gradients_with_a_spread_of_the_field(device, repetitions, moves):
     n = 9
     T1, T2, _ = tissue(n, device)
-    maps = {"T1": T1, "T2": T2, "T2prime": torch.linspace(10, 200, n).to(device)}
+    still = {"T1": T1, "T2": T2}
+    if moves:
+        still["velocity"] = torch.linspace(-0.004, 0.006, n, device=device)
+        still["D"] = torch.linspace(0.5, 3.0, n, device=device)
+    maps = {**still, "T2prime": torch.linspace(10, 200, n).to(device)}
     flips = [
         torch.tensor(v, dtype=torch.float64, requires_grad=True) for v in (1.5, 2.8)
     ]
@@ -1375,14 +1406,20 @@ def test_gradients_with_a_spread_of_the_field(device, repetitions):
     names = ("T2prime", "T2")
 
     def sequence(flip0, flip1, half, early):
-        return off_echo([flip0, flip1, flip1], half, early, repetitions)
+        how = GEOMETRY if moves else {}
+        return off_echo([flip0, flip1, flip1], half, early, repetitions, **how)
 
     y = sequence(*leaves)(**maps)
     with torch.no_grad():
         assert rel(y, sequence(*map(float, leaves))(**maps)) < 1e-5
+        # All samples are 1 ms off their echo.
+        damped = sequence(*leaves)(**still) * torch.exp(-1.0 / maps["T2prime"])
+        assert rel(y, damped) < 1e-5
     # The derivatives are those of the model as an operator.
     J = sequence(*leaves).derivatives(*names, **maps)
-    M = sequence(*map(float, leaves)).operator((n,), *names, known={"T1": T1})
+    M = sequence(*map(float, leaves)).operator(
+        (n,), *names, known={k: v for k, v in maps.items() if k not in names}
+    )
     want = M._simulate(M.initial(1.0, **{k: maps[k] for k in names}), True)
     for got, k in ((J[0], 2), (J[1], 0), (J[2], 1)):
         assert rel(got, want[:, k]) < 1e-4
@@ -1963,9 +2000,5 @@ def test_transmit_arrays_that_do_not_fit():
 
 def test_what_does_not_go_with_flow():
     one = torch.ones(1)
-    geometry = dict(crusher_dephasing_rad=2.0, voxel_size_m=1e-3)
     with pytest.raises(ValueError, match="crusher_dephasing_rad"):
         mr.MRF([10.0], 12.0)(800 * one, 80 * one, velocity=one)
-    with pytest.raises(NotImplementedError, match="flow "):
-        s = mr.MRF([10.0], 12.0, **geometry)
-        s(800 * one, 80 * one, velocity=one, T2prime=one)

@@ -51,7 +51,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
   Mix mix, rates;
   int64_t mixed; // the interval in `mix`
   N shares[ALONG]; // the gradient by what the pools hold at rest
-  N line, kept;  // the semisolid pool's absorption; what a pulse leaves of it
+  N line, kept;    // what the semisolid pool absorbs; what a pulse leaves of it
 
   /// One order of all pools: (set, pool) along, and F+ and F-.
   struct Order {
@@ -97,13 +97,20 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
   MRLANG_HD void start() {
     Base::start();
     this->rate1 = this->rate2 = number(0.0f); // the operators relax the pools
-    line = p.tissue[LINE] ? env.template read<N>(p.tissue[LINE], p.direction[LINE]) : number(0.0f);
     get(p.intervals - 1, rates);
     get(0, mix), mixed = 0; // at rest, every pool holds its share
     for (int a = 0; a < ALONG; ++a) {
       rates.g[a] = mix.g[a], shares[a] = number(0.0f);
       (a < POOLS ? at(x, 2 * a, Z, 0) : bound(x, 0, 0)) = mix.g[a];
     }
+  }
+
+  /// Of row i's pulse, the absorption or, for `which` 1, its slope by the field.
+  MRLANG_HD N absorbed(int64_t i, int which) {
+    if (!p.lines) // a pool that is only there to fill the kernel
+      return number(0.0f);
+    const int64_t at = (2 * ints(i)[5] + which) * p.voxels;
+    return env.template read<N>(p.lines + at, p.lines_direction ? p.lines_direction + at : nullptr);
   }
 
   template <Pass PASS> MRLANG_HD void begin(int64_t i) {
@@ -115,6 +122,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
         for (int64_t k = this->before(i); k < ints(i)[3]; ++k)
           bound(x, set, k) = number(0.0f);
       const N angle = b1 * drive * r.flip;
+      line = absorbed(i, 0);
       kept = exp_(-(angle * angle * line * values(i)[9]));
     }
   }
@@ -325,7 +333,8 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
     if (shaped) {
       if constexpr (BOUND) { // the exponent is -deposit (b1 flip)^2 line
         const N turn = b1 * drive * r.flip, deposited = saturated * values(i)[9];
-        by[LINE] = by[LINE] + deposited * turn * turn;
+        if (this->field)
+          by[B0] = by[B0] + deposited * turn * turn * absorbed(i, 1);
         angle = angle + deposited * line * turn * 2.0f;
       }
       this->rotated(i, angle, phase);

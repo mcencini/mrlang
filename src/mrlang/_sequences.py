@@ -29,6 +29,7 @@ from ._epg import (
     PROPERTIES,
     Tables,
     Train,
+    _lapses,
     simulate,
     simulation_kind,
 )
@@ -213,6 +214,13 @@ class EPGSequence:
         """The same for derivatives by the sequence."""
         kind = self._kind_to_differentiate(properties)
         return self._playings((*kind, ("links", True)), times, every)
+
+    @functools.cached_property
+    def tells_unrefocused_time(self) -> bool:
+        """Whether orders and time grow together, which T2' needs."""
+        return _lapses(
+            (self.train().repeat(2) if self.settles else self.played()).events
+        )[0]
 
     @functools.cached_property
     def duration(self) -> float:
@@ -483,17 +491,10 @@ class SequenceModel(NonlinearOperator):
         }
         self.kind = simulation_kind((*self.unknown, *known, *self._driven))
         if "flow" in self.kind:
-            if "T2prime" in (*self.unknown, *known):
-                raise NotImplementedError("flow together with T2'")
             sequence.dephasing_per_m  # noqa: B018  (raises where it is not known)
         if "diffusion" in self.kind:
             self._damping = sequence.damping_scale
-        if (
-            "T2prime" in (*self.unknown, *known)
-            and not (
-                sequence.playings_for(self.kind, 2) if sequence.settles else self.tables
-            ).analytic
-        ):
+        if "T2prime" in (*self.unknown, *known) and not sequence.tells_unrefocused_time:
             raise ValueError(NOT_ANALYTIC)
         samples = sequence.tables.samples
         if basis is not None:

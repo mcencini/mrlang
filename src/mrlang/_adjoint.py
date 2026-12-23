@@ -46,8 +46,6 @@ from ._stream import _SETTINGS, free_memory
 
 #: The properties the kernel has gradients by, in its order.
 TISSUE = ("T1", "T2", "B1", "B0", "inv_efficiency", "D", "velocity")
-#: Its maps: the last is what a semisolid pool absorbs.
-MAPS = (*TISSUE, "line")
 GROUPS = 64  # partial sums on a CPU, whatever the number of threads
 IN_CACHE = 1 << 20  # bytes of states kept per thread before rows are replayed
 AT_ONCE = 1 << 28  # bytes of states kept on a card
@@ -59,13 +57,14 @@ class _Problem(ctypes.Structure):
     _fields_ = [
         *((n, ctypes.c_void_p) for n in ("row_ints", "row_values")),
         *((n, ctypes.c_void_p) for n in ("sample_ints", "sample_times", "factors")),
-        ("tissue", ctypes.c_void_p * len(MAPS)),
-        ("direction", ctypes.c_void_p * len(MAPS)),
+        ("tissue", ctypes.c_void_p * len(TISSUE)),
+        ("direction", ctypes.c_void_p * len(TISSUE)),
         *((n, ctypes.c_void_p) for n in ("cotangent", "cotangent_direction")),
         *((n, ctypes.c_void_p) for n in ("by_tissue", "by_train", "profile")),
         *((n, ctypes.c_void_p) for n in ("trajectory", "exchange")),
         *((n, ctypes.c_void_p) for n in ("exchange_direction", "by_exchange")),
         *((n, ctypes.c_void_p) for n in ("shims", "by_shims")),
+        *((n, ctypes.c_void_p) for n in ("lines", "lines_direction")),
         *((n, ctypes.c_int64) for n in ("rows", "samples", "coefficients", "outputs")),
         *((n, ctypes.c_int64) for n in ("states", "voxels", "stretch", "knots")),
         *((n, ctypes.c_int64) for n in ("intervals", "wide", "driven")),
@@ -130,41 +129,40 @@ def _pooled(tables, tissue, cotangent, direction, change):
         by_exchange = torch.zeros((width, *value.shape), device=value.device)
         maps = {k: t for k, t in some.items() if k in (*TISSUE[2:], *DRIVEN)}
         ways = {k: t for k, t in (moved or {}).items() if k in TISSUE[2:]}
+        lines = None
         if bound:
             b0 = some.get("B0", torch.zeros_like(some["T1"]))
-            with torch.enable_grad():
-                b0 = b0.detach().requires_grad_()
-                line = absorption(b0, t2)[0]
-                (tilt,) = torch.autograd.grad(line.sum(), b0, create_graph=True)
-                (bend,) = torch.autograd.grad(tilt.sum(), b0)
-            maps["line"], tilt = line.detach(), tilt.detach()
-            if "B0" in ways:
-                ways["line"], bend = tilt * ways["B0"], bend * ways["B0"]
-            else:
-                bend = torch.zeros_like(bend)
+            read = {f: _lines(b0 - f, t2) for f in set(tables.offsets)}
+            lines = [torch.cat(t) for t in zip(*(read[f] for f in tables.offsets), strict=False)]
+            lines[1] = lines[1] * ways["B0"] if "B0" in ways else None
         by_train, by = _sweep(
             tables,
             maps,
             cotangent[..., c].contiguous(),
             None if direction is None else ways,
             None if change is None else change[..., c].contiguous(),
-            pools=(pools, semisolid, value, slope, by_exchange),
+            pools=(pools, semisolid, value, slope, by_exchange, lines),
         )
         out = back_to_tissue(full, lengths, letters, semisolid, by_exchange, moved)
-        if bound and "B0" in some:
-            values, slopes = by.pop("line")
-            by["B0"] = by["B0"] + slopes * tilt
-            if direction is not None:
-                by["B0"] = by["B0"] + values * bend
-        by.pop("line", None)
         parts.append((by_train, {**out, **by}))
     trains, tissues = zip(*parts, strict=True)
     return sum(trains), {k: torch.cat([t[k] for t in tissues]) for k in tissues[0]}
 
 
+def _lines(offset: torch.Tensor, t2: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """What a semisolid pool absorbs at an offset and that by the offset,
+    ``(2, V)``, and the derivatives of both by the offset."""
+    with torch.enable_grad():
+        offset = offset.detach().requires_grad_()
+        line = absorption(offset, t2)
+        (bend,) = torch.autograd.grad(line[1].sum(), offset)
+    line = line.detach()
+    return line, torch.stack([line[1], bend])
+
+
 def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     """One call of the module.  With ``pools`` the tissue holds only the maps
-    that act on a pulse; the gradient by "line" comes with its value."""
+    that act on a pulse."""
     device, voxels = cotangent.device, cotangent.shape[-1]
     lib = adjoint_library(device.type)
     if lib is None:
@@ -187,10 +185,10 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
         if change is None
         else (change.detach().resolve_conj().resolve_neg().contiguous())
     )
-    by_tissue = torch.empty((parts, len(MAPS), voxels), device=device)
+    by_tissue = torch.empty((parts, len(TISSUE), voxels), device=device)
     p = _Problem(pi.data_ptr(), pv.data_ptr(), si.data_ptr(), st.data_ptr())
     p.factors = f.data_ptr()
-    for i, name in enumerate(MAPS):
+    for i, name in enumerate(TISSUE):
         p.tissue[i] = held[name].data_ptr() if name in held else None
         p.direction[i] = moved[name].data_ptr() if name in moved else None
     p.cotangent = v.data_ptr()
@@ -210,7 +208,11 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
         p.shims, p.by_shims = shims.data_ptr(), by_shims.data_ptr()
     numbers = 3 * p.sets
     if pools is not None:
-        p.pools, p.semisolid, value, slope, by_exchange = (*pools[:2], *pools[2:])
+        p.pools, p.semisolid, value, slope, by_exchange, lines = pools
+        if lines is not None:
+            lines = [None if t is None else t.contiguous() for t in lines]
+            p.lines = lines[0].data_ptr()
+            p.lines_direction = None if lines[1] is None else lines[1].data_ptr()
         p.exchange, p.by_exchange = value.data_ptr(), by_exchange.data_ptr()
         p.exchange_direction = None if slope is None else slope.data_ptr()
         p.intervals, p.wide = value.shape[0], value.shape[2]
@@ -247,12 +249,10 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
             stream = torch.cuda.current_stream().cuda_stream
             if lib.mrlang_cuda_epg_adjoint(ctypes.byref(p), at_once, int(dual), stream):
                 raise RuntimeError("a CUDA launch of the adjoint simulation failed")
-    by = {n: by_tissue[-1, i] for i, n in enumerate(MAPS) if n in held}
+    by = {n: by_tissue[-1, i] for i, n in enumerate(TISSUE) if n in held}
     if p.driven:
         for i, name in enumerate(DRIVEN):
             by[name] = by_shims[-1, i::2].mT
-    if "line" in by:
-        by["line"] = by_tissue[0, -1], by_tissue[-1, -1]
     return sums.sum(0)[:, -1], by
 
 
@@ -407,14 +407,6 @@ def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
         )
     if "bound_T2" in names:
         raise ValueError("bound_T2 sizes one lineshape for all voxels: no derivative")
-    if "bound_fraction" in tissue and any(
-        e[0] == "pulse" and e[3] is not None and e[3].offset_hz
-        for e in sequence.train().events
-    ):
-        raise NotImplementedError(
-            "derivatives by the sequence for a semisolid pool and pulses played "
-            "off resonance"
-        )
     properties = tuple(n for n in (*TISSUE, *POOL_PROPERTIES, *DRIVEN) if n in tissue)
     maps = [tissue[n].contiguous() for n in properties]
     if sequence.settles:
@@ -428,8 +420,6 @@ def _spread(sequence, tissue: dict[str, torch.Tensor], names: tuple) -> torch.Te
     """``signal`` with a spread of the field.  It damps every sample by how
     long that has gone unrefocused (BlochSim, ``_epg_kernels.hpp``) and does
     not reach the states, so the sweep runs without it."""
-    if "velocity" in tissue:
-        raise NotImplementedError("flow together with T2'")
     rate = 1e3 / tissue.pop("T2prime")
     others = tuple(n for n in names if n != "T2prime")
     train = sequence.train().repeat(2) if sequence.settles else sequence.played()
