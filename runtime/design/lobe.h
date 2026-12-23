@@ -935,35 +935,66 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
 
 /// The shortest block of `count` lobes that end together, lobe after lobe in
 /// `g` (T/m), `*length` samples each.  It is no shorter than the longest of
-/// the lobes on their own, so that is found first; with a nerve model the
-/// response of all together may ask for more, which is looked for upward
-/// from there, by doubling what is added and then halving.
+/// the lobes alone and without the nerve model, which is found to the
+/// sample; where that block passes the model as it is, it is the answer.
+/// Otherwise the block is no shorter than the longest of the lobes alone
+/// under the model either, and the response of all together may ask for
+/// more, which is looked for upward from there, by doubling what is added
+/// and then halving.
 inline bool shortest_block(const Lobe *lobes, size_t count, std::vector<double> *g,
                            int64_t *length, int64_t *iterations) {
   *iterations = 0;
   *length = 0;
   g->clear();
+  const auto longest_alone = [&](bool held, int64_t *samples) {
+    *samples = 0;
+    for (size_t a = 0; a < count; ++a) {
+      Lobe one = lobes[a];
+      if (!held)
+        one.model = nullptr;
+      std::vector<double> alone;
+      int64_t steps = 0;
+      const bool found = shortest_lobe(one, &alone, &steps);
+      *iterations += steps;
+      if (!found)
+        return false;
+      *samples = std::max(*samples, static_cast<int64_t>(alone.size()));
+    }
+    return true;
+  };
   int64_t enough = 0;
-  for (size_t a = 0; a < count; ++a) {
-    std::vector<double> alone;
-    int64_t steps = 0;
-    const bool found = shortest_lobe(lobes[a], &alone, &steps);
-    *iterations += steps;
-    if (!found)
-      return false;
-    enough = std::max(enough, static_cast<int64_t>(alone.size()));
-  }
+  if (!longest_alone(false, &enough))
+    return false;
   if (enough == 0)
     return true; // nothing to play on any axis
   const int64_t longest = lobes[0].longest;
   std::vector<double> tried;
   int64_t short_of = enough - 1;
-  for (int64_t more = 1; !lobe::block_at_length(lobes, count, enough, &tried, iterations);
-       more *= 2) {
-    short_of = enough;
-    if (enough >= longest)
+  // The block without the model, read by the model.
+  std::vector<Lobe> bare(lobes, lobes + count);
+  for (Lobe &one : bare)
+    one.model = nullptr;
+  if (!lobe::block_at_length(bare.data(), count, enough, &tried, iterations))
+    return false;
+  lobe::Feasibility unused(lobes, count, enough);
+  if (lobes[0].model &&
+      lobe::cut_block(lobes, count, static_cast<size_t>(enough), tried, &unused)) {
+    int64_t held = 0;
+    if (!longest_alone(true, &held))
       return false;
-    enough = std::min(enough + more, longest);
+    // (What the lobes alone need under the model is known to a hundredth,
+    // as the block will be.)
+    if (held > enough) {
+      enough = held;
+      short_of = held - 1;
+    }
+    for (int64_t more = 1; !lobe::block_at_length(lobes, count, enough, &tried, iterations);
+         more *= 2) {
+      short_of = enough;
+      if (enough >= longest)
+        return false;
+      enough = std::min(enough + more, longest);
+    }
   }
   *g = tried;
   while (enough - short_of > std::max<int64_t>(1, enough / 128)) {

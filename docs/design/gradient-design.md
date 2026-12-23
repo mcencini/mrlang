@@ -437,8 +437,17 @@ checked against SciPy's HiGHS (a test; 40 mT/m, 200 T/m/s, 10 us):
 | the last ms rewinds 1e-5, M0 = M1 = 0 over all (time from the end) | 1.92 | 1.91 | 15 ms |
 | area 1e-5, first moment 2e-9 about the middle of the first 0.8 ms | 0.80 | 0.80 | under 1 ms |
 
-With a nerve model the cuts apply as they are.  `lobes` and
-`diffusion_encoding` do not take parts yet.
+With a nerve model the cuts apply as they are.  `lobes` takes parts per
+axis (`parts=[[...], [], []]`): without a model two blocks come out at the
+linear program's length (335 and 400 samples), under the chronaxie model at
+396 and 424 where the cone program gives 394 and 422, in 0.7 and 1.5 s.
+The slew rule is a poor match for parts: lowering the slew can leave a part
+of fixed length without a lobe that fills it, and then there is an error
+where cuts find a block.  `diffusion_encoding` does not take parts.
+
+Where the block as the limits alone allow it already passes the nerve model,
+it is returned as it is, to the sample.  (A single `lobe` under a model is
+found to a hundredth of its length even then.)
 
 **Left out after measuring: forbidden bands for a lobe.**  `read_bands` on
 the lobes of the table reads 0 to 0.13 mT/m inside the two example bands

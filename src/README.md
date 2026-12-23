@@ -418,7 +418,7 @@ raster step longer.  `pns_hold="slew"` is the quicker rule of the sweep,
 with lobes 10 to 70 % longer.  In `lobes` the constraint is the response of
 the three axes together.  `lobe(..., parts=[mr.design.Part(start, end,
 moments)])` asks for moments over parts of a lobe as well, for a lobe that
-does two things in turn.
+does two things in turn; `lobes` takes one list of parts per axis.
 
 For pulses, in tesla:
 
