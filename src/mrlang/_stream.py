@@ -183,11 +183,11 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
                 torch.cuda.empty_cache()
 
 
-def apart(like: torch.Tensor, vectors: int, device: torch.device, most: int) -> int:
-    """How many of a solver's ``vectors`` arrays like ``like`` stay in host
-    memory while it runs on the card ``device``: none where all of them fit
-    beside OPERATOR_VECTORS more for the operator, else as many as are missing,
-    up to ``most``."""
+def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> int:
+    """How many of a solver's arrays stay in host memory while it runs on the
+    card ``device``: none where its ``vectors`` arrays like ``like`` fit beside
+    OPERATOR_VECTORS more for the operator, else the first of ``parts``, sizes
+    in arrays like ``like``, until the rest does."""
     if device.type != "cuda":
         return 0
     s, solve = _SETTINGS.get(), _SOLVE.get()
@@ -200,7 +200,11 @@ def apart(like: torch.Tensor, vectors: int, device: torch.device, most: int) -> 
         budget -= solve.state
     one = max(like.numel() * like.element_size(), 1)
     missing = (vectors + OPERATOR_VECTORS) * one - budget
-    return min(max(-(-missing // one), 0), most)
+    for count, size in enumerate(parts):
+        if missing <= 0:
+            return count
+        missing -= size * one
+    return len(parts)
 
 
 def release(op: LinearOperator) -> None:

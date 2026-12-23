@@ -407,6 +407,8 @@ struct Admm {
   int32_t hz, hu, fresh;       // sums of G^H z, of G^H u, and room for one more
   int32_t started, residuals, dynamic_rho, dynamic_tau, relative_norm, hogwild;
   int32_t image_only; // nobody reads z and u afterwards
+  int32_t apart;      // x is in host memory: see `cg`.  No prior has a transform
+  int32_t padding;
   // On return:
   double rho;
   int64_t cg_done;
@@ -508,7 +510,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
         return -1;
       tuned = rho;
     }
-    const int64_t did = cg(v, f.system, f.n, started, f.cg_tol, f.cg_iters, 1);
+    const int64_t did = cg(v, f.system, f.n, started && f.apart ? APART : started, f.cg_tol,
+                           f.cg_iters, 1);
     if (did < 0)
       return -1;
     f.cg_done += did;
