@@ -453,7 +453,9 @@ class _Pull(_Filters):
         self.d_weights = [torch.zeros_like(w) for w in weights]
         if self.compiled:
             weak = beta.new_tensor([self.net.weak_convexity])
-            self.settings = torch.cat([beta.detach()[None], weak, self.scales.flatten()])
+            self.settings = torch.cat(
+                [beta.detach()[None], weak, self.scales.flatten()]
+            )
             of_weights, of_levels = _ROWS[self.device.type]
             self.levels = beta.new_zeros(of_levels, 1 + self.scales.numel())
             self.sums = [w.new_zeros(of_weights, w.numel()) for w in weights] if self.of_weights else []  # fmt: skip # noqa: E501
@@ -468,7 +470,9 @@ class _Pull(_Filters):
             sums = self.levels.sum(0, dtype=torch.float64)
             self.d_beta += sums[0]
             self.d_scale += sums[1:].view_as(self.d_scale)
-            for total, rows in zip(self.d_weights, self.sums, strict=False):  # none: not asked for
+            for total, rows in zip(
+                self.d_weights, self.sums, strict=False
+            ):  # none: not asked for
                 cout, cin, *extent = total.shape
                 total += rows.sum(0).view(*extent, cin, cout).permute(4, 3, 0, 1, 2)
 
