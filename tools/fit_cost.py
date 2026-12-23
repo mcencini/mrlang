@@ -26,7 +26,9 @@ found = [_cost.estimate(n, s, c, t) for n, s, c, t, _ in rows]
 
 def residuals(p):
     d = _cost.Device("fit", *np.exp(p))
-    return [math.log(e.seconds(d) * 1e3 / r[4]) for e, r in zip(found, rows, strict=False)]
+    return [
+        math.log(e.seconds(d) * 1e3 / r[4]) for e, r in zip(found, rows, strict=False)
+    ]
 
 
 best = None
