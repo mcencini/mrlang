@@ -3332,3 +3332,23 @@ def test_function_at_the_operators_tolerance_leaves_the_reconstruction():
     tight = solve((1e-6, 2.0), 1e-3)
     default = solve((None, None), 1e-3)
     assert rel(default, exact) < 1.5 * rel(tight, exact) + 1e-3
+
+
+def test_a_tighter_operator_keeps_its_function_at_the_defaults():
+    """The function is no tighter than the defaults unless asked: twice
+    the time for nothing otherwise (solver thread's sweep, 2026-12-23)."""
+    from mrlang import _nufft
+
+    traj = (torch.rand(100, 3) - 0.5) * 8
+    was = _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING
+    _nufft.PSF_TOLERANCE = _nufft.PSF_UPSAMPLING = None
+    try:
+        tight = mr.NUFFT(traj, (8, 8, 8), tolerance=1e-5, upsampling=2.0)
+        assert _nufft._psf_settings(tight) == (1e-3, 1.25)
+        loose = mr.NUFFT(traj, (8, 8, 8), tolerance=1e-2)
+        assert _nufft._psf_settings(loose) == (1e-2, 1.25)
+        asked = mr.NUFFT(traj, (8, 8, 8), psf_tolerance=1e-5)
+        assert _nufft._psf_settings(asked) == (1e-5, 2.0)  # not 1.25 below 1e-4
+        assert _nufft._psf_settings(tight, True) == (1e-6, 2.0)  # the octet's
+    finally:
+        _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = was
