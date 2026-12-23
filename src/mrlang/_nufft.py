@@ -186,6 +186,42 @@ def _basis_is_real(basis: torch.Tensor) -> bool:
     return energy == 0.0 or left <= noise * noise * energy
 
 
+def _folds(nufft, lengths, whole=None) -> int:
+    """The number of axes (the first of ``lengths``) whose two parities are
+    gridded apart when a Toeplitz function is made: the fewest for which
+    the plan's fine grid, twice the grid per axis at the function's
+    tolerance, stays within a quarter of the memory budget, and then as
+    many more as cost no time.  ``FOLDS`` decides by hand."""
+    from . import _stream
+
+    if FOLDS is not None:
+        return min(FOLDS, len(lengths))
+    device = nufft.traj.device
+    s = _stream._SETTINGS.get()
+    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+    if s.budget is not None:
+        budget = min(budget, s.budget)
+    fine = 8 * math.prod(4 * n for n in lengths)
+    for n, w in zip(nufft.spatial, whole or (), strict=False):
+        fine *= 2 * n if w else 1
+    folds = 0
+    while folds < len(lengths) and fine > budget // 4:
+        fine //= 2
+        folds += 1
+    # Beyond what memory asks: a fold is free while the transforms of the
+    # fine grid outweigh the griddings, and those grow with the samples.
+    # Cloud CPU, 96^3: the transforms of all the sets 290 ms an entry, a
+    # gridding 11 ms for as many samples as voxels; folds are taken while
+    # the griddings they add stay within a quarter of that.  (Measured:
+    # 0.7 samples a voxel, rank 4: 5.3, 5.1, 4.8, 5.1 s for 0 to 3 folds.)
+    density = nufft.traj.reshape(-1, nufft.traj.shape[-1]).shape[0] / max(
+        math.prod(nufft.spatial), 1
+    )
+    while folds < len(lengths) and (2 ** (folds + 1) - 1) * density <= 6.0:
+        folds += 1
+    return folds
+
+
 class _LaterPoints:
     """A plan made when it is first run."""
 
@@ -391,6 +427,8 @@ _FUNCTIONS: dict = {}
 #: Each frequency set made at the image's size (bartorch psf_decomposed);
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
+#: The number of axes folded while a function is made; None: from memory.
+FOLDS = None
 
 
 def _digest(t: torch.Tensor) -> tuple:
@@ -718,8 +756,8 @@ class NUFFT(LinearOperator):
 
         def restricted(T, bits) -> torch.Tensor:
             """The part of a function on the doubled grid a set reads."""
-            if isinstance(T, tuple):
-                made = set_function(T[0], bits)
+            if isinstance(T, list):
+                made = set_function(T, bits)
                 return (made.real if T[1] else made).contiguous()
             for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
                 if whole[axis]:
@@ -741,39 +779,76 @@ class NUFFT(LinearOperator):
         # the positions do not outlive that.
         small = self.__dict__.setdefault("_set_plan", {})
 
-        def set_function(e: torch.Tensor, bits) -> torch.Tensor:
+        # How many axes are folded: every folded axis halves the plan's
+        # fine grid and doubles the number of griddings (2^folds for all
+        # the sets, against one on the doubled grid).  Time is the same in
+        # the transforms and grows with the griddings, so: as few folds as
+        # leave the fine grid within a quarter of the budget.
+        free_axes = [a for a in range(ndim) if not whole[a]]
+        folds = _folds(self, [self.spatial[a] for a in free_axes], whole)
+        folded = free_axes[:folds]
+        rest = free_axes[folds:]
+
+        def part_function(e: torch.Tensor, head) -> torch.Tensor:
+            """The function for the parities ``head`` of the folded axes,
+            at the image's length along them and on the doubled grid along
+            the rest."""
             if "points" not in small:
-                small["points"] = _Points(self.traj, self.spatial, tolerance, 2.0)
+                grid = tuple(
+                    2 * n if a in rest else n for a, n in enumerate(self.spatial)
+                )
+                scale = [2.0 if a in rest else 1.0 for a in reversed(range(ndim))]
+                scale = torch.tensor(scale, device=device)
+                small["points"] = _Points(self.traj * scale, grid, tolerance, 2.0)
                 small["k"] = self.traj.detach().reshape(-1, ndim)
+                small["grid"] = grid
             k = small["k"]
             w = e.reshape(-1).clone()
-            for axis, bit in enumerate(bits):
-                if not whole[axis]:
-                    w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
-            g = torch.empty(self.spatial, dtype=torch.complex64, device=device)
+            for axis, bit in zip(folded, head, strict=True):
+                w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
+            g = torch.empty(small["grid"], dtype=torch.complex64, device=device)
             small["points"].run(True, 1, g, w.contiguous())
-            for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
-                if whole[axis]:
-                    continue
+            del w
+            for axis, bit in zip(folded, head, strict=True):
+                n = self.spatial[axis]
                 r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
                 turn = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
                 g *= turn.reshape(n, *(1,) * (ndim - 1 - axis))
+            for axis in rest:
+                g.select(axis, 0).zero_()  # the lag -n, as on the doubled grid
             g = torch.fft.ifftshift(g, dim=axes)
             g = torch.fft.fftn(g, dim=axes)
             g = torch.fft.fftshift(g, dim=axes)
-            for axis, n in enumerate(self.spatial):
-                if whole[axis]:
-                    continue
+            for axis in folded:
+                n = self.spatial[axis]
                 sign = 1.0 - 2.0 * ((torch.arange(n, device=device) - n // 2) % 2)
                 g *= sign.reshape(n, *(1,) * (ndim - 1 - axis))
             return g
+
+        def set_function(T: list, bits) -> torch.Tensor:
+            # T: [weights, real, parities made, what was made for them];
+            # the sets come with the first axes' parities slowest, so one
+            # making serves all the sets that share them.
+            head = tuple(bits[a] for a in folded)
+            if T[2] != head:
+                T[3] = None
+                T[3] = part_function(T[0], head)
+                T[2] = head
+            out = T[3]
+            for axis in rest:
+                n = self.spatial[axis]
+                index = (torch.arange(n, device=device) * 2 + bits[axis]) % (2 * n)
+                out = out.index_select(axis, index)
+            if rest:
+                out = out / 2 ** len(rest)
+            return out
 
         def later(e: torch.Tensor, real: bool):
             """The function of ``e``, to be cut into its sets by
             ``restricted``: on the doubled grid, or put off until each set
             is asked for."""
             if by_set and BY_SET:
-                return (e, real)
+                return [e, real, None, None]
             T = transfer(e)
             return T.real if real else T
 
@@ -1276,14 +1351,15 @@ class NUFFT(LinearOperator):
         # the peak of a whole CPU reconstruction: solver thread, 64^3, rank
         # 4, 802 MiB while made against 555 in the iterations).
         doubled = all(p == 2 * n for n, p in zip(self.spatial, long, strict=True))
-        one_set = self._alone(ndim, self.spatial) if doubled else None
+        folds = _folds(self, self.spatial) if doubled else 0
+        one_set = self._alone(folds, long) if folds else None
         if one_set is not None:
 
             def function(e: torch.Tensor) -> torch.Tensor:  # noqa: F811
                 out = torch.empty(long, dtype=torch.complex64, device=device)
-                for bits in itertools.product((0, 1), repeat=ndim):
+                for bits in itertools.product((0, 1), repeat=folds):
                     places = tuple(slice(bit, None, 2) for bit in bits)
-                    out[places] = one_set(e, bits) * 2**ndim
+                    out[places] = one_set(e, bits) * 2**folds
                 return out
 
         full = (*self.ishape[:lead], *long)

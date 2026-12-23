@@ -789,3 +789,24 @@ the set's shift is a linear phase on the output (`set_function` in
 1e-6. The fine grid is an eighth, and no doubled grid exists. Still made on
 the doubled or zero-filled grid: the octet's and the generated kernels'
 function (next: a unit at a time, the same way).
+
+### Making the function: memory against time (2026-12-23)
+
+Matteo: making the Toeplitz function takes long at its tighter tolerance.
+Measured on the cloud CPU (96^3, rank 4, 16 frames, 0.7 samples a voxel):
+5.3 s on the doubled grid, 5.1 s a set at a time; ten entries, 0.5 s each.
+One transform at the image's size is 44 ms, of which 36 are FINUFFT's
+transform of its fine grid and 8 the gridding; a tolerance of 1e-4 saves a
+quarter; upsampling 1.25 makes the transform 10 ms and the gridding 58.
+
+The build is now one dial (`_folds`): each folded axis halves the plan's
+fine grid and doubles the griddings; the transforms' total work does not
+change. As few folds as keep the fine grid within a quarter of the budget,
+then as many more as the sample density makes free. To make it faster, in
+order of expected gain: (1) entries in one batch per set where memory
+allows (10 at once: 44 to 36 ms each on the CPU; the card unknown); (2) the
+gridding alone from FINUFFT and our own transform of the fine grid (the
+CPU's library transform is several times faster than the one inside); (3)
+upsampling 1.25 below 0.3 samples a voxel; (4) for few frames, a gridding
+per frame instead of per entry. Card timings of the build are in the
+benchmark now ("made in").

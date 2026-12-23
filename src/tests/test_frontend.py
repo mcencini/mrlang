@@ -3281,13 +3281,20 @@ def test_frequency_sets_made_one_at_a_time(shape, rank, complex_basis):
     traj = (torch.rand(*frames, 900, len(shape), generator=g) - 0.5) * size
     w = torch.rand(*frames, 900, generator=g) + 0.5
     x = torch.randn(*lead, *shape, dtype=torch.complex64, generator=g)
-    out = {}
     try:
-        for flag in (False, True):
-            _nufft.BY_SET = flag
-            F = mr.NUFFT(traj, (*lead, *shape), weights=w, basis=basis, toeplitz="sets")
-            out[flag] = F.N(x)
+        _nufft.BY_SET = False
+        for how in ("sets", "lines") if len(shape) == 3 else ("sets",):
+            make = lambda: mr.NUFFT(  # noqa: E731
+                traj, (*lead, *shape), weights=w, basis=basis, toeplitz=how
+            )
+            _nufft.BY_SET = False
+            old = make().N(x)
+            _nufft.BY_SET = True
+            # Any number of axes folded: the fine grid halves with each.
+            for folds in range(len(shape) + 1):
+                _nufft.FOLDS = folds
+                F = make()
+                assert rel(F.N(x), old) < 1e-5
+            assert rel(old, F.H(F(x))) < 5e-3
     finally:
-        _nufft.BY_SET = True
-    assert rel(out[True], out[False]) < 1e-5
-    assert rel(out[True], F.H(F(x))) < 5e-3
+        _nufft.BY_SET, _nufft.FOLDS = True, None
