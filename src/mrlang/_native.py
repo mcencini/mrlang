@@ -774,6 +774,9 @@ _PREPARE = ctypes.CFUNCTYPE(
 )
 
 
+SINGLE = 64 << 20
+
+
 class Newton(ctypes.Structure):
     _fields_ = [
         ("encoding", ctypes.POINTER(_Program)),
@@ -787,6 +790,7 @@ class Newton(ctypes.Structure):
         *[(n, ctypes.c_double) for n in ("cg_tol", "damping", "energy")],
         *[(n, ctypes.c_int32) for n in ("x", "centre", "held", "images")],
         *[(n, ctypes.c_int32) for n in ("normal_images", "data", "z", "taken")],
+        ("single", ctypes.c_int32),
     ]
 
 
@@ -799,7 +803,8 @@ def gauss_newton(
 
     Holds x and the four vectors of a linear solve, the images twice beside the
     data, and the model's derivative with its point; with ``damping`` one more
-    vector and a second derivative.
+    vector and, up to ``SINGLE`` bytes, a second derivative.  Beyond, a step
+    that is refused costs another evaluation instead.
     """
     real, b = not x0.is_complex(), problem.b
 
@@ -882,6 +887,8 @@ def gauss_newton(
         _doubles(weights),
         *(cg["tol"], damping, energy),
         *(at_x, at_c, held, at_s, at_n, at_b, at_z, 0),
+        # Bytes of a derivative: a matrix per voxel.
+        b.numel() * b.element_size() * x.shape[0] > SINGLE,
     )
     _launch("gauss_newton", pool, ctypes.byref(run))
     return x.real.to(x0.dtype).contiguous() if real else x
