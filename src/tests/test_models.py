@@ -798,7 +798,7 @@ def test_blochsim_gives_the_same_moving_pools(which, effect):
         assert rel(got[1 + k], J[:, k]) < 1e-4, one
 
 
-def saturated(offset, flip=math.radians(200)):
+def saturated(offset, flip=3.5):
     """A pulse off resonance before every excitation."""
     pulse, t = HANN.off_resonance(offset), mr.Train()
     for _ in range(6):
@@ -822,7 +822,7 @@ def test_blochsim_gives_the_same_saturation_off_resonance(which, offset):
         def layout(self):
             for _ in range(6):
                 yield operators.OffResonancePulse(
-                    math.radians(200), offset_hz=offset, phase_rad=0.3, **rf
+                    3.5, offset_hz=offset, phase_rad=0.3, **rf
                 )
                 yield operators.SpoilTransverse()
                 yield operators.Wait(2e-3)

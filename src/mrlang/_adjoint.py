@@ -133,8 +133,10 @@ def _pooled(tables, tissue, cotangent, direction, change):
         if bound:
             b0 = some.get("B0", torch.zeros_like(some["T1"]))
             read = {f: _lines(b0 - f, t2) for f in set(tables.offsets)}
-            lines = [torch.cat(t) for t in zip(*(read[f] for f in tables.offsets), strict=False)]
-            lines[1] = lines[1] * ways["B0"] if "B0" in ways else None
+            line, slope_of_line = (
+                torch.cat([read[f][i] for f in tables.offsets]) for i in range(2)
+            )
+            lines = line, slope_of_line * ways["B0"] if "B0" in ways else None
         by_train, by = _sweep(
             tables,
             maps,
