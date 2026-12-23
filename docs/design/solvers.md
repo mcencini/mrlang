@@ -141,6 +141,13 @@ iterations on four CPU cores, peak of the process beside the data:
 | `gauss_newton` | 13.0 s, 503 MiB | 3.8 s, 69 MiB | 0.6 s, 13 MiB |
 | `varpro` | 9.9 s, 571 MiB | 6.8 s, 70 MiB | 0.7 s, 11 MiB |
 
+The same on an A40, 256 x 256 (the images themselves are 250 MiB):
+
+| 256 x 256 | in slabs of 64 MiB | summed in the kernel |
+|---|---|---|
+| `gauss_newton` | 514 ms, 184 MiB | 53 ms, 49 MiB |
+| `varpro` | 574 ms, 236 MiB | 48 ms, 27 MiB |
+
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 

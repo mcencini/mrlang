@@ -181,6 +181,31 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
         assert (got[:, k] - want[:, k]).norm() < 1e-5 * size
 
 
+@pytest.mark.parametrize("coefficients", [3, 10])
+@pytest.mark.parametrize("size", [(12, 0), (16, 16)])
+def test_playings_are_projected_one_by_one(card_version, coefficients, size):
+    card_version["size"] = size
+    g, n = torch.Generator().manual_seed(1), 21
+    s = mr.MRF(60 * torch.rand(40, generator=g), 12.0, TI=20.0, states=10)
+    tables = s._playings((), 5, 1)
+    assert tables.parts == 5 and tables.samples == 200
+    B = torch.randn(40, coefficients, dtype=torch.complex64, generator=g)
+    tissue = {"T1": torch.linspace(300, 3000, n), "T2": torch.linspace(20, 300, n)}
+    how = dict(wrt=("T1", "T2"), chain=torch.ones(2, n))
+
+    def run(rows, basis):
+        y = torch.empty(rows, n, dtype=torch.complex64)
+        J = torch.empty(rows, 2, n, dtype=torch.complex64)
+        _epg.simulate(tables, tissue, y, basis=basis, jacobian=J, **how)
+        return torch.cat([y[:, None], J], 1)
+
+    each = run(200, None).reshape(5, 40, 3, n)
+    want = torch.einsum("sr,pskv->rpkv", B.conj(), each).flatten(0, 1)
+    for on in (False, True):
+        card_version["on"] = on and coefficients <= 8  # a card's kernel holds 8
+        assert (run(5 * coefficients, B) - want).norm() < 2e-6 * want.norm()
+
+
 def test_ill_formed_simulations_are_refused(tmp_path):
     good = _epg.epg_form((1,), True, False, False, 0)
     opt = _compile.tool(

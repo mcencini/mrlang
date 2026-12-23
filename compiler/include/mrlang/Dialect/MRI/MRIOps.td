@@ -236,7 +236,10 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     sample has gone unrefocused } in s.  `factors` multiplies each sample: one complex number per
     sample, or with `projected` one row per sample of a matrix that projects
     the train on a temporal basis while it is simulated, so that the samples
-    themselves are never stored.
+    themselves are never stored.  Such a train may have several parts, as
+    playings of one sequence: the last sample of each has a flag and names the
+    part where its row would be, and coefficient `r` of part `p` of `n` is
+    row `r n + p`.
 
     Without `phased` every pulse turns about one axis and the states are one
     set of real numbers; with it they are two such sets (a complex state in

@@ -237,6 +237,7 @@ class EPGSequence:
             how = dict(kind)
             if times:
                 made = self._make_tables(train.play(times, every), **how)
+                made.parts = times
             elif carries_one_order(train) and not how.get("pools"):
                 made = [
                     tuple(self._make_tables(t, 1.0, **how) for t in pair)

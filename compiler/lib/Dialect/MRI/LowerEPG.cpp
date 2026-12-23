@@ -68,6 +68,7 @@ enum : int32_t {
   INVERT = 32,      // the table's cosine is times the inversion efficiency
   NEW_TIME = 1,     // (samples) the time is not the previous sample's
   NEW_LAPSE = 2,    // (samples) nor is the unrefocused time
+  LAST = 4,         // (samples) of its part, when projected
 };
 
 // Coefficients of a temporal basis kept in registers on a GPU.
@@ -530,6 +531,7 @@ private:
   void pulseSpread(const Pulse &q, Value flags, Value shifts);
   void sample(Value j);
   void compare(Value row, SmallVector<Pair> v);
+  void finishPart(Value part);
 
   OpBuilder &b;
   EPGOp op;
@@ -1484,6 +1486,41 @@ void Emitter::compare(Value row, SmallVector<Pair> v) {
   }
 }
 
+/// Write the coefficients of a part of the train, and start the next one's.
+void Emitter::finishPart(Value part) {
+  Value all = b.create<arith::DivUIOp>(
+      loc, b.create<memref::DimOp>(loc, op.getSignal(), 0), rows);
+  auto finish = [&](Value r) {
+    auto sum = [&](int64_t j) -> Value {
+      return b.create<memref::LoadOp>(
+          loc, sums, m.iadd(m.imul(r, m.index(2 * parts)), m.index(j)));
+    };
+    // The parts of one coefficient follow each other.
+    Value row = m.iadd(m.imul(r, all), part);
+    write(op.getSignal(), {row}, sum(0), sum(1));
+    if (parts == 1)
+      return;
+    Value ar = gather(op.getAmplitudeRe()), ai = gather(op.getAmplitudeIm());
+    for (int t = 1; t < parts; ++t) {
+      Value f = gather(op.getChain(), {m.index(t - 1)});
+      Value re = m.mul(sum(2 * t), f), im = m.mul(sum(2 * t + 1), f);
+      write(op.getJacobian(), {row, m.index(t - 1)},
+            m.sub(m.mul(ar, re), m.mul(ai, im)), m.mad(ar, im, m.mul(ai, re)));
+    }
+  };
+  if (!unroll) {
+    loop(m.index(0), rows, finish);
+    loop(m.index(0), m.imul(rows, m.index(2 * parts)), [&](Value i) {
+      b.create<memref::StoreOp>(loc, m.cst(0.0), sums, i);
+    });
+    return;
+  }
+  for (int64_t r = 0; r < COEFFICIENTS; ++r)
+    when(m.less(m.index(r), rows), [&] { finish(m.index(r)); });
+  for (int64_t i = 0; i < COEFFICIENTS * 2 * parts; ++i)
+    set(sums, m.cst(0.0), i);
+}
+
 void Emitter::sample(Value j) {
   Value flags = table(op.getSampleInts(), j, 0);
   Value shifts = asIndex(table(op.getSampleInts(), j, 1));
@@ -1683,17 +1720,18 @@ void Emitter::sample(Value j) {
       }
     }
   };
-  if (!unroll) {
+  if (!unroll)
     loop(m.index(0), rows, accumulate);
-    return;
-  }
   // Two halves: most bases need the first only.
-  for (int64_t half = 0; half < 2; ++half)
+  for (int64_t half = 0; unroll && half < 2; ++half)
     when(m.less(m.index(half * COEFFICIENTS / 2), rows), [&] {
       for (int64_t r = 0; r < COEFFICIENTS / 2; ++r)
         when(m.less(m.index(half * COEFFICIENTS / 2 + r), rows),
              [&] { accumulate(m.index(half * COEFFICIENTS / 2 + r)); });
     });
+  when(flag(flags, LAST), [&] {
+    finishPart(asIndex(table(op.getSampleInts(), j, 2)));
+  });
 }
 
 void Emitter::run(Value voxelStart) {
@@ -2065,30 +2103,6 @@ void Emitter::run(Value voxelStart) {
             get(products, same ? n * n : n * n + 1 + 2 * k),
             same ? m.cst(0.0) : get(products, n * n + 2 + 2 * k));
     }
-  if (!op.getProjected())
-    return;
-  auto finish = [&](Value r) {
-    auto sum = [&](int64_t j) -> Value {
-      return b.create<memref::LoadOp>(
-          loc, sums, m.iadd(m.imul(r, m.index(2 * parts)), m.index(j)));
-    };
-    write(op.getSignal(), {r}, sum(0), sum(1));
-    if (parts == 1)
-      return;
-    Value ar = gather(op.getAmplitudeRe()), ai = gather(op.getAmplitudeIm());
-    for (int t = 1; t < parts; ++t) {
-      Value f = gather(op.getChain(), {m.index(t - 1)});
-      Value re = m.mul(sum(2 * t), f), im = m.mul(sum(2 * t + 1), f);
-      write(op.getJacobian(), {r, m.index(t - 1)},
-            m.sub(m.mul(ar, re), m.mul(ai, im)), m.mad(ar, im, m.mul(ai, re)));
-    }
-  };
-  if (!unroll) {
-    loop(zero, rows, finish);
-    return;
-  }
-  for (int64_t r = 0; r < COEFFICIENTS; ++r)
-    when(m.less(m.index(r), rows), [&] { finish(m.index(r)); });
 }
 
 struct LowerEPGPass : PassWrapper<LowerEPGPass, OperationPass<ModuleOp>> {

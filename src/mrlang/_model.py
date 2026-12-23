@@ -383,7 +383,7 @@ def _native_solver(problem: _Problem, y: torch.Tensor, x0: torch.Tensor) -> bool
 
 def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
     problem = _Problem(F, y)
-    b, energy = problem.b, float(_dot(y, y))
+    b, energy = problem.b, float(_dot(y.detach(), y.detach()))
     if _native_solver(problem, y, x0):
         inner = {"iters": cg_iters, "tol": 0.0}
         with _room(b, x0, 8 + (precond is not None)):

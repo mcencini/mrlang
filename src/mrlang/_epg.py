@@ -58,7 +58,7 @@ from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
 # Keep in step with compiler/lib/Dialect/MRI/LowerEPG.cpp.
 NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
-NEW_TIME, NEW_LAPSE = 1, 2
+NEW_TIME, NEW_LAPSE, LAST = 1, 2, 4
 COEFFICIENTS = 8  # of a temporal basis, per launch on a card
 MAX_SHIFT = 2  # orders of dephasing per table row
 # Bytes, and at least voxels, of derivatives held beside those asked for.
@@ -72,7 +72,8 @@ FORMED = True  # the pools' operators inside the kernel where that is possible
 
 #: How a card's kernels hold the orders: how many, and on how many threads of a
 #: warp, 0 for one thread per voxel.  That one is the fastest while a voxel's
-#: states fit in a thread's registers, REGISTERS numbers of them.
+#: states fit in a thread's registers, REGISTERS numbers of them.  Those of
+#: several pools never do beside the operators that act on them.
 LAYOUTS = ((12, 0), (16, 16), (24, 0), (32, 32), (64, 32))
 REGISTERS = 144
 
@@ -83,14 +84,17 @@ def layouts(wrt: tuple[int, ...], phased: bool, kind: str) -> list[tuple[int, in
     if kind.startswith("pools"):
         pools = int(kind.split("+")[0].removeprefix("pools"))
     each = (1 + phased) * (1 + len(wrt)) * (3 * pools + semisolid)
-    out = []
-    for orders, threads in LAYOUTS:
-        if not threads and orders * each > REGISTERS:
-            continue
-        if threads == 16 and 24 * each <= REGISTERS:
-            continue  # one thread holds them
-        out.append((orders, threads))
-    return out
+    alone = [
+        orders
+        for orders, threads in LAYOUTS
+        if not threads and orders * each <= REGISTERS and "pools" not in kind
+    ]
+    # Sixteen threads only where one does not hold as many orders.
+    return [
+        (orders, threads)
+        for orders, threads in LAYOUTS
+        if (threads or orders in alone) and not (threads == 16 and 24 in alone)
+    ]
 
 
 PROPERTIES = ("T1", "T2", "B1", "B0", "inv_efficiency", "T2prime", "D")
@@ -314,6 +318,9 @@ class Tables:
     offsets: tuple[float, ...] = (0.0,)
     #: With flow: one over what a voxel measures along it, in 1/m, or zero.
     washout: float = 0.0
+    #: Equal parts of the train, each projected on a basis by itself; their
+    #: coefficients are ``(coefficients * parts, V)``, a coefficient's together.
+    parts: int = 1
 
     def __post_init__(self) -> None:
         self._on: dict = {}
@@ -346,9 +353,13 @@ class Tables:
         version = 0 if basis is None or basis.is_inference() else basis._version
         key = (str(device), None if basis is None else id(basis), version)
         if key not in self._on:
-            f = self.factors
+            f, ints = self.factors, self.sample_ints
             if basis is not None:
-                f = f[:, None] * basis.detach().cpu().to(torch.complex128).conj()
+                B = basis.detach().cpu().to(torch.complex128).conj()
+                f = f[:, None] * B.repeat(self.parts, 1)
+                ints, each = ints.clone(), basis.shape[0]
+                ints[each - 1 :: each, 0] |= LAST
+                ints[:, 2] //= each
             else:
                 f = f[:, None]
             f = torch.view_as_real(f.to(torch.complex64).contiguous())
@@ -358,7 +369,7 @@ class Tables:
                 for t in (
                     self.pulse_ints,
                     self.pulse_values,
-                    self.sample_ints,
+                    ints,
                     self.sample_times,
                     f,
                 )
@@ -957,15 +968,16 @@ def _launch(
         if basis is not None and basis.shape[1] > COEFFICIENTS:
             for r in range(0, basis.shape[1], COEFFICIENTS):
                 part = slice(r, r + COEFFICIENTS)
+                out = slice(r * tables.parts, (r + COEFFICIENTS) * tables.parts)
                 _launch(
                     tables,
                     tissue,
-                    signal[part],
+                    signal[out],
                     _columns(basis, part),
                     kwrt,
                     amplitude,
                     chain,
-                    None if jacobian is None else jacobian[part],
+                    None if jacobian is None else jacobian[out],
                     kind,
                     extra,
                 )

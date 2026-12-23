@@ -235,9 +235,11 @@ def steady(
     places = 1 if one.profile is None else one.profile.shape[0]
     rows = PLAYINGS[-1] * one.samples if probed is None else 4 * (one.samples + 4)
     voxels = signal.shape[-1]
-    # Room for each playing and, unless it is projected first, for what the
-    # transform holds of it; whole vectors for every thread.
-    held = 8 * rows * (len(wrt) + 1) * (4 if basis is None else 1)
+    if basis is not None and probed is None:  # the kernel projects each playing
+        rows = PLAYINGS[-1] * basis.shape[1]
+    # Room for each playing and for what the transform holds of it; whole
+    # vectors for every thread.
+    held = 8 * rows * (len(wrt) + 1) * (4 if probed is None else 1)
     whole = 16 * (torch.get_num_threads() if signal.device.type == "cpu" else 1)
     step = max(whole, room // held // whole * whole)
     took = PLAYINGS[0], 1
@@ -245,19 +247,20 @@ def steady(
         c = slice(v, min(v + step, voxels))
         some = {k: t[c] for k, t in tissue.items() if t is not None}
 
-        def run(t: Tables, place: int, some=some, c=c):
+        def run(t: Tables, place: int, basis=None, some=some, c=c):
             if t.profile is not None:
                 t = t.across_slice()[place]
-            shape = (t.samples, some["T1"].shape[0])
+            count = t.samples if basis is None else t.parts * basis.shape[1]
+            shape = (count, some["T1"].shape[0])
             s = torch.empty(shape, dtype=signal.dtype, device=signal.device)
             d = torch.empty(
                 (shape[0], len(wrt), shape[1]), dtype=s.dtype, device=s.device
             )
             if wrt:
                 more = dict(wrt=wrt, chain=chain[:, c], jacobian=d)
-                simulate(t, some, s, amplitude=amplitude[c], **more)
+                simulate(t, some, s, basis=basis, amplitude=amplitude[c], **more)
             else:
-                simulate(t, some, s)
+                simulate(t, some, s, basis=basis)
             return s, d
 
         total = dtotal = 0.0
@@ -318,10 +321,16 @@ def _project(s, d, basis):
 
 def _extrapolated(tables, rungs, run, place, basis):
     for playings, every in rungs:
-        s, d = run(tables(playings, every), place)
-        s = s.reshape(playings, -1, s.shape[-1])
-        d = d.reshape(*s.shape[:2], *d.shape[1:])
-        s, d, residual = limit(*_project(s, d, basis))
+        if basis is None:
+            s, d = run(tables(playings, every), place)
+            s = s.reshape(playings, -1, s.shape[-1])
+            d = d.reshape(*s.shape[:2], *d.shape[1:])
+        else:
+            s, d = run(tables(playings, every), place, basis)
+            shape = (basis.shape[1], playings)
+            s = s.reshape(*shape, *s.shape[1:]).transpose(0, 1)
+            d = d.reshape(*shape, *d.shape[1:]).transpose(0, 1)
+        s, d, residual = limit(s, d)
         if residual < SETTLED:
             break
     return s, d, (playings, every)
