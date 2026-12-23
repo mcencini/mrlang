@@ -824,8 +824,8 @@ def test_admm_from_host_memory(name):
             for from_host in (False, True):
                 places.clear(), taken.clear()
                 prior = mr.priors.ImplicitPrior(look, from_host=from_host)
-                x = mr.admm(A.N, b, prior, **how)
-                assert rel(x.cpu(), mr.admm(A.N, b, prior, **how).cpu()) < 1e-6
+                x = mr.admm(A.N, b, prior, **how).cpu()  # or it would count
+                assert rel(x, mr.admm(A.N, b, prior, **how).cpu()) < 1e-6
                 assert set(places) == {"cpu" if from_host else "cuda"}
                 image = b.numel() * b.element_size()
                 assert whole - max(taken) >= (5 + from_host) * image

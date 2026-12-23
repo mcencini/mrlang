@@ -14,6 +14,10 @@ the coils as k-space kernels of that size, bartorch's default there; the whole
 maps lie on the card without it.  ``keep`` stores
 each solve's image and prints how far it is from those already there.  Peaks are
 all the process takes of the card.
+
+The spirals make fewer turns than those of synthetic.py, because iGROG needs
+neighbouring samples within 3.75 grid cells.  A bartorch without ``cg_normal`` is
+solved by mrlang's cg around bartorch's normal operator.
 """
 
 import pathlib
@@ -23,7 +27,8 @@ import types
 
 given = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
 device = next((a for a in sys.argv[1:] if "=" not in a), "cuda")
-sys.argv = ["x", device, "case=delics"]
+turns = 2.7 / 256 * int(given.get("n", 256))
+sys.argv = ["x", device, "case=delics", f"turns={turns}"]
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "src" / "tests"))
 sys.path.insert(0, str(pathlib.Path(given.get("mq", ".")) / "src"))
 import bench_tolerance as B
@@ -153,6 +158,8 @@ def main():
             return B.experiment(N, b, diagonal)
         from bartorch import optim
 
+        if not hasattr(optim, "cg_normal"):
+            return B.experiment(mr.TorchOp(N, b.shape, b.shape, N), b, diagonal)
         z = None
         for level in (None, *B.LEVELS):  # B.experiment by the solver of its recon.py
             rho = 0.0 if level is None else 0.05 * diagonal / level**2
