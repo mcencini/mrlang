@@ -8,6 +8,7 @@ Run it with the installed package (not with ``src`` on the path).
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import platform
@@ -64,11 +65,35 @@ def check() -> None:
     print(f"{mr.cpu_level()}: kernels, FFT, NUFFT and line kernels ok")
 
 
+def check_cards() -> None:
+    """The card's libraries: found where mrlang-cuda is installed (they load
+    without a card), and otherwise asked for by name."""
+    from mrlang import _runtime
+
+    linux = sys.platform == "linux" and platform.machine() == "x86_64"
+    if importlib.util.find_spec("mrlang_cuda") is None:
+        try:
+            _runtime.runtime("cuda")
+        except RuntimeError as error:
+            expected = "pip install mrlang[cuda]" if linux else "Linux x86-64 only"
+            assert expected in str(error), error
+        else:
+            raise AssertionError("card libraries without mrlang-cuda")
+        print("cuda: not installed, and said so")
+        return
+    _runtime.runtime("cuda")
+    assert _runtime.lines() is not None and _runtime.fast_lines() is not None
+    for stem in ("kernels", "models", "nufft", "paired", "pulse"):
+        assert _runtime.kernel_path(f"{stem}_cuda.so").is_file(), stem
+    print(f"cuda: {len(_runtime.card_libraries())} libraries in mrlang-cuda")
+
+
 def main() -> None:
     if "--one" in sys.argv:
         check()
         return
     print(platform.platform(), "torch", torch.__version__)
+    check_cards()
     # The level this processor gets, then every level below it that is built.
     from mrlang._compile import CPU_LEVELS
 

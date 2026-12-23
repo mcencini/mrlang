@@ -21,16 +21,16 @@ from __future__ import annotations
 import ctypes
 import functools
 import math
-import pathlib
 
 import torch
 
 from ._linop import LinearOperator
+from ._runtime import kernel_path
 
 
 @functools.cache
 def library():
-    path = pathlib.Path(__file__).parent / "_kernels" / "paired_cuda.so"
+    path = kernel_path("paired_cuda.so")
     if not path.exists():
         return None
     lib = ctypes.CDLL(str(path))
