@@ -2,7 +2,15 @@
 Toeplitz function and a solve, 3-D radial data with a real temporal basis.
 
     python src/tests/bench_tolerance.py [cpu|cuda] [n=192] [coils=8] [rank=4]
-        [spokes=32] [iters=30] [budget=8G] [only=A^H|function|reference]
+        [spokes=32] [iters=30] [budget=8G] [only=A^H|function|none]
+    python src/tests/bench_tolerance.py cuda case=delics [data=DIR]
+    python src/tests/bench_tolerance.py cpu case=delics solve=0
+
+``case=delics`` has the sizes of mri2qmap-bartorch's experiment on Deli-CS (its
+README and prepare logs): 256^3, 6 virtual coils, rank 4, 500 frames of 6 spirals
+of 1678 samples, density weights, and its 10 first conjugate gradient steps
+without a penalty.  ``data=DIR`` reads what its ``prepare`` wrote; without it,
+the spirals are those of its synthetic.py.  ``solve=0`` times ``A^H y`` alone.
 
 Errors are against everything at 1e-6 with an upsampling of 2; the image's is
 that of ``iters`` steps of conjugate gradients with one of the two varied and
@@ -11,6 +19,7 @@ the other as in that reference.
 
 import contextlib
 import math
+import pathlib
 import sys
 import time
 
@@ -25,13 +34,60 @@ n, coils, rank, spokes, iters = (
     int(given.get(name, value))
     for name, value in dict(n=192, coils=8, rank=4, spokes=32, iters=30).items()
 )
+delics = given.get("case") == "delics"
+if delics:
+    n, coils, rank, iters = 256, 6, 4, int(given.get("iters", 10))
+solves = given.get("solve", "1") != "0"
 only = given.get("only", "")
-SETTINGS = [(1e-3, 1.25), (3e-4, 1.25), (1e-4, 1.25), (1e-5, 1.25), (1e-5, 2.0)]
+SETTINGS = [(1e-3, 1.25), (3e-4, 1.25), (1e-4, 1.25), (1e-4, 2.0), (1e-5, 2.0)]
 BEST = (1e-6, 2.0)
 
 
+def spirals(frames=500, shots=6, samples=1678):
+    """Centre-out spirals rotated in 3-D, ``(frames, shots, samples, 3)``: a copy
+    of ``spiral_projection`` in mri2qmap-bartorch's src/mri2qmap/synthetic.py."""
+    tau = torch.linspace(0, 1, samples)
+    radius, angle = (n / 2 - 0.5) * tau, 2 * math.pi * n / 8 * tau
+    i = torch.arange(frames * shots, dtype=torch.float64).reshape(shots, frames).T
+    nz = torch.remainder(i * 0.4656, 1.0) * 2 - 1
+    phi = 2 * math.pi * torch.remainder(i * 0.6823, 1.0)
+    spin = 2 * math.pi * torch.remainder(i * (0.4656 + 0.6823), 1.0)
+    nr = torch.sqrt(1 - nz**2)
+    normal = torch.stack((nr * phi.cos(), nr * phi.sin(), nz), -1).float()
+    helper = torch.where(
+        normal[..., 2:].abs() < 0.9,
+        torch.tensor([0.0, 0, 1]),
+        torch.tensor([1.0, 0, 0]),
+    )
+    e1 = torch.linalg.cross(normal, helper)
+    e1 = e1 / e1.norm(dim=-1, keepdim=True)
+    e2 = torch.linalg.cross(normal, e1)
+    c, s = spin.cos().float()[..., None], spin.sin().float()[..., None]
+    u, v = c * e1 + s * e2, -s * e1 + c * e2
+    x, y = (radius * angle.cos())[:, None], (radius * angle.sin())[:, None]
+    return (x * u[..., None, :] + y * v[..., None, :]).clamp(-n / 2, n / 2 - 1e-3)
+
+
+def prepared(folder):
+    """Maps, trajectory, basis, weights and samples of a prepared Deli-CS case."""
+    folder = pathlib.Path(folder)
+    read = {}
+    for file in sorted(folder.glob("*.pt")):
+        read[file.stem] = torch.load(file, map_location="cpu", weights_only=True)
+    acquired = next(v for v in read.values() if isinstance(v, dict) and "traj" in v)
+    maps = next(
+        v for v in read.values() if isinstance(v, torch.Tensor) and v.dim() == 4
+    )
+    basis = next(v for v in read.values() if isinstance(v, dict) and "mrf" in v)
+    basis = basis["basis"].mT  # (rank, frames)
+    traj, w = acquired["traj"].flatten(1, 2), acquired["dcf"].flatten(1, 2).sqrt()
+    y = acquired["kspace"].flatten(2, 3) * w
+    return maps, traj, basis, w, y
+
+
 def problem(frames=200):
-    """Maps, trajectory, basis and samples of a smooth object."""
+    """Maps, trajectory, basis, weights and the images of a smooth object."""
+    frames = 500 if delics else frames
     t = torch.arange(1, frames + 1) / frames * 1.5
     signals = torch.stack([(-t / s).exp() for s in torch.linspace(0.05, 1.5, 32)])
     basis = torch.linalg.svd(signals, full_matrices=False)[2][:rank].contiguous()
@@ -40,6 +96,11 @@ def problem(frames=200):
     r = (torch.arange(2 * n) - n) / 2
     d = torch.stack([(1 - z**2).sqrt() * a.cos(), (1 - z**2).sqrt() * a.sin(), z], -1)
     traj = (d[:, None] * r[:, None]).reshape(frames, spokes * 2 * n, 3)
+    weights = None
+    if delics:
+        traj = spirals().flatten(1, 2)
+        # The density of centre-out readouts, as r^2; its square root weights.
+        weights = (traj.norm(dim=-1) / (n / 2)).clamp(1 / n, 1.0)
     g = torch.stack(torch.meshgrid(*[torch.linspace(-1, 1, n)] * 3, indexing="ij"))
     maps = torch.empty(coils, n, n, n, dtype=torch.complex64)
     for c in range(coils):
@@ -52,7 +113,7 @@ def problem(frames=200):
     for c, (at, size) in enumerate([(0.0, 0.8), (0.2, 0.5), (-0.3, 0.3), (0.1, 0.15)]):
         inside = ((g - at) ** 2).sum(0) < size**2
         x[c % rank] += inside * (1.0 - 0.2 * c)
-    return maps, traj, basis, x
+    return maps, traj, basis, weights, x
 
 
 def seconds(f, repeats=3):
@@ -78,15 +139,20 @@ def off(x, y):
 
 
 def main():
-    maps, traj, basis, x = problem()
-    maps, traj, basis = (a.to(device) for a in (maps, traj, basis))
+    x = y = None
+    if "data" in given:
+        maps, traj, basis, weights, y = prepared(given["data"])
+    else:
+        maps, traj, basis, weights, x = problem()
+    maps, traj, basis = (a.to(device).contiguous() for a in (maps, traj, basis))
+    if weights is not None:
+        weights = weights.to(device).contiguous()
     samples = traj.shape[0] * traj.shape[1]
     print(f"{device}, {n}^3, {coils} coils, rank {rank}, {samples / 1e6:.1f} M samples")
 
     def encoding(how):
-        return mr.Sense(
-            maps, traj=traj, basis=basis, tolerance=how[0], upsampling=how[1]
-        )
+        how = dict(tolerance=how[0], upsampling=how[1])
+        return mr.Sense(maps, traj=traj, basis=basis, weights=weights, **how)
 
     def normal(how):
         """The normal operator with its function made, by a first use."""
@@ -97,20 +163,29 @@ def main():
         return N
 
     zero = torch.zeros(rank, n, n, n, dtype=torch.complex64, device=device)
-    y = encoding(BEST)(x.to(device))
+    y = encoding(BEST)(x.to(device)) if y is None else y.to(device).contiguous()
     del x
 
     def solve(N, b):
         return mr.cg(N, b, lam=lam, iters=iters, tol=0.0)
 
     b = encoding(BEST).H(y)
+    if not solves:
+        print("| tolerance, upsampling | s | peak MiB | error |")
+        print("|---" * 4 + "|", flush=True)
+        for how in (*SETTINGS, BEST):
+            A = encoding(how)
+            took, this, taken = seconds(lambda: A.H(y))  # noqa: B023
+            text = f"{how[0]:g}, {how[1]:g} | {took:.3f} | {taken} | {off(this, b):.1e}"
+            print(f"| {text} |", flush=True)
+        return
     N = normal(BEST)
     v = b / b.norm()
     for _ in range(10):
         v = N(v)
         lam = float(v.norm())
         v /= lam
-    lam *= 1e-2
+    lam *= 0.0 if delics else 1e-2  # none in the experiment's first steps
     del v
     once, _, taken = seconds(lambda: N(b), 5)
     print(f"normal operator {1e3 * once:.1f} ms, peak {taken} MiB (kept + added)")
