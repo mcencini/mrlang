@@ -23,7 +23,7 @@ import torch
 
 from ._epg import Tables, Train, simulate
 
-ROUND = 1e-6  # relative steps below this are round-off
+ROUND = 3e-7  # of a playing, relative to the largest sample
 SETTLED = 1e-5  # what single precision leaves after the transform
 PLAYINGS = (5, 13)
 
@@ -69,12 +69,19 @@ def limit(s: torch.Tensor, d: torch.Tensor):
     The transform divides by differences that end up as round-off, so its
     order is the one that moves the answer least.  BlochSim chooses it for all
     voxels together; here every voxel and derivative has its own, which is
-    more accurate."""
+    more accurate.
+
+    Beside every number goes a bound of the round-off in it.  The way back
+    goes through the same divisions, so where they amplify round-off beyond
+    what an order corrects, its gradients would be noise."""
     value, slope = _Best(s), _Best(d)
     if value.residual < SETTLED and slope.residual < SETTLED:  # arrived by itself
         return value.best, slope.best, value.residual
     before, now = torch.zeros_like(s), s
     dbefore, dnow = torch.zeros_like(d), d
+    off = (ROUND * value.scale).expand(s.shape)
+    doff = (ROUND * slope.scale).expand(d.shape)
+    offbefore, doffbefore = torch.zeros_like(off), torch.zeros_like(doff)
     for column in range(1, s.shape[0]):
         step = now[1:] - now[:-1]
         # A term that has arrived already carries through unchanged.
@@ -85,9 +92,15 @@ def limit(s: torch.Tensor, d: torch.Tensor):
         n = now.shape[0]
         now, before = before[1:n] + inverse, now
         dnow, dbefore = dbefore[1:n] + turned[:, :, None] * dstep, dnow
+        with torch.no_grad():
+            steep = turned.abs()
+            more, dmore = off[1:] + off[:-1], doff[1:] + doff[:-1]
+            bend = 2 * (steep * inverse.abs() * more)[:, :, None] * dstep.abs()
+            off, offbefore = offbefore[1:n] + steep * more, off
+            doff, doffbefore = doffbefore[1:n] + steep[:, :, None] * dmore + bend, doff
         if column % 2 == 0:
-            value.offer(now[-1])
-            slope.offer(dnow[-1])
+            value.offer(now[-1], off[-1])
+            slope.offer(dnow[-1], doff[-1])
     return value.best, slope.best, max(value.residual, slope.residual)
 
 
@@ -99,6 +112,7 @@ class _Best:
         tiny = torch.finfo(torch.float32).tiny
         self.scale = playings[-1].abs().amax(0).clamp_(min=tiny)
         self.moved = self._distance(playings[-2])
+        self.blur = torch.full_like(self.scale, ROUND)
         # A mode that shrinks by 1 - e per playing has 1 / e of its last step
         # to go: an estimate further out than this is round-off.
         self.last, self.near = playings[-1], 1e3 * self.moved
@@ -110,17 +124,22 @@ class _Best:
         ) / self.scale
         return torch.where(torch.isfinite(away), away, math.inf)
 
-    def offer(self, estimate: torch.Tensor) -> None:
+    def offer(self, estimate: torch.Tensor, off: torch.Tensor) -> None:
         moved = self._distance(estimate)
         # The same number twice says that the terms ran out, not that it is right.
         better = (moved < self.moved) & (moved > 0)
-        better &= self._distance(estimate, self.last) <= self.near
-        # From there on the value could only gain by chance, and its derivatives
-        # would divide by round-off.
-        better &= self.moved > ROUND
-        self.best = torch.where(better, estimate, self.best)
+        # Of two that agree within their round-off, the first has less of it.
+        blur = off.amax(0) / self.scale
+        ahead = blur <= moved
+        chosen = torch.where(ahead, estimate, self.reached)
+        corrects = self._distance(chosen, self.last)
+        better &= corrects <= self.near
+        better &= corrects > torch.where(ahead, blur, self.blur)
+        self.best = torch.where(better, chosen, self.best)
         self.moved = torch.where(better, moved, self.moved)
-        self.reached = estimate
+        says = blur < 1  # otherwise it is all round-off
+        self.reached = torch.where(says, estimate, self.reached)
+        self.blur = torch.where(says, blur, self.blur)
 
     @property
     def residual(self) -> float:
