@@ -452,12 +452,54 @@ class _SetWalk(LinearOperator):
             raise ValueError(
                 f"this operator was built for {self.device}, the input is on {x.device}"
             )
+        from . import _runtime
+
+        calls = _runtime.LINE_CALLS
         out = None
+        # Where a unit is one generated line kernel, the units after the
+        # first add into its answer (bartorch ZOut::store, paired.cu): no
+        # volume of a unit's own, and no pass to add it.
+        sure = self.state.get("adds")
         for i, _ in _Crossing(self.host, self.device, self.state).walk():
+            before = (calls["fused"], calls["plain"])
+            if out is not None and sure:
+                _runtime.tune_lines(keep=1)
+                try:
+                    y = _run(terms[i][1], x, out=out)
+                finally:
+                    _runtime.tune_lines(keep=0)
+                ran = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
+                if y is out and ran:
+                    continue
+                if y is out:
+                    raise RuntimeError("a unit did not add into the answer")
+                # The answer was made elsewhere (a plan in slabs): it is
+                # untouched, and the unit is taken again the plain way.
+                del y
+                sure = self.state["adds"] = False
+                before = (calls["fused"], calls["plain"])
             y = _run(terms[i][1], x)
+            if sure is None:
+                one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
+                # On a card: the switch is the card library's.
+                sure = self.state["adds"] = bool(
+                    one
+                    and x.device.type == "cuda"
+                    and y.is_contiguous()
+                    and self._one_kernel(terms[i][1], x)
+                )
             out = y if out is None else out.add_(y)
             del y
         return out
+
+    @staticmethod
+    def _one_kernel(op, x) -> bool:
+        from ._apply import _plan
+
+        try:
+            return len(_plan(op, x.device, torch.complex64).steps) == 1
+        except Exception:
+            return False
 
 
 #: The Toeplitz normals alive now, by what they were made from.

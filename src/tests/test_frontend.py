@@ -3373,3 +3373,27 @@ def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
         assert A._units_for(fake) == 1
     with mr.memory(budget=1 << 10):
         assert A._units_for(fake) == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
+@pytest.mark.parametrize("splits", [1, 2, 3])
+def test_units_add_into_one_answer_on_a_card(splits):
+    """The units of the zero-filled convolution after the first add into
+    its answer; the result is the sets', application after application."""
+    from mrlang import _runtime
+
+    g = torch.Generator().manual_seed(5)
+    n, rank = 32, 3
+    basis = torch.randn(rank, 5, generator=g).cuda()
+    traj = ((torch.rand(5, 4000, 3, generator=g) - 0.5) * n).cuda()
+    maps = torch.randn(3, n, n, n, dtype=torch.complex64, generator=g).cuda()
+    x = torch.randn(rank, n, n, n, dtype=torch.complex64, generator=g).cuda()
+    want = mr.Sense(maps, traj=traj, basis=basis, toeplitz="sets").N(x)
+    E = mr.Sense(maps, traj=traj.clone(), basis=basis, toeplitz="lines")
+    nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+    nufft._splits = splits
+    was = dict(_runtime.LINE_CALLS)
+    for _ in range(3):
+        got = E.N(x)
+        assert (got - want).norm() <= 5e-3 * want.norm()
+    assert _runtime.LINE_CALLS["plain"] == was["plain"]

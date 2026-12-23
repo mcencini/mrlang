@@ -773,6 +773,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tsize_t n[3];\n\tunsigned P[3];\n\tLength len[3];\n\tunsigned count;\n"
        << "\tsize_t apart;\n"
        << "\tsize_t z0;\n\tunsigned zs; /* the slab of the first axis the inner passes are at */\n"
+       << "\tbool adds; /* the answer is added to what the output holds */\n"
        << "\tfloat scale;\n";
     SmallVector<unsigned> seen;
     auto each = [&](ArrayRef<Pointwise> ps, auto fnc) {
@@ -924,13 +925,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       coordinates("r.n");
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
-       << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n";
+       << (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") << ";\n\t}\n";
     if (d >= 2 && partialAny(L)) {
       os << "\tMRLANG_DEVICE void store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
       handed();
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
-         << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n";
+         << (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") << ";\n\t}\n";
     }
     os << "};\n\n";
 
@@ -1095,8 +1096,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n"
        << "\tr.scale = 1.f / (float)W;\n\tr.count = (unsigned)count;\n"
        << "\tr.apart = Bs;\n\n";
+    // A sum over units adds into one output (bartorch ZOut::store sums into
+    // the answer): the caller asks for it and clears the output itself.
+    os << "\tr.adds = keeps();\n\n";
     if (coils)
-      os << "\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count * items, s))\n\t\treturn 3;\n\n";
+      os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count * items, s)))\n\t\treturn 3;\n\n";
 
     // Where the weights of one coil and one coefficient start: a weight's
     // axes before the transformed ones are the last of the data's, and one

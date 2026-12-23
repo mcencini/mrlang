@@ -103,6 +103,7 @@ struct Tune {
 	unsigned bare;
 	unsigned upto;	/* timing only: the kernel stops after this pass (0: all) */
 	unsigned slabs;	/* of the first axis, for the passes along the inner ones (0: the default) */
+	unsigned keep;	/* the output is added to, not cleared and written */
 };
 
 Tune& tune(void);
@@ -114,6 +115,9 @@ inline bool until(unsigned k) { return (0 != tune().upto) && (tune().upto < k); 
 /* Slabs of the first axis the inner passes are taken in: the volume between
  * them is one slab's. */
 inline unsigned slabs(void) { return (0 != tune().slabs) ? tune().slabs : 4; }
+
+/* Whether a kernel adds its answer to what the output holds. */
+inline bool keeps(void) { return 0 != tune().keep; }
 
 /* Threads to a block: 0 asks for the measured choice (RTX 4060, 2026-12-23:
  * 128 up to a length of 256, 256 above). */
@@ -1392,7 +1396,7 @@ inline cudaStream_t stream(void) { return nullptr; }
 
 inline Tune& tune(void)
 {
-	static Tune t = { 1, 0, 0, 0, 0, 0 };
+	static Tune t = { 1, 0, 0, 0, 0, 0, 0 };
 	return t;
 }
 
