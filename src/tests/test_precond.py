@@ -178,6 +178,16 @@ def test_admm_in_cpp_follows_rho_as_the_python_loop_does(dynamic, device, monkey
     assert rel(mr.admm(A.N, b, priors, precond=M, **how), x) < 1e-3
 
 
+class Smooth(mr.priors.L2):
+    """The squared norm of the image's differences.  Total variation will not
+    do for comparing gradients: where a difference sits at the threshold its
+    derivative jumps, and one such voxel, which rounding decides, moved the
+    gradient by up to 3 % from run to run of the same solve."""
+
+    def transform(self, shape):
+        return mr.Gradient(shape)
+
+
 def test_gradients_are_those_of_the_solution(device):
     """Implicit rules with the preconditioned solve: the same as those of a
     long solve without."""
@@ -201,10 +211,7 @@ def test_gradients_are_those_of_the_solution(device):
 
     def admm(precond, cg_iters):
         def solve(rhs, w):
-            # A weight at which no difference sits at the threshold: there the
-            # derivative jumps, and at a tenth of it the same solve gave
-            # gradients up to 3 % apart with 1 to 4 threads (here 4e-4).
-            prior = mr.priors.TotalVariation((-2, -1), w * size)
+            prior = Smooth(w * top)
             return mr.admm(
                 A.N,
                 rhs,
@@ -218,7 +225,7 @@ def test_gradients_are_those_of_the_solution(device):
         return solve
 
     for got, want in zip(grads(admm(M, 4)), grads(admm(None, 30)), strict=True):
-        assert rel(got, want) < 5e-3
+        assert rel(got, want) < 1e-3
 
 
 def test_forward_derivative(device):
