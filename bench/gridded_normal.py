@@ -1,0 +1,197 @@
+# ruff: noqa: E402
+"""The Deli-CS size solve (see src/tests/bench_tolerance.py) by the Toeplitz NUFFT
+and on samples that iGROG moved to the grid, by mrlang and by bartorch.
+
+    python bench/gridded_normal.py [cuda|cpu] [form=toeplitz|gridded]
+        [who=mrlang|bartorch] [mq=DIR] [maps=24] [card=8G]
+        [normal=lines] [n=256] [keep=DIR]
+
+The gridding is mri2qmap-bartorch's ``gridded_encoding`` (src/mri2qmap/encoding.py,
+over bartorch's ``igrog``), from its sources in ``mq``: mrlang gets the
+positions, weights and samples it hands to bartorch's ``CartesianSense``.  One
+form and one library per process, so that no memory is shared.  ``maps=24`` keeps
+the coils as k-space kernels of that size, bartorch's default there; the whole
+maps lie on the card without it.  ``keep`` stores
+each solve's image and prints how far it is from those already there.  Peaks are
+all the process takes of the card.
+
+The spirals make fewer turns than those of synthetic.py, because iGROG needs
+neighbouring samples within 3.75 grid cells.  A bartorch without ``cg_normal`` is
+solved by mrlang's cg around bartorch's normal operator.
+"""
+
+import pathlib
+import sys
+import time
+import types
+
+given = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
+device = next((a for a in sys.argv[1:] if "=" not in a), "cuda")
+turns = 2.7 / 256 * int(given.get("n", 256))
+sys.argv = ["x", device, "case=delics", f"turns={turns}"]
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "src" / "tests"))
+sys.path.insert(0, str(pathlib.Path(given.get("mq", ".")) / "src"))
+import bench_tolerance as B
+import mrlang as mr
+import torch
+from card_memory import peak
+from mrlang import _stream
+
+form, who = given.get("form", "gridded"), given.get("who", "mrlang")
+edge = int(given["maps"]) if "maps" in given else None
+normal = given.get("normal", True)  # "lines", "pairs": the kernels of mrlang's
+B.n = int(given.get("n", 256))
+cuda = device == "cuda"
+if cuda:
+    torch.zeros(1, device=device)
+    if "card" in given:
+        left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
+        ballast = torch.empty(left, dtype=torch.uint8, device=device)
+    empty = torch.cuda.mem_get_info()[0]
+
+
+def timed(f, repeats=1):
+    best = float("inf")
+    for _ in range(repeats):
+        out = None
+        start = time.perf_counter()
+        out = f()
+        if cuda:
+            torch.cuda.synchronize()
+        best = min(best, time.perf_counter() - start)
+    return best, out
+
+
+def highest(f):
+    """MiB of the card in use at the highest point of ``f``."""
+    if not cuda:
+        f()
+        return 0.0
+    torch.cuda.empty_cache()
+    held = (empty - torch.cuda.mem_get_info()[0]) / 2**20
+    return held + peak(f)[1]
+
+
+def gridded(data, maps, basis):
+    """bartorch's gridded encoding and samples, and what it was built from."""
+    from bartorch import linop, tools
+    from bartorch.tools import _igrog
+
+    if not hasattr(tools, "igrog"):
+        tools.igrog = _igrog.igrog
+    from mri2qmap.encoding import gridded_encoding
+
+    table, make = {}, linop.CartesianSense
+    linop.CartesianSense = lambda *a, **k: table.update(k) or make(*a, **k)
+    try:
+        dictionary = types.SimpleNamespace(rank=basis.shape[0], modes=basis)
+        A, y = gridded_encoding(data, maps, dictionary, device=device, coil_kernel=edge)
+    finally:
+        linop.CartesianSense = make
+    return A, y, table
+
+
+def main():
+    maps, traj, basis, weights, x = B.problem()
+    n, frames = B.n, traj.shape[0]
+    exact = mr.Sense(
+        maps.to(device), traj=traj.to(device), basis=basis.to(device),
+        tolerance=1e-6, upsampling=2.0,
+    )  # fmt: skip
+    kspace = exact(x.to(device)).cpu()
+    del exact
+    if cuda:
+        torch.cuda.empty_cache()
+    data = types.SimpleNamespace(
+        kspace=kspace.reshape(B.coils, frames, 6, -1),
+        traj=traj.reshape(frames, 6, -1, 3).contiguous(),
+        dcf=weights.reshape(frames, 6, -1).square(),
+        shape=(n, n, n),
+        coils=B.coils,
+    )
+    shape = (B.coils, basis.shape[0], n, n, n)
+    how = {"basis": basis.to(device)}
+    if who == "mrlang" and edge:
+        kernels = mr.coil_kernels(maps, edge).to(device)
+        C = mr.CoilKernels(kernels, shape[1:])
+    elif who == "mrlang":
+        C = mr.Coils(maps.to(device), shape[1:])
+
+    def prepare():
+        """The normal operator, used once, and ``A^H y``."""
+        if form == "gridded":
+            A, y, table = gridded(data, maps, basis)
+            if who == "mrlang":
+                del A
+                S = mr.Sampled(
+                    table["positions"].to(device),
+                    shape,
+                    ndim=3,
+                    weights=table["weights"].real.to(device),
+                    **how,
+                )
+                A = S @ mr.FFT(shape, axes=(2, 3, 4)) @ C
+                y = y.to(device)
+        elif who == "mrlang":
+            w = weights.to(device)
+            k = traj.to(device).contiguous()
+            A = mr.NUFFT(k, shape, weights=w, toeplitz=normal, **how) @ C
+            y = kspace.to(device) * w
+        else:
+            from mri2qmap.encoding import encoding
+
+            dictionary = types.SimpleNamespace(rank=basis.shape[0], modes=basis)
+            A = encoding(data, maps, dictionary, device=device, coil_kernel=edge)
+            y = data.kspace * data.dcf.sqrt()
+        if who == "mrlang":
+            b = A.H(y)
+            N = A.N
+            N(b)
+        else:
+            b = A.adjoint(y).to(device)
+            N = A.gram()
+            N(b)
+        return A, N, b
+
+    def solve():
+        if who == "mrlang":
+            return B.experiment(N, b, diagonal)
+        from bartorch import optim
+
+        if not hasattr(optim, "cg_normal"):
+            return B.experiment(mr.TorchOp(N, b.shape, b.shape, N), b, diagonal)
+        z = None
+        for level in (None, *B.LEVELS):  # B.experiment by the solver of its recon.py
+            rho = 0.0 if level is None else 0.05 * diagonal / level**2
+            rhs = b if z is None else b + rho * z
+            steps = 10 if level is None else 3
+            z = optim.cg_normal(rhs, A, rho, x0=z, maxiter=steps, device=device)
+        return z
+
+    took, (A, N, b) = timed(prepare)
+    v = torch.randn_like(b).sgn()
+    diagonal = float(torch.vdot(v.ravel(), N(v).ravel()).real / v.norm() ** 2)
+    del v
+    once, _ = timed(lambda: N(b), 5)
+    solved, z = timed(solve)
+    z = z.cpu()
+    top = highest(solve)
+    A = N = b = None
+    first = highest(prepare)
+    print(
+        f"| {form} | {who} {given.get('normal', '')} | "
+        f"card {given.get('card', 'whole')} | "
+        f"maps {edge or 'whole'} | prepare {took:.2f} s, "
+        f"{first:.0f} MiB | normal {1e3 * once:.1f} ms | 34 steps {solved:.2f} s, "
+        f"{top:.0f} MiB | error {B.off(z, x):.2e} |",
+        flush=True,
+    )
+    if "keep" in given:
+        folder = pathlib.Path(given["keep"])
+        for file in sorted(folder.glob("*.pt")):
+            other = torch.load(file, weights_only=True)
+            print(f"  from {file.stem}: {B.off(z, other):.2e}")
+        torch.save(z, folder / f"{form}-{who}.pt")
+
+
+main()

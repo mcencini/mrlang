@@ -208,6 +208,18 @@ struct Replace {
   }
 };
 
+/// r += a - b;  |a|^2
+struct Join {
+  static constexpr int In = 0, Out = 1;
+  const cx *a, *b;
+  cx *r;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx v = a[i];
+    s[0] += square<S>(v);
+    r[i] = r[i] + (v - b[i]);
+  }
+};
+
 /// |g - z|^2, |g|^2 and |z|^2
 struct Measure {
   static constexpr int In = 0, Out = 3;
@@ -266,6 +278,26 @@ struct Absorb {
   static constexpr int In = 0, Out = 0;
   Relaxed w;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { w.u[i] = w.z[i] = w(i); }
+};
+
+/// out = w, a function of the index such as a sum of arrays
+template <class W> struct Assign {
+  static constexpr int In = 0, Out = 0;
+  W w;
+  cx *out;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = w(i); }
+};
+
+/// The parts of z stay where those of p are above zero: the derivative of Clamp,
+/// from what that returned.
+struct Mask {
+  static constexpr int In = 0, Out = 0;
+  cx *z;
+  const cx *p;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const cx a = z[i], b = p[i];
+    z[i] = {b.x > 0 ? a.x : real(0), b.y > 0 ? a.y : real(0)};
+  }
 };
 
 /// Both parts of z are at least zero.
@@ -367,6 +399,9 @@ public:
     else
       run(Residual<false>{c(x), c(r), c(q), nullptr, 0, real(lam)}, n, {}, {SIZE});
   }
+  void join(void *a, void *b, void *r, int64_t n) {
+    run(Join{c(a), c(b), c(r)}, n, {}, {SIZE});
+  }
   void start(void *r, void *p, bool started, int64_t n) {
     run(Start{c(r), c(p)}, n, {}, {rs});
     if (!started)
@@ -448,6 +483,8 @@ public:
     run(Absorb{{c(u), c(z), c(g), real(of_u), real(of_z), real(of_g)}}, n);
   }
   void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
+  void mask(void *z, void *p, int64_t n) { run(Mask{c(z), c(p)}, n); }
+  template <class W> void assign(W w, void *out, int64_t n) { run(Assign<W>{w, c(out)}, n); }
 };
 
 } // namespace mrlang_solvers

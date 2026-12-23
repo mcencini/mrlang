@@ -1,11 +1,12 @@
 # Solvers: C++ loops, steps, gradients
 
-## Three ways to use one algorithm
+## Four ways to use one algorithm
 
 | | What it is | Its gradient |
 |---|---|---|
 | `mr.cg`, `mr.fista`, `mr.admm` | the whole loop, in C++ | implicit: that of the converged solution, by one more run of the same solver; no iterates stored |
-| `mr.ISTBlock`, `mr.FISTABlock`, `mr.ADMMBlock` | one step, a PyTorch module | of the step as written, through every step taken; the linear system inside an ADMM step is still implicit |
+| `mr.ISTBlock`, `mr.FISTABlock`, `mr.ADMMBlock`, `mr.PRIDUBlock`, or a `mr.ProximalBlock` of one's own | one step in C++, a PyTorch module | of the step as written, through every step taken; the linear system inside an ADMM step is still implicit |
+| `mr.FixedPoint(block)` | a step repeated until nothing moves (deep equilibrium), any prior, networks included | implicit: that of the fixed point, by the gradient of one step repeated |
 | the operators and `prior.prox` | compiled pieces for a loop of one's own | the adjoint for an operator; the proximal step's own derivative |
 
 The implicit gradient assumes convergence. After 80 ADMM iterations on a small
@@ -32,6 +33,82 @@ the solution:
 The adjoint of each is the same solve with `D^T`, and `D^T = D` for the proximal
 step of a convex function. Random shifts (wavelet, low rank) are left out of
 `D`, since the map to differentiate is not a different one in every iteration.
+
+## Steps as layers
+
+A block writes its iteration once, as operations on a *tape* (`_tape.py`). This is
+the whole of `mr.ISTBlock`'s:
+
+```python
+def iterate(self, t, s):
+    tau = self._tau(s, s.k)
+    z = t.prox(self.prior_at(0, s.k), s.x, tau)
+    return {"x": t.sum((1.0, z), (-tau, t.normal(z)), (tau, s.b))}
+```
+
+The tape collects them, and C++ runs them as one list (`runtime/layers.h`):
+
+- A combination that only one other operation reads becomes part of that one, so
+  `(-tau, N z) + (tau, b) + z` is one pass over the arrays. In ADMM the
+  relaxation, the dual, the shrinkage and the new dual are one pass too.
+- The gradient is the transposed list, made once from the same description: an
+  operator becomes its adjoint, a combination hands its gradient to every array in
+  it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
+  backward pass for a new solver.
+- PyTorch sees one node per step. It keeps only what the transposed list reads.
+  The derivative of a shrinkage is read off its result, so a step with an L1 norm
+  keeps one image, one with an L2 norm none.
+- Arrays inside a step share memory once the last operation that reads them is over.
+- A network, or a prior that C++ does not know, ends the list. It runs in PyTorch
+  between two lists, each still in one piece.
+- Where a gradient reaches what an operator is made of (learned coil maps), that
+  operator runs on its own between two lists as well. Under forward mode or
+  `torch.func`, and with `block.native = False`, PyTorch runs every operation. The
+  tests compare the two.
+
+`block.operations(state, A.N)` lists what a step does without doing it:
+
+```
+%2 = operator Gradient.H((2, 16, 12) -> (16, 12))(%1)
+x' = solve LinearSolve(...)(b, 0.5 %2, 0.5 z[1], -0.5 z[1], x)
+%3 = operator Gradient((16, 12) -> (2, 16, 12))(x')
+z[0]', u[0]' = prox TotalVariation(...)(1.6 %3, -0.6 z[0], u[0])
+```
+
+Eight steps at 64^3 with 4 coils on the CPU, 4 threads (`bench/layers.py`; `A.N`
+takes 2.4 ms), against the same steps with every operation done by PyTorch.
+Training is forward and backward; the images are those kept for the gradient, per
+step:
+
+| | PyTorch: forward | training | images | C++: forward | training | images |
+|---|---|---|---|---|---|---|
+| IST, L1 | 32 ms | 65 ms | 2.7 | 36 ms | 61 ms | 1.2 |
+| FISTA, L1 | 27 | 67 | 2.7 | 26 | 48 | 1.2 |
+| ADMM, L1 | 138 | 277 | 2.6 | 130 | 244 to 369 | 1.2 |
+| ADMM, total variation | 737 | 955 | 4.6 | 154 | 312 | 3.2 |
+| PRIDU, total variation | 479 | 655 | 4.1 | 56 | 107 | 2.8 |
+
+Times of repeated runs differ by up to a third on this machine. IST and ADMM with an
+L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
+there the gain is memory. A step costs about 80 us of Python, whatever its size, and
+its lists take 1 to 3 ms to make for a new operator. Nothing of this has been timed on
+a card yet.
+
+## Deep equilibrium
+
+`mr.FixedPoint(block)` runs a block until its state stops changing, without
+recording. For the gradient it records one step `s' = f(s, p)` from there and
+solves `v = g + (df/ds)^T v` by repeating the gradient of that step. So the
+memory does not grow with the number of steps, and the gradient does not depend on
+how the point was reached: that of `rho` is zero. `anderson=5` mixes the last five
+states, which took a third of the steps on small problems with IST and
+half as many with ADMM and total variation, for ten more states of memory.
+
+ADMM's solves start from the previous image on the way forward and get better by
+themselves. Those of the gradient start from zero each time, so `FixedPoint`
+gives them up to 200 CG steps and a tolerance ten times below its own.
+
+A prior's random shifts are left out, as there is no fixed point with them.
 
 ## The native module
 
@@ -99,6 +176,51 @@ bartorch puts all four on one side (`CG(device=)`), and mri2qmap-bartorch choose
 between them with `--cg card|host`. `mr.cg(N, b, device="cuda")` takes `b` from host
 memory and returns the image there. The Toeplitz normals write into the solver's
 vector, instead of a volume of their own that is then copied.
+
+On an A40, the 34 cg steps of mri2qmap-bartorch's Deli-CS experiment (256^3, 6 coils,
+rank 4; `bench_tolerance.py cuda case=delics only=vectors`), MiB held + added:
+
+| In host memory | Whole card | 8 GB free |
+|---|---|---|
+| before this change | 15.2 s, 4413 + 4363 | |
+| nothing | 15.1 s, 4413 + 3851 | 17.6 s, 3773 + 3653 |
+| the image | 16.5 s, - 512 | 19.0 s, 3773 + 3141 |
+| and the residual | 18.3 s, - 1024 | 20.6 s, 3773 + 2827 |
+| as planned | as nothing | 18.6 s, 3773 + 3339 |
+| the caller's arrays too | 19.2 s, 3901 + 2827 | 21.3 s, 3261 + 2827 |
+
+The images are equal bit for bit. With 8 GB free the operator's function is in host
+memory as well, which is most of the difference between the columns.
+
+ADMM places its duals first, then the splits of priors without a transform, the image
+and the residual. The same sizes, 8 iterations of 3 steps with one prior, MiB added:
+
+| In host memory | Whole card | 8 GB free | Added |
+|---|---|---|---|
+| nothing | 11.2 s | 12.7 s | 3851 |
+| one array | 11.8 s | 13.4 s | 3339 |
+| two | 12.6 s | 14.1 s | 2827 |
+| three | 13.6 s | 15.1 s | 2315 |
+| four | 14.8 s | 16.3 s | 1803 |
+
+The images agree to 2e-7. A prior that is called back, such as a network, gets the
+card memory of the block the linear solve shares for as long as it runs. An
+`mr.Denoiser` takes its patches from host memory itself; any other gets a copy of the
+volume on the card (`ImplicitPrior(from_host=)`).
+
+ADMM's linear solves start from the image of the one before, which costs one product
+with the normal operator more than the steps themselves. But a solve ends with its
+residual, and the next right-hand side differs only in the splits and in `rho`. So the
+next residual follows from the last one, the splits before and after, and `K x` where
+`rho` has changed. BART, bartorch and mri2qmap-bartorch form it anew; here only every
+tenth is, against rounding. Products with the normal operator, 48 x 48 radial total
+variation, errors to the solution equal to 1 %:
+
+| ADMM iterations | Before | Now |
+|---|---|---|
+| 100, 3 steps each | 399 | 309 |
+| 400, cg to 1e-5 | 1018 | 658 |
+| 400, preconditioned | 837 | 477 |
 
 On CUDA, scalars stay on the card as partial sums. A read makes the card wait
 (about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
@@ -253,6 +375,10 @@ template that the caller gives its least-squares step and projections. Gradient 
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
 | blocks and their states | bartorch `optim/_blocks.py` |
+| `mr.PRIDUBlock`, `mr.pridu` | BART `src/iter/italgos.c` (`chambolle_pock`); bartorch `PRIDUBlock` in `optim/_blocks.py` |
+| `mr.FixedPoint` | bartorch `optim/_fixed_point.py`; one recorded step instead of two |
+| Anderson acceleration | the implicit layers tutorial of Kolter, Duvenaud and Johnson, chapter 4 |
+| a step's list and its transpose | none |
 | implicit gradient of a linear solve | BART `src/nlops/norm_inv.c`; bartorch `optim/_autograd.py`, `_Resolvent` in `optim/_blocks.py` |
 | wavelet step, any size, with its edges | BART `src/wavelet/wavelet.c` (`wavelet_down3`, `wavelet_up3`, `coord`) |
 | low-rank step, also with overlapping blocks | BART `src/lowrank/lrthresh.c`, `batchsvd.c`; blocks continue at the opposite edge here, so that the image does not fade towards its edges |
