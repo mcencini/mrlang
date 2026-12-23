@@ -190,8 +190,11 @@ def _folds(nufft, lengths, whole=None) -> int:
     """The number of axes (the first of ``lengths``) whose two parities are
     gridded apart when a Toeplitz function is made: the fewest for which
     the plan's fine grid, twice the grid per axis at the function's
-    tolerance, stays within a quarter of the memory budget, and then as
-    many more as cost no time.  ``FOLDS`` decides by hand."""
+    stays within a quarter of the memory budget.  A fold doubles the
+    griddings, which is what the time goes into where samples are many
+    (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three
+    folds), so none is taken that memory does not ask for.  ``FOLDS``
+    decides by hand."""
     from . import _stream
 
     if FOLDS is not None:
@@ -201,23 +204,13 @@ def _folds(nufft, lengths, whole=None) -> int:
     budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
     if s.budget is not None:
         budget = min(budget, s.budget)
-    fine = 8 * math.prod(4 * n for n in lengths)
+    up = 2.0 * _psf_settings(nufft)[1]
+    fine = 8 * math.prod(int(up * n) for n in lengths)
     for n, w in zip(nufft.spatial, whole or (), strict=False):
         fine *= 2 * n if w else 1
     folds = 0
     while folds < len(lengths) and fine > budget // 4:
         fine //= 2
-        folds += 1
-    # Beyond what memory asks: a fold is free while the transforms of the
-    # fine grid outweigh the griddings, and those grow with the samples.
-    # Cloud CPU, 96^3: the transforms of all the sets 290 ms an entry, a
-    # gridding 11 ms for as many samples as voxels; folds are taken while
-    # the griddings they add stay within a quarter of that.  (Measured:
-    # 0.7 samples a voxel, rank 4: 5.3, 5.1, 4.8, 5.1 s for 0 to 3 folds.)
-    density = nufft.traj.reshape(-1, nufft.traj.shape[-1]).shape[0] / max(
-        math.prod(nufft.spatial), 1
-    )
-    while folds < len(lengths) and (2 ** (folds + 1) - 1) * density <= 6.0:
         folds += 1
     return folds
 
@@ -429,6 +422,248 @@ _FUNCTIONS: dict = {}
 BY_SET = True
 #: The number of axes folded while a function is made; None: from memory.
 FOLDS = None
+#: The plan a function is made with; None: the operator's own tolerance
+#: and upsampling, as bartorch makes its sets (``psf_conf`` in
+#: src/csrc/substitute/psf.c).  A tighter function buys nothing while A^H y
+#: is made at the operator's tolerance (audit, 2026-12-23: CG against an
+#: all-tight solve differs 6.3e-2 with a function at 1e-6 and 6.4e-2 at
+#: 1e-3), and costs twice the time and four times the fine grid (cloud CPU,
+#: 96^3, rank 4: 5.5 s against 2.4 s).  The octet's stays tight.
+PSF_TOLERANCE = None
+PSF_UPSAMPLING = None
+
+
+def _psf_settings(nufft, tight: bool = False) -> tuple[float, float]:
+    tolerance, upsampling = nufft.tolerance, nufft.upsampling
+    if tight:
+        tolerance, upsampling = min(tolerance, 1e-6), 2.0
+    if upsampling <= 1.0:
+        upsampling = 2.0
+    if PSF_TOLERANCE is not None:
+        tolerance = PSF_TOLERANCE
+    if PSF_UPSAMPLING is not None:
+        upsampling = PSF_UPSAMPLING
+    return tolerance, upsampling
+
+
+class _LaterPoints:
+    """A plan made when it is first run."""
+
+    def __init__(self, make) -> None:
+        self.make, self.plan = make, None
+
+    def run(self, *args) -> None:
+        if self.plan is None:
+            self.plan, self.make = self.make(), None
+        self.plan.run(*args)
+
+
+class _Ramp(Diagonal):
+    """A linear phase along one axis: its values along that axis, broadcast
+    by the kernel over the axes after it."""
+
+    def __init__(self, ramp: torch.Tensor, shape: Sequence[int]) -> None:
+        self._shared = tuple(range(1, ramp.dim()))
+        super().__init__(ramp, shape)
+
+
+class _Crossing:
+    """Units of a function kept in host memory, brought to the device one
+    at a time: bartorch's ``psf_host`` and ``psf_slot``
+    (src/csrc/substitute/nufft_finufft.c).  ``host`` holds the units side
+    by side, page-locked where there is a card; ``slots`` are two arrays of
+    one unit each on the device, made once and written into thereafter
+    (``open_slots``); ``issue`` is its ``issue_coset`` and ``walk`` its
+    ``fetch_coset``: the next unit crosses on a stream of its own into the
+    slot the unit before last released, while this one is used, ordered
+    against the kernels by events.  Without such a stream it is an ordinary
+    copy into one slot.
+
+    A unit is one frequency set for the generated set kernels and the two
+    sets of a pair for the pair kernels.  ``state`` is shared by the
+    operators that read the same function.
+    """
+
+    def __init__(self, host: torch.Tensor, device: torch.device, state: dict) -> None:
+        self.host, self.device, self.state = host, device, state
+        st = state
+        if "slots" not in st:
+            from . import _stream
+
+            cuda = device.type == "cuda"
+            two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
+            st["slots"] = [
+                torch.empty(host.shape[1:], dtype=host.dtype, device=device)
+                for _ in range(2 if two and len(host) > 1 else 1)
+            ]
+            st["stream"] = torch.cuda.Stream(device) if two else None
+            st["released"] = [None, None]
+            st["holds"] = [-1, -1]
+            st["reverse"] = False
+
+    @property
+    def slots(self) -> list[torch.Tensor]:
+        return self.state["slots"]
+
+    def walk(self):
+        """The units in turn, as ``(index, slot)``: the slot holds the unit
+        when it is yielded and until the next one is asked for."""
+        st = self.state
+        slots, copies = st["slots"], st["stream"]
+        released, holds = st["released"], st["holds"]
+        host, count, n = self.host, len(self.host), len(slots)
+        ready: list = [None, None]
+        main = None
+        if copies is not None:
+            main = torch.cuda.current_stream(self.device)
+            # Queued work first: see _stream.run, and bartorch's
+            # bartorch_cuda_wait_for_stream (src/csrc/abi/cuda.c).
+            copies.wait_stream(main)
+
+        def issue(i: int) -> None:
+            slot = i % n
+            if holds[slot] == i:
+                return
+            holds[slot] = i
+            if copies is None:
+                slots[slot].copy_(host[i])
+                return
+            with torch.cuda.stream(copies):
+                if released[slot] is not None:
+                    copies.wait_event(released[slot])  # its last reader is done
+                slots[slot].copy_(host[i], non_blocking=True)
+                ready[slot] = torch.cuda.Event()
+                ready[slot].record(copies)
+
+        # Walked back and forth, an application finds the unit it starts
+        # with already in its slot (as the slab walk in _stream.run).
+        order = list(range(count))
+        if st["reverse"]:
+            order.reverse()
+        st["reverse"] = not st["reverse"]
+        for t, i in enumerate(order):
+            slot = i % n
+            issue(i)
+            if n == 2 and t + 1 < count:
+                issue(order[t + 1])  # crosses while unit i is used
+            if ready[slot] is not None:
+                main.wait_event(ready[slot])
+            yield i, slots[slot]
+            if copies is not None:
+                released[slot] = torch.cuda.Event()
+                released[slot].record(main)
+        if copies is not None:
+            copies.synchronize()
+
+
+class _SetWalk(LinearOperator):
+    """The Toeplitz normal operator with its function kept off the card and
+    brought over a frequency set at a time.
+
+    bartorch's streamed sets (src/csrc/substitute/nufft_finufft.c):
+    ``host`` is its ``psf_host``, the sets side by side in page-locked host
+    memory; ``slots`` its ``psf_slot``, two arrays on the card of one set
+    each, made once and written into thereafter; ``_issue`` its
+    ``issue_coset`` and the loop in ``_apply_native`` its ``fetch_coset``:
+    the next set crosses on a stream of its own into the slot the set before
+    last released, while this one is convolved, ordered against the kernels
+    by events.  Without such a stream it is an ordinary copy into one slot.
+
+    To the algebra this is one operator, not a sum: its terms read the
+    slots, so they only make sense walked in order here.
+    """
+
+    _native = True
+    _sets = True  # coil maps around it go into every set: _linop._product
+
+    def __init__(self, shape, host, makers, device, around=None, state=None):
+        self.ishape = self.oshape = tuple(shape)
+        self.host, self.makers, self.device = host, makers, device
+        self.around = around
+        #: Shared with the copies that have coil maps around them.
+        self.state = state if state is not None else {}
+
+    @property
+    def H(self) -> LinearOperator:
+        return self  # A^H A, and R^H A^H A R
+
+    def _around(self, left, right) -> LinearOperator:
+        return _SetWalk(
+            right.ishape, self.host, self.makers, self.device, (left, right), self.state
+        )
+
+    def _slots(self) -> list[torch.Tensor]:
+        return _Crossing(self.host, self.device, self.state).slots
+
+    @property
+    def terms(self):
+        """The sets, each reading the slot it is brought into."""
+        if "_terms" not in self.__dict__:
+            slots = self._slots()
+            terms = []
+            for i, make in enumerate(self.makers):
+                term = make(slots[i % len(slots)])
+                if self.around is not None:
+                    term = self.around[0] @ term @ self.around[1]
+                terms.append((1.0, term))
+            self._terms = terms
+        return self._terms
+
+    def _name(self) -> str:
+        return f"{len(self.makers)} sets streamed: {self.terms[0][1]._name()}"
+
+    @property
+    def _label(self) -> str:
+        """What the plan says of this step: where the function is."""
+        slots = self._slots()
+        mib = 1.0 / 2**20
+        one = slots[0].numel() * slots[0].element_size()
+        how = (
+            "the next set crosses on a second stream while this one runs"
+            if self.state["stream"] is not None
+            else "one set copied at a time"
+        )
+        return (
+            f"function of {len(self.makers)} sets in host memory, "
+            f"{len(self.makers) * one * mib:.1f} MiB as {str(self.host.dtype)[6:]}; "
+            f"{len(slots)} slot{'s' if len(slots) > 1 else ''} of {one * mib:.1f} MiB "
+            f"on {self.device.type}; {how}"
+        )
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        from ._apply import _run
+
+        terms = self.terms
+        if x.device != self.device:
+            raise ValueError(
+                f"this operator was built for {self.device}, the input is on {x.device}"
+            )
+        out = None
+        for i, _ in _Crossing(self.host, self.device, self.state).walk():
+            y = _run(terms[i][1], x)
+            out = y if out is None else out.add_(y)
+            del y
+        return out
+
+
+#: The Toeplitz normals alive now, by what they were made from.
+_FUNCTIONS: dict = {}
+#: Each frequency set made at the image's size (bartorch psf_decomposed);
+#: False makes the doubled grid and cuts it, for tests.
+BY_SET = True
+#: The number of axes folded while a function is made; None: from memory.
+FOLDS = None
+#: Upsampling of the plan a function is made with; None: 1.25 on the CPU
+#: (64^3, rank 4, 0.1 to 6 samples a voxel: 0.6 to 1.0 s against 1.6 to 1.9
+#: at 2.0, the same operator to 1e-5, and a fine grid a quarter the size),
+#: 2.0 on a card until cuFINUFFT is measured at this tolerance.
+PSF_UPSAMPLING = None
+
+
+def _psf_upsampling(device) -> float:
+    if PSF_UPSAMPLING is not None:
+        return PSF_UPSAMPLING
+    return 1.25 if torch.device(device).type == "cpu" else 2.0
 
 
 def _digest(t: torch.Tensor) -> tuple:
@@ -703,12 +938,14 @@ class NUFFT(LinearOperator):
         double = torch.tensor(
             [1.0 if w else 2.0 for w in reversed(whole)], device=self.traj.device
         )
-        tolerance = min(self.tolerance, 1e-6)
+        # Tight only for the octet's function (decided below, before any
+        # plan is made: the plans are made when first run).
+        tight = {"on": False}
 
         # The plan for the doubled grid, made when first run: the sets made
         # one at a time never ask for it.
         psf_points = _LaterPoints(
-            lambda: _Points(self.traj * double, big, tolerance, 2.0)
+            lambda: _Points(self.traj * double, big, *_psf_settings(self, tight["on"]))
         )
         device = self.traj.device
         if self.weights is None:
@@ -799,7 +1036,9 @@ class NUFFT(LinearOperator):
                 )
                 scale = [2.0 if a in rest else 1.0 for a in reversed(range(ndim))]
                 scale = torch.tensor(scale, device=device)
-                small["points"] = _Points(self.traj * scale, grid, tolerance, 2.0)
+                small["points"] = _Points(
+                    self.traj * scale, grid, *_psf_settings(self, tight["on"])
+                )
                 small["k"] = self.traj.detach().reshape(-1, ndim)
                 small["grid"] = grid
             k = small["k"]
@@ -984,6 +1223,7 @@ class NUFFT(LinearOperator):
                 octet = need <= budget // 2
             if octet:
                 streamed = paired = False
+                tight["on"] = True
 
         def on_host(entries: tuple, dtype: torch.dtype, tail=None) -> torch.Tensor:
             return torch.empty(
@@ -1416,7 +1656,7 @@ class NUFFT(LinearOperator):
         grid = tuple(n if a < splits else 2 * n for a, n in enumerate(self.spatial))
         scale = [1.0 if a < splits else 2.0 for a in reversed(range(ndim))]
         scale = torch.tensor(scale, device=device)
-        points = _Points(self.traj * scale, grid, min(self.tolerance, 1e-6), 2.0)
+        points = _Points(self.traj * scale, grid, *_psf_settings(self))
         k = self.traj.detach().reshape(-1, ndim)
 
         def unit_function(e: torch.Tensor, bits) -> torch.Tensor:
