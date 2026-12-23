@@ -338,6 +338,29 @@ def _over_axes(
         # two layouts of the image.
         whole._make_normal = lambda: lay.H @ inner.N @ lay
         return whole
+    if (
+        mask is not None
+        and items
+        and not kept
+        and weights is None
+        and maps.dim() == len(spatial) + 1
+        and (len(spatial) < 3 if _ITEMS_TOGETHER is None else _ITEMS_TOGETHER)
+    ):
+        # A mask per item and nothing else along the axes (cine, phases,
+        # contrasts): the items are an axis of one operator, so the coils
+        # are looped once and the normal is one kernel with the mask read
+        # per item, where bartorch keeps a kernel per item (`_item_vector`).
+        # 4 CPU cores, 8 coils, 20 frames of 192^2: 9.1 ms against 11.6 ms
+        # item by item; 6 items of 48^3: 9.4 against 9.4 ms.
+        together = (count, *spatial)
+        lay = Reshape(together, shape)
+        C = Coils(maps.unsqueeze(1), together, storage=storage)
+        axes = range(2, 2 + len(spatial))
+        inner = Sampling(per_item(mask), C.oshape) @ FFT(C.oshape, axes=axes) @ C
+        E = inner @ lay
+        whole = Reshape((E.oshape[0], *shape), E.oshape) @ E
+        whole._make_normal = lambda: lay.H @ inner.N @ lay
+        return whole
     if weights is not None:
         target = sampling.shape[:-1] if mask is None else sampling.shape
         weights = per_item(weights.expand(target))

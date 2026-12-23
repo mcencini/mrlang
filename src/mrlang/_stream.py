@@ -662,6 +662,10 @@ def _line_volumes(split: Split) -> int:
     ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
     lead = math.prod(big[1 : len(big) - ndim])
     n, long = small[len(small) - ndim :], big[len(big) - ndim :]
+    if ndim == 0:
+        # Every axis taken by parity (eight units in 3-D): nothing is
+        # zero-filled, and the passes run in place in one volume.
+        return 8 * math.prod(big[1:])
     held = long[0] * math.prod(n[1:])
     if ndim == 3:
         held += long[0] * long[1] * n[2] // 4
