@@ -530,12 +530,12 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # but one in a reference cycle of the user's own (a module, a closure)
         # keeps its weights until Python's collector runs.  Run it now, so
         # that such memory is never the reason for slabs or streaming.
-        freed = gc.collect()
         # Only where free memory is what binds: under a budget set by hand
-        # the kernels' volumes give nothing back to it, and freeing them
-        # had every second application allocate them again (A40, 192^3,
-        # rank 4, budget 8 GB: 109, 155, 109, 155 ms).
+        # neither the collector nor the kernels' volumes give anything back
+        # to it, and the two cost every plan made over the budget about
+        # 45 ms (A40, 192^3, rank 4, budget 8 GB: 109, 155, 109, 155 ms).
         by_hand = s.budget is not None and s.budget <= int(free * (1.0 - s.headroom))
+        freed = 0 if by_hand else gc.collect()
         if device.type == "cuda" and not by_hand:
             # And the scratch volumes the line kernels keep between calls.
             from . import _runtime

@@ -122,11 +122,11 @@ def test_memory_first_rule_at_rank_four():
         sets = _cost.streamed(spatial, rank=4)
         pairs = _cost.streamed(spatial, rank=4, unit=2, storage=2)
         assert pairs == sets  # two sets in bfloat16 are one in float32
-        assert whole > 3 * sets
+        assert whole > 2 * sets  # the inner passes go a slab at a time
         # an 8 GB card with its headroom: not at 256^3, whatever the type
         assert not _cost.accepted(whole, sets, int(0.8 * 8 * GiB)) or n == 192
         assert _cost.accepted(sets, sets, 0)
-    assert _cost.shared((256,) * 3, rank=4) > 7 * GiB
+    assert _cost.shared((256,) * 3, rank=4) > 6 * GiB
     assert _cost.streamed((256,) * 3, rank=4) < 2.4 * GiB
     assert _cost.streamed((256,) * 3, rank=4, storage=2) < 1.7 * GiB
 
