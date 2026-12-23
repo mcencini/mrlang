@@ -3202,6 +3202,55 @@ def test_generated_line_kernels_for_the_wave_normal(encodes, readout, masked, tm
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("encodes", [(8, 12), (16,)])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("which", ["real basis", "complex basis", "segments"])
+def test_generated_line_kernels_for_several_wave_images(
+    encodes, masked, which, tmp_path
+):
+    """The same chain for several images behind the transforms: a temporal
+    basis (wave shuffling), whose matrix at every sample acts where the chain
+    turns, and segments along the readout, added up there and spread again."""
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(41)
+
+    def c(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    if which != "segments" and not masked:
+        pytest.skip("a basis comes with the pattern of its frames")
+    readout, image, frames, rank = 24, 16, 5, 3
+    psf = mr.wave_psf(readout, encodes, 4.0, 18000.0, 3, 2.0, 0.1)
+    lead = () if which == "segments" else (frames,)
+    mask = None
+    if masked:
+        mask = (torch.rand(*lead, *encodes, generator=g) < 0.6).float()[..., None]
+        mask = mask.expand(*lead, *encodes, readout).contiguous()
+    maps = c(3, *encodes, image)
+    if which == "segments":
+        E = mr.Wave(maps, readout, psf, mask=mask)
+        N = mr.Segmented(E, c(rank, readout), c(rank, *encodes, image), form="basis").N
+    else:
+        basis = torch.randn(rank, frames, generator=g)
+        if which == "complex basis":
+            basis = basis + 1j * torch.randn(rank, frames, generator=g)
+        N = mr.Wave(maps, readout, psf, mask=mask, basis=basis).N
+    made = _host_line_kernel(N, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x = c(*N.ishape)
+    y = torch.empty(N.oshape, dtype=torch.complex64)
+    args = []
+    for w in map(resolved, weights):
+        args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    want = N(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
 @pytest.mark.parametrize("spatial", [(8, 12, 16), (12, 32)])
 @pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize("which", ["segments", "one map", "slices"])

@@ -59,6 +59,11 @@ struct Factor {
 struct Stage {
 	int fft = -1;
 	std::vector<int> after;
+
+	/* What takes the images behind the transform together before the
+	 * chain turns back: a packed matrix, or a matrix onto the samples,
+	 * the multiplications `after` there, and its adjoint. */
+	int mix = -1, down = -1, up = -1;
 };
 
 /* What a product becomes as passes of line transforms, built by taking
@@ -89,7 +94,9 @@ struct Stage {
  *  - a transform back in such a chain turns it: from there on every
  *    transform is a stage, along whatever axes, and the chain may end in
  *    the crop that undoes its zero-fill (the normal of the wave encoding:
- *    readout, phase, phase encodes, mask, and the same back);
+ *    readout, phase, phase encodes, mask, and the same back).  Where it
+ *    turns, a matrix may take several images together (a subspace, or
+ *    segments);
  *  - a centred zero-fill before the first transform is part of what the
  *    first pass loads, a centred crop after the last of what the last
  *    stores, and multiplications after the crop follow it there;
@@ -196,9 +203,17 @@ struct Lines {
 			 * follows it. */
 			if ((lines == Forward) && (f.adjoint || turned)) {
 
-				if ((fill >= 0) || (mix >= 0) || (down >= 0) || (crop >= 0))
+				if ((fill >= 0) || (crop >= 0))
 					return false;
 
+				/* The turn is where a matrix can act, once. */
+				if (turned && ((mix >= 0) || (down >= 0)))
+					return false;
+
+				stages.back().mix = mix;
+				stages.back().down = down;
+				stages.back().up = up;
+				mix = down = up = -1;
 				turned = true;
 				stages.back().after = std::move(waiting);
 				waiting.clear();

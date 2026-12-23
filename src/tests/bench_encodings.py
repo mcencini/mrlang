@@ -23,6 +23,8 @@ CASES = (
     "igrog",  # samples on the grid (after iGROG), a basis of 4
     "cine",  # 2-D + time, a mask per frame
     "wave",  # wave-CAIPI, readout oversampled three times
+    "shuffling",  # wave with 20 frames on a basis of 4
+    "wavesegments",  # wave with 4 segments along the readout
     "stack",  # stack of stars
 )
 parser = argparse.ArgumentParser()
@@ -86,6 +88,23 @@ elif args.case == "cine":
     mask = (torch.rand(frames, m, m, generator=g) < 0.2).float().to(dev)
     E = mr.Sense(rnd(coils, m, m), mask=mask, basis=(None,))
     shape = (frames, m, m)
+elif args.case in ("shuffling", "wavesegments"):
+    # Several images behind the wave's transforms: a temporal basis, or
+    # segments along the readout.
+    readout = 3 * nx
+    psf = mr.wave_psf(readout, (nz, ny), 4.0, 18000.0, 8, 5.0, 0.1).to(dev)
+    some = (frames,) if args.case == "shuffling" else ()
+    mask = (torch.rand(*some, nz, ny, 1, generator=g) < 0.1).float()
+    mask = mask.expand(*some, nz, ny, readout).contiguous().to(dev)
+    maps = rnd(coils, nz, ny, nx)
+    if args.case == "shuffling":
+        basis = torch.randn(rank, frames, generator=g).to(dev)
+        E = mr.Wave(maps, readout, psf, mask=mask, basis=basis)
+        shape = (rank, nz, ny, nx)
+    else:
+        E = mr.Wave(maps, readout, psf, mask=mask)
+        E = mr.Segmented(E, rnd(rank, readout), rnd(rank, nz, ny, nx), form="basis")
+        shape = (nz, ny, nx)
 elif args.case == "wave":
     readout = 3 * nx
     psf = mr.wave_psf(readout, (nz, ny), 4.0, 18000.0, 8, 5.0, 0.1).to(dev)
