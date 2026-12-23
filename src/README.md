@@ -289,8 +289,7 @@ PyTorch's backward and forward modes. The iterations are not recorded: the
 equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 
-Limits: at most 64 orders on a CUDA card, 24 with several pools (no
-limit on the CPU).
+Limits: at most 64 orders on a CUDA card (no limit on the CPU).
 
 `python tests/bench_models.py [cpu|cuda]` times the models, against BlochSim
 where it is installed.

@@ -1034,6 +1034,7 @@ def test_the_steady_state_on_a_basis_is_its_projection():
     x = full.initial(1 - 0.5j, T1=T1, T2=T2)
     want = torch.einsum("tr,tkv->rkv", B.conj(), full._simulate(x, True))
     assert rel(small._simulate(x, True), want) < 2e-5
+    assert rel(small._simulate(x, False), small._simulate(x, True)[:, -1:]) < 2e-5
 
 
 def test_blochsim_gives_the_same_steady_state():

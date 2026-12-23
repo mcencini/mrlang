@@ -2,7 +2,7 @@
 """What each physical effect costs: a fingerprinting train of 500 pulses on
 five temporal coefficients, signal and T1, T2 derivatives.
 
-    python tests/bench_physics.py [cpu|cuda] [voxels per side]
+    python tests/bench_physics.py [cpu|cuda] [voxels per side] [cases]
 """
 
 import sys
@@ -28,6 +28,7 @@ T1, T2 = between(300, 3000), between(20, 300)
 flips = 60 * torch.rand(500, generator=g)
 bounds = {"T1": (100.0, 4000.0), "T2": (5.0, 500.0)}
 geometry = dict(crusher_dephasing_rad=12.566, voxel_size_m=1e-3)
+spoil = (torch.arange(500.0) ** 2 * 58.5) % 360
 sinc = mr.PulseShape.sinc(1.0)
 bound = {
     "bound_fraction": between(0.05, 0.2),
@@ -43,9 +44,12 @@ second = {
 }
 cases = {
     "plain, 10 orders": ({}, {}),
+    "16 orders": (dict(states=16), {}),
     "24 orders": (dict(states=24), {}),
     "40 orders": (dict(states=40), {}),
     "64 orders": (dict(states=64), {}),
+    "RF spoiled": (dict(phases=spoil), {}),
+    "RF spoiled, 24 orders": (dict(phases=spoil, states=24), {}),
     "B1": ({}, dict(B1=between(0.7, 1.2))),
     "B1, B0": ({}, dict(B1=between(0.7, 1.2), B0=between(-50, 50))),
     "diffusion": (geometry, dict(D=between(0.5, 3))),
@@ -60,7 +64,10 @@ cases = {
 }
 print(f"{torch.cuda.get_device_name() if cuda else mr.cpu_level()}, {side} x {side}")
 basis = torch.linalg.qr(torch.randn(500, 5, dtype=torch.complex64, generator=g))[0].mT
+only = sys.argv[3:]  # words of the cases wanted
 for title, (options, known) in cases.items():
+    if only and not any(word in title for word in only):
+        continue
     sequence = mr.MRF(flips, 12.0, TI=20.0, **options)
     M = sequence.operator(
         shape, "T1", "T2", known=known, bounds=bounds, basis=basis.to(device)

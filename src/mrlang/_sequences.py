@@ -31,6 +31,8 @@ from ._epg import (
     Train,
     _lapses,
     beside,
+    fitted,
+    products,
     simulate,
     simulation_kind,
 )
@@ -235,6 +237,7 @@ class EPGSequence:
             how = dict(kind)
             if times:
                 made = self._make_tables(train.play(times, every), **how)
+                made.parts = times
             elif carries_one_order(train) and not how.get("pools"):
                 made = [
                     tuple(self._make_tables(t, 1.0, **how) for t in pair)
@@ -406,6 +409,7 @@ def _common(maps: Mapping, *more) -> tuple[torch.Size, torch.device]:
 #: Bytes of derivatives made at a time where they are used up on the way.  On
 #: four CPU cores 16 MiB took less time than 4 or 64; a card needs many voxels
 #: at once to be busy.
+SETTLING = {"cpu": 1 << 25, "cuda": 1 << 26}  # bytes, for a train until it repeats
 SLAB = {"cpu": 16 << 20, "cuda": 64 << 20}
 
 
@@ -597,22 +601,9 @@ class SequenceModel(NonlinearOperator):
                 self._on[device][k] = v
         return self._on[device]
 
-    def _simulate(
-        self,
-        x: torch.Tensor,
-        derivatives: bool,
-        voxels: slice | None = None,
-        sliced: bool = False,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """The Jacobian ``(rows, parameters, V)`` of some voxels, whose last
-        column is the signal of a unit amplitude; that column alone without
-        ``derivatives``.  ``sliced``: ``x`` holds those voxels only."""
-        voxels = slice(None) if voxels is None else voxels
-        x = x.reshape(x.shape[0], -1)
-        if not sliced:
-            x = x[:, voxels]
-        k, count = len(self.unknown), x.shape[1]
+    def _tissue(self, x: torch.Tensor, voxels: slice):
+        """The properties at ``x (parameters, V)``, as the simulation takes them,
+        and their derivatives by the unknowns."""
         tissue = {n: v[voxels] for n, v in self._known(x.device).items()}
         slopes = []
         for i, name in enumerate(self.unknown):
@@ -631,6 +622,63 @@ class SequenceModel(NonlinearOperator):
                 s * self._damping if n == "D" else s
                 for n, s in zip(self.unknown, slopes, strict=True)
             ]
+        return tissue, slopes
+
+    def _phases(self, device: torch.device, voxels: slice) -> torch.Tensor:
+        return self._phase.detach().to(device).expand(self.shape).reshape(-1)[voxels]
+
+    def _sums(self) -> bool:
+        """Whether a kernel makes ``_products``."""
+        if self.basis is not None or self.sequence.settles:
+            return False
+        return fitted(self.tables, self.unknown, self.kind) is not None
+
+    def _products(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        derivatives: bool = True,
+        amplitudes: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The products ``v_a^H v_b``, ``a <= b``, of every voxel's columns
+        ``[J, M(x) - y]``, summed by the kernel while it simulates: ``(n, n, V)``,
+        and no signal is stored.  ``x`` is ``(parameters, V)``, ``y (rows, V)``.
+        Without ``derivatives`` the columns are the last two.  ``amplitudes``
+        multiply the derivatives in place of those in ``x``."""
+        tissue, slopes = self._tissue(x, slice(None))
+        amplitude = x[-1]
+        turn = None
+        if self._phase is not None:
+            turn = self._phases(x.device, slice(None))
+            amplitude = amplitude * turn
+        wrt = self.unknown if derivatives else ()
+        G = products(self.tables, tissue, y, amplitude, wrt=wrt)
+        amplitudes = x[-1] if amplitudes is None else amplitudes
+        scale = [amplitudes * f for f in slopes] if derivatives else []
+        for i, f in enumerate(scale):
+            G[i] *= f.conj()
+            G[:, i] *= f
+        if turn is not None:
+            G[:-1, -1] *= turn.conj()
+        return G
+
+    def _simulate(
+        self,
+        x: torch.Tensor,
+        derivatives: bool,
+        voxels: slice | None = None,
+        sliced: bool = False,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The Jacobian ``(rows, parameters, V)`` of some voxels, whose last
+        column is the signal of a unit amplitude; that column alone without
+        ``derivatives``.  ``sliced``: ``x`` holds those voxels only."""
+        voxels = slice(None) if voxels is None else voxels
+        x = x.reshape(x.shape[0], -1)
+        if not sliced:
+            x = x[:, voxels]
+        k, count = len(self.unknown), x.shape[1]
+        tissue, slopes = self._tissue(x, voxels)
         columns = k + 1 if derivatives else 1
         J = out
         if J is None:
@@ -645,22 +693,20 @@ class SequenceModel(NonlinearOperator):
                 jacobian=J[:, :k],
             )
         if self.sequence.settles:
-            most = 2**28 if x.device.type == "cuda" else 2**25
             steady(
                 functools.partial(self.sequence.playings_for, self.kind),
                 self.sequence.duration,
                 self.sequence.receiver,
                 tissue,
                 J[:, -1],
-                room=min(most, jacobian_room(x.device) // 4),
+                room=min(SETTLING[x.device.type], jacobian_room(x.device) // 4),
                 basis=self.basis,
                 **more,
             )
         else:
             simulate(self.tables, tissue, J[:, -1], basis=self.basis, **more)
         if self._phase is not None:
-            phase = self._phase.detach().to(x.device).expand(self.shape)
-            J.mul_(phase.reshape(-1)[voxels])
+            J.mul_(self._phases(x.device, voxels))
         return J
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:

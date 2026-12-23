@@ -36,11 +36,11 @@ from mrlang._compile import (  # noqa: E402
     host_target,
 )
 from mrlang._epg import (
-    CAPACITIES,
     DERIVATIVES,
-    POOL_CAPACITIES,
+    FITTED,
     POOL_KERNELS,
     epg_form,
+    layouts,
 )
 
 # noqa: E402
@@ -630,17 +630,26 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
             for more in forms:
                 classes.append((pools + more, DERIVATIVES["pools" + effects]))
     for group, sets in classes:
-        sizes = POOL_CAPACITIES if group.startswith("pools") else CAPACITIES
-        sizes = (0,) if kind == "cpu" else sizes
         for wrt in sets:
             for b1 in (True,) if group or 2 in wrt else (False, True):
                 for phased in (
                     (True,) if group.startswith(("p", "flow")) else (False, True)
                 ):
+                    sizes = layouts(wrt, phased, group)
                     for projected in (False, True):
-                        for capacity in sizes:
+                        for capacity, spread in [(0, 0)] if kind == "cpu" else sizes:
                             form_ = epg_form(
-                                wrt, b1, phased, projected, capacity, group
+                                *(wrt, b1, phased, projected, capacity, group),
+                                spread=spread,
+                            )
+                            out.append((form_, False))
+                            # Sums for a fit: of the samples themselves.
+                            if projected or group not in FITTED or wrt[:1] > (1,):
+                                continue
+                            form_ = epg_form(
+                                *(wrt, b1, phased, False, capacity, group),
+                                fit=True,
+                                spread=spread,
                             )
                             out.append((form_, False))
     return out
