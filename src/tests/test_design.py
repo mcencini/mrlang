@@ -829,6 +829,127 @@ def test_a_lobe_under_the_chronaxie_model_is_the_shortest_there_is(wanted):
     assert exists(len(g)) and not exists(len(g) - 2)
 
 
+# Lobes with moments over parts of them: the moments of the whole, the parts
+# as (start, end, moments, time zero) and where time is counted from.
+PARTED = {
+    "an area in the first ms, none in all": ((0.0,), [(0.0, 1e-3, (1e-5,))], "start"),
+    "velocity encoded in 1.5 ms, then a spoiler": (
+        (3e-5,),
+        [(0.0, 1.5e-3, (0.0, 11.74e-9))],
+        "start",
+    ),
+    "flow compensated at two echoes": (
+        (None,),
+        [(0.0, 1e-3, (5e-6, 0.0), 1e-3), (0.0, 2.5e-3, (1e-5, 0.0), 2.5e-3)],
+        "start",
+    ),
+    "the last ms rewinds, all is flow compensated": (
+        (0.0, 0.0),
+        [(-1e-3, 0.0, (-1e-5,))],
+        "end",
+    ),
+    "a first moment about the middle of a part": (
+        (1e-5,),
+        [(0.0, 0.8e-3, (None, 2e-9), 0.4e-3)],
+        "start",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", PARTED)
+def test_moments_over_parts_of_a_lobe(name):
+    whole, parts, origin = PARTED[name]
+    parts = [mr.design.Part(*part) for part in parts]
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    g = mr.design.lobe(whole, parts=parts, origin=origin, **limits)
+    n = len(g)
+
+    def equalities(count):
+        """Rows and values of every moment asked of a lobe of `count` samples."""
+        at = (torch.arange(count, dtype=torch.float64) + 0.5) * DT
+        at = at - (count * DT if origin == "end" else 0.0)
+        rows, values = [], []
+        for order, moment in enumerate(whole):
+            if moment is not None:
+                rows.append(at**order * DT)
+                values.append(moment)
+        for part in parts:
+            first = round(part.start / DT) + (count if origin == "end" else 0)
+            last = round(part.end / DT) + (count if origin == "end" else 0)
+            if first < 0 or last > count:
+                return None
+            for order, moment in enumerate(part.moments):
+                if moment is not None:
+                    row = torch.zeros(count, dtype=torch.float64)
+                    row[first:last] = (at[first:last] - part.zero) ** order * DT
+                    rows.append(row)
+                    values.append(moment)
+        return torch.stack(rows), torch.tensor(values, dtype=torch.float64)
+
+    # Every moment, of the whole and of each part, to rounding.
+    rows, values = equalities(n)
+    sizes = rows.abs() @ g.abs()
+    assert bool(((rows @ g - values).abs() < 1e-11 * sizes).all())
+    assert float(g.abs().max()) <= 40e-3
+    assert float(steps_of(g).abs().max()) <= 200.0
+
+    # Whether a lobe of a length exists is a linear program: ours is the
+    # shortest, or one raster step over.
+    optimize = pytest.importorskip("scipy.optimize")
+
+    def exists(count):
+        asked = equalities(count)
+        if asked is None:
+            return False
+        rows, values = asked
+        scale = rows.abs().amax(dim=1)
+        steps = (
+            torch.eye(count + 1, count) - torch.diag(torch.ones(count), -1)[:, :count]
+        )
+        found = optimize.linprog(
+            [0.0] * count,
+            A_ub=torch.cat([steps, -steps]).numpy(),
+            b_ub=[200.0 * DT] * (2 * count + 2),
+            A_eq=(rows / scale[:, None]).numpy(),
+            b_eq=(values / scale).numpy(),
+            bounds=[(-40e-3, 40e-3)] * count,
+            method="highs",
+        )
+        return found.status == 0
+
+    assert exists(n) and not exists(n - 2)
+
+
+def test_parts_of_a_lobe_under_a_nerve_model_and_what_is_refused():
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT)
+    part = mr.design.Part(0.0, 1e-3, (1e-5,))
+    free = mr.design.lobe((0.0,), parts=[part], **limits)
+    held = mr.design.lobe((0.0,), parts=[part], pns_model=EXAMPLE, **limits)
+    assert len(held) > len(free)
+    assert float(held[:100].sum()) * DT == pytest.approx(1e-5, rel=1e-11)
+    assert abs(float(held.sum())) * DT < 1e-16
+    assert (
+        max(
+            float(mr.design.pns(on_axis(held, axis), EXAMPLE, DT)[:, axis].max())
+            for axis in range(3)
+        )
+        <= 0.9
+    )
+    # A part the limits cannot fill: no lobe of any length.
+    with pytest.raises(ValueError, match="no lobe"):
+        mr.design.lobe((0.0,), parts=[(0.0, 0.1e-3, (1e-5,))], **limits)
+    with pytest.raises(ValueError, match="on the raster"):
+        mr.design.lobe((0.0,), parts=[(0.0, 1.0001e-3, (1e-5,))], **limits)
+    with pytest.raises(ValueError, match="ends after it starts"):
+        mr.design.lobe((0.0,), parts=[(1e-3, 0.5e-3, (1e-5,))], **limits)
+    with pytest.raises(ValueError, match="before its end"):
+        mr.design.lobe((0.0,), parts=[part], origin="end", **limits)
+    with pytest.raises(ValueError, match="four parts"):
+        mr.design.lobe((0.0,), parts=[part] * 5, **limits)
+    with pytest.raises(ValueError, match="order 0, 1 and 2"):
+        mr.design.lobe((0.0,), parts=[(0.0, 1e-3, (1.0, 0.0, 0.0, 0.0))], **limits)
+
+
 def test_what_is_not_a_lobe():
     with pytest.raises(ValueError, match="order 0, 1 and 2"):
         mr.design.lobe((1.0, 0.0, 0.0, 0.0), max_grad=40e-3, max_slew=150.0)

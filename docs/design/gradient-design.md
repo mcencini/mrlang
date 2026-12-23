@@ -409,7 +409,36 @@ papers.  An area of 1e-5 at 40 mT/m and 150 T/m/s: 0.51 ms plain, 1.32 ms
 with a 1 ms constant nulled, 3.01 ms with 0.3 and 5 ms nulled.  A real coil
 has several constants and amplitudes, which only a measurement gives.
 
-**Not there yet:** moments over part of a lobe, which the paper has.
+**Moments over part of a lobe: `parts=`.**  GrOpt's paper has moments over
+any stretch of the waveform with their own time zero; here they are
+`mr.design.Part(start, end, moments, zero)`, up to four per lobe.  Each is
+one more row among the equalities of the least-squares step, nonzero over
+the part's samples only, so it is met to rounding like a moment of the
+whole.  A lobe too short to hold a part is no lobe, which the search for the
+shortest one takes as "longer".
+
+```python
+Part = mr.design.Part
+# 1.5 ms that encode a velocity, then on to a spoiler's area, in one lobe
+g = mr.design.lobe((3e-5,), parts=[Part(0.0, 1.5e-3, (0.0, 11.74e-9))], **limits)
+# flow compensated at two echoes, 1 and 2.5 ms in, with an area at each
+g = mr.design.lobe((None,), parts=[Part(0.0, 1e-3, (5e-6, 0.0), zero=1e-3),
+                                   Part(0.0, 2.5e-3, (1e-5, 0.0), zero=2.5e-3)], **limits)
+```
+
+Whether a lobe of a length exists is still a linear program, so each case is
+checked against SciPy's HiGHS (a test; 40 mT/m, 200 T/m/s, 10 us):
+
+| Lobe | Found | Shortest by linear program | time |
+| --- | --- | --- | --- |
+| area 1e-5 in the first ms, none over all | 1.35 ms | 1.35 ms | 6 ms |
+| 1.5 ms with M0 = 0 and M1 = 11.74e-9, area 3e-5 over all | 2.35 | 2.35 | 11 ms |
+| M0 and M1 = 0 at 1 ms and at 2.5 ms, areas 5e-6 and 1e-5 | 2.50 | 2.50 | under 1 ms |
+| the last ms rewinds 1e-5, M0 = M1 = 0 over all (time from the end) | 1.92 | 1.91 | 15 ms |
+| area 1e-5, first moment 2e-9 about the middle of the first 0.8 ms | 0.80 | 0.80 | under 1 ms |
+
+With a nerve model the cuts apply as they are.  `lobes` and
+`diffusion_encoding` do not take parts yet.
 
 **Left out after measuring: forbidden bands for a lobe.**  `read_bands` on
 the lobes of the table reads 0 to 0.13 mT/m inside the two example bands

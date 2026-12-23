@@ -81,6 +81,7 @@ __all__ = [
     "event_moments",
     "lobe",
     "lobes",
+    "Part",
     "eddy_residual",
     "diffusion_encoding",
     "DiffusionEncoding",
@@ -183,6 +184,19 @@ class Band(NamedTuple):
     f_min: float
     f_max: float
     tolerance: float = 0.0
+
+
+class Part(NamedTuple):
+    """Moments over part of a lobe, for :func:`lobe`: of its samples from
+    ``start`` to ``end``, in seconds on the lobe's time axis (from its start;
+    with ``origin="end"`` from its end, and then negative)."""
+
+    start: float
+    end: float
+    #: (M0, M1, M2) of that part, as for the lobe; ``None`` for one left free.
+    moments: tuple
+    #: Where time is zero for them, on the same axis.  Left out: as the lobe's.
+    zero: float = 0.0
 
 
 class BandReading(NamedTuple):
@@ -1251,6 +1265,7 @@ def lobe(
     axis: int | None = None,
     samples: int | None = None,
     eddy_nulled: Sequence[float] = (),
+    parts: Sequence[Part] = (),
     dtype: torch.dtype = torch.float64,
     return_steps: bool = False,
 ):
@@ -1306,6 +1321,15 @@ def lobe(
         lobe that has to end with another (see :func:`lobes`).  Where the
         lobe has room it is the smoothest one, the solver's first step.  An
         error where no lobe of this length is found.
+    parts : up to four :class:`Part`
+        Moments over parts of the lobe, next to those of the whole: of the
+        samples from a part's ``start`` to its ``end`` (s, on the raster,
+        from the lobe's start, or before its end and negative with
+        ``origin="end"``), with time counted from its ``zero``.  For a lobe
+        that does two things in turn (encodes a velocity, then spoils), or
+        that is to be flow compensated at each of two echoes.  Met exactly,
+        as the moments of the whole; the lobe is at least as long as its
+        parts reach.  All moments together are 18 at most.
     eddy_nulled : up to three time constants in seconds
         For each, the eddy currents the lobe leaves at its end are nulled, as
         :func:`eddy_residual` reads them.
@@ -1336,7 +1360,26 @@ def lobe(
         raise ValueError("a lobe has between 1 and 200000 samples")
     kind, coefficients = (-1, None) if pns_model is None else _coefficients(pns_model)
     rounds, cuts = _hold(pns_hold)
-    settings = (ctypes.c_double * 16)(
+    windows = []
+    for part in parts:
+        part = Part(*part)
+        inside = [None if m is None else float(m) for m in part.moments]
+        if len(inside) > 3 or not inside:
+            raise ValueError("the moments of a part are of order 0, 1 and 2")
+        edges = (float(part.start), float(part.end))
+        if any(abs(t / dt - round(t / dt)) > 1e-6 for t in edges):
+            raise ValueError("a part starts and ends on the raster")
+        if not edges[0] < edges[1] or (edges[1] > 0.0) == (origin == "end"):
+            raise ValueError(
+                "a part ends after it starts, at times from the lobe's start "
+                'or, with origin="end", before its end'
+            )
+        inside += [None] * (3 - len(inside))
+        windows += [*edges, float(part.zero)]
+        windows += [math.nan if m is None else m for m in inside]
+    if len(parts) > 4:
+        raise ValueError("moments are asked over four parts of a lobe at most")
+    settings = (ctypes.c_double * 41)(
         float(dt),
         float(max_grad),
         float(max_slew),
@@ -1350,6 +1393,8 @@ def lobe(
         0.0 if samples is None else float(int(samples)),
         *_eddies(eddy_nulled),
         cuts,
+        float(len(parts)),
+        *windows,
     )
     wanted = (ctypes.c_double * 3)(*(math.nan if m is None else m for m in asked))
     result, samples, steps = ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_int64()

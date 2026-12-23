@@ -90,6 +90,17 @@ struct Lobe {
   /// 2018), which GrOpt's paper has too; from the papers.
   int eddies = 0;
   double eddy[3] = {};
+  /// Moments over part of the lobe, which GrOpt's paper has: of the samples
+  /// whose centres lie from `from` to `to` (s, on the lobe's time axis: from
+  /// its start, or from its end and then negative where `from_end`), with
+  /// time counted from `zero` on that axis.
+  struct Part {
+    double from = 0.0, to = 0.0, zero = 0.0;
+    bool has[3] = {};
+    double moment[3] = {};
+  };
+  int parts = 0;
+  Part part[4];
 };
 
 namespace lobe {
@@ -413,6 +424,38 @@ private:
         v /= norm;
       rows_.push_back(row);
       wanted_.push_back((lobe.start * weight(0) - lobe.end * weight(each_)) / (grad_ * norm));
+    }
+    for (int w = 0; w < lobe.parts; ++w) {
+      const Lobe::Part &part = lobe.part[w];
+      const double shift = lobe.from_end ? static_cast<double>(each_) : 0.0;
+      const double first = std::round(part.from / lobe.dt) + shift;
+      const double last = std::round(part.to / lobe.dt) + shift;
+      // A lobe too short to hold the part is no lobe.
+      if (first < 0.0 || last > static_cast<double>(each_) || !(first < last)) {
+        independent_ = false;
+        continue;
+      }
+      for (int order = 0; order < 3; ++order) {
+        if (!part.has[order])
+          continue;
+        if (rows_.size() == ROWS) {
+          independent_ = false;
+          break;
+        }
+        std::vector<double> row(n_, 0.0);
+        double norm = 0.0;
+        for (size_t i = static_cast<size_t>(first); i < static_cast<size_t>(last); ++i) {
+          const double t = (static_cast<double>(i) + 0.5 - shift) * lobe.dt - part.zero;
+          const size_t j = from + i;
+          row[j] = free_[j] ? sign_[j] * std::pow(t, order) * lobe.dt * grad_ : 0.0;
+          norm += row[j] * row[j];
+        }
+        norm = std::sqrt(norm);
+        for (double &v : row)
+          v /= norm;
+        rows_.push_back(row);
+        wanted_.push_back(part.moment[order] / norm);
+      }
     }
   }
 
@@ -855,8 +898,11 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
   g->clear();
   // (Nulled eddy currents alone ask for nothing: no waveform leaves none.)
   bool anything = lobe.start != 0.0 || lobe.end != 0.0 || lobe.b_value > 0.0;
-  for (int order = 0; order < 3; ++order)
+  for (int order = 0; order < 3; ++order) {
     anything = anything || (lobe.has[order] && lobe.moment[order] != 0.0);
+    for (int w = 0; w < lobe.parts; ++w)
+      anything = anything || (lobe.part[w].has[order] && lobe.part[w].moment[order] != 0.0);
+  }
   if (!anything)
     return true; // nothing to play
   std::vector<double> tried;

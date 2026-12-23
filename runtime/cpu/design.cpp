@@ -215,7 +215,10 @@ static const char *read_eddies(const double *settings, Lobe *lobe) {
 /// nerve target, the solves per duration, the steps per solve, and a number
 /// of samples the lobe is to have exactly (0 for the shortest), then how many
 /// eddy-current time constants are nulled (up to 3) and the constants (s),
-/// and whether the nerve model is held by cuts (1) or by the slew rule (0).
+/// and whether the nerve model is held by cuts (1) or by the slew rule (0),
+/// then how many parts of the lobe have moments of their own (up to 4) and
+/// for each its start, its end and its time zero (s, on the lobe's time
+/// axis) and its moments of order 0, 1, 2 (NaN for one that is free).
 /// `nerve_kind` is -1 for no nerve model.  On success `*result` holds the
 /// waveform in its x column, of `*samples` rows, for mrlang_cpu_design_take,
 /// and `*iterations` the solver's steps over all the durations tried.
@@ -245,6 +248,22 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
     return "a lobe has between 1 and 200000 samples";
   if (const char *wrong = read_eddies(settings + 11, &lobe))
     return wrong;
+  lobe.parts = static_cast<int>(settings[16]);
+  if (lobe.parts < 0 || lobe.parts > 4)
+    return "moments are asked over four parts of a lobe at most";
+  for (int w = 0; w < lobe.parts; ++w) {
+    const double *const asked = settings + 17 + 6 * w;
+    Lobe::Part &part = lobe.part[w];
+    part.from = asked[0];
+    part.to = asked[1];
+    part.zero = asked[2];
+    for (int order = 0; order < 3; ++order) {
+      part.has[order] = !std::isnan(asked[3 + order]);
+      part.moment[order] = part.has[order] ? asked[3 + order] : 0.0;
+    }
+    if (!(part.to > part.from) || !std::isfinite(part.zero))
+      return "a part of a lobe ends after it starts";
+  }
   if (std::fabs(lobe.start) > lobe.max_grad || std::fabs(lobe.end) > lobe.max_grad)
     return "the amplitudes before and after the lobe must be within the gradient limit";
   if (nerve_kind < -1 || nerve_kind > NerveModel::CHRONAXIE || lobe.axis < -1 || lobe.axis > 2)

@@ -415,7 +415,10 @@ and `diffusion_encoding` can null the eddy currents they leave
 (`pns_model=`) all three hold the model itself as a constraint: checked
 against an exact linear program, a lobe is the shortest there is or one
 raster step longer.  `pns_hold="slew"` is the quicker rule of the sweep,
-with lobes 10 to 70 % longer.
+with lobes 10 to 70 % longer.  In `lobes` the constraint is the response of
+the three axes together.  `lobe(..., parts=[mr.design.Part(start, end,
+moments)])` asks for moments over parts of a lobe as well, for a lobe that
+does two things in turn.
 
 For pulses, in tesla:
 
