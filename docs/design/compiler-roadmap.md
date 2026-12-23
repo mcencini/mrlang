@@ -543,7 +543,9 @@ priors. By what the labels say along space:
 | susceptibility (dipole convolution) | transform, multiply, transform back | the same shape as the Toeplitz normal: the present rules take it |
 | off-resonance, T2* along the readout | segments | the shared coil loop (`mr.Segmented`), as today |
 
-Checked: `FFT.H @ Diagonal(dipole) @ FFT` on a 3-D grid is one fused kernel
-today and the line rules read it as a transform and its adjoint around a
-middle, so nothing in them is tied to an MRI encoding. No susceptibility
+Checked: the line rules read `FFT.H @ Diagonal(dipole) @ FFT` on a 3-D grid
+as a transform and its adjoint around a middle, so nothing in them is tied to
+an MRI encoding. It still runs as 3 kernels today, because the catalog holds
+that product only with a complex kernel (`mr.Convolve`), not with real
+weights: one more case for the catalog of passes. No susceptibility
 operator is asked for now.
