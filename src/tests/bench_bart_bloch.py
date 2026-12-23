@@ -22,7 +22,7 @@ import sys
 import time
 
 import torch
-from bench_bart_t1 import bart, read
+from bench_bart_t1 import bart, read, scales
 
 # ``func/opts.sh``
 SIDE, PULSES, COILS = 192, 1000, 3
@@ -119,29 +119,12 @@ def load(device: str):
     return y.contiguous().to(device), k.contiguous().to(device)
 
 
-def scales(y, k) -> tuple[float, float]:
-    """What ``moba --normalize_scaling`` multiplies the data's images and the
-    encoding's normal operator by: from the norm of the images of every pulse,
-    and of the pattern on a grid twice as wide, 4 times the density there."""
-    import mrlang as mr
-
-    images = pattern = 0.0
-    each = torch.eye(50, device=y.device)  # a basis that keeps pulses apart
-    for part in torch.arange(PULSES).split(50):
-        A = mr.NUFFT(k[part], (COILS, len(part), SIDE, SIDE), basis=each)
-        images += float(A.H(y[:, part]).norm() ** 2)
-        wide = (1, len(part), 2 * SIDE, 2 * SIDE)
-        A = mr.NUFFT(2 * k[part], wide, basis=each)
-        pattern += float(A.H(torch.ones_like(y[:1, part])).norm() ** 2)
-    return 5000 / images**0.5, 1000 / (4 * pattern**0.5)
-
-
 def run_mrlang(device: str, size: int) -> None:
     import mrlang as mr
 
     P = mr.priors
     y, k = load(device)
-    data, psf = scales(y, k)
+    data, psf = scales(y, k, (SIDE, SIDE))
     print(f"scales {data:.4f} {psf:.4f}")
     B = basis(size).to(device)
     M = sequence().operator(
