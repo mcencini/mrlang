@@ -41,8 +41,10 @@ _SCALES = ("peak", "whiten", None)
 _MOST_AT_ONCE = 16
 #: A CUDA graph with no more memory than this is kept between calls.
 _KEPT = 64 << 20
-#: What "auto" may take for speed: beyond it, only what one plain pass needs.
+#: What "auto" may take for speed, about what is there on any card: beyond it, only
+#: what one plain pass needs.
 _COMFORTABLE = 256 << 20
+_POOL = 20 << 20
 #: Passes that pay for recording one that is not.
 _WORTH_RECORDING = 8
 
@@ -479,11 +481,14 @@ class Denoiser(nn.Module):
 
         def takes(way: _Way) -> int:
             each = self._each(shape, way.last) or self._each(shape, False)
-            return each * way.batch * (2 if way.graph else 1)
+            # A graph has a pool of its own, in whole blocks (measured on an A40).
+            return int(each * way.batch * (1.25 if way.graph else 1)) + way.graph * _POOL  # fmt: skip # noqa: E501
 
-        pace.long = patches >= _Pace.LONG
         pace.possible, pace.takes = possible, takes
-        pace.passes = 0
+        long = patches >= _Pace.LONG
+        if long or long != pace.long:  # short calls are counted, and timed, together
+            pace.passes, pace._times = 0, []
+        pace.long = long
         return pace
 
     @contextlib.contextmanager
@@ -923,14 +928,13 @@ class _Pace:
     """Finds how to run passes over patches of one shape, by timing the passes that
     are needed anyway: one change at a time, kept if it was worth its memory.
 
-    Low memory comes first: what takes more must be clearly faster, and what takes
-    less may be a little slower."""
+    Low memory comes first: what takes more must be clearly faster and stay below
+    _COMFORTABLE, and what takes less may be a little slower."""
 
     LONG = 6  # passes in a call from which they are timed together, as they overlap
     SETTLE = 2  # passes before a clock starts: kernels load, libraries set up
-    #: How many times as fast a change must be: one that takes less memory, the same,
-    #: more but no more than _KEPT in all, or more than that.
-    LESS, SAME, LITTLE, MORE = 0.95, 1.0, 1.1, 1.5
+    #: How many times as fast a change must be that takes less memory, the same or more.
+    LESS, SAME, MORE = 0.95, 1.02, 1.1
 
     def __init__(self, kinds: Sequence[str], last: bool = False) -> None:
         self.kinds = list(kinds)
@@ -957,7 +961,8 @@ class _Pace:
         if isinstance(net, _Graphed) and net.failed:
             return self._judge(0.0)
         if patches != self.now.batch:
-            self.passes = 0  # the last ones of a call, or too little memory
+            # The last ones of a call, or too little memory.
+            self.passes = 0 if self.long else self.passes
             return False
         self.passes += 1
         if self.long:
@@ -978,9 +983,7 @@ class _Pace:
         now, best = self.takes(self.now), self.takes(self.best)
         if now < 0.95 * best:
             return self.LESS
-        if now <= 1.05 * best:
-            return self.SAME
-        return self.LITTLE if now <= _KEPT else self.MORE
+        return self.SAME if now <= 1.05 * best else self.MORE
 
     def _judge(self, rate: float) -> bool:
         """What was tried ran at ``rate``: keep it or not, and try the next."""

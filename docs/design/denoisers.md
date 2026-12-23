@@ -118,20 +118,40 @@ Free memory is a limit, not a target.
   the process 321 MiB at most; with PyTorch's convolutions it was 1.9 s and 685 MiB
   (4 threads, AVX-512).
 - **`"auto"`** in the denoiser weighs speed against memory. A choice that takes less memory
-  is kept if it is at most 5 % slower; one that takes more must be 1.1 times as fast up to
-  64 MiB in all and 1.5 times above that, and is not tried beyond 256 MiB. Four patches of
-  64^3 per pass (744 MiB for 5 %) are out. `batch=`, `graphs=` and `channels_last=`
-  overrule it.
+  is kept if it is at most 5 % slower; one that takes more must be 1.1 times as fast, and
+  is not tried beyond 256 MiB. Four patches of 64^3 per pass (744 MiB) are out. `batch=`,
+  `graphs=` and `channels_last=` overrule it.
+- **`nmapg`** keeps 11 arrays of the image's size, `b` not counted.
+
+### On an A40, at 7199bd0
+
+Peak above what was held, and all that PyTorch had taken from the card:
+
+| 192^3 | Time | Peak | In all |
+|---|---|---|---|
+| WCRR, energy and gradient, from the host | 162 ms | 103 MiB | 176 MiB |
+| the same as before, whole, PyTorch's convolutions | 316 ms | 3992 MiB | 5560 MiB |
+| UNet, 1 patch of 64^3 per pass, from the host | 283 ms | 170 MiB | 228 MiB |
+| UNet, 4 patches per pass | 208 ms | 744 MiB | 842 MiB |
+| UNet, not fused | 480 ms | 214 MiB | 340 MiB |
+| DRUNet, 1 per pass | 628 ms | 151 MiB | 448 MiB |
+
+| Forward and backward, 128^3, UNet | Time | Peak |
+|---|---|---|
+| fused, patches run again | 343 ms | 480 MiB |
+| fused, recorded | 231 ms | 2697 MiB |
+| not fused, patches run again | 493 ms | 966 MiB |
+| not fused, recorded | 318 ms | 6624 MiB |
+
+One pass, from Python and from a graph: UNet 32^3 6.8 and 1.7 ms, 64^3 9.1 and 7.6 ms;
+2-D UNet 256^2 6.6 and 2.0 ms; DRUNet 64^3 28.5 and 28.1 ms. A graph takes about 20 MiB
+more than the pass. For small patches fusing costs time in Python (6.8 against 4.6 ms for
+32^3), which a graph hides.
 
 ### Not measured yet
 
-At the head of the branch, from `src` with `PYTHONPATH=.`:
-
-- `python -m pytest -q tests/test_denoiser.py tests/test_pretrained_nets.py`: the timed
-  choices, and WCRR's kernel on a card. Its arithmetic was checked on a CPU, by running
-  the kernel's source thread by thread, against PyTorch's convolutions (`test_the_kernel_of_a_card`).
-- `python tests/bench_denoiser.py volume`: whether the timed choices are the fastest.
-- `python tests/bench_denoiser.py learned`: WCRR's kernel against the 1.16 s and 2.8 GiB above.
+How the choices of `"auto"` turned out after 7199bd0, on a card and as with 8 GiB, from
+`src` with `PYTHONPATH=.`: `python tests/bench_denoiser.py volume learned --budget 8G`.
 
 ## Limits
 
@@ -147,7 +167,9 @@ At the head of the branch, from `src` with `PYTHONPATH=.`:
 
 - Seen twice in about 20 runs on the card: `RuntimeError: unordered_map::at` from
   PyTorch 2.14.1's autograd engine, in a gradient with `recompute=False, fuse=False`. None
-  of the compiled steps here ran in that call. The cause is not known.
+  of the compiled steps here ran in that call. The cause is not known. What the test
+  records did not raise it in 3000 rounds without mrlang on an A40
+  (`bench/autograd_map_at.py`).
 
 ## Weights
 

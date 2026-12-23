@@ -252,7 +252,7 @@ def volume():
             show(
                 f"one 256^2 image on the card, 2-D UNet, {what}",
                 lambda: D(slices, 0.1),
-                warm=8,
+                warm=40,
             )
 
 
@@ -322,7 +322,8 @@ if __name__ == "__main__":
         at = chosen.index("--budget")
         room = float(chosen[at + 1].rstrip("G")) * 2**30
         del chosen[at : at + 2]
-        mr.memory(budget=int(0.8 * room)).__enter__()
+        planned = mr.memory(budget=int(0.8 * room))  # until the end: kept by name
+        planned.__enter__()
         if CARD:
             whole = torch.cuda.get_device_properties(0).total_memory
             torch.cuda.set_per_process_memory_fraction(min(room / whole, 1.0))

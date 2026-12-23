@@ -685,20 +685,46 @@ def test_low_memory_comes_first():
     Way = _denoiser._Way
 
     def takes(each, last=1.0):  # MiB of a patch, and what channels last make of it
-        return lambda w: (
-            each * w.batch * (1 + w.graph) * (last if w.last else 1) * 2**20
+        return lambda w: int(
+            each * w.batch * (1.25 if w.graph else 1) * (last if w.last else 1) * 2**20
+            + w.graph * _denoiser._POOL
         )
 
-    # A UNet with patches of 64: twice its 186 MiB is not even tried.
-    way, tried = tuned(lambda w: 9.0**w.graph * w.batch, takes=takes(186))
-    assert way == Way() and tried == [Way(), Way(last=True)]
-    # With less, a fifth faster is not worth twice the memory; twice as fast is.
-    assert tuned(lambda w: 1.2**w.graph * w.batch**0.26, takes=takes(100))[0] == Way()
-    assert tuned(lambda w: 2.0**w.graph, takes=takes(100))[0] == Way(graph=True)
+    # A UNet on an A40, 1/ms. Patches of 64 in 183 MiB: a graph is a fifth faster and
+    # fits, two patches at once are not even tried.
+    way, tried = tuned(lambda w: 1.2**w.graph * w.batch, takes=takes(183))
+    assert way == Way(graph=True)
+    assert tried == [Way(), Way(last=True), Way(graph=True)]
+    # Patches of 32 in 23 MiB: up to four at once, 115 MiB of activations.
+    ms = {(1, 0): 6.8, (1, 1): 1.7, (2, 1): 2.6, (4, 1): 4.3, (8, 1): 8.2}
+    way, tried = tuned(lambda w: w.batch / ms[w.batch, w.graph], takes=takes(23))
+    assert way == Way(4, graph=True) and max(w.batch for w in tried) == 8
+    # A little faster is not worth more memory.
+    assert tuned(lambda w: 1.05**w.graph * w.batch**0.1, takes=takes(50))[0] == Way()
     # Less memory at about the same speed is taken, but not at a real loss.
     assert tuned(lambda w: 0.97**w.last, takes=takes(186, 0.7))[0] == Way(last=True)
     assert tuned(lambda w: 0.9**w.last, takes=takes(186, 0.7))[0] == Way()
-    assert tuned(lambda w: 1.1**w.last, takes=takes(100, 1.3))[0] == Way()
+    assert tuned(lambda w: 1.05**w.last, takes=takes(100, 1.3))[0] == Way()
+
+
+@pytest.mark.parametrize("patches", [1, 3, 27])
+def test_the_way_is_found_over_many_calls(patches, monkeypatch):
+    """Also where a call is a single pass, as for one slice."""
+    now = [0.0]
+    monkeypatch.setattr(_denoiser._Pace, "_clock", staticmethod(lambda _: now[0]))
+    D = mr.Denoiser(nn.Identity(), 8, graphs="auto", batch="auto")
+    shape = (8, 8, 8)
+    D._cost[shape, False] = 1 << 20
+    for _ in range(40):
+        pace, left = D._open(shape, patches), patches
+        while left:
+            count = min(pace.now.batch, left)
+            pace.start(None)
+            now[0] += 1.0 + count / 8 if pace.now.graph else 6.0 + count / 8
+            pace.stop(None, count)
+            left -= count
+    assert not pace.kinds and pace.now.graph
+    assert pace.now.batch == {1: 1, 3: 2, 27: 4}[patches]
 
 
 class Host(nn.Module):
