@@ -466,7 +466,9 @@ _FUNCTIONS: dict = {}
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
 #: Slots a streamed function crosses through; None: two while a slot is
-#: within a sixteenth of the budget, else one.  bartorch has one (its second
+#: within an eighth of the budget (a sixteenth left the pairs at 256^3 with
+#: one under 8 GB: 166 against 119 ms for 0.6 GiB), else one.
+#: bartorch has one (its second
 #: cost 6 % of the memory for 6 % of the time there, d44b5d3c5); on the A40
 #: at rank 4 one slot was 17 % slower at 192^3 and 40 % at 256^3 for 14 to
 #: 16 % of the memory, since every crossing then waits for the unit before.
@@ -483,7 +485,7 @@ def _slots(host: torch.Tensor, device: torch.device) -> int:
     if s.budget is not None:
         budget = min(budget, s.budget)
     slot = host[0].numel() * host.element_size()
-    return 2 if slot <= budget // 16 else 1
+    return 2 if slot <= budget // 8 else 1
 
 
 #: The number of axes folded while a function is made; None: from memory.
@@ -1529,24 +1531,33 @@ class NUFFT(LinearOperator):
             B = self.basis
             count = B.shape[0]
             real = _basis_is_real(B)
+            kept = self._narrow(math.prod(full[lead:])) if real else None
+            # Made in the type it is kept in, a set at a time into its
+            # places (bartorch ``to_bf16``): a whole function in float32
+            # beside its bfloat16 copy was the peak of the setup (A40,
+            # 192^3, rank 4: 5202 MiB).
             T = torch.empty(
                 (count * (count + 1) // 2, *long),
-                dtype=torch.float32 if real else torch.complex64,
+                dtype=kept or (torch.float32 if real else torch.complex64),
                 device=device,
             )
             energy = energy.reshape(*B.shape[1:], -1)
             for b in range(count):
                 for a in range(b + 1):
                     pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                    t = function(pair.to(torch.complex64))
-                    T[a + b * (b + 1) // 2] = t.real if real else t
-            middle = Mix(
-                T,
-                full,
-                axis=lead - 1,
-                storage=self._narrow(math.prod(full[lead:])) if real else None,
-                packed=True,
-            )
+                    pair = pair.to(torch.complex64)
+                    entry = T[a + b * (b + 1) // 2]
+                    if one_set is None:
+                        t = function(pair)
+                        entry.copy_(t.real if real else t)
+                        del t
+                        continue
+                    for bits in itertools.product((0, 1), repeat=folds):
+                        places = tuple(slice(bit, None, 2) for bit in bits)
+                        t = one_set(pair, bits) * 2**folds
+                        entry[places] = t.real if real else t
+                        del t
+            middle = Mix(T, full, axis=lead - 1, storage=kept, packed=True)
         middle._why = (
             f"one convolution on the grid zero-filled to {long}: the passes "
             "along all axes but one are shared"
