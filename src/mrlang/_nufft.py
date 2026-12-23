@@ -476,16 +476,6 @@ class _SetWalk(LinearOperator):
         # volume of a unit's own, and no pass to add it.
         sure = self.state.get("adds")
         crossing = _Crossing(self.host, self.device, self.state)
-        lib = _runtime.lines() if x.device.type == "cuda" else None
-
-        def hand(event) -> None:
-            lib.mrlang_lines_middle_waits(ctypes.c_void_p(event.cuda_event))
-
-        def marked(stream) -> bool:
-            return bool(
-                lib.mrlang_lines_marked_wait(ctypes.c_void_p(stream.cuda_stream))
-            )
-
         for i, _, wait, done in crossing.turns():
             before = (calls["fused"], calls["plain"])
             if out is not None and sure:
@@ -493,8 +483,8 @@ class _SetWalk(LinearOperator):
                 # pass and marks its last: the unit crosses under the passes
                 # before, the next one under the passes after (bartorch
                 # slot_ready and slot_read).
-                wait(hand=hand)
-                lib.mrlang_lines_middle_marks()
+                wait(hand=_runtime.lines_wait)
+                _runtime.lines_mark()
                 _runtime.tune_lines(keep=1)
                 try:
                     y = _run(terms[i][1], x, out=out)
@@ -502,9 +492,9 @@ class _SetWalk(LinearOperator):
                     _runtime.tune_lines(keep=0)
                 ran = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
                 if y is out and ran:
-                    done(marked=marked)
+                    done(marked=_runtime.lines_marked)
                     continue
-                lib.mrlang_lines_marked_wait(None)  # clears what was asked
+                _runtime.lines_marked()  # clears what was asked
                 if y is out:
                     raise RuntimeError("a unit did not add into the answer")
                 # The answer was made elsewhere (a plan in slabs): it is

@@ -3397,3 +3397,6 @@ def test_units_add_into_one_answer_on_a_card(splits):
         got = E.N(x)
         assert (got - want).norm() <= 5e-3 * want.norm()
     assert _runtime.LINE_CALLS["plain"] == was["plain"]
+    if splits:
+        # Every coil in one call, so that a unit is one kernel and adds.
+        assert E.N.state.get("adds") is True

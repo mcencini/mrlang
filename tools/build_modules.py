@@ -141,13 +141,14 @@ def main() -> None:
 
 
 def mathdx_notices(mathdx: pathlib.Path, out: pathlib.Path) -> None:
-    """What paired_cuda.so has compiled in asks to travel with it: MathDx's
-    cuFFTDx under NVIDIA's licence, which lets its headers be distributed
-    compiled into an application, and CUTLASS under BSD-3-Clause.  Both are
+    """What paired_cuda.so and lines_fast_cuda.so have compiled in asks to
+    travel with them: MathDx's cuFFTDx under NVIDIA's licence, which lets its headers
+    be distributed compiled into an application, and CUTLASS under BSD-3-Clause.  Both are
     copied from the installed package, and build_wheel.py ships them."""
     licence = next(mathdx.parent.parent.glob("nvidia_mathdx-*/licenses/LICENSE.txt"))
     (out / "LICENSE.mathdx.txt").write_text(
-        "paired_cuda.so contains code from NVIDIA MathDx (cuFFTDx).  That code is\n"
+        "paired_cuda.so and lines_fast_cuda.so contain code from NVIDIA MathDx\n"
+        "(cuFFTDx).  That code is\n"
         "not under mrlang's MIT licence: it stays under NVIDIA's terms, below, and\n"
         "is licensed only for use on systems with NVIDIA GPUs.\n\n"
         + licence.read_text()
