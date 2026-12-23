@@ -600,7 +600,8 @@ def irgnm(
     The settings are BART's and bartorch's; ``IRGNMBlock`` explains them,
     ``prior``, ``ridge`` and ``step`` (sparse maps, as BART's ``moba``),
     ``relax``, and ``inner``, a solver of one's own.
-    ``precond=mr.Circulant(E)`` preconditions the linear solves, as for ``gauss_newton``.
+    ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
+    ``gauss_newton``.
 
     ``gauss_newton`` instead has a fixed weight and refuses steps that make
     the misfit larger, and suits models that start far from the solution.
