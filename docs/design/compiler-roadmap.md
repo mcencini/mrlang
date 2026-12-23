@@ -382,3 +382,19 @@ then the readout rule and the first normal-operator rewrites in `rules.h`
 
 What needs the card before it can be trusted: every default that picks a
 line kernel, and the device numbers of the cost model.
+
+### Three passes on the host (after the CPU default)
+
+On the host the generated kernel now takes the two inner axes of a volume a
+plane at a time (`pass_planes` in `runtime/cuda/lines/lines.cuh`): a plane is
+zero-filled, transformed along both axes, multiplied by the function and
+brought back in a buffer of its own, so the volume is crossed three times
+(z in, planes, z back) in place of five. This is the hand trial's schedule
+(`bench/panels/panel.cpp`, after Anderson, Tamir et al., Algorithm 1), now
+written by `mri-emit-lines`; the card keeps its five passes.
+
+| 3-D Toeplitz normal, cloud CPU, 4 threads | sets | five passes | three passes |
+| --- | --- | --- | --- |
+| 4 coils, 96^3, through `mr.Sense(...).N` | 115 ms | 70 ms | 43 ms |
+| 4 coils, 64^3 | 25 ms | 24 ms | 12 ms |
+| 8 coils, 160^3 (kernel alone) | 1758 ms | 769 ms | 459 ms |

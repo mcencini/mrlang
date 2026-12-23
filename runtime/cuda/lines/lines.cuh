@@ -932,6 +932,65 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 	return true;
 }
 
+/* The two inner axes of a volume a plane at a time: plane `z` of
+ * (P0, n1, n2) is zero-filled to (P1, P2), transformed along both, through
+ * the middle and back, and its corner returned, in a buffer of its own.
+ * What the passes along y, the innermost pass and the passes back do in
+ * three trips over the volume, in one. */
+template <class Op>
+bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l1, Length l2, unsigned centred, Op op, cudaStream_t)
+{
+	const unsigned P1 = l1.P, P2 = l2.P;
+
+	over_threads(P0, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> plane((size_t)P1 * P2);
+		const int64_t shape[2] = { (int64_t)P1, (int64_t)P2 };
+		const int64_t strides[2] = { (int64_t)P2, 1 };
+
+		for (size_t z = begin; z < end; z++) {
+
+			cplx* w = B + z * n1 * n2;
+
+			for (size_t y = 0; y < n1; y++) {
+
+				memcpy(plane.data() + y * P2, w + y * n2, sizeof(cplx) * n2);
+				memset((void*)(plane.data() + y * P2 + n2), 0, sizeof(cplx) * (P2 - n2));
+			}
+
+			memset((void*)(plane.data() + n1 * P2), 0, sizeof(cplx) * (P1 - n1) * P2);
+
+			mrlang_cpu_fft_strided_f32(plane.data(), 2, shape, strides, 3, 1, 1.0, 1);
+
+			const size_t g0 = (size_t)place(l0, (unsigned)z, centred) * P1;
+
+			for (unsigned y = 0; y < P1; y++) {
+
+				const size_t g1 = (g0 + place(l1, y, centred)) * P2;
+				cplx* row = plane.data() + (size_t)y * P2;
+
+				if (centred) {
+
+					for (unsigned e = 0; e < P2; e++)
+						row[e] = op.mid(g1 + place(l2, e, 1), row[e]);
+
+				} else {
+
+					for (unsigned e = 0; e < P2; e++)
+						row[e] = op.mid(g1 + e, row[e]);
+				}
+			}
+
+			mrlang_cpu_fft_strided_f32(plane.data(), 2, shape, strides, 3, 0, 1.0, 1);
+
+			for (size_t y = 0; y < n1; y++)
+				memcpy(w + y * n2, plane.data() + y * P2, sizeof(cplx) * n2);
+		}
+	});
+
+	return true;
+}
+
 /* Not yet written for the host: the kernel answers that it does not take
  * the product, and the plain kernels run. */
 template <class Op>
