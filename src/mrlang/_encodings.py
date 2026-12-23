@@ -459,6 +459,15 @@ def _stack(traj, weights, spatial):
 SEGMENTS_FROM = (0.9, 0.2)
 
 
+#: Cartesian segments go through one coil loop while the stack of images,
+#: coils x segments x voxels, is at most this many bytes.  4 CPU cores, the
+#: normal: 4 coils, 32^2, 8 segments (0.25 MiB) 0.2 ms against 0.8 ms for the
+#: chains; 8 coils, 192^2, 2 segments (4.5 MiB) 4.7 against 1.7 ms, and 8
+#: segments 12.6 against 5.3; 48x64x64, 8 segments, 105 against 29 ms.  The
+#: larger stack leaves the cache.  Not measured on a card.
+SEGMENTS_TOGETHER = 1 << 20
+
+
 def Segmented(  # noqa: N802
     encoding: LinearOperator,
     b: torch.Tensor,
@@ -479,6 +488,11 @@ def Segmented(  # noqa: N802
     the Toeplitz one with a function per pair of segments, upper triangle
     only, instead of two transforms per segment and coil.  Otherwise the
     result is the sum of the ``L`` chains.
+
+    Over ``Sense(maps, mask=...)`` without a basis the segments likewise go
+    through one coil loop and one transform, ``b`` adding them at every
+    sample; by default only while that stack of images is small
+    (``SEGMENTS_TOGETHER``).
 
     ``form`` is "auto" (the one operator where it fits and the samples are
     many enough for it to be the faster normal, see ``SEGMENTS_FROM``),
@@ -536,6 +550,42 @@ def Segmented(  # noqa: N802
                 storage=T.storage,
             ) @ Coils(maps.unsqueeze(1), (count, *spatial), storage=kept)
             return E @ Multiply(c.to(T.traj.device), spatial)
+    # Cartesian: ``Sense(maps, mask=...)`` without a basis.  The image times
+    # each segment's ``c`` is a stack of images through one coil loop and
+    # one transform, and ``b`` adds the segments at every sample: a matrix
+    # of one row there, as the phases of simultaneous slices are added
+    # (``_slices``; bartorch ``_SegmentedSense`` over a Cartesian encoding).
+    cartesian = [type(f) for f in factors] in ([FFT, Coils], [Sampling, FFT, Coils])
+    if cartesian and form != "chains":
+        from ._shape import Reshape
+
+        F, C = factors[-2:]
+        spatial = tuple(C.ishape)
+        axes = tuple(range(1, 1 + len(spatial)))
+        if (
+            tuple(F.axes) == axes
+            and F.centered
+            and not getattr(F, "inverse", False)
+            and C.weights.dim() - int(C.pairs) == len(spatial) + 1
+            and tuple(c.shape[1:]) == spatial
+            and b.dim() <= len(spatial) + 1
+            and (
+                form == "basis"
+                or 8 * C.oshape[0] * count * math.prod(spatial) <= SEGMENTS_TOGETHER
+            )
+        ):
+            device = C.weights.device
+            kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
+            maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
+            mask = factors[0].weights if len(factors) == 3 else None
+            # ``b`` broadcasts over the samples from their last axes.
+            lift = (1,) * (len(spatial) + 1 - b.dim())
+            row = b.reshape(count, *lift, *b.shape[1:]).to(device)
+            inner = _slices(
+                maps.unsqueeze(1), (count, *spatial), mask, row, storage=kept
+            )
+            out = Reshape(encoding.oshape, inner.oshape)
+            return out @ inner @ Multiply(c.to(device), spatial)
     total = None
     for part in range(count):
         term = (
