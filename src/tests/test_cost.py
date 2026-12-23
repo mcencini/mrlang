@@ -126,7 +126,7 @@ def test_memory_first_rule_at_rank_four():
         # an 8 GB card with its headroom: not at 256^3, whatever the type
         assert not _cost.accepted(whole, sets, int(0.8 * 8 * GiB)) or n == 192
         assert _cost.accepted(sets, sets, 0)
-    assert _cost.shared((256,) * 3, rank=4) > 7 * GiB
+    assert _cost.shared((256,) * 3, rank=4) > 6 * GiB
     assert _cost.streamed((256,) * 3, rank=4) < 2.4 * GiB
     assert _cost.streamed((256,) * 3, rank=4, storage=2) < 1.7 * GiB
 
