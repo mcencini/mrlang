@@ -215,7 +215,15 @@ threads to a block, lines to a block along outer axes and along the
 innermost one, and `bare`, the passes without their transforms, to time
 loads and stores alone. `tests/bench_lines.py` is the one script for the
 card: correctness, then sets, pairs, octet, lines and bare at 64^3 to 192^3
-with peak memory, and with `--sweep` the block shapes. No cuFFTDx variant of
-the generated kernels was built: the octet kernel is that already (same
-passes, same length), so `lines - bare` against `octet - bare` separates
-the transform from the schedule.
+with peak memory, and with `--sweep` the block shapes.
+
+For the comparison of the two transforms under one schedule there is a
+second build of the same generated kernels with cuFFTDx inside
+(`tools/build_lines.py --dx P --symbols ...`, the staging of the first
+version of `lines.cuh`): one length per library, final code for one
+architecture, 9 MiB for two kernels. `bench/lines_dx` holds the two the
+script uses on the RTX 4060 (lengths 256 and 384, the coil and no-coil
+Toeplitz kernels, sm_89); they are outside the package, are not shipped,
+and go once the measurement is in. `MRLANG_LINES_LIBRARY` points the
+runtime at such a build. `bare` separates the schedule's loads and stores
+from either transform.

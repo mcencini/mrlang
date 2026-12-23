@@ -15,6 +15,9 @@ of several, the card synchronised) and the peak memory.
     lines   the compiler's line kernels, mrlang's own transform inside
     bare    the line kernels without their transforms: what their loads and
             stores alone cost (answers are wrong; timing only)
+    dx      the compiler's line kernels with cuFFTDx as the transform, from
+            the comparison builds in bench/lines_dx (128^3 and 192^3 only;
+            each runs in a process of its own)
 
 The octet and line kernels run the same five passes at the same zero-filled
 length, so `lines - bare` against `octet - bare` is our transform against
@@ -25,7 +28,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import pathlib
 import statistics
+import subprocess
+import sys
 import time
 
 import mrlang as mr
@@ -38,11 +45,14 @@ parser.add_argument("--sweep", action="store_true")
 parser.add_argument("--coils", type=int, default=4)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
+parser.add_argument("--child", type=int, nargs=3, help=argparse.SUPPRESS)
 args = parser.parse_args()
 
 if args.cpu:
     device = torch.device("cpu")
     print("dry run on the CPU: only the sets exist here")
+elif args.child and torch.cuda.is_available():
+    device = torch.device("cuda")
 elif not torch.cuda.is_available():
     raise SystemExit("needs an NVIDIA card")
 else:
@@ -56,7 +66,9 @@ def settle():
 
 
 sizes = [(64, 64, 64), (96, 96, 96)]
-if args.cpu:
+if args.child:
+    sizes = [tuple(args.child)]
+elif args.cpu:
     sizes = [(24, 24, 24)]
 elif not args.quick:
     sizes += [(128, 128, 128), (128, 160, 192), (160, 160, 160), (192, 192, 192)]
@@ -97,9 +109,10 @@ for shape in sizes:
     maps = torch.randn(args.coils, *shape, dtype=torch.complex64, generator=g)
     maps = (maps / maps.norm(dim=0)).to(device)
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
-    print(f"\n{shape}, {args.coils} coils, {samples} samples")
+    if not args.child:
+        print(f"\n{shape}, {args.coils} coils, {samples} samples")
     answers, rows = {}, {}
-    for how in ("sets", "pairs", "octet", "lines"):
+    for how in ("sets", "lines") if args.child else ("sets", "pairs", "octet", "lines"):
         try:
             E = mr.Sense(maps, traj=traj, toeplitz=how)
             N = E.N
@@ -127,6 +140,32 @@ for shape in sizes:
             rows[how]["against_sets"] = float(
                 (got - answers["sets"]).norm() / answers["sets"].norm()
             )
+    if args.child:
+        print("CHILD " + json.dumps(rows.get("lines", {})))
+        continue
+    # The same kernels with cuFFTDx inside, where a comparison build exists
+    # for this size's zero-filled length.
+    length = {(128, 128, 128): 256, (192, 192, 192): 384}.get(shape)
+    built = pathlib.Path(__file__).resolve().parents[2] / "bench" / "lines_dx"
+    library = built / f"lines_dx{length}_cuda.so"
+    if length and library.is_file() and device.type == "cuda":
+        del answers
+        torch.cuda.empty_cache()
+        answers = {}
+        child = subprocess.run(
+            [sys.executable, __file__, "--child", *map(str, shape)]
+            + ["--coils", str(args.coils), "--repeats", str(args.repeats)],
+            env={**os.environ, "MRLANG_LINES_LIBRARY": str(library)},
+            capture_output=True,
+            text=True,
+        )
+        found = [
+            line for line in child.stdout.splitlines() if line.startswith("CHILD ")
+        ]
+        if found and json.loads(found[-1][6:]).get("ms"):
+            rows["dx"] = json.loads(found[-1][6:])
+        else:
+            print("  dx     not run:", (child.stdout + child.stderr).strip()[-200:])
     if "lines" in rows and "ms" in rows["lines"]:
         _runtime.tune_lines(bare=1)
         rows["bare"] = dict(zip(("ms", "min", "max"), timed(lines_op, x), strict=False))
@@ -166,6 +205,7 @@ for shape in sizes:
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-with open("bench_lines.json", "w") as out:
-    json.dump(report, out, indent=1)
-print("\nwritten: bench_lines.json")
+if not args.child:
+    with open("bench_lines.json", "w") as out:
+        json.dump(report, out, indent=1)
+    print("\nwritten: bench_lines.json")

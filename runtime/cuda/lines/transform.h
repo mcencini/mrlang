@@ -100,9 +100,13 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 {
 	const unsigned N = 1u << l.log2;
 
+#ifdef MRLANG_LINES_DX
+	return e;	/* cuFFTDx leaves the frequencies in their natural order */
+#else
 	/* Part r of the odd factor's m holds the frequencies m q + r, q
 	 * bit-reversed. */
 	return l.odd * reversed(e % N, l.log2) + e / N;
+#endif
 }
 
 /* k = m * T + c, without a division where T is a power of two (the tiles

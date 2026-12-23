@@ -37,8 +37,9 @@ import build_modules
 from mrlang._compile import symbol, tool
 
 
-def emitted(work: pathlib.Path) -> list[pathlib.Path]:
-    """The CUDA C++ of every catalog form the pass takes."""
+def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
+    """The CUDA C++ of every catalog form the pass takes (with `only`: of
+    those whose text has it; with `names`: of those symbols)."""
     opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
     units = []
     seen = set()
@@ -47,10 +48,12 @@ def emitted(work: pathlib.Path) -> list[pathlib.Path]:
         # transform is taken in its even spelling (the lengths the kernels
         # transform are even); one without is the same for either parity.
         # Every kernel goes under the even form's symbol.
-        if not even or text in seen or "mri.fft" not in text:
+        if not even or text in seen or "mri.fft" not in text or only not in text:
             continue
         seen.add(text)
         name = symbol(text, True)
+        if names and name not in names:
+            continue
         src = work / f"{name}.mlir"
         unit = work / f"{name}.cu"
         src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
@@ -69,6 +72,13 @@ def main() -> None:
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--emit", type=pathlib.Path, help="only write the kernels")
     stage.add_argument("--units", type=pathlib.Path, help="compile written kernels")
+    parser.add_argument(
+        "--dx",
+        type=int,
+        help="for comparison on a card, not shipped: cuFFTDx as the transform, "
+        "at this one length (lines_dx<length>_cuda.so; zero-filled forms only)",
+    )
+    parser.add_argument("--symbols", default="", help="only these kernels (commas)")
     args = parser.parse_args()
     if args.emit:
         args.emit.mkdir(parents=True, exist_ok=True)
@@ -84,12 +94,34 @@ def main() -> None:
     lines = ROOT / "runtime" / "cuda" / "lines"
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
-        units = sorted(args.units.glob("*.cu")) if args.units else emitted(work)
+        only = "corner" if args.dx else ""
+        units = (
+            sorted(args.units.glob("*.cu"))
+            if args.units
+            else emitted(work, only, set(filter(None, args.symbols.split(","))))
+        )
         if not units:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
-        flags += ["-gencode", "arch=compute_60,code=compute_60", "-I", str(lines)]
+        flags += ["-I", str(lines)]
+        if args.dx:
+            # cuFFTDx is compiled for a card's architecture, not as PTX.
+            import importlib.util
+
+            spec = importlib.util.find_spec("nvidia")
+            mathdx = next(
+                pathlib.Path(r) / "mathdx"
+                for r in (spec.submodule_search_locations if spec else [])
+                if (pathlib.Path(r) / "mathdx" / "include" / "cufftdx.hpp").exists()
+            )
+            cutlass = mathdx / "external" / "cutlass" / "include"
+            flags += [f"-DMRLANG_LINES_DX={args.dx}", "-I", str(mathdx / "include")]
+            flags += ["-I", str(cutlass)]
+            for a in os.environ.get("MRLANG_LINES_ARCHS", "86 89").split():
+                flags += ["-gencode", f"arch=compute_{a},code=sm_{a}"]
+        else:
+            flags += ["-gencode", "arch=compute_60,code=compute_60"]
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
@@ -98,7 +130,7 @@ def main() -> None:
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             objs = list(pool.map(compile_, units))
-        dst = out / "lines_cuda.so"
+        dst = out / (f"lines_dx{args.dx}_cuda.so" if args.dx else "lines_cuda.so")
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
         link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
         subprocess.run(
@@ -107,7 +139,7 @@ def main() -> None:
         subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
         os.replace(tmp, dst)
         size = dst.stat().st_size / 2**20
-        print(f"lines_cuda.so: {len(units) - 1} kernels, {size:.1f} MiB")
+        print(f"{dst.name}: {len(units) - 1} kernels, {size:.1f} MiB")
 
 
 if __name__ == "__main__":

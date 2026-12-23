@@ -487,6 +487,9 @@ def lines():
     """lines_cuda.so: forms written by the compiler as fused line-transform
     kernels (tools/build_lines.py), or None where it was not built."""
     path = pathlib.Path(__file__).parent / "_kernels" / "lines_cuda.so"
+    # Another build of the same kernels, for comparisons on a card
+    # (tools/build_lines.py --dx: cuFFTDx as the transform).
+    path = pathlib.Path(os.environ.get("MRLANG_LINES_LIBRARY", path))
     if not path.is_file():
         return None
     lib = ctypes.CDLL(str(path))

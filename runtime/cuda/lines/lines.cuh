@@ -363,6 +363,214 @@ bool pass_each(size_t count, Op op, cudaStream_t stream)
 	return true;
 }
 
+#ifdef MRLANG_LINES_DX
+
+/*
+ * For comparison only, never shipped (tools/build_lines.py --dx P): the
+ * same passes with cuFFTDx as the transform of a line, at the one length
+ * the library is compiled for.  The staging is octet.cu's `strided` and
+ * `along_x`, as in the first version of this file; the functors are the
+ * compiler's, unchanged.  Other lengths, and a matrix in the middle, are
+ * answered with false, and the plain kernel runs.
+ */
+} // namespace mrlang_lines
+
+#include <cufftdx.hpp>
+
+namespace mrlang_lines {
+
+#ifndef MRLANG_LINES_SM
+#define MRLANG_LINES_SM 890
+#endif
+
+namespace dx {
+
+constexpr unsigned P = MRLANG_LINES_DX;
+
+template <cufftdx::fft_direction D, unsigned F>
+using FFT1 = decltype(cufftdx::Size<P>() + cufftdx::Precision<float>() + cufftdx::Type<cufftdx::fft_type::c2c>()
+		+ cufftdx::Direction<D>() + cufftdx::FFTsPerBlock<F>() + cufftdx::SM<MRLANG_LINES_SM>() + cufftdx::Block());
+
+using value = typename FFT1<cufftdx::fft_direction::forward, 1>::value_type;
+
+constexpr size_t cmax(size_t a, size_t b) { return (a > b) ? a : b; }
+
+constexpr unsigned tile = (sizeof(cplx) * P * 17 <= MRLANG_LINES_SHARED) ? 16 : ((sizeof(cplx) * P * 9 <= MRLANG_LINES_SHARED) ? 8 : 4);
+constexpr unsigned pitch = tile + 1;
+
+using LF = FFT1<cufftdx::fft_direction::forward, tile>;
+using LI = FFT1<cufftdx::fft_direction::inverse, tile>;
+constexpr size_t lines_smem = cmax(sizeof(cplx) * P * pitch, cmax(LF::shared_memory_size, LI::shared_memory_size));
+
+constexpr unsigned rows_per_block = 2;	/* octet.cu: four and eight measured slower */
+
+using RF = FFT1<cufftdx::fft_direction::forward, rows_per_block>;
+using RI = FFT1<cufftdx::fft_direction::inverse, rows_per_block>;
+constexpr size_t rows_smem = cmax(RF::shared_memory_size, RI::shared_memory_size);
+
+__device__ inline value zero(void) { value z; z.x = 0.f; z.y = 0.f; return z; }
+
+template <class FFT, class Op>
+__global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op op)
+{
+	constexpr unsigned T = tile;
+	constexpr unsigned Q = pitch;
+
+	extern __shared__ __align__(16) unsigned char smem[];
+	value* held = reinterpret_cast<value*>(smem);
+
+	const size_t x0 = (size_t)blockIdx.x * T;
+	const size_t in = x0 + (size_t)blockIdx.y * m.O_in;
+	const size_t out = x0 + (size_t)blockIdx.y * m.O_out;
+	const unsigned tid = threadIdx.x + threadIdx.y * FFT::block_dim.x;
+	const unsigned nthreads = FFT::block_dim.x * FFT::block_dim.y;
+
+	for (unsigned k = tid; k < m.n_in * T; k += nthreads) {
+
+		unsigned c = k % T, j = k / T;
+		cplx v = (x0 + c < m.nx) ? op.load(in + (size_t)j * m.S_in + c) : czero();
+		held[j * Q + c].x = v.x;
+		held[j * Q + c].y = v.y;
+	}
+
+	__syncthreads();
+
+	value r[FFT::storage_size];
+
+#pragma unroll
+	for (unsigned i = 0; i < FFT::storage_size; i++) {
+
+		unsigned e = threadIdx.x + i * FFT::stride;
+		r[i] = ((i < FFT::elements_per_thread) && (e < m.n_in)) ? held[e * Q + threadIdx.y] : zero();
+	}
+
+	__syncthreads();
+	FFT().execute(r, smem);
+	__syncthreads();
+
+#pragma unroll
+	for (unsigned i = 0; i < FFT::elements_per_thread; i++) {
+
+		unsigned e = threadIdx.x + i * FFT::stride;
+
+		if (e < m.n_out)
+			held[e * Q + threadIdx.y] = r[i];
+	}
+
+	__syncthreads();
+
+	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
+
+		unsigned c = k % T, j = k / T;
+
+		if (x0 + c < m.nx) {
+
+			cplx v;
+			v.x = held[j * Q + c].x;
+			v.y = held[j * Q + c].y;
+			op.store(out + (size_t)j * m.S_out + c, v);
+		}
+	}
+}
+
+template <class Op>
+__global__ void __launch_bounds__(RF::max_threads_per_block) inner(cplx* B, size_t rows, size_t nx, Length l, Outer outer, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	const size_t row = (size_t)blockIdx.x * rows_per_block + threadIdx.y;
+	const bool live = row < rows;
+	const cplx* line = B + row * nx;
+	const size_t g0 = live ? natural(outer, row) * P : 0;
+
+	value r[RF::storage_size];
+
+#pragma unroll
+	for (unsigned i = 0; i < RF::storage_size; i++) {
+
+		unsigned e = threadIdx.x + i * RF::stride;
+
+		r[i] = zero();
+
+		if (live && (i < RF::elements_per_thread) && (e < nx)) {
+
+			r[i].x = line[e].x;
+			r[i].y = line[e].y;
+		}
+	}
+
+	RF().execute(r, smem);
+
+#pragma unroll
+	for (unsigned i = 0; i < RF::elements_per_thread; i++) {
+
+		unsigned e = threadIdx.x + i * RF::stride;
+
+		if (live && (e < P)) {
+
+			cplx v;
+			v.x = r[i].x;
+			v.y = r[i].y;
+			v = op.mid(g0 + place(l, e, outer.centred), v);
+			r[i].x = v.x;
+			r[i].y = v.y;
+		}
+	}
+
+	__syncthreads();
+	RI().execute(r, smem);
+
+#pragma unroll
+	for (unsigned i = 0; i < RI::elements_per_thread; i++) {
+
+		unsigned e = threadIdx.x + i * RI::stride;
+
+		if (live && (e < nx)) {
+
+			cplx v;
+			v.x = r[i].x;
+			v.y = r[i].y;
+			B[row * nx + e] = v;
+		}
+	}
+}
+
+} // namespace dx
+
+template <class Op>
+bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
+{
+	if (dx::P != l.P)
+		return false;
+
+	dim3 grid((unsigned)((m.nx + dx::tile - 1) / dx::tile), (unsigned)rows);
+
+	if (fwd)
+		dx::strided<dx::LF, Op><<<grid, dx::LF::block_dim, dx::lines_smem, stream>>>(m, op);
+	else
+		dx::strided<dx::LI, Op><<<grid, dx::LI::block_dim, dx::lines_smem, stream>>>(m, op);
+
+	return true;
+}
+
+template <class Op>
+bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
+{
+	if (dx::P != l.P)
+		return false;
+
+	dx::inner<Op><<<(unsigned)((rows + dx::rows_per_block - 1) / dx::rows_per_block), dx::RF::block_dim, dx::rows_smem, stream>>>(B, rows, nx, l, outer, op);
+	return true;
+}
+
+template <class Op>
+bool pass_mixed(cplx*, size_t, size_t, unsigned, size_t, Length, const Outer&, Op, cudaStream_t)
+{
+	return false;
+}
+
+#else /* mrlang's own transform */
+
 template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
 {
@@ -405,6 +613,8 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	mixed_kernel<Op><<<(unsigned)rows, tune().threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
 	return true;
 }
+
+#endif /* MRLANG_LINES_DX */
 
 /* The scratch volumes of the kernels of this library, kept between calls
  * and grown as needed; mrlang_lines_release frees them. */
