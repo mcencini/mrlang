@@ -1,0 +1,1145 @@
+"""Any PyTorch network as a denoiser of complex MR images, a patch at a time.
+
+The image stays where it is, in host memory for a volume that does not fit the
+card.  Patches of it go to the card, through the network in half precision, and
+back, with the copies of one pass overlapping the arithmetic of another.  From
+what mri2qmap-bartorch's denoiser measured (``src/mri2qmap/denoiser.py``) and
+bartorch's ``Patchwise`` and ``ComplexNet`` (``src/bartorch/learning/_patches.py``,
+``_channels.py``), whose arithmetic this is.  Different here:
+
+- a patch over the edge of the grid is read around the edge: the volume is never
+  rolled, padded or copied, and patches go through page-locked buffers that are
+  reused;
+- complex numbers become channels, and are scaled, on the card;
+- the gradient runs patch by patch too, so that training a network on a volume
+  takes the memory of one pass;
+- group norms are fused in any network (``_networks.fused``).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import dataclasses
+import itertools
+import math
+import time
+from collections.abc import Sequence
+
+import torch
+import torch.autograd.forward_ad as fwAD
+from torch import nn
+from torch.autograd.function import once_differentiable
+
+from . import _networks, _stream
+
+__all__ = ["Denoiser"]
+
+_TINY = 1e-12  # so that an image of zeros is not divided by zero
+_SCALES = ("peak", "whiten", None)
+#: "auto" goes no further: docs/design/denoisers.md has what was measured.
+_MOST_AT_ONCE = 16
+#: A CUDA graph with no more memory than this is kept between calls.
+_KEPT = 64 << 20
+#: What "auto" may take for speed, about what is there on any card: beyond it, only
+#: what one plain pass needs.
+_COMFORTABLE = 256 << 20
+_POOL = 20 << 20
+#: Passes that pay for recording one that is not.
+_WORTH_RECORDING = 8
+
+
+def _precision(dtype, device: torch.device) -> torch.dtype | None:
+    if dtype != "auto":
+        return dtype
+    if device.type != "cuda":
+        return None
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+class _Grid:
+    """Where the patches of an image are: they tile it from a shifted corner, and
+    continue at the opposite edge."""
+
+    def __init__(self, extent: Sequence[int], patch: Sequence[int], offset) -> None:
+        self.extent, self.patch = tuple(extent), tuple(patch)
+        axes = []
+        for n, p, o in zip(extent, patch, offset, strict=True):
+            axis = []
+            for start in range(0, n, p):
+                fresh = min(p, n - start)  # the rest was in the first patch already
+                axis.append((self._pieces(n, min(p, n), start - o), fresh))
+            axes.append(axis)
+        self.places = list(itertools.product(*axes))
+
+    @staticmethod
+    def _pieces(n: int, count: int, start: int) -> list[tuple[slice, slice]]:
+        """``count`` entries from ``start`` on, around the edge: slices of the
+        image and of the patch."""
+        start %= n
+        first = min(count, n - start)
+        out = [(slice(start, start + first), slice(0, first))]
+        if first < count:
+            out.append((slice(0, count - first), slice(first, count)))
+        return out
+
+    @staticmethod
+    def pieces(place):
+        """Pairs of what to index the image and the patch with."""
+        for parts in itertools.product(*(pieces for pieces, _ in place)):
+            image, patch = zip(*parts, strict=True)
+            yield (..., *image), (..., *patch)
+
+    @staticmethod
+    def fresh(place):
+        """The same, only for entries that no earlier patch has made."""
+        kept = []
+        for pieces, fresh in place:
+            axis = []
+            for i, p in pieces:
+                size = min(p.stop, fresh) - p.start
+                if size > 0:
+                    axis.append((slice(i.start, i.start + size), slice(p.start, p.start + size)))  # fmt: skip # noqa: E501
+            kept.append((axis, fresh))
+        return _Grid.pieces(kept)
+
+
+class Denoiser(nn.Module):
+    """``net`` applied to complex images, patch by patch, wherever they are.
+
+    ``D(x)`` or ``D(x, sigma)``, on an image or a stack of them, ``(..., *channel
+    axes, [frames,] *spatial)``.  As a prior: ``mr.priors.ImplicitPrior(D, sigma)``.
+    ``print(D.plan(x))`` says what will run.
+
+    Parameters
+    ----------
+    net
+        Any PyTorch module on real ``(n, channels, [frames,] *patch)``, called as
+        ``net(x)`` or ``net(x, sigma)``, and returning the shape it was given.
+        The channels are the real parts of all channel axes, then the imaginary
+        ones; only the values, if the image is real.  Its weights are used as they
+        are and stay its own: on a card, a network that is in host memory is used
+        through a half-precision copy, brought up to date when the weights change.
+    patch : int or sequence of int, optional
+        Extent of the patches along the spatial axes, 64 by default: what the
+        network was trained on.  None: the whole image at once.
+    spatial : 2 or 3
+        How many trailing axes the network works over.
+    channels : int
+        How many axes in front of those are channels: 1 for a stack of subspace
+        coefficients that are denoised together, 0 to denoise each on its own.
+    frames : bool
+        Whether there is a frame axis between channels and space, which the
+        network takes as its own.  It is not cut.
+    scale : "peak", "whiten", None, or a number
+        What every image is divided by before, and multiplied by after: its
+        largest magnitude, so that ``sigma`` is relative to that, or a number.
+        ``"whiten"`` makes the channels uncorrelated with unit variance instead,
+        for coefficient maps of very different size.
+    device : optional
+        Where the network runs; a card if there is one.
+    dtype : torch.dtype, "auto" or None
+        Of the convolutions.  ``"auto"``: bfloat16 on a card that has it, float16
+        on one that does not, float32 on the CPU.  Norms are always in float32.
+    batch : int or "auto"
+        Patches in one pass.  ``"auto"`` begins with one and takes more where that is
+        a tenth faster and the free memory, less the headroom of ``mr.memory``,
+        allows it.
+    randshift : bool
+        Move the grid of patches by a random offset at every call, so that seams
+        do not stay in one place over the iterations of a solver.
+    seed : int
+        Of those offsets.
+    skip_zero : bool
+        Patches of zeros (outside a mask) do not go through the network and stay
+        zero.
+    fuse : bool
+        Run group and instance norms, and the scale, shift and SiLU that follow
+        them, as one step.
+    recompute : bool, optional
+        Keep only the image for the gradient, and run each patch again for it.  By
+        default where there is more than one pass.  False records everything, which
+        a second derivative or forward mode needs (with ``fuse=False``).
+    graphs : "auto" or bool
+        On a card, record the kernels of a pass once and launch them together after
+        that (a CUDA graph), instead of one by one from Python.  A network that cannot
+        be recorded runs as usual.
+    channels_last : "auto" or bool
+        On a card, store the features of a voxel next to each other.
+
+    What is ``"auto"`` is timed on the first passes over patches of a shape, and the
+    fastest is kept: a card that waits for Python, with small patches or 2-D images,
+    gains much from graphs and more patches, a busy one nothing.
+    """
+
+    def __init__(
+        self,
+        net: nn.Module,
+        patch: int | Sequence[int] | None = 64,
+        *,
+        spatial: int = 3,
+        channels: int = 0,
+        frames: bool = False,
+        scale: str | float | None = "peak",
+        device: str | torch.device | None = None,
+        dtype: torch.dtype | str | None = "auto",
+        batch: int | str = "auto",
+        randshift: bool = True,
+        seed: int = 0,
+        skip_zero: bool = True,
+        fuse: bool = True,
+        recompute: bool | None = None,
+        graphs: bool | str = "auto",
+        channels_last: bool | str = "auto",
+    ) -> None:
+        super().__init__()
+        if spatial not in (1, 2, 3):
+            raise ValueError(f"spatial is 1, 2 or 3, not {spatial}")
+        if isinstance(patch, int):
+            patch = (patch,) * spatial
+        if patch is not None:
+            patch = tuple(int(p) for p in patch)
+            if len(patch) != spatial or min(patch) < 1:
+                raise ValueError(f"patch is {spatial} positive extents, not {patch}")
+        if isinstance(scale, str) and scale not in _SCALES:
+            raise ValueError(f"scale is one of {_SCALES} or a number, not {scale!r}")
+        if batch != "auto" and int(batch) < 1:
+            raise ValueError(f"batch is at least 1, not {batch}")
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.net = net
+        self.patch, self.spatial = patch, int(spatial)
+        self.channels, self.frames = int(channels), bool(frames)
+        self.scale = scale
+        self.device = _stream._device(torch.device(device))
+        self.dtype = _precision(dtype, self.device)
+        self.batch = batch if batch == "auto" else int(batch)
+        self.randshift, self.skip_zero = bool(randshift), bool(skip_zero)
+        self.fuse, self.recompute = bool(fuse), recompute
+        for name, v in (("graphs", graphs), ("channels_last", channels_last)):
+            if v not in ("auto", True, False):
+                raise ValueError(f'{name} is "auto", True or False, not {v!r}')
+        self.graphs, self.channels_last = graphs, channels_last
+        self._generator = torch.Generator().manual_seed(seed)
+        # The network on the card, of what, and whether its channels are last.
+        self._copy: list | None = None
+        self._cost: dict[tuple, int] = {}  # bytes a patch of a shape takes in a pass
+        self._limit: dict[tuple, int] = {}  # patches at once that did fit
+        self._pace: dict[tuple, _Pace] = {}  # how passes of a shape are run
+        self._recorded: tuple | None = None  # CUDA graphs kept between calls
+
+    # --- the network ---------------------------------------------------------------
+
+    def _apply(self, fn, recurse=True):  # .to(), .cuda(), .half(): not of the copy
+        self._copy = self._recorded = None
+        return super()._apply(fn, recurse)
+
+    def __getstate__(self):  # copied or saved without the network on the card
+        state = self.__dict__.copy()
+        state.update(
+            _copy=None, _recorded=None, _pace={}, _generator=self._generator.get_state()
+        )
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        generator = torch.Generator()
+        generator.set_state(state["_generator"])
+        self._generator = generator
+
+    def release(self) -> None:
+        """Give back what is kept on the card between calls: the network's copy, and
+        CUDA graphs."""
+        self._copy = self._recorded = None
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def _on_device(self, training: bool) -> nn.Module:
+        """The network on ``device``: itself where it is there or is trained, or a
+        copy with its convolutions in half precision."""
+        held = [*self.net.parameters(), *self.net.buffers()]
+        away = any(t.device != self.device for t in held)
+        if not away or training:
+            self._copy = None
+            return self.net.to(self.device) if away else self.net
+        now = [(id(t), t._version, t.data_ptr()) for t in held]
+        if self._copy is None or self._copy[1] != (now, self.net.training):
+            self._copy = None  # before there are two
+            try:
+                net = copy.deepcopy(self.net)
+            except RuntimeError:  # tensors PyTorch does not copy: hooks, say
+                return self.net.to(self.device)
+            for m in net.modules():
+                if self.dtype and isinstance(m, nn.modules.conv._ConvNd):
+                    for p in m.parameters(recurse=False):
+                        p.data = p.data.to(self.dtype)
+            net = net.to(self.device).requires_grad_(False)
+            self._copy = [net, (now, self.net.training), False]
+        return self._copy[0]
+
+    def _layout(self):
+        flat = self.spatial + int(self.frames) == 2
+        return torch.channels_last if flat else torch.channels_last_3d
+
+    @contextlib.contextmanager
+    def _as_run(self):
+        """Half precision and fused steps.  Weights are cast where they are used,
+        not kept a second time."""
+        half = self.dtype not in (None, torch.float32)
+        with contextlib.ExitStack() as inside:
+            kind = self.device.type
+            if half:
+                inside.enter_context(torch.autocast(kind, self.dtype, cache_enabled=False))  # fmt: skip # noqa: E501
+            script = isinstance(self.net, torch.jit.ScriptModule)
+            if self.fuse and not script and not hasattr(self.net, "_orig_mod"):
+                inside.enter_context(_networks.fused())
+            yield
+
+    def _pass(self, net, x, scaling, sigma, keywords) -> torch.Tensor:
+        """Patches ``(n, *channel axes, [frames,] *patch)`` through the network."""
+        n, inner = x.shape[0], x.shape[1 + self.channels :]
+        if x.is_complex():
+            planes = torch.stack([x.real, x.imag], 1).reshape(n, -1, *inner)
+        else:
+            planes = x.reshape(n, -1, *inner)
+        planes = scaling.enter(planes)
+        run = net.net if isinstance(net, _Graphed) else net
+        if self._copy is not None and self._copy[2] and run is self._copy[0]:
+            planes = planes.contiguous(memory_format=self._layout())
+        given = (planes,) if sigma is None else (planes, sigma)
+        with self._as_run():
+            made = _networks.computed(net(*given, **keywords))
+        if made.shape != planes.shape:
+            raise ValueError(
+                f"the network returned {tuple(made.shape)} for {tuple(planes.shape)}"
+            )
+        made = scaling.leave(made.float())
+        if x.is_complex():
+            made = made.reshape(n, 2, *x.shape[1:])
+            return torch.complex(made[:, 0], made[:, 1])
+        return made.reshape(x.shape)
+
+    # --- one call --------------------------------------------------------------------
+
+    def forward(self, x: torch.Tensor, sigma=None, **keywords) -> torch.Tensor:
+        """Denoise ``x``: the result has its shape and type and is where it is.
+
+        ``sigma``, the noise level, and other arguments of the network: one for
+        all, or tensors with one entry per image of the stack along their first
+        axis."""
+        return self._call(x, sigma, keywords, None)
+
+    def _call(self, x, sigma, keywords, out) -> torch.Tensor:
+        lead = x.dim() - self.spatial - int(self.frames) - self.channels
+        if lead < 0:
+            raise ValueError(
+                f"the image has {x.dim()} axes, fewer than this denoiser's "
+                f"{self.channels} of channels, {int(self.frames)} of frames and "
+                f"{self.spatial} of space"
+            )
+        if not x.numel():
+            return x.clone()
+        stack = x.shape[:lead]
+        flat = x.reshape(-1, *x.shape[lead:])
+        n = flat.shape[0]
+        if sigma is not None:
+            sigma = torch.as_tensor(sigma, dtype=torch.float32).reshape(-1)
+            if sigma.numel() not in (1, n):
+                raise ValueError(f"{sigma.numel()} noise levels for {n} images")
+            sigma = sigma.expand(n)
+        else:
+            sigma = torch.empty(0)
+        grid = self._grid(flat)
+        job = _Job(self, flat, grid, sigma, keywords)
+
+        weights = [p for p in self.net.parameters() if p.requires_grad]
+        learned = [t for t in keywords.values() if isinstance(t, torch.Tensor) and t.requires_grad]  # fmt: skip # noqa: E501
+        graph = torch.is_grad_enabled() and (
+            x.requires_grad or sigma.requires_grad or bool(weights or learned)
+        )
+        ahead = fwAD._current_level >= 0 and fwAD.unpack_dual(x).tangent is not None
+        again = self.recompute
+        if again is None:
+            again = len(grid.places) * n > 1
+        if not graph and not ahead:
+            into = None if out is None else out.reshape(flat.shape)
+            if into is None or not job.may_overwrite():
+                into = torch.empty_like(flat, memory_format=torch.contiguous_format)
+            with torch.no_grad():
+                job.run(into)
+            made = into
+        elif again and not ahead and not learned:
+            # Moved before they are recorded, so that the gradients fit them.
+            self._on_device(training=True)
+            made = _Patched.apply(job, flat, sigma, *weights)
+        else:
+            made = job.recorded()
+        return made.reshape(*stack, *x.shape[lead:])
+
+    def _grid(self, flat: torch.Tensor) -> _Grid:
+        extent = flat.shape[-self.spatial :]
+        patch = self.patch or extent
+        offset = [0] * self.spatial
+        if self.randshift:
+            offset = [
+                int(torch.randint(p, (), generator=self._generator)) if p < n else 0
+                for p, n in zip(patch, extent, strict=True)
+            ]
+        return _Grid(extent, patch, offset)
+
+    def _steady(self) -> Denoiser:
+        """This denoiser without random shifts."""
+        if not self.randshift:
+            return self
+        other = copy.copy(self)
+        other._copy, other.randshift = self._copy, False
+        return other
+
+    def __copy__(self):
+        other = type(self).__new__(type(self))
+        other.__dict__.update(self.__dict__)
+        return other
+
+    # --- how many patches at once ----------------------------------------------------
+
+    def _at_once(self, shape: tuple) -> int:
+        """Patches of ``shape`` in one pass: 1 until the first has been measured."""
+        most = self._limit.get(shape, _MOST_AT_ONCE)
+        pace = self._pace.get(shape)
+        most = min(most, 1 if pace is None else pace.now.batch)
+        if self.batch != "auto":
+            return min(self.batch, self._limit.get(shape, self.batch))
+        if self.device.type != "cuda":
+            return 1
+        cost = self._each(shape)
+        if not cost:
+            return 1
+        return max(1, min(most, _stream.budget(self.device) // max(cost, 1)))
+
+    def _each(self, shape: tuple, last: bool | None = None) -> int:
+        """Bytes a patch takes in a pass, 0 before one was measured."""
+        if last is None:
+            pace = self._pace.get(shape)
+            last = pace.now.last if pace else self.channels_last is True
+        return self._cost.get((shape, last), 0)
+
+    def _arranged(self, net, last: bool) -> None:
+        """The channels of the copy on the card last, or first."""
+        if self._copy is None or net is not self._copy[0] or self._copy[2] == last:
+            return
+        flat = torch.contiguous_format
+        for t in [*net.parameters(), *net.buffers()]:
+            if t.dim() in (4, 5):
+                t.data = t.data.contiguous(memory_format=self._layout() if last else flat)  # fmt: skip # noqa: E501
+        self._copy[2] = last
+
+    def _launcher(self, net, shape: tuple, patches: int):
+        """``net``, or what launches it from CUDA graphs, for one call."""
+        if self.graphs is True:
+            return _Graphed(net)
+        way = self._pace[shape].now if shape in self._pace else _Way()
+        if not way.graph or not self._worth_recording(shape, way.batch, patches):
+            return net
+        if not self._small(shape, way.batch):
+            return _Graphed(net, way.batch)
+        state = [t.data_ptr() for t in (*net.parameters(), *net.buffers())]
+        now = (id(net), net.training, way, state)
+        if self._recorded is None or self._recorded[0] != now:
+            self._recorded = None  # before there are two
+            self._recorded = now, _Graphed(net, way.batch)
+        return self._recorded[1]
+
+    def _small(self, shape: tuple, batch: int) -> bool:
+        """Whether a graph may stay on the card between calls."""
+        return (self._each(shape) or _KEPT + 1) * batch <= _KEPT
+
+    def _worth_recording(self, shape: tuple, batch: int, patches: int) -> bool:
+        return self._small(shape, batch) or patches >= _WORTH_RECORDING * batch
+
+    def _open(self, shape: tuple, patches: int) -> _Pace:
+        """The pace of passes of ``shape``, in a call with this many patches."""
+        pace = self._pace.get(shape)
+        if pace is None:
+            kinds = []
+            if self.channels_last == "auto" and self._copy is not None:
+                kinds.append("last")
+            if self.graphs == "auto":
+                kinds.append("graph")
+            if self.batch == "auto":
+                kinds.append("batch")
+            pace = self._pace[shape] = _Pace(kinds, self.channels_last is True)
+
+        def possible(way: _Way) -> bool:
+            if way.graph and not self._worth_recording(shape, way.batch, patches):
+                return False
+            if way.batch > min(_MOST_AT_ONCE, self._limit.get(shape, _MOST_AT_ONCE)):
+                return False
+            # Enough passes to time them.
+            if way.batch > 1 and patches < way.batch * (_Pace.LONG if pace.long else 1):
+                return False
+            return takes(way) <= _stream.budget(self.device)
+
+        def takes(way: _Way) -> int:
+            each = self._each(shape, way.last) or self._each(shape, False)
+            # A graph has a pool of its own, in whole blocks (measured on an A40).
+            return int(each * way.batch * (1.25 if way.graph else 1)) + way.graph * _POOL  # fmt: skip # noqa: E501
+
+        pace.possible, pace.takes = possible, takes
+        long = patches >= _Pace.LONG
+        if long or long != pace.long:  # short calls are counted, and timed, together
+            pace.passes, pace._times = 0, []
+        pace.long = long
+        return pace
+
+    @contextlib.contextmanager
+    def _measured(self, shape: tuple, count: int):
+        """Learn what a patch takes in a pass, once per shape and layout."""
+        pace = self._pace.get(shape)
+        last = pace.now.last if pace else self.channels_last is True
+        if self.device.type != "cuda" or (shape, last) in self._cost:
+            yield
+            return
+        before = torch.cuda.memory_allocated(self.device)
+        # The peak is counted from here: there is no other way to read one pass's.
+        torch.cuda.reset_peak_memory_stats(self.device)
+        yield
+        peak = torch.cuda.max_memory_allocated(self.device) - before
+        self._cost[shape, last] = max(peak // count, 1)
+
+    def plan(self, x: torch.Tensor) -> str:
+        """What applying this to ``x`` runs, and where."""
+        lead = x.dim() - self.spatial - int(self.frames) - self.channels
+        extent = x.shape[-self.spatial :]
+        patch = self.patch or extent
+        count = math.prod(-(-n // p) for n, p in zip(extent, patch, strict=True))
+        stack = math.prod(x.shape[:lead])
+        shape = (*x.shape[lead : -self.spatial], *patch)
+        half = str(self.dtype or torch.float32).removeprefix("torch.")
+        apart = x.device.type == "cpu" and self.device.type == "cuda"
+        lines = [
+            f"denoiser: {type(self.net).__name__} on {self.device}, convolutions in {half}",  # noqa: E501
+            f"  {stack} image(s) of {'x'.join(map(str, x.shape[lead:]))} on {x.device}: "  # fmt: skip  # noqa: E501
+            f"{stack * count} patches of {'x'.join(map(str, patch))}"
+            + (", grid shifted at random" if self.randshift and count > 1 else ""),
+        ]
+        cost = self._each(shape)
+        at_once = self._at_once(shape)
+        text = f"  {at_once} patch(es) per pass"
+        pace = self._pace.get(shape)
+        if self.graphs is True or (pace and pace.now.graph):
+            text += ", launched from a CUDA graph"
+        if pace and pace.now.last:
+            text += ", channels last"
+        if self.batch == "auto" and self.device.type == "cuda":
+            text += (
+                " until the first passes are measured"
+                if not cost
+                else f": {_stream._mib(cost)} each, {_stream._mib(_stream.budget(self.device))} to use"  # noqa: E501
+            )
+        lines.append(text)
+        if apart:
+            lines.append("  copies to and from the card overlap the passes")
+        if self.fuse:
+            lines.append("  norms run fused with the scale, shift and SiLU after them")
+        return "\n".join(lines)
+
+    def extra_repr(self) -> str:
+        return (
+            f"patch={self.patch}, spatial={self.spatial}, channels={self.channels}, "
+            f"frames={self.frames}, scale={self.scale!r}, device={self.device}, "
+            f"dtype={self.dtype}, batch={self.batch}, randshift={self.randshift}"
+        )
+
+
+# --- bringing images to order one --------------------------------------------------
+
+
+class _Scaling:
+    """What the channels of every image are divided by, one number or a matrix."""
+
+    def __init__(self, how, flat: torch.Tensor, channels: int) -> None:
+        self.matrix = None
+        flat = flat.detach()
+        n = flat.shape[0]
+        if how == "whiten":
+            self._whiten(flat, channels)
+        elif how == "peak":
+            peak = torch.stack([torch.linalg.vector_norm(v, math.inf) for v in flat])
+            self.scale = peak.float().clamp_min(_TINY)
+        else:
+            value = 1.0 if how is None else how
+            self.scale = torch.as_tensor(value, dtype=torch.float32).expand(n)
+
+    def _whiten(self, flat, channels: int) -> None:
+        """bartorch's ``ComplexNet(normalize="whiten")``, a slab at a time."""
+        n, count = flat.shape[0], 0
+        axes = 1 + channels
+        c = math.prod(flat.shape[1:axes]) * (2 if flat.is_complex() else 1)
+        total = torch.zeros(n, c, dtype=torch.float64)
+        square = torch.zeros(n, c, c, dtype=torch.float64)
+        for part in flat.split(max(1, (1 << 20) * flat.shape[axes] // max(flat[0].numel(), 1)), axes):  # fmt: skip # noqa: E501
+            planes = part.reshape(n, -1, math.prod(part.shape[axes:]))
+            if part.is_complex():
+                planes = torch.cat([planes.real, planes.imag], 1)
+            total += planes.double().sum(-1).cpu()
+            square += (planes.double() @ planes.double().mT).cpu()
+            count += planes.shape[-1]
+        self.mean = (total / count).float()
+        spread = square / count - (total[..., None] / count) * (total[:, None] / count)
+        values, V = torch.linalg.eigh(spread)
+        least = _TINY * values.amax(-1, keepdim=True).clamp_min(_TINY)
+        values = values.clamp_min(least)
+        self.matrix = (V * values.rsqrt()[:, None] @ V.mT).float()
+        self.inverse = (V * values.sqrt()[:, None] @ V.mT).float()
+
+    def of(self, which: Sequence[int], device) -> _Scaling:
+        """For the patches of the images ``which``, on ``device``."""
+        other = object.__new__(_Scaling)
+        at = torch.as_tensor(which)
+        for name, value in vars(self).items():
+            if value is not None:
+                value = value[at.to(value.device)].to(device)
+            setattr(other, name, value)
+        return other
+
+    @staticmethod
+    def _mix(matrix, planes):
+        n, c = planes.shape[:2]
+        return (matrix @ planes.reshape(n, c, -1)).reshape(planes.shape)
+
+    def _wide(self, v, planes):
+        return v.reshape(*v.shape, *(1,) * (planes.dim() - v.dim()))
+
+    def enter(self, planes):
+        if self.matrix is None:
+            return planes / self._wide(self.scale, planes)
+        return self._mix(self.matrix, planes - self._wide(self.mean, planes))
+
+    def leave(self, planes):
+        if self.matrix is None:
+            return planes * self._wide(self.scale, planes)
+        return self._mix(self.inverse, planes) + self._wide(self.mean, planes)
+
+
+# --- the passes ---------------------------------------------------------------------
+
+
+class _Job:
+    """One call: images ``(n, ...)`` and the patches to take from them."""
+
+    def __init__(self, owner: Denoiser, flat, grid: _Grid, sigma, keywords) -> None:
+        self.owner, self.grid, self.keywords = owner, grid, keywords
+        self.n = flat.shape[0]
+        self.scaling = _Scaling(owner.scale, flat, owner.channels)
+        self.flat, self.sigma = flat, sigma
+        patch = grid.patch
+        self.shape = (*flat.shape[1 : -len(patch)], *patch)
+        self.type = torch.complex64 if flat.is_complex() else torch.float32
+        self.units = [(i, place) for place in grid.places for i in range(self.n)]
+
+    def may_overwrite(self) -> bool:
+        """Whether no patch reads what another has written."""
+        return all(n % p == 0 for n, p in zip(self.grid.extent, self.grid.patch, strict=True))  # fmt: skip # noqa: E501
+
+    def random(self) -> bool:
+        """Whether the network draws random numbers."""
+        kinds = nn.modules.dropout._DropoutNd
+        return any(isinstance(m, kinds) and m.training for m in self.owner.net.modules())  # fmt: skip # noqa: E501
+
+    # What one pass is given besides the patches.
+    def _arguments(self, which: Sequence[int], sigma):
+        device = self.owner.device
+        at = torch.as_tensor(which)
+
+        def pick(v):
+            if not isinstance(v, torch.Tensor):
+                return v
+            if v.dim() and v.shape[0] == self.n:
+                v = v[at.to(v.device)]
+            return v.to(device)
+
+        level = None if not sigma.numel() else pick(sigma)
+        return level, {k: pick(v) for k, v in self.keywords.items()}
+
+    def _through(self, net, patches, which, sigma):
+        level, keywords = self._arguments(which, sigma)
+        scaling = self.scaling.of(which, self.owner.device)
+        return self.owner._pass(net, patches, scaling, level, keywords)
+
+    def _take(self, flat, unit, into) -> None:
+        i, place = unit
+        if any(p > n for n, p in zip(self.grid.extent, self.grid.patch, strict=True)):
+            into.zero_()
+        for image, patch in self.grid.pieces(place):
+            into[patch] = flat[i][image]
+
+    def _put(self, unit, made, out) -> None:
+        i, place = unit
+        for image, patch in self.grid.fresh(place):
+            out[i][image] = made[patch]
+
+    def _clear(self, unit, out) -> None:
+        for image, _ in self.grid.fresh(unit[1]):
+            out[unit[0]][image] = 0
+
+    def _net(self, left: int):
+        """The network for passes without derivatives, with ``left`` patches to go."""
+        owner = self.owner
+        net = owner._on_device(training=False)
+        if owner.device.type != "cuda":
+            return net
+        if self.pace is None:
+            owner._arranged(net, owner.channels_last is True)
+        else:
+            owner._arranged(net, self.pace.now.last)
+        if self.random():  # numbers from a recorded generator are its own
+            return net
+        return owner._launcher(net, self.shape, left)
+
+    def run(self, out: torch.Tensor) -> None:
+        """All patches, without recording anything.  ``out`` may be the images."""
+        owner = self.owner
+        self.pace = None
+        cuda = owner.device.type == "cuda"
+        if cuda and not self.random():
+            owner._on_device(training=False)
+            self.pace = owner._open(self.shape, len(self.units))
+        net = self._net(len(self.units))
+        if self.flat.device.type == "cpu" and cuda:
+            self._streamed(net, out)
+        else:
+            self._in_place(net, out)
+        # The network's activations stay with PyTorch otherwise, while the encoding
+        # that runs next needs the card (mri2qmap denoiser.py).  Little is not worth
+        # the wait.
+        if cuda and not owner._small(self.shape, owner._at_once(self.shape)):
+            torch.cuda.empty_cache()
+
+    def _in_place(self, net, out: torch.Tensor) -> None:
+        """Images where the network is."""
+        owner = self.owner
+        todo = self._full(out)
+        at = 0
+        while at < len(todo):
+            units = todo[at : at + owner._at_once(self.shape)]
+            if self.pace:
+                self.pace.start(owner.device)
+            for unit, part in self._attempt(net, units):
+                self._put(unit, part, out)
+            at += len(units)
+            if self.pace and self.pace.stop(owner.device, len(units), net):
+                net = self._net(len(todo) - at)
+
+    def _full(self, out=None) -> list:
+        """The units whose patches are not all zero; ``out`` is cleared at the rest."""
+        if not self.owner.skip_zero:
+            return self.units
+        some = []
+        for i, place in self.units:
+            parts = [self.flat[i][image].any() for image, _ in self.grid.pieces(place)]
+            some.append(torch.stack(parts).any())
+        kept = []
+        for unit, full in zip(self.units, torch.stack(some).tolist(), strict=True):
+            if full:
+                kept.append(unit)
+            elif out is not None:
+                self._clear(unit, out)
+        return kept
+
+    def _gather(self, units, device) -> torch.Tensor:
+        x = torch.empty(len(units), *self.shape, dtype=self.type, device=self.flat.device)  # fmt: skip # noqa: E501
+        for unit, into in zip(units, x, strict=True):
+            self._take(self.flat, unit, into)
+        return x.to(device)
+
+    def _attempt(self, net, units):
+        """One pass, or two halves of it where the card is too full."""
+        which = [i for i, _ in units]
+        try:
+            with self.owner._measured(self.shape, len(units)):
+                x = self._gather(units, self.owner.device)
+                return list(zip(units, self._through(net, x, which, self.sigma), strict=True))  # fmt: skip # noqa: E501
+        except torch.OutOfMemoryError as error:
+            if len(units) == 1:
+                raise torch.OutOfMemoryError(self._advice()) from error
+        torch.cuda.empty_cache()
+        half = len(units) // 2
+        self.owner._limit[self.shape] = half
+        return self._attempt(net, units[:half]) + self._attempt(net, units[half:])
+
+    def _advice(self) -> str:
+        patch = "x".join(map(str, self.grid.patch))
+        return (
+            f"one patch of {patch} does not fit through the network on "
+            f"{self.owner.device}; a smaller patch would"
+        )
+
+    def _streamed(self, net, out: torch.Tensor) -> None:
+        """Images in host memory, the network on a card, two passes in flight.
+
+        While one runs, the next is gathered into page-locked memory and copied up
+        on a stream of its own, and the one before is put in its place.  Everything
+        goes through two buffers each way.  (bartorch ``Patchwise._overlapped``.)
+        """
+        owner, device = self.owner, self.owner.device
+        units = iter(self.units)
+        compute = torch.cuda.current_stream(device)
+        copies = torch.cuda.Stream(device)
+        slots: list[dict] = [{}, {}]
+        turn, size = 0, 0
+
+        def settle(slot) -> None:
+            """Wait for the pass of a slot, and put its patches in their places."""
+            if slot.get("units"):
+                slot["done"].synchronize()
+                for unit, made in zip(slot["units"], slot["down"], strict=False):
+                    self._put(unit, made, out)
+                slot["units"] = []
+
+        def fill(up) -> list:
+            taken: list = []
+            for unit in units:
+                into = up[len(taken)]
+                self._take(self.flat, unit, into)
+                if owner.skip_zero and not bool(into.any()):  # fmt: skip # noqa: E501
+                    self._clear(unit, out)
+                    continue
+                taken.append(unit)
+                if len(taken) == len(up):
+                    break
+            return taken
+
+        while True:
+            slot = slots[turn % 2]
+            settle(slot)
+            wanted = owner._at_once(self.shape)
+            if wanted != size:  # after the first pass, usually
+                for s in slots:
+                    settle(s)
+                compute.synchronize()
+                size = wanted
+                for s in slots:
+                    s.clear()
+                    for name in ("up", "down"):
+                        s[name] = torch.empty(size, *self.shape, dtype=self.type, pin_memory=True)  # fmt: skip # noqa: E501
+                    s["card"] = torch.empty(size, *self.shape, dtype=self.type, device=device)  # fmt: skip # noqa: E501
+                # Memory PyTorch hands out may still be in use by work queued before.
+                copies.wait_stream(compute)
+                slot = slots[turn % 2]
+            taken = fill(slot["up"])
+            if not taken:
+                break
+            count = len(taken)
+            with torch.cuda.stream(copies):
+                if "done" in slot:
+                    copies.wait_event(slot["done"])
+                slot["card"][:count].copy_(slot["up"][:count], non_blocking=True)
+            compute.wait_stream(copies)
+            made = None
+            if self.pace:
+                self.pace.start(device)
+            try:
+                with owner._measured(self.shape, count):
+                    made = self._through(net, slot["card"][:count], [i for i, _ in taken], self.sigma)  # fmt: skip # noqa: E501
+            except torch.OutOfMemoryError as error:
+                if count == 1:
+                    raise torch.OutOfMemoryError(self._advice()) from error
+            if made is None:  # in parts, and smaller passes from here on
+                compute.synchronize()
+                for unit, part in self._attempt(net, taken):
+                    self._put(unit, part, out)
+            else:
+                slot["down"][:count].copy_(made, non_blocking=True)
+                slot["done"] = compute.record_event()
+                slot["units"] = taken
+            del made
+            turn += 1
+            if self.pace and self.pace.stop(device, count, net):
+                compute.synchronize()  # nothing in flight uses what is dropped
+                net = self._net(len(self.units))
+        for slot in slots:
+            settle(slot)
+
+    # --- with derivatives -------------------------------------------------------------
+
+    def recorded(self) -> torch.Tensor:
+        """All patches, with everything recorded for the derivatives."""
+        net = self.owner._on_device(training=True)
+        home, whole = self.flat.device, self.flat.shape
+        places, parts = [], []
+        for i, place in self._full():
+            pieces = list(self.grid.pieces(place))
+            x = _Assembled.apply(
+                (1, *self.shape),
+                [(0, *patch) for _, patch in pieces],
+                self.type,
+                home,
+                *(self.flat[(i, *image)] for image, _ in pieces),
+            )
+            made = self._through(net, x.to(self.owner.device), [i], self.sigma)[0]
+            for image, patch in self.grid.fresh(place):
+                places.append((i, *image))
+                parts.append(made[patch].to(home, self.type))
+        return _Assembled.apply(whole, places, self.type, home, *parts).to(self.flat.dtype)  # fmt: skip # noqa: E501
+
+    def pull(self, g: torch.Tensor, flat, sigma, weights, needs):
+        """The gradients for ``g``: every patch runs again, and back."""
+        owner = self.owner
+        self.flat = flat
+        net, device = owner._on_device(training=True), owner.device
+        dx = torch.zeros_like(flat) if needs[0] else None
+        dsigma = torch.zeros_like(sigma) if needs[1] else None
+        totals: list = [None] * len(weights)
+        for unit in self._full():
+            x = self._gather([unit], device).requires_grad_(needs[0])
+            level = sigma.detach().requires_grad_(needs[1])
+            wrt = [x] * needs[0] + [level] * needs[1] + list(weights)
+            back = torch.zeros(self.shape, dtype=self.type, device=g.device)
+            for image, patch in self.grid.fresh(unit[1]):
+                back[patch] = g[unit[0]][image].to(self.type)
+            with torch.enable_grad():
+                made = self._through(net, x, [unit[0]], level)
+            if not made.requires_grad:
+                continue
+            # As it ran: a network may run parts of itself again (checkpoints).
+            with owner._as_run():
+                parts = torch.autograd.grad(
+                    made, wrt, back[None].to(device), allow_unused=True
+                )
+            parts = list(parts)
+            if needs[0]:
+                part = parts.pop(0)
+                if part is not None:
+                    part = part[0].to(dx.device)
+                    for image, patch in self.grid.pieces(unit[1]):
+                        dx[unit[0]][image] += part[patch]
+            if needs[1]:
+                part = parts.pop(0)
+                if part is not None:
+                    dsigma += part.to(dsigma.device)
+            for i, part in enumerate(parts):
+                if part is not None:
+                    totals[i] = part if totals[i] is None else totals[i].add_(part)
+        return dx, dsigma, totals
+
+
+@dataclasses.dataclass(frozen=True)
+class _Way:
+    """How passes are run: patches in one, from a CUDA graph, channels last."""
+
+    batch: int = 1
+    graph: bool = False
+    last: bool = False
+
+
+class _Pace:
+    """Finds how to run passes over patches of one shape, by timing the passes that
+    are needed anyway: one change at a time, kept if it was worth its memory.
+
+    Low memory comes first: what takes more must be clearly faster and stay below
+    _COMFORTABLE, and what takes less may be a little slower."""
+
+    LONG = 6  # passes in a call from which they are timed together, as they overlap
+    SETTLE = 2  # passes before a clock starts: kernels load, libraries set up
+    #: How many times as fast a change must be that takes less memory, the same or more.
+    LESS, SAME, MORE = 0.95, 1.02, 1.1
+
+    def __init__(self, kinds: Sequence[str], last: bool = False) -> None:
+        self.kinds = list(kinds)
+        self.now = self.best = _Way(last=last)
+        self.rate = None  # patches per second, the best way
+        self.long, self.possible = False, lambda way: True
+        self.takes = lambda way: 0  # bytes on the card
+        self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
+
+    # Only the clock touches the card, and only until the best way is known.
+    @staticmethod
+    def _clock(device) -> float:
+        torch.cuda.current_stream(device).synchronize()
+        return time.perf_counter()
+
+    def start(self, device) -> None:
+        if self.kinds and not self.long and self.passes >= self.SETTLE:
+            self._since = self._clock(device)
+
+    def stop(self, device, patches: int, net=None) -> bool:
+        """After a pass: true if the next is to be run in another way."""
+        if not self.kinds:
+            return False
+        if isinstance(net, _Graphed) and net.failed:
+            return self._judge(0.0)
+        if patches != self.now.batch:
+            # The last ones of a call, or too little memory.
+            self.passes = 0 if self.long else self.passes
+            return False
+        self.passes += 1
+        if self.long:
+            if self.passes == self.SETTLE:
+                self._since = self._clock(device)
+            if self.passes < self.LONG:
+                return False
+            took = self._clock(device) - self._since
+            return self._judge((self.LONG - self.SETTLE) * patches / took)
+        if self.passes > self.SETTLE:
+            self._times.append(self._clock(device) - self._since)
+        if len(self._times) < 3:
+            return False
+        return self._judge(patches / min(self._times))
+
+    def _needed(self) -> float:
+        """How many times as fast as the best the way that was tried must be."""
+        now, best = self.takes(self.now), self.takes(self.best)
+        if now < 0.95 * best:
+            return self.LESS
+        return self.SAME if now <= 1.05 * best else self.MORE
+
+    def _judge(self, rate: float) -> bool:
+        """What was tried ran at ``rate``: keep it or not, and try the next."""
+        was = self.now
+        if self.rate is None:
+            self.best, self.rate = self.now, rate
+        elif rate > self._needed() * self.rate:
+            self.best, self.rate = self.now, rate
+            if self.kinds[0] != "batch":
+                self.kinds.pop(0)
+        else:
+            self.kinds.pop(0)
+        while self.kinds:
+            change = {
+                "last": {"last": True},
+                "graph": {"graph": True},
+                "batch": {"batch": 2 * self.best.batch},
+            }[self.kinds[0]]
+            self.now = dataclasses.replace(self.best, **change)
+            most = max(_COMFORTABLE, self.takes(self.best))
+            if self.takes(self.now) <= most and self.possible(self.now):
+                break
+            self.kinds.pop(0)
+        else:
+            self.now = self.best
+        self.passes, self._times = 0, []
+        return self.now != was
+
+
+class _Graphed:
+    """The network launched from a CUDA graph for every shape of input.  One holds
+    the activations of a pass.  (mri2qmap ``denoiser.py``, ``_Graphed``.)"""
+
+    def __init__(self, net, size: int | None = None) -> None:
+        """``size``: patches in a pass that is recorded, the first time it is seen.
+        None: any, the second time."""
+        self.net, self.seen = net, {}
+        self.size, self.failed = size, False
+
+    def __call__(self, *inputs, **keywords):
+        given = [*inputs, *keywords.values()]
+        if self.failed or not all(isinstance(t, torch.Tensor) for t in given):
+            return self.net(*inputs, **keywords)
+        if self.size not in (None, inputs[0].shape[0]):
+            return self.net(*inputs, **keywords)
+        key = tuple((t.shape, t.stride(), t.dtype) for t in given)
+        key = (*key, *keywords)
+        if key not in self.seen:  # libraries set themselves up in the first pass
+            self.seen[key] = None
+            if self.size is None:
+                return self.net(*inputs, **keywords)
+        if self.seen[key] is None:
+            self.seen[key] = self._record(given, len(inputs), keywords)
+            if self.failed:
+                return self.net(*inputs, **keywords)
+        graph, held, out = self.seen[key]
+        for into, t in zip(held, given, strict=True):
+            into.copy_(t)
+        graph.replay()
+        return out  # overwritten by the next pass, after it was copied
+
+    def _record(self, given, count: int, keywords):
+        """Some networks cannot be: those that copy from the host, or whose next step
+        depends on a value."""
+        held = [t.clone() for t in given]
+        stream = torch.cuda.current_stream(held[0].device)
+        try:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+                names = dict(zip(keywords, held[count:], strict=True))
+                out = _networks.computed(self.net(*held[:count], **names))
+        except RuntimeError as error:
+            torch.cuda.set_stream(stream)
+            if isinstance(error, torch.OutOfMemoryError) and self.size is None:
+                raise
+            self.failed = True
+            return None
+        return graph, held, out
+
+
+class _Assembled(torch.autograd.Function):
+    """Zeros of ``shape`` with the parts written at their places, which do not overlap.
+
+    Writing them into slices one by one would record a step for each, whose
+    gradient copies the whole array.  Those steps also add to a table of PyTorch's
+    engine that its thread for another device may be reading: now and then
+    ``RuntimeError: unordered_map::at`` (PyTorch 2.14.1, functions/tensor.cpp,
+    ``CopySlices::update_exec_info``; bench/autograd_map_at.py)."""
+
+    @staticmethod
+    def forward(shape, places, dtype, device, *parts):
+        out = torch.zeros(shape, dtype=dtype, device=device)
+        for place, part in zip(places, parts, strict=True):
+            out[place] = part
+        return out
+
+    @staticmethod
+    def setup_context(ctx, given, _out):  # apart, as torch.func asks
+        ctx.made = given[:4]
+
+    @staticmethod
+    def backward(ctx, g):
+        needs = ctx.needs_input_grad[4:]
+        places = ctx.made[1]
+        parts = (g[p] if n else None for p, n in zip(places, needs, strict=True))
+        return None, None, None, None, *parts
+
+    @staticmethod
+    def jvp(ctx, _shape, _places, _dtype, _device, *tangents):
+        shape, places, dtype, device = ctx.made
+        some = [(p, t) for p, t in zip(places, tangents, strict=True) if t is not None]
+        return _Assembled.apply(shape, [p for p, _ in some], dtype, device, *(t for _, t in some))  # fmt: skip # noqa: E501
+
+
+class _Patched(torch.autograd.Function):
+    """All patches of a call.  Only the images are kept for the gradient, which
+    runs the network again on one patch after another (checkpointing)."""
+
+    @staticmethod
+    def forward(ctx, job: _Job, flat, sigma, *weights):
+        ctx.cpu = torch.get_rng_state()  # dropout is the same the second time
+        cuda = job.owner.device.type == "cuda"
+        ctx.cuda = torch.cuda.get_rng_state(job.owner.device) if cuda else None
+        ctx.save_for_backward(flat, sigma, *weights)
+        ctx.job = job
+        job.flat, job.sigma = flat, sigma
+        batch = job.owner.batch
+        if job.random():  # then the patches must meet the same numbers again
+            job.owner.batch = 1
+        try:
+            out = torch.empty_like(flat, memory_format=torch.contiguous_format)
+            job.run(out)
+        finally:
+            job.owner.batch = batch
+        job.flat = job.sigma = None
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        flat, sigma, *weights = ctx.saved_tensors
+        device = ctx.job.owner.device
+        cuda = [device] if ctx.cuda is not None else []
+        with torch.random.fork_rng(devices=cuda):
+            torch.set_rng_state(ctx.cpu)
+            if cuda:
+                torch.cuda.set_rng_state(ctx.cuda, device)
+            needs = [bool(v) for v in ctx.needs_input_grad[1:3]]
+            dx, dsigma, totals = ctx.job.pull(g, flat, sigma, weights, needs)
+        ctx.job.flat = None
+        return None, dx, dsigma, *totals

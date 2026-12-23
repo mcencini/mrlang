@@ -1,12 +1,13 @@
 """Build the hand-written modules: the locally-low-rank prior
 (runtime/low_rank.h), wavelets of any size (runtime/wavelet.h), the solvers
-(runtime/solvers.h), simulations backwards (runtime/epg_adjoint.h), exchanging
-pools (runtime/pools.h), sampled pulses (runtime/pulse.h), gradient design
-(runtime/design) and the calls from Python (runtime/python).  Each is one
-small library per CPU instruction level and, with NVCC set to NVIDIA's
-compiler, one for CUDA; gradient design and the calls run on the host only.
-The calls are an extension in the stable ABI of Python 3.10, so any Python from
-there on builds it for all.
+(runtime/solvers.h), steps of denoising networks and learned potentials
+(runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
+backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
+pulses (runtime/pulse.h), gradient design (runtime/design) and the calls from
+Python (runtime/python).  Each is one small library per CPU instruction level
+and, with NVCC set to NVIDIA's compiler, one for CUDA; gradient design and the
+calls run on the host only.  The calls are an extension in the stable ABI of
+Python 3.10, so any Python from there on builds it for all.
 
     python tools/build_modules.py [--target TARGET] [--only NAME ...] [output directory]
 
@@ -39,6 +40,7 @@ MODULES = (
     "call",
     "design",
     "low_rank",
+    "networks",
     "solvers",
     "solvers64",
     "wavelet",

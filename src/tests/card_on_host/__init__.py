@@ -19,8 +19,9 @@ def build(name: str, out: pathlib.Path):
 
 
 def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
-    """``runtime/cuda/{name}.cu`` with everything it exports."""
-    text = (RUNTIME / "cuda" / f"{name}.cu").read_text()
+    """``runtime/cuda/{name}.cu``, or a header there, with everything it exports."""
+    file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
+    text = file.read_text()
     text, launches = re.subn(
         r"(k_\w+(?:<[^;]*?>)?)<<<(.*?)>>>\((.*?)\);",
         r"launch(\2, [&] { \1(\3); });",
