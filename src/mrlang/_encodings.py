@@ -11,7 +11,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, Coils, LinearOperator, Mix, Sampling
+from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, Sampling
 from ._nufft import NUFFT
 from ._sampled import Sampled
 
@@ -185,6 +185,65 @@ def Sense(  # noqa: N802
     return A if mask is None else Sampling(mask, A.oshape) @ A
 
 
+def _items_normal(transforms, maps, count, spatial, storage):
+    """One normal operator for all the items of a non-Cartesian scan without
+    a basis, or None where their own normals are not plain frequency sets.
+
+    Each item has its function; the sets are the same for all of them, so a
+    set is one kernel over (coils, items, *spatial) with the functions side
+    by side, and the coils are looped once for all the items (bartorch keeps
+    a kernel per item under one coil loop, ``_item_vector`` in
+    src/bartorch/linop/_sense.py and ``slab_normal`` in src/csrc/ops/sense.c).
+    """
+    from ._algebra import total
+    from ._nufft import _Ramp
+
+    normals = [T.N for T in transforms]
+    first = getattr(normals[0], "terms", None)
+    if first is None or not getattr(normals[0], "_sets", False):
+        return None
+    if type(normals[0]).__name__ == "_SetWalk":
+        return None  # streamed from the host a set at a time: item by item
+    shape = (maps.shape[0], count, *spatial)
+    axes = tuple(range(2, 2 + len(spatial)))
+    names = [[type(f).__name__ for f in t._factors()] for _, t in first]
+    terms = []
+    for s, (scale, term) in enumerate(first):
+        factors = []
+        ramps: dict = {}
+        for place, f in enumerate(term._factors()):
+            adjoint = type(f).__name__ == "_Adjoint"
+            base = f.op if adjoint else f
+            if type(base) is FFT:
+                new = FFT(shape, axes=axes, centred=base.centered)
+            elif type(base) is _Ramp:
+                # One operator for a ramp and its adjoint: one argument.
+                if id(base) not in ramps:
+                    ramps[id(base)] = _Ramp(base.weights, shape)
+                new = ramps[id(base)]
+            elif type(base) is Diagonal and not adjoint:
+                parts = []
+                for N in normals:
+                    theirs = getattr(N, "terms", None)
+                    if theirs is None or len(theirs) != len(first):
+                        return None
+                    mine = theirs[s][1]._factors()
+                    if [type(g).__name__ for g in mine] != names[s]:
+                        return None
+                    parts.append(mine[place].weights)
+                kept = parts[0].dtype if parts[0].dtype == torch.bfloat16 else None
+                new = Diagonal(torch.stack(parts), shape, storage=kept)
+            else:
+                return None
+            factors.append(new.H if adjoint else new)
+        op = factors[0]
+        for f in factors[1:]:
+            op = op @ f
+        terms.append((scale, op))
+    C = Coils(maps, (count, *spatial), storage=storage)
+    return total([(a, C.H @ op @ C) for a, op in terms])
+
+
 #: Whether a mask over items and frames makes one operator for all the
 #: items (one coil loop, one normal kernel) or an operator per item.  None:
 #: together in 2-D only.  Measured on 4 CPU cores, 5 items, 6 frames, 3
@@ -299,16 +358,27 @@ def _over_axes(
         if count == 1
         else _Block([(1.0, b) for b in blocks], 0, 0, True, True)
     )
+    together = None
     if traj is not None and count > 1:
         from ._nufft import share_the_card
 
         E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
+        if B is None and (
+            len(spatial) < 3 if _ITEMS_TOGETHER is None else _ITEMS_TOGETHER
+        ):
+            # 4 CPU cores, 8 coils, 6 items: 128^2 9.1 ms item by item, 6.5
+            # together (4 kernels for 24); 48^3 179 against 185 ms.
+            transforms = [b._factors()[0] for b in blocks]
+            together = lambda: _items_normal(  # noqa: E731
+                transforms, maps, count, spatial, storage
+            )
     # The image as (items, coefficients, *spatial), and the samples back as
     # (coils, *axes, *samples).
     order = (*items, *kept, *range(n, len(shape)))
     P = Permute(shape, order)
     lead = (count,) if count > 1 else ()
-    E = E @ Reshape((*lead, *inner), P.oshape) @ P
+    lay = Reshape((*lead, *inner), P.oshape) @ P
+    E = E @ lay
     coils, tail = blocks[0].oshape[0], blocks[0].oshape[1 + bool(kept) :]
     laid = (*(sizes[j] for j in items), coils, *(sizes[j] for j in kept), *tail)
     R = Reshape(laid, E.oshape)
@@ -318,7 +388,20 @@ def _over_axes(
     for place, j in enumerate(kept):
         back[j] = len(items) + 1 + place
     out = (len(items), *back, *range(n + 1, len(laid)))
-    return Permute(laid, out) @ R @ E
+    whole = Permute(laid, out) @ R @ E
+    if together is not None:
+        # The samples are only moved after the transforms.  Made when the
+        # normal is first asked for, as the items' functions are.
+        kind = type(whole)
+
+        def normal(self):
+            if "_N" not in self.__dict__:
+                inner = together()
+                self._N = kind.N.fget(self) if inner is None else lay.H @ inner @ lay
+            return self._N
+
+        whole.__class__ = type(kind.__name__, (kind,), {"N": property(normal)})
+    return whole
 
 
 #: How far a stack's kz may lie from a whole position of the image's grid

@@ -2602,3 +2602,32 @@ def test_samples_gathered_and_scattered_by_the_module(device, case, monkeypatch)
     )
     monkeypatch.setattr(Sampled, "_run_compiled", lambda self, x: None)
     assert rel(got[0], S(x)) < 1e-6 and rel(got[1], S.H(y)) < 1e-6
+
+
+@pytest.mark.parametrize("spatial", [(16, 12), (8, 10, 12)])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_non_cartesian_items_share_one_coil_loop(spatial, low_memory, monkeypatch):
+    """Items with a trajectory each and no basis: in the normal a frequency
+    set is one kernel for all the items, their functions side by side, and
+    the coils are looped once (bartorch's kernel per item under one coil
+    loop).  It is the normal the items make one by one."""
+    from mrlang import _encodings
+
+    g = torch.Generator().manual_seed(12)
+    n = len(spatial)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(4, 200, n, generator=g) - 0.5) * torch.tensor(spatial)
+    w = torch.rand(4, 200, generator=g)
+    kw = {"toeplitz": "sets", "low_memory": low_memory}
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", False)
+    each = mr.Sense(maps, traj=traj, weights=w, basis=(None,), **kw)
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", True)
+    E = mr.Sense(maps, traj=traj, weights=w, basis=(None,), **kw)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    assert torch.equal(E(x), each(x))
+    assert "_N" not in E.__dict__  # the functions are made when asked for
+    assert rel(E.N(x), each.N(x)) < 1e-5
+    plan = E.N.plan()
+    assert "not in the kernel catalog" not in plan
+    assert plan.count("[1 fused kernel]") == 2**n
+    assert each.N.plan().count("[1 fused kernel]") == 4 * 2**n

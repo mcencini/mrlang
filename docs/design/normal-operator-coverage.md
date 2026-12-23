@@ -21,7 +21,7 @@ Each extra axis is one of three things.
 
 | Axis is | Cartesian | Non-Cartesian |
 |---|---|---|
-| sampled item by item (cine without a basis, slices) | yes: a mask per item, fused | yes: `basis=(None,)`, a transform and a function per item, one bank of maps |
+| sampled item by item (cine without a basis, slices) | yes: a mask per item, fused | yes: `basis=(None,)`, a transform per item, one bank of maps. In 2-D the normal is one kernel per frequency set for all the items, their functions side by side under one coil loop (CPU, 8 coils, 6 items, 128^2: 9.1 to 6.5 ms, 4 kernels for 24); in 3-D item by item (equal on the CPU at 48^3; not measured on a card) |
 | weighted (soft gating) | yes: a mask with values | yes: `weights=` |
 | compressed by a subspace | yes: matrix per k-space place, never the frames | yes: packed upper triangle per frequency, real for a real basis |
 | several subspaces at once (multitasking) | yes: `basis=(B1, B2)`, contracted together | yes |

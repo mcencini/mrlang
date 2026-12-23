@@ -340,6 +340,14 @@ def catalog() -> list[mr.LinearOperator]:
                 for maps in (None, torch.bfloat16):
                     C = mr.Coils(c(2, *small), small, storage=maps)
                     ops.append(C.H @ Nb @ C)
+                # Items with a function each, side by side under one coil
+                # loop (mrlang._encodings._items_normal).
+                if not transfer.is_complex() and ndim > 1:
+                    Ki = mr.Diagonal(r(2, *small), (2, 2, *small), storage=storage)
+                    Ni = phased(Ki, (2, 2, *small), ndim)
+                    for maps in (None, torch.bfloat16):
+                        Ci = mr.Coils(c(2, *small), (2, *small), storage=maps)
+                        ops.append(Ci.H @ Ni @ Ci)
                 # A stack of stars or spirals decoupled along z: every
                 # slice through the same 2-D function (mr.Sense finds it).
                 if ndim == 2:
