@@ -4,7 +4,8 @@ PyTorch alone, no mrlang.  The gradient of a write into a slice (CopySlices) add
 an entry to `exec_info_`, a table of the call, without a lock
 (torch/csrc/autograd/functions/tensor.cpp, update_exec_info).  Every device has its
 own thread, and the CPU's thread reads the same table for each of its steps
-(engine.cpp, `exec_info_.at(func)`).  A read while the table grows finds nothing.
+(engine.cpp, `exec_info_.at(func)`).  A read while the table grows finds nothing,
+and the error is that one or "... not have been used in the graph".
 
 Here the card writes slices while the CPU works through a long chain; `cat` makes
 the same result without writing into slices.
@@ -12,6 +13,7 @@ the same result without writing into slices.
     python bench/autograd_map_at.py 300
 """
 
+import collections
 import sys
 
 import torch
@@ -36,11 +38,10 @@ def once(way: str, steps: int, pieces: int = 200) -> None:
 print(torch.__version__, torch.cuda.get_device_name())
 rounds = int(sys.argv[1])
 for way in ("slices", "cat"):
-    failed, first = 0, None
+    failed = collections.Counter()
     for i in range(rounds):
         try:
             once(way, 500 + 37 * (i % 100))
         except RuntimeError as error:
-            failed += 1
-            first = first or str(error).splitlines()[0]
-    print(f"{way}: {failed} of {rounds} failed", first or "", flush=True)
+            failed[str(error).splitlines()[0]] += 1
+    print(f"{way}: {failed.total()} of {rounds} failed", dict(failed), flush=True)

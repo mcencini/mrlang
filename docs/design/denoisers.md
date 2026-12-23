@@ -124,7 +124,7 @@ Free memory is a limit, not a target.
 
 ### On an A40
 
-Images at 81463b6, training and single passes at 7199bd0. With 8 GiB as the limit all of
+Images at 81463b6, training at ab03889, single passes at 7199bd0. With 8 GiB as the limit all of
 them take the same time (within 2 %, one within 6 %) and the same memory.
 
 Peak above what was held, and all that PyTorch had taken from the card:
@@ -150,10 +150,10 @@ What a graph holds is in the last column, not in the peak.
 
 | Forward and backward, 128^3, UNet | Time | Peak |
 |---|---|---|
-| fused, patches run again | 343 ms | 480 MiB |
-| fused, recorded | 231 ms | 2697 MiB |
-| not fused, patches run again | 493 ms | 966 MiB |
-| not fused, recorded | 318 ms | 6624 MiB |
+| fused, patches run again | 336 ms | 480 MiB |
+| fused, recorded | 227 ms | 2706 MiB |
+| not fused, patches run again | 490 ms | 966 MiB |
+| not fused, recorded | 319 ms | 6624 MiB |
 
 One pass, from Python and from a graph: UNet 32^3 6.8 and 1.7 ms, 64^3 9.1 and 7.6 ms;
 2-D UNet 256^2 6.6 and 2.0 ms; DRUNet 64^3 28.5 and 28.1 ms. A graph takes about 20 MiB
@@ -172,11 +172,15 @@ more than the pass. For small patches fusing costs time in Python (6.8 against 4
 - `mr.nmapg` runs in Python: each iteration is a network and a normal operator. It
   treats a stack as one problem, and has no forward mode.
 
-- Seen twice in about 20 runs on the card: `RuntimeError: unordered_map::at` from
-  PyTorch 2.14.1's autograd engine, in a gradient with `recompute=False, fuse=False`. None
-  of the compiled steps here ran in that call. The cause is not known. What the test
-  records did not raise it in 3000 rounds without mrlang on an A40
-  (`bench/autograd_map_at.py`).
+- Do not write into slices in anything that is recorded for a gradient; use `_Assembled`
+  or `torch.cat`. In PyTorch 2.14.1 the gradient of such a write adds to a table of the
+  engine without a lock, while the thread of another device may be reading it. With the
+  image on the card and `sigma` on the CPU the gradient stopped now and then with
+  `RuntimeError: unordered_map::at`: 2 of 1200 tests on the A40, and 0 of 3600 since the
+  patches are assembled in one step. PyTorch alone fails too (`bench/autograd_map_at.py`):
+  18 of 300 with slices, 0 of 300 with `cat`. The first of those 18 said that `level` was
+  not used in the graph, which is the other lookup in the same table (`engine.cpp`); it
+  is not known whether any of the rest said `unordered_map::at`.
 
 ## Weights
 
