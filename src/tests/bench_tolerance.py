@@ -128,7 +128,7 @@ def main():
             )
             del A, this
     reference = N(b)
-    del N
+    N = None
     for how in (*SETTINGS, BEST):
         if only in "function":
             took, M, taken = seconds(lambda: normal(how))  # noqa: B023
