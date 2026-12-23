@@ -82,6 +82,10 @@ struct Stage {
  *    of its own: what waited is stored by the stage before (wave
  *    encoding: along the readout, the wave's phase, along the phase
  *    encodes);
+ *  - a transform back in such a chain turns it: from there on every
+ *    transform is a stage, along whatever axes, and the chain may end in
+ *    the crop that undoes its zero-fill (the normal of the wave encoding:
+ *    readout, phase, phase encodes, mask, and the same back);
  *  - a centred zero-fill before the first transform is part of what the
  *    first pass loads, a centred crop after the last of what the last
  *    stores, and multiplications after the crop follow it there.
@@ -97,6 +101,7 @@ struct Lines {
 	int uncrop = -1;            /* the crop after the transform back */
 	State lines = None;
 	bool cropped = false;
+	bool turned = false;        /* stages that go both ways */
 
 	bool absorb(const std::vector<Factor>& all, int at)
 	{
@@ -116,7 +121,7 @@ struct Lines {
 					return true;
 				}
 
-				if (((lines != Forward) && (lines != Inverse)) || (crop >= 0) || (resize >= 0) || (mix >= 0))
+				if (((lines != Forward) && (lines != Inverse)) || (crop >= 0) || ((resize >= 0) && !turned) || (mix >= 0))
 					return false;
 
 				crop = at;
@@ -163,6 +168,20 @@ struct Lines {
 
 				lines = Both;
 				back = at;
+				return true;
+			}
+
+			/* A transform back in a chain of stages, and whatever
+			 * follows it. */
+			if ((lines == Forward) && (f.adjoint || turned)) {
+
+				if ((fill >= 0) || (mix >= 0) || (crop >= 0))
+					return false;
+
+				turned = true;
+				stages.back().after = std::move(waiting);
+				waiting.clear();
+				stages.push_back({ at, {} });
 				return true;
 			}
 

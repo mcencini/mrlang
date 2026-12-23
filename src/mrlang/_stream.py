@@ -61,6 +61,12 @@ HEADROOM = 0.2  # the share of free memory that is never planned for
 #: sets, 8 x 96^3 and 8 x 4 x 64^3) for well under two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
+#: What an operator is taken to need beside its input and output, in arrays of
+#: a solver: the Toeplitz pairs work in one, with a coil map's slots or the
+#: function's beside it.
+OPERATOR_VECTORS = 2
+#: A solver with less state than this leaves PyTorch's free blocks alone.
+KEPT_FROM = 64 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -143,15 +149,22 @@ def _device(device: torch.device) -> torch.device:
 
 
 @contextlib.contextmanager
-def reserve(like: torch.Tensor, vectors: float):
+def reserve(like: torch.Tensor, vectors: float, device=None):
     """Around an iteration: the memory of ``vectors`` arrays like ``like``
     (the iterate, residuals, search directions) is taken out of the budget of
     every operator applied inside, so operators and solver state share one
     budget.  Free memory is read once, at the start, and the plan of each
     operator is made once and kept for the iteration.  The solvers of this
     package do this themselves; a hand-written loop can.  Nested uses add up.
+    ``device``: where they are, if not where ``like`` is.
+
+    When the outermost one ends, blocks that PyTorch keeps free on a card go
+    back to it if they are more than what is free for everybody else: what
+    follows a solve (FFT plans, another library, a denoiser's process) cannot
+    use them.  mri2qmap-bartorch does so after each solve (``_release`` in its
+    recon.py): 2.5 GB, and not slower.
     """
-    device = _device(like.device)
+    device = _device(like.device if device is None else device)
     state = int(vectors * like.numel() * like.element_size())
     outer = _SOLVE.get()
     if outer is not None and outer.device == device:
@@ -163,6 +176,31 @@ def reserve(like: torch.Tensor, vectors: float):
         yield
     finally:
         _SOLVE.reset(token)
+        if outer is None and device.type == "cuda" and state >= KEPT_FROM:
+            idle = torch.cuda.memory_reserved(device)
+            idle -= torch.cuda.memory_allocated(device)
+            if idle > torch.cuda.mem_get_info(device)[0]:
+                torch.cuda.empty_cache()
+
+
+def apart(like: torch.Tensor, vectors: int, device: torch.device, most: int) -> int:
+    """How many of a solver's ``vectors`` arrays like ``like`` stay in host
+    memory while it runs on the card ``device``: none where all of them fit
+    beside OPERATOR_VECTORS more for the operator, else as many as are missing,
+    up to ``most``."""
+    if device.type != "cuda":
+        return 0
+    s, solve = _SETTINGS.get(), _SOLVE.get()
+    inside = solve is not None and solve.device == device
+    free = solve.free if inside else free_memory(device)
+    budget = int(free * (1.0 - s.headroom))
+    if s.budget is not None:
+        budget = min(budget, s.budget)
+    if inside:
+        budget -= solve.state
+    one = max(like.numel() * like.element_size(), 1)
+    missing = (vectors + OPERATOR_VECTORS) * one - budget
+    return min(max(-(-missing // one), 0), most)
 
 
 def release(op: LinearOperator) -> None:
@@ -401,6 +439,13 @@ class Split:
         return max(sizes, default=1)
 
     @functools.cached_property
+    def zero_filled(self) -> bool:
+        """Whether the core is a zero-filled convolution, which on a card
+        the compiler writes as one kernel of line passes."""
+        ops = (f.op if isinstance(f, _Adjoint) else f for f in self.core)
+        return any(getattr(f, "corner", False) for f in ops)
+
+    @functools.cached_property
     def weights(self) -> list[torch.Tensor]:
         """The weights that are sliced with the slab."""
         seen: list[torch.Tensor] = []
@@ -560,6 +605,14 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             budget = _allowed(free, s)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
+    elif _walks(split, device, host, input_on_host):
+        # bartorch's pair kernels take every coil in one call for the same
+        # reason (paired.cu): the volumes held are those of one entry
+        # however many there are, and a unit of the function that is one
+        # call adds into the answer.  A40, 192^3, rank 4, 4 coils, four
+        # units: 115 ms and 2006 MiB whole against 136 ms and 2438 MiB a
+        # coil at a time.
+        slab, why = split.count, _WALKS
     elif each * split.count <= budget and (
         device.type != "cuda" or per * split.count <= WHOLE_UP_TO
     ):
@@ -581,8 +634,11 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         while split.count % slab:
             slab -= 1
     slabs = -(-split.count // slab)
+    working = each * slab
+    if why == _WALKS:
+        working = _line_volumes(split)
     c = Choice(
-        device, slab, slabs, streams, host, input_on_host, each * slab, budget, free,
+        device, slab, slabs, streams, host, input_on_host, working, budget, free,
         s.headroom, why, state,
     )  # fmt: skip
     if solve is not None:
@@ -590,6 +646,36 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     else:
         split.cache[kept_key] = (now, c)
     return c
+
+
+_WALKS = "one line kernel walks the entries itself"
+
+
+def _line_volumes(split: Split) -> int:
+    """Bytes the generated line kernel of a zero-filled convolution keeps
+    between its passes, whatever the number of entries: the volume after
+    the pass along the first axis and, in 3-D, a quarter of the one after
+    the second (lines.cuh, ``slabs()``), as ``_cost.shared`` counts them."""
+    ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
+    fill = next(f for f in ops if getattr(f, "corner", False))
+    small, big = fill.ishape, fill.oshape
+    ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
+    lead = math.prod(big[1 : len(big) - ndim])
+    n, long = small[len(small) - ndim :], big[len(big) - ndim :]
+    held = long[0] * math.prod(n[1:])
+    if ndim == 3:
+        held += long[0] * long[1] * n[2] // 4
+    return 8 * lead * held
+
+
+def _walks(split: Split, device, host, input_on_host: bool) -> bool:
+    """Whether the split's core runs on this card as one generated line
+    kernel, which loops over the entries itself with one entry's volumes."""
+    if device.type != "cuda" or host or input_on_host or not split.zero_filled:
+        return False
+    from . import _runtime
+
+    return _runtime.lines() is not None
 
 
 def _mib(n: int) -> str:

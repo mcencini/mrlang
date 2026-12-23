@@ -129,22 +129,27 @@ int apply(V &v, const System &K, int32_t p, int32_t q, int64_t n, int32_t &rest)
 
 /// The buffers of conjugate gradients, by number.
 enum : int32_t { CG_X = 0, CG_R = 1, CG_P = 2, CG_Q = 3 };
+constexpr int APART = 2;
 
 /// K x = b.  On entry x is the start and r is b; `started` says that x is not
-/// zero.  Stops when the residual falls below `tol` times b, for a positive
-/// `tol`.  Returns the iterations done, or -1 when a host step failed.
+/// zero; as APART, also that x is in host memory, page-locked, where a card's
+/// passes reach it but an operator does not.  (r may be there without a
+/// preconditioner, which would read it: only the passes here touch it.)
+/// Stops when the residual falls below `tol` times b, for a positive `tol`.  Returns the iterations done, or -1 when a host step failed.
 ///
 /// With a preconditioner M the search directions start from z = M r, and the
 /// scalars are <r, z>; the residual that is tested is still r.
 template <class V>
-int64_t cg(V &v, const System &K, int64_t n, bool started, double tol, int64_t iters,
+int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t iters,
            int64_t check) {
   void **buffers = K.normal->buffers;
   void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   int32_t rest;
   auto other = [&] { return rest < 0 ? nullptr : buffers[rest]; };
   if (started) {
-    if (apply(v, K, CG_X, CG_Q, n, rest))
+    if (started == APART)
+      v.combine(false, 1.0, x, p, n); // p is free until the first direction
+    if (apply(v, K, started == APART ? CG_P : CG_X, CG_Q, n, rest))
       return -1;
     v.residual(x, r, q, other(), K.rho, K.lam, n); // size = |r|^2;  r -= K x
   }

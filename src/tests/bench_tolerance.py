@@ -6,12 +6,16 @@ Toeplitz function and a solve, 3-D radial data with a real temporal basis.
         [batch=1]
     python src/tests/bench_tolerance.py cuda case=delics [data=DIR]
     python src/tests/bench_tolerance.py cpu case=delics solve=0
+    python src/tests/bench_tolerance.py cuda case=delics card=8G only=none
 
 ``case=delics`` has the sizes of mri2qmap-bartorch's experiment on Deli-CS (its
 README and prepare logs): 256^3, 6 virtual coils, rank 4, 500 frames of 6 spirals
 of 1678 samples, density weights, and its 34 conjugate gradient steps with
 their penalties.  ``data=DIR`` reads what its ``prepare`` wrote; without it,
 the spirals are those of its synthetic.py.  ``solve=0`` times ``A^H y`` alone.
+``card=8G`` fills a larger card until that much is free, and ``only=vectors``
+puts none, one and two of the solver's vectors in host memory by hand, then all
+that the caller holds too.
 
 Errors are against everything at 1e-6 with an upsampling of 2; the image's is
 that of ``iters`` steps of conjugate gradients with one of the two varied and
@@ -27,7 +31,7 @@ import time
 import mrlang as mr
 import torch
 from card_memory import peak
-from mrlang import _nufft
+from mrlang import _nufft, _stream
 
 given = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
 device = next((a for a in sys.argv[1:] if "=" not in a), "cpu")
@@ -117,6 +121,29 @@ def problem(frames=200):
     return maps, traj, basis, weights, x
 
 
+def held():
+    """MiB of PyTorch's on the card, less what stands in for a smaller one."""
+    return (
+        torch.cuda.memory_allocated() - (0 if taken is None else len(taken))
+    ) / 2**20
+
+
+taken = None
+
+
+def fresh(f):
+    """What the card holds before ``f`` and what it adds, in MiB, where ``f``
+    makes the operator too: plans and fine grids that an operator keeps after a
+    first use are left out by a peak taken around a later one."""
+    if device != "cuda":
+        return ""
+    if "bartorch" in given:
+        import bartorch
+
+        bartorch.empty_cuda_memcache()
+    return f"{held():.0f} + {peak(f)[1]:.0f}"
+
+
 def seconds(f, repeats=3):
     """Best time of ``f``, what it returns, and its peak on the card."""
     best = math.inf
@@ -130,8 +157,7 @@ def seconds(f, repeats=3):
         best = min(best, time.perf_counter() - start)
     note = ""
     if device == "cuda":
-        kept = torch.cuda.memory_allocated() / 2**20
-        note = f"{kept:.0f} + {peak(f)[1]:.0f}"
+        note = f"{held():.0f} + {peak(f)[1]:.0f}"
     return best, out, note
 
 
@@ -149,10 +175,11 @@ def experiment(N, b, diagonal):
     recon.py): 10 steps without a penalty, then 8 rounds of 3 steps that pull
     towards the denoised image.  The denoiser and the dictionary are left out:
     the image itself stands for theirs, which lets every error through."""
-    x = mr.cg(N, b, iters=10, tol=0.0)
+    how = {"tol": 0.0, "device": device}
+    x = mr.cg(N, b, iters=10, **how)
     for level in LEVELS:
         rho = 0.05 * diagonal / level**2
-        x = mr.cg(N, b + rho * x, lam=rho, x0=x, iters=3, tol=0.0)
+        x = mr.cg(N, b + rho * x, lam=rho, x0=x, iters=3, **how)
     return x
 
 
@@ -236,6 +263,21 @@ def main():
         "34 steps of cg, as in the experiment," if delics else f"{iters} steps of cg"
     )
     print(f"{steps} {took:.2f} s, peak {taken} MiB")
+    if only == "vectors":
+        choose = _stream.apart
+        print("| on the host | s | peak MiB | difference |")
+        print("|---" * 4 + "|", flush=True)
+        for apart in (0, 1, 2):
+            _stream.apart = lambda *_, k=apart: k
+            took, x, taken = seconds(lambda: solve(N, b), 2)
+            print(f"| {apart} vectors | {took:.2f} | {taken} | {off(x, exact):.1e} |")
+        _stream.apart = choose
+        b = b.cpu()
+        torch.cuda.empty_cache()
+        exact = exact.cpu()
+        took, x, taken = seconds(lambda: solve(N, b), 2)
+        print(f"| as planned, b too | {took:.2f} | {taken} | {off(x, exact):.1e} |")
+        return
     print("| varies | tolerance, upsampling | s | peak MiB | its error | image's |")
     print("|---" * 6 + "|", flush=True)
     for how in (*SETTINGS, BEST):
@@ -243,26 +285,21 @@ def main():
             A = encoding(how)
             took, this, taken = seconds(lambda: A.H(y))  # noqa: B023
             errors = f"{off(this, b):.1e} | {off(solve(N, this), exact):.1e}"
+            del A
+            taken = fresh(lambda: encoding(how).H(y))  # noqa: B023
             print(
                 f"| A^H y | {how[0]:g}, {how[1]:g} | {took:.3f} | {taken} | {errors} |"
             )
-            del A, this
+            del this
     if only in "A^H y bartorch" and "bartorch" in given:
         A = theirs(maps, traj, basis, weights)
         ours = y.reshape(A.oshape)
         took, this, taken = seconds(lambda: A.adjoint(ours))
         errors = f"{off(this, b):.1e} | {off(solve(N, this), exact):.1e}"
+        del A
+        taken = fresh(lambda: theirs(maps, traj, basis, weights).adjoint(ours))
         print(f"| A^H y | bartorch, defaults | {took:.3f} | {taken} | {errors} |")
-        # Its own normal and conjugate gradients from there: all of it at its defaults.
-        from bartorch import optim
-
-        if not delics:
-            took, x, taken = seconds(
-                lambda: optim.cg_normal(this, A, lam, maxiter=iters), 1
-            )
-            text = f"{took:.3f} | {taken} | | {off(x.to(device), exact):.1e}"
-            print(f"| cg | bartorch, defaults | {text} |", flush=True)
-        del A, this, ours
+        del this, ours
     reference = N(b)
     N = None
     for how in (*SETTINGS, BEST):
@@ -275,5 +312,8 @@ def main():
 
 
 budget = given.get("budget")
+if "card" in given:  # as on a smaller card: the rest of this one is taken
+    left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
+    taken = torch.empty(left, dtype=torch.uint8, device="cuda")
 with mr.memory(budget=budget) if budget else contextlib.nullcontext():
     main()

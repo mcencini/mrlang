@@ -573,9 +573,9 @@ class SmoothPrior(Prior):
     net
         A module with ``energy(x, sigma)``, one value per item of a real ``(n, 2,
         *spatial)``, and, if it can do better than automatic differentiation,
-        ``gradient(x, sigma)``.  Through one that also has ``planes(area, budget)`` and
-        ``roll(sigma, plane, device)`` (WCRR has), a volume goes a few planes at a time,
-        from wherever it is; no more of it than those is on ``device``.
+        ``gradient(x, sigma)``.  Through one that also has ``by_planes`` (WCRR has), a
+        volume goes a few planes at a time, from wherever it is; no more of it than
+        those is on ``device``, also when the network is trained.
     weight, sigma
         Numbers, or scalar tensors to be learned.
     scale
@@ -626,37 +626,21 @@ class SmoothPrior(Prior):
         """Value and gradient, nothing recorded."""
         device = self._on(x)
         flat = x.reshape(-1, *x.shape[-self.spatial :])
-        out = torch.empty_like(flat)
-        total = 0.0
-        with torch.no_grad():
-            for image, into in zip(flat, out, strict=True):
-                if hasattr(self.net, "roll"):
-                    total = total + self._rolled(image, into, device)
-                    continue
-                part = self._enter(image[None].to(device))
-                if hasattr(self.net, "both"):
-                    value, g = self.net.both(part, *self._given())
-                else:
-                    value, g = self._by_autograd(part)
-                total = total + value.sum()
-                into.copy_(self._leave(g, flat)[0])
         weight = plain(self.weight)
+        with torch.no_grad():
+            if hasattr(self.net, "by_planes"):
+                total, out = self._by_planes(flat, device, True, True)
+                total = total.sum()
+            else:
+                out, total = torch.empty_like(flat), 0.0
+                for image, into in zip(flat, out, strict=True):
+                    value, g = self._by_autograd(self._enter(image[None].to(device)))
+                    total = total + value.sum()
+                    into.copy_(self._leave(g, flat)[0])
         return weight * self.scale**2 * total, out.mul_(weight).view(x.shape)
 
-    def _rolled(self, image, into, device):
-        plane, depth = image.shape[1:], image.shape[0]
-        budget = _stream.budget(_stream._device(device))
-        step = self.net.planes(math.prod(plane), budget)
-        roll = self.net.roll(*self._given(), plane, device)
-        total, at = 0.0, 0
-        for start in range(0, depth, step):
-            part = self._enter(image[None, start : start + step].to(device))[0]
-            value, g = roll.push(part, start + step >= depth)
-            total = total + value
-            count = g.shape[1]
-            into[at : at + count] = self._leave(g[None], image)[0]
-            at += count
-        return total
+    def _by_planes(self, flat, device, energy: bool, gradient: bool):
+        return self.net.by_planes(flat, *self._given(), energy, gradient, scale=self.scale, device=device)  # fmt: skip # noqa: E501
 
     def _by_autograd(self, part, create_graph=False):
         with torch.enable_grad():
@@ -666,13 +650,18 @@ class SmoothPrior(Prior):
         return value if create_graph else value.detach(), g
 
     def gradient(self, x: torch.Tensor) -> torch.Tensor:
-        """The gradient at ``x``; differentiable, with the whole volume at once where
-        that is recorded."""
+        """The gradient at ``x``; differentiable."""
         held = [self.weight, self.sigma, *self.net.parameters()]
         if not recorded(x, *held):
             return self._both(x)[1]
         device = self._on(x)
-        flat = x.reshape(-1, *x.shape[-self.spatial :]).to(device)
+        flat = x.reshape(-1, *x.shape[-self.spatial :])
+        if hasattr(self.net, "by_planes"):
+            weight = self.weight
+            if isinstance(weight, torch.Tensor):
+                weight = weight.to(x.device)
+            return (weight * self._by_planes(flat, device, False, True)[1]).view(x.shape)  # fmt: skip # noqa: E501
+        flat = flat.to(device)
         planes = self._enter(flat)
         if hasattr(self.net, "gradient"):
             g = self.net.gradient(planes, *self._given())
@@ -683,8 +672,12 @@ class SmoothPrior(Prior):
     def __call__(self, x):
         if not recorded(x, self.weight, self.sigma, *self.net.parameters()):
             return self._both(x)[0]
-        flat = x.reshape(-1, *x.shape[-self.spatial :]).to(self._on(x))
-        value = self.net.energy(self._enter(flat), *self._given()).sum()
+        device = self._on(x)
+        flat = x.reshape(-1, *x.shape[-self.spatial :])
+        if hasattr(self.net, "by_planes"):
+            value = self._by_planes(flat, device, True, False)[0].sum()
+        else:
+            value = self.net.energy(self._enter(flat.to(device)), *self._given()).sum()
         return self.weight * self.scale**2 * value
 
     def prox(self, v, step):

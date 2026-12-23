@@ -132,6 +132,13 @@ extern "C" void mrlang_lines_middle_marks(void)
 	mrlang_lines::did_mark = false;
 }
 
+/* A kernel that did not run forgets what was asked of it. */
+extern "C" void mrlang_lines_forget(void)
+{
+	mrlang_lines::marks = false;
+	mrlang_lines::awaited = nullptr;
+}
+
 /* Whether it did; then `stream` (a cudaStream_t) waits for that event. */
 extern "C" int mrlang_lines_marked_wait(void* stream)
 {

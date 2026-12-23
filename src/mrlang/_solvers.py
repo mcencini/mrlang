@@ -61,6 +61,7 @@ def cg(
     tol: float = 0.0,
     check: int = 5,
     precond=None,
+    device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """Conjugate gradients for ``(N + lam I) x = b`` with ``N`` Hermitian
     positive semi-definite, typically ``A.N`` and ``b = A.H(y)``.
@@ -75,6 +76,14 @@ def cg(
     changes how fast the solution is reached, not the solution, and gets no
     gradient.  One vector more is held.
 
+    ``device`` is where the solve runs, by default where ``b`` is; the
+    solution returns to where ``b`` is.  With ``b`` in host memory and
+    ``device="cuda"`` only ``x`` and the vectors of the loop are on the card.
+    On a card that is short of memory (see ``mr.memory``) ``x``, and then the
+    residual, stay in page-locked host memory instead, where the card reaches
+    them: each step then moves them across, and the operator never waits for
+    more than that.  The numbers are the same.
+
     The loop is C++ (``runtime/solvers.h``); operators without a compiled form
     are called back in Python.  The result is differentiable in ``b``, in
     ``lam``, and in what ``normal`` depends on (coil maps, a trajectory, ...).
@@ -86,15 +95,18 @@ def cg(
     """
     moves = torch.is_grad_enabled() and _moves(normal)
     given = plain(lam)
-    precond = _precond.bind(precond, (), b)
+    # Bound for where it is applied: the shape alone, no copy of b.
+    like = b if device is None else b.new_empty(1, device=device).expand(b.shape)
+    precond = _precond.bind(precond, (), like)
     settings = {"iters": iters, "tol": tol, "check": check, "precond": precond}
+    settings["device"] = device
     with torch.no_grad():
         x = _cg(normal, b, given, x0, **settings)
     if not torch.is_grad_enabled():
         return x
     # dx = (N + lam)^-1 (db - dN x - dlam x): the residual at the solution
     # carries every dependence, and the solve is applied to its derivative.
-    source = _source(normal, b, x, moves)
+    source = _source(normal, b, x, moves, device)
     if tracked(lam):
         source = source - lam * x
     if not tracked(source):
@@ -136,12 +148,12 @@ def _moves(normal) -> bool:
     return not isinstance(normal, LinearOperator) or live(normal)
 
 
-def _source(normal, b, x, moves: bool) -> torch.Tensor:
+def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:
     """``b``, less what ``normal(x)`` adds to its derivatives at fixed x."""
     if moves:
-        image = normal(x)
+        image = normal(x if device is None else x.to(device))
         if tracked(image):
-            return b - image
+            return b - image.to(b.device)
     return b
 
 
@@ -155,11 +167,28 @@ class _At:
         self.bound.set(self.rho, lam)
 
 
-def _cg(normal, b, lam, x0, iters, tol, check, precond=None) -> torch.Tensor:
+def _cg(
+    normal, b, lam, x0, iters, tol, check, precond=None, device=None
+) -> torch.Tensor:
+    device = b.device if device is None else _stream._device(torch.device(device))
     # x, r, p and q, and z.
-    with _stream.reserve(b, 4 if precond is None else 5):
-        solve = _cg_in_python if _native.library(b) is None else _native.cg
-        return solve(normal, b, lam, x0, iters, tol, check, precond)
+    vectors = 4 if precond is None else 5
+    args = (normal, b, lam, x0, iters, tol, check, precond)
+    if _native.library(b, device) is None:
+        with _stream.reserve(b, vectors, device):
+            if device == b.device:
+                return _cg_in_python(*args)
+            args = (normal, b.to(device), lam, _to(x0, device), *args[4:])
+            return _cg_in_python(*args).to(b.device)
+    # The preconditioner reads r, so r is not apart from it.
+    apart = _stream.apart(b, vectors, device, 2 if precond is None else 1)
+    with _stream.reserve(b, vectors - apart, device):
+        x = _native.cg(*args, device=device, apart=apart)
+    return x.to(b.device)
+
+
+def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
+    return None if x is None else x.to(device)
 
 
 def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None):

@@ -119,6 +119,7 @@ class Pairs(LinearOperator):
     """
 
     _native = True
+    _into = True  # writes where it is told to
     _sets = True
     adjoint = False
 
@@ -200,12 +201,12 @@ class Pairs(LinearOperator):
             f"{where}, a coil at a time"
         )
 
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         lib, handle = library(), self.state["handle"]
         n, r = self.ishape[-1], self.count
         volume = n**3
         x = x.resolve_conj().contiguous()
-        out = torch.zeros_like(x)
+        out = torch.zeros_like(x) if out is None else out.zero_()
         scratch = torch.empty((r, n, n, n), dtype=torch.complex64, device=x.device)
         bf16 = int(self.sets.dtype == torch.bfloat16)
         sets = self.sets
@@ -276,6 +277,7 @@ class Octet(LinearOperator):
     """
 
     _native = True
+    _into = True  # writes where it is told to
     _sets = True
     adjoint = False
 
@@ -365,10 +367,10 @@ class Octet(LinearOperator):
             "at a time"
         )
 
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         lib, handle = library(), self.state["handle"]
         x = x.resolve_conj().contiguous()
-        out = torch.zeros_like(x)
+        out = torch.zeros_like(x) if out is None else out.zero_()
         scratch = torch.empty(
             self.state["scratch"], dtype=torch.complex64, device=x.device
         )
