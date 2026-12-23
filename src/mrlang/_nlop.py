@@ -19,7 +19,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from ._linop import LinearOperator
+from ._linop import LinearOperator, _moved
 from ._torchop import TorchOp
 
 
@@ -62,6 +62,26 @@ class NonlinearOperator:
     def _check(self, x: torch.Tensor) -> None:
         if tuple(x.shape) != tuple(self.ishape):
             raise ValueError(f"{self!r} applied to a tensor of shape {tuple(x.shape)}")
+
+    # -- moving -------------------------------------------------------------------
+
+    def to(
+        self, device, non_blocking: bool = False, copy: bool = False
+    ) -> NonlinearOperator:
+        """This operator on ``device``, as for linear ones: itself if what it is
+        made of is there already.  A callable's own tensors stay where they are."""
+        return _moved(self, torch.device(device), non_blocking, copy)
+
+    def cpu(self) -> NonlinearOperator:
+        return self.to("cpu")
+
+    def cuda(self, device=None) -> NonlinearOperator:
+        return self.to("cuda" if device is None else device)
+
+    def _moved(self, move) -> NonlinearOperator:
+        new = object.__new__(type(self))
+        new.__dict__ = {k: move(v) for k, v in self.__dict__.items()}
+        return new
 
     # -- algebra ----------------------------------------------------------------
 

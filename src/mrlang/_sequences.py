@@ -521,6 +521,11 @@ class SequenceModel(NonlinearOperator):
         self.oshape = (self.rows, *self.shape)
         self._on: dict = {}
 
+    def _moved(self, move) -> SequenceModel:
+        new = super()._moved(move)
+        new._on = {}  # kept by device
+        return new
+
     @property
     def tables(self) -> Tables:
         return self.sequence.tables_for(self.kind)

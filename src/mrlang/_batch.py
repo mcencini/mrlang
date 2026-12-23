@@ -14,6 +14,7 @@ import torch
 from torch.utils.data._utils.collate import default_collate_fn_map
 
 from ._linop import LinearOperator
+from ._nlop import NonlinearOperator
 
 __all__ = ["Batch"]
 
@@ -35,7 +36,9 @@ class Batch:
         for A, y, truth in DataLoader(scans, batch_size=4):
             loss = (model(A, y) - truth).abs().square().mean()
 
-    PyTorch's ``DataLoader`` makes one of the operators its samples hold.
+    PyTorch's ``DataLoader`` makes one of the operators its samples hold; TorchIO's
+    ``SubjectsLoader`` gives a list of them, for ``mr.Batch(subjects["A"])``.
+    Nonlinear operators have no ``H`` and ``N``.
     ``A(x)`` applies operator ``i`` to ``x[i]`` and stacks the results, or gives
     a list where their shapes differ; a list may be given too.  ``A.H`` and
     ``A.N`` are batches, ``A[i]`` is an operator and ``A.to(device)`` moves all.
@@ -50,7 +53,7 @@ class Batch:
         if not self.operators:
             raise ValueError("a batch has at least one operator")
         for op in self.operators:
-            if not isinstance(op, LinearOperator):
+            if not isinstance(op, LinearOperator | NonlinearOperator):
                 raise TypeError(f"a batch holds operators, not {type(op).__name__}")
 
     @property
@@ -108,3 +111,4 @@ def _collate(batch, *, collate_fn_map=None) -> Batch:
 
 # PyTorch's own way for types it does not know (``default_collate``'s notes).
 default_collate_fn_map[LinearOperator] = _collate
+default_collate_fn_map[NonlinearOperator] = _collate

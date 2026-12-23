@@ -2,6 +2,7 @@
 PyTorch module: trained, saved, copied, compiled, loaded in workers, distributed."""
 
 import copy
+import dataclasses
 import io
 import pickle
 
@@ -351,3 +352,92 @@ def test_the_plan_of_a_network_names_its_parts(given):
     assert A.N.plan().splitlines()[0] in text
     many, b, _ = batch()
     assert "3 scans" in model.steps.plan(many.N, many.H(b))
+
+
+def test_torchio_takes_operators_with_the_images():
+    tio = pytest.importorskip("torchio")
+    subjects = []
+    for A, y, truth in (Scans()[0], Scans()[1]):
+        image = torch.view_as_real(truth).permute(2, 0, 1)[..., None]
+        image = tio.ScalarImage(tensor=image)
+        subjects.append(tio.Subject(truth=image, A=A, y=y))
+    data = tio.SubjectsDataset(subjects, transform=tio.RandomNoise(std=0.0))
+    given = next(iter(tio.SubjectsLoader(data, batch_size=2)))
+    x = Model()(mr.Batch(given["A"]), given["y"])
+    assert x.shape == (2, N, N)
+
+
+# --- a signal model inside --------------------------------------------------------
+
+
+def fit(seed: int, device="cpu"):
+    """A T2 map measured by a spin-echo train, with a mask for every echo."""
+    g = torch.Generator().manual_seed(seed)
+    train = mr.FSE(torch.full((8,), 150.0), 8.0, TR=900.0)
+    T1 = torch.full((N, N), 1000.0)
+    M = train.operator((N, N), "T2", known={"T1": T1}, bounds={"T2": (5, 500)})
+    mask = (torch.rand(8, N, N, generator=g) > 0.5).float()
+    A = mr.Sense(scan(seed)[0], mask=mask, basis=torch.eye(8))
+    truth = M.initial(1 + 0.3j, T2=40 + 60 * torch.rand(N, N, generator=g))
+    F = A @ M
+    start = M.initial(1 + 0j, T2=torch.full((N, N), 70.0))
+    return F, F(truth), start, truth
+
+
+class Quantitative(nn.Module):
+    """Gauss-Newton steps through signal model and encoding, with a network between."""
+
+    def __init__(self, device="cpu"):
+        super().__init__()
+        with torch.random.fork_rng():
+            torch.manual_seed(0)
+            net = nn.Sequential(
+                nn.Conv2d(4, 8, 3, padding=1),
+                nn.GroupNorm(2, 8),
+                nn.SiLU(),
+                nn.Conv2d(8, 4, 3, padding=1),
+            )
+        self.net = mr.Denoiser(net, None, spatial=2, channels=1, device=device)
+        self.step = mr.IRGNMBlock(alpha=0.1, cg_iters=8)
+        self.step.alpha.requires_grad_()
+
+    def forward(self, F, y, x):
+        if isinstance(F, mr.Batch):
+            return torch.stack([self(*one) for one in zip(F, y, x, strict=True)])
+        state = self.step.start(F, y, x, x)
+        for _ in range(3):
+            state = self.step(state)
+            state = dataclasses.replace(state, xref=state.x + self.net(state.x))
+        return state.xref
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_network_with_a_signal_model_is_trained(device):
+    model = Quantitative(device).to(device)
+    given = [fit(i) for i in range(2)]
+    F, y, x0, truth = torch.utils.data.default_collate(given)
+    F, y, x0, truth = (v.to(device) for v in (F, y, x0, truth))
+    assert rel(F(truth), y) < 1e-4
+    optimizer = torch.optim.Adam(model.parameters(), 1e-2)
+    losses = []
+    for _ in range(6):
+        optimizer.zero_grad()
+        loss = (model(F, y, x0) - truth).abs().square().mean()
+        loss.backward()
+        optimizer.step()
+        losses.append(loss.item())
+    assert losses[-1] < 0.5 * losses[0]
+    assert model.step.alpha.grad.abs() > 0
+
+
+@pytest.mark.parametrize("how", COPIES)
+def test_a_signal_model_is_copied(how):
+    F, y, _, truth = fit(0)
+    if how == "to":
+        G = F.to("cpu", copy=True)
+        assert F.to("cpu") is F and G is not F
+    else:
+        G = COPIES[how](F)
+    d = cplx(*F.ishape, seed=4)
+    assert rel(G(truth), y) < 1e-6
+    assert rel(G.linearize(truth)(d), F.linearize(truth)(d)) < 1e-5

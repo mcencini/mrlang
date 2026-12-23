@@ -43,7 +43,8 @@ network's patches and passes, and the kernels of the normal operator.
 Tested: `parameters`, `state_dict`, `torch.save`, `copy.deepcopy`, pickling (operators
 too, so data loader workers may build them), `.to` of operators, `functional_call`,
 `AveragedModel`, autocast and half-precision weights, `DistributedDataParallel`,
-Lightning's `Trainer`, `torch.compile` (which leaves these parts as they are, since they
+Lightning's `Trainer`, TorchIO's `SubjectsLoader` (its operators are a list, for
+`mr.Batch`), `torch.compile` (which leaves these parts as they are, since they
 are compiled already), `torch.func` on operators.
 
 Not possible:
@@ -65,8 +66,21 @@ Not possible:
 | denoiser | norm, its scale and shift, and SiLU in one kernel; attention in PyTorch's fused form | patches overlap their copies |
 | convolutions | PyTorch's (cuDNN, oneDNN) | |
 
-A signal model (Bloch) can be fitted with `mr.irgnm` or `IRGNMBlock`, but not yet as a
-step of `mr.Unrolled`.
+With a signal model (Bloch), the steps are Gauss-Newton ones, `mr.IRGNMBlock`, through
+`F = A @ train.operator(...)`, with a denoiser between them:
+
+```python
+def forward(self, F, y, x):
+    state = self.step.start(F, y, x, x)          # self.step: mr.IRGNMBlock
+    for _ in range(3):
+        state = self.step(state)                 # simulate, linearise, solve by CG
+        state = replace(state, xref=state.x + self.net(state.x))
+    return state.xref
+```
+
+The simulation and its derivative are compiled, and the derivative, one small matrix per
+voxel, is part of the encoding's kernel. `mr.Unrolled` has no such steps yet, so the loop
+is written out. It is trained this way in `test_modules.py`.
 
 ## Where a denoiser's time can still go
 
