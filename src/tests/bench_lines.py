@@ -49,6 +49,7 @@ parser.add_argument(
     "--large", action="store_true", help="256^3 only (2 coils unless --coils)"
 )
 parser.add_argument("--only", type=int, nargs=3, help="one size")
+parser.add_argument("--rank", type=int, default=0, help="a real subspace basis")
 parser.add_argument("--coils", type=int, default=None)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
@@ -122,12 +123,20 @@ for shape in sizes:
     maps = torch.randn(args.coils, *shape, dtype=torch.complex64, generator=g)
     maps = (maps / maps.norm(dim=0)).to(device)
     x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    more = {}
+    if args.rank:
+        frames = 16
+        traj = traj.reshape(frames, samples // frames, 3)
+        more["basis"] = torch.randn(args.rank, frames, generator=g).to(device)
+        x = torch.randn(args.rank, *shape, dtype=torch.complex64, generator=g)
+        x = x.to(device)
+        print(f"  real basis of rank {args.rank}, {frames} frames")
     if not args.child:
         print(f"\n{shape}, {args.coils} coils, {samples} samples")
     answers, rows = {}, {}
     for how in ("sets", "lines") if args.child else ("sets", "pairs", "octet", "lines"):
         try:
-            E = mr.Sense(maps, traj=traj, toeplitz=how)
+            E = mr.Sense(maps, traj=traj, toeplitz=how, **more)
             N = E.N
             _runtime.LINE_CALLS.update(fused=0, plain=0)
             answers[how] = N(x)
@@ -143,7 +152,7 @@ for shape in sizes:
             print(f"  {how:6s} not run: {str(error).splitlines()[0][:100]}")
     # Correctness: gridding there and back is the reference (its own error
     # is the NUFFT tolerance, 1e-3), then the variants against one another.
-    E = mr.Sense(maps, traj=traj)
+    E = mr.Sense(maps, traj=traj, **{k: v for k, v in more.items() if k == "basis"})
     want = E.H(E(x))
     for how, got in answers.items():
         rows.setdefault(how, {})["against_gridding"] = float(
@@ -170,7 +179,8 @@ for shape in sizes:
         answers = {}
         child = subprocess.run(
             [sys.executable, __file__, "--child", *map(str, shape)]
-            + ["--coils", str(args.coils), "--repeats", str(args.repeats)],
+            + ["--coils", str(args.coils), "--repeats", str(args.repeats)]
+            + ["--rank", str(args.rank)],
             env={**os.environ, "MRLANG_LINES_LIBRARY": str(library)},
             capture_output=True,
             text=True,

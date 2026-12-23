@@ -549,3 +549,35 @@ an MRI encoding. It still runs as 3 kernels today, because the catalog holds
 that product only with a complex kernel (`mr.Convolve`), not with real
 weights: one more case for the catalog of passes. No susceptibility
 operator is asked for now.
+
+### Memory decides for a subspace in 3-D (Matteo, 2026-12-23)
+
+"double grid means we store volumes 8 times larger ... using cosets was the
+only way to make subspace toeplitz feasible in 3D". Hard requirement: the
+memory-tight sets, their function streamed from page-locked host memory a
+set at a time (`_SetWalk`), stay available and are what runs when the shared
+schedule does not fit the budget with its headroom.
+
+What the shared schedule holds, as the code stands (n^3 image of I bytes,
+rank K, K(K+1)/2 = E entries in the packed function):
+
+| | function on the device | intermediates for one coil |
+| --- | --- | --- |
+| sets, streamed | 2 sets of E n^3 values (two slots) | K images |
+| shared schedule on a card | all of it: 8 E n^3 values | K (2 I + 4 I): the volumes after the passes along z and y |
+| shared schedule on the host | all of it | K 2 I, and a plane for each thread |
+
+At 256^3 and rank 4 the function is 5.0 GiB as float32 (2.5 GiB as
+bfloat16) and the card's intermediates 3 GiB: it cannot run on an 8 GB card,
+and does not: on a card the generated kernels are opt-in, and the default is
+the pair kernels where they fit half the budget, else the sets, streamed.
+On the host the shared schedule is the default only without a basis.
+
+A schedule in between, as a rule (not written yet): the zero-filled
+transform along the outermost axis split by parity, which is two transforms
+at the image's length, of the image and of the image under a ramp; the inner
+axes keep their shared passes. One split halves the function and the
+intermediates held at once, two splits quarter them, three are the sets.
+The number of splits is then the cost model's choice of memory against
+passes, and the function of the part not in use can be streamed as the sets
+are.
