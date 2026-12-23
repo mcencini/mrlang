@@ -11,7 +11,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, Sampling
+from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, Resize, Sampling
 from ._nufft import NUFFT
 from ._sampled import Sampled
 
@@ -584,6 +584,54 @@ def Segmented(  # noqa: N802
             inner = _slices(
                 maps.unsqueeze(1), (count, *spatial), mask, row, storage=kept
             )
+            out = Reshape(encoding.oshape, inner.oshape)
+            return out @ inner @ Multiply(c.to(device), spatial)
+    kinds = [type(f).__name__ for f in factors]
+    wave = ["FFT", "Diagonal", "FFT", "Pad", "Coils"]
+    if form != "chains" and kinds in (wave, ["Sampling", *wave]):
+        # A wave encoding (``mr.Wave`` without a basis): the same stack of
+        # segments through its coil loop, both transforms and the
+        # point-spread function, ``b`` adding them at every sample.
+        from ._shape import Reshape
+
+        P, Dp, R, Z, C = factors[-5:]
+        spatial = tuple(C.ishape)
+        over = tuple(Z.oshape[1:])
+        rank = len(over) + 1
+        maps = C.weights
+        if (
+            tuple(R.axes) == (rank - 1,)
+            and tuple(P.axes) == tuple(range(1, rank - 1))
+            and P.centered == R.centered
+            and not getattr(P, "inverse", False)
+            and not getattr(R, "inverse", False)
+            and not C.pairs
+            and maps.dim() == len(spatial) + 1
+            and tuple(c.shape[1:]) == spatial
+            and b.dim() <= len(over) + 1
+            and (
+                form == "basis"
+                or 8 * C.oshape[0] * count * math.prod(over) <= SEGMENTS_TOGETHER
+            )
+        ):
+            device = maps.device
+            coils = int(C.oshape[0])
+            Cs = Coils(maps.unsqueeze(1), (count, *spatial))
+            full = (coils, count, *over)
+            lift = (1,) * (len(over) + 1 - b.dim())
+            row = b.reshape(count, *lift, *b.shape[1:]).to(device)
+            row = torch.broadcast_to(row, (count, *over)).to(torch.complex64)
+            psf = Dp.weights.reshape(over)
+            inner = (
+                Mix(row.unsqueeze(0).contiguous(), full, axis=1)
+                @ FFT(full, axes=range(2, rank), centred=P.centered)
+                @ Diagonal(psf, full)
+                @ FFT(full, axes=rank, centred=R.centered)
+                @ Resize(full, Cs.oshape)
+                @ Cs
+            )
+            if len(factors) == 6:
+                inner = Sampling(factors[0].weights, inner.oshape) @ inner
             out = Reshape(encoding.oshape, inner.oshape)
             return out @ inner @ Multiply(c.to(device), spatial)
     total = None

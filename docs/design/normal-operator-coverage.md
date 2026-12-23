@@ -49,8 +49,10 @@ forward, adjoint and normal each one kernel. On the CPU that is faster only
 while the stack of coils x segments x voxels is small (4 coils, 32^2, 8
 segments: 0.2 against 0.8 ms; 8 coils, 192^2: 2 to 3 times slower than the
 chains), so it is the default under 1 MiB and `form="basis"` asks for it;
-not measured on a card. Not done: segments inside the coil loop of a wave
-encoding.
+not measured on a card. `mr.Segmented` over `mr.Wave` (no basis) does the
+same through the wave's coil loop, transforms and point-spread function,
+under the same rule (4 coils, 32x48, 8 segments: 0.28 against 1.34 ms;
+8 coils, 192x256: about 2 times slower than the chains).
 
 ## 4. Coils
 

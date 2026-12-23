@@ -17,6 +17,8 @@ tensors below only fix ranks and which weight dimensions broadcast.
 from __future__ import annotations
 
 import argparse
+import functools
+import operator
 import pathlib
 import sys
 import time
@@ -406,6 +408,13 @@ def catalog() -> list[mr.LinearOperator]:
                         centred=centred,
                     )
                     ops.extend([W, W.H, W.N])
+                    if basis is None:
+                        # Segments along the readout in the same coil loop
+                        # (mr.Segmented over mr.Wave).
+                        S = mr.Segmented(W, c(2, 4), c(2, *encodes, 2), form="basis")
+                        # Without the reshape that drops the unit axis.
+                        S = functools.reduce(operator.matmul, S._factors()[1:])
+                        ops.extend([S, S.H, S.N])
     # The same on the doubled grid, as someone would write it by hand: pad,
     # FFT, transfer function, inverse FFT, crop.
     for ndim in (2, 3):

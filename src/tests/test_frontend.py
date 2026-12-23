@@ -2669,3 +2669,32 @@ def test_cartesian_segments_through_one_coil_loop(spatial, masked):
     auto = mr.Segmented(mr.Sense(maps), b, c)
     assert ("Mix" in auto._name()) == (stack <= _encodings.SEGMENTS_TOGETHER)
     assert "Mix" in mr.Segmented(mr.Sense(maps), b, c, form="basis")._name()
+
+
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("centred", [True, False])
+def test_wave_segments_through_one_coil_loop(spatial, masked, centred):
+    """``mr.Segmented`` over ``mr.Wave``: the segments are a stack through
+    the wave encoding's coil loop, transforms and point-spread function,
+    and ``b`` adds them at every sample.  It is the sum of the chains."""
+    g = torch.Generator().manual_seed(17)
+    L, readout = 3, spatial[-1] + 8
+    over = (*spatial[:-1], readout)
+    maps = torch.randn(4, *spatial, dtype=torch.complex64, generator=g)
+    psf = torch.exp(1j * torch.randn(over, generator=g))
+    mask = (torch.rand(over, generator=g) > 0.5).float() if masked else None
+    b = torch.randn(L, readout, dtype=torch.complex64, generator=g)
+    c = torch.randn(L, *spatial, dtype=torch.complex64, generator=g)
+    E = mr.Wave(maps, readout, psf, mask=mask, centred=centred)
+    one = mr.Segmented(E, b, c)
+    chains = mr.Segmented(E, b, c, form="chains")
+    assert "Mix" in one._name() and "Mix" not in chains._name()
+    assert one.ishape == chains.ishape and one.oshape == chains.oshape
+    x = torch.randn(one.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(one.oshape, dtype=torch.complex64, generator=g)
+    assert rel(one(x), chains(x)) < 1e-6 and rel(one.H(y), chains.H(y)) < 1e-6
+    assert rel(one.N(x), chains.N(x)) < 1e-5
+    for op in (one, one.H, one.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert "1 fused kernel" in one.N.plan()
