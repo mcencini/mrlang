@@ -484,6 +484,8 @@ def _slots(host: torch.Tensor, device: torch.device) -> int:
         budget = min(budget, s.budget)
     slot = host[0].numel() * host.element_size()
     return 2 if slot <= budget // 16 else 1
+
+
 #: The number of axes folded while a function is made; None: from memory.
 FOLDS = None
 #: The plan a function is made with; None: the operator's own tolerance
