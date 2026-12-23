@@ -156,10 +156,7 @@ def host(
 #: four units by parity (the lean form), at the lengths of 192^3 and 256^3
 #: images.  Other forms, lengths and ranks run the same kernel with our own
 #: transform from lines_cuda.so.
-#: And the same two loading through a signal model's Jacobian and storing
-#: through its adjoint.
 FAST = ("mrlang_k_7106e002d483dff470c4", "mrlang_k_e643141d6dcc8293c438")
-FAST += ("mrlang_k_5702436fc54e6c145e90", "mrlang_k_f69d3ca1c7223525b27a")
 FAST_LENGTHS = [192, 256, 384, 512]
 
 

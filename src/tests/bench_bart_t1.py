@@ -45,9 +45,11 @@ def write(name: str, x: torch.Tensor) -> None:
 
 def bart(*arguments, **how) -> subprocess.CompletedProcess:
     """BART itself where it is installed, else as bartorch carries it."""
-    program = shutil.which("bart") or shutil.which("bartorch")
-    program = program or os.path.join(os.path.dirname(sys.executable), "bartorch")
-    return subprocess.run([program, *map(str, arguments)], check=True, **how)
+    program = [shutil.which("bart") or shutil.which("bartorch")]
+    if program == [None]:
+        start = "import sys; from bartorch.cli import main; sys.exit(main())"
+        program = [sys.executable, "-c", start]
+    return subprocess.run([*program, *map(str, arguments)], check=True, **how)
 
 
 def prepare() -> None:

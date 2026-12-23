@@ -785,20 +785,37 @@ class RealPart(LinearOperator):
     complex amplitude is a product of operators on complex data.  It is linear
     over the real numbers only, and its own adjoint for the real inner
     product ``Re <a, b>``, which is the one solvers and gradients use.
+
+    ``scale``, complex over the trailing axes, then multiplies those entries:
+    where the signal is an amplitude times a real function of the tissue, its
+    derivative is ``Mix(real matrix) @ RealPart(shape, count, amplitude)``,
+    in a third or less of the memory of the complex matrix.
     """
 
-    def __init__(self, shape: Sequence[int], count: int) -> None:
+    def __init__(
+        self, shape: Sequence[int], count: int, scale: torch.Tensor | None = None
+    ) -> None:
         self.ishape = self.oshape = tuple(shape)
         if not 0 <= count <= self.ishape[0]:
             raise ValueError(f"{count} is not a number of entries of {self.ishape}")
         self.count = int(count)
+        self.scale = None
+        if scale is not None:
+            trail = tuple(scale.shape)
+            if not trail or trail != self.ishape[1:][-len(trail) :]:
+                raise ValueError(f"a scale over {trail} for entries of {self.ishape}")
+            self.scale = scale.resolve_conj().to(torch.complex64).contiguous()
 
     @property
     def H(self) -> LinearOperator:
-        return self
+        return self if self.scale is None else super().H
 
     def _emit(self, e: Emitter) -> str:
-        return e.emit(f"mri.real_part {e.size(self.count)} : {self.type}")
+        scale = ""
+        if self.scale is not None:
+            stype = _tensor_type(self.scale.dim(), self.scale.dtype)
+            scale = f" scale {e.weight(self.scale, stype)} : {stype}"
+        return e.emit(f"mri.real_part {e.size(self.count)}{scale} as {self.type}")
 
 
 def pack_upper(matrix: torch.Tensor) -> torch.Tensor:
@@ -1075,12 +1092,7 @@ def _simplest(factors: list[LinearOperator]) -> LinearOperator:
             and fs[i].around is not None
             and _through(fs[i - 1], fs[i + 1])
         ):
-            reals = (
-                1 < i < len(fs) - 2
-                and isinstance(fs[i - 2], RealPart)
-                and isinstance(fs[i + 2], RealPart)
-                and fs[i - 2].count == fs[i + 2].count
-            )
+            reals = 1 < i < len(fs) - 2 and _real_parts(fs[i - 2], fs[i + 2])
             left, right = fs[i - 1], fs[i + 1]
             if reals:
                 left, right = fs[i - 2] @ left, right @ fs[i + 2]
@@ -1088,6 +1100,15 @@ def _simplest(factors: list[LinearOperator]) -> LinearOperator:
             _keep_costs(inner, fs[i])
             return _product([*fs[: i - 1 - reals], inner, *fs[i + 2 + reals :]])
     return out.factors[0] if len(out.factors) == 1 else out
+
+
+def _real_parts(left: LinearOperator, right: LinearOperator) -> bool:
+    """Whether they are a ``RealPart`` and its adjoint."""
+    if not isinstance(right, RealPart):
+        return False
+    if right.scale is None and isinstance(left, RealPart):
+        return left.scale is None and left.count == right.count
+    return adjoint_pair(left, right)
 
 
 def _through(left: LinearOperator, right: LinearOperator) -> bool:

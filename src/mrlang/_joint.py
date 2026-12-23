@@ -94,6 +94,20 @@ class LookLocker(NonlinearOperator):
         y = self._signal(x, one, decay)
         return y, Mix(J, self.ishape) @ RealPart(self.ishape, 1)
 
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        if not 1 <= len(self.ishape) - 1 <= 3:  # the ranks that have kernels
+            return self._evaluate_and_linearize(x)
+        # Real but for the factor of the first column, and in half precision.
+        x = x.detach()
+        one, decay, slope = self._curves(x[0].real, True)
+        shape = (self.oshape[0], *self.ishape)
+        w = torch.empty(shape, dtype=torch.bfloat16, device=x.device)
+        w[:, 0] = slope
+        w[:, 1] = one.reshape(-1, *(1,) * (x.dim() - 1)) - decay
+        w[:, 2] = -decay
+        real = RealPart(self.ishape, 1, x[1] + x[2])
+        return self._signal(x, one, decay), Mix(w, self.ishape) @ real
+
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         return self._evaluate_and_linearize(x)[1]
 
@@ -199,7 +213,13 @@ class JointCoils(NonlinearOperator):
 
     def _evaluate_and_linearize(self, x: torch.Tensor):
         p, S = self.split(x.detach())
-        s, J = self.model._evaluate_and_linearize(p)
+        return self._by_parts(S, *self.model._evaluate_and_linearize(p))
+
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        p, S = self.split(x.detach())
+        return self._by_parts(S, *self.model._approximate(p, None))
+
+    def _by_parts(self, S: torch.Tensor, s: torch.Tensor, J: LinearOperator):
         images = tuple(self.model.oshape)
         seen = TorchOp(
             lambda d: d[:, None] * s,

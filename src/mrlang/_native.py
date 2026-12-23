@@ -873,7 +873,7 @@ def gauss_newton(
             if not derivative:
                 s.copy_(problem.inner._evaluate(v))
                 return
-            y, J = problem.inner._relinearize(v, k.get("J"))
+            y, J = problem.inner._approximate(v, k.get("J"))
             s.copy_(y)
             if J is k.get("J"):
                 return  # the same arrays with other numbers in them

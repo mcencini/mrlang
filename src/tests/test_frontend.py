@@ -2193,7 +2193,7 @@ def test_generated_line_kernels_with_a_basis_on_the_host(shape, coils, basis, tm
 
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("coils", [0, 2])
-@pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16"])
+@pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16", "scaled"])
 @pytest.mark.parametrize("middle", ["basis", "mask"])
 @pytest.mark.parametrize("params, reals", [(3, 2), (7, 0)])
 def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
@@ -2223,10 +2223,14 @@ def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
         op = C.H @ op @ C
     dtype = torch.complex64 if jacobian == "complex" else torch.float32
     W = torch.randn(count, params, *shape, dtype=dtype, generator=g)
-    kept = torch.bfloat16 if jacobian == "bfloat16" else None
+    kept = torch.bfloat16 if jacobian in ("bfloat16", "scaled") else None
+    scale = torch.ones(shape, dtype=torch.complex64)
+    if jacobian == "scaled":
+        scale = torch.randn(shape, dtype=torch.complex64, generator=g)
     J = mr.Mix(W, (params, *shape), axis=0, storage=kept)
     if reals:
-        J = J @ mr.RealPart((params, *shape), reals)
+        more = (scale,) if jacobian == "scaled" else ()
+        J = J @ mr.RealPart((params, *shape), reals, *more)
     made = _host_line_kernel(J.H @ op @ J, tmp_path)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
@@ -2238,6 +2242,7 @@ def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
         return v
 
     W = W.to(kept or dtype).to(torch.complex64)
+    W[:, :reals] *= scale
     x = torch.randn(params, *shape, dtype=torch.complex64, generator=g)
     images = torch.einsum("bk...,k...->b...", W, real(x))
     crop = (..., *(slice(n) for n in shape))

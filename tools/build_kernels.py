@@ -588,60 +588,77 @@ def model_catalog() -> list[mr.LinearOperator]:
     """The linearized signal models: one small matrix per voxel, alone and
     behind the encodings of an image series.  ``J^H E^H E J`` is what a
     Gauss-Newton iteration applies."""
+    ops: list[mr.LinearOperator] = []
+    for rank in range(2, 6):
+        ops.append(mr.RealPart((2,) * rank, 1))
+        if rank < 5:
+            real = mr.RealPart((2,) * rank, 1, c(*(2,) * (rank - 1)))
+            ops += [real, real.H]
+    for ndim in (2, 3):
+        space = (2,) * ndim
+        J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)
+        ops += _around_a_model(J, ndim)
+        # Real but for the amplitude, in half precision: what solvers keep.
+        scaled = mr.RealPart((3, *space), 2, c(*space))
+        w = r(2, 3, *space).to(torch.bfloat16)
+        ops += _around_a_model(mr.Mix(w, (3, *space), axis=0) @ scaled, ndim)
+    # The same for a list of voxels.
+    J = mr.Mix(r(2, 3, 2).to(torch.bfloat16), (3, 2), axis=0)
+    J = J @ mr.RealPart((3, 2), 2, c(2))
+    return [*ops, J, J.H, J.N]
+
+
+def _around_a_model(J: mr.LinearOperator, ndim: int) -> list[mr.LinearOperator]:
     from mrlang._linop import Pad
     from mrlang._nufft import _Ramp
 
     ops: list[mr.LinearOperator] = []
-    for rank in range(2, 6):
-        ops.append(mr.RealPart((2,) * rank, 1))
-    for ndim in (2, 3):
-        space = (2,) * ndim
-        J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)
-        ops.extend([J, J.H, J.N])
-        images = (2, *space)
-        C = mr.Coils(c(2, 1, *space), images)
-        F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
-        P = mr.Sampling(r(2, *space), C.oshape)
-        F1 = mr.FFT(images, axes=tuple(range(1, ndim + 1)), centred=True)
-        encodings = [F @ C, P @ F @ C, mr.Sampling(r(*images)) @ F1]
-        for basis in (c(2, 2), r(2, 2)):
-            encodings.append(P @ mr.Mix(basis, C.oshape, axis=1) @ F @ C)
-        for E in encodings:
-            ops.extend([E @ J, J.H @ E.H, J.H @ E.N @ J])
-        # A non-Cartesian series on one trajectory, without gridding.
-        big = (4,) * ndim
-        Z = mr.Resize((2, 2, *big), (2, 2, *space))
-        Fz = mr.FFT(Z.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
-        T = mr.Diagonal(r(*big), Z.oshape)
-        ops.append(J.H @ C.H @ Z.H @ Fz.H @ T @ Fz @ Z @ C @ J)
-        # On a temporal basis, as NUFFT._zero_filled writes it: the zeros
-        # after the image and the packed matrix across coefficients.  The
-        # line kernels load through J and store through its adjoint.
-        full = (2, 2, *big)
+    space = (2,) * ndim
+    ops.extend([J, J.H, J.N])
+    images = (2, *space)
+    C = mr.Coils(c(2, 1, *space), images)
+    F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
+    P = mr.Sampling(r(2, *space), C.oshape)
+    F1 = mr.FFT(images, axes=tuple(range(1, ndim + 1)), centred=True)
+    encodings = [F @ C, P @ F @ C, mr.Sampling(r(*images)) @ F1]
+    for basis in (c(2, 2), r(2, 2)):
+        encodings.append(P @ mr.Mix(basis, C.oshape, axis=1) @ F @ C)
+    for E in encodings:
+        ops.extend([E @ J, J.H @ E.H, J.H @ E.N @ J])
+    # A non-Cartesian series on one trajectory, without gridding.
+    big = (4,) * ndim
+    Z = mr.Resize((2, 2, *big), (2, 2, *space))
+    Fz = mr.FFT(Z.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
+    T = mr.Diagonal(r(*big), Z.oshape)
+    ops.append(J.H @ C.H @ Z.H @ Fz.H @ T @ Fz @ Z @ C @ J)
+    # On a temporal basis, as NUFFT._zero_filled writes it: the zeros
+    # after the image and the packed matrix across coefficients.  The
+    # line kernels load through J and store through its adjoint.
+    full = (2, 2, *big)
+    Zc = Pad((2, 2, *space), full, corner=True)
+    Fc = mr.FFT(full, axes=tuple(range(2, ndim + 2)), centred=False)
+    for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
+        K = mr.Mix(weights(3, *big), full, axis=1, storage=kept, packed=True)
+        for maps in (c(2, 1, *space), c(2, 2, *space)):
+            C = mr.Coils(maps, images)
+            ops.append(J.H @ C.H @ Zc.H @ Fc.H @ K @ Fc @ Zc @ C @ J)
+    # And a unit at a time (NUFFT._units), the first axes by parity.
+    for splits in (1, 2, 3) if ndim == 3 else ():
+        half = tuple(2 if a < splits else 4 for a in range(3))
+        full = (2, 2, *half)
         Zc = Pad((2, 2, *space), full, corner=True)
-        Fc = mr.FFT(full, axes=tuple(range(2, ndim + 2)), centred=False)
+        Fc = mr.FFT(full, axes=(2, 3, 4), centred=False)
+        R = None
+        for axis in range(splits):
+            one = _Ramp(c(2, *(1,) * (2 - axis)), (2, 2, *space))
+            R = one if R is None else R @ one
         for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
-            K = mr.Mix(weights(3, *big), full, axis=1, storage=kept, packed=True)
+            T = weights(3, *half)
+            K = mr.Mix(T, full, axis=1, storage=kept, packed=True)
+            core = R.H @ Zc.H @ Fc.H @ K @ Fc @ Zc @ R
             for maps in (c(2, 1, *space), c(2, 2, *space)):
                 C = mr.Coils(maps, images)
-                ops.append(J.H @ C.H @ Zc.H @ Fc.H @ K @ Fc @ Zc @ C @ J)
-        # And a unit at a time (NUFFT._units), the first axes by parity.
-        for splits in (1, 2, 3) if ndim == 3 else ():
-            half = tuple(2 if a < splits else 4 for a in range(3))
-            full = (2, 2, *half)
-            Zc = Pad((2, 2, *space), full, corner=True)
-            Fc = mr.FFT(full, axes=(2, 3, 4), centred=False)
-            R = None
-            for axis in range(splits):
-                one = _Ramp(c(2, *(1,) * (2 - axis)), (2, 2, *space))
-                R = one if R is None else R @ one
-            for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
-                T = weights(3, *half)
-                K = mr.Mix(T, full, axis=1, storage=kept, packed=True)
-                core = R.H @ Zc.H @ Fc.H @ K @ Fc @ Zc @ R
-                for maps in (c(2, 1, *space), c(2, 2, *space)):
-                    C = mr.Coils(maps, images)
-                    ops.append(J.H @ C.H @ core @ C @ J)
+                ops.append(J.H @ C.H @ core @ C @ J)
     return ops
 
 

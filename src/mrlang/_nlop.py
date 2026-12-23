@@ -55,6 +55,11 @@ class NonlinearOperator:
         earlier derivative: it may be written over and returned."""
         return self._evaluate_and_linearize(x)
 
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        """``_relinearize`` for a solver's steps, where an operator may round
+        its derivative to save memory."""
+        return self._relinearize(x, J)
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         self._check(x)
         return _Evaluate.apply(x, self)

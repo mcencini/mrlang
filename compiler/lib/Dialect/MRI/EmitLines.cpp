@@ -122,6 +122,7 @@ struct Plan {
   RealPartOp real, realBack;
   Lines lines = None;
   bool cropped = false;
+  int scale = -1; // the argument that multiplies the real maps
 
   /// The rules are those of runtime/common/rules.h, which the run time
   /// asks too: the factors are described to them, and what they answer by
@@ -184,6 +185,19 @@ struct Plan {
       realBack = cast<RealPartOp>(factors[found.real_out].op);
       if (argumentOf(real.getCount()) < 0 || argumentOf(realBack.getCount()) < 0)
         return false;
+      if (real.getScale()) {
+        // The same scale back, and as an adjoint.
+        scale = argumentOf(real.getScale());
+        if (scale < 0 || !realBack.getScale() || argumentOf(realBack.getScale()) != scale ||
+            factors[found.real_in].adjoint || !factors[found.real_out].adjoint)
+          return false;
+        auto c = dyn_cast<ComplexType>(
+            cast<RankedTensorType>(real.getScale().getType()).getElementType());
+        if (!c || !c.getElementType().isF32())
+          return false;
+      } else if (realBack.getScale()) {
+        return false;
+      }
     }
     lines = static_cast<Lines>(found.lines);
     cropped = found.cropped;
@@ -860,7 +874,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       once(K);
     if (model)
       os << "\tconst " << ctype(J) << "* jac; /* of this image, a map after the other */\n"
-         << "\tsize_t step, V;\n\tunsigned maps, reals;\n";
+         << "\tsize_t step, V;\n\tunsigned maps, reals;\n"
+         << (plan.scale >= 0 ? "\tconst cplx* amp;\n" : "");
     if (at >= 0)
       os << "\tconst int* at;\n\tsize_t kept;\n";
     if (inside)
@@ -928,18 +943,26 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
           os << (k ? "\tcase " + std::to_string(k) : std::string("\tdefault")) << ": return " << kind
              << "<" << k << ">(r, " << args << ");\n";
       };
+      const bool scaled = plan.scale >= 0;
+      // With a scale the real maps add up apart, and are multiplied once.
       os << "template <unsigned K>\nMRLANG_DEVICE cplx image_of(const Run& r, size_t g)\n{\n"
-         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n\tcplx v = czero();\n\n"
+         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n\tcplx v = czero();\n"
+         << (scaled ? "\tcplx u = czero();\n\n" : "\n")
          << "\tMRLANG_UNROLL\n\tfor (unsigned k = 0; k < maps; k++) {\n\n"
          << "\t\tcplx x = r.src[k * r.V + g];\n\n\t\tif (k < r.reals)\n\t\t\tx.y = 0.f;\n\n"
-         << "\t\tv = cadd(v, " << times("") << "(x, " << value << "));\n\t}\n\n\treturn v;\n}\n\n"
+         << "\t\tx = " << times("") << "(x, " << value << ");\n\n"
+         << (scaled ? "\t\tif (k < r.reals)\n\t\t\tu = cadd(u, x);\n\t\telse\n\t\t\tv = cadd(v, x);\n\t}\n\n"
+                      "\treturn cadd(v, cmul(u, r.amp[g]));\n}\n\n"
+                    : "\t\tv = cadd(v, x);\n\t}\n\n\treturn v;\n}\n\n")
          << "MRLANG_DEVICE cplx image_at(const Run& r, size_t g)\n{\n\tswitch (r.maps) {\n";
       choose("image_of", "g");
       os << "\t}\n}\n\n"
          << "template <unsigned K>\nMRLANG_DEVICE void add_to(const Run& r, size_t g, cplx v)\n{\n"
-         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n\n"
+         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n"
+         << (scaled ? "\tconst cplx u = cmulc(v, r.amp[g]);\n\n" : "\n")
          << "\tMRLANG_UNROLL\n\tfor (unsigned k = 0; k < maps; k++) {\n\n"
-         << "\t\tcplx x = " << times(J.complex ? "c" : "") << "(v, " << value << ");\n\n"
+         << "\t\tcplx x = " << times(J.complex ? "c" : "")
+         << (scaled ? "((k < r.reals) ? u : v, " : "(v, ") << value << ");\n\n"
          << "\t\tif (k < r.reals)\n\t\t\tx.y = 0.f;\n\n"
          << "\t\tr.dst[k * r.V + g] = cadd(r.dst[k * r.V + g], x);\n\t}\n}\n\n"
          << "MRLANG_DEVICE void add_at(const Run& r, size_t g, cplx v)\n{\n\tswitch (r.maps) {\n";
@@ -1212,6 +1235,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << ";\n";
       if (plan.real)
         os << "\n\tif ((int64_t)r.reals != a" << argumentOf(plan.realBack.getCount()) << ")\n\t\treturn 1;\n\n";
+      if (plan.scale >= 0) {
+        const std::string w = std::to_string(plan.scale);
+        os << "\tr.amp = (const cplx*)a" << w << " + o" << w << ";\n";
+        for (unsigned i = 0; i < d; ++i)
+          os << "\tif ((size_t)z" << w << "_" << i << " != (size_t)r.n[" << i
+             << "])\n\t\treturn 1;\n";
+      }
       os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n"
          << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * r.maps, s)))\n\t\treturn 3;\n\n";
     } else if (coils)

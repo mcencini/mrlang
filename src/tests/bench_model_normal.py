@@ -3,6 +3,7 @@ a signal model behind a 3-D non-Cartesian encoding on temporal coefficients.
 
     python tests/bench_model_normal.py [cpu|cuda] [voxels per side] [coils]
         [--toeplitz sets|pairs|lines] [--budget 8G] [--rank 4]
+        [--exact]
 
 The operator as a whole, then the parts it runs as today: the Jacobian, the
 encoding's normal operator, the Jacobian's adjoint.  Memory is read from the
@@ -25,6 +26,7 @@ parser.add_argument("coils", nargs="?", type=int, default=4)
 parser.add_argument("--toeplitz", default="")
 parser.add_argument("--budget", default="")
 parser.add_argument("--rank", type=int, default=4)
+parser.add_argument("--exact", action="store_true", help="J in full precision")
 args = parser.parse_args()
 
 device = torch.device(args.device)
@@ -129,7 +131,8 @@ def run():
     clear()
     print(f"  images, maps and samples: {held() - start:.0f} MiB")
 
-    J = M.linearize(x)
+    # What gauss_newton and irgnm keep, or the derivative as linearize gives it.
+    J = M.linearize(x) if args.exact else M._approximate(x, None)[1]
     clear()
     if getattr(J, "factors", None):
         W = J.factors[0].weights
