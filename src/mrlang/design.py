@@ -1408,11 +1408,16 @@ def lobes(
     pns_model, pns_limit
         A nerve model and the response to stay under.  The response read is
         that of the three lobes played together, as
-        ``pns(g, model, dt).norm(dim=-1)``: each axis is first held to the
-        limit on its own, and where the three together are over it, all are
-        held lower by the ratio and designed again.
+        ``pns(g, model, dt).norm(dim=-1)``.
     pns_hold : "cuts" or "slew"
-        How each axis is held, as for :func:`lobe`.
+        ``"cuts"``: the three axes are one problem and their response
+        together is its constraint, held as :func:`lobe` holds one axis.
+        The block is then the shortest there is to within a hundredth
+        (measured against an exact program: 0 to 2 raster steps over), and
+        which axis takes how much of the limit, and when, is part of the
+        answer.  ``"slew"``: each axis is held on its own by the slew rule,
+        and where the three together are over the limit all are held lower
+        by the ratio and designed again; quicker, and up to 60 % longer.
 
     Returns
     -------
@@ -1427,6 +1432,42 @@ def lobes(
     if len(rows) != 3:
         raise ValueError("the moments are one row per axis: three rows")
     limits = dict(max_grad=max_grad, max_slew=max_slew, dt=dt, origin=origin)
+    if origin not in ("start", "end"):
+        raise ValueError('time is counted from the block\'s "start" or its "end"')
+    if pns_model is not None and _hold(pns_hold)[1]:
+        # One problem for the three axes, with their response together held.
+        asked = []
+        for axis in range(3):
+            if len(rows[axis]) > 3:
+                raise ValueError("the moments are of order 0, 1 and 2")
+            wanted = [math.nan if m is None else float(m) for m in rows[axis]]
+            asked += [start[axis], end[axis], *wanted, *[math.nan] * (3 - len(wanted))]
+        kind, coefficients = _coefficients(pns_model)
+        settings = (ctypes.c_double * 7)(
+            float(dt),
+            float(max_grad),
+            float(max_slew),
+            float(origin == "end"),
+            float(pns_limit),
+            _hold(pns_hold)[0],
+            4000.0,
+        )
+        result, samples, steps = ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_int64()
+        lib = _library()
+        _check(
+            lib.mrlang_cpu_design_lobes(
+                settings,
+                (ctypes.c_double * 15)(*asked),
+                kind,
+                coefficients,
+                ctypes.byref(result),
+                ctypes.byref(samples),
+                ctypes.byref(steps),
+            )
+        )
+        block = torch.empty(samples.value, 3, dtype=torch.float64)
+        lib.mrlang_cpu_design_take(result, block.data_ptr() if samples.value else None)
+        return block.to(dtype)
     held = float(pns_limit)
     for _ in range(6):
         nerve = {}

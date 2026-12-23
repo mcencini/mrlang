@@ -279,6 +279,70 @@ MRLANG_EXPORT const char *mrlang_cpu_design_lobe(const double *settings, const d
   return nullptr;
 }
 
+/// Three lobes that end together, one per axis, with the nerve response of
+/// the three together held under the target by cuts (../design/lobe.h,
+/// shortest_block).  `settings` holds the raster (s), the gradient and slew
+/// limits (T/m, T/m/s), whether time is counted from the end (1) or the start
+/// (0), the nerve target, the solves per duration and the steps per solve;
+/// `axes` holds, for x, y and z, the amplitude before and after the block
+/// (T/m) and the moments of order 0, 1, 2 (NaN for one that is free).
+/// `*result` holds the block, of `*samples` rows with a column per axis, for
+/// mrlang_cpu_design_take.
+MRLANG_EXPORT const char *mrlang_cpu_design_lobes(const double *settings, const double *axes,
+                                                  int nerve_kind, const double *nerve_model,
+                                                  void **result, int64_t *samples,
+                                                  int64_t *iterations) {
+  *result = nullptr;
+  *samples = 0;
+  *iterations = 0;
+  if (!(settings[0] > 0.0) || !(settings[1] > 0.0) || !(settings[2] > 0.0))
+    return "the raster, the gradient limit and the slew limit must be positive";
+  if (nerve_kind < 0 || nerve_kind > NerveModel::CHRONAXIE)
+    return "the nerve model is SAFE (0) or the chronaxie model (1)";
+  if (!(settings[4] > 0.0))
+    return "the nerve target must be positive";
+  const NerveModel model{nerve_kind, nerve_model};
+  Lobe lobes[3];
+  for (int axis = 0; axis < 3; ++axis) {
+    Lobe &lobe = lobes[axis];
+    const double *const asked = axes + 5 * axis;
+    lobe.dt = settings[0];
+    lobe.max_grad = settings[1];
+    lobe.max_slew = settings[2];
+    lobe.from_end = settings[3] != 0.0;
+    lobe.pns_target = settings[4];
+    lobe.rounds = static_cast<int>(settings[5]);
+    lobe.iterations = static_cast<int>(settings[6]);
+    lobe.cuts = true;
+    lobe.model = &model;
+    lobe.axis = axis;
+    lobe.start = asked[0];
+    lobe.end = asked[1];
+    if (std::fabs(lobe.start) > lobe.max_grad || std::fabs(lobe.end) > lobe.max_grad)
+      return "the amplitudes before and after the block must be within the gradient limit";
+    for (int order = 0; order < 3; ++order) {
+      lobe.has[order] = !std::isnan(asked[2 + order]);
+      lobe.moment[order] = lobe.has[order] ? asked[2 + order] : 0.0;
+    }
+  }
+  try {
+    const FlushSubnormals flush;
+    std::vector<double> g;
+    int64_t length = 0;
+    if (!shortest_block(lobes, 3, &g, &length, iterations))
+      return "no block of up to 2 s meets these moments within these limits";
+    const size_t n = static_cast<size_t>(length);
+    auto *const wave = new Wave(n);
+    for (size_t i = 0; i < n; ++i)
+      (*wave)[i] = {g[i], g[n + i], g[2 * n + i]};
+    *result = wave;
+    *samples = length;
+  } catch (const std::bad_alloc &) {
+    return "out of memory";
+  }
+  return nullptr;
+}
+
 /// The diffusion encoding of the shortest echo time for a b-value
 /// (../design/lobe.h).  `settings` holds the raster (s), the gradient and slew
 /// limits (T/m, T/m/s), the b-value (s/m^2), the time from the centre of the

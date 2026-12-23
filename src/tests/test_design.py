@@ -3000,6 +3000,78 @@ def test_lobes_together_under_a_nerve_model():
     )
 
 
+# Blocks for the next test, with the fewest samples for which three lobes
+# exist whose response together is at most 0.9: a second-order cone program,
+# solved with Clarabel outside of the tests (40 mT/m, 200 T/m/s, 10 us).
+BLOCKS = {
+    "one long axis": ([(1e-5, 0.0), (4e-6,), (-2e-5,)], 96, 184),
+    "three alike": ([(2e-5,), (2e-5,), (2e-5,)], 84, 159),
+    "two flow compensated": ([(1e-5, 0.0), (-2e-5, 0.0), (5e-6,)], 166, 264),
+}
+
+
+@pytest.mark.parametrize("name", BLOCKS)
+@pytest.mark.parametrize("model", [EXAMPLE, CHRONAXIE], ids=["safe", "chronaxie"])
+def test_lobes_hold_the_three_axes_together_as_one_constraint(name, model):
+    wanted, *shortest = BLOCKS[name]
+    shortest = shortest[model is CHRONAXIE]
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT, pns_model=model)
+    block = mr.design.lobes(wanted, **limits)
+    together = mr.design.pns(block, model, DT).norm(dim=-1)
+    # Under the limit with little to spare, and at most a hundredth longer
+    # than the shortest block there is (measured: 0 to 2 samples).
+    assert 0.89 < float(together.max()) <= 0.9
+    assert shortest <= len(block) <= shortest + max(1, shortest // 100)
+    found = mr.design.moments(block, DT)
+    for axis, row in enumerate(wanted):
+        for order, moment in enumerate(row):
+            size = (
+                float(
+                    (
+                        block[:, axis].abs() * (torch.arange(len(block)) * DT) ** order
+                    ).sum()
+                )
+                * DT
+            )
+            assert abs(float(found[order, axis]) - moment) < 1e-12 * size
+    assert float(block.abs().max()) <= 40e-3
+    ends = torch.zeros(1, 3, dtype=block.dtype)
+    steps = torch.cat([ends, block, ends]).diff(dim=0) / DT
+    assert float(steps.abs().max()) <= 200.0
+    # Holding each axis by the slew rule and lowering all three by a ratio is
+    # the quick way, and longer.
+    slowed = mr.design.lobes(wanted, pns_hold="slew", **limits)
+    assert len(block) < 0.95 * len(slowed)
+
+
+def test_lobes_held_together_between_amplitudes_and_with_an_idle_axis():
+    limits = dict(max_grad=40e-3, max_slew=200.0, dt=DT, pns_model=CHRONAXIE)
+    start, end = (0.01, 0.0, -0.02), (0.0, 0.005, 0.0)
+    block = mr.design.lobes(
+        [(1e-5,), (4e-6,), (-2e-5,)], start=start, end=end, **limits
+    )
+    before = torch.tensor([start], dtype=block.dtype)
+    after = torch.tensor([end], dtype=block.dtype)
+    assert (
+        float(torch.cat([before, block, after]).diff(dim=0).abs().max()) <= 200.0 * DT
+    )
+    # Read from rest at the amplitudes before the block.
+    assert float(mr.design.pns(block - before, CHRONAXIE, DT).norm(dim=-1).max()) <= 0.9
+    assert mr.design.moments(block, DT)[0].tolist() == pytest.approx(
+        [1e-5, 4e-6, -2e-5], rel=1e-12
+    )
+    # Time counted from the end, and an axis with nothing asked.
+    late = mr.design.lobes([(1e-5, 2e-9), (), (-2e-5, 0.0)], origin="end", **limits)
+    t = (torch.arange(len(late), dtype=torch.float64) + 0.5 - len(late)) * DT
+    assert float((late[:, 0] * t).sum() * DT) == pytest.approx(2e-9, rel=1e-9)
+    assert abs(float((late[:, 2] * t).sum() * DT)) < 1e-18
+    assert float(late[:, 1].abs().max()) == 0.0
+    assert float(mr.design.pns(late, CHRONAXIE, DT).norm(dim=-1).max()) <= 0.9
+    assert mr.design.lobes([(), (), ()], **limits).shape == (0, 3)
+    with pytest.raises(ValueError, match="order 0, 1 and 2"):
+        mr.design.lobes([(1e-5, 0.0, 0.0, 0.0), (), ()], **limits)
+
+
 def test_eddy_currents_left_by_a_waveform():
     # A rectangle: a step up at its start and one down at its end.
     dt, amplitude, constant = 10e-6, 0.03, 2e-3
