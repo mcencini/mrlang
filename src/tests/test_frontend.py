@@ -3284,7 +3284,7 @@ def test_frequency_sets_made_one_at_a_time(shape, rank, complex_basis):
     try:
         _nufft.BY_SET = False
         for how in ("sets", "lines") if len(shape) == 3 else ("sets",):
-            make = lambda: mr.NUFFT(  # noqa: E731
+            make = lambda how=how: mr.NUFFT(  # noqa: E731
                 traj, (*lead, *shape), weights=w, basis=basis, toeplitz=how
             )
             _nufft.BY_SET = False
