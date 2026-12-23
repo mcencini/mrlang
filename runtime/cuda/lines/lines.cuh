@@ -90,6 +90,19 @@ inline unsigned tile_of(unsigned P)
 
 inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T + 2); }
 
+/* The same for the innermost axis, whose lines are contiguous: a block may
+ * hold one or two of them and still read whole lines of memory.  A readout is
+ * often the long axis (wave encoding at three times 512), and it is here. */
+inline unsigned row_tile_of(unsigned P)
+{
+	const unsigned T = tile_of(P);
+
+	if (0 != T)
+		return T;
+
+	return (shared_of(P, 2) <= MRLANG_LINES_SHARED) ? 2 : (shared_of(P, 1) <= MRLANG_LINES_SHARED) ? 1 : 0;
+}
+
 /* What a card may want different, set without a rebuild
  * (mrlang_lines_tune): threads to a block, lines to a block in the passes
  * along outer axes and in the innermost one (0: tile_of), and `bare`, the
@@ -129,6 +142,11 @@ inline unsigned threads_for(unsigned P)
 inline unsigned tile_for(unsigned P, unsigned asked)
 {
 	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : tile_of(P);
+}
+
+inline unsigned row_tile_for(unsigned P, unsigned asked)
+{
+	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : row_tile_of(P);
 }
 
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
@@ -559,7 +577,7 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsig
 #ifdef MRLANG_LINES_DX
 	return false;
 #else
-	const unsigned T = tile_for(l.P, tune().inner);
+	const unsigned T = row_tile_for(l.P, tune().inner);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -974,7 +992,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	const unsigned T = tile_for(l.P, tune().inner);
+	const unsigned T = row_tile_for(l.P, tune().inner);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -1323,7 +1341,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = row_tile_of(l.P);
 	const cplx* table = twiddles(l.P);
 
 	if (0 == T)
@@ -1354,7 +1372,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t)
 template <class Op>
 bool pass_row(size_t rows, Length l, Op op, cudaStream_t, bool fwd, unsigned centred)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = row_tile_of(l.P);
 	const cplx* table = twiddles(l.P);
 
 	if (0 == T)

@@ -2050,6 +2050,8 @@ def test_line_transform_against_numpy(lines, tmp_path):
     rng = np.random.default_rng(3)
     lengths = [4, 8, 16, 32, 64, 128, 256, 512, 12, 24, 48, 96, 192, 384, 768]
     lengths += [20, 40, 80, 160, 36, 72, 60, 100, 200, 400]
+    # Matrices that are not cubes: one factor of two, odd parts of two stages.
+    lengths += [2, 6, 50, 62, 124, 180, 216, 230, 234, 270, 348, 450, 1152, 1536]
     for P in lengths:
         order = np.empty(P, np.uint32)
         assert lib.mrlang_test_order(P, order.ctypes) == 0
@@ -3163,19 +3165,22 @@ def test_generated_line_kernels_for_wave_encoding(encodes, masked, tmp_path):
         assert (y - want).norm() / want.norm() < 1e-5
 
 
-@pytest.mark.parametrize("encodes", [(8, 12), (16,)])
+@pytest.mark.parametrize(
+    "encodes, readout", [((8, 12), 24), ((16,), 24), ((6, 18), 1152)]
+)
 @pytest.mark.parametrize("masked", [False, True])
-def test_generated_line_kernels_for_the_wave_normal(encodes, masked, tmp_path):
+def test_generated_line_kernels_for_the_wave_normal(encodes, readout, masked, tmp_path):
     """The wave encoding's normal as one chain of line passes that turns:
     zero-fill and coil maps in the first load, readout, the wave's phase,
     phase encodes, the mask, and the same back, the crop and the coil sum
     in the last store.  The block is neither the image nor the answer: its
-    sizes are read off the point-spread function.  Against the plain way."""
+    sizes are read off the point-spread function.  Against the plain way,
+    also for few partitions and a long readout."""
     from mrlang._apply import _memref
     from mrlang._linop import resolved
 
     g = torch.Generator().manual_seed(29)
-    readout, image = 24, 16
+    image = 2 * readout // 3
     maps = torch.randn(3, *encodes, image, dtype=torch.complex64, generator=g)
     psf = mr.wave_psf(readout, encodes, 4.0, 18000.0, 3, 2.0, 0.1)
     mask = None
@@ -3188,6 +3193,50 @@ def test_generated_line_kernels_for_the_wave_normal(encodes, masked, tmp_path):
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
     x = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
+    y = torch.empty(N.oshape, dtype=torch.complex64)
+    args = []
+    for w in map(resolved, weights):
+        args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
+    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    want = N(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("spatial", [(8, 12, 16), (12, 32)])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("which", ["segments", "one map", "slices"])
+def test_generated_line_kernels_for_segments(spatial, masked, which, tmp_path):
+    """Segments of a Cartesian scan as one line kernel: the image times each
+    segment's weights in the first load, the segments added up at every
+    sample, the mask, spread again, and all of it back into one image; and
+    simultaneous slices, a stack of images under one phase per slice."""
+    from mrlang import _encodings
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    g = torch.Generator().manual_seed(37)
+
+    def c(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    L = 3
+    mask = (torch.rand(spatial, generator=g) > 0.5).float() if masked else None
+    if which == "slices":
+        N = _encodings._slices(c(2, L, *spatial), (L, *spatial), mask, c(L, *spatial)).N
+    else:
+        coils = 1 if which == "one map" else 4
+        E = mr.Sense(c(coils, *spatial), mask=mask)
+        N = mr.Segmented(E, c(L, spatial[-1]), c(L, *spatial), form="basis").N
+    made = _host_line_kernel(N, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    if which != "slices":
+        # The readout's weights are kept for one line, not for the volume.
+        assert (1, L, spatial[-1]) in [
+            tuple(w.shape) for w in map(resolved, weights) if torch.is_tensor(w)
+        ]
+    x = c(*N.ishape)
     y = torch.empty(N.oshape, dtype=torch.complex64)
     args = []
     for w in map(resolved, weights):

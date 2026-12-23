@@ -78,6 +78,10 @@ struct Stage {
  *    shares the pass along the innermost axis with it;
  *  - a packed matrix after a forward transform waits as the
  *    multiplications do, alone;
+ *  - a full matrix after a forward transform, multiplications, and its
+ *    adjoint wait too: the images behind the transform are added up at
+ *    every sample, weighted there, and spread again (segments along the
+ *    readout, simultaneous slices);
  *  - a transform along other axes after one that stands alone is a stage
  *    of its own: what waited is stored by the stage before (wave
  *    encoding: along the readout, the wave's phase, along the phase
@@ -106,6 +110,7 @@ struct Lines {
 	int uncrop = -1;            /* the crop after the transform back */
 	int into = -1, from = -1;   /* the matrix loaded through, and stored through */
 	int real_in = -1, real_out = -1;
+	int down = -1, up = -1;     /* the matrix onto the samples, and its adjoint */
 	State lines = None;
 	bool cropped = false;
 	bool turned = false;        /* stages that go both ways */
@@ -134,7 +139,7 @@ struct Lines {
 					return true;
 				}
 
-				if (((lines != Forward) && (lines != Inverse)) || (crop >= 0) || ((resize >= 0) && !turned) || (mix >= 0))
+				if (((lines != Forward) && (lines != Inverse)) || (crop >= 0) || ((resize >= 0) && !turned) || (mix >= 0) || (down >= 0))
 					return false;
 
 				crop = at;
@@ -176,6 +181,9 @@ struct Lines {
 				return true;
 			}
 
+			if ((down >= 0) != (up >= 0))
+				return false;
+
 			if ((lines == Forward) && f.adjoint && (1 == stages.size()) && (resize < 0) && (crop < 0)
 			    && (f.axes == all[fft].axes) && (f.centred == all[fft].centred)) {
 
@@ -188,7 +196,7 @@ struct Lines {
 			 * follows it. */
 			if ((lines == Forward) && (f.adjoint || turned)) {
 
-				if ((fill >= 0) || (mix >= 0) || (crop >= 0))
+				if ((fill >= 0) || (mix >= 0) || (down >= 0) || (crop >= 0))
 					return false;
 
 				turned = true;
@@ -202,7 +210,7 @@ struct Lines {
 			 * before it took: a stage of its own. */
 			if (((lines == Forward) && !f.adjoint) || ((lines == Inverse) && f.adjoint)) {
 
-				if ((fill >= 0) || (mix >= 0) || (crop >= 0))
+				if ((fill >= 0) || (mix >= 0) || (down >= 0) || (crop >= 0))
 					return false;
 
 				for (const Stage& st : stages)
@@ -246,7 +254,28 @@ struct Lines {
 				return true;
 			}
 
-			if ((lines != Forward) || (mix >= 0) || !waiting.empty() || !f.packed)
+			if ((lines != Forward) || (mix >= 0) || (up >= 0))
+				return false;
+
+			if (!f.packed) {
+
+				if ((down >= 0) != f.adjoint)
+					return false;
+
+				if (f.adjoint) {
+
+					up = at;
+					return true;
+				}
+
+				if (!waiting.empty())
+					return false;
+
+				down = at;
+				return true;
+			}
+
+			if ((down >= 0) || !waiting.empty())
 				return false;
 
 			mix = at;
@@ -269,7 +298,7 @@ struct Lines {
 				return true;
 
 			case Forward:
-				if (mix >= 0)
+				if ((mix >= 0) || (up >= 0))
 					return false;
 
 				waiting.push_back(at);
@@ -308,7 +337,7 @@ struct Lines {
 
 		if (lines == Forward) {
 
-			if (mix >= 0)
+			if ((mix >= 0) || (down >= 0))
 				return false;
 
 			store = std::move(waiting);

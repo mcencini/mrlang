@@ -1,7 +1,8 @@
 /*
  * The transform of a tile of lines held in a block's shared memory: mrlang's
- * own, for lengths m 2^k with m odd and at most MRLANG_LINES_ODD (2^k, 3 2^k,
- * 5 2^k, 9 2^k, 15 2^k, 25 2^k, ...) read at run time, so a kernel is compiled
+ * own, for even lengths m 2^k whose odd part m is one factor or a product of
+ * two, each at most MRLANG_LINES_ODD (2^k, 3 2^k, 5 2^k, 25 2^k, 45 2^k, 87 2^k,
+ * ...), read at run time, so a kernel is compiled
  * once and not once per length, on any card and under mrlang's license.
  *
  * It never reorders.  The forward transform is decimation in frequency
@@ -50,10 +51,14 @@ MRLANG_DEVICE cplx csub(cplx a, cplx b) { a.x -= b.x; a.y -= b.y; return a; }
 MRLANG_DEVICE cplx czero(void) { cplx z; z.x = 0.f; z.y = 0.f; return z; }
 
 /* The largest odd factor of a length: its part of the transform is done
- * directly, m values at a time, so it costs m multiplications a value. */
+ * directly, m values at a time, so it costs m multiplications a value.  An
+ * odd part above MRLANG_LINES_ONCE is taken as two such stages where it is
+ * a product (45 = 5 9: 14 multiplications, not 45).  Matrices that are not
+ * cubes come at such lengths: 180, 216, 230. */
 #ifndef MRLANG_LINES_ODD
-#define MRLANG_LINES_ODD 25
+#define MRLANG_LINES_ODD 31
 #endif
+#define MRLANG_LINES_ONCE 25
 
 /* A length: P = odd << log2. */
 struct Length {
@@ -61,6 +66,7 @@ struct Length {
 	unsigned P;
 	unsigned log2;
 	unsigned odd;
+	unsigned outer;	/* the odd part's first stage; odd / outer is the second, 1 if none */
 	unsigned bare;	/* timing only: the passes without their transforms */
 };
 
@@ -72,6 +78,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	l->P = P;
 	l->log2 = 0;
 	l->odd = P;
+	l->outer = P;
 	l->bare = 0;
 	return P >= 1;
 #endif
@@ -83,12 +90,23 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 		log2++;
 	}
 
-	if ((rest > MRLANG_LINES_ODD) || (log2 < 2))
+	if (log2 < 1)
+		return false;
+
+	unsigned outer = (rest <= MRLANG_LINES_ONCE) ? rest : 0;
+
+	/* The two factors nearest each other: the fewest multiplications. */
+	for (unsigned a = 3; (0 == outer) && (a <= MRLANG_LINES_ODD); a += 2)
+		if ((0 == rest % a) && (rest / a <= a))
+			outer = a;
+
+	if ((0 == outer) || (outer > MRLANG_LINES_ODD))
 		return false;
 
 	l->P = P;
 	l->log2 = log2;
 	l->odd = rest;
+	l->outer = outer;
 	l->bare = 0;
 	return true;
 }
@@ -112,8 +130,11 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 	return e;	/* cuFFTDx and the host's library leave the frequencies in their natural order */
 #else
 	/* Part r of the odd factor's m holds the frequencies m q + r, q
-	 * bit-reversed. */
-	return l.odd * reversed(e % N, l.log2) + e / N;
+	 * bit-reversed; with two stages, part r of the first's holds a r' + r,
+	 * r' the part of the second's. */
+	const unsigned part = e / N, second = l.odd / l.outer;
+
+	return l.odd * reversed(e % N, l.log2) + l.outer * (part % second) + part / second;
 #endif
 }
 
@@ -130,7 +151,9 @@ MRLANG_DEVICE unsigned spot(Length l, unsigned k)
 	if (1 == l.odd)
 		return reversed(k, l.log2);
 
-	return (k % l.odd) * (1u << l.log2) + reversed(k / l.odd, l.log2);
+	const unsigned r = k % l.odd, second = l.odd / l.outer;
+
+	return ((r % l.outer) * second + r / l.outer) * (1u << l.log2) + reversed(k / l.odd, l.log2);
 #endif
 }
 
@@ -329,6 +352,70 @@ struct local {
 	}
 };
 
+/* A stage of an odd factor m, on runs of L = m N values, done directly:
+ * y_r[j] = (sum_s a_s w_m^(r s)) w_L^(r j), m sequences of an m-th of the
+ * run, whose transforms are the frequencies m q + r. */
+struct direct {
+
+	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned L, unsigned m, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+	{
+		const unsigned N = L / m, step = P / L;
+
+		for (unsigned k = tid; k < (P / m) * T; k += nthreads) {
+
+			unsigned c, at;
+			split(k, T, &c, &at);
+
+			const unsigned j = at % N, base = (at / N) * L + j;
+			cplx* p = tile + c;
+			cplx a[MRLANG_LINES_ODD];
+
+			for (unsigned t = 0; t < m; t++)
+				a[t] = (base + t * N < filled) ? p[(size_t)(base + t * N) * Q] : czero();
+
+			for (unsigned r = 0; r < m; r++) {
+
+				cplx sum = a[0];
+
+				for (unsigned t = 1; t < m; t++)
+					sum = cadd(sum, cmul(a[t], tw[((r * t) % m) * N * step]));
+
+				p[(size_t)(base + r * N) * Q] = (0 == r) ? sum : cmul(sum, tw[(r * j) * step]);
+			}
+		}
+	}
+
+	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned L, unsigned m, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+	{
+		const unsigned N = L / m, step = P / L;
+
+		for (unsigned k = tid; k < (P / m) * T; k += nthreads) {
+
+			unsigned c, at;
+			split(k, T, &c, &at);
+
+			const unsigned j = at % N, base = (at / N) * L + j;
+			cplx* p = tile + c;
+			cplx u[MRLANG_LINES_ODD];
+
+			u[0] = p[(size_t)base * Q];
+
+			for (unsigned r = 1; r < m; r++)
+				u[r] = cmulc(p[(size_t)(base + r * N) * Q], tw[(r * j) * step]);
+
+			for (unsigned t = 0; (t < m) && (base + t * N < wanted); t++) {
+
+				cplx sum = u[0];
+
+				for (unsigned r = 1; r < m; r++)
+					sum = cadd(sum, cmulc(u[r], tw[((r * t) % m) * N * step]));
+
+				p[(size_t)(base + t * N) * Q] = sum;
+			}
+		}
+	}
+};
+
 /* How many of a power of two's steps are taken in registers: four (runs of
  * sixteen), or three where that leaves an even number for the passes of two
  * steps through shared memory; all of them for the shortest lengths. */
@@ -360,32 +447,13 @@ MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 
 	if (l.odd > 1) {
 
-		const unsigned m = l.odd;
+		direct::forward(tile, Q, T, P, P, l.outer, tw, filled, tid, nthreads);
+		N = P / l.odd;
 
-		N = P / m;
+		if (l.outer != l.odd) {
 
-		/* y_r[j] = (sum_s a_s w_m^(r s)) w^(r j): m sequences of an m-th
-		 * of the length, whose transforms are the frequencies m q + r. */
-		for (unsigned k = tid; k < N * T; k += nthreads) {
-
-			unsigned c, j;
-			split(k, T, &c, &j);
-
-			cplx* p = tile + c;
-			cplx a[MRLANG_LINES_ODD];
-
-			for (unsigned t = 0; t < m; t++)
-				a[t] = (j + t * N < filled) ? p[(size_t)(j + t * N) * Q] : czero();
-
-			for (unsigned r = 0; r < m; r++) {
-
-				cplx sum = a[0];
-
-				for (unsigned t = 1; t < m; t++)
-					sum = cadd(sum, cmul(a[t], tw[((r * t) % m) * N]));
-
-				p[(size_t)(j + r * N) * Q] = (0 == r) ? sum : cmul(sum, tw[(r * j) % P]);
-			}
+			MRLANG_SYNC();
+			direct::forward(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
 		}
 
 		MRLANG_SYNC();
@@ -403,6 +471,7 @@ MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 
 	switch (S) {
 
+	case 1: local<1>::forward(tile, Q, T, P, tw, filled, tid, nthreads); break;
 	case 2: local<2>::forward(tile, Q, T, P, tw, filled, tid, nthreads); break;
 	case 3: local<3>::forward(tile, Q, T, P, tw, filled, tid, nthreads); break;
 	default: local<4>::forward(tile, Q, T, P, tw, filled, tid, nthreads); break;
@@ -426,6 +495,7 @@ MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 
 	switch (S) {
 
+	case 1: local<1>::inverse(tile, Q, T, P, tw, more ? P : wanted, tid, nthreads); break;
 	case 2: local<2>::inverse(tile, Q, T, P, tw, more ? P : wanted, tid, nthreads); break;
 	case 3: local<3>::inverse(tile, Q, T, P, tw, more ? P : wanted, tid, nthreads); break;
 	default: local<4>::inverse(tile, Q, T, P, tw, more ? P : wanted, tid, nthreads); break;
@@ -443,32 +513,13 @@ MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 
 	if (l.odd > 1) {
 
-		const unsigned m = l.odd;
+		if (l.outer != l.odd) {
 
-		for (unsigned k = tid; k < N * T; k += nthreads) {
-
-			unsigned c, j;
-			split(k, T, &c, &j);
-
-			cplx* p = tile + c;
-			cplx u[MRLANG_LINES_ODD];
-
-			u[0] = p[(size_t)j * Q];
-
-			for (unsigned r = 1; r < m; r++)
-				u[r] = cmulc(p[(size_t)(j + r * N) * Q], tw[(r * j) % P]);
-
-			for (unsigned t = 0; (t < m) && (j + t * N < wanted); t++) {
-
-				cplx sum = u[0];
-
-				for (unsigned r = 1; r < m; r++)
-					sum = cadd(sum, cmulc(u[r], tw[((r * t) % m) * N]));
-
-				p[(size_t)(j + t * N) * Q] = sum;
-			}
+			direct::inverse(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
+			MRLANG_SYNC();
 		}
 
+		direct::inverse(tile, Q, T, P, P, l.outer, tw, wanted, tid, nthreads);
 		MRLANG_SYNC();
 	}
 }
