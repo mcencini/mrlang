@@ -235,6 +235,36 @@ def test_a_step_on_several_images():
         assert rel(g, one.grad) < 1e-6
 
 
+@pytest.mark.parametrize("warm", [False, True])
+def test_a_solve_goes_on_from_the_last_residual(warm):
+    """One product less per step; the same stopping test as without."""
+    A, b = problem("cpu", (16, 12))
+    x0 = cplx(*b.shape, seed=5) if warm else None
+    counted = []
+
+    def normal(v):
+        counted.append(1)
+        return A.N(v)
+
+    for tol in (0.0, 0.3):
+        block = mr.ADMMBlock([P.L1(0.1), P.L2(0.1)], cg_iters=4, cg_tol=tol)
+        images, products = [], []
+        for native, resumes in ((False, True), (True, True), (True, False)):
+            block.native = native
+            with torch.no_grad():
+                state = block.start(normal, b, x0)
+                if not resumes:
+                    state = dataclasses.replace(state, e=None)
+                counted.clear()
+                for _ in range(4):
+                    state = block(state, normal)
+            images.append(state.x)
+            products.append(len(counted))
+        assert rel(images[1], images[0]) < 1e-5
+        assert rel(images[2], images[0]) < 1e-5
+        assert products[2] - products[1] == 4
+
+
 # --- fixed points ---------------------------------------------------------------------
 
 

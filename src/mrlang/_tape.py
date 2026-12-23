@@ -37,6 +37,7 @@ from ._solvers import _penalised
 RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 TERMS = 4
+READY = 3  # a solve whose residual at the start is known
 
 
 class Op(ctypes.Structure):
@@ -67,8 +68,6 @@ class Layer(ctypes.Structure):
         ("tol", ctypes.c_double),
         ("iters", ctypes.c_int64),
         ("check", ctypes.c_int64),
-        ("started", ctypes.c_int32),
-        ("padding", ctypes.c_int32),
     ]
 
 
@@ -148,6 +147,22 @@ class Plain:
             self._normal, b, linear.G, rho, start, how, linear.precond
         )  # fmt: skip
 
+    def resume(self, b, terms, rho, linear: LinearSolve, start, e):
+        """``solve`` for ``b + sum_i c_i v_i``, given by the ``terms`` ``(c_i,
+        v_i)``, where ``e = b - (N + rho sum_j G_j^H G_j) start`` is known: that
+        saves an ``A^H A``.  Also returns ``e`` for the solution, without
+        gradients.  ``rho`` has to be the same as before."""
+        x = self.solve(self.sum((1.0, b), *terms), rho, linear, start)
+        return x, self.left(b.detach(), x.detach(), rho, linear)
+
+    @torch.no_grad()
+    def left(self, b, x, rho, linear: LinearSolve):
+        """``b - (N + rho sum_j G_j^H G_j) x``."""
+        out = b - self._normal(x)
+        for g in linear.G:
+            out = out - rho * (x if g is None else g.N(x))
+        return out.detach()
+
     def finish(self, made):
         """The arrays of what a step made."""
         return made
@@ -178,9 +193,10 @@ class Node:
         self.lifted = False  # whether that is the shrinkage's result
         self.grad = None  # DOT, TANGENT: what the number belongs to
         self.start = None  # SOLVE
+        self.known = None  # SOLVE that resumes: e and b, see ``Plain.resume``
 
     def reads(self):
-        extra = (self.point, self.start)
+        extra = (self.point, self.start, *(self.known or ()))
         return [v for _, v in self.source] + [v for v in extra if v is not None]
 
 
@@ -302,6 +318,20 @@ class Native:
         self.nodes.append(node)
         return self._made(out)
 
+    def resume(self, b, terms, rho, linear: LinearSolve, start, e):
+        ops = self._normal, *(g for g in linear.G if g is not None)
+        if any(self._apart(op, b.shape) for op in ops):
+            terms = [(c, self.materialize(v)) for c, v in terms]
+            start = self.materialize(start)
+            return Plain(self._normal).resume(b, terms, rho, linear, start, e)
+        e, at = e.detach(), self._in(b)
+        x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
+        node = self.nodes[-1]
+        node.known = self._in(e), at
+        node.dual = self._new(b.shape)  # the residual at the end
+        held = [(-(c.detach() if isinstance(c, torch.Tensor) else c), v) for c, v in terms]  # fmt: skip # noqa: E501
+        return x, self.sum((1.0, self._made(node.dual)), *held)
+
     # --- running --------------------------------------------------------------------
 
     def finish(self, made):
@@ -355,7 +385,14 @@ class Native:
             tuple(learned),
             tuple(
                 (
-                    (n.kind, tuple(v for _, v in n.source), n.start, id(n.what), n.dual)
+                    (
+                        n.kind,
+                        tuple(v for _, v in n.source),
+                        n.start,
+                        n.known,
+                        id(n.what),
+                        n.dual,
+                    )
                     if n.kind != SHRINK
                     else (n.kind, n.source[0][1], n.dual, bytes(n.what))
                 )
@@ -591,6 +628,7 @@ def transpose(plan: Plan, needs, given):
 
     for n in plan.nodes:
         inside = any(v in moving or moves(c) for c, v in n.source)
+        inside = inside or (n.known is not None and n.known[1] in moving)
         if inside or (n.t is not None and moves(n.t)):
             moving |= {n.out, n.dual} - {None}
 
@@ -667,9 +705,13 @@ def transpose(plan: Plan, needs, given):
             nodes.append(step)
             add(w, [(ONE, out), *duals])
         elif n.kind == SOLVE:
+            if not terms:  # none from the residual it ends with
+                continue
             out = new(shape)
             nodes.append(Node(SOLVE, out, terms, what=n.what, t=n.t))
             add(n.source[0][1], [(ONE, out)])
+            if n.known is not None:  # its source has e in the place of b
+                add(n.known[1], [(ONE, out)])
             if moves(n.t):  # K moves with rho: -Re <w, sum_j G_j^H G_j x>
                 x = old(n.out)
                 images = [x] * bool(n.what.identities)
@@ -814,6 +856,10 @@ class Compiled:
                 o.program = ctypes.pointer(self._view(s.what))
             elif s.kind == SOLVE:
                 o.system = ctypes.pointer(self._system(plan.normal))
+                o.terms = int(s.start is not None)
+                if s.known is not None:
+                    o.terms = READY
+                    o.input[0], o.input[1] = (self.cell[v] for v in s.known)
         linear = self.linear
         self.layer = Layer(
             self.ops,
@@ -822,8 +868,6 @@ class Compiled:
             0.0 if linear is None else linear.tol,
             0 if linear is None else linear.iters,
             1,
-            int(any(s.kind == SOLVE and s.start is not None for s in steps)),
-            0,
         )
 
     def _lower(self, nodes, shapes) -> list[Node]:
@@ -849,6 +893,8 @@ class Compiled:
                 n.source = []
             elif n.kind == SOLVE:
                 n.room = [self._extra(shapes, n.out) for _ in range(3)]  # r, p, q
+                if n.dual is not None:
+                    n.room[0] = n.dual
                 steps.append(Node(SUM, n.room[0], n.source))
                 start = [] if n.start is None else [(ONE, n.start)]
                 steps.append(Node(SUM, n.out, start))

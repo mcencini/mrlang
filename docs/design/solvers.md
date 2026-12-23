@@ -58,6 +58,9 @@ The tape collects them, and C++ runs them as one list (`runtime/layers.h`):
 - PyTorch sees one node per step. It keeps only what the transposed list reads.
   The derivative of a shrinkage is read off its result, so a step with an L1 norm
   keeps one image, one with an L2 norm none.
+- ADMM's state carries `b - (N + rho K) x`, so a solve starts from the residual the
+  last one ended with: one `A.N` fewer per step, for one more array, as in
+  `mr.admm`. Not with a `rho` per iteration.
 - Arrays inside a step share memory once the last operation that reads them is over.
 - A network, or a prior that C++ does not know, ends the list. It runs in PyTorch
   between two lists, each still in one piece.
@@ -93,6 +96,11 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator. Nothing of this has been timed on
 a card yet.
+
+Not done, as it saves nothing measurable: keeping the gradient step of IST and FISTA
+unformed between iterations, to fuse it with the next shrinkage. On the CPU that
+is 0.3 % of a step at 128^3 with 8 coils and nothing at 256^2; all vector passes
+together are about 6 % of a step there.
 
 ## Deep equilibrium
 
