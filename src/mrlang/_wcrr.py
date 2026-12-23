@@ -37,6 +37,9 @@ __all__ = ["WCRR"]
 
 #: Voxels that go through together: enough for launches not to matter on a card.
 _TOGETHER = 1 << 18
+#: Rows of partial sums for the gradients of the weights, and for those of the levels.
+#: On a card the first are blocks and the second threads, 128 to a block.
+_ROWS = {"cpu": (64, 64), "cuda": (512, 1 << 15)}
 _TURNS = (None, (-3, -2), (-3, -1), (-2, -1))  # planes of a quarter turn each
 
 
@@ -301,7 +304,6 @@ class _Filters:
         shape = (ctypes.c_int64 * 5)(
             self.widths[i], self.widths[i + 1], new, *self.plane
         )
-        kind = a.device.type
         call = (
             a.data_ptr(),
             None if into is None else into.data_ptr(),
@@ -312,11 +314,15 @@ class _Filters:
             share,
             int(add),
         )
-        run = getattr(network_library(kind), f"mrlang_{kind}_filter3")
+        self._run("filter3", *call)
+
+    def _run(self, name: str, *call) -> None:
+        kind = self.device.type
+        run = getattr(network_library(kind), f"mrlang_{kind}_{name}")
         if kind == "cpu":
             run(*call, torch.get_num_threads())
         else:
-            with _stream(a.device) as stream:
+            with _stream(self.device) as stream:
                 _check(run(*call, stream))
 
 
@@ -445,6 +451,26 @@ class _Pull(_Filters):
         self.d_beta = torch.zeros((), dtype=torch.float64, device=self.device)
         self.d_scale = torch.zeros_like(self.scales, dtype=torch.float64)
         self.d_weights = [torch.zeros_like(w) for w in weights]
+        if self.compiled:
+            weak = beta.new_tensor([self.net.weak_convexity])
+            self.settings = torch.cat([beta.detach()[None], weak, self.scales.flatten()])
+            of_weights, of_levels = _ROWS[self.device.type]
+            self.levels = beta.new_zeros(of_levels, 1 + self.scales.numel())
+            self.sums = [w.new_zeros(of_weights, w.numel()) for w in weights] if self.of_weights else []  # fmt: skip # noqa: E501
+            taps = torch.arange(27, dtype=torch.int32).view(3, 3, 3)
+            self.turned = [
+                (taps if t is None else taps.rot90(-1, t)).contiguous() for t in _TURNS
+            ]
+
+    def finish(self) -> None:
+        """Adds up what the kernels left in rows."""
+        if self.compiled:
+            sums = self.levels.sum(0, dtype=torch.float64)
+            self.d_beta += sums[0]
+            self.d_scale += sums[1:].view_as(self.d_scale)
+            for total, rows in zip(self.d_weights, self.sums, strict=False):  # none: not asked for
+                cout, cin, *extent = total.shape
+                total += rows.sum(0).view(*extent, cin, cout).permute(4, 3, 0, 1, 2)
 
     def _range(self, a: int, b: int, layers: int, depth: int):
         """The planes that ``layers`` filters need for ``a`` to ``b``."""
@@ -503,7 +529,11 @@ class _Pull(_Filters):
         """Adds the gradient of the weights of filter ``i``, turned back."""
         pad, total = self.net._pad, self.d_weights[i]
         if self.compiled:
-            a, d = a.movedim(-1, 0), d.movedim(-1, 0)
+            rows = self.sums[i]
+            shape = (ctypes.c_int64 * 5)(*self.widths[i : i + 2], *d.shape[:3])
+            turned = self.turned[turn].data_ptr()
+            self._run("weights3", a.data_ptr(), d.data_ptr(), shape, turned, rows.data_ptr(), len(rows))  # fmt: skip # noqa: E501
+            return
         g = torch.nn.grad.conv3d_weight(a[None], total.shape, d[None], padding=(0, pad, pad))  # fmt: skip # noqa: E501
         axes = _TURNS[turn]
         total += g if axes is None else g.rot90(1, axes)
@@ -542,9 +572,13 @@ class _Pull(_Filters):
         """The derivatives with respect to ``u`` and, ``phi(u)``, to ``v``; those of
         ``beta`` and the scales are added up.  Averaged over the orientations."""
         share, weak, beta = 1.0 / len(self.tables), self.net.weak_convexity, self.beta
-        s = self.scales.flatten()
-        s = s if self.compiled else s[:, None, None, None]
-        axes = (0, 1, 2) if self.compiled else (1, 2, 3)
+        if self.compiled:  # in place
+            count, rows = math.prod(u.shape[:3]), self.levels
+            at = None if v is None else v.data_ptr()
+            self._run("bend", u.data_ptr(), at, count, self.settings.data_ptr(), energy, share, rows.data_ptr(), len(rows))  # fmt: skip # noqa: E501
+            return u, v
+        s = self.scales.flatten()[:, None, None, None]
+        axes = (1, 2, 3)
         t = u * s
         steep, near = (beta * t).abs() < 1, t.abs() < 1
         phi = ((beta * t).clamp(-1, 1) - weak * t.clamp(-1, 1)) / s
@@ -670,6 +704,7 @@ class _Job:
                 part = pull.add(part, g, weight, a, b, depth)
                 if part is not None:
                     self._of(dx[k], low, high - low).add_(self._leave(x, part, 1.0 / self.scale))  # fmt: skip # noqa: E501
+            pull.finish()
             d_beta = d_beta + pull.d_beta
             if needs[2]:
                 d_scales[row] += pull.d_scale

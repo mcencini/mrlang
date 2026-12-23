@@ -360,6 +360,11 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             fn.restype = num if kind == "cpu" else ctypes.c_char_p
             last = num if kind == "cpu" else ptr
             fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, last]
+            pull = getattr(lib, f"mrlang_{kind}_weights3")
+            bend = getattr(lib, f"mrlang_{kind}_bend")
+            pull.restype = bend.restype = fn.restype
+            pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
+            bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 

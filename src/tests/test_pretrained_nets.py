@@ -163,15 +163,24 @@ class Card:
     """WCRR's kernel for a card, run on the host in place of the host's own."""
 
     def __init__(self, folder):
-        fn = card_on_host.library("potential.cuh", folder).mrlang_cuda_filter3
-        ptr = ctypes.c_void_p
-        fn.restype = ctypes.c_char_p
-        fn.argtypes = [ptr] * 6 + [ctypes.c_float, ctypes.c_int, ptr]
-        self.fn = fn
+        lib = card_on_host.library("potential.cuh", folder)
+        ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
+        for name, given in (
+            ("filter3", [ptr] * 6 + [f32, num]),
+            ("weights3", [ptr] * 5 + [num]),
+            ("bend", [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num]),
+        ):
+            fn = getattr(lib, f"mrlang_cuda_{name}")
+            fn.restype, fn.argtypes = ctypes.c_char_p, [*given, ptr]
+            setattr(self, f"mrlang_cpu_{name}", self._run(fn))
 
-    def mrlang_cpu_filter3(self, *call):
-        *call, _threads = call
-        assert self.fn(*call, None) is None
+    @staticmethod
+    def _run(fn):
+        def run(*call):
+            *call, _threads = call
+            assert fn(*call, None) is None
+
+        return run
 
 
 @pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
@@ -186,6 +195,17 @@ def test_the_kernel_of_a_card(tmp_path, monkeypatch):
     for a, b in zip(net.both(x, 0.03), want, strict=True):
         assert rel(a, b) < ROUNDING
     assert rel(net.energy(x, 0.03), want[0]) < ROUNDING
+    # Trained, with few rows of partial sums, as every lane is a thread here.
+    monkeypatch.setattr(_wcrr, "_ROWS", {"cpu": (3, 128)})
+    net.requires_grad_()
+    x, sigma = noise(net, (1, 2, 7, 5, 4), 0.03), torch.tensor(0.03)
+    given = [x.requires_grad_(), sigma.requires_grad_(), *net.parameters()]
+
+    def grads(f):
+        energy, g = f(net, x, sigma)
+        return torch.autograd.grad(energy.sum() + g.square().sum(), given)
+
+    same_derivatives(grads(type(net).both), grads(exactly))
 
 
 @pytest.mark.parametrize("device", DEVICES)

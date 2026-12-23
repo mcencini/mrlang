@@ -188,8 +188,10 @@ the same time and memory.
 | on the card | weights | 986 ms, 294 MiB (522) | 706 ms, 12744 MiB (14494) |
 | on the card | both | 996 ms, 355 MiB (594) | 731 ms, 12744 MiB (14548) |
 
-The weights cost the difference: their gradients still come from PyTorch's convolutions
-(`_correlate`), in many small calls. A kernel for them would be the next step.
+The weights cost the difference: their gradients still came from PyTorch's convolutions, in
+many small calls, and the step between the filters was some twenty PyTorch operations.
+Both have kernels since (`weights3` and `bend` in `runtime/potential.h`). On the CPU that
+takes the 96^3 step below to 2.6 s and 0.41 GB. Not yet measured on a card.
 
 On the CPU, 96^3, 4 threads: 4.2 s and 0.65 GB for the process at most; all at once with
 PyTorch's own derivatives 4.9 s and 2.0 GB. A second derivative or forward mode still
