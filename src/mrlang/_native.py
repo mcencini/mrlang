@@ -9,6 +9,7 @@ function, an operator the memory planner runs in slabs) is a callback here.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 from collections.abc import Callable, Sequence
@@ -24,7 +25,6 @@ from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
 KERNEL, HOST, SCALE, ADD = range(4)
 APART = 2  # a start in host memory, as in runtime/solvers.h
-CG_P = 2  # the search direction, likewise
 INPUT, OUTPUT = -1, -2
 MAX_ARGS, MAX_RANK = 160, 8
 
@@ -74,6 +74,27 @@ class Pool:
         self.free: list[int] = []
         self.error: BaseException | None = None
         self._pointers = None
+        #: Memory nobody needs while a prior runs, lent to it (``lend``).
+        self.spare: torch.Tensor | None = None
+
+    @contextlib.contextmanager
+    def lend(self):
+        """The arrays in ``spare`` give their memory back to PyTorch, and have
+        some again afterwards, maybe elsewhere; what is in them is lost."""
+        if self.spare is None:
+            yield
+            return
+        held = self.spare.untyped_storage()
+        size, old = held.nbytes(), held.data_ptr()
+        held.resize_(0)
+        try:
+            yield
+        finally:
+            held.resize_(size)
+            for i, b in enumerate(self.buffers):
+                at = self._pointers[i] or 0
+                if old <= at < old + size:
+                    self._pointers[i] = b.data_ptr()
 
     def add(self, t: torch.Tensor) -> int:
         self.buffers.append(t)
@@ -379,6 +400,8 @@ class ProxStep:
         self.prior, self.shape, self.kind = prior, tuple(shape), pool.device.type
         self.call = getattr(prior, "prox", prior)
         self.why = "" if hasattr(prior, "prox") else "a function"
+        #: Whether it is called with what is in host memory as it is.
+        self.from_host = bool(getattr(prior, "from_host", False))
         self.c = c = Prox()
         c.size = math.prod(self.shape)
         c.rank = len(self.shape)
@@ -501,14 +524,18 @@ def _hooks(
 ) -> Hooks:
     def prox(_context, index: int, buffer: int, step: float) -> int:
         def call() -> None:
-            z = at = pool.buffers[buffer]
-            if z.device != pool.device:
-                # A prior sees the card: in the search direction's array,
-                # which nobody needs between two linear solves.
-                at = pool.buffers[CG_P].copy_(z)
-            out = steps[index].call(at, step)
-            if out is not z:
-                z.copy_(out)
+            z, prior = pool.buffers[buffer], steps[index]
+            with pool.lend():
+                at = z
+                if z.device != pool.device:
+                    if prior.from_host:
+                        _settle(pool.device)
+                    else:
+                        at = z.to(pool.device)
+                out = prior.call(at, step)
+                if out is not z:
+                    z.copy_(out)
+                del at, out
 
         return pool.guard(call)
 
@@ -625,6 +652,15 @@ def _doubles(values: Sequence[float]):
 def _start(b: torch.Tensor, x0: torch.Tensor | None) -> torch.Tensor:
     x = torch.zeros(b.shape, dtype=b.dtype, device=b.device)
     return x if x0 is None else x.copy_(x0)
+
+
+def home(x: torch.Tensor, device) -> torch.Tensor:
+    """``x`` where the caller's arrays are.  From a card into page-locked memory,
+    which PyTorch keeps for the next: pages the process has not touched yet
+    take longer than the crossing."""
+    if x.device.type != "cuda" or torch.device(device).type != "cpu":
+        return x.to(device)
+    return torch.empty(x.shape, dtype=x.dtype, pin_memory=True).copy_(x)
 
 
 def _room(like: torch.Tensor, device, shape=None, apart=False) -> torch.Tensor:
@@ -789,6 +825,8 @@ def admm(
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
     N = Program(normal, pool)
     splits, steps, programs, duals = [], [], [], []
+    if away and not linear and not any(wholes):
+        pool.spare = room
     each = zip(G, priors, shapes, sizes, wholes, strict=True)
     for j, (g, p, shape, size, whole) in enumerate(each):
         at = pool.add(part(whole)) if whole else -1

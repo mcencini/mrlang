@@ -184,7 +184,7 @@ def _cg(
     apart = _stream.apart(b, vectors, device, [1] * (2 if precond is None else 1))
     with _stream.reserve(b, vectors - apart, device):
         x = _native.cg(*args, device=device, apart=apart)
-    return x.to(b.device)
+    return _native.home(x, b.device)
 
 
 def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
@@ -576,8 +576,10 @@ def admm(
     On a card that is short of memory (see ``mr.memory``) the duals, the splits,
     the image and the residual stay in page-locked host memory, as many as are
     needed, where the card reaches them.  Then the search direction and its
-    image under the operator are all the card holds, and a prior that is a
-    network works in their memory.  Splits behind a transform (total
+    image under the operator are all the card holds, and their memory is free
+    while a prior that is called back runs.  It gets its argument on the card, or
+    in host memory if it says so (``ImplicitPrior(from_host=True)``; a
+    ``mr.Denoiser`` does).  Splits behind a transform (total
     variation), and everything where residuals are computed, stay on the card.
 
     The residuals cost one more adjoint ``G_j^H`` per iteration and are only
@@ -650,7 +652,7 @@ def admm(
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
         x, u, rho = _run_admm(*given, **how, **where, image_only=not recording)
-    x = x.to(b.device)
+    x = _native.home(x, b.device)
     if not recording or not iters:
         return x
     return _admm_solution(x, u, rho, normal, b, priors, G, vectors, how)
