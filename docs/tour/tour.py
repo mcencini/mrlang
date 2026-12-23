@@ -274,3 +274,56 @@ pattern = (torch.rand(6, small, small) < 0.4).float()
 E = mr.Sense(two, mask=pattern, sets=True, basis=basis)
 print(E)
 print(E.N.plan().splitlines()[0])
+
+print("\n=== 10. Simulating a sequence ===")
+
+# A sequence is written pulse by pulse; the simulation (extended phase
+# graphs) is compiled, and PyTorch differentiates by angles, times and tissue.
+T1 = torch.tensor([800.0, 1300.0])  # ms
+T2 = torch.tensor([70.0, 100.0])
+train = mr.Train()
+for _ in range(8):
+    train.pulse(math.radians(15)).wait(2e-3).sample().wait(8e-3).spoil()
+signal = mr.EPGSequence(train)(T1, T2)  # (echoes, tissues)
+print("8 echoes of 2 tissues:", tuple(signal.shape), "last:", signal.abs()[-1])
+
+
+# The same simulation as the score of a design: the flip angle with the most
+# signal when the block repeats forever.
+def gre(p):
+    return mr.Train().pulse(p["flip"]).wait(2e-3).sample().wait(8e-3).spoil()
+
+
+score = mr.design.signal_score(gre, T1=1000.0, T2=80.0)
+best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})
+print(
+    "tuned flip %.1f degrees, Ernst angle %.1f"
+    % (
+        math.degrees(float(best.values["flip"])),
+        math.degrees(math.acos(math.exp(-10 / 1000))),
+    )
+)
+
+print("\n=== 11. Designing gradients and pulses ===")
+
+# The fastest gradient along a spiral within the scanner's limits.
+t = torch.linspace(0, 1, 4000)
+turns = 2 * math.pi * 16 * t
+k = 500.0 * t[:, None] * torch.stack([turns.cos(), turns.sin()], -1)  # 1/m
+g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6)
+print(
+    "spiral: %.2f ms, peak %.1f mT/m, slew %.0f T/m/s"
+    % (
+        g.shape[0] * 10e-3,
+        1e3 * g.norm(dim=-1).max(),
+        mr.design.slew(g, 10e-6).norm(dim=-1).max(),
+    )
+)
+
+# A 90 degree slice-selective pulse and what it costs.
+b1 = mr.design.slr(math.pi / 2, duration=2e-3, dt=4e-6, time_bandwidth=4.0)
+power = mr.design.rf_power(b1, 4e-6, duration=10e-3)
+print(
+    "pulse: %d samples, peak B1 %.1f uT, rms %.2f uT over a 10 ms TR"
+    % (b1.numel(), 1e6 * b1.abs().max(), 1e6 * power.rms)
+)
