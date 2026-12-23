@@ -243,11 +243,10 @@ class _Reduced(NonlinearOperator):
     """``M(x) - y`` in a few numbers per voxel, for fits without an encoding.
 
     Of each voxel's products ``[J, M(x) - y]^H [J, M(x) - y]``, which the kernel
-    adds up while it simulates, only the triangular factor is kept.  Models
-    without such a kernel get it by a QR factorization of each voxel's ``[J, y - M(x)]``, which takes the
-    ``rows`` of the signal down to one more than the parameters and keeps every
-    product a fit is made of: ``J^H J``, ``J^H r`` and ``|r|``.  The signal and
-    its Jacobian exist for a slab of voxels at a time, where kept whole they
+    adds up while it simulates, only the triangular factor is kept: one row more
+    than the parameters, and every product a fit is made of, ``J^H J``, ``J^H r``
+    and ``|r|``.  Models without such a kernel get it by a QR factorization of
+    ``[J, M(x) - y]``, a slab of voxels at a time.  Kept whole, a Jacobian would
     take most of a fit's memory: 750 MiB for 500 samples of 256 x 256 voxels.
     (BlochSim cuts voxels into chunks the same way, ``_execution.py``.)"""
 
