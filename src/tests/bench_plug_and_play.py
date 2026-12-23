@@ -35,7 +35,7 @@ import types
 import mrlang as mr
 import torch
 from bench_tolerance import LEVELS, delics, device, given, prepared, problem
-from mrlang import _stream
+from mrlang import _denoiser, _stream
 
 CARD = device == "cuda"
 CONTRASTS = 3
@@ -70,7 +70,7 @@ class Stages:
     def __call__(self, name: str):
         if CARD:
             torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
+            _denoiser._count_afresh(torch.device("cuda", 0))
             self.held.setdefault(name, []).append(self.used())
         self.now, start = name, time.perf_counter()
         yield
@@ -82,8 +82,13 @@ class Stages:
         self.now = None
         self.seconds.setdefault(name, []).append(time.perf_counter() - start)
 
-    def report(self) -> None:
+    def stop(self) -> None:
+        """Before Python ends: a thread still in the driver then aborts it."""
         self.done.set()
+        if self.thread.is_alive():
+            self.thread.join()
+
+    def report(self) -> None:
         print(
             "| stage | calls | s | first, s | held before | card MiB | PyTorch's MiB |"
         )
@@ -238,8 +243,16 @@ def with_admm(stages, N, b, diagonal, D, W):
 
 
 def main() -> None:
-    A, y = encoding()
     stages = Stages()
+    try:
+        run(stages)
+    finally:
+        stages.stop()
+
+
+def run(stages) -> None:
+    A, y = encoding()
+    stages.base = stages.used()
     with stages("A^H y"):
         b = A.H(y).cpu()
     del y
