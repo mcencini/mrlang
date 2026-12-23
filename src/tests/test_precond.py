@@ -239,6 +239,39 @@ def test_unrolled_admm_block(device):
     assert rel(state.x, mr.admm(A.N, b, prior, iters=6, **how)) < 1e-3
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("real", [False, True])
+def test_every_frequency_of_a_large_image_is_inverted(device, real):
+    """256 x 256 matrices, some of them singular, where a batched eigenvalue
+    solver runs out of workspace on a card, and none is left out."""
+    from mrlang._precond import _Bound, _upper
+
+    k, count = 4, 256 * 256
+    g = torch.Generator().manual_seed(2)
+    a = torch.randn(count, k, k, dtype=torch.complex64, generator=g)
+    a = a.real.contiguous() if real else a
+    a[::7, 1:] = 0  # one direction sampled
+    a[::1001] = 0  # nothing sampled
+    Q = a.mH @ a
+    i, j = _upper(k, "cpu")
+    flat, out = Q[:, i, j].T.to(device), torch.empty_like(Q[:, i, j].T).to(device)
+    least = 1e-4 * float(Q.diagonal(dim1=1, dim2=2).real.max())
+    bound = object.__new__(_Bound)
+    bound.c = type("Image", (), {"shape": (k, 256, 256)})
+    bound._invert(flat, out, None, 0.1, least)
+    eye = torch.eye(k, dtype=torch.float64)
+    want = torch.linalg.inv(
+        Q.to(eye.dtype if real else torch.complex128) + (0.1 + least) * eye
+    )
+    want = want[:, i, j].T
+    assert (out.cpu() - want).abs().max() < 1e-4 * want.abs().max()
+    # A matrix that rounding left short of positive.
+    flat[:, 5] = 0
+    flat[0, 5] = -1.0
+    bound._invert(flat, out, None, 0.0, least)
+    assert out.isfinite().all() and float(out[0, 5].real) > 0
+
+
 def test_what_it_refuses():
     A = ENCODINGS["radial"]()
     b = torch.ones(6, 5, dtype=torch.complex64)

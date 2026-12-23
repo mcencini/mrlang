@@ -22,7 +22,7 @@ from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, RealPart, _produc
 from ._shape import Permute, Reshape
 
 #: Matrices inverted at a time.
-_CHUNK = 1 << 16
+_CHUNK = 1 << 14
 
 #: Added to a circulant that stands for a model's derivative as well, relative
 #: to its mean: voxels differ more than one circulant can say.  Between 0.3
@@ -220,10 +220,20 @@ class _Bound:
             part = slice(at, at + _CHUNK)
             Q = _unpacked(flat[:, part], k, i, j)
             extra = lam if shift is None else (shift[part] + lam)[:, None, None]
-            # A frequency nobody sampled has a singular matrix.
-            values, vectors = torch.linalg.eigh(Q + extra * eye)
-            values = values.clamp_(min=least).reciprocal_()
-            Q = (vectors * values[:, None, :].to(Q.dtype)) @ vectors.mH
+            Q += extra * eye
+            # ``least`` more on the diagonal, as a frequency nobody sampled has
+            # a singular matrix.  Not eigh: on a card it takes 0.26 MiB of
+            # workspace per matrix of 4 x 4, and fails for a chunk of them.
+            L, failed = torch.linalg.cholesky_ex(Q + least * eye)
+            inv = torch.linalg.solve_triangular(L, eye.expand_as(L), upper=False)
+            inv = inv.mH @ inv
+            if failed.any():  # a floor within rounding: few, so on the CPU
+                bad = failed.nonzero()[:, 0]
+                values, vectors = torch.linalg.eigh(Q[bad].cpu())
+                values = values.clamp_(min=least).reciprocal_()
+                one = (vectors * values[:, None, :].to(Q.dtype)) @ vectors.mH
+                inv[bad] = one.to(inv.device)
+            Q = inv
             out[:, part] = Q[:, i, j].T
 
 
