@@ -202,6 +202,33 @@ MRLANG_DEVICE cplx* staged(cplx* smem, const cplx* table, unsigned P, unsigned t
 	return smem + P;
 }
 
+/* A load or a store that is handed where the pass is -- the place along
+ * its line, its row and its column -- where the compiler wrote one, so
+ * that a weight along one axis is found without dividing the place. */
+template <class Op>
+MRLANG_DEVICE auto load_at(const Op& op, size_t g, unsigned line, unsigned row, unsigned col, int) -> decltype(op.load(g, line, row, col))
+{
+	return op.load(g, line, row, col);
+}
+
+template <class Op>
+MRLANG_DEVICE cplx load_at(const Op& op, size_t g, unsigned, unsigned, unsigned, long)
+{
+	return op.load(g);
+}
+
+template <class Op>
+MRLANG_DEVICE auto store_at(const Op& op, size_t g, cplx v, unsigned line, unsigned row, unsigned col, int) -> decltype(op.store(g, v, line, row, col))
+{
+	op.store(g, v, line, row, col);
+}
+
+template <class Op>
+MRLANG_DEVICE void store_at(const Op& op, size_t g, cplx v, unsigned, unsigned, unsigned, long)
+{
+	op.store(g, v);
+}
+
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
  * transform, write the first `n_out` -- `op.store(g, v)`. */
 template <class Op>
@@ -226,7 +253,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 
 		const unsigned from = m.gather ? order(l, j) : j;
 
-		tile[(size_t)j * Q + c] = (x0 + c < m.nx) ? signed_at(op.load(in + (size_t)from * m.S_in + c), from, m.centred) : czero();
+		tile[(size_t)j * Q + c] = (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
 	}
 
 	MRLANG_SYNC();
@@ -256,7 +283,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 		const unsigned to = m.scatter ? order(l, j) : j;
 
 		if (x0 + c < m.nx)
-			op.store(out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred));
+			store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
 }
 
@@ -614,7 +641,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 	for (unsigned k = tid; k < m.n_in * T; k += nthreads) {
 
 		unsigned c = k % T, j = k / T;
-		cplx v = (x0 + c < m.nx) ? op.load(in + (size_t)j * m.S_in + c) : czero();
+		cplx v = (x0 + c < m.nx) ? load_at(op, in + (size_t)j * m.S_in + c, j, blockIdx.y, (unsigned)(x0 + c), 0) : czero();
 		held[j * Q + c].x = v.x;
 		held[j * Q + c].y = v.y;
 	}
@@ -654,7 +681,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 			cplx v;
 			v.x = held[j * Q + c].x;
 			v.y = held[j * Q + c].y;
-			op.store(out + (size_t)j * m.S_out + c, v);
+			store_at(op, out + (size_t)j * m.S_out + c, v, j, blockIdx.y, (unsigned)(x0 + c), 0);
 		}
 	}
 }
