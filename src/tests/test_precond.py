@@ -174,7 +174,7 @@ def test_admm_in_cpp_follows_rho_as_the_python_loop_does(dynamic, device, monkey
     how = {"rho": 0.05 * top, "iters": 15, "dynamic_rho": dynamic}
     M = mr.Circulant(A)
     x = mr.admm(A.N, b, priors, precond=M, **how)
-    monkeypatch.setattr(_solvers._native, "library", lambda b: None)
+    monkeypatch.setattr(_solvers._native, "library", lambda *_: None)
     assert rel(mr.admm(A.N, b, priors, precond=M, **how), x) < 1e-3
 
 

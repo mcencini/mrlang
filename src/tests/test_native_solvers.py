@@ -69,6 +69,54 @@ def test_cg_does_what_the_python_loop_does(device, name, warm):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", NAMES)
+def test_cg_with_vectors_in_host_memory(device, name):
+    """The iterate, then the residual too: the same numbers either way."""
+    A, b = problem(device)
+    normal, _ = operators(A, device)[name]
+    for x0 in (None, b.flip(0)):
+        for tol in (0.0, 1e-2):
+            args = normal, b, 0.1, x0, 20, tol, 2
+            want = _native.cg(*args)
+            for apart in (1, 2):
+                got = _native.cg(*args, apart=apart)
+                assert got.device.type == "cpu"
+                assert torch.equal(got, want.cpu())
+
+
+def test_what_a_short_card_leaves_to_the_host(monkeypatch):
+    b, card = torch.empty((4, 1 << 18), dtype=torch.complex64), torch.device("cuda", 0)
+    one = 8 << 20
+    monkeypatch.setattr(_stream, "_device", lambda d: card)
+    for free, apart in ((8, 0), (6, 0), (5, 1), (4, 2), (1, 2)):
+        monkeypatch.setattr(_stream, "free_memory", lambda _, n=free: n * one * 5 // 4)
+        assert _stream.apart(b, 4, card, 2) == apart
+        assert _stream.apart(b, 4, torch.device("cpu"), 2) == 0
+    monkeypatch.setattr(_stream, "free_memory", lambda _: 100 * one)
+    with mr.memory(budget=5 * one):
+        assert _stream.apart(b, 4, card, 2) == 1
+        assert _stream.apart(b, 5, card, 1) == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("precond", [False, True])
+def test_cg_from_host_memory(precond):
+    A, b = problem("cuda", (256, 240))
+    how = {"iters": 8, "precond": mr.Circulant(A) if precond else None}
+    want = mr.cg(A.N, b, lam=0.1, **how).cpu()
+    with mr.memory(budget="1MiB"):  # the vectors alone take two
+        assert _stream.apart(b, 4, b.device, 2) == 2
+        assert rel(mr.cg(A.N, b, lam=0.1, **how).cpu(), want) < 1e-6
+    host = b.cpu().requires_grad_()
+    got = mr.cg(A.N, host, lam=0.1, device="cuda", **how)
+    assert got.device.type == "cpu" and rel(got.detach(), want) < 1e-6
+    got.abs().square().sum().backward()
+    leaf = b.clone().requires_grad_()
+    mr.cg(A.N, leaf, lam=0.1, **how).abs().square().sum().backward()
+    assert rel(host.grad, leaf.grad.cpu()) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
     "dtype,precond",
     [(torch.complex64, False), (torch.complex64, True), (torch.complex128, False)],
@@ -189,7 +237,7 @@ TV["L1, TV, TV"] = lambda w: [P.L1(w), TV["TV"](w), TV["TV, L1"](w)[0]]
 
 def in_python(solve, monkeypatch):
     with monkeypatch.context() as m:
-        m.setattr(_native, "library", lambda like: None)
+        m.setattr(_native, "library", lambda *_: None)
         return solve()
 
 
@@ -674,7 +722,7 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array():
         patch.setattr(_apply, "_run", watched)
         x = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(_native, "library", lambda like: None)
+        patch.setattr(_native, "library", lambda *_: None)
         want = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     assert rel(x, want) < 1e-4
     assert seen and all(seen)

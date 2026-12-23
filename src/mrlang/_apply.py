@@ -339,6 +339,8 @@ def _run(
                 x = _run(step.op, x, out=out if step is last else None)
             elif isinstance(step.op, _Scale) and i > 0 and _owns_result(plan.steps[i - 1].op):  # fmt: skip # noqa: E501
                 x = x.mul_(step.op.value)
+            elif out is not None and step is last and getattr(step.op, "_into", False):
+                x = step.op._apply_native(x, out)
             else:
                 x = step.op._apply_native(x).resolve_conj().resolve_neg()
         return x

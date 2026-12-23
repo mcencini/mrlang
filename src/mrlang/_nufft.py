@@ -403,6 +403,7 @@ class _SetWalk(LinearOperator):
     """
 
     _native = True
+    _into = True  # writes where it is told to, if its first unit can
     _sets = True  # coil maps around it go into every set: _linop._product
 
     def __init__(self, shape, host, makers, device, around=None, state=None):
@@ -459,7 +460,7 @@ class _SetWalk(LinearOperator):
             f"on {self.device.type}; {how}"
         )
 
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
         from ._apply import _run
 
         terms = self.terms
@@ -503,7 +504,7 @@ class _SetWalk(LinearOperator):
                 sure = self.state["adds"] = False
                 before = (calls["fused"], calls["plain"])
             wait()
-            y = _run(terms[i][1], x)
+            y = _run(terms[i][1], x, out=into if out is None else None)
             if sure is None:
                 one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
                 # On a card: the switch is the card library's.
@@ -1959,7 +1960,10 @@ class _SenseNUFFT(LinearOperator):
     """``NUFFT @ Multiply(maps)`` (or its adjoint) on an NVIDIA card as one
     step: the coil maps are applied where cuFINUFFT moves between the image
     and its oversampled grid, and the weights on the samples in place, so the
-    stack of coil images is never stored."""
+    stack of coil images is never stored.  With a basis, a coefficient at a
+    time (bartorch ``nufft_fi_adjoint``, src/csrc/substitute/nufft_finufft.c),
+    its row of the basis multiplied into the weights: neither the coil images
+    of the other coefficients nor its own are stored."""
 
     _native = True
     _label = "cuFINUFFT, coil maps and weights fused"
@@ -1968,6 +1972,8 @@ class _SenseNUFFT(LinearOperator):
         self.nufft, self.maps = nufft, maps
         self.adjoint = nufft.adjoint
         image, samples = nufft.spatial, (maps.shape[0], *nufft.samples)
+        if nufft.basis is not None:
+            image = (nufft.basis.shape[0], *image)
         self.ishape, self.oshape = (
             (samples, image) if self.adjoint else (image, samples)
         )
@@ -1988,21 +1994,22 @@ class _SenseNUFFT(LinearOperator):
             nufft, mult = first, second.op
         else:
             return None
-        if (
-            not isinstance(mult, Multiply)
-            or len(nufft.batch) != 1
-            or nufft.basis is not None
-        ):
+        if not isinstance(mult, Multiply) or len(nufft.batch) != 1:
             return None
-        w = mult.weights
+        w, image, maps = mult.weights, nufft.spatial, (*nufft.batch, *nufft.spatial)
+        if nufft.basis is not None:  # the maps are shared by the coefficients
+            image = (nufft.basis.shape[0], *image)
+            maps = (*nufft.batch, 1, *nufft.spatial)
+            if nufft.batch == (1,) and w.dim() == len(maps) and 1 in mult._constant:
+                w = w[:, :1]  # one coil: ``Multiply`` repeated it for each
         if (
             mult.pairs
             or w.dtype != torch.complex64
-            or tuple(w.shape) != (*nufft.batch, *nufft.spatial)
-            or mult.ishape != nufft.spatial
+            or tuple(w.shape) != maps
+            or tuple(mult.ishape) != tuple(image)
         ):
             return None
-        return _SenseNUFFT(nufft, w)
+        return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         n = self.nufft
@@ -2016,7 +2023,24 @@ class _SenseNUFFT(LinearOperator):
         x = x.contiguous()
         scale = n._scale if n.weights is None else 1.0
         image, samples = (out, x) if self.adjoint else (x, out)
-        n._points.run_sense(self.adjoint, image, samples, self.maps, n.weights, scale)
+        run = n._points.run_sense
+        if n.basis is None:
+            run(self.adjoint, image, samples, self.maps, n.weights, scale)
+            return out
+        B = n.basis
+        frames = (*B.shape[1:], *(1,) * (len(n.samples) - B.dim() + 1))
+        part = None if self.adjoint or len(B) == 1 else torch.empty_like(out)
+        for a in range(B.shape[0]):
+            row = B[a].reshape(frames)
+            row = row.expand(n.samples) if n.weights is None else row * n.weights
+            row = row.to(torch.complex64).contiguous()
+            if self.adjoint:
+                run(True, image[a], samples, self.maps, row, scale)
+            else:  # the first lands in place, the others are added to it
+                into = part if a else out
+                run(False, image[a], into, self.maps, row, scale)
+                if a:
+                    out.add_(part)
         return out
 
     def _name(self) -> str:

@@ -1875,7 +1875,7 @@ def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch)
 def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage):
     """bartorch's pair kernels (paired_cuda.so) against the generated set
     kernels, on the 32^3 grid they are built for."""
-    from mrlang import _paired
+    from mrlang import _apply, _paired
 
     if not _paired.takes((32, 32, 32), coefficients):
         pytest.skip("paired_cuda.so is not built for this case")
@@ -1907,6 +1907,10 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
                 # The maps go through the kernels a coil at a time, with a
                 # basis too: no image of all coils before or after.
                 assert "Coils.H @ Pairs @ Coils" in E.N.plan()
+            # Written where a solver wants it, whatever was there.
+            pairs, into = _apply._plan(E.N, x.device).steps[-1].op, x + 3
+            assert pairs._apply_native(x, into) is into
+            assert (into - results[how]).norm() <= 1e-6 * into.norm()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
     # The function in host memory, a pair of sets at a time on the card
@@ -3421,6 +3425,70 @@ def test_the_line_libraries_are_here():
         pytest.skip("no card libraries in this build")
     assert (kernels / "lines_fast_cuda.so").is_file()
     assert _runtime.line_libraries() == [_runtime.fast_lines(), _runtime.lines()]
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("complex_basis", [False, True])
+@pytest.mark.parametrize("coils", [1, 3])
+def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis):
+    """The step a card takes for coil maps beside a NUFFT with a basis, here
+    over a stand-in for ``run_sense`` made of plain transforms."""
+    from mrlang._nufft import _SenseNUFFT
+
+    torch.manual_seed(0)
+    traj = torch.rand(5, 60, 3) * 8 - 4
+    maps = torch.randn(coils, 8, 8, 8, dtype=torch.complex64)
+    basis = torch.randn(2, 5, dtype=torch.complex64 if complex_basis else torch.float32)
+    weights = torch.rand(5, 60) if weighted else None
+    A = mr.Sense(maps, traj=traj, basis=basis, weights=weights)
+    nufft, C = A.factors
+    cuda = torch.device("cuda")
+    steps = (
+        _SenseNUFFT.match(C, nufft, cuda),
+        _SenseNUFFT.match(nufft.H, C.H, cuda),
+    )
+    assert all(steps)
+    points = nufft._points
+
+    def run_sense(adjoint, image, samples, maps, weights, scale):
+        w = 1.0 if weights is None else weights
+        if adjoint:
+            each = torch.empty_like(maps)
+            points.run(True, len(maps), each, (samples * torch.conj(w)).contiguous())
+            image.copy_((each * maps.conj()).sum(0) * scale)
+        else:
+            points.run(False, len(maps), (image * maps).contiguous(), samples)
+            samples.mul_(w * scale)
+
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    y = torch.randn(A.oshape, dtype=torch.complex64)
+    for step, given, wanted in zip(steps, (x, y), (A(x), A.H(y)), strict=True):
+        assert tuple(step.ishape) == tuple(given.shape)
+        points.run_sense = run_sense
+        out = step._apply_native(given)
+        del points.run_sense
+        assert out.shape == wanted.shape
+        assert (out - wanted).norm() < 1e-5 * wanted.norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no card")
+@pytest.mark.parametrize("coils", [1, 3])
+def test_coil_transform_with_a_basis_on_a_card(coils):
+    """Fused there, and the same numbers as on the CPU."""
+    torch.manual_seed(0)
+    n = 16
+    traj = torch.rand(5, 900, 3) * n - n / 2
+    maps = torch.randn(coils, n, n, n, dtype=torch.complex64)
+    given = dict(basis=torch.randn(2, 5), weights=torch.rand(5, 900))
+    settings = dict(tolerance=1e-5, upsampling=2.0)
+    A = mr.Sense(maps, traj=traj, **given, **settings)
+    given = {k: v.cuda() for k, v in given.items()}
+    B = mr.Sense(maps.cuda(), traj=traj.cuda(), **given, **settings)
+    assert "coil maps and weights fused" in B.H.plan("cuda")
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    y = torch.randn(A.oshape, dtype=torch.complex64)
+    assert (B(x.cuda()).cpu() - A(x)).norm() < 1e-4 * A(x).norm()
+    assert (B.H(y.cuda()).cpu() - A.H(y)).norm() < 1e-4 * A.H(y).norm()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
