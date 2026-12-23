@@ -192,6 +192,29 @@ BART (458 s to 150 s on one node). Each of its steps, as a rule here:
 | Fully sampled Cartesian readout: one inverse transform along it before the solve, then independent 2-D problems, several at once with four cores each | missing. `SKIP_CONSTANT_AXES` skips the readout per application, which was slower; this rewrites the whole solve | normal-operator rewrites and `mri.each`: where the mask is `same` along an axis the transform `mixes`, the transform along it moves to the data, the axis becomes separable (`separable` then says so), and the solver runs the pieces side by side. Needs the labels to see `same` along an inner axis. Measurable in the cloud |
 | Locally low rank in one pass over shifted blocks, without shifting the image | present (`runtime/low_rank.h`: blocks start at a cyclic shift) | solver thread; nothing to do |
 
+### The CPU schedule: first measurement
+
+The card's blocks compiled as C++ (`src/tests/bench_lines_cpu.py`; one
+thread, `-O3 -march=native`, 4-core cloud machine, same results to 2e-7):
+
+| Operator | Plain CPU kernels | Card's blocks on the CPU |
+| --- | --- | --- |
+| Cartesian normal, 4 x 96^3 | 34 ms | 348 ms |
+| zero-filled convolution, 4 x 96^3 to 192^3 | 318 ms | 1987 ms |
+| Cartesian normal, 8 x 256^2 | 3.1 ms | 23 ms |
+| zero-filled convolution, 8 x 256^2 to 512^2 | 17 ms | 123 ms |
+
+Six to ten times slower, although every tile stays within 48 KiB. So the
+panels are not gained by reusing the card's blocks: those spend their time
+in a radix-2 transform written for threads of a block (strides over a
+thread index, shared-memory stages), where the plain kernels call oneMKL.
+The schedule of Algorithm 1 has to be written for the host as its own
+target of the pass: the same rules and the same load, middle and store
+code, but a panel of rows gathered into a buffer that fits the cache,
+transformed by the library a batch of lines at a time, and panels spread
+over threads. That is the next measurement; until it exists the cost
+model keeps no CPU numbers.
+
 ## Thresholds that should be a cost model
 
 Each of these is a constant set from one or two measurements, most on the
