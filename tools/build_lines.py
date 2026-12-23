@@ -66,12 +66,59 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     return units
 
 
+def host(out: pathlib.Path, given: pathlib.Path | None) -> None:
+    """lines_cpu_<level>.so: the zero-filled forms with the host as the
+    target of the same generated code (lines.cuh under
+    MRLANG_LINES_LIBRARY: panels of lines, the CPU library's transform,
+    the runtime's threads).  They bind to runtime_cpu_<level>.so when
+    loaded, as the plain kernels do."""
+    from toolchain import TARGETS, _level_flags, host_target
+
+    target = host_target()
+    assert target == TARGETS[target.name]
+    cxx = os.environ.get("CXX", "g++")
+    strip = os.environ.get("STRIP", "strip")
+    lines = ROOT / "runtime" / "cuda" / "lines"
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        units = sorted(given.glob("*.cu")) if given else emitted(work, "corner")
+        if not units:
+            sys.exit("no kernels to compile")
+        units.append(lines / "support.cu")
+        for level in target.levels:
+            flags = ["-O3", "-std=c++17", "-fPIC", "-DMRLANG_LINES_LIBRARY"]
+            flags += ["-ffp-contract=fast", "-fno-math-errno", "-Wno-psabi"]
+            flags += ["-I", str(lines), *_level_flags(level)]
+
+            def compile_(unit: pathlib.Path, flags=flags, level=level) -> pathlib.Path:
+                obj = work / f"{unit.stem}.{level}.o"
+                run = [cxx, *flags, "-x", "c++", "-c", str(unit), "-o", str(obj)]
+                subprocess.run(run, check=True)
+                return obj
+
+            with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+                objs = list(pool.map(compile_, units))
+            dst = out / f"lines_cpu_{level}{target.suffix}"
+            tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+            link = [*build_modules.LINK, "-lm"]
+            subprocess.run([cxx, *map(str, objs), *link, "-o", str(tmp)], check=True)
+            subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
+            os.replace(tmp, dst)
+            size = dst.stat().st_size / 2**10
+            print(f"{dst.name}: {len(units) - 1} kernels, {size:.0f} KiB")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build lines_cuda.so.")
     parser.add_argument("out", nargs="?", type=pathlib.Path)
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--emit", type=pathlib.Path, help="only write the kernels")
     stage.add_argument("--units", type=pathlib.Path, help="compile written kernels")
+    parser.add_argument(
+        "--host",
+        action="store_true",
+        help="the CPU libraries (lines_cpu_<level>.so) in place of the card's",
+    )
     parser.add_argument(
         "--dx",
         type=int,
@@ -86,6 +133,9 @@ def main() -> None:
         return
     out = args.out or ROOT / "src" / "mrlang" / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
+    if args.host:
+        host(out, args.units)
+        return
     nvcc = os.environ.get("NVCC", "nvcc")
     cxx = os.environ.get("CXX", "g++")
     strip = os.environ.get("STRIP", "strip")

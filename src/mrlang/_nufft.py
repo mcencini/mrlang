@@ -549,7 +549,7 @@ class NUFFT(LinearOperator):
             chosen = "pairs"
         elif isinstance(out, _paired.Octet):
             chosen = "octet"
-        elif self.toeplitz == "lines":
+        elif self.toeplitz == "lines" or self._panels():
             chosen = "lines"
         elif getattr(out, "_sets", False) or isinstance(out, _SetWalk):
             chosen = "sets"
@@ -634,7 +634,7 @@ class NUFFT(LinearOperator):
             psf = torch.fft.fftn(psf, dim=axes)
             return torch.fft.fftshift(psf, dim=axes)
 
-        if self.toeplitz == "lines":
+        if self.toeplitz == "lines" or self._panels():
             return self._zero_filled(psf_points, energy, big, whole)
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
@@ -1009,6 +1009,28 @@ class NUFFT(LinearOperator):
             off = (k - k.round()).abs().amax(0)
             self._grid_axes = tuple(bool(v <= self._on_grid) for v in off.flip(0))
         return self._grid_axes
+
+    def _panels(self) -> bool:
+        """Whether A^H A is, by default, the convolution on the zero-filled
+        grid run as panels of lines: on the CPU, in 3-D, without a basis.
+
+        Measured on four cores (docs/design/compiler-roadmap.md, "The CPU
+        schedule"): 4 coils 96^3, 66 ms against 132 ms for the sets; 8 coils
+        160^3, 769 against 1758; one thread 299 against 434.  The function
+        takes what the eight sets take.  In 2-D the plain kernels are
+        faster, and a matrix in the middle is not written for the host yet.
+        """
+        from ._runtime import cpu_lines
+
+        return (
+            self.toeplitz is True
+            and self.traj.device.type == "cpu"
+            and len(self.spatial) == 3
+            and self.basis is None
+            and not any(self._whole_axes())
+            and self._stream_sets is None
+            and cpu_lines() is not None
+        )
 
     def _by_sets(self, device: torch.device) -> bool:
         """Whether A^H A walks the frequency sets (lean) or transforms the

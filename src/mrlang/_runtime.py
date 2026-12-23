@@ -484,7 +484,47 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
         fused = _line_kernel(text, fn)
         if fused is not None:
             return fused
+    # On the CPU the same generated kernels run as panels of lines
+    # (lines_cpu_*.so), for the zero-filled convolution only: measured
+    # faster there in 3-D, slower for a product at the image's own size.
+    if kind == "cpu" and not double and "{corner}" in text:
+        fused = _panel_kernel(text, fn)
+        if fused is not None:
+            return fused
     return fn
+
+
+@functools.cache
+def cpu_lines():
+    """lines_cpu_<level>.so (tools/build_lines.py --host), or None."""
+    path = _file("lines", "cpu")
+    if not path.is_file() or os.environ.get("MRLANG_LINES_CPU") == "0":
+        return None
+    runtime("cpu")  # its transform and its threads
+    return ctypes.CDLL(str(path))
+
+
+def _panel_kernel(text: str, plain):
+    """The line kernel of a form with the host as its target, where one was
+    built: the plain kernel's arguments, and 1 or 4 where it does not take
+    the product (a pass not written for the host), when the plain one runs."""
+    lib = cpu_lines()
+    fused = None if lib is None else getattr(lib, symbol(text, True), None)
+    if fused is None:
+        return None
+    fused.restype = ctypes.c_int
+
+    def run(*args) -> None:
+        code = fused(*args)
+        if code in (1, 4) and plain is not None:
+            LINE_CALLS["plain"] += 1
+            return plain(*args)
+        LINE_CALLS["fused"] += 1
+        if code:
+            raise RuntimeError(f"mrlang line kernel failed with code {code}")
+
+    run.fused = True
+    return run
 
 
 @functools.cache

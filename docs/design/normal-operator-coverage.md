@@ -98,3 +98,14 @@ A^H A on white noise and 3e-8 on a smooth object; centre-out spokes in one
 corner of k-space, 0.7 to 1.2 % with 13 to 26 % of the grid kept. Time is
 unchanged (32^3: 4.7 to 3.6 ms, 48^3: 11.0 to 11.9 ms). That is why it is
 not on by default here, where bartorch has it on. Not run on a card.
+
+## CPU default in 3-D (2026-12-23)
+
+Off the grid along three axes, without a basis, the normal on the CPU is
+now the convolution on the zero-filled grid, run by the compiler's line
+kernels as panels (`lines_cpu_<level>.so`; `NUFFT._panels`), where the
+frequency sets were: 4 coils 96^3, 4 threads, 70 ms against 117 to 132.
+`toeplitz="sets"` asks for the sets. With a basis, in 2-D, with whole
+coordinates along an axis and wherever that library is not built, the
+sets remain. Source of the schedule and all timings:
+`compiler-roadmap.md`, "The CPU schedule".

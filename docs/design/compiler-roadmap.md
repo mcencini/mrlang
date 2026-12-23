@@ -276,9 +276,17 @@ passes inside one z-plane (the generated kernel takes five passes over
 the volume, the trial three): a choice of schedule for the compiler to
 make on the host, next. As in the trial, a Cartesian normal at the
 image's size and 2-D lose to the plain kernels (20 against 8 ms; 5.9
-against 3.5 ms) and are not to take this path. Not yet done: building
-these into the CPU libraries, the look-up at run time, the default for
-3-D on the CPU, a packed matrix in the middle.
+against 3.5 ms) and do not take this path.
+
+In the library since: `tools/build_lines.py --host` builds
+`lines_cpu_<level>.so` (the 24 zero-filled forms, 0.4 to 0.5 MiB a level),
+`_runtime.kernel` looks a form up there on the CPU, and `NUFFT._panels`
+makes the zero-filled convolution the CPU default in 3-D without a basis.
+Through `mr.Sense(...).N`, 4 threads: 4 coils 96^3 70 ms (sets 117 to
+132), 4 coils 64^3 24 ms (40), 8 coils 48 x 64 x 80 39 ms (72); the same
+operator to 2e-7. Not yet: a packed matrix in the middle (subspace keeps
+the sets), three passes instead of five, other platforms' libraries
+(built by the packaging jobs).
 
 ## Thresholds that should be a cost model
 

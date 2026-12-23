@@ -555,7 +555,9 @@ def test_toeplitz_by_frequency_sets_is_the_gridding_normal(shape):
     g = torch.Generator().manual_seed(111)
     traj = (torch.rand(300, ndim, generator=g) - 0.5) * torch.tensor(spatial)
     x = torch.randn(shape, dtype=torch.complex64, generator=g)
-    A = mr.NUFFT(traj, shape)
+    # By name: in 3-D the CPU's default is the zero-filled convolution in
+    # panels (test_the_cpu_default_in_3d_is_the_convolution_in_panels).
+    A = mr.NUFFT(traj, shape, toeplitz="sets")
     G = mr.NUFFT(traj, shape, toeplitz=False)
     assert rel(A.N(x), G.N(x)) < 5e-3
     plan = A.N.plan()
@@ -3138,3 +3140,31 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     assert fn(*_memref(x), *args, *_memref(y)) == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
+    """In 3-D on the CPU the Toeplitz normal is the zero-filled convolution,
+    run by the generated line kernels as panels (lines_cpu_*.so): the same
+    operator as the sets and as the gridding, and the fused kernel runs."""
+    from mrlang import _runtime
+
+    if _runtime.cpu_lines() is None:
+        pytest.skip("lines_cpu_*.so is not built")
+    g = torch.Generator().manual_seed(41)
+    shape = (10, 12, 14)
+    traj = (torch.rand(900, 3, generator=g) - 0.5) * torch.tensor(shape)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    E = mr.Sense(maps, traj=traj)
+    N = E.N
+    assert "zero-filled" in N.plan() and "1 fused kernel" in N.plan()
+    before = _runtime.LINE_CALLS["fused"]
+    got = N(x)
+    assert _runtime.LINE_CALLS["fused"] == before + 1
+    sets = mr.Sense(maps, traj=traj, toeplitz="sets").N(x)
+    assert (got - sets).norm() / sets.norm() < 1e-5
+    slow = E.H(E(x))
+    assert (got - slow).norm() / slow.norm() < 5e-3
+    # 2-D keeps the sets there.
+    flat = mr.NUFFT(traj[:, 1:], shape[1:]).N
+    assert "zero-filled" not in flat.plan()
