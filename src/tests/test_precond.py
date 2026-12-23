@@ -193,7 +193,6 @@ def test_gradients_are_those_of_the_solution(device):
     long solve without."""
     A, b, top = problem("radial", device)
     M, goal = mr.Circulant(A), random(48, 48).to(device)
-    size = float(b.abs().max())
 
     def grads(solve):
         rhs = b.clone().requires_grad_()

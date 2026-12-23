@@ -439,6 +439,13 @@ class Split:
         return max(sizes, default=1)
 
     @functools.cached_property
+    def zero_filled(self) -> bool:
+        """Whether the core is a zero-filled convolution, which on a card
+        the compiler writes as one kernel of line passes."""
+        ops = (f.op if isinstance(f, _Adjoint) else f for f in self.core)
+        return any(getattr(f, "corner", False) for f in ops)
+
+    @functools.cached_property
     def weights(self) -> list[torch.Tensor]:
         """The weights that are sliced with the slab."""
         seen: list[torch.Tensor] = []
@@ -598,6 +605,14 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             budget = _allowed(free, s)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
+    elif _walks(split, device, host, input_on_host):
+        # bartorch's pair kernels take every coil in one call for the same
+        # reason (paired.cu): the volumes held are those of one entry
+        # however many there are, and a unit of the function that is one
+        # call adds into the answer.  A40, 192^3, rank 4, 4 coils, four
+        # units: 115 ms and 2006 MiB whole against 136 ms and 2438 MiB a
+        # coil at a time.
+        slab, why = split.count, "one line kernel walks the entries itself"
     elif each * split.count <= budget and (
         device.type != "cuda" or per * split.count <= WHOLE_UP_TO
     ):
@@ -628,6 +643,16 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     else:
         split.cache[kept_key] = (now, c)
     return c
+
+
+def _walks(split: Split, device, host, input_on_host: bool) -> bool:
+    """Whether the split's core runs on this card as one generated line
+    kernel, which loops over the entries itself with one entry's volumes."""
+    if device.type != "cuda" or host or input_on_host or not split.zero_filled:
+        return False
+    from . import _runtime
+
+    return _runtime.lines() is not None
 
 
 def _mib(n: int) -> str:

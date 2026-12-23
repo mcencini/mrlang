@@ -149,6 +149,16 @@ def host(
             print(f"{dst.name}: {len(units) - 1} kernels, {size:.0f} KiB")
 
 
+#: The kernels shipped a second time with cuFFTDx as the transform of a line
+#: (lines_fast_cuda.so): the Toeplitz normal with a real subspace function
+#: kept as bfloat16, in its form with all passes shared (`lines`) and in
+#: four units by parity (the lean form), at the lengths of 192^3 and 256^3
+#: images.  Other forms, lengths and ranks run the same kernel with our own
+#: transform from lines_cuda.so.
+FAST = ("mrlang_k_7106e002d483dff470c4", "mrlang_k_e643141d6dcc8293c438")
+FAST_LENGTHS = [192, 256, 384, 512]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build lines_cuda.so.")
     parser.add_argument("out", nargs="?", type=pathlib.Path)
@@ -168,6 +178,12 @@ def main() -> None:
         "at these lengths, commas between (lines_dx<the largest>_cuda.so; "
         "zero-filled forms only)",
     )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="lines_fast_cuda.so: the FAST kernels with cuFFTDx (needs "
+        "`pip install nvidia-mathdx`)",
+    )
     parser.add_argument("--symbols", default="", help="only these kernels (commas)")
     parser.add_argument(
         "--having", default="", help="with --dx: only forms with these texts (commas)"
@@ -184,6 +200,9 @@ def main() -> None:
     if args.host:
         host(out, args.units, args.target)
         return
+    if args.fast:
+        args.dx = FAST_LENGTHS
+        args.symbols = ",".join(FAST)
     nvcc = os.environ.get("NVCC", "nvcc")
     cxx = os.environ.get("CXX", "g++")
     strip = os.environ.get("STRIP", "strip")
@@ -198,6 +217,8 @@ def main() -> None:
             if args.units
             else emitted(work, only, set(filter(None, args.symbols.split(","))))
         )
+        if args.units and args.symbols:
+            units = [u for u in units if u.stem in args.symbols.split(",")]
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
         if not units:
@@ -234,6 +255,9 @@ def main() -> None:
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             objs = list(pool.map(compile_, units))
         dst = out / (f"lines_dx{max(args.dx)}_cuda.so" if args.dx else "lines_cuda.so")
+        if args.fast:
+            dst = out / "lines_fast_cuda.so"
+            build_modules.mathdx_notices(mathdx, out)
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
         link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
         subprocess.run(

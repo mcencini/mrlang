@@ -3443,6 +3443,20 @@ def test_coil_transform_with_a_basis_on_a_card(coils):
     assert (B.H(y.cuda()).cpu() - A.H(y)).norm() < 1e-4 * A.H(y).norm()
 
 
+def test_the_line_libraries_are_here():
+    """Both card libraries of line kernels ship (they load without a card),
+    and the one with cuFFTDx is tried first."""
+    import pathlib
+
+    from mrlang import _runtime
+
+    kernels = pathlib.Path(_runtime.__file__).parent / "_kernels"
+    if not (kernels / "lines_cuda.so").is_file():
+        pytest.skip("no card libraries in this build")
+    assert (kernels / "lines_fast_cuda.so").is_file()
+    assert _runtime.line_libraries() == [_runtime.fast_lines(), _runtime.lines()]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
 @pytest.mark.parametrize("splits", [1, 2, 3])
 def test_units_add_into_one_answer_on_a_card(splits):
@@ -3465,3 +3479,6 @@ def test_units_add_into_one_answer_on_a_card(splits):
         got = E.N(x)
         assert (got - want).norm() <= 5e-3 * want.norm()
     assert _runtime.LINE_CALLS["plain"] == was["plain"]
+    if splits:
+        # Every coil in one call, so that a unit is one kernel and adds.
+        assert E.N.state.get("adds") is True

@@ -582,9 +582,66 @@ def lines():
     lib = ctypes.CDLL(str(path))
     lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_stream.restype = None
+    return _lines_entries(lib)
+
+
+def _lines_entries(lib):
+    lib.mrlang_lines_stream.argtypes = [ctypes.c_void_p]
+    lib.mrlang_lines_stream.restype = None
     lib.mrlang_lines_held_bytes.restype = ctypes.c_uint64
     lib.mrlang_lines_release.restype = None
+    lib.mrlang_lines_tune.restype = ctypes.c_int
+    lib.mrlang_lines_middle_waits.argtypes = [ctypes.c_void_p]
+    lib.mrlang_lines_middle_waits.restype = None
+    lib.mrlang_lines_middle_marks.restype = None
+    lib.mrlang_lines_forget.restype = None
+    lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
+    lib.mrlang_lines_marked_wait.restype = ctypes.c_int
     return lib
+
+
+@functools.cache
+def fast_lines():
+    """lines_fast_cuda.so: a few of the line kernels a second time, with
+    cuFFTDx as the transform of a line (tools/build_lines.py --fast: the
+    Toeplitz normal with a real subspace function at common lengths), or
+    None where it was not built, with MRLANG_LINES_FAST=0, or beside another
+    build named by MRLANG_LINES_LIBRARY.  A kernel of it answers 1 for what
+    it was not compiled for, and the one of lines_cuda.so runs."""
+    path = pathlib.Path(__file__).parent / "_kernels" / "lines_fast_cuda.so"
+    off = os.environ.get("MRLANG_LINES_FAST") == "0"
+    if off or "MRLANG_LINES_LIBRARY" in os.environ or not path.is_file():
+        return None
+    if lines() is None:
+        return None
+    return _lines_entries(ctypes.CDLL(str(path)))
+
+
+def line_libraries() -> list:
+    """The line-kernel libraries here, the one tried first in front.  Each
+    keeps its own stream, settings and scratch volumes."""
+    return [lib for lib in (fast_lines(), lines()) if lib is not None]
+
+
+def lines_wait(event) -> None:
+    """The next line kernel waits for this event (a torch.cuda.Event) just
+    before its first middle pass."""
+    for lib in line_libraries():
+        lib.mrlang_lines_middle_waits(ctypes.c_void_p(event.cuda_event))
+
+
+def lines_mark() -> None:
+    """The next line kernel records an event behind its last middle pass."""
+    for lib in line_libraries():
+        lib.mrlang_lines_middle_marks()
+
+
+def lines_marked(stream=None) -> bool:
+    """Has ``stream`` (a torch.cuda.Stream) wait for the event the last line
+    kernel recorded, and says whether there was one; clears what was asked
+    of a kernel that did not run."""
+    handle = None if stream is None else ctypes.c_void_p(stream.cuda_stream)
+    return any([lib.mrlang_lines_marked_wait(handle) for lib in line_libraries()])
 
 
 def release_scratch(device=None) -> int:
@@ -596,13 +653,13 @@ def release_scratch(device=None) -> int:
     import torch
 
     freed = 0
-    lib = lines()
-    held = int(lib.mrlang_lines_held_bytes()) if lib is not None else 0
-    if held:
-        with torch.cuda.device(device):
-            torch.cuda.synchronize()
-            lib.mrlang_lines_release()
-        freed += held
+    for lib in line_libraries():
+        held = int(lib.mrlang_lines_held_bytes())
+        if held:
+            with torch.cuda.device(device):
+                torch.cuda.synchronize()
+                lib.mrlang_lines_release()
+            freed += held
     lib = _RUNTIMES.get("cuda")
     if lib is not None:
 
@@ -653,16 +710,17 @@ def tune_lines(**settings: int) -> dict[str, int]:
     inner axes are taken in (0: the default of 4; 1: the whole volume), and
     ``keep``, with which a kernel adds its answer to what the output holds.
     ``threads`` 0 is the measured choice by length."""
-    lib = lines()
-    if lib is None:
+    libs = line_libraries()
+    if not libs:
         raise RuntimeError("no line kernels here (lines_cuda.so)")
-    lib.mrlang_lines_tune.restype = ctypes.c_int
     was = {}
     for i, name in enumerate(
         ("threads", "strided", "inner", "bare", "upto", "slabs", "keep")
     ):
         if name in settings:
-            was[name] = lib.mrlang_lines_tune(i, int(settings.pop(name)))
+            value = int(settings.pop(name))
+            for lib in libs:
+                was[name] = lib.mrlang_lines_tune(i, value)
             if was[name] < 0:
                 raise ValueError(f"line kernels do not take this {name}")
     if settings:
@@ -674,18 +732,26 @@ def _line_kernel(text: str, plain):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
     length is not one it was compiled for, and the plain kernel runs."""
-    lib = lines()
-    fused = None if lib is None else getattr(lib, symbol(text, True), None)
-    if fused is None:
+    name = symbol(text, True)
+    found = [(lib, getattr(lib, name, None)) for lib in line_libraries()]
+    found = [(lib, fused) for lib, fused in found if fused is not None]
+    if not found:
         return None
-    fused.restype = ctypes.c_int
+    for _, fused in found:
+        fused.restype = ctypes.c_int
     import torch
 
     def run(*args) -> None:
-        lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
-        code = fused(*args)
-        # 1: a length the transform does not take; 4: a launch the card
-        # refused.  Nothing but scratch was written: the plain kernel runs.
+        # 1: a length (or, with cuFFTDx, a number of coefficients) the
+        # kernel does not take; 4: a launch the card refused.  Nothing but
+        # scratch was written: the next library's kernel runs, then the
+        # plain one.
+        for lib, fused in found:
+            lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
+            code = fused(*args)
+            if code not in (1, 4):
+                break
+            lib.mrlang_lines_forget()
         if code in (1, 4) and plain is not None:
             LINE_CALLS["plain"] += 1
             return plain(*args)
@@ -717,6 +783,6 @@ def counters(kind: str = "cpu") -> dict[str, int]:
             launches=int(lib.mrlang_cuda_launch_count()),
             allocations=int(lib.mrlang_cuda_allocation_count()),
             cached_bytes=int(lib.mrlang_cuda_cached_bytes()),
-            line_bytes=0 if lines() is None else int(lines().mrlang_lines_held_bytes()),
+            line_bytes=sum(int(b.mrlang_lines_held_bytes()) for b in line_libraries()),
         )
     return out

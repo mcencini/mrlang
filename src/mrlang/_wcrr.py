@@ -5,8 +5,10 @@ From https://github.com/Shamachrist7/wcrr-noncartesian-3d-mri
 doi:10.1002/mrm.70632), with its parameter names and its weights.  Different here:
 
 - filters are rotated, not the image, so nothing the size of the volume is copied;
-- unless derivatives are recorded, a few planes are in memory at a time, as every
-  filter needs only a plane above and one below: nothing is computed twice;
+- a few planes are in memory at a time, as every filter needs only a plane above and
+  one below: nothing is computed twice;
+- so are they for the derivatives, of the image, the noise level and the weights
+  (``_Pull``): only the image is kept for them;
 - there, a kernel for so few channels takes the place of PyTorch's convolutions
   (runtime/potential.h);
 - the energy is divided by the four orientations, as the gradient is (the original
@@ -21,10 +23,12 @@ import pathlib
 from collections.abc import Sequence
 
 import torch
+import torch.autograd.forward_ad as fwAD
 import torch.nn.functional as F
 import torch.nn.utils.parametrize as parametrize
 from torch import nn
 
+from . import _stream as _memory
 from ._autograd import recorded
 from ._networks import _check, _stream
 from ._runtime import network_library
@@ -145,8 +149,7 @@ class WCRR(nn.Module):
         largest = torch.fft.fftn(answer.float()).abs().max()
         return [weights[0] / largest.sqrt(), *weights[1:]]
 
-    def _oriented(self):
-        weights = self._weights()
+    def _oriented(self, weights):
         for turn in _TURNS if self.rotations else _TURNS[:1]:
             yield weights if turn is None else [w.rot90(-1, turn) for w in weights]
 
@@ -168,17 +171,38 @@ class WCRR(nn.Module):
         return self._run(x, sigma, True, True)
 
     def _run(self, x, sigma, energy: bool, gradient: bool):
+        return self.by_planes(x, sigma, energy, gradient)
+
+    def by_planes(
+        self, x, sigma, energy=True, gradient=True, *, scale=1.0, device=None
+    ):
+        """Energies and gradients of images ``x`` (``(n, z, y, x)``, or real with
+        channels behind ``n``) in units of ``scale``, a few planes at a time.  No more
+        than those are on ``device``; the gradient is where the images are.  What is
+        not asked for is zero.
+
+        Their derivatives keep only ``x``, and go through it in the same way."""
+        job = _Job(self, x, sigma, energy, gradient, float(scale), device)
         if not recorded(x, sigma, *self.parameters()):
-            return self._rolled(x, sigma, energy, gradient)
-        beta, scale = self._levels(x, sigma)
+            return job.run(x)
+        beta, levels = self._levels(self.beta, sigma)
+        given = beta, levels, *self._weights()
+        if any(fwAD._current_level >= 0 and _moves(v) for v in (x, *given)):
+            made = job.whole(x, *given)
+        else:
+            made = _Kept.apply(job, x, *given)
+        return tuple(0.0 if v is None else v for v in made)
+
+    def _all_at_once(self, x, beta, scale, weights, energy: bool, gradient: bool):
+        """With PyTorch's own derivatives, of any order, and everything kept."""
         total, slope = 0.0, 0.0
         turns = len(_TURNS) if self.rotations else 1
-        for weights in self._oriented():
-            r, g = self._potential(self._forth(x, weights), beta, scale, energy)
+        for w in self._oriented(weights):
+            r, g = self._potential(self._forth(x, w), beta, scale, energy)
             if energy:
                 total = total + r.sum((1, 2, 3, 4), dtype=torch.float64) / turns
             if gradient:
-                slope = slope + self._back(g, weights) / turns
+                slope = slope + self._back(g, w) / turns
         return total, slope
 
     def _potential(self, g, beta, scale, energy: bool = True):
@@ -190,7 +214,7 @@ class WCRR(nn.Module):
             r = (_huber(beta * g) / beta - weak * _huber(g)) / scale**2
         return r, ((beta * g).clamp(-1, 1) - weak * g.clamp(-1, 1)) / scale
 
-    # --- a few planes at a time, with nothing recorded -------------------------------
+    # --- a few planes at a time ------------------------------------------------------
 
     def planes(self, area: int, budget: int | None = None) -> int:
         """How many planes of ``area`` voxels go through together, by default or in
@@ -205,32 +229,6 @@ class WCRR(nn.Module):
             a_plane += 2 * widths[0] + 1  # the image, the gradient, the energy
             count = min(count, int(budget / (4 * area) - kept) // a_plane)
         return max(count, 1)
-
-    def roll(self, sigma, plane: tuple[int, int], device, energy=True, gradient=True):
-        """Takes one real image ``(channels, z, y, x)`` in parts along z: ``push(part,
-        last)`` returns the energy, and the gradient of planes that follow those it
-        returned before."""
-        return _Rolling(self, sigma, plane, device, energy, gradient)
-
-    def _rolled(self, x, sigma, energy: bool, gradient: bool):
-        n, _, depth, *plane = x.shape
-        total = x.new_zeros(n, dtype=torch.float64) if energy else 0.0
-        slope = torch.empty_like(x) if gradient else 0.0
-        sigma = torch.as_tensor(sigma, dtype=torch.float32).reshape(-1)
-        step = self.planes(math.prod(plane))
-        with torch.no_grad():
-            for k in range(n):
-                roll = self.roll(sigma[k % len(sigma)], plane, x.device, energy, gradient)  # fmt: skip # noqa: E501
-                at = 0
-                for start in range(0, depth, step):
-                    part = x[k, :, start : start + step]
-                    value, g = roll.push(part, start + step >= depth)
-                    if energy:
-                        total[k] += value
-                    if g is not None:
-                        slope[k, :, at : at + g.shape[1]] = g
-                        at += g.shape[1]
-        return total, slope
 
     def _compiled(self, x) -> bool:
         """Whether the kernels of runtime/potential.h do it."""
@@ -256,7 +254,7 @@ class WCRR(nn.Module):
         key.append(compiled)
         if self._made is None or self._made[0] != key:
             tables = []
-            for weights in self._oriented():
+            for weights in self._oriented(self._weights()):
                 back = [w.transpose(0, 1).flip(2, 3, 4) for w in reversed(weights)]
                 tables.append([table(w) for w in (*weights, *back)])
             self._made = key, tables
@@ -270,35 +268,20 @@ class WCRR(nn.Module):
         return f"{count} parameters, rotations={self.rotations}"
 
 
-class _Rolling:
-    """One image through the filters and their adjoints, part after part along z.
+def _moves(v) -> bool:
+    return isinstance(v, torch.Tensor) and fwAD.unpack_dual(v).tangent is not None
 
-    Before every filter wait the last planes it was given: those the next planes need
-    as neighbours.  At both ends of the volume they are zeros.
-    """
 
-    def __init__(self, net: WCRR, sigma, plane, device, energy, gradient) -> None:
-        self.net, self.plane = net, tuple(plane)
-        self.energy, self.gradient = energy, gradient
-        like = net.beta.detach().new_empty(0, device=device)
-        self.compiled = net._compiled(like)
-        self.tables = net._tables(self.compiled)
-        self.beta, self.scale = net._levels(like, sigma)
-        weak = like.new_tensor([net.weak_convexity])
-        self.settings = torch.cat([self.beta[None], weak, self.scale.flatten()])
+class _Filters:
+    """The filters of a network and their adjoints, for planes of one size."""
+
+    def __init__(self, net: WCRR, tables, plane, device, compiled: bool) -> None:
+        self.net, self.plane, self.device = net, tuple(plane), device
+        self.compiled, self.tables = compiled, tables
         self.half = len(net.filters)
         self.widths = [f.in_channels for f in net.filters]
         self.widths += [f.out_channels for f in reversed(net.filters)]
         self.widths.append(self.widths[0])
-        self.device = device
-        self.first = self._empty(0, net._pad).zero_()
-        self.waiting = [
-            [self._empty(i, net._pad).zero_() for i in range(1, self._steps())]
-            for _ in self.tables
-        ]
-
-    def _steps(self) -> int:
-        return (2 if self.gradient else 1) * self.half
 
     def _empty(self, step: int, count: int) -> torch.Tensor:
         """``count`` planes as they enter a filter: (z, y, x, channel) for the kernel,
@@ -312,6 +295,56 @@ class _Rolling:
 
     def _count(self, a) -> int:
         return a.shape[0 if self.compiled else 1]
+
+    def _kernel(self, i, weights, a, into, new, settings=None, values=None, share=1.0, add=False):  # fmt: skip # noqa: E501
+        """runtime/potential.h: filter ``i`` for ``new`` planes."""
+        shape = (ctypes.c_int64 * 5)(
+            self.widths[i], self.widths[i + 1], new, *self.plane
+        )
+        kind = a.device.type
+        call = (
+            a.data_ptr(),
+            None if into is None else into.data_ptr(),
+            weights.data_ptr(),
+            shape,
+            None if settings is None else settings.data_ptr(),
+            None if values is None else values.data_ptr(),
+            share,
+            int(add),
+        )
+        run = getattr(network_library(kind), f"mrlang_{kind}_filter3")
+        if kind == "cpu":
+            run(*call, torch.get_num_threads())
+        else:
+            with _stream(a.device) as stream:
+                _check(run(*call, stream))
+
+
+class _Rolling(_Filters):
+    """One image through the filters and their adjoints, part after part along z:
+    ``push(part, last)`` returns the energy, and the gradient of planes that follow
+    those it returned before.
+
+    Before every filter wait the last planes it was given: those the next planes need
+    as neighbours.  At both ends of the volume they are zeros.
+    """
+
+    def __init__(self, net: WCRR, sigma, plane, device, energy, gradient) -> None:
+        like = net.beta.detach().new_empty(0, device=device)
+        compiled = net._compiled(like)
+        super().__init__(net, net._tables(compiled), plane, device, compiled)
+        self.energy, self.gradient = energy, gradient
+        self.beta, self.scale = net._levels(like, sigma)
+        weak = like.new_tensor([net.weak_convexity])
+        self.settings = torch.cat([self.beta[None], weak, self.scale.flatten()])
+        self.first = self._empty(0, net._pad).zero_()
+        self.waiting = [
+            [self._empty(i, net._pad).zero_() for i in range(1, self._steps())]
+            for _ in self.tables
+        ]
+
+    def _steps(self) -> int:
+        return (2 if self.gradient else 1) * self.half
 
     def _join(self, step: int, before, new: int, last: bool):
         """Room for ``new`` planes behind those that waited; zeros after the last."""
@@ -366,26 +399,12 @@ class _Rolling:
         values = self._sum(room, "energy", new) if middle and self.energy else None
         share = 1.0 / len(self.tables)
         if self.compiled:
-            shape = (ctypes.c_int64 * 5)(
-                self.widths[i], self.widths[i + 1], new, *self.plane
+            ends = middle or final
+            self._kernel(
+                *(i, weights, a, into, new, self.settings if middle else None, values),
+                share=share if ends else 1.0,
+                add=turn > 0 and ends,
             )
-            kind = a.device.type
-            call = (
-                a.data_ptr(),
-                None if into is None else into.data_ptr(),
-                weights.data_ptr(),
-                shape,
-                self.settings.data_ptr() if middle else None,
-                None if values is None else values.data_ptr(),
-                share if middle or final else 1.0,
-                int(turn > 0 and (middle or final)),
-            )
-            run = getattr(network_library(kind), f"mrlang_{kind}_filter3")
-            if kind == "cpu":
-                run(*call, torch.get_num_threads())
-            else:
-                with _stream(a.device) as stream:
-                    _check(run(*call, stream))
             return
         pad = self.net._pad
         b = F.conv3d(a[None], weights, padding=(0, pad, pad))
@@ -399,3 +418,296 @@ class _Rolling:
                 into.add_(b[0], alpha=share)
             else:
                 into.copy_(b[0].mul_(share) if final else b[0])
+
+
+# --- derivatives ---------------------------------------------------------------------
+
+
+class _Pull(_Filters):
+    """The derivatives of ``energy * E(x) + sum(cotangent * gradient of E(x))``, from
+    a few planes ``a`` to ``b`` of the filtered images at a time.
+
+    With ``u = W x`` and ``v = W cotangent``, that is a sum over the voxels of
+    ``energy * e(u) + phi(u) v``, as the gradient is ``W^T phi(W x)``.  So the parts
+    add up exactly, each needs only the planes the filters reach, and the adjoint
+    filters do the rest: neither the gradient nor anything of the size of the volume
+    is made again.  Keeping the input and going through part after part again is what
+    ``CheckpointFunction`` of mri2qmap-bartorch (models/nn.py) and the patches of
+    ``mr.Denoiser`` do.
+    """
+
+    def __init__(self, job, tables, plane, given, needs) -> None:
+        super().__init__(job.net, tables, plane, job.device, job.compiled)
+        beta, self.scales, *weights = given
+        self.beta, self.job = float(beta), job
+        self.of_x, self.of_beta, self.of_scale, *of_weights = needs
+        self.of_weights = any(of_weights)
+        self.d_beta = torch.zeros((), dtype=torch.float64, device=self.device)
+        self.d_scale = torch.zeros_like(self.scales, dtype=torch.float64)
+        self.d_weights = [torch.zeros_like(w) for w in weights]
+
+    def _range(self, a: int, b: int, layers: int, depth: int):
+        """The planes that ``layers`` filters need for ``a`` to ``b``."""
+        reach = layers * self.net._pad
+        return max(a - reach, 0), min(b + reach, depth)
+
+    def _around(self, step: int, part, low: int, high: int):
+        """``part`` with ``low`` and ``high`` planes of zeros on its sides."""
+        if not low and not high:
+            return part
+        count = self._count(part)
+        a = self._empty(step, low + count + high)
+        self._planes(a, 0, low).zero_()
+        self._planes(a, low, count).copy_(part)
+        self._planes(a, low + count, high).zero_()
+        return a
+
+    def _step(self, i: int, weights, a):
+        """Filter ``i``, for the planes that have both neighbours in ``a``."""
+        pad = self.net._pad
+        new = self._count(a) - 2 * pad
+        if not self.compiled:
+            return F.conv3d(a[None], weights, padding=(0, pad, pad))[0]
+        out = self._empty(i + 1, new)
+        self._kernel(i, weights, a, out, new)
+        return out
+
+    def _forth(self, turn: int, part, a: int, b: int, depth: int):
+        """The filtered planes ``a`` to ``b``, and what entered every filter."""
+        entered, pad = [], self.net._pad
+        for i in range(self.half):
+            low, high = self._range(a, b, self.half - i, depth)
+            first, last = self._range(a, b, self.half - i - 1, depth)
+            part = self._around(i, part, pad - (first - low), pad - (high - last))
+            entered.append(part if self.of_weights else None)
+            part = self._step(i, self.tables[turn][i], part)
+        return part, entered
+
+    def _back(self, turn: int, d, entered, a: int, b: int, depth: int):
+        """Through the adjoint filters, to planes of the image; the gradients of the
+        weights are taken on the way."""
+        pad = self.net._pad
+        for i in reversed(range(self.half)):
+            if self.of_weights:
+                self._correlate(turn, i, entered[i], d)
+                if not i and not self.of_x:
+                    return None
+            low, high = self._range(a, b, self.half - i, depth)
+            first, last = self._range(a, b, self.half - i - 1, depth)
+            j = 2 * self.half - 1 - i
+            d = self._step(j, self.tables[turn][j], self._around(j, d, 2 * pad, 2 * pad))  # fmt: skip # noqa: E501
+            d = self._planes(d, pad - (first - low), high - low)
+        return d
+
+    def _correlate(self, turn: int, i: int, a, d) -> None:
+        """Adds the gradient of the weights of filter ``i``, turned back."""
+        pad, total = self.net._pad, self.d_weights[i]
+        if self.compiled:
+            a, d = a.movedim(-1, 0), d.movedim(-1, 0)
+        g = torch.nn.grad.conv3d_weight(a[None], total.shape, d[None], padding=(0, pad, pad))  # fmt: skip # noqa: E501
+        axes = _TURNS[turn]
+        total += g if axes is None else g.rot90(1, axes)
+
+    def add(self, x, cotangent, energy: float, a: int, b: int, depth: int):
+        """For the planes of ``x`` and ``cotangent`` around ``a`` to ``b``: what they
+        add to the derivative of these planes of ``x``."""
+        if self.compiled:
+            x = x.movedim(0, -1).contiguous()
+            if cotangent is not None:
+                cotangent = cotangent.movedim(0, -1).contiguous()
+        total = None
+        for turn in range(len(self.tables)):
+            u, with_x = self._forth(turn, x, a, b, depth)
+            v = with_c = None
+            if cotangent is not None:
+                v, with_c = self._forth(turn, cotangent, a, b, depth)
+            du, phi = self._middle(u, v, energy)
+            if self.of_x or self.of_weights:
+                d = self._back(turn, du, with_x, a, b, depth)
+                if d is not None:
+                    total = d if total is None else total.add_(d)
+            del u, v, du, with_x
+            if self.of_weights and cotangent is not None:
+                self._to_weights(turn, phi, with_c, a, b, depth)
+        if total is not None and self.compiled:
+            total = total.movedim(-1, 0)
+        return total
+
+    def _to_weights(self, turn, phi, entered, a, b, depth):
+        before, self.of_x = self.of_x, False
+        self._back(turn, phi, entered, a, b, depth)
+        self.of_x = before
+
+    def _middle(self, u, v, energy: float):
+        """The derivatives with respect to ``u`` and, ``phi(u)``, to ``v``; those of
+        ``beta`` and the scales are added up.  Averaged over the orientations."""
+        share, weak, beta = 1.0 / len(self.tables), self.net.weak_convexity, self.beta
+        s = self.scales.flatten()
+        s = s if self.compiled else s[:, None, None, None]
+        axes = (0, 1, 2) if self.compiled else (1, 2, 3)
+        t = u * s
+        steep, near = (beta * t).abs() < 1, t.abs() < 1
+        phi = ((beta * t).clamp(-1, 1) - weak * t.clamp(-1, 1)) / s
+        du = torch.zeros_like(u) if v is None else v * (beta * steep - weak * near.float())  # fmt: skip # noqa: E501
+        if self.of_scale:
+            each = du * u
+            if v is not None:
+                each -= v * phi
+            if energy:
+                e = (_huber(beta * t) / beta - weak * _huber(t)) / (s * s)
+                each += energy * (phi * u - 2 * e)
+            each = (each / s).sum(axes, dtype=torch.float64)
+            self.d_scale += share * each.view_as(self.d_scale)
+        if self.of_beta:
+            each = 0.0 if v is None else v * t * steep / s
+            if energy:
+                bt = beta * t
+                each = each + energy * (bt.clamp(-1, 1) * bt - _huber(bt)) / (beta * s) ** 2  # fmt: skip # noqa: E501
+            self.d_beta += share * each.sum(dtype=torch.float64)
+        if energy:
+            du += energy * phi
+        return du.mul_(share), phi.mul_(share)
+
+
+class _Job:
+    """One call of ``WCRR.by_planes``."""
+
+    def __init__(self, net: WCRR, x, sigma, energy, gradient, scale, device) -> None:
+        self.net, self.energy, self.gradient, self.scale = net, energy, gradient, scale
+        self.device = x.device if device is None else torch.device(device)
+        self.sigma = torch.as_tensor(sigma, dtype=torch.float32).detach().reshape(-1)
+        self.channels = x.dim() == 5
+        self.plane = tuple(x.shape[-2:])
+        self.depth, self.count = x.shape[-3], x.shape[0]
+        self.compiled = self.tables = None
+
+    def _enter(self, image, start: int, stop: int, scale: float):
+        """Planes of an image on the device, channels in front."""
+        if self.channels:
+            part = image[:, start:stop].to(self.device)
+        else:
+            part = image[start:stop].to(self.device)
+            if part.is_complex():
+                part = torch.view_as_real(part.resolve_conj()).movedim(-1, 0)
+            else:
+                part = part[None]
+        return part / scale
+
+    def _leave(self, image, planes, scale: float):
+        """``planes`` as those of ``image`` are."""
+        planes = planes * scale
+        if self.channels:
+            return planes.to(image.device)
+        if image.is_complex():
+            return torch.complex(planes[0], planes[1]).to(image.device)
+        return planes[0].to(image.device)
+
+    def _of(self, image, start: int, count: int):
+        return image.narrow(1 if self.channels else 0, start, count)
+
+    def _step(self) -> int:
+        room = _memory.budget(self.device)
+        return self.net.planes(math.prod(self.plane), room)
+
+    def run(self, x):
+        """Energies and gradients, with nothing recorded."""
+        net, step, depth = self.net, self._step(), self.depth
+        total, slope = 0.0, 0.0
+        if self.energy:
+            total = torch.zeros(self.count, dtype=torch.float64, device=self.device)
+        if self.gradient:
+            slope = torch.empty_like(x, memory_format=torch.contiguous_format)
+        with torch.no_grad():
+            for k in range(self.count):
+                sigma = self.sigma[k % len(self.sigma)]
+                roll = _Rolling(net, sigma, self.plane, self.device, self.energy, self.gradient)  # fmt: skip # noqa: E501
+                self.compiled, self.tables = roll.compiled, roll.tables
+                at = 0
+                for start in range(0, depth, step):
+                    part = self._enter(x[k], start, min(start + step, depth), self.scale)  # fmt: skip # noqa: E501
+                    value, g = roll.push(part, start + step >= depth)
+                    if self.energy:
+                        total[k] += value
+                    if g is not None and g.shape[1]:
+                        into = self._of(slope[k], at, g.shape[1])
+                        into.copy_(self._leave(x, g, self.scale))
+                        at += g.shape[1]
+        return total, slope
+
+    def whole(self, x, beta, scales, *weights):
+        """The same, all at once, as PyTorch records it."""
+        near = x.to(self.device)
+        if not self.channels:
+            near = torch.stack([near.real, near.imag], 1) if near.is_complex() else near[:, None]  # fmt: skip # noqa: E501
+        total, g = self.net._all_at_once(near / self.scale, beta, scales, weights, self.energy, self.gradient)  # fmt: skip # noqa: E501
+        if self.gradient:
+            g = g * self.scale
+            if not self.channels:
+                g = torch.complex(g[:, 0], g[:, 1]) if x.is_complex() else g[:, 0]
+            g = g.to(x.device)
+        return (total if self.energy else None), (g if self.gradient else None)
+
+    def pull(self, x, given, d_total, d_slope, needs):
+        """The derivatives of ``x`` and of what else was given, for the cotangents of
+        energies and gradients."""
+        beta, scales, *weights = given
+        dx = torch.zeros_like(x) if needs[0] else None
+        d_scales = torch.zeros_like(scales) if needs[2] else None
+        d_beta, d_weights = 0.0, None
+        depth, step = self.depth, self._step()
+        for k in range(self.count):
+            row = k % len(scales)
+            some = beta, scales[row], *weights
+            pull = _Pull(self, self.tables, self.plane, some, needs)
+            weight = 0.0 if d_total is None else float(d_total[k])
+            for a in range(0, depth, step):
+                b = min(a + step, depth)
+                low, high = pull._range(a, b, pull.half, depth)
+                part = self._enter(x[k], low, high, self.scale)
+                g = None
+                if d_slope is not None:  # scale * gradient(x / scale)
+                    g = self._enter(d_slope[k], low, high, 1.0 / self.scale)
+                part = pull.add(part, g, weight, a, b, depth)
+                if part is not None:
+                    self._of(dx[k], low, high - low).add_(self._leave(x, part, 1.0 / self.scale))  # fmt: skip # noqa: E501
+            d_beta = d_beta + pull.d_beta
+            if needs[2]:
+                d_scales[row] += pull.d_scale
+            if d_weights is None:
+                d_weights = pull.d_weights
+            else:
+                d_weights = [p + q for p, q in zip(d_weights, pull.d_weights, strict=True)]  # fmt: skip # noqa: E501
+        d_beta = d_beta.to(beta.dtype) if needs[1] else None
+        d_weights = [d if n else None for d, n in zip(d_weights, needs[3:], strict=True)]  # fmt: skip # noqa: E501
+        return dx, d_beta, d_scales, *d_weights
+
+
+class _Kept(torch.autograd.Function):
+    """``by_planes`` as a function of the image, the levels and the filters."""
+
+    @staticmethod
+    def forward(job: _Job, x, *given):
+        total, slope = job.run(x)
+        return (total if job.energy else None), (slope if job.gradient else None)
+
+    @staticmethod
+    def setup_context(ctx, given, _out):  # apart, as torch.func asks
+        ctx.job = given[0]
+        ctx.save_for_backward(*given[1:])
+        ctx.set_materialize_grads(False)
+
+    @staticmethod
+    def backward(ctx, d_total, d_slope):
+        x, *given = ctx.saved_tensors
+        needs = ctx.needs_input_grad[1:]
+        if d_total is None and d_slope is None:
+            return (None,) * (1 + len(needs))
+        if not torch.is_grad_enabled():
+            return None, *ctx.job.pull(x, given, d_total, d_slope, needs)
+        # To be differentiated again: PyTorch's own, all at once.
+        inputs = [v.view_as(v) for v in (x, *given)]
+        made = ctx.job.whole(*inputs)
+        pairs = [(m, d) for m, d in zip(made, (d_total, d_slope), strict=True) if d is not None]  # fmt: skip # noqa: E501
+        wanted = [v for v, n in zip(inputs, needs, strict=True) if n]
+        found = iter(torch.autograd.grad([m for m, _ in pairs], wanted, [d for _, d in pairs], create_graph=True, allow_unused=True))  # fmt: skip # noqa: E501
+        return None, *(next(found) if n else None for n in needs)
