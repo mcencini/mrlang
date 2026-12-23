@@ -2026,3 +2026,33 @@ def test_what_does_not_go_with_flow():
     one = torch.ones(1)
     with pytest.raises(ValueError, match="crusher_dephasing_rad"):
         mr.MRF([10.0], 12.0)(800 * one, 80 * one, velocity=one)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("splits", [0, 1, 2, 3])
+@pytest.mark.parametrize("basis", ["real", "complex"])
+@pytest.mark.parametrize("coils", [1, 3])
+def test_a_model_inside_the_toeplitz_normal(device, splits, basis, coils):
+    """``J^H E^H E J`` is one kernel (or one for each unit of the function)
+    that has no coefficient images, and equals its parts one by one."""
+    g, shape = gen(12), (10, 12, 8)
+    n = math.prod(shape)
+    B = torch.linalg.qr(torch.randn(40, 4, dtype=torch.complex64, generator=g))[0]
+    B = (B if basis == "complex" else B.real).mT.contiguous().to(device)
+    s = mr.MRF(60 * torch.rand(40, generator=g), 12.0, TI=20.0)
+    bounds = {k: BOUNDS[k] for k in ("T1", "T2")}
+    wide = B.to(torch.complex64)
+    M = s.operator(shape, "T1", "T2", bounds=bounds, basis=wide)
+    T1, T2, _ = (v.reshape(shape) for v in tissue(n, device))
+    J = M.linearize(M.initial(1 - 0.5j, T1=T1, T2=T2))
+    maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g).to(device)
+    traj = (torch.rand(40, 50, 3, generator=g) - 0.5) * torch.tensor(shape)
+    E = mr.Sense(maps, traj=traj.to(device), basis=B, toeplitz="lines")
+    next(f for f in E._factors() if isinstance(f, mr.NUFFT))._splits = splits
+    N = (E @ J).N
+    x = torch.randn(J.ishape, dtype=torch.complex64, generator=g).to(device)
+    assert rel(N(x), J.H(E.N(J(x)))) < 2e-5
+    if not splits:
+        assert "1 fused kernel" in N.plan()
+    else:
+        assert "_SetWalk" in type(N).__name__

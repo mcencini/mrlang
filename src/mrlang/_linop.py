@@ -1067,7 +1067,38 @@ def _simplest(factors: list[LinearOperator]) -> LinearOperator:
             inner._sets = True
             _keep_costs(inner, fs[i])
             return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
+        # A signal model's Jacobian and its adjoint around units that are
+        # line kernels go into every unit too: its first pass loads through
+        # the matrix and its last one stores through the adjoint.
+        if (
+            getattr(fs[i], "state", {}).get("matrix")
+            and fs[i].around is not None
+            and _through(fs[i - 1], fs[i + 1])
+        ):
+            reals = (
+                1 < i < len(fs) - 2
+                and isinstance(fs[i - 2], RealPart)
+                and isinstance(fs[i + 2], RealPart)
+                and fs[i - 2].count == fs[i + 2].count
+            )
+            left, right = fs[i - 1], fs[i + 1]
+            if reals:
+                left, right = fs[i - 2] @ left, right @ fs[i + 2]
+            inner = fs[i]._around(left, right)
+            _keep_costs(inner, fs[i])
+            return _product([*fs[: i - 1 - reals], inner, *fs[i + 2 + reals :]])
     return out.factors[0] if len(out.factors) == 1 else out
+
+
+def _through(left: LinearOperator, right: LinearOperator) -> bool:
+    """Whether they are a matrix for every voxel and its adjoint."""
+    return (
+        isinstance(right, Mix)
+        and not right.packed
+        and right.axis == 0
+        and right.weights.ndim == len(right.ishape) + 1
+        and adjoint_pair(left, right)
+    )
 
 
 def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:

@@ -149,6 +149,11 @@ def run():
     print("\n".join("  | " + line for line in N.plan().splitlines()))
     y = J(x)
     measure("J^H E^H E J", N, x)
+    apart = E.N  # by itself: nothing of it is fused with the matrices
+    measure("the same, one after the other", lambda x: J.H(apart(J(x))), x)
+    a, b = N(x), J.H(apart(J(x)))
+    print(f"  difference of the two: {float((a - b).norm() / b.norm()):.1e}")
+    del a, b
     measure("J", J, x)
     measure("E^H E", E.N, y)
     measure("J^H", J.H, y)
