@@ -76,7 +76,7 @@ constexpr int64_t COEFFICIENTS = 8;
 // go to the thread's stack and the passes are loops.
 constexpr int64_t REGISTERS = 24;
 // Threads in a block: the tile size of the card's pipeline (_compile.py).
-constexpr int64_t BLOCK = 256;
+constexpr int64_t BLOCK = 128;
 constexpr double TWO_PI = 6.283185307179586;
 
 /// Arithmetic on the number type (a scalar, or a vector of lanes).
