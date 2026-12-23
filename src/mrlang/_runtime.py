@@ -400,8 +400,8 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             vjp.argtypes = [ptr, ptr, ptr, ptr, *affine, num, ptr, ptr]
             if kind == "cpu":
                 norm.restype = vjp.restype = None
-                norm.argtypes += [num]
-                vjp.argtypes += [num]
+                norm.argtypes += [num, num, num]
+                vjp.argtypes += [num, num, num]
             else:
                 norm.restype = vjp.restype = ctypes.c_char_p  # null, or what failed
                 norm.argtypes += [num, num, ptr, ptr]

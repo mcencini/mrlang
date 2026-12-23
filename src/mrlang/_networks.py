@@ -76,7 +76,7 @@ def _channels_last(x: torch.Tensor) -> bool:
 def _library(x: torch.Tensor):
     """The compiled module, where it takes ``x``."""
     kind = x.device.type
-    if kind == "cpu" and x.dtype != torch.float32:
+    if kind == "cpu" and x.dtype == torch.float16:
         return None
     if kind not in ("cpu", "cuda") or x.dtype not in _ELEMENTS or not x.numel():
         return None
@@ -112,7 +112,7 @@ def _stream(device: torch.device):
 
 def _forward(lib, x, groups, affine, eps, silu):
     """The step, and the statistics of every group."""
-    last = x.is_cuda and _channels_last(x)
+    last = _channels_last(x)
     x = x if last else x.contiguous()
     n, c = x.shape[:2]
     shape = (ctypes.c_int64 * 4)(n, c, x[0, 0].numel(), groups)
@@ -126,7 +126,7 @@ def _forward(lib, x, groups, affine, eps, silu):
         with _stream(x.device) as s:
             _check(lib.mrlang_cuda_group_norm(*call, int(last), _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
     else:
-        lib.mrlang_cpu_group_norm(*call, torch.get_num_threads())
+        lib.mrlang_cpu_group_norm(*call, int(last), _ELEMENTS[x.dtype], torch.get_num_threads())  # fmt: skip # noqa: E501
     return out, stats
 
 
@@ -135,7 +135,8 @@ class _GroupNormSilu(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, bias, scale, shift, groups, eps, silu):
-        x = x.contiguous()
+        if x.is_cuda or not _channels_last(x):  # the card's gradient wants them so
+            x = x.contiguous()
         affine = _settings(x, weight, bias, scale, shift)
         out, stats = _forward(network_library(x.device.type), x, groups, affine, eps, silu)  # fmt: skip # noqa: E501
         ctx.save_for_backward(x, stats, *affine)
@@ -149,7 +150,10 @@ class _GroupNormSilu(torch.autograd.Function):
     def backward(ctx, g):
         x, stats, *affine = ctx.saved_tensors
         n, c = x.shape[:2]
-        g = g.to(x.dtype).contiguous()
+        last = _channels_last(x)
+        layout = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
+        layout = layout if last else torch.contiguous_format
+        g = g.to(x.dtype).contiguous(memory_format=layout)
         shape = (ctypes.c_int64 * 4)(n, c, x[0, 0].numel(), ctx.groups)
         dx = torch.empty_like(x)
         sums = torch.empty(n, c, 2, device=x.device)
@@ -163,7 +167,7 @@ class _GroupNormSilu(torch.autograd.Function):
             with _stream(x.device) as s:
                 _check(lib.mrlang_cuda_group_norm_vjp(*call, _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
         else:
-            lib.mrlang_cpu_group_norm_vjp(*call, torch.get_num_threads())
+            lib.mrlang_cpu_group_norm_vjp(*call, int(last), _ELEMENTS[x.dtype], torch.get_num_threads())  # fmt: skip # noqa: E501
 
         weight, bias, scale, _ = affine
         s0, s1 = sums.unbind(-1)
@@ -202,7 +206,7 @@ def group_norm_silu(
     result has its shape and type; statistics are in float32.  ``weight`` and
     ``bias`` are ``(channels,)``, ``scale`` and ``shift`` ``(n, channels)`` or
     ``(1, channels)``.  Differentiable once.  Where the compiled step does not
-    apply (half precision on the CPU, forward-mode derivatives), PyTorch does the
+    apply (float16 on the CPU, forward-mode derivatives), PyTorch does the
     same arithmetic.
     """
     if x.shape[1] % groups:

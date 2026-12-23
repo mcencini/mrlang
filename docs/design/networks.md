@@ -82,7 +82,12 @@ The simulation and its derivative are compiled, and the derivative, one small ma
 voxel, is part of the encoding's kernel. `mr.Unrolled` has no such steps yet, so the loop
 is written out. It is trained this way in `test_modules.py`.
 
-## Where a denoiser's time can still go
+## Inside a backbone
+
+What could a compiled kernel do in a denoiser's convolutions, beyond the norms? The
+answer differs between a card and a processor.
+
+### Where the time goes
 
 Counted for one patch of 64^3: the arithmetic of the convolutions, and which operations
 move data between memory and the processor (share of all bytes read and written).
@@ -96,15 +101,64 @@ move data between memory and the processor (share of all bytes read and written)
 These are PyTorch's operations one by one; the fused norm already takes the norm, its
 scale and shift and the SiLU in three passes over the data.
 
-- The teacher does about 2 x 10^12 operations per patch and takes 37 ms on an A40: a
-  third of the card's nominal speed, in convolutions that are PyTorch's. No fusion around
-  them brings a large factor; fewer patches or a smaller network does.
-- Residual sums. In `h = x + f(x)`, followed by a norm, the norm's kernel could read
-  `x` and `f(x)` itself. But the next residual sum reads `h` again, so it has to be
-  written anyway, and what is saved is one of about seven passes over the data: 2 to 3 %
-  of the traffic, less of the time. The same holds for the concatenations of a UNet, which
-  the shortcut convolution reads too. Not done.
-- Taking images to patches and back works on 2 to 8 channels, against 32 or more inside
-  the network: nothing to gain.
-- To try on a card: PyTorch's `cudnn_convolution_relu`, one call for a convolution and the
-  ReLU after it, for DRUNet.
+### On a card: an estimate, to be tested
+
+Measured on the A40: a patch takes 37 ms through the teacher and 23 ms through DRUNet,
+so 53 and 75 x 10^12 operations a second. An A40 does 37 x 10^12 in ordinary code and 150
+x 10^12 in its tensor cores, which only NVIDIA's libraries reach. So a convolution of our
+own, written or generated, cannot be faster than half the speed DRUNet has now, whatever
+it is fused with. The exception is a layer with few channels, which waits for memory and
+not for arithmetic: there our own kernels won (WCRR, twice as fast as PyTorch).
+
+What is left is what lies between the convolutions. For a residual block (convolution,
+ReLU, convolution, sum) in bfloat16, with convolutions as fast as in DRUNet and memory
+at 600 GB/s:
+
+| channels | two convolutions | ReLU and sum | at most saved by fusing both |
+|---|---|---|---|
+| 32 | 46 ps per voxel and channel | 17 ps | 21 % |
+| 64 | 92 | 17 | 12 % |
+| 128 | 184 | 17 | 7 % |
+| 256 | 369 | 17 | 3 % |
+
+Half of DRUNet's arithmetic is at 64 channels and a quarter at 128, so at most about 9 %
+of its time. The way to it is `torch.cudnn_convolution_relu` and
+`torch.cudnn_convolution_add_relu`, NVIDIA's own fused calls, not a kernel of ours.
+
+- Winograd's shortcut needs a third of the products for 3^3 filters but moves eight values
+  per voxel in and out of memory twice. By the same numbers it breaks even near 256
+  channels and could gain at 512, where DRUNet spends 7 % of its arithmetic.
+- A residual sum before a norm cannot be left out: the next sum reads it again. The norm
+  could make it on its way, which saves one of about seven passes, 2 to 3 % of the traffic.
+- Planes instead of whole volumes save memory, as in WCRR, but in a deep UNet or DRUNet
+  every level needs neighbours of the one before; patches do the same for less.
+
+### On a processor: measured
+
+On 4 cores of a Xeon with matrix units (Intel's AMX, since 2023), a residual block of 64
+channels and 48^3 voxels:
+
+| | ms |
+|---|---|
+| one convolution, float32 | 44 |
+| the same in bfloat16 | 14 |
+| the same with the channels of a voxel side by side | 4.3 |
+| ReLU, and sum, in bfloat16 | 0.7 and 0.5 |
+| block in bfloat16, operations one by one | 10.4 |
+| block with convolution and ReLU in one call of oneDNN | 9.6 |
+
+Element type and layout matter ten times, fusion 4 to 10 % (`src/tests/bench_backbone.py`). In float32 fusing changes
+nothing, and working by planes of 8 was slower (97 against 86 ms). So `mr.Denoiser` now
+uses bfloat16 and channels last on processors that have matrix units, and casts the
+weights once per call. Without them bfloat16 can be many times slower than float32, so
+there the default stays float32. A volume of 64^3 in patches of 32^3, in ms:
+
+| | float32 | bfloat16 | and channels last |
+|---|---|---|---|
+| `mr.nets.UNet` | 592 | 210 | 134 |
+| `mr.nets.DRUNet` | 3463 | 2235 | 817 |
+
+DRUNet's result changes by 0.4 %, the UNet's by 1.4 % (random weights), as on a card.
+The fused norm takes bfloat16 and channels last on the processor too, with its gradient:
+1.4 ms against PyTorch's 2.2 for 64 channels of 48^3. In patches of 32^3 its call from
+Python costs as much as it saves; in larger ones it gains about 6 %.

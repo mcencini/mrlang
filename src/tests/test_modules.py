@@ -49,7 +49,7 @@ class Model(nn.Module):
                 nn.SiLU(),
                 nn.Conv2d(8, 2, 3, padding=1),
             )
-        D = mr.Denoiser(net, None, spatial=2, device="cpu")
+        D = mr.Denoiser(net, None, spatial=2, device="cpu", dtype=None)
         prior = mr.priors.ImplicitPrior(D)
         self.steps = mr.Unrolled(mr.ADMMBlock(prior, rho=0.5, cg_iters=3), 2)
 

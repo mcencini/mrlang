@@ -96,20 +96,21 @@ def test_fused_norm_and_its_gradient(device, silu, shape):
     assert rel(plain, F.silu(y) if silu else y) < 1e-5
 
 
-@CUDA
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("last", [False, True])
-def test_fused_norm_in_half_precision(dtype, last):
-    x = seeded(torch.randn, 2, 16, 12, 10, 8).cuda().to(dtype)
+@pytest.mark.parametrize("channels", [16, 20])
+def test_fused_norm_in_half_precision(device, dtype, last, channels):
+    x = seeded(torch.randn, 2, channels, 12, 10, 8).to(device, dtype)
     if last:
         x = x.to(memory_format=torch.channels_last_3d)
-    s, t = seeded(torch.randn, 2, 2, 16).cuda()
+    s, t = seeded(torch.randn, 2, 2, channels).to(device)
     x.requires_grad_()
     y = mr.nets.group_norm_silu(x, 4, None, None, s, t)
     want = _networks._in_torch(x.float(), 4, None, None, s, t, 1e-5, True)
     (a,) = torch.autograd.grad(y.float().square().sum(), x)
     (b,) = torch.autograd.grad(want.square().sum(), x)
-    off = 1e-2 if dtype == torch.bfloat16 else 2e-3
+    off = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
     assert y.dtype == dtype and rel(y.float(), want) < off and rel(a, b) < off
     with torch.no_grad():
         z = mr.nets.group_norm_silu(x, 4, None, None, s, t)
@@ -395,7 +396,7 @@ def test_dropout_is_the_same_the_second_time():
 
 def test_forward_mode_and_second_derivatives_when_recorded():
     net = seeded(Block)
-    D = mr.Denoiser(net, 6, device="cpu", recompute=False, fuse=False, scale=None, randshift=False)  # fmt: skip # noqa: E501
+    D = mr.Denoiser(net, 6, device="cpu", dtype=None, recompute=False, fuse=False, scale=None, randshift=False)  # fmt: skip # noqa: E501
     x, v = cplx(6, 6, 6, seed=7), cplx(6, 6, 6, seed=8)
     _, ahead = torch.func.jvp(D, (x,), (v,))
     h = 1e-2
@@ -650,7 +651,7 @@ def test_against_bartorch(scale):
     x = cplx(2, 3, 16, 16, seed=13)
     patchwise = learning.Patchwise(theirs, (16, 16), device="cpu", shift=False)
     net = learning.ComplexNet(patchwise, spatial=2, channels=1, normalize=scale)
-    D = mr.Denoiser(ours, 16, spatial=2, channels=1, scale=scale, device="cpu")
+    D = mr.Denoiser(ours, 16, spatial=2, channels=1, scale=scale, device="cpu", dtype=None)  # fmt: skip # noqa: E501
     with torch.no_grad():
         # Whitening divides by eigenvalues, theirs summed in float32.
         assert rel(D(x, 0.1), net(x, 0.1)) < (1e-5 if scale == "peak" else 1e-3)
@@ -844,3 +845,63 @@ def test_channels_last_is_the_same(spatial):
         for last in (False, True)
     )
     assert rel(a, b) < 1e-4
+
+
+@pytest.mark.parametrize("value", [1.00390625, 1.01171875, 3.3e38, float("nan"), 0.0])
+@pytest.mark.parametrize("voxels", [3, 64])
+def test_bfloat16_is_rounded_as_pytorch_does(value, voxels):
+    """To even in the middle; written through the shift, which is not normalised."""
+    x = seeded(torch.randn, 1, 2, voxels).bfloat16()
+    shift = torch.full((1, 2), value)
+    zero = torch.full((1, 2), -1.0)  # 1 + scale = 0
+    with torch.no_grad():
+        y = mr.nets.group_norm_silu(x, 1, None, None, zero, shift, silu=False)
+    want = shift.bfloat16()[..., None].expand_as(y)
+    assert torch.equal(y.nan_to_num(7.0), want.nan_to_num(7.0))
+
+
+def test_a_processor_with_matrix_units_uses_them(monkeypatch):
+    net = mr.nets.UNet(2, widths=(8, 16), groups=4, noise=True)
+    nn.init.normal_(net.tail.space.weight, std=0.1)
+    x = cplx(16, 16, 16, seed=4)
+    results = []
+    for there in (False, True):
+        monkeypatch.setattr(_denoiser, "_matrix_units", lambda there=there: there)
+        D = mr.Denoiser(net, 8, device="cpu", seed=2)
+        assert D.dtype == (torch.bfloat16 if there else None)
+        assert ("channels last" in D.plan(x)) == there
+        x.requires_grad_()
+        y = D(x, 0.1)
+        results.append((y.detach(), *torch.autograd.grad(y.abs().square().sum(), x)))
+    for a, b in zip(*results, strict=True):
+        assert rel(b, a) < 3e-2
+
+
+class Views(nn.Module):
+    """A network that needs its features stored channel by channel."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv3d(2, 2, 3, padding=1)
+
+    def forward(self, x):
+        h = self.conv(x)
+        return self.conv(h.view(len(h), -1).view(h.shape))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_network_that_views_its_features_runs(device):
+    x = cplx(16, 16, 16, seed=4)
+    options = dict(device=device, dtype=torch.bfloat16, seed=1)
+    D = mr.Denoiser(seeded(Views), 8, **options)
+    if device == "cuda":  # as if the first passes had chosen it
+        D._open((8, 8, 8), 8).now = _denoiser._Way(last=True)
+    else:
+        D._lays_last = lambda net: D.channels_last == "auto"
+    with torch.no_grad():
+        y = D(x)
+        want = mr.Denoiser(seeded(Views), 8, channels_last=False, **options)(x)
+    assert D.channels_last is False
+    assert rel(y, want) < 1e-6
+    with pytest.raises(RuntimeError, match="view size"):
+        mr.Denoiser(seeded(Views), 8, channels_last=True, **options)(x)

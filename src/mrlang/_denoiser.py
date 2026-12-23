@@ -55,11 +55,19 @@ _HIGHEST: dict = {}
 _WORTH_RECORDING = 8
 
 
+def _matrix_units() -> bool:
+    """Whether this processor multiplies matrices in bfloat16 (Intel's AMX).  Then
+    convolutions are several times as fast in it, with the channels last; without,
+    they may be far slower than in float32."""
+    known = getattr(torch.cpu, "get_capabilities", dict)()
+    return bool(known.get("amx_bf16"))
+
+
 def _precision(dtype, device: torch.device) -> torch.dtype | None:
     if dtype != "auto":
         return dtype
     if device.type != "cuda":
-        return None
+        return torch.bfloat16 if _matrix_units() else None
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
@@ -162,7 +170,8 @@ class Denoiser(nn.Module):
         Where the network runs; a card if there is one.
     dtype : torch.dtype, "auto" or None
         Of the convolutions.  ``"auto"``: bfloat16 on a card that has it, float16
-        on one that does not, float32 on the CPU.  Norms are always in float32.
+        on one that does not; on the CPU bfloat16 where it has matrix units for it
+        (Intel's AMX), else float32.  Norms are always in float32.
     batch : int or "auto"
         Patches in one pass.  ``"auto"`` begins with one and takes more where that is
         a tenth faster and the free memory, less the headroom of ``mr.memory``,
@@ -187,7 +196,8 @@ class Denoiser(nn.Module):
         that (a CUDA graph), instead of one by one from Python.  A network that cannot
         be recorded runs as usual.
     channels_last : "auto" or bool
-        On a card, store the features of a voxel next to each other.
+        Store the features of a voxel next to each other.  By itself on a card where
+        that is faster, and on the CPU with bfloat16.
 
     What is ``"auto"`` is timed on the first passes over patches of a shape, and the
     fastest is kept: a card that waits for Python, with small patches or 2-D images,
@@ -303,6 +313,23 @@ class Denoiser(nn.Module):
             self._copy[3][0] = False
         return self._copy[0]
 
+    def _cast_once(self) -> nn.Module | _Cast:
+        """On the CPU, for a call of several passes: the network with the weights of
+        its convolutions in half precision already, instead of cast in every pass."""
+        half = self.dtype not in (None, torch.float32)
+        if not half or isinstance(self.net, torch.jit.ScriptModule):
+            return self.net
+        last, weights = self._lays_last(self.net), {}
+        for name, m in self.net.named_modules():
+            if isinstance(m, nn.modules.conv._ConvNd):
+                for own, p in m.named_parameters(recurse=False):
+                    p = p.detach().to(self.dtype)
+                    if last and p.dim() in (4, 5):
+                        layout = {4: torch.channels_last, 5: torch.channels_last_3d}
+                        p = p.contiguous(memory_format=layout[p.dim()])
+                    weights[f"{name}.{own}" if name else own] = p
+        return _Cast(self.net, weights)
+
     def _parts(self) -> list:
         """The tensors of the copy."""
         return [*self._copy[0].parameters(), *self._copy[0].buffers()]
@@ -368,15 +395,22 @@ class Denoiser(nn.Module):
         else:
             planes = x.reshape(n, -1, *inner)
         planes = scaling.enter(planes)
-        run = net.net if isinstance(net, _Graphed) else net
-        if self._copy is not None and self._copy[2] and run is self._copy[0]:
+        run = net.net if isinstance(net, _Graphed | _Cast) else net
+        last = self._lays_last(run) and planes.dim() in (4, 5)
+        if last:
             planes = planes.contiguous(memory_format=self._layout())
         given = (planes,) if sigma is None else (planes, sigma)
         cast = self._cast_whole(run)
         if cast is not None:
             given = tuple(v.to(cast) for v in given)
-        with self._as_run():
-            made = _networks.computed(net(*given, **keywords))
+        try:
+            with self._as_run():
+                made = _networks.computed(net(*given, **keywords))
+        except RuntimeError as error:
+            if not last or self.channels_last is True or "view size" not in str(error):
+                raise
+            self._never_last(net)
+            return self._pass(net, x, scaling, sigma, keywords)
         if made.shape != planes.shape:
             raise ValueError(
                 f"the network returned {tuple(made.shape)} for {tuple(planes.shape)}"
@@ -386,6 +420,26 @@ class Denoiser(nn.Module):
             made = made.reshape(n, 2, *x.shape[1:])
             return torch.complex(made[:, 0], made[:, 1])
         return made.reshape(x.shape)
+
+    def _lays_last(self, net) -> bool:
+        """Whether the network is given the channels of a voxel next to each other."""
+        if self._copy is not None and net is self._copy[0]:
+            return self._copy[2]
+        if self.device.type != "cpu" or self.dtype != torch.bfloat16:
+            return self.channels_last is True and self.device.type == "cpu"
+        return _matrix_units() if self.channels_last == "auto" else self.channels_last
+
+    def _never_last(self, net) -> None:
+        """For a network that calls ``view`` on features, which needs them stored
+        channel by channel."""
+        self.channels_last = False
+        if isinstance(net, _Cast):
+            net.weights = {k: w.contiguous() for k, w in net.weights.items()}
+        self._arranged(net.net if isinstance(net, _Graphed) else net, False)
+        for pace in self._pace.values():
+            pace.kinds = [kind for kind in pace.kinds if kind != "last"]
+            pace.now = dataclasses.replace(pace.now, last=False)
+            pace.best = dataclasses.replace(pace.best, last=False)
 
     # --- one call --------------------------------------------------------------------
 
@@ -599,7 +653,7 @@ class Denoiser(nn.Module):
         pace = self._pace.get(shape)
         if self.graphs is True or (pace and pace.now.graph):
             text += ", launched from a CUDA graph"
-        if pace and pace.now.last:
+        if pace.now.last if pace else self._lays_last(self.net):
             text += ", channels last"
         if self.batch == "auto" and self.device.type == "cuda":
             text += (
@@ -758,7 +812,7 @@ class _Job:
         owner = self.owner
         net = owner._on_device(training=False)
         if owner.device.type != "cuda":
-            return net
+            return owner._cast_once() if left > 1 else net
         if self.pace is None:
             owner._arranged(net, owner.channels_last is True)
         else:
@@ -997,6 +1051,16 @@ class _Job:
                 if part is not None:
                     totals[i] = part if totals[i] is None else totals[i].add_(part)
         return dx, dsigma, totals
+
+
+class _Cast:
+    """A network run with other weights in the place of some of its own."""
+
+    def __init__(self, net: nn.Module, weights: dict[str, torch.Tensor]) -> None:
+        self.net, self.weights = net, weights
+
+    def __call__(self, *inputs, **keywords):
+        return torch.func.functional_call(self.net, self.weights, inputs, keywords)
 
 
 @dataclasses.dataclass(frozen=True)
