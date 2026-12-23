@@ -519,6 +519,7 @@ class NUFFT(LinearOperator):
             if out is not None:
                 return out
         out = self._toeplitz_made()
+        self._count_costs(out)
         if key is not None:
             try:
                 _FUNCTIONS[key] = weakref.ref(
@@ -527,6 +528,42 @@ class NUFFT(LinearOperator):
             except TypeError:  # an operator that takes no weak reference
                 pass
         return out
+
+    def _count_costs(self, out: LinearOperator) -> None:
+        """What every schedule this normal operator could have taken is
+        estimated to cost (``_cost.py``), kept with the one that was taken
+        for ``plan()`` to print.  It decides nothing."""
+        from . import _paired, _runtime
+
+        if self.basis is not None or any(self._whole_axes()):
+            return
+        device = self.traj.device
+        has = {}
+        if device.type == "cuda":
+            if len(self.spatial) == 3:
+                has["pairs"] = _paired.takes(self.spatial, 1)
+                has["octet"] = _paired.octet_grid(self.spatial)
+            long = tuple(_runtime.line_length(2 * n - 1) for n in self.spatial)
+            has["lines"] = long if all(long) else None
+        if isinstance(out, _paired.Pairs):
+            chosen = "pairs"
+        elif isinstance(out, _paired.Octet):
+            chosen = "octet"
+        elif self.toeplitz == "lines":
+            chosen = "lines"
+        elif getattr(out, "_sets", False) or isinstance(out, _SetWalk):
+            chosen = "sets"
+        else:
+            chosen = "doubled grid"
+        try:
+            out._costs = {
+                "spatial": self.spatial,
+                "has": has,
+                "chosen": chosen,
+                "device": device.type,
+            }
+        except AttributeError:
+            pass
 
     def _samples_key(self):
         """What the function is made from, or None where it is not shared

@@ -225,6 +225,20 @@ def _reasons(op: LinearOperator, found: list[str]) -> list[str]:
     return found
 
 
+def _costs(op: LinearOperator, found: list[dict]) -> list[dict]:
+    """The estimates kept with the normal operators inside ``op``."""
+    costs = getattr(op, "_costs", None)
+    if costs is not None and costs not in found:
+        found.append(costs)
+    for _, term in _terms(op):
+        _costs(term, found)
+    factors = op._factors()
+    if len(factors) > 1:
+        for f in factors:
+            _costs(f, found)
+    return found
+
+
 def describe(op: LinearOperator, device: torch.device) -> str:
     kind = device.type
     plan = _plan(op, device)
@@ -254,6 +268,19 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         lines.append(f"  note: {plan.note}")
     for why in _reasons(op, []):
         lines.append(f"  {'items' if ' items' in why else 'normal'}: {why}")
+    for costs in _costs(op, []):
+        from . import _cost
+
+        model = _cost.DEVICES.get(costs["device"])
+        if model is None:
+            continue
+        found = _cost.candidates(costs["spatial"], has=costs["has"])
+        lines.append(
+            "  estimated per coil, cheapest first (reported only, thresholds "
+            f"decide; device numbers: {model.name}):"
+        )
+        text = _cost.table(found, model, costs["chosen"])
+        lines += ["    " + row for row in text.splitlines()]
     from . import _stream
 
     lines += _stream.explain(op, device)

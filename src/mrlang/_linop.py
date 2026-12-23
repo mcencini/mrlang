@@ -1061,11 +1061,24 @@ def _simplest(factors: list[LinearOperator]) -> LinearOperator:
                 inner = fs[i]._around(fs[i - 1], fs[i + 1])
                 if inner is None:  # it does not take these maps inside
                     continue
+                _keep_costs(inner, fs[i])
                 return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
             inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
             inner._sets = True
+            _keep_costs(inner, fs[i])
             return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
     return out.factors[0] if len(out.factors) == 1 else out
+
+
+def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:
+    """The estimates that came with a normal operator (``_cost.py``) stay
+    with what it becomes once coil maps are inside it."""
+    costs = getattr(sets, "_costs", None)
+    if costs is not None and getattr(inner, "_costs", None) is None:
+        try:
+            inner._costs = costs
+        except AttributeError:
+            pass
 
 
 def _inverts(a: LinearOperator, b: LinearOperator) -> bool:

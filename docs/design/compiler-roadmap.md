@@ -65,6 +65,83 @@ product.
    compiler can hoist what does not depend on the loop (shared passes,
    functions) and choose the loop order.
 
+## The larger patterns are the goal, and which rule covers each
+
+None of the larger patterns is out of scope. They work today, assembled
+case by case, and stay the default and as fast while the rules replace the
+assembly; a rule takes over a pattern only when it gives the same kernels
+or faster ones. What each rule has to reproduce before it is done:
+
+| Rule | Larger patterns it has to cover |
+| --- | --- |
+| Line transforms that absorb their neighbours (item 1) | Cartesian forward, adjoint and normal with coil maps, mask and weights; zero-filled Toeplitz with coils (the octet's five passes) and with a packed subspace matrix in the middle; transforms along inner axes (stack of stars along z, Cartesian over varying axes only); wave encoding (readout transform, wave phase, transforms along the other axes); frames and items beside the transform |
+| Normal-operator rewrites (item 2) | `Sampling.H @ Sampling` as a diagonal or a table of sampled phase encodes; subspace: `Mix.H @ Diagonal @ Mix` as a packed upper triangle, real for a real basis, bfloat16 storage; `NUFFT.H @ NUFFT` as frequency sets, doubled grid, pairs, octet or zero-filled lines, with whole-coordinate axes (stack, samples on the grid after iGROG: one set); bases along several axes (Kronecker); one kernel per item (cine, multiphase, multicontrast) and their combinations (multitasking); readout segments (off-resonance, T2*) as a basis along samples; map sets and SMS; coil maps as k-space kernels |
+| Sums that share both ends as one loop (items 2 and 4, `mri.each`) | the sets inside the coil loop; items in one coil loop; segments in one coil loop; map sets in one loop; slabs over coils with the function streamed a set at a time; what does not depend on the loop (shared passes along z and y, the function) hoisted out of it |
+| Catalog of passes (item 3) | every combination of the above without a list of whole products: a new acquisition is new attributes on known passes, not new kernels |
+| Cost model | the nine thresholds: sets or grid, pairs, octet, lines, slab size, streams, segments or items together, constant axes skipped, zero-filled length, compression |
+| Fusing into building blocks (later) | the first and last pass of wavelet, low rank, EPG and gridding; a solver's vector updates with the operator's last pass |
+
+The hand-written pair, octet, coil-gridding and solver code stays as the
+benchmark each rule is measured against.
+
+## Where the rules run: C++, with kernels built ahead of time
+
+The assembly of these patterns is in Python today because that was the
+quick way to get each case working and measured. It does not stay there.
+The user has no MLIR compiler, and nothing is compiled on the user's
+machine, so the rules split in two by when they can run.
+
+**When the wheel is built** (the MLIR compiler, `compiler/`): everything
+that writes code. Lowering, `mri-emit-lines`, fusing a factor into a
+pass's load, middle or store, vector levels, PTX. Its output is the
+catalog: today whole products, after item 3 the fused passes.
+
+**On the user's machine** (a small C++ library without MLIR or LLVM, a few
+hundred KiB, in the wheel beside the runtime): everything that decides,
+given the product the user wrote, the sizes and the device.
+
+1. the canonical form of a product (flattening, adjoints pushed inward,
+   one order for commuting factors): `_linop._form` today;
+2. the rewrite rules of the normal operator and of sums that share ends:
+   `_linop._product`, `NUFFT._toeplitz_made`, `_encodings`, `mr.Segmented`
+   today;
+3. the split into passes and which factor each absorbs: the same rule
+   table `mri-emit-lines` uses (`Plan::absorb`), so that what the run time
+   asks for is by construction what the build wrote;
+4. the cost model and the choice among candidates: `_cost.py`,
+   `_stream.py`'s planner and the thresholds today;
+5. the look-up of each pass in the catalog and the list of calls with
+   their buffers: `_apply._plan` today;
+6. running that list: already C++ for compiled solvers, Python for a
+   single application.
+
+For 1 to 3 to be one piece of code in both places, the rules are written
+over a plain description of a product (kind, shapes, attributes of each
+factor; no MLIR types) in `runtime/common/`. The compiler links the same
+source and reads its factors out of `mri.compose`; the build enumerates
+the passes those rules can ask for. This is the reason to do it, more than
+speed: assembling an operator happens once, not per application, so C++
+gains little time there, but two copies of the rules (Python at run time,
+C++ at build time) would drift, and the first rule already has both
+(`Plan::absorb` and the Python that builds the same product).
+
+**What stays in Python:** the classes the user writes (`mr.Sense`,
+`mr.NUFFT`, `@`, `.H`, `.N`, `plan()` as text), which become thin
+descriptions handed to the library; `TorchOp` and user torch functions,
+which the library calls back; autograd registration; and reading facts
+out of tensors with torch (is the basis real, which coordinates are
+whole, counts of samples), handed over as attributes. Making a function
+from samples (the point-spread function through FINUFFT) is numerical
+set-up on torch tensors and moves last, if at all: it calls a library
+either way.
+
+**Order of the move:** the description of a product and the canonical
+form first (they are stable); then rule 3, which exists in C++ already;
+then each normal-operator rewrite as it is turned from a Python case into
+a rule, never as a translation of the Python case as it stands, so nothing
+is ported twice. Python cases that have no rule yet keep working through
+the same call-back the library uses for `TorchOp`.
+
 ## Thresholds that should be a cost model
 
 Each of these is a constant set from one or two measurements, most on the
@@ -92,6 +169,47 @@ cost, transform throughput. They are measured once per machine by a
 one-second probe and cached, with the present constants as the fallback.
 `plan()` then prints the candidates and their estimated costs, so a wrong
 choice is visible.
+
+### The model, reporting only (first version)
+
+`src/mrlang/_cost.py` counts, for the sets, the doubled grid, the pairs,
+the octet and the generated line kernels: bytes read and written by the
+passes, transform work (points times log2 of the length, kept apart for a
+library transform and for one inside a line kernel), launches, and bytes
+held. `plan()` of a normal operator prints the candidates per coil,
+cheapest first, with the one the thresholds took marked; kernels that do
+not exist at that size are listed with the reason. Nothing is decided by
+it.
+
+A device is four numbers. For the card they are fitted
+(`tools/fit_cost.py`) to the thirteen RTX 4060 timings on record:
+bandwidth 3.1e11 bytes/s, library transform 7.8e10, in-kernel transform
+2.8e11, launch 25 microseconds. With them every measured order comes out
+right (octet < pairs < sets in 3-D, doubled grid < sets in 2-D) and
+ten of thirteen times are within a factor 1.4; the three that are not, in
+two cases:
+
+- 64^3, 4 coils: the model says 2.1 and 6.9 ms where 1.2 and 3.4 were
+  measured; at that size everything fits the cache of the card, which the
+  counts do not know;
+- 2-D sets, 8 x 256^2: 1.9 ms against 2.9 to 7.3 measured on a shared
+  card; four sets cost more there than their bytes and launches say.
+
+One timing pair the fit cannot see through: the octet at 192^3 took 9.4 ms
+for one coil and 65.7 for four, seven times as long, where the counts say
+four. To be looked at on the card.
+
+On the CPU the two timings on record (sets 129 ms, zero-filled passes
+187 ms at 4 coils, 96^3) cannot both be met by these counts with positive
+numbers: something the counts miss decides there, most likely the cache
+(a set stays at image size; the zero-filled grid is eight times larger).
+So no CPU estimate is printed, and the next version counts passes whose
+working set exceeds a cache size apart from those that fit.
+
+Next: a probe that measures the four numbers on the user's machine (one
+second, cached), the cache term, coils run together, a basis, and only
+then letting the model choose where it and the thresholds agree on every
+recorded case.
 
 ## Order
 
