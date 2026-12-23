@@ -237,8 +237,8 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     sample, or with `projected` one row per sample of a matrix that projects
     the train on a temporal basis while it is simulated, so that the samples
     themselves are never stored.  Such a train may have several parts, as
-    playings of one sequence: the last sample of each has a flag and names the
-    part where its row would be, and coefficient `r` of part `p` of `n` is
+    playings of one sequence: where a sample's row would be, the first ones hold
+    the pulse before which each part ends, and coefficient `r` of part `p` of `n` is
     row `r n + p`.
 
     Without `phased` every pulse turns about one axis and the states are one

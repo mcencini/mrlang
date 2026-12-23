@@ -58,7 +58,7 @@ from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
 # Keep in step with compiler/lib/Dialect/MRI/LowerEPG.cpp.
 NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
-NEW_TIME, NEW_LAPSE, LAST = 1, 2, 4
+NEW_TIME, NEW_LAPSE = 1, 2
 COEFFICIENTS = 8  # of a temporal basis, per launch on a card
 MAX_SHIFT = 2  # orders of dephasing per table row
 # Bytes, and at least voxels, of derivatives held beside those asked for.
@@ -358,8 +358,10 @@ class Tables:
                 B = basis.detach().cpu().to(torch.complex128).conj()
                 f = f[:, None] * B.repeat(self.parts, 1)
                 ints, each = ints.clone(), basis.shape[0]
-                ints[each - 1 :: each, 0] |= LAST
-                ints[:, 2] //= each
+                # The pulse before which each part ends, in place of the rows.
+                ends = torch.arange(1, self.parts + 1, dtype=ints.dtype) * each
+                upto = self.pulse_ints[:, 2].contiguous()
+                ints[: self.parts, 2] = (torch.searchsorted(upto, ends) + 1).to(ints)
             else:
                 f = f[:, None]
             f = torch.view_as_real(f.to(torch.complex64).contiguous())
