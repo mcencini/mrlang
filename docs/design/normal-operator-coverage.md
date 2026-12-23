@@ -60,7 +60,7 @@ under the same rule (4 coils, 32x48, 8 segments: 0.28 against 1.34 ms;
 |---|---|
 | one set of maps, whole or in slabs, in host memory, as bfloat16 | yes |
 | maps as k-space kernels inflated per slab | yes |
-| several sets of maps, SMS slices | yes: `mr.Sense(maps, sets=True)` (a matrix per voxel from sets to coils before the transform) and `slice_phase=` for Cartesian SMS; with one basis the image is `(sets, coefficients, *spatial)` and the Cartesian normal stays one kernel with the packed function; not with a phase per set and a basis together, several bases, or positions yet |
+| several sets of maps, SMS slices | yes: `mr.Sense(maps, sets=True)` (a matrix per voxel from sets to coils before the transform) and `slice_phase=` for Cartesian SMS; with one basis the image is `(sets, coefficients, *spatial)` and the Cartesian normal stays one kernel with the packed function; not with a phase per set and a basis together, several bases, or positions yet. In the non-Cartesian normal the matrix stays outside the frequency sets: inside every set (one kernel each, no bank of coil images) measured slower on the CPU (8 coils, 2 sets of maps: 128^2 2.5 against 1.2 ms, 48^3 28 against 12 ms; with 3 coefficients 215 against 146 ms), so it would only be a way to save memory on a card |
 
 ## Hand-fused kernels kept from bartorch (NVIDIA cards)
 
