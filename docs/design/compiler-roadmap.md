@@ -215,6 +215,44 @@ transformed by the library a batch of lines at a time, and panels spread
 over threads. That is the next measurement; until it exists the cost
 model keeps no CPU numbers.
 
+### The CPU schedule: the panels written for the host
+
+A hand-written trial (`bench/panels/panel.cpp`, 90 lines; timed by
+`bench/panels/bench.py`) of the schedule for
+`sum over coils of conj(map) Z^H F^H K F Z map x`: coils outermost; lines
+along z a row of columns at a time, gathered into a buffer with the map
+fused into the load and transformed by the library (`runtime/cpu/fft.cpp`,
+oneMKL here); then every z-plane on its own, zero-filled, transformed
+along y and x, multiplied by the function and transformed back, in a
+buffer that fits the cache; then z back with the conjugate map and the
+sum fused into the store. Threads over rows and over planes. 4-core cloud
+machine, results equal to 1e-7:
+
+| 3-D Toeplitz normal | Sets (today's CPU default) | Zero-filled, whole-volume transforms | Panels |
+| --- | --- | --- | --- |
+| 4 coils, 96^3, 4 threads | 132 ms | 96 ms | 58 ms |
+| 4 coils, 96^3, 1 thread | 434 ms | 317 ms | 204 ms |
+| 4 coils, 64^3, 4 threads | 26 ms | 21 ms | 18 ms |
+| 4 coils, 64^3, 1 thread | 81 ms | 101 ms | 53 ms |
+| 8 coils, 160^3, 4 threads | 1758 ms | 969 ms | 615 ms |
+| 8 coils, 160^3, 1 thread | 5117 ms | 3614 ms | 2529 ms |
+
+So 1.5 to 2.9 times over today's default in 3-D, with the same function
+memory as the eight sets and two image volumes in transit per coil. Where
+it does not win: a Cartesian normal at the image's own size (the plain
+kernel is one fused pass around a transform of the same size: 11 against
+23 ms at 4 x 96^3, 4 threads) and 2-D (a plane already fits the cache;
+the trial also has no threads over coils there).
+
+Consequences: the host becomes a target of `mri-emit-lines` for products
+with a zero-fill (the rules and the load, middle and store code are the
+ones the card uses; the passes are these panels, threads through
+`mrlang_parallel_for`), built into the CPU catalog, and the Toeplitz
+normal takes it on the CPU in 3-D once the generated version reproduces
+these times. Still to try in the trial's form: lines along y only for the
+filled columns, a packed matrix in the middle (subspace), and panels for
+the sets themselves.
+
 ## Thresholds that should be a cost model
 
 Each of these is a constant set from one or two measurements, most on the
