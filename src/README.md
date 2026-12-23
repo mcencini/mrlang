@@ -286,6 +286,34 @@ is a PyTorch module, `mr.IRGNMBlock`, for unrolled networks:
     for denoise in networks:
         state = block(dataclasses.replace(state, xref=denoise(state.x)))
 
+Sparse maps are BART's `moba`: `prior=` runs FISTA inside each step, from the
+maps of the step before, with the prior weighted by the falling `alpha`, and
+`ridge=` says which unknowns the squared norm holds. `mr.LookLocker(times,
+spatial, basis=B)` is the inversion recovery seen under small flips (R1*, Mss,
+M0; its `T1` method gives the map), and `mr.JointCoils(M, coils)` estimates
+smooth coil maps with any model's parameters. Together, single-shot T1 mapping
+as in BART's `moba -L`:
+
+    G = mr.JointCoils(mr.LookLocker(TI, (n, n), basis=B), coils)
+    F = mr.NUFFT(traj, G.oshape, basis=B) @ G
+    x = mr.irgnm(F, y, G.initial(1.0), prior=prior, ridge=ridge, iters=8)
+    maps, coil_maps = G.split(x)
+
+`tests/bench_bart_t1.py` has the prior and the settings, and reconstructs the
+data of BART's workshop with both programs. The same with a simulated train is
+`moba --bloch`: `seq.operator(..., rates=("T1", "T2"), scale={"T2": 30.0})`
+solves for R1 and R2 as BART does, `mr.priors.Normalized` makes one threshold
+fit maps of any unit, and `relax=(4, 0.5)` goes half way in the first four
+steps. `tests/bench_bart_bloch.py` maps T1 and T2 from 1000 pulses of
+inversion-recovery bSSFP, one spoke each, with 21 slice positions.
+
+Between steps `gauss_newton` and `irgnm` keep the derivative as real numbers
+in half precision times the complex amplitude, where the signal has that form:
+32 bytes a voxel instead of 96 for T1, T2 and an amplitude on four
+coefficients. The misfit is always computed in full, so this rounds the path
+and not where the data are met. `M.linearize(x)` stays exact, and
+`M.storage = None` keeps the exact one in the solvers too.
+
 Solutions of `gauss_newton` and `varpro` are differentiable by the data and the starting point, in
 PyTorch's backward and forward modes. The iterations are not recorded: the
 equation that the solution satisfies is differentiated, which takes one more

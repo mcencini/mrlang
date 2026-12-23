@@ -455,7 +455,12 @@ class IRGNMBlock(torch.nn.Module):
     the last step ended, 10 in the first step, 20 in the second, and so on.
     ``ridge`` weights ``alpha`` per unknown (one everywhere by default, 0 where
     the prior alone acts) and broadcasts over them; ``cg_tol`` is relative to
-    ``alpha``; ``xref`` is zero.  (BART ``src/moba/iter_l1.c``.)
+    ``alpha``; ``step`` is that of ``fista`` relative to the longest safe one;
+    ``xref`` is zero.  (BART ``src/moba/iter_l1.c``.)
+
+    ``relax=(steps, ratio)`` goes only ``ratio`` of the way in the first
+    ``steps`` steps, for a model far from linear at the start.  (BART's
+    ``--pusteps`` and ``--ratio``.)
 
     ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.
 
@@ -484,6 +489,8 @@ class IRGNMBlock(torch.nn.Module):
         inner: Callable | None = None,
         prior=None,
         ridge: torch.Tensor | None = None,
+        step: float = 0.9,
+        relax: tuple[int, float] = (0, 1.0),
         precond=None,
     ) -> None:
         super().__init__()
@@ -498,7 +505,8 @@ class IRGNMBlock(torch.nn.Module):
         if ridge is not None and prior is None:
             raise ValueError("ridge goes with a prior")
         self.inner, self.precond = inner, precond
-        self.prior, self.ridge = prior, ridge
+        self.prior, self.ridge, self.step = prior, ridge, float(step)
+        self.relax = relax
 
     def start(
         self,
@@ -538,6 +546,9 @@ class IRGNMBlock(torch.nn.Module):
             damped = normal + float(alpha) * Identity(normal.ishape)
             u = self.inner(damped, gradient + normal(x - xref))
             new = xref + u.to(x.dtype)
+        steps, ratio = self.relax
+        if state.k < steps:
+            new = x + ratio * (new - x)
         return dataclasses.replace(state, x=new, k=state.k + 1)
 
     def _with_prior(self, b, normal, x, k: int) -> torch.Tensor:
@@ -547,7 +558,7 @@ class IRGNMBlock(torch.nn.Module):
             weights = self.ridge.to(b.device, torch.float32).expand(b.shape)
             ridge = Diagonal(weights.contiguous())
         with torch.no_grad():
-            step = 0.9 / (alpha + max_eig(normal, b, iters=20))
+            step = self.step / (alpha + max_eig(normal, b, iters=20))
             steps = [(step, step * alpha)] * min(self.cg_iters, 10 * 2**k)
             damped = normal + alpha * ridge
             x0 = x.to(b.dtype)
@@ -579,15 +590,18 @@ def irgnm(
     inner: Callable | None = None,
     prior=None,
     ridge: torch.Tensor | None = None,
+    step: float = 0.9,
+    relax: tuple[int, float] = (0, 1.0),
     precond=None,
 ) -> torch.Tensor:
     """Solve ``F(x) = y`` by iteratively regularized Gauss-Newton: full steps
     under a Tikhonov weight that starts at ``alpha`` and falls by ``redu`` per
     step towards ``alpha_min``, pulling towards ``xref`` (zero by default).
     The settings are BART's and bartorch's; ``IRGNMBlock`` explains them,
-    ``prior`` and ``ridge`` (sparse maps, as BART's ``moba``), and ``inner``,
-    a solver of one's own.  ``precond=mr.Circulant(E)`` preconditions
-    the linear solves, as for ``gauss_newton``.
+    ``prior``, ``ridge`` and ``step`` (sparse maps, as BART's ``moba``),
+    ``relax``, and ``inner``, a solver of one's own.
+    ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
+    ``gauss_newton``.
 
     ``gauss_newton`` instead has a fixed weight and refuses steps that make
     the misfit larger, and suits models that start far from the solution.
@@ -604,11 +618,13 @@ def irgnm(
         inner=inner,
         prior=prior,
         ridge=ridge,
+        step=step,
+        relax=relax,
         precond=precond,
     )
     state = block.start(F, y, x0, xref)
     recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref))
-    plain = inner is None and prior is None
+    plain = inner is None and prior is None and relax[0] < 1
     if iters > 0 and plain and _native_solver(state.problem, y, x0):
         # A derivative is that of the last step, which then runs apart.
         steps = iters - 1 if recorded else iters

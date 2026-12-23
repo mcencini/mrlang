@@ -462,6 +462,34 @@ class Successive(Prior):
         return sum(p(x) for p in self.priors)
 
 
+class Normalized(Prior):
+    """``prior`` on what is divided by its 2-norm over ``axes``, and scaled back
+    after: a weight means the same for maps of any unit and size.  The norm is
+    that of what comes in, so this is a step and not the prox of a function.
+    (BART ``src/iter/prox2.c``, ``op_p_auto_normalize``; ``moba -N``.)"""
+
+    def __init__(self, prior: Prior, axes: Sequence[int] = (-2, -1)) -> None:
+        self.prior, self.axes = prior, _axes(axes)
+        self._symmetric = False
+
+    def _steady(self) -> Prior:
+        return Normalized(self.prior._steady(), self.axes)
+
+    def _norm(self, v):
+        norm = torch.linalg.vector_norm(v, dim=self.axes, keepdim=True)
+        return torch.where(norm > 0, norm, 1.0)
+
+    def prox(self, v, step):
+        norm = self._norm(v)
+        if recorded(v):
+            return self.prior.prox(v / norm, step) * norm
+        new = self.prior.prox(v.div_(norm), step)
+        return v.copy_(new).mul_(norm)
+
+    def __call__(self, x):
+        return self.prior(x / self._norm(x))
+
+
 class Parts(Prior):
     """A prior for each part of an unknown whose leading axis holds several
     things: ``Parts((3, Wavelet(...)), (8, None))`` for 3 maps under a prior

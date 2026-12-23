@@ -386,9 +386,14 @@ class EPGSequence:
         bounds: Mapping[str, tuple[float | None, float | None]] | None = None,
         scale: Mapping[str, float] | None = None,
         basis: torch.Tensor | None = None,
+        rates: Sequence[str] = (),
     ) -> SequenceModel:
         """The sequence as an operator from maps to images; see SequenceModel."""
-        return SequenceModel(self, shape, unknown, known, bounds, scale, basis)
+        return SequenceModel(self, shape, unknown, known, bounds, scale, basis, rates)
+
+
+def _is_time(name: str) -> bool:
+    return name[-2:] in ("T1", "T2") or name == "T2prime"
 
 
 def _wants_grad(v) -> bool:
@@ -437,7 +442,9 @@ class SequenceModel(NonlinearOperator):
     amplitude (proton density and receive phase).  A property with ``bounds``
     is solved for through a variable that cannot leave them (BlochSim's
     transforms), one without in units of its ``scale``; ``initial`` and
-    ``split`` convert.
+    ``split`` convert.  A relaxation time named in ``rates`` is solved for
+    through its rate, in 1/s over its ``scale``, as BART's ``moba`` does: the
+    signal is closer to linear in it, and sparse maps are maps of rates.
 
     ``known`` gives the other properties, as numbers or maps: T1 and T2 in
     ms, B1 relative, B0 in Hz, ``inv_efficiency`` (the fraction of a perfect
@@ -471,8 +478,10 @@ class SequenceModel(NonlinearOperator):
         bounds: Mapping | None = None,
         scale: Mapping | None = None,
         basis: torch.Tensor | None = None,
+        rates: Sequence[str] = (),
     ) -> None:
         self.sequence, self.shape = sequence, tuple(shape)
+        self.rates = frozenset(rates)
         self.unknown = tuple(unknown)
         self.bounds, self.scale = dict(bounds or {}), dict(scale or {})
         known, self._phase = sequence._drive(known or {}, self.unknown)
@@ -495,6 +504,11 @@ class SequenceModel(NonlinearOperator):
                     f"{label} of {sorted(set(given) - set(self.unknown))}, "
                     "which is not solved for"
                 )
+        for name in self.rates:
+            if name not in self.unknown or not _is_time(name):
+                raise ValueError(f"{name} in rates= is no relaxation time solved for")
+            if name in self.bounds:
+                raise ValueError(f"{name} has bounds or is a rate, not both")
         for name, (low, high) in self.bounds.items():
             if low is not None and high is not None and not low < high:
                 raise ValueError(f"the bounds of {name} are not increasing")
@@ -532,6 +546,10 @@ class SequenceModel(NonlinearOperator):
         low, high = self.bounds.get(name, (None, None))
         scale = float(self.scale.get(name, 1.0))
         v = x * scale
+        if name in self.rates:
+            # A rate of zero or less is that of the longest time.
+            time = 1e3 / v.clamp_min(1e-3)
+            return time, torch.where(v > 1e-3, -1e-3 * scale * time * time, 0.0)
         if low is not None and high is not None:
             s = torch.sigmoid(v)
             return low + (high - low) * s, (high - low) * scale * s * (1 - s)
@@ -564,7 +582,9 @@ class SequenceModel(NonlinearOperator):
                 high is not None and bool((v >= high).any())
             ):
                 raise ValueError(f"{name} starts outside its bounds ({low}, {high})")
-            if low is not None and high is not None:
+            if name in self.rates:
+                v = 1e3 / v
+            elif low is not None and high is not None:
                 v = torch.logit((v - low) / (high - low))
             elif low is not None:
                 v = _softplus_inverse(v - low)
@@ -609,7 +629,7 @@ class SequenceModel(NonlinearOperator):
         for i, name in enumerate(self.unknown):
             tissue[name], slope = self._natural(name, x[i].real)
             slopes.append(slope)
-        times = [n for n in PROPERTIES if n[-2:] in ("T1", "T2") or n == "T2prime"]
+        times = [n for n in PROPERTIES if _is_time(n)]
         for name in times:
             if name in self.unknown:
                 at = self.unknown.index(name)

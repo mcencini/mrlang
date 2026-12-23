@@ -91,6 +91,9 @@ class NonlinearOperator:
     def __mul__(self, scale) -> NonlinearOperator:
         if not isinstance(scale, int | float | complex):
             return NotImplemented
+        if isinstance(self, _Chain) and isinstance(self.stages[-1], _Linear):
+            # Into the encoding, which solvers then still find at the end.
+            return _chain(scale * self.stages[-1].op, _Chain(self.stages[:-1]))
         return _Sum([(scale, self)])
 
     __rmul__ = __mul__
