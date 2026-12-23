@@ -296,13 +296,9 @@ def gre(p):
 
 score = mr.design.signal_score(gre, T1=1000.0, T2=80.0)
 best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})
-print(
-    "tuned flip %.1f degrees, Ernst angle %.1f"
-    % (
-        math.degrees(float(best.values["flip"])),
-        math.degrees(math.acos(math.exp(-10 / 1000))),
-    )
-)
+flip = math.degrees(float(best.values["flip"]))
+ernst = math.degrees(math.acos(math.exp(-10 / 1000)))
+print(f"tuned flip {flip:.1f} degrees, Ernst angle {ernst:.1f}")
 
 print("\n=== 11. Designing gradients and pulses ===")
 
@@ -311,19 +307,16 @@ t = torch.linspace(0, 1, 4000)
 turns = 2 * math.pi * 16 * t
 k = 500.0 * t[:, None] * torch.stack([turns.cos(), turns.sin()], -1)  # 1/m
 g = mr.design.traj_to_grad(k, max_grad=40e-3, max_slew=150.0, dt=10e-6)
+peak = 1e3 * g.norm(dim=-1).max()
+fastest = mr.design.slew(g, 10e-6).norm(dim=-1).max()
 print(
-    "spiral: %.2f ms, peak %.1f mT/m, slew %.0f T/m/s"
-    % (
-        g.shape[0] * 10e-3,
-        1e3 * g.norm(dim=-1).max(),
-        mr.design.slew(g, 10e-6).norm(dim=-1).max(),
-    )
+    f"spiral: {g.shape[0] * 10e-3:.2f} ms, peak {peak:.1f} mT/m, slew {fastest:.0f} T/m/s"
 )
 
 # A 90 degree slice-selective pulse and what it costs.
 b1 = mr.design.slr(math.pi / 2, duration=2e-3, dt=4e-6, time_bandwidth=4.0)
 power = mr.design.rf_power(b1, 4e-6, duration=10e-3)
 print(
-    "pulse: %d samples, peak B1 %.1f uT, rms %.2f uT over a 10 ms TR"
-    % (b1.numel(), 1e6 * b1.abs().max(), 1e6 * power.rms)
+    f"pulse: {b1.numel()} samples, peak B1 {1e6 * b1.abs().max():.1f} uT, "
+    f"rms {1e6 * power.rms:.2f} uT over a 10 ms TR"
 )
