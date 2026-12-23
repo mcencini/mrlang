@@ -285,3 +285,69 @@ def test_lightning_trains_it(tmp_path):
     again = Trained.load_from_checkpoint(tmp_path / "last.ckpt")
     for p, q in zip(again.parameters(), trained.parameters(), strict=True):
         assert torch.equal(p, q)
+
+
+# --- several scans at once --------------------------------------------------------
+
+
+def batch(count: int = 3):
+    given = [Scans()[i] for i in range(count)]
+    return torch.utils.data.default_collate(given)
+
+
+def test_a_batch_applies_each_operator_to_its_entry():
+    A, y, truth = batch()
+    assert isinstance(A, mr.Batch) and len(A) == 3
+    for made, one in (
+        (A(truth), [op(x) for op, x in zip(A, truth, strict=True)]),
+        (A.H(y), [op.H(v) for op, v in zip(A, y, strict=True)]),
+        (A.N(truth), [op.N(x) for op, x in zip(A, truth, strict=True)]),
+    ):
+        assert rel(made, torch.stack(one)) < 1e-5
+    assert A.to("cpu") is A and len(A[1:]) == 2
+    assert not {id(op) for op in A.to("cpu", copy=True)} & {id(op) for op in A}
+    with pytest.raises(ValueError, match="3 scans"):
+        A(truth[:2])
+
+
+def test_scans_of_different_shapes_give_lists():
+    maps, traj, *_ = scan(0)
+    A = mr.Batch([mr.Sense(maps, traj=traj), mr.Sense(maps, traj=traj[:300])])
+    x = cplx(2, N, N, seed=5)
+    y = A(x)
+    assert [v.shape for v in y] == [(3, 400), (3, 300)]
+    assert A.H(y).shape == x.shape
+
+
+def test_a_network_takes_one_scan_or_a_batch_from_the_loader():
+    model = Model()
+    loader = torch.utils.data.DataLoader(Scans(), batch_size=2, num_workers=1, timeout=60)  # fmt: skip # noqa: E501
+    one = torch.stack([model(*scan_of) for *scan_of, _ in (Scans()[0], Scans()[1])])
+    A, y, truth = next(iter(loader))
+    assert rel(model(A, y), one) < 1e-5
+    learned = [p for p in model.parameters() if p.requires_grad]
+    grads = []
+    for loss in (loss_of(model, A, y, truth), (one - truth).abs().square().mean()):
+        grads.append(torch.autograd.grad(loss, learned))
+    for a, b in zip(*grads, strict=True):
+        assert rel(a, b) < 1e-4
+
+
+def test_one_operator_serves_every_entry_of_a_batch(given):
+    model, (A, y, _) = Model(), given
+    many = torch.stack([y, 2 * y])
+    want = torch.stack([model(A, v) for v in many])
+    assert rel(model(A, many), want) < 1e-5
+    assert rel(model.steps(A.N, A.H(many), want), torch.stack([model.steps(A.N, A.H(v), w) for v, w in zip(many, want, strict=True)])) < 1e-5  # fmt: skip # noqa: E501
+    with pytest.raises(ValueError, match="one scan"):
+        next(model.steps.steps(A.N, A.H(many)))
+
+
+def test_the_plan_of_a_network_names_its_parts(given):
+    model, (A, y, _) = Model(), given
+    text = model.steps.plan(A.N, A.H(y))
+    for part in ("2 iterations", "ADMMBlock", "3 steps of CG", "Sequential", "norms run fused"):  # fmt: skip # noqa: E501
+        assert part in text
+    assert A.N.plan().splitlines()[0] in text
+    many, b, _ = batch()
+    assert "3 scans" in model.steps.plan(many.N, many.H(b))

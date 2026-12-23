@@ -31,6 +31,7 @@ from ._algebra import (
     stack,
 )
 from ._apply import MissingKernel
+from ._batch import Batch
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compass import compass
@@ -77,6 +78,7 @@ from ._wave import Wave, wave_psf
 
 __all__ = [
     "LinearOperator",
+    "Batch",
     "Sampled",
     "Segmented",
     "Wave",

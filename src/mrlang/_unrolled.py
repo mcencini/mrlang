@@ -16,6 +16,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from ._autograd import apart
+from ._batch import Batch, together
 
 __all__ = ["Unrolled"]
 
@@ -71,6 +72,37 @@ def _replayed(generators, states):
             g.set_state(s)
 
 
+def _scans(normal, b) -> Batch | None:
+    """The scans of a batch, or None for a single one."""
+    if isinstance(normal, Batch):
+        return normal
+    own = getattr(normal, "ishape", None)
+    if own is None or not isinstance(b, torch.Tensor) or b.dim() <= len(own):
+        return None
+    if b.dim() > len(own) + 1:
+        raise ValueError(f"one axis of scans before {tuple(own)}, not {tuple(b.shape)}")
+    return Batch([normal] * len(b))
+
+
+def _indented(text: str) -> list[str]:
+    return ["    " + line for line in text.splitlines()]
+
+
+def _describe(block: nn.Module, b: torch.Tensor) -> list[str]:
+    """What one iteration of a block runs besides the normal operator."""
+    if hasattr(block, "cg_iters"):
+        how = ", preconditioned" if block.precond is not None else ""
+        lines = [f"  linear solve: at most {block.cg_iters} steps of CG{how}"]
+    else:
+        lines = ["  gradient step: one product with the normal operator"]
+    for prior in getattr(block, "priors", None) or [block.prior]:
+        lines.append(f"  proximal step: {type(prior).__name__}")
+        denoiser = getattr(prior, "denoiser", None)
+        if hasattr(denoiser, "plan"):
+            lines += _indented(denoiser.plan(b))
+    return lines
+
+
 class Unrolled(nn.Module):
     """``iterations`` steps of a solver as one network, trained end to end::
 
@@ -87,6 +119,10 @@ class Unrolled(nn.Module):
     ``checkpoint=True`` keeps the images between the steps and runs each step
     again for the gradient, which stays the same.  ``detach=True`` cuts the
     gradient between steps, for a loss on every image ``steps`` yields.
+
+    A batch is solved scan by scan, each with step lengths of its own: ``normal``
+    is an ``mr.Batch``, or one operator for all when ``b`` has an axis in front of
+    the operator's.  ``print(model.plan(A.N, A.H(y)))`` says what will run.
     """
 
     def __init__(
@@ -118,8 +154,35 @@ class Unrolled(nn.Module):
         """The block of iteration ``k``."""
         return self.blocks[k % len(self.blocks)]
 
+    def plan(self, normal, b: torch.Tensor) -> str:
+        """What the network runs for ``normal = A.N`` and ``b = A.H(y)``: the
+        kernels of the normal operator, and the steps around it."""
+        scans = _scans(normal, b)
+        if scans is not None:
+            normal, b = next(iter(scans.with_each(b)))
+        shared = len(self.blocks) == 1
+        how = "the same parameters" if shared else "parameters of their own"
+        lines = [] if scans is None else [f"{len(scans)} scans, one after another"]
+        lines.append(f"{self.iterations} iterations with {how}")
+        if self.checkpoint:
+            lines[-1] += ", each run again for the gradient"
+        last = None
+        for k, block in enumerate(self.blocks):
+            text = [type(block).__name__, *_describe(block, b)]
+            if text != last:  # not as the one before
+                where = "" if shared else f", from iteration {k + 1}"
+                lines += [text[0] + where, *text[1:]]
+            last = text
+        lines.append("normal operator")
+        plan = getattr(normal, "plan", None)
+        given = f"{type(normal).__name__}, as given"
+        lines += _indented(plan(b.device.type) if plan else given)
+        return "\n".join(lines)
+
     def steps(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None):
-        """The image after every iteration, one after another."""
+        """The image after every iteration, one after another; of one scan."""
+        if _scans(normal, b) is not None:
+            raise ValueError("steps takes one scan: call it for each of the batch")
         state = self.blocks[0].start(normal, b, x0)
         names = _fields(state)
         for k in range(self.iterations):
@@ -135,6 +198,13 @@ class Unrolled(nn.Module):
     ) -> torch.Tensor:
         """The image after the last iteration, for ``normal = A.N`` and ``b =
         A.H(y)``, from zero or from ``x0``."""
+        scans = _scans(normal, b)
+        if scans is not None:
+            starts = [None] * len(scans) if x0 is None else x0
+            if len(starts) != len(scans):
+                raise ValueError(f"{len(starts)} starting images, {len(scans)} scans")
+            pairs = zip(scans.with_each(b), starts, strict=True)
+            return together([self.forward(op, v, x) for (op, v), x in pairs])
         state = self.blocks[0].start(normal, b, x0)
         names = _fields(state)
         for k in range(self.iterations):
