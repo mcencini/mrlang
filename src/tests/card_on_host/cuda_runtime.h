@@ -25,9 +25,17 @@ struct dim3 {
   unsigned x, y, z;
   dim3(unsigned x = 1, unsigned y = 1, unsigned z = 1) : x(x), y(y), z(z) {}
 };
+struct float2 {
+  float x, y;
+};
+struct float4 {
+  float x, y, z, w;
+};
+inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 using cudaStream_t = void *;
-enum cudaError_t { cudaSuccess = 0 };
+enum cudaError_t { cudaSuccess = 0, cudaErrorInvalidValue = 1 };
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }
+inline const char *cudaGetErrorString(cudaError_t) { return "invalid argument"; }
 enum { cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 inline void cudaMemcpyAsync(void *to, const void *from, size_t n, int, cudaStream_t) {
   std::memcpy(to, from, n);

@@ -26,7 +26,7 @@ Loss, optimizer, data and training loop are PyTorch's: there is no trainer here.
 
 New here: the gradient of the fused norm, its CPU version, fusing in any network,
 patches read around the edge without rolling the volume, the gradient patch by patch,
-WCRR in slabs, one normal operator per iteration in `nmapg`.
+WCRR a few planes at a time, one normal operator per iteration in `nmapg`.
 
 ## The fused norm
 
@@ -93,17 +93,37 @@ the UNet is 10 % slower.
 Forward and backward through 128^3, 3-D UNet: 1.27 s in 473 MiB with patches run again,
 0.78 s in 2693 MiB with everything recorded, and 0.95 s in 6627 MiB recorded and not fused.
 
-WCRR's energy and gradient over 192^3 took 1.16 s and 2.8 GiB with PyTorch's convolutions.
+WCRR's energy and gradient over 192^3 took 1.16 s and 2.8 GiB with PyTorch's convolutions,
+in slabs as thick as free memory allowed. That was wrong, see below.
+
+### Low memory comes first
+
+Free memory is a limit, not a target.
+
+- **WCRR** keeps a few planes on the card, whatever the volume (`_Rolling` in `_wcrr.py`).
+  A filter needs one plane above and one below, so each keeps the last two planes it was
+  given until the next ones come. Nothing is computed twice, as slabs with an overlap
+  would. For planes of 192^2, eight go through together. The answer does not depend on
+  how many do. Only where derivatives are recorded is the whole volume in memory.
+  On the card this is 100 MiB for 192^3, or any depth, counted from the arrays it makes,
+  not yet measured. On the CPU its kernel (`runtime/potential.h`) takes 0.65 s for 96^3 and
+  the process 321 MiB at most; with PyTorch's convolutions it was 1.9 s and 685 MiB
+  (4 threads, AVX-512).
+- **`"auto"`** in the denoiser weighs speed against memory. A choice that takes less memory
+  is kept if it is at most 5 % slower; one that takes more must be 1.1 times as fast up to
+  64 MiB in all and 1.5 times above that, and is not tried beyond 256 MiB. Four patches of
+  64^3 per pass (744 MiB for 5 %) are out. `batch=`, `graphs=` and `channels_last=`
+  overrule it.
 
 ### Not measured yet
 
-At commit 89e1313 or later, from `src` with `PYTHONPATH=.`:
+At the head of the branch, from `src` with `PYTHONPATH=.`:
 
 - `python -m pytest -q tests/test_denoiser.py tests/test_pretrained_nets.py`: the timed
   choices, and WCRR's kernel on a card. Its arithmetic was checked on a CPU, by running
-  the kernel's source thread by thread: 3e-7 from PyTorch.
+  the kernel's source thread by thread, against PyTorch's convolutions (`test_the_kernel_of_a_card`).
 - `python tests/bench_denoiser.py volume`: whether the timed choices are the fastest.
-- `python tests/bench_denoiser.py learned`: WCRR's kernel against the 1.16 s above.
+- `python tests/bench_denoiser.py learned`: WCRR's kernel against the 1.16 s and 2.8 GiB above.
 
 ## Limits
 

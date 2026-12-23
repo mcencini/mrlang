@@ -5,9 +5,10 @@ From https://github.com/Shamachrist7/wcrr-noncartesian-3d-mri
 doi:10.1002/mrm.70632), with its parameter names and its weights.  Different here:
 
 - filters are rotated, not the image, so nothing the size of the volume is copied;
-- a volume goes through in slabs that give the same numbers as the whole;
-- on a card, a kernel for so few channels takes the place of PyTorch's convolutions
-  where nothing is recorded (runtime/cuda/potential.cuh);
+- unless derivatives are recorded, a few planes are in memory at a time, as every
+  filter needs only a plane above and one below: nothing is computed twice;
+- there, a kernel for so few channels takes the place of PyTorch's convolutions
+  (runtime/potential.h);
 - the energy is divided by the four orientations, as the gradient is (the original
   leaves that out where it returns both at once).
 """
@@ -24,12 +25,14 @@ import torch.nn.functional as F
 import torch.nn.utils.parametrize as parametrize
 from torch import nn
 
+from ._autograd import recorded
 from ._networks import _check, _stream
 from ._runtime import network_library
 
 __all__ = ["WCRR"]
 
-_ALL = slice(None)
+#: Voxels that go through together: enough for launches not to matter on a card.
+_TOGETHER = 1 << 18
 _TURNS = (None, (-3, -2), (-3, -1), (-2, -1))  # planes of a quarter turn each
 
 
@@ -161,50 +164,96 @@ class WCRR(nn.Module):
     def gradient(self, x: torch.Tensor, sigma) -> torch.Tensor:
         return self._run(x, sigma, False, True)[1]
 
-    def both(self, x: torch.Tensor, sigma, inside: slice = _ALL):
-        """Energy and gradient.  The energy counts only planes ``inside`` along z."""
-        return self._run(x, sigma, True, True, inside)
+    def both(self, x: torch.Tensor, sigma):
+        return self._run(x, sigma, True, True)
 
-    def _run(self, x, sigma, energy: bool, gradient: bool, inside=_ALL):
+    def _run(self, x, sigma, energy: bool, gradient: bool):
+        if not recorded(x, sigma, *self.parameters()):
+            return self._rolled(x, sigma, energy, gradient)
         beta, scale = self._levels(x, sigma)
-        weak, total, slope = self.weak_convexity, 0.0, 0.0
+        total, slope = 0.0, 0.0
         turns = len(_TURNS) if self.rotations else 1
-        if self._compiled(x):
-            return self._run_compiled(x, beta, scale, energy, gradient, inside)
         for weights in self._oriented():
-            g = self._forth(x, weights) * scale
+            r, g = self._potential(self._forth(x, weights), beta, scale, energy)
             if energy:
-                seen = g[:, :, inside]
-                r = (_huber(beta * seen) / beta - weak * _huber(seen)) / scale**2
                 total = total + r.sum((1, 2, 3, 4), dtype=torch.float64) / turns
-                del seen, r
             if gradient:
-                g = ((beta * g).clamp(-1, 1) - weak * g.clamp(-1, 1)) / scale
                 slope = slope + self._back(g, weights) / turns
         return total, slope
 
-    # --- on a card, with nothing recorded ----------------------------------------
+    def _potential(self, g, beta, scale, energy: bool = True):
+        """Of filtered images: their energy, and what the adjoint filters are given."""
+        weak = self.weak_convexity
+        g = g * scale
+        r = None
+        if energy:
+            r = (_huber(beta * g) / beta - weak * _huber(g)) / scale**2
+        return r, ((beta * g).clamp(-1, 1) - weak * g.clamp(-1, 1)) / scale
+
+    # --- a few planes at a time, with nothing recorded -------------------------------
+
+    def planes(self, area: int, budget: int | None = None) -> int:
+        """How many planes of ``area`` voxels go through together, by default or in
+        ``budget`` bytes where that is less."""
+        count = min(max(-(-_TOGETHER // area), 2), 32)
+        if budget is not None:
+            widths = [f.in_channels for f in self.filters]
+            widths += [f.out_channels for f in reversed(self.filters)]
+            turns = len(_TURNS) if self.rotations else 1
+            kept = turns * 2 * self._pad * sum(widths)
+            a_plane = max(a + b for a, b in zip(widths, widths[1:], strict=False))
+            a_plane += 2 * widths[0] + 1  # the image, the gradient, the energy
+            count = min(count, int(budget / (4 * area) - kept) // a_plane)
+        return max(count, 1)
+
+    def roll(self, sigma, plane: tuple[int, int], device, energy=True, gradient=True):
+        """Takes one real image ``(channels, z, y, x)`` in parts along z: ``push(part,
+        last)`` returns the energy, and the gradient of planes that follow those it
+        returned before."""
+        return _Rolling(self, sigma, plane, device, energy, gradient)
+
+    def _rolled(self, x, sigma, energy: bool, gradient: bool):
+        n, _, depth, *plane = x.shape
+        total = x.new_zeros(n, dtype=torch.float64) if energy else 0.0
+        slope = torch.empty_like(x) if gradient else 0.0
+        sigma = torch.as_tensor(sigma, dtype=torch.float32).reshape(-1)
+        step = self.planes(math.prod(plane))
+        with torch.no_grad():
+            for k in range(n):
+                roll = self.roll(sigma[k % len(sigma)], plane, x.device, energy, gradient)  # fmt: skip # noqa: E501
+                at = 0
+                for start in range(0, depth, step):
+                    part = x[k, :, start : start + step]
+                    value, g = roll.push(part, start + step >= depth)
+                    if energy:
+                        total[k] += value
+                    if g is not None:
+                        slope[k, :, at : at + g.shape[1]] = g
+                        at += g.shape[1]
+        return total, slope
 
     def _compiled(self, x) -> bool:
-        if not x.is_cuda or x.dtype != torch.float32 or self._pad != 1:
-            return False
-        held = (x, *self.parameters())
-        if torch.is_grad_enabled() and any(t.requires_grad for t in held):
-            return False
+        """Whether the kernels of runtime/potential.h do it."""
         pairs = [(f.in_channels, f.out_channels) for f in self.filters]
         return (
-            pairs == [(2, 4), (4, 8), (8, 16)] and network_library("cuda") is not None
+            x.device.type in ("cpu", "cuda")
+            and self._pad == 1
+            and pairs == [(2, 4), (4, 8), (8, 16)]
+            and network_library(x.device.type) is not None
         )
 
-    def _tables(self):
-        """The filters of every orientation and their adjoints, as the kernel reads
-        them: neighbour, channel in, channel out."""
+    def _tables(self, compiled: bool):
+        """The filters of every orientation, then their adjoints; for the kernel as it
+        reads them: neighbour, channel in, channel out."""
 
         def table(w):  # (out, in, z, y, x)
+            if not compiled:
+                return w.contiguous()
             w = F.pad(w, (0,) * 9 + (-w.shape[0] % 4,))
             return w.permute(2, 3, 4, 1, 0).contiguous()
 
         key = [(id(p), p._version, p.data_ptr()) for p in self.parameters()]
+        key.append(compiled)
         if self._made is None or self._made[0] != key:
             tables = []
             for weights in self._oriented():
@@ -216,60 +265,137 @@ class WCRR(nn.Module):
     def __getstate__(self):  # a copy has its own
         return {**self.__dict__, "_made": None}
 
-    def _run_compiled(self, x, beta, scale, energy, gradient, inside):
-        sizes = [2, 4, 8, 16, 8, 4, 2]
-        n, _, *extent = x.shape
-        run = network_library("cuda").mrlang_cuda_filter3
-        weak = torch.tensor([self.weak_convexity], device=x.device)
-        tables = self._tables()
-        share = 1.0 / len(tables)
-        total = x.new_zeros(n, dtype=torch.float64) if energy else 0.0
-        slope = torch.empty_like(x) if gradient else 0.0
-        steps = 6 if gradient else 3
-        with _stream(x.device) as stream:
-            for k in range(n):
-                settings = torch.cat(
-                    [beta[None], weak, scale[k % len(scale)].flatten()]
-                )
-                first = x[k].movedim(0, -1).contiguous()
-                values = x.new_empty(extent) if energy else None
-                out = x.new_empty(*extent, 2) if gradient else None
-                for turn, filters in enumerate(tables):
-                    a = first
-                    for i in range(steps):
-                        shape = (ctypes.c_int64 * 5)(sizes[i], sizes[i + 1], *extent)
-                        middle, last = i == 2, i == 5
-                        b = out if last else None
-                        if b is None and (gradient or not middle):
-                            b = x.new_empty(*extent, sizes[i + 1])
-                        _check(
-                            run(
-                                a.data_ptr(),
-                                None if b is None else b.data_ptr(),
-                                filters[i].data_ptr(),
-                                shape,
-                                settings.data_ptr() if middle else None,
-                                values.data_ptr() if middle and energy else None,
-                                share if middle or last else 1.0,
-                                int(turn > 0 and (middle or last)),
-                                stream,
-                            )
-                        )
-                        a = b
-                    del a, b
-                if energy:
-                    total[k] = values[inside].sum(dtype=torch.float64)
-                if gradient:
-                    slope[k] = out.movedim(-1, 0)
-        return total, slope
-
-    def slab_bytes(self, area: int) -> int:
-        """About what one plane of ``area`` voxels takes on the card."""
-        last = self.filters[-1].out_channels
-        if self._compiled(self.beta.detach().new_empty(0)):
-            return 4 * area * 34
-        return 4 * area * (4 * last + 8 * self.filters[0].in_channels)
-
     def extra_repr(self) -> str:
         count = sum(math.prod(p.shape) for p in self.parameters())
         return f"{count} parameters, rotations={self.rotations}"
+
+
+class _Rolling:
+    """One image through the filters and their adjoints, part after part along z.
+
+    Before every filter wait the last planes it was given: those the next planes need
+    as neighbours.  At both ends of the volume they are zeros.
+    """
+
+    def __init__(self, net: WCRR, sigma, plane, device, energy, gradient) -> None:
+        self.net, self.plane = net, tuple(plane)
+        self.energy, self.gradient = energy, gradient
+        like = net.beta.detach().new_empty(0, device=device)
+        self.compiled = net._compiled(like)
+        self.tables = net._tables(self.compiled)
+        self.beta, self.scale = net._levels(like, sigma)
+        weak = like.new_tensor([net.weak_convexity])
+        self.settings = torch.cat([self.beta[None], weak, self.scale.flatten()])
+        self.half = len(net.filters)
+        self.widths = [f.in_channels for f in net.filters]
+        self.widths += [f.out_channels for f in reversed(net.filters)]
+        self.widths.append(self.widths[0])
+        self.device = device
+        self.first = self._empty(0, net._pad).zero_()
+        self.waiting = [
+            [self._empty(i, net._pad).zero_() for i in range(1, self._steps())]
+            for _ in self.tables
+        ]
+
+    def _steps(self) -> int:
+        return (2 if self.gradient else 1) * self.half
+
+    def _empty(self, step: int, count: int) -> torch.Tensor:
+        """``count`` planes as they enter a filter: (z, y, x, channel) for the kernel,
+        (channel, z, y, x) for PyTorch."""
+        shape, c = (count, *self.plane), self.widths[step]
+        shape = (*shape, c) if self.compiled else (c, *shape)
+        return torch.empty(shape, device=self.device)
+
+    def _planes(self, a, start: int, count: int):
+        return a.narrow(0 if self.compiled else 1, start, count)
+
+    def _count(self, a) -> int:
+        return a.shape[0 if self.compiled else 1]
+
+    def _join(self, step: int, before, new: int, last: bool):
+        """Room for ``new`` planes behind those that waited; zeros after the last."""
+        pad = self.net._pad if last else 0
+        held = self._count(before)
+        a = self._empty(step, held + new + pad)
+        self._planes(a, 0, held).copy_(before)
+        if pad:
+            self._planes(a, held + new, pad).zero_()
+        return a, self._planes(a, held, new)
+
+    def _rest(self, a):
+        """The planes the next part needs again."""
+        keep = min(2 * self.net._pad, self._count(a))
+        return self._planes(a, self._count(a) - keep, keep).clone()
+
+    def push(self, part: torch.Tensor, last: bool):
+        a, into = self._join(0, self.first, part.shape[1], last)
+        into.copy_(part.movedim(0, -1) if self.compiled else part)
+        self.first = None if last else self._rest(a)
+        room: dict = {}  # what the orientations add up in
+        for turn, filters in enumerate(self.tables):
+            b = a
+            for i in range(self._steps()):
+                new = max(self._count(b) - 2 * self.net._pad, 0)
+                if i + 1 < self._steps():
+                    waited = self.waiting[turn][i]
+                    c, into = self._join(i + 1, waited, new, last)
+                else:
+                    c = into = self._sum(room, "slope", new) if self.gradient else None
+                if new:
+                    self._filter(i, filters[i], b, into, new, turn, room)
+                if i + 1 < self._steps():
+                    self.waiting[turn][i] = None if last else self._rest(c)
+                b = c
+        value = room["energy"].sum(dtype=torch.float64) if "energy" in room else 0.0
+        g = room.get("slope")
+        if g is not None and self.compiled:
+            g = g.movedim(-1, 0)
+        return value, g
+
+    def _sum(self, room, name: str, count: int):
+        if name not in room:
+            a = self._empty(0, count)
+            room[name] = a if name == "slope" else a.new_empty(count, *self.plane)
+        return room[name]
+
+    def _filter(self, i: int, weights, a, into, new: int, turn: int, room) -> None:
+        """Filter ``i`` for ``new`` planes; ``a`` has the neighbours of the outer ones
+        too.  The orientations are averaged where they are added up."""
+        middle, final = i == self.half - 1, i == 2 * self.half - 1
+        values = self._sum(room, "energy", new) if middle and self.energy else None
+        share = 1.0 / len(self.tables)
+        if self.compiled:
+            shape = (ctypes.c_int64 * 5)(
+                self.widths[i], self.widths[i + 1], new, *self.plane
+            )
+            kind = a.device.type
+            call = (
+                a.data_ptr(),
+                None if into is None else into.data_ptr(),
+                weights.data_ptr(),
+                shape,
+                self.settings.data_ptr() if middle else None,
+                None if values is None else values.data_ptr(),
+                share if middle or final else 1.0,
+                int(turn > 0 and (middle or final)),
+            )
+            run = getattr(network_library(kind), f"mrlang_{kind}_filter3")
+            if kind == "cpu":
+                run(*call, torch.get_num_threads())
+            else:
+                with _stream(a.device) as stream:
+                    _check(run(*call, stream))
+            return
+        pad = self.net._pad
+        b = F.conv3d(a[None], weights, padding=(0, pad, pad))
+        if middle:
+            r, b = self.net._potential(b, self.beta, self.scale, self.energy)
+            if values is not None:
+                r = r[0].sum(0).mul_(share)
+                values.copy_(r) if turn == 0 else values.add_(r)
+        if into is not None:
+            if final and turn:
+                into.add_(b[0], alpha=share)
+            else:
+                into.copy_(b[0].mul_(share) if final else b[0])

@@ -618,10 +618,12 @@ def test_against_bartorch(scale):
 # --- how passes are launched -------------------------------------------------------
 
 
-def tuned(speed, kinds=("last", "graph", "batch"), possible=None):
+def tuned(speed, kinds=("last", "graph", "batch"), possible=None, takes=None):
     """What the denoiser settles for, where ``speed(way)`` is what it would measure."""
     pace, tried = _denoiser._Pace(kinds), []
     pace.possible = possible or (lambda way: way.batch <= 16)
+    # A patch of 1 MiB, unless told otherwise.
+    pace.takes = takes or (lambda w: w.batch * (1 + w.graph) << 20)
     while pace.kinds:
         tried.append(pace.now)
         pace._judge(speed(pace.now))
@@ -644,6 +646,26 @@ def test_the_fastest_way_is_kept():
     # A network that cannot be recorded.
     way, _ = tuned(lambda w: 0.0 if w.graph else 1.0 + w.last)
     assert way == Way(last=True)
+
+
+def test_low_memory_comes_first():
+    Way = _denoiser._Way
+
+    def takes(each, last=1.0):  # MiB of a patch, and what channels last make of it
+        return lambda w: (
+            each * w.batch * (1 + w.graph) * (last if w.last else 1) * 2**20
+        )
+
+    # A UNet with patches of 64: twice its 186 MiB is not even tried.
+    way, tried = tuned(lambda w: 9.0**w.graph * w.batch, takes=takes(186))
+    assert way == Way() and tried == [Way(), Way(last=True)]
+    # With less, a fifth faster is not worth twice the memory; twice as fast is.
+    assert tuned(lambda w: 1.2**w.graph * w.batch**0.26, takes=takes(100))[0] == Way()
+    assert tuned(lambda w: 2.0**w.graph, takes=takes(100))[0] == Way(graph=True)
+    # Less memory at about the same speed is taken, but not at a real loss.
+    assert tuned(lambda w: 0.97**w.last, takes=takes(186, 0.7))[0] == Way(last=True)
+    assert tuned(lambda w: 0.9**w.last, takes=takes(186, 0.7))[0] == Way()
+    assert tuned(lambda w: 1.1**w.last, takes=takes(100, 1.3))[0] == Way()
 
 
 class Host(nn.Module):

@@ -3,8 +3,9 @@
 
     PYTHONPATH=. python tests/bench_denoiser.py [steps] [nets] [volume] [train] [learned]
 
-Every line has the time (median, and the range) and the peak of PyTorch's memory
-above what was held before.  With MRI2QMAP naming a checkout's ``src``, the
+Every line has the time (median, and the range), the peak of PyTorch's memory above
+what was held before, and all it had taken from the card at that peak: weights, inputs
+and CUDA graphs that are kept included.  With MRI2QMAP naming a checkout's ``src``, the
 MRI2Qmap teacher is measured too (random weights cost the same).
 """
 
@@ -30,7 +31,8 @@ def sync():
 
 
 def measure(f, seconds=0.6, warm=2):
-    """Median, least and most milliseconds of ``f``, and MiB it peaks at."""
+    """Median, least and most milliseconds of ``f``, the MiB it peaks at above what was
+    held, and the MiB taken from the card in all."""
     gc.collect()
     for _ in range(warm):
         f()
@@ -50,13 +52,17 @@ def measure(f, seconds=0.6, warm=2):
         sync()
         times.append(1e3 * (time.perf_counter() - a))
     peak = (torch.cuda.max_memory_allocated() - held) / 2**20 if CARD else 0
+    taken = torch.cuda.max_memory_reserved() / 2**20 if CARD else 0
     times.sort()
-    return times[len(times) // 2], times[0], times[-1], peak
+    return times[len(times) // 2], times[0], times[-1], peak, taken
 
 
 def show(name, f, **how):
-    m, a, b, peak = measure(f, **how)
-    print(f"{name:66s} {m:9.2f} ms ({a:.2f}-{b:.2f}) {peak:8.0f} MiB", flush=True)
+    m, a, b, peak, taken = measure(f, **how)
+    print(
+        f"{name:66s} {m:9.2f} ms ({a:.2f}-{b:.2f}) {peak:8.0f} MiB, {taken:.0f} in all",
+        flush=True,
+    )
     return m
 
 

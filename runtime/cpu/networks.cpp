@@ -2,10 +2,13 @@
 //
 // PyTorch runs a norm, its scale and shift and the activation as four or more
 // passes, each into a new array.  Here the statistics take one read and the
-// rest one read and one write.
+// rest one read and one write.  Its convolutions with few channels
+// (../potential.h) read them one after the other; here a voxel's channels are one
+// vector.
 
 #include "../common/lanes.h"
 #include "../group_norm.h"
+#include "../potential.h"
 
 #include <algorithm>
 #include <cstring>
@@ -217,6 +220,79 @@ void pull(const float *x, const float *g, float *dx, const Shape &n, const Affin
   }
 }
 
+/// The responses of `N` neighbouring voxels, all of whose neighbours along x are there
+/// (or of one, with those from `lo` to `hi`).
+template <int I, int O, int N>
+void responses(const float *in, const float *weights, int64_t area, int64_t nx, const bool *row,
+               int lo, int hi, float *r) {
+  constexpr int Q = (O + 3) / 4 * 4;
+  using V = Lanes<Q>;
+  V sum[N] = {};
+  for (int dz = 0; dz < 3; ++dz)
+    for (int dy = -1; dy <= 1; ++dy) {
+      if (!row[dy + 1])
+        continue;
+      for (int dx = lo; dx <= hi; ++dx) {
+        const float *w = weights + ((dz * 3 + dy + 1) * 3 + dx + 1) * I * Q;
+        const float *v = in + (dz * area + dy * nx + dx) * I;
+        for (int i = 0; i < I; ++i) {
+          const V a = load<V>(w + i * Q);
+          for (int n = 0; n < N; ++n)
+            sum[n] += v[n * I + i] * a;
+        }
+      }
+    }
+  std::memcpy(r, sum, sizeof sum);
+}
+
+struct Filter3 {
+  const float *in;
+  float *out;
+  const float *weights;
+  int64_t nz, ny, nx;
+  const float *settings;
+  float *energy, share;
+  int add, threads;
+
+  template <int I, int O> void run() const {
+    constexpr int Q = (O + 3) / 4 * 4, N = 4;
+    const int64_t area = ny * nx;
+#pragma omp parallel for num_threads(threads)
+    for (int64_t line = 0; line < nz * ny; ++line) {
+      const int64_t y = line % ny;
+      const bool row[3] = {y > 0, true, y + 1 < ny};
+      float r[N * Q];
+      for (int64_t x = 0; x < nx;) {
+        const int64_t here = line * nx + x;
+        const bool many = x > 0 && x + N < nx;
+        if (many)
+          responses<I, O, N>(in + here * I, weights, area, nx, row, -1, 1, r);
+        else
+          responses<I, O, 1>(in + here * I, weights, area, nx, row, x > 0 ? -1 : 0,
+                             x + 1 < nx ? 1 : 0, r);
+        const int count = many ? N : 1;
+        for (int n = 0; n < count; ++n)
+          write<O>(r + n * Q, here + n);
+        x += count;
+      }
+    }
+  }
+
+  template <int O> void write(float *r, int64_t at) const {
+    if (settings) {
+      const float e = respond<O>(r, settings);
+      if (energy)
+        energy[at] = (add ? energy[at] : 0.f) + share * e;
+      if (out)
+        std::memcpy(out + at * O, r, O * sizeof(float));
+      return;
+    }
+    float *to = out + at * O;
+    for (int o = 0; o < O; ++o)
+      to[o] = (add ? to[o] : 0.f) + share * r[o];
+  }
+};
+
 } // namespace
 
 #define MRLANG_API extern "C" __attribute__((visibility("default")))
@@ -239,4 +315,14 @@ MRLANG_API void mrlang_cpu_group_norm_vjp(const float *x, const float *g, float 
   const Shape n{shape[0], shape[1], shape[2], shape[3]};
   (silu ? pull<true> : pull<false>)(x, g, dx, n, {weight, bias, scale, shift}, stats, sums,
                                     threads);
+}
+
+/// As mrlang_cuda_filter3; false for other channels than the published network's.
+MRLANG_API int mrlang_cpu_filter3(const float *in, float *out, const float *weights,
+                                  const int64_t *shape /* channels in, out; z of out, y, x */,
+                                  const float *settings, float *energy, float share, int add,
+                                  int threads) {
+  const Filter3 step{in,       out,    weights, shape[2], shape[3], shape[4],
+                     settings, energy, share,   add,      threads};
+  return filter_of(shape[0], shape[1], step);
 }

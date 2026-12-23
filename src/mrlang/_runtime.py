@@ -355,9 +355,10 @@ def network_library(kind: str) -> ctypes.CDLL | None:
                     fn = getattr(lib, f"mrlang_cuda_attention_{name}")
                     fn.restype = ctypes.c_char_p
                     fn.argtypes = [ptr, ptr, ptr, ptr, num, num, ptr]
-                fn = lib.mrlang_cuda_filter3
-                fn.restype = ctypes.c_char_p
-                fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, ptr]
+            fn = getattr(lib, f"mrlang_{kind}_filter3")  # and the stream, or threads
+            fn.restype = num if kind == "cpu" else ctypes.c_char_p
+            last = num if kind == "cpu" else ptr
+            fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, last]
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 

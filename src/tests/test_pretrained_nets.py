@@ -1,8 +1,12 @@
 """DRUNet, WCRR and the solver for smooth regularizers."""
 
+import ctypes
+
+import card_on_host
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _wcrr
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 DEVICES = [
@@ -106,54 +110,117 @@ def test_wcrr_energy_and_gradient(device):
 RAMP = (1.089067, 0.2647873)
 
 
-@CUDA
-@pytest.mark.parametrize("sigma", [0.03, torch.tensor([0.03, 0.07])])
-def test_the_kernel_for_few_channels_is_the_convolutions(sigma, monkeypatch):
-    net = mr.nets.WCRR.pretrained().cuda()
-    x = 0.3 * torch.randn(2, 2, 17, 13, 21, device="cuda")
+def recorded_whole(net, x, sigma):
+    """With PyTorch's convolutions of the whole volume, as for a gradient."""
+    y = x.clone().requires_grad_()
+    energy, g = net.both(y, sigma)
+    return energy.detach(), g.detach()
+
+
+#: Where noise saturates the potentials, their small gradient is the difference of two
+#: numbers near 1: in float32 it is 1.4e-5 from float64, however it is computed.
+ROUNDING = 5e-5
+SIGMAS = [0.03, torch.tensor([0.03, 0.07])]
+
+
+class Card:
+    """WCRR's kernel for a card, run on the host in place of the host's own."""
+
+    def __init__(self, folder):
+        fn = card_on_host.library("potential.cuh", folder).mrlang_cuda_filter3
+        ptr = ctypes.c_void_p
+        fn.restype = ctypes.c_char_p
+        fn.argtypes = [ptr] * 6 + [ctypes.c_float, ctypes.c_int, ptr]
+        self.fn = fn
+
+    def mrlang_cpu_filter3(self, *call):
+        *call, _threads = call
+        assert self.fn(*call, None) is None
+
+
+@pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
+@pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources")
+def test_the_kernel_of_a_card(tmp_path, monkeypatch):
+    net = mr.nets.WCRR.pretrained()
+    x = 0.3 * torch.randn(1, 2, 9, 5, 7)
+    monkeypatch.setattr(net, "planes", lambda *_: 4)
+    want = recorded_whole(net, x, 0.03)
+    card = Card(tmp_path)
+    monkeypatch.setattr(_wcrr, "network_library", lambda kind: card)
+    for a, b in zip(net.both(x, 0.03), want, strict=True):
+        assert rel(a, b) < ROUNDING
+    assert rel(net.energy(x, 0.03), want[0]) < ROUNDING
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("sigma", SIGMAS)
+@pytest.mark.parametrize("together", [1, 2, 5, 17, 40])
+@pytest.mark.parametrize("compiled", [True, False])
+def test_wcrr_a_few_planes_at_a_time(device, sigma, together, compiled, monkeypatch):
+    net = mr.nets.WCRR.pretrained().to(device)
+    x = 0.3 * torch.randn(2, 2, 17, 13, 11, device=device)
     assert net._compiled(x)
-    fast = (
-        *net.both(x, sigma, slice(3, 9)),
-        net.energy(x, sigma),
-        net.gradient(x, sigma),
-    )
-    monkeypatch.setattr(net, "_compiled", lambda x: False)
-    slow = (
-        *net.both(x, sigma, slice(3, 9)),
-        net.energy(x, sigma),
-        net.gradient(x, sigma),
-    )
-    for a, b in zip(fast, slow, strict=True):
-        assert rel(a, b) < 1e-5
+    if not compiled:
+        monkeypatch.setattr(net, "_compiled", lambda x: False)
+    monkeypatch.setattr(net, "planes", lambda *_: together)
+    want = recorded_whole(net, x, sigma)
+    for a, b in zip(net.both(x, sigma), want, strict=True):
+        assert rel(a, b) < ROUNDING
+    assert rel(net.energy(x, sigma), want[0]) < ROUNDING
+    assert rel(net.gradient(x, sigma), want[1]) < ROUNDING
 
 
-def test_wcrr_in_slabs_is_the_same(monkeypatch):
+@pytest.mark.parametrize("plane", [(1, 1), (1, 9), (3, 2), (6, 4), (2, 6)])
+def test_wcrr_on_thin_volumes(plane):
+    net = mr.nets.WCRR.pretrained()
+    x = 0.1 * torch.randn(1, 2, 3, *plane)
+    for a, b in zip(net.both(x, 0.03), recorded_whole(net, x, 0.03), strict=True):
+        assert rel(a, b) < ROUNDING
+
+
+def test_wcrr_with_wider_filters_a_few_planes_at_a_time(monkeypatch):
+    torch.manual_seed(0)
+    net = mr.nets.WCRR((2, 3, 5), kernel=5, rotations=False).requires_grad_(False)
+    x = 0.3 * torch.randn(1, 2, 12, 9, 10)
+    want = recorded_whole(net, x, 0.03)
+    for together in (1, 5, 12):
+        monkeypatch.setattr(net, "planes", lambda *_, n=together: n)
+        for a, b in zip(net.both(x, 0.03), want, strict=True):
+            assert rel(a, b) < ROUNDING
+
+
+def test_a_prior_in_parts_is_the_same(monkeypatch):
     prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.5, 0.04, scale=2.0)
     x = image(2, 20, 12, 13)
-    value, g = prior._both(x)
-    seen = []
-    both = prior.net.both
-    monkeypatch.setattr(
-        prior.net, "both", lambda x, *a: seen.append(x.shape[2]) or both(x, *a)
-    )
-    monkeypatch.setattr(prior, "_slabs", lambda *_: [(0, 7), (7, 8), (8, 20)])
-    value2, g2 = prior._both(x)
-    assert seen == 2 * [13, 13, 18]
-    assert rel(g2, g) < 1e-6 and float(value2) == pytest.approx(float(value))
+    whole = x.clone().requires_grad_()
+    value, g = prior(whole).detach(), prior.gradient(whole).detach()
+    for together in (1, 7, 20):
+        monkeypatch.setattr(prior.net, "planes", lambda *_, n=together: n)
+        value2, g2 = prior._both(x)
+        assert rel(g2, g) < ROUNDING and rel(value2, value) < ROUNDING
 
 
-def test_slabs_follow_the_memory(monkeypatch):
-    prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.5, 0.04)
-    x = torch.zeros(1, 200, 64, 64, dtype=torch.complex64)
-    from mrlang import _stream
+def test_few_planes_even_with_much_memory():
+    """Low memory comes first: free memory is a limit, not a target."""
+    net = mr.nets.WCRR.pretrained()
+    assert net.planes(192 * 192, 1 << 40) == net.planes(192 * 192) == 8
+    assert net.planes(192 * 192, 50 << 20) < 8
+    assert net.planes(512 * 512, 1 << 40) == 2
+    assert net.planes(192 * 192, 0) == 1
 
-    for free, parts in ((1 << 34, 1), (1 << 27, 3)):
-        monkeypatch.setattr(_stream, "free_memory", lambda _, free=free: free)
-        slabs = prior._slabs(x, torch.device("cpu"))
-        assert len(slabs) >= parts and slabs[0][0] == 0 and slabs[-1][1] == 200
-        assert all(a[1] == b[0] for a, b in zip(slabs[:-1], slabs[1:], strict=True))
-    thick = max(b - a for a, b in slabs) + 4 * prior.net.reach
-    assert thick * prior.net.slab_bytes(64 * 64) <= (1 << 27) * 0.8
+
+@CUDA
+def test_memory_does_not_grow_with_the_volume():
+    prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.5, 0.04, device="cuda")
+    peaks = []
+    for depth in (64, 128):
+        x = torch.randn(depth, 192, 192, dtype=torch.complex64)
+        prior._both(x)
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        prior._both(x)
+        peaks.append(torch.cuda.max_memory_allocated() - before)
+    assert peaks[1] <= 1.02 * peaks[0] and peaks[1] < 200 << 20
 
 
 class Quadratic(torch.nn.Module):
