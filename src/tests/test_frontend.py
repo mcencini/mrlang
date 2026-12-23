@@ -3513,3 +3513,26 @@ def test_units_add_into_one_answer_on_a_card(splits):
     if splits:
         # Every coil in one call, so that a unit is one kernel and adds.
         assert E.N.state.get("adds") is True
+
+
+@pytest.mark.parametrize("spatial", [(12, 16), (8, 10, 12)])
+def test_cartesian_items_through_one_coil_loop(spatial, monkeypatch):
+    """A mask per item and no basis (cine, phases, contrasts): the items are
+    an axis of one operator and its normal is one kernel, with the answers
+    of an operator per item."""
+    from mrlang import _encodings
+
+    g = torch.Generator().manual_seed(31)
+    maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(4, 2, *spatial, generator=g) < 0.4).float()
+    x = torch.randn(4, 2, *spatial, dtype=torch.complex64, generator=g)
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", True)
+    E = mr.Sense(maps, mask=mask, basis=(None, None))
+    monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", False)
+    each = mr.Sense(maps, mask=mask, basis=(None, None))
+    assert "1 kernel" in E.N.plan("cpu").splitlines()[0]
+    assert E.oshape == each.oshape
+    y = each(x)
+    assert (E(x) - y).norm() <= 1e-6 * y.norm()
+    assert (E.H(y) - each.H(y)).norm() <= 1e-6 * each.H(y).norm()
+    assert (E.N(x) - each.N(x)).norm() <= 1e-6 * each.N(x).norm()
