@@ -15,6 +15,16 @@
 // `in` begins a plane before `out` and ends one after it.  Rows of `weights` are
 // filled up to whole groups of four.
 //
+// For training, two more steps.  With u the filtered image and v the filtered cotangent
+// of the potential's gradient, `bend` makes the derivatives of
+// `energy * e(u) + phi(u) v`, and `weights3` those of a filter,
+//
+//   out[turn[d]][i][o] = sum over p of in[p + d][i] back[p][o]
+//
+// where `turn` undoes the turn of the filter.  Both add to rows of partial sums, one
+// for each of the threads or blocks that share the work; _wcrr.py adds the rows at the
+// end of an image.
+//
 // What is here is what both backends share.  cpu/networks.cpp has the loops for the
 // CPU, cuda/potential.cuh the kernel.
 
@@ -47,6 +57,36 @@ template <int O> MRLANG_HD float respond(float *r, const float *settings) {
   }
   return e;
 }
+
+/// `u` becomes the derivative with respect to it, and `v`, if there is one, phi(u),
+/// which is the derivative with respect to v.  Those of beta and of the scales are
+/// added to `sums`.
+template <int O>
+MRLANG_HD void bend(float *u, float *v, const float *settings, float energy, float share,
+                    float *sums) {
+  const float beta = settings[0], weak = settings[1];
+  for (int o = 0; o < O; o++) {
+    const float s = settings[2 + o], r = 1.f / s, t = u[o] * s, bt = beta * t;
+    const float steep = std::fabs(bt) < 1.f ? 1.f : 0.f;
+    const float near = std::fabs(t) < 1.f ? 1.f : 0.f;
+    const float phi = (clip(bt) - weak * clip(t)) * r, w = v ? v[o] : 0.f;
+    const float e = (huber(bt) / beta - weak * huber(t)) * r * r;
+    const float d = w * (beta * steep - weak * near);
+    const float of_beta =
+        w * t * steep * r + energy * (clip(bt) * bt - huber(bt)) * r * r / (beta * beta);
+    const float of_scale = (d * u[o] - w * phi + energy * (phi * u[o] - 2.f * e)) * r;
+    sums[0] += share * of_beta;
+    sums[1 + o] += share * of_scale;
+    u[o] = share * (d + energy * phi);
+    if (v)
+      v[o] = share * phi;
+  }
+}
+
+/// Where the gradient of each of the 27 weights of a turned filter belongs.
+struct Turn {
+  int32_t to[27];
+};
 
 /// f.run<in, out>() for the channels of the published network.
 template <class F> bool filter_of(int64_t in, int64_t out, F f) {

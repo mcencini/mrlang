@@ -13,7 +13,7 @@ import math
 
 import torch
 
-from ._runtime import pulse_library
+from ._runtime import card_hint, pulse_library
 from .design import GAMMA
 
 SEGMENT, WARP = 32, 32  # as in runtime/pulse.h and runtime/cuda/pulse.cu
@@ -45,7 +45,9 @@ def _launch(device, twice, **given) -> None:
         setattr(p, name, value)
     lib = pulse_library(device.type)
     if lib is None:
-        raise NotImplementedError(f"pulses have no module for {device.type}")
+        raise NotImplementedError(
+            f"pulses have no module for {device.type}{card_hint(device.type)}"
+        )
     fn = getattr(lib, f"mrlang_{device.type}_pulse")
     if device.type == "cpu":
         failed = fn(ctypes.byref(p), twice)
