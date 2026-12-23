@@ -1023,8 +1023,8 @@ class NUFFT(LinearOperator):
         (``toeplitz="lines"``): 4 coils, 4 coefficients, 96^3, 404 ms
         against 1023 for the sets; 64^3, 164 against 274 (real basis), 130
         against 318 (complex).  Not the default yet: the catalog lacks the
-        zero-filled forms for coil slabs, sets of maps and slice phases
-        with a basis, which the sets have.
+        zero-filled forms for sets of maps and slice phases with a basis,
+        which the sets have.
         """
         from ._runtime import cpu_lines
 
