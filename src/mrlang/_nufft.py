@@ -764,12 +764,30 @@ class NUFFT(LinearOperator):
             if octet:
                 from . import _paired
 
-                host = on_host((), torch.float32)
-                for i, bits in enumerate(every):
-                    host[i] = restricted(T, bits)
-                del T
+                def sets():
+                    host = on_host((), torch.float32)
+                    for i, bits in enumerate(every):
+                        host[i] = restricted(T, bits)
+                    return host
+
+                exact = None
+                if _paired.EXACT:
+                    volume = math.prod(self.spatial)
+                    # Positions in radians per pixel, x first, from the
+                    # trajectory as given and not from its floats; bartorch's
+                    # tolerance (nufft_finufft.c, 1e-6).
+                    k = self.traj.detach().reshape(-1, ndim).double()
+                    sizes = tuple(reversed(self.spatial))
+                    exact = (
+                        torch.stack(
+                            [k[:, i] * (2 * math.pi / sizes[i]) for i in range(ndim)]
+                        ),
+                        None if self.weights is None else energy.real.double() * volume,
+                        1e-6,
+                        float(self.upsampling),
+                    )
                 try:
-                    return _paired.Octet(self.ishape, host, device)
+                    return _paired.Octet(self.ishape, sets, device, exact=exact)
                 except RuntimeError:
                     if self.toeplitz == "octet":
                         raise

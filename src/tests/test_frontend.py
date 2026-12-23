@@ -2078,7 +2078,11 @@ def ctypes_int(value):
     return ctypes.c_int64(value)
 
 
-@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32), (48,)])
+@pytest.mark.parametrize(
+    "shape",
+    # The last three have odd factors of 5, 9, 15 and 25.
+    [(16, 24, 32), (24, 32), (48,), (20, 36, 40), (60, 100), (80,)],
+)
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("middle", ["mask", "basis"])
 def test_generated_line_kernels_for_cartesian_normals(shape, coils, middle, tmp_path):
@@ -2347,7 +2351,7 @@ def test_sets_of_maps_and_slice_phases(device, spatial):
     assert (N.N(x) - back).norm() <= 2e-2 * back.norm()
 
 
-@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32), (20, 40)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("middle", ["function", "basis"])
 def test_generated_line_kernels_for_frequency_sets(shape, coils, middle, tmp_path):

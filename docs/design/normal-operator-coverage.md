@@ -71,7 +71,7 @@ or `"octet"` decides by hand.
 
 | Kernels | Source in bartorch | Where they apply | Measured against the generated sets |
 |---|---|---|---|
-| Octet (`mrlang._paired.Octet`) | `src/csrc/ops/octet.cu` | 3-D, all axes off the grid, no basis, each axis at most 256; function on the zero-filled grid fits half the budget | 192^3: 66 ms against 248; 128x160x192: 40 against 107; 64^3: 1.2 against 3.4 |
+| Octet (`mrlang._paired.Octet`) | `src/csrc/ops/octet.cu` | 3-D, all axes off the grid, no basis, each axis at most 256; function on the zero-filled grid fits half the budget | 192^3: 66 ms against 248; 128x160x192: 40 against 107; 64^3: 1.2 against 3.4 The function made from the samples in double precision (`bartorch_octet_create_exact`, through cuFINUFFT's double transform in the NUFFT module) is ported and off (`mrlang._paired.EXACT`) until it has run on a card |
 | Pairs (`mrlang._paired.Pairs`) | `src/csrc/ops/paired.cu`, `paired_rank.cu` | 3-D, cubic 32, 192 or 256, real function, 1 or 4 coefficients; eight sets fit half the budget | 192^3: 72 ms against 247; with 4 coefficients 62 against 234 |
 
 Not carried over: the octet's function made from the samples in double

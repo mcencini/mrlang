@@ -517,11 +517,19 @@ def release_scratch(device=None) -> int:
 
 def line_length(need: int) -> int:
     """The shortest length the line kernels transform that is at least
-    ``need``, or 0: 2^k or 3 2^k (runtime/cuda/lines/transform.h), up to the
-    768 whose tile of four lines fits a block's shared memory."""
+    ``need``, or 0: an odd number up to 25 times 2^k with k at least 2
+    (runtime/cuda/lines/transform.h), up to the 768 whose tile of four lines
+    fits a block's shared memory.  Among them the lengths with the smallest
+    odd part are the faster ones, so a length is taken only if no 2^k or
+    3 2^k lies within an eighth above what is needed."""
     if lines() is None:
         return 0
     fits = [p << k for k in range(2, 10) for p in (1, 3) if need <= p << k <= 768]
+    if fits and min(fits) * 8 <= need * 9:
+        return min(fits)
+    fits += [
+        p << k for k in range(2, 10) for p in (5, 9, 15, 25) if need <= p << k <= 768
+    ]
     return min(fits, default=0)
 
 

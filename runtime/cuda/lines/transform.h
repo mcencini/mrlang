@@ -1,6 +1,7 @@
 /*
  * The transform of a tile of lines held in a block's shared memory: mrlang's
- * own, for lengths 2^k and 3 2^k read at run time, so a kernel is compiled
+ * own, for lengths m 2^k with m odd and at most MRLANG_LINES_ODD (2^k, 3 2^k,
+ * 5 2^k, 9 2^k, 15 2^k, 25 2^k, ...) read at run time, so a kernel is compiled
  * once and not once per length, on any card and under mrlang's license.
  *
  * It never reorders.  The forward transform is decimation in frequency
@@ -44,12 +45,18 @@ MRLANG_DEVICE cplx cadd(cplx a, cplx b) { a.x += b.x; a.y += b.y; return a; }
 MRLANG_DEVICE cplx csub(cplx a, cplx b) { a.x -= b.x; a.y -= b.y; return a; }
 MRLANG_DEVICE cplx czero(void) { cplx z; z.x = 0.f; z.y = 0.f; return z; }
 
-/* A length: P = (three ? 3 : 1) << log2. */
+/* The largest odd factor of a length: its part of the transform is done
+ * directly, m values at a time, so it costs m multiplications a value. */
+#ifndef MRLANG_LINES_ODD
+#define MRLANG_LINES_ODD 25
+#endif
+
+/* A length: P = odd << log2. */
 struct Length {
 
 	unsigned P;
 	unsigned log2;
-	unsigned three;
+	unsigned odd;
 };
 
 /* Whether a length is one the transform takes, and its parts. */
@@ -63,12 +70,12 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 		log2++;
 	}
 
-	if (((1 != rest) && (3 != rest)) || (log2 < 2))
+	if ((rest > MRLANG_LINES_ODD) || (log2 < 2))
 		return false;
 
 	l->P = P;
 	l->log2 = log2;
-	l->three = (3 == rest) ? 1 : 0;
+	l->odd = rest;
 	return true;
 }
 
@@ -87,11 +94,9 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 {
 	const unsigned N = 1u << l.log2;
 
-	if (!l.three)
-		return reversed(e, l.log2);
-
-	/* The third r holds the frequencies 3 q + r, q bit-reversed. */
-	return 3 * reversed(e % N, l.log2) + e / N;
+	/* Part r of the odd factor's m holds the frequencies m q + r, q
+	 * bit-reversed. */
+	return l.odd * reversed(e % N, l.log2) + e / N;
 }
 
 /* One stage over the whole tile, by its radix.  `h` is the half span of the
@@ -206,22 +211,32 @@ MRLANG_DEVICE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const c
 	const unsigned P = l.P;
 	unsigned N = P;
 
-	if (l.three) {
+	if (l.odd > 1) {
 
-		N = P / 3;
+		const unsigned m = l.odd;
 
-		/* y_r[j] = (a + w3^r b + w3^2r c) w^(r j): three sequences of a
-		 * third the length, whose transforms are the frequencies 3 q + r. */
+		N = P / m;
+
+		/* y_r[j] = (sum_s a_s w_m^(r s)) w^(r j): m sequences of an m-th
+		 * of the length, whose transforms are the frequencies m q + r. */
 		for (unsigned k = tid; k < N * T; k += nthreads) {
 
 			const unsigned c = k % T, j = k / T;
 			cplx* p = tile + c;
-			const cplx a = p[(size_t)j * Q], b = p[(size_t)(j + N) * Q], d = p[(size_t)(j + 2 * N) * Q];
-			const cplx w3 = tw[N], w6 = tw[2 * N];
+			cplx a[MRLANG_LINES_ODD];
 
-			p[(size_t)j * Q] = cadd(a, cadd(b, d));
-			p[(size_t)(j + N) * Q] = cmul(cadd(a, cadd(cmul(b, w3), cmul(d, w6))), tw[j]);
-			p[(size_t)(j + 2 * N) * Q] = cmul(cadd(a, cadd(cmul(b, w6), cmul(d, w3))), tw[(2 * j) % P]);
+			for (unsigned t = 0; t < m; t++)
+				a[t] = p[(size_t)(j + t * N) * Q];
+
+			for (unsigned r = 0; r < m; r++) {
+
+				cplx sum = a[0];
+
+				for (unsigned t = 1; t < m; t++)
+					sum = cadd(sum, cmul(a[t], tw[((r * t) % m) * N]));
+
+				p[(size_t)(j + r * N) * Q] = (0 == r) ? sum : cmul(sum, tw[(r * j) % P]);
+			}
 		}
 
 		MRLANG_SYNC();
@@ -247,7 +262,7 @@ MRLANG_DEVICE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const c
 MRLANG_DEVICE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
-	const unsigned N = l.three ? P / 3 : P;
+	const unsigned N = P / l.odd;
 
 	/* The forward stages undone in reverse: the radix-2 one first where
 	 * the count is odd, then radix 4 from the shortest span up. */
@@ -270,20 +285,30 @@ MRLANG_DEVICE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const c
 		MRLANG_SYNC();
 	}
 
-	if (l.three) {
+	if (l.odd > 1) {
+
+		const unsigned m = l.odd;
 
 		for (unsigned k = tid; k < N * T; k += nthreads) {
 
 			const unsigned c = k % T, j = k / T;
 			cplx* p = tile + c;
-			const cplx w3 = tw[N], w6 = tw[2 * N];
-			const cplx y0 = p[(size_t)j * Q];
-			const cplx u1 = cmulc(p[(size_t)(j + N) * Q], tw[j]);
-			const cplx u2 = cmulc(p[(size_t)(j + 2 * N) * Q], tw[(2 * j) % P]);
+			cplx u[MRLANG_LINES_ODD];
 
-			p[(size_t)j * Q] = cadd(y0, cadd(u1, u2));
-			p[(size_t)(j + N) * Q] = cadd(y0, cadd(cmulc(u1, w3), cmulc(u2, w6)));
-			p[(size_t)(j + 2 * N) * Q] = cadd(y0, cadd(cmulc(u1, w6), cmulc(u2, w3)));
+			u[0] = p[(size_t)j * Q];
+
+			for (unsigned r = 1; r < m; r++)
+				u[r] = cmulc(p[(size_t)(j + r * N) * Q], tw[(r * j) % P]);
+
+			for (unsigned t = 0; t < m; t++) {
+
+				cplx sum = u[0];
+
+				for (unsigned r = 1; r < m; r++)
+					sum = cadd(sum, cmulc(u[r], tw[((r * t) % m) * N]));
+
+				p[(size_t)(j + t * N) * Q] = sum;
+			}
 		}
 
 		MRLANG_SYNC();
