@@ -331,8 +331,12 @@ class _Crossing:
                 slots[slot].copy_(host[i])
                 return
             with torch.cuda.stream(copies):
-                if released[slot] is not None:
-                    copies.wait_event(released[slot])  # its last reader is done
+                was = released[slot]  # its last reader is done
+                if callable(was):
+                    if not was(copies):
+                        copies.wait_stream(main)
+                elif was is not None:
+                    copies.wait_event(was)
                 slots[slot].copy_(host[i], non_blocking=True)
                 ready[slot] = torch.cuda.Event()
                 ready[slot].record(copies)
@@ -350,17 +354,28 @@ class _Crossing:
                 issue(order[t + 1])  # crosses while unit i is used
             flag = {"done": False}
 
-            def wait(slot=slot) -> None:
-                if ready[slot] is not None:
+            def wait(slot=slot, hand=None) -> None:
+                # ``hand(event)`` takes the event to wait for itself: a
+                # kernel that waits before its own first reader.
+                if ready[slot] is None:
+                    return
+                if hand is not None:
+                    hand(ready[slot])
+                else:
                     main.wait_event(ready[slot])
 
-            def done(slot=slot, t=t, flag=flag) -> None:
+            def done(slot=slot, t=t, flag=flag, marked=None) -> None:
+                # ``marked(stream)`` has the copies wait for an event the
+                # kernel recorded behind its last reader, and says whether
+                # there was one.
                 if flag["done"]:
                     return
                 flag["done"] = True
                 if copies is not None:
-                    released[slot] = torch.cuda.Event()
-                    released[slot].record(main)
+                    released[slot] = marked
+                    if marked is None:
+                        released[slot] = torch.cuda.Event()
+                        released[slot].record(main)
                     if n == 1 and t + 1 < count:
                         issue(order[t + 1])  # behind the last reader
 
@@ -460,9 +475,26 @@ class _SetWalk(LinearOperator):
         # first add into its answer (bartorch ZOut::store, paired.cu): no
         # volume of a unit's own, and no pass to add it.
         sure = self.state.get("adds")
-        for i, _ in _Crossing(self.host, self.device, self.state).walk():
+        crossing = _Crossing(self.host, self.device, self.state)
+        lib = _runtime.lines() if x.device.type == "cuda" else None
+
+        def hand(event) -> None:
+            lib.mrlang_lines_middle_waits(ctypes.c_void_p(event.cuda_event))
+
+        def marked(stream) -> bool:
+            return bool(
+                lib.mrlang_lines_marked_wait(ctypes.c_void_p(stream.cuda_stream))
+            )
+
+        for i, _, wait, done in crossing.turns():
             before = (calls["fused"], calls["plain"])
             if out is not None and sure:
+                # The kernel waits for the unit before its first middle
+                # pass and marks its last: the unit crosses under the passes
+                # before, the next one under the passes after (bartorch
+                # slot_ready and slot_read).
+                wait(hand=hand)
+                lib.mrlang_lines_middle_marks()
                 _runtime.tune_lines(keep=1)
                 try:
                     y = _run(terms[i][1], x, out=out)
@@ -470,7 +502,9 @@ class _SetWalk(LinearOperator):
                     _runtime.tune_lines(keep=0)
                 ran = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
                 if y is out and ran:
+                    done(marked=marked)
                     continue
+                lib.mrlang_lines_marked_wait(None)  # clears what was asked
                 if y is out:
                     raise RuntimeError("a unit did not add into the answer")
                 # The answer was made elsewhere (a plan in slabs): it is
@@ -478,6 +512,7 @@ class _SetWalk(LinearOperator):
                 del y
                 sure = self.state["adds"] = False
                 before = (calls["fused"], calls["plain"])
+            wait()
             y = _run(terms[i][1], x)
             if sure is None:
                 one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])

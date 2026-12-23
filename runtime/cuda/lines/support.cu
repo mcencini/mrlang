@@ -19,6 +19,42 @@ static Tune tuned = { 0, 0, 0, 0, 0, 0, 0 };
 
 Tune& tune(void) { return tuned; }
 
+/* A function that crosses from host memory while the kernels run (bartorch
+ * slot_ready and slot_read, src/csrc/substitute/nufft_finufft.c): the first
+ * middle pass of the next kernel waits for `awaited`, so that the passes
+ * before it run while the function is still crossing, and with `marks` the
+ * kernel records `marked` behind its last middle pass, the function's last
+ * reader, so that the next crossing starts under the passes after it. */
+static cudaEvent_t awaited = nullptr;
+static cudaEvent_t marked = nullptr;
+static bool marks = false;
+static bool did_mark = false;
+
+void before_middle(cudaStream_t s)
+{
+	if (nullptr != awaited)
+		cudaStreamWaitEvent(s, awaited, 0);
+
+	awaited = nullptr;
+}
+
+void after_middle(cudaStream_t s)
+{
+	if (!marks)
+		return;
+
+	marks = false;
+
+	if ((nullptr == marked) && (cudaSuccess != cudaEventCreateWithFlags(&marked, cudaEventDisableTiming))) {
+
+		cudaGetLastError();
+		marked = nullptr;
+		return;
+	}
+
+	did_mark = (cudaSuccess == cudaEventRecord(marked, s));
+}
+
 void* scratch(int slot, size_t bytes)
 {
 	if (sizes[slot] < bytes) {
@@ -85,6 +121,29 @@ const cplx* twiddles(unsigned P)
 #ifdef __CUDACC__
 
 extern "C" void mrlang_lines_stream(void* s) { mrlang_lines::current = (cudaStream_t)s; }
+
+/* The next kernel's first middle pass waits for this event (a cudaEvent_t). */
+extern "C" void mrlang_lines_middle_waits(void* event) { mrlang_lines::awaited = (cudaEvent_t)event; }
+
+/* The next kernel records an event behind its last middle pass. */
+extern "C" void mrlang_lines_middle_marks(void)
+{
+	mrlang_lines::marks = true;
+	mrlang_lines::did_mark = false;
+}
+
+/* Whether it did; then `stream` (a cudaStream_t) waits for that event. */
+extern "C" int mrlang_lines_marked_wait(void* stream)
+{
+	mrlang_lines::marks = false;
+	mrlang_lines::awaited = nullptr;
+
+	if (!mrlang_lines::did_mark)
+		return 0;
+
+	mrlang_lines::did_mark = false;
+	return (cudaSuccess == cudaStreamWaitEvent((cudaStream_t)stream, mrlang_lines::marked, 0)) ? 1 : 0;
+}
 
 extern "C" void mrlang_lines_release(void)
 {
