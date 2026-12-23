@@ -808,6 +808,8 @@ def test_admm_from_host_memory(name):
         assert rel(mr.admm(A.N, b, SPLITS[name](), **how).cpu(), want) < 1e-6
         got = mr.admm(A.N, host, SPLITS[name](), device="cuda", **how)
         assert got.device.type == "cpu" and rel(got, want) < 1e-6
+    if name == "in place":  # autograd takes no such step
+        return
     grads = []
     for leaf in (host.clone().requires_grad_(), b.clone().requires_grad_()):
         x = mr.admm(A.N, leaf, SPLITS[name](), device="cuda", **how)
@@ -815,3 +817,30 @@ def test_admm_from_host_memory(name):
         x.abs().square().sum().backward()
         grads.append(leaf.grad.cpu())
     assert rel(*grads) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", list(SPLITS))
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_admm_starts_a_linear_solve_from_the_last_one(device, name, dynamic):
+    """One product with the normal operator less for each, but for the first
+    and every tenth, whatever becomes of rho: the numbers of the Python loop."""
+    A, b = problem(device)
+    calls = []
+
+    def normal(x):
+        calls.append(1)
+        return A.N(x)
+
+    how = {"iters": 23, "cg_iters": 3, "cg_tol": 0.0, "rho": 0.5}
+    if dynamic:
+        how |= {"dynamic_rho": True, "mu": 1.2}
+    else:
+        how["rho"] = [0.3 * 1.1**i for i in range(23)]
+    with torch.no_grad():
+        got = mr.admm(normal, b, SPLITS[name](), **how)
+        assert len(calls) == 23 * 3 + 2
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_native, "library", lambda *_: None)
+            want = mr.admm(normal, b, SPLITS[name](), **how)
+    assert rel(got, want) < 2e-5

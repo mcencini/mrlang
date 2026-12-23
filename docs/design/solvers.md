@@ -115,6 +115,20 @@ rank 4; `bench_tolerance.py cuda case=delics only=vectors`), MiB held + added:
 The images are equal bit for bit. With 8 GB free the operator's function is in host
 memory as well, which is most of the difference between the columns.
 
+ADMM's linear solves start from the image of the one before, which costs one product
+with the normal operator more than the steps themselves. But a solve ends with its
+residual, and the next right-hand side differs only in the splits and in `rho`. So the
+next residual follows from the last one, the splits before and after, and `K x` where
+`rho` has changed. BART, bartorch and mri2qmap-bartorch form it anew; here only every
+tenth is, against rounding. Products with the normal operator, 48 x 48 radial total
+variation, errors to the solution equal to 1 %:
+
+| ADMM iterations | Before | Now |
+|---|---|---|
+| 100, 3 steps each | 399 | 309 |
+| 400, cg to 1e-5 | 1018 | 658 |
+| 400, preconditioned | 837 | 477 |
+
 On CUDA, scalars stay on the card as partial sums. A read makes the card wait
 (about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
 residuals, all of them in one read.

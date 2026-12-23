@@ -129,12 +129,13 @@ int apply(V &v, const System &K, int32_t p, int32_t q, int64_t n, int32_t &rest)
 
 /// The buffers of conjugate gradients, by number.
 enum : int32_t { CG_X = 0, CG_R = 1, CG_P = 2, CG_Q = 3 };
-constexpr int APART = 2;
+constexpr int APART = 2, READY = 3;
 
 /// K x = b.  On entry x is the start and r is b; `started` says that x is not
 /// zero; as APART, also that x is in host memory, page-locked, where a card's
 /// passes reach it but an operator does not.  (r may be there without a
 /// preconditioner, which would read it: only the passes here touch it.)
+/// As READY, r is the residual at x already, and SIZE is set for a `tol`.
 /// Stops when the residual falls below `tol` times b, for a positive `tol`.  Returns the iterations done, or -1 when a host step failed.
 ///
 /// With a preconditioner M the search directions start from z = M r, and the
@@ -146,7 +147,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   int32_t rest;
   auto other = [&] { return rest < 0 ? nullptr : buffers[rest]; };
-  if (started) {
+  if (started && started != READY) {
     if (started == APART)
       v.combine(false, 1.0, x, p, n); // p is free until the first direction
     if (apply(v, K, started == APART ? CG_P : CG_X, CG_Q, n, rest))
@@ -475,6 +476,42 @@ template <class V> int64_t admm(V &v, Admm &f) {
   if (f.residuals && (gather(false, f.hz) || gather(true, f.hu)))
     return -1;
 
+  // A linear solve ends with its residual, r = b + rho S - (N + rho K) x, where
+  // S is the sum of G_j^H (z_j - u_j) and K that of G_j^H G_j.  The next one
+  // starts from the same x: its residual is this one with another S and rho,
+  // without another product with N.  `held` is the rho in r once S is out of
+  // it, zero when r is not kept.  Rounding adds up, so it is formed anew
+  // every REFRESH solves.
+  constexpr int64_t REFRESH = 10;
+  double held = 0;
+  auto part = [&](double factor) { // r += factor S, before z and u move on
+    if (f.residuals) {
+      v.gap(r, buffers[f.hz], buffers[f.hu], factor, r, f.n);
+      return 0;
+    }
+    for (int64_t j = 0; j < f.count; ++j) {
+      Split &s = f.splits[j];
+      if (!s.forward) {
+        v.gap(r, buffers[s.z], buffers[s.u], factor, r, f.n);
+        continue;
+      }
+      if (apply(v, *s.adjoint, s.z, f.t)) // z holds the difference
+        return 1;
+      v.gap(r, image, nullptr, factor, r, f.n);
+    }
+    return 0;
+  };
+  auto shift = [&](double factor) { // r += factor K x
+    if (identities)
+      v.combine(true, factor * double(identities), x, r, f.n);
+    for (int64_t j = 0; j < f.system.count; ++j) {
+      if (apply(v, f.system.terms[j], CG_X, f.t))
+        return 1;
+      v.combine(true, factor, image, r, f.n);
+    }
+    return 0;
+  };
+
   int64_t i = 0;
   for (; i < f.iters; ++i) {
     const double wanted = f.rho_count > 1 ? f.rhos[i < f.rho_count ? i : f.rho_count - 1] : rho;
@@ -483,11 +520,16 @@ template <class V> int64_t admm(V &v, Admm &f) {
       rho = wanted;
     }
 
-    // r = b + rho sum_j G_j^H (z_j - u_j)
+    if (held != 0 && held != rho && shift(held - rho))
+      return -1;
+    // r = b + rho sum_j G_j^H (z_j - u_j), or that added to what is kept: at once,
+    // or, for a stopping test, which needs its size, in q first
+    const bool sized = held != 0 && f.cg_tol > 0;
+    void *from = held != 0 && !sized ? r : b, *rhs = sized ? buffers[CG_Q] : r;
     if (f.residuals) {
-      v.gap(b, buffers[f.hz], buffers[f.hu], rho, r, f.n);
+      v.gap(from, buffers[f.hz], buffers[f.hu], rho, rhs, f.n);
     } else {
-      void *base = b;
+      void *base = from;
       for (int64_t j = 0; j < f.count; ++j) {
         Split &s = f.splits[j];
         if (s.forward) {
@@ -496,13 +538,15 @@ template <class V> int64_t admm(V &v, Admm &f) {
           s.behind = true;
           if (apply(v, *s.adjoint, s.z, f.t))
             return -1;
-          v.gap(base, image, nullptr, rho, r, f.n);
+          v.gap(base, image, nullptr, rho, rhs, f.n);
         } else {
-          v.gap(base, buffers[s.z], buffers[s.u], rho, r, f.n);
+          v.gap(base, buffers[s.z], buffers[s.u], rho, rhs, f.n);
         }
-        base = r;
+        base = rhs;
       }
     }
+    if (sized)
+      v.join(rhs, b, r, f.n); // size = |rhs|^2;  r += rhs - b
     f.system.rho = rho;
     f.system.lam = rho * double(identities);
     if (f.system.inverse && rho != tuned) {
@@ -510,8 +554,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
         return -1;
       tuned = rho;
     }
-    const int64_t did = cg(v, f.system, f.n, started && f.apart ? APART : started, f.cg_tol,
-                           f.cg_iters, 1);
+    const int start = held != 0 ? READY : started && f.apart ? APART : started;
+    const int64_t did = cg(v, f.system, f.n, start, f.cg_tol, f.cg_iters, 1);
     if (did < 0)
       return -1;
     f.cg_done += did;
@@ -522,6 +566,13 @@ template <class V> int64_t admm(V &v, Admm &f) {
         return -1;
       ++i;
       break;
+    }
+
+    held = 0;
+    if (f.cg_iters > 0 && (i + 1) % REFRESH != 0 && i + 1 < f.iters) {
+      if (part(-rho))
+        return -1;
+      held = rho;
     }
 
     if (f.residuals)
