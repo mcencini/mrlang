@@ -2770,3 +2770,54 @@ def test_simultaneous_slices_of_a_non_cartesian_scan(spatial, per_shot):
     assert f"{2 ** len(spatial)} kernels" in A.N.plan()
     with pytest.raises(ValueError, match="phase per set along the samples"):
         mr.Sense(maps, traj=traj, slice_phase=phase[:, :3])
+
+
+@pytest.mark.parametrize("spatial", [(16, 24), (6, 8, 12)])
+@pytest.mark.parametrize("basis", [None, "real", "complex"])
+def test_wave_with_acquired_phase_encodes(spatial, basis):
+    """``mr.Wave(..., positions=...)``: the acquired phase encodes, each a
+    whole oversampled readout, instead of a mask (bartorch ``_WaveNative``).
+    The samples are those of the full encoding at the positions, and the
+    normal is one function on the grid between the same kernels."""
+    g = torch.Generator().manual_seed(29)
+    readout = spatial[-1] + 8
+    over = (*spatial[:-1], readout)
+    maps = torch.randn(4, *spatial, dtype=torch.complex64, generator=g)
+    psf = torch.exp(1j * torch.randn(over, generator=g))
+    frames = 5
+    B = None
+    if basis is not None:
+        kind = torch.float32 if basis == "real" else torch.complex64
+        B = torch.randn(3, frames, dtype=kind, generator=g)
+    lead = () if B is None else (frames,)
+    pos = torch.stack(
+        [torch.randint(0, n, (*lead, 7), generator=g) for n in spatial[:-1]], -1
+    )
+    W = mr.Wave(maps, readout, psf, positions=pos, basis=B)
+    whole = mr.Wave(
+        maps,
+        readout,
+        psf,
+        basis=B,
+        mask=None if B is None else torch.ones(frames, *over),
+    )
+    x = torch.randn(W.ishape, dtype=torch.complex64, generator=g)
+    k = whole(x)
+    if B is None:
+        want = k[(slice(None), *pos.unbind(-1))]
+    else:
+        want = torch.stack(
+            [k[(slice(None), f, *pos[f].unbind(-1))] for f in range(frames)], 1
+        )
+    assert rel(W(x), want) < 1e-6
+    y = torch.randn(W.oshape, dtype=torch.complex64, generator=g)
+    a, b = torch.vdot(W(x).flatten(), y.flatten()), torch.vdot(
+        x.flatten(), W.H(y).flatten()
+    )
+    assert abs(a - b) < 1e-4 * abs(a)
+    assert rel(W.N(x), W.H(W(x))) < 1e-5
+    for op in (W, W.H, W.N):
+        assert "not in the kernel catalog" not in op.plan()
+    assert "1 fused kernel" in W.N.plan()
+    with pytest.raises(ValueError, match="mask or positions"):
+        mr.Wave(maps, readout, psf, positions=pos, mask=torch.ones(over))

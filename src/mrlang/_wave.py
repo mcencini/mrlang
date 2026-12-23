@@ -127,6 +127,8 @@ def Wave(  # noqa: N802
     psf: torch.Tensor | None = None,
     *,
     mask: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    weights: torch.Tensor | None = None,
     basis: torch.Tensor | None = None,
     centred: bool = True,
     storage: torch.dtype | None = None,
@@ -150,6 +152,13 @@ def Wave(  # noqa: N802
         ``wave_psf``: ``max_grad``, ``max_slew``, ``cycles``, ``adc``,
         ``resolution`` and optionally ``offset``, ``delay``, ``scale``.
     mask : tensor broadcasting over ``([frames,] [z,] y, readout)``, optional
+    positions : integer tensor ``([frames,] shots, 1 or 2)``, optional
+        Instead of a mask: the phase encodes that were acquired, each a
+        whole oversampled readout (``-1`` pads), as ``mr.Sense(...,
+        positions=...)`` and bartorch's ``_WaveNative`` take them.  The
+        samples are then ``(coils, [frames,] shots, readout)``.
+    weights : tensor over the shots, optional
+        With positions.
     basis : tensor ``(coefficients, frames)``, optional
         Temporal basis (wave shuffling): the image is then
         ``(coefficients, [z,] y, x)`` and the samples have frames.
@@ -199,6 +208,21 @@ def Wave(  # noqa: N802
         @ Resize(full, C.oshape)
         @ C
     )
+    if positions is not None:
+        if mask is not None:
+            raise ValueError("give a mask or positions, not both")
+        from ._sampled import Sampled
+
+        S = Sampled(
+            torch.as_tensor(positions).to(maps.device),
+            full,
+            ndim=len(over),
+            weights=weights,
+            basis=basis,
+        )
+        return S @ A
+    if weights is not None:
+        raise ValueError("weights go with positions")
     if basis is not None:
         if basis.dim() != 2:
             raise ValueError(

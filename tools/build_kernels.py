@@ -432,6 +432,27 @@ def catalog() -> list[mr.LinearOperator]:
                         # Without the reshape that drops the unit axis.
                         S = functools.reduce(operator.matmul, S._factors()[1:])
                         ops.extend([S, S.H, S.N])
+    # Wave with the acquired phase encodes given as positions: the chain in
+    # front of the gather, and the normal with one function on the grid.
+    for ndim in (2, 3):
+        encodes = (2,) * (ndim - 1)
+        for centred in (True, False):
+            # A basis whose function on the grid is not real.
+            turned = torch.tensor([[1, 1j], [1, 1]], dtype=torch.complex64)
+            for basis in (None, r(2, 2), turned):
+                if basis is not None and not centred:
+                    continue
+                lead = () if basis is None else (2,)
+                W = mr.Wave(
+                    c(2, *encodes, 2),
+                    4,
+                    c(*encodes, 4),
+                    positions=torch.zeros(*lead, 2, ndim - 1, dtype=torch.long),
+                    basis=basis,
+                    centred=centred,
+                )
+                chain = functools.reduce(operator.matmul, W._factors()[1:])
+                ops.extend([chain, chain.H, W.N])
     # The same on the doubled grid, as someone would write it by hand: pad,
     # FFT, transfer function, inverse FFT, crop.
     for ndim in (2, 3):

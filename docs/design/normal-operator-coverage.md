@@ -13,7 +13,7 @@ means forward then adjoint: correct, but with samples at run time.
 | Non-Cartesian 2-D, 3-D (`traj=`) | Toeplitz: 2^d frequency sets at image size, or the doubled grid in 1-D and 2-D on a card | yes |
 | Stack (2-D non-Cartesian, Cartesian kz) | found from the trajectory: 4 sets instead of 8 | yes; a full stack (every kz, same spokes and weights, bartorch `_stack`) becomes 2-D transforms and an FFT along z, with one 2-D function for all slices; with positions missing, or with a basis, it stays 3-D with 4 sets |
 | Gridded samples given as a trajectory (after iGROG) | found from the trajectory: one set, the Cartesian normal | yes |
-| Wave | point-spread function along the readout, then Cartesian (bartorch `_WaveNative`) | yes: `mr.Wave`, a product of existing operators, one generated kernel for forward, adjoint and normal; with a pattern and a temporal basis. The closed-form normal between the phase-encode transforms and positions are not done |
+| Wave | point-spread function along the readout, then Cartesian (bartorch `_WaveNative`) | yes: `mr.Wave`, a product of existing operators, one generated kernel for forward, adjoint and normal; with a pattern, or the acquired phase encodes as `positions=` (the gather of `mr.Sampled` after the chain), and a temporal basis. The normal is the closed form: the pattern, the basis or the positions collapse into one function between the phase-encode transforms (a packed matrix with a basis), one kernel |
 
 ## 2. Extra axes (frames, contrasts, respiratory or cardiac phases)
 
