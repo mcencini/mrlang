@@ -2105,8 +2105,10 @@ def _against_the_plain_way(op, made, shape, g):
     from mrlang._linop import resolved
 
     fn, weights = made
-    x = torch.randn(shape, dtype=torch.complex64, generator=g)
-    y = torch.empty(shape, dtype=torch.complex64)
+    x = shape  # or the image itself
+    if not isinstance(x, torch.Tensor):
+        x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    y = torch.empty(x.shape, dtype=torch.complex64)
     args = []
     for w in map(resolved, weights):
         args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
@@ -2187,6 +2189,72 @@ def test_generated_line_kernels_with_a_basis_on_the_host(shape, coils, basis, tm
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
+@pytest.mark.parametrize("coils", [0, 2])
+@pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16"])
+@pytest.mark.parametrize("middle", ["basis", "mask"])
+@pytest.mark.parametrize("params, reals", [(3, 2), (7, 0)])
+def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
+    shape, coils, jacobian, middle, params, reals, tmp_path
+):
+    """A signal model's derivative before the encoding and its adjoint after
+    it: a matrix per voxel in the first pass's load and the last one's store,
+    so that the images between are in no volume."""
+    from mrlang._linop import Pad
+
+    g = torch.Generator().manual_seed(8)
+    count, big = 4, _LONG[shape]
+    lead = (coils,) if coils else ()
+    full = (*lead, count, *big)
+    Z = Pad((*lead, count, *shape), full, corner=True)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=False)
+    if middle == "basis":
+        T = torch.randn(count * (count + 1) // 2, *big, generator=g)
+        K = mr.Mix(T, full, axis=len(lead), packed=True)
+    else:
+        K = mr.Diagonal(torch.rand(big, generator=g), full)
+    op = Z.H @ F.H @ K @ F @ Z
+    if coils:
+        maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, (count, *shape))
+        op = C.H @ op @ C
+    dtype = torch.complex64 if jacobian == "complex" else torch.float32
+    W = torch.randn(count, params, *shape, dtype=dtype, generator=g)
+    kept = torch.bfloat16 if jacobian == "bfloat16" else None
+    J = mr.Mix(W, (params, *shape), axis=0, storage=kept)
+    if reals:
+        J = J @ mr.RealPart((params, *shape), reals)
+    made = _host_line_kernel(J.H @ op @ J, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+
+    # The plain way, in PyTorch: no form of its own is needed for it.
+    def real(v):
+        v = v.clone()
+        v[:reals] = v[:reals].real.to(v.dtype)
+        return v
+
+    W = W.to(kept or dtype).to(torch.complex64)
+    x = torch.randn(params, *shape, dtype=torch.complex64, generator=g)
+    images = torch.einsum("bk...,k...->b...", W, real(x))
+    crop = (..., *(slice(n) for n in shape))
+    dims = tuple(range(-len(shape), 0))
+    y = torch.fft.fftn(images * maps if coils else images, big, dims)
+    if middle == "basis":
+        i, j = torch.triu_indices(count, count)
+        M = torch.zeros(count, count, *big)
+        M[i, j] = M[j, i] = T[i + j * (j + 1) // 2]
+        at = "xyz"[: len(shape)]
+        y = torch.einsum(f"bk{at},...k{at}->...b{at}", M.to(y.dtype), y)
+    else:
+        y = y * K.weights
+    y = torch.fft.ifftn(y, dim=dims)[crop]
+    y = (maps.conj() * y).sum(0) if coils else y
+    want = real(torch.einsum("bk...,b...->k...", W.conj(), y))
+    _against_the_plain_way(lambda _: want, made, x, g)
 
 
 def ctypes_int(value):

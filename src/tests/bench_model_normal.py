@@ -100,12 +100,16 @@ def between(a, b):
 
 
 def run():
-    print(f"{torch.cuda.get_device_name() if cuda else mr.cpu_level()}, {shape}, ", end="")
+    print(
+        f"{torch.cuda.get_device_name() if cuda else mr.cpu_level()}, {shape}, ", end=""
+    )
     print(f"{args.coils} coils, rank {args.rank}, T1, T2 and a complex amplitude")
     start = held()
     sequence = mr.MRF(60 * torch.rand(FRAMES, generator=g), 12.0, TI=20.0)
     # Real, as the leading singular vectors of a train on resonance are.
-    curves = sequence(*(between(*b)[0].cpu().flatten() for b in ((300, 3000), (20, 300))))
+    curves = sequence(
+        *(between(*b)[0].cpu().flatten() for b in ((300, 3000), (20, 300)))
+    )
     rows = torch.cat([curves.real, curves.imag], 1)
     B = torch.linalg.svd(rows, full_matrices=False)[0][:, : args.rank].mT.contiguous()
     M = sequence.operator(
