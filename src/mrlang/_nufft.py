@@ -1465,6 +1465,8 @@ class NUFFT(LinearOperator):
         from . import _cost, _stream
         from ._runtime import cpu_lines
 
+        if self.traj.device.type == "cuda":
+            return self._shared_on_a_card()
         # Memory first: every set at once is taken only where what it holds
         # is no more than the streamed sets hold, or is free within the
         # budget (which leaves the headroom alone).
@@ -1487,6 +1489,41 @@ class NUFFT(LinearOperator):
             and self._stream_sets is None
             and cpu_lines() is not None
         )
+
+    def _shared_on_a_card(self) -> bool:
+        """Whether A^H A is, by default on a card, the generated convolution
+        on the zero-filled grid with every pass shared: in 3-D, with a real
+        subspace basis, while the whole function and the kernel's volumes
+        take at most half of the memory budget (``_units_for``).  Memory
+        first: where that does not fit, bartorch's pair kernels with their
+        streamed function stay the default, which hold a third less.
+
+        A40, rank 4, whole card, time and peak: 192^3 with 4 coils, 73 ms
+        and 2954 MiB against 108 ms and 2010 MiB for the pairs; 256^3 with 2
+        coils, 70 ms and 6272 MiB against 119 ms and 4000 MiB; with 6 coils,
+        258 against 349 ms.  With one coefficient the octet kernels are the
+        same schedule by hand and keep their place.
+        """
+        from . import _runtime
+
+        device = self.traj.device
+        if not (
+            self.toeplitz is True
+            and device.type == "cuda"
+            and len(self.spatial) == 3
+            and self.basis is not None
+            and 2 <= self.basis.shape[0] <= 8
+            and _basis_is_real(self.basis)
+            and not getattr(self, "_sets_only", False)
+            and not any(self._whole_axes())
+            and self._stream_sets is None
+            and self._stream_pairs is None
+            and self._splits == 0
+            and _runtime.lines() is not None
+            and all(_runtime.line_length(2 * n - 1) for n in self.spatial)
+        ):
+            return False
+        return self._units_for(device) == 0
 
     def _by_sets(self, device: torch.device) -> bool:
         """Whether A^H A walks the frequency sets (lean) or transforms the
