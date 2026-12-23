@@ -30,6 +30,7 @@ from ._epg import (
     Tables,
     Train,
     _lapses,
+    beside,
     simulate,
     simulation_kind,
 )
@@ -413,7 +414,9 @@ def jacobian_room(device: torch.device) -> int:
 
 def _transposed(basis: torch.Tensor) -> torch.Tensor:
     """``basis.mT``, the same object every time (tables are cached by it)."""
-    return basis.__dict__.setdefault("_mrlang_transposed", basis.mT)
+    if "_mrlang_transposed" not in basis.__dict__:
+        basis.__dict__["_mrlang_transposed"] = beside(basis).mT
+    return basis.__dict__["_mrlang_transposed"]
 
 
 class SequenceModel(NonlinearOperator):

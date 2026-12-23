@@ -1029,7 +1029,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\tif ((count > MRLANG_LINES_MOST) || (shared_of(r.P[" << d - 1
          << "], (unsigned)count) > MRLANG_LINES_SHARED))\n\t\treturn 1;\n\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * A * count);\n"
-       << "\tcplx* second = " << (d == 3 ? "(cplx*)scratch(1, sizeof(cplx) * B * count)" : "first") << ";\n\n"
+       << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
+       << "\tcplx* second = " << (d == 3 ? "(cplx*)scratch(1, sizeof(cplx) * B * count)" : "first") << ";\n"
+       << (d == 3 ? "#endif\n\n" : "\n")
        << "\tif ((nullptr == first) || (nullptr == second))\n\t\treturn 2;\n\n"
        << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
        << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n"
@@ -1068,11 +1070,17 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         point(p, true);
       }
     });
+    // On the host a volume's planes each fit the cache: the passes along
+    // the two inner axes, the middle and the way back are taken a plane at
+    // a time (lines.cuh, `pass_planes`), three passes over the volume in
+    // place of five.
+    const bool planes = d == 3;
     if (!oneBlock) {
-      os << "\t\t\tok = in0(r, s)";
-      if (d == 3)
-        os << " && in1(r, s)";
-      os << ";\n";
+      os << "\t\t\tok = in0(r, s);\n";
+      if (planes)
+        os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = ok && (until(2) || in1(r, s));\n#endif\n";
+      else if (d == 3)
+        os << "\t\t\tok = ok && in1(r, s);\n";
     }
     os << "\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
        << "\t\t\t(void)b;\n"
@@ -1091,7 +1099,19 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << ";\n";
     if (inside)
       os << "\t\t\tr.entry = (size_t)t" << K.arg << "_0;\n";
-    if (!oneBlock)
+    if (planes)
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "\t\t\tok = pass_planes(r.buf[0], r.P[0], r.n[1], r.n[2], r.len[0], r.len[1], r.len[2], "
+         << (centred ? 1 : 0) << ", "
+         << (rows ? "r.count, A, Mid{ r, " +
+                        (at >= 0 ? std::string("r.kept")
+                         : inside ? std::string("r.entry")
+                                  : std::string("W")) +
+                        " }"
+                  : std::string("1, A, Mid{ r }"))
+         << ", s);\n"
+         << "#else\n\t\t\tok = until(3) || mid(r, s);\n#endif\n";
+    else if (!oneBlock)
       os << "\t\t\tok = mid(r, s);\n";
     os << "\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
@@ -1104,11 +1124,16 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         point(p, true);
       }
     });
-    os << "\t\t\tok = ";
+    if (planes)
+      os << "#ifndef MRLANG_LINES_LIBRARY\n\t\t\tok = until(4) || out1(r, s);\n#endif\n\t\t\tok = ok && ";
+    else if (d == 3)
+      os << "\t\t\tok = out1(r, s) && ";
+    else
+      os << "\t\t\tok = ";
     if (oneBlock)
       os << "whole(r, s);\n";
     else
-      os << (d == 3 ? "out1(r, s) && " : "") << "out0(r, s);\n";
+      os << (planes ? "(until(5) || out0(r, s));\n" : "out0(r, s);\n");
     os << "\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
   }
 };

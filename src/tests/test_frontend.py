@@ -1905,6 +1905,20 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
             assert "pair kernels" in E.N.plan()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
+    # The function in host memory, a pair of sets at a time on the card
+    # (bartorch's psf_host with unit 2), in the type it was asked in.
+    if coils:
+        E = mr.Sense(maps, traj=traj, basis=B, toeplitz="pairs")
+        nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+    else:
+        E = nufft = mr.NUFFT(traj, image, basis=B, toeplitz="pairs", storage=storage)
+    nufft._stream_pairs = True
+    plan = E.N.plan()
+    assert "in host memory" in plan and "a pair of sets" in plan
+    for _ in range(3):  # back and forth through the slots
+        got = E.N(x)
+        bound = 1e-4 if storage is None and not coils else 5e-3  # bfloat16
+        assert (got - results["sets"]).norm() <= bound * scale
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
@@ -1956,6 +1970,14 @@ def test_zero_filled_convolution_agrees_with_the_sets(shape, device):
         assert "1 fused kernel" in E.N.plan(device)
 
 
+def _loadable() -> list[str]:
+    """What a library a test compiles needs for ctypes to load it: on Windows
+    MinGW's runtime DLLs are not on its path, so they go inside."""
+    import sys
+
+    return ["-static"] if sys.platform == "win32" else []
+
+
 def _host_line_kernel(op, tmp_path, define=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
@@ -1984,6 +2006,7 @@ def _host_line_kernel(op, tmp_path, define=()):
     lib = tmp_path / "k.so"
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{lines}", "-x", "c++"]
     flags += [f"-D{name}" for name in define]
+    flags += _loadable()
     subprocess.run(
         [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
         check=True,
@@ -2009,6 +2032,7 @@ def test_line_transform_against_numpy(lines, tmp_path):
     source = root / "runtime" / "cuda" / "lines"
     lib = tmp_path / "t.so"
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{source}", "-x", "c++"]
+    flags += _loadable()
     driver = pathlib.Path(__file__).with_name("line_transform_driver.cpp")
     subprocess.run(
         [cxx, *flags, str(driver), str(source / "support.cu"), "-o", str(lib)],
@@ -3168,3 +3192,19 @@ def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
     # 2-D keeps the sets there.
     flat = mr.NUFFT(traj[:, 1:], shape[1:]).N
     assert "zero-filled" not in flat.plan()
+
+
+def test_compiled_solver_over_the_cpu_line_kernels():
+    """The 3-D Toeplitz normal runs through a wrapped kernel on the CPU; the
+    compiled loop calls it back instead of asking for its address (found on
+    the RTX 4060 with the line kernels forced on)."""
+    g = torch.Generator().manual_seed(5)
+    n = 12
+    maps = torch.randn(3, n, n, n, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(4000, 3, generator=g) - 0.5) * n
+    x = torch.randn(n, n, n, dtype=torch.complex64, generator=g)
+    got, want = (
+        mr.cg(mr.Sense(maps, traj=traj, toeplitz=how).N, x, lam=0.1, iters=8)
+        for how in (True, "sets")
+    )
+    assert rel(got, want) < 1e-4

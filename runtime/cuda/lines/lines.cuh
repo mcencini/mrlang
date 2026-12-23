@@ -94,9 +94,21 @@ struct Tune {
 	unsigned strided;
 	unsigned inner;
 	unsigned bare;
+	unsigned upto;	/* timing only: the kernel stops after this pass (0: all) */
 };
 
 Tune& tune(void);
+
+/* Whether pass `k` (1: along z in, 2: along y in, 3: the innermost,
+ * 4: along y back, 5: along z back) is left out. */
+inline bool until(unsigned k) { return (0 != tune().upto) && (tune().upto < k); }
+
+/* Threads to a block: 0 asks for the measured choice (RTX 4060, 2026-12-23:
+ * 128 up to a length of 256, 256 above). */
+inline unsigned threads_for(unsigned P)
+{
+	return (0 != tune().threads) ? tune().threads : ((P <= 256) ? 128 : 256);
+}
 
 inline unsigned tile_for(unsigned P, unsigned asked)
 {
@@ -297,13 +309,12 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, Length l, const 
 
 	/* A line at a time, its neighbours in memory to neighbouring threads,
 	 * and no division by a length that is not a power of two. */
-	for (unsigned c = 0; c < T; c++) {
+	for (unsigned k = tid; k < filled * T; k += nthreads) {
 
+		const unsigned c = k / filled, j = k - c * filled;
 		const size_t row = bx * T + c;
-		const bool live = row < rows;
 
-		for (unsigned j = tid; j < filled; j += nthreads)
-			tile[(size_t)j * Q + c] = live ? B[row * nx + j] : czero();
+		tile[(size_t)j * Q + c] = (row < rows) ? B[row * nx + j] : czero();
 	}
 
 	MRLANG_SYNC();
@@ -325,14 +336,12 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, Length l, const 
 	MRLANG_SYNC();
 	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
 
-	for (unsigned c = 0; c < T; c++) {
+	for (unsigned k = tid; k < filled * T; k += nthreads) {
 
+		const unsigned c = k / filled, j = k - c * filled;
 		const size_t row = bx * T + c;
 
-		if (row >= rows)
-			break;
-
-		for (unsigned j = tid; j < filled; j += nthreads)
+		if (row < rows)
 			B[row * nx + j] = tile[(size_t)j * Q + c];
 	}
 }
@@ -473,7 +482,7 @@ __global__ void each_kernel(size_t count, Op op)
 template <class Op>
 bool pass_each(size_t count, Op op, cudaStream_t stream)
 {
-	const unsigned threads = tune().threads;
+	const unsigned threads = threads_for(256);
 
 	each_kernel<Op><<<(unsigned)((count + threads - 1) / threads), threads, 0, stream>>>(count, op);
 	return true;
@@ -492,7 +501,7 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsig
 		return false;
 
 	l.bare = tune().bare;
-	row_kernel<Op><<<(unsigned)((rows + T - 1) / T), tune().threads, shared_of(l.P, T), stream>>>(rows, l, table, op, fwd ? 1 : 0, centred, T);
+	row_kernel<Op><<<(unsigned)((rows + T - 1) / T), threads_for(l.P), shared_of(l.P, T), stream>>>(rows, l, table, op, fwd ? 1 : 0, centred, T);
 	return true;
 #endif
 }
@@ -509,7 +518,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t stream
 		return false;
 
 	l.bare = tune().bare;
-	whole_kernel<Op><<<1, tune().threads, shared_of(l.P, 1), stream>>>(n, l, centred, table, op);
+	whole_kernel<Op><<<1, threads_for(l.P), shared_of(l.P, 1), stream>>>(n, l, centred, table, op);
 	return true;
 #endif
 }
@@ -734,7 +743,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-	strided_kernel<Op><<<grid, tune().threads, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
+	strided_kernel<Op><<<grid, threads_for(l.P), shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
 	return true;
 }
 
@@ -748,7 +757,7 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 		return false;
 
 	l.bare = tune().bare;
-	inner_kernel<Op><<<(unsigned)((rows + T - 1) / T), tune().threads, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
+	inner_kernel<Op><<<(unsigned)((rows + T - 1) / T), threads_for(l.P), shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
 	return true;
 }
 
@@ -761,7 +770,7 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 		return false;
 
 	l.bare = tune().bare;
-	mixed_kernel<Op><<<(unsigned)rows, tune().threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+	mixed_kernel<Op><<<(unsigned)rows, threads_for(l.P), shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
 	return true;
 }
 
@@ -932,6 +941,94 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 	return true;
 }
 
+/* The two inner axes of a volume a plane at a time: plane `z` of
+ * (P0, n1, n2) is zero-filled to (P1, P2), transformed along both, through
+ * the middle and back, and its corner returned, in a buffer of its own.
+ * What the passes along y, the innermost pass and the passes back do in
+ * three trips over the volume, in one.  With a matrix in the middle the
+ * plane of every coefficient is held, `apart` from one to the next. */
+template <class Op>
+auto middle(const Op& op, size_t g, cplx* v, unsigned, int) -> decltype(op.mix(g, v), void())
+{
+	op.mix(g, v);
+}
+
+template <class Op>
+void middle(const Op& op, size_t g, cplx* v, unsigned, long)
+{
+	v[0] = op.mid(g, v[0]);
+}
+
+template <class Op>
+bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l1, Length l2, unsigned centred, unsigned count, size_t apart, Op op, cudaStream_t)
+{
+	const unsigned P1 = l1.P, P2 = l2.P;
+	const size_t S = (size_t)P1 * P2;
+
+	if (count > MRLANG_LINES_MOST)
+		return false;
+
+	over_threads(P0, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> planes(S * count);
+		const int64_t shape[2] = { (int64_t)P1, (int64_t)P2 };
+		const int64_t strides[2] = { (int64_t)P2, 1 };
+
+		for (size_t z = begin; z < end; z++) {
+
+			for (unsigned c = 0; c < count; c++) {
+
+				cplx* plane = planes.data() + c * S;
+				const cplx* w = B + c * apart + z * n1 * n2;
+
+				for (size_t y = 0; y < n1; y++) {
+
+					memcpy(plane + y * P2, w + y * n2, sizeof(cplx) * n2);
+					memset((void*)(plane + y * P2 + n2), 0, sizeof(cplx) * (P2 - n2));
+				}
+
+				memset((void*)(plane + n1 * P2), 0, sizeof(cplx) * (P1 - n1) * P2);
+
+				mrlang_cpu_fft_strided_f32(plane, 2, shape, strides, 3, 1, 1.0, 1);
+			}
+
+			const size_t g0 = (size_t)place(l0, (unsigned)z, centred) * P1;
+
+			for (unsigned y = 0; y < P1; y++) {
+
+				const size_t g1 = (g0 + place(l1, y, centred)) * P2;
+				const size_t at = (size_t)y * P2;
+
+				for (unsigned e = 0; e < P2; e++) {
+
+					cplx v[MRLANG_LINES_MOST];
+
+					for (unsigned c = 0; c < count; c++)
+						v[c] = planes[c * S + at + e];
+
+					middle(op, g1 + place(l2, e, centred), v, count, 0);
+
+					for (unsigned c = 0; c < count; c++)
+						planes[c * S + at + e] = v[c];
+				}
+			}
+
+			for (unsigned c = 0; c < count; c++) {
+
+				cplx* plane = planes.data() + c * S;
+				cplx* w = B + c * apart + z * n1 * n2;
+
+				mrlang_cpu_fft_strided_f32(plane, 2, shape, strides, 3, 0, 1.0, 1);
+
+				for (size_t y = 0; y < n1; y++)
+					memcpy(w + y * n2, plane + y * P2, sizeof(cplx) * n2);
+			}
+		}
+	});
+
+	return true;
+}
+
 /* Not yet written for the host: the kernel answers that it does not take
  * the product, and the plain kernels run. */
 template <class Op>
@@ -1050,7 +1147,7 @@ inline cudaStream_t stream(void) { return nullptr; }
 
 inline Tune& tune(void)
 {
-	static Tune t = { 1, 0, 0, 0 };
+	static Tune t = { 1, 0, 0, 0, 0 };
 	return t;
 }
 

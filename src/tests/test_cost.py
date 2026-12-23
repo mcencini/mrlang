@@ -4,6 +4,7 @@ RTX 4060 timings on record.  Nothing here decides a schedule."""
 import math
 
 import pytest
+import torch
 from mrlang import _cost
 
 
@@ -107,3 +108,50 @@ def test_a_normal_operator_keeps_its_candidates_for_the_plan():
         term._costs = None
     text = _apply.describe(N, torch.device("cpu"))
     assert "estimated per coil" in text and "* sets" in text
+
+
+def test_memory_first_rule_at_rank_four():
+    """A generated schedule is a default only where it holds no more than
+    bartorch's streamed sets, or the extra is free within the budget."""
+    from mrlang import _cost
+
+    GiB = 2**30
+    for n in (192, 256):
+        spatial = (n, n, n)
+        whole = _cost.shared(spatial, rank=4)
+        sets = _cost.streamed(spatial, rank=4)
+        pairs = _cost.streamed(spatial, rank=4, unit=2, storage=2)
+        assert pairs == sets  # two sets in bfloat16 are one in float32
+        assert whole > 3 * sets
+        # an 8 GB card with its headroom: not at 256^3, whatever the type
+        assert not _cost.accepted(whole, sets, int(0.8 * 8 * GiB)) or n == 192
+        assert _cost.accepted(sets, sets, 0)
+    assert _cost.shared((256,) * 3, rank=4) > 7 * GiB
+    assert _cost.streamed((256,) * 3, rank=4) < 2.4 * GiB
+    assert _cost.streamed((256,) * 3, rank=4, storage=2) < 1.7 * GiB
+
+
+def test_the_cpu_default_gives_way_to_the_sets_under_a_small_budget():
+    import mrlang as mr
+
+    g = torch.Generator().manual_seed(2)
+    n = 16
+    maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(3000, 3, generator=g) - 0.5) * n
+    assert "zero-filled" in mr.Sense(maps, traj=traj).N.plan()
+    with mr.memory(budget=64 * 1024):
+        plan = mr.Sense(maps, traj=traj).N.plan()
+    assert "zero-filled" not in plan and "sum of 8 terms" in plan
+
+
+def test_a_unit_crossing_hides_behind_compute():
+    from mrlang import _cost
+
+    # 192^3, rank 4, bfloat16: 566 MiB of function; 8 coils at 60 ms each.
+    function = 10 * 8 * 192**3 * 2
+    assert _cost.smallest_hidden(function, 8 * 0.060) == 8
+    # One coil: the crossing of everything (95 ms) is longer than the work,
+    # in any number of units, since both divide alike; the units are then
+    # as few as wait least.
+    ok, extra = _cost.hidden(function // 4, 0.060 / 4)
+    assert not ok and extra > 0

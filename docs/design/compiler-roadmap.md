@@ -382,3 +382,309 @@ then the readout rule and the first normal-operator rewrites in `rules.h`
 
 What needs the card before it can be trusted: every default that picks a
 line kernel, and the device numbers of the cost model.
+
+### Three passes on the host (after the CPU default)
+
+On the host the generated kernel now takes the two inner axes of a volume a
+plane at a time (`pass_planes` in `runtime/cuda/lines/lines.cuh`): a plane is
+zero-filled, transformed along both axes, multiplied by the function and
+brought back in a buffer of its own, so the volume is crossed three times
+(z in, planes, z back) in place of five. This is the hand trial's schedule
+(`bench/panels/panel.cpp`, after Anderson, Tamir et al., Algorithm 1), now
+written by `mri-emit-lines`; the card keeps its five passes.
+
+| 3-D Toeplitz normal, cloud CPU, 4 threads | sets | five passes | three passes |
+| --- | --- | --- | --- |
+| 4 coils, 96^3, through `mr.Sense(...).N` | 115 ms | 70 ms | 43 ms |
+| 4 coils, 64^3 | 25 ms | 24 ms | 12 ms |
+| 8 coils, 160^3 (kernel alone) | 1758 ms | 769 ms | 459 ms |
+
+### A matrix in the middle on the host
+
+`pass_planes` also holds the planes of every coefficient together and applies
+the packed matrix between their transforms. Measured through
+`mr.Sense(..., basis=, toeplitz="lines").N` (cloud CPU, 4 threads, 4 coils,
+4 coefficients): 96^3 404 ms against 1023 ms for the sets; 64^3 164 against
+274 (real basis) and 130 against 318 (complex); the two agree to 3e-7.
+It is not the default yet: with it as default 7 tests fail because the
+catalog has no zero-filled form for coil slabs of one, sets of maps and slice
+phases with a basis. Those forms come first, then the default.
+
+### The readout rule
+
+`rules::readout` (runtime/common/rules.h; `_rules.readout`, `_rules.decouple`
+in Python): along an axis that a transform mixes and that every factor after
+it treats alike (a mask given with size one along the readout), the transform
+moves to the data, `to_data(y)`, and the reduced operator no longer mixes the
+axis: `separable` then says the reconstruction is one independent problem for
+each place along the readout (Anderson, Tamir et al., arXiv 1809.04195). To
+read this, a weight's label is now `same` along the axes it was given with
+size one, also where the kernel had it expanded.
+
+Nothing applies the rule by itself yet, because with the present kernels the
+reduced operator is slower: 8 coils, 96 x 96 x 128, normal operator 28 ms
+whole against 183 ms reduced (the transform along two inner axes is strided),
+and with the readout leading 51 against 55 ms (no fused form). The gain the
+paper reports comes from the schedule, not the operator: each place along the
+readout solved as its own 2-D problem on one core, the whole solve inside the
+cache. That needs the solver's loop inside the piece, which is the next
+section.
+
+## Firm goals added on 2026-12-23 (Matteo)
+
+"of course the compiler shall be able to fuse the bloch model together with
+other operators, and also fuse with optimizer - IMO that is where it would
+clearly outperform existing high performance libraries", and "if a custom
+torch operator is set in between, it should fuse before and after".
+
+### A torch operator in the middle (holds today)
+
+Checked and now tested (`test_a_torch_operator_in_the_middle_leaves_both_sides_fused`,
+`..._keeps_the_toeplitz_normal_between_its_sides`): the factors before and
+after a `TorchOp` are each one kernel, forward and adjoint, and in the normal
+operator everything between the function and its adjoint is the one kernel
+`E.N` is by itself (the Toeplitz function for a NUFFT, never the gridding).
+The limit that remains is not the function's: a side that is not a catalog
+form as a whole, such as `Diagonal @ Diagonal`, runs as the largest catalog
+pieces. The catalog of passes removes it and therefore moves up, to directly
+after the model and solver interfaces below.
+
+### Signal models and solver steps as parts of passes
+
+Both are the same step for the compiler: something per voxel that joins a
+pass which is already there.
+
+| What | Where it joins | Kernels it adds |
+| --- | --- | --- |
+| model Jacobian `J` (per voxel, parameters to contrasts) | the first load: the loaded value is `J p` in place of the image | one load functor per model, not per product |
+| `J^H` | the last store | one store functor per model |
+| CG / FISTA / ADMM update (`x += a p`, `r -= a q`, threshold) | the last store of `A^H A p`, which already writes every voxel | one store functor per update |
+| dot products (`p^H A^H A p`, `r^H r`) | the same store, summed per block or thread and reduced at the end | none (a flag on the store) |
+| the next direction `p = r + b p` | the first load of the next application | one load functor |
+
+The number of kernels stays a sum, not a product, because the passes are
+templates over their load, middle and store (lines.cuh): a model or an update
+is one functor, and the catalog of passes holds passes and functors apart
+(pass kinds x functors written once, joined when the library is built for the
+combinations in use, or at load by a table of entry points for the host).
+Today the models with `J^H E^H E J` in one kernel are fixed catalog forms,
+and the solver's updates are passes of their own.
+
+Order by estimated gain (bytes moved per iteration, 3-D, card):
+
+1. Solver updates and dot products in the last store. A CG iteration on a
+   volume moves the image about 10 times outside the operator (two updates,
+   two dot products, the new direction) against 5 passes inside; fusing
+   leaves the operator's passes alone. Largest gain for Cartesian and
+   Toeplitz normals, where the operator is cheap; this is also what makes the
+   readout rule pay (the whole solve of one 2-D problem in cache).
+2. Catalog of passes (any run of pointwise factors, with a model or a user's
+   weights, is one kernel).
+3. Model Jacobians in load and store, generalising the fixed forms.
+
+Interfaces to agree: with the models thread, a per-voxel functor
+(`load(g)`, `store(g, v)` over parameter maps, with the Jacobian's columns)
+emitted from the model's own code; with the solver thread, the updates as
+store functors and the scalars returned by the kernel, so its loops call one
+entry point per iteration.
+
+### Labels beyond Liberman and Poser
+
+Matteo asked whether newer representations than fully connected, shared and
+independent help. Present labels: same, each, mixes, resizes, unknown. Three
+more are foreseen, each added only when a rule reads it:
+
+| Label | Operators | What a rule gains |
+| --- | --- | --- |
+| neighbours (reach r) | finite differences, wavelets, convolutions | pieces with an overlap of r instead of the whole axis |
+| in sequence | Bloch / EPG along the echo train | order fixed along the axis, voxels in parallel: the model as a load functor |
+| scattered | gridding and interpolation | the trajectory decides; pieces only after sorting into bins |
+
+A weight is also marked as changing at each iteration (a Jacobian) for the
+cost model. For the transform passes themselves, Monarch matrices (Dao et
+al., arXiv 2204.00595: products of block-diagonal matrices and permutations)
+describe exactly what a pass along one axis is, a block-diagonal factor
+between two permutations, so a schedule of passes could be written and
+compared as such a product; to be read before the catalog of passes is laid
+out.
+
+### One construct for "a step that carries a state"? (to weigh)
+
+Raised after Matteo asked about recurrent networks: an echo train (state =
+the magnetisation of a voxel, step = one pulse and its relaxation) and a
+solver (state = x, r, p, step = one iteration) are both a step applied again
+and again to a state. As one construct, fusing the optimizer is merging the
+end of one step with the start of the next, and fusing the model is merging
+a per-voxel recurrence into a neighbouring pass.
+
+First reading, to be settled with the solver and models threads: the two
+differ in the one property the rules read. The train's state is per voxel
+(`in sequence` along the train, `each` along space), so the whole recurrence
+fits inside one load or store functor. A solver's state is the whole image
+and its step contains passes that mix axes, so only the step's ends can join
+a pass. One description of the step (state, body, how many times) is worth
+having for both, since unrolled networks and autograd through iterations
+need it too; the fusion rules stay two, chosen by the labels of the state.
+
+### Priors, and physics that is not local (Matteo, 2026-12-23)
+
+"but don't we want to fuse priors as well? and these could be non local,
+right? also some physical effects (eg susceptibility, off resonance) have
+nonlocal effects". The fusion goal is therefore models, solver steps and
+priors. By what the labels say along space:
+
+| Prior or effect | Labels | How it fuses |
+| --- | --- | --- |
+| pointwise proximal step (soft threshold, projections, joint threshold across coefficients) | each | joins the solver update in the last store; first in the order |
+| TV, wavelets, small convolutions | neighbours (reach r) | pieces with an overlap of r; inside a piece, part of the pass |
+| locally low rank | blocks | block by block: the block's small matrix is formed, thresholded and applied in the piece |
+| global low rank | mixes, but through a small matrix | the Gram matrix accumulated in one pass (a sum, like a dot product), the small factor applied in the next load |
+| non-local means, attention | connections chosen by the data | fuse only at their edges; one more label, added when a rule needs it |
+| susceptibility (dipole convolution) | transform, multiply, transform back | the same shape as the Toeplitz normal: the present rules take it |
+| off-resonance, T2* along the readout | segments | the shared coil loop (`mr.Segmented`), as today |
+
+Checked: the line rules read `FFT.H @ Diagonal(dipole) @ FFT` on a 3-D grid
+as a transform and its adjoint around a middle, so nothing in them is tied to
+an MRI encoding. It still runs as 3 kernels today, because the catalog holds
+that product only with a complex kernel (`mr.Convolve`), not with real
+weights: one more case for the catalog of passes. No susceptibility
+operator is asked for now.
+
+### Memory decides for a subspace in 3-D (Matteo, 2026-12-23)
+
+"double grid means we store volumes 8 times larger ... using cosets was the
+only way to make subspace toeplitz feasible in 3D". Hard requirement: the
+memory-tight sets, their function streamed from page-locked host memory a
+set at a time (`_SetWalk`), stay available and are what runs when the shared
+schedule does not fit the budget with its headroom.
+
+What the shared schedule holds, as the code stands (n^3 image of I bytes,
+rank K, K(K+1)/2 = E entries in the packed function):
+
+| | function on the device | intermediates for one coil |
+| --- | --- | --- |
+| sets, streamed | 2 sets of E n^3 values (two slots) | K images |
+| shared schedule on a card | all of it: 8 E n^3 values | K (2 I + 4 I): the volumes after the passes along z and y |
+| shared schedule on the host | all of it | K 2 I, and a plane for each thread |
+
+At 256^3 and rank 4 the function is 5.0 GiB as float32 (2.5 GiB as
+bfloat16) and the card's intermediates 3 GiB: it cannot run on an 8 GB card,
+and does not: on a card the generated kernels are opt-in, and the default is
+the pair kernels where they fit half the budget, else the sets, streamed.
+On the host the shared schedule is the default only without a basis.
+
+A schedule in between, as a rule (not written yet): the zero-filled
+transform along the outermost axis split by parity, which is two transforms
+at the image's length, of the image and of the image under a ramp; the inner
+axes keep their shared passes. One split halves the function and the
+intermediates held at once, two splits quarter them, three are the sets.
+The number of splits is then the cost model's choice of memory against
+passes, and the function of the part not in use can be streamed as the sets
+are.
+
+## Memory first (Matteo, 2026-12-23)
+
+"My point is that compiler must be able to optimize these things ... 0.2GB is
+super comfortable pretty much everywhere whereas a few gigs is not
+guaranteed", and: "the handmade bartorch version was exactly driven by these
+principles". The generated kernels were developed against time alone. That
+was wrong, and this section replaces "fallback" above: the small footprint is
+the starting point, and memory is spent only where it is free and buys time.
+
+### What bartorch does, and what each choice saves
+
+Read again in `src/csrc/substitute/nufft_finufft.c`, `ops/paired.cu`,
+`ops/paired_rank.cu`, `ops/octet.cu` (bartorch f1f90a5). n^3 image, rank K,
+E = K(K+1)/2.
+
+| Choice in bartorch | Where | What it saves |
+| --- | --- | --- |
+| eight sets at the image's size in place of the doubled grid | `coset_shift`, `coset_normal` | intermediates of 1 image a coefficient in place of 8 |
+| upper triangle of the function only | `upper_triag`, `md_tenmul_upper_triag2` | E entries in place of K^2 (10 for 16 at rank 4) |
+| real function for a real basis | `conf.real`, `psf_size` | half |
+| bfloat16 where sets are paired | `to_bf16`, converted in place and the copy shrunk | half again, on the host too |
+| the function stays in page-locked host memory; a unit at a time crosses into a slot | `psf_host`, `open_slots`, `issue_coset`, `fetch_coset` | on the card 1/8 (sets) or 1/4 (pairs) of the function, in two slots so the next crosses while this one is convolved |
+| only the places the samples reach | `compress_psf`, `spread_mask` | 14 to 87 % of the function for spokes |
+| the unit is a pair of sets that differ along x | `paired.cu`: z and y at length n shared, x for each set | 20 passes for 48 with intermediates still at the image's size: speed without leaving the small footprint |
+| coil slab at a time, maps made per slab | `fetch_slab`, `sense.c` | the maps of the slab in use only |
+| one transform to an execute on a card | `fi_side.ntrans` | cuFINUFFT's working set flat |
+| all eight on the card (octet) | `exact_octet`, only for one coefficient, a real function kept whole | nothing: the one place it spends memory, where the function is small |
+
+So bartorch's subspace schedule already is the "parity split": two axes by
+parity (four units), the third shared inside the kernel, the function in
+bfloat16 streamed a unit at a time. At 256^3 and rank 4 it holds about 1.6
+GiB on the card (two slots of 10 x 2 x 256^3 bfloat16 values, 640 MiB each,
+and two volumes a coefficient); every set at once holds 5 GiB of function
+and 3 GiB of volumes.
+
+### Where mrlang stands against that
+
+| | mrlang today |
+| --- | --- |
+| sets, triangle, real, bfloat16 (`low_memory`), reach, coil kernels | ported |
+| function streamed a set at a time, two slots (`_SetWalk`) | ported, with the plain set kernels (cuFFT between passes) |
+| pair kernels (`_paired.Pairs`) | ported, but the port keeps all eight sets on the card: bartorch's slots and bfloat16-by-default were left out. A regression against bartorch, to be closed first. |
+| generated line kernels | every set at once only; never the default on a card |
+
+### What follows
+
+1. Acceptance rule, in code (`_cost.accepted`, `_cost.shared`,
+   `_cost.streamed`; tests at rank 4 for 192^3 and 256^3 and under a budget
+   set by hand): a generated schedule is a default only where it holds no
+   more than bartorch's schedule for the same problem, or the extra is free
+   within the budget. The CPU default now asks it.
+2. Pair kernels streamed as in bartorch: units of two sets in bfloat16
+   through `_SetWalk`'s slots.
+3. The generated low-memory schedule: `mri-emit-lines` for a unit (ramps
+   along the split axes in load and store, zero-fill along the shared ones),
+   so the fused passes exist at every number of splits, 0 to 3, with the
+   function of the unit streamed. Any rank and size, where the pair kernels
+   have ranks 1 and 4 and three cubic sizes.
+4. The cost model chooses the number of splits: smallest footprint first,
+   more only where it fits the budget and the estimate says it pays.
+5. Every benchmark prints the memory of the whole card beside the time
+   (`bench_lines.py` does from now on).
+
+### The target, measurable (Matteo, 2026-12-23)
+
+"The goal is ultralow memory footprint and ultrahigh Speed, virtually equal
+to the 'infinite Memory' case - that's where advanced device memory
+management is crucial, and our compiler must automatize this for each case
+without the user needing to do so."
+
+Measured as a ratio: every case runs once with its function resident and
+once with a unit at a time on the device (`bench_lines.py`: `sets~` over
+`sets`, `pairs~` over `pairs`), and the report gives the time ratio with the
+memory of the whole card for both. The target is 1.
+
+What makes 1 reachable is that a unit's crossing hides behind the work on
+the unit before it: two slots, the next unit on a second stream, all coils
+applied to a unit once it is there (`_Crossing`, bartorch's `fetch_coset`).
+The cost model has the term (`_cost.hidden`, `_cost.smallest_hidden`): a
+unit's bytes over the host-to-card bandwidth against the compute time of a
+unit; the smallest unit whose crossing is hidden is taken. Both divide by
+the number of units alike, so what decides is the function's size against
+the whole application: 566 MiB of bfloat16 function (192^3, rank 4) crosses
+in about 95 ms at 6 GB/s, hidden behind 8 coils at 60 ms each, not behind
+one coil. Where it is not hidden the remedies are a smaller function (the
+places the samples reach, bfloat16) or keeping the units resident when the
+budget has room; the benchmark's probe replaces the 6 GB/s by a measurement.
+
+### Known methods the memory rules follow
+
+Matteo: "We have decades of compilers, hpc and mri literature at disposal".
+Each rule names the method it follows; a new one is invented only where none
+fits. Cited from memory of the literature, to be checked against the papers
+before any of it is quoted outside this file.
+
+| Rule here | Known method |
+| --- | --- |
+| algorithm (the product) apart from its schedule (passes, units, slabs), the schedule searched with a cost model | Halide (Ragan-Kelley et al., PLDI 2013); TVM's schedules |
+| transforms composed from small rules and chosen by measurement on the machine | FFTW's planner (Frigo and Johnson, 2005); SPIRAL (Pueschel et al., 2005) |
+| the least traffic a schedule can have for a memory of a given size; passes that keep a line's work inside fast memory | red-blue pebble game, I/O bounds for the FFT (Hong and Kung, 1981); cache-oblivious algorithms (Frigo et al., 1999) |
+| which unit to drop from the device when the order of use is known | farthest next use (Belady, 1966): the walk back and forth through the slots is this, for two slots |
+| a unit crossing while another is used; two slots | double buffering, software pipelining of I/O against compute |
+| planes and panels sized to a cache | loop tiling / blocking (Wolf and Lam, 1991); Anderson, Tamir et al. for MRI (arXiv 1809.04195) |
+| per-axis labels deciding what may be cut and fused | Liberman and Poser (2019); the polyhedral model's dependence analysis for the general case |
+| gradients through iterations with bounded memory (later) | checkpointing, revolve (Griewank and Walther, 2000); implicit differentiation for solvers |
+| function small enough to stream: sets, triangle, real, bfloat16, reach | BART's low-memory Toeplitz (nufft.c), bartorch (nufft_finufft.c) |

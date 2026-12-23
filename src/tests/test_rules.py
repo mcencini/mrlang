@@ -133,3 +133,80 @@ def test_the_labels_agree_with_the_slab_planner(coils):
         split = _stream.find_split(op)
         if split is not None and not split.summed:
             assert _rules.separable(op)[0]
+
+
+def _steps(op):
+    """The numbered steps of ``op``'s plan."""
+    lines = [ln.strip() for ln in op.plan().splitlines()]
+    return [ln.split(". ", 1)[1] for ln in lines if ln[:1].isdigit()]
+
+
+def test_a_torch_operator_in_the_middle_leaves_both_sides_fused():
+    """A function of the user's stands between two runs of factors: each
+    run is still one kernel, forward and adjoint, and in the normal
+    operator everything between the function and its adjoint is one."""
+    torch.manual_seed(0)
+    n = 16
+    maps = torch.randn(4, n, n, dtype=torch.complex64)
+    mask = (torch.rand(n, n) > 0.5).float()
+    ramp = torch.exp(1j * torch.linspace(0, 1, n))
+    E = mr.Sense(maps, mask=mask)
+    T = mr.TorchOp(lambda x: x * ramp, (n, n), (n, n))
+    before = mr.Diagonal(torch.rand(n, n))
+    A = E @ T @ before
+
+    forward, adjoint, normal = _steps(A), _steps(A.H), _steps(A.N)
+    assert len(forward) == 3 and forward[1].startswith("TorchOp(")
+    assert forward[2].startswith("Sampling @ FFT @ Coils")
+    assert len(adjoint) == 3 and adjoint[1].startswith("TorchOp.H(")
+    assert adjoint[0].startswith("Coils.H @ FFT.H @ Sampling.H")
+    # one kernel on each side, the function, and one kernel for E^H E:
+    # exactly the kernel E.N is by itself
+    assert len(normal) == 5
+    assert normal[1].startswith("TorchOp(") and normal[3].startswith("TorchOp.H(")
+    assert normal[2] == _steps(E.N)[0]
+
+    x = torch.randn(n, n, dtype=torch.complex64)
+    want = E.H(E(T(before(x))))
+    want = before.H(T.H(want))
+    assert torch.allclose(A.N(x), want, rtol=1e-4, atol=1e-4)
+
+
+def test_a_torch_operator_keeps_the_toeplitz_normal_between_its_sides():
+    torch.manual_seed(0)
+    n = 16
+    maps = torch.randn(4, n, n, dtype=torch.complex64)
+    traj = (torch.rand(600, 2) - 0.5) * n
+    E = mr.Sense(maps, traj=traj)
+    T = mr.TorchOp(lambda x: 2 * x, (n, n), (n, n))
+    normal = _steps((E @ T).N)
+    assert normal[0].startswith("TorchOp(") and normal[-1].startswith("TorchOp.H(")
+    assert len(normal) == 3 and "sum of 4 terms" in normal[1]  # the four sets
+    assert not any("NUFFT" in s for s in normal)  # no gridding: the function
+
+
+def test_the_readout_rule_moves_the_transform_to_the_data():
+    """A mask that is the same along the readout: the transform along it
+    is applied to the data once, and what is left runs in pieces along the
+    readout (Anderson, Tamir et al., arXiv 1809.04195)."""
+    torch.manual_seed(0)
+    nz, ny, nx = 6, 8, 10
+    maps = torch.randn(3, nz, ny, nx, dtype=torch.complex64)
+    mask = (torch.rand(nz, ny, 1) > 0.4).float()  # phase encodes only
+    E = mr.Sense(maps, mask=mask)
+    assert _rules.separable(E) == (True, False, False, False)
+    assert _rules.readout(E)[:3] == (None, None, None)
+    assert _rules.readout(E)[3] is not None
+
+    reduced, to_data, axes = _rules.decouple(E)
+    assert axes == (3,)
+    assert _rules.separable(reduced) == (True, False, False, True)
+    x = torch.randn(nz, ny, nx, dtype=torch.complex64)
+    y = E(x)
+    assert torch.allclose(reduced(x), to_data(y), rtol=1e-4, atol=1e-5)
+    assert torch.allclose(reduced.H(to_data(y)), E.H(y), rtol=1e-4, atol=1e-5)
+    assert torch.allclose(reduced.N(x), E.N(x), rtol=1e-4, atol=1e-5)
+
+    # a mask that varies along every axis: nothing moves
+    full = mr.Sense(maps, mask=(torch.rand(nz, ny, nx) > 0.4).float())
+    assert _rules.decouple(full) is None

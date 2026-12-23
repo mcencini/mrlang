@@ -63,6 +63,12 @@ and to the file stems `build_wheel.py` requires; every platform then builds it.
 has LLVM 18 writes the kernels' CUDA C++ (`--emit`), and `lines-linux`
 compiles it in the manylinux image (`--units`).
 
+Its CPU form, `lines_cpu_<level>` (`--host`), is built for every platform from
+the zero-filled forms alone: on Linux by `lines-host` in the manylinux images,
+on Windows by `modules-windows`, and for
+macOS by the cross build. The Linux and Windows jobs compile the sources the
+`kernels` job wrote.
+
 ## How cross-building works
 
 `mrlang-opt` produces LLVM IR that does not depend on the platform; `clang-18`

@@ -109,15 +109,25 @@ class Pairs(LinearOperator):
     ``sets`` holds the eight sets' functions, ``(8, entries, n, n, n)`` real
     (float32 or bfloat16), in the order of ``NUFFT._toeplitz`` (the last bit
     is x), which is bartorch's: sets ``2k`` and ``2k + 1`` differ along x.
+
+    Given in host memory (page-locked) they stay there, and a pair at a
+    time crosses into one of two slots on the card while the pair before
+    it is convolved: bartorch's ``psf_host`` with ``unit`` 2
+    (src/csrc/substitute/nufft_finufft.c).  The card then holds half of
+    the function at most, a quarter with one stream.  Given on the card
+    they are all resident, which is for a function of a few MiB.
     """
 
     _native = True
     _sets = True
     adjoint = False
 
-    def __init__(self, ishape, sets: torch.Tensor, maps=None, state=None) -> None:
+    def __init__(
+        self, ishape, sets: torch.Tensor, maps=None, state=None, device=None
+    ) -> None:
         self.ishape = self.oshape = tuple(ishape)
         self.sets, self.maps = sets, maps
+        self.device = device if device is not None else sets.device
         n = self.ishape[-1]
         entries = sets.shape[1]
         self.count = (math.isqrt(8 * entries + 1) - 1) // 2
@@ -132,7 +142,7 @@ class Pairs(LinearOperator):
             for i in range(8):  # bartorch_psf_shift: -(bit / 2), x first
                 for axis in range(3):
                     shifts[3 * i + axis] = -0.5 * ((i >> axis) & 1)
-            with torch.cuda.device(sets.device):
+            with torch.cuda.device(self.device):
                 handle = lib.bartorch_paired_create(dims, self.count, 8, shifts)
             if not handle:
                 raise RuntimeError("the pair kernels could not be made on this card")
@@ -145,19 +155,24 @@ class Pairs(LinearOperator):
         return self  # a real symmetric function: self-adjoint
 
     def _around(self, left, right) -> LinearOperator:
+        from ._coils import CoilKernels
         from ._linop import Coils
 
+        # Maps kept as k-space kernels are made a slab at a time; asking for
+        # them whole here would make and keep the bank of all coils.
+        if isinstance(right, CoilKernels):
+            return None
         maps = getattr(right, "weights", None)
         ok = (
             isinstance(right, Coils)
             and maps is not None
             and maps.dtype == torch.complex64
             and maps.dim() == 4
-            and maps.device == self.sets.device
+            and maps.device == self.device
         )
         if not ok:
             return None
-        return Pairs(right.ishape, self.sets, maps, self.state)
+        return Pairs(right.ishape, self.sets, maps, self.state, self.device)
 
     def _name(self) -> str:
         return "Coils.H @ Pairs @ Coils" if self.maps is not None else "Pairs"
@@ -165,11 +180,18 @@ class Pairs(LinearOperator):
     @property
     def _label(self) -> str:
         held = self.sets.numel() * self.sets.element_size() / 2**20
+        kind = str(self.sets.dtype)[6:]
+        if self.sets.device.type == "cpu":
+            where = (
+                f"function of {held:.0f} MiB as {kind} in host memory, a pair "
+                f"of sets ({held / 4:.0f} MiB) at a time on the card"
+            )
+        else:
+            where = f"function of {held:.0f} MiB as {kind} on the card"
         return (
             "bartorch's pair kernels (cuFFTDx): two sets share their transforms "
             "along z and y, 20 passes over a volume for the eight sets; "
-            f"function of {held:.0f} MiB as {str(self.sets.dtype)[6:]} on the card, "
-            "a coil at a time"
+            f"{where}, a coil at a time"
         )
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
@@ -181,6 +203,16 @@ class Pairs(LinearOperator):
         scratch = torch.empty((r, n, n, n), dtype=torch.complex64, device=x.device)
         bf16 = int(self.sets.dtype == torch.bfloat16)
         sets = self.sets
+        if sets.device.type == "cpu":
+            # A pair at a time through the slots; the coils inside, so a
+            # pair crosses once an application.
+            from ._nufft import _Crossing
+
+            units = sets.view(4, 2, *sets.shape[1:])
+            turns = _Crossing(units, x.device, self.state.setdefault("slots_", {}))
+            turns = ((k, unit[0], unit[1]) for k, unit in turns.walk())
+        else:
+            turns = ((k, sets[2 * k], sets[2 * k + 1]) for k in range(4))
         with torch.cuda.device(x.device):
             lib.mrlang_cuda_paired_stream(torch.cuda.current_stream().cuda_stream)
             if self.maps is not None:
@@ -189,9 +221,9 @@ class Pairs(LinearOperator):
                 flat_in = x.reshape(-1, r, n, n, n)
                 flat_out = out.reshape(-1, r, n, n, n)
                 each = [(flat_in[c], flat_out[c], None) for c in range(len(flat_in))]
-            for src, dst, m in each:
-                mp = None if m is None else m.data_ptr()
-                for k in range(4):
+            for k, first, second in turns:
+                for src, dst, m in each:
+                    mp = None if m is None else m.data_ptr()
                     lib.bartorch_paired_in(
                         handle, k, src.data_ptr(), volume, mp, scratch.data_ptr()
                     )
@@ -199,8 +231,8 @@ class Pairs(LinearOperator):
                         handle,
                         k,
                         scratch.data_ptr(),
-                        sets[2 * k].data_ptr(),
-                        sets[2 * k + 1].data_ptr(),
+                        first.data_ptr(),
+                        second.data_ptr(),
                         bf16,
                         None,
                         None,
@@ -285,8 +317,13 @@ class Octet(LinearOperator):
         return self
 
     def _around(self, left, right) -> LinearOperator:
+        from ._coils import CoilKernels
         from ._linop import Coils
 
+        # Maps kept as k-space kernels are made a slab at a time; asking for
+        # them whole here would make and keep the bank of all coils.
+        if isinstance(right, CoilKernels):
+            return None
         maps = getattr(right, "weights", None)
         ok = (
             isinstance(right, Coils)

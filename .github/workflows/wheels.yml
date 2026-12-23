@@ -71,12 +71,20 @@ jobs:
         run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
       - name: Write the line-transform kernels' CUDA C++
         if: matrix.target == 'linux-x86_64'
-        run: python tools/build_lines.py --emit build/lines
+        run: |
+          python tools/build_lines.py --emit build/lines
+          python tools/build_lines.py --emit build/lines-host --host
       - uses: actions/upload-artifact@v4
         if: matrix.target == 'linux-x86_64'
         with:
           name: lines-source
           path: build/lines/*.cu
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'linux-x86_64'
+        with:
+          name: lines-source-host
+          path: build/lines-host/*.cu
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
@@ -158,9 +166,36 @@ jobs:
           path: build/libs
           retention-days: 7
 
+  # The line-transform kernels' CPU libraries on Linux, from the same sources.
+  lines-host:
+    needs: [platforms, kernels]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.linux) }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lines-source-host
+          path: build/lines-host
+      - name: Build lines_cpu_*.so
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tools/build_lines.py --host --units build/lines-host build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lines-host-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
   # The Windows modules, with MSYS2's CLANG64 clang as bartorch's wheels.
   modules-windows:
-    needs: platforms
+    needs: [platforms, kernels]
     if: contains(needs.platforms.outputs.all, 'windows-x86_64')
     runs-on: windows-2025
     steps:
@@ -189,6 +224,15 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_nufft.py build/libs
           python tools/build_modules.py build/libs
+      # The line kernels' sources, written by the compiler on Linux.
+      - uses: actions/download-artifact@v4
+        with:
+          name: lines-source-host
+          path: build/lines-host
+      - name: Build lines_cpu_*.dll
+        shell: bash
+        run: |
+          CXX=clang++ python tools/build_lines.py --host --units build/lines-host build/libs
       - uses: actions/upload-artifact@v4
         with:
           name: modules-windows-x86_64
@@ -196,7 +240,7 @@ jobs:
           retention-days: 7
 
   wheel:
-    needs: [platforms, kernels, modules-linux, lines-linux, modules-windows]
+    needs: [platforms, kernels, modules-linux, lines-linux, lines-host, modules-windows]
     # The Windows job is skipped when only Linux is built.
     if: ${{ !failure() && !cancelled() }}
     strategy:
@@ -263,11 +307,13 @@ jobs:
       - name: Install torch (CPU) and the wheel
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy pytest dist/*.whl
+          pip install dist/*.whl
+      # Before NumPy and pytest are there: the wheel brings all it needs.
       - name: Check the installed libraries
         run: |
           cp tools/check_wheel.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP" && python check_wheel.py
+          pip install numpy pytest
       - name: Tests
         run: |
           # Laid out as in the repository, without the package's sources: some
@@ -293,12 +339,13 @@ jobs:
           pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu \
             --extra-index-url https://pypi.org/simple
-          pip install numpy pytest dist/*.whl
+          pip install dist/*.whl
       - run: |
           if command -v gcc g++ clang; then echo "there is a compiler here"; exit 1; fi
           cp tools/check_wheel.py /tmp/ && mkdir -p /tmp/repo/src
           cp -r src/tests /tmp/repo/src/tests && cp -r runtime third_party tools /tmp/repo/
           cd /tmp && python check_wheel.py
+          pip install numpy pytest
           cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider .
 
   # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
@@ -316,6 +363,7 @@ jobs:
           python tools/build_kernels.py --target macos-arm64 build/libs
           python tools/build_nufft.py --target macos-arm64 build/libs
           python tools/build_modules.py --target macos-arm64 build/libs
+          python tools/build_lines.py --host --target macos-arm64 build/libs
       - run: pip install build wheel
       - run: python tools/build_wheel.py --target macos-arm64 build/libs
       - name: Check that pip brings everything the wheel loads
@@ -348,11 +396,12 @@ jobs:
           path: dist
       # macOS wheels of torch are on PyPI only.
       - name: Install torch and the wheel
-        run: pip install torch numpy pytest dist/*.whl
+        run: pip install torch dist/*.whl
       - name: Check the installed libraries
         run: |
           cp tools/check_wheel.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP" && python check_wheel.py
+          pip install numpy pytest
       - name: Tests
         run: |
           # Laid out as in the repository, without the package's sources: some
