@@ -1903,6 +1903,10 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
         results[how] = E.N(x)
         if how == "pairs":
             assert "pair kernels" in E.N.plan()
+            if coils:
+                # The maps go through the kernels a coil at a time, with a
+                # basis too: no image of all coils before or after.
+                assert "Coils.H @ Pairs @ Coils" in E.N.plan()
     scale = results["sets"].norm()
     assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
     # The function in host memory, a pair of sets at a time on the card
@@ -3281,13 +3285,50 @@ def test_frequency_sets_made_one_at_a_time(shape, rank, complex_basis):
     traj = (torch.rand(*frames, 900, len(shape), generator=g) - 0.5) * size
     w = torch.rand(*frames, 900, generator=g) + 0.5
     x = torch.randn(*lead, *shape, dtype=torch.complex64, generator=g)
-    out = {}
     try:
-        for flag in (False, True):
-            _nufft.BY_SET = flag
-            F = mr.NUFFT(traj, (*lead, *shape), weights=w, basis=basis, toeplitz="sets")
-            out[flag] = F.N(x)
+        _nufft.BY_SET, _nufft.PSF_UPSAMPLING = False, 2.0
+        for how in ("sets", "lines") if len(shape) == 3 else ("sets",):
+            make = lambda how=how: mr.NUFFT(  # noqa: E731
+                traj, (*lead, *shape), weights=w, basis=basis, toeplitz=how
+            )
+            _nufft.BY_SET = False
+            old = make().N(x)
+            _nufft.BY_SET = True
+            # Any number of axes folded: the fine grid halves with each.
+            for folds in range(len(shape) + 1):
+                _nufft.FOLDS = folds
+                F = make()
+                assert rel(F.N(x), old) < 1e-5
+            assert rel(old, F.H(F(x))) < 5e-3
+            # The plan with less upsampling (the CPU's default): the same
+            # operator far within the transform's own tolerance.
+            _nufft.FOLDS, _nufft.PSF_UPSAMPLING = None, 1.25
+            assert rel(make().N(x), old) < 2e-4
+            _nufft.PSF_UPSAMPLING = 2.0
     finally:
-        _nufft.BY_SET = True
-    assert rel(out[True], out[False]) < 1e-5
-    assert rel(out[True], F.H(F(x))) < 5e-3
+        _nufft.BY_SET, _nufft.FOLDS = True, None
+
+
+def test_function_at_the_operators_tolerance_leaves_the_reconstruction():
+    """bartorch makes the function at the operator's own tolerance and
+    upsampling (psf_conf): the reconstruction is as far from an all-tight
+    one as with a tight function, since A^H y is made at that tolerance."""
+    from mrlang import _nufft
+
+    g = torch.Generator().manual_seed(11)
+    n, rank = 24, 3
+    basis = torch.randn(rank, 6, generator=g)
+    traj = (torch.rand(6, 2500, 3, generator=g) - 0.5) * n
+    maps = torch.randn(3, n, n, n, dtype=torch.complex64, generator=g)
+    truth = torch.randn(rank, n, n, n, dtype=torch.complex64, generator=g)
+
+    def solve(function, tolerance):
+        _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = function
+        E = mr.Sense(maps, traj=traj.clone(), basis=basis, tolerance=tolerance)
+        y = mr.Sense(maps, traj=traj, basis=basis, tolerance=1e-6)(truth)
+        return mr.cg(E.N, E.H(y), iters=10)
+
+    exact = solve((1e-6, 2.0), 1e-6)
+    tight = solve((1e-6, 2.0), 1e-3)
+    default = solve((None, None), 1e-3)
+    assert rel(default, exact) < 1.5 * rel(tight, exact) + 1e-3

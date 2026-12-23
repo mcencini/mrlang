@@ -168,6 +168,9 @@ def main() -> None:
         "at this one length (lines_dx<length>_cuda.so; zero-filled forms only)",
     )
     parser.add_argument("--symbols", default="", help="only these kernels (commas)")
+    parser.add_argument(
+        "--having", default="", help="with --dx: only forms with these texts (commas)"
+    )
     args = parser.parse_args()
     if args.emit:
         args.emit.mkdir(parents=True, exist_ok=True)
@@ -194,6 +197,8 @@ def main() -> None:
             if args.units
             else emitted(work, only, set(filter(None, args.symbols.split(","))))
         )
+        for text in filter(None, args.having.split(",")):
+            units = [u for u in units if text in u.read_text()]
         if not units:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")

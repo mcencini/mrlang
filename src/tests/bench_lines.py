@@ -51,6 +51,11 @@ parser.add_argument(
 parser.add_argument("--only", type=int, nargs=3, help="one size")
 parser.add_argument("--rank", type=int, default=0, help="a real subspace basis")
 parser.add_argument(
+    "--budget",
+    default=os.environ.get("MRLANG_BUDGET", ""),
+    help="memory the planner may use, e.g. 8G: a small card on a large one",
+)
+parser.add_argument(
     "--variants",
     default="",
     help="only these (commas); one a process gives a high-water mark that is its own",
@@ -60,6 +65,10 @@ parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
 parser.add_argument("--child", type=int, nargs=3, help=argparse.SUPPRESS)
 args = parser.parse_args()
+if args.budget:
+    # Kept for the whole run: every plan is made as on a card of this size.
+    _budget = mr.memory(budget=args.budget)
+    _budget.__enter__()
 if args.coils is None:
     args.coils = 2 if args.large else 4
 
@@ -225,11 +234,13 @@ for shape in sizes:
             # Two marks: making the operator (the function from the
             # samples, cuFINUFFT's plans), and applying it once that is
             # over and PyTorch's cache has been handed back.
+            began = time.perf_counter()
             with HighWater() as made:
                 N = E.N
                 _runtime.LINE_CALLS.update(fused=0, plain=0)
                 answers[how] = N(x)
                 settle()
+            took = time.perf_counter() - began
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             with HighWater() as water:
@@ -244,6 +255,7 @@ for shape in sizes:
             rows[how]["card_MiB"] = card_used()
             rows[how]["high_water_MiB"] = water.MiB
             rows[how]["made_MiB"] = made.MiB
+            rows[how]["made_s"] = took
             rows[how]["resident_MiB"] = water.base
             rows[how]["plan"] = first
             if how == "lines":
@@ -358,7 +370,8 @@ for shape in sizes:
         if device.type == "cuda" and "high_water_MiB" in row:
             mem += (
                 f" (card: {row['resident_MiB']:.0f} MiB held before an application,"
-                f" +{row['high_water_MiB']:.0f} during; +{row['made_MiB']:.0f} while made)"
+                f" +{row['high_water_MiB']:.0f} during; +{row['made_MiB']:.0f} while made,"
+                f" in {row['made_s']:.1f} s)"
             )
         elif "card_MiB" in row:
             where = "card" if device.type == "cuda" else "process peak"
