@@ -533,6 +533,33 @@ def line_length(need: int) -> int:
     return min(fits, default=0)
 
 
+#: How often a line kernel ran, and how often it handed over to the plain
+#: kernel instead (a length it does not take, a launch the card refused).
+LINE_CALLS = {"fused": 0, "plain": 0}
+
+
+def tune_lines(**settings: int) -> dict[str, int]:
+    """Set what a card may want different in the line kernels, without a
+    rebuild, and return what was there: ``threads`` to a block (a multiple
+    of 32), ``strided`` and ``inner``, the lines to a block along outer axes
+    and along the innermost one (0 for the default, else 1 to 16), and
+    ``bare``, the passes without their transforms (wrong answers; for timing
+    the loads and stores alone)."""
+    lib = lines()
+    if lib is None:
+        raise RuntimeError("no line kernels here (lines_cuda.so)")
+    lib.mrlang_lines_tune.restype = ctypes.c_int
+    was = {}
+    for i, name in enumerate(("threads", "strided", "inner", "bare")):
+        if name in settings:
+            was[name] = lib.mrlang_lines_tune(i, int(settings.pop(name)))
+            if was[name] < 0:
+                raise ValueError(f"line kernels do not take this {name}")
+    if settings:
+        raise TypeError(f"unknown settings: {sorted(settings)}")
+    return was
+
+
 def _line_kernel(text: str, plain):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
@@ -550,7 +577,9 @@ def _line_kernel(text: str, plain):
         # 1: a length the transform does not take; 4: a launch the card
         # refused.  Nothing but scratch was written: the plain kernel runs.
         if code in (1, 4) and plain is not None:
+            LINE_CALLS["plain"] += 1
             return plain(*args)
+        LINE_CALLS["fused"] += 1
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
 

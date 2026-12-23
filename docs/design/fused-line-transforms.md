@@ -185,3 +185,37 @@ as `m q + r` with `q` bit-reversed. Checked on the host for 5, 9, 15 and 25.
 For a zero-filled length that is free to choose, `_runtime.line_length`
 prefers 2^k or 3 2^k when one lies within an eighth above what is needed.
 Speed of the odd stage on a card is not measured.
+
+## The transform inside, second version (23 December 2026)
+
+Compared with `octet.cu`, the generated kernel runs the same five passes
+over the same volumes (z in with the map, y in, x there-multiply-back, y
+out, z out with the conjugate map), so what remains between them is the
+transform of a tile. cuFFTDx keeps a thread's values in registers through
+several stages; the first version here went through shared memory at every
+stage, with a synchronisation after each and two divisions per value. Now:
+
+- the last three or four radix-2 steps run on runs of 8 or 16 neighbours in
+  one thread's registers (`local<S>`), read once and written once, and the
+  steps before them two at a time through shared memory (`shared4`): a line
+  of 384 takes 3 synchronised passes where it took 5, of 512 also 3;
+- a zero-filled line is loaded only as far as it is filled and the first
+  stage does not read the rest; a line that is cropped afterwards is not
+  written beyond the crop by the last stage;
+- no division where the tile is a power of two, and none by the length in
+  the innermost pass;
+- one copy of the transform per unit (`MRLANG_ONCE`), so the library is
+  8.3 MiB for 176 kernels.
+
+`tests/test_frontend.py::test_line_transform_against_numpy` checks it at
+every length class up to 768, with lines filled and wanted in part.
+
+What a card may want different is set at run time (`_runtime.tune_lines`):
+threads to a block, lines to a block along outer axes and along the
+innermost one, and `bare`, the passes without their transforms, to time
+loads and stores alone. `tests/bench_lines.py` is the one script for the
+card: correctness, then sets, pairs, octet, lines and bare at 64^3 to 192^3
+with peak memory, and with `--sweep` the block shapes. No cuFFTDx variant of
+the generated kernels was built: the octet kernel is that already (same
+passes, same length), so `lines - bare` against `octet - bare` separates
+the transform from the schedule.

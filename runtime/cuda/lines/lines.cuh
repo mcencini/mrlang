@@ -79,6 +79,26 @@ inline unsigned tile_of(unsigned P)
 
 inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T + 2); }
 
+/* What a card may want different, set without a rebuild
+ * (mrlang_lines_tune): threads to a block, lines to a block in the passes
+ * along outer axes and in the innermost one (0: tile_of), and `bare`, the
+ * passes without their transforms, which gives wrong answers and is for
+ * timing what the loads and stores alone cost. */
+struct Tune {
+
+	unsigned threads;
+	unsigned strided;
+	unsigned inner;
+	unsigned bare;
+};
+
+Tune& tune(void);
+
+inline unsigned tile_for(unsigned P, unsigned asked)
+{
+	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : tile_of(P);
+}
+
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
  * nx; a line's elements are S apart and a block's row (by) is O from the
  * next, in what is read and in what is written; `n_in` elements of a line
@@ -147,22 +167,40 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 	const size_t in = x0 + by * m.O_in;
 	const size_t out = x0 + by * m.O_out;
 
-	for (unsigned k = tid; k < l.P * T; k += nthreads) {
+	/* Only as far as the line is filled: the transform does not read the
+	 * rest (octet.cu loads `n_in` too, and zeroes in registers). */
+	const unsigned filled = (m.n_in < l.P) ? m.n_in : l.P;
 
-		const unsigned c = k % T, j = k / T;
-		tile[(size_t)j * Q + c] = ((j < m.n_in) && (x0 + c < m.nx)) ? op.load(in + (size_t)j * m.S_in + c) : czero();
+	for (unsigned k = tid; k < filled * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+		tile[(size_t)j * Q + c] = (x0 + c < m.nx) ? op.load(in + (size_t)j * m.S_in + c) : czero();
 	}
 
 	MRLANG_SYNC();
 
-	if (fwd)
-		forward(tile, Q, T, l, smem, tid, nthreads);
-	else
-		inverse(tile, Q, T, l, smem, tid, nthreads);
+	if (fwd) {
+
+		forward(tile, Q, T, l, smem, filled, tid, nthreads);
+
+	} else {
+
+		for (unsigned k = tid; k < (l.P - filled) * T; k += nthreads) {
+
+			unsigned c, j;
+			split(k, T, &c, &j);
+			tile[(size_t)(filled + j) * Q + c] = czero();
+		}
+
+		MRLANG_SYNC();
+		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
+	}
 
 	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
 
-		const unsigned c = k % T, j = k / T;
+		unsigned c, j;
+		split(k, T, &c, &j);
 
 		if (x0 + c < m.nx)
 			op.store(out + (size_t)j * m.S_out + c, tile[(size_t)j * Q + c]);
@@ -181,34 +219,46 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, Length l, const 
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, P, tid, nthreads);
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
+	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
-		const unsigned c = k / P, j = k % P;
+	/* A line at a time, its neighbours in memory to neighbouring threads,
+	 * and no division by a length that is not a power of two. */
+	for (unsigned c = 0; c < T; c++) {
+
 		const size_t row = bx * T + c;
-		tile[(size_t)j * Q + c] = ((j < nx) && (row < rows)) ? B[row * nx + j] : czero();
+		const bool live = row < rows;
+
+		for (unsigned j = tid; j < filled; j += nthreads)
+			tile[(size_t)j * Q + c] = live ? B[row * nx + j] : czero();
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, tid, nthreads);
+	forward(tile, Q, T, l, smem, filled, tid, nthreads);
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
+	for (unsigned c = 0; c < T; c++) {
 
-		const unsigned c = k / P, e = k % P;
 		const size_t row = bx * T + c;
 
-		if (row < rows)
-			tile[(size_t)e * Q + c] = op.mid(natural(outer, row) * P + place(l, e, outer.centred), tile[(size_t)e * Q + c]);
+		if (row >= rows)
+			break;
+
+		const size_t g0 = natural(outer, row) * P;
+
+		for (unsigned e = tid; e < P; e += nthreads)
+			tile[(size_t)e * Q + c] = op.mid(g0 + place(l, e, outer.centred), tile[(size_t)e * Q + c]);
 	}
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, tid, nthreads);
+	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
 
-	for (unsigned k = tid; k < (unsigned)nx * T; k += nthreads) {
+	for (unsigned c = 0; c < T; c++) {
 
-		const unsigned c = k / (unsigned)nx, j = k % (unsigned)nx;
 		const size_t row = bx * T + c;
 
-		if (row < rows)
+		if (row >= rows)
+			break;
+
+		for (unsigned j = tid; j < filled; j += nthreads)
 			B[row * nx + j] = tile[(size_t)j * Q + c];
 	}
 }
@@ -228,14 +278,14 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, P, tid, nthreads);
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
+	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
-		const unsigned c = k / P, j = k % P;
-		tile[(size_t)j * Q + c] = (j < nx) ? B[c * apart + row * nx + j] : czero();
-	}
+	for (unsigned c = 0; c < T; c++)
+		for (unsigned j = tid; j < filled; j += nthreads)
+			tile[(size_t)j * Q + c] = B[c * apart + row * nx + j];
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, tid, nthreads);
+	forward(tile, Q, T, l, smem, filled, tid, nthreads);
 
 	const size_t g0 = natural(outer, row) * P;
 
@@ -253,13 +303,11 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	}
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, tid, nthreads);
+	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
 
-	for (unsigned k = tid; k < (unsigned)nx * T; k += nthreads) {
-
-		const unsigned c = k / (unsigned)nx, j = k % (unsigned)nx;
-		B[c * apart + row * nx + j] = tile[(size_t)j * Q + c];
-	}
+	for (unsigned c = 0; c < T; c++)
+		for (unsigned j = tid; j < filled; j += nthreads)
+			B[c * apart + row * nx + j] = tile[(size_t)j * Q + c];
 }
 
 /* A straight copy between two passes. */
@@ -273,8 +321,6 @@ struct Plain {
 };
 
 #ifdef __CUDACC__
-
-#define MRLANG_LINES_THREADS 256
 
 template <class Op>
 __global__ void strided_kernel(Geom m, Length l, const cplx* table, Op op, int fwd, unsigned T)
@@ -311,34 +357,39 @@ __global__ void each_kernel(size_t count, Op op)
 template <class Op>
 bool pass_each(size_t count, Op op, cudaStream_t stream)
 {
-	each_kernel<Op><<<(unsigned)((count + MRLANG_LINES_THREADS - 1) / MRLANG_LINES_THREADS), MRLANG_LINES_THREADS, 0, stream>>>(count, op);
+	const unsigned threads = tune().threads;
+
+	each_kernel<Op><<<(unsigned)((count + threads - 1) / threads), threads, 0, stream>>>(count, op);
 	return true;
 }
 
 template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = tile_for(l.P, tune().strided);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
 		return false;
 
+	l.bare = tune().bare;
+
 	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-	strided_kernel<Op><<<grid, MRLANG_LINES_THREADS, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
+	strided_kernel<Op><<<grid, tune().threads, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
 	return true;
 }
 
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = tile_for(l.P, tune().inner);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
 		return false;
 
-	inner_kernel<Op><<<(unsigned)((rows + T - 1) / T), MRLANG_LINES_THREADS, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
+	l.bare = tune().bare;
+	inner_kernel<Op><<<(unsigned)((rows + T - 1) / T), tune().threads, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
 	return true;
 }
 
@@ -350,7 +401,8 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	if ((nullptr == table) || (count > MRLANG_LINES_MOST) || (shared_of(l.P, count) > MRLANG_LINES_SHARED))
 		return false;
 
-	mixed_kernel<Op><<<(unsigned)rows, MRLANG_LINES_THREADS, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+	l.bare = tune().bare;
+	mixed_kernel<Op><<<(unsigned)rows, tune().threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
 	return true;
 }
 
@@ -431,6 +483,12 @@ inline void* scratch(int slot, size_t bytes)
 }
 
 inline cudaStream_t stream(void) { return nullptr; }
+
+inline Tune& tune(void)
+{
+	static Tune t = { 1, 0, 0, 0 };
+	return t;
+}
 
 #endif
 

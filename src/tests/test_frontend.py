@@ -1988,6 +1988,52 @@ def _host_line_kernel(op, tmp_path):
     return ctypes.CDLL(str(lib)).k, weights
 
 
+@pytest.mark.parametrize("lines", [1, 3, 4, 16])
+def test_line_transform_against_numpy(lines, tmp_path):
+    """The kernels' own transform at the lengths a card runs, also where a
+    line is filled or wanted only in part (zero-filled, cropped)."""
+    import ctypes
+    import pathlib
+    import shutil
+    import subprocess
+
+    import numpy as np
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    cxx = shutil.which("c++") or shutil.which("g++")
+    if cxx is None:
+        pytest.skip("needs c++")
+    source = root / "runtime" / "cuda" / "lines"
+    lib = tmp_path / "t.so"
+    flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{source}", "-x", "c++"]
+    driver = pathlib.Path(__file__).with_name("line_transform_driver.cpp")
+    subprocess.run(
+        [cxx, *flags, str(driver), str(source / "support.cu"), "-o", str(lib)],
+        check=True,
+    )
+    lib = ctypes.CDLL(str(lib))
+    rng = np.random.default_rng(3)
+    lengths = [4, 8, 16, 32, 64, 128, 256, 512, 12, 24, 48, 96, 192, 384, 768]
+    lengths += [20, 40, 80, 160, 36, 72, 60, 100, 200, 400]
+    for P in lengths:
+        order = np.empty(P, np.uint32)
+        assert lib.mrlang_test_order(P, order.ctypes) == 0
+        assert sorted(order) == list(range(P))
+        for part in sorted({P, P // 2 + 1, P // 2, P // 4 + 1, 1}):
+            x = rng.standard_normal((lines, P)) + 1j * rng.standard_normal((lines, P))
+            x = x.astype(np.complex64)
+            x[:, part:] = 0
+            y = x.copy()
+            assert lib.mrlang_test_transform(P, lines, part, 1, y.ctypes) == 0
+            want = np.fft.fft(x.astype(np.complex128), axis=1)[:, order]
+            assert np.abs(y - want).max() < 2e-4 * np.abs(want).max(), (P, part)
+            z = np.ascontiguousarray(want, dtype=np.complex64)
+            assert lib.mrlang_test_transform(P, lines, part, 0, z.ctypes) == 0
+            back = P * x.astype(np.complex128)
+            err = np.abs(z[:, :part] - back[:, :part]).max()
+            assert err < 2e-4 * np.abs(back).max(), (P, part)
+
+
 #: Lengths the line transform takes, 2^k and 3 2^k, of both kinds.
 _LONG = {(8, 10, 12): (16, 24, 32), (10, 12): (24, 32)}
 

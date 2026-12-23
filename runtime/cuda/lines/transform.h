@@ -28,7 +28,11 @@
 #define MRLANG_DEVICE __device__ inline
 #define MRLANG_BOTH __host__ __device__ inline
 #define MRLANG_SYNC() __syncthreads()
+/* One copy to a unit and not one to every kernel in it: the transform is
+ * most of a kernel's code. */
+#define MRLANG_ONCE static __device__ __noinline__
 #else
+#define MRLANG_ONCE inline
 #define MRLANG_DEVICE inline
 #define MRLANG_BOTH inline
 #define MRLANG_SYNC() ((void)0)
@@ -57,6 +61,7 @@ struct Length {
 	unsigned P;
 	unsigned log2;
 	unsigned odd;
+	unsigned bare;	/* timing only: the passes without their transforms */
 };
 
 /* Whether a length is one the transform takes, and its parts. */
@@ -76,6 +81,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	l->P = P;
 	l->log2 = log2;
 	l->odd = rest;
+	l->bare = 0;
 	return true;
 }
 
@@ -99,117 +105,229 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 	return l.odd * reversed(e % N, l.log2) + e / N;
 }
 
-/* One stage over the whole tile, by its radix.  `h` is the half span of the
- * stage's first radix-2 step: stage<2> is the butterfly over (i, i + h) with
- * w_(2h)^pos; stage<4> is that one and the next (half span h / 2) in a
- * single pass over (i, i + h/2, i + h, i + 3h/2), the same arithmetic in the
- * same order, so the frequencies come out where the radix-2 stages put them. */
-template <unsigned Radix> struct stage;
+/* k = m * T + c, without a division where T is a power of two (the tiles
+ * of 4, 8 and 16; the coefficients of a matrix may be any count). */
+MRLANG_DEVICE unsigned log2_of(unsigned v)
+{
+#ifdef __CUDACC__
+	return 31u - (unsigned)__clz((int)v);
+#else
+	return (unsigned)__builtin_ctz(v);
+#endif
+}
 
-template <> struct stage<2> {
+MRLANG_DEVICE void split(unsigned k, unsigned T, unsigned* c, unsigned* m)
+{
+	if (0 == (T & (T - 1))) {
 
-	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
-	{
-		const unsigned step = P / (2 * h);	/* w_(2h)^pos = tw[pos * step] */
-		const unsigned items = (P / 2) * T;
+		*c = k & (T - 1);
+		*m = k >> log2_of(T);
 
-		for (unsigned k = tid; k < items; k += nthreads) {
+	} else {
 
-			const unsigned c = k % T, m = k / T;
-			const unsigned group = m / h, pos = m % h;
-			const size_t i0 = (size_t)group * 2 * h + pos;
-			cplx* p = tile + c;
-			const cplx a = p[i0 * Q], b = p[(i0 + h) * Q];
-
-			p[i0 * Q] = cadd(a, b);
-			p[(i0 + h) * Q] = cmul(csub(a, b), tw[pos * step]);
-		}
+		*c = k % T;
+		*m = k / T;
 	}
+}
 
-	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
-	{
-		const unsigned step = P / (2 * h);
-		const unsigned items = (P / 2) * T;
-
-		for (unsigned k = tid; k < items; k += nthreads) {
-
-			const unsigned c = k % T, m = k / T;
-			const unsigned group = m / h, pos = m % h;
-			const size_t i0 = (size_t)group * 2 * h + pos;
-			cplx* p = tile + c;
-			const cplx a = p[i0 * Q], b = cmulc(p[(i0 + h) * Q], tw[pos * step]);
-
-			p[i0 * Q] = cadd(a, b);
-			p[(i0 + h) * Q] = csub(a, b);
-		}
-	}
-};
-
-/* (a - b) (-i) and (a - b) i, the quarter turns between the two steps. */
+/* (a - b) (-i) and (a - b) i, the quarter turns between two radix-2 steps. */
 MRLANG_DEVICE cplx cdown(cplx a) { cplx c; c.x = a.y; c.y = -a.x; return c; }
 MRLANG_DEVICE cplx cup(cplx a) { cplx c; c.x = -a.y; c.y = a.x; return c; }
 
-template <> struct stage<4> {
+/* Two radix-2 steps in one pass over the tile, through shared memory: the
+ * butterflies over (i, i + h) with w_(2h)^pos and then those of half span
+ * h / 2, on (i, i + h/2, i + h, i + 3h/2).  h is a power of two.
+ *
+ * `filled`: elements of a line from there on are zero and are not read (a
+ * zero-filled line is loaded only as far as it is filled).  `wanted`: only
+ * elements before it are written (a line cropped afterwards). */
+struct shared4 {
 
-	/* h: half span of the first step (>= 2); quarter = h / 2. */
-	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
+	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
 	{
 		const unsigned q = h / 2;
+		const unsigned lq = log2_of(q);
 		const unsigned step = P / (2 * h);
 		const unsigned items = (P / 4) * T;
 
 		for (unsigned k = tid; k < items; k += nthreads) {
 
-			const unsigned c = k % T, m = k / T;
-			const unsigned group = m / q, pos = m % q;
-			const size_t i0 = (size_t)group * 2 * h + pos;
+			unsigned c, m;
+			split(k, T, &c, &m);
+
+			const unsigned group = m >> lq, pos = m & (q - 1);
+			const unsigned i0 = group * 2 * h + pos;
 			cplx* p = tile + c;
-			const cplx x0 = p[i0 * Q], x1 = p[(i0 + q) * Q], x2 = p[(i0 + h) * Q], x3 = p[(i0 + h + q) * Q];
+			const cplx x0 = (i0 < filled) ? p[(size_t)i0 * Q] : czero();
+			const cplx x1 = (i0 + q < filled) ? p[(size_t)(i0 + q) * Q] : czero();
+			const cplx x2 = (i0 + h < filled) ? p[(size_t)(i0 + h) * Q] : czero();
+			const cplx x3 = (i0 + h + q < filled) ? p[(size_t)(i0 + h + q) * Q] : czero();
 			const cplx w1 = tw[pos * step], w2 = tw[2 * pos * step];
 			const cplx s0 = cadd(x0, x2), s1 = cadd(x1, x3);
 			const cplx d0 = cmul(csub(x0, x2), w1), d1 = cmul(cdown(csub(x1, x3)), w1);
 
-			p[i0 * Q] = cadd(s0, s1);
-			p[(i0 + q) * Q] = cmul(csub(s0, s1), w2);
-			p[(i0 + h) * Q] = cadd(d0, d1);
-			p[(i0 + h + q) * Q] = cmul(csub(d0, d1), w2);
+			p[(size_t)i0 * Q] = cadd(s0, s1);
+			p[(size_t)(i0 + q) * Q] = cmul(csub(s0, s1), w2);
+			p[(size_t)(i0 + h) * Q] = cadd(d0, d1);
+			p[(size_t)(i0 + h + q) * Q] = cmul(csub(d0, d1), w2);
 		}
 	}
 
 	/* h: half span of the second (longer) step undone; the first has h / 2. */
-	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned tid, unsigned nthreads)
+	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned h, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
 	{
 		const unsigned q = h / 2;
+		const unsigned lq = log2_of(q);
 		const unsigned step = P / (2 * h);
 		const unsigned items = (P / 4) * T;
 
 		for (unsigned k = tid; k < items; k += nthreads) {
 
-			const unsigned c = k % T, m = k / T;
-			const unsigned group = m / q, pos = m % q;
-			const size_t i0 = (size_t)group * 2 * h + pos;
+			unsigned c, m;
+			split(k, T, &c, &m);
+
+			const unsigned group = m >> lq, pos = m & (q - 1);
+			const unsigned i0 = group * 2 * h + pos;
+
+			if (i0 >= wanted)
+				continue;
+
 			cplx* p = tile + c;
 			const cplx w1 = tw[pos * step], w2 = tw[2 * pos * step];
-			const cplx y0 = p[i0 * Q], y1 = cmulc(p[(i0 + q) * Q], w2);
-			const cplx y2 = p[(i0 + h) * Q], y3 = cmulc(p[(i0 + h + q) * Q], w2);
+			const cplx y0 = p[(size_t)i0 * Q], y1 = cmulc(p[(size_t)(i0 + q) * Q], w2);
+			const cplx y2 = p[(size_t)(i0 + h) * Q], y3 = cmulc(p[(size_t)(i0 + h + q) * Q], w2);
 			const cplx s0 = cadd(y0, y1), s1 = csub(y0, y1);
 			const cplx d0 = cmulc(cadd(y2, y3), w1), d1 = cup(cmulc(csub(y2, y3), w1));
 
-			p[i0 * Q] = cadd(s0, d0);
-			p[(i0 + q) * Q] = cadd(s1, d1);
-			p[(i0 + h) * Q] = csub(s0, d0);
-			p[(i0 + h + q) * Q] = csub(s1, d1);
+			p[(size_t)i0 * Q] = cadd(s0, d0);
+
+			if (i0 + q < wanted)
+				p[(size_t)(i0 + q) * Q] = cadd(s1, d1);
+
+			if (i0 + h < wanted)
+				p[(size_t)(i0 + h) * Q] = csub(s0, d0);
+
+			if (i0 + h + q < wanted)
+				p[(size_t)(i0 + h + q) * Q] = csub(s1, d1);
 		}
 	}
 };
 
+/* The last S steps (half spans 2^(S-1) down to 1) on runs of 2^S
+ * neighbours, each run in one thread's registers: read once, S steps
+ * without a synchronisation, written once.  The same butterflies in the
+ * same order as S steps through shared memory, so the frequencies come out
+ * at the same places. */
+template <unsigned S>
+struct local {
+
+	static constexpr unsigned run = 1u << S;
+
+	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+	{
+		const unsigned items = (P >> S) * T;
+
+		for (unsigned k = tid; k < items; k += nthreads) {
+
+			unsigned c, g;
+			split(k, T, &c, &g);
+
+			const unsigned base = g << S;
+			cplx* p = tile + c;
+			cplx r[run];
+
+			for (unsigned i = 0; i < run; i++)
+				r[i] = (base + i < filled) ? p[(size_t)(base + i) * Q] : czero();
+
+			for (unsigned h = run / 2; h >= 1; h /= 2) {
+
+				const unsigned step = P / (2 * h);
+
+				for (unsigned i0 = 0; i0 < run; i0 += 2 * h) {
+
+					for (unsigned pos = 0; pos < h; pos++) {
+
+						const cplx a = r[i0 + pos], b = r[i0 + pos + h];
+
+						r[i0 + pos] = cadd(a, b);
+						r[i0 + pos + h] = (0 == pos) ? csub(a, b) : cmul(csub(a, b), tw[pos * step]);
+					}
+				}
+			}
+
+			for (unsigned i = 0; i < run; i++)
+				p[(size_t)(base + i) * Q] = r[i];
+		}
+	}
+
+	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+	{
+		const unsigned items = (P >> S) * T;
+
+		for (unsigned k = tid; k < items; k += nthreads) {
+
+			unsigned c, g;
+			split(k, T, &c, &g);
+
+			const unsigned base = g << S;
+			cplx* p = tile + c;
+			cplx r[run];
+
+			for (unsigned i = 0; i < run; i++)
+				r[i] = p[(size_t)(base + i) * Q];
+
+			for (unsigned h = 1; h <= run / 2; h *= 2) {
+
+				const unsigned step = P / (2 * h);
+
+				for (unsigned i0 = 0; i0 < run; i0 += 2 * h) {
+
+					for (unsigned pos = 0; pos < h; pos++) {
+
+						const cplx a = r[i0 + pos];
+						const cplx b = (0 == pos) ? r[i0 + pos + h] : cmulc(r[i0 + pos + h], tw[pos * step]);
+
+						r[i0 + pos] = cadd(a, b);
+						r[i0 + pos + h] = csub(a, b);
+					}
+				}
+			}
+
+			for (unsigned i = 0; i < run; i++)
+				if (base + i < wanted)
+					p[(size_t)(base + i) * Q] = r[i];
+		}
+	}
+};
+
+/* How many of a power of two's steps are taken in registers: four (runs of
+ * sixteen), or three where that leaves an even number for the passes of two
+ * steps through shared memory; all of them for the shortest lengths. */
+MRLANG_DEVICE unsigned local_steps(unsigned log2)
+{
+	return (log2 <= 4) ? log2 : ((0 == ((log2 - 4) & 1)) ? 4 : 3);
+}
+
 /* The tile: element j of line c at tile[j * Q + c], T lines; `tw` holds
  * exp(-2 pi i k / P) for k < P.  One call does thread `tid`'s share of
- * `nthreads` of every stage, with a synchronisation after each. */
-MRLANG_DEVICE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned tid, unsigned nthreads)
+ * `nthreads` of every stage, with a synchronisation after each.
+ *
+ * Forward: only the first `filled` elements of a line need be in the tile,
+ * the rest count as zero.  Inverse: only the first `wanted` are sure to be
+ * right afterwards. */
+MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
 	unsigned N = P;
+
+	if (l.bare) {	/* timing only: the traffic of a pass without its transform */
+
+		for (unsigned k = tid; k < (P - filled) * T; k += nthreads)
+			tile[(size_t)(filled + k / T) * Q + k % T] = czero();
+
+		MRLANG_SYNC();
+		return;
+	}
 
 	if (l.odd > 1) {
 
@@ -221,12 +339,14 @@ MRLANG_DEVICE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const c
 		 * of the length, whose transforms are the frequencies m q + r. */
 		for (unsigned k = tid; k < N * T; k += nthreads) {
 
-			const unsigned c = k % T, j = k / T;
+			unsigned c, j;
+			split(k, T, &c, &j);
+
 			cplx* p = tile + c;
 			cplx a[MRLANG_LINES_ODD];
 
 			for (unsigned t = 0; t < m; t++)
-				a[t] = p[(size_t)(j + t * N) * Q];
+				a[t] = (j + t * N < filled) ? p[(size_t)(j + t * N) * Q] : czero();
 
 			for (unsigned r = 0; r < m; r++) {
 
@@ -240,48 +360,55 @@ MRLANG_DEVICE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const c
 		}
 
 		MRLANG_SYNC();
+		filled = P;
 	}
 
-	/* Radix 4 while two stages are left, then one of radix 2 if the count
-	 * is odd: half the synchronisations and half the passes over the tile. */
-	unsigned h = N / 2;
+	const unsigned S = local_steps(l.log2);
 
-	for (; h >= 2; h /= 4) {
+	for (unsigned h = N / 2; h >= (1u << S); h /= 4) {
 
-		stage<4>::forward(tile, Q, T, P, h, tw, tid, nthreads);
+		shared4::forward(tile, Q, T, P, h, tw, filled, tid, nthreads);
 		MRLANG_SYNC();
+		filled = P;
 	}
 
-	if (1 == h) {
+	switch (S) {
 
-		stage<2>::forward(tile, Q, T, P, h, tw, tid, nthreads);
-		MRLANG_SYNC();
+	case 2: local<2>::forward(tile, Q, T, P, tw, filled, tid, nthreads); break;
+	case 3: local<3>::forward(tile, Q, T, P, tw, filled, tid, nthreads); break;
+	default: local<4>::forward(tile, Q, T, P, tw, filled, tid, nthreads); break;
 	}
+
+	MRLANG_SYNC();
 }
 
-MRLANG_DEVICE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned tid, unsigned nthreads)
+MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
 	const unsigned N = P / l.odd;
 
-	/* The forward stages undone in reverse: the radix-2 one first where
-	 * the count is odd, then radix 4 from the shortest span up. */
-	unsigned h = 1;
+	if (l.bare)
+		return;
 
-	if (l.log2 & 1) {
+	/* The forward stages undone in reverse. */
+	const unsigned S = local_steps(l.log2);
+	const unsigned top = 1u << (S + 1);	/* the first pass through shared memory */
+	const bool more = (top <= N / 2) || (l.odd > 1);
 
-		stage<2>::inverse(tile, Q, T, P, h, tw, tid, nthreads);
-		MRLANG_SYNC();
-		h = 4;
+	switch (S) {
 
-	} else {
-
-		h = 2;
+	case 2: local<2>::inverse(tile, Q, T, P, tw, more ? P : wanted, tid, nthreads); break;
+	case 3: local<3>::inverse(tile, Q, T, P, tw, more ? P : wanted, tid, nthreads); break;
+	default: local<4>::inverse(tile, Q, T, P, tw, more ? P : wanted, tid, nthreads); break;
 	}
 
-	for (; h <= N / 2; h *= 4) {
+	MRLANG_SYNC();
 
-		stage<4>::inverse(tile, Q, T, P, h, tw, tid, nthreads);
+	for (unsigned h = top; h <= N / 2; h *= 4) {
+
+		const bool last = (4 * h > N / 2) && (1 == l.odd);
+
+		shared4::inverse(tile, Q, T, P, h, tw, last ? wanted : P, tid, nthreads);
 		MRLANG_SYNC();
 	}
 
@@ -291,7 +418,9 @@ MRLANG_DEVICE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const c
 
 		for (unsigned k = tid; k < N * T; k += nthreads) {
 
-			const unsigned c = k % T, j = k / T;
+			unsigned c, j;
+			split(k, T, &c, &j);
+
 			cplx* p = tile + c;
 			cplx u[MRLANG_LINES_ODD];
 
@@ -300,7 +429,7 @@ MRLANG_DEVICE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const c
 			for (unsigned r = 1; r < m; r++)
 				u[r] = cmulc(p[(size_t)(j + r * N) * Q], tw[(r * j) % P]);
 
-			for (unsigned t = 0; t < m; t++) {
+			for (unsigned t = 0; (t < m) && (j + t * N < wanted); t++) {
 
 				cplx sum = u[0];
 

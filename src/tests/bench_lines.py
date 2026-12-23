@@ -1,0 +1,171 @@
+# ruff: noqa: B023, E402, E501, F821, UP038
+"""The 3-D Toeplitz normal on a card, every way mrlang has of running it.
+
+    python tests/bench_lines.py            # about two minutes on an RTX 4060
+    python tests/bench_lines.py --quick    # 64^3 and 96^3 only
+    python tests/bench_lines.py --sweep    # also block shapes of the line kernels
+
+For each size: correctness first (every variant against gridding there and
+back, and against one another), then the time of one application (median
+of several, the card synchronised) and the peak memory.
+
+    sets    frequency sets, cuFFT called between generated passes
+    pairs   bartorch's pair kernels (cuFFTDx inside)
+    octet   bartorch's octet kernels (cuFFTDx inside), the default
+    lines   the compiler's line kernels, mrlang's own transform inside
+    bare    the line kernels without their transforms: what their loads and
+            stores alone cost (answers are wrong; timing only)
+
+The octet and line kernels run the same five passes at the same zero-filled
+length, so `lines - bare` against `octet - bare` is our transform against
+cuFFTDx under one schedule.  Results also go to bench_lines.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+
+import mrlang as mr
+import torch
+from mrlang import _runtime
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--quick", action="store_true")
+parser.add_argument("--sweep", action="store_true")
+parser.add_argument("--coils", type=int, default=4)
+parser.add_argument("--repeats", type=int, default=15)
+parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
+args = parser.parse_args()
+
+if args.cpu:
+    device = torch.device("cpu")
+    print("dry run on the CPU: only the sets exist here")
+elif not torch.cuda.is_available():
+    raise SystemExit("needs an NVIDIA card")
+else:
+    device = torch.device("cuda")
+    print(torch.cuda.get_device_name(0), "| torch", torch.__version__)
+
+
+def settle():
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+
+sizes = [(64, 64, 64), (96, 96, 96)]
+if args.cpu:
+    sizes = [(24, 24, 24)]
+elif not args.quick:
+    sizes += [(128, 128, 128), (128, 160, 192), (160, 160, 160), (192, 192, 192)]
+report = []
+
+
+def timed(apply, x):
+    for _ in range(3):
+        apply(x)
+    settle()
+    times = []
+    for _ in range(args.repeats):
+        start = time.perf_counter()
+        apply(x)
+        settle()
+        times.append(1e3 * (time.perf_counter() - start))
+    return statistics.median(times), min(times), max(times)
+
+
+def peak(apply, x):
+    if device.type != "cuda":
+        return 0.0
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    apply(x)
+    torch.cuda.synchronize()
+    extra = torch.cuda.max_memory_allocated() - before
+    held = _runtime.counters("cuda").get("line_bytes", 0)
+    return (extra + held) / 2**20
+
+
+for shape in sizes:
+    g = torch.Generator().manual_seed(7)
+    samples = 40 * shape[0] * shape[1]
+    scale = torch.tensor(shape, dtype=torch.float32)
+    traj = ((torch.rand(samples, 3, generator=g) - 0.5) * scale).to(device)
+    maps = torch.randn(args.coils, *shape, dtype=torch.complex64, generator=g)
+    maps = (maps / maps.norm(dim=0)).to(device)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    print(f"\n{shape}, {args.coils} coils, {samples} samples")
+    answers, rows = {}, {}
+    for how in ("sets", "pairs", "octet", "lines"):
+        try:
+            E = mr.Sense(maps, traj=traj, toeplitz=how)
+            N = E.N
+            _runtime.LINE_CALLS.update(fused=0, plain=0)
+            answers[how] = N(x)
+            first = N.plan().splitlines()[0]
+            if how == "lines" and _runtime.LINE_CALLS["fused"] == 0:
+                raise RuntimeError("the line kernel handed over to the plain one")
+            rows[how] = dict(zip(("ms", "min", "max"), timed(N, x), strict=False))
+            rows[how]["MiB"] = peak(N, x)
+            rows[how]["plan"] = first
+            if how == "lines":
+                lines_op = N
+        except Exception as error:  # a variant this build or size does not have
+            print(f"  {how:6s} not run: {str(error).splitlines()[0][:100]}")
+    # Correctness: gridding there and back is the reference (its own error
+    # is the NUFFT tolerance, 1e-3), then the variants against one another.
+    E = mr.Sense(maps, traj=traj)
+    want = E.H(E(x))
+    for how, got in answers.items():
+        rows.setdefault(how, {})["against_gridding"] = float(
+            (got - want).norm() / want.norm()
+        )
+        if "sets" in answers:
+            rows[how]["against_sets"] = float(
+                (got - answers["sets"]).norm() / answers["sets"].norm()
+            )
+    if "lines" in rows and "ms" in rows["lines"]:
+        _runtime.tune_lines(bare=1)
+        rows["bare"] = dict(zip(("ms", "min", "max"), timed(lines_op, x), strict=False))
+        _runtime.tune_lines(bare=0)
+        if args.sweep:
+            best = {}
+            for threads in (128, 256, 512):
+                for strided in (4, 8, 16):
+                    for inner in (1, 2, 4, 8, 16):
+                        _runtime.tune_lines(
+                            threads=threads, strided=strided, inner=inner
+                        )
+                        best[(threads, strided, inner)] = timed(lines_op, x)[0]
+            _runtime.tune_lines(threads=256, strided=0, inner=0)
+            order = sorted(best, key=best.get)
+            rows["sweep"] = {str(k): best[k] for k in order}
+            print("  line kernels by (threads, lines along outer axes, lines along x):")
+            for k in order[:5] + order[-2:]:
+                print(f"    {k}: {best[k]:.2f} ms")
+    for how, row in rows.items():
+        if how == "sweep":
+            continue
+        ms = (
+            f"{row['ms']:8.2f} ms ({row['min']:.2f} to {row['max']:.2f})"
+            if "ms" in row
+            else " " * 12
+        )
+        mem = f"{row['MiB']:8.1f} MiB" if "MiB" in row else ""
+        err = (
+            f"  vs gridding {row['against_gridding']:.1e}, vs sets {row.get('against_sets', float('nan')):.1e}"
+            if "against_gridding" in row
+            else ""
+        )
+        print(f"  {how:6s}{ms}{mem}{err}")
+    report.append({"shape": shape, "coils": args.coils, "rows": rows})
+    del answers, maps, traj, x, want
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+with open("bench_lines.json", "w") as out:
+    json.dump(report, out, indent=1)
+print("\nwritten: bench_lines.json")
