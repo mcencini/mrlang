@@ -368,6 +368,11 @@ def pulse_library(kind: str) -> ctypes.CDLL | None:
     return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
 
 
+def sampled_library(kind: str) -> ctypes.CDLL | None:
+    """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
+    return _module("sampled", kind, [ctypes.c_void_p])
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])

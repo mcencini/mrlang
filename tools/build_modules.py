@@ -45,6 +45,7 @@ MODULES = (
     "epg_adjoint",
     "pools",
     "pulse",
+    "sampled",
     "trains",
 )
 # Modules that are another one's sources with other settings.

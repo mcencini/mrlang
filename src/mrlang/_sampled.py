@@ -9,6 +9,7 @@ the list again.
 
 from __future__ import annotations
 
+import ctypes
 import math
 from collections.abc import Sequence
 
@@ -41,6 +42,28 @@ def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ..
             f"a position lies outside the grid {spatial[:d]}, and is not padding"
         )
     return pos
+
+
+class _Problem(ctypes.Structure):
+    """``Problem`` of runtime/sampled.h."""
+
+    _fields_ = [
+        *[(n, ctypes.c_void_p) for n in ("x", "out", "place", "weights", "basis")],
+        *[(n, ctypes.c_void_p) for n in ("reached", "start", "entries")],
+        *[
+            (n, ctypes.c_int64)
+            for n in (
+                "coils",
+                "coefficients",
+                "places",
+                "readout",
+                "frames",
+                "shots",
+                "reached_count",
+            )
+        ],
+        ("adjoint", ctypes.c_int32),
+    ]
 
 
 class Sampled(LinearOperator):
@@ -125,6 +148,17 @@ class Sampled(LinearOperator):
             w = w * weights.detach().to("cpu", torch.complex64)
         self._flat, self._w = flat.reshape(-1), w
         self._on: dict = {}
+        # For the compiled gather and scatter (runtime/sampled.h, bartorch's
+        # sampled_gather and sampled_scatter): an entry's place, or -1, and
+        # the entries of every place the table reaches (bartorch's csr).
+        place = torch.where(valid.reshape(-1), self._flat, -1)
+        order = torch.argsort(place, stable=True)
+        order = order[place[order] >= 0]
+        reached, counts = torch.unique_consecutive(place[order], return_counts=True)
+        start = torch.zeros(len(reached) + 1, dtype=torch.int64)
+        start[1:] = torch.cumsum(counts, 0)
+        self._table = (place.contiguous(), reached, start, order.contiguous())
+        self._compiled: dict = {}
 
     @property
     def H(self) -> LinearOperator:
@@ -145,7 +179,55 @@ class Sampled(LinearOperator):
             self._on[device] = (self._flat.to(device), self._w.to(device), B)
         return self._on[device]
 
+    def _run_compiled(self, x: torch.Tensor) -> torch.Tensor | None:
+        """Through the module of runtime/sampled.h, where it is built."""
+        from ._runtime import sampled_library
+
+        kind = x.device.type
+        lib = sampled_library(kind) if x.dtype == torch.complex64 else None
+        if lib is None:
+            return None
+        if x.device not in self._compiled:
+            w = None
+            if self.weights is not None:
+                w = self.weights.detach().to(x.device, torch.complex64).contiguous()
+            B = None
+            if self.basis is not None:  # (frames, coefficients), as it is read
+                B = self.basis.detach().to(x.device, torch.complex64).T.contiguous()
+            self._compiled[x.device] = (*(t.to(x.device) for t in self._table), w, B)
+        place, reached, start, entries, w, B = self._compiled[x.device]
+        x = x.resolve_conj().contiguous()
+        # On the host the adjoint is handed zeros nobody has touched yet.
+        zeros = self.adjoint and kind == "cpu"
+        make = torch.zeros if zeros else torch.empty
+        out = make(self.oshape, dtype=x.dtype, device=x.device)
+        table = tuple(self.positions.shape[:-1])
+        at = lambda t: None if t is None else t.data_ptr()  # noqa: E731
+        problem = _Problem(
+            x.data_ptr(),
+            out.data_ptr(),
+            *(at(t) for t in (place, w, B, reached, start, entries)),
+            math.prod(self.batch),
+            1 if B is None else B.shape[1],
+            math.prod(self.spatial[: self.d]),
+            math.prod(self.rest),
+            table[0] if B is not None else 1,
+            table[-1],
+            len(reached),
+            2 if zeros else int(self.adjoint),
+        )
+        fn = getattr(lib, f"mrlang_{kind}_sampled")
+        last = ()
+        if kind == "cuda":
+            last = (ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),)
+        if fn(ctypes.byref(problem), *last):
+            raise RuntimeError("the card refused the gather or scatter of the samples")
+        return out
+
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        out = self._run_compiled(x)
+        if out is not None:
+            return out
         flat, w, B = self._here(x.device)
         nb, places = len(self.batch), math.prod(self.spatial[: self.d])
         table = tuple(self.positions.shape[:-1])  # ([frames,] shots)

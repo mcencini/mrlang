@@ -2560,3 +2560,45 @@ def test_generated_line_kernels_for_a_matrix_per_item(spatial, kind, tmp_path):
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("case", ["points", "phase encodes", "points with a basis"])
+def test_samples_gathered_and_scattered_by_the_module(device, case, monkeypatch):
+    """``mr.Sampled`` reads and writes its table in the module of
+    runtime/sampled.h (bartorch's sampled_gather and sampled_scatter,
+    src/csrc/ops/grid.c); the index calls of PyTorch, kept for where the
+    module is not built, give the same."""
+    from mrlang._runtime import sampled_library
+    from mrlang._sampled import Sampled
+
+    if sampled_library(torch.device(device).type) is None:
+        pytest.skip("the module is not built here")
+    g = torch.Generator().manual_seed(11)
+    spatial = (6, 8, 10)
+    d = 2 if case == "phase encodes" else 3
+    frames = 4 if "basis" in case else None
+    lead = (frames,) if frames else ()
+    pos = torch.stack(
+        [torch.randint(0, n, (*lead, 50), generator=g) for n in spatial[:d]], -1
+    )
+    pos[..., :2, :] = -1  # padding
+    pos[..., 2, :] = pos[..., 3, :]  # a place sampled twice
+    w = torch.randn(*lead, 50, dtype=torch.complex64, generator=g).to(device)
+    B = None
+    if frames:
+        B = torch.randn(3, frames, dtype=torch.complex64, generator=g).to(device)
+    shape = (2, *((3,) if frames else ()), *spatial)
+    S = Sampled(pos.to(device), shape, ndim=3, weights=w, basis=B)
+    x = torch.randn(S.ishape, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(S.oshape, dtype=torch.complex64, generator=g).to(device)
+    got = S(x), S.H(y)
+    assert (
+        abs(
+            torch.vdot(got[0].flatten(), y.flatten())
+            - torch.vdot(x.flatten(), got[1].flatten())
+        )
+        < 1e-3
+    )
+    monkeypatch.setattr(Sampled, "_run_compiled", lambda self, x: None)
+    assert rel(got[0], S(x)) < 1e-6 and rel(got[1], S.H(y)) < 1e-6
