@@ -489,6 +489,26 @@ def score(p):
 best = mr.design.tune(score, {"flip": 0.5}, {"flip": (0.0, 1.5)})   # the Ernst angle
 ```
 
+The common scores are ready made, from a function that only makes the
+sequence (a `mr.Train`, played forever, or a `mr.EPGSequence`, simulated as it
+is); tissue is in ms:
+
+```python
+def gre(p):
+    return mr.Train().pulse(p["flip"]).wait(2e-3).sample().wait(p["tr"] - 2e-3).spoil()
+
+signal = mr.design.signal_score(gre, T1=1000.0, T2=80.0)             # mean |signal|
+contrast = mr.design.contrast_score(gre, T1=(800.0, 1300.0), T2=(70.0, 100.0),
+                                    per_time=True)                   # per sqrt(TR)
+best = mr.design.tune(contrast, {"flip": 0.14, "tr": 20e-3},
+                      {"flip": (0.02, 1.57), "tr": (5e-3, 50e-3)})
+```
+
+`per_time=True` divides by the square root of the train's duration,
+`combine=` says how several echoes count ("mean", "rss", "min"), and
+`magnitude=True` compares magnitudes instead of complex signals.  They are
+plain functions of the tuned numbers, as a score written by hand is.
+
 The descent is `mr.adam`; `limits=` holds what must stay at or under 1 (a
 pulse's power over its limit), and the result is the best that holds them.
 `starts=8` runs the descent from eight points spread over the bounds and keeps

@@ -2168,6 +2168,144 @@ def test_tune_a_whole_number_with_a_flip():
     assert held.limits["time"] == pytest.approx(60 / 62)
 
 
+def test_ready_made_scores_find_the_known_optima():
+    # The Ernst angle, from a description of the sequence alone.
+    repetition, echo = 10e-3, 2e-3
+
+    def spoiled(p):
+        train = mr.Train().pulse(p["flip"]).wait(echo).sample()
+        return train.wait(p.get("tr", repetition) - echo).spoil()
+
+    score = mr.design.signal_score(spoiled, 1000.0, 80.0, states=8)
+    best = mr.design.tune(score, {"flip": math.radians(40.0)}, {"flip": (0.0, 1.5)})
+    e1 = math.exp(-repetition / 1.0)
+    ernst = math.acos(e1)
+    assert float(best.values["flip"]) == pytest.approx(ernst, abs=math.radians(0.05))
+    signal = math.sin(ernst) * (1 - e1) / (1 - e1 * math.cos(ernst))
+    assert best.score == pytest.approx(signal * math.exp(-echo / 0.08), rel=1e-4)
+
+    # The contrast of two tissues per square root of time, by the flip and
+    # the repetition time, against the formula on a grid.
+    tissues = ((0.8, 0.07), (1.3, 0.1))
+
+    def formula(flip, tr):
+        signal = []
+        for t1, t2 in tissues:
+            e1 = torch.exp(-tr / t1)
+            steady_state = torch.sin(flip) * (1 - e1) / (1 - e1 * torch.cos(flip))
+            signal.append(steady_state * math.exp(-echo / t2))
+        return (signal[0] - signal[1]) / torch.sqrt(tr)
+
+    low, high = math.radians(1.0), math.pi / 2.0
+    flip, tr = torch.meshgrid(
+        torch.linspace(low, high, 891, dtype=torch.float64),
+        torch.linspace(5e-3, 50e-3, 451, dtype=torch.float64),
+        indexing="ij",
+    )
+    score = mr.design.contrast_score(
+        spoiled, [800.0, 1300.0], [70.0, 100.0], per_time=True, states=8
+    )
+    best = mr.design.tune(
+        score,
+        {"flip": math.radians(8.0), "tr": 20e-3},
+        {"flip": (low, high), "tr": (5e-3, 50e-3)},
+    )
+    assert best.score == pytest.approx(float(formula(flip, tr).max()), rel=2e-4)
+    assert best.score == pytest.approx(float(formula(**best.values)), rel=1e-4)
+    assert best.score > 2.0 * best.before
+
+
+def test_ready_made_scores_are_the_simulation_combined():
+    gap, dead = 5e-3, 10e-3
+
+    def number(tensor):
+        return float(tensor.detach())
+
+    T1, T2 = torch.tensor([800.0, 1300.0]), torch.tensor([30.0, 60.0])
+
+    def echoes(p):
+        train = mr.Train().pulse(p["flip"])
+        for _ in range(int(p.get("echoes", 3))):
+            train.wait(gap).sample()
+        return train.wait(p["dead"]).spoil()
+
+    numbers = {
+        "flip": torch.tensor(0.4, dtype=torch.float64, requires_grad=True),
+        "dead": torch.tensor(dead, dtype=torch.float64, requires_grad=True),
+    }
+    played = steady(echoes(numbers), T1, T2, states=10)  # (3 echoes, 2 tissues)
+    duration = numbers["dead"] + 3 * gap
+    assert number(mr.design.train_duration(echoes(numbers))) == pytest.approx(25e-3)
+    for combine, heights in (
+        ("mean", played.mean(dim=0)),
+        ("rss", played.pow(2).sum(dim=0).sqrt()),
+        ("min", played.min(dim=0).values),
+    ):
+        score = mr.design.signal_score(echoes, T1, T2, combine=combine)
+        assert number(score(numbers)) == pytest.approx(number(heights.mean()), rel=1e-6)
+    per_time = mr.design.signal_score(echoes, T1, T2, per_time=True)(numbers)
+    assert number(per_time) == pytest.approx(
+        number(played.mean() / duration.sqrt()), rel=1e-6
+    )
+    # The time has its gradient: by the dead time, the signal's own and the
+    # square root's.
+    (slope,) = torch.autograd.grad(per_time, numbers["dead"])
+    (known,) = torch.autograd.grad(played.mean() / duration.sqrt(), numbers["dead"])
+    assert (
+        number(slope) == pytest.approx(number(known), rel=1e-5) and number(slope) != 0
+    )
+
+    apart = played[:, 0] - played[:, 1]
+    contrast = mr.design.contrast_score(echoes, T1, T2)
+    assert number(contrast(numbers)) == pytest.approx(number(apart.norm()), rel=1e-6)
+    weakest = mr.design.contrast_score(echoes, T1, T2, combine="min")
+    assert number(weakest(numbers)) == pytest.approx(
+        number(apart.abs().min()), rel=1e-6
+    )
+    # A whole number arrives as tune gives it.
+    five = {**numbers, "echoes": torch.tensor(5)}
+    more = steady(echoes(five), T1, T2, states=10)
+    assert number(contrast(five)) == pytest.approx(
+        number((more[:, 0] - more[:, 1]).norm()), rel=1e-6
+    )
+    # One T2 for both tissues, and a B1 for the simulation.
+    shared = mr.design.contrast_score(echoes, T1, 40.0, B1=torch.tensor(0.8))
+    low = {**numbers, "flip": 0.8 * numbers["flip"]}
+    both = steady(echoes(low), T1, torch.tensor([40.0, 40.0]), states=10)
+    assert number(shared(numbers)) == pytest.approx(
+        number((both[:, 0] - both[:, 1]).norm()), rel=1e-5
+    )
+
+    # A sequence made by the caller is simulated as it is: here an inversion
+    # recovery read once, where one tissue is inverted and the other not.
+    def inverted(p):
+        train = mr.Train().invert().wait(p["delay"]).pulse(math.pi / 2).wait(gap)
+        return mr.EPGSequence(train.sample(), states=4)
+
+    at = {"delay": torch.tensor(0.7, dtype=torch.float64, requires_grad=True)}
+    signal = inverted(at)(T1, T2)[0]
+    assert number(signal[0].abs()) > 0.1 and number(signal[1].abs()) > 0.1
+    assert number((signal[0] / signal[1]).real) < 0  # opposite signs
+    complex_ = mr.design.contrast_score(inverted, T1, T2)(at)
+    shown = mr.design.contrast_score(inverted, T1, T2, magnitude=True)(at)
+    assert number(complex_) == pytest.approx(number((signal[0] - signal[1]).abs()))
+    assert number(shown) == pytest.approx(
+        number((signal[0].abs() - signal[1].abs()).abs())
+    )
+    assert number(shown) < 0.5 * number(complex_)
+
+    with pytest.raises(ValueError, match="between two tissues"):
+        mr.design.contrast_score(echoes, [800.0, 1000.0, 1300.0], 40.0)
+    with pytest.raises(ValueError, match="between two tissues"):
+        mr.design.contrast_score(echoes, 800.0, 40.0)
+    with pytest.raises(ValueError, match="combine is one of"):
+        mr.design.signal_score(echoes, 800.0, 40.0, combine="sum")
+    with pytest.raises(TypeError, match="function of the tuned numbers"):
+        mr.design.signal_score(echoes(numbers), 800.0, 40.0)
+    with pytest.raises(TypeError, match="mr.Train or a mr.EPGSequence, not float"):
+        mr.design.signal_score(lambda p: 1.0, 800.0, 40.0)(numbers)
+
+
 def test_tune_whole_numbers_alone_and_what_is_refused():
     def score(p):
         return -float((p["n"] - torch.tensor([3, 11])).pow(2).sum())

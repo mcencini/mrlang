@@ -1161,6 +1161,46 @@ n of them); and compass search ends where no single whole number helps,
 which is not the best when only two moving together would (the test
 `test_the_end_is_a_point_no_neighbour_improves` shows such a case).
 
+### Ready-made scores
+
+Matteo (2026-12-23), asked whether the call should stay as it is: "Add
+ready-made scores".  The call to `tune` is unchanged and a score written by
+hand works as before; for the common goals the caller now only describes the
+sequence (`src/mrlang/_scores.py`):
+
+```python
+def gre(p):                                    # the sequence, by the tuned numbers
+    return mr.Train().pulse(p["flip"]).wait(TE).sample().wait(p["tr"] - TE).spoil()
+
+score = mr.design.contrast_score(gre, T1=(800.0, 1300.0), T2=(70.0, 100.0), per_time=True)
+best = mr.design.tune(score, {"flip": math.radians(8.0), "tr": 20e-3}, bounds)
+```
+
+| Score | What it returns |
+| --- | --- |
+| `signal_score(sequence, T1, T2)` | the magnitude of the signal, over the samples of the train (`combine="mean"`, or `"rss"`, `"min"`), averaged over the tissues given |
+| `contrast_score(sequence, T1, T2)` | how far apart the signals of two tissues are, sample by sample, combined by the root of the sum of squares (or `combine=`); between complex signals, or between magnitudes with `magnitude=True` |
+| `per_time=True`, on both | divided by the square root of the time one playing of the train takes (`train_duration`, which keeps the gradient by waits that are tuned) |
+
+They hold no simulation of their own: a `mr.Train` returned by `sequence` is
+played forever with `mr.EPGSequence(train, repetitions="auto")`, and a
+`mr.EPGSequence` is simulated as the caller made it (a single shot, more
+states, a slice profile).  Tissue is in ms, as the simulation takes it; `B1`
+and `M0` pass through.  Each returns a plain function of the tuned numbers,
+so it can be wrapped, or used inside a hand-written score next to a limit.
+
+Checked (`test_ready_made_scores_find_the_known_optima`,
+`test_ready_made_scores_are_the_simulation_combined`): the Ernst angle to
+0.05 degrees and its signal to 1e-4; flip and TR for the contrast of two
+tissues per root time, 0.21013 against 0.21015 from the grid of the formula,
+as the hand-written score above; every way of combining equal to the same
+sum over the simulated samples; the gradient by a tuned dead time through the
+duration; an inversion recovery where the complex contrast is more than
+twice the one a magnitude image shows.
+
+Not ready made: a score on the image (point spread, sharpness), and limits
+(power, SAR, time).  Those stay functions of the caller.
+
 Several blocks are tuned together by naming their numbers in one `start`:
 the score builds the whole repetition.
 

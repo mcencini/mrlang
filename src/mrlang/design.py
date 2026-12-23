@@ -53,6 +53,7 @@ import torch
 from ._diffusion import DiffusionEncoding, b_value, diffusion_encoding
 from ._ptx import Spokes, large_tip, rf_shim, small_tip, spokes
 from ._runtime import design_library
+from ._scores import contrast_score, signal_score, train_duration
 from ._train_design import (
     PD_CENTRE,
     PD_PERIPHERY,
@@ -112,6 +113,9 @@ __all__ = [
     "b1_hadamard",
     "bloch_siegert",
     "tune",
+    "signal_score",
+    "contrast_score",
+    "train_duration",
     "busse_train",
     "pd_train",
     "pd_target",
