@@ -68,7 +68,6 @@ enum : int32_t {
   INVERT = 32,      // the table's cosine is times the inversion efficiency
   NEW_TIME = 1,     // (samples) the time is not the previous sample's
   NEW_LAPSE = 2,    // (samples) nor is the unrefocused time
-  LAST = 4,         // (samples) of its part, when projected
 };
 
 // Coefficients of a temporal basis kept in registers on a GPU.
@@ -77,7 +76,7 @@ constexpr int64_t COEFFICIENTS = 8;
 // go to the thread's stack and the passes are loops.
 constexpr int64_t REGISTERS = 24;
 // Threads in a block: the tile size of the card's pipeline (_compile.py).
-constexpr int64_t BLOCK = 256;
+constexpr int64_t BLOCK = 128;
 constexpr double TWO_PI = 6.283185307179586;
 
 /// Arithmetic on the number type (a scalar, or a vector of lanes).
@@ -531,7 +530,7 @@ private:
   void pulseSpread(const Pulse &q, Value flags, Value shifts);
   void sample(Value j);
   void compare(Value row, SmallVector<Pair> v);
-  void finishPart(Value part);
+  void finishPart(Value part, Value all);
 
   OpBuilder &b;
   EPGOp op;
@@ -1486,10 +1485,8 @@ void Emitter::compare(Value row, SmallVector<Pair> v) {
   }
 }
 
-/// Write the coefficients of a part of the train, and start the next one's.
-void Emitter::finishPart(Value part) {
-  Value all = b.create<arith::DivUIOp>(
-      loc, b.create<memref::DimOp>(loc, op.getSignal(), 0), rows);
+/// Write the coefficients of one of `all` parts, and start the next one's.
+void Emitter::finishPart(Value part, Value all) {
   auto finish = [&](Value r) {
     auto sum = [&](int64_t j) -> Value {
       return b.create<memref::LoadOp>(
@@ -1729,9 +1726,6 @@ void Emitter::sample(Value j) {
         when(m.less(m.index(half * COEFFICIENTS / 2 + r), rows),
              [&] { accumulate(m.index(half * COEFFICIENTS / 2 + r)); });
     });
-  when(flag(flags, LAST), [&] {
-    finishPart(asIndex(table(op.getSampleInts(), j, 2)));
-  });
 }
 
 void Emitter::run(Value voxelStart) {
@@ -1907,7 +1901,7 @@ void Emitter::run(Value voxelStart) {
   }
 
   Value pulses = b.create<memref::DimOp>(loc, op.getPulseInts(), 0);
-  loop(zero, pulses, [&](Value i) {
+  auto play = [&](Value i) {
     Value flags = table(op.getPulseInts(), i, 0);
     Value shifts = asIndex(table(op.getPulseInts(), i, 1));
     auto value = [&](int64_t j) { return table(op.getPulseValues(), i, j); };
@@ -2094,7 +2088,23 @@ void Emitter::run(Value voxelStart) {
     Value first = asIndex(table(op.getPulseInts(), i, 4));
     Value end = asIndex(table(op.getPulseInts(), i, 2));
     loop(first, end, [&](Value j) { sample(j); });
-  });
+  };
+  if (op.getProjected()) {
+    // Row p of the samples' third column is the pulse that part p ends before:
+    // a test at every sample would slow down the trains of one part.
+    Value all = b.create<arith::DivUIOp>(
+        loc, b.create<memref::DimOp>(loc, op.getSignal(), 0), rows);
+    auto until = [&](Value p) { return asIndex(table(op.getSampleInts(), p, 2)); };
+    loop(zero, all, [&](Value p) {
+      Value from = b.create<arith::SelectOp>(
+          loc, m.less(zero, p), until(b.create<arith::SubIOp>(
+              loc, b.create<arith::MaxUIOp>(loc, p, m.index(1)), m.index(1))), zero);
+      loop(from, until(p), play);
+      finishPart(p, all);
+    });
+  } else {
+    loop(zero, pulses, play);
+  }
 
   for (int64_t n = 0; products && n <= parts; ++n)
     for (int64_t k = 0; k <= n; ++k) {

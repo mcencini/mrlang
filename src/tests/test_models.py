@@ -347,8 +347,14 @@ def test_every_instruction_level_agrees():
 # --- against BlochSim -----------------------------------------------------------
 
 
+def on(device, **maps):
+    """Tissue where our side of a comparison runs; BlochSim's stays on the CPU."""
+    return {k: v.to(device) for k, v in maps.items()}
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("which", ["fse", "mrf", "mrf-lengths"])
-def test_blochsim_gives_the_same_field_and_diffusion(which):
+def test_blochsim_gives_the_same_field_and_diffusion(which, device):
     pytest.importorskip("blochsim")
     models = pytest.importorskip("blochsim.models")
     n, flips = 25, 60 * torch.rand(40, generator=gen(5))
@@ -369,13 +375,13 @@ def test_blochsim_gives_the_same_field_and_diffusion(which):
             maps["T2prime"] = torch.linspace(20, 200, n)
     T1, T2, _ = tissue(n)
     want = theirs(T1=T1, T2=T2, **maps).T
-    assert rel(ours(T1, T2, **maps), want) < 5e-6
+    assert rel(ours(**on(device, T1=T1, T2=T2, **maps)).cpu(), want) < 5e-6
     names = ("T1", "T2", "D", "B1")
     J = theirs.jacobian(*names, T1=T1, T2=T2, **maps).permute(2, 1, 0)
-    known = {k: v for k, v in maps.items() if k not in names}
+    known = on(device, **{k: v for k, v in maps.items() if k not in names})
     M = ours.operator((n,), *names, known=known)
-    x = M.initial(1.0, T1=T1, T2=T2, D=maps["D"], B1=maps["B1"])
-    got = M._simulate(x, True)
+    x = M.initial(1.0, **on(device, T1=T1, T2=T2, D=maps["D"], B1=maps["B1"]))
+    got = M._simulate(x, True).cpu()
     for k in range(len(names)):
         assert rel(got[:, k], J[:, k]) < 3e-5
 
@@ -426,9 +432,10 @@ def test_shaped_pulses_are_checked():
         mr.Train().pulse(7.0, 0.0, lopsided())
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("which", ["fse", "mrf", "mrf-lengths"])
 @pytest.mark.parametrize("places", [1, 7])
-def test_blochsim_gives_the_same_slice(which, places):
+def test_blochsim_gives_the_same_slice(which, places, device):
     pytest.importorskip("blochsim")
     models = pytest.importorskip("blochsim.models")
     operators = pytest.importorskip("blochsim.operators")
@@ -462,17 +469,20 @@ def test_blochsim_gives_the_same_slice(which, places):
 
     theirs = Theirs(**args)
     T1, T2, _ = tissue(n)
-    assert rel(ours(T1, T2, **maps), theirs(T1=T1, T2=T2, **maps).T) < 5e-6
+    maps |= {"T1": T1, "T2": T2}
+    here = on(device, **maps)
+    assert rel(ours(**here).cpu(), theirs(**maps).T) < 5e-6
     names = ("T1", "T2", "B1", "B0")
-    J = theirs.jacobian(*names, T1=T1, T2=T2, **maps).permute(2, 1, 0)
+    J = theirs.jacobian(*names, **maps).permute(2, 1, 0)
     M = ours.operator((n,), *names)
-    got = M._simulate(M.initial(1.0, T1=T1, T2=T2, **maps), True)
+    got = M._simulate(M.initial(1.0, **here), True).cpu()
     for k in range(len(names)):
         assert rel(got[:, k], J[:, k]) < 3e-5
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("which", ["fse", "mrf"])
-def test_blochsim_gives_the_same_images_and_jacobian(which):
+def test_blochsim_gives_the_same_images_and_jacobian(which, device):
     blochsim = pytest.importorskip("blochsim")
     models = pytest.importorskip("blochsim.models")
     if not hasattr(blochsim, "ModelOperator") or not hasattr(models, "FSEModel"):
@@ -492,8 +502,9 @@ def test_blochsim_gives_the_same_images_and_jacobian(which):
     x, xo = (m.initial(amplitude=rho, T1=T1, T2=T2) for m in (_Shaped(M), _Shaped(O)))
     # The variables themselves are the same.
     assert rel(x[:2].real, xo[:, :2].T) < 1e-5
-    assert rel(M(x), O(xo).T) < 5e-6
-    J = M.linearize(x).factors[0].weights
+    x = x.to(device)
+    assert rel(M(x).cpu(), O(xo).T) < 5e-6
+    J = M.linearize(x).factors[0].weights.cpu()
     want = O.jacobian(xo).permute(2, 1, 0)[:, :3]
     assert rel(J, want) < 1e-5
 
@@ -735,11 +746,12 @@ def pools_of_tissue(which, n):
 HANN = mr.PulseShape(torch.hann_window(100, periodic=False)[1:-1], 1e-5)
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
     "which", ["B", "bound", "B and bound", "B, C", "B, C and bound", "B, C, D, E"]
 )
 @pytest.mark.parametrize("sequence", ["fse", "mrf"])
-def test_blochsim_gives_the_same_pools(which, sequence):
+def test_blochsim_gives_the_same_pools(which, sequence, device):
     models = pytest.importorskip("blochsim.models")
     operators = pytest.importorskip("blochsim.operators")
 
@@ -761,21 +773,23 @@ def test_blochsim_gives_the_same_pools(which, sequence):
     T1, T2, B1 = tissue(n)
     maps = {"T1": T1, "T2": T2 + 20, "B1": B1, "B0": torch.linspace(-40, 60, n)}
     maps |= pools_of_tissue(which, n)
-    assert rel(ours(**maps), theirs(**maps).T) < 5e-6
+    here = on(device, **maps)
+    assert rel(ours(**here).cpu(), theirs(**maps).T) < 5e-6
     # Samples on the pulse do not see B0.
     names = [k for k in maps if k != "B0" or sequence == "fse"]
     J = theirs.jacobian(*names, **maps).permute(2, 1, 0)
-    M = ours.operator((n,), *names, known={k: maps[k] for k in maps if k not in names})
-    got = M._simulate(M.initial(1.0, **{k: maps[k] for k in names}), True)
+    M = ours.operator((n,), *names, known={k: here[k] for k in maps if k not in names})
+    got = M._simulate(M.initial(1.0, **{k: here[k] for k in names}), True).cpu()
     for k, name in enumerate(names):
         assert rel(got[:, k], J[:, k]) < 1e-4, name
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("effect", ["diffusion", "inflow"])
 @pytest.mark.parametrize(
     "which", ["B", "bound", "B and bound", "B, C and bound", "B, C, D and bound"]
 )
-def test_blochsim_gives_the_same_moving_pools(which, effect):
+def test_blochsim_gives_the_same_moving_pools(which, effect, device):
     """Inflow without winding: see test_blochsim_gives_the_same_inflow."""
     models = pytest.importorskip("blochsim.models")
     n, args = 17, dict(flip=60 * torch.rand(40, generator=gen(5)), TR=12.0)
@@ -791,7 +805,9 @@ def test_blochsim_gives_the_same_moving_pools(which, effect):
     names = [k for k in by if k in maps] + [name]
     J = theirs.jacobian(*names, **maps, **{name: value}).permute(2, 1, 0)
     ours = "velocity" if name == "v" else name
-    got = mr.MRF(**args).derivatives(*names[:-1], ours, **maps, **{ours: value})
+    here = on(device, **maps, **{ours: value})
+    got = mr.MRF(**args).derivatives(*names[:-1], ours, **here)
+    got = [v.cpu() for v in got]
     assert rel(got[0], theirs(**maps, **{name: value}).T) < 1e-5
     for k, one in enumerate(names):
         assert rel(got[1 + k], J[:, k]) < 1e-4, one
@@ -806,9 +822,10 @@ def saturated(offset, flip=3.5):
     return mr.EPGSequence(t)
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("which", ["", "bound", "B and bound"])
 @pytest.mark.parametrize("offset", [400.0, -1500.0])
-def test_blochsim_gives_the_same_saturation_off_resonance(which, offset):
+def test_blochsim_gives_the_same_saturation_off_resonance(which, offset, device):
     blochsim = pytest.importorskip("blochsim")
     operators = pytest.importorskip("blochsim.operators")
     if not hasattr(operators, "OffResonancePulse"):
@@ -835,7 +852,7 @@ def test_blochsim_gives_the_same_saturation_off_resonance(which, offset):
     maps = {"T1": T1, "T2": T2 + 20, "B1": B1, "B0": torch.linspace(-40, 60, n)}
     maps |= pools_of_tissue(which, n)
     want = Theirs()(**maps).reshape(n, -1).T
-    assert rel(saturated(offset)(**maps), want) < 1e-5
+    assert rel(saturated(offset)(**on(device, **maps)).cpu(), want) < 1e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1036,12 +1053,14 @@ def test_the_steady_state_on_a_basis_is_its_projection():
     assert rel(small._simulate(x, False), small._simulate(x, True)[:, -1:]) < 2e-5
 
 
-def test_blochsim_gives_the_same_steady_state():
+@pytest.mark.parametrize("device", DEVICES)
+def test_blochsim_gives_the_same_steady_state(device):
     models = pytest.importorskip("blochsim.models")
     T1, T2, B1 = tissue(9)
     args = dict(flip=torch.linspace(5, 60, 50), TR=12.0, TI=20.0, repetitions="auto")
     want = models.MRFModel(**args)(T1=T1, T2=T2, B1=B1).T
-    assert rel(mr.MRF(**args)(T1, T2, B1), want) < 2e-4  # which it is off by
+    got = mr.MRF(**args)(**on(device, T1=T1, T2=T2, B1=B1)).cpu()
+    assert rel(got, want) < 2e-4  # which it is off by
 
 
 def test_the_number_of_orders_can_follow_from_the_train():
@@ -1357,15 +1376,19 @@ def test_long_trains_are_replayed_in_stretches(device, states, monkeypatch):
     assert rel(grads[0], grads[1]) < 1e-5
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("pools", ["", "B"])
-def test_blochsim_gives_the_same_gradient_by_the_sequence(pools):
+def test_blochsim_gives_the_same_gradient_by_the_sequence(pools, device):
     models = pytest.importorskip("blochsim.models")
     T1, T2, B1 = tissue(21)
     more = pools_of_tissue(pools, 21)
     grads = []
     for Model in (mr.MRF, models.MRFModel):
         flips = (60 * torch.rand(80, generator=gen(1))).requires_grad_()
-        y = Model(flip=flips, TR=12.0, TI=20.0)(T1=T1, T2=T2 + 20, B1=B1, **more)
+        maps = on(
+            device if Model is mr.MRF else "cpu", T1=T1, T2=T2 + 20, B1=B1, **more
+        )
+        y = Model(flip=flips, TR=12.0, TI=20.0)(**maps).cpu()
         y = y if Model is mr.MRF else y.T
         v = torch.randn(y.shape, dtype=torch.complex64, generator=gen(2))
         (y * v.conj()).real.sum().backward()
