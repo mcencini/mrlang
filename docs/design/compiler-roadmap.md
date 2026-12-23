@@ -125,6 +125,15 @@ gains little time there, but two copies of the rules (Python at run time,
 C++ at build time) would drift, and the first rule already has both
 (`Plan::absorb` and the Python that builds the same product).
 
+**Started:** `runtime/common/rules.h` holds the first deciding rule, the
+split of a product into passes (what was `Plan::absorb` in the compiler),
+over a plain description of the factors. `EmitLines.cpp` describes its
+`mri.compose` to it and reads the answer back as operations;
+`runtime/cpu/rules.cpp` is the same source as `rules_cpu_*.so` in the
+wheel (134 KiB), and `mrlang._rules.passes(op)` asks it about a Python
+product. Nothing at run time chooses by it yet: the next steps are the
+catalog look-up by pass, and the normal-operator rewrites written there.
+
 **What stays in Python:** the classes the user writes (`mr.Sense`,
 `mr.NUFFT`, `@`, `.H`, `.N`, `plan()` as text), which become thin
 descriptions handed to the library; `TorchOp` and user torch functions,

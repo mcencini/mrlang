@@ -15,6 +15,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "common/rules.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
 
@@ -26,6 +27,7 @@
 
 #include <string>
 
+namespace rules = mrlang::rules;
 using namespace mlir;
 using namespace mrlang::mri;
 
@@ -115,117 +117,58 @@ struct Plan {
   Lines lines = None;
   bool cropped = false;
 
-  bool absorb(const Factor &f) {
-    if (auto p = dyn_cast<PadOp>(f.op)) {
-      if (!p.getCorner()) {
-        if (!f.adjoint) {
-          if (lines != None || fill || resize)
-            return false;
-          resize = p;
-          return true;
-        }
-        if ((lines != Forward && lines != Inverse) || crop || resize || mix)
-          return false;
-        crop = p;
-        return true;
+  /// The rules are those of runtime/common/rules.h, which the run time
+  /// asks too: the factors are described to them, and what they answer by
+  /// place in the product is read back as operations.
+  bool take(ArrayRef<Factor> factors) {
+    std::vector<rules::Factor> all;
+    for (const Factor &f : factors) {
+      rules::Factor r;
+      r.adjoint = f.adjoint;
+      if (auto p = dyn_cast<PadOp>(f.op)) {
+        r.kind = rules::Kind::Pad;
+        r.corner = p.getCorner();
+      } else if (auto t = dyn_cast<FFTOp>(f.op)) {
+        r.kind = rules::Kind::FFT;
+        r.centred = t.getCentered();
+        r.inverse = t.getInverse();
+        r.axes.assign(t.getAxes().begin(), t.getAxes().end());
+      } else if (auto m = dyn_cast<MixOp>(f.op)) {
+        r.kind = rules::Kind::Mix;
+        r.packed = m.getPacked();
+      } else if (isa<MultiplyOp>(f.op)) {
+        r.kind = rules::Kind::Multiply;
       }
-      if (resize)
-        return false;
-      if (!f.adjoint) {
-        if (lines != None || fill)
-          return false;
-        fill = p;
-        return true;
-      }
-      if (lines != Both || !fill || cropped || !store.empty())
-        return false;
-      cropped = true;
-      return true;
+      all.push_back(std::move(r));
     }
-    if (auto t = dyn_cast<FFTOp>(f.op)) {
-      if (t.getInverse())
-        return false;
-      if (lines == None) {
-        // Zero-filled lines are transformed uncentred, there and back.
-        if (fill && (f.adjoint || t.getCentered()))
-          return false;
-        fft = t;
-        lines = f.adjoint ? Inverse : Forward;
-        stages.push_back({t, {}});
-        return true;
-      }
-      if (lines == Forward && f.adjoint && stages.size() == 1 && !resize && !crop &&
-          t.getAxes() == fft.getAxes() && t.getCentered() == fft.getCentered()) {
-        lines = Both;
-        return true;
-      }
-      // Another transform in the same direction, along axes none before
-      // it took: a stage of its own.
-      if ((lines == Forward && !f.adjoint) || (lines == Inverse && f.adjoint)) {
-        if (fill || mix || crop)
-          return false;
-        for (const Stage &st : stages)
-          for (int64_t a : st.fft.getAxes())
-            if (llvm::is_contained(t.getAxes(), a))
-              return false;
-        SmallVector<Factor> &held = lines == Forward ? waiting : store;
-        stages.back().after = std::move(held);
-        held.clear();
-        stages.push_back({t, {}});
-        return true;
-      }
+    rules::Lines found;
+    if (!found.take(all))
       return false;
-    }
-    if (auto m = dyn_cast<MixOp>(f.op)) {
-      if (lines != Forward || mix || !waiting.empty() || !m.getPacked())
-        return false;
-      mix = m;
-      return true;
-    }
-    if (isa<MultiplyOp>(f.op)) {
-      if (crop) {
-        tail.push_back(f);
-        return true;
-      }
-      switch (lines) {
-      case None:
-        if (fill || resize)
-          return false;
-        load.push_back(f);
-        return true;
-      case Forward:
-        if (mix)
-          return false;
-        waiting.push_back(f);
-        return true;
-      case Inverse:
-        store.push_back(f);
-        return true;
-      case Both:
-        if (fill && !cropped)
-          return false;
-        store.push_back(f);
-        return true;
-      }
-    }
-    return false;
-  }
 
-  /// Nothing follows: what waited after a transform that stands alone is
-  /// stored with it.
-  bool finish() {
-    if (lines == None || (fill && !(lines == Both && cropped)))
-      return false;
-    if (lines == Forward) {
-      if (mix)
-        return false;
-      store = std::move(waiting);
-      waiting.clear();
+    auto some = [&](const std::vector<int> &from, SmallVectorImpl<Factor> &to) {
+      for (int i : from)
+        to.push_back(factors[i]);
+    };
+    some(found.load, load);
+    some(found.waiting, waiting);
+    some(found.store, store);
+    some(found.tail, tail);
+    for (const rules::Stage &st : found.stages) {
+      stages.push_back({cast<FFTOp>(factors[st.fft].op), {}});
+      some(st.after, stages.back().after);
     }
-    if (lines != Both) {
-      stages.back().after = std::move(store);
-      store.clear();
-    }
+    if (found.resize >= 0)
+      resize = cast<PadOp>(factors[found.resize].op);
+    if (found.crop >= 0)
+      crop = cast<PadOp>(factors[found.crop].op);
+    if (found.fill >= 0)
+      fill = cast<PadOp>(factors[found.fill].op);
+    if (found.fft >= 0)
+      fft = cast<FFTOp>(factors[found.fft].op);
+    if (found.mix >= 0)
+      mix = cast<MixOp>(factors[found.mix].op);
+    lines = static_cast<Lines>(found.lines);
+    cropped = found.cropped;
     return true;
   }
 };
@@ -668,10 +611,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     flatten(apply.getOp(), false, factors);
 
     Plan plan;
-    for (const Factor &f : factors)
-      if (!plan.absorb(f))
-        return;
-    if (!plan.finish())
+    if (!plan.take(factors))
       return;
     if (plan.lines != Plan::Both) {
       emitChain(fn, apply, plan, output);

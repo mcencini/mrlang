@@ -1,0 +1,309 @@
+/* The rules that decide, without MLIR: the description of a product and
+ * what each of its factors becomes.
+ *
+ * This header is compiled twice.  The compiler (compiler/lib/Dialect/MRI/
+ * EmitLines.cpp) reads the factors out of `mri.compose` and writes the
+ * kernels of the passes these rules ask for, when the wheel is built.  The
+ * run time (runtime/cpu/rules.cpp, rules_cpu_*.so in the wheel) is asked
+ * the same question about the product the user wrote, on a machine that
+ * has no compiler.  One source, so that what is asked for at run time is
+ * what was written at build time.
+ *
+ * Nothing here may include MLIR, LLVM, CUDA or Python headers.
+ */
+#ifndef MRLANG_COMMON_RULES_H
+#define MRLANG_COMMON_RULES_H
+
+#include <algorithm>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace mrlang {
+namespace rules {
+
+enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4 };
+
+/* One factor of a product, in the order of application. */
+struct Factor {
+	Kind kind = Kind::Other;
+	bool adjoint = false;
+	bool corner = false;  /* Pad: the zeros follow the data */
+	bool centred = false; /* FFT */
+	bool inverse = false; /* FFT */
+	bool packed = false;  /* Mix: the upper triangle only */
+	std::vector<int64_t> axes; /* FFT */
+};
+
+/* A transform that stands alone, and the factors its last pass stores. */
+struct Stage {
+	int fft = -1;
+	std::vector<int> after;
+};
+
+/* What a product becomes as passes of line transforms, built by taking
+ * its factors one at a time in the order they are applied.  Each factor is
+ * absorbed by a rule, or the product is not one for line kernels.  Factors
+ * are named by their place in the product.
+ *
+ *  - a multiplication before any transform joins what the first pass
+ *    loads; after the last transform, what the last pass stores; after a
+ *    forward transform it waits, and becomes the middle of one kernel if
+ *    the transform back follows, or part of the store if nothing does;
+ *  - a zero-fill at the end of the axes joins the forward transform that
+ *    follows it (lines are read short), a crop the transform back before
+ *    it (lines are written short);
+ *  - a transform over several axes is a line transform along each; one
+ *    followed by its own adjoint, with only waiting factors between,
+ *    shares the pass along the innermost axis with it;
+ *  - a packed matrix after a forward transform waits as the
+ *    multiplications do, alone;
+ *  - a transform along other axes after one that stands alone is a stage
+ *    of its own: what waited is stored by the stage before (wave
+ *    encoding: along the readout, the wave's phase, along the phase
+ *    encodes);
+ *  - a centred zero-fill before the first transform is part of what the
+ *    first pass loads, a centred crop after the last of what the last
+ *    stores, and multiplications after the crop follow it there.
+ */
+struct Lines {
+	enum State : int32_t { None = 0, Forward = 1, Inverse = 2, Both = 3 };
+
+	std::vector<int> load, waiting, store, tail;
+	std::vector<Stage> stages;
+	int resize = -1, crop = -1; /* centred */
+	int fill = -1;              /* at the end of the axes */
+	int fft = -1, back = -1, mix = -1;
+	int uncrop = -1;            /* the crop after the transform back */
+	State lines = None;
+	bool cropped = false;
+
+	bool absorb(const std::vector<Factor>& all, int at)
+	{
+		const Factor& f = all[at];
+
+		switch (f.kind) {
+
+		case Kind::Pad:
+			if (!f.corner) {
+
+				if (!f.adjoint) {
+
+					if ((lines != None) || (fill >= 0) || (resize >= 0))
+						return false;
+
+					resize = at;
+					return true;
+				}
+
+				if (((lines != Forward) && (lines != Inverse)) || (crop >= 0) || (resize >= 0) || (mix >= 0))
+					return false;
+
+				crop = at;
+				return true;
+			}
+
+			if (resize >= 0)
+				return false;
+
+			if (!f.adjoint) {
+
+				if ((lines != None) || (fill >= 0))
+					return false;
+
+				fill = at;
+				return true;
+			}
+
+			if ((lines != Both) || (fill < 0) || cropped || !store.empty())
+				return false;
+
+			cropped = true;
+			uncrop = at;
+			return true;
+
+		case Kind::FFT:
+			if (f.inverse)
+				return false;
+
+			if (lines == None) {
+
+				/* Zero-filled lines are transformed uncentred, there and back. */
+				if ((fill >= 0) && (f.adjoint || f.centred))
+					return false;
+
+				fft = at;
+				lines = f.adjoint ? Inverse : Forward;
+				stages.push_back({ at, {} });
+				return true;
+			}
+
+			if ((lines == Forward) && f.adjoint && (1 == stages.size()) && (resize < 0) && (crop < 0)
+			    && (f.axes == all[fft].axes) && (f.centred == all[fft].centred)) {
+
+				lines = Both;
+				back = at;
+				return true;
+			}
+
+			/* Another transform in the same direction, along axes none
+			 * before it took: a stage of its own. */
+			if (((lines == Forward) && !f.adjoint) || ((lines == Inverse) && f.adjoint)) {
+
+				if ((fill >= 0) || (mix >= 0) || (crop >= 0))
+					return false;
+
+				for (const Stage& st : stages)
+					for (int64_t a : all[st.fft].axes)
+						if (f.axes.end() != std::find(f.axes.begin(), f.axes.end(), a))
+							return false;
+
+				std::vector<int>& held = (lines == Forward) ? waiting : store;
+
+				stages.back().after = std::move(held);
+				held.clear();
+				stages.push_back({ at, {} });
+				return true;
+			}
+
+			return false;
+
+		case Kind::Mix:
+			if ((lines != Forward) || (mix >= 0) || !waiting.empty() || !f.packed)
+				return false;
+
+			mix = at;
+			return true;
+
+		case Kind::Multiply:
+			if (crop >= 0) {
+
+				tail.push_back(at);
+				return true;
+			}
+
+			switch (lines) {
+
+			case None:
+				if ((fill >= 0) || (resize >= 0))
+					return false;
+
+				load.push_back(at);
+				return true;
+
+			case Forward:
+				if (mix >= 0)
+					return false;
+
+				waiting.push_back(at);
+				return true;
+
+			case Inverse:
+				store.push_back(at);
+				return true;
+
+			case Both:
+				if ((fill >= 0) && !cropped)
+					return false;
+
+				store.push_back(at);
+				return true;
+			}
+
+			return false;
+
+		case Kind::Other:
+			break;
+		}
+
+		return false;
+	}
+
+	/* Nothing follows: what waited after a transform that stands alone is
+	 * stored with it. */
+	bool finish()
+	{
+		if ((lines == None) || ((fill >= 0) && !((lines == Both) && cropped)))
+			return false;
+
+		if (lines == Forward) {
+
+			if (mix >= 0)
+				return false;
+
+			store = std::move(waiting);
+			waiting.clear();
+		}
+
+		if (lines != Both) {
+
+			stages.back().after = std::move(store);
+			store.clear();
+		}
+
+		return true;
+	}
+
+	bool take(const std::vector<Factor>& all)
+	{
+		for (int i = 0; i < (int)all.size(); i++)
+			if (!absorb(all, i))
+				return false;
+
+		return finish();
+	}
+};
+
+/* What a factor became, for whoever asks from outside (Python, a plan's
+ * text): its part and, for a part of a stage, which stage. */
+enum class Part : int32_t {
+	Load = 1,     /* in what the first pass loads */
+	Middle = 2,   /* between a transform and its adjoint, in one kernel */
+	Store = 3,    /* in what a stage's last pass stores */
+	Tail = 4,     /* after the crop, in the last store */
+	Transform = 5,
+	Back = 6,     /* the adjoint that shares the innermost pass */
+	Fill = 7,
+	Crop = 8,
+};
+
+inline void describe(const Lines& l, int count, int32_t* part, int32_t* stage)
+{
+	std::fill(part, part + count, 0);
+	std::fill(stage, stage + count, -1);
+
+	auto all = [&](const std::vector<int>& v, Part p, int s) {
+		for (int i : v) {
+			part[i] = (int32_t)p;
+			stage[i] = s;
+		}
+	};
+	auto one = [&](int i, Part p, int s) {
+		if (i >= 0) {
+			part[i] = (int32_t)p;
+			stage[i] = s;
+		}
+	};
+	const int last = (int)l.stages.size() - 1;
+
+	all(l.load, Part::Load, 0);
+	all(l.waiting, Part::Middle, 0);
+	all(l.store, Part::Store, last);
+	all(l.tail, Part::Tail, last);
+	one(l.mix, Part::Middle, 0);
+	one(l.fill, Part::Fill, 0);
+	one(l.resize, Part::Fill, 0);
+	one(l.crop, Part::Crop, last);
+	one(l.uncrop, Part::Crop, last);
+	one(l.back, Part::Back, 0);
+
+	for (int s = 0; s <= last; s++) {
+		one(l.stages[s].fft, Part::Transform, s);
+		all(l.stages[s].after, Part::Store, s);
+	}
+}
+
+} // namespace rules
+} // namespace mrlang
+
+#endif

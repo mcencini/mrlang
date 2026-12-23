@@ -383,6 +383,11 @@ def trains_library() -> ctypes.CDLL | None:
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
 
 
+def rules_library() -> ctypes.CDLL | None:
+    """The rules that decide (runtime/common/rules.h), on the host."""
+    return _module("rules", "cpu", [ctypes.c_void_p, ctypes.c_void_p])
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool, so one pool serves both
     and torch.set_num_threads governs it: through GNU's entry point on Linux,

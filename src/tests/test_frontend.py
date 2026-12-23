@@ -3040,6 +3040,11 @@ def test_generated_line_kernels_for_wave_encoding(encodes, masked, tmp_path):
         if made is None:
             pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
         fn, weights = made
+        # The run time's copy of the rules takes what the compiler took.
+        from mrlang import _rules
+
+        if _rules.rules_library() is not None:
+            assert _rules.passes(which).stages == 2
         x = torch.randn(which.ishape, dtype=torch.complex64, generator=g)
         y = torch.empty(which.oshape, dtype=torch.complex64)
         args = []

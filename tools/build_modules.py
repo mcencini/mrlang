@@ -47,11 +47,12 @@ MODULES = (
     "pulse",
     "sampled",
     "trains",
+    "rules",
 )
 # Modules that are another one's sources with other settings.
 VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 # Modules with no version for cards.
-HOST_ONLY = ("call", "design", "trains")
+HOST_ONLY = ("call", "design", "trains", "rules")
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
 # gradient design decides by comparisons, and gives the same waveform at every
 # instruction level, and as pypulseqpp, only if its arithmetic is the same.
