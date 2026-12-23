@@ -394,7 +394,7 @@ def _room(device: torch.device) -> int:
     room = settings.budget
     if room is None:
         room = free_memory(device) * (1 - settings.headroom) / 8
-    return int(min(2**28, room))
+    return int(min(AT_ONCE, room))
 
 
 def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
