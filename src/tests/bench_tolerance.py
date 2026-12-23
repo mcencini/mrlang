@@ -2,14 +2,14 @@
 Toeplitz function and a solve, 3-D radial data with a real temporal basis.
 
     python src/tests/bench_tolerance.py [cpu|cuda] [n=192] [coils=8] [rank=4]
-        [spokes=32] [iters=30] [budget=8G] [only=A^H|function|none]
+        [spokes=32] [iters=30] [budget=8G] [only=A^H|function|none] [bartorch=1]
     python src/tests/bench_tolerance.py cuda case=delics [data=DIR]
     python src/tests/bench_tolerance.py cpu case=delics solve=0
 
 ``case=delics`` has the sizes of mri2qmap-bartorch's experiment on Deli-CS (its
 README and prepare logs): 256^3, 6 virtual coils, rank 4, 500 frames of 6 spirals
-of 1678 samples, density weights, and its 10 first conjugate gradient steps
-without a penalty.  ``data=DIR`` reads what its ``prepare`` wrote; without it,
+of 1678 samples, density weights, and its 34 conjugate gradient steps with
+their penalties.  ``data=DIR`` reads what its ``prepare`` wrote; without it,
 the spirals are those of its synthetic.py.  ``solve=0`` times ``A^H y`` alone.
 
 Errors are against everything at 1e-6 with an upsampling of 2; the image's is
@@ -36,7 +36,7 @@ n, coils, rank, spokes, iters = (
 )
 delics = given.get("case") == "delics"
 if delics:
-    n, coils, rank, iters = 256, 6, 4, int(given.get("iters", 10))
+    n, coils, rank, iters = 256, 6, 4, 34
 solves = given.get("solve", "1") != "0"
 only = given.get("only", "")
 SETTINGS = [(1e-3, 1.25), (3e-4, 1.25), (1e-4, 1.25), (1e-4, 2.0), (1e-5, 2.0)]
@@ -138,6 +138,41 @@ def off(x, y):
     return float((x - y).norm() / y.norm())
 
 
+#: The noise levels its reconstruction anneals the penalty by (prepare and recon
+#: logs of its results/r8_final): rho = 0.05 mean(diag A^H A) / level^2.
+LEVELS = (0.196, 0.114, 0.067, 0.045, 0.030, 0.026, 0.023, 0.020)
+
+
+def experiment(N, b, diagonal):
+    """The solves of mri2qmap-bartorch's reconstruction (``reconstruct`` in its
+    recon.py): 10 steps without a penalty, then 8 rounds of 3 steps that pull
+    towards the denoised image.  The denoiser and the dictionary are left out:
+    the image itself stands for theirs, which lets every error through."""
+    x = mr.cg(N, b, iters=10, tol=0.0)
+    for level in LEVELS:
+        rho = 0.05 * diagonal / level**2
+        x = mr.cg(N, b + rho * x, lam=rho, x0=x, iters=3, tol=0.0)
+    return x
+
+
+def theirs(maps, traj, basis, weights):
+    """bartorch's encoding at its defaults, computing on ``device``."""
+    from bartorch import linop
+
+    shots = 6 if delics else 1
+    frames = traj.shape[0]
+    if weights is not None:
+        weights = weights.reshape(frames, shots, -1)
+    return linop.NoncartesianSense(
+        maps,
+        (rank, n, n, n),
+        traj=traj.reshape(frames, shots, -1, 3),
+        weights=weights,
+        basis=basis,
+        device=device,
+    )
+
+
 def main():
     x = y = None
     if "data" in given:
@@ -167,6 +202,8 @@ def main():
     del x
 
     def solve(N, b):
+        if delics:
+            return experiment(N, b, diagonal)
         return mr.cg(N, b, lam=lam, iters=iters, tol=0.0)
 
     b = encoding(BEST).H(y)
@@ -186,11 +223,16 @@ def main():
         lam = float(v.norm())
         v /= lam
     lam *= 0.0 if delics else 1e-2  # none in the experiment's first steps
+    v = torch.randn_like(b).sgn()  # Hutchinson's estimate, as its mean_diagonal
+    diagonal = float(torch.vdot(v.ravel(), N(v).ravel()).real / v.norm() ** 2)
     del v
     once, _, taken = seconds(lambda: N(b), 5)
     print(f"normal operator {1e3 * once:.1f} ms, peak {taken} MiB (kept + added)")
     took, exact, taken = seconds(lambda: solve(N, b), 1)
-    print(f"{iters} steps of cg {took:.2f} s, peak {taken} MiB")
+    steps = (
+        "34 steps of cg, as in the experiment," if delics else f"{iters} steps of cg"
+    )
+    print(f"{steps} {took:.2f} s, peak {taken} MiB")
     print("| varies | tolerance, upsampling | s | peak MiB | its error | image's |")
     print("|---" * 6 + "|", flush=True)
     for how in (*SETTINGS, BEST):
@@ -202,6 +244,22 @@ def main():
                 f"| A^H y | {how[0]:g}, {how[1]:g} | {took:.3f} | {taken} | {errors} |"
             )
             del A, this
+    if only in "A^H y bartorch" and "bartorch" in given:
+        A = theirs(maps, traj, basis, weights)
+        ours = y.reshape(A.oshape)
+        took, this, taken = seconds(lambda: A.adjoint(ours))
+        errors = f"{off(this, b):.1e} | {off(solve(N, this), exact):.1e}"
+        print(f"| A^H y | bartorch, defaults | {took:.3f} | {taken} | {errors} |")
+        # Its own normal and conjugate gradients from there: all of it at its defaults.
+        from bartorch import optim
+
+        if not delics:
+            took, x, taken = seconds(
+                lambda: optim.cg_normal(this, A, lam, maxiter=iters), 1
+            )
+            text = f"{took:.3f} | {taken} | | {off(x.to(device), exact):.1e}"
+            print(f"| cg | bartorch, defaults | {text} |", flush=True)
+        del A, this, ours
     reference = N(b)
     N = None
     for how in (*SETTINGS, BEST):
