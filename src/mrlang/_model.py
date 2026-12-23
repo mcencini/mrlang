@@ -511,7 +511,7 @@ class IRGNMBlock(torch.nn.Module):
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
         if self.inner is None:
             rhs = gradient - scale * (x - xref)
-            M = around(self.precond, J, float(alpha))
+            M = around(self.precond, J, float(alpha.detach()))
             settings = {"iters": self.cg_iters, "tol": self.cg_tol, "precond": M}
             d = cg(normal, rhs, lam=scale, **settings)
             new = x + d.to(x.dtype)
