@@ -90,12 +90,12 @@ def test_what_a_short_card_leaves_to_the_host(monkeypatch):
     monkeypatch.setattr(_stream, "_device", lambda d: card)
     for free, apart in ((8, 0), (6, 0), (5, 1), (4, 2), (1, 2)):
         monkeypatch.setattr(_stream, "free_memory", lambda _, n=free: n * one * 5 // 4)
-        assert _stream.apart(b, 4, card, 2) == apart
-        assert _stream.apart(b, 4, torch.device("cpu"), 2) == 0
+        assert _stream.apart(b, 4, card, [1, 1]) == apart
+        assert _stream.apart(b, 4, torch.device("cpu"), [1, 1]) == 0
     monkeypatch.setattr(_stream, "free_memory", lambda _: 100 * one)
     with mr.memory(budget=5 * one):
-        assert _stream.apart(b, 4, card, 2) == 1
-        assert _stream.apart(b, 5, card, 1) == 1
+        assert _stream.apart(b, 4, card, [1, 1]) == 1
+        assert _stream.apart(b, 5, card, [1]) == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
@@ -105,7 +105,7 @@ def test_cg_from_host_memory(precond):
     how = {"iters": 8, "precond": mr.Circulant(A) if precond else None}
     want = mr.cg(A.N, b, lam=0.1, **how).cpu()
     with mr.memory(budget="1MiB"):  # the vectors alone take two
-        assert _stream.apart(b, 4, b.device, 2) == 2
+        assert _stream.apart(b, 4, b.device, [1, 1]) == 2
         assert rel(mr.cg(A.N, b, lam=0.1, **how).cpu(), want) < 1e-6
     host = b.cpu().requires_grad_()
     got = mr.cg(A.N, host, lam=0.1, device="cuda", **how)
@@ -726,3 +726,121 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array():
         want = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     assert rel(x, want) < 1e-4
     assert seen and all(seen)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("warm", [False, True])
+def test_admm_without_the_step_nobody_reads(device, native, warm, monkeypatch):
+    """Without gradients the priors are not applied after the last solve,
+    unless the residuals need it, and the image is the same."""
+    A, b = problem(device)
+    if not native:
+        monkeypatch.setattr(_native, "library", lambda *_: None)
+    calls, seen = [], []
+
+    def shrink(v, step):
+        calls.append(step)
+        return mr.soft_threshold(v, 0.1 * step)
+
+    denoiser = mr.priors.ImplicitPrior(lambda v: shrink(v, 1.0))
+    priors = [denoiser, mr.priors.TotalVariation((-2, -1), 0.05)]
+    how = {"iters": 5, "x0": b if warm else None}
+    how["monitor"] = lambda i, x: seen.append(i)
+    want = mr.admm(A.N, b, priors, **how)
+    # One more finds out whether the prior has something to differentiate.
+    assert len(calls) == 6 + warm and seen == list(range(5))
+    calls.clear(), seen.clear()
+    with torch.no_grad():
+        got = mr.admm(A.N, b, priors, **how)
+        assert len(calls) == 4 + warm and seen == list(range(5))
+        assert torch.equal(got, want)
+        calls.clear()
+        mr.admm(A.N, b, priors, reltol=1e-12, **how)
+        assert len(calls) == 5 + warm
+
+
+SPLITS = {
+    "l1": lambda: [mr.priors.L1(0.05)],
+    "denoiser": lambda: [mr.priors.ImplicitPrior(lambda v: 0.9 * v)],
+    "in place": lambda: [mr.priors.ImplicitPrior(lambda v: v.mul_(0.9))],
+    "two": lambda: [mr.priors.L2(0.1), mr.priors.TotalVariation((-2, -1), 0.05)],
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", list(SPLITS))
+@pytest.mark.parametrize("warm", [False, True])
+def test_admm_with_arrays_in_host_memory(device, name, warm):
+    """One array after another, in the planned order: the same numbers."""
+    A, b = problem(device)
+    priors, x0 = SPLITS[name](), b.flip(0) if warm else None
+    G = [p.transform(b.shape) for p in priors]
+    balance = _solvers._Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
+    order, _ = _native.movable(priors, G, balance, x0, None)
+    assert len(order) == (4 if name != "two" else 4 - warm)
+    seen = []
+
+    def run(apart):
+        inner, seen_by = {"iters": 4, "tol": 0.0}, lambda i, x: seen.append(x.cpu())
+        rhos = [0.5, 1.0, 2.0]
+        args = A.N, b, priors, G, rhos, 5, inner, x0, 1.6, balance, False, seen_by
+        with torch.no_grad(), _stream.reserve(b, 8):
+            x, u, _ = _native.admm(*args, apart=apart)
+        return [x.cpu(), *(v.cpu() for v in u)]
+
+    want = run(0)
+    count = len(seen)
+    for apart in range(1, len(order) + 1):
+        for got, wanted in zip(run(apart), want, strict=True):
+            assert torch.equal(got, wanted)
+        assert torch.equal(seen[-1], seen[count - 1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("name", list(SPLITS))
+def test_admm_from_host_memory(name):
+    A, b = problem("cuda", (256, 240))
+    host = b.cpu()
+    how = {"iters": 6, "rho": 0.5}
+    want = mr.admm(A.N, b, SPLITS[name](), **how).cpu()
+    with mr.memory(budget="1MiB"), torch.no_grad():
+        assert rel(mr.admm(A.N, b, SPLITS[name](), **how).cpu(), want) < 1e-6
+        got = mr.admm(A.N, host, SPLITS[name](), device="cuda", **how)
+        assert got.device.type == "cpu" and rel(got, want) < 1e-6
+    if name == "in place":  # autograd takes no such step
+        return
+    grads = []
+    for leaf in (host.clone().requires_grad_(), b.clone().requires_grad_()):
+        x = mr.admm(A.N, leaf, SPLITS[name](), device="cuda", **how)
+        assert x.device == leaf.device
+        x.abs().square().sum().backward()
+        grads.append(leaf.grad.cpu())
+    assert rel(*grads) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", list(SPLITS))
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_admm_starts_a_linear_solve_from_the_last_one(device, name, dynamic):
+    """One product with the normal operator less for each, but for the first
+    and every tenth, whatever becomes of rho: the numbers of the Python loop."""
+    A, b = problem(device)
+    calls = []
+
+    def normal(x):
+        calls.append(1)
+        return A.N(x)
+
+    how = {"iters": 23, "cg_iters": 3, "cg_tol": 0.0, "rho": 0.5}
+    if dynamic:
+        how |= {"dynamic_rho": True, "mu": 1.2}
+    else:
+        how["rho"] = [0.3 * 1.1**i for i in range(23)]
+    with torch.no_grad():
+        got = mr.admm(normal, b, SPLITS[name](), **how)
+        assert len(calls) == 23 * 3 + 2
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_native, "library", lambda *_: None)
+            want = mr.admm(normal, b, SPLITS[name](), **how)
+    assert rel(got, want) < 2e-5

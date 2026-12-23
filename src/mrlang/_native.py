@@ -24,6 +24,7 @@ from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
 
 KERNEL, HOST, SCALE, ADD = range(4)
 APART = 2  # a start in host memory, as in runtime/solvers.h
+CG_P = 2  # the search direction, likewise
 INPUT, OUTPUT = -1, -2
 MAX_ARGS, MAX_RANK = 160, 8
 
@@ -500,15 +501,25 @@ def _hooks(
 ) -> Hooks:
     def prox(_context, index: int, buffer: int, step: float) -> int:
         def call() -> None:
-            z = pool.buffers[buffer]
-            out = steps[index].call(z, step)
+            z = at = pool.buffers[buffer]
+            if z.device != pool.device:
+                # A prior sees the card: in the search direction's array,
+                # which nobody needs between two linear solves.
+                at = pool.buffers[CG_P].copy_(z)
+            out = steps[index].call(at, step)
             if out is not z:
                 z.copy_(out)
 
         return pool.guard(call)
 
     def watch(_context, i: int, buffer: int) -> int:
-        return pool.guard(lambda: monitor(i, pool.buffers[buffer]))
+        def call() -> None:
+            x = pool.buffers[buffer]
+            if x.device != pool.device:
+                torch.cuda.current_stream(pool.device).synchronize()
+            monitor(i, x)
+
+        return pool.guard(call)
 
     def tune(_context, rho: float, lam: float) -> int:
         return pool.guard(lambda: precond.set(rho, lam))
@@ -576,7 +587,7 @@ class Admm(ctypes.Structure):
         *[(n, ctypes.c_int32) for n in ("b", "t", "hz", "hu", "fresh")],
         *[(n, ctypes.c_int32) for n in ("started", "residuals", "dynamic_rho")],
         *[(n, ctypes.c_int32) for n in ("dynamic_tau", "relative_norm", "hogwild")],
-        ("padding", ctypes.c_int32),
+        *[(n, ctypes.c_int32) for n in ("image_only", "apart", "padding")],
         ("rho", ctypes.c_double),
         ("cg_done", ctypes.c_int64),
     ]
@@ -616,6 +627,22 @@ def _start(b: torch.Tensor, x0: torch.Tensor | None) -> torch.Tensor:
     return x if x0 is None else x.copy_(x0)
 
 
+def _room(like: torch.Tensor, device, shape=None, apart=False) -> torch.Tensor:
+    """An array of a solve on ``device``, or ``apart`` from it: in page-locked
+    host memory, which the passes of a card read and write where it is."""
+    shape = like.shape if shape is None else shape
+    if apart and device.type == "cuda":
+        return torch.empty(shape, dtype=like.dtype, pin_memory=True)
+    return torch.empty(shape, dtype=like.dtype, device=device)
+
+
+def _settle(device: torch.device) -> None:
+    """Before the host reads what the card wrote into its memory, or uses that
+    memory for something else."""
+    if device.type == "cuda":
+        torch.cuda.current_stream(device).synchronize()
+
+
 def cg(
     normal, b, lam, x0, iters, tol, check, precond=None, device=None, apart=0
 ) -> torch.Tensor:
@@ -629,15 +656,10 @@ def cg(
     src/bartorch/optim/_linear.py; mri2qmap-bartorch's ``--cg host``)."""
     device = b.device if device is None else device
 
-    def room(i: int) -> torch.Tensor:
-        if i < apart and device.type == "cuda":
-            return torch.empty(b.shape, dtype=b.dtype, pin_memory=True)
-        return torch.empty(b.shape, dtype=b.dtype, device=device)
-
-    x, r = room(0), room(1)
+    x, r, p, q = (_room(b, device, apart=i < apart) for i in range(4))
     r.copy_(b.detach())
     x = x.zero_() if x0 is None else x.copy_(x0)
-    pool = Pool([x, r, room(2), room(3)], device)
+    pool = Pool([x, r, p, q], device)
     started = 0 if x0 is None else APART if apart else 1
     program = Program(normal, pool)
     z, inverse = -1, None
@@ -652,8 +674,8 @@ def cg(
     try:
         _launch("cg", pool, ctypes.byref(system), *args)
     finally:
-        if x.device != device:  # the host reads x next, and may reuse r
-            torch.cuda.current_stream(device).synchronize()
+        if apart:
+            _settle(device)
     return x
 
 
@@ -720,15 +742,27 @@ def admm(
     hogwild,
     monitor,
     precond=None,
+    image_only=False,
+    device=None,
+    apart=0,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
+    With ``image_only`` the priors are not applied after the last solve.
 
     Holds x and the residual of the linear system, z and u of every prior,
     and one block of memory for what is needed at different times: the other
     vectors of the linear solve; ``G x`` where the residuals are wanted; the
     coefficients of a wavelet prior.
+
+    ``apart`` counts the arrays kept in page-locked host memory, in the order
+    of ``movable``: the solver's passes use them there, and a prior that is
+    called back gets its argument on the card, in memory the linear solve
+    leaves free meanwhile.
     """
-    n, x = b.numel(), _start(b, x0)
+    device = b.device if device is None else device
+    away = set(movable(priors, G, balance, x0, precond)[0][:apart])
+    n, x = b.numel(), _room(b, device, apart="x" in away)
+    x = x.zero_() if x0 is None else x.copy_(x0)
     shapes = [tuple(b.shape) if g is None else tuple(g.oshape) for g in G]
     sizes = [math.prod(s) for s in shapes]
     linear = any(g is not None for g in G)
@@ -738,12 +772,15 @@ def admm(
     beside += [math.prod(w) for w in wholes if w]
     vectors = (3 if linear else 2) + (precond is not None)
     room = max([vectors * n, *beside])
-    room = torch.empty(room, dtype=b.dtype, device=b.device)
+    room = torch.empty(room, dtype=b.dtype, device=device)
 
     def part(shape, at: int = 0) -> torch.Tensor:
         return room[at : at + math.prod(shape)].view(shape)
 
-    pool = Pool([x, torch.empty_like(x), part(b.shape), part(b.shape, n)])
+    r = _room(b, device, apart="r" in away)
+    pool = Pool([x, r, part(b.shape), part(b.shape, n)], device)
+    if b.device != device:  # read once an iteration, by a pass
+        b = _room(b, device, apart=True).copy_(b)
     at_b = pool.add(b.contiguous())
     at_t = pool.add(part(b.shape, 2 * n)) if linear else -1
     at_z = pool.add(part(b.shape, (vectors - 1) * n)) if precond is not None else -1
@@ -752,12 +789,13 @@ def admm(
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
     N = Program(normal, pool)
     splits, steps, programs, duals = [], [], [], []
-    for g, p, shape, size, whole in zip(G, priors, shapes, sizes, wholes, strict=True):
+    each = zip(G, priors, shapes, sizes, wholes, strict=True)
+    for j, (g, p, shape, size, whole) in enumerate(each):
         at = pool.add(part(whole)) if whole else -1
         step = ProxStep(p, shape, pool, iters + 1, x0 is None, at)
         steps.append(step)
         programs.append(None if g is None else [Program(o, pool) for o in (g, g.H)])
-        z, u = pool.new(shape), pool.new(shape)
+        z, u = (pool.add(_room(b, device, shape, (k, j) in away)) for k in "zu")
         duals.append(u)
         # G x: apart where there is room, so that one pass does the rest.
         v = pool.add(part(shape)) if g is not None and size <= len(room) else -1
@@ -784,10 +822,36 @@ def admm(
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),
         *(at_b, at_t, hz, hu, fresh, int(x0 is not None), int(balance.wanted)),
         *(int(balance.move), int(balance.dynamic_tau), int(balance.relative)),
-        *(int(hogwild), 0, 0.0, 0),
+        *(int(hogwild), int(image_only), int("x" in away), 0, 0.0, 0),
     )
-    _launch("admm", pool, ctypes.byref(run))
+    try:
+        _launch("admm", pool, ctypes.byref(run))
+    finally:
+        if away or b.device != device:
+            _settle(device)
     return x, [pool.buffers[u] for u in duals], run.rho
+
+
+def movable(priors, G, balance, x0, precond) -> tuple[list, list[int]]:
+    """The arrays of ADMM that only its own passes touch, least used first,
+    and their sizes as a multiple of the image (None: that of ``G x``).
+
+    What a prior's transform reads or writes is not among them, nor what a
+    compiled low-rank or wavelet step works in, nor the residual where a
+    preconditioner reads it."""
+    from . import priors as P
+
+    if balance.wanted:  # G^H u and G^H z are taken of all of them
+        return [], []
+    found = [("u", j) for j, g in enumerate(G) if g is None or x0 is None]
+    for j, (g, p) in enumerate(zip(G, priors, strict=True)):
+        if g is None and not isinstance(p, P.LocallyLowRank | P.Wavelet):
+            found.append(("z", j))
+    if all(g is None for g in G):
+        found.append("x")
+    if precond is None:
+        found.append("r")
+    return found, [None if type(k) is tuple else 1 for k in found]
 
 
 class Point(ctypes.Structure):

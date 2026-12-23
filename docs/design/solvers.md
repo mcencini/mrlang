@@ -100,6 +100,35 @@ between them with `--cg card|host`. `mr.cg(N, b, device="cuda")` takes `b` from 
 memory and returns the image there. The Toeplitz normals write into the solver's
 vector, instead of a volume of their own that is then copied.
 
+On an A40, the 34 cg steps of mri2qmap-bartorch's Deli-CS experiment (256^3, 6 coils,
+rank 4; `bench_tolerance.py cuda case=delics only=vectors`), MiB held + added:
+
+| In host memory | Whole card | 8 GB free |
+|---|---|---|
+| before this change | 15.2 s, 4413 + 4363 | |
+| nothing | 15.1 s, 4413 + 3851 | 17.6 s, 3773 + 3653 |
+| the image | 16.5 s, - 512 | 19.0 s, 3773 + 3141 |
+| and the residual | 18.3 s, - 1024 | 20.6 s, 3773 + 2827 |
+| as planned | as nothing | 18.6 s, 3773 + 3339 |
+| the caller's arrays too | 19.2 s, 3901 + 2827 | 21.3 s, 3261 + 2827 |
+
+The images are equal bit for bit. With 8 GB free the operator's function is in host
+memory as well, which is most of the difference between the columns.
+
+ADMM's linear solves start from the image of the one before, which costs one product
+with the normal operator more than the steps themselves. But a solve ends with its
+residual, and the next right-hand side differs only in the splits and in `rho`. So the
+next residual follows from the last one, the splits before and after, and `K x` where
+`rho` has changed. BART, bartorch and mri2qmap-bartorch form it anew; here only every
+tenth is, against rounding. Products with the normal operator, 48 x 48 radial total
+variation, errors to the solution equal to 1 %:
+
+| ADMM iterations | Before | Now |
+|---|---|---|
+| 100, 3 steps each | 399 | 309 |
+| 400, cg to 1e-5 | 1018 | 658 |
+| 400, preconditioned | 837 | 477 |
+
 On CUDA, scalars stay on the card as partial sums. A read makes the card wait
 (about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
 residuals, all of them in one read.

@@ -208,6 +208,18 @@ struct Replace {
   }
 };
 
+/// r += a - b;  |a|^2
+struct Join {
+  static constexpr int In = 0, Out = 1;
+  const cx *a, *b;
+  cx *r;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    const cx v = a[i];
+    s[0] += square<S>(v);
+    r[i] = r[i] + (v - b[i]);
+  }
+};
+
 /// |g - z|^2, |g|^2 and |z|^2
 struct Measure {
   static constexpr int In = 0, Out = 3;
@@ -366,6 +378,9 @@ public:
       run(Residual<true>{c(x), c(r), c(q), c(t), real(rho), real(lam)}, n, {}, {SIZE});
     else
       run(Residual<false>{c(x), c(r), c(q), nullptr, 0, real(lam)}, n, {}, {SIZE});
+  }
+  void join(void *a, void *b, void *r, int64_t n) {
+    run(Join{c(a), c(b), c(r)}, n, {}, {SIZE});
   }
   void start(void *r, void *p, bool started, int64_t n) {
     run(Start{c(r), c(p)}, n, {}, {rs});
