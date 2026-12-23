@@ -81,6 +81,10 @@ def prepare() -> None:
 
 def run_bart(device: str) -> None:
     options = "-L -d4 -l1 -i8 -C100 -j0.09 -B0.0 -n".split()
+    # What moba did by itself when the notebook was written, and its own tests
+    # ask for since: without it the penalty leaves nothing of the maps.
+    options += "--other pinit=1:1:2:1 --scale_data=5000. --scale_psf=1000.".split()
+    options += ["--normalize_scaling"]
     options += ["-g"] * (device == "cuda")
     start = time.time()
     bart(
@@ -104,6 +108,27 @@ def curves(t: torch.Tensor, size: int) -> torch.Tensor:
     return torch.linalg.svd(D, full_matrices=False)[2][:size].contiguous()
 
 
+def scales(y, k, spatial) -> tuple[float, float]:
+    """What ``moba --normalize_scaling`` multiplies the data's images and the
+    encoding's normal operator by, for ``--scale_data=5000 --scale_psf=1000``:
+    from the norm of the images of every frame, and of the pattern on a grid
+    twice as wide, 4 times the density there."""
+    import mrlang as mr
+
+    def energy(x: torch.Tensor) -> float:  # torch's norm of 2e7 numbers is 2 % off
+        return float(torch.view_as_real(x).square().sum())
+
+    images = pattern = 0.0
+    for part in torch.arange(len(k)).split(50):
+        each = torch.eye(len(part), device=y.device)  # keeps the frames apart
+        A = mr.NUFFT(k[part], (len(y), len(part), *spatial), basis=each)
+        images += energy(A.H(y[:, part]))
+        wide = (1, len(part), *(2 * n for n in spatial))
+        A = mr.NUFFT(2 * k[part], wide, basis=each)
+        pattern += energy(A.H(torch.ones_like(y[:1, part])))
+    return 5000 / images**0.5, 1000 / (4 * pattern**0.5)
+
+
 def fit(y, k, t, spatial, size: int, **changes) -> torch.Tensor:
     import mrlang as mr
 
@@ -111,11 +136,12 @@ def fit(y, k, t, spatial, size: int, **changes) -> torch.Tensor:
     B = curves(t, size).to(y.device)
     M = mr.LookLocker(t.to(y.device), spatial, basis=B)
     G = mr.JointCoils(M, coils)
-    F = mr.NUFFT(k, G.oshape, basis=B) @ G
+    data, psf = scales(y, k, spatial)
+    F = psf**0.5 * (mr.NUFFT(k, G.oshape, basis=B) @ G)
     wavelet = P.Wavelet((-2, -1), 1.0, joint_axes=0)
     maps = P.Successive(wavelet, P.Parts((1, P.RealAbove()), (2, None)))
     return mr.irgnm(
-        *(F, y, G.initial(1.0, device=y.device)),
+        *(F, data / psf**0.5 * y, G.initial(2.0, 1.0, 1.0, device=y.device)),
         cg_tol=1e-3,
         prior=P.Parts((3, maps), (coils, None)),
         ridge=torch.tensor([0.0] * 3 + [1.0] * coils).reshape(-1, 1, 1),

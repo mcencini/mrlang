@@ -232,6 +232,10 @@ slice, at the voxel's own B1, and the signal is the mean over the slice:
     seq = mr.MRF(flip, TR=12.0, TI=20.0, shape=mr.PulseShape.sinc(2.0),
                  slice_samples=21)
 
+A pulse acts at one moment. Where it is long against T2 or TR, as in balanced
+trains, `train.pulse(flip, phase, shape, parts=6)` plays it in pieces that the
+tissue relaxes and precesses between; the train then needs no waits for it.
+
 The operator of a sampled pulse is also there on its own, for pulse design:
 
 ```python

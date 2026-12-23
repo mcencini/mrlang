@@ -476,7 +476,10 @@ class Normalized(Prior):
         return Normalized(self.prior._steady(), self.axes)
 
     def _norm(self, v):
-        norm = torch.linalg.vector_norm(v, dim=self.axes, keepdim=True)
+        # Not vector_norm, which adds up one by one on the CPU: 2 % off for the
+        # 2e7 voxels of a volume in single precision.
+        parts = (v.real, v.imag) if v.is_complex() else (v,)
+        norm = sum(p.square().sum(self.axes, keepdim=True) for p in parts).sqrt()
         return torch.where(norm > 0, norm, 1.0)
 
     def prox(self, v, step):

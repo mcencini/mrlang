@@ -22,13 +22,14 @@ import sys
 import time
 
 import torch
-from bench_bart_t1 import bart, read
+from bench_bart_t1 import bart, read, scales
 
 # ``func/opts.sh``
 SIDE, PULSES, COILS = 192, 1000, 3
 FLIP, TR, TE, RF, SPOILER = 45.0, 4.88e-3, 2.44e-3, 1e-3, 15e-3
 GRADIENT, THICKNESS, NOMINAL, SPINS = 0.012, 0.02, 0.005, 21  # T/m, m, m
 T2_SCALE = 30.0
+PARTS = 6  # of a pulse, between which the tissue relaxes
 #: Seconds, tube by tube, the water around them first (``simulation.sh``).
 T1 = "3 2.965 2.224 1.934 1.582 1.529 1.047 0.839 0.630 0.455 0.310 0.327 0.196"
 T1 = [float(t) for t in (T1 + " 0.139 0.116").split()]
@@ -81,20 +82,19 @@ def run_bart(device: str) -> None:
     print(f"BART, {device}: {time.time() - start:.1f} s, peak {peak:.0f} MiB of RAM")
 
 
-def sequence(spins: int = SPINS):
+def sequence():
     """The train, its slice profile and BART's scale of the signal."""
     import mrlang as mr
 
-    shape = mr.PulseShape.sinc(1e3 * RF, 4.0) if spins > 1 else None
-    a, half = math.radians(FLIP), RF / 2
-    train = mr.Train().invert().wait(SPOILER + half)
-    train.pulse(a / 2, math.pi, shape).wait(TE)
+    shape, a = mr.PulseShape.sinc(1e3 * RF, 4.0, samples=240), math.radians(FLIP)
+    train = mr.Train().invert().wait(SPOILER)
+    train.pulse(a / 2, math.pi, shape, parts=PARTS).wait(TE - RF)
     for i in range(PULSES):
-        train.pulse(a, math.pi * (i % 2), shape).wait(TE - half)
-        train.sample(math.pi * (i % 2)).wait(TR - TE + half)
+        train.pulse(a, math.pi * (i % 2), shape, parts=PARTS).wait(TE - RF)
+        train.sample(math.pi * (i % 2)).wait(TR - TE)
     selected = 4 / RF / (42.577478e6 * GRADIENT)  # m
     made = mr.EPGSequence(
-        train, states=1, slice_samples=spins, slice_extent=THICKNESS / selected
+        train, states=1, slice_samples=SPINS, slice_extent=THICKNESS / selected
     )
     # Relative to 1 mm of slice and to the steady state (``blochfun.c``), and
     # turned from the imaginary axis, where these pulses leave it, to the real.
@@ -119,29 +119,12 @@ def load(device: str):
     return y.contiguous().to(device), k.contiguous().to(device)
 
 
-def scales(y, k) -> tuple[float, float]:
-    """What ``moba --normalize_scaling`` multiplies the data's images and the
-    encoding's normal operator by: from the norm of the images of every pulse,
-    and of the pattern on a grid twice as wide, 4 times the density there."""
-    import mrlang as mr
-
-    images = pattern = 0.0
-    each = torch.eye(50, device=y.device)  # a basis that keeps pulses apart
-    for part in torch.arange(PULSES).split(50):
-        A = mr.NUFFT(k[part], (COILS, len(part), SIDE, SIDE), basis=each)
-        images += float(A.H(y[:, part]).norm() ** 2)
-        wide = (1, len(part), 2 * SIDE, 2 * SIDE)
-        A = mr.NUFFT(2 * k[part], wide, basis=each)
-        pattern += float(A.H(torch.ones_like(y[:1, part])).norm() ** 2)
-    return 5000 / images**0.5, 1000 / (4 * pattern**0.5)
-
-
 def run_mrlang(device: str, size: int) -> None:
     import mrlang as mr
 
     P = mr.priors
     y, k = load(device)
-    data, psf = scales(y, k)
+    data, psf = scales(y, k, (SIDE, SIDE))
     print(f"scales {data:.4f} {psf:.4f}")
     B = basis(size).to(device)
     M = sequence().operator(
