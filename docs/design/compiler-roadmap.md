@@ -525,3 +525,25 @@ and its step contains passes that mix axes, so only the step's ends can join
 a pass. One description of the step (state, body, how many times) is worth
 having for both, since unrolled networks and autograd through iterations
 need it too; the fusion rules stay two, chosen by the labels of the state.
+
+### Priors, and physics that is not local (Matteo, 2026-12-23)
+
+"but don't we want to fuse priors as well? and these could be non local,
+right? also some physical effects (eg susceptibility, off resonance) have
+nonlocal effects". The fusion goal is therefore models, solver steps and
+priors. By what the labels say along space:
+
+| Prior or effect | Labels | How it fuses |
+| --- | --- | --- |
+| pointwise proximal step (soft threshold, projections, joint threshold across coefficients) | each | joins the solver update in the last store; first in the order |
+| TV, wavelets, small convolutions | neighbours (reach r) | pieces with an overlap of r; inside a piece, part of the pass |
+| locally low rank | blocks | block by block: the block's small matrix is formed, thresholded and applied in the piece |
+| global low rank | mixes, but through a small matrix | the Gram matrix accumulated in one pass (a sum, like a dot product), the small factor applied in the next load |
+| non-local means, attention | connections chosen by the data | fuse only at their edges; one more label, added when a rule needs it |
+| susceptibility (dipole convolution) | transform, multiply, transform back | the same shape as the Toeplitz normal: the present rules take it |
+| off-resonance, T2* along the readout | segments | the shared coil loop (`mr.Segmented`), as today |
+
+Checked: `FFT.H @ Diagonal(dipole) @ FFT` on a 3-D grid is one fused kernel
+today and the line rules read it as a transform and its adjoint around a
+middle, so nothing in them is tied to an MRI encoding. No susceptibility
+operator is asked for now.
