@@ -1270,6 +1270,22 @@ class NUFFT(LinearOperator):
 
         if splits:
             return self._units(function, energy, long, splits)
+        # Where every axis is zero-filled to twice its length, the function
+        # is the 2^d frequency sets interleaved: made a set at a time at
+        # the image's size, the plan for the doubled grid is not (which was
+        # the peak of a whole CPU reconstruction: solver thread, 64^3, rank
+        # 4, 802 MiB while made against 555 in the iterations).
+        doubled = all(p == 2 * n for n, p in zip(self.spatial, long, strict=True))
+        one_set = self._alone(ndim, self.spatial) if doubled else None
+        if one_set is not None:
+
+            def function(e: torch.Tensor) -> torch.Tensor:  # noqa: F811
+                out = torch.empty(long, dtype=torch.complex64, device=device)
+                for bits in itertools.product((0, 1), repeat=ndim):
+                    places = tuple(slice(bit, None, 2) for bit in bits)
+                    out[places] = one_set(e, bits) * 2**ndim
+                return out
+
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
             middle = Diagonal(
@@ -1306,6 +1322,50 @@ class NUFFT(LinearOperator):
         Z = Pad(self.ishape, full, corner=True)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
         return Z.H @ F.H @ middle @ F @ Z
+
+    def _alone(self, splits: int, size):
+        """``unit_function(e, bits)``: the function of the weights ``e`` for
+        one unit, the first ``splits`` axes at the image's length and by
+        parity ``bits``, the others zero-filled to ``size``; None where a
+        split axis is odd (the doubled grid is made then).
+
+        ``_toeplitz_made``'s ``set_function`` along the split axes only
+        (bartorch ``psf_decomposed``): the plan is for a grid of the
+        image's length along them, 2^splits smaller than the doubled
+        grid's, which is then never made."""
+        ndim = len(self.spatial)
+        device = self.traj.device
+        if not (BY_SET and all(n % 2 == 0 for n in self.spatial[:splits])):
+            return None
+        grid = tuple(n if a < splits else 2 * n for a, n in enumerate(self.spatial))
+        scale = [1.0 if a < splits else 2.0 for a in reversed(range(ndim))]
+        scale = torch.tensor(scale, device=device)
+        points = _Points(self.traj * scale, grid, min(self.tolerance, 1e-6), 2.0)
+        k = self.traj.detach().reshape(-1, ndim)
+
+        def unit_function(e: torch.Tensor, bits) -> torch.Tensor:
+            w = e.reshape(-1).clone()
+            for axis, bit in enumerate(bits):
+                w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
+            psf = torch.empty(grid, dtype=torch.complex64, device=device)
+            points.run(True, 1, psf, w.contiguous())
+            for axis, (n, p) in enumerate(zip(self.spatial, size, strict=True)):
+                if axis < splits:
+                    r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
+                    turn = torch.polar(
+                        torch.ones_like(r), -math.pi * bits[axis] * r / n
+                    )
+                    psf *= turn.reshape(n, *(1,) * (ndim - 1 - axis))
+                    continue
+                shape = list(psf.shape)
+                shape[axis] = p
+                h = torch.zeros(shape, dtype=psf.dtype, device=device)
+                h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
+                h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
+                psf = h
+            return torch.fft.fftn(psf)
+
+        return unit_function
 
     def _units(self, function, energy, long, splits: int) -> LinearOperator:
         """The zero-filled convolution a unit at a time: the frequencies of
@@ -1345,39 +1405,8 @@ class NUFFT(LinearOperator):
             dtype=kept or (torch.float32 if real else torch.complex64),
             pin_memory=device.type == "cuda",
         )
-        # A unit made on its own (``_toeplitz_made``'s ``set_function``,
-        # bartorch ``psf_decomposed``, along the split axes only): the plan
-        # is for a grid of the image's length along them, so 2^splits
-        # smaller than the doubled grid's, which is then never made.
-        alone = BY_SET and all(n % 2 == 0 for n in self.spatial[:splits])
-        if alone:
-            grid = tuple(n if a < splits else 2 * n for a, n in enumerate(self.spatial))
-            scale = [1.0 if a < splits else 2.0 for a in reversed(range(ndim))]
-            scale = torch.tensor(scale, device=device)
-            points = _Points(self.traj * scale, grid, min(self.tolerance, 1e-6), 2.0)
-            k = self.traj.detach().reshape(-1, ndim)
-
-        def unit_function(e: torch.Tensor, bits) -> torch.Tensor:
-            w = e.reshape(-1).clone()
-            for axis, bit in enumerate(bits):
-                w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
-            psf = torch.empty(grid, dtype=torch.complex64, device=device)
-            points.run(True, 1, psf, w.contiguous())
-            for axis, (n, p) in enumerate(zip(self.spatial, size, strict=True)):
-                if axis < splits:
-                    r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
-                    turn = torch.polar(
-                        torch.ones_like(r), -math.pi * bits[axis] * r / n
-                    )
-                    psf *= turn.reshape(n, *(1,) * (ndim - 1 - axis))
-                    continue
-                shape = list(psf.shape)
-                shape[axis] = p
-                h = torch.zeros(shape, dtype=psf.dtype, device=device)
-                h.narrow(axis, 0, n).copy_(psf.narrow(axis, n, n))
-                h.narrow(axis, p - (n - 1), n - 1).copy_(psf.narrow(axis, 1, n - 1))
-                psf = h
-            return torch.fft.fftn(psf)
+        unit_function = self._alone(splits, size)
+        alone = unit_function is not None
 
         for e, pair in enumerate(pairs):
             if pair is None:
