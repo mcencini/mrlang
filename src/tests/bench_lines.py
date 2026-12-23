@@ -198,7 +198,9 @@ for shape in sizes:
                     took.append(timed(lines_op, x)[0])
                 _runtime.tune_lines(upto=0)
                 rows["passes"]["bare" if bare else "whole"] = took
-                steps = [took[0]] + [b - a for a, b in zip(took, took[1:], strict=False)]
+                steps = [took[0]] + [
+                    b - a for a, b in zip(took, took[1:], strict=False)
+                ]
                 print(
                     f"  passes {'bare ' if bare else 'whole'} z in, y in, x, y back, z back:",
                     " ".join(f"{t:7.2f}" for t in steps),
