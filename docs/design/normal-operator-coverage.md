@@ -69,3 +69,25 @@ or `"octet"` decides by hand.
 Not carried over: the octet's function made from the samples in double
 precision (needs FINUFFT's spreading inside the library); streaming the
 sets through two slots for the pair kernels when eight do not fit.
+
+## Function kept only where the samples reach
+
+bartorch's `compress_psf` and `spread_mask` (src/csrc/substitute/nufft_finufft.c).
+The compiler's packed matrix takes a table of places (`mri.mix %w at %places
+{packed = true}`): weights `(entries, kept)`, an int32 per place of the grid
+giving its column, negative where the matrix is zero. One table serves all
+the frequency sets.
+
+| Where | State |
+|---|---|
+| Samples given on the grid (`positions=`) with a basis | yes, exact, and by default: only sampled places hold a matrix, and with whole readouts the plane is no longer repeated along them. Used when the table (4 bytes a voxel) is less than what it saves |
+| Non-Cartesian with a basis, sets resident or streamed | yes, `compress=True` or `low_memory=True`. Mask: the cells a kernel of FINUFFT's width covers on each set's grid, marked directly instead of spread by FINUFFT. bartorch's rule decides whether it pays (dropped fraction x entries x element x sets against 4 bytes) |
+| Without a basis | no: one real value a place is not worth a table (bartorch's rule says the same) |
+| Pair kernels | no: they keep the eight sets whole on the card |
+
+What the non-Cartesian form drops is small but not zero. Measured on the CPU
+(3 coefficients): radial through the centre, 64^2 and 32^3, 0.5 to 0.9 % of
+A^H A on white noise and 3e-8 on a smooth object; centre-out spokes in one
+corner of k-space, 0.7 to 1.2 % with 13 to 26 % of the grid kept. Time is
+unchanged (32^3: 4.7 to 3.6 ms, 48^3: 11.0 to 11.9 ms). That is why it is
+not on by default here, where bartorch has it on. Not run on a card.

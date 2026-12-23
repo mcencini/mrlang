@@ -143,7 +143,15 @@ LogicalResult MixOp::verify() {
   if (axis < 0 || axis >= rank)
     return emitOpError("axis ") << axis << " is out of range";
   int64_t matrix = getPacked() ? 1 : 2;
-  if (weights.getRank() < matrix || weights.getRank() - matrix > rank - axis - 1)
+  if (getPlaces()) {
+    auto places = cast<RankedTensorType>(getPlaces().getType());
+    if (!getPacked() || weights.getRank() != 2)
+      return emitOpError("places go with a packed matrix of (entries, kept)");
+    if (!places.getElementType().isInteger(32) || places.getRank() < 1 ||
+        places.getRank() > rank - axis - 1)
+      return emitOpError("places are 32-bit integers over at most the "
+                         "dimensions after the axis");
+  } else if (weights.getRank() < matrix || weights.getRank() - matrix > rank - axis - 1)
     return emitOpError("weights need the matrix dimensions first and at "
                        "most the dimensions after the axis");
   if (getPacked() && !domain.isDynamicDim(axis) && !codomain.isDynamicDim(axis) &&

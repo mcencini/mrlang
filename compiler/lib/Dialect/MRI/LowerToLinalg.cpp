@@ -497,8 +497,12 @@ Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
   auto wtype = cast<RankedTensorType>(op.getWeights().getType());
   Type elem = target.getElementType();
   unsigned rank = target.getRank(), axis = op.getAxis();
-  unsigned trail = wtype.getRank() - 1;
   Value weights = op.getWeights();
+  // Kept only at some places: the entry of a place is fetched through the
+  // table, and the matrix is zero where the table is negative.
+  Value places = op.getPlaces();
+  unsigned trail = places ? cast<RankedTensorType>(places.getType()).getRank()
+                          : wtype.getRank() - 1;
   bool complexWeights = isa<ComplexType>(wtype.getElementType());
 
   SmallVector<AffineExpr> xexprs, oexprs;
@@ -534,9 +538,23 @@ Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
                 l, nb.create<arith::MulIOp>(l, hi, nb.create<arith::AddIOp>(l, hi, one)),
                 two));
         SmallVector<Value> idx{at};
+        SmallVector<Value> where;
         for (unsigned t = 0; t < trail; ++t)
-          idx.push_back(nb.create<linalg::IndexOp>(l, rank - trail + t));
+          where.push_back(nb.create<linalg::IndexOp>(l, rank - trail + t));
+        Value absent;
+        if (places) {
+          Value place = nb.create<tensor::ExtractOp>(l, places, where);
+          Value zero32 = nb.create<arith::ConstantIntOp>(l, 0, 32);
+          absent = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, place, zero32);
+          place = nb.create<arith::SelectOp>(l, absent, zero32, place);
+          idx.push_back(nb.create<arith::IndexCastOp>(l, nb.getIndexType(), place));
+        } else {
+          idx.append(where.begin(), where.end());
+        }
         Value w = nb.create<tensor::ExtractOp>(l, weights, idx);
+        if (absent)
+          w = nb.create<arith::SelectOp>(
+              l, absent, emitZero(nb, l, wtype.getElementType()), w);
         Value term;
         if (complexWeights && isa<ComplexType>(elem)) {
           Value wr = nb.create<complex::ReOp>(l, w);

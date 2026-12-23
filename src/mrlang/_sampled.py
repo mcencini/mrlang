@@ -188,7 +188,7 @@ class Sampled(LinearOperator):
         """The function of the grid this reading has as its normal: bartorch's
         ``grid_kernel`` summed from the samples, kept as ``grid_compress``
         keeps it (the upper triangle, and real where the basis is)."""
-        from ._linop import pack_upper
+        from ._linop import keep_places, pack_upper
         from ._nufft import _basis_is_real
 
         fwd = self.H if self.adjoint else self
@@ -211,20 +211,35 @@ class Sampled(LinearOperator):
                     for j in range(i, R):
                         pair = (B[i].conj() * B[j])[:, None] * energy
                         K[i, j].index_add_(0, fwd._flat, pair.reshape(-1))
-                # mri.mix reads a matrix per place and does not broadcast yet,
-                # so with whole readouts the plane is repeated along them;
-                # bartorch keeps the plane alone (grid.c, ``varying``).
-                K = pack_upper(K).reshape(-1, *kshape)
-                K = K.expand(-1, *fwd.spatial).contiguous()
-                K = (K.real.to(torch.float32) if real else K.to(torch.complex64)).to(
-                    device
-                )
+                # Only the places that were sampled hold a matrix, and with
+                # whole readouts a place stands for its readout: the matrix
+                # is kept there alone and read through a table of places
+                # (bartorch keeps the plane alone, grid.c ``varying``, and
+                # only where it is not zero, ``compress_psf``).  The table
+                # is 4 bytes a voxel, so it is used where that is less than
+                # what it saves.
+                K = pack_upper(K)
+                K = K.real.to(torch.float32) if real else K.to(torch.complex64)
+                sampled = torch.zeros(places, dtype=torch.bool)
+                sampled[fwd._flat] = True
+                storage = fwd.storage if real else None
+                element = (2 if storage is torch.bfloat16 else 4) * (1 if real else 2)
+                voxels = math.prod(fwd.spatial)
+                saved = (voxels - int(sampled.sum())) * K.shape[0] * element
+                table = None
+                if saved > 4 * voxels:
+                    K, table = keep_places(K, sampled)
+                    table = table.reshape(kshape).expand(fwd.spatial).contiguous()
+                    table = table.to(device)
+                else:
+                    K = K.reshape(-1, *kshape).expand(-1, *fwd.spatial).contiguous()
                 fwd._N = Mix(
-                    K,
+                    K.to(device),
                     fwd.ishape,
                     axis=len(fwd.batch),
                     packed=True,
-                    storage=fwd.storage if real else None,
+                    storage=storage,
+                    places=table,
                 )
             fwd._N._why = (
                 "samples given on the grid: one function on the image's own "

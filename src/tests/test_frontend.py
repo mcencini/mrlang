@@ -2076,7 +2076,7 @@ def ctypes_int(value):
     return ctypes.c_int64(value)
 
 
-@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32), (48,)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("middle", ["mask", "basis"])
 def test_generated_line_kernels_for_cartesian_normals(shape, coils, middle, tmp_path):
@@ -2375,6 +2375,130 @@ def test_generated_line_kernels_for_frequency_sets(shape, coils, middle, tmp_pat
     image = (*rows, *shape)
     if coils:
         maps = torch.randn(coils, *(1,) * len(rows), *shape, dtype=torch.complex64)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])
+def test_a_packed_matrix_kept_at_some_places(kind):
+    """``Mix(..., packed=True, places=table)`` reads the matrix through a
+    table of places and takes it as zero where the table is negative: BART's
+    ``md_compress`` index, as bartorch's ``compress_psf`` keeps a function
+    (src/csrc/substitute/nufft_finufft.c)."""
+    from mrlang._linop import keep_places, pack_upper
+
+    torch.manual_seed(0)
+    n, shape = 3, (3, 6, 10)
+    A = torch.randn(
+        n, n, 6, 10, dtype=torch.complex64 if kind == "complex" else torch.float32
+    )
+    mask = torch.rand(6, 10) > 0.5
+    A = (A + A.transpose(0, 1).conj()) * mask
+    storage = torch.bfloat16 if kind == "bfloat16" else None
+    P = pack_upper(A)
+    whole = mr.Mix(P, shape, axis=0, packed=True, storage=storage)
+    weights, places = keep_places(P, mask)
+    assert tuple(weights.shape) == (6, int(mask.sum())) and places.dtype == torch.int32
+    assert int(places.min()) == -1 and (places >= 0).eq(mask).all()
+    K = mr.Mix(weights, shape, axis=0, packed=True, storage=storage, places=places)
+    x = torch.randn(shape, dtype=torch.complex64)
+    F = mr.FFT(shape, axes=(1, 2))
+    N = F.H @ K @ F  # as the normal of samples on the grid has it
+    assert torch.equal(N(x), (F.H @ whole @ F)(x)) and K.H is K
+    assert "1 fused kernel" in N.plan()
+    if kind != "bfloat16":  # alone, the catalog has it in single precision
+        assert torch.equal(K(x), whole(x))
+    with pytest.raises(ValueError):
+        mr.Mix(weights, shape, axis=0, packed=True, places=places.long())
+    with pytest.raises(ValueError):
+        mr.Mix(weights[:, :-1], shape, axis=0, packed=True, places=places)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("shape", [(32, 32), (16, 16, 16)])
+def test_function_kept_only_where_the_samples_reach(shape, streamed):
+    """``compress=True`` (the default with ``low_memory``) keeps a subspace
+    function at the places of the grid the samples reach in any frequency
+    set: bartorch's ``spread_mask`` and ``compress_psf``.  What it drops is
+    small, not zero."""
+    torch.manual_seed(0)
+    n = len(shape)
+    r = torch.linspace(0, shape[0] / 2 - 1, shape[0])
+    d = torch.nn.functional.normalize(torch.rand(40, n), dim=-1)
+    traj = d[:, None, :] * r[None, :, None]  # centre out, one corner of k-space
+    B = torch.randn(3, 40)
+    out = []
+    for compress in (False, True):
+        A = mr.NUFFT(traj, (3, *shape), basis=B, toeplitz="sets", compress=compress)
+        A._stream_sets = streamed
+        out.append(A.N)
+    whole, kept = out
+    grid = torch.stack(
+        torch.meshgrid(*[torch.linspace(-1, 1, s) for s in shape], indexing="ij")
+    )
+    x = torch.randn(3, *shape, dtype=torch.complex64) * torch.exp(
+        -6 * grid.pow(2).sum(0)
+    )
+    assert rel(kept(x), whole(x)) < 3e-2
+    plan = kept.plan()
+    assert "of the grid the samples reach" in plan
+    assert "not in the kernel catalog" not in plan
+    if streamed:
+        assert kept.host.dim() == 3 and kept.host.shape[2] < 0.6 * int(
+            torch.tensor(shape).prod()
+        )
+        assert whole.host.shape[2:] == shape
+    # A trajectory that fills the grid gives nothing back: kept whole.
+    full = (
+        torch.rand(40, 4 * int(torch.tensor(shape).prod()) // 40, n) - 0.5
+    ) * torch.tensor(shape)
+    A = mr.NUFFT(full, (3, *shape), basis=B, toeplitz="sets", compress=True)
+    assert "the samples reach" not in A.N.plan()
+
+
+@pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
+@pytest.mark.parametrize("coils", [0, 3])
+@pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])
+def test_generated_line_kernels_for_a_matrix_kept_at_places(
+    shape, coils, kind, tmp_path
+):
+    """The subspace normal of samples on the grid with its matrix kept only
+    where they lie: the line kernel reads it through the table of places."""
+    from mrlang._linop import keep_places
+
+    g = torch.Generator().manual_seed(8)
+    count = 3
+    lead = (coils,) if coils else ()
+    full = (*lead, count, *shape)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=True)
+    entries = count * (count + 1) // 2
+    T = torch.randn(
+        entries,
+        *shape,
+        dtype=torch.complex64 if kind == "complex" else torch.float32,
+        generator=g,
+    )
+    if kind == "complex":
+        for j in range(count):  # a Hermitian matrix has a real diagonal
+            T[j + j * (j + 1) // 2].imag = 0
+    weights, places = keep_places(T, torch.rand(shape, generator=g) > 0.6)
+    K = mr.Mix(
+        weights,
+        full,
+        axis=len(lead),
+        packed=True,
+        storage=torch.bfloat16 if kind == "bfloat16" else None,
+        places=places,
+    )
+    op = F.H @ K @ F
+    image = (count, *shape)
+    if coils:
+        maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
         C = mr.Coils(maps, image)
         op = C.H @ op @ C
     made = _host_line_kernel(op, tmp_path)

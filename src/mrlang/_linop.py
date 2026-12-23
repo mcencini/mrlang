@@ -15,6 +15,7 @@ _ELEM = {
     torch.bfloat16: "bf16",
     torch.complex128: "complex<f64>",
     torch.float64: "f64",
+    torch.int32: "i32",  # tables of places, never data
 }
 
 #: What is computed with while a form is being emitted.  Single precision
@@ -603,6 +604,13 @@ class Mix(LinearOperator):
     ``weights`` is ``(n (n + 1) / 2, *trailing)``, entry ``(i, j)`` with
     ``i <= j`` at ``i + j (j + 1) / 2`` (BART's ``upper_triag_idx``), and the
     lower triangle is read as the conjugate.  :func:`pack_upper` makes one.
+
+    ``places``, with a packed matrix, keeps it only where it is not zero:
+    an ``int32`` table over the trailing dimensions giving each place its
+    column of ``weights``, now ``(n (n + 1) / 2, kept)``, or a negative
+    number where the matrix is zero.  :func:`keep_places` makes both.  This is
+    bartorch's function kept only where the samples reach (``compress_psf``
+    in src/csrc/substitute/nufft_finufft.c).
     """
 
     def __init__(
@@ -612,9 +620,19 @@ class Mix(LinearOperator):
         axis: int = 0,
         storage: torch.dtype | None = None,
         packed: bool = False,
+        places: torch.Tensor | None = None,
     ) -> None:
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
+        self.places = None
+        if places is not None:
+            if not packed or weights.dim() != 2 or places.dtype != torch.int32:
+                raise ValueError(
+                    "places are an int32 table for a packed matrix of (entries, kept)"
+                )
+            if int(places.max()) >= weights.shape[1]:
+                raise ValueError("a place lies past the entries that are kept")
+            self.places = places.contiguous()
         self.axis = axis % rank
         weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         self.packed = bool(packed)
@@ -631,6 +649,8 @@ class Mix(LinearOperator):
                 f"of an input of shape {self.ishape}"
             )
         trail = tuple(weights.shape[1 if self.packed else 2 :])
+        if self.places is not None:
+            trail = tuple(self.places.shape)
         if (
             trail
             and trail != self.ishape[rank - len(trail) :]
@@ -676,8 +696,12 @@ class Mix(LinearOperator):
     def _emit(self, e: Emitter) -> str:
         wtype = _tensor_type(self.weights.dim(), self.weights.dtype)
         attrs = f"axis = {self.axis}" + (", packed = true" if self.packed else "")
+        at = types = ""
+        if self.places is not None:
+            ptype = _tensor_type(self.places.dim(), torch.int32)
+            at, types = f" at {e.weight(self.places, ptype)}", f", {ptype}"
         return e.emit(
-            f"mri.mix {e.weight(self.weights, wtype)} {{{attrs}}} : {wtype} as {self.type}"  # noqa: E501
+            f"mri.mix {e.weight(self.weights, wtype)}{at} {{{attrs}}} : {wtype}{types} as {self.type}"  # noqa: E501
         )
 
 
@@ -713,6 +737,22 @@ def pack_upper(matrix: torch.Tensor) -> torch.Tensor:
     i, j = torch.triu_indices(n, n, device=matrix.device)
     order = torch.argsort(i + j * (j + 1) // 2)
     return matrix[i[order], j[order]].contiguous()
+
+
+def keep_places(
+    packed: torch.Tensor, mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A packed matrix ``(entries, *trailing)`` down to the places where
+    ``mask`` holds, and the table :class:`Mix` reads it through: its
+    ``weights`` and ``places``.  BART's ``md_compress`` with the index of
+    ``md_compress_mask_to_index`` (src/num/multind.c), as bartorch's
+    ``compress_psf`` uses them."""
+    mask = mask.to(torch.bool)
+    flat = mask.reshape(-1)
+    places = torch.cumsum(flat, 0, dtype=torch.int32) - 1
+    places[~flat] = -1
+    kept = packed.reshape(packed.shape[0], -1)[:, flat].contiguous()
+    return kept, places.reshape(mask.shape).contiguous()
 
 
 class Dwt(LinearOperator):
