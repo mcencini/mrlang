@@ -358,9 +358,43 @@ peak at 5 and 26 mT/m instead of 40; 12 ms to design.  With a nerve model
 the response read is that of the three axes together
 (`pns(...).norm(dim=-1)`): each axis is held on its own first, and where the
 three together are over the limit all are held lower by the ratio and
-designed again (at 200 T/m/s the three together read 1.07 of the limit
-without a model at 0.95 ms; held to 0.9 the block is 0.97 ms with cuts, the
-response 0.89, in 27 ms; 1.03 ms with the slew rule, in 9 ms).
+designed again: that is `pns_hold="slew"`.
+
+With `pns_hold="cuts"`, the default, the three axes are one problem
+(`shortest_block` in `lobe.h`).  Their samples follow one another in the
+solver's unknowns, with one silent sample between two axes that keeps their
+steps apart; each axis has its own moments among the equalities; and only
+the cuts tie them together.  What is cut is the response of the three
+together, the root of the sum of squares per sample.  It is convex too (a
+norm of convex responses that are not negative), and its tangent is the
+tangents of the axes, each weighted by its share of the response at that
+sample.  Which axis takes how much of the limit, and when, is thereby part
+of the answer; the rule above gives every axis the same share at all times.
+The block is no shorter than the longest of the three lobes alone, so the
+search starts there and goes upward.
+
+The fewest samples for which a block exists is a second-order cone program.
+It was solved with Clarabel, outside of the tests (the package is not a
+dependency; the lengths it gave are in `test_design.py`).  40 mT/m,
+200 T/m/s, 10 us raster, response held to 0.9, samples:
+
+| Block (areas in T/m s; fc: first moment nulled) | Model | Limits only | Exact | Cuts, three axes together | time | Cuts per axis, then a ratio (before) | Slew rule, then a ratio | time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1e-5 fc, 4e-6, -2e-5 | SAFE | 95 | 96 | 96 | 0.01 s | 97 | 103 | 0.01 s |
+| 2e-5, 2e-5, 2e-5 | SAFE | 70 | 84 | 84 | 0.45 s | 94 | 101 | 0.02 s |
+| -1.2e-5, 6e-6, -2e-5 | SAFE | 70 | 69 | 70 | 0.01 s | 70 | 70 | 0.01 s |
+| 1e-5 fc, -2e-5 fc, 5e-6 | SAFE | 155 | 166 | 166 | 0.24 s | 172 | 204 | 0.05 s |
+| 1e-5 fc, 4e-6, -2e-5 | chronaxie | 95 | 184 | 185 | 1.2 s | 196 | 285 | 0.02 s |
+| 2e-5, 2e-5, 2e-5 | chronaxie | 70 | 159 | 160 | 0.8 s | 180 | 258 | 0.01 s |
+| -1.2e-5, 6e-6, -2e-5 | chronaxie | 70 | 115 | 116 | 0.35 s | 121 | 160 | 0.02 s |
+| 1e-5 fc, -2e-5 fc, 5e-6 | chronaxie | 155 | 264 | 266 | 2.8 s | 298 | 373 | 0.02 s |
+
+Together the axes are within 0 to 2 raster steps of the shortest block there
+is, 0 to 11 % shorter than cuts per axis with a ratio, and where the model
+binds the response ends at 0.897 to 0.900 of the limit.  (In the third SAFE row the limits alone
+decide, and the exact program finds one sample less than the solver does
+without a model.)  The price is time: seconds under the chronaxie model,
+where the block rides the limit and needs a cut per sample.
 
 **Eddy currents nulled at the lobe's end: `eddy_nulled=`.**  An eddy current
 of time constant c is driven by every step of the gradient and decays as
@@ -375,9 +409,36 @@ papers.  An area of 1e-5 at 40 mT/m and 150 T/m/s: 0.51 ms plain, 1.32 ms
 with a 1 ms constant nulled, 3.01 ms with 0.3 and 5 ms nulled.  A real coil
 has several constants and amplitudes, which only a measurement gives.
 
-**Not there yet:** moments over part of a lobe, which the paper has.  The
-three axes of `lobes` are still held one by one and lowered together; their
-combined response is convex too and could be cut as one.
+**Moments over part of a lobe: `parts=`.**  GrOpt's paper has moments over
+any stretch of the waveform with their own time zero; here they are
+`mr.design.Part(start, end, moments, zero)`, up to four per lobe.  Each is
+one more row among the equalities of the least-squares step, nonzero over
+the part's samples only, so it is met to rounding like a moment of the
+whole.  A lobe too short to hold a part is no lobe, which the search for the
+shortest one takes as "longer".
+
+```python
+Part = mr.design.Part
+# 1.5 ms that encode a velocity, then on to a spoiler's area, in one lobe
+g = mr.design.lobe((3e-5,), parts=[Part(0.0, 1.5e-3, (0.0, 11.74e-9))], **limits)
+# flow compensated at two echoes, 1 and 2.5 ms in, with an area at each
+g = mr.design.lobe((None,), parts=[Part(0.0, 1e-3, (5e-6, 0.0), zero=1e-3),
+                                   Part(0.0, 2.5e-3, (1e-5, 0.0), zero=2.5e-3)], **limits)
+```
+
+Whether a lobe of a length exists is still a linear program, so each case is
+checked against SciPy's HiGHS (a test; 40 mT/m, 200 T/m/s, 10 us):
+
+| Lobe | Found | Shortest by linear program | time |
+| --- | --- | --- | --- |
+| area 1e-5 in the first ms, none over all | 1.35 ms | 1.35 ms | 6 ms |
+| 1.5 ms with M0 = 0 and M1 = 11.74e-9, area 3e-5 over all | 2.35 | 2.35 | 11 ms |
+| M0 and M1 = 0 at 1 ms and at 2.5 ms, areas 5e-6 and 1e-5 | 2.50 | 2.50 | under 1 ms |
+| the last ms rewinds 1e-5, M0 = M1 = 0 over all (time from the end) | 1.92 | 1.91 | 15 ms |
+| area 1e-5, first moment 2e-9 about the middle of the first 0.8 ms | 0.80 | 0.80 | under 1 ms |
+
+With a nerve model the cuts apply as they are.  `lobes` and
+`diffusion_encoding` do not take parts yet.
 
 **Left out after measuring: forbidden bands for a lobe.**  `read_bands` on
 the lobes of the table reads 0 to 0.13 mT/m inside the two example bands

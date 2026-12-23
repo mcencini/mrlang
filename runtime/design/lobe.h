@@ -13,9 +13,13 @@
 // What is ours: the moments are met exactly at every step (they are an
 // equality inside the least-squares step, not a constraint with a tolerance),
 // which leaves a tridiagonal system and a correction of rank three; the
-// nerve model is held as the sweep holds it (sweep.h, from pypulseqpp's
+// nerve model is held by cuts (cut_over_target: its response is convex, so
+// its tangent where it is over the target is a bound every waveform under
+// the target meets), or as the sweep holds it (sweep.h, from pypulseqpp's
 // shaped_mag.cpp), by lowering the slew limit before every sample whose
-// response is over the target.
+// response is over the target; and lobes on several axes that end together
+// are one problem, with the response of all axes together under the target
+// (cut_block).
 //
 // Diffusion encoding (Lobe::b_value above zero) is the problem of CODE
 // (Aliotta, Wu, Ennis, "Convex optimized diffusion encoding (CODE) gradient
@@ -86,6 +90,17 @@ struct Lobe {
   /// 2018), which GrOpt's paper has too; from the papers.
   int eddies = 0;
   double eddy[3] = {};
+  /// Moments over part of the lobe, which GrOpt's paper has: of the samples
+  /// whose centres lie from `from` to `to` (s, on the lobe's time axis: from
+  /// its start, or from its end and then negative where `from_end`), with
+  /// time counted from `zero` on that axis.
+  struct Part {
+    double from = 0.0, to = 0.0, zero = 0.0;
+    bool has[3] = {};
+    double moment[3] = {};
+  };
+  int parts = 0;
+  Part part[4];
 };
 
 namespace lobe {
@@ -95,8 +110,8 @@ namespace lobe {
 constexpr double TOLERANCE = 1e-6;
 constexpr double RELAXATION = 1.7;
 /// The most equalities of the least-squares step: three moments and three
-/// eddy-current time constants.
-constexpr size_t ROWS = 6;
+/// eddy-current time constants, for each of three lobes solved together.
+constexpr size_t ROWS = 18;
 /// Cuts for a nerve model aim this far under the target, so that a waveform
 /// that meets them to the solver's tolerance is under the target itself.
 constexpr double CUT_AIM = 0.995;
@@ -132,20 +147,36 @@ inline double dot(const double *a, const double *b, size_t n) {
 /// gradient limit are left in `x`.  The unknowns are the samples; z1 is the
 /// waveform and z2 its steps, each kept in its box, and u1, u2 the scaled
 /// multipliers.  The slew limit may differ from step to step.
+///
+/// Several lobes of `n` samples each, on different axes, are one problem:
+/// their samples follow one another in `x` with one silent sample between
+/// two lobes, which keeps their steps apart, and each has its own moments.
+/// Only cuts tie them together.  They share the raster and the limits of the
+/// first.
 class Feasibility {
 public:
-  Feasibility(const Lobe &lobe, int64_t n)
-      : x(static_cast<size_t>(n), 0.0), lobe_(lobe), n_(static_cast<size_t>(n)), reach_(n_ + 1),
-        fixed_(n_ + 1, 0.0), z1_(n_, 0.0), u1_(n_, 0.0), z2_(n_ + 1, 0.0), u2_(n_ + 1, 0.0),
-        rhs_(n_), upper_(n_), pivot_(n_), link_(n_, 0.0), sign_(n_, 1.0), free_(n_, 1) {
+  Feasibility(const Lobe &lobe, int64_t n) : Feasibility(&lobe, 1, n) {}
+  Feasibility(const Lobe *lobes, size_t count, int64_t n)
+      : x(count * (static_cast<size_t>(n) + 1) - 1, 0.0), lobe_(lobes[0]),
+        each_(static_cast<size_t>(n)), n_(x.size()), reach_(n_ + 1), fixed_(n_ + 1, 0.0),
+        z1_(n_, 0.0), u1_(n_, 0.0), z2_(n_ + 1, 0.0), u2_(n_ + 1, 0.0), rhs_(n_), upper_(n_),
+        pivot_(n_), link_(n_, 0.0), sign_(n_, 1.0), free_(n_, 1) {
+    const Lobe &lobe = lobe_;
     if (lobe.b_value > 0.0)
       refocused();
+    for (size_t a = 0; a + 1 < count; ++a)
+      free_[at(a) + each_] = 0;
+    masked_ = count > 1;
     const double shrink = 1.0 - 2.0 * TOLERANCE;
     grad_ = lobe.max_grad * shrink;
     step_ = lobe.max_slew * shrink * lobe.dt / grad_;
     std::fill(reach_.begin(), reach_.end(), step_);
-    fixed_[0] = -lobe.start / grad_;
-    fixed_[n_] = lobe.end / grad_;
+    // (The step into a silent sample between two lobes is the last step of
+    // the lobe before it, and the step out of it the first of the next.)
+    for (size_t a = 0; a < count; ++a) {
+      fixed_[at(a)] = -lobes[a].start / grad_;
+      fixed_[at(a) + each_] = lobes[a].end / grad_;
+    }
     // Steps and samples weigh alike when a step is measured by its limit.
     weight_ = 1.0 / (step_ * step_);
     // I + weight D^T D is tridiagonal: factor once.  A silent sample is
@@ -158,43 +189,8 @@ public:
       upper_[i - 1] = link_[i] / pivot_[i - 1];
       pivot_[i] = (free_[i] ? diagonal : 1.0) - link_[i] * upper_[i - 1];
     }
-    for (int order = 0; order < 3; ++order) {
-      if (!lobe.has[order])
-        continue;
-      std::vector<double> row(n_);
-      double norm = 0.0;
-      for (size_t i = 0; i < n_; ++i) {
-        const double t =
-            (static_cast<double>(i) + 0.5 - (lobe.from_end ? static_cast<double>(n_) : 0.0)) *
-            lobe.dt;
-        row[i] = free_[i] ? sign_[i] * std::pow(t, order) * lobe.dt * grad_ : 0.0;
-        norm += row[i] * row[i];
-      }
-      norm = std::sqrt(norm);
-      for (double &v : row)
-        v /= norm;
-      rows_.push_back(row);
-      wanted_.push_back(lobe.moment[order] / norm);
-    }
-    moments_ = rows_.size();
-    for (int e = 0; e < lobe.eddies; ++e) {
-      // Step j, at the start of sample j, weighs exp(-(n - j) dt / constant):
-      // sample i adds to step i and takes from step i + 1.
-      const auto weight = [&](size_t j) {
-        return std::exp(-static_cast<double>(n_ - j) * lobe.dt / lobe.eddy[e]);
-      };
-      std::vector<double> row(n_);
-      double norm = 0.0;
-      for (size_t i = 0; i < n_; ++i) {
-        row[i] = free_[i] ? weight(i) - weight(i + 1) : 0.0;
-        norm += row[i] * row[i];
-      }
-      norm = std::sqrt(norm);
-      for (double &v : row)
-        v /= norm;
-      rows_.push_back(row);
-      wanted_.push_back((lobe.start * weight(0) - lobe.end * weight(n_)) / (grad_ * norm));
-    }
+    for (size_t a = 0; a < count; ++a)
+      rows_of(lobes[a], at(a));
     equalities();
     if (lobe.b_value > 0.0 && independent_)
       start_climb();
@@ -202,6 +198,9 @@ public:
 
   /// False where the moments asked for cannot be told apart at this length.
   bool independent() const { return independent_; }
+  /// Where lobe `a` starts in `x`, and how many unknowns there are.
+  size_t at(size_t a) const { return a * (each_ + 1); }
+  size_t size() const { return n_; }
 
   /// Adds a cut: from now on the waveform also has row . x <= bound, with x
   /// in units of the gradient limit.  The solver goes on from where it is.
@@ -279,6 +278,9 @@ public:
       if (lobe_.b_value > 0.0)
         for (size_t i = 0; i < n_; ++i)
           rhs_[i] = free_[i] ? rhs_[i] + pull_[i] : 0.0;
+      else if (masked_)
+        for (size_t i = 0; i < n_; ++i)
+          rhs_[i] = free_[i] ? rhs_[i] : 0.0;
       solve(rhs_.data());
       const size_t k = rows_.size();
       double miss[ROWS] = {}, lambda[ROWS] = {};
@@ -380,6 +382,82 @@ private:
       return std::min(v, p.cut_bound_[static_cast<size_t>(i)]);
     }
   };
+
+  /// The equalities of one lobe, whose `each_` samples start at `from`: its
+  /// moments, then its nulled eddy currents.
+  void rows_of(const Lobe &lobe, size_t from) {
+    for (int order = 0; order < 3; ++order) {
+      if (!lobe.has[order])
+        continue;
+      std::vector<double> row(n_, 0.0);
+      double norm = 0.0;
+      for (size_t i = 0; i < each_; ++i) {
+        const double t =
+            (static_cast<double>(i) + 0.5 - (lobe.from_end ? static_cast<double>(each_) : 0.0)) *
+            lobe.dt;
+        const size_t j = from + i;
+        row[j] = free_[j] ? sign_[j] * std::pow(t, order) * lobe.dt * grad_ : 0.0;
+        norm += row[j] * row[j];
+      }
+      norm = std::sqrt(norm);
+      for (double &v : row)
+        v /= norm;
+      rows_.push_back(row);
+      wanted_.push_back(lobe.moment[order] / norm);
+      moments_ += from == 0 ? 1 : 0;
+    }
+    for (int e = 0; e < lobe.eddies; ++e) {
+      // Step j, at the start of sample j, weighs exp(-(n - j) dt / constant):
+      // sample i adds to step i and takes from step i + 1.
+      const auto weight = [&](size_t j) {
+        return std::exp(-static_cast<double>(each_ - j) * lobe.dt / lobe.eddy[e]);
+      };
+      std::vector<double> row(n_, 0.0);
+      double norm = 0.0;
+      for (size_t i = 0; i < each_; ++i) {
+        const size_t j = from + i;
+        row[j] = free_[j] ? weight(i) - weight(i + 1) : 0.0;
+        norm += row[j] * row[j];
+      }
+      norm = std::sqrt(norm);
+      for (double &v : row)
+        v /= norm;
+      rows_.push_back(row);
+      wanted_.push_back((lobe.start * weight(0) - lobe.end * weight(each_)) / (grad_ * norm));
+    }
+    for (int w = 0; w < lobe.parts; ++w) {
+      const Lobe::Part &part = lobe.part[w];
+      const double shift = lobe.from_end ? static_cast<double>(each_) : 0.0;
+      const double first = std::round(part.from / lobe.dt) + shift;
+      const double last = std::round(part.to / lobe.dt) + shift;
+      // A lobe too short to hold the part is no lobe.
+      if (first < 0.0 || last > static_cast<double>(each_) || !(first < last)) {
+        independent_ = false;
+        continue;
+      }
+      for (int order = 0; order < 3; ++order) {
+        if (!part.has[order])
+          continue;
+        if (rows_.size() == ROWS) {
+          independent_ = false;
+          break;
+        }
+        std::vector<double> row(n_, 0.0);
+        double norm = 0.0;
+        for (size_t i = static_cast<size_t>(first); i < static_cast<size_t>(last); ++i) {
+          const double t = (static_cast<double>(i) + 0.5 - shift) * lobe.dt - part.zero;
+          const size_t j = from + i;
+          row[j] = free_[j] ? sign_[j] * std::pow(t, order) * lobe.dt * grad_ : 0.0;
+          norm += row[j] * row[j];
+        }
+        norm = std::sqrt(norm);
+        for (double &v : row)
+          v /= norm;
+        rows_.push_back(row);
+        wanted_.push_back(part.moment[order] / norm);
+      }
+    }
+  }
 
   /// The moments and nulled eddy currents as equalities of the least-squares
   /// step: H^-1 M^T and the inverse of M H^-1 M^T, H with the cuts in it.
@@ -531,7 +609,8 @@ private:
   }
 
   const Lobe &lobe_;
-  size_t n_;
+  size_t each_, n_; ///< samples of one lobe, and of all with what is between
+  bool masked_ = false;
   double grad_ = 0.0, step_ = 0.0, weight_ = 0.0, tolerance_ = TOLERANCE;
   std::vector<double> reach_, fixed_, z1_, u1_, z2_, u2_, rhs_, upper_, pivot_, link_, sign_;
   std::vector<char> free_;
@@ -636,6 +715,110 @@ inline int cut_over_target(const Lobe &lobe, const std::vector<double> &g, Feasi
   return static_cast<int>(tops.size());
 }
 
+/// Cuts for `count` lobes of `n` samples played together, lobe `a` on the
+/// axis `lobes[a].axis` with its samples at `g[a * n]` (T/m).  What is held
+/// under the target is the root of the sum of the squared responses of the
+/// axes, sample by sample, as mr.design.pns(...).norm(dim=-1) reads it.  That
+/// is convex too (a norm of convex responses that are not negative), so the
+/// tangent at `g` is a cut as in cut_over_target: the tangents of the axes,
+/// each weighted by its share of the response at that sample.  One cut per
+/// stretch over the target, at its highest sample.
+inline int cut_block(const Lobe *lobes, size_t count, size_t n, const std::vector<double> &g,
+                     Feasibility *problem) {
+  const Lobe &shared = lobes[0];
+  const int64_t samples = static_cast<int64_t>(n);
+  std::vector<std::vector<double>> rested(count, std::vector<double>(n)),
+      r(count, std::vector<double>(n, 0.0));
+  for (size_t a = 0; a < count; ++a)
+    for (size_t i = 0; i < n; ++i)
+      rested[a][i] = g[a * n + i] - lobes[a].start;
+  shared.model->axes(shared.dt, [&](int axis, const auto &m) {
+    for (size_t a = 0; a < count; ++a)
+      if (lobes[a].axis == axis)
+        response(m, rested[a].data(), samples, 1, 1.0 / shared.dt, r[a].data(), nullptr);
+  });
+  std::vector<double> together(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t a = 0; a < count; ++a)
+      together[i] += r[a][i] * r[a][i];
+    together[i] = std::sqrt(together[i]);
+  }
+  std::vector<size_t> tops;
+  for (size_t i = 0; i < n;) {
+    if (!(together[i] > shared.pns_target)) {
+      ++i;
+      continue;
+    }
+    size_t top = i;
+    for (; i < n && together[i] > shared.pns_target; ++i)
+      if (together[i] > together[top])
+        top = i;
+    tops.push_back(top);
+  }
+  if (tops.empty())
+    return 0;
+  std::vector<std::vector<double>> rows(tops.size(), std::vector<double>(problem->size(), 0.0));
+  std::vector<double> here(tops.size(), 0.0);
+  shared.model->axes(shared.dt, [&](int axis, const auto &m) {
+    using Model = std::decay_t<decltype(m)>;
+    std::vector<double> keep(n * static_cast<size_t>(kept<Model>())), weight(n, 0.0), slope(n);
+    for (size_t a = 0; a < count; ++a) {
+      if (lobes[a].axis != axis)
+        continue;
+      response(m, rested[a].data(), samples, 1, 1.0 / shared.dt, nullptr, keep.data());
+      for (size_t t = 0; t < tops.size(); ++t) {
+        const size_t top = tops[t];
+        const double share = r[a][top] / together[top];
+        if (!(share > 0.0))
+          continue;
+        weight[top] = 1.0;
+        pull(m, rested[a].data(), weight.data(), keep.data(), samples, 1, 1.0 / shared.dt,
+             slope.data());
+        weight[top] = 0.0;
+        double *const row = rows[t].data() + problem->at(a);
+        for (size_t j = 0; j < n; ++j)
+          row[j] = share * slope[j] * problem->grad();
+        here[t] += share * dot(slope.data(), g.data() + a * n, n);
+      }
+    }
+  });
+  for (size_t t = 0; t < tops.size(); ++t)
+    problem->cut(std::move(rows[t]), CUT_AIM * shared.pns_target - together[tops[t]] + here[t]);
+  problem->cut_done();
+  return static_cast<int>(tops.size());
+}
+
+/// Waveforms of `n` samples each that meet `count` lobes played together,
+/// lobe after lobe in `g` (T/m), or false: each within its limits and with
+/// its moments, and with a nerve model the response of all together under
+/// the target (cut_block).
+inline bool block_at_length(const Lobe *lobes, size_t count, int64_t n, std::vector<double> *g,
+                            int64_t *iterations) {
+  Feasibility problem(lobes, count, n);
+  const size_t each = static_cast<size_t>(n);
+  bool coarse = false;
+  for (int round = 0; round < std::max(1, lobes[0].rounds); ++round) {
+    if (!problem.run(iterations, coarse ? CUT_STEPS : 0))
+      return false;
+    g->resize(count * each);
+    for (size_t a = 0; a < count; ++a)
+      for (size_t i = 0; i < each; ++i)
+        (*g)[a * each + i] = problem.x[problem.at(a) + i] * problem.grad();
+    if (!lobes[0].model)
+      return true;
+    if (cut_block(lobes, count, each, *g, &problem)) {
+      problem.tolerance(COARSE);
+      coarse = true;
+      continue;
+    }
+    if (!coarse)
+      return true;
+    problem.tolerance(TOLERANCE);
+    coarse = false;
+  }
+  return false;
+}
+
 /// A waveform of `n` samples that meets the lobe, in T/m, or false.  With a
 /// nerve model the slew limit is lowered over the window before every sample
 /// whose response is over the target, by the ratio it is over by, and eased
@@ -715,8 +898,11 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
   g->clear();
   // (Nulled eddy currents alone ask for nothing: no waveform leaves none.)
   bool anything = lobe.start != 0.0 || lobe.end != 0.0 || lobe.b_value > 0.0;
-  for (int order = 0; order < 3; ++order)
+  for (int order = 0; order < 3; ++order) {
     anything = anything || (lobe.has[order] && lobe.moment[order] != 0.0);
+    for (int w = 0; w < lobe.parts; ++w)
+      anything = anything || (lobe.part[w].has[order] && lobe.part[w].moment[order] != 0.0);
+  }
   if (!anything)
     return true; // nothing to play
   std::vector<double> tried;
@@ -744,6 +930,52 @@ inline bool shortest_lobe(const Lobe &lobe, std::vector<double> *g, int64_t *ite
       short_of = middle;
     }
   }
+  return true;
+}
+
+/// The shortest block of `count` lobes that end together, lobe after lobe in
+/// `g` (T/m), `*length` samples each.  It is no shorter than the longest of
+/// the lobes on their own, so that is found first; with a nerve model the
+/// response of all together may ask for more, which is looked for upward
+/// from there, by doubling what is added and then halving.
+inline bool shortest_block(const Lobe *lobes, size_t count, std::vector<double> *g,
+                           int64_t *length, int64_t *iterations) {
+  *iterations = 0;
+  *length = 0;
+  g->clear();
+  int64_t enough = 0;
+  for (size_t a = 0; a < count; ++a) {
+    std::vector<double> alone;
+    int64_t steps = 0;
+    const bool found = shortest_lobe(lobes[a], &alone, &steps);
+    *iterations += steps;
+    if (!found)
+      return false;
+    enough = std::max(enough, static_cast<int64_t>(alone.size()));
+  }
+  if (enough == 0)
+    return true; // nothing to play on any axis
+  const int64_t longest = lobes[0].longest;
+  std::vector<double> tried;
+  int64_t short_of = enough - 1;
+  for (int64_t more = 1; !lobe::block_at_length(lobes, count, enough, &tried, iterations);
+       more *= 2) {
+    short_of = enough;
+    if (enough >= longest)
+      return false;
+    enough = std::min(enough + more, longest);
+  }
+  *g = tried;
+  while (enough - short_of > std::max<int64_t>(1, enough / 128)) {
+    const int64_t middle = short_of + (enough - short_of) / 2;
+    if (lobe::block_at_length(lobes, count, middle, &tried, iterations)) {
+      enough = middle;
+      *g = tried;
+    } else {
+      short_of = middle;
+    }
+  }
+  *length = enough;
   return true;
 }
 
