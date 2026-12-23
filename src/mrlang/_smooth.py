@@ -46,9 +46,8 @@ def _changes(a, a_old, b, b_old) -> tuple[float, float]:
     return float(size), float(along)
 
 
-def _mix(out, a, x, b, y, c, z) -> None:
-    """``out = a x + b y + c z``, in place."""
-    torch.mul(x, a, out=out).add_(y, alpha=b).add_(z, alpha=c)
+def _mix(a, x, b, y, c, z) -> torch.Tensor:
+    return torch.mul(x, a).add_(y, alpha=b).add_(z, alpha=c)
 
 
 def nmapg(
@@ -103,15 +102,17 @@ def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
     def energy(x, Nx):
         return 0.5 * _dot(x, Nx) - _dot(x, b) + float(prior(x))
 
-    def slope(x, Nx):  # the energy too
+    def slope(x, Nx, into):
+        """The energy and the gradient, which may take the place of ``Nx``."""
         value, g = prior._both(x)
-        g.add_(Nx).sub_(b)
-        return 0.5 * _dot(x, Nx) - _dot(x, b) + float(value), g
+        value = 0.5 * _dot(x, Nx) - _dot(x, b) + float(value)
+        return value, torch.add(Nx, g, out=into).sub_(b)
 
     def descend(start, g, L, bound):
         """The first ``start - g / L`` low enough, ``L`` rising."""
         size = _dot(g, g)
         for _ in range(150):
+            z = Nz = None  # before there are two
             z = torch.add(start, g, alpha=-1.0 / L)
             Nz = normal(z)
             value, moved = energy(z, Nz), size / L**2
@@ -120,9 +121,8 @@ def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
             L /= rho
         return z, Nz, value, moved, L
 
-    old, Nold, z, Nz = x.clone(), Nx.clone(), x.clone(), Nx.clone()
-    y, Ny, y_old = (torch.empty_like(x) for _ in range(3))
-    g_old = None
+    old, Nold, z, Nz = x, Nx, x, Nx
+    y_old = g_old = None
     t, t_old, q, c = 1.0, 0.0, 1.0, energy(x, Nx)
 
     def curvature(point, g):
@@ -130,28 +130,32 @@ def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
         size, along = _changes(g, g_old, point, y_old)
         return max(size / max(abs(along), 1e-300), least)
 
+    # What is not needed any more goes before the next step makes something.
     for i in range(iters):
         a, m = t_old / t, (t_old - 1) / t
-        _mix(y, 1 - a + m, x, a, z, -m, old)
-        _mix(Ny, 1 - a + m, Nx, a, Nz, -m, Nold)
-        old, Nold = x, Nx
-        value, g = slope(y, Ny)
+        y = _mix(1 - a + m, x, a, z, -m, old)
+        g = _mix(1 - a + m, Nx, a, Nz, -m, Nold)
+        old, Nold, z, Nz = x, Nx, None, None
+        value, g = slope(y, g, into=g)
         if i:
             L = curvature(y, g)
         z, Nz, low, moved, L = descend(y, g, L, max(value, c))
-        x, Nx, reached = z, Nz, low
+        reached = low
         if low >= c - delta * moved:  # not good enough: also from x itself
-            _, gx = slope(old, Nold)
+            _, gx = slope(old, Nold, into=None)
             if i:
                 L = curvature(old, gx)
+            y_old = g_old = None
             v, Nv, value, _, L = descend(old, gx, L, c + 1e-4 * abs(c))
-            if value <= low:
-                x, Nx, reached = v, Nv, value
+            x, Nx = (v, Nv) if value <= low else (z, Nz)
+            reached = min(value, low)
             del v, Nv, gx
+        else:
+            x, Nx = z, Nz
         t_old, t = t, (math.sqrt(4 * t * t + 1) + 1) / 2
         q_old, q = q, eta * q + 1
         c = (eta * q_old * c + reached) / q
-        y, y_old, g_old = y_old, y, g
+        y_old, g_old = y, g
         if monitor is not None:
             monitor(i, x)
         if i and _changes(x, old, x, old)[0] < tol**2 * _dot(x, x):
