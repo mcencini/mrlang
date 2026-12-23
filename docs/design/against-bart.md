@@ -12,15 +12,16 @@ is neither's (`src/tests/bench_against_bart.py`).
 
 | | total s | set-up s | iteration s | peak MiB | error against the exact 30th iterate |
 | --- | --- | --- | --- | --- | --- |
-| mrlang, `toeplitz="lines"` (generated kernels) | 11.1 | 2.3 | 0.29 | 778 | 6e-5 |
-| mrlang, automatic choice | 26.1 | 2.3 | 0.79 | 737 | 6e-5 |
+| mrlang | 10.5 | 2.0 | 0.28 | 779 | 6e-5 |
+| mrlang before 975ddeb | 26.1 | 2.3 | 0.79 | 737 | 6e-5 |
 | BART, defaults | 51.5 to 63 | 40 | 0.39 to 0.70 | 2460 | 3.3e-4 |
 | BART, `-U` (low memory) | 57.5 | 31 | 0.88 | 703 | 3.3e-4 |
 
-- mrlang wins on the total, by 4 to 5 times with the generated kernels, mostly because its
-  Toeplitz function takes 2 s and BART's 30 to 40.
-- BART's iterations are faster than those of mrlang's automatic choice, which does not
-  take the generated kernels for a subspace yet.
+- mrlang is about 5 times faster on the whole, mostly because its Toeplitz function takes
+  2 s and BART's 30 to 40.
+- Per iteration it is 1.4 to 2.5 times faster. That comes from the compiler's generated
+  kernels, which this comparison made the default for a subspace (975ddeb). Without them BART's
+  iterations were the faster ones.
 - `BART -U` needs the least memory. About 270 MiB of mrlang's peak are Python and PyTorch.
 - mrlang ran with `tolerance=1e-5, upsampling=2`. With its default, 1e-3, the error is 8e-3,
   25 times BART's. All of it comes from the right-hand side `A.H(y)`; the Toeplitz
