@@ -68,11 +68,30 @@ WIDE, WIDE_VOXELS = 1 << 27, 1 << 14
 POOLED = {"cuda": 1 << 26, "cpu": 1 << 23}
 AVERAGED = 1 << 16  # voxels at a time, when averaging over the slice
 
-#: Orders a card's kernels hold, one kernel for each: up to 24 in registers,
-#: more on the threads' stacks.
-CAPACITIES = (12, 24, 64)
-FORMED = True  # operators inside the kernel where that is possible
-POOL_CAPACITIES = (24,)  # with several pools
+FORMED = True  # the pools' operators inside the kernel where that is possible
+
+#: How a card's kernels hold the orders: how many, and on how many threads of a
+#: warp, 0 for one thread per voxel.  That one is the fastest while a voxel's
+#: states fit in a thread's registers, REGISTERS numbers of them.
+LAYOUTS = ((12, 0), (16, 16), (24, 0), (32, 32), (64, 32))
+REGISTERS = 144
+
+
+def layouts(wrt: tuple[int, ...], phased: bool, kind: str) -> list[tuple[int, int]]:
+    """The layouts a class of kernels is compiled for, by growing size."""
+    pools, semisolid = 1, "semisolid" in kind
+    if kind.startswith("pools"):
+        pools = int(kind.split("+")[0].removeprefix("pools"))
+    each = (1 + phased) * (1 + len(wrt)) * (3 * pools + semisolid)
+    out = []
+    for orders, threads in LAYOUTS:
+        if not threads and orders * each > REGISTERS:
+            continue
+        if threads == 16 and 24 * each <= REGISTERS:
+            continue  # one thread holds them
+        out.append((orders, threads))
+    return out
+
 
 PROPERTIES = ("T1", "T2", "B1", "B0", "inv_efficiency", "T2prime", "D")
 PROPERTIES += (*POOL_PROPERTIES, "velocity")
@@ -100,6 +119,10 @@ DERIVATIVES = {
     "profile+flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
     "profile+flow+diffusion+shims": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
 }
+
+#: The classes whose fits have kernels that add up the products of the signal,
+#: its derivatives and the misfit while they simulate (``products``).
+FITTED = ("", "field", "diffusion")
 
 #: The pools that have kernels: how many precess, and whether one more does not
 #: (see ``_pools.pools_held``); without and with effects on the orders.
@@ -705,8 +728,12 @@ def epg_form(
     projected: bool,
     capacity: int,
     kind: str = "",
+    fit: bool = False,
+    spread: int = 0,
 ) -> str:
-    """The MLIR function of one class of simulations."""
+    """The MLIR function of one class of simulations; ``fit``: one that keeps
+    products of the signal, its derivatives and the misfit instead of them;
+    ``spread``: one voxel on as many threads of a card."""
 
     def plain(rank: int, elem: str = "f32") -> str:
         return f"memref<{'?x' * rank}{elem}>"
@@ -739,7 +766,10 @@ def epg_form(
     if several:
         args += [("ex", plain(3)), ("ab", plain(2))]
     args += [("n", "index"), ("y", strided(2, "1"))]
-    if wrt:
+    if fit:
+        args += [("dr", strided(2, "?")), ("di", strided(2, "?"))]
+        args += [("gr", strided(1, "?")), ("gi", strided(1, "?"))]
+    elif wrt:
         args += [
             ("ar", strided(1, "?")),
             ("ai", strided(1, "?")),
@@ -749,6 +779,7 @@ def epg_form(
     attrs = [f"wrt = array<i64{': ' if wrt else ''}{', '.join(map(str, wrt))}>"]
     attrs += ["phased"] * phased + ["projected"] * projected
     attrs += [f"capacity = {capacity} : i64"]
+    attrs += [f"spread = {spread} : i64"] * bool(spread)
     if several:
         attrs += [f"pools = {pools.removeprefix('pools')} : i64"]
         attrs += ["semisolid"] * ("semisolid" in kind) + ["formed"] * formed
@@ -764,7 +795,8 @@ def epg_form(
             + (" shims(%sh)" if "shims" in kind else "")
             + (" pools(%ex, %ab)" if several else "")
             + " states(%n) signal(%y)"
-            + (" jacobian(%ar, %ai, %ch, %j)" if wrt else "")
+            + (" jacobian(%ar, %ai, %ch, %j)" if wrt and not fit else "")
+            + (" fit(%dr, %di, %gr, %gi)" if fit else "")
             + f" {{{', '.join(attrs)}}} : {', '.join(t for _, t in args)}",
             "  return",
             "}",
@@ -907,19 +939,21 @@ def _launch(
     jacobian,
     kind,
     extra=(),
+    fit=(),
 ) -> None:
     """One kernel over all voxels, with the tissue it reads complete."""
     device, voxels = signal.device, signal.shape[-1]
     if device.type == "cpu":
-        capacity = 0
+        capacity = spread = 0
     else:
-        sizes = CAPACITIES if tables.lengths is None else POOL_CAPACITIES
-        capacity = next((c for c in sizes if c >= tables.states), None)
-        if capacity is None:
+        sizes = layouts(kwrt, tables.phased, kind)
+        layout = next((c for c in sizes if c[0] >= tables.states), None)
+        if layout is None:
             raise NotImplementedError(
                 f"{tables.states} orders: the {device.type} kernels hold at most "
-                f"{sizes[-1]}; run on the CPU or keep fewer"
+                f"{sizes[-1][0]}; run on the CPU or keep fewer"
             )
+        capacity, spread = layout
         if basis is not None and basis.shape[1] > COEFFICIENTS:
             for r in range(0, basis.shape[1], COEFFICIENTS):
                 part = slice(r, r + COEFFICIENTS)
@@ -938,7 +972,9 @@ def _launch(
             return
     b1 = tissue.get("B1")
     text = epg_form(
-        kwrt, b1 is not None, tables.phased, basis is not None, capacity, kind
+        *(kwrt, b1 is not None, tables.phased, basis is not None, capacity, kind),
+        fit=bool(fit),
+        spread=spread,
     )
     fn = kernel(text, False, device.type)
     if fn is None:
@@ -955,7 +991,9 @@ def _launch(
         keep.append(driven_rows(tissue))
     keep += extra
     out = [torch.view_as_real(signal).flatten(-2)]
-    if kwrt:
+    if fit:
+        out += [part for t in fit for part in torch.view_as_real(t).unbind(-1)]
+    elif kwrt:
         one = torch.ones((), dtype=torch.float32, device=device).expand(voxels)
         zero = torch.zeros((), dtype=torch.float32, device=device).expand(voxels)
         if amplitude is not None:
@@ -965,6 +1003,49 @@ def _launch(
     where = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
     with where:
         call(fn, *fixed, *keep, tables.states, *out, kind=device.type)
+
+
+def fitted(tables: Tables, wrt: tuple[str, ...], kind: str) -> tuple | None:
+    """The derivatives of the kernel ``products`` would run, None without one."""
+    if tables.profile is not None or tables.lengths is not None or kind not in FITTED:
+        return None
+    launches = kernel_wrt(tuple(CODES[n] for n in wrt), kind)
+    return launches[0] if len(launches) == 1 else None
+
+
+def products(
+    tables: Tables,
+    tissue: dict[str, torch.Tensor],
+    data: torch.Tensor,
+    guess: torch.Tensor,
+    *,
+    wrt: tuple[str, ...] = (),
+) -> torch.Tensor:
+    """What a least-squares fit needs of the signal and nothing with a row per
+    sample: ``(n, n, V)``, the products ``conj(v_a) v_b`` summed over the samples
+    for ``a <= b``, of the columns ``v = [*(d signal / d wrt), signal, guess
+    signal - data]``.  ``data`` is ``(samples, V)``, ``guess`` ``(V,)``."""
+    device, voxels, kind = data.device, data.shape[-1], simulation_kind(tissue)
+    kwrt = fitted(tables, wrt, kind)
+    if kwrt is None:
+        raise NotImplementedError(f"no kernel for a fit of {', '.join(wrt)}")
+    columns = len(kwrt) + 2
+    packed = torch.empty(
+        (columns * (columns + 1) // 2, voxels), dtype=torch.complex64, device=device
+    )
+    if voxels:
+        tissue = _complete(tissue, kwrt, kind, device, voxels)
+        fit = (data.resolve_conj(), guess.resolve_conj())
+        _launch(tables, tissue, packed, None, kwrt, None, None, None, kind, fit=fit)
+    # The kernel's columns: the signal, its derivatives, the misfit.
+    at = [1 + kwrt.index(CODES[n]) for n in wrt] + [0, columns - 1]
+    out = torch.zeros((len(at), len(at), voxels), dtype=packed.dtype, device=device)
+    for b, kb in enumerate(at):
+        for a, ka in enumerate(at[: b + 1]):
+            low, high = min(ka, kb), max(ka, kb)
+            entry = packed[high * (high + 1) // 2 + low]
+            out[a, b] = entry if ka <= kb else entry.conj()
+    return out
 
 
 def _launches(wrt: tuple[str, ...], kind: str):

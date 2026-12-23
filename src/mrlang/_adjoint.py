@@ -48,7 +48,7 @@ from ._stream import _SETTINGS, free_memory
 TISSUE = ("T1", "T2", "B1", "B0", "inv_efficiency", "D", "velocity")
 GROUPS = 64  # partial sums on a CPU, whatever the number of threads
 IN_CACHE = 1 << 20  # bytes of states kept per thread before rows are replayed
-AT_ONCE = 1 << 28  # bytes of states kept on a card
+AT_ONCE = 1 << 26  # bytes of states kept on a card: more was no faster on an A40
 
 
 class _Problem(ctypes.Structure):

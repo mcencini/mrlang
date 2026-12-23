@@ -49,10 +49,14 @@ report("derivative, kept whole", lambda: M.linearize(truth))
 report("J^H d, derivative made in slabs", lambda: M._per_application(truth).H(d))
 report("J^H J x the same way", lambda: M._per_application(truth).N(truth))
 
-print("\nWithout an encoding, 10 steps, by the size of a slab")
+print("\nWithout an encoding, 10 steps: products summed in the kernel, then slabs")
 usual = dict(_sequences.SLAB)
 start, amplitude = mr.varpro(M, y, x0, iters=10)
-for slab in (4, 16, 64, 256):
+report("  varpro", lambda: mr.varpro(M, y, x0, iters=10))
+report("  gauss_newton", lambda: mr.gauss_newton(M, y, x0, iters=10, cg_iters=10))
+fit = mr.gauss_newton(M, y, x0, iters=10, cg_iters=10)
+M._sums = lambda: False  # as a slice profile or several pools have it
+for slab in (16, 64):
     _sequences.SLAB = {device.type: slab * MiB}
     report(f"  varpro, {slab} MiB", lambda: mr.varpro(M, y, x0, iters=10))
     report(
@@ -60,11 +64,7 @@ for slab in (4, 16, 64, 256):
         lambda: mr.gauss_newton(M, y, x0, iters=10, cg_iters=10),
     )
 _sequences.SLAB = usual
-with mr.memory(budget="64MiB"):
-    report(
-        "  gauss_newton, budget of 64 MiB",
-        lambda: mr.gauss_newton(M, y, x0, iters=10, cg_iters=10),
-    )
+whole = mr.gauss_newton(M, y, x0, iters=10, cg_iters=10)
 
 print("\nWith an encoding (one that does nothing), 10 steps, by what is kept")
 E = mr.Identity(M.oshape) @ M
@@ -90,5 +90,5 @@ for kept in (16, 64, 256):
 
     report(f"  {kept} MiB", gradient)
 
-fit = mr.gauss_newton(M, y, x0, iters=10, cg_iters=10)
-print(f"\nerror of the unknowns: gauss_newton {off(fit)}, varpro {off(start)}")
+print(f"\nerror of the unknowns: gauss_newton {off(fit)}, varpro {off(start)};")
+print(f"gauss_newton in slabs {off(whole)}")

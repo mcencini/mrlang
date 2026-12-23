@@ -306,8 +306,16 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `chain[k, v]` (the derivative of the property by the variable that is
     solved for).
 
+    `fit` leaves neither behind.  For a least-squares fit without an encoding
+    the kernel compares each sample with the voxel's data as it is made,
+    `r = guess signal - data[row]`, and adds up the products of the columns
+    `v = [signal, its derivatives, r]`: `signal[b (b + 1) / 2 + a, 2 v]` is then
+    the sum of `conj(v_a) v_b` over the samples, for `a <= b`.  Derivatives are
+    those of a unit amplitude by the properties themselves.
+
     `capacity` bounds the number of orders where they are kept in registers
-    (GPU targets); 0 leaves it to run time.
+    (GPU targets); 0 leaves it to run time.  With `spread` that many threads
+    of a warp share one voxel, each with `capacity / spread` of its orders.
   }];
   let arguments = (ins AnyMemRef:$pulse_ints, AnyMemRef:$pulse_values,
                        AnyMemRef:$sample_ints, AnyMemRef:$sample_times,
@@ -327,8 +335,13 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$amplitude_im,
                        Optional<AnyMemRef>:$chain,
                        Optional<AnyMemRef>:$jacobian,
+                       Optional<AnyMemRef>:$data_re,
+                       Optional<AnyMemRef>:$data_im,
+                       Optional<AnyMemRef>:$guess_re,
+                       Optional<AnyMemRef>:$guess_im,
                        DenseI64ArrayAttr:$wrt, UnitAttr:$phased,
                        UnitAttr:$projected, I64Attr:$capacity,
+                       DefaultValuedAttr<I64Attr, "0">:$spread,
                        DefaultValuedAttr<I64Attr, "1">:$pools,
                        UnitAttr:$semisolid, UnitAttr:$formed);
   let assemblyFormat = [{
@@ -343,6 +356,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     (`pools` `(` $exchange^ `,` $absorption `)`)? `states` `(` $states `)`
     `signal` `(` $signal `)`
     (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?
+    (`fit` `(` $data_re^ `,` $data_im `,` $guess_re `,` $guess_im `)`)?
     attr-dict `:` type(operands)
   }];
   let hasVerifier = 1;

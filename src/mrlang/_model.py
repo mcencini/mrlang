@@ -242,7 +242,9 @@ class _GaussNewton(torch.autograd.Function):
 class _Reduced(NonlinearOperator):
     """``M(x) - y`` in a few numbers per voxel, for fits without an encoding.
 
-    By a QR factorization of each voxel's ``[J, y - M(x)]``, which takes the
+    Of each voxel's products ``[J, M(x) - y]^H [J, M(x) - y]``, which the kernel
+    adds up while it simulates, only the triangular factor is kept.  Models
+    without such a kernel get it by a QR factorization of each voxel's ``[J, y - M(x)]``, which takes the
     ``rows`` of the signal down to one more than the parameters and keeps every
     product a fit is made of: ``J^H J``, ``J^H r`` and ``|r|``.  The signal and
     its Jacobian exist for a slab of voxels at a time, where kept whole they
@@ -251,7 +253,7 @@ class _Reduced(NonlinearOperator):
 
     def __init__(self, model: SequenceModel, y: torch.Tensor) -> None:
         self.model, self.y = model, y.reshape(model.rows, -1)
-        self.ishape = model.ishape
+        self.ishape, self.sums = model.ishape, model._sums()
         self.oshape = (self.ishape[0] + 1, *self.ishape[1:])
 
     @staticmethod
@@ -265,6 +267,10 @@ class _Reduced(NonlinearOperator):
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         x, out = x.to(torch.complex64), self._zeros(x, 1)[:, 0]
+        if self.sums:
+            G = self.model._products(x.flatten(1), self.y, False)
+            out[-1] = G[-1, -1].real.sqrt()
+            return out.reshape(self.oshape)
         for c in self.model._slabs(x.device):
             r = self.model._simulate(x, False, c)[:, 0]
             r.mul_(x[-1].reshape(-1)[c]).sub_(self.y[:, c])
@@ -280,7 +286,9 @@ class _Reduced(NonlinearOperator):
     def _relinearize(self, x: torch.Tensor, J: LinearOperator | None):
         x, k = x.detach().to(torch.complex64), self.ishape[0]
         R, amplitude = self._zeros(x, k + 1), x[-1].reshape(-1)
-        for c in self.model._slabs(x.device):
+        if self.sums:
+            _factor(self.model._products(x.flatten(1), self.y), R)
+        for c in () if self.sums else self.model._slabs(x.device):
             A = self.model._simulate(x, True, c)
             r = (A[:, -1] * amplitude[c]).sub_(self.y[:, c])
             _triangle(A, r, R[..., c])
@@ -297,6 +305,26 @@ class _Reduced(NonlinearOperator):
 
     def __repr__(self) -> str:
         return f"{self.model!r}, a small matrix per voxel"
+
+
+def _factor(G: torch.Tensor, R: torch.Tensor) -> None:
+    """The same as ``_triangle`` out of the products ``G``, ``(n, n, V)`` with
+    ``a <= b`` filled, which it writes over: Cholesky's factorization."""
+    count = G.shape[0]
+    whole = torch.diagonal(G).real.clone()  # (V, n)
+    for i in range(count):
+        left = G[i, i].real
+        # A column that is nothing but round-off of the others stays zero.  The
+        # last one, the misfit, is only measured.
+        floor = 1e-6 * whole[:, i] if i < count - 1 else 0.0
+        size = torch.where(left > floor, left, 0.0).sqrt()
+        R[i, i] = size.to(R.dtype)
+        inverse = torch.where(size > 0, size, math.inf).reciprocal()
+        for j in range(i + 1, count):
+            R[i, j] = G[i, j] * inverse
+        for a in range(i + 1, count):
+            for b in range(a, count):
+                G[a, b] -= R[i, a].conj() * R[i, b]
 
 
 def _triangle(A: torch.Tensor, r: torch.Tensor, R: torch.Tensor) -> None:
@@ -599,6 +627,56 @@ class _PerVoxel:
 
     def __init__(self, model: NonlinearOperator, spatial: tuple[int, ...]) -> None:
         self.model, self.spatial = model, spatial
+        self.sums = isinstance(model, SequenceModel) and model._sums()
+
+    def measure(self, y: torch.Tensor, c: slice):
+        """A function of ``p`` and the last amplitude, with the best amplitude
+        for ``p``, the misfit, and gradient and Gauss-Newton matrix with that
+        amplitude eliminated (Kaufman's approximation of the derivative).
+        Relative to the size of ``y``, so that misfits compare between voxels;
+        ``measure.size`` is that."""
+        tiny = torch.finfo(torch.float32).tiny
+        size = torch.linalg.vector_norm(y, dim=0).clamp_(min=tiny)
+
+        def direct(p, _):
+            s, J = self(p, c)
+            n2 = s.abs().square().sum(0).clamp_(min=tiny)
+            a = (s.conj() * y).sum(0) / size / n2
+            r = y / size - a * s
+            G = a * (J - s[:, None] * ((s.conj()[:, None] * J).sum(0) / n2))
+            g = torch.einsum("rkv,rv->kv", G.conj(), r).real
+            H = torch.einsum("rkv,rjv->vkj", G.conj(), G).real
+            return a, r.abs().square().sum(0), g, H
+
+        def summed(p, last):
+            # Out of the products with r = last s - y, small near the solution,
+            # and not with y, whose difference from a s would be round-off.
+            k = p.shape[0]
+            unit = torch.ones_like(size)
+            x = torch.cat([p.to(y.dtype), (last * size)[None]])
+            G = self.model._products(x, y, amplitudes=unit)
+            n2 = G[k, k].real.clamp(min=tiny)
+            step = -G[k, k + 1] / size / n2
+            a = last + step
+            cost = G[k + 1, k + 1].real / size**2 - step.abs().square() * n2
+            g = -a.conj() * (G[:k, k + 1] / size + step * G[:k, k])
+            H = torch.empty((p.shape[1], k, k), dtype=p.dtype, device=p.device)
+            for i in range(k):
+                for j in range(i, k):
+                    across = G[i, k] * G[j, k].conj() / n2
+                    H[:, i, j] = (a.abs().square() * (G[i, j] - across)).real
+                    H[:, j, i] = H[:, i, j]
+            return a, cost.clamp(min=0.0), g.real, H
+
+        def start(p):
+            # Measured against y itself a small misfit is all round-off: the
+            # first amplitude has to be known before it can be.
+            none = torch.zeros_like(size, dtype=torch.complex64)
+            return summed(p, none)[0] if self.sums else none
+
+        measure = summed if self.sums else direct
+        measure.size, measure.start = size, start
+        return measure
 
     def chunks(self, p: torch.Tensor) -> list[slice]:
         if isinstance(self.model, SequenceModel):
@@ -624,10 +702,8 @@ class _Varpro(torch.autograd.Function):
         y, p0 = y.detach().to(torch.complex64), p0.detach()
         x = p0.clone()
         a = torch.empty(y.shape[1], dtype=torch.complex64, device=y.device)
-        for c in dense.chunks(x):
-            x[:, c], a[c] = _fit(
-                lambda p, c=c: dense(p, c), y[:, c], x[:, c], iters, lam
-            )
+        for c in [slice(None)] if dense.sums else dense.chunks(x):
+            x[:, c], a[c] = _fit(dense.measure(y[:, c], c), x[:, c], iters, lam)
         ctx.dense, ctx.lam = dense, lam
         ctx.save_for_backward(y, p0, x, a)
         ctx.save_for_forward(y, p0, x, a)
@@ -686,25 +762,11 @@ class _Varpro(torch.autograd.Function):
         return gy.real if ctx.real else gy, gp, None, None, None
 
 
-def _fit(dense, y, x0, iters: int, lam: float):
+def _fit(measure, x0, iters: int, lam: float):
     """Levenberg-Marquardt over ``(parameters, voxels)``, all voxels at once."""
-    tiny = torch.finfo(torch.float32).tiny
-    size = torch.linalg.vector_norm(y, dim=0).clamp_(min=tiny)
-    y = y / size  # misfits are then comparable between voxels
-
-    def project(s, J):
-        """Misfit, gradient and Gauss-Newton matrix with the amplitude
-        eliminated (Kaufman's approximation of the derivative)."""
-        n2 = s.abs().square().sum(0).clamp_(min=tiny)
-        a = (s.conj() * y).sum(0) / n2
-        r = y - a * s
-        G = a * (J - s[:, None] * ((s.conj()[:, None] * J).sum(0) / n2))
-        g = torch.einsum("rkv,rv->kv", G.conj(), r).real
-        H = torch.einsum("rkv,rjv->vkj", G.conj(), G).real
-        return a, r.abs().square().sum(0), g, H
-
     x = x0.clone()
-    a, cost, g, H = project(*dense(x))
+    a = measure.start(x)
+    a, cost, g, H = measure(x, a)
     mu = torch.full_like(cost, 1e-3)
     for _ in range(iters):
         diagonal = torch.diagonal(H, dim1=1, dim2=2)
@@ -713,7 +775,7 @@ def _fit(dense, y, x0, iters: int, lam: float):
         d, info = torch.linalg.solve_ex(damped, rhs.T[..., None])
         d = torch.where(info[:, None] == 0, d[..., 0], 0.0).T
         new = x + d
-        a1, cost1, g1, H1 = project(*dense(new))
+        a1, cost1, g1, H1 = measure(new, a)
         total = cost1 + lam * (new - x0).square().sum(0)
         better = total <= cost + lam * (x - x0).square().sum(0)
         x = torch.where(better, new, x)
@@ -721,4 +783,4 @@ def _fit(dense, y, x0, iters: int, lam: float):
         g = torch.where(better, g1, g)
         H = torch.where(better[:, None, None], H1, H)
         mu = torch.where(better, mu * 0.2, mu * 5.0).clamp_(1e-7, 1e4)
-    return x, a * size
+    return x, a * measure.size

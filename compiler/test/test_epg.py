@@ -1,7 +1,8 @@
 """mri.epg: both spellings of the simulation agree, and bad ones are refused.
 
 The card's version (scalars, orders unrolled into registers) is compiled for
-the host here, which is how it is tested where there is no card."""
+the host here, which is how it is tested where there is no card.  Threads that
+share a voxel are then the lanes of a vector."""
 
 import pathlib
 import sys
@@ -21,15 +22,20 @@ def card_version(monkeypatch, tmp_path):
     """Switch between the CPU's kernels and the card's compiled for the host."""
     monkeypatch.setenv("MRLANG_JIT", "1")
     monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
-    state = {"on": False, "size": 12}
-    passes = ["--mri-lower-epg=lanes=1 unroll-orders=true", *_compile._EPG_CPU[1:]]
+    state = {"on": False, "size": (12, 0)}  # orders, and threads for a voxel
+    how = "lanes=1 unroll-orders=true threads-as-lanes=true"
+    passes = [f"--mri-lower-epg={how}", *_compile._EPG_CPU[1:]]
 
     def pick(text, even, kind, double=False):
         if not state["on"]:
             return kernel(text, even, kind, double)
         with monkeypatch.context() as m:
             m.setattr(_compile, "_EPG_CPU", passes)
-            text = text.replace("capacity = 0", f"capacity = {state['size']}")
+            orders, threads = state["size"]
+            text = text.replace(
+                "capacity = 0 : i64",
+                f"capacity = {orders} : i64, spread = {threads} : i64",
+            )
             return kernel(text, even, kind, double)
 
     monkeypatch.setattr(_epg, "kernel", pick)
@@ -39,7 +45,9 @@ def card_version(monkeypatch, tmp_path):
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("coefficients", [None, 3, 6])
 @pytest.mark.parametrize("unknown", [("T1", "T2"), ("T1", "T2", "B1")])
-def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown):
+@pytest.mark.parametrize("size", [(12, 0), (16, 16)])
+def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown, size):
+    card_version["size"] = size
     g = torch.Generator().manual_seed(1)
     n, pulses = 21, 50
     maps = {
@@ -68,9 +76,25 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
         got = M._simulate(x, True)
         card_version["on"] = False
         assert (got - want).norm() < 2e-6 * want.norm()
+        if coefficients:
+            continue
+        # The products a fit is made of, summed in the kernel.
+        y = M(x) + 0.1 * torch.randn(M.oshape, dtype=torch.complex64, generator=g)
+        r = want[:, -1] * x[-1] - y
+        columns = torch.cat([want, r[:, None]], 1).to(torch.complex128)
+        want = torch.einsum("rav,rbv->abv", columns.conj(), columns)
+        for on in (False, True):
+            card_version["on"] = on
+            got = M._products(x, y)
+            card_version["on"] = False
+            for a in range(len(got)):
+                for b in range(a, len(got)):
+                    scale = (want[a, a].real * want[b, b].real).sqrt()
+                    assert ((got[a, b] - want[a, b]).abs() < 3e-6 * scale).all()
 
 
-@pytest.mark.parametrize("size", [12, 40])
+# On the stack, and spread over threads that hold an order each, or two.
+@pytest.mark.parametrize("size", [(12, 0), (40, 0), (16, 16), (64, 32)])
 @pytest.mark.parametrize(
     "name",
     [
@@ -93,7 +117,7 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
 )
 @pytest.mark.parametrize("steady", [False, True])
 def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, size):
-    card_version["size"] = size  # the longer one is kept on the stack
+    card_version["size"] = size
     n = 19
     geometry = dict(crusher_dephasing_rad=12.0, voxel_size_m=1e-3)
     lengths = 12.0 if steady else torch.linspace(9, 14, 30)
