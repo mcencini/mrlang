@@ -741,3 +741,22 @@ function was a call per frequency through `place()`, which GCC would not
 vectorize. Now a row is one run in the function, or two where the transform
 is centred (`middle_run`): 4 coils 96^3 39 ms (43), 8 coils 160^3 452 (459).
 The time left is the library transform and the copies around it.
+
+### GCC against clang for our C++ on Linux (2026-12-23)
+
+The hand-written modules and the generated host line kernels were already
+built with GCC on Linux (GCC 13 in the manylinux_2_28 image for the wheels,
+so glibc 2.28 and later load them; GCC 12 in the development container);
+the kernels lowered from MLIR are LLVM's, and Windows and macOS use clang.
+Same generated sources, cloud CPU, 4 threads, 3-D Toeplitz normal:
+
+| | GCC 12 | clang 18 |
+| --- | --- | --- |
+| 4 coils, 96^3, rank 1 | 40 ms | 46 |
+| 8 coils, 160^3, rank 1 | 453 ms | 547 |
+| 4 coils, 64^3, rank 4 | 100 ms | 137 |
+
+GCC stays on Linux. The 15 to 35 % clang loses is in the loops around the
+library transform (load, middle, store), so it is worth a look on Windows
+and macOS, where clang is what we have: the next vectorization report to
+read is clang's (`-Rpass-missed=loop-vectorize`) on the same file.
