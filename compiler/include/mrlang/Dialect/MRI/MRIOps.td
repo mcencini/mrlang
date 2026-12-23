@@ -130,11 +130,18 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
     `i <= j` at `i + j (j + 1) / 2`); the lower triangle is read as the
     conjugate.  This is how bartorch keeps the normal operator of a
     subspace basis (`upper_triag` in src/csrc/substitute/nufft_finufft.c).
+
+    A packed matrix may be kept only at some places of the trailing
+    dimensions: `places` holds, for each of them, where its entries lie in
+    the weights' second dimension, or a negative number where the matrix is
+    zero.  The weights are then `(n (n + 1) / 2, kept)`.  This is bartorch's
+    function kept only where the samples reach (`compress_psf`, same file).
   }];
-  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$axis,
+  let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$places,
+                       I64Attr:$axis,
                        DefaultValuedAttr<BoolAttr, "false">:$packed);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
+  let assemblyFormat = "$weights (`at` $places^)? attr-dict `:` type($weights) (`,` type($places)^)? `as` type($result)";
   let hasVerifier = 1;
 }
 

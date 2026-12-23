@@ -253,7 +253,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       int arg = argumentOf(mix.getWeights());
       auto wtype = cast<RankedTensorType>(mix.getWeights().getType());
       Type elem = wtype.getElementType();
-      if (arg < 0 || wtype.getRank() != d + 1)
+      if (arg < 0 || wtype.getRank() != d + 1 || mix.getPlaces())
         return;
       K.arg = arg;
       K.rank = d + 1;
