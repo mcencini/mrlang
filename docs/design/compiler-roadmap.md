@@ -774,3 +774,18 @@ loads and stores of a lone transform) run through global memory in memory
 order and through the tile, in shared memory, at `spot()`, the inverse
 permutation (`transform.h`). Same results on the host emulation (121
 cases). Card timing owed.
+
+### The function made a set at a time (2026-12-23)
+
+RTX, rank 4, 192^3, one variant a process: sets and pairs, streamed, both
+rose 5.7 GiB while the operator was MADE, far above what applying it holds.
+Cause: the function was gridded on the doubled grid (384^3 at upsampling 2:
+a 3.6 GiB fine grid in cuFINUFFT, plus the doubled grid and its transform)
+and then cut into sets. Now each set is its own transform at the image's
+size, as in BART and bartorch (`psf_decomposed`, src/csrc/substitute/psf.c):
+the lags m and m - n fold onto one, a cosine on the samples' weights, and
+the set's shift is a linear phase on the output (`set_function` in
+`_nufft.py`; even lengths, others keep the doubled grid). Same operator to
+1e-6. The fine grid is an eighth, and no doubled grid exists. Still made on
+the doubled or zero-filled grid: the octet's and the generated kernels'
+function (next: a unit at a time, the same way).

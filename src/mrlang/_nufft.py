@@ -186,6 +186,18 @@ def _basis_is_real(basis: torch.Tensor) -> bool:
     return energy == 0.0 or left <= noise * noise * energy
 
 
+class _LaterPoints:
+    """A plan made when it is first run."""
+
+    def __init__(self, make) -> None:
+        self.make, self.plan = make, None
+
+    def run(self, *args) -> None:
+        if self.plan is None:
+            self.plan, self.make = self.make(), None
+        self.plan.run(*args)
+
+
 class _Ramp(Diagonal):
     """A linear phase along one axis: its values along that axis, broadcast
     by the kernel over the axes after it."""
@@ -376,6 +388,9 @@ class _SetWalk(LinearOperator):
 
 #: The Toeplitz normals alive now, by what they were made from.
 _FUNCTIONS: dict = {}
+#: Each frequency set made at the image's size (bartorch psf_decomposed);
+#: False makes the doubled grid and cuts it, for tests.
+BY_SET = True
 
 
 def _digest(t: torch.Tensor) -> tuple:
@@ -560,7 +575,10 @@ class NUFFT(LinearOperator):
             out = None if found is None else found()
             if out is not None:
                 return out
-        out = self._toeplitz_made()
+        try:
+            out = self._toeplitz_made()
+        finally:
+            self.__dict__.pop("_set_plan", {}).clear()
         self._count_costs(out)
         if key is not None:
             try:
@@ -647,7 +665,13 @@ class NUFFT(LinearOperator):
         double = torch.tensor(
             [1.0 if w else 2.0 for w in reversed(whole)], device=self.traj.device
         )
-        psf_points = _Points(self.traj * double, big, min(self.tolerance, 1e-6), 2.0)
+        tolerance = min(self.tolerance, 1e-6)
+
+        # The plan for the doubled grid, made when first run: the sets made
+        # one at a time never ask for it.
+        psf_points = _LaterPoints(
+            lambda: _Points(self.traj * double, big, tolerance, 2.0)
+        )
         device = self.traj.device
         if self.weights is None:
             energy = torch.full(
@@ -692,14 +716,66 @@ class NUFFT(LinearOperator):
         lead = len(self.ishape) - ndim
         F = FFT(self.ishape, axes=tuple(range(lead, len(self.ishape))), centred=True)
 
-        def restricted(T: torch.Tensor, bits) -> torch.Tensor:
+        def restricted(T, bits) -> torch.Tensor:
             """The part of a function on the doubled grid a set reads."""
+            if isinstance(T, tuple):
+                made = set_function(T[0], bits)
+                return (made.real if T[1] else made).contiguous()
             for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
                 if whole[axis]:
                     continue
                 index = (torch.arange(n, device=device) * 2 + n % 2 + bit) % (2 * n)
                 T = T.index_select(T.dim() - ndim + axis, index)
             return (T / 2 ** (ndim - sum(whole))).contiguous()
+
+        # A set made on its own, at the image's size: the doubled grid is
+        # never made, nor the plan and fine grid for it (eight times the
+        # image's).  BART's and bartorch's decomposed function
+        # (``psf_decomposed`` in src/csrc/substitute/psf.c): the lags m and
+        # m - n fold onto one, which is a cosine on the samples' weights;
+        # the set's shift is a linear phase on the transform's output.  The
+        # real part takes lag -n and +n by halves, where the doubled grid
+        # dropped the one: neither is ever used by an image of n.
+        by_set = all(w or n % 2 == 0 for n, w in zip(self.spatial, whole, strict=True))
+        # Emptied when the function is made (``_toeplitz``): the plan and
+        # the positions do not outlive that.
+        small = self.__dict__.setdefault("_set_plan", {})
+
+        def set_function(e: torch.Tensor, bits) -> torch.Tensor:
+            if "points" not in small:
+                small["points"] = _Points(self.traj, self.spatial, tolerance, 2.0)
+                small["k"] = self.traj.detach().reshape(-1, ndim)
+            k = small["k"]
+            w = e.reshape(-1).clone()
+            for axis, bit in enumerate(bits):
+                if not whole[axis]:
+                    w *= torch.cos(math.pi * (k[:, ndim - 1 - axis] - 0.5 * bit))
+            g = torch.empty(self.spatial, dtype=torch.complex64, device=device)
+            small["points"].run(True, 1, g, w.contiguous())
+            for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
+                if whole[axis]:
+                    continue
+                r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
+                turn = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
+                g *= turn.reshape(n, *(1,) * (ndim - 1 - axis))
+            g = torch.fft.ifftshift(g, dim=axes)
+            g = torch.fft.fftn(g, dim=axes)
+            g = torch.fft.fftshift(g, dim=axes)
+            for axis, n in enumerate(self.spatial):
+                if whole[axis]:
+                    continue
+                sign = 1.0 - 2.0 * ((torch.arange(n, device=device) - n // 2) % 2)
+                g *= sign.reshape(n, *(1,) * (ndim - 1 - axis))
+            return g
+
+        def later(e: torch.Tensor, real: bool):
+            """The function of ``e``, to be cut into its sets by
+            ``restricted``: on the doubled grid, or put off until each set
+            is asked for."""
+            if by_set and BY_SET:
+                return (e, real)
+            T = transfer(e)
+            return T.real if real else T
 
         def phased(bits, middle: LinearOperator) -> LinearOperator:
             """``middle`` between a set's linear phase and its conjugate.  The
@@ -842,7 +918,7 @@ class NUFFT(LinearOperator):
             )
 
         if self.basis is None:
-            T = transfer(energy).real
+            T = later(energy, True)
             if streamed:
                 kept = self.storage
                 host = on_host((), kept or torch.float32)
@@ -976,8 +1052,7 @@ class NUFFT(LinearOperator):
             for b in range(count):
                 for a in range(b + 1):
                     pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                    t = transfer(pair.to(torch.complex64))
-                    t = t.real if real else t
+                    t = later(pair.to(torch.complex64), real)
                     for part, bits in zip(parts, every, strict=True):
                         r = restricted(t, bits)
                         part[a + b * (b + 1) // 2] = r if mask is None else r[mask]

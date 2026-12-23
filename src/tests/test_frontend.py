@@ -3256,3 +3256,38 @@ def test_a_coil_slab_runs_the_whole_operators_kernel(slab, splits):
     with mr.memory(slab=slab):
         y = N(x)
     assert float((y - ref).norm() / ref.norm()) < 1e-5
+
+
+@pytest.mark.parametrize(
+    "shape, rank, complex_basis",
+    [((12, 16, 8), 0, False), ((16, 12), 0, False), ((12, 16, 8), 3, False)]
+    + [((12, 16, 8), 3, True), ((16, 12), 2, False)],
+)
+def test_frequency_sets_made_one_at_a_time(shape, rank, complex_basis):
+    """Each set from its own transform at the image's size (bartorch
+    ``psf_decomposed``) is the set cut from the doubled grid, which is then
+    never made: its gridding workspace was the peak of the whole
+    reconstruction on the RTX (5.7 GiB at 192^3, rank 4)."""
+    from mrlang import _nufft
+
+    g = torch.Generator().manual_seed(5)
+    frames = (5,) if rank else ()
+    lead = (rank,) if rank else ()
+    basis = None
+    if rank:
+        kind = torch.complex64 if complex_basis else torch.float32
+        basis = torch.randn(rank, 5, dtype=kind, generator=g)
+    size = torch.tensor(shape[::-1]).float()
+    traj = (torch.rand(*frames, 900, len(shape), generator=g) - 0.5) * size
+    w = torch.rand(*frames, 900, generator=g) + 0.5
+    x = torch.randn(*lead, *shape, dtype=torch.complex64, generator=g)
+    out = {}
+    try:
+        for flag in (False, True):
+            _nufft.BY_SET = flag
+            F = mr.NUFFT(traj, (*lead, *shape), weights=w, basis=basis, toeplitz="sets")
+            out[flag] = F.N(x)
+    finally:
+        _nufft.BY_SET = True
+    assert rel(out[True], out[False]) < 1e-5
+    assert rel(out[True], F.H(F(x))) < 5e-3
