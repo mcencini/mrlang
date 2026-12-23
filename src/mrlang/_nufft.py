@@ -1427,6 +1427,35 @@ class NUFFT(LinearOperator):
             budget = min(budget, settings.budget)
         return coil > budget // 10
 
+    def _units_for(self, device: torch.device) -> int:
+        """The fewest axes taken by parity for which what the zero-filled
+        convolution holds on a card for one coil stays within half of the
+        memory budget: none is every set at once, each one more halves the
+        function on the card (its units cross from host memory through the
+        slots) and the volumes between the passes.  A schedule asked for by
+        name is still held to the budget (A40, 256^3, rank 4: ``lines``
+        took 10.7 GiB under a budget of 8)."""
+        if device.type != "cuda":
+            return 0
+        from . import _cost, _stream
+
+        s = _stream._SETTINGS.get()
+        budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+        if s.budget is not None:
+            budget = min(budget, s.budget)
+        ndim = len(self.spatial)
+        rank = 1 if self.basis is None else self.basis.shape[0]
+        real = self.basis is None or _basis_is_real(self.basis)
+        narrow = self._narrow(math.prod(2 * n for n in self.spatial))
+        each = 2 if narrow == torch.bfloat16 else _cost.REAL
+        held = _cost.shared(self.spatial, rank, real, each)
+        splits = 0
+        while held > budget // 2 and splits < ndim:
+            splits += 1
+            unit = 2 ** (ndim - splits)
+            held = _cost.streamed(self.spatial, rank, real, each, unit=unit)
+        return splits
+
     def _zero_filled(self, psf_points, energy, big, whole) -> LinearOperator:
         """The normal as one convolution: the image zero-filled along each
         axis to a length of at least twice its own less one, transformed,
@@ -1447,7 +1476,7 @@ class NUFFT(LinearOperator):
         # Axes split by parity are transformed at twice their length
         # exactly, so that every second frequency is a transform at the
         # image's own length.
-        splits = min(int(self._splits), ndim)
+        splits = max(min(int(self._splits), ndim), self._units_for(device))
         long = tuple(
             2 * n if a < splits else p
             for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
