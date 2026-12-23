@@ -576,7 +576,7 @@ class Admm(ctypes.Structure):
         *[(n, ctypes.c_int32) for n in ("b", "t", "hz", "hu", "fresh")],
         *[(n, ctypes.c_int32) for n in ("started", "residuals", "dynamic_rho")],
         *[(n, ctypes.c_int32) for n in ("dynamic_tau", "relative_norm", "hogwild")],
-        ("padding", ctypes.c_int32),
+        ("image_only", ctypes.c_int32),
         ("rho", ctypes.c_double),
         ("cg_done", ctypes.c_int64),
     ]
@@ -720,8 +720,10 @@ def admm(
     hogwild,
     monitor,
     precond=None,
+    image_only=False,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
+    With ``image_only`` the priors are not applied after the last solve.
 
     Holds x and the residual of the linear system, z and u of every prior,
     and one block of memory for what is needed at different times: the other
@@ -784,7 +786,7 @@ def admm(
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),
         *(at_b, at_t, hz, hu, fresh, int(x0 is not None), int(balance.wanted)),
         *(int(balance.move), int(balance.dynamic_tau), int(balance.relative)),
-        *(int(hogwild), 0, 0.0, 0),
+        *(int(hogwild), int(image_only), 0.0, 0),
     )
     _launch("admm", pool, ctypes.byref(run))
     return x, [pool.buffers[u] for u in duals], run.rho

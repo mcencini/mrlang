@@ -406,7 +406,7 @@ struct Admm {
   int32_t b, t;                // buffers: the right-hand side; room for one image
   int32_t hz, hu, fresh;       // sums of G^H z, of G^H u, and room for one more
   int32_t started, residuals, dynamic_rho, dynamic_tau, relative_norm, hogwild;
-  int32_t padding;
+  int32_t image_only; // nobody reads z and u afterwards
   // On return:
   double rho;
   int64_t cg_done;
@@ -513,6 +513,13 @@ template <class V> int64_t admm(V &v, Admm &f) {
       return -1;
     f.cg_done += did;
     started = true;
+    if (f.image_only && i + 1 == f.iters && !f.residuals) {
+      // The priors would only change z and u, and one may be a large network.
+      if (f.hooks.monitor && f.hooks.monitor(f.hooks.context, i, CG_X))
+        return -1;
+      ++i;
+      break;
+    }
 
     if (f.residuals)
       v.clear(S0, 3);

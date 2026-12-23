@@ -726,3 +726,35 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array():
         want = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     assert rel(x, want) < 1e-4
     assert seen and all(seen)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("warm", [False, True])
+def test_admm_without_the_step_nobody_reads(device, native, warm, monkeypatch):
+    """Without gradients the priors are not applied after the last solve,
+    unless the residuals need it, and the image is the same."""
+    A, b = problem(device)
+    if not native:
+        monkeypatch.setattr(_native, "library", lambda *_: None)
+    calls, seen = [], []
+
+    def shrink(v, step):
+        calls.append(step)
+        return mr.soft_threshold(v, 0.1 * step)
+
+    denoiser = mr.priors.ImplicitPrior(lambda v: shrink(v, 1.0))
+    priors = [denoiser, mr.priors.TotalVariation((-2, -1), 0.05)]
+    how = {"iters": 5, "x0": b if warm else None}
+    how["monitor"] = lambda i, x: seen.append(i)
+    want = mr.admm(A.N, b, priors, **how)
+    # One more finds out whether the prior has something to differentiate.
+    assert len(calls) == 6 + warm and seen == list(range(5))
+    calls.clear(), seen.clear()
+    with torch.no_grad():
+        got = mr.admm(A.N, b, priors, **how)
+        assert len(calls) == 4 + warm and seen == list(range(5))
+        assert torch.equal(got, want)
+        calls.clear()
+        mr.admm(A.N, b, priors, reltol=1e-12, **how)
+        assert len(calls) == 5 + warm

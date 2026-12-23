@@ -577,7 +577,9 @@ def admm(
     prior of one's own depends on.  The gradient is that of the converged
     solution and takes one more run of as many iterations; no iterates are
     stored.  For the gradient
-    of a few iterations as they were run, use ``mr.ADMMBlock``.
+    of a few iterations as they were run, use ``mr.ADMMBlock``.  Under
+    ``torch.no_grad()`` a prior is applied once less, since the image does not
+    depend on its last step: that counts when it is a network.
     """
     priors = [priors] if hasattr(priors, "prox") else list(priors)
     if not priors:
@@ -614,9 +616,8 @@ def admm(
     how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
     with _stream.reserve(b, vectors), torch.no_grad():
         counted = [_counted(p) for p in priors]
-        x, u, rho = _run_admm(
-            normal, b, counted, G, rhos, x0, balance, hogwild, monitor, **how
-        )
+        given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
+        x, u, rho = _run_admm(*given, **how, image_only=not recording)
     if not recording or not iters:
         return x
     return _admm_solution(x, u, rho, normal, b, priors, G, vectors, how)
@@ -637,8 +638,10 @@ def _run_admm(
     inner,
     alpha,
     precond=None,
+    image_only=False,
 ):
-    """The image, the scaled duals and the last ``rho``."""
+    """The image, the scaled duals and the last ``rho``; with ``image_only``
+    the duals are those before the last step of the priors, which is left out."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     run = _admm if _native.library(b) is None else _native.admm
     return run(
@@ -655,6 +658,7 @@ def _run_admm(
         hogwild,
         monitor,
         precond,
+        image_only,
     )
 
 
@@ -712,7 +716,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, vectors):
             steps = [ahead(i) for i in range(len(G))]
-            return _run_admm(normal, db, steps, G, [rho], **how)[0]
+            return _run_admm(normal, db, steps, G, [rho], **how, image_only=True)[0]
 
     return ProximalSolution.apply(x, adjoint, tangent, source, *[p[i] for i in given])
 
@@ -763,6 +767,7 @@ def _admm(
     hogwild,
     monitor,
     precond=None,
+    image_only=False,
 ):
     """The same loop in PyTorch, as `_cg_in_python`."""
     rho = rhos[0]
@@ -815,6 +820,10 @@ def _admm(
         at = None if precond is None else _At(precond, rho)
         x = _cg(system, rhs, rho * identities, x, **inner, precond=at)
         del rhs
+        if image_only and i + 1 == iters and not balance.wanted:
+            if monitor is not None:
+                monitor(i, x)
+            break
 
         if balance.wanted:
             change, duals = torch.zeros_like(b), torch.zeros_like(b)

@@ -311,9 +311,10 @@ def main():
             del M
 
 
-budget = given.get("budget")
-if "card" in given:  # as on a smaller card: the rest of this one is taken
-    left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
-    taken = torch.empty(left, dtype=torch.uint8, device="cuda")
-with mr.memory(budget=budget) if budget else contextlib.nullcontext():
-    main()
+if __name__ == "__main__":
+    budget = given.get("budget")
+    if "card" in given:  # as on a smaller card: the rest of this one is taken
+        left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
+        taken = torch.empty(left, dtype=torch.uint8, device="cuda")
+    with mr.memory(budget=budget) if budget else contextlib.nullcontext():
+        main()
