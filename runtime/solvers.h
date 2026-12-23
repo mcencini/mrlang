@@ -280,7 +280,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     return 0;
   case PROX_TANGENT:
     if (t > 0)
-      v.tangent(a, g.point, t, g.layout);
+      v.tangent(a, g.point, t, 0, g.layout, -1);
     return 0;
   case PROX_LOW_RANK:
     if (t > 0) {

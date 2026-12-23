@@ -15,61 +15,181 @@ that is::
 A step is differentiated as written, through every iteration taken, unlike
 ``mr.fista`` and ``mr.admm``, whose gradient is that of the converged solution.
 The exception is the linear system inside an ADMM step: its gradient is that
-of its solution, one more solve, as in bartorch and BART.  A step is made of
-compiled operators, proximal steps and solves, each with its own gradient.
+of its solution, one more solve, as in bartorch and BART.  ``mr.FixedPoint``
+runs a block until nothing moves and has the gradient of that point.
 
 Step sizes and penalties are parameters that stay fixed until
 ``requires_grad_()`` is called.  The blocks, their states and the order of the
 operations are those of bartorch's ``optim/_blocks.py``.
+
+A block writes its step once, as operations on a tape (``_tape.py``), which runs
+them in C++ together with their gradient.  A solver of one's own is a
+``ProximalBlock`` too: see there.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from collections.abc import Sequence
 
 import torch
 from torch import nn
 
-from ._autograd import recorded
-from ._linop import LinearOperator
+from . import _tape
 from ._precond import bind
-from ._solvers import _check_untransformed, _inner, _penalised, _steps, max_eig
+from ._solvers import _check_untransformed, _inner, _steps, max_eig
+from ._tape import LinearSolve
 
-__all__ = ["ISTBlock", "FISTABlock", "ADMMBlock"]
-
-
-def _setting(value) -> nn.Parameter:
-    """A frozen parameter, in double so that it reads back as it was given."""
-    value = torch.as_tensor(value, dtype=torch.float64).clone()
-    return nn.Parameter(value, requires_grad=False)
+__all__ = ["LinearSolve", "ProximalBlock", "ISTBlock", "FISTABlock", "ADMMBlock"]
 
 
-def _value(p: torch.Tensor):
-    """A number while the setting is frozen, a float32 scalar once learned."""
-    return p.float() if p.requires_grad else float(p)
+def _plans():
+    """What a run has compiled, handed on from state to state and freed with
+    the last."""
+    return dataclasses.field(
+        default_factory=dict, kw_only=True, repr=False, compare=False
+    )
 
 
-def _at(prior, k: int):
-    """The prior in iteration ``k``, where that makes a difference."""
-    return prior._at(k) if hasattr(prior, "_at") else prior
+class ProximalBlock(nn.Module):
+    """One iteration of a proximal solver, as a module: the base of
+    ``mr.ISTBlock``, ``mr.FISTABlock`` and ``mr.ADMMBlock``.
 
+    A solver of one's own gives ``start``, which makes a frozen dataclass of
+    what an iteration hands to the next, and ``iterate``, which describes one
+    on a tape ``t`` and returns the fields that change.  Proximal gradient steps
+    with a relaxation::
 
-class _Block(nn.Module):
-    def _learn(self, priors) -> None:
-        """Make what the priors learn part of this module: weights and noise
-        levels that are parameters, and denoisers that are modules."""
-        settings = [getattr(p, n, None) for p in priors for n in ("weight", "sigma")]
-        self.weights = nn.ParameterList(
-            [s for s in settings if isinstance(s, nn.Parameter)]
-        )
-        inside = [getattr(p, "denoiser", p) for p in priors]
+        class Relaxed(mr.ProximalBlock):
+            State = mr.ISTBlock.State
+
+            def __init__(self, prior, step, relax):
+                super().__init__([prior])
+                self.size, self.relax = self.setting(step), self.setting(relax)
+
+            def start(self, normal, b, x0=None):
+                return self.State(torch.zeros_like(b) if x0 is None else x0, b)
+
+            def iterate(self, t, s):
+                tau, a = self.value(self.size), self.value(self.relax)
+                w = t.sum((1.0, s.x), (-tau, t.normal(s.x)), (tau, s.b))
+                z = t.prox(self.prior_at(0, s.k), w, tau)
+                return {"x": t.sum((1.0 - a, s.x), (a, z))}
+
+    It then runs in C++ and has its gradient, by everything that is an array
+    of the state or a learned setting, without more to write.  The tape has:
+
+    - ``t.normal(v)`` and ``t.apply(op, v)``;
+    - ``t.sum((c, v), ...)``, for numbers or learned scalars ``c``;
+    - ``t.prox(prior, v, step)``, and ``t.split(prior, v, step)``, which also
+      returns ``v`` less the result;
+    - ``t.solve(b, rho, linear, start)`` for ``(N + rho sum_j G_j^H G_j) x = b``
+      with ``linear = mr.LinearSolve(G, iters, tol)`` kept in the state.
+
+    Combinations that follow one another are one pass over the arrays.  A prior
+    that is a network, or that C++ does not know, runs in PyTorch between them.
+    ``block.native = False`` runs all of it in PyTorch, which has second
+    derivatives too.
+    """
+
+    native = True
+
+    def __init__(self, priors=()) -> None:
+        super().__init__()
+        self.priors = list(priors)
+        # What the priors learn is part of this module: weights and noise
+        # levels that are parameters, and denoisers that are modules.
+        found = [
+            (j, n, getattr(p, n, None))
+            for j, p in enumerate(self.priors)
+            for n in ("weight", "sigma")
+        ]
+        found = [f for f in found if isinstance(f[2], nn.Parameter)]
+        self.weights = nn.ParameterList([f[2] for f in found])
+        self._learned = [f[:2] for f in found]
+        inside = [getattr(p, "denoiser", p) for p in self.priors]
         self.modules_inside = nn.ModuleList(
             [m for m in inside if isinstance(m, nn.Module)]
         )
 
+    @staticmethod
+    def setting(value) -> nn.Parameter:
+        """A parameter that stays fixed until ``requires_grad_()``, in double so
+        that it reads back as it was given."""
+        value = torch.as_tensor(value, dtype=torch.float64).clone()
+        return nn.Parameter(value, requires_grad=False)
 
-class ISTBlock(_Block):
+    @staticmethod
+    def value(p: torch.Tensor):
+        """A setting as a number while it is fixed, as a scalar once learned."""
+        return p if p.requires_grad else float(p)
+
+    def prior_at(self, j: int, k: int):
+        """Prior ``j`` as it is in iteration ``k``."""
+        prior = self.priors[j]
+        for (i, name), value in zip(self._learned, self.weights, strict=True):
+            # Not the same where ``torch.func.functional_call`` gave another.
+            if i == j and getattr(prior, name) is not value:
+                prior = copy.copy(prior)
+                setattr(prior, name, value)
+        return prior._at(k) if hasattr(prior, "_at") else prior
+
+    @property
+    def stationary(self) -> bool:
+        """Whether every step is the same map, which has a fixed point then."""
+        return not any(getattr(p, "step", False) is True for p in self.priors)
+
+    def settled(self) -> ProximalBlock:
+        """This block with the step it settles at: no random shifts, and the last
+        level of a prior that has a list of them."""
+        other = copy.copy(self)
+        other.priors = [
+            p._steady() if hasattr(p, "_steady") else p for p in self.priors
+        ]
+        return other
+
+    def recorded(self, state, tol: float):
+        """``state`` for the step whose gradient ``mr.FixedPoint`` iterates to
+        ``tol``."""
+        return state
+
+    def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None):
+        """The state before the first iteration, for ``normal = A.N`` and ``b =
+        A.H(y)``, from zero or from ``x0``."""
+        raise NotImplementedError
+
+    def iterate(self, t, state) -> dict:
+        """One iteration on the tape ``t``: the fields of ``state`` it changes."""
+        raise NotImplementedError
+
+    def output(self, state) -> torch.Tensor:
+        """The image of a state."""
+        return state.x
+
+    def _tape(self, state, normal):
+        arrays = [getattr(state, f.name) for f in dataclasses.fields(state)]
+        arrays += [v for a in arrays if isinstance(a, tuple) for v in a]
+        plans = getattr(state, "plans", {})
+        return _tape.tape(normal, state.b, plans, arrays, self.native)
+
+    def operations(self, state, normal) -> list[_tape.Operation]:
+        """What an iteration from ``state`` does, without doing it: the
+        operations in their order, with the arrays they read and write.  A prior
+        that PyTorch runs is one of them."""
+        t = _tape.Listing(normal, state.b)
+        return t.operations(state, self.iterate(t, state))
+
+    def forward(self, state, normal):
+        """The state after one more iteration."""
+        t = self._tape(state, normal)
+        made = t.finish(self.iterate(t, state))
+        if "k" not in made and hasattr(state, "k"):
+            made["k"] = state.k + 1
+        return dataclasses.replace(state, **made)
+
+
+class ISTBlock(ProximalBlock):
     """One step of iterative soft thresholding, BART's ``ist``: the proximal
     step, then ``x <- z - step (N z - b)``.  ``output`` applies the proximal
     step once more.
@@ -84,43 +204,38 @@ class ISTBlock(_Block):
         b: torch.Tensor
         divisor: float = 1.0
         k: int = 0
+        plans: dict = _plans()
 
     def __init__(self, prior, *, step: float = 0.95, eigen: bool = False) -> None:
-        super().__init__()
-        self.prior = prior
-        self.step = _setting(step)
+        super().__init__([prior])
+        self.step = self.setting(step)
         self.eigen = bool(eigen)
-        self._learn([prior])
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
-        _check_untransformed(self.prior, tuple(b.shape))
+        _check_untransformed(self.priors[0], tuple(b.shape))
         x = torch.zeros_like(b) if x0 is None else x0
         return self.State(x, b, max_eig(normal, b.detach()) if self.eigen else 1.0)
 
     def _tau(self, state: State, k: int):
-        return _value(self.step) / state.divisor
+        return self.value(self.step) / state.divisor
 
-    def _prox(self, v: torch.Tensor, step, k: int) -> torch.Tensor:
-        # A state is never changed, and a proximal step may work in place.
-        prior = _at(self.prior, k)
-        prox = getattr(prior, "prox", prior)
-        return prox(v if recorded(v, step) else v.clone(), step)
-
-    def forward(self, state: State, normal) -> State:
-        tau = self._tau(state, state.k)
-        z = self._prox(state.x, tau, state.k)
-        x = z - tau * (normal(z) - state.b)
-        return dataclasses.replace(state, x=x, k=state.k + 1)
+    def iterate(self, t, s: State) -> dict:
+        tau = self._tau(s, s.k)
+        z = t.prox(self.prior_at(0, s.k), s.x, tau)
+        return {"x": t.sum((1.0, z), (-tau, t.normal(z)), (tau, s.b))}
 
     def output(self, state: State) -> torch.Tensor:
         k = max(state.k - 1, 0)
-        return self._prox(state.x, self._tau(state, k), k)
+        t = self._tape(state, None)
+        return t.finish(t.prox(self.prior_at(0, k), state.x, self._tau(state, k)))
 
 
 class FISTABlock(ISTBlock):
     """``ISTBlock`` with momentum between the proximal and the gradient step,
     BART's ``fista``: ``t <- (p + sqrt(q + r t^2)) / 2`` for ``pqr``.
     ``hogwild`` halves the step after 10 iterations, 20 more, 40 more, ..."""
+
+    stationary = False  # the momentum grows
 
     @dataclasses.dataclass(frozen=True)
     class State(ISTBlock.State):
@@ -147,17 +262,18 @@ class FISTABlock(ISTBlock):
         tau = super()._tau(state, k)
         return tau * _steps(1.0, k + 1, 1.0, True)[k][0] if self.hogwild else tau
 
-    def forward(self, state: State, normal) -> State:
-        tau = self._tau(state, state.k)
-        z = self._prox(state.x, tau, state.k)
+    def iterate(self, t, s: State) -> dict:
+        tau = self._tau(s, s.k)
+        z = t.prox(self.prior_at(0, s.k), s.x, tau)
         p, q, r = self.pqr
-        t = (p + (q + r * state.t**2) ** 0.5) / 2.0
-        x = z + (state.t - 1.0) / t * (z - state.previous)
-        x = x - tau * (normal(x) - state.b)
-        return dataclasses.replace(state, x=x, previous=z, t=t, k=state.k + 1)
+        longer = (p + (q + r * s.t**2) ** 0.5) / 2.0
+        m = (s.t - 1.0) / longer
+        v = t.sum((1.0 + m, z), (-m, s.previous))
+        x = t.sum((1.0, v), (-tau, t.normal(v)), (tau, s.b))
+        return {"x": x, "previous": z, "t": longer}
 
 
-class ADMMBlock(_Block):
+class ADMMBlock(ProximalBlock):
     """One step of ADMM, BART's ``admm``: a linear solve for the image, then
     the proximal step and the dual update of every prior.
 
@@ -174,10 +290,10 @@ class ADMMBlock(_Block):
         b: torch.Tensor
         z: tuple[torch.Tensor, ...]
         u: tuple[torch.Tensor, ...]
-        transforms: tuple[LinearOperator | None, ...]
+        linear: LinearSolve
         rho: float | torch.Tensor | None = None
         k: int = 0
-        precond: object = None
+        plans: dict = _plans()
 
     def __init__(
         self,
@@ -189,51 +305,55 @@ class ADMMBlock(_Block):
         cg_tol: float = 1e-5,
         precond=None,
     ) -> None:
-        super().__init__()
-        self.priors = [priors] if hasattr(priors, "prox") else list(priors)
-        self.rho, self.alpha = _setting(rho), _setting(alpha)
+        super().__init__([priors] if hasattr(priors, "prox") else priors)
+        self.rho, self.alpha = self.setting(rho), self.setting(alpha)
         if self.rho.dim() > 1 or not self.rho.numel() or bool((self.rho <= 0).any()):
             raise ValueError("rho is a positive value, or a sequence of them")
         self.cg_iters, self.cg_tol = _inner(cg_iters, precond), float(cg_tol)
         self.precond = precond
-        self._learn(self.priors)
+
+    @property
+    def stationary(self) -> bool:
+        return self.rho.numel() == 1 and super().stationary
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         G = tuple(p.transform(tuple(b.shape)) for p in self.priors)
         shapes = [b.shape if g is None else g.oshape for g in G]
         z = tuple(torch.zeros(s, dtype=b.dtype, device=b.device) for s in shapes)
         x = torch.zeros_like(b) if x0 is None else x0
-        return self.State(x, b, z, z, G, precond=bind(self.precond, G, b))
+        precond = bind(self.precond, G, b)
+        linear = LinearSolve(G, self.cg_iters, self.cg_tol, precond)
+        return self.State(x, b, z, z, linear)
+
+    def recorded(self, state: State, tol: float) -> State:
+        # A step of the gradient starts its solve from zero, and has to finish it.
+        a = state.linear
+        tol = min(a.tol, 0.1 * tol)
+        linear = LinearSolve(a.G, max(a.iters, 200), tol, a.precond)
+        return dataclasses.replace(state, linear=linear)
 
     def _rho(self, k: int):
         if not self.rho.dim():
-            return _value(self.rho)
+            return self.value(self.rho)
         at = self.rho[min(k, len(self.rho) - 1)]
-        return at.float() if self.rho.requires_grad else float(at)
+        return at if self.rho.requires_grad else float(at)
 
-    def forward(self, state: State, normal) -> State:
-        G, rho, alpha = state.transforms, self._rho(state.k), _value(self.alpha)
-        u = state.u
-        if self.rho.dim() and state.rho is not None:
-            u = [(state.rho / rho) * v for v in u]  # they carry 1 / rho
-        spread = 0.0
-        for g, zj, uj in zip(G, state.z, u, strict=True):
-            d = zj - uj
-            spread = spread + (d if g is None else g.H(d))
-        settings = {"iters": self.cg_iters, "tol": self.cg_tol, "check": 1}
-        rhs = state.b + rho * spread
-        x = _penalised(normal, rhs, G, rho, state.x, settings, state.precond)
-
-        z, duals = [], []
-        for g, p, zj, uj in zip(G, self.priors, state.z, u, strict=True):
-            w = x if g is None else g(x)
-            w = alpha * w + (1.0 - alpha) * zj + uj
-            new = _at(p, state.k).prox(w if recorded(w, rho) else w.clone(), 1.0 / rho)
-            z.append(new)
-            duals.append(w - new)
-        return dataclasses.replace(
-            state, x=x, z=tuple(z), u=tuple(duals), rho=rho, k=state.k + 1
-        )
-
-    def output(self, state: State) -> torch.Tensor:
-        return state.x
+    def iterate(self, t, s: State) -> dict:
+        G, rho, alpha = s.linear.G, self._rho(s.k), self.value(self.alpha)
+        # The duals carry 1 / rho.
+        same = not self.rho.dim() or s.rho is None
+        scale = 1.0 if same else s.rho / rho
+        rhs = [(1.0, s.b)]
+        for g, z, u in zip(G, s.z, s.u, strict=True):
+            if g is None:
+                rhs += [(rho, z), (-rho * scale, u)]
+            else:
+                rhs.append((rho, t.apply(g.H, t.sum((1.0, z), (-scale, u)))))
+        x = t.solve(t.sum(*rhs), rho, s.linear, s.x)
+        made = []
+        for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
+            image = x if g is None else t.apply(g, x)
+            w = t.sum((alpha, image), (1.0 - alpha, z), (scale, u))
+            made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
+        z, u = zip(*made, strict=True) if made else ((), ())
+        return {"x": x, "z": z, "u": u, "rho": rho}

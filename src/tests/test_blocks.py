@@ -1,0 +1,376 @@
+"""Iterations of the proximal solvers as layers (``_blocks.py``, ``_tape.py``): the
+lists that C++ runs against the same operations in PyTorch, against bartorch, and
+their fixed points against the converged solvers."""
+
+import copy
+import dataclasses
+import pickle
+import types
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _native
+from mrlang._runtime import solver_library
+from test_algebra import DEVICES, rel
+from test_native_solvers import Dense, cplx, problem
+
+P = mr.priors
+
+
+class Damp(torch.nn.Module):
+    """A small smooth network."""
+
+    def __init__(self, a=0.3):
+        super().__init__()
+        self.a = torch.nn.Parameter(torch.tensor(a))
+
+    def forward(self, v):
+        return v * torch.exp(-self.a * v.abs().square())
+
+
+def number(value, learned, device):
+    return torch.nn.Parameter(torch.tensor(value, device=device)) if learned else value
+
+
+def blocks(A, learned, device):
+    def w(value):
+        return number(value, learned, device)
+
+    def net():
+        return P.ImplicitPrior(Damp().to(device))
+
+    tv, solve = (-2, -1), {"cg_iters": 30, "cg_tol": 0.0}
+    several = [P.L1(w(0.1)), P.TotalVariation(tv, w(0.1)), P.L2(w(0.2))]
+    several += [net(), P.NonNegative()]
+    return {
+        "ist": lambda: mr.ISTBlock(P.L1(w(0.3)), step=0.2),
+        "ist, joint": lambda: mr.ISTBlock(P.L1(w(0.3), 0), step=0.2),
+        "ist, L2": lambda: mr.ISTBlock(P.L2(w(0.3)), step=0.2),
+        "ist, no weight": lambda: mr.ISTBlock(P.L1(0.0), step=0.2),
+        "ist, positive": lambda: mr.ISTBlock(P.NonNegative(), step=0.2),
+        "ist, network": lambda: mr.ISTBlock(net(), step=0.2),
+        "fista": lambda: mr.FISTABlock(P.L1(w(0.3)), step=0.2),
+        "admm": lambda: mr.ADMMBlock(P.L1(w(0.1)), **solve),
+        "admm, tv": lambda: mr.ADMMBlock(P.TotalVariation(tv, w(0.1)), **solve),
+        "admm, several": lambda: mr.ADMMBlock(several, rho=[0.5, 0.7, 0.9], **solve),
+        "admm, circulant": lambda: mr.ADMMBlock(
+            several[:2], precond=mr.Circulant(A), **solve
+        ),
+        "pridu": lambda: mr.PRIDUBlock(P.TotalVariation(tv, w(0.1))),
+        "pridu, several": lambda: mr.PRIDUBlock(several),
+        "relaxed": lambda: Relaxed(P.L1(w(0.3)), 0.2, 0.8),
+    }
+
+
+class Relaxed(mr.ProximalBlock):
+    """The example in the documentation of ``mr.ProximalBlock``."""
+
+    State = mr.ISTBlock.State
+
+    def __init__(self, prior, step, relax):
+        super().__init__([prior])
+        self.size, self.relax = self.setting(step), self.setting(relax)
+
+    def start(self, normal, b, x0=None):
+        return self.State(torch.zeros_like(b) if x0 is None else x0, b)
+
+    def iterate(self, t, s):
+        tau, a = self.value(self.size), self.value(self.relax)
+        w = t.sum((1.0, s.x), (-tau, t.normal(s.x)), (tau, s.b))
+        z = t.prox(self.prior_at(0, s.k), w, tau)
+        return {"x": t.sum((1.0 - a, s.x), (a, z))}
+
+
+def unrolled(block, A, b, x0=None, steps=3, native=True):
+    """The image after some steps, and its gradients."""
+    block.native = native
+    given = [t.clone().requires_grad_() for t in (b, x0) if t is not None]
+    state = block.start(A.N, *given)
+    for _ in range(steps):
+        state = block(state, A.N)
+    out = block.output(state)
+    given += [p for p in block.parameters() if p.requires_grad]
+    g = cplx(*out.shape, seed=9).to(out)
+    return [out.detach(), *torch.autograd.grad(out, given, g, allow_unused=True)]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("learned", [False, True])
+@pytest.mark.parametrize("name", list(blocks(None, False, "cpu")))
+def test_a_step_in_cpp_is_the_step_in_pytorch(name, learned, device):
+    A, b = problem(device, (16, 12))
+    block = blocks(A, learned, device)[name]()
+    if learned:
+        block.requires_grad_()
+    for x0 in (None, cplx(*b.shape, seed=5).to(device)):
+        want = unrolled(block, A, b, x0, native=False)
+        got = unrolled(block, A, b, x0)
+        for a, c in zip(got, want, strict=True):
+            assert (a is None) == (c is None)
+            if a is not None and float(c.abs().max()) > 0:
+                assert rel(a, c) < 2e-5
+            elif a is not None:
+                assert not a.any()
+
+
+@pytest.mark.parametrize("name", ["ist", "fista", "ist, positive"])
+def test_a_step_in_double_precision(name):
+    A, b = problem("cpu", (16, 12))
+    A, b = types.SimpleNamespace(N=Dense(A).N), b.to(torch.complex128)
+    block = blocks(None, True, "cpu")[name]().requires_grad_()
+    want = unrolled(block, A, b, native=False)
+    for a, c in zip(unrolled(block, A, b), want, strict=True):
+        assert rel(a, c) < 1e-11
+
+
+def test_what_a_step_keeps_for_its_gradient():
+    A, b = problem("cpu", (16, 12))
+
+    def kept(block):
+        found = {}
+
+        def pack(t):
+            if t.numel() >= b.numel():
+                found[t.untyped_storage().data_ptr()] = t.numel()
+            return t
+
+        state = block.start(A.N, b.clone().requires_grad_())
+        for _ in range(8):
+            state = block(state, A.N)
+        found.clear()
+        state = block.start(A.N, b.clone().requires_grad_())
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            for _ in range(8):
+                state = block(state, A.N)
+        return sum(found.values()) / b.numel() / 8
+
+    assert kept(mr.ISTBlock(P.L1(0.1))) <= 1
+    assert kept(mr.FISTABlock(P.L1(0.1))) <= 1
+    assert kept(mr.ADMMBlock(P.L1(0.1))) <= 1
+    assert kept(mr.ADMMBlock(P.TotalVariation((-2, -1), 0.1))) <= 2
+    assert kept(mr.ISTBlock(P.L2(0.1))) == 0
+
+
+def test_the_operations_of_a_step():
+    A, b = problem("cpu", (16, 12))
+    ops = {}
+    for name in ("ist", "ist, network", "admm, several", "pridu"):
+        block = blocks(A, False, "cpu")[name]()
+        state = block.start(A.N, b)
+        ops[name] = block.operations(state, A.N)
+        made = {w for op in ops[name] for w in op.writes}
+        given = {r for op in ops[name] for r in op.reads} - made
+        names = {f.name for f in dataclasses.fields(state)}
+        assert {g.split("[")[0] for g in given} <= names
+        assert "x'" in made
+    assert [o.kind for o in ops["ist"]] == ["prox", "operator", "combine"]
+    assert ops["ist"][1].what is A.N or ops["ist"][1].what.ishape == b.shape
+    assert [o.native for o in ops["ist, network"]] == [False, True, True]
+    kinds = [o.kind for o in ops["admm, several"]]
+    assert kinds.count("solve") == 1 and kinds.count("prox") >= 3
+    assert "in PyTorch" in str(ops["ist, network"][0])
+
+
+def test_blocks_are_ordinary_modules():
+    A, b = problem("cpu", (16, 12))
+    prior = [P.L1(torch.nn.Parameter(torch.tensor(0.1))), P.ImplicitPrior(Damp())]
+    block = mr.ADMMBlock(prior).requires_grad_()
+    want = unrolled(block, A, b)
+    for other in (copy.deepcopy(block), pickle.loads(pickle.dumps(block))):
+        for a, c in zip(unrolled(other, A, b), want, strict=True):
+            assert torch.equal(a, c)
+        assert not {id(p) for p in other.parameters()} & {
+            id(p) for p in block.parameters()
+        }
+    model = mr.Unrolled(block, 3)
+    half = {k: (0.5 * p).detach() for k, p in model.named_parameters()}
+    got = torch.func.functional_call(model, half, (A.N, b))
+    with torch.no_grad():
+        for p in block.parameters():
+            p.mul_(0.5)
+    assert rel(got, model(A.N, b)) < 1e-6
+    assert rel(got, want[0]) > 1e-3
+    before = unrolled(block, A, b)
+    block.to(torch.float32)
+    for a, c in zip(unrolled(block, A, b), before, strict=True):
+        assert rel(a, c) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_learned_maps_reach_through_a_step(device):
+    _, b = problem(device, (16, 12))
+    maps = cplx(3, 16, 12, seed=8).to(device) / 2
+    kinds = (
+        lambda: mr.ISTBlock(P.L1(0.1), step=0.2),
+        lambda: mr.ADMMBlock(P.L1(0.1), cg_iters=30, cg_tol=0.0),
+    )
+    for make in kinds:
+        made = []
+        for native in (True, False):
+            m = maps.clone().requires_grad_()
+            block = make()
+            made.append(unrolled(block, mr.Sense(m), b, native=native)[0])
+            state = block.start(mr.Sense(m).N, b)
+            for _ in range(2):
+                state = block(state, mr.Sense(m).N)
+            block.output(state).abs().square().sum().backward()
+            made.append(m.grad)
+        assert rel(made[0], made[2]) < 1e-5
+        assert rel(made[1], made[3]) < 1e-4
+
+
+# --- fixed points ---------------------------------------------------------------------
+
+
+def well_posed(device, shape=(16, 12)):
+    maps = cplx(4, *shape, seed=1).to(device) / 2
+    mask = (cplx(*shape, seed=2).real > -1.0).float().to(device)
+    A = mr.Sense(maps, mask=mask)
+    return A, A.H(A(cplx(*shape, seed=3).to(device)))
+
+
+def image_and_gradients(solve, b, device):
+    b, w = b.clone().requires_grad_(), number(0.3, True, device)
+    x = solve(b, w)
+    x.backward(cplx(*x.shape, seed=4).to(device))
+    return x.detach(), b.grad, w.grad
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("anderson", [0, 5])
+@pytest.mark.parametrize("name", ["L1", "TV"])
+def test_the_fixed_point_is_the_solution(device, name, anderson):
+    A, b = well_posed(device)
+    prior = P.L1 if name == "L1" else lambda w: P.TotalVariation((-2, -1), w)
+    how = {"iters": 1000, "cg_iters": 50, "cg_tol": 1e-7}
+    want = image_and_gradients(lambda b, w: mr.admm(A.N, b, prior(w), **how), b, device)
+    kinds = [mr.ADMMBlock, mr.PRIDUBlock]
+    if name == "L1":
+        kinds.append(lambda p: mr.ISTBlock(p, eigen=True))
+    for kind in kinds:
+        models = []
+
+        def solve(b, w, kind=kind, models=models):
+            models.append(mr.FixedPoint(kind(prior(w)), 2000, 1e-6, anderson=anderson))
+            return models[0](A.N, b)
+
+        for a, c in zip(image_and_gradients(solve, b, device), want, strict=True):
+            assert rel(a, c) < 1e-3
+        assert models[0].iterations < 1000
+        assert models[0].backward_iterations < 1000
+    got = image_and_gradients(
+        lambda b, w: mr.pridu(A.N, b, prior(w), iters=2000, tol=1e-6), b, device
+    )
+    for a, c in zip(got, want, strict=True):
+        assert rel(a, c) < 1e-3
+
+
+@pytest.mark.parametrize("kind", ["ist", "admm", "pridu", "own"])
+def test_a_network_learns_at_its_fixed_point(kind):
+    A, b = well_posed("cpu")
+    A, b = Dense(A), b.to(torch.complex128)
+    prior = P.ImplicitPrior(Damp(0.05).double())
+    make = {
+        "ist": lambda: mr.ISTBlock(prior, step=0.2),
+        "admm": lambda: mr.ADMMBlock(prior),
+        "pridu": lambda: mr.PRIDUBlock([P.L2(0.1), prior]),
+        "own": lambda: Relaxed(prior, 0.2, 0.7),
+    }
+    block = make[kind]().requires_grad_()
+    model = mr.FixedPoint(block, 3000, 1e-11)
+
+    def loss():
+        return model(A.N, b).abs().square().sum()
+
+    loss().backward()
+    for p in prior.denoiser.parameters():
+        kept, e = p.detach().clone(), 1e-4
+        with torch.no_grad():
+            p.copy_(kept + e)
+            up = loss()
+            p.copy_(kept - e)
+            down = loss()
+            p.copy_(kept)
+        assert abs(float((up - down) / (2 * e)) / float(p.grad) - 1) < 1e-4
+    if kind == "admm":  # the point does not depend on how it is reached
+        prior.denoiser = P.L1(0.1).prox
+        block = mr.ADMMBlock(P.L1(0.1)).requires_grad_()
+        mr.FixedPoint(block, 3000, 1e-11)(A.N, b).abs().square().sum().backward()
+        assert abs(float(block.rho.grad)) < 1e-6
+        assert abs(float(block.alpha.grad)) < 1e-6
+
+
+def test_a_fixed_point_needs_one_map():
+    net = P.ImplicitPrior(Damp(), step=True)
+    for block in (
+        mr.FISTABlock(P.L1(0.1)),
+        mr.ADMMBlock(P.L1(0.1), rho=[0.5, 0.6]),
+        mr.ISTBlock(net),
+        torch.nn.Linear(2, 2),
+    ):
+        with pytest.raises(ValueError, match="different maps"):
+            mr.FixedPoint(block)
+    A, b = well_posed("cpu", (32, 32))
+    shifting = P.Wavelet((-2, -1), 0.1)
+    model = mr.FixedPoint(mr.ADMMBlock(shifting), 500, 1e-6)
+    model(A.N, b)
+    assert model.iterations < 500 and shifting.randshift
+
+
+def test_a_fixed_point_keeps_nothing_afterwards():
+    A, b = well_posed("cpu")
+    block = mr.ISTBlock(P.L1(number(0.1, True, "cpu")), eigen=True)
+    x = mr.FixedPoint(block)(A.N, b)
+    x.abs().sum().backward()
+    assert x.grad_fn is not None
+    assert not mr.FixedPoint(mr.ISTBlock(P.L1(0.1)))(A.N, b).requires_grad
+
+
+def test_pridu_solves_what_admm_does():
+    A, b = well_posed("cpu")
+    priors = [P.L1(0.1), P.TotalVariation((-2, -1), 0.1)]
+    want = mr.admm(A.N, b, priors, iters=300, cg_iters=30, cg_tol=1e-7)
+    for order in (priors, priors[::-1]):  # the L1 norm on the image, or by a dual
+        assert rel(mr.pridu(A.N, b, order, iters=600), want) < 1e-4
+    assert rel(mr.pridu(A.N, b, order, iters=600, ratio=0.3, x0=want), want) < 1e-4
+    zero = torch.zeros_like(b)
+    assert not mr.pridu(A.N, zero, priors).any()
+
+
+# --- a card's version -----------------------------------------------------------------
+
+
+@pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
+@pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources")
+@pytest.mark.parametrize("wide", [False, True])
+def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
+    real = "double" if wide else "float"
+    lib = card_on_host.library("solvers", tmp_path, f"-DMRLANG_REAL={real}")
+    same = solver_library("cpu", wide).mrlang_cpu_layer
+    fn, calls = lib.mrlang_cuda_layer, []
+    fn.restype = same.restype
+    fn.argtypes = [*same.argtypes[:-1], *[card_on_host.ctypes.c_void_p] * 2]
+    room = torch.empty(lib.mrlang_cuda_solver_scalars(), dtype=torch.float64)
+
+    def layer(it, _threads):
+        calls.append(1)
+        return fn(it, room.data_ptr(), None)
+
+    power = solver_library("cpu", wide).mrlang_cpu_power
+    card = types.SimpleNamespace(mrlang_cpu_layer=layer, mrlang_cpu_power=power)
+    A, b = problem("cpu", (16, 12))
+    if wide:
+        A, b = types.SimpleNamespace(N=Dense(A).N), b.to(torch.complex128)
+    names = ["ist", "ist, joint", "ist, positive", "fista"]
+    names += [] if wide else ["admm", "admm, several", "pridu, several"]
+    for name in names:
+        block = blocks(None, True, "cpu")[name]().requires_grad_()
+        want = unrolled(block, A, b, native=False)
+        with monkeypatch.context() as m:
+            m.setattr(_native, "solver_library", lambda kind, wide=False: card)
+            got = unrolled(block, A, b)
+        for a, c in zip(got, want, strict=True):
+            assert rel(a, c) < (1e-11 if wide else 2e-5), name
+    assert len(calls) > 5 * len(names)

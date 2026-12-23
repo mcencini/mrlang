@@ -280,6 +280,26 @@ struct Absorb {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { w.u[i] = w.z[i] = w(i); }
 };
 
+/// out = w, a function of the index such as a sum of arrays
+template <class W> struct Assign {
+  static constexpr int In = 0, Out = 0;
+  W w;
+  cx *out;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = w(i); }
+};
+
+/// The parts of z stay where those of p are above zero: the derivative of Clamp,
+/// from what that returned.
+struct Mask {
+  static constexpr int In = 0, Out = 0;
+  cx *z;
+  const cx *p;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const cx a = z[i], b = p[i];
+    z[i] = {b.x > 0 ? a.x : real(0), b.y > 0 ? a.y : real(0)};
+  }
+};
+
 /// Both parts of z are at least zero.
 struct Clamp {
   static constexpr int In = 0, Out = 0;
@@ -463,6 +483,8 @@ public:
     run(Absorb{{c(u), c(z), c(g), real(of_u), real(of_z), real(of_g)}}, n);
   }
   void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
+  void mask(void *z, void *p, int64_t n) { run(Mask{c(z), c(p)}, n); }
+  template <class W> void assign(W w, void *out, int64_t n) { run(Assign<W>{w, c(out)}, n); }
 };
 
 } // namespace mrlang_solvers
