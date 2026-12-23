@@ -1,9 +1,9 @@
 """A whole plug-and-play reconstruction, encoding and denoiser together, at the size
 of mri2qmap-bartorch's experiment on Deli-CS:
 
-    python src/tests/bench_plug_and_play.py cuda case=delics [net=teacher|student]
-        [models=DIR] [batch=3|auto] [loop=experiment|admm] [maps=24] [card=8G]
-        [data=DIR]
+    python src/tests/bench_plug_and_play.py cuda case=delics models=DIR
+        [sampling=grid] [maps=24] [batch=3|auto] [loop=experiment|admm|passes]
+        [card=8G] [data=DIR]
     python src/tests/bench_plug_and_play.py cpu n=32 coils=2 patch=16  # a small one
 
 The encoding is that of ``bench_tolerance.py`` (256^3, 6 virtual coils, rank 4, 500
@@ -12,14 +12,19 @@ conjugate gradients, then 8 rounds of one denoiser call and 3 steps, 34 steps in
 the volumes of the outer loop stay in host memory.  The denoiser takes three weighted
 images in patches of 64^3 on a grid shifted at random, the three of a patch in one pass.
 
-``net=teacher`` is its network (src/mri2qmap/models, whose folder is ``models=``) and
-``net=student`` its distilled UNet, both with random weights, which cost the same.  Its
-dictionary projection is not part of mrlang: here a fixed matrix makes the weighted
-images from the coefficients and takes their change back, so images mean nothing.
+``models=`` is the folder src/mri2qmap/models, whose network it is, with random weights,
+which cost the same; without it a small UNet of ``mr.nets`` stands in, to try the
+program.  The experiment's dictionary projection is not part of mrlang: here a fixed
+matrix makes the weighted images from the coefficients and takes their change back, so
+images mean nothing.
 
-``maps=24`` keeps the coils as k-space kernels of that size, as the experiment does,
-in place of the maps.  ``loop=admm`` is ``mr.admm`` with the same counts instead,
-all on the card (its warm start takes one denoiser call more).
+``sampling=grid`` moves every sample to the nearest place of the image's own grid, where
+iGROG would put it, which the experiment did with its data: the normal operator then
+takes one set of transforms in place of eight.  What gridding costs is not in it.
+``maps=24`` keeps the coils as k-space kernels of that size, as the experiment does, in
+place of the maps.  ``loop=admm`` is ``mr.admm`` with the same counts instead.
+``loop=passes`` is the network alone: the time of a patch in passes of several sizes, and
+which of PyTorch's operations take it.
 
 Peak: of the whole card, read from the driver while each stage runs.
 """
@@ -117,7 +122,7 @@ class Residual(torch.nn.Module):
 def network():
     """The network, how many channels it takes, and what else it is called with."""
     patch = int(given.get("patch", 64))
-    if given.get("net", "teacher") == "student":
+    if "models" not in given:
         return mr.nets.UNet(CONTRASTS, noise=True), 1, {}
     # Its folder alone, without the package around it, which needs more.
     package = types.ModuleType("teacher")
@@ -164,13 +169,19 @@ def encoding():
         maps, traj, basis, weights, x = problem()
     traj, basis = traj.to(device).contiguous(), basis.to(device).contiguous()
     weights = None if weights is None else weights.to(device).contiguous()
+    shape = (len(basis), *maps.shape[1:])
     if "maps" in given:
-        shape = (len(basis), *maps.shape[1:])
         C = mr.CoilKernels(mr.coil_kernels(maps, int(given["maps"])).to(device), shape)
-        A = mr.NUFFT(traj, C.oshape, weights=weights, basis=basis) @ C
     else:
-        maps = maps.to(device).contiguous()
-        A = mr.Sense(maps, traj=traj, basis=basis, weights=weights)
+        C = mr.Coils(maps.to(device).contiguous(), shape)
+    how = {"weights": weights, "basis": basis}
+    if given.get("sampling") == "grid":
+        size = torch.tensor(maps.shape[1:], device=device)
+        at = (traj + size // 2).round().long().clamp_(min=0)
+        F = mr.FFT(C.oshape, axes=(-3, -2, -1))
+        A = mr.Sampled(torch.minimum(at, size - 1), C.oshape, ndim=3, **how) @ F @ C
+    else:
+        A = mr.NUFFT(traj, C.oshape, **how) @ C
     return A, A(x.to(device)) if y is None else y.to(device).contiguous()
 
 
@@ -242,7 +253,58 @@ def with_admm(stages, N, b, diagonal, D, W):
     return x
 
 
+def passes() -> None:
+    """The network by itself, on patches that are on the card."""
+    net, channels, also = network()
+    net = net.eval().requires_grad_(False)
+    patch = int(given.get("patch", 64))
+    count = int(given.get("count", 24))
+    x = torch.randn(count, *(CONTRASTS,) * channels, *(patch,) * 3, device=device)
+    if not channels:
+        also = {"y": torch.arange(count) % CONTRASTS}
+
+    def made(batch, **how):
+        D = mr.Denoiser(net, None, channels=channels, device=device, batch=batch, **how)
+        D(x, 0.1, **also)
+        return D
+
+    print("| patches a pass | from a graph | channels last | ms a patch | MiB more |")
+    print("|---" * 5 + "|")
+    for batch in (1, 2, 3, 4, 6, 8):
+        for graphs, last in ((False, False), (True, False), (False, True)):
+            if CARD:
+                torch.cuda.empty_cache()
+                before = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+            try:
+                D = made(batch, graphs=graphs, channels_last=last)
+            except torch.OutOfMemoryError:
+                continue
+            best = float("inf")
+            for _ in range(3):
+                start = time.perf_counter()
+                float(D(x, 0.1, **also).sum())
+                best = min(best, time.perf_counter() - start)
+            more = (torch.cuda.max_memory_allocated() - before) / 2**20 if CARD else 0
+            print(f"| {batch} | {graphs} | {last} | {1e3 * best / count:.1f} | {more:.0f} |", flush=True)  # fmt: skip # noqa: E501
+            del D
+    from torch.profiler import ProfilerActivity, profile
+
+    D = made(CONTRASTS, graphs=False, channels_last=False)
+    kinds = [ProfilerActivity.CPU] + [ProfilerActivity.CUDA] * CARD
+    with profile(activities=kinds, record_shapes=True) as seen:
+        D(x, 0.1, **also)
+    by = "self_device_time_total" if CARD else "self_cpu_time_total"
+    how = {"sort_by": by, "max_name_column_width": 40}
+    print(seen.key_averages().table(row_limit=25, **how))
+    shapes = seen.key_averages(group_by_input_shape=True)
+    print(shapes.table(row_limit=30, max_shapes_column_width=90, **how))
+
+
 def main() -> None:
+    if given.get("loop") == "passes":
+        with torch.no_grad():
+            return passes()
     stages = Stages()
     try:
         run(stages)
