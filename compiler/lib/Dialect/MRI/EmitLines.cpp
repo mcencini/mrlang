@@ -810,6 +810,20 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       for (unsigned i = 0; i < d; ++i)
         os << "\t\t(void)c" << i << ";\n";
     };
+    // The same from the pass itself, which knows where it is: the place
+    // along its line, its row and its column.  A division of 64 bits for
+    // every value read and written was most of the first and last passes
+    // (A40, 192^3: 31 ms of 39); bartorch's passes are handed the two
+    // (src/csrc/ops/paired.cu, ZIn::load(g, y, z)).
+    auto handed = [&]() {
+      os << "\t\tconst size_t c0 = line;\n";
+      if (d == 3)
+        os << "\t\tconst size_t c1 = row;\n";
+      os << "\t\tconst size_t c" << d - 1 << " = col;\n";
+      for (unsigned i = 0; i < d; ++i)
+        os << "\t\t(void)c" << i << ";\n";
+      os << "\t\t(void)line;\n\t\t(void)row;\n\t\t(void)col;\n";
+    };
     const char *sizesNow = "r.n";
     auto apply1 = [&](const Pointwise &p) {
       std::string at = "g";
@@ -835,8 +849,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (partialAny(R))
       coordinates("r.n");
     each(R, apply1);
-    os << "\t\treturn v;\n\t}\n"
-       << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
+    os << "\t\treturn v;\n\t}\n";
+    if (d >= 2 && partialAny(R)) {
+      os << "\tMRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const\n"
+         << "\t{\n\t\tcplx v = r.src[g];\n";
+      handed();
+      each(R, apply1);
+      os << "\t\treturn v;\n\t}\n";
+    }
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
 
     if (!rows) {
       os << "struct Mid {\n\tRun r;\n"
@@ -902,7 +923,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       coordinates("r.n");
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
-       << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n};\n\n";
+       << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n";
+    if (d >= 2 && partialAny(L)) {
+      os << "\tMRLANG_DEVICE void store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+      handed();
+      each(L, apply1);
+      os << "\t\tv = cscale(v, r.scale);\n\t\tr.dst[g] = "
+         << (coils ? "cadd(r.dst[g], v)" : "v") << ";\n\t}\n";
+    }
+    os << "};\n\n";
 
     // The passes.  Along axis i the data read is (P0 .. P(i-1), n(i) ..
     // n(d-1)) and the data written has P(i) there.
