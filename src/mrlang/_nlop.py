@@ -55,6 +55,11 @@ class NonlinearOperator:
         earlier derivative: it may be written over and returned."""
         return self._evaluate_and_linearize(x)
 
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        """``_relinearize`` for a solver's steps, where an operator may round
+        its derivative to save memory."""
+        return self._relinearize(x, J)
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         self._check(x)
         return _Evaluate.apply(x, self)
@@ -106,6 +111,9 @@ class NonlinearOperator:
     def __mul__(self, scale) -> NonlinearOperator:
         if not isinstance(scale, int | float | complex):
             return NotImplemented
+        if isinstance(self, _Chain) and isinstance(self.stages[-1], _Linear):
+            # Into the encoding, which solvers then still find at the end.
+            return _chain(scale * self.stages[-1].op, _Chain(self.stages[:-1]))
         return _Sum([(scale, self)])
 
     __rmul__ = __mul__

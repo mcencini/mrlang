@@ -624,14 +624,14 @@ def Segmented(  # noqa: N802
         spatial = tuple(C.ishape)
         over = tuple(Z.oshape[1:])
         rank = len(over) + 1
-        maps = C.weights
+        kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
+        maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
         if (
             tuple(R.axes) == (rank - 1,)
             and tuple(P.axes) == tuple(range(1, rank - 1))
             and P.centered == R.centered
             and not getattr(P, "inverse", False)
             and not getattr(R, "inverse", False)
-            and not C.pairs
             and maps.dim() == len(spatial) + 1
             and tuple(c.shape[1:]) == spatial
             and b.dim() <= len(over) + 1
@@ -642,14 +642,13 @@ def Segmented(  # noqa: N802
         ):
             device = maps.device
             coils = int(C.oshape[0])
-            Cs = Coils(maps.unsqueeze(1), (count, *spatial))
+            Cs = Coils(maps.unsqueeze(1), (count, *spatial), storage=kept)
             full = (coils, count, *over)
             lift = (1,) * (len(over) + 1 - b.dim())
-            row = b.reshape(count, *lift, *b.shape[1:]).to(device)
-            row = torch.broadcast_to(row, (count, *over)).to(torch.complex64)
+            row = _row(b.reshape(count, *lift, *b.shape[1:]).to(device), (count, *over))
             psf = Dp.weights.reshape(over)
             inner = (
-                Mix(row.unsqueeze(0).contiguous(), full, axis=1)
+                Mix(row, full, axis=1)
                 @ FFT(full, axes=range(2, rank), centred=P.centered)
                 @ Diagonal(psf, full)
                 @ FFT(full, axes=rank, centred=R.centered)
@@ -825,13 +824,25 @@ def _with_sets(
     return Reshape(full, inner.oshape) @ inner
 
 
+def _row(phase: torch.Tensor, image) -> torch.Tensor:
+    """The matrix ``(1, sets, ...)`` that adds ``image[0]`` sets up under
+    ``phase``.  Phases that are the same for every line (segments along the
+    readout) are kept for one line, not for the volume."""
+    sets = image[0]
+    phase = phase.reshape(*(1,) * (len(image) - phase.dim()), *phase.shape)
+    if phase[0].numel() == phase.shape[-1]:
+        phase = phase.reshape(phase.shape[0], -1).expand(sets, image[-1])
+    else:
+        phase = torch.broadcast_to(phase, tuple(image))
+    return phase.to(torch.complex64).unsqueeze(0).contiguous()
+
+
 def _slices(by_coil, image, mask, phase, storage=None) -> LinearOperator:
     """``Sampling @ Mix(phases) @ FFT @ Coils``: ``(sets, *spatial)`` to
     ``(coils, 1, *spatial)``."""
     spatial = tuple(image[1:])
     C = Coils(by_coil, image, storage=storage)
     each = C.oshape  # (coils, sets, *spatial)
-    row = torch.broadcast_to(torch.as_tensor(phase).to(by_coil.device), image)
-    row = row.to(torch.complex64).unsqueeze(0).contiguous()
+    row = _row(torch.as_tensor(phase).to(by_coil.device), image)
     A = Mix(row, each, axis=1) @ FFT(each, axes=range(2, 2 + len(spatial))) @ C
     return A if mask is None else Sampling(mask, A.oshape) @ A

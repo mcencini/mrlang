@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import math
+import os
 from collections.abc import Callable, Sequence
 
 import torch
@@ -21,7 +22,17 @@ from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._linop import LinearOperator, same
 from ._precond import around, bind
-from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
+from ._runtime import (
+    lines_ends,
+    low_rank_library,
+    runtime,
+    solver_library,
+    wavelet_library,
+)
+
+#: Conjugate gradients' inner product inside the operator's kernel.  To be the
+#: default once a card has shown that it pays (tests/bench_encodings.py --solve).
+_ENDS = os.environ.get("MRLANG_ENDS") == "1"
 
 KERNEL, HOST, SCALE, ADD = range(4)
 APART = 2  # a start in host memory, as in runtime/solvers.h
@@ -51,6 +62,20 @@ _HOST = ctypes.CFUNCTYPE(
 )
 
 
+class Ends(ctypes.Structure):
+    """What the loop asks of the kernel of its normal operator beyond the
+    product.  Mirrors ``Ends`` in runtime/solvers.h."""
+
+    _fields_ = [
+        ("p", ctypes.c_void_p),
+        ("parts", ctypes.c_void_p),
+        ("lam", ctypes.c_double),
+        ("size", ctypes.c_int64),
+        ("count", ctypes.c_int32),
+        ("done", ctypes.c_int32),
+    ]
+
+
 class _Program(ctypes.Structure):
     _fields_ = [
         ("steps", ctypes.POINTER(Step)),
@@ -58,6 +83,7 @@ class _Program(ctypes.Structure):
         ("host", _HOST),
         ("context", ctypes.c_void_p),
         ("count", ctypes.c_int64),
+        ("ends", ctypes.POINTER(Ends)),
     ]
 
 
@@ -155,9 +181,12 @@ class Program:
     def __init__(self, op, pool: Pool) -> None:
         self.pool, self.device = pool, pool.device
         self.steps: list[Step] = []
-        self.calls: dict[int, Callable] = {}  # the host's steps, by number
+        self.calls: dict[int, tuple] = {}  # the host's steps, by number
         self.direct: set[int] = set()  # those that are given their output
         self.why: list[str] = []  # there are any
+        #: What a generated line kernel is asked to do as it stores, where
+        #: the operator is one.  Not measured on a card yet: opt-in.
+        self.ends: Ends | None = None
         self._kept: list = [op]  # what the steps point into
         if isinstance(op, LinearOperator):
             self._add(op, INPUT, OUTPUT)
@@ -173,12 +202,16 @@ class Program:
         split = _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:
             self._host(
-                lambda v, op=op: _apply._run(op, v), x, y, f"{op!r} runs in slabs"
+                lambda v, op=op: _apply._run(op, v), x, y, f"{op!r} runs in slabs", op
             )
             return
         plan = _apply._plan(op, self.device, self.pool.dtype)
-        last, at = len(plan.steps) - 1, x
-        for i, step in enumerate(plan.steps):
+        # What only renames axes is no step: the next one reads the same array.
+        steps = [s for s in plan.steps if not _apply._view(s.op)]
+        if not steps:
+            self._combine(SCALE, 1.0, x, y, op.oshape)
+        last, at = len(steps) - 1, x
+        for i, step in enumerate(steps):
             to = y if i == last else self.pool.temporary(step.op.oshape)
             if same(step.op, op) or not isinstance(step.op, _Block):
                 self._one(step, at, to)
@@ -198,7 +231,7 @@ class Program:
             _apply._check_precision(op, self.pool.dtype)
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
-            self._host(op._apply_native, x, y, repr(op))
+            self._host(op._apply_native, x, y, repr(op), op)
         else:
             self._kernel(step, x, y)
 
@@ -214,6 +247,7 @@ class Program:
                     x,
                     to := y if first else self.pool.temporary(op.oshape),
                     "a complex factor",
+                    term,
                 )
                 factor = 1.0
             elif isinstance(term, Identity):
@@ -247,6 +281,9 @@ class Program:
             # stream and hand over to the plain kernel for a length they
             # do not take): it has no address to call from the loop.
             self._through(op, x, y, "is called through Python")
+            alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
+            if alone and getattr(step.fn, "fused", False) and _ENDS:
+                self.ends = Ends()
             return
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, step]
@@ -257,11 +294,13 @@ class Program:
         """A kernel the host starts, writing where the loop wants its result:
         no array of its own, and no copy."""
         self.direct.add(len(self.steps))
-        self._host(lambda v, out: _apply._run(op, v, out), x, y, f"{op!r} {why}")
+        self._host(lambda v, out: _apply._run(op, v, out), x, y, f"{op!r} {why}", op)
 
-    def _host(self, call: Callable, x: int, y: int, why: str) -> None:
+    def _host(self, call: Callable, x: int, y: int, why: str, op=None) -> None:
         self.why.append(why)
-        self.calls[len(self.steps)] = call
+        # The arrays are the loop's or the last kernel's, with their axes.
+        shapes = None if op is None else (op.ishape, op.oshape)
+        self.calls[len(self.steps)] = (call, shapes)
         self.steps.append(Step(None, None, 0.0, 0, HOST, 0, 0, x, y, 0))
 
     # --- running ----------------------------------------------------------------
@@ -289,14 +328,19 @@ class Program:
         """The C view, valid as long as this object is.  Made once all the
         programs of the pool are."""
         calls, direct, pool = self.calls, self.direct, self.pool
+        ends = self.ends if len(self.steps) == 1 else None
 
         # Not a method: a callback that refers to its owner is a cycle, and the
         # arrays of the solve would wait for Python's garbage collector.
         def host(_context, step: int, x: int, y: int) -> int:
             def call() -> None:
-                to = pool.buffers[y]
+                run, shapes = calls[step]
+                given, to = pool.buffers[x], pool.buffers[y]
+                if shapes is not None:
+                    given, to = given.view(shapes[0]), to.view(shapes[1])
                 give = (to,) if step in direct else ()
-                out = calls[step](pool.buffers[x], *give)
+                with lines_ends(ends):
+                    out = run(given, *give)
                 if out is not to:
                     to.copy_(out)
 
@@ -305,7 +349,12 @@ class Program:
         self._steps = (Step * len(self.steps))(*self.steps)
         self._callback = _HOST(host)
         return _Program(
-            self._steps, pool.pointers(), self._callback, None, len(self.steps)
+            self._steps,
+            pool.pointers(),
+            self._callback,
+            None,
+            len(self.steps),
+            None if ends is None else ctypes.pointer(ends),
         )
 
 
@@ -975,7 +1024,7 @@ def gauss_newton(
             if not derivative:
                 s.copy_(problem.inner._evaluate(v))
                 return
-            y, J = problem.inner._relinearize(v, k.get("J"))
+            y, J = problem.inner._approximate(v, k.get("J"))
             s.copy_(y)
             if J is k.get("J"):
                 return  # the same arrays with other numbers in them

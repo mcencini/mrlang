@@ -27,6 +27,8 @@
 
 #include "transform.h"
 
+#include <type_traits>
+
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -64,6 +66,15 @@ inline float widen(__nv_bfloat16 w)
 }
 #endif
 
+/* A complex weight kept as a pair of bfloat16, the i-th. */
+MRLANG_DEVICE cplx pair_of(const __nv_bfloat16* w, size_t i)
+{
+	cplx v;
+	v.x = widen(w[2 * i]);
+	v.y = widen(w[2 * i + 1]);
+	return v;
+}
+
 /* The most coefficients a matrix in the innermost pass couples. */
 #define MRLANG_LINES_MOST 16
 
@@ -89,6 +100,19 @@ inline unsigned tile_of(unsigned P)
 }
 
 inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T + 2); }
+
+/* The same for the innermost axis, whose lines are contiguous: a block may
+ * hold one or two of them and still read whole lines of memory.  A readout is
+ * often the long axis (wave encoding at three times 512), and it is here. */
+inline unsigned row_tile_of(unsigned P)
+{
+	const unsigned T = tile_of(P);
+
+	if (0 != T)
+		return T;
+
+	return (shared_of(P, 2) <= MRLANG_LINES_SHARED) ? 2 : (shared_of(P, 1) <= MRLANG_LINES_SHARED) ? 1 : 0;
+}
 
 /* What a card may want different, set without a rebuild
  * (mrlang_lines_tune): threads to a block, lines to a block in the passes
@@ -119,6 +143,95 @@ inline unsigned slabs(void) { return (0 != tune().slabs) ? tune().slabs : 4; }
 /* Whether a kernel adds its answer to what the output holds. */
 inline bool keeps(void) { return 0 != tune().keep; }
 
+/* What a solver has the next kernel do as it writes its answer for the last
+ * time: q = answer + lam p and the parts of <p, q>, conjugate gradients'
+ * pass over p and q (runtime/common/passes.h, `Curvature`; the same struct
+ * is in runtime/solvers.h).  `parts` are doubles on the card, cleared, that
+ * add up to the sum; `size` the entries of p.  The kernel says in `done`
+ * that it did. */
+struct Ends {
+
+	const cplx* p;
+	double* parts;
+	double lam;
+	int64_t size;
+	int32_t count;
+	int32_t done;
+};
+
+inline Ends*& asked(void)
+{
+	static Ends* ends = nullptr;
+	return ends;
+}
+
+/* What was asked of a kernel whose answer has `size` entries, once. */
+inline Ends* ends_for(size_t size)
+{
+#ifdef MRLANG_LINES_LIBRARY
+	(void)size;
+	return nullptr;
+#else
+	Ends* ends = asked();
+
+	asked() = nullptr;
+	return ((nullptr != ends) && ((size_t)ends->size == size)) ? ends : nullptr;
+#endif
+}
+
+/* The same as the last pass is handed it: nothing before the last coil,
+ * whose store is the one that sees the finished answer. */
+struct Last {
+
+	const cplx* p;
+	double* parts;
+	float lam;
+	unsigned count;
+
+	MRLANG_DEVICE double operator()(size_t g, cplx& v) const
+	{
+		const cplx a = p[g];
+
+		v = cadd(v, cscale(a, lam));
+		return (double)(a.x * v.x + a.y * v.y);
+	}
+
+	/* The block's sum, over shared memory that is free by then, into one of
+	 * the parts. */
+	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const
+	{
+		if (nullptr == p)
+			return;
+
+		MRLANG_SYNC();
+		room[tid] = sum;
+
+		for (unsigned n = nthreads; n > 1; n = (n + 1) / 2) {
+
+			MRLANG_SYNC();
+
+			if (tid < n / 2)
+				room[tid] += room[tid + (n + 1) / 2];
+		}
+
+		if (0 != tid)
+			return;
+#ifdef __CUDA_ARCH__
+		atomicAdd(parts + block % count, room[0]);
+#else
+		parts[block % count] += room[0];
+#endif
+	}
+};
+
+inline Last last_of(const Ends* ends, bool now, size_t at)
+{
+	if ((nullptr == ends) || !now)
+		return Last{ nullptr, nullptr, 0.f, 1 };
+
+	return Last{ ends->p + at, ends->parts, (float)ends->lam, (unsigned)ends->count };
+}
+
 /* Threads to a block: 0 asks for the measured choice (RTX 4060, 2026-12-23:
  * 128 up to a length of 256, 256 above). */
 inline unsigned threads_for(unsigned P)
@@ -129,6 +242,11 @@ inline unsigned threads_for(unsigned P)
 inline unsigned tile_for(unsigned P, unsigned asked)
 {
 	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : tile_of(P);
+}
+
+inline unsigned row_tile_for(unsigned P, unsigned asked)
+{
+	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : row_tile_of(P);
 }
 
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
@@ -230,15 +348,43 @@ MRLANG_DEVICE cplx load_at(const Op& op, size_t g, unsigned, unsigned, unsigned,
 }
 
 template <class Op>
-MRLANG_DEVICE auto store_at(const Op& op, size_t g, cplx v, unsigned line, unsigned row, unsigned col, int) -> decltype(op.store(g, v, line, row, col))
+MRLANG_DEVICE auto store_at(const Op& op, size_t g, cplx v, unsigned line, unsigned row, unsigned col, int) -> decltype(op.store(g, v, line, row, col), 0.)
 {
-	op.store(g, v, line, row, col);
+	if constexpr (std::is_void<decltype(op.store(g, v, line, row, col))>::value) {
+
+		op.store(g, v, line, row, col);
+		return 0.;
+
+	} else {
+
+		return op.store(g, v, line, row, col);
+	}
 }
 
 template <class Op>
-MRLANG_DEVICE void store_at(const Op& op, size_t g, cplx v, unsigned, unsigned, unsigned, long)
+MRLANG_DEVICE double store_at(const Op& op, size_t g, cplx v, unsigned, unsigned, unsigned, long)
 {
-	op.store(g, v);
+	if constexpr (std::is_void<decltype(op.store(g, v))>::value) {
+
+		op.store(g, v);
+		return 0.;
+
+	} else {
+
+		return op.store(g, v);
+	}
+}
+
+/* What the stores of a thread returned, where the operation wants it. */
+template <class Op>
+MRLANG_DEVICE auto total_at(const Op& op, double sum, void* room, size_t block, unsigned tid, unsigned nthreads, int) -> decltype(op.last(), void())
+{
+	op.last().total(sum, static_cast<double*>(room), block, tid, nthreads);
+}
+
+template <class Op>
+MRLANG_DEVICE void total_at(const Op&, double, void*, size_t, unsigned, unsigned, long)
+{
 }
 
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
@@ -287,6 +433,8 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
 	}
 
+	double sum = 0.;
+
 	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
 
 		unsigned c, j;
@@ -295,8 +443,10 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 		const unsigned to = m.scatter ? order(l, j) : j;
 
 		if (x0 + c < m.nx)
-			store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
+
+	total_at(op, sum, smem, bx + by * ((m.nx + T - 1) / T), tid, nthreads, 0);
 }
 
 /* A transform alone along the innermost axis: T rows of P to a block,
@@ -553,13 +703,18 @@ bool pass_each(size_t count, Op op, cudaStream_t stream)
 	return true;
 }
 
+#ifdef MRLANG_LINES_DX
+template <class Op>
+bool dx_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred);
+#endif
+
 template <class Op>
 bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
 {
 #ifdef MRLANG_LINES_DX
-	return false;
+	return dx_row(rows, l, op, stream, fwd, centred);
 #else
-	const unsigned T = tile_for(l.P, tune().inner);
+	const unsigned T = row_tile_for(l.P, tune().inner);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -662,7 +817,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 	for (unsigned k = tid; k < m.n_in * T; k += nthreads) {
 
 		unsigned c = k % T, j = k / T;
-		cplx v = (x0 + c < m.nx) ? load_at(op, in + (size_t)j * m.S_in + c, j, blockIdx.y, (unsigned)(x0 + c), 0) : czero();
+		cplx v = (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)j * m.S_in + c, j, blockIdx.y, (unsigned)(x0 + c), 0), j, m.centred) : czero();
 		held[j * Q + c].x = v.x;
 		held[j * Q + c].y = v.y;
 	}
@@ -693,6 +848,8 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 
 	__syncthreads();
 
+	double sum = 0.;
+
 	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
 
 		unsigned c = k % T, j = k / T;
@@ -702,7 +859,52 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 			cplx v;
 			v.x = held[j * Q + c].x;
 			v.y = held[j * Q + c].y;
-			store_at(op, out + (size_t)j * m.S_out + c, v, j, blockIdx.y, (unsigned)(x0 + c), 0);
+			sum += store_at(op, out + (size_t)j * m.S_out + c, signed_at(v, j, m.centred), j, blockIdx.y, (unsigned)(x0 + c), 0);
+		}
+	}
+
+	total_at(op, sum, smem, blockIdx.x + (size_t)blockIdx.y * gridDim.x, tid, nthreads, 0);
+}
+
+/* A transform alone along the innermost axis (`row_block`). */
+template <unsigned P, class FFT, class Op>
+__global__ void __launch_bounds__(FFT::max_threads_per_block) row(size_t rows, unsigned centred, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	const size_t at = (size_t)blockIdx.x * rows_per_block + threadIdx.y;
+	const bool live = at < rows;
+
+	value r[FFT::storage_size];
+
+#pragma unroll
+	for (unsigned i = 0; i < FFT::storage_size; i++) {
+
+		unsigned e = threadIdx.x + i * FFT::stride;
+
+		r[i] = zero();
+
+		if (live && (i < FFT::elements_per_thread) && (e < P)) {
+
+			cplx v = signed_at(op.load(at * P + e), e, centred);
+			r[i].x = v.x;
+			r[i].y = v.y;
+		}
+	}
+
+	FFT().execute(r, smem);
+
+#pragma unroll
+	for (unsigned i = 0; i < FFT::elements_per_thread; i++) {
+
+		unsigned e = threadIdx.x + i * FFT::stride;
+
+		if (live && (e < P)) {
+
+			cplx v;
+			v.x = r[i].x;
+			v.y = r[i].y;
+			op.store(at * P + e, signed_at(v, e, centred));
 		}
 	}
 }
@@ -914,6 +1116,27 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 }
 
 template <class Op>
+bool dx_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
+{
+	switch (l.P) {
+#define MRLANG_LINES_DX_CASE(N) \
+	case N: { \
+		using S = dx::Shape<N>; \
+		const unsigned blocks = (unsigned)((rows + dx::rows_per_block - 1) / dx::rows_per_block); \
+		if (fwd) \
+			dx::row<N, typename S::RF, Op><<<blocks, S::RF::block_dim, S::rows_smem, stream>>>(rows, centred, op); \
+		else \
+			dx::row<N, typename S::RI, Op><<<blocks, S::RI::block_dim, S::rows_smem, stream>>>(rows, centred, op); \
+		return true; \
+	}
+	MRLANG_LINES_DX_SIZES(MRLANG_LINES_DX_CASE)
+#undef MRLANG_LINES_DX_CASE
+	default:
+		return false;
+	}
+}
+
+template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
 	switch (l.P) {
@@ -974,7 +1197,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	const unsigned T = tile_for(l.P, tune().inner);
+	const unsigned T = row_tile_for(l.P, tune().inner);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -1323,7 +1546,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = row_tile_of(l.P);
 	const cplx* table = twiddles(l.P);
 
 	if (0 == T)
@@ -1354,7 +1577,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t)
 template <class Op>
 bool pass_row(size_t rows, Length l, Op op, cudaStream_t, bool fwd, unsigned centred)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = row_tile_of(l.P);
 	const cplx* table = twiddles(l.P);
 
 	if (0 == T)

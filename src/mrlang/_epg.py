@@ -185,13 +185,29 @@ class Train:
         phase: float = 0.0,
         shape: PulseShape | None = None,
         shim=None,
+        parts: int = 1,
     ) -> Train:
         """A rotation by ``flip`` (times B1) about the axis at ``phase``;
         with a ``shape``, what a pulse of that envelope does instead.
 
         ``shim`` holds the complex weights, one per channel, that a transmit
         array plays it with.  The channels' fields add up to what drives the
-        voxel: see ``transmit`` of ``EPGSequence``."""
+        voxel: see ``transmit`` of ``EPGSequence``.
+
+        A pulse takes no time: wait for half its duration before and after.
+        With ``parts`` the shape is played in so many pieces, with that wait
+        between them and around them, so that the tissue relaxes and precesses
+        while it is excited: do not wait for the pulse yourself then.  Six
+        parts of a 1 ms sinc in a bSSFP train give the signal of BART's Bloch
+        solver within 1e-4 where one gives it within 3e-3."""
+        if parts > 1:
+            if shape is None:
+                raise ValueError("only a pulse with a shape is played in parts")
+            for fraction, seconds, piece in shape.pieces(parts):
+                self.wait(seconds / 2)
+                self.pulse(fraction * flip, phase, piece, shim)
+                self.wait(seconds / 2)
+            return self
         if shape is not None and abs(flip) > THETA_MAX:
             raise ValueError("a shaped pulse is tabulated up to a full turn")
         leaves = self._leaf(flip), self._leaf(phase), self._shim(shim)

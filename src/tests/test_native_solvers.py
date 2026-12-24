@@ -824,8 +824,8 @@ def test_admm_from_host_memory(name):
             for from_host in (False, True):
                 places.clear(), taken.clear()
                 prior = mr.priors.ImplicitPrior(look, from_host=from_host)
-                x = mr.admm(A.N, b, prior, **how)
-                assert rel(x.cpu(), mr.admm(A.N, b, prior, **how).cpu()) < 1e-6
+                x = mr.admm(A.N, b, prior, **how).cpu()  # or it would count
+                assert rel(x, mr.admm(A.N, b, prior, **how).cpu()) < 1e-6
                 assert set(places) == {"cpu" if from_host else "cuda"}
                 image = b.numel() * b.element_size()
                 assert whole - max(taken) >= (5 + from_host) * image
@@ -865,3 +865,44 @@ def test_admm_starts_a_linear_solve_from_the_last_one(device, name, dynamic):
             patch.setattr(_native, "library", lambda *_: None)
             want = mr.admm(normal, b, SPLITS[name](), **how)
     assert rel(got, want) < 2e-5
+
+
+@pytest.mark.parametrize("lam", [0.0, 0.3])
+@pytest.mark.parametrize("sized", [True, False])
+def test_cg_with_the_sum_in_the_operators_last_store(lam, sized, monkeypatch):
+    """The loop's side of ``Ends``: a normal operator that adds lam p and
+    returns <p, q> gives the same iterates, and one that refuses (``sized``
+    false) leaves both to the loop."""
+    import ctypes
+
+    from mrlang import _native, _runtime
+
+    g = torch.Generator().manual_seed(2)
+    d = 1 + torch.rand(6, 50, generator=g)
+    b = torch.randn(6, 50, dtype=torch.complex64, generator=g)
+    asked = []
+
+    def normal(p):
+        q, ends = d * p, _runtime._ENDS_ASKED
+        asked.append(ends is not None)
+        _runtime.LINE_CALLS["fused"] += 1
+        if ends is not None and sized:
+            assert ends.p == p.data_ptr() and ends.size == p.numel()
+            q = q + ends.lam * p
+            sums = (ctypes.c_double * ends.count).from_address(ends.parts)
+            sums[0] += torch.vdot(p.flatten(), q.flatten()).real.item()
+            ends.done = 1
+        return q
+
+    class Asking(_native.Program):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.ends = _native.Ends()
+
+    want = _native.cg(normal, b, lam, b / 2, 7, 0.0, 1)
+    assert not any(asked)
+    monkeypatch.setattr(_native, "Program", Asking)
+    asked.clear()
+    got = _native.cg(normal, b, lam, b / 2, 7, 0.0, 1)
+    assert asked == [False] + 7 * [True]  # the first is the start's residual
+    assert (got - want).norm() < 1e-5 * want.norm()

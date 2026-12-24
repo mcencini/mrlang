@@ -255,6 +255,15 @@ struct Mix {
 };
 
 /// r = b + rho (p - q), or b + rho p
+/// |w|^2
+template <class W> struct NormOf {
+  static constexpr int In = 0, Out = 1;
+  W w;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
+    s[0] += square<S>(w(i));
+  }
+};
+
 template <bool Both> struct Gap {
   static constexpr int In = 0, Out = 0;
   const cx *b, *p, *q;
@@ -278,6 +287,26 @@ struct Absorb {
   static constexpr int In = 0, Out = 0;
   Relaxed w;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { w.u[i] = w.z[i] = w(i); }
+};
+
+/// out = w, a function of the index such as a sum of arrays
+template <class W> struct Assign {
+  static constexpr int In = 0, Out = 0;
+  W w;
+  cx *out;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = w(i); }
+};
+
+/// The parts of z stay where those of p are above zero: the derivative of Clamp,
+/// from what that returned.
+struct Mask {
+  static constexpr int In = 0, Out = 0;
+  cx *z;
+  const cx *p;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const cx a = z[i], b = p[i];
+    z[i] = {b.x > 0 ? a.x : real(0), b.y > 0 ? a.y : real(0)};
+  }
 };
 
 /// Both parts of z are at least zero.
@@ -395,6 +424,11 @@ public:
     else
       run(Curvature<false, false>{c(p), c(q), nullptr, 0, 0}, n, {}, {PQ});
   }
+  /// The same left to the operator's kernel: where the sum goes.
+  template <class E> void asked(E &ends, int64_t n) {
+    static_cast<Backend *>(this)->clear(PQ, 1);
+    ends.parts = static_cast<Backend *>(this)->parts(PQ, n, ends.count);
+  }
   /// With a preconditioner z = M r: p = z and the scalar <r, z> in the place
   /// of |r|^2.  The size of the right-hand side is still that of r.
   void lead(void *r, void *z, void *p, bool started, int64_t n) {
@@ -463,6 +497,11 @@ public:
     run(Absorb{{c(u), c(z), c(g), real(of_u), real(of_z), real(of_g)}}, n);
   }
   void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
+  template <class W> void norm_of(W w, int slot, int64_t n) {
+    run(NormOf<W>{w}, n, {}, {slot});
+  }
+  void mask(void *z, void *p, int64_t n) { run(Mask{c(z), c(p)}, n); }
+  template <class W> void assign(W w, void *out, int64_t n) { run(Assign<W>{w, c(out)}, n); }
 };
 
 } // namespace mrlang_solvers

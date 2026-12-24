@@ -15,13 +15,18 @@ CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 DRIVER = r"""
 #include <stddef.h>
 #include <stdlib.h>
-int waits, memory;
+int waits, memory, card;
+int cards[2];  /* the contexts of two cards */
 void *last;
 int cuInit(unsigned f) { return 0; }
-int cuCtxGetCurrent(void **c) { *c = &waits; return 0; }
-int cuModuleLoadData(void **m, const void *i) { return 1; }
-int cuModuleGetFunction(void **f, void *m, const char *n) { return 1; }
-int cuLaunchKernel(void) { return 1; }
+int cuCtxGetCurrent(void **c) { *c = &cards[card]; return 0; }
+/* A module, and the kernels in it, belong to the context it was loaded in. */
+struct module { int card; } modules[64];
+int loaded;
+int cuModuleLoadData(void **m, const void *i) {
+  modules[loaded].card = card; *m = &modules[loaded++]; return 0; }
+int cuModuleGetFunction(void **f, void *m, const char *n) { *f = m; return 0; }
+int cuLaunchKernel(struct module *f) { return f->card == card ? 0 : 400; }
 int cuMemAlloc_v2(void **p, size_t n) { last = *p = malloc(1); memory++; return 0; }
 int cuMemFree_v2(void *p) { free(p); memory--; return 0; }
 int cuCtxSynchronize(void) { waits++; return 0; }
@@ -91,6 +96,28 @@ assert ctypes.c_int.in_dll(driver, "memory").value == 0
 fft(8)  # the plan is still there and takes an area of its own size
 assert made() == 100 and rt.mrlang_cuda_fft_held_bytes() == 800
 assert ctypes.c_int.in_dll(cufft, "dead_used").value == 0
+
+# Two cards in one process: each its own modules, blocks and plans.
+rt.mgpuModuleLoadJIT.restype = rt.mgpuModuleGetFunction.restype = ctypes.c_void_p
+rt.mgpuModuleGetFunction.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+rt.mgpuLaunchKernel.argtypes = (
+    [ctypes.c_void_p] + [ctypes.c_ssize_t] * 6 + [ctypes.c_int32]
+    + [ctypes.c_void_p] * 3 + [ctypes.c_size_t]
+)
+image, card = b"a kernel's text", ctypes.c_int.in_dll(driver, "card")
+for card.value in (0, 1, 0, 1):
+    module = rt.mgpuModuleLoadJIT(image, 0)
+    kernel = rt.mgpuModuleGetFunction(module, b"k")
+    rt.mgpuLaunchKernel(kernel, *[1] * 6, 0, None, None, None, 0)
+    assert rt.mrlang_cuda_last_error() == b""
+assert ctypes.c_int.in_dll(driver, "loaded").value == 2
+blocks = []
+for card.value in (0, 1):
+    blocks.append(rt.mgpuMemAlloc(64, None, 0))
+    rt.mgpuMemFree(blocks[-1], None)
+assert blocks[0] != blocks[1]
+for card.value in (0, 1):
+    assert rt.mgpuMemAlloc(64, None, 0) == blocks[card.value]
 """
 
 
@@ -124,3 +151,94 @@ def test_transform_plans_are_replaced_not_piled_up(tmp_path):
     script.write_text(SCRIPT)
     environment = {**os.environ, "LD_LIBRARY_PATH": str(tmp_path)}
     subprocess.run([sys.executable, script, runtime], check=True, env=environment)
+
+
+CARDS = r"""
+#include <map>
+#include <set>
+#include <vector>
+#include <cstdlib>
+#include <cstring>
+#pragma once
+namespace mrlang_lines {
+struct cplx { float x, y; };
+struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep; };
+struct Ends;
+inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
+void* scratch(int, size_t); const cplx* twiddles(unsigned);
+}
+using cudaStream_t = int*;  /* a stream or an event is the card it is of */
+using cudaEvent_t = int*;
+enum cudaError_t { cudaSuccess = 0, wrong = 1 };
+enum { cudaMemcpyHostToDevice, cudaEventDisableTiming };
+extern "C" { inline int device = 0; inline int strays = 0; }
+inline std::map<void*, int> where;
+inline cudaError_t cudaGetDevice(int* d) { *d = device; return cudaSuccess; }
+inline cudaError_t cudaGetLastError() { return cudaSuccess; }
+inline cudaError_t cudaMalloc(void** p, size_t n) {
+  *p = malloc(n); where[*p] = device; return cudaSuccess; }
+inline cudaError_t cudaFree(void* p) {
+  if (p) { strays += where.at(p) != device; where.erase(p); free(p); }
+  return cudaSuccess; }
+inline cudaError_t cudaMemcpy(void* a, const void* b, size_t n, int) {
+  memcpy(a, b, n); return cudaSuccess; }
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, int) {
+  *e = new int(device); return cudaSuccess; }
+inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
+  strays += *e != *s; return *e == *s ? cudaSuccess : wrong; }
+inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t e, int) {
+  return e ? cudaSuccess : wrong; }
+"""
+
+DRIVE = r"""
+#include "lines.cuh"
+namespace mrlang_lines {
+void after_middle(cudaStream_t);
+void before_middle(cudaStream_t);
+}
+extern "C" void mrlang_lines_middle_marks(void);
+extern "C" int mrlang_lines_marked_wait(void*);
+extern "C" void mrlang_lines_release(void);
+extern "C" unsigned long long mrlang_lines_held_bytes(void);
+int main() {
+  using namespace mrlang_lines;
+  int streams[2] = {0, 1};
+  void* volume[2]; const cplx* table[2];
+  for (int round = 0; round < 2; ++round)
+    for (device = 0; device < 2; ++device) {
+      void* v = scratch(0, 100 + 100 * device);
+      const cplx* t = twiddles(8);
+      if (where.at(v) != device || where.at((void*)t) != device) return 1;
+      if (round && (v != volume[device] || t != table[device])) return 2;
+      volume[device] = v, table[device] = t;
+      mrlang_lines_middle_marks();
+      after_middle(&streams[device]);
+      if (!mrlang_lines_marked_wait(&streams[device])) return 3;
+      if (mrlang_lines_marked_wait(&streams[device])) return 4;  /* once */
+    }
+  if (mrlang_lines_held_bytes() != 300) return 5;
+  device = 0;
+  mrlang_lines_release();  /* the other card keeps what it is using */
+  if (mrlang_lines_held_bytes() != 200 || where.size() != 2) return 6;
+  return strays ? 7 : 0;
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_line_kernels_keep_their_volumes_by_card(tmp_path):
+    """runtime/cuda/lines/support.cu with two cards in one process."""
+    lines = ROOT / "runtime" / "cuda" / "lines"
+    if not lines.is_dir():
+        pytest.skip("no C++ sources")
+    (tmp_path / "support.cpp").write_text((lines / "support.cu").read_text())
+    (tmp_path / "twiddles.h").write_text((lines / "twiddles.h").read_text())
+    (tmp_path / "lines.cuh").write_text(CARDS)
+    (tmp_path / "transform.h").write_text('#include "lines.cuh"')
+    (tmp_path / "drive.cpp").write_text(DRIVE)
+    built = tmp_path / "drive"
+    how = ["-std=c++17", "-w", "-D__CUDACC__"]
+    sources = [tmp_path / "support.cpp", tmp_path / "drive.cpp"]
+    subprocess.run(["g++", *how, *sources, "-o", built], check=True)
+    assert subprocess.run([built]).returncode == 0

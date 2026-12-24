@@ -13,7 +13,8 @@
  *    synchronisation call.
  *  - A PTX image is compiled by the driver once and cached for the process
  *    (MLIR's generated code asks to load and unload it around every launch).
- *    The cache assumes a single context.
+ *    A module belongs to the context it was loaded in, so there is one for
+ *    every card the process uses.
  *  - Temporaries come from a small cache of device blocks.  A block handed
  *    back is reused, never freed while work may still be queued on it:
  *    reuse is ordered by the stream, a free would not be.
@@ -66,6 +67,7 @@ static uint64_t launches;
 
 #define MAX_IMAGES 4096
 static struct {
+  CUcontext ctx;
   const void *image;
   CUmodule module;
 } images[MAX_IMAGES];
@@ -261,11 +263,6 @@ void *mgpuModuleLoadJIT(void *image, int opt_level) {
   pthread_mutex_lock(&lock);
   if (load_driver() < 0)
     goto done;
-  for (int i = 0; i < n_images; i++)
-    if (images[i].image == image) {
-      module = images[i].module;
-      goto done;
-    }
   CUcontext ctx = NULL;
   CUresult rc = cu_CtxGetCurrent(&ctx);
   if (rc || !ctx) {
@@ -273,6 +270,11 @@ void *mgpuModuleLoadJIT(void *image, int opt_level) {
               rc);
     goto done;
   }
+  for (int i = 0; i < n_images; i++)
+    if (images[i].image == image && images[i].ctx == ctx) {
+      module = images[i].module;
+      goto done;
+    }
   /* The libraries store a kernel's PTX text deflated (_deflate_images in
    * src/mrlang/_compile.py): "MRZ1", the text's length, the data's length,
    * a raw deflate stream.  Inflated here, the first time the kernel is used,
@@ -315,6 +317,7 @@ void *mgpuModuleLoadJIT(void *image, int opt_level) {
   }
   free(text);
   if (n_images < MAX_IMAGES) {
+    images[n_images].ctx = ctx;
     images[n_images].image = key;
     images[n_images].module = module;
     n_images++;

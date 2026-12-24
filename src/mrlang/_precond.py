@@ -67,6 +67,9 @@ class Circulant:
             raise ValueError("floor is a fraction between 0 and 1")
         self.floor = float(floor)
         self.ishape = tuple(A.ishape)
+        if hasattr(A, "_circulant"):  # in parts, each with a spectrum of its own
+            self.__dict__.update(A._circulant(floor))
+            return
         # Several extra axes: the image laid out as items, a block for each.
         factors = A._factors()
         moved = [f for f in factors if isinstance(f, _MOVES)]
@@ -134,9 +137,12 @@ class Circulant:
         if matrix.packed or not fits or (self.items and self.coupled):
             return None
         # Voxels without signal leave nothing but eps.
-        least = 1e-7 * float(w.abs().square().sum(0).mean())
+        size = w.abs().float().square().sum(0).mean()
+        if real.scale is not None:  # of the columns it multiplies, about
+            size = size * real.scale.abs().square().mean().clamp(min=1.0)
+        least = 1e-7 * float(size)
         eps = max(lam / float(self._diagonal().mean()), least)
-        S, R = _orthonormal(w, real.count, eps)
+        S, R = _orthonormal(w, real.count, eps, real.scale)
         c = self.spectrum.to(w.device)
         if self.coupled:
             i, j = _upper(w.shape[0], w.device)
@@ -150,7 +156,7 @@ class Circulant:
         seen.add_(_SPREAD * seen.mean()).reciprocal_()
         shape = real.ishape
         F = _centred(shape, self.ndim)
-        X = Mix(S, shape, axis=0)
+        X, real = Mix(S, shape, axis=0), RealPart(shape, real.count)
         D = Diagonal(seen.expand(shape).contiguous(), shape)
         M = X @ real @ F.H @ D @ F @ real @ X.H
         return _product([*[f.H for f in reversed(rest)], M, *rest]) if rest else M
@@ -274,11 +280,11 @@ def bind(precond, G, like: torch.Tensor):
 # --- a signal model's derivative ---------------------------------------------------
 
 
-def _orthonormal(w: torch.Tensor, real: int, eps: float):
+def _orthonormal(w: torch.Tensor, real: int, eps: float, scale=None):
     """For matrices ``w (outputs, inputs, *spatial)`` whose first ``real``
-    inputs are real numbers and whose last, if any more, is complex: ``S``
-    with ``S S^T = (Re(w^H w) + eps)^-1`` as real matrices, and the mean over
-    voxels of ``w S (w S)^H``, for a trace of one.
+    inputs are real numbers (times ``scale``, if given) and whose last, if any
+    more, is complex: ``S`` with ``S S^T = (Re(w^H w) + eps)^-1`` as real
+    matrices, and the mean over voxels of ``w S (w S)^H``, for a trace of one.
 
     Eliminating the complex input first leaves its block a multiple of the
     identity on real and imaginary parts, so ``S`` acts on complex numbers: a
@@ -293,6 +299,8 @@ def _orthonormal(w: torch.Tensor, real: int, eps: float):
     for at in range(0, flat.shape[2], _CHUNK):
         part = slice(at, at + _CHUNK)
         v = flat[..., part].permute(2, 0, 1).to(torch.complex128)
+        if scale is not None:
+            v[..., :real] *= scale.reshape(-1, 1, 1)[part]
         p = v[..., :real]
         G = (p.mH @ p).real + eps * eye
         s = torch.zeros((len(v), columns, columns), dtype=v.dtype, device=w.device)

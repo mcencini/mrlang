@@ -44,12 +44,24 @@ struct Step {
 
 using Host = int (*)(void *context, int32_t step, int32_t in, int32_t out);
 
+/// What the kernel that applies a normal operator may do in its last store,
+/// to spare the pass behind it (runtime/cuda/lines/lines.cuh, the same
+/// struct): q = K p + lam p and the parts of <p, q>.
+struct Ends {
+  const void *p;
+  double *parts;
+  double lam;
+  int64_t size;
+  int32_t count, done;
+};
+
 struct Program {
   Step *steps;
   void **buffers;
   Host host;
   void *context;
   int64_t count;
+  Ends *ends; // null where its last kernel cannot
 };
 
 constexpr int MAX_ARGS = 160;
@@ -164,9 +176,18 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     v.lead(r, z, p, started, n); // p = z;  rs = <r, z>;  size = |r|^2 unless started
   }
   for (int64_t i = 0; i < iters; ++i) {
+    // q = K p;  pq = <p, q>: in the operator's own last store where it can.
+    Ends *const ends = K.count ? nullptr : K.normal->ends;
+    if (ends) {
+      *ends = {p, nullptr, K.lam, n, 0, 0};
+      v.asked(*ends, n);
+    }
     if (apply(v, K, CG_P, CG_Q, n, rest))
       return -1;
-    v.curvature(p, q, other(), K.rho, K.lam, n); // q = K p;  pq = <p, q>
+    if (!ends || !ends->done)
+      v.curvature(p, q, other(), K.rho, K.lam, n);
+    if (ends)
+      ends->parts = nullptr; // asked for this product alone
     v.reduce(r, q, n);                           // a = rs / pq;  r -= a q;  rs' = |r|^2
     // After the step, as in BART: a warm start always moves at least once.
     const bool done = tol > 0 && (i + 1) % check == 0 && v.converged(tol);
@@ -280,7 +301,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     return 0;
   case PROX_TANGENT:
     if (t > 0)
-      v.tangent(a, g.point, t, g.layout);
+      v.tangent(a, g.point, t, 0, g.layout, -1);
     return 0;
   case PROX_LOW_RANK:
     if (t > 0) {

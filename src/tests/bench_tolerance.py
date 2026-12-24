@@ -7,12 +7,15 @@ Toeplitz function and a solve, 3-D radial data with a real temporal basis.
     python src/tests/bench_tolerance.py cuda case=delics [data=DIR]
     python src/tests/bench_tolerance.py cpu case=delics solve=0
     python src/tests/bench_tolerance.py cuda case=delics card=8G only=none
+        [turns=2.7]
 
 ``case=delics`` has the sizes of mri2qmap-bartorch's experiment on Deli-CS (its
 README and prepare logs): 256^3, 6 virtual coils, rank 4, 500 frames of 6 spirals
 of 1678 samples, density weights, and its 34 conjugate gradient steps with
 their penalties.  ``data=DIR`` reads what its ``prepare`` wrote; without it,
-the spirals are those of its synthetic.py.  ``solve=0`` times ``A^H y`` alone.
+the spirals are those of its synthetic.py: ``n / 8`` turns, whose samples lie
+up to 15 grid cells apart at 256^3; ``turns=`` sets another number.
+``solve=0`` times ``A^H y`` alone.
 ``card=8G`` fills a larger card until that much is free, and ``only=vectors``
 puts none, one, two ... of the arrays of cg and admm in host memory by hand, then
 what the caller holds too.
@@ -48,11 +51,12 @@ SETTINGS = [(1e-3, 1.25), (3e-4, 1.25), (1e-4, 1.25), (1e-4, 2.0), (1e-5, 2.0)]
 BEST = (1e-6, 2.0)
 
 
-def spirals(frames=500, shots=6, samples=1678):
+def spirals(frames=500, shots=6, samples=1678, turns=None):
     """Centre-out spirals rotated in 3-D, ``(frames, shots, samples, 3)``: a copy
     of ``spiral_projection`` in mri2qmap-bartorch's src/mri2qmap/synthetic.py."""
     tau = torch.linspace(0, 1, samples)
-    radius, angle = (n / 2 - 0.5) * tau, 2 * math.pi * n / 8 * tau
+    turns = float(given.get("turns", n / 8)) if turns is None else turns
+    radius, angle = (n / 2 - 0.5) * tau, 2 * math.pi * turns * tau
     i = torch.arange(frames * shots, dtype=torch.float64).reshape(shots, frames).T
     nz = torch.remainder(i * 0.4656, 1.0) * 2 - 1
     phi = 2 * math.pi * torch.remainder(i * 0.6823, 1.0)

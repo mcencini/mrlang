@@ -69,6 +69,11 @@ def _native(op: LinearOperator) -> bool:
     return getattr(op, "_native", False)
 
 
+def _view(op: LinearOperator) -> bool:
+    """Whether ``op`` only renames the axes of what is in memory."""
+    return getattr(op, "_view", False)
+
+
 def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
     if (
         dtype != torch.complex64
@@ -333,16 +338,27 @@ def _run(
             _check_precision(step.op, dtype)
         from ._algebra import _owns_result, _Scale
 
-        last = plan.steps[-1]
-        for i, step in enumerate(plan.steps):
+        given = x.data_ptr()
+        ours = False  # whether x may be written to
+        last = next((s for s in reversed(plan.steps) if not _view(s.op)), None)
+        for step in plan.steps:
+            if _view(step.op):
+                x = x.reshape(step.op.oshape)
+                continue
+            to = out.view(step.op.oshape) if out is not None and step is last else None
             if not _native(step.op):
-                x = _run(step.op, x, out=out if step is last else None)
-            elif isinstance(step.op, _Scale) and i > 0 and _owns_result(plan.steps[i - 1].op):  # fmt: skip # noqa: E501
+                x = _run(step.op, x, out=to)
+            elif isinstance(step.op, _Scale) and ours:
                 x = x.mul_(step.op.value)
-            elif out is not None and step is last and getattr(step.op, "_into", False):
-                x = step.op._apply_native(x, out)
+            elif to is not None and getattr(step.op, "_into", False):
+                x = step.op._apply_native(x, to)
             else:
                 x = step.op._apply_native(x).resolve_conj().resolve_neg()
+            ours = _owns_result(step.op) and x.data_ptr() != given
+        if _view(plan.steps[-1].op) and not ours:
+            x = x.clone()
+        if out is not None and x.data_ptr() == out.data_ptr():
+            return out
         return x
     if out is not None and (out.dtype != dtype or out.device != x.device):
         out = None

@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <numeric>
 
-#include "../solvers.h"
+#include "../layers.h"
 
 using namespace mrlang_solvers;
 
@@ -104,28 +104,33 @@ __global__ void k_shrink(cx *z, real t, Layout l) {
 }
 
 /// See Cpu::shrink.
-__global__ void k_shrink_split(Relaxed w, real k, real t, Layout l) {
+template <class W>
+__global__ void k_shrink_split(W w, cx *z, cx *u, real k, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
+  cx *const to = u ? u : z;
   EACH(i, n) {
     const int64_t at = place(l, i);
     real m = 0;
     JOINT(o, l) {
       const cx a = w(at + o);
-      w.u[at + o] = a;
+      to[at + o] = a;
       m += square<real>(a);
     }
     const real c = t / fmax(sqrt(m), t);
     JOINT(o, l) {
-      const cx a = w.u[at + o];
-      w.z[at + o] = (1 - k * c) * a;
-      w.u[at + o] = c * a;
+      const cx a = to[at + o];
+      z[at + o] = (1 - k * c) * a;
+      if (u)
+        u[at + o] = c * a;
     }
   }
 }
 
-/// See Cpu::tangent.
-__global__ void k_tangent(cx *z, const cx *p, real t, Layout l) {
+/// See Cpu::tangent.  `parts`: the scalar's, or null.
+__global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, double *parts) {
+  __shared__ double shared[WIDTH];
   const int64_t n = l.kept[0] * l.kept[1];
+  double sum = 0;
   EACH(i, n) {
     const int64_t at = place(l, i);
     real m = 0, d = 0;
@@ -134,14 +139,18 @@ __global__ void k_tangent(cx *z, const cx *p, real t, Layout l) {
       m += a.x * a.x + a.y * a.y;
       d += a.x * b.x + a.y * b.y;
     }
-    const real size = sqrt(m);
-    d = size > t ? t / size * d / m : real(0);
-    m = size > t ? 1 - t / size : real(0);
+    const real length = sqrt(m), size = length + lift;
+    const bool on = length > 0 && size > t;
+    sum -= on ? d / length : real(0);
+    d = on ? t / size * d / m : real(0);
+    m = on ? 1 - t / size : real(0);
     JOINT(o, l) {
       cx a = p[at + o], b = z[at + o];
       z[at + o] = {m * b.x + d * a.x, m * b.y + d * a.y};
     }
   }
+  if (parts)
+    keep(parts, shared, sum);
 }
 
 struct Turn {
@@ -179,6 +188,11 @@ struct Cuda : Passes<Cuda> {
   dim3 blocks(int64_t n) const { return dim3(static_cast<unsigned>(grid(n))); }
   static cx *c(void *p) { return static_cast<cx *>(p); }
   double *at(int slot) const { return scalars + slot * PARTS; }
+  /// Where a sum over n entries goes, and in how many parts at most.
+  double *parts(int slot, int64_t n, int32_t &count) const {
+    count = grid(n);
+    return at(slot);
+  }
 
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
@@ -210,11 +224,18 @@ struct Cuda : Passes<Cuda> {
     k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l);
   }
   void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, ahead ? real(2) : real(1),
+    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
+        w, w.z, w.u, ahead ? real(2) : real(1), real(t), l);
+  }
+  template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
+    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, c(z), c(u), real(1),
                                                                         real(t), l);
   }
-  void tangent(void *z, void *point, double t, const Layout &l) {
-    k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(c(z), c(point), real(t), l);
+  void tangent(void *z, void *point, double t, double lift, const Layout &l, int slot) {
+    if (slot >= 0) // a sum over another size may have filled more parts
+      clear(slot, 1);
+    k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
+        c(z), c(point), real(t), real(lift), l, slot < 0 ? nullptr : at(slot));
   }
   int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t,
                void *room) {
@@ -291,6 +312,11 @@ EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
 EXPORT int64_t mrlang_cuda_gauss_newton(Newton *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(gauss_newton(v, *f));
+}
+
+EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(layer(v, *f));
 }
 
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }

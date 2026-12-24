@@ -22,7 +22,7 @@
 namespace mrlang {
 namespace rules {
 
-enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4 };
+enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4, RealPart = 5 };
 
 /* What a factor does along one axis of its output.  The three first are
  * the terms of Liberman and Poser (Sci Rep 2019), who describe every
@@ -59,6 +59,11 @@ struct Factor {
 struct Stage {
 	int fft = -1;
 	std::vector<int> after;
+
+	/* What takes the images behind the transform together before the
+	 * chain turns back: a packed matrix, or a matrix onto the samples,
+	 * the multiplications `after` there, and its adjoint. */
+	int mix = -1, down = -1, up = -1;
 };
 
 /* What a product becomes as passes of line transforms, built by taking
@@ -78,6 +83,10 @@ struct Stage {
  *    shares the pass along the innermost axis with it;
  *  - a packed matrix after a forward transform waits as the
  *    multiplications do, alone;
+ *  - a full matrix after a forward transform, multiplications, and its
+ *    adjoint wait too: the images behind the transform are added up at
+ *    every sample, weighted there, and spread again (segments along the
+ *    readout, simultaneous slices);
  *  - a transform along other axes after one that stands alone is a stage
  *    of its own: what waited is stored by the stage before (wave
  *    encoding: along the readout, the wave's phase, along the phase
@@ -85,10 +94,17 @@ struct Stage {
  *  - a transform back in such a chain turns it: from there on every
  *    transform is a stage, along whatever axes, and the chain may end in
  *    the crop that undoes its zero-fill (the normal of the wave encoding:
- *    readout, phase, phase encodes, mask, and the same back);
+ *    readout, phase, phase encodes, mask, and the same back).  Where it
+ *    turns, a matrix may take several images together (a subspace, or
+ *    segments);
  *  - a centred zero-fill before the first transform is part of what the
  *    first pass loads, a centred crop after the last of what the last
- *    stores, and multiplications after the crop follow it there.
+ *    stores, and multiplications after the crop follow it there;
+ *  - a full matrix before everything else (the Jacobian of a signal model,
+ *    from its parameters to the images) is part of what the first pass
+ *    loads, with the real part taken before it, and its adjoint after a
+ *    transform and its adjoint is part of what the last one stores: the
+ *    images themselves are in no volume.
  */
 struct Lines {
 	enum State : int32_t { None = 0, Forward = 1, Inverse = 2, Both = 3 };
@@ -99,6 +115,9 @@ struct Lines {
 	int fill = -1;              /* at the end of the axes */
 	int fft = -1, back = -1, mix = -1;
 	int uncrop = -1;            /* the crop after the transform back */
+	int into = -1, from = -1;   /* the matrix loaded through, and stored through */
+	int real_in = -1, real_out = -1;
+	int down = -1, up = -1;     /* the matrix onto the samples, and its adjoint */
 	State lines = None;
 	bool cropped = false;
 	bool turned = false;        /* stages that go both ways */
@@ -106,6 +125,12 @@ struct Lines {
 	bool absorb(const std::vector<Factor>& all, int at)
 	{
 		const Factor& f = all[at];
+
+		if ((from >= 0) && (Kind::RealPart != f.kind))
+			return false; /* stored through the matrix: the end */
+
+		if ((real_in >= 0) && (into < 0) && (Kind::Mix != f.kind))
+			return false;
 
 		switch (f.kind) {
 
@@ -121,7 +146,7 @@ struct Lines {
 					return true;
 				}
 
-				if (((lines != Forward) && (lines != Inverse)) || (crop >= 0) || ((resize >= 0) && !turned) || (mix >= 0))
+				if (((lines != Forward) && (lines != Inverse)) || (crop >= 0) || ((resize >= 0) && !turned) || (mix >= 0) || (down >= 0))
 					return false;
 
 				crop = at;
@@ -163,6 +188,9 @@ struct Lines {
 				return true;
 			}
 
+			if ((down >= 0) != (up >= 0))
+				return false;
+
 			if ((lines == Forward) && f.adjoint && (1 == stages.size()) && (resize < 0) && (crop < 0)
 			    && (f.axes == all[fft].axes) && (f.centred == all[fft].centred)) {
 
@@ -175,9 +203,17 @@ struct Lines {
 			 * follows it. */
 			if ((lines == Forward) && (f.adjoint || turned)) {
 
-				if ((fill >= 0) || (mix >= 0) || (crop >= 0))
+				if ((fill >= 0) || (crop >= 0))
 					return false;
 
+				/* The turn is where a matrix can act, once. */
+				if (turned && ((mix >= 0) || (down >= 0)))
+					return false;
+
+				stages.back().mix = mix;
+				stages.back().down = down;
+				stages.back().up = up;
+				mix = down = up = -1;
 				turned = true;
 				stages.back().after = std::move(waiting);
 				waiting.clear();
@@ -189,7 +225,7 @@ struct Lines {
 			 * before it took: a stage of its own. */
 			if (((lines == Forward) && !f.adjoint) || ((lines == Inverse) && f.adjoint)) {
 
-				if ((fill >= 0) || (mix >= 0) || (crop >= 0))
+				if ((fill >= 0) || (mix >= 0) || (down >= 0) || (crop >= 0))
 					return false;
 
 				for (const Stage& st : stages)
@@ -207,8 +243,54 @@ struct Lines {
 
 			return false;
 
+		case Kind::RealPart:
+			if ((lines == None) && (into < 0) && (real_in < 0) && load.empty() && (fill < 0) && (resize < 0)) {
+
+				real_in = at;
+				return true;
+			}
+
+			if ((from < 0) || (real_out >= 0))
+				return false;
+
+			real_out = at;
+			return true;
+
 		case Kind::Mix:
-			if ((lines != Forward) || (mix >= 0) || !waiting.empty() || !f.packed)
+			if (!f.packed && !f.adjoint && (lines == None) && (into < 0) && load.empty() && (fill < 0) && (resize < 0)) {
+
+				into = at;
+				return true;
+			}
+
+			if (!f.packed && f.adjoint && (lines == Both) && (into >= 0) && ((fill < 0) || cropped)) {
+
+				from = at;
+				return true;
+			}
+
+			if ((lines != Forward) || (mix >= 0) || (up >= 0))
+				return false;
+
+			if (!f.packed) {
+
+				if ((down >= 0) != f.adjoint)
+					return false;
+
+				if (f.adjoint) {
+
+					up = at;
+					return true;
+				}
+
+				if (!waiting.empty())
+					return false;
+
+				down = at;
+				return true;
+			}
+
+			if ((down >= 0) || !waiting.empty())
 				return false;
 
 			mix = at;
@@ -231,7 +313,7 @@ struct Lines {
 				return true;
 
 			case Forward:
-				if (mix >= 0)
+				if ((mix >= 0) || (up >= 0))
 					return false;
 
 				waiting.push_back(at);
@@ -265,9 +347,12 @@ struct Lines {
 		if ((lines == None) || ((fill >= 0) && !((lines == Both) && cropped)))
 			return false;
 
+		if (((into >= 0) != (from >= 0)) || ((real_in >= 0) != (real_out >= 0)))
+			return false;
+
 		if (lines == Forward) {
 
-			if (mix >= 0)
+			if ((mix >= 0) || (down >= 0))
 				return false;
 
 			store = std::move(waiting);

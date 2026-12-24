@@ -435,9 +435,17 @@ class _SetWalk(LinearOperator):
         return self  # A^H A, and R^H A^H A R
 
     def _around(self, left, right) -> LinearOperator:
+        if self.around is not None:
+            left, right = left @ self.around[0], self.around[1] @ right
         return _SetWalk(
             right.ishape, self.host, self.makers, self.device, (left, right), self.state
         )
+
+    @property
+    def _adds(self) -> str:
+        """Where it is kept whether the units add into one answer, which is
+        a kernel's own: with other factors around it is another kernel."""
+        return f"adds {len(self.around[1]._factors()) if self.around else 0}"
 
     def _slots(self) -> list[torch.Tensor]:
         return _Crossing(self.host, self.device, self.state).slots
@@ -492,7 +500,7 @@ class _SetWalk(LinearOperator):
         # Where a unit is one generated line kernel, the units after the
         # first add into its answer (bartorch ZOut::store, paired.cu): no
         # volume of a unit's own, and no pass to add it.
-        sure = self.state.get("adds")
+        sure = self.state.get(self._adds)
         crossing = _Crossing(self.host, self.device, self.state)
         for i, _, wait, done in crossing.turns():
             before = (calls["fused"], calls["plain"])
@@ -518,14 +526,14 @@ class _SetWalk(LinearOperator):
                 # The answer was made elsewhere (a plan in slabs): it is
                 # untouched, and the unit is taken again the plain way.
                 del y
-                sure = self.state["adds"] = False
+                sure = self.state[self._adds] = False
                 before = (calls["fused"], calls["plain"])
             wait()
             y = _run(terms[i][1], x, out=into if out is None else None)
             if sure is None:
                 one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
                 # On a card: the switch is the card library's.
-                sure = self.state["adds"] = bool(
+                sure = self.state[self._adds] = bool(
                     one
                     and x.device.type == "cuda"
                     and y.is_contiguous()
@@ -770,7 +778,7 @@ class NUFFT(LinearOperator):
                 * scale
             ).contiguous()
             self._scale = None
-        self.max_batch = max_batch
+        self.max_batch, self.low_memory = max_batch, low_memory
         with outside_transforms():
             self._points = _Points(
                 traj, self.spatial, tolerance, upsampling, max_batch, low_memory
@@ -892,6 +900,7 @@ class NUFFT(LinearOperator):
             self._stream_sets,
             self._stream_pairs,
             self._splits,
+            self._part,
             self._scale,
             repr(_stream._SETTINGS.get()),
         )
@@ -951,7 +960,7 @@ class NUFFT(LinearOperator):
             psf = torch.fft.fftn(psf, dim=axes)
             return torch.fft.fftshift(psf, dim=axes)
 
-        if self.toeplitz == "lines" or self._panels():
+        if self._part is not None or self.toeplitz == "lines" or self._panels():
             return self._zero_filled(psf_points, energy, big, whole)
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
@@ -1604,7 +1613,10 @@ class NUFFT(LinearOperator):
         # Axes split by parity are transformed at twice their length
         # exactly, so that every second frequency is a transform at the
         # image's own length.
-        splits = max(min(int(self._splits), ndim), self._units_for(device))
+        if self._part is not None:
+            splits = len(self._part)
+        else:
+            splits = max(min(int(self._splits), ndim), self._units_for(device))
         long = tuple(
             2 * n if a < splits else p
             for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
@@ -1757,6 +1769,8 @@ class NUFFT(LinearOperator):
         )
         full = (*self.ishape[:lead], *size)
         every = list(itertools.product((0, 1), repeat=splits))
+        if self._part is not None:
+            every = [self._part]  # the others are other devices' work
         real = self.basis is None or _basis_is_real(self.basis)
         kept = self._narrow(math.prod(size)) if real else None
         if self.basis is None:
@@ -1770,7 +1784,9 @@ class NUFFT(LinearOperator):
         host = torch.empty(
             (len(every), *entries, *size),
             dtype=kept or (torch.float32 if real else torch.complex64),
-            pin_memory=device.type == "cuda",
+            # A device's own unit stays on it: nothing takes turns.
+            device=None if self._part is None else device,
+            pin_memory=self._part is None and device.type == "cuda",
         )
         unit_function = self._alone(splits, size)
         alone = unit_function is not None
@@ -1795,7 +1811,7 @@ class NUFFT(LinearOperator):
             t = function(w)
             # A unitary transform at half the length is 2^(1/2) the larger
             # one's at the frequencies it has, there and back: a half.
-            t = (t.real if real else t) / len(every)
+            t = (t.real if real else t) / 2**splits
             for u, bits in enumerate(every):
                 part = t
                 for axis, bit in enumerate(bits):
@@ -1828,12 +1844,22 @@ class NUFFT(LinearOperator):
                 K = Diagonal(w, full, storage=kept)
             else:
                 K = Mix(w, full, axis=lead - 1, storage=kept, packed=True)
+            if self._part is not None:
+                K._why = (
+                    f"one of {2**splits} parts of the grid zero-filled to {long}, by "
+                    f"parity along the first {splits} axes; the others are on "
+                    "other devices"
+                )
             core = Z.H @ F.H @ K @ F @ Z
             R = ramps(bits)
             return core if R is None else R.H @ core @ R
 
+        if self._part is not None:
+            return unit(host[0], self._part)
         makers = [lambda w, bits=bits: unit(w, bits) for bits in every]
         walk = _SetWalk(self.ishape, host, makers, device)
+        # Each unit has a kernel that loads through a model's Jacobian.
+        walk.state["matrix"] = self.basis is not None and ndim == 3
         walk.state["why"] = (
             f"{len(every)} units of the grid zero-filled to {long}: the first "
             f"{splits} axes by parity at the image's length, the others shared"
@@ -1879,6 +1905,77 @@ class NUFFT(LinearOperator):
         middle._why = self.__dict__.get("_stack_why")
         return P.H @ F.H @ middle @ F @ P
 
+    #: The parities of the first axes whose frequencies A^H A is made of, when
+    #: devices divide its function (``_distributed``); None for all of it.
+    _part: tuple[int, ...] | None = None
+
+    def _divides(self, count: int, maps: int, low_memory: bool | None) -> int:
+        """Along how many axes ``count`` devices should divide the function of
+        A^H A by parity, ``maps`` being the bytes of all the coil maps: a
+        device then holds a part of the function and the maps of that many
+        devices, for the same work in all but the passes that the parts of an
+        axis no longer share.
+
+        One axis costs no transform (two of n for one of 2n along z), and is
+        divided where it leaves a device with less.  Radial, rank 4, 8 coils,
+        64x160x128, one CPU core: 2.85 s whole, 3.48 s in two parts, 6.24 s in
+        four.  So more only where what is left does not fit half of the memory
+        budget, as in ``_units_for``, or by hand (``low_memory``).
+        """
+        from . import _cost, _runtime, _stream
+
+        device, n = self.traj.device, self.spatial
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        real = self.basis is None or _basis_is_real(self.basis)
+        if (
+            low_memory is False
+            or self.toeplitz is not True
+            or len(n) != 3
+            or len(self.batch) != 1
+            or "_stack_plane" in self.__dict__
+            or getattr(self, "_sets_only", False)
+            or any(self._whole_axes())
+            or self._stream_sets is not None
+            or self._stream_pairs is not None
+            or self._splits
+            or self._samples_key() is None
+        ):
+            return 0
+        if device.type == "cuda":
+            if (
+                not (real and 2 <= rank <= 8)
+                or _runtime.lines() is None
+                or _runtime.line_length(n[0]) != n[0]
+                or not all(_runtime.line_length(2 * m - 1) for m in n)
+            ):
+                return 0
+        elif _runtime.cpu_lines() is None:
+            return 0
+        narrow = self._narrow(math.prod(2 * m for m in n))
+        each = 2 if narrow == torch.bfloat16 else _cost.REAL if real else _cost.COMPLEX
+        function = each * rank * (rank + 1) // 2 * math.prod(2 * m for m in n)
+        s = _stream._SETTINGS.get()
+        budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+        if s.budget is not None:
+            budget = min(budget, s.budget)
+
+        def fits(splits: int) -> bool:
+            unit = 2 ** (3 - splits)
+            held = _cost.streamed(n, rank, real, each, unit=unit, slots=1)
+            return held <= budget // 2
+
+        splits = 0
+        while splits < 3 and count % 2 ** (splits + 1) == 0:
+            parts = 2 ** (splits + 1)
+            if function // parts <= maps * (parts // 2) // count:
+                break  # the maps of more devices weigh more than what goes
+            if splits and not low_memory and fits(splits):
+                break
+            splits += 1
+        if device.type == "cuda" and splits and not fits(splits):
+            return 0  # each card streams the whole function from its host
+        return splits
+
     #: A slab must divide the coil count: the library's plan is made for one
     #: batch size, and a shorter last slab would remake it every application.
     _split_divides = True
@@ -1889,17 +1986,39 @@ class NUFFT(LinearOperator):
         if not present or len(self.batch) != 1:
             return None
 
-        def build(n, take):
-            other = object.__new__(NUFFT)
-            other.__dict__.update(
-                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
-            )
-            other.batch = (n,)
-            other.ishape = (n, *self.ishape[1:])
-            other.oshape = (n, *self.oshape[1:])
-            return other
+        return True, self._slab
 
-        return True, build
+    def _slab(self, n: int, take) -> NUFFT:
+        """This transform of ``n`` entries along the first batch axis."""
+        other = object.__new__(NUFFT)
+        other.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        other.batch = (n, *self.batch[1:])
+        other.ishape = (n, *self.ishape[1:])
+        other.oshape = (n, *self.oshape[1:])
+        if "_stack_plane" in self.__dict__:  # its normal: the same coils
+            other._stack_plane = self._stack_plane._slab(n, take)
+        device = getattr(take, "device", None)
+        if device is not None and device != self.traj.device:
+            other._move(device)
+        return other
+
+    def _move(self, device: torch.device) -> None:
+        """Make this transform, a copy of another, one of its own on
+        ``device`` (a part on another card: ``_distributed``)."""
+        for name in ("traj", "weights", "basis"):
+            value = getattr(self, name)
+            if value is not None:
+                setattr(self, name, value.to(device))
+        self._points = _Points(
+            self.traj,
+            self.spatial,
+            self.tolerance,
+            self.upsampling,
+            self.max_batch,
+            self.low_memory,
+        )
 
     def release(self) -> None:
         """Free the plan cuFINUFFT keeps on the card (it is remade on the next use)."""
