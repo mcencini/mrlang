@@ -396,6 +396,35 @@ Without that, and with 33 more timings in the fit, the formula alone loses 2 %
 on average over 56 choices, 25 % at worst (6 % and 152 % before); with trials
 it finds the fastest in all 56. These are the fitted cases, not held-out ones.
 
+**Processors have a formula of their own** (`_host.py`), since a card's five
+speeds do not describe one. It counts, for each parallel loop:
+
+- how many bytes ago the data were last touched, which says whether they come
+  from a core's cache, the shared one or the memory. The rate for each distance
+  is measured on the machine (Bryant and O'Hallaron's memory mountain);
+- how many threads have work: three coils on four threads leave one idle, and
+  two threads on one core do less than two cores;
+- the FFT library's price of a length. In oneMKL a length with a factor 17 or
+  31 (136, 272, 310, 496) costs 4 to 5 times its neighbours, which matters for
+  EPI matrices; in DUCC0, used on AMD and Arm, much less;
+- memory the system has to clear, because an array above 32 MiB (or more than
+  64 MiB of them together) is given back after every call.
+
+The timings are in `bench/timings-cpu.jsonl.gz`: 14,000 on six processors that
+GitHub lends (AMD EPYC 7763, 9V74 and 9V45, Xeon 6973P-C, Neoverse N2 and V3) with
+1, 2 and 4 threads, the EPI matrices among them. All ways of a case are run in
+turns in one process, and the least time of each is kept, as such machines drift
+by up to 60 %. `.github/workflows/cpu-timings.yml` runs it for a commit
+message with `[timings seed fit]`.
+
+HELD_RESULT
+
+Two rules were checked and left alone, as they are already close to the best:
+how many coils a call takes, and frequency sets against a zero-filled grid. One
+thing to look at in the runtime: the transform of a wave encoding over (z, y)
+goes one x at a time, so that a cache line is read again for each place in it
+(`runtime/cpu/fft.cpp`; the formula counts it so, it was not timed by itself).
+
 What the formula cannot explain is worth a look for itself: on the A40 the
 line kernels for frames in 2-D and for stacks of stars take about twice what
 their bytes and arithmetic need.
