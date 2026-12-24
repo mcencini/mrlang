@@ -194,3 +194,63 @@ def test_maps_kept_as_kernels(monkeypatch, axis, rank, wide):
     monkeypatch.setattr(_coils._Bank, "make", None)  # the whole bank never exists
     x = mr.cg(mr.Sense(C, **given).N, b, lam=0.1, iters=8)
     _close(mr.cg(mr.Sense(full, **given).N, b, lam=0.1, iters=8), x, 2e-6)
+
+
+@pytest.mark.parametrize("kernels", [False, 6])
+def test_a_stack_of_stars(both, kernels):
+    """The same spokes at every kz: every slice is a problem of its own."""
+    g = torch.Generator().manual_seed(9)
+    turn = torch.arange(15) * 2.4
+    r = torch.linspace(-10, 9, 40)
+    plane = r[None, :, None] * torch.stack([turn.cos(), turn.sin()], -1)[:, None]
+    kz = (torch.arange(11.0) - 5).repeat_interleave(15)
+    traj = torch.cat([plane.repeat(11, 1, 1), kz[:, None, None].expand(-1, 40, 1)], -1)
+    maps = torch.randn(3, 11, 20, 20, dtype=torch.complex64, generator=g)
+    E = mr.Sense(maps, traj=traj, kernels=kernels)
+    b = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+
+    def run():
+        return mr.fista(E.N, b, P.Wavelet((1, 2), 0.05), step=0.02, iters=7)
+
+    _close(*both(run, 4), 2e-6)
+
+
+def _turning_stack(frames, slices, n, spokes):
+    """Golden-angle spokes that go on turning from frame to frame, the same at
+    every kz."""
+    r = torch.linspace(-n / 2, n / 2 - 1, 2 * n)
+    kz = (torch.arange(float(slices)) - slices // 2).repeat_interleave(spokes)
+    made = []
+    for f in range(frames):
+        turn = (torch.arange(spokes) + f * spokes) * 2.4
+        plane = r[None, :, None] * torch.stack([turn.cos(), turn.sin()], -1)[:, None]
+        z = kz[:, None, None].expand(-1, 2 * n, 1)
+        made.append(torch.cat([plane.repeat(slices, 1, 1), z], -1))
+    return torch.stack(made)
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("real", [True, False])
+def test_a_stack_with_a_basis_takes_one_function_for_all_slices(both, storage, real):
+    g = torch.Generator().manual_seed(9)
+    traj = _turning_stack(6, 11, 20, 15)
+    basis = torch.randn(6, 3, dtype=None if real else torch.complex64, generator=g)
+    basis = torch.linalg.qr(basis)[0].T
+    maps = torch.randn(3, 11, 20, 20, dtype=torch.complex64, generator=g)
+    given = {"traj": traj, "basis": basis, "storage": storage, "tolerance": 1e-6}
+    given["weights"] = torch.linspace(-1, 1, 40).abs() + 0.1
+    E = mr.Sense(maps, **given)
+    b = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    if "a stack" not in E.N.plan():
+        pytest.skip("not built")
+    _close(mr.Sense(maps, stack=False, **given).N(b), E.N(b), 1e-3)
+
+    def run():
+        g = P.Wavelet((-2, -1), 0.05, joint_axes=(0,))
+        return mr.fista(E.N, b, g, step=0.02, iters=7)
+
+    _close(*both(run, 4), 2e-6)
+    # One spoke that is somewhere else in one slice, and it is a volume again.
+    given["traj"] = traj.clone()
+    given["traj"][2, 20, :, 0] += 0.3
+    assert "a stack" not in mr.Sense(maps, **given).N.plan()

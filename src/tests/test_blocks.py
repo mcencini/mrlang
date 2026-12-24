@@ -688,3 +688,44 @@ def test_blocks_with_another_prior_each():
         found.append((out.detach(), image.grad))
     for got, want in zip(*found, strict=True):
         assert rel(got, want) < 1e-4
+
+
+@pytest.mark.parametrize("name", ["ist", "fista", "admm, tv", "admm, tgv", "pridu"])
+def test_a_network_is_planned_once(name, monkeypatch):
+    """The lists are the operator's: another run makes none, whatever its numbers."""
+    A, b = problem("cpu", (16, 12))
+    made, make = [], mr._tape.Compiled.__init__
+
+    def counted(self, *args):
+        made.append(1)
+        make(self, *args)
+
+    monkeypatch.setattr(mr._tape.Compiled, "__init__", counted)
+    monkeypatch.setattr(mr._tape, "ALONE", {})
+
+    block = blocks(A, False, "cpu")[name]()
+
+    def run(level, native=True):
+        for prior in block.priors:
+            prior.weight = level
+        block.native = native
+        x = b.clone().requires_grad_()
+        out = mr.Unrolled(block, 3)(A.N, x)
+        out.abs().square().sum().backward()
+        return out.detach(), x.grad
+
+    run(0.1)
+    first = len(made)
+    got = run(0.2)
+    assert first and len(made) == first
+    for g, w in zip(got, run(0.2, False), strict=True):
+        assert rel(g, w) < 1e-4
+    with mr.memory(budget="1G"):  # what a plan may depend on
+        run(0.2)
+    assert len(made) > first
+    # Large images: the memory that is free decides, each time.
+    monkeypatch.setattr(mr._tape, "SMALL", 10)
+    planned = len(made)
+    run(0.1)
+    run(0.1)
+    assert len(made) >= planned + 2

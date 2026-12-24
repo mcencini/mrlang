@@ -16,6 +16,16 @@ def _all_places(monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "0")
 
 
+@pytest.fixture(autouse=True)
+def _four_threads():
+    """The line kernels leave these few planes to the plain kernel where most
+    threads would have none (``side_by_side`` in lines.cuh)."""
+    threads = torch.get_num_threads()
+    torch.set_num_threads(min(threads, 4))
+    yield
+    torch.set_num_threads(threads)
+
+
 def _problem(rank=0, axis=2, storage=None, whole=False, shape=(16, 18, 20)):
     """A volume with a pattern alike along ``axis`` (given in full if
     ``whole``), and with ``rank`` a basis over 5 frames."""

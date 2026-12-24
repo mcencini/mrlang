@@ -459,36 +459,44 @@ data hold (about 1.5 of them belong to the loss of the benchmark):
   600 GB/s, against 470 ms in the network. A transform needs its whole axis, so patches
   cannot follow it slab by slab without waiting for the last one.
 
-On an A40, "before" (ce0cb5a) and "now" (4d5e8fd; 69352cb for 256^3 Cartesian), one run
-each. The peak is that of the whole card: operator, `b`, image, network and step.
+On an A40, one run each: "before" is ce0cb5a, "PR 70" 4d5e8fd (69352cb for 256^3
+Cartesian), "now" 81683d7. The peak is that of the whole card: operator, `b`, image,
+network and step.
 
-| rank 4, 6 coils | a step, s | peak, MiB |
+| rank 4, 6 coils | a step, s: before, PR 70, now | peak, MiB: before, PR 70, now |
 |---|---|---|
-| 192^3, Cartesian | 6.6, 6.6 | 4078, 3414 |
-| 192^3, radial | 14.2, 13.7 | 5047, 4786 |
-| 32x432x496, Cartesian | 6.6, 6.6 | 4016, 3386 |
-| the same with 8 GB | 6.6, 6.6 | 3388, 3397 |
-| 256^3, Cartesian | 14.0, 15.4 | 9398, 7168 |
-| the same with 8 GB | out of memory, 15.4 | -, 7168 |
-| 256^3, radial | 26.8, 27.3 | 11080, 10770 |
-| the same with 8 GB | 44.0, 44.3 | 6975, 6463 |
+| 192^3, Cartesian | 6.6, 6.6, 6.7 | 4078, 3414, 3156 |
+| 192^3, radial | 14.2, 13.7, - | 5047, 4786, - |
+| 32x432x496, Cartesian | 6.6, 6.6, 7.2 | 4016, 3386, 3086 |
+| 256^3, Cartesian | 14.0, 15.4, 14.1 | 9398, 7168, 6454 |
+| the same with 8 GB | out of memory, 15.4, 14.1 | -, 7168, 6454 |
+| 256^3, radial | 26.8, 27.3, 26.2 | 11080, 10770, 9552 |
+| the same with 8 GB | 44.0, 44.3, 43.1 | 6975, 6463, 6463 |
 
 - What a step takes from the last one is worth one image in the solves, two for 192^3
   radial. On a card the images kept for the gradient wait in host memory already, which
   is why less is left to save than on the CPU, and in some cases the denoiser's own
   memory is the peak. The larger gains of the Cartesian cases come from how the
   operator is built, whose temporary arrays left the card's pool in pieces.
-- After these runs, not yet on a card: the first step writes into the arrays that
-  `start` made (three images of zeros stayed beside the new ones), the last iterate is
-  not read where its factor is a fixed zero (`alpha=1`), and what a learned setting
-  keeps of every step waits in host memory (`_stream.aside`). On the CPU, 96^3 radial:
-  8.5 to 7.5 images held in the forward solves. `PRIDUBlock` takes over arrays too.
+- Since PR 70 the first step writes into the arrays that `start` made (three images of
+  zeros stayed beside the new ones), the last iterate is not read where its factor is a
+  fixed zero (`alpha=1`), and what a learned setting keeps of every step waits in host
+  memory (`_stream.aside`). On the CPU, 96^3 radial: 8.5 to 7.5 images held in the
+  forward solves. `PRIDUBlock` takes over arrays too.
 - At 256^3 Cartesian the subspace normal was made from the mask written out for every
   sample, 3 GiB with 48 frames; now from one sample a readout, so it fits in 8 GB.
-- That step takes 15.4 s in place of 14.0, all of it in the denoiser. "auto" batches
-  use memory only up to the peak the program has had already, and that peak is
-  gone (the likely reason; not traced). Fixed batches of 1, 2, 4 and 8 patches: 42.7,
-  28.7, 19.2 and 15.2 s.
+- That step took 15.4 s for a while in place of 14.0. "auto" batches used memory only up
+  to the peak the program had had already, and with that peak gone they stayed at 8
+  patches. With a tenth of what the program holds as the limit (`_room`) they take 16.
+  Fixed batches of 1, 2, 4, 8 and 16 patches: 42.7, 28.7, 19.2, 15.2 and 14.1 s.
+- 32x432x496 took 7.2 s in its one run, 0.6 s more than before. Not explained yet.
+- **256^3 radial on 8 GB** trains, at 43 s a step in place of 26: the Toeplitz function
+  then waits on the host. With a free card 5866 MiB are held before the step: 2560 the
+  function, 1024 `b` and the image, about 1020 the scratch of the line kernels, 513 free
+  in PyTorch's pool, the rest small arrays and the CUDA context. The step adds 3686,
+  seven images of the solve. Two units at a time in place of all would save about 1 GiB
+  and cost about 17 % (estimated), and still need 8.5 GB: no schedule keeps the function
+  on such a card with any headroom.
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.

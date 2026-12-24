@@ -28,6 +28,7 @@ from ._linop import (
 from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._sampled import Sampled
+from ._shape import Permute
 
 
 def Sense(  # noqa: N802
@@ -226,8 +227,11 @@ def Sense(  # noqa: N802
                 "and 2-D transforms"
             )
             return T @ C
-        nufft.pop("stack", None)
-        return NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
+        kept = nufft.pop("stack", True)
+        E = NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
+        if kept and basis is not None:
+            E._make_normal = _stacked(traj, weights, basis, C, nufft)
+        return E
     if positions is not None:
         if mask is not None or nufft:
             raise ValueError("positions take weights, not a mask or NUFFT options")
@@ -662,6 +666,62 @@ def _over_axes(
 #: How far a stack's kz may lie from a whole position of the image's grid
 #: (bartorch's ``_on_grid``).
 _ON_GRID = 1e-4
+
+
+def _stacked(traj, weights, basis, C, nufft):
+    """What makes the normal operator of a full stack whose frames have a basis
+    (radial or spiral shots that turn from frame to frame, all of kz in each):
+    the transform along kz cancels, so the coefficients of every slice go through
+    one 2-D function, a matrix across them.  None from what is no such stack,
+    where the volume keeps its function.
+
+    The slices lie in front of the coefficients there, which is the order
+    ``_places.py`` solves them in, a few at a time."""
+    from . import _layout, _runtime
+
+    def normal():
+        whole = nufft.get("toeplitz", True) is True and len(C.ishape) == 4
+        if not whole or type(C) is not Coils or basis.dim() != 2 or traj.dim() != 4:
+            return None
+        given = None if weights is None else weights.expand(traj.shape[:-1])
+        planes = []
+        for f in range(traj.shape[0]):
+            w = None if given is None else given[f]
+            planes.append(_stack(traj[f], w, C.ishape[1:]))
+            if planes[-1] is None:
+                return None
+        plane = torch.stack([p for p, _ in planes])
+        w = None if given is None else torch.stack([w for _, w in planes])
+        coils, coefficients, slices, *flat = C.oshape
+        how = {**nufft, "toeplitz": "lines"}
+        shape = (coils, coefficients, *flat)
+        N = NUFFT(plane, shape, weights=w, basis=basis, **how).N
+        parts = N._factors()
+        if [type(f) for f in parts] != [_Adjoint, _Adjoint, Mix, FFT, Pad]:
+            return None
+        K, F, Z = parts[2:]
+        order = (1, 0, 2, 3)
+        maps = C.weights.permute(0, 2, 1, *range(3, C.weights.dim()))
+        found = _layout.Flat(
+            *(coils, order, maps, C.pairs, K.weights),
+            *((F.centered, Z.corner), C.ishape),
+        )
+        made = found.around(maps.contiguous(), K.weights)
+        if not _runtime.line_kernel(made, plane.device):
+            return None
+        there = Permute(C.ishape, order)
+        N = there.H @ made @ there
+        N._apart = found
+        for f in N._factors():
+            if type(f) is Mix:
+                f._why = (
+                    f"a stack: {slices} positions along z with the same in-plane "
+                    "samples, so one 2-D function shared by the slices and 2-D "
+                    "transforms"
+                )
+        return N
+
+    return normal
 
 
 def _stack(traj, weights, spatial):

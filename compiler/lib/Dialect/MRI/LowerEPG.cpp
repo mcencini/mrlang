@@ -318,6 +318,12 @@ public:
 
   void run(Value voxel);
 
+  /// The voxels run once for every position across the slice, the positions one
+  /// after the other: `voxel` becomes one of them, or past the last.
+  static bool averages(EPGOp op) {
+    return op.getProfile() && cast<MemRefType>(op.getProfile().getType()).getRank() == 4;
+  }
+
 private:
   enum { P = 0, M = 1, Z = 2 };
   enum { T1 = 0, T2 = 1, B1 = 2, B0 = 3, INVERSION = 4, T2_PRIME = 5, DIFFUSION = 6,
@@ -547,6 +553,7 @@ private:
   Value thread;       // of a spread voxel, on a card
   Value place, first; // spread: the thread's number, and 1 in the zeroth, else 0
   Value mine;         // spread: whether this thread writes the voxel's results
+  Value position, positions; // across the slice, where their mean is taken
 
   Value voxel, state, stride, side, lower;
   Value rate1, rate2, slope1, slope2, b1;
@@ -585,22 +592,34 @@ Value Emitter::gather(Value map, ArrayRef<Value> leading) {
 void Emitter::write(Value out, SmallVector<Value> row, Value re, Value im) {
   Value at = m.imul(voxel, m.index(2));
   row.push_back(at);
+  auto put = [&](Value v) {
+    if (!positions) {
+      b.create<memref::StoreOp>(loc, v, out, row);
+      return;
+    }
+    // Other threads add the voxel's other positions.
+    Value each = b.create<arith::DivFOp>(
+        loc, v, b.create<arith::SIToFPOp>(
+                    loc, m.real,
+                    b.create<arith::IndexCastOp>(loc, b.getI32Type(), positions)));
+    b.create<memref::AtomicRMWOp>(loc, arith::AtomicRMWKind::addf, each, out, row);
+  };
   if (spread && !thread) {
     re = b.create<vector::ExtractOp>(loc, re, 0);
     im = b.create<vector::ExtractOp>(loc, im, 0);
   }
   if (thread) {
     when(mine, [&] {
-      b.create<memref::StoreOp>(loc, re, out, row);
+      put(re);
       row.back() = m.iadd(at, m.index(1));
-      b.create<memref::StoreOp>(loc, im, out, row);
+      put(im);
     });
     return;
   }
   if (m.lanes == 1 || spread) {
-    b.create<memref::StoreOp>(loc, re, out, row);
+    put(re);
     row.back() = m.iadd(at, m.index(1));
-    b.create<memref::StoreOp>(loc, im, out, row);
+    put(im);
     return;
   }
   SmallVector<int64_t> interleave;
@@ -835,7 +854,7 @@ void Emitter::readShape(Value i, Value flags) {
   b.setInsertionPointToStart(branch.elseBlock());
   set(turn, m.cst(0.0), 3);
   Value shape = asIndex(table(op.getPulseInts(), i, 5));
-  Value bins = b.create<memref::DimOp>(loc, table3, 1);
+  Value bins = b.create<memref::DimOp>(loc, table3, positions ? 2 : 1);
   Value perRadian = value(8), flip = value(1);
   Value across = value(5), along = value(6); // of the pulse's phase
   if (op.getShims()) { // the voxel's own drive (BlochSim's transmit rows)
@@ -874,14 +893,20 @@ void Emitter::readShape(Value i, Value flags) {
   Value d10 = m.add(m.sub(d11, m.add(u, u)), m.cst(1.0));
   Value zero = m.index(0);
   auto entry = [&](int64_t j) -> Value {
-    if (m.lanes == 1)
-      return b.create<memref::LoadOp>(
-          loc, table3, ValueRange{shape, m.iadd(asIndex(knot), m.index(j / 8)), m.index(j % 8)});
+    if (m.lanes == 1) {
+      SmallVector<Value> at{shape, m.iadd(asIndex(knot), m.index(j / 8)), m.index(j % 8)};
+      if (positions)
+        at.insert(at.begin(), position);
+      return b.create<memref::LoadOp>(loc, table3, at);
+    }
     Value offset = m.iadd(m.imul(knot, m.icst(8)), m.icst(int32_t(j)));
     Value mask = b.create<arith::ConstantOp>(
         loc, SplatElementsAttr::get(VectorType::get({m.lanes}, b.getI1Type()), true));
+    SmallVector<Value> from{shape, zero, zero};
+    if (positions)
+      from.insert(from.begin(), position);
     return b.create<vector::GatherOp>(loc, cast<VectorType>(m.number()), table3,
-                                      ValueRange{shape, zero, zero}, offset, mask,
+                                      from, offset, mask,
                                       m.cst(0.0));
   };
   SmallVector<Value> v, d;
@@ -1731,6 +1756,14 @@ void Emitter::sample(Value j) {
 void Emitter::run(Value voxelStart) {
   voxel = voxelStart;
   Value zero = m.index(0), one = m.index(1);
+  if (averages(op)) {
+    positions = b.create<memref::DimOp>(loc, op.getProfile(), 0);
+    Value inside = m.less(voxel, m.imul(voxels, positions));
+    position = b.create<arith::SelectOp>(
+        loc, inside, b.create<arith::DivUIOp>(loc, voxel, voxels), zero);
+    voxel = b.create<arith::SelectOp>(
+        loc, inside, b.create<arith::RemUIOp>(loc, voxel, voxels), voxels);
+  }
   if (thread) { // threads past the last voxel's repeat it and write nothing
     Value last = m.isub(voxels, one);
     Value i = b.create<arith::IndexCastOp>(loc, b.getI32Type(), thread);
@@ -2185,13 +2218,17 @@ struct LowerEPGPass : PassWrapper<LowerEPGPass, OperationPass<ModuleOp>> {
       Value voxels = b.create<arith::DivUIOp>(
           loc, b.create<memref::DimOp>(loc, op.getSignal(), 1),
           b.create<arith::ConstantIndexOp>(loc, 2));
-      Value count = voxels, shared;
+      Value all = voxels, shared; // what threads or groups of them simulate
+      if (Emitter::averages(op))
+        all = b.create<arith::MulIOp>(loc, voxels,
+                                      b.create<memref::DimOp>(loc, op.getProfile(), 0));
+      Value count = all;
       if (warps) { // whole blocks, so that no thread of a warp stays away
         auto index = [&](int64_t v) -> Value {
           return b.create<arith::ConstantIndexOp>(loc, v);
         };
         shared = index(spread);
-        Value threads = b.create<arith::MulIOp>(loc, voxels, shared);
+        Value threads = b.create<arith::MulIOp>(loc, all, shared);
         Value blocks = b.create<arith::DivUIOp>(
             loc, b.create<arith::AddIOp>(loc, threads, index(BLOCK - 1)), index(BLOCK));
         count = b.create<arith::MulIOp>(loc, blocks, index(BLOCK));

@@ -45,6 +45,9 @@ def problem(n, coils, device, rank=3, contrasts=0, host=False):
     return A, A.H(A(image.to(at)))
 
 
+#: Where conjugate gradients run, if not where the data are.
+WHERE = None
+
 CASES = {
     "tv": lambda A, b, n: mr.admm(
         A.N, b, mr.priors.TotalVariation(tuple(range(b.dim())), 1e-3), iters=n
@@ -66,7 +69,7 @@ CASES = {
     "tvplanes": lambda A, b, n: mr.admm(
         A.N, b, mr.priors.TotalVariation((-2, -1), 1e-3), iters=n
     ),
-    "cg": lambda A, b, n: mr.cg(A.N, b, iters=n, tol=0),
+    "cg": lambda A, b, n: mr.cg(A.N, b, iters=n, tol=0, device=WHERE),
 }
 
 
@@ -101,6 +104,7 @@ class Peak:
 
 
 def main():
+    global WHERE
     p = argparse.ArgumentParser()
     p.add_argument("case", choices=CASES)
     p.add_argument("n", type=int)
@@ -116,6 +120,7 @@ def main():
     a = p.parse_args()
     if a.places is not None:
         os.environ["MRLANG_PLACES"] = a.places
+    WHERE = a.device if a.host else None
     given = {"budget": a.budget, "device": a.device if a.host else None}
     with torch.no_grad(), mr.memory(**given):
         A, b = problem(a.n, a.coils, a.device, a.rank, a.contrasts, a.host)
