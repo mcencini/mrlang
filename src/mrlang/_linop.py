@@ -829,22 +829,70 @@ def Resize(
 class Gradient(LinearOperator):
     """Periodic forward differences along ``axes``, stacked on a new leading
     dimension: ``y[a] = roll(x, -1, axes[a]) - x``.  The adjoint is minus the
-    periodic divergence.  The building block of total-variation priors."""
+    periodic divergence.  The building block of total-variation priors.
+
+    ``scales`` multiplies the differences along each of ``axes``, as BART's
+    ``--tvscales`` (src/iter/tgv.c)."""
 
     def __init__(
-        self, shape: Sequence[int], axes: int | Sequence[int] | None = None
+        self,
+        shape: Sequence[int],
+        axes: int | Sequence[int] | None = None,
+        scales: Sequence[float] | None = None,
     ) -> None:
         self.ishape = tuple(shape)
         rank = len(self.ishape)
         axes = range(rank) if axes is None else axes
-        axes = (axes,) if isinstance(axes, int) else axes
-        self.axes = tuple(sorted(a % rank for a in axes))
+        axes = [a % rank for a in ((axes,) if isinstance(axes, int) else axes)]
+        scales = [1.0] * len(axes) if scales is None else [float(s) for s in scales]
+        if len(scales) != len(axes):
+            raise ValueError(f"{len(scales)} scales for {len(axes)} axes")
+        both = sorted(zip(axes, scales, strict=True))
+        self.axes = tuple(a for a, _ in both)
+        self.scales = tuple(s for _, s in both)
         self.oshape = (len(self.axes), *self.ishape)
+        if self.scaled:
+            # No kernel: the solvers have passes for it (common/differences.h).
+            self._native = self._any_precision = True
+
+    @property
+    def scaled(self) -> bool:
+        return any(s != 1.0 for s in self.scales)
+
+    def _reversed(self) -> LinearOperator:
+        if not self.scaled:
+            return super()._reversed()
+        return _Divergence(self.ishape, self.axes, self.scales)
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        out = x.new_empty(self.oshape)
+        for y, a, s in zip(out, self.axes, self.scales, strict=True):
+            torch.sub(torch.roll(x, -1, a), x, out=y).mul_(s)
+        return out
 
     def _emit(self, e: Emitter) -> str:
         return e.emit(
             f"mri.grad {{axes = array<i64: {', '.join(map(str, self.axes))}>}} : {self.type}"  # noqa: E501
         )
+
+
+class _Divergence(LinearOperator):
+    """The adjoint of ``Gradient`` with ``scales``."""
+
+    _native = _any_precision = True
+
+    def __init__(self, shape, axes, scales) -> None:
+        self.axes, self.scales = axes, scales
+        self.ishape, self.oshape = (len(axes), *shape), tuple(shape)
+
+    def _reversed(self) -> LinearOperator:
+        return Gradient(self.oshape, self.axes, self.scales)
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        out = x.new_zeros(self.oshape)
+        for y, a, s in zip(x, self.axes, self.scales, strict=True):
+            out.add_(torch.roll(y, 1, a), alpha=s).sub_(y, alpha=s)
+        return out
 
 
 class Mix(_Weighted):
