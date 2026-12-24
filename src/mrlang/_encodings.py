@@ -26,6 +26,7 @@ from ._linop import (
     bare,
 )
 from ._nufft import NUFFT
+from ._partial_fourier import RealImage
 from ._sampled import Sampled
 
 
@@ -43,6 +44,7 @@ def Sense(  # noqa: N802
     sets: bool = False,
     slice_phase: torch.Tensor | None = None,
     kernels: bool | int | Sequence[int] = False,
+    phase: torch.Tensor | None = None,
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
@@ -117,11 +119,31 @@ def Sense(  # noqa: N802
         made from full ``maps``, the centre of each map's spectrum, which
         smooths the maps slightly.  A ``CoilKernels`` as ``maps`` is taken as it
         is, with its oversampling and scale.  Not with ``sets`` or ``storage``.
+    phase : tensor over the image or its last axes, optional
+        The image's phase, of unit magnitude, where it is known: the unknown is
+        then the real image under it, for partial Fourier data.  The encoding
+        followed by ``mr.RealImage(phase)``; see there.
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
         ``stack=False`` keeps a stack of stars or spirals as the 3-D
         transform it was given as.
     """
+    if phase is not None:
+        E = Sense(
+            *(maps, image_shape),
+            mask=mask,
+            traj=traj,
+            weights=weights,
+            basis=basis,
+            storage=storage,
+            positions=positions,
+            places=places,
+            sets=sets,
+            slice_phase=slice_phase,
+            kernels=kernels,
+            **nufft,
+        )
+        return E @ RealImage(phase, E.ishape)
     if places is not None:
         if positions is not None or traj is not None:
             raise ValueError("samples are given by one of traj, positions, places")
