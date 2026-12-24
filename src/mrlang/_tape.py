@@ -613,8 +613,9 @@ def _less(c):
 
 
 def _plain(t: torch.Tensor) -> torch.Tensor:
-    """The entries of ``t`` one after another, without its history."""
-    t = t.detach() if t.requires_grad else t
+    """The entries of ``t`` one after another, without its history: another
+    object, as a result may be made in its memory (``Native.gone``)."""
+    t = t.detach()
     t = t.resolve_conj() if t.is_conj() else t
     return t if t.is_contiguous() else t.contiguous()
 
