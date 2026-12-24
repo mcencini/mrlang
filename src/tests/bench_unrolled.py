@@ -2,7 +2,7 @@
 PyTorch, of PyTorch with checkpoints set by hand, and of mrlang.
 
     python src/tests/bench_unrolled.py [cpu|cuda] how=plain|steps|careful|mrlang|again
-        [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G]
+        [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G] [card=8G]
         [save=FILE] [like=FILE]
 
 The network is MoDL's: ``iters`` times a linear solve by ``cg`` steps of conjugate
@@ -18,8 +18,8 @@ samples, kept in single precision.
 
 The gradient of a linear solve is that of its steps in PyTorch, and that of the solution
 in mrlang: the two agree where ``cg`` is enough (``save=`` keeps the gradients, and
-``like=`` compares with a file).  One variant a process; memory as in
-``bench_iteration.py``, above what is held before the step.
+``like=`` compares with a file).  ``card=8G`` leaves that much of a card.  One variant a
+process; memory as in ``bench_iteration.py``, above what is held before the step.
 """
 
 import sys
@@ -28,6 +28,7 @@ import time
 import mrlang as mr
 import torch
 from bench_iteration import CARD, MIB, Meter
+from mrlang._stream import _bytes
 from torch.utils.checkpoint import checkpoint
 
 given = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
@@ -91,7 +92,8 @@ class Plain(torch.nn.Module):
 
     def one(self, block):
         planes = torch.stack([block.real, block.imag])[None]
-        made = self.net(planes)[0]
+        with torch.autocast(device, torch.bfloat16, enabled="bf16" in given):
+            made = self.net(planes)[0].float()
         return torch.complex(made[0], made[1])
 
     def denoise(self, x):
@@ -133,7 +135,19 @@ class Plain(torch.nn.Module):
         return x
 
 
+def smaller_card() -> list:
+    """What takes the rest of the card, as if it had ``card=`` and no more."""
+    if "card" not in given:
+        return []
+    whole = torch.cuda.mem_get_info()[1]
+    return [
+        torch.empty(whole - _bytes(given["card"]), dtype=torch.uint8, device=device)
+    ]
+
+
 def main() -> None:
+    rest = smaller_card()
+    before = (torch.cuda.mem_get_info() if CARD else (0, 0))[0] / MIB
     maps, mask, image = problem()
     torch.manual_seed(0)
     net = mr.nets.UNet(2).to(device)
@@ -162,6 +176,7 @@ def main() -> None:
             return plain(maps, mask, b)
 
     meter, rows = Meter(), []
+    ready = before - torch.cuda.mem_get_info()[0] / MIB if CARD else 0.0
     for _ in range(int(given.get("repeats", 2))):
         net.zero_grad(set_to_none=True)
         _, held = meter.cut()
@@ -179,8 +194,11 @@ def main() -> None:
         value = float(loss.detach())
         del x, loss
     meter.stop()
+    del rest
     forward, back = (min(r[k] for r in rows) for k in (0, 1))
     kept, high = (max(r[k] for r in rows) for k in (2, 3))
+    if CARD:
+        print(f"held before the step {ready:.0f} MiB, of a card with {before:.0f} free")
     print(f"| {how} | n={n} ({n**3 * 8 / MIB:.0f} MiB an image) | {forward:.1f} + {back:.1f} s | kept {kept:.0f} | peak {high:.0f} MiB | loss {value:.7g} |", flush=True)  # fmt: skip # noqa: E501
     grads = [p.grad.detach().cpu() for p in net.parameters()]
     if "save" in given:
