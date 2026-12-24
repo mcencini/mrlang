@@ -185,6 +185,23 @@ def test_as_a_layer():
     assert rel(gradient(lambda v: unrolled(normal, v)), want) < 1e-3
 
 
+def test_primal_dual():
+    """Image and field as one unknown: the image and gradients of ``admm``."""
+    normal, b = problem((9, 6, 7))
+
+    def run(solve):
+        v = b.clone().requires_grad_()
+        w = torch.tensor(0.05, dtype=torch.float64, requires_grad=True)
+        x = solve(v, P.TotalGeneralizedVariation((-3, -2, -1), w))
+        x.abs().square().sum().backward()
+        return x.detach(), v.grad, w.grad
+
+    got = run(lambda v, prior: mr.pridu(normal, v, prior, iters=5000, tol=1e-7))
+    want = run(lambda v, prior: mr.admm(normal, v, prior, iters=600, rho=0.1))
+    for a, c, bound in zip(got, want, (1e-4, 2e-3, 2e-3), strict=True):
+        assert rel(a, c) < bound
+
+
 def test_where_a_field_comes_back_from_another_order():
     a = P.TotalGeneralizedVariation((0, 1, 2), 1.0)
     order = (2, 0, 1)
@@ -205,7 +222,6 @@ def test_what_cannot_take_it_says_so():
     prior = P.TotalGeneralizedVariation((-2, -1), 0.1)
     for run in (
         lambda: mr.fista(normal, b, prior, step=0.5),
-        lambda: mr.pridu(normal, b, prior),
         lambda: mr.admm(normal, b, prior, abstol=1e-3),
         lambda: P.TotalGeneralizedVariation(0, 0.1, alpha=(1.0, 0.0)),
     ):

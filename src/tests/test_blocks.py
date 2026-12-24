@@ -82,6 +82,14 @@ def blocks(A, learned, device):
         ),
         "pridu": lambda: mr.PRIDUBlock(P.TotalVariation(tv, w(0.1))),
         "pridu, several": lambda: mr.PRIDUBlock(several),
+        "pridu, tgv": lambda: mr.PRIDUBlock(
+            [
+                P.L1(w(0.1)),
+                P.TotalGeneralizedVariation(tv, w(0.1)),
+                P.TotalVariation(tv, w(0.1)),
+                P.TotalGeneralizedVariation(-1, w(0.1), alpha=(0.5, 1.0)),
+            ]
+        ),
         "relaxed": lambda: Relaxed(P.L1(w(0.3)), 0.2, 0.8),
     }
 
@@ -572,7 +580,14 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
     names += (
         []
         if wide
-        else ["admm, tgv", "admm, tgv, tv", "admm", "admm, several", "pridu, several"]
+        else [
+            "admm, tgv",
+            "admm, tgv, tv",
+            "admm",
+            "admm, several",
+            "pridu, several",
+            "pridu, tgv",
+        ]
     )
     for name in names:
         block = blocks(None, True, "cpu")[name]().requires_grad_()
