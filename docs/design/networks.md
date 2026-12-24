@@ -459,24 +459,31 @@ data hold (about 1.5 of them belong to the loss of the benchmark):
   600 GB/s, against 470 ms in the network. A transform needs its whole axis, so patches
   cannot follow it slab by slab without waiting for the last one.
 
-On an A40, from "before" (ce0cb5a) to "now" (4d5e8fd), one run each. The peak is that of
-the step above what it starts from; the start holds the operator, `b`, the image and the
-network, and is smaller for the Cartesian cases through other work merged in between:
+On an A40, "before" (ce0cb5a) and "now" (4d5e8fd; 69352cb for 256^3 Cartesian), one run
+each. The peak is that of the whole card: operator, `b`, image, network and step.
 
-| rank 4, 6 coils | a step, s | start, MiB | peak of the step, MiB |
-|---|---|---|---|
-| 192^3, Cartesian | 6.6, 6.6 | 2680, 2032 | 1398, 1382 |
-| 192^3, radial | 14.2, 13.7 | 2744, 2744 | 2303, 2042 |
-| 32x432x496, Cartesian | 6.6, 6.6 | 2608, 1978 | 1408, 1408 |
-| the same with 8 GB | 6.6, 6.6 | 1978, 1978 | 1410, 1419 |
-| 256^3, Cartesian | 14.0, 14.0 | 6224, 4688 | 3174, 2666 |
-| 256^3, radial | 26.8, 27.3 | 6378, 6378 | 4702, 4392 |
-| the same with 8 GB | 44.0, 44.3 | 2157, 1890 | 4818, 4573 |
+| rank 4, 6 coils | a step, s | peak, MiB |
+|---|---|---|
+| 192^3, Cartesian | 6.6, 6.6 | 4078, 3414 |
+| 192^3, radial | 14.2, 13.7 | 5047, 4786 |
+| 32x432x496, Cartesian | 6.6, 6.6 | 4016, 3386 |
+| the same with 8 GB | 6.6, 6.6 | 3388, 3397 |
+| 256^3, Cartesian | 14.0, 15.4 | 9398, 7168 |
+| the same with 8 GB | out of memory, 15.4 | -, 7168 |
+| 256^3, radial | 26.8, 27.3 | 11080, 10770 |
+| the same with 8 GB | 44.0, 44.3 | 6975, 6463 |
 
-So the solves hold one image less (two for 192^3 radial), and the step's peak falls
-by up to 500 MiB, until the denoiser's own memory is the highest.
-On a card the images kept for the gradient wait in host memory already, which is why
-less is left to save than on the CPU.
+- What a step takes from the last one is worth one image in the solves, two for 192^3
+  radial. On a card the images kept for the gradient wait in host memory already, which
+  is why less is left to save than on the CPU, and in some cases the denoiser's own
+  memory is the peak. The larger gains of the Cartesian cases come from how the
+  operator is built, whose temporary arrays left the card's pool in pieces.
+- At 256^3 Cartesian the subspace normal was made from the mask written out for every
+  sample, 3 GiB with 48 frames; now from one sample a readout, so it fits in 8 GB.
+- That step takes 15.4 s in place of 14.0, all of it in the denoiser. "auto" batches
+  use memory only up to the peak the program has had already, and that peak is
+  gone (the likely reason; not traced). Fixed batches of 1, 2, 4 and 8 patches: 42.7,
+  28.7, 19.2 and 15.2 s.
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.
