@@ -667,7 +667,8 @@ def model_catalog() -> list[mr.LinearOperator]:
         ops.append(mr.RealPart((2,) * rank, 1))
         if rank < 5:
             real = mr.RealPart((2,) * rank, 1, c(*(2,) * (rank - 1)))
-            ops += [real, real.H]
+            # The last: the projection onto images of one phase (mr.pocs).
+            ops += [real, real.H, real @ real.H]
     for ndim in (2, 3):
         space = (2,) * ndim
         J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)

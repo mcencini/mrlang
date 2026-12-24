@@ -242,3 +242,28 @@ def test_when_the_maps_are_copied():
     assert _cost.scattered(1, 5 * G, 8 * G, False)  # no room
     assert _cost.scattered(4, G // 2, 8 * G, False)  # lost beside the rest
     assert _cost.scattered(1, G // 2, 8 * G, True)  # once for all the products
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_a_known_phase_goes_into_the_maps_of_that_order(
+    axis, rank, storage, monkeypatch
+):
+    E, _ = _problem(rank, axis, storage)
+    g = torch.Generator().manual_seed(4)
+    maps = E._factors()[-1].weights.clone()
+    phase = torch.polar(torch.ones(16, 18, 20), torch.randn(16, 18, 20, generator=g))
+    R = E @ mr.RealImage(phase, E.ishape)
+    b = R.H(R(torch.randn(R.ishape, generator=g) + 0j))
+    limit = 1e-5 if storage is None else 5e-3  # maps rounded once more
+    left, turned = _both(monkeypatch, lambda: mr.cg(R.N, b, lam=0.1, iters=8))
+    _close(left, turned, limit)
+    assert not turned.imag.any()
+    # The start may have an imaginary part, which a real step leaves alone.
+    x0 = torch.randn(R.ishape, dtype=torch.complex64, generator=g)
+    solve = lambda: mr.cg(R.N, b, lam=0.1, x0=x0, iters=8)  # noqa: E731
+    _close(*_both(monkeypatch, solve), limit)
+    prior = P.TotalVariation((-2, -1), 1e-2)
+    _close(*_both(monkeypatch, lambda: mr.admm(R.N, b, prior, iters=3)), limit)
+    assert torch.equal(maps, E._factors()[-1].weights)

@@ -143,6 +143,33 @@ A prior's random shifts are left out, as there is no fixed point with them.
 
 A `mr.Batch` of scans is solved one scan after another, each to its own fixed point.
 
+## Partial Fourier
+
+The mask of the encoding says which lines were taken. What stands in for the others
+is a constraint on the image, and there are three ways to give it.
+
+- **In the encoding.** `mr.Sense(..., phase=p)`, or any encoding `@ mr.RealImage(p)`,
+  has a real image as its unknown, and `p` as the known phase. Every solver and prior
+  works on it. In a whole solve the phase goes into the solver's copy of the maps
+  (`_layout.py`), so a step costs about 7 % more than without it.
+- **As projections.** `mr.pocs(A.N, b, projections)` goes round the projections and
+  the data, as BART's `pocs` does. `P @ P.H` with `P = mr.RealImage(p)` is the
+  projection for a known phase, and a prior is one through its proximal step.
+  `mr.POCSBlock` is one sweep, for networks. With maps of unit root sum of squares
+  this is POCSENSE, without ever holding the coils' k-space: consistency with the
+  data is `x - A^H A x + b` in the image.
+- **As a filter.** `mrlang.tools.homodyne` weights k-space once, on images that are
+  already unfolded. `mrlang.tools.partial_fourier_phase` gives the phase that the
+  other two need, from the lines acquired on both sides of the centre.
+
+BART's robust consistency, which lets noisy samples move, is left out.
+
+Samples taken on the gradient's ramps are not a constraint. `mr.RampResampling` is a
+linear operator along the readout, from bartorch's `RampResampling`: applied to the
+data it gives samples on the grid, and with the two sets of positions exchanged it is
+the encoding of the samples as they were taken. Lines read in opposite directions
+have their own positions, hence an operator each.
+
 ## The native module
 
 `runtime/solvers.h` has the loops, and `runtime/common/passes.h` the vector passes
