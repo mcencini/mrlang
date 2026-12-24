@@ -352,6 +352,8 @@ class _Problem:
     small matrices (``_Reduced``)."""
 
     def __init__(self, F: NonlinearOperator, y: torch.Tensor) -> None:
+        if hasattr(F, "_within"):  # the data as the operator's own, if smaller
+            F, y = F._within(y)
         self.E, self.inner, self.y, self._b = None, F, y, None
         self.framed = None
         if _Reduced.serves(F, y):

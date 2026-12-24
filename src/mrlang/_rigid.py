@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import weakref
 from collections.abc import Sequence
 
 import torch
@@ -27,6 +28,7 @@ from ._coils import (
 from ._linop import _DERIVED, FFT, LinearOperator
 from ._nlop import NonlinearOperator
 from ._sampled import Sampled
+from ._stream import available
 from ._torchop import TorchOp
 
 #: The axis of ``(x, y, z)`` each shear moves the grid along, in the order they
@@ -741,6 +743,23 @@ class _ShotLines(LinearOperator):
                 found[s] = torch.tensor(got)
         return found
 
+    def _there_and_back(self, image, dimage, rates, out, only=None) -> torch.Tensor:
+        """``_by_poses`` of ``_along_poses``, a shot at a time from its lines to
+        its lines: no samples, and a posed volume less than one after the other.
+        ``dimage`` None: the poses alone.  ``only``: of this shot."""
+        found = torch.zeros(len(self.shots), 5, 3, dtype=torch.float64)
+        moved, change = self._volume(image), self._volume(image)
+        for s, t in enumerate(self.shots):
+            if t["row"].numel() and only in (None, s):
+                if dimage is None:
+                    change.zero_()
+                work, load = [moved, change], [image, dimage]
+                self._pass(s, TANGENT, work, load=load, rates=rates[s])
+                self._through(s, NORMAL, change)
+                got = self._pass(s, GRADIENT, work, add=[None, out])
+                found[s] = torch.tensor(got)
+        return found
+
     def _along_poses(self, x, dx, rates) -> torch.Tensor:
         """``A dx + dA x``, or for the adjoint ``A^H dx + dA^H x``."""
         out = torch.zeros(self.oshape, dtype=torch.complex64, device=x.device)
@@ -1060,9 +1079,9 @@ class ShotSense:
             maps = coils_of(maps, self.grid)
         return Sense(maps, traj=traj, weights=weights, stack=False)
 
-    def joint(self, rotations=None, shifts=None, unit=None) -> JointPoses:
+    def joint(self, rotations=None, shifts=None, unit=None, hold=None) -> JointPoses:
         """The encoding with image and poses as unknowns: :class:`JointPoses`."""
-        return JointPoses(self, rotations, shifts, unit)
+        return JointPoses(self, rotations, shifts, unit, hold)
 
     def __repr__(self) -> str:
         return (
@@ -1081,6 +1100,137 @@ def _turning(w: torch.Tensor) -> torch.Tensor:
     )
 
 
+class _Columns:
+    """What ``J.N`` makes of every number of a pose: ``image``, a volume each, as
+    real numbers ``(numbers, 2 voxels)``, and ``poses``, the small matrix between
+    them.  Of a fit's derivatives one has them at a time."""
+
+    #: Making them costs about six normals and halves those that follow.
+    WORTH = 12
+    #: The part of the memory free that they may take unasked.
+    SHARE = 8
+
+    def __init__(self, hold: bool | None) -> None:
+        self.hold = hold
+        self.image = self.poses = self.owner = None
+        self.calls = self.before = 0
+
+    def wanted(self, owner, size: int, device) -> bool:
+        """Counts a normal of ``owner``: whether it is to go by the columns.  A
+        derivative does once it was used often enough, or the one before was."""
+        if self.owner is None or self.owner() is not owner:
+            self.before, self.calls = self.calls, 0
+            self.owner, self.poses = weakref.ref(owner, self._drop), None
+        self.calls += 1
+        if self.poses is not None or self.hold is not None:
+            return self.poses is not None or self.hold
+        if max(self.before, self.calls - 1) < self.WORTH:
+            return False
+        return self.image is not None or size <= available(device) // self.SHARE
+
+    def _drop(self, owner) -> None:
+        if self.owner is owner:
+            self.image = self.poses = None
+
+
+class _PoseJacobian(LinearOperator):
+    """The derivative of a posed image's lines by the image and by six numbers for
+    every shot but the first, one vector as in ``JointPoses``.  ``by``: every
+    shot's shears by its six numbers, ``(shots - 1, 5, 3, 6)``.
+
+    The normal is ``[[A^H A, B], [B^H, C]]``, with a column of ``B`` for every
+    number of a pose.  By passes it takes two volumes a shot and a bit more than
+    twice the time of ``A^H A``; with ``B`` held (:class:`_Columns`), ``A^H A`` and
+    two products with a small matrix."""
+
+    _native = True
+    toeplitz = True  # J^H J in a product is ``N``: no lines
+
+    def __init__(self, lines: _ShotLines, image, by, columns: _Columns) -> None:
+        self.lines, self.image, self.by = lines, image, by
+        self.columns = columns
+        self.ishape = (image.numel() + 6 * by.shape[0],)
+        self.oshape = lines.oshape
+        self.adjoint = self.normal = False
+
+    @property
+    def _label(self) -> str:
+        return ("normal, " if self.normal else "") + "two volumes, a shot at a time"
+
+    def _name(self) -> str:
+        what = ".N" if self.normal else ".H" if self.adjoint else ""
+        return "Jacobian of image and poses" + what
+
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
+
+    def _normal(self) -> LinearOperator:
+        if self.adjoint:
+            return self._squared()
+        new = _PoseJacobian(self.lines, self.image, self.by, self.columns)
+        new.normal, new.oshape = True, self.ishape
+        return new
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        size, x = self.image.numel(), x.contiguous()
+        if self.normal and self.by.shape[0]:
+            room = 8 * size * 6 * self.by.shape[0]
+            if self.columns.wanted(self, room, x.device):
+                return self._by_columns(x)
+        if not self.adjoint:
+            dimage = x[:size].reshape(self.image.shape)
+            rates = x[size:].real.to("cpu", torch.float64).reshape(-1, 1, 1, 6)
+            still = torch.zeros(1, 5, 3, dtype=torch.float64)
+            rates = torch.cat([still, (self.by * rates).sum(-1)]).tolist()
+            if not self.normal:
+                return self.lines._along_poses(self.image, dimage, rates)
+        out = torch.zeros(
+            size + 6 * self.by.shape[0], dtype=torch.complex64, device=x.device
+        )
+        into = out[:size].view(self.image.shape)
+        if self.normal:
+            found = self.lines._there_and_back(self.image, dimage, rates, into)
+        else:
+            found = self.lines._by_poses(self.image, x, into)
+        found = (self.by * found[1:, ..., None]).sum((1, 2))
+        out[size:] = found.reshape(-1).to(out)
+        return out
+
+    def _by_columns(self, x: torch.Tensor) -> torch.Tensor:
+        size, held = self.image.numel(), self.columns
+        if held.poses is None:
+            self._make_columns()
+        out = torch.empty_like(x)
+        dimage = x[:size].view(self.image.shape)
+        self.lines.N._apply_native(dimage, out[:size].view(self.image.shape))
+        # The numbers of a pose are real: real products, with half the work.
+        step = x[size:].real.contiguous()
+        real = torch.view_as_real(out[:size]).view(-1)
+        real.addmv_(held.image.mT, step)
+        back = held.image @ torch.view_as_real(x[:size]).reshape(-1)
+        out[size:] = back.addmv_(held.poses, step).to(out)
+        return out
+
+    def _make_columns(self) -> None:
+        size, held, count = self.image.numel(), self.columns, 6 * self.by.shape[0]
+        if held.image is None:
+            held.image = torch.empty(count, 2 * size, device=self.image.device)
+        held.image.zero_()
+        poses = torch.zeros(count, count, dtype=torch.float64)
+        for i in range(count):
+            shot, number = divmod(i, 6)
+            rates = torch.zeros(len(self.lines.shots), 5, 3, dtype=torch.float64)
+            rates[shot + 1] = self.by[shot, ..., number]
+            into = torch.view_as_complex(held.image[i].view(-1, 2))
+            found = self.lines._there_and_back(
+                *(self.image, None, rates.tolist(), into.view(self.image.shape)),
+                only=shot + 1,
+            )
+            mine = (self.by[shot] * found[shot + 1, ..., None]).sum((0, 1))
+            poses[i, 6 * shot : 6 * shot + 6] = mine
+        held.poses = ((poses + poses.mT) / 2).to(held.image)
+
+
 class JointPoses(NonlinearOperator):
     """Samples of an image and of the poses it is seen in, both unknown.
 
@@ -1092,10 +1242,15 @@ class JointPoses(NonlinearOperator):
     the grid by a voxel, so that steps in the image and in the poses compare.
 
     ``mr.gauss_newton(E.joint(), y, x0)`` fits both.
+
+    ``hold``: whether the normal of the derivative keeps six volumes for every
+    shot but the first, which halves its time.  By default where the solves are
+    long enough and the volumes fit an eighth of the memory free, or of the
+    budget.  The result is the same.
     """
 
-    def __init__(self, encoding: ShotSense, rotations, shifts, unit) -> None:
-        self.encoding = encoding
+    def __init__(self, encoding: ShotSense, rotations, shifts, unit, hold=None) -> None:
+        self.encoding, self._columns = encoding, _Columns(hold)
         self.rotations, self.shifts = _poses(encoding.shots, rotations, shifts)
         if unit is None:
             length = min(encoding.voxel_size)
@@ -1127,6 +1282,13 @@ class JointPoses(NonlinearOperator):
         turn = self.rotations @ _turning(steps[:, :3] * self.unit[0])
         return turn, self.shifts + steps[:, 3:] * self.unit[1]
 
+    def _within(self, y: torch.Tensor):
+        """The same fit by what the data are in front of the transform along the
+        lines, which keeps all distances: the lines alone, not the grid."""
+        if self.encoding.coil_frame != "scanner":
+            return self, y
+        return _JointLines(self), self.encoding._from_lines().H(y)
+
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         image, *poses = self.split(x.detach())
         return self.encoding.posed(*poses)(image)
@@ -1138,7 +1300,9 @@ class JointPoses(NonlinearOperator):
         x = x.detach()
         image, *poses = self.split(x)
         if self.encoding.coil_frame == "scanner":
-            return self._by_passes(image, poses, x[self.size :].real)
+            seen, J = self._by_passes(image, x[self.size :].real)
+            rest = self.encoding._from_lines()
+            return rest(seen), rest @ J
         A = self.encoding.posed(*poses)
         at, size, encoding = x[self.size :].real, self.size, self.encoding
         both = self._poses
@@ -1160,10 +1324,10 @@ class JointPoses(NonlinearOperator):
 
         return A(image), self._jacobian(forward, adjoint, self.oshape)
 
-    def _by_passes(self, image: torch.Tensor, poses, steps: torch.Tensor):
-        """The derivative by the lines alone, in front of the transform along
-        them, which cancels in ``J.N``."""
-        encoding, size = self.encoding, self.size
+    def _by_passes(self, image: torch.Tensor, steps: torch.Tensor):
+        """The lines and their derivative, in front of the transform along them,
+        which cancels in ``J.N``."""
+        encoding = self.encoding
         steps = steps.to("cpu", torch.float64)
 
         def passes(steps):
@@ -1176,27 +1340,10 @@ class JointPoses(NonlinearOperator):
             one = torch.zeros(encoding.shots - 1, 6, dtype=torch.float64)
             one[:, i] = 1
             by.append(_jvp(passes, (steps,), (one.reshape(-1),))[1:])
-        by = torch.stack(by, -1)
         lines = encoding._still._posed(passes(steps), None)
-        still = torch.zeros(1, 5, 3, dtype=torch.float64)
-
-        def forward(d):
-            dimage = d[:size].reshape(image.shape).contiguous()
-            rates = d[size:].real.to("cpu", torch.float64).reshape(-1, 1, 1, 6)
-            rates = torch.cat([still, (by * rates).sum(-1)])
-            return lines._along_poses(image, dimage, rates.tolist())
-
-        def adjoint(y):
-            out = torch.zeros(self.ishape, dtype=torch.complex64, device=y.device)
-            y = y.contiguous()
-            found = lines._by_poses(image, y, out[:size].view(image.shape))
-            found = (by * found[1:, ..., None]).sum((1, 2))
-            out[size:] = found.reshape(-1).to(out)
-            return out
-
-        J = self._jacobian(forward, adjoint, lines.oshape)
-        rest = encoding._from_lines()
-        return (rest @ lines)(image), rest @ J
+        return lines(image), _PoseJacobian(
+            lines, image, torch.stack(by, -1), self._columns
+        )
 
     def _jacobian(self, forward, adjoint, oshape) -> LinearOperator:
         name = "Jacobian of image and poses"
@@ -1204,6 +1351,33 @@ class JointPoses(NonlinearOperator):
 
     def __repr__(self) -> str:
         return f"JointPoses({self.encoding!r})"
+
+
+class _JointLines(NonlinearOperator):
+    """``JointPoses`` onto the lines of all shots, still positions along them."""
+
+    def __init__(self, whole: JointPoses) -> None:
+        self.whole, self.ishape = whole, whole.ishape
+        encoding = whole.encoding
+        self.oshape = encoding._still._posed(
+            shear_passes(
+                *(whole.rotations, whole.shifts), encoding.grid, encoding.voxel_size
+            ),
+            None,
+        ).oshape
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        encoding, (image, *poses) = self.whole.encoding, self.whole.split(x.detach())
+        passes = shear_passes(*poses, encoding.grid, encoding.voxel_size)
+        return encoding._still._posed(passes, None)(image)
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        return self._evaluate_and_linearize(x)[1]
+
+    def _evaluate_and_linearize(self, x: torch.Tensor):
+        x, size = x.detach(), self.whole.size
+        image = x[:size].reshape(self.whole.encoding.ishape)
+        return self.whole._by_passes(image, x[size:].real)
 
 
 def _jvp(function, at, tangents):

@@ -319,7 +319,12 @@ def test_image_and_poses_fitted_together(device):
     seen = J(a)
     loose = 1e-5 * float(seen.norm() * b.norm())
     assert abs(inner(b, seen) - inner(J.H(b), a)) < loose
+    assert rel(J.N(a), J.H(seen)) < 1e-5
+    held = E.joint(hold=True)
+    assert rel(held.linearize(x0).N(a), J.N(a)) < 1e-5
     x = mr.gauss_newton(F, y, x0, iters=12, cg_iters=30)
+    assert F._columns.before == 30 and held._columns.image is None
+    assert rel(mr.gauss_newton(held, y, x0, iters=12, cg_iters=30), x) < 1e-3
     image, found, moves = F.split(x)
     assert (found - turns).abs().max() < 2e-3
     assert (moves - shifts).abs().max() < 2e-2

@@ -66,6 +66,23 @@ determine both: in a small simulation (5 coils, a sixth of the lines) the data w
 and the poses were wrong. With three fifths of the lines, random, the image came back to
 5e-5. Check on your own sampling.
 
+What a solve holds and does, in `mr.gauss_newton`:
+
+- The data as the acquired lines in front of the transform along x, which is unitary: no
+  grid of samples per coil.
+- The normal operator of the derivative goes a shot at a time from the image to the image,
+  with two volumes and no samples, at a bit more than twice the time of the one with known
+  poses.
+- Its part by the poses is six columns, volumes, for every shot but the first. Held, they
+  leave the normal of known poses and two products with a small matrix: about half the time
+  an iteration. Making them costs about six iterations. So they are made where solves take
+  12 iterations or more and the volumes fit an eighth of the free memory (or budget);
+  `E.joint(hold=True)` and `hold=False` decide by hand. The normal is the same to 1e-6.
+
+Tried and left out: the derivative by the poses through the gradient of the image, which
+would need one volume a shot in place of two. It is 0.6 % (smooth image) to 2.3 % (sharp
+edges) off, and Gauss-Newton stopped at three times the misfit of the exact one.
+
 ## Measured
 
 32 x 432 x 496, 3 shots, Ry 4, Rz 2, partial Fourier 0.75 (col32 of pulserver-experiments),
