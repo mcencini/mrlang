@@ -9,7 +9,7 @@
 #ifndef MRLANG_COMMON_TEAM_H
 #define MRLANG_COMMON_TEAM_H
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(MRLANG_CARD_ON_HOST) // the tests'
 
 #define MRLANG_TEAM __device__
 

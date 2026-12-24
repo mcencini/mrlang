@@ -229,6 +229,27 @@ at a time: in shared memory on a card, several lines per vector register on the 
 It takes any size, with BART's edges, and works in the array of the coefficients.
 Milliseconds for the transform on four CPU cores, three levels of `dau2`: 2.1 for
 8 x 256 x 256 (10.4 with the generated kernel of `mr.Wavelet`), 8.5 for 128^3 (69).
+
+On a card a pass along each axis reads and writes the whole volume, twelve times for
+the finest level there and back, and the shifts and the threshold add six more. So a
+level along two or three axes is one pass there (`k_split`, `k_join` in
+`runtime/cuda/wavelet.cu`): a thread block takes a tile in the last two axes, walks
+along the first with the planes that the filter reaches in shared memory, and writes
+the bands shrunk. It goes from the solver's image to the array of the coefficients,
+which are both there already, so it takes no more memory. Milliseconds on an A40, a
+step of FISTA with nothing but the prior (`bench/wavelet_step.py`; the same with 8 GB
+free):
+
+| `dau2`, all levels | a pass an axis | a pass a level | peak, both |
+|---|---|---|---|
+| 4 x 256^3 | 128.6 | 17.1 | 1604 MiB |
+| 4 x 256^3, joint over the four | 129.4 | 20.1 | 1604 |
+| 128^3 | 7.5 | 0.9 | 52 |
+| 8 x 512^2 | 2.8 | 0.8 | 48 |
+
+In ADMM at 4 x 256^3, what an iteration takes beside its linear solve went from 103.6
+to 24.5 ms; the normal operator with 6 coils takes 104.
+
 With BART's edges there are more coefficients than entries, so shrinking them is not
 exactly a proximal step; `edges="periodic"` is.
 
