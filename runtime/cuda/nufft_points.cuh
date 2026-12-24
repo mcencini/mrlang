@@ -12,8 +12,8 @@
 // nobody else did (ATOMS.CAST.SPIN in the code for an A40, for 64-bit integers
 // as well).  They do have one for 32-bit integers, so a value is held as two
 // fixed-point numbers.  The scale is the block's own: no sum can exceed that of its
-// samples' magnitudes, which is taken as 2^30.  An addition is then rounded to
-// 1e-9 of that sum, where single precision has 6e-8 of the number itself; for
+// samples' magnitudes, which is taken as 2.1e9.  An addition is then rounded to
+// 5e-10 of that sum, where single precision has 6e-8 of the number itself; for
 // tolerances below `kFixedFrom` cuFINUFFT's own kernels are used (nufft_sense.cu).
 //
 // The weights are applied to a sample where it is read or written, so there is
@@ -127,7 +127,7 @@ template <int dim, int w>
 __global__ void k_spread(Points p, const cx *weights, const cx *samples,
                          cx *grid) {
   extern __shared__ int block[]; // real and imaginary parts in turn
-  __shared__ float whole; // the magnitudes of the block's samples, added up
+  __shared__ float whole[2]; // the magnitudes of the block's samples, added up
 
   constexpr int half = (w + 1) / 2; // the bin's margin, as cuFINUFFT rounds it
   const int which = blockIdx.x % p.blocks, t = blockIdx.x / p.blocks;
@@ -149,7 +149,7 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
   for (int i = threadIdx.x; i < cells; i += blockDim.x)
     block[2 * i] = block[2 * i + 1] = 0;
   if (threadIdx.x == 0)
-    whole = 0.f;
+    whole[0] = whole[1] = 0.f;
   __syncthreads();
 
   samples += t * p.count;
@@ -164,19 +164,21 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
     return v;
   };
 
-  float mine = 0.f;
+  float mine[2] = {0.f, 0.f};
   for (int i = threadIdx.x; i < count; i += blockDim.x) {
     const cx v = sample(read(p.order + first + i));
-    // Not the larger of the two: a comparison would lose a NaN.
-    mine += fabsf(v.x) + fabsf(v.y);
+    mine[0] += fabsf(v.x), mine[1] += fabsf(v.y);
   }
-  atomicAdd(&whole, mine);
+  atomicAdd(&whole[0], mine[0]);
+  atomicAdd(&whole[1], mine[1]);
   __syncthreads();
 
-  // The kernel is 1 at most.  What is not finite stays so: 0 times infinity.
-  // A sum too small for its inverse is held at the scale there still is.
-  constexpr float most = 1073741824.f; // 2^30
-  const float sum = whole < 1e-28f ? 1e-28f : whole;
+  // The kernel is 1 at most, or some thousandths more as a polynomial of few
+  // coefficients, hence not all of the 31 bits.  A sum too small for its inverse
+  // is held at the scale there still is.
+  constexpr float most = 2.1e9f;
+  const float larger = whole[0] > whole[1] ? whole[0] : whole[1];
+  const float sum = larger < 1e-28f ? 1e-28f : larger;
   const float to = most / sum, back = sum / most;
 
   for (int i = threadIdx.x; i < count; i += blockDim.x) {
@@ -200,7 +202,8 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
   }
   __syncthreads();
 
-  const bool lost = !(whole < INFINITY); // infinite, or not a number
+  const float all = whole[0] + whole[1];
+  const bool lost = !(all < INFINITY); // infinite, or not a number
   for (int i = threadIdx.x; i < cells; i += blockDim.x) {
     const int re = block[2 * i], im = block[2 * i + 1];
     if (re == 0 && im == 0 && !lost)
@@ -215,8 +218,8 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
     }
     if (at >= p.grid) // the last bin may reach beyond the grid's end
       continue;
-    atomicAdd(&grid[at].x, lost ? whole - whole : re * back);
-    atomicAdd(&grid[at].y, lost ? whole - whole : im * back);
+    atomicAdd(&grid[at].x, lost ? all - all : re * back);
+    atomicAdd(&grid[at].y, lost ? all - all : im * back);
   }
 }
 

@@ -306,6 +306,19 @@ def test_fixed_point_loses_nothing_beside_the_tolerance(lib):
     assert off(spread(lib, plan, samples), exact.ravel()) < 3e-6
 
 
+def test_no_sum_leaves_the_integers(lib):
+    """Every sample of a block at one place, all of one sign and equal phase."""
+    for tolerance in (0.1, 0.02, 1e-3):  # widths from 2
+        for sigma in (1.25, 2.0):
+            k = np.zeros((3, 1024)) + 1e-9
+            plan = Plan((12, 9, 14), k, sigma, tolerance, per=1024)
+            for v in (1.0, -1.0, 1j, -1 - 1j):
+                samples = np.full(1024, v, np.complex64)
+                grid = spread(lib, plan, samples) / v
+                top = grid[np.abs(grid).argmax()]
+                assert abs(top.imag) < 1e-3 and 1 < top.real < 1035
+
+
 def test_scale_of_the_samples_does_not_matter(lib):
     rng = np.random.default_rng(3)
     plan = Plan((18, 13), positions(rng, 2))
