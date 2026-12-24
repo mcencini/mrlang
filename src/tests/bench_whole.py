@@ -124,9 +124,8 @@ def normal(N, x, meter) -> None:
     torch.cuda.synchronize()
     took = (time.perf_counter() - start) / 5
     high, _ = meter.cut()
-    print(
-        f"the normal alone: {1e3 * took:.0f} ms, {high - held:.0f} MiB beside {held:.0f}"
-    )
+    beside = f"{high - held:.0f} MiB beside {held:.0f}"
+    print(f"the normal alone: {1e3 * took:.0f} ms, {beside}")
 
 
 def summary(N, meter) -> None:
@@ -156,6 +155,9 @@ def main() -> None:
     if "schedule" in given:
         asked_for(given["schedule"])
     meter = Meter()
+    if CARD:  # not in any other number here
+        ours = meter.base - (0 if rest is None else rest.numel() / MIB)
+        print(f"CUDA's own memory: {ours:.0f} MiB")
     N, b, x = encoding()
     torch.manual_seed(0)
     net = mr.nets.UNet(2 * rank).to(device)
