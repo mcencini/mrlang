@@ -31,6 +31,14 @@ def _device(request):
         yield
 
 
+def bartorchs(module, *names):
+    """A module of bartorch, where it has these: older ones do not."""
+    found = pytest.importorskip(f"bartorch.{module}")
+    if missing := [name for name in names if not hasattr(found, name)]:
+        pytest.skip(f"this bartorch has no {module}.{missing[0]}")
+    return found
+
+
 def ramps(samples, n):
     taken = 0.5 * torch.sin(torch.linspace(-1.4, 1.38, samples, dtype=torch.float64))
     return taken, (torch.arange(n, dtype=torch.float64) - n // 2) / n
@@ -55,7 +63,7 @@ def test_resampling_and_its_adjoint_and_normal(n, samples, delay):
 
 @pytest.mark.parametrize("n", [32, 31])
 def test_resampling_is_bartorchs(n):
-    linop = pytest.importorskip("bartorch.linop")
+    linop = bartorchs("linop", "RampResampling")
     taken, grid = ramps(70, n)
     R = mr.RampResampling(taken, grid, n, delay=0.4)
     theirs = linop.RampResampling(taken, grid, n, delay=0.4)
@@ -74,6 +82,14 @@ def test_resampling_the_other_way_is_the_transform_at_the_samples(n):
     close((S @ F)(image), want)
     R = mr.RampResampling(taken, grid, n, (4, 70))
     close(F.H(R(want)), image, 1e-4)
+
+
+def test_the_matrix_is_made_on_the_host_whatever_the_default_device():
+    taken, grid = (p.cpu() for p in ramps(48, 32))
+    want = mr.RampResampling(taken, grid, 32, delay=0.7).matrix
+    with torch.device("meta"):  # computes nothing: whatever lands there is seen
+        R = mr.RampResampling(taken, grid, 32, delay=0.7)
+    assert torch.equal(R.matrix, want)
 
 
 def test_the_real_and_the_complex_matrix_say_the_same(monkeypatch):
@@ -238,7 +254,7 @@ def test_the_sweeps_of_pocs_are_the_projections():
 
 
 def test_pocs_is_bartorchs():
-    apps = pytest.importorskip("bartorch.apps")
+    apps = bartorchs("apps", "PartialFourier")  # as old as method=
     _, mask, phase = problem()
     whole = mask.expand(phase.shape) > 0
     A = mr.Sampling(mask, phase.shape) @ mr.FFT(phase.shape, axes=(0, 1, 2))
@@ -332,7 +348,7 @@ def partial(shape, axis, high, kept=0.75):
 @pytest.mark.parametrize("axis", [-2, -1])
 @pytest.mark.parametrize("high", [False, True])
 def test_homodyne_and_the_phase_are_bartorchs(shape, axis, high):
-    apps = pytest.importorskip("bartorch.apps")
+    apps = bartorchs("apps", "PartialFourier")
     _, mask, image = partial(shape, axis, high)
     whole = tools.homodyne(image, mask)
     assert not whole.imag.any()

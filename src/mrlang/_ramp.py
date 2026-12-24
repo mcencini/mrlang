@@ -32,9 +32,16 @@ def _delayed(k: torch.Tensor, samples: float) -> torch.Tensor:
     """The trajectory at ``i - samples``, linear between its points."""
     if samples == 0.0:
         return k
-    index = torch.arange(k.shape[0], dtype=torch.float64) - samples
+    index = torch.arange(k.shape[0], dtype=k.dtype, device=k.device) - samples
     below = torch.clamp(torch.floor(index), 0, k.shape[0] - 2).to(torch.long)
     return k[below] + (k[below + 1] - k[below]) * (index - below)
+
+
+def _tensor(positions) -> torch.Tensor:
+    """As it is; ``as_tensor`` would take it to PyTorch's default device."""
+    if isinstance(positions, torch.Tensor):
+        return positions
+    return torch.as_tensor(positions, device="cpu")
 
 
 def ramp_matrix(
@@ -54,7 +61,7 @@ def ramp_matrix(
     symmetric set the matrix equals its conjugate, wherever the samples are.
     """
     taken, wanted = (
-        torch.as_tensor(p).detach().cpu().reshape(-1).to(torch.float64)
+        _tensor(p).detach().cpu().reshape(-1).to(torch.float64)
         for p in (sample_positions, target_positions)
     )
     support = int(support)
@@ -63,7 +70,7 @@ def ramp_matrix(
     if support < 1:
         raise ValueError(f"support must be positive, got {support}")
     taken = _delayed(taken, float(delay))
-    grid = torch.arange(support, dtype=torch.float64) - (support - 1) / 2
+    grid = torch.arange(support, dtype=torch.float64, device="cpu") - (support - 1) / 2
 
     def seen(k):
         angle = -2 * math.pi * torch.outer(k, grid)
@@ -71,7 +78,7 @@ def ramp_matrix(
 
     E = seen(taken)
     ridge = regularization * taken.shape[0]
-    normal = E.mH @ E + ridge * torch.eye(support, dtype=E.dtype)
+    normal = E.mH @ E + ridge * torch.eye(support, dtype=E.dtype, device=E.device)
     W = (seen(wanted) @ torch.linalg.solve(normal, E.mH)).real
     offset = 0.5 * (1 - support % 2)
     left, right = (
@@ -151,7 +158,7 @@ class RampResampling(LinearOperator):
             raise ValueError(
                 f"{W.shape[1]} sample positions do not go with data of shape {shape}"
             )
-        device = torch.as_tensor(sample_positions).device
+        device = _tensor(sample_positions).device
         phases = [left, right] if int(support) % 2 == 0 else []
         phases = [p.to(device, torch.complex64) for p in phases] or [None, None]
         self._set(shape, W.to(device, torch.float32), *phases)
