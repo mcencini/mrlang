@@ -87,10 +87,17 @@ def test_what_is_left_to_the_steps_along_one_axis(step):
     )
 
 
-@pytest.mark.parametrize("edges", ["mirror", "periodic"])
-def test_single_transforms(step, edges, monkeypatch):
+@pytest.mark.parametrize(
+    "shape, axes, edges",
+    [
+        ((2, 40, 32, 24), (1, 2, 3), "mirror"),
+        ((2, 40, 32, 24), (1, 2, 3), "periodic"),
+        ((3, 101, 75), (1, 2), "mirror"),  # gaps inside the finest low band
+    ],
+)
+def test_single_transforms(step, shape, axes, edges, monkeypatch):
     """What ``AnyWavelet`` hands to the card, for all four of its maps."""
-    W = AnyWavelet((2, 40, 32, 24), (1, 2, 3), edges=edges)
+    W = AnyWavelet(shape, axes, edges=edges)
     x = torch.randn(W.ishape, dtype=torch.complex64)
     c = torch.randn(W.oshape, dtype=torch.complex64)
     kept = x.clone(), c.clone()
@@ -106,7 +113,9 @@ def test_single_transforms(step, edges, monkeypatch):
             return ran[-1]
 
         library = types.SimpleNamespace(mrlang_cuda_wavelet_levels=call)
-        room = None if op.adjoint else torch.empty(2 * 32**3, dtype=torch.complex64)
+        room = (
+            None if op.adjoint else torch.empty(2 * W(x).numel(), dtype=torch.complex64)
+        )
         with monkeypatch.context() as m:
             m.setattr(_wavelet, "wavelet_library", lambda kind: library)
             m.setattr(_wavelet, "_card", lambda t: True)

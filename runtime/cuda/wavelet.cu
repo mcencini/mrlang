@@ -309,12 +309,16 @@ __global__ void k_join(const cx *bands, cx *image, Level l, Bank bank, int mode,
   }
 }
 
-/// A corner of one array into another, or in place, shrunk by t.
-__global__ void k_corner(const cx *in, cx *out, Level l, float t, int64_t count) {
+/// A corner of one array into another, or in place, shrunk by t.  `Move` leaves zeros
+/// behind: the bands that come there have gaps between them.
+template <bool Move> __global__ void k_corner(cx *in, cx *out, Level l, float t, int64_t count) {
   for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
     const Place at(l, b);
     for (int x = threadIdx.x; x < l.n[2]; x += blockDim.x) {
-      const cx value = in[at.image + x * l.from[2]];
+      cx &from = in[at.image + x * l.from[2]];
+      const cx value = from;
+      if (Move)
+        from = cx{0.f, 0.f};
       out[at.band + x * l.into[2]] = t > 0 ? shrunk(value, t) : value;
     }
   }
@@ -378,7 +382,8 @@ void dense(int rank, const int64_t *extent, int64_t *stride) {
   }
 }
 
-void corner(const cx *in, cx *out, int rank, const int64_t *extent, const int64_t *from,
+template <bool Move = false>
+void corner(cx *in, cx *out, int rank, const int64_t *extent, const int64_t *from,
             const int64_t *into, float t, cudaStream_t stream) {
   Level l{};
   int64_t count = 1;
@@ -392,7 +397,7 @@ void corner(const cx *in, cx *out, int rank, const int64_t *extent, const int64_
     l.band[l.others++] = into[k];
     count *= extent[k];
   }
-  k_corner<<<blocks(count), 128, 0, stream>>>(in, out, l, t, count);
+  k_corner<Move><<<blocks(count), 128, 0, stream>>>(in, out, l, t, count);
 }
 
 } // namespace
@@ -509,7 +514,7 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
         dense(rank, extent, own);
         strides = own;
         if (!back)
-          corner(c, work, rank, extent, inside, own, 0, stream);
+          corner<true>(c, work, rank, extent, inside, own, 0, stream);
       }
       Level l;
       const int axes = axes_at(first[k]);
