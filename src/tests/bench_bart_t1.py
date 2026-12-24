@@ -10,11 +10,12 @@ steps.  Data: ``IR-FLASH.cfl`` and ``.hdr`` from zenodo.org/records/4060287
 mrlang solves BART's problem: all 51 images, each with its own encoding.  With
 a number of ``coefficients`` it solves another one, in which the images are
 combinations of that many: a choice of the user's, not made anywhere else.
-One program per run::
+One program per run; ``time`` it with ``once`` for what a command such as
+BART's takes, start-up and files included::
 
     python bench_bart_t1.py FOLDER prepare
     python bench_bart_t1.py FOLDER bart [cpu|cuda]
-    python bench_bart_t1.py FOLDER mrlang [cpu|cuda] [coefficients] [8G]
+    python bench_bart_t1.py FOLDER mrlang [cpu|cuda] [coefficients] [8G] [once]
     python bench_bart_t1.py FOLDER compare [coefficients]
 """
 
@@ -208,10 +209,13 @@ def called(size: int | None) -> str:
     return "every image" if size is None else f"{size} coefficients"
 
 
-def run_mrlang(device: str, size: int | None, budget: str | None) -> None:
+def run_mrlang(
+    device: str, size: int | None, budget: str | None, once: bool = False
+) -> None:
     y, k, t = load(device)
     spatial = (386, 384)  # what BART finds for this trajectory
-    for name in ("first", "second") if device == "cuda" else ("only",):
+    twice = device == "cuda" and not once
+    for name in ("first", "second") if twice else ("only",):
         if device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         start = time.time()
@@ -265,6 +269,6 @@ if __name__ == "__main__":
         run_bart(device)
     elif what == "mrlang":
         budget = next((r for r in rest if r.endswith("G")), None)
-        run_mrlang(device, *(numbers or [None]), budget)
+        run_mrlang(device, *(numbers or [None]), budget, "once" in rest)
     else:
         compare(*(numbers or [None]))
