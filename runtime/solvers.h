@@ -305,6 +305,8 @@ enum ProxKind : int32_t {
   PROX_LOW_RANK = 4,
   PROX_WAVELET = 5, // soft thresholding of a transform, on a shifted grid
   PROX_TANGENT = 6, // the derivative of PROX_SOFT, at a point
+  PROX_ABOVE = 7,   // z is real, and at least `weight`
+  PROX_LIST = 8,    // `count` steps one after the other, each on a part of z
 };
 
 constexpr int MAX_RANK = 8;
@@ -330,6 +332,8 @@ struct Prox {
   int32_t block, coefficients; // the buffer for those of PROX_WAVELET; for
                                // PROX_LOW_RANK one like z if its blocks overlap, else -1
   void *point;                 // PROX_TANGENT: where the derivative is taken
+  Prox *each;                  // PROX_LIST: none of them PROX_HOST
+  int64_t from;                // in such a list, the first entry of its part
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -348,10 +352,23 @@ struct Hooks {
 template <class V>
 int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, int64_t turn,
          const Hooks &hooks) {
+  if (g.kind == PROX_LIST) {
+    int used = 0;
+    for (int64_t j = 0; j < g.count; ++j)
+      used += g.each[j].coefficients >= 0;
+    for (int64_t j = 0; j < g.count; ++j) {
+      const bool shares = used > 1 && g.each[j].coefficients >= 0;
+      if (shares) // they lie otherwise there than those of the step before
+        v.flush();
+      if (int bad = prox(v, buffers, g.each[j], index, z, step, turn, hooks))
+        return bad;
+    }
+    return 0;
+  }
   const double t = g.weight * step;
   const int64_t *shift =
       g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : nullptr;
-  void *a = buffers[z];
+  void *a = static_cast<cx *>(buffers[z]) + g.from;
   switch (g.kind) {
   case PROX_HOST:
     v.flush();
@@ -368,6 +385,9 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     return 0;
   case PROX_CLAMP:
     v.clamp(a, g.size);
+    return 0;
+  case PROX_ABOVE:
+    v.above(a, g.weight, g.size);
     return 0;
   case PROX_TANGENT:
     if (t > 0)

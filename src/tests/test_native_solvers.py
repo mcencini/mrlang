@@ -915,3 +915,41 @@ def test_cg_with_the_sum_in_the_operators_last_store(lam, sized, monkeypatch):
     got = _native.cg(normal, b, lam, b / 2, 7, 0.0, 1)
     assert asked == [False] + 7 * [True]  # the first is the start's residual
     assert (got - want).norm() < 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+def test_a_prior_made_of_others_is_a_list_of_steps(solver):
+    """Maps under wavelets and a bound, coils under nothing: what BART's moba
+    solves in every Newton step, without Python in the loop."""
+    from mrlang import _native
+
+    g = torch.Generator().manual_seed(6)
+    shape = (5, 24, 20)
+
+    class Called(mr.priors.Parts):  # a subclass is called back
+        pass
+
+    def prior(host: bool):
+        P = mr.priors
+        wavelet = P.Wavelet((-2, -1), 0.2, joint_axes=0, randshift=False)
+        bounds = P.Parts((1, P.RealAbove(0.1)), (1, P.NonNegative()), (1, None))
+        lines = P.Wavelet((-1,), 0.1, joint_axes=(), randshift=False)
+        kind = Called if host else P.Parts
+        return kind((3, P.Successive(wavelet, bounds)), (1, lines), (1, None))
+
+    b = torch.randn(shape, dtype=torch.complex64, generator=g)
+    N = mr.Diagonal(torch.rand(shape, generator=g) + 0.5)
+
+    def solve(p):
+        if solver == "fista":
+            return mr.fista(N, b, p, iters=9, step=0.5, x0=0.1 * b)
+        return mr.admm(N, b, [p], iters=9, cg_iters=3, x0=0.1 * b)
+
+    with torch.no_grad():
+        want, got = solve(prior(True)), solve(prior(False))
+    assert (got - want).norm() < 2e-6 * want.norm()
+    assert float(got[0].real.min()) >= 0.1 or solver == "admm"
+    assert "stays in C++" in _native.describe(N, [prior(False)], b)
+    assert "calls Python" in _native.describe(N, [prior(True)], b)
+    called = mr.priors.Parts((3, mr.priors.Normalized(mr.priors.L1(0.1))), (2, None))
+    assert "calls Python" in _native.describe(N, [called], b)

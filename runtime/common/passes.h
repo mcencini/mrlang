@@ -319,6 +319,17 @@ struct Clamp {
   }
 };
 
+/// z is real, and at least `least`.
+struct Above {
+  static constexpr int In = 0, Out = 0;
+  cx *z;
+  real least;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const real a = z[i].x;
+    z[i] = {a < least ? least : a, real(0)};
+  }
+};
+
 /// <s, a - 2 b>;  r = b - a.  For a = N s that is the misfit but for |y|^2,
 /// and what the adjoint of the derivative is applied to.  r may be a.
 struct Misfit {
@@ -497,6 +508,7 @@ public:
     run(Absorb{{c(u), c(z), c(g), real(of_u), real(of_z), real(of_g)}}, n);
   }
   void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
+  void above(void *z, double least, int64_t n) { run(Above{c(z), real(least)}, n); }
   template <class W> void norm_of(W w, int slot, int64_t n) {
     run(NormOf<W>{w}, n, {}, {slot});
   }

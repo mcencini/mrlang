@@ -558,6 +558,8 @@ class Prox(ctypes.Structure):
         ("block", ctypes.c_int32),
         ("coefficients", ctypes.c_int32),
         ("point", ctypes.c_void_p),
+        ("each", ctypes.c_void_p),
+        ("begin", ctypes.c_int64),
     ]
 
 
@@ -569,7 +571,32 @@ class Prox(ctypes.Structure):
     PROX_LOW_RANK,
     PROX_WAVELET,
     PROX_TANGENT,
-) = range(7)
+    PROX_ABOVE,
+    PROX_LIST,
+) = range(9)
+
+
+def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
+    """A prior made of others as a list of steps: the first entry, the shape
+    and the prior of each.  None for one that is not."""
+    from . import priors as P
+
+    shape = tuple(shape)
+    if type(prior) is P.Successive:
+        found = [(0, shape, p) for p in prior.priors]
+    elif type(prior) is P.Parts and sum(n for n, _ in prior.parts) == shape[0]:
+        found, at, each = [], 0, math.prod(shape[1:])
+        for n, p in prior.parts:
+            if p is not None:
+                found.append((at * each, (n, *shape[1:]), p))
+            at += n
+    else:
+        return None
+    flat = []
+    for at, part, p in found:
+        for more, inside, q in pieces(p, part) or [(0, part, p)]:
+            flat.append((at + more, inside, q))
+    return flat
 
 
 class ProxStep:
@@ -608,6 +635,12 @@ class ProxStep:
             c.kind = PROX_SCALE
         elif kind is P.NonNegative:
             c.kind = PROX_CLAMP
+        elif kind is P.RealAbove:
+            c.kind, c.weight = PROX_ABOVE, prior.minimum
+            return
+        elif found := pieces(prior, self.shape):
+            self._list(found, pool, turns, skip, coefficients)
+            return
         elif kind in (P.LocallyLowRank, P.Wavelet) and pool.dtype != torch.complex64:
             self.why = "its module computes in single precision"
         elif kind is P.LocallyLowRank:
@@ -622,6 +655,25 @@ class ProxStep:
     @property
     def native(self) -> bool:
         return self.c.kind != PROX_HOST
+
+    def _list(self, found, pool, turns, skip, room) -> None:
+        """Steps of their own, all in C++ or none of them."""
+        steps = [
+            ProxStep(
+                p, shape, pool, turns, skip, room if coefficients(p, shape) else -1
+            )
+            for _, shape, p in found
+        ]
+        self.why = "; ".join(dict.fromkeys(s.why for s in steps if s.why))
+        if self.why:
+            return
+        self.steps = steps  # what their structures point to
+        self.each = (Prox * len(steps))(*(s.c for s in steps))
+        for c, (at, _, _) in zip(self.each, found, strict=True):
+            c.begin = at
+        self.c.kind, self.c.count = PROX_LIST, len(steps)
+        self.c.each = ctypes.addressof(self.each)
+        self.c.coefficients = room
 
     def _soft(self, kind: int, joint, shape=None) -> None:
         found = layout(shape or self.shape, joint)
@@ -996,6 +1048,9 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
 
     if type(prior) is P.LocallyLowRank and prior.overlapping:
         return tuple(shape)
+    found = [coefficients(p, s) for _, s, p in pieces(prior, shape) or ()]
+    if any(found):  # one after the other in the same memory
+        return (max(math.prod(f) for f in found if f),)
     return prior.wavelet(shape).oshape if type(prior) is P.Wavelet else None
 
 
@@ -1181,7 +1236,8 @@ def movable(priors, G, balance, x0, precond, like) -> tuple[list, list[int]]:
         if j not in single and (g is None or x0 is None)
     ]
     for j, (g, p) in each:
-        called = isinstance(p, P.LocallyLowRank | P.Wavelet)
+        inside = pieces(p, like.shape) or [(0, None, p)]
+        called = any(isinstance(q, P.LocallyLowRank | P.Wavelet) for *_, q in inside)
         if j in single or (g is None and not called):
             found.append(("z", j))
     if all(g is None or j in single for j, g in enumerate(G)):
