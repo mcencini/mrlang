@@ -325,6 +325,46 @@ public:
     return rho;
   }
 
+  /// Makes this a list that runs again and again: output i of one turn is what the
+  /// next reads as the input `state[i]`.  `tested`: until they move no more.
+  void repeat(const std::vector<int> &state, bool tested) {
+    const int count = int(cells.size());
+    std::vector<int> after(count, NONE); // where the memory of a place is needed next
+    from.assign(count, NONE);
+    for (std::size_t i = 0; i < state.size(); ++i) {
+      const int to = cell[state[i]], at = cell[outputs[i]];
+      if (cells[to] != cells[at])
+        throw std::invalid_argument("an array changes its shape from turn to turn");
+      from[to] = at;
+      after[at] = to;
+      if (tested)
+        moved.push_back({at, to, entries(cells[at])});
+    }
+    // A place whose array moved on gets the one that was free at the end of the row.
+    for (int k = 0; k < count; ++k) {
+      if (from[k] != NONE)
+        continue;
+      int at = k;
+      while (after[at] != NONE)
+        at = after[at];
+      from[k] = at;
+    }
+  }
+  /// The next run has `count` turns with these values of the scalars, the last of
+  /// which are repeated.
+  void turns(std::vector<std::vector<double>> each, int64_t count, double still) {
+    if (each.empty() || count < 1)
+      throw std::invalid_argument("no turns");
+    values = std::move(each);
+    set(values[0]);
+    layer.turns = count;
+    layer.next = [](void *list, int64_t turn) { static_cast<Compiled *>(list)->next(turn + 1); };
+    layer.context = this;
+    layer.still = still;
+    layer.moved = moved.data();
+    layer.moved_count = int64_t(moved.size());
+  }
+
   /// The gradients of the learned scalars, after a run.
   const std::vector<double> &gradients() {
     std::fill(gradient.begin(), gradient.end(), 0.0);
@@ -336,7 +376,18 @@ public:
 
 private:
   std::vector<double> numbers, gradient;
-  int identities = 0; // of the linear system
+  int identities = 0;    // of the linear system
+  std::vector<int> from; // of a repeated list, by place: whose memory it has next
+  std::vector<Moved> moved;
+  std::vector<std::vector<double>> values;
+
+  void next(int64_t turn) {
+    if (turn < int64_t(values.size()))
+      set(values[turn]);
+    std::vector<void *> old(layer.buffers, layer.buffers + from.size());
+    for (std::size_t k = 0; k < from.size(); ++k)
+      layer.buffers[k] = old[from[k]];
+  }
 
   int extra(int like) {
     shapes.push_back(Shape(shapes[like]));
@@ -634,6 +685,39 @@ public:
       made.push_back(v);
     }
     return new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats, 0);
+  }
+
+  /// The step again and again: output i is the input `state[i]` of the next one.
+  /// It writes into the memory of these, but not if it is `tested` whether they
+  /// still move.
+  Compiled *repeated(const std::vector<int> &state, bool tested) const {
+    Nodes all = nodes;
+    std::vector<Shape> sizes = shapes;
+    std::vector<int> made = outputs;
+    Flags lent(inputs.size());
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+      lent[i] = !tested && std::count(state.begin(), state.end(), inputs[i]);
+    for (std::size_t i = 0; i < made.size(); ++i) {
+      // Each has an array of its own to hand on: not what comes in from outside in
+      // every turn, nor what an output before this one is.
+      const int v = made[i];
+      const bool outside =
+          std::count(inputs.begin(), inputs.end(), v) && !std::count(state.begin(), state.end(), v);
+      if (!outside && !std::count(made.begin(), made.begin() + i, v))
+        continue;
+      made[i] = int(sizes.size());
+      sizes.push_back(Shape(sizes[v]));
+      all.push_back(sum(made[i], {{{}, v}}));
+    }
+    auto *list =
+        new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats, 0);
+    try {
+      list->repeat(state, tested);
+    } catch (...) {
+      delete list;
+      throw;
+    }
+    return list;
   }
 
   /// What the transpose reads, for the inputs that `needs` a gradient.

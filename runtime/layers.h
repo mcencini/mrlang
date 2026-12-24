@@ -168,6 +168,28 @@ template <class V> int64_t layer(V &v, Layer &f) {
   return 0;
 }
 
+/// Runs the list as often as it says.
+template <class V> int64_t layers(V &v, Layer &f) {
+  if (!f.turns)
+    return layer(v, f);
+  bool still = false;
+  for (f.done = 0; f.done < f.turns && !still; ++f.done) {
+    if (layer(v, f))
+      return -1;
+    if (f.still > 0) {
+      v.clear(S0, 3);
+      for (int64_t k = 0; k < f.moved_count; ++k)
+        v.measure(f.buffers[f.moved[k].now], f.buffers[f.moved[k].before], f.moved[k].size);
+      double s[3]; // |new - old|^2, |new|^2, |old|^2
+      v.read(S0, 3, s);
+      still = s[0] <= f.still * f.still * s[1];
+    }
+    v.flush(); // what waits has the arrays' addresses, but not `next` their places
+    f.next(f.context, f.done);
+  }
+  return 0;
+}
+
 } // namespace mrlang_solvers
 
 #endif

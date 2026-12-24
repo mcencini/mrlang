@@ -418,7 +418,9 @@ class Native:
             terms = [(c, self.materialize(v)) for c, v in terms]
             start = self.materialize(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
-        e, at = e.detach() if e.requires_grad else e, self._in(b)
+        if isinstance(e, torch.Tensor) and e.requires_grad:
+            e = e.detach()
+        at = self._in(b)
         x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
         left = self._made(self.step.resume(self._in(e), at), b.shape)
         return x, self.sum((1.0, left), *((_less(c), v) for c, v in terms))
@@ -439,6 +441,30 @@ class Native:
             self._run([w for r in self.pending if (w := r()) is not None])
         return v.tensor
 
+    def _plan(self, outputs, learned) -> Plan:
+        """The plan of what was described: one there is, or a new one."""
+        constant = self.known.get(id(self.like), -1)
+        normal, plans = self._normal, self.plans
+        if self.shared is not None and all(_lasting(w, normal) for w in self.whats):
+            normal, plans = self.shared
+        key = (
+            (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
+            constant,
+            self.step.key(),
+            tuple(self.marks),
+            tuple(outputs),
+            tuple(learned),
+        )
+        plan = plans.get(key)
+        if plan is None:
+            whats = [normal if w is self._normal else w for w in self.whats]
+            how = tuple(outputs), tuple(learned), constant
+            plan = Plan(normal, self.step, whats, *how, self.like)
+            while len(plans) >= PLANS:
+                plans.pop(next(iter(plans)))
+            plans[key] = plan
+        return plan
+
     def _run(self, wanted: list[Value]) -> None:
         if not wanted:
             return
@@ -453,26 +479,7 @@ class Native:
             pairs = zip(self.scalars, learned, strict=True)
             given = _stacked([s for s, on in pairs if on])
         values = _numbers(self.scalars)
-        constant = self.known.get(id(self.like), -1)
-        normal, plans = self._normal, self.plans
-        if self.shared is not None and all(_lasting(w, normal) for w in self.whats):
-            normal, plans = self.shared
-        key = (
-            (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
-            constant,
-            self.step.key(),
-            tuple(self.marks),
-            tuple(unique),
-            tuple(learned),
-        )
-        plan = plans.get(key)
-        if plan is None:
-            whats = [normal if w is self._normal else w for w in self.whats]
-            how = tuple(unique), tuple(learned), constant
-            plan = Plan(normal, self.step, whats, *how, self.like)
-            while len(plans) >= PLANS:
-                plans.pop(next(iter(plans)))
-            plans[key] = plan
+        plan = self._plan(unique, learned)
         needs = tuple(torch.is_grad_enabled() and t.requires_grad for t in self.inputs)
         spent = tuple(id(t) in self.spent and alone(t) for t in self.inputs)
         self.gone |= {id(t) for t, on in zip(self.inputs, spent, strict=True) if on}
@@ -485,6 +492,33 @@ class Native:
         for v in wanted:
             v.tensor = found[v.at]
         self._begin()
+
+
+class Interrupted(Exception):
+    """A step that PyTorch has to run a part of."""
+
+
+class Turn(Native):
+    """Collects one step of many that run one after another in C++: the arrays that
+    a step hands to the next are ``Value``s here."""
+
+    def __init__(self, normal, like: torch.Tensor, plans: dict, shapes) -> None:
+        super().__init__(normal, like, plans)
+        arrays = [self.step.array(tuple(s)) for s in shapes]
+        self.state = [Value(s, at=k) for s, k in zip(shapes, arrays, strict=True)]
+        self.first = len(arrays)
+
+    def _run(self, wanted) -> None:
+        raise Interrupted
+
+    def materialize(self, v):
+        raise Interrupted
+
+    def described(self, made) -> tuple:
+        """The plan of the step that ends with the arrays ``made``, and the values of
+        its scalars."""
+        outputs = [v.at if isinstance(v, Value) else self._in(v) for v in made]
+        return self._plan(outputs, [False] * len(self.scalars)), _numbers(self.scalars)
 
 
 def _shared(normal, like):
@@ -718,6 +752,7 @@ class Plan:
         self.none = (False,) * len(step.finish(outputs, learned, constant))
         self._forward: dict = {}
         self._backward: dict = {}
+        self._repeated: dict = {}
 
     def _describe(self, at: int, what):
         """The facts the list needs of an operator, a layout or a linear system.
@@ -752,6 +787,17 @@ class Plan:
         made = self._forward[saved, spent].run(values, inputs)
         return made[: self.outputs], made[self.outputs :]
 
+    def repeat(self, state, constants, values, count: int, still: float = 0.0):
+        """The arrays ``state`` after ``count`` steps, each from what the last one
+        made, and how many it took until they moved by less than ``still`` of their
+        norm.  Their memory is used.  ``values`` are the scalars of every step, the
+        last ones for all that follow.  None where the memory is short."""
+        tested = still > 0
+        if tested not in self._repeated:
+            made = self.step.repeated(tuple(range(len(state))), tested)
+            self._repeated[tested] = Compiled(self, made)
+        return self._repeated[tested].repeat(state, constants, values, count, still)
+
     def backward(self, needs, given, values, saved, grads, spent=(), fresh=False):
         """The gradients of the learned scalars and of the inputs.  ``fresh``:
         ``saved`` are copies that nobody else reads."""
@@ -766,6 +812,16 @@ class Plan:
 
 class _Cells(_native.Pool):
     """The arrays of a list, which have memory only while it runs."""
+
+    moves = 0  # so many of them change places as it runs
+
+    def at(self, i: int) -> torch.Tensor:
+        if i < self.moves:
+            where = self._pointers[i]
+            for b in self.buffers[: self.moves]:
+                if b.data_ptr() == where:
+                    return b
+        return self.buffers[i]
 
     def __init__(self, shapes, dtype, device) -> None:
         super().__init__(
@@ -852,22 +908,15 @@ class Compiled:
         with self._one:
             return self._run(values, list(inputs))
 
-    def _run(self, values, inputs):
-        rho, linear, pool = self.list.set(values), self.linear, self.pool
+    def _set(self, values) -> None:
+        rho, linear = self.list.set(values), self.linear
         if linear is not None and linear.precond is not None:
             linear.precond.set(rho, rho * linear.identities)
-        empty, waited = pool.buffers, set()
-        if self.idle:
-            sizes = [math.prod(self.cells[self.inputs[k]]) for k in self.idle]
-            sizes = [size / max(self.like.numel(), 1) for size in sizes]
-            count = _stream.apart(self.like, self.vectors, self.device, sizes)
-            waited = set(self.idle[:count])
-        for k in waited:
-            host = _native._room(self.like, self.device, inputs[k].shape, apart=True)
-            host.copy_(inputs[k], non_blocking=True)
-            inputs[k].untyped_storage().resize_(0)
-            inputs[k] = host
-        given = dict(zip(self.inputs, inputs, strict=True))
+
+    @contextlib.contextmanager
+    def _arrays(self, given: dict):
+        """Within, every array has its memory: that ``given`` for some places."""
+        pool, empty = self.pool, self.pool.buffers
         # Only an operator that Python starts asks what memory there is.
         if all(p.native for p in self._programs.values()):
             room = contextlib.nullcontext()
@@ -885,20 +934,55 @@ class Compiled:
             try:
                 for i, b in enumerate(pool.buffers):
                     pool._pointers[i] = b.data_ptr()
-                _native._launch("layer", pool, self.layer)
-                made = [
-                    pool.buffers[at] if k < 0 else inputs[k] for at, k in self.outputs
-                ]
-                if waited:
-                    _native._settle(self.device)
-                    pool.buffers = []  # the vectors go before results come back
-                    made = [t.to(self.device) for t in made]
-                results = {at for at, _ in self.outputs}
-                for k in self.spent:  # what no result took
-                    if k not in waited and self.inputs[k] not in results:
-                        inputs[k].untyped_storage().resize_(0)
+                yield
             finally:
                 pool.buffers, pool.error = empty, None
+
+    def repeat(self, state, constants, values, count, still):
+        """See ``Plan.repeat``."""
+        sizes = [math.prod(self.cells[self.inputs[k]]) for k in self.idle]
+        sizes = [size / max(self.like.numel(), 1) for size in sizes]
+        if sizes and _stream.apart(self.like, self.vectors, self.device, sizes):
+            return None
+        with self._one:
+            self._set(values[0])
+            self.list.turns(tuple(values), count, still)
+            given = dict(zip(self.inputs, (*state, *constants), strict=True))
+            pool = self.pool
+            with self._arrays(given):
+                pool.moves = len(self.cells)
+                try:
+                    _native._launch("layer", pool, self.layer)
+                    made = [pool.at(i) for i in self.inputs[: len(state)]]
+                finally:
+                    pool.moves = 0
+            return made, self.list.done()
+
+    def _run(self, values, inputs):
+        self._set(values)
+        pool, waited = self.pool, set()
+        if self.idle:
+            sizes = [math.prod(self.cells[self.inputs[k]]) for k in self.idle]
+            sizes = [size / max(self.like.numel(), 1) for size in sizes]
+            count = _stream.apart(self.like, self.vectors, self.device, sizes)
+            waited = set(self.idle[:count])
+        for k in waited:
+            host = _native._room(self.like, self.device, inputs[k].shape, apart=True)
+            host.copy_(inputs[k], non_blocking=True)
+            inputs[k].untyped_storage().resize_(0)
+            inputs[k] = host
+        given = dict(zip(self.inputs, inputs, strict=True))
+        with self._arrays(given):
+            _native._launch("layer", pool, self.layer)
+            made = [pool.buffers[at] if k < 0 else inputs[k] for at, k in self.outputs]
+            if waited:
+                _native._settle(self.device)
+                pool.buffers = []  # the vectors go before results come back
+                made = [t.to(self.device) for t in made]
+            results = {at for at, _ in self.outputs}
+            for k in self.spent:  # what no result took
+                if k not in waited and self.inputs[k] not in results:
+                    inputs[k].untyped_storage().resize_(0)
         return made
 
 

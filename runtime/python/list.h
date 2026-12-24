@@ -249,6 +249,13 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
       .release();
 }
 
+/// The step repeated: output i is input `state[i]` of the next one.
+PyObject *step_repeated(Step &step, std::vector<int> state, bool tested) {
+  if (!known(step, state) || !sized("outputs", state.size(), step.outputs.size()))
+    return nullptr;
+  return holder(compiled_type, step.repeated(state, tested)).release();
+}
+
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
 /// which output that is or -1)
 PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool fresh) {
@@ -298,6 +305,8 @@ PyMethodDef step_methods[] = {
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
+    python<step_repeated>("repeated", "repeated(state, tested): the step again and again, whose "
+                                      "outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
     python<step_passes>("passes", "passes(keep, values): the operations, to look at"),
@@ -366,6 +375,14 @@ PyObject *compiled_bind(Compiled &list, std::vector<Address> programs, Address s
 PyObject *compiled_set(Compiled &list, std::vector<double> values) {
   return PyErr_Occurred() ? nullptr : object(list.set(values));
 }
+PyObject *compiled_turns(Compiled &list, std::vector<std::vector<double>> values, int64_t count,
+                         double still) {
+  if (PyErr_Occurred())
+    return nullptr;
+  list.turns(std::move(values), count, still);
+  return none();
+}
+PyObject *compiled_done(const Compiled &list) { return object(list.layer.done); }
 PyObject *compiled_gradients(Compiled &list) { return object(list.gradients()); }
 
 PyMethodDef compiled_methods[] = {
@@ -377,6 +394,9 @@ PyMethodDef compiled_methods[] = {
     python<compiled_bind>("bind", "bind(programs, system, buffers): what it runs with, by address; "
                                   "the address of the list (runtime/layers.h)"),
     python<compiled_set>("set", "set(values): the scalars; the solve's rho"),
+    python<compiled_turns>("turns", "turns(values, count, still): how often it runs, and with "
+                                    "which scalars, the last of them again and again"),
+    python<compiled_done>("done", "done(): how often it ran"),
     python<compiled_gradients>("gradients", "gradients(): the learned scalars', after a run"),
     {nullptr, nullptr, 0, nullptr}};
 
