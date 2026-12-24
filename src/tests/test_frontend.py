@@ -535,7 +535,7 @@ def test_bfloat16_storage_of_maps_and_mask_is_fused_and_close(device):
 
 def test_nufft_transfer_function_is_stored_real():
     traj = random_traj((16, 12), (200,), 5)
-    N = mr.NUFFT(traj, (16, 12)).N
+    N = mr.NUFFT(traj, (16, 12), toeplitz="sets").N
     assert len(N.terms) == 4  # one per frequency set, at the image's size
     for _, term in N.terms:
         function = [f for f in term.factors if type(f) is mr.Diagonal]
@@ -545,8 +545,13 @@ def test_nufft_transfer_function_is_stored_real():
         # The set's linear phase is a ramp per axis, not a volume.
         ramps = [f for f in term.factors if type(f).__name__ == "_Ramp"]
         assert sorted(f.weights.numel() for f in ramps) == [12, 16]
-    lean = mr.NUFFT(traj, (16, 12), storage=torch.bfloat16)
+    whole = mr.NUFFT(traj, (16, 12)).N  # every frequency at once, on the CPU
     x = torch.randn(16, 12, dtype=torch.complex64)
+    assert rel(whole(x), N(x)) < 1e-6
+    (function,) = (f for f in whole.factors if type(f) is mr.Diagonal)
+    assert function.weights.dtype == torch.float32
+    assert tuple(function.weights.shape) == (32, 24)
+    lean = mr.NUFFT(traj, (16, 12), storage=torch.bfloat16)
     assert rel(lean.N(x), N(x)) < 5e-3  # bfloat16 rounds at 2^-9
     assert "not in the kernel catalog" not in lean.N.plan()
     grid = mr.NUFFT(traj, (16, 12), toeplitz="grid")
@@ -1808,7 +1813,7 @@ def test_a_full_stack_is_2d_transforms_and_an_fft_along_z(device, z, weighted):
             if type(f).__name__ == "Diagonal"
         }
     # A function of the plane, not of the volume (doubled, on a card).
-    assert held <= {(12, 10), (24, 20)}
+    assert held <= {(12, 10), (24, 20)} and held
 
 
 def test_stacks_that_are_not_full_stay_3d():
@@ -1826,7 +1831,7 @@ def test_stacks_that_are_not_full_stay_3d():
             w[7] = 0.5
         E = mr.Sense(maps, traj=t, weights=w)
         assert "a stack" not in E.N.plan()
-        assert "4 frequency sets instead of 8" in E.N.plan()
+        assert "no doubling along it" in E.N.plan()
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -3117,7 +3122,10 @@ def test_simultaneous_slices_of_a_non_cartesian_scan(spatial, per_shot):
     assert rel(A.N(x), A.H(A(x))) < 1e-2
     for op in (A, A.H, A.N):
         assert "not in the kernel catalog" not in op.plan()
-    assert f"{2 ** len(spatial)} kernels" in A.N.plan()
+    assert "1 fused kernel" in A.N.plan()
+    B = mr.Sense(maps, traj=traj, weights=w, slice_phase=phase, toeplitz="sets")
+    assert f"{2 ** len(spatial)} kernels" in B.N.plan()
+    assert rel(A.N(x), B.N(x)) < 1e-5
     with pytest.raises(ValueError, match="phase per set along the samples"):
         mr.Sense(maps, traj=traj, slice_phase=phase[:, :3])
 
@@ -3613,9 +3621,6 @@ def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
     assert (got - sets).norm() / sets.norm() < 1e-5
     slow = E.H(E(x))
     assert (got - slow).norm() / slow.norm() < 5e-3
-    # 2-D keeps the sets there.
-    flat = mr.NUFFT(traj[:, 1:], shape[1:]).N
-    assert "zero-filled" not in flat.plan()
 
 
 def test_compiled_solver_over_the_cpu_line_kernels():

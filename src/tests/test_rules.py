@@ -182,7 +182,7 @@ def test_a_torch_operator_keeps_the_toeplitz_normal_between_its_sides():
     T = mr.TorchOp(lambda x: 2 * x, (n, n), (n, n))
     normal = _steps((E @ T).N)
     assert normal[0].startswith("TorchOp(") and normal[-1].startswith("TorchOp.H(")
-    assert len(normal) == 3 and "sum of 4 terms" in normal[1]  # the four sets
+    assert len(normal) == 3 and "ZeroFill" in normal[1]  # one convolution
     assert not any("NUFFT" in s for s in normal)  # no gridding: the function
 
 

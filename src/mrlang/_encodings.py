@@ -264,6 +264,9 @@ def items_normal(normals, coils, spatial, maps=None, storage=None):
     from ._nufft import _Ramp
 
     count = len(normals)
+    zero_filled = _side_by_side(normals, (coils, count), maps, storage)
+    if zero_filled is not None:
+        return zero_filled
     first = getattr(normals[0], "terms", None)
     if first is None or not getattr(normals[0], "_sets", False):
         return None
@@ -309,6 +312,32 @@ def items_normal(normals, coils, spatial, maps=None, storage=None):
         return total(terms)
     C = Coils(maps, (count, *spatial), storage=storage)
     return total([(a, C.H @ op @ C) for a, op in terms])
+
+
+def _side_by_side(normals, lead, maps, storage) -> LinearOperator | None:
+    """``items_normal`` where each of them is one convolution on the same
+    zero-filled grid; else None."""
+    functions = []
+    for N in normals:
+        factors = N._factors()
+        if [type(f) for f in factors] != [_Adjoint, _Adjoint, Diagonal, FFT, Pad]:
+            return None
+        functions.append(factors[2].weights)
+    (*_, F, Z), one = factors, functions[0]
+    if any(f.shape != one.shape or f.dtype != one.dtype for f in functions):
+        return None
+    ndim = one.dim()
+    kept = one.dtype if one.dtype == torch.bfloat16 else None
+    grid = (*lead, *one.shape)
+    middle = Diagonal(torch.stack(functions), grid, storage=kept)
+    middle._why = f"{len(normals)} items, each with its function, side by side"
+    Z = Pad((*lead, *Z.ishape[-ndim:]), grid, corner=True)
+    F = FFT(grid, axes=tuple(range(len(lead), len(grid))), centred=F.centered)
+    N = Z.H @ F.H @ middle @ F @ Z
+    if maps is None:
+        return N
+    C = Coils(maps, N.ishape[1:], storage=storage)
+    return C.H @ N @ C
 
 
 def series_normal(terms, coils: int) -> LinearOperator | None:
@@ -896,7 +925,8 @@ def _with_sets(
                 raise ValueError("a trajectory takes weights, not a mask")
             nufft.pop("stack", None)
             F = NUFFT(traj, full, weights=weights, basis=basis, **nufft)
-            F._sets_only = True  # no catalog form of the convolution here yet
+            # No catalog form of the convolution with coefficients here yet.
+            F._sets_only = basis is not None
             return F @ M
         if weights is not None or nufft:
             raise ValueError("weights and NUFFT options go with a trajectory")
@@ -926,7 +956,6 @@ def _with_sets(
             )
         C = Coils(by_coil, image, storage=storage)
         F = NUFFT(traj, C.oshape, weights=weights, basis=along, **nufft)
-        F._sets_only = True  # a phase per slice: no catalog form of the convolution yet
         return F @ C
     if weights is not None or nufft:
         raise ValueError("weights and NUFFT options go with a trajectory")

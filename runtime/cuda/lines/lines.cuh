@@ -1680,6 +1680,65 @@ bool pass_planes(cplx* B, unsigned P0, size_t n1, size_t n2, Length l0, Length l
 	return true;
 }
 
+/* The innermost axis with a matrix in the middle: a panel is some
+ * neighbouring rows of every coefficient, `apart` from one to the next. */
+template <class Op>
+bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, Length l, const Outer& outer, Op op, cudaStream_t)
+{
+	const unsigned P = l.P;
+	const size_t T = panel_of(P * count, rows);
+	const size_t S = T * P;
+	const unsigned filled = (nx < P) ? (unsigned)nx : P;
+	const unsigned half = outer.centred ? P / 2 : 0;
+
+	if (count > MRLANG_LINES_MOST)
+		return false;
+
+	over_threads((rows + T - 1) / T, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> buf(S * count);
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t r0 = u * T;
+			const size_t high = (rows - r0 < T) ? (rows - r0) : T;
+
+			for (unsigned b = 0; b < count; b++) {
+
+				cplx* lines = buf.data() + b * S;
+
+				for (size_t c = 0; c < high; c++) {
+
+					memcpy(lines + c * P, B + b * apart + (r0 + c) * nx, sizeof(cplx) * filled);
+					memset((void*)(lines + c * P + filled), 0, sizeof(cplx) * (P - filled));
+				}
+
+				transformed(lines, high, P, true);
+			}
+
+			for (size_t c = 0; c < high; c++) {
+
+				const size_t g0 = natural(outer, r0 + c) * P;
+
+				middle_run(op, buf.data() + c * P, S, count, g0 + half, 0, P - half);
+				middle_run(op, buf.data() + c * P, S, count, g0, P - half, P);
+			}
+
+			for (unsigned b = 0; b < count; b++) {
+
+				cplx* lines = buf.data() + b * S;
+
+				transformed(lines, high, P, false);
+
+				for (size_t c = 0; c < high; c++)
+					memcpy(B + b * apart + (r0 + c) * nx, lines + c * P, sizeof(cplx) * filled);
+			}
+		}
+	});
+
+	return true;
+}
+
 /* Not yet written for the host: the kernel answers that it does not take
  * the product, and the plain kernels run. */
 template <class Op>
@@ -1688,8 +1747,6 @@ bool pass_whole(size_t, Length, unsigned, Op, cudaStream_t) { return false; }
 template <class Op>
 bool pass_row(size_t, Length, Op, cudaStream_t, bool, unsigned) { return false; }
 
-template <class Op>
-bool pass_mixed(cplx*, size_t, size_t, unsigned, size_t, Length, const Outer&, Op, cudaStream_t) { return false; }
 
 #else /* the card's blocks, one after the other, as one thread: for tests */
 

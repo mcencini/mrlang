@@ -70,6 +70,17 @@ class Sweep {
     return v;
   }
 
+  /// Whether place k along `axis` is the same memory for both: two grids may
+  /// split as many entries in other ways.
+  static bool lies_alike(const Piece &p, const Piece &q, int axis) {
+    if (volume(p) != volume(q))
+      return true; // a corner of an array, walked with the strides of the whole
+    int64_t a = 1, b = 1;
+    for (int k = 0; k < axis; ++k)
+      a *= p.shape[k], b *= q.shape[k];
+    return a == b;
+  }
+
   /// A plain walk gets the grid of the nearest operation of as many entries.
   void name_grids() {
     for (std::size_t i = 0; i < list.size(); ++i) {
@@ -177,7 +188,8 @@ public:
         std::size_t j = i;
         Turned turned;
         while (j < list.size() && a < list[j].rank && (list[j].apart >> a & 1) &&
-               list[j].shape[a] == list[i].shape[a] && turned.agrees(list[j], a))
+               list[j].shape[a] == list[i].shape[a] && lies_alike(list[i], list[j], a) &&
+               turned.agrees(list[j], a))
           ++j;
         if (j > end)
           end = j, axis = a;

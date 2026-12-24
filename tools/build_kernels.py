@@ -387,7 +387,9 @@ def catalog() -> list[mr.LinearOperator]:
     for maps in (None, torch.bfloat16):
         for count in ((), (2,)):
             place, full = (2, *count, *small), (2, 2, *count, *small)
-            C = _layout._Placed(c(2, 2, *(1 for _ in count), *small), place, maps)
+            m = c(2, 2, *(1 for _ in count), *small)
+            m = m if maps is None else torch.view_as_real(m).to(maps)
+            C = _layout._Placed(m, place, maps is not None)
             F = mr.FFT(full, axes=(-2, -1))
             if not count:
                 ops.append(C.H @ F.H @ mr.Diagonal(r(*small), full) @ F @ C)
@@ -551,6 +553,25 @@ def catalog() -> list[mr.LinearOperator]:
                     for storage in (None, torch.bfloat16):
                         C = mr.Coils(c(2, *small), small, storage=storage)
                         ops.append(C.H @ N @ C)
+                    # Sets of maps, whose images each coil sees added up.
+                    M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
+                    ops.append(M.H @ N @ M)
+        # Items with a function each, side by side (_encodings._side_by_side).
+        full = (2, 2, *big)
+        Z = Pad((2, 2, *small), full, corner=True)
+        F = mr.FFT(full, axes=tuple(range(2, 2 + ndim)), centred=False)
+        for kept in (None, torch.bfloat16):
+            N = Z.H @ F.H @ mr.Diagonal(r(2, *big), full, storage=kept) @ F @ Z
+            ops.append(N)
+            for storage in (None, torch.bfloat16):
+                C = mr.Coils(c(2, *small), (2, *small), storage=storage)
+                ops.append(C.H @ N @ C)
+            if ndim == 2:  # every slice of a stack through one 2-D function
+                N = Z.H @ F.H @ mr.Diagonal(r(*big), full, storage=kept) @ F @ Z
+                ops.append(N)
+                for storage in (None, torch.bfloat16):
+                    C = mr.Coils(c(2, 2, *small), (2, *small), storage=storage)
+                    ops.append(C.H @ N @ C)
         # With a subspace basis: the packed matrix across coefficients.
         for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
             T = weights(3, *big)
@@ -568,6 +589,8 @@ def catalog() -> list[mr.LinearOperator]:
             Zc = Pad((2, 2, *small), full, corner=True)
             Fc = mr.FFT(full, axes=tuple(range(2, ndim + 2)), centred=False)
             Kc = mr.Mix(T, full, axis=1, storage=kept, packed=True)
+            # Several images without maps, as a preconditioner asks for.
+            ops.append(Zc.H @ Fc.H @ Kc @ Fc @ Zc)
             for storage in (None, torch.bfloat16):
                 C = mr.Coils(c(2, 1, *small), (2, *small), storage=storage)
                 ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)

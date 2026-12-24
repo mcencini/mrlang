@@ -121,6 +121,9 @@ inline int launch(const Step &s, const int64_t *args) {
 
 /// y = A x, between two numbered buffers.  Non-zero: a host step failed.
 template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
+  if (v.joins(A, x, y)) // put off, to run with the passes around it
+    return 0;
+  const auto alone = v.alone(); // its steps are in order, each complete
   auto named = [&](int32_t b) { return b == INPUT ? x : b == OUTPUT ? y : b; };
   for (int64_t i = 0; i < A.count; ++i) {
     Step &s = A.steps[i];
@@ -213,6 +216,9 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   int32_t rest;
   auto other = [&] { return rest < 0 ? nullptr : buffers[rest]; };
   const bool differences = K.grid && K.rho != 0;
+  // A product that has the places of the image apart runs in one trip with
+  // the update of its direction and the scalar behind it.
+  const auto trips = v.trips(*K.normal);
   if (started && started != READY) {
     if (started == APART)
       v.combine(false, 1.0, x, p, n); // p is free until the first direction
@@ -348,6 +354,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   void *a = buffers[z];
   switch (g.kind) {
   case PROX_HOST:
+    v.flush();
     return hooks.prox(hooks.context, index, z, step);
   case PROX_SOFT:
     if (t > 0) {
@@ -440,8 +447,7 @@ template <class V> int64_t fista(V &v, Fista &f) {
   double t = longer(1.0);
   // Between the products there is nothing but passes, unless the prior is the
   // host's: a backend may run them together, and the products with them.
-  const bool passes = f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK;
-  v.together(passes);
+  v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool look = f.tol > 0 && i % f.check == 0;
     // z -= step (N z - b), where N z need not be an array.
@@ -451,10 +457,8 @@ template <class V> int64_t fista(V &v, Fista &f) {
                                    static_cast<cx *>(b), real(f.steps[i])},
                            &Descend::g, f.n);
     if (!through) {
-      v.together(false); // the operator's steps are in order, each complete
       if (apply(v, *f.normal, z, FISTA_G))
         return -1;
-      v.together(passes);
     }
     if (look) {
       v.distance(buffers[FISTA_G], b, S0, f.n);
@@ -520,6 +524,8 @@ struct Split {
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
 template <class V>
 void blend(V &v, const Prox &g, double t, const Blend &b) {
+  if (g.rank <= MAX_RANK && g.shape[0] > 0)
+    v.shaped(g.rank, g.shape);
   if (g.kind == PROX_CLAMP)
     v.run(Blended<true>{b, 0}, g.size, {}, {}, false);
   else if (g.kind == PROX_SCALE || t <= 0)
@@ -561,6 +567,18 @@ template <class V> int64_t admm(V &v, Admm &f) {
   double rho = f.rhos[0], tau = 2.0, tuned = -1.0;
   int64_t identities = 0, splits = 0;
   bool started = f.started;
+  // The last step of a linear solve, those of the splits and the first one of
+  // the next solve are passes, which a backend may run together.
+  v.together(true);
+  // But where a split works in memory of the linear solve, one waits for the
+  // other: its entries lie at other places there.
+  bool shares = false;
+  for (int64_t j = 0; j < f.count; ++j)
+    shares |= f.splits[j].forward || f.splits[j].grid || f.splits[j].prox->coefficients >= 0;
+  auto settle = [&](bool shared) {
+    if (shared)
+      v.flush();
+  };
   f.cg_done = 0;
 
   // The steps of a split with one array.
@@ -750,19 +768,23 @@ template <class V> int64_t admm(V &v, Admm &f) {
     f.system.rho = rho;
     f.system.lam = rho * double(identities);
     if (f.system.inverse && rho != tuned) {
+      v.flush();
       if (f.hooks.tune(f.hooks.context, rho, f.system.lam))
         return -1;
       tuned = rho;
     }
     const int start = held != 0 ? READY : started && f.apart ? APART : started;
     known = nullptr; // its memory is the linear solve's again
+    settle(shares);
     const int64_t did = cg(v, f.system, f.n, start, f.cg_tol, f.cg_iters, 1);
-    if (did < 0)
+    settle(shares);
+    if (did < 0 || v.failed)
       return -1;
     f.cg_done += did;
     started = true;
     if (f.image_only && i + 1 == f.iters && !f.residuals) {
       // The priors would only change z and u, and one may be a large network.
+      v.flush();
       if (f.hooks.monitor && f.hooks.monitor(f.hooks.context, i, CG_X))
         return -1;
       ++i;
@@ -812,19 +834,27 @@ template <class V> int64_t admm(V &v, Admm &f) {
       if (soft) {
         // Everything in one pass, with the next iteration's z - u.
         s.behind = s.forward && !f.residuals;
+        if (s.prox->rank <= MAX_RANK && s.prox->shape[0] > 0)
+          v.shaped(s.prox->rank, s.prox->shape);
         v.shrink(Relaxed{(cx *)u, (cx *)z, (cx *)gx, real(of_u), real(of_z), real(a)}, s.behind, t,
                  s.prox->layout);
       } else {
+        const bool room = s.prox->coefficients >= 0;
         v.absorb(u, z, gx, of_u, of_z, a, s.size); // u = of_u u + of_z z + a gx;  z = u
+        settle(room);
         if (prox(v, buffers, *s.prox, int32_t(j), s.z, 1.0 / rho, i + 1, f.hooks))
           return -1;
+        settle(room);
         v.combine(true, -1.0, z, u, s.size);
       }
       if (f.residuals)
         v.measure(gx, z, s.size); // += |gx - z|^2, |gx|^2, |z|^2
     }
-    if (f.hooks.monitor && f.hooks.monitor(f.hooks.context, i, CG_X))
-      return -1;
+    if (f.hooks.monitor) {
+      v.flush();
+      if (f.hooks.monitor(f.hooks.context, i, CG_X))
+        return -1;
+    }
 
     double factor = 1.0;
     if (f.residuals) {
@@ -960,7 +990,7 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
     const Point &here = f.points[point];
     const System K = {&here.normal, nullptr, 0, 0.0, lam, -1, f.z, here.inverse};
     v.combine(false, 0, at(CG_X), at(CG_X), f.n);
-    if (cg(v, K, f.n, false, f.cg_tol, f.cg_iters, f.cg_check) < 0)
+    if (cg(v, K, f.n, false, f.cg_tol, f.cg_iters, f.cg_check) < 0 || v.failed)
       return -1;
     if (!damped) {
       v.combine(true, 1, at(CG_X), at(f.x), f.n);

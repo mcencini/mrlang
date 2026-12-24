@@ -136,10 +136,54 @@ def test_admm_in_another_order_of_the_axes(rank, monkeypatch):
     _close(*_both(monkeypatch, run))
 
 
-def test_cg_in_another_order_of_the_axes(monkeypatch):
-    E, b = _problem()
+@pytest.mark.parametrize("name", ["l1", "box", "l2", "wavelet", "both"])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.usefixtures("scattered")
+def test_admm_whose_splits_share_a_trip_with_the_solve(name, rank, monkeypatch):
+    """Without a transform the last step of a linear solve, those of the splits
+    and the first product of the next solve go through the image together."""
+    E, b = _problem(rank)
+    joint = (0,) if rank else ()
+
+    def run():
+        priors = {
+            "l1": [P.L1(0.05, joint_axes=joint)],
+            "box": [P.NonNegative()],
+            "l2": [P.L2(0.1)],
+            "wavelet": [P.Wavelet((-2, -1), 0.02, joint_axes=joint)],
+            "both": [P.L1(0.05), P.NonNegative(), P.Wavelet((-2, -1), 0.02)],
+        }[name]
+        seen = []
+        with torch.no_grad():
+            x = [
+                mr.admm(E.N, b, priors, iters=7, cg_iters=3, **more)
+                for more in (
+                    {},
+                    {"x0": 0.5 * b, "cg_tol": 1e-3},
+                    {"rho": [1.0, 1.0, 0.5, 0.5]},
+                    {"monitor": lambda i, x: seen.append(x.clone())},
+                )
+            ]
+        return torch.stack([*x, *seen])
+
+    _close(*_both(monkeypatch, run))
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.usefixtures("scattered")
+def test_cg_in_another_order_of_the_axes(rank, monkeypatch):
+    E, b = _problem(rank)
+
+    def run():
+        return torch.stack(
+            [
+                mr.cg(E.N, b, lam=0.1, iters=12, **more)
+                for more in ({}, {"tol": 1e-3}, {"x0": 0.5 * b}, {"tol": 1e-2, "x0": b})
+            ]
+        )
+
     with torch.no_grad():
-        _close(*_both(monkeypatch, lambda: mr.cg(E.N, b, lam=0.1, iters=12)))
+        _close(*_both(monkeypatch, run))
 
 
 @pytest.mark.parametrize("solver", ["fista", "admm"])

@@ -397,3 +397,42 @@ def test_solver_options():
             mr.admm(A.N, b, L1, **bad)
     with pytest.raises(ValueError, match="continuation"):
         mr.fista(A.N, b, L1, continuation=0.0)
+
+
+@pytest.mark.parametrize("n", [16, 38])
+@pytest.mark.parametrize(
+    "case", ["plain", "basis", "sets", "phase", "stack", "sparse stack"]
+)
+def test_frequency_sets_and_zero_filling_agree_in_two_dimensions(case, n):
+    """What the cost model takes by itself on the CPU, against the frequency
+    sets, also at a length with a large prime factor (38 = 2 * 19)."""
+    g = torch.Generator().manual_seed(4)
+    c = torch.complex64
+    traj = (torch.rand(6, 700, 2, generator=g) - 0.5) * n
+    maps, more, image = torch.randn(3, n, n, dtype=c, generator=g), {}, None
+    if case == "basis":
+        more["basis"] = torch.randn(3, 6, generator=g)
+    elif case in ("sets", "phase"):
+        maps = torch.randn(2, 3, n, n, dtype=c, generator=g)
+        turns = torch.rand(2, 6, generator=g) * 6
+        if case == "phase":
+            more["slice_phase"] = torch.polar(torch.ones(2, 6), turns)
+        else:
+            more["sets"] = True
+    elif "stack" in case:
+        maps = torch.randn(3, 8, n, n, dtype=c, generator=g)
+        kz = torch.arange(-4, 4, 2 if case == "sparse stack" else 1).float()
+        flat = traj.reshape(-1, 2)
+        traj = torch.cat(
+            [
+                flat.expand(len(kz), -1, -1),
+                kz[:, None, None].expand(-1, len(flat), 1),
+            ],
+            -1,
+        )
+    N = mr.Sense(maps, image, traj=traj, tolerance=1e-6, **more).N
+    sets = mr.Sense(maps, image, traj=traj, tolerance=1e-6, toeplitz="sets", **more).N
+    x = torch.randn(N.ishape, dtype=c, generator=g)
+    want = sets(x)
+    assert (N(x) - want).norm() < 2e-5 * want.norm()
+    assert "FFTs by" in N.plan()

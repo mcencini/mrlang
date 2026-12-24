@@ -568,6 +568,17 @@ BY_SET = True
 SLOTS = None
 
 
+def _around(middle) -> LinearOperator:
+    """The convolution whose function ``middle`` is, where it knows the
+    transform and the zero-filling beside it; else ``middle`` itself."""
+    if "_sides" not in middle.__dict__:
+        return middle
+    F, Z = middle._sides
+    N = Z.H @ F.H @ middle @ F @ Z
+    N._middle = middle
+    return N
+
+
 def _slots(host: torch.Tensor, device: torch.device) -> int:
     if SLOTS is not None:
         return SLOTS
@@ -812,7 +823,7 @@ class NUFFT(LinearOperator):
             found = _FUNCTIONS.get(key)
             out = None if found is None else found()
             if out is not None:
-                return out
+                return _around(out)
         try:
             out = self._toeplitz_made()
         finally:
@@ -824,8 +835,11 @@ class NUFFT(LinearOperator):
         self._count_costs(out)
         if key is not None:
             try:
+                # A product comes apart in the one it goes into: what lives on
+                # is the function in its middle.
                 _FUNCTIONS[key] = weakref.ref(
-                    out, lambda _, key=key: _FUNCTIONS.pop(key, None)
+                    getattr(out, "_middle", out),
+                    lambda _, key=key: _FUNCTIONS.pop(key, None),
                 )
             except TypeError:  # an operator that takes no weak reference
                 pass
@@ -1457,28 +1471,37 @@ class NUFFT(LinearOperator):
 
     def _panels(self) -> bool:
         """Whether A^H A is, by default, the convolution on the zero-filled
-        grid run as panels of lines: on the CPU, in 3-D, without a basis.
+        grid run as panels of lines: on the CPU, where the cost model finds it
+        cheaper than a frequency set after the other, at the best length for
+        each (``_cost.convolved``), and its memory allows it.
 
-        Measured on four cores (docs/design/compiler-roadmap.md, "The CPU
-        schedule"): 4 coils 96^3, 66 ms against 132 ms for the sets; 8 coils
-        160^3, 769 against 1758; one thread 299 against 434.  The function
-        takes what the eight sets take.  In 2-D it is the default where an
-        axis has a prime factor above 7, as the sets are transforms at that
-        length (386^2, 8 coils: 24.8 against 5.5 ms), and otherwise about as
-        fast as the plain kernels (256^2 2.3 against 2.8, 512^2 10.6 against
-        12.1).  With a basis the host kernels hold the planes of all
-        coefficients together and apply the matrix between their transforms
-        (``toeplitz="lines"``): 4 coils, 4 coefficients, 96^3, 404 ms
-        against 1023 for the sets; 64^3, 164 against 274 (real basis), 130
-        against 318 (complex).  Not the default yet: the catalog lacks the
-        zero-filled forms for sets of maps and slice phases with a basis,
-        which the sets have.
+        Measured on four cores, sets against panels, 8 coils unless said:
+        256^2 6 against 4 ms, 384^2 24 against 10, 386^2 60 against 11, with 4
+        coefficients 164 against 100 and 288 against 80; 4 coils of 96^3, 132
+        against 54, with 4 coefficients 1499 against 405.  The function takes
+        what all the sets take.
         """
-        from . import _cost, _stream
-        from ._runtime import cpu_lines
+        from . import _cost, _runtime, _stream
 
-        if self.traj.device.type == "cuda":
+        device = self.traj.device
+        if device.type == "cuda":
             return self._shared_on_a_card()
+        whole = self._whole_axes()
+        if (
+            self.toeplitz is not True
+            or len(self.spatial) not in (2, 3)
+            or all(whole)
+            or getattr(self, "_sets_only", False)
+            or self._stream_sets is not None
+            or _runtime.cpu_lines() is None
+        ):
+            return False
+        library = _runtime.fft_library()
+        long = _line_lengths(self.spatial, device, whole)
+        if _cost.convolved(self.spatial, whole, library, long) > _cost.convolved(
+            self.spatial, whole, library
+        ):
+            return False
         # Memory first: every set at once is taken only where what it holds
         # is no more than the streamed sets hold, or is free within the
         # budget (which leaves the headroom alone).
@@ -1487,25 +1510,9 @@ class NUFFT(LinearOperator):
         s = _stream._SETTINGS.get()
         budget = s.budget
         if budget is None:
-            free = _stream.free_memory(self.traj.device)
-            budget = int(free * (1.0 - s.headroom))
-        held = _cost.shared(self.spatial, rank, real, host=True)
-        if not _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget):
-            return False
-        return (
-            self.toeplitz is True
-            and self.traj.device.type == "cpu"
-            and (
-                len(self.spatial) == 3
-                or len(self.spatial) == 2
-                and self.basis is None
-                and not all(_smooth(n) for n in self.spatial)
-            )
-            and not getattr(self, "_sets_only", False)
-            and not any(self._whole_axes())
-            and self._stream_sets is None
-            and cpu_lines() is not None
-        )
+            budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+        held = _cost.shared(self.spatial, rank, real, host=True, lengths=long)
+        return _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget)
 
     def _shared_on_a_card(self) -> bool:
         """Whether A^H A is, by default on a card, the generated convolution
@@ -1612,12 +1619,10 @@ class NUFFT(LinearOperator):
         the frequency sets would each transform on their own, and the
         zero-fill and the crop belong to the first and the last pass.
         """
-        if any(whole):
-            raise ValueError("toeplitz='lines' takes no axis on the grid")
         ndim = len(self.spatial)
         device = self.traj.device
         lead = len(self.ishape) - ndim
-        long = _line_lengths(self.spatial, device)
+        long = _line_lengths(self.spatial, device, whole)
         # Axes split by parity are transformed at twice their length
         # exactly, so that every second frequency is a transform at the
         # image's own length.
@@ -1625,6 +1630,8 @@ class NUFFT(LinearOperator):
             splits = len(self._part)
         else:
             splits = max(min(int(self._splits), ndim), self._units_for(device))
+        if splits and any(whole):
+            raise ValueError("units of the zero-filled grid take no axis on the grid")
         long = tuple(
             2 * n if a < splits else p
             for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
@@ -1637,6 +1644,9 @@ class NUFFT(LinearOperator):
             # reaches -(n - 1) .. n - 1, which go to their places modulo
             # the length.
             for axis, (n, p) in enumerate(zip(self.spatial, long, strict=True)):
+                if whole[axis]:  # lags modulo the image's own length
+                    psf = torch.fft.ifftshift(psf, dim=axis)
+                    continue
                 shape = list(psf.shape)
                 shape[axis] = p
                 h = torch.zeros(shape, dtype=psf.dtype, device=device)
@@ -1706,9 +1716,19 @@ class NUFFT(LinearOperator):
             f"one convolution on the grid zero-filled to {long}: the passes "
             "along all axes but one are shared"
         )
+        if any(whole):
+            on = ", ".join(
+                n for n, w in zip("zyx"[3 - ndim :], whole, strict=True) if w
+            )
+            middle._why += (
+                f"; every sample lies on the grid along {on}, no doubling along it"
+            )
+        if "_stack_why" in self.__dict__:
+            middle._why = f"{self._stack_why}; {middle._why}"
         Z = Pad(self.ishape, full, corner=True)
         F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
-        return Z.H @ F.H @ middle @ F @ Z
+        middle._sides = (F, Z)
+        return _around(middle)
 
     def _alone(self, splits: int, size):
         """``unit_function(e, bits)``: the function of the weights ``e`` for
@@ -2230,37 +2250,26 @@ class _SenseNUFFT(LinearOperator):
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"
 
 
-def _line_length(n: int) -> int:
-    """The length an axis of ``n`` is zero-filled to for the convolution: at
-    least ``2 n - 1``, and one the transforms take without Bluestein's
-    algorithm.  Twice the axis where that has no factor above 7, and the next
-    such even length otherwise: at 772 = 4 x 193, for an image of 386 (BART's
-    T1 example), MKL needs six times as long as at 784."""
-    long = 2 * n
-    while not _smooth(long):
-        long += 2
-    return long
-
-
-def _smooth(n: int) -> bool:
-    """Whether ``n`` has no prime factor above 7."""
-    for p in (2, 3, 5, 7):
-        while n % p == 0:
-            n //= p
-    return n == 1
-
-
-def _line_lengths(spatial, device: torch.device) -> tuple[int, ...]:
+def _line_lengths(spatial, device: torch.device, whole=()) -> tuple[int, ...]:
     """The zero-filled grid of the convolution: on a card the shortest
     lengths the fused line kernels were compiled for, where they have one
-    for every axis; otherwise twice the image."""
-    if device.type == "cuda":
-        from ._runtime import line_length
+    for every axis; otherwise what the cost model finds cheapest.  An axis
+    that every sample is on the grid of keeps its length."""
+    from . import _cost, _runtime
 
-        long = tuple(line_length(2 * n - 1) for n in spatial)
+    whole = whole or (False,) * len(spatial)
+    if device.type == "cuda":
+        long = tuple(
+            n if w else _runtime.line_length(2 * n - 1)
+            for n, w in zip(spatial, whole, strict=True)
+        )
         if all(long):
             return long
-    return tuple(_line_length(n) for n in spatial)
+    library = _runtime.fft_library()
+    return tuple(
+        n if w else _cost.zero_filled(n, library)
+        for n, w in zip(spatial, whole, strict=True)
+    )
 
 
 def share_the_card(transforms: list, device: torch.device) -> str | None:

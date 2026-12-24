@@ -237,6 +237,12 @@ struct Cuda : Passes<Cuda> {
   void flush() {}
   void shaped(int, const int64_t *) {}
   static constexpr bool failed = false;
+  struct Nothing {
+    ~Nothing() {}
+  };
+  Nothing alone() const { return {}; }
+  Nothing trips(const Program &) const { return {}; }
+  static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
   template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
     return false;

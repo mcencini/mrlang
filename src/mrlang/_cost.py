@@ -308,6 +308,7 @@ def shared(
     real: bool = True,
     storage: int = REAL,
     host: bool = False,
+    lengths: tuple[int, ...] | None = None,
 ) -> int:
     """Bytes the shared schedule (every set at once on the zero-filled
     grid: the generated line kernels) holds for one coil: all of the packed
@@ -315,7 +316,7 @@ def shared(
     the outer axes.  On the host only the first of them is a volume; the
     inner axes go a plane at a time."""
     entries = rank * (rank + 1) // 2
-    lengths = tuple(2 * n for n in spatial)
+    lengths = tuple(2 * n for n in spatial) if lengths is None else lengths
     function = entries * math.prod(lengths) * (storage if real else COMPLEX)
     transit = COMPLEX * lengths[0] * math.prod(spatial[1:])
     if len(spatial) == 3 and not host:
@@ -428,3 +429,61 @@ def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:
     share it, or where a copy would take more than half of the budget.
     """
     return inside or 2.0 <= 0.1 * 5.0 * count or 2 * copy > budget
+
+
+#: Nanoseconds a point of a line transform takes on one core inside a kernel's
+#: panel, beside the passes' own work: a base and a price for each prime factor.
+#: Fitted to oneMKL at 250 even lengths up to 2304 (Xeon, AVX-512), 9 % off on
+#: average.
+LINE = {3: 0.07, 5: 0.10, 7: 0.07, 11: 0.16, 13: 0.17}
+LINE_BASE, LINE_FEW_TWOS, LINE_OTHER = 0.78, 0.06, 0.8
+#: Lengths oneMKL is much slower at than their factors say, measured four times:
+#: 768 takes 2.10 ns a point, 784 only 0.87.
+SLOW = {768: 2.1, 1536: 2.2, 1944: 1.9, 2028: 2.0, 2184: 1.9, 2288: 3.9, 2304: 1.5}
+
+
+def line(n: int, library: str = "torch") -> float:
+    """What a point of a transform of length ``n`` costs on the CPU, in ns.  A
+    prime factor above 13 makes it several times as long (Bluestein)."""
+    if library in ("torch", "mkl") and n in SLOW:
+        return SLOW[n]
+    twos = 0
+    while n % 2 == 0:
+        n, twos = n // 2, twos + 1
+    cost = LINE_BASE + LINE_FEW_TWOS * max(0, 4 - twos)
+    for p, more in LINE.items():
+        while n % p == 0:
+            n, cost = n // p, cost + more
+    return cost if n == 1 else 6.0
+
+
+def zero_filled(n: int, library: str = "torch") -> int:
+    """The length an axis of ``n`` is zero-filled to on the CPU for a
+    convolution, at least ``2 n - 1``: the cheapest one, and twice the axis
+    where that is within a tenth of it, as its function can be made by parity."""
+
+    def cost(p: int) -> float:
+        return p * (line(p, library) + LINE_OTHER)
+
+    best = min(range(2 * n, 2 * n + max(n // 2, 16) + 1, 2), key=cost)
+    return 2 * n if cost(2 * n) <= 1.1 * cost(best) else best
+
+
+def convolved(
+    spatial: tuple[int, ...],
+    whole: tuple[bool, ...],
+    library: str = "torch",
+    lengths: tuple[int, ...] | None = None,
+) -> float:
+    """Nanoseconds of one core for a convolution of one image of one coil:
+    with ``lengths``, the zero-filled passes, each shared by all frequencies;
+    without, a frequency set after the other at the image's own size."""
+    v = math.prod(spatial)
+    if lengths is None:
+        work = sum(line(n, library) + LINE_OTHER for n in spatial)
+        return 2 * v * work * 2 ** sum(not w for w in whole)
+    total, sizes = 0.0, list(spatial)
+    for a, p in enumerate(lengths):
+        sizes[a] = p
+        total += 2 * math.prod(sizes) * (line(p, library) + LINE_OTHER)
+    return total

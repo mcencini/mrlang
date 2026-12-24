@@ -97,7 +97,7 @@ def test_a_normal_operator_keeps_its_candidates_for_the_plan():
     n = (24, 32)
     traj = (torch.rand(500, 2) - 0.5) * torch.tensor(n) * 0.99
     maps = torch.randn(3, *n, dtype=torch.complex64)
-    N = mr.Sense(maps, traj=traj).N
+    N = mr.Sense(maps, traj=traj, toeplitz="sets").N
     (costs,) = _apply._costs(N, [])
     assert costs["spatial"] == n and costs["chosen"] == "sets"
     # No device numbers for a CPU yet, so its plan prints no estimate.
@@ -202,3 +202,28 @@ def test_what_the_plan_says_a_line_kernel_holds():
         assert choice.whole and choice.working == first + planes
         assert torch.equal(N(x), want)
     assert _runtime.LINE_CALLS["fused"] == before["fused"] + 1
+
+
+def test_the_length_an_axis_is_zero_filled_to():
+    """386 = 2 * 193 has no fast transform at its own length; at 768 oneMKL
+    takes more than twice as long a point as at 784."""
+    assert _cost.zero_filled(386, "torch") == 784
+    assert _cost.zero_filled(384, "torch") == 784
+    assert _cost.zero_filled(384, "pocketfft") == 768
+    assert _cost.zero_filled(256, "torch") == 512
+    for n in range(2, 400):
+        assert _cost.zero_filled(n, "torch") >= 2 * n
+
+
+def test_frequency_sets_or_zero_filling_is_a_matter_of_time_and_memory():
+    def gain(spatial, whole):
+        lengths = tuple(
+            n if w else _cost.zero_filled(n, "torch")
+            for n, w in zip(spatial, whole, strict=True)
+        )
+        return _cost.convolved(spatial, whole, "torch") / _cost.convolved(
+            spatial, whole, "torch", lengths
+        )
+
+    assert gain((96, 96, 96), (False,) * 3) > gain((384, 384), (False,) * 2) > 1
+    assert gain((386, 386), (False,) * 2) > 3  # the sets are at a slow length

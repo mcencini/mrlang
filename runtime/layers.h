@@ -169,7 +169,7 @@ template <class V> int64_t layer(V &v, Layer &f) {
         const cx *b = static_cast<const cx *>(buffers[o.in[1]]);
         v.norm_of(Sum<3>{{r, e, b}, {1, -1, 1}}, SIZE, o.size);
       }
-      if (cg(v, *o.system, o.size, o.terms, f.tol, f.iters, f.check) < 0)
+      if (cg(v, *o.system, o.size, o.terms, f.tol, f.iters, f.check) < 0 || v.failed)
         return -1;
       break;
     default:

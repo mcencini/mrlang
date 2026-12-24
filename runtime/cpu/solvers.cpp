@@ -54,6 +54,45 @@ struct Cpu : Passes<Cpu> {
     collecting = on && !never;
   }
   void flush() { sweep.run(threads); }
+
+  /// What a solver returned, once all it put off has run too.
+  int64_t done(int64_t result) {
+    if (result >= 0)
+      together(false);
+    return failed ? -1 : result;
+  }
+
+  /// While one lives, passes run as they come: for a product, whose steps are
+  /// in order and each complete.
+  class Alone {
+    Cpu &v;
+    const bool was;
+
+  public:
+    explicit Alone(Cpu &v) : v(v), was(v.collecting) {
+      v.flush();
+      v.collecting = false;
+    }
+    ~Alone() { v.collecting = was; }
+  };
+  Alone alone() { return Alone(*this); }
+
+  /// While one lives, passes wait for others if products with A can join them.
+  class Trips {
+    Cpu &v;
+    const bool was;
+
+  public:
+    Trips(Cpu &v, const Program &A) : v(v), was(v.collecting) {
+      if (!was && v.apart(A))
+        v.together(true);
+    }
+    ~Trips() {
+      if (!was)
+        v.together(false);
+    }
+  };
+  Trips trips(const Program &A) { return Trips(*this, A); }
   /// The array that `shrink` gets next is contiguous and of this shape.
   void shaped(int count, const int64_t *sizes) {
     rank = count;
@@ -93,13 +132,15 @@ struct Cpu : Passes<Cpu> {
     if (collecting) {
       if constexpr (P::In == 0)
         return later(pass, n, out, add);
-      flush();
+      flush(); // the scalars it reads are sums of those before it
     }
     if constexpr (P::In > 0) {
       double values[P::In];
       for (int k = 0; k < P::In; ++k)
         values[k] = slots[in[k]];
       pass.prepare(values);
+      if (collecting)
+        return later(pass, n, out, add);
     }
     const int64_t parts = (n + PART - 1) / PART;
     double total[P::Out + 1] = {};
@@ -225,6 +266,45 @@ struct Cpu : Passes<Cpu> {
     return bad;
   }
 
+  /// A is one kernel that has the places along the image's first axis apart.
+  static bool apart(const Program &A) {
+    return A.count == 1 && A.steps[0].kind == KERNEL && A.steps[0].moves && !A.ends;
+  }
+
+  /// A product as a piece of a trip, without its work.
+  static mrlang_sweep::Piece product(const Step &s) {
+    mrlang_sweep::Piece q;
+    q.rank = int(s.rank);
+    std::copy_n(s.shape, s.rank, q.shape.begin());
+    q.apart = 1;
+    // A place is a trip of its own, or as many as are gathered at once.
+    q.bytes = (s.shape[0] << 18) / together_of(s);
+    return q;
+  }
+
+  /// y = A x put off, to run with the passes around it.  False: it cannot be.
+  bool joins(const Program &A, int32_t x, int32_t y) {
+    if (!collecting || !apart(A))
+      return false;
+    const Step &s = A.steps[0];
+    mrlang_sweep::Piece q = product(s);
+    int64_t each = 1;
+    for (int64_t k = 1; k < s.rank; ++k)
+      each *= s.shape[k];
+    const cx *in = static_cast<const cx *>(A.buffers[x]);
+    cx *out = static_cast<cx *>(A.buffers[y]);
+    q.part = [=, &s](const mrlang_sweep::Piece &, int, int64_t lo, int64_t hi, double *) {
+      for (int64_t p = lo; p < hi; ++p)
+        if (!place(s, p, in + p * each, out + p * each)) {
+#pragma omp atomic write
+          failed = true;
+          return;
+        }
+    };
+    sweep.add(std::move(q));
+    return true;
+  }
+
   /// `pass` with `y` = A x of buffer x as its input `take`, where A is a kernel
   /// that has the places along the image's first axis apart.  Every thread
   /// takes one after the other from the product through the pass, and y is
@@ -234,16 +314,11 @@ struct Cpu : Passes<Cpu> {
     static_assert(P::In == 0 && P::Out == 0);
     static const char *const said = std::getenv("MRLANG_TOGETHER");
     static const bool never = said && !std::strcmp(said, "0");
-    const Step &s = A.steps[0];
-    if (never || A.count != 1 || s.kind != KERNEL || !s.moves)
+    if (never || !apart(A))
       return false;
-    mrlang_sweep::Piece q;
-    q.rank = int(s.rank);
-    std::copy_n(s.shape, s.rank, q.shape.begin());
-    q.apart = 1;
-    const int64_t places = s.shape[0], each = n / places;
-    // A place is a trip of its own, or as many as are gathered at once.
-    q.bytes = (places << 18) / together_of(s);
+    const Step &s = A.steps[0];
+    mrlang_sweep::Piece q = product(s);
+    const int64_t each = n / s.shape[0];
     const cx *given = static_cast<const cx *>(A.buffers[x]);
     q.part = [=, &s](const mrlang_sweep::Piece &, int, int64_t lo, int64_t hi, double *) {
       static thread_local std::vector<cx> own;
@@ -276,7 +351,10 @@ struct Cpu : Passes<Cpu> {
     flush();
     std::fill_n(slots + slot, count, 0.0);
   }
-  void same(int from, int to) { slots[to] = slots[from]; }
+  void same(int from, int to) {
+    flush();
+    slots[to] = slots[from];
+  }
   double *parts(int slot, int64_t, int32_t &count) {
     count = 1;
     return slots + slot;
@@ -321,11 +399,12 @@ struct Cpu : Passes<Cpu> {
       runs(l, f);
   }
 
-  /// The same for places [lo, hi) along `axis` of the grid of a piece, or what
-  /// its corner leaves of them, on this thread.  Axes that `l` joins are walked
-  /// inside.
-  static void shrink_part(cx *z, real t, const Layout &l, const mrlang_sweep::Piece &q, int axis,
-                          int64_t lo, int64_t hi) {
+  /// f(first entry, count) for places [lo, hi) along `axis` of the grid of a
+  /// piece, or what its corner leaves of them, on this thread.  Axes that `l`
+  /// joins are walked by f.
+  template <class F>
+  static void part_of(const Layout &l, const mrlang_sweep::Piece &q, int axis, int64_t lo,
+                      int64_t hi, F f) {
     const int rank = q.rank;
     int64_t stride[MAX_RANK];
     for (int k = rank - 1, s = 0; k >= 0; --k, ++s)
@@ -355,18 +434,7 @@ struct Cpu : Passes<Cpu> {
         for (int k = 0; k < rank; ++k)
           first += at[k] * stride[k];
         const int64_t count = across ? 1 : std::min(RUN, to[last] - at[last]);
-        real m[RUN] = {};
-        joint(l, [&](int64_t o) {
-#pragma omp simd
-          for (int64_t i = 0; i < count; ++i)
-            m[i] += square<real>(z[first + o + i]);
-        });
-        kept(m, t, count);
-        joint(l, [&](int64_t o) {
-#pragma omp simd
-          for (int64_t i = 0; i < count; ++i)
-            z[first + o + i] = (1 - m[i]) * z[first + o + i];
-        });
+        f(first, count);
         int k = last;
         for (; k >= 0; --k) {
           if (joined(k))
@@ -403,36 +471,50 @@ struct Cpu : Passes<Cpu> {
     }
   }
 
-  /// z = the shrunk z, in place.
-  void shrink(void *z_, double t, const Layout &l) {
-    auto *z = static_cast<cx *>(z_);
-    if (collecting && rank) {
-      mrlang_sweep::Piece q;
-      q.rank = rank, q.shape = shape, q.pointwise = true;
-      int64_t entries = 1;
-      for (int k = rank - 1; k >= 0; --k) {
-        bool joins = false;
-        for (int j = 0; j < 2; ++j)
-          joins |= l.joint[j] > 1 && l.joint_stride[j] <= entries &&
-                   entries < l.joint_stride[j] * l.joint[j];
-        (joins ? q.tied : q.apart) |= 1u << k;
-        entries *= shape[k];
-      }
-      rank = 0;
-      if (!q.apart)
-        return shrink(z_, t, l);
-      q.bytes = entries * int64_t(sizeof(cx)) * 2;
-      const real tf = static_cast<real>(t);
-      const Layout kept_ = l;
+  /// The grid of the arrays that `shaped` told of as that of a piece in which
+  /// only the axes that `l` joins are tied.  False: it is not known, or every
+  /// axis is tied.
+  bool placed(const Layout &l, mrlang_sweep::Piece &q) {
+    q.rank = rank, q.shape = shape;
+    rank = 0; // told anew for the next
+    int64_t entries = 1;
+    for (int k = q.rank - 1; k >= 0; --k) {
+      bool joins = false;
+      for (int j = 0; j < 2; ++j)
+        joins |= l.joint[j] > 1 && l.joint_stride[j] <= entries &&
+                 entries < l.joint_stride[j] * l.joint[j];
+      (joins ? q.tied : q.apart) |= 1u << k;
+      entries *= q.shape[k];
+    }
+    q.bytes = entries * int64_t(sizeof(cx)) * 2;
+    return q.apart != 0;
+  }
+
+  /// f(first entry, count, stride, layout) on all runs of kept indices: put
+  /// off where that is possible, else now.  `ahead`: it touches the entries of
+  /// one array alone, in place.
+  template <class F> void walk(const Layout &l, bool ahead, F f) {
+    mrlang_sweep::Piece q;
+    if (placed(l, q) && collecting) {
+      q.pointwise = ahead;
+      const Layout mine = l;
       q.part = [=](const mrlang_sweep::Piece &q, int axis, int64_t lo, int64_t hi, double *) {
-        shrink_part(z, tf, kept_, q, axis, lo, hi);
+        part_of(mine, q, axis, lo, hi, [&](int64_t at, int64_t count) {
+          f(at, count, std::integral_constant<int64_t, 1>{}, mine);
+        });
       };
       sweep.add(std::move(q));
       return;
     }
     flush();
+    strided(l, [&](int64_t at, int64_t count, auto stride) { f(at, count, stride, l); });
+  }
+
+  /// z = the shrunk z, in place.
+  void shrink(void *z_, double t, const Layout &l) {
+    auto *z = static_cast<cx *>(z_);
     const real tf = static_cast<real>(t);
-    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
+    walk(l, true, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
       real m[RUN] = {};
       joint(l, [&](int64_t o) {
 #pragma omp simd
@@ -477,9 +559,8 @@ struct Cpu : Passes<Cpu> {
 
   /// to = w, and then f(to, entry, c) for c = t / max(|w|, t).
   template <class W, class F> void gather(W w, cx *to, double t, const Layout &l, F f) {
-    flush();
     const real tf = static_cast<real>(t);
-    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
+    walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
       real m[RUN] = {};
       joint(l, [&](int64_t o) {
         const W mine = w;
@@ -552,7 +633,7 @@ struct Cpu : Passes<Cpu> {
   /// f(entry, c) for the shrinkage (1 - c) w of w by t.
   template <class F> void shrunk(const cx *w, double t, const Layout &l, F f) {
     const real tf = static_cast<real>(t);
-    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
+    walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
       real m[RUN] = {};
       joint(l, [&](int64_t o) {
 #pragma omp simd
@@ -573,6 +654,7 @@ struct Cpu : Passes<Cpu> {
   /// applied to w: that of `tangent` with nothing written.
   template <class F>
   void leaning(const cx *w, const cx *p, double t, const Layout &l, F f) {
+    flush();
     const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
       real m[RUN] = {}, d[RUN] = {};
@@ -626,6 +708,7 @@ struct Cpu : Passes<Cpu> {
   }
 
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
+    flush();
     const int64_t parts = (n + PART - 1) / PART;
     double total = 0;
 #pragma omp parallel for num_threads(threads) schedule(static) reduction(+ : total) if (parts > 1)
@@ -718,6 +801,7 @@ struct Cpu : Passes<Cpu> {
       sweep.add(std::move(q));
       return;
     }
+    flush();
 #pragma omp parallel for num_threads(threads) schedule(static)                                      \
     if (rows * shape[rank - 1] > 2 * PART)
     for (int64_t row = 0; row < rows; ++row)
@@ -751,7 +835,7 @@ struct Cpu : Passes<Cpu> {
 EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                              int64_t check, int threads) {
   Cpu v{threads};
-  return cg(v, *K, n, started, tol, iters, check);
+  return v.done(cg(v, *K, n, started, tol, iters, check));
 }
 
 EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void *w, int64_t n,
@@ -777,7 +861,7 @@ EXPORT int64_t mrlang_cpu_fista(Fista *f, int threads) {
 
 EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
   Cpu v{threads};
-  return admm(v, *f);
+  return v.done(admm(v, *f));
 }
 
 EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {

@@ -302,7 +302,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
 | items in one coil loop | `_ITEMS_TOGETHER`: 2-D only |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
-| zero-filled length | 2^k or 3 2^k within an eighth, else an odd factor |
+| zero-filled length on a card | 2^k or 3 2^k within an eighth, else an odd factor |
 | compressing the function to where samples reach | follows `low_memory` |
 
 One model can replace them. For each candidate schedule it counts what
@@ -406,9 +406,37 @@ the packed matrix between their transforms. Measured through
 `mr.Sense(..., basis=, toeplitz="lines").N` (cloud CPU, 4 threads, 4 coils,
 4 coefficients): 96^3 404 ms against 1023 ms for the sets; 64^3 164 against
 274 (real basis) and 130 against 318 (complex); the two agree to 3e-7.
-It is not the default yet: with it as default 7 tests fail because the
-catalog has no zero-filled form for coil slabs of one, sets of maps and slice
-phases with a basis. Those forms come first, then the default.
+It is the default since; sets of maps with a basis still take the frequency
+sets.
+
+### Transform length, sets or zero-filling, and memory: one choice
+
+On the CPU `NUFFT._panels` asks `_cost.convolved` which is faster, the
+frequency sets at the image's own length or one zero-filled grid whose passes
+all frequencies share, and `_cost.accepted` whether the faster one fits.  The
+length of the grid (`_cost.zero_filled`) belongs to the same question: a line
+transform is priced by its prime factors, and by a table where the library
+departs from them.  oneMKL takes 2.1 ns a point at 768 and 2.2 at 1536, 0.87 at
+784, in four separate measurements; so 384 pixels go to 784, not 768.  An image
+of 386 = 2 x 193 pixels has no fast transform at its own length, which is what
+the sets use.
+
+A stack of stars asks once for the 2-D function that all its slices share; axes
+whose samples lie on the grid keep their length.  A matrix across coefficients
+sits between the two innermost transforms (`pass_mixed` in `lines.cuh`).
+
+| cloud CPU, 4 threads, normal operator, ms | sets | zero-filled |
+| --- | --- | --- |
+| 256^2, 8 coils, two sets of maps | 9.3 | 4.3 |
+| 256^2, 8 coils, a phase per slice | 22 | 13 |
+| 386^2, 8 coils | 60 | 11 |
+| 386^2, 8 coils, rank 4 | 288 | 77 to 88 |
+| 32 x 256^2, 8 coils, stack of stars, half of kz | 462 | 200 (plain kernel) |
+| 32 x 256^2, 8 coils, stack of stars, all kz | 316 | 127 (line kernel) |
+
+The function takes as much memory as all the sets' functions together; under a
+budget it does not fit, the sets stay.  A card still transforms its sets at the
+image's length.
 
 ### The readout rule
 
@@ -520,7 +548,14 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    one iteration to the next along the places ends a trip (`sweep.h`).
 5. **Maps read as they lie** (`Step.gather`, `_cost.scattered`): eight places at
    a time are brought into the kernel's order, in place of a second copy.
-6. Next: conjugate gradients and ADMM the same way, networks as pieces.
+6. **Conjugate gradients and ADMM** by the same two rules (`Cpu::joins`,
+   `Cpu::trips`).  The new direction, the product with it and their scalar
+   product are one trip, the step along the residual another: a scalar that a
+   pass reads is what ends a trip.  In ADMM with priors on the image itself
+   the last step of a linear solve, the splits and the first product of the
+   next solve are one trip.  Where a split works in the linear solve's memory
+   (finite differences, wavelets) one waits for the other.
+7. Next: networks as pieces, stacks, blocks of unrolled networks.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
