@@ -421,9 +421,11 @@ class Grappa(_KernelsInKspace):
         # Where the lattice does not close on itself, a kernel past the edge
         # finds samples at offsets of any kind: all of them count there.
         seams = [
-            (w < r) | (w >= n - r)
-            if self.edges == "wrap" and n % p
-            else torch.zeros(n, dtype=torch.bool)
+            (
+                (w < r) | (w >= n - r)
+                if self.edges == "wrap" and n % p
+                else torch.zeros(n, dtype=torch.bool)
+            )
             for w, r, n, p in zip(everywhere, reach, grid, cell.shape, strict=True)
         ]
         for a, seam in enumerate(seams):

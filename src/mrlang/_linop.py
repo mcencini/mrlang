@@ -740,7 +740,9 @@ class Pad(LinearOperator):
         return "ZeroFill" if self.corner else "Resize"
 
 
-def Resize(oshape: Sequence[int], ishape: Sequence[int]) -> LinearOperator:  # noqa: N802
+def Resize(
+    oshape: Sequence[int], ishape: Sequence[int]
+) -> LinearOperator:  # noqa: N802
     """Crop or zero-fill each axis about its centre, from ``ishape`` to
     ``oshape`` (the codomain first, as in bartorch).
 
