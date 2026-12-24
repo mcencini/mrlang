@@ -264,6 +264,10 @@ def test_a_cpu_takes_a_few_coils_at_a_time():
     A = mr.Sense(maps, mask=torch.ones(n))
     assert "3 slab(s) of 8" in A.H.plan("cpu")
     assert "runs whole" in A.plan("cpu")
+    # Of a masked series the samples are nearly all there is to hold.
+    many = torch.ones(60, 32, 32).expand(60, 32, 32)
+    S = mr.Sense(maps[:, 0, :32, :32], (2, 32, 32), mask=many, basis=torch.ones(2, 60))
+    assert "runs whole" in S.H.plan("cpu")
 
 
 @pytest.mark.parametrize("n", [(12, 14), (10, 12, 14)])

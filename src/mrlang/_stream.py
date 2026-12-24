@@ -643,6 +643,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     # Maps a slab inflates from k-space kernels (CoilKernels).
     made = {}
     bases = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    gridding = any(hasattr(f, "traj") for f in bases)
     for f in bases:
         made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
     made_later = sum(made.values())
@@ -691,7 +692,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         slab, why = split.count, _WALKS
     elif each * split.count <= budget and (
         per * split.count <= WHOLE_UP_TO
-        or (device.type != "cuda" and not (made_later or _saves(split)))
+        or (device.type != "cuda" and not (made_later or _saves(split, gridding)))
     ):
         slab, why = split.count, "fits the budget whole"
     elif each * split.count <= budget:
@@ -701,7 +702,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # as fast (4 cores, 16 coils of 96^3 along a trajectory, rank 4:
         # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time).
         slab = max(1, SLAB_TARGET // per)
-        if device.type != "cuda" and not any(hasattr(f, "traj") for f in bases):
+        if device.type != "cuda" and not gridding:
             # A compiled kernel gives every thread a coil of its own; gridding
             # has them all at one (32 coils of 200 x 256^2 on a mask, adjoint:
             # 19.3 s a coil at a time, 4.9 s whole).
@@ -737,12 +738,19 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     return c
 
 
-def _saves(split: Split) -> bool:
+def _saves(split: Split, gridding: bool) -> bool:
     """Whether slabs hold much less than the whole operator: not where the
-    largest array is what it returns (samples or images of every coil)."""
-    if split.summed:
+    largest array is what it returns (samples or images of every coil), nor
+    where the images it adds up are few beside its input and answer.  Adding up
+    the coils of a masked series, a compiled kernel never holds the frames (32
+    coils, 200 x 256^2, rank 4: 64 MiB of images beside 3.2 GiB of samples)."""
+    first, last = split.core[0], split.core[-1]
+    if not split.summed:
+        return split.per_entry > 2 * math.prod(last.oshape[1:])
+    if gridding:
         return True
-    return split.per_entry > 2 * math.prod(split.core[-1].oshape[1:])
+    given = math.prod(first.ishape)
+    return 8 * math.prod(last.ishape) > given + math.prod(last.oshape)
 
 
 _WALKS = "one line kernel walks the entries itself"
