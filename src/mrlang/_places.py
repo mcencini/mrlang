@@ -42,6 +42,10 @@ FULL = 1 << 22
 #: 4 places are slower by a fifth in some, 32 hold more and gain nothing.
 AT_ONCE = 4
 
+#: A solver's vectors that are left whole on a processor: total variation at
+#: 96^3 holds 24 MiB in place of 42 and takes 50 ms an iteration for 41.
+SMALL = 64 << 20
+
 #: Applications from which one more pass over the maps is nothing.
 ENOUGH = 4
 
@@ -101,7 +105,8 @@ def plan(
     else:
         size = AT_ONCE * torch.get_num_threads()
         worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
-        if size >= count or not worth:
+        small = vectors * b.numel() * b.element_size() < SMALL
+        if size >= count or small or not worth:
             return None
     return Places(flat, priors, b, device, max(1, min(size, count)))
 
