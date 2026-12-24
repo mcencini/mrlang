@@ -55,9 +55,13 @@ def made_for(name, storage, passes, tmp_path):
     return A, x, made
 
 
+@pytest.mark.parametrize("way", ["1", "3"])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("name", ONE_PASS)
-def test_one_pass_is_the_same_normal(name, storage, passes, tmp_path):
+def test_it_is_the_same_normal(name, storage, way, passes, tmp_path, monkeypatch):
+    if way == "3" and name not in ("partial", "partial, partitions"):
+        pytest.skip("runs in one pass whatever is asked")
+    monkeypatch.setenv("MRLANG_FOLD", way)
     A, x, made = made_for(name, storage, passes, tmp_path)
     _against_the_plain_way(A.N, made, x, None, ends=True)
 

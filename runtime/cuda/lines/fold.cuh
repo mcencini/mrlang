@@ -428,23 +428,21 @@ inline size_t at_a_time(const Folded& f, unsigned M) { return (M >= 4) ? M / 2 :
 
 #ifdef __CUDACC__
 
-#ifndef MRLANG_FOLD_BOUND
-#define MRLANG_FOLD_BOUND 512
-#endif
-
-template <unsigned B, unsigned M, class Map>
-__global__ void __launch_bounds__(MRLANG_FOLD_BOUND) folded_kernel(Folded f, Length l, const cplx* table, Map map, unsigned T)
+/* Bound: the most threads to a block, from which nvcc takes the registers it
+ * may use. */
+template <unsigned Bound, unsigned B, unsigned M, class Map>
+__global__ void __launch_bounds__(Bound) folded_kernel(Folded f, Length l, const cplx* table, Map map, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	folded_block<B, M>(f, l, table, map, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <unsigned B, unsigned M, class Map>
+template <unsigned Bound, unsigned B, unsigned M, class Map>
 int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s)
 {
 	cudaFuncAttributes can;
 
-	if (cudaSuccess != cudaFuncGetAttributes(&can, folded_kernel<B, M, Map>)) {
+	if (cudaSuccess != cudaFuncGetAttributes(&can, folded_kernel<Bound, B, M, Map>)) {
 
 		cudaGetLastError();
 		return 4;
@@ -456,14 +454,14 @@ int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s
 	const unsigned most = (unsigned)can.maxThreadsPerBlock;
 	unsigned T = (0 != tune().strided) ? tune().strided : 16;
 
-	while ((T > 1) && ((f.P * T > most) || ((T > 4) && (f.P * T > MRLANG_FOLD_BOUND))))
+	while ((T > 1) && ((f.P * T > most) || ((T > 4) && (f.P * T > Bound))))
 		T /= 2;
 
 	if ((f.P * T > most) || (shared_of(f.P, T) > MRLANG_LINES_SHARED))
 		return 1;
 
 	dim3 grid((unsigned)((f.nx + T - 1) / T), f.rows);
-	folded_kernel<B, M, Map><<<grid, f.P * T, shared_of(f.P, T), s>>>(f, l, table, map, T);
+	folded_kernel<Bound, B, M, Map><<<grid, f.P * T, shared_of(f.P, T), s>>>(f, l, table, map, T);
 	return (cudaSuccess == cudaGetLastError()) ? 0 : 4;
 }
 
@@ -537,7 +535,7 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 #define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
 #endif
 
-template <unsigned B, unsigned M, class Map>
+template <unsigned Bound, unsigned B, unsigned M, class Map>
 int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t)
 {
 	const unsigned T = 4;
