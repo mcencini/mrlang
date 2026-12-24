@@ -812,20 +812,24 @@ class Grid(ctypes.Structure):
         ("size", ctypes.c_int64 * MAX_DIFFERENCES),
         ("stride", ctypes.c_int64 * MAX_DIFFERENCES),
         ("times", ctypes.c_double * MAX_DIFFERENCES),
+        ("scale", ctypes.c_double * MAX_DIFFERENCES),
     ]
 
 
-def grid(shape: Sequence[int], axes: Sequence[int]) -> Grid | None:
-    """The finite differences along ``axes`` of a contiguous array of ``shape``
-    for the solver's own passes; None if it has none for them.  An axis named
-    twice counts twice in ``G^H G``."""
+def grid(shape: Sequence[int], *G) -> Grid | None:
+    """The finite differences ``G`` of a contiguous array of ``shape`` for the
+    solver's own passes; None if it has none for them.  Of several, only their
+    ``G^H G`` together."""
+    axes = [a for g in G for a in g.axes]
+    scales = [s for g in G for s in g.scales]
     kept = sorted(set(axes))
     if len(kept) > MAX_DIFFERENCES or math.prod(shape) >= 1 << 32:
         return None
     out = Grid(len(kept))
     for i, a in enumerate(kept):
         out.size[i], out.stride[i] = shape[a], math.prod(shape[a + 1 :])
-        out.times[i] = axes.count(a)
+        own = [s for b, s in zip(axes, scales, strict=True) if b == a]
+        out.times[i], out.scale[i] = sum(s * s for s in own), own[0]
     return out
 
 
@@ -833,7 +837,7 @@ def differences(shape, G) -> tuple[Grid | None, list]:
     """The finite differences among the transforms ``G`` as one grid, and the
     ``G_j.N`` of the others."""
     near = [g for g in G if type(g) in (Gradient, Strained)]
-    near_grid = grid(shape, [a for g in near for a in g.axes]) if near else None
+    near_grid = grid(shape, *near) if near else None
     skipped = near if near_grid is not None else []
     rest = [g.N for g in G if g is not None and not any(g is s for s in skipped)]
     return near_grid, rest
@@ -1153,7 +1157,7 @@ def admm(
             splits.append(Split(None, None, None, size, z, -1, -1, 0))
             duals.append(z)
             if g is not None:
-                own = grid(b.shape, g.axes)
+                own = grid(b.shape, g)
                 splits[-1].grid = ctypes.pointer(own)
                 splits[-1].kept, splits[-1].each = CG_P, each[j]
             if field:
@@ -1229,14 +1233,14 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
         return type(prior) in (P.L2, P.NonNegative)
     if type(g) is Strained:
         found = pieces(prior, g.oshape) or [(0, g.oshape, prior)]
-        return grid(like.shape, g.axes) is not None and all(
+        return grid(like.shape, g) is not None and all(
             type(p) in (P.L1, P.Tangent) and layout(part, p.joint_axes) is not None
             for _, part, p in found
         )
     if type(prior) not in (P.TotalVariation, P.Tangent) or type(g) is not Gradient:
         return False
     joint = _joint(prior, len(g.oshape))
-    return grid(like.shape, g.axes) is not None and layout(g.oshape, joint) is not None
+    return grid(like.shape, g) is not None and layout(g.oshape, joint) is not None
 
 
 def movable(priors, G, balance, x0, precond, like) -> tuple[list, list[int]]:

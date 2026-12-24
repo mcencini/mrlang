@@ -9,22 +9,14 @@
 // (src/cpp/bindings/module.cpp there).  How a function's arguments are read is
 // generated from its signature.
 //
-// Only the stable ABI of CPython 3.10 is used (METH_FASTCALL is in it from
-// there on), so one build serves every later version.  PyTorch is reached
-// through its Python objects: linking to it would tie the build to one
-// version of it.
+// PyTorch is reached through its Python objects: linking to it would tie the
+// build to one version of it.
 
-#define Py_LIMITED_API 0x030A0000
-#include <Python.h>
+#include "arguments.h"
 
 #include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <new>
-#include <tuple>
-#include <type_traits>
-#include <utility>
-#include <vector>
+
+#include "list.h"
 
 #ifdef _WIN32
 #define MRLANG_EXPORT extern "C" __declspec(dllexport)
@@ -34,35 +26,10 @@
 
 namespace {
 
-// --- references ---------------------------------------------------------------------
-
-/// An owned reference.
-class Ref {
-  PyObject *p = nullptr;
-
-public:
-  Ref() = default;
-  explicit Ref(PyObject *owned) : p(owned) {}
-  static Ref borrowed(PyObject *q) {
-    Py_XINCREF(q);
-    return Ref(q);
-  }
-  Ref(Ref &&o) noexcept : p(std::exchange(o.p, nullptr)) {}
-  Ref &operator=(Ref &&o) noexcept {
-    std::swap(p, o.p);
-    return *this;
-  }
-  Ref(const Ref &) = delete;
-  ~Ref() { Py_XDECREF(p); }
-  explicit operator bool() const { return p != nullptr; }
-  PyObject *get() const { return p; }
-  PyObject *release() { return std::exchange(p, nullptr); }
-};
-
 /// What is asked of tensors, by name; made once.
 struct Names {
-  PyObject *data_ptr, *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype,
-      *shape, *stride, *level, *plain, *fused;
+  PyObject *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype, *shape, *stride,
+      *level, *plain, *fused;
 } names;
 
 /// Objects of PyTorch, handed over by `setup`.
@@ -75,22 +42,10 @@ struct Torch {
   PyObject *counts = nullptr;       // _runtime.LINE_CALLS, a dict
 } torch;
 
-/// A new reference to None.  Py_RETURN_NONE does not count one with the headers
-/// of Python 3.12, where None is never freed; in 3.10 and 3.11 it would be.
-PyObject *none() { return Ref::borrowed(Py_None).release(); }
-
 /// Whether `object.name()` is true; negative for an error.
 int asks(PyObject *object, PyObject *name) {
   Ref said(PyObject_CallMethodObjArgs(object, name, nullptr));
   return said ? PyObject_IsTrue(said.get()) : -1;
-}
-
-/// The address of a tensor's data, or null with an exception set.
-int64_t address(PyObject *tensor, bool &failed) {
-  Ref at(PyObject_CallMethodObjArgs(tensor, names.data_ptr, nullptr));
-  const int64_t p = at ? PyLong_AsLongLong(at.get()) : -1;
-  failed = p == -1 && PyErr_Occurred();
-  return p;
 }
 
 // --- kernels ------------------------------------------------------------------------
@@ -265,130 +220,6 @@ struct Plan {
   }
 };
 
-// --- arguments from signatures ------------------------------------------------------
-
-/// The address of an array: a tensor's data, an integer, or null for None.
-struct Address {
-  void *at;
-};
-
-/// From a Python object to an argument, by the argument's type.  A failure
-/// leaves an exception.
-template <class T> struct From;
-template <> struct From<PyObject *> {
-  static PyObject *get(PyObject *o) { return o; }
-};
-template <> struct From<double> {
-  static double get(PyObject *o) { return PyFloat_AsDouble(o); }
-};
-template <> struct From<int64_t> {
-  static int64_t get(PyObject *o) { return PyLong_AsLongLong(o); }
-};
-template <> struct From<int> {
-  static int get(PyObject *o) {
-    const long v = PyLong_AsLong(o);
-    if (v != int(v))
-      PyErr_SetString(PyExc_OverflowError, "an argument does not fit 32 bits");
-    return int(v);
-  }
-};
-template <> struct From<Address> {
-  static Address get(PyObject *o) {
-    if (o == Py_None)
-      return {nullptr};
-    if (PyLong_Check(o))
-      return {PyLong_AsVoidPtr(o)};
-    bool failed;
-    return {reinterpret_cast<void *>(address(o, failed))};
-  }
-};
-/// A tuple, borrowed.
-struct Tuple {
-  PyObject *items;
-  Py_ssize_t size() const { return PyTuple_Size(items); }
-  template <class T> T at(Py_ssize_t i) const {
-    PyObject *o = PyTuple_GetItem(items, i);
-    return o ? From<T>::get(o) : T{};
-  }
-};
-template <> struct From<Tuple> {
-  static Tuple get(PyObject *o) {
-    if (!PyTuple_Check(o))
-      PyErr_SetString(PyExc_TypeError, "a tuple is wanted");
-    return {o};
-  }
-};
-template <> struct From<const Plan &> {
-  static const Plan &get(PyObject *o);
-};
-
-/// What a C function's parameter is on the C side.
-template <class T> struct Passed {
-  using type = T;
-};
-template <> struct Passed<Address> {
-  using type = void *;
-};
-template <class T> T pass(T v) { return v; }
-inline void *pass(Address v) { return v.at; }
-
-inline bool counted(Py_ssize_t count, std::size_t wanted) {
-  if (count == Py_ssize_t(wanted))
-    return true;
-  PyErr_Format(PyExc_TypeError, "takes %zu arguments, not %zd", wanted, count);
-  return false;
-}
-
-using Fast = PyObject *(*)(PyObject *, PyObject *const *, Py_ssize_t);
-
-/// A function of this file as Python calls it: its parameters are read off its
-/// signature.  One whose first is a `Plan` is a method of `Launch`.
-template <auto F> struct Method;
-template <class... A, PyObject *(*F)(A...)> struct Method<F> {
-  static constexpr bool bound =
-      std::is_same_v<std::tuple_element_t<0, std::tuple<A...>>, const Plan &>;
-
-  template <std::size_t... I>
-  static PyObject *call(PyObject *self, PyObject *const *args, std::index_sequence<I...>) {
-    return F(From<A>::get(!bound ? args[I] : I == 0 ? self : args[I - 1])...);
-  }
-  static PyObject *fast(PyObject *self, PyObject *const *args, Py_ssize_t count) {
-    return counted(count, sizeof...(A) - bound) ? call(self, args, std::index_sequence_for<A...>{})
-                                                : nullptr;
-  }
-};
-
-/// A function of a library that is loaded later, whose address is the `self` of
-/// the Python function.  It runs without the interpreter lock.
-template <class Signature> struct Foreign;
-template <class... A> struct Foreign<void(A...)> {
-  template <std::size_t... I>
-  static PyObject *call(void *f, PyObject *const *args, std::index_sequence<I...>) {
-    // In braces, so in order; what follows a failure is not read.
-    const std::tuple<A...> v{(PyErr_Occurred() ? A{} : From<A>::get(args[I]))...};
-    if (PyErr_Occurred())
-      return nullptr;
-    Py_BEGIN_ALLOW_THREADS;
-    reinterpret_cast<void (*)(typename Passed<A>::type...)>(f)(pass(std::get<I>(v))...);
-    Py_END_ALLOW_THREADS;
-    return none();
-  }
-  static PyObject *fast(PyObject *self, PyObject *const *args, Py_ssize_t count) {
-    return counted(count, sizeof...(A))
-               ? call(PyLong_AsVoidPtr(self), args, std::index_sequence_for<A...>{})
-               : nullptr;
-  }
-};
-
-PyCFunction method(Fast f) { return reinterpret_cast<PyCFunction>(reinterpret_cast<void *>(f)); }
-
-template <auto F> PyMethodDef python(const char *name, const char *doc) {
-  return {name, method(Method<F>::fast), METH_FASTCALL, doc};
-}
-template <class Signature> PyMethodDef foreign(const char *name) {
-  return {name, method(Foreign<Signature>::fast), METH_FASTCALL, nullptr};
-}
-
 /// The C functions Python may call by address, each a line here.  Behind an
 /// array's `Address` Python may give the tensor itself.
 PyMethodDef library[] = {
@@ -464,8 +295,7 @@ PyObject *kernel(PyObject *, PyObject *const *args, Py_ssize_t count) {
   for (Py_ssize_t i = 3; i < count; ++i)
     if (!words.add(args[i]))
       return nullptr;
-  const Caller how =
-      caller(std::size_t(words.count), std::make_index_sequence<MAX_ARGS + 1>{});
+  const Caller how = caller(std::size_t(words.count), std::make_index_sequence<MAX_ARGS + 1>{});
   Py_BEGIN_ALLOW_THREADS;
   if (at[1])
     reinterpret_cast<void (*)()>(at[1])();
@@ -480,12 +310,6 @@ PyObject *kernel(PyObject *, PyObject *const *args, Py_ssize_t count) {
 }
 
 // --- the type -----------------------------------------------------------------------
-
-struct Launch {
-  PyObject_HEAD Plan *plan;
-};
-
-const Plan &From<const Plan &>::get(PyObject *o) { return *reinterpret_cast<Launch *>(o)->plan; }
 
 PyObject *run(const Plan &plan, PyObject *x, PyObject *out) {
   return plan.run(x, out == Py_None ? nullptr : out);
@@ -548,10 +372,10 @@ PyObject *make(PyObject *of, Tuple stages, Tuple shape, PyObject *dtype, int dev
     return nullptr;
   }
   auto *type = reinterpret_cast<PyTypeObject *>(of);
-  Ref self(reinterpret_cast<allocfunc>(PyType_GetSlot(type, Py_tp_alloc))(type, 0));
+  Plan *plan = new Plan;
+  Ref self = holder(type, plan); // which frees it
   if (!self)
     return nullptr;
-  Plan *plan = reinterpret_cast<Launch *>(self.get())->plan = new Plan; // freed with it
   plan->shape = Ref::borrowed(shape.items);
   plan->dtype = Ref::borrowed(dtype);
   plan->options = Ref::borrowed(options);
@@ -573,21 +397,10 @@ PyObject *make(PyObject *of, Tuple stages, Tuple shape, PyObject *dtype, int dev
 }
 
 PyObject *launch_new(PyTypeObject *type, PyObject *args, PyObject *) {
-  try {
-    std::vector<PyObject *> given{reinterpret_cast<PyObject *>(type)};
-    for (Py_ssize_t i = 0; i < PyTuple_Size(args); ++i)
-      given.push_back(PyTuple_GetItem(args, i));
-    return Method<make>::fast(nullptr, given.data(), Py_ssize_t(given.size()));
-  } catch (const std::bad_alloc &) {
-    return PyErr_NoMemory();
-  }
-}
-
-void launch_dealloc(PyObject *self) {
-  PyTypeObject *type = Py_TYPE(self);
-  delete reinterpret_cast<Launch *>(self)->plan;
-  reinterpret_cast<freefunc>(PyType_GetSlot(type, Py_tp_free))(self);
-  Py_DECREF(type);
+  std::vector<PyObject *> given{reinterpret_cast<PyObject *>(type)};
+  for (Py_ssize_t i = 0; i < PyTuple_Size(args); ++i)
+    given.push_back(PyTuple_GetItem(args, i));
+  return Method<make>::fast(nullptr, given.data(), Py_ssize_t(given.size()));
 }
 
 PyMethodDef launch_methods[] = {
@@ -600,11 +413,11 @@ PyMethodDef launch_methods[] = {
 PyType_Slot launch_slots[] = {
     {Py_tp_doc, const_cast<char *>("The kernels of one plan with their arguments packed.")},
     {Py_tp_new, reinterpret_cast<void *>(launch_new)},
-    {Py_tp_dealloc, reinterpret_cast<void *>(launch_dealloc)},
+    {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<Plan>)},
     {Py_tp_methods, launch_methods},
     {0, nullptr}};
 
-PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Launch), 0, Py_TPFLAGS_DEFAULT,
+PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Holder<Plan>), 0, Py_TPFLAGS_DEFAULT,
                            launch_slots};
 
 PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObject *transforms,
@@ -641,7 +454,7 @@ PyModuleDef definition = {PyModuleDef_HEAD_INIT,
 
 MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
   const std::pair<PyObject **, const char *> all[] = {
-      {&names.data_ptr, "data_ptr"},     {&names.is_contiguous, "is_contiguous"},
+      {&data_ptr, "data_ptr"},           {&names.is_contiguous, "is_contiguous"},
       {&names.is_conj, "is_conj"},       {&names.is_neg, "is_neg"},
       {&names.get_device, "get_device"}, {&names.requires_grad, "requires_grad"},
       {&names.dtype, "dtype"},           {&names.shape, "shape"},
@@ -653,10 +466,16 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
   Ref module(PyModule_Create(&definition));
   if (!module)
     return nullptr;
-  PyObject *type = PyType_FromSpec(&launch_spec);
-  if (!type || PyModule_AddObject(module.get(), "Launch", type) < 0) {
-    Py_XDECREF(type);
-    return nullptr;
+  const std::pair<const char *, PyType_Spec *> types[] = {
+      {"Launch", &launch_spec}, {"Step", &step_spec}, {"Compiled", &compiled_spec}};
+  for (const auto &[name, spec] : types) {
+    PyObject *type = PyType_FromSpec(spec);
+    if (!type || PyModule_AddObject(module.get(), name, type) < 0) {
+      Py_XDECREF(type);
+      return nullptr;
+    }
+    if (spec == &compiled_spec)
+      compiled_type = reinterpret_cast<PyTypeObject *>(type);
   }
   return module.release();
 }

@@ -1,0 +1,1069 @@
+// A step of a solver as a list of operations on numbered arrays, and what is
+// done with such a list before it runs: its gradient, fewer passes, and a place
+// in memory for every array.
+//
+// A block (src/mrlang/_blocks.py) says once what its step does.  Every operation
+// has a transpose, so the backward pass is not written by hand for each solver:
+// `Transpose` lists them from last to first, and the step keeps only the arrays
+// that they read.  An operator is a handle, `what`: what it is made of is not
+// known here, only the few facts in `What`.
+//
+// Nothing here includes Python, MLIR or CUDA headers: runtime/python/list.h is
+// what Python calls.
+
+#ifndef MRLANG_COMMON_LIST_H
+#define MRLANG_COMMON_LIST_H
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "ops.h"
+
+namespace mrlang::list {
+
+using namespace mrlang_solvers; // the kinds of operations
+
+/// A proximal step that PyTorch runs: in a list to look at only.
+constexpr int32_t PROX = -1;
+/// SOLVE, `Op::terms`: the residual at the start is known.
+constexpr int32_t READY = 3;
+/// `Node::part` of LIFT: its first sources are an image, a field, or both.
+constexpr int IMAGE = 1, FIELD = 2;
+constexpr int NONE = -1;
+/// `Node::across` of an operation that says nothing: every axis.
+constexpr uint32_t EVERY = ~uint32_t(0);
+
+using Shape = std::vector<int64_t>;
+
+inline int64_t entries(const Shape &shape) {
+  int64_t n = 1;
+  for (int64_t s : shape)
+    n *= s;
+  return n;
+}
+
+/// A number times scalars of the step, by their numbers.
+struct Coefficient {
+  double factor = 1;
+  std::vector<int> scalars;
+
+  bool one() const { return factor == 1 && scalars.empty(); }
+  bool operator==(const Coefficient &o) const { return factor == o.factor && scalars == o.scalars; }
+  double value(const std::vector<double> &values) const {
+    double v = factor;
+    for (int k : scalars)
+      v *= values[k];
+    return v;
+  }
+};
+
+inline Coefficient operator*(const Coefficient &a, const Coefficient &b) {
+  Coefficient c{a.factor * b.factor, a.scalars};
+  c.scalars.insert(c.scalars.end(), b.scalars.begin(), b.scalars.end());
+  return c;
+}
+
+struct Term {
+  Coefficient c;
+  int v = NONE; // the array
+
+  bool operator==(const Term &o) const { return v == o.v && c == o.c; }
+};
+using Terms = std::vector<Term>;
+
+inline Terms operator*(const Coefficient &c, const Terms &terms) {
+  Terms out;
+  for (const Term &t : terms)
+    out.push_back({c * t.c, t.v});
+  return out;
+}
+
+inline void append(Terms &to, const Terms &more) { to.insert(to.end(), more.begin(), more.end()); }
+
+/// What a solve starts from: nothing it knows, a residual that is formed, or
+/// one with e = b - K x0 in the place of b (`Node::e`, `Node::b`).
+enum class Known : int32_t { Nothing, Residual, Both };
+
+struct Node {
+  int32_t kind = SUM;
+  int out = NONE;
+  Terms source;
+  int dual = NONE; // SHRINK: what the threshold took.  SOLVE: the last residual
+  int what = NONE; // the operator, the layout, or the linear system
+  bool adjoint = false;
+  Coefficient t = {};   // the threshold, or a solve's rho
+  int point = NONE;     // TANGENT, MASK: the array where, and
+  bool lifted = false;  // whether that is the shrinkage's result
+  int learned = NONE;   // DOT, TANGENT: the scalar whose gradient has
+  double by = 0;        // the operation's number times this
+  int start = NONE;     // SOLVE
+  bool started = false; // the same once its start is copied
+  Known known = Known::Nothing;
+  int e = NONE, b = NONE;
+  // LIFT: IMAGE, FIELD or both.  DROP: whether it is the field's.  SWEEP:
+  // whether it goes back.  TANGENT: which of the layouts of `what`.
+  int part = 0;
+  // A bit for each axis of the image, the first the lowest: whether an entry of
+  // the result depends on others along it.  The transpose has the same.
+  uint32_t across = EVERY;
+  std::array<int, 3> room{NONE, NONE, NONE}; // SOLVE: r, p, q
+
+  template <class F> void reads(F f) const {
+    for (const Term &t : source)
+      f(t.v);
+    for (int v : {point, start, e, b})
+      if (v != NONE)
+        f(v);
+  }
+  template <class F> void writes(F f) const {
+    for (int v : {out, dual, room[0], room[1], room[2]})
+      if (v != NONE)
+        f(v);
+  }
+  bool makes(int v) const { return v != NONE && (v == out || v == dual); }
+};
+using Nodes = std::vector<Node>;
+
+inline Node sum(int out, Terms source) { return {SUM, out, std::move(source)}; }
+
+/// The facts about a `Node::what`.
+struct What {
+  Shape image, result;            // LIFT, DROP, SWEEP: what goes in and comes out
+  int axes = 0;                   // and a field's directions
+  bool plain = false;             // LIFT of a gradient alone
+  const Grid *grid = nullptr;     //
+  const Layout *first = nullptr;  // SHRINK, and
+  const Layout *second = nullptr; // of the entries from `split` on, with
+  int64_t split = 0;              // `ratio` times the threshold
+  double ratio = 0;               //
+  int identities = 0;             // SOLVE: the G that are the identity, and
+  std::vector<int> terms;         // the other G^H G, as `what`
+  double tol = 0;                 //
+  int64_t iters = 0;              //
+};
+
+// --- fewer passes -------------------------------------------------------------------
+
+/// The same list with fewer passes: a sum that only one other operation reads
+/// becomes part of the sum that goes into that, and what nobody reads goes.
+class Simplified {
+  Nodes nodes;
+  std::vector<char> keep;
+  std::vector<int> uses;
+  std::vector<int> maker; // by array: the node of the kind looked for, or NONE
+
+  void drop(int i) { nodes.erase(nodes.begin() + i); }
+  bool inner(int v) const { return maker[v] != NONE && uses[v] == 1 && !keep[v]; }
+  template <class F> void makers(F wanted) {
+    std::fill(maker.begin(), maker.end(), int(NONE));
+    for (int i = 0; i < int(nodes.size()); ++i)
+      if (nodes[i].out != NONE && wanted(nodes[i]))
+        maker[nodes[i].out] = i;
+  }
+  /// Term k of node i becomes the terms of the node that makes it.
+  void join(int i, int k) {
+    Terms &to = nodes[i].source;
+    const int from = maker[to[k].v];
+    const Terms own = to[k].c * nodes[from].source;
+    to.erase(to.begin() + k);
+    to.insert(to.begin() + k, own.begin(), own.end());
+    drop(from);
+  }
+
+  bool idle() {
+    auto read = [&](int v) { return v != NONE && (uses[v] || keep[v]); };
+    const auto end = std::remove_if(nodes.begin(), nodes.end(), [&](const Node &n) {
+      return n.kind != DOT && n.learned == NONE && !read(n.out) && !read(n.dual);
+    });
+    const bool some = end != nodes.end();
+    nodes.erase(end, nodes.end());
+    return some;
+  }
+
+  /// A combination with (grad x + v, E v) is one pass with it.
+  bool lifts() {
+    makers([](const Node &n) {
+      return n.kind == LIFT && int(n.source.size()) == bool(n.part & IMAGE) + bool(n.part & FIELD);
+    });
+    for (int i = 0; i < int(nodes.size()); ++i) {
+      Node &n = nodes[i];
+      if (n.kind != SUM || n.source.size() > 3)
+        continue;
+      auto lift = [&](const Term &t) { return maker[t.v] != NONE; };
+      const auto at = std::find_if(n.source.begin(), n.source.end(), lift);
+      if (std::count_if(n.source.begin(), n.source.end(), lift) != 1 || !inner(at->v))
+        continue;
+      const int from = maker[at->v];
+      Terms source = at->c * nodes[from].source;
+      n.source.erase(at);
+      append(source, n.source);
+      n.source = std::move(source);
+      n.kind = LIFT;
+      n.what = nodes[from].what;
+      n.part = nodes[from].part;
+      n.across = nodes[from].across;
+      drop(from);
+      return true;
+    }
+    return false;
+  }
+
+  bool sums() {
+    makers([](const Node &n) { return n.kind == SUM; });
+    for (int i = 0; i < int(nodes.size()); ++i) {
+      const int kind = nodes[i].kind;
+      if (kind != SUM && kind != SHRINK && kind != TANGENT && kind != MASK && kind != SOLVE &&
+          kind != PROX && kind != SWEEP)
+        continue;
+      const Terms &source = nodes[i].source;
+      for (int k = 0; k < int(source.size()); ++k)
+        if (inner(source[k].v) &&
+            source.size() + nodes[maker[source[k].v]].source.size() - 1 <= std::size_t(TERMS)) {
+          join(i, k);
+          return true;
+        }
+    }
+    return false;
+  }
+
+public:
+  Simplified(Nodes given, const std::vector<int> &kept, std::size_t arrays)
+      : nodes(std::move(given)), keep(arrays), uses(arrays), maker(arrays) {
+    for (int v : kept)
+      keep[v] = 1;
+    do {
+      std::fill(uses.begin(), uses.end(), 0);
+      for (const Node &n : nodes)
+        n.reads([&](int v) { ++uses[v]; });
+    } while (idle() || lifts() || sums());
+  }
+  Nodes &&result() { return std::move(nodes); }
+};
+
+inline Nodes simplified(Nodes nodes, const std::vector<int> &keep, std::size_t arrays) {
+  return Simplified(std::move(nodes), keep, arrays).result();
+}
+
+// --- a list that runs ---------------------------------------------------------------
+
+/// A list of operations as the loops have them, in which every array it makes
+/// has a place in memory for as long as somebody reads it.
+class Compiled {
+public:
+  Nodes steps;
+  std::vector<Shape> shapes; // of the arrays
+  std::vector<int> inputs, outputs;
+  std::vector<char> spent;      // by array: an input whose memory is this list's
+  std::vector<int> first, last; // by array: the steps that make and last read it
+  std::vector<Shape> cells;     // the places
+  std::vector<int> cell;        // by array: its place
+  std::vector<int> idle;        // inputs that a solve does not need: they may wait elsewhere
+  int solve = NONE;             // the step that is one
+  std::vector<Op> ops;
+  Layer layer{};
+
+  Compiled(Nodes nodes, std::vector<Shape> sizes, std::vector<int> given, std::vector<int> made,
+           const std::vector<char> &lent, const std::vector<What> &whats, int learned)
+      : shapes(std::move(sizes)), inputs(std::move(given)), outputs(std::move(made)),
+        gradient(learned) {
+    nodes = simplified(std::move(nodes), outputs, shapes.size());
+    std::vector<char> back(shapes.size());
+    for (std::size_t i = 0; i < std::min(lent.size(), inputs.size()); ++i)
+      back[inputs[i]] = lent[i];
+    for (int v : outputs)
+      back[v] = 0;
+    for (Node &n : nodes)
+      lower(n, whats);
+    spent = std::move(back);
+    spent.resize(shapes.size());
+    for (int i = 0; i < int(steps.size()); ++i)
+      if (steps[i].kind == SOLVE) {
+        if (solve != NONE)
+          throw std::invalid_argument("a step has at most one linear solve");
+        solve = i;
+      }
+    place();
+    wait();
+    write(whats);
+  }
+  Compiled(const Compiled &) = delete; // `ops` has addresses of `numbers`
+
+  /// Memory beside the inputs, in arrays as large as the first.
+  double vectors() const {
+    std::vector<char> own(cells.size(), 1);
+    for (int v : inputs)
+      own[cell[v]] = 0;
+    double n = 0;
+    for (std::size_t k = 0; k < cells.size(); ++k)
+      n += own[k] ? double(entries(cells[k])) : 0;
+    return n / double(std::max<int64_t>(entries(shapes[0]), 1));
+  }
+
+  /// The coefficients for these values of the scalars.  The solve's rho, or 0.
+  double set(const std::vector<double> &values) {
+    double rho = 0;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      const Node &s = steps[i];
+      Op &o = ops[i];
+      for (std::size_t k = 0; k < s.source.size(); ++k)
+        o.c[slot(s, int(k))] = s.source[k].c.value(values);
+      if (s.kind == SHRINK || s.kind == TANGENT) {
+        o.t = s.t.value(values);
+        o.lift = s.lifted ? o.t : 0;
+      } else if (s.kind == SOLVE) {
+        rho = s.t.value(values);
+        o.c[0] = rho;
+        o.c[1] = rho * identities;
+      }
+    }
+    return rho;
+  }
+
+  /// The gradients of the learned scalars, after a run.
+  const std::vector<double> &gradients() {
+    std::fill(gradient.begin(), gradient.end(), 0.0);
+    for (std::size_t i = 0; i < steps.size(); ++i)
+      if (steps[i].learned != NONE)
+        gradient[steps[i].learned] += steps[i].by * numbers[i];
+    return gradient;
+  }
+
+private:
+  std::vector<double> numbers, gradient;
+  int identities = 0; // of the linear system
+
+  int extra(int like) {
+    shapes.push_back(Shape(shapes[like]));
+    return int(shapes.size()) - 1;
+  }
+
+  /// The first terms of a sum that is too long go into one of their own.
+  void shorten(Node &n, int like) {
+    while (n.source.size() > std::size_t(TERMS)) {
+      const auto end = n.source.begin() + TERMS;
+      steps.push_back(sum(extra(like), Terms(n.source.begin(), end)));
+      n.source.erase(n.source.begin() + 1, end);
+      n.source[0] = {{}, steps.back().out};
+    }
+  }
+
+  /// An operation as the loops have it: a derivative and a solve work in place on
+  /// a sum that is formed first.
+  void lower(Node n, const std::vector<What> &whats) {
+    if (n.kind == SUM) {
+      shorten(n, n.out);
+    } else if ((n.kind == TANGENT || n.kind == MASK || n.kind == SHRINK || n.kind == SOLVE ||
+                n.kind == SWEEP) &&
+               n.source.size() > std::size_t(TERMS)) {
+      Node whole = sum(extra(n.out), std::move(n.source));
+      n.source = {{{}, whole.out}};
+      shorten(whole, n.out);
+      steps.push_back(std::move(whole));
+    }
+    if (n.kind == TANGENT || n.kind == MASK || n.kind == SWEEP) {
+      steps.push_back(sum(n.out, std::move(n.source)));
+      n.source.clear();
+    } else if (n.kind == SOLVE) {
+      for (int &v : n.room)
+        v = extra(n.out);
+      if (n.dual != NONE)
+        n.room[0] = n.dual;
+      // The right side by itself, as its norm is what the tolerance is of: then
+      // nobody needs e beside the residual made of it.
+      const auto e =
+          std::find_if(n.source.begin(), n.source.end(), [&](const Term &t) { return t.v == n.e; });
+      if (n.known == Known::Both && e != n.source.end()) {
+        Terms whole = n.source;
+        for (Term &t : whole)
+          t.v = t.v == n.e ? n.b : t.v;
+        n.known = Known::Residual;
+        n.e = n.b = NONE;
+        if (whats[n.what].tol > 0) {
+          Node norm;
+          norm.kind = NORM;
+          norm.source = std::move(whole);
+          norm.across = 0;
+          steps.push_back(std::move(norm));
+        }
+      }
+      steps.push_back(sum(n.room[0], std::move(n.source)));
+      steps.push_back(sum(n.out, n.start == NONE ? Terms{} : Terms{{{}, n.start}}));
+      n.source.clear();
+      n.started = n.start != NONE;
+      n.start = NONE;
+    }
+    steps.push_back(std::move(n));
+  }
+
+  /// The place of every array: those that are read for the last time leave
+  /// theirs to the next of the same shape, a sum's already to its result.
+  /// Conjugate gradients have the first four.
+  void place() {
+    const int count = int(shapes.size()), end = int(steps.size());
+    first.assign(count, NONE);
+    last.assign(count, NONE);
+    std::vector<int> order; // as they are met
+    std::vector<char> met(count);
+    auto meet = [&](int v) {
+      if (!met[v])
+        order.push_back(v);
+      met[v] = 1;
+    };
+    for (int i = 0; i < end; ++i) {
+      auto seen = [&](int v) {
+        if (!met[v])
+          first[v] = i;
+        meet(v);
+        last[v] = i;
+      };
+      steps[i].reads(seen);
+      steps[i].writes(seen);
+    }
+    for (const auto *all : {&inputs, &outputs})
+      for (int v : *all)
+        if (!spent[v])
+          last[v] = end;
+
+    struct Span {
+      int from, to;
+    };
+    std::vector<std::vector<Span>> busy;
+    cell.assign(count, NONE);
+    auto occupy = [&](int v, int k, Span span) {
+      if (k == int(cells.size())) {
+        cells.push_back(shapes[v]);
+        busy.emplace_back();
+      }
+      busy[k].push_back(span);
+      cell[v] = k;
+    };
+    /// The first place that `v` may have, or a new one.
+    auto found = [&](int v, auto fits, const Terms &near) {
+      auto free = [&](int k) {
+        return cells[k] == shapes[v] && std::all_of(busy[k].begin(), busy[k].end(), fits);
+      };
+      for (const Term &t : near)
+        if (cell[t.v] != NONE && free(cell[t.v]))
+          return cell[t.v];
+      int k = 0;
+      while (k < int(cells.size()) && !free(k))
+        ++k;
+      return k;
+    };
+
+    if (solve != NONE) {
+      const Node &s = steps[solve];
+      for (int v : {s.out, s.room[0], s.room[1], s.room[2]})
+        occupy(v, int(cells.size()), {first[v], last[v]});
+    }
+    for (int v : inputs) {
+      // One that nobody reads has a place too, not that of another input.  One
+      // that is spent lends its memory to a vector of the solve, whose first value
+      // may be a sum with it.
+      const int to = last[v] == NONE ? 0 : last[v];
+      first[v] = -1;
+      meet(v);
+      auto fits = [&](const Span &s) {
+        return to < s.from || (to == s.from && steps[s.from].kind == SUM);
+      };
+      occupy(v, spent[v] ? found(v, fits, {}) : int(cells.size()), {-1, to});
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return first[a] < first[b]; });
+    for (int v : order) {
+      if (cell[v] != NONE)
+        continue;
+      const int start = first[v], to = last[v], kind = steps[start].kind;
+      const bool inside = kind == SUM || kind == SHRINK || kind == LIFT;
+      auto fits = [&](const Span &s) {
+        return s.to < start || to < s.from || (inside && s.from < s.to && s.to == start);
+      };
+      occupy(v, found(v, fits, steps[start].source), {start, to});
+    }
+  }
+
+  /// What a solve does not need may wait for its end in host memory.
+  void wait() {
+    if (solve == NONE)
+      return;
+    std::vector<char> later(shapes.size());
+    for (int i = solve + 1; i < int(steps.size()); ++i)
+      steps[i].reads([&](int v) { later[v] = 1; });
+    steps[solve].reads([&](int v) { later[v] = 0; });
+    for (int v : inputs)
+      if (spent[v] && later[v])
+        idle.push_back(v);
+  }
+
+  /// Where source k stands in an `Op`.
+  static int slot(const Node &n, int k) {
+    if (n.kind != LIFT)
+      return k;
+    const int own = bool(n.part & IMAGE) + bool(n.part & FIELD);
+    return k >= own ? 2 + k - own : n.part == FIELD ? 1 : k;
+  }
+
+  void write(const std::vector<What> &whats) {
+    ops.assign(std::max<std::size_t>(steps.size(), 1), Op{});
+    numbers.assign(steps.size(), 0.0);
+    auto at = [&](int v) { return v == NONE ? NONE : cell[v]; };
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      const Node &s = steps[i];
+      Op &o = ops[i];
+      o.kind = s.kind;
+      o.terms = int32_t(s.source.size());
+      if (s.kind == LIFT) {
+        o.terms -= bool(s.part & IMAGE) + bool(s.part & FIELD);
+        o.in[0] = o.in[1] = NONE;
+      }
+      for (std::size_t k = 0; k < s.source.size(); ++k)
+        o.in[slot(s, int(k))] = cell[s.source[k].v];
+      if (s.point != NONE)
+        o.in[0] = cell[s.point];
+      o.out = at(s.out);
+      o.dual = at(s.dual);
+      o.size = entries(shapes[s.out != NONE ? s.out : s.source[0].v]);
+      if (s.learned != NONE)
+        o.result = &numbers[i];
+      if (s.kind == SHRINK || s.kind == TANGENT) {
+        const What &w = whats[s.what];
+        const bool second = s.kind == TANGENT && s.part;
+        o.layout = second ? w.second : w.first;
+        o.split = second || (s.kind == SHRINK && w.second) ? w.split : 0;
+        if (s.kind == SHRINK && w.second) {
+          o.second = w.second;
+          o.ratio = w.ratio;
+        }
+      } else if (s.kind == LIFT || s.kind == DROP || s.kind == SWEEP) {
+        const What &w = whats[s.what];
+        o.grid = w.grid;
+        o.size = entries(w.image);
+        o.part = s.kind == LIFT ? w.plain : s.part;
+      } else if (s.kind == SOLVE) {
+        o.terms = s.started;
+        if (s.known != Known::Nothing) {
+          o.terms = READY;
+          o.in[0] = at(s.e);
+          o.in[1] = at(s.b);
+        }
+        identities = whats[s.what].identities;
+        layer.tol = whats[s.what].tol;
+        layer.iters = whats[s.what].iters;
+      }
+    }
+    layer.ops = ops.data();
+    layer.count = int64_t(steps.size());
+    layer.check = 1;
+  }
+};
+
+// --- a step and its transpose -------------------------------------------------------
+
+/// What a step keeps for its transpose: an array it has, or a sum of them that
+/// it forms for nothing else.
+struct Kept {
+  int v = NONE;
+  std::vector<std::pair<double, int>> terms = {};
+
+  bool operator==(const Kept &o) const { return v == o.v && terms == o.terms; }
+  int like() const { return v == NONE ? terms[0].second : v; }
+};
+using Flags = std::vector<char>;
+
+/// The operations of a step, on arrays by number: those that none of them makes
+/// come from outside.
+class Step {
+public:
+  Nodes nodes;
+  std::vector<Shape> shapes;
+  std::vector<What> whats;
+  std::vector<int> inputs, outputs;
+  std::vector<int> learned; // by scalar: its place among the learned ones, or NONE
+  int constant = NONE;      // an array that every step has
+  int count = 0;            // of the learned scalars
+
+  int array(Shape shape) {
+    shapes.push_back(std::move(shape));
+    return int(shapes.size()) - 1;
+  }
+
+  /// The list is complete.
+  void finish(std::vector<int> made, const Flags &learns, int always) {
+    outputs = std::move(made);
+    constant = always;
+    learned.assign(learns.size(), NONE);
+    count = 0;
+    for (std::size_t k = 0; k < learns.size(); ++k)
+      if (learns[k])
+        learned[k] = count++;
+    std::vector<char> own(shapes.size());
+    for (const Node &n : nodes)
+      n.writes([&](int v) { own[v] = 1; });
+    inputs.clear();
+    for (int v = 0; v < int(shapes.size()); ++v)
+      if (!own[v])
+        inputs.push_back(v);
+  }
+
+  /// The step itself.  It also returns what it keeps, `saved`; the inputs that
+  /// are `lent` lose their values.
+  Compiled *forward(const std::vector<Kept> &saved, const Flags &lent) const {
+    Nodes all = nodes;
+    std::vector<Shape> sizes = shapes;
+    std::vector<int> made = outputs;
+    for (const Kept &k : saved) {
+      int v = k.v;
+      if (v == NONE) {
+        v = int(sizes.size());
+        sizes.push_back(Shape(sizes[k.like()]));
+        Terms terms;
+        int at = 0; // behind the last operation that makes one of them
+        for (const auto &[c, w] : k.terms) {
+          terms.push_back({{c, {}}, w});
+          for (int i = at; i < int(all.size()); ++i)
+            if (all[i].makes(w))
+              at = i + 1;
+        }
+        all.insert(all.begin() + at, sum(v, std::move(terms)));
+      }
+      made.push_back(v);
+    }
+    return new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats, 0);
+  }
+
+  /// What the transpose reads, for the inputs that `needs` a gradient.
+  const std::vector<Kept> &saved(const Flags &needs);
+
+  struct Backward {
+    Compiled *list;
+    std::vector<int> wants;  // of `saved(needs)`, by place
+    std::vector<int> places; // by input that needs one: its gradient's output, or NONE
+  };
+  /// The list that turns the gradients of the outputs, where `given`, into those
+  /// of the inputs that `needs` them and of the learned scalars.  Its inputs are
+  /// what it wants of the step, of which with `fresh` it may use the memory,
+  /// and those gradients, of which `lent` lose their values.
+  Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh);
+
+private:
+  friend class Transpose;
+  using Sum = std::vector<std::pair<int, double>>; // arrays with their factors, sorted
+  std::map<Flags, std::vector<Kept>> kept;
+  std::map<Flags, std::set<Sum>> mixed; // see `Transpose::pair`
+};
+
+class Transpose {
+  Step &step;
+  const Flags &needs;
+  std::vector<char> moving; // the values that depend on something learned
+  std::vector<Terms> to;    // the gradient of each array, as a sum not formed yet
+
+  // The gradient of scalar k is a sum of c Re <a, v> over arrays v of the step.
+  // Those with the same a need only the sum of their c v.
+  struct Dot {
+    int a, k;
+    std::vector<std::pair<double, int>> terms;
+  };
+  std::vector<Dot> dots;
+
+  // Results of a lift, many images each, that are not formed: the operator and
+  // what goes in, the image or the field.  A sum is one such result.
+  struct Lift {
+    int what = NONE;
+    bool field = false;
+    int v = NONE;
+    uint32_t across = EVERY;
+  };
+  std::vector<Lift> lifts; // by array
+  struct Joined {
+    int what;
+    std::vector<std::pair<Coefficient, Lift>> own;
+    std::array<int, 2> made; // the image and the field
+  };
+  std::vector<Joined> joined;
+
+  bool lifted(int v) const { return v < int(lifts.size()) && lifts[v].what != NONE; }
+
+  bool moves(const Coefficient &c) const {
+    return std::any_of(c.scalars.begin(), c.scalars.end(),
+                       [&](int k) { return step.learned[k] != NONE; });
+  }
+  int fresh(const Shape &shape) {
+    shapes.push_back(Shape(shape));
+    return int(shapes.size()) - 1;
+  }
+  /// An array of the step, or a sum of them, by its number here
+  int old(const Kept &k) {
+    for (std::size_t i = 0; i < held.size(); ++i)
+      if (held[i] == k)
+        return at[i];
+    held.push_back(k);
+    at.push_back(fresh(step.shapes[k.like()]));
+    return at.back();
+  }
+  void add(int v, const Terms &terms) {
+    if (moving[v])
+      append(to[v], terms);
+  }
+  void dot(int a, const Coefficient &c, int v, double factor = 1) {
+    const int k = step.learned[c.scalars[0]];
+    auto same = [&](const Dot &d) { return d.a == a && d.k == k; };
+    auto d = std::find_if(dots.begin(), dots.end(), same);
+    if (d == dots.end())
+      d = dots.insert(d, {a, k, {}});
+    d->terms.push_back({factor * c.factor, v});
+  }
+
+  /// A sum of arrays that are formed: maybe one there is already.
+  int total(const Terms &terms, const Shape &shape) {
+    if (terms.size() == 1 && terms[0].c.one())
+      return terms[0].v;
+    const int out = fresh(shape);
+    nodes.push_back(sum(out, terms));
+    return out;
+  }
+
+  /// The terms, with those of `lifts` as one array, formed now.
+  Terms joint(const Terms &terms) {
+    std::vector<int> whats;
+    Terms rest;
+    for (const Term &t : terms)
+      if (!lifted(t.v))
+        rest.push_back(t);
+      else if (std::find(whats.begin(), whats.end(), lifts[t.v].what) == whats.end())
+        whats.push_back(lifts[t.v].what);
+    for (int what : whats) {
+      Joined all{what, {}, {NONE, NONE}};
+      for (const Term &t : terms)
+        if (lifted(t.v) && lifts[t.v].what == what)
+          all.own.push_back({t.c, lifts[t.v]});
+      double size = all.own[0].first.factor;
+      size = size ? size : 1;
+      for (auto &[c, lift] : all.own)
+        c.factor /= size;
+      auto same = [&](const Joined &j) {
+        return j.what == what && std::equal(j.own.begin(), j.own.end(), all.own.begin(),
+                                            all.own.end(), [](const auto &a, const auto &b) {
+                                              return a.first == b.first &&
+                                                     a.second.field == b.second.field &&
+                                                     a.second.v == b.second.v;
+                                            });
+      };
+      const What &w = step.whats[what];
+      auto known = std::find_if(joined.begin(), joined.end(), same);
+      if (known == joined.end()) {
+        for (int field : {0, 1}) {
+          Terms some;
+          for (const auto &[c, lift] : all.own)
+            if (lift.field == bool(field))
+              some.push_back({c, lift.v});
+          Shape shape = w.image;
+          if (field)
+            shape.insert(shape.begin(), w.axes);
+          if (!some.empty())
+            all.made[field] = total(some, shape);
+        }
+        known = joined.insert(joined.end(), std::move(all));
+      }
+      Node n;
+      n.kind = LIFT;
+      n.what = what;
+      n.across = known->own[0].second.across;
+      for (int field : {0, 1})
+        if (known->made[field] != NONE) {
+          n.source.push_back({{size, {}}, known->made[field]});
+          n.part |= field ? FIELD : IMAGE;
+        }
+      n.out = fresh(w.result);
+      rest.insert(rest.begin(), {{}, n.out});
+      nodes.push_back(std::move(n));
+    }
+    return rest;
+  }
+  int formed(const Terms &terms, const Shape &shape) { return total(joint(terms), shape); }
+
+  /// One operation on one array, whose result is a gradient of array v.
+  Node &apply(const Node &n, int32_t kind, int v, Terms source) {
+    Node back;
+    back.kind = kind;
+    back.source = std::move(source);
+    back.out = fresh(step.shapes[v]);
+    back.what = n.what;
+    back.across = n.across;
+    nodes.push_back(std::move(back));
+    return nodes.back();
+  }
+
+  void operation(const Node &n, Terms terms, const Terms &duals);
+  void shrinkage(const Node &n, Terms pull, const Terms &duals);
+  void solve(const Node &n, const Terms &terms);
+  void pair();
+
+public:
+  Nodes nodes;
+  std::vector<Shape> shapes;
+  std::vector<Kept> held; // arrays of the step, or sums of them, and
+  std::vector<int> at;    // their numbers here
+  std::vector<int> incoming, outputs, places;
+
+  Transpose(Step &of, const Flags &wanted, const Flags &given) : step(of), needs(wanted) {
+    const std::size_t arrays = step.shapes.size();
+    moving.assign(arrays, 0);
+    to.resize(arrays);
+    for (std::size_t i = 0; i < step.inputs.size(); ++i)
+      moving[step.inputs[i]] = needs[i];
+    for (const Node &n : step.nodes) {
+      const bool inside = std::any_of(n.source.begin(), n.source.end(),
+                                      [&](const Term &t) { return moving[t.v] || moves(t.c); }) ||
+                          (n.b != NONE && moving[n.b]) || moves(n.t);
+      if (inside)
+        for (int v : {n.out, n.dual})
+          if (v != NONE)
+            moving[v] = 1;
+    }
+    for (std::size_t i = 0; i < step.outputs.size(); ++i)
+      if (given[i]) {
+        incoming.push_back(fresh(step.shapes[step.outputs[i]]));
+        add(step.outputs[i], {{{}, incoming.back()}});
+      }
+    for (auto n = step.nodes.rbegin(); n != step.nodes.rend(); ++n) {
+      Terms terms = std::exchange(to[n->out], {}), duals;
+      if (n->dual != NONE)
+        duals = std::exchange(to[n->dual], {});
+      if (!terms.empty() || !duals.empty())
+        operation(*n, std::move(terms), duals);
+    }
+    pair();
+    for (std::size_t i = 0; i < step.inputs.size(); ++i) {
+      const int v = step.inputs[i];
+      if (!needs[i])
+        continue;
+      if (to[v].empty()) {
+        places.push_back(NONE);
+        continue;
+      }
+      const int made = formed(to[v], step.shapes[v]);
+      places.push_back(int(outputs.size()));
+      outputs.push_back(made);
+    }
+  }
+};
+
+inline void Transpose::operation(const Node &n, Terms terms, const Terms &duals) {
+  const Shape &shape = step.shapes[n.out];
+  switch (n.kind) {
+  case SUM: {
+    if (std::any_of(n.source.begin(), n.source.end(), [&](const Term &t) { return moves(t.c); })) {
+      const int a = formed(terms, shape);
+      terms = {{{}, a}};
+      for (const Term &t : n.source)
+        if (moves(t.c))
+          dot(a, t.c, t.v);
+    }
+    for (const Term &t : n.source)
+      add(t.v, t.c * terms);
+    break;
+  }
+  case RUN: {
+    const int v = n.source[0].v;
+    if (!moving[v])
+      break;
+    Coefficient factor;
+    if (terms.size() == 1) // A^H (c v) = c A^H v
+      factor = std::exchange(terms[0].c, {});
+    const int from = formed(terms, shape);
+    Node &back = apply(n, RUN, v, {{{}, from}});
+    back.adjoint = !n.adjoint;
+    add(v, {{factor, back.out}});
+    break;
+  }
+  case SHRINK:
+  case CLAMP:
+    shrinkage(n, std::move(terms), duals);
+    break;
+  case DROP: {
+    const int v = n.source[0].v;
+    if (!moving[v])
+      break;
+    const int out = fresh(step.shapes[v]); // never formed as it is
+    const int from = formed(terms, shape);
+    lifts.resize(shapes.size());
+    lifts[out] = {n.what, bool(n.part), from, n.across};
+    add(v, {{{}, out}});
+    break;
+  }
+  case LIFT:
+  case SWEEP: {
+    const int from = formed(terms, shape);
+    for (std::size_t k = 0; k < n.source.size(); ++k) {
+      const int v = n.source[k].v;
+      if (!moving[v])
+        continue;
+      Node &back = apply(n, n.kind == LIFT ? DROP : SWEEP, v, {{{}, from}});
+      back.part = n.kind == SWEEP ? !n.part : k == 1 || n.part == FIELD;
+      add(v, {{{}, back.out}});
+    }
+    break;
+  }
+  case SOLVE:
+    if (!terms.empty()) // none from the residual it ends with
+      solve(n, terms);
+    break;
+  default:
+    throw std::invalid_argument("an operation without a transpose");
+  }
+}
+
+inline void Transpose::shrinkage(const Node &n, Terms pull, const Terms &duals) {
+  const int w = n.source[0].v;
+  for (const Term &t : duals) // the dual is w less the result
+    pull.push_back({Coefficient{-1, {}} * t.c, t.v});
+  pull = joint(pull);
+  // An input is kept anyway; otherwise the result is, not another array.
+  const bool lifted = std::find(step.inputs.begin(), step.inputs.end(), w) == step.inputs.end();
+  const int parts = n.kind == SHRINK && step.whats[n.what].second ? 2 : 1;
+  for (int part = 0; part < parts; ++part) { // one after the other in its array
+    Node &back = apply(n, n.kind == SHRINK ? TANGENT : MASK, n.out, pull);
+    const int out = back.out;
+    back.part = part;
+    back.lifted = lifted;
+    if (n.kind == SHRINK) {
+      back.t = Coefficient{part ? step.whats[n.what].ratio : 1, {}} * n.t;
+      if (moves(n.t)) {
+        back.by = back.t.factor;
+        back.learned = step.learned[n.t.scalars[0]];
+      }
+    }
+    const int point = old({lifted ? n.out : w});
+    nodes.back().point = point;
+    pull = {{{}, out}};
+  }
+  append(pull, duals);
+  add(w, pull);
+}
+
+inline void Transpose::solve(const Node &n, const Terms &terms) {
+  Node &back = apply(n, SOLVE, n.out, terms);
+  back.t = n.t;
+  const int out = back.out;
+  add(n.source[0].v, {{{}, out}});
+  if (n.b != NONE) // the source has e in the place of b
+    add(n.b, {{{}, out}});
+  if (!moves(n.t))
+    return;
+  // K moves with rho: -Re <w, sum_j G_j^H G_j x>
+  const What &w = step.whats[n.what];
+  if (w.identities)
+    dot(out, n.t, n.out, -double(w.identities));
+  for (int term : w.terms) {
+    const int x = old({n.out});
+    Node &image = apply(n, RUN, n.out, {{{}, x}});
+    image.what = term;
+    Node pair;
+    pair.kind = DOT;
+    pair.source = {{{}, out}, {{}, image.out}};
+    pair.by = -n.t.factor;
+    pair.learned = step.learned[n.t.scalars[0]];
+    pair.across = 0;
+    nodes.push_back(std::move(pair));
+  }
+}
+
+/// The inner products `dots`, behind what makes the array they share.  Where the
+/// step keeps fewer arrays that way, a scalar's are one, with a sum that the step
+/// forms.
+inline void Transpose::pair() {
+  std::vector<Step::Sum> sums;
+  for (const Dot &d : dots) {
+    std::map<int, double> all;
+    for (const auto &[c, v] : d.terms)
+      all[v] += c;
+    sums.emplace_back(all.begin(), all.end());
+  }
+  auto known = step.mixed.find(needs);
+  if (known == step.mixed.end()) { // the first is for all outputs: the others follow it
+    std::set<int> free{step.constant}, every, alone;
+    for (const Kept &k : held)
+      if (k.v != NONE)
+        free.insert(k.v);
+    std::set<Step::Sum> mixed;
+    std::map<Step::Sum, std::set<int>> apart;
+    for (const auto &s : sums)
+      for (const auto &[v, c] : s)
+        if (!free.count(v))
+          apart[s].insert(v);
+    for (const auto &[s, vs] : apart) {
+      every.insert(vs.begin(), vs.end());
+      if (vs.size() > 1)
+        mixed.insert(s);
+      else
+        alone.insert(vs.begin(), vs.end());
+    }
+    if (mixed.size() + alone.size() >= every.size())
+      mixed.clear();
+    known = step.mixed.emplace(needs, std::move(mixed)).first;
+  }
+  for (std::size_t i = 0; i < dots.size(); ++i) {
+    std::vector<std::pair<double, int>> pairs;
+    if (known->second.count(sums[i])) {
+      Kept whole;
+      for (const auto &[v, c] : sums[i])
+        whole.terms.push_back({c, v});
+      pairs.push_back({1.0, old(whole)});
+    } else {
+      for (const auto &[v, c] : sums[i])
+        pairs.push_back({c, old({v})});
+    }
+    auto behind = nodes.begin();
+    for (auto n = nodes.begin(); n != nodes.end(); ++n)
+      if (n->out == dots[i].a)
+        behind = n + 1;
+    Nodes own;
+    for (const auto &[c, v] : pairs) {
+      Node n;
+      n.kind = DOT;
+      n.source = {{{}, dots[i].a}, {{}, v}};
+      n.by = c;
+      n.learned = dots[i].k;
+      n.across = 0;
+      own.insert(own.begin(), std::move(n));
+    }
+    nodes.insert(behind, own.begin(), own.end());
+  }
+}
+
+inline const std::vector<Kept> &Step::saved(const Flags &needs) {
+  auto known = kept.find(needs);
+  if (known == kept.end())
+    known = kept.emplace(needs, Transpose(*this, needs, Flags(outputs.size(), 1)).held).first;
+  return known->second;
+}
+
+inline Step::Backward Step::backward(const Flags &needs, const Flags &given, const Flags &lent,
+                                     bool fresh) {
+  const std::vector<Kept> &all = saved(needs);
+  Transpose t(*this, needs, given);
+  Backward out{nullptr, {}, t.places};
+  for (const Kept &k : t.held) {
+    const auto at = std::find(all.begin(), all.end(), k);
+    if (at == all.end())
+      throw std::logic_error("a gradient reads what its step did not keep");
+    out.wants.push_back(int(at - all.begin()));
+  }
+  std::vector<int> from = t.at;
+  from.insert(from.end(), t.incoming.begin(), t.incoming.end());
+  Flags own(t.held.size(), fresh);
+  own.insert(own.end(), lent.begin(), lent.end());
+  out.list = new Compiled(std::move(t.nodes), std::move(t.shapes), std::move(from),
+                          std::move(t.outputs), own, whats, count);
+  return out;
+}
+
+} // namespace mrlang::list
+
+#endif
