@@ -96,6 +96,15 @@ void mrlang_cuda_fft_release(void) {
   pthread_mutex_unlock(&lock);
 }
 
+/* The same for whoever is short of memory while the area lies idle: not from
+ * inside a transform, which holds the lock and is about to use it. */
+void mrlang_cuda_fft_release_idle(void) {
+  if (pthread_mutex_trylock(&lock))
+    return;
+  pthread_mutex_unlock(&lock);
+  mrlang_cuda_fft_release();
+}
+
 /* Point a plan at its card's work area, enlarged if that is too small. */
 static int with_area(int plan) {
   uint64_t bytes = plans[plan].bytes;

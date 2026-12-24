@@ -56,6 +56,11 @@ The tape collects them, and C++ runs them as one list (`runtime/layers.h`):
   it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
   backward pass for a new solver.
 - PyTorch sees one node per step. It keeps only what the transposed list reads.
+  A learned scalar's gradient is a sum of inner products of one array with several
+  of the step's: the step then keeps their sum, one array. For ADMM around a network
+  a learned `rho` keeps `z - u - x`, a learned `alpha` keeps `x - z`, beside what the
+  network keeps itself. A block says that terms share a scalar with a coefficient
+  such as `(-1.0, rho)`.
   The derivative of a shrinkage is read off its result, so a step with an L1 norm
   keeps one image, one with an L2 norm none.
 - ADMM's state carries `b - (N + rho K) x`, so a solve starts from the residual the
@@ -94,8 +99,26 @@ step:
 Times of repeated runs differ by up to a third on this machine. IST and ADMM with an
 L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
-its lists take 1 to 3 ms to make for a new operator. Nothing of this has been timed on
-a card yet.
+its lists take 1 to 3 ms to make for a new operator.
+
+On an A40, `bench/layers.py cuda 192`, eight steps; training is milliseconds and the
+peak on the card beside what was held before:
+
+| | PyTorch: forward | training | peak | C++: forward | training | peak |
+|---|---|---|---|---|---|---|
+| 384^2, 8 coils: IST, L1 | 2.6 ms | 6.8 ms | 28 MiB | 2.9 ms | 7.6 ms | 15 MiB |
+| FISTA, L1 | 2.8 | 7.2 | 30 | 3.0 | 8.7 | 16 |
+| ADMM, L1 | 18.5 | 41.7 | 34 | 13.9 | 27.5 | 19 |
+| ADMM, total variation | 20.1 | 48.3 | 51 | 14.3 | 28.3 | 36 |
+| PRIDU, total variation | 3.1 | 9.6 | 48 | 3.4 | 9.2 | 34 |
+| 192^3, 4 coils: IST, L1 | 98.6 | 196 | 1323 | 87.0 | 168 | 702 |
+| FISTA, L1 | 104 | 207 | 1377 | 89.6 | 174 | 810 |
+| ADMM, L1 | 654 | 1145 | 1593 | 466 | 935 | 972 |
+| ADMM, total variation | 778 | 1395 | 3078 | 489 | 992 | 2376 |
+| PRIDU, total variation | 145 | 312 | 2781 | 111 | 238 | 2214 |
+
+On 2-D images IST and FISTA are slower in C++, by up to 0.2 ms a step in training.
+Why has not been looked into.
 
 Not done, as it saves nothing measurable: keeping the gradient step of IST and FISTA
 unformed between iterations, to fuse it with the next shrinkage. On the CPU that
@@ -167,7 +190,17 @@ after (the best of twelve runs; peak memory beside the data):
 
 The machine's speed varies by up to 60 % from run to run, so the L1 and wavelet
 times are the same within what can be told. The rest of the peak is what `A.N`
-works in: an image for every coil or thread. None of this has been timed on a card.
+works in: an image for every coil or thread.
+
+On an A40, `bench/solves.py --device cuda`, before and after; with 8 GB free the
+numbers are the same:
+
+| | an iteration | peak beside the data |
+|---|---|---|
+| ADMM, total variation, 192^3, 8 coils | 231.9 to 217.9 ms | 702 to 486 MiB |
+| ADMM, total variation, 512^2, 8 coils | 6.1 to 5.8 | 18 to 12 |
+| ADMM, L1, 256^3, 4 coils | 153.9 to 153.2 | 1024 to 896 |
+| FISTA, wavelets, 256^3, 4 coils (after only) | 62.1 | 658 |
 
 The same sources compiled with `MRLANG_REAL=double` are the module for `complex128`
 (`solvers64_*.so`), loaded when such data first arrives. Low rank and wavelets compute

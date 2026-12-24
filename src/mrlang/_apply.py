@@ -38,6 +38,8 @@ class Step:
         which are zero here."""
         if self.packed is None:
             words = _call.blank(self.op.ishape)
+            if device.type == "cuda" and device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
             for w in map(resolved, self.weights):
                 if not isinstance(w, torch.Tensor):
                     words.append(int(w))
@@ -62,10 +64,9 @@ class Plan:
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
     text, weights = form(op, device=device, dtype=dtype)
 
-    def better(plain, lines) -> bool:
-        if getattr(op, "_in_lines", False):
-            return True
-        ways = {"plain": plain, "lines": lines}
+    def better(ways: dict) -> str:
+        if getattr(op, "_in_lines", False) and "lines" in ways:
+            return "lines"
 
         def runs():
             x = torch.ones(op.ishape, dtype=dtype, device=device)
@@ -79,10 +80,17 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         # Maps still to be made (``CoilKernels``) are none for a trial.
         later = any(hasattr(w, "make") for w in weights)
         tried = None if later else runs
-        return _choices.kernel_of(op, text, tried, device) == "lines"
+        return _choices.kernel_of(op, text, tried, device, tuple(ways))
 
     double = dtype == torch.complex128
-    fn = kernel(text, op._even(), device.type, double=double, better=better)
+    fn = kernel(
+        text,
+        op._even(),
+        device.type,
+        double=double,
+        better=better,
+        inside=lambda: _choices.inside(op),
+    )
     return Step(op, fn, weights) if fn is not None else None
 
 
@@ -332,18 +340,10 @@ def describe(op: LinearOperator, device: torch.device) -> str:
     for why in _reasons(op, []):
         lines.append(f"  {'items' if ' items' in why else 'normal'}: {why}")
     for costs in _costs(op, []):
-        from . import _cost
+        from . import _schedules
 
-        model = _cost.DEVICES.get(costs["device"])
-        if model is None:
-            continue
-        found = _cost.candidates(costs["spatial"], has=costs["has"])
-        lines.append(
-            "  estimated per coil, cheapest first (reported only, thresholds "
-            f"decide; device numbers: {model.name}):"
-        )
-        text = _cost.table(found, model, costs["chosen"])
-        lines += ["    " + row for row in text.splitlines()]
+        lines.append("  predicted for all coils, and held on the card for one:")
+        lines += ["    " + r for r in _schedules.table(costs["found"], costs["chosen"])]
     from . import _stream
 
     lines += _stream.explain(op, device)

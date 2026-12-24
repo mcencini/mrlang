@@ -1,0 +1,133 @@
+"""Which schedule a normal operator off the grid takes on a card
+(mrlang._schedules): the predictions against the A40's timings, the rule, and
+what NUFFT makes of it.  No card needed."""
+
+import dataclasses
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _choices, _schedules
+
+GiB = 1 << 30
+
+
+@pytest.fixture
+def a40():
+    return _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+
+
+def every(m, n, coils, rank, storage=2, **more):
+    has = ("sets", "grid", "pairs", "lines", *(("octet",) if rank == 1 else ()))
+    long = tuple(2 * k for k in n)
+    found = _schedules.found(
+        m, coils, rank, n, long, has=has, storage=storage, octet_grid=long, **more
+    )
+    return {s.label: s for s in found}
+
+
+def test_the_orders_that_were_measured(a40):
+    """192^3 and 256^3 at rank 4 (roadmap, "On a card"): the convolution whole
+    before in four units and bartorch's pairs, before the doubled grid with
+    library transforms, before the sets one by one."""
+    for n, coils in ((192, 4), (192, 8), (256, 2)):
+        s = every(a40, (n,) * 3, coils, 4, fast=lambda splits: splits in (0, 2))
+        times = [s[k].seconds for k in ("lines", "pairs", "grid", "sets")]
+        assert times == sorted(times)
+        assert s["pairs"].seconds == s["lines/4"].seconds  # the same passes
+
+
+def test_units_hold_less_and_take_longer(a40):
+    s = every(a40, (160, 192, 224), 4, 3)
+    units = [s[k] for k in ("lines", "lines/2", "lines/4", "lines/8")]
+    assert [u.held for u in units] == sorted((u.held for u in units), reverse=True)
+    assert units[-1].held < units[0].held / 3
+    assert units[-1].seconds > units[0].seconds
+
+
+def test_twice_the_coils_twice_the_time_and_no_more_memory(a40):
+    one, two = (every(a40, (128,) * 3, c, 2) for c in (4, 8))
+    for name in one:
+        assert two[name].held == one[name].held or name == "sets"
+        assert two[name].seconds == pytest.approx(2 * one[name].seconds, rel=0.3)
+
+
+def test_the_fastest_that_fits_and_the_leanest_of_equals():
+    of = _schedules.Schedule
+    fast, equal = of("lines", 1.00, 4 * GiB), of("pairs", 1.04, 1 * GiB)
+    lean = of("sets", 3.0, GiB // 4)
+    assert _schedules.best([fast, equal, lean], 40 * GiB) == equal
+    slower = dataclasses.replace(equal, seconds=1.4)
+    assert _schedules.best([fast, slower, lean], 40 * GiB) == fast
+    assert _schedules.best([fast, slower, lean], 4 * GiB) == slower
+    assert _schedules.best([fast, slower, lean], GiB // 4) == lean  # nothing fits
+
+
+def test_a_function_on_the_host_crosses_behind_the_work(a40):
+    m = dataclasses.replace(a40, crossing=1e9)
+    unit = 10**8  # a tenth of a second
+    assert _schedules.crossed(0.2, unit, 4, 2, m) == pytest.approx(0.8)
+    assert _schedules.crossed(0.05, unit, 4, 2, m) == pytest.approx(0.4)
+    assert _schedules.crossed(0.05, unit, 4, 1, m) > 0.4
+
+
+@pytest.fixture
+def card(monkeypatch, a40):
+    """What a NUFFT finds where its samples are on a card."""
+    from mrlang import _nufft, _paired, _stream
+
+    monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 40)
+    monkeypatch.setattr(_choices, "machine", lambda device: a40)
+    monkeypatch.setattr(_paired, "takes", lambda n, rank: len({*n}) == 1)
+    monkeypatch.setattr(_paired, "octet_grid", lambda n: None)
+    fake = type("D", (), {"type": "cuda", "index": 0})()
+
+    def of(A):
+        A.traj = type("T", (), {"device": fake})()
+        A.__dict__.setdefault("_grid_axes", (False,) * len(A.spatial))
+        return A
+
+    monkeypatch.setattr(_nufft, "_slots", lambda slot, device: 2)
+    return of
+
+
+def _samples(n, frames=None):
+    lead = (200,) if frames is None else (frames, 200)
+    return (torch.rand(*lead, len(n)) - 0.5) * min(n)
+
+
+def test_a_schedule_asked_for_by_name_is_held_to_the_budget(card):
+    """``toeplitz="lines"`` takes units by parity until its function fits."""
+    n = (16, 16, 16)
+    A = card(
+        mr.NUFFT(_samples(n, 4), (2, *n), basis=torch.randn(2, 4), toeplitz="lines")
+    )
+    assert A._scheduled().splits == 0
+    with mr.memory(budget=1100 << 10):
+        assert A._scheduled().splits == 1
+    with mr.memory(budget=1 << 10):
+        assert A._scheduled().splits == 3
+    A.toeplitz = "pairs"
+    assert A._scheduled().name == "pairs"
+
+
+def test_the_default_follows_the_budget(card):
+    n = (128, 128, 128)
+    A = card(mr.NUFFT(_samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6)))
+    whole = A._scheduled()
+    assert (whole.name, whole.splits) == ("lines", 0)
+    with mr.memory(budget=whole.held):  # half of it is what a schedule may take
+        assert A._scheduled().held <= whole.held / 2
+    B = card(mr.NUFFT(_samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6)))
+    B._sets_only = True
+    assert not any(s.name == "lines" for s in B._schedules())
+    C = card(
+        mr.NUFFT(
+            _samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6, dtype=torch.cfloat)
+        )
+    )
+    assert {s.name for s in C._schedules()} == {"sets", "grid"}
+    out = type("Out", (), {})()
+    A._count_costs(out)
+    text = "\n".join(_schedules.table(out._costs["found"], out._costs["chosen"]))
+    assert "* lines " in text and "MiB" in text

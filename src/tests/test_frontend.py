@@ -2012,6 +2012,19 @@ def _loadable() -> list[str]:
     return ["-static"] if sys.platform == "win32" else []
 
 
+#: The same load, middle and store in the passes of our own transform, and as
+#: callbacks of a library's (runtime/cuda/lines/callbacks.cuh), a few images at
+#: a time.
+AROUND = pytest.mark.parametrize(
+    "define",
+    [
+        (),
+        ("MRLANG_LINES_LIBRARY", "MRLANG_LINES_CALLBACKS", "MRLANG_LINES_BATCH=2400"),
+    ],
+    ids=["passes", "callbacks"],
+)
+
+
 def _host_line_kernel(op, tmp_path, define=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
@@ -2509,11 +2522,12 @@ def test_generated_line_kernels_for_cartesian_normals(shape, coils, middle, tmp_
 @pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("middle", ["each", "shared", "basis"])
-def test_generated_line_kernels_over_items(shape, coils, middle, tmp_path):
+@AROUND
+def test_generated_line_kernels_over_items(shape, coils, middle, define, tmp_path):
     """An axis of items (frames, contrasts) in front of the image's: each
     goes through the same kernels with its own part of the weights."""
     g = torch.Generator().manual_seed(11)
-    frames, count = 4, 2
+    frames, count = 5, 2
     rows = (count,) if middle == "basis" else ()
     lead = (coils,) if coils else ()
     full = (*lead, frames, *rows, *shape)
@@ -2531,7 +2545,7 @@ def test_generated_line_kernels_over_items(shape, coils, middle, tmp_path):
         maps = torch.randn(coils, 1, *(1,) * len(rows), *shape, dtype=torch.complex64)
         C = mr.Coils(maps, image)
         op = C.H @ op @ C
-    made = _host_line_kernel(op, tmp_path)
+    made = _host_line_kernel(op, tmp_path, define)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     try:
@@ -2861,11 +2875,51 @@ def test_function_kept_only_where_the_samples_reach(shape, streamed):
     assert "the samples reach" not in A.N.plan()
 
 
+@pytest.mark.parametrize("shape", [(8, 12, 10), (16, 24)])
+@pytest.mark.parametrize("middle", ["mask", "matrix", "places", "frames"])
+def test_whole_readouts_are_left_alone_inside_the_library_transform(
+    shape, middle, tmp_path
+):
+    """Where the function does not vary along the last axis the callbacks make
+    no transform along it: a batch of the others, read from and written to the
+    image's own order (bartorch's grid_index, src/csrc/ops/grid.cuh)."""
+    from mrlang import _choices
+    from mrlang._linop import keep_places
+
+    g = torch.Generator().manual_seed(12)
+    rows = (3,) if middle in ("matrix", "places") else ()
+    frames = (5,) if middle == "frames" else ()
+    image = (*frames, *rows, *shape)
+    full, d = (2, *image), len(shape)
+    F = mr.FFT(full, axes=tuple(range(len(full) - d, len(full))), centred=True)
+    plane = torch.rand(*frames, *shape[:-1], 1, generator=g) > 0.5
+    if rows:
+        T = torch.randn(6, *shape[:-1], 1, generator=g).expand(6, *shape).contiguous()
+        places = None
+        if middle == "places":
+            T, places = keep_places(T[..., :1], plane)
+            places = places.expand(shape).contiguous()
+        K = mr.Mix(T, full, axis=1, packed=True, places=places)
+    else:
+        K = mr.Diagonal(plane.expand(*frames, *shape).contiguous().float(), full)
+    maps = torch.randn(2, *(1,) * (len(image) - d), *shape, dtype=torch.complex64)
+    C = mr.Coils(maps, image)
+    op = C.H @ F.H @ K @ F @ C
+    assert _choices.inside(op) is True
+    define = ("MRLANG_LINES_LIBRARY", "MRLANG_LINES_CALLBACKS")
+    define += ("MRLANG_LINES_ALONE", "MRLANG_LINES_BATCH=1200")
+    made = _host_line_kernel(op, tmp_path, define)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
 @pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])
+@AROUND
 def test_generated_line_kernels_for_a_matrix_kept_at_places(
-    shape, coils, kind, tmp_path
+    shape, coils, kind, define, tmp_path
 ):
     """The subspace normal of samples on the grid with its matrix kept only
     where they lie: the line kernel reads it through the table of places."""
@@ -2902,7 +2956,7 @@ def test_generated_line_kernels_for_a_matrix_kept_at_places(
         maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
         C = mr.Coils(maps, image)
         op = C.H @ op @ C
-    made = _host_line_kernel(op, tmp_path)
+    made = _host_line_kernel(op, tmp_path, define)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     _against_the_plain_way(op, made, image, g)
@@ -2945,7 +2999,8 @@ def test_items_and_a_subspace_under_one_mask(spatial, order, monkeypatch):
 
 @pytest.mark.parametrize("spatial", [(16, 24, 32), (24, 32)])
 @pytest.mark.parametrize("kind", ["real", "complex"])
-def test_generated_line_kernels_for_a_matrix_per_item(spatial, kind, tmp_path):
+@AROUND
+def test_generated_line_kernels_for_a_matrix_per_item(spatial, kind, define, tmp_path):
     """Items between the coefficients and the grid: the normal of a mask
     over items and frames with a basis, whose matrix is per item."""
     g = torch.Generator().manual_seed(10)
@@ -2957,7 +3012,7 @@ def test_generated_line_kernels_for_a_matrix_per_item(spatial, kind, tmp_path):
     image = (2, 4, *spatial)
     op = mr.Sense(maps, image, mask=mask, basis=B).N
     assert [type(f).__name__ for f in op._factors()][2] == "Mix"
-    made = _host_line_kernel(op, tmp_path)
+    made = _host_line_kernel(op, tmp_path, define)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     _against_the_plain_way(op, made, image, g)
@@ -3602,7 +3657,7 @@ def test_generated_line_kernels_along_some_axes(axes, tmp_path):
 
 @pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (9, 10, 14)])
 @pytest.mark.parametrize("coils", [0, 3])
-@pytest.mark.parametrize("kind", ["zero-filled", "cartesian"])
+@pytest.mark.parametrize("kind", ["zero-filled", "cartesian", "callbacks"])
 def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     """The same generated kernels with the host as their target: panels of
     lines in a cache-sized buffer, the CPU library's transform, threads
@@ -3612,14 +3667,14 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     from mrlang._apply import _memref
     from mrlang._linop import Pad, resolved
 
-    if kind == "cartesian" and any(n % 2 for n in shape):
+    if kind != "zero-filled" and any(n % 2 for n in shape):
         pytest.skip("a centred transform is taken at even lengths")
     _runtime.runtime("cpu")  # the kernel binds to its transform and threads
     g = torch.Generator().manual_seed(31)
     lead = (coils,) if coils else ()
-    big = shape if kind == "cartesian" else tuple(2 * n - 1 for n in shape)
+    big = shape if kind != "zero-filled" else tuple(2 * n - 1 for n in shape)
     axes = tuple(range(len(lead), len(lead) + len(shape)))
-    F = mr.FFT((*lead, *big), axes=axes, centred=kind == "cartesian")
+    F = mr.FFT((*lead, *big), axes=axes, centred=kind != "zero-filled")
     K = mr.Diagonal(torch.rand(big, generator=g), (*lead, *big))
     op = F.H @ K @ F
     if kind == "zero-filled":
@@ -3629,7 +3684,10 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
         maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
         C = mr.Coils(maps, shape)
         op = C.H @ op @ C
-    made = _host_line_kernel(op, tmp_path, define=("MRLANG_LINES_LIBRARY",))
+    define = ("MRLANG_LINES_LIBRARY",)
+    if kind == "callbacks":  # around the whole transform, as cuFFT runs them
+        define += ("MRLANG_LINES_CALLBACKS",)
+    made = _host_line_kernel(op, tmp_path, define=define)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
@@ -3824,36 +3882,16 @@ def test_a_tighter_operator_keeps_its_function_at_the_defaults():
         _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = was
 
 
-def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
-    """``toeplitz="lines"`` under a budget its function does not fit takes
-    units by parity until it does."""
-    from mrlang import _stream
-
-    traj = (torch.rand(4, 200, 3) - 0.5) * 16
-    basis = torch.randn(2, 4)
-    A = mr.NUFFT(traj, (2, 16, 16, 16), basis=basis, toeplitz="lines")
-    cpu = torch.device("cpu")
-    assert A._units_for(cpu) == 0
-    # As on a card: the count is the same arithmetic.
-    fake = type("D", (), {"type": "cuda"})()
-    monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 40)
-    with mr.memory(budget=1 << 30):
-        assert A._units_for(fake) == 0
-    with mr.memory(budget=1100 << 10):
-        assert A._units_for(fake) == 1
-    with mr.memory(budget=1 << 10):
-        assert A._units_for(fake) == 3
-
-
 def test_the_line_libraries_are_here():
-    """Both card libraries of line kernels ship (they load without a card),
+    """The card libraries of generated kernels ship (two load without a card),
     and the one with cuFFTDx is tried first."""
     from mrlang import _runtime
 
     if not _runtime.kernel_path("lines_cuda.so").is_file():
         pytest.skip("no card libraries in this build")
     assert _runtime.kernel_path("lines_fast_cuda.so").is_file()
-    assert _runtime.line_libraries() == [_runtime.fast_lines(), _runtime.lines()]
+    assert _runtime.kernel_path("callbacks_cuda.so").is_file()
+    assert _runtime._passes_libraries() == [_runtime.fast_lines(), _runtime.lines()]
 
 
 @pytest.mark.parametrize("weighted", [False, True])

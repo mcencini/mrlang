@@ -7,8 +7,8 @@ followed that way, nor can a network that ``torch.compile`` has compiled; ``read
 returns None and the caller measures.
 
 PyTorch's own parts do the work: ``FakeTensorMode``, which ``torch.export`` and
-``torch.compile`` trace with, and the formulas of ``FlopCounterMode``.  No graph is made, since the
-order of the operations is all that memory and arithmetic depend on.
+``torch.compile`` trace with, and the formulas of ``FlopCounterMode``.  No graph is
+made, since the order of the operations is all that memory and arithmetic depend on.
 """
 
 from __future__ import annotations

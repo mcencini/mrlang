@@ -576,13 +576,17 @@ def _jit(text: str, even: bool, kind: str):
     return getattr(_JIT[key], name)
 
 
-def kernel(text: str, even: bool, kind: str, double: bool = False, better=None):
+def kernel(
+    text: str, even: bool, kind: str, double: bool = False, better=None, inside=None
+):
     """The compiled kernel of a form for a device kind, or None if the
     catalog does not have it (and JIT is off).  Double-precision forms are in
     a catalog of their own (``kernels64``), which is not shipped.
 
-    ``better(plain, lines)`` says whether the generated line kernel is taken
-    where there is one beside the plain kernel (``_choices.py``)."""
+    ``better(ways)`` names the one taken where there are several: the plain
+    kernel, the generated line kernel, and the callbacks inside the library's
+    transform (``_choices.py``).  ``inside()`` says whether those leave the last
+    axis alone, or None where the operator does not run so."""
     runtime(kind)
     key = (kind, double)
     if key not in _CATALOGS:
@@ -603,8 +607,10 @@ def kernel(text: str, even: bool, kind: str, double: bool = False, better=None):
         return fn
     # A form with a centred transform has a line kernel in its even
     # spelling only; one without is the same for either parity.
+    called = None
     if kind == "cuda" and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
+        called = _callback_kernel(text, fused or fn, inside)
     # On the CPU the same generated kernels run as panels of lines
     # (lines_cpu_*.so): the zero-filled convolution, and flat images at their
     # own size, a plane to a core.  For a volume at its own size they are
@@ -613,15 +619,18 @@ def kernel(text: str, even: bool, kind: str, double: bool = False, better=None):
         fused = _panel_kernel(text, fn)
     else:
         fused = None
-    if fused is None or fn is None:
+    ways = {"plain": fn, "lines": fused, "callbacks": called}
+    ways = {name: way for name, way in ways.items() if way is not None}
+    if len(ways) < 2:
         return fused or fn
     # A zero-filled convolution has its lengths chosen for the line kernel.
     if "{corner}" in text or better is None:
-        return fused
+        return fused or fn
     asked = os.environ.get("MRLANG_LINES", "")
-    if asked in ("0", "1"):
-        return fused if asked == "1" else fn
-    return fused if better(fn, fused) else fn
+    asked = {"0": "plain", "1": "lines"}.get(asked, asked)
+    if asked in ways:
+        return ways[asked]
+    return ways[better(ways)]
 
 
 @functools.cache
@@ -715,6 +724,10 @@ def _lines_entries(lib):
     return lib
 
 
+#: The lengths its kernels have (tools/build_lines.py ``--fast``).
+FAST_LENGTHS = {192, 256, 384, 512}
+
+
 @functools.cache
 def fast_lines():
     """lines_fast_cuda.so: a few of the line kernels a second time, with
@@ -732,10 +745,61 @@ def fast_lines():
     return _lines_entries(ctypes.CDLL(str(path)))
 
 
-def line_libraries() -> list:
-    """The line-kernel libraries here, the one tried first in front.  Each
-    keeps its own stream, settings and scratch volumes."""
+@functools.cache
+def callback_lines():
+    """callbacks_cuda.so: normal operators at the image's own size, with their
+    load, middle and store linked into cuFFT's kernels when a plan is made
+    (tools/build_lines.py --callbacks; runtime/cuda/lines/callbacks.cuh), or
+    None where it was not built or cuFFT cannot (before CUDA 12.7, or without
+    nvJitLink)."""
+    import torch
+
+    path = kernel_path("callbacks_cuda.so")
+    if not path.is_file() or not torch.cuda.is_available():
+        return None
+    torch.cuda.init()
+    home = pathlib.Path(torch.__file__).resolve().parent
+    with contextlib.suppress(RuntimeError):
+        _preload(["libcufft.so.12", "libcufft.so.11"], "cuFFT")
+    # cuFFT links with nvJitLink, which PyTorch ships beside it but does not
+    # load itself.
+    for folder in (home / "lib", *home.parent.glob("nvidia/**/lib")):
+        for file in sorted(folder.glob("libnvJitLink.so*")):
+            with contextlib.suppress(OSError):
+                ctypes.CDLL(str(file), mode=_GLOBAL)
+    lib = _lines_entries(ctypes.CDLL(str(path)))
+    return lib if lib.mrlang_callbacks_ready() else None
+
+
+def _callback_kernel(text: str, otherwise, inside):
+    """The kernel of a form with its passes inside cuFFT's, or None.
+    ``otherwise`` runs where a plan cannot be made."""
+    lib = callback_lines()
+    if inside is None or lib is None or not hasattr(lib, symbol(text, True)):
+        return None
+    alone = inside()
+    if alone is None:
+        return None
+    made = _line_kernel(text, otherwise, [lib])
+
+    def run(*args) -> None:
+        lib.mrlang_callbacks_last_alone(int(alone))
+        made(*args)
+
+    run.fused = run.inside = True
+    return run
+
+
+def _passes_libraries() -> list:
+    """The libraries of line kernels here, the one tried first in front."""
     return [lib for lib in (fast_lines(), lines()) if lib is not None]
+
+
+def line_libraries() -> list:
+    """All libraries of generated card kernels.  Each keeps its own stream,
+    settings and scratch volumes."""
+    inside = callback_lines()
+    return _passes_libraries() + ([inside] if inside is not None else [])
 
 
 def lines_wait(event) -> None:
@@ -872,12 +936,14 @@ def lines_ends(ends):
         raise RuntimeError("more than one kernel ran where a solver's sum was taken")
 
 
-def _line_kernel(text: str, plain):
+def _line_kernel(text: str, plain, libraries=None):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
     length is not one it was compiled for, and the plain kernel runs."""
     name = symbol(text, True)
-    found = [(lib, getattr(lib, name, None)) for lib in line_libraries()]
+    if libraries is None:
+        libraries = _passes_libraries()
+    found = [(lib, getattr(lib, name, None)) for lib in libraries]
     found = [(lib, fused) for lib, fused in found if fused is not None]
     if not found:
         return None

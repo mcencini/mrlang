@@ -112,9 +112,12 @@ class Plain:
 
     def sum(self, *terms):
         """``sum_i c_i v_i`` for pairs of a number, or a scalar tensor, and an
-        array."""
+        array.  ``(-1.0, rho)`` in the place of a coefficient is their product:
+        it tells the tape that two terms have the same scalar, whose gradient
+        then needs one array for both."""
         out = None
         for c, v in terms:
+            c = math.prod(c) if isinstance(c, tuple) else c
             v = v if isinstance(c, float) and c == 1.0 else c * v
             out = v if out is None else out + v
         return out
@@ -237,8 +240,13 @@ class Native:
         return self.known[id(t)]
 
     def _scalar(self, c):
+        factor, c = c if isinstance(c, tuple) else (1.0, c)
+        if isinstance(c, torch.Tensor):
+            for k, other in enumerate(self.scalars):
+                if other is c:
+                    return factor, (k,)
         self.scalars.append(c)
-        return 1.0, (len(self.scalars) - 1,)
+        return factor, (len(self.scalars) - 1,)
 
     def _made(self, at: int) -> Value:
         v = Value(self.shapes[at], at=at)
@@ -329,32 +337,15 @@ class Native:
         node = self.nodes[-1]
         node.known = self._in(e), at
         node.dual = self._new(b.shape)  # the residual at the end
-        held = [(-(c.detach() if isinstance(c, torch.Tensor) else c), v) for c, v in terms]  # fmt: skip # noqa: E501
+        held = [(_less(c), v) for c, v in terms]
         return x, self.sum((1.0, self._made(node.dual)), *held)
 
     # --- running --------------------------------------------------------------------
 
     def finish(self, made):
         """The arrays of what a step made: in dictionaries, tuples, or alone."""
-        wanted: list[Value] = []
-
-        def look(v):
-            if isinstance(v, dict | list | tuple):
-                for w in v.values() if isinstance(v, dict) else v:
-                    look(w)
-            elif isinstance(v, Value) and v.tensor is None:
-                wanted.append(v)
-
-        def arrays(v):
-            if isinstance(v, dict):
-                return {k: arrays(w) for k, w in v.items()}
-            if isinstance(v, list | tuple):
-                return tuple(arrays(w) for w in v)
-            return v.tensor if isinstance(v, Value) else v
-
-        look(made)
-        self._run(wanted)
-        return arrays(made)
+        self._run([v for v in _values(made) if v.tensor is None])
+        return _arrays(made)
 
     def materialize(self, v) -> torch.Tensor:
         """One array now.  Others that the step still refers to are made too."""
@@ -378,8 +369,10 @@ class Native:
             pairs = zip(self.scalars, learned, strict=True)
             given = _stacked([s for s, on in pairs if on])
         values = _numbers(self.scalars)
+        constant = self.known.get(id(self.like))
         key = (
             id(self._normal),
+            constant,
             tuple(self.shapes),
             tuple(unique),
             tuple(learned),
@@ -387,14 +380,15 @@ class Native:
                 (
                     (
                         n.kind,
-                        tuple(v for _, v in n.source),
+                        tuple(n.source),
+                        n.t,
                         n.start,
                         n.known,
                         id(n.what),
                         n.dual,
                     )
                     if n.kind != SHRINK
-                    else (n.kind, n.source[0][1], n.dual, bytes(n.what))
+                    else (n.kind, n.source[0][1], n.t, n.dual, bytes(n.what))
                 )
                 for n in self.nodes
             ),
@@ -404,6 +398,7 @@ class Native:
             plan = Plan(
                 *(self._normal, self.nodes, self.shapes),
                 *(len(self.inputs), unique, learned, self.like),
+                constant,
             )
             self.plans[key] = plan
         needs = tuple(torch.is_grad_enabled() and t.requires_grad for t in self.inputs)
@@ -415,6 +410,32 @@ class Native:
         for v in wanted:
             v.tensor = found[v.at]
         self._begin()
+
+
+# Functions of the module: one inside another that calls itself is a cycle, and
+# would keep the arrays of a step until Python's garbage collector runs.
+def _values(v):
+    """The ``Value``s in dictionaries, lists and tuples."""
+    if isinstance(v, dict | list | tuple):
+        for w in v.values() if isinstance(v, dict) else v:
+            yield from _values(w)
+    elif isinstance(v, Value):
+        yield v
+
+
+def _arrays(v):
+    """The same with their arrays instead."""
+    if isinstance(v, dict):
+        return {k: _arrays(w) for k, w in v.items()}
+    if isinstance(v, list | tuple):
+        return tuple(_arrays(w) for w in v)
+    return v.tensor if isinstance(v, Value) else v
+
+
+def _less(c):
+    """``-c`` for a coefficient of ``sum``, without its gradient."""
+    factor, c = c if isinstance(c, tuple) else (1.0, c)
+    return -factor * (c.detach() if isinstance(c, torch.Tensor) else c)
 
 
 def _number(c, values) -> float:
@@ -572,8 +593,12 @@ class Plan:
     """A step's list: the arrays by number, the ``inputs`` first given and those
     it returns, and the lists that were compiled for it."""
 
-    def __init__(self, normal, nodes, shapes, inputs, outputs, learned, like) -> None:
+    def __init__(
+        self, normal, nodes, shapes, inputs, outputs, learned, like, constant=None
+    ) -> None:
         self.normal, self.nodes = normal, nodes
+        self.constant = constant  # the number of an array every step has
+        self.mixed: dict = {}  # by ``needs``, see ``_pair``
         self.shapes, self.outputs = list(shapes), outputs
         made = {v for n in nodes for v in (n.out, n.dual) if v is not None}
         self.inputs = [v for v in range(len(shapes)) if v not in made]
@@ -586,15 +611,23 @@ class Plan:
     def forward(self, saved, values, inputs):
         """The outputs, and the arrays ``saved`` for the transpose."""
         if saved not in self._forward:
-            keep = [*self.outputs, *saved]
-            self._forward[saved] = Compiled(
-                self, self.nodes, self.shapes, self.inputs, keep
-            )
+            nodes, shapes, keep = list(self.nodes), list(self.shapes), [*self.outputs]
+            for v in saved:
+                if isinstance(v, tuple):  # a sum that only the transpose reads
+                    terms, v = v, len(shapes)
+                    shapes.append(shapes[terms[0][1]])
+                    reads = {w for _, w in terms}
+                    at = [i for i, n in enumerate(nodes) if {n.out, n.dual} & reads]
+                    node = Node(SUM, v, [((c, ()), w) for c, w in terms])
+                    nodes.insert(max(at, default=-1) + 1, node)
+                keep.append(v)
+            self._forward[saved] = Compiled(self, nodes, shapes, self.inputs, keep)
         made, _ = self._forward[saved].run(values, inputs)
         return made[: len(self.outputs)], made[len(self.outputs) :]
 
-    def saved(self, needs) -> tuple[int, ...]:
-        """What the transpose reads of the arrays the step had."""
+    def saved(self, needs) -> tuple:
+        """What the transpose reads: arrays the step had, by their number, and
+        sums of them, by their terms."""
         return self._transposed(needs, (True,) * len(self.outputs))[1]
 
     def backward(self, needs, given, values, saved, grads):
@@ -636,12 +669,19 @@ def transpose(plan: Plan, needs, given):
         shapes.append(tuple(shape))
         return len(shapes) - 1
 
-    held: dict[int, int] = {}  # arrays of the step, by their number here
+    held: dict = {}  # arrays of the step, or sums of them, by their number here
 
-    def old(v: int) -> int:
+    def old(v) -> int:
         if v not in held:
-            held[v] = new(plan.shapes[v])
+            held[v] = new(plan.shapes[v[0][1] if isinstance(v, tuple) else v])
         return held[v]
+
+    # The gradient of scalar ``k`` is a sum of ``c Re <a, v>`` over arrays ``v`` of
+    # the step.  Those with the same ``a`` need only the sum of their ``c v``.
+    dots: dict[tuple[int, int], list] = {}
+
+    def dot(a: int, c, v: int, factor: float = 1.0) -> None:
+        dots.setdefault((a, c[1][0]), []).append((factor * c[0], v))
 
     # The gradient of each array, as a sum that is not formed yet.
     to: dict[int, list] = {}
@@ -675,9 +715,7 @@ def transpose(plan: Plan, needs, given):
                 a = formed(terms, shape)
                 terms = [(ONE, a)]
                 for c, v in own:
-                    dot = Node(DOT, None, [(ONE, a), (ONE, old(v))])
-                    dot.grad = (c[0], c[1][0])
-                    nodes.append(dot)
+                    dot(a, c, v)
             for c, v in n.source:
                 add(v, [(_times(c, b), w) for b, w in terms])
         elif n.kind == RUN:
@@ -713,17 +751,16 @@ def transpose(plan: Plan, needs, given):
             if n.known is not None:  # its source has e in the place of b
                 add(n.known[1], [(ONE, out)])
             if moves(n.t):  # K moves with rho: -Re <w, sum_j G_j^H G_j x>
-                x = old(n.out)
-                images = [x] * bool(n.what.identities)
+                if n.what.identities:
+                    dot(out, n.t, n.out, -float(n.what.identities))
                 for term in n.what.terms:
-                    images.append(new(shape))
-                    nodes.append(Node(RUN, images[-1], [(ONE, x)], what=term))
-                for i, image in enumerate(images):
-                    times = n.what.identities if i == 0 and n.what.identities else 1
-                    dot = Node(DOT, None, [(ONE, out), (ONE, image)])
-                    dot.grad = (-float(times) * n.t[0], n.t[1][0])
-                    nodes.append(dot)
+                    image = new(shape)
+                    nodes.append(Node(RUN, image, [(ONE, old(n.out))], what=term))
+                    pair = Node(DOT, None, [(ONE, out), (ONE, image)])
+                    pair.grad = (-n.t[0], n.t[1][0])
+                    nodes.append(pair)
 
+    _pair(plan, needs, nodes, dots, held, old)
     outputs, places = [], []
     for v, on in zip(plan.inputs, needs, strict=True):
         if not on:
@@ -740,6 +777,35 @@ def transpose(plan: Plan, needs, given):
     run = Compiled(plan, nodes, shapes, inputs, outputs)
     run.places = places
     return run, tuple(held), scalars
+
+
+def _pair(plan: Plan, needs, nodes: list, dots: dict, held: dict, old) -> None:
+    """The inner products ``dots`` of a transpose, behind what makes the array
+    they share.  Where it keeps fewer arrays, a scalar's are one, with a sum that
+    the step forms."""
+    sums = {}
+    for key, terms in dots.items():
+        total: dict[int, float] = {}
+        for c, v in terms:
+            total[v] = total.get(v, 0.0) + c
+        sums[key] = tuple(sorted((v, c) for v, c in total.items()))
+    if needs not in plan.mixed:  # the first is for all outputs: the others follow it
+        free = {v for v in held if not isinstance(v, tuple)} | {plan.constant}
+        apart = {t: {v for v, _ in t} - free for t in sums.values()}
+        mixed = {t for t, vs in apart.items() if len(vs) > 1}
+        alone = {v for t, vs in apart.items() if t not in mixed for v in vs}
+        fewer = len(mixed) + len(alone) < len(set().union(*apart.values()))
+        plan.mixed[needs] = mixed if fewer else set()
+    for (a, k), terms in sums.items():
+        if terms in plan.mixed[needs]:
+            pairs = [(1.0, old(tuple((c, v) for v, c in terms)))]
+        else:
+            pairs = [(c, old(v)) for v, c in terms]
+        made = [i for i, n in enumerate(nodes) if n.out == a]
+        for c, v in pairs:
+            node = Node(DOT, None, [(ONE, a), (ONE, v)])
+            node.grad = (c, k)
+            nodes.insert(max(made, default=-1) + 1, node)
 
 
 # --- a list in C++ --------------------------------------------------------------------
