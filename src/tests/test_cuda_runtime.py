@@ -26,7 +26,15 @@ int loaded;
 int cuModuleLoadData(void **m, const void *i) {
   modules[loaded].card = card; *m = &modules[loaded++]; return 0; }
 int cuModuleGetFunction(void **f, void *m, const char *n) { *f = m; return 0; }
-int cuLaunchKernel(struct module *f) { return f->card == card ? 0 : 400; }
+int grid, block;  /* of the last launch */
+int cuLaunchKernel(struct module *f, unsigned g, unsigned gy, unsigned gz, unsigned b) {
+  grid = g; block = b; return f->card == card ? 0 : 400; }
+int registers = 32, processors = 84;
+int cuFuncGetAttribute(int *v, int what, void *f) {
+  *v = what == 4 ? registers : 1024; return 0; }
+int cuCtxGetDevice(int *d) { *d = card; return 0; }
+int cuDeviceGetAttribute(int *v, int what, int d) {
+  *v = processors; return what != 16; }
 int limit = 1000;  /* blocks the card has room for */
 int cuMemAlloc_v2(void **p, size_t n) {
   if (memory >= limit) return 2;
@@ -145,6 +153,56 @@ for card.value in (0, 1, 0, 1):
     rt.mgpuLaunchKernel(kernel, *[1] * 6, 0, None, None, None, 0)
     assert rt.mrlang_cuda_last_error() == b""
 assert ctypes.c_int.in_dll(driver, "loaded").value == 2
+
+# A generated kernel's blocks follow the registers it takes on this card, and
+# together they hold every thread there was.
+rt.mrlang_cuda_launch_tiled.argtypes = rt.mgpuLaunchKernel.argtypes
+grid, block, registers = (
+    ctypes.c_int.in_dll(driver, n) for n in ("grid", "block", "registers")
+)
+module = rt.mgpuModuleLoadJIT(image, 0)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 128)
+registers.value = 170  # known for that kernel already: another one is asked
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 128)
+module = rt.mgpuModuleLoadJIT(b"another", 0)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (2 * 9999, 64)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 48, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 48)  # not whole warps: left alone
+rt.mgpuLaunchKernel(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 128)
+rt.mrlang_cuda_force_block(32)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (4 * 9999, 32)
+rt.mrlang_cuda_force_block(0)
+assert rt.mrlang_cuda_last_error() == b""
+
+rt.mrlang_cuda_block.restype = ctypes.c_int64
+rt.mrlang_cuda_block.argtypes = [ctypes.c_int64] * 2 + [ctypes.c_int] * 3
+
+
+def held(registers, threads):
+    # Warps of a processor in use: whole blocks, sixteen at the most.
+    warps = min(64, 65536 // (32 * (-(-registers // 8) * 8)))
+    return min(16, warps // (threads // 32)) * (threads // 32)
+
+
+for given in (128, 256):
+    for count in range(1, 256):
+        size = rt.mrlang_cuda_block(10**8, given, count, 1024, 84)
+        sizes = [t for t in (32, 64, 128, 256) if t <= given]
+        assert size in sizes
+        best = max(held(count, t) for t in sizes)
+        assert 10 * held(count, size) >= 9 * best, (given, count, size)
+        # and no larger block would have done as well
+        assert all(10 * held(count, t) < 9 * best for t in sizes if t > size)
+    assert rt.mrlang_cuda_block(10**8, given, 16, 64, 84) == 64  # the most it can
+# A small image over many processors: at least two and a half blocks for each.
+assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 84) == 128
+assert rt.mrlang_cuda_block(64 * 64, 256, 16, 1024, 84) == 32
+assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 10) == 256
 blocks = []
 for card.value in (0, 1):
     blocks.append(rt.mgpuMemAlloc(64, None, 0))

@@ -90,3 +90,11 @@ def test_products_join_their_sums(ptx):
     """``.rn`` on a product or a sum forbids the driver's compiler to."""
     assert "fma.rn.f32" in ptx
     assert not re.search(r"\b(mul|add|sub)\.rn\.f32", ptx)
+
+
+def test_a_block_may_have_any_number_of_threads(ptx):
+    """The place of a thread is its block times the block's own size."""
+    kernels = ptx.count(".visible .entry")
+    assert kernels
+    assert len(re.findall(r"%ctaid\.x", ptx)) == kernels
+    assert len(re.findall(r"%ntid\.x", ptx)) == kernels

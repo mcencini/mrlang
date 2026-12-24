@@ -81,6 +81,28 @@ the rule holds.
 FFTW times its codelets for each length in the same way. Nothing is compiled on
 the user's machine.
 
-Not chosen this way: the plain kernels (256 threads, no shared memory, a loop
-over the data), cuFFTDx's (its own), cuFINUFFT's (compared by hand on the A40),
-and the hand-written ones.
+### The kernels without shared memory
+
+The plain kernels and the signal models are a loop over elements or voxels, a
+thread each. The size of a block changes neither the answer nor the work, only
+how many threads a processor can hold: it has 65,536 registers and takes whole
+blocks. A model of 176 registers has room for 11 warps of 32 threads; blocks of
+128 threads use 8 of them, blocks of 64 use 10. How many registers a kernel takes
+is decided by the driver's compiler, for each card anew, so it is asked there:
+
+- `mri-blocks-at-launch` (`DevicePasses.cpp`) makes a kernel read the size of its
+  block instead of holding it as a number.
+- `mrlang_cuda_launch_tiled` (`driver.c`) asks the driver for the kernel's
+  registers and the card's processors, once a kernel, and picks the largest block
+  that fills at least nine tenths of what is possible. Blocks are halved while
+  there are fewer than two and a half to a processor, as in the line kernels.
+
+No timing is needed for that. `MRLANG_BLOCK=64` sets a size by hand, to compare.
+On sm_86 (from `ptxas -v`) the plain kernels take 40 registers or fewer, and
+blocks of 256 already fill it: they change for small images only. Of 1,020
+signal models 134 run with 12 to 25 % more threads at once. Whether they are as
+much faster is for a card to say.
+
+The hand-written kernels of the priors, solvers and networks take 24 to 72
+registers for the most part, where the size of a block makes no difference
+either, and cuFINUFFT's were compared by hand on the A40. cuFFTDx has its own.
