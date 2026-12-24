@@ -175,7 +175,8 @@ class Denoiser(nn.Module):
     batch : int or "auto"
         Patches in one pass.  ``"auto"`` begins with one and takes more where that is
         a tenth faster and the free memory, less the headroom of ``mr.memory``,
-        allows it.
+        allows it.  For a gradient, what fits 256 MiB on a card, or in memory the
+        encoding has used already.
     randshift : bool
         Move the grid of patches by a random offset at every call, so that seams
         do not stay in one place over the iterations of a solver.
@@ -258,7 +259,7 @@ class Denoiser(nn.Module):
         # The network on the card, of what, and whether its channels are last.
         self._copy: list | None = None
         self._cost: dict[tuple, int] = {}  # bytes a patch of a shape takes in a pass
-        self._keeps: dict[tuple, tuple[int, int]] = {}  # what its gradient takes
+        self._keeps: dict[tuple, tuple[int, int, int]] = {}  # what its gradient takes
         self._limit: dict[tuple, int] = {}  # patches at once that did fit
         self._pace: dict[tuple, _Pace] = {}  # how passes of a shape are run
         self._recorded: tuple | None = None  # CUDA graphs kept between calls
@@ -833,7 +834,8 @@ class _Job:
         self.type = torch.complex64 if flat.is_complex() else torch.float32
         self.units = [(i, place) for place in grid.places for i in range(self.n)]
         self.wanted: list = []  # patches that stay recorded, and what that is
-        self.graphs: dict = {}  # by the id of the patch
+        self.graphs: list = []  # with the patches of each
+        self.together = 1  # patches in one recorded pass
 
     def may_overwrite(self) -> bool:
         """Whether no patch reads what another has written."""
@@ -908,12 +910,12 @@ class _Job:
             self._streamed(net, out)
         else:
             self._in_place(net, out)
-        for unit in self.wanted:
+        for units in _groups(self.wanted, self.together):
             net = owner._on_device(training=True)
-            self.graphs[id(unit)] = kept = self._record(
-                net, unit, self.sigma, self.needs
-            )
-            self._put(unit, kept[2].detach()[0].to(out.device), out)
+            made = self._record(net, units, self.sigma, self.needs)
+            self.graphs.append((units, made))
+            for unit, part in zip(units, made[2].detach(), strict=True):
+                self._put(unit, part.to(out.device), out)
         # The network's activations stay with PyTorch otherwise, while the encoding
         # that runs next needs the card (mri2qmap denoiser.py).  Little is not worth
         # the wait.
@@ -1074,47 +1076,76 @@ class _Job:
     def keep(self, plan, needs, weights) -> None:
         """Decides which patches stay recorded until the gradient: ``plan`` is that
         of all iterations of an unrolled network, None outside of one."""
-        self.wanted, self.graphs = [], {}
-        if plan is None or self.random():
+        self.wanted, self.graphs, self.together = [], [], 1
+        if self.random():  # the patches meet the same numbers one by one
+            return
+        several = self.owner.device.type == "cuda" or self.owner.batch != "auto"
+        if plan is not None:
+            plan.done += 1
+        if plan is None and not several:
             return
         self.needs, units = needs, self._full()
-        plan.done += 1
-        if units:
+        if not units:
+            return
+        kept, inside, more = self._kept(units[0], several)
+        self.together = self._recorded_at_once(inside + kept, more) if several else 1
+        if plan is not None:
             size = sum(w.numel() * w.element_size() for w in weights)
             image = self.flat.numel() * self.flat.element_size()
-            most = plan.grant(len(units), *self._kept(units[0], weights), image, size)
+            inside += (self.together - 1) * max(more - kept, 0)
+            most = plan.grant(len(units), kept, inside, image, size)
             self.wanted = units[len(units) - most :]
 
-    def _kept(self, unit, weights) -> tuple[int, int]:
-        """The bytes a recorded patch keeps, and those its gradient takes besides."""
+    def _recorded_at_once(self, first: int, more: int) -> int:
+        """Patches in one pass and its gradient on a card, which small ones do not
+        fill: one takes ``first`` bytes, and each of the others ``more``."""
+        owner = self.owner
+        most = owner._limit.get(("recorded", self.shape), _MOST_AT_ONCE)
+        if owner.batch != "auto":
+            return min(owner.batch, most)
+        room = max(_COMFORTABLE, _unnoticed(owner.device))
+        room = min(room, _stream.budget(owner.device))
+        return max(1, min(most, 1 + (room - first) // max(more, 1)))
+
+    def _kept(self, unit, several: bool) -> tuple[int, int, int]:
+        """The bytes a recorded patch keeps, those its gradient takes besides, and
+        what one more patch in the same pass adds to both."""
         owner, key = self.owner, (self.shape, self.type, *self.needs)
         if key not in owner._keeps:
             net = owner._on_device(training=True)
-            x, level = self._inputs(unit, self.sigma, self.needs)
-            read = _reading.read(
-                lambda x, level: self._through(net, x, [unit[0]], level),
-                (x, level),
-                [*net.parameters(), *net.buffers()],
-            )
-            if read is None:  # its operations cannot be followed without values
-                self._record(net, unit, self.sigma, self.needs)
-                owner._keeps[key] = self.cost, self.cost // 2
+            own = [*net.parameters(), *net.buffers()]
+
+            def read(count: int):
+                return _reading.read(
+                    lambda x, level: self._through(net, x, [unit[0]] * count, level),
+                    self._inputs([unit] * count, self.sigma, self.needs),
+                    own,
+                )
+
+            one = read(1)
+            if one is None:  # its operations cannot be followed without values
+                self._record(net, [unit], self.sigma, self.needs)
+                owner._keeps[key] = self.cost, self.cost // 2, 2 * self.cost
             else:
-                ends = 2 * x.numel() * x.element_size()
-                owner._keeps[key] = read.kept + ends, max(read.peak - read.kept, 0)
+                two = read(2) if several else None
+                more = 2 * one.kept if two is None else two.peak - one.peak
+                ends = 2 * _bytes_of(self.shape, self.type)
+                inside = max(one.peak - one.kept, 0)
+                owner._keeps[key] = one.kept + ends, inside, max(more, 0) + ends
         return owner._keeps[key]
 
-    def _inputs(self, unit, sigma, needs):
-        x = self._gather([unit], self.owner.device).requires_grad_(needs[0])
+    def _inputs(self, units, sigma, needs):
+        x = self._gather(units, self.owner.device).requires_grad_(needs[0])
         return x, sigma.detach().requires_grad_(needs[1])
 
-    def _record(self, net, unit, sigma, needs):
-        """One patch through the network, recorded: what goes in, and what comes out."""
-        x, level = self._inputs(unit, sigma, needs)
+    def _record(self, net, units, sigma, needs):
+        """Patches through the network, recorded: what goes in, and what comes out."""
+        x, level = self._inputs(units, sigma, needs)
         with torch.enable_grad(), _networks.lean() as kept:
-            made = self._through(net, x, [unit[0]], level)
+            made = self._through(net, x, [i for i, _ in units], level)
         size = kept.kept([*net.parameters(), *net.buffers()])
-        self.cost = size + sum(t.numel() * t.element_size() for t in (x, made))
+        size += sum(t.numel() * t.element_size() for t in (x, made))
+        self.cost = size // len(units)
         return x, level, made
 
     def recorded(self) -> torch.Tensor:
@@ -1145,29 +1176,35 @@ class _Job:
         dx = torch.zeros_like(flat) if needs[0] else None
         dsigma = torch.zeros_like(sigma) if needs[1] else None
         totals: list = [None] * len(weights)
-        graphs, self.graphs = self.graphs, {}
         # What is kept goes first, and its memory with it.
-        units = sorted(self._full(), key=lambda unit: id(unit) not in graphs)
-        for unit in units:
-            x, level, made = graphs.pop(id(unit), None) or self._record(net, unit, sigma, needs)  # fmt: skip # noqa: E501
-            wrt = [x] * needs[0] + [level] * needs[1] + list(weights)
-            back = torch.zeros(self.shape, dtype=self.type, device=g.device)
-            for image, patch in self.grid.fresh(unit[1]):
-                back[patch] = g[unit[0]][image].to(self.type)
-            if not made.requires_grad:
+        there = {id(unit) for units, _ in self.graphs for unit in units}
+        todo = [unit for unit in self._full() if id(unit) not in there]
+        passes = self.graphs + [(units, None) for units in _groups(todo, self.together)]
+        self.graphs = []
+        while passes:
+            units, kept = passes.pop(0)
+            try:
+                parts = self._back(net, units, kept, g, sigma, weights, needs)
+            except torch.OutOfMemoryError as error:
+                if len(units) == 1:
+                    raise torch.OutOfMemoryError(self._advice()) from error
+                parts = None
+            kept = None
+            if parts is None:  # one at a time from here on
+                torch.cuda.empty_cache()
+                owner._limit["recorded", self.shape] = 1
+                left = units + [
+                    unit for more, k in passes if k is None for unit in more
+                ]
+                passes = [p for p in passes if p[1] is not None]
+                passes += [([unit], None) for unit in left]
                 continue
-            # As it ran: a network may run parts of itself again (checkpoints).
-            with owner._as_run():
-                parts = torch.autograd.grad(
-                    made, wrt, back[None].to(device), allow_unused=True
-                )
-            parts = list(parts)
             if needs[0]:
                 part = parts.pop(0)
                 if part is not None:
-                    part = part[0].to(dx.device)
-                    for image, patch in self.grid.pieces(unit[1]):
-                        dx[unit[0]][image] += part[patch]
+                    for (i, place), one in zip(units, part.to(dx.device), strict=True):
+                        for image, patch in self.grid.pieces(place):
+                            dx[i][image] += one[patch]
             if needs[1]:
                 part = parts.pop(0)
                 if part is not None:
@@ -1176,6 +1213,29 @@ class _Job:
                 if part is not None:
                     totals[i] = part if totals[i] is None else totals[i].add_(part)
         return dx, dsigma, totals
+
+    def _back(self, net, units, kept, g, sigma, weights, needs) -> list:
+        """The gradients of one pass, None where there is none."""
+        x, level, made = kept or self._record(net, units, sigma, needs)
+        wrt = [x] * needs[0] + [level] * needs[1] + list(weights)
+        if not made.requires_grad:
+            return [None] * len(wrt)
+        back = torch.zeros(len(units), *self.shape, dtype=self.type, device=g.device)
+        for (i, place), into in zip(units, back, strict=True):
+            for image, patch in self.grid.fresh(place):
+                into[patch] = g[i][image].to(self.type)
+        # As it ran: a network may run parts of itself again (checkpoints).
+        with self.owner._as_run():
+            back = back.to(self.owner.device)
+            return list(torch.autograd.grad(made, wrt, back, allow_unused=True))
+
+
+def _groups(units: list, size: int) -> list[list]:
+    return [units[at : at + size] for at in range(0, len(units), size)]
+
+
+def _bytes_of(shape: Sequence[int], dtype: torch.dtype) -> int:
+    return math.prod(shape) * dtype.itemsize
 
 
 class _Cast:
@@ -1375,7 +1435,8 @@ class _Assembled(torch.autograd.Function):
 
 class _Patched(torch.autograd.Function):
     """All patches of a call.  Only the images are kept for the gradient, which
-    runs the network again on one patch after another (checkpointing)."""
+    runs the network again on one patch after another (checkpointing), or on a few
+    at a time where a card has room for them."""
 
     @staticmethod
     def forward(ctx, job: _Job, flat, sigma, *weights):

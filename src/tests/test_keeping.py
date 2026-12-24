@@ -3,7 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _keeping, _networks, _reading
+from mrlang import _denoiser, _keeping, _networks, _reading
 from test_algebra import DEVICES, cplx, rel
 from torch import nn
 
@@ -28,6 +28,12 @@ class Net(nn.Module):
         x = x + self.inside(nn.functional.silu(self.one(x)))
         y = self.two(x).relu_()
         return self.leave(self.drop(self.also(y)) + y)
+
+
+@pytest.fixture(autouse=True)
+def _exact_convolutions(monkeypatch):
+    """cuDNN rounds float32 convolutions to TF32 (three digits) by default."""
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
 
 
 def encoding(device):
@@ -59,7 +65,7 @@ def trained(block, device, patch=6, drop=0.0, scans=1, **how):
 def test_what_is_kept_changes_no_gradient(device, block, patch):
     want = trained(block, device, patch, checkpoint=True)[0]
     everything = trained(block, device, patch, memory="2G")
-    ((cost, inside),) = everything[2]._keeps.values()
+    ((cost, inside, _),) = everything[2]._keeps.values()
     assert cost > 0 and inside > 0
     seen = []
     for memory in (None, 40 * N**3 * 8 + 5 * cost + inside, "2G"):
@@ -75,6 +81,48 @@ def test_what_is_kept_changes_no_gradient(device, block, patch):
         # And once without values, to read what a patch keeps.
         assert seen[1] <= 2 * calls - min(calls, 5) + 1
         assert seen[2] == calls + 1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("memory", [None, 40 * N**3 * 8 + 10**6, "2G"])
+def test_a_gradient_of_several_patches_at_a_time(device, memory):
+    found = []
+    for batch in (1, 3, 16):
+        torch.manual_seed(0)
+        net = Net().to(device)
+        D = mr.Denoiser(net, 6, device=device, dtype=None, seed=3, batch=batch)
+        A = encoding(device)
+        model = mr.Unrolled(mr.ADMMBlock(mr.priors.ImplicitPrior(D)), 3, memory=memory)
+        b = torch.stack([A.N(cplx(N, N, N, seed=4 + i).to(device)) for i in range(2)])
+        model(A.N, b).abs().square().sum().backward()
+        found.append([p.grad for p in net.parameters()])
+        if device == "cpu" and memory is None:
+            # Two scans, two runs of the network, there and back; reading it is 2 more.
+            assert net.calls <= 2 * 2 * 2 * -(-8 // batch) + 4
+    for other in found[1:]:
+        for a, b in zip(other, found[0], strict=True):
+            assert rel(a, b) < 1e-5
+
+
+def test_too_many_patches_at_a_time_are_taken_one_by_one(monkeypatch):
+    whole = _denoiser._Job._record
+
+    def record(self, net, units, *given):
+        if len(units) > 1:
+            raise torch.OutOfMemoryError("full")
+        return whole(self, net, units, *given)
+
+    found = []
+    for full in (False, True):
+        if full:
+            monkeypatch.setattr(_denoiser._Job, "_record", record)
+        torch.manual_seed(0)
+        D = mr.Denoiser(Net(), 6, device="cpu", dtype=None, seed=3, batch=3)
+        x = cplx(N, N, N, seed=4).requires_grad_()
+        D(x).abs().square().sum().backward()
+        found.append([x.grad, *(p.grad for p in D.net.parameters())])
+    for a, b in zip(*found, strict=True):
+        assert rel(a, b) < 1e-5
 
 
 def test_random_numbers_are_the_same_the_second_time():
@@ -119,7 +167,7 @@ def test_what_a_patch_keeps_is_read_without_running_it(dtype, make, monkeypatch)
         model = mr.Unrolled(mr.ADMMBlock(mr.priors.ImplicitPrior(D)), 2, memory="1G")
         model(A.N, b).abs().square().sum().backward()
         found += D._keeps.values()
-    (read, inside), (measured, _) = found
+    (read, inside, _), (measured, *_) = found
     # The norms' weights, a few numbers, are not told apart there.
     assert measured <= read < 1.01 * measured
     assert inside > 0
@@ -133,7 +181,7 @@ def test_a_network_that_looks_at_values_is_measured():
     model = mr.Unrolled(mr.ADMMBlock(mr.priors.ImplicitPrior(D)), 2, memory="1G")
     A = encoding("cpu")
     model(A.N, A.N(cplx(N, N, N, seed=4))).abs().square().sum().backward()
-    ((cost, inside),) = D._keeps.values()
+    ((cost, inside, _),) = D._keeps.values()
     assert cost > 0 and inside > 0
 
 
