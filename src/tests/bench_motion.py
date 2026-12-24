@@ -6,7 +6,8 @@ The matrix, the lattice and its three shots are col32 of pulserver-experiments
 (epi/cheap3d/cheap3d.py, ``sampling`` and ``shot_masks``), the poses a nod and a
 drift as there (``played_poses``).  Every line has the time of one normal operator,
 one encoding and one adjoint, the memory each adds at its peak, and how far the
-answers are from bartorch's.
+answers are from bartorch's.  On a card PyTorch's peak and what the card holds in
+all at the end, transforms' work areas included.
 """
 
 import argparse
@@ -119,7 +120,8 @@ def one(args):
         import mrlang as mr
 
         if args.budget:
-            mr.memory(args.budget * 2**20).__enter__()
+            limit = mr.memory(args.budget * 2**20)  # ends when it is dropped
+            limit.__enter__()
         if args.way == "cartesian":
             A = mr.Sense(maps, mask=masks[0, :, :, None].float().to(device))
         else:
@@ -140,6 +142,9 @@ def one(args):
             float(f"{float((a - b).norm() / b.norm()):.1e}")
             for a, b in zip(answers, theirs, strict=True)
         ]
+    if device == "cuda":  # with cuFFT's work areas and PyTorch's cache
+        free, total = torch.cuda.mem_get_info()
+        out["whole card MiB"] = round((total - free) / 2**20)
     print(json.dumps(out), flush=True)
 
 
@@ -148,7 +153,7 @@ def main():
     parser.add_argument("--way", choices=WAYS)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--coils", type=int, default=12)
-    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--budget", type=int, default=0, help="MiB")
     parser.add_argument("--rest", action="store_true", help="no motion")
     parser.add_argument("--oblique", action="store_true", help="about all three axes")
