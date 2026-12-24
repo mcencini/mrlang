@@ -25,7 +25,7 @@ import torch
 from bench_bart_t1 import bart, limited, read, write
 from mrlang import tools
 
-FRAMES, RANK, STEPS = 200, 4, 20
+FRAMES, RANK, STEPS = 200, 4, 10
 #: Newton steps of NLINV: BART's 8 leave 3-D maps far from their end (16 % off the
 #: truth at 64^3 and 8 coils; 12 steps 3.6 %, 16 steps 0.7 %).
 NEWTON = 14
@@ -168,10 +168,15 @@ def images(how: str, device: str = "cpu", budget: str | None = None) -> None:
         b = A.H(y)
         scale = mr.max_eig(A.N, b)
         done = time.perf_counter()
-        x = mr.cg(A.N, b, lam=1e-3 * float(scale), iters=STEPS)
+        # Without the preconditioner 40 steps are not as close as 10 with it.
+        M = mr.Circulant(A)
+        x = mr.cg(A.N, b, lam=1e-5 * float(scale), iters=STEPS, precond=M)
         if device == "cuda":
             torch.cuda.synchronize()
-        print(f"{(time.perf_counter() - done) / STEPS * 1e3:.0f} ms a step")
+        print(
+            f"{(time.perf_counter() - done) / STEPS * 1e3:.0f} ms a step, "
+            "preconditioner included"
+        )
     print(A.N.plan(device))
     torch.save(x.cpu(), f"{how}.pt")
 
@@ -180,6 +185,12 @@ def compare() -> None:
     scan = torch.load("scan.pt", mmap=True)
     fit = torch.load("fit.pt", weights_only=False, map_location="cpu")
     maps, truth = scan["maps"], scan["truth"] * scan["maps"].norm(dim=0)
+    # Spokes end on a sphere: what lies beyond it no reconstruction can find.
+    n = truth.shape[-1]
+    r = (torch.arange(n) - n // 2).square()
+    ball = r[:, None, None] + r[None, :, None] + r[None, None] <= (n / 2) ** 2
+    F = mr.FFT(truth.shape, axes=(1, 2, 3))
+    truth = F.H(F(truth.to(torch.complex64)) * ball)
     inside = scan["truth"].abs().sum(0) > 0
     found, true = fit.maps()[:, inside], maps[:, inside] / maps[:, inside].norm(dim=0)
     turn = (found.conj() * true).sum(0)
@@ -190,9 +201,10 @@ def compare() -> None:
         if os.path.exists(f"{how}.pt"):
             x = both[how] = torch.load(f"{how}.pt")
             off = (x.abs() - truth.abs())[:, inside].norm() / truth[:, inside].norm()
-            print(f"images with {how} against the truth: {off:.2%}")
+            print(f"images with {how} against the truth, as far as measured: {off:.2%}")
             if how != "truth" and "truth" in both:
-                off = (x.abs() - both["truth"].abs()).norm() / x.norm()
+                off = (x.abs() - both["truth"].abs())[:, inside].norm()
+                off /= x[:, inside].norm()
                 print(f"  and against those with the true maps: {off:.2%}")
     if "kernels" in both and "maps" in both:
         a, b = both["kernels"], both["maps"]

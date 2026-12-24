@@ -5,6 +5,7 @@ and on samples that iGROG moved to the grid, by mrlang and by bartorch.
     python bench/gridded_normal.py [cuda|cpu] [form=toeplitz|gridded]
         [who=mrlang|bartorch] [mq=DIR] [maps=24] [card=8G]
         [normal=lines] [n=256] [keep=DIR] [slots=1|2] [share=0.5] [plan=1]
+        [steps=1]
 
 The gridding is mri2qmap-bartorch's ``gridded_encoding`` (src/mri2qmap/encoding.py,
 over bartorch's ``igrog``), from its sources in ``mq``: mrlang gets the
@@ -13,7 +14,8 @@ form and one library per process, so that no memory is shared.  ``maps=24`` keep
 the coils as k-space kernels of that size, bartorch's default there; the whole
 maps lie on the card without it.  ``keep`` stores
 each solve's image and prints how far it is from those already there.  Peaks are
-all the process takes of the card.
+all the process takes of the card.  ``steps`` prints that of each step of
+mrlang's preparation, and what lies there after it.
 
 The spirals make fewer turns than those of synthetic.py, because iGROG needs
 neighbouring samples within 3.75 grid cells.  A bartorch without ``cg_normal`` is
@@ -146,6 +148,38 @@ def main():
     elif who == "mrlang":
         C = mr.Coils(maps.to(device), shape[1:])
 
+    def stepped():
+        """What each step of preparing the gridded form takes, by itself."""
+        kept = {}
+
+        def step(name, f):
+            top = highest(lambda: kept.update({name: f()}))
+            now = (empty - torch.cuda.mem_get_info()[0]) / 2**20
+            print(f"  {name}: peak {top:.0f} MiB, then {now:.0f}; {said()}")
+            return kept[name]
+
+        found = step("gridding", lambda: list(gridded(data, maps, basis)))
+        y, table = found[1], found[2]
+        kept.clear()
+        found.clear()
+        S = step(
+            "tables",
+            lambda: mr.Sampled(
+                table["positions"].to(device),
+                shape,
+                ndim=3,
+                weights=table["weights"].real.to(device),
+                **how,
+            ),
+        )
+        A = S @ mr.FFT(shape, axes=(2, 3, 4)) @ C
+        table.clear()
+        y = step("samples", lambda: y.to(device))
+        b = step("adjoint", lambda: A.H(y))
+        N = step("function", lambda: A.N)
+        step("normal", lambda: N(b))
+        print(A.H.plan(device))
+
     def prepare():
         """The normal operator, used once, and ``A^H y``."""
         if form == "gridded":
@@ -202,6 +236,8 @@ def main():
             z = optim.cg_normal(rhs, A, rho, x0=z, maxiter=steps, device=device)
         return z
 
+    if "steps" in given:
+        return stepped()
     took, (A, N, b) = timed(prepare)
     v = torch.randn_like(b).sgn()
     diagonal = float(torch.vdot(v.ravel(), N(v).ravel()).real / v.norm() ** 2)

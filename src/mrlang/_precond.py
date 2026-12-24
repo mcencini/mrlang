@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import torch
 
 from ._algebra import _Block
+from ._coils import CoilKernels, kernels_to_maps
 from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, RealPart, _product
 from ._shape import Permute, Reshape
+from ._stream import _restrict
 
 #: Matrices inverted at a time.
 _CHUNK = 1 << 14
@@ -89,8 +91,9 @@ class Circulant:
         #: What one item's encoding takes: ``(*axes in front, *spatial)``.
         self.shape = tuple((factors[-1] if not self.items else each[0][1][-1]).ishape)
         with torch.no_grad():
+            whole = A if factors == A._factors() and not self.items else None
             for n, (scale, fs) in enumerate(each):
-                one, self.coupled, self.ndim = _of_encoding(fs, self.shape)
+                one, self.coupled, self.ndim = _of_encoding(fs, self.shape, whole)
                 if not self.items:
                     self.spectrum = one
                     break
@@ -331,16 +334,42 @@ def _centred(shape, ndim: int) -> FFT:
     return FFT(shape, axes=tuple(range(rank - ndim, rank)), centred=True)
 
 
-def _of_encoding(factors, shape) -> tuple[torch.Tensor, bool, int]:
+def _of_encoding(factors, shape, A=None) -> tuple[torch.Tensor, bool, int]:
     """The spectrum of one encoding, whether it couples the axis in front, and
-    the number of spatial axes."""
+    the number of spatial axes.  ``A``: the product of ``factors``, whose own
+    normal operator then serves."""
     maps = factors[-1] if isinstance(factors[-1], Coils) else None
     rest = factors[:-1] if maps is not None else factors
     if not rest:
         raise ValueError("maps alone have no transform to approximate")
     ndim = _spatial_axes(rest)
-    spectrum, coupled = _spectrum(_product(rest).N, maps, shape, ndim, _couples(rest))
+    N = _product(rest).N if A is None or maps is None else _within(A.N, rest)
+    if maps is not None:
+        N = _one_coil(N)
+    spectrum, coupled = _spectrum(N, maps, shape, ndim, _couples(rest))
     return spectrum, coupled, ndim
+
+
+def _within(N: LinearOperator, rest) -> LinearOperator:
+    """``E^H E`` out of ``S^H E^H E S``, which a solver holds anyway: a second
+    one would hold the Toeplitz function again."""
+    first, *core, last = N._factors()
+    if isinstance(last, Coils) and isinstance(getattr(first, "op", None), Coils):
+        if core and core[-1].ishape == last.oshape:
+            return _product(core)
+    return _product(rest).N
+
+
+def _one_coil(N: LinearOperator) -> LinearOperator:
+    """The same operator on one coil, where every factor takes the coils side
+    by side: they all see the same, and only one is asked."""
+    build = []
+    for f in reversed(N._factors()):
+        got = _restrict(f, True)
+        if got is None or not got[0]:
+            return N
+        build.append(got[1])
+    return _product([b(1, lambda w: w[:1]) for b in reversed(build)])
 
 
 def _spatial_axes(factors) -> int:
@@ -413,11 +442,10 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
     k = lead[0] if coupled else 1
     coupled = coupled and k > 1
 
-    def answers(b: int) -> list[torch.Tensor]:
+    def answers(b: int) -> Iterator[torch.Tensor]:
         """For every corner, h from coefficient b to the coefficients up to b,
         or, uncoupled, along the axes in front; by displacement modulo n."""
         slots = N.ishape[0] if maps is not None else 1
-        out = []
         for at in range(0, len(corners), slots):
             some = corners[at : at + slots]
             x = torch.zeros(N.ishape, dtype=torch.complex64, device=device)
@@ -431,8 +459,7 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
                 h = y[s] if maps is not None else y
                 h = h[: b + 1] if coupled else h
                 axes = [d - ndim for d, c in enumerate(corner) if c]
-                out.append(torch.roll(h, [1] * len(axes), axes) if axes else h.clone())
-        return out
+                yield torch.roll(h, [1] * len(axes), axes) if axes else h
 
     ramps = [torch.arange(n, device=device, dtype=torch.float32) / n for n in spatial]
 
@@ -459,13 +486,14 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
     dims = tuple(range(-ndim, 0))
     out = None
     for b in range(k):
-        wrapped = 0.0
+        wrapped = None
         for corner, h in zip(corners, answers(b), strict=True):
-            a = 0.0
+            a = torch.zeros_like(sets[0])
             for bits, part in zip(corners, sets, strict=True):
                 sign = (-1) ** sum(p * q for p, q in zip(bits, corner, strict=True))
-                a = a + sign * part
-            wrapped = wrapped + h * a
+                a.add_(part, alpha=sign)
+            wrapped = h * a if wrapped is None else wrapped.addcmul_(h, a)
+            del h, a
         q = torch.fft.fftshift(_transform(wrapped, ndim), dim=dims).mul_(scale)
         if not coupled:
             return q.real.clamp_(min=0.0).contiguous(), False
@@ -500,6 +528,16 @@ def _each_map(maps, spatial, device):
             if maps.pairs:
                 w = torch.view_as_complex(w.float().contiguous())
             yield w.to(torch.complex64)
+        return
+    if isinstance(maps, CoilKernels):
+        scale = None if maps.scale is None else maps.scale.to(device)
+        for k in maps.kernels:
+            yield kernels_to_maps(
+                k.to(device),
+                maps.spatial,
+                oversampling=maps.oversampling,
+                scale=scale,
+            )
         return
     ones = torch.ones(maps.ishape, dtype=torch.complex64, device=device)
     yield from maps(ones)
