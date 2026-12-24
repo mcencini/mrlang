@@ -123,3 +123,45 @@ def test_a_matrix_goes_into_units_that_have_their_maps(filled):
     of = apply.split("mri.apply ")[1].split(",")[0]
     made = next(line for line in out.splitlines() if line.strip().startswith(of + " ="))
     assert ("mri.units" in made) == bool(filled)
+
+
+PLANE = "tensor<?x?xcomplex<f32>>"
+
+
+def batch(ends, attributes, inner="%f"):
+    """Two terms ``D_l F M_l``; ``ends``: whether each has weights of its own."""
+    second = "%w, %v" if ends else "%v, %v"
+    a, b = second.split(", ")
+    return f"""  %f = mri.fft {{axes = array<i64: 0, 1>}} : !image
+  %d = mri.multiply %v : {PLANE} as !image
+  %e = mri.multiply {a} : {PLANE} as !image
+  %p = mri.compose %d, {inner}, %d : !image, !image, !image
+  %q = mri.compose %e, {inner}, %e : !image, !image, !image
+  %a = mri.batch %p, %q {{{attributes}}} : !image, !image as !image
+{END}"""
+
+
+def test_terms_side_by_side_are_one_product():
+    more = f", %v: {PLANE}, %w: {PLANE}"
+    out = simplified(batch(True, ""), more)
+    each = [line for line in out.splitlines() if "mri.each" in line]
+    assert "mri.batch" not in out and len(each) == 3
+    assert [line.split("mri.each ")[1].count("%") for line in each] == [2, 1, 2]
+
+
+def test_a_sum_over_segments_repeats_the_image_and_adds_the_samples():
+    more = f", %v: {PLANE}, %w: {PLANE}"
+    out = simplified(batch(True, "repeat, sum"), more)
+    each = [line for line in out.splitlines() if "mri.each" in line]
+    assert ["sum" in line for line in each] == [True, False, False]
+    assert ["repeat" in line for line in each] == [False, False, True]
+
+
+def test_terms_with_factors_of_their_own_stay_apart():
+    out = simplified(
+        f"""  %o = mri.opaque 1 as !image
+  %q = mri.opaque 2 as !image
+  %a = mri.batch %o, %q : !image, !image as !image
+{END}"""
+    )
+    assert "mri.batch" in out and "mri.each" not in out

@@ -592,7 +592,9 @@ class _Convolution:
                 self.centred = bool(value)
                 self.shared.append(FFT(full, axes=axes, centred=self.centred))
             elif what == FILL:
-                self.shared.append(Pad(self.image, full, corner=bool(value)))
+                pad = Pad(self.image, full, corner=bool(value))
+                pad._alike = Pad, self.image, full, pad.corner
+                self.shared.append(pad)
             else:
                 self.phases.append(value)
 
@@ -604,9 +606,9 @@ class _Convolution:
         if self.centred:
             r -= n // 2
         ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
-        return _Ramp(
-            ramp.reshape(n, *(1,) * (len(self.spatial) - 1 - axis)), self.image
-        )
+        new = _Ramp(ramp.reshape(n, *(1,) * (len(self.spatial) - 1 - axis)), self.image)
+        new._alike = _Ramp, self.image, axis, bit, self.centred, self.device
+        return new
 
     def right(self, bits) -> tuple[LinearOperator, ...]:
         """The factors applied before the function of the unit ``bits``, which

@@ -383,6 +383,33 @@ def MRI_UnitsOp : MRI_Op<"units", [Pure]> {
   let assemblyFormat = "$body attr-dict `:` type($body)  `as` type($result)";
 }
 
+def MRI_BatchOp : MRI_Op<"batch", [Pure]> {
+  let summary = "Operators side by side along an axis of their own.";
+  let description = [{
+    `y_l = term_l x_l`: frames or contrasts, each through its encoding.  With
+    `repeat` every term reads the one input, with `sum` their outputs are
+    added; with both it is a plain sum, as an encoding taken apart into
+    segments is.  The types are those of one term, here and in `mri.each`.
+  }];
+  let arguments = (ins Variadic<MRI_LinopType>:$terms, UnitAttr:$repeat,
+                       UnitAttr:$sum);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$terms attr-dict `:` type($terms) `as` type($result)";
+}
+
+def MRI_EachOp : MRI_Op<"each", [Pure]> {
+  let summary = "One factor of an `mri.batch`, over the axis of the terms.";
+  let description = [{
+    With one operand every term has this same operator; else there is one for
+    each term.  `repeat`: it reads the image once and has the axis in its
+    output only.  `sum`: it has it in its input only, and adds the terms up.
+  }];
+  let arguments = (ins Variadic<MRI_LinopType>:$of, UnitAttr:$repeat,
+                       UnitAttr:$sum);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
+}
+
 //===----------------------------------------------------------------------===//
 // Signal models
 //===----------------------------------------------------------------------===//

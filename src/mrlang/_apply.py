@@ -250,6 +250,11 @@ def _terms(op: LinearOperator) -> list:
     return getattr(op, "terms", [])
 
 
+def kernels(op: LinearOperator, device: torch.device) -> int:
+    """How many kernels ``op`` runs as."""
+    return _kernel_count(_plan(op, device), device)
+
+
 def _kernel_count(plan: Plan, device: torch.device) -> int:
     return sum(
         (
