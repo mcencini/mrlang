@@ -94,8 +94,26 @@ step:
 Times of repeated runs differ by up to a third on this machine. IST and ADMM with an
 L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
-its lists take 1 to 3 ms to make for a new operator. Nothing of this has been timed on
-a card yet.
+its lists take 1 to 3 ms to make for a new operator.
+
+On an A40, `bench/layers.py cuda 192`, eight steps; training is milliseconds and the
+peak on the card beside what was held before:
+
+| | PyTorch: forward | training | peak | C++: forward | training | peak |
+|---|---|---|---|---|---|---|
+| 384^2, 8 coils: IST, L1 | 2.6 ms | 6.8 ms | 28 MiB | 2.9 ms | 7.6 ms | 15 MiB |
+| FISTA, L1 | 2.8 | 7.2 | 30 | 3.0 | 8.7 | 16 |
+| ADMM, L1 | 18.5 | 41.7 | 34 | 13.9 | 27.5 | 19 |
+| ADMM, total variation | 20.1 | 48.3 | 51 | 14.3 | 28.3 | 36 |
+| PRIDU, total variation | 3.1 | 9.6 | 48 | 3.4 | 9.2 | 34 |
+| 192^3, 4 coils: IST, L1 | 98.6 | 196 | 1323 | 87.0 | 168 | 702 |
+| FISTA, L1 | 104 | 207 | 1377 | 89.6 | 174 | 810 |
+| ADMM, L1 | 654 | 1145 | 1593 | 466 | 935 | 972 |
+| ADMM, total variation | 778 | 1395 | 3078 | 489 | 992 | 2376 |
+| PRIDU, total variation | 145 | 312 | 2781 | 111 | 238 | 2214 |
+
+On 2-D images IST and FISTA are slower in C++, by up to 0.2 ms a step in training.
+Why has not been looked into.
 
 Not done, as it saves nothing measurable: keeping the gradient step of IST and FISTA
 unformed between iterations, to fuse it with the next shrinkage. On the CPU that
