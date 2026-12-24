@@ -685,3 +685,7 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rigid(const
     there_or_back(*p);
   return 0;
 }
+
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rigid_version() {
+  return VERSION;
+}

@@ -215,14 +215,23 @@ class _Read(ctypes.Structure):
         ("kind", _PTR),
         ("along", _Table),
         *[(n, _PTR) for n in ("group", "member", "place", "first", "line", "room")],
-        *[(n, _PTR) for n in ("kernels", "onto_x", "onto_y", "scale")],
         *[(n, _INT) for n in ("coils", "nz", "ny", "nx", "count", "rows")],
-        *[(n, _INT) for n in ("residues", "g", "groups", "way", "space", "my", "mx")],
+        *[(n, _INT) for n in ("residues", "g", "groups", "way", "space")],
+        *[(n, _PTR) for n in ("kernels", "onto_x", "onto_y", "scale")],
+        *[(n, _INT) for n in ("my", "mx")],
     ]
 
 
 def _at(t):
     return None if t is None else t.data_ptr()
+
+
+def _takes_kernels(kind: str) -> bool:
+    """Whether the module, if there is one, makes coil maps from kernels."""
+    from ._runtime import rigid_library
+
+    lib = rigid_library(kind)
+    return lib is None or hasattr(lib, f"mrlang_{kind}_rigid_version")
 
 
 def _entry(device: torch.device):
@@ -666,9 +675,9 @@ class _ShotLines(LinearOperator):
             _Table(_at(start), _at(column), _at(value)),
             *(_at(t[k]) for k in ("group", "member", "place", "first", "line")),
             None,
-            *map(_at, self.kernels),
             *(coils, nz, ny, nx, t["row"].numel(), len(t["residue"])),
             *(len(t["fold"]), t["g"], len(t["group"]) - 1, way, 0),
+            *map(_at, self.kernels),
             *((0, 0) if self.kernels[0] is None else self.kernels[0].shape[2:]),
         )
         problem.space = room = self._room(t, way)
@@ -861,6 +870,12 @@ class ShotSense:
             raise ValueError(f"coils move with the scanner or object, not {coil_frame}")
         if kernels is not False or isinstance(maps, CoilKernels):
             maps = read_maps(maps, kernels, image_shape)
+        if isinstance(maps, KernelMaps) and coil_frame == "scanner":
+            if not _takes_kernels(maps.device.type):
+                raise RuntimeError(
+                    "the mrlang module for rigid motion is older than coil maps as "
+                    "kernels: run tools/build_modules.py --only rigid"
+                )
         if maps.dim() != 4:
             raise ValueError(f"maps are (coils, z, y, x), not {tuple(maps.shape)}")
         if (masks is None) == (positions is None):

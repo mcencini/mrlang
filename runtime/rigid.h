@@ -93,15 +93,19 @@ struct Read {
   const int32_t *place;  // (nz): where a partition is in `member`
   const int32_t *first, *line; // the lines that read a row, for the card
   cx *room;                    // on the card: `space` numbers to work in
-  // Coil maps kept as k-space kernels, already taken to the partitions, where
+  int64_t coils, nz, ny, nx, count, rows, residues, g, groups, way, space;
+  // From version 2 on.  Coil maps kept as k-space kernels, already taken to the partitions, where
   // they are small: a map is sum_ky onto_y[y, ky] sum_kx onto_x[kx, x] kernels,
   // times `scale` if there is one.
   const cx *kernels; // (coils, z, my, mx)
   const cx *onto_x;  // (mx, x)
   const cx *onto_y;  // (y, my)
   const float *scale; // (z, y, x)
-  int64_t coils, nz, ny, nx, count, rows, residues, g, groups, way, space, my, mx;
+  int64_t my, mx;
 };
+
+/// What `Read` ends with, for a caller newer than the library: 2 has kernels.
+constexpr int64_t VERSION = 2;
 
 } // namespace mrlang_rigid
 
