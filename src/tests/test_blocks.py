@@ -583,3 +583,93 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
         for a, c in zip(got, want, strict=True):
             assert rel(a, c) < (1e-11 if wide else 2e-5), name
     assert len(calls) > 5 * len(names)
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("kind", ["tv", "tgv", "l1", "network"])
+def test_blocks_with_a_rho_each(kind, native):
+    """A sequence of blocks does what one block with a list of rho does."""
+    A, b = problem("cpu", (16, 12))
+    P, rhos = mr.priors, [0.4, 0.9, 0.6, 0.6]
+    prior = {
+        "tv": lambda: P.TotalVariation((-2, -1), 0.03),
+        "tgv": lambda: P.TotalGeneralizedVariation((-2, -1), 0.03),
+        "l1": lambda: P.L1(0.03),
+        "network": lambda: types.SimpleNamespace(
+            prox=lambda v, step: Halved.apply(v), transform=lambda shape: None
+        ),
+    }[kind]
+    solve = {"cg_iters": 40, "cg_tol": 1e-7}
+    one = mr.ADMMBlock(prior(), rho=rhos, **solve)
+    each = [mr.ADMMBlock(prior(), rho=r, **solve) for r in rhos]
+    found = []
+    for net in (mr.Unrolled(one, 4), mr.Unrolled(each)):
+        for block in net.blocks:
+            block.native = native
+            block.rho.requires_grad_()
+        image = b.clone().requires_grad_()
+        out = net(A.N, image)
+        out.abs().square().sum().backward()
+        grads = [block.rho.grad.reshape(-1) for block in net.blocks]
+        found.append((out.detach(), image.grad, torch.cat(grads)))
+    for got, want in zip(*found, strict=True):
+        assert rel(got, want) < 1e-4
+    # What is left of the equation goes with the rho of the step.
+    state = one.start(A.N, b)
+    for k in range(2):
+        state = one(state, A.N)
+        G, rho = state.linear.G, rhos[k]
+        left = b - A.N(state.x)
+        for g in G:
+            left = left - rho * (state.x if g is None else g.N(state.x))
+        assert (state.e - left).norm() < 1e-5 * b.norm()
+
+
+def test_what_a_step_of_total_generalized_variation_holds():
+    """In images: one array of the split between steps, and in a step two more."""
+    A, b = problem("cpu", (16, 12, 10))
+    prior = mr.priors.TotalGeneralizedVariation((-3, -2, -1), 0.03)
+    net = mr.Unrolled(mr.ADMMBlock(prior, cg_iters=5), 4)
+    state = net.blocks[0].start(A.N, b)
+    assert [w.shape[0] for w in state.w] == [9]
+    assert state.z == state.u == ()
+    kept = {}
+
+    def keep(t):
+        kept[t.untyped_storage().data_ptr()] = t.numel() / b.numel()
+        return t
+
+    own, make = [], mr._tape.Compiled.__init__
+
+    def made(self, *args):
+        make(self, *args)
+        own.append(self.vectors)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(mr._tape.Compiled, "__init__", made)
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
+            out = net(A.N, b.clone().requires_grad_())
+        out.abs().square().sum().backward()
+    assert sum(kept.values()) <= 9 * 3 + 1  # and the loss's image
+    assert max(own) <= 40
+
+
+def test_blocks_with_another_prior_each():
+    """The state of one goes into the next, whatever that holds of its own."""
+    A, b = problem("cpu", (16, 12))
+    P = mr.priors
+    network = types.SimpleNamespace(
+        prox=lambda v, step: Halved.apply(v), transform=lambda shape: None
+    )
+    # An L1 norm that C++ does not know, and one it does.
+    called = types.SimpleNamespace(prox=P.L1(0.1).prox, transform=lambda shape: None)
+    found = []
+    for l1 in (P.L1(0.1), called):
+        priors = [l1, network, l1, network]
+        net = mr.Unrolled([mr.ADMMBlock(p, cg_iters=30, cg_tol=1e-7) for p in priors])
+        image = b.clone().requires_grad_()
+        out = net(A.N, image)
+        out.abs().square().sum().backward()
+        found.append((out.detach(), image.grad))
+    for got, want in zip(*found, strict=True):
+        assert rel(got, want) < 1e-4

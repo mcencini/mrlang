@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import weakref
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 
 import torch
 
@@ -111,7 +111,14 @@ class Emitter:
 
 #: What is worked out from an operator and belongs to its description: never
 #: copied to an operator made from it (a slab of it is not the whole).
-_DERIVED = ("_whole", "_energy", "_written", "_pair", "_make_normal")
+_DERIVED = (
+    "_whole",
+    "_energy",
+    "_written",
+    "_pair",
+    "_make_normal",
+    "_with_kernels",
+)
 
 
 def bare(op: LinearOperator) -> LinearOperator:
@@ -247,6 +254,12 @@ class LinearOperator:
     def _reversed(self) -> LinearOperator:
         """The adjoint, made anew.  It may hold ``bare(self)``, not ``self``."""
         return _Adjoint(bare(self))
+
+    def _unitary(self) -> tuple[Hashable, Hashable, bool, bool] | None:
+        """For a rearrangement or a unitary transform, whose adjoint undoes it:
+        names for ``A`` and for ``A^H``, the same for every operator that does
+        the same, and whether ``A^H A`` and ``A A^H`` are the identity."""
+        return None
 
     def _turned(self) -> LinearOperator:
         """The adjoint of an operator that has a flag for its direction."""
@@ -645,6 +658,10 @@ class FFT(LinearOperator):
             )
         self.centered = bool(centred)
 
+    def _unitary(self):
+        this = (FFT, self.ishape, self.axes, self.centered)
+        return (*this, False), (*this, True), True, True
+
     def _factors(self) -> list[LinearOperator]:
         return [self] if self._forward is None else [self._forward.H]
 
@@ -1025,6 +1042,10 @@ class Dwt(LinearOperator):
             )
         self.filters = filters.to(torch.float32).contiguous()
 
+    def _unitary(self):
+        this = (Dwt, id(self.__dict__))
+        return (*this, False), (*this, True), True, True
+
     def _name(self) -> str:
         return "Wavelet"  # what these steps are made for
 
@@ -1043,6 +1064,10 @@ class _Adjoint(LinearOperator):
     def __init__(self, op: LinearOperator) -> None:
         self.op = op
         self.ishape, self.oshape = op.oshape, op.ishape
+
+    def _unitary(self):
+        known = self.op._unitary()
+        return known and (known[1], known[0], known[3], known[2])
 
     def _reversed(self) -> LinearOperator:
         return bare(self.op)
@@ -1105,7 +1130,12 @@ class _Compose(LinearOperator):
         into one matrix per k-space sample, ``W = B^H |mask|^2 B``, computed
         once, and ``A^H A = rest^H W rest`` works on coefficients only."""
         from ._algebra import _unscaled, scaled
+        from ._rewrite import rewritten
 
+        # ``self.H`` is ``self`` for a normal operator, factor by factor.
+        found = rewritten([*self.H._factors(), *self._factors()], normal=True)
+        if found is not None:
+            return remember(_simplest(found), "product", [bare(self.H), bare(self)])
         kernel = _subspace_kernel(self.factors)
         number, rest = _unscaled(self)
         if rest is not self:
@@ -1292,14 +1322,8 @@ def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:
 def _inverts(a: LinearOperator, b: LinearOperator) -> bool:
     """Whether ``a @ b`` is known to be the identity: a unitary transform next
     to its adjoint, or a rearrangement and its reverse."""
-    if hasattr(a, "_undoes"):
-        return a._undoes(b)
-    if isinstance(a, _Adjoint) == isinstance(b, _Adjoint):
-        return False
-    a, b = (x.op if isinstance(x, _Adjoint) else x for x in (a, b))
-    if isinstance(a, FFT) and isinstance(b, FFT):
-        return (a.ishape, a.axes, a.centered) == (b.ishape, b.axes, b.centered)
-    return isinstance(a, Dwt) and same(a, b)
+    this, other = a._unitary(), b._unitary()
+    return bool(this and other and this[3] and this[1] == other[0])
 
 
 def _fans_out(op: LinearOperator) -> bool:
@@ -1329,8 +1353,21 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
     against its adjoint, coil maps against theirs, and numbers, which are
     gathered into one factor in front.  (A complex number stays where it is
     unless it meets its conjugate: a Jacobian for real parameters does not
-    commute with it.)"""
+    commute with it.)
+
+    The compiler's rules, where their library is (``_rewrite``); below, the same
+    in Python for platforms whose wheel does not have it yet."""
     from ._algebra import Identity, _plain, _Scale
+    from ._rewrite import rewritten
+
+    left = [f for f in flat if not isinstance(f, Identity)]
+    if not left:
+        return [Identity(flat[-1].ishape)]
+    if len(left) == 1 and not isinstance(left[0], _Scale):
+        return left
+    found = rewritten(left)
+    if found is not None:
+        return _kernels_taken_in(found)
 
     number: float | complex = 1.0
     kept: list[LinearOperator] = []
@@ -1355,13 +1392,53 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
         number = _plain(number * kept.pop(0).value)
     if number != 1:
         kept.insert(0, _Scale(number, flat[0].oshape))
-    return kept or [Identity(flat[-1].ishape)]
+    return _kernels_taken_in(kept) or [Identity(flat[-1].ishape)]
+
+
+def _kernels_taken_in(factors: list[LinearOperator]) -> list[LinearOperator]:
+    """The product with every GRAPPA that can go into the coil maps in them.  In
+    Python, with or without the compiler's rules: whether it can is a fact about
+    the kernels and the maps."""
+    if not any(hasattr(f, "_merged") for f in factors):
+        return factors
+    kept: list[LinearOperator] = []
+    for f in factors:
+        kept.append(f)
+        if len(kept) > 2 and (hasattr(f, "_merged") or _fans_out(f)):
+            while _kernels_at_the_end(kept):
+                pass
+    return kept
+
+
+def _kernels_at_the_end(kept: list[LinearOperator]) -> bool:
+    """GRAPPA between the samples and ``Coils.H @ FFT.H`` goes into the maps
+    (``_grappa.into_maps``): done to the end of ``kept``, or, for the product
+    read the other way round, to ``GRAPPA.H @ FFT @ Coils`` there."""
+    from ._grappa import into_maps
+
+    last = kept[-1]
+    turned = not hasattr(last, "_merged")
+    for width in (3, 4):  # 4: the lattice of a GRAPPA that went in before
+        some = kept[-width:]
+        if len(some) < width:
+            return False
+        if turned:
+            some = [f.H for f in reversed(some)]
+        combine, inverse, *mask, G = some
+        if not hasattr(G, "_merged") or not all(
+            isinstance(m, _Adjoint) and isinstance(m.op, Sampling) for m in mask
+        ):
+            continue
+        made = into_maps(combine, inverse, G, *mask)
+        if made is not None:
+            kept[-width:] = [f.H for f in reversed(made)] if turned else made
+            return True
+    return False
 
 
 def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
-    """``B^H |m|^2 B`` as a per-sample matrix, when the factors applied last
-    are a diagonal mask over (frames, samples) and a basis along the frame
-    axis; None otherwise."""
+    """``_gram`` of the factors applied last, when those are a diagonal mask
+    over (frames, samples) and a basis along the frame axis; None otherwise."""
     if len(factors) < 3:
         return None
     mask, basis = factors[0], factors[1]
@@ -1369,12 +1446,18 @@ def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
         return None
     if mask.ishape != mask.oshape or basis.weights.dim() != 2:
         return None
+    if mask.weights.dim() > len(basis.oshape) - basis.axis:
+        return None  # it varies along the axes before the frames
+    return _gram(mask, basis)
+
+
+def _gram(mask: Multiply, basis: Mix) -> Mix:
+    """``B^H |m|^2 B`` as a per-sample matrix, for a mask over (frames,
+    samples) and a basis along the frame axis."""
     m, B = mask.weights, basis.weights
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
         m, B = m.to(torch.float32), B.to(torch.float32)
-    rank, axis = len(basis.oshape), basis.axis
-    if m.dim() > rank - axis:  # it varies along the axes before the frames
-        return None
+    axis = basis.axis
     m = m.expand(basis.oshape[axis:])  # (frames, *samples)
     energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
     # Hermitian at every sample, so the upper triangle is the whole of it,

@@ -2,7 +2,11 @@
 #define MRLANG_DIALECT_MRI_MRIOPS_H
 
 #include "mlir/Bytecode/BytecodeOpInterface.h"
+// The library that only rewrites (lib/Rewriter) has the operators and none of
+// the ops that are for making kernels.
+#ifndef MRLANG_OPERATORS_ONLY
 #include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h"
+#endif
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/OpImplementation.h"
