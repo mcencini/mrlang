@@ -44,6 +44,8 @@ bool sameOperator(Value a, Value b) {
 bool isAdjointOf(Value left, Value right) {
   if (auto other = left.getDefiningOp<OpaqueOp>())
     return other.getHermitian() && sameOperator(left, right);
+  if (auto real = left.getDefiningOp<RealPartOp>())
+    return !real.getScale() && sameOperator(left, right);
   auto adjoint = left.getDefiningOp<AdjointOp>();
   return adjoint && sameOperator(adjoint.getInput(), right);
 }
@@ -196,16 +198,134 @@ struct SubspaceGram : RunRule {
   }
 };
 
+/// `N^H N` of samples off the grid: a convolution, on the grid the planner
+/// chose.  An axis taken by parity is transformed at the image's own length,
+/// under a linear phase; one whose samples are on the grid is as it is; the
+/// others are zero-filled.  All of the schedules are this one product:
+/// BART's and bartorch's frequency sets are every axis by parity (linear
+/// phases, src/noncart/nufft.c; coset_normal,
+/// src/csrc/substitute/nufft_finufft.c), its pairs two of three (paired.cu),
+/// the zero-filled and the doubled grid none (octet.cu).
+struct NufftNormal : RunRule {
+  NufftNormal(MLIRContext *context) : RunRule(context, 2) {}
+  LogicalResult replace(OpBuilder &b, ValueRange run,
+                        SmallVectorImpl<Value> &out) const override {
+    auto nufft = run[1].getDefiningOp<NufftOp>();
+    if (!nufft || nufft.getSizes().empty() || !isAdjointOf(run[0], run[1]))
+      return failure();
+    Location loc = nufft.getLoc();
+    RankedTensorType image = nufft.getType().getDomain();
+    auto type = LinopType::get(b.getContext(), image, image);
+    ArrayRef<int64_t> axes = nufft.getAxes(), parity = nufft.getParity(),
+                      periodic = nufft.getPeriodic();
+    const bool centered = nufft.getCentered();
+
+    SmallVector<Value> right; // in the order of the product
+    right.push_back(
+        b.create<FFTOp>(loc, type, axes, centered, /*inverse=*/false));
+    // One form of kernel for all units and cases: in the corner the pad stays
+    // where nothing grows, centered a phase stays on an axis that has none.
+    if (!centered || parity.size() + periodic.size() < axes.size())
+      right.push_back(b.create<PadOp>(loc, type, nufft.getSizes(), !centered));
+    if (!parity.empty())
+      for (int64_t axis : centered ? axes : parity)
+        right.push_back(b.create<PhaseOp>(loc, type, axis));
+
+    const int64_t rank = image.getRank(), grid = axes.size();
+    const bool basis = nufft.getBasis();
+    Value weights = b.create<TransferOp>(
+        loc,
+        RankedTensorType::get(
+            SmallVector<int64_t>(grid + basis, ShapedType::kDynamic),
+            b.getF32Type()),
+        nufft.getSamples(), basis);
+    Value middle =
+        basis ? b.create<MixOp>(loc, type, weights, Value(),
+                                b.getI64IntegerAttr(rank - grid - 1),
+                                b.getBoolAttr(true))
+                    .getResult()
+              : b.create<MultiplyOp>(loc, type, weights, UnitAttr())
+                    .getResult();
+    for (Value f : llvm::reverse(right))
+      out.push_back(b.create<AdjointOp>(loc, f));
+    out.push_back(middle);
+    out.append(right);
+    if (parity.empty())
+      return success();
+    Value unit = b.create<ComposeOp>(loc, out);
+    out.assign(1, b.create<UnitsOp>(loc, type, unit, parity, /*maps=*/true,
+                                    /*matrix=*/false, /*filled=*/false));
+    return success();
+  }
+};
+
+/// A matrix for every voxel, such as the Jacobian of a signal model.
+bool isVoxelwise(Value v) {
+  auto mix = v.getDefiningOp<MixOp>();
+  return mix && !mix.getPacked() && mix.getAxis() == 0 &&
+         cast<RankedTensorType>(mix.getWeights().getType()).getRank() ==
+             rankIn(v) + 1;
+}
+
+/// `B^H (sum_u T_u) B` as `sum_u B^H T_u B`, for coil maps, so that a unit is
+/// one kernel from image to image and no bank of coil images is kept between
+/// units (bartorch fused_coset, src/csrc/substitute/nufft_finufft.c), and
+/// then for a matrix for every voxel, with the real part before it.
+struct IntoUnits : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    OperandRange factors = op.getFactors();
+    for (size_t i = 1; i + 1 < factors.size(); ++i) {
+      auto units = factors[i].getDefiningOp<UnitsOp>();
+      if (!units || !isAdjointOf(factors[i - 1], factors[i + 1]))
+        continue;
+      Value inner = factors[i + 1];
+      const bool maps = units.getMaps() && inner.getDefiningOp<MultiplyOp>() &&
+                        rankIn(inner) < rankOut(inner);
+      const bool matrix =
+          units.getMatrix() && units.getFilled() && isVoxelwise(inner);
+      if (!maps && !matrix)
+        continue;
+      size_t taken = 1;
+      if (matrix && i > 1 && i + 2 < factors.size() &&
+          factors[i + 2].getDefiningOp<RealPartOp>() &&
+          isRealPart(factors[i - 2]) &&
+          isAdjointOf(factors[i - 2], factors[i + 2]))
+        taken = 2;
+      SmallVector<Value> body(factors.slice(i - taken, taken));
+      body.push_back(units.getBody());
+      llvm::append_range(body, factors.slice(i + 1, taken));
+      Value unit = rewriter.create<ComposeOp>(units.getLoc(), body);
+      SmallVector<Value> all(factors.begin(), factors.begin() + (i - taken));
+      all.push_back(rewriter.create<UnitsOp>(
+          units.getLoc(), unit.getType(), unit, units.getParity(),
+          units.getMaps(), units.getMatrix(), /*filled=*/true));
+      all.append(factors.begin() + (i + taken + 1), factors.end());
+      rewriter.replaceOpWithNewOp<ComposeOp>(op, all);
+      return success();
+    }
+    return failure();
+  }
+
+  static bool isRealPart(Value v) {
+    if (auto adjoint = v.getDefiningOp<AdjointOp>())
+      v = adjoint.getInput();
+    return v.getDefiningOp<RealPartOp>() != nullptr;
+  }
+};
+
 } // namespace
 
 void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   ComposeOp::getCanonicalizationPatterns(patterns, context);
   AdjointOp::getCanonicalizationPatterns(patterns, context);
-  patterns.add<CancelInverses, CoilEnergy, GatherNumbers>(context);
+  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits>(context);
 }
 
 void mrlang::mri::populateNormalRules(RewritePatternSet &patterns) {
   populateProductRules(patterns);
-  patterns.add<SubspaceGram>(patterns.getContext());
+  patterns.add<SubspaceGram, NufftNormal>(patterns.getContext());
 }

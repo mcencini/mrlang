@@ -37,6 +37,7 @@ from ._linop import (
     Multiply,
     Pad,
     _Adjoint,
+    _product,
     bare,
 )
 from ._runtime import nufft_library
@@ -562,13 +563,56 @@ BY_SET = True
 SLOTS = None
 
 
+class _Convolution:
+    """The factors on either side of a function on a grid, as the compiler's
+    rule names them: the same transform and zero-filling for every unit, and a
+    phase of its own for each."""
+
+    def __init__(self, nufft: NUFFT, full: tuple, names: list) -> None:
+        from ._rewrite import FILL, FOURIER
+
+        self.image, self.spatial = nufft.ishape, nufft.spatial
+        self.device = nufft.traj.device
+        axes = tuple(range(len(full) - len(self.spatial), len(full)))
+        self.shared, self.phases = [], []
+        for what, value in names:
+            if what == FOURIER:
+                self.centred = bool(value)
+                self.shared.append(FFT(full, axes=axes, centred=self.centred))
+            elif what == FILL:
+                self.shared.append(Pad(self.image, full, corner=bool(value)))
+            else:
+                self.phases.append(value)
+
+    def _phase(self, axis: int, bit: int) -> _Ramp:
+        """A ramp, kept as that: an array per axis, not a volume per set
+        (bartorch computes it where it is applied)."""
+        n = self.spatial[axis]
+        r = torch.arange(n, device=self.device, dtype=torch.float32)
+        if self.centred:
+            r -= n // 2
+        ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
+        return _Ramp(
+            ramp.reshape(n, *(1,) * (len(self.spatial) - 1 - axis)), self.image
+        )
+
+    def right(self, bits) -> tuple[LinearOperator, ...]:
+        """The factors applied before the function of the unit ``bits``, which
+        has a parity for each of the first axes, or for all."""
+        return (*self.shared, *(self._phase(a, bits[a]) for a in self.phases))
+
+    def __call__(self, bits, middle: LinearOperator) -> LinearOperator:
+        right = self.right(bits)
+        return _product([*(f.H for f in reversed(right)), middle, *right])
+
+
 def _around(middle) -> LinearOperator:
     """The convolution whose function ``middle`` is, where it knows the
     transform and the zero-filling beside it; else ``middle`` itself."""
     if "_sides" not in middle.__dict__:
         return middle
-    F, Z = middle._sides
-    N = Z.H @ F.H @ middle @ F @ Z
+    right = middle._sides
+    N = _product([*(f.H for f in reversed(right)), middle, *right])
     N._middle = middle
     return N
 
@@ -962,7 +1006,8 @@ class NUFFT(LinearOperator):
         # src/csrc/substitute/nufft_finufft.c).  The work is the same, the
         # intermediate is the size of the image instead of 2^d times it.
         lead = len(self.ishape) - ndim
-        F = FFT(self.ishape, axes=tuple(range(lead, len(self.ishape))), centred=True)
+        parity = [not w for w in whole]
+        phased = self._convolution(self.ishape, parity, whole, centred=True)
 
         def restricted(T, bits) -> torch.Tensor:
             """The part of a function on the doubled grid a set reads."""
@@ -1063,20 +1108,6 @@ class NUFFT(LinearOperator):
                 return [e, real, None, None]
             T = transfer(e)
             return T.real if real else T
-
-        def phased(bits, middle: LinearOperator) -> LinearOperator:
-            """``middle`` between a set's linear phase and its conjugate.  The
-            phase is a ramp per axis, kept as that: an array per axis, not a
-            volume per set (bartorch computes it where it is applied)."""
-            op = F.H @ middle @ F
-            if all(whole):
-                return op  # one set, no phase: a Cartesian normal
-            for axis, (n, bit) in enumerate(zip(self.spatial, bits, strict=True)):
-                r = torch.arange(n, device=device, dtype=torch.float32) - n // 2
-                ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
-                P = _Ramp(ramp.reshape(n, *(1,) * (ndim - 1 - axis)), self.ishape)
-                op = P.H @ op @ P
-            return op
 
         every = list(itertools.product(*[(0,) if w else (0, 1) for w in whole]))
         why = self.__dict__.get("_stack_why")
@@ -1658,9 +1689,7 @@ class NUFFT(LinearOperator):
             )
         if "_stack_why" in self.__dict__:
             middle._why = f"{self._stack_why}; {middle._why}"
-        Z = Pad(self.ishape, full, corner=True)
-        F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
-        middle._sides = (F, Z)
+        middle._sides = self._convolution(full, (), whole, centred=False).right(())
         return _around(middle)
 
     def _alone(self, splits: int, size):
@@ -1784,21 +1813,8 @@ class NUFFT(LinearOperator):
                 else:
                     _into(host[u, e], part)
             del t, part
-        Z = Pad(self.ishape, full, corner=True)
-        F = FFT(full, axes=tuple(range(lead, len(full))), centred=False)
-
-        def ramps(bits) -> LinearOperator | None:
-            out = None
-            # A ramp along every split axis, of ones for the even
-            # frequencies: one form of kernel for all the units.
-            for axis, bit in enumerate(bits):
-                n = self.spatial[axis]
-                phase = -math.pi * bit * torch.arange(n, device=device) / n
-                ramp = torch.polar(torch.ones(n, device=device), phase)
-                ramp = ramp.reshape(n, *(1,) * (ndim - 1 - axis))
-                R = _Ramp(ramp.to(torch.complex64), self.ishape)
-                out = R if out is None else out @ R
-            return out
+        parity = [a < splits for a in range(ndim)]
+        phased = self._convolution(full, parity, (), centred=False)
 
         def unit(w, bits) -> LinearOperator:
             if self.basis is None:
@@ -1811,9 +1827,7 @@ class NUFFT(LinearOperator):
                     f"parity along the first {splits} axes; the others are on "
                     "other devices"
                 )
-            core = Z.H @ F.H @ K @ F @ Z
-            R = ramps(bits)
-            return core if R is None else R.H @ core @ R
+            return phased(bits, K)
 
         if self._part is not None:
             return unit(host[0], self._part)
@@ -1861,10 +1875,22 @@ class NUFFT(LinearOperator):
                 storage=self.storage if real else None,
                 packed=True,
             )
-        P = Pad(self.ishape, full)
-        F = FFT(full, axes=tuple(range(lead, len(full))), centred=True)
         middle._why = self.__dict__.get("_stack_why")
-        return P.H @ F.H @ middle @ F @ P
+        return self._convolution(full, (), (), centred=True)((), middle)
+
+    def _convolution(self, full, parity, periodic, centred: bool) -> _Convolution:
+        """What stands around the function of A^H A on the grid ``full``, by the
+        compiler's rule (NufftNormal in NormalRules.cpp): ``parity`` and
+        ``periodic`` say for each axis whether it is taken by even and odd
+        frequencies, and whether every sample lies on the grid along it."""
+        from ._rewrite import convolution
+
+        d = len(self.spatial)
+        axes = parity, periodic
+        masks = (sum(1 << a for a, on in enumerate(w) if on) for w in axes)
+        basis = self.basis is not None
+        names = convolution(len(full), d, basis, *masks, centred)
+        return _Convolution(self, tuple(full), names)
 
     #: The parities of the first axes whose frequencies A^H A is made of, when
     #: devices divide its function (``_distributed``); None for all of it.

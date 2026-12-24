@@ -315,6 +315,68 @@ def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
 }
 
+def MRI_NufftOp : MRI_Op<"nufft", [Pure]> {
+  let summary = "From an image to samples off the grid.";
+  let description = [{
+    The transform over `axes`, the last of the domain, to the places that
+    `samples` stands for: with it their weights and, with `basis`, the
+    matrix from the coefficients along the axis before to the frames.
+
+    What the planner chose for the convolution that `A^H A` is comes as
+    attributes, and `sizes` are then those of the domain followed by those of
+    the grid it is taken on.  Along the axes in `parity` the grid of twice the
+    size is taken in two halves, its even and its odd frequencies; those in
+    `periodic` have every sample on the image's own grid.  `centered` says
+    where the origins are.  Without sizes nothing was planned, and no rule
+    touches it.
+  }];
+  let arguments = (ins AnyRankedTensor:$samples, Variadic<Index>:$sizes,
+                       DenseI64ArrayAttr:$axes, DenseI64ArrayAttr:$parity,
+                       DenseI64ArrayAttr:$periodic, UnitAttr:$basis,
+                       UnitAttr:$centered);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$samples `sizes` `(` $sizes `)` attr-dict `:` type($samples) `as` type($result)";
+}
+
+def MRI_TransferOp : MRI_Op<"transfer", [Pure]> {
+  let summary = "Weights made once: the convolution of samples, by frequency.";
+  let description = [{
+    What `A^H A` of an `mri.nufft` multiplies the grid's frequencies by: real
+    without a basis; with one the packed matrix across the coefficients.
+    Inside `mri.units` it is the part of the unit it is in.
+  }];
+  let arguments = (ins AnyRankedTensor:$samples, UnitAttr:$basis);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$samples attr-dict `:` type($samples) `->` type($result)";
+}
+
+def MRI_PhaseOp : MRI_Op<"phase", [Pure]> {
+  let summary = "A linear phase along `axis`: half a frequency for an odd unit.";
+  let description = [{
+    Inside `mri.units`: what turns the odd frequencies of the grid of twice
+    the size into the frequencies of the image's own; ones in an even unit.
+  }];
+  let arguments = (ins I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "attr-dict `as` type($result)";
+}
+
+def MRI_UnitsOp : MRI_Op<"units", [Pure]> {
+  let summary = "A sum of one product over the parities of some axes.";
+  let description = [{
+    `sum_u body(u)`, `u` running over the even and odd frequencies along each
+    axis in `parity`: 2^k units, taken one after the other, so that the
+    function of one is on a card at a time.  What is on both sides of the sum
+    may go into every term.  `maps` says that coil maps may, `matrix` that a
+    matrix for every voxel may as well once maps are inside (`filled`): facts
+    about the kernels there are.
+  }];
+  let arguments = (ins MRI_LinopType:$body, DenseI64ArrayAttr:$parity,
+                       UnitAttr:$maps, UnitAttr:$matrix, UnitAttr:$filled);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$body attr-dict `:` type($body)  `as` type($result)";
+}
+
 //===----------------------------------------------------------------------===//
 // Signal models
 //===----------------------------------------------------------------------===//
