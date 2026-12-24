@@ -475,6 +475,11 @@ LogicalResult EPGOp::verify() {
                            << " dimensions of " << elem << ", not " << type;
     return success();
   };
+  // At several positions across the slice, which orders in registers allow.
+  bool averaged = getProfile() && getCapacity() > 0 &&
+                  cast<MemRefType>(getProfile().getType()).getRank() == 4;
+  if (averaged && failed(check(getProfile(), 4, real, "profile")))
+    return failure();
   Type i32 = IntegerType::get(getContext(), 32);
   if (failed(check(getPulseInts(), 2, i32, "pulse_ints")) ||
       failed(check(getPulseValues(), 2, real, "pulse_values")) ||
@@ -490,7 +495,7 @@ LogicalResult EPGOp::verify() {
       (getExchange() &&
        (failed(check(getExchange(), 3, real, "exchange")) ||
         failed(check(getAbsorption(), 2, real, "absorption")))) ||
-      (getProfile() && failed(check(getProfile(), 3, real, "profile"))) ||
+      (getProfile() && !averaged && failed(check(getProfile(), 3, real, "profile"))) ||
       (getShims() && failed(check(getShims(), 2, real, "shims"))) ||
       (getDiffusion() && failed(check(getDiffusion(), 1, real, "diffusion"))) ||
       (getVelocity() && failed(check(getVelocity(), 1, real, "velocity"))))

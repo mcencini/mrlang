@@ -329,7 +329,10 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     derivative by the flip angle on an even grid of flips.  `pulse_ints[i, 5]`
     is then the shape, `pulse_values[i, 8]` the knots per
     radian, and the states stay in one frame: the cos and sin of
-    `pulse_values` are those of the pulse phase itself.
+    `pulse_values` are those of the pulse phase itself.  Where the orders are
+    kept in registers it may be `profile[position, shape, knot]`: every
+    position is then simulated in every voxel, all at once, and their mean is
+    added to what the outputs hold.
 
     `shims` drives every pulse of a `profile` by a field of its own:
     `shims[3 * shim + (0:3), voxel]` is what the pulse's flip is multiplied by
