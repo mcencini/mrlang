@@ -195,6 +195,17 @@ def test_both_kernels_of_an_operator_agree(monkeypatch):
     assert (found[0] - found[1]).norm() < 1e-6 * found[0].norm()
 
 
+def test_a_scaled_normal_of_coefficients_runs():
+    """The number in front is a step of its own, not part of the kernel."""
+    g = torch.Generator().manual_seed(5)
+    traj = 32 * torch.rand(8, 1, 64, 2, generator=g) - 16
+    basis = torch.linalg.qr(torch.randn(8, 3, generator=g))[0].mT.contiguous()
+    N = mr.NUFFT(traj, (2, 3, 32, 32), basis=basis).N
+    x = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
+    wanted = 0.5 * N(x)
+    assert ((0.5 * N)(x) - wanted).norm() < 1e-6 * wanted.norm()
+
+
 def _gridded(coils, rank, shape, places=None, kept=None):
     """The normal operator of samples on the grid with a basis, its matrix
     kept where they lie; shapes only."""

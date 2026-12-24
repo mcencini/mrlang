@@ -10,14 +10,16 @@ steps.  Data: ``IR-FLASH.cfl`` and ``.hdr`` from zenodo.org/records/4060287
 mrlang solves BART's problem: all 51 images, each with its own encoding.  With
 a number of ``coefficients`` it solves another one, in which the images are
 combinations of that many: a choice of the user's, not made anywhere else.
-One program per run::
+One program per run; ``time`` it with ``once`` for what a command such as
+BART's takes, start-up and files included::
 
     python bench_bart_t1.py FOLDER prepare
     python bench_bart_t1.py FOLDER bart [cpu|cuda]
-    python bench_bart_t1.py FOLDER mrlang [cpu|cuda] [coefficients]
+    python bench_bart_t1.py FOLDER mrlang [cpu|cuda] [coefficients] [8G] [once]
     python bench_bart_t1.py FOLDER compare [coefficients]
 """
 
+import contextlib
 import os
 import resource
 import shutil
@@ -49,12 +51,53 @@ def write(name: str, x: torch.Tensor) -> None:
 
 
 def bart(*arguments, **how) -> subprocess.CompletedProcess:
-    """BART itself where it is installed, else as bartorch carries it."""
-    program = [shutil.which("bart") or shutil.which("bartorch")]
+    """BART itself where it is installed, else as bartorch carries it: the
+    command, not the app of its own that bartorch answers ``moba`` with, and
+    BART's gridding, not FINUFFT (which does not take a trajectory per image)."""
+    program = [shutil.which("bart")]
     if program == [None]:
-        start = "import sys; from bartorch.cli import main; sys.exit(main())"
-        program = [sys.executable, "-c", start]
+        start = "import sys; from bartorch import _dispatch, _finufft, cli; "
+        start += "cli.ADAPTERS.clear(); _dispatch._ensure_ready(); "
+        start += "_finufft.use_in_tools(False); "
+        program = [sys.executable, "-c", start + "sys.exit(cli.main())"]
     return subprocess.run([*program, *map(str, arguments)], check=True, **how)
+
+
+@contextlib.contextmanager
+def card(device: str):
+    """The most memory the card held meanwhile, all of it, in what is given:
+    asked of the driver, as BART says nothing of its own."""
+    held: list[int] = []
+    if device != "cuda":
+        yield held
+        return
+    ask = "nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits"
+    before = int(subprocess.check_output(ask.split()).split()[0])
+    watch = subprocess.Popen([*ask.split(), "-lms", "100"], stdout=subprocess.PIPE)
+    try:
+        yield held
+    finally:
+        watch.terminate()
+        seen = [int(n) for n in watch.communicate()[0].split() if n.isdigit()]
+        held += [max([before, *seen]), before]
+
+
+def said(held: list[int]) -> str:
+    if not held:
+        return ""
+    return f", card's peak {held[0]} MiB ({held[1]} before)"
+
+
+def limited(budget: str | None):
+    """At most ``budget`` ("8G") of the card, for the planner and by force."""
+    import mrlang as mr
+
+    if budget is None:
+        return contextlib.nullcontext()
+    whole = torch.cuda.get_device_properties(0).total_memory
+    share = float(budget.rstrip("G")) * 2**30 / whole
+    torch.cuda.set_per_process_memory_fraction(share)
+    return mr.memory(budget=budget)
 
 
 def prepare() -> None:
@@ -92,11 +135,14 @@ def run_bart(device: str) -> None:
     options += ["--normalize_scaling"]
     options += ["-g"] * (device == "cuda")
     start = time.time()
-    bart(
-        "moba", *options, "-t", "traj_moba", "ksp_moba", "TI", "bart_maps", "bart_sens"
-    )
+    with card(device) as held:
+        files = ("traj_moba", "ksp_moba", "TI", "bart_maps", "bart_sens")
+        bart("moba", *options, "-t", *files)
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
-    print(f"BART, {device}: {time.time() - start:.1f} s, peak {peak:.0f} MiB of RAM")
+    print(
+        f"BART, {device}: {time.time() - start:.1f} s, "
+        f"peak {peak:.0f} MiB of RAM{said(held)}"
+    )
 
 
 def load(device: str):
@@ -163,22 +209,26 @@ def called(size: int | None) -> str:
     return "every image" if size is None else f"{size} coefficients"
 
 
-def run_mrlang(device: str, size: int | None) -> None:
+def run_mrlang(
+    device: str, size: int | None, budget: str | None, once: bool = False
+) -> None:
     y, k, t = load(device)
     spatial = (386, 384)  # what BART finds for this trajectory
-    for name in ("first", "second") if device == "cuda" else ("only",):
+    twice = device == "cuda" and not once
+    for name in ("first", "second") if twice else ("only",):
         if device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         start = time.time()
-        x = fit(y, k, t, spatial, size)
-        if device == "cuda":
-            torch.cuda.synchronize()
+        with card(device) as held, limited(budget):
+            x = fit(y, k, t, spatial, size)
+            if device == "cuda":
+                torch.cuda.synchronize()
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
         line = f"mrlang, {device}, {called(size)}, {name} run: "
         line += f"{time.time() - start:.2f} s, peak {peak:.0f} MiB of RAM"
         if device == "cuda":
             line += f", {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB by PyTorch"
-        print(line)
+        print(line + said(held) + (f", budget {budget}" if budget else ""))
     torch.save(x.cpu(), f"mrlang_{size or 'all'}.pt")
 
 
@@ -218,6 +268,7 @@ if __name__ == "__main__":
     elif what == "bart":
         run_bart(device)
     elif what == "mrlang":
-        run_mrlang(device, *(numbers or [None]))
+        budget = next((r for r in rest if r.endswith("G")), None)
+        run_mrlang(device, *(numbers or [None]), budget, "once" in rest)
     else:
         compare(*(numbers or [None]))
