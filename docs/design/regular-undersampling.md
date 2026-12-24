@@ -36,22 +36,47 @@ A transform next to its adjoint disappears where the pattern does not vary betwe
 
 The product the user wrote stays as it is. When it is planned, `_lattice.stand_in` reads the pattern
 and gives the product that runs in its place; `plan()` says so. `MRLANG_SHORT=0` turns it off,
-`1` on. On a card it is on where both axes fold at once, and where the one pass below takes the
-pattern; where the axes fold one after the other and it does not, the whole transforms stay.
+`1` on. On a card it is on where both axes fold at once. Where they fold one after the other it is on if a
+kernel below takes the pattern and the cost formula (`_choices.py`) says that it is faster than the
+whole transforms.
 
-## One pass on a card
+## Kernels on a card
 
-Between the coil maps and their adjoint nothing but short lines is left, so a block of a card can hold
-all of it: `runtime/cuda/lines/fold.cuh`, called by the code `EmitLines.cpp` writes (`emitFolded`).
-A block takes a few short lines side by side. Each of its threads keeps the places of the image that
-fall on one short place, and goes over the coils: maps, sum, short transform, weights, back, adjoint
-maps. The image is read and written once, every map read once, and no coil image is ever written.
+`runtime/cuda/lines/fold.cuh`, called by the code `EmitLines.cpp` writes (`emitFolded`), has a kernel for
+each of three situations. None of them writes a bank of coil images of the full size.
 
-It takes the normal operator where the weights vary along at most the one axis that is still
-transformed, with up to 256 places on the short line and the numbers of places listed in `fold.cu`
-(`MRLANG_FOLDS`). For anything else it answers 1 before writing, and the plain kernel runs. The
-planner asks `mrlang_lines_folds` first. `src/tests/test_fold_on_host.py` runs the same code on the CPU,
-also with a real thread for every place of a block. Not timed on a card yet.
+- **One transform is left, all places fall at once** (partial Fourier along the lines, whole shifts):
+  three passes, for half as many coils at a time as places fall on each other (`in_three`). The first
+  reads the image and those coils' maps and writes the sums, the second transforms them there and back
+  with the weights between, the third adds them to the image. The short arrays held are half an image.
+- **The axes fold one after the other** (shift by a part of a place): one pass (`folded`). A block
+  takes a few short lines side by side. Each of its threads keeps the places of the image that fall on
+  one short place, and their maps, in registers and goes over the coils: maps, sum, short transform,
+  phases, sum over the sets, weights, and all of it back.
+- **No transform is left**: one pass, a thread for every short place (`directly`).
+
+They take the normal operator where the weights vary along at most the one axis that is still
+transformed, with the numbers of places listed in `fold.cu`; the one pass up to 256 places on the short
+line. For anything else they answer 1 before writing, and the plain kernel runs. The planner asks
+`mrlang_lines_folds` first. `src/tests/test_fold_on_host.py` runs the same code on the CPU, also with a
+real thread for every place of a block.
+
+A40, 12 coils, `A.N`, ms and MiB on the whole card; the same times with 8 GB free, but for the last row,
+which was not run so:
+
+| matrix, acceleration | whole transforms | short, plain kernels | one pass | three passes |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 26.6 / 1144 | 12.2 / 1170 | 11.1 / 1102 | **8.1 / 1110** |
+| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 18.2 / 726 | 6.8 / 750 | 6.0 / 712 | **4.4 / 718** |
+| 90 x 128 x 128, 2 x 3, shift by a part | 4.3 / 506 | 10.2 / 518 | **1.9 / 486** | |
+| 5 x 136 x 156, 2 x 5, shift by a part | **0.40 / 358** | 0.48 / 360 | 0.53 / 340 | |
+
+What did not help: the one pass reading maps again and not keeping them in registers, so that more lines
+fit side by side, was slower everywhere (14.3, 7.5, 3.7 and 0.64 ms), and leaving out its transforms
+hardly changed it (13.7 for 14.3), so it is not the arithmetic that takes the time.
+
+At 5 x 136 x 156 the one pass is 39 blocks for the 84 processors of the card, which stay idle in part. The
+cost formula counts it so (`_counts.FOLD_FILLS`), and `_lattice._quicker` keeps the whole transforms there.
 
 ## Measured
 
@@ -64,15 +89,10 @@ also with a real thread for every place of a block. Not timed on a card yet.
 | 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 387 / 127 | 59 / under 1 |
 | 90 x 128 x 128, 2 x 3, shift by a part | 69 / 56 | 46 / 63 |
 
-A40, the same coils, whole card, times also with 8 GB free (bartorch 0.0.55 beside it):
+bartorch 0.0.55 on the A40 takes 21.6 / 1370, 14.2 / 906 and 4.0 / 664 for these three (ours above), and
+0.68 ms at 5 x 136 x 156.
 
-| matrix, acceleration | `A.N`, whole transforms | short | bartorch |
-|---|---|---|---|
-| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 29.1 / 1196 | 12.2 / 1170 | 21.6 / 1370 |
-| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 15.3 / 1112 | 6.8 / 750 | 14.2 / 906 |
-| 90 x 128 x 128, 2 x 3, shift by a part | 4.3 / 666 | 10.1 / 518 | 4.0 / 664 |
-
-The passes over the maps are most of what is left. They read a line of the image at a time; the
+On the CPU the passes over the maps are most of what is left. They read a line of the image at a time; the
 tables are read once a line (`mri-parallelize-outer-loops` moves those reads in front of it), without
 which LLVM does not vectorize them and the way back takes 336 ms and not 72. In the same pass a parallel
 loop inside another became a plain one. That helps matrices along an axis too: a subspace normal,

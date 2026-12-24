@@ -13,6 +13,7 @@ process grew by, on a card what PyTorch held at most.
 import argparse
 import json
 import math
+import pathlib
 import statistics
 import subprocess
 import sys
@@ -20,13 +21,19 @@ import time
 
 import torch
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
+from patterns import lattice  # noqa: E402
+
 # matrix (z or bands, phase encodes, readout), Ry, Rz, acquired fraction
 CASES = {
     "col32": ((32, 432, 496), 4, 2, 0.75),
     "lam3d": ((40, 270, 310), 3, 2, 0.75),
     "caipi2mm": ((90, 128, 128), 2, 3, 1.0),
     "hcp": ((5, 136, 156), 2, 5, 7 / 8),
+    "mb1mm": ((4, 240, 240), 3, 4, 7 / 8),
 }
+#: Slices excited together, and not a volume: slice GRAPPA, then GRAPPA in plane.
+MULTIBAND = ("hcp", "mb1mm")
 WAYS = (
     "sense",
     "unfold",
@@ -36,20 +43,6 @@ WAYS = (
     "grappa",
     "grappa-kernels",
 )
-
-
-def lattice(shape, ry, rz, pf):
-    """Every ``ry``-th line, at one partition in ``rz`` that moves on by a
-    step a line (two for five bands, as in the multiband pattern)."""
-    nz, ny, _ = shape
-    step = 2 if rz == 5 else 1
-    first = ny - round(pf * ny)
-    m = torch.zeros(nz, ny, dtype=torch.bool)
-    for y in range(ny):
-        if y >= first and (y - ny // 2) % ry == 0:
-            start = nz // 2 + step * ((y - ny // 2) // ry)
-            m[(torch.arange(nz) - start) % rz == 0, y] = True
-    return m
 
 
 def scene(shape, coils):
@@ -145,7 +138,7 @@ def way(name, case, coils, device, repeats):
         out["plan"] = str(A.N.plan())[:200]
         return out
     if name in ("unfold", "bartorch-unfold"):  # one solve, exact on the pattern
-        if case == "hcp":
+        if case in MULTIBAND:
             return {"skipped": "sets of maps"}
         if name == "unfold":
             import mrlang as mr
@@ -165,14 +158,14 @@ def way(name, case, coils, device, repeats):
         return {**out, "made_s": round(made, 1)}
     import bartorch as bt
 
-    if case == "hcp" and name == "grappa-kernels":
+    if case in MULTIBAND and name == "grappa-kernels":
         return {"skipped": "sets of maps are not kept as kernels"}
     if name == "bartorch-sense":
         A = bt.linop.CartesianSense(maps, shape, pattern=mask.to(device).float())
         return timed(lambda: A.normal(image), device, repeats)
     axes = (1, 2, 3)
     full = bt.fft(maps * image, axes, unitary=True)
-    if case == "hcp":
+    if case in MULTIBAND:
         return multiband(name, full, maps, image, m, device, repeats, t0)
     from bartorch.tools._grappa import grappa, grappa_kernel, lattice_cell
 
@@ -278,8 +271,16 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--free", type=float, help="GiB of the card left free")
+    parser.add_argument("--tile", type=int, help="lines side by side in a block")
+    parser.add_argument(
+        "--bare", action="store_true", help="without transforms: wrong, for timing"
+    )
     args = parser.parse_args()
     if args.case and args.way:
+        if args.tile or args.bare:
+            from mrlang._runtime import tune_lines
+
+            tune_lines(strided=args.tile or 0, bare=int(args.bare))
         if args.free:
             leave_free(args.free)
         got = way(

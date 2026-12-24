@@ -33,7 +33,7 @@ from mrlang import _choices, _counts, _host, _runtime, _schedules
 from scipy.optimize import least_squares
 
 NAMES = ("memory", "cache", "library", "apart", "lines", "launch", "products")
-NAMES += ("fast", "crossing")
+NAMES += ("fast", "folds", "crossing")
 #: Ways of a normal operator off the grid (``bench_choices.py --schedules``).
 SCHEDULES = ("sets", "grid", "pairs", "octet", "units")
 #: The lengths paired_cuda.so has for the octet (MRLANG_OCTET_SIZES).
