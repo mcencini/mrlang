@@ -105,6 +105,10 @@ compiler sees, so a kernel with it is another catalog form.
    another length, a plan in slabs or units, a wave kernel, a signal model.
    Next, if the card shows a gain: units (`_SetWalk`, its last unit), then
    the load end. Timing: `bench_encodings.py --solve 20`.
+   An A40 showed no gain at 192^3 with 8 coils (Cartesian 25.6 ms without and 26.1
+   with, subspace 91.1 and 91.1, iGROG 89.6 and 93.3), but there the plan has eight
+   slabs of one coil, where the loop does its own pass. So this says nothing about
+   the merged pass itself; it would have to work in slabs first.
 2. Done. The matrix in load and store, J as an array the model kernel fills each
    outer iteration (4 coefficients x 3 parameters x 192^3: 680 MiB complex,
    340 MiB real).

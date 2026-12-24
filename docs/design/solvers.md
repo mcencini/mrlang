@@ -167,7 +167,17 @@ after (the best of twelve runs; peak memory beside the data):
 
 The machine's speed varies by up to 60 % from run to run, so the L1 and wavelet
 times are the same within what can be told. The rest of the peak is what `A.N`
-works in: an image for every coil or thread. None of this has been timed on a card.
+works in: an image for every coil or thread.
+
+On an A40, `bench/solves.py --device cuda`, before and after; with 8 GB free the
+numbers are the same:
+
+| | an iteration | peak beside the data |
+|---|---|---|
+| ADMM, total variation, 192^3, 8 coils | 231.9 to 217.9 ms | 702 to 486 MiB |
+| ADMM, total variation, 512^2, 8 coils | 6.1 to 5.8 | 18 to 12 |
+| ADMM, L1, 256^3, 4 coils | 153.9 to 153.2 | 1024 to 896 |
+| FISTA, wavelets, 256^3, 4 coils (after only) | 62.1 | 658 |
 
 The same sources compiled with `MRLANG_REAL=double` are the module for `complex128`
 (`solvers64_*.so`), loaded when such data first arrives. Low rank and wavelets compute
