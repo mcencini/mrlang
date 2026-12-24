@@ -366,8 +366,7 @@ struct Prox {
   double weight; // the threshold is weight times the step
   int64_t size;  // complex entries
   Layout layout;
-  // PROX_LOW_RANK: mrlang_*_low_rank, its table of axes (four numbers each,
-  // the last being the shift), and the block.  PROX_WAVELET: mrlang_*_wavelet,
+  // PROX_LOW_RANK: mrlang_*_low_rank, its table of axes (low_rank.h).  PROX_WAVELET: mrlang_*_wavelet,
   // the image's shape, that of the coefficients, their steps there and back
   // (wavelet.h), and the filters and the mode of both.
   void *function;
@@ -379,8 +378,8 @@ struct Prox {
   int32_t taps, modes[2];
   const int64_t *shifts; // rank numbers per application, or null
   int64_t shift_count;   // applications there are shifts for
-  int32_t block, coefficients; // the buffer for those of PROX_WAVELET; for
-                               // PROX_LOW_RANK one like z if its blocks overlap, else -1
+  int64_t coefficients;        // the buffer for those of PROX_WAVELET; for
+                               // PROX_LOW_RANK its working memory, else -1
   void *point;                 // PROX_TANGENT: where the derivative is taken
   Prox *each;                  // PROX_LIST: none of them PROX_HOST
   int64_t from;                // in such a list, the first entry of its part
@@ -448,9 +447,9 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     if (t > 0) {
       if (shift)
         for (int k = 0; k < g.rank; ++k)
-          g.table[4 * k + 3] = shift[k];
+          g.table[6 * k + 3] = shift[k];
       void *room = g.coefficients < 0 ? nullptr : buffers[g.coefficients];
-      return v.low_rank(g.function, a, g.rank, g.table, g.block, t, room);
+      return v.low_rank(g.function, a, g.rank, g.table, t, room);
     }
     return 0;
   case PROX_WAVELET: {

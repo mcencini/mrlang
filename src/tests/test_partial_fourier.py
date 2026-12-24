@@ -26,7 +26,7 @@ def close(a, b, limit=1e-5):
 
 @pytest.fixture(autouse=True, params=DEVICES)
 def _device(request):
-    torch.manual_seed(0)
+    torch.manual_seed(5)
     with torch.device(request.param):
         yield
 

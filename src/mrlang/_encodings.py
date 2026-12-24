@@ -40,6 +40,7 @@ def Sense(  # noqa: N802
     basis: torch.Tensor | None = None,
     storage: torch.dtype | None = None,
     positions: torch.Tensor | None = None,
+    places: torch.Tensor | None = None,
     sets: bool = False,
     slice_phase: torch.Tensor | None = None,
     kernels: bool | int | Sequence[int] = False,
@@ -50,8 +51,7 @@ def Sense(  # noqa: N802
 
     Cartesian unless ``traj`` is given:
 
-    =====================  ===============================================
-    ``mask``               ``Sampling(mask) @ FFT @ Coils(maps)``
+    =====================  ========================================    ``mask``               ``Sampling(mask) @ FFT @ Coils(maps)``
     ``mask``, ``basis``    ``Sampling(mask) @ Mix(basis) @ FFT @ Coils(maps)``
     ``positions``          ``Sampled(positions) @ FFT @ Coils(maps)``
     ``traj``               ``NUFFT(traj) @ Coils(maps)``
@@ -76,6 +76,10 @@ def Sense(  # noqa: N802
         samples on the grid (gridded non-Cartesian data, as after iGROG).
         The normal operator is then that of a Cartesian scan on the image's
         own grid.
+    places : integer tensor ``([frames,] *samples)``, optional
+        ``positions`` as one number each: the index into the image's grid
+        ravelled with its last axis fastest, or -1 for a sample to leave out.
+        Kept as it is where it has 32 bits.
     weights : tensor broadcasting over the samples, optional
         With ``traj`` or ``positions``: applied on the forward, conjugated on
         the adjoint.
@@ -132,12 +136,20 @@ def Sense(  # noqa: N802
             basis=basis,
             storage=storage,
             positions=positions,
+            places=places,
             sets=sets,
             slice_phase=slice_phase,
             kernels=kernels,
             **nufft,
         )
         return E @ RealImage(phase, E.ishape)
+=======
+    if places is not None:
+        if positions is not None or traj is not None:
+            raise ValueError("samples are given by one of traj, positions, places")
+        if sets or slice_phase is not None or isinstance(basis, tuple | list):
+            raise ValueError("places go with one set of maps and at most one basis")
+        positions = torch.as_tensor(places)
     if kernels is not False or isinstance(maps, _coils.CoilKernels):
         if sets or slice_phase is not None or storage is not None:
             raise ValueError("kernels go with one set of maps and no storage")
@@ -227,6 +239,7 @@ def Sense(  # noqa: N802
             ndim=len(spatial),
             weights=weights,
             basis=basis,
+            flat=places is not None,
         )
         return S @ F @ C
     if weights is not None or nufft:

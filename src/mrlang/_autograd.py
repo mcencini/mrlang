@@ -26,6 +26,7 @@ compiled loops.
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import sys
 
@@ -148,18 +149,28 @@ class ProximalSolution(torch.autograd.Function):
         return ctx.tangent(source, p)
 
 
+LINEAR = contextvars.ContextVar("mrlang.linear", default=False)
+"""Whether a proximal step is recorded for its derivative and that one's transpose,
+the derivative along something; a step whose backward pass has none then takes
+another way."""
+
+
 class Linearized:
     """The derivative of a proximal step at a point, by automatic
     differentiation: ``adjoint`` for the gradient, ``tangent`` for forward
     mode.  They are the same for the proximal step of a convex function,
-    which is a gradient itself (``symmetric``)."""
+    which is a gradient itself (``symmetric``).  ``again``: for ``tangent``, the step
+    is recorded once more, with ``LINEAR`` set."""
 
-    def __init__(self, prox, point: torch.Tensor, symmetric: bool = False) -> None:
+    def __init__(
+        self, prox, point: torch.Tensor, symmetric: bool = False, again: bool = False
+    ) -> None:
         with torch.enable_grad():
             self.point = point.detach().clone().requires_grad_()
             # A proximal step may work in place, which a leaf does not allow.
             self.value = prox(self.point.view_as(self.point))
         self.symmetric = symmetric
+        self.prox = prox if again and not symmetric else None
 
     def adjoint(self, w: torch.Tensor, _step=None) -> torch.Tensor:
         if not self.value.requires_grad:  # a constant
@@ -170,6 +181,12 @@ class Linearized:
     def tangent(self, v: torch.Tensor, _step=None) -> torch.Tensor:
         if self.symmetric:
             return self.adjoint(v)
+        if self.prox is not None:
+            token = LINEAR.set(True)
+            try:
+                self.__init__(self.prox, self.point)
+            finally:
+                LINEAR.reset(token)
         # The adjoint is linear in w: its own gradient is the derivative.
         if not self.value.requires_grad:
             return torch.zeros_like(v)

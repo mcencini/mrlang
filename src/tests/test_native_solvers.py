@@ -225,6 +225,7 @@ PRIORS = {
     "L2": lambda w: P.L2(w),
     "nonnegative": lambda w: P.NonNegative(),
     "low rank": lambda w: P.LocallyLowRank((-1,), 0.2 * w, block=8),
+    "low rank, 5": lambda w: P.LocallyLowRank((-1,), 0.2 * w, block=5),
     "wavelet": lambda w: P.Wavelet((-2, -1), w),
     "denoiser": lambda w: P.ImplicitPrior(lambda v: v / (1 + v.abs())),
 }
@@ -335,7 +336,7 @@ def test_which_proximal_steps_are_compiled(device):
     assert compiled(TV["TV"](0.1), (2, 16, 32))
     for prior in (Mine(0.1), PRIORS["denoiser"](0.1), lambda v, step: v):
         assert not compiled(prior)
-    assert not compiled(P.LocallyLowRank((-1,), 0.1, block=5))
+    assert compiled(P.LocallyLowRank((-1,), 0.1, block=5))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -389,6 +390,8 @@ def network(v):
 DIFFERENTIATED = {
     **{k: v for k, v in PRIORS.items() if k not in ("wavelet", "denoiser")},
     "low rank": lambda w: P.LocallyLowRank((-1,), 0.2 * w, block=8, randshift=False),
+    "low rank, 5": lambda w: P.LocallyLowRank((-1,), 0.2 * w, block=5, randshift=False),
+    "low rank, window": lambda w: P.LocallyLowRank((-1,), 0.2 * w, block=6, window=2, randshift=False),  # fmt: skip # noqa: E501
     "function": lambda w: lambda v, step: v / (1 + w * step),
     "network": lambda w: P.ImplicitPrior(lambda v: network(v) / (1 + w)),
     "TV": lambda w: P.TotalVariation((-2, -1), w),
