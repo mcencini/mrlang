@@ -1,0 +1,36 @@
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "lines", "upto": 1, "slabs": 4, "ms": 1.15, "peak_mib": 340}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "lines", "upto": 2, "slabs": 4, "ms": 1.99, "peak_mib": 340}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "lines", "upto": 3, "slabs": 4, "ms": 4.48, "peak_mib": 340}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "lines", "upto": 4, "slabs": 4, "ms": 5.35, "peak_mib": 340}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "lines", "upto": 5, "slabs": 4, "ms": 6.4, "peak_mib": 340}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "lines", "upto": 3, "slabs": 1, "ms": 4.28, "peak_mib": 490}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "lines", "upto": 5, "slabs": 1, "ms": 6.13, "peak_mib": 490}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "cufft", "ms": 3.93, "peak_mib": 250}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 320, "way": "read_write_once", "ms": 0.95, "peak_mib": 0}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "lines", "upto": 1, "slabs": 4, "ms": 0.8, "peak_mib": 146}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "lines", "upto": 2, "slabs": 4, "ms": 1.5, "peak_mib": 146}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "lines", "upto": 3, "slabs": 4, "ms": 3.31, "peak_mib": 146}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "lines", "upto": 4, "slabs": 4, "ms": 4.06, "peak_mib": 146}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "lines", "upto": 5, "slabs": 4, "ms": 4.85, "peak_mib": 146}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "lines", "upto": 3, "slabs": 1, "ms": 2.92, "peak_mib": 210}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "lines", "upto": 5, "slabs": 1, "ms": 4.36, "peak_mib": 210}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "cufft", "ms": 1.68, "peak_mib": 106}
+{"card": "A40", "commit": "ff8c06f", "image": 192, "grid": 240, "way": "read_write_once", "ms": 0.41, "peak_mib": 0}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "lines", "upto": 1, "slabs": 4, "ms": 4.36, "peak_mib": 664}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "lines", "upto": 2, "slabs": 4, "ms": 8.26, "peak_mib": 664}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "lines", "upto": 3, "slabs": 4, "ms": 15.36, "peak_mib": 664}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "lines", "upto": 4, "slabs": 4, "ms": 18.64, "peak_mib": 664}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "lines", "upto": 5, "slabs": 4, "ms": 22.6, "peak_mib": 664}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "lines", "upto": 3, "slabs": 1, "ms": 14.93, "peak_mib": 958}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "lines", "upto": 5, "slabs": 1, "ms": 22.21, "peak_mib": 958}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "cufft", "ms": 8.11, "peak_mib": 490}
+{"card": "A40", "commit": "ff8c06f", "image": 320, "grid": 400, "way": "read_write_once", "ms": 1.85, "peak_mib": 0}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "lines", "upto": 1, "slabs": 4, "ms": 1.46, "peak_mib": 514}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "lines", "upto": 2, "slabs": 4, "ms": 3.39, "peak_mib": 514}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "lines", "upto": 3, "slabs": 4, "ms": 10.72, "peak_mib": 514}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "lines", "upto": 4, "slabs": 4, "ms": 12.56, "peak_mib": 514}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "lines", "upto": 5, "slabs": 4, "ms": 14.19, "peak_mib": 514}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "lines", "upto": 3, "slabs": 1, "ms": 10.61, "peak_mib": 898}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "lines", "upto": 5, "slabs": 1, "ms": 13.99, "peak_mib": 898}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "cufft", "ms": 16.47, "peak_mib": 1024}
+{"card": "A40", "commit": "ff8c06f", "image": 256, "grid": 512, "way": "read_write_once", "ms": 3.86, "peak_mib": 0}
