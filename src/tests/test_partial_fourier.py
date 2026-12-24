@@ -181,7 +181,9 @@ def test_a_known_phase_in_any_encoding(how):
     if how == "mask":
         given = {"mask": mask}
     elif how == "traj":
+        # Tight, as the normal is compared with the two halves it stands for.
         given = {"traj": (torch.rand(40, 3) - 0.5) * torch.tensor([18.0, 16.0, 6.0])}
+        given |= {"tolerance": 1e-6, "upsampling": 2.0}
     elif how == "basis":
         given = {"mask": mask.expand(5, *mask.shape), "basis": torch.randn(2, 5)}
     elif how == "sets":
@@ -193,7 +195,7 @@ def test_a_known_phase_in_any_encoding(how):
     x, y = cplx(*A.ishape), cplx(*A.oshape)
     close(E(x), A(phase * x.real))
     close(E.H(y), (phase.conj() * A.H(y)).real + 0j)
-    close(E.N(x), E.H(E(x)), 1e-3 if how == "traj" else 1e-5)
+    close(E.N(x), E.H(E(x)), 2e-5 if how == "traj" else 1e-5)
 
 
 def test_partial_fourier_data_determine_an_image_of_known_phase():
@@ -348,12 +350,13 @@ def partial(shape, axis, high, kept=0.75):
 @pytest.mark.parametrize("axis", [-2, -1])
 @pytest.mark.parametrize("high", [False, True])
 def test_homodyne_and_the_phase_are_bartorchs(shape, axis, high):
-    apps = bartorchs("apps", "PartialFourier")
+    apps = bartorchs("apps", "partial_fourier")
     _, mask, image = partial(shape, axis, high)
     whole = tools.homodyne(image, mask)
     assert not whole.imag.any()
     close(whole, apps.partial_fourier(image, mask > 0))
-    if len({n % 2 for n in shape[-2:]}) == 1 or len(shape) == 3:
+    same = len({n % 2 for n in shape[-2:]}) == 1 or len(shape) == 3
+    if same and hasattr(apps, "PartialFourier"):
         # bartorch 0.0.63 mirrors the wrong axis where one size of two is odd.
         phase = tools.partial_fourier_phase(image, mask)
         close(phase, apps.PartialFourier(mask > 0).phase(image))
