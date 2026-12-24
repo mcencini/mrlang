@@ -3,7 +3,7 @@ encodings' solves and the denoiser take forward and backward, and what is held t
 
     python src/tests/bench_whole.py [cpu|cuda] [shape=96x96x96] [enc=cartesian|radial]
         [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
-        [card=8G] [repeats=2] [summary=1]
+        [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
@@ -29,7 +29,7 @@ import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_iteration import CARD, MIB, Meter  # noqa: E402
 from bench_tolerance import problem  # noqa: E402
-from mrlang import _denoiser, _native, _runtime  # noqa: E402
+from mrlang import _denoiser, _native, _runtime, _schedules  # noqa: E402
 from mrlang._stream import _bytes  # noqa: E402
 
 device = "cuda" if CARD else "cpu"
@@ -100,6 +100,35 @@ class Stages:
         return timed
 
 
+def asked_for(label: str) -> None:
+    """The normal operator's schedule of that label (``_schedules.Schedule``), whatever
+    the memory rule says, so that schedules can be timed under one budget."""
+    ours = _schedules.best
+
+    def best(found, budget):
+        print(f"budget {budget / MIB:.0f} MiB, own choice: {ours(found, budget).label}")
+        return next((s for s in found if s.label == label), None) or ours(found, budget)
+
+    _schedules.best = best
+
+
+def normal(N, x, meter) -> None:
+    """The time and memory of the normal operator alone."""
+    _, held = meter.cut()
+    for _ in range(3):  # the first applications set things up
+        N(x)
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(5):
+        N(x)
+    torch.cuda.synchronize()
+    took = (time.perf_counter() - start) / 5
+    high, _ = meter.cut()
+    print(
+        f"the normal alone: {1e3 * took:.0f} ms, {high - held:.0f} MiB beside {held:.0f}"
+    )
+
+
 def summary(N, meter) -> None:
     """What a card holds before the step: tensors, PyTorch's pool, and the rest."""
     used, pool = torch.cuda.memory_allocated() / MIB, torch.cuda.memory_reserved() / MIB
@@ -124,6 +153,8 @@ def main() -> None:
         whole = torch.cuda.mem_get_info()[1]
         room = whole - _bytes(given["card"])
         rest = torch.empty(room, dtype=torch.uint8, device=device)
+    if "schedule" in given:
+        asked_for(given["schedule"])
     meter = Meter()
     N, b, x = encoding()
     torch.manual_seed(0)
@@ -143,6 +174,7 @@ def main() -> None:
     _, ready = meter.cut()
     if "summary" in given:
         summary(N, meter)
+        normal(N, x, meter)
     way = [""]
     for _ in range(int(given.get("repeats", 2))):
         stages.rows.clear()
