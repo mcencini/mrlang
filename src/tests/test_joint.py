@@ -275,6 +275,8 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
+    if fused and together == 1:
+        k[0] = k[0, :1]  # along an axis alone: on the grid across it
     F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, storage=storage) @ G)
     x = cplx(*G.ishape, seed=4, device=device)
     x[0] = x[0].abs()
