@@ -20,8 +20,8 @@ namespace {
 /// `matrices`: 2, and one more for a derivative.
 size_t scratch_bytes(int k, int matrices) {
   const int n = (k + 1) & ~1;
-  return n * sizeof(int64_t) + matrices * n * n * sizeof(cx) + n / 2 * sizeof(Rotation<float>) +
-         (n + 2) * sizeof(float) + 2 * sizeof(int);
+  return n * sizeof(int64_t) + matrices * n * n * sizeof(cx) + (6 * n + 2) * sizeof(float) +
+         2 * sizeof(int);
 }
 
 unsigned blocks(int64_t n) { return unsigned(std::min<int64_t>(n, 65535)); }
@@ -35,9 +35,9 @@ __device__ __forceinline__ Work<float> work(int n) {
   Work<float> w;
   w.G = reinterpret_cast<cx *>(scratch + n);
   w.V = w.G + n * n;
-  w.R = reinterpret_cast<Rotation<float> *>(w.V + n * n);
-  w.sums = reinterpret_cast<float *>(w.R + n / 2);
-  w.bound = w.sums + n;
+  w.sums = reinterpret_cast<float *>(w.V + n * n);
+  w.line = w.sums + n;
+  w.bound = w.line + 5 * n;
   w.more = reinterpret_cast<int *>(w.bound + 2);
   return w;
 }
@@ -363,10 +363,10 @@ __global__ void k_shrink(float *F, int64_t row, float t, int64_t count, bool two
       continue;
     float *const f = F + b / spans * (two ? 2 : 1) * K * K * row + v;
     cx G[N * N], V[N * N];
-    Rotation<float> R[N / 2 ? N / 2 : 1];
+    alignas(8) float line[5 * N];
     float sums[N], bound[2];
     int more;
-    const Work<float> w{G, V, R, sums, bound, &more};
+    const Work<float> w{G, V, sums, bound, &more, line};
     const auto load = [&](const float *from, cx *M) {
       const auto at = [&](int c) { return from[c * row]; };
       for (int i = 0; i < K; ++i)

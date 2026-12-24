@@ -6,18 +6,22 @@
 //
 //   V diag(max(1 - t / sqrt(e), 0)) V^H M
 //
-// so what is needed beside the image is two k x k matrices.  N is
-// diagonalised by cyclic Jacobi rotations, k/2 disjoint ones at a time.
+// so what is needed beside the image is two k x k matrices.  No
+// singular vectors of M along its longer side are ever formed.
 //
 // From BART: what is computed (batch_svthresh in src/lowrank/batchsvd.c, called
 // by src/lowrank/lrthresh.c), and the bound on the largest eigenvalue that
-// skips blocks which shrink to nothing.  BART decomposes each block with
+// skips blocks which shrink to nothing (BART takes it from M M^T, which is no
+// bound for complex data; here it is from M M^H).  BART decomposes each block with
 // LAPACK on the CPU, and copies them there from a card.  Its one eigen-solver
 // for the card, orthogonal iteration for coil maps (src/calib/calibcu.cu),
 // suits the few leading vectors those need: for the whole spectrum of blocks
 // of noise it was off by 3e-3 after BART's 30 iterations and 5e-6 to 5e-5
-// after 300.  So the rotations below are our own; one thread block per matrix
-// with everything in shared memory is as in calibcu.cu.
+// after 300.  The eigen-solver here follows LAPACK (`by_tridiagonal`); one thread
+// block per matrix with everything in shared memory is as in calibcu.cu.  Matrix
+// iterations for the shrunk block itself (Cai and Osher 2010, the polar factor and a
+// projection by Newton's method) were slower at every size tried, 4 to 48: 2 to 30
+// times slower than rotations with Newton-Schulz steps, at equal accuracy.
 //
 // The same source runs on both kinds of device.  It is a template over
 //
@@ -42,7 +46,6 @@ using namespace mrlang;
 
 constexpr int MAX_AXES = 8; // of each group
 constexpr int MAX_K = 48;   // two matrices fit in 48 KiB of shared memory
-constexpr int MAX_SWEEPS = 14;
 
 // A group of axes, last one fastest: sizes and strides (in elements).
 struct Axes {
@@ -146,33 +149,173 @@ MRLANG_HD void deliver(const Problem &p, cx *at, cx value) {
     *at = value;
 }
 
-// Rounds of a tournament among n (even) players: the i-th pair of a round.
-// Over n - 1 rounds every pair meets once.
-MRLANG_HD void pair(int n, int round, int i, int &p, int &q) {
-  int m = n - 1;
-  p = i == 0 ? m : (round + i) % m;
-  q = (round + m - i) % m;
-  if (p > q) {
-    int s = p;
-    p = q;
-    q = s;
-  }
-}
-
-template <class T> struct Rotation { // columns p and q; none where s is zero
-  T c, s;
-  Complex<T> phase;
-  int p, q;
-};
-
 // Scratch for one block, k rounded up to even as `n`:
-//   G, V: n x n;  R: n / 2;  sums: n;  bound: 2;  more: 1
+//   G, V: n x n;  sums: n;  line: 5 n;  bound: 2;  more: 1
 template <class T> struct Work {
   Complex<T> *G, *V;
-  Rotation<T> *R;
   T *sums, *bound;
   int *more;
+  T *line;
 };
+
+/// G, k x k and Hermitian  ->  its eigenvectors, the columns of V, and eigenvalues, in
+/// `sums`, by way of a real tridiagonal matrix: G = Q T Q^H, T = Z diag(e) Z^H, V = Q Z.
+/// That is two to four times faster than rotations of G itself (cyclic Jacobi, which
+/// was here before), from 4 x 4 to 48 x 48, and a card's team meets far less often.
+///
+/// From LAPACK: the reduction by reflections (chetd2, clarfg, clarf) and Wilkinson's
+/// shift with implicit steps between two entries of T that vanish (ssteqr; Golub and Van
+/// Loan, algorithm 8.3.2).  Here every lane of T has its own such stretch and shift.
+/// One thread of a team turns T; the others then each turn rows of Z of their own.
+/// Entries of T under `small`, or under the rounding of their neighbours, are zero.
+template <class T, class Team>
+MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, const Work<T> &w) {
+  const int n = (k + 1) & ~1;
+  using C = Complex<T>;
+  C *const G = w.G, *const V = w.V;
+  T *const d = w.sums, *const e = w.line, *const c = e + n, *const s = c + n;
+  C *const p = reinterpret_cast<C *>(s + n);
+  const T zero = all<T>(0), one = all<T>(1);
+  // The trace is one, so entries of 1e-15 are none; dividing by their square overflows.
+  const float nothing = 1e-30f;
+  // Column j keeps the reflection's vector under the diagonal; tau is where its first
+  // entry, a one, would be.
+  for (int j = 0; j < k - 1; ++j) {
+    if (team.first()) {
+      const C a = G[(j + 1) * n + j];
+      T rest = zero;
+      for (int i = j + 2; i < k; ++i)
+        rest += square<T>(G[i * n + j]);
+      const T length = root(rest + square<T>(a));
+      const T beta = select(a.x > 0.f, zero - length, length);
+      const auto turn = rest + a.y * a.y > nothing;
+      const T by = one / select(turn, beta, one);
+      e[j] = select(turn, beta, a.x);
+      const C tau{select(turn, (beta - a.x) * by, zero), select(turn, zero - a.y * by, zero)};
+      const C u{a.x - beta, a.y};
+      const T size = one / select(turn, square<T>(u), one);
+      const C scale{select(turn, u.x * size, zero), select(turn, zero - u.y * size, zero)};
+      for (int i = j + 2; i < k; ++i)
+        G[i * n + j] = scale * G[i * n + j];
+      G[(j + 1) * n + j] = tau;
+      c[0] = tau.x, c[1] = tau.y;
+    }
+    team.sync();
+    const auto v = [&](int i) { return i == j + 1 ? C{one, zero} : G[i * n + j]; };
+    const int m = k - 1 - j;
+    team.each(m, [&](int r) {
+      const int i = j + 1 + r;
+      C sum{zero, zero};
+      for (int q = j + 1; q < k; ++q)
+        sum = sum + G[i * n + q] * v(q);
+      p[i] = C{c[0], c[1]} * sum;
+    });
+    team.sync();
+    if (team.first()) {
+      C sum{zero, zero};
+      for (int i = j + 1; i < k; ++i)
+        sum = sum + conj(p[i]) * v(i);
+      const C half = all<T>(-0.5f) * (C{c[0], c[1]} * sum);
+      for (int i = j + 1; i < k; ++i)
+        p[i] = p[i] + half * v(i);
+    }
+    team.sync();
+    team.each(m, m, [&](int r, int q) {
+      const int i = j + 1 + r, l = j + 1 + q;
+      G[i * n + l] = G[i * n + l] - v(i) * conj(p[l]) - p[i] * conj(v(l));
+    });
+    team.sync();
+  }
+  if (team.first())
+    for (int i = 0; i < n; ++i) {
+      d[i] = i < k ? G[i * n + i].x : zero;
+      if (i >= k - 1)
+        e[i] = zero;
+    }
+  // The real part of V is Z meanwhile.
+  for (int step = 0; step < 30 * k; ++step) {
+    if (team.first()) {
+      // The last stretch [low, high] without a zero in e, and the shift from its end.
+      T low = zero, high = zero, end = zero, before = zero, beside = zero;
+      for (int i = k - 2; i >= 0; --i) {
+        const T least = small + 6e-8f * (size(d[i]) + size(d[i + 1]));
+        e[i] = select(size(e[i]) > least, e[i], zero);
+        const auto there = size(e[i]) > 0.f;
+        const auto found = high > 0.f;
+        const T first = select(found, zero, select(there, one, zero)); // the stretch ends here
+        end = select(first > 0.f, d[i + 1], end);
+        before = select(first > 0.f, d[i], before);
+        beside = select(first > 0.f, e[i], beside);
+        high = select(first > 0.f, all<T>(i + 1.f), high);
+        const auto joined =
+            select(first > 0.f, one,
+                   select(low - 1.f == all<T>(i * 1.f), select(there, one, zero), zero)) > 0.f;
+        low = select(joined, all<T>(i * 1.f), low);
+      }
+      *w.more = any_lane(high > 0.f);
+      if (*w.more) {
+        const T half = 0.5f * (before - end), root_ = root(half * half + beside * beside);
+        const T under = half + select(half < 0.f, zero - root_, root_);
+        const T shift = end - beside * beside / select(size(under) > 0.f, under, one);
+        T x = zero, z = zero;
+        for (int i = 0; i < k - 1; ++i) {
+          const T at = all<T>(i * 1.f);
+          const T on = select(at < low, zero, select(at < high, one, zero));
+          const auto start = select(at == low, on, zero) > 0.f;
+          x = select(start, d[i] - shift, x);
+          z = select(start, e[i], z);
+          const T length = root(x * x + z * z);
+          const auto turn = on * length > 1e-15f;
+          const T by = one / select(turn, length, one);
+          const T C_ = select(turn, x * by, one), S = select(turn, zero - z * by, zero);
+          const T sd = S * d[i] + C_ * e[i], dk = S * e[i] + C_ * d[i + 1];
+          const T first = C_ * (C_ * d[i] - S * e[i]) - S * (C_ * e[i] - S * d[i + 1]);
+          d[i + 1] = select(turn, S * sd + C_ * dk, d[i + 1]);
+          d[i] = select(turn, first, d[i]);
+          e[i] = select(turn, C_ * sd - S * dk, e[i]);
+          if (i > 0)
+            e[i - 1] = select(at > low, select(turn, C_ * e[i - 1] - S * z, e[i - 1]), e[i - 1]);
+          x = e[i];
+          if (i < k - 2) {
+            const auto inside = select(at + 1.f < high, on, zero) > 0.f;
+            z = select(inside, zero - S * e[i + 1], zero);
+            e[i + 1] = select(inside, C_ * e[i + 1], e[i + 1]);
+          }
+          c[i] = C_, s[i] = S;
+        }
+      }
+    }
+    team.sync();
+    const bool more = *w.more;
+    team.sync();
+    if (!more)
+      break;
+    team.each(k, [&](int row) {
+      C *const Z = V + row * n;
+      T x = Z[0].x;
+      for (int i = 0; i < k - 1; ++i) {
+        const T y = Z[i + 1].x;
+        Z[i].x = c[i] * x - s[i] * y;
+        x = s[i] * x + c[i] * y;
+      }
+      Z[k - 1].x = x;
+    });
+    team.sync();
+  }
+  // Each column by itself through all reflections.
+  team.each(k, [&](int column) {
+    for (int j = k - 2; j >= 0; --j) {
+      C sum = V[(j + 1) * n + column];
+      for (int i = j + 2; i < k; ++i)
+        sum = sum + conj(G[i * n + j]) * V[i * n + column];
+      sum = G[(j + 1) * n + j] * sum;
+      V[(j + 1) * n + column] = V[(j + 1) * n + column] - sum;
+      for (int i = j + 2; i < k; ++i)
+        V[i * n + column] = V[i * n + column] - G[i * n + j] * sum;
+    }
+  });
+  team.sync();
+}
 
 /// G = M M^H, k x k in rows of n  ->  its eigenvectors, the columns of V, and in
 /// `sums` the singular values of M; zeros where none of a block exceeds t.
@@ -180,16 +323,25 @@ template <class T, class Team>
 MRLANG_TEAM void decompose(const Team &team, const int k, const float t, const Work<T> &w) {
   const int n = (k + 1) & ~1;
   Complex<T> *const G = w.G, *const V = w.V;
-  Rotation<T> *const R = w.R;
   T *const sums = w.sums;
   const T zero = all<T>(0), one = all<T>(1);
 
-  // No eigenvalue exceeds the largest row sum of |G|, nor the trace.
+  // Scaled to a trace of one, as LAPACK scales (cheev): squares of entries of G are
+  // taken below, which images of 1e-10 or 1e10 would not survive in single precision.
+  if (team.first()) {
+    T trace = zero;
+    for (int i = 0; i < k; ++i)
+      trace += G[i * n + i].x;
+    w.bound[0] = trace;
+    w.bound[1] = one / select(trace > 0.f, trace, one);
+  }
+  team.sync();
   team.each(n, n, [&](int i, int j) {
     V[i * n + j] = {all<T>(i == j), zero};
-    if (i >= k || j >= k)
-      G[i * n + j] = {zero, zero};
+    G[i * n + j] = i < k && j < k ? w.bound[1] * G[i * n + j] : Complex<T>{zero, zero};
   });
+  team.sync();
+  // No eigenvalue exceeds the largest row sum of |G|, nor the trace.
   team.each(k, [&](int i) {
     T sum = zero;
     for (int j = 0; j < k; ++j)
@@ -198,88 +350,27 @@ MRLANG_TEAM void decompose(const Team &team, const int k, const float t, const W
   });
   team.sync();
   if (team.first()) {
-    T trace = zero, most = zero;
-    for (int i = 0; i < k; ++i) {
-      trace += G[i * n + i].x;
+    T most = zero;
+    for (int i = 0; i < k; ++i)
       most = select(sums[i] > most, sums[i], most);
-    }
-    w.bound[0] = trace;
-    w.bound[1] = select(most < trace, most, trace);
+    w.bound[1] = select(most < 1.f, most, one) * w.bound[0];
     *w.more = 1;
   }
   team.sync();
+  const T trace = w.bound[0];
   const auto some = w.bound[1] > t * t; // else the block goes to zero
   // Entries this small are left; where nothing is kept, all are.
-  const T small =
-      select(some, w.bound[0] * (1e-7f / std::sqrt(static_cast<float>(k))), all<T>(INFINITY));
+  const T small = select(some, all<T>(1e-7f / std::sqrt(static_cast<float>(k))), all<T>(INFINITY));
 
-  for (int sweep = 0; any_lane(some) && n > 1 && sweep < MAX_SWEEPS; ++sweep) {
-    team.sync();
-    const bool more = *w.more != 0;
-    team.sync();
-    if (!more)
-      break;
-    if (team.first())
-      *w.more = 0;
-    team.sync();
-    for (int round = 0; round < n - 1; ++round) {
-      team.each(n / 2, [&](int i) {
-        Rotation<T> r{one, zero, {one, zero}, 0, 0};
-        pair(n, round, i, r.p, r.q);
-        const Complex<T> g = G[r.p * n + r.q];
-        const T length = root(square<T>(g));
-        const auto turn = length > small;
-        if (any_lane(turn)) {
-          const T by = 1.f / select(turn, length, one);
-          const T tau = 0.5f * by * (G[r.q * n + r.q].x - G[r.p * n + r.p].x);
-          const T tan = select(tau >= 0.f, one, -one) / (size(tau) + root(1.f + tau * tau));
-          const T c = 1.f / root(1.f + tan * tan);
-          r.c = select(turn, c, one);
-          r.s = select(turn, tan * c, zero);
-          r.phase = {select(turn, by * g.x, one), select(turn, by * g.y, zero)};
-          *w.more = 1;
-        }
-        R[i] = r;
-      });
-      team.sync();
-      // Columns of G and V:  p <- c p - s conj(phase) q,  q <- s phase p + c q
-      team.each(n / 2, n, [&](int i, int row) {
-        const Rotation<T> &r = R[i];
-        if (!any_lane(r.s != 0.f))
-          return;
-        const Complex<T> up = r.s * r.phase, down = conj(up);
-        for (Complex<T> *M : {G + row * n, V + row * n}) {
-          const Complex<T> x = M[r.p], y = M[r.q];
-          M[r.p] = r.c * x - down * y;
-          M[r.q] = up * x + r.c * y;
-        }
-      });
-      team.sync();
-      // Rows of G, with the conjugate rotation.
-      team.each(n / 2, n, [&](int i, int column) {
-        const Rotation<T> &r = R[i];
-        if (!any_lane(r.s != 0.f))
-          return;
-        const Complex<T> up = r.s * r.phase, down = conj(up);
-        Complex<T> &p = G[r.p * n + column], &q = G[r.q * n + column];
-        const Complex<T> x = p, y = q;
-        p = r.c * x - up * y;
-        q = down * x + r.c * y;
-      });
-      team.sync();
-    }
-  }
-  team.sync();
-  // Rounding lets the length of the columns of V drift over hundreds of
-  // rotations, and e with its square; dividing it out here keeps the accuracy
-  // of LAPACK.
+  if (any_lane(some))
+    by_tridiagonal(team, k, small, w);
+  // Rounding lets the length of the columns of V drift; dividing it out here keeps the
+  // accuracy of LAPACK.
   team.each(n, [&](int i) {
     T length = zero;
     for (int m = 0; m < n; ++m)
       length += square<T>(V[m * n + i]);
-    const T e = G[i * n + i].x / length;
-    const T s = root(select(e > 0.f, e, zero));
-    sums[i] = select(some, s, zero);
+    sums[i] = select(some, root(trace * select(sums[i] > 0.f, sums[i], zero)), zero);
     const T by = one / root(length);
     for (int m = 0; m < n; ++m)
       V[m * n + i] = by * V[m * n + i];

@@ -221,6 +221,22 @@ The low-rank step (`runtime/low_rank.h`) is one template too, over the number ty
 On a card a thread block works on one image block. On the CPU the number is a vector
 register with one value of each of 4 to 16 image blocks (`runtime/common/lanes.h`),
 so every operation is a full vector operation, however small the matrices.
+
+The eigenvectors of a block's Gram matrix come from LAPACK's method: reflections to a
+real tridiagonal matrix (`chetd2`), rotations to a diagonal one with a shift (`csteqr`),
+and the reflections once more (`cunm2r`). It replaced rotations of the whole matrix
+(cyclic Jacobi). Microseconds a block of 8 x 8, one CPU core, whole step:
+
+| joint entries | 8 | 16 | 32 | 48 |
+|---|---|---|---|---|
+| Jacobi | 3.7 | 21 | 170 | 490 |
+| tridiagonal | 2.7 | 12.5 | 50 | 130 |
+
+The shrunk matrix can also be had without any eigenvector, exactly, from a polar
+decomposition and a projection by matrix iterations (Cai and Osher, 2010). Timed on the
+CPU for the same accuracy, that took 2 to 30 times as long as Jacobi for 4 to 48
+entries, so it is not used: it pays for large matrices, where no small Gram matrix exists.
+
 The random shift goes into the indices, so the image is neither moved nor copied, as in
 the single pass of T2 Shuffling (arXiv 1809.04195).
 

@@ -264,6 +264,28 @@ def test_compiled_low_rank_matches_eigh(device, shape, axes, joint, block, monke
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("k", [1, 2, 3, 7, 16, 31, 48])
+@pytest.mark.parametrize("scale", [1e-12, 1.0, 1e8])
+def test_low_rank_of_hard_matrices(device, k, scale, monkeypatch):
+    """Equal and zero singular values, one entry, and units of any size."""
+    from mrlang import _priors
+
+    if _priors.low_rank_library(device) is None:
+        pytest.skip("the module is not built: tools/build_modules.py")
+    monkeypatch.setattr(_priors, "_COMPILED_UP_TO", {"cpu": 48, "cuda": 48})
+    x = torch.zeros(k, 8, 32, dtype=torch.complex64)
+    x[:, :, :8] = torch.linalg.qr(cplx(64, k))[0].mT.reshape(k, 8, 8)  # all equal
+    x[0, :, 8:16] = 1  # one, the others zero
+    x[:, 0, 16] = 1  # a single voxel
+    x[:, :, 24:] = cplx(k, 1, 1) * cplx(1, 8, 8) + 1e-3 * cplx(k, 8, 8)
+    x = scale * x.to(device)
+    want = mr.low_rank_threshold(x.to(torch.complex128), 0.3 * scale, 8, (-2, -1))
+    out = x.clone()
+    assert _priors._shrink_in_place(out, 0.3 * scale, 8, (-2, -1), None)
+    assert float((out - want).abs().max() / x.abs().max()) < 5e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_overlapping_low_rank_blocks(device, monkeypatch):
     """The compiled mean over all grids, the same in PyTorch, and in a solver."""
     make = dict(block=4, overlapping=True)
