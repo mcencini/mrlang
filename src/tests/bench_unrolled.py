@@ -3,7 +3,7 @@ PyTorch, of PyTorch with checkpoints set by hand, and of mrlang.
 
     python src/tests/bench_unrolled.py [cpu|cuda] how=plain|steps|careful|mrlang|again
         [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G] [card=8G]
-        [batch=N] [last=0|1] [profile=1] [blame=1]
+        [batch=N] [last=0|1] [maps=24] [profile=1] [blame=1]
         [save=FILE] [like=FILE]
 
 The network is MoDL's: ``iters`` times a linear solve by ``cg`` steps of conjugate
@@ -20,8 +20,8 @@ samples, kept in single precision.
 The gradient of a linear solve is that of its steps in PyTorch, and that of the solution
 in mrlang: the two agree where ``cg`` is enough (``save=`` keeps the gradients, and
 ``like=`` compares with a file).  ``card=8G`` leaves that much of a card;
-``blame=1`` prints what is on it where that is too little.  One variant a
-process; memory as in ``bench_iteration.py``, above what is held before the step.
+``blame=1`` prints what is on it where that is too little; ``maps=24`` keeps the coil
+maps as k-space kernels of that size (mrlang alone).  One variant a process; memory as in ``bench_iteration.py``, above what is held before the step.
 """
 
 import sys
@@ -30,6 +30,7 @@ import time
 import mrlang as mr
 import torch
 from bench_iteration import CARD, MIB, Meter
+from mrlang import _coils
 from mrlang._stream import _bytes
 from torch.utils.checkpoint import checkpoint
 
@@ -173,7 +174,12 @@ def main() -> None:
     torch.manual_seed(0)
     net = mr.nets.UNet(2).to(device)
     shape = (n, n, n)
-    C = mr.Coils(maps, shape)
+    if "maps" in given:  # as k-space kernels of that size: mrlang alone
+        size = min(int(given["maps"]), n)
+        maps = _coils.read_maps(maps, size, shape)
+        C = _coils.coils_of(maps, shape)
+    else:
+        C = mr.Coils(maps, shape)
     A = (
         mr.Sampling(mask, C.oshape)
         @ mr.FFT(C.oshape, axes=(-3, -2, -1), centred=False)
