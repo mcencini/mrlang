@@ -319,7 +319,33 @@ first patch. Nothing here needs a compiler on the user's machine.
 Networks with random layers (dropout) run again with the same numbers and are never
 kept. `checkpoint=True` and `detach=True` leave `memory=` out.
 
-@@TABLES@@
+`python src/tests/bench_unrolled.py cpu how=... n=...`: one training step (forward,
+backward), 4 coils, random Cartesian samples, 10 CG steps, 4 cores with AMX. The
+memory is what the step adds. "By hand" is PyTorch with `torch.utils.checkpoint` around
+every iteration, or also around every solve and patch. All reach the same loss to 7
+digits. The gradients agree to 2e-6 in float32 where the CG steps converge, and those
+of mrlang in bfloat16 differ from float32 by 0.3 %.
+
+| | 64^3, s | MiB | 96^3, s | MiB | 128^3, s | MiB | 192^3, s | MiB | largest in 8 GB |
+|---|---|---|---|---|---|---|---|---|---|
+| plain PyTorch | 32.7 | 6494 | | | | | | | 69^3 |
+| by hand, iterations | 42.1 | 1088 | 154 | 3406 | | | | | 130^3 |
+| by hand, solves and patches too | 51.1 | 285 | 189 | 598 | | | | | 250^3 |
+| mrlang, float32 | 34.8 | 258 | | | | | | | |
+| mrlang, bfloat16 | 12.7 | 222 | | | 122 | 385 | 391 | 1257 | 360^3 |
+| the same, `memory="1G"` | 11.2 | 1007 | | | | | | | |
+| the same, `memory="8G"` | 11.1 | 1515 | | | 86 | 8072 | 278 | 8608 (*) | |
+
+(*) before the estimate counted all that a solver works in; the others keep within it.
+
+- The largest volumes are calculated from the sizes measured (memory grows with the
+  voxels, beside a constant part); none was trained at that size.
+- The PyTorch versions are in float32. At equal precision mrlang is no faster than
+  plain PyTorch on this machine at 64^3 (34.8 s against 32.7, or 30.4 with all patches
+  kept); it takes 1/25 of the memory. bfloat16 brings the speed, and PyTorch's own
+  autocast would bring most of it there too.
+- A budget of 8 GB saves a third of the time at 128^3 and 192^3.
+- Not measured on a card.
 
 The ideas are PyTorch's activation memory budget, a knapsack over the results of one
 network, and its min-cut partitioner, which finds what is cheap to make again from what

@@ -24,7 +24,7 @@ from contextvars import ContextVar
 _NOW: ContextVar[Keeping | None] = ContextVar("mrlang_keeping", default=None)
 
 #: Images a solver's step and its gradient work in, ADMM with one prior; measured.
-_WORKING = 12
+_WORKING = 16
 
 
 def current() -> Keeping | None:
