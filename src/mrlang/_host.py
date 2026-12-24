@@ -32,6 +32,7 @@ import bisect
 import ctypes
 import math
 import mmap
+import platform
 import statistics
 from dataclasses import dataclass, field, replace
 
@@ -61,6 +62,7 @@ class Trip:
     #: ``WITHIN`` an image that one call transforms along all its axes)
     lines: tuple[tuple[float, int, int], ...] = ()
     mixed: float = 0.0  # products of a matrix across coefficients
+    rank: int = 1  # how many of those there are
     turned: float = 0.0  # numbers gathered into lines and put back
     pieces: float = math.inf  # what the threads can share at most
     regions: int = 1
@@ -99,6 +101,7 @@ class Processor:
     region: float  # seconds a loop costs that has next to nothing to do
     threads: int = 1
     library: str = "torch"
+    wide: bool = True  # registers of 256 bits or more: not Arm's
 
     def __post_init__(self):
         for name in ("moving", "moving_alone"):
@@ -273,6 +276,7 @@ def measured(threads: int, library: str) -> Processor:
         region=_best(lambda: small.add_(1.0), torch.device("cpu"), least=5e-4),
         threads=threads,
         library=library,
+        wide=platform.machine().lower() not in ("arm64", "aarch64"),
     )
 
 
@@ -316,17 +320,41 @@ def shipped(threads: int, library: str) -> Processor:
         within=near.within * more,
         threads=threads,
         library=library,
+        wide=platform.machine().lower() not in ("arm64", "aarch64"),
     )
+
+
+#: What a product in a line kernel costs by the number of coefficients, against
+#: four, which fill a register: compiled loops over 2 or 3 leave part of it empty.
+#: 3 and 4 from bench/timings-cpu.jsonl.gz, the others from one Xeon.
+BY_RANK = {2: 2.0, 3: 1.75, 5: 0.8, 6: 1.3, 8: 1.2}
+#: And of any product where registers are narrow, against what they move.
+NARROW = 0.18
+
+
+def _product(t: Trip, m: Processor) -> float:
+    """Nanoseconds of a product with all threads at work, in the unit in which one
+    thread moves a cache line that it has at hand: like the products, that takes
+    the clock and the registers' width, not the FFT library."""
+    share = m.share(m.threads)
+    if t.panels:
+        # Its products wait for each other, so that a second thread on a core
+        # finds more to do than beside the library's transforms.
+        share = math.sqrt(share * m.threads)
+    unit = 1e9 * LINE / m.moving_alone[0][1] / share
+    if not m.wide:
+        return NARROW * unit
+    return unit * (BY_RANK.get(t.rank, 1.0) if t.panels else 1.0)
 
 
 def seconds(trips: list[Trip], m: Processor, reached: dict[str, float]) -> float:
     """The time the trips take.  ``reached``: how many times what a probe takes the
-    same takes in real operators, and what a product or a number turned over takes
-    in units of a transform's work (``_choices.REACHED``)."""
+    same takes in real operators, what a product takes (``_product``), and a number
+    turned over in units of a transform's work (``_choices.REACHED``)."""
     k, total = reached, 0.0
     price = m.along * k["along"], m.across * k["across"], m.within * k["within"]
     for t in trips:
-        ns = m.along * t.mixed * k["paired" if t.panels else "mixed"]
+        ns = _product(t, m) * t.mixed * k["paired" if t.panels else "mixed"]
         ns += m.along * t.turned * k["turned"]
         ns += sum(p * price[how] * _cost.line(n, m.library) for p, n, how in t.lines)
         for part, busy in m.shifts(t.pieces):
@@ -350,14 +378,14 @@ def _cleared(trips: list[Trip]) -> tuple[float, float]:
     return new, huge
 
 
-def coils_at_once(each: int, coils: int) -> int:
+def coils_at_once(each: int, coils: int, threads: int | None = None) -> int:
     """How many coils a call of a compiled kernel takes, of which each passes
     through ``each`` bytes (``_stream.choose``)."""
     from . import _stream
 
     if each * coils <= _stream.WHOLE_UP_TO:
         return coils
-    some = max(_stream.SLAB_TARGET // each, torch.get_num_threads(), 1)
+    some = max(_stream.SLAB_TARGET // each, threads or torch.get_num_threads(), 1)
     return min(coils, some)
 
 
@@ -575,6 +603,7 @@ def lines(op, threads: int) -> list[Trip]:
             turned=t.turned * images,
             regions=t.regions * images,
             filled=(answer,) if t is last else (),
+            rank=count,
             panels=True,
         )
         for t in (first, inner, last)
@@ -614,6 +643,7 @@ def _apart(
             lines,
             mixed=inside.mixed,
             turned=0.0 if same else 2 * (v + between) * count * images,
+            rank=count,
             pieces=pieces,
             filled=(float(image * items),),
             panels=True,

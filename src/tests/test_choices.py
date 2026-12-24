@@ -149,6 +149,21 @@ def test_the_price_of_a_length():
         assert took(a, ours) < 2 * took(b, ours)
 
 
+def test_products_that_do_not_fill_a_register():
+    """In a line kernel three coefficients cost nearly what four do; where
+    registers are narrow, they fill them as well."""
+    from dataclasses import replace
+
+    def by(rank, m=FOUR, panels=True):
+        trip = _host.Trip(mixed=1e6 * rank**2, rank=rank, panels=panels)
+        return took(trip, m, paired=1.0, mixed=1.0)
+
+    assert by(3) == pytest.approx(by(4), rel=0.05)
+    assert by(3, panels=False) == pytest.approx(9 / 16 * by(4, panels=False))
+    narrow = replace(FOUR, wide=False)
+    assert by(3, narrow) == pytest.approx(9 / 16 * by(4, narrow))
+
+
 def test_pages_are_new_where_malloc_gives_them_back():
     mib = 2.0**20
 

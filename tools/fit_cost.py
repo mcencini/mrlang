@@ -129,6 +129,7 @@ def asked(rows: list) -> dict:
             region=r["small"],
             threads=r["threads"],
             library=r["library"],
+            wide="Neoverse" not in r["device"],
         )
     return out
 
@@ -182,14 +183,24 @@ def choice(r: dict) -> tuple:
     return r["device"], r["draw"], r["threads"]
 
 
+def _planned(r: dict) -> bool:
+    """Whether a way to run a volume is one the planner has to choose from: the
+    line kernel, or the plain one with as many coils as it would be given."""
+    each = 8 * math.prod(r["shape"]) * r.get("rank", 1)
+    some = _host.coils_at_once(each, r["coils"], r["threads"])
+    return r["variant"] == "lines" or r["slab"] == some
+
+
 def judged_choices(rows: list, known: list, reached: np.ndarray, verbose: bool):
     """By kind of choice: how often the way predicted fastest is, what it loses in
     time and holds more, by the formula alone and with a trial of close ones."""
     kinds: dict[str, dict] = {}
     for r, k in zip(rows, known, strict=True):
         what = "cartesian" if r["case"] == "subspace" else r["case"]
-        found = kinds.setdefault(what, {}).setdefault(choice(r), [])
-        found.append((r, float(np.dot(k, reached))))
+        told_r = r, float(np.dot(k, reached))
+        kinds.setdefault(what, {}).setdefault(choice(r), []).append(told_r)
+        if what == "cartesian" and _planned(r):
+            kinds.setdefault("volumes", {}).setdefault(choice(r), []).append(told_r)
     for what, groups in sorted(kinds.items()):
         away, lost, tried, more, trials = [], [], [], [], 0
         for found in groups.values():

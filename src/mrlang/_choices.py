@@ -91,8 +91,7 @@ MACHINES: dict[str, Machine] = {
 #: What the passes of real operators reach of a machine's raw speeds, fitted
 #: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.  On a processor
 #: (``bench/timings-cpu.jsonl.gz``) it is the time that is multiplied
-#: (``_host.seconds``): a product of a matrix is counted as twice the work of a
-#: point of a transform, a page costs what it was found to.
+#: (``_host.seconds``), and for products and numbers turned over their price.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
         "memory": 0.877,
@@ -106,16 +105,16 @@ REACHED: dict[str, dict[str, float]] = {
         "crossing": 1.02,
     },
     "cpu": {
-        "moving": 0.571,
-        "along": 1.03,
-        "across": 2.02,
-        "within": 1.14,
-        "mixed": 2.12,
-        "paired": 1.22,
-        "turned": 0.703,
-        "region": 2.17,
-        "fresh": 1.23,
-        "huge": 0.3,
+        "moving": 0.71,
+        "along": 0.87,
+        "across": 1.51,
+        "within": 1.03,
+        "mixed": 1.71,
+        "paired": 1.51,
+        "turned": 0.913,
+        "region": 2.22,
+        "fresh": 1.11,
+        "huge": 0.00724,
     },
 }
 
