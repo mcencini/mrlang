@@ -190,7 +190,10 @@ def nlinv(
         E: LinearOperator = Sampling(mask, G.oshape) @ F
         size_of_data = float(torch.view_as_real(y).square().sum().sqrt())
     else:
-        E = DynamicNUFFT(traj[None], G.oshape)
+        # The last steps look for what is left of the data once the image is
+        # taken off, with little to hold them: a transform good to 1e-3 left the
+        # image 2 % off on a CPU and 20 % on a card.  This one is no slower.
+        E = DynamicNUFFT(traj[None], G.oshape, tolerance=1e-5, upsampling=2.0)
         # Off the grid BART's data are the gridded images.
         size_of_data = float(torch.view_as_real(E.H(y)).square().sum().sqrt())
     if size_of_data == 0:

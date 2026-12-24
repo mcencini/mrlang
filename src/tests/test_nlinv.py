@@ -137,6 +137,27 @@ def test_the_kernels_go_to_sense(n):
     assert (f.rss() - rss).norm() <= 1e-5 * rss.norm()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_gridding_does_not_show(device, monkeypatch):
+    """After as many steps as volumes take, the answer is that of a better
+    transform, also where there is no object."""
+    n, coils, rng = (16, 16, 16), 6, torch.Generator().manual_seed(3)
+    image, maps, _ = _measured(n, coils)
+    way = torch.nn.functional.normalize(torch.randn(500, 3, generator=rng), dim=-1)
+    k = (way[:, None] * (torch.arange(32) / 2 - 8)[:, None]).reshape(-1, 3)
+    best = dict(tolerance=1e-6, upsampling=2.0)
+    y = mr.NUFFT(k, (coils, *n), **best)(maps * image)
+    noise = torch.randn(y.shape, dtype=y.dtype, generator=rng)
+    y += 0.01 * y.abs().square().mean().sqrt() * noise
+    how = dict(size=None, radius=None, iters=14)
+    got = tools.nlinv(y.to(device), n, k.to(device), **how)
+    make = tools.DynamicNUFFT
+    monkeypatch.setattr(tools, "DynamicNUFFT", lambda k, s, **_: make(k, s, **best))
+    want = tools.nlinv(y, n, k, **how)
+    off = (got.image.cpu() - want.image).norm() / want.image.norm()
+    assert off < 0.01
+
+
 def test_nothing_measured_is_an_error():
     with pytest.raises(ValueError, match="no data"):
         tools.nlinv(torch.zeros(2, 16, 16, dtype=torch.complex64), (16, 16))

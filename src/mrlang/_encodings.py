@@ -442,14 +442,12 @@ def _zero_filled_items(terms, coils: int):
     return made(), transforms[0].storage
 
 
-def series_normal(terms, coils: int, together: int | None = None):
+def series_normal(terms, coils: int):
     """The normal operator of a number times an encoding for every image
     (``terms``: the pairs of them), ``(coils, images, *spatial)``, as one
     convolution on the zero-filled grid with the images' functions side by
     side: what ``Joint.H @ N @ Joint`` turns into one line kernel.  None where
     the transforms are not alike or have a basis.
-
-    With ``together`` a list of such operators, for that many images each.
 
     The functions are made one after the other into their places, in bfloat16
     once they are large (bartorch's ``to_bf16``)."""
@@ -474,13 +472,10 @@ def series_normal(terms, coils: int, together: int | None = None):
         del weights, one
     grid, axes = F.ishape[1:], tuple(range(2, 2 + len(F.ishape[1:])))
     half = torch.bfloat16 if functions.dtype == torch.bfloat16 else None
-    spatial, normals = bare(terms[0][1]).spatial, []
-    for part in functions.split(together or count):
-        full = (coils, len(part), *grid)
-        Z = Pad((coils, len(part), *spatial), full, corner=True)
-        G = FFT(full, axes=axes, centred=F.centered)
-        normals.append(Z.H @ G.H @ Diagonal(part, full, storage=half) @ G @ Z)
-    return normals[0] if together is None else normals
+    spatial, full = bare(terms[0][1]).spatial, (coils, count, *grid)
+    Z = Pad((coils, count, *spatial), full, corner=True)
+    G = FFT(full, axes=axes, centred=F.centered)
+    return Z.H @ G.H @ Diagonal(functions, full, storage=half) @ G @ Z
 
 
 #: Whether items (frames, contrasts) make one operator, with one coil loop and
