@@ -82,18 +82,20 @@ __device__ __forceinline__ float placed(float x, int n) {
 }
 
 // The kernel at x + j, j = 0 .. w-1 (`eval_kernel_vec_horner`, and
-// `evaluate_kernel` where the upsampling has no polynomials).
+// `evaluate_kernel` where the upsampling has no polynomials).  At 1.25 it is the
+// prolate function FINUFFT has on the CPU, at half the error of cuFINUFFT's own
+// for the same width: tools/nufft_kernel.py, which its kernels are given as well.
 template <int w>
 __device__ __forceinline__ void kernel(float *ker, float x, float sigma, float beta) {
-#ifdef MRLANG_POINTS_HORNER
   const float z = fused(2.f, x, (float)(w - 1));
   using FLT = float;
-  if (sigma == 2.f) {
-#include "cufinufft/contrib/ker_horner_allw_loop.inc"
+  if (sigma == 1.25f) {
+#include "nufft_kernel_125.inc"
     return;
   }
-  if (sigma == 1.25f) {
-#include "cufinufft/contrib/ker_lowupsampfac_horner_allw_loop.inc"
+#ifdef MRLANG_POINTS_HORNER
+  if (sigma == 2.f) {
+#include "cufinufft/contrib/ker_horner_allw_loop.inc"
     return;
   }
 #endif

@@ -4,6 +4,8 @@ fine grid (nufft_fine.cuh), against the sum over all samples and voxels."""
 
 import ctypes
 import math
+import re
+import sys
 
 import card_on_host
 import numpy as np
@@ -15,6 +17,7 @@ pytestmark = [
     pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources"),
 ]
 
+TOOLS = card_on_host.RUNTIME.parent / "tools"
 Three, Arrays = ctypes.c_int * 3, ctypes.c_void_p * 3
 
 
@@ -73,6 +76,20 @@ def width_and_shape(tolerance, sigma):
     return w, 0.97 * math.pi * (1 - 1 / (2 * sigma)) * w
 
 
+def kernel_at(z, w, sigma, beta):
+    """The kernel on [-1, 1]: FINUFFT's prolate function at an upsampling of
+    1.25 (tools/nufft_kernel.py), else cuFINUFFT's own."""
+    if sigma != 1.25:
+        inside = np.sqrt(np.maximum(1 - z**2, 0)) - 1
+        return np.where(np.abs(z) < 1, np.exp(beta * inside), 0)
+    sys.path.insert(0, str(TOOLS))
+    import nufft_kernel
+
+    sys.path.remove(str(TOOLS))
+    value = nufft_kernel.prolate(nufft_kernel.shape(w), np.clip(z, -1, 1))
+    return np.where(np.abs(z) < 1, value, 0)
+
+
 class Plan:
     """What cuFINUFFT's plan holds, made as its setpts and makeplan make it."""
 
@@ -116,7 +133,7 @@ class Plan:
         )
         # The kernel's transform, by a fine sum over its width.
         t = (np.arange(4000) + 0.5) / 4000 * w - w / 2
-        kernel = np.exp(beta * (np.sqrt(1 - (2 * t / w) ** 2) - 1)) * w / 4000
+        kernel = kernel_at(2 * t / w, w, sigma, beta) * w / 4000
         self.kernel = [
             np.array(
                 [
@@ -183,7 +200,8 @@ every_plan = pytest.mark.parametrize("modes", [(40,), (18, 13), (12, 9, 14)])
 # Upsampling, tolerance, and the error cuFINUFFT has there: a kernel's own at the
 # default, so that what the kernels here add would show at the finer one.
 every_accuracy = pytest.mark.parametrize(
-    "sigma, tolerance, error", [(1.25, 1e-3, 4e-3), (2.0, 1e-5, 2e-5)]
+    "sigma, tolerance, error",
+    [(1.25, 1e-3, 2e-3), (1.25, 1e-4, 2e-4), (2.0, 1e-5, 2e-5)],
 )
 
 
@@ -240,6 +258,19 @@ def test_adjoint_writes_the_exact_sum(lib, modes, sigma, tolerance, error):
     assert off(image - there, (maps.conj() * exact).sum(0)) < error
 
 
+def test_the_kernel_in_the_repository_is_the_tools():
+    sys.path.insert(0, str(TOOLS))
+    import nufft_kernel
+
+    sys.path.remove(str(TOOLS))
+    kept = card_on_host.RUNTIME / "cuda" / "nufft_kernel_125.inc"
+    number = re.compile(r"-?\d\.\d{16}E[-+]\d+")
+    a, b = kept.read_text(), nufft_kernel.text()
+    assert number.sub("", a) == number.sub("", b)
+    a, b = ([float(v) for v in number.findall(t)] for t in (a, b))
+    assert np.allclose(a, b, rtol=0, atol=1e-9)
+
+
 def spread(lib, plan, samples):
     grid = np.zeros(plan.grid, np.complex64)
     assert lib.points_spread(
@@ -255,7 +286,7 @@ def test_fixed_point_loses_nothing_beside_the_tolerance(lib):
     """Spread in double precision by hand, with samples that differ by five
     orders of magnitude in one block, as about the centre of k-space."""
     rng = np.random.default_rng(2)
-    plan = Plan((18, 13), positions(rng, 2, 1500), per=1024)
+    plan = Plan((18, 13), positions(rng, 2, 1500), 2.0, 1e-5, per=1024)
     samples = noise(rng, 1500)
     samples[:50] *= 1e5
     p, w = plan.points, plan.points.width
@@ -268,9 +299,8 @@ def test_fixed_point_loses_nothing_beside_the_tolerance(lib):
         lines, places = [], []
         for x, n in zip(at, plan.fine, strict=True):
             start = math.ceil(x[j] - w / 2)
-            t = 1 - (2 / w * (start - x[j] + np.arange(w))) ** 2
-            inside = np.sqrt(np.maximum(t, 0)) - 1
-            lines.append(np.where(t > 0, np.exp(p.beta * inside), 0))
+            z = 2 / w * (start - x[j] + np.arange(w))
+            lines.append(kernel_at(z, w, p.sigma, p.beta))
             places.append((start + np.arange(w)) % n)
         exact[np.ix_(places[1], places[0])] += samples[j] * np.outer(lines[1], lines[0])
     assert off(spread(lib, plan, samples), exact.ravel()) < 3e-6

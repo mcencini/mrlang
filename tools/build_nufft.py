@@ -65,6 +65,30 @@ def fetch(src: pathlib.Path) -> None:
     run(["git", "-C", src, "checkout", "-q", "-f", FINUFFT_COMMIT])
 
 
+def better_kernel(include: pathlib.Path) -> None:
+    """cuFINUFFT with the kernel of FINUFFT's CPU side at an upsampling of 1.25
+    (tools/nufft_kernel.py): its polynomials, and the function whose transform
+    the image is divided by.  It is the other change to cuFINUFFT."""
+    shutil.copy(
+        ROOT / "runtime" / "cuda" / "nufft_kernel_125.inc",
+        include / "contrib" / "ker_lowupsampfac_horner_allw_loop.inc",
+    )
+    header = include / "spreadinterp.hpp"
+    text = header.read_text()
+    ours = """  if (spopts.upsampfac == 1.25) // set_kernel_shape_given_ns, kerformula 8
+    return (T)finufft::common::PSWF0(finufft::common::PI * spopts.nspread * 0.6 - 0.05)(z);
+"""
+    if ours in text:
+        return
+    anchor = "  return exp(T(spopts.beta) * (sqrt(T(1.0) - z * z) - T(1.0)));\n"
+    first = "#include <finufft_common/spread_opts.h>\n"
+    if text.count(anchor) != 1:
+        sys.exit("spreadinterp.hpp is not as expected: cannot change the kernel")
+    text = text.replace(anchor, ours + anchor)
+    text = text.replace(first, "#include <finufft_common/pswf.h>\n" + first)
+    header.write_text(text)
+
+
 def ducc_notice(source: pathlib.Path) -> str:
     """DUCC0's LICENSE file is the GPL; the files FINUFFT compiles are each
     BSD-3-Clause OR GPL-2.0-or-later and are used under the first, whose text
@@ -264,8 +288,7 @@ def main() -> None:
         cudart = next(toolkit.glob("**/libcudart_static.a"))
         build = work / "cuda"
         # runtime/cuda/nufft_sense.cu makes the transforms from the plan's
-        # private members, so it is named a friend there.  The only change to
-        # FINUFFT.
+        # private members, so it is named a friend there.
         header = src / "include" / "cufinufft" / "cufinufft_plan_t.hpp"
         text = header.read_text()
         friend = "  friend struct mrlang_sense;\n"
@@ -276,6 +299,7 @@ def main() -> None:
                     "cufinufft_plan_t.hpp is not as expected: cannot add the friend"
                 )
             header.write_text(text.replace(anchor, anchor + friend))
+        better_kernel(src / "include" / "cufinufft")
         run(
             [
                 "cmake",
