@@ -275,3 +275,26 @@ def test_a_card_keeps_whole_transforms_where_they_are_faster(
     A = mr.Sense(maps, mask=lattice(shape, *every, pf)[..., None].float())
     found = _lattice._shortened(A.N, torch.device("cuda"))
     assert (found is not None) is short
+
+
+def test_dense_weights_are_not_read_as_a_pattern(monkeypatch):
+    """A series has an encoding per image: a search through each one's
+    function took longer than making it."""
+    seen = []
+    monkeypatch.setattr(_lattice, "read", lambda w: seen.append(w))
+    F = mr.FFT((3, 32, 32), (1, 2))
+    K = mr.Diagonal(1 + torch.rand(32, 32), F.oshape)
+    N = F.H @ K @ F
+    assert _lattice.stand_in(N, torch.device("cpu")) is N
+    assert not seen
+
+
+def test_a_pattern_is_read_on_the_host_whatever_the_default_device():
+    mask = torch.zeros(1, 12, 8)
+    mask[:, ::3] = 1
+    N = mr.Sense(torch.ones(2, 5, 12, 8, dtype=torch.complex64), mask=mask).N
+    with torch.device("meta"):
+        made = _lattice.stand_in(N, torch.device("cpu"))
+    assert made is not N
+    x = torch.randn(5, 12, 8, dtype=torch.complex64)
+    assert torch.equal(made(x), _lattice.stand_in(N, torch.device("cpu"))(x))
