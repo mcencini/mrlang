@@ -394,7 +394,7 @@ would get the whole graph, run the MRI parts, plan the memory and hand the rest 
 PyTorch's own compiler. On the CPU that compiler has nothing to add for these networks,
 since convolutions take most of the time and are the same library calls in all three.
 One patch of 32^3, forward / forward and gradient in ms, 4 cores with AMX
-(`src/tests/bench_compiled.py`; two runs differed by up to a third, so only the lack of
+(`src/tests/bench_compiled.py`; two runs differed by up to a half, so only the lack of
 a clear gain counts):
 
 | network | type | plain | mrlang | torch.compile |
