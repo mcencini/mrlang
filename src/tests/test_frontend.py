@@ -923,10 +923,10 @@ def test_a_mask_of_whole_readouts_is_reduced_once(monkeypatch):
     monkeypatch.setattr(
         torch.Tensor, "abs", lambda t: sizes.append(t.numel()) or taken(t)
     )
-    kernel = _linop._subspace_kernel(mr.Sampling(lines, B.oshape)._factors() + [B, B])
+    kernel = _linop._gram(mr.Sampling(lines, B.oshape), B)
     assert sizes == [lines.numel()]
     whole = lines.expand(T, *shape).contiguous()
-    want = _linop._subspace_kernel(mr.Sampling(whole, B.oshape)._factors() + [B, B])
+    want = _linop._gram(mr.Sampling(whole, B.oshape), B)
     assert sizes[1] == whole.numel()
     assert kernel.weights.shape == want.weights.shape == (6, *shape)
     assert rel(kernel.weights, want.weights) < 1e-6
