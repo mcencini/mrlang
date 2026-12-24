@@ -84,8 +84,10 @@ def passes(r: dict) -> tuple[list, int]:
     if len(r["shape"]) == 3 and kind(r) == "cuda":
         times, r["coils"] = times * r["coils"], 1  # a coil at a time
     op = cost_cases.made(r)
-    count = _counts.lines if r["variant"].startswith("lines") else _counts.plain
-    return count(op), times
+    name = r["variant"].partition("-")[0]
+    if name == "callbacks":
+        _choices.inside(op)  # what the count skips
+    return getattr(_counts, name)(op), times
 
 
 def kind(r: dict) -> str:
