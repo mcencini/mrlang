@@ -52,6 +52,7 @@ struct Axes {
 
 struct Problem {
   cx *data;
+  cx *along;  // for the derivative: an array like the data, which it replaces
   cx *sum;    // null: the result replaces the data; else it is added here,
   float part; // times this
   int64_t blocks, voxels, joint;
@@ -83,14 +84,12 @@ template <class I> MRLANG_HD int64_t place(const Axes &a, I i) {
 // Where a block begins: the place of its corner, and the corner itself along
 // every blocked axis.  True when the block runs over an edge of the image, to
 // continue at the opposite one.
-MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at,
-                      int64_t *start) {
+MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at, int64_t *start) {
   bool around = false;
   at = 0;
   for (int d = p.image.count - 1; d >= 0; --d) {
     const int64_t n = p.image.size[d] / p.window[d];
-    start[d] =
-        (b % n) * p.window[d] + p.shift[d] - (p.side[d] - p.window[d]) / 2;
+    start[d] = (b % n) * p.window[d] + p.shift[d] - (p.side[d] - p.window[d]) / 2;
     if (start[d] >= p.image.size[d])
       start[d] -= p.image.size[d];
     if (start[d] < 0)
@@ -141,7 +140,9 @@ MRLANG_HD void deliver(const Problem &p, cx *at, cx value) {
   if (p.sum) {
     cx &to = p.sum[at - p.data];
     to = to + p.part * value;
-  } else
+  } else if (p.along)
+    p.along[at - p.data] = value;
+  else
     *at = value;
 }
 
@@ -173,10 +174,10 @@ template <class T> struct Work {
   int *more;
 };
 
-/// G = M M^H, k x k in rows of n  ->  V diag(max(1 - t / sqrt(e), 0)) V^H.
+/// G = M M^H, k x k in rows of n  ->  its eigenvectors, the columns of V, and in
+/// `sums` the singular values of M; zeros where none of a block exceeds t.
 template <class T, class Team>
-MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t,
-                           const Work<T> &w) {
+MRLANG_TEAM void decompose(const Team &team, const int k, const float t, const Work<T> &w) {
   const int n = (k + 1) & ~1;
   Complex<T> *const G = w.G, *const V = w.V;
   Rotation<T> *const R = w.R;
@@ -210,8 +211,7 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t,
   const auto some = w.bound[1] > t * t; // else the block goes to zero
   // Entries this small are left; where nothing is kept, all are.
   const T small =
-      select(some, w.bound[0] * (1e-7f / std::sqrt(static_cast<float>(k))),
-             all<T>(INFINITY));
+      select(some, w.bound[0] * (1e-7f / std::sqrt(static_cast<float>(k))), all<T>(INFINITY));
 
   for (int sweep = 0; any_lane(some) && n > 1 && sweep < MAX_SWEEPS; ++sweep) {
     team.sync();
@@ -232,8 +232,7 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t,
         if (any_lane(turn)) {
           const T by = 1.f / select(turn, length, one);
           const T tau = 0.5f * by * (G[r.q * n + r.q].x - G[r.p * n + r.p].x);
-          const T tan = select(tau >= 0.f, one, -one) /
-                        (size(tau) + root(1.f + tau * tau));
+          const T tan = select(tau >= 0.f, one, -one) / (size(tau) + root(1.f + tau * tau));
           const T c = 1.f / root(1.f + tan * tan);
           r.c = select(turn, c, one);
           r.s = select(turn, tan * c, zero);
@@ -271,29 +270,107 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t,
     }
   }
   team.sync();
-  // The shrink factors.  Rounding lets the length of the columns of V drift
-  // over hundreds of rotations, and e with its square; dividing it out here
-  // keeps the accuracy of LAPACK.
-  T *const keep = sums;
+  // Rounding lets the length of the columns of V drift over hundreds of
+  // rotations, and e with its square; dividing it out here keeps the accuracy
+  // of LAPACK.
   team.each(n, [&](int i) {
     T length = zero;
     for (int m = 0; m < n; ++m)
       length += square<T>(V[m * n + i]);
     const T e = G[i * n + i].x / length;
     const T s = root(select(e > 0.f, e, zero));
-    const auto kept = s > t;
-    keep[i] = select(
-        some, select(kept, (1.f - t / select(kept, s, one)) / length, zero),
-        zero);
-  });
-  team.sync();
-  team.each(k, k, [&](int i, int j) {
-    Complex<T> sum{zero, zero};
+    sums[i] = select(some, s, zero);
+    const T by = one / root(length);
     for (int m = 0; m < n; ++m)
-      sum = sum + V[i * n + m] * conj(keep[m] * V[j * n + m]);
-    G[i * n + j] = sum;
+      V[m * n + i] = by * V[m * n + i];
   });
   team.sync();
+}
+
+/// max(1 - t / s, 0).
+template <class T> MRLANG_HD T kept(T s, float t) {
+  const auto some = s > t;
+  return select(some, 1.f - t / select(some, s, all<T>(1)), all<T>(0));
+}
+
+/// G = V diag(kept) V^H.
+template <class T, class Team>
+MRLANG_TEAM void compose(const Team &team, const int k, const float t, const Work<T> &w) {
+  const int n = (k + 1) & ~1;
+  team.each(k, k, [&](int i, int j) {
+    Complex<T> sum{all<T>(0), all<T>(0)};
+    for (int m = 0; m < n; ++m)
+      sum = sum + w.V[i * n + m] * conj(kept(w.sums[m], t) * w.V[j * n + m]);
+    w.G[i * n + j] = sum;
+  });
+  team.sync();
+}
+
+/// G = M M^H, k x k in rows of n  ->  S = V diag(max(1 - t / sqrt(e), 0)) V^H.
+template <class T, class Team>
+MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const Work<T> &w) {
+  decompose(team, k, t, w);
+  compose(team, k, t, w);
+}
+
+/// The derivative of M -> S(M M^H) M along D: S D + B M, with S as above in G
+/// and, from Q = D M^H + M D^H,
+///
+///   B = V (d o (V^H Q V)) V^H,   d_ij = (f(e_i) - f(e_j)) / (e_i - e_j),
+///
+/// f = max(1 - t / sqrt(e), 0), which stays finite where singular values coincide
+/// or vanish (Daleckii and Krein; as _SpectralShrink in src/mrlang/_priors.py).
+/// It is its own adjoint.  Q is replaced by B; `slope(i, x)` gets for each i a part
+/// of Re <D, dS/dt M>.  Q is k x k in rows of n, with room for n x n.
+template <class T, class Team, class Slope>
+MRLANG_TEAM void derivative(const Team &team, const int k, const float t, const Work<T> &w,
+                            Complex<T> *Q, const Slope &slope) {
+  const int n = (k + 1) & ~1;
+  decompose(team, k, t, w);
+  Complex<T> *const G = w.G, *const V = w.V;
+  T *const s = w.sums;
+  const T zero = all<T>(0), one = all<T>(1);
+  // The rows and columns that make n even are zero, and so are their products.
+  const auto times = [&](const Complex<T> *A, const Complex<T> *B, Complex<T> *to, bool left,
+                         bool right) { // A or A^H times B or B^H
+    team.each(n, n, [&](int i, int j) {
+      Complex<T> sum{zero, zero};
+      for (int m = 0; m < n; ++m) {
+        const Complex<T> a = left ? conj(A[m * n + i]) : A[i * n + m];
+        const Complex<T> b = right ? conj(B[j * n + m]) : B[m * n + j];
+        sum = sum + a * b;
+      }
+      to[i * n + j] = sum;
+    });
+    team.sync();
+  };
+  team.each(n, n, [&](int i, int j) {
+    if (i >= k || j >= k)
+      Q[i * n + j] = {zero, zero};
+  });
+  team.sync();
+  times(Q, V, G, false, false);
+  times(V, G, Q, true, false);
+  team.each(n, [&](int i) {
+    const auto on = s[i] > t;
+    slope(i, select(on, -0.5f * Q[i * n + i].x / select(on, s[i], one), zero));
+  });
+  team.sync();
+  team.each(n, n, [&](int i, int j) {
+    const auto first = s[i] > s[j];
+    const T a = select(first, s[i], s[j]), b = select(first, s[j], s[i]);
+    const auto on = a > t, both = b > t;
+    const T high = select(on, a, one), low = select(both, b, zero);
+    const T apart = high * high - b * b; // both > 0 where only one is kept
+    const auto one_kept = apart > 0.f;
+    const T pair = t / (high * select(both, low, one) * (high + low));
+    const T single = select(one_kept, (1.f - t / high) / select(one_kept, apart, one), zero);
+    Q[i * n + j] = select(on, select(both, pair, single), zero) * Q[i * n + j];
+  });
+  team.sync();
+  times(V, Q, G, false, false);
+  times(G, V, Q, false, true);
+  compose(team, k, t, w);
 }
 
 // The C interface shared by both devices.  `axes` holds, for every axis of
@@ -302,8 +379,7 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t,
 // Returns null when it is not a problem this code takes.
 constexpr int COLUMNS_OF_TABLE = 6;
 
-inline const char *describe(Problem &p, void *data, int rank,
-                            const int64_t *axes, float t) {
+inline const char *describe(Problem &p, void *data, int rank, const int64_t *axes, float t) {
   p = Problem{};
   p.data = static_cast<cx *>(data);
   p.t = t;
@@ -349,9 +425,7 @@ inline int64_t entries(const Problem &p) {
 }
 
 /// A mean over every grid?
-inline bool everywhere(const Problem &p) {
-  return p.image.count && !p.window[0];
-}
+inline bool everywhere(const Problem &p) { return p.image.count && !p.window[0]; }
 
 // Overlapping blocks, one grid after another (low_rank_everywhere.h has the way
 // for few joint entries): the mean over every place the grid of blocks can

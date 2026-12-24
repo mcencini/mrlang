@@ -221,8 +221,41 @@ The low-rank step (`runtime/low_rank.h`) is one template too, over the number ty
 On a card a thread block works on one image block. On the CPU the number is a vector
 register with one value of each of 4 to 16 image blocks (`runtime/common/lanes.h`),
 so every operation is a full vector operation, however small the matrices.
-`overlapping=True` averages over every place of the grid of blocks, with one more
-array the size of the image: 51 ms for 5 x 256 x 256 and 8 x 8 blocks, 870 in BART.
+The random shift goes into the indices, so the image is neither moved nor copied, as in
+the single pass of T2 Shuffling (arXiv 1809.04195).
+
+`overlapping=True` averages over every place of the grid of blocks: 512 of them for
+8 x 8 x 8. They are done together (`runtime/low_rank_everywhere.h`). A voxel's `k` joint
+entries only ever meet `k x k` matrices: the Gram matrix of each block, which is a sum
+over a box, and the mean of the shrinkage matrices over the blocks that hold the voxel,
+again a sum over a box. A box is a sum along each axis, at three additions an entry
+whatever its side (van Herk; Gil and Werman). One eigenvalue problem a voxel is left.
+The matrices, `k^2` numbers a voxel, exist for some planes at a time. Four CPU cores:
+
+| blocks of 8 along each axis, rank 4 | one grid after another | together |
+|---|---|---|
+| 64 x 64 x 64 | 1120 ms | 22 ms |
+| 256 x 256 | 36 ms | 6 ms |
+| 256 x 256 x 256 | 512 passes | 1.65 s |
+
+With more joint entries than voxels in a block, or on a card with matrices beyond
+its shared memory, one grid follows another as before.
+
+`window=3` with `block=5` is riesling's form: blocks stand 3 apart, each gives the 3 x 3
+x 3 voxels in its middle. `block` may differ from axis to axis.
+
+The derivative is compiled too, for layers and unrolled networks: `S D + B M` for a
+block `M` along `D`, with `B` from divided differences (as `_SpectralShrink`), finite
+where singular values are equal or zero. It is its own adjoint. A step keeps its input
+and nothing else; overlapping blocks go together here as well. Windows and forward mode
+stay with `eigh` in PyTorch.
+
+BART skips a block when a bound on its largest singular value is under the threshold
+(`batch_svthresh`). It takes the bound from `X X^T` (`csyrk`), which is one for real
+data only: complex blocks with singular values over the threshold can come out as zero.
+Seen with bartorch 0.0.63 on noise plus three components, 4 joint entries, 8 x 8 blocks:
+3 of 64 blocks, one with a singular value of 25 at a threshold of 9.9. Here the bound is
+from `X X^H`.
 
 The wavelet step (`runtime/wavelet.h`) is built the same way, a line of the image
 at a time: in shared memory on a card, several lines per vector register on the CPU.
@@ -486,6 +519,8 @@ template that the caller gives its least-squares step and projections. Gradient 
 | implicit gradient of a linear solve | BART `src/nlops/norm_inv.c`; bartorch `optim/_autograd.py`, `_Resolvent` in `optim/_blocks.py` |
 | wavelet step, any size, with its edges | BART `src/wavelet/wavelet.c` (`wavelet_down3`, `wavelet_up3`, `coord`) |
 | low-rank step, also with overlapping blocks | BART `src/lowrank/lrthresh.c`, `batchsvd.c`; blocks continue at the opposite edge here, so that the image does not fade towards its edges |
+| blocks with a window in their middle | riesling `cxx/rl/prox/llr.cpp` |
+| all blocks of a voxel together; sums over boxes | none; van Herk 1992, Gil and Werman 1993 |
 | implicit gradients of FISTA and ADMM as the same solver, linearised | none; bartorch's `FixedPoint` (`optim/_fixed_point.py`) iterates the vector-Jacobian product of a plain step |
 | derivative of singular-value shrinkage; derivative along the trajectory | none (standard formulas) |
 | circulant preconditioner, by the maps' autocorrelation | SigPy `sigpy/mri/precond.py` (`circulant_precond`); BART `src/noncart/precond.c` for one coil |

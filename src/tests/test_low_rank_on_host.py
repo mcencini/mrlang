@@ -19,6 +19,7 @@ pytestmark = [
 def card(tmp_path_factory):
     lib = card_on_host.library("low_rank", tmp_path_factory.mktemp("low_rank"))
     lib.mrlang_cuda_low_rank.restype = ctypes.c_char_p
+    lib.mrlang_cuda_low_rank_derivative.restype = ctypes.c_char_p
     lib.mrlang_cuda_low_rank_room.restype = ctypes.c_int64
     return lib
 
@@ -54,7 +55,7 @@ def test_kernels(card, shape, axes, joint, options):
         *(shape, "cpu", block, axes, joint, None, shifts, window)
     )
     room = torch.full(
-        (card.mrlang_cuda_low_rank_room(len(shape), table),),
+        (card.mrlang_cuda_low_rank_room(len(shape), table, 0),),
         *(float("nan"),),
         dtype=torch.complex64,
     )
@@ -64,3 +65,36 @@ def test_kernels(card, shape, axes, joint, options):
     )
     assert error is None
     assert float((x - want).norm() / want.norm()) < 1e-6
+
+
+@pytest.mark.parametrize(
+    "shape, axes, joint, options",
+    [
+        ((3, 8, 10), (1, 2), None, dict(block=(4, 5))),
+        ((20, 8, 6), (1, 2), None, dict(block=2)),
+        ((3, 8, 70), (1, 2), None, dict(block=(4, 5), overlapping=True)),
+        ((2, 2, 6, 6, 10), (2, 3, 4), (1,), dict(block=(3, 2, 5), overlapping=True)),
+        ((9, 4, 8), (1, 2), None, dict(block=(2, 4), overlapping=True)),
+        ((6, 4, 6), (1, 2), None, dict(block=2, overlapping=True)),  # grid by grid
+    ],
+)
+def test_derivative(card, shape, axes, joint, options):
+    gen = torch.Generator().manual_seed(0)
+    x, g = (torch.randn(shape, dtype=torch.complex64, generator=gen) for _ in range(2))
+    prior = mr.priors.LocallyLowRank(axes, 1.0, joint, randshift=False, **options)
+    window, t = prior._window(), torch.tensor(1.5, requires_grad=True)
+    table = prior._table(shape, "cpu")
+    leaf = x.clone().requires_grad_()
+    out = _priors._LowRankStep.apply(leaf, t, table, window)
+    want, slope = torch.autograd.grad(out, (leaf, t), g)
+    size = card.mrlang_cuda_low_rank_room(len(shape), table, 1)
+    room = torch.full((size,), float("nan"), dtype=torch.complex64)
+    kept, total = x.clone(), ctypes.c_double(0.0)
+    at = [ctypes.c_void_p(v.data_ptr()) for v in (x, g, room)]
+    error = card.mrlang_cuda_low_rank_derivative(
+        *(at[0], len(shape), table, ctypes.c_float(1.5), at[1]),
+        *(ctypes.byref(total), at[2], None),
+    )
+    assert error is None and torch.equal(x, kept)
+    assert float((g - want).norm() / want.norm()) < 1e-6
+    assert abs(total.value - float(slope)) < 1e-5 * abs(float(slope))

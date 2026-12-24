@@ -2,6 +2,7 @@
 beside the image, against `eigh` on groups of blocks and against bartorch.
 
     python bench/low_rank_step.py [--card 8G] [--against eigh bartorch] [--only 4x256]
+        [--gradient]
 """
 
 import argparse
@@ -59,6 +60,7 @@ def main():
     p.add_argument("--card", help="leave only this much of the card free")
     p.add_argument("--against", nargs="*", default=[], choices=("eigh", "bartorch"))
     p.add_argument("--only", default="", help="cases whose name begins so")
+    p.add_argument("--gradient", action="store_true", help="the step and back")
     p.add_argument("--runs", type=int, default=7)
     a = p.parse_args()
     cuda = a.device == "cuda"
@@ -89,15 +91,22 @@ def main():
         # BART drops blocks it should not where a threshold on complex values is
         # higher: its bound on them is of X X^T, not of X X^H (batchsvd.c).
         t = 0.7 * max(k, n) ** 0.5
-        ms, peak, want = timed(lambda v, p=prior, t=t: p.prox(v, t), x, cuda, a.runs)
+
+        def step(v, p=prior, t=t):
+            if not a.gradient:
+                return p.prox(v, t)
+            leaf = v.requires_grad_()
+            return torch.autograd.grad(p.prox(leaf, t), leaf, x)[0]  # noqa: B023
+
+        ms, peak, want = timed(step, x, cuda, a.runs)
         row = f"{name:24s} {min(k, n):3d}x{max(k, n):<4d}  {ms:9.2f} {peak:7.0f}"
         others = {}
         if "eigh" in a.against and not (overlapping and len(space) == 3):
 
-            def by_eigh(v, p=prior, t=t):
+            def by_eigh(v, step=step):
                 held, _priors._COMPILED_UP_TO = _priors._COMPILED_UP_TO, {}
                 try:
-                    return p.prox(v, t)
+                    return step(v)
                 finally:
                     _priors._COMPILED_UP_TO = held
 

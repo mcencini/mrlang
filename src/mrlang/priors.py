@@ -24,6 +24,7 @@ import math
 from collections.abc import Callable, Sequence
 
 import torch
+import torch.autograd.forward_ad as fwAD
 
 from . import _stream
 from ._autograd import plain, recorded
@@ -31,6 +32,7 @@ from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
 from ._priors import (
     _low_rank_table,
+    _LowRankStep,
     _shrink_in_place,
     low_rank_threshold,
     singular_values,
@@ -411,6 +413,8 @@ class LocallyLowRank(Prior):
             )
         ):
             out = v
+        elif t > 0 and (out := self._recorded(v, t, block, shifts)) is not None:
+            pass
         elif self.overlapping:
             out = 0.0
             for shift in itertools.product(*map(range, block)):
@@ -430,6 +434,23 @@ class LocallyLowRank(Prior):
                 out = out.narrow(a, 0, shape[a])
             out = out.contiguous()
         return out
+
+    def _recorded(self, v, t, block, shifts) -> torch.Tensor | None:
+        """The compiled step with its derivative, where only that for a backward
+        pass is asked for."""
+        given = [a for a in (v, t) if isinstance(a, torch.Tensor)]
+        if not torch.is_grad_enabled() or not any(a.requires_grad for a in given):
+            return None
+        if any(fwAD.unpack_dual(a).tangent is not None for a in given):
+            return None
+        back = shifts and [-s for s in shifts]
+        table = _low_rank_table(
+            *(v.shape, v.device.type, block, self.axes, self.joint_axes),
+            *(None, back, self._window()),
+        )
+        if not _LowRankStep.applies(v, table, self._window()):
+            return None
+        return _LowRankStep.apply(v, t, table, self._window())
 
     def _apart(self, x: torch.Tensor, block: Sequence[int]):
         """The blocks around every window side by side, and the function that

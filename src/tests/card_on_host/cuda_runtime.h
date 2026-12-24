@@ -98,6 +98,14 @@ template <class T> T __shfl_xor_sync(unsigned, T x, int apart) {
   return other;
 }
 
+inline double atomicAdd(double *to, double x) {
+  static std::mutex one;
+  std::lock_guard<std::mutex> lock(one);
+  const double before = *to;
+  *to += x;
+  return before;
+}
+
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
   for (unsigned block = 0; block < blocks.x; ++block) {
     Barrier all(width);

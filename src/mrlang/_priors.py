@@ -360,11 +360,13 @@ def _low_rank_table(
     return (ctypes.c_int64 * len(rows))(*rows)
 
 
-def _low_rank_room(kind: str, table: ctypes.Array) -> int:
+def _low_rank_room(kind: str, table: ctypes.Array, derivative: bool = False) -> int:
     """How many complex numbers the compiled shrinkage works in, where a block's
     window is not all of it."""
     lib = low_rank_library(kind)
-    return getattr(lib, f"mrlang_{kind}_low_rank_room")(len(table) // 6, table)
+    return getattr(lib, f"mrlang_{kind}_low_rank_room")(
+        *(len(table) // 6, table, int(derivative))
+    )
 
 
 def _shrink_in_place(
@@ -404,15 +406,71 @@ def _shrink_in_place(
         t,
         None if room is None else room.data_ptr(),
     )
-    if kind == "cpu":
-        error = lib.mrlang_cpu_low_rank(*call, torch.get_num_threads())
+    _run_low_rank(getattr(lib, f"mrlang_{kind}_low_rank"), x, call)
+    return True
+
+
+def _run_low_rank(fn, x: torch.Tensor, call: tuple) -> None:
+    if x.device.type == "cpu":
+        error = fn(*call, torch.get_num_threads())
     else:
         with torch.cuda.device(x.device):
-            stream = torch.cuda.current_stream().cuda_stream
-            error = lib.mrlang_cuda_low_rank(*call, stream)
+            error = fn(*call, torch.cuda.current_stream().cuda_stream)
     if error:
         raise RuntimeError(f"low-rank shrinkage failed: {error.decode()}")
-    return True
+
+
+# Of the smaller side of the matrices: a third one has to fit in a card's memory.
+_DERIVATIVE_UP_TO = {"cuda": 40, "cpu": 48}
+
+
+class _LowRankStep(torch.autograd.Function):
+    """The compiled shrinkage with its derivative: ``_SpectralShrink`` for all
+    blocks, in place of the gradient and with nothing kept but ``x``."""
+
+    @staticmethod
+    def applies(x: torch.Tensor, table: ctypes.Array | None, window: int | None):
+        """Whether it does for a table of ``_low_rank_table``.  A window is not taken
+        from a block by a map that is its own adjoint."""
+        kind = x.device.type
+        if table is None or window or x.dtype != torch.complex64:
+            return False
+        rows = [table[i : i + 6] for i in range(0, len(table), 6)]
+        joint = math.prod(r[1] for r in rows if r[0] == 1)
+        voxels = math.prod(r[4] for r in rows if r[0] == 2)
+        return min(joint, voxels) <= _DERIVATIVE_UP_TO[kind]
+
+    @staticmethod
+    def forward(ctx, x, t, table, window):
+        x = x.detach().resolve_conj().contiguous()
+        ctx.save_for_backward(x)
+        ctx.t, ctx.table, ctx.window = float(t), table, window
+        ctx.like = (t.device, t.dtype) if isinstance(t, torch.Tensor) else ("cpu",)
+        ctx.set_materialize_grads(False)
+        kind, out = x.device.type, x.clone()
+        room = None if window is None else x.new_empty(_low_rank_room(kind, table))
+        call = (out.data_ptr(), x.dim(), table, ctx.t, room is not None and room.data_ptr() or None)  # fmt: skip # noqa: E501
+        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
+        _run_low_rank(fn, x, call)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        if g is None:
+            return (None,) * 4
+        (x,) = ctx.saved_tensors
+        kind, table = x.device.type, ctx.table
+        g = g.resolve_conj().to(torch.complex64, copy=True)
+        g = g.contiguous()
+        room = None
+        if ctx.window is not None:
+            room = x.new_empty(_low_rank_room(kind, table, True))
+        slope = torch.zeros((), dtype=torch.float64, device=x.device)
+        at = [None if v is None else v.data_ptr() for v in (g, slope, room)]
+        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank_derivative")
+        _run_low_rank(fn, x, (x.data_ptr(), x.dim(), table, ctx.t, *at))
+        return g, slope.to(*ctx.like) if ctx.needs_input_grad[1] else None, None, None
 
 
 def low_rank_threshold(

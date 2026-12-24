@@ -312,6 +312,46 @@ def test_all_blocks_of_a_voxel_together(device, shape, axes, joint, block):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "shape, axes, joint, options",
+    [
+        ((3, 16, 24), (1, 2), None, dict(block=4)),
+        ((20, 8, 8), (1, 2), None, dict(block=4)),  # more frames than voxels
+        ((1, 16, 8), (1, 2), None, dict(block=4)),
+        ((12, 16, 16), (1, 2), None, dict(block=8)),
+        ((3, 16, 24), (1, 2), None, dict(block=4, overlapping=True)),
+        ((2, 3, 12, 8, 6), (2, 3, 4), (1,), dict(block=(4, 2, 3), overlapping=True)),
+        ((9, 12, 40), (1, 2), None, dict(block=(4, 5), overlapping=True)),
+        ((20, 8, 8), (1, 2), None, dict(block=2, overlapping=True)),
+    ],
+)
+def test_compiled_low_rank_gradients(device, shape, axes, joint, options):
+    """Against the formula with `eigh` in double precision, also where singular
+    values vanish or are equal."""
+    g = cplx(*shape, seed=1).to(device)
+    alike = torch.zeros(shape, dtype=torch.complex64, device=device)
+    for i in range(shape[-1]):  # orthogonal rows of one length
+        alike[i % shape[0], ..., i] = 2.0
+    for x in (cplx(*shape).to(device), alike):
+        x[..., : shape[-1] // 2] = 0.0
+        for t in (0.5, 2.0):
+            found = []
+            for dtype in (torch.complex64, torch.complex128):
+                make = dict(scaled=False, seed=3, **options)
+                prior = mr.priors.LocallyLowRank(axes, 1.0, joint, **make)
+                leaf = x.to(dtype).requires_grad_()
+                step = torch.tensor(t, dtype=torch.float64, requires_grad=True)
+                out = prior.prox(leaf, step)
+                compiled = type(out.grad_fn).__name__.startswith("_LowRankStep")
+                assert compiled == (dtype == torch.complex64)
+                found.append((out.detach(), *torch.autograd.grad(out, (leaf, step), g.to(dtype))))  # fmt: skip # noqa: E501
+            (out, slope, along), (want, slope_, along_) = found
+            assert float((out - want).norm() / x.norm()) < 1e-6
+            assert float((slope - slope_).norm() / g.norm()) < 2e-6
+            assert abs(float(along - along_)) < 1e-5 * (1 + abs(float(along_)))
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_low_rank_windows(device):
     """Each voxel from the block that has it in its window, as in riesling."""
     x = cplx(3, 12, 9).to(device)
