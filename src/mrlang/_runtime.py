@@ -585,8 +585,8 @@ def kernel(
 
     ``better(ways)`` names the one taken where there are several: the plain
     kernel, the generated line kernel, and the callbacks inside the library's
-    transform (``_choices.py``).  ``inside()`` says whether those leave the last
-    axis alone, or None where the operator does not run so."""
+    transform (``_choices.py``).  ``inside()`` says how those treat the last axis
+    (``_choices.inside``), or None where the operator does not run so."""
     runtime(kind)
     key = (kind, double)
     if key not in _CATALOGS:
@@ -656,12 +656,15 @@ def has_kernel(op, device) -> tuple[bool, bool]:
 
 
 def line_kernel(op, device) -> bool:
-    """Whether ``op`` as a whole was compiled to a generated line kernel."""
+    """Whether ``op`` as a whole, up to a number, was compiled to a
+    generated line kernel."""
+    from ._algebra import _unscaled
     from ._linop import form
 
     lib = lines() if device.type == "cuda" else cpu_lines()
     if lib is None:
         return False
+    _, op = _unscaled(op)  # a step of its own
     return hasattr(lib, symbol(form(op, device=device)[0], True))
 
 
@@ -783,7 +786,7 @@ def _callback_kernel(text: str, otherwise, inside):
     made = _line_kernel(text, otherwise, [lib])
 
     def run(*args) -> None:
-        lib.mrlang_callbacks_last_alone(int(alone))
+        lib.mrlang_callbacks_last_alone(alone)
         made(*args)
 
     run.fused = run.inside = True
@@ -971,6 +974,10 @@ def _line_kernel(text: str, plain, libraries=None):
                 code = fused(*args)
             if code not in (1, 4):
                 break
+        # Every library was told which event to wait for (``lines_wait``), and
+        # one ran.  The others must not wait for it in a later kernel, when
+        # the event may be gone.
+        for lib in line_libraries():
             lib.mrlang_lines_forget()
         if code in (1, 4) and plain is not None:
             LINE_CALLS["plain"] += 1

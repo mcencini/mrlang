@@ -232,6 +232,10 @@ class _Slab(Coils):
         self._shared = parent._shared
         Multiply.__init__(self, self._hold[0], ishape=parent.ishape)
         assert self.weights.data_ptr() == self._hold[0].data_ptr()
+        assert self.weights.shape == self._hold[0].shape
+        # The very tensor, not a view of it: the maps and their adjoint are
+        # then one operand, and the slab has the whole normal's kernels.
+        self.weights = self._hold[0]
 
     def _inflate(self, token) -> None:
         if self._hold[1] == token:  # the adjoint beside it has done so

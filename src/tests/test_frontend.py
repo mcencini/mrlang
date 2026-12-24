@@ -2877,8 +2877,9 @@ def test_function_kept_only_where_the_samples_reach(shape, streamed):
 
 @pytest.mark.parametrize("shape", [(8, 12, 10), (16, 24)])
 @pytest.mark.parametrize("middle", ["mask", "matrix", "places", "frames"])
+@pytest.mark.parametrize("planes", [1, 2])
 def test_whole_readouts_are_left_alone_inside_the_library_transform(
-    shape, middle, tmp_path
+    shape, middle, planes, tmp_path, monkeypatch
 ):
     """Where the function does not vary along the last axis the callbacks make
     no transform along it: a batch of the others, read from and written to the
@@ -2905,9 +2906,12 @@ def test_whole_readouts_are_left_alone_inside_the_library_transform(
     maps = torch.randn(2, *(1,) * (len(image) - d), *shape, dtype=torch.complex64)
     C = mr.Coils(maps, image)
     op = C.H @ F.H @ K @ F @ C
-    assert _choices.inside(op) is True
+    assert _choices.inside(op) == (1 if middle == "places" else 0)
+    op._kept.pop("inside")
+    monkeypatch.setattr(_choices, "ALWAYS_PLANES", True)
+    assert _choices.inside(op) == 1
     define = ("MRLANG_LINES_LIBRARY", "MRLANG_LINES_CALLBACKS")
-    define += ("MRLANG_LINES_ALONE", "MRLANG_LINES_BATCH=1200")
+    define += (f"MRLANG_LINES_ALONE={planes}", "MRLANG_LINES_BATCH=1200")
     made = _host_line_kernel(op, tmp_path, define)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
@@ -4020,12 +4024,12 @@ def test_the_generated_shared_form_is_the_default_on_a_card():
     maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g).cuda()
     x = torch.randn(rank, n, n, n, dtype=torch.complex64, generator=g).cuda()
     E = mr.Sense(maps, traj=traj, basis=basis)
-    assert "zero-filled" in E.N.plan("cuda")
+    assert "convolution on the grid zero-filled" in E.N.plan("cuda")
     want = mr.Sense(maps, traj=traj.clone(), basis=basis, toeplitz="sets").N(x)
     assert (E.N(x) - want).norm() <= 5e-3 * want.norm()
     with mr.memory(budget="4M"):
         lean = mr.Sense(maps, traj=traj.clone(), basis=basis)
-        assert "zero-filled" not in lean.N.plan("cuda")
+        assert "convolution on the grid zero-filled" not in lean.N.plan("cuda")
 
 
 @pytest.mark.parametrize("lead", [(3,), (2, 2)])

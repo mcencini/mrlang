@@ -80,7 +80,7 @@ MACHINES: dict[str, Machine] = {
         holds=6 * 2**20,
         library=3.0e11,
         apart=2.22e11,
-        lines=4.49e11,
+        lines=1.37e11,
         launch=6.3e-06,
         crossing=2.449e10,
     ),
@@ -100,15 +100,15 @@ MACHINES: dict[str, Machine] = {
 #: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
-        "memory": 0.876,
-        "cache": 2.32,
-        "library": 4.4,
+        "memory": 0.866,
+        "cache": 2.34,
+        "library": 5.86,
         "apart": 0.153,
-        "lines": 0.942,
-        "launch": 0.453,
-        "products": 138.0,
-        "fast": 13.6,
-        "crossing": 0.988,
+        "lines": 3.11,
+        "launch": 0.452,
+        "products": 140.0,
+        "fast": 47.7,
+        "crossing": 0.998,
     },
     "cpu": {
         "memory": 1.04,
@@ -384,24 +384,34 @@ def _level(t: torch.Tensor) -> bool:
     return all(bool((part == part[..., :1]).all()) for part in t.split(16))
 
 
-def inside(op) -> bool | None:
+#: How planes of whole readouts lie in the library's plan (callbacks.cuh): 1,
+#: one behind the other, so that the callbacks jump about in the image, or 2,
+#: point beside point as in the image.  And whether to run by planes where the
+#: whole transform would do as well.  Off: on the A40 the transforms along the
+#: readout cost less than either.  Subspace normal, 192^3, 8 coils: 64 ms with
+#: them, 214 with 1, 356 with 2; Cartesian, 256^3, 8 coils: 33, 128, 304.
+PLANES = int(os.environ.get("MRLANG_PLANES", "1"))
+ALWAYS_PLANES = "MRLANG_PLANES" in os.environ
+
+
+def inside(op) -> int | None:
     """How an operator runs inside the library's transform
-    (runtime/cuda/lines/callbacks.cuh): whether the function between its
-    transforms is the same along the last axis, as for phase encodes with whole
-    readouts, so that the two transforms along it cancel (bartorch's
-    ``varying``, src/csrc/ops/grid.c).  None where it cannot: the spectra
-    are gathered, and two samples share an entry of the matrix."""
+    (runtime/cuda/lines/callbacks.cuh): 0, all of it, or ``PLANES`` where the
+    function between its transforms is the same along the last axis, as for
+    phase encodes with whole readouts: the two transforms along it cancel then
+    (bartorch's ``varying``, src/csrc/ops/grid.c).  None where neither goes: the
+    spectra are gathered, and two samples share an entry of the matrix."""
     if "inside" not in op._kept:
         op._kept["inside"] = _inside(op)
     return op._kept["inside"]
 
 
-def _inside(op) -> bool | None:
+def _inside(op) -> int | None:
     factors = [_counts._inner(f)[0] for f in op._factors()]
     at = [i for i, f in enumerate(factors) if type(f).__name__ == "FFT"]
     if len(at) != 2:
         return None
-    alone = len(factors[at[0]].axes) > 1
+    level, whole = len(factors[at[0]].axes) > 1, True
     for f in factors[at[0] + 1 : at[1]]:
         weights = getattr(f, "places", None)
         table = weights is not None
@@ -411,14 +421,16 @@ def _inside(op) -> bool | None:
             continue
         axis = len(f.oshape) - 1
         pairs = getattr(f, "pairs", False)
-        alone = alone and (
+        level = level and (
             axis in getattr(f, "_constant", ()) or (not pairs and _level(weights))
         )
         if table:
-            entries = weights[..., 0] if alone else weights
-            if not _apart(entries, f.weights.shape[1]):
-                return None
-    return alone
+            kept = f.weights.shape[1]
+            whole = whole and _apart(weights, kept)
+            level = level and _apart(weights[..., 0], kept)
+    if whole and not (level and ALWAYS_PLANES):
+        return 0
+    return PLANES if level else None
 
 
 def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):

@@ -46,6 +46,7 @@ struct Around {
 	cplx* bank;		/* the places kept of the spectra, an image after the other */
 	unsigned V, kept;	/* places of an image, and entries of the function */
 	unsigned nx;		/* points of the last axis where it is left alone; 1: transformed */
+	bool woven;		/* then its planes lie point beside point, as in the image */
 	unsigned items;		/* images there are: the last batch may be a short one */
 	unsigned batch;
 };
@@ -79,7 +80,11 @@ MRLANG_DEVICE Spot spot_at(const Around<Run>& a, unsigned off)
 	s.g = off - s.image * a.V;
 	s.plane = s.image;
 
-	if (1 != a.nx) {
+	if (a.woven) {
+
+		s.plane = s.g % a.nx;
+
+	} else if (1 != a.nx) {
 
 		const unsigned all = a.V / a.nx, x = s.g / all;
 
@@ -88,6 +93,13 @@ MRLANG_DEVICE Spot spot_at(const Around<Run>& a, unsigned off)
 	}
 
 	return s;
+}
+
+/* Where the gathered spectra have a plane's entry `place`. */
+template <class Run>
+MRLANG_DEVICE size_t banked(const Around<Run>& a, const Spot& s, int place)
+{
+	return a.woven ? (size_t)place * a.nx + s.plane : (size_t)s.plane * a.kept + (unsigned)place;
 }
 
 /* The place in the function of the frequency at `g`: a centred transform and
@@ -176,7 +188,7 @@ MRLANG_DEVICE void call_store_middle(const Around<typename K::R>& a, cplx* out, 
 		const int place = a.r.at[rolled<K>(a.r, s.g)];
 
 		if (0 <= place)
-			a.bank[(size_t)s.plane * a.kept + (unsigned)place] = v;
+			a.bank[banked(a, s, place)] = v;
 
 	} else if constexpr (K::rows) {
 
@@ -199,7 +211,7 @@ MRLANG_DEVICE cplx call_load_middle(const Around<typename K::R>& a, const cplx* 
 		const Spot s = spot_at(a, off);
 		const int place = a.r.at[rolled<K>(a.r, s.g)];
 
-		return (0 <= place) ? a.bank[(size_t)s.plane * a.kept + (unsigned)place] : czero();
+		return (0 <= place) ? a.bank[banked(a, s, place)] : czero();
 
 	} else {
 
@@ -236,10 +248,10 @@ MRLANG_DEVICE void mix_entry(const Around<typename K::R>& a, cplx* spectra, size
 
 	if constexpr (K::kept) {
 
-		const unsigned plane = i / a.kept;
+		const unsigned plane = i / (a.woven ? a.nx : a.kept);
 
-		g = i - plane * a.kept;
-		k = plane / a.nx;
+		g = a.woven ? plane : i - plane * a.kept;
+		k = a.woven ? 0 : plane / a.nx;
 
 	} else {
 
@@ -281,11 +293,12 @@ struct Image {
 
 #ifdef __CUDACC__
 
-/* Whether the next kernel's function is the same all along the last axis. */
-bool last_alone(void);
+/* Whether the next kernel's function is the same all along the last axis (1),
+ * and the plan is to have the image's own order (2). */
+int last_alone(void);
 
 /* The pair, made at its first use; null where cuFFT cannot link callbacks. */
-Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[3], unsigned batch);
+Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[3], unsigned batch, bool woven);
 bool transformed(Linked* pair, int which, cplx* volume, void* area, cudaStream_t s);
 
 template <class T>
@@ -318,16 +331,16 @@ void run_matrix(const Around<typename K::R>& a, cplx* spectra, size_t apart, uns
 
 #else
 
-inline bool last_alone(void)
+inline int last_alone(void)
 {
 #ifdef MRLANG_LINES_ALONE
-	return true;
+	return MRLANG_LINES_ALONE;
 #else
-	return false;
+	return 0;
 #endif
 }
 
-inline Linked* linked(const Image&, size_t, unsigned, const unsigned*, unsigned)
+inline Linked* linked(const Image&, size_t, unsigned, const unsigned*, unsigned, bool)
 {
 	static Linked here = {};
 	return &here;
@@ -343,19 +356,22 @@ bool run_transform(Linked*, int which, const Around<typename K::R>& a, cplx* vol
 		t[i] = (0 == which) ? call_load_in<K>(a, i) : call_load_middle<K>(a, volume, i);
 
 	/* The batch, and the axes that are transformed. */
-	const int rank = (int)K::axes + ((1 == a.nx) ? 1 : 0);
-	int64_t shape[4] = { a.batch * a.nx }, strides[4], step = 1;
+	const int rank = (int)K::axes + ((1 == a.nx) ? 1 : 0), axes = rank - 1;
+	const int first = a.woven ? 0 : 1; /* of those */
+	int64_t shape[4] = {}, strides[4], step = 1;
+
+	shape[a.woven ? axes : 0] = a.batch * a.nx;
+
+	for (int i = 0; i < axes; i++)
+		shape[first + i] = a.r.P[i];
 
 	for (int i = rank - 1; i >= 0; i--) {
-
-		if (0 < i)
-			shape[i] = a.r.P[i - 1];
 
 		strides[i] = step;
 		step *= shape[i];
 	}
 
-	mrlang_cpu_fft_strided_f32(t.data(), rank, shape, strides, ((int64_t)1 << rank) - 2, (0 == which) ? 1 : 0, 1.0, 1);
+	mrlang_cpu_fft_strided_f32(t.data(), rank, shape, strides, (((int64_t)1 << axes) - 1) << first, (0 == which) ? 1 : 0, 1.0, 1);
 
 	for (unsigned i = 0; i < all; i++)
 		if (0 == which)
@@ -430,6 +446,7 @@ int normal_around(const Image& image, To to, size_t coils, size_t count, size_t 
 	a.V = (unsigned)V;
 	a.batch = (unsigned)batch;
 	a.nx = last_alone() ? (unsigned)a.r.n[K::axes - 1] : 1;
+	a.woven = (2 == last_alone()) && (1 == batch);
 	a.kept = 0;
 
 	if constexpr (K::kept)
@@ -446,7 +463,7 @@ int normal_around(const Image& image, To to, size_t coils, size_t count, size_t 
 	const unsigned axes = K::axes - ((1 == a.nx) ? 0 : 1);
 	const unsigned sizes[3] = { a.r.P[0], (1 < axes) ? a.r.P[1] : 1, (2 < axes) ? a.r.P[2] : 1 };
 
-	Linked* const pair = linked(image, sizeof a, axes, sizes, a.batch * a.nx);
+	Linked* const pair = linked(image, sizeof a, axes, sizes, a.batch * a.nx, a.woven);
 
 	if (nullptr == pair)
 		return 1;

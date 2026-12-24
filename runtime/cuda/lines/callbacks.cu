@@ -66,7 +66,7 @@ const Library& cufft(void)
 }
 
 /* By card, kernel, size and batch. */
-typedef std::tuple<int, const void*, unsigned, unsigned, unsigned, unsigned> Key;
+typedef std::tuple<int, const void*, unsigned, unsigned, unsigned, unsigned, bool> Key;
 
 std::map<Key, Linked*> pairs;
 
@@ -103,13 +103,13 @@ void drop_all(int device)
 }
 
 int last_error = 0;
-thread_local bool alone = false;
+thread_local int alone = 0;
 
 } // namespace
 
-bool last_alone(void) { return alone; }
+int last_alone(void) { return alone; }
 
-Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[3], unsigned batch)
+Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[3], unsigned batch, bool woven)
 {
 	if (!cufft().ready)
 		return nullptr;
@@ -117,7 +117,7 @@ Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[
 	int device = 0;
 	cudaGetDevice(&device);
 
-	const Key key(device, image.data, n[0], n[1], n[2], batch);
+	const Key key(device, image.data, n[0], n[1], n[2], batch, woven);
 	auto known = pairs.find(key);
 
 	if (pairs.end() != known)
@@ -151,7 +151,9 @@ Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[
 			r = cufft().own_area(p->plan[i], 0);
 
 		if (0 == r)
-			r = cufft().make(p->plan[i], (int)axes, sizes, nullptr, 1, 0, nullptr, 1, 0, C2C, (int)batch, &work);
+			r = cufft().make(p->plan[i], (int)axes, sizes, woven ? sizes : nullptr, woven ? (int)batch : 1,
+				woven ? 1 : 0, woven ? sizes : nullptr, woven ? (int)batch : 1, woven ? 1 : 0, C2C,
+				(int)batch, &work);
 
 		if (work > p->work)
 			p->work = work;
@@ -203,8 +205,9 @@ bool transformed(Linked* pair, int which, cplx* volume, void* area, cudaStream_t
 extern "C" int mrlang_callbacks_ready(void) { return mrlang_lines::cufft().ready ? 1 : 0; }
 
 /* Whether the function of the kernels that run next is the same all along the
- * last axis, so that no transform along it is needed. */
-extern "C" void mrlang_callbacks_last_alone(int yes) { mrlang_lines::alone = (0 != yes); }
+ * last axis, so that no transform along it is needed; with 2 the plan keeps the
+ * image's own order, planes point beside point. */
+extern "C" void mrlang_callbacks_last_alone(int yes) { mrlang_lines::alone = yes; }
 
 /* cuFFT's last error, of a plan or a transform. */
 extern "C" int mrlang_callbacks_error(void) { return mrlang_lines::last_error; }

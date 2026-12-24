@@ -16,7 +16,7 @@ One program per run::
 
     python bench_bart_bloch.py FOLDER prepare
     python bench_bart_bloch.py FOLDER bart [cpu|cuda]
-    python bench_bart_bloch.py FOLDER mrlang [cpu|cuda] [coefficients]
+    python bench_bart_bloch.py FOLDER mrlang [cpu|cuda] [coefficients] [8G]
     python bench_bart_bloch.py FOLDER compare [coefficients]
 """
 
@@ -27,7 +27,7 @@ import sys
 import time
 
 import torch
-from bench_bart_t1 import bart, called, read, scales
+from bench_bart_t1 import bart, called, card, limited, read, said, scales
 
 # ``func/opts.sh``
 SIDE, PULSES, COILS = 192, 1000, 3
@@ -83,9 +83,13 @@ def run_bart(device: str) -> None:
     options += "--pusteps 4 --ratio 0.5".split()
     options += ["-g"] * (device == "cuda")
     start = time.time()
-    bart("moba", *options, "-t", "traj", "data", "TI", "bart_maps", "bart_sens")
+    with card(device) as held:
+        bart("moba", *options, "-t", "traj", "data", "TI", "bart_maps", "bart_sens")
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
-    print(f"BART, {device}: {time.time() - start:.1f} s, peak {peak:.0f} MiB of RAM")
+    print(
+        f"BART, {device}: {time.time() - start:.1f} s, "
+        f"peak {peak:.0f} MiB of RAM{said(held)}"
+    )
 
 
 def sequence():
@@ -125,7 +129,7 @@ def load(device: str):
     return y.contiguous().to(device), k.contiguous().to(device)
 
 
-def run_mrlang(device: str, size: int | None) -> None:
+def run_mrlang(device: str, size: int | None, budget: str | None) -> None:
     import mrlang as mr
 
     P = mr.priors
@@ -150,21 +154,22 @@ def run_mrlang(device: str, size: int | None) -> None:
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
     start = time.time()
-    x = mr.irgnm(
-        *(F, y, G.initial(1.0, 1 / T2_SCALE, 1.0, device=y.device)),
-        cg_tol=1e-3,
-        prior=P.Parts((3, maps), (COILS, None)),
-        ridge=torch.tensor([0.0] * 3 + [1.0] * COILS).reshape(-1, 1, 1),
-        **SETTINGS,
-    )
-    if device == "cuda":
-        torch.cuda.synchronize()
+    with card(device) as held, limited(budget):
+        x = mr.irgnm(
+            *(F, y, G.initial(1.0, 1 / T2_SCALE, 1.0, device=y.device)),
+            cg_tol=1e-3,
+            prior=P.Parts((3, maps), (COILS, None)),
+            ridge=torch.tensor([0.0] * 3 + [1.0] * COILS).reshape(-1, 1, 1),
+            **SETTINGS,
+        )
+        if device == "cuda":
+            torch.cuda.synchronize()
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     line = f"mrlang, {device}, {called(size)}: {time.time() - start:.1f} s, "
     line += f"peak {peak:.0f} MiB of RAM"
     if device == "cuda":
         line += f", {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB by PyTorch"
-    print(line)
+    print(line + said(held) + (f", budget {budget}" if budget else ""))
     torch.save(x.cpu(), f"mrlang_{size or 'all'}.pt")
 
 
@@ -196,6 +201,9 @@ if __name__ == "__main__":
     elif what == "bart":
         run_bart(*(more or ["cpu"]))
     elif what == "mrlang":
-        run_mrlang((more or ["cpu"])[0], int(more[1]) if more[1:] else None)
+        numbers = [int(r) for r in more if r.isdigit()]
+        budget = next((r for r in more if r.endswith("G")), None)
+        device = "cuda" if "cuda" in more else "cpu"
+        run_mrlang(device, *(numbers or [None]), budget)
     else:
         compare(int(more[0]) if more else None)
