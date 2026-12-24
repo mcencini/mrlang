@@ -11,8 +11,9 @@ and the peak. ``--schedules`` draws samples off the grid only and runs every
 schedule of their normal operator, with whatever kernels a user gets: the frequency
 sets, the doubled grid, bartorch's pairs and octet, the generated kernels whole and
 in 2, 4 or 8 units. ``--slabs`` runs Cartesian ones with 1, 2, 4, ... coils in a
-call. ``--split held`` marks lines that are never fitted, only
-predicted.
+call. ``--protocols`` runs matrices as they are scanned (3D-EPI, fMRI,
+multiband) and draws only coils and the encoding. ``--split held`` marks lines
+that are never fitted, only predicted.
 """
 
 import argparse
@@ -41,6 +42,7 @@ WAYS = {
         "plain": {"MRLANG_LINES": "0"},
         "lines": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "0"},
         "lines-dx": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "1"},
+        "callbacks": {"MRLANG_LINES": "callbacks"},
         "plain-each": {"MRLANG_LINES": "0"},
         **{k: {} for k in ("sets", "grid", "pairs", "octet", "units", "default")},
     },
@@ -51,6 +53,32 @@ WAYS = {
         **{k: {} for k in ("sets", "grid", "pairs", "octet", "units", "default")},
     },
 }
+
+
+#: Matrices of the pulserver zoo's 3D-EPI, fMRI and structural scans, and slices
+#: of a multiband one (frames: slices side by side).
+PROTOCOLS = (
+    (32, 432, 496),
+    (40, 270, 310),
+    (90, 128, 128),
+    (320, 240, 240),
+    (156, 136),
+)
+
+
+def protocol(rng: random.Random, i: int) -> dict:
+    """The i-th of these matrices, over and over, with an encoding at random."""
+    shape = list(PROTOCOLS[i % len(PROTOCOLS)])
+    if len(shape) == 2:
+        case = rng.choice(("cartesian", "subspace", "cine"))
+    else:
+        case = rng.choice(("cartesian", "subspace", "wave"))
+    out = {"case": case, "shape": shape, "coils": rng.choice((12, 20, 32))}
+    if case == "subspace":
+        out["rank"] = rng.choice((3, 4))
+    if case == "cine":
+        out["frames"] = 5 * rng.choice((1, 4, 10))
+    return out
 
 
 def drawn_off_the_grid(rng: random.Random, device: str) -> dict:
@@ -141,6 +169,8 @@ def ways(spec: dict, device: str) -> list[dict]:
             found += [{"variant": "lines", "splits": s} for s in (1, 2)]
     else:
         found = [{"variant": "plain"}, {"variant": "lines"}]
+        if device == "cuda":
+            found += [{"variant": "callbacks"}]
     if case == "cine":
         found.append({"variant": "plain-each"})
     return found
@@ -279,6 +309,7 @@ def main() -> None:
     parser.add_argument("--cases", default=",".join(CASES))
     parser.add_argument("--schedules", action="store_true")
     parser.add_argument("--slabs", action="store_true")
+    parser.add_argument("--protocols", action="store_true")
     parser.add_argument("--budget", type=int, default=0, help="MiB, for --schedules")
     parser.add_argument("--child", default=None)
     args = parser.parse_args()
@@ -289,6 +320,8 @@ def main() -> None:
     for i in range(args.count):
         if args.slabs:
             spec = drawn_for_slabs(rng, args.device)
+        elif args.protocols:
+            spec = protocol(rng, i)
         elif args.schedules:
             spec = drawn_off_the_grid(rng, args.device)
         else:
