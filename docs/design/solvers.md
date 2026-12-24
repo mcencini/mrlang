@@ -125,9 +125,45 @@ A `mr.Batch` of scans is solved one scan after another, each to its own fixed po
 `runtime/solvers.h` has the loops, and `runtime/common/passes.h` the vector passes
 they consist of, each written once. `runtime/cpu/solvers.cpp` and
 `runtime/cuda/solvers.cu` are backends: one template each that runs any pass.
-What follows one another is merged into one pass over memory. An ADMM step for
-total variation relaxes, shrinks, updates the dual and prepares the next right-hand
-side in one.
+What follows one another is merged into one pass over memory.
+
+### What a solve holds
+
+BART's `admm.c` and bartorch's `ADMMBlock` hold the split `z` and the scaled dual
+`u` of every prior, and take more arrays for the time of a step. Where the proximal
+step takes a few operations an entry, `mr.admm` holds only what that step was
+applied to, `w = z + u`, and forms `z = prox(w)` and `u = w - z` where they are read:
+
+| step | with `w` alone |
+|---|---|
+| right-hand side | `b + rho G^H (2 prox(w) - w)` |
+| relaxed `G x`, its dual, the next `w` | `w += alpha (G x - prox(w))` |
+| another `rho` | `w = z + (rho / rho') (w - z)` |
+
+This holds for `L1`, `L2`, `NonNegative` and `TotalVariation`. For total variation
+the finite differences are part of these passes, and of conjugate gradients' own
+(`runtime/common/differences.h`), so neither `G x` nor `G^H z` nor `G^H G p` has an
+array. In 3-D that is 8 images (x, b, the residual, two for the linear solve, three
+for `w`) where it was 12. It also needs no kernel for the image's shape.
+Wavelets, low rank, networks and runs that compute residuals keep `z` and `u`.
+
+FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
+lie in the same memory. A prior that is called back, a network say, has that memory
+while it runs, and in ADMM that of the linear solve.
+
+`bench/solves.py` and the time spent outside `A.N`, on four CPU cores, before and
+after (the best of twelve runs; peak memory beside the data):
+
+| | an iteration | of it outside `A.N` | peak |
+|---|---|---|---|
+| ADMM, total variation, 128^3, 8 coils | 657 to 575 ms | 140 to 57 ms | 305 to 241 MiB |
+| ADMM, total variation, 512^2, 8 coils | 38 to 34 | 8.0 to 4.6 | 34 to 29 |
+| ADMM, L1, 128^3, 4 coils | 120 to 126 | 22.6 to 22.4 | 160 to 144 |
+| FISTA, wavelets, 192^3, 4 coils | 165 to 167 | 63 to 63 | 441 to 387 |
+
+The machine's speed varies by up to 60 % from run to run, so the L1 and wavelet
+times are the same within what can be told. The rest of the peak is what `A.N`
+works in: an image for every coil or thread. None of this has been timed on a card.
 
 The same sources compiled with `MRLANG_REAL=double` are the module for `complex128`
 (`solvers64_*.so`), loaded when such data first arrives. Low rank and wavelets compute

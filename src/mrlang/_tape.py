@@ -966,25 +966,29 @@ class Compiled:
 
     def _prepare(self, normal) -> None:
         linear, pool, shape = self.linear, self.pool, self.cells[0]
-        self._t = pool.temporary(shape) if linear.terms else -1
+        self._grid, self._terms = _native.differences(shape, linear.G)
+        self._t = pool.temporary(shape) if self._terms else -1
         self._z = -1 if linear.precond is None else pool.temporary(shape)
-        for op in (normal, *linear.terms):
+        for op in (normal, *self._terms):
             self._program(op)
         if linear.precond is not None:
             self._program(linear.precond.op)
 
     def _system(self, normal) -> _native.System:
         linear = self.linear
-        terms = (_native._Program * max(len(linear.terms), 1))(
-            *[self._view(t) for t in linear.terms]
+        terms = (_native._Program * max(len(self._terms), 1))(
+            *[self._view(t) for t in self._terms]
         )
         inverse = None
         if linear.precond is not None:
             inverse = ctypes.pointer(self._view(linear.precond.op))
         n = ctypes.pointer(self._view(normal))
-        return _native.System(
-            *(n, terms, len(linear.terms), 0.0, 0.0, self._t, self._z, inverse)
+        system = _native.System(
+            *(n, terms, len(self._terms), 0.0, 0.0, self._t, self._z, inverse)
         )
+        if self._grid is not None:
+            system.grid = ctypes.pointer(self._grid)
+        return system
 
     def run(self, values, inputs):
         """The outputs' arrays, and the numbers of the operations that have

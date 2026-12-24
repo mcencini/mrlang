@@ -20,7 +20,7 @@ import torch
 from . import _apply, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
-from ._linop import LinearOperator, same
+from ._linop import Gradient, LinearOperator, same
 from ._precond import around, bind
 from ._runtime import (
     lines_ends,
@@ -37,6 +37,7 @@ _ENDS = os.environ.get("MRLANG_ENDS") == "1"
 KERNEL, HOST, SCALE, ADD = range(4)
 APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
+CG_P = 2
 MAX_ARGS, MAX_RANK = 160, 8
 
 
@@ -627,6 +628,42 @@ def _hooks(
 # --- the solvers ----------------------------------------------------------------
 
 
+MAX_DIFFERENCES = 4
+
+
+class Grid(ctypes.Structure):
+    _fields_ = [
+        ("rank", ctypes.c_int64),
+        ("size", ctypes.c_int64 * MAX_DIFFERENCES),
+        ("stride", ctypes.c_int64 * MAX_DIFFERENCES),
+        ("times", ctypes.c_double * MAX_DIFFERENCES),
+    ]
+
+
+def grid(shape: Sequence[int], axes: Sequence[int]) -> Grid | None:
+    """The finite differences along ``axes`` of a contiguous array of ``shape``
+    for the solver's own passes; None if it has none for them.  An axis named
+    twice counts twice in ``G^H G``."""
+    kept = sorted(set(axes))
+    if len(kept) > MAX_DIFFERENCES or math.prod(shape) >= 1 << 32:
+        return None
+    out = Grid(len(kept))
+    for i, a in enumerate(kept):
+        out.size[i], out.stride[i] = shape[a], math.prod(shape[a + 1 :])
+        out.times[i] = axes.count(a)
+    return out
+
+
+def differences(shape, G) -> tuple[Grid | None, list]:
+    """The finite differences among the transforms ``G`` as one grid, and the
+    ``G_j.N`` of the others."""
+    near = [g for g in G if type(g) is Gradient]
+    near_grid = grid(shape, [a for g in near for a in g.axes]) if near else None
+    skipped = near if near_grid is not None else []
+    rest = [g.N for g in G if g is not None and not any(g is s for s in skipped)]
+    return near_grid, rest
+
+
 class System(ctypes.Structure):
     _fields_ = [
         ("normal", ctypes.POINTER(_Program)),
@@ -637,6 +674,7 @@ class System(ctypes.Structure):
         ("t", ctypes.c_int32),
         ("z", ctypes.c_int32),
         ("inverse", ctypes.POINTER(_Program)),
+        ("grid", ctypes.POINTER(Grid)),
     ]
 
 
@@ -661,6 +699,9 @@ class Split(ctypes.Structure):
         ("prox", ctypes.POINTER(Prox)),
         ("size", ctypes.c_int64),
         *[(n, ctypes.c_int32) for n in ("z", "u", "v", "behind")],
+        ("grid", ctypes.POINTER(Grid)),
+        *[(n, ctypes.c_int32) for n in ("kept", "padding")],
+        ("each", ctypes.c_int64),
     ]
 
 
@@ -791,13 +832,16 @@ def power(normal, x: torch.Tensor, iters: int) -> float:
 def fista(
     normal, b, prior, x0, steps, tol, check, pqr, monitor
 ) -> tuple[torch.Tensor, int]:
-    """See ``_solvers.fista``.  Holds x, z and the gradient, and for a wavelet
-    prior its coefficients."""
+    """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
+    in turn, the coefficients of a wavelet prior.  A prior that is called back
+    has that block's memory meanwhile."""
     x = _start(b, x0)
     b = b.contiguous()
-    pool = Pool([x, torch.empty_like(x), torch.empty_like(x), b])
     whole = coefficients(prior, b.shape)
-    room = pool.new(whole) if whole else -1
+    shared = x.new_empty(max(x.numel(), math.prod(whole or (0,))))
+    pool = Pool([x, torch.empty_like(x), shared[: x.numel()].view(x.shape), b])
+    room = pool.add(shared[: math.prod(whole)].view(whole)) if whole else -1
+    pool.spare = shared
     program = Program(normal, pool)
     started = x0 is not None
     turns = len(steps) + 1
@@ -850,64 +894,89 @@ def admm(
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
     With ``image_only`` the priors are not applied after the last solve.
 
-    Holds x and the residual of the linear system, z and u of every prior,
-    and one block of memory for what is needed at different times: the other
-    vectors of the linear solve; ``G x`` where the residuals are wanted; the
-    coefficients of a wavelet prior.
+    Holds x and the residual of the linear system, z and u of every prior or
+    their sum (``one_array``), and one block of memory for what is needed at
+    different times: the other vectors of the linear solve; ``G x`` where the
+    residuals are wanted; the coefficients of a wavelet prior; the shrinkage's
+    factors of total variation.
 
     ``apart`` counts the arrays kept in page-locked host memory, in the order
     of ``movable``: the solver's passes use them there, and a prior that is
-    called back gets its argument on the card, in memory the linear solve
-    leaves free meanwhile.
+    called back gets its argument on the card.  Such a prior has the memory of
+    that block while it runs.
     """
     device = b.device if device is None else device
-    away = set(movable(priors, G, balance, x0, precond)[0][:apart])
+    away = set(movable(priors, G, balance, x0, precond, b)[0][:apart])
     n, x = b.numel(), _room(b, device, apart="x" in away)
     x = x.zero_() if x0 is None else x.copy_(x0)
     shapes = [tuple(b.shape) if g is None else tuple(g.oshape) for g in G]
     sizes = [math.prod(s) for s in shapes]
-    linear = any(g is not None for g in G)
-    beside = [m for g, m in zip(G, sizes, strict=True) if g is not None]
+    single = [one_array(p, g, balance, x) for p, g in zip(priors, G, strict=True)]
+    near, terms = differences(b.shape, G)
+    # What only this loop's passes read has no program.
+    programs = [
+        g is not None and not (one and near) for g, one in zip(G, single, strict=True)
+    ]
     wholes = [coefficients(p, s) for p, s in zip(priors, shapes, strict=True)]
+    beside = [m for on, m in zip(programs, sizes, strict=True) if on]
     beside = beside if balance.wanted else []
     beside += [math.prod(w) for w in wholes if w]
-    vectors = (3 if linear else 2) + (precond is not None)
-    room = max([vectors * n, *beside])
+    each = [
+        n if one and _apiece(p) else 0 for p, one in zip(priors, single, strict=True)
+    ]
+    # Complex entries for c, which the right-hand side in q is formed with.
+    factors = [
+        (n + 1) // 2 * (len(g.axes) if e else 1)
+        for g, one, e in zip(G, single, each, strict=True)
+        if g is not None and one
+    ]
+    at = max([n, *factors])  # of q
+    linear = bool(terms) or any(programs)
+    ends = at + n + (n if linear else 0)
+    room = max([ends + (n if precond is not None else 0), *beside])
     room = torch.empty(room, dtype=b.dtype, device=device)
 
     def part(shape, at: int = 0) -> torch.Tensor:
         return room[at : at + math.prod(shape)].view(shape)
 
     r = _room(b, device, apart="r" in away)
-    pool = Pool([x, r, part(b.shape), part(b.shape, n)], device)
+    pool = Pool([x, r, part(b.shape), part(b.shape, at)], device)
     if b.device != device:  # read once an iteration, by a pass
         b = _room(b, device, apart=True).copy_(b)
     at_b = pool.add(b.contiguous())
-    at_t = pool.add(part(b.shape, 2 * n)) if linear else -1
-    at_z = pool.add(part(b.shape, (vectors - 1) * n)) if precond is not None else -1
+    at_t = pool.add(part(b.shape, at + n)) if linear else -1
+    at_z = pool.add(part(b.shape, ends)) if precond is not None else -1
     hz = hu = fresh = -1
     if balance.wanted:
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
     N = Program(normal, pool)
-    splits, steps, programs, duals = [], [], [], []
-    if away and not linear and not any(wholes):
+    splits, steps, pairs, duals = [], [], [], []
+    if not (balance.wanted and linear):  # or G x waits there for its residual
         pool.spare = room
-    each = zip(G, priors, shapes, sizes, wholes, strict=True)
-    for j, (g, p, shape, size, whole) in enumerate(each):
-        at = pool.add(part(whole)) if whole else -1
-        step = ProxStep(p, shape, pool, iters + 1, x0 is None, at)
-        steps.append(step)
-        programs.append(None if g is None else [Program(o, pool) for o in (g, g.H)])
-        z, u = (pool.add(_room(b, device, shape, (k, j) in away)) for k in "zu")
+    for j, (g, p) in enumerate(zip(G, priors, strict=True)):
+        shape, size, whole = shapes[j], sizes[j], wholes[j]
+        c = pool.add(part(whole)) if whole else -1
+        steps.append(ProxStep(p, shape, pool, iters + 1, x0 is None, c))
+        pairs.append([Program(o, pool) for o in (g, g.H)] if programs[j] else None)
+        z = pool.add(_room(b, device, shape, ("z", j) in away))
+        if single[j]:
+            splits.append(Split(None, None, None, size, z, -1, -1, 0))
+            duals.append(z)
+            if g is not None:
+                own = grid(b.shape, g.axes)
+                splits[-1].grid = ctypes.pointer(own)
+                splits[-1].kept, splits[-1].each = CG_P, each[j]
+            continue
+        u = pool.add(_room(b, device, shape, ("u", j) in away))
         duals.append(u)
         # G x: apart where there is room, so that one pass does the rest.
         v = pool.add(part(shape)) if g is not None and size <= len(room) else -1
         splits.append(Split(None, None, None, size, z, u, v, 0))
-    terms = [Program(g.N, pool) for g in G if g is not None]
+    terms = [Program(t, pool) for t in terms]
     inverse = None if precond is None else Program(precond.op, pool)
     # Every array is known now: the C views can be made.
     kept = []
-    for s, step, pair in zip(splits, steps, programs, strict=True):
+    for s, step, pair in zip(splits, steps, pairs, strict=True):
         s.prox = ctypes.pointer(step.struct())
         if pair is not None:
             kept += [q.struct() for q in pair]
@@ -916,8 +985,13 @@ def admm(
     images = (_Program * len(terms))(*[t.struct() for t in terms])
     if inverse is not None:
         inverse = ctypes.pointer(inverse.struct())
+    system = System(
+        ctypes.pointer(c), images, len(terms), 0.0, 0.0, at_t, at_z, inverse
+    )
+    if near is not None:
+        system.grid = ctypes.pointer(near)
     run = Admm(
-        System(ctypes.pointer(c), images, len(terms), 0.0, 0.0, at_t, at_z, inverse),
+        system,
         (Split * len(splits))(*splits),
         _hooks(pool, steps, monitor, precond),
         *(len(splits), n, iters),
@@ -935,7 +1009,33 @@ def admm(
     return x, [pool.buffers[u] for u in duals], run.rho
 
 
-def movable(priors, G, balance, x0, precond) -> tuple[list, list[int]]:
+def _apiece(prior) -> bool:
+    """Whether each direction of a total variation is shrunk on its own."""
+    from . import priors as P
+
+    return type(prior) is P.TotalVariation and not prior.isotropic
+
+
+def one_array(prior, g, balance, like: torch.Tensor) -> bool:
+    """Whether ADMM holds one array for this prior instead of two: see ``Split``
+    in runtime/solvers.h.  Its proximal step then takes a few operations an
+    entry, on the image or on finite differences of it; and the residuals,
+    which need both apart, are not wanted."""
+    from . import priors as P
+
+    if balance is not None and balance.wanted:
+        return False
+    if g is None:
+        if type(prior) is P.L1:
+            return layout(like.shape, prior.joint_axes) is not None
+        return type(prior) in (P.L2, P.NonNegative)
+    if type(prior) is not P.TotalVariation or type(g) is not Gradient:
+        return False
+    joint = prior._joint(len(g.oshape))
+    return grid(like.shape, g.axes) is not None and layout(g.oshape, joint) is not None
+
+
+def movable(priors, G, balance, x0, precond, like) -> tuple[list, list[int]]:
     """The arrays of ADMM that only its own passes touch, least used first,
     and their sizes as a multiple of the image (None: that of ``G x``).
 
@@ -946,11 +1046,18 @@ def movable(priors, G, balance, x0, precond) -> tuple[list, list[int]]:
 
     if balance.wanted:  # G^H u and G^H z are taken of all of them
         return [], []
-    found = [("u", j) for j, g in enumerate(G) if g is None or x0 is None]
-    for j, (g, p) in enumerate(zip(G, priors, strict=True)):
-        if g is None and not isinstance(p, P.LocallyLowRank | P.Wavelet):
+    each = list(enumerate(zip(G, priors, strict=True)))
+    single = {j for j, (g, p) in each if one_array(p, g, balance, like)}
+    found = [
+        ("u", j)
+        for j, g in enumerate(G)
+        if j not in single and (g is None or x0 is None)
+    ]
+    for j, (g, p) in each:
+        called = isinstance(p, P.LocallyLowRank | P.Wavelet)
+        if j in single or (g is None and not called):
             found.append(("z", j))
-    if all(g is None for g in G):
+    if all(g is None or j in single for j, g in enumerate(G)):
         found.append("x")
     if precond is None:
         found.append("r")

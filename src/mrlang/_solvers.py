@@ -548,8 +548,11 @@ def admm(
     tolerance than this one then stalls: after 40 iterations a 48-spoke radial
     image was 2 % from the solution with 1e-4, 0.06 % with 1e-5), then updates
     each ``z_j`` by its prox and the scaled dual ``u_j``.  ``A.N`` and
-    ``G_j.N`` are compiled kernels; an identity costs none.  Per prior it holds
-    two arrays of the size of ``G_j x``.
+    ``G_j.N`` are compiled kernels; an identity costs none, and the finite
+    differences of total variation are taken inside the solver's own passes.
+    Per prior it holds two arrays of the size of ``G_j x``, and only one,
+    ``z_j + u_j``, for ``L1``, ``L2``, ``NonNegative`` and ``TotalVariation``
+    where no residuals are computed.
     ``iters`` counts these outer iterations; ``maxiter`` of BART
     and bartorch is a budget of conjugate-gradient steps instead.
 
@@ -579,8 +582,8 @@ def admm(
     image under the operator are all the card holds, and their memory is free
     while a prior that is called back runs.  It gets its argument on the card, or
     in host memory if it says so (``ImplicitPrior(from_host=True)``; a
-    ``mr.Denoiser`` does).  Splits behind a transform (total
-    variation), and everything where residuals are computed, stay on the card.
+    ``mr.Denoiser`` does).  Splits behind a transform other than total
+    variation's, and everything where residuals are computed, stay on the card.
 
     The residuals cost one more adjoint ``G_j^H`` per iteration and are only
     computed for ``abstol``, ``reltol`` or ``dynamic_rho``.
@@ -624,12 +627,19 @@ def admm(
         abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
     )
     G = [p.transform(tuple(b.shape)) for p in priors]
-    # x, the residual of the linear system and z and u of every prior; then
-    # what the linear solve and the priors take turns to use.
+    # x, the residual of the linear system, and z and u of every prior or their
+    # sum; then what the linear solve and the priors take turns to use.
     sizes = [b.numel() if g is None else math.prod(g.oshape) for g in G]
-    linear = [n for n, g in zip(sizes, G, strict=True) if g is not None]
+    native = _native.library(b, device) is not None
+    held = [
+        n * (1 if native and _native.one_array(p, g, balance, b) else 2)
+        for n, p, g in zip(sizes, priors, G, strict=True)
+    ]
+    linear = [
+        n for n, m, g in zip(sizes, held, G, strict=True) if g is not None and m != n
+    ]
     unit = max(b.numel(), 1)
-    vectors = 2 + 2 * sum(sizes) / unit + (3 if linear else 2)
+    vectors = 2 + sum(held) / unit + (3 if linear else 2)
     if balance.wanted:  # G^H z and G^H u; and G x, in the shared memory
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
@@ -638,12 +648,12 @@ def admm(
     precond = _precond.bind(precond, G, like)
     inner = {"iters": _inner(cg_iters, precond), "tol": cg_tol, "check": 1}
     how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
-    order, parts = _native.movable(priors, G, balance, x0, precond)
+    order, parts = _native.movable(priors, G, balance, x0, precond, b)
     parts = [
         sizes[k[1]] / unit if n is None else n
         for k, n in zip(order, parts, strict=True)
     ]
-    if _native.library(b, device) is None:
+    if not native:
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
     vectors -= sum(parts[:apart])
