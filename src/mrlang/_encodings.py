@@ -330,14 +330,17 @@ def series_normal(terms, coils: int) -> LinearOperator | None:
         and A.basis is None
         and A.toeplitz in (True, "lines")
         and tuple(A.ishape) == (coils, *spatial)
-        and not any(A._whole_axes())
         for A in transforms
     ):
         return None
+    if all(any(A._whole_axes()) for A in transforms):
+        return None  # stacks: better on a grid that is not doubled there
     functions = kept = None
     for t, A in enumerate(transforms):
         alone = copy.copy(A)
         alone.toeplitz, alone.storage, alone._splits = "lines", None, 0
+        # One spoke along an axis lies on the grid across it.
+        alone._whole_axes = lambda: (False,) * len(spatial)
         factors = alone._toeplitz_made()._factors()
         if [type(f) for f in factors] != [_Adjoint, _Adjoint, Diagonal, FFT, Pad]:
             return None  # a unit at a time
