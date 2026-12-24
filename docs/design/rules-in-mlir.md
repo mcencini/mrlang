@@ -69,7 +69,7 @@ What it still takes, not measured here:
 | coil maps, and a model's Jacobian, into every set or unit | `NormalRules.cpp` (`IntoUnits`, on `mri.units`); `_linop._simplest` puts the operators there | done |
 | samples on the grid as a table or a mask | `Sampled._normal` | pattern, needs `mri.gather` |
 | axes a pattern is alike along: no transform (off), moved to the data | `_without_cancelling_transforms`, `rules.h` `readout`, `_rules.decouple` | patterns that read the labels of each axis |
-| regular undersampling as a fold, short transforms | `_lattice._shortened`, `_pattern` | pattern on `mri.fold`; whether the mask is regular is a fact given to it |
+| regular undersampling as a fold, short transforms | `NormalRules.cpp` (`ShortTransforms`, on `mri.regular`); `_lattice.regular` reads the lattice off the mask, a fact given to it, and `_Regular` makes the tables | done |
 | GRAPPA into the coil maps | `NormalRules.cpp` (`KernelsIntoMaps`, on `mri.kernels`, `mri.merged`); that a mask is the kernels' lattice is a fact given to it, `_grappa._with_kernels` makes the maps | done |
 | normal of items (frames, contrasts) in one coil loop | `NormalRules.cpp` (`SideBySide`, on `mri.batch`); `_beside.py` makes the factors, `_encodings.items_normal` asks | done |
 | segments along the readout in one coil loop, for any chain of transforms, paddings, weights and coils | the same rule; with samples off the grid `SumIntoSamples` makes their weights a basis | done |

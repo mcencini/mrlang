@@ -468,6 +468,52 @@ def MRI_MergedOp : MRI_Op<"merged", [Pure]> {
   }];
 }
 
+def MRI_RegularOp : MRI_Op<"regular", [Pure]> {
+  let summary = "Real weights that are zero but on a lattice, regular undersampling.";
+  let description = [{
+    A pointwise factor that varies along `lines`, and along `other` where that
+    is no negative number: equidistant lines, on each of them equidistant
+    samples.  `shifted`: the samples of the next line start elsewhere, and with
+    `together` a line further on is a whole number of places aside.
+    `other_varies` and `lines_vary` say along which of the two the weights on
+    the lattice are not alike.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$other, I64Attr:$lines,
+                       UnitAttr:$shifted, UnitAttr:$together,
+                       UnitAttr:$other_varies, UnitAttr:$lines_vary);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $weights `along` $other `,` $lines attr-dict `:` type($weights) `as`
+    type($result)
+  }];
+}
+
+def MRI_PlacesOp : MRI_Op<"places", [Pure]> {
+  let summary = "The tables of an `mri.fold` that a lattice leads to.";
+  let description = [{
+    `of` says for which transform: "both" axes, the "lines", the "other"
+    axis after the lines were transformed, or none: the "samples" out of the whole
+    k-space, times their weights.  With `weighted` the root of the weights of
+    each line is in the phases.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, StrAttr:$of,
+                       UnitAttr:$weighted);
+  let results = (outs AnyRankedTensor:$to, AnyRankedTensor:$from,
+                      AnyRankedTensor:$phases);
+  let assemblyFormat = [{
+    $weights $of attr-dict `:` type($weights) `->` type($to) `,` type($from) `,`
+    type($phases)
+  }];
+}
+
+def MRI_HeldOp : MRI_Op<"held", [Pure]> {
+  let summary = "The weights on a lattice, without the zeros between them.";
+  let description = "With `one` they are all the same, and it is that number.";
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$one);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
+}
+
 def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                                MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Extended-phase-graph simulation of a pulse train per voxel.";

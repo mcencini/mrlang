@@ -261,3 +261,44 @@ def test_only_kernels_that_take_slices_apart_pass_their_own_mask():
     assert "mri.merged" in grappa(["Ch", "Gh", "M", "F", "C"], behind)
     assert "mri.merged" not in grappa(["Ch", "Fh", "O", "G", "C"], behind)
     assert "mri.merged" not in grappa(["Ch", "Fh", "M", "G", "C"])
+
+
+def short(factors, lattice, along="-1, 1"):
+    """``Fh``, ``R`` and ``F``: a pattern and the transform around it."""
+    types = ", ".join(["!image"] * len(factors))
+    return simplified(
+        f"""  %F = mri.fft {{axes = array<i64: 0, 1>, centered}} : !image
+  %R = mri.regular %m along {along} {{{lattice}}} : {MASK} as !image
+  %Fh = mri.adjoint %F : !image
+  %a = mri.compose {", ".join("%" + f for f in factors)} : {types}
+{END}""",
+        f", %m: {MASK}",
+    )
+
+
+@pytest.mark.parametrize(
+    "lattice, folds, transforms",
+    [
+        ("together", 1, 0),  # an acceleration alone: the unfolding of SENSE
+        ("together, lines_vary", 1, 1),  # and partial Fourier along the lines
+        ("shifted, lines_vary", 2, 1),  # lines apart by parts of a place
+        ("shifted, other_varies, lines_vary", 2, 2),
+    ],
+)
+def test_places_fold_before_the_transform(lattice, folds, transforms):
+    out = short(["Fh", "R", "F"], lattice, "0, 1")
+    assert out.count("= mri.fold") == folds and "mri.regular" not in out
+    assert out.count("= mri.fft") == transforms
+    assert out.count("= mri.held") == ("shifted, lines_vary" != lattice)
+
+
+@pytest.mark.parametrize("factors", [["R", "F"], ["Fh", "R"]])
+def test_an_encoding_alone_picks_its_samples(factors):
+    out = short(factors, "together, lines_vary")
+    assert out.count("= mri.fold") == 2 and '"samples"' in out
+    # The axis the pattern says nothing about keeps its centered transform.
+    assert out.count("= mri.fft") == 2 and out.count("centered") == 1
+
+
+def test_a_pattern_without_its_transform_stays():
+    assert "mri.regular" in short(["R", "R"], "together")

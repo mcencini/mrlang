@@ -44,8 +44,9 @@ from ._linop import (
     _Adjoint,
     _Compose,
     _tensor_type,
-    adjoint_pair,
+    as_given,
 )
+from ._rewrite import folded
 
 
 class Fold(LinearOperator):
@@ -220,15 +221,14 @@ def _turn(cycles: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     return torch.polar(torch.full_like(angle, scale), angle).to(torch.complex64)
 
 
-class _Short:
-    """The factors of the short transform of one lattice, for
-    the transform ``F`` whose grid is ``axes`` (the other, the lines):
-    neighbours, in either order, or the lines alone."""
+class _Regular:
+    """Weights of ``shape`` on a lattice whose grid is ``axes`` (the other, the
+    lines): neighbours, in either order, or the lines alone.  And the folds its
+    short transforms take."""
 
-    def __init__(self, found: Lattice, F: FFT, axes: tuple[int | None, int]) -> None:
-        self.found, self.shape, self.axes = found, F.oshape, axes
-        #: The axes transformed as they were.
-        self.others = tuple(a for a in F.axes if a not in axes)
+    def __init__(self, found: Lattice, shape, axes: tuple[int | None, int]) -> None:
+        self.found, self.shape, self.axes = found, tuple(shape), axes
+        self._made: dict = {}
         n1, n2 = found.grid
         r1, r2 = (torch.arange(n, dtype=torch.float64) - n // 2 for n in found.grid)
         r1 = r1[:, None]
@@ -276,22 +276,25 @@ class _Short:
             a2,
         )
 
-    def other(self, shape, weights=None) -> Fold:
+    def other(self, weighted: bool = False) -> Fold:
         """The other axis, after the transform along the lines: the phase of
-        where each line starts, and optionally a weight for each line."""
+        where each line starts, and with ``weighted`` the root of the weight all
+        its samples have."""
         f = self.found
         (m1, m2), n1 = f.short, f.grid[0]
         j = torch.arange(m2)
         r1 = self.r[0][:, :1]
         cycles = (f.start + f.step * j - n1 // 2) * r1.double() / n1
         onto = ((r1 % m1).expand(n1, m2), j.expand(n1, m2))
-        fold = self._fold(onto, cycles, f.spacing**-0.5, f.short, shape)
-        if weights is not None:
+        shape = [m2 if a == self.axes[1] else n for a, n in enumerate(self.shape)]
+        fold = self._fold(onto, cycles, f.spacing**-0.5, f.short, tuple(shape))
+        if weighted:
+            weights = f.weights[0].sqrt()
             w = weights if self.axes[0] < self.axes[1] else weights[:, None]
             fold.phases = (fold.phases * w).contiguous()
         return fold
 
-    def picked(self, shape) -> Fold:
+    def samples(self) -> Fold:
         """The samples out of a whole k-space, times the pattern."""
         f = self.found
         onto = torch.full((*f.grid, 2), -1)
@@ -305,33 +308,20 @@ class _Short:
         a1, a2 = self.axes
         phases = phases.to(torch.complex64)
         if a1 is None:
-            return Fold(onto[0, :, 1:], phases[0], (m2,), shape, a2)
+            return Fold(onto[0, :, 1:], phases[0], (m2,), self.shape, a2)
         short = f.short
         if a1 > a2:
             onto, phases, short = onto.transpose(0, 1).flip(-1), phases.T, short[::-1]
-        return Fold(onto.contiguous(), phases.contiguous(), short, shape, min(a1, a2))
+        return Fold(
+            onto.contiguous(), phases.contiguous(), short, self.shape, min(a1, a2)
+        )
 
-    def normal(self) -> list[LinearOperator]:
-        """``F^H W F`` with ``W`` the pattern's weights (not squared here),
-        ``F`` the whole transform."""
-        f, (a1, a2) = self.found, self.axes
-        along1, along2 = f.varies
-        w = f.weights
-        if f.together and (f.step == 0 or not along1):
-            B = self.both()
-            axes = [a for a, v in ((a1, along1), (a2, along2)) if v]
-            if not axes:
-                return _around([B.H, B], w.flatten()[0])
-            G = FFT(B.oshape, sorted(axes), centred=False)
-            return [B.H, G.H, self._middle(B.oshape), G, B]
-        Y = self.lines()
-        Gy = FFT(Y.oshape, a2, centred=False)
-        if not along1:
-            Z = self.other(Y.oshape, w[0].sqrt())
-            return [Y.H, Gy.H, Z.H, Z, Gy, Y]
-        Z = self.other(Y.oshape)
-        Gz = FFT(Z.oshape, a1, centred=False)
-        return [Y.H, Gy.H, Z.H, Gz.H, self._middle(Z.oshape), Gz, Z, Gy, Y]
+    def part(self, of: str, weighted: bool) -> Fold:
+        """A fold by the name the rules have for it, made once."""
+        if (of, weighted) not in self._made:
+            make = getattr(self, of)
+            self._made[of, weighted] = make(True) if weighted else make()
+        return self._made[of, weighted]
 
     def why(self) -> str:
         """The line ``plan()`` adds."""
@@ -342,31 +332,7 @@ class _Short:
             "image that fall on each other are added before the transform"
         )
 
-    def forward(self) -> list[LinearOperator]:
-        """``W F``, onto the whole k-space with zeros between the samples."""
-        f, (a1, a2) = self.found, self.axes
-        if f.together and f.step == 0:
-            B = self.both()
-            axes = [a for a in (a1, a2) if a is not None]
-            some = [FFT(B.oshape, sorted(axes), centred=False), B]
-        else:
-            Y = self.lines()
-            Z = self.other(Y.oshape)
-            some = [
-                FFT(Z.oshape, a1, centred=False),
-                Z,
-                FFT(Y.oshape, a2, centred=False),
-                Y,
-            ]
-        for a in self.others:  # neighbours together, as the kernels are
-            if a - 1 not in self.others:
-                run = [a]
-                while run[-1] + 1 in self.others:
-                    run.append(run[-1] + 1)
-                some.insert(0, FFT(some[0].oshape, run))
-        return [self.picked(self.shape).H, *some]
-
-    def _middle(self, shape) -> Diagonal:
+    def held(self, shape) -> Diagonal:
         """The weights on the short grid, over its axes and those after."""
         a1, a2 = self.axes
         w, first = self.found.weights, a2
@@ -378,13 +344,32 @@ class _Short:
         return Diagonal(w.reshape(*w.shape, *(1,) * behind), shape)
 
 
-def _around(factors: list[LinearOperator], number) -> list[LinearOperator]:
+def _made(found: list) -> list[LinearOperator]:
+    """The operators ``_rewrite.folded`` names; the product is ``found``, with
+    the patterns in place of their numbers."""
     from ._algebra import _Scale
 
-    number = float(number)
-    if number == 1:
-        return factors
-    return [_Scale(number, factors[0].oshape), *factors]
+    out: list[LinearOperator] = []
+    transforms: dict = {}
+    for f in reversed(found):  # a short transform has the size of what it reads
+        if isinstance(f, LinearOperator):
+            out.append(f)
+        elif isinstance(f[0], tuple):
+            axes, centred, adjoint = f
+            key = out[-1].oshape, axes, False, centred
+            F = transforms.setdefault(key, FFT(*key))
+            out.append(F.H if adjoint else F)
+        elif f[1] == "held":
+            regular, _, one = f
+            if not one:
+                out.append(regular.held(out[-1].oshape))
+            elif (number := float(regular.found.weights.flatten()[0])) != 1:
+                out.append(_Scale(number, regular.shape))
+        else:
+            regular, of, weighted, adjoint = f
+            B = regular.part(of, weighted)
+            out.append(B.H if adjoint else B)
+    return out[::-1]
 
 
 # Finding them in a product -------------------------------------------------
@@ -414,7 +399,7 @@ def _pattern(f: LinearOperator) -> tuple[torch.Tensor, tuple[int, ...]] | None:
     return w[at].detach().to("cpu", torch.float32), tuple(axes)
 
 
-def short_of(patterns: list[LinearOperator], F: FFT) -> _Short | None:
+def regular(patterns: list[LinearOperator]) -> _Regular | None:
     """The lattice of the product of pointwise factors, of the readings along
     either axis the one that transforms least."""
     whole, axes = None, None
@@ -422,11 +407,10 @@ def short_of(patterns: list[LinearOperator], F: FFT) -> _Short | None:
         if found is None or (axes is not None and found[1] != axes):
             return None
         whole, axes = found[0] if whole is None else whole * found[0], found[1]
-    if not set(axes) <= set(F.axes) or not F.centered or F._forward is not None:
-        return None
+    shape = patterns[0].oshape
     if len(axes) == 1:
         got = read(whole[None])
-        return None if got is None else _Short(got, F, (None, axes[0]))
+        return None if got is None else _Regular(got, shape, (None, axes[0]))
     if axes[1] != axes[0] + 1:
         return None
     best, least = None, (math.inf,)
@@ -442,7 +426,7 @@ def short_of(patterns: list[LinearOperator], F: FFT) -> _Short | None:
         # Of equals the one whose lines, transformed first, are fewer.
         key = cost, -got.fold, -got.p
         if key < least:
-            best, least = _Short(got, F, at), key
+            best, least = _Regular(got, shape, at), key
     return best
 
 
@@ -480,54 +464,69 @@ def _in_one_pass(normal: list) -> bool:
 
 
 def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
+    """The rule is ShortTransforms in NormalRules.cpp.  Here: which factors are
+    regular patterns, and whether it pays."""
     factors = op._factors()
     if any(getattr(f, "_native", False) for f in factors):
         return None  # runs in steps: each kernel among them is asked again
-    for found in (*_normals(factors), *_products(factors)):
-        i, j, patterns, F, turned = found
-        short = short_of(patterns, F)
-        if short is None:
-            continue
-        some = short.forward() if j - i == 2 else short.normal()
+    runs = _runs(factors)
+    while any(isinstance(f, _Regular) for f, _ in runs):
+        found = folded([f for f, _ in runs])
+        if found is None:
+            return None
+        sites = [f for f in found if type(f) is tuple and isinstance(f[0], _Regular)]
+        used = list({id(f[0]): f[0] for f in sites}.values())
+        where = {id(f): of[0] for f, of in runs if isinstance(f, _Regular)}
+        some = _made(found)
         # The tables where the pattern is.
-        plain = patterns[0].op if isinstance(patterns[0], _Adjoint) else patterns[0]
-        there = plain.weights.device
+        there = as_given(_plainly(where[id(used[0])])).device
+        kept = {id(f) for f in factors}
         if there.type != "cpu":
-            some = _together(some, there)
-        if turned:
-            some = [f.H for f in reversed(some)]
-        made = _Compose([*factors[:i], *some, *factors[j:]])
+            new = iter(_together([f for f in some if id(f) not in kept], there))
+            some = [f if id(f) in kept else next(new) for f in some]
+        made = _Compose(some)
         # Without its kernel it would run in pieces, a bank of coil images
         # between them.
         plain, lines = _runtime.has_kernel(made, device)
         if not (_runtime.jit_enabled() or plain):
             return None
-        one_pass = lines and _in_one_pass(some)
-        if not _cost.shortened(device, short.found.together, one_pass):
-            continue
-        made._short_why = short.why()
-        return made
+        one_pass = lines and _in_one_pass([f for f in some if id(f) not in kept])
+        dear = [
+            r for r in used if not _cost.shortened(device, r.found.together, one_pass)
+        ]
+        if not dear:
+            made._short_why = used[0].why()
+            return made
+        again: list = []
+        for f, of in runs:
+            stays = any(f is r for r in dear)
+            again += [(g, [g]) for g in of] if stays else [(f, of)]
+        runs = again
     return None
 
 
-def _normals(factors: list):
-    """``F.H @ patterns @ F``: where it starts and ends, the patterns and ``F``,
-    and that it is not read the other way round."""
-    for j, F in enumerate(factors):
-        i = j - 1
-        while i >= 0 and _pattern(factors[i]) is not None:
-            i -= 1
-        if type(F) is FFT and 0 <= i < j - 1 and adjoint_pair(factors[i], F):
-            yield i, j + 1, factors[i + 1 : j], F, False
+def _plainly(f: LinearOperator) -> LinearOperator:
+    return f.op if isinstance(f, _Adjoint) else f
 
 
-def _products(factors: list):
-    """``pattern @ F``, or its adjoint, in the same words."""
-    for i, (a, b) in enumerate(zip(factors, factors[1:], strict=False)):
-        if type(b) is FFT and _pattern(a) is not None:
-            yield i, i + 2, [a], b, False
-        elif isinstance(a, _Adjoint) and type(a.op) is FFT and _pattern(b) is not None:
-            yield i, i + 2, [b], a.op, True
+def _runs(factors: list) -> list[tuple]:
+    """The factors with each run of patterns that together lie on a lattice as
+    one, beside the factors it is."""
+    out: list[tuple] = []
+    beside = {type(_plainly(f)) is FFT for f in factors}
+    i = 0
+    while i < len(factors):
+        j = i
+        while True in beside and j < len(factors) and _pattern(factors[j]) is not None:
+            j += 1
+        found = regular(factors[i:j]) if j > i else None
+        if found is None:
+            j = i + 1
+            out.append((factors[i], factors[i:j]))
+        else:
+            out.append((found, factors[i:j]))
+        i = j
+    return out
 
 
 def forms(C: LinearOperator, ndim: int) -> list[LinearOperator]:
@@ -541,10 +540,10 @@ def forms(C: LinearOperator, ndim: int) -> list[LinearOperator]:
 
     def add(pattern, axes, both_ways=False):
         for w, at in ((pattern, axes), (pattern.T, axes[::-1]))[: 1 + both_ways]:
-            short = _Short(read(w), F, at)
-            made.append([C.H, *short.normal(), C])
-            made.append([*short.forward(), C])
-            made.append([C.H, *(f.H for f in reversed(short.forward()))])
+            short = _Regular(read(w), F.oshape, at)
+            made.append([C.H, *_made(folded([F.H, short, F])), C])
+            made.append([*_made(folded([short, F])), C])
+            made.append([C.H, *_made(folded([F.H, short]))])
 
     for a in range(rank - ndim, rank):
         n = C.oshape[a]

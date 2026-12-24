@@ -26,6 +26,9 @@
 // kernels in k-space (GRAPPA) the number of theirs, and in place of `axis` the
 // name of the weights that are their lattice.
 //
+// Weights on a lattice have the axis of the lines in place of `axis` and the
+// other one, or a negative number, as an integer after it.
+//
 // Terms side by side come one after the other, a factor of kind Term before
 // each.
 //
@@ -51,6 +54,11 @@
 // what the number belongs to.
 // 13: the coil maps and the kernels at these places as new maps; the
 // next line has the place of the transform between them.
+// Of a regular pattern: 14, its place, and which fold (0 both axes, 1 the lines,
+// 2 the other axis, 3 the samples) in the bits from 2 on, above whether it is the
+// adjoint (1) and has the weights in it (2); 15, the weights on the lattice of the
+// pattern at this place, and whether they are one number.  A transform that was
+// made has its axes in the bits above the one for the adjoint.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -61,6 +69,8 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+
+#include "llvm/ADT/StringSwitch.h"
 
 #include <cstring>
 #include <mutex>
@@ -84,6 +94,7 @@ enum Kind : int64_t {
   Open = 12, // a sum inside the sum: its terms follow, up to
   Close = 13,
   Kernels = 14, // GRAPPA
+  Regular = 15, // weights on a lattice
 };
 enum Asked : int64_t {
   Normal = 1,
@@ -108,6 +119,10 @@ enum Flag : int64_t {
   Apart = 4096,     // Open: blocks, not added to each other
   Wrap = 8192,      // Kernels: they run over the edges of k-space
   Slices = 16384,   // Kernels: they take slices apart
+  Shifted = 1,      // Regular: as in the dialect
+  Together = 2,
+  OtherVaries = 4,
+  LinesVary = 8,
 };
 enum Made : int64_t {
   Given = 0,
@@ -124,6 +139,8 @@ enum Made : int64_t {
   Nothing = 11,
   Terms = 12,
   Merged = 13,
+  Folded = 14,
+  Held = 15,
 };
 
 struct Rewriter {
@@ -228,8 +245,21 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   } else if (auto phase = dyn_cast<PhaseOp>(plain)) {
     return say(Phase, phase.getAxis(), adjoint);
   } else if (auto fft = dyn_cast<FFTOp>(plain)) {
-    if (!fft->hasAttr("id"))
-      return say(Fourier, fft.getCentered(), adjoint);
+    if (!fft->hasAttr("id")) {
+      int64_t axes = 0;
+      for (int64_t axis : fft.getAxes())
+        axes |= int64_t(1) << axis;
+      return say(Fourier, fft.getCentered(), adjoint | axes << 1);
+    }
+  } else if (auto fold = dyn_cast<FoldOp>(plain)) {
+    auto places = fold.getTo().getDefiningOp<PlacesOp>();
+    const int64_t of = llvm::StringSwitch<int64_t>(places.getOf())
+                           .Case("both", 0)
+                           .Case("lines", 1)
+                           .Case("other", 2)
+                           .Default(3);
+    return say(Folded, placeOf(fold.getLoc()),
+               adjoint | places.getWeighted() << 1 | of << 2);
   } else if (auto scale = dyn_cast<ScaleOp>(plain)) {
     return say(Number, bits(scale.getRe()), bits(scale.getIm()));
   } else if (auto m = dyn_cast<MultiplyOp>(plain)) {
@@ -237,6 +267,8 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
       return say(Energy, from(energy.getWeights()), 0);
     if (m.getWeights().getDefiningOp<TransferOp>())
       return say(Weights, 0, 0);
+    if (auto held = m.getWeights().getDefiningOp<HeldOp>())
+      return say(Held, placeOf(m.getLoc()), held.getOne());
   } else if (auto m = dyn_cast<MixOp>(plain)) {
     if (auto gram = m.getWeights().getDefiningOp<GramOp>())
       return say(Gram, from(gram.getMask()), from(gram.getBasis()));
@@ -391,6 +423,12 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                               bool(flags & Wrap), bool(flags & Slices));
       break;
     }
+    case Regular:
+      f = b.create<RegularOp>(loc, type, weight(), in[8], in[7],
+                              bool(flags & Shifted), bool(flags & Together),
+                              bool(flags & OtherVaries),
+                              bool(flags & LinesVary));
+      break;
     case Units: {
       Value body = b.create<OpaqueOp>(loc, type, name, false, false, false);
       f = b.create<UnitsOp>(loc, type, body, ArrayRef<int64_t>(),

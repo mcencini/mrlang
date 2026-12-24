@@ -40,6 +40,10 @@ GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
 EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
+REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
+FOLDED, HELD = 14, 15
+#: Which fold of a lattice, as FOLDED says it.
+FOLDS = "both", "lines", "other", "samples"
 #: Of a factor of terms side by side: each term has its own, it reads what all
 #: terms read, it adds them up.
 OWN, REPEATS, ADDS = 1, 2, 4
@@ -110,7 +114,7 @@ def _described(
     names = list(map(_Names(), factors))
     if not any(a[0] == b[0] for a, b in itertools.pairwise(names)):
         rules = (
-            isinstance(f, (_Scale, Zero))
+            isinstance(f, _Scale | Zero)
             or getattr(f, "_sets", False)
             or hasattr(f, "_merged")
             for f in factors
@@ -357,3 +361,39 @@ def added(
         for i in range(4, len(room), 2 * ANSWER)
     ]
     return found, blocks
+
+
+def folded(factors: Sequence) -> list | None:
+    """The product with short transforms: ``factors`` are operators, or what is
+    known of a regular pattern (``_lattice._Regular``).  An entry is an operator
+    that was given, ``(pattern, "both", weighted, adjoint)`` for one of its
+    folds, ``(pattern, "held", one)`` for its weights, or ``(axes,
+    centred, adjoint)`` for a transform.  None where no pattern
+    stands beside its transform.
+    """
+    names, words = _Names(), []
+    for i, f in enumerate(factors):
+        if isinstance(f, LinearOperator):
+            known = type(_plain(f)[0]) is FFT
+            words += _factor(f, names(f), known=known)
+            continue
+        other, lines = f.axes
+        (along, across), flags = f.found.varies, SHIFTED * (f.found.step != 0)
+        flags |= TOGETHER * f.found.together
+        flags |= OTHER_VARIES * along | LINES_VARY * across
+        rank, at = len(f.shape), -1 if other is None else other
+        words += [REGULAR, 0, len(factors) + i, flags, rank, rank, 2, lines, at, 0]
+    room = _answer((len(factors), 0, *words))
+    out: list = []
+    for i in range(1, len(room), ANSWER):
+        what, a, b = room[i : i + ANSWER]
+        if what == FOLDED:
+            out.append((factors[a], FOLDS[b >> 2], bool(b & 2), bool(b & 1)))
+        elif what == HELD:
+            out.append((factors[a], "held", bool(b)))
+        elif what == FOURIER:
+            axes = tuple(k for k in range(64) if b >> k + 1 & 1)
+            out.append((axes, bool(a), bool(b & 1)))
+        else:
+            out.append(factors[a])
+    return out if any(type(f) is tuple for f in out) else None
