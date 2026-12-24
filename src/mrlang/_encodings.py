@@ -439,12 +439,13 @@ def series_normal(terms, coils: int, together: int | None = None):
         functions[t] = weights
         del weights, one
     grid, axes = F.ishape[1:], tuple(range(2, 2 + len(F.ishape[1:])))
+    half = torch.bfloat16 if functions.dtype == torch.bfloat16 else None
     spatial, normals = bare(terms[0][1]).spatial, []
     for part in functions.split(together or count):
         full = (coils, len(part), *grid)
         Z = Pad((coils, len(part), *spatial), full, corner=True)
         G = FFT(full, axes=axes, centred=F.centered)
-        normals.append(Z.H @ G.H @ Diagonal(part, full, storage=kept) @ G @ Z)
+        normals.append(Z.H @ G.H @ Diagonal(part, full, storage=half) @ G @ Z)
     return normals[0] if together is None else normals
 
 

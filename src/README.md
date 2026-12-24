@@ -306,6 +306,20 @@ maps with any model's parameters. Together, single-shot T1 mapping as BART's
 The steps then take one image at a time (all coils of it), so the images of
 every coil are never held together.
 
+The unknown coils are a small block of k-space each, packed into the
+last `G.pages` images of `x` (so a `prior` and a `ridge` name `G.maps +
+G.pages` of them); `G.kernels(x)` gives the blocks and `G.split(x)` the maps.
+
+Coil maps from the data alone are `nlinv`, made of these same parts. It is a
+tool, not a part of the core: nothing in `mrlang` imports `mrlang.tools`.
+
+    from mrlang import tools
+    fit = tools.nlinv(y, (n, n, n), traj)      # the k-space centre, in seconds
+    A = mr.Sense(fit.coils(), traj=traj)       # keeps the blocks, not maps
+
+`fit.coils()` is a `CoilKernels`: 32 coils are a few hundred kilobytes, and
+each map is made where it is used, divided by the coils' root sum of squares.
+
 A temporal subspace is another problem, and only ever yours to choose: no
 model, solver or compiled kernel adds one or lowers its rank. To solve in one,
 give the same `basis=B` to the model and to the encoding:

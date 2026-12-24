@@ -1370,7 +1370,7 @@ def gauss_newton(
         _PREPARE(prepare) if precond is not None else _PREPARE(),
         _MONITOR(watch) if monitor else _MONITOR(),
         None,
-        *(x.numel(), b.numel(), len(weights), cg["iters"], 5),
+        *(x.numel(), b.numel(), len(weights), cg["iters"], cg.get("check", 5)),
         _doubles(weights),
         *(cg["tol"], damping, energy),
         *(at_x, at_c, held, at_s, at_n, at_b, at_z, 0),

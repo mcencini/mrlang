@@ -28,6 +28,10 @@ using namespace mrlang_solvers;
 namespace {
 
 constexpr int64_t PART = 1 << 13; // entries
+/// Entries summed in single precision before they go to a double.  Over a whole
+/// PART the scalars of conjugate gradients were 1e-6 off, which a badly
+/// conditioned system (unknown coils on a full 3-D grid) turned into 20 % of x.
+constexpr int64_t EXACT = 1 << 8;
 constexpr int64_t RUN = 512;      // groups shrunk at a time
 
 struct Cpu : Passes<Cpu> {
@@ -107,8 +111,9 @@ struct Cpu : Passes<Cpu> {
     q.part = [pass](const mrlang_sweep::Piece &q, int axis, int64_t lo, int64_t hi, double *sums) {
       mrlang_sweep::runs_of(q.shape, q.rank, axis, lo, hi, [&](int64_t first, int64_t count) {
         const P mine = pass;
-        for (int64_t from = first; from < first + count; from += PART) {
-          const int64_t end = std::min(first + count, from + PART);
+        constexpr int64_t STEP = P::Out > 0 ? EXACT : PART;
+        for (int64_t from = first; from < first + count; from += STEP) {
+          const int64_t end = std::min(first + count, from + STEP);
           real s[P::Out + 1] = {};
 #pragma omp simd reduction(+ : s)
           for (int64_t i = from; i < end; ++i)
@@ -126,7 +131,7 @@ struct Cpu : Passes<Cpu> {
     sweep.add(std::move(q));
   }
 
-  /// Sums are in the precision of the arrays within a part, in double over the parts.
+  /// Sums are in the precision of the arrays within a run, in double over the runs.
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
     if (collecting) {
@@ -148,12 +153,16 @@ struct Cpu : Passes<Cpu> {
     for (int64_t k = 0; k < parts; ++k) {
       const P mine = pass; // what the compiler can keep in registers
       const int64_t end = std::min(n, (k + 1) * PART);
-      real s[P::Out + 1] = {};
+      constexpr int64_t STEP = P::Out > 0 ? EXACT : PART;
+      for (int64_t from = k * PART; from < end; from += STEP) {
+        const int64_t to = std::min(end, from + STEP);
+        real s[P::Out + 1] = {};
 #pragma omp simd reduction(+ : s)
-      for (int64_t i = k * PART; i < end; ++i)
-        mine(i, s);
-      for (int o = 0; o < P::Out; ++o)
-        total[o] += s[o];
+        for (int64_t i = from; i < to; ++i)
+          mine(i, s);
+        for (int o = 0; o < P::Out; ++o)
+          total[o] += s[o];
+      }
     }
     for (int o = 0; o < P::Out; ++o)
       slots[out[o]] = total[o] + (add ? slots[out[o]] : 0.0);
@@ -693,7 +702,7 @@ struct Cpu : Passes<Cpu> {
     for (int64_t i = lo, end; i < hi; i = end) {
       const int64_t place = i % row, at = place / inner;
       const bool edge = at == 0 || at == last - 1;
-      end = std::min(hi, i - place + (edge ? at + 1 : last - 1) * inner);
+      end = std::min({hi, i + EXACT, i - place + (edge ? at + 1 : last - 1) * inner});
       Near<D> beside;
       for (int k = 0; k < D; ++k)
         beside.set(k, i / grid.stride[k] % grid.size[k], grid.size[k], grid.stride[k]);
