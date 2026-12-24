@@ -273,6 +273,12 @@ def lines(op) -> list[Pass]:
 BATCH = 1 << 22
 
 
+#: What a card moves for a number read alone: 64 bytes, eight numbers.  A plan
+#: over planes jumps from line to line in the image (A40, 192^3, rank 4, 8
+#: coils: 211 ms, where the whole transform took 76).
+ACROSS = 8
+
+
 def _batches(op) -> tuple[int, int, int, int, float]:
     """How ``callbacks.cuh`` goes over an operator: the points of an image, the
     images there are, those in a batch, the coefficients a matrix mixes, and
@@ -327,6 +333,9 @@ def callbacks(op) -> list[Pass]:
         else:
             _, ins, outs, beside, _, products = s
             v = max(math.prod(ins), math.prod(outs))
+            if alone and products <= v:
+                # The image and the maps are read across their lines.
+                beside = ACROSS * beside + (ACROSS - 1) * COMPLEX * v
             # A matrix reads and writes what the transforms have left there.
             own = 4 * COMPLEX * v * kept if products > v else 0.0
             found.append(
