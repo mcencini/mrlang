@@ -20,14 +20,16 @@ from ._linop import (
     LinearOperator,
     Mix,
     Pad,
-    Resize,
     Sampling,
     _Adjoint,
+    _product,
+    as_given,
     bare,
 )
 from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._sampled import Sampled
+from ._shape import Permute
 
 
 def Sense(  # noqa: N802
@@ -226,8 +228,11 @@ def Sense(  # noqa: N802
                 "and 2-D transforms"
             )
             return T @ C
-        nufft.pop("stack", None)
-        return NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
+        kept = nufft.pop("stack", True)
+        E = NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
+        if kept and basis is not None:
+            E._make_normal = _stacked(traj, weights, basis, C, nufft)
+        return E
     if positions is not None:
         if mask is not None or nufft:
             raise ValueError("positions take weights, not a mask or NUFFT options")
@@ -325,85 +330,37 @@ def items_normal(normals, coils, spatial, maps=None, storage=None):
     src/bartorch/linop/_sense.py and ``slab_normal`` in src/csrc/ops/sense.c).
     """
     from ._algebra import total
-    from ._nufft import _Ramp
+    from ._beside import factors_beside
 
     count = len(normals)
-    zero_filled = _side_by_side(normals, (coils, count), maps, storage)
-    if zero_filled is not None:
-        return zero_filled
-    first = getattr(normals[0], "terms", None)
-    if first is None or not getattr(normals[0], "_sets", False):
-        return None
     if type(normals[0]).__name__ == "_SetWalk":
         return None  # streamed from the host a set at a time: item by item
-    shape = (coils, count, *spatial)
-    axes = tuple(range(2, 2 + len(spatial)))
-    names = [[type(f).__name__ for f in t._factors()] for _, t in first]
-    terms = []
-    for s, (scale, term) in enumerate(first):
-        factors = []
-        ramps: dict = {}
-        for place, f in enumerate(term._factors()):
-            adjoint = type(f).__name__ == "_Adjoint"
-            base = f.op if adjoint else f
-            if type(base) is FFT:
-                new = FFT(shape, axes=axes, centred=base.centered)
-            elif type(base) is _Ramp:
-                # One operator for a ramp and its adjoint: one argument.
-                if id(base.weights) not in ramps:
-                    ramps[id(base.weights)] = _Ramp(base.weights, shape)
-                new = ramps[id(base.weights)]
-            elif type(base) is Diagonal and not adjoint:
-                parts = []
-                for N in normals:
-                    theirs = getattr(N, "terms", None)
-                    if theirs is None or len(theirs) != len(first):
-                        return None
-                    mine = theirs[s][1]._factors()
-                    if [type(g).__name__ for g in mine] != names[s]:
-                        return None
-                    parts.append(mine[place].weights)
-                kept = parts[0].dtype if parts[0].dtype == torch.bfloat16 else None
-                new = Diagonal(torch.stack(parts), shape, storage=kept)
-            else:
-                return None
-            factors.append(new.H if adjoint else new)
-        op = factors[0]
-        for f in factors[1:]:
-            op = op @ f
-        terms.append((scale, op))
-    if maps is None:
-        return total(terms)
-    C = _coils.coils_of(maps, (count, *spatial), storage=storage)
-    return total([(a, C.H @ op @ C) for a, op in terms])
-
-
-def _side_by_side(normals, lead, maps, storage) -> LinearOperator | None:
-    """``items_normal`` where each of them is one convolution on the same
-    zero-filled grid; else None."""
-    functions = []
-    for N in normals:
-        factors = N._factors()
-        if [type(f) for f in factors] != [_Adjoint, _Adjoint, Diagonal, FFT, Pad]:
-            return None
-        functions.append(factors[2].weights)
-    (*_, F, Z), one = factors, functions[0]
-    if not Z.corner:
-        return None  # the doubled grid of a card, item by item
-    if any(f.shape != one.shape or f.dtype != one.dtype for f in functions):
+    sets = [
+        N.terms if getattr(N, "_sets", False) and hasattr(N, "terms") else [(1.0, N)]
+        for N in normals
+    ]
+    if any(len(s) != len(sets[0]) for s in sets):
         return None
-    ndim = one.dim()
-    kept = one.dtype if one.dtype == torch.bfloat16 else None
-    grid = (*lead, *one.shape)
-    middle = Diagonal(torch.stack(functions), grid, storage=kept)
-    middle._why = f"{len(normals)} items, each with its function, side by side"
-    Z = Pad((*lead, *Z.ishape[-ndim:]), grid, corner=True)
-    F = FFT(grid, axes=tuple(range(len(lead), len(grid))), centred=F.centered)
-    N = Z.H @ F.H @ middle @ F @ Z
-    if maps is None:
-        return N
-    C = _coils.coils_of(maps, N.ishape[1:], storage=storage)
-    return C.H @ N @ C
+    C = None
+    if maps is not None:
+        C = _coils.coils_of(maps, (count, *spatial), storage=storage)
+    terms = []
+    for one in zip(*sets, strict=True):
+        each = [t._factors() for _, t in one]
+        # A convolution on the zero-filled grid, or frequency sets.  Units of
+        # one, and the doubled grid of a card, go item by item.
+        pads = [f.corner for f in each[0] if type(f) is Pad]
+        if pads != ([True] if len(sets[0]) == 1 else []):
+            return None
+        factors = factors_beside(each, len(spatial))
+        if factors is None:
+            return None
+        for f in factors:
+            if type(f) is Diagonal and len(sets[0]) == 1:
+                f._why = f"{count} items, each with its function, side by side"
+        op = _product(factors)
+        terms.append((one[0][0], op if C is None else C.H @ op @ C))
+    return total(terms)
 
 
 def _zero_filled_items(terms, coils: int):
@@ -664,6 +621,62 @@ def _over_axes(
 _ON_GRID = 1e-4
 
 
+def _stacked(traj, weights, basis, C, nufft):
+    """What makes the normal operator of a full stack whose frames have a basis
+    (radial or spiral shots that turn from frame to frame, all of kz in each):
+    the transform along kz cancels, so the coefficients of every slice go through
+    one 2-D function, a matrix across them.  None from what is no such stack,
+    where the volume keeps its function.
+
+    The slices lie in front of the coefficients there, which is the order
+    ``_places.py`` solves them in, a few at a time."""
+    from . import _layout, _runtime
+
+    def normal():
+        whole = nufft.get("toeplitz", True) is True and len(C.ishape) == 4
+        if not whole or type(C) is not Coils or basis.dim() != 2 or traj.dim() != 4:
+            return None
+        given = None if weights is None else weights.expand(traj.shape[:-1])
+        planes = []
+        for f in range(traj.shape[0]):
+            w = None if given is None else given[f]
+            planes.append(_stack(traj[f], w, C.ishape[1:]))
+            if planes[-1] is None:
+                return None
+        plane = torch.stack([p for p, _ in planes])
+        w = None if given is None else torch.stack([w for _, w in planes])
+        coils, coefficients, slices, *flat = C.oshape
+        how = {**nufft, "toeplitz": "lines"}
+        shape = (coils, coefficients, *flat)
+        N = NUFFT(plane, shape, weights=w, basis=basis, **how).N
+        parts = N._factors()
+        if [type(f) for f in parts] != [_Adjoint, _Adjoint, Mix, FFT, Pad]:
+            return None
+        K, F, Z = parts[2:]
+        order = (1, 0, 2, 3)
+        maps = C.weights.permute(0, 2, 1, *range(3, C.weights.dim()))
+        found = _layout.Flat(
+            *(coils, order, maps, C.pairs, K.weights),
+            *((F.centered, Z.corner), C.ishape),
+        )
+        made = found.around(maps.contiguous(), K.weights)
+        if not _runtime.line_kernel(made, plane.device):
+            return None
+        there = Permute(C.ishape, order)
+        N = there.H @ made @ there
+        N._apart = found
+        for f in N._factors():
+            if type(f) is Mix:
+                f._why = (
+                    f"a stack: {slices} positions along z with the same in-plane "
+                    "samples, so one 2-D function shared by the slices and 2-D "
+                    "transforms"
+                )
+        return N
+
+    return normal
+
+
 def _stack(traj, weights, spatial):
     """The in-plane trajectory and weights of a full stack, or None.
 
@@ -723,6 +736,55 @@ SEGMENTS_FROM = (0.9, 0.2)
 SEGMENTS_TOGETHER = 1 << 20
 
 
+def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
+    """``Segmented`` as one operator: the images times ``c`` are a stack
+    through one coil loop and one transform (or two, with a wave), and ``b``
+    adds them at every sample.  Which factors the segments share, and where
+    ``b`` goes, is the compiler's to say (``_beside``)."""
+    from . import _apply
+    from ._beside import factors_beside
+    from ._shape import Reshape
+
+    count, ndim, chain = int(b.shape[0]), len(encoding.ishape), encoding._factors()
+    samples = next((f for f in chain if isinstance(f, NUFFT)), None)
+    if form == "auto":
+        if samples is not None:
+            least = SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * count
+            if math.prod(samples.samples) < least * math.prod(encoding.ishape):
+                return None
+        else:
+            largest = max(math.prod(f.oshape) for f in chain)
+            if 8 * count * largest > SEGMENTS_TOGETHER:
+                return None
+    device = (samples.traj if samples is not None else as_given(chain[-1])).device
+    b, c = b.to(device), c.to(device)
+    try:
+        ends = Diagonal(b[0], encoding.oshape), Diagonal(c[0], encoding.ishape)
+    except ValueError:
+        return None  # the chains say what does not fit
+    # The rule asks what kind of factor each is, so the first segment's ends
+    # stand for all; the arrays themselves are taken whole.
+    others = [Diagonal(b[-1], encoding.oshape), Diagonal(c[-1], encoding.ishape)]
+    terms = [[ends[0], *chain, ends[1]]]
+    terms += [[others[0], *chain, others[1]]] * (count - 1)
+    factors = factors_beside(terms, ndim, added=b, repeated=c)
+    if factors is None:
+        return None
+    out = _product(factors)
+    if samples is None:
+        # In no more passes than the segments one by one, and each with a kernel.
+        alone = _product([ends[0], *chain, ends[1]])
+        try:
+            passes = _apply.kernels(out, device)
+        except _apply.MissingKernel:
+            return None
+        if passes > count * _apply.kernels(alone, device):
+            return None
+    if out.oshape != encoding.oshape:
+        out = Reshape(encoding.oshape, out.oshape) @ out
+    return out
+
+
 def Segmented(  # noqa: N802
     encoding: LinearOperator,
     b: torch.Tensor,
@@ -755,8 +817,6 @@ def Segmented(  # noqa: N802
     """
     if form not in ("auto", "basis", "chains"):
         raise ValueError('form is "auto", "basis" or "chains"')
-    from ._linop import Diagonal, Multiply, _Compose
-
     b, c = torch.as_tensor(b), torch.as_tensor(c)
     if b.dim() < 2 or c.dim() < 2 or b.shape[0] != c.shape[0]:
         raise ValueError(
@@ -764,133 +824,10 @@ def Segmented(  # noqa: N802
             f"{tuple(b.shape)} and {tuple(c.shape)}"
         )
     count = int(b.shape[0])
-    factors = encoding._factors() if isinstance(encoding, _Compose) else []
-    if (
-        len(factors) == 2
-        and isinstance(factors[0], NUFFT)
-        and isinstance(factors[1], Coils)
-    ):
-        T, C = factors
-        spatial = T.spatial
-        one = tuple(b.shape[1:])
-        if (
-            T.basis is None
-            and not T.adjoint
-            and getattr(T, "_stack_plane", None) is None
-            and tuple(C.ishape) == spatial
-            and len(T.batch) == 1
-            and T.samples[: len(one)] == one
-            and tuple(c.shape[1:]) == spatial
-            and form != "chains"
-            and (
-                form == "basis"
-                or math.prod(T.samples)
-                >= (SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * count) * math.prod(spatial)
-            )
-        ):
-            kept = torch.bfloat16 if C.pairs else None
-            maps = _coils.maps_of(C)
-            weights = (
-                None if T.weights is None else T.weights * math.sqrt(math.prod(spatial))
-            )
-            E = NUFFT(
-                T.traj,
-                (T.batch[0], count, *spatial),
-                weights=weights,
-                toeplitz=T.toeplitz,
-                tolerance=T.tolerance,
-                upsampling=T.upsampling,
-                psf_tolerance=T.psf_tolerance,
-                psf_upsampling=T.psf_upsampling,
-                max_batch=T.max_batch,
-                basis=b.to(T.traj.device),
-                storage=T.storage,
-            ) @ _coils.coils_of(maps.unsqueeze(1), (count, *spatial), storage=kept)
-            return E @ Multiply(c.to(T.traj.device), spatial)
-    # Cartesian: ``Sense(maps, mask=...)`` without a basis.  The image times
-    # each segment's ``c`` is a stack of images through one coil loop and
-    # one transform, and ``b`` adds the segments at every sample: a matrix
-    # of one row there, as the phases of simultaneous slices are added
-    # (``_slices``; bartorch ``_SegmentedSense`` over a Cartesian encoding).
-    kinds = [Coils if isinstance(f, _coils.CoilKernels) else type(f) for f in factors]
-    cartesian = kinds in ([FFT, Coils], [Sampling, FFT, Coils])
-    if cartesian and form != "chains":
-        from ._shape import Reshape
-
-        F, C = factors[-2:]
-        spatial = tuple(C.ishape)
-        axes = tuple(range(1, 1 + len(spatial)))
-        if (
-            tuple(F.axes) == axes
-            and F.centered
-            and not getattr(F, "inverse", False)
-            and _coils.maps_of(C).dim() == len(spatial) + 1
-            and tuple(c.shape[1:]) == spatial
-            and b.dim() <= len(spatial) + 1
-            and (
-                form == "basis"
-                or 8 * C.oshape[0] * count * math.prod(spatial) <= SEGMENTS_TOGETHER
-            )
-        ):
-            kept = torch.bfloat16 if C.pairs else None
-            maps = _coils.maps_of(C)
-            device = maps.device
-            mask = factors[0].weights if len(factors) == 3 else None
-            # ``b`` broadcasts over the samples from their last axes.
-            lift = (1,) * (len(spatial) + 1 - b.dim())
-            row = b.reshape(count, *lift, *b.shape[1:]).to(device)
-            inner = _slices(
-                maps.unsqueeze(1), (count, *spatial), mask, row, storage=kept
-            )
-            out = Reshape(encoding.oshape, inner.oshape)
-            return out @ inner @ Multiply(c.to(device), spatial)
-    kinds = [kind.__name__ for kind in kinds]
-    wave = ["FFT", "Diagonal", "FFT", "Pad", "Coils"]
-    if form != "chains" and kinds in (wave, ["Sampling", *wave]):
-        # A wave encoding (``mr.Wave`` without a basis): the same stack of
-        # segments through its coil loop, both transforms and the
-        # point-spread function, ``b`` adding them at every sample.
-        from ._shape import Reshape
-
-        P, Dp, R, Z, C = factors[-5:]
-        spatial = tuple(C.ishape)
-        over = tuple(Z.oshape[1:])
-        rank = len(over) + 1
-        kept = torch.bfloat16 if C.pairs else None
-        maps = _coils.maps_of(C)
-        if (
-            tuple(R.axes) == (rank - 1,)
-            and tuple(P.axes) == tuple(range(1, rank - 1))
-            and P.centered == R.centered
-            and not getattr(P, "inverse", False)
-            and not getattr(R, "inverse", False)
-            and maps.dim() == len(spatial) + 1
-            and tuple(c.shape[1:]) == spatial
-            and b.dim() <= len(over) + 1
-            and (
-                form == "basis"
-                or 8 * C.oshape[0] * count * math.prod(over) <= SEGMENTS_TOGETHER
-            )
-        ):
-            device = maps.device
-            coils = int(C.oshape[0])
-            Cs = _coils.coils_of(maps.unsqueeze(1), (count, *spatial), storage=kept)
-            full = (coils, count, *over)
-            lift = (1,) * (len(over) + 1 - b.dim())
-            row = _row(b.reshape(count, *lift, *b.shape[1:]).to(device), (count, *over))
-            psf = Dp.weights.reshape(over)
-            inner = (
-                Mix(row, full, axis=1)
-                @ FFT(full, axes=range(2, rank), centred=P.centered)
-                @ Diagonal(psf, full)
-                @ FFT(full, axes=rank, centred=R.centered)
-                @ Resize(full, Cs.oshape)
-                @ Cs
-            )
-            if len(factors) == 6:
-                inner = Sampling(factors[0].weights, inner.oshape) @ inner
-            out = Reshape(encoding.oshape, inner.oshape)
-            return out @ inner @ Multiply(c.to(device), spatial)
+    if form != "chains":
+        together = _segments_together(encoding, b, c, form)
+        if together is not None:
+            return together
     total = None
     for part in range(count):
         term = (

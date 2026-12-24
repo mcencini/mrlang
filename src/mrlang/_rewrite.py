@@ -22,6 +22,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    RealPart,
     _Adjoint,
     _coil_energy,
     _gram,
@@ -30,10 +31,16 @@ from ._linop import (
 from ._runtime import rewrite_library
 
 # As in compiler/lib/Rewriter/Rewriter.cpp.
-WORDS, ANSWER = 10, 3
-OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE = 0, 1, 2, 4, 5
+ANSWER, ROOM = 3, 16
+OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
-GIVEN, NUMBER, ENERGY, GRAM = range(4)
+BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
+UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
+GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
+EACH, ALONG = 9, 10
+#: Of a factor of terms side by side: each term has its own, it reads what all
+#: terms read, it adds them up.
+OWN, REPEATS, ADDS = 1, 2, 4
 
 
 def _bits(value: float) -> int:
@@ -76,6 +83,12 @@ class _Names:
                 self.known[this] = (name, False, flags)
             return self.known[this]
         g, adjoint = _plain(f)
+        if isinstance(g, RealPart) and g.scale is None:  # its own adjoint
+            key = RealPart, g.ishape, g.count
+            return *self.known.setdefault(key, (len(self.known), False)), 0
+        if "_alike" in g.__dict__:  # one operator, made more than once
+            key = g.__dict__["_alike"]
+            return self.known.setdefault(key, (len(self.known),))[0], adjoint, 0
         own = id(g.__dict__)
         name, first = self.known.setdefault(
             id(g.__dict__.get("_pair", g.__dict__)), (len(self.known), own)
@@ -83,38 +96,66 @@ class _Names:
         return name, adjoint != (own != first), 0
 
 
-def _described(factors: Sequence[LinearOperator], normal: bool) -> list[int] | None:
+def _described(
+    factors: Sequence[LinearOperator], normal: bool, closed: Sequence = ()
+) -> list[int] | None:
     """The product as numbers, or None where no rule can apply: each is about
-    an operator beside its adjoint, or about a number.  Most products that are
-    put together have neither."""
+    an operator beside its adjoint, a sum over units, or a number.  Most
+    products that are put together have none.  ``closed``: sums over units that
+    take no coil maps inside."""
     from ._algebra import _Scale
 
     names = list(map(_Names(), factors))
     if not any(a[0] == b[0] for a, b in itertools.pairwise(names)):
-        if not any(isinstance(f, _Scale) for f in factors):
+        rules = (isinstance(f, _Scale) or getattr(f, "_sets", False) for f in factors)
+        if not any(rules):
             return None
-    out = [len(factors), int(normal)]
-    for f, (name, adjoint, flags) in zip(factors, names, strict=True):
-        g, _ = _plain(f)
-        kind, rank, axis, re, im = OPAQUE, 0, 0, 0, 0
-        into, onto = len(f.ishape), len(f.oshape)
-        if adjoint:
-            into, onto = onto, into
-        if isinstance(g, _Scale):
-            z = complex(f.value)
-            kind, adjoint, re, im = SCALE, False, _bits(z.real), _bits(z.imag)
-        elif isinstance(g, FFT):
-            kind = TRANSFORM
-        elif isinstance(g, Multiply):
-            kind, flags = MULTIPLY, PAIRS * g.pairs
-            # Maps may still have to be made (CoilKernels): not asked for.
-            rank = as_given(g).dim() if into == onto else onto
-        elif isinstance(g, Mix):
-            kind, flags, axis = MIX, PACKED * g.packed, g.axis
-            w = as_given(g)
-            rank = w.dim() if isinstance(w, torch.Tensor) else 64
-        out += [kind, int(adjoint), name, flags, into, onto, rank, axis, re, im]
+    out = [len(factors), NORMAL * normal]
+    for f, name in zip(factors, names, strict=True):
+        out += _factor(f, name, closed)
     return out
+
+
+def _factor(
+    f: LinearOperator,
+    names: tuple[int, bool, int],
+    closed: Sequence = (),
+    samples: bool = False,
+) -> list[int]:
+    """A factor as numbers.  ``samples``: say what is a transform of samples."""
+    from . import _nufft
+    from ._algebra import _Scale
+
+    name, adjoint, flags = names
+    g, _ = _plain(f)
+    kind, rank, axis, re, im = OPAQUE, 0, 0, 0, 0
+    into, onto = len(f.ishape), len(f.oshape)
+    if adjoint:
+        into, onto = onto, into
+    if isinstance(g, _Scale):
+        z = complex(f.value)
+        kind, adjoint, re, im = SCALE, False, _bits(z.real), _bits(z.imag)
+    elif isinstance(g, FFT):
+        kind = TRANSFORM
+    elif isinstance(g, Multiply):
+        kind, flags = MULTIPLY, PAIRS * g.pairs
+        # Maps may still have to be made (CoilKernels): not asked for.
+        rank = as_given(g).dim() if into == onto else onto
+    elif isinstance(g, Mix):
+        kind, flags, axis = MIX, PACKED * g.packed, g.axis
+        w = as_given(g)
+        rank = w.dim() if isinstance(w, torch.Tensor) else 64
+    elif isinstance(g, RealPart):
+        kind, flags = REAL, SCALED * (g.scale is not None)
+    elif getattr(g, "_sets", False):
+        state = getattr(g, "state", {})
+        kind, flags = UNITS, MAPS * all(g is not c for c in closed)
+        if state.get("matrix"):
+            flags |= MATRIX | FILLED * (g.around is not None)
+    elif samples and isinstance(g, _nufft.NUFFT):
+        kind, rank = NUFFT, len(g.spatial)
+        flags = UNPLANNED | BASIS * (g.basis is not None)
+    return [kind, int(adjoint), name, flags, into, onto, rank, axis, re, im]
 
 
 @functools.lru_cache(maxsize=4096)
@@ -123,7 +164,7 @@ def _answer(words: tuple[int, ...]) -> list[int]:
     put together again and again: nothing in ``words`` is an array or a size."""
     lib = rewrite_library()
     given = (ctypes.c_int64 * len(words))(*words)
-    room = (ctypes.c_int64 * (1 + ANSWER * (words[0] + 1)))()
+    room = (ctypes.c_int64 * (1 + ANSWER * (words[0] + ROOM)))()
     if lib.mrlang_cpu_rewrite(given, room):
         raise RuntimeError("the rules cannot read this product")
     return room[: 1 + ANSWER * room[0]]
@@ -131,15 +172,13 @@ def _answer(words: tuple[int, ...]) -> list[int]:
 
 def rewritten(
     factors: Sequence[LinearOperator], normal: bool = False
-) -> list[LinearOperator] | None:
-    """The same product with fewer factors, or None where the library is not
-    built.  ``normal``: the product is ``A^H A``, where weights may be made to
-    avoid an axis (a mask and a basis along the frames)."""
+) -> list[LinearOperator]:
+    """The same product with fewer factors.  ``normal``: the product is
+    ``A^H A``, where weights may be made to avoid an axis (a mask and a basis
+    along the frames)."""
     from ._algebra import Identity, _Scale
     from ._algebra import _plain as plain
 
-    if rewrite_library() is None:
-        return None
     words = _described(factors, normal)
     if words is None:
         return list(factors)
@@ -160,3 +199,60 @@ def rewritten(
     if len(out) == 1 and isinstance(out[0], _Scale) and out[0].value == 1:
         return [Identity(factors[-1].ishape)]
     return out
+
+
+def convolution(
+    rank: int, axes: int, basis: bool, parity: int, periodic: int, centered: bool
+) -> list[tuple[int, int]]:
+    """What ``N^H N`` is for a transform of the last ``axes`` of ``rank`` axes,
+    on the grid the planner chose: the factors to the right of the weights, as
+    ``(FILL, corner)``, ``(FOURIER, centered)`` or ``(PHASE, axis)``, their
+    adjoints being to the left.
+
+    ``parity`` and ``periodic`` have a bit for each of the ``axes``: taken by
+    even and odd frequencies, and with every sample on the image's grid."""
+    lead = rank - axes
+    flags = BASIS * basis | CENTERED * centered
+    what = 0, flags, rank, 1, axes, parity << lead, periodic << lead, 0
+    room = _answer((2, 1, NUFFT, 1, *what, NUFFT, 0, *what))
+    words = [tuple(room[i : i + ANSWER]) for i in range(1, len(room), ANSWER)]
+    middle = next(i for i, w in enumerate(words) if w[0] == WEIGHTS)
+    return [(what, a - lead * (what == PHASE)) for what, a, _ in words[middle + 1 :]]
+
+
+def into_units(
+    factors: list[LinearOperator], closed: tuple = ()
+) -> tuple[int, int, int] | None:
+    """Where a sum over units in the product takes its neighbours into every
+    term: its place, the first of them, and how many on each side; or None.
+    ``closed``: sums that said they do not take the coil maps there are."""
+    words = _described(factors, False, closed)
+    room = [0] if words is None else _answer(tuple(words))
+    for i in range(1, len(room), ANSWER):
+        if room[i] == SUM:
+            inside = [room[k + 1] for k in range(i + 3, i + 3 + 3 * room[i + 1], 3)]
+            return inside[len(inside) // 2], len(inside) // 2
+    return None
+
+
+def beside(
+    terms: Sequence[Sequence[LinearOperator]], repeat: bool, add: bool
+) -> list[tuple[int, int, int]] | None:
+    """The one product that ``terms`` are, each a list of factors: for each of
+    its factors ``(EACH, place, how)``, ``(ALONG, place, 0)`` for a transform
+    of samples with the terms' weights as its basis, or ``(GIVEN, place, 0)``
+    for one that acts on the sum.  ``place`` is that in a term.  None where
+    the terms are not alike.  ``repeat``: they read one input; ``add``: their
+    outputs are added."""
+    names, words = _Names(), []
+    for term in terms:
+        words += [TERM, *(0,) * 9]
+        for f in term:
+            words += _factor(f, names(f), samples=True)
+    asked = BESIDE | 4 * repeat | 8 * add
+    room = _answer((len(words) // 10, asked, *words))
+    # A term's marker is before its first factor.
+    found = [
+        (room[i], room[i + 1] - 1, room[i + 2]) for i in range(1, len(room), ANSWER)
+    ]
+    return found if found[0][0] in (EACH, ALONG) or len(found) > 1 else None

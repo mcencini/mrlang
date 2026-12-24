@@ -120,8 +120,19 @@ peak on the card beside what was held before:
 | ADMM, total variation | 778 | 1395 | 3078 | 489 | 992 | 2376 |
 | PRIDU, total variation | 145 | 312 | 2781 | 111 | 238 | 2214 |
 
-On 2-D images IST and FISTA are slower in C++, by up to 0.2 ms a step in training.
-Why has not been looked into.
+On 2-D images IST and FISTA were slower in C++, by up to 0.2 ms a step in training:
+every call of a network made its lists again, which took longer than its steps. For
+images of up to 2^18 entries the normal operator now keeps them (`_shared` in
+`_tape.py`), one set for each budget of memory; larger ones are planned in each run,
+because there the memory that is free decides. What a training step costs beside the
+kernels, on the CPU (16^2, one coil, one thread, one linear step in ADMM):
+
+| | before | now | every operation in PyTorch |
+|---|---|---|---|
+| IST, L1 | 269 us | 155 to 168 us | 150 to 178 us |
+| FISTA, L1 | 337 | 172 to 177 | 170 to 249 |
+| ADMM, total variation | 882 | 274 to 362 | 960 to 1253 |
+| ADMM, total generalized variation | 1039 | 486 to 618 | 2901 to 3263 |
 
 Not done, as it saves nothing measurable: keeping the gradient step of IST and FISTA
 unformed between iterations, to fuse it with the next shrinkage. On the CPU that
@@ -166,6 +177,16 @@ is a constraint on the image, and there are three ways to give it.
 - **As a filter.** `mrlang.tools.homodyne` weights k-space once, on images that are
   already unfolded. `mrlang.tools.partial_fourier_phase` gives the phase that the
   other two need, from the lines acquired on both sides of the centre.
+
+`mr.pocs` runs in the solve's own order of the axes, a few places along the readout at
+a time where the projections work voxel by voxel or within a plane (`_places.py`), and
+with short transforms where the pattern is regular. Per sweep, 12 coils, 4 cores, 20
+sweeps, an irregular pattern of partial Fourier lines, before and with this:
+
+| | Before | Now |
+|---|---|---|
+| 32 x 432 x 496 | 689 ms, 263 to 321 MiB | 137 ms, 54 to 69 MiB |
+| 40 x 270 x 310 | 309 ms, 129 to 154 MiB | 99 ms, 28 to 31 MiB |
 
 BART's robust consistency, which lets noisy samples move, is left out.
 

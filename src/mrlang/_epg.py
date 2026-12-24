@@ -68,6 +68,10 @@ WIDE, WIDE_VOXELS = 1 << 27, 1 << 14
 POOLED = {"cuda": 1 << 26, "cpu": 1 << 23}
 AVERAGED = 1 << 16  # voxels at a time, when averaging over the slice
 
+#: Where the kernels take the mean over the slice themselves, all positions at
+#: once: some thousand voxels alone do not keep a card busy.
+AVERAGING = ("cuda",)
+
 FORMED = True  # the pools' operators inside the kernel where that is possible
 
 #: How a card's kernels hold the orders: how many, and on how many threads of a
@@ -357,12 +361,15 @@ class Tables:
                 self._across.append(one)
         return self._across
 
-    def profile_on(self, device: torch.device) -> torch.Tensor:
-        """The rotations at the first position, ``(shapes, knots, 8)``."""
+    def profile_on(self, device: torch.device, whole: bool = False) -> torch.Tensor:
+        """The rotations at the first position, ``(shapes, knots, 8)``, or at
+        the ``whole`` of them, ``(positions, shapes, knots, 8)``."""
         cache = self.__dict__.setdefault("_profiles", {})
-        if str(device) not in cache:
-            cache[str(device)] = self.profile[0].contiguous().to(device)
-        return cache[str(device)]
+        key = str(device), whole
+        if key not in cache:
+            some = self.profile if whole else self.profile[0]
+            cache[key] = some.contiguous().to(device)
+        return cache[key]
 
     @property
     def samples(self) -> int:
@@ -754,6 +761,12 @@ _IDLE = dict(flip=0.0, fixed=True, c=1.0, s=0.0, sh=0.0)
 # --- the kernel ---------------------------------------------------------------
 
 
+def averages(kind: str, capacity: int) -> bool:
+    """Whether the kernels take all positions across the slice at once and add
+    their mean to the outputs: those of a card, with one pool."""
+    return kind.startswith("profile") and capacity > 0
+
+
 @functools.cache
 def epg_form(
     wrt: tuple[int, ...],
@@ -794,7 +807,7 @@ def epg_form(
     pools = kind.split("+")[0]
     several = pools.startswith("pools")
     if "profile" in kind or several:
-        args.append(("pr", plain(3)))
+        args.append(("pr", plain(4 if averages(kind, capacity) else 3)))
     if "shims" in kind:
         args.append(("sh", plain(2)))
     if several:
@@ -896,7 +909,9 @@ def simulate(
     voxels = signal.shape[-1]
     if voxels == 0:
         return
-    if tables.profile is not None and tables.profile.shape[0] > 1:
+    several = tables.profile is not None and tables.profile.shape[0] > 1
+    # A card's kernels without pools take the mean themselves.
+    if several and (device.type not in AVERAGING or tables.lengths is not None):
         _average(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian)
         return
     if tables.lengths is not None:
@@ -1021,7 +1036,12 @@ def _launch(
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
     if tables.profile is not None:
-        keep.append(tables.profile_on(device))
+        whole = averages(kind, capacity)
+        keep.append(tables.profile_on(device, whole))
+        if whole:  # the kernel adds to them
+            signal.zero_()
+            if jacobian is not None:
+                jacobian.zero_()
     if "shims" in kind:
         keep.append(driven_rows(tissue))
     keep += extra

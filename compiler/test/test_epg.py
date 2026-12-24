@@ -40,7 +40,32 @@ def card_version(monkeypatch, tmp_path):
             return kernel(text, even, kind, double)
 
     monkeypatch.setattr(_epg, "kernel", pick)
+    form, plain = _epg.epg_form, _epg.averages
+
+    def spell(*args, **how):
+        if not state["on"]:
+            return form(*args, **how)
+        # The host's form has no capacity yet; a card's averages the slice.
+        with monkeypatch.context() as m:
+            m.setattr(_epg, "averages", lambda kind, _: plain(kind, 1))
+            return form.__wrapped__(*args, **how)
+
+    monkeypatch.setattr(_epg, "epg_form", spell)
+    monkeypatch.setattr(_epg, "averages", lambda kind, n: plain(kind, n or state["on"]))
+    monkeypatch.setattr(
+        _epg, "AVERAGING", _Where(lambda: ("cuda", "cpu") if state["on"] else ("cuda",))
+    )
     return state
+
+
+class _Where:
+    """What is in the set asked for now."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def __contains__(self, kind):
+        return kind in self.now()
 
 
 @pytest.mark.parametrize("phased", [False, True])

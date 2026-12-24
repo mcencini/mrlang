@@ -62,20 +62,23 @@ What it still takes, not measured here:
 
 | Rule | Where today | Becomes |
 | --- | --- | --- |
-| identities, a transform against its adjoint, numbers in front | `NormalRules.cpp` (Python's `_linop._simplified` where the library is missing) | done |
+| identities, a transform against its adjoint, numbers in front | `NormalRules.cpp` | done |
 | `C^H C` as the coils' energy | `NormalRules.cpp`, `mri.energy`; `_linop._coil_energy` makes the weights | done |
 | mask and basis as a packed matrix a sample | `NormalRules.cpp`, `mri.gram`; `_linop._gram` makes the weights | done |
-| `N^H N` as a convolution: zero-filled, in units, doubled grid, frequency sets | `NUFFT._toeplitz_made`, `_zero_filled`, `_units`, `_on_the_doubled_grid` | pattern on `mri.nufft`, `mri.transfer`; the schedule is an attribute the planner sets |
-| coil maps, and a model's Jacobian, into every set or unit | `_linop._simplest`, `_through`, `_real_parts`, `_SetWalk._around` | pattern on `mri.sum` |
+| `N^H N` as a convolution: zero-filled, in units, doubled grid, frequency sets | `NormalRules.cpp`, one rule (`NufftNormal`) for every schedule; `NUFFT._scheduled` chooses the schedule | done |
+| coil maps, and a model's Jacobian, into every set or unit | `NormalRules.cpp` (`IntoUnits`, on `mri.units`); `_linop._simplest` puts the operators there | done |
 | samples on the grid as a table or a mask | `Sampled._normal` | pattern, needs `mri.gather` |
 | axes a pattern is alike along: no transform (off), moved to the data | `_without_cancelling_transforms`, `rules.h` `readout`, `_rules.decouple` | patterns that read the labels of each axis |
 | regular undersampling as a fold, short transforms | `_lattice._shortened`, `_pattern` | pattern on `mri.fold`; whether the mask is regular is a fact given to it |
 | GRAPPA into the coil maps | `_linop._kernels_taken_in`, `_grappa.into_maps` | pattern, once whether it can is a fact given to it |
-| items (frames, contrasts) in one coil loop | `_encodings._over_axes`, `items_normal`, `_side_by_side`, `series_normal` | one pattern for sums and blocks that share both ends |
-| segments along the readout in one coil loop, Cartesian, wave and radial | `_encodings.Segmented` (compares lists of class names) | the same pattern |
-| slices, sets of maps, phases of slices | `_encodings._with_sets`, `_slices` | the same pattern |
+| normal of items (frames, contrasts) in one coil loop | `NormalRules.cpp` (`SideBySide`, on `mri.batch`); `_beside.py` makes the factors, `_encodings.items_normal` asks | done |
+| segments along the readout in one coil loop, for any chain of transforms, paddings, weights and coils | the same rule; with samples off the grid `SumIntoSamples` makes their weights a basis | done |
+| slices, sets of maps, phases of slices; a mask for each item | `_encodings._with_sets`, `_slices`, `_over_axes` | nothing: they write the encoding down, no product is rewritten |
 | stack of stars as a plane's function | `_encodings._stack`, `_stack_plane` | pattern; "is a stack" is a fact |
 | blocks that do not meet: normal of each | `_algebra._Block._normal`, `_total` | patterns on `mri.sum`, `mri.block` |
+| sums: nested ones opened, equal terms gathered, zeros dropped; a product with a zero in it | `_algebra._total`, `_linop._simplest` | patterns on `mri.sum` |
+| normal of ramp resampling as one matrix, of motion by shots as one pass | `RampResampling._normal`, `_ShotLines._normal` | patterns, small |
+| normal of an operator over several cards: a sum of the parts' normals | `_distributed._normal` | the pattern of `mri.sum`, once parts are terms |
 | axis order of a solve | `_layout._flat` | rewrite; whether it pays stays with the planner |
 | circulant preconditioner from a normal operator | `_precond._of_encoding`, `_within`, `_one_coil` | pattern, last |
 | a run of factors a kernel exists for | `_apply._plan` | split by the passes `rules.h` finds, then the catalog |
@@ -125,14 +128,18 @@ gap marked "?" has never been measured.
 
 ## Order
 
-1. Cartesian and subspace normal: identities, coil energy, mask and basis. Done;
-   the Python rules go when every platform's wheel has `rewrite_cpu.so`.
+1. Cartesian and subspace normal: identities, coil energy, mask and basis. Done.
 2. The convolution of a non-uniform transform, with the schedule as an attribute,
-   and coil maps and Jacobian into its sets and units.
-3. Sums and blocks that share both ends: items, segments, slices, sets of maps.
-   This is where new combinations start to work without a case of their own.
-4. Labels: slabs, readout, fold, axis order. Then the planner in C++.
-5. Handmade kernels one by one, pairs first.
+   and coil maps and Jacobian into its sets and units. Done, and the Python
+   rules are deleted: without `rewrite_cpu.so` no product can be made.
+3. Sums and blocks that share both ends: items and segments. Done. A block a
+   user puts together by hand is not asked about yet (`_Block._normal`).
+4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
+   short transform, stack of stars, samples on the grid.
+5. Labels: slabs, readout, axis order, where a product is split into kernels.
+   Then the planner in C++.
+6. The small ones: ramp, motion, several cards, the circulant preconditioner.
+7. Handmade kernels one by one, pairs first.
 
 A step is done when the text of every form in the catalog is unchanged
 (`tools/build_lines.py --emit`, `both_parities(catalog())`), the tests of the

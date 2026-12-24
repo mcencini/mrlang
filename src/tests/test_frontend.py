@@ -923,10 +923,10 @@ def test_a_mask_of_whole_readouts_is_reduced_once(monkeypatch):
     monkeypatch.setattr(
         torch.Tensor, "abs", lambda t: sizes.append(t.numel()) or taken(t)
     )
-    kernel = _linop._subspace_kernel(mr.Sampling(lines, B.oshape)._factors() + [B, B])
+    kernel = _linop._gram(mr.Sampling(lines, B.oshape), B)
     assert sizes == [lines.numel()]
     whole = lines.expand(T, *shape).contiguous()
-    want = _linop._subspace_kernel(mr.Sampling(whole, B.oshape)._factors() + [B, B])
+    want = _linop._gram(mr.Sampling(whole, B.oshape), B)
     assert sizes[1] == whole.numel()
     assert kernel.weights.shape == want.weights.shape == (6, *shape)
     assert rel(kernel.weights, want.weights) < 1e-6
@@ -1765,7 +1765,7 @@ def test_items_take_turns_on_the_card_when_their_plans_do_not_fit(monkeypatch):
     block = next(f for f in E._factors() if hasattr(f, "terms"))
     items = [t._factors()[0] for _, t in block.terms]
     cuda = torch.device("cuda")
-    for free, resident in ((1 << 40, True), (1 << 16, False)):
+    for free, resident in ((1 << 40, True), (1 << 10, False)):
         monkeypatch.setattr(_stream, "free_memory", lambda device, free=free: free)
         text = _nufft.share_the_card(items, cuda)
         assert items[0]._group["resident"] is resident
@@ -3925,13 +3925,27 @@ def test_the_line_libraries_are_here():
     assert _runtime._passes_libraries() == [_runtime.fast_lines(), _runtime.lines()]
 
 
+def _as_on_card(points, adjoint, batch, image, samples, maps, weights, scale, add):
+    """``_Points.run_on_card`` made of plain transforms."""
+    w = 1.0 if weights is None else weights
+    if adjoint:
+        each = torch.empty_like(maps)
+        points.run(True, batch, each, (samples * torch.conj(w)).contiguous())
+        made, to = (each * maps.conj()).sum(0) * scale, image
+    else:
+        each = torch.empty_like(samples)
+        points.run(False, batch, (image * maps).contiguous(), each)
+        made, to = each * (w * scale), samples
+    to.copy_(to + made if add else made)
+
+
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("complex_basis", [False, True])
 @pytest.mark.parametrize("coils", [1, 3])
-def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis):
+def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis, monkeypatch):
     """The step a card takes for coil maps beside a NUFFT with a basis, here
-    over a stand-in for ``run_sense`` made of plain transforms."""
-    from mrlang._nufft import _SenseNUFFT
+    over a stand-in for ``run_on_card`` made of plain transforms."""
+    from mrlang._nufft import _Points, _SenseNUFFT
 
     torch.manual_seed(0)
     traj = torch.rand(5, 60, 3) * 8 - 4
@@ -3946,27 +3960,75 @@ def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis):
         _SenseNUFFT.match(nufft.H, C.H, cuda),
     )
     assert all(steps)
-    points = nufft._points
-
-    def run_sense(adjoint, image, samples, maps, weights, scale):
-        w = 1.0 if weights is None else weights
-        if adjoint:
-            each = torch.empty_like(maps)
-            points.run(True, len(maps), each, (samples * torch.conj(w)).contiguous())
-            image.copy_((each * maps.conj()).sum(0) * scale)
-        else:
-            points.run(False, len(maps), (image * maps).contiguous(), samples)
-            samples.mul_(w * scale)
-
     x = torch.randn(A.ishape, dtype=torch.complex64)
     y = torch.randn(A.oshape, dtype=torch.complex64)
-    for step, given, wanted in zip(steps, (x, y), (A(x), A.H(y)), strict=True):
+    wants = A(x), A.H(y)
+    monkeypatch.setattr(_Points, "run_on_card", _as_on_card)
+    for step, given, wanted in zip(steps, (x, y), wants, strict=True):
         assert tuple(step.ishape) == tuple(given.shape)
-        points.run_sense = run_sense
         out = step._apply_native(given)
-        del points.run_sense
         assert out.shape == wanted.shape
         assert (out - wanted).norm() < 1e-5 * wanted.norm()
+        held = torch.randn_like(out)
+        to = held.clone()
+        assert step._apply_native(given, to, add=True).data_ptr() == to.data_ptr()
+        assert (to - held - wanted).norm() < 1e-5 * wanted.norm()
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("coils, slab", [(5, 1), (4, 2)])
+def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
+    coils, slab, ranked, monkeypatch
+):
+    """Of the slabs of an adjoint or a normal only the first writes; the others
+    are told to add, and only in their last step.
+    The plan is a card's, its transforms are the CPU's."""
+    from mrlang import _apply
+    from mrlang._nufft import _Points, _SenseNUFFT
+
+    torch.manual_seed(0)
+    traj = torch.rand(5, 60, 3) * 8 - 4
+    maps = torch.randn(coils, 8, 8, 8, dtype=torch.complex64)
+    basis = torch.randn(2, 5) if ranked else None
+    w = torch.rand(5, 60)
+    A = mr.Sense(maps, traj=traj, basis=basis, weights=w, toeplitz=False)
+    N = A.H @ A
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    y = torch.randn(A.oshape, dtype=torch.complex64)
+    want = A.H(y), A.H(A(x))
+
+    planned, cuda = _apply._plan, torch.device("cuda")
+
+    def plan(op, device, dtype):
+        order = list(reversed(op._factors()))
+        pairs = zip(order[::2], order[1::2], strict=False)
+        fused = [_SenseNUFFT.match(a, b, cuda) for a, b in pairs]
+        if len(order) % 2 or not all(fused):
+            return planned(op, device, dtype)
+        kept = op.__dict__.setdefault("_fused_here", fused)
+        return _apply.Plan([_apply.Step(f, None, []) for f in kept], fused=False)
+
+    told = []
+
+    def run_on_card(self, adjoint, *given):
+        told.append((adjoint, given[-1]))
+        _as_on_card(self, adjoint, *given)
+
+    monkeypatch.setattr(_apply, "_plan", plan)
+    monkeypatch.setattr(_Points, "run_on_card", run_on_card)
+    slabs, rank = coils // slab, 2 if ranked else 1
+    for op, given, wanted in ((A.H, y, want[0]), (N, x, want[1])):
+        for into in (None, torch.full(A.ishape, 3e33, dtype=torch.complex64)):
+            told.clear()
+            with mr.memory(slab=slab):
+                out = _apply._run(op, given, into)
+            assert (out - wanted).norm() < 1e-5 * wanted.norm()
+            assert into is None or out.data_ptr() == into.data_ptr()
+            adds = [add for adjoint, add in told if adjoint]
+            assert adds == [k > 0 for k in range(slabs) for _ in range(rank)]
+            adds = [add for adjoint, add in told if not adjoint]
+            ways = slabs if op is N else 0
+            assert adds == [a > 0 for _ in range(ways) for a in range(rank)]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no card")

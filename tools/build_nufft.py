@@ -65,6 +65,30 @@ def fetch(src: pathlib.Path) -> None:
     run(["git", "-C", src, "checkout", "-q", "-f", FINUFFT_COMMIT])
 
 
+def better_kernel(include: pathlib.Path) -> None:
+    """cuFINUFFT with the kernel of FINUFFT's CPU side at an upsampling of 1.25
+    (tools/nufft_kernel.py): its polynomials, and the function whose transform
+    the image is divided by.  It is the other change to cuFINUFFT."""
+    shutil.copy(
+        ROOT / "runtime" / "cuda" / "nufft_kernel_125.inc",
+        include / "contrib" / "ker_lowupsampfac_horner_allw_loop.inc",
+    )
+    header = include / "spreadinterp.hpp"
+    text = header.read_text()
+    ours = """  if (spopts.upsampfac == 1.25) // set_kernel_shape_given_ns, kerformula 8
+    return finufft::common::PSWF0(3.141592653589793 * spopts.nspread * 0.6 - 0.05)(z);
+"""
+    if ours in text:
+        return
+    anchor = "  return exp(T(spopts.beta) * (sqrt(T(1.0) - z * z) - T(1.0)));\n"
+    first = "#include <finufft_common/spread_opts.h>\n"
+    if text.count(anchor) != 1:
+        sys.exit("spreadinterp.hpp is not as expected: cannot change the kernel")
+    text = text.replace(anchor, ours + anchor)
+    text = text.replace(first, "#include <finufft_common/pswf.h>\n" + first)
+    header.write_text(text)
+
+
 def ducc_notice(source: pathlib.Path) -> str:
     """DUCC0's LICENSE file is the GPL; the files FINUFFT compiles are each
     BSD-3-Clause OR GPL-2.0-or-later and are used under the first, whose text
@@ -263,9 +287,8 @@ def main() -> None:
         )
         cudart = next(toolkit.glob("**/libcudart_static.a"))
         build = work / "cuda"
-        # runtime/cuda/nufft_sense.cu replaces cuFINUFFT's deconvolution pass
-        # by one that also applies the coil maps; it reads the plan's private
-        # members, so it is named a friend there.  The only change to FINUFFT.
+        # runtime/cuda/nufft_sense.cu makes the transforms from the plan's
+        # private members, so it is named a friend there.
         header = src / "include" / "cufinufft" / "cufinufft_plan_t.hpp"
         text = header.read_text()
         friend = "  friend struct mrlang_sense;\n"
@@ -276,6 +299,7 @@ def main() -> None:
                     "cufinufft_plan_t.hpp is not as expected: cannot add the friend"
                 )
             header.write_text(text.replace(anchor, anchor + friend))
+        better_kernel(src / "include" / "cufinufft")
         run(
             [
                 "cmake",
@@ -302,7 +326,19 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
         )
         run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
-        # The fused pass, compiled exactly as cuFINUFFT's own execute.cu.
+        # What cuFFT links into its kernels when a plan is made, as LTO-IR
+        # (tools/build_lines.py, `callbacks`).
+        fine = ROOT / "runtime" / "cuda" / "nufft_callbacks.cu"
+        lto, image = build / "mrlang_fine.fatbin", build / "mrlang_fine.image.h"
+        run(
+            [nvcc, "-O3", "-std=c++17", "-ccbin", cxx, "-dc", "-fatbin"]
+            + ["-gencode=arch=compute_60,code=lto_60", "-o", lto, fine]
+        )
+        image.write_text(
+            "__attribute__((aligned(16))) static const unsigned char "
+            f"mrlang_fine_image[] = {{{','.join(map(str, lto.read_bytes()))}}};\n"
+        )
+        # The transforms, compiled exactly as cuFINUFFT's own execute.cu.
         import json
         import shlex
 
@@ -320,6 +356,7 @@ def main() -> None:
             cmd[cmd.index("-MF") + 1] = str(sense_obj) + ".d"
         if "-MT" in cmd:
             cmd[cmd.index("-MT") + 1] = str(sense_obj)
+        cmd.append(f'-DMRLANG_FINE_IMAGE="{image}"')
         subprocess.run(cmd, check=True, cwd=entry["directory"])
         dst = out / "nufft_cuda.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")

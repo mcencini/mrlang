@@ -1,69 +1,18 @@
 /* cuFFT's plans with a generated kernel's callbacks linked in
  * (callbacks.cuh).  After bartorch's src/csrc/ops/fft_callbacks.cu
- * (`set_jit_callback`, `bartorch_cb_grid_create`, `run_grid`).  cuFFT is
- * looked up in the process, where PyTorch has loaded it (runtime/cuda/fft.c). */
+ * (`set_jit_callback`, `bartorch_cb_grid_create`, `run_grid`). */
 #include "callbacks.cuh"
 
-#include <dlfcn.h>
+#include "../cufft_link.h"
 
 #include <map>
 #include <tuple>
 
 namespace mrlang_lines {
 
+using namespace mrlang_cufft;
+
 namespace {
-
-enum { LOAD_COMPLEX = 0x0, STORE_COMPLEX = 0x4, C2C = 0x29 };
-
-struct Library {
-
-	int (*create)(int*);
-	int (*destroy)(int);
-	int (*own_area)(int, int);
-	int (*set_area)(int, void*);
-	int (*set_stream)(int, cudaStream_t);
-	int (*make)(int, int, int*, int*, int, int, int*, int, int, int, int, size_t*);
-	int (*exec)(int, void*, void*, int);
-	int (*set_jit)(int, const char*, const void*, size_t, int, void**);
-	bool ready;
-};
-
-template <class F>
-bool found(void* lib, const char* name, F& f)
-{
-	f = (F)dlsym(lib, name);
-	return nullptr != f;
-}
-
-Library opened(void)
-{
-	Library l = {};
-	/* cuFFT 11 (CUDA 12) has this entry point under a versioned name, and
-	 * an older one under the plain name; cuFFT 12 (CUDA 13) has it plain. */
-	const char* names[2][2] = { { "libcufft.so.12", "cufftXtSetJITCallback" },
-				    { "libcufft.so.11", "__cufftXtSetJITCallback_12_7" } };
-
-	/* The one in the process before any other. */
-	for (int mode : { RTLD_NOW | RTLD_NOLOAD, (int)RTLD_NOW })
-		for (auto& [file, jit] : names) {
-
-			void* lib = l.ready ? nullptr : dlopen(file, mode);
-
-			if (nullptr != lib)
-				l.ready = found(lib, "cufftCreate", l.create) && found(lib, "cufftDestroy", l.destroy)
-					&& found(lib, "cufftSetAutoAllocation", l.own_area) && found(lib, "cufftSetWorkArea", l.set_area)
-					&& found(lib, "cufftSetStream", l.set_stream) && found(lib, "cufftMakePlanMany", l.make)
-					&& found(lib, "cufftExecC2C", l.exec) && found(lib, jit, l.set_jit);
-		}
-
-	return l;
-}
-
-const Library& cufft(void)
-{
-	static const Library l = opened();
-	return l;
-}
 
 /* By card, kernel, size and batch. */
 typedef std::tuple<int, const void*, unsigned, unsigned, unsigned, unsigned, bool> Key;

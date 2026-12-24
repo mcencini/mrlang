@@ -249,7 +249,14 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             ctypes.c_int,
         ]
         if kind == "cuda":
-            create.argtypes = create.argtypes + [ctypes.c_int, ctypes.c_int]
+            create.argtypes = create.argtypes + [ctypes.c_int]
+            room = lib.mrlang_cuda_nufft_room
+            room.restype = ctypes.c_int64
+            room.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.mrlang_cuda_nufft_tune.argtypes = [ctypes.c_int, ctypes.c_int]
+            lib.mrlang_cuda_nufft_tune.restype = None
+            lib.mrlang_cuda_nufft_stages.argtypes = [ctypes.c_void_p]
+            lib.mrlang_cuda_nufft_stages.restype = None
             lib.mrlang_cuda_nufft_release.argtypes = [ctypes.c_void_p]
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
@@ -258,13 +265,11 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
         if take is not None:
             take.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             take.restype = ctypes.c_int
-        getattr(lib, pre + "apply").argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
+        getattr(lib, pre + "apply").argtypes = (
+            [ctypes.c_void_p, ctypes.c_void_p]
+            if kind == "cuda"
+            else [ctypes.c_void_p, *[ctypes.c_int] * 2, *[ctypes.c_void_p] * 2]
+        )
         _NUFFT[kind] = lib
     return _NUFFT[kind]
 
@@ -535,18 +540,19 @@ def rules_library() -> ctypes.CDLL | None:
     return _module("rules", "cpu", [ctypes.c_void_p, ctypes.c_void_p])
 
 
-def rewrite_library() -> ctypes.CDLL | None:
+def rewrite_library() -> ctypes.CDLL:
     """The compiler's rules for products (compiler/lib/Rewriter): one library
     for all instruction levels."""
     if ("rewrite", "cpu") not in _SMALL:
         path = kernel_path(f"rewrite_cpu{_SUFFIX}")
-        try:
-            lib = ctypes.CDLL(str(path)) if path.is_file() else None
-        except OSError:  # built for a newer system: Python has the same rules
-            lib = None
-        if lib is not None:
-            lib.mrlang_cpu_rewrite.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            lib.mrlang_cpu_rewrite.restype = ctypes.c_int64
+        if not path.is_file():
+            raise RuntimeError(
+                f"{path} is missing, which holds the rules operators are put "
+                "together by: tools/build_rewriter.py builds it"
+            )
+        lib = ctypes.CDLL(str(path))
+        lib.mrlang_cpu_rewrite.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.mrlang_cpu_rewrite.restype = ctypes.c_int64
         _SMALL["rewrite", "cpu"] = lib
     return _SMALL["rewrite", "cpu"]
 

@@ -29,6 +29,8 @@ jobs:
           cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
           cmake --build build/compiler
+          # The rules of this commit, not of the library that is shipped.
+          cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
       - name: Compiler tests
         run: python -m pytest -q compiler/test
       - name: Frontend tests on the shipped kernels

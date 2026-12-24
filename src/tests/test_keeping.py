@@ -271,7 +271,13 @@ def two(prior):
     return mr.PRIDUBlock([mr.priors.L1(1e-3), prior, waves])
 
 
-BLOCKS = [mr.ADMMBlock, mr.ISTBlock, mr.FISTABlock, mr.PRIDUBlock, two]
+def fields(prior):
+    """The network between two priors that have a field of their own."""
+    tgv = mr.priors.TotalGeneralizedVariation
+    return mr.PRIDUBlock([tgv(3, 0.02), prior, tgv(3, 0.01)])
+
+
+BLOCKS = [mr.ADMMBlock, mr.ISTBlock, mr.FISTABlock, mr.PRIDUBlock, two, fields]
 
 
 @pytest.mark.parametrize("block", BLOCKS)

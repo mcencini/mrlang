@@ -9,7 +9,7 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _counts, _wisdom
+from mrlang import _choices, _counts, _host, _wisdom
 from mrlang._linop import FFT, Coils, Diagonal, Pad, Sampling, _Compose
 
 HOST = torch.device("cpu")
@@ -92,12 +92,137 @@ def test_a_new_machine_is_asked_once(tmp_path, monkeypatch):
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    monkeypatch.setattr(_choices, "_name", lambda kind, index: "nobody knows|1")
-    m = _choices.raw(HOST)
-    assert m.cache > 0 and m.lines > 0 and m.launch > 0
-    monkeypatch.setattr(_choices, "measured", lambda device: pytest.fail("again"))
+    monkeypatch.setattr(_choices, "_name", lambda kind, index: "nobody knows")
+    monkeypatch.setattr(_host, "SIZES", (1, 2))
+    m = _choices.processor()
+    assert m.threads == torch.get_num_threads()
+    assert min(m.along, m.across, m.within, m.along_alone, m.fresh, m.region) > 0
+    assert all(rate > 0 for _, rate in (*m.moving, *m.moving_alone))
+    monkeypatch.setattr(_host, "measured", lambda *_: pytest.fail("again"))
     monkeypatch.setattr(_wisdom, "_KNOWN", None)  # as another process would
-    assert _choices.raw(HOST) == m
+    assert _choices.processor() == m
+    _wisdom.use(False)
+    assert _choices.processor() == _host.shipped(m.threads, m.library)
+
+
+FOUR = _host.shipped(4, "torch")
+ONCE = dict.fromkeys(_choices.REACHED["cpu"], 1.0)
+
+
+def took(trip, m=FOUR, **of):
+    return _host.seconds([trip], m, dict.fromkeys(ONCE, 0.0) | (of or ONCE))
+
+
+def test_a_rate_between_the_sizes_probed():
+    """From the nearest cache as fast as the smallest probe, from the memory as
+    slow as the largest, and between two probes between their rates."""
+    rates = [FOUR.rate(2.0**k, 4) for k in range(10, 34)]
+    assert rates == sorted(rates, reverse=True)
+    assert rates[0] == FOUR.moving[0][1] and rates[-1] == FOUR.moving[-1][1]
+    (a, x), (b, y) = FOUR.moving[1:3]
+    assert y < FOUR.rate((a + b) / 2, 4) < x
+
+
+def test_threads_that_have_nothing_to_do():
+    """Three coils on four threads, each a piece: as long as four would take.
+    One alone has a core to itself, and one thread can be given anything."""
+    work = {n: _host.Trip(lines=((n * 1e6, 256, 0),), pieces=n) for n in (1, 3, 4, 8)}
+    alone = _host.shipped(1, "torch")
+
+    def by(n, m=FOUR):
+        return took(work[n], m, along=1.0)
+
+    assert by(3) == pytest.approx(by(4))
+    assert by(8) == pytest.approx(2 * by(4))
+    assert by(1) == pytest.approx(by(1, alone), rel=0.02)
+    assert by(3, alone) == pytest.approx(3 * by(1, alone))
+
+
+def test_the_price_of_a_length():
+    """oneMKL has no code of its own for 17 and 31: an EPI matrix of 496 or 310
+    costs it several times what 512 and 320 do.  Our own library, by the
+    largest prime, little more."""
+    ours = _host.shipped(4, "built-in")
+    for n, near in ((496, 512), (310, 320), (136, 128)):
+        a, b = (_host.Trip(lines=((1e6, k, 0),)) for k in (n, near))
+        assert took(a) > 2 * took(b)
+        assert took(a, ours) < 2 * took(b, ours)
+
+
+def test_products_that_do_not_fill_a_register():
+    """In a line kernel three coefficients cost nearly what four do; where
+    registers are narrow, they fill them as well."""
+    from dataclasses import replace
+
+    def by(rank, m=FOUR, panels=True):
+        trip = _host.Trip(mixed=1e6 * rank**2, rank=rank, panels=panels)
+        return took(trip, m, paired=1.0, mixed=1.0)
+
+    assert by(3) == pytest.approx(by(4), rel=0.05)
+    assert by(3, panels=False) == pytest.approx(9 / 16 * by(4, panels=False))
+    narrow = replace(FOUR, wide=False)
+    assert by(3, narrow) == pytest.approx(9 / 16 * by(4, narrow))
+
+
+def test_pages_are_new_where_malloc_gives_them_back():
+    mib = 2.0**20
+
+    def cleared(*sizes):
+        return took(_host.Trip(regions=0, filled=sizes), fresh=1.0) * FOUR.fresh
+
+    assert cleared(20 * mib, 30 * mib) == 0
+    assert cleared(40 * mib, 20 * mib) == pytest.approx(40 * mib)
+    assert cleared(24 * mib, 24 * mib, 24 * mib) == pytest.approx(72 * mib)
+    # Compiled code keeps 256 MiB of its own, in blocks.
+    for sizes, new in (((100, 100), 0), ((100, 100, 100), 100), ((300,), 300)):
+        trip = _host.Trip(held=tuple(n * mib for n in sizes))
+        assert _host._cleared([trip]) == (0.0, new * mib)
+
+
+def test_coils_in_uneven_groups():
+    assert _host.groups(6, 4) == [(1, 4), (1, 2)]
+    assert _host.groups(8, 4) == [(2, 4)]
+    assert _host.groups(3, 3) == [(1, 3)]
+
+
+def test_volumes_against_the_slabs_they_would_run_in(monkeypatch):
+    """The plain kernel takes a few coils at a time, the line kernel walks them
+    itself: compared, and tried, as each would run."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    maps = torch.ones(20, 64, 64, 64, dtype=torch.complex64)
+    N = mr.Sense(maps, mask=torch.ones(64, 64, 64)).N
+    parts = _choices.calls(N)
+    assert [n for n, _ in parts] == [2, 1]
+    assert [part._factors()[-1].oshape[0] for _, part in parts] == [8, 4]
+    # The slabs add up to the whole.
+    x = torch.randn(64, 64, 64, dtype=torch.complex64)
+    whole = N(x)
+    assert (sum(n * part(x) for n, part in parts) - whole).norm() < 1e-5 * whole.norm()
+    # Few coils: all of them at once.
+    few = mr.Sense(maps[:3], mask=torch.ones(64, 64, 64)).N
+    assert _choices.calls(few) == [(1, few)]
+
+
+def test_what_a_processor_goes_over(monkeypatch):
+    """The plain kernel leaves the volumes of all images between its passes, a
+    line kernel with an image for each thread only what a thread has at hand."""
+    op = _choices._items(8, 6, 1, (256, 256), False, HOST, _choices._spread)
+    plain, lines = _host.plain(op, 4), _host.lines(op, 4)
+    points = 8 * 6 * 256 * 256
+    for trips in (plain, lines):
+        done = sum(p for t in trips for p, _, _ in t.lines)
+        assert done == 4 * points  # two axes, there and back
+    near = 8 * _host.OWN
+    far = [sum(b for t in ts for b, d in t.moved if d > near) for ts in (plain, lines)]
+    assert far[1] < 0.2 * far[0]
+    assert sum(t.pieces for t in lines if t.lines) == 6
+    # One image for four threads: the line kernel hands it to the plain one,
+    # and there is nothing to choose or to time.
+    one = _choices._items(1, 1, 1, (256, 256), False, HOST, _choices._spread)
+    assert _host.lines(one, 4) == _host.plain(one, 4)
+    never = lambda: pytest.fail("not to be tried")  # noqa: E731
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    assert _choices.kernel_of(one, "form", never, HOST, ("plain", "lines")) == "plain"
 
 
 def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
