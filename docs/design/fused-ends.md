@@ -8,9 +8,11 @@ Written 2026-12-23 as a proposal; state on 2026-12-24:
   together (`mri.joint`, `mr.Joint`; BART's `moba`), with a Toeplitz function
   or a Cartesian pattern for every image: the solver's normal operator but
   for the smooth maps and real parts is one kernel, which holds one image of
-  one coil. On four CPU cores, 51 images of 386 x 384, 3 coils: 255 ms and
-  491 MiB, against 463 ms and 533 MiB for the passes apart
-  (`tests/bench_series.py`). On a card it is off until measured there.
+  one coil. On four CPU cores with 3 coils (`tests/bench_series.py`), 200
+  images of 192 x 192 take 138 ms against 300 for the passes apart, mostly
+  because a thread takes whole images; 51 images of 386 x 384 take 246 ms
+  against 260, where over half of the time is the transform itself. The peak
+  is equal or a little lower. On a card it is off until measured there.
 - Of the run-time ends (step 1) the store end of conjugate gradients is in:
   `q = A p + lam p` and `<p, q>` (`Ends` in runtime/solvers.h and lines.cuh).
   It has not run on a card and is off unless `MRLANG_ENDS=1`.

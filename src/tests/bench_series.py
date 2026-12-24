@@ -3,9 +3,9 @@ unknown coil maps (BART's ``moba``), as one line kernel and as separate passes.
 
 One way per process, for the memory figures::
 
-    python tests/bench_series.py --how fused   --shape 386 384 --images 51
-    python tests/bench_series.py --how apart   --shape 386 384 --images 51
-    python tests/bench_series.py --how fused   --shape 192 192 --images 200 --device cuda
+    python tests/bench_series.py --how fused --shape 386 384 --images 51
+    python tests/bench_series.py --how apart --shape 386 384 --images 51
+    python tests/bench_series.py --how fused --shape 192 192 --images 200 --device cuda
 
 The numbers in the arrays are random; what the smooth maps and real parts cost
 is the same both ways and not in it.

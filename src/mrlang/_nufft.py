@@ -1462,10 +1462,11 @@ class NUFFT(LinearOperator):
         Measured on four cores (docs/design/compiler-roadmap.md, "The CPU
         schedule"): 4 coils 96^3, 66 ms against 132 ms for the sets; 8 coils
         160^3, 769 against 1758; one thread 299 against 434.  The function
-        takes what the eight sets take.  In 2-D the plain kernels are as
-        fast (8 coils: 256^2 2.8 against 3.1 ms, 512^2 12.1 against 12.5),
-        but where an axis has a prime factor above 7 the sets are transforms
-        at that length: 386^2, 24.8 against 5.5 ms.  With a basis the host kernels hold the planes of all
+        takes what the eight sets take.  In 2-D it is the default where an
+        axis has a prime factor above 7, as the sets are transforms at that
+        length (386^2, 8 coils: 24.8 against 5.5 ms), and otherwise about as
+        fast as the plain kernels (256^2 2.3 against 2.8, 512^2 10.6 against
+        12.1).  With a basis the host kernels hold the planes of all
         coefficients together and apply the matrix between their transforms
         (``toeplitz="lines"``): 4 coils, 4 coefficients, 96^3, 404 ms
         against 1023 for the sets; 64^3, 164 against 274 (real basis), 130

@@ -655,6 +655,10 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
 _WALKS = "one line kernel walks the entries itself"
 
 
+#: ``MRLANG_LINES_OWN`` of lines.cuh.
+_OWN = 5 * 512 * 1024
+
+
 def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the generated line kernel of a zero-filled convolution keeps
     between its passes, whatever the number of entries: the volume after
@@ -674,12 +678,13 @@ def _line_volumes(split: Split, device: torch.device) -> int:
         return 8 * math.prod(big[1:])
     held = long[0] * math.prod(n[1:])
     if device.type == "cpu":
-        threads = torch.get_num_threads()
+        threads, held_each = torch.get_num_threads(), held
         held += threads * math.prod(long[1:])
         if ndim == len(n) == 2:
-            # Each thread has whole images, and a sum of its own
-            # (lines.cuh, ``planes_apart``).
-            held += (threads - 1) * (long[0] * n[1] + math.prod(n))
+            # Each thread has whole images, and a sum of its own, while
+            # they fit its cache (lines.cuh, ``planes_apart``).
+            if 8 * lead * held_each <= _OWN:
+                held += (threads - 1) * (held_each + math.prod(n))
     elif ndim == 3:
         held += long[0] * long[1] * n[2] // 4
     return 8 * lead * held

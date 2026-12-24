@@ -266,9 +266,9 @@ class FrameByFrame:
     TOGETHER = {"cuda": 16 << 20}
 
     #: Where the derivative, the coil maps, the encodings and the adjoints of
-    #: all images are one line kernel (``Joint``).  4 CPU cores, 12 images, 3
-    #: coils: 386 x 384 60 ms against 130 ms apart, 192 x 192 9.3 against
-    #: 19.9 ms, at the same memory.  Not yet measured on a card.
+    #: all images are one line kernel (``Joint``).  4 CPU cores, 3 coils: 200
+    #: images of 192 x 192 138 ms against 300 apart, 51 of 386 x 384 246
+    #: against 260, at the same memory.  Not yet measured on a card.
     FUSED = ("cpu",)
 
     def __init__(self, G: JointCoils, E: _Block, y: torch.Tensor) -> None:

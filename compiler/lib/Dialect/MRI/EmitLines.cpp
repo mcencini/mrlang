@@ -1715,12 +1715,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                                     : spread ? std::string("V") : std::string("V * count * items");
       os << "#ifdef MRLANG_LINES_LIBRARY\n";
       if (apart)
-        os << "\tif (side_by_side(items))\n"
+        os << "\tif (side_by_side(items, A * count))\n"
            << "\t\treturn planes_apart(items, A * count, dst, 0, false, [&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\tbool ok = true;\n\n\t\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
            << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\n";
       if (coils || !apart)
-        os << "\tif (side_by_side(items * coils) && (" << out << " <= 4 * A * count))\n"
+        os << "\tif (side_by_side(items * coils, A * count) && (" << out << " <= 4 * A * count))\n"
            << "\t\treturn planes_apart(items * coils, A * count, dst, " << out << ", true, "
            << "[&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\treturn one(r, to, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n";

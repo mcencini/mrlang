@@ -1289,13 +1289,22 @@ void over_threads(size_t count, F f)
 
 extern "C" int mrlang_max_threads(void);
 
-/* Whether `count` planes are worth a thread each: none waits for the others
- * longer than a third of the time. */
-inline bool side_by_side(size_t count)
+/* The largest volume between passes that a thread keeps for itself: beyond
+ * the cache of a core the threads do better inside one volume (4 cores, 8
+ * coils: 256^2, 1 MiB each, 2.5 ms against 3.6; 512^2, 4 MiB each, 17.6
+ * against 13.3). */
+#ifndef MRLANG_LINES_OWN
+#define MRLANG_LINES_OWN (5 * 512 * 1024)
+#endif
+
+/* Whether `count` planes, each with a volume of `held` entries, are worth a
+ * thread each: they fit its cache, and none waits for the others longer than
+ * a third of the time. */
+inline bool side_by_side(size_t count, size_t held)
 {
 	const size_t threads = (size_t)mrlang_max_threads();
 
-	return (threads > 1) && (3 * count >= 2 * threads * ((count + threads - 1) / threads));
+	return (threads > 1) && (sizeof(cplx) * held <= MRLANG_LINES_OWN) && (3 * count >= 2 * threads * ((count + threads - 1) / threads));
 }
 
 /* Flat images fit the cache of one core, and a pass over one is over
@@ -1305,8 +1314,8 @@ inline bool side_by_side(size_t count)
  * Where they `sum` into the same `out` entries every thread but the first
  * has some of its own, added in the order of the threads, so that the
  * answer is the same every time.
- * T1 mapping, 12 images of 192^2, 3 coils, 4 cores: 27.5 ms with the
- * threads inside the passes, 34 ms with one thread. */
+ * T1 mapping, 12 images of 192^2, 3 coils, 4 cores: 9.3 ms, against 27.5
+ * with the threads inside the passes and 34 with one thread. */
 template <class F>
 bool planes_apart(size_t count, size_t held, cplx* dst, size_t out, bool sum, F f)
 {
@@ -1355,6 +1364,53 @@ bool pass_each(size_t count, Op op, cudaStream_t)
 	return true;
 }
 
+/* What a loop over neighbours does at one place touches no other place, and
+ * the compiler cannot see it through the pointers of a kernel's arguments. */
+#if defined(__clang__)
+#define MRLANG_APART _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(__GNUC__)
+#define MRLANG_APART _Pragma("GCC ivdep")
+#else
+#define MRLANG_APART
+#endif
+
+/* `n` neighbours from place g on, loaded or stored in one loop.  By value:
+ * a copy whose address goes nowhere keeps its pointers in registers, so the
+ * choices that depend on them alone are made once, before the loop. */
+template <class Op>
+void load_run(const Op op, size_t g, size_t n, cplx* __restrict v)
+{
+	MRLANG_APART
+	for (size_t c = 0; c < n; c++)
+		v[c] = op.load(g + c);
+}
+
+template <class Op>
+void store_run(const Op op, size_t g, size_t n, const cplx* __restrict v)
+{
+	MRLANG_APART
+	for (size_t c = 0; c < n; c++)
+		op.store(g + c, v[c]);
+}
+
+/* rows x cols (lines `A` and `B` apart) turned over, a few at a time so
+ * that the lines of the cache in use are few. */
+inline void turned(const cplx* __restrict a, size_t A, cplx* __restrict b, size_t B, size_t rows, size_t cols)
+{
+	const size_t few = 8;
+
+	for (size_t j0 = 0; j0 < rows; j0 += few)
+		for (size_t c0 = 0; c0 < cols; c0 += few) {
+
+			const size_t j1 = (j0 + few < rows) ? j0 + few : rows;
+			const size_t c1 = (c0 + few < cols) ? c0 + few : cols;
+
+			for (size_t c = c0; c < c1; c++)
+				for (size_t j = j0; j < j1; j++)
+					b[c * B + j] = a[j * A + c];
+		}
+}
+
 /* Lines along an outer axis: a panel is some neighbouring columns of one
  * row, its lines gathered to lie one after the other. */
 template <class Op>
@@ -1367,7 +1423,8 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 
 	over_threads(rows * across, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> buf(T * P);
+		const size_t few = 8;
+		std::vector<cplx> buf(T * P), rows8(few * T);
 
 		for (size_t u = begin; u < end; u++) {
 
@@ -1377,23 +1434,80 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 			const size_t in = x0 + by * m.O_in;
 			const size_t out = x0 + by * m.O_out;
 
-			for (unsigned j = 0; j < filled; j++)
-				for (size_t c = 0; c < wide; c++)
-					buf[c * P + j] = signed_at(op.load(in + (size_t)j * m.S_in + c), j, m.centred);
+			for (size_t j0 = 0; j0 < filled; j0 += few) {
+
+				const size_t high = (filled - j0 < few) ? (filled - j0) : few;
+
+				for (size_t j = 0; j < high; j++) {
+
+					cplx* row = rows8.data() + j * T;
+
+					load_run(op, in + (j0 + j) * m.S_in, wide, row);
+
+					if (m.centred && (0 != ((j0 + j) & 1)))
+						for (size_t c = 0; c < wide; c++)
+							row[c] = signed_at(row[c], 1, m.centred);
+				}
+
+				turned(rows8.data(), T, buf.data() + j0, P, high, wide);
+			}
 
 			for (size_t c = 0; c < wide; c++)
-				for (unsigned j = filled; j < P; j++)
-					buf[c * P + j] = czero();
+				memset((void*)(buf.data() + c * P + filled), 0, sizeof(cplx) * (P - filled));
 
 			transformed(buf.data(), wide, P, fwd);
 
-			for (unsigned j = 0; j < m.n_out; j++)
-				for (size_t c = 0; c < wide; c++)
-					op.store(out + (size_t)j * m.S_out + c, signed_at(buf[c * P + j], j, m.centred));
+			for (size_t j0 = 0; j0 < m.n_out; j0 += few) {
+
+				const size_t high = (m.n_out - j0 < few) ? (m.n_out - j0) : few;
+
+				turned(buf.data() + j0, P, rows8.data(), T, wide, high);
+
+				for (size_t j = 0; j < high; j++) {
+
+					cplx* row = rows8.data() + j * T;
+
+					if (m.centred && (0 != ((j0 + j) & 1)))
+						for (size_t c = 0; c < wide; c++)
+							row[c] = signed_at(row[c], 1, m.centred);
+
+					store_run(op, out + (j0 + j) * m.S_out, wide, row);
+				}
+			}
 		}
 	});
 
 	return true;
+}
+
+/* The middle at the places `from` .. `to` of a row, which read the
+ * function from `g` on.  One coefficient: a plain loop. */
+template <class Op>
+auto middle_run(const Op op, cplx* row, size_t, unsigned, size_t g, unsigned from, unsigned to) -> decltype(op.mid(g, row[0]), void())
+{
+	cplx* __restrict restrict_row = row + from;
+	const unsigned n = to - from;
+
+	MRLANG_APART
+	for (unsigned e = 0; e < n; e++)
+		restrict_row[e] = op.mid(g + e, restrict_row[e]);
+}
+
+template <class Op>
+auto middle_run(const Op& op, cplx* row, size_t S, unsigned count, size_t g, unsigned from, unsigned to) -> decltype(op.mix(g, row), void())
+{
+	for (unsigned e = from; e < to; e++) {
+
+		cplx v[MRLANG_LINES_MOST];
+
+		for (unsigned c = 0; c < count; c++)
+			v[c] = row[c * S + e];
+
+		op.mix(g + (e - from), v);
+
+		for (unsigned c = 0; c < count; c++)
+			row[c * S + e] = v[c];
+	}
 }
 
 /* The innermost axis: a panel is some neighbouring rows, zero-filled,
@@ -1416,11 +1530,8 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 
 			for (size_t c = 0; c < high; c++) {
 
-				for (unsigned j = 0; j < filled; j++)
-					buf[c * P + j] = B[(r0 + c) * nx + j];
-
-				for (unsigned j = filled; j < P; j++)
-					buf[c * P + j] = czero();
+				memcpy(buf.data() + c * P, B + (r0 + c) * nx, sizeof(cplx) * filled);
+				memset((void*)(buf.data() + c * P + filled), 0, sizeof(cplx) * (P - filled));
 			}
 
 			transformed(buf.data(), high, P, true);
@@ -1429,23 +1540,18 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 
 				const size_t g0 = natural(outer, r0 + c) * P;
 
-				if (outer.centred) {
+				/* One run, or two where the function is read half a
+				 * period on, as in `pass_planes`. */
+				const unsigned half = outer.centred ? P / 2 : 0;
 
-					for (unsigned e = 0; e < P; e++)
-						buf[c * P + e] = op.mid(g0 + place(l, e, 1), buf[c * P + e]);
-
-				} else {
-
-					for (unsigned e = 0; e < P; e++)
-						buf[c * P + e] = op.mid(g0 + e, buf[c * P + e]);
-				}
+				middle_run(op, buf.data() + c * P, 0, 1, g0 + half, 0, P - half);
+				middle_run(op, buf.data() + c * P, 0, 1, g0, P - half, P);
 			}
 
 			transformed(buf.data(), high, P, false);
 
 			for (size_t c = 0; c < high; c++)
-				for (unsigned j = 0; j < filled; j++)
-					B[(r0 + c) * nx + j] = buf[c * P + j];
+				memcpy(B + (r0 + c) * nx, buf.data() + c * P, sizeof(cplx) * filled);
 		}
 	});
 
@@ -1468,35 +1574,6 @@ template <class Op>
 void middle(const Op& op, size_t g, cplx* v, unsigned, long)
 {
 	v[0] = op.mid(g, v[0]);
-}
-
-/* The middle at the places `from` .. `to` of a row, which read the
- * function from `g` on.  One coefficient: a plain loop. */
-template <class Op>
-auto middle_run(const Op& op, cplx* row, size_t, unsigned, size_t g, unsigned from, unsigned to) -> decltype(op.mid(g, row[0]), void())
-{
-	cplx* restrict_row = row + from;
-	const unsigned n = to - from;
-
-	for (unsigned e = 0; e < n; e++)
-		restrict_row[e] = op.mid(g + e, restrict_row[e]);
-}
-
-template <class Op>
-auto middle_run(const Op& op, cplx* row, size_t S, unsigned count, size_t g, unsigned from, unsigned to) -> decltype(op.mix(g, row), void())
-{
-	for (unsigned e = from; e < to; e++) {
-
-		cplx v[MRLANG_LINES_MOST];
-
-		for (unsigned c = 0; c < count; c++)
-			v[c] = row[c * S + e];
-
-		op.mix(g + (e - from), v);
-
-		for (unsigned c = 0; c < count; c++)
-			row[c * S + e] = v[c];
-	}
 }
 
 template <class Op>
