@@ -83,6 +83,23 @@ Tried and left out: the derivative by the poses through the gradient of the imag
 would need one volume a shot in place of two. It is 0.6 % (smooth image) to 2.3 % (sharp
 edges) off, and Gauss-Newton stopped at three times the misfit of the exact one.
 
+## Shots that are not Cartesian
+
+`mr.ShotSense(maps, traj=k, voxel_size=v)` with `k` of `(shots, *samples, 3)`:
+
+- Coils that stay: every shot has a NUFFT of its own, made once for all poses, in the place
+  of the read of the lines. The rest is the Cartesian encoding's: a posed volume at a time,
+  the same derivatives, the same joint fit. Its time grows with the number of shots, so give
+  everything acquired in one pose as one shot.
+- Coils that move: one NUFFT for all shots, at turned positions, with its usual normal. It
+  does not get slower with more shots, but it is an approximation for coils that stay.
+
+A basis over the shots works with both, a phase that moves with the object with coils that
+stay. For coils that move the derivative by the poses is PyTorch's, through the positions of
+the NUFFT, and slow; the joint fit then gains most from the columns: a normal operator took
+about 50 ms with them against 1100 without (5 coils, 64 x 96 x 96, 9000 spokes, cloud CPU), and two
+Gauss-Newton steps of 30 iterations 39 s against 81.
+
 ## Measured
 
 32 x 432 x 496, 3 shots, Ry 4, Rz 2, partial Fourier 0.75 (col32 of pulserver-experiments),

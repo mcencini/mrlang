@@ -25,7 +25,7 @@ from ._coils import (
     coils_of,
     read_maps,
 )
-from ._linop import _DERIVED, FFT, LinearOperator
+from ._linop import _DERIVED, FFT, Diagonal, LinearOperator
 from ._nlop import NonlinearOperator
 from ._sampled import Sampled
 from ._stream import available
@@ -589,7 +589,7 @@ class _ShotLines(LinearOperator):
 
     def _posed(self, passes: torch.Tensor, phase) -> _ShotLines:
         """The same lines in other poses, sharing everything else."""
-        new = object.__new__(_ShotLines)
+        new = object.__new__(type(self))
         new.__dict__.update(
             {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
         )
@@ -615,7 +615,7 @@ class _ShotLines(LinearOperator):
     def _normal(self) -> LinearOperator:
         if self.adjoint:
             return self._squared()
-        new = object.__new__(_ShotLines)
+        new = object.__new__(type(self))
         new.__dict__.update(
             {k: v for k, v in self.__dict__.items() if k not in (*_DERIVED, "_live")}
         )
@@ -783,6 +783,42 @@ class _ShotLines(LinearOperator):
         return out
 
 
+class _ShotSamples(_ShotLines):
+    """The same for shots that are not Cartesian, onto ``(coils, shots, *samples)``:
+    ``encodings`` has a :func:`Sense` for every shot, made once for all poses."""
+
+    def __init__(self, maps, encodings, grid, basis, still) -> None:
+        self.maps, self.encodings, self.grid = maps, encodings, grid
+        self.basis, self.still, self.phase = basis, still, still
+        samples = encodings[0].oshape[1:]
+        some = torch.empty(samples, device="meta")
+        self.shots = [{"row": some}] * len(encodings)
+        lead = () if basis is None else (basis.shape[1],)
+        self.ishape = (*lead, *grid)
+        self.oshape = (maps.shape[0], len(encodings), *samples)
+        self.adjoint = self.normal = False
+
+    def _name(self) -> str:
+        return "ShotSamples" + (".N" if self.normal else ".H" if self.adjoint else "")
+
+    def _mine(self, s: int, y: torch.Tensor) -> torch.Tensor:
+        return y.select(1, s)
+
+    def _through(self, s: int, way: int, image, lines=None) -> None:
+        from ._apply import _run
+
+        E = self.encodings[s]
+        if way != SPREAD and self.still is not None:
+            image.mul_(self.still.conj())
+        if way == READ:
+            lines.copy_(_run(E, image))
+            return
+        source = image if way == NORMAL else lines.contiguous()
+        image.copy_(_run(E.N if way == NORMAL else E.H, source))
+        if self.still is not None:
+            image.mul_(self.still)
+
+
 class _Posed(torch.autograd.Function):
     """Lines of posed images, differentiable in the image and in the poses.  It
     keeps its input and no volume of a shot."""
@@ -861,8 +897,15 @@ class ShotSense:
         excited together and zero elsewhere, a column for every set of slices and
         step of the shift between them.  With ``positions``, or ``masks`` of
         ``(shots, partitions, y)``.
+    traj : ``(shots, *samples, 3)``, optional
+        Instead of ``masks``: non-Cartesian shots, as for :func:`Sense`, ``(x, y,
+        z)`` in grid units.  Samples are ``(coils, shots, *samples)``.  What was
+        acquired in one pose is best given as one shot: with coils that stay every
+        shot has a NUFFT of its own, and a volume is posed for it.  With coils
+        that move there is one NUFFT for all.
     weights : ``(shots, lines)``, optional
-        A factor for every line, with ``positions``.
+        A factor for every line, with ``positions``; ``(shots, *samples)``, for
+        every sample, with ``traj``.
     moving_phase : ``(z, y, x)``, optional
         An image whose phase was put into the maps but moves with the object.
     coil_frame : ``"scanner"`` or ``"object"``
@@ -881,6 +924,7 @@ class ShotSense:
         voxel_size: Sequence[float] = (1.0, 1.0, 1.0),
         *,
         positions: torch.Tensor | None = None,
+        traj: torch.Tensor | None = None,
         basis: torch.Tensor | None = None,
         slice_phase: torch.Tensor | None = None,
         weights: torch.Tensor | None = None,
@@ -893,7 +937,8 @@ class ShotSense:
             raise ValueError(f"coils move with the scanner or object, not {coil_frame}")
         if kernels is not False or isinstance(maps, CoilKernels):
             maps = read_maps(maps, kernels, image_shape)
-        if isinstance(maps, KernelMaps) and coil_frame == "scanner":
+        by_lines = coil_frame == "scanner" and traj is None
+        if isinstance(maps, KernelMaps) and by_lines:
             if not _takes_kernels(maps.device.type):
                 raise RuntimeError(
                     "the mrlang module for rigid motion is older than coil maps as "
@@ -901,8 +946,8 @@ class ShotSense:
                 )
         if maps.dim() != 4:
             raise ValueError(f"maps are (coils, z, y, x), not {tuple(maps.shape)}")
-        if (masks is None) == (positions is None):
-            raise ValueError("give the lines as masks or as positions")
+        if sum(given is not None for given in (masks, positions, traj)) != 1:
+            raise ValueError("give the lines as masks or as positions, or a traj")
         if getattr(maps, "requires_grad", False):
             raise NotImplementedError("the maps of a posed encoding are constants")
         device = maps.device
@@ -912,6 +957,12 @@ class ShotSense:
         self.grid = nz, ny, nx = tuple(int(n) for n in maps.shape[1:])
         self.voxel_size = tuple(float(v) for v in voxel_size)
         self.coil_frame = coil_frame
+        self.traj, self._still = None, None
+        if traj is not None:
+            if slice_phase is not None:
+                raise ValueError("phases over the slices go with lines, not a traj")
+            self._non_cartesian(traj, weights, basis, moving_phase)
+            return
         if slice_phase is None:
             k = torch.arange(nz) - nz // 2
             across = _phases(k, k, nz) / math.sqrt(nz)
@@ -957,19 +1008,8 @@ class ShotSense:
                 weights = weights.to("cpu", torch.complex64)[valid]
             self._valid = valid
         self.shots = len(shots)
-        if basis is not None:
-            if basis.dim() != 2 or basis.shape[1] != self.shots:
-                raise ValueError(
-                    f"a basis is (coefficients, {self.shots} shots), "
-                    f"not {tuple(basis.shape)}"
-                )
-            basis = basis.to(device, torch.complex64).resolve_conj()
-        phase = None
-        if moving_phase is not None:
-            if coil_frame == "object":
-                raise ValueError("a phase moves with the coils in the object's frame")
-            phase = moving_phase.to(device, torch.complex64).reshape(self.grid)
-            phase = torch.where(phase.abs() > 0, phase.sgn(), torch.ones_like(phase))
+        basis = self._over_shots(basis)
+        phase = self._moving(moving_phase)
         self._lines = torch.cat(shots)
         self._owner = torch.repeat_interleave(torch.tensor([len(p) for p in shots]))
         self._basis, self._weights = basis, weights
@@ -1007,6 +1047,51 @@ class ShotSense:
             phase,
         )
 
+    def _over_shots(self, basis: torch.Tensor | None) -> torch.Tensor | None:
+        if basis is None:
+            return None
+        if basis.dim() != 2 or basis.shape[1] != self.shots:
+            raise ValueError(
+                f"a basis is (coefficients, {self.shots} shots), "
+                f"not {tuple(basis.shape)}"
+            )
+        return basis.to(self.maps.device, torch.complex64).resolve_conj()
+
+    def _moving(self, phase: torch.Tensor | None) -> torch.Tensor | None:
+        """The phase that moves with the object, of size one."""
+        if phase is None:
+            return None
+        if self.coil_frame == "object":
+            raise ValueError("a phase moves with the coils in the object's frame")
+        phase = phase.to(self.maps.device, torch.complex64).reshape(self.grid)
+        return torch.where(phase.abs() > 0, phase.sgn(), torch.ones_like(phase))
+
+    def _non_cartesian(self, traj, weights, basis, moving_phase) -> None:
+        if traj.dim() < 3 or traj.shape[-1] != 3:
+            raise ValueError(f"a traj is (shots, *samples, 3), not {tuple(traj.shape)}")
+        device = self.maps.device
+        self.traj, self.shots = traj.to(device, torch.float32), len(traj)
+        self._basis = self._over_shots(basis)
+        if weights is not None:
+            weights = weights.to(device, torch.complex64).resolve_conj()
+            weights = weights.expand(traj.shape[:-1])
+        self._weights, phase = weights, self._moving(moving_phase)
+        if self.coil_frame == "object":
+            return
+        from ._encodings import Sense
+
+        each = [None] * self.shots if weights is None else weights
+        self._still = _ShotSamples(
+            self.maps,
+            [
+                Sense(self.maps, traj=k, weights=w)
+                for k, w in zip(self.traj, each, strict=True)
+            ],
+            self.grid,
+            None if self._basis is None else self._basis.T.contiguous(),
+            phase,
+        )
+
     @property
     def ishape(self) -> tuple[int, ...]:
         lead = () if self._basis is None else (self._basis.shape[0],)
@@ -1025,14 +1110,17 @@ class ShotSense:
             phase = phase.to(device, torch.complex64).resolve_conj()
             phase = phase.expand(self.grid).contiguous()
         if self.coil_frame == "object":
-            A = self._turned_samples(turn, move)
-            if phase is not None:
-                from ._linop import Diagonal
-
-                A = A @ Diagonal(phase, self.grid)
-            return self._place() @ A
+            if self.traj is None:
+                A = self._place() @ self._turned_samples(turn, move)
+            else:
+                A = self._turned_traj(turn, move)
+            return A if phase is None else A @ Diagonal(phase, self.ishape)
         passes = shear_passes(turn, move, self.grid, self.voxel_size)
-        return self._from_lines() @ self._still._posed(passes, phase)
+        return self._to_samples(self._still._posed(passes, phase))
+
+    def _to_samples(self, A: LinearOperator) -> LinearOperator:
+        """What ends with the shots' lines, up to the samples."""
+        return A if self.traj is not None else self._from_lines() @ A
 
     def _from_lines(self) -> LinearOperator:
         """Lines still positions along ``x`` to the samples."""
@@ -1062,10 +1150,7 @@ class ShotSense:
             ],
             -1,
         )
-        extent = torch.tensor(
-            [n * v for n, v in zip(self.grid, self.voxel_size, strict=True)][::-1],
-            dtype=torch.float64,
-        )
+        extent = self._extent()
         k = k / extent
         owner, device = self._owner, self.maps.device
         traj = torch.einsum("lji,lsj->lsi", turn[owner], k) * extent
@@ -1079,13 +1164,39 @@ class ShotSense:
             maps = coils_of(maps, self.grid)
         return Sense(maps, traj=traj, weights=weights, stack=False)
 
+    def _extent(self) -> torch.Tensor:
+        sizes = [n * v for n, v in zip(self.grid, self.voxel_size, strict=True)]
+        return torch.tensor(sizes[::-1], dtype=torch.float64)
+
+    def _turned_traj(self, turn, move) -> LinearOperator:
+        """``_turned_samples`` for any positions: one NUFFT, at ``R^T k``."""
+        from ._encodings import Sense
+
+        device, extent = self.traj.device, self._extent().to(self.traj.device)
+        k = self.traj.flatten(1, -2).to(torch.float64) / extent
+        shape = self.traj.shape
+        turns = (k @ move.to(device)[..., None]).reshape(shape[:-1])
+        weights = torch.polar(torch.ones_like(turns), -2 * math.pi * turns)
+        weights = weights.to(torch.complex64)
+        if self._weights is not None:
+            weights = weights * self._weights
+        traj = (k @ turn.to(device) * extent).reshape(shape).float()
+        maps = self.maps
+        if isinstance(maps, KernelMaps):
+            maps = coils_of(maps, self.grid)
+        more = {"stack": False} if self._basis is None else {"basis": self._basis}
+        return Sense(maps, self.ishape, traj=traj, weights=weights, **more)
+
     def joint(self, rotations=None, shifts=None, unit=None, hold=None) -> JointPoses:
         """The encoding with image and poses as unknowns: :class:`JointPoses`."""
         return JointPoses(self, rotations, shifts, unit, hold)
 
     def __repr__(self) -> str:
+        what = f"{len(self._lines)} lines"
+        if self.traj is not None:
+            what = f"{self.traj[..., 0].numel()} samples"
         return (
-            f"ShotSense({self.shots} shots, {len(self._lines)} lines, "
+            f"ShotSense({self.shots} shots, {what}, "
             f"{self.maps.shape[0]} coils in the {self.coil_frame}'s frame, {self.grid})"
         )
 
@@ -1105,7 +1216,7 @@ class _Columns:
     real numbers ``(numbers, 2 voxels)``, and ``poses``, the small matrix between
     them.  Of a fit's derivatives one has them at a time."""
 
-    #: Making them costs about six normals and halves those that follow.
+    #: Making them costs about six normals and at least halves those that follow.
     WORTH = 12
     #: The part of the memory free that they may take unasked.
     SHARE = 8
@@ -1115,22 +1226,100 @@ class _Columns:
         self.image = self.poses = self.owner = None
         self.calls = self.before = 0
 
-    def wanted(self, owner, size: int, device) -> bool:
+    def wanted(self, owner, size: int, device, cost: int = 0) -> bool:
         """Counts a normal of ``owner``: whether it is to go by the columns.  A
-        derivative does once it was used often enough, or the one before was."""
+        derivative does once it was used often enough, or the one before was.
+        ``cost``: of making them, in normals, where it is more than usual."""
         if self.owner is None or self.owner() is not owner:
             self.before, self.calls = self.calls, 0
             self.owner, self.poses = weakref.ref(owner, self._drop), None
         self.calls += 1
         if self.poses is not None or self.hold is not None:
             return self.poses is not None or self.hold
-        if max(self.before, self.calls - 1) < self.WORTH:
+        if max(self.before, self.calls - 1) < max(self.WORTH, cost):
             return False
         return self.image is not None or size <= available(device) // self.SHARE
 
     def _drop(self, owner) -> None:
         if self.owner is owner:
             self.image = self.poses = None
+
+    def make(self, count: int, size: int, device, column) -> None:
+        """``column(i, into)`` adds the volume of number ``i`` to ``into`` and
+        returns its row of the small matrix."""
+        if self.image is None:
+            self.image = torch.empty(count, 2 * size, device=device)
+        self.image.zero_()
+        rows = [
+            column(i, torch.view_as_complex(self.image[i].view(-1, 2))).cpu()
+            for i in range(count)
+        ]
+        poses = torch.stack(rows)
+        self.poses = ((poses + poses.mT) / 2).to(self.image)
+
+    def apply(self, still: LinearOperator, x: torch.Tensor) -> torch.Tensor:
+        """The normal, with ``still`` that of the image in known poses."""
+        from ._apply import _run
+
+        size = math.prod(still.ishape)
+        out = torch.empty_like(x)
+        image, into = (t[:size].view(still.ishape) for t in (x, out))
+        made = _run(still, image, out=into)
+        if made is not into:
+            into.copy_(made)
+        # The numbers of a pose are real: real products, with half the work.
+        step = x[size:].real.contiguous()
+        real = torch.view_as_real(out[:size]).view(-1)
+        real.addmv_(self.image.mT, step)
+        back = self.image @ torch.view_as_real(x[:size]).reshape(-1)
+        out[size:] = back.addmv_(self.poses, step).to(out)
+        return out
+
+
+class _RecordedJacobian(TorchOp):
+    """A derivative by image and poses as PyTorch records it, for coils that move,
+    where the poses are in the positions of a NUFFT.  ``still``: the encoding in
+    these poses.  Its normal goes by the columns once they are made."""
+
+    def __init__(self, forward, adjoint, shapes, still, columns) -> None:
+        name = "Jacobian of image and poses"
+        super().__init__(forward, *shapes, adjoint=adjoint, name=name)
+        self.still, self.columns = still, columns
+
+    def _normal(self) -> LinearOperator:
+        return self._squared() if self.adjoint else _RecordedNormal(self)
+
+
+class _RecordedNormal(LinearOperator):
+    _native = True
+    _label = "forward and back, or by columns"
+
+    def __init__(self, J: _RecordedJacobian) -> None:
+        self.J, self.ishape, self.oshape = J, J.ishape, J.ishape
+
+    def _name(self) -> str:
+        return "Jacobian of image and poses.N"
+
+    def _reversed(self) -> LinearOperator:
+        return self
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        J, held, x = self.J, self.J.columns, x.contiguous()
+        size = math.prod(J.still.ishape)
+        count = x.numel() - size
+        if not count or not held.wanted(self, 8 * size * count, x.device, count):
+            return J._adjoint(J._forward(x))
+        if held.poses is None:
+
+            def column(i, into):
+                one = torch.zeros_like(x)
+                one[size + i] = 1
+                got = J._adjoint(J._forward(one))
+                into.copy_(got[:size])
+                return got[size:].real
+
+            held.make(count, size, x.device, column)
+        return held.apply(J.still.N, x)
 
 
 class _PoseJacobian(LinearOperator):
@@ -1199,36 +1388,20 @@ class _PoseJacobian(LinearOperator):
     def _by_columns(self, x: torch.Tensor) -> torch.Tensor:
         size, held = self.image.numel(), self.columns
         if held.poses is None:
-            self._make_columns()
-        out = torch.empty_like(x)
-        dimage = x[:size].view(self.image.shape)
-        self.lines.N._apply_native(dimage, out[:size].view(self.image.shape))
-        # The numbers of a pose are real: real products, with half the work.
-        step = x[size:].real.contiguous()
-        real = torch.view_as_real(out[:size]).view(-1)
-        real.addmv_(held.image.mT, step)
-        back = held.image @ torch.view_as_real(x[:size]).reshape(-1)
-        out[size:] = back.addmv_(held.poses, step).to(out)
-        return out
+            held.make(6 * self.by.shape[0], size, x.device, self._column)
+        return held.apply(self.lines.N, x)
 
-    def _make_columns(self) -> None:
-        size, held, count = self.image.numel(), self.columns, 6 * self.by.shape[0]
-        if held.image is None:
-            held.image = torch.empty(count, 2 * size, device=self.image.device)
-        held.image.zero_()
-        poses = torch.zeros(count, count, dtype=torch.float64)
-        for i in range(count):
-            shot, number = divmod(i, 6)
-            rates = torch.zeros(len(self.lines.shots), 5, 3, dtype=torch.float64)
-            rates[shot + 1] = self.by[shot, ..., number]
-            into = torch.view_as_complex(held.image[i].view(-1, 2))
-            found = self.lines._there_and_back(
-                *(self.image, None, rates.tolist(), into.view(self.image.shape)),
-                only=shot + 1,
-            )
-            mine = (self.by[shot] * found[shot + 1, ..., None]).sum((0, 1))
-            poses[i, 6 * shot : 6 * shot + 6] = mine
-        held.poses = ((poses + poses.mT) / 2).to(held.image)
+    def _column(self, i: int, into: torch.Tensor) -> torch.Tensor:
+        shot, number = divmod(i, 6)
+        rates = torch.zeros(len(self.lines.shots), 5, 3, dtype=torch.float64)
+        rates[shot + 1] = self.by[shot, ..., number]
+        found = self.lines._there_and_back(
+            *(self.image, None, rates.tolist(), into.view(self.image.shape)),
+            only=shot + 1,
+        )
+        row = torch.zeros(self.by.shape[0], 6, dtype=torch.float64)
+        row[shot] = (self.by[shot] * found[shot + 1, ..., None]).sum((0, 1))
+        return row.reshape(-1)
 
 
 class JointPoses(NonlinearOperator):
@@ -1285,7 +1458,9 @@ class JointPoses(NonlinearOperator):
     def _within(self, y: torch.Tensor):
         """The same fit by what the data are in front of the transform along the
         lines, which keeps all distances: the lines alone, not the grid."""
-        if self.encoding.coil_frame != "scanner":
+        if self.encoding._still is None:
+            return self, y
+        if self.encoding.traj is not None:
             return self, y
         return _JointLines(self), self.encoding._from_lines().H(y)
 
@@ -1299,8 +1474,10 @@ class JointPoses(NonlinearOperator):
     def _evaluate_and_linearize(self, x: torch.Tensor):
         x = x.detach()
         image, *poses = self.split(x)
-        if self.encoding.coil_frame == "scanner":
+        if self.encoding._still is not None:
             seen, J = self._by_passes(image, x[self.size :].real)
+            if self.encoding.traj is not None:
+                return seen, J
             rest = self.encoding._from_lines()
             return rest(seen), rest @ J
         A = self.encoding.posed(*poses)
@@ -1322,7 +1499,8 @@ class JointPoses(NonlinearOperator):
                 back = torch.autograd.grad(out, given, y)
             return torch.cat([back[0].reshape(-1), back[1].to(torch.complex64)])
 
-        return A(image), self._jacobian(forward, adjoint, self.oshape)
+        shapes = self.ishape, self.oshape
+        return A(image), _RecordedJacobian(forward, adjoint, shapes, A, self._columns)
 
     def _by_passes(self, image: torch.Tensor, steps: torch.Tensor):
         """The lines and their derivative, in front of the transform along them,
@@ -1344,10 +1522,6 @@ class JointPoses(NonlinearOperator):
         return lines(image), _PoseJacobian(
             lines, image, torch.stack(by, -1), self._columns
         )
-
-    def _jacobian(self, forward, adjoint, oshape) -> LinearOperator:
-        name = "Jacobian of image and poses"
-        return TorchOp(forward, self.ishape, oshape, adjoint=adjoint, name=name)
 
     def __repr__(self) -> str:
         return f"JointPoses({self.encoding!r})"
