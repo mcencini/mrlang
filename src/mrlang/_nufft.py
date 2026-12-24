@@ -487,7 +487,7 @@ class _SetWalk(LinearOperator):
         )
 
     def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
-        from ._apply import _run
+        from ._apply import _run, one_kernel
 
         terms = self.terms
         if x.device != self.device:
@@ -538,20 +538,11 @@ class _SetWalk(LinearOperator):
                     one
                     and x.device.type == "cuda"
                     and y.is_contiguous()
-                    and self._one_kernel(terms[i][1], x)
+                    and one_kernel(terms[i][1], x)
                 )
             out = y if out is None else out.add_(y)
             del y
         return out
-
-    @staticmethod
-    def _one_kernel(op, x) -> bool:
-        from ._apply import _plan
-
-        try:
-            return len(_plan(op, x.device, torch.complex64).steps) == 1
-        except Exception:
-            return False
 
 
 #: The Toeplitz normals alive now, by what they were made from.
