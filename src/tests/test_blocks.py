@@ -4,8 +4,10 @@ their fixed points against the converged solvers."""
 
 import copy
 import dataclasses
+import gc
 import pickle
 import types
+import weakref
 
 import card_on_host
 import mrlang as mr
@@ -436,6 +438,29 @@ def test_pridu_solves_what_admm_does():
     assert rel(mr.pridu(A.N, b, order, iters=600, ratio=0.3, x0=want), want) < 1e-4
     zero = torch.zeros_like(b)
     assert not mr.pridu(A.N, zero, priors).any()
+
+
+@pytest.mark.parametrize("name", ["ist", "fista", "admm", "pridu"])
+def test_a_step_leaves_nothing_to_the_garbage_collector(name):
+    """What a step made is gone with its state, though a cycle would keep it."""
+    A, b = problem("cpu", (16, 12))
+    block = blocks(A, False, "cpu")[name]()
+    state = block(block.start(A.N, b.clone().requires_grad_()), A.N)
+    maps = weakref.ref(b := torch.ones(4, dtype=torch.complex64))
+    gc.collect()
+    gc.disable()
+    try:
+        moved = mr.Diagonal(b).to("cpu", copy=True)
+        del b
+        assert maps() is None and moved is not None
+        made = block(state, A.N)
+        gone = [weakref.ref(v) for v in vars(made).values() if torch.is_tensor(v)]
+        kept = [weakref.ref(v) for v in vars(state).values() if torch.is_tensor(v)]
+        del made
+        alive = [r() for r in gone if r() is not None]
+        assert all(any(v is k() for k in kept) for v in alive)
+    finally:
+        gc.enable()
 
 
 # --- a card's version -----------------------------------------------------------------

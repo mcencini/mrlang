@@ -336,25 +336,8 @@ class Native:
 
     def finish(self, made):
         """The arrays of what a step made: in dictionaries, tuples, or alone."""
-        wanted: list[Value] = []
-
-        def look(v):
-            if isinstance(v, dict | list | tuple):
-                for w in v.values() if isinstance(v, dict) else v:
-                    look(w)
-            elif isinstance(v, Value) and v.tensor is None:
-                wanted.append(v)
-
-        def arrays(v):
-            if isinstance(v, dict):
-                return {k: arrays(w) for k, w in v.items()}
-            if isinstance(v, list | tuple):
-                return tuple(arrays(w) for w in v)
-            return v.tensor if isinstance(v, Value) else v
-
-        look(made)
-        self._run(wanted)
-        return arrays(made)
+        self._run([v for v in _values(made) if v.tensor is None])
+        return _arrays(made)
 
     def materialize(self, v) -> torch.Tensor:
         """One array now.  Others that the step still refers to are made too."""
@@ -415,6 +398,26 @@ class Native:
         for v in wanted:
             v.tensor = found[v.at]
         self._begin()
+
+
+# Functions of the module: one inside another that calls itself is a cycle, and
+# would keep the arrays of a step until Python's garbage collector runs.
+def _values(v):
+    """The ``Value``s in dictionaries, lists and tuples."""
+    if isinstance(v, dict | list | tuple):
+        for w in v.values() if isinstance(v, dict) else v:
+            yield from _values(w)
+    elif isinstance(v, Value):
+        yield v
+
+
+def _arrays(v):
+    """The same with their arrays instead."""
+    if isinstance(v, dict):
+        return {k: _arrays(w) for k, w in v.items()}
+    if isinstance(v, list | tuple):
+        return tuple(_arrays(w) for w in v)
+    return v.tensor if isinstance(v, Value) else v
 
 
 def _number(c, values) -> float:
