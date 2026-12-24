@@ -3,7 +3,7 @@ encodings' solves and the denoiser take forward and backward, and what is held t
 
     python src/tests/bench_whole.py [cpu|cuda] [shape=96x96x96] [enc=cartesian|radial]
         [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
-        [card=8G] [repeats=2]
+        [card=8G] [repeats=2] [summary=1]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
@@ -14,6 +14,7 @@ Memory is above what was in use before the step, so without the operator, ``b`` 
 the network; what these take is printed.  An image is all coefficients.
 """
 
+import gc
 import math
 import sys
 import time
@@ -28,7 +29,7 @@ import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_iteration import CARD, MIB, Meter  # noqa: E402
 from bench_tolerance import problem  # noqa: E402
-from mrlang import _denoiser, _native  # noqa: E402
+from mrlang import _denoiser, _native, _runtime  # noqa: E402
 from mrlang._stream import _bytes  # noqa: E402
 
 device = "cuda" if CARD else "cpu"
@@ -99,6 +100,24 @@ class Stages:
         return timed
 
 
+def summary(N, meter) -> None:
+    """What a card holds before the step: tensors, PyTorch's pool, and the rest."""
+    used, pool = torch.cuda.memory_allocated() / MIB, torch.cuda.memory_reserved() / MIB
+    print(f"in use {meter.now():.0f} MiB: tensors {used:.0f}, pool {pool:.0f}")
+    gc.collect()
+    kept = {}
+    for t in gc.get_objects():
+        if type(t) is torch.Tensor and t.is_cuda:
+            kept[t.untyped_storage().data_ptr()] = t
+    for t in sorted(kept.values(), key=lambda t: -t.untyped_storage().nbytes())[:12]:
+        size = t.untyped_storage().nbytes() / MIB
+        print(f"  {size:.0f} MiB {tuple(t.shape)} {t.dtype}")
+    _runtime.release_scratch()
+    torch.cuda.empty_cache()
+    print(f"without the kernels' scratch {meter.now():.0f} MiB")
+    print(N.plan(torch.device("cuda", 0)))
+
+
 def main() -> None:
     rest = None
     if "card" in given:
@@ -122,6 +141,8 @@ def main() -> None:
         run = stages.around(run, lambda *_: f"denoiser {way[0]}")
         setattr(_denoiser._Patched, name, staticmethod(run))
     _, ready = meter.cut()
+    if "summary" in given:
+        summary(N, meter)
     way = [""]
     for _ in range(int(given.get("repeats", 2))):
         stages.rows.clear()
