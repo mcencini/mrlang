@@ -16,15 +16,63 @@ Halide's src/autoschedulers/adams2019 (cost_model_generator.cpp, `loss`).
 """
 
 import argparse
+import functools
+import json
 import math
 import statistics
 
 import cost_cases
 import numpy as np
-from mrlang import _choices, _counts
+from mrlang import _choices, _counts, _runtime, _schedules
 from scipy.optimize import least_squares
 
 NAMES = ("memory", "cache", "library", "apart", "lines", "launch", "products")
+NAMES += ("fast", "crossing")
+#: Ways of a normal operator off the grid (``bench_choices.py --schedules``).
+SCHEDULES = ("sets", "grid", "pairs", "octet", "units")
+#: The lengths paired_cuda.so has for the octet (MRLANG_OCTET_SIZES).
+OCTET = (32, 64, 128, 192, 256, 384, 512)
+
+
+def schedules(r: dict, m) -> list:
+    """The schedules of a record's operator, as ``NUFFT._schedules`` lists them."""
+    n, rank = tuple(r["shape"]), r.get("rank", 1)
+    long = tuple(_runtime.line_length(2 * k - 1) for k in n)
+    entries = rank * (rank + 1) // 2
+    narrow = rank > 1 and 4 * entries * math.prod(long) > 16 << 20
+    grid = [min((p for p in OCTET if p >= 2 * k - 1), default=0) for k in n]
+    budget = r["budget_MiB"] << 20 if "budget_MiB" in r else 32 << 30
+    return _schedules.found(
+        m,
+        r["coils"],
+        rank,
+        n,
+        long,
+        storage=2 if narrow else 4,
+        has=SCHEDULES[:3] + (("octet",) if rank == 1 else ()) + ("lines",),
+        fast=lambda k: rank == 4
+        and narrow
+        and len(n) == 3
+        and k in (0, 2)
+        and {*n[:k], *long[k:]} <= _runtime.FAST_LENGTHS,
+        slots=lambda unit: 2 if unit <= budget // 8 else 1,
+        octet_grid=tuple(grid) if len(n) == 3 and all(grid) else None,
+    )
+
+
+def told(r: dict, m) -> float:
+    """Predicted seconds for a record."""
+    if r["variant"] not in SCHEDULES:
+        q, k = _kept_passes(json.dumps(r, sort_keys=True))
+        return k * _choices.seconds(q, m)
+    name = "lines" if r["variant"] == "units" else r["variant"]
+    wanted = name, r.get("splits", 0)
+    return next(s.seconds for s in schedules(r, m) if (s.name, s.splits) == wanted)
+
+
+@functools.cache
+def _kept_passes(record: str) -> tuple[list, int]:
+    return passes(json.loads(record))
 
 
 def passes(r: dict) -> tuple[list, int]:
@@ -34,10 +82,14 @@ def passes(r: dict) -> tuple[list, int]:
         times, r["frames"] = r["frames"], 1
     times *= 2 ** r.get("splits", 0)
     if len(r["shape"]) == 3 and kind(r) == "cuda":
-        times, r["coils"] = times * r["coils"], 1  # a coil at a time
+        # A coil at a time, unless said.
+        some = r.get("slab", 1)
+        times, r["coils"] = times * math.ceil(r["coils"] / some), some
+    elif "slab" in r:
+        times, r["coils"] = times * math.ceil(r["coils"] / r["slab"]), r["slab"]
     op = cost_cases.made(r)
-    count = _counts.lines if r["variant"].startswith("lines") else _counts.plain
-    return count(op), times
+    name = r["variant"].partition("-")[0]
+    return getattr(_counts, name)(op), times
 
 
 def kind(r: dict) -> str:
@@ -52,14 +104,13 @@ def group(r: dict) -> tuple:
 
 
 def fitted(rows: list, raw) -> dict:
-    counted = [passes(r) for r in rows]
     took = np.array([r["ms"] * 1e-3 for r in rows])
 
     def off(p):
         m = scaled(raw, dict(zip(NAMES, np.exp(p), strict=True)))
-        told = np.array([_choices.seconds(q, m) * k for q, k in counted])
+        predicted = np.array([told(r, m) for r in rows])
         # A weak pull towards 1: a number no timing speaks about stays there.
-        return np.concatenate([np.log(told / took), 0.1 * p])
+        return np.concatenate([np.log(predicted / took), 0.1 * p])
 
     best = None
     for seed in range(6):
@@ -84,15 +135,14 @@ def scaled(raw, reached: dict):
 def judged(rows: list, m, verbose: bool) -> None:
     ratios, groups = [], {}
     for r in rows:
-        q, k = passes(r)
-        told = 1e3 * k * _choices.seconds(q, m)
-        ratios.append(told / r["ms"])
-        groups.setdefault(group(r), []).append((r, told))
+        ms = 1e3 * told(r, m)
+        ratios.append(ms / r["ms"])
+        groups.setdefault(group(r), []).append((r, ms))
         if verbose:
             print(
                 f"  {r['case']:16s}{str(r['shape']):16s}{r['coils']:3d} coils "
                 f"{r['variant']:10s}{r.get('splits', 0)} {r['ms']:9.2f} ms, "
-                f"told {told:9.2f}, {told / r['ms']:.2f}"
+                f"told {ms:9.2f}, {ms / r['ms']:.2f}"
             )
     away = [abs(math.log(v)) for v in ratios]
     print(
@@ -138,7 +188,7 @@ def main() -> None:
     args = parser.parse_args()
     rows = [r for r in cost_cases.records() if "failed" not in r]
     # cuFFTDx has a transform rate of its own; not a choice of the formula.
-    rows = [r for r in rows if r["variant"] != "lines-dx"]
+    rows = [r for r in rows if r["variant"] not in ("lines-dx", "default")]
     for device in sorted({r["device"] for r in rows}):
         raw = next((m for n, m in _choices.MACHINES.items() if device in n), None)
         if raw is None:

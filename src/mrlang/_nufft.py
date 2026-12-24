@@ -591,19 +591,6 @@ def _slots(slot: int, device: torch.device) -> int:
     return 2 if slot <= budget // 8 else 1
 
 
-def _pairs_fit(pair: int, on_host: bool, device: torch.device) -> bool:
-    """Whether the pair kernels are a default: what they hold on the card, the
-    slots of a pair (`pair` bytes each) or all four pairs of a small function,
-    takes at most half of the budget.  The slots are those the walk will take:
-    counted as two where it takes one, 256^3 at rank 4 under 2 GB went to the
-    sets (A40, 2 coils: 648 ms and 4900 MiB, against 166 ms and 3360 MiB for
-    the pairs in one slot)."""
-    from . import _stream
-
-    budget = _stream.available(device)
-    return pair * (_slots(pair, device) if on_host else 4) <= budget // 2
-
-
 #: The number of axes folded while a function is made; None: from memory.
 FOLDS = None
 #: The plan a function is made with; None: the operator's own tolerance
@@ -858,38 +845,12 @@ class NUFFT(LinearOperator):
         return out
 
     def _count_costs(self, out: LinearOperator) -> None:
-        """What every schedule this normal operator could have taken is
-        estimated to cost (``_cost.py``), kept with the one that was taken
-        for ``plan()`` to print.  It decides nothing."""
-        from . import _paired, _runtime
-
-        if self.basis is not None or any(self._whole_axes()):
+        """What every schedule this normal operator could have taken on its card is
+        predicted to cost, kept with the one that was taken for ``plan()``."""
+        if self.traj.device.type != "cuda" or self.toeplitz is not True:
             return
-        device = self.traj.device
-        has = {}
-        if device.type == "cuda":
-            if len(self.spatial) == 3:
-                has["pairs"] = _paired.takes(self.spatial, 1)
-                has["octet"] = _paired.octet_grid(self.spatial)
-            long = tuple(_runtime.line_length(2 * n - 1) for n in self.spatial)
-            has["lines"] = long if all(long) else None
-        if isinstance(out, _paired.Pairs):
-            chosen = "pairs"
-        elif isinstance(out, _paired.Octet):
-            chosen = "octet"
-        elif self.toeplitz == "lines" or self._panels():
-            chosen = "lines"
-        elif getattr(out, "_sets", False) or isinstance(out, _SetWalk):
-            chosen = "sets"
-        else:
-            chosen = "doubled grid"
         try:
-            out._costs = {
-                "spatial": self.spatial,
-                "has": has,
-                "chosen": chosen,
-                "device": device.type,
-            }
+            out._costs = {"found": self._schedules(), "chosen": self._scheduled()}
         except AttributeError:
             pass
 
@@ -936,7 +897,8 @@ class NUFFT(LinearOperator):
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
         whole = self._whole_axes()
-        by_sets = any(whole) or self._by_sets(self.traj.device)
+        taken = self._scheduled()
+        by_sets = any(whole) or taken.name != "grid"
         if not by_sets:
             whole = (False,) * ndim
         big = tuple(n if w else 2 * n for n, w in zip(self.spatial, whole, strict=True))
@@ -986,7 +948,7 @@ class NUFFT(LinearOperator):
             psf = torch.fft.fftn(psf, dim=axes)
             return torch.fft.fftshift(psf, dim=axes)
 
-        if self._part is not None or self.toeplitz == "lines" or self._panels():
+        if self._part is not None or taken.name == "lines":
             return self._zero_filled(psf_points, energy, big, whole)
         if not by_sets:
             return self._on_the_doubled_grid(transfer, energy, big)
@@ -1147,10 +1109,8 @@ class NUFFT(LinearOperator):
         # bartorch's pair kernels, where asked for and where they exist: a
         # real function on a cubic grid they were compiled for.
         paired = pairs_on_host = False
-        if self.toeplitz == "pairs" or (
-            self.toeplitz is True and device.type == "cuda"
-        ):
-            from . import _paired, _stream
+        if taken.name == "pairs":
+            from . import _paired
 
             count = 1 if self.basis is None else self.basis.shape[0]
             paired = (
@@ -1180,26 +1140,13 @@ class NUFFT(LinearOperator):
                 self._pairs_kept = self.storage or (
                     torch.bfloat16 if pairs_on_host else None
                 )
-            if paired and self.toeplitz is True:
-                # RTX 4060, 192^3, everything resident: 4 coils 72 ms
-                # against 247 ms for the generated set kernels, same result
-                # to 5e-7; 4 coefficients 62 ms against 234 ms.
-                size = 2 if self._pairs_kept is torch.bfloat16 else 4
-                pair = 2 * size * entries * math.prod(self.spatial)
-                paired = _pairs_fit(pair, pairs_on_host, device)
             if paired:
                 streamed = False
-        # bartorch's octet kernels, by hand for now: all eight sets at once
-        # for one coefficient, on a grid whose axes need not be equal.
-        # RTX 4060, 4 coils: 192^3 65.7 ms (pairs 72, sets 248); 128x160x192
-        # 40.5 ms (sets 107); 64^3 1.2 ms (sets 3.4); same result to 9e-7.
-        # So they are the default where they exist and their function, on
-        # the zero-filled grid, fits half of the budget.
+        # bartorch's octet kernels: all eight sets at once for one coefficient,
+        # on a grid whose axes need not be equal.
         octet = False
-        if self.toeplitz == "octet" or (
-            self.toeplitz is True and device.type == "cuda"
-        ):
-            from . import _paired, _stream
+        if taken.name == "octet":
+            from . import _paired
 
             grid = (
                 _paired.octet_grid(self.spatial)
@@ -1213,12 +1160,6 @@ class NUFFT(LinearOperator):
                     "no basis, and axes of at most half the longest length "
                     "paired_cuda.so was built for"
                 )
-            if octet and self.toeplitz is True:
-                # The function, and what one coil's passes hold in transit.
-                need = 4 * math.prod(grid)
-                need += 8 * grid[0] * self.spatial[2] * (self.spatial[1] + grid[1])
-                budget = _stream.available(device)
-                octet = need <= budget // 2
             if octet:
                 streamed = paired = False
                 tight["on"] = True
@@ -1472,7 +1413,7 @@ class NUFFT(LinearOperator):
 
     def _panels(self) -> bool:
         """Whether A^H A is, by default, the convolution on the zero-filled
-        grid run as panels of lines: on the CPU, where the cost model finds it
+        grid run as panels of lines on the CPU: where the cost model finds it
         cheaper than a frequency set after the other, at the best length for
         each (``_cost.convolved``), and its memory allows it.
 
@@ -1485,8 +1426,6 @@ class NUFFT(LinearOperator):
         from . import _cost, _runtime, _stream
 
         device = self.traj.device
-        if device.type == "cuda":
-            return self._shared_on_a_card()
         whole = self._whole_axes()
         if (
             self.toeplitz is not True
@@ -1515,93 +1454,91 @@ class NUFFT(LinearOperator):
         held = _cost.shared(self.spatial, rank, real, host=True, lengths=long)
         return _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget)
 
-    def _shared_on_a_card(self) -> bool:
-        """Whether A^H A is, by default on a card, the generated convolution
-        on the zero-filled grid with every pass shared: in 3-D, with a real
-        subspace basis, while the whole function and the kernel's volumes
-        take at most half of the memory budget (``_units_for``).  Memory
-        first: where that does not fit, bartorch's pair kernels with their
-        streamed function stay the default, which hold a third less.
+    def _scheduled(self):
+        """The schedule A^H A takes (``_schedules.Schedule``): the one asked for by
+        name, or on a card the fastest whose memory fits, or on the CPU the
+        convolution on the zero-filled grid or the frequency sets.
 
-        A40, rank 4, whole card, time and peak: 192^3 with 4 coils, 73 ms
-        and 2954 MiB against 108 ms and 2010 MiB for the pairs; 256^3 with 2
-        coils, 70 ms and 6272 MiB against 119 ms and 4000 MiB; with 6 coils,
-        258 against 349 ms.  With one coefficient the octet kernels are the
-        same schedule by hand and keep their place.
-        """
-        from . import _runtime
+        A name is still held to the budget (A40, 256^3, rank 4: ``lines`` took
+        10.7 GiB under a budget of 8): in as many units as it takes."""
+        from . import _schedules, _stream
 
-        device = self.traj.device
-        if not (
-            self.toeplitz is True
-            and device.type == "cuda"
-            and len(self.spatial) == 3
-            and self.basis is not None
-            and 2 <= self.basis.shape[0] <= 8
-            and _basis_is_real(self.basis)
-            and not getattr(self, "_sets_only", False)
-            and not any(self._whole_axes())
-            and self._stream_sets is None
-            and self._stream_pairs is None
-            and self._splits == 0
-            and _runtime.lines() is not None
-            and all(_runtime.line_length(2 * n - 1) for n in self.spatial)
-        ):
-            return False
-        return self._units_for(device) == 0
-
-    def _by_sets(self, device: torch.device) -> bool:
-        """Whether A^H A walks the frequency sets (lean) or transforms the
-        doubled grid (one pair of transforms instead of 2^d pairs).
-
-        Measured: on the CPU the sets are as fast or faster and far leaner
-        (3-D, 8 coils, 4 coefficients, 64^3: 192 MiB against 1024 MiB), so
-        they are always used there.  On an RTX 4060 a 2-D operator is bound
-        by the number of launches and the doubled grid is about twice as
-        fast (8 x 256^2: 1.1 to 1.7 ms against 2.9 to 7.3 ms) for 12 MiB
-        more.  In 3-D (8 x 96^3) the sets are leaner, 106 MiB against 113,
-        93 with a bfloat16 function and 80 in slabs of two coils, and run
-        in 32 to 49 ms against 34 to 41: memory decides, as in bartorch.
-        So on a card: the doubled grid in 1-D and 2-D while one coil of it
-        fits a tenth of the memory budget, the sets otherwise.
-        ``toeplitz="sets"`` or ``"grid"`` decides by hand.
-        """
-        if self.toeplitz in ("sets", "grid", "pairs", "octet", "lines"):
-            return self.toeplitz != "grid"
-        ndim = len(self.spatial)
-        if device.type != "cuda" or ndim == 3:
-            return True
-        from . import _stream
-
-        coil = 2 * 8 * 2**ndim * math.prod(self.ishape[1:] or self.ishape)
+        device, how = self.traj.device, self.toeplitz
+        by_hand = how in ("sets", "grid", "pairs", "octet")
+        if by_hand or device.type != "cuda":
+            if how is True:
+                how = "lines" if self._panels() else "sets"
+            return _schedules.Schedule(how, 0.0, 0)
+        found = self._schedules()
         budget = _stream.available(device)
-        return coil > budget // 10
+        if how == "lines":
+            lines = [s for s in found if s.name == "lines"]
+            lines = lines or [_schedules.Schedule("lines", 0.0, 0)]
+            fits = [s for s in lines if s.held <= _schedules.SHARE * budget]
+            return fits[0] if fits else lines[-1]
+        return _schedules.best(found, budget)
 
-    def _units_for(self, device: torch.device) -> int:
-        """The fewest axes taken by parity for which what the zero-filled
-        convolution holds on a card for one coil stays within half of the
-        memory budget: none is every set at once, each one more halves the
-        function on the card (its units cross from host memory through the
-        slots) and the volumes between the passes.  A schedule asked for by
-        name is still held to the budget (A40, 256^3, rank 4: ``lines``
-        took 10.7 GiB under a budget of 8)."""
-        if device.type != "cuda":
-            return 0
-        from . import _cost, _stream
+    def _schedules(self) -> list:
+        """Every way this normal operator can run on its card."""
+        from . import _choices, _paired, _runtime, _schedules
 
-        budget = _stream.available(device)
-        ndim = len(self.spatial)
-        rank = 1 if self.basis is None else self.basis.shape[0]
+        device, n, whole = self.traj.device, self.spatial, self._whole_axes()
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
         real = self.basis is None or _basis_is_real(self.basis)
-        narrow = self._narrow(math.prod(2 * n for n in self.spatial))
-        each = 2 if narrow == torch.bfloat16 else _cost.REAL
-        held = _cost.shared(self.spatial, rank, real, each)
-        splits = 0
-        while held > budget // 2 and splits < ndim:
-            splits += 1
-            unit = 2 ** (ndim - splits)
-            held = _cost.streamed(self.spatial, rank, real, each, unit=unit)
-        return splits
+        lead = math.prod(self.ishape[: len(self.ishape) - len(n)])
+        long = _line_lengths(n, device, whole)
+        narrow = self._narrow(math.prod(long)) is torch.bfloat16
+        pairs = real and not any(whole) and _paired.takes(n, rank)
+        by_hand = self._stream_sets is not None
+        if self._stream_pairs is not None and pairs:
+            has, by_hand = ["pairs"], True
+        elif by_hand or any(whole):
+            has = ["sets"]
+        else:
+            has = ["sets", "grid", *(("pairs",) if pairs else ())]
+        if self.toeplitz == "lines" or (
+            real
+            and rank <= 8
+            and not all(whole)
+            and not getattr(self, "_sets_only", False)
+            and not by_hand
+            and _runtime.lines() is not None
+            and all(
+                w or _runtime.line_length(2 * k - 1)
+                for k, w in zip(n, whole, strict=True)
+            )
+        ):
+            has.append("lines")
+        grid = None
+        if self.basis is None and not any(whole) and not by_hand:
+            grid = _paired.octet_grid(n)
+            if grid is not None:
+                has.append("octet")
+
+        def fast(splits: int) -> bool:
+            return (
+                rank == 4
+                and narrow
+                and len(n) == 3
+                and splits in (0, 2)
+                and _runtime.fast_lines() is not None
+                and {*n[:splits], *long[splits:]} <= _runtime.FAST_LENGTHS
+            )
+
+        return _schedules.found(
+            _choices.machine(device),
+            max(lead // rank, 1),
+            rank,
+            n,
+            long,
+            whole=whole,
+            storage=2 if narrow else 4,
+            real=real,
+            has=tuple(has),
+            fast=fast,
+            slots=lambda unit: _slots(unit, device),
+            octet_grid=grid,
+        )
 
     def _zero_filled(self, psf_points, energy, big, whole) -> LinearOperator:
         """The normal as one convolution: the image zero-filled along each
@@ -1624,7 +1561,7 @@ class NUFFT(LinearOperator):
         if self._part is not None:
             splits = len(self._part)
         else:
-            splits = max(min(int(self._splits), ndim), self._units_for(device))
+            splits = max(min(int(self._splits), ndim), self._scheduled().splits)
         if splits and any(whole):
             raise ValueError("units of the zero-filled grid take no axis on the grid")
         long = tuple(
@@ -1943,7 +1880,7 @@ class NUFFT(LinearOperator):
         divided where it leaves a device with less.  Radial, rank 4, 8 coils,
         64x160x128, one CPU core: 2.85 s whole, 3.48 s in two parts, 6.24 s in
         four.  So more only where what is left does not fit half of the memory
-        budget, as in ``_units_for``, or by hand (``low_memory``).
+        budget, as in ``_schedules.best``, or by hand (``low_memory``).
         """
         from . import _cost, _runtime, _stream
 

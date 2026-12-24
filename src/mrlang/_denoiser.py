@@ -198,6 +198,7 @@ class Denoiser(nn.Module):
     channels_last : "auto" or bool
         Store the features of a voxel next to each other.  By itself on a card where
         that is faster, and on the CPU with bfloat16.
+        A card does so without gradients only: with them it runs the network itself.
 
     What is ``"auto"`` is timed on the first passes over patches of a shape, and the
     fastest is kept: a card that waits for Python, with small patches or 2-D images,

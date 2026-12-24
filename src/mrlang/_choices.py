@@ -24,15 +24,17 @@ comes before time: what does not fit the budget is not a candidate.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import functools
 import math
 import os
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 
 import torch
 
-from . import _counts, _wisdom
+from . import _counts, _stream, _wisdom
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
@@ -60,8 +62,12 @@ class Machine:
     launch: float  # seconds a call costs
     workers: float = 0.0  # threads that take an image each; 0 on a card
     products: float = 0.0  # products between transforms; 0: as the cache gives them
+    fast: float = 0.0  # as ``lines``, with cuFFTDx inside; 0: no better
+    crossing: float = 6e9  # bytes from page-locked host memory, PCIe 3.0 x8
 
     def __post_init__(self):
+        if not self.fast:
+            object.__setattr__(self, "fast", self.lines)
         if not self.products:
             object.__setattr__(self, "products", self.cache / 24)
 
@@ -69,13 +75,14 @@ class Machine:
 #: Raw speeds by name, for a start without measuring (``measured`` on each).
 MACHINES: dict[str, Machine] = {
     "NVIDIA A40": Machine(
-        memory=4.24e11,
-        cache=2e12,
+        memory=5.53e11,
+        cache=6.1e11,
         holds=6 * 2**20,
-        library=1e13,
-        apart=4.21e10,
+        library=3.0e11,
+        apart=2.22e11,
         lines=4.49e11,
-        launch=7e-06,
+        launch=6.3e-06,
+        crossing=2.449e10,
     ),
     "Intel(R) Xeon(R) Processor @ 2.30GHz": Machine(
         memory=2.74e10,
@@ -93,13 +100,15 @@ MACHINES: dict[str, Machine] = {
 #: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
-        "memory": 1.06,
-        "cache": 1.45,
-        "library": 1.04,
-        "apart": 0.818,
-        "lines": 0.882,
-        "launch": 1.07,
-        "products": 25.0,
+        "memory": 0.876,
+        "cache": 2.32,
+        "library": 4.4,
+        "apart": 0.153,
+        "lines": 0.942,
+        "launch": 0.453,
+        "products": 138.0,
+        "fast": 13.6,
+        "crossing": 0.988,
     },
     "cpu": {
         "memory": 1.04,
@@ -131,11 +140,19 @@ def seconds(passes: list[_counts.Pass], m: Machine) -> float:
 # --- the machine ------------------------------------------------------------
 
 
+def _driver() -> int:
+    """The version of CUDA the card's driver speaks, such as 12080."""
+    version = ctypes.c_int(0)
+    file = "nvcuda.dll" if os.name == "nt" else "libcuda.so.1"
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL(file).cuDriverGetVersion(ctypes.byref(version))
+    return version.value
+
+
 @functools.cache
 def _name(kind: str, index: int) -> str:
     if kind == "cuda":
-        driver = getattr(torch._C, "_cuda_getDriverVersion", lambda: 0)()
-        return f"{torch.cuda.get_device_properties(index).name}|{driver}"
+        return f"{torch.cuda.get_device_properties(index).name}|{_driver()}"
     from ._runtime import cpu_level
 
     model = ""
@@ -235,14 +252,20 @@ def measured(device: torch.device) -> Machine:
 
     library, apart = transform((0, 1, 2)), transform((0, 1))
     m = Machine(memory, cache, holds, library, apart, library, launch, workers)
+    if card:
+        waiting = torch.ones(1 << 24).pin_memory()
+        there = torch.empty_like(waiting, device=device)
+        took = _best(lambda: there.copy_(waiting), device)
+        m = replace(m, crossing=4 * waiting.numel() / took)
     try:
         from ._apply import _run
 
-        op = _probe_operator(n // 2, device)
+        # On a card large enough that starting its kernels is little of it.
+        op = _probe_operator(96 if card else n // 2, device)
         v = torch.ones(op.ishape, dtype=torch.complex64, device=device)
         took = _best(lambda: _run(op, v), device)
         lines = sum(p.work for p in _counts.lines(op)) / took
-        m = Machine(memory, cache, holds, library, apart, lines, launch, workers)
+        m = replace(m, lines=lines, fast=lines)
     except Exception:  # no such library here: nothing to choose either
         pass
     return m
@@ -343,15 +366,77 @@ def pick(what: str, case: tuple, costs: dict, runs, device: torch.device) -> str
     return first
 
 
-def kernel_of(op, text: str, runs, device: torch.device) -> str:
-    """``"plain"`` or ``"lines"``: which of an operator's two kernels runs."""
+def _apart(places: torch.Tensor, kept: int) -> bool:
+    """Whether a table of places gives every sampled point an entry of its own,
+    in order, as ``keep_places`` makes it: then the entries can be gathered."""
+    at, flat = 0, places.reshape(-1)
+    for part in flat.split(1 << 22):
+        part = part[part >= 0]
+        want = torch.arange(at, at + len(part), dtype=part.dtype, device=part.device)
+        if not torch.equal(part, want):
+            return False
+        at += len(part)
+    return at == kept
+
+
+def _level(t: torch.Tensor) -> bool:
+    """Whether a table or a function is the same all along its last axis."""
+    return all(bool((part == part[..., :1]).all()) for part in t.split(16))
+
+
+def inside(op) -> bool | None:
+    """How an operator runs inside the library's transform
+    (runtime/cuda/lines/callbacks.cuh): whether the function between its
+    transforms is the same along the last axis, as for phase encodes with whole
+    readouts, so that the two transforms along it cancel (bartorch's
+    ``varying``, src/csrc/ops/grid.c).  None where it cannot: the spectra
+    are gathered, and two samples share an entry of the matrix."""
+    if "inside" not in op._kept:
+        op._kept["inside"] = _inside(op)
+    return op._kept["inside"]
+
+
+def _inside(op) -> bool | None:
+    factors = [_counts._inner(f)[0] for f in op._factors()]
+    at = [i for i, f in enumerate(factors) if type(f).__name__ == "FFT"]
+    if len(at) != 2:
+        return None
+    alone = len(factors[at[0]].axes) > 1
+    for f in factors[at[0] + 1 : at[1]]:
+        weights = getattr(f, "places", None)
+        table = weights is not None
+        if not table:
+            weights = _counts._weights(f)
+        if weights is None:
+            continue
+        axis = len(f.oshape) - 1
+        pairs = getattr(f, "pairs", False)
+        alone = alone and (
+            axis in getattr(f, "_constant", ()) or (not pairs and _level(weights))
+        )
+        if table:
+            entries = weights[..., 0] if alone else weights
+            if not _apart(entries, f.weights.shape[1]):
+                return None
+    return alone
+
+
+def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
+    """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
+    ``"callbacks"``, the library's transform with the rest inside it."""
     from ._compile import symbol
 
     m = machine(device)
-    costs = {
-        "plain": seconds(_counts.plain(op), m),
-        "lines": seconds(_counts.lines(op), m),
-    }
+    # The plain kernel holds every coil's volumes at once.  Where that is more
+    # than there is it is no candidate, and where it is much, no trial.
+    if len(ways) > 1 and "plain" in ways:
+        held = 8 * max(math.prod(f.oshape) for f in op._factors())
+        room = _stream.available(device)
+        if held > room:
+            ways = [w for w in ways if w != "plain"]
+        elif held > room // 4:
+            runs = None
+    costs = {way: seconds(getattr(_counts, way)(op), m) for way in ways}
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
     return pick(repr(op), case, costs, runs, device)
 

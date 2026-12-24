@@ -204,3 +204,102 @@ def test_a_scaled_normal_of_coefficients_runs():
     x = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
     wanted = 0.5 * N(x)
     assert ((0.5 * N)(x) - wanted).norm() < 1e-6 * wanted.norm()
+
+
+def _gridded(coils, rank, shape, places=None, kept=None):
+    """The normal operator of samples on the grid with a basis, its matrix
+    kept where they lie; shapes only."""
+    from mrlang._linop import _Compose, keep_places
+
+    full = (coils, rank, *shape)
+    F = mr.FFT(full, axes=(2, 3, 4), centred=True)
+    if places is None:
+        near = torch.rand(shape, generator=torch.Generator().manual_seed(0)) < 0.3
+        T = torch.zeros((), dtype=torch.bfloat16).expand(rank * (rank + 1) // 2, *shape)
+        weights, places = keep_places(T, near)
+    else:
+        kept = int(places.max()) + 1 if kept is None else kept
+        weights = torch.zeros(()).expand(rank * (rank + 1) // 2, kept)
+    K = mr.Mix(weights, full, axis=1, packed=True, places=places)
+    maps = torch.ones((), dtype=torch.complex64).expand(coils, 1, *shape)
+    C = mr.Coils(maps, (rank, *shape))
+    return _Compose([C.H, F.H, K, F, C])
+
+
+@pytest.mark.parametrize("n, coils, ms", [(192, 8, 69.34), (256, 6, 122.18)])
+def test_the_library_transform_with_the_rest_inside_it(n, coils, ms):
+    """On a card, gridded samples with a basis: two transforms for a coil and a
+    coefficient, and nothing between them but the matrix where samples lie.
+    Timed on the A40, where the plain kernels took 91.6 and 164.2 ms."""
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    shape = (n,) * 3
+    places = torch.zeros((), dtype=torch.int32).expand(shape)
+    op = _gridded(1, 4, shape, places, kept=round(0.393 * n**3))
+    took = {
+        way: 1e3 * coils * _choices.seconds(getattr(_counts, way)(op), m)
+        for way in ("plain", "lines", "callbacks")
+    }
+    assert took["callbacks"] == pytest.approx(ms, rel=0.1)
+    assert took["callbacks"] == min(took.values())
+
+
+def test_what_runs_inside_the_library_transform():
+    """Two samples that share an entry of the matrix would share one of the
+    gathered spectrum.  Those of a readout may: the transforms along it cancel,
+    and every point of the readout keeps spectra of its own."""
+    shape = (4, 6, 8)
+    own = torch.arange(4 * 6 * 8, dtype=torch.int32).reshape(shape)
+    own = torch.where(own % 3 == 0, own // 3, -1)
+    shared = torch.where(own >= 0, own // 2, own)
+    readouts = torch.arange(4 * 6, dtype=torch.int32).reshape(4, 6, 1)
+    readouts = readouts.expand(shape).contiguous()
+    how = [_choices.inside(_gridded(2, 2, shape, t)) for t in (own, shared, readouts)]
+    assert how == [False, None, True]
+    # A pattern given in full is found to be one of whole readouts.
+    n = (8, 8, 8)
+    F = FFT((2, *n), axes=(1, 2, 3))
+    for last, alone in ((1, True), (8, False)):
+        mask = torch.rand(8, 8, last, generator=torch.Generator().manual_seed(1)) < 0.4
+        S = Sampling(mask.float().expand(n).contiguous(), (2, *n))
+        op = _Compose([F.H, S.H, S, F])
+        assert _choices.inside(op) is alone
+        passes = [p for p in _counts.callbacks(op) if p.library]
+        assert len(passes) == (4 if alone else 6)
+
+
+def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
+    """Inside the library's transform the coils and coefficients take turns
+    in one volume: the planner neither cuts them into slabs nor counts
+    theirs.  Where the card has room for the plain kernel's volumes the two are
+    compared; where it has not, there is no choice."""
+    from mrlang import _runtime, _stream
+
+    n, coils, rank = 128, 6, 4
+    op = _gridded(coils, rank, (n,) * 3)
+    device = torch.device("cuda", 0)
+    split = _stream.find_split(op)
+    assert split.count == coils and split.summed
+    volume = 8 * n**3
+    monkeypatch.setattr(_stream, "_here", lambda take, w: w)
+    monkeypatch.setattr(_stream, "_device", lambda d: device)
+    monkeypatch.setattr(_runtime, "release_scratch", lambda device=None: 0)
+    monkeypatch.setattr(type(split), "weights", [])
+    monkeypatch.setattr(_stream, "_inside", lambda split, device: True)
+    monkeypatch.setattr(_stream, "free_memory", lambda _: 20 * volume)
+    choice = _stream.choose(split, device, lock=False)
+    assert choice.slab == coils and choice.slabs == 1
+    # Its own volume, cuFFT's, and a third of four coefficients' spectra.
+    assert 3 * volume < choice.working < 3.5 * volume
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda _: m)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    ways = ("plain", "callbacks")
+    trials = []
+
+    def runs():
+        trials.append(1)
+
+    for room in (20, 40, 1000):
+        monkeypatch.setattr(_stream, "available", lambda _, r=room: r * volume)
+        assert _choices.kernel_of(op, "form", runs, device, ways) == "callbacks"
+    assert not trials or _wisdom.on()
