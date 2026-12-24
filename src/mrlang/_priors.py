@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 import torch
 from torch.autograd.function import once_differentiable
 
-from ._autograd import recorded
+from ._autograd import LINEAR, recorded
 from ._linop import Dwt, _Compose
 from ._runtime import low_rank_library
 from ._torchop import TorchOp
@@ -262,7 +262,7 @@ class _SpectralShrink(torch.autograd.Function):
     def forward(ctx, mats, t):
         out, s, V, wide = _spectrum(mats, float(t))
         ctx.save_for_backward(mats, s, V)
-        ctx.t, ctx.wide = float(t), wide
+        ctx.t, ctx.wide, ctx.linear = float(t), wide, LINEAR.get()
         ctx.save_for_forward(mats, s, V)
         ctx.set_materialize_grads(False)
         return out
@@ -297,11 +297,14 @@ class _SpectralShrink(torch.autograd.Function):
         return out
 
     @classmethod
-    @once_differentiable
     def backward(cls, ctx, g):
         if g is None:
             return None, None
         m, s, V = ctx.saved_tensors
+        if g.requires_grad and torch.is_grad_enabled():
+            if not ctx.linear:
+                raise RuntimeError("the low-rank prior has no second derivative")
+            m = m.detach()  # what follows is recorded as linear in g
         dm = dt = None
         if ctx.needs_input_grad[0]:
             dm = cls._apply_derivative(m, s, V, ctx.wide, ctx.t, g, None)
@@ -323,36 +326,49 @@ _COMPILED_UP_TO = {"cuda": 48, "cpu": 48}
 
 
 def _low_rank_table(
-    shape, kind, block, axes, joint_axes, strides=None, shifts=None
+    shape, kind, block, axes, joint_axes, strides=None, shifts=None, window=None
 ) -> ctypes.Array | None:
     """The compiled shrinkage's description of an array: for every axis its
-    role (0 independent, 1 joint, 2 cut into blocks), size, stride and shift.
-    None where that module does not apply."""
+    role (0 independent, 1 joint, 2 cut into blocks), size, stride, shift, and
+    the sides of a block and of its ``window`` (the block; 0: a mean over every
+    grid).  None where that module does not apply."""
     rank = len(shape)
     if kind not in _COMPILED_UP_TO or not math.prod(shape):
         return None
     if strides is None:  # contiguous
         strides = [math.prod(shape[a + 1 :]) for a in range(rank)]
     axes = [a % rank for a in axes]
-    if not isinstance(block, int):
-        if len(set(block)) != 1:  # blocks that are not cubes
-            return None
-        block = block[0]
+    block = [block] * len(axes) if isinstance(block, int) else list(block)
+    window = block if window is None else [min(window, b) for b in block]
     if joint_axes is None:
         joint = [a for a in range(rank) if a not in axes]
     else:
         joint = [a % rank for a in joint_axes]
-    side = min(math.prod(shape[a] for a in joint), block ** len(axes))
-    if side > _COMPILED_UP_TO[kind] or any(shape[a] % block for a in axes):
+    side = min(math.prod(shape[a] for a in joint), math.prod(block))
+    if side > _COMPILED_UP_TO[kind]:
         return None
     if low_rank_library(kind) is None:
         return None
     rows = []
     for a in range(rank):
         group = 2 if a in axes else 1 if a in joint else 0
-        shift = shifts[axes.index(a)] if shifts and a in axes else 0
-        rows += [group, shape[a], strides[a], shift]
-    return (ctypes.c_int64 * len(rows))(*rows)
+        rows += [group, shape[a], strides[a]]
+        if a in axes:
+            d = axes.index(a)
+            rows += [shifts[d] if shifts else 0, block[d], window[d]]
+        else:
+            rows += [0, 0, 0]
+    table = (ctypes.c_int64 * len(rows))(*rows)
+    return table if _low_rank_room(kind, table) >= 0 else None
+
+
+def _low_rank_room(kind: str, table: ctypes.Array, derivative: bool = False) -> int:
+    """How many complex numbers the compiled shrinkage works in, where a block's
+    window is not all of it; -1 where it has no way."""
+    lib = low_rank_library(kind)
+    return getattr(lib, f"mrlang_{kind}_low_rank_room")(
+        *(len(table) // 6, table, int(derivative))
+    )
 
 
 def _shrink_in_place(
@@ -362,11 +378,12 @@ def _shrink_in_place(
     axes: Sequence[int],
     joint_axes: Sequence[int] | None,
     shifts: Sequence[int] | None = None,
-    overlapping: bool = False,
+    window: int | None = None,
 ) -> bool:
     """``low_rank_threshold`` in the storage of ``x``, without any workspace,
-    on the grid of blocks starting at ``shifts`` (cyclically); or the mean over
-    all such grids, with a workspace the size of ``x``.  False, with ``x``
+    on the grid of blocks starting at ``shifts`` (cyclically).  With ``window``,
+    each block only gives that many entries in its middle; with 0, the result is
+    the mean over all such grids: both need working memory.  False, with ``x``
     untouched, where the compiled module does not apply."""
     kind, rank = x.device.type, x.dim()
     if (
@@ -374,32 +391,90 @@ def _shrink_in_place(
         or x.is_conj()
         or (torch.is_grad_enabled() and x.requires_grad)
         or 0 in x.stride()  # expanded: entries share memory
-        or (overlapping and not x.is_contiguous())
+        or (window is not None and not x.is_contiguous())
     ):
         return False
-    table = _low_rank_table(x.shape, kind, block, axes, joint_axes, x.stride(), shifts)
+    table = _low_rank_table(
+        *(x.shape, kind, block, axes, joint_axes, x.stride(), shifts, window)
+    )
     if table is None:
         return False
     lib = low_rank_library(kind)
-    block = block if isinstance(block, int) else block[0]
-    room = torch.empty_like(x) if overlapping else None
+    room = None if window is None else x.new_empty(_low_rank_room(kind, table))
     call = (
         x.data_ptr(),
         rank,
         table,
-        block,
         t,
         None if room is None else room.data_ptr(),
     )
-    if kind == "cpu":
-        error = lib.mrlang_cpu_low_rank(*call, torch.get_num_threads())
+    _run_low_rank(getattr(lib, f"mrlang_{kind}_low_rank"), x, call)
+    return True
+
+
+def _run_low_rank(fn, x: torch.Tensor, call: tuple) -> None:
+    if x.device.type == "cpu":
+        error = fn(*call, torch.get_num_threads())
     else:
         with torch.cuda.device(x.device):
-            stream = torch.cuda.current_stream().cuda_stream
-            error = lib.mrlang_cuda_low_rank(*call, stream)
+            error = fn(*call, torch.cuda.current_stream().cuda_stream)
     if error:
         raise RuntimeError(f"low-rank shrinkage failed: {error.decode()}")
-    return True
+
+
+# Of the smaller side of the matrices: a third one has to fit in a card's memory.
+_DERIVATIVE_UP_TO = {"cuda": 40, "cpu": 48}
+
+
+class _LowRankStep(torch.autograd.Function):
+    """The compiled shrinkage with its derivative: ``_SpectralShrink`` for all
+    blocks, in place of the gradient and with nothing kept but ``x``."""
+
+    @staticmethod
+    def applies(x: torch.Tensor, table: ctypes.Array | None, window: int | None):
+        """Whether it does for a table of ``_low_rank_table``.  A window is not taken
+        from a block by a map that is its own adjoint."""
+        kind = x.device.type
+        if table is None or window or x.dtype != torch.complex64:
+            return False
+        rows = [table[i : i + 6] for i in range(0, len(table), 6)]
+        joint = math.prod(r[1] for r in rows if r[0] == 1)
+        voxels = math.prod(r[4] for r in rows if r[0] == 2)
+        if min(joint, voxels) > _DERIVATIVE_UP_TO[kind]:
+            return False
+        return _low_rank_room(kind, table, True) >= 0
+
+    @staticmethod
+    def forward(ctx, x, t, table, window):
+        x = x.detach().resolve_conj().contiguous()
+        ctx.save_for_backward(x)
+        ctx.t, ctx.table, ctx.window = float(t), table, window
+        ctx.like = (t.device, t.dtype) if isinstance(t, torch.Tensor) else ("cpu",)
+        ctx.set_materialize_grads(False)
+        kind, out = x.device.type, x.clone()
+        room = None if window is None else x.new_empty(_low_rank_room(kind, table))
+        call = (out.data_ptr(), x.dim(), table, ctx.t, room is not None and room.data_ptr() or None)  # fmt: skip # noqa: E501
+        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
+        _run_low_rank(fn, x, call)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        if g is None:
+            return (None,) * 4
+        (x,) = ctx.saved_tensors
+        kind, table = x.device.type, ctx.table
+        g = g.resolve_conj().to(torch.complex64, copy=True)
+        g = g.contiguous()
+        room = None
+        if ctx.window is not None:
+            room = x.new_empty(_low_rank_room(kind, table, True))
+        slope = torch.zeros((), dtype=torch.float64, device=x.device)
+        at = [None if v is None else v.data_ptr() for v in (g, slope, room)]
+        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank_derivative")
+        _run_low_rank(fn, x, (x.data_ptr(), x.dim(), table, ctx.t, *at))
+        return g, slope.to(*ctx.like) if ctx.needs_input_grad[1] else None, None, None
 
 
 def low_rank_threshold(
