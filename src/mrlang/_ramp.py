@@ -24,8 +24,10 @@ LINES_AT_ONCE = 512
 
 #: Entries of the matrix from which the real one is the faster, although parts
 #: have to be taken apart and put together.  4 cores, 4000 readouts, real against
-#: complex: 272 x 136 3.2 and 2.2 ms, 992 x 496 21 and 30 ms.
-REAL_FROM = 1 << 17
+#: complex: 272 x 136 3.2 and 2.2 ms, 992 x 496 21 and 30 ms.  A40, twelve coils
+#: at EPI sizes: 272 x 136 0.23 and 0.09 ms (13 and 9 MiB added), 620 x 310 2.1 and
+#: 1.7 ms (85 and 65), 992 x 496 3.4 and 3.9 ms (96 and 124).
+REAL_FROM = {"cpu": 1 << 17, "cuda": 1 << 18}
 
 
 def _delayed(k: torch.Tensor, samples: float) -> torch.Tensor:
@@ -224,7 +226,7 @@ class RampResampling(LinearOperator):
             out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
         lines = x.reshape(-1, self.ishape[-1])
         into = out.view(-1, self.oshape[-1])
-        if self._matrix.numel() < REAL_FROM:
+        if self._matrix.numel() < REAL_FROM.get(x.device.type, 1 << 18):
             if self._complex is None or self._complex.device != x.device:
                 self._complex = self.matrix.to(x.device).T.contiguous()
             torch.matmul(lines, self._complex, out=into)

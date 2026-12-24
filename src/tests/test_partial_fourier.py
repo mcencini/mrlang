@@ -99,7 +99,7 @@ def test_the_real_and_the_complex_matrix_say_the_same(monkeypatch):
     x, y = cplx(6, 48), cplx(6, 32)
     got = []
     for size in (0, 1 << 30):
-        monkeypatch.setattr(_ramp, "REAL_FROM", size)
+        monkeypatch.setattr(_ramp, "REAL_FROM", dict.fromkeys(("cpu", "cuda"), size))
         R = mr.RampResampling(taken, grid, 32, (6, 48))
         got.append((R(x), R.H(y)))
     close(got[0][0], got[1][0])
@@ -114,7 +114,7 @@ def test_more_readouts_than_are_taken_at_a_time(monkeypatch):
     x = cplx(3, 7, 24)
     whole = R(x)
     monkeypatch.setattr(_ramp, "LINES_AT_ONCE", 4)
-    monkeypatch.setattr(_ramp, "REAL_FROM", 0)
+    monkeypatch.setattr(_ramp, "REAL_FROM", {"cpu": 0, "cuda": 0})
     close(R(x), whole, 1e-6)
 
 
