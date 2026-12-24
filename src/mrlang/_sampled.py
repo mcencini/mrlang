@@ -285,12 +285,13 @@ class Sampled(LinearOperator):
         if self.adjoint:
             return self._squared()
         places = math.prod(self.spatial[: self.d])
-        energy = (self._w.real**2 + self._w.imag**2).to(torch.float64)
+        flat, w = self._flat.to("cpu"), self._w.to("cpu")  # it may have moved to a card
+        energy = (w.real**2 + w.imag**2).to(torch.float64)
         kshape = (*self.spatial[: self.d], *(1,) * len(self.rest))
         device = self.positions.device
         if self.basis is None:
             K = torch.zeros(places, dtype=torch.float64)
-            K.index_add_(0, self._flat, energy.reshape(-1))
+            K.index_add_(0, flat, energy.reshape(-1))
             K = K.to(torch.float32).reshape(kshape).to(device)
             out = Diagonal(K, self.ishape)
         else:
@@ -301,7 +302,7 @@ class Sampled(LinearOperator):
             for i in range(R):
                 for j in range(i, R):
                     pair = (B[i].conj() * B[j])[:, None] * energy
-                    K[i, j].index_add_(0, self._flat, pair.reshape(-1))
+                    K[i, j].index_add_(0, flat, pair.reshape(-1))
             # Only the places that were sampled hold a matrix, and with
             # whole readouts a place stands for its readout: the matrix
             # is kept there alone and read through a table of places
@@ -312,7 +313,7 @@ class Sampled(LinearOperator):
             K = pack_upper(K)
             K = K.real.to(torch.float32) if real else K.to(torch.complex64)
             sampled = torch.zeros(places, dtype=torch.bool)
-            sampled[self._flat] = True
+            sampled[flat] = True
             storage = self.storage if real else None
             element = (2 if storage is torch.bfloat16 else 4) * (1 if real else 2)
             voxels = math.prod(self.spatial)

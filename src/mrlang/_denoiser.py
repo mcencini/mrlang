@@ -201,7 +201,7 @@ class Denoiser(nn.Module):
     channels_last : "auto" or bool
         Store the features of a voxel next to each other.  By itself on a card where
         that is faster, and on the CPU with bfloat16.
-        A card does so without gradients only: with them it runs the network itself.
+        With gradients a card does so in half precision.
 
     What is ``"auto"`` is timed on the first passes over patches of a shape, and the
     fastest is kept: a card that waits for Python, with small patches or 2-D images,
@@ -435,9 +435,11 @@ class Denoiser(nn.Module):
         """Whether the network is given the channels of a voxel next to each other."""
         if self._copy is not None and net is self._copy[0]:
             return self._copy[2]
-        if self.device.type != "cpu" or self.dtype != torch.bfloat16:
-            return self.channels_last is True and self.device.type == "cpu"
-        return _matrix_units() if self.channels_last == "auto" else self.channels_last
+        if self.channels_last != "auto" or self.dtype in (None, torch.float32):
+            return self.channels_last is True
+        if self.device.type == "cuda":  # convolutions take a fifth less time so
+            return True
+        return self.dtype == torch.bfloat16 and _matrix_units()
 
     def _never_last(self, net) -> None:
         """For a network that calls ``view`` on features, which needs them stored

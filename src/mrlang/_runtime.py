@@ -419,7 +419,7 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             else:
                 norm.restype = vjp.restype = ctypes.c_char_p  # null, or what failed
                 norm.argtypes += [num, num, ptr, ptr]
-                vjp.argtypes += [num, ptr, ptr]
+                vjp.argtypes += [num, num, ptr, ptr]
                 lib.mrlang_cuda_group_norm_workspace.restype = ctypes.c_int64
                 lib.mrlang_cuda_group_norm_workspace.argtypes = [ptr]
                 for name in ("gather_dot", "gather_sum", "scatter_sum"):
