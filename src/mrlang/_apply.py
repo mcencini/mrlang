@@ -71,11 +71,26 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         def runs():
             x = torch.ones(op.ishape, dtype=dtype, device=device)
 
-            def applied(fn):
+            def applied(fn, op=op, weights=weights):
                 launch = _launch(Plan([Step(op, fn, weights)], True), device, dtype)
                 return lambda: launch.run(x, None)
 
-            return {name: applied(fn) for name, fn in ways.items()}
+            found = {name: applied(fn) for name, fn in ways.items()}
+            calls = _choices.calls(op) if device.type == "cpu" else []
+            if "plain" in ways and sum(n for n, _ in calls) > 1:
+                # As it would run: in slabs of the coils, one after the other.
+                parts = []
+                for n, part in calls:
+                    given = form(part, device=device, dtype=dtype)[1]
+                    parts.append((n, applied(ways["plain"], part, given)))
+
+                def in_slabs():
+                    for n, run in parts:
+                        for _ in range(n):
+                            run()
+
+                found["plain"] = in_slabs
+            return found
 
         # Maps still to be made (``CoilKernels``) are none for a trial.
         later = any(hasattr(w, "make") for w in weights)
@@ -248,6 +263,11 @@ def _plan(
 def _terms(op: LinearOperator) -> list:
     """The parts of a sum or of a stack, which are planned one by one."""
     return getattr(op, "terms", [])
+
+
+def kernels(op: LinearOperator, device: torch.device) -> int:
+    """How many kernels ``op`` runs as."""
+    return _kernel_count(_plan(op, device), device)
 
 
 def _kernel_count(plan: Plan, device: torch.device) -> int:
@@ -442,6 +462,32 @@ def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
     except Exception:
         return False
     return len(plan.steps) == 1
+
+
+def _adding_plan(op: LinearOperator, x: torch.Tensor) -> Plan | None:
+    """The plan of ``op`` if its last step is a library's that adds to what is
+    there by itself (cuFINUFFT with coil maps)."""
+    if x.dtype != torch.complex64:
+        return None
+    op = _lattice.stand_in(op, x.device, torch.complex64)
+    plan = _plan(op, x.device, torch.complex64)
+    return plan if getattr(plan.steps[-1].op, "_adds", False) else None
+
+
+def last_adds(op: LinearOperator, x: torch.Tensor) -> bool:
+    """Whether ``add_last(op, x, acc)`` can be asked for."""
+    return _adding_plan(op, x) is not None
+
+
+def add_last(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor) -> None:
+    """``acc += op(x)`` without an array for ``op(x)``.  Only the last step is
+    told to add: those before it write arrays of their own, which nobody has
+    cleared."""
+    plan = _adding_plan(op, x)
+    x = x.resolve_conj().resolve_neg()
+    for step in plan.steps[:-1]:
+        x = x.reshape(step.op.oshape) if _view(step.op) else _run(step.op, x)
+    plan.steps[-1].op._apply_native(x, acc, add=True)
 
 
 def _launch(plan: Plan, device: torch.device, dtype: torch.dtype):

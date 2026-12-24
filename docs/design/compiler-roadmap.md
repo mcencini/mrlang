@@ -397,6 +397,58 @@ Without that, and with 33 more timings in the fit, the formula alone loses 2 %
 on average over 56 choices, 25 % at worst (6 % and 152 % before); with trials
 it finds the fastest in all 56. These are the fitted cases, not held-out ones.
 
+**Processors have a formula of their own** (`_host.py`), since a card's five
+speeds do not describe one. It counts, for each parallel loop:
+
+- how many bytes ago the data were last touched, which says whether they come
+  from a core's cache, the shared one or the memory. The rate for each distance
+  is measured on the machine (Bryant and O'Hallaron's memory mountain);
+- how many threads have work: three coils on four threads leave one idle, and
+  two threads on one core do less than two cores;
+- the FFT library's price of a length. In oneMKL a length with a factor 17 or
+  31 (136, 272, 310, 496) costs 4 to 5 times its neighbours, which matters for
+  EPI matrices; in DUCC0, used on AMD and Arm, much less;
+- memory the system has to clear: answers above 32 MiB (or more than 64 MiB of
+  them together), which are given back after every call;
+- products between coefficients by the core's clock and registers. In a line
+  kernel on x86, 3 coefficients cost nearly what 4 do, as they leave part of a
+  register empty.
+
+A volume's plain kernel is counted, and tried, in the groups of coils the planner
+would give it; its line kernel gets them all.
+
+The timings are in `bench/timings-cpu.jsonl.gz`: 17,000 on processors that
+GitHub lends (AMD EPYC 7763 and 9V45, Xeon 8573C and 6975P-C, Neoverse N2) with
+1, 2 and 4 threads, the EPI matrices among them. All ways of a case are run in
+turns in one process, and the least time of each is kept, as such machines drift
+by up to 60 %. `.github/workflows/cpu-timings.yml` runs it for a commit
+with `[timings seed fit]` in its message, pushed to a branch `timings/...`.
+
+Judged once, with the formula frozen, on 17,000 timings that were not fitted
+(AMD EPYC 9V45 and 9V74, Xeon 6975P-C, Neoverse N2 and V3; the fit had seen neither
+the 9V74 nor the V3). Right means within 3 % of the fastest way:
+
+| Choice | Cases | Right by formula | Time lost, mean / worst | Memory, mean / most | Right with trials |
+|---|---|---|---|---|---|
+| Flat images side by side or one by one, plain or line kernel | 2109 | 88 % | 1.4 % / 49 % | +0.7 / +149 MiB | over 99 %, 5 % at worst |
+| The same, formula before | 2109 | 35 % | 15 % / 288 % | | |
+| Volumes, plain or line kernel | 859 | 88 % | 2.0 % / 55 % | -2.4 / +448 MiB | 98 %, 33 % at worst |
+| Off the grid: sets or zero-filled | 2181 | 97 % | 0.6 % / 114 % | 0 / +66 MiB | over 99 % |
+
+Memory is what the way taken holds above the fastest one. Single times are off by 9 %
+in the median for flat images and 14 % for volumes. The formula before had its
+own speeds of the machine; two of them were not on record here and are taken from
+their relation to others on the first machines.
+
+What it does not know: on Intel the plain kernel's products take 1.6 times
+what they do on AMD for the same clock and registers. A trial finds that out.
+
+Two rules were checked and left alone, as they are already close to the best:
+how many coils a call takes, and frequency sets against a zero-filled grid. One
+thing to look at in the runtime: the transform of a wave encoding over (z, y)
+goes one x at a time, so that a cache line is read again for each place in it
+(`runtime/cpu/fft.cpp`; the formula counts it so, it was not timed by itself).
+
 What the formula cannot explain is worth a look for itself: on the A40 the
 line kernels for frames in 2-D and for stacks of stars take about twice what
 their bytes and arithmetic need.
@@ -669,8 +721,12 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    Rule 4 did this inside FISTA's passes; its vectors were still of the whole
    volume, and conjugate gradients, whose scalars need every place, could not
    take part.  Now each part has scalars of its own, and its residual functional
-   is at most that of the whole after as many iterations.  `MRLANG_PLACES`: 0
-   off, 1 on a card too (off there until timed), more: so many at a time.
+   is at most that of the whole after as many iterations.  On a card the
+   parts are of 2^21 points (32 places at 256^2), within 5 % of the fastest size
+   tried.  `MRLANG_PLACES`: 0 off, more than 1: so many places at a time.
+   Stacks of stars and spirals go slice by slice in the same way, with a basis
+   too (`_encodings._stacked`): one 2-D function for all slices, no transform
+   along kz.
 10. Next: the same for items (slices, frames) and for coil kernels, networks as
    pieces, blocks of unrolled networks.
 
@@ -683,6 +739,29 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
 | FISTA, wavelets, 256^3, 4 coils | 5.1 and 5.1, 404 | 5.0 and 5.4, 184 to 232 |
 | FISTA, wavelets, 128^3, rank 4, 8 coils | 5.4 and 5.5, 369 | 4.9 and 5.1, 205 to 212 |
 | ADMM, total variation, 192^3, 8 coils | 2.6, 327 | 2.2, 131 |
+
+On an A40, 256^3, 8 coils, ms an iteration and MiB beside the data, in parts of
+2^22 points (total variation was also run with 32 places: 288.9, 368):
+
+| solve | whole | taken apart |
+|---|---|---|
+| CG | 35.3, 528 | 28.4, 544 |
+| FISTA, wavelets in the plane | 38.8, 412 | 32.4, 515 |
+| CG, 4 contrasts | 157.7, 2208 | 124.7, 1538 |
+| ADMM, total variation in the plane | 360.8, 784 | 275.9, 608 |
+| CG, data in host memory | 44.6, 848 | 40.0, 448 |
+| FISTA, data in host memory | 149.3, 512 | 43.5, 419 |
+| CG, 4 contrasts, data in host memory | 163.3, 2048 | 149.5, 1026 |
+
+A stack of stars with a basis, 64 x 192^2, rank 4, 6 coils, 4 cores
+(`bench/stack.py`, not run on a card yet):
+
+| normal operator | setup: s, MiB | CG iteration: ms, MiB |
+|---|---|---|
+| one 3-D function | 4.6, 1280 | 656, 293 |
+| one 2-D function for all slices | 0.9, 282 | 494, 504 |
+| the same, slices taken apart (default) | 1.0, 282 | 439, 205 |
+| the same, 4 slices at a time | 1.1, 282 | 522, 104 |
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|

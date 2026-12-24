@@ -149,9 +149,28 @@ LINE_BASE, LINE_FEW_TWOS, LINE_OTHER = 0.78, 0.06, 0.8
 SLOW = {768: 2.1, 1536: 2.2, 1944: 1.9, 2028: 2.0, 2184: 1.9, 2288: 3.9, 2304: 1.5}
 
 
+#: The same for DUCC0, whose price follows the arithmetic: a base, a price for
+#: each prime factor up to 13, and one for a larger one by its size, as it has a
+#: general butterfly for those where oneMKL turns to Bluestein.  Fitted to 60
+#: lengths up to 1536 on AMD EPYC 7763 and 9V74, one core and four, 5 % off in
+#: the median and 14 % for nine in ten (with oneMKL's prices 12 % and 200 %).
+BUILT_IN = {2: 0.11, 3: 0.22, 5: 0.29, 7: 0.37, 11: 0.46, 13: 0.84}
+BUILT_IN_BASE, BUILT_IN_LARGE = 0.64, 0.056
+
+
+def _built_in(n: int) -> float:
+    cost = BUILT_IN_BASE
+    for p, more in BUILT_IN.items():
+        while n % p == 0:
+            n, cost = n // p, cost + more
+    return cost + (BUILT_IN_LARGE * n if n > 1 else 0.0)
+
+
 def line(n: int, library: str = "torch") -> float:
     """What a point of a transform of length ``n`` costs on the CPU, in ns.  A
-    prime factor above 13 makes it several times as long (Bluestein)."""
+    prime factor above 13 makes it several times as long in oneMKL."""
+    if library == "built-in":
+        return _built_in(n)
     if library in ("torch", "mkl") and n in SLOW:
         return SLOW[n]
     twos = 0
