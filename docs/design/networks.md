@@ -343,7 +343,7 @@ of mrlang in bfloat16 differ from float32 by 0.3 %.
 - The PyTorch versions are in float32. At equal precision mrlang is no faster than
   plain PyTorch on this machine at 64^3 (34.8 s against 32.7, or 30.4 with all patches
   kept); it takes 1/25 of the memory. bfloat16 brings the speed, and PyTorch's own
-  autocast would bring most of it there too.
+  autocast should bring most of it there too (not measured).
 - A budget of 8 GB saves a third of the time at 128^3 and 192^3.
 - Not measured on a card.
 

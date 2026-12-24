@@ -88,7 +88,7 @@ def test_random_numbers_are_the_same_the_second_time():
 
 def test_the_scans_of_a_batch_share_the_memory():
     plan = _keeping.Keeping(calls=2 * 4, memory=100 * 1000)
-    # 100 patches of 1000 bytes, less half of one and 1.5 % of all; 60 a call, the last ones.
+    # 100 patches of 1000 bytes, less half of one and 1.5 %; the last ones stay.
     kept = []
     for plan.done in range(1, 9):
         kept.append(plan.grant(60, 1000, 500, image=0, weights=0))
