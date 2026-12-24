@@ -174,6 +174,37 @@ The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` 
 point `p`, in the same form. Forward and backward through total variation at 96^3
 with 8 coils the peak fell from 204 to 151 MiB.
 
+### Total generalized variation
+
+`priors.TotalGeneralizedVariation` is BART's `tgv_reg` (`src/iter/tgv.c`):
+`a1 |G x + v| + a0 |E v|` for the best field `v`, one number a direction, with `E` the
+symmetrized differences. BART makes `v` part of the unknown, so all four vectors of its
+linear solve carry it: four images each in 3-D, and `E v` has nine. Here:
+
+- `v` is held once. It moves a direction at a time, before the linear solve for the
+  image and after it in the opposite order (symmetric Gauss-Seidel; Li, Sun and Toh,
+  Math. Program. 155, 2016). Each move is one step down the slope, divided by the
+  largest eigenvalue its part of the system can have, and is worked out in memory that
+  the linear solve leaves idle.
+- The linear solve is that of total variation, preconditioner included.
+- `E v` keeps the upper triangle, off its diagonal times root 2: six images in 3-D.
+- `w = z + u` is one array, as above.
+
+That is 16 images in 3-D. After the same number of iterations the image is as near to
+the solution as with a joint linear solve, or needs up to a third more of them (an
+image of pure noise); the solution is bartorch's to 1e-6. On four CPU cores, 128^3
+with 8 coils and a random half of the lines:
+
+| | time | peak beside the data |
+|---|---|---|
+| total variation, an iteration of up to 10 linear steps | 354 ms | 180 MiB |
+| total generalized variation, the same | 446 ms | 242 MiB |
+| bartorch, total generalized variation, a linear step | 1090 ms | 2161 MiB |
+| bartorch, total variation, a linear step | 409 ms | 704 MiB |
+
+Its gradient is that of total variation: the same loop with the derivative of both
+shrinkages. It has no residuals, no layer and no primal-dual form yet, and says so.
+
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory
 while it runs, and in ADMM that of the linear solve.

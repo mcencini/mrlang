@@ -117,20 +117,26 @@ struct Leaning {
   }
 };
 
-/// out = b + f G^H (z - u), that is of 2 z - w
-template <int D, class Z> struct Diverge {
+/// z - u, that is 2 z - w, of a split at entry i of direction k
+template <class Z> MRLANG_HD cx apart(const Z &z, int64_t i, int k) {
+  return real(2) * z(i, k) - z.w[i + k * z.n];
+}
+
+/// out = b + f G^H (z - u), or with a field v (below) f G^H (z - u - v)
+template <int D, class Z, bool Field> struct Diverge {
   static constexpr int Rank = D, Out = 0;
   Z z;
-  const cx *b;
+  const cx *b, *v;
   cx *out;
   real f;
+  MRLANG_HD cx at(int64_t i, int k) const {
+    const cx a = apart(z, i, k);
+    return Field ? a - v[i + k * z.n] : a;
+  }
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     cx sum = {0, 0};
-    for (int k = 0; k < D; ++k) {
-      const int64_t j = i + near.behind[k];
-      const cx here = real(2) * z(i, k) - z.w[i + k * z.n];
-      sum = sum + (real(2) * z(j, k) - z.w[j + k * z.n] - here);
-    }
+    for (int k = 0; k < D; ++k)
+      sum = sum + (at(i + near.behind[k], k) - at(i, k));
     out[i] = b[i] + f * sum;
   }
 };
@@ -148,6 +154,86 @@ template <int D, class Z> struct Advance {
       const int64_t j = i + k * z.n;
       w[j] = w[j] + a * ((x[i + near.ahead[k]] - here) - z(i, k));
     }
+  }
+};
+
+// Total generalized variation, a1 |G x + v| + a0 |E v| for the best field v, one
+// number a direction (BART's tgv_reg, src/iter/tgv.c).  E v, the symmetrized
+// differences, has (D_k v_l + D_l v_k) / 2 at (k, l); its two equal halves are
+// kept as one, times root 2, which leaves every norm as it is.  The split's w
+// has the D directions of G x + v and then those D (D + 1) / 2.
+//
+// BART solves for x and v together.  Here v is held once and moves in place, a
+// direction at a time, before and after the linear solve for x and in the
+// opposite order: symmetric Gauss-Seidel, with which ADMM converges as with the
+// joint solution (Li, Sun and Toh, Math. Program. 155, 2016).
+
+/// Where (k, l) of E v is: the diagonal first.
+MRLANG_HD constexpr int pair_at(int D, int k, int l) {
+  if (k == l)
+    return k;
+  const int a = k < l ? k : l, b = k < l ? l : k;
+  return D + a * (2 * D - a - 1) / 2 + (b - a - 1);
+}
+constexpr real HALF_ROOT = real(0.70710678118654752440);
+
+/// (E v) at entry i of (k, l)
+template <int D>
+MRLANG_HD cx strain(const cx *v, int64_t n, int64_t i, const Near<D> &near, int k, int l) {
+  const cx *a = v + k * n, *b = v + l * n;
+  const cx d = b[i + near.ahead[k]] - b[i];
+  return k == l ? d : HALF_ROOT * (d + (a[i + near.ahead[l]] - a[i]));
+}
+
+/// q = the direction L of (z1 - u1) - G x - v + E^H (z2 - u2 - E v), the slope
+/// that v moves along.
+template <int D, int L, class Z> struct Slope {
+  static constexpr int Rank = D, Out = 0;
+  Z z1, z2;
+  const cx *x, *v;
+  cx *q;
+  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    const int64_t n = z1.n;
+    const cx *a = v + L * n;
+    const cx here = a[i];
+    cx sum = apart(z1, i, L) - (x[i + near.ahead[L]] - x[i]) - here;
+    for (int k = 0; k < D; ++k) {
+      const int at = pair_at(D, k, L);
+      const int64_t j = i + near.behind[k];
+      const cx second = real(2) * here - (a[i + near.ahead[k]] + a[j]);
+      cx part = apart(z2, j, at) - apart(z2, i, at);
+      if (k == L) {
+        sum = sum + (part - second);
+        continue;
+      }
+      const cx *b = v + k * n;
+      const cx mixed = b[j + near.ahead[L]] - b[j] - (b[i + near.ahead[L]] - b[i]);
+      sum = sum + (HALF_ROOT * part - real(0.5) * (second + mixed));
+    }
+    q[i] = sum;
+  }
+};
+
+/// w += a (G x + v - z1) and a (E v - z2)
+template <int D, class Z> struct AdvanceField {
+  static constexpr int Rank = D, Out = 0;
+  Z z1, z2;
+  const cx *x, *v;
+  cx *w;
+  real a;
+  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    const int64_t n = z1.n;
+    const cx here = x[i];
+    for (int k = 0; k < D; ++k) {
+      const int64_t j = i + k * n;
+      w[j] = w[j] + a * ((x[i + near.ahead[k]] - here) + v[j] - z1(i, k));
+    }
+    for (int k = 0; k < D; ++k)
+      for (int l = k; l < D; ++l) {
+        const int at = pair_at(D, k, l);
+        const int64_t j = i + (D + at) * n;
+        w[j] = w[j] + a * (strain(v, n, i, near, k, l) - z2(i, at));
+      }
   }
 };
 
@@ -199,7 +285,8 @@ template <class T> struct Keep {
   }
 };
 
-/// The passes above on a backend with `near(pass, grid, n, out slot)`, called with the number of axes known to the compiler.
+/// The passes above on a backend with `near(pass, grid, n, out slot)`, called with the number of
+/// axes known to the compiler.
 template <class Backend> struct Differences {
   Backend &v;
   const Grid &grid;
@@ -215,6 +302,16 @@ template <class Backend> struct Differences {
       return f(std::integral_constant<int, 3>{});
     default:
       return f(std::integral_constant<int, 4>{});
+    }
+  }
+  /// f(0), f(1), ... with numbers known to the compiler
+  template <int D, int K = 0, class F> static void each(bool back, F f) {
+    if constexpr (K < D) {
+      if (back)
+        f(std::integral_constant<int, D - 1 - K>{});
+      else
+        f(std::integral_constant<int, K>{});
+      each<D, K + 1>(back, f);
     }
   }
   template <int D> Laplacian<D> laplacian(void *x) const {
@@ -243,8 +340,7 @@ template <class Backend> struct Differences {
       if (t)
         v.near(NearResidual<D, true>{l, c(r), c(q), c(t), real(rho), real(lam)}, grid, n, SIZE);
       else
-        v.near(NearResidual<D, false>{l, c(r), c(q), nullptr, real(rho), real(lam)}, grid, n,
-               SIZE);
+        v.near(NearResidual<D, false>{l, c(r), c(q), nullptr, real(rho), real(lam)}, grid, n, SIZE);
     });
   }
   void add(void *x, void *y, double f) const {
@@ -253,10 +349,32 @@ template <class Backend> struct Differences {
       v.near(NearAdd<D>{laplacian<D>(x), c(y), real(f)}, grid, n, -1);
     });
   }
-  template <class Z> void diverge(Z z, void *b, double f, void *out) const {
+  /// `field`: v of a total generalized variation, or null
+  template <class Z> void diverge(Z z, void *b, void *field, double f, void *out) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      v.near(Diverge<D, Z>{z, c(b), c(out), real(f)}, grid, n, -1);
+      if (field)
+        v.near(Diverge<D, Z, true>{z, c(b), c(field), c(out), real(f)}, grid, n, -1);
+      else
+        v.near(Diverge<D, Z, false>{z, c(b), nullptr, c(out), real(f)}, grid, n, -1);
+    });
+  }
+  /// Every direction of the field once, from the last with `back`; q is free.
+  template <class Z> void settle(Z z1, Z z2, void *x, void *field, void *q, bool back) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      each<D>(back, [&](auto l) {
+        constexpr int L = l;
+        v.near(Slope<D, L, Z>{z1, z2, c(x), c(field), c(q)}, grid, n, -1);
+        // By the largest eigenvalue that its own part of the system can have.
+        v.combine(true, 1.0 / (2 * D + 3), q, c(field) + L * n, n);
+      });
+    });
+  }
+  template <class Z> void advance(void *x, Z z1, Z z2, void *field, void *w, double a) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      v.near(AdvanceField<D, Z>{z1, z2, c(x), c(field), c(w), real(a)}, grid, n, -1);
     });
   }
   template <class Z> void advance(void *x, Z z, void *w, double a) const {
