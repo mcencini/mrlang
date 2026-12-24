@@ -729,6 +729,8 @@ struct Cpu : Passes<Cpu> {
            nullptr;
   }
 
+  /// A card's way to do a level (cuda/wavelet.cu).  Here the steps join the trips.
+  int levels(const Prox &, void *, void *, const int64_t *, double, bool, bool) { return 2; }
   int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,
               const float *filters, int taps, int mode) {
     using Fn = const char *(*)(void *, int, const int64_t *, const void *, int64_t, const float *,

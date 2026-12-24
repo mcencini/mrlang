@@ -5,6 +5,7 @@
 // after the other, so that memory they share is a static array. What this cannot show
 // is the card's own arithmetic, memory order and speed.
 #pragma once
+#define MRLANG_CARD_ON_HOST
 #include <barrier>
 #include <cmath>
 #include <condition_variable>
@@ -42,6 +43,14 @@ inline void cudaMemcpyAsync(void *to, const void *from, size_t n, int, cudaStrea
 }
 inline void cudaMemsetAsync(void *to, int value, size_t n, cudaStream_t) {
   std::memset(to, value, n);
+}
+enum { cudaMemoryTypeHost = 1, cudaMemoryTypeDevice };
+struct cudaPointerAttributes {
+  int type;
+};
+inline cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *at, const void *) {
+  at->type = cudaMemoryTypeDevice;
+  return cudaSuccess;
 }
 inline void cudaStreamSynchronize(cudaStream_t) {}
 

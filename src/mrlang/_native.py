@@ -558,6 +558,7 @@ class Prox(ctypes.Structure):
         ("point", ctypes.c_void_p),
         ("each", ctypes.c_void_p),
         ("begin", ctypes.c_int64),
+        ("levels", ctypes.c_void_p),
     ]
 
 
@@ -725,6 +726,8 @@ class ProxStep:
             return
         fn = getattr(lib, f"mrlang_{self.kind}_wavelet")
         c.function = ctypes.cast(fn, ctypes.c_void_p)
+        if self.kind == "cuda":
+            c.levels = ctypes.cast(lib.mrlang_cuda_wavelet_levels, ctypes.c_void_p)
         c.shape[: c.rank], c.whole[: c.rank] = self.shape, W.oshape
         c.steps, c.back, c.count = (
             *map(ctypes.addressof, (W.steps, W.back)),
