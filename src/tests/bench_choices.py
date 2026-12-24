@@ -382,7 +382,10 @@ def in_turns(spec: dict, threads: int) -> list[dict]:
             found.append({"variant": "lines", "slab": coils, "long": twice})
         return found
     slabs = {1, 2, threads, 2 * threads, some(points), coils}
-    return [{"variant": "plain", "slab": k} for k in sorted(slabs) if k <= coils]
+    found = [{"variant": "plain", "slab": k} for k in sorted(slabs) if k <= coils]
+    if spec["case"] != "wave":  # the line kernel walks the coils itself
+        found.append({"variant": "lines", "slab": coils})
+    return found
 
 
 def takes_turns(specs, threads: list[int], minutes: float):
@@ -420,6 +423,12 @@ def takes_turns(specs, threads: list[int], minutes: float):
 
         return run
 
+    def small(one: dict) -> dict:
+        n = [16] * len(one["shape"])
+        long = {"long": [2 * k for k in n]} if "long" in one else {}
+        few = {"items": 1} if "items" in one else {}
+        return {**one, "shape": n, "coils": 1, "slab": 1, **long, **few}
+
     start = time.perf_counter()
     for name, spec in specs:
         if time.perf_counter() - start > 60 * minutes:
@@ -429,6 +438,12 @@ def takes_turns(specs, threads: list[int], minutes: float):
             torch.set_num_threads(count)
             ways = [{**spec, **way} for way in in_turns(spec, count)]
             runs, took = [applied(w) for w in ways], [[] for _ in ways]
+            # Line kernels keep a volume as large as their last one: small ones
+            # in between, so that each way's memory is seen.
+            least = [
+                applied(small(w)) if w["variant"].startswith("lines") else None
+                for w in ways
+            ]
             extra, faults = [0.0] * len(ways), [0] * len(ways)
             fell = [False] * len(ways)
             for run in runs:
@@ -438,6 +453,9 @@ def takes_turns(specs, threads: list[int], minutes: float):
                 time.perf_counter() - begun < 0.3 * len(ways) and len(took[0]) < 25
             ):
                 for i, run in enumerate(runs):
+                    for little in filter(None, least):
+                        little()
+                    _runtime.release_scratch("cpu")
                     trim(0)
                     if status.exists():
                         pathlib.Path("/proc/self/clear_refs").write_text("5")

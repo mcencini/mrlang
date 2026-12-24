@@ -158,12 +158,34 @@ def test_pages_are_new_where_malloc_gives_them_back():
     assert cleared(20 * mib, 30 * mib) == 0
     assert cleared(40 * mib, 20 * mib) == pytest.approx(40 * mib)
     assert cleared(24 * mib, 24 * mib, 24 * mib) == pytest.approx(72 * mib)
+    # Compiled code keeps 256 MiB of its own, in blocks.
+    for sizes, new in (((100, 100), 0), ((100, 100, 100), 100), ((300,), 300)):
+        trip = _host.Trip(held=tuple(n * mib for n in sizes))
+        assert _host._cleared([trip]) == (0.0, new * mib)
 
 
 def test_coils_in_uneven_groups():
     assert _host.groups(6, 4) == [(1, 4), (1, 2)]
     assert _host.groups(8, 4) == [(2, 4)]
     assert _host.groups(3, 3) == [(1, 3)]
+
+
+def test_volumes_against_the_slabs_they_would_run_in(monkeypatch):
+    """The plain kernel takes a few coils at a time, the line kernel walks them
+    itself: compared, and tried, as each would run."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    maps = torch.ones(20, 64, 64, 64, dtype=torch.complex64)
+    N = mr.Sense(maps, mask=torch.ones(64, 64, 64)).N
+    parts = _choices.calls(N)
+    assert [n for n, _ in parts] == [2, 1]
+    assert [part._factors()[-1].oshape[0] for _, part in parts] == [8, 4]
+    # The slabs add up to the whole.
+    x = torch.randn(64, 64, 64, dtype=torch.complex64)
+    whole = N(x)
+    assert (sum(n * part(x) for n, part in parts) - whole).norm() < 1e-5 * whole.norm()
+    # Few coils: all of them at once.
+    few = mr.Sense(maps[:3], mask=torch.ones(64, 64, 64)).N
+    assert _choices.calls(few) == [(1, few)]
 
 
 def test_what_a_processor_goes_over(monkeypatch):

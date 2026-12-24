@@ -21,7 +21,8 @@ decide which way is fastest, and each is a count here, not a size:
   oneMKL four times what 320 and 512 do.
 - *Whether pages are new.*  An array above what the C library keeps for itself
   is given back and asked for again in every call, and the system clears each
-  page of it.
+  page of it.  Compiled code keeps more for itself, and what is beyond that comes
+  in pages of 2 MiB, which take one fault where 512 were.
 - *Regions.*  Threads meet at the end of every parallel loop.
 """
 
@@ -42,6 +43,8 @@ from ._counts import COMPLEX, _chain, _inner, _loops, _spatial
 #: What glibc's malloc keeps between calls: arrays up to this size at most
 #: (M_MMAP_THRESHOLD_MAX), and twice that of them together (M_TRIM_THRESHOLD).
 KEPT = 32 << 20
+#: What compiled code keeps of its temporaries (runtime/cpu/scratch.cpp).
+STORE = 256 << 20
 ALONG, ACROSS, WITHIN = 0, 1, 2
 LINE = 64  # bytes of a cache line
 #: ``MRLANG_LINES_OWN`` and ``MRLANG_LINES_PANEL`` of lines.cuh.
@@ -61,7 +64,8 @@ class Trip:
     turned: float = 0.0  # numbers gathered into lines and put back
     pieces: float = math.inf  # what the threads can share at most
     regions: int = 1
-    filled: tuple[float, ...] = ()  # bytes of each array made for it
+    filled: tuple[float, ...] = ()  # bytes of each array PyTorch makes for it
+    held: tuple[float, ...] = ()  # and of each the compiled code makes
     panels: bool = False  # a line kernel's
 
 
@@ -329,14 +333,21 @@ def seconds(trips: list[Trip], m: Processor, reached: dict[str, float]) -> float
             moved = sum(b / m.rate(far, busy) for b, far in t.moved)
             total += part * (1e-9 * ns / m.speed(busy) + k["moving"] * moved)
         total += t.regions * m.region * k["region"]
-    return total + _cleared(trips) / m.fresh * k["fresh"]
+    new, huge = _cleared(trips)
+    return total + (new * k["fresh"] + huge * k["huge"]) / m.fresh
 
 
-def _cleared(trips: list[Trip]) -> float:
-    """Bytes of new pages: the arrays malloc does not keep from call to call."""
+def _cleared(trips: list[Trip]) -> tuple[float, float]:
+    """Bytes of new pages, small and huge ones: of the arrays that the C library
+    and those that the compiled code's store do not keep from call to call."""
     arrays = [size for t in trips for size in t.filled]
     small = [size for size in arrays if size <= KEPT]
-    return sum(arrays) - (sum(small) if sum(small) <= 2 * KEPT else 0.0)
+    new = sum(arrays) - (sum(small) if sum(small) <= 2 * KEPT else 0.0)
+    huge = room = 0.0
+    for size in sorted(size for t in trips for size in t.held):
+        fits = room + size <= STORE
+        room, huge = (room + size, huge) if fits else (room, huge + size)
+    return new, huge
 
 
 def coils_at_once(each: int, coils: int) -> int:
@@ -440,12 +451,11 @@ def plain(op, threads: int) -> list[Trip]:
         s = _loop(run)
         far = whole + s.beside
         moved = [(COMPLEX * s.ins, far), (COMPLEX * s.outs, far), (s.beside, far)]
-        # The first loop fills an array, the last the answer, and a matrix or a
-        # change of size one of its own; masks go in place.
-        ends = i == len(chain) or i == len(run)
-        filled = (
-            (float(COMPLEX * s.outs),) if ends or s.outs != s.ins or s.mixed else ()
-        )
+        # The last loop fills the answer.  The first, a matrix or a change of
+        # size takes an array of its own; masks go in place.
+        ends = i == len(chain)
+        own = not ends and (i == len(run) or s.outs != s.ins or s.mixed)
+        made = (float(COMPLEX * s.outs),)
         regions, pieces = 1, s.shape[0]
         if s.summed > 1 or len(s.shape) > len(run[-1][2]):
             regions, pieces = s.summed, s.shape[1]
@@ -456,7 +466,8 @@ def plain(op, threads: int) -> list[Trip]:
                 mixed=s.mixed,
                 pieces=pieces,
                 regions=regions,
-                filled=filled,
+                filled=made if ends else (),
+                held=made if own else (),
             )
         )
     return found
@@ -563,7 +574,7 @@ def lines(op, threads: int) -> list[Trip]:
             mixed=t.mixed * images,
             turned=t.turned * images,
             regions=t.regions * images,
-            filled=(answer if t is last else own,) if t is not inner else (),
+            filled=(answer,) if t is last else (),
             panels=True,
         )
         for t in (first, inner, last)

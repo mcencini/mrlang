@@ -115,6 +115,7 @@ REACHED: dict[str, dict[str, float]] = {
         "turned": 0.703,
         "region": 2.17,
         "fresh": 1.23,
+        "huge": 0.3,
     },
 }
 
@@ -445,25 +446,51 @@ def _inside(op) -> int | None:
     return PLANES if level else None
 
 
+def calls(op) -> list[tuple[int, object]]:
+    """The coils the plain kernel takes at a time on a processor, where it runs
+    in slabs of them (``_stream.choose``): how many slabs, and one of them.  A
+    line kernel is given every coil and walks them itself."""
+    split = _stream.find_split(op)
+    if split is None or split.sliced or split.pre or split.post or not split.summed:
+        return [(1, op)]
+    some = _host.coils_at_once(8 * split.per_entry, split.count)
+
+    def part(coils: int):
+        taken: dict[int, torch.Tensor] = {}
+
+        def take(w):  # one slice for a map and its adjoint: one operand
+            return taken.setdefault(id(w), w[:coils])
+
+        return _stream._product([build(coils, take) for build in split.builders])
+
+    if some == split.count:
+        return [(1, op)]
+    return [(n, part(coils)) for n, coils in _host.groups(split.count, some)]
+
+
 def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
     """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
     ``"callbacks"``, the library's transform with the rest inside it."""
     from ._compile import symbol
 
-    if device.type == "cpu" and "lines" in ways:
+    parts = [(1, op)]
+    if device.type == "cpu":
         threads = torch.get_num_threads()
-        if _host.lines(op, threads) == _host.plain(op, threads):
+        if "lines" in ways and _host.lines(op, threads) == _host.plain(op, threads):
             return "plain"  # the line kernel would hand the images to it
+        parts = calls(op)
     # The plain kernel holds every coil's volumes at once.  Where that is more
     # than there is it is no candidate, and where it is much, no trial.
     if len(ways) > 1 and "plain" in ways:
-        held = 8 * max(math.prod(f.oshape) for f in op._factors())
+        held = 8 * max(math.prod(f.oshape) for f in parts[0][1]._factors())
         room = _stream.available(device)
         if held > room:
             ways = [w for w in ways if w != "plain"]
         elif held > room // 4:
             runs = None
-    costs = {way: predicted(op, way, device) for way in ways}
+    costs = {way: predicted(op, way, device) for way in ways if way != "plain"}
+    if "plain" in ways:
+        costs["plain"] = sum(n * predicted(part, "plain", device) for n, part in parts)
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
     return pick(repr(op), case, costs, runs, device)
 
