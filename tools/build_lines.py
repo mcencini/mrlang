@@ -174,6 +174,63 @@ FAST = ("mrlang_k_7106e002d483dff470c4", "mrlang_k_e643141d6dcc8293c438")
 FAST_LENGTHS = sorted(_runtime.FAST_LENGTHS)
 
 
+def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) -> None:
+    """callbacks_cuda.so: the forms at the image's own size, with their load,
+    middle and store as callbacks that cuFFT links into its own kernels
+    (runtime/cuda/lines/callbacks.cuh).  Each unit is compiled first to LTO-IR,
+    which leaves the callbacks, then to the kernel that holds it, as bartorch
+    builds fft_callbacks_lto.cu into its library (CMakeLists.txt)."""
+    units = [u for u in units if "MRLANG_LINES_CALLED" in u.read_text()]
+    if not units:
+        sys.exit("no kernels to compile")
+    nvcc = os.environ.get("NVCC", "nvcc")
+    cxx = os.environ.get("CXX", "g++")
+    strip = os.environ.get("STRIP", "strip")
+    lines = ROOT / "runtime" / "cuda" / "lines"
+    cudart = next(
+        pathlib.Path(nvcc).resolve().parent.parent.glob("**/libcudart_static.a")
+    )
+    common = [nvcc, "-O3", "-std=c++17", "-ccbin", cxx, "-I", str(lines)]
+    # The host's side of a unit leaves some of what the passes use alone.
+    common += ["-diag-suppress", "177", "-DMRLANG_LINES_CALLBACKS"]
+    ptx = ["-Xcompiler", "-fPIC", "-gencode", "arch=compute_60,code=compute_60"]
+
+    def compile_(unit: pathlib.Path) -> pathlib.Path:
+        obj, image = work / f"{unit.stem}.cb.o", work / f"{unit.stem}.fatbin"
+        if unit.parent != lines:
+            lto = ["-dc", "-fatbin", "-gencode=arch=compute_60,code=lto_60"]
+            lto += ["-DMRLANG_LINES_LTO", "-o", str(image), str(unit)]
+            subprocess.run([*common, *lto], check=True)
+            data = image.read_bytes()
+            header = work / f"{unit.stem}.image.h"
+            header.write_text(
+                "__attribute__((aligned(16))) static const unsigned char "
+                f"mrlang_lto_image[] = {{{','.join(map(str, data))}}};\n"
+            )
+            given = ["-include", str(header), "-DMRLANG_LINES_IMAGE=mrlang_lto_image"]
+            given += [f"-DMRLANG_LINES_IMAGE_BYTES={len(data)}"]
+        else:
+            given = []
+        subprocess.run(
+            [*common, *ptx, *given, "-c", str(unit), "-o", str(obj)], check=True
+        )
+        return obj
+
+    units = [*units, lines / "support.cu", lines / "callbacks.cu"]
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        objs = list(pool.map(compile_, units))
+    dst = out / "callbacks_cuda.so"
+    tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+    link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
+    subprocess.run(
+        [cxx, *map(str, objs), str(cudart), *link, "-o", str(tmp)], check=True
+    )
+    subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
+    os.replace(tmp, dst)
+    size = dst.stat().st_size / 2**20
+    print(f"{dst.name}: {len(units) - 2} kernels, {size:.1f} MiB")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build lines_cuda.so.")
     parser.add_argument("out", nargs="?", type=pathlib.Path)
@@ -198,6 +255,11 @@ def main() -> None:
         action="store_true",
         help="lines_fast_cuda.so: the FAST kernels with cuFFTDx (needs "
         "`pip install nvidia-mathdx`)",
+    )
+    parser.add_argument(
+        "--callbacks",
+        action="store_true",
+        help="callbacks_cuda.so: the forms at the image's own size inside cuFFT",
     )
     parser.add_argument("--symbols", default="", help="only these kernels (commas)")
     parser.add_argument(
@@ -235,6 +297,9 @@ def main() -> None:
             units = [u for u in units if u.stem in args.symbols.split(",")]
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
+        if args.callbacks:
+            callbacks(out, units, work)
+            return
         if not units:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")

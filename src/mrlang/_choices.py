@@ -24,6 +24,8 @@ comes before time: what does not fit the budget is not a candidate.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import functools
 import math
 import os
@@ -137,11 +139,19 @@ def seconds(passes: list[_counts.Pass], m: Machine) -> float:
 # --- the machine ------------------------------------------------------------
 
 
+def _driver() -> int:
+    """The version of CUDA the card's driver speaks, such as 12080."""
+    version = ctypes.c_int(0)
+    file = "nvcuda.dll" if os.name == "nt" else "libcuda.so.1"
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL(file).cuDriverGetVersion(ctypes.byref(version))
+    return version.value
+
+
 @functools.cache
 def _name(kind: str, index: int) -> str:
     if kind == "cuda":
-        driver = getattr(torch._C, "_cuda_getDriverVersion", lambda: 0)()
-        return f"{torch.cuda.get_device_properties(index).name}|{driver}"
+        return f"{torch.cuda.get_device_properties(index).name}|{_driver()}"
     from ._runtime import cpu_level
 
     model = ""
@@ -249,7 +259,8 @@ def measured(device: torch.device) -> Machine:
     try:
         from ._apply import _run
 
-        op = _probe_operator(n // 2, device)
+        # On a card large enough that starting its kernels is little of it.
+        op = _probe_operator(96 if card else n // 2, device)
         v = torch.ones(op.ishape, dtype=torch.complex64, device=device)
         took = _best(lambda: _run(op, v), device)
         lines = sum(p.work for p in _counts.lines(op)) / took
@@ -354,15 +365,37 @@ def pick(what: str, case: tuple, costs: dict, runs, device: torch.device) -> str
     return first
 
 
-def kernel_of(op, text: str, runs, device: torch.device) -> str:
-    """``"plain"`` or ``"lines"``: which of an operator's two kernels runs."""
+def _apart(places: torch.Tensor, kept: int) -> bool:
+    """Whether a table of places gives every sampled point an entry of its own,
+    in order, as ``keep_places`` makes it: then the entries can be gathered."""
+    at, flat = 0, places.reshape(-1)
+    for part in flat.split(1 << 22):
+        part = part[part >= 0]
+        want = torch.arange(at, at + len(part), dtype=part.dtype, device=part.device)
+        if not torch.equal(part, want):
+            return False
+        at += len(part)
+    return at == kept
+
+
+def _gathers(op) -> bool:
+    """Whether an operator's spectra may be kept at its sampled places only."""
+    for f in op._factors():
+        places = getattr(f, "places", None)
+        if places is not None and not _apart(places, f.weights.shape[1]):
+            return False
+    return True
+
+
+def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
+    """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
+    ``"callbacks"``, the library's transform with the rest inside it."""
     from ._compile import symbol
 
     m = machine(device)
-    costs = {
-        "plain": seconds(_counts.plain(op), m),
-        "lines": seconds(_counts.lines(op), m),
-    }
+    if "callbacks" in ways and not _gathers(op):
+        ways = [w for w in ways if w != "callbacks"]
+    costs = {way: seconds(getattr(_counts, way)(op), m) for way in ways}
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
     return pick(repr(op), case, costs, runs, device)
 

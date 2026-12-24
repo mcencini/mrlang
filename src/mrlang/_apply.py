@@ -38,6 +38,8 @@ class Step:
         which are zero here."""
         if self.packed is None:
             words = _call.blank(self.op.ishape)
+            if device.type == "cuda" and device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
             for w in map(resolved, self.weights):
                 if not isinstance(w, torch.Tensor):
                     words.append(int(w))
@@ -62,10 +64,9 @@ class Plan:
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
     text, weights = form(op, device=device, dtype=dtype)
 
-    def better(plain, lines) -> bool:
-        if getattr(op, "_in_lines", False):
-            return True
-        ways = {"plain": plain, "lines": lines}
+    def better(ways: dict) -> str:
+        if getattr(op, "_in_lines", False) and "lines" in ways:
+            return "lines"
 
         def runs():
             x = torch.ones(op.ishape, dtype=dtype, device=device)
@@ -79,7 +80,7 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         # Maps still to be made (``CoilKernels``) are none for a trial.
         later = any(hasattr(w, "make") for w in weights)
         tried = None if later else runs
-        return _choices.kernel_of(op, text, tried, device) == "lines"
+        return _choices.kernel_of(op, text, tried, device, tuple(ways))
 
     double = dtype == torch.complex128
     fn = kernel(text, op._even(), device.type, double=double, better=better)

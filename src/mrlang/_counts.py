@@ -266,3 +266,59 @@ def lines(op) -> list[Pass]:
             Pass(moved, work, flight, calls, False, points=products, each=each)
         )
     return passes
+
+
+#: Points that go through a transform at once where images are many
+#: (runtime/cuda/lines/callbacks.cuh, ``MRLANG_LINES_BATCH``).
+BATCH = 1 << 22
+
+
+def callbacks(op) -> list[Pass]:
+    """The passes of the library's transform with everything else inside it
+    (runtime/cuda/lines/callbacks.cuh): those of the transform for every coil
+    and coefficient, what the maps and the function add to its first read and
+    last write, and a matrix's own pass over the samples it is kept at."""
+    chain = _chain(op)
+    d = _spatial(chain)
+    shape = next(s[2] for s in chain if s[0] == "fft")
+    volume = math.prod(shape[-d:])
+    items, mixed, kept = 1, 1, 1.0
+    for f in op._factors():
+        g, _ = _inner(f)
+        if type(g).__name__ == "Mix":
+            mixed = max(mixed, g.ishape[g.axis])
+            if g.places is not None:
+                kept = g.weights.shape[1] / g.places.numel()
+    if op.ishape[:-d]:
+        items = max(math.prod(op.ishape[:-d]) // mixed, 1)
+    batch = -(-items // max(-(-items * volume // max(BATCH, volume)), 1))
+    calls = max(math.prod(shape[:-d]) // items, 1) * -(-items // batch)
+    each = COMPLEX * volume
+    flight = each * batch
+    found = []
+    for s in chain:
+        if s[0] == "fft":
+            _, axes, shape = s
+            v = math.prod(shape)
+            for a in axes:
+                work, apart = v * _log2(shape[a]), -1 not in axes
+                found.append(
+                    Pass(2 * COMPLEX * v, work, flight, calls, True, apart, each=each)
+                )
+        else:
+            _, ins, outs, beside, _, products = s
+            v = max(math.prod(ins), math.prod(outs))
+            # A matrix reads and writes what the transforms have left there.
+            own = 4 * COMPLEX * v * kept if products > v else 0.0
+            found.append(
+                Pass(
+                    beside + own,
+                    0.0,
+                    flight,
+                    calls // mixed if own else 0,
+                    False,
+                    points=products * (kept if own else 1.0),
+                    each=each,
+                )
+            )
+    return found

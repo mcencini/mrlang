@@ -160,6 +160,8 @@ jobs:
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_lines.py --units build/lines build/libs
+          python tools/build_lines.py --callbacks --units build/lines build/libs
+          test -f build/libs/callbacks_cuda.so
           # The two rank kernels a second time with cuFFTDx (MathDx headers,
           # as for the pair kernels).
           pip install nvidia-mathdx==25.6.0

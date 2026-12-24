@@ -193,3 +193,59 @@ def test_both_kernels_of_an_operator_agree(monkeypatch):
         monkeypatch.setenv("MRLANG_LINES", asked)
         found.append(mr.Sense(maps, mask=mask, basis=(None,)).N(x))
     assert (found[0] - found[1]).norm() < 1e-6 * found[0].norm()
+
+
+def _gridded(coils, rank, shape, places=None):
+    """The normal operator of samples on the grid with a basis, its matrix
+    kept where they lie; shapes only."""
+    from mrlang._linop import _Compose, keep_places
+
+    full = (coils, rank, *shape)
+    F = mr.FFT(full, axes=(2, 3, 4), centred=True)
+    if places is None:
+        near = torch.rand(shape, generator=torch.Generator().manual_seed(0)) < 0.3
+        T = torch.zeros((), dtype=torch.bfloat16).expand(rank * (rank + 1) // 2, *shape)
+        weights, places = keep_places(T, near)
+    else:
+        weights = torch.zeros(rank * (rank + 1) // 2, int(places.max()) + 1)
+    K = mr.Mix(weights, full, axis=1, packed=True, places=places)
+    maps = torch.ones((), dtype=torch.complex64).expand(coils, 1, *shape)
+    C = mr.Coils(maps, (rank, *shape))
+    return _Compose([C.H, F.H, K, F, C])
+
+
+def test_the_library_transform_with_the_rest_inside_it_is_the_least_work():
+    """On a card, gridded samples with a basis: two transforms for a coil and a
+    coefficient, and nothing between them but the matrix where samples lie.
+    bartorch's such kernel took 112 ms on the A40 at 256^3 with 6 coils."""
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    op = _gridded(6, 4, (128,) * 3)
+    took = {
+        way: _choices.seconds(getattr(_counts, way)(op), m)
+        for way in ("plain", "lines", "callbacks")
+    }
+    assert min(took, key=took.get) == "callbacks"
+    # Eight times the points: eight times the work, to the length's logarithm.
+    assert 8 * took["callbacks"] == pytest.approx(0.1147, rel=0.15)
+
+
+def test_spectra_are_gathered_only_where_every_sample_has_its_own_entry(monkeypatch):
+    """Two points that share an entry of the matrix would share one of the
+    gathered spectrum."""
+    shape = (4, 6, 8)
+    own = torch.arange(4 * 6 * 8, dtype=torch.int32).reshape(shape)
+    own[own % 3 != 0] = -1
+    own = torch.where(own >= 0, own // 3, own)
+    assert _choices._gathers(_gridded(2, 2, shape, own))
+    shared = torch.where(own >= 0, own // 2, own)
+    assert not _choices._gathers(_gridded(2, 2, shape, shared))
+    device = torch.device("cuda")
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda _: m)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    ways = ("lines", "callbacks")
+    got = [
+        _choices.kernel_of(_gridded(2, 2, shape, t), "form", None, device, ways)
+        for t in (own, shared)
+    ]
+    assert got == ["callbacks", "lines"]
