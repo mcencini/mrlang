@@ -250,6 +250,7 @@ LogicalResult GradOp::verify() {
   return success();
 }
 
+#ifndef MRLANG_OPERATORS_ONLY
 //===----------------------------------------------------------------------===//
 // mri.fft_kernel
 //===----------------------------------------------------------------------===//
@@ -284,6 +285,7 @@ FFTKernelOp::bufferize(RewriterBase &rewriter,
                                                *buffer);
   return success();
 }
+#endif // MRLANG_OPERATORS_ONLY
 
 //===----------------------------------------------------------------------===//
 // mri.adjoint, mri.apply
@@ -412,6 +414,7 @@ void AdjointOp::getCanonicalizationPatterns(RewritePatternSet &results,
   results.add<DoubleAdjoint, AdjointOfCompose>(context);
 }
 
+#ifndef MRLANG_OPERATORS_ONLY
 //===----------------------------------------------------------------------===//
 // mri.epg
 //===----------------------------------------------------------------------===//
@@ -506,3 +509,4 @@ LogicalResult EPGOp::verify() {
     return failure();
   return success();
 }
+#endif // MRLANG_OPERATORS_ONLY
