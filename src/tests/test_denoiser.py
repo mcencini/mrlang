@@ -885,8 +885,7 @@ class Views(nn.Module):
         self.conv = nn.Conv3d(2, 2, 3, padding=1)
 
     def forward(self, x):
-        h = self.conv(x)
-        return self.conv(h.view(len(h), -1).view(h.shape))
+        return self.conv(x.view(len(x), -1).view(x.shape))
 
 
 @pytest.mark.parametrize("device", DEVICES)
