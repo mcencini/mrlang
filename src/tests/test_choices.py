@@ -229,26 +229,28 @@ def test_the_library_transform_with_the_rest_inside_it_is_the_least_work():
     assert 8 * took["callbacks"] == pytest.approx(0.1147, rel=0.15)
 
 
-def test_spectra_are_gathered_only_where_every_sample_has_its_own_entry(monkeypatch):
-    """Two points that share an entry of the matrix would share one of the
-    gathered spectrum."""
+def test_what_runs_inside_the_library_transform():
+    """Two samples that share an entry of the matrix would share one of the
+    gathered spectrum.  Those of a readout may: the transforms along it cancel,
+    and every point of the readout keeps spectra of its own."""
     shape = (4, 6, 8)
     own = torch.arange(4 * 6 * 8, dtype=torch.int32).reshape(shape)
-    own[own % 3 != 0] = -1
-    own = torch.where(own >= 0, own // 3, own)
-    assert _choices._gathers(_gridded(2, 2, shape, own))
+    own = torch.where(own % 3 == 0, own // 3, -1)
     shared = torch.where(own >= 0, own // 2, own)
-    assert not _choices._gathers(_gridded(2, 2, shape, shared))
-    device = torch.device("cuda")
-    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
-    monkeypatch.setattr(_choices, "machine", lambda _: m)
-    monkeypatch.setattr(_choices, "name", lambda _: "a card")
-    ways = ("lines", "callbacks")
-    got = [
-        _choices.kernel_of(_gridded(2, 2, shape, t), "form", None, device, ways)
-        for t in (own, shared)
-    ]
-    assert got == ["callbacks", "lines"]
+    readouts = torch.arange(4 * 6, dtype=torch.int32).reshape(4, 6, 1)
+    readouts = readouts.expand(shape).contiguous()
+    how = [_choices.inside(_gridded(2, 2, shape, t)) for t in (own, shared, readouts)]
+    assert how == [False, None, True]
+    # A pattern given in full is found to be one of whole readouts.
+    n = (8, 8, 8)
+    F = FFT((2, *n), axes=(1, 2, 3))
+    for last, alone in ((1, True), (8, False)):
+        mask = torch.rand(8, 8, last, generator=torch.Generator().manual_seed(1)) < 0.4
+        S = Sampling(mask.float().expand(n).contiguous(), (2, *n))
+        op = _Compose([F.H, S.H, S, F])
+        assert _choices.inside(op) is alone
+        passes = [p for p in _counts.callbacks(op) if p.library]
+        assert len(passes) == (4 if alone else 6)
 
 
 def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):

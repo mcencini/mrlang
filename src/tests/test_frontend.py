@@ -2875,6 +2875,45 @@ def test_function_kept_only_where_the_samples_reach(shape, streamed):
     assert "the samples reach" not in A.N.plan()
 
 
+@pytest.mark.parametrize("shape", [(8, 12, 10), (16, 24)])
+@pytest.mark.parametrize("middle", ["mask", "matrix", "places", "frames"])
+def test_whole_readouts_are_left_alone_inside_the_library_transform(
+    shape, middle, tmp_path
+):
+    """Where the function does not vary along the last axis the callbacks make
+    no transform along it: a batch of the others, read from and written to the
+    image's own order (bartorch's grid_index, src/csrc/ops/grid.cuh)."""
+    from mrlang import _choices
+    from mrlang._linop import keep_places
+
+    g = torch.Generator().manual_seed(12)
+    rows = (3,) if middle in ("matrix", "places") else ()
+    frames = (5,) if middle == "frames" else ()
+    image = (*frames, *rows, *shape)
+    full, d = (2, *image), len(shape)
+    F = mr.FFT(full, axes=tuple(range(len(full) - d, len(full))), centred=True)
+    plane = torch.rand(*frames, *shape[:-1], 1, generator=g) > 0.5
+    if rows:
+        T = torch.randn(6, *shape[:-1], 1, generator=g).expand(6, *shape).contiguous()
+        places = None
+        if middle == "places":
+            T, places = keep_places(T[..., :1], plane)
+            places = places.expand(shape).contiguous()
+        K = mr.Mix(T, full, axis=1, packed=True, places=places)
+    else:
+        K = mr.Diagonal(plane.expand(*frames, *shape).contiguous().float(), full)
+    maps = torch.randn(2, *(1,) * (len(image) - d), *shape, dtype=torch.complex64)
+    C = mr.Coils(maps, image)
+    op = C.H @ F.H @ K @ F @ C
+    assert _choices.inside(op) is True
+    define = ("MRLANG_LINES_LIBRARY", "MRLANG_LINES_CALLBACKS")
+    define += ("MRLANG_LINES_ALONE", "MRLANG_LINES_BATCH=1200")
+    made = _host_line_kernel(op, tmp_path, define)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
 @pytest.mark.parametrize("shape", [(16, 24, 32), (24, 32)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])

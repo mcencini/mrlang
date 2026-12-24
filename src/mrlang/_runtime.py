@@ -576,14 +576,17 @@ def _jit(text: str, even: bool, kind: str):
     return getattr(_JIT[key], name)
 
 
-def kernel(text: str, even: bool, kind: str, double: bool = False, better=None):
+def kernel(
+    text: str, even: bool, kind: str, double: bool = False, better=None, inside=None
+):
     """The compiled kernel of a form for a device kind, or None if the
     catalog does not have it (and JIT is off).  Double-precision forms are in
     a catalog of their own (``kernels64``), which is not shipped.
 
     ``better(ways)`` names the one taken where there are several: the plain
     kernel, the generated line kernel, and the callbacks inside the library's
-    transform (``_choices.py``)."""
+    transform (``_choices.py``).  ``inside()`` says whether those leave the last
+    axis alone, or None where the operator does not run so."""
     runtime(kind)
     key = (kind, double)
     if key not in _CATALOGS:
@@ -604,10 +607,10 @@ def kernel(text: str, even: bool, kind: str, double: bool = False, better=None):
         return fn
     # A form with a centred transform has a line kernel in its even
     # spelling only; one without is the same for either parity.
-    inside = None
+    called = None
     if kind == "cuda" and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
-        inside = _callback_kernel(text, fused or fn)
+        called = _callback_kernel(text, fused or fn, inside)
     # On the CPU the same generated kernels run as panels of lines
     # (lines_cpu_*.so): the zero-filled convolution, and flat images at their
     # own size, a plane to a core.  For a volume at its own size they are
@@ -616,7 +619,7 @@ def kernel(text: str, even: bool, kind: str, double: bool = False, better=None):
         fused = _panel_kernel(text, fn)
     else:
         fused = None
-    ways = {"plain": fn, "lines": fused, "callbacks": inside}
+    ways = {"plain": fn, "lines": fused, "callbacks": called}
     ways = {name: way for name, way in ways.items() if way is not None}
     if len(ways) < 2:
         return fused or fn
@@ -768,16 +771,23 @@ def callback_lines():
     return lib if lib.mrlang_callbacks_ready() else None
 
 
-def _callback_kernel(text: str, otherwise):
+def _callback_kernel(text: str, otherwise, inside):
     """The kernel of a form with its passes inside cuFFT's, or None.
     ``otherwise`` runs where a plan cannot be made."""
-    if "mri.pad" in text or "mri.joint" in text:
-        return None
     lib = callback_lines()
-    made = None if lib is None else _line_kernel(text, otherwise, [lib])
-    if made is not None:
-        made.inside = True
-    return made
+    if inside is None or lib is None or not hasattr(lib, symbol(text, True)):
+        return None
+    alone = inside()
+    if alone is None:
+        return None
+    made = _line_kernel(text, otherwise, [lib])
+
+    def run(*args) -> None:
+        lib.mrlang_callbacks_last_alone(int(alone))
+        made(*args)
+
+    run.fused = run.inside = True
+    return run
 
 
 def _passes_libraries() -> list:

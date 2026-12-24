@@ -308,6 +308,7 @@ def callbacks(op) -> list[Pass]:
     last write, and a matrix's own pass over the samples it is kept at."""
     chain = _chain(op)
     volume, items, batch, mixed, kept = _batches(op)
+    alone = op._kept.get("inside", False)  # ``_choices.inside``
     points = max(math.prod(s[2]) for s in chain if s[0] == "fft")
     calls = points // (volume * items) * -(-items // batch)
     each = COMPLEX * volume
@@ -317,7 +318,8 @@ def callbacks(op) -> list[Pass]:
         if s[0] == "fft":
             _, axes, shape = s
             v = math.prod(shape)
-            for a in axes:
+            # Along readouts the function does not vary along, the two cancel.
+            for a in axes[:-1] if alone else axes:
                 work, apart = v * _log2(shape[a]), -1 not in axes
                 found.append(
                     Pass(2 * COMPLEX * v, work, flight, calls, True, apart, each=each)

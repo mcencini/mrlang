@@ -378,13 +378,46 @@ def _apart(places: torch.Tensor, kept: int) -> bool:
     return at == kept
 
 
-def _gathers(op) -> bool:
-    """Whether an operator's spectra may be kept at its sampled places only."""
-    for f in op._factors():
-        places = getattr(f, "places", None)
-        if places is not None and not _apart(places, f.weights.shape[1]):
-            return False
-    return True
+def _level(t: torch.Tensor) -> bool:
+    """Whether a table or a function is the same all along its last axis."""
+    return all(bool((part == part[..., :1]).all()) for part in t.split(16))
+
+
+def inside(op) -> bool | None:
+    """How an operator runs inside the library's transform
+    (runtime/cuda/lines/callbacks.cuh): whether the function between its
+    transforms is the same along the last axis, as for phase encodes with whole
+    readouts, so that the two transforms along it cancel (bartorch's
+    ``varying``, src/csrc/ops/grid.c).  None where it cannot: the spectra
+    are gathered, and two samples share an entry of the matrix."""
+    if "inside" not in op._kept:
+        op._kept["inside"] = _inside(op)
+    return op._kept["inside"]
+
+
+def _inside(op) -> bool | None:
+    factors = [_counts._inner(f)[0] for f in op._factors()]
+    at = [i for i, f in enumerate(factors) if type(f).__name__ == "FFT"]
+    if len(at) != 2:
+        return None
+    alone = len(factors[at[0]].axes) > 1
+    for f in factors[at[0] + 1 : at[1]]:
+        weights = getattr(f, "places", None)
+        table = weights is not None
+        if not table:
+            weights = _counts._weights(f)
+        if weights is None:
+            continue
+        axis = len(f.oshape) - 1
+        pairs = getattr(f, "pairs", False)
+        alone = alone and (
+            axis in getattr(f, "_constant", ()) or (not pairs and _level(weights))
+        )
+        if table:
+            entries = weights[..., 0] if alone else weights
+            if not _apart(entries, f.weights.shape[1]):
+                return None
+    return alone
 
 
 def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
@@ -393,8 +426,6 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
     from ._compile import symbol
 
     m = machine(device)
-    if "callbacks" in ways and not _gathers(op):
-        ways = [w for w in ways if w != "callbacks"]
     # The plain kernel holds every coil's volumes at once.  Where that is more
     # than there is it is no candidate, and where it is much, no trial.
     if len(ways) > 1 and "plain" in ways:

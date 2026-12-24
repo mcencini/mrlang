@@ -83,7 +83,14 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         return _choices.kernel_of(op, text, tried, device, tuple(ways))
 
     double = dtype == torch.complex128
-    fn = kernel(text, op._even(), device.type, double=double, better=better)
+    fn = kernel(
+        text,
+        op._even(),
+        device.type,
+        double=double,
+        better=better,
+        inside=lambda: _choices.inside(op),
+    )
     return Step(op, fn, weights) if fn is not None else None
 
 

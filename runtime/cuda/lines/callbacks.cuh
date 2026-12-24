@@ -14,8 +14,10 @@
  * There the four functions are written for that one normal.  Here they call
  * the load, middle and store that the compiler writes for any product (the
  * same ones its line kernels have, EmitLines.cpp), through what it says of
- * them in `Calls`.  Flat images, or a volume whose pattern does not vary
- * along an axis, are a batch of transforms.
+ * them in `Calls`.  Images side by side are a batch of transforms.  And as
+ * there, where the function does not vary along the readout the two
+ * transforms along it cancel: only the others are made, a batch of planes that
+ * the callbacks read from and write to the image's own order (`grid_index`).
  *
  * A kernel is compiled twice (tools/build_lines.py --callbacks): to LTO-IR,
  * which leaves the callbacks alone (MRLANG_LINES_LTO), and to a library that
@@ -42,7 +44,8 @@ struct Around {
 	Run r;			/* the batch's first image, with its maps and weights */
 	Run next;		/* the one after it: every pointer moves on by as much */
 	cplx* bank;		/* the places kept of the spectra, an image after the other */
-	unsigned V, kept;	/* places of an image and of its gathered spectrum */
+	unsigned V, kept;	/* places of an image, and entries of the function */
+	unsigned nx;		/* points of the last axis where it is left alone; 1: transformed */
 	unsigned items;		/* images there are: the last batch may be a short one */
 	unsigned batch;
 };
@@ -59,16 +62,32 @@ MRLANG_DEVICE void moved(const T*& to, const T* a, const T* b, size_t k)
 	to = a + (ptrdiff_t)k * (b - a);
 }
 
-/* The image an offset of cuFFT's lies in, and the place there.  Offsets are
- * below 2^32: divisions of 64 bits cost bartorch's inverse a sixth of its time
- * (fft_callbacks_lto.cu, `phase_of`). */
-template <class Run>
-MRLANG_DEVICE unsigned image_of_offset(const Around<Run>& a, unsigned off, unsigned* g)
-{
-	const unsigned k = (1 == a.batch) ? 0 : off / a.V;
+/* Where an offset of cuFFT's lies: the image, the place `g` in it, and the
+ * plane of cuFFT's batch.  Offsets are below 2^32: divisions of 64 bits cost
+ * bartorch's inverse a sixth of its time (fft_callbacks_lto.cu, `phase_of`). */
+struct Spot {
 
-	*g = off - k * a.V;
-	return k;
+	unsigned image, g, plane;
+};
+
+template <class Run>
+MRLANG_DEVICE Spot spot_at(const Around<Run>& a, unsigned off)
+{
+	Spot s;
+
+	s.image = (1 == a.batch) ? 0 : off / a.V;
+	s.g = off - s.image * a.V;
+	s.plane = s.image;
+
+	if (1 != a.nx) {
+
+		const unsigned all = a.V / a.nx, x = s.g / all;
+
+		s.g = (s.g - x * all) * a.nx + x;
+		s.plane = s.image * a.nx + x;
+	}
+
+	return s;
 }
 
 /* The place in the function of the frequency at `g`: a centred transform and
@@ -137,29 +156,27 @@ MRLANG_DEVICE void stored(const Op& op, const typename K::R&, unsigned g, cplx v
 template <class K>
 MRLANG_DEVICE cplx call_load_in(const Around<typename K::R>& a, unsigned off)
 {
-	unsigned g;
-	const unsigned k = image_of_offset(a, off, &g);
+	const Spot s = spot_at(a, off);
 
-	if (k >= a.items)
+	if (s.image >= a.items)
 		return czero();
 
-	const typename K::R r = K::at(a.r, a.next, k);
+	const typename K::R r = K::at(a.r, a.next, s.image);
 
-	return loaded<K>(K::in(r), r, g, 0);
+	return loaded<K>(K::in(r), r, s.g, 0);
 }
 
 template <class K>
 MRLANG_DEVICE void call_store_middle(const Around<typename K::R>& a, cplx* out, unsigned off, cplx v)
 {
-	unsigned g;
-	const unsigned k = image_of_offset(a, off, &g);
+	const Spot s = spot_at(a, off);
 
 	if constexpr (K::kept) {
 
-		const int place = a.r.at[rolled<K>(a.r, g)];
+		const int place = a.r.at[rolled<K>(a.r, s.g)];
 
 		if (0 <= place)
-			a.bank[(size_t)k * a.kept + (unsigned)place] = v;
+			a.bank[(size_t)s.plane * a.kept + (unsigned)place] = v;
 
 	} else if constexpr (K::rows) {
 
@@ -167,8 +184,8 @@ MRLANG_DEVICE void call_store_middle(const Around<typename K::R>& a, cplx* out, 
 
 	} else {
 
-		if (k < a.items)
-			v = K::mid(K::at(a.r, a.next, k)).mid(rolled<K>(a.r, g), v);
+		if (s.image < a.items)
+			v = K::mid(K::at(a.r, a.next, s.image)).mid(rolled<K>(a.r, s.g), v);
 
 		out[off] = v;
 	}
@@ -179,11 +196,10 @@ MRLANG_DEVICE cplx call_load_middle(const Around<typename K::R>& a, const cplx* 
 {
 	if constexpr (K::kept) {
 
-		unsigned g;
-		const unsigned k = image_of_offset(a, off, &g);
-		const int place = a.r.at[rolled<K>(a.r, g)];
+		const Spot s = spot_at(a, off);
+		const int place = a.r.at[rolled<K>(a.r, s.g)];
 
-		return (0 <= place) ? a.bank[(size_t)k * a.kept + (unsigned)place] : czero();
+		return (0 <= place) ? a.bank[(size_t)s.plane * a.kept + (unsigned)place] : czero();
 
 	} else {
 
@@ -194,15 +210,14 @@ MRLANG_DEVICE cplx call_load_middle(const Around<typename K::R>& a, const cplx* 
 template <class K>
 MRLANG_DEVICE void call_store_out(const Around<typename K::R>& a, unsigned off, cplx v)
 {
-	unsigned g;
-	const unsigned k = image_of_offset(a, off, &g);
+	const Spot s = spot_at(a, off);
 
-	if (k >= a.items)
+	if (s.image >= a.items)
 		return;
 
-	const typename K::R r = K::at(a.r, a.next, k);
+	const typename K::R r = K::at(a.r, a.next, s.image);
 
-	stored<K>(K::out(r), r, g, v, 0);
+	stored<K>(K::out(r), r, s.g, v, 0);
 }
 
 /* The matrix across the coefficients at entry `i` of what is between the
@@ -212,17 +227,27 @@ template <class K, unsigned N>
 MRLANG_DEVICE void mix_entry(const Around<typename K::R>& a, cplx* spectra, size_t apart, unsigned i)
 {
 	const unsigned count = (0 != N) ? N : a.r.count;
-	const unsigned each = K::kept ? a.kept : a.V;
-	const unsigned k = (1 == a.batch) ? 0 : i / each;
-	unsigned g = i - k * each;
+	unsigned k, g;
 	cplx v[(0 != N) ? N : MRLANG_LINES_MOST];
 
 	MRLANG_UNROLL
 	for (unsigned c = 0; c < count; c++)
 		v[c] = spectra[c * apart + i];
 
-	if (!K::kept)
-		g = rolled<K>(a.r, g);
+	if constexpr (K::kept) {
+
+		const unsigned plane = i / a.kept;
+
+		g = i - plane * a.kept;
+		k = plane / a.nx;
+
+	} else {
+
+		const Spot s = spot_at(a, i);
+
+		g = rolled<K>(a.r, s.g);
+		k = s.image;
+	}
 
 	K::template matrix<N>(K::at(a.r, a.next, k), g, v);
 
@@ -241,6 +266,9 @@ struct Linked {
 	int plan[2];
 	void* info;	/* what the callbacks read, on the card */
 	size_t work;	/* bytes the transforms work in */
+	void* area[2];	/* where they were last told to */
+	cudaStream_t on[2];
+	bool told[2];
 };
 
 /* What a pair is made of: the kernel's callbacks as LTO-IR. */
@@ -252,6 +280,9 @@ struct Image {
 };
 
 #ifdef __CUDACC__
+
+/* Whether the next kernel's function is the same all along the last axis. */
+bool last_alone(void);
 
 /* The pair, made at its first use; null where cuFFT cannot link callbacks. */
 Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[3], unsigned batch);
@@ -287,6 +318,15 @@ void run_matrix(const Around<typename K::R>& a, cplx* spectra, size_t apart, uns
 
 #else
 
+inline bool last_alone(void)
+{
+#ifdef MRLANG_LINES_ALONE
+	return true;
+#else
+	return false;
+#endif
+}
+
 inline Linked* linked(const Image&, size_t, unsigned, const unsigned*, unsigned)
 {
 	static Linked here = {};
@@ -302,10 +342,20 @@ bool run_transform(Linked*, int which, const Around<typename K::R>& a, cplx* vol
 	for (unsigned i = 0; i < all; i++)
 		t[i] = (0 == which) ? call_load_in<K>(a, i) : call_load_middle<K>(a, volume, i);
 
-	const int64_t shape[4] = { a.batch, (3 == K::axes) ? a.r.P[0] : 1, a.r.P[K::axes - 2], a.r.P[K::axes - 1] };
-	const int64_t strides[4] = { (int64_t)a.V, shape[2] * shape[3], shape[3], 1 };
+	/* The batch, and the axes that are transformed. */
+	const int rank = (int)K::axes + ((1 == a.nx) ? 1 : 0);
+	int64_t shape[4] = { a.batch * a.nx }, strides[4], step = 1;
 
-	mrlang_cpu_fft_strided_f32(t.data(), 4, shape, strides, (3 == K::axes) ? 14 : 12, (0 == which) ? 1 : 0, 1.0, 1);
+	for (int i = rank - 1; i >= 0; i--) {
+
+		if (0 < i)
+			shape[i] = a.r.P[i - 1];
+
+		strides[i] = step;
+		step *= shape[i];
+	}
+
+	mrlang_cpu_fft_strided_f32(t.data(), rank, shape, strides, ((int64_t)1 << rank) - 2, (0 == which) ? 1 : 0, 1.0, 1);
 
 	for (unsigned i = 0; i < all; i++)
 		if (0 == which)
@@ -336,7 +386,7 @@ void run_matrix(const Around<typename K::R>& a, cplx* spectra, size_t apart, uns
 template <class K>
 void matrix_between(const Around<typename K::R>& a, cplx* spectra, size_t apart, cudaStream_t s)
 {
-	const unsigned entries = (K::kept ? a.kept : a.V) * a.items;
+	const unsigned entries = (K::kept ? a.kept * a.nx : a.V) * a.items;
 
 	if (0 == entries)
 		return;
@@ -379,18 +429,30 @@ int normal_around(const Image& image, To to, size_t coils, size_t count, size_t 
 
 	a.V = (unsigned)V;
 	a.batch = (unsigned)batch;
+	a.nx = last_alone() ? (unsigned)a.r.n[K::axes - 1] : 1;
 	a.kept = 0;
 
 	if constexpr (K::kept)
 		a.kept = (unsigned)a.r.kept;
 
-	Linked* const pair = linked(image, sizeof a, K::axes, a.r.P, a.batch);
+	/* A transform and its adjoint that are not made need no scale. */
+	auto run = [&](size_t f, size_t c, size_t b) {
+
+		typename K::R r = to(f, c, b);
+		r.scale *= (float)a.nx;
+		return r;
+	};
+
+	const unsigned axes = K::axes - ((1 == a.nx) ? 0 : 1);
+	const unsigned sizes[3] = { a.r.P[0], (1 < axes) ? a.r.P[1] : 1, (2 < axes) ? a.r.P[2] : 1 };
+
+	Linked* const pair = linked(image, sizeof a, axes, sizes, a.batch * a.nx);
 
 	if (nullptr == pair)
 		return 1;
 
 	const bool whole = K::rows && !K::kept; /* the spectra stay volumes */
-	const size_t apart = (K::kept ? (size_t)a.kept : V) * batch;
+	const size_t apart = (K::kept ? (size_t)a.kept * a.nx : V) * batch;
 	cplx* const volume = (cplx*)scratch(0, sizeof(cplx) * V * batch * (whole ? count : 1));
 	cplx* const bank = K::kept ? (cplx*)scratch(1, sizeof(cplx) * apart * count) : volume;
 	void* const area = (0 < pair->work) ? scratch(2, pair->work) : volume;
@@ -418,8 +480,8 @@ int normal_around(const Image& image, To to, size_t coils, size_t count, size_t 
 
 				if constexpr (K::rows) {
 
-					a.r = to(f, c, (size_t)0);
-					a.next = to((1 < a.items) ? f + 1 : f, c, (size_t)0);
+					a.r = run(f, c, (size_t)0);
+					a.next = run((1 < a.items) ? f + 1 : f, c, (size_t)0);
 
 					if (1 == which)
 						matrix_between<K>(a, bank, apart, s);
@@ -430,8 +492,8 @@ int normal_around(const Image& image, To to, size_t coils, size_t count, size_t 
 
 				for (size_t b = 0; b < count; b++) {
 
-					a.r = to(f, c, b);
-					a.next = to((1 < a.items) ? f + 1 : f, c, b);
+					a.r = run(f, c, b);
+					a.next = run((1 < a.items) ? f + 1 : f, c, b);
 					a.bank = bank + b * apart;
 
 					if (!run_transform<K>(pair, which, a, volume + (whole ? b * apart : 0), area, s))

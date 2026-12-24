@@ -103,8 +103,11 @@ void drop_all(int device)
 }
 
 int last_error = 0;
+thread_local bool alone = false;
 
 } // namespace
+
+bool last_alone(void) { return alone; }
 
 Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[3], unsigned batch)
 {
@@ -123,7 +126,7 @@ Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[
 	if (MOST_PAIRS <= pairs.size())
 		drop_all(device);
 
-	Linked* p = new Linked{ { -1, -1 }, nullptr, 0 };
+	Linked* p = new Linked{ { -1, -1 }, nullptr, 0, {}, {}, {} };
 	int r = (cudaSuccess == cudaMalloc(&p->info, info)) ? 0 : 2;
 	int sizes[3] = { (int)n[0], (int)n[1], (int)n[2] };
 	const char* load[2] = { "mrlang_load_in", "mrlang_load_middle" };
@@ -169,10 +172,19 @@ Linked* linked(const Image& image, size_t info, unsigned axes, const unsigned n[
 bool transformed(Linked* pair, int which, cplx* volume, void* area, cudaStream_t s)
 {
 	const int plan = pair->plan[which];
-	int r = cufft().set_stream(plan, s);
+	int r = 0;
 
-	if ((0 == r) && (0 < pair->work))
+	/* Only what is new: telling a plan costs as much as a small transform
+	 * (A40: some 0.2 ms for every one of a normal's). */
+	if (!pair->told[which] || (s != pair->on[which]))
+		r = cufft().set_stream(plan, s);
+
+	if ((0 == r) && (0 < pair->work) && (!pair->told[which] || (area != pair->area[which])))
 		r = cufft().set_area(plan, area);
+
+	pair->told[which] = (0 == r);
+	pair->on[which] = s;
+	pair->area[which] = area;
 
 	/* In place: what goes in and out is read and written by callbacks, so
 	 * the volume is only where the transform works. */
@@ -189,6 +201,10 @@ bool transformed(Linked* pair, int which, cplx* volume, void* area, cudaStream_t
 
 /* Whether the cuFFT here links callbacks in. */
 extern "C" int mrlang_callbacks_ready(void) { return mrlang_lines::cufft().ready ? 1 : 0; }
+
+/* Whether the function of the kernels that run next is the same all along the
+ * last axis, so that no transform along it is needed. */
+extern "C" void mrlang_callbacks_last_alone(int yes) { mrlang_lines::alone = (0 != yes); }
 
 /* cuFFT's last error, of a plan or a transform. */
 extern "C" int mrlang_callbacks_error(void) { return mrlang_lines::last_error; }
