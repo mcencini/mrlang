@@ -71,9 +71,9 @@ What it still takes, not measured here:
 | axes a pattern is alike along: no transform (off), moved to the data | `_without_cancelling_transforms`, `rules.h` `readout`, `_rules.decouple` | patterns that read the labels of each axis |
 | regular undersampling as a fold, short transforms | `_lattice._shortened`, `_pattern` | pattern on `mri.fold`; whether the mask is regular is a fact given to it |
 | GRAPPA into the coil maps | `_linop._kernels_taken_in`, `_grappa.into_maps` | pattern, once whether it can is a fact given to it |
-| items (frames, contrasts) in one coil loop | `_encodings._over_axes`, `items_normal`, `_side_by_side`, `series_normal` | one pattern for sums and blocks that share both ends |
-| segments along the readout in one coil loop, Cartesian, wave and radial | `_encodings.Segmented` (compares lists of class names) | the same pattern |
-| slices, sets of maps, phases of slices | `_encodings._with_sets`, `_slices` | the same pattern |
+| normal of items (frames, contrasts) in one coil loop | `NormalRules.cpp` (`SideBySide`, on `mri.batch`); `_beside.py` makes the factors, `_encodings.items_normal` asks | done |
+| segments along the readout in one coil loop, for any chain of transforms, paddings, weights and coils | the same rule; with samples off the grid `SumIntoSamples` makes their weights a basis | done |
+| slices, sets of maps, phases of slices; a mask for each item | `_encodings._with_sets`, `_slices`, `_over_axes` | nothing: they write the encoding down, no product is rewritten |
 | stack of stars as a plane's function | `_encodings._stack`, `_stack_plane` | pattern; "is a stack" is a fact |
 | blocks that do not meet: normal of each | `_algebra._Block._normal`, `_total` | patterns on `mri.sum`, `mri.block` |
 | sums: nested ones opened, equal terms gathered, zeros dropped; a product with a zero in it | `_algebra._total`, `_linop._simplest` | patterns on `mri.sum` |
@@ -132,8 +132,8 @@ gap marked "?" has never been measured.
 2. The convolution of a non-uniform transform, with the schedule as an attribute,
    and coil maps and Jacobian into its sets and units. Done, and the Python
    rules are deleted: without `rewrite_cpu.so` no product can be made.
-3. Sums and blocks that share both ends: items, segments, slices, sets of maps.
-   This is where new combinations start to work without a case of their own.
+3. Sums and blocks that share both ends: items and segments. Done. A block a
+   user puts together by hand is not asked about yet (`_Block._normal`).
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.
 5. Labels: slabs, readout, axis order, where a product is split into kernels.

@@ -20,9 +20,10 @@ Ways, all at the same tolerance:
     per512, per2048    other numbers of samples for a block of threads
     threads512, threads1024    other numbers of threads in a block
     bin8+per4096+threads512    several of these at once
-``stages`` are measured apart from ``whole``, with a wait after each.  The error
-is against a tolerance of 1e-6 with an upsampling of 2.  With libraries from
-before this file was added only ``whole`` and the peaks are printed.
+``stages`` are measured apart from ``whole``, with a wait after each.  ``cg`` is
+five steps of conjugate gradients on the normal operator.  The error is against a
+tolerance of 1e-6 with an upsampling of 2.  With libraries from before this file
+was added only ``whole`` and the peaks are printed.
 """
 
 import ctypes
@@ -119,6 +120,7 @@ def table(tolerance, exact, first):
         T.release()
         del T, F
     y = exact.get("y", y)
+    b = E.H(y)
     torch.cuda.empty_cache()
     if "card" in given:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
@@ -136,7 +138,13 @@ def table(tolerance, exact, first):
             if tune:
                 tune(which, value)
         A.release()  # the order of the samples depends on the way
-        for name, f in (("forward", lambda: E(x)), ("adjoint", lambda: E.H(y))):
+        runs = {
+            "forward": lambda: E(x),
+            "adjoint": lambda: E.H(y),
+            "normal": lambda: E.N(x),
+            "cg": lambda: mr.cg(E.N, b, iters=5),
+        }
+        for name, f in runs.items():
             whole = timed(f, reps)
             stages = ""
             if tune:
@@ -151,7 +159,7 @@ def table(tolerance, exact, first):
             # From nothing: with the plan, its sorting and what it holds.
             A.release()
             top = peak(f)[1]
-            off = B.off(f().cpu(), exact[name]) if exact else float("nan")
+            off = B.off(f().cpu(), exact[name]) if name in exact else float("nan")
             print(
                 f"| {way} | {name} | {whole:.1f} | {stages} | {top:.0f} | {off:.2e} |",
                 flush=True,
