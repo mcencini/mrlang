@@ -25,6 +25,7 @@ from ._linop import (
     _Adjoint,
     _coil_energy,
     _gram,
+    as_given,
 )
 from ._runtime import rewrite_library
 
@@ -107,10 +108,11 @@ def _described(factors: Sequence[LinearOperator], normal: bool) -> list[int] | N
         elif isinstance(g, Multiply):
             kind, flags = MULTIPLY, PAIRS * g.pairs
             # Maps may still have to be made (CoilKernels): not asked for.
-            rank = g.weights.dim() if into == onto else onto
+            rank = as_given(g).dim() if into == onto else onto
         elif isinstance(g, Mix):
             kind, flags, axis = MIX, PACKED * g.packed, g.axis
-            rank = g.weights.dim() if isinstance(g.weights, torch.Tensor) else 64
+            w = as_given(g)
+            rank = w.dim() if isinstance(w, torch.Tensor) else 64
         out += [kind, int(adjoint), name, flags, into, onto, rank, axis, re, im]
     return out
 

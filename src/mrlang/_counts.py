@@ -82,7 +82,9 @@ def _bytes(t) -> int:
 def _weights(op):
     """What a factor reads beside the data.  Maps that are made when they are
     needed (``CoilKernels``) are not made for this: only their shape counts."""
-    held = vars(op).get("weights")
+    from ._linop import as_given
+
+    held = as_given(op) if "_spread" in vars(op) else vars(op).get("weights")
     if held is None and hasattr(type(op), "weights"):
         return _MADE_LATER.expand(op.oshape)
     return held

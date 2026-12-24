@@ -38,6 +38,7 @@ from ._linop import (
     _product,
     _real_parts,
     adjoint_pair,
+    as_given,
 )
 from ._shape import Reshape
 
@@ -196,6 +197,8 @@ def _real_around(made, device) -> LinearOperator:
 
 def _same(weights: torch.Tensor, axis: int) -> bool:
     """Whether weights given in full are alike all along ``axis``."""
+    if weights.stride(axis) == 0:
+        return True
     first = weights.narrow(axis, 0, 1)
     if not torch.equal(weights.narrow(axis, weights.shape[axis] - 1, 1), first):
         return False
@@ -240,7 +243,7 @@ def _flat(normal: LinearOperator):
                 return None
             if getattr(g, "pairs", False):
                 return None
-            w, before = g.weights, int(matrix)
+            w, before = as_given(g), int(matrix)
             space = tuple(w.shape[before:])
             if len(space) > 3:
                 return None  # one for each image
