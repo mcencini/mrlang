@@ -624,14 +624,14 @@ def Segmented(  # noqa: N802
         spatial = tuple(C.ishape)
         over = tuple(Z.oshape[1:])
         rank = len(over) + 1
-        maps = C.weights
+        kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
+        maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
         if (
             tuple(R.axes) == (rank - 1,)
             and tuple(P.axes) == tuple(range(1, rank - 1))
             and P.centered == R.centered
             and not getattr(P, "inverse", False)
             and not getattr(R, "inverse", False)
-            and not C.pairs
             and maps.dim() == len(spatial) + 1
             and tuple(c.shape[1:]) == spatial
             and b.dim() <= len(over) + 1
@@ -642,7 +642,7 @@ def Segmented(  # noqa: N802
         ):
             device = maps.device
             coils = int(C.oshape[0])
-            Cs = Coils(maps.unsqueeze(1), (count, *spatial))
+            Cs = Coils(maps.unsqueeze(1), (count, *spatial), storage=kept)
             full = (coils, count, *over)
             lift = (1,) * (len(over) + 1 - b.dim())
             row = _row(b.reshape(count, *lift, *b.shape[1:]).to(device), (count, *over))

@@ -3235,7 +3235,10 @@ def test_generated_line_kernels_for_the_wave_normal(encodes, readout, masked, tm
 
 
 @pytest.mark.parametrize("spatial", [(8, 12, 16), (12, 32)])
-@pytest.mark.parametrize("kind", ["cartesian", "basis", "zero-filled"])
+@pytest.mark.parametrize(
+    "kind",
+    ["cartesian", "basis", "zero-filled", "wave", "wave basis", "segments", "cine"],
+)
 def test_generated_line_kernels_with_half_precision_maps(spatial, kind, tmp_path):
     """Coil maps kept as pairs of bfloat16, half the memory of complex64,
     are read by the same first load and last store."""
@@ -3255,6 +3258,23 @@ def test_generated_line_kernels_with_half_precision_maps(spatial, kind, tmp_path
         basis = torch.randn(4, 5, generator=g)
         op = mr.Sense(maps, mask=mask, basis=basis, storage=half).N
         image = (4, *spatial)
+    elif kind.startswith("wave"):
+        frames = (5,) if "basis" in kind else ()
+        mask = (torch.rand(*frames, *spatial[:-1], 48, generator=g) < 0.5).float()
+        basis = torch.randn(4, 5, generator=g) if frames else None
+        psf = c(*spatial[:-1], 48)
+        op = mr.Wave(maps, 48, psf, mask=mask, basis=basis, storage=half).N
+        image = (4, *spatial) if frames else spatial
+    elif kind == "segments":
+        mask = (torch.rand(spatial, generator=g) < 0.5).float()
+        op = mr.Sense(maps, mask=mask, storage=half)
+        op = mr.Segmented(op, c(2, spatial[-1]), c(2, *spatial), form="basis").N
+    elif kind == "cine":
+        C = mr.Coils(maps.unsqueeze(1), (2, *spatial), storage=half)
+        axes = tuple(range(2, 2 + len(spatial)))
+        mask = (torch.rand(2, *spatial, generator=g) < 0.5).float()
+        op = mr.Sampling(mask, C.oshape) @ mr.FFT(C.oshape, axes=axes) @ C
+        op, image = op.N, (2, *spatial)
     else:
         big = tuple(2 * n for n in spatial)
         Z = Pad((3, *spatial), (3, *big), corner=True)
@@ -3862,3 +3882,61 @@ def test_a_new_name_for_the_axes_is_no_copy():
     N = A.N
     again = mr.cg(lambda v: N(v), y, iters=6, lam=0.1)
     assert (want - again).norm() < 1e-5 * again.norm()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["cine", "cine basis", "grid basis", "slices", "segments", "wave", "wave basis"]
+    + ["wave segments"],
+)
+@pytest.mark.parametrize("spatial", [(16, 20), (8, 12, 16)])
+def test_every_encoding_takes_maps_in_half_precision(kind, spatial):
+    """Half the memory for the coil maps, still one kernel (none missing from
+    the catalog), and the answer to the precision of bfloat16."""
+    g = torch.Generator().manual_seed(8)
+
+    def c(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    def pattern(*shape):
+        return (torch.rand(*shape, generator=g) < 0.5).float()
+
+    maps, B, nx = c(3, *spatial), torch.randn(3, 5, generator=g), spatial[-1]
+    if kind == "cine":
+        given = dict(mask=pattern(2, *spatial), basis=(None,))
+    elif kind == "cine basis":
+        given = dict(mask=pattern(2, 5, *spatial), basis=(None, B))
+    elif kind == "grid basis":
+        at = [torch.randint(0, n, (5, 60), generator=g) for n in spatial]
+        given = dict(positions=torch.stack(at, -1), basis=B)
+    elif kind == "slices":
+        maps = c(2, 3, *spatial)
+        given = dict(mask=pattern(*spatial), sets=True, slice_phase=c(2, *spatial))
+    else:
+        given = dict(mask=pattern(*spatial))
+    if kind.startswith("wave"):
+        frames = (5,) if "basis" in kind else ()
+        lines = pattern(*frames, *spatial[:-1], 1)
+        given = dict(mask=lines.expand(*lines.shape[:-1], 3 * nx).contiguous())
+        if frames:
+            given["basis"] = B
+        given["psf"] = mr.wave_psf(3 * nx, spatial[:-1], 4.0, 18000.0, 4, 5.0, 0.1)
+    b, coefficients = c(3, 3 * nx if "wave" in kind else nx), c(3, *spatial)
+
+    def encoding(storage):
+        if kind.startswith("wave"):
+            E = mr.Wave(maps, 3 * nx, storage=storage, **given)
+        else:
+            E = mr.Sense(maps, storage=storage, **given)
+        if "segments" in kind:
+            E = mr.Segmented(E, b, coefficients, form="basis")
+        return E
+
+    E, half = encoding(None), encoding(torch.bfloat16)
+    x = c(*E.ishape)
+    y, z = E.N(x), half.N(x)
+    assert 0 < (y - z).norm() < 1e-2 * y.norm()
+    assert E.N.plan().split(" on ")[0] == half.N.plan().split(" on ")[0]
+    k = E(x)
+    assert (k - half(x)).norm() < 1e-2 * k.norm()
+    assert (E.H(k) - half.H(k)).norm() < 1e-2 * E.H(k).norm()

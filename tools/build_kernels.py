@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import itertools
 import operator
 import pathlib
 import sys
@@ -207,8 +208,10 @@ def catalog() -> list[mr.LinearOperator]:
             add(mr.Coils(maps, (2, *(2,) * ndim), storage=storage))
         C = mr.Coils(maps, (2, *(2,) * ndim))
         F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
-        for A in (mr.Sampling(mask, C.oshape) @ F @ C, F @ C):
-            ops.extend([A, A.H, A.N])
+        for storage in (None, torch.bfloat16):
+            Cs = mr.Coils(maps, (2, *(2,) * ndim), storage=storage)
+            for A in (mr.Sampling(mask, C.oshape) @ F @ Cs, F @ Cs):
+                ops.extend([A, A.H, A.N])
         Ms = mr.Sampling(mask, C.oshape)
         ops.append(C.H @ Ms.H @ Ms @ C)
         for start in range(2, ndim + 2):
@@ -308,6 +311,8 @@ def catalog() -> list[mr.LinearOperator]:
                     ops.append(N)
                     if maps is not None:
                         ops.append(C.H @ N @ C)
+                        Cb = mr.Coils(maps, (2, *small), storage=torch.bfloat16)
+                        ops.append(Cb.H @ N @ Cb)
                     # Both with the function kept only where the samples
                     # reach, read through a table of places (bartorch's
                     # compress_psf): a set, and the image's own grid.
@@ -323,6 +328,8 @@ def catalog() -> list[mr.LinearOperator]:
                         ops.append(N)
                         if maps is not None:
                             ops.append(C.H @ N @ C)
+                    if maps is not None:
+                        ops.append(Cb.H @ N @ Cb)
     # A set's ramps alone, so that a product the catalog does not hold whole
     # (two Toeplitz operators in a row) still runs, factor by factor.
     from mrlang._nufft import _Ramp
@@ -375,8 +382,11 @@ def catalog() -> list[mr.LinearOperator]:
         for mask in (None, r(*small)):
             A = mr.Sense(c(2, 2, *small), mask=mask, sets=True)
             ops.extend([A, A.H, A.N])
-            A = _encodings._slices(c(2, 2, *small), (2, *small), mask, c(2, *small))
-            ops.extend([A, A.H, A.N])
+            for storage in (None, torch.bfloat16):
+                A = _encodings._slices(
+                    c(2, 2, *small), (2, *small), mask, c(2, *small), storage
+                )
+                ops.extend([A, A.H, A.N])
             # The sets with a basis: image (sets, coefficients, *spatial).
             for basis in (r(2, 2), c(2, 2)):
                 A = mr.Sense(
@@ -392,13 +402,19 @@ def catalog() -> list[mr.LinearOperator]:
         # Segments along the readout of a Cartesian scan (mr.Segmented):
         # the image times each segment's weights in front of the same.
         X = mr.Multiply(c(2, *small), small)
-        for mask in (None, r(*small)):
-            A = _encodings._slices(c(2, 1, *small), (2, *small), mask, c(2, *small))
+        for mask, storage in itertools.product(
+            (None, r(*small)), (None, torch.bfloat16)
+        ):
+            A = _encodings._slices(
+                c(2, 1, *small), (2, *small), mask, c(2, *small), storage
+            )
             ops.extend([A @ X, X.H @ A.H, X.H @ A.N @ X])
             # The same with weights along the readout alone, also for one coil.
             line = c(2, *(1,) * (ndim - 1), 2)
-            for count in (2, 1):
-                A = _encodings._slices(c(count, 1, *small), (2, *small), mask, line)
+            for count in (2, 1) if storage is None else (2,):
+                A = _encodings._slices(
+                    c(count, 1, *small), (2, *small), mask, line, storage
+                )
                 ops.extend([A, A.H, A.N, A @ X, X.H @ A.H, X.H @ A.N @ X])
         M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
         for storage in (None, torch.bfloat16):
@@ -409,15 +425,19 @@ def catalog() -> list[mr.LinearOperator]:
     # coil loop, and in the normal a matrix per item and per sample.
     for ndim in (2, 3):
         small = (2,) * ndim
-        for make in (r, c):
+        for make, storage in itertools.product((r, c), (None, torch.bfloat16)):
             A = mr.Sense(
-                c(2, *small), (2, 2, *small), mask=r(2, 2, *small), basis=make(2, 2)
+                c(2, *small),
+                (2, 2, *small),
+                mask=r(2, 2, *small),
+                basis=make(2, 2),
+                storage=storage,
             )
             ops.extend([A, A.H, A.N])
     # Wave encoding (mr.Wave): readout zero-filled and transformed, the
     # point-spread function, the phase encodes transformed, the pattern;
     # with a temporal basis (wave shuffling).  Forward, adjoint and normal.
-    for ndim in (2, 3):
+    for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):
         encodes = (2,) * (ndim - 1)
         for centred in (True, False):
             for mask in (None, r(*encodes, 4)):
@@ -431,6 +451,7 @@ def catalog() -> list[mr.LinearOperator]:
                         mask=mask if basis is None else r(2, *encodes, 4),
                         basis=basis,
                         centred=centred,
+                        storage=storage,
                     )
                     ops.extend([W, W.H, W.N])
                     if basis is None:
@@ -442,7 +463,7 @@ def catalog() -> list[mr.LinearOperator]:
                         ops.extend([S, S.H, S.N])
     # Wave with the acquired phase encodes given as positions: the chain in
     # front of the gather, and the normal with one function on the grid.
-    for ndim in (2, 3):
+    for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):
         encodes = (2,) * (ndim - 1)
         for centred in (True, False):
             # A basis whose function on the grid is not real.
@@ -458,6 +479,7 @@ def catalog() -> list[mr.LinearOperator]:
                     positions=torch.zeros(*lead, 2, ndim - 1, dtype=torch.long),
                     basis=basis,
                     centred=centred,
+                    storage=storage,
                 )
                 chain = functools.reduce(operator.matmul, W._factors()[1:])
                 ops.extend([chain, chain.H, W.N])
