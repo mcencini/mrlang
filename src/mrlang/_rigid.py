@@ -249,15 +249,19 @@ def _entry(device: torch.device):
     if kind == "cpu":
         return lib.mrlang_cpu_rigid, runtime("cpu").mrlang_cpu_fft_strided_f32, False
     card = runtime("cuda")
+    run = _on_card(lib.mrlang_cuda_rigid, card.mrlang_cuda_last_error)
+    return run, card.mrlang_cuda_fft_c2c_f32, True
 
+
+def _on_card(entry, last_error):
     def run(*given):
-        error = lib.mrlang_cuda_rigid(*given)
-        said = card.mrlang_cuda_last_error().decode()
+        error = entry(*given, None)  # on the default stream, as the transforms
+        said = last_error().decode()
         if said:
             raise RuntimeError(f"mrlang CUDA kernel failed: {said}")
         return error
 
-    return run, card.mrlang_cuda_fft_c2c_f32, True
+    return run
 
 
 def _call(device: torch.device, move=None, read=None, room: int = 0) -> None:
