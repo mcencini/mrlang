@@ -721,8 +721,12 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    Rule 4 did this inside FISTA's passes; its vectors were still of the whole
    volume, and conjugate gradients, whose scalars need every place, could not
    take part.  Now each part has scalars of its own, and its residual functional
-   is at most that of the whole after as many iterations.  `MRLANG_PLACES`: 0
-   off, 1 on a card too (off there until timed), more: so many at a time.
+   is at most that of the whole after as many iterations.  On a card the
+   parts are of 2^21 points (32 places at 256^2), within 5 % of the fastest size
+   tried.  `MRLANG_PLACES`: 0 off, more than 1: so many places at a time.
+   Stacks of stars and spirals go slice by slice in the same way, with a basis
+   too (`_encodings._stacked`): one 2-D function for all slices, no transform
+   along kz.
 10. Next: the same for items (slices, frames) and for coil kernels, networks as
    pieces, blocks of unrolled networks.
 
@@ -735,6 +739,29 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
 | FISTA, wavelets, 256^3, 4 coils | 5.1 and 5.1, 404 | 5.0 and 5.4, 184 to 232 |
 | FISTA, wavelets, 128^3, rank 4, 8 coils | 5.4 and 5.5, 369 | 4.9 and 5.1, 205 to 212 |
 | ADMM, total variation, 192^3, 8 coils | 2.6, 327 | 2.2, 131 |
+
+On an A40, 256^3, 8 coils, ms an iteration and MiB beside the data, in parts of
+2^22 points (total variation was also run with 32 places: 288.9, 368):
+
+| solve | whole | taken apart |
+|---|---|---|
+| CG | 35.3, 528 | 28.4, 544 |
+| FISTA, wavelets in the plane | 38.8, 412 | 32.4, 515 |
+| CG, 4 contrasts | 157.7, 2208 | 124.7, 1538 |
+| ADMM, total variation in the plane | 360.8, 784 | 275.9, 608 |
+| CG, data in host memory | 44.6, 848 | 40.0, 448 |
+| FISTA, data in host memory | 149.3, 512 | 43.5, 419 |
+| CG, 4 contrasts, data in host memory | 163.3, 2048 | 149.5, 1026 |
+
+A stack of stars with a basis, 64 x 192^2, rank 4, 6 coils, 4 cores
+(`bench/stack.py`, not run on a card yet):
+
+| normal operator | setup: s, MiB | CG iteration: ms, MiB |
+|---|---|---|
+| one 3-D function | 3.9, 1312 | 563, 290 |
+| one 2-D function for all slices | 0.8, 444 | 450, 504 |
+| the same, slices taken apart (default) | 0.8, 444 | 440, 205 |
+| the same, 4 slices at a time | 0.8, 444 | 440, 98 |
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
