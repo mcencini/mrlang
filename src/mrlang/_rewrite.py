@@ -23,6 +23,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    Pad,
     RealPart,
     _Adjoint,
     _coil_energy,
@@ -42,7 +43,8 @@ EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
-FOLDED, HELD, OWN_NORMAL = 14, 15, 16
+PLANES, ALONG_AXES = 32, 131072
+FOLDED, HELD, OWN_NORMAL, FLAT = 14, 15, 16, 17
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -453,3 +455,30 @@ def folded(factors: Sequence) -> list | None:
         else:
             out.append(factors[a])
     return out if any(type(f) is tuple for f in out) else None
+
+
+def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
+    """A normal operator on volumes as one on planes: the axis of the volume the
+    planes lie behind one another along, and the coil maps, the transform, the
+    zero-filling or None, and the factors between.  None where it is not one.
+    ``alike(f)``: the axes of the weights of ``f`` they are alike along."""
+    names, words = _Names(), []
+    for f in factors:
+        some = _factor(f, names(f))
+        g, _ = _plain(f)
+        if isinstance(g, Pad):
+            sizes = zip(g.ishape, g.oshape, strict=True)
+            some[3] |= ALONG_AXES
+            some[7] = sum(1 << a for a, (m, n) in enumerate(sizes) if m != n)
+        elif isinstance(g, Mix):
+            some[8] = sum(1 << d for d in alike(g))
+        elif some[0] == MULTIPLY and some[4] == some[5]:
+            lead = len(g.oshape) - some[6]
+            some[7] = sum(1 << lead + d for d in alike(g))
+        words += some
+    room = _answer((len(factors), PLANES, *words))
+    if room[1] != FLAT:
+        return None
+    C, F, *rest = (factors[place] for place in room[5::ANSWER])
+    fill = rest.pop(0) if room[3] else None
+    return room[2], C, F, fill, rest

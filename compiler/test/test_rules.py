@@ -337,3 +337,60 @@ def test_no_transform_along_an_axis_the_pattern_is_alike_along(sizes, axes):
         f", %m: {mask}, %v: {MASK.replace('?x?', '?x1')}",
     )
     assert f"axes = array<i64: {axes}>" in out and out.count("= mri.fft") == 1
+
+
+VOLUME = "tensor<?x?x?xcomplex<f32>>"
+
+
+def volume(weights, *, axes="1, 2, 3", fill=None, between="%d"):
+    """The normal of a volume with a pattern of the given sizes, as MLIR has it
+    when it is asked for planes."""
+    factors = ["%ch", "%fh", *between.split(", "), "%f", "%c"]
+    if fill is not None:
+        factors = ["%ch", "%zh", *factors[1:-1], "%z", "%c"]
+    types = ", ".join(["!back", *["!coils"] * (len(factors) - 2), "!maps"])
+    text = f"""
+!image = !mri.linop<{VOLUME} -> {VOLUME}>
+!maps = !mri.linop<{VOLUME} -> tensor<?x?x?x?xcomplex<f32>>>
+!back = !mri.linop<tensor<?x?x?x?xcomplex<f32>> -> {VOLUME}>
+!coils = !mri.linop<tensor<?x?x?x?xcomplex<f32>> -> tensor<?x?x?x?xcomplex<f32>>>
+func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
+    %m: tensor<{weights}xf32>) -> {VOLUME} {{
+  %c = mri.multiply %w : tensor<?x?x?x?xcomplex<f32>> as !maps
+  %z = mri.opaque 1 {{along = array<i64: {fill or 1}>}} as !coils
+  %f = mri.fft {{axes = array<i64: {axes}>, centered}} : !coils
+  %d = mri.multiply %m : tensor<{weights}xf32> as !coils
+  %ch = mri.adjoint %c : !maps
+  %zh = mri.adjoint %z : !coils
+  %fh = mri.adjoint %f : !coils
+  %a = mri.compose {", ".join(factors)} : {types}
+  %y = mri.apply %a, %x : !image, {VOLUME}
+  return %y : {VOLUME}
+}}
+"""
+    how = "--mri-simplify-products=planes=true"
+    done = subprocess.run(
+        [str(OPT), how, "-"], input=text, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    return next((s for s in done.stdout.splitlines() if "mri.flat" in s), None)
+
+
+@pytest.mark.parametrize(
+    "weights, more, axis",
+    [
+        ("?x?x1", {}, 2),  # the readout
+        ("?x?", {}, 0),  # an axis the pattern does not have
+        ("1x1x?", {}, 1),
+        ("?x?x?", {}, None),
+        ("?x?x1", {"axes": "2, 3"}, None),  # planes, but not all alike
+        ("1x?x?", {"axes": "2, 3"}, 0),
+        ("1x?x1", {"fill": "3"}, 0),  # no longer than the grid along the readout
+        ("?x?x1", {"fill": "3"}, None),
+        ("?x?x1", {"between": "%d, %d"}, 2),
+        ("?x?x1", {"between": "%d, %f"}, None),
+    ],
+)
+def test_a_volume_is_planes_where_its_pattern_is_alike(weights, more, axis):
+    out = volume(weights, **more)
+    assert (out is None) if axis is None else f"along {axis}" in out

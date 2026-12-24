@@ -313,13 +313,15 @@ def MRI_OpaqueOp : MRI_Op<"opaque", [Pure]> {
     the adjoint after it is the identity, with `coisometry` the adjoint
     before it is, and a rearrangement or a unitary transform has both.  With
     `hermitian` it is its own adjoint, as half a turn of an axis is.  With
+    `along` names the only axes of its output it works along.  With
     `normal` there is something cheaper than the adjoint after it, a matrix a
     place for samples on the grid, and with `conormal` than the adjoint before
     it: `mri.normal`.
   }];
   let arguments = (ins I64Attr:$id, UnitAttr:$isometry, UnitAttr:$coisometry,
                        UnitAttr:$hermitian, UnitAttr:$normal,
-                       UnitAttr:$conormal);
+                       UnitAttr:$conormal,
+                       OptionalAttr<DenseI64ArrayAttr>:$along);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$id attr-dict `as` type($result)";
 }
@@ -329,6 +331,24 @@ def MRI_NormalOp : MRI_Op<"normal", [Pure]> {
   let arguments = (ins MRI_LinopType:$of);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
+}
+
+def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
+  let summary = "A normal operator on volumes as one on planes, one a place.";
+  let description = [{
+    `C^H Z^H F^H W F Z C`, where `W` (the product of `weights`) is alike along
+    `axis` of the volume: the transform along it cancels, and every place along
+    it is a problem of its own.  `F` is left with the other two axes, and the
+    axes of the image are free to lie in another order.
+  }];
+  let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
+                       Optional<MRI_LinopType>:$fill,
+                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $maps `,` $transform (`fill` $fill^)? `weights` $weights `along` $axis
+    attr-dict `:` type(operands) `as` type($result)
+  }];
 }
 
 def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {

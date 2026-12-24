@@ -528,6 +528,82 @@ struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// `C^H Z^H F^H W F Z C -> flat(C, F, Z, W)`: a volume whose pattern is alike
+/// along an axis, the readout of a Cartesian scan, or a stack whose slices share
+/// one function, falls into planes.  The last such axis is taken.
+struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> f(op.getFactors());
+    auto peel = [&]() -> Value { // `X` of `X^H .. X`
+      if (f.size() < 3 || !isAdjointOf(f.front(), f.back()))
+        return Value();
+      Value inner = f.back();
+      f.erase(f.begin());
+      f.pop_back();
+      return inner;
+    };
+    Value maps = peel();
+    if (!maps || !maps.getDefiningOp<MultiplyOp>())
+      return failure();
+    // Coils, maybe coefficients, and a volume.
+    const int64_t rank = rankIn(maps), volume = rank - 3 + 1;
+    if (rankOut(maps) != rank + 1 || (rank != 3 && rank != 4))
+      return failure();
+    Value next = peel(), fill;
+    if (next && next.getDefiningOp<OpaqueOp>()) {
+      fill = next;
+      next = peel();
+    }
+    auto transform = next ? next.getDefiningOp<FFTOp>() : FFTOp();
+    if (!transform || transform.getInverse())
+      return failure();
+    ArrayRef<int64_t> axes = transform.getAxes();
+    // Along all three axes of the volume, or every place of the first alone.
+    const int64_t first = volume + 3 - static_cast<int64_t>(axes.size());
+    if ((axes.size() != 2 && axes.size() != 3) ||
+        !llvm::equal(axes, llvm::seq<int64_t>(first, volume + 3)))
+      return failure();
+    llvm::SmallDenseSet<int64_t> apart;
+    for (int64_t axis = 0; axis < 3; ++axis)
+      if (axes.size() == 3 || axis == 0)
+        apart.insert(axis);
+    if (fill) {
+      auto along = fill.getDefiningOp<OpaqueOp>().getAlong();
+      if (!along)
+        return failure();
+      for (int64_t axis : *along)
+        apart.erase(axis - volume);
+    }
+    for (Value w : f) {
+      if (auto adjoint = w.getDefiningOp<AdjointOp>())
+        w = adjoint.getInput();
+      auto matrix = w.getDefiningOp<MixOp>();
+      auto weights = w.getDefiningOp<MultiplyOp>();
+      // One matrix across the coefficients, or patterns where there are none.
+      if (rank == 4 ? !matrix || !matrix.getPacked() || matrix.getAxis() != 1 ||
+                          f.size() != 1
+                    : !weights || rankIn(w) != rankOut(w))
+        return failure();
+      Value of = matrix ? matrix.getWeights() : weights.getWeights();
+      auto type = cast<RankedTensorType>(of.getType());
+      const int64_t lead = 3 - (type.getRank() - bool(matrix));
+      if (lead < 0)
+        return failure();
+      for (int64_t axis = lead; axis < 3; ++axis)
+        if (type.getDimSize(axis - lead + bool(matrix)) != 1)
+          apart.erase(axis);
+    }
+    if (apart.empty())
+      return failure();
+    rewriter.replaceOpWithNewOp<FlatOp>(op, op.getType(), maps, transform, fill,
+                                        f, *std::max_element(apart.begin(), apart.end()));
+    return success();
+  }
+};
+
 /// `C^H F^H [M] G -> merged(C, G)`, and the same read from the other end: GRAPPA
 /// between the samples and the coil maps is a convolution, so a product in the
 /// image, and the maps take it in.  `M` is the lattice of kernels that went in
@@ -890,4 +966,8 @@ void mrlang::mri::populateSumRules(RewritePatternSet &patterns) {
 void mrlang::mri::populateNormalRules(RewritePatternSet &patterns) {
   populateProductRules(patterns);
   patterns.add<SubspaceGram, NufftNormal>(patterns.getContext());
+}
+
+void mrlang::mri::populatePlaceRules(RewritePatternSet &patterns) {
+  patterns.add<VolumeIntoPlanes>(patterns.getContext());
 }

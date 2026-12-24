@@ -69,7 +69,7 @@ What it still takes, not measured here:
 | coil maps, and a model's Jacobian, into every set or unit | `NormalRules.cpp` (`IntoUnits`, on `mri.units`); `_rewrite._with_inside` puts the operators there | done |
 | `A^H A` of an operator that has a normal of its own: samples on the grid, a non-uniform transform, motion by shots, several cards, blocks side by side | `NormalRules.cpp` (`OwnNormal`, on `mri.normal`), before a loop in `_Compose`; what the normal is stays with the operator, a sum over its samples made once (`Sampled._normal`) | done |
 | axes a pattern is alike along: no transform (off) | `NormalRules.cpp` (`AlikeAlongAxes`), from a size of one in the weights' type | done |
-| the same, moved to the data | `rules.h` `readout`, `_rules.decouple` | patterns that read the labels of each axis |
+| the same, moved to the data | `runtime/common/rules.h` (`readout`), C++ that the compiler shares; `_rules.decouple` makes the factors | done |
 | regular undersampling as a fold, short transforms | `NormalRules.cpp` (`ShortTransforms`, on `mri.regular`); `_lattice.regular` reads the lattice off the mask, a fact given to it, and `_Regular` makes the tables | done |
 | GRAPPA into the coil maps | `NormalRules.cpp` (`KernelsIntoMaps`, on `mri.kernels`, `mri.merged`); that a mask is the kernels' lattice is a fact given to it, `_grappa._with_kernels` makes the maps | done |
 | normal of items (frames, contrasts) in one coil loop | `NormalRules.cpp` (`SideBySide`, on `mri.batch`); `_beside.py` makes the factors, `_encodings.items_normal` asks | done |
@@ -80,7 +80,7 @@ What it still takes, not measured here:
 | sums: nested ones opened, equal terms gathered, numbers joined, zeros dropped; a product with a zero in it | `NormalRules.cpp` (`OpenSums`, `GatherTerms`, `ZeroProduct`, on `mri.sum`); equal products are found now, before only one and the same operator | done |
 | normal of ramp resampling as one matrix, of motion by shots as one pass | `RampResampling._normal`, `_ShotLines._normal` | patterns, small |
 | normal of an operator over several cards: a sum of the parts' normals | `_distributed._normal` | the pattern of `mri.sum`, once parts are terms |
-| axis order of a solve | `_layout._flat` | rewrite; whether it pays stays with the planner |
+| a volume as planes, for the axis order of a solve and for places solved apart | `NormalRules.cpp` (`VolumeIntoPlanes`, on `mri.flat`); `_layout._alike` reads the pattern where nothing says it is alike, `_layout.Flat` holds the arrays; whether it pays stays with the planner | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding`, `_within`, `_one_coil` | pattern, last |
 | a run of factors a kernel exists for | `_apply._plan` | split by the passes `rules.h` finds, then the catalog |
 | what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |

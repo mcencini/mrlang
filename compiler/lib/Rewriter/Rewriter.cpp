@@ -27,7 +27,8 @@
 // name of the weights that are their lattice.
 //
 // Pointwise weights have a bit in place of `axis` for each axis of the output
-// they are alike along, where that is of interest.  Weights on a lattice have the axis of the lines in place of `axis` and the
+// they are alike along, where that is of interest, and a matrix across an axis,
+// in the value after it, one for each axis of its weights.  Weights on a lattice have the axis of the lines in place of `axis` and the
 // other one, or a negative number, as an integer after it.
 //
 // Terms side by side come one after the other, a factor of kind Term before
@@ -61,6 +62,9 @@
 // pattern at this place, and whether they are one number.  A transform that was
 // made has its axes in the bits above the one for the adjoint.
 // 16: the normal operator of the factor at this place, as it has one of its own.
+// Asked for planes (32): 17, the axis of the volume that goes to the front and
+// whether there is a zero-filling; then the places of the coil maps, the
+// transform, the zero-filling and each factor between.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -103,7 +107,8 @@ enum Asked : int64_t {
   Beside = 2,
   Repeats = 4,
   Adds = 8,
-  Total = 16
+  Total = 16,
+  Planes = 32
 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
@@ -123,6 +128,7 @@ enum Flag : int64_t {
   Slices = 16384,   // Kernels: they take slices apart
   Normed = 32768,   // Opaque: A^H A has a form of its own
   Conormed = 65536, // Opaque: A A^H has
+  AlongAxes = 131072, // Opaque: works along the axes it names alone
   Shifted = 1,      // Regular: as in the dialect
   Together = 2,
   OtherVaries = 4,
@@ -146,21 +152,25 @@ enum Made : int64_t {
   Folded = 14,
   Held = 15,
   Own = 16,
+  Flat = 17,
 };
 
 struct Rewriter {
   MLIRContext context{MLIRContext::Threading::DISABLED};
-  FrozenRewritePatternSet product, normal, sums;
+  FrozenRewritePatternSet product, normal, sums, places;
   std::mutex busy;
 
   Rewriter() {
     context.allowUnregisteredDialects();
     context.loadDialect<MRIDialect>();
-    RewritePatternSet some(&context), all(&context), adding(&context);
+    RewritePatternSet some(&context), all(&context), adding(&context),
+        flat(&context);
     populateProductRules(some);
     populateNormalRules(all);
     populateSumRules(adding);
     sums = std::move(adding);
+    populatePlaceRules(flat);
+    places = std::move(flat);
     product = std::move(some);
     normal = std::move(all);
   }
@@ -214,6 +224,12 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     auto place = [](Value v) { return placeOf(v.getDefiningOp()->getLoc()); };
     say(Merged, place(merged.getMaps()), place(merged.getKernels()));
     return say(Given, place(merged.getTransform()), 0);
+  }
+  if (auto flat = dyn_cast<FlatOp>(plain)) {
+    say(Flat, flat.getAxis(), bool(flat.getFill()));
+    for (Value part : flat->getOperands())
+      say(Given, placeOf(part.getDefiningOp()->getLoc()), 0);
+    return;
   }
   if (isa<NormalOp>(plain))
     return say(Own, placeOf(plain->getLoc()), 0);
@@ -381,7 +397,10 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       continue;
     }
     // The axes pointwise weights are alike along.
-    const int64_t ones = kind == Multiply ? in[7] >> std::max<int64_t>(in[5] - in[6], 0) : 0;
+    const int64_t ones =
+        kind == Multiply ? in[7] >> std::max<int64_t>(in[5] - in[6], 0)
+        : kind == Mix    ? in[8]
+                         : 0;
     auto weight = [&]() {
       Value &w = named[name];
       if (!w)
@@ -443,7 +462,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       break;
     case Units: {
       Value body = b.create<OpaqueOp>(loc, type, name, false, false, false,
-                                        false, false);
+                                        false, false, DenseI64ArrayAttr());
       f = b.create<UnitsOp>(loc, type, body, ArrayRef<int64_t>(),
                             bool(flags & Maps), bool(flags & Matrix),
                             bool(flags & Filled));
@@ -466,7 +485,10 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<OpaqueOp>(loc, type, name, bool(flags & Isometry),
                              bool(flags & Coisometry),
                              bool(flags & Hermitian), bool(flags & Normed),
-                             bool(flags & Conormed));
+                             bool(flags & Conormed),
+                             (flags & AlongAxes)
+                                 ? b.getDenseI64ArrayAttr(bitsOf(in[7]))
+                                 : DenseI64ArrayAttr());
     }
     factors.push_back(in[1] ? b.create<AdjointOp>(loc, f).getResult() : f);
   }
@@ -495,6 +517,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   Operation *answer = b.create(state);
   if (failed(applyPatternsAndFoldGreedily(
           *module, total              ? rewriter.sums
+                   : (asked & Planes) ? rewriter.places
                    : (asked & Normal) ? rewriter.normal
                                       : rewriter.product)))
     return -1;

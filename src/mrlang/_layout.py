@@ -18,6 +18,7 @@ readout after the other for the same reason.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 
 import torch
@@ -31,16 +32,14 @@ from ._linop import (
     Gradient,
     LinearOperator,
     Mix,
-    Multiply,
     Pad,
     RealPart,
     Scattered,
-    _Adjoint,
     _product,
     _real_parts,
-    adjoint_pair,
     as_given,
 )
+from ._rewrite import _plain, planes
 from ._shape import Reshape
 
 
@@ -229,96 +228,57 @@ def _same(weights: torch.Tensor, axis: int) -> bool:
     return bool((weights == first).all())
 
 
+def _volume(space) -> tuple[int, ...]:
+    """Sizes over the volume: an axis in front may not be given at all."""
+    return (1,) * (3 - len(space)) + tuple(space)
+
+
+def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
+    """The axis of the weights of ``f`` that is ``axis`` of the volume, where
+    they are alike along it.  Read off the values where nothing else says so."""
+    w, matrix = as_given(f), type(f) is Mix
+    at = w.dim() - 3 + axis
+    if at < int(matrix):  # not given at all
+        return ()
+    known = w.shape[at] == 1 != f.oshape[axis - 3]
+    known = known or (not matrix and len(f.oshape) - 3 + axis in f._constant)
+    return (at,) if known or _same(w, at) else ()
+
+
 def _flat(normal: LinearOperator):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one axis, as a
     ``Flat``; None where it is not one.  The transform may be zero-filled along
-    the other axes, and leave out the first: a stack of stars."""
+    the other axes, and leave out the first: a stack of stars.  The rule is
+    VolumeIntoPlanes in NormalRules.cpp."""
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
         return found
     factors = normal._factors()
-    if len(factors) < 5:
-        return None
-    C, fill, F = factors[-1], None, factors[-2]
-    if type(F) is Pad and len(factors) > 6:
-        fill, F = F, factors[-3]
-        if not adjoint_pair(factors[1], fill):
-            return None
-        factors = [factors[0], *factors[2:-2], C]
+    C = factors[-1]
     kernels = type(C) is _coils.CoilKernels
-    if (
-        not (kernels or type(C) is Coils)
-        or type(F) is not FFT
-        or F._forward is not None
+    if len(factors) < 5 or not (kernels or type(C) is Coils):
+        return None
+    inner = [_plain(f)[0] for f in factors[1:-1]]
+    if any(getattr(f, "_live", None) is not None for f in (C, *inner)):
+        return None
+    if any(
+        getattr(f, "pairs", 0) or getattr(f, "places", None) is not None for f in inner
     ):
         return None
-    if getattr(C, "_live", None) is not None:
-        return None
-    if not (adjoint_pair(factors[0], C) and adjoint_pair(factors[1], F)):
-        return None
-    rank = len(C.ishape)
-    lead = rank - 3
-    # coils, maybe coefficients, and a volume transformed along its three axes,
-    # or along the last two for every place of the first
-    if lead not in (0, 1):
-        return None
-    if F.axes == tuple(range(lead + 2, lead + 4)):
-        apart = (0,)
-        if not kernels and C._ones and not lead:
-            return None  # frames that share their maps
-    elif F.axes == tuple(range(lead + 1, lead + 4)):
-        apart = (2, 1, 0)  # the last axis first: a readout
-    else:
-        return None
-    if fill is not None:
-        sizes = zip(fill.ishape[-3:], fill.oshape[-3:], strict=True)
-        same = [a == b for a, b in sizes]
-        apart = tuple(a for a in apart if same[a])
-    between = factors[2:-2]
-    if any(getattr(f, "_live", None) is not None for f in between):
-        return None
-    shape = F.oshape
-    volume = shape[-3:]
-
-    def middle(axis: int):
-        """The weights over the volume, with ``axis`` of it left out; None
-        where they are not alike along it."""
-        weights = []
-        for f in between:
-            g = f.op if isinstance(f, _Adjoint) else f
-            matrix = type(g) is Mix
-            if matrix and not (g.packed and g.places is None and g.axis == 1 == lead):
-                return None
-            if not matrix and (not isinstance(g, Multiply) or g.ishape != g.oshape):
-                return None
-            if getattr(g, "pairs", False):
-                return None
-            w, before = as_given(g), int(matrix)
-            space = tuple(w.shape[before:])
-            if len(space) > 3:
-                return None  # one for each image
-            # An axis given with size one, or in front and not at all.
-            space = (1,) * (3 - len(space)) + space
-            w = w.reshape(*w.shape[:before], *space)
-            known = space[axis] == 1 != volume[axis]
-            known = known or (not matrix and len(shape) - 3 + axis in g._constant)
-            if not known and not _same(w, before + axis):
-                return None
-            w = w.expand(*w.shape[:before], *volume)
-            weights.append(
-                (matrix, w.select(before + axis, 0), isinstance(f, _Adjoint))
-            )
-        return weights
-
-    for axis in apart:
-        weights = middle(axis)
-        if weights is not None:
+    # Read along one axis at a time: the first that will do is taken.
+    for axis in (2, 1, 0):
+        found = planes(factors, lambda f, axis=axis: _alike(f, axis))
+        if found is not None and found[0] == axis:
             break
     else:
         return None
-    if lead and [m for m, *_ in weights] != [True]:
-        return None
+    _, _, F, fill, between = found
+    rank = len(C.ishape)
+    lead = rank - 3
+    if len(F.axes) == 2 and not kernels and C._ones and not lead:
+        return None  # frames that share their maps
+    volume = F.oshape[-3:]
     kept = [a for a in range(3) if a != axis]
     order = (lead + axis, *range(lead), *(lead + a for a in kept))
 
@@ -330,14 +290,19 @@ def _flat(normal: LinearOperator):
             return None
         axes = (0, *(1 + a for a in order), *([rank + 1] if C.pairs else []))
         maps = maps.permute(axes)
+    weights = []
+    for f in between:
+        g, adjoint = _plain(f)
+        w = as_given(g)
+        before = int(lead > 0)  # the matrix of every sample
+        w = w.reshape(*w.shape[:before], *_volume(w.shape[before:]))
+        w = w.expand(*w.shape[:before], *volume).select(before + axis, 0)
+        w = w.float() if w.dtype == torch.bfloat16 and not lead else w
+        weights.append(w.conj() if adjoint else w)
     if lead:
-        between = weights[0][1]
+        (between,) = weights
     else:
-        between = None
-        for _, each, adjoint in weights:
-            each = each.float() if each.dtype == torch.bfloat16 else each
-            each = each.conj() if adjoint else each
-            between = each if between is None else between * each
+        between = math.prod(weights[1:], start=weights[0])
         if between.is_complex():
             if bool((between.imag != 0).any()):
                 return None
