@@ -52,7 +52,11 @@ def coil_kernels(maps: torch.Tensor, size: int | Sequence[int]) -> torch.Tensor:
 
 
 def kernels_to_maps(
-    kernels: torch.Tensor, spatial: Sequence[int], out: torch.Tensor | None = None
+    kernels: torch.Tensor,
+    spatial: Sequence[int],
+    out: torch.Tensor | None = None,
+    oversampling: float = 1.0,
+    scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The maps a bank of kernels stands for: each kernel zero-padded about
     index ``n // 2`` and transformed back.
@@ -63,8 +67,20 @@ def kernels_to_maps(
     A kernel is a few samples across, so an axis is a product with a matrix
     of ``n`` by those few, where bartorch zero-fills and transforms: the whole
     grid is written once, in place of filled, transformed and modulated.
+
+    ``oversampling``: the kernels' samples lie ``1 / (oversampling n)`` apart,
+    as BART's ``nlinv`` has its coils on a grid twice as wide; the maps are
+    the middle of that grid's.  ``scale``: a real image every map is
+    multiplied by, such as one over the root sum of squares of the coils
+    (bartorch's ``nlinv_maps`` divides the full maps by it).
     """
-    spatial = tuple(spatial)
+    maps = _expanded(kernels, tuple(spatial), out, oversampling)
+    if scale is None:
+        return maps
+    return maps * scale if out is None else maps.mul_(scale)
+
+
+def _expanded(kernels, spatial, out, oversampling) -> torch.Tensor:
     lead = kernels.dim() - len(spatial)
     cur = kernels
     shape = list(kernels.shape)
@@ -77,7 +93,7 @@ def kernels_to_maps(
         dim = lead + a
         m = shape[dim]
         shape[dim] = n
-        T = _synthesis(m, n, kernels.dtype, kernels.device)
+        T = _synthesis(m, n, kernels.dtype, kernels.device, oversampling)
         before, after = math.prod(shape[:dim]), math.prod(shape[dim + 1 :])
         if a < last:
             cur = T @ cur.reshape(before, m, after)
@@ -94,20 +110,22 @@ _SYNTHESIS: dict = {}
 
 
 def _synthesis(
-    m: int, n: int, dtype: torch.dtype, device: torch.device
+    m: int, n: int, dtype: torch.dtype, device: torch.device, oversampling: float = 1.0
 ) -> torch.Tensor:
     """The centred unitary inverse transform of ``m`` samples about the centre
-    of ``n``, as a matrix ``(n, m)``; more samples than ``n`` are cropped."""
-    key = (m, n, dtype, device)
+    of ``n``, as a matrix ``(n, m)``; more samples than ``n`` are cropped.
+    With oversampling, the middle ``n`` rows of that of ``oversampling n``."""
+    wide = max(n, round(oversampling * n))
+    key = (m, n, wide, dtype, device)
     if key not in _SYNTHESIS:
         where = torch.arange(n) - n // 2
         frequency = torch.arange(m) - m // 2
-        turns = (where[:, None] * frequency) % n
+        turns = (where[:, None] * frequency) % wide
         T = torch.polar(
-            torch.full((n, m), 1.0 / math.sqrt(n), dtype=torch.float64),
-            2 * math.pi * turns.double() / n,
+            torch.full((n, m), 1.0 / math.sqrt(wide), dtype=torch.float64),
+            2 * math.pi * turns.double() / wide,
         )
-        kept = (frequency >= -(n // 2)) & (frequency < n - n // 2)
+        kept = (frequency >= -(wide // 2)) & (frequency < wide - wide // 2)
         _SYNTHESIS[key] = (T * kept).to(dtype).to(device)
     return _SYNTHESIS[key]
 
@@ -116,16 +134,22 @@ class _Bank(Later):
     """The maps of all the coils as a kernel's argument, made on first use and
     kept.  It has the kernels, not the operator, which keeps it."""
 
-    def __init__(self, kernels, spatial, tail) -> None:
+    def __init__(self, kernels, spatial, tail, oversampling=1.0, scale=None) -> None:
         self.kernels, self.spatial, self.tail = kernels, spatial, tail
+        self.oversampling, self.scale = oversampling, scale
         self.made: torch.Tensor | None = None
 
     def _moved(self, move) -> _Bank:
-        return _Bank(move(self.kernels), self.spatial, self.tail)
+        scale = None if self.scale is None else move(self.scale)
+        return _Bank(
+            move(self.kernels), self.spatial, self.tail, self.oversampling, scale
+        )
 
     def make(self) -> torch.Tensor:
         if self.made is None:
-            maps = kernels_to_maps(self.kernels, self.spatial)
+            maps = kernels_to_maps(
+                self.kernels, self.spatial, None, self.oversampling, self.scale
+            )
             self.made = maps.reshape(maps.shape[0], *self.tail)
         return self.made
 
@@ -139,9 +163,17 @@ class CoilKernels(Coils):
     the size of the whole bank is resident; the kernels themselves, a few
     kilobytes a coil, may stay in host memory.  Where it runs whole the
     maps are made once and kept.
+
+    ``oversampling`` and ``scale`` are those of :func:`kernels_to_maps`.
     """
 
-    def __init__(self, kernels: torch.Tensor, image_shape: Sequence[int]) -> None:
+    def __init__(
+        self,
+        kernels: torch.Tensor,
+        image_shape: Sequence[int],
+        oversampling: float = 1.0,
+        scale: torch.Tensor | None = None,
+    ) -> None:
         image_shape = tuple(image_shape)
         ndim = kernels.dim() - 1
         if kernels.dim() < 2 or ndim > len(image_shape):
@@ -157,6 +189,15 @@ class CoilKernels(Coils):
             )
         self.kernels = kernels.to(torch.complex64).contiguous()
         self.spatial = image_shape[extra:]
+        self.oversampling = float(oversampling)
+        if scale is not None:
+            if tuple(scale.shape) != self.spatial or scale.is_complex():
+                raise ValueError(
+                    f"scale is a real image {self.spatial}, not {tuple(scale.shape)} "
+                    f"of {scale.dtype}"
+                )
+            scale = scale.to(kernels.device, torch.float32)
+        self.scale = scale
         self.ishape = image_shape
         self.oshape = (kernels.shape[0], *image_shape)
         #: The shape the maps have as weights: shared by a leading image axis.
@@ -165,14 +206,27 @@ class CoilKernels(Coils):
             self._shared = (1,)
         self._ones = (1,) if extra else ()
         self.pairs = False
-        self._bank = _Bank(self.kernels, self.spatial, self._tail)
+        self._bank = self._new_bank()
         self._scratch: dict = {}
+
+    def _new_bank(self) -> _Bank:
+        return _Bank(
+            self.kernels, self.spatial, self._tail, self.oversampling, self.scale
+        )
 
     def __getstate__(self) -> dict:
         """Without the maps that were made."""
         kept = super().__getstate__()
-        bank = _Bank(self.kernels, self.spatial, self._tail)
-        return {**kept, "_bank": bank, "_scratch": {}}
+        return {**kept, "_bank": self._new_bank(), "_scratch": {}}
+
+    def _scale_on(self, device: torch.device) -> torch.Tensor | None:
+        """``scale`` on the device the maps are made on, kept there."""
+        if self.scale is None or self.scale.device == device:
+            return self.scale
+        key = ("scale", device)
+        if key not in self._scratch:
+            self._scratch[key] = self.scale.to(device)
+        return self._scratch[key]
 
     #: What the memory planner adds per coil of a slab: its maps.
     @property
@@ -206,7 +260,7 @@ class CoilKernels(Coils):
             if getattr(take, "probe", False):  # the planner asking what is sliced
                 return self  # not applied; its adjoint may be taken
             if hasattr(take, "device"):  # a part of its own (_distributed)
-                return CoilKernels(kernels, self.ishape)
+                return CoilKernels(kernels, self.ishape, self.oversampling, self.scale)
             return _Slab(self, n, kernels)
 
         return True, build
@@ -227,6 +281,8 @@ class _Slab(Coils):
             ]
         self._hold = parent._scratch[key]
         self._kernels, self._spatial = kernels, parent.spatial
+        self._oversampling = parent.oversampling
+        self._scale = parent._scale_on(kernels.device)
         # As the parent says, whatever the slab's size: Coils' own reading
         # of the shape would expand the maps of a slab of one coil.
         self._shared = parent._shared
@@ -241,16 +297,19 @@ class _Slab(Coils):
         if self._hold[1] == token:  # the adjoint beside it has done so
             return
         self._hold[1] = token
-        kernels_to_maps(self._kernels, self._spatial, out=self._hold[0])
+        kernels_to_maps(
+            self._kernels, self._spatial, self._hold[0], self._oversampling, self._scale
+        )
 
 
 class OneByOne:
     """The maps of a :class:`CoilKernels` for kernels that take one coil at a
     time: each is made when it is asked for, in one buffer."""
 
-    def __init__(self, kernels: torch.Tensor, spatial, device: torch.device) -> None:
-        self.kernels = kernels.to(device)
-        self.shape = (kernels.shape[0], *spatial)
+    def __init__(self, maps: CoilKernels, device: torch.device) -> None:
+        self.kernels = maps.kernels.to(device)
+        self.shape = (self.kernels.shape[0], *maps.spatial)
+        self.oversampling, self.scale = maps.oversampling, maps._scale_on(device)
 
     def opened(self):
         """For one application: gives the map of a coil, until the next is asked
@@ -263,11 +322,80 @@ class OneByOne:
         def take(coil: int) -> torch.Tensor:
             nonlocal there
             if coil != there:
-                kernels_to_maps(self.kernels[coil], self.shape[1:], out=into)
+                kernels_to_maps(
+                    self.kernels[coil],
+                    self.shape[1:],
+                    into,
+                    self.oversampling,
+                    self.scale,
+                )
                 there = coil
             return into
 
         return take
+
+
+class KernelMaps:
+    """The kernels of all the coils where an encoding is built from maps: it
+    has the maps' shape and none of their values."""
+
+    def __init__(
+        self,
+        kernels: torch.Tensor,
+        spatial: Sequence[int],
+        oversampling: float = 1.0,
+        scale: torch.Tensor | None = None,
+    ) -> None:
+        if kernels.dim() != 1 + len(spatial):
+            raise ValueError(
+                f"kernels are (coils, *size) with a size for each axis of "
+                f"{tuple(spatial)}, not {tuple(kernels.shape)}"
+            )
+        self.kernels, self.oversampling, self.scale = kernels, oversampling, scale
+        self.shape = torch.Size((kernels.shape[0], *spatial))
+        self.device = kernels.device
+
+    def dim(self) -> int:
+        return len(self.shape)
+
+    def unsqueeze(self, dim: int) -> KernelMaps:
+        """Kernels serve an image with an axis before the spatial ones as they
+        are."""
+        assert dim == 1
+        return self
+
+
+def read_maps(maps, kernels, spatial) -> torch.Tensor | KernelMaps:
+    """What ``kernels=`` of an encoding asks for: ``maps`` themselves, the
+    kernels they are, or kernels of the size it gives made from them."""
+    if isinstance(maps, CoilKernels):
+        return maps_of(maps)
+    if kernels is False or kernels is None:
+        return maps
+    if kernels is True:
+        if spatial is None:
+            raise ValueError("kernels need image_shape: they do not tell its size")
+        return KernelMaps(maps, tuple(spatial)[-(maps.dim() - 1) :])
+    # A coil at a time: the spectrum of a map is as large as the map.
+    made = torch.cat([coil_kernels(m[None], kernels) for m in maps])
+    return KernelMaps(made, maps.shape[1:])
+
+
+def coils_of(maps, image_shape: Sequence[int], storage=None) -> Coils:
+    """The operator of maps, or of the kernels they are kept as."""
+    if not isinstance(maps, KernelMaps):
+        return Coils(maps, image_shape, storage=storage)
+    if storage is not None:
+        raise ValueError("maps kept as kernels have no storage of their own")
+    return CoilKernels(maps.kernels, image_shape, maps.oversampling, maps.scale)
+
+
+def maps_of(C: Coils) -> torch.Tensor | KernelMaps:
+    """The maps of an encoding's first factor, for another operator with them:
+    ``(coils, *spatial)`` with what broadcasts between."""
+    if isinstance(C, CoilKernels):
+        return KernelMaps(C.kernels, C.spatial, C.oversampling, C.scale)
+    return torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
 
 
 def _is(op: LinearOperator) -> bool:

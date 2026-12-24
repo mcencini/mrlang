@@ -16,7 +16,8 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, Resize, Sampling
+from . import _coils
+from ._linop import FFT, Diagonal, LinearOperator, Mix, Resize, Sampling
 
 #: The gyromagnetic ratio of hydrogen, in Hz per Gauss, as BART's ``wavepsf`` has it.
 _LARMOR = 4257.56
@@ -132,6 +133,8 @@ def Wave(  # noqa: N802
     basis: torch.Tensor | None = None,
     centred: bool = True,
     storage: torch.dtype | None = None,
+    image_shape: Sequence[int] | None = None,
+    kernels: bool | int | Sequence[int] = False,
     **wave,
 ) -> LinearOperator:
     """Wave-CAIPI encoding: image to every coil's oversampled k-space.
@@ -166,7 +169,11 @@ def Wave(  # noqa: N802
         Centred transforms.  They are unitary either way, as every FFT of
         mrlang (BART's ``wave`` is uncentred and unnormalised, ``wshfl``
         centred).
+    image_shape, kernels
+        As for ``mr.Sense``: with ``kernels=True`` the maps are k-space
+        kernels and ``image_shape`` gives the size of the image.
     """
+    maps = _coils.read_maps(maps, kernels, image_shape)
     if maps.dim() not in (3, 4):
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
@@ -198,7 +205,9 @@ def Wave(  # noqa: N802
     psf = torch.broadcast_to(psf, over).to(torch.complex64).contiguous()
     lead = () if basis is None else (int(basis.shape[0]),)
     image = (*lead, *spatial)
-    C = Coils(maps, image, storage=storage)
+    if image_shape is not None and tuple(image_shape) not in (spatial, image):
+        raise ValueError(f"the image is {image}, not {tuple(image_shape)}")
+    C = _coils.coils_of(maps, image, storage)
     full = (coils, *lead, *over)
     rank = len(full)
     A = (

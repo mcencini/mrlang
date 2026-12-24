@@ -386,7 +386,7 @@ def _run(
         raise NotImplementedError(
             "arrays of 2^32 elements or more are not supported on a card"
         )
-    streamed = _stream.run(op, x, _run)
+    streamed = _stream.run(op, x, _run, out)
     if streamed is not None:
         return streamed
     plan = _plan(op, x.device, dtype)

@@ -501,19 +501,38 @@ def find_split(op: LinearOperator) -> Split | None:
         count = core[0].ishape[0] if present else core[0].oshape[0]
         if count > 1:
             pre, post = order[:start], order[stop:]
-            if found is not None and not state:
+            if found is not None:
                 # Maps in front of the coils' (segments): they go into every
                 # coil, as in the kernel of the whole operator.
+                into = pre if state else (*pre, *post)
                 if any(_transforms(f) for f in post) or not all(
                     isinstance(f.op if isinstance(f, _Adjoint) else f, Multiply)
-                    for f in (*pre, *post)
+                    for f in into
                 ):
                     continue
-                same = [lambda n, take, f=f: f for f in (*pre, *post)]
+                # The samples of the coils are laid out one behind the other;
+                # that is only better than slabs with a transform in them if
+                # the first one has none.
+                if state and any(_transforms(f) for f in found.core):
+                    continue
+                same = [lambda n, take, f=f: f for f in into]
                 builders = [*same[: len(pre)], *builders, *same[len(pre) :]]
-                core, pre, post = [*pre, *core, *post], [], []
-            elif found is not None:
-                continue
+                core, pre = [*pre, *core], []
+                if not state:
+                    core, post = [*core, *post], []
+            elif (
+                not state
+                and len(post) == 1
+                and isinstance(post[0], _Adjoint)
+                and isinstance(post[0].op, Multiply)
+                and len(post[0].op.ishape) < len(post[0].op.oshape)
+            ):
+                # The segments' maps after the coils', on the way back: into
+                # every coil too, and the slabs add up one image, not one a
+                # segment.
+                last = post[0]
+                builders = [*builders, lambda n, take, f=last: f]
+                core, post = [*core, last], []
             found = Split(pre, core, builders, post, count, present, not state)
             if not any(_transforms(f) for f in post):
                 break
@@ -814,6 +833,15 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
     ]
     if where:
         lines.append("  " + "; ".join(where))
+    if any(type(getattr(f, "op", f)).__name__ == "Coils" for f in split.core):
+        maps = sum(w.numel() * w.element_size() for w in split.weights)
+        if 8 * maps > c.budget:
+            lines.insert(
+                0,
+                f"  the coil maps and what is sliced with them take {_mib(maps)}: "
+                "kernels=24 in mr.Sense keeps the maps in less than 1 MiB a coil "
+                "and smooths them slightly",
+            )
     if c.host and c.streams == 1 and c.device.type == "cuda":
         lines.append(
             "  transfers do not overlap the arithmetic: page-lock the host arrays with mr.pin(...)"  # noqa: E501
@@ -833,9 +861,39 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
 
 
-def run(op: LinearOperator, x: torch.Tensor, run_whole):
+def _adds(op: LinearOperator, device: torch.device) -> bool:
+    """Whether ``op`` is one generated kernel of a card, which can add its
+    answer to what the output holds (``_runtime.tune_lines(keep=1)``)."""
+    if device.type != "cuda":
+        return False
+    from ._apply import _plan
+
+    steps = _plan(op, device, torch.complex64).steps
+    return len(steps) == 1 and getattr(steps[0].fn, "fused", False)
+
+
+def _added(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor, run_whole) -> None:
+    """``acc += op(x)`` inside the kernel, for an ``op`` that ``_adds``."""
+    from . import _runtime
+
+    before = dict(_runtime.LINE_CALLS)
+    _runtime.tune_lines(keep=1)
+    try:
+        y = run_whole(op, x, out=acc)
+    finally:
+        _runtime.tune_lines(keep=0)
+    ran = {k: n - before[k] for k, n in _runtime.LINE_CALLS.items()}
+    if y is not acc or ran != {"fused": 1, "plain": 0}:
+        raise RuntimeError("a slab did not add into the answer")
+
+
+def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
-    ``run_whole(op, x)`` applies an operator without splitting it."""
+    ``run_whole(op, x, out=None)`` applies an operator without splitting it.
+    ``into``: where a sum over the slabs is made, if it can be.  The answer is
+    then that tensor, and no slab has a volume of its own beside it where
+    its kernel adds (bartorch's coils add into one image, ``ZOut::store`` in
+    src/csrc/ops/paired.cu)."""
     if op.__dict__.get("_whole") or x.dtype != torch.complex64:
         return None
     split = find_split(op)
@@ -998,7 +1056,12 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
             device=home,
             pin_memory=bool(cuda and home.type == "cpu"),
         )
-    acc = None
+    acc, sure = None, False
+    if into is not None:
+        there = into.device == device and into.is_contiguous() and not split.post
+        into = into if there and split.summed else None
+    from ._runtime import LINE_CALLS
+
     calls = kept["calls"] = kept.get("calls", 0) + 1
     pending: list = []  # slabs on their way back to the host
     if two:
@@ -1021,11 +1084,25 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
             f = f.op if isinstance(f, _Adjoint) else f
             if hasattr(f, "_inflate"):
                 f._inflate((id(c), calls, k))
-        piece = run_whole(op_k, xin)
+        piece = None
+        if split.summed and sure and b - a == c.slab:
+            _added(op_k, xin, acc, run_whole)
+        else:
+            ran = LINE_CALLS["fused"], LINE_CALLS["plain"]
+            piece = run_whole(op_k, xin, out=into if acc is None else None)
+            if split.summed and acc is None and b - a == c.slab:
+                # The next slabs of this size are the same kernel.
+                once = (LINE_CALLS["fused"], LINE_CALLS["plain"]) == (
+                    ran[0] + 1,
+                    ran[1],
+                )
+                sure = once and piece.is_contiguous() and _adds(op_k, device)
         if two:
             released[buf] = torch.cuda.Event()
             released[buf].record(main)
-        if split.summed:
+        if piece is None:
+            pass  # in ``acc`` already
+        elif split.summed:
             acc = piece if acc is None else acc.add_(piece)
         elif out.device == piece.device:
             out[a:b] = piece
