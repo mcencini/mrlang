@@ -92,20 +92,6 @@ def gridded(data, maps, basis):
     return A, y, table
 
 
-def release():
-    """What bartorch keeps for its next call goes back to the card: it made the
-    samples only, and mrlang can neither use that memory nor ask for it."""
-    import bartorch
-
-    if cuda:
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        before = torch.cuda.mem_get_info()[0]
-        bartorch.empty_cuda_memcache()
-        freed = torch.cuda.mem_get_info()[0] - before
-        print(f"  bartorch gave back {freed / 2**20:.0f} MiB", flush=True)
-
-
 def said():
     """Who holds the card, for when it is full."""
     from mrlang import _runtime
@@ -118,7 +104,16 @@ def said():
         "transforms' work area": lib.mrlang_cuda_fft_held_bytes(),
         "kernels' temporaries": lib.mrlang_cuda_cached_bytes(),
     }
-    return ", ".join(f"{k} {v / 2**20:.0f} MiB" for k, v in held.items())
+    text = ", ".join(f"{k} {v / 2**20:.0f} MiB" for k, v in held.items())
+    # PyTorch hands back whole segments only: one with a tensor in it stays.
+    for seg in torch.cuda.memory_snapshot():
+        idle = seg["total_size"] - seg["allocated_size"]
+        if idle >= 2**24:
+            text += f"\n  segment of {seg['total_size'] / 2**20:.0f} MiB, "
+            text += f"{seg['allocated_size'] / 2**20:.0f} in use:"
+            for block in seg["blocks"]:
+                text += f" {block['size'] / 2**20:.0f} {block['state']},"
+    return text
 
 
 def main():
@@ -153,7 +148,6 @@ def main():
             A, y, table = gridded(data, maps, basis)
             if who == "mrlang":
                 del A
-                release()
                 S = mr.Sampled(
                     table["positions"].to(device),
                     shape,
@@ -181,7 +175,7 @@ def main():
                 N(b)
             except RuntimeError:
                 if cuda:
-                    print(f"  {said()}\n{N.plan()}", flush=True)
+                    print(f"  {said()}\n{N.plan(device)}", flush=True)
                 raise
         else:
             b = A.adjoint(y).to(device)
