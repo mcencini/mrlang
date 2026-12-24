@@ -142,15 +142,19 @@ def test_maps_and_coils_from_radial_data(size, device):
     one = torch.eye(times).to(device)
     y = 100 * mr.NUFFT(traj, images.shape, basis=one)(images)
 
-    B = (one if size is None else basis(size).to(device)).contiguous()
+    B = None if size is None else basis(size).to(device).contiguous()
     M = mr.LookLocker(t, SPATIAL, basis=B)
     G = mr.JointCoils(M, COILS)
     P = mr.priors
     sparse = P.Wavelet((-2, -1), 1.0, joint_axes=0)
     maps = P.Successive(sparse, P.Parts((1, P.RealAbove()), (2, None)))
     ridge = torch.tensor([0.0] * 3 + [1.0] * COILS).reshape(-1, 1, 1)
+    if B is None:  # every image an unknown: nothing makes a basis
+        E = mr.DynamicNUFFT(traj, G.oshape)
+    else:
+        E = mr.NUFFT(traj, G.oshape, basis=B)
     x = mr.irgnm(
-        mr.NUFFT(traj, G.oshape, basis=B) @ G,
+        E @ G,
         *(y, G.initial(1.0, device=device)),
         iters=9,
         alpha_min=1e-3,
@@ -227,3 +231,101 @@ def test_a_scaled_model_keeps_its_encoding_in_sight():
     F = 3.0 * (E @ M)
     assert rel(F(x), 3.0 * E(M(x))) < 1e-6
     assert _Problem(F, F(x)).inner is M
+
+
+def spokes(frames: int, each: int, device="cpu") -> torch.Tensor:
+    angles = torch.arange(frames * each).reshape(frames, each, 1) * 2.399963
+    r = torch.linspace(-0.5, 0.5, 2 * SPATIAL[0]) * SPATIAL[0]
+    return torch.stack([r * angles.cos(), r * angles.sin()], -1).to(device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_an_encoding_per_image(device):
+    k = spokes(len(TIMES), 3, device)
+    w = (0.1 + torch.rand(len(TIMES), 3, 1, generator=gen(3))).to(device)
+    shape = (COILS, len(TIMES), *SPATIAL)
+    E = mr.DynamicNUFFT(k, shape, weights=w)
+    x = cplx(*shape, device=device)
+    y = E(x)
+    assert tuple(y.shape) == (COILS, *k.shape[:-1])
+    # The same samples through NUFFT with a basis that keeps every image.
+    whole = mr.NUFFT(k, shape, weights=w, basis=torch.eye(len(TIMES), device=device))
+    assert rel(y, whole(x)) < 1e-3
+    assert rel(E.H(y), whole.H(y)) < 1e-3
+    assert rel(E.N(x), E.H(y)) < 5e-3
+    with pytest.raises(ValueError, match="16 frames"):
+        mr.DynamicNUFFT(k, (COILS, 5, *SPATIAL))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("together", [1, 5])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_some_images_at_a_time(together, storage, device, monkeypatch):
+    """The step that never holds the series of every coil is the same step."""
+    from mrlang._joint import FrameByFrame
+    from mrlang._model import _Problem
+    from mrlang._runtime import series_library
+
+    if series_library(device) is None:
+        pytest.skip("the module is not built here")
+    room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
+    monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
+    M = mr.LookLocker(TIMES.to(device), SPATIAL)
+    G = mr.JointCoils(M, COILS)
+    k = spokes(len(TIMES), 3, device)
+    F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, storage=storage) @ G)
+    x = cplx(*G.ishape, seed=4, device=device)
+    x[0] = x[0].abs()
+    x[3:] *= 1000  # far from the centre the coefficients hardly count
+    problem = _Problem(F, cplx(*F.oshape, seed=5, device=device))
+    gradient, normal, J = problem.step(x)
+    assert J is None  # some images at a time
+    assert [n for _, n, _, _ in problem.framed.groups()] == (
+        [1] * 16 if together == 1 else [5, 5, 5, 1]
+    )
+    expected, whole, J = problem.step(x, whole=True)
+    assert J is not None
+    assert rel(gradient, expected) < 1e-4
+    d = cplx(*G.ishape, seed=6, device=device)
+    assert rel(normal(d), whole(d)) < 1e-4
+    # And as steps of a loop in C++.
+    solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole)]
+    assert rel(*solved) < 1e-3
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_the_pass_of_a_card_on_the_host(real, tmp_path):
+    """runtime/cuda/series.cu against PyTorch, and the host's module with it."""
+    import ctypes
+
+    import card_on_host
+    from mrlang._joint import _Seen
+    from mrlang._runtime import series_library
+
+    runs = []
+    if (host := series_library("cpu")) is not None:
+        runs.append((host.mrlang_cpu_series, ()))
+    if card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
+        runs.append((card_on_host.build("series", tmp_path), (None,)))
+    if not runs:
+        pytest.skip("neither the module nor its sources and a compiler")
+    maps, frames, voxels = 3, 5, 700  # not a whole number of blocks
+    S, s = cplx(COILS, voxels, seed=1), cplx(frames, voxels, seed=2)
+    w = cplx(frames, maps, voxels, seed=3)
+    w = w.real.to(torch.bfloat16).contiguous() if real else w
+    z = cplx(maps + COILS, voxels, seed=4)
+    full = w.to(torch.complex64)
+    images = S[:, None] * torch.einsum("tmv,mv->tv", full, z[:maps])
+    images += s * z[maps:, None]
+    v = cplx(COILS, frames, voxels, seed=5)
+    back = torch.einsum("tmv,cv,ctv->mv", full.conj(), S.conj(), v)
+    back = z + 0.5 * torch.cat([back, (s.conj() * v).sum(1)])
+    for run, stream in runs:
+        run.argtypes = [ctypes.c_void_p] * (5 + len(stream))
+        for gather, given, want in ((0, z, images), (1, v, back)):
+            out = z.clone() if gather else torch.empty(images.shape) + 0j
+            at = [t.data_ptr() for t in (S, s, w)]
+            p = _Seen(*at, 0.5, maps, COILS, frames, voxels, real, gather)
+            arrays = (given.data_ptr(), None, out.data_ptr(), None)
+            assert run(*arrays, ctypes.byref(p), *stream) == 0
+            assert rel(out, want) < 1e-5

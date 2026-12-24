@@ -73,7 +73,7 @@ private:
 using Barrier = std::barrier<>;
 #endif
 
-inline thread_local dim3 blockIdx, threadIdx, gridDim;
+inline thread_local dim3 blockIdx, threadIdx, gridDim, blockDim;
 inline thread_local Barrier *warp, *whole;
 inline thread_local double *lanes;
 
@@ -100,6 +100,7 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
     for (int i = 0; i < width; ++i)
       threads.emplace_back([&, i] {
         blockIdx = dim3(block, 0, 0), threadIdx = dim3(i, 0, 0), gridDim = blocks;
+        blockDim = dim3(width, 1, 1);
         whole = &all, warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
         kernel();
       });

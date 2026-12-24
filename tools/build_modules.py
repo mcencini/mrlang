@@ -3,7 +3,8 @@
 (runtime/solvers.h), steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
-pulses (runtime/pulse.h), gradient design (runtime/design) and the calls from
+pulses (runtime/pulse.h), series seen by unknown coils (runtime/series.h),
+gradient design (runtime/design) and the calls from
 Python (runtime/python).  Each is one small library per CPU instruction level
 and, with NVCC set to NVIDIA's compiler, one for CUDA; gradient design and the
 calls run on the host only.  The calls are an extension in the stable ABI of
@@ -48,6 +49,7 @@ MODULES = (
     "pools",
     "pulse",
     "sampled",
+    "series",
     "trains",
     "rules",
 )

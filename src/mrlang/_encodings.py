@@ -190,9 +190,57 @@ def Sense(  # noqa: N802
     return A if mask is None else Sampling(mask, A.oshape) @ A
 
 
-def _items_normal(transforms, maps, count, spatial, storage):
+def DynamicNUFFT(  # noqa: N802
+    traj: torch.Tensor,
+    image_shape: Sequence[int],
+    weights: torch.Tensor | None = None,
+    **nufft,
+) -> LinearOperator:
+    """A non-Cartesian transform per frame: image ``t`` along
+    ``traj[t]``, with every frame an unknown of its own.
+
+    From ``(*batch, frames, [z,] y, x)``, such as the images of
+    ``JointCoils`` around a model without a basis, to ``(*batch, frames,
+    *samples)`` for a trajectory ``(frames, *samples, ndim)``.  What BART's
+    ``moba`` and ``nlinv`` encode with.  ``NUFFT(basis=...)`` is the transform
+    for a series that the user chose to describe by few images instead.
+
+    ``weights`` broadcast over ``(frames, *samples)``; ``nufft`` are further
+    options of ``NUFFT``.
+    """
+    from ._algebra import _Block
+    from ._nufft import share_the_card
+
+    frames, ndim = traj.shape[0], traj.shape[-1]
+    image_shape = tuple(image_shape)
+    batch, spatial = image_shape[: -ndim - 1], image_shape[-ndim:]
+    if len(image_shape) <= ndim or image_shape[-ndim - 1] != frames:
+        raise ValueError(
+            f"{frames} frames take an image (.., {frames}, *spatial), not {image_shape}"
+        )
+    if weights is not None:
+        weights = weights.expand(traj.shape[:-1])
+    # A lone batch axis as well: the frames are laid on the axis after it.
+    transforms = [
+        NUFFT(
+            traj[t],
+            (*batch, *spatial),
+            weights=None if weights is None else weights[t],
+            **nufft,
+        )
+        for t in range(frames)
+    ]
+    axis = len(batch)
+    E = _Block([(1.0, A) for A in transforms], axis, axis, True, True)
+    E._why = share_the_card(transforms, traj.device)
+    return E
+
+
+def items_normal(normals, coils, spatial, maps=None, storage=None):
     """One normal operator for all the items of a non-Cartesian scan without
-    a basis, or None where their own normals are not plain frequency sets.
+    a basis, or None where their own ``normals`` are not plain frequency sets:
+    of ``(items, *spatial)`` seen through ``maps``, or without them of every
+    coil's images, ``(coils, items, *spatial)``.
 
     Each item has its function; the sets are the same for all of them, so a
     set is one kernel over (coils, items, *spatial) with the functions side
@@ -203,13 +251,13 @@ def _items_normal(transforms, maps, count, spatial, storage):
     from ._algebra import total
     from ._nufft import _Ramp
 
-    normals = [T.N for T in transforms]
+    count = len(normals)
     first = getattr(normals[0], "terms", None)
     if first is None or not getattr(normals[0], "_sets", False):
         return None
     if type(normals[0]).__name__ == "_SetWalk":
         return None  # streamed from the host a set at a time: item by item
-    shape = (maps.shape[0], count, *spatial)
+    shape = (coils, count, *spatial)
     axes = tuple(range(2, 2 + len(spatial)))
     names = [[type(f).__name__ for f in t._factors()] for _, t in first]
     terms = []
@@ -245,6 +293,8 @@ def _items_normal(transforms, maps, count, spatial, storage):
         for f in factors[1:]:
             op = op @ f
         terms.append((scale, op))
+    if maps is None:
+        return total(terms)
     C = Coils(maps, (count, *spatial), storage=storage)
     return total([(a, C.H @ op @ C) for a, op in terms])
 
@@ -397,8 +447,8 @@ def _over_axes(
             # 4 CPU cores, 8 coils, 6 items: 128^2 9.1 ms item by item, 6.5
             # together (4 kernels for 24); 48^3 179 against 185 ms.
             transforms = [b._factors()[0] for b in blocks]
-            together = lambda: _items_normal(  # noqa: E731
-                transforms, maps, count, spatial, storage
+            together = lambda: items_normal(  # noqa: E731
+                [T.N for T in transforms], maps.shape[0], spatial, maps, storage
             )
     # The image as (items, coefficients, *spatial), and the samples back as
     # (coils, *axes, *samples).

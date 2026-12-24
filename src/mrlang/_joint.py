@@ -12,14 +12,16 @@ k-space, where a weight that grows with the frequency keeps it smooth::
 
 from __future__ import annotations
 
+import ctypes
 import math
 from collections.abc import Sequence
 
 import torch
 
-from ._algebra import hstack
+from ._algebra import _Block, hstack
 from ._linop import Coils, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._runtime import series_library
 from ._torchop import TorchOp
 
 
@@ -236,3 +238,176 @@ class JointCoils(NonlinearOperator):
 
     def __repr__(self) -> str:
         return f"JointCoils({self.model!r}, {self.coils} coils)"
+
+
+class _Seen(ctypes.Structure):
+    """``Problem`` in runtime/series.h."""
+
+    _fields_ = [
+        *[(n, ctypes.c_void_p) for n in ("S", "s", "w")],
+        ("factor", ctypes.c_double),
+        *[(n, ctypes.c_int64) for n in ("maps", "coils", "frames", "voxels")],
+        *[(n, ctypes.c_int32) for n in ("real", "gather")],
+    ]
+
+
+class FrameByFrame:
+    """A Gauss-Newton step of ``E @ JointCoils(model)`` where every image has
+    an encoding of its own (``DynamicNUFFT``), some images at a time.
+
+    Neither the images of all coils nor ``E^H y`` is ever held, which would be
+    ``coils`` times a complex series each: what stays is the series, the
+    model's derivative and the encodings' functions.
+    """
+
+    #: Bytes of coil images worked on at once, by device.  One by one they are
+    #: too small to keep a card busy (to be measured there); on the host an
+    #: image at a time stays in the cache, and is as fast as any more.
+    TOGETHER = {"cuda": 16 << 20}
+
+    def __init__(self, G: JointCoils, E: _Block, y: torch.Tensor) -> None:
+        self.G, self.y = G, y
+        self.terms, self.shape = E.terms, tuple(G.ishape)
+        self._groups: list | None = None
+
+    @staticmethod
+    def serves(G, E, y: torch.Tensor) -> bool:
+        return (
+            isinstance(G, JointCoils)
+            and isinstance(E, _Block)
+            and (E.iaxis, E.oaxis, E.inew, E.onew) == (1, 1, True, True)
+            and y.dtype == torch.complex64
+            and series_library(y.device.type) is not None
+        )
+
+    def groups(self) -> list[tuple[int, int, float, LinearOperator]]:
+        """The first image of each, how many, and ``a E^H E`` of theirs."""
+        if self._groups is None:
+            _, *spatial = self.G.model.ishape
+            coils, room = self.G.coils, self.TOGETHER.get(self.y.device.type, 0)
+            count = room // (8 * coils * math.prod(spatial))
+            count = max(1, min(count, len(self.terms)))
+            self._groups = []
+            for t in range(0, len(self.terms), count):
+                terms = self.terms[t : t + count]
+                a, N = terms[0][0], None
+                if len(terms) > 1 and all(b == a for b, _ in terms):
+                    from ._encodings import items_normal
+
+                    # Made for this alone, as the group keeps a copy of them.
+                    alone = [A._normal() for _, A in terms]
+                    N = items_normal(alone, coils, spatial)
+                if N is not None:
+                    self._groups.append((t, len(terms), abs(a) ** 2, N))
+                    continue
+                for i, (b, A) in enumerate(terms):
+                    self._groups.append((t + i, 1, abs(b) ** 2, A.N))
+        return self._groups
+
+    def step(self, x: torch.Tensor):
+        """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the
+        model's derivative is not a matrix per voxel."""
+        p, S = self.G.split(x)
+        s, J = self.G.model._approximate(p, None)
+        factors = J._factors()
+        if [type(f) for f in factors] != [Mix, RealPart]:
+            return None
+        w, real = factors[0].weights, factors[1]
+        if w.shape != (*s.shape[:1], *p.shape):
+            return None
+        normal = _FramedNormal(self, S, s, w, real)
+        out = torch.zeros(self.shape, dtype=s.dtype, device=s.device)
+        for t, count, scale, N in self.groups():
+            images = S[:, None] * s[t : t + count]
+            r = N(images.reshape(N.ishape)).reshape(images.shape).mul_(-scale)
+            for i, (a, A) in enumerate(self.terms[t : t + count]):
+                r[:, i].add_(A.H(self.y[:, t + i].contiguous()), alpha=a)
+            normal.pass_(t, count, 1.0, True, r, out)
+        return normal.after(out, out), normal
+
+
+class _FramedNormal(LinearOperator):
+    """``J^H E^H E J`` of :class:`FrameByFrame`."""
+
+    _native = True
+    _label = "some images at a time"
+
+    def __init__(self, step: FrameByFrame, S, s, w, real: RealPart) -> None:
+        self.S, self.s, self.w = (v.resolve_conj().contiguous() for v in (S, s, w))
+        self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
+        self.groups = step.groups()
+        self.ishape = self.oshape = step.shape
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _seen(self, t: int, count: int, factor: float, gather: bool) -> _Seen:
+        coils, voxels = self.S.shape[0], self.S[0].numel()
+        at = [self.S.data_ptr(), self.s[t:].data_ptr(), self.w[t:].data_ptr()]
+        real = not self.w.is_complex()
+        return _Seen(*at, factor, self.maps, coils, count, voxels, real, gather)
+
+    def _library(self) -> tuple:
+        """The pass over the voxels, and what follows its arguments."""
+        kind = self.S.device.type
+        stream = ()
+        if kind == "cuda":
+            stream = (torch.cuda.current_stream(self.S.device).cuda_stream,)
+        return getattr(series_library(kind), f"mrlang_{kind}_series"), stream
+
+    def pass_(self, t: int, count: int, factor: float, gather: bool, x, y) -> None:
+        run, stream = self._library()
+        seen = self._seen(t, count, factor, gather)
+        at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen))
+        if run(*at, *stream):
+            raise RuntimeError("a pass over a series failed or could not be launched")
+
+    def before(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """The real parts and the smooth maps, which are the same for every
+        image; ``after`` is the adjoint."""
+        out[: self.maps] = self.real(x[: self.maps].contiguous())
+        out[self.maps :] = self.smooth(x[self.maps :].contiguous())
+        return out
+
+    def after(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        out[: self.maps] = self.real.H(x[: self.maps].contiguous())
+        out[self.maps :] = self.smooth.H(x[self.maps :].contiguous())
+        return out
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        z, out = self.before(x, torch.empty_like(x)), torch.zeros_like(x)
+        coils, spatial = self.S.shape[0], self.S.shape[1:]
+        for t, count, scale, N in self.groups:
+            u = torch.empty((coils, count, *spatial), dtype=x.dtype, device=x.device)
+            self.pass_(t, count, 1.0, False, z, u)
+            self.pass_(t, count, scale, True, N(u.reshape(N.ishape)), out)
+        return self.after(out, out)
+
+    def _as_steps(self, program, x: int, y: int) -> None:
+        """The same as steps of a solver, which then come back to Python only
+        for the smooth maps."""
+        pool, (run, stream) = program.pool, self._library()
+        fn = ctypes.cast(run, ctypes.c_void_p)
+        coils, spatial = self.S.shape[0], self.S.shape[1:]
+        z = pool.temporary(self.ishape)
+
+        def seen(at: int, to: int, *what) -> None:
+            problem = self._seen(*what)
+            words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
+            program.call(fn, words, 2, at, to, keep=problem)
+
+        program.host(self.before, x, z, "the smooth coil maps", self)
+        program.clear(z, y, self.ishape)
+        for t, count, scale, N in self.groups:
+            u = pool.temporary((coils, count, *spatial))
+            seen(z, u, t, count, 1.0, False)
+            r = pool.temporary((coils, count, *spatial))
+            program._add(N, u, r)
+            seen(r, y, t, count, scale, True)
+            pool.free += [u, r]
+        program.host(self.after, y, y, "the smooth coil maps", self)
+        pool.free.append(z)
+
+    def _name(self) -> str:
+        return "J.H @ N @ J"
