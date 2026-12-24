@@ -149,8 +149,12 @@ def bart_coils() -> None:
     ours = tools.CoilFit(fit.image, fit.kernels.cpu(), 2.0, (24,) * 3).maps()
     theirs = theirs / theirs.norm(dim=0)
     inside = fit.image.abs().cpu() > 0.05 * fit.image.abs().max().cpu()
-    off = (ours - theirs)[:, inside].norm() / theirs[:, inside].norm()
-    print(f"maps on the 24^3 grid differ by {off:.2e}")
+    ours, theirs = ours[:, inside], theirs[:, inside]
+    turn = (ours.conj() * theirs).sum(0)  # a phase the data cannot tell
+    off = (ours * turn / turn.abs() - theirs).norm() / theirs.norm()
+    print(f"maps on the 24^3 grid differ by {off:.2e}, but for a phase a voxel")
+    off = (ours - theirs).norm() / theirs.norm()
+    print(f"and by {off:.2e} with it")
 
 
 def images(how: str, device: str = "cpu", budget: str | None = None) -> None:

@@ -32,12 +32,15 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--together", type=int, help="MiB of images in one call")
+    parser.add_argument("--alone", action="store_true", help="an image a kernel")
     parser.add_argument("--toeplitz", help="how the encodings' normals run")
     args = parser.parse_args()
     device, shape, T = torch.device(args.device), tuple(args.shape), args.images
     card = device.type == "cuda"
     if args.together:
         FrameByFrame.TOGETHER = {device.type: args.together << 20}
+    if args.alone:
+        FrameByFrame.GROUPED = ()
     FrameByFrame.FUSED = (device.type,) if args.how == "fused" else ()
 
     M = mr.LookLocker(0.05 + 0.08 * torch.arange(T, device=device), shape)
@@ -96,6 +99,18 @@ def main() -> None:
         f"norm {float(out.norm()):.6g}, line kernels {_runtime.LINE_CALLS}, "
         f"{math.prod(normal.S.shape)} coil voxels"
     )
+
+    # A solver launches the same kernels from C++: without Python's part, which
+    # for a thousand images was most of the time above.
+    normal = _FramedNormal(step, S, s, w, J._factors()[1])
+    spent = {}
+    for steps in (5, 5, 45):
+        start = time.perf_counter()
+        mr.cg(normal, x, lam=1.0, iters=steps)
+        if card:
+            torch.cuda.synchronize()
+        spent[steps] = 1e3 * (time.perf_counter() - start)
+    print(f"a step of cg: {(spent[45] - spent[5]) / 40:.1f} ms")
 
 
 if __name__ == "__main__":
