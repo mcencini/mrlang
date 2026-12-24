@@ -4,7 +4,9 @@
 // factors of a product, the rules of NormalRules.cpp rewrite it, and the answer
 // says which factors are left and which are to be made from which.
 //
-// `in`: the number of factors, 1 where the product is a normal operator, then
+// `in`: the number of factors, what is asked (1: the product is a normal
+// operator; 2: the products are terms side by side, and then 4 where they read
+// one input, 8 where they are added), then
 // WORDS values for each factor in the order of the product (the last is applied
 // first):
 //
@@ -15,6 +17,9 @@
 // For a non-uniform transform the last four are the number of axes it
 // transforms, those taken by parity and those that are periodic (a bit each),
 // and nothing.
+//
+// Terms side by side come one after the other, a factor of kind Term before
+// each.
 //
 // `name` is the same for factors that are one operator; `adjoint` says that a
 // factor is the adjoint of the operator described.
@@ -27,6 +32,10 @@
 // and whether it is centered; 6, the phase of a unit, and its axis; and 7, the
 // weights, and whether they are a matrix across coefficients.  Before the factors
 // that are summed over units comes 8, their number, and the axes taken by parity.
+// Of terms side by side: 9, the place of the factor of the first term, and bits
+// for whether each term has its own (1), whether it repeats the input (2) and
+// whether it adds the terms up (4); 10, the place of a transform of samples that
+// takes the weights of the terms as its basis.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -55,7 +64,9 @@ enum Kind : int64_t {
   Nufft = 6,
   Units = 7, // a sum over units somebody made
   Real = 8,
+  Term = 9, // the factors of a term follow
 };
+enum Asked : int64_t { Normal = 1, Beside = 2, Repeats = 4, Adds = 8 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
   Packed = 2,     // Mix
@@ -68,6 +79,7 @@ enum Flag : int64_t {
   Matrix = 256,   // Units: may take a matrix for every voxel, when Filled
   Filled = 512,   // Units: has coil maps inside
   Scaled = 1024,  // Real
+  Unplanned = 2048, // Nufft: no grid was chosen for its normal
 };
 enum Made : int64_t {
   Given = 0,
@@ -79,6 +91,8 @@ enum Made : int64_t {
   Phase = 6,
   Weights = 7,
   Sum = 8,
+  Each = 9,
+  Along = 10,
 };
 
 struct Rewriter {
@@ -153,6 +167,13 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
       count += inside;
       return;
     }
+  } else if (auto each = dyn_cast<EachOp>(plain)) {
+    return say(Each, placeOf(each.getLoc()),
+               (each.getOf().size() > 1) | each.getRepeat() << 1 |
+                   each.getSum() << 2);
+  } else if (auto nufft = dyn_cast<NufftOp>(plain)) {
+    if (nufft.getSizes().empty() && nufft.getBasis())
+      return say(Along, placeOf(nufft.getLoc()), 0);
   } else if (auto pad = dyn_cast<PadOp>(plain)) {
     return say(Fill, pad.getCorner(), adjoint);
   } else if (auto phase = dyn_cast<PhaseOp>(plain)) {
@@ -197,7 +218,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
 
   MLIRContext *context = &rewriter.context;
   const int64_t count = *in++;
-  const bool isNormal = *in++ != 0;
+  const int64_t asked = *in++;
   if (count < 1)
     return -1;
 
@@ -208,7 +229,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   OpBuilder b = OpBuilder::atBlockEnd(module->getBody());
   Type real32 = b.getF32Type(), complex64 = ComplexType::get(real32);
   llvm::SmallDenseMap<int64_t, Value, 8> named, others;
-  SmallVector<Value> factors;
+  SmallVector<Value> factors, terms;
 
   for (int64_t place = 0; place < count; ++place, in += WORDS) {
     const int64_t kind = in[0], name = in[2], flags = in[3];
@@ -216,6 +237,14 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       if (in[k] < 0 || in[k] > 64)
         return -1;
     Location loc = placed(context, place);
+    if (kind == Term) {
+      if (!(asked & Beside) || (place && factors.empty()))
+        return -1;
+      if (place)
+        terms.push_back(b.create<ComposeOp>(loc, factors));
+      factors.clear();
+      continue;
+    }
     auto type = LinopType::get(context, tensor(in[4], complex64),
                                tensor(in[5], complex64));
     auto weight = [&]() {
@@ -256,7 +285,9 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       if (!size)
         size = weights.addArgument(b.getIndexType(), loc);
       f = b.create<NufftOp>(loc, type, weight(),
-                            SmallVector<Value>(in[4] * 2, size), axes,
+                            SmallVector<Value>(
+                                (flags & Unplanned) ? 0 : in[4] * 2, size),
+                            axes,
                             bitsOf(in[7]), bitsOf(in[8]), bool(flags & Basis),
                             bool(flags & Centered));
       break;
@@ -289,10 +320,18 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   // An operation nobody knows is never dropped, and so keeps the answer.
   Location loc = placed(context, 0);
   OperationState state(loc, "answer.is");
-  state.addOperands(b.create<ComposeOp>(loc, factors).getResult());
+  if (factors.empty())
+    return -1;
+  Value product = b.create<ComposeOp>(loc, factors);
+  if (asked & Beside) {
+    terms.push_back(product);
+    product = b.create<BatchOp>(loc, product.getType(), terms,
+                                bool(asked & Repeats), bool(asked & Adds));
+  }
+  state.addOperands(product);
   Operation *answer = b.create(state);
   if (failed(applyPatternsAndFoldGreedily(
-          *module, isNormal ? rewriter.normal : rewriter.product)))
+          *module, (asked & Normal) ? rewriter.normal : rewriter.product)))
     return -1;
 
   SmallVector<int64_t> words;

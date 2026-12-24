@@ -34,6 +34,9 @@ int64_t rankOut(Value v) {
 bool sameOperator(Value a, Value b) {
   if (a == b)
     return true;
+  auto s = a.getDefiningOp<AdjointOp>(), t = b.getDefiningOp<AdjointOp>();
+  if (s && t)
+    return sameOperator(s.getInput(), t.getInput());
   Operation *x = a.getDefiningOp(), *y = b.getDefiningOp();
   return x && y &&
          OperationEquivalence::isEquivalentTo(
@@ -316,13 +319,123 @@ struct IntoUnits : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// Terms that are the same product but for some weights: one product with an
+/// axis for the terms, so that coils are looped and grids are held once for
+/// all.  Frames and contrasts are this (bartorch keeps a kernel for each under
+/// one coil loop, `_item_vector`, src/bartorch/linop/_sense.py), and segments
+/// along a readout are, whose sum is `sum_l diag(b_l) E diag(c_l)`
+/// (`_SegmentedSense`, src/bartorch/linop/_mri.py).
+struct SideBySide : OpRewritePattern<BatchOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  /// Weights over the output of the operator, or their adjoint.
+  static MultiplyOp diagonal(Value v) {
+    if (auto adjoint = v.getDefiningOp<AdjointOp>())
+      v = adjoint.getInput();
+    auto weights = v.getDefiningOp<MultiplyOp>();
+    return weights && rankIn(v) == rankOut(v) ? weights : MultiplyOp();
+  }
+  /// Two diagonals whose weights can lie side by side.
+  static bool alike(Value a, Value b) {
+    MultiplyOp x = diagonal(a), y = diagonal(b);
+    return x && y && a.getType() == b.getType() &&
+           bool(a.getDefiningOp<AdjointOp>()) ==
+               bool(b.getDefiningOp<AdjointOp>()) &&
+           x.getPairs() == y.getPairs() &&
+           x.getWeights().getType() == y.getWeights().getType();
+  }
+
+  LogicalResult matchAndRewrite(BatchOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<SmallVector<Value>> terms;
+    for (Value term : op.getTerms()) {
+      auto product = term.getDefiningOp<ComposeOp>();
+      terms.emplace_back(product ? SmallVector<Value>(product.getFactors())
+                                 : SmallVector<Value>{term});
+      if (terms.back().size() != terms.front().size())
+        return failure();
+    }
+    if (terms.empty())
+      return failure();
+    const size_t length = terms.front().size();
+    SmallVector<SmallVector<Value>> each(length);
+    for (size_t p = 0; p < length; ++p) {
+      Value first = terms.front()[p];
+      bool same = true, stacked = true;
+      for (auto &term : terms) {
+        same = same && sameOperator(first, term[p]);
+        stacked = stacked && alike(first, term[p]);
+        each[p].push_back(term[p]);
+      }
+      if (same)
+        each[p].resize(1);
+      else if (!stacked)
+        return failure();
+    }
+    // Weights that all terms end with, a mask, are applied to the sum: they
+    // commute with those of each term.
+    SmallVector<Value> all;
+    if (op.getSum()) {
+      size_t run = 0;
+      while (run < each.size() && diagonal(each[run].front()))
+        ++run;
+      for (size_t p = 0; p < run && run > 1;) {
+        if (each[p].size() > 1) {
+          ++p;
+          continue;
+        }
+        all.push_back(each[p].front());
+        each.erase(each.begin() + p);
+        --run;
+      }
+      if (run == 0)
+        return failure();
+    }
+    if (op.getRepeat() &&
+        (each.size() < 1 + op.getSum() || !diagonal(each.back().front())))
+      return failure();
+    for (size_t p = 0; p < each.size(); ++p) {
+      const bool sums = op.getSum() && p == 0,
+                 repeats = op.getRepeat() && p + 1 == each.size();
+      all.push_back(rewriter.create<EachOp>(each[p].front().getLoc(),
+                                            each[p].front().getType(), each[p],
+                                            repeats, sums));
+    }
+    rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
+    return success();
+  }
+};
+
+/// Weights of each term along the samples, added up after the transform all
+/// terms have: a basis of the transform, a coefficient for each term.
+struct SumIntoSamples : RunRule {
+  SumIntoSamples(MLIRContext *context) : RunRule(context, 2) {}
+  LogicalResult replace(OpBuilder &b, ValueRange run,
+                        SmallVectorImpl<Value> &out) const override {
+    auto sum = run[0].getDefiningOp<EachOp>();
+    auto each = run[1].getDefiningOp<EachOp>();
+    if (!sum || !each || !sum.getSum() || each.getSum() || each.getRepeat() ||
+        each.getOf().size() != 1)
+      return failure();
+    auto nufft = each.getOf().front().getDefiningOp<NufftOp>();
+    if (!nufft || nufft.getBasis())
+      return failure();
+    out.push_back(b.create<NufftOp>(
+        nufft.getLoc(), nufft.getType(), nufft.getSamples(), nufft.getSizes(),
+        nufft.getAxes(), nufft.getParity(), nufft.getPeriodic(),
+        /*basis=*/true, nufft.getCentered()));
+    return success();
+  }
+};
+
 } // namespace
 
 void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   ComposeOp::getCanonicalizationPatterns(patterns, context);
   AdjointOp::getCanonicalizationPatterns(patterns, context);
-  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits>(context);
+  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits, SideBySide,
+               SumIntoSamples>(context);
 }
 
 void mrlang::mri::populateNormalRules(RewritePatternSet &patterns) {
