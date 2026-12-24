@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import tools
+from mrlang import _runtime, tools
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -318,6 +318,79 @@ def test_the_gradient_of_pocs_is_that_of_its_steps():
         y = y - A.N(y) + b
     (want,) = torch.autograd.grad((y * w.conj()).sum().real, b)
     close(got, want, 1e-3)
+
+
+@pytest.mark.parametrize("places", [False, True])
+@pytest.mark.parametrize("lead", [0, 3])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("kind", ["phase", "phase and positive", "sparse"])
+def test_pocs_in_the_order_of_the_encoding(places, lead, axis, kind, monkeypatch):
+    if torch.empty(0).device.type != "cpu":
+        pytest.skip("a card keeps the caller's order")
+    from mrlang import _cost, _layout, _places
+
+    shape = (12, 20, 24)
+    maps = cplx(3, *shape)
+    maps = maps / maps.abs().square().sum(0).sqrt()
+    lines = [1 if a == axis else n for a, n in enumerate(shape)]
+    given = {"mask": (torch.rand(lines) < 0.6).float()}
+    if lead:
+        given["mask"] = (torch.rand(5, *lines) < 0.6).float()
+        given["basis"] = torch.linalg.qr(torch.randn(5, lead))[0].T.contiguous()
+    A = mr.Sense(maps, **given)
+    P = mr.RealImage(torch.polar(torch.ones(shape), torch.randn(shape)), A.ishape)
+    projections = {
+        "phase": P @ P.H,
+        "phase and positive": [P @ P.H, mr.priors.NonNegative()],
+        "sparse": mr.priors.L1(0.05),
+    }[kind]
+    b = A.H(A(cplx(*A.ishape))).requires_grad_()
+    seed = cplx(*A.ishape)
+
+    def solved():
+        x = mr.pocs(A.N, b, projections, iters=6)
+        return x.detach(), torch.autograd.grad(x, b, seed)[0]
+
+    monkeypatch.setattr(_cost, "turned", lambda *a: False)
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    want = solved()
+    used = []
+    module = _places if places else _layout
+    plan = module.plan
+    monkeypatch.setattr(module, "plan", lambda *a: used.append(plan(*a)) or used[-1])
+    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    monkeypatch.setenv("MRLANG_PLACES", "5" if places else "0")
+    if not places and not _runtime.cpu_lines():
+        pytest.skip("no CPU line kernels")
+    got = solved()
+    assert any(p is not None for p in used)
+    close(got[0], want[0], 1e-6)
+    close(got[1], want[1], 1e-5)
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_a_known_phase_leaves_the_short_transforms(rank, monkeypatch):
+    from mrlang import _lattice
+
+    maps, _, phase = problem((8, 16, 18))
+    mask = torch.zeros(8, 16, 1)
+    mask[:, ::4] = 1
+    given = {"mask": mask}
+    if rank:
+        given = {"mask": mask, "image_shape": (rank, 8, 16, 18)}
+    monkeypatch.setenv("MRLANG_SHORT", "0")
+    x = cplx(*mr.Sense(maps, **given).ishape)
+    want = mr.Sense(maps, **given, phase=phase).N(x)
+    monkeypatch.setenv("MRLANG_SHORT", "1")
+    A, E = mr.Sense(maps, **given), mr.Sense(maps, **given, phase=phase)
+    close(E.N(x), want)
+    if _lattice.stand_in(A.N, x.device) is A.N:
+        pytest.skip("no kernel with short transforms for this")
+    short = _lattice.stand_in(E.N, x.device)
+    assert short is not E.N and any(type(f) is _lattice.Fold for f in short._factors())
+    b = E.H(E(x))
+    solved = mr.cg(E.N, b, iters=60, lam=0.1, tol=1e-7)
+    close(E.H(E(solved)) + 0.1 * solved, b, 1e-4)
 
 
 def test_what_is_no_projection_is_refused():

@@ -53,13 +53,18 @@ class Schedule:
         return f"{name}, one slot" if self.slots == 1 else name
 
 
-def convolution(coils: int, rank: int, small, long, splits=0, storage=torch.float32):
+def convolution(
+    coils: int, rank: int, small, long, splits=0, storage=torch.float32, array=None
+):
     """The product a convolution is: maps, a ramp for the axes taken by parity,
     zero-filling from ``small`` to ``long``, transform, function, and back.  Its
-    arrays are one number spread over their shapes: it is counted, not run."""
+    arrays are one number spread over their shapes, as it is counted and not run,
+    unless ``array(shape, dtype, device)`` gives others."""
     from ._linop import FFT, Coils, Diagonal, Mix, Pad, _Compose
 
     def spread(shape, dtype):
+        if array is not None:
+            return array(shape, dtype, torch.device("cpu"))
         return torch.ones((), dtype=dtype).expand(tuple(shape))
 
     lead = (coils, rank) if rank > 1 else (coils,)

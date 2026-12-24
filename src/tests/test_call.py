@@ -2,7 +2,9 @@
 same calls through ctypes, and when the short way must not be taken."""
 
 import copy
+import pathlib
 import pickle
+import re
 import sys
 import threading
 
@@ -264,3 +266,16 @@ def test_kernels_with_arguments_that_do_not_fit():
         kernel(0, 0, 0, *range(161))
     with pytest.raises(AttributeError):
         kernel(0, 0, 0, 1.5)
+
+
+def test_windows_knows_every_python_function_the_calls_use():
+    """What is not in python3.def is a link error there, and only there."""
+    root = pathlib.Path(mr.__file__).parents[2]
+    listed = root / "runtime" / "python" / "python3.def"
+    library = root / "src" / "mrlang" / "_kernels" / "call_cpu_x86-64.so"
+    if not (listed.is_file() and library.is_file()):
+        pytest.skip("needs the sources and the library for Linux")
+    names = {line.split()[0] for line in listed.read_text().splitlines() if line}
+    used = re.findall(rb"\0(_?Py[A-Z]?\w*)(?=\0)", library.read_bytes())
+    used = {name.decode() for name in used} - {"PyInit_mrlang_call"}
+    assert "PyObject_Call" in used and used <= names

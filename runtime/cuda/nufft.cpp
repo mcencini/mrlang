@@ -4,12 +4,11 @@
 // pointer in the calling thread's CUDA context (PyTorch's).  The coordinate
 // arrays are borrowed: the caller keeps them alive as long as the handle.
 //
-// cuFINUFFT allocates its fine grid and sort arrays itself, per plan.  A
-// handle keeps one plan per direction, because remaking a plan costs several
-// transforms (measured: alternating forward and adjoint took 16.5 ms a pair
-// with one plan, 3.6 ms with two).  With `single_plan` it keeps only the
-// plan last used, so the card never holds two fine grids for one operator.
-// A plan for another batch size replaces the one of its direction.
+// A handle keeps one plan of cuFINUFFT's, made at the first transform: the
+// order of the samples and the kernel's transform, for both directions and any
+// number of transforms.  The transforms themselves, with coil maps and weights
+// in them, are nufft_sense.cu.  The fine grid is not the handle's: the caller
+// asks how much room a transform needs and gives it, from PyTorch's memory.
 // `max_batch` bounds how many transforms share one FFT, which is what sets
 // the size of the fine grid.
 
@@ -20,8 +19,7 @@
 #include <cuda_runtime.h>
 #include <cufinufft.h>
 
-int mrlang_sense_execute(void *plan, int adjoint, void *image, void *samples, const void *maps,
-                         const void *weights, float scale, std::string &error);
+#include "nufft_call.h"
 
 namespace {
 
@@ -33,10 +31,8 @@ struct Handle {
   double upsampling;
   int device;
   int max_batch;
-  int single_plan;
   const float *x, *y, *z;
-  cufinufftf_plan plans[2] = {nullptr, nullptr}; // forward, adjoint
-  int batches[2] = {-1, -1};
+  cufinufftf_plan plan = nullptr;
   std::mutex lock;
 };
 
@@ -52,8 +48,7 @@ const char *mrlang_cuda_nufft_last_error() { return last_error.c_str(); }
 __attribute__((visibility("default")))
 void *mrlang_cuda_nufft_create(int dim, const int64_t *modes, int64_t count, const float *kx,
                                const float *ky, const float *kz, double tolerance,
-                               double upsampling, int device, int max_batch,
-                               int single_plan) {
+                               double upsampling, int device, int max_batch) {
   if (dim < 1 || dim > 3) {
     last_error = "a non-uniform FFT has one to three dimensions";
     return nullptr;
@@ -67,31 +62,28 @@ void *mrlang_cuda_nufft_create(int dim, const int64_t *modes, int64_t count, con
   h->upsampling = upsampling;
   h->device = device;
   h->max_batch = max_batch;
-  h->single_plan = single_plan;
   h->x = kx;
   h->y = ky;
   h->z = kz;
   return h;
 }
 
-static void drop(Handle *h, int which) {
-  if (h->plans[which])
-    cufinufftf_destroy(h->plans[which]);
-  h->plans[which] = nullptr;
-  h->batches[which] = -1;
+static void drop(Handle *h) {
+  if (h->plan)
+    cufinufftf_destroy(h->plan);
+  h->plan = nullptr;
 }
 
 __attribute__((visibility("default")))
 void mrlang_cuda_nufft_release(void *handle) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  drop(h, 0);
-  drop(h, 1);
+  drop(h);
 }
 
-// The plans of `from`, pointed at the samples of `to` and handed to it, so
-// that items taking turns on the card keep one plan and its fine grid instead
-// of freeing and making one at every turn.  As bartorch's side_retarget
+// The plan of `from`, pointed at the samples of `to` and handed to it, so
+// that items taking turns on the card keep one plan instead of freeing and
+// making one at every turn.  As bartorch's side_retarget
 // (src/csrc/substitute/nufft_finufft.c).  Returns the number handed over; 0
 // where the two differ in anything a plan is made from, or `to` has its own.
 __attribute__((visibility("default")))
@@ -103,29 +95,20 @@ int mrlang_cuda_nufft_take(void *to_handle, void *from_handle) {
   std::scoped_lock guard(to->lock, from->lock);
   bool same = to->dim == from->dim && to->count == from->count &&
               to->tolerance == from->tolerance && to->upsampling == from->upsampling &&
-              to->device == from->device && to->max_batch == from->max_batch &&
-              to->single_plan == from->single_plan;
+              to->device == from->device && to->max_batch == from->max_batch;
   for (int i = 0; i < 3; ++i)
     same = same && to->modes[i] == from->modes[i];
-  if (!same || to->plans[0] || to->plans[1])
+  if (!same || to->plan || !from->plan)
     return 0;
-  int moved = 0;
-  for (int which = 0; which < 2; ++which) {
-    cufinufftf_plan plan = from->plans[which];
-    if (!plan)
-      continue;
-    int ret = cufinufftf_setpts(plan, to->count, to->x, to->y, to->z, 0, nullptr, nullptr, nullptr);
-    if (ret > 1) {
-      cufinufftf_destroy(plan);
-    } else {
-      to->plans[which] = plan;
-      to->batches[which] = from->batches[which];
-      ++moved;
-    }
-    from->plans[which] = nullptr;
-    from->batches[which] = -1;
+  cufinufftf_plan plan = from->plan;
+  from->plan = nullptr;
+  if (cufinufftf_setpts(plan, to->count, to->x, to->y, to->z, 0, nullptr, nullptr, nullptr) > 1) {
+    cufinufftf_destroy(plan);
+    return 0;
   }
-  return moved;
+  mrlang_sense_trim(plan);
+  to->plan = plan;
+  return 1;
 }
 
 // A type 1 transform in double precision, with a plan made, run and let go
@@ -169,73 +152,88 @@ void mrlang_cuda_nufft_destroy(void *handle) {
 
 } // extern "C"
 
-// The plan of a direction for `batch` transforms, made on first use.
-static int ensure(Handle *h, int adjoint, int batch) {
-  int which = adjoint ? 1 : 0;
-  if (h->single_plan)
-    drop(h, 1 - which);
-  if (h->plans[which] && h->batches[which] != batch)
-    drop(h, which);
-  if (!h->plans[which]) {
-    cufinufft_opts opts;
-    cufinufft_default_opts(&opts);
-    opts.gpu_device_id = h->device;
-    opts.modeord = 0;
-    if (h->upsampling != 0.)
-      opts.upsampfac = h->upsampling;
-    if (h->max_batch > 0)
-      opts.gpu_maxbatchsize = h->max_batch;
-    cufinufftf_plan plan = nullptr;
-    int ret = cufinufftf_makeplan(adjoint ? 1 : 2, h->dim, h->modes, adjoint ? +1 : -1, batch,
-                                  static_cast<float>(h->tolerance), &plan, &opts);
-    if (ret > 1) {
-      last_error = "cuFINUFFT could not make a plan (error " + std::to_string(ret) + ")";
-      return ret;
-    }
-    ret = cufinufftf_setpts(plan, h->count, h->x, h->y, h->z, 0, nullptr, nullptr, nullptr);
-    if (ret > 1) {
-      cufinufftf_destroy(plan);
-      last_error = "cuFINUFFT rejected the sample coordinates (error " + std::to_string(ret) + ")";
-      return ret;
-    }
-    h->plans[which] = plan;
-    h->batches[which] = batch;
+// The plan, made on first use.  Of type 1: its samples are sorted into the
+// blocks they are spread in, an order that reading the grid takes as well.
+static int ensure(Handle *h) {
+  if (h->plan)
+    return 0;
+  cufinufft_opts opts;
+  cufinufft_default_opts(&opts);
+  opts.gpu_device_id = h->device;
+  opts.modeord = 0;
+  if (h->upsampling != 0.)
+    opts.upsampfac = h->upsampling;
+  // The polynomials are for these two.
+  opts.gpu_kerevalmeth = opts.upsampfac == 0. || opts.upsampfac == 2. || opts.upsampfac == 1.25;
+  if (h->max_batch > 0)
+    opts.gpu_maxbatchsize = h->max_batch;
+  opts.gpu_method = mrlang_nufft_tuned[MRLANG_NUFFT_SPREADER];
+  if (int bin = mrlang_nufft_tuned[MRLANG_NUFFT_BIN]) {
+    opts.gpu_binsizex = bin;
+    opts.gpu_binsizey = h->dim > 1 ? bin : 1;
+    opts.gpu_binsizez = h->dim > 2 ? bin : 1;
   }
+  if (int per = mrlang_nufft_tuned[MRLANG_NUFFT_PER])
+    opts.gpu_maxsubprobsize = per;
+  cufinufftf_plan plan = nullptr;
+  int ret = cufinufftf_makeplan(1, h->dim, h->modes, +1, 1, static_cast<float>(h->tolerance),
+                                &plan, &opts);
+  if (ret > 1) {
+    last_error = "cuFINUFFT could not make a plan (error " + std::to_string(ret) + ")";
+    return ret;
+  }
+  ret = cufinufftf_setpts(plan, h->count, h->x, h->y, h->z, 0, nullptr, nullptr, nullptr);
+  if (ret > 1) {
+    cufinufftf_destroy(plan);
+    last_error = "cuFINUFFT rejected the sample coordinates (error " + std::to_string(ret) + ")";
+    return ret;
+  }
+  mrlang_sense_trim(plan);
+  h->plan = plan;
   return 0;
 }
 
 extern "C" {
 
+// Bytes the caller gives a transform on the card for as long as it runs; -1
+// for an error.
 __attribute__((visibility("default")))
-int mrlang_cuda_nufft_apply(void *handle, int adjoint, int batch, void *image, void *samples) {
+int64_t mrlang_cuda_nufft_room(void *handle, const MrlangTransform *how) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  if (int ret = ensure(h, adjoint, batch))
-    return ret;
-  int which = adjoint ? 1 : 0;
-  int ret = cufinufftf_execute(h->plans[which], static_cast<cuFloatComplex *>(samples),
-                               static_cast<cuFloatComplex *>(image));
-  if (ret > 1) {
-    last_error = "cuFINUFFT failed to execute (error " + std::to_string(ret) + ")";
-    return ret;
+  if (ensure(h))
+    return -1;
+  try {
+    return (int64_t)mrlang_sense_room(h->plan, *how);
+  } catch (const std::exception &e) {
+    last_error = e.what();
+    return -1;
   }
-  return 0;
 }
 
-
-// The same transform for `coils` coils with the coil maps (coils x voxels)
-// and, when not null, the sample weights fused into cuFINUFFT's passes:
-// `image` is one image, `samples` is coils x count.  See nufft_sense.cu.
 __attribute__((visibility("default")))
-int mrlang_cuda_nufft_apply_sense(void *handle, int adjoint, int coils, void *image,
-                                  void *samples, const void *maps, const void *weights,
-                                  float scale) {
+int mrlang_cuda_nufft_apply(void *handle, const MrlangTransform *how) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  if (int ret = ensure(h, adjoint, coils))
+  if (int ret = ensure(h))
     return ret;
-  return mrlang_sense_execute(h->plans[adjoint ? 1 : 0], adjoint, image, samples, maps,
-                              weights, scale, last_error);
+  return mrlang_sense_execute(h->plan, *how, last_error);
+}
+
+// For measurements: how plans and transforms are made from now on, and where
+// their time went since this was last asked.
+__attribute__((visibility("default")))
+void mrlang_cuda_nufft_tune(int which, int value) {
+  if (which >= 0 && which < MRLANG_NUFFT_TUNES)
+    mrlang_nufft_tuned[which] = value;
+}
+
+__attribute__((visibility("default")))
+void mrlang_cuda_nufft_stages(double *ms) {
+  for (int i = 0; i < 3; ++i) {
+    ms[i] = mrlang_nufft_stages[i];
+    mrlang_nufft_stages[i] = 0.;
+  }
 }
 
 } // extern "C"
