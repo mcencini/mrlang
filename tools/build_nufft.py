@@ -76,7 +76,7 @@ def better_kernel(include: pathlib.Path) -> None:
     header = include / "spreadinterp.hpp"
     text = header.read_text()
     ours = """  if (spopts.upsampfac == 1.25) // set_kernel_shape_given_ns, kerformula 8
-    return (T)finufft::common::PSWF0(finufft::common::PI * spopts.nspread * 0.6 - 0.05)(z);
+    return finufft::common::PSWF0(3.141592653589793 * spopts.nspread * 0.6 - 0.05)(z);
 """
     if ours in text:
         return
