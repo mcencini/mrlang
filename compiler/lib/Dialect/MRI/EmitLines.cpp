@@ -758,7 +758,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   else
     os << "\n\tr.buf = nullptr;\n";
   if (sums)
-    os << "\n\tif (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * Vout" << (rows && !spread ? " * count" : "") << ", s))\n\t\treturn 3;\n";
+    os << "\n\tif (!keeps() && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * Vout" << (rows && !spread ? " * count" : "") << ", s)))\n\t\treturn 3;\n";
   os << "\n\tbool ok = true;\n\n\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
      << "\t\tr.src = src + " << (coilsIn ? "c * Vin" : "0") << ";\n"
      << "\t\tr.dst = dst + " << (coilsOut ? "c * Vout" : "0") << ";\n";

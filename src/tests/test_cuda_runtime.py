@@ -196,7 +196,7 @@ CARDS = r"""
 #pragma once
 namespace mrlang_lines {
 struct cplx { float x, y; };
-struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep; };
+struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
 struct Ends;
 inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
 void* scratch(int, size_t); const cplx* twiddles(unsigned);
