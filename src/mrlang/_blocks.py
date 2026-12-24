@@ -412,7 +412,7 @@ class ADMMBlock(ProximalBlock):
         x, e, rho, scale, fields = self._solve(t, s)
         G, alpha = s.linear.transforms, self.value(self.alpha)
         given, after = [], []  # to all the priors first: then nobody reads z and u
-        for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
+        for g, z, u in zip(G, s.z, s.u, strict=True):
             if type(g) is Strained:
                 # The field again, now behind the image and the other way.
                 v = self._move(t, g, x, fields[len(after)], z, u, scale, True)
