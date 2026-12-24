@@ -238,3 +238,13 @@ def test_kernels_on_a_finer_spectrum_and_with_a_scale():
     _same(A, B, g)
     with pytest.raises(ValueError, match="real image"):
         mr.CoilKernels(k, n, scale=maps[0])
+
+
+def test_a_cpu_takes_a_few_coils_at_a_time():
+    """With room for all of them: as fast, and without every coil's images.
+    Not where those are the answer anyway."""
+    n, coils = (64, 64, 64), 24
+    maps = torch.ones(coils, *n, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(n))
+    assert "3 slab(s) of 8" in A.H.plan("cpu")
+    assert "runs whole" in A.plan("cpu")

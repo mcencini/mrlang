@@ -54,11 +54,12 @@ from ._linop import (
 
 RECHECK = 0.25  # seconds a plan stands before free memory is read again
 HEADROOM = 0.2  # the share of free memory that is never planned for
-#: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
-#: runs in slabs of about SLAB_TARGET even when it would fit whole.  Measured
-#: on an RTX 4060: whole is faster at 25 MiB (32 x 320^2), slabs are faster
-#: at 96 MiB (48 x 512^2) and level in time at 54 and 64 MiB (3-D Toeplitz
-#: sets, 8 x 96^3 and 8 x 4 x 64^3) for well under two thirds of the memory.
+#: An operator whose largest intermediate is beyond WHOLE_UP_TO runs in slabs of
+#: about SLAB_TARGET even when it would fit whole, on a CPU where that saves
+#: memory (``_saves``).  Measured on an RTX 4060: whole is faster at 25 MiB
+#: (32 x 320^2), slabs are faster at 96 MiB (48 x 512^2) and level in time at
+#: 54 and 64 MiB (3-D Toeplitz sets, 8 x 96^3 and 8 x 4 x 64^3) for well under
+#: two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
 #: What an operator is taken to need beside its input and output, in arrays of
@@ -672,13 +673,16 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # coil at a time.
         slab, why = split.count, _WALKS
     elif each * split.count <= budget and (
-        device.type != "cuda" or per * split.count <= WHOLE_UP_TO
+        per * split.count <= WHOLE_UP_TO
+        or (device.type != "cuda" and not _saves(split))
     ):
         slab, why = split.count, "fits the budget whole"
     elif each * split.count <= budget:
         # It would fit, but on a card a smaller working set was measured
         # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
-        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).
+        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).  On a CPU it is
+        # as fast (4 cores, 16 coils of 96^3 along a trajectory, rank 4:
+        # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time).
         slab = max(1, min(split.count, SLAB_TARGET // per))
         why = "a smaller working set is faster than the whole operator"
     else:
@@ -706,6 +710,14 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     else:
         split.cache[kept_key] = (now, c)
     return c
+
+
+def _saves(split: Split) -> bool:
+    """Whether slabs hold much less than the whole operator: not where the
+    largest array is what it returns (samples or images of every coil)."""
+    if split.summed:
+        return True
+    return split.per_entry > 2 * math.prod(split.core[-1].oshape[1:])
 
 
 _WALKS = "one line kernel walks the entries itself"
