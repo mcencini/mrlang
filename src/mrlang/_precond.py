@@ -67,6 +67,9 @@ class Circulant:
             raise ValueError("floor is a fraction between 0 and 1")
         self.floor = float(floor)
         self.ishape = tuple(A.ishape)
+        if hasattr(A, "_circulant"):  # in parts, each with a spectrum of its own
+            self.__dict__.update(A._circulant(floor))
+            return
         # Several extra axes: the image laid out as items, a block for each.
         factors = A._factors()
         moved = [f for f in factors if isinstance(f, _MOVES)]

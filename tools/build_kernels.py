@@ -2,6 +2,7 @@
 
     python tools/build_kernels.py            # into src/mrlang/_kernels
     python tools/build_kernels.py --models   # only the signal models' libraries
+    python tools/build_kernels.py --kernels  # all but those
     python tools/build_kernels.py --target windows-x86_64 [output directory]
 
 ``--target`` builds the CPU libraries of another platform (linux-aarch64,
@@ -221,8 +222,10 @@ def catalog() -> list[mr.LinearOperator]:
         # mask and basis collapse into a matrix per sample.
         for basis in (c(2, 2), r(2, 2)):
             B = mr.Mix(basis, C.oshape, axis=1)
-            A = mr.Sampling(mask, C.oshape) @ B @ F @ C
-            ops.extend([A, A.H, A.N])
+            for storage in (None, torch.bfloat16):
+                Cs = mr.Coils(maps, (2, *(2,) * ndim), storage=storage)
+                A = mr.Sampling(mask, C.oshape) @ B @ F @ Cs
+                ops.extend([A, A.H, A.N])
         mask = r(*(2,) * ndim)
         # Single-coil.
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centred=True)
@@ -392,6 +395,11 @@ def catalog() -> list[mr.LinearOperator]:
         for mask in (None, r(*small)):
             A = _encodings._slices(c(2, 1, *small), (2, *small), mask, c(2, *small))
             ops.extend([A @ X, X.H @ A.H, X.H @ A.N @ X])
+            # The same with weights along the readout alone, also for one coil.
+            line = c(2, *(1,) * (ndim - 1), 2)
+            for count in (2, 1):
+                A = _encodings._slices(c(count, 1, *small), (2, *small), mask, line)
+                ops.extend([A, A.H, A.N, A @ X, X.H @ A.H, X.H @ A.N @ X])
         M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
         for storage in (None, torch.bfloat16):
             K = mr.Diagonal(r(*small), (2, *small), storage=storage)
@@ -413,7 +421,7 @@ def catalog() -> list[mr.LinearOperator]:
         encodes = (2,) * (ndim - 1)
         for centred in (True, False):
             for mask in (None, r(*encodes, 4)):
-                for basis in (None, c(2, 2)):
+                for basis in (None, r(2, 2), c(2, 2)):
                     if basis is not None and (mask is None or not centred):
                         continue
                     W = mr.Wave(
@@ -732,6 +740,7 @@ def main() -> None:
     parser.add_argument("out", nargs="?", type=pathlib.Path)
     parser.add_argument("--double", action="store_true")
     parser.add_argument("--models", action="store_true")
+    parser.add_argument("--kernels", action="store_true", help="all but the models")
     parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
     args = parser.parse_args()
     target = TARGETS[args.target]
@@ -747,9 +756,10 @@ def main() -> None:
     # The runtime first: on Windows the kernels link against its import library.
     for kind in kinds:
         build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
-    linear = both_parities(model_catalog())
-    for kind in kinds:
-        build("models", kind, linear + epg_forms(kind), out, target)
+    if not args.kernels:
+        linear = both_parities(model_catalog())
+        for kind in kinds:
+            build("models", kind, linear + epg_forms(kind), out, target)
     if args.models:
         return
     forms = both_parities(catalog())

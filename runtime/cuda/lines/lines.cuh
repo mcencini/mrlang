@@ -64,6 +64,15 @@ inline float widen(__nv_bfloat16 w)
 }
 #endif
 
+/* A complex weight kept as a pair of bfloat16, the i-th. */
+MRLANG_DEVICE cplx pair_of(const __nv_bfloat16* w, size_t i)
+{
+	cplx v;
+	v.x = widen(w[2 * i]);
+	v.y = widen(w[2 * i + 1]);
+	return v;
+}
+
 /* The most coefficients a matrix in the innermost pass couples. */
 #define MRLANG_LINES_MOST 16
 
@@ -89,6 +98,19 @@ inline unsigned tile_of(unsigned P)
 }
 
 inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T + 2); }
+
+/* The same for the innermost axis, whose lines are contiguous: a block may
+ * hold one or two of them and still read whole lines of memory.  A readout is
+ * often the long axis (wave encoding at three times 512), and it is here. */
+inline unsigned row_tile_of(unsigned P)
+{
+	const unsigned T = tile_of(P);
+
+	if (0 != T)
+		return T;
+
+	return (shared_of(P, 2) <= MRLANG_LINES_SHARED) ? 2 : (shared_of(P, 1) <= MRLANG_LINES_SHARED) ? 1 : 0;
+}
 
 /* What a card may want different, set without a rebuild
  * (mrlang_lines_tune): threads to a block, lines to a block in the passes
@@ -129,6 +151,11 @@ inline unsigned threads_for(unsigned P)
 inline unsigned tile_for(unsigned P, unsigned asked)
 {
 	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : tile_of(P);
+}
+
+inline unsigned row_tile_for(unsigned P, unsigned asked)
+{
+	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : row_tile_of(P);
 }
 
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
@@ -553,13 +580,18 @@ bool pass_each(size_t count, Op op, cudaStream_t stream)
 	return true;
 }
 
+#ifdef MRLANG_LINES_DX
+template <class Op>
+bool dx_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred);
+#endif
+
 template <class Op>
 bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
 {
 #ifdef MRLANG_LINES_DX
-	return false;
+	return dx_row(rows, l, op, stream, fwd, centred);
 #else
-	const unsigned T = tile_for(l.P, tune().inner);
+	const unsigned T = row_tile_for(l.P, tune().inner);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -662,7 +694,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 	for (unsigned k = tid; k < m.n_in * T; k += nthreads) {
 
 		unsigned c = k % T, j = k / T;
-		cplx v = (x0 + c < m.nx) ? load_at(op, in + (size_t)j * m.S_in + c, j, blockIdx.y, (unsigned)(x0 + c), 0) : czero();
+		cplx v = (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)j * m.S_in + c, j, blockIdx.y, (unsigned)(x0 + c), 0), j, m.centred) : czero();
 		held[j * Q + c].x = v.x;
 		held[j * Q + c].y = v.y;
 	}
@@ -702,7 +734,50 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 			cplx v;
 			v.x = held[j * Q + c].x;
 			v.y = held[j * Q + c].y;
-			store_at(op, out + (size_t)j * m.S_out + c, v, j, blockIdx.y, (unsigned)(x0 + c), 0);
+			store_at(op, out + (size_t)j * m.S_out + c, signed_at(v, j, m.centred), j, blockIdx.y, (unsigned)(x0 + c), 0);
+		}
+	}
+}
+
+/* A transform alone along the innermost axis (`row_block`). */
+template <unsigned P, class FFT, class Op>
+__global__ void __launch_bounds__(FFT::max_threads_per_block) row(size_t rows, unsigned centred, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	const size_t at = (size_t)blockIdx.x * rows_per_block + threadIdx.y;
+	const bool live = at < rows;
+
+	value r[FFT::storage_size];
+
+#pragma unroll
+	for (unsigned i = 0; i < FFT::storage_size; i++) {
+
+		unsigned e = threadIdx.x + i * FFT::stride;
+
+		r[i] = zero();
+
+		if (live && (i < FFT::elements_per_thread) && (e < P)) {
+
+			cplx v = signed_at(op.load(at * P + e), e, centred);
+			r[i].x = v.x;
+			r[i].y = v.y;
+		}
+	}
+
+	FFT().execute(r, smem);
+
+#pragma unroll
+	for (unsigned i = 0; i < FFT::elements_per_thread; i++) {
+
+		unsigned e = threadIdx.x + i * FFT::stride;
+
+		if (live && (e < P)) {
+
+			cplx v;
+			v.x = r[i].x;
+			v.y = r[i].y;
+			op.store(at * P + e, signed_at(v, e, centred));
 		}
 	}
 }
@@ -914,6 +989,27 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 }
 
 template <class Op>
+bool dx_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
+{
+	switch (l.P) {
+#define MRLANG_LINES_DX_CASE(N) \
+	case N: { \
+		using S = dx::Shape<N>; \
+		const unsigned blocks = (unsigned)((rows + dx::rows_per_block - 1) / dx::rows_per_block); \
+		if (fwd) \
+			dx::row<N, typename S::RF, Op><<<blocks, S::RF::block_dim, S::rows_smem, stream>>>(rows, centred, op); \
+		else \
+			dx::row<N, typename S::RI, Op><<<blocks, S::RI::block_dim, S::rows_smem, stream>>>(rows, centred, op); \
+		return true; \
+	}
+	MRLANG_LINES_DX_SIZES(MRLANG_LINES_DX_CASE)
+#undef MRLANG_LINES_DX_CASE
+	default:
+		return false;
+	}
+}
+
+template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
 	switch (l.P) {
@@ -974,7 +1070,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	const unsigned T = tile_for(l.P, tune().inner);
+	const unsigned T = row_tile_for(l.P, tune().inner);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -1323,7 +1419,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = row_tile_of(l.P);
 	const cplx* table = twiddles(l.P);
 
 	if (0 == T)
@@ -1354,7 +1450,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t)
 template <class Op>
 bool pass_row(size_t rows, Length l, Op op, cudaStream_t, bool fwd, unsigned centred)
 {
-	const unsigned T = tile_of(l.P);
+	const unsigned T = row_tile_of(l.P);
 	const cplx* table = twiddles(l.P);
 
 	if (0 == T)

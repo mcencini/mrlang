@@ -174,6 +174,70 @@ def test_admm_iterates(options):
     assert rel(got, block.output(state, B)) < 1e-5
 
 
+def _damp(v, *_):
+    return v / (1 + 0.1 * v.abs().square())
+
+
+def _sides(kind, learned):
+    """A step of each package for the same problem.  bartorch has no gradient
+    through BART's proximal steps, so with one the prior is a function."""
+    optim = pytest.importorskip("bartorch.optim")
+    axes = (-2, -1)
+    if learned:
+        rules = [
+            [mr.priors.ImplicitPrior(_damp)],
+            [ref.ImplicitPrior(_damp)],
+        ]
+    else:
+        rules = [[p.L1(0.05)] for p in (mr.priors, ref)]
+        if kind in ("admm", "pridu"):
+            for rule, p in zip(rules, (mr.priors, ref), strict=True):
+                rule.append(p.TotalVariation(axes, 0.05))
+    if kind == "admm":
+        a = mr.ADMMBlock(rules[0], cg_iters=30, cg_tol=1e-6)
+        return a, optim.ADMMBlock(rules[1], cg_maxiter=30, cg_tol=1e-6)
+    if kind == "pridu":
+        a = mr.PRIDUBlock(rules[0], eigen=False, step=0.1, ratio=2.0)
+        return a, optim.PRIDUBlock(rules[1], step=0.1, step_ratio=2.0)
+    a = {"ist": mr.ISTBlock, "fista": mr.FISTABlock}[kind]
+    b = {"ist": optim.ISTBlock, "fista": optim.FISTABlock}[kind]
+    return a(rules[0][0], step=0.7), b(rules[1][0], step=0.7)
+
+
+@pytest.mark.parametrize("learned", [False, True])
+@pytest.mark.parametrize("kind", ["ist", "fista", "admm", "pridu"])
+def test_the_steps_as_layers(kind, learned):
+    """The images after six steps, and the gradients through them."""
+    A, B, y = _problem()
+    ours, theirs = _sides(kind, learned)
+    y1, y2 = (y.clone().requires_grad_(learned) for _ in range(2))
+    s1, s2 = ours.start(A.N, A.H(y1)), theirs.start(y2, B)
+    for _ in range(6):
+        s1, s2 = ours(s1, A.N), theirs(s2, B)
+    got, want = ours.output(s1), theirs.output(s2, B)
+    assert rel(got.detach(), want.detach()) < 1e-5
+    if learned:
+        g = cplx(*y.shape, seed=8)
+        got.backward(g)
+        want.backward(g)
+        assert rel(y1.grad, y2.grad) < 1e-4
+
+
+@pytest.mark.parametrize("kind", ["ist", "admm", "pridu"])
+def test_the_fixed_point_of_a_step(kind):
+    optim = pytest.importorskip("bartorch.optim")
+    A, B, y = _problem()
+    ours, theirs = _sides(kind, True)
+    g = cplx(*y.shape, seed=8)
+    y1, y2 = (y.clone().requires_grad_() for _ in range(2))
+    got = mr.FixedPoint(ours, 2000, 1e-6)(A.N, A.H(y1))
+    want = optim.FixedPoint(theirs, max_iter=2000, tol=1e-6)(y2, B)
+    assert rel(got.detach(), want.detach()) < 1e-4
+    got.backward(g)
+    want.backward(g)
+    assert rel(y1.grad, y2.grad) < 1e-3
+
+
 # --- operators that rearrange, and convolution ---------------------------------------
 
 

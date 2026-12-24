@@ -585,6 +585,11 @@ class ImplicitPrior(Prior):
     (annealing), and a tensor to be learned.  With ``step=True`` the denoiser is
     also given the iteration's number, as ``step=k``.  The gradient of a whole
     solver is then that of the last level.
+
+    On a short card ``mr.admm`` keeps its volumes in host memory.  With
+    ``from_host=True`` the denoiser is given them there and may leave its result
+    there, as a ``mr.Denoiser`` does, which takes a few patches at a time to the
+    card; otherwise it gets a copy on the card.
     """
 
     def __init__(
@@ -594,6 +599,7 @@ class ImplicitPrior(Prior):
         *,
         transform: LinearOperator | None = None,
         step: bool = False,
+        from_host: bool | None = None,
     ) -> None:
         if sigma is not None and not isinstance(sigma, int | float | torch.Tensor):
             sigma = tuple(float(s) for s in sigma)
@@ -601,6 +607,9 @@ class ImplicitPrior(Prior):
             raise ValueError("sigma is a level, or a sequence of at least one")
         self.denoiser, self.sigma = denoiser, sigma
         self.step = bool(step)
+        if from_host is None:  # it brings the patches over itself
+            from_host = isinstance(denoiser, Denoiser)
+        self.from_host = bool(from_host)
         self._transform = transform
         self._k = None  # the iteration, where someone counts
 
@@ -657,7 +666,7 @@ class _Counted(Prior):
 
     def __init__(self, prior: ImplicitPrior) -> None:
         self._prior, self._k = prior, 0
-        self.denoiser = prior.denoiser
+        self.denoiser, self.from_host = prior.denoiser, prior.from_host
         self.transform, self._steady = prior.transform, prior._steady
 
     def prox(self, v, step):

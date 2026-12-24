@@ -7,15 +7,18 @@ Toeplitz function and a solve, 3-D radial data with a real temporal basis.
     python src/tests/bench_tolerance.py cuda case=delics [data=DIR]
     python src/tests/bench_tolerance.py cpu case=delics solve=0
     python src/tests/bench_tolerance.py cuda case=delics card=8G only=none
+        [turns=2.7]
 
 ``case=delics`` has the sizes of mri2qmap-bartorch's experiment on Deli-CS (its
 README and prepare logs): 256^3, 6 virtual coils, rank 4, 500 frames of 6 spirals
 of 1678 samples, density weights, and its 34 conjugate gradient steps with
 their penalties.  ``data=DIR`` reads what its ``prepare`` wrote; without it,
-the spirals are those of its synthetic.py.  ``solve=0`` times ``A^H y`` alone.
+the spirals are those of its synthetic.py: ``n / 8`` turns, whose samples lie
+up to 15 grid cells apart at 256^3; ``turns=`` sets another number.
+``solve=0`` times ``A^H y`` alone.
 ``card=8G`` fills a larger card until that much is free, and ``only=vectors``
-puts none, one and two of the solver's vectors in host memory by hand, then all
-that the caller holds too.
+puts none, one, two ... of the arrays of cg and admm in host memory by hand, then
+what the caller holds too.
 
 Errors are against everything at 1e-6 with an upsampling of 2; the image's is
 that of ``iters`` steps of conjugate gradients with one of the two varied and
@@ -48,11 +51,12 @@ SETTINGS = [(1e-3, 1.25), (3e-4, 1.25), (1e-4, 1.25), (1e-4, 2.0), (1e-5, 2.0)]
 BEST = (1e-6, 2.0)
 
 
-def spirals(frames=500, shots=6, samples=1678):
+def spirals(frames=500, shots=6, samples=1678, turns=None):
     """Centre-out spirals rotated in 3-D, ``(frames, shots, samples, 3)``: a copy
     of ``spiral_projection`` in mri2qmap-bartorch's src/mri2qmap/synthetic.py."""
     tau = torch.linspace(0, 1, samples)
-    radius, angle = (n / 2 - 0.5) * tau, 2 * math.pi * n / 8 * tau
+    turns = float(given.get("turns", n / 8)) if turns is None else turns
+    radius, angle = (n / 2 - 0.5) * tau, 2 * math.pi * turns * tau
     i = torch.arange(frames * shots, dtype=torch.float64).reshape(shots, frames).T
     nz = torch.remainder(i * 0.4656, 1.0) * 2 - 1
     phi = 2 * math.pi * torch.remainder(i * 0.6823, 1.0)
@@ -183,6 +187,24 @@ def experiment(N, b, diagonal):
     return x
 
 
+def placed(solve, name, b, counts):
+    """A solve with none, one, two ... of its arrays in host memory, then as
+    planned with what the caller holds there too."""
+    print(f"| {name}, on the host | s | peak MiB | difference |")
+    print("|---" * 4 + "|", flush=True)
+    choose, first = _stream.apart, None
+    for count in (*range(counts), None):
+        _stream.apart = choose if count is None else lambda *_, k=count: k
+        if count is None:
+            b = b.cpu()
+            torch.cuda.empty_cache()
+        took, x, taken = seconds(lambda: solve(b), 2)  # noqa: B023
+        first = x.cpu() if first is None else first
+        what = "as planned, b too" if count is None else f"{count} arrays"
+        print(f"| {what} | {took:.2f} | {taken} | {off(x.cpu(), first):.1e} |")
+        del x
+
+
 def theirs(maps, traj, basis, weights):
     """bartorch's encoding at its defaults, computing on ``device``."""
     from bartorch import linop
@@ -264,19 +286,17 @@ def main():
     )
     print(f"{steps} {took:.2f} s, peak {taken} MiB")
     if only == "vectors":
-        choose = _stream.apart
-        print("| on the host | s | peak MiB | difference |")
-        print("|---" * 4 + "|", flush=True)
-        for apart in (0, 1, 2):
-            _stream.apart = lambda *_, k=apart: k
-            took, x, taken = seconds(lambda: solve(N, b), 2)
-            print(f"| {apart} vectors | {took:.2f} | {taken} | {off(x, exact):.1e} |")
-        _stream.apart = choose
-        b = b.cpu()
-        torch.cuda.empty_cache()
-        exact = exact.cpu()
-        took, x, taken = seconds(lambda: solve(N, b), 2)
-        print(f"| as planned, b too | {took:.2f} | {taken} | {off(x, exact):.1e} |")
+        del exact
+        placed(lambda b: solve(N, b), "cg", b, 3)
+        keep = mr.priors.ImplicitPrior(lambda v: v.mul_(0.9))
+        how = {"cg_iters": 3, "cg_tol": 0.0, "device": device}
+        how["rho"] = [0.05 * diagonal / level**2 for level in LEVELS]
+
+        def split(b):
+            with torch.no_grad():
+                return mr.admm(N, b, keep, iters=len(LEVELS), **how)
+
+        placed(split, "admm, 8 iterations of 3 steps", b, 5)
         return
     print("| varies | tolerance, upsampling | s | peak MiB | its error | image's |")
     print("|---" * 6 + "|", flush=True)
@@ -311,9 +331,10 @@ def main():
             del M
 
 
-budget = given.get("budget")
-if "card" in given:  # as on a smaller card: the rest of this one is taken
-    left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
-    taken = torch.empty(left, dtype=torch.uint8, device="cuda")
-with mr.memory(budget=budget) if budget else contextlib.nullcontext():
-    main()
+if __name__ == "__main__":
+    budget = given.get("budget")
+    if "card" in given:  # as on a smaller card: the rest of this one is taken
+        left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
+        taken = torch.empty(left, dtype=torch.uint8, device="cuda")
+    with mr.memory(budget=budget) if budget else contextlib.nullcontext():
+        main()

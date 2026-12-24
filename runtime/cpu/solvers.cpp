@@ -4,7 +4,7 @@
 // Sums are taken in double over the parts of a fixed split, so that a result
 // does not depend on the number of threads.
 
-#include "../solvers.h"
+#include "../layers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -128,41 +128,67 @@ struct Cpu : Passes<Cpu> {
 
   /// z = the shrunk w and u = w - z;  with `ahead`, z = z - u already.
   void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    const real tf = static_cast<real>(t), k = ahead ? real(2) : real(1);
+    split(w, w.z, w.u, ahead ? real(2) : real(1), t, l);
+  }
+
+  /// z = the shrunk w and, unless it is null, u = w - z.
+  template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
+    if (u)
+      return split(w, static_cast<cx *>(z), static_cast<cx *>(u), 1, t, l);
+    gather(w, static_cast<cx *>(z), t, l, [](cx *z, int64_t j, real c) { z[j] = (1 - c) * z[j]; });
+  }
+
+  template <class W> void split(W w, cx *z, cx *u, real k, double t, const Layout &l) {
+    gather(w, u, t, l, [=](cx *u, int64_t j, real c) {
+      const cx a = u[j];
+      z[j] = (1 - k * c) * a;
+      u[j] = c * a;
+    });
+  }
+
+  /// to = w, and then f(to, entry, c) for c = t / max(|w|, t).
+  template <class W, class F> void gather(W w, cx *to, double t, const Layout &l, F f) {
+    const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
       real m[RUN] = {};
       joint(l, [&](int64_t o) {
-        const Relaxed mine = w;
+        const W mine = w;
 #pragma omp simd
         for (int64_t i = 0; i < count; ++i) {
           const int64_t j = at + o + i * stride;
           const cx a = mine(j);
-          mine.u[j] = a;
+          to[j] = a;
           m[i] += square<real>(a);
         }
       });
       kept(m, tf, count);
       joint(l, [&](int64_t o) {
-        cx *const u = w.u, *const z = w.z;
+        const F mine = f;
+        cx *const out = to;
 #pragma omp simd
-        for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = at + o + i * stride;
-          const cx a = u[j];
-          z[j] = (1 - k * m[i]) * a;
-          u[j] = m[i] * a;
-        }
+        for (int64_t i = 0; i < count; ++i)
+          mine(out, at + o + i * stride, m[i]);
       });
     });
   }
 
-  /// z = the derivative of the shrinkage by t, at `point`, applied to z:
-  /// (1 - c) z + c p <p, z> / |p|^2 where |p| > t, and zero elsewhere.
-  void tangent(void *z_, void *point_, double t, const Layout &l) {
+  /// z = the derivative of the shrinkage by t, applied to z:
+  /// (1 - c) z + c p <p, z> / |p|^2 with c = t / |w| where |w| > t, and zero
+  /// elsewhere.  p is the shrinkage's argument w, or, with `lift` = t, what it
+  /// returned, which is as long as w less t.  To `slot`, unless negative, the
+  /// derivative by t of Re <z, the shrunk w>, for z as given.
+  void tangent(void *z_, void *point_, double t, double lift, const Layout &l, int slot) {
     auto *z = static_cast<real *>(z_);
     auto *p = static_cast<const real *>(point_);
-    const real tf = static_cast<real>(t);
-    runs(l, [=, &l](int64_t at, int64_t count, int64_t s) {
-      real m[RUN], d[RUN];
+    const real tf = static_cast<real>(t), more = static_cast<real>(lift);
+    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
+    double total = 0;
+#pragma omp parallel for num_threads(threads) schedule(static) reduction(- : total) if (all > 1)
+    for (int64_t k = 0; k < all; ++k) {
+      const int64_t from = k % pieces * RUN, s = l.kept_stride[1];
+      const int64_t at = k / pieces * l.kept_stride[0] + from * s;
+      const int64_t count = std::min(RUN, l.kept[1] - from);
+      real m[RUN], d[RUN], sum = 0;
       std::fill_n(m, count, real(0));
       std::fill_n(d, count, real(0));
       joint(l, [&](int64_t o) {
@@ -173,10 +199,13 @@ struct Cpu : Passes<Cpu> {
         }
       });
       for (int64_t i = 0; i < count; ++i) {
-        const real size = std::sqrt(m[i]);
-        d[i] = size > tf ? tf / size * d[i] / m[i] : real(0);
-        m[i] = size > tf ? 1 - tf / size : real(0);
+        const real length = std::sqrt(m[i]), size = length + more;
+        const bool on = length > 0 && size > tf;
+        sum += on ? d[i] / length : real(0);
+        d[i] = on ? tf / size * d[i] / m[i] : real(0);
+        m[i] = on ? 1 - tf / size : real(0);
       }
+      total -= sum;
       joint(l, [&](int64_t o) {
         for (int64_t i = 0; i < count; ++i) {
           const int64_t j = 2 * (at + o + i * s);
@@ -184,7 +213,9 @@ struct Cpu : Passes<Cpu> {
           z[j + 1] = m[i] * z[j + 1] + d[i] * p[j + 1];
         }
       });
-    });
+    }
+    if (slot >= 0)
+      slots[slot] = total;
   }
 
   // --- the rest -------------------------------------------------------------------------
@@ -270,4 +301,9 @@ EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
 EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
   Cpu v{threads};
   return gauss_newton(v, *f);
+}
+
+EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
+  Cpu v{threads};
+  return layer(v, *f);
 }

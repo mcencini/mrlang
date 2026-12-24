@@ -31,13 +31,15 @@ from ._algebra import (
     stack,
 )
 from ._apply import MissingKernel
-from ._blocks import ADMMBlock, FISTABlock, ISTBlock
+from ._blocks import ADMMBlock, FISTABlock, ISTBlock, LinearSolve, ProximalBlock
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
+from ._distributed import distribute
 from ._encodings import FieldCorrected, Segmented, Sense
 from ._epg import Train
+from ._fixed_point import FixedPoint
 from ._joint import JointCoils, LookLocker, SmoothMaps
 from ._linop import (
     FFT,
@@ -56,6 +58,7 @@ from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm, varpro
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._precond import Circulant
+from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
 from ._pulse import play_pulse, spinors
 from ._runtime import (
@@ -85,6 +88,7 @@ __all__ = [
     "Sense",
     "FieldCorrected",
     "Circulant",
+    "distribute",
     "priors",
     "nets",
     "Denoiser",
@@ -129,9 +133,14 @@ __all__ = [
     "compass",
     "fista",
     "nmapg",
+    "ProximalBlock",
+    "LinearSolve",
     "ISTBlock",
     "FISTABlock",
     "ADMMBlock",
+    "PRIDUBlock",
+    "pridu",
+    "FixedPoint",
     "max_eig",
     "solver_plan",
     "soft_threshold",
