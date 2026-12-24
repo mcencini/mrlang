@@ -78,10 +78,10 @@ What it still takes, not measured here:
 | stack of stars as a plane's function | `OwnNormal`: that a trajectory is a stack is a fact read off it (`_encodings._stack`), and the transform then brings the plane's function as its normal | done |
 | blocks that do not meet: normal of each | `_algebra._Block._normal` | nothing: it asks each block for its own normal |
 | sums: nested ones opened, equal terms gathered, numbers joined, zeros dropped; a product with a zero in it | `NormalRules.cpp` (`OpenSums`, `GatherTerms`, `ZeroProduct`, on `mri.sum`); equal products are found now, before only one and the same operator | done |
-| normal of ramp resampling as one matrix, of motion by shots as one pass | `RampResampling._normal`, `_ShotLines._normal` | patterns, small |
-| normal of an operator over several cards: a sum of the parts' normals | `_distributed._normal` | the pattern of `mri.sum`, once parts are terms |
+| normal of ramp resampling as one matrix, of motion by shots as one pass | `OwnNormal`; inside an encoding with its samples on the ramps the two matrices are one now, 256 x 256 with 12 coils and 320 samples 26 to 12 ms on two cores, 325 and 319 MiB | done |
+| normal of an operator over several cards: a sum of the parts' normals | `OwnNormal`; `_distributed._normal` asks each part for its own | done |
 | a volume as planes, for the axis order of a solve and for places solved apart | `NormalRules.cpp` (`VolumeIntoPlanes`, on `mri.flat`); `_layout._alike` reads the pattern where nothing says it is alike, `_layout.Flat` holds the arrays; whether it pays stays with the planner | done |
-| circulant preconditioner from a normal operator | `_precond._of_encoding`, `_within`, `_one_coil` | pattern, last |
+| circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
 | a run of factors a kernel exists for | `_apply._plan` | split by the passes `rules.h` finds, then the catalog |
 | what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |
 
@@ -139,7 +139,7 @@ gap marked "?" has never been measured.
    short transform, stack of stars, samples on the grid.  Done.
 5. Labels: slabs, readout, axis order, where a product is split into kernels.
    Then the planner in C++.
-6. The small ones: ramp, motion, several cards, the circulant preconditioner.
+6. The small ones: ramp, motion, several cards.  Done.
 7. Handmade kernels one by one, pairs first.
 
 A step is done when the text of every form in the catalog is unchanged
