@@ -3,6 +3,7 @@ PyTorch, of PyTorch with checkpoints set by hand, and of mrlang.
 
     python src/tests/bench_unrolled.py [cpu|cuda] how=plain|steps|careful|mrlang|again
         [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G] [card=8G]
+        [batch=N] [last=0|1] [profile=1]
         [save=FILE] [like=FILE]
 
 The network is MoDL's: ``iters`` times a linear solve by ``cg`` steps of conjugate
@@ -161,6 +162,10 @@ def main() -> None:
     N, b = A.N, A.N(image)
     if how in ("mrlang", "again"):
         dtype = {"dtype": torch.bfloat16} if "bf16" in given else {"dtype": None}
+        if "batch" in given:
+            dtype["batch"] = int(given["batch"])
+        if "last" in given:
+            dtype["channels_last"] = given["last"] == "1"
         D = mr.Denoiser(net, patch, device=device, randshift=False, scale=None, **dtype)
         block = mr.ADMMBlock(mr.priors.ImplicitPrior(D), rho=RHO, alpha=1.0, cg_iters=cg, cg_tol=0.0)  # fmt: skip # noqa: E501
         more = {"memory": given["memory"]} if "memory" in given else {}
@@ -201,6 +206,12 @@ def main() -> None:
         print(f"held before the step {ready:.0f} MiB, of a card with {before:.0f} free")
     print(f"| {how} | n={n} ({n**3 * 8 / MIB:.0f} MiB an image) | {forward:.1f} + {back:.1f} s | kept {kept:.0f} | peak {high:.0f} MiB | loss {value:.7g} |", flush=True)  # fmt: skip # noqa: E501
     grads = [p.grad.detach().cpu() for p in net.parameters()]
+    if "profile" in given:
+        kinds = torch.profiler.ProfilerActivity
+        with torch.profiler.profile(activities=[kinds.CPU, kinds.CUDA]) as seen:
+            (run() - image).abs().square().sum().backward()
+        for by in ("self_cpu_time_total", "self_device_time_total"):
+            print(seen.key_averages().table(sort_by=by, row_limit=14, max_name_column_width=40))  # fmt: skip # noqa: E501
     if "save" in given:
         torch.save(grads, given["save"])
     if "like" in given:

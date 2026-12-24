@@ -106,6 +106,16 @@ template <class T> T atomicAdd(T *to, T x) {
   return before;
 }
 
+inline void __syncwarp() { warp->arrive_and_wait(); }
+
+inline int atomicMax(int *to, int value) {
+  static std::mutex one;
+  std::lock_guard<std::mutex> lock(one);
+  const int old = *to;
+  *to = old > value ? old : value;
+  return old;
+}
+
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
   for (unsigned block = 0; block < blocks.x; ++block) {
     Barrier all(width);

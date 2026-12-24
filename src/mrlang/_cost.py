@@ -7,6 +7,7 @@ image.  Which schedule and which kernel run is chosen from the seconds that
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -101,6 +102,19 @@ def turned(
         return False
     each, gain = 5.0, 4.0
     return applications * gain * coils * count > each * (coils + 3 * count)
+
+
+def shortened(device) -> bool:
+    """Whether a regular pattern takes short transforms (``_lattice.py``).
+
+    Measured on 4 cores with 12 coils, normal operator, ms and MiB added: 32 x
+    432 x 496 with every 8th line 595 and 314 to 129 and 104, 40 x 270 x 310 with
+    every 6th 387 and 127 to 59 and 0, 90 x 128 x 128 with every 6th 69 and 56 to
+    46 and 63.  A card waits for its timings: the line kernels it runs there do
+    not fold yet.  ``MRLANG_SHORT`` = 0 or 1 decides for both.
+    """
+    asked = os.environ.get("MRLANG_SHORT")
+    return asked == "1" if asked in ("0", "1") else device.type == "cpu"
 
 
 def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:

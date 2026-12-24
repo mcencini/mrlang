@@ -1,0 +1,57 @@
+# Regular undersampling: short transforms
+
+Parallel imaging with a regular pattern (every second line, CAIPIRINHA, the multiband and
+3D-EPI protocols) needs no transform as long as the image. Code: `src/mrlang/_lattice.py`,
+`mri.fold` in the compiler.
+
+## What happens to the image
+
+With every fourth line sampled, places a quarter of the field of view apart fall on each other.
+So the four places are added first, each with the phase of where the pattern starts, and a transform a
+quarter as long gives the samples. `Fold` is that sum. Its adjoint copies the short array back to all
+four places.
+
+A shift between the lines (CAIPIRINHA) moves which places fall on each other:
+
+- a shift by whole places is another table of places, and both axes fold at once;
+- a shift by a part of a place, as with 128 lines, every 2nd line and every 3rd partition, cannot be
+  a table. Then the lines fold first and are transformed, and the partitions fold after that with a
+  phase for each line.
+
+The tables and phases are data. One compiled kernel serves every pattern of its kind, and any size:
+the transforms are not centred, the phases do that, so odd lengths are no special case.
+
+## What is left in `A.N`
+
+A transform next to its adjoint disappears where the pattern does not vary between them:
+
+| pattern | transforms left in `A.N` |
+|---|---|
+| regular only | none |
+| and partial Fourier along the lines | one, along the lines, short |
+| and partial Fourier along both axes | both, short |
+| with calibration lines sampled in full, or random | not regular: the whole transform, as before |
+
+## Who decides
+
+The product the user wrote stays as it is. When it is planned, `_lattice.stand_in` reads the pattern
+and gives the product that runs in its place; `plan()` says so. `MRLANG_SHORT=0` turns it off,
+`1` on. On a card it is off until it has been timed there.
+
+## Measured
+
+4 cores, 12 coils, `complex64` maps, ms and MiB added while applying (`src/tests/bench_epi.py`, with
+`MRLANG_SHORT=0` for the first column):
+
+| matrix, acceleration | `A.N`, whole transforms | short |
+|---|---|---|
+| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 595 / 314 | 129 / 104 |
+| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 387 / 127 | 59 / under 1 |
+| 90 x 128 x 128, 2 x 3, shift by a part | 69 / 56 | 46 / 63 |
+
+The passes over the maps are most of what is left. They read a line of the image at a time; the
+tables are read once a line (`mri-parallelize-outer-loops` moves those reads in front of it), without
+which LLVM does not vectorize them and the way back takes 336 ms and not 72. In the same pass a parallel
+loop inside another became a plain one. That helps matrices along an axis too: a subspace normal,
+128^3 with 4 coils and rank 4, 328 to 241 ms; a packed matrix alone 1.5 to 1.1 ms; a Cartesian
+normal stays as it was.

@@ -38,6 +38,7 @@ from torch import nn
 
 from . import _tape
 from ._autograd import apart
+from ._field import Strained
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
 from ._tape import LinearSolve
@@ -305,6 +306,8 @@ class ADMMBlock(ProximalBlock):
         #: starts with one ``A^H A`` less, as in ``mr.admm``
         e: torch.Tensor | None = None
         rho: float | torch.Tensor | None = None
+        #: of total generalized variation, one a prior that has it
+        fields: tuple[torch.Tensor, ...] = ()
         k: int = 0
         plans: dict = _plans()
 
@@ -336,8 +339,12 @@ class ADMMBlock(ProximalBlock):
             tuple(torch.zeros(s, dtype=b.dtype, device=b.device) for s in shapes)
             for _ in range(2)  # apart, so that every step is the same list
         )
+        # Of total generalized variation, whose steps are those of ``mr.admm``.
+        v = tuple(
+            b.new_zeros((len(g.axes), *b.shape)) for g in G if type(g) is Strained
+        )
         x = torch.zeros_like(b) if x0 is None else x0
-        precond = bind(self.precond, G, b)
+        precond = bind(self.precond, LinearSolve(G).G, b)
         linear = LinearSolve(G, self.cg_iters, self.cg_tol, precond)
         e = None
         if self.rho.numel() == 1:
@@ -346,13 +353,13 @@ class ADMMBlock(ProximalBlock):
                 if x0 is not None:
                     K = _tape.Plain(normal)
                     e = K.left(b.detach(), x0.detach(), float(self.rho), linear)
-        return self.State(x, b, z, u, linear, e)
+        return self.State(x, b, z, u, linear, e, fields=v)
 
     def recorded(self, state: State, tol: float) -> State:
         # A step of the gradient starts its solve from zero, and has to finish it.
         a = state.linear
         tol = min(a.tol, 0.1 * tol)
-        linear = LinearSolve(a.G, max(a.iters, 200), tol, a.precond)
+        linear = LinearSolve(a.transforms, max(a.iters, 200), tol, a.precond)
         return dataclasses.replace(state, linear=linear)
 
     def _rho(self, k: int):
@@ -366,11 +373,17 @@ class ADMMBlock(ProximalBlock):
         return {"x": self._solve(t, s)[0]}
 
     def iterate(self, t, s: State) -> dict:
-        x, e, rho, scale = self._solve(t, s)
-        G, alpha = s.linear.G, self.value(self.alpha)
-        made = []
+        x, e, rho, scale, fields = self._solve(t, s)
+        G, alpha = s.linear.transforms, self.value(self.alpha)
+        made, after = [], []
         for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
-            image = x if g is None else t.apply(g, x)
+            if type(g) is Strained:
+                # The field again, now behind the image and the other way.
+                v = self._move(t, g, x, fields[len(after)], z, u, scale, True)
+                after.append(v)
+                image = t.lift(g, x, v)
+            else:
+                image = x if g is None else t.apply(g, x)
             if isinstance(alpha, float):
                 old = [(1.0 - alpha, z)]
             else:  # the gradient of alpha is one array then, image - z
@@ -378,24 +391,36 @@ class ADMMBlock(ProximalBlock):
             w = t.sum((alpha, image), *old, (scale, u))
             made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
         z, u = zip(*made, strict=True) if made else ((), ())
-        return {"x": x, "z": z, "u": u, "e": e, "rho": rho}
+        made = {"x": x, "z": z, "u": u, "e": e, "rho": rho}
+        return made | {"fields": tuple(after)} if after else made
 
     def _solve(self, t, s: State):
-        """The image, what is left of its equation, ``rho``, and what the duals
-        are multiplied by."""
-        G, rho = s.linear.G, self._rho(s.k)
+        """The image, what is left of its equation, ``rho``, what the duals are
+        multiplied by, and the fields."""
+        G, rho = s.linear.transforms, self._rho(s.k)
         # The duals carry 1 / rho.
         same = not self.rho.dim() or s.rho is None
         before = rho if same else s.rho
         scale = 1.0 if same else before / rho
-        rhs = []
+        rhs, fields = [], []
         for g, z, u in zip(G, s.z, s.u, strict=True):
             if g is None:
                 rhs += [(rho, z), ((-1.0, before), u)]
+            elif type(g) is Strained:
+                v = self._move(t, g, s.x, s.fields[len(fields)], z, u, scale, False)
+                fields.append(v)
+                rest = t.sum((1.0, z), (-scale, u), (-1.0, t.lift(g, None, v)))
+                rhs.append((rho, t.drop(g, rest)))
             else:
                 rhs.append((rho, t.apply(g.H, t.sum((1.0, z), (-scale, u)))))
         if s.e is None:
             x, e = t.solve(t.sum((1.0, s.b), *rhs), rho, s.linear, s.x), None
         else:
             x, e = t.resume(s.b, rhs, rho, s.linear, s.x, s.e)
-        return x, e, rho, scale
+        return x, e, rho, scale, fields
+
+    @staticmethod
+    def _move(t, g: Strained, x, v, z, u, scale, back: bool):
+        """``Strained.move``: a field nearer to its best place for an image."""
+        rest = t.sum((1.0, z), (-scale, u), (-1.0, t.lift(g, x, v)))
+        return t.sum((1.0, v), (1.0, t.sweep(g, t.drop(g, rest, True), back)))

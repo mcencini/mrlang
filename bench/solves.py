@@ -37,6 +37,12 @@ CASES = {
     "tv": lambda A, b, n: mr.admm(
         A.N, b, mr.priors.TotalVariation(tuple(range(b.dim())), 1e-3), iters=n
     ),
+    "tgv": lambda A, b, n: mr.admm(
+        A.N,
+        b,
+        mr.priors.TotalGeneralizedVariation(tuple(range(b.dim())), 1e-3),
+        iters=n,
+    ),
     "l1": lambda A, b, n: mr.admm(A.N, b, mr.priors.L1(1e-3), iters=n),
     "wavelet": lambda A, b, n: mr.fista(
         A.N, b, mr.priors.Wavelet(tuple(range(b.dim())), 1e-3), step=0.5, iters=n

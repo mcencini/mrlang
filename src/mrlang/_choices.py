@@ -95,15 +95,15 @@ MACHINES: dict[str, Machine] = {
 #: point of a transform, a page costs what it was found to.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
-        "memory": 0.868,
-        "cache": 5.24,
-        "library": 6.3,
-        "apart": 0.152,
-        "lines": 2.98,
-        "launch": 0.796,
-        "products": 129.0,
-        "fast": 37.5,
-        "crossing": 0.998,
+        "memory": 0.877,
+        "cache": 18.3,
+        "library": 6.57,
+        "apart": 0.157,
+        "lines": 3.09,
+        "launch": 0.68,
+        "products": 132.0,
+        "fast": 41.6,
+        "crossing": 1.02,
     },
     "cpu": {
         "moving": 0.571,

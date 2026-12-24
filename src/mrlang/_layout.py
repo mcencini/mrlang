@@ -22,7 +22,8 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _runtime, _stream
+from . import _apply, _cost, _lattice, _runtime, _stream
+from ._field import Strained
 from ._linop import (
     FFT,
     Coils,
@@ -31,10 +32,14 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    RealPart,
     Scattered,
     _Adjoint,
+    _product,
+    _real_parts,
     adjoint_pair,
 )
+from ._shape import Reshape
 
 
 class Order:
@@ -58,6 +63,8 @@ class Order:
         v = self.back(v)
         if G is None:
             return v
+        if type(G) is Strained:
+            return v[G.order(there, self.order)]
         at = [there.axes.index(self.order.index(a)) for a in G.axes]
         return v[at]
 
@@ -107,6 +114,10 @@ def plan(
         return None  # a card's kernels take flat images one launch each: not yet
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
+    inner, real = _constrained(normal)
+    if any(_lattice.stand_in(op, device) is not op for op in (normal, inner)):
+        return None  # short transforms: the maps are read as they lie
+    normal = inner
     found = _flat(normal)
     if found is None:
         return None
@@ -119,7 +130,7 @@ def plan(
         return None
     for p in priors:  # finite differences and what works on the image itself
         G = p.transform(tuple(shape))
-        if G is not None and type(G) is not Gradient:
+        if G is not None and type(G) not in (Gradient, Strained):
             return None
     # The maps in the new order are a second copy of them, read once a product;
     # or they stay as they are and a few places at a time are gathered, once
@@ -130,10 +141,57 @@ def plan(
     if scattered is None:
         budget = _stream.budget(device)
         scattered = _cost.scattered(count, copy, budget, inside)
-    made = make(scattered)
+        if real is not None and scattered:  # their phase goes into a copy
+            if 2 * copy > budget:
+                return None
+            scattered = False
+    if real is not None and scattered:
+        return None
+    made = make(scattered, None if real is None else real.scale)
     if made is None or not _runtime.line_kernel(made, device):
         return None
+    if real is not None:
+        made = _real_around(made, device)
     return Order(order, made), priors
+
+
+def _constrained(normal: LinearOperator):
+    """What is inside a constraint to real images (``mr.RealImage``), and its
+    ``RealPart``; ``normal`` itself and None where there is none."""
+    factors = normal._factors()
+    ends = 0, len(factors)
+    while ends[1] - ends[0] > 2:
+        first, last = factors[ends[0]], factors[ends[1] - 1]
+        if type(first) is Reshape and type(last) is Reshape:
+            ends = ends[0] + 1, ends[1] - 1
+        elif _real_parts(first, last) and last.count == last.ishape[0]:
+            real, ends = last, (ends[0] + 1, ends[1] - 1)
+            break
+        else:
+            return normal, None
+    else:
+        return normal, None
+    inner = factors[ends[0] : ends[1]]
+    while len(inner) > 2 and type(inner[0]) is Reshape and type(inner[-1]) is Reshape:
+        inner = inner[1:-1]
+    if len(inner) < 2 or inner[-1].ishape != normal.ishape:
+        return normal, None
+    return _product(inner), real
+
+
+def _real_around(made, device) -> LinearOperator:
+    """``made`` on real images.  Dropping the imaginary part is a pass on either
+    side, not a part of the kernel."""
+    R = RealPart(made.ishape, made.ishape[0])
+    whole = R @ made @ R
+    steps = [_apply._plan(op, device).steps for op in (R, made, R)]
+    plans = whole._kept.setdefault("plans", {}).setdefault(torch.complex64, {})
+    plans[device] = _apply.Plan(
+        [s for part in steps for s in part],
+        fused=False,
+        note="the image is real: its imaginary part is dropped around the kernel",
+    )
+    return whole
 
 
 def _same(weights: torch.Tensor, axis: int) -> bool:
@@ -212,7 +270,9 @@ def _flat(normal: LinearOperator):
     kept = [a for a in range(3) if a != axis]
     order = (lead + axis, *range(lead), *(lead + a for a in kept))
 
-    def make(scattered: bool = False):
+    def make(scattered: bool = False, phase: torch.Tensor | None = None):
+        """``phase``: of the image, one volume for all coefficients; it goes
+        into the copy of the maps."""
         image = tuple(C.ishape[a] for a in order)
         full = (C.oshape[0], *image)
         maps = C.weights  # (coils, [1 or coefficients,] z, y, x)[, 2 for pairs]
@@ -221,6 +281,9 @@ def _flat(normal: LinearOperator):
         axes = (0, *(1 + a for a in order), *([rank + 1] if C.pairs else []))
         maps = maps.permute(axes)
         flat = FFT(full, axes=(-2, -1), centred=F.centered)
+        if phase is not None:
+            phase = phase.reshape(C.ishape[lead:]).permute(axis, *kept)
+            maps = _times(maps, phase, C.pairs)
         D = _Placed(maps if scattered else maps.contiguous(), image, C.pairs)
         if lead:
             K = Mix(weights[0][1], full, axis=2, packed=True)
@@ -240,6 +303,18 @@ def _flat(normal: LinearOperator):
         return made
 
     return order, (C.oshape[0], C.ishape[0] if lead else 1), make
+
+
+def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool) -> torch.Tensor:
+    """Coil maps, as they are stored, times one volume, in a copy.  Maps in half
+    precision are rounded once more, by as much as when they were stored."""
+    out = torch.empty(maps.shape, dtype=maps.dtype)
+    for one, into in zip(maps, out, strict=True):  # a coil at a time
+        if pairs:
+            one = torch.view_as_complex(one.float().contiguous())
+        one = one * phase.reshape(one.shape)
+        into.copy_(torch.view_as_real(one) if pairs else one)
+    return out
 
 
 class _Placed(Coils):
