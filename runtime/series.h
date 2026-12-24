@@ -1,0 +1,95 @@
+// The derivative of a signal model seen by coils whose maps are unknowns too,
+// some images of a series at a time: the bodies shared by the host and the card.
+//
+//   images:  u[c, t] = S[c] sum_m w[t, m] z[m] + s[t] z[maps + c]
+//   gather:  z[m] += sum_t conj(w[t, m]) sum_c conj(S[c]) u[c, t]
+//            z[maps + c] += sum_t conj(s[t]) u[c, t]
+//
+// What BART's moba and nlinv apply around the encoding of every image (src/noir/
+// model.c, src/moba/moba.c, by a chain of generic operators), in one pass over
+// the voxels.  w is real in half precision, as the solvers keep it where a
+// signal is real, or complex.
+
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+#include "common/complex.h"
+
+namespace mrlang_series {
+
+using mrlang::Complex;
+using mrlang::conj;
+using mrlang::cx;
+
+struct Problem {
+  const cx *S;   // (coils, voxels)
+  const cx *s;   // (frames, voxels)
+  const void *w; // (frames, maps, voxels)
+  double factor; // of what is gathered
+  int64_t maps, coils, frames, voxels;
+  int32_t real, gather; // whether w is bfloat16, and the direction
+};
+
+struct Half { // bfloat16
+  uint16_t bits;
+};
+
+MRLANG_HD float value(Half h) {
+  const uint32_t bits = uint32_t(h.bits) << 16;
+  float f;
+#ifdef __CUDACC__
+  memcpy(&f, &bits, 4);
+#else
+  std::memcpy(&f, &bits, 4);
+#endif
+  return f;
+}
+MRLANG_HD cx value(cx a) { return a; }
+MRLANG_HD float conj(float a) { return a; }
+
+MRLANG_HD void add(cx &a, cx b) {
+  a.x += b.x;
+  a.y += b.y;
+}
+
+/// N voxels from v on of one image of every coil (n of them where fewer are
+/// left).  A card's thread takes one; the host as many as stay in its cache.
+template <int N, class W>
+MRLANG_HD void images(const Problem &p, const cx *z, cx *u, int64_t t, int64_t v, int n) {
+  const W *w = static_cast<const W *>(p.w) + t * p.maps * p.voxels + v;
+  const cx *s = p.s + t * p.voxels + v;
+  cx image[N] = {};
+  for (int64_t m = 0; m < p.maps; ++m, w += p.voxels)
+    for (int i = 0; i < n; ++i)
+      add(image[i], value(w[i]) * z[m * p.voxels + v + i]);
+  for (int64_t c = 0; c < p.coils; ++c) {
+    const cx *S = p.S + c * p.voxels + v, *k = z + (p.maps + c) * p.voxels + v;
+    cx *to = u + (c * p.frames + t) * p.voxels + v;
+    for (int i = 0; i < n; ++i)
+      to[i] = S[i] * image[i] + s[i] * k[i];
+  }
+}
+
+template <int N, class W>
+MRLANG_HD void gather(const Problem &p, const cx *u, cx *z, int64_t t, int64_t v, int n) {
+  const W *w = static_cast<const W *>(p.w) + t * p.maps * p.voxels + v;
+  const cx *s = p.s + t * p.voxels + v;
+  const float factor = float(p.factor);
+  cx image[N] = {};
+  for (int64_t c = 0; c < p.coils; ++c) {
+    const cx *S = p.S + c * p.voxels + v, *from = u + (c * p.frames + t) * p.voxels + v;
+    cx *k = z + (p.maps + c) * p.voxels + v;
+    for (int i = 0; i < n; ++i) {
+      const cx r = factor * from[i];
+      add(image[i], conj(S[i]) * r);
+      add(k[i], conj(s[i]) * r);
+    }
+  }
+  for (int64_t m = 0; m < p.maps; ++m, w += p.voxels)
+    for (int i = 0; i < n; ++i)
+      add(z[m * p.voxels + v + i], conj(value(w[i])) * image[i]);
+}
+
+} // namespace mrlang_series

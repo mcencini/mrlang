@@ -199,6 +199,9 @@ class Program:
         if isinstance(op, _Block) and op.iaxis is None and op.oaxis is None:
             self._sum(op, x, y)
             return
+        if hasattr(op, "_as_steps") and self.pool.dtype == torch.complex64:
+            op._as_steps(self, x, y)  # it knows its own
+            return
         split = _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:
             self._host(
@@ -285,10 +288,23 @@ class Program:
             if alone and getattr(step.fn, "fused", False) and _ENDS:
                 self.ends = Ends()
             return
+        self.call(ctypes.cast(step.fn, ctypes.c_void_p), words, slot, x, y, keep=step)
+
+    def call(self, fn, words: list[int], slot: int, x: int, y: int, keep=None) -> None:
+        """A function called as compiled kernels are: ``words``, of which the
+        first two and the two at ``slot`` are filled in with ``x`` and ``y``."""
         packed = (ctypes.c_int64 * len(words))(*words)
-        self._kept += [packed, step]
-        fn = ctypes.cast(step.fn, ctypes.c_void_p)
+        self._kept += [packed, fn, keep]
         self.steps.append(Step(fn, packed, 0.0, 0, KERNEL, len(words), slot, x, y, 0))
+
+    def clear(self, x: int, y: int, shape) -> None:
+        """Zeros in ``y``; ``x`` is any array of finite numbers."""
+        self._combine(SCALE, 0.0, x, y, shape)
+
+    def host(self, run: Callable, x: int, y: int, why: str, op) -> None:
+        """``run(given, out)`` between arrays laid out as those of ``op``."""
+        self.direct.add(len(self.steps))
+        self._host(run, x, y, why, op)
 
     def _through(self, op: LinearOperator, x: int, y: int, why: str) -> None:
         """A kernel the host starts, writing where the loop wants its result:

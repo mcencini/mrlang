@@ -20,6 +20,7 @@ import torch
 from . import _native, _stream
 from ._algebra import Identity
 from ._autograd import tracked
+from ._joint import FrameByFrame
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
 from ._precond import around
@@ -351,10 +352,11 @@ class _Problem:
     small matrices (``_Reduced``)."""
 
     def __init__(self, F: NonlinearOperator, y: torch.Tensor) -> None:
-        self.E, self.inner = None, F
+        self.E, self.inner, self.y, self._b = None, F, y, None
+        self.framed = None
         if _Reduced.serves(F, y):
             self.inner = _Reduced(F, y)
-            self.b = torch.zeros(
+            self._b = torch.zeros(
                 self.inner.oshape, dtype=torch.complex64, device=y.device
             )
             return
@@ -362,7 +364,27 @@ class _Problem:
             self.E = F.stages[-1].op
             rest = F.stages[:-1]
             self.inner = rest[0] if len(rest) == 1 else _Chain(rest)
-        self.b = self.E.H(y) if self.E is not None else y
+            if FrameByFrame.serves(self.inner, self.E, y) and not tracked(y):
+                self.framed = FrameByFrame(self.inner, self.E, y)
+        if self.framed is None:
+            _ = self.b  # now, where a derivative by the data is recorded
+
+    @property
+    def b(self) -> torch.Tensor:
+        """The data, or the images ``E^H y`` of them."""
+        if self._b is None:
+            self._b = self.y if self.E is None else self.E.H(self.y)
+        return self._b
+
+    def step(self, x: torch.Tensor, whole: bool = False):
+        """``J^H (y - F(x))``, ``J^H J`` and ``J``.  A series with an encoding
+        per image is taken an image at a time, and ``J`` is then None, unless
+        the ``whole`` of it is asked for."""
+        done = None if whole or self.framed is None else self.framed.step(x)
+        if done is not None:
+            return *done, None
+        _, Ns, J = self.at(x)
+        return J.H(self.b - Ns), self.normal(J), J
 
     def at(self, x: torch.Tensor):
         """The signal (or its images), what the encoding's normal operator
@@ -530,8 +552,7 @@ class IRGNMBlock(torch.nn.Module):
     def forward(self, state: IRGNMBlock.State) -> IRGNMBlock.State:
         x, xref, problem = state.x.detach(), state.xref, state.problem
         alpha = self.weight(state.k)
-        _, Ns, J = problem.at(x)
-        gradient, normal = J.H(problem.b - Ns), problem.normal(J)
+        gradient, normal, J = problem.step(x, self.precond is not None)
         # On the device only for a derivative: a number costs no transfer.
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
         if self.prior is not None:

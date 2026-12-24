@@ -483,6 +483,11 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
     return _module("sampled", kind, [ctypes.c_void_p])
 
 
+def series_library(kind: str) -> ctypes.CDLL | None:
+    """A model's derivative seen by unknown coils (runtime/series.h)."""
+    return _module("series", kind, [ctypes.c_void_p] * 5)
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])

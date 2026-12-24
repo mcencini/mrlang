@@ -7,7 +7,12 @@ bSSFP train of 1000 pulses with a slice profile, one golden-angle spoke after
 each, 3 virtual coils.  R1, M0, R2 and the coil maps together, wavelets on the
 normalized maps, 15 Newton steps of which the first 4 go half way.  All data
 are simulated by BART's own commands, by its ODE solver on 31 slice positions
-and with noise; both programs reconstruct with 21.  One program per run::
+and with noise; both programs reconstruct with 21.
+
+mrlang solves BART's problem: all 1000 images, each with its own spoke.  With a
+number of ``coefficients`` it solves another one, in which the images are
+combinations of that many: a choice of the user's, not made anywhere else.
+One program per run::
 
     python bench_bart_bloch.py FOLDER prepare
     python bench_bart_bloch.py FOLDER bart [cpu|cuda]
@@ -22,7 +27,7 @@ import sys
 import time
 
 import torch
-from bench_bart_t1 import bart, read, scales
+from bench_bart_t1 import bart, called, read, scales
 
 # ``func/opts.sh``
 SIDE, PULSES, COILS = 192, 1000, 3
@@ -120,19 +125,23 @@ def load(device: str):
     return y.contiguous().to(device), k.contiguous().to(device)
 
 
-def run_mrlang(device: str, size: int) -> None:
+def run_mrlang(device: str, size: int | None) -> None:
     import mrlang as mr
 
     P = mr.priors
     y, k = load(device)
     data, psf = scales(y, k, (SIDE, SIDE))
     print(f"scales {data:.4f} {psf:.4f}")
-    B = basis(size).to(device)
+    B = None if size is None else basis(size).to(device)
     M = sequence().operator(
         (SIDE, SIDE), "T1", "T2", rates=("T1", "T2"), scale={"T2": T2_SCALE}, basis=B
     )
     G = mr.JointCoils(M, COILS)
-    F = psf**0.5 * (mr.NUFFT(k, G.oshape, basis=B) @ G)
+    if B is None:
+        E = mr.DynamicNUFFT(k, G.oshape)
+    else:
+        E = mr.NUFFT(k, G.oshape, basis=B)
+    F = psf**0.5 * (E @ G)
     y = data / psf**0.5 * y
     maps = P.Successive(
         P.Normalized(P.Wavelet((-2, -1), 1.0, joint_axes=0)),
@@ -151,17 +160,17 @@ def run_mrlang(device: str, size: int) -> None:
     if device == "cuda":
         torch.cuda.synchronize()
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    line = f"mrlang, {device}, {size} coefficients: {time.time() - start:.1f} s, "
+    line = f"mrlang, {device}, {called(size)}: {time.time() - start:.1f} s, "
     line += f"peak {peak:.0f} MiB of RAM"
     if device == "cuda":
         line += f", {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB by PyTorch"
     print(line)
-    torch.save(x.cpu(), f"mrlang_{size}.pt")
+    torch.save(x.cpu(), f"mrlang_{size or 'all'}.pt")
 
 
-def compare(size: int) -> None:
+def compare(size: int | None) -> None:
     rois = read("rois").real.reshape(len(T1), SIDE, SIDE) > 0
-    ours = torch.load(f"mrlang_{size}.pt")
+    ours = torch.load(f"mrlang_{size or 'all'}.pt")
     found = {"mrlang": (1 / ours[0].real, 1 / (T2_SCALE * ours[1].real))}
     if os.path.exists("bart_maps.cfl"):
         maps = read("bart_maps").squeeze()
@@ -187,6 +196,6 @@ if __name__ == "__main__":
     elif what == "bart":
         run_bart(*(more or ["cpu"]))
     elif what == "mrlang":
-        run_mrlang((more or ["cpu"])[0], int((more[1:] or [8])[0]))
+        run_mrlang((more or ["cpu"])[0], int(more[1]) if more[1:] else None)
     else:
-        compare(int((more or [8])[0]))
+        compare(int(more[0]) if more else None)

@@ -784,7 +784,7 @@ class SequenceModel(NonlinearOperator):
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         self._check(x)
         x = x.detach().to(torch.complex64)
-        plain = self._phase is None and not self.tables.phased
+        plain = self._phase is None
         if not 1 <= len(self.shape) <= 3:  # the ranks that have kernels
             plain = False
         if not plain or self._turns or self.storage is None:
@@ -809,7 +809,9 @@ class SequenceModel(NonlinearOperator):
             at = flat[:, part].clone()
             at[-1] = 1.0
             columns = self._simulate(at, True, part, sliced=True)
-            if bool(columns.imag.any()):
+            # The phase of a receiver that alternates is only as exact as pi.
+            size = columns.real.abs().amax((0, 2))
+            if bool((columns.imag.abs().amax((0, 2)) > 2**-20 * size).any()):
                 self._turns = True
                 return self._relinearize(x, None)
             torch.mul(columns[:, -1], amplitude[part], out=y[:, part])

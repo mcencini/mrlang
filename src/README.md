@@ -293,15 +293,25 @@ is a PyTorch module, `mr.IRGNMBlock`, for unrolled networks:
 Sparse maps are BART's `moba`: `prior=` runs FISTA inside each step, from the
 maps of the step before, with the prior weighted by the falling `alpha`, and
 `ridge=` says which unknowns the squared norm holds. `mr.LookLocker(times,
-spatial, basis=B)` is the inversion recovery seen under small flips (R1*, Mss,
-M0; its `T1` method gives the map), and `mr.JointCoils(M, coils)` estimates
-smooth coil maps with any model's parameters. Together, single-shot T1 mapping
-as in BART's `moba -L`:
+spatial)` is the inversion recovery seen under small flips (R1*, Mss, M0; its
+`T1` method gives the map), and `mr.JointCoils(M, coils)` estimates smooth coil
+maps with any model's parameters. Together, single-shot T1 mapping as BART's
+`moba -L` does it, every image with an encoding of its own:
+
+    G = mr.JointCoils(mr.LookLocker(TI, (n, n)), coils)
+    F = mr.DynamicNUFFT(traj, G.oshape) @ G        # traj: (times, spokes, samples, 2)
+    x = mr.irgnm(F, y, G.initial(1.0), prior=prior, ridge=ridge, iters=8)
+    maps, coil_maps = G.split(x)
+
+The steps then take one image at a time (all coils of it), so the images of
+every coil are never held together.
+
+A temporal subspace is another problem, and only ever yours to choose: no
+model, solver or compiled kernel adds one or lowers its rank. To solve in one,
+give the same `basis=B` to the model and to the encoding:
 
     G = mr.JointCoils(mr.LookLocker(TI, (n, n), basis=B), coils)
     F = mr.NUFFT(traj, G.oshape, basis=B) @ G
-    x = mr.irgnm(F, y, G.initial(1.0), prior=prior, ridge=ridge, iters=8)
-    maps, coil_maps = G.split(x)
 
 `tests/bench_bart_t1.py` has the prior and the settings, and reconstructs the
 data of BART's workshop with both programs. The same with a simulated train is

@@ -358,7 +358,7 @@ def catalog() -> list[mr.LinearOperator]:
                     C = mr.Coils(c(2, *small), small, storage=maps)
                     ops.append(C.H @ Nb @ C)
                 # Items with a function each, side by side under one coil
-                # loop (mrlang._encodings._items_normal).
+                # loop (mrlang._encodings.items_normal).
                 if not transfer.is_complex() and ndim > 1:
                     Ki = mr.Diagonal(r(2, *small), (2, 2, *small), storage=storage)
                     Ni = phased(Ki, (2, 2, *small), ndim)
@@ -636,6 +636,11 @@ def model_catalog() -> list[mr.LinearOperator]:
         for w in (r(2, 3, *space).to(torch.bfloat16), c(2, 3, *space)):
             J = mr.Joint(w, c(2, *space), c(2, *space))
             ops += [J, J.H, *_an_encoding_each(J, ndim)]
+        # Images with an encoding each, every coil's apart as their maps are
+        # unknowns too (mrlang._joint.FrameByFrame): some at a time on a card.
+        for storage in (None, torch.bfloat16):
+            K = mr.Diagonal(r(2, *space), (2, 2, *space), storage=storage)
+            ops.append(phased(K, (2, 2, *space), ndim))
     # The same for a list of voxels.
     J = mr.Mix(r(2, 3, 2).to(torch.bfloat16), (3, 2), axis=0)
     J = J @ mr.RealPart((3, 2), 2, c(2))

@@ -5,7 +5,12 @@ github.com/mrirecon/bart-workshop: a brain slice, single-shot inversion
 recovery, golden-angle radial, 3 virtual coils, 51 times of 20 spokes; coil
 maps, ``Mss``, ``M0`` and ``R1*`` together, wavelets on the maps, 8 Newton
 steps.  Data: ``IR-FLASH.cfl`` and ``.hdr`` from zenodo.org/records/4060287
-(CC BY 4.0), 67 MB, in the folder given.  One program per run::
+(CC BY 4.0), 67 MB, in the folder given.
+
+mrlang solves BART's problem: all 51 images, each with its own encoding.  With
+a number of ``coefficients`` it solves another one, in which the images are
+combinations of that many: a choice of the user's, not made anywhere else.
+One program per run::
 
     python bench_bart_t1.py FOLDER prepare
     python bench_bart_t1.py FOLDER bart [cpu|cuda]
@@ -129,15 +134,20 @@ def scales(y, k, spatial) -> tuple[float, float]:
     return 5000 / images**0.5, 1000 / (4 * pattern**0.5)
 
 
-def fit(y, k, t, spatial, size: int, **changes) -> torch.Tensor:
+def fit(y, k, t, spatial, size: int | None, **changes) -> torch.Tensor:
+    """The maps, from all the images or from ``size`` coefficients of them."""
     import mrlang as mr
 
     P, coils = mr.priors, y.shape[0]
-    B = curves(t, size).to(y.device)
+    B = None if size is None else curves(t, size).to(y.device)
     M = mr.LookLocker(t.to(y.device), spatial, basis=B)
     G = mr.JointCoils(M, coils)
     data, psf = scales(y, k, spatial)
-    F = psf**0.5 * (mr.NUFFT(k, G.oshape, basis=B) @ G)
+    if B is None:
+        E = mr.DynamicNUFFT(k, G.oshape)
+    else:
+        E = mr.NUFFT(k, G.oshape, basis=B)
+    F = psf**0.5 * (E @ G)
     wavelet = P.Wavelet((-2, -1), 1.0, joint_axes=0)
     maps = P.Successive(wavelet, P.Parts((1, P.RealAbove()), (2, None)))
     return mr.irgnm(
@@ -149,7 +159,11 @@ def fit(y, k, t, spatial, size: int, **changes) -> torch.Tensor:
     )
 
 
-def run_mrlang(device: str, size: int) -> None:
+def called(size: int | None) -> str:
+    return "every image" if size is None else f"{size} coefficients"
+
+
+def run_mrlang(device: str, size: int | None) -> None:
     y, k, t = load(device)
     spatial = (386, 384)  # what BART finds for this trajectory
     for name in ("first", "second") if device == "cuda" else ("only",):
@@ -160,12 +174,12 @@ def run_mrlang(device: str, size: int) -> None:
         if device == "cuda":
             torch.cuda.synchronize()
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-        line = f"mrlang, {device}, {size} coefficients, {name} run: "
+        line = f"mrlang, {device}, {called(size)}, {name} run: "
         line += f"{time.time() - start:.2f} s, peak {peak:.0f} MiB of RAM"
         if device == "cuda":
             line += f", {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB by PyTorch"
         print(line)
-    torch.save(x.cpu(), f"mrlang_{size}.pt")
+    torch.save(x.cpu(), f"mrlang_{size or 'all'}.pt")
 
 
 def t1(R1s, Mss, M0) -> torch.Tensor:
@@ -174,10 +188,10 @@ def t1(R1s, Mss, M0) -> torch.Tensor:
     return torch.where((Mss.abs() < 0.2) | ~T1.isfinite(), 0.0, T1)
 
 
-def compare(size: int) -> None:
+def compare(size: int | None) -> None:
     Mss, M0, R1s = read("bart_maps").squeeze()
     theirs = t1(R1s, Mss, M0)[97:289, 96:288]
-    ours = t1(*torch.load(f"mrlang_{size}.pt")[:3])[97:289, 96:288]
+    ours = t1(*torch.load(f"mrlang_{size or 'all'}.pt")[:3])[97:289, 96:288]
     if float(theirs.std()) < 1e-3:
         raise SystemExit("BART's map is flat: the data were not scaled")
     down, right = torch.meshgrid(*[torch.arange(192.0)] * 2, indexing="ij")
@@ -204,6 +218,6 @@ if __name__ == "__main__":
     elif what == "bart":
         run_bart(device)
     elif what == "mrlang":
-        run_mrlang(device, *(numbers or [6]))
+        run_mrlang(device, *(numbers or [None]))
     else:
-        compare(*(numbers or [6]))
+        compare(*(numbers or [None]))
