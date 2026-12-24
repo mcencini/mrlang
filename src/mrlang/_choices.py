@@ -49,7 +49,7 @@ CHEAP = 0.1
 PATIENCE = 2.0
 #: Counts with every change that makes kernels of the same form faster or
 #: slower: what was timed before it is not looked at again.
-KERNELS = 1
+KERNELS = 2
 
 
 @dataclass(frozen=True)

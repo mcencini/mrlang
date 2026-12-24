@@ -398,57 +398,75 @@ MRLANG_DEVICE Passes passes_of(unsigned log2)
 	return p;
 }
 
-/* An odd factor's transform of the m values `a`, handed to `put(r, value)`.
+/* A stage of an odd factor m, on runs of L = m N values, done directly:
+ * y_r[j] = (sum_s a_s w_m^(r s)) w_L^(r j), m sequences of an m-th of the
+ * run, whose transforms are the frequencies m q + r.
+ *
  * Values t and m - t go in as their sum and difference, and frequencies r
  * and m - r come out of the same two real sums: a quarter of the arithmetic
- * of the plain matrix (as FFTW's dft/generic.c).  `tw[k * step]` is
- * exp(-2 pi i k / m); SIGN -1 is the forward transform.  M is the factor
- * where it is known (the values then stay in registers), 0 where not. */
+ * of the plain matrix (as FFTW's dft/generic.c).  All of them stay in a
+ * thread's registers, whatever m is: the loops over t are written out up to
+ * the largest factor and left at m / 2, so that no register is asked for by
+ * a number known only at run time, which would put the values into the
+ * card's memory.  M is the factor where it is known, 0 where not. */
 template <int M, int SIGN>
 struct odd {
 
-	enum { ROOM = M ? M : MRLANG_LINES_ODD };
+	enum { HALF = (M ? M : MRLANG_LINES_ODD) / 2 };
 
-	template <class Put>
-	MRLANG_DEVICE static void run(cplx (&a)[ROOM], unsigned factor, const cplx* tw, unsigned step, Put put)
+	/* `take(t)` gives value t, `put(r, v)` takes frequency r; `tw[k * step]`
+	 * is exp(-2 pi i k / m).  SIGN -1 is the forward transform. */
+	template <class Take, class Put>
+	MRLANG_DEVICE static void run(unsigned factor, const cplx* tw, unsigned step, Take take, Put put)
 	{
 		const unsigned m = M ? M : factor, h = m / 2;
-		cplx all = a[0];
+		const cplx first = take(0);
+		cplx even[HALF], uneven[HALF], all = first;
 
-		for (unsigned t = 1; t <= h; t++) {
+		MRLANG_UNROLL
+		for (unsigned t = 0; t < HALF; t++) {
 
-			const cplx b = a[t], c = a[m - t];
-			a[t] = cadd(b, c);
-			a[m - t] = csub(b, c);
-			all = cadd(all, a[t]);
+			if (!M && (t >= h))
+				break;
+
+			const cplx b = take(t + 1), c = take(m - 1 - t);
+
+			even[t] = cadd(b, c);
+			uneven[t] = csub(b, c);
+			all = cadd(all, even[t]);
 		}
 
 		put(0, all);
 
 		for (unsigned r = 1; r <= h; r++) {
 
-			cplx even = a[0], uneven = czero();
+			cplx e = first, u = czero();
+			unsigned k = r;
 
-			for (unsigned t = 1, k = r; t <= h; t++) {
+			MRLANG_UNROLL
+			for (unsigned t = 0; t < HALF; t++) {
+
+				if (!M && (t >= h))
+					break;
 
 				const cplx w = tw[k * step];
 
-				even.x += a[t].x * w.x;
-				even.y += a[t].y * w.x;
-				uneven.x += a[m - t].x * w.y;
-				uneven.y += a[m - t].y * w.y;
+				e.x += even[t].x * w.x;
+				e.y += even[t].y * w.x;
+				u.x += uneven[t].x * w.y;
+				u.y += uneven[t].y * w.y;
 
 				k += r;
 				if (k >= m)
 					k -= m;
 			}
 
-			/* even + i uneven, and even - i uneven at m - r */
+			/* e + i u, and e - i u at m - r */
 			cplx one, two;
-			one.x = even.x - uneven.y;
-			one.y = even.y + uneven.x;
-			two.x = even.x + uneven.y;
-			two.y = even.y - uneven.x;
+			one.x = e.x - u.y;
+			one.y = e.y + u.x;
+			two.x = e.x + u.y;
+			two.y = e.y - u.x;
 
 			put(r, (SIGN < 0) ? one : two);
 			put(m - r, (SIGN < 0) ? two : one);
@@ -456,9 +474,6 @@ struct odd {
 	}
 };
 
-/* A stage of an odd factor m, on runs of L = m N values, done directly:
- * y_r[j] = (sum_s a_s w_m^(r s)) w_L^(r j), m sequences of an m-th of the
- * run, whose transforms are the frequencies m q + r. */
 template <int M>
 MRLANG_ONCE void odd_forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned L, unsigned factor, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
@@ -471,12 +486,12 @@ MRLANG_ONCE void odd_forward(cplx* tile, unsigned Q, unsigned T, unsigned P, uns
 
 		const unsigned j = at % N, base = (at / N) * L + j;
 		cplx* p = tile + c;
-		cplx a[odd<M, -1>::ROOM];
 
-		for (unsigned t = 0; t < m; t++)
-			a[t] = (base + t * N < filled) ? p[(size_t)(base + t * N) * Q] : czero();
+		odd<M, -1>::run(m, tw, N * step, [=] (unsigned t) {
 
-		odd<M, -1>::run(a, m, tw, N * step, [=] (unsigned r, cplx v) {
+			return (base + t * N < filled) ? p[(size_t)(base + t * N) * Q] : czero();
+
+		}, [=] (unsigned r, cplx v) {
 
 			p[(size_t)(base + r * N) * Q] = (0 == r) ? v : cmul(v, tw[(r * j) * step]);
 		});
@@ -495,14 +510,14 @@ MRLANG_ONCE void odd_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, uns
 
 		const unsigned j = at % N, base = (at / N) * L + j;
 		cplx* p = tile + c;
-		cplx u[odd<M, 1>::ROOM];
 
-		u[0] = p[(size_t)base * Q];
+		odd<M, 1>::run(m, tw, N * step, [=] (unsigned r) {
 
-		for (unsigned r = 1; r < m; r++)
-			u[r] = cmulc(p[(size_t)(base + r * N) * Q], tw[(r * j) * step]);
+			const cplx v = p[(size_t)(base + r * N) * Q];
 
-		odd<M, 1>::run(u, m, tw, N * step, [=] (unsigned t, cplx v) {
+			return (0 == r) ? v : cmulc(v, tw[(r * j) * step]);
+
+		}, [=] (unsigned t, cplx v) {
 
 			if (base + t * N < wanted)
 				p[(size_t)(base + t * N) * Q] = v;

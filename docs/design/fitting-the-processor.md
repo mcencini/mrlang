@@ -36,9 +36,44 @@ These are counts in the code, not times. No card has run it yet.
   chosen outside the loop over frequencies (`middle_of`), for 2 to 8 of them. As
   an index read inside it, it made the values an array in the card's memory.
 
-What is left of the arrays is the direct transform of an odd factor other than 3
-and 5 (`odd_forward<0>`). Code of its own for 7 and 9 would add a tenth to every
-kernel; whether it is worth it is a question to the card.
+### Fewer trips through shared memory
+
+cuFFTDx does a line of 256 in two steps of 16 values, all held in a thread's
+registers. Ours took 4, 4 and 16, and read even the fixed turns inside a step
+from the table. Now a power of two is split into as few steps of up to 16 values
+as there are (`passes_of` in `transform.h`), a step's own turns are numbers in
+the code, and of the turns between steps only the first, second, fourth and
+eighth power are read. Reads and writes of shared memory for each value, the
+transform alone:
+
+| length | before | after |
+| --- | --- | --- |
+| 128 | 7.6 | 4.4 |
+| 192 | 8.2 | 7.0 |
+| 256 | 8.1 | 4.3 |
+| 384 | 10.3 | 7.0 |
+| 512 | 10.1 | 6.8 |
+
+The frequencies come out in the same order, so nothing around the transform
+changes, and a kernel's code grows by 3 %. Taking the factor 3 together with two
+steps (192 = 12 x 16, two trips and not three) was written and works, but with
+its relatives for 384 and 320 it makes a kernel's code half as large again: not
+in.
+
+### Odd factors
+
+310, 432 and 496 have a factor of 31 or 27. Its stage kept the values in an
+array indexed at run time, which a card puts into its own slow memory. The
+thread that wrote `rigid.cu` found a pass at 496 took 0.96 ms that way and 0.6
+with the values in registers. There every factor is written out by itself, which
+in 700 kernels would be too much code. `odd<0>` writes out the loop over the
+values and leaves it at the factor's half: one piece of code for all, no array.
+
+The kernels are held to 96 registers a thread for it (`MRLANG_REGISTERS`).
+
+Counted again over 24 kernels: reads and writes of arrays and spills 10,751
+before both changes, 1,825 after. What is left is the matrix of nine or more
+coefficients.
 
 ## Which machine
 

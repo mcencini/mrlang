@@ -701,36 +701,47 @@ struct Plain {
 
 #ifdef __CUDACC__
 
+/* The registers a kernel with a transform may take, for each of its threads.
+ * The stage of a factor of 31 would like 127, and a kernel has as many as its
+ * hungriest stage, whichever length it is given.  At 96 five blocks of 128
+ * threads fit a processor, not four, and that stage alone keeps five numbers
+ * in memory (ptxas -v, sm_86). */
+#ifdef __maxnreg__
+#define MRLANG_REGISTERS __maxnreg__(96)
+#else
+#define MRLANG_REGISTERS
+#endif
+
 template <class Op>
-__global__ void strided_kernel(Geom m, Length l, const cplx* table, Op op, int fwd, unsigned T)
+__global__ MRLANG_REGISTERS void strided_kernel(Geom m, Length l, const cplx* table, Op op, int fwd, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	strided_block(m, l, table, op, 0 != fwd, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 template <class Op>
-__global__ void inner_kernel(cplx* B, size_t rows, size_t nx, Length l, Outer outer, const cplx* table, Op op, unsigned T)
+__global__ MRLANG_REGISTERS void inner_kernel(cplx* B, size_t rows, size_t nx, Length l, Outer outer, const cplx* table, Op op, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	inner_block(B, rows, nx, l, outer, table, op, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
 }
 
 template <class Op>
-__global__ void row_kernel(size_t rows, Length l, const cplx* table, Op op, int fwd, unsigned centred, unsigned T)
+__global__ MRLANG_REGISTERS void row_kernel(size_t rows, Length l, const cplx* table, Op op, int fwd, unsigned centred, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	row_block(rows, l, table, op, 0 != fwd, centred, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
 }
 
 template <class Op>
-__global__ void whole_kernel(size_t n, Length l, unsigned centred, const cplx* table, Op op)
+__global__ MRLANG_REGISTERS void whole_kernel(size_t n, Length l, unsigned centred, const cplx* table, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	whole_block(n, l, centred, table, op, reinterpret_cast<cplx*>(smem), threadIdx.x, blockDim.x);
 }
 
 template <class Op>
-__global__ void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, Length l, Outer outer, const cplx* table, Op op)
+__global__ MRLANG_REGISTERS void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, Length l, Outer outer, const cplx* table, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	mixed_block(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
