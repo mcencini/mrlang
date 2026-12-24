@@ -270,6 +270,10 @@ struct Blocks {
  * block to a row (its lines are the coefficients: only threads to choose). */
 enum { PASS_STRIDED = 0, PASS_INNER = 1, PASS_MIXED = 2 };
 
+/* The filling (log2 of the lines a processor has) from which on launches
+ * count as the same. */
+#define MRLANG_LINES_FULL 6
+
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
  * nx; a line's elements are S apart and a block's row (by) is O from the
  * next, in what is read and in what is written; `n_in` elements of a line
@@ -768,10 +772,6 @@ inline unsigned spread(unsigned T, size_t lines, unsigned asked)
  * asked about yet is noted, for the caller to try the ways there are
  * (mrlang_lines_wants, src/mrlang/_choices.py). */
 Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines);
-
-/* The filling (log2 of the lines a processor has) from which on launches
- * count as the same. */
-#define MRLANG_LINES_FULL 6
 
 /* While `on`, every launch is taken for this one (trial.cu). */
 void trial(unsigned kind, unsigned P, unsigned count, unsigned fill, bool on);
