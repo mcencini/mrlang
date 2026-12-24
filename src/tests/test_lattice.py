@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _lattice, _stream
+from mrlang import _coils, _lattice, _linop, _stream
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -229,3 +229,16 @@ def test_beside_a_step_of_its_own_the_encoding_is_still_shortened():
     back = F.H(mask * F(maps * (phase * x.real)))
     want = ((maps * phase).conj() * back).sum(0).real
     assert far(A.N(x.real), want) < 1e-6
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_moved_to_a_card_the_form_stays_the_same(name):
+    """The tables of a normal are shared by both halves, and stay so: the form
+    moved apart had no kernel, and a card silently ran whole transforms."""
+    shape, mask = CASES[name]
+    F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
+    some = _lattice.short_of([mr.Sampling(mask, F.oshape)], F).normal()
+    moved = _lattice._together(some, "cpu", copy=True)
+    assert moved[0] is not some[0]
+    forms = [_linop.form(_linop._Compose(f), device="cuda") for f in (some, moved)]
+    assert forms[0][0] == forms[1][0]
