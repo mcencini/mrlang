@@ -206,3 +206,12 @@ def test_a_solve_takes_the_short_normal(monkeypatch):
     assert far(got, want) < 1e-5
     monkeypatch.setenv("MRLANG_SHORT", "1")
     replaced(A.N)
+
+
+def test_of_two_equal_readings_the_lines_fold_first():
+    """Without partial Fourier every normal is free of transforms, but the
+    way back alone transforms the lines before the partitions fold."""
+    shape = (8, 24, 10)
+    F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
+    on = mr.Sampling(lines(shape, 3, 2, 1), F.oshape)
+    assert _lattice.short_of([on], F).found.p == 3

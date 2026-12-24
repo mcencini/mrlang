@@ -427,7 +427,7 @@ def short_of(patterns: list[LinearOperator], F: FFT) -> _Short | None:
         return None if got is None else _Short(got, F, (None, axes[0]))
     if axes[1] != axes[0] + 1:
         return None
-    best, least = None, math.inf
+    best, least = None, (math.inf,)
     for w, at in ((whole, axes), (whole.T, axes[::-1])):
         got = read(w)
         if got is None:
@@ -437,8 +437,10 @@ def short_of(patterns: list[LinearOperator], F: FFT) -> _Short | None:
             cost = (a + b) / got.fold
         else:
             cost = (1 + a / got.spacing) / got.p
-        if (cost, -got.fold) < (least, 0):
-            best, least = _Short(got, F, at), cost
+        # Of equals the one whose lines, transformed first, are fewer.
+        key = cost, -got.fold, -got.p
+        if key < least:
+            best, least = _Short(got, F, at), key
     return best
 
 
