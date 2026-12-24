@@ -71,11 +71,26 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         def runs():
             x = torch.ones(op.ishape, dtype=dtype, device=device)
 
-            def applied(fn):
+            def applied(fn, op=op, weights=weights):
                 launch = _launch(Plan([Step(op, fn, weights)], True), device, dtype)
                 return lambda: launch.run(x, None)
 
-            return {name: applied(fn) for name, fn in ways.items()}
+            found = {name: applied(fn) for name, fn in ways.items()}
+            calls = _choices.calls(op) if device.type == "cpu" else []
+            if "plain" in ways and sum(n for n, _ in calls) > 1:
+                # As it would run: in slabs of the coils, one after the other.
+                parts = []
+                for n, part in calls:
+                    given = form(part, device=device, dtype=dtype)[1]
+                    parts.append((n, applied(ways["plain"], part, given)))
+
+                def in_slabs():
+                    for n, run in parts:
+                        for _ in range(n):
+                            run()
+
+                found["plain"] = in_slabs
+            return found
 
         # Maps still to be made (``CoilKernels``) are none for a trial.
         later = any(hasattr(w, "make") for w in weights)
