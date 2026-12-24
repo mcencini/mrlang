@@ -488,6 +488,38 @@ emitted from the model's own code; with the solver thread, the updates as
 store functors and the scalars returned by the kernel, so its loops call one
 entry point per iteration.
 
+### The whole solve as one program (Matteo, 2026-12-24)
+
+"The compiler should perform whole program optimization": encoding, signal
+model, sparse solver, proximal step and priors.  The unit is one iteration.
+CPU, 4 cores, nothing of this has run on a card.
+
+Where an iteration spends its time before these rules: the normal operator 72
+to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
+
+1. **One axis order for the whole solve** (`_layout.py`, `_cost.turned`).  A
+   Cartesian pattern that is the same along an axis needs no transform there,
+   and every place along it is a flat problem that fits a core's cache.  The
+   axis goes in front of the image, the maps, the solver's vectors and the
+   axes each prior names (`Prior.moved`); the answer is put back at the end.
+   Taken only where every prior can say what it looks like in the new order,
+   the maps' copy fits the budget and the product's kernel was built.
+2. **Passes put off and run together** (`runtime/cpu/sweep.h`).  Vector
+   updates, shifts, wavelet steps and thresholds between two products go a few
+   places at a time through all of them, along an axis they have apart.  The
+   same bits; 8 % faster to 3 % slower on its own.
+3. **Line kernels called from the C++ loop** (`Step.plain`), not through
+   Python, as the next rule needs.
+4. Next: the product in the same trip, so that the gradient is never an array.
+
+| whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
+|---|---|---|---|
+| FISTA, wavelets, 192^3, 8 coils | 414 | 179 | 655 to 710 |
+| FISTA, wavelets, 256^3, 4 coils | 626 | 294 | 1041 to 1169 |
+| ADMM, total variation, 192^3, 8 coils | 1508 | 647 | 756 to 810 |
+| CG, 192^3, 8 coils | 343 | 98 | 648 to 702 |
+| FISTA, wavelets, 128^3, rank 4, 8 coils | 768 | 306 | 1294 to 476 |
+
 ### Labels beyond Liberman and Poser
 
 Matteo asked whether newer representations than fully connected, shared and

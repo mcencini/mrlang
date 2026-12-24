@@ -54,6 +54,7 @@ class Step(ctypes.Structure):
         ("input", ctypes.c_int32),
         ("output", ctypes.c_int32),
         ("padding", ctypes.c_int32),
+        ("plain", ctypes.c_void_p),
     ]
 
 
@@ -279,6 +280,11 @@ class Program:
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
             return
+        plain = getattr(step.fn, "plain", None)
+        if plain is not None:  # a line kernel of the CPU, and what stands in
+            fn, plain = (ctypes.cast(f, ctypes.c_void_p) for f in (step.fn.line, plain))
+            self.call(fn, words, slot, x, y, keep=step, plain=plain)
+            return
         if not isinstance(step.fn, ctypes._CFuncPtr):
             # A kernel behind a Python wrapper (the line kernels set their
             # stream and hand over to the plain kernel for a length they
@@ -290,12 +296,17 @@ class Program:
             return
         self.call(ctypes.cast(step.fn, ctypes.c_void_p), words, slot, x, y, keep=step)
 
-    def call(self, fn, words: list[int], slot: int, x: int, y: int, keep=None) -> None:
+    def call(
+        self, fn, words: list[int], slot: int, x: int, y: int, keep=None, plain=None
+    ) -> None:
         """A function called as compiled kernels are: ``words``, of which the
-        first two and the two at ``slot`` are filled in with ``x`` and ``y``."""
+        first two and the two at ``slot`` are filled in with ``x`` and ``y``.
+        ``plain`` runs where ``fn`` answers that it does not take the product."""
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, fn, keep]
-        self.steps.append(Step(fn, packed, 0.0, 0, KERNEL, len(words), slot, x, y, 0))
+        self.steps.append(
+            Step(fn, packed, 0.0, 0, KERNEL, len(words), slot, x, y, 0, plain)
+        )
 
     def clear(self, x: int, y: int, shape) -> None:
         """Zeros in ``y``; ``x`` is any array of finite numbers."""
@@ -470,6 +481,8 @@ class ProxStep:
         self.c = c = Prox()
         c.size = math.prod(self.shape)
         c.rank = len(self.shape)
+        if c.rank <= MAX_RANK:
+            c.shape[: c.rank] = self.shape
         kind = type(prior)
         if kind in (P.L1, P.TotalVariation):
             joint = prior.joint_axes if kind is P.L1 else prior._joint(c.rank)

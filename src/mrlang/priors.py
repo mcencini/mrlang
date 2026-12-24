@@ -80,6 +80,29 @@ class Prior:
         and return it."""
         raise NotImplementedError
 
+    #: The attributes that name axes of the image, for ``moved``; None where
+    #: another order of the axes is not the same prior, or is not known to be.
+    _named: tuple[str, ...] | None = None
+
+    def moved(self, order: Sequence[int]) -> Prior | None:
+        """This prior on an image whose axis ``i`` is axis ``order[i]`` of the
+        one it was made for; None where it cannot say.  A solver may keep its
+        arrays in another order than the caller's (``_layout.py``)."""
+        if self._named is None:
+            return None
+        rank = len(order)
+        other = copy.copy(self)
+        for name in self._named:
+            axes = getattr(self, name)
+            if axes is not None:
+                to = tuple(order.index(a % rank) for a in axes)
+                setattr(other, name, to)
+        # What was made for the shape it had; a generator stays the same one.
+        other.__dict__.pop("_gradient", None)
+        if "_transforms" in other.__dict__:
+            other._transforms = {}
+        return other
+
     def _steady(self) -> Prior:
         """This prior without random shifts: the map to differentiate where
         the solution, not one application, is differentiated."""
@@ -103,6 +126,8 @@ class L1(Prior):
     """``weight * ||x||_1``.  Entries along ``joint_axes`` are kept or
     shrunk together, as one 2-norm."""
 
+    _named = ("joint_axes",)
+
     def __init__(
         self, weight: float | torch.Tensor, joint_axes: int | Sequence[int] = ()
     ) -> None:
@@ -118,6 +143,8 @@ class L1(Prior):
 
 class L2(Prior):
     """``weight / 2 * ||x||^2`` (Tikhonov)."""
+
+    _named = ()
 
     def __init__(self, weight: float | torch.Tensor) -> None:
         self.weight = _weight(weight)
@@ -155,6 +182,8 @@ class Wavelet(Prior):
         0.6 % for an image of 16 x 16.  ``"periodic"`` is exact for ``"haar"``,
         ``"dau2"`` and ``"db4"``, and joins opposite edges; sizes must be even.
     """
+
+    _named = ("axes", "joint_axes")
 
     def __init__(
         self,
@@ -218,6 +247,8 @@ class TotalVariation(Prior):
     together.  ``isotropic=False`` shrinks each direction on its own.
     """
 
+    _named = ("axes", "joint_axes")
+
     def __init__(
         self,
         axes: int | Sequence[int],
@@ -278,6 +309,8 @@ class LocallyLowRank(Prior):
     blocks extend over ``joint_axes`` instead: its ``LocallyLowRank(axes=s,
     joint_axes=s)`` is ``LocallyLowRank(s)`` here.
     """
+
+    _named = ("axes", "joint_axes")
 
     def __init__(
         self,
@@ -390,6 +423,12 @@ class Tangent(Prior):
     ) -> None:
         self.point, self.weight, self.joint_axes = point, float(weight), joint_axes
 
+    def moved(self, order):
+        joint = tuple(order.index(a % len(order)) for a in self.joint_axes)
+        if self.point.dim() != len(order):  # of a split behind a transform
+            return None
+        return Tangent(self.point.permute(order).contiguous(), self.weight, joint)
+
     def prox(self, v, step):
         """(1 - c) v + c p <p, v> / |p|^2 where |p| exceeds the threshold t,
         with c = t / |p|, and zero elsewhere."""
@@ -408,6 +447,8 @@ class Tangent(Prior):
 class NonNegative(Prior):
     """The real and the imaginary part are each at least zero."""
 
+    _named = ()
+
     def prox(self, v, step):
         parts = torch.view_as_real(v) if v.is_complex() else v
         if recorded(v):
@@ -424,6 +465,8 @@ class NonNegative(Prior):
 
 class RealAbove(Prior):
     """Real numbers, none below ``minimum``: a rate, in a complex unknown."""
+
+    _named = ()
 
     def __init__(self, minimum: float = 0.0) -> None:
         self.minimum = float(minimum)
@@ -453,6 +496,10 @@ class Successive(Prior):
     def _steady(self) -> Prior:
         return Successive(*(p._steady() for p in self.priors))
 
+    def moved(self, order):
+        other = [p.moved(order) for p in self.priors]
+        return None if any(p is None for p in other) else Successive(*other)
+
     def prox(self, v, step):
         for p in self.priors:
             v = p.prox(v, step)
@@ -474,6 +521,11 @@ class Normalized(Prior):
 
     def _steady(self) -> Prior:
         return Normalized(self.prior._steady(), self.axes)
+
+    def moved(self, order):
+        inside = self.prior.moved(order)
+        axes = tuple(order.index(a % len(order)) for a in self.axes)
+        return None if inside is None else Normalized(inside, axes)
 
     def _norm(self, v):
         # Not vector_norm, which adds up one by one on the CPU: 2 % off for the
@@ -548,6 +600,8 @@ class Box(Prior):
 class Ball(Prior):
     """Magnitudes of at most ``radius``; with ``joint_axes``, the 2-norm along
     them (the peak of an RF pulse, per channel or over the channels)."""
+
+    _named = ("joint_axes",)
 
     def __init__(
         self, radius: float | torch.Tensor, joint_axes: int | Sequence[int] = ()

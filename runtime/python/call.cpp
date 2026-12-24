@@ -62,7 +62,7 @@ public:
 /// What is asked of tensors, by name; made once.
 struct Names {
   PyObject *data_ptr, *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype,
-      *shape, *stride, *level;
+      *shape, *stride, *level, *plain, *fused;
 } names;
 
 /// Objects of PyTorch, handed over by `setup`.
@@ -72,6 +72,7 @@ struct Torch {
   PyObject *grad_enabled = nullptr; // torch.is_grad_enabled
   PyObject *transforms = nullptr;   // the innermost torch.func transform, or None
   PyObject *forward = nullptr;      // torch.autograd.forward_ad: its level
+  PyObject *counts = nullptr;       // _runtime.LINE_CALLS, a dict
 } torch;
 
 /// A new reference to None.  Py_RETURN_NONE does not count one with the headers
@@ -98,15 +99,20 @@ constexpr int MAX_ARGS = 160;
 
 template <std::size_t> using Word = int64_t;
 
-template <std::size_t... I> void call(void *fn, const int64_t *a, std::index_sequence<I...>) {
+/// Line kernels answer with a number (`answers`), other kernels with nothing.
+template <std::size_t... I>
+int call(void *fn, const int64_t *a, bool answers, std::index_sequence<I...>) {
+  if (answers)
+    return reinterpret_cast<int (*)(Word<I>...)>(fn)(a[I]...);
   reinterpret_cast<void (*)(Word<I>...)>(fn)(a[I]...);
+  return 0;
 }
 
-template <std::size_t N> void callN(void *fn, const int64_t *a) {
-  call(fn, a, std::make_index_sequence<N>{});
+template <std::size_t N> int callN(void *fn, const int64_t *a, bool answers) {
+  return call(fn, a, answers, std::make_index_sequence<N>{});
 }
 
-using Caller = void (*)(void *, const int64_t *);
+using Caller = int (*)(void *, const int64_t *, bool);
 
 template <std::size_t... N> Caller caller(std::size_t count, std::index_sequence<N...>) {
   static const Caller table[] = {callN<N>...};
@@ -120,13 +126,19 @@ struct Stage {
   std::vector<int64_t> args; // the first memref is the input's
   std::size_t output;        // where the output's memref starts
   Ref shape;                 // of the output
+  void *plain;               // null, or `fn` is a line kernel of the CPU and
+                             // this one runs what it answers 1 or 4 to
 
-  void operator()(int64_t in, int64_t out) const {
+  /// 0, or the answer of a line kernel.
+  int operator()(int64_t in, int64_t out) const {
     int64_t a[MAX_ARGS]; // a copy, as other threads may be in here
     std::copy(args.begin(), args.end(), a);
     a[0] = a[1] = in;
     a[output] = a[output + 1] = out;
-    how(fn, a);
+    const int answer = how(fn, a, plain != nullptr);
+    if (answer == 1 || answer == 4)
+      how(plain, a, false);
+    return answer;
   }
 };
 
@@ -137,6 +149,21 @@ struct Plan {
   void (*clear)() = nullptr; // a card's error state
   const char *(*error)() = nullptr;
   Ref current; // torch.cuda.current_device
+
+  /// One more product of a line kernel, or of the kernel that stands in for it
+  /// (_runtime.LINE_CALLS); an error for any other answer.
+  static bool count(int answer) {
+    const bool other = answer == 1 || answer == 4;
+    if (answer && !other) {
+      PyErr_Format(PyExc_RuntimeError, "mrlang line kernel failed with code %d", answer);
+      return false;
+    }
+    PyObject *name = other ? names.plain : names.fused;
+    Ref was(PyObject_GetItem(torch.counts, name));
+    const long n = was ? PyLong_AsLong(was.get()) : -1;
+    Ref now(n < 0 ? nullptr : PyLong_FromLong(n + 1));
+    return now && PyObject_SetItem(torch.counts, name, now.get()) == 0;
+  }
 
   /// Every kernel in turn.  `out` is where the last one writes, or null.
   /// Kernels run on PyTorch's own stream, in order, so an intermediate array
@@ -161,9 +188,12 @@ struct Plan {
       const int64_t to = y ? address(y.get(), failed) : 0;
       if (!y || failed)
         return nullptr;
+      int answer;
       Py_BEGIN_ALLOW_THREADS;
-      s(from, to);
+      answer = s(from, to);
       Py_END_ALLOW_THREADS;
+      if (s.plain && !count(answer))
+        return nullptr;
       at = std::move(y);
       from = to;
     }
@@ -439,7 +469,7 @@ PyObject *kernel(PyObject *, PyObject *const *args, Py_ssize_t count) {
   Py_BEGIN_ALLOW_THREADS;
   if (at[1])
     reinterpret_cast<void (*)()>(at[1])();
-  how(at[0], words.a);
+  how(at[0], words.a, false);
   Py_END_ALLOW_THREADS;
   const char *said = at[2] ? reinterpret_cast<const char *(*)()>(at[2])() : nullptr;
   if (said && *said) {
@@ -470,7 +500,8 @@ PyObject *attempt(const Plan &plan, PyObject *x) {
   return plan.run(x, nullptr);
 }
 
-/// (function, arguments, where the output's begin, the output's shape)
+/// (function, arguments, where the output's begin, the output's shape, the
+/// function that stands in for a line kernel or 0)
 bool add_stage(Plan &plan, Tuple item) {
   void *fn = item.at<Address>(0).at;
   if (PyErr_Occurred())
@@ -484,6 +515,9 @@ bool add_stage(Plan &plan, Tuple item) {
   const auto shape = item.at<Tuple>(3);
   if (PyErr_Occurred())
     return false;
+  void *plain = item.at<Address>(4).at;
+  if (PyErr_Occurred())
+    return false;
   const Py_ssize_t count = words.size();
   if (count > MAX_ARGS || output < 2 || output + 2 > count) {
     PyErr_Format(PyExc_ValueError, "a kernel of %zd arguments, the output's from %zd on", count,
@@ -494,7 +528,8 @@ bool add_stage(Plan &plan, Tuple item) {
           caller(std::size_t(count), std::make_index_sequence<MAX_ARGS + 1>{}),
           {},
           std::size_t(output),
-          Ref::borrowed(shape.items)};
+          Ref::borrowed(shape.items),
+          plain};
   for (Py_ssize_t i = 0; i < count; ++i) {
     s.args.push_back(words.at<int64_t>(i));
     if (PyErr_Occurred())
@@ -573,19 +608,20 @@ PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Launch), 0, Py_TPFLAGS_D
                            launch_slots};
 
 PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObject *transforms,
-                PyObject *forward) {
+                PyObject *forward, PyObject *counts) {
   const std::pair<PyObject **, PyObject *> all[] = {{&torch.tensor, tensor},
                                                     {&torch.empty, empty},
                                                     {&torch.grad_enabled, grad_enabled},
                                                     {&torch.transforms, transforms},
-                                                    {&torch.forward, forward}};
+                                                    {&torch.forward, forward},
+                                                    {&torch.counts, counts}};
   for (const auto &[to, given] : all)
     Ref old(std::exchange(*to, Ref::borrowed(given).release()));
   return none();
 }
 
 PyMethodDef functions[] = {
-    python<setup>("setup", "setup(Tensor, empty, is_grad_enabled, transform, forward_ad)"),
+    python<setup>("setup", "setup(Tensor, empty, is_grad_enabled, transform, forward_ad, counts)"),
     python<function>("function", "function(name, address): a function of a loaded library"),
     {"kernel", method(kernel), METH_FASTCALL,
      "kernel(address, clear, error, ...): a compiled kernel with these tensors and integers"},
@@ -609,7 +645,8 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
       {&names.is_conj, "is_conj"},       {&names.is_neg, "is_neg"},
       {&names.get_device, "get_device"}, {&names.requires_grad, "requires_grad"},
       {&names.dtype, "dtype"},           {&names.shape, "shape"},
-      {&names.stride, "stride"},         {&names.level, "_current_level"}};
+      {&names.stride, "stride"},         {&names.level, "_current_level"},
+      {&names.plain, "plain"},           {&names.fused, "fused"}};
   for (const auto &[to, name] : all)
     if (!(*to = PyUnicode_InternFromString(name)))
       return nullptr;

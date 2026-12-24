@@ -595,9 +595,10 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
         if fused is not None:
             return fused
     # On the CPU the same generated kernels run as panels of lines
-    # (lines_cpu_*.so), for the zero-filled convolution only: measured
-    # faster there in 3-D, slower for a product at the image's own size.
-    if kind == "cpu" and not double and "{corner}" in text:
+    # (lines_cpu_*.so): the zero-filled convolution, and flat images at their
+    # own size, a plane to a core.  For a volume at its own size they are
+    # slower, and are not in the library (tools/build_lines.py, `host`).
+    if kind == "cpu" and not double and "mri.fft" in text:
         fused = _panel_kernel(text, fn)
         if fused is not None:
             return fused
@@ -644,6 +645,9 @@ def _panel_kernel(text: str, plain):
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
 
     run.fused = True
+    if isinstance(plain, ctypes._CFuncPtr):
+        # Both have an address: a solver's loop calls them without Python.
+        run.line, run.plain = fused, plain
     return run
 
 

@@ -140,10 +140,17 @@ def test_the_plan_is_stated_and_is_what_runs():
     x, _, maps, mask = problem((4, 64, 48), "cpu")
     A = sense(maps, mask)
     assert "1 fused kernel" in A.N.plan()
+    from mrlang import _runtime
+
+    lines = dict(_runtime.LINE_CALLS)
     before = mr.counters()
     A.N(x)
     after = mr.counters()
-    assert after["fft_calls"] - before["fft_calls"] == 2
+    # One product: of the line kernel, which has its own passes, or of the
+    # plain kernel with a transform there and one back.
+    calls = after["fft_calls"] - before["fft_calls"]
+    fused = _runtime.LINE_CALLS["fused"] - lines["fused"]
+    assert (fused, calls) in ((1, 0), (0, 2))
     assert (
         after["fft_unfolded"] == before["fft_unfolded"]
     )  # even sizes: centering folded

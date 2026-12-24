@@ -27,6 +27,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import torch
+
 COMPLEX = 8  # bytes of a complex64 value
 REAL = 4
 
@@ -387,3 +389,29 @@ def smallest_hidden(
         key=lambda c: c
         * hidden(function_bytes // c, compute_seconds / c, bandwidth)[1],
     )
+
+
+#: The most a volume between the passes of a flat image may hold for a thread
+#: to keep it to itself (MRLANG_LINES_OWN in lines.cuh).
+OWN = 5 * 512 * 1024
+
+
+def turned(
+    places: int, plane: tuple[int, ...], coils: int, count: int, applications: int
+) -> bool:
+    """Whether a solve gains from having ``places`` flat problems in front
+    of a volume (``_layout.py``): the planes of all its coefficients fit the
+    cache of a core, there is work for every core, and the applications make up
+    for turning the maps over once and the image there and back.
+
+    Measured on 4 cores, for a voxel of a coil: one application takes 6 ns as
+    a volume and 2 as planes (192^3 with 8 coils; 7 and 2.2 at 256^3 with 4),
+    and turning a volume over 4 to 5.
+    """
+    threads = torch.get_num_threads()
+    if min(plane) < 2 or COMPLEX * math.prod(plane) * count > OWN:
+        return False
+    if threads > 1 and 3 * places < 2 * threads * -(-places // threads):
+        return False
+    each, gain = 5.0, 4.0
+    return applications * gain * coils * count > each * (coils + 3 * count)

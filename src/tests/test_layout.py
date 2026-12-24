@@ -1,0 +1,154 @@
+"""One order of the axes for a whole solve (mrlang/_layout.py): the same
+answer as with the arrays left as they are, whatever the solver and prior."""
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _cost, _layout, _runtime
+
+P = mr.priors
+CPU = torch.device("cpu")
+
+
+def _problem(rank=0, axis=2, storage=None, whole=False, shape=(16, 18, 20)):
+    """A volume with a pattern alike along ``axis`` (given in full if
+    ``whole``), and with ``rank`` a basis over 5 frames."""
+    g = torch.Generator().manual_seed(3)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    size = [n if a != axis else 1 for a, n in enumerate(shape)]
+    frames = (5,) if rank else ()
+    mask = (torch.rand(*frames, *size, generator=g) < 0.6).float()
+    if whole:
+        mask = mask.expand(*frames, *shape).contiguous()
+    basis = None
+    if rank:
+        basis = torch.linalg.qr(torch.randn(5, rank, generator=g))[0].T.contiguous()
+    E = mr.Sense(maps, mask=mask, basis=basis, storage=storage)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    return E, E.H(E(x))
+
+
+def _both(monkeypatch, run):
+    """``run()`` with the axes left alone and in the solve's own order."""
+    plans, plan = [], _layout.plan
+
+    def seen(*args):
+        plans.append(plan(*args))
+        return plans[-1]
+
+    monkeypatch.setattr(_layout, "plan", seen)
+    monkeypatch.setattr(_cost, "turned", lambda *a: False)
+    left = run()
+    assert not any(plans)
+    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    turned = run()
+    assert any(plans)
+    return left, turned
+
+
+def _close(a, b, limit=2e-5):
+    assert a.shape == b.shape
+    assert (a - b).norm() / a.norm() < limit
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("whole", [False, True])
+def test_the_normal_operator_is_the_same_in_the_other_order(axis, rank, storage, whole):
+    E, b = _problem(rank, axis, storage, whole)
+    order, (coils, count), make = _layout._flat(E.N)
+    assert coils == 3 and count == max(rank, 1)
+    lead = int(rank > 0)
+    assert order[0] == lead + axis
+    laid = _layout.Order(order, make())
+    if not _runtime.line_kernel(laid.normal, CPU):
+        pytest.skip("no CPU line kernels")
+    x = laid.there(b)
+    assert x.shape[0] == b.shape[lead + axis]
+    assert torch.equal(laid.back(x), b)
+    before = _runtime.LINE_CALLS["fused"]
+    _close(E.N(b), laid.back(laid.normal(x)), 1e-6)
+    assert _runtime.LINE_CALLS["fused"] > before
+
+
+def test_a_pattern_that_varies_along_every_axis_stays():
+    maps = torch.randn(3, 16, 18, 20, dtype=torch.complex64)
+    E = mr.Sense(maps, mask=(torch.rand(16, 18, 20) < 0.5).float())
+    assert _layout._flat(E.N) is None
+
+
+PRIORS = {
+    "l1": lambda j: P.L1(0.05, joint_axes=j),
+    "wavelet": lambda j: P.Wavelet((-3, -2, -1), 0.05, joint_axes=j),
+    "planes": lambda j: P.Wavelet((-1, -2), 0.05, joint_axes=j),
+    "low rank": lambda j: P.LocallyLowRank((-3, -2, -1), 0.02, block=2),
+    "in turn": lambda j: P.Successive(P.L1(0.05), P.NonNegative()),
+}
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("name", PRIORS)
+def test_fista_in_another_order_of_the_axes(name, rank, monkeypatch):
+    E, b = _problem(rank)
+    joint = (0,) if rank else ()
+    seen = []
+
+    def run():
+        prior = PRIORS[name](joint)  # with its random shifts from the start
+        watch = lambda i, x: seen.append(x.clone())  # noqa: E731
+        with torch.no_grad():
+            return mr.fista(E.N, b, prior, iters=6, step=0.2, monitor=watch)
+
+    left, turned = _both(monkeypatch, run)
+    _close(left, turned)
+    for a, c in zip(seen[:6], seen[6:], strict=True):
+        _close(a, c)
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_admm_in_another_order_of_the_axes(rank, monkeypatch):
+    E, b = _problem(rank)
+    joint = (0,) if rank else ()
+
+    def run():
+        priors = [
+            P.TotalVariation((-3, -2, -1), 0.05, joint_axes=joint),
+            P.Wavelet((-2, -1), 0.02, joint_axes=joint),
+        ]
+        with torch.no_grad():
+            return mr.admm(E.N, b, priors, iters=5, cg_iters=4, x0=0.5 * b)
+
+    _close(*_both(monkeypatch, run))
+
+
+def test_cg_in_another_order_of_the_axes(monkeypatch):
+    E, b = _problem()
+    with torch.no_grad():
+        _close(*_both(monkeypatch, lambda: mr.cg(E.N, b, lam=0.1, iters=12)))
+
+
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+def test_gradients_in_another_order_of_the_axes(solver, monkeypatch):
+    E, b = _problem()
+
+    def run():
+        data = b.clone().requires_grad_()
+        weight = torch.tensor(0.05, requires_grad=True)
+        if solver == "fista":
+            x = mr.fista(E.N, data, P.L1(weight), iters=40, step=0.2)
+        else:
+            tv = P.TotalVariation((-3, -1), weight)
+            x = mr.admm(E.N, data, tv, iters=20, rho=1.0)
+        x.abs().square().sum().backward()
+        return torch.cat([data.grad.flatten(), weight.grad.reshape(1).to(b.dtype)])
+
+    _close(*_both(monkeypatch, run), 1e-3)
+
+
+def test_a_prior_that_cannot_say_leaves_the_axes_alone(monkeypatch):
+    E, b = _problem()
+    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    plan = _layout.plan
+    assert plan(E.N, [lambda v, step: v], b, None, 50) is None
+    assert plan(E.N, [P.Box(-1.0, 1.0)], b, None, 50) is None

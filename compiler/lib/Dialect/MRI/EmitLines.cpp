@@ -1445,6 +1445,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tOuter outer = { { r.len[0], r.len[1] }, " << d - 1 << ", "
        << (centred ? 1 : 0) << ", " << (d == 3 ? "r.z0 * r.P[1]" : "0") << " };\n";
     std::string last = "r.len[" + std::to_string(d - 1) + "]";
+    // What the middle is told beside the run: how far apart a matrix's
+    // entries lie.
+    const std::string entry = !rows              ? ""
+                              : at >= 0          ? ", r.kept"
+                              : (inside || pair) ? ", r.entry"
+                                                 : ", W";
     if (rows)
       os << "\treturn pass_mixed(r.buf[" << inner << "], lines, " << nx
          << ", r.count, r.apart, " << last << ", outer, Mid{ r, "
@@ -1610,7 +1616,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                 "_0;\n\t\t\tr.coil = (const cplx*)a" + m + " + o" + m + " + c * t" + m +
                 "_0;\n\t\t\tr.own = (r.maps + c) * V;\n";
     }
-    // One coil of one item, from the first pass to the last.
+    // One coil of one item, from the first pass to the last.  A flat image
+    // that is not zero-filled is one call of the host's library each way.
+    const bool flats = d == 2;
+    if (flats)
+      os << "\tbool flat = false; /* a thread has the plane to itself */\n\n\t(void)flat;\n\n";
     os << "\tauto one = [&](Run r, cplx* dst, cplx* first, cplx* second, size_t f, size_t c) {\n\n"
        << "\t\tbool ok = true;\n\n\t\t(void)f;\n\t\t(void)c;\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
@@ -1631,6 +1641,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // place of five.
     const bool planes = d == 3;
     if (!oneBlock) {
+      if (flats)
+        os << "#ifdef MRLANG_LINES_LIBRARY\n\t\t\tif (flat)\n"
+           << "\t\t\t\tok = flat_in(In{ r, nullptr }, first + b * A, r.n);\n\t\t\telse\n#endif\n";
       os << "\t\t\tok = in0(r, s);\n";
     }
     os << "\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
@@ -1678,7 +1691,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\t\t\t\t\tok = until(4) || out1(r, s);\n\t\t\t\t}\n\t\t\t}\n\n"
          << "\t\t\tr.z0 = 0;\n\t\t\tr.zs = zs;\n#endif\n";
     else if (!oneBlock)
-      os << "\t\t\tbefore_middle(s);\n\t\t\tok = mid(r, s);\n\n"
+      os << "\t\t\tbefore_middle(s);\n"
+         << (flats ? "#ifdef MRLANG_LINES_LIBRARY\n\t\t\tif (flat)\n"
+                     "\t\t\t\tmiddle_plane(Mid{ r" + entry + " }, first, A, (unsigned)count, 0, r.len[0], r.P[1], " +
+                         std::string(centred ? "1" : "0") + ");\n\t\t\telse\n#endif\n"
+                   : std::string())
+         << "\t\t\tok = mid(r, s);\n\n"
          << "\t\t\tif (ok && (f + 1 == items) && (c + 1 == coils))\n\t\t\t\tafter_middle(s);\n";
     else
       os << "\t\t\tbefore_middle(s);\n";
@@ -1703,7 +1721,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (oneBlock)
       os << "whole(r, s);\n";
     else
-      os << (planes ? "(until(5) || out0(r, s));\n" : "out0(r, s);\n");
+      os << (planes  ? "(until(5) || out0(r, s));\n"
+             : flats ? "false;\n#ifdef MRLANG_LINES_LIBRARY\n\t\t\tif (flat)\n"
+                       "\t\t\t\tok = flat_out(Out{ r, nullptr }, first + b * A, r.n);\n\t\t\telse\n#endif\n"
+                       "\t\t\tok = out0(r, s);\n"
+                     : "out0(r, s);\n");
     os << "\t\t}\n\n\t\treturn ok;\n\t};\n\n\tbool ok = true;\n\n";
     // Flat images on the host: a thread takes whole ones.  Items that go to
     // places of their own by the item; otherwise by the coil and the item,
@@ -1713,17 +1735,21 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       const bool apart = items && !model && !spread;
       const std::string out = model ? (joint ? "V * (r.maps + coils)" : "V * r.maps")
                                     : spread ? std::string("V") : std::string("V * count * items");
-      os << "#ifdef MRLANG_LINES_LIBRARY\n";
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "\tconst bool same = (r.n[0] == r.P[0]) && (r.n[1] == r.P[1]);\n\n";
       if (apart)
-        os << "\tif (side_by_side(items, A * count))\n"
+        os << "\tif (side_by_side(items, A * count, same)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items, A * count, dst, 0, false, [&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\tbool ok = true;\n\n\t\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
-           << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\n";
+           << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\t}\n\n";
       if (coils || !apart)
-        os << "\tif (side_by_side(items * coils, A * count) && (" << out << " <= 4 * A * count))\n"
+        os << "\tif (side_by_side(items * coils, A * count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items * coils, A * count, dst, " << out << ", true, "
            << "[&](size_t i, cplx* to, cplx* at) {\n\n"
-           << "\t\t\treturn one(r, to, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n";
+           << "\t\t\treturn one(r, to, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n\t}\n";
+      // The plain kernel is the faster one for a plane no core can hold.
+      if (!model)
+        os << "\n\tif (same)\n\t\treturn 1;\n";
       os << "#endif\n\n";
     }
     os << "\tfor (size_t f = 0; ok && (f < items); f++)\n"

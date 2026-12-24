@@ -70,6 +70,19 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     return units
 
 
+def host_units(work: pathlib.Path) -> list[pathlib.Path]:
+    """What the CPU library holds: the zero-filled forms, and those of flat
+    images, which a thread takes whole (lines.cuh, `planes_apart`)."""
+    units = []
+    for unit in emitted(work):
+        corner = "{corner}" in unit.with_suffix(".mlir").read_text()
+        if corner or "flat = same" in unit.read_text():
+            units.append(unit)
+        else:
+            unit.unlink()
+    return units
+
+
 #: What the CPU line kernels call in the runtime library.
 RUNTIME_CALLS = ("mrlang_cpu_fft_strided_f32", "mrlang_parallel_for")
 
@@ -106,7 +119,7 @@ def host(
     lines = ROOT / "runtime" / "cuda" / "lines"
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
-        units = sorted(given.glob("*.cu")) if given else emitted(work, "corner")
+        units = sorted(given.glob("*.cu")) if given else host_units(work)
         if not units:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
@@ -192,8 +205,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.emit:
         args.emit.mkdir(parents=True, exist_ok=True)
-        only = "corner" if args.host else ""
-        found = emitted(args.emit.resolve(), only)
+        found = (host_units if args.host else emitted)(args.emit.resolve())
         print(f"{len(found)} kernels written to {args.emit}")
         return
     out = args.out or ROOT / "src" / "mrlang" / "_kernels"

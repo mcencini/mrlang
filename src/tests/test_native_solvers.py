@@ -699,9 +699,11 @@ def test_solvers_reach_the_coil_maps_and_the_trajectory(device, solver, name):
     assert abs((g.conj() * d).sum().real - want) < 2e-2 * abs(want)
 
 
-def test_a_kernel_started_from_python_writes_into_the_loops_array():
-    """The 3-D convolution in panels has no address a C++ loop could call; it
-    runs as a step of the host, without an array of its own or a copy."""
+@pytest.mark.parametrize("direct", [True, False])
+def test_a_kernel_started_from_python_writes_into_the_loops_array(direct):
+    """The 3-D convolution in panels is called from the loop on the CPU, with
+    the plain kernel behind it.  A card's line kernels have no address a loop
+    could call: such a step of the host has no array of its own and no copy."""
     from mrlang import _apply, _runtime
 
     if _runtime.cpu_lines() is None:
@@ -720,12 +722,18 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array():
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_apply, "_run", watched)
+        if not direct:
+            patch.setattr(
+                _native.Program,
+                "_kernel",
+                lambda self, s, x, y: self._through(s.op, x, y, "as on a card"),
+            )
         x = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_native, "library", lambda *_: None)
         want = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     assert rel(x, want) < 1e-4
-    assert seen and all(seen)
+    assert bool(seen) != direct and all(seen)
 
 
 @pytest.mark.parametrize("device", DEVICES)
