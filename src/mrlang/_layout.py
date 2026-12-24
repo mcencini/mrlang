@@ -32,6 +32,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    Pad,
     RealPart,
     Scattered,
     _Adjoint,
@@ -120,7 +121,7 @@ def plan(
         return None  # short transforms: the maps are read as they lie
     normal = inner
     found = _flat(normal)
-    if found is None or found.kernels is not None:
+    if found is None or found.kernels is not None or found.corner is not None:
         return None  # kernels: made for a few places at a time (_places.py)
     order, coils, count = found.order, found.coils, found.count
     shape = [b.shape[a] for a in order]
@@ -230,12 +231,18 @@ def _same(weights: torch.Tensor, axis: int) -> bool:
 
 def _flat(normal: LinearOperator):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
-    pattern or a matrix across coefficients, is alike along one transformed
-    axis, as a ``Flat``; None where it is not one."""
+    pattern or a matrix across coefficients, is alike along one axis, as a
+    ``Flat``; None where it is not one.  The transform may be zero-filled along
+    the other axes, and leave out the first: a stack of stars."""
     factors = normal._factors()
     if len(factors) < 5:
         return None
-    C, F = factors[-1], factors[-2]
+    C, fill, F = factors[-1], None, factors[-2]
+    if type(F) is Pad and len(factors) > 6:
+        fill, F = F, factors[-3]
+        if not adjoint_pair(factors[1], fill):
+            return None
+        factors = [factors[0], *factors[2:-2], C]
     kernels = type(C) is _coils.CoilKernels
     if (
         not (kernels or type(C) is Coils)
@@ -249,9 +256,22 @@ def _flat(normal: LinearOperator):
         return None
     rank = len(C.ishape)
     lead = rank - 3
-    # coils, maybe coefficients, and a volume transformed along its three axes
-    if lead not in (0, 1) or F.axes != tuple(range(lead + 1, lead + 4)):
+    # coils, maybe coefficients, and a volume transformed along its three axes,
+    # or along the last two for every place of the first
+    if lead not in (0, 1):
         return None
+    if F.axes == tuple(range(lead + 2, lead + 4)):
+        apart = (0,)
+        if not kernels and C._ones and not lead:
+            return None  # frames that share their maps
+    elif F.axes == tuple(range(lead + 1, lead + 4)):
+        apart = (2, 1, 0)  # the last axis first: a readout
+    else:
+        return None
+    if fill is not None:
+        sizes = zip(fill.ishape[-3:], fill.oshape[-3:], strict=True)
+        same = [a == b for a, b in sizes]
+        apart = tuple(a for a in apart if same[a])
     between = factors[2:-2]
     if any(getattr(f, "_live", None) is not None for f in between):
         return None
@@ -288,8 +308,7 @@ def _flat(normal: LinearOperator):
             )
         return weights
 
-    # The last axis first: a readout.
-    for axis in (2, 1, 0):
+    for axis in apart:
         weights = middle(axis)
         if weights is not None:
             break
@@ -321,7 +340,8 @@ def _flat(normal: LinearOperator):
                 return None
             between = between.real
         between = between.contiguous()
-    return Flat(C.oshape[0], order, maps, C.pairs, between, F.centered, C.ishape)
+    how = (F.centered, None if fill is None else fill.corner)
+    return Flat(C.oshape[0], order, maps, C.pairs, between, how, C.ishape)
 
 
 class Flat:
@@ -329,9 +349,12 @@ class Flat:
     image's plane, read where they lie, and what is alike at every place.  Maps
     kept as k-space kernels stay the ``CoilKernels`` they are."""
 
-    def __init__(self, coils, order, maps, pairs, between, centred, shape) -> None:
+    def __init__(self, coils, order, maps, pairs, between, how, shape) -> None:
         self.order, self.maps, self.pairs = order, maps, pairs
-        self.between, self.centred, self.shape = between, centred, shape
+        self.between, self.shape = between, shape
+        #: Whether the transform is centred; and whether the zeros follow the
+        #: image, or lie around it, where it is zero-filled (else None).
+        self.centred, self.corner = how
         self.image = tuple(shape[a] for a in order)
         self.lead = len(shape) - 3
         self.coils, self.count = coils, self.image[1] if self.lead else 1
@@ -369,13 +392,17 @@ class Flat:
         """The operator on as many places as ``maps`` has."""
         image = (maps.shape[1], *self.image[1:])
         full = (self.coils, *image)
-        flat = FFT(full, axes=(-2, -1), centred=self.centred)
         D = _Placed(maps, image, self.pairs)
+        wide = (*full[:-2], *between.shape[-2:])
+        flat = FFT(wide, axes=(-2, -1), centred=self.centred)
         if self.lead:
-            K = Mix(between, full, axis=2, packed=True)
+            K = Mix(between, wide, axis=2, packed=True)
         else:
-            K = Diagonal(between, full)
-        return D.H @ flat.H @ K @ flat @ D
+            K = Diagonal(between, wide)
+        if self.corner is None:
+            return D.H @ flat.H @ K @ flat @ D
+        Z = Pad(full, wide, corner=self.corner)
+        return D.H @ Z.H @ flat.H @ K @ flat @ Z @ D
 
 
 def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool) -> torch.Tensor:
