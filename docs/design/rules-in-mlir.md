@@ -47,11 +47,12 @@ each.
 What it still takes, not measured here:
 
 - The libraries of Ubuntu's MLIR cannot ship: they need glibc 2.38 and
-  libtinfo, the wheels promise glibc 2.28 and nothing else. The packaging jobs
-  have to build MLIR's IR and rewriter themselves on each platform, pinned to 18
-  and without terminal, zlib and zstd support. About 60 files of MLIR and 150 of
-  LLVM's support library are linked from; cached, it is built once.
-- Windows (MinGW) and macOS (cross-built) have not been tried.
+  libtinfo. Those of conda-forge can: `tools/build_rewriter.py` links them into
+  a `rewrite_cpu.so` of 3.1 MB that needs glibc 2.17 and nothing else.
+- Windows and macOS have not been tried; conda-forge has MLIR 18.1.8 for both.
+- An answer is kept by the product's form, so the rules run once for each kind of
+  operator. What is left is Python describing the factors: `mr.Sense(...).N`
+  takes 170 us against 155 before, `A.H @ A` 27 against 20.
 - MLIR's C++ interface changes between releases. This adds no new pin: the
   compiler is held to 18 already.
 

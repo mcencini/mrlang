@@ -1090,7 +1090,8 @@ class _Adjoint(LinearOperator):
 
 
 class _Compose(LinearOperator):
-    def __init__(self, factors: list[LinearOperator]) -> None:
+    def __init__(self, factors: list[LinearOperator], simple: bool = False) -> None:
+        """``simple``: the factors are what the rules leave already."""
         flat: list[LinearOperator] = []
         for f in factors:
             flat.extend(f._factors())
@@ -1099,7 +1100,8 @@ class _Compose(LinearOperator):
                 raise ValueError(
                     f"cannot compose {left!r} with {right!r}: {right.oshape} is not {left.ishape}"  # noqa: E501
                 )
-        flat = _simplified(flat)
+        if not simple:
+            flat = _simplified(flat)
         # A^H A of an operator that has a cheaper normal form (the NUFFT's
         # gridding-free Toeplitz form) is replaced by it, wherever it occurs.
         merged: list[LinearOperator] = []
@@ -1135,7 +1137,8 @@ class _Compose(LinearOperator):
         # ``self.H`` is ``self`` for a normal operator, factor by factor.
         found = rewritten([*self.H._factors(), *self._factors()], normal=True)
         if found is not None:
-            return remember(_simplest(found), "product", [bare(self.H), bare(self)])
+            out = _simplest(_kernels_taken_in(found), simple=True)
+            return remember(out, "product", [bare(self.H), bare(self)])
         kernel = _subspace_kernel(self.factors)
         number, rest = _unscaled(self)
         if rest is not self:
@@ -1238,12 +1241,12 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     return remember(_simplest(factors), "product", list(factors))
 
 
-def _simplest(factors: list[LinearOperator]) -> LinearOperator:
+def _simplest(factors: list[LinearOperator], simple: bool = False) -> LinearOperator:
     """The product as an operator, which is the factor itself when only one
     is left, or zero when one is."""
     from ._algebra import Zero
 
-    out = _Compose(factors)
+    out = _Compose(factors, simple)
     for f in out.factors:
         if isinstance(f, Zero):
             return Zero(out.oshape, out.ishape)

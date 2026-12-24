@@ -52,6 +52,8 @@ def check() -> None:
 
     assert _rules.rules_library() is not None, "no rules module"
     assert _runtime.cpu_lines() is not None, "no CPU line kernels"
+    if sys.platform == "linux":
+        assert _runtime.rewrite_library() is not None, "no library of product rules"
     shape = (10, 12, 14)
     traj = (torch.rand(900, 3, generator=g) - 0.5) * torch.tensor(shape)
     maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
