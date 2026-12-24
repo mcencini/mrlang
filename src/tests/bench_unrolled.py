@@ -3,7 +3,7 @@ PyTorch, of PyTorch with checkpoints set by hand, and of mrlang.
 
     python src/tests/bench_unrolled.py [cpu|cuda] how=plain|steps|careful|mrlang|again
         [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G] [card=8G]
-        [batch=N] [last=0|1] [profile=1]
+        [batch=N] [last=0|1] [profile=1] [blame=1]
         [save=FILE] [like=FILE]
 
 The network is MoDL's: ``iters`` times a linear solve by ``cg`` steps of conjugate
@@ -19,7 +19,8 @@ samples, kept in single precision.
 
 The gradient of a linear solve is that of its steps in PyTorch, and that of the solution
 in mrlang: the two agree where ``cg`` is enough (``save=`` keeps the gradients, and
-``like=`` compares with a file).  ``card=8G`` leaves that much of a card.  One variant a
+``like=`` compares with a file).  ``card=8G`` leaves that much of a card;
+``blame=1`` prints what is on it where that is too little.  One variant a
 process; memory as in ``bench_iteration.py``, above what is held before the step.
 """
 
@@ -146,7 +147,24 @@ def smaller_card() -> list:
     ]
 
 
+def blame(least: float = 64.0) -> None:
+    """The arrays on the card now, in MiB, and the lines of mrlang that made them."""
+    for part in torch.cuda.memory._snapshot()["segments"]:
+        for block in part["blocks"]:
+            size = block["size"] / MIB
+            if size < least:
+                continue
+            frames = [f for f in block.get("frames", ()) if "mrlang/" in f["filename"]]
+            at = " < ".join(
+                f"{f['filename'].rsplit('/', 1)[-1]}:{f['line']} {f['name']}"
+                for f in frames[:6]
+            )
+            print(f"{size:8.0f} {block['state']:<18} {at}")
+
+
 def main() -> None:
+    if "blame" in given:
+        torch.cuda.memory._record_memory_history(context="alloc", stacks="python")
     rest = smaller_card()
     before = (torch.cuda.mem_get_info() if CARD else (0, 0))[0] / MIB
     maps, mask, image = problem()
@@ -160,6 +178,8 @@ def main() -> None:
         @ C
     )
     N, b = A.N, A.N(image)
+    if "blame" in given:
+        print(N.plan(torch.device("cuda", 0)))
     if how in ("mrlang", "again"):
         dtype = {"dtype": torch.bfloat16} if "bf16" in given else {"dtype": None}
         if "batch" in given:
@@ -186,11 +206,16 @@ def main() -> None:
         net.zero_grad(set_to_none=True)
         _, held = meter.cut()
         start = time.perf_counter()
-        x = run()
-        loss = (x - image).abs().square().sum()
-        middle = time.perf_counter()
-        kept = meter.now()
-        loss.backward()
+        try:
+            x = run()
+            loss = (x - image).abs().square().sum()
+            middle = time.perf_counter()
+            kept = meter.now()
+            loss.backward()
+        except torch.OutOfMemoryError:
+            if "blame" in given:
+                blame()
+            raise
         if CARD:
             torch.cuda.synchronize()
         end = time.perf_counter()
