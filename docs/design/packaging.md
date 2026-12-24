@@ -85,9 +85,8 @@ macOS by the cross build. The Linux and Windows jobs compile the sources the
 products: MLIR's rewriter without code generation, one library for all
 instruction levels, 3.1 MB. It is linked from conda-forge's static MLIR 18 with
 conda-forge's compiler and sysroot, needs glibc 2.17 and nothing else, and
-exports one function. `rewriter-linux` builds it; on macOS and Windows Python's
-form of the same rules runs until those have a build (conda-forge has MLIR
-18.1.8 for both).
+exports one function. `rewriter-linux` builds it, `rewriter-macos` with Apple's compiler and
+`rewriter-windows` with Visual Studio's, each from the same packages.
 
 ## How cross-building works
 
