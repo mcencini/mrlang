@@ -34,6 +34,13 @@ int64_t rankOut(Value v) {
 bool sameOperator(Value a, Value b) {
   if (a == b)
     return true;
+  auto s = a.getDefiningOp<AdjointOp>(), t = b.getDefiningOp<AdjointOp>();
+  if (s && t)
+    return sameOperator(s.getInput(), t.getInput());
+  auto p = a.getDefiningOp<ComposeOp>(), q = b.getDefiningOp<ComposeOp>();
+  if (p && q)
+    return p.getFactors().size() == q.getFactors().size() &&
+           llvm::all_of_zip(p.getFactors(), q.getFactors(), sameOperator);
   Operation *x = a.getDefiningOp(), *y = b.getDefiningOp();
   return x && y &&
          OperationEquivalence::isEquivalentTo(
@@ -118,6 +125,148 @@ struct CoilEnergy : RunRule {
   }
 };
 
+/// The number an operator is, if it is one.
+std::optional<std::complex<double>> numberOf(Value f) {
+  if (auto scale = f.getDefiningOp<ScaleOp>())
+    return std::complex<double>(scale.getRe().convertToDouble(),
+                                scale.getIm().convertToDouble());
+  return std::nullopt;
+}
+
+/// Whether nothing comes out of this operator.
+bool isZero(Value f) {
+  if (auto product = f.getDefiningOp<ComposeOp>())
+    return llvm::any_of(product.getFactors(), isZero);
+  return f.getDefiningOp<ZeroOp>() || numberOf(f) == 0.0;
+}
+
+/// `A 0 B -> 0`.
+struct ZeroProduct : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!isZero(op))
+      return failure();
+    rewriter.replaceOpWithNewOp<ZeroOp>(op, op.getType());
+    return success();
+  }
+};
+
+/// The terms of a sum with their numbers.
+struct Terms {
+  SmallVector<Value> of;
+  SmallVector<double> re, im;
+
+  void add(std::complex<double> z, Value term) {
+    of.push_back(term);
+    re.push_back(z.real());
+    im.push_back(z.imag());
+  }
+  void replace(SumOp op, bool apart, PatternRewriter &rewriter) const {
+    if (of.empty())
+      rewriter.replaceOpWithNewOp<ZeroOp>(op, op.getType());
+    else
+      rewriter.replaceOpWithNewOp<SumOp>(op, op.getType(), of, re, im, apart);
+  }
+};
+
+/// `a (b A + c B) + d C -> ab A + ac B + d C`, and without the terms that are
+/// zero.  Blocks laid out along an axis take the number of a sum they are alone
+/// in.
+struct OpenSums : OpRewritePattern<SumOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(SumOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getApart())
+      return failure();
+    Terms all;
+    bool changed = false, apart = false;
+    for (auto [term, re, im] :
+         llvm::zip_equal(op.getTerms(), op.getRe(), op.getIm())) {
+      std::complex<double> z(re, im);
+      if (z == 0.0 || isZero(term)) {
+        changed = true;
+        continue;
+      }
+      auto inner = term.getDefiningOp<SumOp>();
+      if (!inner || (inner.getApart() && op.getTerms().size() > 1)) {
+        all.add(z, term);
+        continue;
+      }
+      changed = true;
+      apart = inner.getApart();
+      for (auto [t, a, b] :
+           llvm::zip_equal(inner.getTerms(), inner.getRe(), inner.getIm()))
+        all.add(z * std::complex<double>(a, b), t);
+    }
+    if (!changed)
+      return failure();
+    all.replace(op, apart, rewriter);
+    return success();
+  }
+};
+
+/// `a A + b (c A) -> (a + bc) A`: a term's own number joins the one it has in
+/// the sum, equal terms are one, and what is left with nothing goes.
+struct GatherTerms : OpRewritePattern<SumOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(SumOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getApart())
+      return failure();
+    struct Term {
+      std::complex<double> times;
+      Value of;
+      SmallVector<Value> factors; // none: the identity
+    };
+    SmallVector<Term> known;
+    bool changed = false;
+    for (auto [term, re, im] :
+         llvm::zip_equal(op.getTerms(), op.getRe(), op.getIm())) {
+      std::complex<double> z(re, im);
+      Value of = term;
+      SmallVector<Value> factors{term};
+      if (auto product = term.getDefiningOp<ComposeOp>())
+        factors.assign(product.getFactors().begin(),
+                       product.getFactors().end());
+      if (auto own = numberOf(factors.front())) {
+        factors.erase(factors.begin());
+        if (*own != 1.0 || !factors.empty()) {
+          z *= *own;
+          if (factors.empty())
+            of = rewriter.create<ScaleOp>(term.getLoc(), term.getType(),
+                                          APFloat(1.0), APFloat(0.0));
+          else
+            of = rewriter.create<ComposeOp>(term.getLoc(), term.getType(),
+                                            factors);
+          changed = true;
+        }
+      }
+      auto *at = llvm::find_if(known, [&](Term &have) {
+        return have.factors.size() == factors.size() &&
+               llvm::all_of_zip(have.factors, factors, sameOperator);
+      });
+      if (at == known.end()) {
+        known.push_back({z, of, factors});
+      } else {
+        at->times += z;
+        changed = true;
+      }
+    }
+    Terms all;
+    for (Term &term : known)
+      if (term.times != 0.0)
+        all.add(term.times, term.of);
+    if (!changed && all.of.size() == known.size())
+      return failure();
+    all.replace(op, false, rewriter);
+    return success();
+  }
+};
+
 /// Numbers next to each other are one, and one is none.  A real number goes to
 /// the front of the product.  A complex one stays where it is until it meets
 /// its conjugate or the front: the Jacobian of a model with real parameters
@@ -128,14 +277,8 @@ struct GatherNumbers : OpRewritePattern<ComposeOp> {
   LogicalResult matchAndRewrite(ComposeOp op,
                                 PatternRewriter &rewriter) const override {
     OperandRange factors = op.getFactors();
-    auto number = [](Value f) -> std::optional<std::complex<double>> {
-      if (auto scale = f.getDefiningOp<ScaleOp>())
-        return std::complex<double>(scale.getRe().convertToDouble(),
-                                    scale.getIm().convertToDouble());
-      return std::nullopt;
-    };
     auto written = [&](std::complex<double> z, Type type, Value was) -> Value {
-      if (was && number(was) == z)
+      if (was && numberOf(was) == z)
         return was;
       return rewriter.create<ScaleOp>(op.getLoc(), type, APFloat(z.real()),
                                       APFloat(z.imag()));
@@ -144,13 +287,13 @@ struct GatherNumbers : OpRewritePattern<ComposeOp> {
     SmallVector<Value> all;
     for (unsigned i = 0; i < factors.size(); ++i) {
       Value first = factors[i];
-      std::optional<std::complex<double>> z = number(first);
+      std::optional<std::complex<double>> z = numberOf(first);
       if (!z) {
         all.push_back(first);
         continue;
       }
-      while (i + 1 < factors.size() && number(factors[i + 1]))
-        *z *= *number(factors[++i]);
+      while (i + 1 < factors.size() && numberOf(factors[i + 1]))
+        *z *= *numberOf(factors[++i]);
       if (all.empty() || z->imag() == 0)
         front *= *z;
       else
@@ -316,13 +459,128 @@ struct IntoUnits : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// Terms that are the same product but for some weights: one product with an
+/// axis for the terms, so that coils are looped and grids are held once for
+/// all.  Frames and contrasts are this (bartorch keeps a kernel for each under
+/// one coil loop, `_item_vector`, src/bartorch/linop/_sense.py), and segments
+/// along a readout are, whose sum is `sum_l diag(b_l) E diag(c_l)`
+/// (`_SegmentedSense`, src/bartorch/linop/_mri.py).
+struct SideBySide : OpRewritePattern<BatchOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  /// Weights over the output of the operator, or their adjoint.
+  static MultiplyOp diagonal(Value v) {
+    if (auto adjoint = v.getDefiningOp<AdjointOp>())
+      v = adjoint.getInput();
+    auto weights = v.getDefiningOp<MultiplyOp>();
+    return weights && rankIn(v) == rankOut(v) ? weights : MultiplyOp();
+  }
+  /// Two diagonals whose weights can lie side by side.
+  static bool alike(Value a, Value b) {
+    MultiplyOp x = diagonal(a), y = diagonal(b);
+    return x && y && a.getType() == b.getType() &&
+           bool(a.getDefiningOp<AdjointOp>()) ==
+               bool(b.getDefiningOp<AdjointOp>()) &&
+           x.getPairs() == y.getPairs() &&
+           x.getWeights().getType() == y.getWeights().getType();
+  }
+
+  LogicalResult matchAndRewrite(BatchOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<SmallVector<Value>> terms;
+    for (Value term : op.getTerms()) {
+      auto product = term.getDefiningOp<ComposeOp>();
+      terms.emplace_back(product ? SmallVector<Value>(product.getFactors())
+                                 : SmallVector<Value>{term});
+      if (terms.back().size() != terms.front().size())
+        return failure();
+    }
+    if (terms.empty())
+      return failure();
+    const size_t length = terms.front().size();
+    SmallVector<SmallVector<Value>> each(length);
+    for (size_t p = 0; p < length; ++p) {
+      Value first = terms.front()[p];
+      bool same = true, stacked = true;
+      for (auto &term : terms) {
+        same = same && sameOperator(first, term[p]);
+        stacked = stacked && alike(first, term[p]);
+        each[p].push_back(term[p]);
+      }
+      if (same)
+        each[p].resize(1);
+      else if (!stacked)
+        return failure();
+    }
+    // Weights that all terms end with, a mask, are applied to the sum: they
+    // commute with those of each term.
+    SmallVector<Value> all;
+    if (op.getSum()) {
+      size_t run = 0;
+      while (run < each.size() && diagonal(each[run].front()))
+        ++run;
+      for (size_t p = 0; p < run && run > 1;) {
+        if (each[p].size() > 1) {
+          ++p;
+          continue;
+        }
+        all.push_back(each[p].front());
+        each.erase(each.begin() + p);
+        --run;
+      }
+      if (run == 0)
+        return failure();
+    }
+    if (op.getRepeat() &&
+        (each.size() < 1 + op.getSum() || !diagonal(each.back().front())))
+      return failure();
+    for (size_t p = 0; p < each.size(); ++p) {
+      const bool sums = op.getSum() && p == 0,
+                 repeats = op.getRepeat() && p + 1 == each.size();
+      all.push_back(rewriter.create<EachOp>(each[p].front().getLoc(),
+                                            each[p].front().getType(), each[p],
+                                            repeats, sums));
+    }
+    rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
+    return success();
+  }
+};
+
+/// Weights of each term along the samples, added up after the transform all
+/// terms have: a basis of the transform, a coefficient for each term.
+struct SumIntoSamples : RunRule {
+  SumIntoSamples(MLIRContext *context) : RunRule(context, 2) {}
+  LogicalResult replace(OpBuilder &b, ValueRange run,
+                        SmallVectorImpl<Value> &out) const override {
+    auto sum = run[0].getDefiningOp<EachOp>();
+    auto each = run[1].getDefiningOp<EachOp>();
+    if (!sum || !each || !sum.getSum() || each.getSum() || each.getRepeat() ||
+        each.getOf().size() != 1)
+      return failure();
+    auto nufft = each.getOf().front().getDefiningOp<NufftOp>();
+    if (!nufft || nufft.getBasis())
+      return failure();
+    out.push_back(b.create<NufftOp>(
+        nufft.getLoc(), nufft.getType(), nufft.getSamples(), nufft.getSizes(),
+        nufft.getAxes(), nufft.getParity(), nufft.getPeriodic(),
+        /*basis=*/true, nufft.getCentered()));
+    return success();
+  }
+};
+
 } // namespace
 
 void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   ComposeOp::getCanonicalizationPatterns(patterns, context);
   AdjointOp::getCanonicalizationPatterns(patterns, context);
-  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits>(context);
+  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits, SideBySide,
+               SumIntoSamples, ZeroProduct>(context);
+  populateSumRules(patterns);
+}
+
+void mrlang::mri::populateSumRules(RewritePatternSet &patterns) {
+  patterns.add<OpenSums, GatherTerms>(patterns.getContext());
 }
 
 void mrlang::mri::populateNormalRules(RewritePatternSet &patterns) {

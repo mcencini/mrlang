@@ -8,7 +8,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _nufft
-from mrlang._algebra import _plain, _Scale
+from mrlang._algebra import Zero, _plain, _Scale
 from mrlang._linop import (
     FFT,
     Coils,
@@ -217,3 +217,92 @@ def test_what_stands_around_units_goes_into_each():
     x = cplx(2, *shape)
     y = R(J.H(C.H(F.H(F(C(J(R(x))))))))
     assert rel(N(x), y) < 5e-3
+
+
+def rnd(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+
+def _segments(E, over, L=3, real=False, seed=5):
+    b, c = rnd(L, *over, seed=seed), rnd(L, *E.ishape, seed=seed + 1)
+    return (b.real, c.real) if real else (b, c)
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("whole", [False, True])
+def test_segments_of_a_wave_run_whatever_their_weights_are(real, whole):
+    """Real ones had no kernel for one of the pieces, and did not run."""
+    n, readout = (6, 8), 12
+    psf = torch.polar(torch.ones(6, readout), rnd(6, readout, seed=3).real)
+    E = mr.Wave(rnd(4, *n, seed=1), readout, psf)
+    b, c = _segments(E, (6, readout) if whole else (readout,), real=real)
+    x = rnd(*n, seed=9)
+    want = mr.Segmented(E, b, c, form="chains")
+    for form in ("auto", "basis"):
+        S = mr.Segmented(E, b, c, form=form)
+        assert torch.allclose(S(x), want(x), atol=1e-5)
+        assert torch.allclose(S.N(x), want.N(x), atol=1e-4)
+
+
+def test_segments_share_one_coil_loop_in_a_product_nobody_named():
+    """Transforms with the origin in the corner: no case of their own."""
+    n = (8, 6)
+    F = mr.FFT((4, *n), axes=(1, 2), centred=False)
+    E = mr.Sampling(rnd(*n, seed=2).real.gt(0), (4, *n)) @ F @ mr.Coils(rnd(4, *n), n)
+    b, c = _segments(E, n)
+    one, chains = mr.Segmented(E, b, c), mr.Segmented(E, b, c, form="chains")
+    assert one._name().count("Coils") == 1 and chains._name().count("Coils") == 3
+    x = rnd(*n, seed=9)
+    assert torch.allclose(one(x), chains(x), atol=1e-5)
+    assert torch.allclose(one.N(x), chains.N(x), atol=1e-4)
+
+
+def test_only_terms_that_are_alike_lie_side_by_side():
+    from mrlang._beside import factors_beside
+
+    n = (4, 6)
+    a, b = (mr.Diagonal(rnd(*n, seed=s)) for s in (1, 2))
+    F, G = mr.FFT(n, (0, 1)), mr.FFT(n, (0,))
+    f, d, g = factors_beside([[F.H, a, F], [F.H, b, F]], 2)
+    x = rnd(2, *n, seed=3)
+    want = torch.stack([F.H(d(F(v))) for d, v in zip((a, b), x, strict=True)])
+    assert torch.allclose((f @ d @ g)(x), want, atol=1e-5)
+    assert d.weights.shape == (2, *n)
+    assert factors_beside([[F.H, a, F], [G.H, b, G]], 2) is None
+    assert factors_beside([[F.H, a, F], [b, F]], 2) is None
+
+
+def test_equal_products_are_one_term_of_a_sum():
+    F = mr.FFT((6, 5), (0, 1))
+    D = mr.Diagonal(torch.randn(6, 5, dtype=torch.complex64))
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    both = F @ D + 2 * (mr.FFT((6, 5), (0, 1)) @ D)  # put together twice
+    assert len(both._factors()) == 3
+    assert torch.allclose(both(x), 3 * F(D(x)), atol=1e-5)
+    assert isinstance(both - 3 * (F @ D), Zero)
+
+
+def test_a_sum_of_a_number_and_operators_has_one_identity():
+    D = mr.Diagonal(torch.randn(6, 5))
+    I = mr.Identity((6, 5))  # noqa: E741
+    A = 0.5 * I + (D + 1j * I) - D
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    assert torch.allclose(A(x), (0.5 + 1j) * x)
+    assert len(A._factors()) == 1
+
+
+def test_the_number_of_a_stack_goes_to_its_blocks():
+    D, E = (mr.Diagonal(torch.randn(6, 5)) for _ in range(2))
+    S = mr.stack([D, 2 * E])
+    assert len((2 * S).terms) == 2
+    assert isinstance(0 * S, Zero) and (0 * S).oshape == S.oshape
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    assert torch.allclose((3 * S - S)(x), 2 * S(x), atol=1e-5)
+    assert (3 * S - S).iaxis is None and len((3 * S - S).terms) == 2
+
+
+def test_zero_in_a_product_is_zero():
+    Z = Zero((4,), (6, 5))
+    made = Z @ mr.FFT((6, 5), (0, 1))
+    assert isinstance(made, Zero) and made.oshape == (4,)

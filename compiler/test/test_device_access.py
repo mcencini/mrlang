@@ -1,0 +1,92 @@
+"""What a card's plain kernels are made of: complex numbers read and written
+by one instruction, products joined to the sums they go into."""
+
+import pathlib
+import re
+import subprocess
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).parents[2]
+OPT = ROOT / "build" / "compiler" / "mrlang-opt"
+
+KERNEL = """
+gpu.module @m {
+  llvm.func @k(%x: !llvm.ptr, %y: !llvm.ptr, %i: i64)
+      attributes {gpu.kernel, nvvm.kernel} {
+    %one = llvm.mlir.constant(1 : i32) : i32
+    %own = llvm.alloca %one x !llvm.struct<(f32, f32)> : (i32) -> !llvm.ptr
+    %from = llvm.getelementptr %x[%i]
+      : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.struct<(f32, f32)>
+    %a = llvm.load %from : !llvm.ptr -> !llvm.struct<(f32, f32)>
+    llvm.store %a, %own : !llvm.struct<(f32, f32)>, !llvm.ptr
+    %b = llvm.load %own : !llvm.ptr -> !llvm.struct<(f32, f32)>
+    llvm.store %b, %y : !llvm.struct<(f32, f32)>, !llvm.ptr
+    llvm.return
+  }
+}
+"""
+
+
+def test_only_the_cards_memory_is_read_in_pairs():
+    """The kernel's own stack slots are not aligned for it."""
+    done = subprocess.run(
+        [str(OPT), "--mri-paired-accesses", "-"],
+        input=KERNEL,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    paired = re.findall(
+        r"llvm\.(load|store) .*alignment = 8.*vector<2xf32>", done.stdout
+    )
+    assert paired == ["load", "store"]
+    assert (
+        len(re.findall(r"llvm\.(?:load|store) .*struct<\(f32, f32\)>", done.stdout))
+        == 2
+    )
+
+
+@pytest.fixture(scope="module")
+def ptx(tmp_path_factory):
+    """The text of the kernels of ``A^H M A``, multiplied by coil maps."""
+    sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
+    try:
+        import build_kernels
+        from mrlang import _compile
+    except ImportError as missing:
+        pytest.skip(str(missing))
+    text = next(
+        t
+        for t, even in build_kernels.both_parities(build_kernels.catalog())
+        if even and t.count("mri.fft") >= 2 and "mri.multiply" in t and "bf16" not in t
+    )
+    kept = {}
+
+    def keep(code):
+        for m in _compile._IMAGE.finditer(code):
+            raw = m.group(3).encode("latin-1")
+            kept[len(kept)] = _compile._ESCAPE.sub(
+                lambda e: bytes([int(e.group(1), 16)]), raw
+            ).decode()
+        return code
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(_compile, "_deflate_images", keep)
+    try:
+        _compile._ir(text, True, "cuda", tmp_path_factory.mktemp("ptx"))
+    finally:
+        patch.undo()
+    return "\n".join(kept.values())
+
+
+def test_complex_numbers_move_whole(ptx):
+    assert "ld.global.v2.f32" in ptx and "st.global.v2.f32" in ptx
+    assert "st.global.f32" not in ptx
+
+
+def test_products_join_their_sums(ptx):
+    """``.rn`` on a product or a sum forbids the driver's compiler to."""
+    assert "fma.rn.f32" in ptx
+    assert not re.search(r"\b(mul|add|sub)\.rn\.f32", ptx)

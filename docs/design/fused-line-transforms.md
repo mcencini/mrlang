@@ -222,7 +222,8 @@ threads to a block, lines to a block along outer axes and along the
 innermost one, and `bare`, the passes without their transforms, to time
 loads and stores alone. `tests/bench_lines.py` is the one script for the
 card: correctness, then sets, pairs, octet, lines and bare at 64^3 to 192^3
-with peak memory, and with `--sweep` the block shapes.
+with peak memory, and with `--sweep` the block shapes. Where nothing is set,
+the blocks are found on the card itself (`fitting-the-processor.md`).
 
 For the comparison of the two transforms under one schedule there is a
 second build of the same generated kernels with cuFFTDx inside

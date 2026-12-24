@@ -1333,14 +1333,10 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
 
 def _simplest(factors: list[LinearOperator], simple: bool = False) -> LinearOperator:
     """The product as an operator, which is the factor itself when only one
-    is left, or zero when one is."""
-    from ._algebra import Zero
+    is left."""
     from ._rewrite import into_units
 
     out = _Compose(factors, simple)
-    for f in out.factors:
-        if isinstance(f, Zero):
-            return Zero(out.oshape, out.ishape)
     # What stands on both sides of a sum over units (the NUFFT's Toeplitz form)
     # goes into every term where the rules say so: IntoUnits in NormalRules.cpp.
     fs, closed = out.factors, ()

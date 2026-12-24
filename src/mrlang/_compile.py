@@ -121,7 +121,13 @@ _CUDA = [
         "--convert-cf-to-llvm",
         "--gpu-to-llvm",
         "--reconcile-unrealized-casts",
+        # A complex number is one access to the card's memory, not two.
+        "--mri-paired-accesses",
         "--gpu-module-to-binary=format=assembly",
+        # A product and the sum it goes into are one instruction, as nvcc
+        # writes them.  The back end's own default marks each as rounded by
+        # itself, which the driver's compiler has to respect.
+        "--nvptx-fma-level=1",
     ],
 ]
 
@@ -159,7 +165,8 @@ _EPG_CUDA = [
             "--mri-hoist-allocas",
         ),
     ],
-    _CUDA[1],
+    # The models say themselves where a product joins its sum (LowerEPG.cpp).
+    [p for p in _CUDA[1] if not p.startswith("--nvptx-fma-level")],
 ]
 
 

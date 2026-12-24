@@ -592,7 +592,9 @@ class _Convolution:
                 self.centred = bool(value)
                 self.shared.append(FFT(full, axes=axes, centred=self.centred))
             elif what == FILL:
-                self.shared.append(Pad(self.image, full, corner=bool(value)))
+                pad = Pad(self.image, full, corner=bool(value))
+                pad._alike = Pad, self.image, full, pad.corner
+                self.shared.append(pad)
             else:
                 self.phases.append(value)
 
@@ -604,9 +606,9 @@ class _Convolution:
         if self.centred:
             r -= n // 2
         ramp = torch.polar(torch.ones_like(r), -math.pi * bit * r / n)
-        return _Ramp(
-            ramp.reshape(n, *(1,) * (len(self.spatial) - 1 - axis)), self.image
-        )
+        new = _Ramp(ramp.reshape(n, *(1,) * (len(self.spatial) - 1 - axis)), self.image)
+        new._alike = _Ramp, self.image, axis, bit, self.centred, self.device
+        return new
 
     def right(self, bits) -> tuple[LinearOperator, ...]:
         """The factors applied before the function of the unit ``bits``, which
@@ -2152,6 +2154,7 @@ class _SenseNUFFT(LinearOperator):
 
     _native = True
     _into = True  # writes where it is told to
+    _adds = True  # or adds to what is there
     _label = "cuFINUFFT, coil maps and weights fused"
 
     def __init__(self, nufft: NUFFT, maps: torch.Tensor) -> None:
@@ -2197,7 +2200,8 @@ class _SenseNUFFT(LinearOperator):
             return None
         return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
 
-    def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, into=None, add=False) -> torch.Tensor:
+        """``add``: to what ``into`` holds, which must then be fit to take it."""
         n = self.nufft
         n._take_turn()
         if x.device != n.traj.device or self.maps.device != x.device:
@@ -2208,13 +2212,15 @@ class _SenseNUFFT(LinearOperator):
         fits = into is not None and into.device == x.device
         if fits and into.dtype == torch.complex64 and into.is_contiguous():
             out = into.view(self.oshape)
+        elif add:
+            raise ValueError("coils can only be added to complex64 without gaps")
         else:
             out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
         x = x.contiguous()
         image, samples = (out, x) if self.adjoint else (x, out)
         coils = self.maps.shape[0]
 
-        def run(image, weights, add=False):
+        def run(image, weights, add):
             n._points.run_on_card(
                 self.adjoint,
                 coils,
@@ -2227,7 +2233,7 @@ class _SenseNUFFT(LinearOperator):
             )
 
         if n.basis is None:
-            run(image, n.weights)
+            run(image, n.weights, add)
             return out
         B = n.basis
         frames = (*B.shape[1:], *(1,) * (len(n.samples) - B.dim() + 1))
@@ -2236,7 +2242,7 @@ class _SenseNUFFT(LinearOperator):
             row = row.expand(n.samples) if n.weights is None else row * n.weights
             row = row.to(torch.complex64).contiguous()
             # Every coefficient has an image; the samples are their sum.
-            run(image[a], row, add=not self.adjoint and a > 0)
+            run(image[a], row, add or (a > 0 and not self.adjoint))
         return out
 
     def _name(self) -> str:

@@ -1,0 +1,81 @@
+/* One pass on zeros with given blocks, to be timed: how the threads and the
+ * lines of a block are chosen on the card at hand (support.cu, `found`;
+ * src/mrlang/_choices.py, `blocks`). */
+#include "lines.cuh"
+
+namespace mrlang_lines {
+
+/* The middle of a trial: about what a weight costs. */
+struct Tried {
+
+	const float* w;
+
+	MRLANG_DEVICE cplx mid(size_t g, cplx v) const { return cscale(v, w[g]); }
+
+	template <unsigned R>
+	MRLANG_DEVICE void mixed(size_t g, cplx* v) const
+	{
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < ((0 != R) ? R : 9u); c++)	/* 0: nine at least */
+			v[c] = cscale(v[c], w[g + c]);
+	}
+};
+
+} // namespace mrlang_lines
+
+/* One launch of this kind, on zeros, with the blocks now set for it.  Its
+ * data are the first scratch volume, which holds nothing between kernels
+ * and has the room, as a launch as large has run.  1: no room, 4: the card
+ * refused.  Needs nothing of the caller but the stream. */
+extern "C" int mrlang_lines_try(int kind, int P, int count, int fill)
+{
+	using namespace mrlang_lines;
+
+	Length l;
+
+	if (!length_of((unsigned)P, &l) || (count < 1) || (fill < 0) || (fill > MRLANG_LINES_FULL))
+		return 1;
+
+	/* As many lines as the smallest launch that counts as this one. */
+	size_t rows = ((size_t)processors() << fill) / (size_t)count;
+	rows = (rows + 15) / 16 * 16;
+
+	const size_t size = rows * count * P;
+	cplx* const v = (cplx*)scratch(0, sizeof(cplx) * size);
+	cudaStream_t s = stream();
+
+	if ((nullptr == v) || (cudaSuccess != cudaMemsetAsync(v, 0, sizeof(cplx) * size, s))) {
+
+		cudaGetLastError();
+		return 1;
+	}
+
+	bool ok = false;
+
+	trial((unsigned)kind, (unsigned)P, (unsigned)count, (unsigned)fill, true);
+
+	if (PASS_STRIDED == kind) {
+
+		/* Lines across a volume's first axis, as the first pass has them. */
+		const size_t by = (rows < 256) ? 1 : (rows / 256), nx = rows / by;
+		Geom m = { nx, nx * by, nx, nx * by, nx, (unsigned)P, (unsigned)P, 0, 0, 0 };
+
+		ok = pass(m, l, Plain{ v, v }, s, by, true);
+
+	} else {
+
+		Outer outer;
+		outer.l[0] = outer.l[1] = l;
+		outer.count = 0;
+		outer.centred = 0;
+		outer.first = 0;
+
+		const Tried op = { reinterpret_cast<const float*>(v) };
+
+		ok = (PASS_INNER == kind) ? pass_inner(v, rows, (size_t)P, l, outer, op, s)
+			: pass_mixed(v, rows, (size_t)P, (unsigned)count, rows * P, l, outer, op, s);
+	}
+
+	trial(0, 0, 0, 0, false);
+	return (ok && (cudaSuccess == cudaGetLastError())) ? 0 : 4;
+}

@@ -2,7 +2,9 @@
 //
 // The kernels after bartorch's src/csrc/ops/rows.cu: read_rows, spread_rows,
 // fold_rows and shear_ramp.  What is new is said in ../rigid.h, and:
-// - the transforms are the runtime's (fft.c), whose plans share one work area;
+// - a pass of a shear is one kernel, which reads and writes the volume once: its
+//   transforms are the line kernels' (lines/transform.h).  Only for a length
+//   that these do not take is it the runtime's transform, ramp, and transform;
 // - what is held between two kernels, a few coils' rows, goes to `room`, and
 //   its size says how many coils and partitions are done at a time;
 // - the normal works on coupled partitions in place: no second volume.
@@ -11,24 +13,32 @@
 
 #include <cuda_runtime.h>
 
+#include "../cuda/lines/transform.h"
 #include "../rigid.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 
 using namespace mrlang_rigid;
 
 namespace {
 
 #ifndef MRLANG_CARD_ON_HOST
-constexpr int WIDE = 32; // values of x a warp has, side by side in memory
-constexpr int LANES = 4; // warps a block has
-constexpr int ROWS = 32; // rows that one pass over the coil maps makes
-constexpr int SPAN = 32; // positions of a folded line staged at a time
+constexpr int WIDE = 32;             // values of x a warp has, side by side in memory
+constexpr int LANES = 4;             // warps a block has
+constexpr int ROWS = 32;             // rows that one pass over the coil maps makes
+constexpr int SPAN = 4;              // positions of a folded line staged at a time
+constexpr int SEEN = 64;             // and the most values along y that they are
+constexpr int EACH = 8;              // values along y that a thread has at a time
+constexpr int MOST = 12;             // warps of a block that sums over the coils
+constexpr size_t SHARED = 46 * 1024; // of a block's 48 KiB, for what a kernel stages
 #else
-constexpr int WIDE = 4, LANES = 2, ROWS = 4, SPAN = 4; // a test's lanes are threads
+constexpr int WIDE = 4, LANES = 2, ROWS = 4, SPAN = 2, EACH = 2, MOST = 3,
+              SEEN = 1 << 20; // a test's lanes are threads
+constexpr size_t SHARED = 1024;
 #endif
-constexpr int BLOCK = WIDE * LANES;
+constexpr int BLOCK = WIDE * LANES, PASS = 2 * BLOCK; // threads of a block, of a shear's
 
 // acc += a b, and acc += conj(a) b
 __device__ __forceinline__ void add_times(cx &acc, cx a, cx b) {
@@ -41,172 +51,355 @@ __device__ __forceinline__ void add_conj_times(cx &acc, cx a, cx b) {
 }
 __device__ __forceinline__ void unit(float half_turns, float *im, float *re) {
 #ifdef MRLANG_CARD_ON_HOST
-  *im = std::sin(float(M_PI) * half_turns), *re = std::cos(float(M_PI) * half_turns);
+  *im = float(std::sin(M_PI * half_turns)), *re = float(std::cos(M_PI * half_turns));
 #else
   sincospif(half_turns, im, re);
 #endif
 }
 
-/// Where a thread is: a block has a tile of x, and a unit of work for each of
-/// its `lanes`, or one for all.
+/// Where a thread is: a block has a tile of x and a `unit` of work, a lane its
+/// `own` unit where the lanes of a block have one each.  In 32 bits: dividing 64
+/// takes a card longer than what most of these kernels do.
 struct Place {
   int tx, lane, x;
-  int64_t unit;
-  __device__ Place(int64_t nx, int wide, int lanes) {
-    const int64_t tiles = (nx + wide - 1) / wide, block = blockIdx.x;
+  uint32_t unit, own;
+  __device__ Place(int64_t nx, int wide, int lanes = LANES) {
+    const uint32_t tiles = (uint32_t(nx) + wide - 1) / wide, block = blockIdx.x;
+    unit = block / tiles;
     tx = threadIdx.x % wide, lane = threadIdx.x / wide;
-    x = int(block % tiles) * wide + tx;
-    unit = block / tiles * lanes + (lanes > 1 ? lane : 0);
+    x = int(block - unit * tiles) * wide + tx;
+    own = unit * lanes + lane;
   }
 };
-__host__ unsigned blocks(int64_t nx, int64_t units, int wide = WIDE, int lanes = LANES) {
-  return unsigned((nx + wide - 1) / wide * ((units + lanes - 1) / lanes));
+/// The blocks for `units` of work, `each` of them done by a block.
+__host__ unsigned blocks(int64_t nx, int64_t units, int each = LANES, int wide = WIDE) {
+  return unsigned((nx + wide - 1) / wide * ((units + each - 1) / each));
 }
 
 /// The coils and the partitions (a stretch of `member`) that a kernel works on.
 /// Rows (coil, partition, row, x) are in `room` for the partitions from `base`
-/// on, `held` of them; maps that are kernels for the batch alone.
+/// on, `held` of them; what kernels have on x (coil, partition, ky, x) for the
+/// batch alone, where maps are kernels.
 struct Batch {
   int64_t coil, coils, first, many, base, held;
-  const cx *maps;
+  const cx *lines;
 };
 
-/// The map of the batch's coil c on its partition i, which is z, at y = 0.
-__device__ __forceinline__ const cx *map_of(const Read &p, const Batch &b, int64_t c, int64_t i,
-                                            int64_t z) {
-  return b.maps ? b.maps + (c * b.many + i) * p.ny * p.nx
-                : p.maps + ((b.coil + c) * p.nz + z) * p.ny * p.nx;
-}
-
-/// Kernels to the batch's maps, along x and then along y.
+/// The batch's coil kernels taken onto x: `my` lines of a coil's partition, of
+/// which the kernels below make its map as they need it.
 __global__ void k_onto_x(Read p, Batch b, cx *lines) {
-  const Place at(p.nx, WIDE, LANES);
-  const int64_t k = at.unit % p.my, i = at.unit / p.my % b.many, c = at.unit / (p.my * b.many);
+  const Place at(p.nx, WIDE);
+  const uint32_t my = uint32_t(p.my), many = uint32_t(b.many);
+  const uint32_t k = at.own % my, plane = at.own / my, i = plane % many, c = plane / many;
   if (c >= b.coils || at.x >= p.nx)
     return;
   const cx *of = p.kernels + (((b.coil + c) * p.nz + p.member[b.first + i]) * p.my + k) * p.mx;
   cx v{0, 0};
   for (int m = 0; m < p.mx; ++m)
     add_times(v, of[m], p.onto_x[m * p.nx + at.x]);
-  lines[at.unit * p.nx + at.x] = v;
-}
-__global__ void k_onto_y(Read p, Batch b, const cx *lines, cx *maps) {
-  const Place at(p.nx, WIDE, LANES);
-  const int64_t y = at.unit % p.ny, i = at.unit / p.ny % b.many, c = at.unit / (p.ny * b.many);
-  if (c >= b.coils || at.x >= p.nx)
-    return;
-  const cx *of = lines + (c * b.many + i) * p.my * p.nx + at.x;
-  cx v{0, 0};
-  for (int k = 0; k < p.my; ++k)
-    add_times(v, p.onto_y[y * p.my + k], of[k * p.nx]);
-  if (p.scale)
-    v = p.scale[(p.member[b.first + i] * p.ny + y) * p.nx + at.x] * v;
-  maps[at.unit * p.nx + at.x] = v;
+  lines[at.own * p.nx + at.x] = v;
 }
 
-/// A coil's partition of the image onto the rows.
-__global__ void k_read(Read p, Batch b, cx *rows) {
-  extern __shared__ cx staged[]; // small[ROWS][SPAN], then folded[residues][BLOCK]
+/// one[r], for an r that is not known when the numbers are given registers.
+template <int R> __device__ __forceinline__ cx pick(const cx (&one)[R], int r) {
+  cx v = one[0];
+#pragma unroll
+  for (int k = 1; k < R; ++k)
+    if (r == k)
+      v = one[k];
+  return v;
+}
+
+/// How a block of the two kernels below is laid out: `lanes` warps, `span`
+/// places of the folded line at a time, and whether the lines that maps are made
+/// of, and the matrix that makes them, are staged.
+struct Shape {
+  int lanes, span;
+  bool kept;
+};
+
+/// Partitions of the image, seen by a coil a lane, onto the rows.  `R`: the most
+/// residues that the rows have, their folded lines in registers, or 0: any number,
+/// in shared memory.  `MADE`: maps come from the batch's lines.
+template <int R, bool MADE> __global__ void k_read(Read p, Batch b, cx *rows, Shape by) {
+  // small[ROWS][span], fold[residues][g], image[g][span][WIDE], onto_y[g][span][my],
+  // line[lanes][my][WIDE], folded[residues][threads]
+  extern __shared__ cx staged[];
   __shared__ int residue[ROWS];
-  const Place at(p.nx, WIDE, LANES);
-  const int tid = threadIdx.x, m = int(p.ny / p.g);
-  const int64_t c = at.unit / b.many, i = at.unit % b.many;
-  const bool live = c < b.coils && at.x < p.nx;
-  const int64_t z = live ? p.member[b.first + i] : 0;
-  const cx *map = live ? map_of(p, b, c, i, z) + at.x : nullptr;
-  const cx *image = p.image + z * p.ny * p.nx + at.x;
-  cx *folded = staged + ROWS * SPAN + tid;
+  const Place at(p.nx, WIDE);
+  const int tid = threadIdx.x, threads = blockDim.x, m = int(p.ny / p.g), g = int(p.g);
+  const int nx = int(p.nx), my = int(p.my), residues = int(p.residues), span = by.span;
+  const uint32_t many = uint32_t(b.many), i = at.unit % many;
+  const int64_t c = at.unit / many * by.lanes + at.lane, z = p.member[b.first + i];
+  const bool within = at.x < nx, live = within && c < b.coils;
+  const cx *map = !MADE && live ? p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x : nullptr;
+  const cx *line = MADE && live ? b.lines + (c * b.many + i) * my * nx + at.x : nullptr;
+  const cx *image = p.image + z * p.ny * nx + at.x;
+  const float *scale = MADE && p.scale ? p.scale + z * p.ny * nx + at.x : nullptr;
+  cx *fold = staged + ROWS * span, *seen = fold + residues * g, *onto = seen + g * span * WIDE;
+  cx *mine = onto + (MADE && by.kept ? g * span * my : 0);
+  cx *folded = mine + (MADE && by.kept ? by.lanes * my * WIDE : 0) + tid;
+  mine += at.lane * my * WIDE + at.tx;
 
+  for (int k = tid; k < residues * g; k += threads)
+    fold[k] = p.fold[k];
+  if (MADE && by.kept)
+    for (int k = 0; k < my; ++k)
+      mine[k * WIDE] = live ? line[int64_t(k) * nx] : cx{0, 0};
   for (int64_t j0 = 0; j0 < p.rows; j0 += ROWS) {
-    const int many = int(p.rows - j0 < ROWS ? p.rows - j0 : ROWS);
+    const int left = int(p.rows - j0 < ROWS ? p.rows - j0 : ROWS);
     cx acc[ROWS];
 #pragma unroll
     for (int j = 0; j < ROWS; ++j)
       acc[j] = cx{0, 0};
-    for (int t0 = 0; t0 < m; t0 += SPAN) {
-      const int span = m - t0 < SPAN ? m - t0 : SPAN;
+    __syncthreads();
+    for (int j = tid; j < left; j += threads)
+      residue[j] = p.residue[j0 + j];
+    for (int t0 = 0; t0 < m; t0 += span) {
+      const int some = m - t0 < span ? m - t0 : span;
       __syncthreads();
-      for (int k = tid; k < ROWS * SPAN; k += BLOCK) {
-        const int j = k / SPAN, t = k % SPAN;
-        staged[k] = j < many && t < span ? p.small[(j0 + j) * m + t0 + t] : cx{0, 0};
+      for (int k = tid; k < ROWS * span; k += threads) {
+        const int j = k / span, t = k % span;
+        staged[k] = j < left && t < some ? p.small[(j0 + j) * m + t0 + t] : cx{0, 0};
       }
-      for (int j = tid; j < many; j += BLOCK)
-        residue[j] = p.residue[j0 + j];
+      for (int k = at.lane; k < g * span; k += by.lanes) {
+        const int64_t y = k / span * m + t0 + k % span;
+        cx v{0, 0};
+        if (within && k % span < some)
+          v = scale ? scale[y * nx] * image[y * nx] : image[y * nx];
+        seen[k * WIDE + at.tx] = v;
+      }
+      if (MADE && by.kept)
+        for (int k = tid; k < g * span * my; k += threads) {
+          const int e = k / my, t = e % span;
+          onto[k] = t < some ? p.onto_y[(e / span * m + t0 + t) * my + k % my] : cx{0, 0};
+        }
       __syncthreads();
       if (!live)
         continue;
-      for (int t = 0; t < span; ++t) {
-        for (int r = 0; r < p.residues; ++r)
-          folded[r * BLOCK] = cx{0, 0};
-        for (int s = 0; s < p.g; ++s) {
-          const int64_t y = (int64_t(s) * m + t0 + t) * p.nx;
-          const cx v = map[y] * image[y];
-          for (int r = 0; r < p.residues; ++r)
-            add_times(folded[r * BLOCK], p.fold[r * p.g + s], v);
+      for (int t = 0; t < some; ++t) {
+        cx one[R ? R : 1];
+#pragma unroll
+        for (int r = 0; r < (R ? R : 1); ++r)
+          one[r] = cx{0, 0};
+        if (!R)
+          for (int r = 0; r < residues; ++r)
+            folded[r * threads] = cx{0, 0};
+        for (int s0 = 0; s0 < g; s0 += EACH) {
+          // All of the memory first, so that nothing waits for one value of it.
+          cx v[EACH];
+#pragma unroll
+          for (int e = 0; e < EACH; ++e)
+            v[e] = !MADE && s0 + e < g ? map[int64_t((s0 + e) * m + t0 + t) * nx] : cx{0, 0};
+          if (MADE)
+            for (int k = 0; k < my; ++k) {
+              const cx of = by.kept ? mine[k * WIDE] : line[int64_t(k) * nx];
+#pragma unroll
+              for (int e = 0; e < EACH; ++e)
+                if (s0 + e < g)
+                  add_times(v[e],
+                            by.kept ? onto[((s0 + e) * span + t) * my + k]
+                                    : p.onto_y[int64_t((s0 + e) * m + t0 + t) * my + k],
+                            of);
+            }
+#pragma unroll
+          for (int e = 0; e < EACH; ++e) {
+            const int s = s0 + e;
+            if (s >= g)
+              continue;
+            const cx x = v[e] * seen[(s * span + t) * WIDE + at.tx];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+              if (r < residues)
+                add_times(one[r], fold[r * g + s], x);
+            if (!R)
+              for (int r = 0; r < residues; ++r)
+                add_times(folded[r * threads], fold[r * g + s], x);
+          }
         }
 #pragma unroll
         for (int j = 0; j < ROWS; ++j)
-          if (j < many)
-            add_times(acc[j], staged[j * SPAN + t], folded[residue[j] * BLOCK]);
+          if (j < left)
+            add_times(acc[j], staged[j * span + t],
+                      R ? pick(one, residue[j]) : folded[residue[j] * threads]);
       }
     }
     if (live)
 #pragma unroll
       for (int j = 0; j < ROWS; ++j)
-        if (j < many)
-          rows[((c * b.held + b.first - b.base + i) * p.rows + j0 + j) * p.nx + at.x] = acc[j];
+        if (j < left)
+          rows[((c * b.held + b.first - b.base + i) * p.rows + j0 + j) * nx + at.x] = acc[j];
   }
+}
+/// The rows of a batch from the image.
+void read(const Read &p, const Batch &b, cx *rows) {
+  const cudaStream_t stream = nullptr;
+  const int R = p.residues <= 2 ? int(p.residues) : p.residues <= 4 ? 4 : 0;
+  Shape by{LANES, SPAN, b.lines != nullptr};
+  const auto room = [&] {
+    const int64_t made = by.kept ? p.my * (p.g * by.span + by.lanes * WIDE) : 0;
+    return sizeof(cx) * size_t((ROWS + p.g * WIDE) * by.span + p.residues * p.g + made +
+                               (R ? 0 : p.residues * WIDE * by.lanes));
+  };
+  while (by.span > 1 && (room() > SHARED || p.g * by.span > SEEN))
+    by.span /= 2;
+  while (by.lanes > 1 && room() > SHARED)
+    by.lanes /= 2;
+  if (room() > SHARED)
+    by.kept = false, by.lanes = 1;
+  const unsigned all = blocks(p.nx, b.many * ((b.coils + by.lanes - 1) / by.lanes), 1);
+  const int threads = WIDE * by.lanes;
+#define READ_ROWS(r, made)                                                                         \
+  if (R == r && made == (b.lines != nullptr)) {                                                    \
+    k_read<r, made><<<all, threads, room(), stream>>>(p, b, rows, by);                             \
+  }
+  READ_ROWS(1, false)
+  READ_ROWS(2, false) READ_ROWS(4, false) READ_ROWS(0, false) READ_ROWS(1, true) READ_ROWS(2, true)
+      READ_ROWS(4, true) READ_ROWS(0, true)
+#undef READ_ROWS
 }
 
 /// The adjoint, summed over the coils of the batch and added to `out`, whose
-/// partitions lie as in the batch (`packed`) or as in the image.
-__global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed) {
-  extern __shared__ cx staged[]; // turned[residues][BLOCK], then sum[g][BLOCK]
-  const Place at(p.nx, WIDE, LANES);
-  const int64_t m = p.ny / p.g, i = at.unit % b.many, t = at.unit / b.many;
-  if (t >= m || at.x >= p.nx)
-    return;
+/// partitions lie as in the batch (`packed`) or as in the image.  A block does
+/// `span` places of the folded line and so `span` g values along y, `EACH` to a
+/// thread, which stay in its registers while the coils pass.
+template <bool MADE>
+__global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, Shape by) {
+  // row[ROWS][WIDE], small[ROWS][span], turned[residues][span][WIDE],
+  // fold[residues][g], onto_y[span g][my], line[my][WIDE]
+  extern __shared__ cx staged[];
+  __shared__ int residue[ROWS];
+  const Place at(p.nx, WIDE);
+  const int m = int(p.ny / p.g), g = int(p.g), nx = int(p.nx), my = int(p.my);
+  const int residues = int(p.residues), lanes = by.lanes, span = by.span;
+  const int tid = threadIdx.x, threads = blockDim.x;
+  const uint32_t many = uint32_t(b.many), i = at.unit % many;
+  const int t0 = int(at.unit / many) * span;
+  const bool live = at.x < nx;
   const int64_t z = p.member[b.first + i];
-  cx *turned = staged + threadIdx.x, *sum = turned + p.residues * BLOCK;
-  for (int s = 0; s < p.g; ++s)
-    sum[s * BLOCK] = cx{0, 0};
-  for (int64_t c = 0; c < b.coils; ++c) {
-    const cx *row = rows + (c * b.held + b.first - b.base + i) * p.rows * p.nx + at.x;
-    for (int r = 0; r < p.residues; ++r)
-      turned[r * BLOCK] = cx{0, 0};
-    // Rows of one residue are neighbours.
-    for (int64_t j = 0; j < p.rows;) {
-      const int r = p.residue[j];
-      cx v{0, 0};
-      for (; j < p.rows && p.residue[j] == r; ++j)
-        add_conj_times(v, p.small[j * m + t], row[j * p.nx]);
-      turned[r * BLOCK] = turned[r * BLOCK] + v;
-    }
-    const cx *map = map_of(p, b, c, i, z) + at.x;
-    for (int s = 0; s < p.g; ++s) {
-      cx v{0, 0};
-      for (int r = 0; r < p.residues; ++r)
-        add_conj_times(v, p.fold[r * p.g + s], turned[r * BLOCK]);
-      add_conj_times(sum[s * BLOCK], map[(s * m + t) * p.nx], v);
-    }
+  cx *small = staged + ROWS * WIDE, *turned = small + ROWS * span;
+  cx *fold = turned + residues * span * WIDE, *onto = fold + residues * g;
+  cx *mine = onto + span * g * my + at.tx;
+  // The thread's values along y: piece s of the line, at place t.
+  int s[EACH], t[EACH];
+  bool has[EACH];
+  cx acc[EACH];
+#pragma unroll
+  for (int e = 0; e < EACH; ++e) {
+    const int n = at.lane + e * lanes;
+    s[e] = n % g, t[e] = n / g;
+    has[e] = live && t[e] < span && t0 + t[e] < m;
+    acc[e] = cx{0, 0};
   }
-  cx *to = out + (packed ? i : z) * p.ny * p.nx + at.x;
-  for (int s = 0; s < p.g; ++s) {
-    cx &o = to[(s * m + t) * p.nx];
-    o = o + sum[s * BLOCK];
+  for (int k = tid; k < residues * g; k += threads)
+    fold[k] = p.fold[k];
+  if (MADE && by.kept)
+    for (int k = tid; k < span * g * my; k += threads) {
+      const int n = k / my, at_t = t0 + n / g;
+      onto[k] = at_t < m ? p.onto_y[int64_t(n % g * m + at_t) * my + k % my] : cx{0, 0};
+    }
+  for (int64_t c = 0; c < b.coils; ++c) {
+    const cx *row = rows + (c * b.held + b.first - b.base + i) * p.rows * nx + at.x;
+    const cx *line = MADE ? b.lines + (c * b.many + i) * my * nx + at.x : nullptr;
+    for (int64_t j0 = 0; j0 < p.rows; j0 += ROWS) {
+      const int left = int(p.rows - j0 < ROWS ? p.rows - j0 : ROWS);
+      __syncthreads();
+      for (int j = at.lane; j < left; j += lanes)
+        staged[j * WIDE + at.tx] = live ? row[(j0 + j) * nx] : cx{0, 0};
+      if (c == 0 || p.rows > ROWS) {
+        for (int j = tid; j < left; j += threads)
+          residue[j] = p.residue[j0 + j];
+        for (int k = tid; k < left * span; k += threads)
+          small[k] = t0 + k % span < m ? p.small[(j0 + k / span) * m + t0 + k % span] : cx{0, 0};
+      }
+      if (MADE && by.kept && j0 == 0)
+        for (int k = at.lane; k < my; k += lanes)
+          mine[k * WIDE] = live ? line[int64_t(k) * nx] : cx{0, 0};
+      __syncthreads();
+      for (int k = at.lane; k < residues * span; k += lanes) {
+        const int r = k / span, of = k % span;
+        cx v = j0 ? turned[k * WIDE + at.tx] : cx{0, 0};
+        for (int j = 0; j < left; ++j)
+          if (residue[j] == r)
+            add_conj_times(v, small[j * span + of], staged[j * WIDE + at.tx]);
+        turned[k * WIDE + at.tx] = v;
+      }
+    }
+    __syncthreads();
+    if (!live)
+      continue;
+    cx v[EACH];
+    if (MADE) {
+#pragma unroll
+      for (int e = 0; e < EACH; ++e)
+        v[e] = cx{0, 0};
+      for (int k = 0; k < my; ++k) {
+        const cx of = by.kept ? mine[k * WIDE] : line[int64_t(k) * nx];
+#pragma unroll
+        for (int e = 0; e < EACH; ++e)
+          if (has[e])
+            add_times(v[e],
+                      by.kept ? onto[(t[e] * g + s[e]) * my + k]
+                              : p.onto_y[int64_t(s[e] * m + t0 + t[e]) * my + k],
+                      of);
+      }
+    } else {
+      const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x;
+#pragma unroll
+      for (int e = 0; e < EACH; ++e)
+        v[e] = has[e] ? map[int64_t(s[e] * m + t0 + t[e]) * nx] : cx{0, 0};
+    }
+#pragma unroll
+    for (int e = 0; e < EACH; ++e)
+      if (has[e]) {
+        cx x{0, 0};
+        for (int r = 0; r < residues; ++r)
+          add_conj_times(x, fold[r * g + s[e]], turned[(r * span + t[e]) * WIDE + at.tx]);
+        add_conj_times(acc[e], v[e], x);
+      }
+  }
+  const int64_t plane = p.ny * nx;
+  cx *to = out + (packed ? int64_t(i) : z) * plane + at.x;
+#pragma unroll
+  for (int e = 0; e < EACH; ++e)
+    if (has[e]) {
+      const int64_t y = int64_t(s[e] * m + t0 + t[e]) * nx;
+      if (MADE && p.scale)
+        acc[e] = p.scale[z * plane + y + at.x] * acc[e];
+      to[y] = to[y] + acc[e];
+    }
+}
+void spread(const Read &p, const Batch &b, const cx *rows, cx *out, bool packed) {
+  const cudaStream_t stream = nullptr;
+  const int m = int(p.ny / p.g), g = int(p.g);
+  Shape by{1, std::min({m, ROWS * 2, std::max(1, MOST * EACH / g)}), b.lines != nullptr};
+  const auto room = [&] {
+    const int64_t made = by.kept ? p.my * (by.span * g + WIDE) : 0;
+    return sizeof(cx) * size_t(ROWS * (WIDE + by.span) + p.residues * (by.span * WIDE + g) + made);
+  };
+  while (by.span > 1 && room() > SHARED)
+    --by.span;
+  if (room() > SHARED)
+    by.kept = false;
+  by.lanes = (by.span * g + EACH - 1) / EACH;
+  const unsigned all = blocks(p.nx, b.many * ((m + by.span - 1) / by.span), 1);
+  const int threads = WIDE * by.lanes;
+  if (b.lines) {
+    k_spread<true><<<all, threads, room(), stream>>>(p, b, rows, out, packed, by);
+  } else {
+    k_spread<false><<<all, threads, room(), stream>>>(p, b, rows, out, packed, by);
   }
 }
 
 /// What the normal does along z, on whole groups of partitions in place.
 __global__ void k_couple(Read p, Batch b, cx *rows, int wide, int lanes) {
   extern __shared__ cx staged[]; // (partitions of the batch, wide)
-  const Place at(p.nx, wide, 1);
-  const int64_t c = at.unit / p.rows, j = at.unit % p.rows;
+  const Place at(p.nx, wide);
+  const int64_t c = at.unit / uint32_t(p.rows), j = at.unit % uint32_t(p.rows);
   const bool live = c < b.coils && at.x < p.nx;
   cx *of = rows + (c * b.many * p.rows + j) * p.nx + at.x;
   const int64_t step = p.rows * p.nx;
-  // One unit for the whole block: its lanes share the partitions.
-  const int lane = threadIdx.x / wide;
+  const int lane = at.lane; // the lanes of a block share its partitions
   if (live)
     for (int64_t i = lane; i < b.many; i += lanes)
       staged[i * wide + at.tx] = of[i * step];
@@ -217,16 +410,15 @@ __global__ void k_couple(Read p, Batch b, cx *rows, int wide, int lanes) {
     const int64_t e = int64_t(p.kind[j]) * p.nz + p.member[b.first + i];
     cx v{0, 0};
     for (int k = p.along.start[e]; k < p.along.start[e + 1]; ++k)
-      add_times(v, p.along.value[k],
-                staged[(p.place[p.along.column[k]] - b.first) * wide + at.tx]);
+      add_times(v, p.along.value[k], staged[(p.place[p.along.column[k]] - b.first) * wide + at.tx]);
     of[i * step] = v;
   }
 }
 
 /// The lines from the rows of all partitions.
 __global__ void k_lines(Read p, Batch b, const cx *rows) {
-  const Place at(p.nx, WIDE, LANES);
-  const int64_t c = at.unit / p.count, l = at.unit % p.count;
+  const Place at(p.nx, WIDE);
+  const int64_t c = at.own / uint32_t(p.count), l = at.own % uint32_t(p.count);
   if (c >= b.coils || at.x >= p.nx)
     return;
   const int from = p.across.start[p.partition[l]], to = p.across.start[p.partition[l] + 1];
@@ -240,11 +432,11 @@ __global__ void k_lines(Read p, Batch b, const cx *rows) {
 /// The adjoint: a row of all partitions from the lines that read it.
 __global__ void k_rows(Read p, Batch b, cx *rows, int wide, int lanes) {
   extern __shared__ cx staged[]; // (partitions, wide)
-  const Place at(p.nx, wide, 1);
-  const int64_t c = at.unit / p.rows, j = at.unit % p.rows;
+  const Place at(p.nx, wide);
+  const int64_t c = at.unit / uint32_t(p.rows), j = at.unit % uint32_t(p.rows);
   if (c >= b.coils || at.x >= p.nx)
     return;
-  const int lane = threadIdx.x / wide;
+  const int lane = at.lane;
   for (int64_t i = lane; i < p.nz; i += lanes)
     staged[i * wide + at.tx] = cx{0, 0};
   for (int n = p.first[j]; n < p.first[j + 1]; ++n) {
@@ -263,89 +455,371 @@ __global__ void k_rows(Read p, Batch b, cx *rows, int wide, int lanes) {
 
 /// Partitions from where the batch has them into the image.
 __global__ void k_back(Read p, Batch b, const cx *from) {
-  const Place at(p.nx, WIDE, LANES);
-  const int64_t i = at.unit / p.ny, y = at.unit % p.ny;
+  const Place at(p.nx, WIDE);
+  const int64_t i = at.own / uint32_t(p.ny), y = at.own % uint32_t(p.ny);
   if (i < b.many && at.x < p.nx)
-    p.image[(int64_t(p.member[b.first + i]) * p.ny + y) * p.nx + at.x] =
-        from[at.unit * p.nx + at.x];
+    p.image[(int64_t(p.member[b.first + i]) * p.ny + y) * p.nx + at.x] = from[at.own * p.nx + at.x];
 }
 
 // ------------------------------------------------------------------ the passes
 
-struct Ramp {
-  cx *a, *b;
+/// One pass, as its kernels take it.
+struct Shear {
+  cx *a, *b; // the volumes
   Pass pass, rate;
   double *sums; // of the pass: lo, hi, moved
   int64_t what;
   int size[3]; // x, y, z
 };
 
-__global__ void k_ramp(Ramp r) {
-  __shared__ double part[3 * BLOCK];
-  const Place at(r.size[0], WIDE, LANES);
-  const int lines = r.size[1] * r.size[2], tid = threadIdx.x;
-  double by = 0, lo = 0, hi = 0;
-  if (at.x < r.size[0] && at.unit < lines) {
-    const int where[3] = {at.x, int(at.unit) % r.size[1], int(at.unit) / r.size[1]};
-    const int axis = int(r.pass.axis), n = r.size[axis], k = where[axis];
+/// What a line along the pass's axis is multiplied by: its shift in voxels, its
+/// change, and where it is.
+struct Along {
+  float d, rate, lo, hi;
+  __device__ __forceinline__ Along(const Shear &r, int axis, const int (&where)[3]) {
     const int o = axis == 0 ? 1 : 0, u = axis == 2 ? 1 : 2;
-    lo = where[o] - r.size[o] / 2, hi = where[u] - r.size[u] / 2;
-    const float f = float(k < (n + 1) / 2 ? k : k - n) / float(n);
-    const float d = float(r.pass.moved + r.pass.lo * lo + r.pass.hi * hi);
-    const int64_t e = at.unit * r.size[0] + at.x;
-    const bool back = r.what == ADJOINT || r.what == GRADIENT;
-    const float scale = 1.f / float(n);
-    cx turn, x = r.a[e], y = r.b ? r.b[e] : cx{0, 0};
-    unit((back ? 2.f : -2.f) * f * d, &turn.y, &turn.x);
-    turn = scale * turn;
-    if (r.what == TANGENT) {
-      const float c = float(-2 * M_PI * (r.rate.moved + r.rate.lo * lo + r.rate.hi * hi)) * f;
-      y = y + cx{-c * x.y, c * x.x};
-    } else if (r.what == GRADIENT) {
-      by = 2 * M_PI * double(f) * double(y.x * x.y - y.y * x.x) / n;
-    }
-    r.a[e] = turn * x;
-    if (r.b)
-      r.b[e] = turn * y;
+    lo = float(where[o] - r.size[o] / 2), hi = float(where[u] - r.size[u] / 2);
+    d = float(r.pass.moved) + float(r.pass.lo) * lo + float(r.pass.hi) * hi;
+    rate = r.what == TANGENT ? float(r.rate.moved) + float(r.rate.lo) * lo + float(r.rate.hi) * hi
+                             : 0.f;
   }
-  if (r.what != GRADIENT)
-    return;
-  part[tid] = lo * by, part[BLOCK + tid] = hi * by, part[2 * BLOCK + tid] = by;
+};
+__device__ __forceinline__ int k_of(int k, int n) { return k < (n + 1) / 2 ? k : k - n; }
+/// Entry k of a line's spectrum, or of two: returns its part of the gradient.
+__device__ __forceinline__ double ramp(const Shear &r, const Along &of, int k, int n, cx &a,
+                                       cx *b) {
+  const float f = float(k_of(k, n)) / float(n), scale = 1.f / float(n);
+  const cx x = a, y = b ? *b : cx{0, 0};
+  double by = 0;
+  cx turn, dy{0, 0};
+  unit((r.what == ADJOINT || r.what == GRADIENT ? 2.f : -2.f) * f * of.d, &turn.y, &turn.x);
+  turn = scale * turn;
+  if (r.what == TANGENT) {
+    const float c = -2 * float(M_PI) * of.rate * f;
+    dy = cx{-c * x.y, c * x.x};
+  } else if (r.what == GRADIENT) {
+    by = 2 * M_PI * k_of(k, n) * (double(y.x) * x.y - double(y.y) * x.x) / (double(n) * n);
+  }
+  a = turn * x;
+  if (b)
+    *b = turn * (y + dy);
+  return by;
+}
+/// The threads' parts of the gradient, over `part` (3 x threads), to the sums.
+__device__ void add_up(double *sums, double *part, double lo, double hi, double by) {
+  const int tid = threadIdx.x, all = blockDim.x;
+  part[tid] = lo, part[all + tid] = hi, part[2 * all + tid] = by;
   __syncthreads();
   if (tid < 3) {
     double sum = 0;
-    for (int i = 0; i < BLOCK; ++i)
-      sum += part[tid * BLOCK + i];
-    atomicAdd(r.sums + tid, sum);
+    for (int i = 0; i < all; ++i)
+      sum += part[tid * all + i];
+    atomicAdd(sums + tid, sum);
   }
 }
 
-/// A volume from the images, and back into them.
-__global__ void k_take(Move m, int v) {
-  const Place at(m.nx, WIDE, LANES);
-  const int64_t size = m.nz * m.ny * m.nx, e = at.unit * m.nx + at.x;
-  if (at.x >= m.nx || at.unit >= m.nz * m.ny)
-    return;
+/// The ramp alone, between the runtime's transforms.
+__global__ void k_ramp(Shear r) {
+  __shared__ double part[3 * BLOCK];
+  const Place at(r.size[0], WIDE);
+  double by = 0, lo = 0, hi = 0;
+  if (at.x < r.size[0] && at.own < uint32_t(r.size[1] * r.size[2])) {
+    const int where[3] = {at.x, int(at.own % uint32_t(r.size[1])),
+                          int(at.own / uint32_t(r.size[1]))};
+    const Along of(r, int(r.pass.axis), where);
+    const int64_t e = int64_t(at.own) * r.size[0] + at.x;
+    by = ramp(r, of, where[r.pass.axis], r.size[r.pass.axis], r.a[e], r.b ? r.b + e : nullptr);
+    if (r.what == GRADIENT)
+      lo = of.lo * by, hi = of.hi * by;
+  }
+  if (r.what == GRADIENT)
+    add_up(r.sums, part, lo, hi, by);
+}
+
+/// A number of a volume from the images, and one back into them.
+__device__ __forceinline__ cx taken(const Move &m, int v, int64_t e) {
   cx sum = m.load[v][e];
   if (m.basis) {
+    const int64_t size = m.nz * m.ny * m.nx;
     sum = m.basis[0] * sum;
     for (int64_t k = 1; k < m.K; ++k)
       add_times(sum, m.basis[k], m.load[v][k * size + e]);
   }
-  m.work[v][e] = m.phase ? m.phase[e] * sum : sum;
+  return m.phase ? m.phase[e] * sum : sum;
 }
-__global__ void k_give(Move m, int v) {
-  const Place at(m.nx, WIDE, LANES);
-  const int64_t size = m.nz * m.ny * m.nx, e = at.unit * m.nx + at.x;
-  if (at.x >= m.nx || at.unit >= m.nz * m.ny)
-    return;
-  cx x = m.work[v][e];
+__device__ __forceinline__ void given(const Move &m, int v, int64_t e, cx x) {
   if (m.phase)
     x = conj(m.phase[e]) * x;
   for (int64_t k = 0; k < m.K; ++k) {
-    cx &o = m.add[v][k * size + e];
+    cx &o = m.add[v][k * m.nz * m.ny * m.nx + e];
     o = o + (m.basis ? conj(m.basis[k]) * x : x);
   }
+}
+
+/// cos and sin of 2 pi k / M, for a compiler to put into the code.
+constexpr double PI = 3.14159265358979323846;
+constexpr double series(double x, double term, int n) {
+  double sum = 0;
+  for (int k = n; k < 40; k += 2) {
+    sum += term;
+    term *= -x * x / ((k + 1) * (k + 2));
+  }
+  return sum;
+}
+constexpr double angle(int k, int M) { return 2 * PI * (2 * k < M ? k : k - M) / M; }
+template <int M, int k> constexpr float COS = float(series(angle(k % M, M), 1, 0));
+template <int M, int k> constexpr float SIN = float(series(angle(k % M, M), angle(k % M, M), 1));
+
+/// The transform of an odd number M of values, in registers from start to end:
+/// lines/transform.h's `odd`, whose loops over a table are written out here.  A
+/// line of 496 is 31 x 16, and with its 31 values in a thread's local memory its
+/// pass took three times as long as cuFFT's.
+template <int M, int SIGN> struct Odd {
+  // a[t] + a[M - t] at t, a[t] - a[M - t] at M - t: frequencies r and M - r.
+  template <int r, int... t>
+  static __device__ __forceinline__ void pair(const cx (&a)[M], cx (&y)[M],
+                                              std::integer_sequence<int, t...>) {
+    const cx even = {a[0].x + ((COS<M, r *(t + 1)> * a[t + 1].x) + ...),
+                     a[0].y + ((COS<M, r *(t + 1)> * a[t + 1].y) + ...)};
+    const cx uneven = {((SIN<M, r *(t + 1)> * a[M - 1 - t].x) + ...),
+                       ((SIN<M, r *(t + 1)> * a[M - 1 - t].y) + ...)};
+    constexpr float way = SIGN < 0 ? 1.f : -1.f;
+    y[r] = {even.x + way * uneven.y, even.y - way * uneven.x};
+    y[M - r] = {even.x - way * uneven.y, even.y + way * uneven.x};
+  }
+  template <int... r>
+  static __device__ __forceinline__ void all(const cx (&a)[M], cx (&y)[M],
+                                             std::integer_sequence<int, r...>) {
+    (pair<r + 1>(a, y, std::make_integer_sequence<int, M / 2>{}), ...);
+  }
+  static __device__ __forceinline__ void run(cx (&a)[M], cx (&y)[M]) {
+    y[0] = a[0];
+#pragma unroll
+    for (int t = 1; t <= M / 2; ++t) {
+      const cx sum = a[t] + a[M - t], less = a[t] - a[M - t];
+      a[t] = sum, a[M - t] = less;
+      y[0] = y[0] + sum;
+    }
+    all(a, y, std::make_integer_sequence<int, M / 2>{});
+  }
+};
+
+using mrlang_lines::cplx;
+using mrlang_lines::Length;
+#ifdef MRLANG_CARD_ON_HOST
+#define ONCE static
+#else
+#define ONCE static __device__ __noinline__
+#endif
+
+/// The stage of an odd factor on runs of L values: odd_forward and odd_inverse
+/// of lines/transform.h.
+template <int M, int SIGN>
+ONCE void odd_stage(cx *tile, int Q, int P, int L, const cx *tw, int tid, int threads) {
+  const int N = L / M, step = P / L, log2 = 31 - __builtin_clz(unsigned(Q));
+  for (int k = tid; k < P / M * Q; k += threads) {
+    const int c = k & (Q - 1), at = k >> log2, j = at % N;
+    cx *const p = tile + size_t(at / N * L + j) * Q + c;
+    cx a[M], y[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+      a[t] = p[size_t(t * N) * Q];
+      if (SIGN > 0 && t)
+        a[t] = conj(tw[t * j * step]) * a[t];
+    }
+    Odd<M, SIGN>::run(a, y);
+#pragma unroll
+    for (int r = 0; r < M; ++r)
+      p[size_t(r * N) * Q] = SIGN < 0 && r ? tw[r * j * step] * y[r] : y[r];
+  }
+}
+template <int SIGN>
+__device__ void odd_any(cx *tile, int Q, int P, int L, int M, const cx *tw, int tid, int threads) {
+  switch (M) {
+#define STAGE(m)                                                                                   \
+  case m:                                                                                          \
+    return odd_stage<m, SIGN>(tile, Q, P, L, tw, tid, threads);
+    STAGE(3) STAGE(5) STAGE(7) STAGE(9) STAGE(11) STAGE(13) STAGE(15) STAGE(25) STAGE(31)
+#undef STAGE
+  }
+  cplx *const lines = reinterpret_cast<cplx *>(tile);
+  const cplx *const table = reinterpret_cast<const cplx *>(tw);
+  if (SIGN < 0)
+    mrlang_lines::odd_forward<0>(lines, Q, Q, P, L, M, table, P, tid, threads);
+  else
+    mrlang_lines::odd_inverse<0>(lines, Q, Q, P, L, M, table, P, tid, threads);
+}
+
+/// `forward` and `inverse` of lines/transform.h, with these stages.
+ONCE void forward(cx *tile, int Q, Length l, const cx *tw, int tid, int threads) {
+  const int P = int(l.P), outer = int(l.outer), odd = int(l.odd);
+  cplx *const lines = reinterpret_cast<cplx *>(tile);
+  const cplx *const table = reinterpret_cast<const cplx *>(tw);
+  if (odd > 1) {
+    odd_any<-1>(tile, Q, P, P, outer, tw, tid, threads);
+    MRLANG_SYNC();
+    if (outer != odd) {
+      odd_any<-1>(tile, Q, P, P / outer, odd / outer, tw, tid, threads);
+      MRLANG_SYNC();
+    }
+  }
+  const unsigned S = mrlang_lines::local_steps(l.log2);
+  for (unsigned h = P / odd / 2; h >= (1u << S); h /= 4) {
+    mrlang_lines::shared4::forward(lines, Q, Q, P, h, table, P, tid, threads);
+    MRLANG_SYNC();
+  }
+  switch (S) {
+  case 1:
+    mrlang_lines::local<1>::forward(lines, Q, Q, P, table, P, tid, threads);
+    break;
+  case 2:
+    mrlang_lines::local<2>::forward(lines, Q, Q, P, table, P, tid, threads);
+    break;
+  case 3:
+    mrlang_lines::local<3>::forward(lines, Q, Q, P, table, P, tid, threads);
+    break;
+  default:
+    mrlang_lines::local<4>::forward(lines, Q, Q, P, table, P, tid, threads);
+  }
+  MRLANG_SYNC();
+}
+ONCE void inverse(cx *tile, int Q, Length l, const cx *tw, int tid, int threads) {
+  const int P = int(l.P), outer = int(l.outer), odd = int(l.odd);
+  cplx *const lines = reinterpret_cast<cplx *>(tile);
+  const cplx *const table = reinterpret_cast<const cplx *>(tw);
+  const unsigned S = mrlang_lines::local_steps(l.log2);
+  switch (S) {
+  case 1:
+    mrlang_lines::local<1>::inverse(lines, Q, Q, P, table, P, tid, threads);
+    break;
+  case 2:
+    mrlang_lines::local<2>::inverse(lines, Q, Q, P, table, P, tid, threads);
+    break;
+  case 3:
+    mrlang_lines::local<3>::inverse(lines, Q, Q, P, table, P, tid, threads);
+    break;
+  default:
+    mrlang_lines::local<4>::inverse(lines, Q, Q, P, table, P, tid, threads);
+  }
+  MRLANG_SYNC();
+  for (unsigned h = 1u << (S + 1); h <= unsigned(P / odd / 2); h *= 4) {
+    mrlang_lines::shared4::inverse(lines, Q, Q, P, h, table, P, tid, threads);
+    MRLANG_SYNC();
+  }
+  if (odd > 1) {
+    if (outer != odd) {
+      odd_any<1>(tile, Q, P, P / outer, odd / outer, tw, tid, threads);
+      MRLANG_SYNC();
+    }
+    odd_any<1>(tile, Q, P, P, outer, tw, tid, threads);
+    MRLANG_SYNC();
+  }
+}
+
+/// A whole pass on a tile of `wide` lines of each volume, side by side: read,
+/// transformed, turned, transformed back, written.  The first pass reads the
+/// images, where the volume starts from them, and the last adds to them.
+template <int AXIS, int VOLUMES>
+__global__ void k_shear(Move m, Shear r, Length l, int wide, bool first, bool last) {
+  extern __shared__ cx staged[]; // tile[n][volumes x wide], then the transform's table
+  const int tid = threadIdx.x, threads = blockDim.x;
+  const int n = int(l.P), nx = r.size[0], ny = r.size[1], nz = r.size[2];
+  const int Q = VOLUMES * wide, log2 = 31 - __builtin_clz(unsigned(wide));
+  cx *const table = staged + n * Q;
+  // Line c of the block starts at `start` + c `next`, and goes on by `step`.
+  const uint32_t block = blockIdx.x, tiles = (uint32_t(nx) + wide - 1) / wide;
+  const uint32_t across = AXIS ? block % tiles * wide : 0, other = AXIS ? block / tiles : 0;
+  const int64_t step = AXIS == 0 ? 1 : AXIS == 1 ? nx : int64_t(ny) * nx;
+  const int64_t next = AXIS ? 1 : nx;
+  const int64_t start = AXIS == 0   ? int64_t(block) * wide * nx
+                        : AXIS == 1 ? int64_t(other) * ny * nx + across
+                                    : int64_t(other) * nx + across;
+  const auto live = [&](int c) {
+    return AXIS ? int(across) + c < nx : int64_t(block) * wide + c < int64_t(ny) * nz;
+  };
+  // Threads that are neighbours are so in memory too: along the lines of x, and
+  // across the others.
+  const auto every = [&](const auto &what) {
+    if (AXIS == 0) {
+      for (int c = 0; c < wide; ++c)
+        for (int j = tid; j < n; j += threads)
+          what(j, c);
+    } else {
+      for (int k = tid; k < n * wide; k += threads)
+        what(k >> log2, k & (wide - 1));
+    }
+  };
+  const auto from = [&](int v) { return v ? r.b : r.a; };
+  every([&](int j, int c) {
+    const int64_t e = start + c * next + j * step;
+#pragma unroll
+    for (int v = 0; v < VOLUMES; ++v)
+      staged[j * Q + v * wide + c] = !live(c)             ? cx{0, 0}
+                                     : first && m.load[v] ? taken(m, v, e)
+                                                          : from(v)[e];
+  });
+  for (int k = tid; k < n; k += threads)
+    unit(-2.f * float(2 * k < n ? k : k - n) / float(n), &table[k].y, &table[k].x);
+  __syncthreads();
+#ifdef MRLANG_CARD_ON_HOST // where the transform is written for one thread
+  if (!tid)
+    forward(staged, Q, l, table, 0, 1);
+  __syncthreads();
+#else
+  forward(staged, Q, l, table, tid, threads);
+#endif
+  double by = 0, lo = 0, hi = 0; // touched for the gradient alone: a card's doubles are slow
+  for (int k = tid; k < n * wide; k += threads) {
+    const int c = k & (wide - 1), at = k >> log2;
+    if (!live(c))
+      continue;
+    const uint32_t row = AXIS ? 0 : block * wide + c;
+    const int where[3] = {int(across) + c, int(AXIS == 0 ? row % uint32_t(ny) : other),
+                          int(AXIS == 0 ? row / uint32_t(ny) : other)};
+    const Along of(r, AXIS, where);
+    cx *const x = staged + at * Q + c;
+    const double g =
+        ramp(r, of, int(mrlang_lines::order(l, at)), n, *x, VOLUMES == 2 ? x + wide : nullptr);
+    if (r.what == GRADIENT)
+      lo += of.lo * g, hi += of.hi * g, by += g;
+  }
+  __syncthreads();
+#ifdef MRLANG_CARD_ON_HOST
+  if (!tid)
+    inverse(staged, Q, l, table, 0, 1);
+  __syncthreads();
+#else
+  inverse(staged, Q, l, table, tid, threads);
+#endif
+  every([&](int j, int c) {
+    if (!live(c))
+      return;
+    const int64_t e = start + c * next + j * step;
+#pragma unroll
+    for (int v = 0; v < VOLUMES; ++v) {
+      const cx x = staged[j * Q + v * wide + c];
+      if (last && m.add[v])
+        given(m, v, e, x);
+      else
+        from(v)[e] = x;
+    }
+  });
+  if (r.what == GRADIENT) {
+    __syncthreads();
+    add_up(r.sums, reinterpret_cast<double *>(staged), lo, hi, by);
+  }
+}
+
+/// The same on their own, beside the runtime's transforms.
+__global__ void k_take(Move m, int v) {
+  const Place at(m.nx, WIDE);
+  if (at.x < m.nx && at.own < uint32_t(m.nz * m.ny))
+    m.work[v][at.own * m.nx + at.x] = taken(m, v, at.own * m.nx + at.x);
+}
+__global__ void k_give(Move m, int v) {
+  const Place at(m.nx, WIDE);
+  if (at.x < m.nx && at.own < uint32_t(m.nz * m.ny))
+    given(m, v, at.own * m.nx + at.x, m.work[v][at.own * m.nx + at.x]);
 }
 
 /// The runtime's transform along one axis of a volume.
@@ -358,38 +832,79 @@ void transform(const Move &m, cx *volume, int64_t axis, bool inverse) {
   reinterpret_cast<Fft>(m.fft)(3, &h, int64_t(1) << (2 - axis), inverse ? 1 : 0);
 }
 
+/// Lines of each volume that a block has of a pass along an axis of `n`; 0 if
+/// its transform is not one that a kernel does.
+int tile_of(int64_t n, int volumes, Length *l) {
+  if (!mrlang_lines::length_of(unsigned(n), l))
+    return 0;
+  int wide = WIDE / volumes;
+  while (wide > 1 && sizeof(cx) * size_t(n * (volumes * wide + 1)) > SHARED)
+    wide /= 2;
+  // Fewer than four neighbours are a fraction of what the card fetches.
+  return wide < 4 / volumes ? 0 : wide;
+}
+
 void move(const Move &m) {
   const int volumes = m.what >= TANGENT ? 2 : 1;
   const unsigned all = blocks(m.nx, m.nz * m.ny);
   const cudaStream_t stream = nullptr;
+  const int64_t size[3] = {m.nx, m.ny, m.nz}, voxels = m.nz * m.ny * m.nx;
   double *sums = reinterpret_cast<double *>(m.room);
   if (m.what == GRADIENT)
     cudaMemsetAsync(sums, 0, sizeof(double) * size_t(3 * m.count), stream);
-  for (int v = 0; v < volumes; ++v)
-    if (m.load[v]) {
-      k_take<<<all, BLOCK, 0, stream>>>(m, v);
-    }
+  bool taken = false, given = false;
+  const auto take = [&] {
+    for (int v = 0; v < volumes; ++v)
+      if (m.load[v]) {
+        k_take<<<all, BLOCK, 0, stream>>>(m, v);
+      }
+    taken = true;
+  };
   for (int64_t n = 0; n < m.count; ++n) {
     const int64_t i = m.what == ADJOINT || m.what == GRADIENT ? m.count - 1 - n : n;
-    Ramp r{};
+    Shear r{};
     r.a = m.work[0], r.b = volumes == 2 ? m.work[1] : nullptr;
     r.pass = m.passes[i], r.what = m.what, r.sums = sums + 3 * i;
     if (m.rates)
       r.rate = m.rates[i];
-    r.size[0] = int(m.nx), r.size[1] = int(m.ny), r.size[2] = int(m.nz);
+    for (int a = 0; a < 3; ++a)
+      r.size[a] = int(size[a]);
+    const int64_t axis = r.pass.axis, along = size[axis];
+    Length l;
+    if (const int wide = tile_of(along, volumes, &l)) {
+      const size_t room = std::max(sizeof(cx) * size_t(along * (volumes * wide + 1)),
+                                   sizeof(double) * size_t(3 * PASS));
+      const int64_t lines = voxels / along;
+      const unsigned count = axis ? unsigned((m.nx + wide - 1) / wide * (lines / m.nx))
+                                  : unsigned((lines + wide - 1) / wide);
+      given = n == m.count - 1;
+#define SHEAR(a, v)                                                                                \
+  if (axis == a && volumes == v) {                                                                 \
+    k_shear<a, v><<<count, PASS, room, stream>>>(m, r, l, wide, !taken, given);                    \
+  }
+      SHEAR(0, 1)
+      SHEAR(1, 1) SHEAR(2, 1) SHEAR(0, 2) SHEAR(1, 2) SHEAR(2, 2)
+#undef SHEAR
+          taken = true;
+      continue;
+    }
+    if (!taken)
+      take();
     for (int v = 0; v < volumes; ++v)
-      transform(m, m.work[v], r.pass.axis, false);
+      transform(m, m.work[v], axis, false);
     k_ramp<<<all, BLOCK, 0, stream>>>(r);
     for (int v = 0; v < volumes; ++v)
-      transform(m, m.work[v], r.pass.axis, true);
+      transform(m, m.work[v], axis, true);
   }
+  if (!taken)
+    take();
   for (int v = 0; v < volumes; ++v)
-    if (m.add[v]) {
+    if (m.add[v] && !given) {
       k_give<<<all, BLOCK, 0, stream>>>(m, v);
     }
   if (m.what == GRADIENT && m.count) {
-    cudaMemcpyAsync(m.gradient, sums, sizeof(double) * size_t(3 * m.count),
-                    cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(m.gradient, sums, sizeof(double) * size_t(3 * m.count), cudaMemcpyDeviceToHost,
+                    stream);
     cudaStreamSynchronize(stream);
   }
 }
@@ -405,25 +920,20 @@ int width(int64_t many) {
   return wide;
 }
 
-/// The numbers that a coil's partition takes while its map is made.
-int64_t map_room(const Read &p) { return p.kernels ? (p.ny + p.my) * p.nx : 0; }
+/// The numbers that a coil's partition takes where maps are kernels.
+int64_t map_room(const Read &p) { return p.kernels ? p.my * p.nx : 0; }
 
-/// The maps of a batch, at `room`; none to make where they are given.
-const cx *make_maps(const Read &p, Batch b, cx *room) {
+/// The batch's kernels on x, at `room`; none where maps are given.
+const cx *make_lines(const Read &p, Batch b, cx *room) {
   if (!p.kernels)
     return nullptr;
   const cudaStream_t stream = nullptr;
-  const int64_t all = b.coils * b.many;
-  cx *const lines = room + all * p.ny * p.nx;
-  k_onto_x<<<blocks(p.nx, all * p.my), BLOCK, 0, stream>>>(p, b, lines);
-  k_onto_y<<<blocks(p.nx, all * p.ny), BLOCK, 0, stream>>>(p, b, lines, room);
+  k_onto_x<<<blocks(p.nx, b.coils * b.many * p.my), BLOCK, 0, stream>>>(p, b, room);
   return room;
 }
 
 int64_t normal(const Read &p) {
   const cudaStream_t stream = nullptr;
-  const size_t read = sizeof(cx) * size_t(ROWS * SPAN + p.residues * BLOCK);
-  const size_t spread = sizeof(cx) * size_t((p.residues + p.g) * BLOCK);
   int64_t most = 1;
   for (int64_t q = 0; q < p.groups; ++q)
     most = std::max<int64_t>(most, p.group[q + 1] - p.group[q]);
@@ -446,11 +956,12 @@ int64_t normal(const Read &p) {
     cudaMemsetAsync(sum, 0, sizeof(cx) * size_t(b.many * plane), stream);
     for (b.coil = 0; b.coil < p.coils; b.coil += coils) {
       b.coils = std::min(coils, p.coils - b.coil);
-      b.maps = make_maps(p, b, rows + b.coils * b.many * p.rows * p.nx);
-      k_read<<<blocks(p.nx, b.coils * b.many), BLOCK, read, stream>>>(p, b, rows);
+      b.lines = make_lines(p, b, rows + b.coils * b.many * p.rows * p.nx);
+      read(p, b, rows);
       const size_t column = sizeof(cx) * size_t(b.many * wide);
-      k_couple<<<blocks(p.nx, b.coils * p.rows, wide, 1), BLOCK, column, stream>>>(p, b, rows, wide, lanes);
-      k_spread<<<blocks(p.nx, b.many * (p.ny / p.g)), BLOCK, spread, stream>>>(p, b, rows, sum, true);
+      k_couple<<<blocks(p.nx, b.coils * p.rows, 1, wide), BLOCK, column, stream>>>(p, b, rows, wide,
+                                                                                   lanes);
+      spread(p, b, rows, sum, true);
     }
     k_back<<<blocks(p.nx, b.many * p.ny), BLOCK, 0, stream>>>(p, b, sum);
   }
@@ -459,9 +970,7 @@ int64_t normal(const Read &p) {
 
 int64_t there_or_back(const Read &p) {
   const cudaStream_t stream = nullptr;
-  const size_t read = sizeof(cx) * size_t(ROWS * SPAN + p.residues * BLOCK);
-  const size_t spread = sizeof(cx) * size_t((p.residues + p.g) * BLOCK);
-  // The rows of all partitions, and the maps of as many as leave room for a coil.
+  // The rows of all partitions, and the kernels of as many as leave room for a coil.
   const int64_t held = p.nz * p.rows * p.nx;
   int64_t some = p.kernels ? (p.nz + 3) / 4 : p.nz, coils;
   while ((coils = std::min(p.space / (held + some * map_room(p)), p.coils)) < 1 && some > 1)
@@ -479,20 +988,17 @@ int64_t there_or_back(const Read &p) {
       for (int64_t first = 0; first < p.nz; first += some) {
         Batch a = b;
         a.first = first, a.many = std::min(some, p.nz - first);
-        a.maps = make_maps(p, a, p.room + b.coils * held);
+        a.lines = make_lines(p, a, p.room + b.coils * held);
         call(a);
       }
     };
     if (p.way == READ) {
-      each([&](Batch a) {
-        k_read<<<blocks(p.nx, a.coils * a.many), BLOCK, read, stream>>>(p, a, p.room);
-      });
+      each([&](Batch a) { read(p, a, p.room); });
       k_lines<<<blocks(p.nx, b.coils * p.count), BLOCK, 0, stream>>>(p, b, p.room);
     } else {
-      k_rows<<<blocks(p.nx, b.coils * p.rows, wide, 1), BLOCK, column, stream>>>(p, b, p.room, wide, lanes);
-      each([&](Batch a) {
-        k_spread<<<blocks(p.nx, a.many * (p.ny / p.g)), BLOCK, spread, stream>>>(p, a, p.room, p.image, false);
-      });
+      k_rows<<<blocks(p.nx, b.coils * p.rows, 1, wide), BLOCK, column, stream>>>(p, b, p.room, wide,
+                                                                                 lanes);
+      each([&](Batch a) { spread(p, a, p.room, p.image, false); });
     }
   }
   return 0;

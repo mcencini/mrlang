@@ -4,7 +4,9 @@
 // factors of a product, the rules of NormalRules.cpp rewrite it, and the answer
 // says which factors are left and which are to be made from which.
 //
-// `in`: the number of factors, 1 where the product is a normal operator, then
+// `in`: the number of factors, what is asked (1: the product is a normal
+// operator; 2: the products are terms side by side, and then 4 where they read
+// one input, 8 where they are added), then
 // WORDS values for each factor in the order of the product (the last is applied
 // first):
 //
@@ -15,6 +17,13 @@
 // For a non-uniform transform the last four are the number of axes it
 // transforms, those taken by parity and those that are periodic (a bit each),
 // and nothing.
+//
+// A sum (asked 16) is a list of terms with their numbers in the last two values
+// of the Term before each; a sum inside it stands between Open, which has its
+// number, and Close.
+//
+// Terms side by side come one after the other, a factor of kind Term before
+// each.
 //
 // `name` is the same for factors that are one operator; `adjoint` says that a
 // factor is the adjoint of the operator described.
@@ -27,6 +36,15 @@
 // and whether it is centered; 6, the phase of a unit, and its axis; and 7, the
 // weights, and whether they are a matrix across coefficients.  Before the factors
 // that are summed over units comes 8, their number, and the axes taken by parity.
+// Of terms side by side: 9, the place of the factor of the first term, and bits
+// for whether each term has its own (1), whether it repeats the input (2) and
+// whether it adds the terms up (4); 10, the place of a transform of samples that
+// takes the weights of the terms as its basis.
+// 11: nothing, the product is zero.
+// Of a sum: 12, the number of terms and whether they are blocks laid out along
+// an axis, then for each term 1 with its number and 0 with the place of the
+// product it is among all that were given, which without a number of its own is
+// what the number belongs to.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -55,6 +73,17 @@ enum Kind : int64_t {
   Nufft = 6,
   Units = 7, // a sum over units somebody made
   Real = 8,
+  Term = 9, // the factors of a term follow
+  Zero = 11,
+  Open = 12, // a sum inside the sum: its terms follow, up to
+  Close = 13,
+};
+enum Asked : int64_t {
+  Normal = 1,
+  Beside = 2,
+  Repeats = 4,
+  Adds = 8,
+  Total = 16
 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
@@ -68,6 +97,8 @@ enum Flag : int64_t {
   Matrix = 256,   // Units: may take a matrix for every voxel, when Filled
   Filled = 512,   // Units: has coil maps inside
   Scaled = 1024,  // Real
+  Unplanned = 2048, // Nufft: no grid was chosen for its normal
+  Apart = 4096,     // Open: blocks, not added to each other
 };
 enum Made : int64_t {
   Given = 0,
@@ -79,19 +110,25 @@ enum Made : int64_t {
   Phase = 6,
   Weights = 7,
   Sum = 8,
+  Each = 9,
+  Along = 10,
+  Nothing = 11,
+  Terms = 12,
 };
 
 struct Rewriter {
   MLIRContext context{MLIRContext::Threading::DISABLED};
-  FrozenRewritePatternSet product, normal;
+  FrozenRewritePatternSet product, normal, sums;
   std::mutex busy;
 
   Rewriter() {
     context.allowUnregisteredDialects();
     context.loadDialect<MRIDialect>();
-    RewritePatternSet some(&context), all(&context);
+    RewritePatternSet some(&context), all(&context), adding(&context);
     populateProductRules(some);
     populateNormalRules(all);
+    populateSumRules(adding);
+    sums = std::move(adding);
     product = std::move(some);
     normal = std::move(all);
   }
@@ -141,6 +178,17 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   };
   // A weight's place is that of the first factor that has it.
   auto from = [](Value w) { return placeOf(cast<BlockArgument>(w).getLoc()); };
+  if (isa<ZeroOp>(plain))
+    return say(Nothing, 0, 0);
+  if (auto sum = dyn_cast<SumOp>(plain)) {
+    say(Terms, sum.getTerms().size(), sum.getApart());
+    for (auto [term, re, im] :
+         llvm::zip_equal(sum.getTerms(), sum.getRe(), sum.getIm())) {
+      say(Number, bits(llvm::APFloat(re)), bits(llvm::APFloat(im)));
+      say(Given, placeOf(term.getLoc()), 0);
+    }
+    return;
+  }
   if (auto units = dyn_cast<UnitsOp>(plain)) {
     if (!units.getBody().getDefiningOp<OpaqueOp>()) {
       int64_t parity = 0, inside = 0;
@@ -153,6 +201,13 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
       count += inside;
       return;
     }
+  } else if (auto each = dyn_cast<EachOp>(plain)) {
+    return say(Each, placeOf(each.getLoc()),
+               (each.getOf().size() > 1) | each.getRepeat() << 1 |
+                   each.getSum() << 2);
+  } else if (auto nufft = dyn_cast<NufftOp>(plain)) {
+    if (nufft.getSizes().empty() && nufft.getBasis())
+      return say(Along, placeOf(nufft.getLoc()), 0);
   } else if (auto pad = dyn_cast<PadOp>(plain)) {
     return say(Fill, pad.getCorner(), adjoint);
   } else if (auto phase = dyn_cast<PhaseOp>(plain)) {
@@ -197,7 +252,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
 
   MLIRContext *context = &rewriter.context;
   const int64_t count = *in++;
-  const bool isNormal = *in++ != 0;
+  const int64_t asked = *in++;
   if (count < 1)
     return -1;
 
@@ -208,7 +263,28 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   OpBuilder b = OpBuilder::atBlockEnd(module->getBody());
   Type real32 = b.getF32Type(), complex64 = ComplexType::get(real32);
   llvm::SmallDenseMap<int64_t, Value, 8> named, others;
-  SmallVector<Value> factors;
+  SmallVector<Value> factors, terms;
+  // The sums that are open, the outermost first, and the product a term is.
+  struct Adding {
+    SmallVector<Value> of;
+    SmallVector<double> re, im;
+    LinopType type;
+    bool apart;
+  };
+  SmallVector<Adding> adding;
+  const bool total = asked & Total;
+  int64_t leaves = 0, opened = -1;
+  auto ended = [&]() { // the product of the factors so far is a term
+    if (opened < 0)
+      return true;
+    if (factors.empty())
+      return false;
+    adding.back().of.push_back(b.create<ComposeOp>(
+        placed(context, leaves++), factors));
+    factors.clear();
+    opened = -1;
+    return true;
+  };
 
   for (int64_t place = 0; place < count; ++place, in += WORDS) {
     const int64_t kind = in[0], name = in[2], flags = in[3];
@@ -216,8 +292,37 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       if (in[k] < 0 || in[k] > 64)
         return -1;
     Location loc = placed(context, place);
+    if (kind == Term && !total) {
+      if (!(asked & Beside) || (place && factors.empty()))
+        return -1;
+      if (place)
+        terms.push_back(b.create<ComposeOp>(loc, factors));
+      factors.clear();
+      continue;
+    }
     auto type = LinopType::get(context, tensor(in[4], complex64),
                                tensor(in[5], complex64));
+    if (total && (kind == Term || kind == Open || kind == Close)) {
+      if (!ended())
+        return -1;
+      if (kind == Close) {
+        if (adding.size() < 2 || adding.back().of.empty())
+          return -1;
+        Adding one = adding.pop_back_val();
+        adding.back().of.push_back(b.create<SumOp>(
+            loc, one.type, one.of, one.re, one.im, one.apart));
+        continue;
+      }
+      if (adding.empty())
+        adding.push_back({{}, {}, {}, type, false});
+      adding.back().re.push_back(real(in[8]));
+      adding.back().im.push_back(real(in[9]));
+      if (kind == Open)
+        adding.push_back({{}, {}, {}, type, bool(flags & Apart)});
+      else
+        opened = place;
+      continue;
+    }
     auto weight = [&]() {
       Value &w = named[name];
       if (!w)
@@ -256,7 +361,9 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       if (!size)
         size = weights.addArgument(b.getIndexType(), loc);
       f = b.create<NufftOp>(loc, type, weight(),
-                            SmallVector<Value>(in[4] * 2, size), axes,
+                            SmallVector<Value>(
+                                (flags & Unplanned) ? 0 : in[4] * 2, size),
+                            axes,
                             bitsOf(in[7]), bitsOf(in[8]), bool(flags & Basis),
                             bool(flags & Centered));
       break;
@@ -278,6 +385,9 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<RealPartOp>(loc, type, count, scale);
       break;
     }
+    case Zero:
+      f = b.create<ZeroOp>(loc, type);
+      break;
     default:
       f = b.create<OpaqueOp>(loc, type, name, bool(flags & Isometry),
                              bool(flags & Coisometry),
@@ -289,10 +399,29 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   // An operation nobody knows is never dropped, and so keeps the answer.
   Location loc = placed(context, 0);
   OperationState state(loc, "answer.is");
-  state.addOperands(b.create<ComposeOp>(loc, factors).getResult());
+  Value product;
+  if (total) {
+    if (!ended() || adding.size() != 1)
+      return -1;
+    Adding &one = adding.front();
+    product =
+        b.create<SumOp>(loc, one.type, one.of, one.re, one.im, one.apart);
+  } else if (factors.empty()) {
+    return -1;
+  } else {
+    product = b.create<ComposeOp>(loc, factors);
+  }
+  if (asked & Beside) {
+    terms.push_back(product);
+    product = b.create<BatchOp>(loc, product.getType(), terms,
+                                bool(asked & Repeats), bool(asked & Adds));
+  }
+  state.addOperands(product);
   Operation *answer = b.create(state);
   if (failed(applyPatternsAndFoldGreedily(
-          *module, isNormal ? rewriter.normal : rewriter.product)))
+          *module, total              ? rewriter.sums
+                   : (asked & Normal) ? rewriter.normal
+                                      : rewriter.product)))
     return -1;
 
   SmallVector<int64_t> words;
