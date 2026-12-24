@@ -197,6 +197,12 @@ CARDS = r"""
 namespace mrlang_lines {
 struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
+struct Blocks { unsigned threads, lines; };
+enum { PASS_STRIDED, PASS_INNER, PASS_MIXED };
+#define MRLANG_LINES_FULL 6
+#define MRLANG_LINES_SHARED 49152
+Tune& tune(void);
+inline size_t shared_of(unsigned P, unsigned T) { return 8 * P * (T + 2); }
 struct Ends;
 inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
 void* scratch(int, size_t); const cplx* twiddles(unsigned);
@@ -204,11 +210,13 @@ void* scratch(int, size_t); const cplx* twiddles(unsigned);
 using cudaStream_t = int*;  /* a stream or an event is the card it is of */
 using cudaEvent_t = int*;
 enum cudaError_t { cudaSuccess = 0, wrong = 1 };
-enum { cudaMemcpyHostToDevice, cudaEventDisableTiming };
+enum { cudaMemcpyHostToDevice, cudaEventDisableTiming, cudaDevAttrMultiProcessorCount };
 extern "C" { inline int device = 0; inline int strays = 0; }
 inline std::map<void*, int> where;
 inline cudaError_t cudaGetDevice(int* d) { *d = device; return cudaSuccess; }
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }
+inline cudaError_t cudaDeviceGetAttribute(int* n, int, int d) {
+  *n = 10 * (d + 1); return cudaSuccess; }
 inline cudaError_t cudaMalloc(void** p, size_t n) {
   *p = malloc(n); where[*p] = device; return cudaSuccess; }
 inline cudaError_t cudaFree(void* p) {
@@ -230,7 +238,10 @@ DRIVE = r"""
 namespace mrlang_lines {
 void after_middle(cudaStream_t);
 void before_middle(cudaStream_t);
+unsigned processors(void);
+Blocks found(unsigned, unsigned, unsigned, size_t);
 }
+extern "C" int mrlang_lines_blocks(int, int, int, int, int, int);
 extern "C" void mrlang_lines_middle_marks(void);
 extern "C" int mrlang_lines_marked_wait(void*);
 extern "C" void mrlang_lines_release(void);
@@ -250,6 +261,10 @@ int main() {
       after_middle(&streams[device]);
       if (!mrlang_lines_marked_wait(&streams[device])) return 3;
       if (mrlang_lines_marked_wait(&streams[device])) return 4;  /* once */
+      /* What suits one card is not taken for the other. */
+      if (processors() != 10u * (device + 1)) return 8;
+      if (found(0, 64, 1, 1000).threads != (round ? 64u * (device + 1) : 0u)) return 9;
+      mrlang_lines_blocks(0, 64, 1, device ? 5 : 6, 64 * (device + 1), 4);
     }
   if (mrlang_lines_held_bytes() != 300) return 5;
   device = 0;

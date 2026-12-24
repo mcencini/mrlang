@@ -14,6 +14,7 @@
 //                                they turn into kernels like everything else
 //                                (a memref.copy would be a host memcpy on
 //                                device pointers).
+//   mri-paired-accesses          a complex number moves by one instruction.
 //
 // and one used by the CPU pipeline:
 //
@@ -27,6 +28,7 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -335,9 +337,90 @@ struct ParallelizeOuterLoopsPass
   }
 };
 
+/// A complex<f32> reaches the NVPTX back end as a struct of two floats, which
+/// it loads and stores one float at a time.  As a vector of two it is one
+/// 64-bit access, CUDA's float2.  Such an access must be aligned to 8 bytes:
+/// complex data in a card's memory is, wherever it starts, but a kernel's own
+/// stack slots need not be and are left alone.
+struct PairedAccessesPass
+    : PassWrapper<PairedAccessesPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PairedAccessesPass)
+  StringRef getArgument() const final { return "mri-paired-accesses"; }
+  StringRef getDescription() const final {
+    return "Load and store complex<f32> in device memory as one 64-bit word";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<LLVM::LLVMDialect>();
+  }
+
+  static bool isPair(Type type) {
+    auto pair = dyn_cast<LLVM::LLVMStructType>(type);
+    return pair && !pair.isOpaque() && !pair.isPacked() &&
+           pair.getBody().size() == 2 &&
+           llvm::all_of(pair.getBody(), [](Type t) { return t.isF32(); });
+  }
+
+  /// Whether an address is computed from an argument of the kernel.
+  static bool isGiven(Value address) {
+    while (auto gep = address.getDefiningOp<LLVM::GEPOp>())
+      address = gep.getBase();
+    auto arg = dyn_cast<BlockArgument>(address);
+    return arg && arg.getOwner()->isEntryBlock() &&
+           isa<LLVM::LLVMFuncOp>(arg.getOwner()->getParentOp());
+  }
+
+  void runOnOperation() override {
+    SmallVector<LLVM::LoadOp> loads;
+    SmallVector<LLVM::StoreOp> stores;
+    getOperation().walk([&](gpu::GPUModuleOp module) {
+      module.walk([&](LLVM::LoadOp op) {
+        if (!op.getVolatile_() && isPair(op.getType()) && isGiven(op.getAddr()))
+          loads.push_back(op);
+      });
+      module.walk([&](LLVM::StoreOp op) {
+        if (!op.getVolatile_() && isPair(op.getValue().getType()) &&
+            isGiven(op.getAddr()))
+          stores.push_back(op);
+      });
+    });
+
+    auto place = [](OpBuilder &b, Location loc, int64_t i) -> Value {
+      return b.create<LLVM::ConstantOp>(loc, b.getI32Type(),
+                                        b.getI32IntegerAttr(i));
+    };
+    Type two = VectorType::get(2, Float32Type::get(&getContext()));
+
+    for (LLVM::LoadOp op : loads) {
+      OpBuilder b(op);
+      Location loc = op.getLoc();
+      Value word = b.create<LLVM::LoadOp>(loc, two, op.getAddr(), 8);
+      Value pair = b.create<LLVM::UndefOp>(loc, op.getType());
+      for (int64_t i : {0, 1}) {
+        Value part =
+            b.create<LLVM::ExtractElementOp>(loc, word, place(b, loc, i));
+        pair = b.create<LLVM::InsertValueOp>(loc, pair, part, i);
+      }
+      op.replaceAllUsesWith(pair);
+      op.erase();
+    }
+    for (LLVM::StoreOp op : stores) {
+      OpBuilder b(op);
+      Location loc = op.getLoc();
+      Value word = b.create<LLVM::UndefOp>(loc, two);
+      for (int64_t i : {0, 1}) {
+        Value part = b.create<LLVM::ExtractValueOp>(loc, op.getValue(), i);
+        word = b.create<LLVM::InsertElementOp>(loc, word, part, place(b, loc, i));
+      }
+      b.create<LLVM::StoreOp>(loc, word, op.getAddr(), 8);
+      op.erase();
+    }
+  }
+};
+
 } // namespace
 
 void mrlang::mri::registerDevicePasses() {
+  PassRegistration<PairedAccessesPass>();
   PassRegistration<ParallelizeOuterLoopsPass>();
   PassRegistration<CopiesToLinalgPass>();
   PassRegistration<ReductionsInnermostPass>();
