@@ -1,0 +1,41 @@
+{"device": "A40", "case": "cartesian", "shape": [192, 192, 192], "coils": 8, "variant": "plain", "ms": 20.15, "peak_MiB": 1052, "commit": "71dc3ad"}
+{"device": "A40", "case": "cartesian", "shape": [192, 192, 192], "coils": 8, "variant": "lines", "ms": 23.75, "peak_MiB": 1046, "commit": "71dc3ad"}
+{"device": "A40", "case": "cartesian", "shape": [64, 256, 384], "coils": 8, "variant": "plain", "ms": 17.7, "peak_MiB": 970, "commit": "26253bd"}
+{"device": "A40", "case": "cartesian", "shape": [64, 256, 384], "coils": 8, "variant": "lines", "ms": 16.4, "peak_MiB": 964, "commit": "26253bd"}
+{"device": "A40", "case": "subspace", "shape": [192, 192, 192], "coils": 8, "variant": "plain", "ms": 94.65, "peak_MiB": 3024, "commit": "71dc3ad", "rank": 4}
+{"device": "A40", "case": "subspace", "shape": [192, 192, 192], "coils": 8, "variant": "lines", "ms": 85.12, "peak_MiB": 2802, "commit": "71dc3ad", "rank": 4}
+{"device": "A40", "case": "subspace", "shape": [64, 256, 256], "coils": 8, "variant": "plain", "ms": 56.3, "peak_MiB": 1924, "commit": "26253bd", "rank": 4}
+{"device": "A40", "case": "subspace", "shape": [64, 256, 256], "coils": 8, "variant": "lines", "ms": 40.6, "peak_MiB": 1790, "commit": "26253bd", "rank": 4}
+{"device": "A40", "case": "igrog", "shape": [192, 192, 192], "coils": 8, "variant": "plain", "ms": 91.5, "peak_MiB": 2270, "commit": "26253bd", "rank": 4}
+{"device": "A40", "case": "igrog", "shape": [192, 192, 192], "coils": 8, "variant": "lines", "ms": 84.0, "peak_MiB": 2048, "commit": "26253bd", "rank": 4}
+{"device": "A40", "case": "cine", "shape": [384, 384], "coils": 8, "variant": "plain", "ms": 7.0, "peak_MiB": 504, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [384, 384], "coils": 8, "variant": "lines", "ms": 13.9, "peak_MiB": 468, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "wave", "shape": [192, 192, 192], "coils": 8, "variant": "plain", "ms": 267.9, "peak_MiB": 1376, "commit": "26253bd"}
+{"device": "A40", "case": "wave", "shape": [192, 192, 192], "coils": 8, "variant": "lines", "ms": 67.2, "peak_MiB": 1370, "commit": "26253bd"}
+{"device": "A40", "case": "wave", "shape": [64, 256, 256], "coils": 8, "variant": "plain", "ms": 111.1, "peak_MiB": 946, "commit": "26253bd"}
+{"device": "A40", "case": "wave", "shape": [64, 256, 256], "coils": 8, "variant": "lines", "ms": 34.1, "peak_MiB": 940, "commit": "26253bd"}
+{"device": "A40", "case": "shuffling", "shape": [64, 192, 192], "coils": 8, "variant": "plain", "ms": 213.1, "peak_MiB": 2106, "commit": "26253bd", "rank": 4}
+{"device": "A40", "case": "shuffling", "shape": [64, 192, 192], "coils": 8, "variant": "lines", "ms": 90.8, "peak_MiB": 1884, "commit": "26253bd", "rank": 4}
+{"device": "A40", "case": "stack", "shape": [192, 192, 192], "coils": 8, "variant": "plain", "ms": 81.7, "peak_MiB": 1322, "commit": "26253bd"}
+{"device": "A40", "case": "stack", "shape": [192, 192, 192], "coils": 8, "variant": "lines", "ms": 95.8, "peak_MiB": 1324, "commit": "26253bd"}
+{"device": "A40", "case": "cine", "shape": [128, 128], "coils": 8, "variant": "plain", "ms": 0.59, "peak_MiB": 364, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [128, 128], "coils": 8, "variant": "plain-each", "ms": 1.01, "peak_MiB": 346, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [192, 192], "coils": 8, "variant": "plain", "ms": 1.57, "peak_MiB": 374, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [192, 192], "coils": 8, "variant": "plain-each", "ms": 1.02, "peak_MiB": 366, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [256, 256], "coils": 8, "variant": "plain", "ms": 3.05, "peak_MiB": 392, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [256, 256], "coils": 8, "variant": "plain-each", "ms": 1.51, "peak_MiB": 366, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [384, 384], "coils": 8, "variant": "plain", "ms": 6.91, "peak_MiB": 498, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "cine", "shape": [384, 384], "coils": 8, "variant": "plain-each", "ms": 5.6, "peak_MiB": 436, "commit": "26253bd", "frames": 20}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 4, "variant": "plain", "ms": 295, "peak_MiB": 5978, "commit": "bb0ef2f", "rank": 4}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 4, "variant": "lines", "ms": 109, "peak_MiB": 2956, "commit": "bb0ef2f", "rank": 4, "bf16": 1}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 4, "variant": "lines-dx", "ms": 73, "peak_MiB": 2954, "commit": "bb0ef2f", "rank": 4, "bf16": 1}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 2, "variant": "lines", "ms": 106, "peak_MiB": 6272, "commit": "bb0ef2f", "rank": 4, "bf16": 1}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 2, "variant": "lines-dx", "ms": 70, "peak_MiB": 6272, "commit": "bb0ef2f", "rank": 4, "bf16": 1}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 4, "variant": "lines", "ms": 174, "peak_MiB": 2006, "commit": "bb0ef2f", "rank": 4, "bf16": 1, "splits": 2}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 4, "variant": "lines-dx", "ms": 115, "peak_MiB": 2006, "commit": "bb0ef2f", "rank": 4, "bf16": 1, "splits": 2}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 2, "variant": "lines-dx", "ms": 114, "peak_MiB": 3996, "commit": "bb0ef2f", "rank": 4, "bf16": 1, "splits": 2}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 2, "variant": "lines", "ms": 165, "peak_MiB": 3996, "commit": "bb0ef2f", "rank": 4, "bf16": 1, "splits": 2}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "variant": "lines-dx", "ms": 146, "peak_MiB": 3170, "commit": "bb0ef2f", "rank": 4, "bf16": 1}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "variant": "lines-dx", "ms": 227, "peak_MiB": 2222, "commit": "bb0ef2f", "rank": 4, "bf16": 1, "splits": 2}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 4, "variant": "lines-dx", "ms": 82, "peak_MiB": 2654, "commit": "c9d8a8f", "rank": 4, "bf16": 1, "splits": 1}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 4, "variant": "lines-dx", "ms": 220, "peak_MiB": 1738, "commit": "c9d8a8f", "rank": 4, "bf16": 1, "splits": 3}
