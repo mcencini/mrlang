@@ -53,7 +53,8 @@ parser.add_argument("--cpu", action="store_true", help="a dry run of this script
 args = parser.parse_args()
 dev = "cpu" if args.cpu else "cuda"
 if args.budget:
-    mr.memory(budget=args.budget).__enter__()
+    _budget = mr.memory(budget=args.budget)  # held: it ends with its object
+    _budget.__enter__()
 
 
 def card() -> float:

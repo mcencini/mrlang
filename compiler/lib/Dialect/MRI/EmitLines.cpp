@@ -1003,6 +1003,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     Pointwise J;
     const bool joint = static_cast<bool>(plan.joint);
     const bool model = joint || static_cast<bool>(plan.into);
+    // Flat images with coils: the model once an image, not once a coil.
+    const bool perImage = model && coils && d == 2;
     int frames = -1, coilMaps = -1; // the arguments of a joint derivative
     if (joint) {
       // (images, parameters, *grid), (images, *grid), (coils, *grid): the
@@ -1150,7 +1152,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << (plan.scale >= 0 ? "\tconst cplx* amp;\n" : "")
          << (joint ? "\tconst cplx *coil, *frame; /* this coil's map, this image */\n"
                      "\tsize_t own; /* where the unknown map of this coil lies */\n"
-                   : "");
+                   : "")
+         << (perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx *sum, *back; /* this image from the maps, and back, for all its coils */\n#endif\n" : "");
     if (at >= 0)
       os << "\tconst int* at;\n\tsize_t kept;\n";
     if (inside || pair)
@@ -1249,9 +1252,52 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       choose("add_to", "g, v");
       os << "\t}\n}\n\n";
     }
-    const char *read = model ? "image_at(r, g)" : "r.src[g]";
+    // The coils of an image share what the signal model makes of the maps:
+    // on the host that is one volume, made before them and gone back through
+    // after them, a map after the other so that the loops vectorize.  A coil
+    // then reads and writes images, with no choice left for every value.
+    if (perImage) {
+      const bool scaled = plan.scale >= 0;
+      const std::string weight = J.complex ? "j[g]" : "widen(j[g])";
+      const std::string scale = J.complex ? "cmul" : "cscale";
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "inline void maps_to_image(const Run& r, size_t from, size_t to)\n{\n"
+         << "\tcplx* const v = r.sum;\n\n"
+         << "\tfor (size_t g = from; g < to; g++)\n\t\tv[g] = r.back[g] = czero();\n\n"
+         << "\tfor (unsigned k = 0; k < r.maps; k++) {\n\n"
+         << "\t\tconst cplx* x = r.src + k * r.V;\n\t\tconst " << ctype(J) << "* j = r.jac + k * r.step;\n"
+         << "\t\tconst float im = (k < r.reals) ? 0.f : 1.f;\n\n"
+         << "\t\tMRLANG_APART\n\t\tfor (size_t g = from; g < to; g++) {\n\n"
+         << "\t\t\tcplx one = x[g];\n\n\t\t\tone.y *= im;\n"
+         << "\t\t\tv[g] = cadd(v[g], " << scale << "(one, " << weight << "));\n\t\t}\n";
+      if (scaled)
+        os << "\n\t\tif (k + 1 == r.reals) {\n\n\t\t\tMRLANG_APART\n"
+           << "\t\t\tfor (size_t g = from; g < to; g++)\n\t\t\t\tv[g] = cmul(v[g], r.amp[g]);\n\t\t}\n";
+      os << "\t}\n}\n\n"
+         << "inline void image_to_maps(const Run& r, size_t from, size_t to)\n{\n"
+         << "\tconst cplx* const v = r.back;\n\n"
+         << "\tfor (unsigned k = 0; k < r.maps; k++) {\n\n"
+         << "\t\tcplx* x = r.dst + k * r.V;\n\t\tconst " << ctype(J) << "* j = r.jac + k * r.step;\n"
+         << "\t\tconst bool real = k < r.reals;\n\t\tconst float im = real ? 0.f : 1.f;\n\n"
+         << "\t\tMRLANG_APART\n\t\tfor (size_t g = from; g < to; g++) {\n\n"
+         << "\t\t\tcplx one = " << scale << (J.complex ? "c(" : "(")
+         << (scaled ? "real ? cmulc(v[g], r.amp[g]) : v[g]" : "v[g]") << ", " << weight << ");\n\n"
+         << "\t\t\tone.y *= im;\n\t\t\tx[g] = cadd(x[g], one);\n\t\t}\n\t}\n}\n#endif\n\n";
+      // What a coil reads and writes then: the image, not the maps.
+      os << "MRLANG_DEVICE cplx value_at(const Run& r, size_t g)\n{\n"
+         << "#ifdef MRLANG_LINES_LIBRARY\n\treturn "
+         << (joint ? "cadd(cmul(r.sum[g], r.coil[g]), cmul(r.src[r.own + g], r.frame[g]))" : "r.sum[g]")
+         << ";\n#else\n\treturn image_at(r, g);\n#endif\n}\n\n"
+         << "MRLANG_DEVICE void add_value(const Run& r, size_t g, cplx v)\n{\n"
+         << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << (joint ? "\tr.dst[r.own + g] = cadd(r.dst[r.own + g], cmulc(v, r.frame[g]));\n"
+                     "\tr.back[g] = cadd(r.back[g], cmulc(v, r.coil[g]));\n"
+                   : "\tr.back[g] = cadd(r.back[g], v);\n")
+         << "#else\n\tadd_at(r, g, v);\n#endif\n}\n\n";
+    }
+    const char *read = perImage ? "value_at(r, g)" : model ? "image_at(r, g)" : "r.src[g]";
     std::string write =
-        model ? "add_at(r, g, v);\n\t}\n"
+        model ? std::string(perImage ? "add_value" : "add_at") + "(r, g, v);\n\t}\n"
               : std::string("cplx now = ") +
                     (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") +
                     ";\n\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : 0.;\n\n"
@@ -1563,6 +1609,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\tEnds* const ends = ends_for(" << (spread ? "V" : "V * count * items") << ");\n\n";
     if (model) {
       std::string a = std::to_string(J.arg);
+      if (perImage)
+        os << "#ifdef MRLANG_LINES_LIBRARY\n\tr.sum = r.back = nullptr;\n#endif\n";
       os << "\tr.maps = (unsigned)z" << a << "_1;\n\tr.reals = "
          << (plan.real ? "(unsigned)a" + std::to_string(argumentOf(plan.real.getCount())) : std::string("0"))
          << ";\n";
@@ -1621,12 +1669,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     const bool flats = d == 2;
     if (flats)
       os << "\tbool flat = false; /* a thread has the plane to itself */\n\n\t(void)flat;\n\n";
+    const char *imageAt =
+        perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\t\t\tr.sum = sum + b * V;\n\t\t\tr.back = back + b * V;\n#endif\n" : "";
     os << "\tauto one = [&](Run r, cplx* dst, cplx* first, cplx* second, size_t f, size_t c) {\n\n"
        << "\t\tbool ok = true;\n\n\t\t(void)f;\n\t\t(void)c;\n\n"
+       << (perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\t\tcplx *const sum = r.sum, *const back = r.back;\n#endif\n\n" : "")
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.src = src"
        << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
-       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt << imageAt
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
@@ -1704,7 +1755,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.dst = dst"
        << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
-       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt << imageAt
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {
@@ -1742,7 +1793,35 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\treturn planes_apart(items, A * count, dst, 0, false, [&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\tbool ok = true;\n\n\t\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
            << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\t}\n\n";
-      if (coils || !apart)
+      if (perImage)
+        os << "\t/* Coils c0 to c1 of an image, `images` with room for it and what comes back. */\n"
+           << "\tauto seen = [&](cplx* to, cplx* at, cplx* then, cplx* images, size_t f, size_t c0, size_t c1) {\n\n"
+           << "\t\tRun q = r;\n\t\tbool ok = true;\n\n\t\tq.src = src;\n\t\tq.dst = to;\n\n"
+           << "\t\tauto each = [&](void (*fnc)(const Run&, size_t, size_t)) {\n\n"
+           << "\t\t\tfor (size_t b = 0; b < count; b++) {\n\n"
+           << "\t\t\t\tq.jac = " << jacAt << ";\n"
+           << "\t\t\t\tq.sum = images + b * V;\n\t\t\t\tq.back = images + (count + b) * V;\n"
+           << "\t\t\t\tover_threads(V, [&](size_t begin, size_t end) {\n\n"
+           << "\t\t\t\t\tfor (size_t g = begin; g < end; g += 1024)\n"
+           << "\t\t\t\t\t\tfnc(q, g, (end < g + 1024) ? end : g + 1024);\n\t\t\t\t});\n\t\t\t}\n\t\t};\n\n"
+           << "\t\teach(maps_to_image);\n\n"
+           << "\t\tq.sum = images;\n\t\tq.back = images + count * V;\n\n"
+           << "\t\tfor (size_t c = c0; ok && (c < c1); c++)\n\t\t\tok = one(q, to, at, then, f, c);\n\n"
+           << "\t\teach(image_to_maps);\n\n\t\treturn ok;\n\t};\n\n"
+           << "\tconst size_t held = (A + 2 * V) * count;\n\n"
+           << "\tif (side_by_side(items, A * count, true) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+           << "\t\treturn planes_apart(items, held, dst, " << out << ", true, "
+           << "[&](size_t f, cplx* to, cplx* at) {\n\n"
+           << "\t\t\treturn seen(to, at, at, at + A * count, f, 0, coils);\n\t\t}) ? 0 : 4;\n\t}\n\n"
+           << "\tif (side_by_side(items * coils, A * count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+           << "\t\treturn planes_apart(items * coils, held, dst, " << out << ", true, "
+           << "[&](size_t i, cplx* to, cplx* at) {\n\n"
+           << "\t\t\treturn seen(to, at, at, at + A * count, i / coils, i % coils, i % coils + 1);\n\t\t}) ? 0 : 4;\n\t}\n\n"
+           << "\tstd::vector<cplx> images(2 * V * count);\n\n"
+           << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
+           << "\t\tok = seen(dst, first, second, images.data(), f, 0, coils);\n\n"
+           << "\treturn ok ? 0 : 4;\n";
+      else if (coils || !apart)
         os << "\tif (side_by_side(items * coils, A * count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items * coils, A * count, dst, " << out << ", true, "
            << "[&](size_t i, cplx* to, cplx* at) {\n\n"

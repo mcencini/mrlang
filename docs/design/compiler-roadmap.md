@@ -566,7 +566,14 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    coils, synthetic data, one FISTA iteration, two runs each: 318 and 333 ms,
    47 MiB, against 358 and 328 ms, 44 MiB with the prior in Python.  The normal
    operator, signal model and coil maps included, is nearly all of it.
-8. Next: networks as pieces, stacks, blocks of unrolled networks.
+8. **The coils of an image share the signal model** (`mri-emit-lines`,
+   `maps_to_image` and `image_to_maps`; flat images, on the host): the sum over
+   the maps is made once an image, a map after the other, and gone back through
+   once, instead of in every coil's load and store.  The joint kernel of the
+   T1 case, 51 images, 3 coils, 4 cores: 247 ms against 310 to 350.  A choice
+   between the two ways for every value, inside the load, had taken all of the
+   gain: the loops no longer vectorized.
+9. Next: networks as pieces, stacks, blocks of unrolled networks.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
