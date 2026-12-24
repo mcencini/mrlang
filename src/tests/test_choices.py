@@ -195,7 +195,7 @@ def test_both_kernels_of_an_operator_agree(monkeypatch):
     assert (found[0] - found[1]).norm() < 1e-6 * found[0].norm()
 
 
-def _gridded(coils, rank, shape, places=None):
+def _gridded(coils, rank, shape, places=None, kept=None):
     """The normal operator of samples on the grid with a basis, its matrix
     kept where they lie; shapes only."""
     from mrlang._linop import _Compose, keep_places
@@ -207,26 +207,29 @@ def _gridded(coils, rank, shape, places=None):
         T = torch.zeros((), dtype=torch.bfloat16).expand(rank * (rank + 1) // 2, *shape)
         weights, places = keep_places(T, near)
     else:
-        weights = torch.zeros(rank * (rank + 1) // 2, int(places.max()) + 1)
+        kept = int(places.max()) + 1 if kept is None else kept
+        weights = torch.zeros(()).expand(rank * (rank + 1) // 2, kept)
     K = mr.Mix(weights, full, axis=1, packed=True, places=places)
     maps = torch.ones((), dtype=torch.complex64).expand(coils, 1, *shape)
     C = mr.Coils(maps, (rank, *shape))
     return _Compose([C.H, F.H, K, F, C])
 
 
-def test_the_library_transform_with_the_rest_inside_it_is_the_least_work():
+@pytest.mark.parametrize("n, coils, ms", [(192, 8, 69.34), (256, 6, 122.18)])
+def test_the_library_transform_with_the_rest_inside_it(n, coils, ms):
     """On a card, gridded samples with a basis: two transforms for a coil and a
     coefficient, and nothing between them but the matrix where samples lie.
-    bartorch's such kernel took 112 ms on the A40 at 256^3 with 6 coils."""
+    Timed on the A40, where the plain kernels took 91.6 and 164.2 ms."""
     m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
-    op = _gridded(6, 4, (128,) * 3)
+    shape = (n,) * 3
+    places = torch.zeros((), dtype=torch.int32).expand(shape)
+    op = _gridded(1, 4, shape, places, kept=round(0.393 * n**3))
     took = {
-        way: _choices.seconds(getattr(_counts, way)(op), m)
+        way: 1e3 * coils * _choices.seconds(getattr(_counts, way)(op), m)
         for way in ("plain", "lines", "callbacks")
     }
-    assert min(took, key=took.get) == "callbacks"
-    # Eight times the points: eight times the work, to the length's logarithm.
-    assert 8 * took["callbacks"] == pytest.approx(0.1147, rel=0.15)
+    assert took["callbacks"] == pytest.approx(ms, rel=0.1)
+    assert took["callbacks"] == min(took.values())
 
 
 def test_what_runs_inside_the_library_transform():

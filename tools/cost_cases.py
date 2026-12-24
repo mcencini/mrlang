@@ -7,12 +7,16 @@ are single numbers spread over their shapes and hold no memory.
 """
 
 import json
+import math
 import pathlib
 
 import torch
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
 from mrlang._schedules import convolution
 
+#: Of the grid, the part with samples in ``bench_encodings.py``'s igrog case:
+#: half as many as grid points, thrown at random.
+KEPT = 1 - math.exp(-0.5)
 FILE = pathlib.Path(__file__).resolve().parents[1] / "bench" / "timings.jsonl"
 
 
@@ -53,7 +57,14 @@ def made(r: dict):
         return _around([C, transform(shape, axes)], [S, S.H])
     if case in ("subspace", "igrog"):
         shape = (c, rank, *n)
-        M = Mix(_of((entries, *n), real), shape, axis=1, packed=True)
+        if case == "igrog":  # kept at the places that have samples
+            points = round(KEPT * math.prod(n))
+            places = _of(n, torch.int32)
+            M = Mix(
+                _of((entries, points), real), shape, axis=1, packed=True, places=places
+            )
+        else:
+            M = Mix(_of((entries, *n), real), shape, axis=1, packed=True)
         return _around([Coils(_of((c, 1, *n)), shape[1:]), transform(shape, axes)], [M])
     if case in ("wave", "shuffling"):
         lead = (c,) if case == "wave" else (c, rank)

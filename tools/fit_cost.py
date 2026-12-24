@@ -85,8 +85,6 @@ def passes(r: dict) -> tuple[list, int]:
         times, r["coils"] = times * r["coils"], 1  # a coil at a time
     op = cost_cases.made(r)
     name = r["variant"].partition("-")[0]
-    if name == "callbacks":
-        _choices.inside(op)  # what the count skips
     return getattr(_counts, name)(op), times
 
 

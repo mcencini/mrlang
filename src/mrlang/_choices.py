@@ -100,14 +100,14 @@ MACHINES: dict[str, Machine] = {
 #: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
-        "memory": 0.875,
-        "cache": 2.41,
-        "library": 4.25,
+        "memory": 0.876,
+        "cache": 2.32,
+        "library": 4.4,
         "apart": 0.153,
-        "lines": 0.945,
-        "launch": 0.45,
-        "products": 135.0,
-        "fast": 13.8,
+        "lines": 0.942,
+        "launch": 0.453,
+        "products": 138.0,
+        "fast": 13.6,
         "crossing": 0.988,
     },
     "cpu": {
