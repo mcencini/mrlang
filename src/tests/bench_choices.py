@@ -10,7 +10,8 @@ and one line is written for each: the encoding, its sizes, the way, the median t
 and the peak. ``--schedules`` draws samples off the grid only and runs every
 schedule of their normal operator, with whatever kernels a user gets: the frequency
 sets, the doubled grid, bartorch's pairs and octet, the generated kernels whole and
-in 2, 4 or 8 units. ``--split held`` marks lines that are never fitted, only
+in 2, 4 or 8 units. ``--slabs`` runs Cartesian ones with 1, 2, 4, ... coils in a
+call. ``--split held`` marks lines that are never fitted, only
 predicted.
 """
 
@@ -79,6 +80,28 @@ def schedules(spec: dict) -> list[dict]:
     names = ("sets", "grid", *(("pairs", "octet") if d == 3 else ()), "default")
     units = [{"variant": "units", "splits": s} for s in range(d + 1)]
     return [*({"variant": n} for n in names), *units]
+
+
+def drawn_for_slabs(rng: random.Random, device: str) -> dict:
+    """A Cartesian encoding with coils to take together or a few at a time."""
+    volumes = rng.random() < 0.5
+    while True:
+        few, d = (64, 96, 128, 160, 192), 3
+        if not volumes:
+            few, d = (128, 192, 256, 320, 384, 512), 2
+        shape = [rng.choice(few) for _ in range(d)]
+        coils = rng.choice((4, 8, 16, 32) if volumes else (8, 16, 32, 64))
+        rank = rng.choice((1, 4))
+        if math.prod(shape) * coils * rank <= 256**3 * (4 if device == "cuda" else 1):
+            break
+    out = {"case": "subspace" if rank > 1 else "cartesian", "shape": shape}
+    return out | {"coils": coils} | ({"rank": rank} if rank > 1 else {})
+
+
+def slabs(spec: dict) -> list[dict]:
+    """1, 2, 4, ... coils in a call, and what the planner takes."""
+    sizes = [2**k for k in range(spec["coils"].bit_length()) if 2**k <= spec["coils"]]
+    return [*({"variant": "plain", "slab": k} for k in sizes), {"variant": "default"}]
 
 
 def drawn(rng: random.Random, device: str, cases=CASES) -> dict:
@@ -154,7 +177,8 @@ def timed(spec: dict, device: str) -> dict:
     if case == "cartesian":
         E = mr.Sense(maps, mask=pattern(*n).to(device))
     elif case == "subspace":
-        mask = pattern(frames, *n[:2], 1).expand(frames, *n).contiguous()
+        where = (*n[:2], 1) if len(n) == 3 else n
+        mask = pattern(frames, *where).expand(frames, *n).contiguous()
         E, shape = mr.Sense(maps, mask=mask.to(device), basis=basis), (rank, *n)
         del mask
     elif case == "cine":
@@ -198,6 +222,9 @@ def timed(spec: dict, device: str) -> dict:
     if spec.get("budget_MiB"):
         budget = mr.memory(budget=spec["budget_MiB"] << 20)
         budget.__enter__()
+    if spec.get("slab"):
+        by_hand = mr.memory(slab=spec["slab"])
+        by_hand.__enter__()
     N, x = E.N, rnd(*shape)
     del E
     was = dict(_runtime.LINE_CALLS)
@@ -251,6 +278,7 @@ def main() -> None:
     parser.add_argument("--out", type=pathlib.Path, default=None)
     parser.add_argument("--cases", default=",".join(CASES))
     parser.add_argument("--schedules", action="store_true")
+    parser.add_argument("--slabs", action="store_true")
     parser.add_argument("--budget", type=int, default=0, help="MiB, for --schedules")
     parser.add_argument("--child", default=None)
     args = parser.parse_args()
@@ -259,13 +287,18 @@ def main() -> None:
         return
     rng = random.Random(args.seed)
     for i in range(args.count):
-        if args.schedules:
+        if args.slabs:
+            spec = drawn_for_slabs(rng, args.device)
+        elif args.schedules:
             spec = drawn_off_the_grid(rng, args.device)
         else:
             spec = drawn(rng, args.device, args.cases.split(","))
         if args.budget:
             spec["budget_MiB"] = args.budget
-        for way in schedules(spec) if args.schedules else ways(spec, args.device):
+        some = ways(spec, args.device)
+        if args.slabs or args.schedules:
+            some = slabs(spec) if args.slabs else schedules(spec)
+        for way in some:
             one = {**spec, **way}
             env = {**os.environ, **WAYS[args.device][way["variant"]]}
             command = [sys.executable, __file__, "--device", args.device]

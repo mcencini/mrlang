@@ -82,7 +82,11 @@ def passes(r: dict) -> tuple[list, int]:
         times, r["frames"] = r["frames"], 1
     times *= 2 ** r.get("splits", 0)
     if len(r["shape"]) == 3 and kind(r) == "cuda":
-        times, r["coils"] = times * r["coils"], 1  # a coil at a time
+        # A coil at a time, unless said.
+        some = r.get("slab", 1)
+        times, r["coils"] = times * math.ceil(r["coils"] / some), some
+    elif "slab" in r:
+        times, r["coils"] = times * math.ceil(r["coils"] / r["slab"]), r["slab"]
     op = cost_cases.made(r)
     name = r["variant"].partition("-")[0]
     return getattr(_counts, name)(op), times
