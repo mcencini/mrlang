@@ -428,6 +428,40 @@ steps kept. BART keeps the input of a part and evaluates it again
 
 Not done yet: several different denoisers in one network, where time per byte decides.
 
+## Encoding and denoiser in one memory plan
+
+At rank 4 the image is what counts: 512 MiB at 256^3. `python src/tests/bench_whole.py cpu`
+takes one training step apart: ADMM with 4 iterations of 10 CG steps, 6 coils as kernels
+of 24, a UNet on all coefficients together. In images, above what the operator and the
+data hold (about 1.5 of them belong to the loss of the benchmark):
+
+| | 96^3, radial, before | now | 96^3, Cartesian, before | now | 32x216x248, before | now |
+|---|---|---|---|---|---|---|
+| solve, forward: held | 10.5 | 8.5 | 10.5 | 8.5 | 10.3 | 8.3 |
+| its peak | 11.7 | 9.6 | 19.5 | 17.5 | 19.3 | 17.3 |
+| denoiser, forward: held | 9.5 | 7.0 | 9.5 | 7.0 | 9.3 | 7.0 |
+| its peak | 11.7 | 9.6 | 11.7 | 9.6 | 10.9 | 8.8 |
+| solve, backward: peak | 9.6 | 9.7 | 17.6 | 17.5 | 16.3 | 16.3 |
+| denoiser, backward: peak | 12.6 | 12.6 | 12.6 | 12.6 | 9.3 | 9.3 |
+
+- **A step takes over the arrays of the last one.** The image, its residual, `z` and `u`
+  of the iteration before stayed until the new ones were made. `mr.Unrolled` now tells a
+  step that nobody else reads them, and the step's list (`_tape.py`) places its own
+  vectors there. It does so only for an array to which PyTorch counts no other view,
+  graph or tensor, and only where all code between the steps is mrlang's and has no hook.
+- **What a solve does not need waits in host memory** where a card is short of it: `z`
+  and `u`, by the rule of `mr.cg` and `mr.admm` (`_stream.apart`).
+- **Lending the denoiser's memory to the CG vectors** gains nothing: the two never run
+  together, and each gives its memory back. The other way round, the denoiser's
+  activations are a few hundred MiB, less than one image at 256^3.
+- **One order of axes and patches for both** has little to gain (calculated): copying the
+  patches of a 512 MiB image out and back is 1 GiB read and 1 GiB written, about 4 ms at
+  600 GB/s, against 470 ms in the network. A transform needs its whole axis, so patches
+  cannot follow it slab by slab without waiting for the last one.
+
+The Cartesian solve's peak is that of its normal operator, which holds several coils at
+once; there the operator's own plan decides.
+
 ## Inside `torch.compile`
 
 It is never needed: it wants a C++ compiler on the user's machine for a CPU. Where it is
