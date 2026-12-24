@@ -183,6 +183,7 @@ def test_total_generalized_variation():
     prior = mr.priors.TotalGeneralizedVariation(S, 0.05)
     got = mr.admm(A.N, A.H(y), prior, iters=300, rho=0.05)
     assert rel(got, want) < 1e-5
+    assert rel(mr.pridu(A.N, A.H(y), prior, iters=5000), want) < 1e-4
     less = mr.admm(A.N, A.H(y), mr.priors.TotalVariation(S, 0.05), iters=300, rho=0.05)
     assert rel(less, want) > 1e-3
 

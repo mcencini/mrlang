@@ -45,8 +45,9 @@ _KEPT = 64 << 20
 #: What "auto" may take for speed, about what is there on any card: beyond it, only
 #: what one plain pass needs.
 _COMFORTABLE = 256 << 20
-#: An image of this size does not wait on the card for its gradient.
-_LARGE = 32 << 20
+#: Or this part of what the program holds on the card at that time: a program of 6 GB
+#: is not the one for which 0.6 are many, and the denoiser is a third faster for it.
+_BESIDE = 0.1
 _POOL = 20 << 20
 #: The network's copy leaves the card after a call if moving it back takes less than
 #: this part of the call, at so many bytes a second (half of what PCIe 3 gives).
@@ -87,6 +88,14 @@ def _unnoticed(device: torch.device) -> int:
         return 0
     highest = max(_HIGHEST.get(device, 0), torch.cuda.max_memory_allocated(device))
     return highest - torch.cuda.memory_allocated(device)
+
+
+def _room(device: torch.device) -> int:
+    """Bytes that a pass may take for speed alone."""
+    if device.type != "cuda":
+        return _COMFORTABLE
+    beside = int(_BESIDE * torch.cuda.memory_allocated(device))
+    return max(_COMFORTABLE, beside, _unnoticed(device))
 
 
 class _Grid:
@@ -685,7 +694,7 @@ class Denoiser(nn.Module):
 
         pace.possible, pace.takes = possible, takes
         # What a pass takes now is there already, in this count.
-        pace.comfortable = lambda: max(_COMFORTABLE, _unnoticed(self.device))
+        pace.comfortable = lambda: _room(self.device)
         long = patches >= _Pace.LONG
         if long or long != pace.long:  # short calls are counted, and timed, together
             pace.passes, pace._times = 0, []
@@ -1109,7 +1118,7 @@ class _Job:
         most = owner._limit.get(("recorded", self.shape), _MOST_AT_ONCE)
         if owner.batch != "auto":
             return min(owner.batch, most)
-        room = max(_COMFORTABLE, _unnoticed(owner.device))
+        room = _room(owner.device)
         room = min(room, _stream.budget(owner.device))
         return max(1, min(most, 1 + (room - first) // max(more, 1)))
 
@@ -1234,20 +1243,6 @@ class _Job:
         with self.owner._as_run():
             back = back.to(self.owner.device)
             return list(torch.autograd.grad(made, wrt, back, allow_unused=True))
-
-
-def _aside(flat: torch.Tensor) -> torch.Tensor | None:
-    """A copy in host memory of an image that waits on a card for its gradient, where
-    it is large: there is one of every iteration, and crossing takes a hundredth of
-    the time its patches take."""
-    if not flat.is_cuda or flat.numel() * flat.element_size() < _LARGE:
-        return None
-    try:
-        held = torch.empty(flat.shape, dtype=flat.dtype, pin_memory=True)
-    except RuntimeError:  # the host is short of memory too
-        return None
-    # Its memory is given on in the order of this stream, so nothing has to wait.
-    return held.copy_(flat, non_blocking=True)
 
 
 def _groups(units: list, size: int) -> list[list]:
@@ -1478,7 +1473,7 @@ class _Patched(torch.autograd.Function):
         finally:
             job.owner.batch = batch
         job.flat = job.sigma = None
-        ctx.aside = _aside(flat)
+        ctx.aside = _stream.aside(flat)
         ctx.save_for_backward(None if ctx.aside is not None else flat, sigma, *weights)
         return out
 

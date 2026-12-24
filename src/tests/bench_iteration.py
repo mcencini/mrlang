@@ -14,6 +14,7 @@ Memory is that of the process on the CPU (its resident pages) and of the whole c
 CUDA, above what was in use before the first operator was made.
 """
 
+import atexit
 import threading
 import time
 
@@ -36,6 +37,7 @@ class Meter:
         if CARD:
             self.thread = threading.Thread(target=self.watch, daemon=True)
             self.thread.start()
+            atexit.register(self.stop)  # after an error too, or Python's end aborts
 
     def _status(self, name: str) -> float:
         with open("/proc/self/status") as file:

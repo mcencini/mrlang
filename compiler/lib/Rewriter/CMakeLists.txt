@@ -11,8 +11,8 @@ set(LLVM_TARGET_DEFINITIONS
     ${PROJECT_SOURCE_DIR}/include/mrlang/Dialect/MRI/MRIOps.td)
 set(_out mrlang/Dialect/MRI)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${_out})
-# In quotes of its own: the command goes through a shell.
-set(_only "'--op-exclude-regex=mri.(epg|fft_kernel)'")
+# In quotes of its own: the command goes through a shell, or cmd.exe.
+set(_only "\"--op-exclude-regex=mri.(epg|fft_kernel)\"")
 mlir_tablegen(${_out}/MRIOps.h.inc -gen-op-decls ${_only})
 mlir_tablegen(${_out}/MRIOps.cpp.inc -gen-op-defs ${_only})
 mlir_tablegen(${_out}/MRIOpsTypes.h.inc -gen-typedef-decls
@@ -33,8 +33,12 @@ target_compile_definitions(mrlang_rewrite PRIVATE MRLANG_OPERATORS_ONLY)
 set_target_properties(mrlang_rewrite PROPERTIES
   PREFIX "" OUTPUT_NAME rewrite_cpu
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-target_compile_options(mrlang_rewrite PRIVATE -ffunction-sections
-  -fdata-sections)
+if(MSVC)
+  target_compile_options(mrlang_rewrite PRIVATE /EHsc /Zc:preprocessor /bigobj)
+else()
+  target_compile_options(mrlang_rewrite PRIVATE -ffunction-sections
+    -fdata-sections)
+endif()
 # By file, not by target: a distribution's targets ask for its libLLVM.so.
 set(_archives "")
 foreach(_lib MLIRTransformUtils MLIRRewrite MLIRRewritePDL MLIRPDLToPDLInterp
@@ -60,6 +64,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     -Wl,--gc-sections,--exclude-libs,ALL,--as-needed,-z,defs,-s)
 else()
   target_link_libraries(mrlang_rewrite PRIVATE ${_archives})
+  if(APPLE)
+    target_link_options(mrlang_rewrite PRIVATE -Wl,-dead_strip
+      -Wl,-dead_strip_dylibs -Wl,-x
+      -Wl,-exported_symbol,_mrlang_cpu_rewrite)
+  endif()
 endif()
 # After the archives that call them; what LLVM was built with decides which.
 target_link_libraries(mrlang_rewrite PRIVATE ${_system})

@@ -10,6 +10,7 @@ some that were given.
 from __future__ import annotations
 
 import ctypes
+import functools
 import itertools
 import struct
 from collections.abc import Sequence
@@ -24,6 +25,7 @@ from ._linop import (
     _Adjoint,
     _coil_energy,
     _gram,
+    as_given,
 )
 from ._runtime import rewrite_library
 
@@ -88,10 +90,9 @@ def _described(factors: Sequence[LinearOperator], normal: bool) -> list[int] | N
     from ._algebra import _Scale
 
     names = list(map(_Names(), factors))
-    if all(a[0] != b[0] for a, b in itertools.pairwise(names)) and not any(
-        isinstance(f, _Scale) for f in factors
-    ):
-        return None
+    if not any(a[0] == b[0] for a, b in itertools.pairwise(names)):
+        if not any(isinstance(f, _Scale) for f in factors):
+            return None
     out = [len(factors), int(normal)]
     for f, (name, adjoint, flags) in zip(factors, names, strict=True):
         g, _ = _plain(f)
@@ -107,12 +108,25 @@ def _described(factors: Sequence[LinearOperator], normal: bool) -> list[int] | N
         elif isinstance(g, Multiply):
             kind, flags = MULTIPLY, PAIRS * g.pairs
             # Maps may still have to be made (CoilKernels): not asked for.
-            rank = g.weights.dim() if into == onto else onto
+            rank = as_given(g).dim() if into == onto else onto
         elif isinstance(g, Mix):
             kind, flags, axis = MIX, PACKED * g.packed, g.axis
-            rank = g.weights.dim() if isinstance(g.weights, torch.Tensor) else 64
+            w = as_given(g)
+            rank = w.dim() if isinstance(w, torch.Tensor) else 64
         out += [kind, int(adjoint), name, flags, into, onto, rank, axis, re, im]
     return out
+
+
+@functools.lru_cache(maxsize=4096)
+def _answer(words: tuple[int, ...]) -> list[int]:
+    """What the rules make of a product.  Kept, as the same few products are
+    put together again and again: nothing in ``words`` is an array or a size."""
+    lib = rewrite_library()
+    given = (ctypes.c_int64 * len(words))(*words)
+    room = (ctypes.c_int64 * (1 + ANSWER * (words[0] + 1)))()
+    if lib.mrlang_cpu_rewrite(given, room):
+        raise RuntimeError("the rules cannot read this product")
+    return room[: 1 + ANSWER * room[0]]
 
 
 def rewritten(
@@ -124,16 +138,12 @@ def rewritten(
     from ._algebra import Identity, _Scale
     from ._algebra import _plain as plain
 
-    lib = rewrite_library()
-    if lib is None:
+    if rewrite_library() is None:
         return None
     words = _described(factors, normal)
     if words is None:
         return list(factors)
-    given = (ctypes.c_int64 * len(words))(*words)
-    room = (ctypes.c_int64 * (1 + ANSWER * (len(factors) + 1)))()
-    if lib.mrlang_cpu_rewrite(given, room):
-        raise RuntimeError("the rules cannot read this product")
+    room = _answer(tuple(words))
     out: list[LinearOperator] = []
     for i in range(room[0]):
         what, a, b = room[1 + ANSWER * i : 4 + ANSWER * i]

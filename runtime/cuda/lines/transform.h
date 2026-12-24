@@ -36,7 +36,9 @@
 #define MRLANG_ONCE inline
 #define MRLANG_DEVICE inline
 #define MRLANG_BOTH inline
+#ifndef MRLANG_SYNC	/* the tests may run a block's threads as threads */
 #define MRLANG_SYNC() ((void)0)
+#endif
 #endif
 
 namespace mrlang_lines {

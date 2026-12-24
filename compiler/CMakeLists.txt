@@ -31,6 +31,14 @@ endif()
 
 add_subdirectory(include/mrlang/Dialect/MRI)
 
+# The library that rewrites products on a user's machine (lib/Rewriter) alone:
+# what tools/build_rewriter.py builds for the wheels.
+option(MRLANG_REWRITER_ONLY "Build rewrite_cpu alone, not the compiler" OFF)
+if(MRLANG_REWRITER_ONLY)
+  add_subdirectory(lib/Rewriter)
+  return()
+endif()
+
 add_library(mrlang_mri STATIC
   lib/Dialect/MRI/MRIDialect.cpp
   lib/Dialect/MRI/LowerToLinalg.cpp
