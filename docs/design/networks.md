@@ -478,6 +478,11 @@ each. The peak is that of the whole card: operator, `b`, image, network and step
   is why less is left to save than on the CPU, and in some cases the denoiser's own
   memory is the peak. The larger gains of the Cartesian cases come from how the
   operator is built, whose temporary arrays left the card's pool in pieces.
+- After these runs, not yet on a card: the first step writes into the arrays that
+  `start` made (three images of zeros stayed beside the new ones), the last iterate is
+  not read where its factor is a fixed zero (`alpha=1`), and what a learned setting
+  keeps of every step waits in host memory (`_stream.aside`). On the CPU, 96^3 radial:
+  8.5 to 7.5 images held in the forward solves. `PRIDUBlock` takes over arrays too.
 - At 256^3 Cartesian the subspace normal was made from the mask written out for every
   sample, 3 GiB with 48 frames; now from one sample a readout, so it fits in 8 GB.
 - That step takes 15.4 s in place of 14.0, all of it in the denoiser. "auto" batches
