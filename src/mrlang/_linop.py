@@ -1367,7 +1367,7 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
         return left
     found = rewritten(left)
     if found is not None:
-        return found
+        return _kernels_taken_in(found)
 
     number: float | complex = 1.0
     kept: list[LinearOperator] = []
@@ -1388,17 +1388,29 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
             kept[-1] = _coil_energy(f)
         else:
             kept.append(f)
-            if len(kept) > 2 and (hasattr(f, "_merged") or _fans_out(f)):
-                while _kernels_taken_in(kept):
-                    pass
     if kept and isinstance(kept[0], _Scale):
         number = _plain(number * kept.pop(0).value)
     if number != 1:
         kept.insert(0, _Scale(number, flat[0].oshape))
-    return kept or [Identity(flat[-1].ishape)]
+    return _kernels_taken_in(kept) or [Identity(flat[-1].ishape)]
 
 
-def _kernels_taken_in(kept: list[LinearOperator]) -> bool:
+def _kernels_taken_in(factors: list[LinearOperator]) -> list[LinearOperator]:
+    """The product with every GRAPPA that can go into the coil maps in them.  In
+    Python, with or without the compiler's rules: whether it can is a fact about
+    the kernels and the maps."""
+    if not any(hasattr(f, "_merged") for f in factors):
+        return factors
+    kept: list[LinearOperator] = []
+    for f in factors:
+        kept.append(f)
+        if len(kept) > 2 and (hasattr(f, "_merged") or _fans_out(f)):
+            while _kernels_at_the_end(kept):
+                pass
+    return kept
+
+
+def _kernels_at_the_end(kept: list[LinearOperator]) -> bool:
     """GRAPPA between the samples and ``Coils.H @ FFT.H`` goes into the maps
     (``_grappa.into_maps``): done to the end of ``kept``, or, for the product
     read the other way round, to ``GRAPPA.H @ FFT @ Coils`` there."""

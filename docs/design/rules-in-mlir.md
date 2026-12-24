@@ -69,6 +69,7 @@ What it still takes, not measured here:
 | samples on the grid as a table or a mask | `Sampled._normal` | pattern, needs `mri.gather` |
 | axes a pattern is alike along: no transform (off), moved to the data | `_without_cancelling_transforms`, `rules.h` `readout`, `_rules.decouple` | patterns that read the labels of each axis |
 | regular undersampling as a fold, short transforms | `_lattice._shortened`, `_pattern` | pattern on `mri.fold`; whether the mask is regular is a fact given to it |
+| GRAPPA into the coil maps | `_linop._kernels_taken_in`, `_grappa.into_maps` | pattern, once whether it can is a fact given to it |
 | items (frames, contrasts) in one coil loop | `_encodings._over_axes`, `items_normal`, `_side_by_side`, `series_normal` | one pattern for sums and blocks that share both ends |
 | segments along the readout in one coil loop, Cartesian, wave and radial | `_encodings.Segmented` (compares lists of class names) | the same pattern |
 | slices, sets of maps, phases of slices | `_encodings._with_sets`, `_slices` | the same pattern |
