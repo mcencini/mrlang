@@ -614,6 +614,16 @@ def cpu_lines():
     return ctypes.CDLL(str(path))
 
 
+def line_kernel(op, device) -> bool:
+    """Whether ``op`` as a whole was compiled to a generated line kernel."""
+    from ._linop import form
+
+    lib = lines() if device.type == "cuda" else cpu_lines()
+    if lib is None:
+        return False
+    return hasattr(lib, symbol(form(op, device=device)[0], True))
+
+
 def _panel_kernel(text: str, plain):
     """The line kernel of a form with the host as its target, where one was
     built: the plain kernel's arguments, and 1 or 4 where it does not take
@@ -748,17 +758,17 @@ def release_scratch(device=None) -> int:
 def line_length(need: int) -> int:
     """The shortest length the line kernels transform that is at least
     ``need``, or 0: an odd number up to 25 times 2^k, k at least 2 here
-    (runtime/cuda/lines/transform.h), up to the 768 whose tile of four lines
+    (runtime/cuda/lines/transform.h), up to the 1024 whose tile of four lines
     fits a block's shared memory.  Among them the lengths with the smallest
     odd part are the faster ones, so a length is taken only if no 2^k or
     3 2^k lies within an eighth above what is needed."""
     if lines() is None:
         return 0
-    fits = [p << k for k in range(2, 10) for p in (1, 3) if need <= p << k <= 768]
+    fits = [p << k for k in range(2, 11) for p in (1, 3) if need <= p << k <= 1024]
     if fits and min(fits) * 8 <= need * 9:
         return min(fits)
     odd = (5, 7, 9, 15, 21, 25)
-    fits += [p << k for k in range(2, 10) for p in odd if need <= p << k <= 768]
+    fits += [p << k for k in range(2, 11) for p in odd if need <= p << k <= 1024]
     return min(fits, default=0)
 
 

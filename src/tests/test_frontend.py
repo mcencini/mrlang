@@ -2067,7 +2067,25 @@ def test_line_transform_against_numpy(lines, tmp_path):
     lengths = [4, 8, 16, 32, 64, 128, 256, 512, 12, 24, 48, 96, 192, 384, 768]
     lengths += [20, 40, 80, 160, 36, 72, 60, 100, 200, 400]
     # Matrices that are not cubes: one factor of two, odd parts of two stages.
-    lengths += [2, 6, 50, 62, 124, 180, 216, 230, 234, 270, 348, 450, 1152, 1536]
+    lengths += [
+        2,
+        6,
+        50,
+        62,
+        124,
+        180,
+        216,
+        230,
+        234,
+        270,
+        348,
+        450,
+        784,
+        800,
+        1024,
+        1152,
+        1536,
+    ]
     for P in lengths:
         order = np.empty(P, np.uint32)
         assert lib.mrlang_test_order(P, order.ctypes) == 0
@@ -2306,7 +2324,7 @@ def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
 
 
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
-@pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16"])
+@pytest.mark.parametrize("jacobian", ["complex", "real"])
 @pytest.mark.parametrize("middle", ["own", "basis", "cartesian"])
 @pytest.mark.parametrize("params", [3, 7])
 def test_generated_line_kernels_load_through_a_joint_derivative_on_the_host(
@@ -2333,17 +2351,16 @@ def test_generated_line_kernels_load_through_a_joint_derivative_on_the_host(
         Z = Pad(small, full, corner=True)
         op = Z.H @ op @ Z
     dtype = torch.complex64 if jacobian == "complex" else torch.float32
-    kept = torch.bfloat16 if jacobian == "bfloat16" else None
     W = torch.randn(count, params, *shape, dtype=dtype, generator=g)
     m = torch.randn(count, *shape, dtype=torch.complex64, generator=g)
     maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
-    J = mr.Joint(W, m, maps, storage=kept)
+    J = mr.Joint(W, m, maps)
     made = _host_line_kernel(J.H @ op @ J, tmp_path)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
 
     # The plain way, in PyTorch.
-    W = W.to(kept or dtype).to(torch.complex64)
+    W = J.jac.to(torch.complex64)
     x = torch.randn(J.ishape, dtype=torch.complex64, generator=g)
     dims = tuple(range(-len(shape), 0))
     images = torch.einsum("tp...,p...->t...", W, x[:params])
@@ -2375,18 +2392,17 @@ def test_generated_line_kernels_load_through_a_joint_derivative_on_the_host(
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("shape", [(6, 5, 4), (6, 8)])
-@pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16"])
+@pytest.mark.parametrize("jacobian", ["complex", "real"])
 def test_joint_derivative_and_its_adjoint(device, shape, jacobian):
     g = torch.Generator().manual_seed(10)
     dtype = torch.complex64 if jacobian == "complex" else torch.float32
-    kept = torch.bfloat16 if jacobian == "bfloat16" else None
     W = torch.randn(5, 3, *shape, dtype=dtype, generator=g).to(device)
     m = torch.randn(5, *shape, dtype=torch.complex64, generator=g).to(device)
     maps = torch.randn(2, *shape, dtype=torch.complex64, generator=g).to(device)
-    J = mr.Joint(W, m, maps, storage=kept)
+    J = mr.Joint(W, m, maps)
     x = torch.randn(J.ishape, dtype=torch.complex64, generator=g).to(device)
     y = torch.randn(J.oshape, dtype=torch.complex64, generator=g).to(device)
-    images = torch.einsum("tp...,p...->t...", W.to(kept or dtype).to(x.dtype), x[:3])
+    images = torch.einsum("tp...,p...->t...", J.jac.to(x.dtype), x[:3])
     assert rel(J(x), maps[:, None] * images + m * x[3:, None]) < 1e-6
     lhs, rhs = torch.vdot(y.flatten(), J(x).flatten()), torch.vdot(
         J.H(y).flatten(), x.flatten()

@@ -674,7 +674,12 @@ def _line_volumes(split: Split, device: torch.device) -> int:
         return 8 * math.prod(big[1:])
     held = long[0] * math.prod(n[1:])
     if device.type == "cpu":
-        held += torch.get_num_threads() * math.prod(long[1:])
+        threads = torch.get_num_threads()
+        held += threads * math.prod(long[1:])
+        if ndim == len(n) == 2:
+            # Each thread has whole images, and a sum of its own
+            # (lines.cuh, ``planes_apart``).
+            held += (threads - 1) * (long[0] * n[1] + math.prod(n))
     elif ndim == 3:
         held += long[0] * long[1] * n[2] // 4
     return 8 * lead * held
@@ -689,15 +694,12 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
 
     if device.type == "cuda":
         return _runtime.lines() is not None
-    lib = _runtime.cpu_lines() if device.type == "cpu" else None
-    if lib is None:
+    if device.type != "cpu" or _runtime.cpu_lines() is None:
         return False
     if "panels" not in split.cache:
         # Not every form has one: the catalog is the host's own.
-        from ._linop import form
-
-        text = form(_product(split.core), device=device)[0]
-        split.cache["panels"] = hasattr(lib, _runtime.symbol(text, True))
+        op = _product(split.core)
+        split.cache["panels"] = _runtime.line_kernel(op, device)
     return split.cache["panels"]
 
 

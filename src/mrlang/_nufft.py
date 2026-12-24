@@ -1462,8 +1462,10 @@ class NUFFT(LinearOperator):
         Measured on four cores (docs/design/compiler-roadmap.md, "The CPU
         schedule"): 4 coils 96^3, 66 ms against 132 ms for the sets; 8 coils
         160^3, 769 against 1758; one thread 299 against 434.  The function
-        takes what the eight sets take.  In 2-D the plain kernels are
-        faster.  With a basis the host kernels hold the planes of all
+        takes what the eight sets take.  In 2-D the plain kernels are as
+        fast (8 coils: 256^2 2.8 against 3.1 ms, 512^2 12.1 against 12.5),
+        but where an axis has a prime factor above 7 the sets are transforms
+        at that length: 386^2, 24.8 against 5.5 ms.  With a basis the host kernels hold the planes of all
         coefficients together and apply the matrix between their transforms
         (``toeplitz="lines"``): 4 coils, 4 coefficients, 96^3, 404 ms
         against 1023 for the sets; 64^3, 164 against 274 (real basis), 130
@@ -1492,7 +1494,12 @@ class NUFFT(LinearOperator):
         return (
             self.toeplitz is True
             and self.traj.device.type == "cpu"
-            and len(self.spatial) == 3
+            and (
+                len(self.spatial) == 3
+                or len(self.spatial) == 2
+                and self.basis is None
+                and not all(_smooth(n) for n in self.spatial)
+            )
             and not getattr(self, "_sets_only", False)
             and not any(self._whole_axes())
             and self._stream_sets is None
@@ -2225,8 +2232,21 @@ class _SenseNUFFT(LinearOperator):
 def _line_length(n: int) -> int:
     """The length an axis of ``n`` is zero-filled to for the convolution: at
     least ``2 n - 1``, and one the transforms take without Bluestein's
-    algorithm."""
-    return 2 * n
+    algorithm.  Twice the axis where that has no factor above 7, and the next
+    such even length otherwise: at 772 = 4 x 193, for an image of 386 (BART's
+    T1 example), MKL needs six times as long as at 784."""
+    long = 2 * n
+    while not _smooth(long):
+        long += 2
+    return long
+
+
+def _smooth(n: int) -> bool:
+    """Whether ``n`` has no prime factor above 7."""
+    for p in (2, 3, 5, 7):
+        while n % p == 0:
+            n //= p
+    return n == 1
 
 
 def _line_lengths(spatial, device: torch.device) -> tuple[int, ...]:

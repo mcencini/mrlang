@@ -1610,8 +1610,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                 "_0;\n\t\t\tr.coil = (const cplx*)a" + m + " + o" + m + " + c * t" + m +
                 "_0;\n\t\t\tr.own = (r.maps + c) * V;\n";
     }
-    os << "\tbool ok = true;\n\n\tfor (size_t f = 0; ok && (f < items); f++)\n"
-       << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
+    // One coil of one item, from the first pass to the last.
+    os << "\tauto one = [&](Run r, cplx* dst, cplx* first, cplx* second, size_t f, size_t c) {\n\n"
+       << "\t\tbool ok = true;\n\n\t\t(void)f;\n\t\t(void)c;\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.src = src"
        << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
@@ -1703,7 +1704,31 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "whole(r, s);\n";
     else
       os << (planes ? "(until(5) || out0(r, s));\n" : "out0(r, s);\n");
-    os << "\t\t}\n\t}\n\n"
+    os << "\t\t}\n\n\t\treturn ok;\n\t};\n\n\tbool ok = true;\n\n";
+    // Flat images on the host: a thread takes whole ones.  Items that go to
+    // places of their own by the item; otherwise by the coil and the item,
+    // each thread with a sum of its own while that is no more than the
+    // volumes it works in.
+    if (d == 2 && (coils || items)) {
+      const bool apart = items && !model && !spread;
+      const std::string out = model ? (joint ? "V * (r.maps + coils)" : "V * r.maps")
+                                    : spread ? std::string("V") : std::string("V * count * items");
+      os << "#ifdef MRLANG_LINES_LIBRARY\n";
+      if (apart)
+        os << "\tif (side_by_side(items))\n"
+           << "\t\treturn planes_apart(items, A * count, dst, 0, false, [&](size_t i, cplx* to, cplx* at) {\n\n"
+           << "\t\t\tbool ok = true;\n\n\t\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
+           << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\n";
+      if (coils || !apart)
+        os << "\tif (side_by_side(items * coils) && (" << out << " <= 4 * A * count))\n"
+           << "\t\treturn planes_apart(items * coils, A * count, dst, " << out << ", true, "
+           << "[&](size_t i, cplx* to, cplx* at) {\n\n"
+           << "\t\t\treturn one(r, to, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n";
+      os << "#endif\n\n";
+    }
+    os << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
+       << "\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
+       << "\t\t\tok = one(r, dst, first, second, f, c);\n\n"
        << (ends ? "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n" : "")
        << "\treturn ok ? 0 : 4;\n}\n";
   }

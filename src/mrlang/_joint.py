@@ -19,7 +19,7 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import _Block, hstack
-from ._linop import Coils, LinearOperator, Mix, RealPart
+from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._runtime import series_library
 from ._torchop import TorchOp
@@ -265,10 +265,40 @@ class FrameByFrame:
     #: image at a time stays in the cache, and is as fast as any more.
     TOGETHER = {"cuda": 16 << 20}
 
+    #: Where the derivative, the coil maps, the encodings and the adjoints of
+    #: all images are one line kernel (``Joint``).  4 CPU cores, 12 images, 3
+    #: coils: 386 x 384 60 ms against 130 ms apart, 192 x 192 9.3 against
+    #: 19.9 ms, at the same memory.  Not yet measured on a card.
+    FUSED = ("cpu",)
+
     def __init__(self, G: JointCoils, E: _Block, y: torch.Tensor) -> None:
         self.G, self.y = G, y
         self.terms, self.shape = E.terms, tuple(G.ishape)
         self._groups: list | None = None
+        self._series: tuple | None = None
+
+    def series(self) -> LinearOperator | None:
+        """``E^H E`` for all images, as one convolution, where it is used."""
+        if self._series is None:
+            N = None
+            if self.y.device.type in self.FUSED:
+                from ._encodings import series_normal
+
+                N = series_normal(self.terms, self.G.coils)
+            self._series = (N,)
+        return self._series[0]
+
+    def fused(self, w, s, S) -> LinearOperator | None:
+        """``J^H E^H E J`` but for what is the same for every image, as the
+        one kernel it was compiled to; None where there is none."""
+        from ._runtime import line_kernel
+
+        N = self.series()
+        if N is None:
+            return None
+        J = Joint(w, s, S)
+        op = J.H @ N @ J
+        return op if line_kernel(op, self.y.device) else None
 
     @staticmethod
     def serves(G, E, y: torch.Tensor) -> bool:
@@ -317,6 +347,15 @@ class FrameByFrame:
             return None
         normal = _FramedNormal(self, S, s, w, real)
         out = torch.zeros(self.shape, dtype=s.dtype, device=s.device)
+        if normal.fused is not None:
+            # A step from no maps to the maps themselves is the images.
+            z = torch.zeros_like(out)
+            z[normal.maps :] = S
+            out -= normal.fused(z)
+            for t, (a, A) in enumerate(self.terms):
+                r = A.H(self.y[:, t].contiguous()).mul_(a)
+                normal.pass_(t, 1, 1.0, True, r, out)
+            return normal.after(out, out), normal
         for t, count, scale, N in self.groups():
             images = S[:, None] * s[t : t + count]
             r = N(images.reshape(N.ishape)).reshape(images.shape).mul_(-scale)
@@ -335,7 +374,8 @@ class _FramedNormal(LinearOperator):
     def __init__(self, step: FrameByFrame, S, s, w, real: RealPart) -> None:
         self.S, self.s, self.w = (v.resolve_conj().contiguous() for v in (S, s, w))
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
-        self.groups = step.groups()
+        self.fused = step.fused(self.w, self.s, self.S)
+        self.groups = step.groups() if self.fused is None else []
         self.ishape = self.oshape = step.shape
 
     @property
@@ -377,6 +417,9 @@ class _FramedNormal(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         z, out = self.before(x, torch.empty_like(x)), torch.zeros_like(x)
+        if self.fused is not None:
+            out = self.fused(z)
+            return self.after(out, out)
         coils, spatial = self.S.shape[0], self.S.shape[1:]
         for t, count, scale, N in self.groups:
             u = torch.empty((coils, count, *spatial), dtype=x.dtype, device=x.device)
@@ -398,7 +441,10 @@ class _FramedNormal(LinearOperator):
             program.call(fn, words, 2, at, to, keep=problem)
 
         program.host(self.before, x, z, "the smooth coil maps", self)
-        program.clear(z, y, self.ishape)
+        if self.fused is not None:
+            program._add(self.fused, z, y)
+        else:
+            program.clear(z, y, self.ishape)
         for t, count, scale, N in self.groups:
             u = pool.temporary((coils, count, *spatial))
             seen(z, u, t, count, 1.0, False)

@@ -898,19 +898,15 @@ class Joint(LinearOperator):
 
         y[c, t] = maps[c] * sum_p jac[t, p] * x[p] + images[t] * x[P + c]
 
-    ``jac`` is ``(images, parameters, *grid)``, real numbers kept in half
-    precision with ``storage=torch.bfloat16``; ``images`` ``(images, *grid)``
-    and ``maps`` ``(coils, *grid)`` are complex.  In front of an encoding for
+    ``jac`` is ``(images, parameters, *grid)``, kept in half precision
+    (bfloat16) where it is real; ``images`` ``(images, *grid)`` and ``maps``
+    ``(coils, *grid)`` are complex.  In front of an encoding for
     every image and its adjoint it is part of the generated kernel, which
     then holds the volumes of one image and one coil.
     """
 
     def __init__(
-        self,
-        jac: torch.Tensor,
-        images: torch.Tensor,
-        maps: torch.Tensor,
-        storage: torch.dtype | None = None,
+        self, jac: torch.Tensor, images: torch.Tensor, maps: torch.Tensor
     ) -> None:
         grid = tuple(images.shape[1:])
         if (
@@ -923,12 +919,8 @@ class Joint(LinearOperator):
                 f"a derivative {tuple(jac.shape)}, images {tuple(images.shape)} and "
                 f"coil maps {tuple(maps.shape)} do not belong together"
             )
-        if storage is not None and (storage != torch.bfloat16 or jac.is_complex()):
-            raise ValueError("a derivative is stored as given, or real in bfloat16")
-        if storage is None and jac.dtype not in _ELEM:
-            storage = torch.complex64 if jac.is_complex() else torch.float32
-        jac = jac.resolve_conj().resolve_neg()
-        self.jac = (jac if storage is None else jac.to(storage)).contiguous()
+        kept = torch.complex64 if jac.is_complex() else torch.bfloat16
+        self.jac = jac.resolve_conj().resolve_neg().to(kept).contiguous()
         self.images, self.maps = (
             t.resolve_conj().resolve_neg().to(torch.complex64).contiguous()
             for t in (images, maps)

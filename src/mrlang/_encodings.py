@@ -6,12 +6,24 @@ works on those (``.H``, ``.N``, ``@``, ``plan()``) works on them.
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, Resize, Sampling
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    LinearOperator,
+    Mix,
+    Pad,
+    Resize,
+    Sampling,
+    _Adjoint,
+    bare,
+)
 from ._nufft import NUFFT
 from ._sampled import Sampled
 
@@ -297,6 +309,53 @@ def items_normal(normals, coils, spatial, maps=None, storage=None):
         return total(terms)
     C = Coils(maps, (count, *spatial), storage=storage)
     return total([(a, C.H @ op @ C) for a, op in terms])
+
+
+def series_normal(terms, coils: int) -> LinearOperator | None:
+    """The normal operator of a number times an encoding for every image
+    (``terms``: the pairs of them), ``(coils, images, *spatial)``, as one convolution on the zero-filled grid with the images'
+    functions side by side: what ``Joint.H @ N @ Joint`` turns into one line
+    kernel.  None where the transforms are not alike or have a basis.
+
+    The functions are made one after the other into their places, in bfloat16
+    once they are large (bartorch's ``to_bf16``)."""
+    transforms = [bare(A) for _, A in terms]
+    if type(transforms[0]) is not NUFFT:
+        return None
+    spatial = transforms[0].spatial
+    if not all(
+        type(A) is NUFFT
+        and not A.adjoint
+        and A.basis is None
+        and A.toeplitz in (True, "lines")
+        and tuple(A.ishape) == (coils, *spatial)
+        and not any(A._whole_axes())
+        for A in transforms
+    ):
+        return None
+    functions = kept = None
+    for t, A in enumerate(transforms):
+        alone = copy.copy(A)
+        alone.toeplitz, alone.storage, alone._splits = "lines", None, 0
+        factors = alone._toeplitz_made()._factors()
+        if [type(f) for f in factors] != [_Adjoint, _Adjoint, Diagonal, FFT, Pad]:
+            return None  # a unit at a time
+        one, (*_, F, Z) = factors[2].weights, factors
+        if functions is None:
+            size = 4 * len(transforms) * one.numel()
+            kept = A.storage or (torch.bfloat16 if size > (16 << 20) else None)
+            functions = torch.empty(
+                (len(transforms), *one.shape),
+                dtype=kept or torch.float32,
+                device=one.device,
+            )
+        functions[t] = one * abs(terms[t][0]) ** 2
+    shape, grid = (
+        (coils, len(transforms), *n[1:]) for n in (transforms[0].ishape, F.ishape)
+    )
+    Z = Pad(shape, grid, corner=True)
+    F = FFT(grid, axes=tuple(range(2, len(grid))), centred=F.centered)
+    return Z.H @ F.H @ Diagonal(functions, grid, storage=kept) @ F @ Z
 
 
 #: Whether a mask over items and frames makes one operator for all the

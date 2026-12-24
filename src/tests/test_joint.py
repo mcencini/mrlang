@@ -260,7 +260,8 @@ def test_an_encoding_per_image(device):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("together", [1, 5])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
-def test_some_images_at_a_time(together, storage, device, monkeypatch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     """The step that never holds the series of every coil is the same step."""
     from mrlang._joint import FrameByFrame
     from mrlang._model import _Problem
@@ -270,6 +271,7 @@ def test_some_images_at_a_time(together, storage, device, monkeypatch):
         pytest.skip("the module is not built here")
     room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
     monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
+    monkeypatch.setattr(FrameByFrame, "FUSED", (device,) if fused else ())
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
@@ -280,17 +282,20 @@ def test_some_images_at_a_time(together, storage, device, monkeypatch):
     problem = _Problem(F, cplx(*F.oshape, seed=5, device=device))
     gradient, normal, J = problem.step(x)
     assert J is None  # some images at a time
+    assert (normal.fused is not None) == fused  # all of them in one kernel
     assert [n for _, n, _, _ in problem.framed.groups()] == (
         [1] * 16 if together == 1 else [5, 5, 5, 1]
     )
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
-    assert rel(gradient, expected) < 1e-4
+    # In bfloat16 the functions of the two grids are rounded each on its own.
+    close = 2e-3 if fused and storage is not None else 1e-4
+    assert rel(gradient, expected) < close
     d = cplx(*G.ishape, seed=6, device=device)
-    assert rel(normal(d), whole(d)) < 1e-4
+    assert rel(normal(d), whole(d)) < close
     # And as steps of a loop in C++.
     solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole)]
-    assert rel(*solved) < 1e-3
+    assert rel(*solved) < 10 * close
 
 
 @pytest.mark.parametrize("real", [True, False])

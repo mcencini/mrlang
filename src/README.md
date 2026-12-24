@@ -394,6 +394,11 @@ frames). For `E = mask @ basis @ F @ C`, `E.N` never forms the frames: mask
 and basis collapse once into a matrix per k-space sample and the normal
 operator is one fused kernel on coefficient images (`tests/bench_subspace.py`).
 
+Where the coil maps are unknown too, `mr.Joint(jac, images, maps)` is the
+derivative by both, `maps * (jac dx) + images * dmaps`. `mr.irgnm` uses it for
+`mr.DynamicNUFFT(k, ...) @ mr.JointCoils(model, coils)` on the CPU, where the
+derivative, the encoding of every image and their adjoints are one kernel.
+
 `mr.varpro(M, images, x0)` fits an image series with the complex amplitude
 solved in closed form per voxel (variable projection), so proton density and
 receive phase never enter the iteration.
