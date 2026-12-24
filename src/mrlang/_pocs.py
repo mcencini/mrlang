@@ -13,12 +13,16 @@ soft-thresholding the misfit (``robust_consistency``), which needs the samples.
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import torch
 
+from . import _layout, _places
 from ._blocks import ProximalBlock, _plans
-from ._linop import LinearOperator
-from ._solvers import _nothing_to_solve
+from ._linop import LinearOperator, RealPart, _Adjoint
+from ._partial_fourier import RealImage
+from ._shape import Reshape
+from ._solvers import _nothing_to_solve, _where
 
 __all__ = ["POCSBlock", "pocs"]
 
@@ -98,6 +102,92 @@ def pocs(
     """
     from ._fixed_point import FixedPoint
 
+    block = POCSBlock(projections)
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
-    return FixedPoint(POCSBlock(projections), iters, tol)(normal, b, x0)
+    with torch.no_grad():
+        x = _laid(normal, b, block.priors, iters, tol, x0)
+    if x is None:
+        return FixedPoint(block, iters, tol)(normal, b, x0)
+    # At the point already: what is left is its gradient, if one is asked for.
+    backward = {"backward_iters": iters, "backward_tol": tol}
+    return FixedPoint(block, 0, tol, **backward)(normal, b, x)
+
+
+def _laid(normal, b, projections, iters: int, tol: float, x0) -> torch.Tensor | None:
+    """The sweeps in the order of the axes that suits the normal operator
+    (``_layout.py``), for a few places at a time where they are apart
+    (``_places.py``); None where neither pays or a projection does not say how
+    it looks there.  Parts that each move by less than ``tol`` of their norm do
+    so together."""
+    from ._fixed_point import FixedPoint
+
+    projections = [
+        _phase_of(p) if isinstance(p, LinearOperator) else p for p in projections
+    ]
+    if any(p is None for p in projections):
+        return None
+
+    def run(normal, b, projections, x0, _):
+        made = [p.op if isinstance(p, _Phase) else p for p in projections]
+        return FixedPoint(POCSBlock(made), iters, tol)(normal, b, x0)
+
+    device = _where(b)
+    # x, the image the next one is made of, N x and b
+    parts = _places.plan(normal, projections, b, device, iters, 4)
+    if parts is not None:
+        return parts.solve(run, x0)
+    laid = _layout.plan(normal, projections, b, device, iters)
+    if laid is None:
+        return None
+    order, projections = laid
+    for p in projections:
+        if isinstance(p, _Phase):
+            p.fill(0, b.shape[order.order[0]], device)
+    return order.back(
+        run(order.normal, order.there(b), projections, order.there(x0), 0)
+    )
+
+
+class _Phase:
+    """The projection onto images of a known phase, ``P @ P.H`` for ``P =
+    mr.RealImage(phase)``, on an image with its axes in another order: for some
+    places along the first one, whose phase is copied for ``op``."""
+
+    def __init__(self, phase: torch.Tensor) -> None:
+        self.phase, self.op = phase, None
+
+    def moved(self, order) -> _Phase:
+        return _Phase(self.phase.permute(order))
+
+    def transform(self, shape) -> None:
+        return None
+
+    def fill(self, first: int, count: int, device) -> None:
+        shape = (count, *self.phase.shape[1:])
+        if self.op is None:
+            flat = (math.prod(shape[:-2]), *shape[-2:])
+            self._room = torch.empty(flat, dtype=torch.complex64, device=device)
+            P = RealImage(self._room, shape if len(shape) == 3 else None)
+            self.op = P @ P.H
+            if len(shape) > 3:
+                self.op = Reshape(shape, flat) @ self.op @ Reshape(flat, shape)
+        self._room.view(shape).copy_(self.phase.narrow(0, first, count))
+
+
+def _phase_of(op: LinearOperator) -> _Phase | None:
+    """The phase of a projection made with ``mr.RealImage``."""
+    factors = [f for f in op._factors() if type(f) is not Reshape]
+    if len(factors) != 2:
+        return None
+    first, last = factors
+    last = last.op if isinstance(last, _Adjoint) else last
+    if type(first) is not RealPart or type(last) is not RealPart:
+        return None
+    if first.count != first.ishape[0] or last.count != last.ishape[0]:
+        return None
+    if first.scale is None or first.scale is not last.scale:
+        return None
+    if getattr(first, "_live", None) is not None:
+        return None
+    return _Phase(first.scale.expand(op.ishape))

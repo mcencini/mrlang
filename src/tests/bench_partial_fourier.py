@@ -92,7 +92,7 @@ def timed(f, device, repeats, per=1):
     }
 
 
-def way(name, case, coils, device, repeats):
+def way(name, case, coils, device, repeats, iters):
     shape, ry, rz, fraction = CASES[case]
     n = shape[-1]
     if "ramp" in name:  # the lines of a frame, sampled twice as densely
@@ -126,7 +126,9 @@ def way(name, case, coils, device, repeats):
             A, P = mr.Sense(maps, mask=mask), mr.RealImage(phase)
             b = A.H(A(image))
             F = P @ P.H
-            return timed(lambda: mr.pocs(A.N, b, F, iters=5), device, repeats, 5)
+            return timed(
+                lambda: mr.pocs(A.N, b, F, iters=iters), device, repeats, iters
+            )
         A = mr.Sense(maps, mask=mask, phase=phase if "phase" in name else None)
         if name.startswith("cg"):
             b = A.H(A(image))
@@ -173,6 +175,7 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--budget", help="what mrlang may use, such as 8GiB")
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--iters", type=int, default=20, help="sweeps of pocs")
     args = parser.parse_args()
     if args.case and args.way:
         limit = contextlib.nullcontext()
@@ -182,7 +185,8 @@ def main():
             limit = mr.memory(args.budget)
         with limit:
             got = way(
-                args.way, args.case, args.coils, torch.device(args.device), args.repeats
+                *(args.way, args.case, args.coils, torch.device(args.device)),
+                *(args.repeats, args.iters),
             )
         print(json.dumps({"case": args.case, "way": args.way, **got}))
         return
@@ -190,7 +194,7 @@ def main():
         for name in [args.way] if args.way else WAYS:
             command = [sys.executable, __file__, "--case", case, "--way", name]
             command += ["--coils", str(args.coils), "--device", args.device]
-            command += ["--repeats", str(args.repeats)]
+            command += ["--repeats", str(args.repeats), "--iters", str(args.iters)]
             command += ["--budget", args.budget] if args.budget else []
             done = subprocess.run(command, capture_output=True, text=True)
             said = done.stdout.strip().split("\n")[-1]

@@ -185,8 +185,13 @@ def _real_around(made, device) -> LinearOperator:
     """``made`` on real images.  Dropping the imaginary part is a pass on either
     side, not a part of the kernel."""
     R = RealPart(made.ishape, made.ishape[0])
-    whole = R @ made @ R
-    steps = [_apply._plan(op, device).steps for op in (R, made, R)]
+    return _in_steps(R, made, R, device)
+
+
+def _in_steps(left, made, right, device) -> LinearOperator:
+    """``left @ made @ right``, one after the other: ``right`` runs first."""
+    whole = left @ made @ right
+    steps = [_apply._plan(op, device).steps for op in (right, made, left)]
     plans = whole._kept.setdefault("plans", {}).setdefault(torch.complex64, {})
     plans[device] = _apply.Plan(
         [s for part in steps for s in part],
@@ -194,6 +199,24 @@ def _real_around(made, device) -> LinearOperator:
         note="the image is real: its imaginary part is dropped around the kernel",
     )
     return whole
+
+
+def shortened(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator on real images whose encoding has short transforms
+    (``_lattice.py``), with the constraint around their kernel; None where it is
+    not one."""
+    inner, real = _constrained(normal)
+    if real is None:
+        return None
+    short = _lattice.stand_in(inner, device)
+    if short is inner:
+        return None
+    factors = normal._factors()
+    ends = (len(factors) - len(inner._factors())) // 2
+    left, right = _product(factors[:ends]), _product(factors[-ends:])
+    made = _in_steps(left, short, right, device)
+    made._short_why = short._short_why
+    return made
 
 
 def _same(weights: torch.Tensor, axis: int) -> bool:
