@@ -14,6 +14,15 @@ in 2, 4 or 8 units. ``--slabs`` runs Cartesian ones with 1, 2, 4, ... coils in a
 call. ``--protocols`` runs matrices as they are scanned (3D-EPI, fMRI,
 multiband) and draws only coils and the encoding. ``--split held`` marks lines
 that are never fitted, only predicted.
+
+``--taken-in-turns`` is for processors, whose speed drifts by half again within
+minutes on shared machines: one process has all ways of an encoding there at
+once and runs them in turns, for each number of threads in ``--threads``, and
+keeps the least time of each.  The memory is then what a call adds, not the
+process's peak.  Its encodings are the choices a processor has: flat images side
+by side or one by one, by plain or line kernels (``items``); how many coils a
+call takes (``cartesian``, ``subspace``, ``wave``); frequency sets or a zero-filled
+grid (``off-grid``).
 """
 
 import argparse
@@ -298,6 +307,239 @@ def timed(spec: dict, device: str) -> dict:
     return out
 
 
+#: Lengths of matrices as they are scanned, few of them powers of two.
+LENGTHS = (64, 72, 80, 90, 96, 100, 108, 112, 120, 128, 136, 144, 156, 160, 176, 180)
+LENGTHS += (192, 208, 216, 224, 240, 256, 270, 288, 300, 310, 320, 352, 384, 400, 432)
+LENGTHS += (448, 496, 512)
+#: Points of a volume, times coils and coefficients, that still take seconds; and
+#: how many times that for the scanned matrices, on all threads only.
+PATIENCE, LARGE = 12e6, 5
+
+
+def drawn_for_turns(rng: random.Random, i: int, kinds: list[str]) -> dict:
+    kind = kinds[i % len(kinds)]
+    rank = rng.choice((1, 1, 3, 4))
+    if kind == "items":
+        while True:
+            n = [rng.choice(LENGTHS) for _ in range(2)]
+            if rng.random() < 0.25:
+                n = list(rng.choice(((156, 136), (270, 310), (432, 496), (128, 128))))
+            coils, items = rng.choice((1, 2, 4, 6, 8, 12, 16, 20, 32)), rng.choice(
+                (1, 2, 3, 5, 10, 20, 50)
+            )
+            traj = rank == 1 and rng.random() < 0.3
+            if math.prod(n) * coils * items * rank * (4 if traj else 1) < PATIENCE:
+                break
+        return {"case": "items", "shape": n, "coils": coils, "items": items} | (
+            {"rank": rank} if rank > 1 else {"traj": traj}
+        )
+    grown = 8 if kind == "off-grid" else 3 if kind == "wave" else 1
+    rank = 1 if kind == "wave" else rank
+    while True:
+        few = LENGTHS if kind != "off-grid" else LENGTHS[:22]
+        n = [rng.choice(few) for _ in range(3)]
+        if rng.random() < 0.5:
+            n[0] = rng.choice((16, 24, 32, 40, 48, 60))
+        if kind != "off-grid" and rng.random() < 0.3:
+            n = list(rng.choice([p for p in PROTOCOLS if len(p) == 3]))
+        if kind == "off-grid" and rng.random() < 0.4:
+            n, grown = n[1:], 4
+        coils = rng.choice((1, 2, 4, 6, 8, 12, 16, 20, 32))
+        most = PATIENCE * (LARGE if tuple(n) in PROTOCOLS else 1)
+        if math.prod(n) * coils * rank * grown < most:
+            break
+    out = {"case": kind, "shape": n, "coils": coils}
+    if kind != "off-grid" and rank > 1:
+        out["case"] = "subspace"
+    return out | ({"rank": rank} if rank > 1 else {})
+
+
+def in_turns(spec: dict, threads: int) -> list[dict]:
+    """The ways a processor can run an encoding, each with its coils a call and
+    how often that runs."""
+    from mrlang import _cost, _runtime, _stream
+
+    coils, n, rank = spec["coils"], spec["shape"], spec.get("rank", 1)
+    points = math.prod(n) * rank * (3 if spec["case"] == "wave" else 1)
+
+    def some(per: int) -> int:  # as ``_stream.choose`` has them on a processor
+        if 8 * per * coils <= _stream.WHOLE_UP_TO:
+            return coils
+        return min(coils, max(_stream.SLAB_TARGET // (8 * per), threads))
+
+    if spec["case"] == "items":
+        found, grown = [], 4 if spec.get("traj") else 1
+        for each in ("", "-each") if spec["items"] > 1 else ("",):
+            slab = some(points * grown * (1 if each else spec["items"]))
+            for kernel in ("lines",) if spec.get("traj") else ("plain", "lines"):
+                found.append({"variant": kernel + each, "slab": slab})
+        return found
+    if spec["case"] == "off-grid":
+        long = [_cost.zero_filled(k, _runtime.fft_library()) for k in n]
+        found = [{"variant": "sets", "slab": some(points)}]
+        found.append({"variant": "lines", "slab": coils, "long": long})
+        if long != (twice := [2 * k for k in n]):
+            found.append({"variant": "lines", "slab": coils, "long": twice})
+        return found
+    slabs = {1, 2, threads, 2 * threads, some(points), coils}
+    return [{"variant": "plain", "slab": k} for k in sorted(slabs) if k <= coils]
+
+
+def takes_turns(specs, threads: list[int], minutes: float):
+    """The lines of ``specs``, as many as the minutes allow."""
+    import ctypes
+    import resource
+
+    import cost_cases
+    import mrlang as mr
+    import torch
+    from mrlang import _apply, _choices, _runtime
+
+    status = pathlib.Path("/proc/self/status")
+    trim = (
+        getattr(ctypes.CDLL(None), "malloc_trim", lambda _: 0)
+        if os.name != "nt"
+        else abs
+    )
+
+    def field(name: str) -> float:
+        return float(status.read_text().split(name)[1].split()[0]) / 1024
+
+    def applied(one: dict):
+        with cost_cases.there():
+            op = cost_cases.made(one)
+        x = torch.ones(op.ishape, dtype=torch.complex64)
+        times = one["items"] if one["variant"].endswith("-each") else 1
+        times *= 2 ** len(one["shape"]) if one["variant"] == "sets" else 1
+
+        def run():
+            os.environ["MRLANG_LINES"] = str(int(one["variant"].startswith("lines")))
+            with mr.memory(slab=one["slab"]):
+                for _ in range(times):
+                    _apply._run(op, x)
+
+        return run
+
+    start = time.perf_counter()
+    for name, spec in specs:
+        if time.perf_counter() - start > 60 * minutes:
+            return
+        size = math.prod(spec["shape"]) * spec["coils"] * spec.get("rank", 1)
+        for count in threads if size < PATIENCE else [max(threads)]:
+            torch.set_num_threads(count)
+            _choices._name.cache_clear()
+            ways = [{**spec, **way} for way in in_turns(spec, count)]
+            runs, took = [applied(w) for w in ways], [[] for _ in ways]
+            extra, faults = [0.0] * len(ways), [0] * len(ways)
+            fell = [False] * len(ways)
+            for run in runs:
+                run()
+            begun = time.perf_counter()
+            while len(took[0]) < 3 or (
+                time.perf_counter() - begun < 0.3 * len(ways) and len(took[0]) < 25
+            ):
+                for i, run in enumerate(runs):
+                    trim(0)
+                    if status.exists():
+                        pathlib.Path("/proc/self/clear_refs").write_text("5")
+                        before = field("VmRSS:")
+                    run()  # the caches are this way's own again
+                    asked = _runtime.LINE_CALLS["plain"]
+                    was = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+                    t0 = time.perf_counter()
+                    run()
+                    took[i].append(1e3 * (time.perf_counter() - t0))
+                    now = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+                    faults[i] = now - was
+                    fell[i] = _runtime.LINE_CALLS["plain"] > asked
+                    if status.exists():
+                        extra[i] = max(extra[i], field("VmHWM:") - before)
+            for way, ms, more, new, plain in zip(
+                ways, took, extra, faults, fell, strict=True
+            ):
+                yield {
+                    **way,
+                    "ms": round(min(ms), 4),
+                    "median_ms": round(statistics.median(ms), 4),
+                    "working_MiB": round(more, 1),
+                    "faults": new,
+                    # A line kernel that handed the images to the plain one.
+                    **({"ran": "plain"} if plain else {}),
+                    "threads": count,
+                    "draw": name,
+                    "library": _runtime.fft_library(),
+                }
+            del runs
+
+
+def probed(threads: int) -> dict:
+    """What a processor does by itself, for the formula to be written in: bytes
+    a second by how much memory is gone over, transforms by their length and
+    the way their lines lie, fresh pages, a parallel region."""
+    import ctypes
+
+    import torch
+    from mrlang import _choices, _cost, _runtime
+
+    torch.set_num_threads(threads)
+    here = torch.device("cpu")
+    best = lambda run, **k: _choices._best(run, here, **k)  # noqa: E731
+    fft = _runtime.runtime("cpu").mrlang_cpu_fft_strided_f32
+    of = ctypes.c_int64
+    fft.argtypes = [ctypes.c_void_p, of, ctypes.c_void_p, ctypes.c_void_p, of, of]
+    fft.argtypes += [ctypes.c_double, of]
+    fft.restype = None
+
+    def moving(size: float) -> float:
+        n = int(size) // 24
+        a, b = (torch.ones(n, dtype=torch.complex64) for _ in range(2))
+        out = torch.empty_like(a)
+        return 24 * n / best(lambda: torch.add(a, b, out=out))
+
+    def transform(shape, axes) -> float:
+        """Nanoseconds a point and axis, over all threads."""
+        x = torch.zeros(shape, dtype=torch.complex64)
+        d, mask = len(shape), sum(1 << a for a in axes)
+        sizes, steps = (of * d)(*shape), (of * d)(*x.stride())
+        call = lambda: fft(
+            x.data_ptr(), d, sizes, steps, mask, 1, 1.0, threads
+        )  # noqa: E731
+        return 1e9 * best(call, least=5e-4) / x.numel() / len(axes)
+
+    def fresh() -> float:
+        size = 64 << 20
+
+        def touch():
+            torch.empty(size, dtype=torch.uint8).fill_(0)
+
+        x = torch.empty(size, dtype=torch.uint8)
+        return size / max(best(touch) - best(lambda: x.fill_(0)), 1e-6)
+
+    lengths = {*LENGTHS, 16, 24, 32, 40, 48, 60}
+    lengths |= {_cost.zero_filled(n, _runtime.fft_library()) for n in lengths}
+    lengths |= {2 * n for n in lengths if n <= 320}
+    lengths |= {3 * n for n in LENGTHS}
+    small = torch.ones(8)
+    return {
+        "case": "machine",
+        "moving": {
+            k: moving(k * 2**20) for k in (0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256)
+        },
+        "line": {
+            n: transform((max(16, 65536 // n) * threads, n), (1,)) for n in lengths
+        },
+        "across": {
+            n: transform((threads, n, max(16, 65536 // n)), (1,)) for n in lengths
+        },
+        "flat": {n: transform((threads, n, n), (1, 2)) for n in lengths if n <= 1024},
+        "far": {n: transform((n, 128, 128), (0,)) for n in lengths if n <= 512},
+        "volume": {n: transform((threads, n, n, n), (1, 2, 3)) for n in (64, 96, 128)},
+        "fresh": fresh(),
+        "small": best(lambda: small.add_(1.0), least=5e-4),
+        "holds": _choices._cache_bytes(here),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=0)
@@ -312,7 +554,34 @@ def main() -> None:
     parser.add_argument("--protocols", action="store_true")
     parser.add_argument("--budget", type=int, default=0, help="MiB, for --schedules")
     parser.add_argument("--child", default=None)
+    parser.add_argument("--taken-in-turns", action="store_true")
+    parser.add_argument("--threads", default="4")
+    parser.add_argument("--minutes", type=float, default=5.0)
     args = parser.parse_args()
+    if args.taken_in_turns:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
+        kinds = ["items", "cartesian", "off-grid", "items", "wave", "off-grid"]
+        rng = random.Random(args.seed)
+        specs = (
+            (f"{args.seed}.{i}", drawn_for_turns(rng, i, kinds))
+            for i in range(args.count)
+        )
+        threads = [int(t) for t in args.threads.split(",")]
+        for count in threads:
+            line = {**probed(count), "threads": count, "device": args.name or "cpu"}
+            line |= {"draw": f"{args.seed}.machine", "split": args.split}
+            if args.out:
+                with args.out.open("a") as f:
+                    f.write(json.dumps(line) + "\n")
+        for got in takes_turns(specs, threads, args.minutes):
+            line = json.dumps(
+                {**got, "device": args.name or "cpu", "split": args.split}
+            )
+            print(line, flush=True)
+            if args.out:
+                with args.out.open("a") as f:
+                    f.write(line + "\n")
+        return
     if args.child:
         print(json.dumps(timed(json.loads(args.child), args.device)))
         return

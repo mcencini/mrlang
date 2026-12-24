@@ -1,0 +1,92 @@
+# Timings of the ways to run an operator on GitHub's AMD and Arm machines
+# (src/tests/bench_choices.py --taken-in-turns), which the cost model is fitted
+# to.  Runs for a commit whose message says so: "[timings seed split]".
+name: cpu-timings
+
+on:
+  push:
+    branches: ["claude/project-thread-lxoopq"]
+
+permissions:
+  contents: read
+
+jobs:
+  asked:
+    if: contains(github.event.head_commit.message, '[timings ')
+    runs-on: ubuntu-24.04
+    outputs:
+      seed: ${{ steps.said.outputs.seed }}
+      split: ${{ steps.said.outputs.split }}
+    steps:
+      - id: said
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          said=$(printf '%s' "$MESSAGE" | grep -oE '\[timings [0-9]+ (fit|held)\]' | head -1)
+          set -- ${said//[\[\]]/}
+          echo "seed=$2" >> "$GITHUB_OUTPUT"
+          echo "split=$3" >> "$GITHUB_OUTPUT"
+
+  arm-libraries:
+    needs: asked
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - run: python tools/build_kernels.py --target linux-aarch64 build/libs
+      - run: python tools/build_lines.py --emit build/lines-host --host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm-libraries
+          path: build
+          retention-days: 3
+
+  x86:
+    needs: asked
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    steps: &steps
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy
+          lscpu
+      - uses: actions/download-artifact@v4
+        if: runner.arch == 'ARM64'
+        with:
+          name: arm-libraries
+          path: build
+      - if: runner.arch == 'ARM64'
+        run: |
+          python tools/build_lines.py --host --units build/lines-host build/libs
+          cp build/libs/* src/mrlang/_kernels/
+      - working-directory: src
+        env:
+          MRLANG_WISDOM: "0"
+          PYTHONPATH: .
+        run: |
+          name=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
+          python tests/bench_choices.py --taken-in-turns --count 1000 --threads 4,2,1 \
+            --seed $(( ${{ needs.asked.outputs.seed }} + ${{ matrix.part }} )) \
+            --split ${{ needs.asked.outputs.split }} \
+            --minutes 20 --name "$name" --out ../timings.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timings-${{ runner.arch }}-${{ matrix.part }}
+          path: timings.jsonl
+
+  arm:
+    needs: [asked, arm-libraries]
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [5, 6, 7]
+    runs-on: ubuntu-24.04-arm
+    steps: *steps
