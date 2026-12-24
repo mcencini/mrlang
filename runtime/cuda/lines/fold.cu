@@ -6,10 +6,15 @@ namespace mrlang_lines {
 
 /* What there is a kernel for.  Both axes at once, or one alone: B is 1.  The
  * lines (M), then the other axis (B). */
+#ifndef MRLANG_FOLDS
 #define MRLANG_FOLDS(X) \
 	X(1, 2) X(1, 3) X(1, 4) X(1, 5) X(1, 6) X(1, 8) X(1, 9) X(1, 10) X(1, 12) X(1, 16) \
 	X(2, 1) X(2, 2) X(2, 3) X(2, 4) X(3, 1) X(3, 2) X(3, 3) X(3, 4) \
 	X(4, 1) X(4, 2) X(4, 3) X(5, 1) X(5, 2) X(5, 3) X(6, 2) X(8, 1) X(8, 2)
+#endif
+
+#define MRLANG_FOLDS_AT_ONCE(X) \
+	X(1, 2) X(1, 3) X(1, 4) X(1, 5) X(1, 6) X(1, 8) X(1, 9) X(1, 10) X(1, 12) X(1, 16)
 
 /* The longest short line: a thread for every place, four side by side. */
 static const unsigned longest = 256;
@@ -47,6 +52,15 @@ static int among(const Folded& f, const Map& map)
 
 		l.bare = tune().bare;
 	}
+
+#ifdef MRLANG_FOLD_THREE
+	if (f.transformed && (1 == f.second.many))
+		switch (f.first.many) {
+#define X(B, M) case M: return in_three<M>(f, l, table, map, stream());
+		MRLANG_FOLDS_AT_ONCE(X)
+#undef X
+		}
+#endif
 
 #define X(B, M) \
 	if ((B == f.second.many) && (M == f.first.many)) \

@@ -70,19 +70,22 @@ struct PairMaps {
 	MRLANG_DEVICE cplx operator()(size_t c, size_t g) const { return pair_of(w + c * apart, g); }
 };
 
-/* What a thread keeps: the places of the image that fall on its own. */
+/* What a thread keeps: the places of the image that fall on its own, and not
+ * the maps there nor where they are.  Those are read twice: a block's maps of a
+ * coil are in its cache still, and every register of a thread is one less line
+ * side by side (108 places with eight to each, 153 registers: two lines, which
+ * read the maps 16 bytes at a time). */
 template <unsigned B, unsigned M>
 struct Held {
 
-	unsigned row[B][M];	/* of the image's outer axes taken as one */
-	cplx in[B][M], out[B][M], map[B][M];
+	cplx in[B][M], out[B][M];
 	cplx seen[B], turn[B];
 	float weight;
 };
 
 /* Where place m of set b is, for the short line `row` and place j of it, and
  * the first fold's phase there. */
-MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned row, unsigned j, cplx* phase)
+MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned row, unsigned j, cplx* phase = nullptr)
 {
 	const unsigned L = f.along;
 	size_t at[2];
@@ -94,13 +97,16 @@ MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned 
 
 		at[0] = (size_t)to[0];
 		at[1] = (size_t)to[1];
-		*phase = f.first.phases[at[0] * f.N[1] + at[1]];
+		if (nullptr != phase)
+			*phase = f.first.phases[at[0] * f.N[1] + at[1]];
 
 	} else {
 
 		at[L] = (size_t)f.first.to[(size_t)m * f.P + j];
 		at[1 - L] = row;
-		*phase = f.first.phases[at[L]];
+
+		if (nullptr != phase)
+			*phase = f.first.phases[at[L]];
 
 		/* The place along the other axis is the same for the whole line
 		 * (FoldOp: with two axes, a table that only changes one of them). */
@@ -146,8 +152,9 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 
 				cplx phase;
 
-				h.row[b][m] = fallen(f, b, m, row, j, &phase);
-				h.in[b][m] = (x < f.nx) ? cmul(f.src[h.row[b][m] * f.nx + x], phase) : czero();
+				const size_t g = fallen(f, b, m, row, j, &phase) * f.nx + x;
+
+				h.in[b][m] = (x < f.nx) ? cmul(f.src[g], phase) : czero();
 				h.out[b][m] = czero();
 			}
 		}
@@ -184,8 +191,8 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 				MRLANG_UNROLL
 				for (unsigned m = 0; m < M; m++) {
 
-					h.map[b][m] = (x0 + c < f.nx) ? map(coil, h.row[b][m] * f.nx + x0 + c) : czero();
-					sum = cadd(sum, cmul(h.in[b][m], h.map[b][m]));
+					if (x0 + c < f.nx)
+						sum = cadd(sum, cmul(h.in[b][m], map(coil, fallen(f, b, m, row, j) * f.nx + x0 + c)));
 				}
 
 				if (f.transformed)
@@ -247,7 +254,8 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 
 				MRLANG_UNROLL
 				for (unsigned m = 0; m < M; m++)
-					h.out[b][m] = cadd(h.out[b][m], cmulc(back, h.map[b][m]));
+					if (x0 + c < f.nx)
+						h.out[b][m] = cadd(h.out[b][m], cmulc(back, map(coil, fallen(f, b, m, row, j) * f.nx + x0 + c)));
 			}
 		}
 	}
@@ -288,10 +296,144 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 	f.last.total(total, reinterpret_cast<double*>(smem), bx + (size_t)row * ((f.nx + T - 1) / T), tid, nthreads);
 }
 
+/* The same in three passes, where all places fall at once and are too many for
+ * a wide tile of the one pass: the sums over the places, a few coils at a
+ * time, are written down (the short arrays), transformed there and back a tile
+ * at a time, and taken back to the image.  Every pass reads and writes along
+ * the readout, whole lines of memory; an image is read once for a few coils. */
+template <unsigned M, class Map>
+MRLANG_DEVICE void gather_at(const Folded& f, const Map& map, cplx* sums, size_t from, size_t some, size_t at)
+{
+	const size_t q = at / f.nx, x = at % f.nx;
+	const unsigned L = f.along, j = (unsigned)(L ? q % f.P : q / f.rows), row = (unsigned)(L ? q / f.P : q % f.rows);
+	unsigned place[M];
+	cplx in[M];
+
+	MRLANG_UNROLL
+	for (unsigned m = 0; m < M; m++) {
+
+		cplx phase;
+
+		place[m] = fallen(f, 0, m, row, j, &phase);
+		in[m] = cmul(f.src[place[m] * f.nx + x], phase);
+	}
+
+	for (size_t c = 0; c < some; c++) {
+
+		cplx sum = czero();
+
+		MRLANG_UNROLL
+		for (unsigned m = 0; m < M; m++)
+			sum = cadd(sum, cmul(in[m], map(from + c, place[m] * f.nx + x)));
+
+		sums[c * f.rows * f.P * f.nx + at] = sum;
+	}
+}
+
+template <unsigned M, class Map>
+MRLANG_DEVICE double scatter_at(const Folded& f, const Map& map, const cplx* sums, size_t from, size_t some, size_t at)
+{
+	const size_t q = at / f.nx, x = at % f.nx;
+	const unsigned L = f.along, j = (unsigned)(L ? q % f.P : q / f.rows), row = (unsigned)(L ? q / f.P : q % f.rows);
+	unsigned place[M];
+	cplx out[M], phase[M];
+
+	MRLANG_UNROLL
+	for (unsigned m = 0; m < M; m++) {
+
+		place[m] = fallen(f, 0, m, row, j, &phase[m]);
+		out[m] = czero();
+	}
+
+	for (size_t c = 0; c < some; c++) {
+
+		const cplx back = sums[c * f.rows * f.P * f.nx + at];
+
+		MRLANG_UNROLL
+		for (unsigned m = 0; m < M; m++)
+			out[m] = cadd(out[m], cmulc(back, map(from + c, place[m] * f.nx + x)));
+	}
+
+	double total = 0.;
+
+	MRLANG_UNROLL
+	for (unsigned m = 0; m < M; m++) {
+
+		const size_t g = place[m] * f.nx + x;
+		cplx v = cscale(cmulc(out[m], phase[m]), f.scale);
+
+		if (f.adds)
+			v = cadd(v, f.dst[g]);
+
+		if (nullptr != f.last.p)
+			total += f.last(g, v);
+
+		f.dst[g] = v;
+	}
+
+	return total;
+}
+
+/* Short lines there, by the weights, and back. */
+MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cplx* sums, unsigned T, cplx* smem,
+		size_t bx, size_t by, unsigned tid, unsigned nthreads)
+{
+	const unsigned Q = T + 1, L = f.along;
+	const size_t S = L ? f.nx : f.rows * f.nx, x0 = bx * T;
+	const size_t coil = by / f.rows, row = by % f.rows;
+	cplx* const line = sums + coil * f.rows * f.P * f.nx + row * (L ? f.P * f.nx : f.nx) + x0;
+	cplx* tile = staged(smem, table, f.P, tid, nthreads);
+
+	for (unsigned k = tid; k < f.P * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+		tile[(size_t)j * Q + c] = (x0 + c < f.nx) ? line[j * S + c] : czero();
+	}
+
+	MRLANG_SYNC();
+	forward(tile, Q, T, l, smem, f.P, tid, nthreads);
+
+	if (nullptr != f.weights) {
+
+		for (unsigned k = tid; k < f.P * T; k += nthreads) {
+
+			unsigned c, j;
+			split(k, T, &c, &j);
+
+			const unsigned e = order(l, j);
+			const size_t x = (x0 + c < f.nx) ? x0 + c : 0;
+			cplx* const v = tile + (size_t)j * Q + c;
+
+			*v = cscale(*v, f.weights[(L ? row : e) * f.apart[0] + (L ? e : row) * f.apart[1] + x * f.apart[2]]);
+		}
+
+		MRLANG_SYNC();
+	}
+
+	inverse(tile, Q, T, l, smem, f.P, tid, nthreads);
+
+	for (unsigned k = tid; k < f.P * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+
+		if (x0 + c < f.nx)
+			line[j * S + c] = tile[(size_t)j * Q + c];
+	}
+}
+
+/* The coils taken at a time: short arrays of half an image together. */
+inline size_t at_a_time(const Folded& f, unsigned M) { return (M >= 4) ? M / 2 : 1; }
+
 #ifdef __CUDACC__
 
+#ifndef MRLANG_FOLD_BOUND
+#define MRLANG_FOLD_BOUND 512
+#endif
+
 template <unsigned B, unsigned M, class Map>
-__global__ void folded_kernel(Folded f, Length l, const cplx* table, Map map, unsigned T)
+__global__ void __launch_bounds__(MRLANG_FOLD_BOUND) folded_kernel(Folded f, Length l, const cplx* table, Map map, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	folded_block<B, M>(f, l, table, map, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -314,7 +456,7 @@ int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s
 	const unsigned most = (unsigned)can.maxThreadsPerBlock;
 	unsigned T = (0 != tune().strided) ? tune().strided : 16;
 
-	while ((T > 1) && ((f.P * T > most) || ((T > 4) && (f.P * T > 512))))
+	while ((T > 1) && ((f.P * T > most) || ((T > 4) && (f.P * T > MRLANG_FOLD_BOUND))))
 		T /= 2;
 
 	if ((f.P * T > most) || (shared_of(f.P, T) > MRLANG_LINES_SHARED))
@@ -323,6 +465,68 @@ int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s
 	dim3 grid((unsigned)((f.nx + T - 1) / T), f.rows);
 	folded_kernel<B, M, Map><<<grid, f.P * T, shared_of(f.P, T), s>>>(f, l, table, map, T);
 	return (cudaSuccess == cudaGetLastError()) ? 0 : 4;
+}
+
+template <unsigned M, class Map>
+__global__ void gather_kernel(Folded f, Map map, cplx* sums, size_t from, size_t some)
+{
+	const size_t at = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+
+	if (at < f.rows * (size_t)f.P * f.nx)
+		gather_at<M>(f, map, sums, from, some, at);
+}
+
+template <unsigned M, class Map>
+__global__ void scatter_kernel(Folded f, Map map, const cplx* sums, size_t from, size_t some)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	const size_t at = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+	double total = 0.;
+
+	if (at < f.rows * (size_t)f.P * f.nx)
+		total = scatter_at<M>(f, map, sums, from, some, at);
+
+	f.last.total(total, reinterpret_cast<double*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+}
+
+static __global__ void short_kernel(Folded f, Length l, const cplx* table, cplx* sums, unsigned T)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	short_block(f, l, table, sums, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+}
+
+template <unsigned M, class Map>
+int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
+{
+	const size_t each = f.rows * (size_t)f.P * f.nx, most = at_a_time(f, M);
+	const size_t held = (most < f.coils) ? most : f.coils;
+	cplx* const sums = (cplx*)scratch(0, held * each * sizeof(cplx));
+	const unsigned T = tile_for(f.P, tune().strided), threads = 128;
+
+	if ((nullptr == sums) || (0 == T))
+		return 1;
+
+	const Last last = f.last;
+	const unsigned blocks = (unsigned)((each + threads - 1) / threads);
+
+	for (size_t from = 0; from < f.coils; from += held) {
+
+		const size_t some = (f.coils - from < held) ? f.coils - from : held;
+		dim3 grid((unsigned)((f.nx + T - 1) / T), (unsigned)(some * f.rows));
+
+		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+
+		gather_kernel<M><<<blocks, threads, 0, s>>>(f, map, sums, from, some);
+		short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, l, table, sums, T);
+		scatter_kernel<M><<<blocks, threads, threads * sizeof(double), s>>>(f, map, sums, from, some);
+
+		if (cudaSuccess != cudaGetLastError())
+			return 4;
+
+		f.adds = true;
+	}
+
+	return 0;
 }
 
 #else
@@ -349,6 +553,48 @@ int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t)
 
 			MRLANG_FOLD_BLOCK(f.P * T, run);
 		}
+
+	return 0;
+}
+
+template <unsigned M, class Map>
+int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
+{
+	const size_t each = f.rows * (size_t)f.P * f.nx, held = at_a_time(f, M);
+	const unsigned T = 4;
+	std::vector<cplx> sums(held * each), smem(f.P * (T + 2));
+	const Last last = f.last;
+
+	for (size_t from = 0; from < f.coils; from += held) {
+
+		const size_t some = (f.coils - from < held) ? f.coils - from : held;
+
+		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+
+		for (size_t at = 0; at < each; at++)
+			gather_at<M>(f, map, sums.data(), from, some, at);
+
+		for (size_t by = 0; by < some * f.rows; by++)
+			for (size_t bx = 0; bx < (f.nx + T - 1) / T; bx++) {
+
+				const auto run = [&](unsigned tid, unsigned nthreads) {
+
+					short_block(f, l, table, sums.data(), T, smem.data(), bx, by, tid, nthreads);
+				};
+
+				MRLANG_FOLD_BLOCK(f.P * T, run);
+			}
+
+		for (size_t at = 0; at < each; at++) {
+
+			const double part = scatter_at<M>(f, map, sums.data(), from, some, at);
+
+			if (nullptr != f.last.p)
+				f.last.parts[at % f.last.count] += part;
+		}
+
+		f.adds = true;
+	}
 
 	return 0;
 }

@@ -278,8 +278,16 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--free", type=float, help="GiB of the card left free")
+    parser.add_argument("--tile", type=int, help="lines side by side in a block")
+    parser.add_argument(
+        "--bare", action="store_true", help="without transforms: wrong, for timing"
+    )
     args = parser.parse_args()
     if args.case and args.way:
+        if args.tile or args.bare:
+            from mrlang._runtime import tune_lines
+
+            tune_lines(strided=args.tile or 0, bare=int(args.bare))
         if args.free:
             leave_free(args.free)
         got = way(
