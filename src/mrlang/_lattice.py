@@ -459,6 +459,8 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
 
 def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
     factors = op._factors()
+    if any(getattr(f, "_native", False) for f in factors):
+        return None  # runs in steps: each kernel among them is asked again
     for found in (*_normals(factors), *_products(factors)):
         i, j, patterns, F, turned = found
         short = short_of(patterns, F)

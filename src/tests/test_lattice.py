@@ -215,3 +215,17 @@ def test_of_two_equal_readings_the_lines_fold_first():
     F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
     on = mr.Sampling(lines(shape, 3, 2, 1), F.oshape)
     assert _lattice.short_of([on], F).found.p == 3
+
+
+def test_beside_a_step_of_its_own_the_encoding_is_still_shortened():
+    """A known phase in front of the encoding is not part of the kernel."""
+    shape, mask = CASES["partial"]
+    maps, x = problem(shape)
+    phase = torch.polar(torch.ones(shape), x.real)
+    A = mr.Sense(maps, mask=mask, phase=phase)
+    replaced(mr.Sense(maps, mask=mask).N)
+    assert "Fold" in A.N.plan("cpu")
+    F = mr.FFT((COILS, *shape), (1, 2, 3))
+    back = F.H(mask * F(maps * (phase * x.real)))
+    want = ((maps * phase).conj() * back).sum(0).real
+    assert far(A.N(x.real), want) < 1e-6
