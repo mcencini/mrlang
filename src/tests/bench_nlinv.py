@@ -174,7 +174,8 @@ def images(how: str, device: str = "cpu", budget: str | None = None) -> None:
         if device == "cuda":
             torch.cuda.synchronize()
         print(
-            f"{(time.perf_counter() - done) / STEPS * 1e3:.0f} ms a step, preconditioner included"
+            f"{(time.perf_counter() - done) / STEPS * 1e3:.0f} ms a step, "
+            "preconditioner included"
         )
     print(A.N.plan(device))
     torch.save(x.cpu(), f"{how}.pt")
