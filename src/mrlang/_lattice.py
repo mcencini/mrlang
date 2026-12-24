@@ -470,7 +470,7 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
     for found in (*_normals(factors), *_products(factors)):
         i, j, patterns, F, turned = found
         short = short_of(patterns, F)
-        if short is None:
+        if short is None or not _cost.shortened(device, short.found.together):
             continue
         some = short.forward() if j - i == 2 else short.normal()
         # The tables where the pattern is.

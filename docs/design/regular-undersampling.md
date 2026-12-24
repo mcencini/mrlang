@@ -36,7 +36,7 @@ A transform next to its adjoint disappears where the pattern does not vary betwe
 
 The product the user wrote stays as it is. When it is planned, `_lattice.stand_in` reads the pattern
 and gives the product that runs in its place; `plan()` says so. `MRLANG_SHORT=0` turns it off,
-`1` on. On a card it is off until it has been timed there.
+`1` on. On a card it is on where both axes fold at once, and off where they fold one after the other.
 
 ## Measured
 
@@ -48,6 +48,14 @@ and gives the product that runs in its place; `plan()` says so. `MRLANG_SHORT=0`
 | 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 595 / 314 | 129 / 104 |
 | 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 387 / 127 | 59 / under 1 |
 | 90 x 128 x 128, 2 x 3, shift by a part | 69 / 56 | 46 / 63 |
+
+A40, the same coils, whole card, times also with 8 GB free (bartorch 0.0.55 beside it):
+
+| matrix, acceleration | `A.N`, whole transforms | short | bartorch |
+|---|---|---|---|
+| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 29.1 / 1196 | 12.2 / 1170 | 21.6 / 1370 |
+| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 15.3 / 1112 | 6.8 / 750 | 14.2 / 906 |
+| 90 x 128 x 128, 2 x 3, shift by a part | 4.3 / 666 | 10.1 / 518 | 4.0 / 664 |
 
 The passes over the maps are most of what is left. They read a line of the image at a time; the
 tables are read once a line (`mri-parallelize-outer-loops` moves those reads in front of it), without
@@ -77,3 +85,6 @@ need no kernel of their own and run with the short transforms.
 |---|---|---|---|---|
 | 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 166 / 187 | 8396 / 3998 | 151 / 157 | 984 / 209 |
 | 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 76 / 93 | 5202 / 3094 | 76 / 59 | 374 / 51 |
+
+A40, ms and MiB on the whole card: GRAPPA 11.1 / 3082 (bartorch 160.6 / 7914) and 6.5 / 1766 (95.5 /
+6538), exact SENSE 11.1 / 2524 (17.9 / 4462) and 6.5 / 1488 (9.5 / 2516).
