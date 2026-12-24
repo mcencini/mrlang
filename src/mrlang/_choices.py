@@ -472,6 +472,13 @@ def calls(op) -> list[tuple[int, object]]:
     return [(n, part(coils)) for n, coils in _host.groups(split.count, some)]
 
 
+def _folds(op) -> bool:
+    """Whether places fall on each other in ``op``: the short transforms of a
+    regular pattern (``_lattice.py``)."""
+    plain = (getattr(f, "op", f) for f in op._factors())
+    return any(type(f).__name__ == "Fold" for f in plain)
+
+
 def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
     """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
     ``"callbacks"``, the library's transform with the rest inside it."""
@@ -479,6 +486,11 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
 
     parts = [(1, op)]
     if device.type == "cpu":
+        if "lines" in ways and _folds(op):
+            # No bank of coil images, and up to twice as fast; only the smallest
+            # case timed, 4 x 240 x 240, was slower, 2.1 ms to 1.8
+            # (docs/design/regular-undersampling.md).
+            return "lines"
         threads = torch.get_num_threads()
         if "lines" in ways and _host.lines(op, threads) == _host.plain(op, threads):
             return "plain"  # the line kernel would hand the images to it

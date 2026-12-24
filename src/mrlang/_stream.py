@@ -784,6 +784,22 @@ _WALKS = "one line kernel walks the entries itself"
 _OWN = 5 * 512 * 1024
 
 
+#: ``MRLANG_FOLD_CACHE`` of fold.cuh.
+_FOLD_CACHE = 512 * 1024
+
+
+def _fold_volumes(folds: list) -> int:
+    """Bytes the CPU's kernels of a regular pattern hold (fold.cuh): for each
+    thread the places of the image that fall on some short lines, before and
+    after, and those lines.  A plane at a time where the plane is innermost, else
+    as many places along the readout as a core's cache holds, 16 at least."""
+    spans = [(f.axis, f.axis + f.onto.shape[-1], f) for f in folds]
+    plane = max(math.prod(f.ishape[a:b]) for a, b, f in spans)
+    inside = any(b == len(f.ishape) for _, b, f in spans)
+    held = 4 * 8 * plane if inside else max(_FOLD_CACHE, 3 * 8 * 16 * plane)
+    return torch.get_num_threads() * held
+
+
 def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the generated line kernel of a zero-filled convolution keeps
     between its passes, whatever the number of entries: the volume after
@@ -792,6 +808,10 @@ def _line_volumes(split: Split, device: torch.device) -> int:
     On the CPU the inner axes go a plane at a time, one a thread
     (``pass_planes``)."""
     if not split.zero_filled:
+        plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+        folds = [f for f in plain if type(f).__name__ == "Fold"]
+        if folds and device.type == "cpu":
+            return _fold_volumes(folds)
         from ._counts import callback_volumes
 
         return callback_volumes(_product(split.core))
@@ -846,12 +866,13 @@ def _in_lines(split: Split, device: torch.device) -> bool:
     """Whether a volume at its own size goes through the CPU's line kernel,
     which puts all threads to work on one coil (160^3, rank 4, 6 coils as
     kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s and 431 MiB a
-    coil at a time)."""
+    coil at a time), or a regular pattern, whose kernel holds a few lines of it."""
     if ("lines", device) not in split.cache:
         from ._apply import _step
 
         plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
         volume = any(len(getattr(f, "axes", ())) > 2 for f in plain)
+        volume = volume or any(type(f).__name__ == "Fold" for f in plain)
         step = None
         if split.summed and volume and not any(map(_is_native, plain)):
             step = _step(_product(split.core), device, torch.complex64)

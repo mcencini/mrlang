@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _lattice, _layout, _stream
+from . import _cost, _layout, _stream
 from ._linop import LinearOperator
 
 #: Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
@@ -45,7 +45,10 @@ FULL = 1 << 21
 #: conjugate gradients 256^3, 4 coils: 3.4, 516 to 2.6, 196; 128^3, 8 coils,
 #: rank 4: 3.8 to 5.1, 407 to 3.8 to 4.0, 215; FISTA with wavelets in the plane,
 #: 256^3: 5.1, 404 to 5.0 to 5.3, 184; 128^3, rank 4: 5.4, 369 to 5.0, 205.
-#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.
+#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.  With
+#: a regular pattern and short transforms (fold.cuh), 12 coils, ms and MiB an
+#: iteration of 30: 40 x 270 x 310 54 and 153 to 30 and 32, 32 x 432 x 496 115
+#: and 261 to 72 and 104.
 AT_ONCE = 4
 
 #: A solver's vectors that are left whole on a processor: total variation at
@@ -112,11 +115,6 @@ def plan(
         worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
         small = vectors * b.numel() * b.element_size() < SMALL
         if size >= count or small or not worth:
-            return None
-        # Short transforms take half the time (40 x 270 x 310, 12 coils: 76 ms and
-        # 104 MiB a step against 153 and 33), where there is room for them.
-        room = 2 * vectors * b.numel() * b.element_size() <= _stream.budget(device)
-        if room and _lattice.stand_in(inner, device) is not inner:
             return None
     return Places(flat, priors, b, device, max(1, min(size, count)))
 
