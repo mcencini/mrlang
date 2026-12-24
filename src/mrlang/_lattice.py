@@ -45,6 +45,7 @@ from ._linop import (
     _Compose,
     _tensor_type,
     adjoint_pair,
+    as_given,
 )
 
 
@@ -400,7 +401,7 @@ def _pattern(f: LinearOperator) -> tuple[torch.Tensor, tuple[int, ...]] | None:
         return None
     if getattr(f, "_rewritten", False):  # what is read now does not last
         return None
-    w = f.weights
+    w = as_given(f)
     if w.is_complex():
         return None
     lead = len(f.oshape) - w.dim()
@@ -420,9 +421,10 @@ def _dense(f: LinearOperator) -> bool:
     """Whether a factor leaves no sample out: a pattern needs one that does.
     Asked once, where the weights are; a series has dense ones per image."""
     f = f.op if isinstance(f, _Adjoint) else f
-    if not isinstance(f, Multiply) or f.weights.is_complex():
-        return True
-    return bool(f.weights.all())
+    if not isinstance(f, Multiply) or f.ishape != f.oshape:
+        return True  # coil maps too, which may not even be made yet
+    w = as_given(f)
+    return w.is_complex() or bool(w.all())
 
 
 def _whole(F: LinearOperator) -> bool:
