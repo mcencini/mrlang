@@ -501,8 +501,10 @@ int64_t there_or_back(const Read &p) {
 } // namespace
 
 /// The passes of a `Move`, or the lines of a `Read`: one of the two is given.
+/// The caller's stream, which every module of the card is given, is not used.
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_rigid(const Move *m,
-                                                                            const Read *p) {
+                                                                            const Read *p,
+                                                                            void * /*stream*/) {
   if (m)
     move(*m);
   else if (const int64_t error = p->way == NORMAL ? normal(*p) : there_or_back(*p))

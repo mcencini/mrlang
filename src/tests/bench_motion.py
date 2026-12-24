@@ -122,7 +122,13 @@ def one(args):
     if args.way.startswith("bartorch"):
         import bartorch as bt
 
-        E = bt.linop.ShotSense(maps, masks, VOXEL, coil_frame=frame)
+        if hasattr(bt.linop, "ShotSense"):
+            E = bt.linop.ShotSense(maps, masks, VOXEL, coil_frame=frame)
+        else:  # to 0.0.55 or later: coils that stay
+            assert frame == "scanner"
+            from bartorch.tools._motion import ShotSense
+
+            E = ShotSense(maps, masks, VOXEL)
         A = E.posed(turns, shifts)
         normal, adjoint = A.normal, A.H
     else:
