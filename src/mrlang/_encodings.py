@@ -148,34 +148,58 @@ def Sense(  # noqa: N802
     )
     if basis is not None and image_shape != (basis.shape[0], *spatial) and not between:
         raise ValueError(
-    f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)},
-    "  # noqa: E501 f"not {image_shape}" ) C = Coils(maps, image_shape,
-    storage=storage) if traj is not None: if mask is not None: raise ValueError("a
-    trajectory takes weights, not a mask") if traj.shape[-1] != len(spatial): raise
-    ValueError( f"a trajectory with {traj.shape[-1]} coordinates does not sample
-    maps over {spatial}"  # noqa: E501 ) stack = None if basis is not None else
-    _stack(traj, weights, spatial) if stack is not None and nufft.get("stack",
-    True): # kz on the grid, the same spokes at every kz: a 2-D transform of # every
-    slice and an FFT along z are the same operator, and in # the normal the FFT
-    cancels (bartorch plan.cartesian).  The # samples go through the 3-D transform
-    as given (on an RTX 4060 # it is the faster of the two forwards); the normal is
-    the 2-D # function of the plane, applied to every slice. nufft.pop("stack",
-    None) plane, w = stack T = NUFFT(traj, C.oshape, weights=weights, **nufft)
-    T._stack_plane = NUFFT(plane, C.oshape, weights=w, **nufft)
-    T._stack_plane._stack_why = ( f"a stack: {spatial[0]} positions along z with the
-    same " "in-plane samples, so one 2-D function shared by the slices " "and 2-D
-    transforms" ) return T @ C nufft.pop("stack", None) return NUFFT(traj, C.oshape,
-    weights=weights, basis=basis, **nufft) @ C if positions is not None: if mask is
-    not None or nufft: raise ValueError("positions take weights, not a mask or NUFFT
-    options") rank = len(C.oshape) F = FFT(C.oshape, axes=range(rank - len(spatial),
-    rank)) S = Sampled( torch.as_tensor(positions).to(maps.device), C.oshape,
-    ndim=len(spatial), weights=weights, basis=basis, ) return S @ F @ C if weights
-    is not None or nufft: extra = ["weights"] * (weights is not None) +
-    sorted(nufft) raise ValueError(f"{', '.join(extra)}: only for a trajectory or
-    positions") rank = len(C.oshape) A = FFT(C.oshape, axes=range(rank -
-    len(spatial), rank)) @ C if basis is not None: A = Mix(basis.T, (coils,
-    *image_shape), axis=1) @ A return A if mask is None else Sampling(mask,
-    A.oshape) @ A
+            f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)}, "  # noqa: E501
+            f"not {image_shape}"
+        )
+    C = Coils(maps, image_shape, storage=storage)
+    if traj is not None:
+        if mask is not None:
+            raise ValueError("a trajectory takes weights, not a mask")
+        if traj.shape[-1] != len(spatial):
+            raise ValueError(
+                f"a trajectory with {traj.shape[-1]} coordinates does not sample maps over {spatial}"  # noqa: E501
+            )
+        stack = None if basis is not None else _stack(traj, weights, spatial)
+        if stack is not None and nufft.get("stack", True):
+            # kz on the grid, the same spokes at every kz: a 2-D transform of
+            # every slice and an FFT along z are the same operator, and in
+            # the normal the FFT cancels (bartorch plan.cartesian).  The
+            # samples go through the 3-D transform as given (on an RTX 4060
+            # it is the faster of the two forwards); the normal is the 2-D
+            # function of the plane, applied to every slice.
+            nufft.pop("stack", None)
+            plane, w = stack
+            T = NUFFT(traj, C.oshape, weights=weights, **nufft)
+            T._stack_plane = NUFFT(plane, C.oshape, weights=w, **nufft)
+            T._stack_plane._stack_why = (
+                f"a stack: {spatial[0]} positions along z with the same "
+                "in-plane samples, so one 2-D function shared by the slices "
+                "and 2-D transforms"
+            )
+            return T @ C
+        nufft.pop("stack", None)
+        return NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
+    if positions is not None:
+        if mask is not None or nufft:
+            raise ValueError("positions take weights, not a mask or NUFFT options")
+        rank = len(C.oshape)
+        F = FFT(C.oshape, axes=range(rank - len(spatial), rank))
+        S = Sampled(
+            torch.as_tensor(positions).to(maps.device),
+            C.oshape,
+            ndim=len(spatial),
+            weights=weights,
+            basis=basis,
+        )
+        return S @ F @ C
+    if weights is not None or nufft:
+        extra = ["weights"] * (weights is not None) + sorted(nufft)
+        raise ValueError(f"{', '.join(extra)}: only for a trajectory or positions")
+    rank = len(C.oshape)
+    A = FFT(C.oshape, axes=range(rank - len(spatial), rank)) @ C
+    if basis is not None:
+        A = Mix(basis.T, (coils, *image_shape), axis=1) @ A
+    return A if mask is None else Sampling(mask, A.oshape) @ A
 
 
 def DynamicNUFFT(  # noqa: N802
@@ -291,7 +315,8 @@ def series_normal(terms, coils: int) -> LinearOperator | None:
     """The normal operator of a number times an encoding for every image
     (``terms``: the pairs of them), ``(coils, images, *spatial)``, as one
     convolution on the zero-filled grid with the images' functions side by
-    side: what ``Joint.H @ N @ Joint`` turns into one line kernel.  None where the transforms are not alike or have a basis.
+    side: what ``Joint.H @ N @ Joint`` turns into one line kernel.  None where
+    the transforms are not alike or have a basis.
 
     The functions are made one after the other into their places, in bfloat16
     once they are large (bartorch's ``to_bf16``)."""
