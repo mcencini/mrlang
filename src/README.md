@@ -317,8 +317,8 @@ tool, not a part of the core: nothing in `mrlang` imports `mrlang.tools`.
     fit = tools.nlinv(y, (n, n, n), traj)      # the k-space centre, in seconds
     A = mr.Sense(fit.coils(), traj=traj)       # keeps the blocks, not maps
 
-`fit.coils()` is a `CoilKernels`: 32 coils are a few hundred kilobytes, and
-each map is made where it is used, divided by the coils' root sum of squares.
+`fit.coils()` is a `CoilKernels`: 32 coils are 3 MB in place of 540 MB of
+maps at 128^3, and each map is made where it is used, divided by the coils' root sum of squares.
 
 A temporal subspace is another problem, and only ever yours to choose: no
 model, solver or compiled kernel adds one or lowers its rank. To solve in one,
