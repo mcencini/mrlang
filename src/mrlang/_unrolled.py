@@ -17,6 +17,10 @@ from torch.utils.checkpoint import checkpoint
 
 from ._autograd import apart
 from ._batch import Batch, together
+from ._blocks import ProximalBlock
+from ._denoiser import Denoiser
+from ._keeping import Keeping, current
+from ._stream import _bytes
 
 __all__ = ["Unrolled"]
 
@@ -124,10 +128,14 @@ class Unrolled(nn.Module):
     with one for each.  Train it as any PyTorch module.  Networks learn; step sizes
     and penalties do after ``requires_grad_()``.
 
-    By default everything is recorded, and memory grows with the iterations.
-    ``checkpoint=True`` keeps the images between the steps and runs each step
-    again for the gradient, which stays the same.  ``detach=True`` cuts the
-    gradient between steps, for a loss on every image ``steps`` yields.
+    For the gradient an iteration keeps an image or two, and a ``mr.Denoiser`` runs
+    again.  ``memory="8G"`` lets a training step take that much, beside what is there
+    before it: what the network computed inside then stays where it fits, over all
+    iterations, instead of being computed twice.  The gradient is the same.
+
+    ``checkpoint=True`` keeps the images between the steps and runs each step again,
+    which pays for priors that are other modules.  ``detach=True`` cuts the gradient
+    between steps, for a loss on every image ``steps`` yields.
 
     A batch is solved scan by scan, each with step lengths of its own: ``normal``
     is an ``mr.Batch``, or one operator for all when ``b`` has an axis in front of
@@ -141,6 +149,7 @@ class Unrolled(nn.Module):
         *,
         detach: bool = False,
         checkpoint: bool = False,
+        memory: int | str | None = None,
     ) -> None:
         super().__init__()
         if hasattr(block, "start"):
@@ -158,6 +167,7 @@ class Unrolled(nn.Module):
         if self.iterations < 1:
             raise ValueError("an unrolled network has at least one iteration")
         self.detach, self.checkpoint = bool(detach), bool(checkpoint)
+        self.memory = _bytes(memory)
 
     def block(self, k: int) -> nn.Module:
         """The block of iteration ``k``."""
@@ -209,22 +219,39 @@ class Unrolled(nn.Module):
         A.H(y)``, from zero or from ``x0``."""
         scans = _scans(normal, b)
         if scans is not None:
-            return _each(self.forward, scans, b, x0)
-        state = self.blocks[0].start(normal, b, x0)
-        names = _fields(state)
-        for k in range(self.iterations):
-            if self.detach:
-                state = _with(state, names, [t.detach() for t in _tensors(state, names)])  # fmt: skip # noqa: E501
-            block = self.block(k)
-            state = self._step(block, state, normal, names)
-        return block.output(state)
+            with self._keeping(len(scans)):
+                return _each(self.forward, scans, b, x0)
+        with self._keeping():
+            state = self.blocks[0].start(normal, b, x0)
+            names = _fields(state)
+            for k in range(self.iterations):
+                if self.detach:
+                    state = _with(state, names, [t.detach() for t in _tensors(state, names)])  # fmt: skip # noqa: E501
+                block = self.block(k)
+                last = k == self.iterations - 1
+                state = self._step(block, state, normal, names, last)
+            return block.output(state)
 
-    def _step(self, block, state, normal, names):
+    def _keeping(self, scans: int = 1):
+        """Within, denoisers keep what the plan of all iterations gives them."""
+        found = getattr(self.blocks[0], "priors", ())
+        calls = sum(isinstance(getattr(p, "denoiser", None), Denoiser) for p in found)
+        off = self.memory is None or self.checkpoint or self.detach
+        if off or not calls or not torch.is_grad_enabled() or current() is not None:
+            return contextlib.nullcontext()  # or one scan of a batch
+        # A proximal gradient block ends with one more call, ADMM with one less.
+        kind = type(self.blocks[-1])
+        more = kind.output is not ProximalBlock.output
+        less = kind.finish is not ProximalBlock.finish
+        calls *= scans * (self.iterations + more - less)
+        return Keeping(calls, self.memory).active()
+
+    def _step(self, block, state, normal, names, last=False):
         tensors = _tensors(state, names)
         learns = any(p.requires_grad for p in block.parameters())
         wanted = learns or any(t.requires_grad for t in tensors)
         if not (self.checkpoint and torch.is_grad_enabled() and wanted):
-            return block(state, normal)
+            return block(state, normal, last)
         generators = _generators(block)
         before = [g.get_state() for g in generators]
         made: dict = {}
@@ -232,7 +259,7 @@ class Unrolled(nn.Module):
         def run(*values):
             again = "state" in made
             with _replayed(generators, before) if again else contextlib.nullcontext():
-                new = block(_with(state, names, values), normal)
+                new = block(_with(state, names, values), normal, last)
             made.setdefault("state", dataclasses.replace(new))
             return tuple(_tensors(new, names))
 

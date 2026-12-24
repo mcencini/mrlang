@@ -44,8 +44,7 @@ Tested: `parameters`, `state_dict`, `torch.save`, `copy.deepcopy`, pickling (ope
 too, so data loader workers may build them), `.to` of operators, `functional_call`,
 `AveragedModel`, autocast and half-precision weights, `DistributedDataParallel`,
 Lightning's `Trainer`, TorchIO's `SubjectsLoader` (its operators are a list, for
-`mr.Batch`), `torch.compile` (which leaves these parts as they are, since they
-are compiled already), `torch.func` on operators.
+`mr.Batch`), `torch.compile` (see "Inside `torch.compile`"), `torch.func` on operators.
 
 Not possible:
 
@@ -279,3 +278,131 @@ Tried in ADMM (32^3, 20 iterations) and left out:
 - One gradient step in place of the minimization: 19 gradients. The image is as far
   from the converged one after 20 iterations at weights up to 0.01 (9.7e-2); at 0.2 it
   is 7.3e-2 away in place of 4.6e-2, and plain steps end at another image.
+
+## Training an unrolled network in a given memory
+
+`mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
+is held before it. Without `memory=` it takes as little as it can. The gradient is the
+same.
+
+Take ADMM with 8 iterations and a UNet on patches of 32^3. For the gradient, PyTorch
+keeps every result of every iteration, some 400 images' worth in each. Of these:
+
+| what | how it is made again | cost |
+|---|---|---|
+| the steps of the linear solve | not needed: its gradient is one more solve (`docs/design/solvers.md`) | nothing kept |
+| the results inside the network | the patch runs again from the image it was given | a quarter to a third of a step |
+| the image between two iterations | not made again | one image an iteration |
+
+What is decided for the whole network, before it runs:
+
+- **How many patches stay recorded.** All patches of all iterations cost the same time
+  to run again and the same memory to keep, so only their number matters. The last ones
+  stay: the gradient begins with them and gives their memory back, and what runs again
+  later finds it free (`_keeping.py`).
+- **What a recorded patch keeps.** The result of a norm and its activation is made again
+  from the norm's input, which is kept anyway, and so are the weights in half precision
+  (`_networks.lean`). A patch of the UNet keeps 46 MiB in place of 77, in bfloat16 23 in
+  place of 55, with the same gradient to the last bit.
+- **What is not run.** The priors' step after ADMM's last solve does not change the
+  image (`ProximalBlock.finish`). One of 8 runs of the network goes. Weights that only
+  the last iteration has get no gradient, as before.
+
+The numbers for the plan come from the network itself. `_reading.py` runs a patch on
+PyTorch's fake tensors, which have sizes and no values, and reads its arithmetic, what
+it keeps and its peak: 0.2 to 1.3 s once, with nothing allocated. A UNet patch of 32^3
+is 24 GFLOP, a DRUNet patch 213 GFLOP and 190 MiB (95 in bfloat16). A network whose
+control flow looks at values, or that `torch.compile` has compiled, is measured on its
+first patch. Nothing here needs a compiler on the user's machine.
+
+Networks with random layers (dropout) run again with the same numbers and are never
+kept. `checkpoint=True` and `detach=True` leave `memory=` out.
+
+`python src/tests/bench_unrolled.py cpu how=... n=...`: one training step (forward,
+backward), 4 coils, random Cartesian samples, 10 CG steps, 4 cores with AMX. The
+memory is what the step adds. "By hand" is PyTorch with `torch.utils.checkpoint` around
+every iteration, or also around every solve and patch. All reach the same loss to 7
+digits. The gradients agree to 2e-6 in float32 where the CG steps converge, and those
+of mrlang in bfloat16 differ from float32 by 0.3 %.
+
+| | 64^3, s | MiB | 96^3, s | MiB | 128^3, s | MiB | 192^3, s | MiB | largest in 8 GB |
+|---|---|---|---|---|---|---|---|---|---|
+| plain PyTorch | 32.7 | 6494 | | | | | | | 69^3 |
+| by hand, iterations | 42.1 | 1088 | 154 | 3406 | | | | | 130^3 |
+| by hand, solves and patches too | 51.1 | 285 | 189 | 598 | | | | | 250^3 |
+| mrlang, float32 | 34.8 | 258 | | | | | | | |
+| mrlang, bfloat16 | 12.7 | 222 | | | 122 | 385 | 391 | 1257 | 360^3 |
+| the same, `memory="1G"` | 11.2 | 1007 | | | | | | | |
+| the same, `memory="8G"` | 11.1 | 1515 | | | 86 | 8072 | 278 | 8608 (*) | |
+
+(*) before the estimate counted all that a solver works in; the others keep within it.
+
+- The largest volumes are calculated from the sizes measured (memory grows with the
+  voxels, beside a constant part); none was trained at that size.
+- The PyTorch versions are in float32. At equal precision mrlang is no faster than
+  plain PyTorch on this machine at 64^3 (34.8 s against 32.7, or 30.4 with all patches
+  kept); it takes 1/25 of the memory. bfloat16 brings the speed, and PyTorch's own
+  autocast should bring most of it there too (not measured).
+- A budget of 8 GB saves a third of the time at 128^3 and 192^3.
+- Not measured on a card.
+
+The ideas are PyTorch's activation memory budget, a knapsack over the results of one
+network, and its min-cut partitioner, which finds what is cheap to make again from what
+is kept anyway (both in `torch/_functorch/partitioners.py`). They need the graph that
+`torch.compile` makes, see one network at a time, and do not know that a solve needs no
+steps kept. BART keeps the input of a part and evaluates it again
+(`nlop_checkpoint_create`), as `checkpoint=True` does.
+
+Not done yet: several different denoisers in one network, where time per byte decides;
+images between iterations in host memory while a card is short; both need the transfer
+rates and times of the cost model.
+
+## Inside `torch.compile`
+
+It is never needed: it wants a C++ compiler on the user's machine for a CPU. Where it is
+used, this is what it does with mrlang.
+
+**A network of one's own around an encoding** stays one graph:
+
+    def forward(self, A, y):
+        x = b = A.H(y)
+        for _ in range(3):
+            x = x - self.step * (A.N(x) - b)
+            x = x + self.net(x)
+        return x
+
+`A(x)`, `A.H(y)` and `A.N(x)` are each one operation of PyTorch's, `mrlang::apply`
+(`_traced.py`), with a rule for the shape of the result and one for the gradient. Our
+kernels run as they are; `torch.compile` plans and compiles what is around them. The
+operator is an input of the graph, so the next scan of the same size runs what is
+compiled. Another size is compiled again, and coil maps that are being learned end the
+graph, since their gradient needs the operator's own code. Before, it
+looked into our own code and stopped in it, 3 graphs for this network.
+
+**Solvers and `mr.Unrolled`, `mr.Denoiser`** are left out: the graph ends before them and
+goes on after. They plan their own memory, and a solver that stops at a tolerance has no
+fixed list of operations. A denoiser that is itself the result of `torch.compile` works
+inside them.
+
+The way is PyTorch's for custom operators (`torch.library.custom_op`, `register_fake`,
+`register_autograd`). That an operator takes a Python object uses
+`torch._library.opaque_object`, which is new and may change; without it
+`torch.compile` stops at an encoding and goes on after it.
+
+**A backend of our own** (`torch.compile(net, backend="mrlang")`) was considered: it
+would get the whole graph, run the MRI parts, plan the memory and hand the rest to
+PyTorch's own compiler. On the CPU that compiler has nothing to add for these networks,
+since convolutions take most of the time and are the same library calls in all three.
+One patch of 32^3, forward / forward and gradient in ms, 4 cores with AMX
+(`src/tests/bench_compiled.py`; two runs differed by up to a half, so only the lack of
+a clear gain counts):
+
+| network | type | plain | mrlang | torch.compile |
+|---|---|---|---|---|
+| UNet | float32 | 101 / 293 | 57 / 282 | 80 / 275 |
+| UNet | bfloat16 | 20 / 87 | 21 / 77 | 33 / 85 |
+| DRUNet | float32 | 677 / 1541 | 445 / 2138 | 652 / 2085 |
+| DRUNet | bfloat16 | 219 / 575 | 146 / 594 | 233 / 556 |
+
+The planning that such a backend would do is there without it. So there is none, until
+the same comparison on a card says otherwise.

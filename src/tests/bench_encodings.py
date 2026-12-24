@@ -44,8 +44,8 @@ parser.add_argument(
     "--kernels",
     type=int,
     default=0,
-    help="keep the coil maps as k-space kernels of this size (cartesian, "
-    "subspace, igrog)",
+    help="the coils are k-space kernels of this size, as NLINV finds them, and "
+    "full maps never exist (cartesian, subspace, igrog)",
 )
 parser.add_argument(
     "--bartorch", action="store_true", help="bartorch's normal of the same case"
@@ -88,15 +88,13 @@ def rnd(*shape):
 
 def encoded(maps, shape, mask=None, positions=None, basis=None):
     """The encoding by mrlang, or bartorch's with its normal as ``N``."""
-    how = {"kernels": args.kernels} if args.kernels else {}
     if not args.bartorch:
-        return mr.Sense(maps, mask=mask, positions=positions, basis=basis, **how)
+        how = {"mask": mask, "positions": positions, "basis": basis}
+        return mr.Sense(maps, shape, kernels=bool(args.kernels), **how)
     import types
 
     import bartorch
 
-    if args.kernels:
-        maps = bartorch.maps_to_kernels(maps, args.kernels, ndim=3)
     if basis is not None:
         basis = basis.to(torch.complex64)
     A = bartorch.linop.CartesianSense(
@@ -112,24 +110,29 @@ def encoded(maps, shape, mask=None, positions=None, basis=None):
     return types.SimpleNamespace(N=A.gram())
 
 
+def sensitivities(*spatial):
+    """Every coil's map, or its kernel."""
+    return rnd(coils, *([args.kernels] * 3 if args.kernels else spatial))
+
+
 before = card()
 t0 = time.perf_counter()
 if args.case == "cartesian":
     mask = (torch.rand(nz, ny, nx, generator=g) < 0.3).float().to(dev)
     given, shape = {"mask": mask}, (nz, ny, nx)
-    E = encoded(rnd(coils, *shape), shape, **given)
+    E = encoded(sensitivities(*shape), shape, **given)
 elif args.case == "subspace":
     mask = (torch.rand(frames, nz, ny, 1, generator=g) < 0.1).float()
     mask = mask.expand(frames, nz, ny, nx).contiguous().to(dev)
     basis = torch.randn(rank, frames, generator=g).to(dev)
     shape = (rank, nz, ny, nx)
-    E = encoded(rnd(coils, nz, ny, nx), shape, mask=mask, basis=basis)
+    E = encoded(sensitivities(nz, ny, nx), shape, mask=mask, basis=basis)
 elif args.case == "igrog":
     count = n * n * n // (2 * frames)
     positions = torch.randint(0, n, (frames, count, 3), generator=g).to(dev)
     basis = torch.randn(rank, frames, generator=g).to(dev)
     shape = (rank, n, n, n)
-    E = encoded(rnd(coils, n, n, n), shape, positions=positions, basis=basis)
+    E = encoded(sensitivities(n, n, n), shape, positions=positions, basis=basis)
 elif args.case == "cine":
     m = 2 * n
     mask = (torch.rand(frames, m, m, generator=g) < 0.2).float().to(dev)

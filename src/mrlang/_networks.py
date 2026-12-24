@@ -30,6 +30,7 @@ import torch.autograd.forward_ad as fwAD
 import torch.nn.functional as F
 from torch import nn
 from torch.autograd.function import once_differentiable
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.overrides import TorchFunctionMode
 
 from ._runtime import network_library
@@ -118,6 +119,8 @@ def _forward(lib, x, groups, affine, eps, silu):
     shape = (ctypes.c_int64 * 4)(n, c, x[0, 0].numel(), groups)
     out = torch.empty_like(x)
     stats = torch.empty(n * groups, 2, device=x.device)
+    if _is_fake(x):
+        return out, stats
     call = (x.data_ptr(), out.data_ptr(), shape, *map(_pointer, affine))
     call = (*call, eps, int(silu), stats.data_ptr())
     if x.is_cuda:
@@ -130,6 +133,118 @@ def _forward(lib, x, groups, affine, eps, silu):
     return out, stats
 
 
+def _backward(x, g, dx, affine, groups, silu, stats, sums, last) -> None:
+    """The gradient by ``x``, into ``dx``, and the sums those of the weights take."""
+    n, c = x.shape[:2]
+    lib = network_library(x.device.type)
+    shape = (ctypes.c_int64 * 4)(n, c, x[0, 0].numel(), groups)
+    call = (x.data_ptr(), g.data_ptr(), dx.data_ptr(), shape)
+    call = (*call, *map(_pointer, affine), int(silu))
+    call = (*call, stats.data_ptr(), sums.data_ptr())
+    if x.is_cuda:
+        size = lib.mrlang_cuda_group_norm_workspace(shape)
+        room = torch.empty(size, device=x.device)
+        with _stream(x.device) as s:
+            _check(lib.mrlang_cuda_group_norm_vjp(*call, _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
+    else:
+        lib.mrlang_cpu_group_norm_vjp(*call, int(last), _ELEMENTS[x.dtype], torch.get_num_threads())  # fmt: skip # noqa: E501
+
+
+def _is_fake(t) -> bool:
+    """Whether ``t`` has a shape and no values: ``_reading`` looks at the network."""
+    return type(t) is not torch.Tensor and type(t).__name__ == "FakeTensor"
+
+
+def _is_plain(t) -> bool:
+    return type(t) is torch.Tensor or _is_fake(t)
+
+
+def _norm_again(*given):
+    return _forward(*given)[0]
+
+
+class _Again:
+    """An array that was not kept, and what makes it again."""
+
+    def __init__(self, make, *given) -> None:
+        self.make, self.given = make, given
+
+    def __call__(self) -> torch.Tensor:
+        with torch.no_grad():
+            return self.make(*self.given)
+
+
+class _Lean:
+    """While a network is recorded: the result of a norm and its activation is made
+    again for the gradient of the convolution that reads it, from the array the norm
+    keeps for its own.  That is one pass over it in place of one more array a layer.
+    The weights that a convolution casts to half precision are cast again likewise.
+
+    The idea is that of PyTorch's min-cut partitioner (torch/_functorch/partitioners.py:
+    recompute what is cheap from what is kept anyway), without a compiler: PyTorch's
+    hooks on saved tensors do it, for any network."""
+
+    now: _Lean | None = None
+
+    def __init__(self) -> None:
+        self.made: dict = {}
+        self._kept: dict[int, int] = {}
+
+    def kept(self, weights) -> int:
+        """The bytes PyTorch has kept so far, less the ``weights``."""
+        own = {w.untyped_storage()._cdata for w in weights}
+        return sum(n for at, n in self._kept.items() if at not in own)
+
+    def _keep(self, t):
+        if t.layout == torch.strided:
+            held = t.untyped_storage()
+            self._kept[held._cdata] = held.nbytes()
+        return t
+
+    def note(self, out, again: _Again) -> None:
+        held = StorageWeakRef(out.untyped_storage())
+        self.made[held.cdata, out.storage_offset()] = held, out.shape, out.stride(), again  # fmt: skip # noqa: E501
+
+    def cast(self, weight):
+        """A convolution's weights as autocast would hand them over."""
+        kind = weight.device.type
+        if not isinstance(weight, nn.Parameter) or weight.dtype != torch.float32:
+            return weight
+        if not torch.is_autocast_enabled(kind):
+            return weight
+        dtype = torch.get_autocast_dtype(kind)
+        half = weight.to(dtype)
+        self.note(half, _Again(weight.detach().to, dtype))
+        return half
+
+    def pack(self, t):
+        found = None
+        if t.layout == torch.strided:
+            found = self.made.get((t.untyped_storage()._cdata, t.storage_offset()))
+        if found is None:
+            return self._keep(t)
+        held, shape, stride, again = found
+        # Memory is used again, and a network may change an array in place.
+        if held.expired() or t._version or (t.shape, t.stride()) != (shape, stride):
+            return self._keep(t)
+        return again
+
+    @staticmethod
+    def unpack(t):
+        return t() if isinstance(t, _Again) else t
+
+
+@contextlib.contextmanager
+def lean():
+    """A context in which networks are recorded with fewer arrays kept."""
+    before, _Lean.now = _Lean.now, _Lean()
+    try:
+        with torch.autograd.graph.saved_tensors_hooks(_Lean.now.pack, _Lean.unpack):
+            yield _Lean.now
+    finally:
+        _Lean.now = before
+
+
 class _GroupNormSilu(torch.autograd.Function):
     """The fused step with its gradient: see runtime/group_norm.h."""
 
@@ -139,6 +254,9 @@ class _GroupNormSilu(torch.autograd.Function):
             x = x.contiguous()
         affine = _settings(x, weight, bias, scale, shift)
         out, stats = _forward(network_library(x.device.type), x, groups, affine, eps, silu)  # fmt: skip # noqa: E501
+        if _Lean.now is not None:
+            lib = network_library(x.device.type)
+            _Lean.now.note(out, _Again(_norm_again, lib, x, groups, affine, eps, silu))
         ctx.save_for_backward(x, stats, *affine)
         ctx.like = [None if t is None else t for t in (scale, shift)]
         ctx.like = [None if t is None else (t.shape, t.dtype) for t in ctx.like]
@@ -154,20 +272,10 @@ class _GroupNormSilu(torch.autograd.Function):
         layout = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
         layout = layout if last else torch.contiguous_format
         g = g.to(x.dtype).contiguous(memory_format=layout)
-        shape = (ctypes.c_int64 * 4)(n, c, x[0, 0].numel(), ctx.groups)
         dx = torch.empty_like(x)
         sums = torch.empty(n, c, 2, device=x.device)
-        lib = network_library(x.device.type)
-        call = (x.data_ptr(), g.data_ptr(), dx.data_ptr(), shape)
-        call = (*call, *map(_pointer, affine), int(ctx.silu))
-        call = (*call, stats.data_ptr(), sums.data_ptr())
-        if x.is_cuda:
-            size = lib.mrlang_cuda_group_norm_workspace(shape)
-            room = torch.empty(size, device=x.device)
-            with _stream(x.device) as s:
-                _check(lib.mrlang_cuda_group_norm_vjp(*call, _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
-        else:
-            lib.mrlang_cpu_group_norm_vjp(*call, int(last), _ELEMENTS[x.dtype], torch.get_num_threads())  # fmt: skip # noqa: E501
+        if not _is_fake(x):
+            _backward(x, g, dx, affine, ctx.groups, ctx.silu, stats, sums, last)
 
         weight, bias, scale, _ = affine
         s0, s1 = sums.unbind(-1)
@@ -344,7 +452,7 @@ class _Pending(torch.Tensor):
         if isinstance(by, int | float):
             by = torch.full((1, c), float(by), device=self._source.device)
         elif (
-            type(by) in (torch.Tensor, nn.Parameter)
+            (_is_plain(by) or type(by) is nn.Parameter)
             and by.dim() == self._source.dim()
             and by.shape[0] in (1, n)
             and by.shape[1] == c
@@ -414,7 +522,10 @@ def _remember(input, num_groups, weight=None, bias=None, eps=1e-5):
 
 
 def _takes(x) -> bool:
-    return type(x) is torch.Tensor and x.dim() >= 3 and _library(x) is not None
+    return _is_plain(x) and x.dim() >= 3 and _library(x) is not None
+
+
+_CONVOLUTIONS = (F.conv2d, F.conv3d, F.conv_transpose2d, F.conv_transpose3d)
 
 
 class _Fused(TorchFunctionMode):
@@ -437,11 +548,13 @@ class _Fused(TorchFunctionMode):
             if made is not None:
                 self.norms += 1
                 return made
-        if func in _CASTS and type(x) is torch.Tensor and x.dtype in _HALF:
+        if func in _CASTS and _is_plain(x) and x.dtype in _HALF:
             # Diffusion networks cast to float32 for the norm and back after it.
             if x.dim() >= 4 and _cast(func, args, kwargs) == torch.float32:
                 if _library(x) is not None:
                     return _Pending(x, torch.float32)
+        if _Lean.now is not None and func in _CONVOLUTIONS and len(args) > 1:
+            args = (x, _Lean.now.cast(args[1]), *args[2:])
         if func is F.conv3d and _left_slow(x):
             return _conv3d(func, *args, **kwargs)
         if func is F.scaled_dot_product_attention:
@@ -466,7 +579,7 @@ class _Fused(TorchFunctionMode):
         with an axis of heads: otherwise PyTorch falls back to one that writes all
         weights out, in float32 (mri2qmap ``models/unet.py``, ``_attend``)."""
         three = (query, key, value)
-        if not all(type(t) is torch.Tensor and _on_card(t) for t in three):
+        if not all(_is_plain(t) and _on_card(t) for t in three):
             return func(*three, attn_mask, *args, **kwargs)
         heads = all(t.dim() == 3 for t in three)
         if heads:
@@ -484,7 +597,7 @@ def _left_slow(x) -> bool:
     ``aten/src/ATen/native/Convolution.cpp``), such as patches of 32 and the deep
     levels of a UNet.  oneDNN is up to ten times as fast there."""
     return (
-        type(x) is torch.Tensor
+        _is_plain(x)
         and x.device.type == "cpu"
         and x.dtype == torch.float32
         and x.dim() == 5

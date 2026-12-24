@@ -17,6 +17,7 @@ from ._autograd import (
     remember,
     remember_adjoint,
 )
+from ._traced import Handle, part
 
 _ELEM = {
     torch.complex64: "complex<f32>",
@@ -156,10 +157,15 @@ class LinearOperator:
     #: What the operator keeps, outside ``__dict__``: its adjoint ("H") and its
     #: normal operator ("N"), its plans, and weakly what it is the adjoint of
     #: ("up").  Nothing in it may refer to the operator: see ``bare``.
-    __slots__ = ("_keeps", "__dict__", "__weakref__")
+    __slots__ = ("_handle", "_keeps", "__dict__", "__weakref__")
 
     ishape: tuple[int, ...]
     oshape: tuple[int, ...]
+
+    def __new__(cls, *_args, **_keywords):
+        self = object.__new__(cls)
+        self._handle = Handle(self)
+        return self
 
     @property
     def _kept(self) -> dict:
@@ -206,6 +212,8 @@ class LinearOperator:
 
     @property
     def H(self) -> LinearOperator:
+        if torch.compiler.is_compiling():
+            return part(self, "H")
         if "_hermitian" in self.__dict__:
             return self
         # Kept: the compiled kernel hangs on the operator object.
@@ -222,6 +230,8 @@ class LinearOperator:
 
     @property
     def N(self) -> LinearOperator:
+        if torch.compiler.is_compiling():
+            return part(self, "N")
         kept = self._kept
         if "N" not in kept:
             make = self.__dict__.get("_make_normal")
@@ -353,6 +363,8 @@ class LinearOperator:
         return self.to("cuda" if device is None else device)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if torch.compiler.is_compiling():
+            return part(self, "A")(x)
         from ._apply import apply
 
         return apply(self, x)
