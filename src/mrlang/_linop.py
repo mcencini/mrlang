@@ -111,7 +111,14 @@ class Emitter:
 
 #: What is worked out from an operator and belongs to its description: never
 #: copied to an operator made from it (a slab of it is not the whole).
-_DERIVED = ("_whole", "_energy", "_written", "_pair", "_make_normal")
+_DERIVED = (
+    "_whole",
+    "_energy",
+    "_written",
+    "_pair",
+    "_make_normal",
+    "_with_kernels",
+)
 
 
 def bare(op: LinearOperator) -> LinearOperator:
@@ -1351,11 +1358,40 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
             kept[-1] = _coil_energy(f)
         else:
             kept.append(f)
+            if len(kept) > 2 and (hasattr(f, "_merged") or _fans_out(f)):
+                while _kernels_taken_in(kept):
+                    pass
     if kept and isinstance(kept[0], _Scale):
         number = _plain(number * kept.pop(0).value)
     if number != 1:
         kept.insert(0, _Scale(number, flat[0].oshape))
     return kept or [Identity(flat[-1].ishape)]
+
+
+def _kernels_taken_in(kept: list[LinearOperator]) -> bool:
+    """GRAPPA between the samples and ``Coils.H @ FFT.H`` goes into the maps
+    (``_grappa.into_maps``): done to the end of ``kept``, or, for the product
+    read the other way round, to ``GRAPPA.H @ FFT @ Coils`` there."""
+    from ._grappa import into_maps
+
+    last = kept[-1]
+    turned = not hasattr(last, "_merged")
+    for width in (3, 4):  # 4: the lattice of a GRAPPA that went in before
+        some = kept[-width:]
+        if len(some) < width:
+            return False
+        if turned:
+            some = [f.H for f in reversed(some)]
+        combine, inverse, *mask, G = some
+        if not hasattr(G, "_merged") or not all(
+            isinstance(m, _Adjoint) and isinstance(m.op, Sampling) for m in mask
+        ):
+            continue
+        made = into_maps(combine, inverse, G, *mask)
+        if made is not None:
+            kept[-width:] = [f.H for f in reversed(made)] if turned else made
+            return True
+    return False
 
 
 def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
