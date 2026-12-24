@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _encodings  # noqa: E402
+from mrlang import _encodings, _layout  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
     build_library,
@@ -167,8 +167,14 @@ def catalog() -> list[mr.LinearOperator]:
                 )
         # Differences along the trailing 1 to 3 axes (total variation), and
         # their normal operator (a periodic Laplacian) as one kernel.
-        for naxes in range(1, min(rank, 3) + 1):
-            G = mr.Gradient(shape, axes=tuple(range(rank - naxes, rank)))
+        # A solve may have a volume's axes in another order (mrlang._layout).
+        sets = [tuple(range(rank - n, rank)) for n in range(1, min(rank, 3) + 1)]
+        if rank in (3, 4):
+            sets = [
+                s for n in (1, 2, 3) for s in itertools.combinations(range(rank), n)
+            ]
+        for axes in sets:
+            G = mr.Gradient(shape, axes=axes)
             add(G)
             ops.append(G.N)
 
@@ -374,6 +380,21 @@ def catalog() -> list[mr.LinearOperator]:
                     for maps in (None, torch.bfloat16):
                         C = mr.Coils(c(*stack), stack[1:], storage=maps)
                         ops.append(C.H @ Ns @ C)
+    # A volume whose pattern does not vary along the readout, with that axis
+    # in front (mrlang._layout): flat images that share a pattern, or a matrix
+    # across their coefficients, each place with maps of its own.
+    small = (2, 2)
+    for maps in (None, torch.bfloat16):
+        for count in ((), (2,)):
+            place, full = (2, *count, *small), (2, 2, *count, *small)
+            C = _layout._Placed(c(2, 2, *(1 for _ in count), *small), place, maps)
+            F = mr.FFT(full, axes=(-2, -1))
+            if not count:
+                ops.append(C.H @ F.H @ mr.Diagonal(r(*small), full) @ F @ C)
+                continue
+            for T, kept in ((r, None), (r, torch.bfloat16), (c, None)):
+                K = mr.Mix(T(3, *small), full, axis=2, packed=True, storage=kept)
+                ops.append(C.H @ F.H @ K @ F @ C)
     # Several sets of maps (mr.Sense(..., sets=True)): a matrix per voxel
     # from the sets to the coils before the transform; with a phase per set
     # (simultaneous multislice) the sets are added after it.

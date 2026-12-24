@@ -215,7 +215,9 @@ class AnyWavelet(TorchOp):
         for now in plan:
             for a in self.axes:
                 extent[a] = sizes[a][depth[a]]
-            for a in now:
+            # The first axis last: the steps along the others go a few places
+            # of it at a time (runtime/cpu/sweep.h).
+            for a in reversed(now):
                 d = depth[a]
                 steps.append(_Step(a, sizes[a][d], reach[a][d + 1]))
                 # Every axis done has its bands spread out to `reach`.

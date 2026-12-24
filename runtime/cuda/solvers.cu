@@ -231,6 +231,12 @@ struct Cuda : Passes<Cuda> {
     clear(0, SLOTS);
   }
 
+  // The CPU runs what comes between a few places at a time (cpu/sweep.h).  A
+  // card has no cache to gain from that: every pass is a launch at once.
+  void together(bool) {}
+  void flush() {}
+  void shaped(int, const int64_t *) {}
+
   dim3 blocks(int64_t n) const { return dim3(static_cast<unsigned>(grid(n))); }
   static cx *c(void *p) { return static_cast<cx *>(p); }
   double *at(int slot) const { return scalars + slot * PARTS; }

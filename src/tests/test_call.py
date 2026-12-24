@@ -227,13 +227,13 @@ def test_a_launch_is_made_of_what_it_can_use():
     make = _call.extension().Launch
     words, dtype = (0, 0, 0, 4, 1) * 2, torch.complex64
     rest = ((4,), dtype, -1, {}, 0, 0, None)
-    make(((0, words, 5, (4,)),), *rest)
+    make(((0, words, 5, (4,), 0),), *rest)
     for stages, error in (
         ((), ValueError),
-        (((0, words, 9, (4,)),), ValueError),
+        (((0, words, 9, (4,), 0),), ValueError),
         (((0, words, 5),), IndexError),
-        (((0, list(words), 5, (4,)),), TypeError),
-        (((0, (*words[:-1], "1"), 5, (4,)),), TypeError),
+        (((0, list(words), 5, (4,), 0),), TypeError),
+        (((0, (*words[:-1], "1"), 5, (4,), 0),), TypeError),
         ([], TypeError),
     ):
         with pytest.raises(error):

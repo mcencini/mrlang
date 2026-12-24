@@ -91,21 +91,42 @@ def nmapg(
 
 
 def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
+    """``normal`` may be a number ``c``: then the data term is ``c/2 ||x - b||^2``, and
+    no products are held beside the images, nor a copy of the start."""
     rho, eta = 0.9, 0.8
-    x = b.clone() if x0 is None else x0.clone()
-    Nx = normal(x)
-    if step is None:  # no more than one over the largest eigenvalue would allow
+    c0 = normal if isinstance(normal, float) else None
+    x = b if x0 is None else x0
+    x = x if c0 else x.clone()  # never written into
+
+    def product(x):
+        return None if c0 else normal(x)
+
+    def quadratic(x, Nx):
+        """The data term, less what does not depend on ``x``."""
+        if c0:
+            return c0 * (0.5 * _dot(x, x) - _dot(x, b))
+        return 0.5 * _dot(x, Nx) - _dot(x, b)
+
+    def mixed(a, p, b, q, c, r):
+        return None if p is None else _mix(a, p, b, q, c, r)
+
+    Nx = product(x)
+    if c0:
+        step = 1.0 / c0
+    elif step is None:  # no more than one over the largest eigenvalue would allow
         step = math.sqrt(_dot(x, x) / max(_dot(Nx, Nx), 1e-300))
     least = 1e-3 / step
     L = 1.0 / step
 
     def energy(x, Nx):
-        return 0.5 * _dot(x, Nx) - _dot(x, b) + float(prior(x))
+        return quadratic(x, Nx) + float(prior(x))
 
     def slope(x, Nx, into):
         """The energy and the gradient, which may take the place of ``Nx``."""
         value, g = prior._both(x)
-        value = 0.5 * _dot(x, Nx) - _dot(x, b) + float(value)
+        value = quadratic(x, Nx) + float(value)
+        if c0:
+            return value, g.add_(x, alpha=c0).sub_(b, alpha=c0)
         return value, torch.add(Nx, g, out=into).sub_(b)
 
     def descend(start, g, L, bound):
@@ -114,7 +135,7 @@ def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
         for _ in range(150):
             z = Nz = None  # before there are two
             z = torch.add(start, g, alpha=-1.0 / L)
-            Nz = normal(z)
+            Nz = product(z)
             value, moved = energy(z, Nz), size / L**2
             if value <= bound - delta * moved:
                 break
@@ -134,7 +155,7 @@ def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
     for i in range(iters):
         a, m = t_old / t, (t_old - 1) / t
         y = _mix(1 - a + m, x, a, z, -m, old)
-        g = _mix(1 - a + m, Nx, a, Nz, -m, Nold)
+        g = mixed(1 - a + m, Nx, a, Nz, -m, Nold)
         old, Nold, z, Nz = x, Nx, None, None
         value, g = slope(y, g, into=g)
         if i:
@@ -209,9 +230,8 @@ def proximal(prior, v, step, iters: int = 100, tol: float = 1e-4) -> torch.Tenso
     def scaled(p):
         return p / step
 
-    b = v / step
-    if not torch.any(b):
+    if not torch.any(v):
         return v
     with torch.no_grad():
-        z = _nmapg(scaled, b, prior, v, iters, tol, None, None)
-    return _implicit(z, scaled, b, prior, iters) if torch.is_grad_enabled() else z
+        z = _nmapg(1.0 / float(step), v, prior, None, iters, tol, None, None)
+    return _implicit(z, scaled, v / step, prior, iters) if torch.is_grad_enabled() else z  # fmt: skip # noqa: E501

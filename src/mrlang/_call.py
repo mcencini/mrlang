@@ -27,7 +27,7 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 from ._autograd import plain_tensor
-from ._runtime import _file, runtime
+from ._runtime import LINE_CALLS, _file, runtime
 
 MAX_ARGS = 160
 
@@ -49,6 +49,7 @@ def extension():
         torch.is_grad_enabled,
         torch._C._functorch.peek_interpreter_stack,
         fwAD,
+        LINE_CALLS,
     )
     return module
 
@@ -72,9 +73,13 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
     the output's shape."""
     shape = tuple(ishape)
     fast = extension()
+    # A line kernel of the CPU is given with the kernel that stands in for it.
+    pairs = [
+        (fn.line, fn.plain) if hasattr(fn, "line") else (fn, None) for fn, *_ in steps
+    ]
     if fast is None or any(
         not isinstance(fn, ctypes._CFuncPtr) or len(words) > MAX_ARGS
-        for fn, words, *_ in steps
+        for (fn, _), (_, words, *_) in zip(pairs, steps, strict=True)
     ):
         return Launch(steps, dtype, device)
     clear = error = 0
@@ -84,7 +89,10 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
             _address, (lib.mrlang_cuda_clear_error, lib.mrlang_cuda_last_error)
         )
     return fast.Launch(
-        tuple((_address(fn), tuple(w), at, tuple(o)) for fn, w, at, o in steps),
+        tuple(
+            (_address(fn), tuple(w), at, tuple(o), _address(plain) if plain else 0)
+            for (fn, plain), (_, w, at, o) in zip(pairs, steps, strict=True)
+        ),
         shape,
         dtype,
         device.index if device.type == "cuda" else -1,

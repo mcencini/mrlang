@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _native, _precond, _stream
+from . import _layout, _native, _precond, _stream
 from ._autograd import (
     Linearized,
     ProximalSolution,
@@ -171,6 +171,12 @@ def _cg(
     normal, b, lam, x0, iters, tol, check, precond=None, device=None
 ) -> torch.Tensor:
     device = b.device if device is None else _stream._device(torch.device(device))
+    if precond is None:
+        laid = _layout.plan(normal, [], b, device, iters)
+        if laid is not None:
+            order = laid[0]
+            given = order.normal, order.there(b), lam, order.there(x0)
+            return order.back(_cg(*given, iters, tol, check, device=device))
     # x, r, p and q, and z.
     vectors = 4 if precond is None else 5
     args = (normal, b, lam, x0, iters, tol, check, precond)
@@ -362,11 +368,21 @@ def fista(
     recording = torch.is_grad_enabled()
     # x, z, the gradient and the prox's temporary
     with _stream.reserve(b, 4), torch.no_grad():
+        times = iters + (0 if step is not None else 30)
+        laid = _layout.plan(normal, [prior], b, None, times)
+        if laid is None:
+            order, given = None, (normal, b, prior, x0, monitor)
+        else:
+            order, (p,) = laid
+            given = order.normal, order.there(b), p, order.there(x0)
+            given = *given, order.watch(monitor)
+        N, c, p, start, watch = given
         if step is None:
-            step = 0.95 / max_eig(normal, b)
+            step = 0.95 / max_eig(N, c)
         steps = _steps(step, iters, continuation, hogwild)
-        how = {"tol": tol, "check": check, "pqr": pqr}
-        x = _run_fista(normal, b, _counted(prior), x0, steps, monitor=monitor, **how)
+        how = {"tol": tol, "check": check, "pqr": pqr, "monitor": watch}
+        x = _run_fista(N, c, _counted(p), start, steps, **how)
+        x = x if order is None else order.back(x)
     if not recording or not steps:
         return x
     last = steps[-1][1] / steps[-1][0]  # what continuation made of the weight
@@ -374,6 +390,12 @@ def fista(
 
 
 def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None):
+    laid = _layout.plan(normal, [prior], b, None, len(steps))
+    if laid is not None:
+        order, (p,) = laid
+        given = order.normal, order.there(b), p, order.there(x0), steps
+        x = _run_fista(*given, tol, check, pqr, order.watch(monitor))
+        return order.back(x)
     if _native.library(b) is not None:
         return _native.fista(normal, b, prior, x0, steps, tol, check, pqr, monitor)[0]
     prox = getattr(prior, "prox", prior)
@@ -691,6 +713,21 @@ def _run_admm(
     the duals are those before the last step of the priors, which is left out."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
+    if precond is None and not apart:
+        laid = _layout.plan(normal, priors, b, device, iters * inner["iters"])
+        if laid is not None:
+            order, moved = laid
+            there = [p.transform(tuple(b.shape[a] for a in order.order)) for p in moved]
+            x, u, rho = _run_admm(
+                *(order.normal, order.there(b), moved, there, rhos, order.there(x0)),
+                *(balance, hogwild, order.watch(monitor)),
+                **{"iters": iters, "inner": inner, "alpha": alpha},
+                **{"image_only": image_only, "device": device},
+            )
+            if not image_only:
+                pairs = zip(u, G, there, strict=True)
+                u = [order.back_split(v, g, h) for v, g, h in pairs]
+            return order.back(x), u, rho
     run, more = _native.admm, {"device": device, "apart": apart}
     if _native.library(b, device) is None:
         run, more, b, x0 = _admm, {}, b.to(device), _to(x0, device)

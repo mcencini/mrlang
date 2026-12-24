@@ -5,9 +5,12 @@
 // does not depend on the number of threads.
 
 #include "../layers.h"
+#include "../wavelet.h"
+#include "sweep.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -31,9 +34,65 @@ struct Cpu : Passes<Cpu> {
 
   explicit Cpu(int count) : threads(count) {}
 
+  // --- operations run together (sweep.h) ------------------------------------------------
+
+  mrlang_sweep::Sweep sweep;
+  bool collecting = false;
+  int rank = 0; // of the grid that `shrink` walks, where it is known
+  mrlang_sweep::Sizes shape{};
+
+  /// From here on passes may wait for others; nobody else reads or writes
+  /// the arrays before `flush` or the end.
+  void together(bool on) {
+    // MRLANG_TOGETHER=0: one after the other, to compare.
+    static const char *const said = std::getenv("MRLANG_TOGETHER");
+    static const bool never = said && !std::strcmp(said, "0");
+    if (!on)
+      flush();
+    collecting = on && !never;
+  }
+  void flush() { sweep.run(threads); }
+  /// The array that `shrink` gets next is contiguous and of this shape.
+  void shaped(int count, const int64_t *sizes) {
+    rank = count;
+    std::copy_n(sizes, count, shape.begin());
+  }
+
+  /// A plain walk over n entries put off.
+  template <class P> void later(P pass, int64_t n, std::array<int, P::Out> out, bool add) {
+    mrlang_sweep::Piece q;
+    q.n = n;
+    q.bytes = n * int64_t(sizeof(cx)) * 3;
+    q.part = [pass](const mrlang_sweep::Piece &q, int axis, int64_t lo, int64_t hi, double *sums) {
+      mrlang_sweep::runs_of(q.shape, q.rank, axis, lo, hi, [&](int64_t first, int64_t count) {
+        const P mine = pass;
+        for (int64_t from = first; from < first + count; from += PART) {
+          const int64_t end = std::min(first + count, from + PART);
+          real s[P::Out + 1] = {};
+#pragma omp simd reduction(+ : s)
+          for (int64_t i = from; i < end; ++i)
+            mine(i, s);
+          for (int o = 0; o < P::Out; ++o)
+            sums[o] += s[o];
+        }
+      });
+    };
+    if (P::Out > 0)
+      q.sums = [this, out, add](const double *total) {
+        for (int o = 0; o < P::Out; ++o)
+          slots[out[o]] = total[o] + (add ? slots[out[o]] : 0.0);
+      };
+    sweep.add(std::move(q));
+  }
+
   /// Sums are in the precision of the arrays within a part, in double over the parts.
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
+    if (collecting) {
+      if constexpr (P::In == 0)
+        return later(pass, n, out, add);
+      flush();
+    }
     if constexpr (P::In > 0) {
       double values[P::In];
       for (int k = 0; k < P::In; ++k)
@@ -57,14 +116,21 @@ struct Cpu : Passes<Cpu> {
       slots[out[o]] = total[o] + (add ? slots[out[o]] : 0.0);
   }
 
-  void read(int slot, int count, double *out) { std::copy_n(slots + slot, count, out); }
-  void clear(int slot, int count) { std::fill_n(slots + slot, count, 0.0); }
+  void read(int slot, int count, double *out) {
+    flush();
+    std::copy_n(slots + slot, count, out);
+  }
+  void clear(int slot, int count) {
+    flush();
+    std::fill_n(slots + slot, count, 0.0);
+  }
   void same(int from, int to) { slots[to] = slots[from]; }
   double *parts(int slot, int64_t, int32_t &count) {
     count = 1;
     return slots + slot;
   }
   void zero(void *out, int64_t n) {
+    flush();
     const int64_t parts = (n + PART - 1) / PART;
 #pragma omp parallel for num_threads(threads) schedule(static) if (parts > 1)
     for (int64_t k = 0; k < parts; ++k)
@@ -103,9 +169,116 @@ struct Cpu : Passes<Cpu> {
       runs(l, f);
   }
 
+  /// The same for places [lo, hi) along `axis` of the grid of a piece, or what
+  /// its corner leaves of them, on this thread.  Axes that `l` joins are walked
+  /// inside.
+  static void shrink_part(cx *z, real t, const Layout &l, const mrlang_sweep::Piece &q, int axis,
+                          int64_t lo, int64_t hi) {
+    const int rank = q.rank;
+    int64_t stride[MAX_RANK];
+    for (int k = rank - 1, s = 0; k >= 0; --k, ++s)
+      stride[k] = s ? stride[k + 1] * q.shape[k + 1] : 1;
+    auto joined = [&](int k) {
+      for (int j = 0; j < 2; ++j)
+        if (l.joint[j] > 1 && l.joint_stride[j] <= stride[k] &&
+            stride[k] < l.joint_stride[j] * l.joint[j])
+          return true;
+      return false;
+    };
+    const int last = rank - 1;
+    int64_t from[MAX_RANK] = {}, to[MAX_RANK];
+    std::copy_n(q.shape.begin(), rank, to);
+    from[axis] = lo, to[axis] = hi;
+    // One box: `f` has bounds along every axis; joined ones are whole.
+    auto box = [&](const int64_t *from, const int64_t *to) {
+      for (int k = 0; k < rank; ++k)
+        if (from[k] >= to[k])
+          return;
+      const bool across = joined(last);
+      int64_t at[MAX_RANK];
+      std::copy_n(from, rank, at);
+      const int64_t step = across ? 1 : RUN;
+      for (;;) {
+        int64_t first = 0;
+        for (int k = 0; k < rank; ++k)
+          first += at[k] * stride[k];
+        const int64_t count = across ? 1 : std::min(RUN, to[last] - at[last]);
+        real m[RUN] = {};
+        joint(l, [&](int64_t o) {
+#pragma omp simd
+          for (int64_t i = 0; i < count; ++i)
+            m[i] += square<real>(z[first + o + i]);
+        });
+        kept(m, t, count);
+        joint(l, [&](int64_t o) {
+#pragma omp simd
+          for (int64_t i = 0; i < count; ++i)
+            z[first + o + i] = (1 - m[i]) * z[first + o + i];
+        });
+        int k = last;
+        for (; k >= 0; --k) {
+          if (joined(k))
+            continue;
+          at[k] += k == last ? step : 1;
+          if (at[k] < to[k])
+            break;
+          at[k] = from[k];
+        }
+        if (k < 0)
+          return;
+      }
+    };
+    for (int k = 0; k < rank; ++k)
+      if (joined(k))
+        from[k] = 0, to[k] = 1; // walked by `joint`
+    if (q.corner.size[0] == 0) // all of it
+      return box(from, to);
+    if (!q.corner.outside) {
+      for (int k = 0; k < rank; ++k)
+        if (!joined(k))
+          to[k] = std::min(to[k], q.corner.size[k]);
+      return box(from, to);
+    }
+    // What is outside the corner: for each axis the places beyond it, those of
+    // the axes before it within.
+    for (int k = 0; k < rank; ++k) {
+      if (joined(k))
+        continue;
+      const int64_t inside = q.corner.size[k], start = from[k], end = to[k];
+      from[k] = std::max(start, inside);
+      box(from, to);
+      from[k] = start, to[k] = std::min(end, inside);
+    }
+  }
+
   /// z = the shrunk z, in place.
   void shrink(void *z_, double t, const Layout &l) {
     auto *z = static_cast<cx *>(z_);
+    if (collecting && rank) {
+      mrlang_sweep::Piece q;
+      q.rank = rank, q.shape = shape, q.pointwise = true;
+      int64_t entries = 1;
+      for (int k = rank - 1; k >= 0; --k) {
+        bool joins = false;
+        for (int j = 0; j < 2; ++j)
+          joins |= l.joint[j] > 1 && l.joint_stride[j] <= entries &&
+                   entries < l.joint_stride[j] * l.joint[j];
+        (joins ? q.tied : q.apart) |= 1u << k;
+        entries *= shape[k];
+      }
+      rank = 0;
+      if (!q.apart)
+        return shrink(z_, t, l);
+      q.bytes = entries * int64_t(sizeof(cx)) * 2;
+      const real tf = static_cast<real>(t);
+      const Layout kept_ = l;
+      q.part = [=](const mrlang_sweep::Piece &q, int axis, int64_t lo, int64_t hi, double *) {
+        shrink_part(z, tf, kept_, q, axis, lo, hi);
+      };
+      sweep.add(std::move(q));
+      return;
+    }
+    flush();
     const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
       real m[RUN] = {};
@@ -152,6 +325,7 @@ struct Cpu : Passes<Cpu> {
 
   /// to = w, and then f(to, entry, c) for c = t / max(|w|, t).
   template <class W, class F> void gather(W w, cx *to, double t, const Layout &l, F f) {
+    flush();
     const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
       real m[RUN] = {};
@@ -182,6 +356,7 @@ struct Cpu : Passes<Cpu> {
   /// returned, which is as long as w less t.  To `slot`, unless negative, the
   /// derivative by t of Re <z, the shrunk w>, for z as given.
   void tangent(void *z_, void *point_, double t, double lift, const Layout &l, int slot) {
+    flush();
     auto *z = static_cast<real *>(z_);
     auto *p = static_cast<const real *>(point_);
     const real tf = static_cast<real>(t), more = static_cast<real>(lift);
@@ -312,6 +487,7 @@ struct Cpu : Passes<Cpu> {
 
   int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t,
                void *room) {
+    flush();
     using Fn = const char *(*)(void *, int, const int64_t *, int, float, void *, int);
     return reinterpret_cast<Fn>(f)(z, rank, table, block, static_cast<float>(t), room,
                                     threads) !=
@@ -322,6 +498,38 @@ struct Cpu : Passes<Cpu> {
               const float *filters, int taps, int mode) {
     using Fn = const char *(*)(void *, int, const int64_t *, const void *, int64_t, const float *,
                                int, int, int);
+    if (collecting) {
+      // A step along one axis: every other one is apart.
+      using mrlang_wavelet::Step;
+      const auto *each = static_cast<const Step *>(steps);
+      std::array<int64_t, MAX_RANK> strides{};
+      std::copy_n(stride, rank, strides.begin());
+      const auto fn = reinterpret_cast<Fn>(f);
+      for (int64_t i = 0; i < count; ++i) {
+        const Step s = each[i];
+        mrlang_sweep::Piece q;
+        q.rank = rank;
+        std::copy_n(s.extent, rank, q.shape.begin());
+        q.apart = ((1u << rank) - 1) & ~(1u << s.axis);
+        // What it reads or writes beyond its line: both bands.
+        q.corner.size[s.axis] = s.high + mrlang_wavelet::band(int(s.n), taps, mode);
+        q.bytes = int64_t(sizeof(cx)) * 2;
+        for (int k = 0; k < rank; ++k)
+          q.bytes *= s.extent[k];
+        q.part = [=](const mrlang_sweep::Piece &, int axis, int64_t lo, int64_t hi, double *) {
+          Step part = s;
+          part.extent[axis] = hi - lo;
+          fn(static_cast<cx *>(c) + lo * strides[axis], rank, strides.data(), &part, 1, filters,
+             taps, mode, 1);
+        };
+        const int all = threads;
+        q.alone = [=](const mrlang_sweep::Piece &) {
+          fn(c, rank, strides.data(), &s, 1, filters, taps, mode, all);
+        };
+        sweep.add(std::move(q));
+      }
+      return taps == 2 || taps == 4 || taps == 8 || taps == 10 ? 0 : 1;
+    }
     return reinterpret_cast<Fn>(f)(c, rank, stride, steps, count, filters, taps, mode,
                                    threads) != nullptr;
   }
@@ -330,25 +538,56 @@ struct Cpu : Passes<Cpu> {
   /// contiguous.
   void roll(const void *in, const int64_t *from, void *out, const int64_t *into, int rank,
             const int64_t *shape, const int64_t *shift, int sign) {
-    const int64_t last = shape[rank - 1];
-    const int64_t s = ((sign * shift[rank - 1]) % last + last) % last;
     int64_t rows = 1;
     for (int k = 0; k < rank - 1; ++k)
       rows *= shape[k];
-#pragma omp parallel for num_threads(threads) schedule(static) if (rows * last > 2 * PART)
-    for (int64_t row = 0; row < rows; ++row) {
-      int64_t rest = row;
-      const cx *a = static_cast<const cx *>(in);
-      cx *b = static_cast<cx *>(out);
-      for (int k = rank - 2; k >= 0; --k) {
-        const int64_t i = rest % shape[k];
-        rest /= shape[k];
-        a += i * from[k];
-        b += ((i + sign * shift[k]) % shape[k] + shape[k]) % shape[k] * into[k];
-      }
-      std::memcpy(b + s, a, (last - s) * sizeof(cx));
-      std::memcpy(b, a + (last - s), s * sizeof(cx));
+    if (collecting && rank > 1) {
+      mrlang_sweep::Piece q;
+      q.rank = rank;
+      std::array<int64_t, MAX_RANK> a{}, b{}, n{}, by{};
+      std::copy_n(from, rank, a.begin());
+      std::copy_n(into, rank, b.begin());
+      std::copy_n(shape, rank, n.begin());
+      std::copy_n(shift, rank, by.begin());
+      std::copy_n(shape, rank, q.shape.begin());
+      q.apart = (1u << (rank - 1)) - 1;
+      for (int k = 0; k < rank; ++k)
+        q.turn[k] = sign * by[k];
+      q.bytes = rows * shape[rank - 1] * int64_t(sizeof(cx)) * 2;
+      q.part = [=](const mrlang_sweep::Piece &, int axis, int64_t lo, int64_t hi, double *) {
+        std::array<int64_t, MAX_RANK> few = n;
+        few[axis] = hi - lo;
+        const int64_t some = rows / n[axis] * (hi - lo);
+        for (int64_t row = 0; row < some; ++row)
+          rolled(in, a.data(), out, b.data(), rank, n.data(), by.data(), sign, few.data(), axis, lo,
+                 row);
+      };
+      sweep.add(std::move(q));
+      return;
     }
+#pragma omp parallel for num_threads(threads) schedule(static)                                      \
+    if (rows * shape[rank - 1] > 2 * PART)
+    for (int64_t row = 0; row < rows; ++row)
+      rolled(in, from, out, into, rank, shape, shift, sign, shape, 0, 0, row);
+  }
+
+  /// One row of `roll`: the `row`-th of those with `few` places along each
+  /// axis, the first at `lo` along `axis`.
+  static void rolled(const void *in, const int64_t *from, void *out, const int64_t *into, int rank,
+                     const int64_t *shape, const int64_t *shift, int sign, const int64_t *few,
+                     int axis, int64_t lo, int64_t row) {
+    const int64_t last = shape[rank - 1];
+    const int64_t s = ((sign * shift[rank - 1]) % last + last) % last;
+    const cx *a = static_cast<const cx *>(in);
+    cx *b = static_cast<cx *>(out);
+    for (int k = rank - 2; k >= 0; --k) {
+      const int64_t i = row % few[k] + (k == axis ? lo : 0);
+      row /= few[k];
+      a += i * from[k];
+      b += ((i + sign * shift[k]) % shape[k] + shape[k]) % shape[k] * into[k];
+    }
+    std::memcpy(b + s, a, (last - s) * sizeof(cx));
+    std::memcpy(b, a + (last - s), s * sizeof(cx));
   }
 };
 

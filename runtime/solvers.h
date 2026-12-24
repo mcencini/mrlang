@@ -41,6 +41,8 @@ struct Step {
   double factor;  // SCALE: out = factor in;  ADD: out += factor in
   int64_t size;   // SCALE, ADD: complex entries
   int32_t kind, count, output_slot, in, out, padding;
+  void *plain;    // KERNEL: null, or fn is a line kernel, which answers 1 or
+                  // 4 to what it does not take, and this one runs instead
 };
 
 using Host = int (*)(void *context, int32_t step, int32_t in, int32_t out);
@@ -69,15 +71,19 @@ constexpr int MAX_ARGS = 160;
 
 template <std::size_t> using Word = int64_t;
 
-template <std::size_t... I> void call(void *fn, const int64_t *a, std::index_sequence<I...>) {
+template <std::size_t... I>
+int call(void *fn, const int64_t *a, bool answers, std::index_sequence<I...>) {
+  if (answers)
+    return reinterpret_cast<int (*)(Word<I>...)>(fn)(a[I]...);
   reinterpret_cast<void (*)(Word<I>...)>(fn)(a[I]...);
+  return 0;
 }
 
-template <std::size_t N> void callN(void *fn, const int64_t *a) {
-  call(fn, a, std::make_index_sequence<N>{});
+template <std::size_t N> int callN(void *fn, const int64_t *a, bool answers) {
+  return call(fn, a, answers, std::make_index_sequence<N>{});
 }
 
-using Caller = void (*)(void *, const int64_t *);
+using Caller = int (*)(void *, const int64_t *, bool);
 
 template <std::size_t... N> Caller caller(int count, std::index_sequence<N...>) {
   static const Caller table[] = {callN<N>...};
@@ -96,7 +102,12 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
       s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[in]);
       int64_t *o = s.args + s.output_slot;
       o[0] = o[1] = reinterpret_cast<int64_t>(A.buffers[out]);
-      caller(s.count, std::make_index_sequence<MAX_ARGS + 1>{})(s.fn, s.args);
+      const Caller go = caller(s.count, std::make_index_sequence<MAX_ARGS + 1>{});
+      const int code = go(s.fn, s.args, s.plain != nullptr);
+      if (code == 1 || code == 4)
+        go(s.plain, s.args, false);
+      else if (code)
+        return code;
       break;
     }
     case HOST:
@@ -314,8 +325,11 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   case PROX_HOST:
     return hooks.prox(hooks.context, index, z, step);
   case PROX_SOFT:
-    if (t > 0)
+    if (t > 0) {
+      if (g.rank <= MAX_RANK && g.shape[0] > 0)
+        v.shaped(g.rank, g.shape);
       v.shrink(a, t, g.layout);
+    }
     return 0;
   case PROX_SCALE:
     v.combine(false, 1.0 / (1.0 + t), a, a, g.size);
@@ -352,6 +366,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     v.roll(a, dense, c, inside, g.rank, g.shape, shift, 1);
     if (v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, g.filters, g.taps, g.modes[0]))
       return 1;
+    v.shaped(g.rank, g.whole);
     v.shrink(c, t, g.layout);
     if (v.wavelet(g.function, c, g.rank, inside, g.back, g.count, g.filters + 2 * g.taps, g.taps,
                   g.modes[1]))
@@ -410,18 +425,28 @@ template <class V> int64_t fista(V &v, Fista &f) {
         return prox(v, buffers, *f.prior, 0, z, f.shrinks[i], i + 1, f.hooks) ? -1 : i;
       }
     }
+    // Nothing until the next product but passes, unless the prior is the
+    // host's: a backend may run them together.
+    v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
     v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n); // z -= step (g - b)
+    // The wavelet's coefficients may take the gradient's memory.
+    if (f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G])
+      v.flush();
     // The prox that follows belongs to the next iteration, if there is one.
     const double shrink = f.shrinks[i + 1 < f.iters ? i + 1 : i];
     if (prox(v, buffers, *f.prior, 0, z, shrink, i + 1, f.hooks))
       return -1;
-    if (f.hooks.monitor && f.hooks.monitor(f.hooks.context, i, z))
-      return -1;
+    if (f.hooks.monitor) {
+      v.flush();
+      if (f.hooks.monitor(f.hooks.context, i, z))
+        return -1;
+    }
     const double next = longer(t), m = (t - 1.0) / next;
     t = next;
     // z <- z + m (z - x);  x <- z, with two arrays in play.
     if (i + 1 < f.iters)
       v.mix(buffers[x], buffers[z], -m, 1.0 + m, f.n);
+    v.together(false);
     std::swap(x, z);
   }
   f.result = x;
