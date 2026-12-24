@@ -50,10 +50,12 @@ def passes(shape, axes, family, timed):
     def levels(count, there, again):
         error = lib.mrlang_cuda_wavelet_levels(
             *(*where, len(shape), *first, ctypes.c_int64(count), W.filters),
-            *(W.taps, modes, ctypes.c_float(0.1), there, again, stream),
+            *(W.taps, modes, ctypes.c_float(0.1), there, again, None, stream),
         )
         assert error == 0, error
 
+    print(f"W(x) {timed(lambda: W(x)):.2f} ms, W.inverse(c) ", end="")
+    print(f"{timed(lambda: W.inverse(c)):.2f} ms")
     print("a level in one pass, there and back, ms")
     for count, name in ((len(axes), "the finest"), (len(W.steps), "all")):
         each = timed(lambda n=count: levels(n, 1, 0)), timed(lambda n=count: levels(n, 0, 1))  # fmt: skip # noqa: E501

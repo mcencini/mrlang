@@ -138,6 +138,8 @@ struct Place {
 /// continues past its ends; negative: past what any band reads.
 __device__ __forceinline__ int source(const Level &l, int axis, int i, int mode) {
   const int n = l.n[axis];
+  if (!(mode & (PERIODIC | MIRROR))) // continued by zeros
+    return i < 0 || i >= n ? -1 : i - l.shift[axis] + (i < l.shift[axis] ? n : 0);
   if (i < 0)
     i = mode & PERIODIC ? i + n : -1 - i;
   else if (i >= n)
@@ -438,13 +440,15 @@ mrlang_cuda_wavelet(void *data, int rank, const int64_t *stride, const Step *ste
 
 /// The transforms of a proximal step: `there`, the image, on a grid turned by
 /// `shift`, to its bands, shrunk by t; `again` back.  The levels along one axis go
-/// in place, by the function above.  The image is where the others work, so it is
-/// not kept.  Returns 1 for an error, 2 for a transform that is not done here.
+/// in place, by the function above.  The others work in `room`, an array as large as
+/// the finest low band, or in the image, which is not kept then.  Returns 1 for an error, 2 for a transform that is not done here.
 extern "C" __attribute__((visibility("default"))) int
 mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int64_t *shape,
                            const int64_t *whole, const int64_t *shift, const Step *steps,
                            int64_t count, const float *filters, int taps, const int *modes,
-                           float t, int there, int again, void *queue) {
+                           float t, int there, int again, void *room, void *queue) {
+  if (again && modes[1] & MIRROR) // no code for what folds back at the edges
+    return 2;
   if (rank > MAX_RANK || taps > MAX_TAPS || count < 2)
     return 2;
   // On a card that is short of memory the image may be in the host's.
@@ -455,7 +459,8 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
   }
   if (where.type != cudaMemoryTypeDevice)
     return 2;
-  cx *const a = static_cast<cx *>(image), *const c = static_cast<cx *>(coefficients);
+  cx *const a = static_cast<cx *>(image), *const work = room ? static_cast<cx *>(room) : a;
+  cx *const c = static_cast<cx *>(coefficients);
   const auto stream = static_cast<cudaStream_t>(queue);
   int64_t outer[MAX_RANK], inside[MAX_RANK], extent[MAX_RANK], own[MAX_RANK];
   dense(rank, shape, outer);
@@ -504,7 +509,7 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
         dense(rank, extent, own);
         strides = own;
         if (!back)
-          corner(c, a, rank, extent, inside, own, 0, stream);
+          corner(c, work, rank, extent, inside, own, 0, stream);
       }
       Level l;
       const int axes = axes_at(first[k]);
@@ -516,20 +521,20 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
         const int mode = modes[1];
         if (axes == 3)
           k_join<L, true>
-              <<<grid, 256, sizeof(typename Tile<L>::template Room<true>), stream>>>(c, a, l, bank, mode, n);
+              <<<grid, 256, sizeof(typename Tile<L>::template Room<true>), stream>>>(c, k ? work : a, l, bank, mode, n);
         else
           k_join<L, false>
-              <<<grid, 128, sizeof(typename Tile<L>::template Room<false>), stream>>>(c, a, l, bank, mode, n);
+              <<<grid, 128, sizeof(typename Tile<L>::template Room<false>), stream>>>(c, k ? work : a, l, bank, mode, n);
         if (k)
-          corner(a, c, rank, extent, own, inside, 0, stream);
+          corner(work, c, rank, extent, own, inside, 0, stream);
       } else {
         const int mode = modes[0];
         if (axes == 3)
           k_split<L, true>
-              <<<grid, 256, sizeof(typename Tile<L>::template Room<true>), stream>>>(a, c, l, bank, mode, t, n);
+              <<<grid, 256, sizeof(typename Tile<L>::template Room<true>), stream>>>(k ? work : a, c, l, bank, mode, t, n);
         else
           k_split<L, false>
-              <<<grid, 128, sizeof(typename Tile<L>::template Room<false>), stream>>>(a, c, l, bank, mode, t, n);
+              <<<grid, 128, sizeof(typename Tile<L>::template Room<false>), stream>>>(k ? work : a, c, l, bank, mode, t, n);
       }
     };
     if (there) {

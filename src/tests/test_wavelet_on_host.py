@@ -1,13 +1,21 @@
 """The card's levels in one pass (runtime/cuda/wavelet.cu), run on the CPU against
 the steps along one axis after the other."""
 
+import contextlib
 import ctypes
+import types
 
 import card_on_host
 import pytest
 import torch
+from mrlang import _wavelet
 from mrlang._solvers import soft_threshold
 from mrlang._wavelet import AnyWavelet
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm())
+
 
 pytestmark = [
     pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++"),
@@ -54,7 +62,7 @@ def test_a_level_in_one_pass(step, shape, axes, family, edges, levels, joint):
             *(ctypes.c_void_p(v.data_ptr()) for v in (a, c)),
             *(len(shape), sizes(shape), sizes(W.oshape), sizes(shift)),
             *(W.steps, ctypes.c_int64(len(W.steps)), W.filters, W.taps, modes),
-            *(ctypes.c_float(threshold), there, again, None),
+            *(ctypes.c_float(threshold), there, again, None, None),
         )
         assert error == 0
 
@@ -74,4 +82,46 @@ def test_what_is_left_to_the_steps_along_one_axis(step):
     modes = (ctypes.c_int32 * 2)(*W.modes)
     at = ctypes.c_void_p(a.data_ptr())
     steps = W.steps, ctypes.c_int64(len(W.steps)), W.filters, W.taps, modes
-    assert step(at, at, 1, n, n, None, *steps, ctypes.c_float(0.1), 1, 1, None) == 2
+    assert (
+        step(at, at, 1, n, n, None, *steps, ctypes.c_float(0.1), 1, 1, None, None) == 2
+    )
+
+
+@pytest.mark.parametrize("edges", ["mirror", "periodic"])
+def test_single_transforms(step, edges, monkeypatch):
+    """What ``AnyWavelet`` hands to the card, for all four of its maps."""
+    W = AnyWavelet((2, 40, 32, 24), (1, 2, 3), edges=edges)
+    x = torch.randn(W.ishape, dtype=torch.complex64)
+    c = torch.randn(W.oshape, dtype=torch.complex64)
+    kept = x.clone(), c.clone()
+    ran = []
+
+    def through(op, v):
+        want = op(v)
+        image, bands = (want, v.clone()) if op.adjoint else (v, torch.zeros_like(want))
+        image = torch.empty_like(image) if op.adjoint else image
+
+        def call(*given):
+            ran.append(step(*given[:-1], None))
+            return ran[-1]
+
+        library = types.SimpleNamespace(mrlang_cuda_wavelet_levels=call)
+        room = None if op.adjoint else torch.empty(2 * 32**3, dtype=torch.complex64)
+        with monkeypatch.context() as m:
+            m.setattr(_wavelet, "wavelet_library", lambda kind: library)
+            m.setattr(_wavelet, "_card", lambda t: True)
+            m.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
+            m.setattr(
+                *(torch.cuda, "current_stream"),
+                lambda: types.SimpleNamespace(cuda_stream=0),
+            )
+            done = op._levels(image, bands, op.adjoint, room)
+        if done:
+            assert rel(image if op.adjoint else bands, want) < 1e-6
+        return done
+
+    assert through(W, x) and through(W.inverse, c) and through(W.inverse.H, x)
+    # The transpose of mirrored edges stays with the steps along one axis.
+    assert through(W.H, c) == (edges == "periodic")
+    assert not any(ran)
+    assert torch.equal(x, kept[0]) and torch.equal(c, kept[1])
