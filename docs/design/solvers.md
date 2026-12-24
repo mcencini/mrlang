@@ -56,6 +56,11 @@ The tape collects them, and C++ runs them as one list (`runtime/layers.h`):
   it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
   backward pass for a new solver.
 - PyTorch sees one node per step. It keeps only what the transposed list reads.
+  A learned scalar's gradient is a sum of inner products of one array with several
+  of the step's: the step then keeps their sum, one array. For ADMM around a network
+  a learned `rho` keeps `z - u - x`, a learned `alpha` keeps `x - z`, beside what the
+  network keeps itself. A block says that terms share a scalar with a coefficient
+  such as `(-1.0, rho)`.
   The derivative of a shrinkage is read off its result, so a step with an L1 norm
   keeps one image, one with an L2 norm none.
 - ADMM's state carries `b - (N + rho K) x`, so a solve starts from the residual the

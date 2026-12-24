@@ -359,11 +359,12 @@ class ADMMBlock(ProximalBlock):
         G, rho, alpha = s.linear.G, self._rho(s.k), self.value(self.alpha)
         # The duals carry 1 / rho.
         same = not self.rho.dim() or s.rho is None
-        scale = 1.0 if same else s.rho / rho
+        before = rho if same else s.rho
+        scale = 1.0 if same else before / rho
         rhs = []
         for g, z, u in zip(G, s.z, s.u, strict=True):
             if g is None:
-                rhs += [(rho, z), (-rho * scale, u)]
+                rhs += [(rho, z), ((-1.0, before), u)]
             else:
                 rhs.append((rho, t.apply(g.H, t.sum((1.0, z), (-scale, u)))))
         if s.e is None:
@@ -373,7 +374,11 @@ class ADMMBlock(ProximalBlock):
         made = []
         for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
             image = x if g is None else t.apply(g, x)
-            w = t.sum((alpha, image), (1.0 - alpha, z), (scale, u))
+            if isinstance(alpha, float):
+                old = [(1.0 - alpha, z)]
+            else:  # the gradient of alpha is one array then, image - z
+                old = [(1.0, z), ((-1.0, alpha), z)]
+            w = t.sum((alpha, image), *old, (scale, u))
             made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
         z, u = zip(*made, strict=True) if made else ((), ())
         return {"x": x, "z": z, "u": u, "e": e, "rho": rho}

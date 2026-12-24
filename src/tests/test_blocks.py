@@ -157,6 +157,64 @@ def test_what_a_step_keeps_for_its_gradient():
     assert kept(mr.ISTBlock(P.L2(0.1))) == 0
 
 
+class Halved(torch.autograd.Function):
+    """A network's place in a step, that keeps nothing itself."""
+
+    @staticmethod
+    def forward(ctx, v):
+        return 0.5 * v
+
+    @staticmethod
+    def backward(ctx, grad):
+        return 0.5 * grad
+
+
+@pytest.mark.parametrize("last", [True, False])
+@pytest.mark.parametrize(
+    "learned, rho, images",
+    [
+        ("", 0.4, 0),
+        ("rho", 0.4, 1),
+        ("alpha", 0.4, 1),
+        ("rho alpha", 0.4, 2),
+        ("rho alpha", [0.4, 0.5, 0.7, 0.6], None),
+    ],
+)
+def test_a_learned_scalar_of_admm_keeps_one_array(learned, rho, images, last):
+    A, b = problem("cpu", (16, 12))
+    network = types.SimpleNamespace(
+        prox=lambda v, step: Halved.apply(v), transform=lambda shape: None
+    )
+
+    def solve(native, iterations=4):
+        block = mr.ADMMBlock(network, rho=rho, alpha=1.5, cg_iters=30, cg_tol=1e-7)
+        block.native = native
+        for name in learned.split():
+            getattr(block, name).requires_grad_()
+        image = b.clone().requires_grad_()
+        state, kept = block.start(A.N, image), {}
+
+        def keep(t):
+            kept[t.untyped_storage().data_ptr()] = t
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
+            for _ in range(iterations):
+                state = block(state, A.N)
+        kept = sum(t.shape == b.shape for t in kept.values())
+        # With the image alone, the last step has a gradient for one output only.
+        out = state.x if last else state.x + 0.3 * state.z[0] - 0.2 * state.u[0]
+        out.abs().square().sum().backward()
+        scalars = [getattr(block, name).grad for name in learned.split()]
+        return kept, [image.grad, *scalars]
+
+    kept, grads = solve(True)
+    if images is not None:
+        assert kept - solve(True, 2)[0] == 2 * images
+    for g, w in zip(grads, solve(False)[1], strict=True):
+        assert rel(g, w) < 2e-4
+
+
 def test_the_operations_of_a_step():
     A, b = problem("cpu", (16, 12))
     ops = {}
