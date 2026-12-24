@@ -84,6 +84,7 @@ from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
+from ._unfold import SenseUnfolding
 from ._unrolled import Unrolled
 from ._wave import Wave, wave_psf
 
@@ -101,6 +102,7 @@ __all__ = [
     "wisdom",
     "Sense",
     "Grappa",
+    "SenseUnfolding",
     "SliceGrappa",
     "FieldCorrected",
     "Circulant",

@@ -27,7 +27,15 @@ CASES = {
     "caipi2mm": ((90, 128, 128), 2, 3, 1.0),
     "hcp": ((5, 136, 156), 2, 5, 7 / 8),
 }
-WAYS = ("sense", "bartorch-sense", "bartorch-grappa", "grappa", "grappa-kernels")
+WAYS = (
+    "sense",
+    "unfold",
+    "bartorch-sense",
+    "bartorch-unfold",
+    "bartorch-grappa",
+    "grappa",
+    "grappa-kernels",
+)
 
 
 def lattice(shape, ry, rz, pf):
@@ -119,6 +127,25 @@ def way(name, case, coils, device, repeats):
         out = timed(lambda: A.N(image), device, repeats)
         out["plan"] = str(A.N.plan())[:200]
         return out
+    if name in ("unfold", "bartorch-unfold"):  # one solve, exact on the pattern
+        if case == "hcp":
+            return {"skipped": "sets of maps"}
+        if name == "unfold":
+            import mrlang as mr
+
+            y = mr.Sense(maps, mask=mask[:, :, :1].to(device).float())(image)
+            U = mr.SenseUnfolding(maps, mask[:, :, :1], 1e-3)
+        else:
+            import bartorch as bt
+
+            pattern = mask.to(device).float()
+            y = bt.linop.CartesianSense(maps, shape, pattern=pattern)(image)
+            U = bt.apps.SenseUnfolding(maps, pattern, 1e-3)
+        del maps
+        made = time.perf_counter() - t0
+        out = timed(lambda: U(y), device, repeats)
+        out["error"] = round(float((U(y) - image).norm() / image.norm()), 4)
+        return {**out, "made_s": round(made, 1)}
     import bartorch as bt
 
     if case == "hcp" and name == "grappa-kernels":
