@@ -1,12 +1,12 @@
 # Timings of the ways to run an operator on GitHub's AMD and Arm machines
 # (src/tests/bench_choices.py --taken-in-turns), which the cost model is fitted
-# to.  Runs for a commit whose message says so: "[timings seed
-# split]", or "[timings seed split minutes]".
+# to.  Runs for a commit whose message says so: "[timings seed split]"
+# or "[timings seed split minutes]", on a branch timings/...
 name: cpu-timings
 
 on:
   push:
-    branches: ["claude/project-thread-lxoopq"]
+    branches: ["timings/**"]
 
 permissions:
   contents: read

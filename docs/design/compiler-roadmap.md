@@ -422,9 +422,26 @@ GitHub lends (AMD EPYC 7763 and 9V45, Xeon 8573C and 6975P-C, Neoverse N2) with
 1, 2 and 4 threads, the EPI matrices among them. All ways of a case are run in
 turns in one process, and the least time of each is kept, as such machines drift
 by up to 60 %. `.github/workflows/cpu-timings.yml` runs it for a commit
-message with `[timings seed fit]`.
+with `[timings seed fit]` in its message, pushed to a branch `timings/...`.
 
-HELD_RESULT
+Judged once, with the formula frozen, on 17,000 timings that were not fitted
+(AMD EPYC 9V45 and 9V74, Xeon 6975P-C, Neoverse N2 and V3; the fit had seen neither
+the 9V74 nor the V3). Right means within 3 % of the fastest way:
+
+| Choice | Cases | Right by formula | Time lost, mean / worst | Memory, mean / most | Right with trials |
+|---|---|---|---|---|---|
+| Flat images side by side or one by one, plain or line kernel | 2109 | 88 % | 1.4 % / 49 % | +0.7 / +149 MiB | over 99 %, 5 % at worst |
+| The same, formula before | 2109 | 35 % | 15 % / 288 % | | |
+| Volumes, plain or line kernel | 859 | 88 % | 2.0 % / 55 % | -2.4 / +448 MiB | 98 %, 33 % at worst |
+| Off the grid: sets or zero-filled | 2181 | 97 % | 0.6 % / 114 % | 0 / +66 MiB | over 99 % |
+
+Memory is what the way taken holds above the fastest one. Single times are off by 9 %
+in the median for flat images and 14 % for volumes. The formula before had its
+own speeds of the machine; two of them were not on record here and are taken from
+their relation to others on the first machines.
+
+What it does not know: on Intel the plain kernel's products take 1.6 times
+what they do on AMD for the same clock and registers. A trial finds that out.
 
 Two rules were checked and left alone, as they are already close to the best:
 how many coils a call takes, and frequency sets against a zero-filled grid. One
