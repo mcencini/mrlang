@@ -17,6 +17,7 @@
 #include <algorithm>
 
 #include "list.h"
+#include "planner.h"
 
 #ifdef _WIN32
 #define MRLANG_EXPORT extern "C" __declspec(dllexport)
@@ -438,6 +439,21 @@ PyMethodDef functions[] = {
     python<function>("function", "function(name, address): a function of a loaded library"),
     {"kernel", method(kernel), METH_FASTCALL,
      "kernel(address, clear, error, ...): a compiled kernel with these tensors and integers"},
+    // the planner's arithmetic (runtime/common/cost.h)
+    answers<mrlang::cost::between>("between", "between(spatial, lengths, host): bytes"),
+    answers<mrlang::cost::shared>("shared", "shared(spatial, rank, real, storage, host, lengths): "
+                                            "bytes"),
+    answers<mrlang::cost::streamed>("streamed", "streamed(spatial, rank, real, storage, unit, "
+                                                "slots): bytes"),
+    answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
+    answers<mrlang::cost::turned>("turned", "turned(places, plane, coils, count, applications, "
+                                            "threads)"),
+    answers<mrlang::cost::scattered>("scattered", "scattered(count, copy, budget, inside)"),
+    answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
+    answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
+    answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
+    answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
+                                                "nanoseconds"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,
