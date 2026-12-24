@@ -289,8 +289,12 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     gradient, normal, J = problem.step(x)
     assert J is None  # some images at a time
     assert (normal.fused is not None) == fused  # all of them in one kernel
-    assert [n for _, n, _, _ in problem.framed.groups()] == (
-        [1] * 16 if together == 1 else [5, 5, 5, 1]
+    # Images whose own normal operators are of a form that joins go together.  On
+    # a card those of this size may be pair kernels, and go one by one.
+    counts = [n for _, n, _, _ in problem.framed.groups()]
+    alone = [1] * 16
+    assert counts == (alone if together == 1 else [5, 5, 5, 1]) or (
+        device == "cuda" and counts == alone
     )
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
