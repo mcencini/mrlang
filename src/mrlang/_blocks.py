@@ -37,6 +37,7 @@ import torch
 from torch import nn
 
 from . import _tape
+from ._autograd import apart
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
 from ._tape import LinearSolve
@@ -180,6 +181,7 @@ class ProximalBlock(nn.Module):
         t = _tape.Listing(normal, state.b)
         return t.operations(state, self.iterate(t, state))
 
+    @apart
     def forward(self, state, normal):
         """The state after one more iteration."""
         t = self._tape(state, normal)
@@ -224,6 +226,7 @@ class ISTBlock(ProximalBlock):
         z = t.prox(self.prior_at(0, s.k), s.x, tau)
         return {"x": t.sum((1.0, z), (-tau, t.normal(z)), (tau, s.b))}
 
+    @apart
     def output(self, state: State) -> torch.Tensor:
         k = max(state.k - 1, 0)
         t = self._tape(state, None)

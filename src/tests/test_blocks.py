@@ -372,6 +372,59 @@ def test_a_fixed_point_keeps_nothing_afterwards():
     assert not mr.FixedPoint(mr.ISTBlock(P.L1(0.1)))(A.N, b).requires_grad
 
 
+def test_a_fixed_point_for_every_scan_of_a_batch():
+    first, b = well_posed("cpu")
+    second = mr.Sense(cplx(4, *b.shape, seed=6) / 2)
+    c = second.H(second(cplx(*b.shape, seed=7)))
+    weight = number(0.1, True, "cpu")
+    model = mr.FixedPoint(mr.ISTBlock(P.L1(weight), eigen=True))
+    alone, counts = [], []
+    for A, v in ((first, b), (second, c)):
+        alone.append(model(A.N, v))
+        counts.append(model.iterations)
+    want = torch.stack(alone)
+    (g,) = torch.autograd.grad(want.abs().square().sum(), weight)
+    got = model(mr.Batch([first, second]).N, torch.stack([b, c]))
+    assert torch.equal(got, want)
+    assert model.iterations == max(counts)
+    got.abs().square().sum().backward()
+    assert rel(weight.grad, g) < 1e-6
+    assert model.backward_iterations > 1
+    same = model(first.N, torch.stack([b, b]), torch.stack([b, b]))
+    assert torch.equal(same[0], model(first.N, b, b))
+
+
+@pytest.mark.parametrize("kind", ["loop", "fixed point"])
+def test_layers_inside_a_compiled_model(kind):
+    A, b = well_posed("cpu")
+
+    weight = number(0.1, True, "cpu")
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            block = mr.ADMMBlock(P.L1(weight))
+            self.block = block if kind == "loop" else mr.FixedPoint(block)
+
+        def forward(self, normal, b):
+            if kind != "loop":
+                return 2 * self.block(normal, 0.5 * b)
+            state = self.block.start(normal, 0.5 * b)
+            for _ in range(3):
+                state = self.block(state, normal)
+            return 2 * self.block.output(state)
+
+    model = Model()
+    made = []
+    for run in (model, torch.compile(model, backend="eager")):
+        weight.grad = None
+        x = run(A.N, b)
+        x.abs().square().sum().backward()
+        made.append((x.detach(), weight.grad))
+    assert torch.equal(made[0][0], made[1][0])
+    assert torch.equal(made[0][1], made[1][1])
+
+
 def test_pridu_solves_what_admm_does():
     A, b = well_posed("cpu")
     priors = [P.L1(0.1), P.TotalVariation((-2, -1), 0.1)]

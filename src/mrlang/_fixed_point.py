@@ -19,9 +19,9 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
-from ._autograd import live, tracked
+from ._autograd import apart, live, tracked
 from ._linop import LinearOperator
-from ._unrolled import _fields, _tensors, _with
+from ._unrolled import _each, _fields, _scans, _tensors, _with
 
 __all__ = ["FixedPoint"]
 
@@ -43,6 +43,9 @@ class FixedPoint(nn.Module):
     the same way, up to ``backward_iters`` times and to ``backward_tol`` (those
     of the forward iteration by default).  Memory is that of one recorded step.
     ``iterations`` and ``backward_iterations`` say how many the last ones took.
+
+    A batch is solved scan by scan, as by ``mr.Unrolled``, each until it stops
+    moving; the counts are then those of the slowest scan.
 
     ``anderson=m`` mixes the last ``m`` states (Anderson acceleration), which
     takes fewer steps and ``2 m`` states of memory.
@@ -79,11 +82,19 @@ class FixedPoint(nn.Module):
         self.anderson = int(anderson)
         self.iterations = self.backward_iterations = 0
 
+    @apart
     def forward(
         self, normal, b: torch.Tensor, x0: torch.Tensor | None = None
     ) -> torch.Tensor:
         """The image at the fixed point, for ``normal = A.N`` and ``b = A.H(y)``,
         looked for from zero or from ``x0``."""
+        self.iterations = self.backward_iterations = 0
+        scans = _scans(normal, b)
+        if scans is None:
+            return self._one(normal, b, x0)
+        return _each(self._one, scans, b, x0)
+
+    def _one(self, normal, b, x0):
         block = self.block.settled() if hasattr(self.block, "settled") else self.block
         with torch.no_grad():
             state = block.start(normal, b, x0)
@@ -93,9 +104,10 @@ class FixedPoint(nn.Module):
                 new = block(_with(state, names, values), normal)
                 return _tensors(new, names)
 
-            point, self.iterations = _iterate(
+            point, count = _iterate(
                 step, _tensors(state, names), self.iters, self.tol, self.anderson
             )
+        self.iterations = max(self.iterations, count)
         learns = any(p.requires_grad for p in block.parameters()) or tracked(b)
         moves = not isinstance(normal, LinearOperator) or live(normal)
         if not (torch.is_grad_enabled() and (learns or moves)):
@@ -181,9 +193,8 @@ class _Implicit(torch.autograd.Function):
                 return [new[i] for i in moving]
 
             how = owner.backward_iters, owner.backward_tol, owner.anderson
-            some, owner.backward_iterations = _iterate(
-                step, [v[i] for i in moving], *how
-            )
+            some, count = _iterate(step, [v[i] for i in moving], *how)
+            owner.backward_iterations = max(owner.backward_iterations, count)
             v = spread(some)
         return (None, None, None, *with_grads(v))
 

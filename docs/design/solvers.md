@@ -118,6 +118,8 @@ gives them up to 200 CG steps and a tolerance ten times below its own.
 
 A prior's random shifts are left out, as there is no fixed point with them.
 
+A `mr.Batch` of scans is solved one scan after another, each to its own fixed point.
+
 ## The native module
 
 `runtime/solvers.h` has the loops, and `runtime/common/passes.h` the vector passes

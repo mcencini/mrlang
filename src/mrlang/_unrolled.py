@@ -84,6 +84,15 @@ def _scans(normal, b) -> Batch | None:
     return Batch([normal] * len(b))
 
 
+def _each(solve, scans: Batch, b, x0):
+    """``solve(normal, b, x0)`` for every scan, together."""
+    starts = [None] * len(scans) if x0 is None else x0
+    if len(starts) != len(scans):
+        raise ValueError(f"{len(starts)} starting images, {len(scans)} scans")
+    pairs = zip(scans.with_each(b), starts, strict=True)
+    return together([solve(op, v, x) for (op, v), x in pairs])
+
+
 def _indented(text: str) -> list[str]:
     return ["    " + line for line in text.splitlines()]
 
@@ -200,11 +209,7 @@ class Unrolled(nn.Module):
         A.H(y)``, from zero or from ``x0``."""
         scans = _scans(normal, b)
         if scans is not None:
-            starts = [None] * len(scans) if x0 is None else x0
-            if len(starts) != len(scans):
-                raise ValueError(f"{len(starts)} starting images, {len(scans)} scans")
-            pairs = zip(scans.with_each(b), starts, strict=True)
-            return together([self.forward(op, v, x) for (op, v), x in pairs])
+            return _each(self.forward, scans, b, x0)
         state = self.blocks[0].start(normal, b, x0)
         names = _fields(state)
         for k in range(self.iterations):
