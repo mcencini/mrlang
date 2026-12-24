@@ -455,7 +455,9 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
         return op
     key = "short", device
     if key not in op._kept:
-        op._kept[key] = _shortened(op, device)
+        from . import _layout  # made on top of this module
+
+        op._kept[key] = _layout.shortened(op, device) or _shortened(op, device)
     return op._kept[key] or op
 
 

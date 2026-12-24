@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _layout, _stream
+from . import _cost, _lattice, _layout, _stream
 from ._linop import LinearOperator
 
 #: Points of a card's kernel that keep it busy (MRLANG_LINES_BATCH).
@@ -66,6 +66,8 @@ def _apart(prior, rank: int) -> bool:
         *(priors.L1, priors.L2, priors.NonNegative, priors.Wavelet),
         *(priors.TotalVariation, priors.TotalGeneralizedVariation),
     )
+    if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
+        return True
     if type(prior) not in known:
         return False
     given = [v for v in vars(prior).values() if torch.is_tensor(v)]
@@ -108,6 +110,11 @@ def plan(
         small = vectors * b.numel() * b.element_size() < SMALL
         if size >= count or small or not worth:
             return None
+        # Short transforms take half the time (40 x 270 x 310, 12 coils: 76 ms and
+        # 104 MiB a step against 153 and 33), where there is room for them.
+        room = 2 * vectors * b.numel() * b.element_size() <= _stream.budget(device)
+        if room and _lattice.stand_in(inner, device) is not inner:
+            return None
     return Places(flat, priors, b, device, max(1, min(size, count)))
 
 
@@ -141,6 +148,9 @@ class Places:
     def _open(self, at: int) -> None:
         if at != self._at:
             self.flat.fill(self.maps, at)
+            for p in self.priors:
+                if hasattr(p, "fill"):
+                    p.fill(at, self.size, self.device)
             self._at = at
 
     def largest(self, value: Callable) -> float:
