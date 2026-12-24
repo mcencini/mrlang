@@ -147,7 +147,7 @@ def smaller_card() -> list:
     ]
 
 
-def blame(least: float = 64.0) -> None:
+def blame(*_, least: float = 64.0) -> None:
     """The arrays on the card now, in MiB, and the lines of mrlang that made them."""
     for part in torch.cuda.memory._snapshot()["segments"]:
         for block in part["blocks"]:
@@ -165,6 +165,8 @@ def blame(least: float = 64.0) -> None:
 def main() -> None:
     if "blame" in given:
         torch.cuda.memory._record_memory_history(context="alloc", stacks="python")
+        # While it fails: once it has, the solver's vectors are given back.
+        torch._C._cuda_attach_out_of_memory_observer(blame)
     rest = smaller_card()
     before = (torch.cuda.mem_get_info() if CARD else (0, 0))[0] / MIB
     maps, mask, image = problem()
@@ -206,16 +208,11 @@ def main() -> None:
         net.zero_grad(set_to_none=True)
         _, held = meter.cut()
         start = time.perf_counter()
-        try:
-            x = run()
-            loss = (x - image).abs().square().sum()
-            middle = time.perf_counter()
-            kept = meter.now()
-            loss.backward()
-        except torch.OutOfMemoryError:
-            if "blame" in given:
-                blame()
-            raise
+        x = run()
+        loss = (x - image).abs().square().sum()
+        middle = time.perf_counter()
+        kept = meter.now()
+        loss.backward()
         if CARD:
             torch.cuda.synchronize()
         end = time.perf_counter()
