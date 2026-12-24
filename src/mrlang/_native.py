@@ -20,6 +20,7 @@ import torch
 from . import _apply, _call, _lattice, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
+from ._field import Strained
 from ._linop import (
     FFT,
     Gradient,
@@ -581,6 +582,8 @@ def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
     from . import priors as P
 
     shape = tuple(shape)
+    if type(prior) is P.TotalGeneralizedVariation:  # of a split
+        prior = prior._parts(shape)
     if type(prior) is P.Successive:
         found = [(0, shape, p) for p in prior.priors]
     elif type(prior) is P.Parts and sum(n for n, _ in prior.parts) == shape[0]:
@@ -829,7 +832,7 @@ def grid(shape: Sequence[int], axes: Sequence[int]) -> Grid | None:
 def differences(shape, G) -> tuple[Grid | None, list]:
     """The finite differences among the transforms ``G`` as one grid, and the
     ``G_j.N`` of the others."""
-    near = [g for g in G if type(g) is Gradient]
+    near = [g for g in G if type(g) in (Gradient, Strained)]
     near_grid = grid(shape, [a for g in near for a in g.axes]) if near else None
     skipped = near if near_grid is not None else []
     rest = [g.N for g in G if g is not None and not any(g is s for s in skipped)]
@@ -872,8 +875,9 @@ class Split(ctypes.Structure):
         ("size", ctypes.c_int64),
         *[(n, ctypes.c_int32) for n in ("z", "u", "v", "behind")],
         ("grid", ctypes.POINTER(Grid)),
-        *[(n, ctypes.c_int32) for n in ("kept", "padding")],
+        *[(n, ctypes.c_int32) for n in ("kept", "field")],
         ("each", ctypes.c_int64),
+        ("second", ctypes.POINTER(Prox)),
     ]
 
 
@@ -1104,11 +1108,14 @@ def admm(
     each, factors = [0] * len(G), [0]
     for j, (g, p) in enumerate(zip(G, priors, strict=True)):
         if g is not None and single[j]:  # see Shorter and Leaning in C++
-            together = 0 in _joint(p, len(g.oshape))
+            parts = [p]
+            if type(g) is Strained:
+                parts = [q for *_, q in pieces(p, g.oshape)]
+            together = 0 in _joint(parts[0], len(g.oshape))
             each[j] = 0 if together else n
-            real = type(p) is not P.Tangent
+            real = type(parts[0]) is not P.Tangent
             size = (n + 1) // 2 if real else n
-            factors.append(size if together else size * len(g.axes))
+            factors.append(size * (len(parts) if together else len(g.axes)))
     # The right-hand side in q is formed with them.
     at = max([n, *factors])  # of q
     linear = bool(terms) or any(programs)
@@ -1136,7 +1143,10 @@ def admm(
     for j, (g, p) in enumerate(zip(G, priors, strict=True)):
         shape, size, whole = shapes[j], sizes[j], wholes[j]
         c = pool.add(part(whole)) if whole else -1
-        steps.append(ProxStep(p, shape, pool, iters + 1, x0 is None, c))
+        field = type(g) is Strained
+        halves = pieces(p, shape) if field else [(0, shape, p)]
+        turns = iters + 1, x0 is None
+        steps.append([ProxStep(q, part, pool, *turns, c) for _, part, q in halves])
         pairs.append([Program(o, pool) for o in (g, g.H)] if programs[j] else None)
         z = pool.add(_room(b, device, shape, ("z", j) in away))
         if single[j]:
@@ -1146,6 +1156,8 @@ def admm(
                 own = grid(b.shape, g.axes)
                 splits[-1].grid = ctypes.pointer(own)
                 splits[-1].kept, splits[-1].each = CG_P, each[j]
+            if field:
+                splits[-1].field = pool.new((len(g.axes), *b.shape))
             continue
         u = pool.add(_room(b, device, shape, ("u", j) in away))
         duals.append(u)
@@ -1156,8 +1168,10 @@ def admm(
     inverse = None if precond is None else Program(precond.op, pool)
     # Every array is known now: the C views can be made.
     kept = []
-    for s, step, pair in zip(splits, steps, pairs, strict=True):
-        s.prox = ctypes.pointer(step.struct())
+    for s, own, pair in zip(splits, steps, pairs, strict=True):
+        s.prox = ctypes.pointer(own[0].struct())
+        if len(own) > 1:
+            s.second = ctypes.pointer(own[1].struct())
         if pair is not None:
             kept += [q.struct() for q in pair]
             s.forward, s.adjoint = map(ctypes.pointer, kept[-2:])
@@ -1173,7 +1187,7 @@ def admm(
     run = Admm(
         system,
         (Split * len(splits))(*splits),
-        _hooks(pool, steps, monitor, precond),
+        _hooks(pool, [own[0] for own in steps], monitor, precond),
         *(len(splits), n, iters),
         *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner["iters"]),
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),
@@ -1186,7 +1200,12 @@ def admm(
     finally:
         if away or b.device != device:
             _settle(device)
-    return x, [pool.buffers[u] for u in duals], run.rho
+    duals = [pool.buffers[u] for u in duals]
+    if not image_only:
+        for g, s, u in zip(G, splits, duals, strict=True):
+            if type(g) is Strained:
+                g.add(pool.buffers[s.field], u)
+    return x, duals, run.rho
 
 
 def _joint(prior, ndim: int) -> tuple[int, ...]:
@@ -1208,6 +1227,12 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
         if type(prior) in (P.L1, P.Tangent):
             return layout(like.shape, prior.joint_axes) is not None
         return type(prior) in (P.L2, P.NonNegative)
+    if type(g) is Strained:
+        found = pieces(prior, g.oshape) or [(0, g.oshape, prior)]
+        return grid(like.shape, g.axes) is not None and all(
+            type(p) in (P.L1, P.Tangent) and layout(part, p.joint_axes) is not None
+            for _, part, p in found
+        )
     if type(prior) not in (P.TotalVariation, P.Tangent) or type(g) is not Gradient:
         return False
     joint = _joint(prior, len(g.oshape))
@@ -1397,6 +1422,10 @@ def describe(normal, priors, like: torch.Tensor) -> str:
     line("normal operator", Program(normal, pool).why)
     for p in priors:
         G = p.transform(shape) if hasattr(p, "transform") else None
+        if type(G) is Strained:
+            inside = one_array(p, G, None, like)
+            line(repr(p), [] if inside else ["its axes are too many for the passes"])
+            continue
         step = ProxStep(p, shape if G is None else G.oshape, pool, 1, True, 3)
         why = [step.why] if step.why else []
         if G is not None:

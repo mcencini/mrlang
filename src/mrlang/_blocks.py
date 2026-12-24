@@ -38,6 +38,7 @@ from torch import nn
 
 from . import _tape
 from ._autograd import apart
+from ._field import refuse
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
 from ._tape import LinearSolve
@@ -331,6 +332,7 @@ class ADMMBlock(ProximalBlock):
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         G = tuple(p.transform(tuple(b.shape)) for p in self.priors)
+        refuse(G, "ADMMBlock")
         shapes = [b.shape if g is None else g.oshape for g in G]
         z, u = (
             tuple(torch.zeros(s, dtype=b.dtype, device=b.device) for s in shapes)

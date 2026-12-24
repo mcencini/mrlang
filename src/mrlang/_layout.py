@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from . import _cost, _lattice, _runtime, _stream
+from ._field import Strained
 from ._linop import (
     FFT,
     Coils,
@@ -58,6 +59,8 @@ class Order:
         v = self.back(v)
         if G is None:
             return v
+        if type(G) is Strained:
+            return v[G.order(there, self.order)]
         at = [there.axes.index(self.order.index(a)) for a in G.axes]
         return v[at]
 
@@ -121,7 +124,7 @@ def plan(
         return None
     for p in priors:  # finite differences and what works on the image itself
         G = p.transform(tuple(shape))
-        if G is not None and type(G) is not Gradient:
+        if G is not None and type(G) not in (Gradient, Strained):
             return None
     # The maps in the new order are a second copy of them, read once a product;
     # or they stay as they are and a few places at a time are gathered, once

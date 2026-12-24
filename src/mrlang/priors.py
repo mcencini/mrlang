@@ -29,6 +29,7 @@ import torch.autograd.forward_ad as fwAD
 from . import _stream
 from ._autograd import LINEAR, plain, recorded
 from ._denoiser import Denoiser
+from ._field import Strained
 from ._linop import Gradient, LinearOperator
 from ._priors import (
     _low_rank_table,
@@ -47,6 +48,7 @@ __all__ = [
     "L2",
     "Wavelet",
     "TotalVariation",
+    "TotalGeneralizedVariation",
     "LocallyLowRank",
     "NonNegative",
     "RealAbove",
@@ -291,6 +293,61 @@ class TotalVariation(Prior):
     def __call__(self, x):
         d = self.transform(x.shape)(x)
         return self.weight * _magnitude(d, self._joint(d.dim())).sum()
+
+
+class TotalGeneralizedVariation(Prior):
+    """``min_v weight sum_r (a1 ||(grad x + v)_r||_2 + a0 ||(E v)_r||_2)`` over
+    ``axes``: total generalized variation of second order, as in BART
+    (``tgv_reg`` in ``src/iter/tgv.c``) and bartorch.  A slope of the image goes
+    into the field ``v`` and costs nothing, so that smooth shading stays smooth
+    where total variation makes steps of it.  ``E v`` are the symmetrized
+    differences of ``v``, and ``alpha`` is ``(a1, a0)``.
+
+    For ``admm``, which solves for the field beside the image, holding it
+    once.  Entries along ``joint_axes`` are shrunk together.
+
+    Knoll et al., Magn Reson Med 2010; 65:480-491.
+    """
+
+    _named = ("axes", "joint_axes")
+
+    def __init__(
+        self,
+        axes: int | Sequence[int],
+        weight: float | torch.Tensor,
+        joint_axes: int | Sequence[int] = (),
+        *,
+        alpha: tuple[float, float] = (1.0, 3.0**0.5),
+    ) -> None:
+        self.axes = _axes(axes)
+        self.weight = _weight(weight)
+        self.joint_axes = _axes(joint_axes)
+        self.alpha = tuple(float(a) for a in alpha)
+        if len(self.alpha) != 2 or min(self.alpha) <= 0:
+            raise ValueError("alpha: two positive numbers")
+
+    def transform(self, shape):
+        made = self.__dict__.get("_gradient")
+        if made is None or made.ishape != tuple(shape):
+            made = self._gradient = Strained(shape, self.axes)
+        return made
+
+    def _parts(self, shape: Sequence[int]) -> Parts:
+        """The steps on the two parts of a split of ``shape``."""
+        joint = (0, *(1 + a % (len(shape) - 1) for a in self.joint_axes))
+        first = len(self.axes)
+        sizes = first, shape[0] - first
+        steps = (L1(self.weight * a, joint) for a in self.alpha)
+        return Parts(*zip(sizes, steps, strict=True))
+
+    def prox(self, v, step):
+        return self._parts(v.shape).prox(v, step)
+
+    def __call__(self, x, field):
+        """The value for one field, which is at least that of the prior."""
+        G = self.transform(x.shape)
+        w = G.add(field, G(x))
+        return self._parts(w.shape)(w)
 
 
 class LocallyLowRank(Prior):
@@ -683,15 +740,12 @@ class Parts(Prior):
         return zip(v.split(sizes), (p for _, p in self.parts), strict=True)
 
     def prox(self, v, step):
-        if recorded(v):
-            return torch.cat(
-                [a if p is None else p.prox(a, step) for a, p in self._each(v)]
-            )
-        for a, p in self._each(v):
-            if p is not None:
-                new = p.prox(a, step)
-                if new is not a:
-                    a.copy_(new)
+        out = [a if p is None else p.prox(a, step) for a, p in self._each(v)]
+        if any(map(recorded, out)):  # by a weight, too
+            return torch.cat(out)
+        for (a, _), new in zip(self._each(v), out, strict=True):
+            if new is not a and new.data_ptr() != a.data_ptr():
+                a.copy_(new)
         return v
 
     def __call__(self, x):

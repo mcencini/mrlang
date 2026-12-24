@@ -186,7 +186,7 @@ def test_cg_in_another_order_of_the_axes(rank, monkeypatch):
         _close(*_both(monkeypatch, run))
 
 
-@pytest.mark.parametrize("solver", ["fista", "admm"])
+@pytest.mark.parametrize("solver", ["fista", "admm", "a field"])
 def test_gradients_in_another_order_of_the_axes(solver, monkeypatch):
     E, b = _problem()
 
@@ -195,6 +195,9 @@ def test_gradients_in_another_order_of_the_axes(solver, monkeypatch):
         weight = torch.tensor(0.05, requires_grad=True)
         if solver == "fista":
             x = mr.fista(E.N, data, P.L1(weight), iters=40, step=0.2)
+        elif solver == "a field":  # whose directions are settled in another order
+            tgv = P.TotalGeneralizedVariation((-3, -1), weight)
+            x = mr.admm(E.N, data, tgv, iters=200, rho=1.0)
         else:
             tv = P.TotalVariation((-3, -1), weight)
             x = mr.admm(E.N, data, tv, iters=20, rho=1.0)
