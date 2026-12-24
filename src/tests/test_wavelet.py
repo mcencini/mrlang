@@ -24,8 +24,9 @@ def rel(a, b):
 
 
 def adjoint(A, x, y):
-    left, right = torch.vdot(y.flatten(), A(x).flatten()), torch.vdot(
-        A.H(y).flatten(), x.flatten()
+    left, right = (
+        torch.vdot(y.flatten(), A(x).flatten()),
+        torch.vdot(A.H(y).flatten(), x.flatten()),
     )
     return float((left - right).abs() / (x.norm() * y.norm()))
 

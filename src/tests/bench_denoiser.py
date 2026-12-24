@@ -123,13 +123,19 @@ class Teacher(nn.Module):
 
 
 def networks():
-    yield "small UNet (8..64)", lambda: mr.nets.UNet(
-        2, noise=True, widths=(8, 16, 32, 64), groups=4
-    ), (32, 64)
+    yield (
+        "small UNet (8..64)",
+        lambda: mr.nets.UNet(2, noise=True, widths=(8, 16, 32, 64), groups=4),
+        (32, 64),
+    )
     yield "student UNet (32..256)", lambda: mr.nets.UNet(2, noise=True), (16, 32, 64)
-    yield "2-D UNet (32..256)", lambda: mr.nets.UNet(2, spatial=2, noise=True), (
-        64,
-        256,
+    yield (
+        "2-D UNet (32..256)",
+        lambda: mr.nets.UNet(2, spatial=2, noise=True),
+        (
+            64,
+            256,
+        ),
     )
     yield "DRUNet (64..512)", mr.nets.DRUNet, (32, 64)
     if os.environ.get("MRI2QMAP"):

@@ -104,8 +104,13 @@ for name, k in (
         ):
             (g, sweeps), ms = timed(
                 lambda: mr.design.traj_to_grad(
-                    k, max_grad=40e-3, max_slew=slew, dt=DT, pns_model=model,
-                    forbidden_bands=bands, return_sweeps=True,
+                    k,
+                    max_grad=40e-3,
+                    max_slew=slew,
+                    dt=DT,
+                    pns_model=model,
+                    forbidden_bands=bands,
+                    return_sweeps=True,
                 )  # fmt: skip
             )
             failing = int(mr.design.read_bands(g, DT, BANDS).failing.sum())

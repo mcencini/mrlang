@@ -55,15 +55,21 @@ def kooshball(n, count):
 def problems():
     n, nc = 256, 8
     maps, x = smooth_maps(nc, n, n), disc(n)
-    yield "radial 256, 64 spokes", mr.Sense(
-        maps.to(device), traj=spokes(n, 64).to(device)
-    ), x
-    yield "spiral 256, 16 arms", mr.Sense(
-        maps.to(device), traj=spiral(n, 16, 8, 4096).to(device)
-    ), x
-    yield "dense-centre spiral 256, 12 arms", mr.Sense(
-        maps.to(device), traj=spiral(n, 12, 10, 4096, 1.5).to(device)
-    ), x
+    yield (
+        "radial 256, 64 spokes",
+        mr.Sense(maps.to(device), traj=spokes(n, 64).to(device)),
+        x,
+    )
+    yield (
+        "spiral 256, 16 arms",
+        mr.Sense(maps.to(device), traj=spiral(n, 16, 8, 4096).to(device)),
+        x,
+    )
+    yield (
+        "dense-centre spiral 256, 12 arms",
+        mr.Sense(maps.to(device), traj=spiral(n, 12, 10, 4096, 1.5).to(device)),
+        x,
+    )
     frames, k = 60, 4
     traj = torch.stack([spokes(n, 4, 4 * t) for t in range(frames)])
     curves = torch.exp(
@@ -71,15 +77,19 @@ def problems():
     )
     basis = torch.linalg.svd(curves, full_matrices=False)[0][:, :k].T.contiguous()
     series = torch.stack([x, 0.4 * x.flip(0), 0.2 * x.T, 0.1 * x])
-    yield "subspace 256, 4 coefficients", mr.Sense(
-        maps.to(device), traj=traj.to(device), basis=basis.to(device)
-    ), series
+    yield (
+        "subspace 256, 4 coefficients",
+        mr.Sense(maps.to(device), traj=traj.to(device), basis=basis.to(device)),
+        series,
+    )
     m = 64
     maps3 = smooth_maps(nc, m, m)[:, None].expand(nc, m, m, m).contiguous()
     vol = disc(m)[None] * disc(m).real.amax(0)[:, None, None]
-    yield "3-D radial 64, 1200 spokes", mr.Sense(
-        maps3.to(device), traj=kooshball(m, 1200).to(device)
-    ), vol
+    yield (
+        "3-D radial 64, 1200 spokes",
+        mr.Sense(maps3.to(device), traj=kooshball(m, 1200).to(device)),
+        vol,
+    )
 
 
 def first(errors, goal):

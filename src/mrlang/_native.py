@@ -181,7 +181,7 @@ class Program:
     def __init__(self, op, pool: Pool) -> None:
         self.pool, self.device = pool, pool.device
         self.steps: list[Step] = []
-        self.calls: dict[int, Callable] = {}  # the host's steps, by number
+        self.calls: dict[int, tuple] = {}  # the host's steps, by number
         self.direct: set[int] = set()  # those that are given their output
         self.why: list[str] = []  # there are any
         #: What a generated line kernel is asked to do as it stores, where
@@ -202,12 +202,16 @@ class Program:
         split = _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:
             self._host(
-                lambda v, op=op: _apply._run(op, v), x, y, f"{op!r} runs in slabs"
+                lambda v, op=op: _apply._run(op, v), x, y, f"{op!r} runs in slabs", op
             )
             return
         plan = _apply._plan(op, self.device, self.pool.dtype)
-        last, at = len(plan.steps) - 1, x
-        for i, step in enumerate(plan.steps):
+        # What only renames axes is no step: the next one reads the same array.
+        steps = [s for s in plan.steps if not _apply._view(s.op)]
+        if not steps:
+            self._combine(SCALE, 1.0, x, y, op.oshape)
+        last, at = len(steps) - 1, x
+        for i, step in enumerate(steps):
             to = y if i == last else self.pool.temporary(step.op.oshape)
             if same(step.op, op) or not isinstance(step.op, _Block):
                 self._one(step, at, to)
@@ -227,7 +231,7 @@ class Program:
             _apply._check_precision(op, self.pool.dtype)
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
-            self._host(op._apply_native, x, y, repr(op))
+            self._host(op._apply_native, x, y, repr(op), op)
         else:
             self._kernel(step, x, y)
 
@@ -243,6 +247,7 @@ class Program:
                     x,
                     to := y if first else self.pool.temporary(op.oshape),
                     "a complex factor",
+                    term,
                 )
                 factor = 1.0
             elif isinstance(term, Identity):
@@ -289,11 +294,13 @@ class Program:
         """A kernel the host starts, writing where the loop wants its result:
         no array of its own, and no copy."""
         self.direct.add(len(self.steps))
-        self._host(lambda v, out: _apply._run(op, v, out), x, y, f"{op!r} {why}")
+        self._host(lambda v, out: _apply._run(op, v, out), x, y, f"{op!r} {why}", op)
 
-    def _host(self, call: Callable, x: int, y: int, why: str) -> None:
+    def _host(self, call: Callable, x: int, y: int, why: str, op=None) -> None:
         self.why.append(why)
-        self.calls[len(self.steps)] = call
+        # The arrays are the loop's or the last kernel's, with their axes.
+        shapes = None if op is None else (op.ishape, op.oshape)
+        self.calls[len(self.steps)] = (call, shapes)
         self.steps.append(Step(None, None, 0.0, 0, HOST, 0, 0, x, y, 0))
 
     # --- running ----------------------------------------------------------------
@@ -327,10 +334,13 @@ class Program:
         # arrays of the solve would wait for Python's garbage collector.
         def host(_context, step: int, x: int, y: int) -> int:
             def call() -> None:
-                to = pool.buffers[y]
+                run, shapes = calls[step]
+                given, to = pool.buffers[x], pool.buffers[y]
+                if shapes is not None:
+                    given, to = given.view(shapes[0]), to.view(shapes[1])
                 give = (to,) if step in direct else ()
                 with lines_ends(ends):
-                    out = calls[step](pool.buffers[x], *give)
+                    out = run(given, *give)
                 if out is not to:
                     to.copy_(out)
 

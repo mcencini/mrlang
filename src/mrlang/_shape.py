@@ -6,7 +6,9 @@ Names, arguments, checks and boundary rules are bartorch's
 ``src/num/conv.c``.  src/tests/test_against_bartorch.py compares them.
 
 The rearrangements run as PyTorch copies between the compiled kernels around
-them.  They return memory of their own, never a view of their input.
+them, and return memory of their own, never a view of their input.  One that
+leaves every entry where it is (``_view``) is no step at all inside a product:
+the kernel after it reads what the one before it wrote.
 """
 
 from __future__ import annotations
@@ -24,8 +26,12 @@ class _Moves(LinearOperator):
 
     _native = True
     _any_precision = True
-    _label = "a copy"
     adjoint = False
+    _view = False  # the entries stay in the order they lie in memory
+
+    @property
+    def _label(self) -> str:
+        return "the same memory" if self._view else "a copy"
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
@@ -52,6 +58,8 @@ class Permute(_Moves):
             raise ValueError(f"{tuple(order)} is not a permutation of {rank} axes")
         self.order = tuple(o % rank for o in self.order)
         self.oshape = tuple(self.ishape[o] for o in self.order)
+        long = [o for o in self.order if self.ishape[o] != 1]
+        self._view = long == sorted(long)
 
     def _reversed(self) -> LinearOperator:
         back = sorted(range(len(self.order)), key=self.order.__getitem__)
@@ -73,6 +81,8 @@ class Permute(_Moves):
 
 class Reshape(_Moves):
     """The same entries, in C order, as a tensor of ``oshape``."""
+
+    _view = True
 
     def __init__(self, oshape: Sequence[int], ishape: Sequence[int]) -> None:
         self.oshape, self.ishape = tuple(oshape), tuple(ishape)

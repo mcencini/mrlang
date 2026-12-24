@@ -128,8 +128,9 @@ def test_other_compositions(device):
     )
     assert rel(op(x), expected) < 2e-6
     y = torch.randn(6, 10, 12, dtype=torch.complex64, generator=g).to(device)
-    lhs, rhs = torch.vdot(y.flatten(), op(x).flatten()), torch.vdot(
-        op.H(y).flatten(), x.flatten()
+    lhs, rhs = (
+        torch.vdot(y.flatten(), op(x).flatten()),
+        torch.vdot(op.H(y).flatten(), x.flatten()),
     )
     assert abs(lhs - rhs) / abs(lhs) < 1e-5
     assert rel(op.H.H(x), expected) < 2e-6
@@ -627,8 +628,9 @@ def test_a_torch_function_composes_with_compiled_operators(device):
     want = fftc(torch.roll(maps * x, 3, dims=-1) * 2.0)
     assert rel(A(x), want) < 2e-6
     y = torch.randn(maps.shape, dtype=torch.complex64, generator=g).to(device)
-    lhs, rhs = torch.vdot(y.flatten(), A(x).flatten()), torch.vdot(
-        A.H(y).flatten(), x.flatten()
+    lhs, rhs = (
+        torch.vdot(y.flatten(), A(x).flatten()),
+        torch.vdot(A.H(y).flatten(), x.flatten()),
     )
     assert (
         abs(lhs - rhs) / abs(lhs) < 1e-5
@@ -1111,8 +1113,9 @@ def test_resize_keeps_the_centre(oshape):
     R = mr.Resize(oshape, (6, 8))
     y = R(x)
     assert tuple(y.shape) == oshape and y[oshape[0] // 2, oshape[1] // 2] == 1
-    u, v = torch.randn(6, 8, dtype=torch.complex64), torch.randn(
-        oshape, dtype=torch.complex64
+    u, v = (
+        torch.randn(6, 8, dtype=torch.complex64),
+        torch.randn(oshape, dtype=torch.complex64),
     )
     left = torch.vdot(R(u).flatten(), v.flatten())
     right = torch.vdot(u.flatten(), R.H(v).flatten())
@@ -1527,8 +1530,9 @@ def test_samples_on_the_grid_have_a_cartesian_normal(device, spatial, d, basis):
     x = torch.randn(E.ishape, dtype=torch.complex64, generator=g).to(device)
     y = torch.randn(E.oshape, dtype=torch.complex64, generator=g).to(device)
     assert E.oshape == (3, *lead, shots, *spatial[d:])
-    a, b = torch.vdot(y.flatten(), E(x).flatten()), torch.vdot(
-        E.H(y).flatten(), x.flatten()
+    a, b = (
+        torch.vdot(y.flatten(), E(x).flatten()),
+        torch.vdot(E.H(y).flatten(), x.flatten()),
     )  # noqa: E501
     assert abs(a - b) <= 1e-5 * abs(a)
     assert (
@@ -2442,8 +2446,9 @@ def test_segments_along_the_readout(device, spatial):
     got = A(x)
     assert (got - want).norm() <= 2e-3 * want.norm()
     y = torch.randn(A.oshape, dtype=torch.complex64, generator=g).to(device)
-    left, right = torch.vdot(y.flatten(), got.flatten()), torch.vdot(
-        A.H(y).flatten(), x.flatten()
+    left, right = (
+        torch.vdot(y.flatten(), got.flatten()),
+        torch.vdot(A.H(y).flatten(), x.flatten()),
     )
     assert abs(left - right) <= 1e-4 * abs(left)
     back = A.H(got)
@@ -3032,8 +3037,9 @@ def test_wave_with_acquired_phase_encodes(spatial, basis):
         )
     assert rel(W(x), want) < 1e-6
     y = torch.randn(W.oshape, dtype=torch.complex64, generator=g)
-    a, b = torch.vdot(W(x).flatten(), y.flatten()), torch.vdot(
-        x.flatten(), W.H(y).flatten()
+    a, b = (
+        torch.vdot(W(x).flatten(), y.flatten()),
+        torch.vdot(x.flatten(), W.H(y).flatten()),
     )
     assert abs(a - b) < 1e-4 * abs(a)
     assert rel(W.N(x), W.H(W(x))) < 1e-5
@@ -3132,8 +3138,9 @@ def test_segments_fitted_from_a_field_map(sampling):
         want[..., j] = E(x * torch.exp(2j * torch.pi * field * t))[..., j]
     assert rel(A(x), want) < 2e-3
     y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
-    a, b = torch.vdot(A(x).flatten(), y.flatten()), torch.vdot(
-        x.flatten(), A.H(y).flatten()
+    a, b = (
+        torch.vdot(A(x).flatten(), y.flatten()),
+        torch.vdot(x.flatten(), A.H(y).flatten()),
     )
     assert abs(a - b) < 1e-4 * abs(a)
     try:
@@ -3819,3 +3826,39 @@ def test_operators_broadcast_over_leading_axes(lead):
     live = maps.clone().requires_grad_()
     (mr.Sense(live, mask=mask)(c(*lead, *space)).abs() ** 2).sum().backward()
     assert live.grad.shape == maps.shape
+
+
+def test_a_new_name_for_the_axes_is_no_copy():
+    """A layout change that leaves the entries where they are takes no memory
+    and no step, and what comes out is still nobody else's."""
+    from mrlang._native import Pool, Program
+    from mrlang._shape import Permute, Reshape
+
+    g = torch.Generator().manual_seed(4)
+    maps = torch.randn(3, 16, 20, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(2, 3, 16, 20, generator=g) < 0.5).float()
+    A = mr.Sense(maps, mask=mask, basis=(None, None))
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    kept = x.clone()
+    y = A.N(x)
+    assert (y - A.H(A(x))).norm() < 1e-5 * y.norm()
+    assert "a copy" not in A.N.plan()
+    pool = Pool([x, torch.empty_like(x)])
+    program = Program(A.N, pool)
+    assert len(program.steps) == 1 and program.native and len(pool.buffers) == 2
+    # In place on what a view shows would write to the caller's array.
+    R = Reshape((40, 48), x.shape)
+    for op in (
+        R,
+        2.0 * R,
+        Permute((40, 1, 48), (1, 0, 2)) @ Reshape((40, 1, 48), x.shape),
+    ):
+        z = op(x)
+        assert z.data_ptr() != x.data_ptr() and torch.equal(x, kept)
+        z.zero_()
+        assert torch.equal(x, kept)
+    assert Permute((4, 1, 5), (1, 0, 2))._view and not Permute((4, 5), (1, 0))._view
+    want = mr.cg(A.N, y, iters=6, lam=0.1)
+    N = A.N
+    again = mr.cg(lambda v: N(v), y, iters=6, lam=0.1)
+    assert (want - again).norm() < 1e-5 * again.norm()
