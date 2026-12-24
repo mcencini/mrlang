@@ -236,13 +236,19 @@ def _wish(ops, count: int, low_memory: bool | None) -> tuple | None:
     return T._divides(count, maps, low_memory), (keys.pop(), str(kinds.pop()))
 
 
+def _by_host(t: torch.Tensor, group) -> bool:
+    """Whether ``t`` goes between two processes by way of the host: Gloo adds
+    up and broadcasts arrays on a card, but sends only the host's."""
+    return t.device.type == "cuda" and dist.get_backend(group) == "gloo"
+
+
 def _neighbours_maps(mine: dict, coils: list, teams: list, here: int, group) -> dict:
     """For each part ``k`` of this process, the maps of all the coils of its
     team, on its device.  ``mine`` are its own by ``k``, ``coils`` how many
     every part has, ``teams`` the range of parts each part belongs to."""
     rank = 0 if group is None else dist.get_rank(group)
     size = 1 if group is None else dist.get_world_size(group)
-    out, waiting, sent = {}, [], []
+    out, waiting, sent, landed = {}, [], [], []
 
     def flat(t):
         t = t.contiguous()
@@ -265,15 +271,22 @@ def _neighbours_maps(mine: dict, coils: list, teams: list, here: int, group) -> 
                     place.copy_(mine[j])
                 else:
                     peer = dist.get_global_rank(group, source)
-                    waiting.append(dist.P2POp(dist.irecv, flat(place), peer, group))
+                    into = flat(place)
+                    if _by_host(into, group):
+                        landed.append((into, torch.empty_like(into, device="cpu")))
+                        into = landed[-1][1]
+                    waiting.append(dist.P2POp(dist.irecv, into, peer, group))
             elif source == rank:
                 peer = dist.get_global_rank(group, to)
-                sent.append(flat(mine[j]))
+                given = flat(mine[j])
+                sent.append(given.cpu() if _by_host(given, group) else given)
                 waiting.append(dist.P2POp(dist.isend, sent[-1], peer, group))
             at += coils[j]
     if waiting:
         for work in dist.batch_isend_irecv(waiting):
             work.wait()
+    for into, host in landed:
+        into.copy_(host)
     return out
 
 

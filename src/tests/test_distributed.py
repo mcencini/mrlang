@@ -100,7 +100,10 @@ def encodings():
         "radial subspace": (flat, lambda c: mr.Sense(c, traj=shots, basis=basis)),
         "3-D subspace": (deep, whole_maps),
         "3-D subspace, narrow maps": (deep, narrow),
-        "stack": (deep, lambda c: mr.Sense(c, traj=stack())),
+        "stack": (
+            deep,
+            lambda c: mr.Sense(c, traj=stack(), tolerance=1e-6, upsampling=2.0),
+        ),
         "positions": (flat, lambda c: mr.Sense(c, positions=positions)),
         "narrow maps": (flat, lambda c: mr.Sense(c, mask=mask, storage=torch.bfloat16)),
         "kernels": (kernels, from_kernels),
@@ -306,6 +309,24 @@ def same_everywhere(x):
     first = x.detach().clone()
     dist.broadcast(torch.view_as_real(first), 0)
     assert torch.equal(first, x)
+
+
+def work_by_host(rank, size):
+    """The exchange of two processes that share a card through Gloo, which
+    sends only the host's memory."""
+    from mrlang import _distributed, _nufft
+
+    _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = 1e-6, 2.0
+    _distributed._by_host = lambda t, group: True
+    for kind in ("3-D subspace", "3-D subspace, narrow maps", "3-D subspace, kernels"):
+        maps, make = encodings()[kind]
+        D = mr.distribute(make(maps))
+        assert D._makers is not None
+        agrees(make(maps), D)
+
+
+def test_neighbours_exchange_maps_by_way_of_the_host(tmp_path):
+    processes(2, work_by_host, tmp_path)
 
 
 def work_all_kinds(rank, size):
