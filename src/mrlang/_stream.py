@@ -49,6 +49,7 @@ from ._linop import (
     Pad,
     _Adjoint,
     _Compose,
+    as_given,
     bare,
 )
 
@@ -400,7 +401,7 @@ def _restrict(f: LinearOperator, present: bool):
         return None if got is None else (True, lambda n, take: got[1](n, take).H)
     if isinstance(f, Multiply):
         orank = len(f.oshape)
-        covers = f.weights.dim() - int(f.pairs) == orank
+        covers = as_given(f).dim() - int(f.pairs) == orank
         fan_out = len(f.ishape) < orank
         if fan_out == present or (fan_out and not covers):
             return None
@@ -1099,7 +1100,6 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         buf = k % buffers
         key = (c.slab, k, device, tuple(id(w) for w in c.host), buffers)
         if key not in split.cache:
-
             taken = {}
 
             def take(w):

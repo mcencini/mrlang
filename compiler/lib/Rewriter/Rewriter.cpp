@@ -90,7 +90,13 @@ RankedTensorType tensor(int64_t rank, Type element) {
 }
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) int64_t
+#ifdef _WIN32
+#define MRLANG_EXPORT __declspec(dllexport)
+#else
+#define MRLANG_EXPORT __attribute__((visibility("default")))
+#endif
+
+extern "C" MRLANG_EXPORT int64_t
 mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   // Never destroyed: threads may still ask while the process ends.
   static Rewriter &rewriter = *new Rewriter;

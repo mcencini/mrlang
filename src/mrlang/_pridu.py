@@ -5,7 +5,9 @@ bartorch's ``PRIDUBlock`` (``src/bartorch/optim/_blocks.py``).  Unlike ADMM it
 solves no linear system: a step is one ``A.N`` and one ``G_j`` and ``G_j^H`` for
 each prior, and no parameter but the step sizes.  Different here: the duals of the
 priors are kept divided by sigma, which saves a pass over them, and the
-relaxation and the adaptive steps of BART are left out.
+relaxation and the adaptive steps of BART are left out.  The field of total
+generalized variation is part of the unknown, as in BART: here beside the image, for
+the priors that have one.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import torch
 
 from ._algebra import Identity
 from ._blocks import ProximalBlock, _plans
-from ._field import refuse
+from ._field import Strained
 from ._linop import LinearOperator
 from ._solvers import _nothing_to_solve, max_eig
 
@@ -44,6 +46,9 @@ class PRIDUBlock(ProximalBlock):
         duals: tuple[torch.Tensor, ...]  # divided by sigma
         transforms: tuple[LinearOperator | None, ...]
         divisor: float = 1.0
+        #: of total generalized variation, one a prior that has it, and ahead
+        fields: tuple[torch.Tensor, ...] = ()
+        fields_ahead: tuple[torch.Tensor, ...] = ()
         k: int = 0
         plans: dict = _plans()
 
@@ -57,12 +62,11 @@ class PRIDUBlock(ProximalBlock):
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         G = [p.transform(tuple(b.shape)) for p in self.priors]
-        refuse(G, "PRIDUBlock")
         if G and G[0] is None:
             G = G[1:]
         divisor = 1.0
         if self.eigen:
-            divisor = math.sqrt(max_eig(_plus(normal, G), b.detach()))
+            divisor = math.sqrt(_largest(normal, G, b.detach()))
         x = torch.zeros_like(b) if x0 is None else x0
         duals = tuple(
             torch.zeros(
@@ -70,8 +74,14 @@ class PRIDUBlock(ProximalBlock):
             )
             for g in G
         )
-        zero = torch.zeros_like(b)
-        return self.State(x, b, x.clone(), zero, duals, tuple(G), divisor or 1.0)
+        fields, more = (
+            tuple(b.new_zeros((len(g.axes), *b.shape)) for g in G if _strained(g))
+            for _ in range(2)
+        )
+        return self.State(
+            *(x, b, x.clone(), torch.zeros_like(b), duals, tuple(G), divisor or 1.0),
+            *(fields, more),
+        )
 
     _lasting = "b", "x"
 
@@ -83,21 +93,61 @@ class PRIDUBlock(ProximalBlock):
         ahead = t.normal(s.ahead)
         data = t.sum((sigma * keep, ahead), (keep, s.data), (-sigma * keep, s.b))
         down, duals, given = [(1.0, s.x), (-tau, data)], [], []
+        fields, further = [], []
         # To all the priors first: then nobody reads the old duals.
+        ahead_of = iter(s.fields_ahead)
         for g, u in zip(s.transforms, s.duals, strict=True):
-            image = s.ahead if g is None else t.apply(g, s.ahead)
+            if _strained(g):
+                image = t.lift(g, s.ahead, next(ahead_of))
+            else:
+                image = s.ahead if g is None else t.apply(g, s.ahead)
             given.append(t.sum((1.0, image), (1.0, u)))
         for j, g in enumerate(s.transforms):
             w, given[j] = given[j], None
             u = t.split(self.prior_at(first + j, s.k), w, 1.0 / sigma)[1]
             del w
             duals.append(u)
-            down.append((-tau * sigma, u if g is None else t.apply(g.H, u)))
+            if _strained(g):
+                v = s.fields[len(fields)]
+                fields.append(t.sum((1.0, v), (-tau * sigma, t.drop(g, u, True))))
+                further.append(t.sum((2.0, fields[-1]), (-1.0, v)))
+                back = t.drop(g, u)
+            else:
+                back = u if g is None else t.apply(g.H, u)
+            down.append((-tau * sigma, back))
         x = t.sum(*down)
         if first:
             x = t.prox(self.prior_at(0, s.k), x, tau)
         more = t.sum((2.0, x), (-1.0, s.x))
-        return {"x": x, "ahead": more, "data": data, "duals": tuple(duals)}
+        made = {"x": x, "ahead": more, "data": data, "duals": tuple(duals)}
+        if fields:
+            made |= {"fields": tuple(fields), "fields_ahead": tuple(further)}
+        return made
+
+
+def _strained(g) -> bool:
+    return type(g) is Strained
+
+
+def _largest(normal, G, b) -> float:
+    """The largest eigenvalue of ``A^H A + sum_j G_j^H G_j``, by the image and the
+    fields together where there are some."""
+    G, shared = [g for g in G if not _strained(g)], [g for g in G if _strained(g)]
+    total = _plus(normal, G)
+    if not shared:
+        return max_eig(total, b)
+    parts = [len(g.axes) for g in shared]
+
+    def both(s):
+        x, *fields = s.split([1, *parts])
+        x, made = x[0], [total(x[0])]
+        for g, v in zip(shared, fields, strict=True):
+            w = g.full(x, v)
+            made[0] = made[0] + g.H(w)
+            made.append(g.pull(w))
+        return torch.cat([made[0][None], *made[1:]])
+
+    return max_eig(both, b.new_zeros((1 + sum(parts), *b.shape)))
 
 
 def _plus(normal, G):
