@@ -16,7 +16,7 @@ from collections.abc import Callable
 import torch
 
 from . import _stream
-from ._autograd import recorded
+from ._autograd import plain, recorded
 
 __all__ = ["nmapg"]
 
@@ -222,6 +222,47 @@ def _implicit(x, normal, b, prior, iters: int, tol: float = 1e-5) -> torch.Tenso
     return x - (residual - residual.detach())
 
 
+def _norm(x) -> float:
+    return math.sqrt(_dot(x, x))
+
+
+def _descend(prior, v, c, bounds, iters, tol):
+    """The minimizer of ``g(z) + c/2 |z - v|^2`` where the second derivative of ``g`` is
+    known to lie within ``bounds`` and the sum is convex, to ``tol`` of its norm: steps
+    along the gradient of Barzilai and Borwein's lengths, one gradient each and no
+    energy.  Arrays the size of ``v``: 3, and one for a moment.
+
+    ``v`` is a good start, since ``z`` is ``v`` less a small multiple of a gradient, and
+    so is the first step, ``1 / c``.  The gradient of the sum, over the least second
+    derivative, is no less than the distance to the minimizer: that ends it, or that the
+    last five steps were all that short, as ``nmapg`` ends."""
+    low, high = c + bounds[0], c + bounds[1]
+    z, short = v.clone(), 0  # how many short steps in a row
+    step, r, size = 1.0 / c, None, math.inf
+    for _ in range(iters):
+        new = prior._both(z)[1]
+        if r is not None:
+            new.add_(z, alpha=c).sub_(v, alpha=c)
+        last, size = size, _norm(new)
+        enough = tol * _norm(z)
+        if size <= low * enough or short == 5:
+            break
+        if size > 2 * last and step > 1 / high:  # too far: part of the way back
+            size, new, shorter = last, None, max(step / 4, 1 / high)
+            z.add_(r, alpha=step - shorter)
+            step = shorter
+            continue
+        if r is not None:
+            along = -_dot(r, new) + last * last  # of r and r - new
+            change = size * size + 2 * along - last * last
+            step *= along / change if along > 0 and change > 0 else 0.0
+            step = min(max(step, 1 / high), 1 / low)
+        r, new = new, None
+        z.add_(r, alpha=-step)
+        short = short + 1 if step * size <= enough else 0
+    return z
+
+
 def proximal(prior, v, step, iters: int = 100, tol: float = 1e-4) -> torch.Tensor:
     """``argmin_z g(z) + ||z - v||^2 / (2 step)``."""
     if isinstance(step, torch.Tensor):
@@ -232,6 +273,12 @@ def proximal(prior, v, step, iters: int = 100, tol: float = 1e-4) -> torch.Tenso
 
     if not torch.any(v):
         return v
+    c, weight = 1.0 / float(step), float(plain(prior.weight))
+    bounds = getattr(prior.net, "curvature", None)
+    bounds = None if bounds is None else [weight * b for b in bounds()]
     with torch.no_grad():
-        z = _nmapg(1.0 / float(step), v, prior, None, iters, tol, None, None)
+        if bounds is not None and c + bounds[0] > 0:
+            z = _descend(prior, v, c, bounds, iters, tol)
+        else:
+            z = _nmapg(c, v, prior, None, iters, tol, None, None)
     return _implicit(z, scaled, v / step, prior, iters) if torch.is_grad_enabled() else z  # fmt: skip # noqa: E501

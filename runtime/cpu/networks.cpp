@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
+#include <vector>
 #include <vector>
 
 #if defined(__AVX512F__)
@@ -433,29 +435,33 @@ void norm_vjp(const void *in, const void *by, void *out, const Shape &n, const A
       stats, sums, threads);
 }
 
-/// The responses of `N` neighbouring voxels, all of whose neighbours along x are there
-/// (or of one, with those from `lo` to `hi`).
-template <int I, int O, int N>
-void responses(const float *in, const float *weights, int64_t area, int64_t nx, const bool *row,
-               int lo, int hi, float *r) {
-  constexpr int Q = (O + 3) / 4 * 4;
-  using V = Lanes<Q>;
-  V sum[N] = {};
-  for (int dz = 0; dz < 3; ++dz)
-    for (int dy = -1; dy <= 1; ++dy) {
-      if (!row[dy + 1])
-        continue;
-      for (int dx = lo; dx <= hi; ++dx) {
-        const float *w = weights + ((dz * 3 + dy + 1) * 3 + dx + 1) * I * Q;
-        const float *v = in + (dz * area + dy * nx + dx) * I;
-        for (int i = 0; i < I; ++i) {
-          const V a = load<V>(w + i * Q);
-          for (int n = 0; n < N; ++n)
-            sum[n] += v[n * I + i] * a;
-        }
-      }
+/// `C` registers of one channel each, of neighbouring voxels, to those with the
+/// channels of a voxel side by side, or back.
+template <int C, class V, size_t... K> void zip(V *v, std::index_sequence<K...>) {
+  constexpr int W = sizeof...(K);
+  for (int stage = 1; stage < C; stage *= 2) {
+    V t[C];
+    for (int c = 0; c < C / 2; ++c) {
+      const V a = v[c], b = v[c + C / 2];
+      t[2 * c] = __builtin_shufflevector(a, b, (K / 2 + (K % 2) * W)...);
+      t[2 * c + 1] = __builtin_shufflevector(a, b, (W / 2 + K / 2 + (K % 2) * W)...);
     }
-  std::memcpy(r, sum, sizeof sum);
+    for (int c = 0; c < C; ++c)
+      v[c] = t[c];
+  }
+}
+
+template <int C, class V, size_t... K> void unzip(V *v, std::index_sequence<K...>) {
+  for (int stage = 1; stage < C; stage *= 2) {
+    V t[C];
+    for (int c = 0; c < C / 2; ++c) {
+      const V a = v[2 * c], b = v[2 * c + 1];
+      t[c] = __builtin_shufflevector(a, b, (2 * K)...);
+      t[c + C / 2] = __builtin_shufflevector(a, b, (2 * K + 1)...);
+    }
+    for (int c = 0; c < C; ++c)
+      v[c] = t[c];
+  }
 }
 
 struct Weights3 {
@@ -505,42 +511,132 @@ struct Filter3 {
   float *energy, share;
   int add, threads;
 
-  template <int I, int O> void run() const {
-    constexpr int Q = (O + 3) / 4 * 4, N = 4;
-    const int64_t area = ny * nx;
-#pragma omp parallel for num_threads(threads)
-    for (int64_t line = 0; line < nz * ny; ++line) {
-      const int64_t y = line % ny;
-      const bool row[3] = {y > 0, true, y + 1 < ny};
-      float r[N * Q];
-      for (int64_t x = 0; x < nx;) {
-        const int64_t here = line * nx + x;
-        const bool many = x > 0 && x + N < nx;
-        if (many)
-          responses<I, O, N>(in + here * I, weights, area, nx, row, -1, 1, r);
-        else
-          responses<I, O, 1>(in + here * I, weights, area, nx, row, x > 0 ? -1 : 0,
-                             x + 1 < nx ? 1 : 0, r);
-        const int count = many ? N : 1;
-        for (int n = 0; n < count; ++n)
-          write<O>(r + n * Q, here + n);
-        x += count;
+  // Inside, a line of the image has one channel after the other, so that a register
+  // holds neighbouring voxels, all of it used however few the channels are.  Each
+  // thread keeps the nine lines around the one it writes, and turns three a line.
+  static constexpr int W = LANES;
+  using Each = std::make_index_sequence<W>;
+
+  /// One line of `in`, from place 1 on; `to` has zeros around it.
+  template <int I> void enter(const float *from, float *to, int64_t stride) const {
+    int64_t x = 0;
+    for (; x + W <= nx; x += W) {
+      Wide v[I];
+      for (int i = 0; i < I; ++i)
+        v[i] = load<Wide>(from + x * I + i * W);
+      unzip<I>(v, Each{});
+      for (int i = 0; i < I; ++i)
+        store<Wide>(to + i * stride + 1 + x, v[i]);
+    }
+    for (; x < nx; ++x)
+      for (int i = 0; i < I; ++i)
+        to[i * stride + 1 + x] = from[x * I + i];
+  }
+
+  template <int O> void leave(const float *from, float *to, int64_t stride) const {
+    const float by = share;
+    int64_t x = 0;
+    for (; x + W <= nx; x += W) {
+      Wide v[O];
+      for (int o = 0; o < O; ++o)
+        v[o] = load<Wide>(from + o * stride + x);
+      zip<O>(v, Each{});
+      for (int o = 0; o < O; ++o) {
+        float *t = to + x * O + o * W;
+        store<Wide>(t, add ? load<Wide>(t) + by * v[o] : by * v[o]);
       }
+    }
+    for (; x < nx; ++x)
+      for (int o = 0; o < O; ++o)
+        to[x * O + o] = (add ? to[x * O + o] : 0.f) + by * from[o * stride + x];
+  }
+
+  /// `respond` for a line; what `share` and `add` ask for concerns the energy only.
+  template <int O> void bent(float *r, int64_t stride, float *e) const {
+    const float beta = settings[0], weak = settings[1];
+    for (int o = 0; o < O; ++o) {
+      const float s = settings[2 + o], each = share / (s * s), back = 1.f / s;
+      float *u = r + o * stride;
+      const bool more = o > 0 || add;
+      if (e)
+#pragma omp simd
+        for (int64_t x = 0; x < nx; ++x) {
+          const float g = u[x] * s;
+          e[x] = (more ? e[x] : 0.f) + (huber(beta * g) / beta - weak * huber(g)) * each;
+        }
+      if (out)
+#pragma omp simd
+        for (int64_t x = 0; x < nx; ++x) {
+          const float g = u[x] * s;
+          u[x] = (clip(beta * g) - weak * clip(g)) * back;
+        }
     }
   }
 
-  template <int O> void write(float *r, int64_t at) const {
-    if (settings) {
-      const float e = respond<O>(r, settings);
-      if (energy)
-        energy[at] = (add ? energy[at] : 0.f) + share * e;
-      if (out)
-        std::memcpy(out + at * O, r, O * sizeof(float));
-      return;
+  template <int I, int O> void run() const {
+    constexpr int Q = (O + 3) / 4 * 4;
+    constexpr int B = O < 8 ? O : W < 16 ? 8 : O; // channels of a tile
+    constexpr int N = B < 8 ? 8 / B : 1;          // and its registers along x
+    const int64_t area = ny * nx, wide = (nx + N * W - 1) / (N * W) * (N * W);
+    const int64_t stride = wide + 16;
+#pragma omp parallel num_threads(threads)
+    {
+      std::vector<float> held(9 * I * stride, 0.f), made(O * stride);
+      int64_t which[9];
+      std::fill(which, which + 9, int64_t(-1));
+#pragma omp for schedule(static)
+      for (int64_t line = 0; line < nz * ny; ++line) {
+        const int64_t y = line % ny;
+        const float *rows[9], *taps[9];
+        int count = 0;
+        for (int dz = 0; dz < 3; ++dz)
+          for (int dy = -1; dy <= 1; ++dy) {
+            if (y + dy < 0 || y + dy >= ny)
+              continue; // a line of zeros
+            const int64_t from = line + dz * ny + dy;
+            const int slot = dz * 3 + int((y + dy) % 3);
+            float *to = held.data() + slot * I * stride;
+            if (which[slot] != from) {
+              enter<I>(in + from * nx * I, to, stride);
+              which[slot] = from;
+            }
+            rows[count] = to;
+            taps[count++] = weights + (dz * 3 + dy + 1) * 3 * I * Q;
+          }
+        for (int first = 0; first < O; first += B)
+          for (int64_t x = 0; x < nx; x += N * W) {
+            Wide sum[B][N] = {};
+            for (int k = 0; k < count; ++k)
+              for (int dx = 0; dx < 3; ++dx) {
+                const float *w = taps[k] + dx * I * Q + first;
+                const float *v = rows[k] + x + dx;
+                for (int i = 0; i < I; ++i, w += Q, v += stride) {
+                  __builtin_prefetch(v + N * W + 16);
+                  Wide a[N];
+                  for (int n = 0; n < N; ++n)
+                    a[n] = load<Wide>(v + n * W);
+#pragma GCC unroll 16
+                  for (int o = 0; o < B; ++o)
+#pragma GCC unroll 8
+                    for (int n = 0; n < N; ++n)
+                      sum[o][n] += w[o] * a[n];
+                }
+              }
+            for (int o = 0; o < B; ++o)
+              for (int n = 0; n < N; ++n)
+                store<Wide>(made.data() + (first + o) * stride + x + n * W, sum[o][n]);
+          }
+        float *to = out ? out + line * nx * O : nullptr;
+        if (settings) {
+          bent<O>(made.data(), stride, energy ? energy + line * nx : nullptr);
+          if (to)
+            Filter3{in, out, weights, nz, ny, nx, settings, energy, 1.f, 0, 1}.template leave<O>(
+                made.data(), to, stride);
+        } else {
+          leave<O>(made.data(), to, stride);
+        }
+      }
     }
-    float *to = out + at * O;
-    for (int o = 0; o < O; ++o)
-      to[o] = (add ? to[o] : 0.f) + share * r[o];
   }
 };
 

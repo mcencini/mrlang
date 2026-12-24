@@ -151,6 +151,13 @@ class WCRR(nn.Module):
         )
         return other
 
+    def curvature(self) -> tuple[float, float]:
+        """Bounds of the energy's second derivative, whatever ``sigma``: the filters
+        together do not enlarge an image, and between them is a potential whose
+        slope rises by ``beta`` at most and falls by the weak convexity."""
+        beta, weak = float(self.beta.detach().exp()), self.weak_convexity
+        return -weak, max(beta - weak, 0.0)
+
     # --- the filters -----------------------------------------------------------------
 
     def _forth(self, x, weights):
