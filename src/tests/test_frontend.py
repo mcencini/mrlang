@@ -1765,7 +1765,7 @@ def test_items_take_turns_on_the_card_when_their_plans_do_not_fit(monkeypatch):
     block = next(f for f in E._factors() if hasattr(f, "terms"))
     items = [t._factors()[0] for _, t in block.terms]
     cuda = torch.device("cuda")
-    for free, resident in ((1 << 40, True), (1 << 16, False)):
+    for free, resident in ((1 << 40, True), (1 << 10, False)):
         monkeypatch.setattr(_stream, "free_memory", lambda device, free=free: free)
         text = _nufft.share_the_card(items, cuda)
         assert items[0]._group["resident"] is resident
@@ -3930,7 +3930,7 @@ def test_the_line_libraries_are_here():
 @pytest.mark.parametrize("coils", [1, 3])
 def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis):
     """The step a card takes for coil maps beside a NUFFT with a basis, here
-    over a stand-in for ``run_sense`` made of plain transforms."""
+    over a stand-in for ``run_on_card`` made of plain transforms."""
     from mrlang._nufft import _SenseNUFFT
 
     torch.manual_seed(0)
@@ -3948,23 +3948,26 @@ def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis):
     assert all(steps)
     points = nufft._points
 
-    def run_sense(adjoint, image, samples, maps, weights, scale):
+    def run_on_card(adjoint, batch, image, samples, maps, weights, scale, add):
         w = 1.0 if weights is None else weights
         if adjoint:
+            assert not add
             each = torch.empty_like(maps)
-            points.run(True, len(maps), each, (samples * torch.conj(w)).contiguous())
+            points.run(True, batch, each, (samples * torch.conj(w)).contiguous())
             image.copy_((each * maps.conj()).sum(0) * scale)
         else:
-            points.run(False, len(maps), (image * maps).contiguous(), samples)
-            samples.mul_(w * scale)
+            each = torch.empty_like(samples)
+            points.run(False, batch, (image * maps).contiguous(), each)
+            each.mul_(w * scale)
+            samples.copy_(samples + each if add else each)
 
     x = torch.randn(A.ishape, dtype=torch.complex64)
     y = torch.randn(A.oshape, dtype=torch.complex64)
     for step, given, wanted in zip(steps, (x, y), (A(x), A.H(y)), strict=True):
         assert tuple(step.ishape) == tuple(given.shape)
-        points.run_sense = run_sense
+        points.run_on_card = run_on_card
         out = step._apply_native(given)
-        del points.run_sense
+        del points.run_on_card
         assert out.shape == wanted.shape
         assert (out - wanted).norm() < 1e-5 * wanted.norm()
 
