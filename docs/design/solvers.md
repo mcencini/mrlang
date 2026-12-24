@@ -203,7 +203,22 @@ with 8 coils and a random half of the lines:
 | bartorch, total variation, a linear step | 409 ms | 704 MiB |
 
 Its gradient is that of total variation: the same loop with the derivative of both
-shrinkages. It has no residuals, no layer and no primal-dual form yet, and says so.
+shrinkages. It has no residuals and no primal-dual form yet, and says so.
+
+`mr.ADMMBlock` takes it too. There the field's step is `v + S K^H (z - u - K (x, v))`,
+with `K` the map from image and field to the split and `S` a sweep over the
+directions, which has a one-pass form in place. `K`, `K^H` and `S` are operations of
+the list (`LIFT`, `DROP`, `SWEEP` in `runtime/layers.h`); the transpose of each is
+one of them, that of `S` the sweep in the opposite order, so the backward pass follows
+by itself. Eight steps on four CPU cores, 96^3 with 4 coils, 5 linear steps each:
+
+| | forward | training step |
+|---|---|---|
+| total variation | 596 ms, 168 MiB | 1209 ms, 350 MiB |
+| total generalized variation | 1320 ms, 397 MiB | 2667 ms, 917 MiB |
+| the same, every operation in PyTorch | 5344 ms, 519 MiB | 19046 ms, 1335 MiB |
+
+A step keeps the split for its gradient, nine images in 3-D against three.
 
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory

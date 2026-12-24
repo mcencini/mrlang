@@ -163,6 +163,28 @@ def test_a_gradient_in_single_precision(monkeypatch):
         assert rel(a, c) < 1e-3
 
 
+def test_as_a_layer():
+    """The steps are those of ``admm``, and so is the fixed point's gradient."""
+    normal, b = problem((9, 6, 7))
+    prior = P.TotalGeneralizedVariation((-3, -2, -1), 0.05)
+    solve = {"rho": 0.1, "cg_iters": 30, "cg_tol": 0.0}
+    block = mr.ADMMBlock(prior, **solve)
+    with torch.no_grad():
+        x = mr.Unrolled(block, 6)(normal, b)
+        assert rel(x, mr.admm(normal, b, prior, iters=6, **solve)) < 2e-6
+
+    def gradient(run):
+        v = b.clone().requires_grad_()
+        run(v).abs().square().sum().backward()
+        return v.grad
+
+    want = gradient(lambda v: mr.admm(normal, v, prior, iters=300, **solve))
+    fixed = mr.FixedPoint(block, 1000, 1e-6)
+    assert rel(gradient(lambda v: fixed(normal, v)), want) < 1e-3
+    unrolled = mr.Unrolled(block, 200)
+    assert rel(gradient(lambda v: unrolled(normal, v)), want) < 1e-3
+
+
 def test_where_a_field_comes_back_from_another_order():
     a = P.TotalGeneralizedVariation((0, 1, 2), 1.0)
     order = (2, 0, 1)
@@ -184,7 +206,6 @@ def test_what_cannot_take_it_says_so():
     for run in (
         lambda: mr.fista(normal, b, prior, step=0.5),
         lambda: mr.pridu(normal, b, prior),
-        lambda: mr.ADMMBlock(prior).start(normal, b),
         lambda: mr.admm(normal, b, prior, abstol=1e-3),
         lambda: P.TotalGeneralizedVariation(0, 0.1, alpha=(1.0, 0.0)),
     ):
