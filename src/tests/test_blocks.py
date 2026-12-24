@@ -109,7 +109,11 @@ def test_a_step_in_cpp_is_the_step_in_pytorch(name, learned, device):
         got = unrolled(block, A, b, x0)
         for a, c in zip(got, want, strict=True):
             assert (a is None) == (c is None)
-            if a is not None and float(c.abs().max()) > 0:
+            if a is not None and a.numel() == 1:
+                # A sum over the image that nearly cancels: round-off of the
+                # data alone moves one of -0.07 by 1e-5 of itself.
+                assert abs(float(a - c)) < 2e-5 * max(1.0, abs(float(c)))
+            elif a is not None and float(c.abs().max()) > 0:
                 assert rel(a, c) < 2e-5
             elif a is not None:
                 assert not a.any()
