@@ -393,16 +393,8 @@ def series_normal(terms, coils: int) -> LinearOperator | None:
     return Z.H @ F.H @ Diagonal(functions, grid, storage=kept) @ F @ Z
 
 
-#: Whether a mask over items and frames makes one operator for all the
-#: items (one coil loop, one normal kernel) or an operator per item.  None:
-#: together in 2-D only.  Measured on 4 CPU cores, 5 items, 6 frames, 3
-#: coefficients, the normal: 16^2 0.17 ms together against 0.39 ms item by
-#: item, 192^2 with 8 coils 32 against 34 ms; in 3-D, 48x64x64 with 8 coils,
-#: 229 against 183 ms (all the items make a larger working set).  On a card
-#: only while an item is small, where the launches are what an item costs
-#: (A40, 20 frames, 8 coils, ms and whole-card MiB together and by frame:
-#: 128^2 0.59, 364 and 1.01, 346; 192^2 1.57, 374 and 1.02, 366; 256^2 3.05,
-#: 392 and 1.51, 366; 384^2 6.91, 498 and 5.60, 436).
+#: Whether items (frames, contrasts) make one operator, with one coil loop and
+#: one normal kernel, or an operator each.  None: as ``_choices.together`` finds.
 _ITEMS_TOGETHER: bool | None = None
 
 
