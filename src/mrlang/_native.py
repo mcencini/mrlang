@@ -308,9 +308,7 @@ class Program:
             return
         split = _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:
-            self._host(
-                lambda v, op=op: _apply._run(op, v), x, y, f"{op!r} runs in slabs", op
-            )
+            self._through(op, x, y, "runs in slabs")
             return
         plan = _apply._plan(op, self.device, self.pool.dtype)
         # What only renames axes is no step: the next one reads the same array.
