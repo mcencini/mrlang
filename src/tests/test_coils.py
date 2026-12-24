@@ -143,6 +143,13 @@ def _smooth(coils, size, n, seed=3):
     return k, mr.kernels_to_maps(k, n), g
 
 
+def _rubbish():
+    """Leaves large numbers where the next arrays will lie.  A slab of several
+    kernels once had the middle one add into an array nobody had cleared."""
+    held = [torch.full((2**k,), 3e33) for k in range(5, 17) for _ in range(3)]
+    del held
+
+
 def _same(A, B, g):
     x = torch.randn(B.ishape, dtype=torch.complex64, generator=g)
     y = B(x)
@@ -151,6 +158,10 @@ def _same(A, B, g):
         with mr.memory(slab=slab):
             assert (A(x) - y).norm() <= 1e-5 * y.norm()
             assert (A.H(y) - B.H(y)).norm() <= 1e-5 * B.H(y).norm()
+            want = B.H(y)
+            for normal in (A.N, B.N):
+                _rubbish()
+                assert (normal(x) - want).norm() <= 1e-2 * want.norm()
             assert (A.N(x) - B.N(x)).norm() <= 2e-5 * B.N(x).norm()
 
 
