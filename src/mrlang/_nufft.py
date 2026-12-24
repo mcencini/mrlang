@@ -584,9 +584,8 @@ def _psf_settings(nufft, tight: bool = False) -> tuple[float, float]:
     # is followed (bartorch ``psf_conf``).
     tolerance = max(nufft.tolerance, TOLERANCE)
     upsampling = nufft.upsampling if nufft.tolerance >= TOLERANCE else UPSAMPLING
-    asked = (
-        getattr(nufft, "psf_tolerance", None),
-        getattr(nufft, "psf_upsampling", None),
+    asked = getattr(nufft, "psf_tolerance", None), getattr(
+        nufft, "psf_upsampling", None
     )
     if asked[0] is not None:
         tolerance = asked[0]

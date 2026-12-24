@@ -1,7 +1,7 @@
 # ruff: noqa: B023, E402, E501, F821, UP038
 """What a call costs before any arithmetic: small arrays, one thread.
 
-python src/tests/bench_calls.py [cpu|cuda]
+    python src/tests/bench_calls.py [cpu|cuda]
 """
 
 import sys

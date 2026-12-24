@@ -117,9 +117,8 @@ def test_nufft_is_the_same_on_every_library(library, threads, dim):
     scale = torch.vdot(want.flatten(), y.to(torch.complex128).flatten())
     scale = scale / want.norm() ** 2
     assert (y - scale * want).norm() / (abs(scale) * want.norm()) < 1e-2
-    lhs, rhs = (
-        torch.vdot(y.flatten(), y.flatten()),
-        torch.vdot(x.flatten(), A.H(y).flatten()),
+    lhs, rhs = torch.vdot(y.flatten(), y.flatten()), torch.vdot(
+        x.flatten(), A.H(y).flatten()
     )
     assert abs(lhs - rhs) / abs(lhs) < 1e-2
 

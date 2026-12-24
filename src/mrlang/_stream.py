@@ -889,6 +889,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole):
         buf = k % buffers
         key = (c.slab, k, device, tuple(id(w) for w in c.host), buffers)
         if key not in split.cache:
+
             taken = {}
 
             def take(w):
