@@ -121,7 +121,7 @@ def plan(
     found = _flat(normal)
     if found is None:
         return None
-    order, (coils, count), make = found
+    order, coils, count = found.order, found.coils, found.count
     shape = [b.shape[a] for a in order]
     if not _cost.turned(shape[0], shape[-2:], coils, count, applications):
         return None
@@ -147,8 +147,8 @@ def plan(
             scattered = False
     if real is not None and scattered:
         return None
-    made = make(scattered, None if real is None else real.scale)
-    if made is None or not _runtime.line_kernel(made, device):
+    made = found.normal(scattered, None if real is None else real.scale)
+    if not _runtime.line_kernel(made, device):
         return None
     if real is not None:
         made = _real_around(made, device)
@@ -205,8 +205,7 @@ def _same(weights: torch.Tensor, axis: int) -> bool:
 def _flat(normal: LinearOperator):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one transformed
-    axis: the order with that axis in front, the coils and coefficients, and
-    what makes the operator."""
+    axis, as a ``Flat``; None where it is not one."""
     factors = normal._factors()
     if len(factors) < 5:
         return None
@@ -270,39 +269,61 @@ def _flat(normal: LinearOperator):
     kept = [a for a in range(3) if a != axis]
     order = (lead + axis, *range(lead), *(lead + a for a in kept))
 
-    def make(scattered: bool = False, phase: torch.Tensor | None = None):
-        """``phase``: of the image, one volume for all coefficients; it goes
-        into the copy of the maps."""
-        image = tuple(C.ishape[a] for a in order)
-        full = (C.oshape[0], *image)
-        maps = C.weights  # (coils, [1 or coefficients,] z, y, x)[, 2 for pairs]
-        if lead and maps.shape[1] != 1:
-            return None
-        axes = (0, *(1 + a for a in order), *([rank + 1] if C.pairs else []))
-        maps = maps.permute(axes)
-        flat = FFT(full, axes=(-2, -1), centred=F.centered)
+    maps = C.weights  # (coils, [1 or coefficients,] z, y, x)[, 2 for pairs]
+    if lead and maps.shape[1] != 1:
+        return None
+    axes = (0, *(1 + a for a in order), *([rank + 1] if C.pairs else []))
+    maps = maps.permute(axes)
+    if lead:
+        between = weights[0][1]
+    else:
+        between = None
+        for _, each, adjoint in weights:
+            each = each.float() if each.dtype == torch.bfloat16 else each
+            each = each.conj() if adjoint else each
+            between = each if between is None else between * each
+        if between.is_complex():
+            if bool((between.imag != 0).any()):
+                return None
+            between = between.real
+        between = between.contiguous()
+    return Flat(order, maps, C.pairs, between, F.centered, C.ishape)
+
+
+class Flat:
+    """What ``_flat`` found: the coil maps with the places in front of the
+    image's plane, read where they lie, and what is alike at every place."""
+
+    def __init__(self, order, maps, pairs, between, centred, shape) -> None:
+        self.order, self.maps, self.pairs = order, maps, pairs
+        self.between, self.centred, self.shape = between, centred, shape
+        self.image = tuple(shape[a] for a in order)
+        self.lead = len(shape) - 3
+        self.coils, self.count = maps.shape[0], self.image[1] if self.lead else 1
+
+    def normal(self, scattered: bool = False, phase: torch.Tensor | None = None):
+        """The operator on the image in this order.  ``phase``: of the image,
+        one volume for all coefficients; it goes into the copy of the maps."""
+        maps = self.maps
         if phase is not None:
-            phase = phase.reshape(C.ishape[lead:]).permute(axis, *kept)
-            maps = _times(maps, phase, C.pairs)
-        D = _Placed(maps if scattered else maps.contiguous(), image, C.pairs)
-        if lead:
-            K = Mix(weights[0][1], full, axis=2, packed=True)
-        else:
-            w = None
-            for _, each, adjoint in weights:
-                each = each.float() if each.dtype == torch.bfloat16 else each
-                each = each.conj() if adjoint else each
-                w = each if w is None else w * each
-            if w.is_complex():
-                if bool((w.imag != 0).any()):
-                    return None
-                w = w.real
-            K = Diagonal(w.contiguous(), full)
-        made = D.H @ flat.H @ K @ flat @ D
+            axis, *kept = (a - self.lead for a in self.order if a >= self.lead)
+            phase = phase.reshape(self.shape[self.lead :]).permute(axis, *kept)
+            maps = _times(maps, phase, self.pairs)
+        made = self.around(maps if scattered else maps.contiguous(), self.between)
         made._in_lines = True  # only these kernels join the solver's passes
         return made
 
-    return order, (C.oshape[0], C.ishape[0] if lead else 1), make
+    def around(self, maps: torch.Tensor, between: torch.Tensor) -> LinearOperator:
+        """The operator on as many places as ``maps`` has."""
+        image = (maps.shape[1], *self.image[1:])
+        full = (self.coils, *image)
+        flat = FFT(full, axes=(-2, -1), centred=self.centred)
+        D = _Placed(maps, image, self.pairs)
+        if self.lead:
+            K = Mix(between, full, axis=2, packed=True)
+        else:
+            K = Diagonal(between, full)
+        return D.H @ flat.H @ K @ flat @ D
 
 
 def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool) -> torch.Tensor:

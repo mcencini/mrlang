@@ -690,7 +690,28 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    T1 case, 51 images, 3 coils, 4 cores: 247 ms against 310 to 350.  A choice
    between the two ways for every value, inside the load, had taken all of the
    gain: the loops no longer vectorized.
-9. Next: networks as pieces, stacks, blocks of unrolled networks.
+9. **A solve taken apart** (`_places.py`).  Where the pattern is alike along the
+   readout and no prior looks across it, FISTA, conjugate gradients and ADMM run
+   all their iterations on a few places before the next ones: one operator, whose
+   maps are filled again for every part.  The solver's vectors, the maps in the
+   solve's order and the operator's working memory are those of a few places.
+   Rule 4 did this inside FISTA's passes; its vectors were still of the whole
+   volume, and conjugate gradients, whose scalars need every place, could not
+   take part.  Now each part has scalars of its own, and its residual functional
+   is at most that of the whole after as many iterations.  `MRLANG_PLACES`: 0
+   off, 1 on a card too (off there until timed), more: so many at a time.
+10. Next: the same for items (slices, frames) and for coil kernels, networks as
+   pieces, blocks of unrolled networks.
+
+30 products, 4 cores, two runs each; a wavelet or differences in the plane:
+
+| solve | whole: s, MiB | 16 places at a time |
+|---|---|---|
+| CG, 256^3, 4 coils | 3.4 and 3.4, 516 | 2.6 and 2.6, 196 |
+| CG, 128^3, rank 4, 8 coils | 3.8 and 5.1, 407 to 987 | 3.8 and 4.0, 215 to 278 |
+| FISTA, wavelets, 256^3, 4 coils | 5.1 and 5.1, 404 | 5.0 and 5.4, 184 to 232 |
+| FISTA, wavelets, 128^3, rank 4, 8 coils | 5.4 and 5.5, 369 | 4.9 and 5.1, 205 to 212 |
+| ADMM, total variation, 192^3, 8 coils | 2.6, 327 | 2.2, 131 |
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|

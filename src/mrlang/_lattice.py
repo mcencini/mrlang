@@ -457,8 +457,16 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     return op._kept[key] or op
 
 
+def _together(factors: list, device, copy: bool = False) -> list:
+    """The factors on ``device``.  Moved in one go: a table that two of them
+    share stays one argument of the kernel, else its form is another."""
+    return _Compose(factors).to(device, copy=copy)._factors()
+
+
 def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
     factors = op._factors()
+    if any(getattr(f, "_native", False) for f in factors):
+        return None  # runs in steps: each kernel among them is asked again
     for found in (*_normals(factors), *_products(factors)):
         i, j, patterns, F, turned = found
         short = short_of(patterns, F)
@@ -469,7 +477,7 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
         plain = patterns[0].op if isinstance(patterns[0], _Adjoint) else patterns[0]
         there = plain.weights.device
         if there.type != "cpu":
-            some = [f.to(there) for f in some]
+            some = _together(some, there)
         if turned:
             some = [f.H for f in reversed(some)]
         made = _Compose([*factors[:i], *some, *factors[j:]])
