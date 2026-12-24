@@ -828,12 +828,12 @@ def _row(phase: torch.Tensor, image) -> torch.Tensor:
     """The matrix ``(1, sets, ...)`` that adds ``image[0]`` sets up under
     ``phase``.  Phases that are the same for every line (segments along the
     readout) are kept for one line, not for the volume."""
+    sets = image[0]
     phase = phase.reshape(*(1,) * (len(image) - phase.dim()), *phase.shape)
-    while phase.dim() > 2 and phase.shape[1] == 1:
-        phase = phase.squeeze(1)
-    phase = torch.broadcast_to(
-        phase, (image[0], *image[len(image) - phase.dim() + 1 :])
-    )
+    if phase[0].numel() == phase.shape[-1]:
+        phase = phase.reshape(phase.shape[0], -1).expand(sets, image[-1])
+    else:
+        phase = torch.broadcast_to(phase, tuple(image))
     return phase.to(torch.complex64).unsqueeze(0).contiguous()
 
 
