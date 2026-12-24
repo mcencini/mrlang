@@ -52,8 +52,12 @@ def close(pair, within=1e-6):
         assert rel(b, a) < within
 
 
-# The second and third have an axis whose length the kernels leave to the runtime.
-@pytest.mark.parametrize("shape", [SHAPE, (6, 9, 10), (6, 12, 7)], ids=str)
+# The second and third have an axis whose length the kernels leave to the runtime,
+# the others odd factors: 31, 11 with 9 and 13, 17 (by a table) and 3 x 9.
+SHAPES = [SHAPE, (6, 9, 10), (6, 12, 7), (6, 4, 62), (22, 18, 26), (2, 54, 34)]
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=str)
 def test_a_volume_moved(shape, both):
     turns, shifts = poses()
 
@@ -113,7 +117,7 @@ def test_lines_of_shots(kind, room, kernels, both, monkeypatch):
         def least(self, t, way):
             (nz, ny, nx), made = self.grid, self.kernels
             rows = t["residue"].numel()
-            maps = 0 if made[0] is None else ny + made[0].shape[2]
+            maps = 0 if made[0] is None else made[0].shape[2]
             if way != _rigid.NORMAL:
                 return (nz * rows + maps) * nx
             sets = t["group"][1:] - t["group"][:-1]

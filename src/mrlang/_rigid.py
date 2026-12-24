@@ -639,8 +639,8 @@ class _ShotLines(LinearOperator):
         """What a card's kernels hold between them: half a volume, or what one
         coil takes at least."""
         nz, ny, nx = self.grid
-        # Where the maps are kernels, those of a coil's partition being read.
-        maps = 0 if self.kernels[0] is None else ny + self.kernels[0].shape[2]
+        # Where the maps are kernels, their lines on x of a coil's partition.
+        maps = 0 if self.kernels[0] is None else self.kernels[0].shape[2]
         if way == NORMAL:
             sets = t["group"][1:] - t["group"][:-1]
             least = int(sets.max()) * (ny + t["residue"].numel() + maps) * nx
