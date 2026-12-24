@@ -21,7 +21,8 @@ The gradient of a linear solve is that of its steps in PyTorch, and that of the 
 in mrlang: the two agree where ``cg`` is enough (``save=`` keeps the gradients, and
 ``like=`` compares with a file).  ``card=8G`` leaves that much of a card;
 ``blame=1`` prints what is on it where that is too little; ``maps=24`` keeps the coil
-maps as k-space kernels of that size (mrlang alone).  One variant a process; memory as in ``bench_iteration.py``, above what is held before the step.
+maps as k-space kernels of that size (mrlang alone).  One variant a process;
+memory as in ``bench_iteration.py``, above what is held before the step.
 """
 
 import sys
