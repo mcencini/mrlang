@@ -401,7 +401,12 @@ def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = Fa
         done[id(v)] = v, new  # kept, so that its id is not used again
         return new
 
-    new = move(op)
+    try:
+        new = move(op)
+    finally:
+        # ``move`` refers to itself, a cycle that would keep the old arrays until
+        # Python's garbage collector runs.
+        done.clear()
     return new if changed else op
 
 

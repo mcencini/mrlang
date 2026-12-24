@@ -4,8 +4,10 @@ their fixed points against the converged solvers."""
 
 import copy
 import dataclasses
+import gc
 import pickle
 import types
+import weakref
 
 import card_on_host
 import mrlang as mr
@@ -110,7 +112,9 @@ def test_a_step_in_cpp_is_the_step_in_pytorch(name, learned, device):
         for a, c in zip(got, want, strict=True):
             assert (a is None) == (c is None)
             if a is not None and float(c.abs().max()) > 0:
-                assert rel(a, c) < 2e-5
+                # The gradient of one number is a sum that can cancel: the data
+                # moved by its rounding changes one here by 1.2e-5.
+                assert rel(a, c) < (2e-5 if c.dim() else 1e-4)
             elif a is not None:
                 assert not a.any()
 
@@ -151,6 +155,64 @@ def test_what_a_step_keeps_for_its_gradient():
     assert kept(mr.ADMMBlock(P.L1(0.1))) <= 1
     assert kept(mr.ADMMBlock(P.TotalVariation((-2, -1), 0.1))) <= 2
     assert kept(mr.ISTBlock(P.L2(0.1))) == 0
+
+
+class Halved(torch.autograd.Function):
+    """A network's place in a step, that keeps nothing itself."""
+
+    @staticmethod
+    def forward(ctx, v):
+        return 0.5 * v
+
+    @staticmethod
+    def backward(ctx, grad):
+        return 0.5 * grad
+
+
+@pytest.mark.parametrize("last", [True, False])
+@pytest.mark.parametrize(
+    "learned, rho, images",
+    [
+        ("", 0.4, 0),
+        ("rho", 0.4, 1),
+        ("alpha", 0.4, 1),
+        ("rho alpha", 0.4, 2),
+        ("rho alpha", [0.4, 0.5, 0.7, 0.6], None),
+    ],
+)
+def test_a_learned_scalar_of_admm_keeps_one_array(learned, rho, images, last):
+    A, b = problem("cpu", (16, 12))
+    network = types.SimpleNamespace(
+        prox=lambda v, step: Halved.apply(v), transform=lambda shape: None
+    )
+
+    def solve(native, iterations=4):
+        block = mr.ADMMBlock(network, rho=rho, alpha=1.5, cg_iters=30, cg_tol=1e-7)
+        block.native = native
+        for name in learned.split():
+            getattr(block, name).requires_grad_()
+        image = b.clone().requires_grad_()
+        state, kept = block.start(A.N, image), {}
+
+        def keep(t):
+            kept[t.untyped_storage().data_ptr()] = t
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
+            for _ in range(iterations):
+                state = block(state, A.N)
+        kept = sum(t.shape == b.shape for t in kept.values())
+        # With the image alone, the last step has a gradient for one output only.
+        out = state.x if last else state.x + 0.3 * state.z[0] - 0.2 * state.u[0]
+        out.abs().square().sum().backward()
+        scalars = [getattr(block, name).grad for name in learned.split()]
+        return kept, [image.grad, *scalars]
+
+    kept, grads = solve(True)
+    if images is not None:
+        assert kept - solve(True, 2)[0] == 2 * images
+    for g, w in zip(grads, solve(False)[1], strict=True):
+        assert rel(g, w) < 2e-4
 
 
 def test_the_operations_of_a_step():
@@ -434,6 +496,29 @@ def test_pridu_solves_what_admm_does():
     assert rel(mr.pridu(A.N, b, order, iters=600, ratio=0.3, x0=want), want) < 1e-4
     zero = torch.zeros_like(b)
     assert not mr.pridu(A.N, zero, priors).any()
+
+
+@pytest.mark.parametrize("name", ["ist", "fista", "admm", "pridu"])
+def test_a_step_leaves_nothing_to_the_garbage_collector(name):
+    """What a step made is gone with its state, though a cycle would keep it."""
+    A, b = problem("cpu", (16, 12))
+    block = blocks(A, False, "cpu")[name]()
+    state = block(block.start(A.N, b.clone().requires_grad_()), A.N)
+    maps = weakref.ref(b := torch.ones(4, dtype=torch.complex64))
+    gc.collect()
+    gc.disable()
+    try:
+        moved = mr.Diagonal(b).to("cpu", copy=True)
+        del b
+        assert maps() is None and moved is not None
+        made = block(state, A.N)
+        gone = [weakref.ref(v) for v in vars(made).values() if torch.is_tensor(v)]
+        kept = [weakref.ref(v) for v in vars(state).values() if torch.is_tensor(v)]
+        del made
+        alive = [r() for r in gone if r() is not None]
+        assert all(any(v is k() for k in kept) for v in alive)
+    finally:
+        gc.enable()
 
 
 # --- a card's version -----------------------------------------------------------------

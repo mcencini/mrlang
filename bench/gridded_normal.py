@@ -44,6 +44,7 @@ B.n = int(given.get("n", 256))
 cuda = device == "cuda"
 if cuda:
     torch.zeros(1, device=device)
+    ballast = torch.empty(0, dtype=torch.uint8)
     if "card" in given:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
         ballast = torch.empty(left, dtype=torch.uint8, device=device)
@@ -89,6 +90,30 @@ def gridded(data, maps, basis):
     finally:
         linop.CartesianSense = make
     return A, y, table
+
+
+def said():
+    """Who holds the card, for when it is full."""
+    from mrlang import _runtime
+
+    lib = _runtime.runtime("cuda")
+    held = {
+        "taken": empty - torch.cuda.mem_get_info()[0],
+        "PyTorch, in use": torch.cuda.memory_allocated() - ballast.numel(),
+        "PyTorch, idle": torch.cuda.memory_reserved() - torch.cuda.memory_allocated(),
+        "transforms' work area": lib.mrlang_cuda_fft_held_bytes(),
+        "kernels' temporaries": lib.mrlang_cuda_cached_bytes(),
+    }
+    text = ", ".join(f"{k} {v / 2**20:.0f} MiB" for k, v in held.items())
+    # PyTorch hands back whole segments only: one with a tensor in it stays.
+    for seg in torch.cuda.memory_snapshot():
+        idle = seg["total_size"] - seg["allocated_size"]
+        if idle >= 2**24:
+            text += f"\n  segment of {seg['total_size'] / 2**20:.0f} MiB, "
+            text += f"{seg['allocated_size'] / 2**20:.0f} in use:"
+            for block in seg["blocks"]:
+                text += f" {block['size'] / 2**20:.0f} {block['state']},"
+    return text
 
 
 def main():
@@ -146,7 +171,12 @@ def main():
         if who == "mrlang":
             b = A.H(y)
             N = A.N
-            N(b)
+            try:
+                N(b)
+            except RuntimeError:
+                if cuda:
+                    print(f"  {said()}\n{N.plan(device)}", flush=True)
+                raise
         else:
             b = A.adjoint(y).to(device)
             N = A.gram()
