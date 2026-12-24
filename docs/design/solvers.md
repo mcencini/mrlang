@@ -77,10 +77,13 @@ The tape collects them, and C++ runs them as one list (`runtime/layers.h`):
 `block.operations(state, A.N)` lists what a step does without doing it:
 
 ```
-%2 = operator Gradient.H((2, 16, 12) -> (16, 12))(%1)
-x' = solve LinearSolve(...)(b, 0.5 %2, 0.5 z[1], -0.5 z[1], x)
-%3 = operator Gradient((16, 12) -> (2, 16, 12))(x')
-z[0]', u[0]' = prox TotalVariation(...)(1.6 %3, -0.6 z[0], u[0])
+%1 = prox TotalVariation(...)(w[0])
+%2 = combine(2 %1, -1 w[0])
+%3 = operator Gradient.H((2, 24, 24) -> (24, 24))(%2)
+x', %4 = solve LinearSolve(...)(e, 0.5 %3, x, e, b)
+e' = combine(%4, -0.5 %3)
+%5 = operator Gradient((24, 24) -> (2, 24, 24))(x')
+w[0]' = combine(1.6 %5, -1.6 %1, w[0])
 ```
 
 Eight steps at 64^3 with 4 coils on the CPU, 4 threads (`bench/layers.py`; `A.N`
@@ -197,6 +200,12 @@ array. In 3-D that is 8 images (x, b, the residual, two for the linear solve, th
 for `w`) where it was 12. It also needs no kernel for the image's shape.
 Wavelets, low rank, networks and runs that compute residuals keep `z` and `u`.
 
+`mr.ADMMBlock` hands on `w` too, for every prior whose proximal step C++ knows, and
+its step begins with that proximal step instead of ending with it. The backward pass
+then has one array a prior between steps as well. The state says which prior and `rho`
+made each `w`, so the next step may be another block, with a weight and a `rho` of its
+own; `e = b - (N + rho G^H G) x` is brought to the new `rho` with one `G^H G`.
+
 The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` at a
 point `p`, in the same form. Forward and backward through total variation at 96^3
 with 8 coils the peak fell from 204 to 151 MiB.
@@ -245,7 +254,13 @@ by itself. Eight steps on four CPU cores, 96^3 with 4 coils, 5 linear steps each
 | total generalized variation | 1320 ms, 397 MiB | 2667 ms, 917 MiB |
 | the same, every operation in PyTorch | 5344 ms, 519 MiB | 19046 ms, 1335 MiB |
 
-A step keeps the split for its gradient, nine images in 3-D against three.
+A step keeps the split for its gradient, nine images in 3-D against three. With `w`
+alone between steps, and the terms `K (q, p)` of the backward pass added up as an image
+and a field and formed only where they are read (`joint` in `_tape.py`), a backward
+step works on 56 images where it had 92 (the nine kept and the gradients given and
+returned included), and that training step takes 2300 to 2400 ms and 546 to 633 MiB
+(before, on the same day, 2533 to 2743 ms and 890 to 937 MiB). The A40 numbers below
+are from before that change.
 
 On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free the
 3-D solves take the same time:
