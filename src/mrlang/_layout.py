@@ -211,6 +211,9 @@ def _flat(normal: LinearOperator):
     pattern or a matrix across coefficients, is alike along one axis, as a
     ``Flat``; None where it is not one.  The transform may be zero-filled along
     the other axes, and leave out the first: a stack of stars."""
+    found = normal.__dict__.get("_apart")
+    if found is not None:  # made in this form (_encodings._stacked)
+        return found
     factors = normal._factors()
     if len(factors) < 5:
         return None

@@ -117,6 +117,7 @@ _DERIVED = (
     "_written",
     "_pair",
     "_make_normal",
+    "_apart",
     "_with_kernels",
 )
 
