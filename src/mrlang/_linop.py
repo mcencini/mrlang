@@ -1267,7 +1267,7 @@ def _through(left: LinearOperator, right: LinearOperator) -> bool:
 
 
 def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:
-    """The estimates that came with a normal operator (``_cost.py``) stay
+    """The estimates that came with a normal operator (``_schedules.py``) stay
     with what it becomes once coil maps are inside it."""
     costs = getattr(sets, "_costs", None)
     if costs is not None and getattr(inner, "_costs", None) is None:

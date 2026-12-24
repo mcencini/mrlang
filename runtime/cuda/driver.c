@@ -154,6 +154,7 @@ static void (*on_shortage)(void);
 void mrlang_cuda_on_shortage(void (*give_back)(void)) { on_shortage = give_back; }
 
 void mrlang_cuda_release_cache(void);
+void mrlang_cuda_fft_release_idle(void);
 
 /* Memory from the driver.  What is idle in our own cache or in PyTorch's was
  * counted as free by whoever planned this, so both go back to the driver
@@ -164,6 +165,7 @@ static CUresult device_memory(CUdeviceptr *ptr, uint64_t size) {
   if (!rc)
     return rc;
   mrlang_cuda_release_cache();
+  mrlang_cuda_fft_release_idle();
   if (on_shortage)
     on_shortage();
   return cu_MemAlloc(ptr, size);

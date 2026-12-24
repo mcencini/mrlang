@@ -613,8 +613,10 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     if input_on_host:
         staged += 8 * math.prod(split.core[0].ishape[1:]) * buffers
     # A fused slab kernel keeps one temporary; two arrays are live between
-    # the steps of one that is not fused.  Two is the safe count.
-    each = 2 * per + staged
+    # the steps of one that is not fused.  Two is the safe count.  On a card
+    # cuFFT works in an area as large as what it transforms.
+    area = device.type == "cuda" and any(map(_transforms, split.core))
+    each = (3 if area else 2) * per + staged
     # Maps a slab inflates from k-space kernels (CoilKernels).
     made = {}
     for f in split.core:
@@ -662,6 +664,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         why = "a smaller working set is faster than the whole operator"
     else:
         slab = max(1, min(split.count, budget // max(each, 1)))
+        if device.type == "cuda":  # nor larger than where there is room
+            slab = max(1, min(slab, SLAB_TARGET // per))
         why = (
             "the largest slab within the budget"
             if each <= budget
@@ -696,12 +700,20 @@ def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the generated line kernel of a zero-filled convolution keeps
     between its passes, whatever the number of entries: the volume after
     the pass along the first axis and, in 3-D, a quarter of the one after
-    the second (lines.cuh, ``slabs()``), as ``_cost.shared`` counts them.
+    the second (lines.cuh, ``slabs()``), as ``_cost.between`` counts them.
     On the CPU the inner axes go a plane at a time, one a thread
     (``pass_planes``)."""
+    if not split.zero_filled:
+        from ._counts import callback_volumes
+
+        return callback_volumes(_product(split.core))
     ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
     fill = next(f for f in ops if getattr(f, "corner", False))
     small, big = fill.ishape, fill.oshape
+    if device.type == "cuda":
+        from ._cost import between
+
+        return between(small[1:], big[1:])
     ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
     lead = math.prod(big[1 : len(big) - ndim])
     n, long = small[len(small) - ndim :], big[len(big) - ndim :]
@@ -710,26 +722,27 @@ def _line_volumes(split: Split, device: torch.device) -> int:
         # zero-filled, and the passes run in place in one volume.
         return 8 * math.prod(big[1:])
     held = long[0] * math.prod(n[1:])
-    if device.type == "cpu":
-        threads, held_each = torch.get_num_threads(), held
-        held += threads * math.prod(long[1:])
-        if ndim == len(n) == 2:
-            # Each thread has whole images, and a sum of its own, while
-            # they fit its cache (lines.cuh, ``planes_apart``).
-            if 8 * lead * held_each <= _OWN:
-                held += (threads - 1) * (held_each + math.prod(n))
-    elif ndim == 3:
-        held += long[0] * long[1] * n[2] // 4
+    threads, held_each = torch.get_num_threads(), held
+    held += threads * math.prod(long[1:])
+    if ndim == len(n) == 2:
+        # Each thread has whole images, and a sum of its own, while they fit
+        # its cache (lines.cuh, ``planes_apart``).
+        if 8 * lead * held_each <= _OWN:
+            held += (threads - 1) * (held_each + math.prod(n))
     return 8 * lead * held
 
 
 def _walks(split: Split, device, host, input_on_host: bool) -> bool:
     """Whether the split's core runs here as one generated line kernel,
     which loops over the entries itself with one entry's volumes."""
-    if host or input_on_host or not split.zero_filled:
+    if host or input_on_host:
         return False
     from . import _runtime
 
+    if device.type == "cuda" and not split.zero_filled:
+        return _inside(split, device)
+    if not split.zero_filled:
+        return False
     if device.type == "cuda":
         return _runtime.lines() is not None
     if device.type != "cpu" or _runtime.cpu_lines() is None:
@@ -739,6 +752,30 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
         op = _product(split.core)
         split.cache["panels"] = _runtime.line_kernel(op, device)
     return split.cache["panels"]
+
+
+def _inside(split: Split, device: torch.device) -> bool:
+    """Whether the core runs inside the library's transform
+    (runtime/cuda/lines/callbacks.cuh), one coil and coefficient at a time
+    in one volume."""
+    from . import _runtime
+
+    if _runtime.callback_lines() is None or not any(map(_transforms, split.core)):
+        return False
+    # Maps kept as k-space kernels are made a coil at a time: slabs of one.
+    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    if any(
+        getattr(f, "_native", False) or hasattr(f, "_inflated_bytes") for f in plain
+    ):
+        return False
+    if ("inside", device) not in split.cache:
+        from ._apply import _step
+
+        op = _product(split.core)
+        split.cache["inside", device] = False  # what is asked while a trial runs
+        step = _step(op, device, torch.complex64)
+        split.cache["inside", device] = getattr(step and step.fn, "inside", False)
+    return split.cache["inside", device]
 
 
 def _mib(n: int) -> str:

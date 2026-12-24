@@ -286,7 +286,7 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     assert J is None  # some images at a time
     assert (normal.fused is not None) == fused  # all of them in one kernel
     # The doubled grid of a card's transforms goes one image after the other.
-    alone = together == 1 or (device == "cuda" and not fused)
+    alone = together == 1 or device == "cuda"
     assert [n for _, n, _, _ in problem.framed.groups()] == (
         [1] * 16 if alone else [5, 5, 5, 1]
     )

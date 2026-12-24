@@ -288,6 +288,29 @@ operator to 2e-7. Not yet: a packed matrix in the middle (subspace keeps
 the sets), three passes instead of five, other platforms' libraries
 (built by the packaging jobs).
 
+## Inside the library's transform
+
+A transform at the image's own size is cuFFT's best case, and the generated
+line kernels do not beat it there (A40, 192^3, 8 coils: 23.8 ms against 20.2
+for cuFFT between loops of ours). What cuFFT leaves on the table are the
+loops around it, each of which reads and writes whole volumes. bartorch
+puts them into cuFFT's first read and last write as callbacks compiled ahead
+of time to LTO-IR (`src/csrc/ops/fft_callbacks_lto.cu`, `grid.cuh`), and the
+A40 showed the price of not having them: the normal of gridded samples at
+256^3, 6 coils, rank 4 took 174 ms and 8039 MiB here, 112 ms and 5790 MiB
+there.
+
+So the emitter writes for such a product, beside its line kernel, what the
+callbacks have to know (`Calls` in the generated unit), and
+`runtime/cuda/lines/callbacks.cuh` is bartorch's scheme over any load,
+middle and store: spectra gathered at the places that were sampled, the
+matrix applied there, one volume for all coils and coefficients. Images
+side by side (frames, or the lines of an axis the pattern does not vary
+along) are one batch of transforms. `tools/build_lines.py --callbacks` builds
+178 forms, 5.6 MiB. The host runs the same callbacks around its own
+transform, which is how they are tested. Speeds on a card: to be measured;
+the formula says 115 ms for the case above.
+
 ## Thresholds that should be a cost model
 
 Each of these is a constant set from one or two measurements, most on the
@@ -296,9 +319,8 @@ RTX 4060 or on a 4-core cloud CPU:
 | Choice | Constant today |
 | --- | --- |
 | whole or in slabs; slab size | `_stream.WHOLE_UP_TO` 32 MiB, `SLAB_TARGET` 16 MiB |
-| doubled grid or frequency sets | `NUFFT._by_sets`: card and 1-D or 2-D and a tenth of the budget |
-| pairs, octet | function fits a quarter or half of the budget; fixed lengths |
-| line kernels or library transforms | none any more: `_choices.kernel_of`; `MRLANG_LINES=1` or `0` by hand |
+| doubled grid, frequency sets, pairs, octet, the generated kernel whole or in units | none any more: `_schedules.py` (seconds and bytes of each; speeds on a card provisional until fitted) |
+| line kernels, library transforms, or callbacks inside those | none any more: `_choices.kernel_of`; `MRLANG_LINES=1`, `0` or `callbacks` by hand |
 | segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
 | items in one coil loop | none any more in 2-D: `_choices.together`; volumes one by one |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
@@ -831,7 +853,7 @@ memory of the whole card for both. The target is 1.
 What makes 1 reachable is that a unit's crossing hides behind the work on
 the unit before it: two slots, the next unit on a second stream, all coils
 applied to a unit once it is there (`_Crossing`, bartorch's `fetch_coset`).
-The cost model has the term (`_cost.hidden`, `_cost.smallest_hidden`): a
+The cost model has the term (`_schedules.crossed`): a
 unit's bytes over the host-to-card bandwidth against the compute time of a
 unit; the smallest unit whose crossing is hidden is taken. Both divide by
 the number of units alike, so what decides is the function's size against
