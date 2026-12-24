@@ -4156,3 +4156,34 @@ def test_every_encoding_takes_maps_in_half_precision(kind, spatial):
     k = E(x)
     assert (k - half(x)).norm() < 1e-2 * k.norm()
     assert (E.H(k) - half.H(k)).norm() < 1e-2 * E.H(k).norm()
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_the_function_of_gridded_samples_is_summed_where_they_lie(real, monkeypatch):
+    """Through the compiled scatter and without it, with padding, the first
+    place of the grid sampled, and the positions given back."""
+    from mrlang import _runtime
+
+    g = torch.Generator().manual_seed(5)
+    spatial, frames = (12, 10, 8), 9
+    pos = torch.stack([torch.randint(0, n, (frames, 40), generator=g) for n in spatial])
+    pos = pos.movedim(0, -1)
+    pos[:, -3:], pos[:, 0] = -1, 0
+    B = torch.randn(3, frames, generator=g).to(torch.complex64)
+    if not real:
+        B = B * torch.exp(1j * torch.randn(3, frames, generator=g))
+    w = torch.rand(frames, 40, generator=g)
+
+    def make():
+        shape = (2, 3, *spatial)
+        return mr.Sampled(pos, shape, ndim=3, weights=w, basis=B)
+
+    A = make()
+    assert torch.equal(A.positions, pos)
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    want = A.H(A(x))
+    torch.testing.assert_close(A.N(x), want)
+    monkeypatch.setattr(_runtime, "sampled_library", lambda kind: None)
+    plain = make()
+    torch.testing.assert_close(plain.H(plain(x)), want)
+    torch.testing.assert_close(plain.N(x), want)
