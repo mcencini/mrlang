@@ -4,11 +4,14 @@ them (``src/mrlang/_choices.py``) is fitted to and checked against.
     python tests/bench_choices.py --seed 1 --count 12 --out timings.jsonl
 
 As Halide trains its cost model on random programs (Adams et al. 2019,
-src/autoschedulers/adams2019), so that nothing is tuned to a handful of
-favourite cases.  Every way runs in a process of its own, so that the peak
-memory is its own, and one line is written for each: the encoding, its sizes,
-the way, the median time and the peak.  ``--split held`` marks lines that are
-never fitted, only predicted.
+src/autoschedulers/adams2019), so that nothing is tuned to a handful of favourite
+cases. Every way runs in a process of its own, so that the peak memory is its own,
+and one line is written for each: the encoding, its sizes, the way, the median time
+and the peak. ``--schedules`` draws samples off the grid only and runs every
+schedule of their normal operator, with whatever kernels a user gets: the frequency
+sets, the doubled grid, bartorch's pairs and octet, the generated kernels whole and
+in 2, 4 or 8 units. ``--split held`` marks lines that are never fitted, only
+predicted.
 """
 
 import argparse
@@ -38,19 +41,50 @@ WAYS = {
         "lines": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "0"},
         "lines-dx": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "1"},
         "plain-each": {"MRLANG_LINES": "0"},
+        **{k: {} for k in ("sets", "grid", "pairs", "octet", "units", "default")},
     },
     "cpu": {
         "plain": {"MRLANG_LINES_CPU": "0"},
         "lines": {},
         "plain-each": {"MRLANG_LINES_CPU": "0"},
+        **{k: {} for k in ("sets", "grid", "pairs", "octet", "units", "default")},
     },
 }
 
 
-def drawn(rng: random.Random, device: str) -> dict:
+def drawn_off_the_grid(rng: random.Random, device: str) -> dict:
+    """Samples off the grid: images and volumes alike, cubes among them (the
+    pair kernels take nothing else)."""
+    largest = 256**3 if device == "cuda" else 96**3
+    rank = rng.choice((1, 1, 2, 4, 4, 6))
+    kind = rng.choice(("flat", "cube", "box"))
+    while True:
+        if kind == "flat":
+            shape = [rng.choice((128, 192, 256, 320, 384, 512)) for _ in range(2)]
+        elif kind == "cube":
+            shape = [rng.choice((64, 96, 128, 192, 256))] * 3
+        else:
+            shape = [rng.choice((64, 96, 128, 160, 192, 224, 256)) for _ in range(3)]
+        coils = rng.choice((1, 2, 4, 8, 16, 32))
+        volume = math.prod(shape)
+        if volume <= largest and volume * rank * coils <= 12 * largest:
+            break
+    out = {"case": "radial" if rank == 1 else "radial-subspace"}
+    out |= {"shape": shape, "coils": coils}
+    return out if rank == 1 else out | {"rank": rank}
+
+
+def schedules(spec: dict) -> list[dict]:
+    d = len(spec["shape"])
+    names = ("sets", "grid", *(("pairs", "octet") if d == 3 else ()), "default")
+    units = [{"variant": "units", "splits": s} for s in range(d + 1)]
+    return [*({"variant": n} for n in names), *units]
+
+
+def drawn(rng: random.Random, device: str, cases=CASES) -> dict:
     """An encoding at random, not larger than the card or a patience allows."""
     card = device == "cuda"
-    case = rng.choice(CASES)
+    case = rng.choice(cases)
     lengths = [64, 96, 128, 144, 160, 192, 224, 256, 320, 384]
     flat = case == "cine" or (case.startswith("radial") and rng.random() < 0.3)
     largest = 256**3 if card else 128**3
@@ -151,7 +185,9 @@ def timed(spec: dict, device: str) -> dict:
             k = torch.cat([z, plane], -1).reshape(-1, readout, 3)
         more = {}
         if case != "stack":
-            more["toeplitz"] = "lines"
+            how = spec["variant"]
+            named = how in ("sets", "grid", "pairs", "octet")
+            more["toeplitz"] = how if named else how == "default" or "lines"
         if case == "radial-subspace":
             k = k[: spokes // frames * frames].reshape(frames, -1, readout, d)
             more["basis"], shape = basis, (rank, *n)
@@ -159,6 +195,9 @@ def timed(spec: dict, device: str) -> dict:
     for f in E._factors():
         if spec.get("splits") and isinstance(f, mr.NUFFT):
             f._splits = spec["splits"]  # units, one at a time on the card
+    if spec.get("budget_MiB"):
+        budget = mr.memory(budget=spec["budget_MiB"] << 20)
+        budget.__enter__()
     N, x = E.N, rnd(*shape)
     del E
     was = dict(_runtime.LINE_CALLS)
@@ -193,6 +232,10 @@ def timed(spec: dict, device: str) -> dict:
         "peak_MiB": round(peak),
         "calls": calls,
     }
+    if spec["variant"] == "default":
+        out["took"] = next(
+            (v.strip() for v in N.plan().split("\n") if "normal:" in v), "sets"
+        )
     if long:
         out["long"] = list(max(long, key=math.prod))
     return out
@@ -206,6 +249,9 @@ def main() -> None:
     parser.add_argument("--name", default=None, help="what to call the machine")
     parser.add_argument("--split", default="fit", choices=("fit", "held"))
     parser.add_argument("--out", type=pathlib.Path, default=None)
+    parser.add_argument("--cases", default=",".join(CASES))
+    parser.add_argument("--schedules", action="store_true")
+    parser.add_argument("--budget", type=int, default=0, help="MiB, for --schedules")
     parser.add_argument("--child", default=None)
     args = parser.parse_args()
     if args.child:
@@ -213,8 +259,13 @@ def main() -> None:
         return
     rng = random.Random(args.seed)
     for i in range(args.count):
-        spec = drawn(rng, args.device)
-        for way in ways(spec, args.device):
+        if args.schedules:
+            spec = drawn_off_the_grid(rng, args.device)
+        else:
+            spec = drawn(rng, args.device, args.cases.split(","))
+        if args.budget:
+            spec["budget_MiB"] = args.budget
+        for way in schedules(spec) if args.schedules else ways(spec, args.device):
             one = {**spec, **way}
             env = {**os.environ, **WAYS[args.device][way["variant"]]}
             command = [sys.executable, __file__, "--device", args.device]

@@ -27,7 +27,10 @@ int cuModuleLoadData(void **m, const void *i) {
   modules[loaded].card = card; *m = &modules[loaded++]; return 0; }
 int cuModuleGetFunction(void **f, void *m, const char *n) { *f = m; return 0; }
 int cuLaunchKernel(struct module *f) { return f->card == card ? 0 : 400; }
-int cuMemAlloc_v2(void **p, size_t n) { last = *p = malloc(1); memory++; return 0; }
+int limit = 1000;  /* blocks the card has room for */
+int cuMemAlloc_v2(void **p, size_t n) {
+  if (memory >= limit) return 2;
+  last = *p = malloc(1); memory++; return 0; }
 int cuMemFree_v2(void *p) { free(p); memory--; return 0; }
 int cuCtxSynchronize(void) { waits++; return 0; }
 int cuGetErrorString(int c, const char **s) { *s = "stand-in"; return 0; }
@@ -96,6 +99,35 @@ assert ctypes.c_int.in_dll(driver, "memory").value == 0
 fft(8)  # the plan is still there and takes an area of its own size
 assert made() == 100 and rt.mrlang_cuda_fft_held_bytes() == 800
 assert ctypes.c_int.in_dll(cufft, "dead_used").value == 0
+
+# A full card: idle blocks go back first, then the host is asked for its own.
+rt.mrlang_cuda_clear_error()
+memory, limit = (ctypes.c_int.in_dll(driver, n) for n in ("memory", "limit"))
+before, asked = memory.value, []
+first = rt.mgpuMemAlloc(64, None, 0)
+rt.mgpuMemFree(first, None)
+limit.value = memory.value
+second = rt.mgpuMemAlloc(128, None, 0)
+assert second and memory.value == before + 1
+assert rt.mgpuMemAlloc(256, None, 0) is None
+assert b"cuMemAlloc" in rt.mrlang_cuda_last_error()
+rt.mrlang_cuda_clear_error()
+
+
+@ctypes.CFUNCTYPE(None)
+def give_back():
+    asked.append(1)
+    limit.value += 1
+
+
+rt.mrlang_cuda_on_shortage(give_back)
+third = rt.mgpuMemAlloc(256, None, 0)
+assert third and asked == [1] and rt.mrlang_cuda_last_error() == b""
+rt.mgpuMemFree(second, None)
+rt.mgpuMemFree(third, None)
+rt.mrlang_cuda_release_cache()
+assert memory.value == before
+limit.value = 1000
 
 # Two cards in one process: each its own modules, blocks and plans.
 rt.mgpuModuleLoadJIT.restype = rt.mgpuModuleGetFunction.restype = ctypes.c_void_p

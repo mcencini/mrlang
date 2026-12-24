@@ -393,25 +393,17 @@ def series_normal(terms, coils: int) -> LinearOperator | None:
     return Z.H @ F.H @ Diagonal(functions, grid, storage=kept) @ F @ Z
 
 
-#: Whether a mask over items and frames makes one operator for all the
-#: items (one coil loop, one normal kernel) or an operator per item.  None:
-#: together in 2-D only.  Measured on 4 CPU cores, 5 items, 6 frames, 3
-#: coefficients, the normal: 16^2 0.17 ms together against 0.39 ms item by
-#: item, 192^2 with 8 coils 32 against 34 ms; in 3-D, 48x64x64 with 8 coils,
-#: 229 against 183 ms (all the items make a larger working set).  On a card
-#: only while an item is small, where the launches are what an item costs
-#: (A40, 20 frames, 8 coils, ms and whole-card MiB together and by frame:
-#: 128^2 0.59, 364 and 1.01, 346; 192^2 1.57, 374 and 1.02, 366; 256^2 3.05,
-#: 392 and 1.51, 366; 384^2 6.91, 498 and 5.60, 436).
+#: Whether items (frames, contrasts) make one operator, with one coil loop and
+#: one normal kernel, or an operator each.  None: as ``_choices.together`` finds.
 _ITEMS_TOGETHER: bool | None = None
 
 
-def _items_together(spatial, device: torch.device) -> bool:
+def _items_together(maps, count: int, rank: int, spatial, traj: bool) -> bool:
     if _ITEMS_TOGETHER is not None:
         return _ITEMS_TOGETHER
-    return len(spatial) < 3 and (
-        device.type != "cuda" or math.prod(spatial) <= 160 * 160
-    )
+    from ._choices import together
+
+    return together(maps.shape[0], count, rank, spatial, traj, maps.device)
 
 
 def _over_axes(
@@ -461,7 +453,12 @@ def _over_axes(
         a = a.permute(*items, *kept, *rest)
         return a.reshape(count, *((frames,) if kept else ()), *a.shape[n:])
 
-    if mask is not None and kept and items and _items_together(spatial, maps.device):
+    if (
+        mask is not None
+        and kept
+        and items
+        and _items_together(maps, count, B.shape[0], spatial, False)
+    ):
         # A mask over items and frames: one operator for all the items, the
         # image laid (coefficients, items, *spatial), so the coils are
         # looped once and the normal is one kernel whose matrix is per item
@@ -494,7 +491,7 @@ def _over_axes(
         and not kept
         and weights is None
         and maps.dim() == len(spatial) + 1
-        and _items_together(spatial, maps.device)
+        and _items_together(maps, count, 1, spatial, False)
     ):
         # A mask per item and nothing else along the axes (cine, phases,
         # contrasts): the items are an axis of one operator, so the coils
@@ -541,7 +538,7 @@ def _over_axes(
         from ._nufft import share_the_card
 
         E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
-        if B is None and _items_together(spatial, maps.device):
+        if B is None and _items_together(maps, count, 1, spatial, True):
             # 4 CPU cores, 8 coils, 6 items: 128^2 9.1 ms item by item, 6.5
             # together (4 kernels for 24); 48^3 179 against 185 ms.
             transforms = [b._factors()[0] for b in blocks]

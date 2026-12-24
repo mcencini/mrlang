@@ -268,9 +268,10 @@ def max_eig(
     with _stream.reserve(like, 4), torch.no_grad():
         if _native.library(like) is not None:
             return _native.lanczos(normal, r, iters)
+        r = normal(r).contiguous()  # nothing that the operator takes to zero
         p, old, kept = r.clone(), float(_dot(r, r)), 0.0
         diagonal, beside, first = [], [], old
-        for _ in range(iters):
+        for _ in range(max(iters, 2) - 1):
             q = normal(p)
             pq = float(_dot(p, q))
             if not (pq > 0 and old > 0):

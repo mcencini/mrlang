@@ -10,7 +10,6 @@ import importlib.util
 import os
 import pathlib
 import platform
-import re
 import sys
 
 from . import _fft
@@ -30,8 +29,6 @@ _RUNTIMES: dict[str, ctypes.CDLL] = {}
 _CATALOGS: dict[tuple[str, bool], list[ctypes.CDLL]] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
-#: The axes of the transforms in a form's text.
-_FFT_AXES = re.compile(r"mri\.fft \{axes = array<i64: ([0-9, ]+)>")
 _LEVEL: str | None = None
 _SUFFIX = host_target().suffix
 # Load now, symbols visible to libraries loaded later (Windows has no flags).
@@ -125,6 +122,17 @@ def card_hint(kind: str) -> str:
     return "; mrlang's CUDA libraries are built for Linux x86-64 only"
 
 
+@ctypes.CFUNCTYPE(None)
+def _GIVE_BACK() -> None:  # noqa: N802
+    """What the runtime calls when the driver has no memory left: blocks that
+    PyTorch keeps idle, which the planner counts as free, go back to it, and
+    so do the line kernels' volumes (none of which run at that moment)."""
+    import torch
+
+    torch.cuda.empty_cache()
+    _release_volumes()
+
+
 def runtime(kind: str) -> ctypes.CDLL:
     if kind not in _RUNTIMES:
         if kind not in ("cpu", "cuda"):
@@ -148,6 +156,7 @@ def runtime(kind: str) -> ctypes.CDLL:
             lib.mrlang_cuda_fft_held_bytes.restype = ctypes.c_uint64
             for fn in ("launch_count", "allocation_count", "cached_bytes"):
                 getattr(lib, f"mrlang_cuda_{fn}").restype = ctypes.c_uint64
+            lib.mrlang_cuda_on_shortage(_GIVE_BACK)
         _RUNTIMES[kind] = lib
     return _RUNTIMES[kind]
 
@@ -567,10 +576,13 @@ def _jit(text: str, even: bool, kind: str):
     return getattr(_JIT[key], name)
 
 
-def kernel(text: str, even: bool, kind: str, double: bool = False):
+def kernel(text: str, even: bool, kind: str, double: bool = False, better=None):
     """The compiled kernel of a form for a device kind, or None if the
     catalog does not have it (and JIT is off).  Double-precision forms are in
-    a catalog of their own (``kernels64``), which is not shipped."""
+    a catalog of their own (``kernels64``), which is not shipped.
+
+    ``better(plain, lines)`` says whether the generated line kernel is taken
+    where there is one beside the plain kernel (``_choices.py``)."""
     runtime(kind)
     key = (kind, double)
     if key not in _CATALOGS:
@@ -587,22 +599,29 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
             raise
     if fn is not None:
         fn.restype = None
+    if double or "mri.fft" not in text:
+        return fn
     # A form with a centred transform has a line kernel in its even
     # spelling only; one without is the same for either parity.
-    wanted = fn is None or _better_in_lines(text)
-    if kind == "cuda" and not double and wanted and (even or "centered" not in text):
+    if kind == "cuda" and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
-        if fused is not None:
-            return fused
     # On the CPU the same generated kernels run as panels of lines
     # (lines_cpu_*.so): the zero-filled convolution, and flat images at their
     # own size, a plane to a core.  For a volume at its own size they are
     # slower, and are not in the library (tools/build_lines.py, `host`).
-    if kind == "cpu" and not double and "mri.fft" in text:
+    elif kind == "cpu":
         fused = _panel_kernel(text, fn)
-        if fused is not None:
-            return fused
-    return fn
+    else:
+        fused = None
+    if fused is None or fn is None:
+        return fused or fn
+    # A zero-filled convolution has its lengths chosen for the line kernel.
+    if "{corner}" in text or better is None:
+        return fused
+    asked = os.environ.get("MRLANG_LINES", "")
+    if asked in ("0", "1"):
+        return fused if asked == "1" else fn
+    return fused if better(fn, fused) else fn
 
 
 @functools.cache
@@ -615,32 +634,16 @@ def cpu_lines():
     return ctypes.CDLL(str(path))
 
 
-def _better_in_lines(text: str) -> bool:
-    """Whether a card runs a form as the generated line kernel rather than as
-    passes of cuFFT with launches between.  ``MRLANG_LINES=1`` takes every one
-    there is, ``0`` only the zero-filled convolution, which has no other.
+def has_kernel(op, device) -> tuple[bool, bool]:
+    """Whether the plain and the generated line kernel of ``op`` as a whole
+    are installed."""
+    from ._linop import form
 
-    A line kernel gains where a pass can leave lines out or where several
-    volumes meet in the middle, which are then in registers there.  A40,
-    cuFFT against lines, ms and whole-card MiB:
-
-    - transforms that do not cancel in between (wave, 192^3, 8 coils) 268
-      against 67, 1376 and 1370; 64 x 256 x 256, 111 against 34; with a basis
-      (64 x 192 x 192) 213 against 91, 2106 and 1884;
-    - a matrix between 3-D transforms: a basis over 64 x 256 x 256, 56 against
-      41, 1924 and 1790; 192^3 after iGROG, 92 against 84, 2270 and 2048;
-      segments, 61 against 59, 4510 and 2020.
-
-    With one volume and one pair of transforms cuFFT stays: Cartesian 192^3
-    20 against 24 ms, 20 frames of 384^2 7 against 14, a stack of stars 82
-    against 96, with the same memory."""
-    asked = os.environ.get("MRLANG_LINES", "")
-    if "{corner}" in text or asked == "1":
-        return True
-    if asked == "0":
-        return False
-    axes = [a.count(",") + 1 for a in _FFT_AXES.findall(text)]
-    return len(axes) > 2 or ("mri.mix" in text and 3 in axes)
+    text = form(op, device=device)[0]
+    kernel(text, op._even(), device.type)  # opens the libraries
+    name = symbol(text, op._even())
+    plain = any(hasattr(lib, name) for lib in _CATALOGS[device.type, False])
+    return plain, line_kernel(op, device)
 
 
 def line_kernel(op, device) -> bool:
@@ -756,12 +759,7 @@ def lines_marked(stream=None) -> bool:
     return any([lib.mrlang_lines_marked_wait(handle) for lib in line_libraries()])
 
 
-def release_scratch(device=None) -> int:
-    """Hand back the card memory kept between calls: the line kernels' two
-    volumes of the largest size they ran at, the cuFFT plans' work areas and
-    the generated kernels' temporaries.  All of it is taken again when next
-    needed.  Answers the bytes freed.  The planner calls this before it calls
-    memory short."""
+def _release_volumes(device=None) -> int:
     import torch
 
     freed = 0
@@ -772,6 +770,18 @@ def release_scratch(device=None) -> int:
                 torch.cuda.synchronize()
                 lib.mrlang_lines_release()
             freed += held
+    return freed
+
+
+def release_scratch(device=None) -> int:
+    """Hand back the card memory kept between calls: the line kernels' two
+    volumes of the largest size they ran at, the cuFFT plans' work areas and
+    the generated kernels' temporaries.  All of it is taken again when next
+    needed.  Answers the bytes freed.  The planner calls this before it calls
+    memory short."""
+    import torch
+
+    freed = _release_volumes(device)
     lib = _RUNTIMES.get("cuda")
     if lib is not None:
 
@@ -885,6 +895,14 @@ def _line_kernel(text: str, plain):
             if _ENDS_ASKED is not None:
                 lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
             code = fused(*args)
+            if code == 2:
+                # No room for the scratch volumes, and nothing written yet:
+                # again with what is held idle given back (``_GIVE_BACK``).
+                release_scratch()
+                torch.cuda.empty_cache()
+                if _ENDS_ASKED is not None:
+                    lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
+                code = fused(*args)
             if code not in (1, 4):
                 break
             lib.mrlang_lines_forget()

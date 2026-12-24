@@ -235,7 +235,9 @@ def _flat(normal: LinearOperator):
                     return None
                 w = w.real
             K = Diagonal(w.contiguous(), full)
-        return D.H @ flat.H @ K @ flat @ D
+        made = D.H @ flat.H @ K @ flat @ D
+        made._in_lines = True  # only these kernels join the solver's passes
+        return made
 
     return order, (C.oshape[0], C.ishape[0] if lead else 1), make
 

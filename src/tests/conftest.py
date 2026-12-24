@@ -1,6 +1,13 @@
 """Shared fixtures."""
 
+import os
+
 import pytest
+
+# Choices by the formula alone, so that a test takes the same way each time and
+# leaves nothing behind, in the processes it starts as well.  Tests of wisdom
+# name a file of their own.
+os.environ["MRLANG_WISDOM"] = "0"
 
 
 @pytest.fixture(autouse=True)

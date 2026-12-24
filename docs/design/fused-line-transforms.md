@@ -131,8 +131,8 @@ does not serves them all (coil maps).
 | lengths other than 2^k, 3*2^k, or above 768 | plain kernel | plain kernel |
 
 Selection: a `{corner}` form (asked for with `toeplitz="lines"`) always takes
-its line kernel on a card; the others by the shape of the product
-(`_runtime._better_in_lines`, which has the A40's times and memory), or as
+its line kernel; the others where it is the faster one by the cost model
+(`_choices.kernel_of`, see compiler-roadmap.md), or as
 `MRLANG_LINES=1` (every one) or `0` (none) says.  The scratch volumes (two, of the largest size run) are
 kept between calls and handed back by the planner before it calls memory
 short (`_runtime.release_scratch`); `counters("cuda")["line_bytes"]` shows

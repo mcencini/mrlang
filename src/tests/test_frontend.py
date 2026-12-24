@@ -2125,35 +2125,6 @@ def test_line_transform_against_numpy(lines, tmp_path):
 _LONG = {(8, 10, 12): (16, 24, 32), (10, 12): (24, 32)}
 
 
-def test_which_products_a_card_runs_as_line_kernels(monkeypatch):
-    """By the shape of the product: lines left out between transforms, or
-    several volumes that meet in the middle of a 3-D one."""
-    from mrlang import _runtime
-    from mrlang._linop import form
-
-    monkeypatch.delenv("MRLANG_LINES", raising=False)
-    g = torch.Generator().manual_seed(3)
-
-    def better(op):
-        text, _ = form(op, device=torch.device("cuda"))
-        return _runtime._better_in_lines(text)
-
-    def maps(*shape):
-        return torch.randn(4, *shape, dtype=torch.complex64, generator=g)
-
-    cube, basis = (8, 10, 12), torch.randn(2, 5, generator=g)
-    assert not better(mr.Sense(maps(*cube), mask=torch.ones(cube)).N)
-    frames = torch.ones(5, *cube)
-    assert better(mr.Sense(maps(*cube), mask=frames, basis=basis).N)
-    flat = torch.ones(5, 10, 12)
-    assert not better(mr.Sense(maps(10, 12), mask=flat, basis=basis).N)
-    psf = torch.ones(8, 10, 24, dtype=torch.complex64)
-    wave = mr.Wave(maps(*cube), 24, psf, mask=torch.ones(8, 10, 24)).N
-    assert better(wave)
-    monkeypatch.setenv("MRLANG_LINES", "0")
-    assert not better(wave)
-
-
 def test_a_signal_model_stays_outside_the_kernel_while_its_images_fit(monkeypatch):
     """On a card: the rule alone, with the free memory stood in for."""
     from mrlang import _apply, _stream
