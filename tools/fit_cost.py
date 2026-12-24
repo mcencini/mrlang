@@ -11,7 +11,8 @@ raw speeds), how far the predictions are off, and what matters: how often the
 way that is predicted fastest is the fastest, and what the others cost in
 time and memory.  Needs scipy.
 
-Processors are fitted apart, all of them together (``_host.py``): each process that
+Processors (``bench/timings-cpu.jsonl.gz``) are fitted apart, all of them together
+(``_host.py``): each process that
 timed something there has asked the processor first, and left what it said as a line
 of its own (``"case": "machine"``).  A formula that knows what a processor is should
 hold for one it has not seen, so each is also judged with numbers fitted to the others.
@@ -139,20 +140,25 @@ def _process(r: dict) -> tuple:
 def features(r: dict, m: _host.Processor) -> list[float]:
     """The seconds of a record that each number of ``REACHED`` multiplies."""
     of = {k: r[k] for k in r if k not in ("ms", "median_ms", "working_MiB", "threads")}
-    trips, times = _trips(json.dumps(of, sort_keys=True), m.threads)
-    none = dict.fromkeys(_choices.REACHED["cpu"], 0.0)
-    return [times * _host.seconds(trips, m, none | {k: 1.0}) for k in none]
+    of, names = json.dumps(of, sort_keys=True), list(_choices.REACHED["cpu"])
+    out = np.zeros(len(names))
+    for trips, times in _calls(of, m.threads):
+        for i, k in enumerate(names):
+            only = dict.fromkeys(names, 0.0) | {k: 1.0}
+            out[i] += times * _host.seconds(trips, m, only)
+    return list(out)
 
 
 @functools.cache
-def _trips(record: str, threads: int) -> tuple[list, float]:
+def _calls(record: str, threads: int) -> list[tuple[list, int]]:
     r = json.loads(record)
     times = r["items"] if r["variant"].endswith("-each") else 1
     times *= 2 ** len(r["shape"]) if r["variant"] == "sets" else 1
-    times *= math.ceil(r["coils"] / r["slab"])
-    r["coils"] = r["slab"]
     way = _host.lines if r["variant"].startswith("lines") else _host.plain
-    return way(cost_cases.made(r), threads), times
+    return [
+        (way(cost_cases.made(r | {"coils": some}), threads), times * calls)
+        for calls, some in _host.groups(r["coils"], r["slab"])
+    ]
 
 
 def fitted_to_processors(rows: list, known: list) -> np.ndarray:
@@ -329,14 +335,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", action="store_true")
     parser.add_argument("--only", choices=("cards", "processors"))
-    parser.add_argument("--file", default=cost_cases.FILE, help="other timings")
+    parser.add_argument("--file", help="other timings than those in bench/")
     parser.add_argument(
         "--held",
         action="store_true",
         help="also judge the timings set aside: once, when nothing changes any more",
     )
     args = parser.parse_args()
-    rows = [r for r in cost_cases.records(args.file) if "failed" not in r]
+    files = [args.file] if args.file else [cost_cases.FILE, cost_cases.PROCESSORS]
+    rows = [r for file in files for r in cost_cases.records(file)]
+    rows = [r for r in rows if "failed" not in r]
     # cuFFTDx has a transform rate of its own; not a choice of the formula.
     rows = [r for r in rows if r.get("variant") not in ("lines-dx", "default")]
     turns = [r for r in rows if "threads" in r]

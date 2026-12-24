@@ -237,7 +237,12 @@ def cleared_in_a_second(size: int = 64 << 20) -> float:
 
 
 def _curve() -> dict[float, float]:
-    return {k * 2**20: moved_in_a_second(k * 2**20) for k in SIZES}
+    """The sizes that take less than an eighth of the memory that is free."""
+    from ._stream import free_memory
+
+    most = max(free_memory(torch.device("cpu")) / 8, SIZES[0] * 2**20)
+    sizes = [k * 2**20 for k in SIZES if k * 2**20 <= most]
+    return {size: moved_in_a_second(size) for size in sizes}
 
 
 def measured(threads: int, library: str) -> Processor:
@@ -268,7 +273,7 @@ def measured(threads: int, library: str) -> Processor:
 
 
 #: An AMD EPYC 7763 as GitHub lends it, two cores of two threads each, by the
-#: threads in use (medians of three machines, bench/timings.jsonl).
+#: threads in use (medians of three machines, bench/timings-cpu.jsonl.gz).
 _ALONE = (76e9, 51e9, 40e9, 34e9, 31e9)
 
 
@@ -343,6 +348,12 @@ def coils_at_once(each: int, coils: int) -> int:
         return coils
     some = max(_stream.SLAB_TARGET // each, torch.get_num_threads(), 1)
     return min(coils, some)
+
+
+def groups(coils: int, some: int) -> list[tuple[int, int]]:
+    """How many calls take how many coils, ``some`` at a time."""
+    found = [(coils // some, some), (1, coils % some)]
+    return [g for g in found if g[0] and g[1]]
 
 
 def _loop(run: list) -> _Loop:

@@ -89,8 +89,10 @@ MACHINES: dict[str, Machine] = {
 }
 
 #: What the passes of real operators reach of a machine's raw speeds, fitted
-#: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.  On a processor it is the
-#: time that is multiplied (``_host.seconds``).
+#: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.  On a processor
+#: (``bench/timings-cpu.jsonl.gz``) it is the time that is multiplied
+#: (``_host.seconds``): a product of a matrix is counted as twice the work of a
+#: point of a transform, a page costs what it was found to.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
         "memory": 0.868,
@@ -104,15 +106,15 @@ REACHED: dict[str, dict[str, float]] = {
         "crossing": 0.998,
     },
     "cpu": {
-        "moving": 1.0,
-        "along": 1.0,
-        "across": 1.0,
-        "within": 1.0,
-        "mixed": 1.0,
-        "paired": 1.0,
-        "turned": 1.0,
-        "region": 1.0,
-        "fresh": 1.0,
+        "moving": 0.571,
+        "along": 1.03,
+        "across": 2.02,
+        "within": 1.14,
+        "mixed": 2.12,
+        "paired": 1.22,
+        "turned": 0.703,
+        "region": 2.17,
+        "fresh": 1.23,
     },
 }
 
@@ -279,7 +281,13 @@ def processor() -> _host.Processor:
     known = _wisdom.get("machines", called)
     if known is not None:
         with contextlib.suppress(TypeError, ValueError):
-            return _host.Processor(**known)
+            return _host.Processor(
+                **{
+                    k: v
+                    for k, v in known.items()
+                    if k in _host.Processor.__match_args__
+                }
+            )
     if not _wisdom.on():
         return _host.shipped(threads, library)
     m = _host.measured(threads, library)
@@ -507,14 +515,21 @@ def together(coils, items, rank, spatial, traj, device: torch.device) -> bool:
 
     costs, ops = {}, {}
     for name, n in (("together", items), ("each", 1)):
-        some = coils
-        if device.type == "cpu" and not traj:  # how many of them a call takes
+        calls = [(1, coils)]
+        if device.type == "cpu" and not traj:
             some = _host.coils_at_once(8 * n * rank * math.prod(spatial), coils)
-        op = _items(some, n, rank, spatial, traj, device, _spread)
-        ways = zip(("plain", "lines"), has_kernel(op, device), strict=True)
-        times = [predicted(op, way, device) for way, there in ways if there]
-        if times:
-            costs[name] = items // n * (coils / some) * min(times)
+            calls = _host.groups(coils, some)
+        took = {}
+        for times, some in calls:
+            op = _items(some, n, rank, spatial, traj, device, _spread)
+            for way, there in zip(
+                ("plain", "lines"), has_kernel(op, device), strict=True
+            ):
+                if there:
+                    took.setdefault(way, []).append(times * predicted(op, way, device))
+        whole = [sum(t) for t in took.values() if len(t) == len(calls)]
+        if whole:
+            costs[name] = items // n * min(whole)
             ops[name] = items // n, n
     if "together" not in costs:
         return False

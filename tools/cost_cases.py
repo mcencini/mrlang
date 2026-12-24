@@ -7,6 +7,7 @@ are single numbers spread over their shapes and hold no memory.
 """
 
 import contextlib
+import gzip
 import json
 import math
 import pathlib
@@ -21,10 +22,15 @@ from mrlang._schedules import convolution
 KEPT = 1 - math.exp(-0.5)
 HOST = torch.device("cpu")
 FILE = pathlib.Path(__file__).resolve().parents[1] / "bench" / "timings.jsonl"
+#: Those of processors, thousands of them; ``gzip -c new.jsonl >>`` adds more.
+PROCESSORS = FILE.with_name("timings-cpu.jsonl.gz")
 
 
 def records(path=FILE) -> list[dict]:
-    lines = pathlib.Path(path).read_text().splitlines()
+    text = pathlib.Path(path).read_bytes()
+    if text[:2] == b"\x1f\x8b":
+        text = gzip.decompress(text)
+    lines = text.decode().splitlines()
     return [json.loads(line) for line in lines if line.strip()]
 
 
