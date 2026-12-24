@@ -94,8 +94,8 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
     matrix again and adds its answer to every map.  A40, 192^3, 4 coils, 4
     coefficients of 3 maps: 135 ms and 3074 MiB in one kernel; apart 113 ms and
     3344 MiB with the same transform, 77 ms and 3992 MiB with cuFFTDx, which
-    the one kernel does not have.  So the images are kept where both are within an eighth of the
-    memory there is."""
+    the one kernel does not have.  So the images are kept where
+    both are within an eighth of the memory there is."""
     from ._linop import _Adjoint, _real_parts, _through
 
     if device.type != "cuda":
