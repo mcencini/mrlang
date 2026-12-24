@@ -51,7 +51,8 @@ def Sense(  # noqa: N802
 
     Cartesian unless ``traj`` is given:
 
-    =====================  ========================================    ``mask``               ``Sampling(mask) @ FFT @ Coils(maps)``
+    =====================  ===============================================
+    ``mask``               ``Sampling(mask) @ FFT @ Coils(maps)``
     ``mask``, ``basis``    ``Sampling(mask) @ Mix(basis) @ FFT @ Coils(maps)``
     ``positions``          ``Sampled(positions) @ FFT @ Coils(maps)``
     ``traj``               ``NUFFT(traj) @ Coils(maps)``
@@ -143,7 +144,6 @@ def Sense(  # noqa: N802
             **nufft,
         )
         return E @ RealImage(phase, E.ishape)
-=======
     if places is not None:
         if positions is not None or traj is not None:
             raise ValueError("samples are given by one of traj, positions, places")
