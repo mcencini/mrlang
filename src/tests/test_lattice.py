@@ -2,11 +2,12 @@
 read off the pattern, and what is not regular left alone."""
 
 import math
+import pathlib
 
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _cost, _lattice, _linop, _stream
+from mrlang import _choices, _coils, _cost, _lattice, _linop, _runtime, _stream
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -14,7 +15,7 @@ DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 
 @pytest.fixture(autouse=True)
 def _on(monkeypatch):
-    """On a card too, where it is off until it has been timed."""
+    """On a card too, where the cost formula could say no."""
     monkeypatch.setenv("MRLANG_SHORT", "1")
 
 
@@ -244,11 +245,36 @@ def test_moved_to_a_card_the_form_stays_the_same(name):
     assert forms[0][0] == forms[1][0]
 
 
-def test_a_card_folds_only_where_both_axes_fold_at_once(monkeypatch):
+def test_folds_of_both_axes_at_once_are_always_short(monkeypatch):
+    """One after the other, a card asks the cost formula."""
     monkeypatch.delenv("MRLANG_SHORT")
     card, host = torch.device("cuda"), torch.device("cpu")
     asked = [_cost.shortened(d, t) for d in (card, host) for t in (True, False)]
-    assert asked == [True, False, True, True]
+    assert asked == [True, None, True, True]
+
+
+@pytest.mark.parametrize(
+    "shape, every, pf, short",
+    [
+        ((90, 128, 128), (2, 3), 1.0, True),  # A40: 4.3 ms to 1.9
+        ((5, 136, 156), (2, 5), 7 / 8, False),  # 0.40 ms to 0.53
+    ],
+)
+def test_a_card_keeps_whole_transforms_where_they_are_faster(
+    shape, every, pf, short, monkeypatch
+):
+    """Both patterns fold one axis after the other; the formula chooses."""
+    monkeypatch.syspath_prepend(str(pathlib.Path(__file__).parents[2] / "tools"))
+    from patterns import lattice
+
+    monkeypatch.delenv("MRLANG_SHORT")
+    monkeypatch.setattr(_runtime, "has_kernel", lambda op, device: (True, True))
+    monkeypatch.setattr(_runtime, "folds", lambda *sizes: True)
+    monkeypatch.setattr(_choices, "raw", lambda _: _choices.MACHINES["NVIDIA A40"])
+    maps = torch.zeros(()).to(torch.complex64).expand(12, *shape)
+    A = mr.Sense(maps, mask=lattice(shape, *every, pf)[..., None].float())
+    found = _lattice._shortened(A.N, torch.device("cuda"))
+    assert (found is not None) is short
 
 
 def test_dense_weights_are_not_read_as_a_pattern(monkeypatch):
@@ -261,3 +287,14 @@ def test_dense_weights_are_not_read_as_a_pattern(monkeypatch):
     N = F.H @ K @ F
     assert _lattice.stand_in(N, torch.device("cpu")) is N
     assert not seen
+
+
+def test_a_pattern_is_read_on_the_host_whatever_the_default_device():
+    mask = torch.zeros(1, 12, 8)
+    mask[:, ::3] = 1
+    N = mr.Sense(torch.ones(2, 5, 12, 8, dtype=torch.complex64), mask=mask).N
+    with torch.device("meta"):
+        made = _lattice.stand_in(N, torch.device("cpu"))
+    assert made is not N
+    x = torch.randn(5, 12, 8, dtype=torch.complex64)
+    assert torch.equal(made(x), _lattice.stand_in(N, torch.device("cpu"))(x))

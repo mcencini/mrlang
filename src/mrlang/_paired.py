@@ -25,11 +25,20 @@ import math
 import torch
 
 from ._linop import LinearOperator
-from ._runtime import kernel_path
+from ._runtime import compiled_for, kernel_path, runs_on_card
+
+
+def library():
+    """bartorch's kernels, or None where there are none for the current card:
+    it is served by the generated ones then."""
+    lib = _library()
+    if lib is None or not torch.cuda.is_available():
+        return lib
+    return lib if runs_on_card(compiled_for(lib, "mrlang_cuda_paired_archs")) else None
 
 
 @functools.cache
-def library():
+def _library():
     path = kernel_path("paired_cuda.so")
     if not path.exists():
         return None

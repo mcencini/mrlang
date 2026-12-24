@@ -465,3 +465,15 @@
 {"device": "A40", "case": "subspace", "shape": [156, 136], "coils": 12, "rank": 3, "variant": "plain", "ms": 0.169, "peak_MiB": 356, "draw": "t706.43.19", "split": "held", "commit": "0071b77"}
 {"device": "A40", "case": "subspace", "shape": [156, 136], "coils": 12, "rank": 3, "variant": "lines", "ms": 0.951, "peak_MiB": 338, "draw": "t706.43.19", "split": "held", "commit": "0071b77"}
 {"device": "A40", "case": "subspace", "shape": [156, 136], "coils": 12, "rank": 3, "variant": "callbacks", "ms": 1.386, "peak_MiB": 338, "draw": "t706.43.19", "split": "held", "commit": "0071b77"}
+{"device": "A40", "case": "regular", "shape": [32, 432, 496], "coils": 12, "every": [4, 2], "pf": 0.75, "slab": 12, "variant": "plain-whole", "ms": 26.6, "peak_MiB": 1144, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [32, 432, 496], "coils": 12, "every": [4, 2], "pf": 0.75, "slab": 12, "variant": "plain-short", "ms": 12.2, "peak_MiB": 1170, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [32, 432, 496], "coils": 12, "every": [4, 2], "pf": 0.75, "slab": 12, "variant": "lines-short", "ms": 8.1, "peak_MiB": 1110, "commit": "48d77ae"}
+{"device": "A40", "case": "regular", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "slab": 12, "variant": "plain-whole", "ms": 18.2, "peak_MiB": 726, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "slab": 12, "variant": "plain-short", "ms": 6.8, "peak_MiB": 750, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "slab": 12, "variant": "lines-short", "ms": 4.4, "peak_MiB": 718, "commit": "48d77ae"}
+{"device": "A40", "case": "regular", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "slab": 12, "variant": "plain-whole", "ms": 4.3, "peak_MiB": 506, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "slab": 12, "variant": "plain-short", "ms": 10.2, "peak_MiB": 518, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "slab": 12, "variant": "lines-short", "ms": 1.92, "peak_MiB": 486, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "slab": 12, "variant": "plain-whole", "ms": 0.4, "peak_MiB": 358, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "slab": 12, "variant": "plain-short", "ms": 0.48, "peak_MiB": 360, "commit": "d1fcce0"}
+{"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "slab": 12, "variant": "lines-short", "ms": 0.53, "peak_MiB": 340, "commit": "d1fcce0"}

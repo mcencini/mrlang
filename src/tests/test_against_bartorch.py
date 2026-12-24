@@ -341,3 +341,48 @@ def test_irgnm(form, centred):
     got = mr.irgnm(F, y, x0, xref, **ours)
     want = nlop.irgnm(y, G, x0=x0, xref=xref, **theirs)
     assert rel(got, want) < 1e-5
+
+
+@pytest.mark.parametrize("kind", ["TV", "TGV"])
+def test_infimal_convolution_with_scales(kind):
+    """BART's ``pics -RC`` and ``-RV`` with ``--tvscales`` and ``--tvscales2``."""
+    from bartorch import _reference
+
+    T, C, Y, X = 4, 3, 8, 9
+    maps = cplx(C, Y, X, seed=1)
+    maps = maps / maps.abs().square().sum(0).sqrt()
+    g = torch.Generator().manual_seed(2)
+    mask = (torch.rand((T, 1, Y, X), generator=g) < 0.5).float()
+
+    def fourier(x, inverse=False):
+        change = torch.fft.ifft2 if inverse else torch.fft.fft2
+        y = change(torch.fft.ifftshift(x, dim=S), norm="ortho")
+        return torch.fft.fftshift(y, dim=S)
+
+    def back(y):
+        return (maps.conj() * fourier(mask * y, True)).sum(1)
+
+    y = mask * fourier(maps * (cplx(T, Y, X).cumsum(-1) / 5)[:, None])
+    one, two = (3.0, 1.0, 2.0), (0.5, 1.0, 1.5)  # in time, y and x
+    name, term = {
+        "TV": ("TotalVariation", ref.InfimalConvolutionTV),
+        "TGV": ("TotalGeneralizedVariation", ref.InfimalConvolutionTGV),
+    }[kind]
+    prior = getattr(mr.priors, name)
+    prior = mr.priors.InfimalConvolution(
+        prior((0, 1, 2), 0.05, scales=one), prior((0, 1, 2), 0.08, scales=two)
+    )
+    with torch.no_grad():
+        got = mr.admm(
+            lambda x: back(fourier(maps * x[:, None])), back(y), prior, iters=300
+        )
+    # BART numbers the axes from the last, and its iterations are linear steps.
+    want = _reference.pics(
+        y.view(T, 1, C, 1, Y, X),
+        maps.view(1, 1, C, 1, Y, X),
+        pattern=mask.view(T, 1, 1, 1, Y, X),
+        regularizers=term((0, 4, 5), 0.05, gamma=(1.0, 1.6)),
+        **dict(solver="admm", maxiter=5000, admm_rho=0.5, cg_maxiter=20),
+        **dict(tvscales=one[::-1], tvscales2=two[::-1], data_scaling=1.0),
+    )
+    assert rel(got, want.reshape(got.shape)) < 2e-4
