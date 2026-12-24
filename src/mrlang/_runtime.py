@@ -653,9 +653,8 @@ def kernel(
         fused = _line_kernel(text, fn)
         called = _callback_kernel(text, fused or fn, inside)
     # On the CPU the same generated kernels run as panels of lines
-    # (lines_cpu_*.so): the zero-filled convolution, and flat images at their
-    # own size, a plane to a core.  For a volume at its own size they are
-    # slower, and are not in the library (tools/build_lines.py, `host`).
+    # (lines_cpu_*.so): the zero-filled convolution, flat images at their own
+    # size, a plane to a core, and volumes at theirs, a coil at a time.
     elif kind == "cpu":
         fused = _panel_kernel(text, fn)
     else:

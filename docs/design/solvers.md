@@ -247,6 +247,17 @@ by itself. Eight steps on four CPU cores, 96^3 with 4 coils, 5 linear steps each
 
 A step keeps the split for its gradient, nine images in 3-D against three.
 
+On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free the
+3-D solves take the same time:
+
+| | total variation | total generalized variation |
+|---|---|---|
+| an iteration, 192^3, 8 coils | 154 ms, 378 MiB | 167 ms, 864 MiB |
+| an iteration, 256^3, 4 coils | 203 ms, 897 MiB | 242 ms, 2049 MiB |
+| an iteration, 512^2, 8 coils | 5.3 ms, 12 MiB | 5.6 ms, 22 MiB |
+| training 8 steps, 96^3, 4 coils | 92 ms, 284 MiB | 146 ms, 1000 MiB |
+| the same, every operation in PyTorch | 140 ms, 350 MiB | 784 ms, 993 MiB |
+
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory
 while it runs, and in ADMM that of the linear solve.

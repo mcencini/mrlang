@@ -319,7 +319,7 @@ def test_many_maps_are_made_a_few_at_a_time(monkeypatch):
     mask = (torch.rand(n, generator=g) < 0.3).float()
     N = mr.Sense(k, n, kernels=True, mask=mask).N
     plan = N.plan("cpu")
-    assert "3 slab(s) of 8" in plan
+    assert "slab(s) of" in plan and "runs whole" not in plan
     x = torch.randn(n, dtype=torch.complex64, generator=g)
     y = N(x)
     assert all(f._bank.made is None for f in N._factors() if hasattr(f, "_bank"))
@@ -344,3 +344,20 @@ def test_several_images_along_one_trajectory(n, coils, kernels):
             assert (A.N(x) - want).norm() <= 2e-3 * want.norm()
     K = next(f for f in A.N._factors() if type(f) is mr.Diagonal)
     assert K.weights.untyped_storage().nbytes() == 4 * math.prod(K.oshape[2:])
+
+
+def test_samples_on_the_grid_go_a_coil_at_a_time(monkeypatch):
+    """On a CPU all threads work on one coil, so more of them at once would
+    only hold more."""
+    monkeypatch.setattr(mr._stream, "WHOLE_UP_TO", 1 << 20)
+    monkeypatch.setattr(mr._stream, "SLAB_TARGET", 1 << 20)
+    g = torch.Generator().manual_seed(6)
+    n = (32, 64, 64)
+    k = torch.randn(6, 5, 5, 5, dtype=torch.complex64, generator=g)
+    basis = torch.linalg.qr(torch.randn(24, 4, generator=g))[0].T
+    places = torch.randint(0, math.prod(n), (24, 200), generator=g)
+    A = mr.Sense(k, (4, *n), places=places, basis=basis, kernels=True)
+    assert "6 slab(s) of 1" in A.H.plan()
+    x = torch.randn(4, *n, dtype=torch.complex64, generator=g)
+    want = A.H(A(x))
+    assert (A.N(x) - want).norm() <= 1e-4 * want.norm()

@@ -446,13 +446,84 @@ void from_rows(const Read &p, int64_t m, const Cx *in, Cx *folded) {
   }
 }
 
-/// One coil's partition onto the rows; `image` is a line along y of the tile.
-void down(const Read &p, int64_t m, const cx *maps, const Cx *image, int64_t wide, Cx *folded,
-          Cx *out) {
+/// A coil's map on a tile of a partition, made from its kernels: `out` (y).
+/// The positions w and -w from the centre share the sums over cosines and over
+/// sines of the frequencies k and -k, which is a quarter of the products.
+struct Synthesis {
+  int64_t pairs, half;       // frequencies 1 .. pairs, positions 0 .. half
+  std::vector<float> co, si; // (half + 1, pairs)
+  float level = 0;
+
+  explicit Synthesis(const Read &p) : pairs(p.my / 2), half(p.ny / 2) {
+    if (!p.kernels)
+      return;
+    const int64_t c = p.my / 2;
+    level = p.onto_y[half * p.my + c].x;
+    for (int64_t w = 0; w <= half; ++w)
+      for (int64_t k = 1; k <= pairs; ++k) {
+        // Position -w is on every grid, frequency -k in every kernel.
+        const cx v = p.onto_y[(half - w) * p.my + c - k];
+        co.push_back(v.x), si.push_back(v.y);
+      }
+  }
+  void operator()(const Read &p, int64_t coil, int64_t z, int64_t x0, int64_t wide, Cx *line,
+                  Cx *out) const {
+    const cx *of = p.kernels + (coil * p.nz + z) * p.my * p.mx;
+    std::fill(line, line + p.my, Cx{});
+    for (int64_t i = 0; i < p.mx; ++i) {
+      const Cx t = load(p.onto_x + i * p.nx + x0, wide);
+      for (int64_t k = 0; k < p.my; ++k)
+        add_times(line[k], of[k * p.mx + i], t);
+    }
+    // even = g(k) + g(-k), odd = i (g(k) - g(-k)); an even size lacks g(pairs).
+    Cx *const even = line + p.my, *const odd = even + pairs;
+    const int64_t c = p.my / 2;
+    for (int64_t k = 1; k <= pairs; ++k) {
+      const Cx a = c + k < p.my ? line[c + k] : Cx{}, b = line[c - k];
+      even[k - 1] = a + b;
+      odd[k - 1] = Cx{b.y - a.y, a.x - b.x};
+    }
+    const Cx mean{level * line[c].x, level * line[c].y};
+    constexpr int64_t U = 4;
+    for (int64_t w0 = 0; w0 <= half; w0 += U) {
+      Cx e[U], o[U];
+      const float *cs[U], *sn[U];
+      for (int64_t u = 0; u < U; ++u) {
+        const int64_t w = std::min(w0 + u, half);
+        e[u] = mean, o[u] = Cx{};
+        cs[u] = co.data() + w * pairs, sn[u] = si.data() + w * pairs;
+      }
+      for (int64_t k = 0; k < pairs; ++k)
+        for (int64_t u = 0; u < U; ++u) {
+          e[u].x += cs[u][k] * even[k].x, e[u].y += cs[u][k] * even[k].y;
+          o[u].x += sn[u][k] * odd[k].x, o[u].y += sn[u][k] * odd[k].y;
+        }
+      for (int64_t w = w0; w < std::min(w0 + U, half + 1); ++w) {
+        out[half - w] = e[w - w0] - o[w - w0];
+        if (half + w < p.ny)
+          out[half + w] = e[w - w0] + o[w - w0];
+      }
+    }
+    if (p.scale)
+      for (int64_t y = 0; y < p.ny; ++y) {
+        Wide f{};
+        const float *from = p.scale + (z * p.ny + y) * p.nx + x0;
+        std::copy(from, from + wide, reinterpret_cast<float *>(&f));
+        out[y].x *= f, out[y].y *= f;
+      }
+  }
+  /// What it needs besides `out`.
+  static int64_t room(const Read &p) { return p.kernels ? 2 * p.my : 0; }
+};
+
+/// One coil's partition onto the rows; `image` is a line along y of the tile,
+/// `map(y)` the coil's map there.
+template <class Map>
+void down(const Read &p, int64_t m, const Map &map, const Cx *image, Cx *folded, Cx *out) {
   std::fill(folded, folded + p.residues * m, Cx{});
   for (int64_t s = 0; s < p.g; ++s)
     for (int64_t t = 0; t < m; ++t) {
-      const Cx v = load(maps + (s * m + t) * p.nx, wide) * image[s * m + t];
+      const Cx v = map(s * m + t) * image[s * m + t];
       for (int64_t r = 0; r < p.residues; ++r)
         add_times(folded[r * m + t], p.fold[r * p.g + s], v);
     }
@@ -460,16 +531,15 @@ void down(const Read &p, int64_t m, const cx *maps, const Cx *image, int64_t wid
 }
 
 /// The adjoint, added to the line.
-void up(const Read &p, int64_t m, const cx *maps, const Cx *in, int64_t wide, Cx *folded,
-        Cx *image) {
+template <class Map>
+void up(const Read &p, int64_t m, const Map &map, const Cx *in, Cx *folded, Cx *image) {
   from_rows(p, m, in, folded);
   for (int64_t s = 0; s < p.g; ++s)
     for (int64_t t = 0; t < m; ++t) {
       Cx v{};
       for (int64_t r = 0; r < p.residues; ++r)
         add_conj_times(v, p.fold[r * p.g + s], folded[r * m + t]);
-      const Cx c = load(maps + (s * m + t) * p.nx, wide);
-      image[s * m + t] = image[s * m + t] + mrlang::conj(c) * v;
+      image[s * m + t] = image[s * m + t] + mrlang::conj(map(s * m + t)) * v;
     }
 }
 
@@ -487,12 +557,16 @@ void normal(const Read &p) {
   int64_t most = 0;
   for (int64_t q = 0; q < p.groups; ++q)
     most = std::max<int64_t>(most, p.group[q + 1] - p.group[q]);
+  const Synthesis synthesis(p);
 #pragma omp parallel
   {
     Aligned room;
-    Cx *const image = room.at(size_t(most * (2 * p.ny + 2 * p.rows) + p.residues * m));
+    const int64_t made = p.kernels ? most * p.ny : 0;
+    Cx *const image = room.at(size_t(most * (2 * p.ny + 2 * p.rows) + p.residues * m + made +
+                                     Synthesis::room(p)));
     Cx *const sum = image + most * p.ny, *const rows = sum + most * p.ny;
     Cx *const coupled = rows + most * p.rows, *const folded = coupled + most * p.rows;
+    Cx *const maps = folded + p.residues * m, *const line = maps + made;
     std::vector<int32_t> place(size_t(p.nz), 0);
 #pragma omp for collapse(2) schedule(dynamic)
     for (int64_t q = 0; q < p.groups; ++q)
@@ -507,10 +581,19 @@ void normal(const Read &p) {
         }
         std::fill(sum, sum + many * p.ny, Cx{});
         for (int64_t c = 0; c < p.coils; ++c) {
-          const cx *maps = p.maps + c * p.nz * p.ny * p.nx + x0;
-          for (int64_t i = 0; i < many; ++i)
-            down(p, m, maps + z[i] * p.ny * p.nx, image + i * p.ny, wide, folded,
-                 rows + i * p.rows);
+          const auto with_map = [&](int64_t i, const auto &call) {
+            if (p.kernels)
+              return call([of = maps + i * p.ny](int64_t y) { return of[y]; });
+            const cx *of = p.maps + (c * p.nz + z[i]) * p.ny * p.nx + x0;
+            call([&, of](int64_t y) { return load(of + y * p.nx, wide); });
+          };
+          for (int64_t i = 0; i < many; ++i) {
+            if (p.kernels)
+              synthesis(p, c, z[i], x0, wide, line, maps + i * p.ny);
+            with_map(i, [&](const auto &map) {
+              down(p, m, map, image + i * p.ny, folded, rows + i * p.rows);
+            });
+          }
           for (int64_t i = 0; i < many; ++i)
             for (int64_t j = 0; j < p.rows; ++j) {
               const int64_t e = int64_t(p.kind[j]) * p.nz + z[i];
@@ -521,8 +604,9 @@ void normal(const Read &p) {
               coupled[i * p.rows + j] = v;
             }
           for (int64_t i = 0; i < many; ++i)
-            up(p, m, maps + z[i] * p.ny * p.nx, coupled + i * p.rows, wide, folded,
-               sum + i * p.ny);
+            with_map(i, [&](const auto &map) {
+              up(p, m, map, coupled + i * p.rows, folded, sum + i * p.ny);
+            });
         }
         for (int64_t i = 0; i < many; ++i)
           for (int64_t y = 0; y < p.ny; ++y)
@@ -533,22 +617,35 @@ void normal(const Read &p) {
 
 void there_or_back(const Read &p) {
   const int64_t m = p.ny / p.g, tiles = (p.nx + LANES - 1) / LANES;
+  const Synthesis synthesis(p);
 #pragma omp parallel
   {
     Aligned room;
-    Cx *const image = room.at(size_t(p.nz * (p.ny + p.rows) + p.residues * m));
+    const int64_t made = p.kernels ? p.ny : 0;
+    Cx *const image =
+        room.at(size_t(p.nz * (p.ny + p.rows) + p.residues * m + made + Synthesis::room(p)));
     Cx *const rows = image + p.nz * p.ny, *const folded = rows + p.nz * p.rows;
+    Cx *const maps = folded + p.residues * m, *const line = maps + made;
 #pragma omp for schedule(static)
     for (int64_t tile = 0; tile < tiles; ++tile) {
       const int64_t x0 = tile * LANES, wide = std::min<int64_t>(LANES, p.nx - x0);
       for (int64_t i = 0; i < p.nz * p.ny; ++i)
         image[i] = p.way == READ ? load(p.image + i * p.nx + x0, wide) : Cx{};
       for (int64_t c = 0; c < p.coils; ++c) {
-        const cx *maps = p.maps + c * p.nz * p.ny * p.nx + x0;
+        const auto with_map = [&](int64_t z, const auto &call) {
+          if (p.kernels) {
+            synthesis(p, c, z, x0, wide, line, maps);
+            return call([maps](int64_t y) { return maps[y]; });
+          }
+          const cx *of = p.maps + (c * p.nz + z) * p.ny * p.nx + x0;
+          call([&, of](int64_t y) { return load(of + y * p.nx, wide); });
+        };
         cx *lines = p.lines + c * p.count * p.nx + x0;
         if (p.way == READ) {
           for (int64_t z = 0; z < p.nz; ++z)
-            down(p, m, maps + z * p.ny * p.nx, image + z * p.ny, wide, folded, rows + z * p.rows);
+            with_map(z, [&](const auto &map) {
+              down(p, m, map, image + z * p.ny, folded, rows + z * p.rows);
+            });
           for (int64_t l = 0; l < p.count; ++l) {
             Cx v{};
             for (int32_t k = p.across.start[p.partition[l]]; k < p.across.start[p.partition[l] + 1]; ++k)
@@ -564,7 +661,9 @@ void there_or_back(const Read &p) {
             add_conj_times(rows[p.across.column[k] * p.rows + p.row[l]], p.across.value[k], v);
         }
         for (int64_t z = 0; z < p.nz; ++z)
-          up(p, m, maps + z * p.ny * p.nx, rows + z * p.rows, wide, folded, image + z * p.ny);
+          with_map(z, [&](const auto &map) {
+            up(p, m, map, rows + z * p.rows, folded, image + z * p.ny);
+          });
       }
       if (p.way == SPREAD)
         for (int64_t i = 0; i < p.nz * p.ny; ++i)
@@ -585,4 +684,8 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rigid(const
   else
     there_or_back(*p);
   return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rigid_version() {
+  return VERSION;
 }
