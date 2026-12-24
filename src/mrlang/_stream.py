@@ -642,8 +642,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     each = (3 if area else 2) * per + staged
     # Maps a slab inflates from k-space kernels (CoilKernels).
     made = {}
-    for f in split.core:
-        f = f.op if isinstance(f, _Adjoint) else f
+    bases = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    for f in bases:
         made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
     made_later = sum(made.values())
     each += made_later
@@ -700,8 +700,14 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).  On a CPU it is
         # as fast (4 cores, 16 coils of 96^3 along a trajectory, rank 4:
         # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time).
-        slab = max(1, min(split.count, SLAB_TARGET // per))
-        why = "a smaller working set is faster than the whole operator"
+        slab = max(1, SLAB_TARGET // per)
+        if device.type != "cuda" and not any(hasattr(f, "traj") for f in bases):
+            # A compiled kernel gives every thread a coil of its own; gridding
+            # has them all at one (32 coils of 200 x 256^2 on a mask, adjoint:
+            # 19.3 s a coil at a time, 4.9 s whole).
+            slab = max(slab, torch.get_num_threads())
+        slab = min(slab, split.count)
+        why = "a smaller working set is as fast as the whole operator"
     else:
         slab = max(1, min(split.count, budget // max(each, 1)))
         if device.type == "cuda":  # nor larger than where there is room

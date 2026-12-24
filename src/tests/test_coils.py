@@ -301,7 +301,7 @@ def test_many_maps_are_made_a_few_at_a_time():
     mask = (torch.rand(n, generator=g) < 0.3).float()
     N = mr.Sense(k, n, kernels=True, mask=mask).N
     plan = N.plan("cpu")
-    assert "10 slab(s) of 2" in plan
+    assert "3 slab(s) of 8" in plan
     x = torch.randn(n, dtype=torch.complex64, generator=g)
     y = N(x)
     assert all(f._bank.made is None for f in N._factors() if hasattr(f, "_bank"))
