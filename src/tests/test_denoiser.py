@@ -902,7 +902,8 @@ def test_a_network_that_views_its_features_runs(device):
         want = mr.Denoiser(seeded(Views), 8, channels_last=False, **options)(x)
     assert D.channels_last is False
     assert rel(y, want) < 1e-6
-    with pytest.raises(RuntimeError, match="view size"):
+    # While gradients are recorded a card runs the network itself, channels first.
+    with torch.no_grad(), pytest.raises(RuntimeError, match="view size"):
         mr.Denoiser(seeded(Views), 8, channels_last=True, **options)(x)
 
 
