@@ -110,7 +110,7 @@ def test_a_gradient_of_several_patches_at_a_time(device, memory):
 @pytest.mark.parametrize("block", [mr.ADMMBlock, mr.FISTABlock])
 def test_images_wait_for_their_gradient_in_host_memory(block, monkeypatch):
     want = trained(block, "cuda")[0]
-    monkeypatch.setattr(_denoiser, "_LARGE", 0)
+    monkeypatch.setattr(_stream, "_LARGE", 0)
     for a, b in zip(trained(block, "cuda")[0], want, strict=True):
         assert rel(a, b) < 1e-5
 
@@ -265,7 +265,13 @@ def steps(block, watched=None, hook=None, **how):
     return x.detach(), once
 
 
-BLOCKS = [mr.ADMMBlock, mr.ISTBlock, mr.FISTABlock]
+def two(prior):
+    """A step with a dual for the network and one for the wavelets."""
+    waves = mr.priors.Wavelet((0, 1, 2), 1e-3, randshift=False)
+    return mr.PRIDUBlock([mr.priors.L1(1e-3), prior, waves])
+
+
+BLOCKS = [mr.ADMMBlock, mr.ISTBlock, mr.FISTABlock, mr.PRIDUBlock, two]
 
 
 @pytest.mark.parametrize("block", BLOCKS)
@@ -277,7 +283,27 @@ def test_a_step_takes_the_arrays_of_the_last_one(block, monkeypatch):
     for a, b in zip(got, want, strict=True):
         assert rel(a, b) < 1e-5
     images = (more.most - less.most) / (8 * N**3)
-    assert images > (1.5 if block is mr.ADMMBlock else -0.1)
+    assert images > {mr.ADMMBlock: 1.5, two: 0.4}.get(block, -0.1)
+
+
+@pytest.mark.parametrize("block", BLOCKS)
+def test_what_a_step_keeps_for_the_gradient_may_wait_elsewhere(block, monkeypatch):
+    def learned(prior):  # its settings, whose gradient needs arrays of every step
+        made = block(prior)
+        for p in made.parameters():
+            p.requires_grad_(p.is_floating_point())
+        return made
+
+    want, moved = steps(learned), []
+
+    def aside(t):
+        moved.append(t.clone())
+        return moved[-1]
+
+    monkeypatch.setattr(_stream, "aside", aside)
+    for a, b in zip(steps(learned), want, strict=True):
+        assert rel(a, b) < 1e-5
+    assert moved and all(torch.isfinite(t.abs()).all() for t in moved)
 
 
 @pytest.mark.parametrize("block", BLOCKS)

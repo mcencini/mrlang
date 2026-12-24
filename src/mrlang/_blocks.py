@@ -194,31 +194,38 @@ class ProximalBlock(nn.Module):
         may read it."""
         return self._advance(state, normal, last)
 
+    #: What of a state a step may read after it has called a prior: these arrays
+    #: are not written into by the next step.
+    _lasting = ("b",)
+
     def _spends(self) -> bool:
         """Whether nobody sees the arrays between two steps: only mrlang's own code
         runs there, and no hook."""
-        own = "mrlang._blocks"
+        own = "mrlang._blocks", "mrlang._pridu"
         seen = [self, *self.priors, *(getattr(p, "denoiser", p) for p in self.priors)]
         hooks = nn.modules.module
         return (
-            type(self).__module__ == own
+            type(self).__module__ in own
             and not hooks._global_forward_hooks
             and not hooks._global_forward_pre_hooks
             and all(_silent(p) for p in seen)
         )
 
-    def _advance(self, state, normal, last: bool, first: bool | None = None):
-        """``first``: given by who has all the steps and shows nobody a state
-        between them; so its memory is the next step's."""
+    def _advance(self, state, normal, last: bool, theirs=None):
+        """``theirs``: given by who has all the steps and shows nobody a state
+        between them, so its memory is the next step's, but for these arrays: what
+        the caller gave to ``start``."""
         t = self._tape(state, normal)
-        inner = first is not None and isinstance(t, _tape.Native)
+        inner = theirs is not None and isinstance(t, _tape.Native)
         inner = inner and isinstance(normal, LinearOperator) and self._spends()
         t.inner = inner and not last
-        if inner and not first:
+        if inner:
             fields = [getattr(state, f.name) for f in dataclasses.fields(state)]
             fields += [v for a in fields if isinstance(a, tuple) for v in a]
             arrays = [v for v in fields if isinstance(v, torch.Tensor) and v.dim()]
-            t.spent = {id(v) for v in arrays if v is not state.b}
+            lasting = [getattr(state, name) for name in self._lasting]
+            kept = {id(v) for v in (*lasting, *theirs)}
+            t.spent = {id(v) for v in arrays} - kept
         made = t.finish((self.finish if last else self.iterate)(t, state))
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1

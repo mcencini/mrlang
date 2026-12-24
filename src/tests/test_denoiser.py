@@ -695,6 +695,17 @@ def test_attention_is_given_what_the_fused_kernels_take(heads, masked, monkeypat
 # --- how passes are launched -------------------------------------------------------
 
 
+def test_what_the_denoiser_may_take_grows_with_the_program(monkeypatch):
+    card, held = torch.device("cuda"), 0
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _: held)
+    monkeypatch.setattr(_denoiser, "_unnoticed", lambda _: 0)
+    found = []
+    for held in (0, 1 << 30, 6 << 30):  # noqa: B007
+        found.append(_denoiser._room(card) >> 20)
+    assert found == [256, 256, 614]
+    assert _denoiser._room(torch.device("cpu")) >> 20 == 256
+
+
 def tuned(speed, kinds=("last", "graph", "batch"), possible=None, takes=None, room=0):
     """What the denoiser settles for, where ``speed(way)`` is what it would measure."""
     pace, tried = _denoiser._Pace(kinds), []

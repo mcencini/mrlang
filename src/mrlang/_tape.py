@@ -204,8 +204,9 @@ class Plain:
     def prox(self, prior, v, step):
         """The proximal step of ``prior``."""
         prox = getattr(prior, "prox", prior)
-        # A state is never changed, and a proximal step may work in place.
-        return prox(v if recorded(v, step) else v.clone(), step)
+        # A state is never changed, and a proximal step may work in place, also where
+        # its size is learned and the network does not depend on it.
+        return prox(v if recorded(v) else v.clone(), step)
 
     def split(self, prior, v, step):
         """The proximal step, and ``v`` less its result."""
@@ -345,6 +346,11 @@ class Native:
     # --- operations, as in ``Plain`` ----------------------------------------------
 
     def sum(self, *terms):
+        # A fixed zero, as of the last iterate without over-relaxation: not read, so
+        # its array is free earlier.
+        zero = [isinstance(c, float) and c == 0.0 for c, _ in terms]
+        if not all(zero):
+            terms = [term for term, none in zip(terms, zero, strict=True) if not none]
         source = [(self._scalar(c), self._in(v)) for c, v in terms]
         out = self._new(self.shapes[source[0][1]])
         self.nodes.append(Node(SUM, out, source))
@@ -693,7 +699,9 @@ class _Step(torch.autograd.Function):
         ctx.plan, ctx.needs, ctx.values = plan, needs, values
         ctx.device = None if given is None else given.device
         made, saved = plan.forward(plan.saved(needs), values, inputs, spent)
-        ctx.save_for_backward(*saved)
+        ctx.aside = [_stream.aside(t) for t in saved]
+        stay = zip(saved, ctx.aside, strict=True)
+        ctx.save_for_backward(*(t if away is None else None for t, away in stay))
         return tuple(made)
 
     @staticmethod
@@ -707,8 +715,16 @@ class _Step(torch.autograd.Function):
         if len({id(g) for g in grads if g is not None}) < len(spent):
             spent = ()
         grads = [g.resolve_conj().contiguous() for g in grads if g is not None]
+        saved = [
+            (
+                t
+                if away is None
+                else away.to(ctx.plan.device, non_blocking=True, copy=True)
+            )
+            for t, away in zip(ctx.saved_tensors, ctx.aside, strict=True)
+        ]
         numbers, made = ctx.plan.backward(
-            ctx.needs, given, ctx.values, ctx.saved_tensors, grads, spent
+            ctx.needs, given, ctx.values, saved, grads, spent, None not in ctx.aside
         )
         if ctx.device is not None:
             numbers = torch.tensor(numbers, dtype=torch.float64, device=ctx.device)
@@ -764,9 +780,10 @@ class Plan:
         sums of them, by their terms."""
         return self._transposed(needs, (True,) * len(self.outputs))[1]
 
-    def backward(self, needs, given, values, saved, grads, spent=()):
+    def backward(self, needs, given, values, saved, grads, spent=(), fresh=False):
+        """``fresh``: ``saved`` are copies that nobody else reads."""
         spent = spent if any(spent) else ()
-        run, wanted, scalars = self._transposed(needs, given, spent)
+        run, wanted, scalars = self._transposed(needs, given, spent, fresh)
         have = dict(zip(self.saved(needs), saved, strict=True))
         made, numbers = run.run(values, [*(have[v] for v in wanted), *grads])
         at = {k: i for i, k in enumerate(k for k, on in enumerate(self.learned) if on)}
@@ -775,14 +792,14 @@ class Plan:
             out[at[k]] += factor * number
         return out, [None if m is None else made[m] for m in run.places]
 
-    def _transposed(self, needs, given, spent=()):
-        key = needs, given, spent
+    def _transposed(self, needs, given, spent=(), fresh=False):
+        key = needs, given, spent, fresh
         if key not in self._backward:
-            self._backward[key] = transpose(self, needs, given, spent)
+            self._backward[key] = transpose(self, needs, given, spent, fresh)
         return self._backward[key]
 
 
-def transpose(plan: Plan, needs, given, spent=()):
+def transpose(plan: Plan, needs, given, spent=(), fresh=False):
     """The list that turns the gradients of the outputs, where ``given``, into
     those of the inputs that ``needs`` them and of the learned scalars; the
     arrays of the step it reads, and what its numbers belong to."""
@@ -934,7 +951,7 @@ def transpose(plan: Plan, needs, given, spent=()):
         outputs.append(at)
     scalars = [n.grad for n in nodes if n.grad is not None]
     inputs = [*held.values(), *incoming]
-    run = Compiled(plan, nodes, shapes, inputs, outputs, (False,) * len(held) + spent)
+    run = Compiled(plan, nodes, shapes, inputs, outputs, (fresh,) * len(held) + spent)
     run.places = places
     return run, tuple(held), scalars
 

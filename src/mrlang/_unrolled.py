@@ -231,7 +231,7 @@ class Unrolled(nn.Module):
                 last = k == self.iterations - 1
                 plain = isinstance(block, ProximalBlock) and _silent(block)
                 if plain and not self.checkpoint and not self.detach:
-                    state = block._advance(state, normal, last, first=k == 0)
+                    state = block._advance(state, normal, last, theirs=(b, x0))
                 else:
                     state = self._step(block, state, normal, names, last)
             return block.output(state)

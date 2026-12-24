@@ -136,6 +136,7 @@ def main() -> None:
     meter.stop()
     del rest
     print(f"{given}: an image {image:.0f} MiB; before the step {ready:.0f} MiB; a step {took:.1f} s")  # fmt: skip # noqa: E501
+    print("passes of the denoiser:", *(pace.now for pace in D._pace.values()))
     print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
     print("|---|---|---|---|---|")
     for stage, rows in stages.rows.items():

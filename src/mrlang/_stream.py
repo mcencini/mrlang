@@ -213,6 +213,24 @@ def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> in
     return len(parts)
 
 
+#: An image of this size does not wait on the card for its gradient.
+_LARGE = 32 << 20
+
+
+def aside(t: torch.Tensor) -> torch.Tensor | None:
+    """A copy in host memory of an image that waits on a card for its gradient, where
+    it is large: there is one of every iteration, and crossing takes a hundredth of
+    the time of what is done with it.  None if it stays."""
+    if not t.is_cuda or t.numel() * t.element_size() < _LARGE:
+        return None
+    try:
+        held = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+    except RuntimeError:  # the host is short of memory too
+        return None
+    # Its memory is given on in the order of this stream, so nothing has to wait.
+    return held.copy_(t, non_blocking=True)
+
+
 def release(op: LinearOperator) -> None:
     """Drop the staging buffers and slab operators ``op`` keeps on the device."""
     split = op._kept.get("split")
