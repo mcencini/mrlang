@@ -65,6 +65,7 @@ class Machine:
     launch: float  # seconds a call costs
     products: float = 0.0  # products between transforms; 0: as the cache gives them
     fast: float = 0.0  # as ``lines``, with cuFFTDx inside; 0: no better
+    folds: float = 0.0  # products of a fold's kernel; 0: as the lines give them
     crossing: float = 6e9  # bytes from page-locked host memory, PCIe 3.0 x8
 
     def __post_init__(self):
@@ -72,6 +73,8 @@ class Machine:
             object.__setattr__(self, "fast", self.lines)
         if not self.products:
             object.__setattr__(self, "products", self.cache / 24)
+        if not self.folds:
+            object.__setattr__(self, "folds", self.lines)
 
 
 #: Raw speeds by name, for a start without measuring (``measured`` on each).
@@ -102,6 +105,7 @@ REACHED: dict[str, dict[str, float]] = {
         "launch": 0.68,
         "products": 132.0,
         "fast": 41.6,
+        "folds": 0.35,
         "crossing": 1.02,
     },
     "cpu": {
@@ -134,7 +138,8 @@ def seconds(passes: list[_counts.Pass], m: Machine) -> float:
             kept = 0.0
         total += p.moved * ((1.0 - kept) / m.memory + kept / m.cache)
         rate = m.lines if not p.library else m.apart if p.apart else m.library
-        total += p.work / rate + p.points / m.products + p.calls * m.launch
+        products = p.folds / m.folds if p.folds else p.points / m.products
+        total += p.work / rate + products + p.calls * m.launch
     return total
 
 

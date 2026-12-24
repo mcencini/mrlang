@@ -451,7 +451,7 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     transforms where a regular pattern allows them, else ``op``."""
     if type(op) is not _Compose or dtype != torch.complex64:
         return op
-    if not _cost.shortened(device) or getattr(op, "_in_lines", False):
+    if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
         return op
     key = "short", device
     if key not in op._kept:
@@ -502,12 +502,24 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
         plain, lines = _runtime.has_kernel(made, device)
         if not (_runtime.jit_enabled() or plain):
             return None
-        one_pass = lines and _in_one_pass(some)
-        if not _cost.shortened(device, short.found.together, one_pass):
+        take = _cost.shortened(device, short.found.together)
+        if take is None:
+            take = lines and _in_one_pass(some) and _quicker(made, op, device)
+        if not take:
             continue
         made._short_why = short.why()
         return made
     return None
+
+
+def _quicker(short: _Compose, whole: _Compose, device: torch.device) -> bool:
+    """Whether the kernel of a fold is faster than the whole transforms by
+    their best kernel, by the cost formula."""
+    from . import _choices  # it imports the planner, which imports this module
+
+    ways = ("plain", "lines")
+    least = min(_choices.predicted(whole, way, device) for way in ways)
+    return _choices.predicted(short, "lines", device) < least
 
 
 def _normals(factors: list):
