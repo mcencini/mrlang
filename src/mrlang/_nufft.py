@@ -1610,9 +1610,8 @@ class NUFFT(LinearOperator):
 
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
-            middle = Diagonal(
-                function(energy).real.contiguous(), full, storage=self.storage
-            )
+            T = function(energy).real.contiguous()
+            middle = Diagonal(T, full, storage=self.storage)
         else:
             # The function of every pair of coefficients, upper triangle
             # only, real when the basis is (as in _on_the_doubled_grid).

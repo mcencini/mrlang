@@ -25,10 +25,14 @@ import mrlang as mr
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from mrlang._distributed import Part
 
 CASES = {  # kind, spatial, coils, rank
     "cartesian": ("cartesian", (48, 256, 192), 16, 1),
     "subspace": ("subspace", (64, 160, 128), 8, 4),
+    "large": ("subspace", (192, 192, 192), 8, 4),
+    "large kernels": ("kernels", (192, 192, 192), 8, 4),
+    "small kernels": ("kernels", (16, 32, 24), 8, 4),
     "small": ("subspace", (16, 32, 24), 8, 4),
 }
 
@@ -59,8 +63,13 @@ def encoding(kind, spatial, coils, rank, device):
 
     def make(part):
         mine = range(coils)[part.range(coils)]
-        maps = torch.stack([rand(*spatial, seed=c) for c in mine]).to(device)
-        return mr.Sense(maps, traj=traj, basis=basis.to(device))
+        if kind == "kernels":  # the maps in k-space, never made whole
+            maps = torch.stack([rand(12, 12, 12, seed=c) for c in mine]).to(device)
+            more = dict(image_shape=(rank, *spatial), kernels=True)
+        else:
+            maps = torch.stack([rand(*spatial, seed=c) for c in mine]).to(device)
+            more = {}
+        return mr.Sense(maps, traj=traj, basis=basis.to(device), **more)
 
     return make, (rank, *spatial)
 
@@ -114,7 +123,22 @@ def process(rank, size, folder, args, name, out):
         flat = torch.view_as_real(x.clone())
         share = timed(lambda: dist.all_reduce(flat), args.times)
     peak = torch.cuda.max_memory_allocated() / 2**20 if cuda else held() - before
+    reserved = torch.cuda.max_memory_reserved() / 2**20 if cuda else 0.0
+    wrong = {}
+    if size > 1 and args.check:  # against all the coils in the first process
+        mine = {"N": A.N(x), "cg": mr.cg(A.N, x, iters=5, lam=0.1)}
+        if rank == 0:
+            whole = make(Part(0, 1, device))
+            all_of_it = {"N": whole.N(x), "cg": mr.cg(whole.N, x, iters=5, lam=0.1)}
+            wrong = {
+                f"error_{k}": f"{float((v - all_of_it[k]).norm() / all_of_it[k].norm()):.1e}"
+                for k, v in mine.items()
+            }
+        dist.barrier()
     row = dict(
+        divided=getattr(A, "_makers", None) is not None,
+        reserved_mib=reserved,
+        **wrong,
         case=name,
         low_memory=args.low_memory,
         processes=size,
@@ -130,6 +154,7 @@ def process(rank, size, folder, args, name, out):
         peaks = [None] * size
         dist.all_gather_object(peaks, peak)
         row["peak_mib"] = max(peaks)
+        row["peaks_mib"] = [round(p) for p in peaks]
     if rank == 0:
         print(
             json.dumps(
@@ -151,6 +176,7 @@ if __name__ == "__main__":
         "--each", type=int, help="threads in each process, whatever their number"
     )
     p.add_argument("--low-memory", choices=("auto", "yes", "no"), default="auto")
+    p.add_argument("--check", action="store_true", help="compare with one process")
     p.add_argument("--times", type=int, default=7)
     p.add_argument(
         "--cases", nargs="+", default=["cartesian", "subspace"], choices=CASES
