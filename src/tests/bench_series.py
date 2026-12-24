@@ -87,7 +87,8 @@ def main() -> None:
     if not card:
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     print(
-        f"{args.how}, in {len(normal.groups) or 1} calls: {shape}, {T} images, {args.coils} coils, {device}: "
+        f"{args.how}, in {len(normal.groups) or 1} calls: {shape}, "
+        f"{T} images, {args.coils} coils, {device}: "
         f"{statistics.median(took):.1f} ms, {peak / 2**20:.0f} MiB "
         f"({'whole card' if card else 'peak of the process'}), "
         f"norm {float(out.norm()):.6g}, line kernels {_runtime.LINE_CALLS}, "
