@@ -153,6 +153,25 @@ ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
 gives them up to 200 CG steps and a tolerance ten times below its own.
 
+What makes a whole run lean and fast:
+
+- **The gradient is a sum of ever smaller parts** (`_summed`). The transposed step is
+  linear, so it is applied to what the last step added, not to all of `v`. A linear
+  solve then needs fewer digits each time, relative to its right side, and no older
+  `v` is kept to compare with.
+- **Only the last pass makes the gradients of weights.** The others ask for those of
+  the state alone. PyTorch does not tell a function written in Python which gradients
+  are asked for this time, so `_autograd.images_only` does.
+- **ADMM says itself how far a step went** (`moved` on the tape). All its state follows
+  from `z + u`, which moves by `alpha (image - z)`, and both are at hand within the
+  step. So no state is kept to compare with, and a step works in the arrays of the
+  last one, as in `mr.Unrolled`. It stops when `z + u` moves by less than `tol` of its
+  norm; other blocks and `anderson` compare all arrays of two states.
+- **The recorded step is held by its place in PyTorch's graph**, not by its arrays.
+
+With a UNet at 96^3, rank 4, on the CPU the peak above operator and data went from 12.7
+to 9.7 images in the forward run and from 19.8 to 11.8 in the backward one.
+
 A prior's random shifts are left out, as there is no fixed point with them.
 
 A `mr.Batch` of scans is solved one scan after another, each to its own fixed point.

@@ -19,6 +19,7 @@ operator is made of, in forward mode, and for real arrays.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import dataclasses
 import math
@@ -169,6 +170,20 @@ class LinearSolve:
         return f"LinearSolve(iters={self.iters}, tol={self.tol:g})"
 
 
+_WITHIN = contextvars.ContextVar("mrlang_solves_within", default=0.0)
+
+
+@contextlib.contextmanager
+def within(tol: float):
+    """Linear solves in here stop at ``tol``, where their own tolerance is tighter:
+    for who knows that fewer digits are enough this time."""
+    token = _WITHIN.set(float(tol))
+    try:
+        yield
+    finally:
+        _WITHIN.reset(token)
+
+
 # --- with PyTorch ---------------------------------------------------------------------
 
 
@@ -247,6 +262,11 @@ class Plain:
             out = out - rho * (x if g is None else g.N(x))
         return out.detach()
 
+    def moved(self, change, whole) -> None:
+        """Adds the norms of ``change``, terms as for ``sum``, and of the array
+        ``whole`` to how far the step went, for who runs steps until they stop.
+        Kept from ``Native`` alone, and where that was asked for."""
+
     def finish(self, made):
         """The arrays of what a step made."""
         return made
@@ -310,6 +330,9 @@ class Native:
         self.gone: set[int] = set()
         #: Whether what it returns goes to a next step alone, gradients alike.
         self.inner = False
+        #: The squares of ``moved``, the change's and the whole's, added; None:
+        #: nobody asks.
+        self.far: list[float] | None = None
         self._begin()
 
     def _begin(self) -> None:
@@ -477,6 +500,14 @@ class Native:
 
     # --- running --------------------------------------------------------------------
 
+    def moved(self, change, whole) -> None:
+        if self.far is None or torch.is_grad_enabled():
+            return
+        for i, v in enumerate((self.sum(*change), whole)):
+            node = Node(DOT, None, [(ONE, self._in(v))] * 2)
+            node.grad = (1.0, i)
+            self.nodes.append(node)
+
     def finish(self, made):
         """The arrays of what a step made: in dictionaries, tuples, or alone."""
         self._run([v for v in _values(made) if v.tensor is None])
@@ -552,7 +583,10 @@ class Native:
             how = plan, needs, spent, self.inner, values
             made = _Step.apply(*how, given, *self.inputs)
         else:
-            made, _ = plan.forward((), values, self.inputs, spent)
+            made, _, numbers = plan.forward((), values, self.inputs, spent)
+            asked = [n.grad[1] for n in self.nodes if n.kind == DOT]
+            for i, number in zip(asked, numbers, strict=True):
+                self.far[i] += number
         found = dict(zip(unique, made, strict=True))
         for v in wanted:
             v.tensor = found[v.at]
@@ -750,7 +784,7 @@ class _Step(torch.autograd.Function):
         ctx.owned = owned
         ctx.plan, ctx.needs, ctx.values = plan, needs, values
         ctx.device = None if given is None else given.device
-        made, saved = plan.forward(plan.saved(needs), values, inputs, spent)
+        made, saved, _ = plan.forward(plan.saved(needs), values, inputs, spent)
         ctx.aside = [_stream.aside(t) for t in saved]
         stay = zip(saved, ctx.aside, strict=True)
         ctx.save_for_backward(*(t if away is None else None for t, away in stay))
@@ -807,8 +841,8 @@ class Plan:
         self._backward: dict = {}
 
     def forward(self, saved, values, inputs, spent=()):
-        """The outputs, and the arrays ``saved`` for the transpose.  Inputs that
-        are ``spent`` lose their values."""
+        """The outputs, the arrays ``saved`` for the transpose, and the numbers the
+        list has.  Inputs that are ``spent`` lose their values."""
         if not any(spent):
             spent = ()
         if (saved, spent) not in self._forward:
@@ -824,8 +858,9 @@ class Plan:
                 keep.append(v)
             made = Compiled(self, nodes, shapes, self.inputs, keep, spent)
             self._forward[saved, spent] = made
-        made, _ = self._forward[saved, spent].run(values, inputs)
-        return made[: len(self.outputs)], made[len(self.outputs) :]
+        made, numbers = self._forward[saved, spent].run(values, inputs)
+        count = len(self.outputs)
+        return made[:count], made[count:], list(numbers)
 
     def saved(self, needs) -> tuple:
         """What the transpose reads: arrays the step had, by their number, and
@@ -1414,6 +1449,8 @@ class Compiled:
                 o.c[0], o.c[1] = rho, rho * s.what.identities
                 if s.what.precond is not None:
                     s.what.precond.set(rho, o.c[1])
+        if self.linear is not None:
+            self.layer.tol = max(self.linear.tol, _WITHIN.get())
         pool = self.pool
         empty = pool.buffers
         count = 0

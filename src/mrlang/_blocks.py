@@ -198,6 +198,9 @@ class ProximalBlock(nn.Module):
     #: are not written into by the next step.
     _lasting = ("b",)
 
+    #: Whether ``iterate`` tells the tape how far the step went (``moved``).
+    measures = False
+
     def _spends(self) -> bool:
         """Whether nobody sees the arrays between two steps: only mrlang's own code
         runs there, and no hook."""
@@ -211,11 +214,18 @@ class ProximalBlock(nn.Module):
             and all(_silent(p) for p in seen)
         )
 
-    def _advance(self, state, normal, last: bool, theirs=None):
+    def _measured(self, state, normal) -> bool:
+        """Whether ``_advance`` fills ``far``."""
+        native = isinstance(self._tape(state, normal), _tape.Native)
+        return self.measures and native and self._spends()
+
+    def _advance(self, state, normal, last: bool, theirs=None, far=None):
         """``theirs``: given by who has all the steps and shows nobody a state
         between them, so its memory is the next step's, but for these arrays: what
-        the caller gave to ``start``."""
+        the caller gave to ``start``.  ``far``: a list of two numbers the tape adds
+        to, see its ``moved``."""
         t = self._tape(state, normal)
+        t.far = far
         inner = theirs is not None and isinstance(t, _tape.Native)
         inner = inner and isinstance(normal, LinearOperator) and self._spends()
         t.inner = inner and not last
@@ -360,6 +370,8 @@ class ADMMBlock(ProximalBlock):
         k: int = 0
         plans: dict = _plans()
 
+    measures = True
+
     def __init__(
         self,
         priors,
@@ -409,7 +421,7 @@ class ADMMBlock(ProximalBlock):
     def recorded(self, state: State, tol: float) -> State:
         # A step of the gradient starts its solve from zero, and has to finish it.
         a = state.linear
-        tol = min(a.tol, 0.1 * tol)
+        tol = min(a.tol, 0.1 * tol) if a.tol > 0 else 0.1 * tol  # 0: so many steps
         linear = LinearSolve(a.transforms, max(a.iters, 200), tol, a.precond)
         return dataclasses.replace(state, linear=linear)
 
@@ -447,6 +459,9 @@ class ADMMBlock(ProximalBlock):
             else:  # the gradient of alpha is one array then, image - z
                 rest = [*_gathered((1.0, old), *dual), ((-1.0, alpha), old)]
             given.append(t.sum((alpha, image), *rest))
+            # All the state follows from z + u, which moves by alpha (image - z).
+            far = [(alpha, image), (-alpha, old)]
+            t.moved(far, given[-1])
         for j in range(len(given)):
             new, given[j] = given[j], None
             prior = self.prior_at(j, s.k)

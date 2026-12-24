@@ -31,7 +31,7 @@ import torch.autograd.forward_ad as fwAD
 from torch import nn
 from torch.autograd.function import once_differentiable
 
-from . import _keeping, _networks, _reading, _stream
+from . import _autograd, _keeping, _networks, _reading, _stream
 from ._autograd import apart
 
 __all__ = ["Denoiser"]
@@ -1495,6 +1495,9 @@ class _Patched(torch.autograd.Function):
             if cuda:
                 torch.cuda.set_rng_state(ctx.cuda, device)
             needs = [bool(v) for v in ctx.needs_input_grad[1:3]]
-            dx, dsigma, totals = ctx.job.pull(g, flat, sigma, weights, needs)
+            learns = _autograd.learning()
+            wanted = weights if learns else []
+            needs[1] &= learns
+            dx, dsigma, totals = ctx.job.pull(g, flat, sigma, wanted, needs)
         ctx.job.flat = None
-        return None, dx, dsigma, *totals
+        return None, dx, dsigma, *(totals if learns else [None] * len(weights))
