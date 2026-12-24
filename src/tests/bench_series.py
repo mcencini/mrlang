@@ -32,6 +32,7 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--together", type=int, help="MiB of images in one call")
+    parser.add_argument("--toeplitz", help="how the encodings' normals run")
     args = parser.parse_args()
     device, shape, T = torch.device(args.device), tuple(args.shape), args.images
     card = device.type == "cuda"
@@ -44,7 +45,7 @@ def main() -> None:
     angle = 2.399963 * torch.arange(20 * T, device=device).reshape(T, 20, 1)
     r = torch.linspace(-0.49, 0.49, 384, device=device)
     k = torch.stack([r * angle.cos() * shape[1], r * angle.sin() * shape[0]], -1)
-    E = mr.DynamicNUFFT(k, G.oshape)
+    E = mr.DynamicNUFFT(k, G.oshape, toeplitz=args.toeplitz or True)
 
     g = torch.Generator().manual_seed(0)
     x = torch.randn(G.ishape, dtype=torch.complex64, generator=g).to(device)
@@ -86,7 +87,7 @@ def main() -> None:
     if not card:
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     print(
-        f"{args.how}: {shape}, {T} images, {args.coils} coils, {device}: "
+        f"{args.how}, in {len(normal.groups) or 1} calls: {shape}, {T} images, {args.coils} coils, {device}: "
         f"{statistics.median(took):.1f} ms, {peak / 2**20:.0f} MiB "
         f"({'whole card' if card else 'peak of the process'}), "
         f"norm {float(out.norm()):.6g}, line kernels {_runtime.LINE_CALLS}, "
