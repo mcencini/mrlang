@@ -389,6 +389,13 @@ average, 32 % at worst), in all 30 with trials (which ran in 10), 1 MiB more at
 most. Single times are less certain than the order: off by 27 % in the median,
 and by up to a factor 2 for one in ten.
 
+2-D images with many coils were a hole: at 320 x 320 with 64 coils the
+formula took line kernels, 17.3 ms where cuFFT needs 7. It counted on the
+card's cache to hold what a launch reads again, which on the A40 it does not.
+Without that, and with 33 more timings in the fit, the formula alone loses 2 %
+on average over 56 choices, 25 % at worst (6 % and 152 % before); with trials
+it finds the fastest in all 56. These are the fitted cases, not held-out ones.
+
 What the formula cannot explain is worth a look for itself: on the A40 the
 line kernels for frames in 2-D and for stacks of stars take about twice what
 their bytes and arithmetic need.

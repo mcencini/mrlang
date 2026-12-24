@@ -148,8 +148,9 @@ count at each place, or with a basis the packed upper triangle across the
 coefficients, real when the basis is): one set, where a NUFFT's Toeplitz
 normal has eight in 3-D.  `mr.Sense(maps, positions=...)` builds it.
 
-Not carried over yet: bartorch keeps the function only at the places some
-sample reaches (bit mask and prefix counts), transforms only the axes the
-positions vary along, and gathers and scatters inside the coil loop in C; here
-the gather and scatter are PyTorch index calls and the function is stored over
-the whole grid.
+The gather and scatter are compiled (`runtime/sampled.h`), over tables of
+32-bit numbers; the positions themselves are not kept. The function is made by
+the same scatter, of the weights themselves, on a grid of the places reached:
+on the card, a pair of coefficients at a time, with no array of the whole grid.
+It is stored at the places reached and read through a table where that is
+smaller (`grid_compress`).

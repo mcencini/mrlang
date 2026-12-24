@@ -1069,6 +1069,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
     if into is not None:
         there = into.device == device and into.is_contiguous() and not split.post
         into = into if there and split.summed else None
+    from ._apply import one_kernel
     from ._runtime import LINE_CALLS, can_add
 
     calls = kept["calls"] = kept.get("calls", 0) + 1
@@ -1104,7 +1105,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
                 # The next slabs of this size are the same kernel, which has
                 # said whether it can add to what is there.
                 now = LINE_CALLS["fused"], LINE_CALLS["plain"]
-                once = now == (ran[0] + 1, ran[1])
+                once = now == (ran[0] + 1, ran[1]) and one_kernel(op_k, xin)
                 sure = once and piece.is_contiguous() and can_add(device)
         if two:
             released[buf] = torch.cuda.Event()
