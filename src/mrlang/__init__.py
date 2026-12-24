@@ -64,6 +64,7 @@ from ._precond import Circulant
 from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
 from ._pulse import play_pulse, spinors
+from ._rigid import JointPoses, RigidTransform, ShotSense
 from ._runtime import (
     counters,
     cpu_level,
@@ -88,6 +89,9 @@ __all__ = [
     "Sampled",
     "DynamicNUFFT",
     "Segmented",
+    "ShotSense",
+    "JointPoses",
+    "RigidTransform",
     "Wave",
     "wave_psf",
     "wisdom",

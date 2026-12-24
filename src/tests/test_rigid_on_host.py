@@ -1,0 +1,120 @@
+"""The card's kernels for rigid motion (runtime/cuda/rigid.cu), run on the CPU against
+the CPU's own code, which test_rigid.py checks."""
+
+import ctypes
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _rigid
+from mrlang._runtime import rigid_library, runtime
+from test_algebra import cplx, rel
+from test_rigid import SHOTS, VOXEL, masks, poses
+
+pytestmark = [
+    pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++"),
+    pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources"),
+    pytest.mark.skipif(rigid_library("cpu") is None, reason="no rigid module"),
+]
+SHAPE, COILS = (6, 12, 10), 3
+
+
+@pytest.fixture(scope="module")
+def entry(tmp_path_factory):
+    lib = card_on_host.library("rigid", tmp_path_factory.mktemp("rigid"))
+    run = lib.mrlang_cuda_rigid
+    run.argtypes, run.restype = [ctypes.c_void_p] * 2, ctypes.c_int64
+    # The card's transform takes what the host's does.
+    return lambda device: (run, runtime("cpu").mrlang_cpu_fft_c2c_f32, True)
+
+
+@pytest.fixture
+def both(entry, monkeypatch):
+    """A function's answers from the host's kernels and from the card's."""
+
+    def run(function):
+        host = function()
+        with monkeypatch.context() as m:
+            m.setattr(_rigid, "_entry", entry)
+            return host, function()
+
+    return run
+
+
+def close(pair, within=1e-6):
+    for a, b in zip(*pair, strict=True):
+        assert rel(b, a) < within
+
+
+def test_a_volume_moved(both):
+    turns, shifts = poses()
+
+    def moved():
+        x = cplx(*SHAPE, seed=1).requires_grad_()
+        d = shifts[1].clone().requires_grad_()
+        T = mr.RigidTransform(SHAPE, VOXEL, turns[1], d)
+        y, z = T(x), T.H(x)
+        g = cplx(*SHAPE, seed=2)
+        found = [
+            t
+            for of in (y, z)
+            for t in torch.autograd.grad(of, (x, d), g, retain_graph=True)
+        ]
+        still = x.detach(), d.detach()
+        along = _rigid._jvp(
+            lambda x, d: mr.RigidTransform(SHAPE, VOXEL, turns[1], d)(x), still, still
+        )
+        return [y.detach(), z.detach(), *found, along]
+
+    close(both(moved), 2e-6)
+
+
+def lines(kind):
+    if kind in ("lattice", "random"):
+        return {"masks": masks(kind, SHAPE)}
+    # Two slices at once, half a field of view apart, and a factor a line.
+    nz, ny, _ = SHAPE
+    phases = torch.zeros(nz, nz // 2, dtype=torch.complex64)
+    for g in range(nz // 2):
+        phases[g, g], phases[g + nz // 2, g] = 1, -1j
+    where = [
+        [(g, y) for g in range(nz // 2) for y in range(s, ny, SHOTS)]
+        for s in range(SHOTS)
+    ]
+    where = torch.tensor(where)
+    more = {"weights": cplx(*where.shape[:2], seed=5)}
+    if kind == "a basis":
+        more["basis"] = cplx(2, SHOTS, seed=6)
+    return {"positions": where, "slice_phase": phases, **more}
+
+
+@pytest.mark.parametrize("room", ["least", "half a volume"])
+@pytest.mark.parametrize("kind", ["lattice", "random", "slices", "a basis"])
+def test_lines_of_shots(kind, room, both, monkeypatch):
+    maps = cplx(COILS, *SHAPE, seed=1)
+    E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=maps[1], **lines(kind))
+    if room == "least":  # a coil at a time
+        real = _rigid._ShotLines._room
+
+        def least(self, t, way):
+            nz, ny, nx = self.grid
+            self = type("Grid", (), {"grid": (nz, ny, nx)})
+            rows = t["residue"].numel()
+            if way != _rigid.NORMAL:
+                return nz * rows * nx
+            sets = t["group"][1:] - t["group"][:-1]
+            return int(sets.max()) * (ny + rows) * nx
+
+        assert real is not least
+        monkeypatch.setattr(_rigid._ShotLines, "_room", least)
+
+    def answers():
+        turns, shifts = poses()
+        d = shifts.clone().requires_grad_()
+        A = E.posed(turns, shifts)
+        x, y = cplx(*A.ishape, seed=2), cplx(*A.oshape, seed=3)
+        (found,) = torch.autograd.grad(E.posed(turns, d)(x), d, y)
+        return A(x), A.H(y), A.N(x), found
+
+    close(both(answers), 2e-6)
