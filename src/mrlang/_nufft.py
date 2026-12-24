@@ -2154,6 +2154,7 @@ class _SenseNUFFT(LinearOperator):
 
     _native = True
     _into = True  # writes where it is told to
+    _adds = True  # or adds to what is there
     _label = "cuFINUFFT, coil maps and weights fused"
 
     def __init__(self, nufft: NUFFT, maps: torch.Tensor) -> None:
@@ -2199,7 +2200,8 @@ class _SenseNUFFT(LinearOperator):
             return None
         return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
 
-    def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, into=None, add=False) -> torch.Tensor:
+        """``add``: to what ``into`` holds, which must then be fit to take it."""
         n = self.nufft
         n._take_turn()
         if x.device != n.traj.device or self.maps.device != x.device:
@@ -2210,13 +2212,15 @@ class _SenseNUFFT(LinearOperator):
         fits = into is not None and into.device == x.device
         if fits and into.dtype == torch.complex64 and into.is_contiguous():
             out = into.view(self.oshape)
+        elif add:
+            raise ValueError("coils can only be added to complex64 without gaps")
         else:
             out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
         x = x.contiguous()
         image, samples = (out, x) if self.adjoint else (x, out)
         coils = self.maps.shape[0]
 
-        def run(image, weights, add=False):
+        def run(image, weights, add):
             n._points.run_on_card(
                 self.adjoint,
                 coils,
@@ -2229,7 +2233,7 @@ class _SenseNUFFT(LinearOperator):
             )
 
         if n.basis is None:
-            run(image, n.weights)
+            run(image, n.weights, add)
             return out
         B = n.basis
         frames = (*B.shape[1:], *(1,) * (len(n.samples) - B.dim() + 1))
@@ -2238,7 +2242,7 @@ class _SenseNUFFT(LinearOperator):
             row = row.expand(n.samples) if n.weights is None else row * n.weights
             row = row.to(torch.complex64).contiguous()
             # Every coefficient has an image; the samples are their sum.
-            run(image[a], row, add=not self.adjoint and a > 0)
+            run(image[a], row, add or (a > 0 and not self.adjoint))
         return out
 
     def _name(self) -> str:
