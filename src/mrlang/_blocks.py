@@ -38,6 +38,7 @@ from torch import nn
 
 from . import _tape
 from ._autograd import apart
+from ._linop import LinearOperator
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
 from ._tape import LinearSolve
@@ -190,11 +191,46 @@ class ProximalBlock(nn.Module):
     def forward(self, state, normal, last: bool = False):
         """The state after one more iteration; after the ``last``, only ``output``
         may read it."""
+        return self._advance(state, normal, last)
+
+    def _spends(self) -> bool:
+        """Whether nobody sees the arrays between two steps: only mrlang's own code
+        runs there, and no hook."""
+        own = "mrlang._blocks"
+        seen = [self, *self.priors, *(getattr(p, "denoiser", p) for p in self.priors)]
+        hooks = nn.modules.module
+        return (
+            type(self).__module__ == own
+            and not hooks._global_forward_hooks
+            and not hooks._global_forward_pre_hooks
+            and all(_silent(p) for p in seen)
+        )
+
+    def _advance(self, state, normal, last: bool, first: bool | None = None):
+        """``first``: given by who has all the steps and shows nobody a state
+        between them; so its memory is the next step's."""
         t = self._tape(state, normal)
+        inner = first is not None and isinstance(t, _tape.Native)
+        inner = inner and isinstance(normal, LinearOperator) and self._spends()
+        t.inner = inner and not last
+        if inner and not first:
+            fields = [getattr(state, f.name) for f in dataclasses.fields(state)]
+            fields += [v for a in fields if isinstance(a, tuple) for v in a]
+            arrays = [v for v in fields if isinstance(v, torch.Tensor) and v.dim()]
+            t.spent = {id(v) for v in arrays if v is not state.b}
         made = t.finish((self.finish if last else self.iterate)(t, state))
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
         return dataclasses.replace(state, **made)
+
+
+def _silent(module) -> bool:
+    """A part of mrlang's without a hook, which keeps no array it was given."""
+    if not type(module).__module__.startswith("mrlang."):
+        return False
+    return not isinstance(module, nn.Module) or not (
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
+    )
 
 
 class ISTBlock(ProximalBlock):
@@ -368,15 +404,19 @@ class ADMMBlock(ProximalBlock):
     def iterate(self, t, s: State) -> dict:
         x, e, rho, scale = self._solve(t, s)
         G, alpha = s.linear.G, self.value(self.alpha)
-        made = []
-        for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
+        given = []  # to all the priors first: then nobody reads the old z and u
+        for g, z, u in zip(G, s.z, s.u, strict=True):
             image = x if g is None else t.apply(g, x)
             if isinstance(alpha, float):
                 old = [(1.0 - alpha, z)]
             else:  # the gradient of alpha is one array then, image - z
                 old = [(1.0, z), ((-1.0, alpha), z)]
-            w = t.sum((alpha, image), *old, (scale, u))
+            given.append(t.sum((alpha, image), *old, (scale, u)))
+        made = []
+        for j in range(len(given)):
+            w, given[j] = given[j], None
             made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
+            del w
         z, u = zip(*made, strict=True) if made else ((), ())
         return {"x": x, "z": z, "u": u, "e": e, "rho": rho}
 

@@ -17,7 +17,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ._autograd import apart
 from ._batch import Batch, together
-from ._blocks import ProximalBlock
+from ._blocks import ProximalBlock, _silent
 from ._denoiser import Denoiser
 from ._keeping import Keeping, current
 from ._stream import _bytes
@@ -229,7 +229,11 @@ class Unrolled(nn.Module):
                     state = _with(state, names, [t.detach() for t in _tensors(state, names)])  # fmt: skip # noqa: E501
                 block = self.block(k)
                 last = k == self.iterations - 1
-                state = self._step(block, state, normal, names, last)
+                plain = isinstance(block, ProximalBlock) and _silent(block)
+                if plain and not self.checkpoint and not self.detach:
+                    state = block._advance(state, normal, last, first=k == 0)
+                else:
+                    state = self._step(block, state, normal, names, last)
             return block.output(state)
 
     def _keeping(self, scans: int = 1):

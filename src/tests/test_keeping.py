@@ -1,9 +1,11 @@
 """What the training of an unrolled network keeps, and what it computes again."""
 
+import contextlib
+
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _denoiser, _keeping, _networks, _reading
+from mrlang import _denoiser, _keeping, _networks, _reading, _stream, _tape
 from test_algebra import DEVICES, cplx, rel
 from torch import nn
 
@@ -215,3 +217,90 @@ def test_a_network_is_recorded_with_fewer_arrays(dtype):
     (more, want), (less, got) = grads(False), grads(True)
     assert less < 0.7 * more
     assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
+
+
+class Watched(torch.utils._python_dispatch.TorchDispatchMode):
+    """The most bytes that new arrays held together."""
+
+    def __init__(self):
+        super().__init__()
+        self.held, self.most, self.seen = 0, 0, {}
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for t in torch.utils._pytree.tree_leaves(out):
+            if isinstance(t, torch.Tensor) and t.device.type != "meta":
+                self.seen[t.untyped_storage()._cdata] = t.untyped_storage()._weak_ref()
+        alive = {
+            k: torch.UntypedStorage._new_with_weak_ptr(ref)
+            for k, ref in self.seen.items()
+        }
+        self.most = max(self.most, sum(s.nbytes() for s in alive.values() if s))
+        self.seen = {k: self.seen[k] for k, s in alive.items() if s is not None}
+        return out
+
+
+class Smaller(nn.Module):
+    def forward(self, x):
+        return 0.9 * x
+
+
+def steps(block, watched=None, hook=None, **how):
+    """An unrolled network whose steps are all there is, and its gradient."""
+    D = mr.Denoiser(Smaller(), None, spatial=3, device="cpu", dtype=None, **how)
+    if hook is not None:
+        D.register_forward_hook(hook)
+    model = mr.Unrolled(block(mr.priors.ImplicitPrior(D)), 6)
+    A, b = encoding("cpu"), cplx(N, N, N, seed=4)
+    A.N(b)
+    b.requires_grad_()
+    x0 = cplx(N, N, N, seed=6)
+    before = x0.clone()
+    with watched or contextlib.nullcontext():
+        x = model(A.N, b, x0)
+        loss = x.abs().square().sum()
+        (once,) = torch.autograd.grad(loss, b, retain_graph=True)
+        (twice,) = torch.autograd.grad(loss, b)
+    assert torch.equal(x0, before) and torch.equal(once, twice)
+    return x.detach(), once
+
+
+BLOCKS = [mr.ADMMBlock, mr.ISTBlock, mr.FISTABlock]
+
+
+@pytest.mark.parametrize("block", BLOCKS)
+def test_a_step_takes_the_arrays_of_the_last_one(block, monkeypatch):
+    less, more = Watched(), Watched()
+    got = steps(block, less)
+    monkeypatch.setattr(_tape, "_ALONE", None)
+    want = steps(block, more)
+    for a, b in zip(got, want, strict=True):
+        assert rel(a, b) < 1e-5
+    images = (more.most - less.most) / (8 * N**3)
+    assert images > (1.5 if block is mr.ADMMBlock else -0.1)
+
+
+@pytest.mark.parametrize("block", BLOCKS)
+def test_an_array_that_somebody_may_have_is_left_alone(block):
+    kept = []
+
+    def hook(module, given, out):
+        kept.append((out, out.detach().clone()))
+
+    steps(block, hook=hook)
+    assert kept and all(torch.equal(a.detach(), b) for a, b in kept)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_arrays_that_a_solve_does_not_need_wait_on_the_host(device, monkeypatch):
+    want = trained(mr.ADMMBlock, device)[0]
+    asked = []
+
+    def apart(like, vectors, where, parts):
+        asked.append(len(parts))
+        return len(parts)
+
+    monkeypatch.setattr(_stream, "apart", apart)
+    for a, b in zip(trained(mr.ADMMBlock, device)[0], want, strict=True):
+        assert rel(a, b) < 1e-5
+    assert asked and max(asked) >= 2

@@ -34,7 +34,7 @@ from ._autograd import live, recorded
 from ._linop import LinearOperator
 from ._solvers import _penalised
 
-RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
+RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE, NORM = range(9)
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 TERMS = 4
 READY = 3  # a solve whose residual at the start is known
@@ -86,6 +86,35 @@ def compiled(prior, shape) -> tuple[int, object] | None:
         layout = _native.layout(shape, joint)
         return None if layout is None else (SHRINK, layout)
     return None
+
+
+def _counts(t: torch.Tensor) -> tuple[int, int]:
+    """How many hold a tensor, and its memory, in PyTorch's own books."""
+    memory = t.untyped_storage()
+    return t._use_count(), torch._C._storage_Use_Count(memory._cdata)
+
+
+try:
+    _ALONE = _counts(torch.empty(1))
+except (AttributeError, TypeError, RuntimeError):  # PyTorch's own, and may go
+    _ALONE = None
+
+
+def _less_one(counts):
+    return counts[0] - 1, counts[1]
+
+
+def alone(t: torch.Tensor) -> bool:
+    """Whether nothing but Python's one object refers to ``t`` or its memory: no
+    view, no graph that saved it, no other place its gradient goes to."""
+    if _ALONE is None or t.is_conj() or not t.is_contiguous():
+        return False
+    if t.numel() * t.element_size() != t.untyped_storage().nbytes():
+        return False
+    holders, seen = _ALONE
+    if t._is_view():  # of what a function returned, which has nobody else either
+        return _counts(t) == (holders, seen + 1) == _less_one(_counts(t._base))
+    return _counts(t) == _ALONE
 
 
 class LinearSolve:
@@ -195,8 +224,9 @@ class Node:
         self.point = None  # TANGENT, MASK: the array where, and
         self.lifted = False  # whether that is the shrinkage's result
         self.grad = None  # DOT, TANGENT: what the number belongs to
-        self.start = None  # SOLVE
-        self.known = None  # SOLVE that resumes: e and b, see ``Plain.resume``
+        self.start, self.started = None, False  # SOLVE
+        # SOLVE that resumes: e and b, see ``Plain.resume``, or nothing after a NORM.
+        self.known = None
 
     def reads(self):
         extra = (self.point, self.start, *(self.known or ()))
@@ -215,6 +245,12 @@ class Native:
 
     def __init__(self, normal, like: torch.Tensor, plans: dict) -> None:
         self._normal, self.like, self.plans = normal, like, plans
+        #: Arrays nobody reads after this step, by identity: the list that reads
+        #: one writes into it, and ``gone`` has it then.
+        self.spent: set[int] = set()
+        self.gone: set[int] = set()
+        #: Whether what it returns goes to a next step alone, gradients alike.
+        self.inner = False
         self._begin()
 
     def _begin(self) -> None:
@@ -234,10 +270,15 @@ class Native:
         t = v.tensor if isinstance(v, Value) else v
         if t is None:
             return v.at
+        self._there(t)
         if id(t) not in self.known:
             self.known[id(t)] = self._new(t.shape)
             self.inputs.append(t)
         return self.known[id(t)]
+
+    def _there(self, t: torch.Tensor) -> None:
+        if id(t) in self.gone:
+            raise RuntimeError("a step read an array of the last one after its end")
 
     def _scalar(self, c):
         factor, c = c if isinstance(c, tuple) else (1.0, c)
@@ -332,7 +373,7 @@ class Native:
             terms = [(c, self.materialize(v)) for c, v in terms]
             start = self.materialize(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
-        e, at = e.detach(), self._in(b)
+        e, at = e.detach() if e.requires_grad else e, self._in(b)
         x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
         node = self.nodes[-1]
         node.known = self._in(e), at
@@ -350,6 +391,7 @@ class Native:
     def materialize(self, v) -> torch.Tensor:
         """One array now.  Others that the step still refers to are made too."""
         if isinstance(v, torch.Tensor):
+            self._there(v)
             return v
         if v.tensor is None:
             self._run([w for r in self.pending if (w := r()) is not None])
@@ -402,10 +444,13 @@ class Native:
             )
             self.plans[key] = plan
         needs = tuple(torch.is_grad_enabled() and t.requires_grad for t in self.inputs)
+        spent = tuple(id(t) in self.spent and alone(t) for t in self.inputs)
+        self.gone |= {id(t) for t, on in zip(self.inputs, spent, strict=True) if on}
         if any(needs) or given is not None:
-            made = _Step.apply(plan, needs, values, given, *self.inputs)
+            how = plan, needs, spent, self.inner, values
+            made = _Step.apply(*how, given, *self.inputs)
         else:
-            made, _ = plan.forward((), values, self.inputs)
+            made, _ = plan.forward((), values, self.inputs, spent)
         found = dict(zip(unique, made, strict=True))
         for v in wanted:
             v.tensor = found[v.at]
@@ -561,11 +606,12 @@ class _Step(torch.autograd.Function):
     """A list as one node of PyTorch's graph."""
 
     @staticmethod
-    def forward(ctx, plan, needs, values, given, *inputs):
+    def forward(ctx, plan, needs, spent, owned, values, given, *inputs):
         ctx.set_materialize_grads(False)
+        ctx.owned = owned
         ctx.plan, ctx.needs, ctx.values = plan, needs, values
         ctx.device = None if given is None else given.device
-        made, saved = plan.forward(plan.saved(needs), values, inputs)
+        made, saved = plan.forward(plan.saved(needs), values, inputs, spent)
         ctx.save_for_backward(*saved)
         return tuple(made)
 
@@ -574,19 +620,22 @@ class _Step(torch.autograd.Function):
     def backward(ctx, *grads):
         given = tuple(g is not None for g in grads)
         if not any(given):
-            return (None,) * (4 + len(ctx.needs))
+            return (None,) * (6 + len(ctx.needs))
+        # Gradients from the step after this one, which only this one reads.
+        spent = tuple(ctx.owned and alone(g) for g in grads if g is not None)
+        if len({id(g) for g in grads if g is not None}) < len(spent):
+            spent = ()
         grads = [g.resolve_conj().contiguous() for g in grads if g is not None]
         numbers, made = ctx.plan.backward(
-            ctx.needs, given, ctx.values, ctx.saved_tensors, grads
+            ctx.needs, given, ctx.values, ctx.saved_tensors, grads, spent
         )
         if ctx.device is not None:
             numbers = torch.tensor(numbers, dtype=torch.float64, device=ctx.device)
         else:
             numbers = None
         made = iter(made)
-        return None, None, None, numbers, *[
-            next(made) if n else None for n in ctx.needs
-        ]  # fmt: skip
+        made = [next(made) if n else None for n in ctx.needs]
+        return None, None, None, None, None, numbers, *made
 
 
 class Plan:
@@ -608,9 +657,12 @@ class Plan:
         self._forward: dict = {}
         self._backward: dict = {}
 
-    def forward(self, saved, values, inputs):
-        """The outputs, and the arrays ``saved`` for the transpose."""
-        if saved not in self._forward:
+    def forward(self, saved, values, inputs, spent=()):
+        """The outputs, and the arrays ``saved`` for the transpose.  Inputs that
+        are ``spent`` lose their values."""
+        if not any(spent):
+            spent = ()
+        if (saved, spent) not in self._forward:
             nodes, shapes, keep = list(self.nodes), list(self.shapes), [*self.outputs]
             for v in saved:
                 if isinstance(v, tuple):  # a sum that only the transpose reads
@@ -621,8 +673,9 @@ class Plan:
                     node = Node(SUM, v, [((c, ()), w) for c, w in terms])
                     nodes.insert(max(at, default=-1) + 1, node)
                 keep.append(v)
-            self._forward[saved] = Compiled(self, nodes, shapes, self.inputs, keep)
-        made, _ = self._forward[saved].run(values, inputs)
+            made = Compiled(self, nodes, shapes, self.inputs, keep, spent)
+            self._forward[saved, spent] = made
+        made, _ = self._forward[saved, spent].run(values, inputs)
         return made[: len(self.outputs)], made[len(self.outputs) :]
 
     def saved(self, needs) -> tuple:
@@ -630,8 +683,9 @@ class Plan:
         sums of them, by their terms."""
         return self._transposed(needs, (True,) * len(self.outputs))[1]
 
-    def backward(self, needs, given, values, saved, grads):
-        run, wanted, scalars = self._transposed(needs, given)
+    def backward(self, needs, given, values, saved, grads, spent=()):
+        spent = spent if any(spent) else ()
+        run, wanted, scalars = self._transposed(needs, given, spent)
         have = dict(zip(self.saved(needs), saved, strict=True))
         made, numbers = run.run(values, [*(have[v] for v in wanted), *grads])
         at = {k: i for i, k in enumerate(k for k, on in enumerate(self.learned) if on)}
@@ -640,14 +694,14 @@ class Plan:
             out[at[k]] += factor * number
         return out, [None if m is None else made[m] for m in run.places]
 
-    def _transposed(self, needs, given):
-        key = needs, given
+    def _transposed(self, needs, given, spent=()):
+        key = needs, given, spent
         if key not in self._backward:
-            self._backward[key] = transpose(self, needs, given)
+            self._backward[key] = transpose(self, needs, given, spent)
         return self._backward[key]
 
 
-def transpose(plan: Plan, needs, given):
+def transpose(plan: Plan, needs, given, spent=()):
     """The list that turns the gradients of the outputs, where ``given``, into
     those of the inputs that ``needs`` them and of the learned scalars; the
     arrays of the step it reads, and what its numbers belong to."""
@@ -774,7 +828,7 @@ def transpose(plan: Plan, needs, given):
         outputs.append(at)
     scalars = [n.grad for n in nodes if n.grad is not None]
     inputs = [*held.values(), *incoming]
-    run = Compiled(plan, nodes, shapes, inputs, outputs)
+    run = Compiled(plan, nodes, shapes, inputs, outputs, (False,) * len(held) + spent)
     run.places = places
     return run, tuple(held), scalars
 
@@ -874,13 +928,20 @@ class Compiled:
     """A list of operations for C++, which gives every array it makes a
     place in memory for as long as somebody reads it."""
 
-    def __init__(self, plan: Plan, nodes, shapes, inputs, outputs) -> None:
+    def __init__(self, plan: Plan, nodes, shapes, inputs, outputs, spent=()) -> None:
         nodes, shapes = simplified(nodes, outputs), list(shapes)
         dtype, device = plan.dtype, plan.device
         self.inputs, self.outputs = list(inputs), list(outputs)
+        spent = {v for v, on in zip(self.inputs, spent, strict=False) if on}
+        self.spent = spent - set(self.outputs)  # their memory is this list's
         self.device = device
         steps = self._lower(nodes, shapes)
         self._place(steps, shapes)
+        # What a solve does not need may wait for its end in host memory.
+        at = next((i for i, s in enumerate(steps) if s.kind == SOLVE), len(steps))
+        later = {v for s in steps[at + 1 :] for v in s.reads()}
+        during = set(steps[at].reads()) if at < len(steps) else set()
+        self.idle = [v for v in self.inputs if v in (self.spent & later) - during]
         pool = self.pool = _Cells(self.cells, dtype, device)
         own = set(range(len(self.cells))) - {self.cell[v] for v in self.inputs}
         entries = sum(math.prod(self.cells[k]) for k in own)
@@ -922,10 +983,10 @@ class Compiled:
                 o.program = ctypes.pointer(self._view(s.what))
             elif s.kind == SOLVE:
                 o.system = ctypes.pointer(self._system(plan.normal))
-                o.terms = int(s.start is not None)
+                o.terms = int(s.started)
                 if s.known is not None:
                     o.terms = READY
-                    o.input[0], o.input[1] = (self.cell[v] for v in s.known)
+                    o.input[0], o.input[1] = [self.cell[v] for v in s.known] or (-1, -1)  # fmt: skip # noqa: E501
         linear = self.linear
         self.layer = Layer(
             self.ops,
@@ -961,10 +1022,19 @@ class Compiled:
                 n.room = [self._extra(shapes, n.out) for _ in range(3)]  # r, p, q
                 if n.dual is not None:
                     n.room[0] = n.dual
+                if n.known:
+                    # The right side by itself, as its norm is what the tolerance is
+                    # of: then nobody needs e beside the residual made of it.
+                    e, b = n.known
+                    if e in (v for _, v in n.source):
+                        n.known = ()
+                        whole = [(c, b if v == e else v) for c, v in n.source]
+                        if n.what.tol > 0:
+                            steps.append(Node(NORM, None, whole))
                 steps.append(Node(SUM, n.room[0], n.source))
                 start = [] if n.start is None else [(ONE, n.start)]
                 steps.append(Node(SUM, n.out, start))
-                n.source = []
+                n.source, n.started, n.start = [], n.start is not None, None
             steps.append(n)
         return steps
 
@@ -984,7 +1054,8 @@ class Compiled:
                     first.setdefault(v, i)
                     last[v] = i
         for v in (*self.inputs, *self.outputs):
-            last[v] = len(steps)
+            if v not in self.spent:
+                last[v] = len(steps)
         self.cells: list[tuple[int, ...]] = []
         self.cell: dict[int, int] = {}
         busy: list[list[tuple[int, int]]] = []
@@ -1001,8 +1072,18 @@ class Compiled:
                 for v in (s.out, *s.room):
                     occupy(v, len(self.cells), (first[v], last[v]))
         for v in self.inputs:
-            occupy(v, len(self.cells), (-1, last[v]))
-            first[v] = -1
+            first[v], end = -1, last.get(v, -1)
+            # One that is spent lends its memory to a vector of the solve, whose
+            # first value may be a sum with it.
+            free = [
+                k
+                for k in range(len(self.cells) if v in self.spent else 0)
+                if self.cells[k] == shapes[v]
+                and all(
+                    end < a or (end == a and steps[a].kind == SUM) for a, _ in busy[k]
+                )
+            ]
+            occupy(v, free[0] if free else len(self.cells), (-1, end))
         for v in sorted(first, key=first.get):
             if v in self.cell:
                 continue
@@ -1072,6 +1153,19 @@ class Compiled:
                     s.what.precond.set(rho, o.c[1])
         pool = self.pool
         empty = pool.buffers
+        count = 0
+        if self.idle:
+            sizes = [math.prod(self.cells[self.cell[v]]) for v in self.idle]
+            sizes = [size / max(self.like.numel(), 1) for size in sizes]
+            count = _stream.apart(self.like, self.vectors, self.device, sizes)
+        inputs = list(inputs)
+        for v in self.idle[:count]:
+            k = self.inputs.index(v)
+            host = _native._room(self.like, self.device, inputs[k].shape, apart=True)
+            host.copy_(inputs[k], non_blocking=True)
+            inputs[k].untyped_storage().resize_(0)
+            inputs[k] = host
+        waited = {self.cell[v] for v in self.idle[:count]}
         given = {self.cell[v]: t for v, t in zip(self.inputs, inputs, strict=True)}
         # Only an operator that Python starts asks what memory there is.
         alone = all(p.native for p in self._programs.values())
@@ -1094,6 +1188,14 @@ class Compiled:
                     back[v] if v in back else pool.buffers[self.cell[v]]
                     for v in self.outputs
                 ]
+                if waited:
+                    _native._settle(self.device)
+                    pool.buffers = []  # the vectors go before results come back
+                    made = [t.to(self.device) for t in made]
+                results = {self.cell[v] for v in self.outputs}
+                for v in self.spent:  # what no result took
+                    if self.cell[v] not in results | waited:
+                        back[v].untyped_storage().resize_(0)
             finally:
                 pool.buffers, pool.error = empty, None
         return made, self.numbers[: self.count]
