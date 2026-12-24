@@ -1,5 +1,6 @@
-"""Peak card memory of a call, for the benchmarks."""
+"""Peak memory of a call, of a card and of the host, for the benchmarks."""
 
+import pathlib
 import threading
 
 import torch
@@ -45,3 +46,16 @@ def peaks(f, device: str) -> str:
     f()  # kernels are loaded once, for the life of the process
     counted, taken = peak(f)
     return f"  peak {counted:.1f} MiB (card {taken:.1f})"
+
+
+def host_peak(f) -> float:
+    """MiB of host memory that ``f()`` adds at its highest (Linux only)."""
+
+    def now(field):
+        lines = pathlib.Path("/proc/self/status").read_text().splitlines()
+        return next(int(x.split()[1]) for x in lines if x.startswith(field)) / 1024
+
+    before = now("VmRSS")
+    pathlib.Path("/proc/self/clear_refs").write_text("5")  # forget the high mark
+    f()
+    return now("VmHWM") - before

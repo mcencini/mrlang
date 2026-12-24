@@ -90,13 +90,13 @@ after a two-stream ordering bug that bartorch's code already guarded against.
 | Only the places the samples reach | `compress_psf`, `spread_mask`, same file | Missing. |
 | Two and eight sets in one kernel | `ops/paired.cu`, `paired_rank.cu`, `octet.cu` | Missing. |
 
-iGROG (bartorch `src/bartorch/tools/_igrog.py`, `src/csrc/ops/grog.c`) is the
-other route bartorch studied: gridded data make the operator Cartesian, which
-cuts the transforms by eight in 3-D.  Matteo's finding on real data with
-mri2qmap-bartorch is that it usually needs ROVir beforehand to avoid
+iGROG is the other route bartorch studied: gridded data make the operator
+Cartesian, which cuts the transforms by eight in 3-D.  Matteo's finding on real
+data with mri2qmap-bartorch is that it usually needs ROVir beforehand to avoid
 artifacts.  So the frequency sets are the default, and iGROG is the faster
-option for data prepared with ROVir; the tool itself stays in bartorch and
-mrlang's Cartesian operators take its output.
+option for data prepared with ROVir, which the caller asks for: it is a tool
+(`mrlang.tools.igrog`, see "Samples that lie on the grid"), and nothing in the
+core imports it or picks it.
 
 The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with BART's `src/iter/italgos.c` and
 `src/iter/admm.c` (2026-12-22):
@@ -154,3 +154,31 @@ the same scatter, of the weights themselves, on a grid of the places reached:
 on the card, a pair of coefficients at a time, with no array of the whole grid.
 It is stored at the places reached and read through a table where that is
 smaller (`grid_compress`).
+
+`tools.igrog` moves non-Cartesian samples there (`src/mrlang/_igrog.py`,
+`runtime/igrog.h`).  It is bartorch's gridder (`src/bartorch/tools/_igrog.py`,
+`src/csrc/ops/grog.c` and `grog.cu`), with the same kernels and less held:
+
+- Grid points and sources are found inside the kernel.  bartorch lists the
+  targets first, 48 bytes of indices each, and mri2qmap-bartorch sorts them by
+  frame.  Here the results lie as the samples do, with -1 at the places off the
+  grid, which is the layout `mr.Sampled` reads (`places=`).
+- `Q(-d)` is the adjoint of `Q(d)`, so half of the correlation's table is made:
+  41 MB for 6 coils, one group's at a time.
+- On the host, as many samples are solved side by side as a vector register has
+  lanes.  A readout is copied before it is overwritten, so `out=y` works.
+- A card gets `batch` samples at a time.  Its kernel takes 36 coils with 3
+  sources, where bartorch stops at 16.
+
+5,034,000 samples (500 frames of 6 spirals), 6 coils, a grid of 256^3, four
+calibrations of 24^3, on 4 threads of a 2.1 GHz Xeon (`bench/gridding.py`,
+bartorch 0.0.63):
+
+| | time | host memory added |
+|---|---|---|
+| bartorch | 36.5 s | 1826 MiB |
+| mrlang | 3.8 s | 348 MiB, 230 of them the result |
+| mrlang, `out=y` | 3.8 s | 174 MiB |
+
+The two differ by 8e-5 on samples that are pure noise and by 3e-6 on those of an
+object; mrlang is the nearer of the two to the kernels in double precision.

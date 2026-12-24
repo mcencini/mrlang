@@ -502,6 +502,11 @@ def pulse_library(kind: str) -> ctypes.CDLL | None:
     return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
 
 
+def igrog_library(kind: str) -> ctypes.CDLL | None:
+    """Samples moved to the grid (runtime/igrog.h), for ``mrlang.tools``."""
+    return _module("igrog", kind, [ctypes.c_void_p])
+
+
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
     return _module("sampled", kind, [ctypes.c_void_p])
