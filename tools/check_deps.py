@@ -29,11 +29,18 @@ ALLOWED = {
         "libpthread.so.0",
         "ld-linux-*.so.*",
     ],
-    "macosx": ["/usr/lib/libSystem.B.dylib", "@rpath/libomp.dylib"],  # OS, torch
+    "macosx": [
+        "/usr/lib/libSystem.B.dylib",  # the OS, and its C++ library
+        "/usr/lib/libc++.1.dylib",
+        "@rpath/libomp.dylib",  # torch
+    ],
     "win": [
         "KERNEL32.dll",
         "api-ms-win-crt-*.dll",  # the Universal C Runtime, part of Windows
         "libiomp5md.dll",  # torch
+        # The Visual C++ runtime, which torch's own libraries need.
+        "[Mm][Ss][Vv][Cc][Pp]140.dll",
+        "[Vv][Cc][Rr][Uu][Nn][Tt][Ii][Mm][Ee]140*.dll",
         "python3.dll",  # Python: the stable ABI, for calls from it
         "runtime_cpu_*.dll",  # this wheel
     ],

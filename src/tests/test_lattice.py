@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _lattice, _linop, _stream
+from mrlang import _coils, _cost, _lattice, _linop, _stream
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -242,3 +242,10 @@ def test_moved_to_a_card_the_form_stays_the_same(name):
     assert moved[0] is not some[0]
     forms = [_linop.form(_linop._Compose(f), device="cuda") for f in (some, moved)]
     assert forms[0][0] == forms[1][0]
+
+
+def test_a_card_folds_only_where_both_axes_fold_at_once(monkeypatch):
+    monkeypatch.delenv("MRLANG_SHORT")
+    card, host = torch.device("cuda"), torch.device("cpu")
+    asked = [_cost.shortened(d, t) for d in (card, host) for t in (True, False)]
+    assert asked == [True, False, True, True]

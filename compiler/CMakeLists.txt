@@ -31,6 +31,14 @@ endif()
 
 add_subdirectory(include/mrlang/Dialect/MRI)
 
+# The library that rewrites products on a user's machine (lib/Rewriter) alone:
+# what tools/build_rewriter.py builds for the wheels.
+option(MRLANG_REWRITER_ONLY "Build rewrite_cpu alone, not the compiler" OFF)
+if(MRLANG_REWRITER_ONLY)
+  add_subdirectory(lib/Rewriter)
+  return()
+endif()
+
 add_library(mrlang_mri STATIC
   lib/Dialect/MRI/MRIDialect.cpp
   lib/Dialect/MRI/LowerToLinalg.cpp
@@ -38,7 +46,9 @@ add_library(mrlang_mri STATIC
   lib/Dialect/MRI/LowerEPG.cpp
   lib/Dialect/MRI/ReuseBuffers.cpp
   lib/Dialect/MRI/DevicePasses.cpp
-  lib/Dialect/MRI/EmitLines.cpp)
+  lib/Dialect/MRI/EmitLines.cpp
+  lib/Dialect/MRI/NormalRules.cpp
+  lib/Dialect/MRI/SimplifyProducts.cpp)
 add_dependencies(mrlang_mri MLIRMRIOpsIncGen)
 
 # Distribution builds of LLVM ship one libMLIR; a development build ships
@@ -54,3 +64,5 @@ target_link_libraries(mrlang_mri PUBLIC ${MRLANG_MLIR_LIBS})
 
 add_executable(mrlang-opt tools/mrlang-opt/mrlang-opt.cpp)
 target_link_libraries(mrlang-opt PRIVATE mrlang_mri)
+
+add_subdirectory(lib/Rewriter)

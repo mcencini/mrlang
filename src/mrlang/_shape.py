@@ -39,10 +39,6 @@ class _Moves(LinearOperator):
     def _name(self) -> str:
         return type(self).__name__ + (".H" if self.adjoint else "")
 
-    def _undoes(self, other: LinearOperator) -> bool:
-        """Whether ``self @ other`` is the identity."""
-        return False
-
 
 class Permute(_Moves):
     """Rearrange the axes: axis ``i`` of the output is axis ``order[i]`` of
@@ -65,10 +61,10 @@ class Permute(_Moves):
         back = sorted(range(len(self.order)), key=self.order.__getitem__)
         return Permute(self.oshape, back)
 
-    def _undoes(self, other: LinearOperator) -> bool:
-        return isinstance(other, Permute) and all(
-            other.order[o] == i for i, o in enumerate(self.order)
-        )
+    def _unitary(self):
+        back = tuple(sorted(range(len(self.order)), key=self.order.__getitem__))
+        this = (Permute, self.ishape, tuple(self.order))
+        return this, (Permute, self.oshape, back), True, True
 
     def _split(self, present: bool):
         if not present or self.order[0] != 0:
@@ -95,8 +91,9 @@ class Reshape(_Moves):
     def _reversed(self) -> LinearOperator:
         return Reshape(self.ishape, self.oshape)
 
-    def _undoes(self, other: LinearOperator) -> bool:
-        return isinstance(other, Reshape) and other.ishape == self.oshape
+    def _unitary(self):
+        this = (Reshape, self.ishape, self.oshape)
+        return this, (Reshape, self.oshape, self.ishape), True, True
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         return x.clone().reshape(self.oshape)
@@ -184,13 +181,11 @@ class Roll(_Moves):
             return Roll(self.ishape, -self.shift, self.axis)
         return super()._reversed()
 
-    def _undoes(self, other: LinearOperator) -> bool:
-        return (
-            isinstance(other, Roll)
-            and self.mode == other.mode == "wrap"
-            and self.axis == other.axis
-            and (self.shift + other.shift) % self.ishape[self.axis] == 0
-        )
+    def _unitary(self):
+        if self.mode != "wrap":
+            return None
+        there, n = (Roll, self.ishape, self.axis), max(self.ishape[self.axis], 1)
+        return (*there, self.shift % n), (*there, -self.shift % n), True, True
 
     def _split(self, present: bool):
         if not present or self.axis == 0:

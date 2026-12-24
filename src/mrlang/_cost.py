@@ -104,17 +104,25 @@ def turned(
     return applications * gain * coils * count > each * (coils + 3 * count)
 
 
-def shortened(device) -> bool:
-    """Whether a regular pattern takes short transforms (``_lattice.py``).
+def shortened(device, together: bool = True, one_pass: bool = False) -> bool:
+    """Whether a regular pattern takes short transforms (``_lattice.py``);
+    ``together``: both axes fold at once; ``one_pass``: the card has the kernel
+    that does all of it in one pass (runtime/cuda/lines/fold.cuh).
 
-    Measured on 4 cores with 12 coils, normal operator, ms and MiB added: 32 x
-    432 x 496 with every 8th line 595 and 314 to 129 and 104, 40 x 270 x 310 with
-    every 6th 387 and 127 to 59 and 0, 90 x 128 x 128 with every 6th 69 and 56 to
-    46 and 63.  A card waits for its timings: the line kernels it runs there do
-    not fold yet.  ``MRLANG_SHORT`` = 0 or 1 decides for both.
+    Measured with 12 coils, normal operator, whole transforms to short ones.  4
+    cores, ms and MiB added: 32 x 432 x 496 with every 8th line 595 and 314 to 129
+    and 104, 40 x 270 x 310 with every 6th 387 and 127 to 59 and 0, 90 x 128 x 128
+    with every 6th 69 and 56 to 46 and 63.  A40, ms and MiB on the card: 29.1 and
+    1196 to 12.2 and 1170, 15.3 and 1112 to 6.8 and 750; but where the axes fold
+    one after the other 4.3 to 10.1 (90 x 128 x 128) and 0.40 to 0.47 (5 x 136 x
+    156): more passes over the coils than the line kernels of the whole transforms
+    make.  Those timings are of the plain kernels; the one pass reads the image
+    and every map once.  ``MRLANG_SHORT`` = 0 or 1 decides for all.
     """
     asked = os.environ.get("MRLANG_SHORT")
-    return asked == "1" if asked in ("0", "1") else device.type == "cpu"
+    if asked in ("0", "1"):
+        return asked == "1"
+    return device.type == "cpu" or together or one_pass
 
 
 def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:

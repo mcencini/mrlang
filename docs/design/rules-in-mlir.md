@@ -1,0 +1,141 @@
+# Rules out of Python
+
+Matteo, 2026-12-24: the rules managed in Python move to MLIR, and "eventually
+the handmade stuff shall disappear and compiler must either match or beat it".
+This page lists both, says how a rule can run on a machine without a compiler,
+and gives the order. State of the code: 5fe3a0d.
+
+## How a rule runs on the user's machine
+
+Kernels are compiled when the wheel is built, but an operator is put together by
+the user. A rule that rewrites the maths therefore has to run there too. Two ways
+were built and measured (`bench/rewriter`): the same five rules (a transform
+against its adjoint; coils against theirs; mask and basis into one matrix a
+sample; the convolution in place of two non-uniform transforms, whole or as
+frequency sets; coil maps into every set)
+
+- as MLIR patterns over the compiler's own dialect, linked with MLIR's IR and its
+  rewriter and nothing that generates code;
+- as plain C++ over a vector of factors, in the manner of `rules.h`.
+
+Both give the same answer for 20 000 random products (all five rules fire).
+Linux x86-64, one core of a cloud machine:
+
+| | MLIR | plain C++ |
+| --- | --- | --- |
+| library | 2.2 MB, 0.8 MB in the wheel | 0.14 MB, 0.06 MB |
+| the same with MLIR's text parser | 2.6 MB, 1.0 MB | |
+| load, once | 0.5 ms | 0.2 ms |
+| set up, once | 0.2 ms | 0.0 ms |
+| normal operator, Cartesian | 11 us | 0.8 us |
+| normal operator, Cartesian, rank 4 | 14 us | 0.6 us |
+| normal operator, radial, zero-filled | 13 us | 0.6 us |
+| normal operator, radial, rank 4, eight sets | 65 us | 3.2 us |
+
+For scale: `mr.Sense(...)` with its `.N` takes 220 us in Python today, the CPU
+libraries of the wheel are 189 MB before compression, and an operator is put
+together once, not once an application.
+
+**Recommendation: MLIR.** Its cost does not matter, and it leaves one
+description of an operator instead of three (the dialect, `rules.h`, the Python
+classes): the rule that runs on the user's machine is the source file the compiler
+links, and a new rule sees the operators, verifiers and tests that are there.
+Plain C++ is smaller, but every rule on it needs its own copy of what MLIR has
+(identity of operators, uses, nested products), and the compiler an adaptor for
+each.
+
+What it still takes, not measured here:
+
+- The libraries of Ubuntu's MLIR cannot ship: they need glibc 2.38 and
+  libtinfo. Those of conda-forge can: `tools/build_rewriter.py` links them into
+  a `rewrite_cpu.so` of 3.1 MB that needs glibc 2.17 and nothing else.
+- For macOS and Windows the same packages serve, with the compiler of the system.
+- An answer is kept by the product's form, so the rules run once for each kind of
+  operator. What is left is Python describing the factors: `mr.Sense(...).N`
+  takes 170 us against 155 before, `A.H @ A` 27 against 20.
+- MLIR's C++ interface changes between releases. This adds no new pin: the
+  compiler is held to 18 already.
+
+## The rules decided in Python
+
+**To MLIR: rewrites of the maths.**
+
+| Rule | Where today | Becomes |
+| --- | --- | --- |
+| identities, a transform against its adjoint, numbers in front | `NormalRules.cpp` (Python's `_linop._simplified` where the library is missing) | done |
+| `C^H C` as the coils' energy | `NormalRules.cpp`, `mri.energy`; `_linop._coil_energy` makes the weights | done |
+| mask and basis as a packed matrix a sample | `NormalRules.cpp`, `mri.gram`; `_linop._gram` makes the weights | done |
+| `N^H N` as a convolution: zero-filled, in units, doubled grid, frequency sets | `NUFFT._toeplitz_made`, `_zero_filled`, `_units`, `_on_the_doubled_grid` | pattern on `mri.nufft`, `mri.transfer`; the schedule is an attribute the planner sets |
+| coil maps, and a model's Jacobian, into every set or unit | `_linop._simplest`, `_through`, `_real_parts`, `_SetWalk._around` | pattern on `mri.sum` |
+| samples on the grid as a table or a mask | `Sampled._normal` | pattern, needs `mri.gather` |
+| axes a pattern is alike along: no transform (off), moved to the data | `_without_cancelling_transforms`, `rules.h` `readout`, `_rules.decouple` | patterns that read the labels of each axis |
+| regular undersampling as a fold, short transforms | `_lattice._shortened`, `_pattern` | pattern on `mri.fold`; whether the mask is regular is a fact given to it |
+| GRAPPA into the coil maps | `_linop._kernels_taken_in`, `_grappa.into_maps` | pattern, once whether it can is a fact given to it |
+| items (frames, contrasts) in one coil loop | `_encodings._over_axes`, `items_normal`, `_side_by_side`, `series_normal` | one pattern for sums and blocks that share both ends |
+| segments along the readout in one coil loop, Cartesian, wave and radial | `_encodings.Segmented` (compares lists of class names) | the same pattern |
+| slices, sets of maps, phases of slices | `_encodings._with_sets`, `_slices` | the same pattern |
+| stack of stars as a plane's function | `_encodings._stack`, `_stack_plane` | pattern; "is a stack" is a fact |
+| blocks that do not meet: normal of each | `_algebra._Block._normal`, `_total` | patterns on `mri.sum`, `mri.block` |
+| axis order of a solve | `_layout._flat` | rewrite; whether it pays stays with the planner |
+| circulant preconditioner from a normal operator | `_precond._of_encoding`, `_within`, `_one_coil` | pattern, last |
+| a run of factors a kernel exists for | `_apply._plan` | split by the passes `rules.h` finds, then the catalog |
+| what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |
+
+**To C++ at run time: choices by size, memory and machine.** They do not rewrite;
+they pick among what the rules offer.
+
+| Choice | Where today |
+| --- | --- |
+| schedule of the convolution, slots, units | `_schedules.py`, `NUFFT._scheduled`, `_panels`, `_divides` |
+| plain kernel, line kernel, callbacks | `_choices.py`, `_counts.py`, `_wisdom.py` |
+| slabs, streams, what stays on the host | `_stream.choose` |
+| items or segments together | `_choices.together`, `SEGMENTS_FROM`, `SEGMENTS_TOGETHER` |
+| axis order, copied or scattered maps, transform lengths | `_cost.py` |
+| signal model inside the kernel or apart | `_apply._model_apart` |
+| folds of the function's own gridding | `_nufft._folds`, `_slots`, `_narrow` |
+
+These work, are fitted and tested; moving them gains nothing until the rules they
+serve are out of Python. They come second.
+
+**Stays in Python.** The classes a user writes; `TorchOp`, autograd and
+`torch.func`; facts read off tensors (`_basis_is_real`, `_whole_axes`, `_stack`'s
+comparison, `_lattice`'s regular pattern, `_layout._same`), handed to the rules
+as attributes; and making weights (energy, gram, transfer function), which is
+arithmetic on torch tensors the rules name and the run time carries out.
+
+## The handmade kernels
+
+Building blocks stay libraries: cuFFT, cuFFTDx, oneMKL, DUCC0, FINUFFT, cuFINUFFT.
+A handmade kernel goes when the generated one gives the same result in no more
+time and no more peak memory, on CPU and card, with memory free and with 8 GB.
+Figures are the ones on record (`bench/timings.jsonl`, compiler-roadmap.md); a
+gap marked "?" has never been measured.
+
+| Handmade | Generated counterpart | Gap | What closes it |
+| --- | --- | --- | --- |
+| `paired.cu`, `paired_rank.cu` (function streamed, rank 1 to 8) | convolution in four units, cuFFTDx inside | A40, 192^3, 4 coils, rank 4: 110.7 against 108.8 ms, 2006 against 2010 MiB. In 2 GB: 136 / 1736 against 129 / 1740. Where memory is free the whole convolution wins, 73 ms / 2954 MiB | the first and last pass along z (31.5 against part of 45 ms on the way back); cuFFTDx builds for more sizes and ranks. **First to go** |
+| `octet.cu` (one coefficient) | whole convolution | RTX 4060, 4 coils: 53.6 against 63.1 ms at 192^3, 12.3 against 11.6 at 128^3, 1.40 against 0.97 at 64^3. A40 ? | cuFFTDx builds without a basis in the wheel; small sizes; its exact function |
+| `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
+| `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
+| `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
+| `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
+| `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
+| `wavelet.*` | `mri.dwt` steps | handmade is the default, ? on the A40 | several levels in one pass |
+| `low_rank.*`, `networks.*`, `rigid.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+
+## Order
+
+1. Cartesian and subspace normal: identities, coil energy, mask and basis. Done;
+   the Python rules go when every platform's wheel has `rewrite_cpu.so`.
+2. The convolution of a non-uniform transform, with the schedule as an attribute,
+   and coil maps and Jacobian into its sets and units.
+3. Sums and blocks that share both ends: items, segments, slices, sets of maps.
+   This is where new combinations start to work without a case of their own.
+4. Labels: slabs, readout, fold, axis order. Then the planner in C++.
+5. Handmade kernels one by one, pairs first.
+
+A step is done when the text of every form in the catalog is unchanged
+(`tools/build_lines.py --emit`, `both_parities(catalog())`), the tests of the
+operators pass, time and peak memory are those of before, and the Python it
+replaces is deleted. Card runs wait for a turn:
+`/mnt/project-files/mrlang-wip/gpu-runs-owed-mlir-rules.md`.

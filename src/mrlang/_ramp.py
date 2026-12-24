@@ -24,17 +24,26 @@ LINES_AT_ONCE = 512
 
 #: Entries of the matrix from which the real one is the faster, although parts
 #: have to be taken apart and put together.  4 cores, 4000 readouts, real against
-#: complex: 272 x 136 3.2 and 2.2 ms, 992 x 496 21 and 30 ms.
-REAL_FROM = 1 << 17
+#: complex: 272 x 136 3.2 and 2.2 ms, 992 x 496 21 and 30 ms.  A40, twelve coils
+#: at EPI sizes: 272 x 136 0.23 and 0.09 ms (13 and 9 MiB added), 620 x 310 2.1 and
+#: 1.7 ms (85 and 65), 992 x 496 3.4 and 3.9 ms (96 and 124).
+REAL_FROM = {"cpu": 1 << 17, "cuda": 1 << 18}
 
 
 def _delayed(k: torch.Tensor, samples: float) -> torch.Tensor:
     """The trajectory at ``i - samples``, linear between its points."""
     if samples == 0.0:
         return k
-    index = torch.arange(k.shape[0], dtype=torch.float64) - samples
+    index = torch.arange(k.shape[0], dtype=k.dtype, device=k.device) - samples
     below = torch.clamp(torch.floor(index), 0, k.shape[0] - 2).to(torch.long)
     return k[below] + (k[below + 1] - k[below]) * (index - below)
+
+
+def _tensor(positions) -> torch.Tensor:
+    """As it is; ``as_tensor`` would take it to PyTorch's default device."""
+    if isinstance(positions, torch.Tensor):
+        return positions
+    return torch.as_tensor(positions, device="cpu")
 
 
 def ramp_matrix(
@@ -54,7 +63,7 @@ def ramp_matrix(
     symmetric set the matrix equals its conjugate, wherever the samples are.
     """
     taken, wanted = (
-        torch.as_tensor(p).detach().cpu().reshape(-1).to(torch.float64)
+        _tensor(p).detach().cpu().reshape(-1).to(torch.float64)
         for p in (sample_positions, target_positions)
     )
     support = int(support)
@@ -63,7 +72,7 @@ def ramp_matrix(
     if support < 1:
         raise ValueError(f"support must be positive, got {support}")
     taken = _delayed(taken, float(delay))
-    grid = torch.arange(support, dtype=torch.float64) - (support - 1) / 2
+    grid = torch.arange(support, dtype=torch.float64, device="cpu") - (support - 1) / 2
 
     def seen(k):
         angle = -2 * math.pi * torch.outer(k, grid)
@@ -71,7 +80,7 @@ def ramp_matrix(
 
     E = seen(taken)
     ridge = regularization * taken.shape[0]
-    normal = E.mH @ E + ridge * torch.eye(support, dtype=E.dtype)
+    normal = E.mH @ E + ridge * torch.eye(support, dtype=E.dtype, device=E.device)
     W = (seen(wanted) @ torch.linalg.solve(normal, E.mH)).real
     offset = 0.5 * (1 - support % 2)
     left, right = (
@@ -151,7 +160,7 @@ class RampResampling(LinearOperator):
             raise ValueError(
                 f"{W.shape[1]} sample positions do not go with data of shape {shape}"
             )
-        device = torch.as_tensor(sample_positions).device
+        device = _tensor(sample_positions).device
         phases = [left, right] if int(support) % 2 == 0 else []
         phases = [p.to(device, torch.complex64) for p in phases] or [None, None]
         self._set(shape, W.to(device, torch.float32), *phases)
@@ -217,7 +226,7 @@ class RampResampling(LinearOperator):
             out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
         lines = x.reshape(-1, self.ishape[-1])
         into = out.view(-1, self.oshape[-1])
-        if self._matrix.numel() < REAL_FROM:
+        if self._matrix.numel() < REAL_FROM.get(x.device.type, 1 << 18):
             if self._complex is None or self._complex.device != x.device:
                 self._complex = self.matrix.to(x.device).T.contiguous()
             torch.matmul(lines, self._complex, out=into)

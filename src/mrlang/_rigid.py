@@ -371,9 +371,9 @@ class RigidTransform(LinearOperator):
 
         return Identity(self.ishape)
 
-    def _undoes(self, other: LinearOperator) -> bool:
-        same = isinstance(other, RigidTransform) and other._passes is self._passes
-        return same and other.adjoint != self.adjoint
+    def _unitary(self):
+        this = (RigidTransform, self.ishape, id(self._passes))
+        return (*this, self.adjoint), (*this, not self.adjoint), True, True
 
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         out = torch.empty_like(x) if out is None else out
