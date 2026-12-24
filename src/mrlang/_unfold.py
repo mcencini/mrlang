@@ -43,7 +43,8 @@ def SenseUnfolding(  # noqa: N802
     if len(grid) not in (2, 3):
         raise ValueError(f"maps are (coils, [z,] y, x), not {tuple(maps.shape)}")
     F = FFT(maps.shape, range(1, len(grid) + 1))
-    on = Sampling((torch.as_tensor(mask) != 0).float(), maps.shape)
+    mask = torch.as_tensor(mask, device=maps.device)
+    on = Sampling((mask != 0).float(), maps.shape)
     short = _lattice.short_of([on], F)
     if short is None or not short.found.together:
         raise ValueError(

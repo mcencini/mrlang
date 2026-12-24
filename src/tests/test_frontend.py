@@ -2026,10 +2026,10 @@ AROUND = pytest.mark.parametrize(
 )
 
 
-def _host_line_kernel(op, tmp_path, define=()):
+def _host_line_kernel(op, tmp_path, define=(), more=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
-    thread there.  None where there is no compiler."""
+    thread there.  ``more``: objects linked in.  None where there is no compiler."""
     import ctypes
     import pathlib
     import shutil
@@ -2055,8 +2055,9 @@ def _host_line_kernel(op, tmp_path, define=()):
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{lines}", "-x", "c++"]
     flags += [f"-D{name}" for name in define]
     flags += _loadable()
+    given = [str(lines / "support.cu"), "-x", "none", *map(str, more)]
     subprocess.run(
-        [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
+        [cxx, *flags, str(unit), *given, "-o", str(lib)],
         check=True,
     )
     if "MRLANG_LINES_LIBRARY" in define:  # which calls the runtime library
