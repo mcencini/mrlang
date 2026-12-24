@@ -158,7 +158,49 @@ there the default stays float32. A volume of 64^3 in patches of 32^3, in ms:
 | `mr.nets.UNet` | 592 | 210 | 134 |
 | `mr.nets.DRUNet` | 3463 | 2235 | 817 |
 
-DRUNet's result changes by 0.4 %, the UNet's by 1.4 % (random weights), as on a card.
+With memory (the process's peak above what it held before, from the first call):
+
+| 64^3 in patches of 32^3 | float32 | bfloat16, channels last |
+|---|---|---|
+| UNet, applied | 598 ms, 68 MiB | 145 ms, 60 MiB |
+| UNet, gradient of one patch | 253 ms, 160 MiB | 67 ms, 140 MiB |
+| DRUNet, applied | 3216 ms, 89 MiB | 683 ms, 386 MiB |
+| DRUNet, gradient of one patch | 1357 ms, 556 MiB | 482 ms, 618 MiB |
+
+DRUNet's 0.3 GB more are its weights, cast once per call; cast in every pass it takes
+1493 ms and 70 MiB. `mr.Denoiser` casts once only where the cast weights take at most
+256 MiB.
+
+These float32 times are from before the following change, which helps every processor.
+PyTorch leaves oneDNN out for a single 3-D image in float32 whose first axes multiply to
+20480 or less: small patches, and the deep levels of a UNet. Applied to an image,
+`mr.Denoiser` now calls oneDNN there (`_left_slow` in `_networks.py`), 2 to 10 times as
+fast for up to 64 channels. For 64^3, together with the fused norm:
+
+| | patches | without | with |
+|---|---|---|---|
+| UNet | 32^3 | 567 ms | 418 ms |
+| UNet, limited to AVX2 | 32^3 | 820 | 643 |
+| UNet | 64^3 | 465 | 436 |
+
+While a gradient is recorded the convolutions stay PyTorch's, as its derivative of
+oneDNN's takes the slow way again.
+
+What bfloat16 costs, with trained weights. DRUNet with its published 3-D complex weights,
+on a phantom of 96^3 with noise added, error against the clean image:
+
+| noise | noisy | float32 | bfloat16 |
+|---|---|---|---|
+| 0.02 | 0.0478 | 0.03233 | 0.03245 |
+| 0.05 | 0.1195 | 0.04947 | 0.04963 |
+| 0.1 | 0.2390 | 0.06493 | 0.06500 |
+| 0.2 | 0.4780 | 0.08673 | 0.08677 |
+
+The gradient of a loss through it differs by 1.4 % for the weights (5.5 % in the worst
+layer) and 2.9 % for the image. A small UNet trained 400 steps from the same start ends
+at an error of 0.156, 0.181 and 0.384 in float32 and 0.157, 0.183 and 0.369 in bfloat16
+(three starts, noisy image 0.247; the third start does not train well in either).
+
 The fused norm takes bfloat16 and channels last on the processor too, with its gradient:
 1.4 ms against PyTorch's 2.2 for 64 channels of 48^3. In patches of 32^3 its call from
 Python costs as much as it saves; in larger ones it gains about 6 %.

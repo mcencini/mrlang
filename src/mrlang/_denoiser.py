@@ -315,9 +315,13 @@ class Denoiser(nn.Module):
 
     def _cast_once(self) -> nn.Module | _Cast:
         """On the CPU, for a call of several passes: the network with the weights of
-        its convolutions in half precision already, instead of cast in every pass."""
+        its convolutions in half precision already, instead of cast in every pass,
+        if that takes little memory."""
         half = self.dtype not in (None, torch.float32)
         if not half or isinstance(self.net, torch.jit.ScriptModule):
+            return self.net
+        convolutions = [m for m in self.net.modules() if isinstance(m, nn.modules.conv._ConvNd)]  # fmt: skip # noqa: E501
+        if 2 * sum(m.weight.numel() for m in convolutions) > _COMFORTABLE:
             return self.net
         last, weights = self._lays_last(self.net), {}
         for name, m in self.net.named_modules():

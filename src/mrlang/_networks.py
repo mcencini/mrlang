@@ -442,6 +442,8 @@ class _Fused(TorchFunctionMode):
             if x.dim() >= 4 and _cast(func, args, kwargs) == torch.float32:
                 if _library(x) is not None:
                     return _Pending(x, torch.float32)
+        if func is F.conv3d and _left_slow(x):
+            return _conv3d(func, *args, **kwargs)
         if func is F.scaled_dot_product_attention:
             return self._attend(func, *args, **kwargs)
         if func is F.linear and x.dim() == 2 and torch.is_autocast_enabled(x.device.type):  # fmt: skip # noqa: E501
@@ -473,6 +475,36 @@ class _Fused(TorchFunctionMode):
                 attn_mask = attn_mask[:, None]
         out = func(*[t.contiguous() for t in three], attn_mask, *args, **kwargs)
         return out[:, 0] if heads else out
+
+
+def _left_slow(x) -> bool:
+    """Whether PyTorch would run a 3-D convolution of ``x`` by matrix products on
+    unfolded copies: on the CPU in float32 it leaves oneDNN out for a single image
+    whose first axes multiply to 20480 or less (``use_mkldnn`` in its
+    ``aten/src/ATen/native/Convolution.cpp``), such as patches of 32 and the deep
+    levels of a UNet.  oneDNN is up to ten times as fast there."""
+    return (
+        type(x) is torch.Tensor
+        and x.device.type == "cpu"
+        and x.dtype == torch.float32
+        and x.dim() == 5
+        and x.shape[0] == 1
+        and 0 < math.prod(x.shape[1:4]) <= 20480
+        and x.shape[4] > 0
+        and not torch.is_grad_enabled()
+        and not torch.is_autocast_enabled("cpu")
+        and torch.backends.mkldnn.is_available()
+    )
+
+
+def _conv3d(func, input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    if isinstance(padding, str) or weight.dtype != torch.float32:
+        return func(input, weight, bias, stride, padding, dilation, groups)
+    stride, padding, dilation = (
+        [v] * 3 if isinstance(v, int) else list(v) * (3 // len(v))
+        for v in (stride, padding, dilation)
+    )
+    return torch.mkldnn_convolution(input, weight, bias, padding, stride, dilation, groups)  # fmt: skip # noqa: E501
 
 
 def _on_card(t: torch.Tensor) -> bool:

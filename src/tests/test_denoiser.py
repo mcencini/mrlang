@@ -905,3 +905,18 @@ def test_a_network_that_views_its_features_runs(device):
     assert rel(y, want) < 1e-6
     with pytest.raises(RuntimeError, match="view size"):
         mr.Denoiser(seeded(Views), 8, channels_last=True, **options)(x)
+
+
+@pytest.mark.parametrize("how", [{}, {"padding": 1}, {"stride": 2, "padding": (1, 0, 1)}, {"padding": "same"}, {"groups": 2, "dilation": 2}])  # fmt: skip # noqa: E501
+@pytest.mark.parametrize("bias", [True, False])
+def test_small_convolutions_on_the_cpu(how, bias):
+    """One image, few enough values for PyTorch to leave oneDNN out."""
+    conv = seeded(nn.Conv3d, 4, 6, 3, bias=bias, **how)
+    x = seeded(torch.randn, 1, 4, 9, 8, 10)
+    want = conv(x).detach()
+    with torch.no_grad(), _networks.fused():
+        assert _networks._left_slow(x)
+        assert rel(conv(x), want) < 1e-6
+    with _networks.fused():  # recorded for a gradient, PyTorch's own
+        assert not _networks._left_slow(x)
+        assert rel(conv(x), want) < 1e-6
