@@ -562,10 +562,10 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    vector of theirs outlives the product, so no array goes away as in FISTA.
 7. **A prior made of others is a list of steps** (`PROX_LIST`, `pieces` in
    `_native.py`): wavelets on some maps, a bound on one, nothing on the coils,
-   in C++.  T1 from 51 radial images of 386 x 384, 3 coils, synthetic data,
-   one FISTA iteration: 388 ms and 44 MiB with the prior in Python, 348 ms and
-   47 MiB now.  The normal operator, signal model and coil maps included, is
-   335 ms of it.
+   in C++.  No gain to measure: T1 from 51 radial images of 386 x 384, 3
+   coils, synthetic data, one FISTA iteration, two runs each: 318 and 333 ms,
+   47 MiB, against 358 and 328 ms, 44 MiB with the prior in Python.  The normal
+   operator, signal model and coil maps included, is nearly all of it.
 8. Next: networks as pieces, stacks, blocks of unrolled networks.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
