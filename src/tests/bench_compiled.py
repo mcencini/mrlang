@@ -1,9 +1,10 @@
 """One patch of a denoiser by plain PyTorch, with mrlang's fused steps, and compiled by
 ``torch.compile``: milliseconds forward, and forward with the gradient.
 
-    python src/tests/bench_compiled.py [cpu|cuda] [patch=32]
+    python src/tests/bench_compiled.py [cpu|cuda] [patch=32] [profile=1]
 
-``torch.compile`` needs a C++ compiler on the CPU.
+``profile=1`` prints which operations take a card's time instead.  ``torch.compile``
+needs a C++ compiler on the CPU.
 """
 
 import sys
@@ -15,7 +16,8 @@ import torch
 from mrlang._networks import fused
 
 DEVICE = "cuda" if "cuda" in sys.argv else "cpu"
-PATCH = int(dict(a.split("=") for a in sys.argv[1:] if "=" in a).get("patch", 32))
+GIVEN = dict(a.split("=") for a in sys.argv[1:] if "=" in a)
+PATCH = int(GIVEN.get("patch", 32))
 
 
 def clock(run, times: int) -> float:
@@ -28,6 +30,19 @@ def clock(run, times: int) -> float:
             torch.cuda.synchronize()
         taken.append(1e3 * (time.perf_counter() - start))
     return sorted(taken[2:])[times // 2]
+
+
+def seen(name: str, run) -> None:
+    for _ in range(3):
+        run()
+    kinds = torch.profiler.ProfilerActivity
+    with torch.profiler.profile(activities=[kinds.CPU, kinds.CUDA]) as profile:
+        for _ in range(5):
+            run()
+        torch.cuda.synchronize()
+    print(f"\n{name}, five times")
+    order = "self_device_time_total"
+    print(profile.key_averages().table(sort_by=order, row_limit=22, max_name_column_width=70))  # fmt: skip # noqa: E501
 
 
 def main() -> None:
@@ -53,6 +68,13 @@ def main() -> None:
                     return plain()
 
             compiled = torch.compile(net)
+            if "profile" in GIVEN:
+                if half and not given:
+                    for name, run in (("mrlang", ours), ("torch.compile", lambda c=compiled: plain(c))):  # fmt: skip # noqa: E501
+                        with torch.no_grad():
+                            seen(f"{name}, forward", run)
+                        seen(f"{name}, with the gradient", lambda run=run: run().float().sum().backward())  # fmt: skip # noqa: E501
+                continue
             start = time.perf_counter()
             with torch.no_grad():
                 plain(compiled)

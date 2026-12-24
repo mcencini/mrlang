@@ -3,7 +3,7 @@ PyTorch, of PyTorch with checkpoints set by hand, and of mrlang.
 
     python src/tests/bench_unrolled.py [cpu|cuda] how=plain|steps|careful|mrlang|again
         [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G] [card=8G]
-        [batch=N] [profile=1]
+        [batch=N] [last=0|1] [profile=1]
         [save=FILE] [like=FILE]
 
 The network is MoDL's: ``iters`` times a linear solve by ``cg`` steps of conjugate
@@ -164,6 +164,8 @@ def main() -> None:
         dtype = {"dtype": torch.bfloat16} if "bf16" in given else {"dtype": None}
         if "batch" in given:
             dtype["batch"] = int(given["batch"])
+        if "last" in given:
+            dtype["channels_last"] = given["last"] == "1"
         D = mr.Denoiser(net, patch, device=device, randshift=False, scale=None, **dtype)
         block = mr.ADMMBlock(mr.priors.ImplicitPrior(D), rho=RHO, alpha=1.0, cg_iters=cg, cg_tol=0.0)  # fmt: skip # noqa: E501
         more = {"memory": given["memory"]} if "memory" in given else {}

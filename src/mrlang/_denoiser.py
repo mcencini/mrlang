@@ -926,9 +926,9 @@ class _Job:
         # that runs next needs the card (mri2qmap denoiser.py).  Little is not worth
         # the wait.
         if cuda and not owner._small(self.shape, owner._at_once(self.shape)):
+            net = None  # a graph gives its memory back only once it is dropped
             if len(self.units) >= _Pace.LONG:
                 torch.cuda.current_stream(owner.device).synchronize()
-                del net
                 owner._park(time.perf_counter() - start)
             torch.cuda.empty_cache()
 
