@@ -138,6 +138,25 @@ template <class F> __global__ void k_shrunk(F f, const cx *w, real t, Layout l) 
   }
 }
 
+/// See Cpu::leaning.
+template <class F>
+__global__ void k_leaning(F f, const cx *w, const cx *p, real t, Layout l) {
+  const int64_t n = l.kept[0] * l.kept[1];
+  EACH(i, n) {
+    const int64_t at = place(l, i);
+    real m = 0, d = 0;
+    JOINT(o, l) {
+      const cx a = p[at + o];
+      m += square<real>(a);
+      d += dot<real>(a, w[at + o]);
+    }
+    const real size = sqrt(m);
+    const bool on = size > t;
+    const cx c = {on ? 1 - t / size : real(0), on ? t / size * d / m : real(0)};
+    JOINT(o, l) f(at + o, c);
+  }
+}
+
 /// A pass of common/differences.h, over fewer than 2^32 entries.
 template <class P> __global__ void k_near(P pass, Grid grid, int64_t n, double *parts) {
   __shared__ double shared[P::Out > 0 ? WIDTH : 1];
@@ -271,6 +290,9 @@ struct Cuda : Passes<Cuda> {
   }
   template <class F> void shrunk(const cx *w, double t, const Layout &l, F f) {
     k_shrunk<F><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+  }
+  template <class F> void leaning(const cx *w, const cx *p, double t, const Layout &l, F f) {
+    k_leaning<F><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), l);
   }
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
     k_near<P><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, P::Out ? at(slot) : nullptr);

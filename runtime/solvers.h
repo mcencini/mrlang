@@ -513,8 +513,8 @@ struct Split {
   int32_t z, u, v; // z: or w;  v: room for G x, or -1
   int32_t behind;  // z holds z - u, which the next right-hand side needs
   const Grid *grid;
-  int32_t kept, padding; // with a grid: room for a real number an entry of c,
-  int64_t each;          // where z = (1 - c) w: see Diverge
+  int32_t kept, padding; // with a grid: room for the factors of Shorter or
+  int64_t each;          // Leaning, and how far apart those of the directions are
 };
 
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
@@ -524,6 +524,9 @@ void blend(V &v, const Prox &g, double t, const Blend &b) {
     v.run(Blended<true>{b, 0}, g.size, {}, {}, false);
   else if (g.kind == PROX_SCALE || t <= 0)
     v.run(Blended<false>{b, real(g.kind == PROX_SCALE ? 1 / (1 + t) : 1)}, g.size, {}, {}, false);
+  else if (g.kind == PROX_TANGENT)
+    v.leaning(b.w, static_cast<cx *>(g.point), t, g.layout,
+              Leaned{b, static_cast<cx *>(g.point)});
   else
     v.shrunk(b.w, t, g.layout, Shrunk{b});
 }
@@ -566,31 +569,43 @@ template <class V> int64_t admm(V &v, Admm &f) {
           Blend{static_cast<cx *>(buffers[s.z]), static_cast<cx *>(g), static_cast<cx *>(out),
                 real(of_g), real(of_z), real(of_w)});
   };
-  const Split *known = nullptr;    // whose c is there already
-  auto shrinkage = [&](Split &s) { // c for w as it is
-    auto *c = static_cast<real *>(buffers[s.kept]);
-    if (known == &s)
-      return c;
-    known = &s;
+  const Split *known = nullptr; // whose factors are there already
+  // act(z), from the factors of w as it is
+  auto shrinkage = [&](Split &s, auto act) {
     const double t = s.prox->weight / rho;
-    if (t > 0)
-      v.shrunk(static_cast<cx *>(buffers[s.z]), t, s.prox->layout, Keep{c, s.each ? 0 : f.n});
-    else
+    auto *w = static_cast<cx *>(buffers[s.z]), *p = static_cast<cx *>(s.prox->point);
+    void *room = buffers[s.kept];
+    const int64_t shared = s.each ? 0 : f.n;
+    const bool there = known == &s;
+    known = &s;
+    if (s.prox->kind == PROX_TANGENT && t > 0) {
+      auto *c = static_cast<cx *>(room);
+      if (!there)
+        v.leaning(w, p, t, s.prox->layout, Keep<cx>{c, shared});
+      return act(Leaning{w, c, f.n, s.each, p});
+    }
+    auto *c = static_cast<real *>(room);
+    if (!there && t > 0)
+      v.shrunk(w, t, s.prox->layout, Keep<real>{c, shared});
+    else if (!there)
       v.zero(c, (f.n + 1) / 2 * (s.each ? s.grid->rank : 1));
-    return c;
+    act(Shorter{w, c, f.n, s.each});
   };
   // out = base + factor G^H (z - u)
   auto diverge = [&](Split &s, void *base, double factor, void *out) {
     if (s.grid)
-      Differences<V>{v, *s.grid, f.n}.diverge(buffers[s.z], shrinkage(s), s.each, base, factor,
-                                              out);
+      shrinkage(s, [&](auto z) {
+        Differences<V>{v, *s.grid, f.n}.diverge(z, base, factor, out);
+      });
     else
       single(s, base, 1.0, 2 * factor, -factor, out);
   };
   // w += a (G x - z)
   auto advance = [&](Split &s, double a) {
     if (s.grid)
-      Differences<V>{v, *s.grid, f.n}.advance(x, shrinkage(s), s.each, buffers[s.z], a);
+      shrinkage(s, [&](auto z) {
+        Differences<V>{v, *s.grid, f.n}.advance(x, z, buffers[s.z], a);
+      });
     else
       single(s, x, a, -a, 1.0, buffers[s.z]);
     known = nullptr;

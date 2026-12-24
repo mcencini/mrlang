@@ -147,6 +147,10 @@ array. In 3-D that is 8 images (x, b, the residual, two for the linear solve, th
 for `w`) where it was 12. It also needs no kernel for the image's shape.
 Wavelets, low rank, networks and runs that compute residuals keep `z` and `u`.
 
+The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` at a
+point `p`, in the same form. Forward and backward through total variation at 96^3
+with 8 coils the peak fell from 204 to 151 MiB.
+
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory
 while it runs, and in ADMM that of the linear solve.
