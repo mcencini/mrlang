@@ -756,6 +756,10 @@ def test_low_memory_comes_first():
     ms = {(1, 0): 6.8, (1, 1): 1.7, (2, 1): 2.6, (4, 1): 4.3, (8, 1): 8.2}
     way, tried = tuned(lambda w: w.batch / ms[w.batch, w.graph], takes=takes(23))
     assert way == Way(4, graph=True) and max(w.batch for w in tried) == 8
+    # Patches of 32 in 32 MiB, 1/ms: eight fit without a graph only, and are faster.
+    ms = {(1, 0): 6.0, (1, 1): 2.1, (2, 1): 3.6, (4, 1): 5.8, (8, 0): 9.1}
+    way, _ = tuned(lambda w: w.batch / ms[w.batch, w.graph], takes=takes(32))
+    assert way == Way(8)
     # A little faster is not worth more memory.
     assert tuned(lambda w: 1.05**w.graph * w.batch**0.1, takes=takes(50))[0] == Way()
     # Less memory at about the same speed is taken, but not at a real loss.

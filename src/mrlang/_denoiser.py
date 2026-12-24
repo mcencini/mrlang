@@ -1347,15 +1347,20 @@ class _Pace:
         else:
             self.kinds.pop(0)
         while self.kinds:
-            change = {
-                "last": {"last": True},
-                "graph": {"graph": True},
-                "batch": {"batch": 2 * self.best.batch},
-                "plain": {"graph": False},
+            twice = {"batch": 2 * self.best.batch}
+            changes = {
+                "last": [{"last": True}],
+                "graph": [{"graph": True}],
+                # Without a graph, which takes a quarter more, where that is too much.
+                "batch": [twice, {**twice, "graph": False}],
+                "plain": [{"graph": False}],
             }[self.kinds[0]]
-            self.now = dataclasses.replace(self.best, **change)
             most = max(self.comfortable(), self.takes(self.best))
-            fits = self.takes(self.now) <= most and self.possible(self.now)
+            for change in changes:
+                self.now = dataclasses.replace(self.best, **change)
+                fits = self.takes(self.now) <= most and self.possible(self.now)
+                if fits:
+                    break
             if fits and self.now != self.best:
                 break
             self.kinds.pop(0)
