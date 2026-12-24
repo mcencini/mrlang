@@ -1611,10 +1611,6 @@ class NUFFT(LinearOperator):
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
             T = function(energy).real.contiguous()
-            if ndim == 3 and lead == 2:
-                # Volumes side by side run in the kernel of items with a
-                # function each (_encodings._side_by_side), all reading one.
-                T = T.expand(full[1], *long)
             middle = Diagonal(T, full, storage=self.storage)
         else:
             # The function of every pair of coefficients, upper triangle
