@@ -162,5 +162,6 @@ def test_hard_systems_keep_their_digits():
 
 
 def test_the_library_does_not_need_its_tools():
-    code = "import sys, mrlang; sys.exit('mrlang.tools' in sys.modules)"
+    code = "import sys, mrlang; m = sys.modules\n"
+    code += "sys.exit('mrlang.tools' in m or 'mrlang._igrog' in m)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0

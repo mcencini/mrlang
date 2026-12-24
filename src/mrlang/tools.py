@@ -14,6 +14,10 @@ an operator needs them, a coil at a time (``CoilKernels``).  By default the
 fit sees the centre of k-space alone, on a grid of its size, as bartorch's
 ``nlinv_maps`` has it (src/bartorch/apps/_calibration.py); the blocks then
 stand for maps of any size.
+
+``igrog`` moves non-Cartesian samples to the nearest grid points, so that the
+scan can be solved as a Cartesian one: faster, approximate, and only where the
+caller asks for it.
 """
 
 from __future__ import annotations
@@ -27,12 +31,13 @@ import torch
 from ._algebra import Identity
 from ._coils import CoilKernels, _resize_centre, kernels_to_maps
 from ._encodings import DynamicNUFFT
+from ._igrog import Gridded, calibration, igrog
 from ._joint import JointCoils, SmoothMaps
 from ._linop import FFT, LinearOperator, Mix, RealPart, Sampling
 from ._model import irgnm
 from ._nlop import NonlinearOperator
 
-__all__ = ["CoilFit", "nlinv"]
+__all__ = ["CoilFit", "Gridded", "calibration", "igrog", "nlinv"]
 
 
 class _Image(NonlinearOperator):
