@@ -28,6 +28,21 @@ struct Threads {
   __device__ __forceinline__ bool first() const { return threadIdx.x == 0; }
 };
 
+/// One thread of a card with a problem of its own, as `Alone` is on the CPU.
+struct Single {
+  template <class F> __device__ __forceinline__ void each(int n, F f) const {
+    for (int i = 0; i < n; ++i)
+      f(i);
+  }
+  template <class F> __device__ __forceinline__ void each(int n, int m, F f) const {
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < m; ++j)
+        f(i, j);
+  }
+  __device__ __forceinline__ void sync() const {}
+  __device__ __forceinline__ bool first() const { return true; }
+};
+
 } // namespace mrlang
 
 #else

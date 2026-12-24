@@ -1,4 +1,5 @@
-// Singular-value shrinkage of image blocks on NVIDIA cards: see ../low_rank.h.
+// Singular-value shrinkage of image blocks on NVIDIA cards: see ../low_rank.h,
+// and ../low_rank_everywhere.h for overlapping blocks.
 //
 // One thread block per image block, its matrices in shared memory: nothing is
 // allocated on the card.  The launch goes to the caller's stream, in the
@@ -6,29 +7,44 @@
 
 #include <cuda_runtime.h>
 
-#include "../low_rank.h"
+#include "../low_rank_everywhere.h"
+
+#include <algorithm>
 
 using namespace mrlang_low_rank;
 
 extern __shared__ int64_t scratch[];
 
-static size_t scratch_bytes(int k, int n) {
+namespace {
+
+size_t scratch_bytes(int k, int n) {
   return n * sizeof(int64_t) + 2 * n * n * sizeof(cx) + n / 2 * sizeof(Rotation<float>) +
-         (n + 2) * sizeof(float) + sizeof(int);
+         (n + 2) * sizeof(float) + 2 * sizeof(int);
 }
 
-__device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_t *rows,
-                                             const Work<float> &w) {
-  const Threads team;
-  const int k = p.k, n = (k + 1) & ~1;
-  const int l = int(p.by_joint ? p.voxels : p.joint);
-  int64_t corner_[MAX_AXES], at;
-  const int64_t *start = corner(p, b, at, corner_) ? corner_ : nullptr;
-  cx *const base = p.data + at;
+unsigned blocks(int64_t n) { return unsigned(std::min<int64_t>(n, 65535)); }
 
-  team.each(k, [&](int i) { rows[i] = near(p, start, i); });
-  team.sync();
-  // The Gram matrix, one entry and its mirror per item.
+/// Few joint entries: every thread sums the products of its own voxels.
+constexpr int FEW = 8;
+
+} // namespace
+
+__device__ __forceinline__ Work<float> work(int n) {
+  Work<float> w;
+  w.G = reinterpret_cast<cx *>(scratch + n);
+  w.V = w.G + n * n;
+  w.R = reinterpret_cast<Rotation<float> *>(w.V + n * n);
+  w.sums = reinterpret_cast<float *>(w.R + n / 2);
+  w.bound = w.sums + n;
+  w.more = reinterpret_cast<int *>(w.bound + 2);
+  return w;
+}
+
+/// The Gram matrix with one entry and its mirror per item.
+__device__ __forceinline__ void gram_by_entries(const Threads &team, const Problem &p,
+                                                const int64_t *start, const int64_t *rows,
+                                                const cx *base, int l, const Work<float> &w) {
+  const int k = p.k, n = (k + 1) & ~1;
   team.each(k * (k + 1) / 2, [&](int e) {
     int i = 0, j = e;
     while (j > i)
@@ -43,13 +59,84 @@ __device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_
     w.G[j * n + i] = conj(sum);
   });
   team.sync();
+}
+
+/// The same with the voxels shared among the threads: each entry is read once.
+/// The threads' sums are added within a warp, and then those of the warps.
+template <int K>
+__device__ __forceinline__ void gram_by_voxels(const Threads &team, const Problem &p,
+                                               const int64_t *start, const int64_t *rows,
+                                               const cx *base, int l, const Work<float> &w) {
+  constexpr int N = (K + 1) & ~1, WARPS = 4;
+  float sums[K * K] = {};
+  team.each(l, [&](int v) {
+    const cx *const column = base + far(p, start, v);
+    cx x[K];
+    for (int i = 0; i < K; ++i)
+      x[i] = column[rows[i]];
+    for (int i = 0; i < K; ++i) {
+      sums[i * K + i] += square<float>(x[i]);
+      for (int j = i + 1; j < K; ++j) {
+        const cx a = x[i] * conj(x[j]);
+        sums[i * K + j] += a.x;
+        sums[j * K + i] += a.y;
+      }
+    }
+  });
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  for (int apart = 16; apart; apart /= 2)
+    for (int e = 0; e < K * K; ++e)
+      sums[e] += __shfl_xor_sync(~0u, sums[e], apart);
+  // The warps' sums lie where V will be, and where G will be.
+  float *const all = reinterpret_cast<float *>(w.G);
+  static_assert(WARPS * K * K <= 4 * N * N, "two matrices hold the sums of four warps");
+  if (lane < K)
+    for (int j = 0; j < K; ++j)
+      all[(warp * K + lane) * K + j] = sums[lane * K + j];
+  team.sync();
+  if (lane == 0 && warp < 1) {
+    for (int e = 0; e < K * K; ++e) {
+      float sum = 0.f;
+      for (int q = 0; q < WARPS; ++q)
+        sum += all[q * K * K + e];
+      sums[e] = sum;
+    }
+    const auto at = [&](int e) { return sums[e]; };
+    for (int i = 0; i < K; ++i)
+      for (int j = 0; j < K; ++j)
+        w.G[i * N + j] = hermitian<float>(at, K, i, j);
+  }
+  team.sync();
+}
+
+/// K: the joint entries if they are few and the shorter side; else 0.
+template <int K>
+__device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_t *rows,
+                                             const Work<float> &w) {
+  const Threads team;
+  const int k = K ? K : p.k, n = (k + 1) & ~1;
+  const int l = int(p.by_joint ? p.voxels : p.joint);
+  int64_t corner_[MAX_AXES], at;
+  const int64_t *start = corner(p, b, at, corner_) ? corner_ : nullptr;
+  cx *const base = p.data + at;
+
+  team.each(k, [&](int i) { rows[i] = near(p, start, i); });
+  team.sync();
+  if constexpr (K > 0)
+    gram_by_voxels<K>(team, p, start, rows, base, l, w);
+  else
+    gram_by_entries(team, p, start, rows, base, l, w);
   shrinkage(team, k, p.t, w);
   team.each(l, [&](int v) {
+    if (p.by_joint && !inside(p, v))
+      return;
     cx *const column = base + far(p, start, v);
-    cx x[MAX_K];
+    cx x[K ? K : MAX_K];
     for (int i = 0; i < k; ++i)
       x[i] = column[rows[i]];
     for (int i = 0; i < k; ++i) {
+      if (!p.by_joint && !inside(p, i))
+        continue;
       cx sum{0.f, 0.f};
       for (int j = 0; j < k; ++j)
         sum = sum + w.G[i * n + j] * x[j];
@@ -58,46 +145,310 @@ __device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_
   });
 }
 
-__global__ void low_rank(Problem p) {
+template <int K> __global__ void k_low_rank(Problem p) {
   const int n = (p.k + 1) & ~1;
-  Work<float> w;
-  w.G = reinterpret_cast<cx *>(scratch + n);
-  w.V = w.G + n * n;
-  w.R = reinterpret_cast<Rotation<float> *>(w.V + n * n);
-  w.sums = reinterpret_cast<float *>(w.R + n / 2);
-  w.bound = w.sums + n;
-  w.more = reinterpret_cast<int *>(w.bound + 2);
   // More image blocks than one launch takes: each thread block does several.
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
-    shrink_block(p, b, scratch, w);
+    shrink_block<K>(p, b, scratch, work(n));
     __syncthreads();
   }
 }
 
-static void launch(const Problem &p, cudaStream_t stream) {
-  int threads = p.k <= 8 ? 32 : p.k <= 16 ? 64 : 128;
-  int64_t grid = p.blocks < 65535 ? p.blocks : 65535;
-  dim3 blocks(static_cast<unsigned>(grid)), shape(threads);
-  low_rank<<<blocks, shape, scratch_bytes(p.k, (p.k + 1) & ~1), stream>>>(p);
+// --- the steps of low_rank_everywhere.h ----------------------------------------------------
+
+constexpr int SPAN = 64; // entries along x that a thread block does
+
+/// Where a thread block of `grams` and `write` works: a stretch of a row.
+struct Row {
+  int64_t plane, y, x;
+  __device__ __forceinline__ Row(const Everywhere &s, int64_t b) {
+    const int64_t spans = (s.n[2] + SPAN - 1) / SPAN;
+    x = b % spans * SPAN;
+    y = b / spans % s.n[1];
+    plane = b / spans / s.n[1];
+  }
+  __device__ __forceinline__ int count(const Everywhere &s) const {
+    return int(s.n[2] - x < SPAN ? s.n[2] - x : SPAN);
+  }
+};
+
+__global__ void k_save(Everywhere s, cx *out, int64_t count) {
+  const int64_t nx = s.n[2];
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const int64_t y = b % s.n[1], i = b / s.n[1] % s.k, z = b / s.n[1] / s.k;
+    const cx *const in = s.data + z * s.stride[0] + y * s.stride[1] + place(s.joints, i);
+    for (int64_t x = threadIdx.x; x < nx; x += blockDim.x)
+      out[b * nx + x] = in[x * s.stride[2]];
+  }
 }
 
-// With `room`, an array like the data (both without gaps): overlapping blocks.
+__global__ void k_grams(Everywhere s, int64_t first, float *F, const cx *saved, int64_t count) {
+  const Threads team;
+  cx *const line = reinterpret_cast<cx *>(scratch);
+  const int k = s.k, more = s.side[2] - 1, wide = SPAN + more;
+  const int64_t nx = s.n[2], row = s.n[1] * nx;
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const Row at(s, b);
+    const int here = at.count(s);
+    const int64_t z = first + at.plane;
+    const bool past = z >= s.n[0];
+    const cx *const in = past ? saved + ((z - s.n[0]) * k * s.n[1] + at.y) * nx
+                              : s.data + z * s.stride[0] + at.y * s.stride[1];
+    const int64_t step = past ? 1 : s.stride[2];
+    team.each(k, here + more, [&](int i, int x) {
+      int64_t from = at.x + x;
+      while (from >= nx)
+        from -= nx;
+      line[i * wide + x] = in[from * step + (past ? i * row : place(s.joints, i))];
+    });
+    team.sync();
+    float *const out = F + (at.plane * k * k * s.n[1] + at.y) * nx + at.x;
+    if (threadIdx.x < here)
+      for (int i = 0; i < k; ++i)
+        for (int j = i; j < k; ++j) {
+          const cx *const a = line + i * wide + threadIdx.x, *const c = line + j * wide + threadIdx.x;
+          cx sum{0.f, 0.f};
+          for (int e = 0; e <= more; ++e)
+            sum = sum + a[e] * conj(c[e]);
+          out[(i * k + j) * row + threadIdx.x] = sum.x;
+          if (j > i)
+            out[(j * k + i) * row + threadIdx.x] = sum.y;
+        }
+    team.sync();
+  }
+}
+
+/// Each thread walks along one line, with the last `side` entries of it.
+__global__ void k_sums(float *F, int64_t n, int64_t inner, int side, bool around, int64_t count) {
+  const int more = side - 1;
+  const int64_t spans = (inner + blockDim.x - 1) / blockDim.x;
+  float ring[MAX_SIDE], head[MAX_SIDE];
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const int64_t x = b % spans * blockDim.x + threadIdx.x;
+    if (x >= inner)
+      continue;
+    float *const f = F + b / spans * (around ? n : n + more) * inner + x;
+    for (int j = 0; j < side; ++j)
+      head[j] = ring[j] = f[j * inner];
+    float before = 0.f;
+    int j = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      if (j == 0) { // ring: the stretch from i on; make each the sum to its end
+        for (int r = more - 1; r >= 0; --r)
+          ring[r] += ring[r + 1];
+        before = 0.f;
+      }
+      f[i * inner] = ring[j] + before;
+      if (i + side < n + more) {
+        const int64_t next = i + side;
+        ring[j] = around && next >= n ? head[next - n] : f[next * inner];
+        before += ring[j];
+      }
+      j = j == more ? 0 : j + 1;
+    }
+  }
+}
+
+/// One matrix a thread, K x K.
+template <int K> __global__ void k_shrink(float *F, int64_t row, float t, int64_t count) {
+  constexpr int N = (K + 1) & ~1;
+  const int64_t spans = (row + blockDim.x - 1) / blockDim.x;
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const int64_t v = b % spans * blockDim.x + threadIdx.x;
+    if (v >= row)
+      continue;
+    float *const f = F + b / spans * K * K * row + v;
+    cx G[N * N], V[N * N];
+    Rotation<float> R[N / 2 ? N / 2 : 1];
+    float sums[N], bound[2];
+    int more;
+    const auto at = [&](int c) { return f[c * row]; };
+    for (int i = 0; i < K; ++i)
+      for (int j = 0; j < K; ++j)
+        G[i * N + j] = hermitian<float>(at, K, i, j);
+    shrinkage(Single{}, K, t, Work<float>{G, V, R, sums, bound, &more});
+    for (int i = 0; i < K; ++i)
+      for (int j = i; j < K; ++j) {
+        f[(i * K + j) * row] = G[i * N + j].x;
+        if (j > i)
+          f[(j * K + i) * row] = G[i * N + j].y;
+      }
+  }
+}
+
+/// One matrix a thread block.
+__global__ void k_shrink_together(float *F, int k, int64_t row, float t, int64_t count) {
+  const Threads team;
+  const int n = (k + 1) & ~1;
+  const Work<float> w = work(n);
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    float *const f = F + b / row * k * k * row + b % row;
+    const auto at = [&](int c) { return f[c * row]; };
+    team.each(k, k, [&](int i, int j) { w.G[i * n + j] = hermitian<float>(at, k, i, j); });
+    team.sync();
+    shrinkage(team, k, t, w);
+    team.each(k, k, [&](int i, int j) {
+      f[(i * k + j) * row] = i <= j ? w.G[i * n + j].x : w.G[j * n + i].y;
+    });
+    team.sync();
+  }
+}
+
+/// K: the joint entries, or 0 for as many as s.k says.
+template <int K>
+__global__ void k_write(Everywhere s, int64_t first, const float *F, int64_t count) {
+  const Threads team;
+  float *const re = reinterpret_cast<float *>(scratch);
+  const int k = K ? K : s.k, more = s.side[2] - 1, wide = SPAN + more;
+  float *const im = re + k * wide;
+  const int64_t nx = s.n[2], row = s.n[1] * nx;
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const Row at(s, b);
+    const int here = at.count(s), me = threadIdx.x;
+    int64_t above = at.y - (s.side[1] - 1);
+    if (above < 0)
+      above += s.n[1];
+    const float *const f = F + (at.plane * k * k * s.n[1] + above) * nx;
+    cx *const out = s.data + (first + at.plane) * s.stride[0] + at.y * s.stride[1] +
+                    (at.x + me) * s.stride[2];
+    cx x[K ? K : MAX_K];
+    if (me < here)
+      for (int i = 0; i < k; ++i)
+        x[i] = s.part * out[place(s.joints, i)];
+    for (int i = 0; i < k; ++i) { // a row of the matrices at a time
+      team.each(k, here + more, [&](int j, int e) {
+        int64_t from = at.x + e - more;
+        if (from < 0)
+          from += nx;
+        const auto entry = [&](int c) { return f[c * row + from]; };
+        const cx a = hermitian<float>(entry, k, i, j);
+        re[j * wide + e] = a.x;
+        im[j * wide + e] = a.y;
+      });
+      team.sync();
+      if (me < here) {
+        cx sum{0.f, 0.f};
+        for (int j = 0; j < k; ++j) {
+          cx a{0.f, 0.f};
+          for (int e = 0; e <= more; ++e) {
+            a.x += re[j * wide + me + e];
+            a.y += im[j * wide + me + e];
+          }
+          sum = sum + a * x[j];
+        }
+        out[place(s.joints, i)] = sum;
+      }
+      team.sync();
+    }
+  }
+}
+
+namespace {
+
+/// f(integral_constant K) for few joint entries, K = 0 for others.
+template <int K = 1, class F> void with_joint(int k, F f) {
+  if (k == K)
+    f(std::integral_constant<int, K>{});
+  else if constexpr (K < FEW)
+    with_joint<K + 1>(k, f);
+  else
+    f(std::integral_constant<int, 0>{});
+}
+
+int threads(int k) { return k <= 8 ? 32 : k <= 16 ? 64 : 128; }
+
+struct Card {
+  cudaStream_t stream;
+  Everywhere s;
+
+  int64_t rows() const { return s.n[1] * ((s.n[2] + SPAN - 1) / SPAN); }
+
+  void save(cx *at) const {
+    const int64_t count = (s.side[0] - 1) * s.k * s.n[1];
+    k_save<<<blocks(count), 128, 0, stream>>>(s, at, count);
+  }
+  void grams(int64_t z, int64_t planes, float *F, const cx *saved) const {
+    const int64_t count = planes * rows();
+    const size_t line = s.k * (SPAN + s.side[2] - 1) * sizeof(cx);
+    k_grams<<<blocks(count), SPAN, line, stream>>>(s, z, F, saved, count);
+  }
+  void sums(float *F, int64_t outer, int64_t n, int64_t inner, int side, bool around) const {
+    const int64_t count = outer * ((inner + 127) / 128);
+    k_sums<<<blocks(count), 128, 0, stream>>>(F, n, inner, side, around, count);
+  }
+  void shrink(float *F, int64_t planes) const {
+    const int64_t row = s.n[1] * s.n[2];
+    with_joint(s.k, [&](auto K) {
+      constexpr int k = decltype(K)::value;
+      if constexpr (k > 0) {
+        const int64_t count = planes * ((row + 127) / 128);
+        k_shrink<k><<<blocks(count), 128, 0, stream>>>(F, row, s.t, count);
+      } else {
+        const int64_t count = planes * row;
+        k_shrink_together<<<blocks(count), threads(s.k), scratch_bytes(s.k, (s.k + 1) & ~1), stream>>>(F, s.k, row, s.t, count);
+      }
+    });
+  }
+  void write(int64_t z, int64_t planes, const float *F) const {
+    const int64_t count = planes * rows();
+    const size_t lines = 2 * s.k * (SPAN + s.side[2] - 1) * sizeof(float);
+    with_joint(s.k, [&](auto K) {
+      constexpr int k = decltype(K)::value;
+      k_write<k><<<blocks(count), SPAN, lines, stream>>>(s, z, F, count);
+    });
+  }
+  void move(float *F, int64_t to, int64_t from, int64_t count) const {
+    const int64_t plane = s.n[1] * s.n[2] * s.k * s.k;
+    const int64_t apart = from - to; // what may be copied at once
+    for (int64_t i = 0; i < count; i += apart)
+      cudaMemcpyAsync(F + (to + i) * plane, F + (from + i) * plane,
+                      std::min(apart, count - i) * plane * sizeof(float),
+                      cudaMemcpyDeviceToDevice, stream);
+  }
+};
+
+void every_block(const Problem &p, cudaStream_t stream) {
+  const size_t bytes = scratch_bytes(p.k, (p.k + 1) & ~1);
+  with_joint(p.by_joint ? p.k : 0, [&](auto K) {
+    constexpr int k = decltype(K)::value;
+    k_low_rank<k><<<blocks(p.blocks), k ? 128 : threads(p.k), bytes, stream>>>(p);
+  });
+}
+
+} // namespace
+
+// Numbers that `room` below must hold.
+extern "C" __attribute__((visibility("default"))) int64_t
+mrlang_cuda_low_rank_room(int rank, const int64_t *axes) {
+  Problem p;
+  return describe(p, nullptr, rank, axes, 0.f) ? 0 : room_asked(p);
+}
+
+// `room`: only where the windows are not the blocks.
 extern "C" __attribute__((visibility("default"))) const char *
-mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, int block, float t, void *room,
+mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, float t, void *room,
                      void *queue) {
   const cudaStream_t stream = static_cast<cudaStream_t>(queue);
   Problem p;
-  if (const char *why = describe(p, data, rank, axes, block, t))
+  if (const char *why = describe(p, data, rank, axes, t))
     return why;
   if (p.blocks == 0)
     return nullptr;
-  if (room) {
-    const size_t bytes = p.blocks * p.voxels * p.joint * sizeof(cx);
+  Card card{stream, {}};
+  if (p.whole && !everywhere(p))
+    every_block(p, stream);
+  else if (!everywhere(p) || !all_blocks(p, card, room, room_asked(p))) {
+    const size_t bytes = entries(p) * sizeof(cx);
     cudaMemsetAsync(room, 0, bytes, stream);
-    every_grid(p, static_cast<cx *>(room), [&](const Problem &q) { launch(q, stream); });
+    if (everywhere(p))
+      every_grid(p, static_cast<cx *>(room), [&](const Problem &q) { every_block(q, stream); });
+    else {
+      p.sum = static_cast<cx *>(room);
+      p.part = 1.f;
+      every_block(p, stream);
+    }
     cudaMemcpyAsync(data, room, bytes, cudaMemcpyDeviceToDevice, stream);
-  } else
-    launch(p, stream);
-  cudaError_t err = cudaGetLastError();
+  }
+  const cudaError_t err = cudaGetLastError();
   return err == cudaSuccess ? nullptr : cudaGetErrorString(err);
 }

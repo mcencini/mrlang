@@ -553,8 +553,7 @@ class Prox(ctypes.Structure):
         ("modes", ctypes.c_int32 * 2),
         ("shifts", ctypes.POINTER(ctypes.c_int64)),
         ("shift_count", ctypes.c_int64),
-        ("block", ctypes.c_int32),
-        ("coefficients", ctypes.c_int32),
+        ("coefficients", ctypes.c_int64),
         ("point", ctypes.c_void_p),
         ("each", ctypes.c_void_p),
         ("begin", ctypes.c_int64),
@@ -695,9 +694,7 @@ class ProxStep:
         kind = self.kind
         block, sizes, weight = prior._grid(self.shape)
         whole = all(self.shape[a] == n for a, n in zip(prior.axes, sizes, strict=True))
-        table = _priors._low_rank_table(
-            self.shape, kind, block, prior.axes, prior.joint_axes
-        )
+        table = prior._table(self.shape, kind)
         if not whole or table is None or c.rank > MAX_RANK:
             self.why = (
                 "blocks do not divide the image"
@@ -706,11 +703,11 @@ class ProxStep:
             )
             return
         fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
-        c.kind, c.block = PROX_LOW_RANK, block[0]
+        c.kind = PROX_LOW_RANK
         c.function = ctypes.cast(fn, ctypes.c_void_p)
         c.table = table
         c.weight = plain(weight / prior.weight) if prior.weight else 1.0
-        c.coefficients = room if prior.overlapping else -1
+        c.coefficients = -1 if prior._window() is None else room
         if prior.randshift and not prior.overlapping:
             self._draws(turns, skip, lambda: [-s for s in prior._shifts(block)])
 
@@ -1043,12 +1040,15 @@ def fista(
 
 def coefficients(prior, shape) -> tuple[int, ...] | None:
     """The shape of the array a prior works in beside its argument: that of a
-    wavelet prior's coefficients, or of the image for overlapping low-rank
-    blocks.  None for other priors."""
+    wavelet prior's coefficients, or the working memory of low-rank blocks that
+    overlap.  None for other priors."""
     from . import priors as P
 
-    if type(prior) is P.LocallyLowRank and prior.overlapping:
-        return tuple(shape)
+    if type(prior) is P.LocallyLowRank:
+        if prior._window() is None:
+            return None
+        table = prior._table(shape, "cpu")
+        return table and (_priors._low_rank_room("cpu", table),)
     found = [coefficients(p, s) for _, s, p in pieces(prior, shape) or ()]
     if any(found):  # one after the other in the same memory
         return (max(math.prod(f) for f in found if f),)

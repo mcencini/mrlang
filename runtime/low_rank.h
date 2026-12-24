@@ -32,6 +32,7 @@
 #include "common/lanes.h"
 #include "common/team.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -39,8 +40,8 @@ namespace mrlang_low_rank {
 
 using namespace mrlang;
 
-constexpr int MAX_AXES = 8;   // of each group
-constexpr int MAX_K = 48;     // two matrices fit in 48 KiB of shared memory
+constexpr int MAX_AXES = 8; // of each group
+constexpr int MAX_K = 48;   // two matrices fit in 48 KiB of shared memory
 constexpr int MAX_SWEEPS = 14;
 
 // A group of axes, last one fastest: sizes and strides (in elements).
@@ -51,24 +52,30 @@ struct Axes {
 
 struct Problem {
   cx *data;
-  cx *sum;         // null: the result replaces the data; else it is added here,
-  float part;      // times this
+  cx *sum;    // null: the result replaces the data; else it is added here,
+  float part; // times this
   int64_t blocks, voxels, joint;
-  int block;       // entries along each blocked axis
-  int k;           // min(joint, voxels)
-  bool by_joint;   // k runs over the joint axes, l over the voxels
+  int side[MAX_AXES];   // entries of a block along each blocked axis
+  int window[MAX_AXES]; // those in its middle that the result is taken for:
+                        // the steps of the grid; 0: a mean over every grid
+  bool whole;           // the windows are the blocks
+  int k;                // min(joint, voxels)
+  bool by_joint;        // k runs over the joint axes, l over the voxels
   float t;
-  Axes rest;       // independent axes
-  Axes joints;     // rows of the matrices
-  Axes image;      // the blocked axes
+  Axes rest;               // independent axes
+  Axes joints;             // rows of the matrices
+  Axes image;              // the blocked axes
   int64_t shift[MAX_AXES]; // the grid of blocks starts here, cyclically
 };
 
-MRLANG_HD int64_t place(const Axes &a, int64_t i) {
+// Where entry i of a group is.  Inside a block, count in 32 bits: a card
+// divides 64-bit numbers several times slower.
+template <class I> MRLANG_HD int64_t place(const Axes &a, I i) {
   int64_t at = 0;
   for (int d = a.count - 1; d >= 0; --d) {
-    at += (i % a.size[d]) * a.stride[d];
-    i /= a.size[d];
+    const I n = static_cast<I>(a.size[d]);
+    at += (i % n) * a.stride[d];
+    i /= n;
   }
   return at;
 }
@@ -76,15 +83,19 @@ MRLANG_HD int64_t place(const Axes &a, int64_t i) {
 // Where a block begins: the place of its corner, and the corner itself along
 // every blocked axis.  True when the block runs over an edge of the image, to
 // continue at the opposite one.
-MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at, int64_t *start) {
+MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at,
+                      int64_t *start) {
   bool around = false;
   at = 0;
   for (int d = p.image.count - 1; d >= 0; --d) {
-    const int64_t n = p.image.size[d] / p.block;
-    start[d] = (b % n) * p.block + p.shift[d];
+    const int64_t n = p.image.size[d] / p.window[d];
+    start[d] =
+        (b % n) * p.window[d] + p.shift[d] - (p.side[d] - p.window[d]) / 2;
     if (start[d] >= p.image.size[d])
       start[d] -= p.image.size[d];
-    around |= start[d] + p.block > p.image.size[d];
+    if (start[d] < 0)
+      start[d] += p.image.size[d];
+    around |= start[d] + p.side[d] > p.image.size[d];
     at += start[d] * p.image.stride[d];
     b /= n;
   }
@@ -94,23 +105,34 @@ MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at, int64_t *start) 
 
 // Voxel v of a block, from its corner; without `start`, of one that runs over
 // no edge.
-MRLANG_HD int64_t voxel(const Problem &p, const int64_t *start, int64_t v) {
+MRLANG_HD int64_t voxel(const Problem &p, const int64_t *start, int v) {
   int64_t at = 0;
   for (int d = p.image.count - 1; d >= 0; --d) {
-    int64_t i = v % p.block;
+    int64_t i = v % p.side[d];
     if (start && start[d] + i >= p.image.size[d])
       i -= p.image.size[d];
     at += i * p.image.stride[d];
-    v /= p.block;
+    v /= p.side[d];
   }
   return at;
 }
 
+// Whether the result for voxel v of a block is taken.
+MRLANG_HD bool inside(const Problem &p, int v) {
+  for (int d = p.image.count - 1; d >= 0 && !p.whole; --d) {
+    const int i = v % p.side[d] - (p.side[d] - p.window[d]) / 2;
+    if (i < 0 || i >= p.window[d])
+      return false;
+    v /= p.side[d];
+  }
+  return true;
+}
+
 // Entry i along the shorter and entry v along the longer side of a block.
-MRLANG_HD int64_t near(const Problem &p, const int64_t *start, int64_t i) {
+MRLANG_HD int64_t near(const Problem &p, const int64_t *start, int i) {
   return p.by_joint ? place(p.joints, i) : voxel(p, start, i);
 }
-MRLANG_HD int64_t far(const Problem &p, const int64_t *start, int64_t v) {
+MRLANG_HD int64_t far(const Problem &p, const int64_t *start, int v) {
   return p.by_joint ? voxel(p, start, v) : place(p.joints, v);
 }
 
@@ -153,7 +175,8 @@ template <class T> struct Work {
 
 /// G = M M^H, k x k in rows of n  ->  V diag(max(1 - t / sqrt(e), 0)) V^H.
 template <class T, class Team>
-MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const Work<T> &w) {
+MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t,
+                           const Work<T> &w) {
   const int n = (k + 1) & ~1;
   Complex<T> *const G = w.G, *const V = w.V;
   Rotation<T> *const R = w.R;
@@ -186,8 +209,9 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const W
   team.sync();
   const auto some = w.bound[1] > t * t; // else the block goes to zero
   // Entries this small are left; where nothing is kept, all are.
-  const T small = select(some, w.bound[0] * (1e-7f / std::sqrt(static_cast<float>(k))),
-                         all<T>(INFINITY));
+  const T small =
+      select(some, w.bound[0] * (1e-7f / std::sqrt(static_cast<float>(k))),
+             all<T>(INFINITY));
 
   for (int sweep = 0; any_lane(some) && n > 1 && sweep < MAX_SWEEPS; ++sweep) {
     team.sync();
@@ -208,7 +232,8 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const W
         if (any_lane(turn)) {
           const T by = 1.f / select(turn, length, one);
           const T tau = 0.5f * by * (G[r.q * n + r.q].x - G[r.p * n + r.p].x);
-          const T tan = select(tau >= 0.f, one, -one) / (size(tau) + root(1.f + tau * tau));
+          const T tan = select(tau >= 0.f, one, -one) /
+                        (size(tau) + root(1.f + tau * tau));
           const T c = 1.f / root(1.f + tan * tan);
           r.c = select(turn, c, one);
           r.s = select(turn, tan * c, zero);
@@ -257,7 +282,9 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const W
     const T e = G[i * n + i].x / length;
     const T s = root(select(e > 0.f, e, zero));
     const auto kept = s > t;
-    keep[i] = select(some, select(kept, (1.f - t / select(kept, s, one)) / length, zero), zero);
+    keep[i] = select(
+        some, select(kept, (1.f - t / select(kept, s, one)) / length, zero),
+        zero);
   });
   team.sync();
   team.each(k, k, [&](int i, int j) {
@@ -271,16 +298,18 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const W
 
 // The C interface shared by both devices.  `axes` holds, for every axis of
 // the image, its group (0 independent, 1 joint, 2 blocked), size, stride in
-// elements and shift, as rows of four.  Returns null when it is not a problem
-// this code takes.
-inline const char *describe(Problem &p, void *data, int rank, const int64_t *axes, int block,
-                            float t) {
+// elements, shift, and the sides of a block and of its window, as rows of six.
+// Returns null when it is not a problem this code takes.
+constexpr int COLUMNS_OF_TABLE = 6;
+
+inline const char *describe(Problem &p, void *data, int rank,
+                            const int64_t *axes, float t) {
   p = Problem{};
   p.data = static_cast<cx *>(data);
-  p.block = block;
   p.t = t;
   p.blocks = p.voxels = p.joint = 1;
-  for (int a = 0; a < rank; ++a, axes += 4) {
+  p.whole = true;
+  for (int a = 0; a < rank; ++a, axes += COLUMNS_OF_TABLE) {
     Axes &g = axes[0] == 0 ? p.rest : axes[0] == 1 ? p.joints : p.image;
     if (g.count == MAX_AXES)
       return "too many axes";
@@ -292,10 +321,14 @@ inline const char *describe(Problem &p, void *data, int rank, const int64_t *axe
     else if (axes[0] == 1)
       p.joint *= axes[1];
     else {
-      if (axes[1] % block)
+      const int64_t side = axes[4], step = axes[5] ? axes[5] : side;
+      if (side < 1 || step > side || side > axes[1] || axes[1] % step)
         return "a blocked axis is not divisible by the block size";
-      p.blocks *= axes[1] / block;
-      p.voxels *= block;
+      p.side[d] = static_cast<int>(side);
+      p.window[d] = static_cast<int>(axes[5]);
+      p.whole &= step == side;
+      p.blocks *= axes[1] / step;
+      p.voxels *= side;
       p.shift[d] = ((axes[3] % axes[1]) + axes[1]) % axes[1];
     }
   }
@@ -306,22 +339,38 @@ inline const char *describe(Problem &p, void *data, int rank, const int64_t *axe
   return nullptr;
 }
 
-// Overlapping blocks: the mean over every place the grid of blocks can have, so
-// that each entry is in as many blocks as a block has voxels.  Calls run(p) for
-// each, one after the other.
+/// Entries of the array.
+inline int64_t entries(const Problem &p) {
+  int64_t n = 1;
+  for (const Axes *g : {&p.rest, &p.joints, &p.image})
+    for (int d = 0; d < g->count; ++d)
+      n *= g->size[d];
+  return n;
+}
+
+/// A mean over every grid?
+inline bool everywhere(const Problem &p) {
+  return p.image.count && !p.window[0];
+}
+
+// Overlapping blocks, one grid after another (low_rank_everywhere.h has the way
+// for few joint entries): the mean over every place the grid of blocks can
+// have, so that each entry is in as many blocks as a block has voxels.  Calls
+// run(p) for each, one after the other.
 //
-// From BART (`overlapping_blocks` in src/lowrank/lrthresh.c), except that blocks
-// here continue at the opposite edge.  BART's do not, and it divides by the
-// size of a block all the same, so that the image fades towards its edges: a
-// corner is in one block only.
+// From BART (`overlapping_blocks` in src/lowrank/lrthresh.c), except that
+// blocks here continue at the opposite edge.  BART's do not, and it divides by
+// the size of a block all the same, so that the image fades towards its edges:
+// a corner is in one block only.
 template <class F> void every_grid(Problem p, cx *sum, F run) {
   p.sum = sum;
   p.part = 1.f / static_cast<float>(p.voxels);
+  std::copy_n(p.side, p.image.count, p.window);
   for (int64_t s = 0; s < p.voxels; ++s) {
     int64_t rest = s;
     for (int d = p.image.count - 1; d >= 0; --d) {
-      p.shift[d] = rest % p.block;
-      rest /= p.block;
+      p.shift[d] = rest % p.side[d];
+      rest /= p.side[d];
     }
     run(p);
   }

@@ -286,6 +286,66 @@ def test_overlapping_low_rank_blocks(device, monkeypatch):
     assert rel(a[0], c[0]) < 1e-5 and rel(a[1], c[1]) < 1e-4
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "shape, axes, joint, block",
+    [
+        ((4, 12, 10, 14), (1, 2, 3), None, (4, 5, 7)),
+        ((2, 3, 12, 16), (2, 3), (1,), (4, 8)),  # an independent axis goes in between
+        ((2, 5, 6, 8, 3, 3), (1, 2, 3), (0, 4), (5, 3, 2)),
+        ((3, 7, 2, 24), (3,), (0,), 6),
+        ((12, 10, 3, 2), (0, 1), (2,), (3, 5)),  # the joint axis inside
+        ((20, 16, 16), (1, 2), None, 4),  # more frames than voxels: grid by grid
+        ((2, 128, 48), (1, 2), None, 8),  # more planes than are held at once
+    ],
+)
+def test_all_blocks_of_a_voxel_together(device, shape, axes, joint, block):
+    """Against one grid after another, by `eigh` in double precision."""
+    x = cplx(*shape).to(device)
+    x[..., : shape[-1] // 2] *= 5
+    options = dict(block=block, overlapping=True, scaled=False)
+    prior = mr.priors.LocallyLowRank(axes, 1.0, joint, **options)
+    assert prior._table(shape, device) is not None
+    for t in (0.01, 3.0, 30.0):
+        want = prior.prox(x.to(torch.complex128), t)
+        assert float((prior.prox(x.clone(), t) - want).norm() / x.norm()) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_low_rank_windows(device):
+    """Each voxel from the block that has it in its window, as in riesling."""
+    x = cplx(3, 12, 9).to(device)
+    b, w, t = 5, 3, 1.5
+    make = dict(block=b, window=w, scaled=False)
+    want = torch.zeros_like(x)
+    for i in range(0, 12, w):
+        for j in range(0, 9, w):
+            rows = (torch.arange(b, device=device) + i - 1) % 12
+            columns = (torch.arange(b, device=device) + j - 1) % 9
+            u, s, vh = torch.linalg.svd(
+                x[:, rows][:, :, columns].reshape(3, -1), full_matrices=False
+            )
+            out = ((u * (s - t).clamp(min=0)) @ vh).reshape(3, b, b)
+            want[:, i : i + w, j : j + w] = out[:, 1 : 1 + w, 1 : 1 + w]
+    prior = mr.priors.LocallyLowRank((1, 2), 1.0, randshift=False, **make)
+    assert rel(prior.prox(x.clone(), t), want) < 1e-6
+    leaf = x.clone().requires_grad_()
+    assert rel(prior.prox(leaf, t).detach(), want) < 1e-6  # by eigh
+    # Random shifts, in Python and in a compiled solver.
+    make["randshift"] = True
+    a, c = (mr.priors.LocallyLowRank((1, 2), 0.2, seed=4, **make) for _ in range(2))
+    A = mr.Sense(cplx(4, 12, 9).to(device), (3, 12, 9))
+    y = A.H(A(x))
+    assert "calls Python" not in mr.solver_plan(A.N, [a], y)
+    out = mr.fista(A.N, y, a, iters=6)
+    again = mr.fista(A.N, y.to(torch.complex64), mr.priors.Successive(c), iters=6)
+    assert rel(out, again) < 1e-5
+    with pytest.raises(ValueError):
+        mr.priors.LocallyLowRank((1, 2), 1.0, window=3, overlapping=True)
+    with pytest.raises(ValueError):
+        mr.priors.LocallyLowRank((1, 2), 1.0, block=(4, 4, 4))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 def test_low_rank_threshold_workspace_does_not_grow_with_the_image(monkeypatch):
     monkeypatch.setattr("mrlang._priors._COMPILED_UP_TO", {})

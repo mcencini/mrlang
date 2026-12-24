@@ -285,11 +285,12 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
                 ctypes.c_void_p,
                 ctypes.c_int,
                 ctypes.c_void_p,
-                ctypes.c_int,
                 ctypes.c_float,
                 ctypes.c_void_p,
                 ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
             ]
+            fn = getattr(lib, f"mrlang_{kind}_low_rank_room")
+            fn.restype, fn.argtypes = ctypes.c_int64, [ctypes.c_int, ctypes.c_void_p]
         _LOW_RANK[kind] = lib
     return _LOW_RANK[kind]
 

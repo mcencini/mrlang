@@ -323,36 +323,48 @@ _COMPILED_UP_TO = {"cuda": 48, "cpu": 48}
 
 
 def _low_rank_table(
-    shape, kind, block, axes, joint_axes, strides=None, shifts=None
+    shape, kind, block, axes, joint_axes, strides=None, shifts=None, window=None
 ) -> ctypes.Array | None:
     """The compiled shrinkage's description of an array: for every axis its
-    role (0 independent, 1 joint, 2 cut into blocks), size, stride and shift.
-    None where that module does not apply."""
+    role (0 independent, 1 joint, 2 cut into blocks), size, stride, shift, and
+    the sides of a block and of its ``window`` (the block; 0: a mean over every
+    grid).  None where that module does not apply."""
     rank = len(shape)
     if kind not in _COMPILED_UP_TO or not math.prod(shape):
         return None
     if strides is None:  # contiguous
         strides = [math.prod(shape[a + 1 :]) for a in range(rank)]
     axes = [a % rank for a in axes]
-    if not isinstance(block, int):
-        if len(set(block)) != 1:  # blocks that are not cubes
-            return None
-        block = block[0]
+    block = [block] * len(axes) if isinstance(block, int) else list(block)
+    window = block if window is None else [min(window, b) for b in block]
     if joint_axes is None:
         joint = [a for a in range(rank) if a not in axes]
     else:
         joint = [a % rank for a in joint_axes]
-    side = min(math.prod(shape[a] for a in joint), block ** len(axes))
-    if side > _COMPILED_UP_TO[kind] or any(shape[a] % block for a in axes):
+    side = min(math.prod(shape[a] for a in joint), math.prod(block))
+    steps = [w or b for w, b in zip(window, block, strict=True)]
+    fits = all(shape[a] % s == 0 for a, s in zip(axes, steps, strict=True))
+    if side > _COMPILED_UP_TO[kind] or not fits:
         return None
     if low_rank_library(kind) is None:
         return None
     rows = []
     for a in range(rank):
         group = 2 if a in axes else 1 if a in joint else 0
-        shift = shifts[axes.index(a)] if shifts and a in axes else 0
-        rows += [group, shape[a], strides[a], shift]
+        rows += [group, shape[a], strides[a]]
+        if a in axes:
+            d = axes.index(a)
+            rows += [shifts[d] if shifts else 0, block[d], window[d]]
+        else:
+            rows += [0, 0, 0]
     return (ctypes.c_int64 * len(rows))(*rows)
+
+
+def _low_rank_room(kind: str, table: ctypes.Array) -> int:
+    """How many complex numbers the compiled shrinkage works in, where a block's
+    window is not all of it."""
+    lib = low_rank_library(kind)
+    return getattr(lib, f"mrlang_{kind}_low_rank_room")(len(table) // 6, table)
 
 
 def _shrink_in_place(
@@ -362,11 +374,12 @@ def _shrink_in_place(
     axes: Sequence[int],
     joint_axes: Sequence[int] | None,
     shifts: Sequence[int] | None = None,
-    overlapping: bool = False,
+    window: int | None = None,
 ) -> bool:
     """``low_rank_threshold`` in the storage of ``x``, without any workspace,
-    on the grid of blocks starting at ``shifts`` (cyclically); or the mean over
-    all such grids, with a workspace the size of ``x``.  False, with ``x``
+    on the grid of blocks starting at ``shifts`` (cyclically).  With ``window``,
+    each block only gives that many entries in its middle; with 0, the result is
+    the mean over all such grids: both need working memory.  False, with ``x``
     untouched, where the compiled module does not apply."""
     kind, rank = x.device.type, x.dim()
     if (
@@ -374,20 +387,20 @@ def _shrink_in_place(
         or x.is_conj()
         or (torch.is_grad_enabled() and x.requires_grad)
         or 0 in x.stride()  # expanded: entries share memory
-        or (overlapping and not x.is_contiguous())
+        or (window is not None and not x.is_contiguous())
     ):
         return False
-    table = _low_rank_table(x.shape, kind, block, axes, joint_axes, x.stride(), shifts)
+    table = _low_rank_table(
+        *(x.shape, kind, block, axes, joint_axes, x.stride(), shifts, window)
+    )
     if table is None:
         return False
     lib = low_rank_library(kind)
-    block = block if isinstance(block, int) else block[0]
-    room = torch.empty_like(x) if overlapping else None
+    room = None if window is None else x.new_empty(_low_rank_room(kind, table))
     call = (
         x.data_ptr(),
         rank,
         table,
-        block,
         t,
         None if room is None else room.data_ptr(),
     )
