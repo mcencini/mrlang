@@ -55,3 +55,25 @@ which LLVM does not vectorize them and the way back takes 336 ms and not 72. In 
 loop inside another became a plain one. That helps matrices along an axis too: a subspace normal,
 128^3 with 4 coils and rank 4, 328 to 241 ms; a packed matrix alone 1.5 to 1.1 ms; a Cartesian
 normal stays as it was.
+
+## GRAPPA and exact SENSE
+
+Both are one more product of the same kind, `Coils.H @ FFT.H @ Sampling.H` with other maps, so they
+need no kernel of their own and run with the short transforms.
+
+- `mr.Grappa` (`src/mrlang/_grappa.py`, calibration as in bartorch's `tools/_grappa.py`): on a
+  lattice the kernels of all missing samples are one convolution of k-space, which is a product in the
+  image. In front of a coil combination the compiler takes it into the maps. That convolution goes
+  round the edges of k-space (`edges="wrap"`); with `edges="zero"` the result is bartorch's, and the
+  kernels are applied in k-space. `mr.SliceGrappa` goes into the maps of the slices.
+- `mr.SenseUnfolding` (`src/mrlang/_unfold.py`, after bartorch's `apps/_unfold.py`) solves
+  regularised SENSE for the few places that fall on each other. Of one coil the images at those
+  places are one number times known phases, so the inverse goes into the maps too. Where the shift is by a
+  part of a place the sets are large, and it refuses.
+
+4 cores, 12 coils, ms and MiB added, with the coil combination:
+
+| matrix, acceleration | GRAPPA | bartorch | exact SENSE | bartorch |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 166 / 187 | 8396 / 3998 | 151 / 157 | 984 / 209 |
+| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 76 / 93 | 5202 / 3094 | 76 / 59 | 374 / 51 |
