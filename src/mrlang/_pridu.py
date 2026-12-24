@@ -17,6 +17,7 @@ import torch
 
 from ._algebra import Identity
 from ._blocks import ProximalBlock, _plans
+from ._field import refuse
 from ._linop import LinearOperator
 from ._solvers import _nothing_to_solve, max_eig
 
@@ -56,6 +57,7 @@ class PRIDUBlock(ProximalBlock):
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         G = [p.transform(tuple(b.shape)) for p in self.priors]
+        refuse(G, "PRIDUBlock")
         if G and G[0] is None:
             G = G[1:]
         divisor = 1.0

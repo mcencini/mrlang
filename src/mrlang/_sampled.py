@@ -220,6 +220,18 @@ class Sampled(LinearOperator):
     def _reversed(self) -> LinearOperator:
         return self._turned()
 
+    def _undoes(self, other: LinearOperator) -> bool:
+        """Reading back what was laid at places of their own."""
+        place, reached = self._table[:2]
+        return (
+            isinstance(other, Sampled)
+            and other._table is self._table
+            and (self.adjoint, other.adjoint) == (False, True)
+            and self.weights is None
+            and self.basis is None
+            and len(reached) == place.numel()
+        )
+
     def _split(self, present: bool):
         """Along the coils: the same table for every one."""
         if not present or not self.batch:

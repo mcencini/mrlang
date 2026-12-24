@@ -36,6 +36,7 @@ from ._autograd import (
     recorded,
     tracked,
 )
+from ._field import Strained
 from ._linop import LinearOperator
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
@@ -455,6 +456,14 @@ def _linear_prox(prior, prox, point, joint_axes=None):
             joint = prior._joint(point.dim())
         native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
         return native, native.prox
+    if type(prior) is P.TotalGeneralizedVariation:
+        point = point.detach().contiguous()
+        steps = [
+            (len(v), _linear_prox(p, None, v)[0])
+            for v, p in prior._parts(point.shape)._each(point)
+        ]
+        native = P.Parts(*steps)
+        return native, native.prox
     known = _library_prior(prior)
     symmetric = known and prior._self_adjoint(point.shape)
     found = Linearized(prox, point, symmetric=symmetric, again=known)
@@ -605,7 +614,10 @@ def admm(
     differences of total variation are taken inside the solver's own passes.
     Per prior it holds two arrays of the size of ``G_j x``, and only one,
     ``z_j + u_j``, for ``L1``, ``L2``, ``NonNegative`` and ``TotalVariation``
-    where no residuals are computed.
+    where no residuals are computed.  The field of
+    ``TotalGeneralizedVariation`` is part of the unknown: held once, it takes a
+    step before and one after each linear solve for the image, instead of
+    joining it as in BART.
     ``iters`` counts these outer iterations; ``maxiter`` of BART
     and bartorch is a budget of conjugate-gradient steps instead.
 
@@ -683,6 +695,12 @@ def admm(
     # x, the residual of the linear system, and z and u of every prior or their
     # sum; then what the linear solve and the priors take turns to use.
     sizes = [b.numel() if g is None else math.prod(g.oshape) for g in G]
+    fields = [g for g in G if type(g) is Strained]
+    if fields and balance.wanted:
+        raise ValueError(
+            "total generalized variation has no residuals: leave abstol, reltol "
+            "and dynamic_rho out"
+        )
     native = _native.library(b, device) is not None
     held = [
         n * (1 if native and _native.one_array(p, g, balance, b) else 2)
@@ -692,13 +710,15 @@ def admm(
         n for n, m, g in zip(sizes, held, G, strict=True) if g is not None and m != n
     ]
     unit = max(b.numel(), 1)
-    vectors = 2 + sum(held) / unit + (3 if linear else 2)
+    vectors = 2 + sum(held) / unit + sum(len(g.axes) for g in fields)
+    vectors += 3 if linear else 2
     if balance.wanted:  # G^H z and G^H u; and G x, in the shared memory
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
     like = b.new_empty(1, device=device).expand(b.shape)
-    precond = _precond.bind(precond, G, like)
+    images = [g.gradient if type(g) is Strained else g for g in G]
+    precond = _precond.bind(precond, images, like)
     inner = {"iters": _inner(cg_iters, precond), "tol": cg_tol, "check": 1}
     how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
     order, parts = _native.movable(priors, G, balance, x0, precond, b)
@@ -760,7 +780,9 @@ def _run_admm(
                 u = [order.back_split(v, g, h) for v, g, h in pairs]
             return order.back(x), u, rho
     run, more = _native.admm, {"device": device, "apart": apart}
-    if _native.library(b, device) is None:
+    fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
+    native = all(_native.one_array(p, g, balance, b) for p, g in fields)
+    if not native or _native.library(b, device) is None:
         run, more, b, x0 = _admm, {}, b.to(device), _to(x0, device)
     x, u, rho = run(
         normal,
@@ -807,6 +829,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         def point(g=g, dual=dual, made=made):
             if not made:
                 with torch.no_grad():
+                    # Of a field the solver has added its part.
                     made.append(dual.add_(x if g is None else g(x)))
             return made[0]
 
@@ -916,17 +939,28 @@ def _admm(
     def norm(v: torch.Tensor) -> torch.Tensor:
         return torch.linalg.vector_norm(v)
 
-    z, u = [], []
+    def field(g) -> torch.Tensor | None:
+        shape = type(g) is Strained and (len(g.axes), *b.shape)
+        return b.new_zeros(shape) if shape else None
+
+    def move(back: bool) -> None:
+        for g, zj, uj, v in zip(G, z, u, fields, strict=True):
+            if v is not None:
+                g.move(v, x, zj - uj, back)
+
+    z, u, fields = [], [], []
     if x is None:
         x = torch.zeros_like(b)
         for g in G:
             z.append(transformed(g, x))
             u.append(torch.zeros_like(z[-1]))
+            fields.append(field(g))
     else:  # `do_warmstart`
         for g, p in zip(G, prox, strict=True):
             v = transformed(g, x)
             z.append(p(v.clone(), 1.0 / rho))
             u.append(v.sub_(z[-1]))
+            fields.append(field(g))
     real = 2 if b.is_complex() else 1
     m, n = real * sum(v.numel() for v in z), real * b.numel()
 
@@ -938,8 +972,11 @@ def _admm(
             rho = wanted
 
         rhs = b.clone()
-        for g, zj, uj in zip(G, z, u, strict=True):
+        move(False)
+        for g, zj, uj, v in zip(G, z, u, fields, strict=True):
             d = zj.sub_(uj)  # in z's storage, and undone after the use
+            if v is not None:
+                d = d[: len(v)] - v
             rhs.add_(back(g, d), alpha=rho)
             zj.add_(uj)
         at = None if precond is None else _At(precond, rho)
@@ -950,11 +987,14 @@ def _admm(
                 monitor(i, x)
             break
 
+        move(True)
         if balance.wanted:
             change, duals = torch.zeros_like(b), torch.zeros_like(b)
             r2 = x2 = z2 = 0.0
         for j, (g, p) in enumerate(zip(G, prox, strict=True)):
             v = transformed(g, x)
+            if fields[j] is not None:
+                g.add(fields[j], v)
             if balance.wanted:
                 r = v.clone()
                 x2 = x2 + norm(r) ** 2
@@ -992,4 +1032,8 @@ def _admm(
             rho *= factor
             for uj in u:
                 uj.mul_(1.0 / factor)
+    if not image_only:
+        for g, uj, v in zip(G, u, fields, strict=True):
+            if v is not None:
+                g.add(v, uj)
     return x, u, rho

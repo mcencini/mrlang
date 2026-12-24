@@ -129,6 +129,32 @@ LogicalResult PadOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.fold
+//===----------------------------------------------------------------------===//
+
+LogicalResult FoldOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  auto to = cast<RankedTensorType>(getTo().getType());
+  auto from = cast<RankedTensorType>(getFrom().getType());
+  auto phases = cast<RankedTensorType>(getPhases().getType());
+  int64_t rank = domain.getRank(), axis = getAxis(), grid = phases.getRank();
+  if (codomain.getRank() != rank ||
+      domain.getElementType() != codomain.getElementType())
+    return emitOpError("domain and codomain must agree in rank and element type");
+  if (grid < 1 || grid > 2)
+    return emitOpError("folds 1 or 2 axes, not ") << grid;
+  if (axis < 0 || axis + grid > rank)
+    return emitOpError("axis ") << axis << " is out of range";
+  if (!to.getElementType().isInteger(32) || !from.getElementType().isInteger(32))
+    return emitOpError("the tables hold 32-bit integers");
+  if (to.getRank() != grid + 2 || from.getRank() != grid + 1)
+    return emitOpError("needs tables of ranks ")
+           << grid + 2 << " and " << grid + 1 << " for " << grid << " axes";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.mix
 //===----------------------------------------------------------------------===//
 

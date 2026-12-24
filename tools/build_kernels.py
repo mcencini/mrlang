@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _encodings, _layout  # noqa: E402
+from mrlang import _encodings, _lattice, _layout  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
     build_library,
@@ -657,6 +657,14 @@ def catalog() -> list[mr.LinearOperator]:
             F = mr.FFT(shape, axes, centred=False)
             K = mr.Diagonal(c(*(4,) * ndim), shape)
             ops += [F.H @ K @ F, F.H @ K.H @ F, F.H @ K.H @ K @ F]
+    # Regular undersampling by short transforms (mrlang._lattice): lengths of
+    # 8 for lines shifted by whole places, 6 for parts of one.
+    for ndim in (2, 3):
+        for lead, storage in (((), None), ((), torch.bfloat16), ((2,), None)):
+            for n in (8, 6):
+                image = (n,) * ndim
+                C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
+                ops += _lattice.forms(C, ndim)
     return ops
 
 
@@ -669,7 +677,8 @@ def model_catalog() -> list[mr.LinearOperator]:
         ops.append(mr.RealPart((2,) * rank, 1))
         if rank < 5:
             real = mr.RealPart((2,) * rank, 1, c(*(2,) * (rank - 1)))
-            ops += [real, real.H]
+            # The last: the projection onto images of one phase (mr.pocs).
+            ops += [real, real.H, real @ real.H]
     for ndim in (2, 3):
         space = (2,) * ndim
         J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)

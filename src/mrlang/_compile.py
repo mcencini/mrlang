@@ -267,6 +267,9 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     # Parallel loops call the OpenMP runtime interface; point those calls at
     # the mrlang runtime's own implementation (see runtime/cpu/threads.cpp).
     code = ll.read_text().replace("@__kmpc_", "@mrlang_kmpc_")
+    if kind == "cpu":  # and its temporaries' memory (runtime/cpu/scratch.cpp)
+        code = code.replace("@malloc(", "@mrlang_take(")
+        code = code.replace("@free(", "@mrlang_give(")
     if kind == "cuda" and "@memcpy" in code:
         raise CompileError(f"{name}: host memcpy in code that handles device memory")
     if "@memrefCopy" in code:
@@ -387,7 +390,9 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
         inc = [f"-I{rt}", f"-I{_ROOT / 'third_party' / 'ducc0' / 'src'}"]
         # The other sources in runtime/cpu are modules of their own
         # (tools/build_nufft.py, tools/build_modules.py).
-        src = [str(rt / "cpu" / name) for name in ("fft.cpp", "threads.cpp")]
+        src = [
+            str(rt / "cpu" / name) for name in ("fft.cpp", "threads.cpp", "scratch.cpp")
+        ]
         zig = (
             subprocess.run(
                 [sys.executable, "-m", "ziglang", "version"], capture_output=True

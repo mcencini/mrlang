@@ -18,6 +18,15 @@ def off(a, b):
     return float((a - b).norm() / b.norm())
 
 
+def make_exact(A):
+    """The same samples gridded tightly, or None for a Cartesian encoding."""
+    T, C = A._factors()[:2]
+    if type(T).__name__ != "NUFFT":
+        return None
+    finer = mr.NUFFT(T.traj, T.ishape, basis=T.basis, tolerance=1e-6, upsampling=2.0)
+    return finer @ C
+
+
 n, coils = 48, 5
 maps, flat = rand(coils, n, n, n), rand(coils, n, n)
 traj = (torch.rand(600, 64, 3, generator=torch.Generator().manual_seed(1)) - 0.5) * n
@@ -60,6 +69,10 @@ for name, (c, make) in cases.items():
         off(mr.cg(D.N, b, iters=4, lam=0.1), mr.cg(A.N, b, iters=4, lam=0.1)),
     )
     worst = max(worst, *errors)
+    exact = make_exact(A)
+    if exact is not None:  # both, against gridding there and back
+        true = exact.H(exact(x))
+        name += f" [N off gridding: {off(A.N(x), true):.1e}, {off(D.N(x), true):.1e}]"
     print(
         f"{name:32s} A, A^H, N, cg: "
         + " ".join(f"{e:.1e}" for e in errors)

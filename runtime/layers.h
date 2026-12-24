@@ -30,24 +30,35 @@ enum OpKind : int32_t {
   MASK = 5,    // out = out where a clamped array is above zero
   DOT = 6,     // Re <in_0, in_1>
   SOLVE = 7,   // (N + rho K + lam) x = r, in the buffers of `cg`
-  NORM = 8,    // |sum_i c_i in_i|, for the tolerance of the solve that follows
+  // Of total generalized variation, see common/differences.h.  size: an image
+  LIFT = 8,   // out = c_0 (G in_0, 0) + c_1 (in_1, E in_1) + the other terms
+  DROP = 9,   // out = G^H in, or with `part` the field in + E^H in
+  SWEEP = 10, // out = a sweep from zero for out, from the last with `part`
+  NORM = 11,  // |sum_i c_i in_i|, for the tolerance of the solve that follows
 };
 
 /// Mirrors _tape.Op.
 struct Op {
-  int32_t kind, terms; // SOLVE: how it starts, as for `cg`
+  int32_t kind, terms; // SOLVE: how it starts, as for `cg`.  LIFT: past two
   // TANGENT and MASK: in[0] is what the step returned.  SOLVE from READY: the
   // right-hand side is the residual less in[0] plus in[1], or NORM has seen it: -1.
   int32_t in[TERMS];
   int32_t out, dual; // dual: or -1
   double c[TERMS];
   double t;
-  double lift; // TANGENT: see `tangent`
+  double lift;            // TANGENT: see `tangent`
   int64_t size;           // complex entries
   const Program *program; // RUN
   const Layout *layout;   // SHRINK, TANGENT
   System *system;         // SOLVE, with rho = c[0] and lam = c[1]
   double *result;         // DOT, and TANGENT for its derivative in t, or null
+  const Grid *grid;       // LIFT, DROP, SWEEP
+  // SHRINK in two parts, or null: from entry `split` on by ratio t.  TANGENT: of
+  // the entries from `split` on.
+  const Layout *second;
+  int64_t split;
+  double ratio;
+  int32_t part, padding;
 };
 
 struct Layer {
@@ -135,7 +146,15 @@ template <class V> int64_t layer(V &v, Layer &f) {
       break;
     case SHRINK:
       if (o.t > 0) {
-        summed(o, buffers, [&](auto s) { v.shrink(s, out, dual, o.t, *o.layout); });
+        summed(o, buffers, [&](auto s) {
+          v.shrink(s, out, dual, o.t, *o.layout);
+          if (!o.second)
+            return;
+          for (auto &in : s.in)
+            in += o.split;
+          v.shrink(s, static_cast<cx *>(out) + o.split,
+                   dual ? static_cast<cx *>(dual) + o.split : nullptr, o.ratio * o.t, *o.second);
+        });
       } else {
         summed(o, buffers, [&](auto s) { v.assign(s, out, o.size); });
         if (dual)
@@ -149,7 +168,8 @@ template <class V> int64_t layer(V &v, Layer &f) {
       break;
     case TANGENT:
       if (o.t > 0)
-        v.tangent(out, buffers[o.in[0]], o.t, o.lift, *o.layout, slot(o.result));
+        v.tangent(static_cast<cx *>(out) + o.split, static_cast<cx *>(buffers[o.in[0]]) + o.split,
+                  o.t, o.lift, *o.layout, slot(o.result));
       else if (o.result)
         *o.result = 0;
       break;
@@ -175,6 +195,19 @@ template <class V> int64_t layer(V &v, Layer &f) {
       }
       if (cg(v, *o.system, o.size, o.terms, f.tol, f.iters, f.check) < 0 || v.failed)
         return -1;
+      break;
+    case LIFT: {
+      auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
+      void *in[] = {at(2), at(3)};
+      Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
+                                              out);
+      break;
+    }
+    case DROP:
+      Differences<V>{v, *o.grid, o.size}.drop(buffers[o.in[0]], out, o.part);
+      break;
+    case SWEEP:
+      Differences<V>{v, *o.grid, o.size}.sweep(out, o.part);
       break;
     default:
       return -1;

@@ -31,10 +31,12 @@ from torch.autograd.function import once_differentiable
 
 from . import _native, _stream
 from ._autograd import live, recorded
+from ._field import Strained
 from ._linop import LinearOperator
 from ._solvers import _penalised
 
-RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE, NORM = range(9)
+RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
+LIFT, DROP, SWEEP, NORM = range(8, 12)
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 TERMS = 4
 READY = 3  # a solve whose residual at the start is known
@@ -57,7 +59,25 @@ class Op(ctypes.Structure):
         ("layout", ctypes.POINTER(_native.Layout)),
         ("system", ctypes.POINTER(_native.System)),
         ("result", ctypes.POINTER(ctypes.c_double)),
+        ("grid", ctypes.POINTER(_native.Grid)),
+        ("second", ctypes.POINTER(_native.Layout)),
+        ("split", ctypes.c_int64),
+        ("ratio", ctypes.c_double),
+        ("part", ctypes.c_int32),
+        ("padding", ctypes.c_int32),
     ]
+
+
+class Halves:
+    """The layouts of a shrinkage in two parts: the second begins at entry
+    ``split``, with ``ratio`` times the threshold."""
+
+    def __init__(self, first, second, split: int, ratio: float) -> None:
+        self.first, self.second, self.split, self.ratio = first, second, split, ratio
+
+    def __bytes__(self) -> bytes:
+        rest = f"{self.split} {self.ratio}".encode()
+        return bytes(self.first) + bytes(self.second) + rest
 
 
 class Layer(ctypes.Structure):
@@ -85,6 +105,13 @@ def compiled(prior, shape) -> tuple[int, object] | None:
         joint = prior.joint_axes if kind is P.L1 else prior._joint(len(shape))
         layout = _native.layout(shape, joint)
         return None if layout is None else (SHRINK, layout)
+    if kind is P.TotalGeneralizedVariation:
+        each = _native.pieces(prior, shape)
+        layouts = [_native.layout(part, p.joint_axes) for _, part, p in each]
+        if None in layouts:
+            return None
+        a, b = prior.alpha
+        return SHRINK, Halves(*layouts, each[1][0], b / a)
     return None
 
 
@@ -122,7 +149,10 @@ class LinearSolve:
     it is solved: ``iters`` conjugate gradient steps, or fewer to ``tol``."""
 
     def __init__(self, G, iters: int = 10, tol: float = 1e-5, precond=None) -> None:
-        self.G, self.iters, self.tol, self.precond = tuple(G), iters, tol, precond
+        #: Those of the priors; of one with a field, G has what the image sees.
+        self.transforms = tuple(G)
+        self.G = tuple(g.gradient if type(g) is Strained else g for g in G)
+        self.iters, self.tol, self.precond = iters, tol, precond
         self.terms = [g.N for g in self.G if g is not None]
         self.identities = sum(g is None for g in self.G)
 
@@ -158,6 +188,18 @@ class Plain:
     def apply(self, op, v):
         """``op(v)`` for a linear operator."""
         return op(v)
+
+    def lift(self, op: Strained, x=None, field=None):
+        """``(grad x + v, E v)`` of an image and a field, or of one of them."""
+        return op.full(x, field)
+
+    def drop(self, op: Strained, w, field: bool = False):
+        """The adjoint of ``lift``, for the image or the ``field``."""
+        return op.pull(w) if field else op.H(w)
+
+    def sweep(self, op: Strained, r, back: bool):
+        """See ``Strained.sweep``."""
+        return op.sweep(r, back)
 
     def prox(self, prior, v, step):
         """The proximal step of ``prior``."""
@@ -217,7 +259,9 @@ class Node:
     a coefficient ``(factor, scalars)``, the scalars by number and multiplied,
     and an array."""
 
-    def __init__(self, kind, out, source, *, dual=None, what=None, t=None) -> None:
+    def __init__(
+        self, kind, out, source, *, dual=None, what=None, t=None, part=None
+    ) -> None:
         self.kind, self.out, self.source, self.dual = kind, out, list(source), dual
         self.what = what  # the operator, the layout, or the linear system
         self.t = t  # a coefficient: the threshold, or a solve's rho
@@ -227,6 +271,10 @@ class Node:
         self.start, self.started = None, False  # SOLVE
         # SOLVE that resumes: e and b, see ``Plain.resume``, or nothing after a NORM.
         self.known = None
+        # LIFT: whether its first sources are an image and a field.  DROP: whether
+        # it is the field's.  SWEEP: whether it goes back.  TANGENT: the entry it
+        # begins at, of a shrinkage in parts.
+        self.part = part
 
     def reads(self):
         extra = (self.point, self.start, *(self.known or ()))
@@ -325,6 +373,35 @@ class Native:
         self.nodes.append(Node(RUN, out, [(ONE, at)], what=op))
         return self._made(out)
 
+    def _near(self, kind, op: Strained, shape, given, part):
+        """An operation of a field; None where the passes do not know its axes."""
+        if _native.grid(op.ishape, op.axes) is None:
+            return None
+        out = self._new(shape)
+        source = [(ONE, self._in(v)) for v in given]
+        self.nodes.append(Node(kind, out, source, what=op, part=part))
+        return self._made(out)
+
+    def lift(self, op: Strained, x=None, field=None):
+        given = [v for v in (x, field) if v is not None]
+        part = x is not None, field is not None
+        made = self._near(LIFT, op, op.oshape, given, part)
+        if made is None:
+            x, field = (v if v is None else self.materialize(v) for v in (x, field))
+            return op.full(x, field)
+        return made
+
+    def drop(self, op: Strained, w, field: bool = False):
+        shape = (len(op.axes), *op.ishape) if field else op.ishape
+        made = self._near(DROP, op, shape, [w], field)
+        return (
+            Plain.drop(self, op, self.materialize(w), field) if made is None else made
+        )
+
+    def sweep(self, op: Strained, r, back: bool):
+        made = self._near(SWEEP, op, r.shape, [r], back)
+        return op.sweep(self.materialize(r), back) if made is None else made
+
     def prox(self, prior, v, step):
         return self._prox(prior, v, step, False)[0]
 
@@ -350,7 +427,8 @@ class Native:
             z = self._made(z)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
         u = self._new(shape) if dual else None
-        t = self._scalar(prior.weight * step)
+        t = prior.weight * step
+        t = self._scalar(t * prior.alpha[0] if isinstance(layout, Halves) else t)
         self.nodes.append(Node(SHRINK, z, [(ONE, w)], dual=u, what=layout, t=t))
         return self._made(z), self._made(u) if dual else None
 
@@ -428,6 +506,7 @@ class Native:
                         n.known,
                         id(n.what),
                         n.dual,
+                        n.part,
                     )
                     if n.kind != SHRINK
                     else (n.kind, n.source[0][1], n.t, n.dual, bytes(n.what))
@@ -514,7 +593,8 @@ class Operation:
     ``"x"`` or ``"z[0]"``; what the step hands on has a prime, and what only
     lives inside it is ``"%1"``, ``"%2"``, ..."""
 
-    kind: str  # "operator", "combine", "prox" or "solve"
+    kind: str  # "operator", "combine", "prox" or "solve"; of a field's prior
+    # "lift", "drop" and "sweep" too, see ``Plain``
     reads: tuple[str, ...]
     writes: tuple[str, ...]
     #: Of the arrays read: a proximal step and a solve combine theirs first.  A
@@ -578,6 +658,7 @@ class Listing(Native):
         keep = [v for v, n in names.items() if n.endswith("'")]
         values, out, inner = _numbers(self.scalars), [], 0
         kinds = {RUN: "operator", SUM: "combine", SOLVE: "solve"}
+        kinds |= {LIFT: "lift", DROP: "drop", SWEEP: "sweep"}
         for n in simplified(self.nodes, keep):
             writes = [v for v in (n.out, n.dual) if v is not None]
             for v in (*n.reads(), *writes):
@@ -786,16 +867,41 @@ def transpose(plan: Plan, needs, given, spent=()):
             w = n.source[0][1]
             # The dual is w less the result.
             pull = [*terms, *((_times((-1.0, ()), c), v) for c, v in duals)]
-            out = new(shape)
-            step = Node(TANGENT if n.kind == SHRINK else MASK, out, pull, what=n.what)
-            step.t = n.t
+            parts = [(n.what, 0, 1.0)]
+            if isinstance(n.what, Halves):
+                h = n.what
+                parts = [(h.first, 0, 1.0), (h.second, h.split, h.ratio)]
             # An input is kept anyway; otherwise the result is, not another array.
-            step.lifted = w not in plan.inputs
-            step.point = old(n.out if step.lifted else w)
-            if n.kind == SHRINK and moves(n.t):
-                step.grad = (n.t[0], n.t[1][0])
-            nodes.append(step)
+            lifted = w not in plan.inputs
+            for layout, start, ratio in parts:  # one after the other in its array
+                out = new(shape)
+                step = Node(TANGENT if n.kind == SHRINK else MASK, out, pull)
+                step.what, step.part, step.lifted = layout, start, lifted
+                step.point = old(n.out if lifted else w)
+                if n.kind == SHRINK:
+                    step.t = _times((ratio, ()), n.t)
+                    if moves(n.t):
+                        step.grad = (step.t[0], n.t[1][0])
+                nodes.append(step)
+                pull = [(ONE, out)]
             add(w, [(ONE, out), *duals])
+        elif n.kind in (LIFT, DROP, SWEEP):
+            y, fields = formed(terms, shape), [n.part]
+            if n.kind == LIFT:
+                fields = [i for i in (0, 1) if n.part[i]]
+            for (_, v), field in zip(n.source, fields, strict=True):
+                if v not in moving:
+                    continue
+                out = new(plan.shapes[v])
+                if n.kind == LIFT:
+                    back = Node(DROP, out, [(ONE, y)], part=bool(field))
+                elif n.kind == DROP:
+                    back = Node(LIFT, out, [(ONE, y)], part=(not field, bool(field)))
+                else:
+                    back = Node(SWEEP, out, [(ONE, y)], part=not field)
+                back.what = n.what
+                nodes.append(back)
+                add(v, [(ONE, out)])
         elif n.kind == SOLVE:
             if not terms:  # none from the residual it ends with
                 continue
@@ -887,8 +993,31 @@ def simplified(nodes, keep) -> list[Node]:
         if idle:
             nodes = [n for n in nodes if n not in idle]
             continue
+        # A combination with (grad x + v, E v) is one pass with it.
+        lifts = {
+            n.out: n for n in nodes if n.kind == LIFT and len(n.source) == sum(n.part)
+        }
         for n in nodes:
-            if n.kind not in (SUM, SHRINK, TANGENT, MASK, SOLVE, PROX):
+            if n.kind != SUM:
+                continue
+            at = [i for i, (_, v) in enumerate(n.source) if v in lifts]
+            if len(at) != 1 or len(n.source) > 3:
+                continue
+            c, v = n.source[at[0]]
+            if uses[v] > 1 or v in keep:
+                continue
+            inner = lifts[v]
+            rest = [s for i, s in enumerate(n.source) if i != at[0]]
+            n.source = [(_times(c, b), w) for b, w in inner.source] + rest
+            n.kind, n.what, n.part = LIFT, inner.what, inner.part
+            nodes.remove(inner)
+            break
+        else:
+            lifts = None
+        if lifts is not None:
+            continue
+        for n in nodes:
+            if n.kind not in (SUM, SHRINK, TANGENT, MASK, SOLVE, PROX, SWEEP):
                 continue
             for i, (c, v) in enumerate(n.source):
                 inner = made.get(v)
@@ -904,6 +1033,13 @@ def simplified(nodes, keep) -> list[Node]:
             break
         else:
             return nodes
+
+
+def _places(n: Node) -> list[int]:
+    """Where the sources of an operation stand in an ``Op``."""
+    if n.kind != LIFT:
+        return list(range(TERMS))
+    return [i for i in (0, 1) if n.part[i]] + [2, 3]
 
 
 def _copy(n: Node) -> Node:
@@ -965,8 +1101,12 @@ class Compiled:
         self.ops = (Op * max(len(steps), 1))()
         for o, s in zip(self.ops, steps, strict=False):
             o.kind, o.terms = s.kind, len(s.source)
-            for i, (_, v) in enumerate(s.source):
+            for i, (_, v) in zip(_places(s), s.source, strict=False):
                 o.input[i] = self.cell[v]
+            if s.kind == LIFT:
+                o.terms = len(s.source) - sum(s.part)
+                for i in (0, 1):
+                    o.input[i] = o.input[i] if s.part[i] else -1
             if s.point is not None:
                 o.input[0] = self.cell[s.point]
             o.out = -1 if s.out is None else self.cell[s.out]
@@ -974,7 +1114,16 @@ class Compiled:
             of = s.out if s.out is not None else s.source[0][1]
             o.size = math.prod(shapes[of])
             if s.kind in (SHRINK, TANGENT):
-                o.layout = ctypes.pointer(s.what)
+                halves = isinstance(s.what, Halves)
+                o.layout = ctypes.pointer(s.what.first if halves else s.what)
+                o.split = s.part or 0
+                if halves:
+                    o.second = ctypes.pointer(s.what.second)
+                    o.split, o.ratio = s.what.split, s.what.ratio
+            elif s.kind in (LIFT, DROP, SWEEP):
+                s.grid = _native.grid(s.what.ishape, s.what.axes)
+                o.grid, o.size = ctypes.pointer(s.grid), math.prod(s.what.ishape)
+                o.part = int(s.kind != LIFT and s.part)
             if s.grad is not None:
                 where = ctypes.addressof(self.numbers) + 8 * at
                 o.result = ctypes.cast(where, ctypes.POINTER(ctypes.c_double))
@@ -1002,12 +1151,15 @@ class Compiled:
         a sum that is formed first, a clamp and an operator take one array."""
         steps = []
         for n in nodes:
-            limit = 1 if n.kind in (RUN, CLAMP) else 2 if n.kind == DOT else TERMS
+            limit = 1 if n.kind in (RUN, CLAMP, DROP) else 2 if n.kind == DOT else TERMS
             while n.kind == SUM and len(n.source) > limit:
                 part = Node(SUM, self._extra(shapes, n.out), n.source[:TERMS])
                 steps.append(part)
                 n.source[:TERMS] = [(ONE, part.out)]
-            if n.kind in (TANGENT, MASK, SHRINK, SOLVE) and len(n.source) > limit:
+            if (
+                n.kind in (TANGENT, MASK, SHRINK, SOLVE, SWEEP)
+                and len(n.source) > limit
+            ):
                 part = Node(SUM, self._extra(shapes, n.out), n.source)
                 n.source = [(ONE, part.out)]
                 while len(part.source) > limit:
@@ -1015,7 +1167,7 @@ class Compiled:
                     steps.append(first)
                     part.source[:TERMS] = [(ONE, first.out)]
                 steps.append(part)
-            if n.kind in (TANGENT, MASK):
+            if n.kind in (TANGENT, MASK, SWEEP):
                 steps.append(Node(SUM, n.out, n.source))
                 n.source = []
             elif n.kind == SOLVE:
@@ -1088,7 +1240,7 @@ class Compiled:
             if v in self.cell:
                 continue
             start, end = first[v], last[v]
-            inside = steps[start].kind in (SUM, SHRINK)
+            inside = steps[start].kind in (SUM, SHRINK, LIFT)
 
             def fits(k: int) -> bool:
                 return self.cells[k] == shapes[v] and all(  # noqa: B023
@@ -1141,7 +1293,7 @@ class Compiled:
         """The outputs' arrays, and the numbers of the operations that have
         one."""
         for o, s in zip(self.ops, self.steps, strict=False):
-            for i, (c, _) in enumerate(s.source):
+            for i, (c, _) in zip(_places(s), s.source, strict=False):
                 o.c[i] = _number(c, values)
             if s.kind in (SHRINK, TANGENT):
                 o.t = _number(s.t, values)

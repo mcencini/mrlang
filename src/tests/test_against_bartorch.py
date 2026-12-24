@@ -174,6 +174,19 @@ def test_admm_iterates(options):
     assert rel(got, block.output(state, B)) < 1e-5
 
 
+def test_total_generalized_variation():
+    """The solution: BART finds the image and the field together, here they
+    take turns."""
+    optim = pytest.importorskip("bartorch.optim")
+    A, B, y = _problem()
+    want = optim.admm(y, B, ref.TotalGeneralizedVariation(S, 0.05), maxiter=3000)
+    prior = mr.priors.TotalGeneralizedVariation(S, 0.05)
+    got = mr.admm(A.N, A.H(y), prior, iters=300, rho=0.05)
+    assert rel(got, want) < 1e-5
+    less = mr.admm(A.N, A.H(y), mr.priors.TotalVariation(S, 0.05), iters=300, rho=0.05)
+    assert rel(less, want) > 1e-3
+
+
 def _damp(v, *_):
     return v / (1 + 0.1 * v.abs().square())
 

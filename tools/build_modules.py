@@ -3,12 +3,13 @@
 (runtime/solvers.h), steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
-pulses (runtime/pulse.h), series seen by unknown coils (runtime/series.h),
-gradient design (runtime/design) and the calls from
-Python (runtime/python).  Each is one small library per CPU instruction level
-and, with NVCC set to NVIDIA's compiler, one for CUDA; gradient design and the
-calls run on the host only.  The calls are an extension in the stable ABI of
-Python 3.10, so any Python from there on builds it for all.
+pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), rigid
+motion (runtime/rigid.h), series seen by unknown coils (runtime/series.h),
+gradient design (runtime/design) and the calls from Python (runtime/python).
+Each is one small library per CPU instruction level and, with NVCC set to
+NVIDIA's compiler, one for CUDA; gradient design and the calls run on the host
+only.  The calls are an extension in the stable ABI of Python 3.10, so any
+Python from there on builds it for all.
 
     python tools/build_modules.py [--target TARGET] [--only NAME ...] [output directory]
 
@@ -48,6 +49,8 @@ MODULES = (
     "epg_adjoint",
     "pools",
     "pulse",
+    "igrog",
+    "rigid",
     "sampled",
     "series",
     "trains",

@@ -87,13 +87,44 @@ needs a number of devices that is a multiple of 2 and three axes off the grid.
 It is skipped where the maps of the other coils weigh more than what it saves,
 and where the maps are being differentiated.
 
+## On a card
+
+No machine with several usable cards was at hand, so **the speed-up over
+several cards is not measured**. On one A40 (torch 2.14.1, driver 580), at
+1126920:
+
+- two parts in one process on `cuda:0`: Cartesian, radial in 2-D and 3-D, rank
+  4, with maps and with coil kernels, all agree with the undivided encoding
+  (`tests/bench_one_card.py`);
+- two processes that share the card through Gloo agree as well
+  (`tests/bench_distributed.py --device cuda --one-card --check`).
+
+At rank 4 the normal operator with a divided function differs from the
+undivided one by 3e-3, the accuracy both have at the default tolerance: against
+tightly gridded samples the divided one is 2.1e-3 off, the undivided one 3.0e-3.
+Five steps of CG differ by 5e-4 at 192^3.
+
+What a process holds on the card as the driver counts it, 8 coils, rank 4,
+192^3:
+
+| Function on each | Processes | Maps | Coil kernels |
+|---|---|---|---|
+| whole | 1 | 3576 MiB | 3614 MiB |
+| whole | 2 | 3380 MiB | 3404 MiB |
+| half (default) | 2 | 2734 MiB | 2770 MiB |
+
+Cartesian, 48x256x192, 16 coils: 734 MiB with one process, 610 with two. The
+times of two processes on one card say nothing about two cards: they take turns
+on it, and Gloo adds the images up in host memory (120 to 200 ms for 216 MiB).
+A normal took 148 ms with one process, 464 and 406 ms with two.
+
 ## Limits
 
-- **Not run on real cards.** Copies between cards, NCCL, and the speed-up are
-  untested. The per-card state of the runtime (`runtime/cuda/driver.c`,
+- **Several real cards are untested**: NCCL, copies between cards, and the
+  speed-up. The per-card state of the runtime (`runtime/cuda/driver.c`,
   `runtime/cuda/lines/support.cu`) is tested with an emulated driver.
-- The libraries `runtime_cuda.so`, `lines_cuda.so` and `lines_fast_cuda.so`
-  must be rebuilt before two cards in one process work.
+- An encoding with a trajectory for each frame has no coil axis to cut: give
+  `distribute` the function that builds a part.
 - The image is not divided. It must fit on every card or in every host.
 - The image, the solver's vectors and the trajectory are what remains of the
   peak above.
