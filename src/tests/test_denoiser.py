@@ -555,7 +555,7 @@ def test_levels_and_numbers_of_the_iterations():
     p, net = prior()
     with torch.no_grad():
         mr.Unrolled(mr.ADMMBlock(p), 4)(A.N, b)
-    assert net.levels == pytest.approx(want)
+    assert net.levels == pytest.approx(want[:3])
     p, net = prior()
     with torch.no_grad():
         mr.Unrolled(mr.ISTBlock(p), 4)(A.N, b)

@@ -16,7 +16,7 @@ from collections.abc import Callable
 import torch
 
 from . import _stream
-from ._autograd import plain, recorded
+from ._autograd import apart, plain, recorded
 
 __all__ = ["nmapg"]
 
@@ -50,6 +50,7 @@ def _mix(a, x, b, y, c, z) -> torch.Tensor:
     return torch.mul(x, a).add_(y, alpha=b).add_(z, alpha=c)
 
 
+@apart
 def nmapg(
     normal,
     b: torch.Tensor,

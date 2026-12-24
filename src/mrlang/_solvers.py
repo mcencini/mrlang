@@ -30,6 +30,7 @@ from ._autograd import (
     Linearized,
     ProximalSolution,
     Solution,
+    apart,
     live,
     plain,
     recorded,
@@ -51,6 +52,7 @@ def _ratio(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.where((a > least) & (b > least), a / b, torch.zeros_like(a))
 
 
+@apart
 def cg(
     normal: Operator,
     b: torch.Tensor,
@@ -249,6 +251,7 @@ def solver_plan(normal: Operator, priors, like: torch.Tensor) -> str:
 EIG_ITERS = 12
 
 
+@apart
 def max_eig(
     normal: Operator, like: torch.Tensor, iters: int = EIG_ITERS, seed: int = 0
 ) -> float:
@@ -340,6 +343,7 @@ def _check_untransformed(prior, shape) -> None:
         )
 
 
+@apart
 def fista(
     normal: Operator,
     b: torch.Tensor,
@@ -559,6 +563,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
     return x
 
 
+@apart
 def admm(
     normal: Operator,
     b: torch.Tensor,
