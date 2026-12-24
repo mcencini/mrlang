@@ -963,6 +963,11 @@ def _added(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor, run_whole) ->
         raise RuntimeError("a slab did not add into the answer")
 
 
+def _takes(acc: torch.Tensor | None) -> bool:
+    """Whether a library's step can add into this answer of earlier slabs."""
+    return acc is not None and acc.dtype == torch.complex64 and acc.is_contiguous()
+
+
 def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
     ``run_whole(op, x, out=None)`` applies an operator without splitting it.
@@ -1135,7 +1140,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
     if into is not None:
         there = into.device == device and into.is_contiguous() and not split.post
         into = into if there and split.summed else None
-    from ._apply import one_kernel
+    from ._apply import add_last, last_adds, one_kernel
     from ._runtime import LINE_CALLS, can_add
 
     calls = kept["calls"] = kept.get("calls", 0) + 1
@@ -1163,6 +1168,8 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         piece = None
         if split.summed and sure and b - a == c.slab:
             _added(op_k, xin, acc, run_whole)
+        elif split.summed and _takes(acc) and last_adds(op_k, xin):
+            add_last(op_k, xin, acc)
         else:
             can_add(device)  # what earlier kernels said is forgotten
             ran = LINE_CALLS["fused"], LINE_CALLS["plain"]
