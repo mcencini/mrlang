@@ -758,10 +758,10 @@ A stack of stars with a basis, 64 x 192^2, rank 4, 6 coils, 4 cores
 
 | normal operator | setup: s, MiB | CG iteration: ms, MiB |
 |---|---|---|
-| one 3-D function | 3.9, 1312 | 563, 290 |
-| one 2-D function for all slices | 0.8, 444 | 450, 504 |
-| the same, slices taken apart (default) | 0.8, 444 | 440, 205 |
-| the same, 4 slices at a time | 0.8, 444 | 440, 98 |
+| one 3-D function | 4.6, 1280 | 656, 293 |
+| one 2-D function for all slices | 0.9, 282 | 494, 504 |
+| the same, slices taken apart (default) | 1.0, 282 | 439, 205 |
+| the same, 4 slices at a time | 1.1, 282 | 522, 104 |
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
