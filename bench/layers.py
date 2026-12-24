@@ -7,6 +7,7 @@ the CPU the images that are kept for the gradient, per step.  ``eager`` runs the
 steps with every operation done by PyTorch (``block.native = False``).
 """
 
+import gc
 import sys
 import time
 
@@ -50,6 +51,7 @@ def best(f, device, repeats=7):
 
 def memory(train, b, device):
     if device == "cuda":
+        gc.collect()  # what a call before left must not count as held
         torch.cuda.reset_peak_memory_stats()
         held = torch.cuda.memory_allocated()
         train()

@@ -44,6 +44,7 @@ B.n = int(given.get("n", 256))
 cuda = device == "cuda"
 if cuda:
     torch.zeros(1, device=device)
+    ballast = torch.empty(0, dtype=torch.uint8)
     if "card" in given:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
         ballast = torch.empty(left, dtype=torch.uint8, device=device)
@@ -91,6 +92,35 @@ def gridded(data, maps, basis):
     return A, y, table
 
 
+def release():
+    """What bartorch keeps for its next call goes back to the card: it made the
+    samples only, and mrlang can neither use that memory nor ask for it."""
+    import bartorch
+
+    if cuda:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        before = torch.cuda.mem_get_info()[0]
+        bartorch.empty_cuda_memcache()
+        freed = torch.cuda.mem_get_info()[0] - before
+        print(f"  bartorch gave back {freed / 2**20:.0f} MiB", flush=True)
+
+
+def said():
+    """Who holds the card, for when it is full."""
+    from mrlang import _runtime
+
+    lib = _runtime.runtime("cuda")
+    held = {
+        "taken": empty - torch.cuda.mem_get_info()[0],
+        "PyTorch, in use": torch.cuda.memory_allocated() - ballast.numel(),
+        "PyTorch, idle": torch.cuda.memory_reserved() - torch.cuda.memory_allocated(),
+        "transforms' work area": lib.mrlang_cuda_fft_held_bytes(),
+        "kernels' temporaries": lib.mrlang_cuda_cached_bytes(),
+    }
+    return ", ".join(f"{k} {v / 2**20:.0f} MiB" for k, v in held.items())
+
+
 def main():
     maps, traj, basis, weights, x = B.problem()
     n, frames = B.n, traj.shape[0]
@@ -123,6 +153,7 @@ def main():
             A, y, table = gridded(data, maps, basis)
             if who == "mrlang":
                 del A
+                release()
                 S = mr.Sampled(
                     table["positions"].to(device),
                     shape,
@@ -146,7 +177,12 @@ def main():
         if who == "mrlang":
             b = A.H(y)
             N = A.N
-            N(b)
+            try:
+                N(b)
+            except RuntimeError:
+                if cuda:
+                    print(f"  {said()}\n{N.plan()}", flush=True)
+                raise
         else:
             b = A.adjoint(y).to(device)
             N = A.gram()
