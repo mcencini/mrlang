@@ -178,6 +178,16 @@ is a constraint on the image, and there are three ways to give it.
   already unfolded. `mrlang.tools.partial_fourier_phase` gives the phase that the
   other two need, from the lines acquired on both sides of the centre.
 
+`mr.pocs` runs in the solve's own order of the axes, a few places along the readout at
+a time where the projections work voxel by voxel or within a plane (`_places.py`), and
+with short transforms where the pattern is regular. Per sweep, 12 coils, 4 cores, 20
+sweeps, an irregular pattern of partial Fourier lines, before and with this:
+
+| | Before | Now |
+|---|---|---|
+| 32 x 432 x 496 | 689 ms, 263 to 321 MiB | 137 ms, 54 to 69 MiB |
+| 40 x 270 x 310 | 309 ms, 129 to 154 MiB | 99 ms, 28 to 31 MiB |
+
 BART's robust consistency, which lets noisy samples move, is left out.
 
 Samples taken on the gradient's ramps are not a constraint. `mr.RampResampling` is a

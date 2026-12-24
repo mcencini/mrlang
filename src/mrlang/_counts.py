@@ -203,7 +203,7 @@ def plain(op) -> list[Pass]:
 
 def _spatial(chain: list) -> int:
     """How many of the last axes the transforms go over."""
-    return -min(a for s in chain if s[0] == "fft" for a in s[1])
+    return -min((a for s in chain if s[0] == "fft" for a in s[1]), default=-1)
 
 
 def _places(op, chain: list) -> int:

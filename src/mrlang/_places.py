@@ -28,11 +28,17 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _layout, _stream
+from . import _cost, _lattice, _layout, _stream
 from ._linop import LinearOperator
 
-#: Points of a card's kernel that keep it busy (MRLANG_LINES_BATCH).
-FULL = 1 << 22
+#: Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
+#: volume against 2^22 points, ms an iteration and MiB beside the data:
+#: conjugate gradients 35.3, 528 to 28.4, 544; with rank 4 157.7, 2208 to 124.7,
+#: 1538; FISTA with wavelets in the plane 38.8, 412 to 32.4, 515, and with maps
+#: and data in host memory 149.3, 512 to 43.5, 419.  ADMM with total variation:
+#: 360.8, 784 whole; 2^20, 2^21, 2^22 and 2^23 points: 302.6, 248; 288.9, 368;
+#: 275.9, 608; 274.9, 1088.  The least memory within 5 % of the fastest.
+FULL = 1 << 21
 
 #: Places for each thread of a processor.  With 4 threads, whole volume against
 #: 16 places, seconds for 30 products and MiB added at the peak:
@@ -51,8 +57,7 @@ ENOUGH = 4
 
 
 def _asked() -> int | None:
-    """``MRLANG_PLACES``: 0 never, 1 by the rule on a card too, more: so many
-    at a time."""
+    """``MRLANG_PLACES``: 0 never, 1 by the rule, more: so many at a time."""
     asked = os.environ.get("MRLANG_PLACES", "")
     return int(asked) if asked.isdigit() else None
 
@@ -66,6 +71,8 @@ def _apart(prior, rank: int) -> bool:
         *(priors.L1, priors.L2, priors.NonNegative, priors.Wavelet),
         *(priors.TotalVariation, priors.TotalGeneralizedVariation),
     )
+    if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
+        return True
     if type(prior) not in known:
         return False
     given = [v for v in vars(prior).values() if torch.is_tensor(v)]
@@ -86,8 +93,6 @@ def plan(
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
     device = _stream._device(device)
-    if device.type == "cuda" and asked is None:
-        return None  # not by itself before it was timed there
     inner, real = _layout._constrained(normal)
     flat = None if real is not None else _layout._flat(inner)
     if flat is None:
@@ -107,6 +112,11 @@ def plan(
         worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
         small = vectors * b.numel() * b.element_size() < SMALL
         if size >= count or small or not worth:
+            return None
+        # Short transforms take half the time (40 x 270 x 310, 12 coils: 76 ms and
+        # 104 MiB a step against 153 and 33), where there is room for them.
+        room = 2 * vectors * b.numel() * b.element_size() <= _stream.budget(device)
+        if room and _lattice.stand_in(inner, device) is not inner:
             return None
     return Places(flat, priors, b, device, max(1, min(size, count)))
 
@@ -141,6 +151,9 @@ class Places:
     def _open(self, at: int) -> None:
         if at != self._at:
             self.flat.fill(self.maps, at)
+            for p in self.priors:
+                if hasattr(p, "fill"):
+                    p.fill(at, self.size, self.device)
             self._at = at
 
     def largest(self, value: Callable) -> float:
