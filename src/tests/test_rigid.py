@@ -1,0 +1,373 @@
+"""Rigid motion: the shears, encodings with a pose per shot, their derivatives."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang._rigid import _split, _takes_kernels, _turning, shear_passes
+from mrlang._runtime import rigid_library
+from test_algebra import cplx, rel
+
+DEVICES = [
+    pytest.param(
+        kind,
+        marks=pytest.mark.skipif(
+            (kind == "cuda" and not torch.cuda.is_available())
+            or rigid_library(kind) is None,
+            reason=f"no rigid module for {kind}",
+        ),
+    )
+    for kind in ("cpu", "cuda")
+]
+pytestmark = pytest.mark.parametrize("device", DEVICES)
+
+SHAPE, VOXEL = (12, 21, 36), (3.0, 1.0, 2.0)
+COILS, SHOTS = 5, 3
+
+
+def turning(*w):
+    return _turning(torch.tensor(w, dtype=torch.float64))
+
+
+def poses(count=SHOTS):
+    w = torch.tensor([[0, 0, 0], [0.05, 0.02, -0.1], [0, 0.08, 0]]).double()
+    d = torch.tensor([[0, 0, 0], [1.2, -0.7, 2.0], [-0.4, 0.3, 0.9]]).double()
+    return _turning(w)[:count], d[:count]
+
+
+def masks(kind="random", shape=SHAPE):
+    nz, ny, _ = shape
+    if kind == "random":
+        owner = torch.randint(
+            0, 5, (nz, ny), generator=torch.Generator().manual_seed(3)
+        )
+    else:  # a lattice whose partition moves on by one a line, lines in turn
+        z, y = torch.meshgrid(torch.arange(nz), torch.arange(ny), indexing="ij")
+        owner = torch.where((z + y // 3) % 2 + y % 3 == 0, y // 3 % SHOTS, 9)
+    return torch.stack([owner == s for s in range(SHOTS)])
+
+
+def maps(device, shape=SHAPE):
+    return cplx(COILS, *shape, seed=1).to(device)
+
+
+def smooth(shape=SHAPE):
+    z, y, x = torch.meshgrid(
+        *(torch.linspace(-1, 1, n + 1)[:n] for n in shape), indexing="ij"
+    )
+    inside = torch.exp(-4 * ((x + 0.1) ** 2 + (y - 0.1) ** 2 + z**2))
+    return torch.polar(inside * (1.5 + torch.cos(5 * x + 3 * y)), 1 + x - 0.5 * z)
+
+
+def smooth_maps(device, shape=SHAPE):
+    z, y, x = torch.meshgrid(*(torch.linspace(-1, 1, n) for n in shape), indexing="ij")
+    each = []
+    for c in range(COILS):
+        a = 2 * math.pi * c / COILS
+        far = (x - math.cos(a)) ** 2 + (y - math.sin(a)) ** 2 + (z - (-1) ** c) ** 2
+        each.append(torch.polar(torch.exp(-far), a + 0.3 * x))
+    return torch.stack(each).to(device)
+
+
+def inner(a, b):
+    return float((a.conj() * b).sum().real)
+
+
+# --- one pose ----------------------------------------------------------------------
+
+
+def test_the_shears_of_a_rotation_multiply_to_it(device):
+    from mrlang._rigid import _matrices, _product
+
+    w = 0.6 * torch.randn(20, 3, dtype=torch.float64)
+    R = _turning(w)
+    assert (_product(_matrices(_split(R))) - R).abs().max() < 1e-12
+    with pytest.raises(ValueError, match="half turn"):
+        _split(torch.diag(torch.tensor([-1.0, -1.0, 1.0]).double()))
+    with pytest.raises(ValueError, match="not a rotation"):
+        _split(torch.diag(torch.tensor([1.0, 1.0, -1.0]).double()))
+
+
+def test_a_transform_shifts_turns_and_comes_back(device):
+    x = cplx(2, *SHAPE, seed=2).to(device)
+    T = mr.RigidTransform(x.shape, VOXEL, shift=(4.0, -3.0, 6.0))
+    assert rel(T(x), torch.roll(x, (2, -3, 2), (1, 2, 3))) < 1e-6
+    T = mr.RigidTransform(x.shape, VOXEL, turning(0.1, -0.2, 0.3), (0.4, 1.7, -2.0))
+    assert rel(T.H(T(x)), x) < 1e-6 and rel(T(T.H(x)), x) < 1e-6
+    size = [float(v.to(torch.complex128).norm()) for v in (T(x), x)]
+    assert abs(size[0] / size[1] - 1) < 1e-6
+    assert isinstance(T.N, mr.Identity) and isinstance(T @ T.H, mr.Identity)
+    # A quarter turn about z takes x to y.
+    y = torch.zeros(3, 16, 16, dtype=torch.complex64, device=device)
+    y[1, 8, 11] = 1
+    T = mr.RigidTransform(y.shape, (1, 1, 1), turning(0, 0, math.pi / 2))
+    assert int(T(y).abs().argmax()) == (1 * 16 + 11) * 16 + 8
+
+
+def test_a_transform_in_the_algebra(device):
+    x = cplx(*SHAPE, seed=2).to(device)
+    T = mr.RigidTransform(SHAPE, VOXEL, turning(0.1, 0, 0.1))
+    D = mr.Diagonal(cplx(*SHAPE, seed=3).to(device))
+    A = 2 * D @ T + T.H
+    assert rel(A(x), 2 * D(T(x)) + T.H(x)) < 1e-6
+    y = cplx(*SHAPE, seed=4).to(device)
+    assert abs(inner(y, A(x)) - inner(A.H(y), x)) < 1e-4 * abs(inner(x, x))
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("w", [(0.1, -0.05, 0.2), (0.0, 0.0, 0.0), (0.0, 0.1, 0.0)])
+def test_derivatives_by_a_pose(w, adjoint, device):
+    x = smooth().to(device)
+    d = torch.tensor([0.5, -0.4, 1.0], dtype=torch.float64)
+    g = cplx(*SHAPE, seed=5).to(device)
+    dw = torch.tensor([0.3, 0.7, -0.4], dtype=torch.float64)
+    de = torch.tensor([1.0, 0.5, -2.0], dtype=torch.float64)
+    dx = (1j * smooth().flip(0)).to(device)
+    w = torch.tensor(w, dtype=torch.float64)
+
+    def posed(x, w, d):
+        T = mr.RigidTransform(SHAPE, VOXEL, _turning(w), d)
+        return (T.H if adjoint else T)(x)
+
+    leaves = [t.clone().requires_grad_() for t in (x, w, d)]
+    back = torch.autograd.grad(posed(*leaves), leaves, g)
+    from mrlang._rigid import _jvp
+
+    along = _jvp(posed, (x, w, d), (dx, dw, de))
+    told = inner(back[0], dx) + float(back[1] @ dw + back[2] @ de)
+    assert abs(told - inner(g, along)) < 1e-5 * float(g.norm() * along.norm())
+    h = 3e-3
+    ahead, behind = (posed(x + s * dx, w + s * dw, d + s * de) for s in (h, -h))
+    assert rel(along, (ahead - behind) / (2 * h)) < 2e-3
+
+
+# --- a pose per shot -----------------------------------------------------------------
+
+
+def by_hand(x, S, M, turns, shifts):
+    """Every shot posed, seen by the coils and transformed whole."""
+    out = torch.zeros(S.shape, dtype=x.dtype, device=x.device)
+    F = mr.FFT(S.shape, axes=(1, 2, 3))
+    for s in range(len(M)):
+        T = mr.RigidTransform(SHAPE, VOXEL, turns[s], shifts[s])
+        seen = x if x.dim() == 3 else x[s]
+        out += M[s].to(x.device)[..., None] * F(S * T(seen))
+    return out
+
+
+@pytest.mark.parametrize("kind", ["random", "lattice"])
+def test_shots_are_the_posed_images_their_coils_see(kind, device):
+    S, M, x = maps(device), masks(kind), cplx(*SHAPE, seed=2).to(device)
+    A = mr.ShotSense(S, M, VOXEL).posed(*poses())
+    y = A(x)
+    assert rel(y, by_hand(x, S, M, *poses())) < 1e-6
+    v = cplx(*A.oshape, seed=3).to(device)
+    assert abs(inner(v, y) - inner(A.H(v), x)) < 1e-5 * float(v.norm() * y.norm())
+    assert rel(A.N(x), A.H(y)) < 1e-6
+    assert "one volume at a time" in A.N.plan(device)
+    # In a solver, and at rest the encoding without poses.
+    b = A.H(y)
+    out = mr.cg(A.N, b, lam=1e-3, iters=5)
+    own = mr.cg(mr.TorchOp(lambda v: A.H(A(v)), SHAPE, SHAPE), b, lam=1e-3, iters=5)
+    assert rel(out, own) < 1e-4
+    rest = mr.ShotSense(S, M, VOXEL).posed()
+    still = mr.Sense(S, mask=M.any(0)[..., None].float().to(device))
+    assert rel(rest(x), still(x)) < 1e-6 and rel(rest.N(x), still.N(x)) < 1e-6
+
+
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+def test_against_bartorch(coil_frame, device):
+    bt = pytest.importorskip("bartorch")
+    S, M, x = maps("cpu"), masks(), cplx(*SHAPE, seed=2)
+    more = {"coil_frame": coil_frame}
+    if coil_frame == "scanner":
+        more["moving_phase"] = S[0]
+    B = bt.linop.ShotSense(S, M, VOXEL, **more).posed(*poses(), phase=S[1])
+    if "moving_phase" in more:
+        more["moving_phase"] = S[0].to(device)
+    A = mr.ShotSense(S.to(device), M, VOXEL, **more).posed(*poses(), phase=S[1])
+    y = cplx(COILS, *SHAPE, seed=4)
+    loose = 1e-6 if coil_frame == "scanner" else 5e-3
+    assert rel(A(x.to(device)).cpu(), B(x)) < loose
+    assert rel(A.H(y.to(device)).cpu(), B.H(y)) < loose
+    assert rel(A.N(x.to(device)).cpu(), B.normal(x)) < loose
+
+
+def test_positions_weights_and_a_basis(device):
+    S, M = maps(device), masks()
+    longest = max(int(m.sum()) for m in M)
+    where = torch.full((SHOTS, longest, 2), -1)
+    for s, m in enumerate(M):
+        where[s, : int(m.sum())] = m.nonzero()
+    w = cplx(SHOTS, longest, seed=7)
+    basis = cplx(2, SHOTS, seed=8)
+    E = mr.ShotSense(S, None, VOXEL, positions=where, weights=w, basis=basis)
+    A = E.posed(*poses())
+    x = cplx(2, *SHAPE, seed=2).to(device)
+    y = A(x)
+    assert y.shape == (COILS, SHOTS, longest, SHAPE[-1])
+    seen = torch.einsum("ks,k...->s...", basis.to(device), x)
+    whole = by_hand(seen, S, M, *poses())
+    expected = torch.zeros_like(y)
+    for s, m in enumerate(M):
+        n = int(m.sum())
+        of = m.nonzero().to(device)
+        each = w[s, :n, None].to(device)
+        expected[:, s, :n] = whole[:, of[:, 0], of[:, 1]] * each
+    assert rel(y, expected) < 1e-6
+    assert rel(A.N(x), A.H(y)) < 1e-6
+    v = cplx(*A.oshape, seed=3).to(device)
+    assert abs(inner(v, y) - inner(A.H(v), x)) < 1e-5 * float(v.norm() * y.norm())
+
+
+def test_simultaneous_slices(device):
+    """Slices 0 and 6, 1 and 7, ... read together, half a field of view apart in
+    the phases of every other line."""
+    S, (nz, ny, _) = maps(device), SHAPE
+    phases = torch.zeros(nz, nz, dtype=torch.complex64)
+    for g in range(nz // 2):
+        for step in (0, 1):
+            phases[g, 2 * g + step] = 1
+            phases[g + nz // 2, 2 * g + step] = (-1) ** step
+    where = torch.tensor(
+        [[(2 * g + y % 2, y) for g in range(nz // 2) for y in range(s, ny, SHOTS)]
+         for s in range(SHOTS)]
+    )  # fmt: skip
+    A = mr.ShotSense(S, None, VOXEL, positions=where, slice_phase=phases)
+    A = A.posed(*poses())
+    x = cplx(*SHAPE, seed=2).to(device)
+    y = A(x)
+    turns, shifts = poses()
+    F = mr.FFT(S.shape, axes=(2, 3))
+    for s in range(SHOTS):
+        T = mr.RigidTransform(SHAPE, VOXEL, turns[s], shifts[s])
+        planes = F(S * T(x))
+        some = torch.einsum("zp,czyx->cpyx", phases.to(device), planes)
+        p, line = where[s].unbind(-1)
+        assert rel(y[:, s], some[:, p, line]) < 1e-6
+    assert rel(A.N(x), A.H(y)) < 1e-6
+    # Only slices read together are worked on together.
+    assert len(A.N.shots[0]["group"]) == nz // 2 + 1
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+def test_derivatives_by_the_poses_of_shots(coil_frame, adjoint, device):
+    E = mr.ShotSense(smooth_maps(device), masks(), VOXEL, coil_frame=coil_frame)
+    turns, d = poses()
+    x = smooth().to(device)
+    if adjoint:
+        x = E.posed()(x)
+    dw = 0.1 * torch.randn(SHOTS, 3, dtype=torch.float64)
+    de = torch.randn(SHOTS, 3, dtype=torch.float64)
+    dx = 0.1 * cplx(*x.shape, seed=6).to(device)
+
+    def seen(x, w, d):
+        A = E.posed(turns @ _turning(w), d)
+        return (A.H if adjoint else A)(x)
+
+    at = x, torch.zeros(SHOTS, 3, dtype=torch.float64), d
+    leaves = [t.clone().requires_grad_() for t in at]
+    out = seen(*leaves)
+    g = cplx(*out.shape, seed=5).to(device)
+    back = torch.autograd.grad(out, leaves, g)
+    h = 3e-3
+    ahead, behind = (seen(x + s * dx, s * dw, d + s * de) for s in (h, -h))
+    numeric = (ahead - behind) / (2 * h)
+    told = inner(back[0], dx) + float((back[1] * dw + back[2] * de).sum())
+    loose = 1e-3 if coil_frame == "scanner" else 1e-2
+    assert abs(told - inner(g, numeric)) < loose * float(g.norm() * numeric.norm())
+    if coil_frame == "object":
+        return
+    # Many sets of shears make one rotation, and the derivative keeps to the
+    # nearest: held against the change of the shears it says, to rounding.
+    from mrlang._rigid import _jvp
+
+    def passes(w, d):
+        return shear_passes(turns @ _turning(w), d, SHAPE, VOXEL)
+
+    rates = _jvp(passes, at[1:], (dw, de))
+    shears = passes(*at[1:])
+
+    def sheared(s):
+        A = E._from_lines() @ E._still._posed(shears + s * rates, None)
+        return (A.H if adjoint else A)(x + s * dx)
+
+    numeric = (sheared(h) - sheared(-h)) / (2 * h)
+    assert rel(_jvp(seen, at, (dx, dw, de)), numeric) < 1e-3
+
+
+def test_image_and_poses_fitted_together(device):
+    S = smooth_maps(device)
+    E = mr.ShotSense(S, masks(), VOXEL)
+    turns, shifts = poses()
+    truth = smooth().to(device)
+    y = E.posed(turns, shifts)(truth)
+    F = E.joint()
+    x0 = F.join(mr.cg(E.posed().N, E.posed().H(y), lam=1e-4, iters=10))
+    J = F.linearize(x0)
+    a, b = cplx(*F.ishape, seed=1).to(device), cplx(*F.oshape, seed=2).to(device)
+    a[F.size :] = a[F.size :].real.to(a.dtype)
+    seen = J(a)
+    loose = 1e-5 * float(seen.norm() * b.norm())
+    assert abs(inner(b, seen) - inner(J.H(b), a)) < loose
+    x = mr.gauss_newton(F, y, x0, iters=12, cg_iters=30)
+    image, found, moves = F.split(x)
+    assert (found - turns).abs().max() < 2e-3
+    assert (moves - shifts).abs().max() < 2e-2
+    before = rel(F.split(x0)[0], truth)
+    assert rel(image, truth) < 0.1 * before
+
+
+def test_priors_go_with_poses(device):
+    S = smooth_maps(device)
+    A = mr.ShotSense(S, masks("lattice"), VOXEL).posed(*poses())
+    x = smooth().to(device)
+    b = A.H(A(x))
+    prior = mr.priors.TotalVariation(SHAPE, 1e-4)
+    out = mr.admm(A.N, b, [prior], iters=5)
+    N = mr.TorchOp(lambda v: A.H(A(v)), SHAPE, SHAPE)
+    assert rel(out, mr.admm(N, b, [prior], iters=5)) < 1e-4
+
+
+def test_what_does_not_fit_is_refused(device):
+    S, M = maps(device), masks()
+    with pytest.raises(ValueError, match="more than one shot"):
+        mr.ShotSense(S, torch.stack([M[0], M[0]]), VOXEL)
+    with pytest.raises(ValueError, match="masks are"):
+        mr.ShotSense(S, M[:, :-1], VOXEL)
+    with pytest.raises(ValueError, match="scanner or object"):
+        mr.ShotSense(S, M, VOXEL, coil_frame="head")
+    with pytest.raises(ValueError, match="outside"):
+        mr.ShotSense(S, None, VOXEL, positions=torch.full((1, 1, 2), 99))
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+def test_maps_kept_as_kernels(coil_frame, scaled, device):
+    """Against the maps they stand for; odd and even sizes, and one wider than
+    the grid."""
+    if not _takes_kernels(device) and coil_frame == "scanner":
+        pytest.skip("a rigid module from before kernels")
+    M, more = masks(), {"coil_frame": coil_frame}
+    kernels = cplx(COILS, 13, 8, 7, seed=1).to(device)
+    scale = torch.rand(SHAPE, device=device) if scaled else None
+    of = mr.CoilKernels(kernels, SHAPE, 2.0 if scaled else 1.0, scale)
+    x = cplx(*SHAPE, seed=2).to(device)
+
+    def answers(E):
+        d = poses()[1].requires_grad_()
+        A = E.posed(poses()[0], d)
+        y = A(x)
+        g = cplx(*y.shape, seed=3).to(device)
+        return y, A.H(g), A.N(x), torch.autograd.grad(y, d, g)[0]
+
+    full = answers(mr.ShotSense(of.weights, M, VOXEL, **more))
+    small = [mr.ShotSense(of, M, VOXEL, **more)]
+    if not scaled:
+        more = {"kernels": True, "image_shape": SHAPE, **more}
+        small.append(mr.ShotSense(kernels, M, VOXEL, **more))
+    for E in small:
+        for a, b in zip(answers(E), full, strict=True):
+            assert rel(a, b) < 2e-6

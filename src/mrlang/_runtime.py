@@ -151,6 +151,9 @@ def runtime(kind: str) -> ctypes.CDLL:
             _attach_thread_pool(lib)
             lib.mrlang_cpu_fft_builtin_count.restype = ctypes.c_uint64
             _fft.use(lib)
+            lib.mrlang_give_back.restype = ctypes.c_uint64
+            lib.mrlang_keep_at_most.restype = ctypes.c_uint64
+            lib.mrlang_keep_at_most.argtypes = [ctypes.c_uint64]
         if kind == "cuda":
             lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
             lib.mrlang_cuda_fft_held_bytes.restype = ctypes.c_uint64
@@ -436,7 +439,7 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             else:
                 norm.restype = vjp.restype = ctypes.c_char_p  # null, or what failed
                 norm.argtypes += [num, num, ptr, ptr]
-                vjp.argtypes += [num, ptr, ptr]
+                vjp.argtypes += [num, num, ptr, ptr]
                 lib.mrlang_cuda_group_norm_workspace.restype = ctypes.c_int64
                 lib.mrlang_cuda_group_norm_workspace.argtypes = [ptr]
                 for name in ("gather_dot", "gather_sum", "scatter_sum"):
@@ -505,6 +508,16 @@ def pools_library(kind: str) -> ctypes.CDLL | None:
 def pulse_library(kind: str) -> ctypes.CDLL | None:
     """Sampled pulses (runtime/pulse.h)."""
     return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
+
+
+def igrog_library(kind: str) -> ctypes.CDLL | None:
+    """Samples moved to the grid (runtime/igrog.h), for ``mrlang.tools``."""
+    return _module("igrog", kind, [ctypes.c_void_p])
+
+
+def rigid_library(kind: str) -> ctypes.CDLL | None:
+    """Fourier shears, and the lines of a shot (runtime/rigid.h)."""
+    return _module("rigid", kind, [ctypes.c_void_p] * 2)
 
 
 def sampled_library(kind: str) -> ctypes.CDLL | None:
@@ -629,9 +642,8 @@ def kernel(
         fused = _line_kernel(text, fn)
         called = _callback_kernel(text, fused or fn, inside)
     # On the CPU the same generated kernels run as panels of lines
-    # (lines_cpu_*.so): the zero-filled convolution, and flat images at their
-    # own size, a plane to a core.  For a volume at its own size they are
-    # slower, and are not in the library (tools/build_lines.py, `host`).
+    # (lines_cpu_*.so): the zero-filled convolution, flat images at their own
+    # size, a plane to a core, and volumes at theirs, a coil at a time.
     elif kind == "cpu":
         fused = _panel_kernel(text, fn)
     else:
@@ -885,13 +897,17 @@ def _release_volumes(device=None) -> int:
 
 
 def release_scratch(device=None) -> int:
-    """Hand back the card memory kept between calls: the line kernels' two
-    volumes of the largest size they ran at, the cuFFT plans' work areas and
-    the generated kernels' temporaries.  All of it is taken again when next
+    """Hand back the memory kept between calls.  On a card: the line kernels'
+    two volumes of the largest size they ran at, the cuFFT plans' work areas
+    and the generated kernels' temporaries; on the CPU the last alone, up to
+    256 MiB (runtime/cpu/scratch.cpp).  All of it is taken again when next
     needed.  Answers the bytes freed.  The planner calls this before it calls
     memory short."""
     import torch
 
+    if device is not None and torch.device(device).type == "cpu":
+        lib = _RUNTIMES.get("cpu")
+        return lib.mrlang_give_back() if lib is not None else 0
     freed = _release_volumes(device)
     lib = _RUNTIMES.get("cuda")
     if lib is not None:

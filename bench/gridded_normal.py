@@ -5,12 +5,14 @@ and on samples that iGROG moved to the grid, by mrlang and by bartorch.
     python bench/gridded_normal.py [cuda|cpu] [form=toeplitz|gridded]
         [who=mrlang|bartorch] [mq=DIR] [maps=24] [card=8G]
         [normal=lines] [n=256] [keep=DIR] [slots=1|2] [share=0.5] [plan=1]
-        [steps=1]
+        [steps=1] [grid=mrlang|bartorch] [solve=0]
 
-The gridding is mri2qmap-bartorch's ``gridded_encoding`` (src/mri2qmap/encoding.py,
-over bartorch's ``igrog``), from its sources in ``mq``: mrlang gets the
-positions, weights and samples it hands to bartorch's ``CartesianSense``.  One
-form and one library per process, so that no memory is shared.  ``maps=24`` keeps
+The gridding is ``tools.igrog`` for mrlang, with the calibrations, groups and
+weights of mri2qmap-bartorch's ``gridded_encoding`` (src/mri2qmap/encoding.py,
+over bartorch's ``igrog``), which bartorch uses, from its sources in ``mq``.
+``grid=bartorch`` hands mrlang what that makes for bartorch's
+``CartesianSense``: positions, weights and samples.  One form and one library
+per process, so that no memory is shared.  ``maps=24`` keeps
 the coils as k-space kernels of that size, bartorch's default there; the whole
 maps lie on the card without it.  ``keep`` stores
 each solve's image and prints how far it is from those already there.  Peaks are
@@ -36,9 +38,10 @@ sys.path.insert(0, str(pathlib.Path(given.get("mq", ".")) / "src"))
 import bench_tolerance as B
 import mrlang as mr
 import torch
-from card_memory import peak
+from card_memory import host_peak, peak
 from mrlang import _nufft, _schedules, _stream
 
+ours = given.get("grid", "mrlang") == "mrlang"
 form, who = given.get("form", "gridded"), given.get("who", "mrlang")
 edge = int(given["maps"]) if "maps" in given else None
 normal = given.get("normal", True)  # "lines", "pairs": the kernels of mrlang's
@@ -70,10 +73,10 @@ def timed(f, repeats=1):
 
 
 def highest(f):
-    """MiB of the card in use at the highest point of ``f``."""
+    """MiB of the card in use at the highest point of ``f``, or those of host
+    memory that it adds."""
     if not cuda:
-        f()
-        return 0.0
+        return host_peak(f)
     torch.cuda.empty_cache()
     held = (empty - torch.cuda.mem_get_info()[0]) / 2**20
     return held + peak(f)[1]
@@ -96,6 +99,22 @@ def gridded(data, maps, basis):
     finally:
         linop.CartesianSense = make
     return A, y, table
+
+
+def moved(data, weights):
+    """The same by mrlang: places, weights and weighted samples on the card."""
+    from mrlang import tools
+
+    frames, parts = len(data.traj), []
+    edges = torch.linspace(0, frames, 5).round().long().tolist()
+    for a, b in zip(edges[:-1], edges[1:], strict=True):
+        some = data.kspace[:, a:b], data.traj[a:b], 24, data.dcf[a:b]
+        parts.append(tools.calibration(*some, device=device))
+    group = torch.bucketize(torch.arange(frames), torch.tensor(edges[1:-1]), right=True)
+    how = dict(group=group, device=device)
+    g = tools.igrog(data.kspace, data.traj, data.shape, parts, **how)
+    w = g.weights().mul_(weights.reshape(g.places.shape)).to(device)
+    return g.places.to(device), w, g.samples.to(device).mul_(w)
 
 
 def said():
@@ -158,6 +177,17 @@ def main():
             print(f"  {name}: peak {top:.0f} MiB, then {now:.0f}; {said()}")
             return kept[name]
 
+        if ours:
+            found = step("gridding", lambda: list(moved(data, weights)))
+            places, w, y = found
+            kept.clear()
+            found.clear()
+            S = step(
+                "tables",
+                lambda: mr.Sampled(places, shape, ndim=3, weights=w, flat=True, **how),
+            )
+            del places, w
+            return rest(step, S, y)
         found = step("gridding", lambda: list(gridded(data, maps, basis)))
         y, table = found[1], found[2]
         kept.clear()
@@ -172,9 +202,12 @@ def main():
                 **how,
             ),
         )
-        A = S @ mr.FFT(shape, axes=(2, 3, 4)) @ C
         table.clear()
         y = step("samples", lambda: y.to(device))
+        rest(step, S, y)
+
+    def rest(step, S, y):
+        A = S @ mr.FFT(shape, axes=(2, 3, 4)) @ C
         b = step("adjoint", lambda: A.H(y))
         N = step("function", lambda: A.N)
         step("normal", lambda: N(b))
@@ -182,7 +215,11 @@ def main():
 
     def prepare():
         """The normal operator, used once, and ``A^H y``."""
-        if form == "gridded":
+        if form == "gridded" and who == "mrlang" and ours:
+            places, w, y = moved(data, weights)
+            S = mr.Sampled(places, shape, ndim=3, weights=w, flat=True, **how)
+            A = S @ mr.FFT(shape, axes=(2, 3, 4)) @ C
+        elif form == "gridded":
             A, y, table = gridded(data, maps, basis)
             if who == "mrlang":
                 del A
@@ -245,6 +282,13 @@ def main():
     once, _ = timed(lambda: N(b), 5)
     if who == "mrlang" and "plan" in given:
         print(N.plan(device))
+    if given.get("solve") == "0":
+        A = N = b = None
+        first = highest(prepare)
+        print(
+            f"| {who} | prepare {took:.2f} s, {first:.0f} MiB | {1e3 * once:.1f} ms |"
+        )
+        return
     solved, z = timed(solve)
     z = z.cpu()
     top = highest(solve)

@@ -1,10 +1,13 @@
 """What fusing a residual block (convolution, ReLU, convolution, sum) can gain:
 
-    python src/tests/bench_backbone.py [cuda|cpu] [n=64]
+    python src/tests/bench_backbone.py [cuda|cpu] [n=64] [one]
 
 ``parts``: the two convolutions alone, which no fusion makes faster.  ``block``: as
 PyTorch runs it.  ``fused``: convolution and ReLU, and convolution, sum and ReLU, in one
-call of NVIDIA's or Intel's library.  docs/design/networks.md has the results.
+call of NVIDIA's or Intel's library.  ``one``: a single convolution on a card, alone,
+with ReLU after it and with ReLU in it, as NVIDIA's library chooses its kernel and as
+it times them (``torch.backends.cudnn.benchmark``).  docs/design/networks.md has the
+results.
 """
 
 import sys
@@ -73,4 +76,27 @@ def main() -> None:
                 print(f"{channels:8} {kind:>9} {name:>7} {best(parts):8.2f} {best(block):8.2f} {third}", flush=True)  # fmt: skip # noqa: E501
 
 
-main()
+@torch.no_grad()
+def one() -> None:
+    names = ("alone", "then relu", "with relu")
+    print(f"{'channels':>8} {'type':>9} {'timed':>6}" + "".join(f"{k:>11}" for k in names))  # fmt: skip # noqa: E501
+    last = torch.channels_last_3d
+    for channels in (32, 64, 128, 256, 512):
+        side = n if channels < 512 else n // 2
+        for dtype in (torch.float32, torch.bfloat16):
+            shape = (1, channels, side, side, side)
+            x = torch.randn(shape, dtype=dtype, device=device).to(memory_format=last)
+            w = 0.02 * torch.randn(channels, channels, 3, 3, 3)
+            w = w.to(device, dtype).to(memory_format=last)
+            for timed in (False, True):
+                torch.backends.cudnn.benchmark = timed
+                took = (
+                    best(lambda x=x, w=w: F.conv3d(x, w, padding=1)),
+                    best(lambda x=x, w=w: F.relu_(F.conv3d(x, w, padding=1))),
+                    best(lambda x=x, w=w: torch.cudnn_convolution_relu(x, w, None, ONES, ONES, ONES, 1)),  # fmt: skip # noqa: E501
+                )
+                kind = str(dtype).removeprefix("torch.")
+                print(f"{channels:8} {kind:>9} {timed!s:>6}" + "".join(f"{t:11.2f}" for t in took), flush=True)  # fmt: skip # noqa: E501
+
+
+one() if "one" in sys.argv else main()

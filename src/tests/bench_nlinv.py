@@ -148,9 +148,22 @@ def bart_coils() -> None:
     fit, theirs = torch.load("fit.pt", weights_only=False), read("se").squeeze()
     ours = tools.CoilFit(fit.image, fit.kernels.cpu(), 2.0, (24,) * 3).maps()
     theirs = theirs / theirs.norm(dim=0)
-    inside = fit.image.abs().cpu() > 0.05 * fit.image.abs().max().cpu()
-    off = (ours - theirs)[:, inside].norm() / theirs[:, inside].norm()
-    print(f"maps on the 24^3 grid differ by {off:.2e}")
+    # Where there is an object, at the small grid's voxels.
+    at = ((torch.arange(24) - 12) * n / 24 + n // 2).long()
+    inside = scan["truth"].abs().sum(0)[at][:, at][:, :, at] > 0
+    ours, theirs = ours[:, inside], theirs[:, inside]
+    turn = (ours.conj() * theirs).sum(0)  # a phase the data cannot tell
+    off = (ours * turn / turn.abs() - theirs).norm() / theirs.norm()
+    print(f"maps on the 24^3 grid differ by {off:.2e}, but for a phase a voxel")
+    off = (ours - theirs).norm() / theirs.norm()
+    print(f"and by {off:.2e} with it")
+    # Each against the truth, to tell which is off.
+    truth = scan["maps"][:, at][:, :, at][..., at][:, inside]
+    truth = truth / truth.norm(dim=0)
+    for name, maps in (("mrlang", ours), ("bart", theirs)):
+        turn = (maps.conj() * truth).sum(0)
+        off = (maps * turn / turn.abs() - truth).norm() / truth.norm()
+        print(f"{name} differs from the truth by {off:.2e}")
 
 
 def images(how: str, device: str = "cpu", budget: str | None = None) -> None:

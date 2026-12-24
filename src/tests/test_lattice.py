@@ -1,0 +1,244 @@
+"""Short transforms under regular patterns (mrlang._lattice): the same operator,
+read off the pattern, and what is not regular left alone."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _coils, _lattice, _linop, _stream
+
+COILS = 3
+DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
+
+
+@pytest.fixture(autouse=True)
+def _on(monkeypatch):
+    """On a card too, where it is off until it has been timed."""
+    monkeypatch.setenv("MRLANG_SHORT", "1")
+
+
+def lines(shape, ry, rz=1, step=0, first=(0, 0), below=(0, 0)):
+    """Every ``ry``-th line, at each every ``rz``-th partition, moved on by
+    ``step`` a line; ``below``: partitions and lines left out at the start."""
+    nz, ny = shape[:2]
+    m = torch.zeros(nz, ny)
+    for j, y in enumerate(range(first[1], ny, ry)):
+        m[(first[0] + step * j) % rz :: rz, y] = 1
+    m[: below[0]] = 0
+    m[:, : below[1]] = 0
+    return m[:, :, None]
+
+
+CASES = {
+    "one axis": ((5, 24, 10), lines((5, 24), 3, first=(0, 1))),
+    "partitions": ((6, 8, 10), lines((6, 8), 1, 3)),
+    "both": ((9, 16, 6), lines((9, 16), 2, 3, first=(2, 1))),
+    "shifted": ((8, 24, 10), lines((8, 24), 2, 2, 1)),
+    "shifted by part of a place": ((9, 16, 6), lines((9, 16), 2, 3, 1)),
+    "five by two": ((10, 12, 6), lines((10, 12), 2, 5, 2)),
+    "partial": ((8, 24, 10), lines((8, 24), 2, 2, 1, below=(0, 5))),
+    "partial, by part": ((9, 16, 6), lines((9, 16), 2, 3, 1, below=(0, 5))),
+    "partial twice": ((8, 24, 10), lines((8, 24), 2, 2, 1, (1, 1), (2, 5))),
+    "partial, partitions": (
+        (8, 24, 10),
+        lines((8, 24), 2, 1, first=(0, 1), below=(3, 0)),
+    ),
+    "odd": ((5, 15, 7), lines((5, 15), 3, first=(0, 2), below=(0, 4))),
+}
+
+
+def problem(shape, storage=None):
+    torch.manual_seed(0)
+    maps = torch.randn(COILS, *shape, dtype=torch.complex64)
+    if storage is not None:  # what is left of them is what both sides use
+        maps = torch.view_as_complex(
+            torch.view_as_real(maps).to(storage).to(torch.float32)
+        )
+    return maps, torch.randn(shape, dtype=torch.complex64)
+
+
+def far(got, want):
+    return float((got - want).norm() / want.norm())
+
+
+def replaced(op, device="cpu"):
+    """What runs with short transforms for ``op``; skips where the library does
+    not have the kernel."""
+    device = torch.device(device)
+    ran = _lattice.stand_in(op, device)
+    if ran is op:
+        pytest.skip("the kernel is not in this library")
+    assert "short transforms" in op.plan(device.type)
+    return ran
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("name", CASES)
+def test_short_transforms_are_the_same_operator(name, storage, device):
+    shape, mask = CASES[name]
+    maps, x = (t.to(device) for t in problem(shape, storage))
+    mask = mask.to(device)
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    axes = (1, 2, 3)
+    y = mask * mr.FFT((COILS, *shape), axes)(maps * x)
+    back = mr.FFT((COILS, *shape), axes).H(mask * y)
+    want = (maps.conj() * back).sum(0)
+    assert far(A(x), y) < 1e-6
+    assert far(A.H(y), want) < 1e-6
+    assert far(A.N(x), want) < 1e-6
+    for op in (A, A.H, A.N):
+        replaced(op, x.device)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_flat_images_fold_along_either_axis(axis):
+    shape = (12, 16)
+    maps, x = problem(shape)
+    mask = torch.zeros(shape[axis])
+    mask[5::4] = 1
+    mask = mask[:, None] if axis == 0 else mask
+    A = mr.Sense(maps, mask=mask.expand(shape))
+    F = mr.FFT((COILS, *shape), (1, 2))
+    y = mask * F(maps * x)
+    want = (maps.conj() * F.H(y)).sum(0)
+    assert far(A(x), y) < 1e-6
+    assert far(A.H(y), want) < 1e-6
+    assert far(A.N(x), want) < 1e-6
+    replaced(A.N)
+
+
+def test_the_transforms_that_are_left():
+    def of(name):
+        shape, mask = CASES[name]
+        ran = replaced(mr.Sense(problem(shape)[0], mask=mask).N)
+        inner = [getattr(f, "op", f) for f in ran._factors()]
+        return [f for f in inner if isinstance(f, mr.FFT)]
+
+    assert of("shifted") == []  # an acceleration alone: none
+    first, second = of("partial")  # the one along the lines, half as long
+    assert first.axes == second.axes == (2,)
+    assert first.oshape == (COILS, 4, 12, 10)
+
+
+def test_weights_on_a_lattice_are_kept():
+    shape, mask = CASES["shifted"]
+    maps, x = problem(shape)
+    ramp = torch.linspace(0.5, 2, shape[1])[:, None]
+    A = mr.Sense(maps, mask=mask * ramp)
+    F = mr.FFT((COILS, *shape), (1, 2, 3))
+    y = mask * ramp * F(maps * x)
+    assert far(A(x), y) < 1e-6
+    assert far(A.N(x), (maps.conj() * F.H(mask * ramp * y)).sum(0)) < 1e-6
+
+
+@pytest.mark.parametrize("kind", ["random", "centre", "full"])
+def test_a_pattern_that_is_not_regular_is_left_alone(kind):
+    shape = (8, 24, 10)
+    mask = lines(shape, 2, 2, 1)
+    if kind == "random":
+        torch.manual_seed(1)
+        mask = (torch.rand(8, 24, 1) < 0.4).float()
+    elif kind == "centre":  # calibration lines sampled in full
+        mask[2:6, 8:16] = 1
+    else:
+        mask = torch.ones(8, 24, 1)
+    A = mr.Sense(problem(shape)[0], mask=mask)
+    for op in (A, A.H, A.N):
+        assert _lattice.stand_in(op, torch.device("cpu")) is op
+
+
+@pytest.mark.parametrize("n, p, first", [(12, 3, 1), (270, 4, 2), (15, 5, 0)])
+def test_reading_finds_the_coarsest_lattice_that_fits(n, p, first):
+    pattern = torch.zeros(1, n)
+    pattern[0, first::p] = 1
+    got = _lattice.read(pattern)
+    assert got.p == math.gcd(n, p)  # a spacing that does not divide the grid
+    other, line = got.held()
+    again = torch.zeros(1, n)
+    again[other, line] = got.weights
+    assert torch.equal(again, pattern)
+
+
+def test_slabs_of_coils_give_the_same_answer():
+    shape, mask = CASES["partial"]
+    maps, x = problem(shape)
+    N = mr.Sense(maps, mask=mask).N
+    want = N(x)
+    split = _stream.find_split(replaced(N))
+    assert split is not None and split.count == COILS
+    with mr.memory(slab=1):
+        got = mr.Sense(maps, mask=mask).N(x)
+    assert far(got, want) < 1e-6
+
+
+@pytest.mark.parametrize("slab", [None, 1])
+def test_maps_kept_as_kernels(slab):
+    shape, mask = CASES["partial"]
+    _, x = problem(shape)
+    kernels = torch.randn(COILS, 5, 6, 4, dtype=torch.complex64)
+    maps = _coils.CoilKernels(kernels, shape).weights
+    F = mr.FFT((COILS, *shape), (1, 2, 3))
+    y = mask * F(maps * x)
+    want = (maps.conj() * F.H(y)).sum(0)
+    with mr.memory(slab=slab):
+        A = mr.Sense(kernels, shape, mask=mask, kernels=True)
+        assert far(A(x), y) < 1e-6
+        assert far(A.H(y), want) < 1e-6
+        assert far(A.N(x), want) < 1e-6
+    for op in (A, A.H, A.N):
+        replaced(op)
+
+
+def test_a_solve_takes_the_short_normal(monkeypatch):
+    shape, mask = CASES["partial"]
+    maps, x = problem(shape)
+
+    def solved():
+        A = mr.Sense(maps, mask=mask)
+        return A, mr.cg(A.N, A.H(A(x)), lam=0.1, iters=20)
+
+    A, got = solved()
+    monkeypatch.setenv("MRLANG_SHORT", "0")
+    whole, want = solved()
+    assert _lattice.stand_in(whole.N, torch.device("cpu")) is whole.N
+    assert far(got, want) < 5e-5  # rounding of 20 steps: 1.5e-5 on one processor
+    monkeypatch.setenv("MRLANG_SHORT", "1")
+    replaced(A.N)
+
+
+def test_of_two_equal_readings_the_lines_fold_first():
+    """Without partial Fourier every normal is free of transforms, but the
+    way back alone transforms the lines before the partitions fold."""
+    shape = (8, 24, 10)
+    F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
+    on = mr.Sampling(lines(shape, 3, 2, 1), F.oshape)
+    assert _lattice.short_of([on], F).found.p == 3
+
+
+def test_beside_a_step_of_its_own_the_encoding_is_still_shortened():
+    """A known phase in front of the encoding is not part of the kernel."""
+    shape, mask = CASES["partial"]
+    maps, x = problem(shape)
+    phase = torch.polar(torch.ones(shape), x.real)
+    A = mr.Sense(maps, mask=mask, phase=phase)
+    replaced(mr.Sense(maps, mask=mask).N)
+    assert "Fold" in A.N.plan("cpu")
+    F = mr.FFT((COILS, *shape), (1, 2, 3))
+    back = F.H(mask * F(maps * (phase * x.real)))
+    want = ((maps * phase).conj() * back).sum(0).real
+    assert far(A.N(x.real), want) < 1e-6
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_moved_to_a_card_the_form_stays_the_same(name):
+    """The tables of a normal are shared by both halves, and stay so: the form
+    moved apart had no kernel, and a card silently ran whole transforms."""
+    shape, mask = CASES[name]
+    F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
+    some = _lattice.short_of([mr.Sampling(mask, F.oshape)], F).normal()
+    moved = _lattice._together(some, "cpu", copy=True)
+    assert moved[0] is not some[0]
+    forms = [_linop.form(_linop._Compose(f), device="cuda") for f in (some, moved)]
+    assert forms[0][0] == forms[1][0]

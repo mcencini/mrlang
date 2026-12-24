@@ -320,6 +320,20 @@ tool, not a part of the core: nothing in `mrlang` imports `mrlang.tools`.
 `fit.coils()` is a `CoilKernels`: 32 coils are 3 MB in place of 540 MB of
 maps at 128^3, and each map is made where it is used, divided by the coils' root sum of squares.
 
+`tools.igrog` moves non-Cartesian samples to the nearest grid points with
+GRAPPA kernels, after which the scan is solved as a Cartesian one:
+
+    calib = tools.calibration(y, traj, density=density)    # from the scan's own centre
+    g = tools.igrog(y, traj, (n, n, n), calib)
+    w = g.weights()
+    A = mr.Sense(fit.coils(), (rank, n, n, n), places=g.places, weights=w, basis=B)
+    x = mr.cg(A.N, A.H(g.samples * w))
+
+It is an approximation that you choose, never the compiler. On real data with
+signal from outside the field of view it left artifacts unless the coils had
+been compressed with ROVir first; `mr.Sense(..., traj=traj)` needs no such
+preparation and stays the default.
+
 A temporal subspace is another problem, and only ever yours to choose: no
 model, solver or compiled kernel adds one or lowers its rank. To solve in one,
 give the same `basis=B` to the model and to the encoding:

@@ -961,6 +961,136 @@ Data emitPad(OpBuilder &b, Location loc, PadOp op, Data x, bool adjoint) {
   return Data(padded, large);
 }
 
+/// The entry of `value` at `at`.  Where `value` is made by a pointwise pass,
+/// that pass is written out here for the one entry, and so are the ones before
+/// it: linalg fuses producers that are read in place, and these are not.
+Value entryOf(OpBuilder &b, Location loc, Value value, ArrayRef<Value> at) {
+  auto pass = value.getDefiningOp<linalg::GenericOp>();
+  if (!pass || pass.getNumResults() != 1 ||
+      pass.getNumParallelLoops() != pass.getNumLoops() ||
+      !pass.getMatchingIndexingMap(pass.getDpsInitOperand(0)).isIdentity() ||
+      pass.payloadUsesValueFromOperand(pass.getDpsInitOperand(0)))
+    return b.create<tensor::ExtractOp>(loc, value, at);
+  IRMapping seen;
+  Block &body = pass.getRegion().front();
+  for (OpOperand *input : pass.getDpsInputOperands()) {
+    BlockArgument arg = body.getArgument(input->getOperandNumber());
+    if (arg.use_empty())
+      continue;
+    if (!isa<RankedTensorType>(input->get().getType())) {
+      seen.map(arg, input->get());
+      continue;
+    }
+    SmallVector<Value> where;
+    for (AffineExpr e : pass.getMatchingIndexingMap(input).getResults()) {
+      if (auto d = dyn_cast<AffineDimExpr>(e))
+        where.push_back(at[d.getPosition()]);
+      else
+        where.push_back(b.create<arith::ConstantIndexOp>(
+            loc, cast<AffineConstantExpr>(e).getValue()));
+    }
+    seen.map(arg, entryOf(b, loc, input->get(), where));
+  }
+  for (Operation &op : body.without_terminator()) {
+    if (auto index = dyn_cast<linalg::IndexOp>(op))
+      seen.map(index.getResult(), at[index.getDim()]);
+    else
+      b.clone(op, seen);
+  }
+  return seen.lookupOrDefault(body.getTerminator()->getOperand(0));
+}
+
+/// mri.fold.  Both directions fetch what they read through a table, the
+/// tables' entries being the same along the axes after the grid.
+Data emitFold(OpBuilder &b, Location loc, FoldOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  RankedTensorType target =
+      adjoint ? op.getType().getDomain() : op.getType().getCodomain();
+  Type elem = target.getElementType();
+  unsigned rank = target.getRank(), axis = op.getAxis();
+  unsigned grid = cast<RankedTensorType>(op.getPhases().getType()).getRank();
+  // Forward: the places that fall on one output are a loop between the grid
+  // and the axes after it, which stay innermost.
+  unsigned places = axis + grid, loops = rank + (adjoint ? 0 : 1);
+  Value table = adjoint ? op.getFrom() : op.getTo();
+
+  SmallVector<OpFoldResult> sizes(x.sizes.begin(), x.sizes.end());
+  for (unsigned g = 0; g < grid; ++g)
+    sizes[axis + g] = tensor::getMixedSize(b, loc, table, g + (adjoint ? 0 : 1));
+  refine(b, sizes, target);
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+
+  SmallVector<AffineExpr> out;
+  for (unsigned d = 0; d < rank; ++d)
+    out.push_back(b.getAffineDimExpr(!adjoint && d >= places ? d + 1 : d));
+  SmallVector<AffineMap> maps{AffineMap::get(loops, 0, out, b.getContext())};
+  SmallVector<utils::IteratorType> iterators(loops, utils::IteratorType::parallel);
+  SmallVector<Value> inputs;
+  if (!adjoint) {
+    // The loop over places needs an operand of its size: the table itself.
+    SmallVector<AffineExpr> at{b.getAffineDimExpr(places)};
+    for (unsigned g = 0; g < grid; ++g)
+      at.push_back(b.getAffineDimExpr(axis + g));
+    at.push_back(b.getAffineConstantExpr(0));
+    maps.insert(maps.begin(), AffineMap::get(loops, 0, at, b.getContext()));
+    inputs.push_back(table);
+    iterators[places] = utils::IteratorType::reduction;
+  }
+  Value source = x.value;
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, inputs, ValueRange{init}, maps, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        SmallVector<Value> entry, here, there;
+        if (!adjoint)
+          entry.push_back(nb.create<linalg::IndexOp>(l, places));
+        for (unsigned g = 0; g < grid; ++g)
+          here.push_back(nb.create<linalg::IndexOp>(l, axis + g));
+        entry.append(here.begin(), here.end());
+        Value absent;
+        for (unsigned g = 0; g < grid; ++g) {
+          Value t;
+          if (!adjoint && g == 0) {
+            t = args[0];
+          } else {
+            entry.push_back(nb.create<arith::ConstantIndexOp>(l, g));
+            t = nb.create<tensor::ExtractOp>(l, table, entry);
+            entry.pop_back();
+          }
+          if (adjoint) {
+            Value none = nb.create<arith::ConstantIntOp>(l, 0, 32);
+            if (g == 0)
+              absent = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, t, none);
+            t = nb.create<arith::SelectOp>(l, absent, none, t);
+          }
+          there.push_back(nb.create<arith::IndexCastOp>(l, nb.getIndexType(), t));
+        }
+        SmallVector<Value> at;
+        for (unsigned d = 0; d < axis; ++d)
+          at.push_back(nb.create<linalg::IndexOp>(l, d));
+        at.append(there.begin(), there.end());
+        for (unsigned d = places; d < rank; ++d)
+          at.push_back(nb.create<linalg::IndexOp>(l, adjoint ? d : d + 1));
+        Value phase = nb.create<tensor::ExtractOp>(l, op.getPhases(), adjoint ? here : there);
+        // Nothing falls from here: a phase of zero, the same all along a line,
+        // where a choice of the product would be one for every entry.
+        if (adjoint) {
+          auto type = cast<ComplexType>(phase.getType());
+          Value none = nb.create<arith::ConstantOp>(l, nb.getFloatAttr(type.getElementType(), 0.0));
+          Value re = nb.create<complex::ReOp>(l, phase), im = nb.create<complex::ImOp>(l, phase);
+          phase = nb.create<complex::CreateOp>(l, type,
+                                               nb.create<arith::SelectOp>(l, absent, none, re),
+                                               nb.create<arith::SelectOp>(l, absent, none, im));
+        }
+        Value term = emitProduct(nb, l, phase, entryOf(nb, l, source, at), elem, adjoint);
+        if (!adjoint)
+          term = emitSum(nb, l,
+                         firstOrSum(nb, l, nb.create<linalg::IndexOp>(l, places), args[1], elem),
+                         term, elem);
+        nb.create<linalg::YieldOp>(l, term);
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
 /// empty Data, after reporting an error, for an operator it cannot lower.
 Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
@@ -986,6 +1116,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitMultiply(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<PadOp>(def))
     return emitPad(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<FoldOp>(def))
+    return emitFold(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<GradOp>(def))
     return emitGrad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<MixOp>(def))

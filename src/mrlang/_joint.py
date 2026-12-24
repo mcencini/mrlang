@@ -315,10 +315,6 @@ class FrameByFrame:
     #: image at a time stays in the cache, and is as fast as any more.
     TOGETHER = {"cuda": 16 << 20}
 
-    #: Where the images of a group share a kernel on a zero-filled grid of a
-    #: good length, not the grid of twice the image that each has alone.
-    GROUPED = ("cuda",)
-
     #: Where the derivative, the coil maps, the encodings and the adjoints of
     #: all images are one line kernel (``Joint``).  4 CPU cores, 3 coils: 200
     #: images of 192 x 192 138 ms against 300 apart, 51 of 386 x 384 246
@@ -374,10 +370,6 @@ class FrameByFrame:
             coils, room = self.G.coils, self.TOGETHER.get(self.y.device.type, 0)
             count = room // (8 * coils * math.prod(spatial))
             count = max(1, min(count, len(self.terms)))
-            grouped = self._zero_filled(count)
-            if grouped is not None:
-                self._groups = grouped
-                return grouped
             self._groups = []
             for t in range(0, len(self.terms), count):
                 terms = self.terms[t : t + count]
@@ -394,23 +386,6 @@ class FrameByFrame:
                 for i, (b, A) in enumerate(terms):
                     self._groups.append((t + i, 1, abs(b) ** 2, A.N))
         return self._groups
-
-    def _zero_filled(self, count: int) -> list | None:
-        """``groups`` where they are ``GROUPED``.  A40, 3 coils, 51 images of
-        386 x 384: 21.1 ms, 4 images a kernel, against 30.2 one by one."""
-        from ._encodings import series_normal
-        from ._runtime import line_length
-
-        _, *spatial = self.G.model.ishape
-        device = self.y.device.type
-        if device not in self.GROUPED or len(spatial) != 2:
-            return None
-        if device == "cuda" and not all(line_length(2 * n - 1) for n in spatial):
-            return None
-        normals = series_normal(self.terms, self.G.coils, count)
-        if normals is None:
-            return None
-        return [(count * i, N.ishape[1], 1.0, N) for i, N in enumerate(normals)]
 
     def step(self, x: torch.Tensor):
         """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the

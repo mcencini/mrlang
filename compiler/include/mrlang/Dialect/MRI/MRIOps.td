@@ -99,6 +99,34 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
+  let summary = "Sums of equidistant places onto a short grid; the adjoint repeats.";
+  let description = [{
+    What regular undersampling does to an image: places a whole number of
+    sample spacings apart fall on each other, each with a phase.  The `k`
+    grid axes from `axis` on, `k` being 1 or 2, become `k` shorter ones:
+
+    `out[.., q, i..] = sum_a phases[to[a, q]] * x[.., to[a, q], i..]`
+
+    where `to[a, q]` are the `k` indices on the long grid of the `a`-th place
+    that falls on `q`.  The adjoint is one read for every place `r`,
+    `out[.., r, i..] = conj(phases[r]) * x[.., from[r], i..]`, zero where the
+    first of `from[r]` is negative (a place that nothing falls from).  With
+    one place for every `q` the operator picks the samples of a pattern, and
+    its adjoint puts them back among zeros.
+
+    The tables are data, 32-bit, `to` of `(places, short grid.., k)` and
+    `from` of `(long grid.., k)`, so one kernel serves every pattern.  A
+    pointwise pass before the operator is computed where its values are
+    read: the long array between them, one for each coil, is never made.
+  }];
+  let arguments = (ins AnyRankedTensor:$to, AnyRankedTensor:$from,
+                       AnyRankedTensor:$phases, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$to `,` $from `,` $phases attr-dict `:` type($to) `,` type($from) `,` type($phases) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_GradOp : MRI_Op<"grad", [Pure]> {
   let summary = "Periodic forward differences along the given axes, stacked.";
   let description = [{

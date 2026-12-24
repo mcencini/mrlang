@@ -1,0 +1,1213 @@
+"""Rigid motion: a grid turned and shifted, and SENSE with a pose per shot.
+
+Ported from bartorch: the five Fourier shears of ``linop/_rigid.py``, the
+encodings with coils that stay (``tools/_motion/_shots.py``, ``ShotSense``) and
+with coils that move with the object (``rigid_encoding``), and their
+conventions.  The compiled passes are runtime/rigid.h, which says what differs.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+from collections.abc import Sequence
+
+import torch
+from torch.autograd.function import once_differentiable
+
+from ._autograd import constant, recorded, tracked
+from ._coils import (
+    CoilKernels,
+    KernelMaps,
+    _resize_centre,
+    _synthesis,
+    coils_of,
+    read_maps,
+)
+from ._linop import _DERIVED, FFT, LinearOperator
+from ._nlop import NonlinearOperator
+from ._sampled import Sampled
+from ._torchop import TorchOp
+
+#: The axis of ``(x, y, z)`` each shear moves the grid along, in the order they
+#: act.  ``z`` comes once: a slab thin along it is sheared across its partitions
+#: once.  (bartorch, linop/_rigid.py; so are the entries each shear has free.)
+SHEAR_AXES = (0, 1, 2, 1, 0)
+_FREE = ((1, 2), (2,), (0, 1), (0, 2), (1, 2))
+_PLACES = [(j, c) for j, free in enumerate(_FREE) for c in free]
+_LAST = {axis: at for at, axis in enumerate(SHEAR_AXES)}
+
+SPLIT_STEPS, SPLIT_TOLERANCE = 50, 1e-13
+
+#: A pass that moves no voxel by more than this is left out.
+STILL = 1e-9
+
+#: Residues and pieces of a folded line together, at most: runtime/cuda/rigid.cu.
+MOST_FOLDED = 36
+
+FORWARD, ADJOINT, TANGENT, GRADIENT = range(4)
+READ, SPREAD, NORMAL = range(3)
+
+
+# --- a rotation as shears ---------------------------------------------------------
+
+
+def _matrices(theta: torch.Tensor) -> list[torch.Tensor]:
+    """The five shears ``I + e_a u^T`` of coefficients ``(..., 9)``."""
+    lead, out = theta.shape[:-1], []
+    for j, axis in enumerate(SHEAR_AXES):
+        rows = [theta.new_zeros((*lead, 3)) for _ in range(3)]
+        row = [theta.new_zeros(lead)] * 3
+        for i, (shear, column) in enumerate(_PLACES):
+            if shear == j:
+                row[column] = theta[..., i]
+        rows[axis] = torch.stack(row, -1)
+        out.append(torch.eye(3, dtype=theta.dtype) + torch.stack(rows, -2))
+    return out
+
+
+def _product(shears: list[torch.Tensor]) -> torch.Tensor:
+    out = shears[0]
+    for shear in shears[1:]:
+        out = shear @ out
+    return out
+
+
+def _split(rotation: torch.Tensor) -> torch.Tensor:
+    """bartorch's ``split_rotation``: the nine coefficients ``(..., 9)`` of the
+    shears whose product is ``rotation``, by Gauss-Newton steps of least norm from
+    Paeth's split of the skew part.  Its derivative is that of the last step."""
+    given, rotation = rotation, constant(rotation)
+    if not given.numel():
+        return given.new_zeros((*given.shape[:-2], 9))
+    with torch.no_grad():
+        eye = torch.eye(3, dtype=torch.float64)
+        off = (rotation.mT @ rotation - eye).abs().amax()
+        if off > 1e-9 or torch.linalg.det(rotation).min() < 0:
+            raise ValueError(f"not a rotation matrix: {rotation.tolist()}")
+        left, _, right = torch.linalg.svd(rotation)
+        rotation = left @ right
+        w = [
+            (rotation[..., b, a] - rotation[..., a, b]) / 2
+            for a, b in ((1, 2), (2, 0), (0, 1))
+        ]
+        half = [v / 2 for v in w]
+        theta = torch.stack(
+            [-half[2], half[1], -half[0], -w[1], w[0], w[2]]
+            + [-half[0], -half[2], half[1]],
+            -1,
+        )
+        for _ in range(SPLIT_STEPS):
+            shears = _matrices(theta)
+            error = _product(shears) - rotation
+            columns = []
+            for shear, column in _PLACES:
+                before, after = eye, eye
+                for m in shears[:shear]:
+                    before = m @ before
+                for m in shears[shear + 1 :]:
+                    after = m @ after
+                axis = SHEAR_AXES[shear]
+                one = after.expand_as(rotation)[..., :, axis, None] * (
+                    before.expand_as(rotation)[..., column, None, :]
+                )
+                columns.append(one.flatten(-2))
+            back = torch.linalg.pinv(torch.stack(columns, -1))
+            if float(error.abs().max()) <= SPLIT_TOLERANCE:
+                break
+            theta = theta - (back @ error.flatten(-2)[..., None])[..., 0]
+        else:
+            raise ValueError(
+                f"the shears of a rotation did not settle in {SPLIT_STEPS} steps, "
+                f"as for a half turn: {given.tolist()}"
+            )
+    if tracked(given):  # forward mode goes on without the gradient's
+        change = given - constant(given)
+        theta = theta + (back @ change.flatten(-2)[..., None])[..., 0]
+    return theta
+
+
+def shear_passes(rotations, shifts, grid, voxel_size) -> torch.Tensor:
+    """``(..., 5, 3)`` numbers in voxels: along ``SHEAR_AXES[j]``, pass ``j``
+    moves a line by ``lo n_lo + hi n_hi + moved`` (runtime/rigid.h).
+    Differentiable in ``rotations`` ``(..., 3, 3)`` and ``shifts`` ``(..., 3)``."""
+    size = torch.tensor([float(v) for v in reversed(voxel_size)], dtype=torch.float64)
+    shears = _matrices(_split(rotations))
+    # The last shear along each axis takes the move along it, and those after it
+    # carry it on: a unit triangular system.
+    after = [torch.eye(3, dtype=torch.float64).expand(rotations.shape)]
+    for shear in reversed(shears[1:]):
+        after.insert(0, after[0] @ shear)
+    columns = torch.stack([after[_LAST[axis]][..., :, axis] for axis in range(3)], -1)
+    moves = torch.linalg.solve(columns, shifts[..., None])[..., 0]
+    out = []
+    for j, axis in enumerate(SHEAR_AXES):
+        lo, hi = (other for other in range(3) if other != axis)
+        row = shears[j][..., axis, :]
+        moved = moves[..., axis] / size[axis] if _LAST[axis] == j else 0 * moves[..., 0]
+        slopes = [row[..., o] * size[o] / size[axis] for o in (lo, hi)]
+        out.append(torch.stack([*slopes, moved], -1))
+    return torch.stack(out, -2)
+
+
+def _poses(count: int, rotations, shifts) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotations and shifts in double precision on the host, where they are split."""
+    turn = torch.eye(3, dtype=torch.float64).expand(count, 3, 3)
+    move = torch.zeros((count, 3), dtype=torch.float64)
+    if rotations is not None:
+        turn = torch.as_tensor(rotations).to("cpu", torch.float64)
+        turn = _rounded(turn.reshape(count, 3, 3))
+    if shifts is not None:
+        move = torch.as_tensor(shifts).to("cpu", torch.float64).reshape(count, 3)
+    return turn, move
+
+
+def _rounded(turn: torch.Tensor) -> torch.Tensor:
+    """Rotations in single precision are off by its rounding: the nearest ones."""
+    with torch.no_grad():
+        plain = constant(turn)
+        off = (
+            (plain.mT @ plain - torch.eye(3, dtype=torch.float64)).abs().amax((-2, -1))
+        )
+        if not bool(((off > 1e-9) & (off < 1e-5)).any()):
+            return turn
+        left, _, right = torch.linalg.svd(plain)
+        change = left @ right - plain
+    return turn + change
+
+
+# --- the compiled passes ----------------------------------------------------------
+
+
+class _Pass(ctypes.Structure):
+    _fields_ = [
+        ("axis", ctypes.c_int64),
+        *[(n, ctypes.c_double) for n in ("lo", "hi", "moved")],
+    ]
+
+
+_PTR, _INT = ctypes.c_void_p, ctypes.c_int64
+
+
+class _Move(ctypes.Structure):
+    """``Move`` of runtime/rigid.h."""
+
+    _fields_ = [
+        *[(n, _PTR * 2) for n in ("work", "load", "add")],
+        *[(n, _PTR) for n in ("basis", "phase", "passes", "rates", "gradient")],
+        *[(n, _INT) for n in ("count", "K", "nz", "ny", "nx", "what")],
+        ("fft", _PTR),
+        ("room", _PTR),
+    ]
+
+
+class _Table(ctypes.Structure):
+    _fields_ = [(n, _PTR) for n in ("start", "column", "value")]
+
+
+class _Read(ctypes.Structure):
+    """``Read`` of runtime/rigid.h."""
+
+    _fields_ = [
+        *[(n, _PTR) for n in ("maps", "image", "lines", "fold", "small", "residue")],
+        *[(n, _PTR) for n in ("row", "partition")],
+        ("across", _Table),
+        ("kind", _PTR),
+        ("along", _Table),
+        *[(n, _PTR) for n in ("group", "member", "place", "first", "line", "room")],
+        *[(n, _INT) for n in ("coils", "nz", "ny", "nx", "count", "rows")],
+        *[(n, _INT) for n in ("residues", "g", "groups", "way", "space")],
+        *[(n, _PTR) for n in ("kernels", "onto_x", "onto_y", "scale")],
+        *[(n, _INT) for n in ("my", "mx")],
+    ]
+
+
+def _at(t):
+    return None if t is None else t.data_ptr()
+
+
+def _takes_kernels(kind: str) -> bool:
+    """Whether the module, if there is one, makes coil maps from kernels."""
+    from ._runtime import rigid_library
+
+    lib = rigid_library(kind)
+    return lib is None or hasattr(lib, f"mrlang_{kind}_rigid_version")
+
+
+def _entry(device: torch.device):
+    """The module's entry for a device, the transform it calls, and whether it
+    works as on a card: with room of its caller's."""
+    from ._runtime import card_hint, rigid_library, runtime
+
+    kind = device.type
+    lib = rigid_library(kind)
+    if lib is None:
+        raise RuntimeError(
+            f"the mrlang module for rigid motion on {kind} is missing{card_hint(kind)} "
+            "(in a source checkout, run tools/build_modules.py --only rigid)"
+        )
+    if kind == "cpu":
+        return lib.mrlang_cpu_rigid, runtime("cpu").mrlang_cpu_fft_strided_f32, False
+    card = runtime("cuda")
+
+    def run(*given):
+        error = lib.mrlang_cuda_rigid(*given)
+        said = card.mrlang_cuda_last_error().decode()
+        if said:
+            raise RuntimeError(f"mrlang CUDA kernel failed: {said}")
+        return error
+
+    return run, card.mrlang_cuda_fft_c2c_f32, True
+
+
+def _call(device: torch.device, move=None, read=None, room: int = 0) -> None:
+    """``room``: how many complex numbers a card's kernels work in."""
+    run, fft, on_card = _entry(device)
+    given = read if move is None else move
+    if on_card and room:
+        held = torch.empty(room, dtype=torch.complex64, device=device)
+        given.room = held.data_ptr()
+    if move is not None:
+        move.fft = ctypes.cast(fft, _PTR).value
+    if run(*(None if v is None else ctypes.byref(v) for v in (move, read))):
+        raise RuntimeError("the card refused a pass of a rigid motion")
+
+
+def _move(
+    passes: list,  # (5, 3) numbers
+    grid: tuple[int, int, int],
+    what: int,
+    work: Sequence[torch.Tensor],
+    load: Sequence[torch.Tensor | None] = (None, None),
+    add: Sequence[torch.Tensor | None] = (None, None),
+    basis: torch.Tensor | None = None,
+    phase: torch.Tensor | None = None,
+    rates: list | None = None,
+) -> list | None:
+    """The passes over one volume or two (``Move``); for ``GRADIENT`` the
+    derivatives ``(5, 3)`` by their numbers."""
+    nz, ny, nx = grid
+    size = (nx, ny, nz)
+    kept = []
+    for j, (axis, (lo, hi, moved)) in enumerate(zip(SHEAR_AXES, passes, strict=True)):
+        a, b = (size[o] for o in range(3) if o != axis)
+        far = abs(lo) * a + abs(hi) * b + abs(moved)
+        if what >= TANGENT or far > STILL:
+            kept.append((j, axis, lo, hi, moved))
+    given = (_Pass * max(len(kept), 1))(*[_Pass(*k[1:]) for k in kept])
+    changes = gradient = None
+    if rates is not None:
+        changes = (_Pass * len(kept))(*[_Pass(k[1], *rates[k[0]]) for k in kept])
+    if what == GRADIENT:
+        gradient = (ctypes.c_double * (3 * len(kept)))()
+    two = _PTR * 2
+    problem = _Move(
+        *(two(*([_at(t) for t in v] + [None])[:2]) for v in (work, load, add)),
+        *(_at(basis), _at(phase)),
+        *(None if v is None else ctypes.addressof(v) for v in (given, changes)),
+        None if gradient is None else ctypes.addressof(gradient),
+        *(len(kept), 1 if basis is None else basis.numel(), nz, ny, nx, what),
+    )
+    room = 0 if gradient is None else 2 * len(gradient)  # doubles, and some more
+    _call(work[0].device, move=problem, room=room)
+    if gradient is None:
+        return None
+    return [list(gradient[3 * i : 3 * i + 3]) for i in range(len(kept))]
+
+
+def _backwards(passes: list) -> list:
+    """The numbers of the inverse, whose passes act in the same order of axes."""
+    return [[-v for v in p] for p in reversed(passes)]
+
+
+# --- one pose ---------------------------------------------------------------------
+
+
+class RigidTransform(LinearOperator):
+    r"""A grid turned about its centre and shifted, by Fourier shears.
+
+    ``(T x)(r) = x(R^T (r - d))``, with ``r`` the position of a voxel from the
+    centre of the grid.  The rotation is five shears along the axes, each a
+    phase on the spectrum of every line, so the transform is unitary and
+    circular: ``T.H`` is its inverse and ``T.N`` the identity.  Differentiable
+    in ``rotation`` and ``shift`` as well.
+
+    Parameters
+    ----------
+    shape : ``(..., z, y, x)``
+        The last three axes are moved, every volume of the leading ones alike.
+    voxel_size : ``(z, y, x)``
+        In the unit of ``shift``.
+    rotation : ``(3, 3)``, optional
+        Acting on ``(x, y, z)`` column vectors.  A half turn has no such shears.
+    shift : ``(3,)``, optional
+        ``(x, y, z)``.
+    """
+
+    _native = True
+    _into = True
+    _label = "Fourier shears, in place"
+
+    def __init__(self, shape, voxel_size, rotation=None, shift=None) -> None:
+        self.ishape = self.oshape = tuple(int(n) for n in shape)
+        if len(self.ishape) < 3:
+            raise ValueError(f"a (..., z, y, x) grid is moved, not {self.ishape}")
+        turn, move = _poses(1, rotation, shift)
+        passes = shear_passes(turn, move, self.ishape[-3:], voxel_size)
+        self._passes = constant(passes)[0].tolist()
+        if recorded(passes):
+            self._live = passes
+        self.adjoint = False
+
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
+
+    def _normal(self) -> LinearOperator:
+        from ._algebra import Identity
+
+        return Identity(self.ishape)
+
+    def _undoes(self, other: LinearOperator) -> bool:
+        same = isinstance(other, RigidTransform) and other._passes is self._passes
+        return same and other.adjoint != self.adjoint
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        out = torch.empty_like(x) if out is None else out
+        grid = self.ishape[-3:]
+        what = ADJOINT if self.adjoint else FORWARD
+        flat = x.reshape(-1, *grid), out.reshape(-1, *grid)
+        for a, b in zip(*flat, strict=True):
+            _move(self._passes, grid, what, [b], [a])
+        return out
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        return _Moved.apply(x, self._live, self, self.adjoint)
+
+    def _name(self) -> str:
+        return "RigidTransform" + (".H" if self.adjoint else "")
+
+
+class _Moved(torch.autograd.Function):
+    """``T x`` or ``T^H x``, differentiable in the passes of ``T`` too."""
+
+    @staticmethod
+    def forward(ctx, x, live, op, adjoint):
+        ctx.op, ctx.adjoint, ctx.device = op, adjoint, live.device
+        ctx.set_materialize_grads(False)
+        y = op._apply_native(x.resolve_conj().contiguous())
+        ctx.save_for_backward(x if adjoint else y)  # the moved volumes
+        ctx.save_for_forward(x)
+        return y
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        if g is None:
+            return None, None, None, None
+        op, grid = ctx.op, ctx.op.ishape[-3:]
+        g, (kept,) = g.resolve_conj().contiguous(), ctx.saved_tensors
+        back, kept = None, kept.resolve_conj().clone()
+        if ctx.adjoint:
+            # Re <T^H v, g> = Re <v, T g>: the same derivative with g in x's place.
+            back = op._turned()._apply_native(g)
+        moved, other = (back.clone(), kept) if ctx.adjoint else (kept, g.clone())
+        total = torch.zeros(1, 5, 3, dtype=torch.float64)
+        for a, b in zip(*(t.reshape(-1, *grid) for t in (moved, other)), strict=True):
+            total += torch.tensor(_move(op._passes, grid, GRADIENT, [a, b]))
+        out = back if ctx.adjoint else other
+        return out, total.to(ctx.device), None, None
+
+    @staticmethod
+    def jvp(ctx, dx, dlive, *_):
+        op, grid, (x,) = ctx.op, ctx.op.ishape[-3:], ctx.saved_tensors
+        passes = _backwards(op._passes) if ctx.adjoint else op._passes
+        rates = [[0.0] * 3] * 5 if dlive is None else dlive[0].tolist()
+        rates = _backwards(rates) if ctx.adjoint else rates
+        a = x.resolve_conj().clone()
+        b = torch.zeros_like(a) if dx is None else dx.resolve_conj().clone()
+        for u, v in zip(*(t.reshape(-1, *grid) for t in (a, b)), strict=True):
+            _move(passes, grid, TANGENT, [u, v], rates=rates)
+        return b
+
+
+# --- the lines of a shot ----------------------------------------------------------
+
+
+def _phases(k: torch.Tensor, r: torch.Tensor, n: int) -> torch.Tensor:
+    """``exp(-2 pi i k r / n)`` for whole ``k`` and ``r``: whole turns are dropped in
+    integers, so the phase is exact for any size (bartorch's ``_row_transform``)."""
+    turns = torch.remainder(k[:, None] * r[None, :], n).to(torch.float64) / n
+    return torch.polar(torch.ones_like(turns), -2 * math.pi * turns)
+
+
+def _folding(rows: torch.Tensor, n: int) -> int:
+    """How many pieces to fold a line of ``n`` into before the transform onto
+    ``rows``: every residue that occurs costs a sum over the line, and every row
+    one over a piece.  Pieces and residues have to fit a card's shared memory."""
+
+    def cost(g):
+        residues = len(torch.unique(rows % g))
+        if g > 1 and residues + g > MOST_FOLDED:
+            return math.inf
+        return residues * n + len(rows) * (n // g)
+
+    return min((g for g in range(1, n + 1) if n % g == 0), key=cost)
+
+
+def _sparse(matrix: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Start, column and value of what is not rounding in ``(rows, columns)``."""
+    size = matrix.abs()
+    on = size > 1e-9 * max(float(size.max()), 1e-30) if matrix.numel() else size > 0
+    start = torch.zeros(len(matrix) + 1, dtype=torch.int32)
+    start[1:] = on.sum(1).cumsum(0)
+    return start, on.nonzero()[:, 1].to(torch.int32), matrix[on].to(torch.complex64)
+
+
+def _coupled(along: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sets of partitions which matrices ``(kinds, z, z)`` couple."""
+    joined = (along.abs() > 0).any(0)
+    joined = joined | joined.T
+    left, groups = list(range(len(joined))), []
+    while left:
+        group, new = set(), {left[0]}
+        while new:
+            group |= new
+            new = {int(j) for i in new for j in joined[i].nonzero()[:, 0]} - group
+        # A partition that nothing reads stays: its part of the answer is zero.
+        groups.append(sorted(group))
+        left = [z for z in left if z not in group]
+    start = torch.tensor([0, *(len(g) for g in groups)]).cumsum(0)
+    member = torch.tensor([z for g in groups for z in g])
+    return start.to(torch.int32), member.to(torch.int32)
+
+
+def _shot_tables(lines, across, ny, weights) -> dict:
+    """What reading the lines ``(count, 2)``, partition and phase encode, takes.
+
+    ``across`` is ``(partitions, z)``; ``weights`` ``(count)`` or None."""
+    partition, y = lines[:, 0], lines[:, 1]
+    rows, row = torch.unique(y, return_inverse=True)
+    k = rows - ny // 2
+    g = _folding(k, ny)
+    residues, residue = torch.unique(k % g, return_inverse=True)
+    # Rows of one residue one after the other.
+    order = torch.argsort(residue, stable=True)
+    back = torch.empty_like(order)
+    back[order] = torch.arange(len(order))
+    k, residue, row = k[order], residue[order], back[row]
+    pieces = torch.arange(g)
+    nz = across.shape[1]
+    power = torch.ones(len(lines), dtype=torch.float64)
+    if weights is not None:
+        power = weights.abs().to(torch.float64) ** 2
+    # Rows that read the same partitions share the matrix of the normal.
+    kinds: dict = {}
+    kind = []
+    matrices = []
+    for j in range(len(k)):
+        of = (row == j).nonzero()[:, 0]
+        of = of[torch.argsort(partition[of], stable=True)]
+        key = tuple(partition[of].tolist()), tuple(power[of].tolist())
+        if key not in kinds:
+            kinds[key] = len(kinds)
+            E = across[partition[of]]
+            matrices.append(E.mH @ (power[of, None] * E))
+        kind.append(kinds[key])
+    along = torch.stack(matrices) if matrices else across.new_zeros((1, nz, nz))
+    along[along.abs() <= 1e-9 * along.abs().max()] = 0
+    group, member = _coupled(along)
+    by_row = torch.argsort(row, stable=True)
+    first = torch.zeros(len(k) + 1, dtype=torch.int64)
+    first[1:] = torch.bincount(row, minlength=len(k)).cumsum(0)
+    near = torch.arange(ny // g) - ny // 2
+    return {
+        "fold": _phases(residues, pieces, g).to(torch.complex64),
+        "small": (_phases(k, near, ny) / math.sqrt(ny)).to(torch.complex64),
+        **{
+            name: v.to(torch.int32)
+            for name, v in (
+                *(("residue", residue), ("row", row), ("partition", partition)),
+                *(("kind", torch.tensor(kind)), ("first", first), ("line", by_row)),
+                ("place", torch.argsort(member)),
+            )
+        },
+        "along": _sparse(along.reshape(-1, nz)),
+        "group": group,
+        "member": member,
+        "g": g,
+    }
+
+
+def _made_in_tiles(maps) -> tuple:
+    """For maps kept as k-space kernels: the kernels taken to the partitions
+    ``(coils, z, my, mx)``, still small, the transforms onto x and y and the
+    scale (``Read`` of runtime/rigid.h)."""
+    if not isinstance(maps, KernelMaps):
+        return None, None, None, None
+    kernels, across = maps.kernels, []
+    for axis, n in enumerate(maps.shape[1:], 1):
+        wide = max(n, round(maps.oversampling * n))
+        m = min(kernels.shape[axis], wide)
+        kernels = _resize_centre(kernels, axis, m)
+        given = m, n, torch.complex64, maps.device, maps.oversampling
+        across.append(_synthesis(*given))
+    coils, _, my, mx = kernels.shape
+    onto_z, onto_y, onto_x = across
+    kernels = (onto_z @ kernels.reshape(coils, -1, my * mx)).reshape(coils, -1, my, mx)
+    return kernels.contiguous(), onto_x.T.contiguous(), onto_y, maps.scale
+
+
+class _ShotLines(LinearOperator):
+    """``([coefficients,] z, y, x)`` to every shot's lines ``(coils, lines, x)``,
+    each shot reading the image in its own pose.  Along ``x`` the lines are still
+    positions: a transform along it follows.
+
+    A shot holds one posed volume; the coils are read from it a tile of ``x`` at a
+    time, so there are no coil images."""
+
+    _native = True
+    _into = True
+    toeplitz = True  # A^H A in a product is ``N``: no lines
+
+    def __init__(self, maps, shots, across, grid, basis, weights, still) -> None:
+        self.maps, self.shots, self.across = maps, shots, across
+        self.kernels = _made_in_tiles(maps)
+        self.grid, self.basis, self.weights = grid, basis, weights
+        self.still = still  # the phase that moves with the object, out of the maps
+        self.count = sum(s["row"].numel() for s in shots)
+        lead = () if basis is None else (basis.shape[1],)
+        self.ishape = (*lead, *grid)
+        self.oshape = (maps.shape[0], self.count, grid[-1])
+        self.adjoint = self.normal = False
+        self.phase = still
+
+    def _posed(self, passes: torch.Tensor, phase) -> _ShotLines:
+        """The same lines in other poses, sharing everything else."""
+        new = object.__new__(_ShotLines)
+        new.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        new._passes = constant(passes).tolist()
+        if recorded(passes):
+            new._live = passes
+        if phase is not None:
+            new.phase = phase if self.still is None else self.still * phase
+        return new
+
+    @property
+    def _label(self) -> str:
+        moved = sum(any(any(p) for p in passes) for passes in self._passes)
+        what = "normal, " if self.normal else ""
+        return f"{what}{len(self.shots)} shots, {moved} moved, one volume at a time"
+
+    def _name(self) -> str:
+        return "ShotLines" + (".N" if self.normal else ".H" if self.adjoint else "")
+
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
+
+    def _normal(self) -> LinearOperator:
+        if self.adjoint:
+            return self._squared()
+        new = object.__new__(_ShotLines)
+        new.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in (*_DERIVED, "_live")}
+        )
+        new.normal, new.oshape = True, self.ishape
+        return new
+
+    # -- a shot ---------------------------------------------------------------------
+
+    def _mine(self, s: int, y: torch.Tensor) -> torch.Tensor:
+        """The lines of shot ``s`` among ``(coils, lines, x)``: where they lie."""
+        at = sum(t["row"].numel() for t in self.shots[:s])
+        return y.narrow(1, at, self.shots[s]["row"].numel())
+
+    def _pass(self, s: int, what: int, work, **more):
+        """The passes of shot ``s``, with its row of the basis and the phase."""
+        passes = more.pop("passes", self._passes[s])
+        basis = None if self.basis is None else self.basis[s]
+        return _move(
+            passes, self.grid, what, work, basis=basis, phase=self.phase, **more
+        )
+
+    def _room(self, t: dict, way: int) -> int:
+        """What a card's kernels hold between them: half a volume, or what one
+        coil takes at least."""
+        nz, ny, nx = self.grid
+        # Where the maps are kernels, those of a coil's partition being read.
+        maps = 0 if self.kernels[0] is None else ny + self.kernels[0].shape[2]
+        if way == NORMAL:
+            sets = t["group"][1:] - t["group"][:-1]
+            least = int(sets.max()) * (ny + t["residue"].numel() + maps) * nx
+        else:
+            least = (nz * t["residue"].numel() + maps) * nx
+        return max(least, nz * ny * nx // 2)
+
+    def _through(self, s: int, way: int, image, lines=None) -> None:
+        """The coils and the transform onto the lines of shot ``s``, or back."""
+        t = self.shots[s]
+        if lines is not None:
+            # Every coil's lines of a shot in one piece, as the kernel has them.
+            whole = lines.is_contiguous()
+            packed = lines if whole else torch.empty_like(lines).contiguous()
+        if way != SPREAD and self.still is not None:
+            image.mul_(self.still.conj())
+        w = None
+        if self.weights is not None:
+            w = self._mine(s, self.weights[None, :, None])
+        if way == SPREAD:
+            if w is not None:
+                packed = lines * w.conj()
+            elif not whole:
+                packed.copy_(lines)
+        coils, (nz, ny, nx) = self.maps.shape[0], self.grid
+        start, column, value = t["along"]
+        problem = _Read(
+            *(
+                None if self.kernels[0] is not None else _at(self.maps),
+                _at(image),
+                None if lines is None else _at(packed),
+            ),
+            *(_at(t[k]) for k in ("fold", "small", "residue", "row", "partition")),
+            _Table(*map(_at, self.across)),
+            _at(t["kind"]),
+            _Table(_at(start), _at(column), _at(value)),
+            *(_at(t[k]) for k in ("group", "member", "place", "first", "line")),
+            None,
+            *(coils, nz, ny, nx, t["row"].numel(), len(t["residue"])),
+            *(len(t["fold"]), t["g"], len(t["group"]) - 1, way, 0),
+            *map(_at, self.kernels),
+            *((0, 0) if self.kernels[0] is None else self.kernels[0].shape[2:]),
+        )
+        problem.space = room = self._room(t, way)
+        _call(image.device, read=problem, room=room)
+        if way == READ:
+            if w is not None:
+                packed.mul_(w)
+            if not whole:
+                lines.copy_(packed)
+        if way != READ and self.still is not None:
+            image.mul_(self.still)
+
+    # -- all of them ------------------------------------------------------------------
+
+    def _volume(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.empty(self.grid, dtype=torch.complex64, device=x.device)
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        if x.device != self.maps.device:
+            raise ValueError(
+                f"the input is on {x.device} but the maps are on {self.maps.device}"
+            )
+        if out is None:
+            out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
+        if self.normal or self.adjoint:
+            out.zero_()
+        volume = self._volume(x)
+        for s, t in enumerate(self.shots):
+            if not t["row"].numel():
+                continue
+            if self.adjoint:
+                self._through(s, SPREAD, volume, self._mine(s, x))
+            else:
+                self._pass(s, FORWARD, [volume], load=[x])
+                if not self.normal:
+                    self._through(s, READ, volume, self._mine(s, out))
+                    continue
+                self._through(s, NORMAL, volume)
+            self._pass(s, ADJOINT, [volume], add=[out])
+        return out
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        return _Posed.apply(x, self._live, self)
+
+    def _by_poses(self, image, lines, out=None) -> torch.Tensor:
+        """``Re <dA image, lines>`` by the numbers of every pass, ``(shots, 5, 3)``;
+        ``A^H lines`` is added to ``out``.  Two volumes at a time: a pass is
+        unitary, so the way back meets again what the way there had."""
+        found = torch.zeros(len(self.shots), 5, 3, dtype=torch.float64)
+        moved, back = self._volume(image), self._volume(image)
+        for s, t in enumerate(self.shots):
+            if t["row"].numel():
+                self._through(s, SPREAD, back, self._mine(s, lines))
+                self._pass(s, FORWARD, [moved], load=[image])
+                more = {} if out is None else {"add": [None, out]}
+                got = self._pass(s, GRADIENT, [moved, back], **more)
+                found[s] = torch.tensor(got)
+        return found
+
+    def _along_poses(self, x, dx, rates) -> torch.Tensor:
+        """``A dx + dA x``, or for the adjoint ``A^H dx + dA^H x``."""
+        out = torch.zeros(self.oshape, dtype=torch.complex64, device=x.device)
+        a, b = self._volume(x), self._volume(x)
+        for s, t in enumerate(self.shots):
+            if not t["row"].numel():
+                continue
+            if self.adjoint:
+                self._through(s, SPREAD, a, self._mine(s, x))
+                b.zero_()
+                if dx is not None:
+                    self._through(s, SPREAD, b, self._mine(s, dx))
+                turned = _backwards(self._passes[s]), _backwards(rates[s])
+                self._pass(s, TANGENT, [a, b], passes=turned[0], rates=turned[1])
+                self._pass(s, ADJOINT, [b], passes=[[0.0] * 3] * 5, add=[out])
+            else:
+                if dx is None:
+                    b.zero_()
+                self._pass(s, TANGENT, [a, b], load=[x, dx], rates=rates[s])
+                self._through(s, READ, b, self._mine(s, out))
+        return out
+
+
+class _Posed(torch.autograd.Function):
+    """Lines of posed images, differentiable in the image and in the poses.  It
+    keeps its input and no volume of a shot."""
+
+    @staticmethod
+    def forward(ctx, x, live, op):
+        ctx.op, ctx.device = op, live.device
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
+        return op._apply_native(x.resolve_conj().contiguous())
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        if g is None:
+            return None, None, None
+        op, (x,) = ctx.op, ctx.saved_tensors
+        x, g = (t.resolve_conj().contiguous() for t in (x, g))
+        # Of y = A^H v: Re <dA^H v, g> = Re <dA g, v>, and the gradient of v is A g.
+        if op.adjoint:
+            out = op._turned()._apply_native(g)
+            return out, op._by_poses(g, x).to(ctx.device), None
+        out = torch.zeros(op.ishape, dtype=torch.complex64, device=x.device)
+        found = op._by_poses(x, g, out)
+        return out, found.to(ctx.device), None
+
+    @staticmethod
+    def jvp(ctx, dx, dlive, _):
+        op, (x,) = ctx.op, ctx.saved_tensors
+        given = [None if t is None else t.resolve_conj().contiguous() for t in (x, dx)]
+        zero = torch.zeros(len(op.shots), 5, 3)
+        return op._along_poses(*given, (zero if dlive is None else dlive).tolist())
+
+
+# --- the encoding -----------------------------------------------------------------
+
+
+class ShotSense:
+    r"""SENSE of a segmented 3-D scan whose every shot has a pose of its own.
+
+    ``ShotSense(maps, masks, voxel_size).posed(rotations, shifts)`` is a
+    :class:`LinearOperator` from the image to the samples.  What does not depend
+    on the poses is shared by all operators made from one ``ShotSense``.
+
+    With ``coil_frame="scanner"``, coils that stay where they are, shot ``s``
+    reads ``M_s F S T_s x``: the object is posed (:class:`RigidTransform`), then
+    seen by the coils.  With ``"object"`` the coils move with the object, and the
+    samples are those of ``S x`` at turned positions of k-space, a NUFFT.  That is
+    an approximation for coils that stay.
+
+    ``A.N`` holds one posed volume, however many shots and coils there are, and
+    never forms the samples (scanner's frame).  ``A`` is differentiable in
+    ``rotations`` and ``shifts``, and ``joint`` has them as unknowns.
+
+    Parameters
+    ----------
+    maps : ``(coils, z, y, x)``
+        Or k-space kernels, see ``kernels``.
+    masks : boolean ``(shots, z, y)``, optional
+        The phase encodes of every shot; a line belongs to one of them at most.
+        Samples are then ``(coils, z, y, x)``, zero where nothing was acquired.
+    voxel_size : ``(z, y, x)``
+        In the unit of the shifts.
+    positions : integers ``(shots, lines, 2)``, optional
+        Instead of ``masks``: partition and phase encode of every line, ``-1`` for
+        padding.  Samples are ``(coils, shots, lines, x)``: nothing the size of
+        the grid is held for them, and lines may repeat.
+    basis : ``(coefficients, shots)``, optional
+        A temporal basis over the shots, laid out as in :func:`Sense`: the image
+        is ``(coefficients, z, y, x)`` and shot ``s`` sees
+        ``sum_k basis[k, s] x[k]``.
+    slice_phase : complex ``(z, partitions)``, optional
+        What a partition's line reads across ``z``, in place of the Fourier
+        transform.  For simultaneous slices: the phases of the slices that are
+        excited together and zero elsewhere, a column for every set of slices and
+        step of the shift between them.  With ``positions``, or ``masks`` of
+        ``(shots, partitions, y)``.
+    weights : ``(shots, lines)``, optional
+        A factor for every line, with ``positions``.
+    moving_phase : ``(z, y, x)``, optional
+        An image whose phase was put into the maps but moves with the object.
+    coil_frame : ``"scanner"`` or ``"object"``
+    kernels : bool, int or a size per axis
+        As in :func:`Sense`.  ``True``: ``maps`` are k-space kernels ``(coils,
+        *size)``, as NLINV has them, for an image of ``image_shape``.  A number,
+        such as 24: kernels of that size are made from the maps.  A
+        :class:`CoilKernels` goes in as it is.  The maps are then made where they
+        are used, a tile at a time, and are never in memory.
+    """
+
+    def __init__(
+        self,
+        maps: torch.Tensor,
+        masks: torch.Tensor | None = None,
+        voxel_size: Sequence[float] = (1.0, 1.0, 1.0),
+        *,
+        positions: torch.Tensor | None = None,
+        basis: torch.Tensor | None = None,
+        slice_phase: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        moving_phase: torch.Tensor | None = None,
+        coil_frame: str = "scanner",
+        kernels: bool | int | Sequence[int] = False,
+        image_shape: Sequence[int] | None = None,
+    ) -> None:
+        if coil_frame not in ("scanner", "object"):
+            raise ValueError(f"coils move with the scanner or object, not {coil_frame}")
+        if kernels is not False or isinstance(maps, CoilKernels):
+            maps = read_maps(maps, kernels, image_shape)
+        if isinstance(maps, KernelMaps) and coil_frame == "scanner":
+            if not _takes_kernels(maps.device.type):
+                raise RuntimeError(
+                    "the mrlang module for rigid motion is older than coil maps as "
+                    "kernels: run tools/build_modules.py --only rigid"
+                )
+        if maps.dim() != 4:
+            raise ValueError(f"maps are (coils, z, y, x), not {tuple(maps.shape)}")
+        if (masks is None) == (positions is None):
+            raise ValueError("give the lines as masks or as positions")
+        if getattr(maps, "requires_grad", False):
+            raise NotImplementedError("the maps of a posed encoding are constants")
+        device = maps.device
+        if not isinstance(maps, KernelMaps):
+            maps = maps.resolve_conj().to(torch.complex64).contiguous()
+        self.maps = maps
+        self.grid = nz, ny, nx = tuple(int(n) for n in maps.shape[1:])
+        self.voxel_size = tuple(float(v) for v in voxel_size)
+        self.coil_frame = coil_frame
+        if slice_phase is None:
+            k = torch.arange(nz) - nz // 2
+            across = _phases(k, k, nz) / math.sqrt(nz)
+        else:
+            across = slice_phase.to("cpu", torch.complex128).resolve_conj().mT
+            if across.dim() != 2 or across.shape[1] != nz:
+                raise ValueError(
+                    f"phases over {nz} slices are ({nz}, partitions), "
+                    f"not {tuple(slice_phase.shape)}"
+                )
+        self.partitions = len(across)
+        if masks is not None:
+            masks = masks.to("cpu", torch.bool)
+            if tuple(masks.shape[1:]) != (self.partitions, ny):
+                raise ValueError(
+                    f"masks are (shots, {self.partitions}, {ny}), "
+                    f"not {tuple(masks.shape)}"
+                )
+            if int(masks.sum(0).max()) > 1:
+                raise ValueError(
+                    "a line belongs to more than one shot: give positions, "
+                    "which keep every shot's samples apart"
+                )
+            if weights is not None:
+                raise ValueError("weights go with positions, a number a line")
+            self.shape = None
+            shots = [m.nonzero() for m in masks]
+        else:
+            positions = torch.as_tensor(positions).to("cpu", torch.int64)
+            if positions.dim() != 3 or positions.shape[-1] != 2:
+                raise ValueError(
+                    f"positions are (shots, lines, 2), not {tuple(positions.shape)}"
+                )
+            self.shape = tuple(positions.shape[:2])
+            valid = (positions != -1).any(-1)
+            limit = torch.tensor([self.partitions, ny])
+            if ((positions < 0) | (positions >= limit))[valid].any():
+                raise ValueError(f"a line lies outside {tuple(limit.tolist())}")
+            shots = [p[v] for p, v in zip(positions, valid, strict=True)]
+            if weights is not None:
+                if tuple(weights.shape) != self.shape:
+                    raise ValueError(f"weights are {self.shape}, a number a line")
+                weights = weights.to("cpu", torch.complex64)[valid]
+            self._valid = valid
+        self.shots = len(shots)
+        if basis is not None:
+            if basis.dim() != 2 or basis.shape[1] != self.shots:
+                raise ValueError(
+                    f"a basis is (coefficients, {self.shots} shots), "
+                    f"not {tuple(basis.shape)}"
+                )
+            basis = basis.to(device, torch.complex64).resolve_conj()
+        phase = None
+        if moving_phase is not None:
+            if coil_frame == "object":
+                raise ValueError("a phase moves with the coils in the object's frame")
+            phase = moving_phase.to(device, torch.complex64).reshape(self.grid)
+            phase = torch.where(phase.abs() > 0, phase.sgn(), torch.ones_like(phase))
+        self._lines = torch.cat(shots)
+        self._owner = torch.repeat_interleave(torch.tensor([len(p) for p in shots]))
+        self._basis, self._weights = basis, weights
+        if coil_frame == "object":
+            if slice_phase is not None or basis is not None:
+                raise NotImplementedError(
+                    "coils that move with the object go with a 3-D transform "
+                    "and no basis"
+                )
+            return
+        parts = [None] * self.shots if weights is None else None
+        parts = parts or weights.split([len(p) for p in shots])
+        tables = [
+            {
+                k: (
+                    tuple(t.to(device) for t in v)
+                    if isinstance(v, tuple)
+                    else (
+                        v.to(device)
+                        if isinstance(v, torch.Tensor) and k != "group"
+                        else v
+                    )
+                )
+                for k, v in _shot_tables(p, across, ny, w).items()
+            }
+            for p, w in zip(shots, parts, strict=True)
+        ]
+        self._still = _ShotLines(
+            self.maps,
+            tables,
+            tuple(t.to(device) for t in _sparse(across)),
+            self.grid,
+            None if basis is None else basis.T.contiguous(),
+            None if weights is None else weights.to(device),
+            phase,
+        )
+
+    @property
+    def ishape(self) -> tuple[int, ...]:
+        lead = () if self._basis is None else (self._basis.shape[0],)
+        return (*lead, *self.grid)
+
+    def posed(self, rotations=None, shifts=None, phase=None) -> LinearOperator:
+        """The encoding with these poses.
+
+        ``rotations`` ``(shots, 3, 3)`` act on ``(x, y, z)`` column vectors about
+        the centre of the grid, ``shifts`` ``(shots, 3)`` are ``(x, y, z)``; None is
+        rest.  ``phase`` ``(z, y, x)`` multiplies the image before it is posed.
+        """
+        turn, move = _poses(self.shots, rotations, shifts)
+        device = self.maps.device
+        if phase is not None:
+            phase = phase.to(device, torch.complex64).resolve_conj()
+            phase = phase.expand(self.grid).contiguous()
+        if self.coil_frame == "object":
+            A = self._turned_samples(turn, move)
+            if phase is not None:
+                from ._linop import Diagonal
+
+                A = A @ Diagonal(phase, self.grid)
+            return self._place() @ A
+        passes = shear_passes(turn, move, self.grid, self.voxel_size)
+        return self._from_lines() @ self._still._posed(passes, phase)
+
+    def _from_lines(self) -> LinearOperator:
+        """Lines still positions along ``x`` to the samples."""
+        shape = self.maps.shape[0], len(self._lines), self.grid[-1]
+        return self._place() @ FFT(shape, -1)
+
+    def _place(self) -> LinearOperator:
+        """From the lines, one after the other, to the samples as they are given."""
+        coils, nx, device = self.maps.shape[0], self.grid[-1], self.maps.device
+        if self.shape is None:
+            grid = (coils, self.partitions, *self.grid[1:])
+            return Sampled(self._lines.to(device), grid, ndim=3).H
+        at = self._valid.nonzero().to(device)
+        return Sampled(at, (coils, *self.shape, nx), ndim=3).H
+
+    def _turned_samples(self, turn, move) -> LinearOperator:
+        """bartorch's ``rigid_encoding``: ``exp(-2 pi i k . d) F[S x](R^T k)``."""
+        from ._encodings import Sense
+
+        nz, ny, nx = self.grid
+        partition, y = self._lines.unbind(-1)
+        k = torch.stack(
+            [
+                (torch.arange(nx) - nx // 2).expand(len(y), nx),
+                (y - ny // 2)[:, None].expand(-1, nx),
+                (partition - nz // 2)[:, None].expand(-1, nx),
+            ],
+            -1,
+        )
+        extent = torch.tensor(
+            [n * v for n, v in zip(self.grid, self.voxel_size, strict=True)][::-1],
+            dtype=torch.float64,
+        )
+        k = k / extent
+        owner, device = self._owner, self.maps.device
+        traj = torch.einsum("lji,lsj->lsi", turn[owner], k) * extent
+        turns = (k * move[owner][:, None]).sum(-1)
+        weights = torch.polar(torch.ones_like(turns), -2 * math.pi * turns)
+        if self._weights is not None:
+            weights = weights * self._weights[:, None]
+        traj, weights = traj.float().to(device), weights.to(torch.complex64).to(device)
+        maps = self.maps
+        if isinstance(maps, KernelMaps):
+            maps = coils_of(maps, self.grid)
+        return Sense(maps, traj=traj, weights=weights, stack=False)
+
+    def joint(self, rotations=None, shifts=None, unit=None) -> JointPoses:
+        """The encoding with image and poses as unknowns: :class:`JointPoses`."""
+        return JointPoses(self, rotations, shifts, unit)
+
+    def __repr__(self) -> str:
+        return (
+            f"ShotSense({self.shots} shots, {len(self._lines)} lines, "
+            f"{self.maps.shape[0]} coils in the {self.coil_frame}'s frame, {self.grid})"
+        )
+
+
+def _turning(w: torch.Tensor) -> torch.Tensor:
+    """``exp([w]_x)`` of ``(..., 3)`` vectors."""
+    x, y, z = w.unbind(-1)
+    o = torch.zeros_like(x)
+    rows = ((o, -z, y), (z, o, -x), (-y, x, o))
+    return torch.linalg.matrix_exp(
+        torch.stack([torch.stack(row, -1) for row in rows], -2)
+    )
+
+
+class JointPoses(NonlinearOperator):
+    """Samples of an image and of the poses it is seen in, both unknown.
+
+    The unknowns are one vector: the image, then six real numbers for every shot
+    but the first, whose pose the image is in: a turn ``w`` and a shift ``e``, for
+    ``R exp([w]_x)`` and ``d + e`` about the poses this was made with.  ``join`` and
+    ``split`` go between the vector and its parts.  They are in units of ``unit``
+    ``(radians, length)``: by default the turn and the shift that move the edge of
+    the grid by a voxel, so that steps in the image and in the poses compare.
+
+    ``mr.gauss_newton(E.joint(), y, x0)`` fits both.
+    """
+
+    def __init__(self, encoding: ShotSense, rotations, shifts, unit) -> None:
+        self.encoding = encoding
+        self.rotations, self.shifts = _poses(encoding.shots, rotations, shifts)
+        if unit is None:
+            length = min(encoding.voxel_size)
+            far = max(
+                n * v for n, v in zip(encoding.grid, encoding.voxel_size, strict=True)
+            )
+            unit = (2 * length / far, length)
+        self.unit = tuple(float(u) for u in unit)
+        self.size = math.prod(encoding.ishape)
+        self.ishape = (self.size + 6 * (encoding.shots - 1),)
+        self.oshape = encoding.posed(self.rotations, self.shifts).oshape
+
+    def join(self, image: torch.Tensor, steps=None) -> torch.Tensor:
+        """The vector of an image and of steps ``(shots - 1, 6)``, zero by default."""
+        x = torch.zeros(self.ishape, dtype=torch.complex64, device=image.device)
+        x[: self.size] = image.reshape(-1)
+        if steps is not None:
+            x[self.size :] = torch.as_tensor(steps).reshape(-1).to(x)
+        return x
+
+    def split(self, x: torch.Tensor):
+        """The image, the rotations and the shifts of a vector of unknowns."""
+        steps = x[self.size :].real.to("cpu", torch.float64)
+        return (x[: self.size].reshape(self.encoding.ishape), *self._poses(steps))
+
+    def _poses(self, steps: torch.Tensor):
+        steps = steps.reshape(-1, 6)
+        steps = torch.cat([steps.new_zeros((1, 6)), steps])
+        turn = self.rotations @ _turning(steps[:, :3] * self.unit[0])
+        return turn, self.shifts + steps[:, 3:] * self.unit[1]
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        image, *poses = self.split(x.detach())
+        return self.encoding.posed(*poses)(image)
+
+    def linearize(self, x: torch.Tensor) -> LinearOperator:
+        return self._evaluate_and_linearize(x)[1]
+
+    def _evaluate_and_linearize(self, x: torch.Tensor):
+        x = x.detach()
+        image, *poses = self.split(x)
+        if self.encoding.coil_frame == "scanner":
+            return self._by_passes(image, poses, x[self.size :].real)
+        A = self.encoding.posed(*poses)
+        at, size, encoding = x[self.size :].real, self.size, self.encoding
+        both = self._poses
+
+        def seen(image, steps):
+            return encoding.posed(*both(steps.to("cpu", torch.float64)))(image)
+
+        def forward(d):
+            dimage = d[:size].reshape(image.shape).contiguous()
+            tangents = dimage, d[size:].real.contiguous()
+            return _jvp(seen, (image, at), tangents)
+
+        def adjoint(y):
+            given = [t.detach().requires_grad_() for t in (image, at)]
+            with torch.enable_grad():
+                out = seen(*given)
+                back = torch.autograd.grad(out, given, y)
+            return torch.cat([back[0].reshape(-1), back[1].to(torch.complex64)])
+
+        return A(image), self._jacobian(forward, adjoint, self.oshape)
+
+    def _by_passes(self, image: torch.Tensor, poses, steps: torch.Tensor):
+        """The derivative by the lines alone, in front of the transform along
+        them, which cancels in ``J.N``."""
+        encoding, size = self.encoding, self.size
+        steps = steps.to("cpu", torch.float64)
+
+        def passes(steps):
+            given = self._poses(steps)
+            return shear_passes(*given, encoding.grid, encoding.voxel_size)
+
+        # Every shot's numbers by its own six: (shots - 1, 5, 3, 6).
+        by = []
+        for i in range(6):
+            one = torch.zeros(encoding.shots - 1, 6, dtype=torch.float64)
+            one[:, i] = 1
+            by.append(_jvp(passes, (steps,), (one.reshape(-1),))[1:])
+        by = torch.stack(by, -1)
+        lines = encoding._still._posed(passes(steps), None)
+        still = torch.zeros(1, 5, 3, dtype=torch.float64)
+
+        def forward(d):
+            dimage = d[:size].reshape(image.shape).contiguous()
+            rates = d[size:].real.to("cpu", torch.float64).reshape(-1, 1, 1, 6)
+            rates = torch.cat([still, (by * rates).sum(-1)])
+            return lines._along_poses(image, dimage, rates.tolist())
+
+        def adjoint(y):
+            out = torch.zeros(self.ishape, dtype=torch.complex64, device=y.device)
+            y = y.contiguous()
+            found = lines._by_poses(image, y, out[:size].view(image.shape))
+            found = (by * found[1:, ..., None]).sum((1, 2))
+            out[size:] = found.reshape(-1).to(out)
+            return out
+
+        J = self._jacobian(forward, adjoint, lines.oshape)
+        rest = encoding._from_lines()
+        return (rest @ lines)(image), rest @ J
+
+    def _jacobian(self, forward, adjoint, oshape) -> LinearOperator:
+        name = "Jacobian of image and poses"
+        return TorchOp(forward, self.ishape, oshape, adjoint=adjoint, name=name)
+
+    def __repr__(self) -> str:
+        return f"JointPoses({self.encoding!r})"
+
+
+def _jvp(function, at, tangents):
+    import torch.autograd.forward_ad as fwAD
+
+    # An operator's kernels run where PyTorch has both modes switched off.
+    with torch.enable_grad(), fwAD._set_fwd_grad_enabled(True), fwAD.dual_level():
+        out = function(
+            *(fwAD.make_dual(a, t) for a, t in zip(at, tangents, strict=True))
+        )
+        return fwAD.unpack_dual(out).tangent

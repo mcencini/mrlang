@@ -218,7 +218,12 @@ def remember(op, kind: str, parts: list):
     (``C^H C`` as one array, a Toeplitz function), which no longer knows them."""
     ops = [t for _, t in parts] if kind == "sum" else parts
     if any(live(p) for p in ops) and not any(p.__dict__ is op.__dict__ for p in ops):
-        op._written = kind, parts
+        # Simplified, it may be what one of the parts keeps (its normal operator),
+        # which must not lead back to them: a description of its own.
+        new = object.__new__(type(op))
+        new.__dict__.update({k: v for k, v in op.__dict__.items() if k != "_pair"})
+        new._written = kind, parts
+        return new
     return op
 
 
@@ -230,7 +235,7 @@ def remember_adjoint(adjoint, op):
             parts = [(complex(a).conjugate(), t.H) for a, t in parts]
         else:
             parts = [t.H for t in reversed(parts)]
-        remember(adjoint, kind, parts)
+        adjoint = remember(adjoint, kind, parts)
     return adjoint
 
 

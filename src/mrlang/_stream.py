@@ -62,8 +62,10 @@ HEADROOM = 0.2  # the share of free memory that is never planned for
 #: two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
-#: On the CPU, maps kept as k-space kernels are all made, once, up to this many
-#: bytes: what a cache holds.
+#: Maps kept as k-space kernels are all made, once, up to this many bytes: what
+#: a cache holds.  Beyond it a coil at a time, which takes a card little longer
+#: (A40, 32 coils of 128^3, rank 4: 150 ms against 146 a normal product, and
+#: 512 MiB of maps less).
 _ALL_MADE = 32 << 20
 #: What an operator is taken to need beside its input and output, in arrays of
 #: a solver: the Toeplitz pairs work in one, with a coil map's slots or the
@@ -643,7 +645,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     # Maps a slab inflates from k-space kernels (CoilKernels).
     made = {}
     bases = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
-    gridding = any(hasattr(f, "traj") for f in bases)
+    # Along a trajectory, or places of the grid: all threads work on one coil.
+    gridding = any(hasattr(f, "traj") or hasattr(f, "_on_grid") for f in bases)
     for f in bases:
         made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
     made_later = sum(made.values())
@@ -668,8 +671,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # rank 4, 6 coils as kernels, 8 GB free: 106 ms once, 150 mostly).
         by_hand = s.budget is not None and s.budget <= int(free * (1.0 - s.headroom))
         freed = 0 if by_hand else gc.collect()
-        if device.type == "cuda" and not by_hand:
-            # And the scratch volumes the line kernels keep between calls.
+        if device.type in ("cpu", "cuda") and not by_hand:
+            # And the scratch volumes the kernels keep between calls.
             from . import _runtime
 
             freed += _runtime.release_scratch(device)
@@ -678,9 +681,9 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             budget = _allowed(free, s)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
-    elif walks and made_later * split.count > _ALL_MADE and device.type == "cpu":
+    elif walks and made_later * split.count > _ALL_MADE:
         # Making a map takes a write of a volume, little beside its transforms,
-        # and a line kernel has all threads at work on one coil.
+        # and a line kernel has all threads, or the card, at work on one coil.
         slab, why = 1, "coil maps made from their kernels a coil at a time"
     elif walks:
         # bartorch's pair kernels take every coil in one call for the same
@@ -700,7 +703,9 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
         # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).  On a CPU it is
         # as fast (4 cores, 16 coils of 96^3 along a trajectory, rank 4:
-        # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time).
+        # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time;
+        # samples on the grid, 160^3, 6 coils, rank 4: 0.77 s and 1614 MiB in
+        # slabs of 4, 1.0 s and 569 MiB).
         slab = max(1, SLAB_TARGET // per)
         if device.type != "cuda" and not gridding:
             # A compiled kernel gives every thread a coil of its own; gridding
@@ -806,7 +811,7 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
     if device.type == "cuda" and not split.zero_filled:
         return _inside(split, device)
     if not split.zero_filled:
-        return False
+        return device.type == "cpu" and _in_lines(split, device)
     if device.type == "cuda":
         return _runtime.lines() is not None
     if device.type != "cpu" or _runtime.cpu_lines() is None:
@@ -816,6 +821,27 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
         op = _product(split.core)
         split.cache["panels"] = _runtime.line_kernel(op, device)
     return split.cache["panels"]
+
+
+def _in_lines(split: Split, device: torch.device) -> bool:
+    """Whether a volume at its own size goes through the CPU's line kernel,
+    which puts all threads to work on one coil (160^3, rank 4, 6 coils as
+    kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s and 431 MiB a
+    coil at a time)."""
+    if ("lines", device) not in split.cache:
+        from ._apply import _step
+
+        plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+        volume = any(len(getattr(f, "axes", ())) > 2 for f in plain)
+        step = None
+        if split.summed and volume and not any(map(_is_native, plain)):
+            step = _step(_product(split.core), device, torch.complex64)
+        split.cache["lines", device] = getattr(step and step.fn, "fused", False)
+    return split.cache["lines", device]
+
+
+def _is_native(f: LinearOperator) -> bool:
+    return getattr(f, "_native", False)
 
 
 def _inside(split: Split, device: torch.device) -> bool:

@@ -72,12 +72,17 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
 
 
 def host_units(work: pathlib.Path) -> list[pathlib.Path]:
-    """What the CPU library holds: the zero-filled forms, and those of flat
-    images, which a thread takes whole (lines.cuh, `planes_apart`)."""
+    """What the CPU library holds: the zero-filled forms, those of flat
+    images, which a thread takes whole (lines.cuh, `planes_apart`), and those
+    at the image's own size that callbacks_cuda.so has as well: all threads at
+    work on one coil's volumes (samples on the grid, 160^3, rank 4, 6 coils as
+    kernels, 4 cores: 0.63 s and 431 MiB, where the plain kernel with a coil a
+    thread took 1.23 s and 1474 MiB)."""
     units = []
     for unit in emitted(work):
         corner = "{corner}" in unit.with_suffix(".mlir").read_text()
-        if corner or "flat = same" in unit.read_text():
+        text = unit.read_text()
+        if corner or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)
         else:
             unit.unlink()

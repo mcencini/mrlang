@@ -23,6 +23,16 @@ def run(body: str, args: str, *flags: str):
 
 
 CASES = {
+    "fold with a table of floats": (
+        "%t: tensor<2x8x1xf32>, %f: tensor<16x1xi32>, %p: tensor<16xcomplex<f32>>",
+        f"""  %F = mri.fold %t, %f, %p {{axis = 0}} : tensor<2x8x1xf32>, tensor<16x1xi32>, tensor<16xcomplex<f32>> as {LIN(IMG, "tensor<8x16xcomplex<f32>>")}""",
+        "the tables hold 32-bit integers",
+    ),
+    "fold past the last axis": (
+        "%t: tensor<2x8x1xi32>, %f: tensor<16x1xi32>, %p: tensor<16xcomplex<f32>>",
+        f"""  %F = mri.fold %t, %f, %p {{axis = 2}} : tensor<2x8x1xi32>, tensor<16x1xi32>, tensor<16xcomplex<f32>> as {LIN(IMG, "tensor<8x16xcomplex<f32>>")}""",
+        "axis 2 is out of range",
+    ),
     "compose with mismatched shapes": (
         f"%w: {KSP}, %v: tensor<4x16x8xcomplex<f32>>",
         f"""  %C = mri.multiply %w : {KSP} as {LIN(IMG, KSP)}

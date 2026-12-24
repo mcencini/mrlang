@@ -1,0 +1,100 @@
+# A pose per shot
+
+```python
+E = mr.ShotSense(maps, masks, voxel_size)       # masks (shots, z, y)
+A = E.posed(rotations, shifts)                  # samples = A(image)
+image = mr.cg(A.N, A.H(samples), lam=1e-3)
+
+F = E.joint()                                   # the poses are unknown as well
+x = mr.gauss_newton(F, samples, F.join(image))
+image, rotations, shifts = F.split(x)
+```
+
+Shot `s` of a segmented 3-D scan reads `M_s F S T_s x`: the head is moved (`T_s`), seen
+by coils that stay (`S`), and transformed onto that shot's lines. `mr.RigidTransform` is
+`T_s` alone. From bartorch: `linop/_rigid.py`, `linop/_shot_sense.py`, `tools/_motion/`
+and `src/csrc/ops/rows.cu`.
+
+## The transform
+
+A rotation is five shears, along x, y, z, y, x. A shear moves every line along one axis by
+its own distance, which is a transform of the line, a phase and the transform back, so
+nothing is interpolated: `T.H` is exactly the inverse and `T.N` the identity. The shift
+goes into the last shear along each axis. A half turn has no such shears and is refused.
+
+## One volume, however many shots and coils
+
+- **No image per coil.** A tile of x is multiplied by a coil's map, taken to the shot's
+  lines, and brought back before the next coil. A transform along y onto 27 of 432 lines is
+  a small matrix; folding the line first (rows that are equal modulo `g` read a line of
+  `432 / g` numbers) makes it `g` times smaller.
+- **No samples in the normal operator.** `A.N` goes from lines to lines: the transform along
+  x cancels, and along z only partitions that the sampling couples are worked on together.
+- **Shears together.** On the CPU neighbouring shears along y and z run on one tile in one
+  trip through memory.
+
+What a line reads across z is a sparse matrix, so simultaneous slices (`slice_phase`) are
+the same code. A basis over the shots, weights a line, the priors and the solvers go with
+it.
+
+## Coil maps as kernels
+
+`kernels=True` takes the k-space kernels that NLINV computes, `kernels=24` makes them from
+maps, as in `mr.Sense`; full maps never exist. On the CPU a tile's map is made in the
+processor's cache each time a coil is read; positions `w` and `-w` share their sums, a
+quarter of the products of the plain matrix. On a card the maps of a few coils and
+partitions are made in the working room. The kernels are taken to the partitions once, which
+is small: 32 x 24 x 24 numbers a coil here.
+
+## Coils that move with the head
+
+`coil_frame="object"`: the samples are those of `S x` at turned positions of k-space with a
+phase for the shift. That is `mr.Sense` with a trajectory, and its Toeplitz normal operator.
+A basis and simultaneous slices are not supported there.
+
+## Derivatives by the poses
+
+A shear is unitary. So the way back finds the volume in front of every shear again, and the
+derivative by its three numbers is one sum there: two volumes, nothing kept a shot.
+Several sets of shears make one rotation. The derivative takes the nearest, as bartorch
+does; against finite differences of the pose itself it is off by about 1e-3 on a smooth
+image, against those of the shears by less than 1e-3 in float32.
+
+`E.joint()` has the image and, for every shot but the first, a turn and a shift as unknowns.
+The image is in the pose of the first shot. A regular lattice shared by three shots does not
+determine both: in a small simulation (5 coils, a sixth of the lines) the data were fitted
+and the poses were wrong. With three fifths of the lines, random, the image came back to
+5e-5. Check on your own sampling.
+
+## Measured
+
+32 x 432 x 496, 3 shots, Ry 4, Rz 2, partial Fourier 0.75 (col32 of pulserver-experiments),
+12 coils, a nod of 2 degrees with a drift. Cloud CPU, 4 cores, bartorch 0.0.63; time, and
+memory added at the peak (`src/tests/bench_motion.py`):
+
+| | normal | encoding | adjoint |
+|---|---|---|---|
+| bartorch | 2566 ms, 1974 MiB | 1333 ms, 1347 MiB | 1558 ms, 1974 MiB |
+| mrlang | 597 ms, 104 MiB | 532 ms, 686 MiB | 580 ms, 163 MiB |
+| bartorch, coils move | 2899 ms, 332 MiB | 1448 ms, 1314 MiB | 1902 ms, 339 MiB |
+| mrlang, coils move | 1141 ms, 52 MiB | 938 ms, 1108 MiB | 1609 ms, 227 MiB |
+
+The encoding's memory is mostly the full grid of samples it returns (628 MiB); with
+`positions` the samples are the acquired lines only. The answers differ by at most 5e-7 with
+coils that stay. With coils that move they differ by 1e-6, and the normal operator by 8e-4:
+it is a Toeplitz one, whose NUFFT has a tolerance of 1e-3.
+
+The coil maps themselves are not in these numbers: 628 MiB. As kernels of 24 they are
+1.3 MiB, and it is faster, as the maps need not be fetched from memory: in two alternating
+runs a normal operator took 485 and 418 ms against 890 and 609 with full maps, with the same
+104 MiB added. Against the maps those kernels stand for the answers differ by 4e-7 (4 coils).
+Kernels of 24 are not these simulated maps, which do not fade at the edges of the grid: 16 %
+off. Kernels from NLINV have no such step.
+
+On a card nothing is timed yet. The kernels (`runtime/cuda/rigid.cu`) hold half a volume
+beside the posed one, or what a single coil needs; `test_rigid_on_host.py` runs them on the
+CPU.
+
+## Not done
+
+- Poses from navigators.

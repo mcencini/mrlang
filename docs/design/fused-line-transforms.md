@@ -177,15 +177,21 @@ the plane's function), so it waits for a measurement that asks for it.
 
 ## Lengths
 
-The transform takes any length `m 2^k` with `m` odd and at most 25 and
-`k >= 2`: 2^k, 3 2^k, 5 2^k, 9 2^k, 15 2^k, 25 2^k and the odd numbers
-between (20, 36, 40, 60, 80, 100, 120, 160, 200, 240, 320, ...). The odd
-factor is one direct stage, `m` values at a time (`m` multiplications a
-value), in front of the radix-4 and radix-2 stages; the frequencies come out
-as `m q + r` with `q` bit-reversed. Checked on the host for 5, 9, 15 and 25.
-For a zero-filled length that is free to choose, `_runtime.line_length`
+The transform takes any even length `m 2^k` whose odd part `m` is a factor up
+to 31 or a product of two (up to 25 in one stage): 270, 310, 432, 496 and 1488
+are among them. An odd stage takes values `t` and `m - t` as their sum and
+difference and gives frequencies `r` and `m - r` out of the same two real sums
+(FFTW's `dft/generic.c`): about `m` multiply-adds a value, a quarter of the
+plain matrix. The frequencies come out as `m q + r` with `q` bit-reversed.
+Factors 3 and 5 are compiled for themselves; more would make every kernel
+larger. For a zero-filled length that is free to choose, `_runtime.line_length`
 prefers 2^k or 3 2^k when one lies within an eighth above what is needed.
-Speed of the odd stage on a card is not measured.
+
+A40, nanoseconds a point of a 2-D subspace normal, plain matrix to pairs: 336
+0.815 to 0.503, 400 0.823 to 0.575, 288 0.538 to 0.467, 512 0.276 to 0.286.
+Milliseconds of whole normals: wave 32 x 432 x 496, 32 coils, 372 to 261
+(2452 MiB both; cuFFT 639, 2556 MiB); subspace 320 x 240 x 240, 32 coils, rank
+4, 988 to 741 (7354 MiB both; cuFFT 1006, 8488 MiB).
 
 ## The transform inside, second version (23 December 2026)
 
