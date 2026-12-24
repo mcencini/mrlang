@@ -42,8 +42,8 @@ it.
 `kernels=True` takes the k-space kernels that NLINV computes, `kernels=24` makes them from
 maps, as in `mr.Sense`; full maps never exist. On the CPU a tile's map is made in the
 processor's cache each time a coil is read; positions `w` and `-w` share their sums, a
-quarter of the products of the plain matrix. On a card the maps of a few coils and
-partitions are made in the working room. The kernels are taken to the partitions once, which
+quarter of the products of the plain matrix. On a card
+they are made in registers, inside the loops that use them. The kernels are taken to the partitions once, which
 is small: 32 x 24 x 24 numbers a coil here.
 
 ## Coils that move with the head
@@ -91,9 +91,40 @@ runs a normal operator took 485 and 418 ms against 890 and 609 with full maps, w
 Kernels of 24 are not these simulated maps, which do not fade at the edges of the grid: 16 %
 off. Kernels from NLINV have no such step.
 
-On a card nothing is timed yet. The kernels (`runtime/cuda/rigid.cu`) hold half a volume
-beside the posed one, or what a single coil needs; `test_rigid_on_host.py` runs them on the
-CPU.
+## On a card
+
+The kernels are `runtime/cuda/rigid.cu`. A shear is one kernel that reads and writes the
+volume once: transform, phase and transform back are inside it. The first shear reads the
+image and the last adds to the result. The maps are read into registers, eight values along
+y at a time, and never multiplied into an image. Beside the posed volume they hold half a
+volume, or what a single coil needs. `test_rigid_on_host.py` runs them on the CPU.
+
+NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
+
+| coils | | normal | encoding | adjoint |
+|---|---|---|---|---|
+| 12 | bartorch | 32.8 ms, 249 MiB | 25.4 ms, 1495 MiB | 21.5 ms, 344 MiB |
+| 12 | mrlang | 24.0 ms, 131 MiB | 13.4 ms, 687 MiB | 18.2 ms, 210 MiB |
+| 12 | bartorch, turned about all axes | 32.9 ms, 249 MiB | 25.4 ms, 1495 MiB | 21.6 ms, 344 MiB |
+| 12 | mrlang, turned about all axes | 30.4 ms, 131 MiB | 16.6 ms, 687 MiB | 21.5 ms, 210 MiB |
+| 32 | bartorch | 51.2 ms, 366 MiB | 49.7 ms, 3976 MiB | 38.1 ms, 732 MiB |
+| 32 | mrlang | 44.6 ms, 131 MiB | 26.7 ms, 1831 MiB | 37.8 ms, 340 MiB |
+| 12 | mrlang, kernels of 24 | 38.6 ms, 131 MiB | 31.3 ms, 687 MiB | 22.0 ms, 209 MiB |
+| 32 | mrlang, kernels of 24 | 85.6 ms, 131 MiB | 76.8 ms, 1831 MiB | 49.7 ms, 340 MiB |
+| 12 | mrlang, coils move | 47.7 ms, 52 MiB | 41.8 ms, 685 MiB | 73.3 ms, 110 MiB |
+
+- A nod turns about one axis only, and mrlang leaves out the shears that do nothing.
+  bartorch does not, which is why the rows turned about all axes are there.
+- Full maps, not counted above, are 628 MiB for 12 coils and 1674 MiB for 32. Kernels of 24
+  are 1.3 and 3.4 MiB, but take longer on a card, unlike on the CPU.
+- With 8 GB free on the card times and memory are the same.
+- The answers differ from bartorch's by at most 7e-7.
+
+What made the first version twice as slow as bartorch, for whoever writes such a kernel:
+divisions of 64-bit indices and shifts in double precision in the phase; values of an odd
+factor's transform in a thread's local memory (`Odd` has them in registers); one value of a
+map at a time, so that every thread waited for each; and blocks whose threads did not share
+the rows they had read.
 
 ## Not done
 
