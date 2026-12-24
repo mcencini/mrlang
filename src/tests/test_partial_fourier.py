@@ -31,6 +31,14 @@ def _device(request):
         yield
 
 
+def bartorchs(module, *names):
+    """A module of bartorch, where it has these: older ones do not."""
+    found = pytest.importorskip(f"bartorch.{module}")
+    if missing := [name for name in names if not hasattr(found, name)]:
+        pytest.skip(f"this bartorch has no {module}.{missing[0]}")
+    return found
+
+
 def ramps(samples, n):
     taken = 0.5 * torch.sin(torch.linspace(-1.4, 1.38, samples, dtype=torch.float64))
     return taken, (torch.arange(n, dtype=torch.float64) - n // 2) / n
@@ -55,7 +63,7 @@ def test_resampling_and_its_adjoint_and_normal(n, samples, delay):
 
 @pytest.mark.parametrize("n", [32, 31])
 def test_resampling_is_bartorchs(n):
-    linop = pytest.importorskip("bartorch.linop")
+    linop = bartorchs("linop", "RampResampling")
     taken, grid = ramps(70, n)
     R = mr.RampResampling(taken, grid, n, delay=0.4)
     theirs = linop.RampResampling(taken, grid, n, delay=0.4)
@@ -76,6 +84,14 @@ def test_resampling_the_other_way_is_the_transform_at_the_samples(n):
     close(F.H(R(want)), image, 1e-4)
 
 
+def test_the_matrix_is_made_on_the_host_whatever_the_default_device():
+    taken, grid = (p.cpu() for p in ramps(48, 32))
+    want = mr.RampResampling(taken, grid, 32, delay=0.7).matrix
+    with torch.device("meta"):  # computes nothing: whatever lands there is seen
+        R = mr.RampResampling(taken, grid, 32, delay=0.7)
+    assert torch.equal(R.matrix, want)
+
+
 def test_the_real_and_the_complex_matrix_say_the_same(monkeypatch):
     from mrlang import _ramp
 
@@ -83,7 +99,7 @@ def test_the_real_and_the_complex_matrix_say_the_same(monkeypatch):
     x, y = cplx(6, 48), cplx(6, 32)
     got = []
     for size in (0, 1 << 30):
-        monkeypatch.setattr(_ramp, "REAL_FROM", size)
+        monkeypatch.setattr(_ramp, "REAL_FROM", dict.fromkeys(("cpu", "cuda"), size))
         R = mr.RampResampling(taken, grid, 32, (6, 48))
         got.append((R(x), R.H(y)))
     close(got[0][0], got[1][0])
@@ -98,7 +114,7 @@ def test_more_readouts_than_are_taken_at_a_time(monkeypatch):
     x = cplx(3, 7, 24)
     whole = R(x)
     monkeypatch.setattr(_ramp, "LINES_AT_ONCE", 4)
-    monkeypatch.setattr(_ramp, "REAL_FROM", 0)
+    monkeypatch.setattr(_ramp, "REAL_FROM", {"cpu": 0, "cuda": 0})
     close(R(x), whole, 1e-6)
 
 
@@ -165,7 +181,9 @@ def test_a_known_phase_in_any_encoding(how):
     if how == "mask":
         given = {"mask": mask}
     elif how == "traj":
+        # Tight, as the normal is compared with the two halves it stands for.
         given = {"traj": (torch.rand(40, 3) - 0.5) * torch.tensor([18.0, 16.0, 6.0])}
+        given |= {"tolerance": 1e-6, "upsampling": 2.0}
     elif how == "basis":
         given = {"mask": mask.expand(5, *mask.shape), "basis": torch.randn(2, 5)}
     elif how == "sets":
@@ -177,7 +195,7 @@ def test_a_known_phase_in_any_encoding(how):
     x, y = cplx(*A.ishape), cplx(*A.oshape)
     close(E(x), A(phase * x.real))
     close(E.H(y), (phase.conj() * A.H(y)).real + 0j)
-    close(E.N(x), E.H(E(x)), 1e-3 if how == "traj" else 1e-5)
+    close(E.N(x), E.H(E(x)), 2e-5 if how == "traj" else 1e-5)
 
 
 def test_partial_fourier_data_determine_an_image_of_known_phase():
@@ -238,7 +256,7 @@ def test_the_sweeps_of_pocs_are_the_projections():
 
 
 def test_pocs_is_bartorchs():
-    apps = pytest.importorskip("bartorch.apps")
+    apps = bartorchs("apps", "PartialFourier")  # as old as method=
     _, mask, phase = problem()
     whole = mask.expand(phase.shape) > 0
     A = mr.Sampling(mask, phase.shape) @ mr.FFT(phase.shape, axes=(0, 1, 2))
@@ -332,12 +350,13 @@ def partial(shape, axis, high, kept=0.75):
 @pytest.mark.parametrize("axis", [-2, -1])
 @pytest.mark.parametrize("high", [False, True])
 def test_homodyne_and_the_phase_are_bartorchs(shape, axis, high):
-    apps = pytest.importorskip("bartorch.apps")
+    apps = bartorchs("apps", "partial_fourier")
     _, mask, image = partial(shape, axis, high)
     whole = tools.homodyne(image, mask)
     assert not whole.imag.any()
     close(whole, apps.partial_fourier(image, mask > 0))
-    if len({n % 2 for n in shape[-2:]}) == 1 or len(shape) == 3:
+    same = len({n % 2 for n in shape[-2:]}) == 1 or len(shape) == 3
+    if same and hasattr(apps, "PartialFourier"):
         # bartorch 0.0.63 mirrors the wrong axis where one size of two is odd.
         phase = tools.partial_fourier_phase(image, mask)
         close(phase, apps.PartialFourier(mask > 0).phase(image))

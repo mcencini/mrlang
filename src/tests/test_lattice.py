@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _lattice, _stream
+from mrlang import _coils, _cost, _lattice, _linop, _stream
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -215,3 +215,37 @@ def test_of_two_equal_readings_the_lines_fold_first():
     F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
     on = mr.Sampling(lines(shape, 3, 2, 1), F.oshape)
     assert _lattice.short_of([on], F).found.p == 3
+
+
+def test_beside_a_step_of_its_own_the_encoding_is_still_shortened():
+    """A known phase in front of the encoding is not part of the kernel."""
+    shape, mask = CASES["partial"]
+    maps, x = problem(shape)
+    phase = torch.polar(torch.ones(shape), x.real)
+    A = mr.Sense(maps, mask=mask, phase=phase)
+    replaced(mr.Sense(maps, mask=mask).N)
+    assert "Fold" in A.N.plan("cpu")
+    F = mr.FFT((COILS, *shape), (1, 2, 3))
+    back = F.H(mask * F(maps * (phase * x.real)))
+    want = ((maps * phase).conj() * back).sum(0).real
+    assert far(A.N(x.real), want) < 1e-6
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_moved_to_a_card_the_form_stays_the_same(name):
+    """The tables of a normal are shared by both halves, and stay so: the form
+    moved apart had no kernel, and a card silently ran whole transforms."""
+    shape, mask = CASES[name]
+    F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
+    some = _lattice.short_of([mr.Sampling(mask, F.oshape)], F).normal()
+    moved = _lattice._together(some, "cpu", copy=True)
+    assert moved[0] is not some[0]
+    forms = [_linop.form(_linop._Compose(f), device="cuda") for f in (some, moved)]
+    assert forms[0][0] == forms[1][0]
+
+
+def test_a_card_folds_only_where_both_axes_fold_at_once(monkeypatch):
+    monkeypatch.delenv("MRLANG_SHORT")
+    card, host = torch.device("cuda"), torch.device("cpu")
+    asked = [_cost.shortened(d, t) for d in (card, host) for t in (True, False)]
+    assert asked == [True, False, True, True]

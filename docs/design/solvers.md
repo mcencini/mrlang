@@ -77,10 +77,13 @@ The tape collects them, and C++ runs them as one list (`runtime/layers.h`):
 `block.operations(state, A.N)` lists what a step does without doing it:
 
 ```
-%2 = operator Gradient.H((2, 16, 12) -> (16, 12))(%1)
-x' = solve LinearSolve(...)(b, 0.5 %2, 0.5 z[1], -0.5 z[1], x)
-%3 = operator Gradient((16, 12) -> (2, 16, 12))(x')
-z[0]', u[0]' = prox TotalVariation(...)(1.6 %3, -0.6 z[0], u[0])
+%1 = prox TotalVariation(...)(w[0])
+%2 = combine(2 %1, -1 w[0])
+%3 = operator Gradient.H((2, 24, 24) -> (24, 24))(%2)
+x', %4 = solve LinearSolve(...)(e, 0.5 %3, x, e, b)
+e' = combine(%4, -0.5 %3)
+%5 = operator Gradient((24, 24) -> (2, 24, 24))(x')
+w[0]' = combine(1.6 %5, -1.6 %1, w[0])
 ```
 
 Eight steps at 64^3 with 4 coils on the CPU, 4 threads (`bench/layers.py`; `A.N`
@@ -151,7 +154,9 @@ is a constraint on the image, and there are three ways to give it.
 - **In the encoding.** `mr.Sense(..., phase=p)`, or any encoding `@ mr.RealImage(p)`,
   has a real image as its unknown, and `p` as the known phase. Every solver and prior
   works on it. In a whole solve the phase goes into the solver's copy of the maps
-  (`_layout.py`), so a CG step at the EPI sizes costs 7 to 11 % more than without it.
+  (`_layout.py`).
+  A CG step at the EPI sizes costs 7 to 11 % more than without it on four cores, and
+  3 % more on an A40.
 - **As projections.** `mr.pocs(A.N, b, projections)` goes round the projections and
   the data, as BART's `pocs` does. `P @ P.H` with `P = mr.RealImage(p)` is the
   projection for a known phase, and a prior is one through its proximal step.
@@ -197,6 +202,12 @@ array. In 3-D that is 8 images (x, b, the residual, two for the linear solve, th
 for `w`) where it was 12. It also needs no kernel for the image's shape.
 Wavelets, low rank, networks and runs that compute residuals keep `z` and `u`.
 
+`mr.ADMMBlock` hands on `w` too, for every prior whose proximal step C++ knows, and
+its step begins with that proximal step instead of ending with it. The backward pass
+then has one array a prior between steps as well. The state says which prior and `rho`
+made each `w`, so the next step may be another block, with a weight and a `rho` of its
+own; `e = b - (N + rho G^H G) x` is brought to the new `rho` with one `G^H G`.
+
 The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` at a
 point `p`, in the same form. Forward and backward through total variation at 96^3
 with 8 coils the peak fell from 204 to 151 MiB.
@@ -230,7 +241,7 @@ with 8 coils and a random half of the lines:
 | bartorch, total variation, a linear step | 409 ms | 704 MiB |
 
 Its gradient is that of total variation: the same loop with the derivative of both
-shrinkages. It has no residuals and no primal-dual form yet, and says so.
+shrinkages. It has no residuals yet, and says so.
 
 `mr.ADMMBlock` takes it too. There the field's step is `v + S K^H (z - u - K (x, v))`,
 with `K` the map from image and field to the split and `S` a sweep over the
@@ -245,7 +256,40 @@ by itself. Eight steps on four CPU cores, 96^3 with 4 coils, 5 linear steps each
 | total generalized variation | 1320 ms, 397 MiB | 2667 ms, 917 MiB |
 | the same, every operation in PyTorch | 5344 ms, 519 MiB | 19046 ms, 1335 MiB |
 
-A step keeps the split for its gradient, nine images in 3-D against three.
+A step keeps the split for its gradient, nine images in 3-D against three. With `w`
+alone between steps, and the terms `K (q, p)` of the backward pass added up as an image
+and a field and formed only where they are read (`joint` in `_tape.py`), a backward
+step works on 56 images where it had 92 (the nine kept and the gradients given and
+returned included), and that training step takes 2300 to 2400 ms and 546 to 633 MiB
+(before, on the same day, 2533 to 2743 ms and 890 to 937 MiB). The A40 numbers below
+are from before that change.
+
+On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free the
+3-D solves take the same time:
+
+| | total variation | total generalized variation |
+|---|---|---|
+| an iteration, 192^3, 8 coils | 154 ms, 378 MiB | 167 ms, 864 MiB |
+| an iteration, 256^3, 4 coils | 203 ms, 897 MiB | 242 ms, 2049 MiB |
+| an iteration, 512^2, 8 coils | 5.3 ms, 12 MiB | 5.6 ms, 22 MiB |
+| training 8 steps, 96^3, 4 coils | 92 ms, 284 MiB | 146 ms, 1000 MiB |
+| the same, every operation in PyTorch | 140 ms, 350 MiB | 784 ms, 993 MiB |
+
+`mr.pridu` and `mr.PRIDUBlock` take it by the same operations, on the step that all
+their priors share: the field is part of the unknown, as in BART, and both step sizes
+come from the largest eigenvalue for image and field together. The solution is that of
+`mr.admm` and bartorch's. A step is cheaper but many more are needed, so `mr.admm`
+stays the one to use where its linear solve is well conditioned (64^3, 4 coils, a
+random 40 % of the samples, four CPU cores, distance to the solution):
+
+| | after | distance | time |
+|---|---|---|---|
+| `mr.admm`, total generalized variation | 10 iterations | 1.8 % | 0.50 s |
+| | 40 | 0.9 % | 1.9 s |
+| `mr.pridu`, the same | 100 | 19 % | 1.9 s |
+| | 400 | 1.2 % | 6.5 s |
+
+Other ratios of its two step sizes (0.003 to 0.3) left 3.6 to 12 % after 200 steps.
 
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory

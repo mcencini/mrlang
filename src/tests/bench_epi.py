@@ -27,7 +27,15 @@ CASES = {
     "caipi2mm": ((90, 128, 128), 2, 3, 1.0),
     "hcp": ((5, 136, 156), 2, 5, 7 / 8),
 }
-WAYS = ("sense", "bartorch-sense", "bartorch-grappa", "grappa-image")
+WAYS = (
+    "sense",
+    "unfold",
+    "bartorch-sense",
+    "bartorch-unfold",
+    "bartorch-grappa",
+    "grappa",
+    "grappa-kernels",
+)
 
 
 def lattice(shape, ry, rz, pf):
@@ -62,6 +70,16 @@ def scene(shape, coils):
     return maps, image.to(torch.complex64)
 
 
+BALLAST = [None, 0]  # memory of the card taken away, and how much
+
+
+def leave_free(gib):
+    """Takes all of the card but ``gib`` GiB."""
+    free, _ = torch.cuda.mem_get_info()
+    BALLAST[1] = max(0, round(free / 2**20 - 1024 * gib))
+    BALLAST[0] = torch.empty(BALLAST[1] * 2**20, dtype=torch.uint8, device="cuda")
+
+
 def rss_reset():
     with open("/proc/self/clear_refs", "w") as f:
         f.write("5")
@@ -91,7 +109,14 @@ def timed(f, device, repeats):
             torch.cuda.synchronize()
         times.append(time.perf_counter() - t)
     peak = torch.cuda.max_memory_allocated() / 2**20 if card else rss("VmHWM")
+    # PyTorch keeps what it took, and FFT plans stay: all this process and its
+    # neighbours hold on the card, without the ballast.
+    whole = {}
+    if card:
+        free, total = torch.cuda.mem_get_info()
+        whole["card_MiB"] = round((total - free) / 2**20) - BALLAST[1]
     return {
+        **whole,
         "ms": round(1e3 * statistics.median(times), 2),
         "added_MiB": round(peak - base),
         "held_MiB": round(base),
@@ -119,15 +144,36 @@ def way(name, case, coils, device, repeats):
         out = timed(lambda: A.N(image), device, repeats)
         out["plan"] = str(A.N.plan())[:200]
         return out
+    if name in ("unfold", "bartorch-unfold"):  # one solve, exact on the pattern
+        if case == "hcp":
+            return {"skipped": "sets of maps"}
+        if name == "unfold":
+            import mrlang as mr
+
+            y = mr.Sense(maps, mask=mask[:, :, :1].to(device).float())(image)
+            U = mr.SenseUnfolding(maps, mask[:, :, :1], 1e-3)
+        else:
+            import bartorch as bt
+
+            pattern = mask.to(device).float()
+            y = bt.linop.CartesianSense(maps, shape, pattern=pattern)(image)
+            U = bt.apps.SenseUnfolding(maps, pattern, 1e-3)
+        del maps
+        made = time.perf_counter() - t0
+        out = timed(lambda: U(y), device, repeats)
+        out["error"] = round(float((U(y) - image).norm() / image.norm()), 4)
+        return {**out, "made_s": round(made, 1)}
     import bartorch as bt
 
+    if case == "hcp" and name == "grappa-kernels":
+        return {"skipped": "sets of maps are not kept as kernels"}
     if name == "bartorch-sense":
         A = bt.linop.CartesianSense(maps, shape, pattern=mask.to(device).float())
         return timed(lambda: A.normal(image), device, repeats)
     axes = (1, 2, 3)
     full = bt.fft(maps * image, axes, unitary=True)
     if case == "hcp":
-        return multiband(name, full, maps, m, device, repeats, t0)
+        return multiband(name, full, maps, image, m, device, repeats, t0)
     from bartorch.tools._grappa import grappa, grappa_kernel, lattice_cell
 
     cell = lattice_cell(mask)
@@ -135,36 +181,40 @@ def way(name, case, coils, device, repeats):
         slice(n // 2 - min(n, 32) // 2, n // 2 + min(n, 32) // 2) for n in shape
     )
     acs = (acs[0] if shape[0] > 32 else slice(None), *acs[1:])
-    kernels = grappa_kernel(full[(slice(None), *acs)], cell, grappa_kernel_size(cell))
     y = full * mask.to(device)
-    del full
-    made = time.perf_counter() - t0
     if name == "bartorch-grappa":
+        size = grappa_kernel_size(cell)
+        kernels = grappa_kernel(full[(slice(None), *acs)], cell, size)
+        made = time.perf_counter() - t0
 
         def frame():
             filled = grappa(y, kernels, cell)
             coil_images = bt.fft(filled, axes, inverse=True, unitary=True)
             return (maps.conj() * coil_images).sum(0)
 
-        return {**timed(frame, device, repeats), "made_s": round(made, 1)}
-    if name == "grappa-image":
-        import mrlang as mr
-
-        weights = image_weights(kernels, maps)
-        A = mr.FFT(maps.shape, axes=axes, centred=True) @ mr.Coils(
-            weights.conj(), shape
-        )
-        made = time.perf_counter() - t0
-        out = timed(lambda: A.H(y), device, repeats)
-        got = A.H(y)
-        filled = grappa(y, kernels, cell)
-        ref = (maps.conj() * bt.fft(filled, axes, inverse=True, unitary=True)).sum(0)
-        out["differs"] = float((got - ref).norm() / ref.norm())
+        out = timed(frame, device, repeats)
+        out["error"] = round(float((frame() - image).norm() / image.norm()), 4)
         return {**out, "made_s": round(made, 1)}
-    raise ValueError(name)
+    import mrlang as mr
+
+    acs, kept = full[(slice(None), *acs)].clone(), name == "grappa-kernels"
+    del full
+    G = mr.Grappa(acs, mask, grappa_kernel_size(cell))
+    C = mr.CoilKernels(mr.coil_kernels(maps, 24), shape) if kept else None
+    C = C or mr.Coils(maps, shape)
+    A = C.H @ mr.FFT(maps.shape, axes=axes).H @ G
+    return ours(A, y, image, t0, device, repeats)
 
 
-def multiband(name, full, maps, m, device, repeats, t0):
+def ours(A, y, image, t0, device, repeats):
+    """Timed, with nothing left of the maps the operator was made from."""
+    made = time.perf_counter() - t0
+    out = timed(lambda: A(y), device, repeats)
+    out["error"] = round(float((A(y) - image).norm() / image.norm()), 4)
+    return {**out, "made_s": round(made, 1), "plan": A.plan(device.type)[:300]}
+
+
+def multiband(name, full, maps, image, m, device, repeats, t0):
     """Split-slice GRAPPA, GRAPPA in plane for every band, coils combined: a
     step at a time in k-space (bartorch), and as one weight per voxel, band and
     acquired coil behind the transforms."""
@@ -179,11 +229,12 @@ def multiband(name, full, maps, m, device, repeats, t0):
     encoding = bt.fft(torch.eye(count, dtype=maps.dtype), (0,), unitary=True)
     encoding = encoding[part].T.to(device)
     read = single[:, :, lines.to(device)].contiguous()
-    G = bt.linop.SliceGrappa(read, encoding, (9, 9))
     collapsed = (read * encoding[:, None, :, None]).sum(0)
     cell = lattice_cell(m.any(0)[:, None].expand(ny, nx))
     acs = single[:, :, ny // 2 - 16 : ny // 2 + 16, nx // 2 - 16 : nx // 2 + 16]
-    kernels = [grappa_kernel(acs[b], cell, (9, 9)) for b in range(count)]
+    if name == "bartorch-grappa":
+        G = bt.linop.SliceGrappa(read, encoding, (9, 9))
+        kernels = [grappa_kernel(acs[b], cell, (9, 9)) for b in range(count)]
     made = time.perf_counter() - t0
 
     def frame():
@@ -198,80 +249,25 @@ def multiband(name, full, maps, m, device, repeats, t0):
         return torch.stack(out)
 
     if name == "bartorch-grappa":
-        return {**timed(frame, device, repeats), "made_s": round(made, 1)}
+        out = timed(frame, device, repeats)
+        out["error"] = round(float((frame() - image).norm() / image.norm()), 4)
+        return {**out, "made_s": round(made, 1)}
     import mrlang as mr
 
-    # The phase of a band runs linearly over the lines: a step a line.
+    # The phase of a band runs linearly over the lines, here to all of them.
     ry = int(lines[1] - lines[0])
     step = torch.angle(encoding[:, 1] / encoding[:, 0]) / ry
     along = torch.arange(ny, device=device) - lines[0].item()
-    phase = torch.polar(torch.ones(()), step[:, None] * along) * encoding[:, :1]
-    weights = torch.stack(
-        [
-            image_weights(
-                kernels[b],
-                s[b],
-                (G.kernels[b], step[b], ry),
-            )
-            for b in range(count)
-        ]
-    )
-    # The adjoint of the encoding conjugates both, so both go in that way.
-    gain = 1 / encoding.abs()[0, 0] ** 2
-    A = mr.Sense(
-        (weights * gain).conj(), slice_phase=phase[:, :, None].expand(-1, ny, nx)
-    )
+    phase = torch.polar(torch.ones((), device=device), step[:, None] * along)
+    phase = phase * encoding[:, :1]
+    on = m.any(0)[:, None].expand(ny, nx)
+    S = mr.SliceGrappa(single, phase, on, (9, 9))
+    G = mr.Grappa(acs, on, (9, 9))
+    C = mr.Coils(maps, image.shape)
+    A = C.H @ mr.FFT(G.oshape, axes=(2, 3)).H @ G @ S
     y = torch.zeros(maps.shape[0], ny, nx, dtype=maps.dtype, device=device)
     y[:, lines.to(device)] = collapsed
-    made = time.perf_counter() - t0
-    out = timed(lambda: A.H(y), device, repeats)
-    ref = frame()
-    out["differs"] = float((A.H(y) - ref).norm() / ref.norm())
-    return {**out, "made_s": round(made, 1)}
-
-
-def image_weights(kernels, maps, before=None):
-    """One weight per voxel and acquired coil: the kernels of all the classes
-    as one convolution, seen in the image, times the maps of the combination.
-    ``before``: the slice kernels that act first, their phase a line and the
-    lines between theirs."""
-    coils, shape = maps.shape[0], maps.shape[1:]
-    d = len(shape)
-    reach = [max(int(o[:, a].abs().max()) for _, o, _ in kernels) for a in range(d)]
-    W = torch.zeros(coils, coils, *(2 * r + 1 for r in reach)).to(maps)
-    for _, offsets, w in kernels:
-        at = (offsets + torch.tensor(reach)).T
-        W[(slice(None), slice(None), *at)] = w.reshape(coils, coils, -1)
-    W[(range(coils), range(coils), *reach)] = 1
-    seen = in_image(W, shape, maps)
-    if before is not None:
-        K, step, ry = before
-        K = K.reshape(coils, coils, 9, 9)
-        rows = torch.arange(-4, 5, device=maps.device) * ry
-        U = torch.zeros(coils, coils, 8 * ry + 1, 9).to(maps)
-        U[:, :, rows + 4 * ry] = K * torch.polar(torch.ones(()), step * rows)[:, None]
-        first = torch.stack(list(in_image(U, shape, maps)), 1)
-        second = torch.stack(list(seen), 1)
-        combined = (maps.conj()[:, None] * second).sum(0)
-        return (combined[:, None] * first).sum(0)
-    out = torch.zeros_like(maps)
-    for c, w in enumerate(seen):
-        out[c] = (maps.conj() * w).sum(0)
-    return out
-
-
-def in_image(W, shape, like):
-    """The kernels to coil j from coil c as weights ``(j, *shape)``, c by c."""
-    turns = []
-    for n, size in zip(shape, W.shape[2:], strict=True):
-        r = size // 2
-        places = (torch.arange(n) - n // 2)[:, None] * torch.arange(-r, r + 1) / n
-        turns.append(torch.polar(torch.ones(()), -2 * math.pi * places).to(like))
-    for c in range(W.shape[1]):
-        w = W[:, c]
-        for axis, turn in enumerate(turns):
-            w = torch.movedim(torch.tensordot(w, turn, ([1 + axis], [1])), -1, 1 + axis)
-        yield w
+    return ours(A, y, image, t0, device, repeats)
 
 
 def main():
@@ -281,8 +277,11 @@ def main():
     parser.add_argument("--coils", type=int, default=12)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--free", type=float, help="GiB of the card left free")
     args = parser.parse_args()
     if args.case and args.way:
+        if args.free:
+            leave_free(args.free)
         got = way(
             args.way, args.case, args.coils, torch.device(args.device), args.repeats
         )
@@ -294,6 +293,7 @@ def main():
         for name in [args.way] if args.way else WAYS:
             command = [sys.executable, __file__, "--case", case, "--way", name]
             command += ["--coils", str(args.coils), "--device", args.device]
+            command += ["--free", str(args.free)] if args.free else []
             done = subprocess.run(command, capture_output=True, text=True)
             said = done.stdout.strip().split("\n")[-1]
             print(said if done.returncode == 0 else done.stderr[-400:], flush=True)

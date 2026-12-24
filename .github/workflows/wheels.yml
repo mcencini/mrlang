@@ -21,6 +21,7 @@ on:
       - runtime/**
       - src/mrlang/_compile.py
       - src/mrlang/_runtime.py
+      - compiler/lib/Rewriter/**
       - .github/actions/**
       - .github/workflows/wheels.yml
 
@@ -200,6 +201,59 @@ jobs:
           path: build/libs
           retention-days: 7
 
+  # The compiler's rules for products, with the MLIR of conda-forge: static
+  # libraries, and a compiler for an old glibc beside them.
+  rewriter-linux:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.linux) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MLIR 18
+        run: |
+          case ${{ matrix.arch }} in x86_64) conda=linux-64;; aarch64) conda=linux-aarch64;; esac
+          mkdir -p "$RUNNER_TEMP/mamba"
+          curl -fsSL "https://micro.mamba.pm/api/micromamba/$conda/latest" | tar -xj -C "$RUNNER_TEMP/mamba" bin/micromamba
+          "$RUNNER_TEMP/mamba/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/mlir" \
+            -c conda-forge mlir=18.1.8 llvmdev=18.1.8 zlib cmake ninja "gxx_$conda=13" "sysroot_$conda=2.28"
+      - name: Build rewrite_cpu.so
+        run: python3 tools/build_rewriter.py --mlir "$RUNNER_TEMP/mlir" build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rewriter-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
+  rewriter-windows:
+    needs: platforms
+    if: contains(needs.platforms.outputs.all, 'windows-x86_64')
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install MLIR 18
+        run: |
+          mkdir -p mamba && cd mamba
+          curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o mamba.tar.bz2
+          python -c "import tarfile; tarfile.open('mamba.tar.bz2').extract('Library/bin/micromamba.exe', filter='data')"
+          ./Library/bin/micromamba.exe create -y -q -r "$PWD/root" -p "$PWD/mlir" \
+            -c conda-forge mlir=18.1.8 llvmdev=18.1.8 zlib zstd libxml2-devel cmake
+      - name: Build rewrite_cpu.dll
+        run: python tools/build_rewriter.py --mlir mamba/mlir build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rewriter-windows-x86_64
+          path: build/libs
+          retention-days: 7
+
   # The Windows modules, with MSYS2's CLANG64 clang as bartorch's wheels.
   modules-windows:
     needs: [platforms, kernels]
@@ -247,8 +301,8 @@ jobs:
           retention-days: 7
 
   wheel:
-    needs: [platforms, kernels, modules-linux, lines-linux, lines-host, modules-windows]
-    # The Windows job is skipped when only Linux is built.
+    needs: [platforms, kernels, modules-linux, lines-linux, lines-host, rewriter-linux, rewriter-windows, modules-windows]
+    # The Windows jobs are skipped when only Linux is built.
     if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
@@ -365,8 +419,29 @@ jobs:
 
   # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
   # installed and tested on a Mac.
-  macos-wheel:
+  rewriter-macos:
     needs: platforms
+    if: needs.platforms.outputs.all-platforms == 'true'
+    continue-on-error: true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MLIR 18
+        run: |
+          mkdir -p "$RUNNER_TEMP/mamba"
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-arm64/latest | tar -xj -C "$RUNNER_TEMP/mamba" bin/micromamba
+          "$RUNNER_TEMP/mamba/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/mlir" \
+            -c conda-forge mlir=18.1.8 llvmdev=18.1.8 zlib cmake ninja
+      - name: Build rewrite_cpu.dylib
+        run: python3 tools/build_rewriter.py --mlir "$RUNNER_TEMP/mlir" build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rewriter-macos-arm64
+          path: build/libs
+          retention-days: 7
+
+  macos-wheel:
+    needs: [platforms, rewriter-macos]
     if: needs.platforms.outputs.all-platforms == 'true'
     continue-on-error: true
     runs-on: ubuntu-24.04
@@ -379,6 +454,10 @@ jobs:
           python tools/build_nufft.py --target macos-arm64 build/libs
           python tools/build_modules.py --target macos-arm64 build/libs
           python tools/build_lines.py --host --target macos-arm64 build/libs
+      - uses: actions/download-artifact@v4
+        with:
+          name: rewriter-macos-arm64
+          path: build/libs
       - run: pip install build wheel
       - run: python tools/build_wheel.py --target macos-arm64 build/libs
       - name: Check that pip brings everything the wheel loads

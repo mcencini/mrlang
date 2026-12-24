@@ -23,8 +23,13 @@ SHAPE, COILS = (6, 12, 10), 3
 @pytest.fixture(scope="module")
 def entry(tmp_path_factory):
     lib = card_on_host.library("rigid", tmp_path_factory.mktemp("rigid"))
-    run = lib.mrlang_cuda_rigid
-    run.argtypes, run.restype = [ctypes.c_void_p] * 2, ctypes.c_int64
+    # Declared as `_runtime._module` declares a card's: the host's and a stream.
+    lib.mrlang_cuda_rigid.argtypes = [
+        *rigid_library("cpu").mrlang_cpu_rigid.argtypes,
+        ctypes.c_void_p,
+    ]
+    lib.mrlang_cuda_rigid.restype = ctypes.c_int64
+    run = _rigid._on_card(lib.mrlang_cuda_rigid, lambda: b"")
     # The card's transform takes what the host's does.
     return lambda device: (run, runtime("cpu").mrlang_cpu_fft_c2c_f32, True)
 

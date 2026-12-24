@@ -396,6 +396,8 @@ def _pattern(f: LinearOperator) -> tuple[torch.Tensor, tuple[int, ...]] | None:
     f = f.op if isinstance(f, _Adjoint) else f
     if not isinstance(f, Multiply) or f.ishape != f.oshape or f.pairs:
         return None
+    if getattr(f, "_rewritten", False):  # what is read now does not last
+        return None
     w = f.weights
     if w.is_complex():
         return None
@@ -457,8 +459,28 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     return op._kept[key] or op
 
 
+def _together(factors: list, device, copy: bool = False) -> list:
+    """The factors on ``device``.  Moved in one go: a table that two of them
+    share stays one argument of the kernel, else its form is another."""
+    return _Compose(factors).to(device, copy=copy)._factors()
+
+
+def _in_one_pass(normal: list) -> bool:
+    """Whether the card's one-pass kernel takes this normal, at its sizes."""
+    inner = [f for f in normal if not isinstance(f, _Adjoint)]
+    folds = [f for f in inner if type(f) is Fold][::-1]  # in the order applied
+    ffts = [f for f in inner if type(f) is FFT]
+    if not folds or len(folds) > 2 or len(ffts) > 1:
+        return False
+    along = ffts[0].axes[0] if ffts else folds[0].axis + folds[0].onto.shape[-1] - 1
+    sets = folds[1].many if len(folds) == 2 else 1
+    return _runtime.folds(sets, folds[0].many, folds[0].oshape[along], bool(ffts))
+
+
 def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
     factors = op._factors()
+    if any(getattr(f, "_native", False) for f in factors):
+        return None  # runs in steps: each kernel among them is asked again
     for found in (*_normals(factors), *_products(factors)):
         i, j, patterns, F, turned = found
         short = short_of(patterns, F)
@@ -469,14 +491,18 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
         plain = patterns[0].op if isinstance(patterns[0], _Adjoint) else patterns[0]
         there = plain.weights.device
         if there.type != "cpu":
-            some = [f.to(there) for f in some]
+            some = _together(some, there)
         if turned:
             some = [f.H for f in reversed(some)]
         made = _Compose([*factors[:i], *some, *factors[j:]])
         # Without its kernel it would run in pieces, a bank of coil images
         # between them.
-        if not (_runtime.jit_enabled() or _runtime.has_kernel(made, device)[0]):
+        plain, lines = _runtime.has_kernel(made, device)
+        if not (_runtime.jit_enabled() or plain):
             return None
+        one_pass = lines and _in_one_pass(some)
+        if not _cost.shortened(device, short.found.together, one_pass):
+            continue
         made._short_why = short.why()
         return made
     return None
