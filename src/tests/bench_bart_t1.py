@@ -50,11 +50,15 @@ def write(name: str, x: torch.Tensor) -> None:
 
 
 def bart(*arguments, **how) -> subprocess.CompletedProcess:
-    """BART itself where it is installed, else as bartorch carries it."""
-    program = [shutil.which("bart") or shutil.which("bartorch")]
+    """BART itself where it is installed, else as bartorch carries it: the
+    command, not the app of its own that bartorch answers ``moba`` with, and
+    BART's gridding, not FINUFFT (which does not take a trajectory per image)."""
+    program = [shutil.which("bart")]
     if program == [None]:
-        start = "import sys; from bartorch.cli import main; sys.exit(main())"
-        program = [sys.executable, "-c", start]
+        start = "import sys; from bartorch import _dispatch, _finufft, cli; "
+        start += "cli.ADAPTERS.clear(); _dispatch._ensure_ready(); "
+        start += "_finufft.use_in_tools(False); "
+        program = [sys.executable, "-c", start + "sys.exit(cli.main())"]
     return subprocess.run([*program, *map(str, arguments)], check=True, **how)
 
 

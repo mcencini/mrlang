@@ -31,9 +31,12 @@ def main() -> None:
     parser.add_argument("--coils", type=int, default=3)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--runs", type=int, default=7)
+    parser.add_argument("--together", type=int, help="MiB of images in one call")
     args = parser.parse_args()
     device, shape, T = torch.device(args.device), tuple(args.shape), args.images
     card = device.type == "cuda"
+    if args.together:
+        FrameByFrame.TOGETHER = {device.type: args.together << 20}
     FrameByFrame.FUSED = (device.type,) if args.how == "fused" else ()
 
     M = mr.LookLocker(0.05 + 0.08 * torch.arange(T, device=device), shape)

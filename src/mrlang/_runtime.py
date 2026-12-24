@@ -647,12 +647,15 @@ def has_kernel(op, device) -> tuple[bool, bool]:
 
 
 def line_kernel(op, device) -> bool:
-    """Whether ``op`` as a whole was compiled to a generated line kernel."""
+    """Whether ``op`` as a whole, up to a number, was compiled to a
+    generated line kernel."""
+    from ._algebra import _unscaled
     from ._linop import form
 
     lib = lines() if device.type == "cuda" else cpu_lines()
     if lib is None:
         return False
+    _, op = _unscaled(op)  # a step of its own
     return hasattr(lib, symbol(form(op, device=device)[0], True))
 
 
