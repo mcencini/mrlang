@@ -42,6 +42,7 @@ from ._distributed import distribute
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._fixed_point import FixedPoint
+from ._grappa import Grappa, SliceGrappa
 from ._joint import JointCoils, LookLocker, SmoothMaps
 from ._linop import (
     FFT,
@@ -99,6 +100,8 @@ __all__ = [
     "wave_psf",
     "wisdom",
     "Sense",
+    "Grappa",
+    "SliceGrappa",
     "FieldCorrected",
     "Circulant",
     "distribute",
