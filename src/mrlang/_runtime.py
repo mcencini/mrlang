@@ -490,6 +490,11 @@ def pulse_library(kind: str) -> ctypes.CDLL | None:
     return _module("pulse", kind, [ctypes.c_void_p, ctypes.c_int32])
 
 
+def rigid_library(kind: str) -> ctypes.CDLL | None:
+    """Fourier shears, and the lines of a shot (runtime/rigid.h)."""
+    return _module("rigid", kind, [ctypes.c_void_p] * 2)
+
+
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
     return _module("sampled", kind, [ctypes.c_void_p])
