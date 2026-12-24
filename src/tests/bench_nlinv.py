@@ -155,6 +155,14 @@ def bart_coils() -> None:
     print(f"maps on the 24^3 grid differ by {off:.2e}, but for a phase a voxel")
     off = (ours - theirs).norm() / theirs.norm()
     print(f"and by {off:.2e} with it")
+    # Each against the truth where the small grid's voxels lie, to tell which is off.
+    at = ((torch.arange(24) - 12) * n / 24 + n // 2).long()
+    truth = scan["maps"][:, at][:, :, at][..., at][:, inside]
+    truth = truth / truth.norm(dim=0)
+    for name, maps in (("mrlang", ours), ("bart", theirs)):
+        turn = (maps.conj() * truth).sum(0)
+        off = (maps * turn / turn.abs() - truth).norm() / truth.norm()
+        print(f"{name} differs from the truth by {off:.2e}")
 
 
 def images(how: str, device: str = "cpu", budget: str | None = None) -> None:

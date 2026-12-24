@@ -444,7 +444,8 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
 
     def answers(b: int) -> Iterator[torch.Tensor]:
         """For every corner, h from coefficient b to the coefficients up to b,
-        or, uncoupled, along the axes in front; by displacement modulo n."""
+        or, uncoupled, along the axes in front; by displacement modulo n,
+        less one along the axes the corner is at the end of."""
         slots = N.ishape[0] if maps is not None else 1
         for at in range(0, len(corners), slots):
             some = corners[at : at + slots]
@@ -457,9 +458,7 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
             del x
             for s, corner in enumerate(some):
                 h = y[s] if maps is not None else y
-                h = h[: b + 1] if coupled else h
-                axes = [d - ndim for d, c in enumerate(corner) if c]
-                yield torch.roll(h, [1] * len(axes), axes) if axes else h
+                yield h[: b + 1] if coupled else h
 
     ramps = [torch.arange(n, device=device, dtype=torch.float32) / n for n in spatial]
 
@@ -482,9 +481,10 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
         del power
     scale = 1.0 / (len(corners) * voxels**2)
 
-    entries = k * (k + 1) // 2
+    # Coefficients one at a time: only the answer itself holds all of them.
+    entries, volume = k * (k + 1) // 2, (-1, *spatial)
     dims = tuple(range(-ndim, 0))
-    out = None
+    out, size = None, 0.0
     for b in range(k):
         wrapped = None
         for corner, h in zip(corners, answers(b), strict=True):
@@ -492,17 +492,31 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
             for bits, part in zip(corners, sets, strict=True):
                 sign = (-1) ** sum(p * q for p, q in zip(bits, corner, strict=True))
                 a.add_(part, alpha=sign)
-            wrapped = h * a if wrapped is None else wrapped.addcmul_(h, a)
-            del h, a
-        q = torch.fft.fftshift(_transform(wrapped, ndim), dim=dims).mul_(scale)
+            both = torch.broadcast_shapes(h.shape, a.shape)
+            if wrapped is None:
+                wrapped = torch.zeros(both, dtype=h.dtype, device=device)
+            axes = [d - ndim for d, c in enumerate(corner) if c]
+            flat = (v.expand(both).reshape(volume) for v in (wrapped, h, a))
+            for total, one, by in zip(*flat, strict=True):
+                one = torch.roll(one, [1] * len(axes), axes) if axes else one
+                total.addcmul_(one, by)
+            del h, a, one, by
+        for total in wrapped.reshape(volume):
+            total.copy_(torch.fft.fftshift(_transform(total, ndim), dim=dims))
+        q = wrapped.mul_(scale)
         if not coupled:
             return q.real.clamp_(min=0.0).contiguous(), False
+        # A real basis has a real spectrum: held as one until an entry is not.
+        size = max(size, float(q.real.abs().max()))
+        real = float(q.imag.abs().max()) < 1e-5 * size
         if out is None:
-            out = torch.empty((entries, *spatial), dtype=q.dtype, device=device)
-        out[b * (b + 1) // 2 : (b + 1) * (b + 2) // 2] = q
-    size = float(out.real.abs().max())
-    if float(out.imag.abs().max()) < 1e-5 * size:
-        out = out.real.contiguous()
+            kind = q.real.dtype if real else q.dtype
+            out = torch.empty((entries, *spatial), dtype=kind, device=device)
+        elif not real and not out.is_complex():
+            out = out.to(q.dtype)
+        rows = out[b * (b + 1) // 2 : (b + 1) * (b + 2) // 2]
+        rows.copy_(q if out.is_complex() else q.real)
+        del wrapped, q, total
     return out, True
 
 
