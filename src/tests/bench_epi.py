@@ -70,6 +70,16 @@ def scene(shape, coils):
     return maps, image.to(torch.complex64)
 
 
+BALLAST = [None, 0]  # memory of the card taken away, and how much
+
+
+def leave_free(gib):
+    """Takes all of the card but ``gib`` GiB."""
+    free, _ = torch.cuda.mem_get_info()
+    BALLAST[1] = max(0, round(free / 2**20 - 1024 * gib))
+    BALLAST[0] = torch.empty(BALLAST[1] * 2**20, dtype=torch.uint8, device="cuda")
+
+
 def rss_reset():
     with open("/proc/self/clear_refs", "w") as f:
         f.write("5")
@@ -99,7 +109,14 @@ def timed(f, device, repeats):
             torch.cuda.synchronize()
         times.append(time.perf_counter() - t)
     peak = torch.cuda.max_memory_allocated() / 2**20 if card else rss("VmHWM")
+    # PyTorch keeps what it took, and FFT plans stay: all this process and its
+    # neighbours hold on the card, without the ballast.
+    whole = {}
+    if card:
+        free, total = torch.cuda.mem_get_info()
+        whole["card_MiB"] = round((total - free) / 2**20) - BALLAST[1]
     return {
+        **whole,
         "ms": round(1e3 * statistics.median(times), 2),
         "added_MiB": round(peak - base),
         "held_MiB": round(base),
@@ -212,11 +229,12 @@ def multiband(name, full, maps, image, m, device, repeats, t0):
     encoding = bt.fft(torch.eye(count, dtype=maps.dtype), (0,), unitary=True)
     encoding = encoding[part].T.to(device)
     read = single[:, :, lines.to(device)].contiguous()
-    G = bt.linop.SliceGrappa(read, encoding, (9, 9))
     collapsed = (read * encoding[:, None, :, None]).sum(0)
     cell = lattice_cell(m.any(0)[:, None].expand(ny, nx))
     acs = single[:, :, ny // 2 - 16 : ny // 2 + 16, nx // 2 - 16 : nx // 2 + 16]
-    kernels = [grappa_kernel(acs[b], cell, (9, 9)) for b in range(count)]
+    if name == "bartorch-grappa":
+        G = bt.linop.SliceGrappa(read, encoding, (9, 9))
+        kernels = [grappa_kernel(acs[b], cell, (9, 9)) for b in range(count)]
     made = time.perf_counter() - t0
 
     def frame():
@@ -259,8 +277,11 @@ def main():
     parser.add_argument("--coils", type=int, default=12)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--free", type=float, help="GiB of the card left free")
     args = parser.parse_args()
     if args.case and args.way:
+        if args.free:
+            leave_free(args.free)
         got = way(
             args.way, args.case, args.coils, torch.device(args.device), args.repeats
         )
@@ -272,6 +293,7 @@ def main():
         for name in [args.way] if args.way else WAYS:
             command = [sys.executable, __file__, "--case", case, "--way", name]
             command += ["--coils", str(args.coils), "--device", args.device]
+            command += ["--free", str(args.free)] if args.free else []
             done = subprocess.run(command, capture_output=True, text=True)
             said = done.stdout.strip().split("\n")[-1]
             print(said if done.returncode == 0 else done.stderr[-400:], flush=True)

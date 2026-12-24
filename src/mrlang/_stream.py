@@ -49,6 +49,7 @@ from ._linop import (
     Pad,
     _Adjoint,
     _Compose,
+    as_given,
     bare,
 )
 
@@ -211,6 +212,24 @@ def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> in
             return count
         missing -= size * one
     return len(parts)
+
+
+#: An image of this size does not wait on the card for its gradient.
+_LARGE = 32 << 20
+
+
+def aside(t: torch.Tensor) -> torch.Tensor | None:
+    """A copy in host memory of an image that waits on a card for its gradient, where
+    it is large: there is one of every iteration, and crossing takes a hundredth of
+    the time of what is done with it.  None if it stays."""
+    if not t.is_cuda or t.numel() * t.element_size() < _LARGE:
+        return None
+    try:
+        held = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+    except RuntimeError:  # the host is short of memory too
+        return None
+    # Its memory is given on in the order of this stream, so nothing has to wait.
+    return held.copy_(t, non_blocking=True)
 
 
 def release(op: LinearOperator) -> None:
@@ -382,7 +401,7 @@ def _restrict(f: LinearOperator, present: bool):
         return None if got is None else (True, lambda n, take: got[1](n, take).H)
     if isinstance(f, Multiply):
         orank = len(f.oshape)
-        covers = f.weights.dim() - int(f.pairs) == orank
+        covers = as_given(f).dim() - int(f.pairs) == orank
         fan_out = len(f.ishape) < orank
         if fan_out == present or (fan_out and not covers):
             return None
@@ -1081,7 +1100,6 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         buf = k % buffers
         key = (c.slab, k, device, tuple(id(w) for w in c.host), buffers)
         if key not in split.cache:
-
             taken = {}
 
             def take(w):

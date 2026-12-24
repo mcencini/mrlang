@@ -26,6 +26,7 @@ from ._linop import (
     _Adjoint,
     _coil_energy,
     _gram,
+    as_given,
 )
 from ._runtime import rewrite_library
 
@@ -91,9 +92,9 @@ def _described(
     factors: Sequence[LinearOperator], normal: bool, closed: Sequence = ()
 ) -> list[int] | None:
     """The product as numbers, or None where no rule can apply: each is about
-    an operator beside its adjoint, a sum over units, or a number.  Most products that are
-    put together have neither.  ``closed``: sums over units that take no coil
-    maps inside."""
+    an operator beside its adjoint, a sum over units, or a number.  Most
+    products that are put together have none.  ``closed``: sums over units that
+    take no coil maps inside."""
     from ._algebra import _Scale
 
     names = list(map(_Names(), factors))
@@ -116,10 +117,11 @@ def _described(
         elif isinstance(g, Multiply):
             kind, flags = MULTIPLY, PAIRS * g.pairs
             # Maps may still have to be made (CoilKernels): not asked for.
-            rank = g.weights.dim() if into == onto else onto
+            rank = as_given(g).dim() if into == onto else onto
         elif isinstance(g, Mix):
             kind, flags, axis = MIX, PACKED * g.packed, g.axis
-            rank = g.weights.dim() if isinstance(g.weights, torch.Tensor) else 64
+            w = as_given(g)
+            rank = w.dim() if isinstance(w, torch.Tensor) else 64
         elif isinstance(g, RealPart):
             kind, flags = REAL, SCALED * (g.scale is not None)
         elif getattr(g, "_sets", False):
@@ -146,8 +148,9 @@ def _answer(words: tuple[int, ...]) -> list[int]:
 def rewritten(
     factors: Sequence[LinearOperator], normal: bool = False
 ) -> list[LinearOperator]:
-    """The same product with fewer factors.  ``normal``: the product is ``A^H A``, where weights may be made to
-    avoid an axis (a mask and a basis along the frames)."""
+    """The same product with fewer factors.  ``normal``: the product is
+    ``A^H A``, where weights may be made to avoid an axis (a mask and a basis
+    along the frames)."""
     from ._algebra import Identity, _Scale
     from ._algebra import _plain as plain
 

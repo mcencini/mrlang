@@ -80,6 +80,25 @@ def kernels_to_maps(
     return maps * scale if out is None else maps.mul_(scale)
 
 
+def maps_at(C: CoilKernels, axis: int, first: int, out: torch.Tensor) -> None:
+    """The maps at the places from ``first`` on along one axis of the volume,
+    into ``out``, ``(coils, places, *the other axes)``.  Along that axis the
+    kernels are transformed for these places alone, which leaves a small kernel
+    a place and coil."""
+    device, places = out.device, out.shape[1]
+    kernels = C.kernels.to(device).movedim(1 + axis, 1)
+    m, n = kernels.shape[1], C.spatial[axis]
+    T = _synthesis(m, n, kernels.dtype, device, C.oversampling)
+    T = T.narrow(0, first, places)
+    planes = T @ kernels.reshape(-1, m, math.prod(kernels.shape[2:]))
+    planes = planes.reshape(-1, places, *kernels.shape[2:])
+    spatial = [n for a, n in enumerate(C.spatial) if a != axis]
+    _expanded(planes, spatial, out.reshape(*out.shape[:2], *spatial), C.oversampling)
+    if C.scale is not None:
+        part = C.scale.movedim(axis, 0).narrow(0, first, places).to(device)
+        out.mul_(part.reshape(places, *out.shape[2:]))
+
+
 def _expanded(kernels, spatial, out, oversampling) -> torch.Tensor:
     lead = kernels.dim() - len(spatial)
     cur = kernels

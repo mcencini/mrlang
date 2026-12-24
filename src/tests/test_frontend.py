@@ -4,6 +4,7 @@ were compiled ahead of time per operator form (tools/build_kernels.py)."""
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _linop
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 SHAPES = [
@@ -908,6 +909,27 @@ def test_subspace_normal_never_forms_the_frames(device):
     assert rel(E.H(frames), want) < 5e-6 and "1 fused kernel" in E.H.plan(device)
     rec = mr.cg(E.N, E.H(E(coeffs)), lam=1e-4, iters=40)
     assert rel(E(rec), E(coeffs)) < 1e-2
+
+
+def test_a_mask_of_whole_readouts_is_reduced_once(monkeypatch):
+    """The matrix of a sample comes from one of each readout, so nothing of the size
+    of all the frames is made on the way."""
+    g = torch.Generator().manual_seed(5)
+    K, T, shape = 3, 20, (6, 5, 16)
+    basis = torch.linalg.qr(torch.randn(T, K, dtype=torch.complex64, generator=g))[0]
+    lines = (torch.rand(T, *shape[:2], 1, generator=g) < 0.4).float()
+    B = mr.Mix(basis, (K, *shape))
+    sizes, taken = [], torch.Tensor.abs
+    monkeypatch.setattr(
+        torch.Tensor, "abs", lambda t: sizes.append(t.numel()) or taken(t)
+    )
+    kernel = _linop._gram(mr.Sampling(lines, B.oshape), B)
+    assert sizes == [lines.numel()]
+    whole = lines.expand(T, *shape).contiguous()
+    want = _linop._gram(mr.Sampling(whole, B.oshape), B)
+    assert sizes[1] == whole.numel()
+    assert kernel.weights.shape == want.weights.shape == (6, *shape)
+    assert rel(kernel.weights, want.weights) < 1e-6
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -2026,10 +2048,10 @@ AROUND = pytest.mark.parametrize(
 )
 
 
-def _host_line_kernel(op, tmp_path, define=()):
+def _host_line_kernel(op, tmp_path, define=(), more=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
-    thread there.  None where there is no compiler."""
+    thread there.  ``more``: objects linked in.  None where there is no compiler."""
     import ctypes
     import pathlib
     import shutil
@@ -2055,8 +2077,9 @@ def _host_line_kernel(op, tmp_path, define=()):
     flags = ["-O1", "-std=c++17", "-shared", "-fPIC", f"-I{lines}", "-x", "c++"]
     flags += [f"-D{name}" for name in define]
     flags += _loadable()
+    given = [str(lines / "support.cu"), "-x", "none", *map(str, more)]
     subprocess.run(
-        [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
+        [cxx, *flags, str(unit), *given, "-o", str(lib)],
         check=True,
     )
     if "MRLANG_LINES_LIBRARY" in define:  # which calls the runtime library

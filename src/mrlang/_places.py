@@ -42,6 +42,10 @@ FULL = 1 << 22
 #: 4 places are slower by a fifth in some, 32 hold more and gain nothing.
 AT_ONCE = 4
 
+#: A solver's vectors that are left whole on a processor: total variation at
+#: 96^3 holds 24 MiB in place of 42 and takes 50 ms an iteration for 41.
+SMALL = 64 << 20
+
 #: Applications from which one more pass over the maps is nothing.
 ENOUGH = 4
 
@@ -101,7 +105,8 @@ def plan(
     else:
         size = AT_ONCE * torch.get_num_threads()
         worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
-        if size >= count or not worth:
+        small = vectors * b.numel() * b.element_size() < SMALL
+        if size >= count or small or not worth:
             return None
     return Places(flat, priors, b, device, max(1, min(size, count)))
 
@@ -112,9 +117,7 @@ class Places:
     def __init__(self, flat, priors, b, device, size: int) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
-        source = flat.maps
-        shape = (source.shape[0], size, *source.shape[2:])
-        self.maps = torch.empty(shape, dtype=source.dtype, device=device)
+        self.maps = flat.room(size, device)
         self.normal = flat.around(self.maps, flat.between.to(device))
         #: Stands for one array of the solver.
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
@@ -137,7 +140,7 @@ class Places:
 
     def _open(self, at: int) -> None:
         if at != self._at:
-            self.maps.copy_(self.flat.maps.narrow(1, at, self.size))
+            self.flat.fill(self.maps, at)
             self._at = at
 
     def largest(self, value: Callable) -> float:

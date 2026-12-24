@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _apply, _cost, _lattice, _runtime, _stream
+from . import _apply, _coils, _cost, _lattice, _runtime, _stream
 from ._field import Strained
 from ._linop import (
     FFT,
@@ -38,6 +38,7 @@ from ._linop import (
     _product,
     _real_parts,
     adjoint_pair,
+    as_given,
 )
 from ._shape import Reshape
 
@@ -119,8 +120,8 @@ def plan(
         return None  # short transforms: the maps are read as they lie
     normal = inner
     found = _flat(normal)
-    if found is None:
-        return None
+    if found is None or found.kernels is not None:
+        return None  # kernels: made for a few places at a time (_places.py)
     order, coils, count = found.order, found.coils, found.count
     shape = [b.shape[a] for a in order]
     if not _cost.turned(shape[0], shape[-2:], coils, count, applications):
@@ -196,6 +197,8 @@ def _real_around(made, device) -> LinearOperator:
 
 def _same(weights: torch.Tensor, axis: int) -> bool:
     """Whether weights given in full are alike all along ``axis``."""
+    if weights.stride(axis) == 0:
+        return True
     first = weights.narrow(axis, 0, 1)
     if not torch.equal(weights.narrow(axis, weights.shape[axis] - 1, 1), first):
         return False
@@ -210,7 +213,12 @@ def _flat(normal: LinearOperator):
     if len(factors) < 5:
         return None
     C, F = factors[-1], factors[-2]
-    if type(C) is not Coils or type(F) is not FFT or F._forward is not None:
+    kernels = type(C) is _coils.CoilKernels
+    if (
+        not (kernels or type(C) is Coils)
+        or type(F) is not FFT
+        or F._forward is not None
+    ):
         return None
     if getattr(C, "_live", None) is not None:
         return None
@@ -240,7 +248,7 @@ def _flat(normal: LinearOperator):
                 return None
             if getattr(g, "pairs", False):
                 return None
-            w, before = g.weights, int(matrix)
+            w, before = as_given(g), int(matrix)
             space = tuple(w.shape[before:])
             if len(space) > 3:
                 return None  # one for each image
@@ -269,11 +277,14 @@ def _flat(normal: LinearOperator):
     kept = [a for a in range(3) if a != axis]
     order = (lead + axis, *range(lead), *(lead + a for a in kept))
 
-    maps = C.weights  # (coils, [1 or coefficients,] z, y, x)[, 2 for pairs]
-    if lead and maps.shape[1] != 1:
-        return None
-    axes = (0, *(1 + a for a in order), *([rank + 1] if C.pairs else []))
-    maps = maps.permute(axes)
+    if kernels:
+        maps = C
+    else:
+        maps = C.weights  # (coils, [1 or coefficients,] z, y, x)[, 2 for pairs]
+        if lead and maps.shape[1] != 1:
+            return None
+        axes = (0, *(1 + a for a in order), *([rank + 1] if C.pairs else []))
+        maps = maps.permute(axes)
     if lead:
         between = weights[0][1]
     else:
@@ -287,19 +298,37 @@ def _flat(normal: LinearOperator):
                 return None
             between = between.real
         between = between.contiguous()
-    return Flat(order, maps, C.pairs, between, F.centered, C.ishape)
+    return Flat(C.oshape[0], order, maps, C.pairs, between, F.centered, C.ishape)
 
 
 class Flat:
     """What ``_flat`` found: the coil maps with the places in front of the
-    image's plane, read where they lie, and what is alike at every place."""
+    image's plane, read where they lie, and what is alike at every place.  Maps
+    kept as k-space kernels stay the ``CoilKernels`` they are."""
 
-    def __init__(self, order, maps, pairs, between, centred, shape) -> None:
+    def __init__(self, coils, order, maps, pairs, between, centred, shape) -> None:
         self.order, self.maps, self.pairs = order, maps, pairs
         self.between, self.centred, self.shape = between, centred, shape
         self.image = tuple(shape[a] for a in order)
         self.lead = len(shape) - 3
-        self.coils, self.count = maps.shape[0], self.image[1] if self.lead else 1
+        self.coils, self.count = coils, self.image[1] if self.lead else 1
+        self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
+
+    def room(self, places: int, device) -> torch.Tensor:
+        """An array for the maps of so many places."""
+        if self.kernels is not None:
+            middle = (1,) * self.lead
+            shape = (self.coils, places, *middle, *self.image[-2:])
+            return torch.empty(shape, dtype=torch.complex64, device=device)
+        shape = (self.coils, places, *self.maps.shape[2:])
+        return torch.empty(shape, dtype=self.maps.dtype, device=device)
+
+    def fill(self, room: torch.Tensor, first: int) -> None:
+        """The maps of the places from ``first`` on, into what ``room`` made."""
+        if self.kernels is not None:
+            axis = self.order[0] - self.lead
+            return _coils.maps_at(self.kernels, axis, first, room)
+        room.copy_(self.maps.narrow(1, first, room.shape[1]))
 
     def normal(self, scattered: bool = False, phase: torch.Tensor | None = None):
         """The operator on the image in this order.  ``phase``: of the image,

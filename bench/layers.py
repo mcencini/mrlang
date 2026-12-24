@@ -85,6 +85,9 @@ def main():
             "admm, TGV": lambda axes=axes, solve=solve: mr.ADMMBlock(
                 P.TotalGeneralizedVariation(axes, 0.01), **solve
             ),
+            "pridu, TGV": lambda axes=axes: mr.PRIDUBlock(
+                P.TotalGeneralizedVariation(axes, 0.01), eigen=False, step=0.1
+            ),
             "pridu, TV": lambda axes=axes: mr.PRIDUBlock(
                 P.TotalVariation(axes, 0.01), eigen=False, step=0.1
             ),

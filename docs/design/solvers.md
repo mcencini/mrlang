@@ -154,7 +154,9 @@ is a constraint on the image, and there are three ways to give it.
 - **In the encoding.** `mr.Sense(..., phase=p)`, or any encoding `@ mr.RealImage(p)`,
   has a real image as its unknown, and `p` as the known phase. Every solver and prior
   works on it. In a whole solve the phase goes into the solver's copy of the maps
-  (`_layout.py`), so a CG step at the EPI sizes costs 7 to 11 % more than without it.
+  (`_layout.py`).
+  A CG step at the EPI sizes costs 7 to 11 % more than without it on four cores, and
+  3 % more on an A40.
 - **As projections.** `mr.pocs(A.N, b, projections)` goes round the projections and
   the data, as BART's `pocs` does. `P @ P.H` with `P = mr.RealImage(p)` is the
   projection for a known phase, and a prior is one through its proximal step.
@@ -239,7 +241,7 @@ with 8 coils and a random half of the lines:
 | bartorch, total variation, a linear step | 409 ms | 704 MiB |
 
 Its gradient is that of total variation: the same loop with the derivative of both
-shrinkages. It has no residuals and no primal-dual form yet, and says so.
+shrinkages. It has no residuals yet, and says so.
 
 `mr.ADMMBlock` takes it too. There the field's step is `v + S K^H (z - u - K (x, v))`,
 with `K` the map from image and field to the split and `S` a sweep over the
@@ -272,6 +274,22 @@ On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free th
 | an iteration, 512^2, 8 coils | 5.3 ms, 12 MiB | 5.6 ms, 22 MiB |
 | training 8 steps, 96^3, 4 coils | 92 ms, 284 MiB | 146 ms, 1000 MiB |
 | the same, every operation in PyTorch | 140 ms, 350 MiB | 784 ms, 993 MiB |
+
+`mr.pridu` and `mr.PRIDUBlock` take it by the same operations, on the step that all
+their priors share: the field is part of the unknown, as in BART, and both step sizes
+come from the largest eigenvalue for image and field together. The solution is that of
+`mr.admm` and bartorch's. A step is cheaper but many more are needed, so `mr.admm`
+stays the one to use where its linear solve is well conditioned (64^3, 4 coils, a
+random 40 % of the samples, four CPU cores, distance to the solution):
+
+| | after | distance | time |
+|---|---|---|---|
+| `mr.admm`, total generalized variation | 10 iterations | 1.8 % | 0.50 s |
+| | 40 | 0.9 % | 1.9 s |
+| `mr.pridu`, the same | 100 | 19 % | 1.9 s |
+| | 400 | 1.2 % | 6.5 s |
+
+Other ratios of its two step sizes (0.003 to 0.3) left 3.6 to 12 % after 200 steps.
 
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory

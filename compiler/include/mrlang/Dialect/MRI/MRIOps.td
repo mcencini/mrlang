@@ -119,6 +119,12 @@ def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
     `from` of `(long grid.., k)`, so one kernel serves every pattern.  A
     pointwise pass before the operator is computed where its values are
     read: the long array between them, one for each coil, is never made.
+
+    Where a fold over two axes keeps the size of one of them, as the second
+    fold of lines that were transformed in between does, a place keeps its
+    index along that axis, and the places that fall together are the same all
+    along it; only the phases differ.  The one-pass kernels for a card
+    (EmitLines.cpp, `emitFolded`) build on that.
   }];
   let arguments = (ins AnyRankedTensor:$to, AnyRankedTensor:$from,
                        AnyRankedTensor:$phases, I64Attr:$axis);

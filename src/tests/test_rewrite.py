@@ -46,7 +46,7 @@ def simplified(flat):
 
     number: float | complex = 1.0
     kept = []
-    for f in [g for f in flat for g in f._factors()]:
+    for f in [part for whole in flat for part in whole._factors()]:
         if isinstance(f, mr.Identity):
             continue
         if isinstance(f, _Scale):

@@ -11,7 +11,7 @@ for the building blocks (FINUFFT and cuFINUFFT, oneMKL, cuFFT, DUCC0) stay.
 | Algebra: flattening products, adjoints of products, double adjoints | compiler, `MRIDialect.cpp` (3 rewrite patterns) | small rules |
 | Fusing element-wise factors into the passes beside a transform | compiler, `LowerToLinalg.cpp` | general over any product |
 | Reusing buffers, device placement, threads | compiler, `ReuseBuffers.cpp`, `DevicePasses.cpp` | general |
-| Normal operator `A.H @ A` and its simplifications (mask times mask, mask and basis into one matrix per sample, Toeplitz, sets, shared coil loop) | Python, `_linop._product`, `_linop._subspace_kernel`, `NUFFT._toeplitz`, `_encodings._items_normal`, `_with_sets`, `_slices` | hand-written per case, before the compiler sees anything |
+| Normal operator `A.H @ A` and its simplifications (mask times mask, mask and basis into one matrix per sample, Toeplitz, sets, shared coil loop) | The compiler's rules (`NormalRules.cpp`, rules-in-mlir.md); weights and schedules in Python, `_linop._product`, `_linop._gram`, `NUFFT._toeplitz`, `_encodings._items_normal`, `_with_sets`, `_slices` | hand-written per case, before the compiler sees anything |
 | Transforms fused through (line kernels) | compiler, `EmitLines.cpp` | one fixed shape: `left* [pad^H] fft^H middle fft [pad] right*` |
 | Coil maps inside the gridding | Python, `_SenseNUFFT.match` in `_apply._plan`, and `runtime/cuda/nufft_sense.cu` | one fixed pair, card only |
 | Which kernel a product maps to | Python, `_apply._plan` | exact text of the product, then longest runs the catalog holds |
