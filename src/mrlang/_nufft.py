@@ -289,7 +289,7 @@ class _Crossing:
     def __init__(self, host: torch.Tensor, device: torch.device, state: dict) -> None:
         self.host, self.device, self.state = host, device, state
         st = state
-        if "slots" not in st:
+        if "slots" not in st:  # ``wanted``: what the schedule counted on
             from . import _stream
 
             cuda = device.type == "cuda"
@@ -297,7 +297,9 @@ class _Crossing:
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
                 for _ in range(
-                    _slots(host[0].numel() * host.element_size(), device)
+                    SLOTS
+                    or st.get("wanted")
+                    or _slots(host[0].numel() * host.element_size(), device)
                     if two and len(host) > 1
                     else 1
                 )
@@ -819,6 +821,7 @@ class NUFFT(LinearOperator):
             if out is not None:
                 return _around(out)
         try:
+            self._taken = self._scheduled()
             out = self._toeplitz_made()
         finally:
             self.__dict__.pop("_set_plan", {}).clear()
@@ -826,6 +829,11 @@ class NUFFT(LinearOperator):
                 # What making the function used goes back to the card, as
                 # bartorch empties its cache there (end of toeplitz_for).
                 torch.cuda.empty_cache()
+        for f in out._factors():  # as the schedule counted, whatever is free then
+            if self._taken.slots and isinstance(getattr(f, "state", None), dict):
+                own = f.state if isinstance(f, _SetWalk) else None
+                own = f.state.setdefault("slots_", {}) if own is None else own
+                own["wanted"] = self._taken.slots
         self._count_costs(out)
         if key is not None:
             try:
@@ -845,7 +853,7 @@ class NUFFT(LinearOperator):
         if self.traj.device.type != "cuda" or self.toeplitz is not True:
             return
         try:
-            out._costs = {"found": self._schedules(), "chosen": self._scheduled()}
+            out._costs = {"found": self._schedules(), "chosen": self._taken}
         except AttributeError:
             pass
 
@@ -892,7 +900,7 @@ class NUFFT(LinearOperator):
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
         whole = self._whole_axes()
-        taken = self._scheduled()
+        taken = self._taken
         by_sets = any(whole) or taken.name != "grid"
         if not by_sets:
             whole = (False,) * ndim
@@ -1531,7 +1539,7 @@ class NUFFT(LinearOperator):
             real=real,
             has=tuple(has),
             fast=fast,
-            slots=lambda unit: _slots(unit, device),
+            slots=lambda unit: (2, 1) if SLOTS is None else (SLOTS,),
             octet_grid=grid,
         )
 
@@ -1556,7 +1564,7 @@ class NUFFT(LinearOperator):
         if self._part is not None:
             splits = len(self._part)
         else:
-            splits = max(min(int(self._splits), ndim), self._scheduled().splits)
+            splits = max(min(int(self._splits), ndim), self._taken.splits)
         if splits and any(whole):
             raise ValueError("units of the zero-filled grid take no axis on the grid")
         long = tuple(

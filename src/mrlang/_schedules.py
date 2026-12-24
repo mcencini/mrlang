@@ -45,10 +45,12 @@ class Schedule:
     seconds: float  # all coils
     held: int  # bytes on the card for one coil
     splits: int = 0  # axes taken by parity: 2^splits units
+    slots: int = 0  # units on the card at a time; 0: the whole function is
 
     @property
     def label(self) -> str:
-        return f"{self.name}/{2**self.splits}" if self.splits else self.name
+        name = f"{self.name}/{2**self.splits}" if self.splits else self.name
+        return f"{name}, one slot" if self.slots == 1 else name
 
 
 def convolution(coils: int, rank: int, small, long, splits=0, storage=torch.float32):
@@ -100,8 +102,9 @@ def crossed(work: float, unit: int, units: int, slots: int, m) -> float:
 
 
 #: The part of a turn in which the function is not read (the passes along the
-#: outer axes), and may cross into the only slot there is.
-WAITS = 0.6
+#: outer axes), and may cross into the only slot there is.  A40, pairs, 256^3,
+#: rank 4: 404 ms with one slot, 357 with two, 12 ms a crossing of 27.
+WAITS = 0.17
 
 
 def found(
@@ -116,7 +119,7 @@ def found(
     real: bool = True,
     has=("sets", "grid", "lines"),
     fast=lambda splits: False,
-    slots=lambda unit: 2,
+    slots=lambda unit: (2, 1),
     octet_grid=None,
     on_host_from: int = 16 << 20,
     together: int = 16 << 20,
@@ -124,7 +127,8 @@ def found(
     """The schedules in ``has`` with their time and memory on a machine ``m``.
 
     ``long``: the lengths the axes are zero-filled to.  ``fast(splits)``: whether
-    the kernels with the vendor's transform inside take that form."""
+    the kernels with the vendor's transform inside take that form.  ``slots``: of
+    how many units of a function in host memory the card may hold at a time."""
     d, v = len(spatial), math.prod(spatial)
     whole = tuple(whole) or (False,) * d
     entries = rank * (rank + 1) // 2
@@ -139,6 +143,11 @@ def found(
         of = one, rank, spatial, shape, splits, storage
         return coils // one * _seconds("lines", machine, *of)
 
+    def streamed(name, each, unit, units, beside, splits=0):
+        for n in slots(unit):
+            took = crossed(each, unit, units, n, m)
+            out.append(Schedule(name, took, n * unit + beside, splits, n))
+
     def volumes(shape):
         return rank * _cost.between(spatial, shape)
 
@@ -150,10 +159,10 @@ def found(
         count = 2 ** (d - sum(whole))
         unit = number * entries * v
         if count > 1 and count * unit > on_host_from:
-            took, there = crossed(each, unit, count, 2, m), 2 * unit
+            streamed("sets", each, unit, count, 16 * rank * v * some)
         else:
-            took, there = count * each, count * unit
-        out.append(Schedule("sets", took, there + 16 * rank * v * some))
+            held = count * unit + 16 * rank * v * some
+            out.append(Schedule("sets", count * each, held))
     if "grid" in has:
         big = tuple(n if w else 2 * n for n, w in zip(spatial, whole, strict=True))
         b = math.prod(big)
@@ -166,11 +175,9 @@ def found(
         unit = 2 * storage * entries * v
         each = lines(shape, 2, quick)
         if 4 * 8 * entries * v > on_host_from:
-            n = slots(unit)
-            took, there = crossed(each, unit, 4, n, m), n * unit
+            streamed("pairs", each, unit, 4, volumes(shape))
         else:
-            took, there = 4 * each, 4 * unit
-        out.append(Schedule("pairs", took, there + volumes(shape)))
+            out.append(Schedule("pairs", 4 * each, 4 * unit + volumes(shape)))
     if "octet" in has and octet_grid:
         took = lines(octet_grid, 0, quick, torch.float32)
         held = 4 * math.prod(octet_grid) + 8 * octet_grid[0] * spatial[2] * (
@@ -186,11 +193,9 @@ def found(
             unit = storage * entries * math.prod(shape)
             each = lines(shape, splits, quick if fast(splits) else m)
             if splits:
-                n = slots(unit)
-                took, there = crossed(each, unit, 2**splits, n, m), n * unit
+                streamed("lines", each, unit, 2**splits, volumes(shape), splits)
             else:
-                took, there = each, unit
-            out.append(Schedule("lines", took, there + volumes(shape), splits))
+                out.append(Schedule("lines", each, unit + volumes(shape)))
     return out
 
 
@@ -205,7 +210,7 @@ def best(schedules: list[Schedule], budget: int) -> Schedule:
 def table(schedules: list[Schedule], taken: Schedule) -> list[str]:
     """One line for each, cheapest first, the one that was taken marked."""
     return [
-        f"{'*' if s == taken else ' '} {s.label:<8} {1e3 * s.seconds:9.2f} ms "
+        f"{'*' if s == taken else ' '} {s.label:<18} {1e3 * s.seconds:9.2f} ms "
         f"{s.held / 2**20:9.1f} MiB"
         for s in sorted(schedules, key=lambda s: s.seconds)
     ]

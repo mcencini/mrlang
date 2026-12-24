@@ -256,9 +256,10 @@ def test_kernels_on_a_finer_spectrum_and_with_a_scale():
         mr.CoilKernels(k, n, scale=maps[0])
 
 
-def test_a_cpu_takes_a_few_coils_at_a_time():
+def test_a_cpu_takes_a_few_coils_at_a_time(monkeypatch):
     """With room for all of them: as fast, and without every coil's images.
     Not where those are the answer anyway."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)  # a coil a thread
     n, coils = (64, 64, 64), 24
     maps = torch.ones(coils, *n, dtype=torch.complex64)
     A = mr.Sense(maps, mask=torch.ones(n))
@@ -307,9 +308,10 @@ def test_a_kernel_says_whether_it_can_add(case, n):
         assert _runtime.LINE_CALLS["fused"] > before["fused"]
 
 
-def test_many_maps_are_made_a_few_at_a_time():
+def test_many_maps_are_made_a_few_at_a_time(monkeypatch):
     """On the CPU too the maps that kernels stand for are never all there, but
     for images so small that they fit a cache."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)  # a coil a thread
     g = torch.Generator().manual_seed(12)
     n, coils = (64, 64, 64), 20
     k = torch.randn(coils, 6, 6, 6, dtype=torch.complex64, generator=g)

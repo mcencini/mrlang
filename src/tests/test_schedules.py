@@ -63,6 +63,23 @@ def test_the_fastest_that_fits_and_the_leanest_of_equals():
     assert _schedules.best([fast, slower, lean], GiB // 4) == lean  # nothing fits
 
 
+def test_with_little_memory_a_schedule_gives_up_a_slot_and_not_its_kernel(a40):
+    """A40, 256^3, 6 coils, rank 4, 6 GB free: eight units of lines took twice the
+    pairs' time (bartorch keeps those, with its one slot)."""
+    n, long, entries = (256,) * 3, (512,) * 3, 10
+    has = ("sets", "grid", "pairs", "lines")
+    found = _schedules.found(a40, 6, 4, n, long, storage=2, has=has)
+    pairs = [s for s in found if s.name == "pairs"]
+    assert [s.slots for s in pairs] == [2, 1]
+    assert pairs[0].held - pairs[1].held == 2 * 2 * entries * 256**3
+    assert 1.05 < pairs[1].seconds / pairs[0].seconds < 1.3
+    roomy = _schedules.best(found, 2 * pairs[0].held)
+    assert roomy.slots == 2 and roomy.held == pairs[0].held
+    tight = _schedules.best(found, 2 * pairs[0].held - 1)
+    assert tight.slots == 1 and tight.seconds <= pairs[1].seconds
+    assert "one slot" in "\n".join(_schedules.table(found, tight))
+
+
 def test_a_function_on_the_host_crosses_behind_the_work(a40):
     m = dataclasses.replace(a40, crossing=1e9)
     unit = 10**8  # a tenth of a second
@@ -128,6 +145,7 @@ def test_the_default_follows_the_budget(card):
     )
     assert {s.name for s in C._schedules()} == {"sets", "grid"}
     out = type("Out", (), {})()
+    A._taken = A._scheduled()  # as when the function is made
     A._count_costs(out)
     text = "\n".join(_schedules.table(out._costs["found"], out._costs["chosen"]))
     assert "* lines " in text and "MiB" in text
