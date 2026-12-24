@@ -566,12 +566,14 @@ def catalog() -> list[mr.LinearOperator]:
             for storage in (None, torch.bfloat16):
                 C = mr.Coils(c(2, *small), (2, *small), storage=storage)
                 ops.append(C.H @ N @ C)
-            if ndim == 2:  # every slice of a stack through one 2-D function
-                N = Z.H @ F.H @ mr.Diagonal(r(*big), full, storage=kept) @ F @ Z
-                ops.append(N)
-                for storage in (None, torch.bfloat16):
-                    C = mr.Coils(c(2, 2, *small), (2, *small), storage=storage)
-                    ops.append(C.H @ N @ C)
+            # Every slice of a stack through one 2-D function, or several
+            # images or volumes along one trajectory.
+            N = Z.H @ F.H @ mr.Diagonal(r(*big), full, storage=kept) @ F @ Z
+            ops.append(N)
+            for storage in (None, torch.bfloat16):
+                own = (2, 2) if ndim == 2 else (2, 1)
+                C = mr.Coils(c(*own, *small), (2, *small), storage=storage)
+                ops.append(C.H @ N @ C)
         # With a subspace basis: the packed matrix across coefficients.
         for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
             T = weights(3, *big)

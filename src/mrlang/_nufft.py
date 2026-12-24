@@ -821,7 +821,6 @@ class NUFFT(LinearOperator):
             if out is not None:
                 return _around(out)
         try:
-            self._taken = self._scheduled()
             out = self._toeplitz_made()
         finally:
             self.__dict__.pop("_set_plan", {}).clear()
@@ -900,7 +899,7 @@ class NUFFT(LinearOperator):
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
         whole = self._whole_axes()
-        taken = self._taken
+        taken = self._taken = self._scheduled()
         by_sets = any(whole) or taken.name != "grid"
         if not by_sets:
             whole = (False,) * ndim
@@ -1611,9 +1610,8 @@ class NUFFT(LinearOperator):
 
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
-            middle = Diagonal(
-                function(energy).real.contiguous(), full, storage=self.storage
-            )
+            T = function(energy).real.contiguous()
+            middle = Diagonal(T, full, storage=self.storage)
         else:
             # The function of every pair of coefficients, upper triangle
             # only, real when the basis is (as in _on_the_doubled_grid).
