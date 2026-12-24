@@ -14,7 +14,7 @@ import math
 
 import torch
 
-from . import _call, _choices, _stream
+from . import _call, _choices, _lattice, _stream
 from ._autograd import apply_live, live, outside_transforms
 from ._linop import LinearOperator, bare, form, resolved, same
 from ._linop import _Compose as _compose
@@ -145,6 +145,7 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
 def _plan(
     op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
+    op = _lattice.stand_in(op, device, dtype)
     cache = op._kept.setdefault("plans", {}).setdefault(dtype, {})
     if device in cache:
         return cache[device]
@@ -312,14 +313,17 @@ def _costs(op: LinearOperator, found: list[dict]) -> list[dict]:
 
 def describe(op: LinearOperator, device: torch.device) -> str:
     kind = device.type
+    written, op = op, _lattice.stand_in(op, device)
     plan = _plan(op, device)
     where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
-    head = f"{op!r} on {where}: " + (
+    head = f"{written!r} on {where}: " + (
         "1 fused kernel"
         if plan.fused
         else f"{_kernel_count(plan, device)} kernels in sequence"
     )
     lines = [head]
+    if op is not written:
+        lines.append(f"  short transforms: {op._short_why}")
     for i, s in enumerate(plan.steps):
         if _native(s.op):
             label = getattr(s.op, "_label", None)
@@ -386,6 +390,7 @@ def _run(
         raise NotImplementedError(
             "arrays of 2^32 elements or more are not supported on a card"
         )
+    op = _lattice.stand_in(op, x.device, dtype)
     streamed = _stream.run(op, x, _run, out)
     if streamed is not None:
         return streamed
@@ -506,6 +511,15 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     return launch.attempt(x)
 
 
+def _keep_ready(op: LinearOperator, device: torch.device) -> None:
+    """After a run by the long way: what the short one needs, where there is one."""
+    ran = _lattice.stand_in(op, device)
+    plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
+    if plan is not None and plan.launch is not None:
+        whole = ran.__dict__.get("_whole")
+        op._kept["ready"] = plan.launch, None if whole else _stream.find_split(ran)
+
+
 def _leading(op: LinearOperator, x: torch.Tensor) -> tuple[int, ...] | None:
     """The axes of ``x`` in front of the operator's own, or None when ``x``
     does not end in the operator's input shape."""
@@ -542,13 +556,7 @@ class _Each(torch.autograd.Function):
             if got is not into:
                 into.copy_(got)
         if "ready" not in op._kept:
-            plan = op._kept.get("plans", {}).get(torch.complex64, {}).get(x.device)
-            if plan is not None and plan.launch is not None:
-                whole = op.__dict__.get("_whole")
-                op._kept["ready"] = (
-                    plan.launch,
-                    None if whole else _stream.find_split(op),
-                )
+            _keep_ready(op, x.device)
         return y.reshape(*lead, *op.oshape)
 
     @staticmethod
@@ -587,8 +595,5 @@ def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
         return _Followed.apply(x, op)
     y = _Apply.apply(x, op)
     if not ready and not alive:
-        plan = op._kept.get("plans", {}).get(torch.complex64, {}).get(x.device)
-        if plan is not None and plan.launch is not None:
-            whole = op.__dict__.get("_whole")
-            op._kept["ready"] = plan.launch, None if whole else _stream.find_split(op)
+        _keep_ready(op, x.device)
     return y

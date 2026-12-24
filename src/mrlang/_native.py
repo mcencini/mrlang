@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _apply, _call, _priors, _stream
+from . import _apply, _call, _lattice, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._linop import (
@@ -306,6 +306,7 @@ class Program:
         if hasattr(op, "_as_steps") and self.pool.dtype == torch.complex64:
             op._as_steps(self, x, y)  # it knows its own
             return
+        op = _lattice.stand_in(op, self.device, self.pool.dtype)
         split = _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:
             self._through(op, x, y, "runs in slabs")
