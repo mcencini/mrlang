@@ -861,10 +861,21 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
 
 
+def _there_and_back(op: LinearOperator) -> bool:
+    """One transform and its inverse: the kernels that know ``keep``.  Those of
+    a forward or an adjoint alone and of the wave encodings clear their output
+    whatever they are told (compiler/lib/Dialect/MRI/EmitLines.cpp, ``emitChain``)."""
+    ways = [isinstance(f, _Adjoint) for f in op._factors() if _transforms(f)]
+    if len(ways) != 2 or ways[0] == ways[1]:
+        return False
+    inner = [f.op if isinstance(f, _Adjoint) else f for f in op._factors()]
+    return all(f.corner for f in inner if isinstance(f, Pad))
+
+
 def _adds(op: LinearOperator, device: torch.device) -> bool:
     """Whether ``op`` is one generated kernel of a card, which can add its
     answer to what the output holds (``_runtime.tune_lines(keep=1)``)."""
-    if device.type != "cuda":
+    if device.type != "cuda" or not _there_and_back(op):
         return False
     from ._apply import _plan
 
