@@ -454,6 +454,7 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
                                                 "nanoseconds"),
+    python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,
@@ -483,7 +484,10 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
   if (!module)
     return nullptr;
   const std::pair<const char *, PyType_Spec *> types[] = {
-      {"Launch", &launch_spec}, {"Step", &step_spec}, {"Compiled", &compiled_spec}};
+      {"Launch", &launch_spec},
+      {"Step", &step_spec},
+      {"Compiled", &compiled_spec},
+      {"Cut", &cut_spec}};
   for (const auto &[name, spec] : types) {
     PyObject *type = PyType_FromSpec(spec);
     if (!type || PyModule_AddObject(module.get(), name, type) < 0) {
@@ -492,6 +496,8 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
     }
     if (spec == &compiled_spec)
       compiled_type = reinterpret_cast<PyTypeObject *>(type);
+    if (spec == &cut_spec)
+      cut_type = reinterpret_cast<PyTypeObject *>(type);
   }
   return module.release();
 }
