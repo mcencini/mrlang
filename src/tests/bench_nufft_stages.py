@@ -4,6 +4,7 @@ other ways of making it take, each with its peak memory.
 
     python src/tests/bench_nufft_stages.py [case=spirals|radial] [n=256|192]
         [ways=default,passes,...] [card=8G] [reps=10] [exact=0]
+        [tolerance=1e-3,5e-4,1e-4]
 
 ``case=spirals`` is the encoding of bench/gridded_normal.py: 6 coils as k-space
 kernels of 24, rank 4, 500 frames of 6 spirals of 1678 samples.
@@ -90,24 +91,34 @@ def timed(f, reps):
 
 
 def main():
+    tolerances = [float(t) for t in given.get("tolerance", "1e-3").split(",")]
+    exact = {}
+    for i, tolerance in enumerate(tolerances):
+        table(tolerance, exact, i == 0)
+
+
+def table(tolerance, exact, first):
     reps = int(given.get("reps", 10))
-    A, E, x = encoding()
+    A, E, x = encoding(tolerance=tolerance)
     x = x.to("cuda")
     lib = nufft_library("cuda")
     tune = getattr(lib, "mrlang_cuda_nufft_tune", None)
     y = E(x)
-    exact = {}
-    if given.get("exact", "1") != "0":
+    if given.get("exact", "1") != "0" and not exact:
         T, F, _ = encoding(tolerance=1e-6, upsampling=2.0)
-        exact = {"forward": F(x).cpu(), "adjoint": F.H(y).cpu()}
+        exact["y"] = y  # the same samples for every tolerance
+        exact.update(forward=F(x).cpu(), adjoint=F.H(y).cpu())
         T.release()
         del T, F
+    y = exact.get("y", y)
     torch.cuda.empty_cache()
     if "card" in given:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
         ballast = torch.empty(left, dtype=torch.uint8, device="cuda")  # noqa: F841
-    print(f"{torch.cuda.get_device_name()}, {case} {n}^3, {A.samples} samples")
-    print(E.plan("cuda"))
+    if first:
+        print(f"{torch.cuda.get_device_name()}, {case} {n}^3, {A.samples} samples")
+        print(E.plan("cuda"))
+    print(f"tolerance {tolerance:.0e}, upsampling {A.upsampling}")
     print("| way | direction | whole ms | image | FFT | samples | peak MiB | error |")
     ways = given.get("ways", ",".join(WAYS)).split(",") if tune else ["library"]
     for way in ways:
