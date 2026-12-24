@@ -11,15 +11,6 @@ import torch
 from ._linop import Gradient
 
 
-def refuse(G, solver: str) -> None:
-    """An error where a transform in ``G`` has a field."""
-    if any(type(g) is Strained for g in G):
-        raise ValueError(
-            f"{solver} has no place for the field of total generalized variation: "
-            "solve with mr.admm"
-        )
-
-
 class Strained:
     """``(x, v) -> (grad x + v, E v)`` for a field ``v`` of ``D`` images, one a
     differentiated axis, with ``E`` the symmetrized differences, half of
