@@ -23,8 +23,8 @@ from contextvars import ContextVar
 
 _NOW: ContextVar[Keeping | None] = ContextVar("mrlang_keeping", default=None)
 
-#: Images a solver's step works in, ADMM with one prior.
-_WORKING = 8
+#: Images a solver's step and its gradient work in, ADMM with one prior; measured.
+_WORKING = 12
 
 
 def current() -> Keeping | None:
@@ -54,6 +54,7 @@ class Keeping:
         # Beside them, in the backward pass: the images, and those a solver works in;
         # the weights' gradients of a call and of all calls; those inside a patch.
         fixed = (self.calls + _WORKING) * image + 2 * weights + inside
+        cost += cost // 64  # what the allocator adds, 1 % on the CPU
         most = max(self.memory - fixed, 0) // max(cost, 1)
         later = (self.calls - self.done) * patches
         return min(max(most - later, 0), patches)

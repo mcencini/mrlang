@@ -279,3 +279,55 @@ Tried in ADMM (32^3, 20 iterations) and left out:
 - One gradient step in place of the minimization: 19 gradients. The image is as far
   from the converged one after 20 iterations at weights up to 0.01 (9.7e-2); at 0.2 it
   is 7.3e-2 away in place of 4.6e-2, and plain steps end at another image.
+
+## Training an unrolled network in a given memory
+
+`mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
+is held before it. Without `memory=` it takes as little as it can. The gradient is the
+same.
+
+Take ADMM with 8 iterations and a UNet on patches of 32^3. For the gradient, PyTorch
+keeps every result of every iteration, some 400 images' worth in each. Of these:
+
+| what | how it is made again | cost |
+|---|---|---|
+| the steps of the linear solve | not needed: its gradient is one more solve (`docs/design/solvers.md`) | nothing kept |
+| the results inside the network | the patch runs again from the image it was given | a quarter to a third of a step |
+| the image between two iterations | not made again | one image an iteration |
+
+What is decided for the whole network, before it runs:
+
+- **How many patches stay recorded.** All patches of all iterations cost the same time
+  to run again and the same memory to keep, so only their number matters. The last ones
+  stay: the gradient begins with them and gives their memory back, and what runs again
+  later finds it free (`_keeping.py`).
+- **What a recorded patch keeps.** The result of a norm and its activation is made again
+  from the norm's input, which is kept anyway, and so are the weights in half precision
+  (`_networks.lean`). A patch of the UNet keeps 46 MiB in place of 77, in bfloat16 23 in
+  place of 55, with the same gradient to the last bit.
+- **What is not run.** The priors' step after ADMM's last solve does not change the
+  image (`ProximalBlock.finish`). One of 8 runs of the network goes. Weights that only
+  the last iteration has get no gradient, as before.
+
+The numbers for the plan come from the network itself. `_reading.py` runs a patch on
+PyTorch's fake tensors, which have sizes and no values, and reads its arithmetic, what
+it keeps and its peak: 0.2 to 1.3 s once, with nothing allocated. A UNet patch of 32^3
+is 24 GFLOP, a DRUNet patch 213 GFLOP and 190 MiB (95 in bfloat16). A network whose
+control flow looks at values, or that `torch.compile` has compiled, is measured on its
+first patch. Nothing here needs a compiler on the user's machine.
+
+Networks with random layers (dropout) run again with the same numbers and are never
+kept. `checkpoint=True` and `detach=True` leave `memory=` out.
+
+@@TABLES@@
+
+The ideas are PyTorch's activation memory budget, a knapsack over the results of one
+network, and its min-cut partitioner, which finds what is cheap to make again from what
+is kept anyway (both in `torch/_functorch/partitioners.py`). They need the graph that
+`torch.compile` makes, see one network at a time, and do not know that a solve needs no
+steps kept. BART keeps the input of a part and evaluates it again
+(`nlop_checkpoint_create`), as `checkpoint=True` does.
+
+Not done yet: several different denoisers in one network, where time per byte decides;
+images between iterations in host memory while a card is short; both need the transfer
+rates and times of the cost model.
