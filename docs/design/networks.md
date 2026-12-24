@@ -459,6 +459,25 @@ data hold (about 1.5 of them belong to the loss of the benchmark):
   600 GB/s, against 470 ms in the network. A transform needs its whole axis, so patches
   cannot follow it slab by slab without waiting for the last one.
 
+On an A40, from "before" (ce0cb5a) to "now" (4d5e8fd), one run each. The peak is that of
+the step above what it starts from; the start holds the operator, `b`, the image and the
+network, and is smaller for the Cartesian cases through other work merged in between:
+
+| rank 4, 6 coils | a step, s | start, MiB | peak of the step, MiB |
+|---|---|---|---|
+| 192^3, Cartesian | 6.6, 6.6 | 2680, 2032 | 1398, 1382 |
+| 192^3, radial | 14.2, 13.7 | 2744, 2744 | 2303, 2042 |
+| 32x432x496, Cartesian | 6.6, 6.6 | 2608, 1978 | 1408, 1408 |
+| the same with 8 GB | 6.6, 6.6 | 1978, 1978 | 1410, 1419 |
+| 256^3, Cartesian | 14.0, 14.0 | 6224, 4688 | 3174, 2666 |
+| 256^3, radial | 26.8, 27.3 | 6378, 6378 | 4702, 4392 |
+| the same with 8 GB | 44.0, 44.3 | 2157, 1890 | 4818, 4573 |
+
+So the solves hold one image less (two for 192^3 radial), and the step's peak falls
+by up to 500 MiB, until the denoiser's own memory is the highest.
+On a card the images kept for the gradient wait in host memory already, which is why
+less is left to save than on the CPU.
+
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.
 

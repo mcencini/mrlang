@@ -1376,13 +1376,18 @@ def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
     if m.dim() > rank - axis:  # it varies along the axes before the frames
         return None
     m = m.expand(basis.oshape[axis:])  # (frames, *samples)
+    for d in mask._constant:  # once along a readout, not at each of its samples
+        if d > axis:
+            m = m.narrow(d - axis, 0, 1)
     energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
     # Hermitian at every sample, so the upper triangle is the whole of it,
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).
     count = B.shape[1]
     W = torch.empty(
-        (count * (count + 1) // 2, *energy.shape[1:]), dtype=B.dtype, device=m.device
+        (count * (count + 1) // 2, *basis.oshape[axis + 1 :]),
+        dtype=B.dtype,
+        device=m.device,
     )
     lift = (-1, *(1,) * (energy.dim() - 1))
     for hi in range(count):

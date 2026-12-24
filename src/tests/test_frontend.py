@@ -4,6 +4,7 @@ were compiled ahead of time per operator form (tools/build_kernels.py)."""
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _linop
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 SHAPES = [
@@ -908,6 +909,27 @@ def test_subspace_normal_never_forms_the_frames(device):
     assert rel(E.H(frames), want) < 5e-6 and "1 fused kernel" in E.H.plan(device)
     rec = mr.cg(E.N, E.H(E(coeffs)), lam=1e-4, iters=40)
     assert rel(E(rec), E(coeffs)) < 1e-2
+
+
+def test_a_mask_of_whole_readouts_is_reduced_once(monkeypatch):
+    """The matrix of a sample comes from one of each readout, so nothing of the size
+    of all the frames is made on the way."""
+    g = torch.Generator().manual_seed(5)
+    K, T, shape = 3, 20, (6, 5, 16)
+    basis = torch.linalg.qr(torch.randn(T, K, dtype=torch.complex64, generator=g))[0]
+    lines = (torch.rand(T, *shape[:2], 1, generator=g) < 0.4).float()
+    B = mr.Mix(basis, (K, *shape))
+    sizes, taken = [], torch.Tensor.abs
+    monkeypatch.setattr(
+        torch.Tensor, "abs", lambda t: sizes.append(t.numel()) or taken(t)
+    )
+    kernel = _linop._subspace_kernel(mr.Sampling(lines, B.oshape)._factors() + [B, B])
+    assert sizes == [lines.numel()]
+    whole = lines.expand(T, *shape).contiguous()
+    want = _linop._subspace_kernel(mr.Sampling(whole, B.oshape)._factors() + [B, B])
+    assert sizes[1] == whole.numel()
+    assert kernel.weights.shape == want.weights.shape == (6, *shape)
+    assert rel(kernel.weights, want.weights) < 1e-6
 
 
 @pytest.mark.parametrize("device", DEVICES)
