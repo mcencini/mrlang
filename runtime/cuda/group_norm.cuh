@@ -112,16 +112,18 @@ __global__ void partial_stats(const T *__restrict__ x, int64_t group_size, int p
   }
 }
 
-/* Mean and reciprocal standard deviation of each group from its parts. */
-__global__ void finish_stats(const float *__restrict__ partial, int64_t groups, int parts,
-                             float eps, float *__restrict__ stats) {
-  for (int64_t g = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; g < groups;
-       g += (int64_t)blockDim.x * gridDim.x) {
-    welford w = {0.f, 0.f, 0.f};
-    for (int p = 0; p < parts; p++) {
-      const float *in = partial + (g * parts + p) * 3;
-      w = merge(w, welford{in[0], in[1], in[2]});
-    }
+/* Mean and reciprocal standard deviation of group blockIdx.x from its parts, which the threads
+ * share: one after the other they took as long as a convolution. */
+__global__ void finish_stats(const float *__restrict__ partial, int parts, float eps,
+                             float *__restrict__ stats) {
+  const int64_t g = blockIdx.x;
+  welford w = {0.f, 0.f, 0.f};
+  for (int p = threadIdx.x; p < parts; p += THREADS) {
+    const float *in = partial + (g * parts + p) * 3;
+    w = merge(w, welford{in[0], in[1], in[2]});
+  }
+  w = block_merge(w);
+  if (threadIdx.x == 0) {
     stats[2 * g] = w.mean;
     stats[2 * g + 1] = rsqrtf(w.m2 / ((w.count > 0.f) ? w.count : 1.f) + eps);
   }
@@ -267,8 +269,7 @@ cudaError_t run_last(const void *x, void *y, int64_t items, int64_t channels, in
   partial_stats_last<T>
       <<<dim3((unsigned)items, parts), THREADS, entries * sizeof(welford), stream>>>(
           (const T *)x, voxels, (int)channels, groups, parts, partial);
-  finish_stats<<<(unsigned)((n_groups + 127) / 128), 128, 0, stream>>>(partial, n_groups, parts,
-                                                                       eps, stats);
+  finish_stats<<<(unsigned)n_groups, THREADS, 0, stream>>>(partial, parts, eps, stats);
   coefficients<<<(unsigned)((items * channels + 127) / 128), 128, 0, stream>>>(
       items, (int)channels, per_group, stats, weight, bias, scale, shift, ab);
 
@@ -292,8 +293,7 @@ cudaError_t run(const void *x, void *y, int64_t items, int64_t channels, int64_t
 
   partial_stats<T><<<dim3((unsigned)n_groups, parts), THREADS, 0, stream>>>(
       (const T *)x, group_size, parts, partial);
-  finish_stats<<<(unsigned)((n_groups + 127) / 128), 128, 0, stream>>>(partial, n_groups, parts,
-                                                                       eps, stats);
+  finish_stats<<<(unsigned)n_groups, THREADS, 0, stream>>>(partial, parts, eps, stats);
 
   int64_t ychunks = (voxels + THREADS * 8 - 1) / (THREADS * 8);
   ychunks = (ychunks < 1) ? 1 : (ychunks > 65535) ? 65535 : ychunks;
@@ -312,12 +312,27 @@ template <int Silu> __device__ __forceinline__ float slope(float y) {
   return s * (1.f + y * (1.f - s));
 }
 
+/* The sums of a block's threads, in thread 0. */
+__device__ float2 block_sum(float2 s) {
+  __shared__ float2 warps[THREADS / 32];
+
+  for (int offset = 16; offset > 0; offset /= 2) {
+    s.x += __shfl_down_sync(0xffffffffu, s.x, offset);
+    s.y += __shfl_down_sync(0xffffffffu, s.y, offset);
+  }
+  if (threadIdx.x % 32 == 0)
+    warps[threadIdx.x / 32] = s;
+  __syncthreads();
+  if (threadIdx.x == 0)
+    for (int w = 1; w < THREADS / 32; w++)
+      s = make_float2(s.x + warps[w].x, s.y + warps[w].y);
+  return s;
+}
+
 template <typename T, int Silu>
 __global__ void pull_sums(const T *__restrict__ x, const T *__restrict__ g, int64_t channels,
                           int64_t voxels, int per_group, int parts, Affine affine,
                           const float *__restrict__ stats, float *__restrict__ partial) {
-  __shared__ float2 warps[THREADS / 32];
-
   const int64_t row = blockIdx.x, c = row % channels;
   const int64_t group = row / channels * (channels / per_group) + c / per_group;
   const Channel k = affine.channel(stats, row, c, group);
@@ -332,21 +347,10 @@ __global__ void pull_sums(const T *__restrict__ x, const T *__restrict__ g, int6
     s0 += h;
     s1 += h * ((v - k.mean) * k.rstd);
   }
-  for (int offset = 16; offset > 0; offset /= 2) {
-    s0 += __shfl_down_sync(0xffffffffu, s0, offset);
-    s1 += __shfl_down_sync(0xffffffffu, s1, offset);
-  }
-  if (threadIdx.x % 32 == 0)
-    warps[threadIdx.x / 32] = make_float2(s0, s1);
-  __syncthreads();
+  const float2 sum = block_sum(make_float2(s0, s1));
   if (threadIdx.x == 0) {
-    s0 = s1 = 0.f;
-    for (int w = 0; w < THREADS / 32; w++) {
-      s0 += warps[w].x;
-      s1 += warps[w].y;
-    }
-    partial[2 * (row * parts + blockIdx.y)] = s0;
-    partial[2 * (row * parts + blockIdx.y) + 1] = s1;
+    partial[2 * (row * parts + blockIdx.y)] = sum.x;
+    partial[2 * (row * parts + blockIdx.y) + 1] = sum.y;
   }
 }
 
@@ -400,30 +404,37 @@ __global__ void pull_sums_last(const T *__restrict__ x, const T *__restrict__ g,
   }
 }
 
-/* S0 and S1 of every row, and m0 and m1 of every group. */
-__global__ void pull_groups(const float *__restrict__ partial, int64_t groups, int64_t channels,
-                            int64_t voxels, int per_group, int parts, Affine affine,
-                            const float *__restrict__ stats, float *__restrict__ sums,
+/* S0 and S1 of row blockIdx.x. */
+__global__ void pull_rows(const float *__restrict__ partial, int parts, float *__restrict__ sums) {
+  const int64_t row = blockIdx.x;
+  float2 s = make_float2(0.f, 0.f);
+  for (int p = threadIdx.x; p < parts; p += THREADS) {
+    s.x += partial[2 * (row * parts + p)];
+    s.y += partial[2 * (row * parts + p) + 1];
+  }
+  s = block_sum(s);
+  if (threadIdx.x == 0) {
+    sums[2 * row] = s.x;
+    sums[2 * row + 1] = s.y;
+  }
+}
+
+/* m0 and m1 of group blockIdx.x. */
+__global__ void pull_groups(const float *__restrict__ sums, int64_t channels, int64_t voxels,
+                            int per_group, Affine affine, const float *__restrict__ stats,
                             float *__restrict__ back) {
-  const int64_t per_item = channels / per_group;
-  for (int64_t g = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; g < groups;
-       g += (int64_t)blockDim.x * gridDim.x) {
-    double m0 = 0., m1 = 0.;
-    for (int j = 0; j < per_group; j++) {
-      const int64_t c = g % per_item * per_group + j, row = g / per_item * channels + c;
-      double s0 = 0., s1 = 0.;
-      for (int p = 0; p < parts; p++) {
-        s0 += partial[2 * (row * parts + p)];
-        s1 += partial[2 * (row * parts + p) + 1];
-      }
-      sums[2 * row] = (float)s0;
-      sums[2 * row + 1] = (float)s1;
-      const Channel k = affine.channel(stats, row, c, g);
-      m0 += k.w * k.s * s0;
-      m1 += k.w * k.s * s1;
-    }
-    back[2 * g] = (float)(m0 / ((double)per_group * voxels));
-    back[2 * g + 1] = (float)(m1 / ((double)per_group * voxels));
+  const int64_t g = blockIdx.x, per_item = channels / per_group;
+  float2 m = make_float2(0.f, 0.f);
+  for (int j = threadIdx.x; j < per_group; j += THREADS) {
+    const int64_t c = g % per_item * per_group + j, row = g / per_item * channels + c;
+    const Channel k = affine.channel(stats, row, c, g);
+    m.x += k.w * k.s * sums[2 * row];
+    m.y += k.w * k.s * sums[2 * row + 1];
+  }
+  m = block_sum(m);
+  if (threadIdx.x == 0) {
+    back[2 * g] = m.x / ((float)per_group * voxels);
+    back[2 * g + 1] = m.y / ((float)per_group * voxels);
   }
 }
 
@@ -498,8 +509,9 @@ cudaError_t run_pull(const void *x, const void *g, void *dx, int64_t items, int6
   else
     pull_sums<T, Silu><<<dim3((unsigned)rows, parts), THREADS, 0, stream>>>(
         (const T *)x, (const T *)g, channels, voxels, per_group, parts, affine, stats, partial);
-  pull_groups<<<(unsigned)((n_groups + 127) / 128), 128, 0, stream>>>(
-      partial, n_groups, channels, voxels, per_group, parts, affine, stats, sums, back);
+  pull_rows<<<(unsigned)rows, THREADS, 0, stream>>>(partial, parts, sums);
+  pull_groups<<<(unsigned)n_groups, THREADS, 0, stream>>>(sums, channels, voxels, per_group, affine,
+                                                          stats, back);
   if (last) {
     float *table = back + 2 * n_groups;
     pull_coefficients<<<(unsigned)((rows + 127) / 128), 128, 0, stream>>>(
