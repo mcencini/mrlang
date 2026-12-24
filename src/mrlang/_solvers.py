@@ -181,10 +181,10 @@ def _cg(
             args = (normal, b.to(device), lam, _to(x0, device), *args[4:])
             return _cg_in_python(*args).to(b.device)
     # The preconditioner reads r, so r is not apart from it.
-    apart = _stream.apart(b, vectors, device, 2 if precond is None else 1)
+    apart = _stream.apart(b, vectors, device, [1] * (2 if precond is None else 1))
     with _stream.reserve(b, vectors - apart, device):
         x = _native.cg(*args, device=device, apart=apart)
-    return x.to(b.device)
+    return _native.home(x, b.device)
 
 
 def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
@@ -532,6 +532,7 @@ def admm(
     hogwild: bool = False,
     monitor: Callable[[int, torch.Tensor], None] | None = None,
     precond=None,
+    device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """ADMM for ``min_x 1/2 ||A x - y||^2 + sum_j g_j(G_j x)`` with
     ``normal = A.N`` and ``b = A.H(y)``.
@@ -568,6 +569,18 @@ def admm(
       as it is, whatever ``rho``.
     - ``monitor(i, x)`` is called after every iteration; it must not change
       ``x``.
+    - ``device``: where it runs, by default where ``b`` is, to where the image
+      returns.  With ``b`` in host memory and ``device="cuda"`` it stays there
+      (under ``torch.no_grad()``).
+
+    On a card that is short of memory (see ``mr.memory``) the duals, the splits,
+    the image and the residual stay in page-locked host memory, as many as are
+    needed, where the card reaches them.  Then the search direction and its
+    image under the operator are all the card holds, and their memory is free
+    while a prior that is called back runs.  It gets its argument on the card, or
+    in host memory if it says so (``ImplicitPrior(from_host=True)``; a
+    ``mr.Denoiser`` does).  Splits behind a transform (total
+    variation), and everything where residuals are computed, stay on the card.
 
     The residuals cost one more adjoint ``G_j^H`` per iteration and are only
     computed for ``abstol``, ``reltol`` or ``dynamic_rho``.
@@ -577,7 +590,9 @@ def admm(
     prior of one's own depends on.  The gradient is that of the converged
     solution and takes one more run of as many iterations; no iterates are
     stored.  For the gradient
-    of a few iterations as they were run, use ``mr.ADMMBlock``.
+    of a few iterations as they were run, use ``mr.ADMMBlock``.  Under
+    ``torch.no_grad()`` a prior is applied once less, since the image does not
+    depend on its last step: that counts when it is a network.
     """
     priors = [priors] if hasattr(priors, "prox") else list(priors)
     if not priors:
@@ -594,6 +609,17 @@ def admm(
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
 
+    recording = torch.is_grad_enabled()
+    device = _stream._device(b.device if device is None else torch.device(device))
+    if recording and device != b.device:
+        # The derivative is taken there too: at the priors' arguments.
+        given = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
+        given |= dict(alpha=alpha, abstol=abstol, reltol=reltol, mu=mu)
+        given |= dict(dynamic_rho=dynamic_rho, dynamic_tau=dynamic_tau)
+        given |= dict(relative_norm=relative_norm, tau_max=tau_max, hogwild=hogwild)
+        given |= dict(x0=_to(x0, device), monitor=monitor, precond=precond)
+        return admm(normal, b.to(device), priors, **given).to(b.device)
+
     balance = _Balance(
         abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
     )
@@ -608,15 +634,25 @@ def admm(
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
-    precond = _precond.bind(precond, G, b)
+    like = b.new_empty(1, device=device).expand(b.shape)
+    precond = _precond.bind(precond, G, like)
     inner = {"iters": _inner(cg_iters, precond), "tol": cg_tol, "check": 1}
-    recording = torch.is_grad_enabled()
     how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
-    with _stream.reserve(b, vectors), torch.no_grad():
+    order, parts = _native.movable(priors, G, balance, x0, precond)
+    parts = [
+        sizes[k[1]] / unit if n is None else n
+        for k, n in zip(order, parts, strict=True)
+    ]
+    if _native.library(b, device) is None:
+        parts = []
+    apart = _stream.apart(b, vectors, device, parts)
+    vectors -= sum(parts[:apart])
+    where = {"device": device, "apart": apart}
+    with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
-        x, u, rho = _run_admm(
-            normal, b, counted, G, rhos, x0, balance, hogwild, monitor, **how
-        )
+        given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
+        x, u, rho = _run_admm(*given, **how, **where, image_only=not recording)
+    x = _native.home(x, b.device)
     if not recording or not iters:
         return x
     return _admm_solution(x, u, rho, normal, b, priors, G, vectors, how)
@@ -637,11 +673,18 @@ def _run_admm(
     inner,
     alpha,
     precond=None,
+    image_only=False,
+    device=None,
+    apart=0,
 ):
-    """The image, the scaled duals and the last ``rho``."""
+    """The image, the scaled duals and the last ``rho``; with ``image_only``
+    the duals are those before the last step of the priors, which is left out."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
-    run = _admm if _native.library(b) is None else _native.admm
-    return run(
+    device = b.device if device is None else device
+    run, more = _native.admm, {"device": device, "apart": apart}
+    if _native.library(b, device) is None:
+        run, more, b, x0 = _admm, {}, b.to(device), _to(x0, device)
+    x, u, rho = run(
         normal,
         b,
         priors,
@@ -655,7 +698,10 @@ def _run_admm(
         hogwild,
         monitor,
         precond,
+        image_only,
+        **more,
     )
+    return x, u if image_only else [v.to(device) for v in u], rho
 
 
 def _inner(cg_iters: int | None, precond) -> int:
@@ -712,7 +758,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, vectors):
             steps = [ahead(i) for i in range(len(G))]
-            return _run_admm(normal, db, steps, G, [rho], **how)[0]
+            return _run_admm(normal, db, steps, G, [rho], **how, image_only=True)[0]
 
     return ProximalSolution.apply(x, adjoint, tangent, source, *[p[i] for i in given])
 
@@ -763,6 +809,7 @@ def _admm(
     hogwild,
     monitor,
     precond=None,
+    image_only=False,
 ):
     """The same loop in PyTorch, as `_cg_in_python`."""
     rho = rhos[0]
@@ -815,6 +862,10 @@ def _admm(
         at = None if precond is None else _At(precond, rho)
         x = _cg(system, rhs, rho * identities, x, **inner, precond=at)
         del rhs
+        if image_only and i + 1 == iters and not balance.wanted:
+            if monitor is not None:
+                monitor(i, x)
+            break
 
         if balance.wanted:
             change, duals = torch.zeros_like(b), torch.zeros_like(b)

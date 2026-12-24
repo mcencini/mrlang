@@ -2,6 +2,7 @@
 
     python tools/build_kernels.py            # into src/mrlang/_kernels
     python tools/build_kernels.py --models   # only the signal models' libraries
+    python tools/build_kernels.py --kernels  # all but those
     python tools/build_kernels.py --target windows-x86_64 [output directory]
 
 ``--target`` builds the CPU libraries of another platform (linux-aarch64,
@@ -221,8 +222,10 @@ def catalog() -> list[mr.LinearOperator]:
         # mask and basis collapse into a matrix per sample.
         for basis in (c(2, 2), r(2, 2)):
             B = mr.Mix(basis, C.oshape, axis=1)
-            A = mr.Sampling(mask, C.oshape) @ B @ F @ C
-            ops.extend([A, A.H, A.N])
+            for storage in (None, torch.bfloat16):
+                Cs = mr.Coils(maps, (2, *(2,) * ndim), storage=storage)
+                A = mr.Sampling(mask, C.oshape) @ B @ F @ Cs
+                ops.extend([A, A.H, A.N])
         mask = r(*(2,) * ndim)
         # Single-coil.
         F1 = mr.FFT(mask.shape, axes=tuple(range(ndim)), centred=True)
@@ -392,6 +395,11 @@ def catalog() -> list[mr.LinearOperator]:
         for mask in (None, r(*small)):
             A = _encodings._slices(c(2, 1, *small), (2, *small), mask, c(2, *small))
             ops.extend([A @ X, X.H @ A.H, X.H @ A.N @ X])
+            # The same with weights along the readout alone, also for one coil.
+            line = c(2, *(1,) * (ndim - 1), 2)
+            for count in (2, 1):
+                A = _encodings._slices(c(count, 1, *small), (2, *small), mask, line)
+                ops.extend([A, A.H, A.N, A @ X, X.H @ A.H, X.H @ A.N @ X])
         M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
         for storage in (None, torch.bfloat16):
             K = mr.Diagonal(r(*small), (2, *small), storage=storage)
@@ -413,7 +421,7 @@ def catalog() -> list[mr.LinearOperator]:
         encodes = (2,) * (ndim - 1)
         for centred in (True, False):
             for mask in (None, r(*encodes, 4)):
-                for basis in (None, c(2, 2)):
+                for basis in (None, r(2, 2), c(2, 2)):
                     if basis is not None and (mask is None or not centred):
                         continue
                     W = mr.Wave(
@@ -591,26 +599,74 @@ def model_catalog() -> list[mr.LinearOperator]:
     ops: list[mr.LinearOperator] = []
     for rank in range(2, 6):
         ops.append(mr.RealPart((2,) * rank, 1))
+        if rank < 5:
+            real = mr.RealPart((2,) * rank, 1, c(*(2,) * (rank - 1)))
+            ops += [real, real.H]
     for ndim in (2, 3):
         space = (2,) * ndim
         J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)
-        ops.extend([J, J.H, J.N])
-        images = (2, *space)
-        C = mr.Coils(c(2, 1, *space), images)
-        F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
-        P = mr.Sampling(r(2, *space), C.oshape)
-        F1 = mr.FFT(images, axes=tuple(range(1, ndim + 1)), centred=True)
-        encodings = [F @ C, P @ F @ C, mr.Sampling(r(*images)) @ F1]
-        for basis in (c(2, 2), r(2, 2)):
-            encodings.append(P @ mr.Mix(basis, C.oshape, axis=1) @ F @ C)
-        for E in encodings:
-            ops.extend([E @ J, J.H @ E.H, J.H @ E.N @ J])
-        # A non-Cartesian series on one trajectory, without gridding.
-        big = (4,) * ndim
-        Z = mr.Resize((2, 2, *big), (2, 2, *space))
-        Fz = mr.FFT(Z.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
-        T = mr.Diagonal(r(*big), Z.oshape)
-        ops.append(J.H @ C.H @ Z.H @ Fz.H @ T @ Fz @ Z @ C @ J)
+        ops += _around_a_model(J, ndim)
+        # Real but for the amplitude, in half precision: what solvers keep.
+        scaled = mr.RealPart((3, *space), 2, c(*space))
+        w = r(2, 3, *space).to(torch.bfloat16)
+        ops += _around_a_model(mr.Mix(w, (3, *space), axis=0) @ scaled, ndim)
+    # The same for a list of voxels.
+    J = mr.Mix(r(2, 3, 2).to(torch.bfloat16), (3, 2), axis=0)
+    J = J @ mr.RealPart((3, 2), 2, c(2))
+    return [*ops, J, J.H, J.N]
+
+
+def _around_a_model(J: mr.LinearOperator, ndim: int) -> list[mr.LinearOperator]:
+    from mrlang._linop import Pad
+    from mrlang._nufft import _Ramp
+
+    ops: list[mr.LinearOperator] = []
+    space = (2,) * ndim
+    ops.extend([J, J.H, J.N])
+    images = (2, *space)
+    C = mr.Coils(c(2, 1, *space), images)
+    F = mr.FFT(C.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
+    P = mr.Sampling(r(2, *space), C.oshape)
+    F1 = mr.FFT(images, axes=tuple(range(1, ndim + 1)), centred=True)
+    encodings = [F @ C, P @ F @ C, mr.Sampling(r(*images)) @ F1]
+    for basis in (c(2, 2), r(2, 2)):
+        encodings.append(P @ mr.Mix(basis, C.oshape, axis=1) @ F @ C)
+    for E in encodings:
+        ops.extend([E @ J, J.H @ E.H, J.H @ E.N @ J])
+    # A non-Cartesian series on one trajectory, without gridding.
+    big = (4,) * ndim
+    Z = mr.Resize((2, 2, *big), (2, 2, *space))
+    Fz = mr.FFT(Z.oshape, axes=tuple(range(2, ndim + 2)), centred=True)
+    T = mr.Diagonal(r(*big), Z.oshape)
+    ops.append(J.H @ C.H @ Z.H @ Fz.H @ T @ Fz @ Z @ C @ J)
+    # On a temporal basis, as NUFFT._zero_filled writes it: the zeros
+    # after the image and the packed matrix across coefficients.  The
+    # line kernels load through J and store through its adjoint.
+    full = (2, 2, *big)
+    Zc = Pad((2, 2, *space), full, corner=True)
+    Fc = mr.FFT(full, axes=tuple(range(2, ndim + 2)), centred=False)
+    for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
+        K = mr.Mix(weights(3, *big), full, axis=1, storage=kept, packed=True)
+        for maps in (c(2, 1, *space), c(2, 2, *space)):
+            C = mr.Coils(maps, images)
+            ops.append(J.H @ C.H @ Zc.H @ Fc.H @ K @ Fc @ Zc @ C @ J)
+    # And a unit at a time (NUFFT._units), the first axes by parity.
+    for splits in (1, 2, 3) if ndim == 3 else ():
+        half = tuple(2 if a < splits else 4 for a in range(3))
+        full = (2, 2, *half)
+        Zc = Pad((2, 2, *space), full, corner=True)
+        Fc = mr.FFT(full, axes=(2, 3, 4), centred=False)
+        R = None
+        for axis in range(splits):
+            one = _Ramp(c(2, *(1,) * (2 - axis)), (2, 2, *space))
+            R = one if R is None else R @ one
+        for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
+            T = weights(3, *half)
+            K = mr.Mix(T, full, axis=1, storage=kept, packed=True)
+            core = R.H @ Zc.H @ Fc.H @ K @ Fc @ Zc @ R
+            for maps in (c(2, 1, *space), c(2, 2, *space)):
+                C = mr.Coils(maps, images)
+                ops.append(J.H @ C.H @ core @ C @ J)
     return ops
 
 
@@ -684,6 +740,7 @@ def main() -> None:
     parser.add_argument("out", nargs="?", type=pathlib.Path)
     parser.add_argument("--double", action="store_true")
     parser.add_argument("--models", action="store_true")
+    parser.add_argument("--kernels", action="store_true", help="all but the models")
     parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
     args = parser.parse_args()
     target = TARGETS[args.target]
@@ -699,9 +756,10 @@ def main() -> None:
     # The runtime first: on Windows the kernels link against its import library.
     for kind in kinds:
         build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
-    linear = both_parities(model_catalog())
-    for kind in kinds:
-        build("models", kind, linear + epg_forms(kind), out, target)
+    if not args.kernels:
+        linear = both_parities(model_catalog())
+        for kind in kinds:
+            build("models", kind, linear + epg_forms(kind), out, target)
     if args.models:
         return
     forms = both_parities(catalog())

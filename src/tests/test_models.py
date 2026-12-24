@@ -2021,7 +2021,104 @@ def test_transmit_arrays_that_do_not_fit():
         mr.MRF([10.0], 12.0)(T1, T2, transmit=array_of(4))
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_derivative_a_solver_keeps(device):
+    """Real, in half precision, the amplitude apart: a quarter of the bytes and
+    the same operator but for the rounding, in the arrays it was given."""
+    shape = (30, 20)
+    s = mr.MRF(60 * torch.rand(40, generator=gen(3)), 12.0, TI=20.0)
+    M = s.operator(shape, "T1", "T2", bounds={k: BOUNDS[k] for k in ("T1", "T2")})
+    T1, T2, amplitude = (v.reshape(shape) for v in tissue(600, device))
+    x = M.initial(amplitude * (1 + 1j), T1=T1, T2=T2)
+    y, J = M._approximate(M.initial(1.0, T1=900.0, T2=90.0).to(device), None)
+    w = J._factors()[0].weights
+    y, again = M._approximate(x, J)
+    want, exact = M._evaluate_and_linearize(x)
+    assert again is J and w.dtype == torch.bfloat16
+    assert w.numel() * 2 * 4 == exact._factors()[0].weights.numel() * 8
+    assert rel(y, want) < 1e-6
+    d = torch.randn(x.shape, dtype=torch.complex64, generator=gen(4)).to(device)
+    v = torch.randn(y.shape, dtype=torch.complex64, generator=gen(5)).to(device)
+    assert rel(J(d), exact(d)) < 3e-3 and rel(J.H(v), exact.H(v)) < 3e-3
+    assert rel(J.N(d), exact.N(d)) < 5e-3
+    # A signal that is not real is kept as it was.
+    turns = torch.polar(torch.ones(2, 40), torch.arange(80.0).reshape(2, 40))
+    turned = s.operator(shape, "T1", "T2", bounds=M.bounds, basis=turns / 40**0.5)
+    kept = turned._approximate(x, None)[1]._factors()[0].weights
+    assert kept.dtype == torch.complex64
+
+
 def test_what_does_not_go_with_flow():
     one = torch.ones(1)
     with pytest.raises(ValueError, match="crusher_dephasing_rad"):
         mr.MRF([10.0], 12.0)(800 * one, 80 * one, velocity=one)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("splits", [0, 1, 2, 3])
+@pytest.mark.parametrize("basis", ["real", "complex"])
+@pytest.mark.parametrize("coils", [1, 3])
+@pytest.mark.parametrize("rounded", [False, True])
+def test_a_model_inside_the_toeplitz_normal(device, splits, basis, coils, rounded):
+    """``J^H E^H E J`` is one kernel (or one for each unit of the function)
+    that has no coefficient images, and equals its parts one by one."""
+    g, shape = gen(12), (10, 12, 8)
+    n = math.prod(shape)
+    B = torch.linalg.qr(torch.randn(40, 4, dtype=torch.complex64, generator=g))[0]
+    B = (B if basis == "complex" else B.real).mT.contiguous().to(device)
+    s = mr.MRF(60 * torch.rand(40, generator=g), 12.0, TI=20.0)
+    bounds = {k: BOUNDS[k] for k in ("T1", "T2")}
+    wide = B.to(torch.complex64)
+    M = s.operator(shape, "T1", "T2", bounds=bounds, basis=wide)
+    T1, T2, _ = (v.reshape(shape) for v in tissue(n, device))
+    at = M.initial(1 - 0.5j, T1=T1, T2=T2)
+    J = M._approximate(at, None)[1] if rounded else M.linearize(at)
+    small = rounded and basis == "real"
+    kept = torch.bfloat16 if small else torch.complex64
+    assert J._factors()[0].weights.dtype == kept
+    maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g).to(device)
+    traj = (torch.rand(40, 50, 3, generator=g) - 0.5) * torch.tensor(shape)
+    E = mr.Sense(maps, traj=traj.to(device), basis=B, toeplitz="lines")
+    next(f for f in E._factors() if isinstance(f, mr.NUFFT))._splits = splits
+    N = (E @ J).N
+    x = torch.randn(J.ishape, dtype=torch.complex64, generator=g).to(device)
+    assert rel(N(x), J.H(E.N(J(x)))) < 2e-5
+    if not splits:
+        assert "1 fused kernel" in N.plan()
+    else:
+        assert "_SetWalk" in type(N).__name__
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_pulse_played_in_parts_relaxes_while_it_plays(device):
+    """Against the Bloch equations through the pulse at the slice's centre,
+    and against the whole pulse where nothing relaxes."""
+    shape, seconds, flip = mr.PulseShape.sinc(2.0, 4.0, samples=240), 2e-3, 1.2
+    b1 = shape.waveform / shape.waveform.sum() * flip
+    b1 = b1.to(torch.float32) / (2 * math.pi * 42.577478518e6 * shape.dwell_s)
+    T1, T2 = torch.tensor([50.0, 800.0]), torch.tensor([1.0, 5.0])
+    want = mr.play_pulse(
+        *(b1.to(torch.complex64), shape.dwell_s),
+        positions=torch.zeros(2, 3),
+        gradient=torch.zeros(240, 3),
+        T1=T1,
+        T2=T2,
+    )
+    want = want[:, 0] + 1j * want[:, 1]
+
+    def signal(parts, T1, T2, spins=1):
+        train = mr.Train()
+        if parts == 1:
+            train.wait(seconds / 2).pulse(flip, 0.0, shape).wait(seconds / 2)
+        else:
+            train.pulse(flip, 0.0, shape, parts=parts)
+        assert train.duration == pytest.approx(seconds)
+        s = mr.EPGSequence(train.sample(), states=1, slice_samples=spins)
+        return s(T1.to(device), T2.to(device))[0].cpu()
+
+    off = [rel(signal(n, T1, T2).abs(), want.abs()) for n in (1, 6, 24)]
+    assert off[2] < 2e-4 and off[2] < 0.2 * off[1] < 0.1 * off[0]
+    slow = torch.tensor([1e9])
+    assert rel(signal(6, slow, slow, 11), signal(1, slow, slow, 11)) < 1e-4
+    with pytest.raises(ValueError, match="with a shape"):
+        mr.Train().pulse(flip, parts=2)

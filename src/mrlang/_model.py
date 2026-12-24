@@ -20,11 +20,11 @@ import torch
 from . import _native, _stream
 from ._algebra import Identity
 from ._autograd import tracked
-from ._linop import LinearOperator, Mix, RealPart
+from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
 from ._precond import around
 from ._sequences import SequenceModel, jacobian_room
-from ._solvers import _dot, cg
+from ._solvers import _dot, _run_fista, cg, max_eig
 from ._torchop import TorchOp
 
 
@@ -367,7 +367,7 @@ class _Problem:
     def at(self, x: torch.Tensor):
         """The signal (or its images), what the encoding's normal operator
         makes of it, and the derivative."""
-        s, J = self.inner._evaluate_and_linearize(x)
+        s, J = self.inner._approximate(x, None)
         return s, self.E.N(s) if self.E is not None else s, J
 
     def normal(self, J: LinearOperator) -> LinearOperator:
@@ -449,7 +449,20 @@ class IRGNMBlock(torch.nn.Module):
     as wanted; ``state.x`` is the iterate.  Step ``k`` uses ``alpha`` decayed
     ``k`` times by ``alpha <- (alpha - alpha_min) / redu + alpha_min``.
 
-    ``precond``: as for ``gauss_newton``, without ``inner``.
+    With ``prior`` instead, BART's ``moba``: the weight of the prior falls
+    with ``alpha``, and ``u`` minimizes ``1/2 ||J u - r||^2 + alpha (g(xref + u)
+    + 1/2 <u, ridge u>)`` by at most ``cg_iters`` steps of ``fista`` from where
+    the last step ended, 10 in the first step, 20 in the second, and so on.
+    ``ridge`` weights ``alpha`` per unknown (one everywhere by default, 0 where
+    the prior alone acts) and broadcasts over them; ``cg_tol`` is relative to
+    ``alpha``; ``step`` is that of ``fista`` relative to the longest safe one;
+    ``xref`` is zero.  (BART ``src/moba/iter_l1.c``.)
+
+    ``relax=(steps, ratio)`` goes only ``ratio`` of the way in the first
+    ``steps`` steps, for a model far from linear at the start.  (BART's
+    ``--pusteps`` and ``--ratio``.)
+
+    ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.
 
     ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
     A step is differentiable by the data, ``xref`` and the parameters, forward
@@ -474,6 +487,10 @@ class IRGNMBlock(torch.nn.Module):
         cg_iters: int = 30,
         cg_tol: float = 0.0,
         inner: Callable | None = None,
+        prior=None,
+        ridge: torch.Tensor | None = None,
+        step: float = 0.9,
+        relax: tuple[int, float] = (0, 1.0),
         precond=None,
     ) -> None:
         super().__init__()
@@ -483,7 +500,13 @@ class IRGNMBlock(torch.nn.Module):
         self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
         if inner is not None and precond is not None:
             raise ValueError("a preconditioner goes to the solver in inner")
+        if prior is not None and (inner is not None or precond is not None):
+            raise ValueError("a prior is solved for by fista: no inner, no precond")
+        if ridge is not None and prior is None:
+            raise ValueError("ridge goes with a prior")
         self.inner, self.precond = inner, precond
+        self.prior, self.ridge, self.step = prior, ridge, float(step)
+        self.relax = relax
 
     def start(
         self,
@@ -493,6 +516,8 @@ class IRGNMBlock(torch.nn.Module):
         xref: torch.Tensor | None = None,
     ) -> IRGNMBlock.State:
         """``xref``, the centre of the regularization, is zero by default."""
+        if xref is not None and self.prior is not None:
+            raise ValueError("with a prior the regularization is centred on zero")
         xref = torch.zeros_like(x0) if xref is None else xref
         return self.State(x0, xref, _Problem(as_nonlinear(F), y))
 
@@ -509,7 +534,9 @@ class IRGNMBlock(torch.nn.Module):
         gradient, normal = J.H(problem.b - Ns), problem.normal(J)
         # On the device only for a derivative: a number costs no transfer.
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
-        if self.inner is None:
+        if self.prior is not None:
+            new = self._with_prior(gradient.add_(normal(x)), normal, x, state.k)
+        elif self.inner is None:
             rhs = gradient - scale * (x - xref)
             M = around(self.precond, J, float(alpha.detach()))
             settings = {"iters": self.cg_iters, "tol": self.cg_tol, "precond": M}
@@ -519,7 +546,33 @@ class IRGNMBlock(torch.nn.Module):
             damped = normal + float(alpha) * Identity(normal.ishape)
             u = self.inner(damped, gradient + normal(x - xref))
             new = xref + u.to(x.dtype)
+        steps, ratio = self.relax
+        if state.k < steps:
+            new = x + ratio * (new - x)
         return dataclasses.replace(state, x=new, k=state.k + 1)
+
+    def _with_prior(self, b, normal, x, k: int) -> torch.Tensor:
+        alpha = float(self.weight(k))
+        ridge = Identity(normal.ishape)
+        if self.ridge is not None:
+            weights = self.ridge.to(b.device, torch.float32).expand(b.shape)
+            ridge = Diagonal(weights.contiguous())
+        with torch.no_grad():
+            step = self.step / (alpha + max_eig(normal, b, iters=20))
+            steps = [(step, step * alpha)] * min(self.cg_iters, 10 * 2**k)
+            damped = normal + alpha * ridge
+            x0 = x.to(b.dtype)
+            new = _run_fista(
+                damped,
+                b,
+                self.prior,
+                x0,
+                steps,
+                self.cg_tol * alpha,
+                1,
+                (1.0, 1.0, 4.0),
+            )
+        return new if x.is_complex() else new.real.contiguous()
 
 
 def irgnm(
@@ -535,14 +588,20 @@ def irgnm(
     cg_iters: int = 30,
     cg_tol: float = 0.0,
     inner: Callable | None = None,
+    prior=None,
+    ridge: torch.Tensor | None = None,
+    step: float = 0.9,
+    relax: tuple[int, float] = (0, 1.0),
     precond=None,
 ) -> torch.Tensor:
     """Solve ``F(x) = y`` by iteratively regularized Gauss-Newton: full steps
     under a Tikhonov weight that starts at ``alpha`` and falls by ``redu`` per
     step towards ``alpha_min``, pulling towards ``xref`` (zero by default).
-    The settings are BART's and bartorch's; ``IRGNMBlock`` explains them and
-    ``inner``, which adds priors.  ``precond=mr.Circulant(E)`` preconditions
-    the linear solves, as for ``gauss_newton``.
+    The settings are BART's and bartorch's; ``IRGNMBlock`` explains them,
+    ``prior``, ``ridge`` and ``step`` (sparse maps, as BART's ``moba``),
+    ``relax``, and ``inner``, a solver of one's own.
+    ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
+    ``gauss_newton``.
 
     ``gauss_newton`` instead has a fixed weight and refuses steps that make
     the misfit larger, and suits models that start far from the solution.
@@ -557,11 +616,16 @@ def irgnm(
         cg_iters=cg_iters,
         cg_tol=cg_tol,
         inner=inner,
+        prior=prior,
+        ridge=ridge,
+        step=step,
+        relax=relax,
         precond=precond,
     )
     state = block.start(F, y, x0, xref)
     recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref))
-    if iters > 0 and inner is None and _native_solver(state.problem, y, x0):
+    plain = inner is None and prior is None and relax[0] < 1
+    if iters > 0 and plain and _native_solver(state.problem, y, x0):
         # A derivative is that of the last step, which then runs apart.
         steps = iters - 1 if recorded else iters
         settings = {"iters": block.cg_iters, "tol": block.cg_tol}

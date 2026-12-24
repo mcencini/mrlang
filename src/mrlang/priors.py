@@ -42,6 +42,9 @@ __all__ = [
     "TotalVariation",
     "LocallyLowRank",
     "NonNegative",
+    "RealAbove",
+    "Successive",
+    "Parts",
     "ImplicitPrior",
     "SmoothPrior",
 ]
@@ -419,6 +422,111 @@ class NonNegative(Prior):
         return torch.where(inside, 0.0, torch.inf)
 
 
+class RealAbove(Prior):
+    """Real numbers, none below ``minimum``: a rate, in a complex unknown."""
+
+    def __init__(self, minimum: float = 0.0) -> None:
+        self.minimum = float(minimum)
+
+    def prox(self, v, step):
+        part = (v.real if v.is_complex() else v).clamp(min=self.minimum)
+        if recorded(v):
+            return part.to(v.dtype)
+        return v.copy_(part)
+
+    def __call__(self, x):
+        part, rest = (x.real, x.imag) if x.is_complex() else (x, x.new_zeros(()))
+        inside = (part >= self.minimum).all() & (rest == 0).all()
+        return torch.where(inside, 0.0, torch.inf)
+
+
+class Successive(Prior):
+    """The proximal steps of several priors one after the other, the first
+    given first.  That is the step of their sum where they do not interact,
+    and otherwise what BART does with a sparse map that is bounded, too
+    (``combined_prox`` in ``src/moba/iter_l1.c``)."""
+
+    def __init__(self, *priors: Prior) -> None:
+        self.priors = priors
+        self._symmetric = False
+
+    def _steady(self) -> Prior:
+        return Successive(*(p._steady() for p in self.priors))
+
+    def prox(self, v, step):
+        for p in self.priors:
+            v = p.prox(v, step)
+        return v
+
+    def __call__(self, x):
+        return sum(p(x) for p in self.priors)
+
+
+class Normalized(Prior):
+    """``prior`` on what is divided by its 2-norm over ``axes``, and scaled back
+    after: a weight means the same for maps of any unit and size.  The norm is
+    that of what comes in, so this is a step and not the prox of a function.
+    (BART ``src/iter/prox2.c``, ``op_p_auto_normalize``; ``moba -N``.)"""
+
+    def __init__(self, prior: Prior, axes: Sequence[int] = (-2, -1)) -> None:
+        self.prior, self.axes = prior, _axes(axes)
+        self._symmetric = False
+
+    def _steady(self) -> Prior:
+        return Normalized(self.prior._steady(), self.axes)
+
+    def _norm(self, v):
+        # Not vector_norm, which adds up one by one on the CPU: 2 % off for the
+        # 2e7 voxels of a volume in single precision.
+        parts = (v.real, v.imag) if v.is_complex() else (v,)
+        norm = sum(p.square().sum(self.axes, keepdim=True) for p in parts).sqrt()
+        return torch.where(norm > 0, norm, 1.0)
+
+    def prox(self, v, step):
+        norm = self._norm(v)
+        if recorded(v):
+            return self.prior.prox(v / norm, step) * norm
+        new = self.prior.prox(v.div_(norm), step)
+        return v.copy_(new).mul_(norm)
+
+    def __call__(self, x):
+        return self.prior(x / self._norm(x))
+
+
+class Parts(Prior):
+    """A prior for each part of an unknown whose leading axis holds several
+    things: ``Parts((3, Wavelet(...)), (8, None))`` for 3 maps under a prior
+    and 8 coils without.  A part keeps the axis."""
+
+    def __init__(self, *parts: tuple[int, Prior | None]) -> None:
+        self.parts = parts
+        self._symmetric = all(p is None or p._symmetric for _, p in parts)
+
+    def _steady(self) -> Prior:
+        return Parts(*((n, p and p._steady()) for n, p in self.parts))
+
+    def _each(self, v):
+        sizes = [n for n, _ in self.parts]
+        if sum(sizes) != v.shape[0]:
+            raise ValueError(f"parts of {sizes} do not make up {tuple(v.shape)}")
+        return zip(v.split(sizes), (p for _, p in self.parts), strict=True)
+
+    def prox(self, v, step):
+        if recorded(v):
+            return torch.cat(
+                [a if p is None else p.prox(a, step) for a, p in self._each(v)]
+            )
+        for a, p in self._each(v):
+            if p is not None:
+                new = p.prox(a, step)
+                if new is not a:
+                    a.copy_(new)
+        return v
+
+    def __call__(self, x):
+        return sum(p(a) for a, p in self._each(x) if p is not None)
+
+
 class Box(Prior):
     """Real and imaginary part each between ``low`` and ``high`` (numbers, or
     tensors that broadcast over a real unknown)."""
@@ -477,6 +585,11 @@ class ImplicitPrior(Prior):
     (annealing), and a tensor to be learned.  With ``step=True`` the denoiser is
     also given the iteration's number, as ``step=k``.  The gradient of a whole
     solver is then that of the last level.
+
+    On a short card ``mr.admm`` keeps its volumes in host memory.  With
+    ``from_host=True`` the denoiser is given them there and may leave its result
+    there, as a ``mr.Denoiser`` does, which takes a few patches at a time to the
+    card; otherwise it gets a copy on the card.
     """
 
     def __init__(
@@ -486,6 +599,7 @@ class ImplicitPrior(Prior):
         *,
         transform: LinearOperator | None = None,
         step: bool = False,
+        from_host: bool | None = None,
     ) -> None:
         if sigma is not None and not isinstance(sigma, int | float | torch.Tensor):
             sigma = tuple(float(s) for s in sigma)
@@ -493,6 +607,9 @@ class ImplicitPrior(Prior):
             raise ValueError("sigma is a level, or a sequence of at least one")
         self.denoiser, self.sigma = denoiser, sigma
         self.step = bool(step)
+        if from_host is None:  # it brings the patches over itself
+            from_host = isinstance(denoiser, Denoiser)
+        self.from_host = bool(from_host)
         self._transform = transform
         self._k = None  # the iteration, where someone counts
 
@@ -549,7 +666,7 @@ class _Counted(Prior):
 
     def __init__(self, prior: ImplicitPrior) -> None:
         self._prior, self._k = prior, 0
-        self.denoiser = prior.denoiser
+        self.denoiser, self.from_host = prior.denoiser, prior.from_host
         self.transform, self._steady = prior.transform, prior._steady
 
     def prox(self, v, step):
