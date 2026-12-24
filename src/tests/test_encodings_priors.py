@@ -368,7 +368,7 @@ def test_compiled_low_rank_gradients(device, shape, axes, joint, options):
                 assert compiled == (dtype == torch.complex64)
                 found.append((out.detach(), *torch.autograd.grad(out, (leaf, step), g.to(dtype))))  # fmt: skip # noqa: E501
             (out, slope, along), (want, slope_, along_) = found
-            assert float((out - want).norm() / x.norm()) < 1e-6
+            assert float(((out - want).norm() / x.norm()).detach()) < 1e-6
             assert float((slope - slope_).norm() / g.norm()) < 2e-6
             assert abs(float(along - along_)) < 1e-5 * (1 + abs(float(along_)))
 

@@ -254,6 +254,9 @@ The matrices, `k^2` numbers a voxel, exist for some planes at a time. Four CPU c
 | 256 x 256 | 36 ms | 6 ms |
 | 256 x 256 x 256 | 512 passes | 1.65 s |
 
+On the A40, at 194567d: 7315 to 141 ms for 256 x 256 x 256 (154 MiB beside the image), 285
+to 2.7 ms for 64 x 64 x 64, 5.3 to 0.9 ms for 256 x 256.
+
 With more joint entries than voxels in a block, or on a card with matrices beyond
 its shared memory, one grid follows another as before.
 

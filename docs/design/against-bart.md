@@ -78,3 +78,18 @@ out. Memory: what making and running the operator adds to the whole card, good t
 - On radial data with 0.35 to 1.5 samples a voxel for 4 coefficients, 30 steps and a weak penalty, the default leaves an
   error of 12 %, bartorch the same (192^3, 96^3, 64^3). 1e-4 / 2 brings it to 0.24 %, for
   0.3 s more at 192^3. The default is that of bartorch; such data want the finer setting.
+
+## On a card: the solve, gridded and Toeplitz
+
+A40, `bench/gridded_normal.py`, mrlang at 161d093: 256^3, 6 coils held as k-space kernels of
+24, rank 4, 34 conjugate gradient steps. Seconds, and the peak of the whole card in MiB.
+"Gridded" has the samples moved onto the grid by iGROG first, on both sides.
+
+| | mrlang | bartorch 0.0.55 |
+| --- | --- | --- |
+| gridded | 4.65 s, 6399 | 5.29 s, 6057 |
+| gridded, 8 GB free | 4.66 s, 6132 | 5.30 s, 5790 |
+| Toeplitz | 9.27 s, 11235 | 15.78 s, 7393 |
+| Toeplitz, 8 GB free | 17.50 s, 6145 | 16.22 s, 7393 |
+
+With 8 GB free the Toeplitz solve is still 8 % slower than bartorch's.
