@@ -229,11 +229,12 @@ def multiband(name, full, maps, image, m, device, repeats, t0):
     encoding = bt.fft(torch.eye(count, dtype=maps.dtype), (0,), unitary=True)
     encoding = encoding[part].T.to(device)
     read = single[:, :, lines.to(device)].contiguous()
-    G = bt.linop.SliceGrappa(read, encoding, (9, 9))
     collapsed = (read * encoding[:, None, :, None]).sum(0)
     cell = lattice_cell(m.any(0)[:, None].expand(ny, nx))
     acs = single[:, :, ny // 2 - 16 : ny // 2 + 16, nx // 2 - 16 : nx // 2 + 16]
-    kernels = [grappa_kernel(acs[b], cell, (9, 9)) for b in range(count)]
+    if name == "bartorch-grappa":
+        G = bt.linop.SliceGrappa(read, encoding, (9, 9))
+        kernels = [grappa_kernel(acs[b], cell, (9, 9)) for b in range(count)]
     made = time.perf_counter() - t0
 
     def frame():
