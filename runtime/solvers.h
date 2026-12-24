@@ -384,6 +384,7 @@ struct Prox {
   void *point;                 // PROX_TANGENT: where the derivative is taken
   Prox *each;                  // PROX_LIST: none of them PROX_HOST
   int64_t from;                // in such a list, the first entry of its part
+  void *levels;                // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -465,6 +466,15 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     }
     if (!shift)
       shift = none;
+    // In one pass a level where the device has that; the threshold is part of it
+    // unless coefficients shrink together.
+    const bool alone = g.layout.joint[0] * g.layout.joint[1] == 1;
+    if (int done = v.levels(g, a, c, shift, alone ? t : 0.0, true, alone); done != 2) {
+      if (done || alone)
+        return done;
+      v.shrink(c, t, g.layout);
+      return v.levels(g, a, c, shift, 0.0, false, true);
+    }
     v.roll(a, dense, c, inside, g.rank, g.shape, shift, 1);
     if (v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, g.filters, g.taps, g.modes[0]))
       return 1;

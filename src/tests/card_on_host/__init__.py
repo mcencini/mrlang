@@ -23,12 +23,14 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
     text, launches = re.subn(
-        r"(k_\w+(?:<[^;]*?>)?)<<<(.*?)>>>\((.*?)\);",
+        r"(k_\w+(?:<[^;]*?>)?)\s*<<<(.*?)>>>\((.*?)\);",
         r"launch(\2, [&] { \1(\3); });",
         text,
         flags=re.S,
     )
     assert launches
+    # Shared memory of a size that the launch says: one block runs at a time.
+    text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[8192]", text)
     text = text.replace('#include "../', f'#include "{RUNTIME}/')
     source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
     source.write_text(text)

@@ -7,6 +7,7 @@ The steps are C++ (``runtime/wavelet.h``, from BART's
 from __future__ import annotations
 
 import ctypes
+import math
 from collections.abc import Sequence
 
 import torch
@@ -117,6 +118,10 @@ class _Step(ctypes.Structure):
         ("high", ctypes.c_int64),
         ("extent", ctypes.c_int64 * _MAX_RANK),
     ]
+
+
+def _card(t: torch.Tensor) -> bool:
+    return t.device.type == "cuda"
 
 
 class AnyWavelet(TorchOp):
@@ -276,12 +281,54 @@ class AnyWavelet(TorchOp):
             raise RuntimeError(f"wavelet transform failed: {error.decode()}")
         return c
 
+    def _levels(self, image, c, back: bool, room=None) -> bool:
+        """Between an image and its coefficients with all axes of a level in one
+        pass, where a card has that.  Going back changes ``c``."""
+        periodic = self.modes[0] & _PERIODIC
+        edges = periodic or (0 if self._dual else _MIRROR)
+        if not _card(image) or len(self.axes) < 2 or back and edges & _MIRROR:
+            return False
+        lib = wavelet_library("cuda")
+        if lib is None or image.dim() > _MAX_RANK:
+            return False
+        # The filters of the way back come second there.
+        at = 8 * self.taps * (int(self._dual) - int(back))
+        filters = ctypes.c_void_p(ctypes.addressof(self.filters) + at)
+        sizes = [(ctypes.c_int64 * image.dim())(*t.shape) for t in (image, c)]
+        modes = (ctypes.c_int32 * 2)(edges, edges | _SYNTHESIS)
+        with torch.cuda.device(image.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+            code = lib.mrlang_cuda_wavelet_levels(
+                *(ctypes.c_void_p(t.data_ptr()) for t in (image, c)),
+                *(image.dim(), *sizes, None, self.steps),
+                *(ctypes.c_int64(len(self.steps)), filters, self.taps, modes),
+                *(ctypes.c_float(0.0), int(not back), int(back)),
+                *(None if room is None else ctypes.c_void_p(room.data_ptr()), stream),
+            )
+        if code == 1:
+            raise RuntimeError("wavelet transform failed on the card")
+        return code == 0
+
     def _split_up(self, x: torch.Tensor) -> torch.Tensor:
         whole = self.ishape if self.adjoint else self.oshape
+        if _card(x) and len(self.axes) > 1:
+            x = x.to(torch.complex64).resolve_conj().contiguous()
+            c = x.new_zeros(whole)  # what lies between the bands stays so
+            low = {s.axis: s.high for s in self.steps[: len(self.axes)]}
+            room = math.prod(low.get(a, n) for a, n in enumerate(x.shape))
+            if self._levels(x, c, False, x.new_empty(room)):
+                return c
+            del c
         c = torch.empty(whole, dtype=torch.complex64, device=x.device)
         c[self._corner] = x  # the steps write the rest
         return self._run(c, self.steps, 0)
 
     def _put_together(self, c: torch.Tensor) -> torch.Tensor:
         c = c.to(torch.complex64, copy=True, memory_format=torch.contiguous_format)
+        if _card(c) and len(self.axes) > 1:
+            c = c.resolve_conj()
+            image = c.new_empty([s.stop for s in self._corner])
+            if self._levels(image, c, True):
+                return image
+            del image
         return self._run(c, self.back, _SYNTHESIS)[self._corner].contiguous()

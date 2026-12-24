@@ -4,7 +4,7 @@ and on samples that iGROG moved to the grid, by mrlang and by bartorch.
 
     python bench/gridded_normal.py [cuda|cpu] [form=toeplitz|gridded]
         [who=mrlang|bartorch] [mq=DIR] [maps=24] [card=8G]
-        [normal=lines] [n=256] [keep=DIR]
+        [normal=lines] [n=256] [keep=DIR] [slots=1|2] [share=0.5] [plan=1]
 
 The gridding is mri2qmap-bartorch's ``gridded_encoding`` (src/mri2qmap/encoding.py,
 over bartorch's ``igrog``), from its sources in ``mq``: mrlang gets the
@@ -35,12 +35,16 @@ import bench_tolerance as B
 import mrlang as mr
 import torch
 from card_memory import peak
-from mrlang import _stream
+from mrlang import _nufft, _schedules, _stream
 
 form, who = given.get("form", "gridded"), given.get("who", "mrlang")
 edge = int(given["maps"]) if "maps" in given else None
 normal = given.get("normal", True)  # "lines", "pairs": the kernels of mrlang's
 B.n = int(given.get("n", 256))
+if "slots" in given:  # how much of a function in host memory is on the card
+    _nufft.SLOTS = int(given["slots"])
+if "share" in given:  # of the budget, what a schedule may hold for one coil
+    _schedules.SHARE = float(given["share"])
 cuda = device == "cuda"
 if cuda:
     torch.zeros(1, device=device)
@@ -203,6 +207,8 @@ def main():
     diagonal = float(torch.vdot(v.ravel(), N(v).ravel()).real / v.norm() ** 2)
     del v
     once, _ = timed(lambda: N(b), 5)
+    if who == "mrlang" and "plan" in given:
+        print(N.plan(device))
     solved, z = timed(solve)
     z = z.cpu()
     top = highest(solve)
