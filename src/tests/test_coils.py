@@ -344,3 +344,18 @@ def test_several_images_along_one_trajectory(n, coils, kernels):
             assert (A.N(x) - want).norm() <= 2e-3 * want.norm()
     K = next(f for f in A.N._factors() if type(f) is mr.Diagonal)
     assert K.weights.untyped_storage().nbytes() == 4 * math.prod(K.oshape[2:])
+
+
+def test_samples_on_the_grid_go_a_coil_at_a_time():
+    """On a CPU all threads work on one coil, so more of them at once would
+    only hold more."""
+    g = torch.Generator().manual_seed(6)
+    n = (32, 64, 64)
+    k = torch.randn(6, 5, 5, 5, dtype=torch.complex64, generator=g)
+    basis = torch.linalg.qr(torch.randn(24, 4, generator=g))[0].T
+    places = torch.randint(0, math.prod(n), (24, 200), generator=g)
+    A = mr.Sense(k, (4, *n), places=places, basis=basis, kernels=True)
+    assert "6 slab(s) of 1" in A.H.plan()
+    x = torch.randn(4, *n, dtype=torch.complex64, generator=g)
+    want = A.H(A(x))
+    assert (A.N(x) - want).norm() <= 1e-4 * want.norm()

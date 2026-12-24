@@ -645,7 +645,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     # Maps a slab inflates from k-space kernels (CoilKernels).
     made = {}
     bases = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
-    gridding = any(hasattr(f, "traj") for f in bases)
+    # Along a trajectory, or places of the grid: all threads work on one coil.
+    gridding = any(hasattr(f, "traj") or hasattr(f, "_on_grid") for f in bases)
     for f in bases:
         made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
     made_later = sum(made.values())
@@ -702,7 +703,9 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
         # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).  On a CPU it is
         # as fast (4 cores, 16 coils of 96^3 along a trajectory, rank 4:
-        # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time).
+        # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time;
+        # samples on the grid, 160^3, 6 coils, rank 4: 0.77 s and 1614 MiB in
+        # slabs of 4, 1.0 s and 569 MiB).
         slab = max(1, SLAB_TARGET // per)
         if device.type != "cuda" and not gridding:
             # A compiled kernel gives every thread a coil of its own; gridding
@@ -808,7 +811,7 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
     if device.type == "cuda" and not split.zero_filled:
         return _inside(split, device)
     if not split.zero_filled:
-        return False
+        return device.type == "cpu" and _in_lines(split, device)
     if device.type == "cuda":
         return _runtime.lines() is not None
     if device.type != "cpu" or _runtime.cpu_lines() is None:
@@ -818,6 +821,27 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
         op = _product(split.core)
         split.cache["panels"] = _runtime.line_kernel(op, device)
     return split.cache["panels"]
+
+
+def _in_lines(split: Split, device: torch.device) -> bool:
+    """Whether a volume at its own size goes through the CPU's line kernel,
+    which puts all threads to work on one coil (160^3, rank 4, 6 coils as
+    kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s and 431 MiB a
+    coil at a time)."""
+    if ("lines", device) not in split.cache:
+        from ._apply import _step
+
+        plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+        volume = any(len(getattr(f, "axes", ())) > 2 for f in plain)
+        step = None
+        if split.summed and volume and not any(map(_is_native, plain)):
+            step = _step(_product(split.core), device, torch.complex64)
+        split.cache["lines", device] = getattr(step and step.fn, "fused", False)
+    return split.cache["lines", device]
+
+
+def _is_native(f: LinearOperator) -> bool:
+    return getattr(f, "_native", False)
 
 
 def _inside(split: Split, device: torch.device) -> bool:
