@@ -73,8 +73,9 @@ FORMED = True  # the pools' operators inside the kernel where that is possible
 #: How a card's kernels hold the orders: how many, and on how many threads of a
 #: warp, 0 for one thread per voxel.  That one is the fastest while a voxel's
 #: states fit in a thread's registers, REGISTERS numbers of them.  Those of
-#: several pools never do beside the operators that act on them.
-LAYOUTS = ((12, 0), (16, 16), (24, 0), (32, 32), (64, 32))
+#: several pools never do beside the operators that act on them.  A balanced
+#: train has one order.
+LAYOUTS = ((1, 0), (12, 0), (16, 16), (24, 0), (32, 32), (64, 32))
 REGISTERS = 144
 
 
@@ -84,10 +85,14 @@ def layouts(wrt: tuple[int, ...], phased: bool, kind: str) -> list[tuple[int, in
     if kind.startswith("pools"):
         pools = int(kind.split("+")[0].removeprefix("pools"))
     each = (1 + phased) * (1 + len(wrt)) * (3 * pools + semisolid)
+    least = 2 if "flow" in kind or "diffusion" in kind else 1  # effects on orders
     alone = [
         orders
         for orders, threads in LAYOUTS
-        if not threads and orders * each <= REGISTERS and "pools" not in kind
+        if not threads
+        and orders >= least
+        and orders * each <= REGISTERS
+        and "pools" not in kind
     ]
     # Sixteen threads only where one does not hold as many orders.
     return [

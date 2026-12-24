@@ -341,6 +341,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
 | items in one coil loop | none any more in 2-D: `_choices.together`; volumes one by one |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
+| lines to a tile where a launch has few blocks | `spread` in lines.cuh: at least 2.5 blocks a processor |
 | zero-filled length on a card | 2^k or 3 2^k within an eighth, else an odd factor |
 | compressing the function to where samples reach | follows `low_memory` |
 
@@ -912,7 +913,11 @@ unit; the smallest unit whose crossing is hidden is taken. Both divide by
 the number of units alike, so what decides is the function's size against
 the whole application: 566 MiB of bfloat16 function (192^3, rank 4) crosses
 in about 95 ms at 6 GB/s, hidden behind 8 coils at 60 ms each, not behind
-one coil. Where it is not hidden the remedies are a smaller function (the
+one coil. Two slots cost memory too, so each schedule is listed with one slot
+and with two (`Schedule.slots`): A40, 256^3, 6 coils, rank 4, 34 steps, 6 GB
+free: 18.96 s and 5366 MiB with pairs in one slot, where the choice without it
+took 39.4 s (bartorch 20.1 s, 6131 MiB). Where the crossing is not hidden the
+remedies are a smaller function (the
 places the samples reach, bfloat16) or keeping the units resident when the
 budget has room; the benchmark's probe replaces the 6 GB/s by a measurement.
 

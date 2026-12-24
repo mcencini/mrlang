@@ -37,6 +37,15 @@ What a line reads across z is a sparse matrix, so simultaneous slices (`slice_ph
 the same code. A basis over the shots, weights a line, the priors and the solvers go with
 it.
 
+## Coil maps as kernels
+
+`kernels=True` takes the k-space kernels that NLINV computes, `kernels=24` makes them from
+maps, as in `mr.Sense`; full maps never exist. On the CPU a tile's map is made in the
+processor's cache each time a coil is read; positions `w` and `-w` share their sums, a
+quarter of the products of the plain matrix. On a card the maps of a few coils and
+partitions are made in the working room. The kernels are taken to the partitions once, which
+is small: 32 x 24 x 24 numbers a coil here.
+
 ## Coils that move with the head
 
 `coil_frame="object"`: the samples are those of `S x` at turned positions of k-space with a
@@ -75,6 +84,13 @@ The encoding's memory is mostly the full grid of samples it returns (628 MiB); w
 coils that stay. With coils that move they differ by 1e-6, and the normal operator by 8e-4:
 it is a Toeplitz one, whose NUFFT has a tolerance of 1e-3.
 
+The coil maps themselves are not in these numbers: 628 MiB. As kernels of 24 they are
+1.3 MiB, and it is faster, as the maps need not be fetched from memory: in two alternating
+runs a normal operator took 485 and 418 ms against 890 and 609 with full maps, with the same
+104 MiB added. Against the maps those kernels stand for the answers differ by 4e-7 (4 coils).
+Kernels of 24 are not these simulated maps, which do not fade at the edges of the grid: 16 %
+off. Kernels from NLINV have no such step.
+
 On a card nothing is timed yet. The kernels (`runtime/cuda/rigid.cu`) hold half a volume
 beside the posed one, or what a single coil needs; `test_rigid_on_host.py` runs them on the
 CPU.
@@ -82,4 +98,3 @@ CPU.
 ## Not done
 
 - Poses from navigators.
-- Coil maps as k-space kernels (`CoilKernels`) in `ShotSense`: it takes full maps.

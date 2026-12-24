@@ -4,6 +4,7 @@ The card's version (scalars, orders unrolled into registers) is compiled for
 the host here, which is how it is tested where there is no card.  Threads that
 share a voxel are then the lanes of a vector."""
 
+import math
 import pathlib
 import sys
 
@@ -204,6 +205,34 @@ def test_playings_are_projected_one_by_one(card_version, coefficients, size):
     for on in (False, True):
         card_version["on"] = on and coefficients <= 8  # a card's kernel holds 8
         assert (run(5 * coefficients, B) - want).norm() < 2e-6 * want.norm()
+
+
+@pytest.mark.parametrize("coefficients", [None, 3])
+def test_balanced_trains_keep_one_order(card_version, coefficients):
+    """Without dephasing nothing leaves the order of an echo: its three states
+    are all the registers a kernel for such a train holds."""
+    from mrlang._epg import layouts
+
+    assert layouts((0, 1), True, "profile")[0] == (1, 0)
+    card_version["size"] = (1, 0)
+    train = mr.Train().invert().wait(10.0)
+    shape = mr.PulseShape.sinc(1.0, 4.0, samples=64)
+    for i in range(30):
+        train.pulse(0.6, math.pi * (i % 2), shape, parts=3).wait(1.5)
+        train.sample(math.pi * (i % 2)).wait(1.5)
+    s = mr.EPGSequence(train, states=1, slice_samples=5, slice_extent=1.5)
+    n, g = 9, torch.Generator().manual_seed(1)
+    B = None
+    if coefficients:
+        B = torch.randn(coefficients, 30, dtype=torch.complex64, generator=g)
+    M = s.operator((n,), "T1", "T2", basis=B)
+    x = M.initial(1.0, T1=torch.linspace(300, 3000, n), T2=torch.linspace(20, 300, n))
+    want, signal = M._simulate(x, True), M(x)
+    card_version["on"] = True
+    got, same = M._simulate(x, True), M(x)
+    card_version["on"] = False
+    assert (got - want).norm() < 2e-6 * want.norm()
+    assert (same - signal).norm() < 2e-6 * signal.norm()
 
 
 def test_ill_formed_simulations_are_refused(tmp_path):

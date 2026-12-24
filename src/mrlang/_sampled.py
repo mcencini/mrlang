@@ -135,6 +135,7 @@ class Sampled(LinearOperator):
     scan, on the image's own grid: one set, not the eight of a NUFFT.
     """
 
+    _on_grid = True  # for the planner: all threads work on one coil
     _native = True
     toeplitz = True
 
