@@ -286,6 +286,47 @@ def test_low_rank_of_hard_matrices(device, k, scale, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "shape, axes, block",
+    [
+        ((3, 14, 11), (1, 2), (5, 4)),
+        ((3, 14, 11), (1, 2), (8, 8)),
+        ((2, 9, 11, 7), (1, 2, 3), (4, 3, 2)),
+        ((20, 7, 5), (1, 2), (2, 2)),  # more frames than voxels
+        ((4, 23), (1,), (5,)),
+        ((3, 7, 6), (1, 2), (5, 5)),  # two blocks an axis
+        ((3, 200, 13), (1, 2), (8, 8)),
+    ],
+)
+def test_low_rank_blocks_that_do_not_divide_the_image(device, shape, axes, block):
+    """In place, against a copy that goes on from its beginning, for every shift."""
+    from mrlang import _priors
+
+    prior = mr.priors.LocallyLowRank(axes, 1.0, block=block, scaled=False)
+    x, g = cplx(*shape).to(device), cplx(*shape, seed=1).to(device)
+    sizes = [-(-shape[a] // b) * b for a, b in zip(axes, block, strict=True)]
+    t = 0.4 * (shape[0] ** 0.5 + math.prod(block) ** 0.5)
+    meets_itself = block in ((8, 8), (5, 5)) and shape != (3, 200, 13)
+    assert (prior._table(shape, device) is None) == meets_itself
+    for shift in range(0, max(block)):
+        shifts = [(shift + d) % b for d, b in enumerate(block)]
+        prior._shifts = lambda _, shifts=shifts: shifts
+        leaf = x.to(torch.complex128).requires_grad_()
+        moved = torch.roll(prior._extended(leaf, sizes), shifts, axes)
+        want = _priors.low_rank_threshold(moved, t, block, axes)
+        want = torch.roll(want, [-s for s in shifts], axes)
+        want = want[tuple(slice(n) for n in shape)]
+        slope = torch.autograd.grad(want, leaf, g.to(want))[0]
+        out = prior.prox(x.clone(), t)
+        assert 0.05 < float(out.norm() / x.norm()) < 0.95
+        assert rel(out, want.detach()) < 2e-6
+        leaf = x.clone().requires_grad_()
+        out = prior.prox(leaf, t)
+        assert rel(out.detach(), want.detach()) < 2e-6
+        assert rel(torch.autograd.grad(out, leaf, g)[0], slope) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_overlapping_low_rank_blocks(device, monkeypatch):
     """The compiled mean over all grids, the same in PyTorch, and in a solver."""
     make = dict(block=4, overlapping=True)

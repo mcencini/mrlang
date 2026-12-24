@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 import torch
 from torch.autograd.function import once_differentiable
 
-from ._autograd import recorded
+from ._autograd import LINEAR, recorded
 from ._linop import Dwt, _Compose
 from ._runtime import low_rank_library
 from ._torchop import TorchOp
@@ -262,7 +262,7 @@ class _SpectralShrink(torch.autograd.Function):
     def forward(ctx, mats, t):
         out, s, V, wide = _spectrum(mats, float(t))
         ctx.save_for_backward(mats, s, V)
-        ctx.t, ctx.wide = float(t), wide
+        ctx.t, ctx.wide, ctx.linear = float(t), wide, LINEAR.get()
         ctx.save_for_forward(mats, s, V)
         ctx.set_materialize_grads(False)
         return out
@@ -297,11 +297,14 @@ class _SpectralShrink(torch.autograd.Function):
         return out
 
     @classmethod
-    @once_differentiable
     def backward(cls, ctx, g):
         if g is None:
             return None, None
         m, s, V = ctx.saved_tensors
+        if g.requires_grad and torch.is_grad_enabled():
+            if not ctx.linear:
+                raise RuntimeError("the low-rank prior has no second derivative")
+            m = m.detach()  # what follows is recorded as linear in g
         dm = dt = None
         if ctx.needs_input_grad[0]:
             dm = cls._apply_derivative(m, s, V, ctx.wide, ctx.t, g, None)
@@ -342,9 +345,7 @@ def _low_rank_table(
     else:
         joint = [a % rank for a in joint_axes]
     side = min(math.prod(shape[a] for a in joint), math.prod(block))
-    steps = [w or b for w, b in zip(window, block, strict=True)]
-    fits = all(shape[a] % s == 0 for a, s in zip(axes, steps, strict=True))
-    if side > _COMPILED_UP_TO[kind] or not fits:
+    if side > _COMPILED_UP_TO[kind]:
         return None
     if low_rank_library(kind) is None:
         return None
@@ -357,12 +358,13 @@ def _low_rank_table(
             rows += [shifts[d] if shifts else 0, block[d], window[d]]
         else:
             rows += [0, 0, 0]
-    return (ctypes.c_int64 * len(rows))(*rows)
+    table = (ctypes.c_int64 * len(rows))(*rows)
+    return table if _low_rank_room(kind, table) >= 0 else None
 
 
 def _low_rank_room(kind: str, table: ctypes.Array, derivative: bool = False) -> int:
     """How many complex numbers the compiled shrinkage works in, where a block's
-    window is not all of it."""
+    window is not all of it; -1 where it has no way."""
     lib = low_rank_library(kind)
     return getattr(lib, f"mrlang_{kind}_low_rank_room")(
         *(len(table) // 6, table, int(derivative))
@@ -438,7 +440,9 @@ class _LowRankStep(torch.autograd.Function):
         rows = [table[i : i + 6] for i in range(0, len(table), 6)]
         joint = math.prod(r[1] for r in rows if r[0] == 1)
         voxels = math.prod(r[4] for r in rows if r[0] == 2)
-        return min(joint, voxels) <= _DERIVATIVE_UP_TO[kind]
+        if min(joint, voxels) > _DERIVATIVE_UP_TO[kind]:
+            return False
+        return _low_rank_room(kind, table, True) >= 0
 
     @staticmethod
     def forward(ctx, x, t, table, window):

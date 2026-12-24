@@ -33,11 +33,18 @@ def card(tmp_path_factory):
         ((20, 8, 6), (1, 2), None, dict(block=2)),  # more frames than voxels
         ((2, 9, 12), (1, 2), None, dict(block=5, window=3)),
         ((12, 6, 9), (1, 2), None, dict(block=(2, 3), window=1)),
+        ((2, 10, 11), (1, 2), None, dict(block=5, window=3)),
         ((3, 8, 70), (1, 2), None, dict(block=(4, 5), overlapping=True)),
         ((2, 2, 6, 6, 10), (2, 3, 4), (1,), dict(block=(3, 2, 5), overlapping=True)),
         ((9, 4, 8), (1, 2), None, dict(block=(2, 4), overlapping=True)),
         ((4, 6, 12), (2,), (0,), dict(block=3, overlapping=True)),
         ((6, 4, 6), (1, 2), None, dict(block=2, overlapping=True)),  # grid by grid
+        # sizes that the block does not divide
+        ((3, 14, 11), (1, 2), None, dict(block=(5, 4))),
+        ((2, 9, 11, 7), (1, 2, 3), None, dict(block=(4, 3, 2))),
+        ((20, 7, 5), (1, 2), None, dict(block=2)),
+        ((9, 13, 11), (1, 2), None, dict(block=5)),
+        ((3, 9, 70), (1, 2), None, dict(block=(4, 8), overlapping=True)),
     ],
 )
 def test_kernels(card, shape, axes, joint, options):
@@ -76,6 +83,12 @@ def test_kernels(card, shape, axes, joint, options):
         ((2, 2, 6, 6, 10), (2, 3, 4), (1,), dict(block=(3, 2, 5), overlapping=True)),
         ((9, 4, 8), (1, 2), None, dict(block=(2, 4), overlapping=True)),
         ((6, 4, 6), (1, 2), None, dict(block=2, overlapping=True)),  # grid by grid
+        # sizes that the block does not divide
+        ((3, 14, 11), (1, 2), None, dict(block=(5, 4))),
+        ((2, 9, 11, 7), (1, 2, 3), None, dict(block=(4, 3, 2))),
+        ((20, 7, 5), (1, 2), None, dict(block=2)),
+        ((9, 13, 11), (1, 2), None, dict(block=5)),
+        ((3, 9, 70), (1, 2), None, dict(block=(4, 8), overlapping=True)),
     ],
 )
 def test_derivative(card, shape, axes, joint, options):

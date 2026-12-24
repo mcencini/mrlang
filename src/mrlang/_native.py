@@ -692,15 +692,10 @@ class ProxStep:
     def _low_rank(self, turns: int, skip: bool, room: int) -> None:
         prior, c = self.prior, self.c
         kind = self.kind
-        block, sizes, weight = prior._grid(self.shape)
-        whole = all(self.shape[a] == n for a, n in zip(prior.axes, sizes, strict=True))
+        block, _, weight = prior._grid(self.shape)
         table = prior._table(self.shape, kind)
-        if not whole or table is None or c.rank > MAX_RANK:
-            self.why = (
-                "blocks do not divide the image"
-                if not whole
-                else "its blocks are too large for the compiled shrinkage"
-            )
+        if table is None or c.rank > MAX_RANK:
+            self.why = "its blocks are too large for the compiled shrinkage"
             return
         fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
         c.kind = PROX_LOW_RANK

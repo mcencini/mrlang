@@ -118,12 +118,21 @@ inline int64_t planes_in(const Everywhere &s, int64_t room) {
   return planes >= std::min<int64_t>(s.n[0], std::max(1, s.side[0] - 1)) ? planes : 0;
 }
 
-/// The working memory to ask for: three times the planes that are done again,
-/// or less where that is more than the array.
+/// Whether there is a way at all: one grid after another only fits a divisible image.
+template <class D> bool possible(const Problem &p) {
+  Everywhere s;
+  Axes outer;
+  return !everywhere(p) || !p.extended || (lay_out(p, s, outer) && D::takes(s));
+}
+
+/// The working memory to ask for, or -1 where it is not `possible`: three times the planes that are
+/// done again, or less where that is more than the array.
 template <class D> int64_t room_asked(const Problem &p) {
   Everywhere s;
   Axes outer;
   const int64_t whole = entries(p);
+  if (!possible<D>(p))
+    return -1;
   if (!everywhere(p) || !lay_out(p, s, outer) || !D::takes(s))
     return whole;
   const int64_t more = s.side[0] - 1;

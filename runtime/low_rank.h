@@ -70,6 +70,11 @@ struct Problem {
   Axes joints;             // rows of the matrices
   Axes image;              // the blocked axes
   int64_t shift[MAX_AXES]; // the grid of blocks starts here, cyclically
+  // An axis that the grid's steps do not divide goes on from its beginning, up to
+  // `full`.  Entries there are read, but the block they belong to gives their result.
+  int64_t full[MAX_AXES];
+  bool extended;                            // whether some axis is
+  int64_t first[MAX_AXES], count[MAX_AXES]; // the blocks along each axis
 };
 
 // Where entry i of a group is.  Inside a block, count in 32 bits: a card
@@ -86,17 +91,17 @@ template <class I> MRLANG_HD int64_t place(const Axes &a, I i) {
 
 // Where a block begins: the place of its corner, and the corner itself along
 // every blocked axis.  True when the block runs over an edge of the image, to
-// continue at the opposite one.
+// continue at the opposite one.  A corner beyond the edge is no address by itself.
 MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at, int64_t *start) {
   bool around = false;
   at = 0;
   for (int d = p.image.count - 1; d >= 0; --d) {
-    const int64_t n = p.image.size[d] / p.window[d];
-    start[d] = (b % n) * p.window[d] + p.shift[d] - (p.side[d] - p.window[d]) / 2;
-    if (start[d] >= p.image.size[d])
-      start[d] -= p.image.size[d];
+    const int64_t n = p.count[d];
+    start[d] = (p.first[d] + b % n) * p.window[d] + p.shift[d] - (p.side[d] - p.window[d]) / 2;
+    while (start[d] >= p.full[d])
+      start[d] -= p.full[d];
     if (start[d] < 0)
-      start[d] += p.image.size[d];
+      start[d] += p.full[d];
     around |= start[d] + p.side[d] > p.image.size[d];
     at += start[d] * p.image.stride[d];
     b /= n;
@@ -105,14 +110,28 @@ MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at, int64_t *start) 
   return around;
 }
 
+// Where entry i of a block lies along axis d; `beyond`: past the image's end, where the
+// image starts again.
+MRLANG_HD int64_t along_axis(const Problem &p, int d, int64_t start, int64_t i, bool &beyond) {
+  int64_t at = start + i;
+  if (at >= p.full[d])
+    at -= p.full[d];
+  if (at >= p.image.size[d]) {
+    at -= p.image.size[d];
+    beyond = true;
+  }
+  return at;
+}
+
 // Voxel v of a block, from its corner; without `start`, of one that runs over
 // no edge.
 MRLANG_HD int64_t voxel(const Problem &p, const int64_t *start, int v) {
   int64_t at = 0;
   for (int d = p.image.count - 1; d >= 0; --d) {
     int64_t i = v % p.side[d];
-    if (start && start[d] + i >= p.image.size[d])
-      i -= p.image.size[d];
+    bool beyond;
+    if (start)
+      i = along_axis(p, d, start[d], i, beyond) - start[d];
     at += i * p.image.stride[d];
     v /= p.side[d];
   }
@@ -120,10 +139,16 @@ MRLANG_HD int64_t voxel(const Problem &p, const int64_t *start, int v) {
 }
 
 // Whether the result for voxel v of a block is taken.
-MRLANG_HD bool inside(const Problem &p, int v) {
-  for (int d = p.image.count - 1; d >= 0 && !p.whole; --d) {
-    const int i = v % p.side[d] - (p.side[d] - p.window[d]) / 2;
+MRLANG_HD bool inside(const Problem &p, const int64_t *start, int v) {
+  const bool over = p.extended && start;
+  for (int d = p.image.count - 1; d >= 0 && (over || !p.whole); --d) {
+    const int at = v % p.side[d], i = at - (p.side[d] - p.window[d]) / 2;
     if (i < 0 || i >= p.window[d])
+      return false;
+    bool beyond = false;
+    if (over)
+      along_axis(p, d, start[d], at, beyond);
+    if (beyond)
       return false;
     v /= p.side[d];
   }
@@ -489,14 +514,23 @@ inline const char *describe(Problem &p, void *data, int rank, const int64_t *axe
       p.joint *= axes[1];
     else {
       const int64_t side = axes[4], step = axes[5] ? axes[5] : side;
-      if (side < 1 || step > side || side > axes[1] || axes[1] % step)
-        return "a blocked axis is not divisible by the block size";
+      if (side < 1 || step > side || side > axes[1])
+        return "a block is larger than the image";
+      const int64_t count = (axes[1] + step - 1) / step, full = count * step;
+      // `in_order` below needs that of two blocks beyond the end, neither reads what
+      // the other gives and the other way round.  Only two blocks an axis can.
+      if (axes[5] == side && 2 * (full - axes[1]) > full - side + 1)
+        return "a block meets itself around the image";
+      p.full[d] = full;
+      p.count[d] = count;
+      p.extended |= full > axes[1];
       p.side[d] = static_cast<int>(side);
       p.window[d] = static_cast<int>(axes[5]);
       p.whole &= step == side;
-      p.blocks *= axes[1] / step;
+      p.blocks *= count;
       p.voxels *= side;
-      p.shift[d] = ((axes[3] % axes[1]) + axes[1]) % axes[1];
+      const int64_t around = axes[5] ? full : axes[1];
+      p.shift[d] = ((axes[3] % around) + around) % around;
     }
   }
   p.by_joint = p.joint <= p.voxels;
@@ -513,6 +547,55 @@ inline int64_t entries(const Problem &p) {
     for (int d = 0; d < g->count; ++d)
       n *= g->size[d];
   return n;
+}
+
+/// Calls run(p) for all blocks at once, or where some read entries of others, for some
+/// after others: a block that goes on at the beginning of an axis reads there what
+/// others give, so it comes before them, and the result can replace the data.  Along
+/// each axis there are up to two such blocks, of which the second starts the image again
+/// and so comes after the first.  The derivative adds to what others give, and goes the
+/// other way round.
+template <class F> void in_order(const Problem &p, F run) {
+  if (!p.extended || p.sum)
+    return run(p);
+  struct Stretch {
+    int64_t first, count;
+  } parts[MAX_AXES][3];
+  int counts[MAX_AXES], total = 1, last = 0;
+  for (int d = 0; d < p.image.count; ++d) {
+    const int64_t n = p.image.size[d], full = p.full[d], side = p.side[d], all = p.count[d];
+    int c = 0;
+    int64_t at = 0;
+    if (full > n) {
+      const int64_t before = (n - p.shift[d] + full) % full;
+      at = before / side; // the block that holds entry n, the first beyond the end
+      parts[d][c++] = {at++, 1};
+      if (n - before % side + side < full)
+        parts[d][c++] = {at++, 1};
+    }
+    if (all > c) {
+      parts[d][c] = {at, all - c};
+      ++c;
+    }
+    counts[d] = c;
+    total *= c;
+    last += c - 1;
+  }
+  for (int turn = 0; turn <= last; ++turn)
+    for (int i = 0; i < total; ++i) {
+      Problem q = p;
+      int left = i, sum = 0;
+      for (int d = 0; d < p.image.count; ++d) {
+        const int c = left % counts[d];
+        left /= counts[d];
+        sum += c;
+        q.first[d] = parts[d][c].first;
+        q.count[d] = parts[d][c].count;
+        q.blocks = q.blocks / p.count[d] * q.count[d];
+      }
+      if (sum == (p.along ? last - turn : turn))
+        run(q);
+    }
 }
 
 /// A mean over every grid?

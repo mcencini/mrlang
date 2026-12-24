@@ -37,13 +37,18 @@ struct Group {
   std::vector<int64_t> near_, far_, edge; // offsets in a block; of those over an edge
   cx *base[LANES];
   const int64_t *rows[LANES], *columns[LANES];
+  std::vector<char> middle, mine_; // whether a voxel's result is taken; of those over an edge
+  const char *mine[LANES];
+  bool all = true, over = false; // every voxel of the group; or a block reads those of others
   int lanes = 0;
   Z *A; // k x COLUMNS, and for a derivative those of `along` behind them
 
   Group(const Problem &p, Z *A)
       : p(p), k(p.k), n((k + 1) & ~1), l(p.by_joint ? p.voxels : p.joint), near_(k), far_(l),
-        edge(LANES * (k + l)), A(A) {
+        edge(LANES * (k + l)), middle(p.voxels), mine_(p.extended ? LANES * p.voxels : 0), A(A) {
     offsets(nullptr, near_.data(), far_.data());
+    for (int v = 0; v < p.voxels; ++v)
+      middle[v] = inside(p, nullptr, v);
   }
 
   void offsets(const int64_t *start, int64_t *rows, int64_t *columns) const {
@@ -57,17 +62,28 @@ struct Group {
 
   void take(int64_t from, int64_t to) {
     lanes = static_cast<int>(to - from);
+    all = p.whole;
+    over = false;
     for (int w = 0; w < lanes; ++w) {
       int64_t start[MAX_AXES], at;
       const bool around = corner(p, from + w, at, start);
       base[w] = p.data + at;
       rows[w] = near_.data();
       columns[w] = far_.data();
+      mine[w] = middle.data();
       if (around) {
         int64_t *own = edge.data() + w * (k + l);
         offsets(start, own, own + k);
         rows[w] = own;
         columns[w] = own + k;
+        if (p.extended) {
+          char *to = mine_.data() + w * p.voxels;
+          for (int v = 0; v < p.voxels; ++v)
+            to[v] = inside(p, start, v);
+          mine[w] = to;
+          over = true;
+          all = false;
+        }
       }
     }
     if (lanes < LANES)
@@ -76,9 +92,20 @@ struct Group {
 
   void load(int64_t v, int64_t count) {
     load(0, A, v, count);
-    if (p.along)
-      load(p.along - p.data, along(), v, count);
+    if (!p.along)
+      return;
+    load(p.along - p.data, along(), v, count);
+    // A gradient at a voxel is one at the block that gives it.
+    for (int w = 0; w < lanes && over; ++w)
+      for (int i = 0; i < k; ++i)
+        for (int64_t c = 0; c < count; ++c)
+          if (!takes(w, i, v + c)) {
+            float *to = reinterpret_cast<float *>(along() + i * COLUMNS + c) + w;
+            to[0] = to[LANES] = 0.f;
+          }
   }
+
+  bool takes(int w, int i, int64_t column) const { return mine[w][p.by_joint ? column : i] != 0; }
 
   void load(int64_t apart, Z *into, int64_t v, int64_t count) {
     for (int w = 0; w < lanes; ++w)
@@ -161,31 +188,51 @@ struct Group {
     }
   }
 
-  /// Rows i .. i + J of the result in column c, back into the image.
-  template <int J> void multiply(const Z *G, const Z *B, int i, int64_t v, int64_t c) const {
+  /// Rows i .. i + J of the result in column c, back into the image.  `others`: only
+  /// what the derivative adds to entries that other blocks give.
+  template <int J>
+  void multiply(const Z *G, const Z *B, int i, int64_t v, int64_t c, bool others) const {
     Wide re[J] = {}, im[J] = {};
     multiply<J>(G, p.along ? along() : A, i, c, re, im);
     if (p.along)
       multiply<J>(B, A, i, c, re, im);
     for (int r = 0; r < J; ++r)
-      if (inside(p, p.by_joint ? int(v + c) : i + r))
-        for (int w = 0; w < lanes; ++w)
-          deliver(p, base[w] + rows[w][i + r] + columns[w][v + c], {re[r][w], im[r][w]});
+      for (int w = 0; w < lanes; ++w) {
+        cx *const at = base[w] + rows[w][i + r] + columns[w][v + c];
+        const cx value{re[r][w], im[r][w]};
+        if (others) {
+          cx &to = p.along[at - p.data];
+          if (!takes(w, i + r, v + c))
+            to = to + value;
+        } else if (all || takes(w, i + r, v + c))
+          deliver(p, at, value);
+      }
   }
 
   void multiply(const Z *G, const Z *B) {
-    for (int64_t v = 0; v < l; v += COLUMNS) {
-      const int64_t count = std::min(COLUMNS, l - v);
-      if (l > COLUMNS) // else they are still held
-        load(v, count);
+    const bool adds = over && p.along;
+    const auto columns = [&](int64_t v, int64_t count, bool others) {
       for (int64_t c = 0; c < count; ++c) {
         int i = 0;
         for (; i + SUMS <= k; i += SUMS)
-          multiply<SUMS>(G, B, i, v, c);
+          multiply<SUMS>(G, B, i, v, c, others);
         for (; i < k; ++i)
-          multiply<1>(G, B, i, v, c);
+          multiply<1>(G, B, i, v, c, others);
       }
-    }
+    };
+    const auto pass = [&](bool others) {
+      for (int64_t v = 0; v < l; v += COLUMNS) {
+        const int64_t count = std::min(COLUMNS, l - v);
+        if (l > COLUMNS) // else they are still held
+          load(v, count);
+        columns(v, count, others);
+        if (adds && !p.by_joint) // to entries of the same columns
+          columns(v, count, true);
+      }
+    };
+    pass(false);
+    if (adds && p.by_joint) // to columns that all have their result by now
+      pass(true);
   }
 };
 
@@ -479,7 +526,7 @@ struct Cpu {
 
 void step(Problem &p, void *room, int threads, double &slope) {
   if (p.whole && !everywhere(p)) {
-    slope = shrink(p, threads);
+    in_order(p, [&](const Problem &q) { slope += shrink(q, threads); });
     return;
   }
   Cpu cpu{threads, {}, 0.};
@@ -511,7 +558,7 @@ extern "C" MRLANG_EXPORT int64_t mrlang_cpu_low_rank_room(int rank, const int64_
                                                           int derivative) {
   Problem p;
   if (describe(p, nullptr, rank, axes, 0.f))
-    return 0;
+    return -1;
   cx some;
   p.along = derivative ? &some : nullptr;
   return room_asked<Cpu>(p);

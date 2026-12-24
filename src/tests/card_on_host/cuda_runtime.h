@@ -98,10 +98,10 @@ template <class T> T __shfl_xor_sync(unsigned, T x, int apart) {
   return other;
 }
 
-inline double atomicAdd(double *to, double x) {
+template <class T> T atomicAdd(T *to, T x) {
   static std::mutex one;
   std::lock_guard<std::mutex> lock(one);
-  const double before = *to;
+  const T before = *to;
   *to += x;
   return before;
 }

@@ -254,11 +254,18 @@ The matrices, `k^2` numbers a voxel, exist for some planes at a time. Four CPU c
 | 256 x 256 | 36 ms | 6 ms |
 | 256 x 256 x 256 | 512 passes | 1.65 s |
 
-On the A40, at 194567d: 7315 to 141 ms for 256 x 256 x 256 (154 MiB beside the image), 285
-to 2.7 ms for 64 x 64 x 64, 5.3 to 0.9 ms for 256 x 256.
+On the A40, at 5aa9d9c: 7315 to 58 ms for 256 x 256 x 256 (154 MiB beside the image), 285
+to 1.2 ms for 64 x 64 x 64, 5.3 to 0.7 ms for 256 x 256.
 
 With more joint entries than voxels in a block, or on a card with matrices beyond
 its shared memory, one grid follows another as before.
+
+Where a block's side does not divide the image, the last block goes on at the image's
+beginning, as BART's `md_circ_ext`, and gives no result there. The image is not extended
+for it: such blocks go first, in up to three turns an axis (`in_order`), and read what
+others replace later. The derivative adds to those entries, so it goes the other way
+round. This step is not the proximal one of a function: its derivative is not its own
+adjoint, nor is that of windows, and the gradient of a whole solve allows for it.
 
 `window=3` with `block=5` is riesling's form: blocks stand 3 apart, each gives the 3 x 3
 x 3 voxels in its middle. `block` may differ from axis to axis.
