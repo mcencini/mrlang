@@ -842,8 +842,36 @@ def transpose(plan: Plan, needs, given, spent=(), fresh=False):
         if v in moving and terms:
             to.setdefault(v, []).extend(terms)
 
+    # Results of ``Strained``, many images each, that are not formed: the operator
+    # and what goes in, the image or the field.  A sum of them is one such result.
+    lifts: dict[int, tuple] = {}
+    joined: dict = {}
+
+    def joint(terms) -> list:
+        """The terms, with those of ``lifts`` as one array, formed now."""
+        found = [(c, *lifts[v]) for c, v in terms if v in lifts]
+        for op in {id(f[1]): f[1] for f in found}.values():
+            own = [(c, field, v) for c, o, field, v in found if o is op]
+            size = own[0][0][0] or 1.0
+            own = tuple(((c[0] / size, c[1]), field, v) for c, field, v in own)
+            if (id(op), own) not in joined:
+                both = [[(c, v) for c, f, v in own if f == on] for on in (False, True)]
+                shapes_ = op.ishape, (len(op.axes), *op.ishape)
+                joined[id(op), own] = [
+                    formed(some, shape) if some else None
+                    for some, shape in zip(both, shapes_, strict=True)
+                ]
+            given = joined[id(op), own]
+            out = new(op.oshape)
+            source = [((size, ()), v) for v in given if v is not None]
+            part = tuple(v is not None for v in given)
+            nodes.append(Node(LIFT, out, source, what=op, part=part))
+            terms = [(ONE, out), *(t for t in terms if t[1] not in lifts)]
+        return terms
+
     def formed(terms, shape) -> int:
         """The sum as an array, maybe one there is already."""
+        terms = joint(terms)
         if len(terms) == 1 and terms[0][0] == ONE:
             return terms[0][1]
         out = new(shape)
@@ -884,6 +912,7 @@ def transpose(plan: Plan, needs, given, spent=(), fresh=False):
             w = n.source[0][1]
             # The dual is w less the result.
             pull = [*terms, *((_times((-1.0, ()), c), v) for c, v in duals)]
+            pull = joint(pull)
             parts = [(n.what, 0, 1.0)]
             if isinstance(n.what, Halves):
                 h = n.what
@@ -902,7 +931,13 @@ def transpose(plan: Plan, needs, given, spent=(), fresh=False):
                 nodes.append(step)
                 pull = [(ONE, out)]
             add(w, [(ONE, out), *duals])
-        elif n.kind in (LIFT, DROP, SWEEP):
+        elif n.kind == DROP:
+            v = n.source[0][1]
+            if v in moving:
+                out = new(plan.shapes[v])
+                lifts[out] = n.what, bool(n.part), formed(terms, shape)
+                add(v, [(ONE, out)])
+        elif n.kind in (LIFT, SWEEP):
             y, fields = formed(terms, shape), [n.part]
             if n.kind == LIFT:
                 fields = [i for i in (0, 1) if n.part[i]]
@@ -912,8 +947,6 @@ def transpose(plan: Plan, needs, given, spent=(), fresh=False):
                 out = new(plan.shapes[v])
                 if n.kind == LIFT:
                     back = Node(DROP, out, [(ONE, y)], part=bool(field))
-                elif n.kind == DROP:
-                    back = Node(LIFT, out, [(ONE, y)], part=(not field, bool(field)))
                 else:
                     back = Node(SWEEP, out, [(ONE, y)], part=not field)
                 back.what = n.what
