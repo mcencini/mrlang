@@ -257,6 +257,18 @@ The matrices, `k^2` numbers a voxel, exist for some planes at a time. Four CPU c
 On the A40, at 5aa9d9c: 7315 to 58 ms for 256 x 256 x 256 (154 MiB beside the image), 285
 to 1.2 ms for 64 x 64 x 64, 5.3 to 0.7 ms for 256 x 256.
 
+One grid of blocks on the A40, `bench/low_rank_step.py`, at ed13fa3, ms and MiB beside the
+image, against `torch.linalg.eigh` on groups of blocks:
+
+| | compiled | `eigh` |
+|---|---|---|
+| rank 4, 256^3, blocks of 8 | 5.2, 0 | 60.1, 1024 |
+| rank 4, 256^3, blocks of 5 | 11.4, 0 | 234, 1609 |
+| 16 contrasts, 192^3, blocks of 8 | 14.8, 0 | 48.0, 1728 |
+| 32 contrasts, 128^3, blocks of 8 | 19.5, 0 | 27.1, 1024 |
+| 48 contrasts, 256^2, blocks of 8 | 13.1, 0 | 9.2, 247 |
+| rank 4, 256^3, blocks of 8, and its gradient | 16.2, 1024 | 173, 2056 |
+
 With more joint entries than voxels in a block, or on a card with matrices beyond
 its shared memory, one grid follows another as before.
 
