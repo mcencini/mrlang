@@ -253,6 +253,7 @@ class Denoiser(nn.Module):
                 raise ValueError(f'{name} is "auto", True or False, not {v!r}')
         self.graphs, self.channels_last = graphs, channels_last
         self._generator = torch.Generator().manual_seed(seed)
+        self._order: tuple[int, ...] | None = None  # of the image's axes: see moved
         # The network on the card, of what, and whether its channels are last.
         self._copy: list | None = None
         self._cost: dict[tuple, int] = {}  # bytes a patch of a shape takes in a pass
@@ -456,7 +457,63 @@ class Denoiser(nn.Module):
         axis."""
         return self._call(x, sigma, keywords, None)
 
+    def reach(self, shape: Sequence[int], scaled: bool = False) -> tuple:
+        """How far a voxel of the result looks along every axis of an image of
+        ``shape``: 0 for not at all, a number of neighbours either way, or None for
+        the whole axis.
+
+        Images of a stack are apart, channels and frames are not.  In space it is
+        the patch less one voxel, but the whole axis where patches continue at the
+        opposite edge (``randshift``, or an extent the patch does not divide), and
+        everywhere if the image is divided by its peak or whitened.  ``scaled``:
+        once those numbers are known."""
+        order = self._order or range(len(shape))
+        inner = [shape[order.index(a)] for a in range(len(shape))]
+        lead = len(shape) - self.spatial - int(self.frames) - self.channels
+        whole = isinstance(self.scale, str) and not scaled
+        extent, space = inner[-self.spatial :], []
+        for n, p in zip(extent, self.patch or extent, strict=True):
+            apart = not whole and p < n and n % p == 0 and not self.randshift
+            space.append(p - 1 if apart else None)
+        found = [0] * lead + [None] * (len(shape) - lead - self.spatial) + space
+        return tuple(found[a] for a in order)
+
+    def moved(self, order: Sequence[int]) -> Denoiser:
+        """This denoiser for images whose axes are in another order: ``D.moved(order)
+        (x.permute(order))`` is ``D(x).permute(order)``.
+
+        The network sees its patches as before, so any order will do; only the copies
+        to and from the image differ.  Weights and what has been measured are shared.
+        Noise levels are still one per image of the stack."""
+        order = tuple(int(a) for a in order)
+        if sorted(order) != list(range(len(order))):
+            raise ValueError(f"{order} is no order of {len(order)} axes")
+        if self._order is not None:
+            if len(order) != len(self._order):
+                raise ValueError(f"{len(order)} axes, but {len(self._order)} before")
+            order = tuple(self._order[a] for a in order)
+        other = copy.copy(self)
+        other._order = None if order == tuple(range(len(order))) else order
+        return other
+
+    def _back(self, x: torch.Tensor) -> torch.Tensor:
+        """An image in the order of ``moved`` seen in the network's own."""
+        if x.dim() != len(self._order):
+            raise ValueError(f"{x.dim()} axes, but an order of {len(self._order)}")
+        return x.permute([self._order.index(a) for a in range(x.dim())])
+
     def _call(self, x, sigma, keywords, out) -> torch.Tensor:
+        if self._order is None:
+            return self._run(x, sigma, keywords, out)
+        if out is None and not torch.is_grad_enabled():
+            out = torch.empty_like(x, memory_format=torch.contiguous_format)
+        view = None if out is None else self._back(out)
+        fresh = out is not x
+        made = self._run(self._back(x), sigma, keywords, view, fresh)
+        return out if made is view else made.permute(self._order).contiguous()
+
+    def _run(self, x, sigma, keywords, out, fresh: bool = False) -> torch.Tensor:
+        """``out``, if given, is where the result may go; ``fresh``: not the image."""
         lead = x.dim() - self.spatial - int(self.frames) - self.channels
         if lead < 0:
             raise ValueError(
@@ -489,11 +546,17 @@ class Denoiser(nn.Module):
         if again is None:
             again = len(grid.places) * n > 1
         if not graph and not ahead:
-            into = None if out is None else out.reshape(flat.shape)
-            if into is None or not job.may_overwrite():
-                into = torch.empty_like(flat, memory_format=torch.contiguous_format)
+            into = None
+            if out is not None and (fresh or job.may_overwrite()):
+                into = out[None] if not lead else out
+                with contextlib.suppress(RuntimeError):  # a view, or none
+                    into = into.view(flat.shape)
+            if into is None or into.shape != flat.shape:
+                into, out = torch.empty_like(flat, memory_format=torch.contiguous_format), None  # fmt: skip # noqa: E501
             with torch.no_grad():
                 job.run(into)
+            if out is not None:
+                return out
             made = into
         elif again and not ahead and not learned:
             # Moved before they are recorded, so that the gradients fit them.
@@ -637,6 +700,8 @@ class Denoiser(nn.Module):
 
     def plan(self, x: torch.Tensor) -> str:
         """What applying this to ``x`` runs, and where."""
+        if self._order is not None:
+            x = self._back(x)
         lead = x.dim() - self.spatial - int(self.frames) - self.channels
         extent = x.shape[-self.spatial :]
         patch = self.patch or extent

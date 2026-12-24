@@ -471,3 +471,41 @@ def test_other_priors_are_refused_with_what_to_use():
     b = image(8, 8, 8)
     with pytest.raises(TypeError, match="mr.fista"):
         mr.nmapg(lambda v: v, b, mr.priors.L2(1.0))
+
+
+# --- the axes of an image ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize("order", [(2, 0, 1), (1, 0, 2), (0, 2, 1), (2, 1, 0)])
+def test_wcrr_for_axes_in_another_order(device, compiled, order, monkeypatch):
+    if not compiled:
+        monkeypatch.setattr(mr.nets.WCRR, "_compiled", lambda self, x: False)
+    net = mr.nets.WCRR.pretrained().to(device).requires_grad_(True)
+    moved = net.moved(order)
+    assert all(a is b for a, b in zip(net.parameters(), moved.parameters(), strict=True))  # fmt: skip # noqa: E501
+    x = image(1, 14, 11, 16, device=device)
+    axes = (0, *(a + 1 for a in order))
+    y = x.permute(axes).contiguous()
+    (e, g), (f, h) = net.by_planes(x, 0.05), moved.by_planes(y, 0.05)
+    assert rel(f, e) < 1e-5 and rel(h, g.permute(axes)) < 1e-4
+    v = torch.randn_like(g)
+    params = [p for p in net.parameters() if p.requires_grad]
+    one = torch.autograd.grad(e.sum() + (g.conj() * v).real.sum(), params)
+    two = torch.autograd.grad(f.sum() + (h.conj() * v.permute(axes)).real.sum(), params)
+    for a, b in zip(one, two, strict=True):
+        assert rel(b, a) < 1e-3
+    back = moved.moved([order.index(a) for a in range(3)])
+    assert back._order == net._order and back._turns == net._turns
+
+
+def test_reach_of_wcrr_is_what_its_gradient_reads():
+    net = mr.nets.WCRR.pretrained()
+    assert net.reach((2, 20, 20, 20)) == (0, 6, 6, 6)
+    assert net.reach((2, 2, 20, 20, 20)) == (0, None, 6, 6, 6)
+    x = image(1, 20, 20, 20).requires_grad_()
+    g = net.by_planes(x, 0.05, energy=False)[1]
+    (back,) = torch.autograd.grad(g[0, 10, 10, 10].abs(), x)
+    far = (back[0].abs() > 0).nonzero() - 10
+    assert far.abs().max() == 6

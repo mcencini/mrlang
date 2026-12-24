@@ -919,3 +919,63 @@ def test_small_convolutions_on_the_cpu(how, bias):
     with _networks.fused():  # recorded for a gradient, PyTorch's own
         assert not _networks._left_slow(x)
         assert rel(conv(x), want) < 1e-6
+
+
+# --- the axes of an image ---------------------------------------------------------
+
+
+ORDERS = [
+    ((2, 6, 18, 12, 10), (0, 1, 2, 3, 4)),
+    ((2, 6, 18, 12, 10), (4, 0, 1, 2, 3)),  # the readout in front of everything
+    ((2, 6, 18, 12, 10), (3, 1, 4, 0, 2)),
+    ((6, 18, 12, 10), (3, 2, 0, 1)),
+    ((3, 2, 6, 18, 12, 10), (5, 1, 0, 3, 2, 4)),  # two axes of images
+]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("scale", ["peak", "whiten"])
+@pytest.mark.parametrize("shape, order", ORDERS)
+def test_a_denoiser_for_axes_in_another_order(device, scale, shape, order):
+    torch.manual_seed(3)
+    x = cplx(*shape, seed=3)
+    net = seeded(nn.Conv3d, 12, 12, 3, padding=1).requires_grad_(False)
+    D = mr.Denoiser(net, (6, 8, 5), channels=1, scale=scale, device=device, dtype=None, seed=4)  # fmt: skip # noqa: E501
+    twin = mr.Denoiser(net, (6, 8, 5), channels=1, scale=scale, device=device, dtype=None, seed=4)  # fmt: skip # noqa: E501
+    M = twin.moved(order)
+    y, z = x.clone().requires_grad_(), x.permute(order).contiguous().requires_grad_()
+    a, b = D(y), M(z)
+    assert b.is_contiguous() and rel(b, a.permute(order)) < 1e-6
+    v = cplx(*shape, seed=5)
+    (g,) = torch.autograd.grad((a.conj() * v).real.sum(), y)
+    (h,) = torch.autograd.grad((b.conj() * v.permute(order)).real.sum(), z)
+    assert rel(h, g.permute(order)) < 1e-6
+    with torch.no_grad():
+        a, z = D(x), z.detach()
+        b = M._call(z, None, {}, z)  # may write over its input, as in a solver
+    assert b.is_contiguous() and rel(b, a.permute(order)) < 1e-6
+    back = [order.index(i) for i in range(len(order))]
+    assert M.moved(back)._order is None
+    assert M.plan(x.permute(order)).splitlines()[1] == D.plan(x).splitlines()[1]
+
+
+@pytest.mark.parametrize("patch, randshift, scale", [(4, False, None), ((4, 6, 5), False, 2.0), (4, True, None), (4, False, "peak"), (None, False, None)])  # fmt: skip # noqa: E501
+def test_reach_of_a_denoiser_is_what_it_reads(patch, randshift, scale):
+    shape = (2, 3, 12, 12, 8)
+    net = seeded(nn.Conv3d, 6, 6, 5, padding=2).requires_grad_(False)
+    D = mr.Denoiser(net, patch, channels=1, randshift=randshift, scale=scale, device="cpu", dtype=None)  # fmt: skip # noqa: E501
+    reach = D.reach(shape)
+    assert reach[:2] == (0, None)
+    whole = randshift or patch is None or scale == "peak"
+    assert (reach[2] is None) == whole and (whole or reach[2] == 3)
+    assert D.moved((4, 0, 1, 2, 3)).reach((8, 2, 3, 12, 12)) == (reach[4], *reach[:4])
+    assert D.reach(shape, scaled=True)[2] == (None if randshift or patch is None else 3)
+    x = cplx(*shape, seed=1).requires_grad_()
+    out = D(x)
+    for at in ((0, 1, 5, 6, 3), (1, 2, 11, 0, 7)):
+        (g,) = torch.autograd.grad(out[at].abs(), x, retain_graph=True)
+        read = g.abs() > 0
+        for axis, n in enumerate(reach):
+            if n is not None:
+                rows = read.movedim(axis, 0).flatten(1).any(1).nonzero().flatten()
+                assert (rows - at[axis]).abs().max() <= n
