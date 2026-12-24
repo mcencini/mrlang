@@ -172,7 +172,8 @@ def test_what_the_plan_says_a_line_kernel_holds():
     N = mr.Sense(maps, traj=traj, basis=basis, toeplitz="lines").N
     split = _stream.find_split(N)
     assert split is not None and split.zero_filled and split.count == coils
-    held = _stream._line_volumes(split)
+    card = torch.device("cuda", 0)
+    held = _stream._line_volumes(split, card)
     assert held == 8 * rank * (2 * n * n * n + 2 * n * 2 * n * n // 4)
     # Taken by parity along some axes or all: fewer are zero-filled.
     for splits in (1, 2, 3):
@@ -181,6 +182,23 @@ def test_what_the_plan_says_a_line_kernel_holds():
         nufft._splits = splits
         unit = _stream.find_split(A.N.terms[0][1])
         assert unit is not None and unit.zero_filled
-        assert 0 < _stream._line_volumes(unit) <= held
+        assert 0 < _stream._line_volumes(unit, card) <= held
     function = rank * (rank + 1) // 2 * (2 * n) ** 3 * _cost.REAL
     assert held == _cost.shared((n,) * 3, rank) - function
+    # On the CPU, where its kernel is among those built, the same: a volume,
+    # and the planes the threads are at.  Under a budget that this meets the
+    # coils go into one call.
+    from mrlang import _runtime
+
+    if _runtime.cpu_lines() is None:
+        return
+    cpu = torch.device("cpu")
+    first = 8 * rank * 2 * n * n * n
+    planes = 8 * rank * (2 * n) ** 2 * torch.get_num_threads()
+    x = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
+    want, before = N(x), dict(_runtime.LINE_CALLS)
+    with mr.memory(budget=first + planes):
+        choice = _stream.choose(split, cpu)
+        assert choice.whole and choice.working == first + planes
+        assert torch.equal(N(x), want)
+    assert _runtime.LINE_CALLS["fused"] == before["fused"] + 1

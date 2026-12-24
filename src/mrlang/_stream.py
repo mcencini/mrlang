@@ -640,7 +640,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     slabs = -(-split.count // slab)
     working = each * slab
     if why == _WALKS:
-        working = _line_volumes(split)
+        working = _line_volumes(split, device)
     c = Choice(
         device, slab, slabs, streams, host, input_on_host, working, budget, free,
         s.headroom, why, state,
@@ -655,11 +655,13 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
 _WALKS = "one line kernel walks the entries itself"
 
 
-def _line_volumes(split: Split) -> int:
+def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the generated line kernel of a zero-filled convolution keeps
     between its passes, whatever the number of entries: the volume after
     the pass along the first axis and, in 3-D, a quarter of the one after
-    the second (lines.cuh, ``slabs()``), as ``_cost.shared`` counts them."""
+    the second (lines.cuh, ``slabs()``), as ``_cost.shared`` counts them.
+    On the CPU the inner axes go a plane at a time, one a thread
+    (``pass_planes``)."""
     ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
     fill = next(f for f in ops if getattr(f, "corner", False))
     small, big = fill.ishape, fill.oshape
@@ -671,19 +673,32 @@ def _line_volumes(split: Split) -> int:
         # zero-filled, and the passes run in place in one volume.
         return 8 * math.prod(big[1:])
     held = long[0] * math.prod(n[1:])
-    if ndim == 3:
+    if device.type == "cpu":
+        held += torch.get_num_threads() * math.prod(long[1:])
+    elif ndim == 3:
         held += long[0] * long[1] * n[2] // 4
     return 8 * lead * held
 
 
 def _walks(split: Split, device, host, input_on_host: bool) -> bool:
-    """Whether the split's core runs on this card as one generated line
-    kernel, which loops over the entries itself with one entry's volumes."""
-    if device.type != "cuda" or host or input_on_host or not split.zero_filled:
+    """Whether the split's core runs here as one generated line kernel,
+    which loops over the entries itself with one entry's volumes."""
+    if host or input_on_host or not split.zero_filled:
         return False
     from . import _runtime
 
-    return _runtime.lines() is not None
+    if device.type == "cuda":
+        return _runtime.lines() is not None
+    lib = _runtime.cpu_lines() if device.type == "cpu" else None
+    if lib is None:
+        return False
+    if "panels" not in split.cache:
+        # Not every form has one: the catalog is the host's own.
+        from ._linop import form
+
+        text = form(_product(split.core), device=device)[0]
+        split.cache["panels"] = hasattr(lib, _runtime.symbol(text, True))
+    return split.cache["panels"]
 
 
 def _mib(n: int) -> str:
