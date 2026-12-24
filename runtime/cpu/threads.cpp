@@ -116,7 +116,13 @@ void mrlang_set_max_threads(void *max_threads) {
   g_max_threads = reinterpret_cast<int (*)()>(max_threads);
 }
 
-int mrlang_max_threads(void) { return g_parallel && g_max_threads ? g_max_threads() : 1; }
+// One where the caller is a thread of a region already: a kernel that a solver
+// runs on one place of the image for each thread has nobody to share with.
+int mrlang_max_threads(void) {
+  if (!g_parallel || !g_max_threads || numThreads() > 1)
+    return 1;
+  return g_max_threads();
+}
 
 void mrlang_parallel_for(void (*body)(void *, int64_t, int64_t), void *context, int64_t count) {
   if (count <= 0)

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#include <vector>
 
 // Windows exports what says so; elsewhere, what is visible.
 #ifdef _WIN32
@@ -114,6 +115,56 @@ struct Cpu : Passes<Cpu> {
     }
     for (int o = 0; o < P::Out; ++o)
       slots[out[o]] = total[o] + (add ? slots[out[o]] : 0.0);
+  }
+
+  bool failed = false; // a kernel that was put off
+
+  /// `pass` with `y` = A x of buffer x as its input `take`, where A is a kernel
+  /// that has the places along the image's first axis apart.  Every thread
+  /// takes one after the other from the product through the pass, and y is
+  /// never more than a place for each.  False: nothing was done.
+  template <class P>
+  bool through(const Program &A, int32_t x, P pass, const cx *P::*take, int64_t n) {
+    static_assert(P::In == 0 && P::Out == 0);
+    static const char *const said = std::getenv("MRLANG_TOGETHER");
+    static const bool never = said && !std::strcmp(said, "0");
+    const Step &s = A.steps[0];
+    if (never || A.count != 1 || s.kind != KERNEL || !s.moves)
+      return false;
+    mrlang_sweep::Piece q;
+    q.rank = int(s.rank);
+    std::copy_n(s.shape, s.rank, q.shape.begin());
+    q.apart = 1;
+    const int64_t places = s.shape[0], each = n / places;
+    q.bytes = places << 20; // a place is a trip of its own
+    const auto given = reinterpret_cast<int64_t>(A.buffers[x]);
+    q.part = [=, &s](const mrlang_sweep::Piece &, int, int64_t lo, int64_t hi, double *) {
+      static thread_local std::vector<cx> own;
+      own.resize(each);
+      const auto made = reinterpret_cast<int64_t>(own.data());
+      int64_t args[MAX_ARGS];
+      for (int64_t p = lo; p < hi; ++p) {
+        for (int k = 0; k < s.count; ++k)
+          args[k] = s.moves[k] == PLACES ? 1 : s.args[k] + p * s.moves[k];
+        args[0] = args[1] = given + p * each * int64_t(sizeof(cx));
+        args[s.output_slot] = args[s.output_slot + 1] = made;
+        if (launch(s, args)) {
+#pragma omp atomic write
+          failed = true;
+          return;
+        }
+        P mine = pass;
+        mine.*take = own.data() - p * each;
+        real none[1];
+#pragma omp simd
+        for (int64_t i = p * each; i < (p + 1) * each; ++i)
+          mine(i, none);
+      }
+    };
+    sweep.add(std::move(q));
+    if (!collecting)
+      flush();
+    return true;
   }
 
   void read(int slot, int count, double *out) {
@@ -522,6 +573,7 @@ struct Cpu : Passes<Cpu> {
       q.apart = (1u << (rank - 1)) - 1;
       for (int k = 0; k < rank; ++k)
         q.turn[k] = sign * by[k];
+      q.from = in, q.into = out;
       q.bytes = rows * shape[rank - 1] * int64_t(sizeof(cx)) * 2;
       q.part = [=](const mrlang_sweep::Piece &, int axis, int64_t lo, int64_t hi, double *) {
         std::array<int64_t, MAX_RANK> few = n;

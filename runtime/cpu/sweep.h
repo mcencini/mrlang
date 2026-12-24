@@ -13,7 +13,8 @@
 // walks and along which axes its parts are independent (`apart`), and whether
 // it moves the places along one (a shift).  Two rules decide:
 //
-//   - neighbours in the list with an axis apart in common are one trip;
+//   - neighbours in the list with an axis apart in common are one trip, up to
+//     where one would find an array with its places turned by another number;
 //   - an operation without neighbours of its own, such as a threshold, goes
 //     ahead of operations that stay inside a corner of the grid, for all
 //     entries outside that corner.  So it joins the trip over the finest
@@ -48,6 +49,7 @@ struct Piece {
   Sizes shape{};         // the places along each axis
   unsigned apart = 0;    // the axes along which its parts are independent
   Sizes turn{};          // place i is place i + turn for those that follow
+  const void *from = nullptr, *into = nullptr; // with a turn: between these arrays
   bool pointwise = false;
   unsigned tied = 0;     // pointwise: but for these axes, taken whole
   Corner corner;         // pointwise: what it is restricted to
@@ -131,6 +133,31 @@ class Sweep {
     }
   }
 
+  /// Which place of an array a trip has in hand when it starts at place 0: a
+  /// second turn may lead back to an array the trip knows, and by another
+  /// number of places two threads would meet in it.
+  struct Turned {
+    std::vector<std::pair<const void *, int64_t>> known;
+    int64_t moved = 0;
+
+    bool same(const void *array, int64_t at) {
+      for (const auto &[was, by] : known)
+        if (was == array)
+          return by == at;
+      known.emplace_back(array, at);
+      return true;
+    }
+    bool agrees(const Piece &p, int axis) {
+      if (!p.from)
+        return true;
+      const int64_t n = p.shape[axis], to = ((moved + p.turn[axis]) % n + n) % n;
+      if (!same(p.from, moved) || !same(p.into, to))
+        return false;
+      moved = to;
+      return true;
+    }
+  };
+
 public:
   bool empty() const { return list.empty(); }
   void add(Piece p) { list.push_back(std::move(p)); }
@@ -148,8 +175,9 @@ public:
       // every row.
       for (int a = 0; a < std::max(1, list[i].rank - 1); ++a) {
         std::size_t j = i;
+        Turned turned;
         while (j < list.size() && a < list[j].rank && (list[j].apart >> a & 1) &&
-               list[j].shape[a] == list[i].shape[a])
+               list[j].shape[a] == list[i].shape[a] && turned.agrees(list[j], a))
           ++j;
         if (j > end)
           end = j, axis = a;

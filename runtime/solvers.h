@@ -43,7 +43,14 @@ struct Step {
   int32_t kind, count, output_slot, in, out, padding;
   void *plain;    // KERNEL: null, or fn is a line kernel, which answers 1 or
                   // 4 to what it does not take, and this one runs instead
+  // KERNEL: null, or every place along the first axis of the image, `shape`,
+  // is a problem of its own.  What a place more changes in each argument: 0,
+  // PLACES (it is how many there are), or how far a pointer moves, in bytes.
+  const int64_t *moves, *shape;
+  int64_t rank;
 };
+
+constexpr int64_t PLACES = -1;
 
 using Host = int (*)(void *context, int32_t step, int32_t in, int32_t out);
 
@@ -90,6 +97,17 @@ template <std::size_t... N> Caller caller(int count, std::index_sequence<N...>) 
   return table[count];
 }
 
+/// The kernel of a step, or the one that stands in for it, with these
+/// arguments.  Non-zero: it failed.
+inline int launch(const Step &s, const int64_t *args) {
+  const Caller go = caller(s.count, std::make_index_sequence<MAX_ARGS + 1>{});
+  const int code = go(s.fn, args, s.plain != nullptr);
+  if (code != 1 && code != 4)
+    return code;
+  go(s.plain, args, false);
+  return 0;
+}
+
 /// y = A x, between two numbered buffers.  Non-zero: a host step failed.
 template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
   auto named = [&](int32_t b) { return b == INPUT ? x : b == OUTPUT ? y : b; };
@@ -102,12 +120,8 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
       s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[in]);
       int64_t *o = s.args + s.output_slot;
       o[0] = o[1] = reinterpret_cast<int64_t>(A.buffers[out]);
-      const Caller go = caller(s.count, std::make_index_sequence<MAX_ARGS + 1>{});
-      const int code = go(s.fn, s.args, s.plain != nullptr);
-      if (code == 1 || code == 4)
-        go(s.plain, s.args, false);
-      else if (code)
-        return code;
+      if (int bad = launch(s, s.args))
+        return bad;
       break;
     }
     case HOST:
@@ -413,25 +427,42 @@ template <class V> int64_t fista(V &v, Fista &f) {
   if (f.tol > 0)
     v.norm(b, S1, f.n);
   double t = longer(1.0);
+  // Between the products there is nothing but passes, unless the prior is the
+  // host's: a backend may run them together, and the products with them.
+  const bool passes = f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK;
+  v.together(passes);
   for (int64_t i = 0; i < f.iters; ++i) {
-    if (apply(v, *f.normal, z, FISTA_G))
-      return -1;
-    if (f.tol > 0 && i % f.check == 0) {
+    const bool look = f.tol > 0 && i % f.check == 0;
+    // z -= step (N z - b), where N z need not be an array.
+    const bool through =
+        !look && v.through(*f.normal, z,
+                           Descend{static_cast<cx *>(buffers[z]), nullptr,
+                                   static_cast<cx *>(b), real(f.steps[i])},
+                           &Descend::g, f.n);
+    if (!through) {
+      v.together(false); // the operator's steps are in order, each complete
+      if (apply(v, *f.normal, z, FISTA_G))
+        return -1;
+      v.together(passes);
+    }
+    if (look) {
       v.distance(buffers[FISTA_G], b, S0, f.n);
       double s[2];
       v.read(S0, 2, s);
       if (s[0] < f.tol * f.tol * s[1]) {
         f.result = z;
-        return prox(v, buffers, *f.prior, 0, z, f.shrinks[i], i + 1, f.hooks) ? -1 : i;
+        if (prox(v, buffers, *f.prior, 0, z, f.shrinks[i], i + 1, f.hooks))
+          return -1;
+        v.together(false);
+        return v.failed ? -1 : i;
       }
     }
-    // Nothing until the next product but passes, unless the prior is the
-    // host's: a backend may run them together.
-    v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
-    v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n); // z -= step (g - b)
-    // The wavelet's coefficients may take the gradient's memory.
-    if (f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G])
-      v.flush();
+    if (!through) {
+      v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n);
+      // The wavelet's coefficients may take the gradient's memory.
+      if (f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G])
+        v.flush();
+    }
     // The prox that follows belongs to the next iteration, if there is one.
     const double shrink = f.shrinks[i + 1 < f.iters ? i + 1 : i];
     if (prox(v, buffers, *f.prior, 0, z, shrink, i + 1, f.hooks))
@@ -446,11 +477,11 @@ template <class V> int64_t fista(V &v, Fista &f) {
     // z <- z + m (z - x);  x <- z, with two arrays in play.
     if (i + 1 < f.iters)
       v.mix(buffers[x], buffers[z], -m, 1.0 + m, f.n);
-    v.together(false);
     std::swap(x, z);
   }
+  v.together(false);
   f.result = x;
-  return f.iters;
+  return v.failed ? -1 : f.iters;
 }
 
 // --- ADMM -------------------------------------------------------------------------

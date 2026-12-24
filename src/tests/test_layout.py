@@ -89,7 +89,10 @@ PRIORS = {
 
 @pytest.mark.parametrize("rank", [0, 3])
 @pytest.mark.parametrize("name", PRIORS)
-def test_fista_in_another_order_of_the_axes(name, rank, monkeypatch):
+@pytest.mark.parametrize("watched", [True, False])
+def test_fista_in_another_order_of_the_axes(name, rank, watched, monkeypatch):
+    """Not watched, nothing asks for a whole image between the iterations: the
+    product runs in the same trip as the passes, place after place."""
     E, b = _problem(rank)
     joint = (0,) if rank else ()
     seen = []
@@ -98,10 +101,13 @@ def test_fista_in_another_order_of_the_axes(name, rank, monkeypatch):
         prior = PRIORS[name](joint)  # with its random shifts from the start
         watch = lambda i, x: seen.append(x.clone())  # noqa: E731
         with torch.no_grad():
-            return mr.fista(E.N, b, prior, iters=6, step=0.2, monitor=watch)
+            return mr.fista(
+                E.N, b, prior, iters=6, step=0.2, monitor=watch if watched else None
+            )
 
     left, turned = _both(monkeypatch, run)
     _close(left, turned)
+    assert len(seen) == 12 * watched
     for a, c in zip(seen[:6], seen[6:], strict=True):
         _close(a, c)
 
@@ -152,3 +158,27 @@ def test_a_prior_that_cannot_say_leaves_the_axes_alone(monkeypatch):
     plan = _layout.plan
     assert plan(E.N, [lambda v, step: v], b, None, 50) is None
     assert plan(E.N, [P.Box(-1.0, 1.0)], b, None, 50) is None
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_what_a_kernel_says_of_its_places(rank):
+    """What one place more along the first axis changes in the arguments: the
+    addresses and the number of places, of the image, the maps, the answer."""
+    from mrlang._native import PLACES, Pool, Program
+
+    if _runtime.cpu_lines() is None:
+        pytest.skip("no CPU line kernels")
+    E, b = _problem(rank)
+
+    def moves(normal):
+        x = torch.zeros(normal.ishape, dtype=torch.complex64)
+        (step,) = Program(normal, Pool([x, x.clone()])).steps
+        return [step.moves[i] for i in range(step.count)] if step.moves else None
+
+    flat = _layout._flat(E.N)[2]()
+    if not _runtime.line_kernel(flat, CPU):
+        pytest.skip("not built")
+    found = moves(flat)
+    assert found.count(PLACES) == 3
+    assert max(found) == 8 * b.numel() // flat.ishape[0]
+    assert moves(E.N) is None  # transformed along every axis

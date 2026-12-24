@@ -217,6 +217,10 @@ struct Cuda : Passes<Cuda> {
   void together(bool) {}
   void flush() {}
   void shaped(int, const int64_t *) {}
+  static constexpr bool failed = false;
+  template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
+    return false;
+  }
 
   dim3 blocks(int64_t n) const { return dim3(static_cast<unsigned>(grid(n))); }
   static cx *c(void *p) { return static_cast<cx *>(p); }

@@ -20,7 +20,16 @@ import torch
 from . import _apply, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
-from ._linop import Gradient, LinearOperator, same
+from ._linop import (
+    FFT,
+    Gradient,
+    LinearOperator,
+    Mix,
+    Multiply,
+    _Adjoint,
+    resolved,
+    same,
+)
 from ._precond import around, bind
 from ._runtime import (
     lines_ends,
@@ -56,6 +65,9 @@ class Step(ctypes.Structure):
         ("output", ctypes.c_int32),
         ("padding", ctypes.c_int32),
         ("plain", ctypes.c_void_p),
+        ("moves", ctypes.POINTER(ctypes.c_int64)),
+        ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("rank", ctypes.c_int64),
     ]
 
 
@@ -174,6 +186,63 @@ class Pool:
         return result
 
 
+PLACES = -1
+
+
+def _moves(step, words: list[int], slot: int) -> list[int] | None:
+    """What one place more along the first axis of the image changes in the
+    arguments of a kernel, where each place is a problem of its own: no factor
+    transforms or mixes along it.  0: nothing; ``PLACES``: it is their number;
+    otherwise the bytes a pointer moves by.  None where they are not apart."""
+    op = step.op
+    rank, places = len(op.ishape), op.ishape[0]
+    if op.oshape != op.ishape or rank < 2 or rank > MAX_RANK or places < 2:
+        return None
+    along = {}  # a weight's address: its axis of places, negative for none
+    for f in op._factors():
+        g = f.op if isinstance(f, _Adjoint) else f
+        axis = len(g.oshape) - rank
+        if axis < 0 or g.oshape[axis] != places or g.ishape[-rank] != places:
+            return None
+        if type(g) is FFT:
+            if axis in g.axes or g._forward is not None:
+                return None
+        elif type(g) is Mix:
+            # Its matrix has the last axes of the image but the mixed one.
+            if not g.packed or g.places is not None or g.axis <= axis:
+                return None
+            if g.weights.dim() - 1 >= rank - 1:
+                return None
+            along[g.weights.data_ptr()] = -1
+        elif isinstance(g, Multiply):
+            dims = g.weights.dim() - bool(g.pairs)
+            at = dims - rank
+            alike = at < 0 or g.weights.shape[at] == 1
+            along[g.weights.data_ptr()] = -1 if alike else at
+        else:
+            return None
+    moves = [0] * len(words)
+
+    def array(at: int, dims: int, axis: int, size: int) -> None:
+        moves[at] = moves[at + 1] = size * words[at + 3 + dims + axis]
+        moves[at + 3 + axis] = PLACES
+
+    array(0, rank, 0, 8)
+    array(slot, rank, 0, 8)
+    at = 3 + 2 * rank
+    for w in map(resolved, step.weights):
+        if not isinstance(w, torch.Tensor):
+            at += 1
+            continue
+        axis = along.get(w.data_ptr())
+        if axis is None:
+            return None
+        if axis >= 0:
+            array(at, w.dim(), axis, w.element_size())
+        at += 3 + 2 * w.dim()
+    return moves
+
+
 class Program:
     """``op``, an operator or a function of a tensor, as steps between the
     arrays of ``pool``: the solver's own, and the intermediate ones, which are
@@ -285,6 +354,12 @@ class Program:
         if plain is not None:  # a line kernel of the CPU, and what stands in
             fn, plain = (ctypes.cast(f, ctypes.c_void_p) for f in (step.fn.line, plain))
             self.call(fn, words, slot, x, y, keep=step, plain=plain)
+            moves = _moves(step, words, slot)
+            if moves is not None:
+                last = self.steps[-1]
+                last.moves = (ctypes.c_int64 * len(moves))(*moves)
+                last.shape = (ctypes.c_int64 * len(op.ishape))(*op.ishape)
+                last.rank = len(op.ishape)
             return
         if not isinstance(step.fn, ctypes._CFuncPtr):
             # A kernel behind a Python wrapper (the line kernels set their
