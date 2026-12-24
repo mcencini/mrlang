@@ -239,7 +239,7 @@ def test_the_library_transform_with_the_rest_inside_it(n, coils, ms):
         way: 1e3 * coils * _choices.seconds(getattr(_counts, way)(op), m)
         for way in ("plain", "lines", "callbacks")
     }
-    assert took["callbacks"] == pytest.approx(ms, rel=0.25)
+    assert took["callbacks"] == pytest.approx(ms, rel=0.15)
     assert took["callbacks"] == min(took.values())
 
 
@@ -254,12 +254,12 @@ def test_what_runs_inside_the_library_transform(monkeypatch):
     readouts = torch.arange(4 * 6, dtype=torch.int32).reshape(4, 6, 1)
     readouts = readouts.expand(shape).contiguous()
     how = [_choices.inside(_gridded(2, 2, shape, t)) for t in (own, shared, readouts)]
-    assert how == [0, None, 2]
+    assert how == [0, None, 1]
     # A pattern given in full is found to be one of whole readouts.
     monkeypatch.setattr(_choices, "ALWAYS_PLANES", True)
     n = (8, 8, 8)
     F = FFT((2, *n), axes=(1, 2, 3))
-    for last, alone in ((1, 2), (8, 0)):
+    for last, alone in ((1, 1), (8, 0)):
         mask = torch.rand(8, 8, last, generator=torch.Generator().manual_seed(1)) < 0.4
         S = Sampling(mask.float().expand(n).contiguous(), (2, *n))
         op = _Compose([F.H, S.H, S, F])

@@ -2906,10 +2906,10 @@ def test_whole_readouts_are_left_alone_inside_the_library_transform(
     maps = torch.randn(2, *(1,) * (len(image) - d), *shape, dtype=torch.complex64)
     C = mr.Coils(maps, image)
     op = C.H @ F.H @ K @ F @ C
-    assert _choices.inside(op) == (2 if middle == "places" else 0)
+    assert _choices.inside(op) == (1 if middle == "places" else 0)
     op._kept.pop("inside")
     monkeypatch.setattr(_choices, "ALWAYS_PLANES", True)
-    assert _choices.inside(op) == 2
+    assert _choices.inside(op) == 1
     define = ("MRLANG_LINES_LIBRARY", "MRLANG_LINES_CALLBACKS")
     define += (f"MRLANG_LINES_ALONE={planes}", "MRLANG_LINES_BATCH=1200")
     made = _host_line_kernel(op, tmp_path, define)

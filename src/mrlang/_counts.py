@@ -336,16 +336,19 @@ def callbacks(op) -> list[Pass]:
             if alone and products <= v:
                 # The image and the maps are read across their lines.
                 beside = ACROSS * beside + (ACROSS - 1) * COMPLEX * v
-            # A matrix reads and writes what the transforms have left there.
-            own = 4 * COMPLEX * v * kept if products > v else 0.0
+            # A matrix reads and writes what the transforms have left there,
+            # and those touch the places it is kept at only: they were
+            # counted above with whole volumes.
+            matrix = products > v
+            own = (4 * kept - 2) * COMPLEX * v if matrix else 0.0
             found.append(
                 Pass(
                     beside + own,
                     0.0,
                     flight,
-                    calls // mixed if own else 0,
+                    calls // mixed if matrix else 0,
                     False,
-                    points=products * (kept if own else 1.0),
+                    points=products * (kept if matrix else 1.0),
                     each=each,
                 )
             )
