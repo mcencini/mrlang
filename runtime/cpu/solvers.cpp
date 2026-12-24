@@ -849,9 +849,9 @@ EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void
     c.run(adam<float>(x, m, v, g, w, beta1, beta2, step, eps, t), n, {}, {}, false);
 }
 
-EXPORT double mrlang_cpu_power(const Program *A, int64_t n, int64_t iters, int threads) {
+EXPORT double mrlang_cpu_lanczos(const Program *A, int64_t n, int64_t iters, int threads) {
   Cpu v{threads};
-  return power(v, *A, n, iters);
+  return lanczos(v, *A, n, iters);
 }
 
 EXPORT int64_t mrlang_cpu_fista(Fista *f, int threads) {

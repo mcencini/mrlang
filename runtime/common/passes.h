@@ -456,6 +456,12 @@ public:
       run(Turn<false>{c(x), c(r), c(p)}, n, {rs, PQ, next});
     std::swap(rs, next);
   }
+  /// After `turn`: <p, N p>, |r|^2 before the step and after it.
+  void moved(double *out) {
+    double s[SLOTS - PQ];
+    static_cast<Backend *>(this)->read(PQ, SLOTS - PQ, s);
+    out[0] = s[0], out[1] = s[next - PQ], out[2] = s[rs - PQ];
+  }
   /// Whether the residual has fallen to `tol` times the right-hand side.
   bool converged(double tol) {
     double s[SLOTS - SIZE];

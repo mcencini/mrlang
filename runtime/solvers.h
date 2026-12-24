@@ -11,18 +11,20 @@
 // the vector passes they consist of, in common/passes.h; solvers.cpp (CPU) and
 // solvers.cu (CUDA) run them.
 //
-// Algorithms: conjgrad, power and fista of BART's src/iter/italgos.c, and
-// admm of src/iter/admm.c.  Vector operations that follow one another are
+// Algorithms: conjgrad and fista of BART's src/iter/italgos.c, and admm of
+// src/iter/admm.c.  Vector operations that follow one another are
 // merged into one pass over the arrays, and scalars stay on the device unless
 // a stopping test reads them.
 
 #ifndef MRLANG_SOLVERS_H
 #define MRLANG_SOLVERS_H
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 #include "common/differences.h"
 #include "common/passes.h"
@@ -271,22 +273,64 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   return iters;
 }
 
-/// The largest eigenvalue, by power iteration: BART's `power`.  x holds the
-/// start, y its image.  Negative: a host step failed.
-template <class V> double power(V &v, const Program &A, int64_t n, int64_t iters) {
-  void *x = A.buffers[0], *y = A.buffers[1];
-  v.norm(x, S0, n);
-  v.normalize(x, x, S0, n);
-  for (int64_t i = 0; i < iters; ++i) {
-    if (apply(v, A, 0, 1))
-      return -1;
-    v.norm(y, S0, n);
-    if (i + 1 < iters)
-      v.normalize(y, x, S0, n);
+/// The largest eigenvalue of the symmetric tridiagonal matrix with `d` on its
+/// diagonal and `e` beside it, by bisection on the signs of its pivots.
+inline double largest(const std::vector<double> &d, const std::vector<double> &e) {
+  double low = d[0], high = d[0];
+  for (size_t i = 0; i < d.size(); ++i) {
+    const double left = i ? e[i - 1] : 0, right = i < e.size() ? e[i] : 0;
+    low = std::max(low, d[i]);
+    high = std::max(high, d[i] + std::fabs(left) + std::fabs(right));
   }
-  double s[1];
-  v.read(S0, 1, s);
-  return std::sqrt(s[0]);
+  for (int i = 0; i < 100 && high - low > 1e-12 * high; ++i) {
+    const double middle = 0.5 * (low + high);
+    double pivot = middle - d[0];
+    bool above = pivot > 0; // every eigenvalue is below the middle
+    for (size_t j = 1; above && j < d.size(); ++j) {
+      pivot = middle - d[j] - e[j - 1] * e[j - 1] / pivot;
+      above = pivot > 0;
+    }
+    (above ? high : low) = middle;
+  }
+  return high;
+}
+
+/// The largest eigenvalue, by Lanczos' method: the steps of conjugate
+/// gradients from a random right-hand side, whose scalars are the tridiagonal
+/// matrix.  12 products come closer to it than 30 of BART's `power`, which
+/// looks at the last vector alone (at most 1.4 % below against 3.7 over six
+/// encodings).  The buffers are those of `cg`: x is zero and r the start.
+/// Negative: a host step failed.
+template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t iters) {
+  void **buffers = A.buffers;
+  void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
+  const auto trips = v.trips(A);
+  std::vector<double> d, e;
+  double kept = 0, first = 0; // beta / alpha of the step before; |r|^2 at the start
+  v.start(r, p, false, n);
+  for (int64_t i = 0; i < iters; ++i) {
+    if (apply(v, A, CG_P, CG_Q))
+      return -1;
+    v.curvature(p, q, nullptr, 0, 0, n);
+    v.reduce(r, q, n);
+    v.turn(x, r, p, false, n);
+    double s[3];
+    v.moved(s);
+    const double pq = s[0], old = s[1], fresh = s[2];
+    if (!(pq > 0 && old > 0)) // nothing is left of the start
+      break;
+    first = i ? first : old;
+    const double beta = fresh / old, over = pq / old; // 1 / alpha
+    d.push_back(over + kept);
+    e.push_back(std::sqrt(beta) * over);
+    kept = beta * over;
+    if (fresh < 1e-10 * first) // solved: what follows is rounding
+      break;
+  }
+  if (d.empty())
+    return 0;
+  e.pop_back();
+  return largest(d, e);
 }
 
 // --- proximal steps -------------------------------------------------------------

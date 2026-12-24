@@ -579,7 +579,7 @@ class IRGNMBlock(torch.nn.Module):
             weights = self.ridge.to(b.device, torch.float32).expand(b.shape)
             ridge = Diagonal(weights.contiguous())
         with torch.no_grad():
-            step = self.step / (alpha + max_eig(normal, b, iters=20))
+            step = self.step / (alpha + max_eig(normal, b, iters=10))
             steps = [(step, step * alpha)] * min(self.cg_iters, 10 * 2**k)
             damped = normal + alpha * ridge
             x0 = x.to(b.dtype)

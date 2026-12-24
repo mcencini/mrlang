@@ -108,7 +108,7 @@ def test_the_kernels_of_a_card(dtype, tmp_path, monkeypatch):
 
         return call
 
-    names = ("cg", "power", "fista", "admm")
+    names = ("cg", "lanczos", "fista", "admm")
     card = types.SimpleNamespace(**{f"mrlang_cpu_{n}": on_card(n) for n in names})
     monkeypatch.setattr(_native, "solver_library", lambda kind, wide=False: card)
     if dtype == torch.complex128:

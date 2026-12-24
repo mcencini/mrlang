@@ -999,12 +999,12 @@ def cg(
     return x
 
 
-def power(normal, x: torch.Tensor, iters: int) -> float:
-    """See ``_solvers.max_eig``.  Overwrites ``x``."""
-    pool = Pool([x, torch.empty_like(x)])
+def lanczos(normal, r: torch.Tensor, iters: int) -> float:
+    """See ``_solvers.max_eig``.  Overwrites ``r``."""
+    pool = Pool([torch.zeros_like(r), r, torch.empty_like(r), torch.empty_like(r)])
     c = Program(normal, pool)
     s = c.struct()
-    return _launch("power", pool, ctypes.byref(s), x.numel(), iters)
+    return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters)
 
 
 def fista(

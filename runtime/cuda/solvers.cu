@@ -365,10 +365,10 @@ EXPORT int64_t mrlang_cuda_cg(const System *K, int64_t n, int started, double to
   return checked(cg(v, *K, n, started, tol, iters, check));
 }
 
-EXPORT double mrlang_cuda_power(const Program *A, int64_t n, int64_t iters, void *scalars,
+EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, void *scalars,
                                 void *stream) {
   Cuda v(scalars, stream);
-  return checked(power(v, *A, n, iters));
+  return checked(lanczos(v, *A, n, iters));
 }
 
 EXPORT int64_t mrlang_cuda_fista(Fista *f, void *scalars, void *stream) {

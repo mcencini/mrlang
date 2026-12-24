@@ -455,8 +455,8 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
         calls.append(1)
         return fn(it, room.data_ptr(), None)
 
-    power = solver_library("cpu", wide).mrlang_cpu_power
-    card = types.SimpleNamespace(mrlang_cpu_layer=layer, mrlang_cpu_power=power)
+    lanczos = solver_library("cpu", wide).mrlang_cpu_lanczos
+    card = types.SimpleNamespace(mrlang_cpu_layer=layer, mrlang_cpu_lanczos=lanczos)
     A, b = problem("cpu", (16, 12))
     if wide:
         A, b = types.SimpleNamespace(N=Dense(A).N), b.to(torch.complex128)
