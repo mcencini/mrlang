@@ -76,7 +76,7 @@ after a two-stream ordering bug that bartorch's code already guarded against.
 | Slab walk in alternate directions, reusing the slab the walk before left | `struct slab_walk`, `drive_slabs` in `src/csrc/ops/sense.c` | Adopted. |
 | Slab size is a divisor of the coil count | `slab_size` in `sense.c` | Same rule, for the NUFFT. |
 | Page-locking memory that exists | `bartorch_cuda_host_register` | Adopted through PyTorch's handle to the same call. |
-| Sensitivities folded into the transform | `fold_maps` in `sense.c` | Present (fused kernels; `runtime/cuda/nufft_sense.cu`). |
+| Sensitivities folded into the transform | `fold_maps` in `sense.c` | Present (fused kernels; the callbacks of cuFFT, `runtime/cuda/nufft_fine.cuh`, driven by `nufft_sense.cu`). |
 | Bounce buffers for pageable host memory | `bartorch_cuda_copy_pageable` | Missing: pageable arrays cross without overlap. |
 | Pages of a host result faulted in while the card works | `bartorch_host_prefault_begin` | Missing. |
 | Budget from free memory with headroom, planner, plan report | none found in bartorch (slab size is a setting there) | Written here. |

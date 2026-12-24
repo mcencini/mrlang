@@ -263,9 +263,9 @@ def main() -> None:
         )
         cudart = next(toolkit.glob("**/libcudart_static.a"))
         build = work / "cuda"
-        # runtime/cuda/nufft_sense.cu replaces cuFINUFFT's deconvolution pass
-        # by one that also applies the coil maps; it reads the plan's private
-        # members, so it is named a friend there.  The only change to FINUFFT.
+        # runtime/cuda/nufft_sense.cu makes the transforms from the plan's
+        # private members, so it is named a friend there.  The only change to
+        # FINUFFT.
         header = src / "include" / "cufinufft" / "cufinufft_plan_t.hpp"
         text = header.read_text()
         friend = "  friend struct mrlang_sense;\n"
@@ -302,7 +302,19 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
         )
         run(["cmake", "--build", build], stdout=subprocess.DEVNULL)
-        # The fused pass, compiled exactly as cuFINUFFT's own execute.cu.
+        # What cuFFT links into its kernels when a plan is made, as LTO-IR
+        # (tools/build_lines.py, `callbacks`).
+        fine = ROOT / "runtime" / "cuda" / "nufft_callbacks.cu"
+        lto, image = build / "mrlang_fine.fatbin", build / "mrlang_fine.image.h"
+        run(
+            [nvcc, "-O3", "-std=c++17", "-ccbin", cxx, "-dc", "-fatbin"]
+            + ["-gencode=arch=compute_60,code=lto_60", "-o", lto, fine]
+        )
+        image.write_text(
+            "__attribute__((aligned(16))) static const unsigned char "
+            f"mrlang_fine_image[] = {{{','.join(map(str, lto.read_bytes()))}}};\n"
+        )
+        # The transforms, compiled exactly as cuFINUFFT's own execute.cu.
         import json
         import shlex
 
@@ -320,6 +332,7 @@ def main() -> None:
             cmd[cmd.index("-MF") + 1] = str(sense_obj) + ".d"
         if "-MT" in cmd:
             cmd[cmd.index("-MT") + 1] = str(sense_obj)
+        cmd.append(f'-DMRLANG_FINE_IMAGE="{image}"')
         subprocess.run(cmd, check=True, cwd=entry["directory"])
         dst = out / "nufft_cuda.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")

@@ -45,12 +45,29 @@ TOLERANCE = 1e-3  # bartorch's default
 UPSAMPLING = 1.25  # bartorch's default
 
 
+class _Transform(ctypes.Structure):
+    """``MrlangTransform`` (runtime/cuda/nufft_call.h)."""
+
+    _fields_ = [
+        ("adjoint", ctypes.c_int),
+        ("add", ctypes.c_int),
+        ("transforms", ctypes.c_int),
+        ("image", ctypes.c_void_p),
+        ("samples", ctypes.c_void_p),
+        ("maps", ctypes.c_void_p),
+        ("weights", ctypes.c_void_p),
+        ("scale", ctypes.c_float),
+        ("room", ctypes.c_void_p),
+        ("stream", ctypes.c_void_p),
+    ]
+
+
 class _Points:
     """The sample coordinates held by the runtime, with the plans made for
     them on first use.  On the CPU a plan per direction and batch size is
-    kept.  On CUDA a plan owns a fine grid on the card: one per direction is
-    kept, or with ``low_memory`` only the one last used (``release`` frees
-    them)."""
+    kept.  On CUDA one plan serves both directions and holds the order of the
+    samples; the fine grid is PyTorch's memory, taken for a call (``release``
+    frees the plans)."""
 
     def __init__(
         self,
@@ -89,7 +106,6 @@ class _Points:
                     else torch.cuda.current_device()
                 ),
                 max_batch,
-                int(low_memory),
             )
         self.handle = getattr(lib, f"mrlang_{kind}_nufft_create")(
             ndim, modes, self.count, *ptrs, tolerance, upsampling, *last
@@ -112,52 +128,48 @@ class _Points:
         self, adjoint: bool, batch: int, image: torch.Tensor, samples: torch.Tensor
     ) -> None:
         if self.kind == "cuda":
-            with torch.cuda.device(self.device):
-                failed = self._apply(
-                    self.handle,
-                    int(adjoint),
-                    batch,
-                    image.data_ptr(),
-                    samples.data_ptr(),
-                )
-        else:
-            failed = self._apply(
-                self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr()
-            )
+            return self.run_on_card(adjoint, batch, image, samples)
+        failed = self._apply(
+            self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr()
+        )
         if failed:
             raise RuntimeError(self._error().decode())
 
-    def run_sense(
+    def run_on_card(
         self,
         adjoint: bool,
+        batch: int,
         image: torch.Tensor,
         samples: torch.Tensor,
-        maps: torch.Tensor,
-        weights: torch.Tensor | None,
-        scale: float,
+        maps: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        scale: float = 1.0,
+        add: bool = False,
     ) -> None:
-        """CUDA only: the transform of ``maps * image`` for every coil, with
-        the maps and weights applied inside cuFINUFFT's own passes."""
-        fn = self.lib.mrlang_cuda_nufft_apply_sense
-        fn.argtypes = (
-            [ctypes.c_void_p]
-            + [ctypes.c_int] * 2
-            + [ctypes.c_void_p] * 4
-            + [ctypes.c_float]
+        """CUDA only: ``batch`` transforms times ``scale`` and the ``weights``
+        of the samples; with ``maps``, one a transform, of one image times
+        each.  ``add``: to what the output holds."""
+        how = _Transform(
+            int(adjoint),
+            int(add),
+            batch,
+            image.data_ptr(),
+            samples.data_ptr(),
+            None if maps is None else maps.data_ptr(),
+            None if weights is None else weights.data_ptr(),
+            scale,
         )
         with torch.cuda.device(self.device):
-            failed = fn(
-                self.handle,
-                int(adjoint),
-                maps.shape[0],
-                image.data_ptr(),
-                samples.data_ptr(),
-                maps.data_ptr(),
-                weights.data_ptr() if weights is not None else None,
-                scale,
-            )
-        if failed:
-            raise RuntimeError(self._error().decode())
+            how.stream = torch.cuda.current_stream().cuda_stream
+            size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
+            if size < 0:
+                raise RuntimeError(self._error().decode())
+            # The fine grid, and what cuFFT works in: PyTorch's memory, so that
+            # it serves other steps between two transforms and is in its counts.
+            room = torch.empty(size, dtype=torch.uint8, device=self.device)
+            how.room = room.data_ptr()
+            if self._apply(self.handle, ctypes.byref(how)):
+                raise RuntimeError(self._error().decode())
 
     def release(self) -> None:
         if self.kind == "cuda":
@@ -664,16 +676,14 @@ class NUFFT(LinearOperator):
         (1e-3, 1.25) unless the operator's are looser; a tighter operator
         does not tighten its function unless asked here.
     tolerance, upsampling : float
-        FINUFFT's requested accuracy and oversampling of its fine grid
-        (cuFINUFFT supports 1.25 and 2).
+        FINUFFT's requested accuracy and oversampling of its fine grid (1.25
+        and 2 have the fastest kernels).
     max_batch : int
         CUDA only: how many batch entries share one FFT, which sets the
-        size of cuFINUFFT's fine grid on the card; 0 lets it choose.
+        size of the fine grid on the card; 0 lets cuFINUFFT choose.
     low_memory : bool
-        CUDA only: keep one cuFINUFFT plan on the card instead of one per
-        direction.  Alternating forward and adjoint then remakes the plan
-        each time (about four times slower); the Toeplitz normal operator
-        is unaffected.
+        CUDA only: the Toeplitz function in 16 bits and only where samples
+        reach.
     basis : tensor ``(coefficients, frames)`` or ``(coefficients, *samples)``, optional
         The image is then ``(*batch, coefficients, [z,] y, x)`` and the
         trajectory ``(frames, *samples, ndim)``: each frame samples its own
@@ -2020,8 +2030,13 @@ class NUFFT(LinearOperator):
         shape = (*self.batch, *(self.spatial if adjoint else self.samples))
         out = torch.empty(shape, dtype=torch.complex64, device=x.device)
         x = x.resolve_conj().contiguous()
-        self._points.run(adjoint, batch, *((out, x) if adjoint else (x, out)))
-        return out.mul_(1.0 / math.sqrt(math.prod(self.spatial)))
+        scale = 1.0 / math.sqrt(math.prod(self.spatial))
+        given = (adjoint, batch, *((out, x) if adjoint else (x, out)))
+        if self._points.kind == "cuda":
+            self._points.run_on_card(*given, scale=scale)
+            return out
+        self._points.run(*given)
+        return out.mul_(scale)
 
     def _ramp(self, d: int) -> torch.Tensor:
         """``-2 pi i r_d / N_d`` over the image, for coordinate ``d`` of the
@@ -2073,6 +2088,16 @@ class NUFFT(LinearOperator):
         batch = math.prod(self.batch)
         shape = (*self.batch, *(self.spatial if self.adjoint else self.samples))
         out = torch.empty(shape, dtype=torch.complex64, device=x.device)
+        if self._points.kind == "cuda":
+            x = x.contiguous()
+            self._points.run_on_card(
+                self.adjoint,
+                batch,
+                *((out, x) if self.adjoint else (x, out)),
+                weights=self.weights,
+                scale=self._scale if self.weights is None else 1.0,
+            )
+            return out
         if self.adjoint:
             if self.weights is not None:
                 x = x * self.weights.conj()
@@ -2092,14 +2117,16 @@ class NUFFT(LinearOperator):
 
 class _SenseNUFFT(LinearOperator):
     """``NUFFT @ Multiply(maps)`` (or its adjoint) on an NVIDIA card as one
-    step: the coil maps are applied where cuFINUFFT moves between the image
-    and its oversampled grid, and the weights on the samples in place, so the
+    step: the coil maps are applied where cuFFT reads or writes the
+    oversampled grid, and the weights where a sample is read or written, so the
     stack of coil images is never stored.  With a basis, a coefficient at a
     time (bartorch ``nufft_fi_adjoint``, src/csrc/substitute/nufft_finufft.c),
-    its row of the basis multiplied into the weights: neither the coil images
-    of the other coefficients nor its own are stored."""
+    its row of the basis multiplied into the weights, each added to the samples
+    of those before: neither the coil images of the other coefficients nor
+    its own are stored."""
 
     _native = True
+    _into = True  # writes where it is told to
     _label = "cuFINUFFT, coil maps and weights fused"
 
     def __init__(self, nufft: NUFFT, maps: torch.Tensor) -> None:
@@ -2145,7 +2172,7 @@ class _SenseNUFFT(LinearOperator):
             return None
         return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
 
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
         n = self.nufft
         n._take_turn()
         if x.device != n.traj.device or self.maps.device != x.device:
@@ -2153,28 +2180,38 @@ class _SenseNUFFT(LinearOperator):
                 f"the input is on {x.device}, the trajectory of {n!r} on {n.traj.device} "  # noqa: E501
                 f"and the coil maps on {self.maps.device}"
             )
-        out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
+        fits = into is not None and into.device == x.device
+        if fits and into.dtype == torch.complex64 and into.is_contiguous():
+            out = into.view(self.oshape)
+        else:
+            out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
         x = x.contiguous()
-        scale = n._scale if n.weights is None else 1.0
         image, samples = (out, x) if self.adjoint else (x, out)
-        run = n._points.run_sense
+        coils = self.maps.shape[0]
+
+        def run(image, weights, add=False):
+            n._points.run_on_card(
+                self.adjoint,
+                coils,
+                image,
+                samples,
+                self.maps,
+                weights,
+                n._scale if n.weights is None else 1.0,
+                add,
+            )
+
         if n.basis is None:
-            run(self.adjoint, image, samples, self.maps, n.weights, scale)
+            run(image, n.weights)
             return out
         B = n.basis
         frames = (*B.shape[1:], *(1,) * (len(n.samples) - B.dim() + 1))
-        part = None if self.adjoint or len(B) == 1 else torch.empty_like(out)
         for a in range(B.shape[0]):
             row = B[a].reshape(frames)
             row = row.expand(n.samples) if n.weights is None else row * n.weights
             row = row.to(torch.complex64).contiguous()
-            if self.adjoint:
-                run(True, image[a], samples, self.maps, row, scale)
-            else:  # the first lands in place, the others are added to it
-                into = part if a else out
-                run(False, image[a], into, self.maps, row, scale)
-                if a:
-                    out.add_(part)
+            # Every coefficient has an image; the samples are their sum.
+            run(image[a], row, add=not self.adjoint and a > 0)
         return out
 
     def _name(self) -> str:
@@ -2210,15 +2247,18 @@ def share_the_card(transforms: list, device: torch.device) -> str | None:
 
     if device.type != "cuda" or len(transforms) < 2:
         return None
+    # What a plan holds: a place in the order of the samples for each, and four
+    # numbers a block of the grid, of a few thousand points (fine grids are
+    # taken for a call, and shared).
     first = transforms[0]
-    grid = 8 * math.prod(math.ceil(first.upsampling * n) for n in first.spatial)
-    grid *= max(1, math.prod(first.batch))
+    grid = math.prod(math.ceil(first.upsampling * n) for n in first.spatial)
+    held = 4 * first._points.count + 16 * (grid // 1000 + 1)
     budget = _stream.available(device)
-    resident = 2 * grid * len(transforms) <= budget // 4
+    resident = held * len(transforms) <= budget // 4
     group = {"resident": resident, "last": None}
     for t in transforms:
         t._group = t.H._group = group
-    mib = grid / 2**20
+    mib = held / 2**20
     if resident:
         return f"{len(transforms)} items, each with its cuFINUFFT plan on the card (about {mib:.0f} MiB a plan)"  # noqa: E501
     return (

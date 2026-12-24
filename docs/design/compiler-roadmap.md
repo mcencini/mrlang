@@ -27,7 +27,7 @@ product.
 | Code | Why it is by hand | Could the compiler write it |
 | --- | --- | --- |
 | Pair and octet kernels (`runtime/cuda/paired`, from bartorch) | the compiler could not fuse through a transform or share passes between sets | yes: `mri-emit-lines` writes the same five passes; never timed on a card |
-| Coil maps in cuFINUFFT's deconvolution (`nufft_sense.cu`) | gridding is a library; its last pass is patched | only with gridding as an operator of the dialect; keep |
+| Coil maps in cuFINUFFT's deconvolution (`nufft_sense.cu`) | gridding is a library; its transform carries them as callbacks | only with gridding as an operator of the dialect; keep |
 | Solver loops (`runtime/*/solvers`) | a loop over operators, not a kernel | fusing the vector updates of an iteration with the operator's last pass is a compiler job; later |
 | Wavelet, low rank, EPG, pools | written as lowerings of their own ops (`mri.dwt`, `mri.epg`) or as C++ modules | they are building blocks; fusing neighbours into their first and last pass is the open part |
 | Gather and scatter of `mr.Sampled` (`runtime/sampled.h`) | index tables | an `mri.gather` op would let masks and bases fuse into it; small |

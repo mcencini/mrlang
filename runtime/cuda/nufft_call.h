@@ -1,0 +1,39 @@
+// What nufft.cpp asks of nufft_sense.cu, which reaches into cuFINUFFT's plan.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+struct MrlangTransform {
+  int adjoint, add;    // add: to what the output holds
+  int transforms;      // coils, or images of a batch
+  void *image;         // one image if there are maps, otherwise one a transform
+  void *samples;       // transforms x count, complex
+  const void *maps;    // transforms x voxels, or null
+  const void *weights; // count, complex, or null; conjugated in the adjoint
+  float scale;
+  void *room;          // `mrlang_sense_room` bytes on the card, for this call
+  void *stream;
+};
+
+// How a transform is made, for measurements (`mrlang_cuda_nufft_tune`).
+enum {
+  MRLANG_NUFFT_SPREADER,  // 0: in fixed point; 1 to 3: cuFINUFFT's gpu_method
+  MRLANG_NUFFT_CALLBACKS, // 0: passes beside the transform
+  MRLANG_NUFFT_BIN,       // grid points along a bin's edge; 0: cuFINUFFT's choice
+  MRLANG_NUFFT_PER,       // samples of a block of threads
+  MRLANG_NUFFT_TIMED,     // 1: wait after each stage and add its time up
+  MRLANG_NUFFT_TUNES
+};
+extern int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES];
+
+// Milliseconds since last asked: image to grid, or grid to image, where that is
+// a pass; the transform; the samples.
+extern double mrlang_nufft_stages[3];
+
+// Lets go of what a plan of cuFINUFFT's holds that these transforms do not use:
+// its cuFFT plan with its work area, and what only the sorting read.
+void mrlang_sense_trim(void *plan);
+size_t mrlang_sense_room(void *plan, const MrlangTransform &how);
+int mrlang_sense_execute(void *plan, const MrlangTransform &how, std::string &error);
