@@ -307,8 +307,14 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
   const auto trips = v.trips(A);
   std::vector<double> d, e;
   double kept = 0, first = 0; // beta / alpha of the step before; |r|^2 at the start
+  // The start is a product already: what the operator takes to zero (samples
+  // that were not measured) would otherwise stay in the residual, and the
+  // scalars of an equation without a solution mean nothing.
+  if (apply(v, A, CG_R, CG_Q))
+    return -1;
+  v.combine(false, 1, q, r, n);
   v.start(r, p, false, n);
-  for (int64_t i = 0; i < iters; ++i) {
+  for (int64_t i = 1; i < std::max<int64_t>(iters, 2); ++i) {
     if (apply(v, A, CG_P, CG_Q))
       return -1;
     v.curvature(p, q, nullptr, 0, 0, n);
@@ -319,7 +325,7 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
     const double pq = s[0], old = s[1], fresh = s[2];
     if (!(pq > 0 && old > 0)) // nothing is left of the start
       break;
-    first = i ? first : old;
+    first = d.empty() ? old : first;
     const double beta = fresh / old, over = pq / old; // 1 / alpha
     d.push_back(over + kept);
     e.push_back(std::sqrt(beta) * over);

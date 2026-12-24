@@ -436,3 +436,22 @@ def test_frequency_sets_and_zero_filling_agree_in_two_dimensions(case, n):
     want = sets(x)
     assert (N(x) - want).norm() < 2e-5 * want.norm()
     assert "FFTs by" in N.plan()
+
+
+def test_segments_of_a_wave_go_a_coil_at_a_time(tmp_path):
+    """The segments end at the samples, the coils go all the way: slabs are
+    of coils, each through the kernel of the whole operator."""
+    from mrlang import _stream
+
+    nz, ny, nx, readout, coils = 8, 12, 16, 48, 3
+    psf = mr.wave_psf(readout, (nz, ny), 4.0, 18000.0, 8, 5.0, 0.1)
+    E = mr.Wave(cplx(coils, nz, ny, nx), readout, psf)
+    fields = cplx(4, readout), cplx(4, nz, ny, nx)
+    E = mr.Segmented(E, *fields, form="basis")
+    split = _stream.find_split(E.N)
+    assert (split.count, split.pre, split.post, split.summed) == (coils, [], [], True)
+    x = cplx(nz, ny, nx)
+    whole = E.N(x)
+    with mr.memory(slab=1):
+        parts = E.N(x)
+    assert (parts - whole).norm() < 1e-6 * whole.norm()

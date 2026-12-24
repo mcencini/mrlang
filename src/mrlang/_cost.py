@@ -1,8 +1,8 @@
 """What each way of applying a normal operator costs, counted, not timed.
 
-Reporting only: the choices are still made by the thresholds in
-``_nufft.py`` and ``_stream.py`` (docs/design/compiler-roadmap.md, "Thresholds
-that should be a cost model").  For every candidate schedule this counts
+Reporting only, for the schedules of the non-Cartesian normal operator, which
+are still chosen by the thresholds in ``_nufft.py`` and ``_stream.py``; which
+kernel an operator runs is chosen by ``_choices.py``.  For every candidate schedule this counts
 the four things the measurements keep pointing at,
 
 - the bytes its passes read and write,

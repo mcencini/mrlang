@@ -14,7 +14,7 @@ import math
 
 import torch
 
-from . import _call, _stream
+from . import _call, _choices, _stream
 from ._autograd import apply_live, live, outside_transforms
 from ._linop import LinearOperator, bare, form, resolved, same
 from ._linop import _Compose as _compose
@@ -61,7 +61,28 @@ class Plan:
 
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
     text, weights = form(op, device=device, dtype=dtype)
-    fn = kernel(text, op._even(), device.type, double=dtype == torch.complex128)
+
+    def better(plain, lines) -> bool:
+        if getattr(op, "_in_lines", False):
+            return True
+        ways = {"plain": plain, "lines": lines}
+
+        def runs():
+            x = torch.ones(op.ishape, dtype=dtype, device=device)
+
+            def applied(fn):
+                launch = _launch(Plan([Step(op, fn, weights)], True), device, dtype)
+                return lambda: launch.run(x, None)
+
+            return {name: applied(fn) for name, fn in ways.items()}
+
+        # Maps still to be made (``CoilKernels``) are none for a trial.
+        later = any(hasattr(w, "make") for w in weights)
+        tried = None if later else runs
+        return _choices.kernel_of(op, text, tried, device) == "lines"
+
+    double = dtype == torch.complex128
+    fn = kernel(text, op._even(), device.type, double=double, better=better)
     return Step(op, fn, weights) if fn is not None else None
 
 

@@ -953,3 +953,19 @@ def test_a_prior_made_of_others_is_a_list_of_steps(solver):
     assert "calls Python" in _native.describe(N, [prior(True)], b)
     called = mr.priors.Parts((3, mr.priors.Normalized(mr.priors.L1(0.1))), (2, None))
     assert "calls Python" in _native.describe(N, [called], b)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("start", ["everywhere", "a corner"])
+def test_the_largest_eigenvalue_of_a_singular_operator(device, start, monkeypatch):
+    """Samples that were not measured are no part of it: a projection has the
+    eigenvalue 1, whatever the start holds beside its range."""
+    mask = (cplx(16, 16, seed=1).real > 0.2).to(device)
+    A = mr.Sampling(mask.float(), (16, 16)) @ mr.FFT((16, 16), axes=(0, 1))
+    like = torch.zeros(16, 16, dtype=torch.complex64, device=device)
+    if start == "a corner":
+        like[2, 3] = 1
+    for iters in (2, 12, 60):
+        assert abs(mr.max_eig(A.N, like, iters=iters) - 1) < 1e-4
+        python = in_python(lambda n=iters: mr.max_eig(A.N, like, n), monkeypatch)
+        assert abs(python - 1) < 1e-4

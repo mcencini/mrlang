@@ -500,23 +500,48 @@ def find_split(op: LinearOperator) -> Split | None:
             continue
         count = core[0].ishape[0] if present else core[0].oshape[0]
         if count > 1:
-            found = Split(
-                order[:start], core, builders, order[stop:], count, present, not state
-            )
-            break
+            pre, post = order[:start], order[stop:]
+            if found is not None and not state:
+                # Maps in front of the coils' (segments): they go into every
+                # coil, as in the kernel of the whole operator.
+                if any(_transforms(f) for f in post) or not all(
+                    isinstance(f.op if isinstance(f, _Adjoint) else f, Multiply)
+                    for f in (*pre, *post)
+                ):
+                    continue
+                same = [lambda n, take, f=f: f for f in (*pre, *post)]
+                builders = [*same[: len(pre)], *builders, *same[len(pre) :]]
+                core, pre, post = [*pre, *core, *post], [], []
+            elif found is not None:
+                continue
+            found = Split(pre, core, builders, post, count, present, not state)
+            if not any(_transforms(f) for f in post):
+                break
+            # An axis that ends before the way back (segments, summed on the
+            # samples) leaves half an operator behind: see if another goes on
+            # to the end.
     op._kept["split"] = found
     return found
 
 
+def _transforms(f: LinearOperator) -> bool:
+    return isinstance(f.op if isinstance(f, _Adjoint) else f, FFT)
+
+
 def _starts(order: list[LinearOperator]):
-    """Where a separable run may start: at the first factor that creates a
-    leading axis, or at the input if it carries one already."""
-    for i, f in enumerate(order):
-        if isinstance(f, Multiply) and len(f.ishape) < len(f.oshape):
-            yield i, False
-            break
+    """Where a separable run may start: at a factor that creates a leading
+    axis, or at the input if it carries one already."""
+    made = [
+        i
+        for i, f in enumerate(order)
+        if isinstance(f, Multiply) and len(f.ishape) < len(f.oshape)
+    ]
+    for i in made[:1]:
+        yield i, False
     if order and order[0].ishape:
         yield 0, True
+    for i in made[1:]:
+        yield i, False
 
 
 # --- the planner --------------------------------------------------------------

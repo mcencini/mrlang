@@ -90,5 +90,10 @@ def made(r: dict):
             Pad((*lead, *n), shape, corner=True),
             transform(shape, axes),
         ]
+        if r.get("splits"):  # half a frequency further along the split axes
+            first.insert(
+                2, Diagonal(_of((n[-2], n[-1]) if d > 2 else n[-1:]), first[1].ishape)
+            )
+            first[1], first[2] = first[2], first[1]
         return _around(first, [M])
     raise ValueError(case)

@@ -14,7 +14,9 @@ An experiment for the plain Cartesian case, where cuFFT is ahead of the
 generated kernels; not part of the package.  Needs CUDA 12.6 Update 2 or
 later (cufftXtSetJITCallback), with nvJitLink and NVRTC of the same major
 version: all three come with PyTorch.  The callbacks are compiled here by
-NVRTC, so no toolkit is needed.
+NVRTC, or were ahead of time (``--ltoir``: nvcc -dc -fatbin
+-gencode=arch=compute_60,code=lto_60, or NVRTC 13.0 for compute_75); cuFFT
+links them when the plan is made, so no toolkit is needed either way.
 """
 
 import argparse
@@ -126,12 +128,15 @@ class Fused:
     """``sum_c conj(S_c) F^H M F S_c`` with everything but the transforms in
     cuFFT's callbacks.  ``mask`` in the transform's own order, scaled."""
 
-    def __init__(self, maps, mask):
+    def __init__(self, maps, mask, ready=None):
         self.maps, self.mask = maps, mask
         shape = tuple(mask.shape)
         self.fft = library("cufft")
         library("nvJitLink")
-        image = callbacks(library("nvrtc"))
+        library("nvrtc")
+        image = (
+            pathlib.Path(ready).read_bytes() if ready else callbacks(library("nvrtc"))
+        )
         words = ctypes.sizeof(Info) // 8
         self.info = torch.zeros(words, dtype=torch.int64, device="cuda")
         self.V = mask.numel()
@@ -203,6 +208,11 @@ def main():
     parser.add_argument("--coils", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--mrlang", action="store_true", help="mrlang's kernels")
+    parser.add_argument(
+        "--ltoir",
+        default=None,
+        help="callbacks compiled ahead of time (bench/callbacks) instead of here",
+    )
     args = parser.parse_args()
 
     g = torch.Generator().manual_seed(2)
@@ -224,7 +234,7 @@ def main():
     else:
         # Between a centred transform and its adjoint only the mask's order
         # is left of the centring (runtime/cuda/lines/lines.cuh, `place`).
-        N = Fused(maps, torch.fft.ifftshift(mask) / mask.numel())
+        N = Fused(maps, torch.fft.ifftshift(mask) / mask.numel(), args.ltoir)
         what = "cuFFT with LTO callbacks"
     y = N(x)
     torch.cuda.synchronize()
@@ -249,6 +259,7 @@ def main():
                 "what": what,
                 "shape": shape,
                 "coils": args.coils,
+                "ready": args.ltoir,
                 "ms": round(statistics.median(times), 2),
                 "min": round(min(times), 2),
                 "max": round(max(times), 2),

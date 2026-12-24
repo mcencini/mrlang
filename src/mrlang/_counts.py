@@ -31,6 +31,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import torch
+
 COMPLEX = 8
 
 
@@ -42,6 +44,8 @@ class Pass:
     calls: int  # launches
     library: bool  # the transform is the library's
     apart: bool = False  # its lines do not lie along the innermost axis at all
+    points: float = 0.0  # products between the transforms: maps, function, matrix
+    each: float = math.inf  # bytes of one image or volume of them
 
 
 def _log2(n: int) -> float:
@@ -59,11 +63,23 @@ def _bytes(t) -> int:
     return 0 if t is None else t.numel() * t.element_size()
 
 
+def _weights(op):
+    """What a factor reads beside the data.  Maps that are made when they are
+    needed (``CoilKernels``) are not made for this: only their shape counts."""
+    held = vars(op).get("weights")
+    if held is None and hasattr(type(op), "weights"):
+        return _MADE_LATER.expand(op.oshape)
+    return held
+
+
+_MADE_LATER = torch.ones((), dtype=torch.complex64)
+
+
 def _read_beside(op, points: int) -> float:
     """Bytes a pointwise factor reads beside the data: its maps or function,
     once more for every coil that shares them.  What is spread along an axis
     (a map for all frames) is read again there too, unless it is a line."""
-    weights = getattr(op, "weights", None)
+    weights = _weights(op)
     if weights is None:
         return 0.0
     places = getattr(op, "places", None)
@@ -83,12 +99,21 @@ def _read_beside(op, points: int) -> float:
     return wanted * weights.element_size()
 
 
+def _products(g, points: int) -> float:
+    """Numbers multiplied: one for a map or a function, one for every
+    coefficient a matrix takes into each it gives."""
+    if type(g).__name__ == "Mix":
+        return float(points * min(g.ishape[g.axis], g.oshape[g.axis]))
+    return float(points) if _weights(g) is not None else 0.0
+
+
 def _chain(op) -> list:
     """The chain in order of application, a tuple for each factor that moves
     data: ``("fft", axes, shape)`` with axes counted from the last, and
-    ``("loop", shape in, shape out, bytes beside, cropped axes)``."""
+    ``("loop", shape in, shape out, bytes beside, whether it only fills or
+    crops, products)``."""
     out: list = []
-    before = None
+    before = None  # the weights read last
     for f in reversed(op._factors()):
         g, _ = _inner(f)
         ins, outs = tuple(f.ishape), tuple(f.oshape)
@@ -96,13 +121,15 @@ def _chain(op) -> list:
         if name in ("Reshape", "Permute", "Identity"):
             continue
         if name == "FFT":
+            before = None
             out.append(("fft", tuple(a - len(ins) for a in g.axes), ins))
         else:
             # ``W^H W``: the second reads what the first has just read.
             points = max(math.prod(ins), math.prod(outs))
-            beside = 0.0 if before is g else _read_beside(g, points)
-            out.append(("loop", ins, outs, beside, name == "Pad"))
-        before = g
+            weights = _weights(g)
+            beside = 0.0 if weights is before else _read_beside(g, points)
+            before = weights
+            out.append(("loop", ins, outs, beside, name == "Pad", _products(g, points)))
     return out
 
 
@@ -113,19 +140,26 @@ def _loops(chain: list, i: int):
         i += 1
 
 
-def plain(op, coils: int = 1, together: int = 1) -> list[Pass]:
-    """The passes of the plain kernel, ``together`` coils in a call."""
-    calls = math.ceil(coils / max(together, 1))
+def plain(op) -> list[Pass]:
+    """The passes of the plain kernel, each one call for all there is."""
     chain, found, i = _chain(op), [], 0
+    d = _spatial(chain)
     while i < len(chain):
         if chain[i][0] == "fft":
             _, axes, shape = chain[i]
             v = math.prod(shape)
             for a in axes:
                 work = v * _log2(shape[a])
-                held = COMPLEX * v / calls
                 found.append(
-                    Pass(2 * COMPLEX * v, work, held, calls, True, -1 not in axes)
+                    Pass(
+                        2 * COMPLEX * v,
+                        work,
+                        COMPLEX * v,
+                        1,
+                        True,
+                        -1 not in axes,
+                        each=COMPLEX * math.prod(shape[-d:]),
+                    )
                 )
             i += 1
             continue
@@ -136,38 +170,59 @@ def plain(op, coils: int = 1, together: int = 1) -> list[Pass]:
             Pass(
                 COMPLEX * (first + last) + beside,
                 0.0,
-                (COMPLEX * max(first, last) + beside) / calls,
-                calls,
+                COMPLEX * max(first, last) + beside,
+                1,
                 False,
+                points=sum(r[5] for r in run),
             )
         )
         i += len(run)
     return found
 
 
-def lines(op, coils: int = 1, together: int = 1) -> list[Pass]:
-    """The passes of the generated line kernel."""
-    calls = math.ceil(coils / max(together, 1))
+def _spatial(chain: list) -> int:
+    """How many of the last axes the transforms go over."""
+    return -min(a for s in chain if s[0] == "fft" for a in s[1])
+
+
+def _places(op, chain: list) -> int:
+    """The volumes a line kernel takes one after the other: the entries of the
+    axes in front of the transforms, but for those a matrix mixes."""
+    shape = next(s[2] for s in chain if s[0] == "fft")
+    mixed = 1
+    for f in op._factors():
+        g, _ = _inner(f)
+        if type(g).__name__ == "Mix":
+            mixed = max(mixed, g.ishape[g.axis], g.oshape[g.axis])
+    return max(math.prod(shape[: len(shape) - _spatial(chain)]) // mixed, 1)
+
+
+#: Pieces of the first axis the inner passes of a volume go in
+#: (runtime/cuda/lines/lines.cuh, ``slabs()``).
+SLABS = 4
+
+
+def lines(op) -> list[Pass]:
+    """The passes of the generated line kernel, a volume at a time."""
     chain = _chain(op)
-    found: list[list[float]] = []  # points in, points out, work, bytes beside
-    waiting = 0.0  # bytes beside, for the pass that comes next
+    found: list[list[float]] = []  # points in and out, work, bytes beside, products
+    waiting = [0.0, 0.0]  # the last two, for the pass that comes next
     short: dict[int, int] = {}  # axes zero-filled but not transformed yet
     last = None  # the axis of the pass before
     for i, s in enumerate(chain):
         if s[0] == "loop":
-            _, ins, outs, beside, pad = s
+            _, ins, outs, beside, pad, products = s
             if pad:
                 for a in range(-len(ins), 0):
                     if outs[a] > ins[a]:
                         short[a] = ins[a]
-            if found:
-                found[-1][3] += beside
-            else:
-                waiting += beside
+            where = found[-1] if found else waiting
+            where[-2] += beside
+            where[-1] += products
             continue
         _, axes, shape = s
         crop = {}
-        for _, ins, outs, _, pad in _loops(chain, i + 1):
+        for _, ins, outs, _, pad, _ in _loops(chain, i + 1):
             if pad:
                 crop.update(
                     {a: outs[a] for a in range(-len(ins), 0) if outs[a] < ins[a]}
@@ -194,16 +249,17 @@ def lines(op, coils: int = 1, together: int = 1) -> list[Pass]:
                 found[-1][1] = points()
                 found[-1][2] += work
             else:
-                found.append([into, points(), work, waiting])
-                waiting = 0.0
+                found.append([into, points(), work, *waiting])
+                waiting = [0.0, 0.0]
             last = a
-    return [
-        Pass(
-            COMPLEX * (into + out) + beside,
-            work,
-            (COMPLEX * max(into, out) + beside) / calls,
-            calls,
-            False,
+    places = _places(op, chain)
+    outer = len(found) - 1 if _spatial(chain) > 2 else 0
+    passes = []
+    for i, (into, out, work, beside, products) in enumerate(found):
+        calls = places * (SLABS if 0 < i < outer else 1)
+        flight = (COMPLEX * max(into, out) + beside) / calls
+        moved, each = COMPLEX * (into + out) + beside, COMPLEX * max(into, out) / places
+        passes.append(
+            Pass(moved, work, flight, calls, False, points=products, each=each)
         )
-        for into, out, work, beside in found
-    ]
+    return passes

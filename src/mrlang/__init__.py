@@ -19,6 +19,7 @@ no compiler.  A composition whose form is not in the shipped catalog runs as
 a sequence of the kernels of its factors, and its plan says so.
 """
 
+from . import _wisdom as wisdom
 from . import design, nets, priors, trains
 from ._adam import adam
 from ._algebra import (
@@ -89,6 +90,7 @@ __all__ = [
     "Segmented",
     "Wave",
     "wave_psf",
+    "wisdom",
     "Sense",
     "FieldCorrected",
     "Circulant",
