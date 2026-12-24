@@ -260,8 +260,10 @@ def test_an_encoding_per_image(device):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("together", [1, 5])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
-@pytest.mark.parametrize("fused", [False, True])
-def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
+@pytest.mark.parametrize(
+    "fused, grouped", [(False, False), (False, True), (True, False)]
+)
+def test_some_images_at_a_time(together, storage, device, fused, grouped, monkeypatch):
     """The step that never holds the series of every coil is the same step."""
     from mrlang._joint import FrameByFrame
     from mrlang._model import _Problem
@@ -272,6 +274,8 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
     monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
     monkeypatch.setattr(FrameByFrame, "FUSED", (device,) if fused else ())
+    grouped = grouped or device == "cuda"  # as it is by itself there
+    monkeypatch.setattr(FrameByFrame, "GROUPED", (device,) if grouped else ())
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
@@ -285,15 +289,13 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     gradient, normal, J = problem.step(x)
     assert J is None  # some images at a time
     assert (normal.fused is not None) == fused  # all of them in one kernel
-    # The doubled grid of a card's transforms goes one image after the other.
-    alone = together == 1 or device == "cuda"
     assert [n for _, n, _, _ in problem.framed.groups()] == (
-        [1] * 16 if alone else [5, 5, 5, 1]
+        [1] * 16 if together == 1 else [5, 5, 5, 1]
     )
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
     # In bfloat16 the functions of the two grids are rounded each on its own.
-    close = 2e-3 if fused and storage is not None else 1e-4
+    close = 2e-3 if (fused or grouped) and storage is not None else 1e-4
     assert rel(gradient, expected) < close
     d = cplx(*G.ishape, seed=6, device=device)
     assert rel(normal(d), whole(d)) < close
