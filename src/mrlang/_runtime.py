@@ -789,9 +789,12 @@ def runs_on_card(archs: str, device=None) -> bool:
     card: that of its own generation (the 8 of 86) up to its own number.  Our
     other card libraries are PTX, which the driver compiles for the card it
     finds, Pascal (sm_60) or any later one; cuFFTDx's kernels are compiled here
-    for the cards named, and launching one on another card is an error."""
+    for the cards named, and launching one on another card is an error.  Without a card
+    nothing is launched, and a schedule can still be planned: True."""
     import torch
 
+    if not torch.cuda.is_available():
+        return True
     major, minor = torch.cuda.get_device_capability(device)
     return any(int(a) // 10 == major and int(a) % 10 <= minor for a in archs.split())
 

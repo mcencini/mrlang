@@ -241,3 +241,6 @@ def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
         assert (_runtime.fast_lines() is lib) == runs
     here["is"] = (12, 1)
     assert _runtime.runs_on_card("75 80 120") and not _runtime.runs_on_card("90 100")
+    # Without a card, plans for one are made as before.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert _runtime.runs_on_card("86 89")
