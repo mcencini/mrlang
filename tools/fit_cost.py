@@ -1,7 +1,7 @@
 """Fit the cost model of src/mrlang/_choices.py to the timings on record, and
 check it on those that were set aside.
 
-    PYTHONPATH=src python tools/fit_cost.py [--rows] [--held]
+    PYTHONPATH=src python tools/fit_cost.py [--rows] [--held] [--only processors]
 
 ``bench/timings.jsonl`` holds one timing a line (``src/tests/bench_choices.py``
 writes them).  Lines marked ``held`` are not fitted, and only looked at when asked for:
@@ -10,6 +10,11 @@ for ``_choices.REACHED`` (what passes of real operators reach of a machine's
 raw speeds), how far the predictions are off, and what matters: how often the
 way that is predicted fastest is the fastest, and what the others cost in
 time and memory.  Needs scipy.
+
+Processors are fitted apart, all of them together (``_host.py``): each process that
+timed something there has asked the processor first, and left what it said as a line
+of its own (``"case": "machine"``).  A formula that knows what a processor is should
+hold for one it has not seen, so each is also judged with numbers fitted to the others.
 
 Positive coefficients for counted features, fitted to relative times, as in
 Halide's src/autoschedulers/adams2019 (cost_model_generator.cpp, `loss`).
@@ -23,7 +28,7 @@ import statistics
 
 import cost_cases
 import numpy as np
-from mrlang import _choices, _counts, _runtime, _schedules
+from mrlang import _choices, _counts, _host, _runtime, _schedules
 from scipy.optimize import least_squares
 
 NAMES = ("memory", "cache", "library", "apart", "lines", "launch", "products")
@@ -82,7 +87,7 @@ def passes(r: dict) -> tuple[list, int]:
     if r["variant"] == "plain-each":
         times, r["frames"] = r["frames"], 1
     times *= 2 ** r.get("splits", 0)
-    if len(r["shape"]) == 3 and kind(r) == "cuda":
+    if len(r["shape"]) == 3:
         # A coil at a time, unless said.
         some = r.get("slab", 1)
         times, r["coils"] = times * math.ceil(r["coils"] / some), some
@@ -93,15 +98,157 @@ def passes(r: dict) -> tuple[list, int]:
     return getattr(_counts, name)(op), times
 
 
-def kind(r: dict) -> str:
-    return "cpu" if "cores" in r else "cuda"
-
-
 def group(r: dict) -> tuple:
     if "draw" in r:
         return r["device"], r["draw"]
     keys = ("device", "case", "shape", "coils", "rank", "frames")
     return tuple(str(r.get(k)) for k in keys)
+
+
+def asked(rows: list) -> dict:
+    """The processors, by name, process and threads."""
+    out, said = {}, {_process(r): r for r in rows if r["case"] == "machine"}
+
+    def table(r: dict, k: str) -> dict:
+        return {int(n): v for n, v in r[k].items()}
+
+    def curve(r: dict) -> dict:
+        return {float(k) * 2**20: v for k, v in r["moving"].items()}
+
+    for (*process, _), r in said.items():
+        alone = said[*process, 1]
+        out[_process(r)] = _host.of_probes(
+            curve(r),
+            curve(alone),
+            table(r, "line"),
+            table(alone, "line"),
+            table(r, "across"),
+            table(r, "flat"),
+            fresh=r["fresh"],
+            region=r["small"],
+            threads=r["threads"],
+            library=r["library"],
+        )
+    return out
+
+
+def _process(r: dict) -> tuple:
+    return r["device"], r["draw"].partition(".")[0], r["threads"]
+
+
+def features(r: dict, m: _host.Processor) -> list[float]:
+    """The seconds of a record that each number of ``REACHED`` multiplies."""
+    of = {k: r[k] for k in r if k not in ("ms", "median_ms", "working_MiB", "threads")}
+    trips, times = _trips(json.dumps(of, sort_keys=True), m.threads)
+    none = dict.fromkeys(_choices.REACHED["cpu"], 0.0)
+    return [times * _host.seconds(trips, m, none | {k: 1.0}) for k in none]
+
+
+@functools.cache
+def _trips(record: str, threads: int) -> tuple[list, float]:
+    r = json.loads(record)
+    times = r["items"] if r["variant"].endswith("-each") else 1
+    times *= 2 ** len(r["shape"]) if r["variant"] == "sets" else 1
+    times *= math.ceil(r["coils"] / r["slab"])
+    r["coils"] = r["slab"]
+    way = _host.lines if r["variant"].startswith("lines") else _host.plain
+    return way(cost_cases.made(r), threads), times
+
+
+def fitted_to_processors(rows: list, known: list) -> np.ndarray:
+    """What is off within a choice counts in full, what all its ways share 0.4 of
+    it: a choice does not depend on that, and shared machines drift."""
+    a, took = np.array(known), np.array([r["ms"] * 1e-3 for r in rows])
+    numbers = {g: i for i, g in enumerate(dict.fromkeys(map(choice, rows)))}
+    at = np.array([numbers[choice(r)] for r in rows])
+    size = np.bincount(at)
+
+    def off(p):
+        e = np.log(a @ np.exp(p) / took)
+        all_ways = (np.bincount(at, e) / size)[at]
+        return np.concatenate([e - all_ways, 0.4 * all_ways, 0.03 * p])
+
+    got = least_squares(off, np.zeros(a.shape[1]), loss="soft_l1", f_scale=0.1)
+    return np.exp(got.x)
+
+
+def choice(r: dict) -> tuple:
+    return r["device"], r["draw"], r["threads"]
+
+
+def judged_choices(rows: list, known: list, reached: np.ndarray, verbose: bool):
+    """By kind of choice: how often the way predicted fastest is, what it loses in
+    time and holds more, by the formula alone and with a trial of close ones."""
+    kinds: dict[str, dict] = {}
+    for r, k in zip(rows, known, strict=True):
+        what = "cartesian" if r["case"] == "subspace" else r["case"]
+        found = kinds.setdefault(what, {}).setdefault(choice(r), [])
+        found.append((r, float(np.dot(k, reached))))
+    for what, groups in sorted(kinds.items()):
+        away, lost, tried, more, trials = [], [], [], [], 0
+        for found in groups.values():
+            away += [abs(math.log(1e3 * t / r["ms"])) for r, t in found]
+            if len(found) < 2:
+                continue
+            best = min((r for r, _ in found), key=lambda r: r["ms"])
+            taken = min(found, key=lambda f: f[1])[0]
+            near = _choices.near({i: t for i, (_, t) in enumerate(found)})
+            trials += len(near) > 1
+            lost.append(taken["ms"] / best["ms"] - 1)
+            tried.append(min(found[i][0]["ms"] for i in near) / best["ms"] - 1)
+            more.append(taken["working_MiB"] - best["working_MiB"])
+            if verbose and lost[-1] > 0.1:
+                said = [(r["variant"], r["slab"], r["ms"], 1e3 * t) for r, t in found]
+                print("   ", choice(taken), taken["shape"], taken["coils"], said)
+        if not lost:
+            continue
+        median, most = np.quantile(away, 0.5), np.quantile(away, 0.9)
+        print(
+            f"  {what:10s}{len(lost):5d} choices; times off by "
+            f"{math.expm1(median):.0%}, nine in ten within {math.expm1(most):.0%}\n"
+            f"    formula: right (within 3 %) {np.mean(np.array(lost) <= 0.03):.0%}, "
+            f"loses {np.mean(lost):.1%}, at worst {max(lost):.0%}, "
+            f"{np.mean(more):+.1f} MiB on average, {max(more):+.0f} at most\n"
+            f"    with trials ({trials}): right "
+            f"{np.mean(np.array(tried) <= 0.03):.0%}, "
+            f"loses {np.mean(tried):.1%}, at worst {max(tried):.0%}"
+        )
+
+
+def processors(rows: list, verbose: bool, held_too: bool) -> None:
+    machines = asked(rows)
+    rows = [r for r in rows if r["case"] != "machine"]
+    known = [features(r, machines[_process(r)]) for r in rows]
+
+    def of(keep):
+        some = [i for i, r in enumerate(rows) if keep(r)]
+        return [rows[i] for i in some], [known[i] for i in some]
+
+    fit = of(lambda r: r["split"] != "held")
+    reached = fitted_to_processors(*fit)
+    names = list(_choices.REACHED["cpu"])
+    print({n: float(f"{v:.3g}") for n, v in zip(names, reached, strict=True)})
+    shipped = np.array(list(_choices.REACHED["cpu"].values()))
+    models = sorted({r["device"] for r in rows})
+    print("all processors, fitted")
+    judged_choices(*fit, reached, verbose)
+    for model in models:
+        here = of(lambda r, model=model: r["split"] != "held" and r["device"] == model)
+        rest = of(lambda r, model=model: r["split"] != "held" and r["device"] != model)
+        if here[0] and rest[0]:
+            print(f"{model}, with numbers fitted to the others")
+            judged_choices(*here, fitted_to_processors(*rest), False)
+    held = of(lambda r: r["split"] == "held")
+    if held_too and held[0]:
+        print("set aside, with the numbers in _choices.py")
+        judged_choices(*held, shipped, verbose)
+        for model in models:
+            here = of(
+                lambda r, model=model: r["split"] == "held" and r["device"] == model
+            )
+            if here[0]:
+                print(f"{model}, set aside")
+                judged_choices(*here, shipped, False)
 
 
 def fitted(rows: list, raw) -> dict:
@@ -123,13 +270,13 @@ def fitted(rows: list, raw) -> dict:
 
 
 def scaled(raw, reached: dict):
-    kept = _choices.REACHED["cpu"]
-    _choices.REACHED["cpu"] = reached
+    kept = _choices.REACHED["cuda"]
+    _choices.REACHED["cuda"] = reached
     _choices._reached.cache_clear()
     try:
-        return _choices._reached(raw, "cpu")
+        return _choices._reached(raw, "cuda")
     finally:
-        _choices.REACHED["cpu"] = kept
+        _choices.REACHED["cuda"] = kept
         _choices._reached.cache_clear()
 
 
@@ -181,15 +328,24 @@ def judged(rows: list, m, verbose: bool) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", action="store_true")
+    parser.add_argument("--only", choices=("cards", "processors"))
+    parser.add_argument("--file", default=cost_cases.FILE, help="other timings")
     parser.add_argument(
         "--held",
         action="store_true",
         help="also judge the timings set aside: once, when nothing changes any more",
     )
     args = parser.parse_args()
-    rows = [r for r in cost_cases.records() if "failed" not in r]
+    rows = [r for r in cost_cases.records(args.file) if "failed" not in r]
     # cuFFTDx has a transform rate of its own; not a choice of the formula.
-    rows = [r for r in rows if r["variant"] not in ("lines-dx", "default")]
+    rows = [r for r in rows if r.get("variant") not in ("lines-dx", "default")]
+    turns = [r for r in rows if "threads" in r]
+    if turns and args.only != "cards":
+        processors(turns, args.rows, args.held)
+    if args.only == "processors":
+        return
+    # Processors timed before they were asked first ("cores") tell it nothing.
+    rows = [r for r in rows if "threads" not in r and "cores" not in r]
     for device in sorted({r["device"] for r in rows}):
         raw = next((m for n, m in _choices.MACHINES.items() if device in n), None)
         if raw is None:

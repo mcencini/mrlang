@@ -18,6 +18,9 @@ Three approaches, each where it is good:
    does (``kernel/planner.c``, ``evaluate_plan``; the least of several times, as
    in ``kernel/timer.c``), and the winner is remembered (``_wisdom.py``).
 
+A processor has a formula and numbers of its own (``_host.py``): its threads share
+caches and work in ways a card does not know.
+
 Only kernels that are installed are compared; nothing is compiled.  Memory
 comes before time: what does not fit the budget is not a candidate.
 """
@@ -34,7 +37,7 @@ from dataclasses import asdict, dataclass, fields, replace
 
 import torch
 
-from . import _counts, _stream, _wisdom
+from . import _counts, _host, _stream, _wisdom
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
@@ -60,7 +63,6 @@ class Machine:
     apart: float  # the same along other axes alone
     lines: float  # the same inside a line kernel
     launch: float  # seconds a call costs
-    workers: float = 0.0  # threads that take an image each; 0 on a card
     products: float = 0.0  # products between transforms; 0: as the cache gives them
     fast: float = 0.0  # as ``lines``, with cuFFTDx inside; 0: no better
     crossing: float = 6e9  # bytes from page-locked host memory, PCIe 3.0 x8
@@ -84,20 +86,11 @@ MACHINES: dict[str, Machine] = {
         launch=6.3e-06,
         crossing=2.449e10,
     ),
-    "Intel(R) Xeon(R) Processor @ 2.30GHz": Machine(
-        memory=2.74e10,
-        cache=1.09e11,
-        holds=8.39e06,
-        library=2.16e10,
-        apart=7.12e09,
-        lines=1.21e10,
-        launch=1.38e-06,
-        workers=4,
-    ),
 }
 
 #: What the passes of real operators reach of a machine's raw speeds, fitted
-#: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.
+#: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.  On a processor it is the
+#: time that is multiplied (``_host.seconds``).
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
         "memory": 0.868,
@@ -111,28 +104,28 @@ REACHED: dict[str, dict[str, float]] = {
         "crossing": 0.998,
     },
     "cpu": {
-        "memory": 1.04,
-        "cache": 8.77,
-        "library": 5.16,
-        "apart": 0.265,
-        "lines": 3.6,
-        "launch": 0.184,
-        "products": 0.377,
+        "moving": 1.0,
+        "along": 1.0,
+        "across": 1.0,
+        "within": 1.0,
+        "mixed": 1.0,
+        "paired": 1.0,
+        "turned": 1.0,
+        "region": 1.0,
+        "fresh": 1.0,
     },
 }
 
 
 def seconds(passes: list[_counts.Pass], m: Machine) -> float:
-    """The time the passes take."""
+    """The time the passes take on a card."""
     total = 0.0
     for p in passes:
         # The part of the data that is still in the cache when it is needed
         # again: all of it up to the cache's size, none from twice that on.
-        # Several threads take an image each, a card takes all at once.
-        flight = min(p.flight, p.each * m.workers) if m.workers else p.flight
-        kept = min(1.0, max(0.0, 2.0 - flight / m.holds))
-        if not m.workers and p.work and not p.library:
-            # A line kernel's launch on a card finds nothing there: its lines
+        kept = min(1.0, max(0.0, 2.0 - p.flight / m.holds))
+        if p.work and not p.library:
+            # A line kernel's launch finds nothing there: its lines
             # lie across those the one before has written.  With this the
             # formula's picks lose 2 % on average on the A40, 6 % without, when
             # it took 2-D images coil by coil through line kernels.
@@ -161,16 +154,17 @@ def _name(kind: str, index: int) -> str:
         return f"{torch.cuda.get_device_properties(index).name}|{_driver()}"
     from ._runtime import cpu_level
 
-    model = ""
-    try:
-        with open("/proc/cpuinfo", encoding="utf-8") as f:
-            model = next((x for x in f if x.startswith("model name")), "")
-    except OSError:
-        import platform
+    said: dict[str, str] = {}
+    with contextlib.suppress(OSError), open("/proc/cpuinfo", encoding="utf-8") as f:
+        for x in f:
+            what, _, value = x.partition(":")
+            said.setdefault(what.strip(), value.strip())
+    import platform
 
-        model = ":" + (platform.processor() or platform.machine())
-    model = model.partition(":")[2].strip()
-    return f"{model}|{cpu_level()}|{torch.get_num_threads()} threads"
+    # Arm has no name there, but the numbers of its maker and of the core.
+    arm = (said.get(f"CPU {what}", "") for what in ("implementer", "part"))
+    model = said.get("model name") or " ".join(x for x in arm if x)
+    return f"{model or platform.processor() or platform.machine()}|{cpu_level()}"
 
 
 def name(device: torch.device) -> str:
@@ -179,7 +173,10 @@ def name(device: torch.device) -> str:
     index = 0
     if device.type == "cuda":
         index = torch.cuda.current_device() if device.index is None else device.index
-    return _name(device.type, index)
+    called = _name(device.type, index)
+    if device.type == "cpu":
+        return f"{called}|{torch.get_num_threads()} threads"
+    return called
 
 
 def _best(run, device: torch.device, least: float = 2e-3, times: int = 3) -> float:
@@ -198,28 +195,6 @@ def _best(run, device: torch.device, least: float = 2e-3, times: int = 3) -> flo
     return min(once(count) for _ in range(times)) / count
 
 
-def _cache_bytes(device: torch.device) -> float:
-    if device.type == "cuda":
-        # Not something PyTorch tells.  6 MiB on an A40 (and an RTX 3090),
-        # 8 on an RTX 4060, 40 to 96 on newer large cards.
-        return 6.0 * 2**20
-    held, seen = 0.0, set()
-    root = "/sys/devices/system/cpu"
-    try:
-        for cpu in os.sched_getaffinity(0):
-            folder = f"{root}/cpu{cpu}/cache/index2"
-            with open(f"{folder}/shared_cpu_list") as f:
-                sharing = f.read().strip()
-            if sharing in seen:
-                continue
-            seen.add(sharing)
-            with open(f"{folder}/size") as f:
-                held += float(f.read().strip().rstrip("K")) * 1024
-    except (OSError, ValueError, AttributeError):
-        held = 0.0
-    return held or torch.get_num_threads() * 1.0 * 2**20
-
-
 def _probe_operator(n: int, device: torch.device):
     """A zero-filled convolution with two coils: the generated line kernel
     every library has."""
@@ -235,9 +210,10 @@ def _probe_operator(n: int, device: torch.device):
 
 
 def measured(device: torch.device) -> Machine:
-    """The raw speeds of a machine, timed in about half a second."""
-    card = device.type == "cuda"
-    holds = _cache_bytes(device)
+    """The raw speeds of a card, timed in about half a second."""
+    # Its cache is not something PyTorch tells.  6 MiB on an A40 (and an RTX
+    # 3090), 8 on an RTX 4060, 40 to 96 on newer large cards.
+    holds = 6.0 * 2**20
 
     def moving(size: float) -> float:
         n = max(int(size) // 24, 1024)
@@ -247,9 +223,8 @@ def measured(device: torch.device) -> Machine:
 
     small = torch.ones(8, device=device)
     launch = _best(lambda: small.add_(1.0), device, least=5e-4)
-    memory, cache = moving((256 if card else 96) * 2**20), moving(holds / 2)
+    memory, cache = moving(256 * 2**20), moving(holds / 2)
     n = 64  # 2 MiB: what the arithmetic takes, without the way to the memory
-    workers = 0.0 if card else float(torch.get_num_threads())
     x = torch.ones((n, n, n), dtype=torch.complex64, device=device)
 
     def transform(axes) -> float:
@@ -257,17 +232,16 @@ def measured(device: torch.device) -> Machine:
         return len(axes) * x.numel() * math.log2(n) / took
 
     library, apart = transform((0, 1, 2)), transform((0, 1))
-    m = Machine(memory, cache, holds, library, apart, library, launch, workers)
-    if card:
-        waiting = torch.ones(1 << 24).pin_memory()
-        there = torch.empty_like(waiting, device=device)
-        took = _best(lambda: there.copy_(waiting), device)
-        m = replace(m, crossing=4 * waiting.numel() / took)
+    m = Machine(memory, cache, holds, library, apart, library, launch)
+    waiting = torch.ones(1 << 24).pin_memory()
+    there = torch.empty_like(waiting, device=device)
+    took = _best(lambda: there.copy_(waiting), device)
+    m = replace(m, crossing=4 * waiting.numel() / took)
     try:
         from ._apply import _run
 
         # On a card large enough that starting its kernels is little of it.
-        op = _probe_operator(96 if card else n // 2, device)
+        op = _probe_operator(96, device)
         v = torch.ones(op.ishape, dtype=torch.complex64, device=device)
         took = _best(lambda: _run(op, v), device)
         lines = sum(p.work for p in _counts.lines(op)) / took
@@ -278,7 +252,7 @@ def measured(device: torch.device) -> Machine:
 
 
 def raw(device: torch.device) -> Machine:
-    """The machine's raw speeds: from wisdom, from those we ship, or timed."""
+    """A card's raw speeds: from wisdom, from those we ship, or timed."""
     called = name(device)
     known = _wisdom.get("machines", called)
     if known is not None:
@@ -286,15 +260,39 @@ def raw(device: torch.device) -> Machine:
         if all(isinstance(known.get(n), int | float) for n in names):
             return Machine(**{n: float(known[n]) for n in names})
     shipped = MACHINES.get(called.partition("|")[0])
-    if shipped is not None and device.type == "cuda":
+    if shipped is not None:
         return shipped
     if not _wisdom.on():
-        return shipped or next(
-            m for n, m in MACHINES.items() if ("NVIDIA" in n) == (device.type == "cuda")
-        )
+        return next(iter(MACHINES.values()))
     m = measured(device)
     _wisdom.put("machines", called, asdict(m))
     return m
+
+
+def processor() -> _host.Processor:
+    """This processor with the threads in use: from wisdom, or timed; with
+    wisdom off the one we ship."""
+    from ._runtime import fft_library
+
+    threads, library = torch.get_num_threads(), fft_library()
+    called = f"{name(torch.device('cpu'))}|{library}"
+    known = _wisdom.get("machines", called)
+    if known is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            return _host.Processor(**known)
+    if not _wisdom.on():
+        return _host.shipped(threads, library)
+    m = _host.measured(threads, library)
+    _wisdom.put("machines", called, asdict(m))
+    return m
+
+
+def predicted(op, way: str, device: torch.device) -> float:
+    """The seconds an operator takes by one of its kernels (``kernel_of``)."""
+    if device.type != "cpu":
+        return seconds(getattr(_counts, way)(op), machine(device))
+    m = processor()
+    return _host.seconds(getattr(_host, way)(op, m.threads), m, REACHED["cpu"])
 
 
 @functools.lru_cache(maxsize=32)
@@ -444,7 +442,10 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
     ``"callbacks"``, the library's transform with the rest inside it."""
     from ._compile import symbol
 
-    m = machine(device)
+    if device.type == "cpu" and "lines" in ways:
+        threads = torch.get_num_threads()
+        if _host.lines(op, threads) == _host.plain(op, threads):
+            return "plain"  # the line kernel would hand the images to it
     # The plain kernel holds every coil's volumes at once.  Where that is more
     # than there is it is no candidate, and where it is much, no trial.
     if len(ways) > 1 and "plain" in ways:
@@ -454,7 +455,7 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
             ways = [w for w in ways if w != "plain"]
         elif held > room // 4:
             runs = None
-    costs = {way: seconds(getattr(_counts, way)(op), m) for way in ways}
+    costs = {way: predicted(op, way, device) for way in ways}
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
     return pick(repr(op), case, costs, runs, device)
 
@@ -504,15 +505,16 @@ def together(coils, items, rank, spatial, traj, device: torch.device) -> bool:
     from ._apply import _run
     from ._runtime import has_kernel
 
-    m = machine(device)
     costs, ops = {}, {}
     for name, n in (("together", items), ("each", 1)):
-        op = _items(coils, n, rank, spatial, traj, device, _spread)
-        plain, line = has_kernel(op, device)
-        ways = [_counts.plain(op)] if plain else []
-        ways += [_counts.lines(op)] if line else []
-        if ways:
-            costs[name] = items // n * min(seconds(w, m) for w in ways)
+        some = coils
+        if device.type == "cpu" and not traj:  # how many of them a call takes
+            some = _host.coils_at_once(8 * n * rank * math.prod(spatial), coils)
+        op = _items(some, n, rank, spatial, traj, device, _spread)
+        ways = zip(("plain", "lines"), has_kernel(op, device), strict=True)
+        times = [predicted(op, way, device) for way, there in ways if there]
+        if times:
+            costs[name] = items // n * (coils / some) * min(times)
             ops[name] = items // n, n
     if "together" not in costs:
         return False

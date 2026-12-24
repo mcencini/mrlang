@@ -357,20 +357,20 @@ def drawn_for_turns(rng: random.Random, i: int, kinds: list[str]) -> dict:
 def in_turns(spec: dict, threads: int) -> list[dict]:
     """The ways a processor can run an encoding, each with its coils a call and
     how often that runs."""
-    from mrlang import _cost, _runtime, _stream
+    from mrlang import _cost, _host, _runtime
 
     coils, n, rank = spec["coils"], spec["shape"], spec.get("rank", 1)
     points = math.prod(n) * rank * (3 if spec["case"] == "wave" else 1)
 
-    def some(per: int) -> int:  # as ``_stream.choose`` has them on a processor
-        if 8 * per * coils <= _stream.WHOLE_UP_TO:
-            return coils
-        return min(coils, max(_stream.SLAB_TARGET // (8 * per), threads))
+    def some(per: int) -> int:
+        return _host.coils_at_once(8 * per, coils)
 
     if spec["case"] == "items":
-        found, grown = [], 4 if spec.get("traj") else 1
+        found = []
         for each in ("", "-each") if spec["items"] > 1 else ("",):
-            slab = some(points * grown * (1 if each else spec["items"]))
+            slab = some(points * (1 if each else spec["items"]))
+            if spec.get("traj"):  # the line kernel walks the coils itself
+                slab = coils
             for kernel in ("lines",) if spec.get("traj") else ("plain", "lines"):
                 found.append({"variant": kernel + each, "slab": slab})
         return found
@@ -393,7 +393,7 @@ def takes_turns(specs, threads: list[int], minutes: float):
     import cost_cases
     import mrlang as mr
     import torch
-    from mrlang import _apply, _choices, _runtime
+    from mrlang import _apply, _runtime
 
     status = pathlib.Path("/proc/self/status")
     trim = (
@@ -427,7 +427,6 @@ def takes_turns(specs, threads: list[int], minutes: float):
         size = math.prod(spec["shape"]) * spec["coils"] * spec.get("rank", 1)
         for count in threads if size < PATIENCE else [max(threads)]:
             torch.set_num_threads(count)
-            _choices._name.cache_clear()
             ways = [{**spec, **way} for way in in_turns(spec, count)]
             runs, took = [applied(w) for w in ways], [[] for _ in ways]
             extra, faults = [0.0] * len(ways), [0] * len(ways)
@@ -473,70 +472,31 @@ def takes_turns(specs, threads: list[int], minutes: float):
 
 
 def probed(threads: int) -> dict:
-    """What a processor does by itself, for the formula to be written in: bytes
-    a second by how much memory is gone over, transforms by their length and
-    the way their lines lie, fresh pages, a parallel region."""
-    import ctypes
-
+    """What a processor does by itself: what ``_host.measured`` asks, as it was
+    timed, and transforms of every length drawn for ``_cost.line``."""
     import torch
-    from mrlang import _choices, _cost, _runtime
+    from mrlang import _choices, _cost, _host, _runtime
 
     torch.set_num_threads(threads)
-    here = torch.device("cpu")
-    best = lambda run, **k: _choices._best(run, here, **k)  # noqa: E731
-    fft = _runtime.runtime("cpu").mrlang_cpu_fft_strided_f32
-    of = ctypes.c_int64
-    fft.argtypes = [ctypes.c_void_p, of, ctypes.c_void_p, ctypes.c_void_p, of, of]
-    fft.argtypes += [ctypes.c_double, of]
-    fft.restype = None
-
-    def moving(size: float) -> float:
-        n = int(size) // 24
-        a, b = (torch.ones(n, dtype=torch.complex64) for _ in range(2))
-        out = torch.empty_like(a)
-        return 24 * n / best(lambda: torch.add(a, b, out=out))
-
-    def transform(shape, axes) -> float:
-        """Nanoseconds a point and axis, over all threads."""
-        x = torch.zeros(shape, dtype=torch.complex64)
-        d, mask = len(shape), sum(1 << a for a in axes)
-        sizes, steps = (of * d)(*shape), (of * d)(*x.stride())
-        call = lambda: fft(
-            x.data_ptr(), d, sizes, steps, mask, 1, 1.0, threads
-        )  # noqa: E731
-        return 1e9 * best(call, least=5e-4) / x.numel() / len(axes)
-
-    def fresh() -> float:
-        size = 64 << 20
-
-        def touch():
-            torch.empty(size, dtype=torch.uint8).fill_(0)
-
-        x = torch.empty(size, dtype=torch.uint8)
-        return size / max(best(touch) - best(lambda: x.fill_(0)), 1e-6)
-
-    lengths = {*LENGTHS, 16, 24, 32, 40, 48, 60}
-    lengths |= {_cost.zero_filled(n, _runtime.fft_library()) for n in lengths}
-    lengths |= {2 * n for n in lengths if n <= 320}
-    lengths |= {3 * n for n in LENGTHS}
+    library = _runtime.fft_library()
+    lengths = {*LENGTHS, *_host.LENGTHS}
+    lengths |= {_cost.zero_filled(n, library) for n in lengths}
     small = torch.ones(8)
+
+    def table(f, most=2048) -> dict:
+        return {n: round(f(n, threads), 4) for n in sorted(lengths) if n <= most}
+
     return {
         "case": "machine",
-        "moving": {
-            k: moving(k * 2**20) for k in (0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256)
-        },
-        "line": {
-            n: transform((max(16, 65536 // n) * threads, n), (1,)) for n in lengths
-        },
-        "across": {
-            n: transform((threads, n, max(16, 65536 // n)), (1,)) for n in lengths
-        },
-        "flat": {n: transform((threads, n, n), (1, 2)) for n in lengths if n <= 1024},
-        "far": {n: transform((n, 128, 128), (0,)) for n in lengths if n <= 512},
-        "volume": {n: transform((threads, n, n, n), (1, 2, 3)) for n in (64, 96, 128)},
-        "fresh": fresh(),
-        "small": best(lambda: small.add_(1.0), least=5e-4),
-        "holds": _choices._cache_bytes(here),
+        "moving": {k: _host.moved_in_a_second(k * 2**20) for k in _host.SIZES},
+        "line": table(_host._along),
+        "across": table(_host._across),
+        "flat": table(_host._within, 1024),
+        "fresh": _host.cleared_in_a_second(),
+        "small": _choices._best(
+            lambda: small.add_(1.0), torch.device("cpu"), least=5e-4
+        ),
+        "library": library,
     }
 
 
