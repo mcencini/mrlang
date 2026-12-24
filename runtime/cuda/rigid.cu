@@ -663,49 +663,13 @@ ONCE void forward(cx *tile, int Q, Length l, const cx *tw, int tid, int threads)
       MRLANG_SYNC();
     }
   }
-  const unsigned S = mrlang_lines::local_steps(l.log2);
-  for (unsigned h = P / odd / 2; h >= (1u << S); h /= 4) {
-    mrlang_lines::shared4::forward(lines, Q, Q, P, h, table, P, tid, threads);
-    MRLANG_SYNC();
-  }
-  switch (S) {
-  case 1:
-    mrlang_lines::local<1>::forward(lines, Q, Q, P, table, P, tid, threads);
-    break;
-  case 2:
-    mrlang_lines::local<2>::forward(lines, Q, Q, P, table, P, tid, threads);
-    break;
-  case 3:
-    mrlang_lines::local<3>::forward(lines, Q, Q, P, table, P, tid, threads);
-    break;
-  default:
-    mrlang_lines::local<4>::forward(lines, Q, Q, P, table, P, tid, threads);
-  }
-  MRLANG_SYNC();
+  mrlang_lines::power_forward(lines, Q, Q, P, l.log2, table, P, tid, threads);
 }
 ONCE void inverse(cx *tile, int Q, Length l, const cx *tw, int tid, int threads) {
   const int P = int(l.P), outer = int(l.outer), odd = int(l.odd);
   cplx *const lines = reinterpret_cast<cplx *>(tile);
   const cplx *const table = reinterpret_cast<const cplx *>(tw);
-  const unsigned S = mrlang_lines::local_steps(l.log2);
-  switch (S) {
-  case 1:
-    mrlang_lines::local<1>::inverse(lines, Q, Q, P, table, P, tid, threads);
-    break;
-  case 2:
-    mrlang_lines::local<2>::inverse(lines, Q, Q, P, table, P, tid, threads);
-    break;
-  case 3:
-    mrlang_lines::local<3>::inverse(lines, Q, Q, P, table, P, tid, threads);
-    break;
-  default:
-    mrlang_lines::local<4>::inverse(lines, Q, Q, P, table, P, tid, threads);
-  }
-  MRLANG_SYNC();
-  for (unsigned h = 1u << (S + 1); h <= unsigned(P / odd / 2); h *= 4) {
-    mrlang_lines::shared4::inverse(lines, Q, Q, P, h, table, P, tid, threads);
-    MRLANG_SYNC();
-  }
+  mrlang_lines::power_inverse(lines, Q, Q, P, l.log2, table, P, tid, threads);
   if (odd > 1) {
     if (outer != odd) {
       odd_any<1>(tile, Q, P, P / outer, odd / outer, tw, tid, threads);

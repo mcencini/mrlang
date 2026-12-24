@@ -550,6 +550,55 @@ struct direct {
 	}
 };
 
+/* The part of a transform that a power of two is: every run of 2^log2 values
+ * by itself, each pass with a synchronisation after it. */
+MRLANG_DEVICE void power_forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned log2, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+{
+	const Passes passes = passes_of(log2);
+	unsigned left = log2;	/* steps still to take */
+
+	for (unsigned i = 0; i < passes.count; i++) {
+
+		const unsigned S = passes.steps(i);
+
+		left -= S;
+
+		switch (S) {
+
+		case 1: steps<1>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
+		case 2: steps<2>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
+		case 3: steps<3>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
+		default: steps<4>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
+		}
+
+		MRLANG_SYNC();
+		filled = P;
+	}
+}
+
+MRLANG_DEVICE void power_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned log2, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+{
+	const Passes passes = passes_of(log2);
+	unsigned done = 0;	/* steps undone */
+
+	for (unsigned i = passes.count; i-- > 0; ) {
+
+		const unsigned S = passes.steps(i);
+		const unsigned written = (0 == i) ? wanted : P;
+
+		switch (S) {
+
+		case 1: steps<1>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
+		case 2: steps<2>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
+		case 3: steps<3>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
+		default: steps<4>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
+		}
+
+		MRLANG_SYNC();
+		done += S;
+	}
+}
+
 /* The tile: element j of line c at tile[j * Q + c], T lines; `tw` holds
  * exp(-2 pi i k / P) for k < P.  One call does thread `tid`'s share of
  * `nthreads` of every stage, with a synchronisation after each.
@@ -584,26 +633,7 @@ MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 		filled = P;
 	}
 
-	const Passes passes = passes_of(l.log2);
-	unsigned left = l.log2;	/* steps still to take */
-
-	for (unsigned i = 0; i < passes.count; i++) {
-
-		const unsigned S = passes.steps(i);
-
-		left -= S;
-
-		switch (S) {
-
-		case 1: steps<1>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
-		case 2: steps<2>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
-		case 3: steps<3>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
-		default: steps<4>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
-		}
-
-		MRLANG_SYNC();
-		filled = P;
-	}
+	power_forward(tile, Q, T, P, l.log2, tw, filled, tid, nthreads);
 }
 
 MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
@@ -614,25 +644,7 @@ MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 		return;
 
 	/* The forward passes undone in reverse. */
-	const Passes passes = passes_of(l.log2);
-	unsigned done = 0;	/* steps undone */
-
-	for (unsigned i = passes.count; i-- > 0; ) {
-
-		const unsigned S = passes.steps(i);
-		const unsigned written = ((0 == i) && (1 == l.odd)) ? wanted : P;
-
-		switch (S) {
-
-		case 1: steps<1>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
-		case 2: steps<2>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
-		case 3: steps<3>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
-		default: steps<4>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
-		}
-
-		MRLANG_SYNC();
-		done += S;
-	}
+	power_inverse(tile, Q, T, P, l.log2, tw, (1 == l.odd) ? wanted : P, tid, nthreads);
 
 	if (l.odd > 1) {
 
