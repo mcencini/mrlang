@@ -100,7 +100,7 @@ move data between memory and the processor (share of all bytes read and written)
 These are PyTorch's operations one by one; the fused norm already takes the norm, its
 scale and shift and the SiLU in three passes over the data.
 
-### On a card: an estimate, to be tested
+### On a card
 
 Measured on the A40: a patch takes 37 ms through the teacher and 23 ms through DRUNet,
 so 53 and 75 x 10^12 operations a second. An A40 does 37 x 10^12 in ordinary code and 150
@@ -123,6 +123,21 @@ at 600 GB/s:
 Half of DRUNet's arithmetic is at 64 channels and a quarter at 128, so at most about 9 %
 of its time. The way to it is `torch.cudnn_convolution_relu` and
 `torch.cudnn_convolution_add_relu`, NVIDIA's own fused calls, not a kernel of ours.
+
+Measured since, one convolution of 64^3 voxels with the channels last, on the A40
+(`bench_backbone.py cuda one`), in ms:
+
+| channels | bfloat16: alone | then ReLU | with ReLU | float32: alone | then ReLU | with ReLU |
+|---|---|---|---|---|---|---|
+| 32 | 0.26 | 0.33 | 0.28 | 0.50 | 0.62 | 0.51 |
+| 64 | 0.58 | 0.71 | 0.61 | 1.46 | 1.70 | 1.91 |
+| 128 | 2.02 | 2.24 | 1.99 | 4.06 | 4.71 | 8.58 |
+| 256 | 7.49 | 7.96 | 7.50 | 14.65 | 16.68 | 36.30 |
+| 512 (32^3) | 0.60 | 0.61 | 0.66 | 1.28 | 1.31 | 2.18 |
+
+In bfloat16 the ReLU comes for free, which is 6 to 15 % of that pair, and DRUNet has one
+such pair in every two convolutions: 3 to 7 % of its time. In float32 the fused call
+is up to twice as slow. That is too little for a special case, so it is not used.
 
 - Winograd's shortcut needs a third of the products for 3^3 filters but moves eight values
   per voxel in and out of memory twice. By the same numbers it breaks even near 256
@@ -244,7 +259,28 @@ it is, lending makes it crash.
 - The time is the encoding's with a UNet and ADMM, and the network's otherwise.
 - WCRR in `fista` or `admm` pays for an inner minimization, next section. `mr.nmapg`
   takes one gradient a step of its own.
-- Not measured on a card.
+
+On an A40 at the size of the Deli-CS experiment (256^3, rank 4, 6 coils), one iteration;
+the peaks are of the whole card:
+
+| | encoding and solver, s | peak, MiB | network, s | peak, MiB |
+|---|---|---|---|---|
+| ADMM (10 CG steps), UNet | 2.22 | 8596 | 0.47 | 7974 |
+| the same, `lend=1` | 2.22 | 8596 | 0.54 | 7772 |
+| FISTA, UNet | 0.22 | 7060 | 0.47 | 6950 |
+| ADMM, DRUNet | 2.22 | 8815 | 5.79 | 7904 |
+| FISTA, WCRR's proximal step | 0.24 | 6992 | 2.30 | 8234 |
+| ADMM, the same | 2.24 | 8530 | 2.30 | 9527 |
+
+The whole reconstruction with mri2qmap's teacher network (`bench_plug_and_play.py`,
+3 patches a pass), in s, with the card's highest use:
+
+| | samples | Toeplitz function | CG | denoiser | all | MiB |
+|---|---|---|---|---|---|---|
+| whole card | 0.78 | 4.45 | 10.2 | 58.9 | 76.3 | 8250 |
+| 8 GB | 0.84 | 6.71 | 18.2 | 58.9 | 86.7 | 5424 |
+| 8 GB, coil maps as kernels of 24 | 0.83 | 6.72 | 18.5 | 59.1 | 87.1 | 4432 |
+| iGROG's samples, whole card | 0.42 | 3.55 | 5.5 | 59.2 | 70.6 | 5114 |
 
 ### WCRR's proximal step
 
@@ -344,7 +380,44 @@ of mrlang in bfloat16 differ from float32 by 0.3 %.
   kept); it takes 1/25 of the memory. bfloat16 brings the speed, and PyTorch's own
   autocast should bring most of it there too (not measured).
 - A budget of 8 GB saves a third of the time at 128^3 and 192^3.
-- Not measured on a card.
+
+### On a card
+
+The same step on an A40, UNet on patches of 32^3, bfloat16 (plain PyTorch by autocast):
+forward + backward in s, and the peak in MiB beside what was held before.
+
+| | 64^3 | MiB | 128^3 | MiB | 192^3 | MiB | largest trained in 8 GB |
+|---|---|---|---|---|---|---|---|
+| plain PyTorch | 0.4 + 0.4 | 6560 | out of memory in 8 GB | | | | 64^3 |
+| by hand, iterations | 0.3 + 0.7 | 968 | 2.9 + 5.9 | 6712 | | | 128^3 |
+| by hand, solves and patches too | 0.4 + 0.8 | 337 | 3.0 + 8.9 | 1527 | | | 224^3 |
+| mrlang, a patch at a time | 0.2 + 1.0 | 575 | 0.8 + 8.6 | 695 | 2.5 + 29.2 | 1363 | 320^3 |
+| mrlang, 8 patches at a time | | | 0.8 + 1.7 | 1005 | | | |
+| mrlang as it comes | 0.2 + 0.2 | 542 | 0.8 + 1.6 | 1626 | 2.7 + 5.8 | 999 | 384^3 |
+| the same, `memory="8G"` | | | 0.9 + 1.3 | 8350 | 2.8 + 5.0 | 7664 | |
+
+All reach the same loss to 7 digits. What made the difference, and what did not:
+
+- **Several patches in one pass.** One patch of 32^3 does not fill the card: the backward
+  pass at 128^3 made 340 000 launches from Python and waited for them. With 1, 2, 4, 8
+  and 16 patches at a time a step takes 10.3, 6.2, 3.6, 2.6 and 2.3 s, with peaks of
+  685, 659, 779, 774 and 1501 MiB. By itself `mr.Denoiser` takes as many as stay below
+  256 MiB or below the peak the program has had already, or `batch=` of them.
+- **The images between iterations** wait in page-locked host memory where one takes 32 MiB
+  or more (`_aside`). That is 0.01 s an image against seconds an iteration.
+
+| 8 GB free | 256^3 | 320^3 | 352^3 | 384^3 |
+|---|---|---|---|---|
+| images on the card, a patch at a time | 76.7 s, 2697 MiB | 145.9 s, 4594 MiB | out of memory | |
+| images on the host, several patches | 23.5 s, 1675 MiB | 37.4 s, 2963 MiB | 51.4 s, 3707 MiB | 62.8 s, 4558 MiB |
+
+  At 416^3 the solver's own arrays no longer fit.
+- **Channels last** changes the time by less than 0.2 s at 128^3, with patches of 32^3 or
+  64^3, and lowers the peak by 3 to 23 %.
+- **A larger budget** saves little here: 2.6 to 2.2 s at 128^3 for 7 GB more. Running a
+  patch again costs a card less than the gradient's own work.
+- **Moving a patch's results to the host** in place of running it again would cost as much
+  as it saves (calculated from 24.5 GB/s, not tried).
 
 The ideas are PyTorch's activation memory budget, a knapsack over the results of one
 network, and its min-cut partitioner, which finds what is cheap to make again from what
@@ -353,9 +426,7 @@ is kept anyway (both in `torch/_functorch/partitioners.py`). They need the graph
 steps kept. BART keeps the input of a part and evaluates it again
 (`nlop_checkpoint_create`), as `checkpoint=True` does.
 
-Not done yet: several different denoisers in one network, where time per byte decides;
-images between iterations in host memory while a card is short; both need the transfer
-rates and times of the cost model.
+Not done yet: several different denoisers in one network, where time per byte decides.
 
 ## Inside `torch.compile`
 
@@ -404,5 +475,25 @@ a clear gain counts):
 | DRUNet | float32 | 677 / 1541 | 445 / 2138 | 652 / 2085 |
 | DRUNet | bfloat16 | 219 / 575 | 146 / 594 | 233 / 556 |
 
-The planning that such a backend would do is there without it. So there is none, until
-the same comparison on a card says otherwise.
+The planning that such a backend would do is there without it.
+
+On an A40, one patch, forward / forward and gradient in ms:
+
+| network | type | patch | plain | mrlang | torch.compile |
+|---|---|---|---|---|---|
+| UNet | float32 | 64^3 | 25 / 67 | 13 / 44 | 13 / 45 |
+| UNet | bfloat16 | 64^3 | 20 / 48 | 8 / 22 | 6 / 20 |
+| DRUNet | float32 | 64^3 | 52 / 173 | 52 / 174 | 52 / 173 |
+| DRUNet | bfloat16 | 64^3 | 23 / 72 | 23 / 72 | 30 / 71 |
+| UNet | bfloat16 | 32^3 | 4 / 12 | 5 / 13 | 2 / 7 |
+
+- DRUNet has nothing to fuse, and the UNet's patches of 64^3 are level, or 2 ms apart in
+  bfloat16. mrlang's gradient took 29 ms before two things that the comparison
+  uncovered: its norm turned the features to channels first and back, and one thread
+  added up the sums of up to 256 blocks.
+- A single patch of 32^3 waits for Python: 5 ms, of which the card works 1.8. There
+  `torch.compile` launches less. `mr.Denoiser` takes several such patches in a pass, or
+  launches them from a CUDA graph, which needs no compiler.
+- `mr.Denoiser(torch.compile(net))` works too, and leaves the network's steps to it.
+
+So there is no backend of our own.
