@@ -6,7 +6,7 @@ import copy
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _linop, _places
+from mrlang import _coils, _linop, _places
 
 P = mr.priors
 
@@ -171,3 +171,26 @@ def test_a_mask_alike_along_the_readout_is_not_written_out(monkeypatch, rank):
     _close(encoding(True).N(b), y, 1e-6)
     assert E.N(b).equal(y) and len(shapes) == (rank > 0)
     _close(copy.deepcopy(E)(b), encoding(True)(b), 1e-6)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("wide", [False, True])
+def test_maps_kept_as_kernels(monkeypatch, axis, rank, wide):
+    """Those of the places at hand are made from the kernels."""
+    E, b, *_ = _problem(rank, axis)
+    shape, g = b.shape[-3:], torch.Generator().manual_seed(7)
+    kernels = torch.randn(3, 5, 6, 7, dtype=torch.complex64, generator=g)
+    scale = torch.rand(shape, generator=g) if wide else None
+    over = 2.0 if wide else 1.0
+    C = mr.CoilKernels(kernels, shape, oversampling=over, scale=scale)
+    full = _coils.kernels_to_maps(kernels, shape, None, over, scale)
+    given = {"image_shape": b.shape}
+    given["mask"] = _linop.as_given(E._factors()[0])[(0,) * (not rank)]
+    if rank:
+        given["basis"] = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T
+        given["mask"] = _linop.as_given(E._factors()[0])
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    monkeypatch.setattr(_coils._Bank, "make", None)  # the whole bank never exists
+    x = mr.cg(mr.Sense(C, **given).N, b, lam=0.1, iters=8)
+    _close(mr.cg(mr.Sense(full, **given).N, b, lam=0.1, iters=8), x, 2e-6)

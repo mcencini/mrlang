@@ -117,9 +117,7 @@ class Places:
     def __init__(self, flat, priors, b, device, size: int) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
-        source = flat.maps
-        shape = (source.shape[0], size, *source.shape[2:])
-        self.maps = torch.empty(shape, dtype=source.dtype, device=device)
+        self.maps = flat.room(size, device)
         self.normal = flat.around(self.maps, flat.between.to(device))
         #: Stands for one array of the solver.
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
@@ -142,7 +140,7 @@ class Places:
 
     def _open(self, at: int) -> None:
         if at != self._at:
-            self.maps.copy_(self.flat.maps.narrow(1, at, self.size))
+            self.flat.fill(self.maps, at)
             self._at = at
 
     def largest(self, value: Callable) -> float:
