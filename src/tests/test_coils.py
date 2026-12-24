@@ -256,6 +256,20 @@ def test_kernels_on_a_finer_spectrum_and_with_a_scale():
         mr.CoilKernels(k, n, scale=maps[0])
 
 
+def test_a_cpu_takes_a_few_coils_at_a_time():
+    """With room for all of them: as fast, and without every coil's images.
+    Not where those are the answer anyway."""
+    n, coils = (64, 64, 64), 24
+    maps = torch.ones(coils, *n, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(n))
+    assert "3 slab(s) of 8" in A.H.plan("cpu")
+    assert "runs whole" in A.plan("cpu")
+    # Of a masked series the samples are nearly all there is to hold.
+    many = torch.ones(60, 32, 32).expand(60, 32, 32)
+    S = mr.Sense(maps[:, 0, :32, :32], (2, 32, 32), mask=many, basis=torch.ones(2, 60))
+    assert "runs whole" in S.H.plan("cpu")
+
+
 @pytest.mark.parametrize("n", [(12, 14), (10, 12, 14)])
 @pytest.mark.parametrize("case", ["mask", "basis", "traj", "traj basis", "wave"])
 def test_a_kernel_says_whether_it_can_add(case, n):
@@ -302,7 +316,7 @@ def test_many_maps_are_made_a_few_at_a_time():
     mask = (torch.rand(n, generator=g) < 0.3).float()
     N = mr.Sense(k, n, kernels=True, mask=mask).N
     plan = N.plan("cpu")
-    assert "a slab at a time" in plan and "whole" not in plan.splitlines()[-1]
+    assert "3 slab(s) of 8" in plan
     x = torch.randn(n, dtype=torch.complex64, generator=g)
     y = N(x)
     assert all(f._bank.made is None for f in N._factors() if hasattr(f, "_bank"))

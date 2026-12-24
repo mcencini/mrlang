@@ -1,6 +1,7 @@
 """Encodings inside ``torch.compile``: one graph, the same numbers."""
 
 import gc
+import shutil
 import weakref
 
 import mrlang as mr
@@ -49,6 +50,8 @@ def gradients(model, weights, *given):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
 def test_a_network_around_an_encoding_is_one_graph(device, backend):
+    if backend == "inductor" and device == "cpu" and not shutil.which("g++"):
+        pytest.skip("PyTorch's inductor compiles C++ for the CPU: no compiler here")
     torch.manual_seed(0)
     model = Own().to(device)
     weights = list(model.parameters())
