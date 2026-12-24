@@ -204,3 +204,45 @@ at an error of 0.156, 0.181 and 0.384 in float32 and 0.157, 0.183 and 0.369 in b
 The fused norm takes bfloat16 and channels last on the processor too, with its gradient:
 1.4 ms against PyTorch's 2.2 for 64 channels of 48^3. In patches of 32^3 its call from
 Python costs as much as it saves; in larger ones it gains about 6 %.
+
+## A network as one step of a whole iteration
+
+For a plan of a whole iteration (encoding, solver, proximal step) a prior says how far
+it looks along every axis of the image, and can take the axes in another order:
+
+| | `reach(shape)` | `moved(order)` |
+|---|---|---|
+| `Denoiser` | images of a stack 0; channels, frames: the whole axis; space: the patch less one voxel, the whole axis where patches wrap around or without patches; everywhere with `scale="peak"` or `"whiten"`, unless those numbers are known (`scaled=True`) | patches are copied through a view of the image, so the network sees what it saw |
+| `WCRR` (its gradient) | 6 voxels in space (two times three filters of 3) | the filters are turned, the parameters shared |
+
+The proximal step of `SmoothPrior` is a minimization of its own and looks everywhere;
+its gradient, which `mr.nmapg` uses, does not.
+
+`python src/tests/bench_iteration.py cpu n=128 coils=6` (4 cores with AMX, 3-D radial,
+rank 4, images of 64 MiB; one process a line; the memory is the process's, of which
+815 MiB are the Toeplitz function, maps, data and what is loaded). `lend=1` returns to
+the system what the solver does not need while the network runs.
+
+| | encoding and solver, s | peak, MiB | network, s | peak, MiB | highest |
+|---|---|---|---|---|---|
+| ADMM (10 CG steps), UNet | 14.9 | 1260 | 1.97 | 1389 | 1389 |
+| the same, `lend=1` | 13.4 | 1260 | 1.89 | 1262 | 1262 |
+| FISTA, UNet | 1.27 | 1070 | 1.59 | 1198 | 1198 |
+| the same, `lend=1` (*) | 1.28 | 1068 | 1.41 | 1134 | 1134 |
+| ADMM, DRUNet | 14.0 | 1631 | 38.9 | 1942 | 1942 |
+| FISTA, WCRR's proximal step | 1.40 | 1028 | 75.9 | 1774 | 1774 |
+
+(*) with FISTA's loop reading the gradient's address again after the proximal step; as
+it is, lending makes it crash.
+
+- The UNet needs 137 MiB beside its input and output. ADMM leaves two images (128 MiB)
+  idle meanwhile, FISTA one, the gradient. With them the network adds almost nothing
+  to ADMM's peak. ADMM lends them today only where the card is short of memory.
+- The other way round, the network holds its weights while the encoding runs: 370 MiB
+  for DRUNet, in single precision. On a card short of memory they wait in host memory.
+- The time is the encoding's with a UNet and ADMM, and the network's otherwise.
+- WCRR in `fista` or `admm` pays for an inner minimization: at the weight above two
+  steps, five gradients and as many energies. `mr.nmapg` takes one gradient a step. The
+  inner one no longer keeps products beside its images: 8.6 images in place of 11.7
+  (96^3, rank 4), the same numbers. The table was measured before that.
+- Not measured on a card.

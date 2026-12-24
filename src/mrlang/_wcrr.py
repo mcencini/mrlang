@@ -17,6 +17,7 @@ doi:10.1002/mrm.70632), with its parameter names and its weights.  Different her
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import math
 import pathlib
@@ -116,9 +117,10 @@ class WCRR(nn.Module):
         self.scaling = _Scaling(channels[-1], knots, *sigmas)
         self.beta = nn.Parameter(torch.tensor(4.0))
         self.weak_convexity, self.rotations = float(weak_convexity), bool(rotations)
-        self.reach = (kernel // 2) * len(self.filters)  # of the filters together
+        self._radius = (kernel // 2) * len(self.filters)  # of the filters together
         self._pad = kernel // 2
         self._made = None
+        self._turns, self._order = _TURNS if rotations else _TURNS[:1], (0, 1, 2)
 
     @classmethod
     def pretrained(cls) -> WCRR:
@@ -127,6 +129,27 @@ class WCRR(nn.Module):
         file = pathlib.Path(__file__).parent / "_weights" / "wcrr_calgary_campinas.pt"
         net.load_state_dict(torch.load(file, map_location="cpu", weights_only=True))
         return net.requires_grad_(False)
+
+    def reach(self, shape: Sequence[int]) -> tuple:
+        """How many neighbours along each axis a voxel of the gradient depends on, for
+        images ``(n, z, y, x)``, or real with channels behind ``n``.  The energy is a
+        sum over all of an image."""
+        front = (0,) * min(len(shape) - 3, 1) + (None,) * (len(shape) - 4)
+        return front + (2 * self._radius,) * 3
+
+    def moved(self, order: Sequence[int]) -> WCRR:
+        """This regularizer for volumes whose three axes are in another order, with
+        the same parameters: its filters are turned instead of the image."""
+        order = tuple(int(a) for a in order)
+        if sorted(order) != [0, 1, 2]:
+            raise ValueError(f"{order} is no order of three axes")
+        other = copy.copy(self)
+        other._order = tuple(self._order[a] for a in order)
+        other._turns = tuple(
+            t if t is None else tuple(order.index(a + 3) - 3 for a in t)
+            for t in self._turns
+        )
+        return other
 
     # --- the filters -----------------------------------------------------------------
 
@@ -143,17 +166,20 @@ class WCRR(nn.Module):
     def _weights(self) -> list[torch.Tensor]:
         """The filters, scaled so that together they do not enlarge an image."""
         weights = [f.weight for f in self.filters]
-        extent = 4 * self.reach + 1
+        extent = 4 * self._radius + 1
         cin = weights[0].shape[1]
         # A point in each channel.  The original puts all of them in one image.
         points = weights[0].new_zeros(1, cin, extent, extent, extent)
-        points[0, :, 2 * self.reach, 2 * self.reach, 2 * self.reach] = 1
+        points[0, :, 2 * self._radius, 2 * self._radius, 2 * self._radius] = 1
         answer = self._back(self._forth(points, weights), weights)
         largest = torch.fft.fftn(answer.float()).abs().max()
-        return [weights[0] / largest.sqrt(), *weights[1:]]
+        weights = [weights[0] / largest.sqrt(), *weights[1:]]
+        if self._order == (0, 1, 2):
+            return weights
+        return [w.permute(0, 1, *(a + 2 for a in self._order)) for w in weights]
 
     def _oriented(self, weights):
-        for turn in _TURNS if self.rotations else _TURNS[:1]:
+        for turn in self._turns:
             yield weights if turn is None else [w.rot90(-1, turn) for w in weights]
 
     # --- energy and gradient ----------------------------------------------------
@@ -199,7 +225,7 @@ class WCRR(nn.Module):
     def _all_at_once(self, x, beta, scale, weights, energy: bool, gradient: bool):
         """With PyTorch's own derivatives, of any order, and everything kept."""
         total, slope = 0.0, 0.0
-        turns = len(_TURNS) if self.rotations else 1
+        turns = len(self._turns)
         for w in self._oriented(weights):
             r, g = self._potential(self._forth(x, w), beta, scale, energy)
             if energy:
@@ -226,7 +252,7 @@ class WCRR(nn.Module):
         if budget is not None:
             widths = [f.in_channels for f in self.filters]
             widths += [f.out_channels for f in reversed(self.filters)]
-            turns = len(_TURNS) if self.rotations else 1
+            turns = len(self._turns)
             kept = turns * 2 * self._pad * sum(widths)
             a_plane = max(a + b for a, b in zip(widths, widths[1:], strict=False))
             a_plane += 2 * widths[0] + 1  # the image, the gradient, the energy
@@ -461,7 +487,8 @@ class _Pull(_Filters):
             self.sums = [w.new_zeros(of_weights, w.numel()) for w in weights] if self.of_weights else []  # fmt: skip # noqa: E501
             taps = torch.arange(27, dtype=torch.int32).view(3, 3, 3)
             self.turned = [
-                (taps if t is None else taps.rot90(-1, t)).contiguous() for t in _TURNS
+                (taps if t is None else taps.rot90(-1, t)).contiguous()
+                for t in self.net._turns
             ]
 
     def finish(self) -> None:
@@ -539,7 +566,7 @@ class _Pull(_Filters):
             self._run("weights3", a.data_ptr(), d.data_ptr(), shape, turned, rows.data_ptr(), len(rows))  # fmt: skip # noqa: E501
             return
         g = torch.nn.grad.conv3d_weight(a[None], total.shape, d[None], padding=(0, pad, pad))  # fmt: skip # noqa: E501
-        axes = _TURNS[turn]
+        axes = self.net._turns[turn]
         total += g if axes is None else g.rot90(1, axes)
 
     def add(self, x, cotangent, energy: float, a: int, b: int, depth: int):
