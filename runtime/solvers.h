@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "common/differences.h"
 #include "common/passes.h"
 
 namespace mrlang_solvers {
@@ -121,6 +122,7 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
 }
 
 /// One side of a solver's linear system: normal + rho sum_j terms[j] + lam.
+/// Finite differences are no term: the solver's own passes take them.
 struct System {
   const Program *normal;
   const Program *terms; // G_j^H G_j, of the priors that have a transform
@@ -129,10 +131,11 @@ struct System {
   int32_t t; // the buffer for a term's image
   int32_t z; // with a preconditioner, the buffer for its image of the residual
   const Program *inverse; // the preconditioner, near K^-1, or null
+  const Grid *grid;       // the differences G of terms rho G^H G, or null
 };
 
-/// q = K p but for the last term and for lam: the pass that follows adds
-/// `factor` times the buffer `rest` (or nothing, for a negative one).
+/// q = K p but for the last term, the differences and lam: the pass that
+/// follows adds them, the term from the buffer `rest` (negative: there is none).
 template <class V>
 int apply(V &v, const System &K, int32_t p, int32_t q, int64_t n, int32_t &rest) {
   rest = -1;
@@ -146,6 +149,20 @@ int apply(V &v, const System &K, int32_t p, int32_t q, int64_t n, int32_t &rest)
       v.combine(true, K.rho, buffers[K.t], buffers[q], n);
     else
       rest = K.t;
+  }
+  return 0;
+}
+
+/// y += f sum_j terms[j] x
+template <class V>
+int add_terms(V &v, const System &K, int32_t x, int32_t y, double f, int64_t n) {
+  void **buffers = K.normal->buffers;
+  if (K.grid)
+    Differences<V>{v, *K.grid, n}.add(buffers[x], buffers[y], f);
+  for (int64_t j = 0; j < K.count; ++j) {
+    if (int bad = apply(v, K.terms[j], x, K.t))
+      return bad;
+    v.combine(true, f, buffers[K.t], buffers[y], n);
   }
   return 0;
 }
@@ -170,12 +187,17 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   int32_t rest;
   auto other = [&] { return rest < 0 ? nullptr : buffers[rest]; };
+  const bool differences = K.grid && K.rho != 0;
   if (started && started != READY) {
     if (started == APART)
       v.combine(false, 1.0, x, p, n); // p is free until the first direction
-    if (apply(v, K, started == APART ? CG_P : CG_X, CG_Q, n, rest))
+    const int32_t from = started == APART ? CG_P : CG_X;
+    if (apply(v, K, from, CG_Q, n, rest))
       return -1;
-    v.residual(x, r, q, other(), K.rho, K.lam, n); // size = |r|^2;  r -= K x
+    if (differences) // size = |r|^2;  r -= K x
+      Differences<V>{v, *K.grid, n}.residual(buffers[from], r, q, other(), K.rho, K.lam);
+    else
+      v.residual(x, r, q, other(), K.rho, K.lam, n);
   }
   const bool plain = K.inverse == nullptr;
   void *z = plain ? r : buffers[K.z];
@@ -188,14 +210,16 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   }
   for (int64_t i = 0; i < iters; ++i) {
     // q = K p;  pq = <p, q>: in the operator's own last store where it can.
-    Ends *const ends = K.count ? nullptr : K.normal->ends;
+    Ends *const ends = K.count || differences ? nullptr : K.normal->ends;
     if (ends) {
       *ends = {p, nullptr, K.lam, n, 0, 0};
       v.asked(*ends, n);
     }
     if (apply(v, K, CG_P, CG_Q, n, rest))
       return -1;
-    if (!ends || !ends->done)
+    if (differences)
+      Differences<V>{v, *K.grid, n}.curvature(p, q, other(), K.rho, K.lam);
+    else if (!ends || !ends->done)
       v.curvature(p, q, other(), K.rho, K.lam, n);
     if (ends)
       ends->parts = nullptr; // asked for this product alone
@@ -376,7 +400,8 @@ struct Fista {
 /// the start, and the first momentum has the weight zero.
 template <class V> int64_t fista(V &v, Fista &f) {
   void **buffers = f.normal->buffers;
-  void *g = buffers[FISTA_G], *b = buffers[FISTA_B];
+  // The gradient's memory is free from the step on, for the prox.
+  void *b = buffers[FISTA_B];
   int32_t x = FISTA_X, z = FISTA_Z;
   auto longer = [&](double t) { return (f.p + std::sqrt(f.q + f.r * t * t)) / 2.0; };
   f.result = x;
@@ -392,7 +417,7 @@ template <class V> int64_t fista(V &v, Fista &f) {
     if (apply(v, *f.normal, z, FISTA_G))
       return -1;
     if (f.tol > 0 && i % f.check == 0) {
-      v.distance(g, b, S0, f.n);
+      v.distance(buffers[FISTA_G], b, S0, f.n);
       double s[2];
       v.read(S0, 2, s);
       if (s[0] < f.tol * f.tol * s[1]) {
@@ -403,7 +428,10 @@ template <class V> int64_t fista(V &v, Fista &f) {
     // Nothing until the next product but passes, unless the prior is the
     // host's: a backend may run them together.
     v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
-    v.descend(buffers[z], g, b, f.steps[i], f.n); // z -= step (g - b)
+    v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n); // z -= step (g - b)
+    // The wavelet's coefficients may take the gradient's memory.
+    if (f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G])
+      v.flush();
     // The prox that follows belongs to the next iteration, if there is one.
     const double shrink = f.shrinks[i + 1 < f.iters ? i + 1 : i];
     if (prox(v, buffers, *f.prior, 0, z, shrink, i + 1, f.hooks))
@@ -428,14 +456,35 @@ template <class V> int64_t fista(V &v, Fista &f) {
 // --- ADMM -------------------------------------------------------------------------
 
 /// One prior g(G x): its transform (null for the identity), its proximal step,
-/// and the buffers of the split and of the scaled dual.
+/// and the buffers of the split z and of the scaled dual u.
+///
+/// BART holds both.  Where the proximal step takes few operations an entry,
+/// one array does: w = z + u, what the step was applied to, from which z =
+/// prox(w) and u = w - z are formed where they are read.  Every step of ADMM
+/// is then of_g g + of_z z + of_w w, and u is -1 here.  With a transform that
+/// is for finite differences alone (`grid`), and neither G x nor G^H z has an
+/// array.
 struct Split {
-  const Program *forward, *adjoint;
+  const Program *forward, *adjoint; // null with a grid too
   Prox *prox;
   int64_t size;
-  int32_t z, u, v; // v: room for G x, or -1
+  int32_t z, u, v; // z: or w;  v: room for G x, or -1
   int32_t behind;  // z holds z - u, which the next right-hand side needs
+  const Grid *grid;
+  int32_t kept, padding; // with a grid: room for a real number an entry of c,
+  int64_t each;          // where z = (1 - c) w: see Diverge
 };
+
+/// out = of_g g + of_z z + of_w w, for z = prox(w)
+template <class V>
+void blend(V &v, const Prox &g, double t, const Blend &b) {
+  if (g.kind == PROX_CLAMP)
+    v.run(Blended<true>{b, 0}, g.size, {}, {}, false);
+  else if (g.kind == PROX_SCALE || t <= 0)
+    v.run(Blended<false>{b, real(g.kind == PROX_SCALE ? 1 / (1 + t) : 1)}, g.size, {}, {}, false);
+  else
+    v.shrunk(b.w, t, g.layout, Shrunk{b});
+}
 
 struct Admm {
   System system; // its rho and lam are set here
@@ -461,16 +510,61 @@ struct Admm {
 template <class V> int64_t admm(V &v, Admm &f) {
   void **buffers = f.system.normal->buffers;
   void *x = buffers[CG_X], *r = buffers[CG_R];
-  void *b = buffers[f.b], *image = f.t < 0 ? nullptr : buffers[f.t];
+  void *b = buffers[f.b];
+  // Not kept: a prior that is called back may move it.
+  auto image = [&] { return buffers[f.t]; };
   double rho = f.rhos[0], tau = 2.0, tuned = -1.0;
   int64_t identities = 0, splits = 0;
   bool started = f.started;
   f.cg_done = 0;
+
+  // The steps of a split with one array.
+  auto single = [&](Split &s, void *g, double of_g, double of_z, double of_w, void *out) {
+    blend(v, *s.prox, s.prox->weight / rho,
+          Blend{static_cast<cx *>(buffers[s.z]), static_cast<cx *>(g), static_cast<cx *>(out),
+                real(of_g), real(of_z), real(of_w)});
+  };
+  const Split *known = nullptr;    // whose c is there already
+  auto shrinkage = [&](Split &s) { // c for w as it is
+    auto *c = static_cast<real *>(buffers[s.kept]);
+    if (known == &s)
+      return c;
+    known = &s;
+    const double t = s.prox->weight / rho;
+    if (t > 0)
+      v.shrunk(static_cast<cx *>(buffers[s.z]), t, s.prox->layout, Keep{c, s.each ? 0 : f.n});
+    else
+      v.zero(c, (f.n + 1) / 2 * (s.each ? s.grid->rank : 1));
+    return c;
+  };
+  // out = base + factor G^H (z - u)
+  auto diverge = [&](Split &s, void *base, double factor, void *out) {
+    if (s.grid)
+      Differences<V>{v, *s.grid, f.n}.diverge(buffers[s.z], shrinkage(s), s.each, base, factor,
+                                              out);
+    else
+      single(s, base, 1.0, 2 * factor, -factor, out);
+  };
+  // w += a (G x - z)
+  auto advance = [&](Split &s, double a) {
+    if (s.grid)
+      Differences<V>{v, *s.grid, f.n}.advance(x, shrinkage(s), s.each, buffers[s.z], a);
+    else
+      single(s, x, a, -a, 1.0, buffers[s.z]);
+    known = nullptr;
+  };
+
   for (int64_t j = 0; j < f.count; ++j) {
     Split &s = f.splits[j];
-    void *z = buffers[s.z], *u = buffers[s.u];
-    identities += s.forward == nullptr;
+    identities += s.forward == nullptr && s.grid == nullptr;
     splits += s.size;
+    if (s.u < 0) { // w = G x
+      v.combine(false, f.started && !s.grid ? 1.0 : 0.0, x, buffers[s.z], s.size);
+      if (f.started && s.grid)
+        advance(s, 1.0);
+      continue;
+    }
+    void *z = buffers[s.z], *u = buffers[s.u];
     if (f.started) { // do_warmstart: v = G x;  z = prox(v);  u = v - z
       if (s.forward) {
         if (apply(v, *s.forward, CG_X, s.u))
@@ -499,14 +593,19 @@ template <class V> int64_t admm(V &v, Admm &f) {
       if (apply(v, *s.adjoint, from, at))
         return 1;
       if (j)
-        v.combine(true, 1.0, image, buffers[to], f.n);
+        v.combine(true, 1.0, image(), buffers[to], f.n);
     }
     return 0;
   };
-  // The scaled duals carry 1 / rho.
+  // The scaled duals carry 1 / rho, which is still the old one here.
   auto rescale = [&](double factor) {
+    known = nullptr;
     for (int64_t j = 0; j < f.count; ++j) {
       Split &s = f.splits[j];
+      if (s.u < 0) {
+        single(s, nullptr, 0, 1 - factor, factor, buffers[s.z]);
+        continue;
+      }
       void *z = buffers[s.z], *u = buffers[s.u];
       if (s.behind)
         v.combine(true, 1.0, u, z, s.size);
@@ -534,25 +633,24 @@ template <class V> int64_t admm(V &v, Admm &f) {
     }
     for (int64_t j = 0; j < f.count; ++j) {
       Split &s = f.splits[j];
+      if (s.u < 0) {
+        diverge(s, r, factor, r);
+        continue;
+      }
       if (!s.forward) {
         v.gap(r, buffers[s.z], buffers[s.u], factor, r, f.n);
         continue;
       }
       if (apply(v, *s.adjoint, s.z, f.t)) // z holds the difference
         return 1;
-      v.gap(r, image, nullptr, factor, r, f.n);
+      v.gap(r, image(), nullptr, factor, r, f.n);
     }
     return 0;
   };
   auto shift = [&](double factor) { // r += factor K x
     if (identities)
       v.combine(true, factor * double(identities), x, r, f.n);
-    for (int64_t j = 0; j < f.system.count; ++j) {
-      if (apply(v, f.system.terms[j], CG_X, f.t))
-        return 1;
-      v.combine(true, factor, image, r, f.n);
-    }
-    return 0;
+    return add_terms(v, f.system, CG_X, CG_R, factor, f.n);
   };
 
   int64_t i = 0;
@@ -575,13 +673,15 @@ template <class V> int64_t admm(V &v, Admm &f) {
       void *base = from;
       for (int64_t j = 0; j < f.count; ++j) {
         Split &s = f.splits[j];
-        if (s.forward) {
+        if (s.u < 0) {
+          diverge(s, base, rho, rhs);
+        } else if (s.forward) {
           if (!s.behind)
             v.combine(true, -1.0, buffers[s.u], buffers[s.z], s.size);
           s.behind = true;
           if (apply(v, *s.adjoint, s.z, f.t))
             return -1;
-          v.gap(base, image, nullptr, rho, rhs, f.n);
+          v.gap(base, image(), nullptr, rho, rhs, f.n);
         } else {
           v.gap(base, buffers[s.z], buffers[s.u], rho, rhs, f.n);
         }
@@ -598,6 +698,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
       tuned = rho;
     }
     const int start = held != 0 ? READY : started && f.apart ? APART : started;
+    known = nullptr; // its memory is the linear solve's again
     const int64_t did = cg(v, f.system, f.n, start, f.cg_tol, f.cg_iters, 1);
     if (did < 0)
       return -1;
@@ -623,6 +724,11 @@ template <class V> int64_t admm(V &v, Admm &f) {
     const double a = f.alpha;
     for (int64_t j = 0; j < f.count; ++j) {
       Split &s = f.splits[j];
+      if (s.u < 0) { // u + the relaxed G x
+        advance(s, a);
+        continue;
+      }
+      known = nullptr;
       void *z = buffers[s.z], *u = buffers[s.u], *gx = x;
       const double t = s.prox->weight / rho;
       const bool soft = s.prox->kind == PROX_SOFT && t > 0;
@@ -697,10 +803,14 @@ template <class V> int64_t admm(V &v, Admm &f) {
     if (f.hogwild && ((i + 2) & (i + 1)) == 0) // after 1, 3, 7, ... iterations
       factor = 2.0;
     if (factor != 1.0 && i + 1 < f.iters) {
-      rho *= factor;
       rescale(1.0 / factor);
+      rho *= factor;
     }
   }
+  if (!f.image_only) // the duals are asked for
+    for (int64_t j = 0; j < f.count; ++j)
+      if (f.splits[j].u < 0)
+        single(f.splits[j], nullptr, 0, -1, 1, buffers[f.splits[j].z]);
   f.rho = rho;
   return i;
 }

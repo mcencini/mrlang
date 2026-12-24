@@ -126,6 +126,33 @@ __global__ void k_shrink_split(W w, cx *z, cx *u, real k, real t, Layout l) {
   }
 }
 
+/// See Cpu::shrunk.
+template <class F> __global__ void k_shrunk(F f, const cx *w, real t, Layout l) {
+  const int64_t n = l.kept[0] * l.kept[1];
+  EACH(i, n) {
+    const int64_t at = place(l, i);
+    real m = 0;
+    JOINT(o, l) m += square<real>(w[at + o]);
+    const real c = t / fmax(sqrt(m), t);
+    JOINT(o, l) f(at + o, c);
+  }
+}
+
+/// A pass of common/differences.h, over fewer than 2^32 entries.
+template <class P> __global__ void k_near(P pass, Grid grid, int64_t n, double *parts) {
+  __shared__ double shared[P::Out > 0 ? WIDTH : 1];
+  double s[P::Out + 1] = {};
+  EACH(i, n) {
+    Near<P::Rank> beside;
+    for (int k = 0; k < P::Rank; ++k)
+      beside.set(k, uint32_t(i) / uint32_t(grid.stride[k]) % uint32_t(grid.size[k]), grid.size[k],
+                 grid.stride[k]);
+    pass(i, beside, s);
+  }
+  if (P::Out)
+    keep(parts, shared, s[0]);
+}
+
 /// See Cpu::tangent.  `parts`: the scalar's, or null.
 __global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, double *parts) {
   __shared__ double shared[WIDTH];
@@ -236,6 +263,12 @@ struct Cuda : Passes<Cuda> {
   template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
     k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, c(z), c(u), real(1),
                                                                         real(t), l);
+  }
+  template <class F> void shrunk(const cx *w, double t, const Layout &l, F f) {
+    k_shrunk<F><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+  }
+  template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
+    k_near<P><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, P::Out ? at(slot) : nullptr);
   }
   void tangent(void *z, void *point, double t, double lift, const Layout &l, int slot) {
     if (slot >= 0) // a sum over another size may have filled more parts

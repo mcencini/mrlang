@@ -785,8 +785,8 @@ def test_admm_with_arrays_in_host_memory(device, name, warm):
     priors, x0 = SPLITS[name](), b.flip(0) if warm else None
     G = [p.transform(b.shape) for p in priors]
     balance = _solvers._Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
-    order, _ = _native.movable(priors, G, balance, x0, None)
-    assert len(order) == (4 if name != "two" else 4 - warm)
+    order, _ = _native.movable(priors, G, balance, x0, None, b)
+    assert len(order) == (3 if name == "l1" else 4)
     seen = []
 
     def run(apart):
@@ -836,7 +836,8 @@ def test_admm_from_host_memory(name):
                 assert rel(x, mr.admm(A.N, b, prior, **how).cpu()) < 1e-6
                 assert set(places) == {"cpu" if from_host else "cuda"}
                 image = b.numel() * b.element_size()
-                assert whole - max(taken) >= (5 + from_host) * image
+                # The rest was lent to it in the first run already.
+                assert whole - max(taken) >= (3 + from_host) * image
     if name == "in place":  # autograd takes no such step
         return
     grads = []

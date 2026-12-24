@@ -397,6 +397,61 @@ struct Cpu : Passes<Cpu> {
       slots[slot] = total;
   }
 
+  /// f(entry, c) for the shrinkage (1 - c) w of w by t.
+  template <class F> void shrunk(const cx *w, double t, const Layout &l, F f) {
+    const real tf = static_cast<real>(t);
+    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
+      real m[RUN] = {};
+      joint(l, [&](int64_t o) {
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i)
+          m[i] += square<real>(w[at + o + i * stride]);
+      });
+      kept(m, tf, count);
+      joint(l, [&](int64_t o) {
+        const F mine = f;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i)
+          mine(at + o + i * stride, m[i]);
+      });
+    });
+  }
+
+  /// The entries from `lo` to `hi` of a pass of common/differences.h, on the
+  /// calling thread; returns their sum.  Along a row of the innermost
+  /// differentiated axis the neighbours stay at the same distance, but for the
+  /// first and the last entry of that axis.
+  template <class P> static double stretch(const P &pass, const Grid &grid, int64_t lo, int64_t hi) {
+    constexpr int D = P::Rank;
+    const int64_t inner = grid.stride[D - 1], last = grid.size[D - 1], row = inner * last;
+    double total = 0;
+    for (int64_t i = lo, end; i < hi; i = end) {
+      const int64_t place = i % row, at = place / inner;
+      const bool edge = at == 0 || at == last - 1;
+      end = std::min(hi, i - place + (edge ? at + 1 : last - 1) * inner);
+      Near<D> beside;
+      for (int k = 0; k < D; ++k)
+        beside.set(k, i / grid.stride[k] % grid.size[k], grid.size[k], grid.stride[k]);
+      const P mine = pass;
+      real s[P::Out + 1] = {};
+#pragma omp simd reduction(+ : s)
+      for (int64_t j = i; j < end; ++j)
+        mine(j, beside, s);
+      total += s[0];
+    }
+    return total;
+  }
+
+  template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
+    const int64_t parts = (n + PART - 1) / PART;
+    double total = 0;
+#pragma omp parallel for num_threads(threads) schedule(static) reduction(+ : total) if (parts > 1)
+    for (int64_t part = 0; part < parts; ++part)
+      total += stretch(pass, grid, part * PART, std::min(n, (part + 1) * PART));
+    if (P::Out)
+      slots[slot] = total;
+  }
+
   // --- the rest -------------------------------------------------------------------------
 
   int low_rank(void *f, void *z, int rank, const int64_t *table, int block, double t,
