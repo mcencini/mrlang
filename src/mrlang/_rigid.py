@@ -34,6 +34,9 @@ SPLIT_STEPS, SPLIT_TOLERANCE = 50, 1e-13
 #: A pass that moves no voxel by more than this is left out.
 STILL = 1e-9
 
+#: Residues and pieces of a folded line together, at most: runtime/cuda/rigid.cu.
+MOST_FOLDED = 36
+
 FORWARD, ADJOINT, TANGENT, GRADIENT = range(4)
 READ, SPREAD, NORMAL = range(3)
 
@@ -186,6 +189,7 @@ class _Move(ctypes.Structure):
         *[(n, _PTR) for n in ("basis", "phase", "passes", "rates", "gradient")],
         *[(n, _INT) for n in ("count", "K", "nz", "ny", "nx", "what")],
         ("fft", _PTR),
+        ("room", _PTR),
     ]
 
 
@@ -202,9 +206,9 @@ class _Read(ctypes.Structure):
         ("across", _Table),
         ("kind", _PTR),
         ("along", _Table),
-        *[(n, _PTR) for n in ("group", "member")],
+        *[(n, _PTR) for n in ("group", "member", "place", "first", "line", "room")],
         *[(n, _INT) for n in ("coils", "nz", "ny", "nx", "count", "rows")],
-        *[(n, _INT) for n in ("residues", "g", "groups", "way")],
+        *[(n, _INT) for n in ("residues", "g", "groups", "way", "space")],
     ]
 
 
@@ -212,23 +216,42 @@ def _at(t):
     return None if t is None else t.data_ptr()
 
 
-def _call(device: torch.device, move=None, read=None) -> None:
+def _entry(device: torch.device):
+    """The module's entry for a device, the transform it calls, and whether it
+    works as on a card: with room of its caller's."""
     from ._runtime import card_hint, rigid_library, runtime
 
-    kind, last = device.type, ()
+    kind = device.type
     lib = rigid_library(kind)
     if lib is None:
         raise RuntimeError(
             f"the mrlang module for rigid motion on {kind} is missing{card_hint(kind)} "
             "(in a source checkout, run tools/build_modules.py --only rigid)"
         )
-    if kind == "cuda":
-        last = (ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream),)
-    elif move is not None:
-        fft = runtime("cpu").mrlang_cpu_fft_strided_f32
-        move.fft = ctypes.cast(fft, ctypes.c_void_p).value
-    given = (None if s is None else ctypes.byref(s) for s in (move, read))
-    if getattr(lib, f"mrlang_{kind}_rigid")(*given, *last):
+    if kind == "cpu":
+        return lib.mrlang_cpu_rigid, runtime("cpu").mrlang_cpu_fft_strided_f32, False
+    card = runtime("cuda")
+
+    def run(*given):
+        error = lib.mrlang_cuda_rigid(*given)
+        said = card.mrlang_cuda_last_error().decode()
+        if said:
+            raise RuntimeError(f"mrlang CUDA kernel failed: {said}")
+        return error
+
+    return run, card.mrlang_cuda_fft_c2c_f32, True
+
+
+def _call(device: torch.device, move=None, read=None, room: int = 0) -> None:
+    """``room``: how many complex numbers a card's kernels work in."""
+    run, fft, on_card = _entry(device)
+    given = read if move is None else move
+    if on_card and room:
+        held = torch.empty(room, dtype=torch.complex64, device=device)
+        given.room = held.data_ptr()
+    if move is not None:
+        move.fft = ctypes.cast(fft, _PTR).value
+    if run(*(None if v is None else ctypes.byref(v) for v in (move, read))):
         raise RuntimeError("the card refused a pass of a rigid motion")
 
 
@@ -267,7 +290,8 @@ def _move(
         None if gradient is None else ctypes.addressof(gradient),
         *(len(kept), 1 if basis is None else basis.numel(), nz, ny, nx, what),
     )
-    _call(work[0].device, move=problem)
+    room = 0 if gradient is None else 2 * len(gradient)  # doubles, and some more
+    _call(work[0].device, move=problem, room=room)
     if gradient is None:
         return None
     return [list(gradient[3 * i : 3 * i + 3]) for i in range(len(kept))]
@@ -401,10 +425,13 @@ def _phases(k: torch.Tensor, r: torch.Tensor, n: int) -> torch.Tensor:
 def _folding(rows: torch.Tensor, n: int) -> int:
     """How many pieces to fold a line of ``n`` into before the transform onto
     ``rows``: every residue that occurs costs a sum over the line, and every row
-    one over a piece."""
+    one over a piece.  Pieces and residues have to fit a card's shared memory."""
 
     def cost(g):
-        return len(torch.unique(rows % g)) * n + len(rows) * (n // g)
+        residues = len(torch.unique(rows % g))
+        if g > 1 and residues + g > MOST_FOLDED:
+            return math.inf
+        return residues * n + len(rows) * (n // g)
 
     return min((g for g in range(1, n + 1) if n % g == 0), key=cost)
 
@@ -471,15 +498,19 @@ def _shot_tables(lines, across, ny, weights) -> dict:
     along = torch.stack(matrices) if matrices else across.new_zeros((1, nz, nz))
     along[along.abs() <= 1e-9 * along.abs().max()] = 0
     group, member = _coupled(along)
-    first = torch.arange(ny // g) - ny // 2
+    by_row = torch.argsort(row, stable=True)
+    first = torch.zeros(len(k) + 1, dtype=torch.int64)
+    first[1:] = torch.bincount(row, minlength=len(k)).cumsum(0)
+    near = torch.arange(ny // g) - ny // 2
     return {
         "fold": _phases(residues, pieces, g).to(torch.complex64),
-        "small": (_phases(k, first, ny) / math.sqrt(ny)).to(torch.complex64),
+        "small": (_phases(k, near, ny) / math.sqrt(ny)).to(torch.complex64),
         **{
             name: v.to(torch.int32)
             for name, v in (
                 *(("residue", residue), ("row", row), ("partition", partition)),
-                ("kind", torch.tensor(kind)),
+                *(("kind", torch.tensor(kind)), ("first", first), ("line", by_row)),
+                ("place", torch.argsort(member)),
             )
         },
         "along": _sparse(along.reshape(-1, nz)),
@@ -562,6 +593,17 @@ class _ShotLines(LinearOperator):
             passes, self.grid, what, work, basis=basis, phase=self.phase, **more
         )
 
+    def _room(self, t: dict, way: int) -> int:
+        """What a card's kernels hold between them: half a volume, or what one
+        coil takes at least."""
+        nz, ny, nx = self.grid
+        if way == NORMAL:
+            sets = t["group"][1:] - t["group"][:-1]
+            least = int(sets.max()) * (ny + t["residue"].numel()) * nx
+        else:
+            least = nz * t["residue"].numel() * nx
+        return max(least, nz * ny * nx // 2)
+
     def _through(self, s: int, way: int, image, lines=None) -> None:
         """The coils and the transform onto the lines of shot ``s``, or back."""
         t = self.shots[s]
@@ -587,11 +629,13 @@ class _ShotLines(LinearOperator):
             _Table(*map(_at, self.across)),
             _at(t["kind"]),
             _Table(_at(start), _at(column), _at(value)),
-            *(_at(t[k]) for k in ("group", "member")),
+            *(_at(t[k]) for k in ("group", "member", "place", "first", "line")),
+            None,
             *(coils, nz, ny, nx, t["row"].numel(), len(t["residue"])),
-            *(len(t["fold"]), t["g"], len(t["group"]) - 1, way),
+            *(len(t["fold"]), t["g"], len(t["group"]) - 1, way, 0),
         )
-        _call(image.device, read=problem)
+        problem.space = room = self._room(t, way)
+        _call(image.device, read=problem, room=room)
         if way == READ:
             if w is not None:
                 packed.mul_(w)
@@ -855,7 +899,11 @@ class ShotSense:
                 k: (
                     tuple(t.to(device) for t in v)
                     if isinstance(v, tuple)
-                    else v.to(device) if isinstance(v, torch.Tensor) else v
+                    else (
+                        v.to(device)
+                        if isinstance(v, torch.Tensor) and k != "group"
+                        else v
+                    )
                 )
                 for k, v in _shot_tables(p, across, ny, w).items()
             }

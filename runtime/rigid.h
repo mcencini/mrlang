@@ -59,7 +59,9 @@ struct Move {
   const Pass *rates;  // TANGENT
   double *gradient;   // GRADIENT: (count, 3), lo, hi, moved; added to
   int64_t count, K, nz, ny, nx, what;
-  void *fft; // the host's transform: mrlang_cpu_fft_strided_f32
+  void *fft; // the runtime's transform: mrlang_cpu_fft_strided_f32, or
+             // mrlang_cuda_fft_c2c_f32
+  cx *room;  // on the card, for GRADIENT: 3 count doubles
 };
 
 /// Rows of a sparse matrix: entries start[i] .. start[i + 1] of column and value.
@@ -85,8 +87,12 @@ struct Read {
   Table across;            // onto a line, from the partitions
   const int32_t *kind;     // (rows): the normal of a row along z, in `along`
   Table along;             // (kinds x nz)
-  const int32_t *group, *member; // partitions that the normal couples
-  int64_t coils, nz, ny, nx, count, rows, residues, g, groups, way;
+  const int32_t *group; // partitions that the normal couples: set q is
+  const int32_t *member; // member[group[q]] .. [group[q + 1]]; `group` is on the host
+  const int32_t *place;  // (nz): where a partition is in `member`
+  const int32_t *first, *line; // the lines that read a row, for the card
+  cx *room;                    // on the card: `space` numbers to work in
+  int64_t coils, nz, ny, nx, count, rows, residues, g, groups, way, space;
 };
 
 } // namespace mrlang_rigid
