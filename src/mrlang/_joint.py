@@ -277,7 +277,8 @@ class FrameByFrame:
     #: Where the derivative, the coil maps, the encodings and the adjoints of
     #: all images are one line kernel (``Joint``).  4 CPU cores, 3 coils: 200
     #: images of 192 x 192 138 ms against 300 apart, 51 of 386 x 384 246
-    #: against 260, at the same memory.  Not yet measured on a card.
+    #: against 260, at the same memory.  On a card (A40, the same two series)
+    #: 40.1 ms against 21.4 apart and 40.4 against 30.2, for 82 and 61 MiB less.
     FUSED = ("cpu",)
 
     def __init__(self, G: JointCoils, E: _Block, y: torch.Tensor) -> None:
