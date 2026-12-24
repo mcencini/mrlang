@@ -66,6 +66,20 @@ class _Problem(ctypes.Structure):
     ]
 
 
+def _checked_places(place: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
+    """Places given flat, in 32 bits where that is enough."""
+    if place.is_floating_point() or place.is_complex():
+        raise ValueError("places are integer indices on the grid")
+    if frames is not None and (place.dim() < 2 or place.shape[0] != frames):
+        raise ValueError(f"places over {tuple(place.shape)}, and a basis of {frames}")
+    if place.numel():
+        low, high = torch.aminmax(place)
+        if int(low) < -1 or int(high) >= math.prod(spatial):
+            raise ValueError(f"a place lies outside the grid {spatial}")
+    small = max(math.prod(spatial), place.numel()) < 2**31
+    return place.to(torch.int32 if small else torch.int64)
+
+
 def _launch(lib, x, out, place, w, B, reached, start, entries, **sizes) -> None:
     """One gather or scatter of runtime/sampled.h, on the device of ``x``."""
     at = lambda t: None if t is None else t.data_ptr()  # noqa: E731
@@ -109,6 +123,10 @@ class Sampled(LinearOperator):
         Applied to the samples, conjugated on the adjoint.
     basis : tensor ``(coefficients, frames)``, optional
         Frame ``t`` reads ``sum_a basis[a, t] x[a]``.
+    flat : bool
+        ``positions`` are single numbers ``([frames,] *samples)``: places in
+        the grid ravelled with its last axis fastest, -1 for padding.  In 32
+        bits they are used as they lie, without a copy.
 
     ``N`` is a function on the grid, summed from the samples once: the number
     of samples at each place (their weights squared), or with a basis the
@@ -128,9 +146,13 @@ class Sampled(LinearOperator):
         weights: torch.Tensor | None = None,
         basis: torch.Tensor | None = None,
         storage: torch.dtype | None = None,
+        *,
+        flat: bool = False,
     ) -> None:
         shape = tuple(int(n) for n in shape)
-        d = int(torch.as_tensor(positions).shape[-1])
+        if flat and ndim is None:
+            raise ValueError("flat places need ndim, the number of spatial axes")
+        d = int(ndim) if flat else int(torch.as_tensor(positions).shape[-1])
         ndim = d if ndim is None else int(ndim)
         if basis is not None and basis.dim() != 2:
             raise ValueError(
@@ -141,8 +163,9 @@ class Sampled(LinearOperator):
             raise ValueError(f"{shape} has no room for {ndim} spatial axes")
         self.spatial = shape[len(shape) - ndim :]
         frames = None if basis is None else int(basis.shape[1])
-        positions = _checked(positions, frames, self.spatial)
-        self._entries = tuple(positions.shape[:-1])  # ([frames,] shots)
+        check = _checked_places if flat else _checked
+        positions = check(positions, frames, self.spatial)
+        self._entries = tuple(positions.shape if flat else positions.shape[:-1])
         self._made = positions.device  # where the normal's function is made
         if basis is not None and shape[lead] != basis.shape[0]:
             raise ValueError(
@@ -166,11 +189,14 @@ class Sampled(LinearOperator):
         # positions are, in 32 bits; the positions are not kept beside it.
         places, count = math.prod(self.spatial[:d]), math.prod(self._entries)
         kind = torch.int32 if max(places, count) < 2**31 else torch.int64
-        place = torch.zeros(self._entries, dtype=kind, device=positions.device)
-        for a in range(d):
-            place.mul_(self.spatial[a]).add_(positions[..., a])
-        place.masked_fill_(positions[..., 0] < 0, -1)
-        place = place.reshape(-1)
+        if flat:
+            place = positions
+        else:
+            place = torch.zeros(self._entries, dtype=kind, device=positions.device)
+            for a in range(d):
+                place.mul_(self.spatial[a]).add_(positions[..., a])
+            place.masked_fill_(positions[..., 0] < 0, -1)
+        place = place.contiguous().reshape(-1)
         order = torch.argsort(place, stable=True)
         padding = int((place < 0).sum())  # sorted to the front
         order = order[padding:].to(kind, copy=True)
