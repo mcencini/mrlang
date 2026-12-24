@@ -68,9 +68,10 @@ def prepare() -> None:
 def run_bart(device: str) -> None:
     train = f"IR-BSSFP,TR={TR},TE={TE},FA={FLIP},Trf={RF},BWTP=4,pinv,ipl=0,"
     train += f"ppl={TE},sl-grad={GRADIENT},isp={SPOILER},av-spokes=1,"
-    train += f"slice-thickness={THICKNESS},Nspins={SPINS}"
+    train += f"slice-thickness={THICKNESS},nom-slice-thickness={NOMINAL},"
+    train += f"Nspins={SPINS}"
     options = ["--bloch", "--sim", "STM", "--img_dims", f"{SIDE}:{SIDE}:1"]
-    options += ["--seq", train, "--nom-slice-thickness", NOMINAL]
+    options += ["--seq", train]
     options += ["--other", f"pinit=1:1:1:0,pscale=1:1:{T2_SCALE:g}:0"]
     options += "--scale_data=5000. --scale_psf=1000. --normalize_scaling".split()
     options += "-i15 -C250 -s0.95 -B0.001 -d4 -o1 -R3 -j0.0005 -N".split()

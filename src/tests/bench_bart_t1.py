@@ -178,10 +178,13 @@ def compare(size: int) -> None:
     Mss, M0, R1s = read("bart_maps").squeeze()
     theirs = t1(R1s, Mss, M0)[97:289, 96:288]
     ours = t1(*torch.load(f"mrlang_{size}.pt")[:3])[97:289, 96:288]
-    both = (theirs > 0) & (ours > 0)
-    print(f"voxels with a T1: BART {int((theirs > 0).sum())}, ", end="")
-    print(f"mrlang {int((ours > 0).sum())}, both {int(both.sum())}")
+    if float(theirs.std()) < 1e-3:
+        raise SystemExit("BART's map is flat: the data were not scaled")
+    down, right = torch.meshgrid(*[torch.arange(192.0)] * 2, indexing="ij")
+    brain = ((down - 95) / 62) ** 2 + ((right - 97) / 78) ** 2 < 1
+    both = brain & (theirs > 0) & (ours > 0)
     a, b = ours[both], theirs[both]
+    print(f"{len(a)} voxels of the brain, ", end="")
     print(
         f"median T1: BART {float(b.median()):.3f} s, mrlang {float(a.median()):.3f} s"
     )
