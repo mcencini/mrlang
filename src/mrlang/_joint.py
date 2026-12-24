@@ -1,9 +1,11 @@
 """Coil maps estimated together with an image or a signal model, and the
 Look-Locker model: BART's ``moba`` and ``nlinv``.
 
-The unknowns are one complex tensor, ``(maps + coils, *spatial)``: the
-parameter maps of the signal model, then every coil's map as coefficients in
-k-space, where a weight that grows with the frequency keeps it smooth::
+The unknowns are one complex tensor: the parameter maps of the signal model,
+``(maps, *spatial)``, and after them every coil's map as a small block of
+coefficients in k-space, where a weight that grows with the frequency keeps it
+smooth.  The blocks of all coils lie one after the other in as few further
+images as hold them, the ``pages`` (one, mostly)::
 
     M = mr.LookLocker(times, (ny, nx), basis=basis)
     F = E @ mr.JointCoils(M, coils)             # E: an encoding of coil images
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import types
 from collections.abc import Sequence
 
 import torch
@@ -127,35 +130,43 @@ class LookLocker(NonlinearOperator):
 def SmoothMaps(  # noqa: N802
     coils: int,
     spatial: Sequence[int],
-    a: float = 880.0,
+    a: float | Sequence[float] = 880.0,
     b: float = 32.0,
     oversampling: float = 2.0,
     device: torch.device | str = "cpu",
 ) -> LinearOperator:
-    """Coil maps ``(coils, *spatial)`` from as many weighted coefficients in
-    k-space: ``W^-1`` with ``W = (1 + a |k|^2)^(b/2)``, ``|k|`` one at the
-    width of k-space, then an inverse FFT on a grid ``oversampling`` times as
-    wide.  The size of the coefficients is then a Sobolev norm of the maps.
-    (BART ``src/noir/utils.c``, ``linop_noir_weights_create``.)"""
+    """Coil maps ``(coils, *spatial)`` from a small block of weighted
+    coefficients in k-space, ``(coils, *block)``: ``W^-1`` with
+    ``W = (1 + a |k|^2)^(b/2)``, ``|k|`` one at the width of k-space, then an
+    inverse FFT on a grid ``oversampling`` times as wide.  The size of the
+    coefficients is then a Sobolev norm of the maps.  ``a`` may be one number
+    an axis.  (BART ``src/noir/utils.c``, ``linop_noir_weights_create``.)
+
+    The block holds the frequencies whose weight is above 1e-8 of the largest
+    (BART's ``nlinv --ksens-dims``, found here from ``a`` and ``b``).
+    ``kernels(c)`` gives them weighted: the maps' own spectra, as
+    :class:`CoilKernels` takes them with this ``oversampling``."""
     spatial = tuple(spatial)
-    narrow = (coils, *spatial)
     wide = [round(n * oversampling) for n in spatial]
     # The weights fall so fast that few frequencies about the centre matter
-    # (62 x 62 of 384 x 384 with BART's defaults), and a transform of those is
+    # (63 x 63 of 384 x 384 with BART's defaults), and a transform of those is
     # quicker as a matrix per axis than as an FFT of the wide grid.
     least = 1e-8 ** (-2.0 / b)  # of 1 + a |k|^2, where the weight is 1e-8
-    reach = math.sqrt((least - 1.0) / a) if a > 0 else math.inf
+    each = (a,) * len(spatial) if isinstance(a, int | float) else tuple(a)
     block, matrices, squares = [], [], 0.0
-    for i, (n, w) in enumerate(zip(spatial, wide, strict=True)):
+    for i, (n, w, a) in enumerate(zip(spatial, wide, each, strict=True)):
+        reach = math.sqrt((least - 1.0) / a) if a > 0 else math.inf
         half = min(n // 2, math.ceil(min(reach, 1.0) * w))
         k = torch.arange(-half, min(half + 1, n - n // 2), dtype=torch.float64)
-        block.append(slice(n // 2 + int(k[0]), n // 2 + int(k[-1]) + 1))
+        block.append(len(k))
         r = torch.arange(n, dtype=torch.float64) - n // 2
         turns = torch.exp(2j * math.pi * torch.outer(r, k) / w) / math.sqrt(w)
         matrices.append(turns.to(device, torch.complex64))
-        squares = squares + ((k / w) ** 2).reshape(-1, *(1,) * (len(spatial) - 1 - i))
-    weights = ((1 + a * squares) ** (-b / 2)).to(device, torch.float32)
-    inside = (slice(None), *block)
+        squares = squares + (a * (k / w) ** 2).reshape(
+            -1, *(1,) * (len(spatial) - 1 - i)
+        )
+    weights = ((1 + squares) ** (-b / 2)).to(device, torch.float32)
+    small = (coils, *block)
     held = {weights.device: (weights, matrices)}
 
     def on(device: torch.device):
@@ -166,7 +177,7 @@ def SmoothMaps(  # noqa: N802
 
     def forward(c: torch.Tensor) -> torch.Tensor:
         weights, matrices = on(c.device)
-        m = c[inside] * weights
+        m = c * weights
         for turns in matrices:  # the first axis goes last each time
             m = torch.tensordot(m, turns, dims=([1], [1]))
         return m.contiguous()
@@ -175,19 +186,22 @@ def SmoothMaps(  # noqa: N802
         weights, matrices = on(m.device)
         for turns in matrices:
             m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
-        c = torch.zeros(narrow, dtype=m.dtype, device=m.device)
-        c[inside] = m * weights
-        return c
+        return m * weights
 
-    return TorchOp(forward, narrow, narrow, adjoint=adjoint, name="SmoothMaps")
+    W = TorchOp(forward, small, (coils, *spatial), adjoint=adjoint, name="SmoothMaps")
+    W.kernels = lambda c: c * on(c.device)[0]
+    W.oversampling = oversampling
+    return W
 
 
 class JointCoils(NonlinearOperator):
     """The images of ``model`` as every coil sees them, by coil maps that are
-    unknowns too: ``(maps + coils, *spatial) -> (coils, images, *spatial)``.
+    unknowns too: ``(maps + pages, *spatial) -> (coils, images, *spatial)``.
 
     ``smooth`` makes the maps from their coefficients: :func:`SmoothMaps` with
-    BART's defaults.  The operator is bilinear in images and maps, and so are
+    BART's defaults.  Those fill the first places of the last ``pages`` images
+    of the unknowns; the places behind them count for nothing and stay as
+    they are.  The operator is bilinear in images and maps, and so are
     its derivatives: ``S J dx + s W dc``.
     """
 
@@ -204,7 +218,9 @@ class JointCoils(NonlinearOperator):
             raise ValueError(
                 f"the coil maps are {(coils, *spatial)}, not {self.smooth.oshape}"
             )
-        self.ishape = (self.maps + self.coils, *spatial)
+        self._block = tuple(self.smooth.ishape)
+        self.pages = -(-math.prod(self._block) // math.prod(spatial))
+        self.ishape = (self.maps + self.pages, *spatial)
         self.oshape = (self.coils, *model.oshape)
 
     def initial(self, *values: complex, device=None) -> torch.Tensor:
@@ -216,7 +232,17 @@ class JointCoils(NonlinearOperator):
 
     def split(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The parameter maps and the coil maps."""
-        return x[: self.maps], self.smooth(x[self.maps :])
+        return x[: self.maps], self.smooth(self.coefficients(x))
+
+    def coefficients(self, x: torch.Tensor) -> torch.Tensor:
+        """The coils' part of the unknowns, ``(coils, *block)``."""
+        flat = x[self.maps :].reshape(-1)
+        return flat[: math.prod(self._block)].view(self._block)
+
+    def kernels(self, x: torch.Tensor) -> torch.Tensor:
+        """The coil maps as small kernels in k-space, on a grid
+        ``smooth.oversampling`` times as wide as the image."""
+        return self.smooth.kernels(self.coefficients(x))
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         p, S = self.split(x)
@@ -239,7 +265,22 @@ class JointCoils(NonlinearOperator):
             adjoint=lambda v: torch.einsum("k...,ck...->c...", s.conj(), v),
             name="Images",
         )
-        A = hstack([Coils(S, images) @ J, seen @ self.smooth])
+        block, pages = self._block, (self.pages, *self.ishape[1:])
+        size = math.prod(block)
+
+        def laid(c: torch.Tensor) -> torch.Tensor:
+            x = torch.zeros(pages, dtype=c.dtype, device=c.device)
+            x.view(-1)[:size] = c.reshape(-1)
+            return x
+
+        first = TorchOp(
+            lambda x: x.reshape(-1)[:size].view(block),
+            pages,
+            block,
+            adjoint=laid,
+            name="Coefficients",
+        )
+        A = hstack([Coils(S, images) @ J, seen @ self.smooth @ first])
         return S[:, None] * s, A
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
@@ -270,9 +311,13 @@ class FrameByFrame:
     """
 
     #: Bytes of coil images worked on at once, by device.  One by one they are
-    #: too small to keep a card busy (to be measured there); on the host an
+    #: too small to keep a card busy; on the host an
     #: image at a time stays in the cache, and is as fast as any more.
     TOGETHER = {"cuda": 16 << 20}
+
+    #: Where the images of a group share a kernel on a zero-filled grid of a
+    #: good length, not the grid of twice the image that each has alone.
+    GROUPED = ("cuda",)
 
     #: Where the derivative, the coil maps, the encodings and the adjoints of
     #: all images are one line kernel (``Joint``).  4 CPU cores, 3 coils: 200
@@ -284,6 +329,8 @@ class FrameByFrame:
     def __init__(self, G: JointCoils, E: _Block, y: torch.Tensor) -> None:
         self.G, self.y = G, y
         self.terms, self.shape = E.terms, tuple(G.ishape)
+        #: What a pass over the voxels reads and gathers: maps, and full coil maps.
+        self.wide = (G.maps + G.coils, *G.ishape[1:])
         self._groups: list | None = None
         self._series: tuple | None = None
 
@@ -327,6 +374,10 @@ class FrameByFrame:
             coils, room = self.G.coils, self.TOGETHER.get(self.y.device.type, 0)
             count = room // (8 * coils * math.prod(spatial))
             count = max(1, min(count, len(self.terms)))
+            grouped = self._zero_filled(count)
+            if grouped is not None:
+                self._groups = grouped
+                return grouped
             self._groups = []
             for t in range(0, len(self.terms), count):
                 terms = self.terms[t : t + count]
@@ -344,6 +395,23 @@ class FrameByFrame:
                     self._groups.append((t + i, 1, abs(b) ** 2, A.N))
         return self._groups
 
+    def _zero_filled(self, count: int) -> list | None:
+        """``groups`` where they are ``GROUPED``.  A40, 3 coils, 51 images of
+        386 x 384: 21.1 ms, 4 images a kernel, against 30.2 one by one."""
+        from ._encodings import series_normal
+        from ._runtime import line_length
+
+        _, *spatial = self.G.model.ishape
+        device = self.y.device.type
+        if device not in self.GROUPED or len(spatial) != 2:
+            return None
+        if device == "cuda" and not all(line_length(2 * n - 1) for n in spatial):
+            return None
+        normals = series_normal(self.terms, self.G.coils, count)
+        if normals is None:
+            return None
+        return [(count * i, N.ishape[1], 1.0, N) for i, N in enumerate(normals)]
+
     def step(self, x: torch.Tensor):
         """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the
         model's derivative is not a matrix per voxel."""
@@ -356,7 +424,7 @@ class FrameByFrame:
         if w.shape != (*s.shape[:1], *p.shape):
             return None
         normal = _FramedNormal(self, S, s, w, real)
-        out = torch.zeros(self.shape, dtype=s.dtype, device=s.device)
+        out = torch.zeros(self.wide, dtype=s.dtype, device=s.device)
         if normal.fused is not None:
             # A step from no maps to the maps themselves is the images.
             z = torch.zeros_like(out)
@@ -365,14 +433,14 @@ class FrameByFrame:
             for t, (a, A) in enumerate(self.terms):
                 r = A.H(self.y[:, t].contiguous()).mul_(a)
                 normal.pass_(t, 1, 1.0, True, r, out)
-            return normal.after(out, out), normal
+            return normal.after(out, None), normal
         for t, count, scale, N in self.groups():
             images = S[:, None] * s[t : t + count]
             r = N(images.reshape(N.ishape)).reshape(images.shape).mul_(-scale)
             for i, (a, A) in enumerate(self.terms[t : t + count]):
                 r[:, i].add_(A.H(self.y[:, t + i].contiguous()), alpha=a)
             normal.pass_(t, count, 1.0, True, r, out)
-        return normal.after(out, out), normal
+        return normal.after(out, None), normal
 
 
 class _FramedNormal(LinearOperator):
@@ -384,6 +452,7 @@ class _FramedNormal(LinearOperator):
     def __init__(self, step: FrameByFrame, S, s, w, real: RealPart) -> None:
         self.S, self.s, self.w = (v.resolve_conj().contiguous() for v in (S, s, w))
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
+        self.coefficients, self.wide = step.G.coefficients, step.wide
         self.fused = step.fused(self.w, self.s, self.S)
         self.groups = step.groups() if self.fused is None else []
         self.ishape = self.oshape = step.shape
@@ -413,29 +482,32 @@ class _FramedNormal(LinearOperator):
         if run(*at, *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
 
-    def before(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    def before(self, x: torch.Tensor, z: torch.Tensor | None) -> torch.Tensor:
         """The real parts and the smooth maps, which are the same for every
         image; ``after`` is the adjoint."""
-        out[: self.maps] = self.real(x[: self.maps].contiguous())
-        out[self.maps :] = self.smooth(x[self.maps :].contiguous())
-        return out
+        z = x.new_empty(self.wide) if z is None else z
+        z[: self.maps] = self.real(x[: self.maps].contiguous())
+        z[self.maps :] = self.smooth(self.coefficients(x))
+        return z
 
-    def after(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        out[: self.maps] = self.real.H(x[: self.maps].contiguous())
-        out[self.maps :] = self.smooth.H(x[self.maps :].contiguous())
+    def after(self, z: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+        out = z.new_empty(self.ishape) if out is None else out
+        out[: self.maps] = self.real.H(z[: self.maps].contiguous())
+        out[self.maps :] = 0
+        c = self.smooth.H(z[self.maps :].contiguous())
+        out[self.maps :].view(-1)[: c.numel()] = c.reshape(-1)
         return out
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
-        z, out = self.before(x, torch.empty_like(x)), torch.zeros_like(x)
+        z = self.before(x, None)
         if self.fused is not None:
-            out = self.fused(z)
-            return self.after(out, out)
-        coils, spatial = self.S.shape[0], self.S.shape[1:]
+            return self.after(self.fused(z), None)
+        coils, spatial, out = self.S.shape[0], self.S.shape[1:], torch.zeros_like(z)
         for t, count, scale, N in self.groups:
             u = torch.empty((coils, count, *spatial), dtype=x.dtype, device=x.device)
             self.pass_(t, count, 1.0, False, z, u)
             self.pass_(t, count, scale, True, N(u.reshape(N.ishape)), out)
-        return self.after(out, out)
+        return self.after(out, None)
 
     def _as_steps(self, program, x: int, y: int) -> None:
         """The same as steps of a solver, which then come back to Python only
@@ -443,27 +515,29 @@ class _FramedNormal(LinearOperator):
         pool, (run, stream) = program.pool, self._library()
         fn = ctypes.cast(run, ctypes.c_void_p)
         coils, spatial = self.S.shape[0], self.S.shape[1:]
-        z = pool.temporary(self.ishape)
+        z, g = pool.temporary(self.wide), pool.temporary(self.wide)
+        there = types.SimpleNamespace(ishape=self.ishape, oshape=self.wide)
+        back = types.SimpleNamespace(ishape=self.wide, oshape=self.ishape)
 
         def seen(at: int, to: int, *what) -> None:
             problem = self._seen(*what)
             words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
             program.call(fn, words, 2, at, to, keep=problem)
 
-        program.host(self.before, x, z, "the smooth coil maps", self)
+        program.host(self.before, x, z, "the smooth coil maps", there)
         if self.fused is not None:
-            program._add(self.fused, z, y)
+            program._add(self.fused, z, g)
         else:
-            program.clear(z, y, self.ishape)
+            program.clear(z, g, self.wide)
         for t, count, scale, N in self.groups:
             u = pool.temporary((coils, count, *spatial))
             seen(z, u, t, count, 1.0, False)
             r = pool.temporary((coils, count, *spatial))
             program._add(N, u, r)
-            seen(r, y, t, count, scale, True)
+            seen(r, g, t, count, scale, True)
             pool.free += [u, r]
-        program.host(self.after, y, y, "the smooth coil maps", self)
-        pool.free.append(z)
+        program.host(self.after, g, y, "the smooth coil maps", back)
+        pool.free += [z, g]
 
     def _name(self) -> str:
         return "J.H @ N @ J"

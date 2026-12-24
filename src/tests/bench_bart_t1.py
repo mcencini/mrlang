@@ -199,8 +199,8 @@ def fit(y, k, t, spatial, size: int | None, **changes) -> torch.Tensor:
     return mr.irgnm(
         *(F, data / psf**0.5 * y, G.initial(2.0, 1.0, 1.0, device=y.device)),
         cg_tol=1e-3,
-        prior=P.Parts((3, maps), (coils, None)),
-        ridge=torch.tensor([0.0] * 3 + [1.0] * coils).reshape(-1, 1, 1),
+        prior=P.Parts((3, maps), (G.pages, None)),
+        ridge=torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1),
         **(SETTINGS | changes),
     )
 
