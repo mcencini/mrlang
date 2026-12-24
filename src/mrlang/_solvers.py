@@ -733,9 +733,14 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         def at(v, prox=prior.prox):
             return prox(v, 1.0 / rho)
 
-        def point(g=g, dual=dual):
-            with torch.no_grad():
-                return (x if g is None else g(x)) + dual
+        # In the dual's array, which nothing else reads.
+        made = []
+
+        def point(g=g, dual=dual, made=made):
+            if not made:
+                with torch.no_grad():
+                    made.append(dual.add_(x if g is None else g(x)))
+            return made[0]
 
         p.append(_parameters(prior, at, point))
         parts.append((prior, at, point))

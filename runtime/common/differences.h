@@ -4,8 +4,9 @@
 // passes.h are.
 //
 // ADMM with total variation keeps one array w = z + u a split.  With
-// z = (1 - c) w, its shrinkage, and c one real number an entry, each of its
-// steps is one of these passes, with no array for G x or for G^H z.
+// z = (1 - c) w, its shrinkage, and c one real number an entry (two for the
+// derivative of one, which a gradient is solved with), each of its steps is
+// one of these passes, with no array for G x or for G^H z.
 
 #ifndef MRLANG_COMMON_DIFFERENCES_H
 #define MRLANG_COMMON_DIFFERENCES_H
@@ -92,40 +93,60 @@ template <int D> struct NearAdd {
   }
 };
 
-/// out = b + f G^H (z - u), that is of (1 - 2 c) w.  c of the direction k is
-/// `each` entries after that of the one before; so are the directions of w, by n.
-template <int D> struct Diverge {
-  static constexpr int Rank = D, Out = 0;
+/// z = (1 - c) w, the shrinkage of a split's w = z + u.  The direction k of w
+/// starts at k n, and its c at k each.
+struct Shorter {
+  using Factor = real;
   const cx *w;
   const real *c;
+  int64_t n, each;
+  MRLANG_HD cx operator()(int64_t i, int k) const { return (1 - c[i + k * each]) * w[i + k * n]; }
+};
+
+/// z = m w + e p, the derivative of a shrinkage at p, applied to w: see
+/// `tangent` of the backends.
+struct Leaning {
+  using Factor = cx; // m and e
+  const cx *w;
+  const cx *c;
+  int64_t n, each;
+  const cx *p;
+  MRLANG_HD cx operator()(int64_t i, int k) const {
+    const cx f = c[i + k * each];
+    return f.x * w[i + k * n] + f.y * p[i + k * n];
+  }
+};
+
+/// out = b + f G^H (z - u), that is of 2 z - w
+template <int D, class Z> struct Diverge {
+  static constexpr int Rank = D, Out = 0;
+  Z z;
   const cx *b;
   cx *out;
-  int64_t n, each;
   real f;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     cx sum = {0, 0};
     for (int k = 0; k < D; ++k) {
       const int64_t j = i + near.behind[k];
-      const real here = 1 - 2 * c[i + k * each], there = 1 - 2 * c[j + k * each];
-      sum = sum + (there * w[j + k * n] - here * w[i + k * n]);
+      const cx here = real(2) * z(i, k) - z.w[i + k * z.n];
+      sum = sum + (real(2) * z(j, k) - z.w[j + k * z.n] - here);
     }
     out[i] = b[i] + f * sum;
   }
 };
 
-/// w += a (G x - z), for z = (1 - c) w: the dual added to the relaxed G x.
-template <int D> struct Advance {
+/// w += a (G x - z): the dual added to the relaxed G x.
+template <int D, class Z> struct Advance {
   static constexpr int Rank = D, Out = 0;
   const cx *x;
-  const real *c;
+  Z z;
   cx *w;
-  int64_t n, each;
   real a;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     const cx here = x[i];
     for (int k = 0; k < D; ++k) {
-      const cx v = w[i + k * n];
-      w[i + k * n] = v + a * ((x[i + near.ahead[k]] - here) - (1 - c[i + k * each]) * v);
+      const int64_t j = i + k * z.n;
+      w[j] = w[j] + a * ((x[i + near.ahead[k]] - here) - z(i, k));
     }
   }
 };
@@ -160,12 +181,19 @@ struct Shrunk {
   MRLANG_HD void operator()(int64_t i, real c) const { b.put(i, (1 - c) * b.w[i]); }
 };
 
-/// Keeps c, once for all the directions that share it: then n is that of one,
-/// and else zero.
-struct Keep {
-  real *c;
+/// Likewise with the m and e of the derivative of one at p (`leaning`).
+struct Leaned {
+  Blend b;
+  const cx *p;
+  MRLANG_HD void operator()(int64_t i, cx f) const { b.put(i, f.x * b.w[i] + f.y * p[i]); }
+};
+
+/// Keeps the factors, once for all the directions that share them: then n is
+/// that of one, and else zero.
+template <class T> struct Keep {
+  T *c;
   int64_t n;
-  MRLANG_HD void operator()(int64_t i, real v) const {
+  MRLANG_HD void operator()(int64_t i, T v) const {
     if (n == 0 || i < n)
       c[i] = v;
   }
@@ -225,17 +253,16 @@ template <class Backend> struct Differences {
       v.near(NearAdd<D>{laplacian<D>(x), c(y), real(f)}, grid, n, -1);
     });
   }
-  void diverge(void *w, void *kept, int64_t each, void *b, double f, void *out) const {
+  template <class Z> void diverge(Z z, void *b, double f, void *out) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      v.near(Diverge<D>{c(w), static_cast<real *>(kept), c(b), c(out), n, each, real(f)}, grid, n,
-             -1);
+      v.near(Diverge<D, Z>{z, c(b), c(out), real(f)}, grid, n, -1);
     });
   }
-  void advance(void *x, void *kept, int64_t each, void *w, double a) const {
+  template <class Z> void advance(void *x, Z z, void *w, double a) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      v.near(Advance<D>{c(x), static_cast<real *>(kept), c(w), n, each, real(a)}, grid, n, -1);
+      v.near(Advance<D, Z>{c(x), z, c(w), real(a)}, grid, n, -1);
     });
   }
 };

@@ -9,7 +9,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native
+from mrlang import _native, _solvers
 from mrlang._runtime import solver_library
 from test_algebra import rel
 from test_native_solvers import in_python
@@ -172,8 +172,6 @@ def test_the_duals_come_out():
     priors = [P.TotalVariation((0, 1), 0.1), P.L1(0.05)]
     plain = [Plain((0, 1), 0.1), P.L1(0.05)]
     given = [0.5, 1.0], 5, {"iters": 3, "tol": 0.0, "check": 1}, None, 1.6
-    from mrlang import _solvers
-
     balance = _solvers._Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     for hogwild in (False, True):
         rest = *given, balance, hogwild, None
@@ -240,3 +238,40 @@ def test_a_function_has_the_memory_of_idle_arrays(solver):
             mr.admm(lambda v: d * v, b, priors, iters=3)
     assert len(spare) >= 2 and not any(spare)
     assert pools[-1].spare.untyped_storage().nbytes() >= b.numel() * b.element_size()
+
+
+@pytest.mark.parametrize("where", ["cpu", "card"])
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_the_derivative_of_a_shrinkage(dtype, where, cards, monkeypatch):
+    """What a gradient is solved with, in the place of the proximal step."""
+    if where == "card" and cards is None:
+        pytest.skip("no g++ or no C++ sources")
+    b, d = data((3, 7, 8), dtype)
+    balance = _solvers._Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
+    iters = 6 if where == "cpu" else 2
+    rest = [0.5], iters, {"iters": 3, "tol": 0.0, "check": 1}, None, 1.6, balance
+    cases = [(None, ()), (None, (0,))]
+    cases += [((1, 2), joint) for joint in [(0,), (0, 1), (), (1,)]]
+    cases += [((0, 1, 2), (0,))]
+    for axes, joint in cases:
+        g = None if axes is None else mr.Gradient(b.shape, axes)
+        plain = None if axes is None else Differences(b.shape, axes)
+        shape = b.shape if g is None else g.oshape
+        torch.manual_seed(4)
+        point = torch.randn(shape, dtype=dtype)
+        # Some entries fall below the threshold, and a weight of zero none.
+        for weight in (0.4, 0.0):
+            prior = P.Tangent(point, weight, joint)
+            assert _native.one_array(prior, g, balance, b)
+            with monkeypatch.context() as m:
+                if where == "card":
+                    m.setattr(_native, "solver_library", lambda _, w=False: cards[w])
+                x, u, _ = _native.admm(
+                    lambda v: d * v, b, [prior], [g], *rest, False, None
+                )
+            y, w, _ = _solvers._admm(
+                lambda v: d * v, b, [prior], [plain], *rest, False, None
+            )
+            bound = 1e-11 if dtype == torch.complex128 else 1e-5
+            assert rel(x, y) < bound, (axes, joint, weight)
+            assert float((u[0] - w[0]).norm()) < 2 * bound * float(b.norm())

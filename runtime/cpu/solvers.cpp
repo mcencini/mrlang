@@ -242,6 +242,37 @@ struct Cpu : Passes<Cpu> {
     });
   }
 
+  /// f(entry, {m, e}) for the derivative m w + e p of the shrinkage by t at p,
+  /// applied to w: that of `tangent` with nothing written.
+  template <class F>
+  void leaning(const cx *w, const cx *p, double t, const Layout &l, F f) {
+    const real tf = static_cast<real>(t);
+    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
+      real m[RUN] = {}, d[RUN] = {};
+      joint(l, [&](int64_t o) {
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i) {
+          const cx a = p[at + o + i * stride];
+          m[i] += square<real>(a);
+          d[i] += dot<real>(a, w[at + o + i * stride]);
+        }
+      });
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i) {
+        const real size = std::sqrt(m[i]);
+        const bool on = size > tf;
+        d[i] = on ? tf / size * d[i] / m[i] : real(0);
+        m[i] = on ? 1 - tf / size : real(0);
+      }
+      joint(l, [&](int64_t o) {
+        const F mine = f;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i)
+          mine(at + o + i * stride, cx{m[i], d[i]});
+      });
+    });
+  }
+
   /// The entries from `lo` to `hi` of a pass of common/differences.h, on the
   /// calling thread; returns their sum.  Along a row of the innermost
   /// differentiated axis the neighbours stay at the same distance, but for the

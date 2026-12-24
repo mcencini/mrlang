@@ -905,6 +905,8 @@ def admm(
     called back gets its argument on the card.  Such a prior has the memory of
     that block while it runs.
     """
+    from . import priors as P
+
     device = b.device if device is None else device
     away = set(movable(priors, G, balance, x0, precond, b)[0][:apart])
     n, x = b.numel(), _room(b, device, apart="x" in away)
@@ -921,15 +923,15 @@ def admm(
     beside = [m for on, m in zip(programs, sizes, strict=True) if on]
     beside = beside if balance.wanted else []
     beside += [math.prod(w) for w in wholes if w]
-    each = [
-        n if one and _apiece(p) else 0 for p, one in zip(priors, single, strict=True)
-    ]
-    # Complex entries for c, which the right-hand side in q is formed with.
-    factors = [
-        (n + 1) // 2 * (len(g.axes) if e else 1)
-        for g, one, e in zip(G, single, each, strict=True)
-        if g is not None and one
-    ]
+    each, factors = [0] * len(G), [0]
+    for j, (g, p) in enumerate(zip(G, priors, strict=True)):
+        if g is not None and single[j]:  # see Shorter and Leaning in C++
+            together = 0 in _joint(p, len(g.oshape))
+            each[j] = 0 if together else n
+            real = type(p) is not P.Tangent
+            size = (n + 1) // 2 if real else n
+            factors.append(size if together else size * len(g.axes))
+    # The right-hand side in q is formed with them.
     at = max([n, *factors])  # of q
     linear = bool(terms) or any(programs)
     ends = at + n + (n if linear else 0)
@@ -1009,11 +1011,10 @@ def admm(
     return x, [pool.buffers[u] for u in duals], run.rho
 
 
-def _apiece(prior) -> bool:
-    """Whether each direction of a total variation is shrunk on its own."""
-    from . import priors as P
-
-    return type(prior) is P.TotalVariation and not prior.isotropic
+def _joint(prior, ndim: int) -> tuple[int, ...]:
+    """The axes that a total variation, or its derivative, shrinks together."""
+    joint = getattr(prior, "_joint", None)
+    return prior.joint_axes if joint is None else joint(ndim)
 
 
 def one_array(prior, g, balance, like: torch.Tensor) -> bool:
@@ -1026,12 +1027,12 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
     if balance is not None and balance.wanted:
         return False
     if g is None:
-        if type(prior) is P.L1:
+        if type(prior) in (P.L1, P.Tangent):
             return layout(like.shape, prior.joint_axes) is not None
         return type(prior) in (P.L2, P.NonNegative)
-    if type(prior) is not P.TotalVariation or type(g) is not Gradient:
+    if type(prior) not in (P.TotalVariation, P.Tangent) or type(g) is not Gradient:
         return False
-    joint = prior._joint(len(g.oshape))
+    joint = _joint(prior, len(g.oshape))
     return grid(like.shape, g.axes) is not None and layout(g.oshape, joint) is not None
 
 
