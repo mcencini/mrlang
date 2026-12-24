@@ -274,8 +274,13 @@ class _Slab(Coils):
         key = (n, kernels.device)
         if key not in parent._scratch:
             parent._scratch[key] = [
-                torch.empty(
-                    (n, *parent._tail), dtype=torch.complex64, device=kernels.device
+                # Not a number until a slab is filled: whoever forgets to
+                # sees it in the image.
+                torch.full(
+                    (n, *parent._tail),
+                    float("nan"),
+                    dtype=torch.complex64,
+                    device=kernels.device,
                 ),
                 None,
             ]

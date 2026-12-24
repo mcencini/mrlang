@@ -52,6 +52,22 @@ def _log2(n: int) -> float:
     return math.log2(max(n, 2))
 
 
+def _steps(n: int) -> float:
+    """What a line kernel's transform of length ``n`` costs a point, in steps
+    of a radix of two (runtime/cuda/lines/transform.h): log2 of its power of
+    two, and for each stage of an odd factor m the m multiply-adds and the
+    twiddle's four, where a step of two takes about four."""
+    odd = n // (n & -n)
+    steps = math.log2(n // odd)
+    if odd == 1:
+        return max(steps, 1.0)
+    outer = odd
+    if odd > 25:  # MRLANG_LINES_ONCE
+        outer = next((a for a in range(3, 32, 2) if odd % a == 0 and odd <= a * a), odd)
+    stages = [outer] if outer == odd else [outer, odd // outer]
+    return steps + sum((m + 4) / 4 for m in stages)
+
+
 def _inner(f):
     """The operator under an adjoint, and whether it was one."""
     from ._linop import _Adjoint
@@ -245,7 +261,7 @@ def lines(op) -> list[Pass]:
         for j, a in enumerate(order):
             into = points()
             short.pop(a, None)
-            work = points() * _log2(shape[a])
+            work = points() * _steps(shape[a])
             if a in crop:
                 done[a] = crop[a]
             if j == 0 and meet:
