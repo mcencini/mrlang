@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass, fields, replace
 
 import torch
 
-from . import _counts, _wisdom
+from . import _counts, _stream, _wisdom
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
@@ -395,6 +395,15 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
     m = machine(device)
     if "callbacks" in ways and not _gathers(op):
         ways = [w for w in ways if w != "callbacks"]
+    # The plain kernel holds every coil's volumes at once.  Where that is more
+    # than there is it is no candidate, and where it is much, no trial.
+    if len(ways) > 1 and "plain" in ways:
+        held = 8 * max(math.prod(f.oshape) for f in op._factors())
+        room = _stream.available(device)
+        if held > room:
+            ways = [w for w in ways if w != "plain"]
+        elif held > room // 4:
+            runs = None
     costs = {way: seconds(getattr(_counts, way)(op), m) for way in ways}
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
     return pick(repr(op), case, costs, runs, device)

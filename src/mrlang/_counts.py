@@ -273,26 +273,43 @@ def lines(op) -> list[Pass]:
 BATCH = 1 << 22
 
 
-def callbacks(op) -> list[Pass]:
-    """The passes of the library's transform with everything else inside it
-    (runtime/cuda/lines/callbacks.cuh): those of the transform for every coil
-    and coefficient, what the maps and the function add to its first read and
-    last write, and a matrix's own pass over the samples it is kept at."""
+def _batches(op) -> tuple[int, int, int, int, float]:
+    """How ``callbacks.cuh`` goes over an operator: the points of an image, the
+    images there are, those in a batch, the coefficients a matrix mixes, and
+    the part of the spectra kept between the transforms."""
     chain = _chain(op)
     d = _spatial(chain)
     shape = next(s[2] for s in chain if s[0] == "fft")
     volume = math.prod(shape[-d:])
-    items, mixed, kept = 1, 1, 1.0
+    mixed, kept = 1, 1.0
     for f in op._factors():
         g, _ = _inner(f)
         if type(g).__name__ == "Mix":
             mixed = max(mixed, g.ishape[g.axis])
             if g.places is not None:
                 kept = g.weights.shape[1] / g.places.numel()
-    if op.ishape[:-d]:
-        items = max(math.prod(op.ishape[:-d]) // mixed, 1)
-    batch = -(-items // max(-(-items * volume // max(BATCH, volume)), 1))
-    calls = max(math.prod(shape[:-d]) // items, 1) * -(-items // batch)
+    items = max(math.prod(op.ishape[:-d]) // mixed, 1)
+    runs = -(-items // max(BATCH // volume, 1))
+    return volume, items, -(-items // runs), mixed, kept
+
+
+def callback_volumes(op) -> int:
+    """Bytes the callbacks' kernel holds: the volume its transforms work in, as
+    much again for cuFFT, and the spectra between them, gathered or whole."""
+    volume, _, batch, mixed, kept = _batches(op)
+    held = 2.0 if mixed == 1 else 1 + mixed if kept == 1.0 else 2 + mixed * kept
+    return int(COMPLEX * volume * batch * held)
+
+
+def callbacks(op) -> list[Pass]:
+    """The passes of the library's transform with everything else inside it
+    (runtime/cuda/lines/callbacks.cuh): those of the transform for every coil
+    and coefficient, what the maps and the function add to its first read and
+    last write, and a matrix's own pass over the samples it is kept at."""
+    chain = _chain(op)
+    volume, items, batch, mixed, kept = _batches(op)
+    points = max(math.prod(s[2]) for s in chain if s[0] == "fft")
+    calls = points // (volume * items) * -(-items // batch)
     each = COMPLEX * volume
     flight = each * batch
     found = []

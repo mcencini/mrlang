@@ -249,3 +249,41 @@ def test_spectra_are_gathered_only_where_every_sample_has_its_own_entry(monkeypa
         for t in (own, shared)
     ]
     assert got == ["callbacks", "lines"]
+
+
+def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
+    """Inside the library's transform the coils and coefficients take turns
+    in one volume: the planner neither cuts them into slabs nor counts
+    theirs.  Where the card has room for the plain kernel's volumes the two are
+    compared; where it has not, there is no choice."""
+    from mrlang import _runtime, _stream
+
+    n, coils, rank = 128, 6, 4
+    op = _gridded(coils, rank, (n,) * 3)
+    device = torch.device("cuda", 0)
+    split = _stream.find_split(op)
+    assert split.count == coils and split.summed
+    volume = 8 * n**3
+    monkeypatch.setattr(_stream, "_here", lambda take, w: w)
+    monkeypatch.setattr(_stream, "_device", lambda d: device)
+    monkeypatch.setattr(_runtime, "release_scratch", lambda device=None: 0)
+    monkeypatch.setattr(type(split), "weights", [])
+    monkeypatch.setattr(_stream, "_inside", lambda split, device: True)
+    monkeypatch.setattr(_stream, "free_memory", lambda _: 20 * volume)
+    choice = _stream.choose(split, device, lock=False)
+    assert choice.slab == coils and choice.slabs == 1
+    # Its own volume, cuFFT's, and a third of four coefficients' spectra.
+    assert 3 * volume < choice.working < 3.5 * volume
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda _: m)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    ways = ("plain", "callbacks")
+    trials = []
+
+    def runs():
+        trials.append(1)
+
+    for room in (20, 40, 1000):
+        monkeypatch.setattr(_stream, "available", lambda _, r=room: r * volume)
+        assert _choices.kernel_of(op, "form", runs, device, ways) == "callbacks"
+    assert not trials or _wisdom.on()

@@ -774,7 +774,10 @@ def _callback_kernel(text: str, otherwise):
     if "mri.pad" in text or "mri.joint" in text:
         return None
     lib = callback_lines()
-    return None if lib is None else _line_kernel(text, otherwise, [lib])
+    made = None if lib is None else _line_kernel(text, otherwise, [lib])
+    if made is not None:
+        made.inside = True
+    return made
 
 
 def _passes_libraries() -> list:
