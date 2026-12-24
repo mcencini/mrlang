@@ -705,7 +705,7 @@ struct Cpu : Passes<Cpu> {
       end = std::min({hi, i + EXACT, i - place + (edge ? at + 1 : last - 1) * inner});
       Near<D> beside;
       for (int k = 0; k < D; ++k)
-        beside.set(k, i / grid.stride[k] % grid.size[k], grid.size[k], grid.stride[k]);
+        beside.set(k, i / grid.stride[k] % grid.size[k], grid);
       const P mine = pass;
       real s[P::Out + 1] = {};
 #pragma omp simd reduction(+ : s)

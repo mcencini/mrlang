@@ -50,6 +50,9 @@ CHEAP = 0.1
 #: Not where that would take longer than this many seconds (FFTW stops at two,
 #: ``FFTW_TIME_LIMIT``).
 PATIENCE = 2.0
+#: Counts with every change that makes kernels of the same form faster or
+#: slower: what was timed before it is not looked at again.
+KERNELS = 1
 
 
 @dataclass(frozen=True)
@@ -345,19 +348,23 @@ def near(costs: dict) -> list:
     return close if TRIALS * sum(costs[n] for n in close) < PATIENCE else order[:1]
 
 
-def pick(what: str, case: tuple, costs: dict, runs, device: torch.device) -> str:
+def pick(
+    what: str, case: tuple, costs: dict, runs, device: torch.device, stay: float = 0.0
+) -> str:
     """One of the names in ``costs`` (predicted seconds).
 
     ``case``: everything else the choice depends on.  ``runs()`` gives, for each
     name, a function that applies the operator that way; it is only called
-    where the times are close."""
+    where the times are close.  ``stay``: the one predicted fastest is kept
+    unless another takes less than its time by this part."""
     from ._compile import PIPELINE_VERSION
 
     first = min(costs, key=costs.get)
     if len(costs) == 1:
         return first
     machine_name = name(device)
-    key = _wisdom.key(machine_name, PIPELINE_VERSION, what, case, sorted(costs))
+    version = f"{PIPELINE_VERSION}.{KERNELS}"
+    key = _wisdom.key(machine_name, version, what, case, sorted(costs))
     known = _wisdom.get("winners", key)
     if known is not None and known.get("pick") in costs:
         return known["pick"]
@@ -368,7 +375,9 @@ def pick(what: str, case: tuple, costs: dict, runs, device: torch.device) -> str
     if ways is None:
         return first
     took = {n: 1e3 * _best(ways[n], device, least=1e-3) for n in close}
-    first = min(took, key=took.get)
+    best = min(took, key=took.get)
+    if first not in took or took[best] < (1.0 - stay) * took[first]:
+        first = best
     entry = {
         "what": what,
         "machine": machine_name,
@@ -594,3 +603,80 @@ def together(coils, items, rank, spatial, traj, device: torch.device) -> bool:
 
     case = coils, items, rank, tuple(spatial), traj
     return pick("items side by side", case, costs, runs, device) == "together"
+
+
+# --- the blocks of a line kernel --------------------------------------------
+
+#: The kinds of pass (runtime/cuda/lines/lines.cuh, ``PASS_STRIDED`` ...): along
+#: an outer axis, along the innermost, and that with a matrix in the middle.
+_STRIDED, _INNER, _MIXED = range(3)
+#: The threads a block may have and the lines side by side in it.
+_THREADS = (64, 128, 192, 256, 320, 384, 512)
+_LINES = {_STRIDED: (4, 8, 16), _INNER: (1, 2, 4, 8, 16), _MIXED: (0,)}
+#: What a block may hold in shared memory on every card (MRLANG_LINES_SHARED).
+_SHARED = 48 * 1024
+#: Blocks are left as they are unless others are faster by this part.
+_STAY = 0.03
+
+
+def blocks(lib, device: torch.device) -> None:
+    """Choose the threads and the lines of a block for the launches a library
+    of line kernels has met for the first time on this card.
+
+    The best depends on the card -- its registers, its shared memory, how many
+    blocks it has at work at once -- on the length of the lines and on how many
+    there are for each processor, and hardly on what else the pass does: so it
+    is found once for every such launch, on zeros in the kernel's own scratch
+    memory, in some hundredths of a second, and remembered as the other choices
+    are.  FFTW times its codelets for a length in the same way.  The arithmetic
+    is the same whatever the blocks, and so are the results."""
+    wanted = (ctypes.c_int * 4)()
+    while lib.mrlang_lines_wants(wanted):
+        launch = tuple(wanted)
+        threads, lines = _blocks(lib, launch, device)
+        lib.mrlang_lines_blocks(*launch, threads, lines)
+
+
+def _blocks(lib, launch: tuple, device: torch.device) -> tuple[int, int]:
+    """Threads and lines, zeros for the rule: the lines first, by the rule's
+    threads, then the threads."""
+    kind, length, *_ = launch
+    fits = [n for n in _LINES[kind] if 8 * length * (n + 2) <= _SHARED]
+    taken = 0, 0
+
+    def tried(ways):
+        def one(threads, lines):
+            # What a trial finds missing (the scratch, a launch) ends it.
+            def run():
+                if lib.mrlang_lines_try(*launch):
+                    raise RuntimeError("no trial")
+
+            def set_and_run():
+                if lib.mrlang_lines_blocks(*launch, threads, lines):
+                    raise RuntimeError("no such blocks")
+                run()
+
+            return set_and_run
+
+        lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
+        return {name: one(*way) for name, way in ways.items()}
+
+    for stage in ("lines", "threads"):
+        if stage == "lines":
+            ways = [(0, n) for n in fits if n]
+        else:
+            ways = [(n, taken[1]) for n in _THREADS]
+        ways = {"{}x{}".format(*way): way for way in [taken, *ways]}
+        if len(ways) < 2:
+            continue
+        # Equal but for the rule's: all are tried.
+        first = "{}x{}".format(*taken)
+        costs = {name: 1e-4 if name == first else 1.01e-4 for name in ways}
+        case = (*launch, *taken)
+        what = f"{stage} of a block"
+        try:
+            chosen = pick(what, case, costs, lambda w=ways: tried(w), device, _STAY)
+        except RuntimeError:
+            break
+        taken = ways[chosen]
+    return taken

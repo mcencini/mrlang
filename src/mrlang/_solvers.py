@@ -642,7 +642,8 @@ def admm(
     where no residuals are computed.  The field of
     ``TotalGeneralizedVariation`` is part of the unknown: held once, it takes a
     step before and one after each linear solve for the image, instead of
-    joining it as in BART.
+    joining it as in BART.  Of an ``InfimalConvolution`` the second image follows
+    from the first, and takes no part in the linear solve either.
     ``iters`` counts these outer iterations; ``maxiter`` of BART
     and bartorch is a budget of conjugate-gradient steps instead.
 
@@ -704,6 +705,18 @@ def admm(
 
     recording = torch.is_grad_enabled()
     device = _stream._device(b.device if device is None else torch.device(device))
+    if any(hasattr(p, "convolved") for p in priors):
+        if abstol or reltol or dynamic_rho or (recording and monitor):
+            raise ValueError(
+                "infimal convolution has no residuals: leave abstol, reltol and "
+                "dynamic_rho out, and monitor where gradients are recorded"
+            )
+        if hogwild:  # doubled after iteration 1, 3, 7, 15, ...
+            rhos = [rhos[0] * 2.0 ** (i.bit_length() - 1) for i in range(1, iters + 1)]
+        how = dict(rho=rhos if len(rhos) > 1 else rhos[0], alpha=alpha)
+        how |= dict(cg_iters=cg_iters, cg_tol=cg_tol, precond=precond)
+        given = b.to(device), _to(x0, device)
+        return _in_steps(normal, *given, priors, iters, monitor, how).to(b.device)
     if recording and device != b.device:
         # The derivative is taken there too: at the priors' arguments.
         given = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
@@ -776,6 +789,27 @@ def admm(
     if not recording or not iters:
         return x
     return _admm_solution(x, u, rho, normal, b, priors, G, vectors, how)
+
+
+def _in_steps(normal, b, x0, priors, iters: int, monitor, how: dict) -> torch.Tensor:
+    """``admm`` as the steps of ``ADMMBlock``, for what the loop in C++ does not
+    know: the gradient is that of their fixed point."""
+    from ._blocks import ADMMBlock
+    from ._fixed_point import FixedPoint
+    from ._unrolled import Unrolled
+
+    if not iters:
+        return torch.zeros_like(b) if x0 is None else x0.clone()
+    block = ADMMBlock(priors, **how)
+    if torch.is_grad_enabled():
+        return FixedPoint(block, iters, 0.0)(normal, b, x0)
+    if monitor is None:
+        return Unrolled(block, iters)(normal, b, x0)
+    state = block.start(normal, b, x0)
+    for i in range(iters):
+        state = block(state, normal, last=i == iters - 1)
+        monitor(i, state.x)
+    return state.x
 
 
 def _run_admm(

@@ -37,7 +37,8 @@ PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
 GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
-EACH, ALONG = 9, 10
+EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
+ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 #: Of a factor of terms side by side: each term has its own, it reads what all
 #: terms read, it adds them up.
 OWN, REPEATS, ADDS = 1, 2, 4
@@ -103,11 +104,13 @@ def _described(
     an operator beside its adjoint, a sum over units, or a number.  Most
     products that are put together have none.  ``closed``: sums over units that
     take no coil maps inside."""
-    from ._algebra import _Scale
+    from ._algebra import Zero, _Scale
 
     names = list(map(_Names(), factors))
     if not any(a[0] == b[0] for a, b in itertools.pairwise(names)):
-        rules = (isinstance(f, _Scale) or getattr(f, "_sets", False) for f in factors)
+        rules = (
+            isinstance(f, (_Scale, Zero)) or getattr(f, "_sets", False) for f in factors
+        )
         if not any(rules):
             return None
     out = [len(factors), NORMAL * normal]
@@ -121,10 +124,12 @@ def _factor(
     names: tuple[int, bool, int],
     closed: Sequence = (),
     samples: bool = False,
+    known: bool = True,
 ) -> list[int]:
-    """A factor as numbers.  ``samples``: say what is a transform of samples."""
+    """A factor as numbers.  ``samples``: say what is a transform of samples.
+    Not ``known``: say which operator it is, not what it does."""
     from . import _nufft
-    from ._algebra import _Scale
+    from ._algebra import Zero, _Scale
 
     name, adjoint, flags = names
     g, _ = _plain(f)
@@ -135,6 +140,10 @@ def _factor(
     if isinstance(g, _Scale):
         z = complex(f.value)
         kind, adjoint, re, im = SCALE, False, _bits(z.real), _bits(z.imag)
+    elif isinstance(g, Zero):
+        kind, adjoint = ZERO, False
+    elif not known:
+        pass
     elif isinstance(g, FFT):
         kind = TRANSFORM
     elif isinstance(g, Multiply):
@@ -176,7 +185,7 @@ def rewritten(
     """The same product with fewer factors.  ``normal``: the product is
     ``A^H A``, where weights may be made to avoid an axis (a mask and a basis
     along the frames)."""
-    from ._algebra import Identity, _Scale
+    from ._algebra import Identity, Zero, _Scale
     from ._algebra import _plain as plain
 
     words = _described(factors, normal)
@@ -194,6 +203,8 @@ def rewritten(
             out.append(_Scale(z, shape))
         elif what == ENERGY:
             out.append(_coil_energy(_plain(factors[a])[0]))
+        elif what == NOTHING:
+            out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:
             out.append(_gram(_plain(factors[a])[0], _plain(factors[b])[0]))
     if len(out) == 1 and isinstance(out[0], _Scale) and out[0].value == 1:
@@ -256,3 +267,58 @@ def beside(
         (room[i], room[i + 1] - 1, room[i + 2]) for i in range(1, len(room), ANSWER)
     ]
     return found if found[0][0] in (EACH, ALONG) or len(found) > 1 else None
+
+
+def added(
+    terms: Sequence[tuple[float | complex, LinearOperator]],
+) -> tuple[list[tuple[complex, LinearOperator]], LinearOperator | None]:
+    """The sum of ``a_i A_i`` with fewer terms, each with its number and the
+    operator that number was given with, which may have one of its own in
+    front.  And the blocks they are, where one of blocks was all there was."""
+    from ._algebra import Identity, _Block, _Scale
+
+    names, leaves, blocks = _Names(), [], None
+    words: list[int] = []
+
+    def row(kind: int, value, op, flags: int = 0) -> None:
+        z = complex(value)
+        ends = len(op.ishape), len(op.oshape)
+        words.extend((kind, 0, 0, flags, *ends, 0, 0, _bits(z.real), _bits(z.imag)))
+
+    # A list of what is left, not a function that calls itself: that one would
+    # keep the operators until the garbage collector runs.
+    left: list = list(reversed(terms))
+    while left:
+        value, op = left.pop()
+        apart = isinstance(op, _Block) and (op.iaxis, op.oaxis) != (None, None)
+        if value is None:
+            row(CLOSE, 0, op)
+        elif isinstance(op, _Block) and not apart:
+            row(OPEN, value, op)
+            left += [(None, op), *reversed(op.terms)]
+        elif apart and len(terms) == 1:
+            row(OPEN, value, op, APART)
+            blocks = op
+            for a, t in op.terms:
+                row(TERM, a, t)
+                words.extend(_factor(t, names(t), known=False))
+                leaves.append(t)
+            row(CLOSE, 0, op)
+        else:
+            row(TERM, value, op)
+            leaves.append(op)
+            for f in op._factors():
+                if isinstance(f, Identity):
+                    row(SCALE, 1, f)
+                elif isinstance(f, _Scale):
+                    row(SCALE, f.value, f)
+                else:
+                    words.extend(_factor(f, names(f), known=False))
+    room = _answer((len(words) // 10, TOTAL, *words))
+    if room[1] == NOTHING:
+        return [], None
+    found = [
+        (complex(_number(room[i + 1]), _number(room[i + 2])), leaves[room[i + 4]])
+        for i in range(4, len(room), 2 * ANSWER)
+    ]
+    return found, blocks

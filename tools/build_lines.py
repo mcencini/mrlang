@@ -313,7 +313,7 @@ def main() -> None:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
-            units.append(lines / "fold.cu")
+            units += [lines / "fold.cu", lines / "trial.cu"]
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-I", str(lines)]
         if args.dx:
@@ -332,7 +332,9 @@ def main() -> None:
             flags += [f"-DMRLANG_LINES_DX_SIZES(X)={sizes}"]
             flags += ["-I", str(mathdx / "include")]
             flags += ["-I", str(cutlass)]
-            for a in os.environ.get("MRLANG_LINES_ARCHS", "86 89").split():
+            archs = os.environ.get("MRLANG_LINES_ARCHS", "86 89")
+            flags += [f"-DMRLANG_LINES_ARCHS=_{'_'.join(archs.split())}"]
+            for a in archs.split():
                 flags += ["-gencode", f"arch=compute_{a},code=sm_{a}"]
         else:
             flags += ["-gencode", "arch=compute_60,code=compute_60"]
@@ -356,7 +358,7 @@ def main() -> None:
         subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
         os.replace(tmp, dst)
         size = dst.stat().st_size / 2**20
-        shared = 1 if args.dx else 2  # support.cu, fold.cu
+        shared = 1 if args.dx else 3  # support.cu, fold.cu, trial.cu
         print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
 
 

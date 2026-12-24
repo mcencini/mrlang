@@ -200,7 +200,7 @@ template <class V> int64_t layer(V &v, Layer &f) {
       auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
       void *in[] = {at(2), at(3)};
       Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
-                                              out);
+                                              out, o.part);
       break;
     }
     case DROP:
