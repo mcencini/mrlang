@@ -61,9 +61,9 @@ What it still takes, not measured here:
 
 | Rule | Where today | Becomes |
 | --- | --- | --- |
-| identities, a transform against its adjoint, numbers in front | `_linop._simplified`, `_inverts` | patterns on `mri.compose` |
-| `C^H C` as the coils' energy | `_linop._coil_energy` | pattern, with `mri.energy` for the weights |
-| mask and basis as a packed matrix a sample | `_linop._subspace_kernel`, `_Compose._normal` | pattern, `mri.gram` |
+| identities, a transform against its adjoint, numbers in front | `NormalRules.cpp` (Python's `_linop._simplified` where the library is missing) | done |
+| `C^H C` as the coils' energy | `NormalRules.cpp`, `mri.energy`; `_linop._coil_energy` makes the weights | done |
+| mask and basis as a packed matrix a sample | `NormalRules.cpp`, `mri.gram`; `_linop._gram` makes the weights | done |
 | `N^H N` as a convolution: zero-filled, in units, doubled grid, frequency sets | `NUFFT._toeplitz_made`, `_zero_filled`, `_units`, `_on_the_doubled_grid` | pattern on `mri.nufft`, `mri.transfer`; the schedule is an attribute the planner sets |
 | coil maps, and a model's Jacobian, into every set or unit | `_linop._simplest`, `_through`, `_real_parts`, `_SetWalk._around` | pattern on `mri.sum` |
 | samples on the grid as a table or a mask | `Sampled._normal` | pattern, needs `mri.gather` |
@@ -123,7 +123,8 @@ gap marked "?" has never been measured.
 
 ## Order
 
-1. Cartesian and subspace normal: identities, coil energy, mask and basis.
+1. Cartesian and subspace normal: identities, coil energy, mask and basis. Done;
+   the Python rules go when every platform's wheel has `rewrite_cpu.so`.
 2. The convolution of a non-uniform transform, with the schedule as an attribute,
    and coil maps and Jacobian into its sets and units.
 3. Sums and blocks that share both ends: items, segments, slices, sets of maps.

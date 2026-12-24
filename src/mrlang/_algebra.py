@@ -120,6 +120,8 @@ def _number(value: float | complex) -> str:
 
 def _unscaled(op: LinearOperator) -> tuple[float | complex, LinearOperator]:
     """``op`` as a number times an operator."""
+    if isinstance(op, _Scale):
+        return op.value, Identity(op.ishape)
     if isinstance(op, _Compose) and isinstance(op.factors[0], _Scale):
         rest = _product(op.factors[1:] or [Identity(op.ishape)])
         return op.factors[0].value, rest
