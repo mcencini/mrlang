@@ -540,18 +540,19 @@ def rules_library() -> ctypes.CDLL | None:
     return _module("rules", "cpu", [ctypes.c_void_p, ctypes.c_void_p])
 
 
-def rewrite_library() -> ctypes.CDLL | None:
+def rewrite_library() -> ctypes.CDLL:
     """The compiler's rules for products (compiler/lib/Rewriter): one library
     for all instruction levels."""
     if ("rewrite", "cpu") not in _SMALL:
         path = kernel_path(f"rewrite_cpu{_SUFFIX}")
-        try:
-            lib = ctypes.CDLL(str(path)) if path.is_file() else None
-        except OSError:  # built for a newer system: Python has the same rules
-            lib = None
-        if lib is not None:
-            lib.mrlang_cpu_rewrite.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            lib.mrlang_cpu_rewrite.restype = ctypes.c_int64
+        if not path.is_file():
+            raise RuntimeError(
+                f"{path} is missing, which holds the rules operators are put "
+                "together by: tools/build_rewriter.py builds it"
+            )
+        lib = ctypes.CDLL(str(path))
+        lib.mrlang_cpu_rewrite.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.mrlang_cpu_rewrite.restype = ctypes.c_int64
         _SMALL["rewrite", "cpu"] = lib
     return _SMALL["rewrite", "cpu"]
 

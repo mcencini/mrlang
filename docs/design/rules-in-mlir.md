@@ -62,11 +62,11 @@ What it still takes, not measured here:
 
 | Rule | Where today | Becomes |
 | --- | --- | --- |
-| identities, a transform against its adjoint, numbers in front | `NormalRules.cpp` (Python's `_linop._simplified` where the library is missing) | done |
+| identities, a transform against its adjoint, numbers in front | `NormalRules.cpp` | done |
 | `C^H C` as the coils' energy | `NormalRules.cpp`, `mri.energy`; `_linop._coil_energy` makes the weights | done |
 | mask and basis as a packed matrix a sample | `NormalRules.cpp`, `mri.gram`; `_linop._gram` makes the weights | done |
-| `N^H N` as a convolution: zero-filled, in units, doubled grid, frequency sets | `NUFFT._toeplitz_made`, `_zero_filled`, `_units`, `_on_the_doubled_grid` | pattern on `mri.nufft`, `mri.transfer`; the schedule is an attribute the planner sets |
-| coil maps, and a model's Jacobian, into every set or unit | `_linop._simplest`, `_through`, `_real_parts`, `_SetWalk._around` | pattern on `mri.sum` |
+| `N^H N` as a convolution: zero-filled, in units, doubled grid, frequency sets | `NormalRules.cpp`, one rule (`NufftNormal`) for every schedule; `NUFFT._scheduled` chooses the schedule | done |
+| coil maps, and a model's Jacobian, into every set or unit | `NormalRules.cpp` (`IntoUnits`, on `mri.units`); `_linop._simplest` puts the operators there | done |
 | samples on the grid as a table or a mask | `Sampled._normal` | pattern, needs `mri.gather` |
 | axes a pattern is alike along: no transform (off), moved to the data | `_without_cancelling_transforms`, `rules.h` `readout`, `_rules.decouple` | patterns that read the labels of each axis |
 | regular undersampling as a fold, short transforms | `_lattice._shortened`, `_pattern` | pattern on `mri.fold`; whether the mask is regular is a fact given to it |
@@ -125,10 +125,10 @@ gap marked "?" has never been measured.
 
 ## Order
 
-1. Cartesian and subspace normal: identities, coil energy, mask and basis. Done;
-   the Python rules go when every platform's wheel has `rewrite_cpu.so`.
+1. Cartesian and subspace normal: identities, coil energy, mask and basis. Done.
 2. The convolution of a non-uniform transform, with the schedule as an attribute,
-   and coil maps and Jacobian into its sets and units.
+   and coil maps and Jacobian into its sets and units. Done, and the Python
+   rules are deleted: without `rewrite_cpu.so` no product can be made.
 3. Sums and blocks that share both ends: items, segments, slices, sets of maps.
    This is where new combinations start to work without a case of their own.
 4. Labels: slabs, readout, fold, axis order. Then the planner in C++.
