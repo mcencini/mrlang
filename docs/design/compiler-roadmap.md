@@ -555,7 +555,18 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    the last step of a linear solve, the splits and the first product of the
    next solve are one trip.  Where a split works in the linear solve's memory
    (finite differences, wavelets) one waits for the other.
-7. Next: networks as pieces, stacks, blocks of unrolled networks.
+   No gain to measure (4 cores, `MRLANG_TOGETHER` 0 against 1, two runs each):
+   CG 192^3, 8 coils, 116 and 140 ms against 124 and 137, 702 MiB both; ADMM
+   with an l1 prior, 519 and 537 against 574 and 549 ms, 756 MiB both; CG
+   128^3, rank 4, 271 and 294 against 278 and 265 ms, 339 MiB both.  Every
+   vector of theirs outlives the product, so no array goes away as in FISTA.
+7. **A prior made of others is a list of steps** (`PROX_LIST`, `pieces` in
+   `_native.py`): wavelets on some maps, a bound on one, nothing on the coils,
+   in C++.  T1 from 51 radial images of 386 x 384, 3 coils, synthetic data,
+   one FISTA iteration: 388 ms and 44 MiB with the prior in Python, 348 ms and
+   47 MiB now.  The normal operator, signal model and coil maps included, is
+   335 ms of it.
+8. Next: networks as pieces, stacks, blocks of unrolled networks.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
