@@ -299,12 +299,18 @@ class ADMMBlock(ProximalBlock):
     class State:
         x: torch.Tensor
         b: torch.Tensor
+        #: of a prior whose proximal step C++ knows: what goes into that, z + u.
+        #: The next step takes z and u from it, which costs less than to keep both
+        w: tuple[torch.Tensor, ...]
+        #: of the other priors, such as networks
         z: tuple[torch.Tensor, ...]
         u: tuple[torch.Tensor, ...]
         linear: LinearSolve
-        #: b - (N + rho sum_j G_j^H G_j) x, unless rho changes: the next solve
-        #: starts with one ``A^H A`` less, as in ``mr.admm``
+        #: b - (N + rho sum_j G_j^H G_j) x: the next solve starts with one
+        #: ``A^H A`` less, as in ``mr.admm``.  None: it does not
         e: torch.Tensor | None = None
+        #: for each ``w`` which prior it is of, that prior and the rho of the step
+        after: tuple = ()
         rho: float | torch.Tensor | None = None
         #: of total generalized variation, one a prior that has it
         fields: tuple[torch.Tensor, ...] = ()
@@ -334,10 +340,14 @@ class ADMMBlock(ProximalBlock):
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         G = tuple(p.transform(tuple(b.shape)) for p in self.priors)
-        shapes = [b.shape if g is None else g.oshape for g in G]
-        z, u = (
-            tuple(torch.zeros(s, dtype=b.dtype, device=b.device) for s in shapes)
-            for _ in range(2)  # apart, so that every step is the same list
+        shapes = [tuple(b.shape if g is None else g.oshape) for g in G]
+        one = [self._one(p, s) for p, s in zip(self.priors, shapes, strict=True)]
+        w, z, u = (
+            tuple(b.new_zeros(s) for s, o in zip(shapes, one, strict=True) if o == on)
+            for on in (True, False, False)  # apart: every step is the same list
+        )
+        after = tuple(
+            (j, self.prior_at(j, 0), self._rho(0)) for j, o in enumerate(one) if o
         )
         # Of total generalized variation, whose steps are those of ``mr.admm``.
         v = tuple(
@@ -346,14 +356,12 @@ class ADMMBlock(ProximalBlock):
         x = torch.zeros_like(b) if x0 is None else x0
         precond = bind(self.precond, LinearSolve(G).G, b)
         linear = LinearSolve(G, self.cg_iters, self.cg_tol, precond)
-        e = None
-        if self.rho.numel() == 1:
-            with torch.no_grad():
-                e = b.detach()
-                if x0 is not None:
-                    K = _tape.Plain(normal)
-                    e = K.left(b.detach(), x0.detach(), float(self.rho), linear)
-        return self.State(x, b, z, u, linear, e, fields=v)
+        with torch.no_grad():
+            e = b.detach()
+            if x0 is not None:
+                rho = float(self.rho.reshape(-1)[0])
+                e = _tape.Plain(normal).left(e, x0.detach(), rho, linear)
+        return self.State(x, b, w, z, u, linear, e, after, fields=v)
 
     def recorded(self, state: State, tol: float) -> State:
         # A step of the gradient starts its solve from zero, and has to finish it.
@@ -368,59 +376,125 @@ class ADMMBlock(ProximalBlock):
         at = self.rho[min(k, len(self.rho) - 1)]
         return at if self.rho.requires_grad else float(at)
 
+    @staticmethod
+    def _one(prior, shape) -> bool:
+        """Whether a state has one array of a prior, see ``State.w``."""
+        return _tape.compiled(prior, shape) is not None
+
     def finish(self, t, s: State) -> dict:
         # The priors' step after the last solve does not change the image.
         return {"x": self._solve(t, s)[0]}
 
     def iterate(self, t, s: State) -> dict:
-        x, e, rho, scale, fields = self._solve(t, s)
-        G, alpha = s.linear.transforms, self.value(self.alpha)
-        made, after = [], []
-        for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
+        x, e, rho, duals, fields = self._solve(t, s)
+        alpha, moved = self.value(self.alpha), iter(fields)
+        made = {"x": x, "e": e, "rho": rho}
+        w, z, u, after, behind = [], [], [], [], []
+        for j, (g, (old, dual)) in enumerate(
+            zip(s.linear.transforms, duals, strict=True)
+        ):
             if type(g) is Strained:
                 # The field again, now behind the image and the other way.
-                v = self._move(t, g, x, fields[len(after)], z, u, scale, True)
-                after.append(v)
+                v = self._move(t, g, x, next(moved), (old, dual), True)
+                behind.append(v)
                 image = t.lift(g, x, v)
             else:
                 image = x if g is None else t.apply(g, x)
             if isinstance(alpha, float):
-                old = [(1.0 - alpha, z)]
+                rest = _gathered((1.0 - alpha, old), *dual)
             else:  # the gradient of alpha is one array then, image - z
-                old = [(1.0, z), ((-1.0, alpha), z)]
-            w = t.sum((alpha, image), *old, (scale, u))
-            made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
-        z, u = zip(*made, strict=True) if made else ((), ())
-        made = {"x": x, "z": z, "u": u, "e": e, "rho": rho}
-        return made | {"fields": tuple(after)} if after else made
+                rest = [*_gathered((1.0, old), *dual), ((-1.0, alpha), old)]
+            new, prior = t.sum((alpha, image), *rest), self.prior_at(j, s.k)
+            if self._one(prior, new.shape):
+                w.append(new)
+                after.append((j, prior, rho))
+            else:
+                for to, v in zip((z, u), t.split(prior, new, 1.0 / rho), strict=True):
+                    to.append(v)
+        made |= {"w": tuple(w), "z": tuple(z), "u": tuple(u), "after": tuple(after)}
+        return made | {"fields": tuple(behind)} if behind else made
+
+    def _duals(self, t, s: State, scale) -> list:
+        """For every prior ``z``, and ``scale u`` as the terms of a sum."""
+        found, two = [], zip(s.z, s.u, strict=True)
+        one = {j: (w, *how) for w, (j, *how) in zip(s.w, s.after, strict=True)}
+        for j in range(len(s.linear.transforms)):
+            if j in one:  # by the state: the step may have been another block's
+                w, prior, rho = one[j]
+                z = t.prox(prior, w, 1.0 / rho)
+                less = -scale if isinstance(scale, float) else (-1.0, scale)
+                found.append((z, [(scale, w), (less, z)]))
+            else:
+                z, u = next(two)
+                found.append((z, [(scale, u)]))
+        return found
 
     def _solve(self, t, s: State):
-        """The image, what is left of its equation, ``rho``, what the duals are
-        multiplied by, and the fields."""
+        """The image, what is left of its equation, ``rho``, the duals as
+        ``_duals`` has them, and the fields."""
         G, rho = s.linear.transforms, self._rho(s.k)
-        # The duals carry 1 / rho.
-        same = not self.rho.dim() or s.rho is None
-        before = rho if same else s.rho
-        scale = 1.0 if same else before / rho
-        rhs, fields = [], []
-        for g, z, u in zip(G, s.z, s.u, strict=True):
-            if g is None:
-                rhs += [(rho, z), ((-1.0, before), u)]
-            elif type(g) is Strained:
-                v = self._move(t, g, s.x, s.fields[len(fields)], z, u, scale, False)
+        # The duals carry 1 / rho of the step before: one of several here, or that
+        # of another block.
+        same = s.rho is None or s.rho is rho or _fixed(s.rho, rho) and s.rho == rho
+        scale, e = 1.0 if same else s.rho / rho, s.e
+        if e is not None and not same:
+            with torch.no_grad():
+                for g in s.linear.G:
+                    e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
+        rhs, fields, duals = [], [], self._duals(t, s, scale)
+        for g, (z, dual) in zip(G, duals, strict=True):
+            if type(g) is Strained:
+                v = self._move(t, g, s.x, s.fields[len(fields)], (z, dual), False)
                 fields.append(v)
-                rest = t.sum((1.0, z), (-scale, u), (-1.0, t.lift(g, None, v)))
+                rest = t.sum(*_below(z, dual), (-1.0, t.lift(g, None, v)))
                 rhs.append((rho, t.drop(g, rest)))
+            elif g is None:
+                # By numbers times one scalar, whose gradient is one array then.
+                if isinstance(scale, float):
+                    rhs += [((c, rho), v) for c, v in _below(z, dual)]
+                else:
+                    rhs.append((rho, z))
+                    for c, v in dual:
+                        factor = c[0] if isinstance(c, tuple) else 1.0
+                        rhs.append(((-factor, s.rho), v))
             else:
-                rhs.append((rho, t.apply(g.H, t.sum((1.0, z), (-scale, u)))))
-        if s.e is None:
-            x, e = t.solve(t.sum((1.0, s.b), *rhs), rho, s.linear, s.x), None
+                rhs.append((rho, t.apply(g.H, t.sum(*_below(z, dual)))))
+        if e is None:
+            x = t.solve(t.sum((1.0, s.b), *rhs), rho, s.linear, s.x)
         else:
-            x, e = t.resume(s.b, rhs, rho, s.linear, s.x, s.e)
-        return x, e, rho, scale, fields
+            x, e = t.resume(s.b, rhs, rho, s.linear, s.x, e)
+        return x, e, rho, duals, fields
 
     @staticmethod
-    def _move(t, g: Strained, x, v, z, u, scale, back: bool):
+    def _move(t, g: Strained, x, v, split, back: bool):
         """``Strained.move``: a field nearer to its best place for an image."""
-        rest = t.sum((1.0, z), (-scale, u), (-1.0, t.lift(g, x, v)))
+        rest = t.sum(*_below(*split), (-1.0, t.lift(g, x, v)))
         return t.sum((1.0, v), (1.0, t.sweep(g, t.drop(g, rest, True), back)))
+
+
+def _fixed(*values) -> bool:
+    return all(isinstance(v, float) for v in values)
+
+
+def _gathered(*terms) -> list:
+    """Terms of a sum, those of one array with numbers before it as one."""
+    out: list = []
+    for c, v in terms:
+        for i, (d, w) in enumerate(out):
+            if w is v and isinstance(c, float) and isinstance(d, float):
+                out[i] = (c + d, v)
+                break
+        else:
+            out.append((c, v))
+    return [(c, v) for c, v in out if not (isinstance(c, float) and c == 0.0)]
+
+
+def _below(z, dual) -> list:
+    """The terms of ``z - scale u``."""
+
+    def less(c):
+        if isinstance(c, float):
+            return -c
+        return (-c[0], c[1]) if isinstance(c, tuple) else (-1.0, c)
+
+    return _gathered((1.0, z), *((less(c), v) for c, v in dual))
