@@ -1,6 +1,7 @@
 """Networks as denoisers: patches, half precision, fused norms, unrolling."""
 
 import copy
+import gc
 import math
 
 import mrlang as mr
@@ -825,11 +826,17 @@ def test_activations_are_handed_back(home):
     net = mr.nets.UNet(2, widths=(32, 64), noise=True)
     x = cplx(96, 64, 64, seed=3).to(home)
     D = mr.Denoiser(net, 64)
+
+    def idle():
+        return torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    before = idle()  # blocks that tensors of other tests hold a part of
     with torch.no_grad():
         D(x, 0.1)
         D(x, 0.1)
-    idle = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-    assert idle <= _denoiser._KEPT
+    assert idle() - before <= _denoiser._KEPT
 
 
 @CUDA
