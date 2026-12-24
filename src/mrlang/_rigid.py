@@ -221,6 +221,9 @@ class _Read(ctypes.Structure):
         *[(n, _INT) for n in ("residues", "g", "groups", "way", "space")],
         *[(n, _PTR) for n in ("kernels", "onto_x", "onto_y", "scale")],
         *[(n, _INT) for n in ("my", "mx")],
+        *[(n, _PTR) for n in ("deep_fold", "deep_small", "deep_residue")],
+        *[(n, _PTR) for n in ("deep_first", "meet", "meets", "pair")],
+        *[(n, _INT) for n in ("places", "deep_residues", "deep_g")],
     ]
 
 
@@ -233,7 +236,8 @@ def _takes_kernels(kind: str) -> bool:
     from ._runtime import rigid_library
 
     lib = rigid_library(kind)
-    return lib is None or hasattr(lib, f"mrlang_{kind}_rigid_version")
+    version = None if lib is None else getattr(lib, f"mrlang_{kind}_rigid_version", int)
+    return version is None or version() >= 3
 
 
 def _entry(device: torch.device):
@@ -446,13 +450,14 @@ def _phases(k: torch.Tensor, r: torch.Tensor, n: int) -> torch.Tensor:
     return torch.polar(torch.ones_like(turns), -2 * math.pi * turns)
 
 
-def _folding(rows: torch.Tensor, n: int) -> int:
+def _folding(rows: torch.Tensor, n: int, finer: int = 1) -> int:
     """How many pieces to fold a line of ``n`` into before the transform onto
     ``rows``: every residue that occurs costs a sum over the line, and every row
-    one over a piece.  Pieces and residues have to fit a card's shared memory."""
+    one over a piece.  Pieces and residues have to fit a card's shared memory.
+    ``rows`` are in steps of ``1 / finer`` of a row."""
 
     def cost(g):
-        residues = len(torch.unique(rows % g))
+        residues = len(torch.unique(rows % (g * finer)))
         if g > 1 and residues + g > MOST_FOLDED:
             return math.inf
         return residues * n + len(rows) * (n // g)
@@ -487,10 +492,45 @@ def _coupled(along: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return start.to(torch.int32), member.to(torch.int32)
 
 
-def _shot_tables(lines, across, ny, weights) -> dict:
+def _spectrum(k: torch.Tensor, ny: int, my: int, wide: int) -> dict:
+    """Where rows ``k`` meet the image's spectrum along y, for coils as ``my``
+    frequencies of a grid of ``wide``: a coil's row is the sum over its
+    frequencies ``f`` of that times the image's spectrum at ``k - f``.  So the
+    image is transformed once, onto these places, whatever the coils."""
+    finest = math.lcm(ny, wide)
+    finer, f = finest // ny, torch.arange(my) - my // 2
+    q = (k[:, None] * finer - f * (finest // wide)) % finest
+    q, meet = torch.unique(q, return_inverse=True)
+    g = _folding(q, ny, finer)
+    residues, residue = torch.unique(q % (g * finer), return_inverse=True)
+    order = torch.argsort(residue, stable=True)  # as the rows of a shot are
+    back = torch.empty_like(order)
+    back[order] = torch.arange(len(order))
+    q, residue, meet = q[order], residue[order], back[meet]
+    first = torch.zeros(len(residues) + 1, dtype=torch.int64)
+    first[1:] = torch.bincount(residue, minlength=len(residues)).cumsum(0)
+    meets = torch.zeros(len(q) + 1, dtype=torch.int64)
+    meets[1:] = torch.bincount(meet.reshape(-1), minlength=len(q)).cumsum(0)
+    pair = torch.argsort(meet.reshape(-1), stable=True)
+    near = torch.arange(ny // g) - ny // 2
+    small = _phases(q, near, finest) / math.sqrt(ny * wide)
+    return {
+        "deep_fold": _phases(residues, torch.arange(g), g * finer).to(torch.complex64),
+        "deep_small": small.to(torch.complex64),
+        "deep_residue": residue.to(torch.int32),
+        "deep_first": first.to(torch.int32),
+        "meet": meet.to(torch.int32).contiguous(),
+        "meets": meets.to(torch.int32),
+        "pair": ((pair // my) * 65536 + pair % my).to(torch.int32),
+        "deep_g": g,
+    }
+
+
+def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
     """What reading the lines ``(count, 2)``, partition and phase encode, takes.
 
-    ``across`` is ``(partitions, z)``; ``weights`` ``(count)`` or None."""
+    ``across`` is ``(partitions, z)``; ``weights`` ``(count)`` or None; ``kernel``
+    the frequencies along y of maps kept as kernels and the grid they are of."""
     partition, y = lines[:, 0], lines[:, 1]
     rows, row = torch.unique(y, return_inverse=True)
     k = rows - ny // 2
@@ -541,7 +581,17 @@ def _shot_tables(lines, across, ny, weights) -> dict:
         "group": group,
         "member": member,
         "g": g,
+        **({} if kernel is None else _spectrum(k, ny, *kernel)),
     }
+
+
+def _kernel_along_y(maps) -> tuple[int, int] | None:
+    """The frequencies that maps kept as kernels have along y, and of what grid."""
+    if not isinstance(maps, KernelMaps):
+        return None
+    ny = maps.shape[2]
+    wide = max(ny, round(maps.oversampling * ny))
+    return min(maps.kernels.shape[2], wide), wide
 
 
 def _made_in_tiles(maps) -> tuple:
@@ -640,15 +690,20 @@ class _ShotLines(LinearOperator):
     def _room(self, t: dict, way: int) -> int:
         """What a card's kernels hold between them: half a volume, or what one
         coil takes at least."""
+        return max(self._least(t, way), math.prod(self.grid) // 2)
+
+    def _least(self, t: dict, way: int) -> int:
         nz, ny, nx = self.grid
-        # Where the maps are kernels, their lines on x of a coil's partition.
-        maps = 0 if self.kernels[0] is None else self.kernels[0].shape[2]
+        rows, sets = t["residue"].numel(), t["group"][1:] - t["group"][:-1]
+        many = int(sets.max()) if way == NORMAL else nz
+        if self.kernels[0] is None:
+            return many * (ny + rows) * nx if way == NORMAL else nz * rows * nx
+        # The image's spectrum, a coil's kernels, the transform's half way.
+        places, my = t["deep_residue"].numel(), self.kernels[0].shape[2]
+        half = t["deep_fold"].shape[0] * t["deep_small"].shape[1]
         if way == NORMAL:
-            sets = t["group"][1:] - t["group"][:-1]
-            least = int(sets.max()) * (ny + t["residue"].numel() + maps) * nx
-        else:
-            least = (nz * t["residue"].numel() + maps) * nx
-        return max(least, nz * ny * nx // 2)
+            return many * (2 * places + max(rows + my, half)) * nx
+        return (nz * rows + places + max(my, half)) * nx
 
     def _through(self, s: int, way: int, image, lines=None) -> None:
         """The coils and the transform onto the lines of shot ``s``, or back."""
@@ -684,8 +739,15 @@ class _ShotLines(LinearOperator):
             *(coils, nz, ny, nx, t["row"].numel(), len(t["residue"])),
             *(len(t["fold"]), t["g"], len(t["group"]) - 1, way, 0),
             *map(_at, self.kernels),
-            *((0, 0) if self.kernels[0] is None else self.kernels[0].shape[2:]),
         )
+        if self.kernels[0] is not None:
+            problem.my, problem.mx = self.kernels[0].shape[2:]
+            for name in ("fold", "small", "residue", "first"):
+                setattr(problem, f"deep_{name}", _at(t[f"deep_{name}"]))
+            for name in ("meet", "meets", "pair"):
+                setattr(problem, name, _at(t[name]))
+            problem.places = t["deep_residue"].numel()
+            problem.deep_residues, problem.deep_g = len(t["deep_fold"]), t["deep_g"]
         problem.space = room = self._room(t, way)
         _call(image.device, read=problem, room=room)
         if way == READ:
@@ -1033,7 +1095,9 @@ class ShotSense:
                         else v
                     )
                 )
-                for k, v in _shot_tables(p, across, ny, w).items()
+                for k, v in _shot_tables(
+                    p, across, ny, w, _kernel_along_y(maps)
+                ).items()
             }
             for p, w in zip(shots, parts, strict=True)
         ]

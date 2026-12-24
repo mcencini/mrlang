@@ -32,9 +32,10 @@ constexpr int SPAN = 4;              // positions of a folded line staged at a t
 constexpr int SEEN = 64;             // and the most values along y that they are
 constexpr int EACH = 8;              // values along y that a thread has at a time
 constexpr int MOST = 12;             // warps of a block that sums over the coils
+constexpr int SIDE = 4;              // coils side by side in the registers of a thread
 constexpr size_t SHARED = 46 * 1024; // of a block's 48 KiB, for what a kernel stages
 #else
-constexpr int WIDE = 4, LANES = 2, ROWS = 4, SPAN = 2, EACH = 2, MOST = 3,
+constexpr int WIDE = 4, LANES = 2, ROWS = 4, SPAN = 2, EACH = 2, MOST = 3, SIDE = 2,
               SEEN = 1 << 20; // a test's lanes are threads
 constexpr size_t SHARED = 1024;
 #endif
@@ -85,8 +86,7 @@ struct Batch {
   const cx *lines;
 };
 
-/// The batch's coil kernels taken onto x: `my` lines of a coil's partition, of
-/// which the kernels below make its map as they need it.
+/// The batch's coil kernels taken onto x: `my` lines of a coil's partition.
 __global__ void k_onto_x(Read p, Batch b, cx *lines) {
   const Place at(p.nx, WIDE);
   const uint32_t my = uint32_t(p.my), many = uint32_t(b.many);
@@ -110,42 +110,32 @@ template <int R> __device__ __forceinline__ cx pick(const cx (&one)[R], int r) {
   return v;
 }
 
-/// How a block of the two kernels below is laid out: `lanes` warps, `span`
-/// places of the folded line at a time, and whether the lines that maps are made
-/// of, and the matrix that makes them, are staged.
+/// How a block of the two kernels below is laid out: `lanes` warps and `span`
+/// places of the folded line at a time.
 struct Shape {
   int lanes, span;
-  bool kept;
 };
 
 /// Partitions of the image, seen by a coil a lane, onto the rows.  `R`: the most
 /// residues that the rows have, their folded lines in registers, or 0: any number,
-/// in shared memory.  `MADE`: maps come from the batch's lines.
-template <int R, bool MADE> __global__ void k_read(Read p, Batch b, cx *rows, Shape by) {
-  // small[ROWS][span], fold[residues][g], image[g][span][WIDE], onto_y[g][span][my],
-  // line[lanes][my][WIDE], folded[residues][threads]
+/// in shared memory.
+template <int R> __global__ void k_read(Read p, Batch b, cx *rows, Shape by) {
+  // small[ROWS][span], fold[residues][g], image[g][span][WIDE], folded[residues][threads]
   extern __shared__ cx staged[];
   __shared__ int residue[ROWS];
   const Place at(p.nx, WIDE);
   const int tid = threadIdx.x, threads = blockDim.x, m = int(p.ny / p.g), g = int(p.g);
-  const int nx = int(p.nx), my = int(p.my), residues = int(p.residues), span = by.span;
+  const int nx = int(p.nx), residues = int(p.residues), span = by.span;
   const uint32_t many = uint32_t(b.many), i = at.unit % many;
   const int64_t c = at.unit / many * by.lanes + at.lane, z = p.member[b.first + i];
   const bool within = at.x < nx, live = within && c < b.coils;
-  const cx *map = !MADE && live ? p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x : nullptr;
-  const cx *line = MADE && live ? b.lines + (c * b.many + i) * my * nx + at.x : nullptr;
+  const cx *map = live ? p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x : nullptr;
   const cx *image = p.image + z * p.ny * nx + at.x;
-  const float *scale = MADE && p.scale ? p.scale + z * p.ny * nx + at.x : nullptr;
-  cx *fold = staged + ROWS * span, *seen = fold + residues * g, *onto = seen + g * span * WIDE;
-  cx *mine = onto + (MADE && by.kept ? g * span * my : 0);
-  cx *folded = mine + (MADE && by.kept ? by.lanes * my * WIDE : 0) + tid;
-  mine += at.lane * my * WIDE + at.tx;
+  cx *fold = staged + ROWS * span, *seen = fold + residues * g;
+  cx *folded = seen + g * span * WIDE + tid;
 
   for (int k = tid; k < residues * g; k += threads)
     fold[k] = p.fold[k];
-  if (MADE && by.kept)
-    for (int k = 0; k < my; ++k)
-      mine[k * WIDE] = live ? line[int64_t(k) * nx] : cx{0, 0};
   for (int64_t j0 = 0; j0 < p.rows; j0 += ROWS) {
     const int left = int(p.rows - j0 < ROWS ? p.rows - j0 : ROWS);
     cx acc[ROWS];
@@ -164,16 +154,8 @@ template <int R, bool MADE> __global__ void k_read(Read p, Batch b, cx *rows, Sh
       }
       for (int k = at.lane; k < g * span; k += by.lanes) {
         const int64_t y = k / span * m + t0 + k % span;
-        cx v{0, 0};
-        if (within && k % span < some)
-          v = scale ? scale[y * nx] * image[y * nx] : image[y * nx];
-        seen[k * WIDE + at.tx] = v;
+        seen[k * WIDE + at.tx] = within && k % span < some ? image[y * nx] : cx{0, 0};
       }
-      if (MADE && by.kept)
-        for (int k = tid; k < g * span * my; k += threads) {
-          const int e = k / my, t = e % span;
-          onto[k] = t < some ? p.onto_y[(e / span * m + t0 + t) * my + k % my] : cx{0, 0};
-        }
       __syncthreads();
       if (!live)
         continue;
@@ -190,18 +172,7 @@ template <int R, bool MADE> __global__ void k_read(Read p, Batch b, cx *rows, Sh
           cx v[EACH];
 #pragma unroll
           for (int e = 0; e < EACH; ++e)
-            v[e] = !MADE && s0 + e < g ? map[int64_t((s0 + e) * m + t0 + t) * nx] : cx{0, 0};
-          if (MADE)
-            for (int k = 0; k < my; ++k) {
-              const cx of = by.kept ? mine[k * WIDE] : line[int64_t(k) * nx];
-#pragma unroll
-              for (int e = 0; e < EACH; ++e)
-                if (s0 + e < g)
-                  add_times(v[e],
-                            by.kept ? onto[((s0 + e) * span + t) * my + k]
-                                    : p.onto_y[int64_t((s0 + e) * m + t0 + t) * my + k],
-                            of);
-            }
+            v[e] = s0 + e < g ? map[int64_t((s0 + e) * m + t0 + t) * nx] : cx{0, 0};
 #pragma unroll
           for (int e = 0; e < EACH; ++e) {
             const int s = s0 + e;
@@ -235,27 +206,22 @@ template <int R, bool MADE> __global__ void k_read(Read p, Batch b, cx *rows, Sh
 void read(const Read &p, const Batch &b, cx *rows) {
   const cudaStream_t stream = nullptr;
   const int R = p.residues <= 2 ? int(p.residues) : p.residues <= 4 ? 4 : 0;
-  Shape by{LANES, SPAN, b.lines != nullptr};
+  Shape by{LANES, SPAN};
   const auto room = [&] {
-    const int64_t made = by.kept ? p.my * (p.g * by.span + by.lanes * WIDE) : 0;
-    return sizeof(cx) * size_t((ROWS + p.g * WIDE) * by.span + p.residues * p.g + made +
+    return sizeof(cx) * size_t((ROWS + p.g * WIDE) * by.span + p.residues * p.g +
                                (R ? 0 : p.residues * WIDE * by.lanes));
   };
   while (by.span > 1 && (room() > SHARED || p.g * by.span > SEEN))
     by.span /= 2;
   while (by.lanes > 1 && room() > SHARED)
     by.lanes /= 2;
-  if (room() > SHARED)
-    by.kept = false, by.lanes = 1;
   const unsigned all = blocks(p.nx, b.many * ((b.coils + by.lanes - 1) / by.lanes), 1);
   const int threads = WIDE * by.lanes;
-#define READ_ROWS(r, made)                                                                         \
-  if (R == r && made == (b.lines != nullptr)) {                                                    \
-    k_read<r, made><<<all, threads, room(), stream>>>(p, b, rows, by);                             \
+#define READ_ROWS(r)                                                                               \
+  if (R == r) {                                                                                    \
+    k_read<r><<<all, threads, room(), stream>>>(p, b, rows, by);                                   \
   }
-  READ_ROWS(1, false)
-  READ_ROWS(2, false) READ_ROWS(4, false) READ_ROWS(0, false) READ_ROWS(1, true) READ_ROWS(2, true)
-      READ_ROWS(4, true) READ_ROWS(0, true)
+  READ_ROWS(1) READ_ROWS(2) READ_ROWS(4) READ_ROWS(0)
 #undef READ_ROWS
 }
 
@@ -263,14 +229,13 @@ void read(const Read &p, const Batch &b, cx *rows) {
 /// partitions lie as in the batch (`packed`) or as in the image.  A block does
 /// `span` places of the folded line and so `span` g values along y, `EACH` to a
 /// thread, which stay in its registers while the coils pass.
-template <bool MADE>
 __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, Shape by) {
   // row[ROWS][WIDE], small[ROWS][span], turned[residues][span][WIDE],
-  // fold[residues][g], onto_y[span g][my], line[my][WIDE]
+  // fold[residues][g]
   extern __shared__ cx staged[];
   __shared__ int residue[ROWS];
   const Place at(p.nx, WIDE);
-  const int m = int(p.ny / p.g), g = int(p.g), nx = int(p.nx), my = int(p.my);
+  const int m = int(p.ny / p.g), g = int(p.g), nx = int(p.nx);
   const int residues = int(p.residues), lanes = by.lanes, span = by.span;
   const int tid = threadIdx.x, threads = blockDim.x;
   const uint32_t many = uint32_t(b.many), i = at.unit % many;
@@ -278,8 +243,7 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
   const bool live = at.x < nx;
   const int64_t z = p.member[b.first + i];
   cx *small = staged + ROWS * WIDE, *turned = small + ROWS * span;
-  cx *fold = turned + residues * span * WIDE, *onto = fold + residues * g;
-  cx *mine = onto + span * g * my + at.tx;
+  cx *fold = turned + residues * span * WIDE;
   // The thread's values along y: piece s of the line, at place t.
   int s[EACH], t[EACH];
   bool has[EACH];
@@ -293,14 +257,8 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
   }
   for (int k = tid; k < residues * g; k += threads)
     fold[k] = p.fold[k];
-  if (MADE && by.kept)
-    for (int k = tid; k < span * g * my; k += threads) {
-      const int n = k / my, at_t = t0 + n / g;
-      onto[k] = at_t < m ? p.onto_y[int64_t(n % g * m + at_t) * my + k % my] : cx{0, 0};
-    }
   for (int64_t c = 0; c < b.coils; ++c) {
     const cx *row = rows + (c * b.held + b.first - b.base + i) * p.rows * nx + at.x;
-    const cx *line = MADE ? b.lines + (c * b.many + i) * my * nx + at.x : nullptr;
     for (int64_t j0 = 0; j0 < p.rows; j0 += ROWS) {
       const int left = int(p.rows - j0 < ROWS ? p.rows - j0 : ROWS);
       __syncthreads();
@@ -312,9 +270,6 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
         for (int k = tid; k < left * span; k += threads)
           small[k] = t0 + k % span < m ? p.small[(j0 + k / span) * m + t0 + k % span] : cx{0, 0};
       }
-      if (MADE && by.kept && j0 == 0)
-        for (int k = at.lane; k < my; k += lanes)
-          mine[k * WIDE] = live ? line[int64_t(k) * nx] : cx{0, 0};
       __syncthreads();
       for (int k = at.lane; k < residues * span; k += lanes) {
         const int r = k / span, of = k % span;
@@ -329,26 +284,10 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
     if (!live)
       continue;
     cx v[EACH];
-    if (MADE) {
+    const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x;
 #pragma unroll
-      for (int e = 0; e < EACH; ++e)
-        v[e] = cx{0, 0};
-      for (int k = 0; k < my; ++k) {
-        const cx of = by.kept ? mine[k * WIDE] : line[int64_t(k) * nx];
-#pragma unroll
-        for (int e = 0; e < EACH; ++e)
-          if (has[e])
-            add_times(v[e],
-                      by.kept ? onto[(t[e] * g + s[e]) * my + k]
-                              : p.onto_y[int64_t(s[e] * m + t0 + t[e]) * my + k],
-                      of);
-      }
-    } else {
-      const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x;
-#pragma unroll
-      for (int e = 0; e < EACH; ++e)
-        v[e] = has[e] ? map[int64_t(s[e] * m + t0 + t[e]) * nx] : cx{0, 0};
-    }
+    for (int e = 0; e < EACH; ++e)
+      v[e] = has[e] ? map[int64_t(s[e] * m + t0 + t[e]) * nx] : cx{0, 0};
 #pragma unroll
     for (int e = 0; e < EACH; ++e)
       if (has[e]) {
@@ -364,31 +303,236 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
   for (int e = 0; e < EACH; ++e)
     if (has[e]) {
       const int64_t y = int64_t(s[e] * m + t0 + t[e]) * nx;
-      if (MADE && p.scale)
-        acc[e] = p.scale[z * plane + y + at.x] * acc[e];
       to[y] = to[y] + acc[e];
     }
 }
 void spread(const Read &p, const Batch &b, const cx *rows, cx *out, bool packed) {
   const cudaStream_t stream = nullptr;
   const int m = int(p.ny / p.g), g = int(p.g);
-  Shape by{1, std::min({m, ROWS * 2, std::max(1, MOST * EACH / g)}), b.lines != nullptr};
+  Shape by{1, std::min({m, ROWS * 2, std::max(1, MOST * EACH / g)})};
   const auto room = [&] {
-    const int64_t made = by.kept ? p.my * (by.span * g + WIDE) : 0;
-    return sizeof(cx) * size_t(ROWS * (WIDE + by.span) + p.residues * (by.span * WIDE + g) + made);
+    return sizeof(cx) * size_t(ROWS * (WIDE + by.span) + p.residues * (by.span * WIDE + g));
   };
   while (by.span > 1 && room() > SHARED)
     --by.span;
-  if (room() > SHARED)
-    by.kept = false;
   by.lanes = (by.span * g + EACH - 1) / EACH;
   const unsigned all = blocks(p.nx, b.many * ((m + by.span - 1) / by.span), 1);
-  const int threads = WIDE * by.lanes;
-  if (b.lines) {
-    k_spread<true><<<all, threads, room(), stream>>>(p, b, rows, out, packed, by);
-  } else {
-    k_spread<false><<<all, threads, room(), stream>>>(p, b, rows, out, packed, by);
+  k_spread<<<all, WIDE * by.lanes, room(), stream>>>(p, b, rows, out, packed, by);
+}
+
+// ------------------------------------------------ coils as kernels: the spectrum
+
+/// Half of the transform along y between the batch's partitions of the image and
+/// the places of their spectrum, `half` being what lies between the two:
+/// (partition, residue, place of the folded line, x).  SMALL: between that and
+/// the spectrum.  BACK: the adjoint, which `add`s to the image or replaces it.
+template <bool SMALL, bool BACK>
+__global__ void k_deep(Read p, Batch b, const cx *from, cx *to, int wide, int lanes, bool add) {
+  extern __shared__ cx staged[]; // (inputs, wide)
+  const Place at(p.nx, wide);
+  const int m = int(p.ny / p.deep_g), g = int(p.deep_g), residues = int(p.deep_residues);
+  // A block has a residue of a partition, or a place of its folded line.
+  const uint32_t each = SMALL ? uint32_t(residues) : uint32_t(m);
+  const int64_t i = at.unit / each, nx = p.nx;
+  const int own = int(at.unit % each), lane = at.lane;
+  const bool live = i < b.many && at.x < nx;
+  if (!live) {
+    __syncthreads();
+    return;
   }
+  const int64_t z = p.member[b.first + i];
+  const int q0 = SMALL ? p.deep_first[own] : 0;
+  const int outer = SMALL ? p.deep_first[own + 1] - q0 : residues, inner = SMALL ? m : g;
+  const int inputs = BACK ? outer : inner, outputs = BACK ? inner : outer;
+  // Where the numbers lie: the half way, and at the other end.
+  const int64_t half0 = (i * residues + (SMALL ? own : 0)) * m + (SMALL ? 0 : own);
+  const int64_t half1 = SMALL ? 1 : m;
+  const int64_t end0 = SMALL ? i * p.places + q0 : z * p.ny + own, end1 = SMALL ? 1 : m;
+  const bool from_half = SMALL != BACK;
+  const float *scale = !SMALL && p.scale ? p.scale + at.x : nullptr;
+  for (int k = lane; k < inputs; k += lanes) {
+    const int64_t e = from_half ? half0 + k * half1 : end0 + k * end1;
+    cx v = from[e * nx + at.x];
+    if (!BACK && scale)
+      v = scale[e * nx] * v;
+    staged[k * wide + at.tx] = v;
+  }
+  __syncthreads();
+  const cx *matrix = SMALL ? p.deep_small + int64_t(q0) * m : p.deep_fold;
+  for (int o = lane; o < outputs; o += lanes) {
+    cx v{0, 0};
+    for (int k = 0; k < inputs; k += 4) {
+      cx w[4], x[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e)
+        if (k + e < inputs) {
+          w[e] = BACK ? matrix[(k + e) * inner + o] : matrix[o * inner + k + e];
+          x[e] = staged[(k + e) * wide + at.tx];
+        }
+#pragma unroll
+      for (int e = 0; e < 4; ++e)
+        if (k + e < inputs) {
+          if (BACK)
+            add_conj_times(v, w[e], x[e]);
+          else
+            add_times(v, w[e], x[e]);
+        }
+    }
+    const int64_t e = from_half ? end0 + o * end1 : half0 + o * half1;
+    if (BACK && scale)
+      v = scale[e * nx] * v;
+    cx *out = to + e * nx + at.x;
+    *out = BACK && !SMALL && add ? *out + v : v;
+  }
+}
+
+/// A batch's rows: every coil's kernels on x with the image's spectrum around a
+/// row.  A lane has a row at a time, for `SIDE` coils.
+__global__ void k_meet(Read p, Batch b, const cx *spectrum, cx *rows, int lanes, bool kept) {
+  extern __shared__ cx staged[]; // (SIDE, my, WIDE)
+  const Place at(p.nx, WIDE);
+  const uint32_t many = uint32_t(b.many);
+  const int64_t i = at.unit % many, c0 = int64_t(at.unit / many) * SIDE, nx = p.nx;
+  const int my = int(p.my);
+  if (at.x >= nx) {
+    __syncthreads();
+    return;
+  }
+  const auto line = [&](int c, int k) {
+    return b.lines + (((c0 + c) * b.many + i) * my + k) * nx + at.x;
+  };
+  if (kept)
+    for (int k = at.lane; k < SIDE * my; k += lanes)
+      staged[k * WIDE + at.tx] = c0 + k / my < b.coils ? *line(k / my, k % my) : cx{0, 0};
+  __syncthreads();
+  const cx *of = spectrum + i * p.places * nx + at.x;
+  for (int j = at.lane; j < p.rows; j += lanes) {
+    const int32_t *meet = p.meet + int64_t(j) * my;
+    cx acc[SIDE];
+#pragma unroll
+    for (int c = 0; c < SIDE; ++c)
+      acc[c] = cx{0, 0};
+    for (int k = 0; k < my; k += 4) {
+      cx v[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e)
+        v[e] = k + e < my ? of[meet[k + e] * nx] : cx{0, 0};
+#pragma unroll
+      for (int e = 0; e < 4; ++e)
+        if (k + e < my)
+#pragma unroll
+          for (int c = 0; c < SIDE; ++c)
+            if (c0 + c < b.coils)
+              add_times(acc[c], kept ? staged[(c * my + k + e) * WIDE + at.tx] : *line(c, k + e),
+                        v[e]);
+    }
+#pragma unroll
+    for (int c = 0; c < SIDE; ++c)
+      if (c0 + c < b.coils)
+        rows[(((c0 + c) * b.held + b.first - b.base + i) * p.rows + j) * nx + at.x] = acc[c];
+  }
+}
+
+/// The adjoint, summed over the coils of the batch and added to the spectrum.  A
+/// block has `lanes` EACH places of a partition, which stay in its registers
+/// while the coils pass.
+__global__ void k_part(Read p, Batch b, const cx *rows, cx *spectrum, int lanes, bool kept) {
+  extern __shared__ cx staged[]; // row[rows][WIDE], line[my][WIDE]
+  const Place at(p.nx, WIDE);
+  const uint32_t many = uint32_t(b.many);
+  const int64_t i = at.unit % many, nx = p.nx;
+  const int my = int(p.my), all = int(p.rows);
+  const int q0 = int(at.unit / many) * lanes * EACH + at.lane;
+  const bool live = at.x < nx;
+  int from[EACH], to[EACH];
+  cx acc[EACH];
+#pragma unroll
+  for (int e = 0; e < EACH; ++e) {
+    const int q = q0 + e * lanes;
+    const bool has = live && q < p.places;
+    from[e] = has ? p.meets[q] : 0, to[e] = has ? p.meets[q + 1] : 0;
+    acc[e] = cx{0, 0};
+  }
+  for (int64_t c = 0; c < b.coils; ++c) {
+    const cx *row = rows + (c * b.held + b.first - b.base + i) * p.rows * nx + at.x;
+    const cx *line = b.lines + (c * b.many + i) * my * nx + at.x;
+    if (kept) {
+      __syncthreads();
+      for (int k = at.lane; k < all + my; k += lanes)
+        staged[k * WIDE + at.tx] = live ? (k < all ? row[k * nx] : line[(k - all) * nx]) : cx{0, 0};
+      __syncthreads();
+    }
+#pragma unroll
+    for (int e = 0; e < EACH; ++e)
+      for (int n = from[e]; n < to[e]; ++n) {
+        const int j = p.pair[n] >> 16, k = p.pair[n] & 0xffff;
+        add_conj_times(acc[e], kept ? staged[(all + k) * WIDE + at.tx] : line[k * nx],
+                       kept ? staged[j * WIDE + at.tx] : row[j * nx]);
+      }
+  }
+  cx *out = spectrum + i * p.places * nx + at.x;
+#pragma unroll
+  for (int e = 0; e < EACH; ++e)
+    if (live && q0 + e * lanes < p.places) {
+      cx *one = out + (q0 + e * lanes) * nx;
+      *one = *one + acc[e];
+    }
+}
+
+/// The width of a tile of which `many` numbers fit into shared memory; 0 if
+/// none does.
+int width(int64_t many) {
+  int wide = WIDE;
+  while (wide && many * wide * int64_t(sizeof(cx)) > 32 * 1024)
+    wide /= 2;
+  return wide;
+}
+
+/// Numbers half way to the spectrum, for a partition.
+int64_t half_room(const Read &p) {
+  return p.kernels ? p.deep_residues * (p.ny / p.deep_g) * p.nx : 0;
+}
+
+/// The spectrum of the batch's partitions, or back (`add`ed to the image).
+void to_spectrum(const Read &p, const Batch &b, cx *half, cx *spectrum) {
+  const cudaStream_t stream = nullptr;
+  const int64_t m = p.ny / p.deep_g;
+  const int one = width(p.deep_g), two = width(m);
+  k_deep<false, false>
+      <<<blocks(p.nx, b.many * m, 1, one), BLOCK, sizeof(cx) * size_t(p.deep_g * one), stream>>>(
+          p, b, p.image, half, one, BLOCK / one, false);
+  k_deep<true, false>
+      <<<blocks(p.nx, b.many * p.deep_residues, 1, two), BLOCK, sizeof(cx) * size_t(m * two),
+         stream>>>(p, b, half, spectrum, two, BLOCK / two, false);
+}
+void from_spectrum(const Read &p, const Batch &b, const cx *spectrum, cx *half, bool add) {
+  const cudaStream_t stream = nullptr;
+  const int64_t m = p.ny / p.deep_g;
+  const int one = width(m), two = width(p.deep_residues);
+  k_deep<true, true>
+      <<<blocks(p.nx, b.many * p.deep_residues, 1, one), BLOCK, sizeof(cx) * size_t(m * one),
+         stream>>>(p, b, spectrum, half, one, BLOCK / one, false);
+  k_deep<false, true>
+      <<<blocks(p.nx, b.many * m, 1, two), BLOCK, sizeof(cx) * size_t(p.deep_residues * two),
+         stream>>>(p, b, half, p.image, two, BLOCK / two, add);
+}
+
+void meet(const Read &p, const Batch &b, const cx *spectrum, cx *rows) {
+  const cudaStream_t stream = nullptr;
+  const size_t room = sizeof(cx) * size_t(SIDE * p.my * WIDE);
+  const bool kept = room <= SHARED;
+  const int lanes = int(std::min<int64_t>(p.rows, 2 * LANES));
+  k_meet<<<blocks(p.nx, b.many * ((b.coils + SIDE - 1) / SIDE), 1), WIDE * lanes, kept ? room : 0,
+           stream>>>(p, b, spectrum, rows, lanes, kept);
+}
+void part(const Read &p, const Batch &b, const cx *rows, cx *spectrum) {
+  const cudaStream_t stream = nullptr;
+  const size_t room = sizeof(cx) * size_t((p.rows + p.my) * WIDE);
+  const bool kept = room <= SHARED;
+  const int lanes = int(std::min<int64_t>((p.places + EACH - 1) / EACH, MOST));
+  const int64_t each = lanes * EACH;
+  k_part<<<blocks(p.nx, b.many * ((p.places + each - 1) / each), 1), WIDE * lanes, kept ? room : 0,
+           stream>>>(p, b, rows, spectrum, lanes, kept);
 }
 
 /// What the normal does along z, on whole groups of partitions in place.
@@ -883,7 +1027,8 @@ void move(const Move &m) {
     k_shear<a, v><<<count, PASS, room, stream>>>(m, r, l, wide, !taken, given);                    \
   }
       SHEAR(0, 1)
-      SHEAR(1, 1) SHEAR(2, 1) SHEAR(0, 2) SHEAR(1, 2) SHEAR(2, 2)
+      SHEAR(1, 1)
+      SHEAR(2, 1) SHEAR(0, 2) SHEAR(1, 2) SHEAR(2, 2)
 #undef SHEAR
           taken = true;
       continue;
@@ -911,15 +1056,6 @@ void move(const Move &m) {
 
 // ------------------------------------------------------------- a shot's lines
 
-/// The width of a tile of which `many` partitions fit into shared memory; 0 if
-/// none does.
-int width(int64_t many) {
-  int wide = WIDE;
-  while (wide && many * wide * int64_t(sizeof(cx)) > 32 * 1024)
-    wide /= 2;
-  return wide;
-}
-
 /// The numbers that a coil's partition takes where maps are kernels.
 int64_t map_room(const Read &p) { return p.kernels ? p.my * p.nx : 0; }
 
@@ -937,13 +1073,18 @@ int64_t normal(const Read &p) {
   int64_t most = 1;
   for (int64_t q = 0; q < p.groups; ++q)
     most = std::max<int64_t>(most, p.group[q + 1] - p.group[q]);
-  const int64_t plane = p.ny * p.nx, line = p.rows * p.nx + map_room(p);
+  // What a partition takes once, and for each coil: with kernels, its spectrum
+  // there and back, and half way to it what the coils then use.
+  const int64_t half = half_room(p), line = p.rows * p.nx + map_room(p);
+  const int64_t plane = (p.kernels ? 2 * p.places : p.ny) * p.nx;
   // All coils of as many partitions as there is room for, or fewer coils.
-  int64_t coils = p.coils, many = p.space / (plane + coils * line);
+  int64_t coils = p.coils, many = p.space / (plane + std::max(coils * line, half));
   many = std::min<int64_t>(many, 32 * 1024 / (WIDE * int64_t(sizeof(cx))));
   if (many < most) {
     many = most;
     coils = std::min((p.space / many - plane) / line, p.coils);
+    if (p.space / many - plane < half)
+      return 1;
   }
   const int wide = width(many), lanes = wide ? BLOCK / wide : 0;
   if (coils < 1 || !wide)
@@ -953,15 +1094,28 @@ int64_t normal(const Read &p) {
     for (; q < p.groups && p.group[q + 1] - b.first <= many; ++q)
       b.held = b.many = p.group[q + 1] - b.first;
     cx *const sum = p.room, *const rows = sum + b.many * plane;
-    cudaMemsetAsync(sum, 0, sizeof(cx) * size_t(b.many * plane), stream);
+    cx *const spectrum = sum + b.many * p.places * p.nx; // with kernels
+    if (p.kernels)
+      to_spectrum(p, b, rows, spectrum);
+    cudaMemsetAsync(sum, 0, sizeof(cx) * size_t(b.many * plane / (p.kernels ? 2 : 1)), stream);
     for (b.coil = 0; b.coil < p.coils; b.coil += coils) {
       b.coils = std::min(coils, p.coils - b.coil);
       b.lines = make_lines(p, b, rows + b.coils * b.many * p.rows * p.nx);
-      read(p, b, rows);
+      if (p.kernels)
+        meet(p, b, spectrum, rows);
+      else
+        read(p, b, rows);
       const size_t column = sizeof(cx) * size_t(b.many * wide);
       k_couple<<<blocks(p.nx, b.coils * p.rows, 1, wide), BLOCK, column, stream>>>(p, b, rows, wide,
                                                                                    lanes);
-      spread(p, b, rows, sum, true);
+      if (p.kernels)
+        part(p, b, rows, sum);
+      else
+        spread(p, b, rows, sum, true);
+    }
+    if (p.kernels) {
+      from_spectrum(p, b, sum, rows, false);
+      continue;
     }
     k_back<<<blocks(p.nx, b.many * p.ny), BLOCK, 0, stream>>>(p, b, sum);
   }
@@ -970,10 +1124,16 @@ int64_t normal(const Read &p) {
 
 int64_t there_or_back(const Read &p) {
   const cudaStream_t stream = nullptr;
-  // The rows of all partitions, and the kernels of as many as leave room for a coil.
-  const int64_t held = p.nz * p.rows * p.nx;
+  // The rows of all partitions, and the kernels of as many as leave room for a
+  // coil; of these the spectrum too, and what is half way to it.
+  const int64_t held = p.nz * p.rows * p.nx, half = half_room(p);
+  const int64_t once = p.kernels ? p.places * p.nx : 0;
   int64_t some = p.kernels ? (p.nz + 3) / 4 : p.nz, coils;
-  while ((coils = std::min(p.space / (held + some * map_room(p)), p.coils)) < 1 && some > 1)
+  const auto fitting = [&] {
+    int64_t c = std::min((p.space - some * once) / (held + some * map_room(p)), p.coils);
+    return std::min(c, (p.space - some * (once + half)) / held);
+  };
+  while ((coils = fitting()) < 1 && some > 1)
     some = (some + 1) / 2;
   const int wide = width(p.nz), lanes = wide ? BLOCK / wide : 0;
   if (coils < 1 || !wide)
@@ -988,17 +1148,31 @@ int64_t there_or_back(const Read &p) {
       for (int64_t first = 0; first < p.nz; first += some) {
         Batch a = b;
         a.first = first, a.many = std::min(some, p.nz - first);
-        a.lines = make_lines(p, a, p.room + b.coils * held);
-        call(a);
+        cx *const spectrum = p.room + b.coils * held, *const rest = spectrum + a.many * once;
+        if (p.kernels && p.way == READ)
+          to_spectrum(p, a, rest, spectrum);
+        a.lines = make_lines(p, a, rest);
+        call(a, spectrum, rest);
       }
     };
     if (p.way == READ) {
-      each([&](Batch a) { read(p, a, p.room); });
+      each([&](Batch a, cx *spectrum, cx *) {
+        if (p.kernels)
+          meet(p, a, spectrum, p.room);
+        else
+          read(p, a, p.room);
+      });
       k_lines<<<blocks(p.nx, b.coils * p.count), BLOCK, 0, stream>>>(p, b, p.room);
     } else {
       k_rows<<<blocks(p.nx, b.coils * p.rows, 1, wide), BLOCK, column, stream>>>(p, b, p.room, wide,
                                                                                  lanes);
-      each([&](Batch a) { spread(p, a, p.room, p.image, false); });
+      each([&](Batch a, cx *spectrum, cx *rest) {
+        if (!p.kernels)
+          return spread(p, a, p.room, p.image, false);
+        cudaMemsetAsync(spectrum, 0, sizeof(cx) * size_t(a.many * once), stream);
+        part(p, a, p.room, spectrum);
+        from_spectrum(p, a, spectrum, rest, true); // the coils' kernels are done with
+      });
     }
   }
   return 0;

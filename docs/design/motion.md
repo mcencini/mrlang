@@ -125,6 +125,16 @@ runs a normal operator took 485 and 418 ms against 890 and 609 with full maps, w
 Kernels of 24 are not these simulated maps, which do not fade at the edges of the grid: 16 %
 off. Kernels from NLINV have no such step.
 
+Kernels are now used without making any map. A coil with `my` frequencies along y turns the
+image's spectrum into its own row by a sum over `my` of its values, so the image goes to its
+spectrum once a shot, whatever the number of coils, and a coil takes `rows x my` products
+each way: 648 in place of the 10368 (col32, kernels of 24) that its map alone takes, before
+the transform onto the rows. On the CPU, where positions w and -w had shared those products
+already, a normal operator of one shot without its passes went from 34 to 29 ms and from 43 to
+35 (two alternating runs, 12 coils), the whole one from 491 to 489 and from 778 to 610 ms: there
+the passes take most of the time. On the card it has not been timed yet; the rows for kernels
+in the table below are from before.
+
 ## On a card
 
 The kernels are `runtime/cuda/rigid.cu`. A shear is one kernel that reads and writes the
