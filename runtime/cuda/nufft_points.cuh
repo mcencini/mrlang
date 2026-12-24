@@ -127,7 +127,6 @@ template <int dim, int w>
 __global__ void k_spread(Points p, const cx *weights, const cx *samples,
                          cx *grid) {
   extern __shared__ int block[]; // real and imaginary parts in turn
-  __shared__ float whole[2]; // the magnitudes of the block's samples, added up
 
   constexpr int half = (w + 1) / 2; // the bin's margin, as cuFINUFFT rounds it
   const int which = blockIdx.x % p.blocks, t = blockIdx.x / p.blocks;
@@ -146,12 +145,6 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
   }
   const int cells = wide[0] * wide[1] * wide[2];
 
-  for (int i = threadIdx.x; i < cells; i += blockDim.x)
-    block[2 * i] = block[2 * i + 1] = 0;
-  if (threadIdx.x == 0)
-    whole[0] = whole[1] = 0.f;
-  __syncthreads();
-
   samples += t * p.count;
   grid += t * p.grid;
 
@@ -169,8 +162,26 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
     const cx v = sample(read(p.order + first + i));
     mine[0] += fabsf(v.x), mine[1] += fabsf(v.y);
   }
-  atomicAdd(&whole[0], mine[0]);
-  atomicAdd(&whole[1], mine[1]);
+  // Their sum over the threads, in the block's memory before it is the block's:
+  // in two steps, since 256 threads adding to one float wait for each other
+  // longer than for all of this.
+  float *parts = reinterpret_cast<float *>(block);
+  constexpr int group = 32;
+  const int me = threadIdx.x, threads = blockDim.x;
+  parts[2 * me] = mine[0], parts[2 * me + 1] = mine[1];
+  __syncthreads();
+  if (me % group == 0) {
+    for (int i = me + 1; i < me + group && i < threads; ++i)
+      mine[0] += parts[2 * i], mine[1] += parts[2 * i + 1];
+    parts[2 * me] = mine[0], parts[2 * me + 1] = mine[1];
+  }
+  __syncthreads();
+  float whole[2] = {0.f, 0.f};
+  for (int i = 0; i < threads; i += group)
+    whole[0] += parts[2 * i], whole[1] += parts[2 * i + 1];
+  __syncthreads();
+  for (int i = threadIdx.x; i < cells; i += blockDim.x)
+    block[2 * i] = block[2 * i + 1] = 0;
   __syncthreads();
 
   // The kernel is 1 at most, or some thousandths more as a polynomial of few
@@ -283,7 +294,8 @@ inline size_t shared_bytes(const Points &p) {
 template <int dim, int w>
 void spread_launched(const Points &p, const cx *weights, const cx *samples,
                      cx *grid, int transforms, int threads, cudaStream_t s) {
-  const int room = (int)shared_bytes(p);
+  // The block, or first a number and its partner from each thread.
+  const int room = (int)std::max(shared_bytes(p), threads * 2 * sizeof(float));
 #ifndef MRLANG_CARD_ON_HOST
   cudaFuncSetAttribute(k_spread<dim, w>, cudaFuncAttributeMaxDynamicSharedMemorySize, room);
   cudaFuncAttributes most; // threads that its registers leave room for
