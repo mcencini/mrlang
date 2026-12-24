@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang._rigid import _split, _turning, shear_passes
+from mrlang._rigid import _split, _takes_kernels, _turning, shear_passes
 from mrlang._runtime import rigid_library
 from test_algebra import cplx, rel
 
@@ -341,3 +341,33 @@ def test_what_does_not_fit_is_refused(device):
         mr.ShotSense(S, M, VOXEL, coil_frame="head")
     with pytest.raises(ValueError, match="outside"):
         mr.ShotSense(S, None, VOXEL, positions=torch.full((1, 1, 2), 99))
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+def test_maps_kept_as_kernels(coil_frame, scaled, device):
+    """Against the maps they stand for; odd and even sizes, and one wider than
+    the grid."""
+    if not _takes_kernels(device) and coil_frame == "scanner":
+        pytest.skip("a rigid module from before kernels")
+    M, more = masks(), {"coil_frame": coil_frame}
+    kernels = cplx(COILS, 13, 8, 7, seed=1).to(device)
+    scale = torch.rand(SHAPE, device=device) if scaled else None
+    of = mr.CoilKernels(kernels, SHAPE, 2.0 if scaled else 1.0, scale)
+    x = cplx(*SHAPE, seed=2).to(device)
+
+    def answers(E):
+        d = poses()[1].requires_grad_()
+        A = E.posed(poses()[0], d)
+        y = A(x)
+        g = cplx(*y.shape, seed=3).to(device)
+        return y, A.H(g), A.N(x), torch.autograd.grad(y, d, g)[0]
+
+    full = answers(mr.ShotSense(of.weights, M, VOXEL, **more))
+    small = [mr.ShotSense(of, M, VOXEL, **more)]
+    if not scaled:
+        more = {"kernels": True, "image_shape": SHAPE, **more}
+        small.append(mr.ShotSense(kernels, M, VOXEL, **more))
+    for E in small:
+        for a, b in zip(answers(E), full, strict=True):
+            assert rel(a, b) < 2e-6
