@@ -49,7 +49,8 @@ int main(void)
 			std::complex<double> s = 0;
 
 			for (unsigned k = 0; k < P; k++)
-				s += std::complex<double>(x[k].x, x[k].y) * std::polar(1., -2 * M_PI * (double)((size_t)k * f % P) / P);
+				s += std::complex<double>(x[k].x, x[k].y)
+					* std::polar(1., -2 * M_PI * (double)((size_t)k * f % P) / P);
 
 			off += std::norm(s - std::complex<double>(t[j].x, t[j].y));
 			all += std::norm(s);
