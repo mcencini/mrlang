@@ -539,7 +539,7 @@ def rewrite_library() -> ctypes.CDLL | None:
     """The compiler's rules for products (compiler/lib/Rewriter): one library
     for all instruction levels."""
     if ("rewrite", "cpu") not in _SMALL:
-        path = kernel_path("rewrite_cpu.so")
+        path = kernel_path(f"rewrite_cpu{_SUFFIX}")
         try:
             lib = ctypes.CDLL(str(path)) if path.is_file() else None
         except OSError:  # built for a newer system: Python has the same rules
