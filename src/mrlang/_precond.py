@@ -456,7 +456,7 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
                 v[(b if coupled else ..., *voxel)] = 1.0
             y = N(x)
             del x
-            for s, corner in enumerate(some):
+            for s in range(len(some)):
                 h = y[s] if maps is not None else y
                 yield h[: b + 1] if coupled else h
 
