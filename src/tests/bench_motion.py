@@ -105,6 +105,12 @@ def one(args):
     device = args.device
     maps, image = scene(SHAPE, args.coils)
     maps, image = maps.to(device), image.to(device)
+    held = maps.numel() * maps.element_size()
+    if args.kernels:
+        from mrlang._coils import coil_kernels
+
+        maps = torch.cat([coil_kernels(m[None], args.kernels) for m in maps])
+        held = maps.numel() * maps.element_size()
     masks, (turns, shifts) = shots(), poses(oblique=args.oblique)
     if args.rest:
         turns = shifts = None
@@ -125,10 +131,12 @@ def one(args):
         if args.way == "cartesian":
             A = mr.Sense(maps, mask=masks[0, :, :, None].float().to(device))
         else:
-            E = mr.ShotSense(maps, masks, VOXEL, coil_frame=frame)
+            more = {"kernels": True, "image_shape": SHAPE} if args.kernels else {}
+            E = mr.ShotSense(maps, masks, VOXEL, coil_frame=frame, **more)
             A = E.posed(turns, shifts)
         normal, adjoint = A.N, A.H
-    out = {"way": args.way, "made s": round(time.perf_counter() - start, 2)}
+    out = {"way": args.way, "maps MiB": round(held / 2**20, 1)}
+    out |= {"made s": round(time.perf_counter() - start, 2)}
     y = A(image)
     out["normal"] = measured(lambda: normal(image), device, args.repeats)
     out["forward"] = measured(lambda: A(image), device, args.repeats)
@@ -157,6 +165,7 @@ def main():
     parser.add_argument("--budget", type=int, default=0, help="MiB")
     parser.add_argument("--rest", action="store_true", help="no motion")
     parser.add_argument("--oblique", action="store_true", help="about all three axes")
+    parser.add_argument("--kernels", type=int, default=0, help="coil maps as kernels")
     parser.add_argument("--answers", help="where answers to compare are kept")
     args = parser.parse_args()
     if args.way:

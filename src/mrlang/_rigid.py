@@ -16,6 +16,14 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from ._autograd import constant, recorded, tracked
+from ._coils import (
+    CoilKernels,
+    KernelMaps,
+    _resize_centre,
+    _synthesis,
+    coils_of,
+    read_maps,
+)
 from ._linop import _DERIVED, FFT, LinearOperator
 from ._nlop import NonlinearOperator
 from ._sampled import Sampled
@@ -207,8 +215,9 @@ class _Read(ctypes.Structure):
         ("kind", _PTR),
         ("along", _Table),
         *[(n, _PTR) for n in ("group", "member", "place", "first", "line", "room")],
+        *[(n, _PTR) for n in ("kernels", "onto_x", "onto_y", "scale")],
         *[(n, _INT) for n in ("coils", "nz", "ny", "nx", "count", "rows")],
-        *[(n, _INT) for n in ("residues", "g", "groups", "way", "space")],
+        *[(n, _INT) for n in ("residues", "g", "groups", "way", "space", "my", "mx")],
     ]
 
 
@@ -520,6 +529,25 @@ def _shot_tables(lines, across, ny, weights) -> dict:
     }
 
 
+def _made_in_tiles(maps) -> tuple:
+    """For maps kept as k-space kernels: the kernels taken to the partitions
+    ``(coils, z, my, mx)``, still small, the transforms onto x and y and the
+    scale (``Read`` of runtime/rigid.h)."""
+    if not isinstance(maps, KernelMaps):
+        return None, None, None, None
+    kernels, across = maps.kernels, []
+    for axis, n in enumerate(maps.shape[1:], 1):
+        wide = max(n, round(maps.oversampling * n))
+        m = min(kernels.shape[axis], wide)
+        kernels = _resize_centre(kernels, axis, m)
+        given = m, n, torch.complex64, maps.device, maps.oversampling
+        across.append(_synthesis(*given))
+    coils, _, my, mx = kernels.shape
+    onto_z, onto_y, onto_x = across
+    kernels = (onto_z @ kernels.reshape(coils, -1, my * mx)).reshape(coils, -1, my, mx)
+    return kernels.contiguous(), onto_x.T.contiguous(), onto_y, maps.scale
+
+
 class _ShotLines(LinearOperator):
     """``([coefficients,] z, y, x)`` to every shot's lines ``(coils, lines, x)``,
     each shot reading the image in its own pose.  Along ``x`` the lines are still
@@ -534,6 +562,7 @@ class _ShotLines(LinearOperator):
 
     def __init__(self, maps, shots, across, grid, basis, weights, still) -> None:
         self.maps, self.shots, self.across = maps, shots, across
+        self.kernels = _made_in_tiles(maps)
         self.grid, self.basis, self.weights = grid, basis, weights
         self.still = still  # the phase that moves with the object, out of the maps
         self.count = sum(s["row"].numel() for s in shots)
@@ -597,11 +626,13 @@ class _ShotLines(LinearOperator):
         """What a card's kernels hold between them: half a volume, or what one
         coil takes at least."""
         nz, ny, nx = self.grid
+        # Where the maps are kernels, those of a coil's partition being read.
+        maps = 0 if self.kernels[0] is None else ny + self.kernels[0].shape[2]
         if way == NORMAL:
             sets = t["group"][1:] - t["group"][:-1]
-            least = int(sets.max()) * (ny + t["residue"].numel()) * nx
+            least = int(sets.max()) * (ny + t["residue"].numel() + maps) * nx
         else:
-            least = nz * t["residue"].numel() * nx
+            least = (nz * t["residue"].numel() + maps) * nx
         return max(least, nz * ny * nx // 2)
 
     def _through(self, s: int, way: int, image, lines=None) -> None:
@@ -624,15 +655,21 @@ class _ShotLines(LinearOperator):
         coils, (nz, ny, nx) = self.maps.shape[0], self.grid
         start, column, value = t["along"]
         problem = _Read(
-            *(_at(self.maps), _at(image), None if lines is None else _at(packed)),
+            *(
+                None if self.kernels[0] is not None else _at(self.maps),
+                _at(image),
+                None if lines is None else _at(packed),
+            ),
             *(_at(t[k]) for k in ("fold", "small", "residue", "row", "partition")),
             _Table(*map(_at, self.across)),
             _at(t["kind"]),
             _Table(_at(start), _at(column), _at(value)),
             *(_at(t[k]) for k in ("group", "member", "place", "first", "line")),
             None,
+            *map(_at, self.kernels),
             *(coils, nz, ny, nx, t["row"].numel(), len(t["residue"])),
             *(len(t["fold"]), t["g"], len(t["group"]) - 1, way, 0),
+            *((0, 0) if self.kernels[0] is None else self.kernels[0].shape[2:]),
         )
         problem.space = room = self._room(t, way)
         _call(image.device, read=problem, room=room)
@@ -772,6 +809,7 @@ class ShotSense:
     Parameters
     ----------
     maps : ``(coils, z, y, x)``
+        Or k-space kernels, see ``kernels``.
     masks : boolean ``(shots, z, y)``, optional
         The phase encodes of every shot; a line belongs to one of them at most.
         Samples are then ``(coils, z, y, x)``, zero where nothing was acquired.
@@ -796,6 +834,12 @@ class ShotSense:
     moving_phase : ``(z, y, x)``, optional
         An image whose phase was put into the maps but moves with the object.
     coil_frame : ``"scanner"`` or ``"object"``
+    kernels : bool, int or a size per axis
+        As in :func:`Sense`.  ``True``: ``maps`` are k-space kernels ``(coils,
+        *size)``, as NLINV has them, for an image of ``image_shape``.  A number,
+        such as 24: kernels of that size are made from the maps.  A
+        :class:`CoilKernels` goes in as it is.  The maps are then made where they
+        are used, a tile at a time, and are never in memory.
     """
 
     def __init__(
@@ -810,17 +854,23 @@ class ShotSense:
         weights: torch.Tensor | None = None,
         moving_phase: torch.Tensor | None = None,
         coil_frame: str = "scanner",
+        kernels: bool | int | Sequence[int] = False,
+        image_shape: Sequence[int] | None = None,
     ) -> None:
         if coil_frame not in ("scanner", "object"):
             raise ValueError(f"coils move with the scanner or object, not {coil_frame}")
+        if kernels is not False or isinstance(maps, CoilKernels):
+            maps = read_maps(maps, kernels, image_shape)
         if maps.dim() != 4:
             raise ValueError(f"maps are (coils, z, y, x), not {tuple(maps.shape)}")
         if (masks is None) == (positions is None):
             raise ValueError("give the lines as masks or as positions")
-        if maps.requires_grad:
+        if getattr(maps, "requires_grad", False):
             raise NotImplementedError("the maps of a posed encoding are constants")
         device = maps.device
-        self.maps = maps.resolve_conj().to(torch.complex64).contiguous()
+        if not isinstance(maps, KernelMaps):
+            maps = maps.resolve_conj().to(torch.complex64).contiguous()
+        self.maps = maps
         self.grid = nz, ny, nx = tuple(int(n) for n in maps.shape[1:])
         self.voxel_size = tuple(float(v) for v in voxel_size)
         self.coil_frame = coil_frame
@@ -948,12 +998,12 @@ class ShotSense:
 
     def _from_lines(self) -> LinearOperator:
         """Lines still positions along ``x`` to the samples."""
-        shape = len(self.maps), len(self._lines), self.grid[-1]
+        shape = self.maps.shape[0], len(self._lines), self.grid[-1]
         return self._place() @ FFT(shape, -1)
 
     def _place(self) -> LinearOperator:
         """From the lines, one after the other, to the samples as they are given."""
-        coils, nx, device = len(self.maps), self.grid[-1], self.maps.device
+        coils, nx, device = self.maps.shape[0], self.grid[-1], self.maps.device
         if self.shape is None:
             grid = (coils, self.partitions, *self.grid[1:])
             return Sampled(self._lines.to(device), grid, ndim=3).H
@@ -986,7 +1036,10 @@ class ShotSense:
         if self._weights is not None:
             weights = weights * self._weights[:, None]
         traj, weights = traj.float().to(device), weights.to(torch.complex64).to(device)
-        return Sense(self.maps, traj=traj, weights=weights, stack=False)
+        maps = self.maps
+        if isinstance(maps, KernelMaps):
+            maps = coils_of(maps, self.grid)
+        return Sense(maps, traj=traj, weights=weights, stack=False)
 
     def joint(self, rotations=None, shifts=None, unit=None) -> JointPoses:
         """The encoding with image and poses as unknowns: :class:`JointPoses`."""
@@ -995,7 +1048,7 @@ class ShotSense:
     def __repr__(self) -> str:
         return (
             f"ShotSense({self.shots} shots, {len(self._lines)} lines, "
-            f"{len(self.maps)} coils in the {self.coil_frame}'s frame, {self.grid})"
+            f"{self.maps.shape[0]} coils in the {self.coil_frame}'s frame, {self.grid})"
         )
 
 

@@ -19,6 +19,7 @@
 // - the partitions a line reads are any matrix across z (`Table`), so the
 //   slices of a multiband shot are the same code; the normal keeps what couples
 //   and works on a set of coupled partitions at a time;
+// - coil maps may be k-space kernels, made into maps a tile at a time;
 // - the derivatives by the passes.  A pass is unitary, so the way back finds
 //   the volume in front of it again and nothing is stored on the way there.
 
@@ -74,7 +75,7 @@ enum Way : int64_t { READ = 0, SPREAD = 1, NORMAL = 2 };
 
 /// The lines of one shot.
 struct Read {
-  const cx *maps; // (coils, z, y, x)
+  const cx *maps; // (coils, z, y, x), or null: made from the kernels below
   cx *image;      // (z, y, x): read, written, or for the normal both
   cx *lines;      // (coils, count, x), not for the normal
   // The transform along y: row j is sum_t small[j, t] sum_s fold[r, s]
@@ -92,7 +93,14 @@ struct Read {
   const int32_t *place;  // (nz): where a partition is in `member`
   const int32_t *first, *line; // the lines that read a row, for the card
   cx *room;                    // on the card: `space` numbers to work in
-  int64_t coils, nz, ny, nx, count, rows, residues, g, groups, way, space;
+  // Coil maps kept as k-space kernels, already taken to the partitions, where
+  // they are small: a map is sum_ky onto_y[y, ky] sum_kx onto_x[kx, x] kernels,
+  // times `scale` if there is one.
+  const cx *kernels; // (coils, z, my, mx)
+  const cx *onto_x;  // (mx, x)
+  const cx *onto_y;  // (y, my)
+  const float *scale; // (z, y, x)
+  int64_t coils, nz, ny, nx, count, rows, residues, g, groups, way, space, my, mx;
 };
 
 } // namespace mrlang_rigid

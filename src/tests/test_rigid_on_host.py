@@ -89,24 +89,27 @@ def lines(kind):
     return {"positions": where, "slice_phase": phases, **more}
 
 
+@pytest.mark.parametrize("kernels", [False, True])
 @pytest.mark.parametrize("room", ["least", "half a volume"])
 @pytest.mark.parametrize("kind", ["lattice", "random", "slices", "a basis"])
-def test_lines_of_shots(kind, room, both, monkeypatch):
+def test_lines_of_shots(kind, room, kernels, both, monkeypatch):
     maps = cplx(COILS, *SHAPE, seed=1)
-    E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=maps[1], **lines(kind))
+    phase = maps[1]
+    if kernels:
+        scale = torch.rand(SHAPE)
+        maps = mr.CoilKernels(cplx(COILS, 4, 5, 4, seed=4), SHAPE, 2.0, scale)
+    E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=phase, **lines(kind))
     if room == "least":  # a coil at a time
-        real = _rigid._ShotLines._room
 
         def least(self, t, way):
-            nz, ny, nx = self.grid
-            self = type("Grid", (), {"grid": (nz, ny, nx)})
+            (nz, ny, nx), made = self.grid, self.kernels
             rows = t["residue"].numel()
+            maps = 0 if made[0] is None else ny + made[0].shape[2]
             if way != _rigid.NORMAL:
-                return nz * rows * nx
+                return (nz * rows + maps) * nx
             sets = t["group"][1:] - t["group"][:-1]
-            return int(sets.max()) * (ny + rows) * nx
+            return int(sets.max()) * (ny + rows + maps) * nx
 
-        assert real is not least
         monkeypatch.setattr(_rigid._ShotLines, "_room", least)
 
     def answers():

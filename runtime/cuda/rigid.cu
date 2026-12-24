@@ -63,11 +63,46 @@ __host__ unsigned blocks(int64_t nx, int64_t units, int wide = WIDE, int lanes =
   return unsigned((nx + wide - 1) / wide * ((units + lanes - 1) / lanes));
 }
 
-/// The coils and the partitions (a stretch of `member`) in `room` at a time,
-/// as rows (coil, partition, row, x).
+/// The coils and the partitions (a stretch of `member`) that a kernel works on.
+/// Rows (coil, partition, row, x) are in `room` for the partitions from `base`
+/// on, `held` of them; maps that are kernels for the batch alone.
 struct Batch {
-  int64_t coil, coils, first, many;
+  int64_t coil, coils, first, many, base, held;
+  const cx *maps;
 };
+
+/// The map of the batch's coil c on its partition i, which is z, at y = 0.
+__device__ __forceinline__ const cx *map_of(const Read &p, const Batch &b, int64_t c, int64_t i,
+                                            int64_t z) {
+  return b.maps ? b.maps + (c * b.many + i) * p.ny * p.nx
+                : p.maps + ((b.coil + c) * p.nz + z) * p.ny * p.nx;
+}
+
+/// Kernels to the batch's maps, along x and then along y.
+__global__ void k_onto_x(Read p, Batch b, cx *lines) {
+  const Place at(p.nx, WIDE, LANES);
+  const int64_t k = at.unit % p.my, i = at.unit / p.my % b.many, c = at.unit / (p.my * b.many);
+  if (c >= b.coils || at.x >= p.nx)
+    return;
+  const cx *of = p.kernels + (((b.coil + c) * p.nz + p.member[b.first + i]) * p.my + k) * p.mx;
+  cx v{0, 0};
+  for (int m = 0; m < p.mx; ++m)
+    add_times(v, of[m], p.onto_x[m * p.nx + at.x]);
+  lines[at.unit * p.nx + at.x] = v;
+}
+__global__ void k_onto_y(Read p, Batch b, const cx *lines, cx *maps) {
+  const Place at(p.nx, WIDE, LANES);
+  const int64_t y = at.unit % p.ny, i = at.unit / p.ny % b.many, c = at.unit / (p.ny * b.many);
+  if (c >= b.coils || at.x >= p.nx)
+    return;
+  const cx *of = lines + (c * b.many + i) * p.my * p.nx + at.x;
+  cx v{0, 0};
+  for (int k = 0; k < p.my; ++k)
+    add_times(v, p.onto_y[y * p.my + k], of[k * p.nx]);
+  if (p.scale)
+    v = p.scale[(p.member[b.first + i] * p.ny + y) * p.nx + at.x] * v;
+  maps[at.unit * p.nx + at.x] = v;
+}
 
 /// A coil's partition of the image onto the rows.
 __global__ void k_read(Read p, Batch b, cx *rows) {
@@ -78,7 +113,7 @@ __global__ void k_read(Read p, Batch b, cx *rows) {
   const int64_t c = at.unit / b.many, i = at.unit % b.many;
   const bool live = c < b.coils && at.x < p.nx;
   const int64_t z = live ? p.member[b.first + i] : 0;
-  const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * p.nx + at.x;
+  const cx *map = live ? map_of(p, b, c, i, z) + at.x : nullptr;
   const cx *image = p.image + z * p.ny * p.nx + at.x;
   cx *folded = staged + ROWS * SPAN + tid;
 
@@ -119,7 +154,7 @@ __global__ void k_read(Read p, Batch b, cx *rows) {
 #pragma unroll
       for (int j = 0; j < ROWS; ++j)
         if (j < many)
-          rows[((c * b.many + i) * p.rows + j0 + j) * p.nx + at.x] = acc[j];
+          rows[((c * b.held + b.first - b.base + i) * p.rows + j0 + j) * p.nx + at.x] = acc[j];
   }
 }
 
@@ -136,7 +171,7 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed) 
   for (int s = 0; s < p.g; ++s)
     sum[s * BLOCK] = cx{0, 0};
   for (int64_t c = 0; c < b.coils; ++c) {
-    const cx *row = rows + (c * b.many + i) * p.rows * p.nx + at.x;
+    const cx *row = rows + (c * b.held + b.first - b.base + i) * p.rows * p.nx + at.x;
     for (int r = 0; r < p.residues; ++r)
       turned[r * BLOCK] = cx{0, 0};
     // Rows of one residue are neighbours.
@@ -147,7 +182,7 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed) 
         add_conj_times(v, p.small[j * m + t], row[j * p.nx]);
       turned[r * BLOCK] = turned[r * BLOCK] + v;
     }
-    const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * p.nx + at.x;
+    const cx *map = map_of(p, b, c, i, z) + at.x;
     for (int s = 0; s < p.g; ++s) {
       cx v{0, 0};
       for (int r = 0; r < p.residues; ++r)
@@ -370,6 +405,21 @@ int width(int64_t many) {
   return wide;
 }
 
+/// The numbers that a coil's partition takes while its map is made.
+int64_t map_room(const Read &p) { return p.kernels ? (p.ny + p.my) * p.nx : 0; }
+
+/// The maps of a batch, at `room`; none to make where they are given.
+const cx *make_maps(const Read &p, Batch b, cx *room) {
+  if (!p.kernels)
+    return nullptr;
+  const cudaStream_t stream = nullptr;
+  const int64_t all = b.coils * b.many;
+  cx *const lines = room + all * p.ny * p.nx;
+  k_onto_x<<<blocks(p.nx, all * p.my), BLOCK, 0, stream>>>(p, b, lines);
+  k_onto_y<<<blocks(p.nx, all * p.ny), BLOCK, 0, stream>>>(p, b, lines, room);
+  return room;
+}
+
 int64_t normal(const Read &p) {
   const cudaStream_t stream = nullptr;
   const size_t read = sizeof(cx) * size_t(ROWS * SPAN + p.residues * BLOCK);
@@ -377,7 +427,7 @@ int64_t normal(const Read &p) {
   int64_t most = 1;
   for (int64_t q = 0; q < p.groups; ++q)
     most = std::max<int64_t>(most, p.group[q + 1] - p.group[q]);
-  const int64_t plane = p.ny * p.nx, line = p.rows * p.nx;
+  const int64_t plane = p.ny * p.nx, line = p.rows * p.nx + map_room(p);
   // All coils of as many partitions as there is room for, or fewer coils.
   int64_t coils = p.coils, many = p.space / (plane + coils * line);
   many = std::min<int64_t>(many, 32 * 1024 / (WIDE * int64_t(sizeof(cx))));
@@ -389,13 +439,14 @@ int64_t normal(const Read &p) {
   if (coils < 1 || !wide)
     return 1;
   for (int64_t q = 0; q < p.groups;) {
-    Batch b{0, 0, p.group[q], 0};
+    Batch b{0, 0, p.group[q], 0, p.group[q], 0, nullptr};
     for (; q < p.groups && p.group[q + 1] - b.first <= many; ++q)
-      b.many = p.group[q + 1] - b.first;
+      b.held = b.many = p.group[q + 1] - b.first;
     cx *const sum = p.room, *const rows = sum + b.many * plane;
     cudaMemsetAsync(sum, 0, sizeof(cx) * size_t(b.many * plane), stream);
     for (b.coil = 0; b.coil < p.coils; b.coil += coils) {
       b.coils = std::min(coils, p.coils - b.coil);
+      b.maps = make_maps(p, b, rows + b.coils * b.many * p.rows * p.nx);
       k_read<<<blocks(p.nx, b.coils * b.many), BLOCK, read, stream>>>(p, b, rows);
       const size_t column = sizeof(cx) * size_t(b.many * wide);
       k_couple<<<blocks(p.nx, b.coils * p.rows, wide, 1), BLOCK, column, stream>>>(p, b, rows, wide, lanes);
@@ -410,22 +461,38 @@ int64_t there_or_back(const Read &p) {
   const cudaStream_t stream = nullptr;
   const size_t read = sizeof(cx) * size_t(ROWS * SPAN + p.residues * BLOCK);
   const size_t spread = sizeof(cx) * size_t((p.residues + p.g) * BLOCK);
-  const int64_t coils = p.space / (p.nz * p.rows * p.nx);
+  // The rows of all partitions, and the maps of as many as leave room for a coil.
+  const int64_t held = p.nz * p.rows * p.nx;
+  int64_t some = p.kernels ? (p.nz + 3) / 4 : p.nz, coils;
+  while ((coils = std::min(p.space / (held + some * map_room(p)), p.coils)) < 1 && some > 1)
+    some = (some + 1) / 2;
   const int wide = width(p.nz), lanes = wide ? BLOCK / wide : 0;
   if (coils < 1 || !wide)
     return 1;
   const size_t column = sizeof(cx) * size_t(p.nz * wide);
   if (p.way == SPREAD)
     cudaMemsetAsync(p.image, 0, sizeof(cx) * size_t(p.nz * p.ny * p.nx), stream);
-  Batch b{0, 0, 0, p.nz};
+  Batch b{0, 0, 0, p.nz, 0, p.nz, nullptr};
   for (; b.coil < p.coils; b.coil += coils) {
     b.coils = std::min(coils, p.coils - b.coil);
+    const auto each = [&](const auto &call) { // a stretch of partitions
+      for (int64_t first = 0; first < p.nz; first += some) {
+        Batch a = b;
+        a.first = first, a.many = std::min(some, p.nz - first);
+        a.maps = make_maps(p, a, p.room + b.coils * held);
+        call(a);
+      }
+    };
     if (p.way == READ) {
-      k_read<<<blocks(p.nx, b.coils * p.nz), BLOCK, read, stream>>>(p, b, p.room);
+      each([&](Batch a) {
+        k_read<<<blocks(p.nx, a.coils * a.many), BLOCK, read, stream>>>(p, a, p.room);
+      });
       k_lines<<<blocks(p.nx, b.coils * p.count), BLOCK, 0, stream>>>(p, b, p.room);
     } else {
       k_rows<<<blocks(p.nx, b.coils * p.rows, wide, 1), BLOCK, column, stream>>>(p, b, p.room, wide, lanes);
-      k_spread<<<blocks(p.nx, p.nz * (p.ny / p.g)), BLOCK, spread, stream>>>(p, b, p.room, p.image, false);
+      each([&](Batch a) {
+        k_spread<<<blocks(p.nx, a.many * (p.ny / p.g)), BLOCK, spread, stream>>>(p, a, p.room, p.image, false);
+      });
     }
   }
   return 0;
