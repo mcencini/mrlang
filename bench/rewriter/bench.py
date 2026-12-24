@@ -164,9 +164,7 @@ def main():
             for _ in range(15)
         ]  # fmt: skip
         load_, start, first = (statistics.median(c) for c in zip(*rows, strict=True))
-        print(
-            f"{kind}: load {load_:.2f} ms, start {start:.2f}, first {first:.3f}"
-        )
+        print(f"{kind}: load {load_:.2f} ms, start {start:.2f}, first {first:.3f}")
     for name, case in CASES.items():
         given, row = words(case), []
         for lib in libs.values():
