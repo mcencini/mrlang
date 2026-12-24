@@ -408,11 +408,17 @@ speeds do not describe one. It counts, for each parallel loop:
 - the FFT library's price of a length. In oneMKL a length with a factor 17 or
   31 (136, 272, 310, 496) costs 4 to 5 times its neighbours, which matters for
   EPI matrices; in DUCC0, used on AMD and Arm, much less;
-- memory the system has to clear, because an array above 32 MiB (or more than
-  64 MiB of them together) is given back after every call.
+- memory the system has to clear: answers above 32 MiB (or more than 64 MiB of
+  them together), which are given back after every call;
+- products between coefficients by the core's clock and registers. In a line
+  kernel on x86, 3 coefficients cost nearly what 4 do, as they leave part of a
+  register empty.
 
-The timings are in `bench/timings-cpu.jsonl.gz`: 14,000 on six processors that
-GitHub lends (AMD EPYC 7763, 9V74 and 9V45, Xeon 6973P-C, Neoverse N2 and V3) with
+A volume's plain kernel is counted, and tried, in the groups of coils the planner
+would give it; its line kernel gets them all.
+
+The timings are in `bench/timings-cpu.jsonl.gz`: 17,000 on processors that
+GitHub lends (AMD EPYC 7763 and 9V45, Xeon 8573C and 6975P-C, Neoverse N2) with
 1, 2 and 4 threads, the EPI matrices among them. All ways of a case are run in
 turns in one process, and the least time of each is kept, as such machines drift
 by up to 60 %. `.github/workflows/cpu-timings.yml` runs it for a commit
