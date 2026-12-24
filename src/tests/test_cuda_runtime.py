@@ -163,6 +163,8 @@ CARDS = r"""
 namespace mrlang_lines {
 struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep; };
+struct Ends;
+inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
 void* scratch(int, size_t); const cplx* twiddles(unsigned);
 }
 using cudaStream_t = int*;  /* a stream or an event is the card it is of */

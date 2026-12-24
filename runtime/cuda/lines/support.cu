@@ -142,6 +142,10 @@ const cplx* twiddles(unsigned P)
 
 } // namespace mrlang_lines
 
+/* The next kernel's last store does this as well (lines.cuh, `Ends`), if it
+ * can; null: nothing. */
+extern "C" void mrlang_lines_ends(void* ends) { mrlang_lines::asked() = (mrlang_lines::Ends*)ends; }
+
 #ifdef __CUDACC__
 
 extern "C" void mrlang_lines_stream(void* s) { mrlang_lines::current = (cudaStream_t)s; }
@@ -161,6 +165,7 @@ extern "C" void mrlang_lines_forget(void)
 {
 	mrlang_lines::marks = false;
 	mrlang_lines::awaited = nullptr;
+	mrlang_lines::asked() = nullptr;
 }
 
 /* Whether it did; then `stream` (a cudaStream_t) waits for that event. */

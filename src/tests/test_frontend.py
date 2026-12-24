@@ -2019,7 +2019,9 @@ def _host_line_kernel(op, tmp_path, define=()):
         [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
         check=True,
     )
-    return ctypes.CDLL(str(lib)).k, weights
+    lib = ctypes.CDLL(str(lib))
+    lib.k.library = lib
+    return lib.k, weights
 
 
 @pytest.mark.parametrize("lines", [1, 3, 4, 16])
@@ -2099,10 +2101,12 @@ def test_generated_line_kernels_on_the_host(shape, coils, storage, tmp_path):
     made = _host_line_kernel(op, tmp_path)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
-    _against_the_plain_way(op, made, shape, g)
+    _against_the_plain_way(op, made, shape, g, ends=True)
 
 
-def _against_the_plain_way(op, made, shape, g):
+def _against_the_plain_way(op, made, shape, g, ends=False):
+    import ctypes
+
     from mrlang._apply import _memref
     from mrlang._linop import resolved
 
@@ -2117,6 +2121,27 @@ def _against_the_plain_way(op, made, shape, g):
     assert fn(*_memref(x), *args, *_memref(y)) == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+    if not ends:
+        return
+    # What conjugate gradients asks of it besides: q = A p + lam p, <p, q>.
+    from mrlang._native import Ends
+
+    lam, count = 0.7, 5
+    parts = torch.zeros(count, dtype=torch.float64)
+    asked = Ends(x.data_ptr(), parts.data_ptr(), lam, x.numel(), count, 0)
+    ask = fn.library.mrlang_lines_ends
+    ask.argtypes, ask.restype = [ctypes.c_void_p], None
+    ask(ctypes.byref(asked))
+    assert fn(*_memref(x), *args, *_memref(y)) == 0 and asked.done
+    want = want + lam * x
+    assert (y - want).norm() / want.norm() < 1e-5
+    dot = torch.vdot(x.flatten(), want.flatten()).real.double()
+    assert abs(parts.sum() - dot) < 1e-5 * abs(dot)
+    assert x.numel() < 500 or (parts != 0).sum() > 1  # more than one block
+    # Once: the next call is the plain product.
+    parts.zero_()
+    assert fn(*_memref(x), *args, *_memref(y)) == 0 and not parts.any()
+    assert (y - (want - lam * x)).norm() / want.norm() < 1e-5
 
 
 @pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (36, 40), (24,)])
@@ -2190,7 +2215,7 @@ def test_generated_line_kernels_with_a_basis_on_the_host(shape, coils, basis, tm
     made = _host_line_kernel(op, tmp_path)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
-    _against_the_plain_way(op, made, image, g)
+    _against_the_plain_way(op, made, image, g, ends=True)
 
 
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])

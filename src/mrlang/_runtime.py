@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import importlib.metadata
@@ -657,6 +658,8 @@ def _lines_entries(lib):
     lib.mrlang_lines_middle_waits.restype = None
     lib.mrlang_lines_middle_marks.restype = None
     lib.mrlang_lines_forget.restype = None
+    lib.mrlang_lines_ends.argtypes = [ctypes.c_void_p]
+    lib.mrlang_lines_ends.restype = None
     lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_marked_wait.restype = ctypes.c_int
     return lib
@@ -789,6 +792,29 @@ def tune_lines(**settings: int) -> dict[str, int]:
     return was
 
 
+#: What the next line kernel does beside the product, or None.
+_ENDS_ASKED = None
+
+
+@contextlib.contextmanager
+def lines_ends(ends):
+    """The one line kernel that runs in here also does what ``ends`` (a
+    ``_native.Ends``) says as it writes its answer, if it can, and says so in
+    ``ends.done``.  A request that was not filled in (``parts`` null) is
+    none: the same operator also runs outside conjugate gradients' step."""
+    global _ENDS_ASKED
+    if ends is None or not ends.parts:
+        yield
+        return
+    ran, _ENDS_ASKED = LINE_CALLS["fused"], ends
+    try:
+        yield
+    finally:
+        _ENDS_ASKED = None
+    if ends.done and LINE_CALLS["fused"] != ran + 1:
+        raise RuntimeError("more than one kernel ran where a solver's sum was taken")
+
+
 def _line_kernel(text: str, plain):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
@@ -809,6 +835,8 @@ def _line_kernel(text: str, plain):
         # plain one.
         for lib, fused in found:
             lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
+            if _ENDS_ASKED is not None:
+                lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
             code = fused(*args)
             if code not in (1, 4):
                 break

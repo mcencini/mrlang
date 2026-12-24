@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import math
+import os
 from collections.abc import Callable, Sequence
 
 import torch
@@ -21,7 +22,17 @@ from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._linop import LinearOperator, same
 from ._precond import around, bind
-from ._runtime import low_rank_library, runtime, solver_library, wavelet_library
+from ._runtime import (
+    lines_ends,
+    low_rank_library,
+    runtime,
+    solver_library,
+    wavelet_library,
+)
+
+#: Conjugate gradients' inner product inside the operator's kernel.  To be the
+#: default once a card has shown that it pays (tests/bench_encodings.py --solve).
+_ENDS = os.environ.get("MRLANG_ENDS") == "1"
 
 KERNEL, HOST, SCALE, ADD = range(4)
 APART = 2  # a start in host memory, as in runtime/solvers.h
@@ -51,6 +62,20 @@ _HOST = ctypes.CFUNCTYPE(
 )
 
 
+class Ends(ctypes.Structure):
+    """What the loop asks of the kernel of its normal operator beyond the
+    product.  Mirrors ``Ends`` in runtime/solvers.h."""
+
+    _fields_ = [
+        ("p", ctypes.c_void_p),
+        ("parts", ctypes.c_void_p),
+        ("lam", ctypes.c_double),
+        ("size", ctypes.c_int64),
+        ("count", ctypes.c_int32),
+        ("done", ctypes.c_int32),
+    ]
+
+
 class _Program(ctypes.Structure):
     _fields_ = [
         ("steps", ctypes.POINTER(Step)),
@@ -58,6 +83,7 @@ class _Program(ctypes.Structure):
         ("host", _HOST),
         ("context", ctypes.c_void_p),
         ("count", ctypes.c_int64),
+        ("ends", ctypes.POINTER(Ends)),
     ]
 
 
@@ -158,6 +184,9 @@ class Program:
         self.calls: dict[int, Callable] = {}  # the host's steps, by number
         self.direct: set[int] = set()  # those that are given their output
         self.why: list[str] = []  # there are any
+        #: What a generated line kernel is asked to do as it stores, where
+        #: the operator is one.  Not measured on a card yet: opt-in.
+        self.ends: Ends | None = None
         self._kept: list = [op]  # what the steps point into
         if isinstance(op, LinearOperator):
             self._add(op, INPUT, OUTPUT)
@@ -247,6 +276,9 @@ class Program:
             # stream and hand over to the plain kernel for a length they
             # do not take): it has no address to call from the loop.
             self._through(op, x, y, "is called through Python")
+            alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
+            if alone and getattr(step.fn, "fused", False) and _ENDS:
+                self.ends = Ends()
             return
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, step]
@@ -289,6 +321,7 @@ class Program:
         """The C view, valid as long as this object is.  Made once all the
         programs of the pool are."""
         calls, direct, pool = self.calls, self.direct, self.pool
+        ends = self.ends if len(self.steps) == 1 else None
 
         # Not a method: a callback that refers to its owner is a cycle, and the
         # arrays of the solve would wait for Python's garbage collector.
@@ -296,7 +329,8 @@ class Program:
             def call() -> None:
                 to = pool.buffers[y]
                 give = (to,) if step in direct else ()
-                out = calls[step](pool.buffers[x], *give)
+                with lines_ends(ends):
+                    out = calls[step](pool.buffers[x], *give)
                 if out is not to:
                     to.copy_(out)
 
@@ -305,7 +339,12 @@ class Program:
         self._steps = (Step * len(self.steps))(*self.steps)
         self._callback = _HOST(host)
         return _Program(
-            self._steps, pool.pointers(), self._callback, None, len(self.steps)
+            self._steps,
+            pool.pointers(),
+            self._callback,
+            None,
+            len(self.steps),
+            None if ends is None else ctypes.pointer(ends),
         )
 
 

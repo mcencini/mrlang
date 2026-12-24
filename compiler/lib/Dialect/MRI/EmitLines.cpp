@@ -1081,7 +1081,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tsize_t apart;\n"
        << "\tsize_t z0;\n\tunsigned zs; /* the slab of the first axis the inner passes are at */\n"
        << "\tbool adds; /* the answer is added to what the output holds */\n"
-       << "\tfloat scale;\n";
+       << "\tfloat scale;\n\tLast last; /* a solver's work in the last store */\n";
     SmallVector<unsigned> seen;
     auto each = [&](ArrayRef<Pointwise> ps, auto fnc) {
       for (const Pointwise &p : ps)
@@ -1198,9 +1198,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     const char *read = model ? "image_at(r, g)" : "r.src[g]";
     std::string write =
         model ? "add_at(r, g, v);\n\t}\n"
-              : std::string("r.dst[g] = ") +
+              : std::string("cplx now = ") +
                     (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") +
-                    ";\n\t}\n";
+                    ";\n\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : 0.;\n\n"
+                    "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n";
+    // What the store returns is a solver's sum (lines.cuh, `Last`).  With a
+    // signal model a place is written once for every image: not the end.
+    const char *stored = model ? "void" : "double";
     os << "struct In {\n\tRun r;\n\tcplx* out;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = " << read << ";\n";
     if (partialAny(R))
@@ -1310,13 +1314,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
 
     os << "struct Out {\n\tRun r;\n\tconst cplx* in;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const { return in[g]; }\n"
-       << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+       << (model ? "" : "\tMRLANG_DEVICE const Last& last() const { return r.last; }\n")
+       << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v) const\n\t{\n";
     if (partialAny(L))
       coordinates("r.n");
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     if (d >= 2 && partialAny(L)) {
-      os << "\tMRLANG_DEVICE void store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+      os << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
       handed();
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
@@ -1491,7 +1496,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tr.apart = Bs;\n\n";
     // A sum over units adds into one output (bartorch ZOut::store sums into
     // the answer): the caller asks for it and clears the output itself.
-    os << "\tr.adds = keeps();\n\n";
+    os << "\tr.adds = keeps();\n\tr.last = last_of(nullptr, false, 0);\n\n";
+    // Its last pass must be one that adds up what the stores return: `pass`.
+    const bool ends = !model && d > 1;
+    if (ends)
+      os << "\tEnds* const ends = ends_for(" << (spread ? "V" : "V * count * items") << ");\n\n";
     if (model) {
       std::string a = std::to_string(J.arg);
       os << "\tr.maps = (unsigned)z" << a << "_1;\n\tr.reals = "
@@ -1616,15 +1625,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         point(p, true);
       }
     });
-    if (planes)
-      os << "\t\t\tok = ";
-    else
-      os << "\t\t\tok = ";
+    if (ends)
+      os << "\t\t\tr.last = last_of(ends, (c + 1 == coils)"
+         << (spread ? " && (f + 1 == items) && (b + 1 == count)" : "")
+         << ", (size_t)(r.dst - dst));\n";
+    os << "\t\t\tok = ";
     if (oneBlock)
       os << "whole(r, s);\n";
     else
       os << (planes ? "(until(5) || out0(r, s));\n" : "out0(r, s);\n");
-    os << "\t\t}\n\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+    os << "\t\t}\n\t}\n\n"
+       << (ends ? "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n" : "")
+       << "\treturn ok ? 0 : 4;\n}\n";
   }
 };
 

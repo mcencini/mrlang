@@ -41,6 +41,14 @@ parser.add_argument(
 parser.add_argument("--coils", type=int, default=8)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--budget", default=None)
+parser.add_argument(
+    "--solve",
+    type=int,
+    default=0,
+    help="time this many steps of regularized conjugate gradients instead of "
+    "the operator alone, with their inner product in the operator's last "
+    "store under MRLANG_ENDS=1 MRLANG_LINES=1; ms are of one step",
+)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
 args = parser.parse_args()
 dev = "cpu" if args.cpu else "cuda"
@@ -128,21 +136,32 @@ else:
     shape = (n, n, n)
 N = E.N
 x = rnd(*shape)
+apply, per = N, 1
+if args.solve:
+    from mrlang import _native
+
+    per = args.solve
+
+    def apply(b):
+        return _native.cg(N, b, 0.01, None, per, 0.0, 1)
+
+
 was = dict(_runtime.LINE_CALLS)
-y = N(x)
+y = apply(x)
 if dev == "cuda":
     torch.cuda.synchronize()
 out = {"case": args.case, "n": n, "coils": coils}
 out["lines"] = os.environ.get("MRLANG_LINES") == "1"
+out["solve"], out["ends"] = args.solve, os.environ.get("MRLANG_ENDS") == "1"
 out["setup_s"] = round(time.perf_counter() - t0, 2)
 out["setup_MiB"] = round(card())
 times, peak = [], card()
 for _ in range(args.repeats):
     t0 = time.perf_counter()
-    y = N(x)
+    y = apply(x)
     if dev == "cuda":
         torch.cuda.synchronize()
-    times.append(1e3 * (time.perf_counter() - t0))
+    times.append(1e3 * (time.perf_counter() - t0) / per)
     peak = max(peak, card())
 out.update(
     ms=round(statistics.median(times), 2),

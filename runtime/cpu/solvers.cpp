@@ -60,6 +60,10 @@ struct Cpu : Passes<Cpu> {
   void read(int slot, int count, double *out) { std::copy_n(slots + slot, count, out); }
   void clear(int slot, int count) { std::fill_n(slots + slot, count, 0.0); }
   void same(int from, int to) { slots[to] = slots[from]; }
+  double *parts(int slot, int64_t, int32_t &count) {
+    count = 1;
+    return slots + slot;
+  }
   void zero(void *out, int64_t n) {
     const int64_t parts = (n + PART - 1) / PART;
 #pragma omp parallel for num_threads(threads) schedule(static) if (parts > 1)

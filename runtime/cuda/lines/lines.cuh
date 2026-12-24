@@ -27,6 +27,8 @@
 
 #include "transform.h"
 
+#include <type_traits>
+
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -140,6 +142,95 @@ inline unsigned slabs(void) { return (0 != tune().slabs) ? tune().slabs : 4; }
 
 /* Whether a kernel adds its answer to what the output holds. */
 inline bool keeps(void) { return 0 != tune().keep; }
+
+/* What a solver has the next kernel do as it writes its answer for the last
+ * time: q = answer + lam p and the parts of <p, q>, conjugate gradients'
+ * pass over p and q (runtime/common/passes.h, `Curvature`; the same struct
+ * is in runtime/solvers.h).  `parts` are doubles on the card, cleared, that
+ * add up to the sum; `size` the entries of p.  The kernel says in `done`
+ * that it did. */
+struct Ends {
+
+	const cplx* p;
+	double* parts;
+	double lam;
+	int64_t size;
+	int32_t count;
+	int32_t done;
+};
+
+inline Ends*& asked(void)
+{
+	static Ends* ends = nullptr;
+	return ends;
+}
+
+/* What was asked of a kernel whose answer has `size` entries, once. */
+inline Ends* ends_for(size_t size)
+{
+#ifdef MRLANG_LINES_LIBRARY
+	(void)size;
+	return nullptr;
+#else
+	Ends* ends = asked();
+
+	asked() = nullptr;
+	return ((nullptr != ends) && ((size_t)ends->size == size)) ? ends : nullptr;
+#endif
+}
+
+/* The same as the last pass is handed it: nothing before the last coil,
+ * whose store is the one that sees the finished answer. */
+struct Last {
+
+	const cplx* p;
+	double* parts;
+	float lam;
+	unsigned count;
+
+	MRLANG_DEVICE double operator()(size_t g, cplx& v) const
+	{
+		const cplx a = p[g];
+
+		v = cadd(v, cscale(a, lam));
+		return (double)(a.x * v.x + a.y * v.y);
+	}
+
+	/* The block's sum, over shared memory that is free by then, into one of
+	 * the parts. */
+	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const
+	{
+		if (nullptr == p)
+			return;
+
+		MRLANG_SYNC();
+		room[tid] = sum;
+
+		for (unsigned n = nthreads; n > 1; n = (n + 1) / 2) {
+
+			MRLANG_SYNC();
+
+			if (tid < n / 2)
+				room[tid] += room[tid + (n + 1) / 2];
+		}
+
+		if (0 != tid)
+			return;
+#ifdef __CUDA_ARCH__
+		atomicAdd(parts + block % count, room[0]);
+#else
+		parts[block % count] += room[0];
+#endif
+	}
+};
+
+inline Last last_of(const Ends* ends, bool now, size_t at)
+{
+	if ((nullptr == ends) || !now)
+		return Last{ nullptr, nullptr, 0.f, 1 };
+
+	return Last{ ends->p + at, ends->parts, (float)ends->lam, (unsigned)ends->count };
+}
 
 /* Threads to a block: 0 asks for the measured choice (RTX 4060, 2026-12-23:
  * 128 up to a length of 256, 256 above). */
@@ -257,15 +348,43 @@ MRLANG_DEVICE cplx load_at(const Op& op, size_t g, unsigned, unsigned, unsigned,
 }
 
 template <class Op>
-MRLANG_DEVICE auto store_at(const Op& op, size_t g, cplx v, unsigned line, unsigned row, unsigned col, int) -> decltype(op.store(g, v, line, row, col))
+MRLANG_DEVICE auto store_at(const Op& op, size_t g, cplx v, unsigned line, unsigned row, unsigned col, int) -> decltype(op.store(g, v, line, row, col), 0.)
 {
-	op.store(g, v, line, row, col);
+	if constexpr (std::is_void<decltype(op.store(g, v, line, row, col))>::value) {
+
+		op.store(g, v, line, row, col);
+		return 0.;
+
+	} else {
+
+		return op.store(g, v, line, row, col);
+	}
 }
 
 template <class Op>
-MRLANG_DEVICE void store_at(const Op& op, size_t g, cplx v, unsigned, unsigned, unsigned, long)
+MRLANG_DEVICE double store_at(const Op& op, size_t g, cplx v, unsigned, unsigned, unsigned, long)
 {
-	op.store(g, v);
+	if constexpr (std::is_void<decltype(op.store(g, v))>::value) {
+
+		op.store(g, v);
+		return 0.;
+
+	} else {
+
+		return op.store(g, v);
+	}
+}
+
+/* What the stores of a thread returned, where the operation wants it. */
+template <class Op>
+MRLANG_DEVICE auto total_at(const Op& op, double sum, void* room, size_t block, unsigned tid, unsigned nthreads, int) -> decltype(op.last(), void())
+{
+	op.last().total(sum, static_cast<double*>(room), block, tid, nthreads);
+}
+
+template <class Op>
+MRLANG_DEVICE void total_at(const Op&, double, void*, size_t, unsigned, unsigned, long)
+{
 }
 
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
@@ -314,6 +433,8 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
 	}
 
+	double sum = 0.;
+
 	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
 
 		unsigned c, j;
@@ -322,8 +443,10 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 		const unsigned to = m.scatter ? order(l, j) : j;
 
 		if (x0 + c < m.nx)
-			store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
+
+	total_at(op, sum, smem, bx + by * ((m.nx + T - 1) / T), tid, nthreads, 0);
 }
 
 /* A transform alone along the innermost axis: T rows of P to a block,
@@ -725,6 +848,8 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 
 	__syncthreads();
 
+	double sum = 0.;
+
 	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
 
 		unsigned c = k % T, j = k / T;
@@ -734,9 +859,11 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 			cplx v;
 			v.x = held[j * Q + c].x;
 			v.y = held[j * Q + c].y;
-			store_at(op, out + (size_t)j * m.S_out + c, signed_at(v, j, m.centred), j, blockIdx.y, (unsigned)(x0 + c), 0);
+			sum += store_at(op, out + (size_t)j * m.S_out + c, signed_at(v, j, m.centred), j, blockIdx.y, (unsigned)(x0 + c), 0);
 		}
 	}
+
+	total_at(op, sum, smem, blockIdx.x + (size_t)blockIdx.y * gridDim.x, tid, nthreads, 0);
 }
 
 /* A transform alone along the innermost axis (`row_block`). */

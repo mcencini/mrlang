@@ -424,6 +424,11 @@ public:
     else
       run(Curvature<false, false>{c(p), c(q), nullptr, 0, 0}, n, {}, {PQ});
   }
+  /// The same left to the operator's kernel: where the sum goes.
+  template <class E> void asked(E &ends, int64_t n) {
+    static_cast<Backend *>(this)->clear(PQ, 1);
+    ends.parts = static_cast<Backend *>(this)->parts(PQ, n, ends.count);
+  }
   /// With a preconditioner z = M r: p = z and the scalar <r, z> in the place
   /// of |r|^2.  The size of the right-hand side is still that of r.
   void lead(void *r, void *z, void *p, bool started, int64_t n) {

@@ -1,7 +1,13 @@
 # Ends: model and solver work inside a line kernel's first load and last store
 
-Proposal, 2026-12-23. Owners: build thread (EmitLines.cpp, lines.cuh,
-`_runtime`), solver thread (loops), models thread (Jacobians).
+Written 2026-12-23 as a proposal; state on 2026-12-24:
+
+- The matrix in load and store (step 2) is in: a signal model's Jacobian
+  around the Toeplitz normal, and one image spread over segments.
+- Of the run-time ends (step 1) the store end of conjugate gradients is in:
+  `q = A p + lam p` and `<p, q>` (`Ends` in runtime/solvers.h and lines.cuh).
+  It has not run on a card and is off unless `MRLANG_ENDS=1`.
+- The load end is not written; the numbers of the store end decide.
 
 ## What it is
 
@@ -10,9 +16,23 @@ Proposal, 2026-12-23. Owners: build thread (EmitLines.cpp, lines.cuh,
 there is therefore in every line kernel, and survives units, slabs and coils
 one at a time without more code.
 
-One constraint shapes it: the last store **accumulates** (over coils, over
-the units of a streamed function, over slabs). Only work that is linear in
-the kernel's answer can live there.
+The last store **accumulates** over coils and over the units of a streamed
+function. The proposal concluded that only work linear in the answer can live
+there. That is too strict: the store of the *last* coil of the last unit
+reads the sum of the others and so sees the finished answer. Doing the
+solver's work there alone also matters for speed: a reduction in every coil's
+store reads p once a coil, which from two coils on is more than the separate
+pass over p and q that it replaces.
+
+## What it can save
+
+Arrays of the image's size that go through memory in one step of conjugate
+gradients, beside the operator: inner product 2 (3 with lam), `r -= a q` 3,
+`x += a p; p = r + b p` 5. The store end leaves 1 of the first group, a load
+end 4 of the last. So the store end spares 1 or 2 of 10 or 11 and both ends at
+most 3. With the 5 to 6 % of a step measured for these passes at 256^3, rank
+4 (A40), that is about 1 % and at most 1.5 %. It is worth more where the
+operator itself is cheap: few coils, Cartesian, samples on the grid.
 
 ## Load end
 
@@ -70,10 +90,13 @@ compiler sees, so a kernel with it is another catalog form.
 
 ## Steps
 
-1. Run-time ends (affine load, start value, scale, reduction) in In/Out,
-   host tests, then conjugate gradient through them; card timing against the
-   present loop at 192^3, rank 4.
-2. The matrix in load and store, J as an array the model kernel fills each
+1. Run-time ends. Done for the store end of conjugate gradients where the
+   normal operator is one line kernel of two or three axes. The loop falls
+   back to its own pass where the kernel says it did not do it (`Ends.done`):
+   another length, a plan in slabs or units, a wave kernel, a signal model.
+   Next, if the card shows a gain: units (`_SetWalk`, its last unit), then
+   the load end. Timing: `bench_encodings.py --solve 20`.
+2. Done. The matrix in load and store, J as an array the model kernel fills each
    outer iteration (4 coefficients x 3 parameters x 192^3: 680 MiB complex,
    340 MiB real).
 3. The model's own generated code inside load and store, so that J is never

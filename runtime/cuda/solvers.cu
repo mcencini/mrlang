@@ -188,6 +188,11 @@ struct Cuda : Passes<Cuda> {
   dim3 blocks(int64_t n) const { return dim3(static_cast<unsigned>(grid(n))); }
   static cx *c(void *p) { return static_cast<cx *>(p); }
   double *at(int slot) const { return scalars + slot * PARTS; }
+  /// Where a sum over n entries goes, and in how many parts at most.
+  double *parts(int slot, int64_t n, int32_t &count) const {
+    count = grid(n);
+    return at(slot);
+  }
 
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
