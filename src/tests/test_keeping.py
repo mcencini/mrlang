@@ -104,6 +104,15 @@ def test_a_gradient_of_several_patches_at_a_time(device, memory):
             assert rel(a, b) < 1e-5
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("block", [mr.ADMMBlock, mr.FISTABlock])
+def test_images_wait_for_their_gradient_in_host_memory(block, monkeypatch):
+    want = trained(block, "cuda")[0]
+    monkeypatch.setattr(_denoiser, "_LARGE", 0)
+    for a, b in zip(trained(block, "cuda")[0], want, strict=True):
+        assert rel(a, b) < 1e-5
+
+
 def test_too_many_patches_at_a_time_are_taken_one_by_one(monkeypatch):
     whole = _denoiser._Job._record
 

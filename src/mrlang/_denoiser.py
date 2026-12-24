@@ -45,6 +45,8 @@ _KEPT = 64 << 20
 #: What "auto" may take for speed, about what is there on any card: beyond it, only
 #: what one plain pass needs.
 _COMFORTABLE = 256 << 20
+#: An image of this size does not wait on the card for its gradient.
+_LARGE = 32 << 20
 _POOL = 20 << 20
 #: The network's copy leaves the card after a call if moving it back takes less than
 #: this part of the call, at so many bytes a second (half of what PCIe 3 gives).
@@ -1230,6 +1232,20 @@ class _Job:
             return list(torch.autograd.grad(made, wrt, back, allow_unused=True))
 
 
+def _aside(flat: torch.Tensor) -> torch.Tensor | None:
+    """A copy in host memory of an image that waits on a card for its gradient, where
+    it is large: there is one of every iteration, and crossing takes a hundredth of
+    the time its patches take."""
+    if not flat.is_cuda or flat.numel() * flat.element_size() < _LARGE:
+        return None
+    try:
+        held = torch.empty(flat.shape, dtype=flat.dtype, pin_memory=True)
+    except RuntimeError:  # the host is short of memory too
+        return None
+    # Its memory is given on in the order of this stream, so nothing has to wait.
+    return held.copy_(flat, non_blocking=True)
+
+
 def _groups(units: list, size: int) -> list[list]:
     return [units[at : at + size] for at in range(0, len(units), size)]
 
@@ -1443,7 +1459,6 @@ class _Patched(torch.autograd.Function):
         ctx.cpu = torch.get_rng_state()  # dropout is the same the second time
         cuda = job.owner.device.type == "cuda"
         ctx.cuda = torch.cuda.get_rng_state(job.owner.device) if cuda else None
-        ctx.save_for_backward(flat, sigma, *weights)
         ctx.job = job
         job.flat, job.sigma = flat, sigma
         batch = job.owner.batch
@@ -1457,12 +1472,16 @@ class _Patched(torch.autograd.Function):
         finally:
             job.owner.batch = batch
         job.flat = job.sigma = None
+        ctx.aside = _aside(flat)
+        ctx.save_for_backward(None if ctx.aside is not None else flat, sigma, *weights)
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, g):
         flat, sigma, *weights = ctx.saved_tensors
+        if flat is None:
+            flat = ctx.aside.to(g.device, non_blocking=True)
         device = ctx.job.owner.device
         cuda = [device] if ctx.cuda is not None else []
         with torch.random.fork_rng(devices=cuda):
