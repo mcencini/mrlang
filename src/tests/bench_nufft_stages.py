@@ -26,6 +26,7 @@ before this file was added only ``whole`` and the peaks are printed.
 """
 
 import ctypes
+import gc
 import math
 import sys
 import time
@@ -98,6 +99,10 @@ def main():
     exact = {}
     for i, tolerance in enumerate(tolerances):
         table(tolerance, exact, i == 0)
+        # Else what the next one keeps lies in blocks that this one freed, which
+        # then cannot be given back, and its peaks come out too small.
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 def table(tolerance, exact, first):
