@@ -387,3 +387,22 @@ def test_gradients_of_a_fit():
         return data.grad
 
     assert rel(gradient(150, C), gradient(2000, None)) < 1e-2
+
+
+def test_coils_kept_as_kernels():
+    """The preconditioner makes a coil's map when it reads it, and is the one
+    that full maps give, also with a basis and a scale."""
+    g = torch.Generator().manual_seed(5)
+    n = (16, 18)
+    k = torch.randn(3, 5, 5, dtype=torch.complex64, generator=g)
+    scale = 1 / mr.kernels_to_maps(k, n, oversampling=2.0).norm(dim=0)
+    basis = torch.linalg.qr(torch.randn(6, 2, generator=g))[0].T.contiguous()
+    traj = (torch.rand(6, 100, 2, generator=g) - 0.5) * 16
+    kept = mr.CoilKernels(k, (2, *n), oversampling=2.0, scale=scale)
+    full = mr.kernels_to_maps(k, n, oversampling=2.0, scale=scale)
+    b = torch.randn(2, *n, dtype=torch.complex64, generator=g)
+    x = []
+    for maps in (kept, full):
+        A = mr.Sense(maps, (2, *n), traj=traj, basis=basis)
+        x.append(mr.cg(A.N, b, lam=0.1, iters=4, precond=mr.Circulant(A)))
+    assert (x[0] - x[1]).norm() <= 1e-4 * x[1].norm()

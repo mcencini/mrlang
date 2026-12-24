@@ -264,6 +264,69 @@ def test_compiled_low_rank_matches_eigh(device, shape, axes, joint, block, monke
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("k", [1, 2, 3, 7, 16, 31, 48])
+@pytest.mark.parametrize("scale", [1e-12, 1.0, 1e8])
+def test_low_rank_of_hard_matrices(device, k, scale, monkeypatch):
+    """Equal and zero singular values, one entry, and units of any size."""
+    from mrlang import _priors
+
+    if _priors.low_rank_library(device) is None:
+        pytest.skip("the module is not built: tools/build_modules.py")
+    monkeypatch.setattr(_priors, "_COMPILED_UP_TO", {"cpu": 48, "cuda": 48})
+    x = torch.zeros(k, 8, 32, dtype=torch.complex64)
+    x[:, :, :8] = torch.linalg.qr(cplx(64, k))[0].mT.reshape(k, 8, 8)  # all equal
+    x[0, :, 8:16] = 1  # one, the others zero
+    x[:, 0, 16] = 1  # a single voxel
+    x[:, :, 24:] = cplx(k, 1, 1) * cplx(1, 8, 8) + 1e-3 * cplx(k, 8, 8)
+    x = scale * x.to(device)
+    want = mr.low_rank_threshold(x.to(torch.complex128), 0.3 * scale, 8, (-2, -1))
+    out = x.clone()
+    assert _priors._shrink_in_place(out, 0.3 * scale, 8, (-2, -1), None)
+    assert float((out - want).abs().max() / x.abs().max()) < 5e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "shape, axes, block",
+    [
+        ((3, 14, 11), (1, 2), (5, 4)),
+        ((3, 14, 11), (1, 2), (8, 8)),
+        ((2, 9, 11, 7), (1, 2, 3), (4, 3, 2)),
+        ((20, 7, 5), (1, 2), (2, 2)),  # more frames than voxels
+        ((4, 23), (1,), (5,)),
+        ((3, 7, 6), (1, 2), (5, 5)),  # two blocks an axis
+        ((3, 200, 13), (1, 2), (8, 8)),
+    ],
+)
+def test_low_rank_blocks_that_do_not_divide_the_image(device, shape, axes, block):
+    """In place, against a copy that goes on from its beginning, for every shift."""
+    from mrlang import _priors
+
+    prior = mr.priors.LocallyLowRank(axes, 1.0, block=block, scaled=False)
+    x, g = cplx(*shape).to(device), cplx(*shape, seed=1).to(device)
+    sizes = [-(-shape[a] // b) * b for a, b in zip(axes, block, strict=True)]
+    t = 0.4 * (shape[0] ** 0.5 + math.prod(block) ** 0.5)
+    meets_itself = block in ((8, 8), (5, 5)) and shape != (3, 200, 13)
+    assert (prior._table(shape, device) is None) == meets_itself
+    for shift in range(0, max(block)):
+        shifts = [(shift + d) % b for d, b in enumerate(block)]
+        prior._shifts = lambda _, shifts=shifts: shifts
+        leaf = x.to(torch.complex128).requires_grad_()
+        moved = torch.roll(prior._extended(leaf, sizes), shifts, axes)
+        want = _priors.low_rank_threshold(moved, t, block, axes)
+        want = torch.roll(want, [-s for s in shifts], axes)
+        want = want[tuple(slice(n) for n in shape)]
+        slope = torch.autograd.grad(want, leaf, g.to(want))[0]
+        out = prior.prox(x.clone(), t)
+        assert 0.05 < float(out.norm() / x.norm()) < 0.95
+        assert rel(out, want.detach()) < 2e-6
+        leaf = x.clone().requires_grad_()
+        out = prior.prox(leaf, t)
+        assert rel(out.detach(), want.detach()) < 2e-6
+        assert rel(torch.autograd.grad(out, leaf, g)[0], slope) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_overlapping_low_rank_blocks(device, monkeypatch):
     """The compiled mean over all grids, the same in PyTorch, and in a solver."""
     make = dict(block=4, overlapping=True)
@@ -284,6 +347,106 @@ def test_overlapping_low_rank_blocks(device, monkeypatch):
     monkeypatch.setattr("mrlang._native.library", lambda *_: None)
     c = mr.fista(A.N, b, prior, iters=8), mr.admm(A.N, b, prior, iters=5)
     assert rel(a[0], c[0]) < 1e-5 and rel(a[1], c[1]) < 1e-4
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "shape, axes, joint, block",
+    [
+        ((4, 12, 10, 14), (1, 2, 3), None, (4, 5, 7)),
+        ((2, 3, 12, 16), (2, 3), (1,), (4, 8)),  # an independent axis goes in between
+        ((2, 5, 6, 8, 3, 3), (1, 2, 3), (0, 4), (5, 3, 2)),
+        ((3, 7, 2, 24), (3,), (0,), 6),
+        ((12, 10, 3, 2), (0, 1), (2,), (3, 5)),  # the joint axis inside
+        ((20, 16, 16), (1, 2), None, 4),  # more frames than voxels: grid by grid
+        ((2, 128, 48), (1, 2), None, 8),  # more planes than are held at once
+    ],
+)
+def test_all_blocks_of_a_voxel_together(device, shape, axes, joint, block):
+    """Against one grid after another, by `eigh` in double precision."""
+    x = cplx(*shape).to(device)
+    x[..., : shape[-1] // 2] *= 5
+    options = dict(block=block, overlapping=True, scaled=False)
+    prior = mr.priors.LocallyLowRank(axes, 1.0, joint, **options)
+    assert prior._table(shape, device) is not None
+    for t in (0.01, 3.0, 30.0):
+        want = prior.prox(x.to(torch.complex128), t)
+        assert float((prior.prox(x.clone(), t) - want).norm() / x.norm()) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "shape, axes, joint, options",
+    [
+        ((3, 16, 24), (1, 2), None, dict(block=4)),
+        ((20, 8, 8), (1, 2), None, dict(block=4)),  # more frames than voxels
+        ((1, 16, 8), (1, 2), None, dict(block=4)),
+        ((12, 16, 16), (1, 2), None, dict(block=8)),
+        ((3, 16, 24), (1, 2), None, dict(block=4, overlapping=True)),
+        ((2, 3, 12, 8, 6), (2, 3, 4), (1,), dict(block=(4, 2, 3), overlapping=True)),
+        ((9, 12, 40), (1, 2), None, dict(block=(4, 5), overlapping=True)),
+        ((20, 8, 8), (1, 2), None, dict(block=2, overlapping=True)),
+    ],
+)
+def test_compiled_low_rank_gradients(device, shape, axes, joint, options):
+    """Against the formula with `eigh` in double precision, also where singular
+    values vanish or are equal."""
+    g = cplx(*shape, seed=1).to(device)
+    alike = torch.zeros(shape, dtype=torch.complex64, device=device)
+    for i in range(shape[-1]):  # orthogonal rows of one length
+        alike[i % shape[0], ..., i] = 2.0
+    for x in (cplx(*shape).to(device), alike):
+        x[..., : shape[-1] // 2] = 0.0
+        for t in (0.5, 2.0):
+            found = []
+            for dtype in (torch.complex64, torch.complex128):
+                make = dict(scaled=False, seed=3, **options)
+                prior = mr.priors.LocallyLowRank(axes, 1.0, joint, **make)
+                leaf = x.to(dtype).requires_grad_()
+                step = torch.tensor(t, dtype=torch.float64, requires_grad=True)
+                out = prior.prox(leaf, step)
+                compiled = type(out.grad_fn).__name__.startswith("_LowRankStep")
+                assert compiled == (dtype == torch.complex64)
+                found.append((out.detach(), *torch.autograd.grad(out, (leaf, step), g.to(dtype))))  # fmt: skip # noqa: E501
+            (out, slope, along), (want, slope_, along_) = found
+            assert float(((out - want).norm() / x.norm()).detach()) < 1e-6
+            assert float((slope - slope_).norm() / g.norm()) < 2e-6
+            assert abs(float(along - along_)) < 1e-5 * (1 + abs(float(along_)))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_low_rank_windows(device):
+    """Each voxel from the block that has it in its window, as in riesling."""
+    x = cplx(3, 12, 9).to(device)
+    b, w, t = 5, 3, 1.5
+    make = dict(block=b, window=w, scaled=False)
+    want = torch.zeros_like(x)
+    for i in range(0, 12, w):
+        for j in range(0, 9, w):
+            rows = (torch.arange(b, device=device) + i - 1) % 12
+            columns = (torch.arange(b, device=device) + j - 1) % 9
+            u, s, vh = torch.linalg.svd(
+                x[:, rows][:, :, columns].reshape(3, -1), full_matrices=False
+            )
+            out = ((u * (s - t).clamp(min=0)) @ vh).reshape(3, b, b)
+            want[:, i : i + w, j : j + w] = out[:, 1 : 1 + w, 1 : 1 + w]
+    prior = mr.priors.LocallyLowRank((1, 2), 1.0, randshift=False, **make)
+    assert rel(prior.prox(x.clone(), t), want) < 1e-6
+    leaf = x.clone().requires_grad_()
+    assert rel(prior.prox(leaf, t).detach(), want) < 1e-6  # by eigh
+    # Random shifts, in Python and in a compiled solver.
+    make["randshift"] = True
+    a, c = (mr.priors.LocallyLowRank((1, 2), 0.2, seed=4, **make) for _ in range(2))
+    A = mr.Sense(cplx(4, 12, 9).to(device), (3, 12, 9))
+    y = A.H(A(x))
+    assert "calls Python" not in mr.solver_plan(A.N, [a], y)
+    out = mr.fista(A.N, y, a, iters=6)
+    again = mr.fista(A.N, y.to(torch.complex64), mr.priors.Successive(c), iters=6)
+    assert rel(out, again) < 1e-5
+    with pytest.raises(ValueError):
+        mr.priors.LocallyLowRank((1, 2), 1.0, window=3, overlapping=True)
+    with pytest.raises(ValueError):
+        mr.priors.LocallyLowRank((1, 2), 1.0, block=(4, 4, 4))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")

@@ -21,6 +21,10 @@ from test_native_solvers import Dense, cplx, problem
 P = mr.priors
 
 
+def low_rank(weight, **options):
+    return P.LocallyLowRank((-1,), weight, block=4, randshift=False, **options)
+
+
 class Damp(torch.nn.Module):
     """A small smooth network."""
 
@@ -57,6 +61,8 @@ def blocks(A, learned, device):
         "admm": lambda: mr.ADMMBlock(P.L1(w(0.1)), **solve),
         "admm, tv": lambda: mr.ADMMBlock(P.TotalVariation(tv, w(0.1)), **solve),
         "admm, several": lambda: mr.ADMMBlock(several, rho=[0.5, 0.7, 0.9], **solve),
+        "ist, low rank": lambda: mr.ISTBlock(low_rank(w(0.05)), step=0.2),
+        "admm, low rank": lambda: mr.ADMMBlock(low_rank(w(0.05)), **solve),
         "admm, circulant": lambda: mr.ADMMBlock(
             several[:2], precond=mr.Circulant(A), **solve
         ),
@@ -155,6 +161,9 @@ def test_what_a_step_keeps_for_its_gradient():
     assert kept(mr.ADMMBlock(P.L1(0.1))) <= 1
     assert kept(mr.ADMMBlock(P.TotalVariation((-2, -1), 0.1))) <= 2
     assert kept(mr.ISTBlock(P.L2(0.1))) == 0
+    assert kept(mr.ISTBlock(low_rank(0.1))) <= 1
+    assert kept(mr.ADMMBlock(low_rank(0.1))) <= 1
+    assert kept(mr.ADMMBlock(low_rank(0.1, overlapping=True))) <= 1
 
 
 class Halved(torch.autograd.Function):

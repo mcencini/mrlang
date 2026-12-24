@@ -55,7 +55,8 @@ def schedules(r: dict, m) -> list:
         and len(n) == 3
         and k in (0, 2)
         and {*n[:k], *long[k:]} <= _runtime.FAST_LENGTHS,
-        slots=lambda unit: 2 if unit <= budget // 8 else 1,
+        # What the timed code did: two of them within an eighth of the budget.
+        slots=lambda unit: (2, 1) if unit <= budget // 8 else (1, 2),
         octet_grid=tuple(grid) if len(n) == 3 and all(grid) else None,
     )
 

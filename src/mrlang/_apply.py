@@ -427,6 +427,18 @@ def _run(
         return plan.launch.run(x, out)
 
 
+def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
+    """Whether ``op(x)`` is a single kernel, so that what a kernel does with the
+    output it does with the answer.  In a sequence of them the same kernel
+    writes an array between two steps, which nobody has cleared."""
+    double = x.dtype in (torch.complex128, torch.float64)
+    try:
+        plan = _plan(op, x.device, torch.complex128 if double else torch.complex64)
+    except Exception:
+        return False
+    return len(plan.steps) == 1
+
+
 def _launch(plan: Plan, device: torch.device, dtype: torch.dtype):
     """The kernels of a plan with their arguments: the weights of a step do not
     change."""

@@ -24,12 +24,19 @@ import math
 from collections.abc import Callable, Sequence
 
 import torch
+import torch.autograd.forward_ad as fwAD
 
 from . import _stream
-from ._autograd import plain, recorded
+from ._autograd import LINEAR, plain, recorded
 from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
-from ._priors import _shrink_in_place, low_rank_threshold, singular_values
+from ._priors import (
+    _low_rank_table,
+    _LowRankStep,
+    _shrink_in_place,
+    low_rank_threshold,
+    singular_values,
+)
 from ._smooth import proximal
 from ._solvers import soft_threshold
 from ._wavelet import AnyWavelet
@@ -70,6 +77,10 @@ class Prior:
     identity, ``transform``."""
 
     _symmetric = True  # the derivative of ``prox``, as that of a convex function
+
+    def _self_adjoint(self, shape: Sequence[int]) -> bool:
+        """The same for an image of ``shape``."""
+        return self._symmetric
 
     def transform(self, shape: Sequence[int]) -> LinearOperator | None:
         """``G`` for an image of ``shape``; None for the identity."""
@@ -290,12 +301,20 @@ class LocallyLowRank(Prior):
     ``joint_axes`` (echoes, frames, coefficients) it is a matrix of those by
     the block's voxels.  They default to every axis not in ``axes``; axes in
     neither are treated independently.  ``randshift`` moves the grid of
-    blocks at random at each application.  An axis that ``block`` does not
-    divide is extended periodically, and one shorter than ``block`` is
-    covered by one block.
+    blocks at random at each application.  On an axis that ``block`` does not
+    divide, the last block goes on at the image's beginning, as in BART, and one
+    shorter than ``block`` is covered by one block.
 
-    ``overlapping`` takes the mean over every place the grid can have instead,
-    ``block ** len(axes)`` times the work: no block edges, and no randomness.
+    ``block`` may differ from axis to axis, as voxels do: ``(4, 8, 8)``.
+
+    With ``window``, blocks stand that many entries apart and each only gives
+    the ``window`` entries in its middle, as in riesling (``llr.cpp``, 5 and 3
+    there): softer block edges for ``(block / window) ** len(axes)`` times the
+    work.  Unlike the other forms it is not the proximal step of a function.
+
+    ``overlapping`` takes the mean over every place the grid can have instead:
+    no block edges, and no randomness.  The compiled step sums over all blocks
+    of a voxel at once, at the price of a small eigenvalue problem a voxel.
     Blocks continue at the opposite edge of the image, so that every voxel is
     in as many blocks.  BART's do not, and its images fade towards the edges;
     elsewhere the two are equal.
@@ -318,16 +337,23 @@ class LocallyLowRank(Prior):
         weight: float | torch.Tensor,
         joint_axes: int | Sequence[int] | None = None,
         *,
-        block: int = 8,
+        block: int | Sequence[int] = 8,
         randshift: bool = True,
         overlapping: bool = False,
+        window: int | None = None,
         scaled: bool = True,
         seed: int = 0,
     ) -> None:
         self.axes = _axes(axes)
         self.weight = _weight(weight)
         self.joint_axes = None if joint_axes is None else _axes(joint_axes)
-        self.block, self.randshift = int(block), bool(randshift)
+        one = isinstance(block, int)
+        self.block = (block,) * len(self.axes) if one else tuple(map(int, block))
+        if len(self.block) != len(self.axes):
+            raise ValueError(f"{len(self.block)} sides of a block of {self.axes}")
+        if window is not None and (overlapping or window < 1):
+            raise ValueError("window: 1 or more, and not with overlapping=True")
+        self.window, self.randshift = window, bool(randshift)
         self.overlapping, self.scaled = bool(overlapping), bool(scaled)
         self._generator = torch.Generator().manual_seed(seed)
 
@@ -336,8 +362,9 @@ class LocallyLowRank(Prior):
         extended to, and the weight for blocks of that size."""
         rank = len(shape)
         axes = [a % rank for a in self.axes]
-        block = [min(self.block, shape[a]) for a in axes]
-        sizes = [-(-shape[a] // b) * b for a, b in zip(axes, block, strict=True)]
+        block = [min(b, shape[a]) for a, b in zip(axes, self.block, strict=True)]
+        steps = [min(self.window or b, b) for b in block]
+        sizes = [-(-shape[a] // s) * s for a, s in zip(axes, steps, strict=True)]
         if not self.scaled:
             return block, sizes, self.weight
         if self.joint_axes is None:
@@ -346,12 +373,29 @@ class LocallyLowRank(Prior):
             joint = [a % rank for a in self.joint_axes]
         m, n = math.prod(shape[a] for a in joint), math.prod(block)
         rest = [d for a, d in enumerate(shape) if a not in axes and a not in joint]
-        count = math.prod(rest) * math.prod(sizes) // n
+        count = math.prod(rest) * math.prod(sizes) // math.prod(steps)
         if self.overlapping and count > 1:  # BART's: those over no edge
             places = [s - b + 1 for s, b in zip(sizes, block, strict=True)]
             count = math.prod(rest) * math.prod(places)
         width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
         return block, sizes, self.weight * width
+
+    def _self_adjoint(self, shape):
+        """Not where a block only gives the middle of what it reads, or reads the
+        image's first entries again to be full."""
+        whole = [shape[a] for a in self.axes] == self._grid(shape)[1]
+        return self.overlapping or (self.window is None and whole)
+
+    def _window(self) -> int | None:
+        """As the compiled shrinkage takes it: 0 for overlapping blocks."""
+        return 0 if self.overlapping else self.window
+
+    def _table(self, shape: Sequence[int], kind: str):
+        """The compiled shrinkage's description of an image, or None."""
+        axes, block = self.axes, self._grid(shape)[0]
+        return _low_rank_table(
+            *(shape, kind, block, axes, self.joint_axes), window=self._window()
+        )
 
     def _shifts(self, block: Sequence[int]) -> list[int]:
         """The next random shift of the grid of blocks, along each of ``axes``."""
@@ -363,33 +407,65 @@ class LocallyLowRank(Prior):
                 x = torch.cat([x, x.narrow(a, 0, size - x.shape[a])], dim=a)
         return x
 
+    def _grids(self, x: torch.Tensor, block: Sequence[int]):
+        """For overlapping blocks: the image with its first entries once more behind
+        its last, and for every place of the grid the part of that which it covers.
+        Each block of the image, those over an edge too, is in one of them."""
+        sizes = [x.shape[a] + b - 1 for a, b in zip(self.axes, block, strict=True)]
+        parts = []
+        for shift in itertools.product(*map(range, block)):
+            part = [slice(None)] * x.dim()
+            for a, b, s in zip(self.axes, block, shift, strict=True):
+                part[a] = slice(s, s + (x.shape[a] - s + b - 1) // b * b)
+            parts.append(tuple(part))
+        return self._extended(x, sizes), parts
+
+    def _folded(self, x: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
+        """What was found for entries beyond the image, added to them."""
+        for a in self.axes:
+            n = shape[a]
+            head, again, rest = x.split((x.shape[a] - n, 2 * n - x.shape[a], x.shape[a] - n), a)  # fmt: skip # noqa: E501
+            x = torch.cat([head + rest, again], a)
+        return x
+
+    def _mean(self, v, t, block) -> torch.Tensor:
+        """Overlapping blocks, one grid after another."""
+        wide, parts = self._grids(v, block)
+        out = torch.zeros_like(wide)
+        for part in parts:
+            if wide[part].numel():
+                found = low_rank_threshold(
+                    *(wide[part], t, block, self.axes, self.joint_axes)
+                )
+                out[part] = out[part] + found
+        return self._folded(out, v.shape) / math.prod(block)
+
+    def _compiled(self, v, t, block, shifts) -> torch.Tensor | None:
+        """The step in the storage of ``v``, or where a gradient is asked for, in new
+        memory with its derivative; None where the compiled module does not apply."""
+        if t > 0 and not recorded(v, t):
+            back = shifts and [-s for s in shifts]
+            at = (block, self.axes, self.joint_axes, back, self._window())
+            return v if _shrink_in_place(v, t, *at) else None
+        return self._recorded(v, t, block, shifts) if t > 0 else None
+
     def prox(self, v, step):
         block, sizes, weight = self._grid(v.shape)
         shape, t = v.shape, weight * step
-        v = self._extended(v, sizes)
         shifts = None
         if self.randshift and not self.overlapping:
             shifts = self._shifts(block)
-        if (
-            t > 0
-            and not recorded(v, t)
-            and _shrink_in_place(
-                *(v, t, block, self.axes, self.joint_axes),
-                *(shifts and [-s for s in shifts], self.overlapping),
-            )
-        ):
-            out = v
-        elif self.overlapping:
-            out = 0.0
-            for shift in itertools.product(*map(range, block)):
-                p = torch.roll(v, shift, self.axes)
-                p = low_rank_threshold(p, t, block, self.axes, self.joint_axes)
-                out = out + torch.roll(p, [-s for s in shift], self.axes)
-            out = out / math.prod(block)
-        else:
+        out = self._compiled(v, t, block, shifts)
+        if out is None and self.overlapping:
+            return self._mean(v, t, block)
+        if out is None and sizes != [shape[a] for a in self.axes]:
+            v = self._extended(v, sizes)
+            out = self._compiled(v, t, block, shifts)
+        if out is None:
             if shifts is not None:
                 v = torch.roll(v, shifts, self.axes)
-            out = low_rank_threshold(v, t, block, self.axes, self.joint_axes)
+            out, middle = self._apart(v, block)
+            out = middle(low_rank_threshold(out, t, block, self.axes, self.joint_axes))
             if shifts is not None:
                 out = torch.roll(out, [-s for s in shifts], self.axes)
         if out.shape != shape:
@@ -398,19 +474,60 @@ class LocallyLowRank(Prior):
             out = out.contiguous()
         return out
 
+    def _recorded(self, v, t, block, shifts) -> torch.Tensor | None:
+        """The compiled step with its derivative, where only that for a backward
+        pass is asked for."""
+        given = [a for a in (v, t) if isinstance(a, torch.Tensor)]
+        if not torch.is_grad_enabled() or not any(a.requires_grad for a in given):
+            return None
+        if LINEAR.get():
+            return None
+        if any(fwAD.unpack_dual(a).tangent is not None for a in given):
+            return None
+        back = shifts and [-s for s in shifts]
+        table = _low_rank_table(
+            *(v.shape, v.device.type, block, self.axes, self.joint_axes),
+            *(None, back, self._window()),
+        )
+        if not _LowRankStep.applies(v, table, self._window()):
+            return None
+        return _LowRankStep.apply(v, t, table, self._window())
+
+    def _apart(self, x: torch.Tensor, block: Sequence[int]):
+        """The blocks around every window side by side, and the function that
+        takes their middles."""
+        if self.window is None:
+            return x, lambda out: out
+        middles = []
+        for a, b in zip(self.axes, block, strict=True):
+            w = min(self.window, b)
+            first = torch.arange(0, x.shape[a], w, device=x.device) - (b - w) // 2
+            entries = first[:, None] + torch.arange(b, device=x.device)
+            x = x.index_select(a, entries.flatten() % x.shape[a])
+            middles.append((a, b, w))
+
+        def middle(out: torch.Tensor) -> torch.Tensor:
+            for a, b, w in middles:
+                at = torch.arange(out.shape[a], device=out.device)
+                i = at % b - (b - w) // 2
+                out = out.index_select(a, at[(i >= 0) & (i < w)])
+            return out
+
+        return x, middle
+
     def __call__(self, x):
         block, sizes, weight = self._grid(x.shape)
-        x = self._extended(x, sizes)
-        shifts = [[0] * len(block)]
+
+        def total(x):
+            return singular_values(x, block, self.axes, self.joint_axes).sum()
+
         if self.overlapping:
-            shifts = list(itertools.product(*map(range, block)))
-        total = 0.0
-        for s in shifts:
-            moved = torch.roll(x, s, self.axes)
-            total = (
-                total + singular_values(moved, block, self.axes, self.joint_axes).sum()
-            )
-        return weight * total / len(shifts)
+            wide, parts = self._grids(x, block)
+            values = sum(total(wide[p]) for p in parts if wide[p].numel())
+            return weight * values / math.prod(block)
+        x = self._extended(x, sizes)
+        apart = self._apart(x, block)[0]
+        return weight * total(apart) * (x.numel() / apart.numel())
 
 
 class Tangent(Prior):
@@ -552,10 +669,12 @@ class Parts(Prior):
 
     def __init__(self, *parts: tuple[int, Prior | None]) -> None:
         self.parts = parts
-        self._symmetric = all(p is None or p._symmetric for _, p in parts)
 
     def _steady(self) -> Prior:
         return Parts(*((n, p and p._steady()) for n, p in self.parts))
+
+    def _self_adjoint(self, shape):
+        return all(p is None or p._self_adjoint((n, *shape[1:])) for n, p in self.parts)
 
     def _each(self, v):
         sizes = [n for n, _ in self.parts]

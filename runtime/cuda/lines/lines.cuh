@@ -131,6 +131,7 @@ struct Tune {
 	unsigned upto;	/* timing only: the kernel stops after this pass (0: all) */
 	unsigned slabs;	/* of the first axis, for the passes along the inner ones (0: the default) */
 	unsigned keep;	/* the output is added to, not cleared and written */
+	unsigned heard;	/* a kernel that can do so has asked for `keep` */
 };
 
 Tune& tune(void);
@@ -144,7 +145,11 @@ inline bool until(unsigned k) { return (0 != tune().upto) && (tune().upto < k); 
 inline unsigned slabs(void) { return (0 != tune().slabs) ? tune().slabs : 4; }
 
 /* Whether a kernel adds its answer to what the output holds. */
-inline bool keeps(void) { return 0 != tune().keep; }
+inline bool keeps(void)
+{
+	tune().heard = 1;
+	return 0 != tune().keep;
+}
 
 /* What a solver has the next kernel do as it writes its answer for the last
  * time: q = answer + lam p and the parts of <p, q>, conjugate gradients'
@@ -1181,10 +1186,32 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 
 #else /* mrlang's own transform */
 
+/* Lines to a block for `lines` of them in a launch.  Of a small image a wide
+ * tile makes fewer blocks than the card runs at once, two to a processor, and
+ * the pass is done no sooner than one of them: it is narrowed, to four, until
+ * there are five for every two processors.  A40 (84 of them), 64 coils, rank
+ * 4, 2-D, ns a point with 16, 8 and 4 lines: 256^2 0.89, 0.59, 0.47; 320^2
+ * 0.66, 0.48, 0.41; 384^2 -, 0.40, 0.36; from 448^2 on four gain nothing
+ * (bench/line_lengths.py). */
+inline unsigned spread(unsigned T, size_t lines, unsigned asked)
+{
+	static const int processors = [] {
+		int device = 0, n = 0;
+		if ((cudaSuccess != cudaGetDevice(&device)) || (cudaSuccess != cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device)))
+			return 0;
+		return n;
+	}();
+
+	while ((0 == asked) && (T > 4) && (2 * lines < (size_t)5 * processors * T))
+		T /= 2;
+
+	return T;
+}
+
 template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
 {
-	const unsigned T = tile_for(l.P, tune().strided);
+	const unsigned T = spread(tile_for(l.P, tune().strided), m.nx * rows, tune().strided);
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -1857,7 +1884,7 @@ inline void after_middle(cudaStream_t) {}
 
 inline Tune& tune(void)
 {
-	static Tune t = { 1, 0, 0, 0, 0, 0, 0 };
+	static thread_local Tune t = { 1, 0, 0, 0, 0, 0, 0, 0 };
 	return t;
 }
 

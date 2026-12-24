@@ -372,15 +372,11 @@ def _side_by_side(normals, lead, maps, storage) -> LinearOperator | None:
     return C.H @ N @ C
 
 
-def series_normal(terms, coils: int) -> LinearOperator | None:
-    """The normal operator of a number times an encoding for every image
-    (``terms``: the pairs of them), ``(coils, images, *spatial)``, as one
-    convolution on the zero-filled grid with the images' functions side by
-    side: what ``Joint.H @ N @ Joint`` turns into one line kernel.  None where
-    the transforms are not alike or have a basis.
-
-    The functions are made one after the other into their places, in bfloat16
-    once they are large (bartorch's ``to_bf16``)."""
+def _zero_filled_items(terms, coils: int):
+    """The functions of the numbers times encodings in ``terms``, an image
+    each, on one zero-filled grid, made one after the other as they are asked
+    for, with that grid's transform; None where the transforms are not alike
+    or have a basis, or are better on a grid that is not doubled."""
     transforms = [bare(A) for _, A in terms]
     if type(transforms[0]) is not NUFFT:
         return None
@@ -395,32 +391,62 @@ def series_normal(terms, coils: int) -> LinearOperator | None:
     ):
         return None
     if all(any(A._whole_axes()) for A in transforms):
-        return None  # stacks: better on a grid that is not doubled there
-    functions = kept = None
-    for t, A in enumerate(transforms):
-        alone = copy.copy(A)
-        alone.toeplitz, alone.storage, alone._splits = "lines", None, 0
-        # One spoke along an axis lies on the grid across it.
-        alone._whole_axes = lambda: (False,) * len(spatial)
-        factors = alone._toeplitz_made()._factors()
-        if [type(f) for f in factors] != [_Adjoint, _Adjoint, Diagonal, FFT, Pad]:
-            return None  # a unit at a time
-        one, (*_, F, Z) = factors[2].weights, factors
+        return None  # stacks
+
+    def made():
+        for (a, _), A in zip(terms, transforms, strict=True):
+            alone = copy.copy(A)
+            alone.toeplitz, alone.storage, alone._splits = "lines", None, 0
+            # One spoke along an axis lies on the grid across it.
+            alone._whole_axes = lambda: (False,) * len(spatial)
+            factors = alone._toeplitz_made()._factors()
+            if [type(f) for f in factors] != [_Adjoint, _Adjoint, Diagonal, FFT, Pad]:
+                yield None  # a unit at a time
+                return
+            yield factors[2].weights * abs(a) ** 2, factors[3]
+
+    return made(), transforms[0].storage
+
+
+def series_normal(terms, coils: int, together: int | None = None):
+    """The normal operator of a number times an encoding for every image
+    (``terms``: the pairs of them), ``(coils, images, *spatial)``, as one
+    convolution on the zero-filled grid with the images' functions side by
+    side: what ``Joint.H @ N @ Joint`` turns into one line kernel.  None where
+    the transforms are not alike or have a basis.
+
+    With ``together`` a list of such operators, for that many images each.
+
+    The functions are made one after the other into their places, in bfloat16
+    once they are large (bartorch's ``to_bf16``)."""
+    found = _zero_filled_items(terms, coils)
+    if found is None:
+        return None
+    made, storage = found
+    functions, count = None, len(terms)
+    for t, one in enumerate(made):
+        if one is None:
+            return None
+        weights, F = one
         if functions is None:
-            size = 4 * len(transforms) * one.numel()
-            kept = A.storage or (torch.bfloat16 if size > (16 << 20) else None)
+            size = 4 * count * weights.numel()
+            kept = storage or (torch.bfloat16 if size > (16 << 20) else None)
             functions = torch.empty(
-                (len(transforms), *one.shape),
+                (count, *weights.shape),
                 dtype=kept or torch.float32,
-                device=one.device,
+                device=weights.device,
             )
-        functions[t] = one * abs(terms[t][0]) ** 2
-    shape, grid = (
-        (coils, len(transforms), *n[1:]) for n in (transforms[0].ishape, F.ishape)
-    )
-    Z = Pad(shape, grid, corner=True)
-    F = FFT(grid, axes=tuple(range(2, len(grid))), centred=F.centered)
-    return Z.H @ F.H @ Diagonal(functions, grid, storage=kept) @ F @ Z
+        functions[t] = weights
+        del weights, one
+    grid, axes = F.ishape[1:], tuple(range(2, 2 + len(F.ishape[1:])))
+    half = torch.bfloat16 if functions.dtype == torch.bfloat16 else None
+    spatial, normals = bare(terms[0][1]).spatial, []
+    for part in functions.split(together or count):
+        full = (coils, len(part), *grid)
+        Z = Pad((coils, len(part), *spatial), full, corner=True)
+        G = FFT(full, axes=axes, centred=F.centered)
+        normals.append(Z.H @ G.H @ Diagonal(part, full, storage=half) @ G @ Z)
+    return normals[0] if together is None else normals
 
 
 #: Whether items (frames, contrasts) make one operator, with one coil loop and

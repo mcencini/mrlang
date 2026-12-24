@@ -54,13 +54,17 @@ from ._linop import (
 
 RECHECK = 0.25  # seconds a plan stands before free memory is read again
 HEADROOM = 0.2  # the share of free memory that is never planned for
-#: On a card, an operator whose largest intermediate is beyond WHOLE_UP_TO
-#: runs in slabs of about SLAB_TARGET even when it would fit whole.  Measured
-#: on an RTX 4060: whole is faster at 25 MiB (32 x 320^2), slabs are faster
-#: at 96 MiB (48 x 512^2) and level in time at 54 and 64 MiB (3-D Toeplitz
-#: sets, 8 x 96^3 and 8 x 4 x 64^3) for well under two thirds of the memory.
+#: An operator whose largest intermediate is beyond WHOLE_UP_TO runs in slabs of
+#: about SLAB_TARGET even when it would fit whole, on a CPU where that saves
+#: memory (``_saves``).  Measured on an RTX 4060: whole is faster at 25 MiB
+#: (32 x 320^2), slabs are faster at 96 MiB (48 x 512^2) and level in time at
+#: 54 and 64 MiB (3-D Toeplitz sets, 8 x 96^3 and 8 x 4 x 64^3) for well under
+#: two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
+#: On the CPU, maps kept as k-space kernels are all made, once, up to this many
+#: bytes: what a cache holds.
+_ALL_MADE = 32 << 20
 #: What an operator is taken to need beside its input and output, in arrays of
 #: a solver: the Toeplitz pairs work in one, with a coil map's slots or the
 #: function's beside it.
@@ -638,10 +642,12 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     each = (3 if area else 2) * per + staged
     # Maps a slab inflates from k-space kernels (CoilKernels).
     made = {}
-    for f in split.core:
-        f = f.op if isinstance(f, _Adjoint) else f
+    bases = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    gridding = any(hasattr(f, "traj") for f in bases)
+    for f in bases:
         made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
-    each += sum(made.values())
+    made_later = sum(made.values())
+    each += made_later
     walks = s.slab is None and _walks(split, device, host, input_on_host)
     # What the plan takes with all the memory there could be: a card runs in
     # slabs that stay small whatever is free.
@@ -672,6 +678,10 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             budget = _allowed(free, s)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
+    elif walks and made_later * split.count > _ALL_MADE and device.type == "cpu":
+        # Making a map takes a write of a volume, little beside its transforms,
+        # and a line kernel has all threads at work on one coil.
+        slab, why = 1, "coil maps made from their kernels a coil at a time"
     elif walks:
         # bartorch's pair kernels take every coil in one call for the same
         # reason (paired.cu): the volumes held are those of one entry
@@ -681,15 +691,24 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # coil at a time.
         slab, why = split.count, _WALKS
     elif each * split.count <= budget and (
-        device.type != "cuda" or per * split.count <= WHOLE_UP_TO
+        per * split.count <= WHOLE_UP_TO
+        or (device.type != "cuda" and not (made_later or _saves(split, gridding)))
     ):
         slab, why = split.count, "fits the budget whole"
     elif each * split.count <= budget:
         # It would fit, but on a card a smaller working set was measured
         # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
-        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).
-        slab = max(1, min(split.count, SLAB_TARGET // per))
-        why = "a smaller working set is faster than the whole operator"
+        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).  On a CPU it is
+        # as fast (4 cores, 16 coils of 96^3 along a trajectory, rank 4:
+        # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time).
+        slab = max(1, SLAB_TARGET // per)
+        if device.type != "cuda" and not gridding:
+            # A compiled kernel gives every thread a coil of its own; gridding
+            # has them all at one (32 coils of 200 x 256^2 on a mask, adjoint:
+            # 19.3 s a coil at a time, 4.9 s whole).
+            slab = max(slab, torch.get_num_threads())
+        slab = min(slab, split.count)
+        why = "a smaller working set is as fast as the whole operator"
     else:
         slab = max(1, min(split.count, budget // max(each, 1)))
         if device.type == "cuda":  # nor larger than where there is room
@@ -706,6 +725,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     working = each * slab
     if why == _WALKS:
         working = _line_volumes(split, device)
+    elif walks:  # a coil at a time, for its map
+        working = _line_volumes(split, device) + slab * made_later
     c = Choice(
         device, slab, slabs, streams, host, input_on_host, working, budget, free,
         s.headroom, why, state,
@@ -715,6 +736,21 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     else:
         split.cache[kept_key] = (now, c)
     return c
+
+
+def _saves(split: Split, gridding: bool) -> bool:
+    """Whether slabs hold much less than the whole operator: not where the
+    largest array is what it returns (samples or images of every coil), nor
+    where the images it adds up are few beside its input and answer.  Adding up
+    the coils of a masked series, a compiled kernel never holds the frames (32
+    coils, 200 x 256^2, rank 4: 64 MiB of images beside 3.2 GiB of samples)."""
+    first, last = split.core[0], split.core[-1]
+    if not split.summed:
+        return split.per_entry > 2 * math.prod(last.oshape[1:])
+    if gridding:
+        return True
+    given = math.prod(first.ishape)
+    return 8 * math.prod(last.ishape) > given + math.prod(last.oshape)
 
 
 _WALKS = "one line kernel walks the entries itself"
@@ -870,38 +906,13 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
 
 
-def _there_and_back(op: LinearOperator) -> bool:
-    """One transform and its inverse: the kernels that know ``keep``.  Those of
-    a forward or an adjoint alone and of the wave encodings clear their output
-    whatever they are told (compiler/lib/Dialect/MRI/EmitLines.cpp, ``emitChain``)."""
-    ways = [isinstance(f, _Adjoint) for f in op._factors() if _transforms(f)]
-    if len(ways) != 2 or ways[0] == ways[1]:
-        return False
-    inner = [f.op if isinstance(f, _Adjoint) else f for f in op._factors()]
-    return all(f.corner for f in inner if isinstance(f, Pad))
-
-
-def _adds(op: LinearOperator, device: torch.device) -> bool:
-    """Whether ``op`` is one generated kernel of a card, which can add its
-    answer to what the output holds (``_runtime.tune_lines(keep=1)``)."""
-    if device.type != "cuda" or not _there_and_back(op):
-        return False
-    from ._apply import _plan
-
-    steps = _plan(op, device, torch.complex64).steps
-    return len(steps) == 1 and getattr(steps[0].fn, "fused", False)
-
-
 def _added(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor, run_whole) -> None:
-    """``acc += op(x)`` inside the kernel, for an ``op`` that ``_adds``."""
+    """``acc += op(x)`` inside the kernel, for an ``op`` whose kernel can."""
     from . import _runtime
 
     before = dict(_runtime.LINE_CALLS)
-    _runtime.tune_lines(keep=1)
-    try:
+    with _runtime.adding(acc.device):
         y = run_whole(op, x, out=acc)
-    finally:
-        _runtime.tune_lines(keep=0)
     ran = {k: n - before[k] for k, n in _runtime.LINE_CALLS.items()}
     if y is not acc or ran != {"fused": 1, "plain": 0}:
         raise RuntimeError("a slab did not add into the answer")
@@ -1080,7 +1091,8 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
     if into is not None:
         there = into.device == device and into.is_contiguous() and not split.post
         into = into if there and split.summed else None
-    from ._runtime import LINE_CALLS
+    from ._apply import one_kernel
+    from ._runtime import LINE_CALLS, can_add
 
     calls = kept["calls"] = kept.get("calls", 0) + 1
     pending: list = []  # slabs on their way back to the host
@@ -1108,15 +1120,15 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         if split.summed and sure and b - a == c.slab:
             _added(op_k, xin, acc, run_whole)
         else:
+            can_add(device)  # what earlier kernels said is forgotten
             ran = LINE_CALLS["fused"], LINE_CALLS["plain"]
             piece = run_whole(op_k, xin, out=into if acc is None else None)
             if split.summed and acc is None and b - a == c.slab:
-                # The next slabs of this size are the same kernel.
-                once = (LINE_CALLS["fused"], LINE_CALLS["plain"]) == (
-                    ran[0] + 1,
-                    ran[1],
-                )
-                sure = once and piece.is_contiguous() and _adds(op_k, device)
+                # The next slabs of this size are the same kernel, which has
+                # said whether it can add to what is there.
+                now = LINE_CALLS["fused"], LINE_CALLS["plain"]
+                once = now == (ran[0] + 1, ran[1]) and one_kernel(op_k, xin)
+                sure = once and piece.is_contiguous() and can_add(device)
         if two:
             released[buf] = torch.cuda.Event()
             released[buf].record(main)

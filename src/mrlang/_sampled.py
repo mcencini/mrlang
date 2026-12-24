@@ -66,6 +66,28 @@ class _Problem(ctypes.Structure):
     ]
 
 
+def _launch(lib, x, out, place, w, B, reached, start, entries, **sizes) -> None:
+    """One gather or scatter of runtime/sampled.h, on the device of ``x``."""
+    at = lambda t: None if t is None else t.data_ptr()  # noqa: E731
+    frames = 1 if B is None else B.shape[0]
+    problem = _Problem(
+        *(at(t) for t in (x, out, place, w, B, reached, start, entries)),
+        sizes["coils"],
+        1 if B is None else B.shape[1],
+        sizes["places"],
+        sizes["readout"],
+        frames,
+        (w if place is None else place).numel() // frames,
+        len(reached),
+        sizes["adjoint"],
+    )
+    kind, last = x.device.type, ()
+    if kind == "cuda":
+        last = (ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),)
+    if getattr(lib, f"mrlang_{kind}_sampled")(ctypes.byref(problem), *last):
+        raise RuntimeError("the card refused the gather or scatter of the samples")
+
+
 class Sampled(LinearOperator):
     """K-space on a grid, read at the positions that were sampled.
 
@@ -119,46 +141,55 @@ class Sampled(LinearOperator):
             raise ValueError(f"{shape} has no room for {ndim} spatial axes")
         self.spatial = shape[len(shape) - ndim :]
         frames = None if basis is None else int(basis.shape[1])
-        self.positions = _checked(positions, frames, self.spatial)
+        positions = _checked(positions, frames, self.spatial)
+        self._entries = tuple(positions.shape[:-1])  # ([frames,] shots)
+        self._made = positions.device  # where the normal's function is made
         if basis is not None and shape[lead] != basis.shape[0]:
             raise ValueError(
                 f"a basis of {basis.shape[0]} coefficients, for {shape[lead]} of them"
             )
-        if weights is not None and tuple(weights.shape) != tuple(
-            self.positions.shape[:-1]
-        ):
+        if weights is not None and tuple(weights.shape) != self._entries:
             raise ValueError(
                 f"weights of {tuple(weights.shape)}, "
-                f"for positions of {tuple(self.positions.shape)}"
+                f"for positions of {tuple(positions.shape)}"
             )
         self.weights, self.basis, self.storage = weights, basis, storage
         self.batch, self.d = shape[:lead], d
         self.rest = self.spatial[d:]
         self.ishape = shape
-        self.oshape = (*self.batch, *self.positions.shape[:-1], *self.rest)
+        self.oshape = (*self.batch, *self._entries, *self.rest)
         self.adjoint = False
-        # One index along the positions' axes, ravelled; padding reads place
-        # zero and is weighted by nothing.
-        strides = [math.prod(self.spatial[a + 1 : d]) for a in range(d)]
-        host = self.positions.cpu()  # the table is worked out on the host
-        valid = (host >= 0).all(-1)
-        flat = (host.clamp(min=0) * torch.tensor(strides, device="cpu")).sum(-1)
-        w = valid.to(torch.complex64)
-        if weights is not None:
-            w = w * weights.detach().to("cpu", torch.complex64)
-        self._flat, self._w = flat.reshape(-1), w
-        self._on: dict = {}
         # For the compiled gather and scatter (runtime/sampled.h, bartorch's
-        # sampled_gather and sampled_scatter): an entry's place, or -1, and
-        # the entries of every place the table reaches (bartorch's csr).
-        place = torch.where(valid.reshape(-1), self._flat, -1)
+        # sampled_gather and sampled_scatter): an entry's place, one index
+        # along the positions' axes or -1 for padding, and the entries of
+        # every place the table reaches (bartorch's csr).  Made where the
+        # positions are, in 32 bits; the positions are not kept beside it.
+        places, count = math.prod(self.spatial[:d]), math.prod(self._entries)
+        kind = torch.int32 if max(places, count) < 2**31 else torch.int64
+        place = torch.zeros(self._entries, dtype=kind, device=positions.device)
+        for a in range(d):
+            place.mul_(self.spatial[a]).add_(positions[..., a])
+        place.masked_fill_(positions[..., 0] < 0, -1)
+        place = place.reshape(-1)
         order = torch.argsort(place, stable=True)
-        order = order[place[order] >= 0]
+        padding = int((place < 0).sum())  # sorted to the front
+        order = order[padding:].to(kind, copy=True)
         reached, counts = torch.unique_consecutive(place[order], return_counts=True)
-        start = torch.zeros(len(reached) + 1, dtype=torch.int64)
-        start[1:] = torch.cumsum(counts, 0)
-        self._table = (place.contiguous(), reached, start, order.contiguous())
+        start = torch.zeros(len(reached) + 1, dtype=kind, device=place.device)
+        torch.cumsum(counts, 0, out=start[1:])
+        self._table = (place, reached, start, order)
         self._compiled: dict = {}
+
+    @property
+    def positions(self) -> torch.Tensor:
+        """The table of positions, from the places kept of it."""
+        place = self._table[0].reshape(self._entries).to(torch.int64)
+        axes, rest = [], place.clamp(min=0)
+        for n in reversed(self.spatial[: self.d]):
+            axes.append(rest % n)
+            rest = rest // n
+        out = torch.stack(axes[::-1], -1)
+        return out.masked_fill_((place < 0)[..., None], -1)
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
@@ -177,17 +208,22 @@ class Sampled(LinearOperator):
             other.ishape = (n, *self.ishape[1:])
             other.oshape = (n, *self.oshape[1:])
             device = getattr(take, "device", None)
-            if device is not None:  # where the normal's function is made
-                other.positions = self.positions.to(device)
+            if device is not None:
+                other._made = torch.empty(0, device=device).device
             return other
 
         return True, build
 
     def _here(self, device):
-        if device not in self._on:
-            B = None if self.basis is None else self.basis.to(device, torch.complex64)
-            self._on[device] = (self._flat.to(device), self._w.to(device), B)
-        return self._on[device]
+        """The table, the weights and the basis (frames first) on ``device``."""
+        if device not in self._compiled:
+            w = B = None
+            if self.weights is not None:
+                w = self.weights.detach().to(device, torch.complex64).contiguous()
+            if self.basis is not None:
+                B = self.basis.detach().to(device, torch.complex64).T.contiguous()
+            self._compiled[device] = (*(t.to(device) for t in self._table), w, B)
+        return self._compiled[device]
 
     def _run_compiled(self, x: torch.Tensor) -> torch.Tensor | None:
         """Through the module of runtime/sampled.h, where it is built."""
@@ -195,52 +231,34 @@ class Sampled(LinearOperator):
 
         kind = x.device.type
         lib = sampled_library(kind) if x.dtype == torch.complex64 else None
-        if lib is None:
+        place, reached, start, entries, w, B = self._here(x.device)
+        if lib is None or place.dtype != torch.int32:
             return None
-        if x.device not in self._compiled:
-            w = None
-            if self.weights is not None:
-                w = self.weights.detach().to(x.device, torch.complex64).contiguous()
-            B = None
-            if self.basis is not None:  # (frames, coefficients), as it is read
-                B = self.basis.detach().to(x.device, torch.complex64).T.contiguous()
-            self._compiled[x.device] = (*(t.to(x.device) for t in self._table), w, B)
-        place, reached, start, entries, w, B = self._compiled[x.device]
         x = x.resolve_conj().contiguous()
         # On the host the adjoint is handed zeros nobody has touched yet.
         zeros = self.adjoint and kind == "cpu"
         make = torch.zeros if zeros else torch.empty
         out = make(self.oshape, dtype=x.dtype, device=x.device)
-        table = tuple(self.positions.shape[:-1])
-        at = lambda t: None if t is None else t.data_ptr()  # noqa: E731
-        problem = _Problem(
-            x.data_ptr(),
-            out.data_ptr(),
-            *(at(t) for t in (place, w, B, reached, start, entries)),
-            math.prod(self.batch),
-            1 if B is None else B.shape[1],
-            math.prod(self.spatial[: self.d]),
-            math.prod(self.rest),
-            table[0] if B is not None else 1,
-            table[-1],
-            len(reached),
-            2 if zeros else int(self.adjoint),
+        _launch(
+            lib,
+            *(x, out, place, w, B, reached, start, entries),
+            coils=math.prod(self.batch),
+            places=math.prod(self.spatial[: self.d]),
+            readout=math.prod(self.rest),
+            adjoint=2 if zeros else int(self.adjoint),
         )
-        fn = getattr(lib, f"mrlang_{kind}_sampled")
-        last = ()
-        if kind == "cuda":
-            last = (ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),)
-        if fn(ctypes.byref(problem), *last):
-            raise RuntimeError("the card refused the gather or scatter of the samples")
         return out
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         out = self._run_compiled(x)
         if out is not None:
             return out
-        flat, w, B = self._here(x.device)
+        place, *_, w, B = self._here(x.device)
+        flat, B = place.clamp(min=0), None if B is None else B.T
         nb, places = len(self.batch), math.prod(self.spatial[: self.d])
-        table = tuple(self.positions.shape[:-1])  # ([frames,] shots)
+        table = self._entries
+        valid = (place >= 0).to(torch.complex64)  # padding: place zero, times 0
+        w = valid if w is None else valid * w.reshape(-1)
         w = w.reshape(*table, *(1,) * len(self.rest))
         if not self.adjoint:
             out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
@@ -275,58 +293,94 @@ class Sampled(LinearOperator):
             grid.select(nb, a).index_add_(nb, flat, part)
         return grid.reshape(self.oshape)
 
+    def _energy_at_places(self, device: torch.device, real: bool) -> torch.Tensor:
+        """``sum conj(B[i]) B[j] |w|^2`` over the entries of every place the
+        table reaches, ``(pairs, reached)``, the pairs i <= j in the order of
+        :func:`_linop.pack_upper`.  It is the scatter of the weights
+        themselves, with the products of the basis for a basis, on a grid of
+        the places reached: no array of the whole grid is made."""
+        from ._runtime import sampled_library
+
+        place, reached, start, entries, w, B = self._here(device)
+        U, count = len(reached), place.numel()
+        lib = sampled_library(device.type) if place.dtype == torch.int32 else None
+        if w is None:
+            w = torch.ones(count, dtype=torch.complex64, device=device)
+        w = w.reshape(-1)
+        near = torch.arange(U, dtype=place.dtype, device=device)
+        slim = None
+        if device.type == "cpu" or lib is None:  # an entry's place among them
+            slim = torch.full_like(place, -1)
+            slim[entries.long()] = near.repeat_interleave(torch.diff(start))
+        ranks = 1 if B is None else B.shape[1]
+        pairs = [(i, j) for j in range(ranks) for i in range(j + 1)]
+        kind = torch.float32 if real else torch.complex64
+        K = torch.empty((len(pairs), U), dtype=kind, device=device)
+        # A pair at a time on a card, as many as there are threads on the host.
+        some = torch.get_num_threads() if device.type == "cpu" else 1
+        for first in range(0, len(pairs), some):
+            part = pairs[first : first + some]
+            G = torch.ones((1, 1), dtype=torch.complex64, device=device)
+            if B is not None:  # the scatter takes the conjugate of its basis
+                G = torch.stack([B[:, i] * B[:, j].conj() for i, j in part], 1)
+                G = G.resolve_conj().contiguous()
+            out = torch.empty((len(part), U), dtype=torch.complex64, device=device)
+            if lib is not None:
+                _launch(
+                    lib,
+                    *(w, out, slim, w, G, near, start, entries),
+                    **{"coils": 1, "places": U, "readout": 1, "adjoint": 1},
+                )
+            else:
+                kept, frame = slim >= 0, count // len(G)
+                energy = (w * w.conj()).reshape(len(G), frame)
+                for k, line in enumerate(out):
+                    each = (energy * G[:, k, None].conj()).reshape(-1)
+                    line.zero_().index_add_(0, slim[kept].long(), each[kept])
+            K[first : first + some] = out.real if real else out
+        return K
+
     def _normal(self) -> LinearOperator:
         """The function of the grid this reading has as its normal: bartorch's
         ``grid_kernel`` summed from the samples, kept as ``grid_compress``
         keeps it (the upper triangle, and real where the basis is)."""
-        from ._linop import keep_places, pack_upper
         from ._nufft import _basis_is_real
 
         if self.adjoint:
             return self._squared()
         places = math.prod(self.spatial[: self.d])
-        flat, w = self._flat.to("cpu"), self._w.to("cpu")  # it may have moved to a card
-        energy = (w.real**2 + w.imag**2).to(torch.float64)
         kshape = (*self.spatial[: self.d], *(1,) * len(self.rest))
-        device = self.positions.device
-        if self.basis is None:
-            K = torch.zeros(places, dtype=torch.float64)
-            K.index_add_(0, flat, energy.reshape(-1))
-            K = K.to(torch.float32).reshape(kshape).to(device)
-            out = Diagonal(K, self.ishape)
+        device = self._made
+        reached = self._table[1].to(device)
+        real = self.basis is None or _basis_is_real(self.basis)
+        K = self._energy_at_places(device, real)
+        # Only the places that were sampled hold a matrix, and with whole
+        # readouts a place stands for its readout: the matrix is kept there
+        # alone and read through a table of places (bartorch keeps the plane
+        # alone, grid.c ``varying``, and only where it is not zero,
+        # ``compress_psf``).  The table is 4 bytes a voxel, so it is used where
+        # that is less than what it saves.
+        storage = self.storage if real else None
+        element = (2 if storage is torch.bfloat16 else 4) * (1 if real else 2)
+        voxels = math.prod(self.spatial)
+        saved = (voxels - len(reached)) * K.shape[0] * element
+        table = None
+        if self.basis is not None and saved > 4 * voxels:
+            table = torch.full((places,), -1, dtype=torch.int32, device=device)
+            table[reached.long()] = torch.arange(
+                len(reached), dtype=torch.int32, device=device
+            )
+            table = table.reshape(kshape).expand(self.spatial).contiguous()
         else:
-            B = self.basis.detach().to("cpu", torch.complex128)
-            real = _basis_is_real(self.basis)
-            R = B.shape[0]
-            K = torch.zeros((R, R, places), dtype=torch.complex128)
-            for i in range(R):
-                for j in range(i, R):
-                    pair = (B[i].conj() * B[j])[:, None] * energy
-                    K[i, j].index_add_(0, flat, pair.reshape(-1))
-            # Only the places that were sampled hold a matrix, and with
-            # whole readouts a place stands for its readout: the matrix
-            # is kept there alone and read through a table of places
-            # (bartorch keeps the plane alone, grid.c ``varying``, and
-            # only where it is not zero, ``compress_psf``).  The table
-            # is 4 bytes a voxel, so it is used where that is less than
-            # what it saves.
-            K = pack_upper(K)
-            K = K.real.to(torch.float32) if real else K.to(torch.complex64)
-            sampled = torch.zeros(places, dtype=torch.bool)
-            sampled[flat] = True
-            storage = self.storage if real else None
-            element = (2 if storage is torch.bfloat16 else 4) * (1 if real else 2)
-            voxels = math.prod(self.spatial)
-            saved = (voxels - int(sampled.sum())) * K.shape[0] * element
-            table = None
-            if saved > 4 * voxels:
-                K, table = keep_places(K, sampled)
-                table = table.reshape(kshape).expand(self.spatial).contiguous()
-                table = table.to(device)
-            else:
-                K = K.reshape(-1, *kshape).expand(-1, *self.spatial).contiguous()
+            whole = K.new_zeros((K.shape[0], places))
+            K = whole.index_copy_(1, reached.long(), K).reshape(-1, *kshape)
+        if self.basis is None:
+            out = Diagonal(K[0], self.ishape)
+        else:
+            if table is None:
+                K = K.expand(-1, *self.spatial).contiguous()
             out = Mix(
-                K.to(device),
+                K,
                 self.ishape,
                 axis=len(self.batch),
                 packed=True,
@@ -341,7 +395,7 @@ class Sampled(LinearOperator):
 
     @property
     def _label(self) -> str:
-        shots = math.prod(self.positions.shape[:-1])
+        shots = math.prod(self._entries)
         what = (
             "single samples on the grid"
             if not self.rest

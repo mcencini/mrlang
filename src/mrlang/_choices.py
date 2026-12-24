@@ -100,14 +100,14 @@ MACHINES: dict[str, Machine] = {
 #: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
-        "memory": 0.866,
-        "cache": 2.34,
-        "library": 5.86,
-        "apart": 0.153,
-        "lines": 3.11,
-        "launch": 0.452,
-        "products": 140.0,
-        "fast": 47.7,
+        "memory": 0.868,
+        "cache": 5.24,
+        "library": 6.3,
+        "apart": 0.152,
+        "lines": 2.98,
+        "launch": 0.796,
+        "products": 129.0,
+        "fast": 37.5,
         "crossing": 0.998,
     },
     "cpu": {
@@ -131,6 +131,12 @@ def seconds(passes: list[_counts.Pass], m: Machine) -> float:
         # Several threads take an image each, a card takes all at once.
         flight = min(p.flight, p.each * m.workers) if m.workers else p.flight
         kept = min(1.0, max(0.0, 2.0 - flight / m.holds))
+        if not m.workers and p.work and not p.library:
+            # A line kernel's launch on a card finds nothing there: its lines
+            # lie across those the one before has written.  With this the
+            # formula's picks lose 2 % on average on the A40, 6 % without, when
+            # it took 2-D images coil by coil through line kernels.
+            kept = 0.0
         total += p.moved * ((1.0 - kept) / m.memory + kept / m.cache)
         rate = m.lines if not p.library else m.apart if p.apart else m.library
         total += p.work / rate + p.points / m.products + p.calls * m.launch

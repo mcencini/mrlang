@@ -285,9 +285,21 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
                 ctypes.c_void_p,
                 ctypes.c_int,
                 ctypes.c_void_p,
-                ctypes.c_int,
                 ctypes.c_float,
                 ctypes.c_void_p,
+                ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
+            ]
+            fn = getattr(lib, f"mrlang_{kind}_low_rank_room")
+            fn.restype = ctypes.c_int64
+            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            fn = getattr(lib, f"mrlang_{kind}_low_rank_derivative")
+            fn.restype = ctypes.c_char_p
+            fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_float,
+                *(ctypes.c_void_p,) * 3,
                 ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
             ]
         _LOW_RANK[kind] = lib
@@ -803,6 +815,33 @@ def line_libraries() -> list:
     settings and scratch volumes."""
     inside = callback_lines()
     return _passes_libraries() + ([inside] if inside is not None else [])
+
+
+def _adders(device) -> list:
+    """The libraries whose kernels can add to what the output holds."""
+    if device.type == "cuda":
+        return line_libraries()
+    lib = cpu_lines() if device.type == "cpu" else None
+    return [lib] if hasattr(lib, "mrlang_lines_tune") else []
+
+
+@contextlib.contextmanager
+def adding(device):
+    """Kernels in here that can add their answer to what the output holds."""
+    libs = _adders(device)
+    for lib in libs:
+        lib.mrlang_lines_tune(6, 1)
+    try:
+        yield
+    finally:
+        for lib in libs:
+            lib.mrlang_lines_tune(6, 0)
+
+
+def can_add(device) -> bool:
+    """Whether a kernel that ran since the last question can: it says so
+    itself, as it asks whether it should (``keeps``, runtime/cuda/lines/lines.cuh)."""
+    return any([lib.mrlang_lines_tune(7, 0) > 0 for lib in _adders(device)])
 
 
 def lines_wait(event) -> None:

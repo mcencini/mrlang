@@ -9,6 +9,7 @@
 //
 // The grid is ((coil, coefficient), place, readout) and the table ((coil,
 // frame), shot, readout); `place` holds an entry's place or -1 for padding.
+// The tables hold 32-bit numbers, as they lie on the card beside a solve.
 
 #pragma once
 
@@ -36,12 +37,12 @@ MRLANG_SAMPLED_FN cx mulc(cx a, cx b) {  // a times the conjugate of b
 struct Problem {
   const cx *in;
   cx *out;
-  const int64_t *place;    // (frames x shots): where an entry reads, or -1
+  const int32_t *place;    // (frames x shots): where an entry reads, or -1
   const cx *weights;       // (frames x shots), or null
   const cx *basis;         // (frames, coefficients), or null
-  const int64_t *reached;  // (U): the places the table reaches
-  const int64_t *start;    // (U + 1): where a place's entries begin in `entries`
-  const int64_t *entries;  // the entries, place by place
+  const int32_t *reached;  // (U): the places the table reaches
+  const int32_t *start;    // (U + 1): where a place's entries begin in `entries`
+  const int32_t *entries;  // the entries, place by place
   int64_t coils, coefficients, places, readout, frames, shots, U;
   int32_t adjoint;  // 2: the adjoint into memory that is already zero
 };
