@@ -5,8 +5,9 @@
 ``parts``: the two convolutions alone, which no fusion makes faster.  ``block``: as
 PyTorch runs it.  ``fused``: convolution and ReLU, and convolution, sum and ReLU, in one
 call of NVIDIA's or Intel's library.  ``one``: a single convolution on a card, alone,
-with ReLU after it and with ReLU in it, as NVIDIA's library chooses its kernel and as it
-times them (``torch.backends.cudnn.benchmark``).  docs/design/networks.md has the results.
+with ReLU after it and with ReLU in it, as NVIDIA's library chooses its kernel and as
+it times them (``torch.backends.cudnn.benchmark``).  docs/design/networks.md has the
+results.
 """
 
 import sys
