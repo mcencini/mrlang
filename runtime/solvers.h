@@ -34,6 +34,14 @@ enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3 };
 /// Buffers a step names: the operator's own input and output, or a number.
 enum : int32_t { INPUT = -1, OUTPUT = -2 };
 
+/// The weight that starts at argument `at`, of `rank` axes, the second being
+/// the places, and `bytes` an entry; its strides, counted in `unit` bytes, say
+/// how it lies.  Without the last axis of a pair, which is contiguous.
+struct Gather {
+  int64_t at, rank, bytes, unit;
+  int64_t dims; // of the argument: rank, and one more for a pair
+};
+
 /// One step.  Mirrors _native.Step in Python.
 struct Step {
   void *fn;       // KERNEL: the function
@@ -48,6 +56,9 @@ struct Step {
   // PLACES (it is how many there are), or how far a pointer moves, in bytes.
   const int64_t *moves, *shape;
   int64_t rank;
+  // Null, or a weight (coils, places, ...) that lies in memory in another
+  // order of its axes, and is brought into this one a few places at a time.
+  const Gather *gather;
 };
 
 constexpr int64_t PLACES = -1;
@@ -120,7 +131,7 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
       s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[in]);
       int64_t *o = s.args + s.output_slot;
       o[0] = o[1] = reinterpret_cast<int64_t>(A.buffers[out]);
-      if (int bad = launch(s, s.args))
+      if (int bad = s.gather ? v.spread(s, A.buffers[in], A.buffers[out]) : launch(s, s.args))
         return bad;
       break;
     }

@@ -31,6 +31,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    Scattered,
     _Adjoint,
     adjoint_pair,
 )
@@ -77,10 +78,30 @@ def moved(prior, order: Sequence[int]):
     return None if make is None else make(tuple(order))
 
 
-def plan(normal, priors, b: torch.Tensor, device, applications: int):
+#: Whether the coil maps are read as they lie; None: the rule in ``plan``.
+SCATTERED: bool | None = None
+
+
+def _inside(prior, rank: int) -> bool:
+    """Whether the step of a prior, moved, leaves the places along the first
+    axis of an image of ``rank`` axes apart."""
+    from . import priors  # made on top of the solvers
+
+    if type(prior) in (priors.L2, priors.NonNegative):
+        return True
+    if type(prior) not in (priors.L1, priors.Wavelet):
+        return False
+    axes = (*getattr(prior, "axes", ()), *prior.joint_axes)
+    return all(a % rank for a in axes)
+
+
+def plan(
+    normal, priors, b: torch.Tensor, device, applications: int, trips: bool = False
+):
     """The order for a solve that applies ``normal`` so many times to images
     like ``b``, with the priors for it: ``(Order, priors)``, or None to leave
-    everything where it is."""
+    everything where it is.  With ``trips`` nothing in the loop asks for a whole
+    image, so that products of one place can follow one another."""
     device = b.device if device is None else torch.device(device)
     if device.type != "cpu" or b.device.type != "cpu" or b.dtype != torch.complex64:
         return None  # a card's kernels take flat images one launch each: not yet
@@ -93,9 +114,6 @@ def plan(normal, priors, b: torch.Tensor, device, applications: int):
     shape = [b.shape[a] for a in order]
     if not _cost.turned(shape[0], shape[-2:], coils, count, applications):
         return None
-    # The maps are held twice while it runs, and no volume of a coil is.
-    if _cost.COMPLEX * coils * b.numel() // count > _stream.budget(device):
-        return None
     priors = [moved(p, order) for p in priors]
     if any(p is None for p in priors):
         return None
@@ -103,7 +121,16 @@ def plan(normal, priors, b: torch.Tensor, device, applications: int):
         G = p.transform(tuple(shape))
         if G is not None and type(G) is not Gradient:
             return None
-    made = make()
+    # The maps in the new order are a second copy of them, read once a product;
+    # or they stay as they are and a few places at a time are gathered, once
+    # for all the products of a place that follow one another.
+    copy = _cost.COMPLEX * coils * b.numel() // count
+    inside = trips and all(_inside(p, b.dim()) for p in priors)
+    scattered = SCATTERED
+    if scattered is None:
+        budget = _stream.budget(device)
+        scattered = _cost.scattered(count, copy, budget, inside)
+    made = make(scattered)
     if made is None or not _runtime.line_kernel(made, device):
         return None
     return Order(order, made), priors
@@ -185,18 +212,16 @@ def _flat(normal: LinearOperator):
     kept = [a for a in range(3) if a != axis]
     order = (lead + axis, *range(lead), *(lead + a for a in kept))
 
-    def make():
+    def make(scattered: bool = False):
         image = tuple(C.ishape[a] for a in order)
         full = (C.oshape[0], *image)
         maps = C.weights  # (coils, [1 or coefficients,] z, y, x)[, 2 for pairs]
         if lead and maps.shape[1] != 1:
             return None
         axes = (0, *(1 + a for a in order), *([rank + 1] if C.pairs else []))
-        maps = maps.permute(axes).contiguous()
-        if C.pairs:
-            maps = torch.view_as_complex(maps.float().contiguous())
+        maps = maps.permute(axes)
         flat = FFT(full, axes=(-2, -1), centred=F.centered)
-        D = _Placed(maps, image, storage=torch.bfloat16 if C.pairs else None)
+        D = _Placed(maps if scattered else maps.contiguous(), image, C.pairs)
         if lead:
             K = Mix(weights[0][1], full, axis=2, packed=True)
         else:
@@ -217,8 +242,16 @@ def _flat(normal: LinearOperator):
 
 class _Placed(Coils):
     """Coil maps with an axis of places in front of the image's plane, which
-    all its coefficients see: ``(coils, places, 1, y, x)``."""
+    all its coefficients see: ``(coils, places, 1, y, x)``, and the parts last
+    for ``pairs``.  Maps that are not in one piece are read as they lie."""
 
-    def __init__(self, maps, image, storage=None) -> None:
-        self._shared = (2,) if len(image) == 4 else ()
-        Multiply.__init__(self, maps, ishape=image, storage=storage)
+    def __init__(self, maps: torch.Tensor, image, pairs: bool) -> None:
+        self._shared = self._ones = (2,) if len(image) == 4 else ()
+        self.ishape = tuple(image)
+        self.oshape = (maps.shape[0], *self.ishape)
+        self.weights, self.pairs = maps, pairs
+        self._constant = tuple(1 + d for d in self._ones)
+        self._scattered = None if maps.is_contiguous() else Scattered(maps)
+
+    def _argument(self):
+        return self._scattered or self.weights

@@ -415,3 +415,16 @@ def turned(
         return False
     each, gain = 5.0, 4.0
     return applications * gain * coils * count > each * (coils + 3 * count)
+
+
+def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:
+    """Whether coil maps that such a solve wants in another order are gathered
+    a few places at a time from where they lie, and not copied.
+
+    Gathering takes about 2 ns more for a voxel of a coil in every product (4
+    cores, 256^3 with 4 coils and 192^3 with 8), against 5 for each of ``count``
+    coefficients in a whole iteration.  So it is right where it is lost beside
+    them, where the products of a place follow one another (``inside``) and
+    share it, or where a copy would take more than half of the budget.
+    """
+    return inside or 2.0 <= 0.1 * 5.0 * count or 2 * copy > budget

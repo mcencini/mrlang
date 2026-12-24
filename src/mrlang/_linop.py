@@ -53,6 +53,21 @@ class Later:
         self.make = make
 
 
+class Scattered(Later):
+    """A weight whose entries lie in memory in another order than the kernel
+    reads them in: ``view``, a tensor with strides of its own.  A solver's loop
+    gathers a few places of it at a time; any other call makes a copy, once."""
+
+    def __init__(self, view: torch.Tensor) -> None:
+        self.view = view
+        self._copy = None
+
+    def make(self) -> torch.Tensor:
+        if self._copy is None:
+            self._copy = self.view.contiguous()
+        return self._copy
+
+
 def resolved(w):
     """A kernel argument as it is passed: a :class:`Later` made now."""
     return w.make() if isinstance(w, Later) else w

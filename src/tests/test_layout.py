@@ -78,6 +78,12 @@ def test_a_pattern_that_varies_along_every_axis_stays():
     assert _layout._flat(E.N) is None
 
 
+@pytest.fixture(params=[False, True])
+def scattered(request, monkeypatch):
+    """The maps copied into the new order, or read as they lie."""
+    monkeypatch.setattr(_layout, "SCATTERED", request.param)
+
+
 PRIORS = {
     "l1": lambda j: P.L1(0.05, joint_axes=j),
     "wavelet": lambda j: P.Wavelet((-3, -2, -1), 0.05, joint_axes=j),
@@ -90,6 +96,7 @@ PRIORS = {
 @pytest.mark.parametrize("rank", [0, 3])
 @pytest.mark.parametrize("name", PRIORS)
 @pytest.mark.parametrize("watched", [True, False])
+@pytest.mark.usefixtures("scattered")
 def test_fista_in_another_order_of_the_axes(name, rank, watched, monkeypatch):
     """Not watched, nothing asks for a whole image between the iterations: the
     product runs in the same trip as the passes, place after place."""
@@ -113,6 +120,7 @@ def test_fista_in_another_order_of_the_axes(name, rank, watched, monkeypatch):
 
 
 @pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.usefixtures("scattered")
 def test_admm_in_another_order_of_the_axes(rank, monkeypatch):
     E, b = _problem(rank)
     joint = (0,) if rank else ()
@@ -182,3 +190,11 @@ def test_what_a_kernel_says_of_its_places(rank):
     assert found.count(PLACES) == 3
     assert max(found) == 8 * b.numel() // flat.ishape[0]
     assert moves(E.N) is None  # transformed along every axis
+
+
+def test_when_the_maps_are_copied():
+    G = 1 << 30
+    assert not _cost.scattered(1, G // 2, 8 * G, False)  # room, and it costs time
+    assert _cost.scattered(1, 5 * G, 8 * G, False)  # no room
+    assert _cost.scattered(4, G // 2, 8 * G, False)  # lost beside the rest
+    assert _cost.scattered(1, G // 2, 8 * G, True)  # once for all the products

@@ -510,7 +510,17 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    same bits; 8 % faster to 3 % slower on its own.
 3. **Line kernels called from the C++ loop** (`Step.plain`), not through
    Python, as the next rule needs.
-4. Next: the product in the same trip, so that the gradient is never an array.
+4. **The product in the same trip** (`Step.moves`, `Cpu::through`).  A kernel
+   whose image's first axis is one of separate problems says what a place more
+   changes in its arguments.  FISTA goes from the product through the gradient
+   step, the prior and the momentum a place at a time; the gradient is never an
+   array.  Where the prior leaves the places apart too, all iterations of a
+   place run before the next one: that is Anderson, Tamir et al., one readout
+   place after the other, found by the general rule.  A shift that differs from
+   one iteration to the next along the places ends a trip (`sweep.h`).
+5. **Maps read as they lie** (`Step.gather`, `_cost.scattered`): eight places at
+   a time are brought into the kernel's order, in place of a second copy.
+6. Next: conjugate gradients and ADMM the same way, networks as pieces.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
@@ -519,6 +529,18 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
 | ADMM, total variation, 192^3, 8 coils | 1508 | 647 | 756 to 810 |
 | CG, 192^3, 8 coils | 343 | 98 | 648 to 702 |
 | FISTA, wavelets, 128^3, rank 4, 8 coils | 768 | 306 | 1294 to 476 |
+
+Rules 4 and 5 on top of that (this machine varies by about 20 % between runs):
+
+| whole iteration | rule 1: ms, MiB | 4, maps copied | 4 and 5, maps as they lie |
+|---|---|---|---|
+| FISTA, wavelets, 256^3, 4 coils | 350, 1041 | 300, 1041 (default) | 475, 529 |
+| the same, wavelets across the readout | 320, 1035 | 210, 1036 | 180, 524 (default) |
+| the same, 192^3, 8 coils | 187, 653 | 130, 654 | 126, 222 (default) |
+| CG, 192^3, 8 coils | | 120, 702 (default) | 250, 270 |
+| FISTA, wavelets, 128^3, rank 4, 8 coils | 310, 411 | 288, 412 | 313, 290 (default) |
+
+The last column leaves out 64 MiB of gathered maps that the four threads keep.
 
 ### Labels beyond Liberman and Poser
 

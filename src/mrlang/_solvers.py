@@ -390,7 +390,8 @@ def fista(
 
 
 def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None):
-    laid = _layout.plan(normal, [prior], b, None, len(steps))
+    trips = tol == 0 and monitor is None
+    laid = _layout.plan(normal, [prior], b, None, len(steps), trips)
     if laid is not None:
         order, (p,) = laid
         given = order.normal, order.there(b), p, order.there(x0), steps

@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _apply, _priors, _stream
+from . import _apply, _call, _priors, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._linop import (
@@ -26,6 +26,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    Scattered,
     _Adjoint,
     resolved,
     same,
@@ -50,6 +51,12 @@ CG_P = 2
 MAX_ARGS, MAX_RANK = 160, 8
 
 
+class Gather(ctypes.Structure):
+    """A weight in another order of its axes.  Mirrors runtime/solvers.h."""
+
+    _fields_ = [(n, ctypes.c_int64) for n in ("at", "rank", "bytes", "unit", "dims")]
+
+
 class Step(ctypes.Structure):
     """One step.  Mirrors ``Step`` in runtime/solvers.h."""
 
@@ -68,6 +75,7 @@ class Step(ctypes.Structure):
         ("moves", ctypes.POINTER(ctypes.c_int64)),
         ("shape", ctypes.POINTER(ctypes.c_int64)),
         ("rank", ctypes.c_int64),
+        ("gather", ctypes.POINTER(Gather)),
     ]
 
 
@@ -189,6 +197,30 @@ class Pool:
 PLACES = -1
 
 
+def _scattered(step) -> tuple[list[int], int] | None:
+    """``step.words``, with a weight that lies in memory in another order of
+    its axes (``_linop.Scattered``) as it is; None where there is none."""
+    if not any(isinstance(w, Scattered) for w in step.weights):
+        return None
+    words = _call.blank(step.op.ishape)
+    for w in step.weights:
+        w = w.view if isinstance(w, Scattered) else resolved(w)
+        words += _call.memref(w) if isinstance(w, torch.Tensor) else [int(w)]
+    return words + _call.blank(step.op.oshape), len(words)
+
+
+def _gather(step) -> Gather:
+    at = 3 + 2 * len(step.op.ishape)
+    for w in step.weights:
+        if isinstance(w, Scattered):
+            v, pair = w.view, int(not w.view.is_complex())
+            size = v.element_size()
+            return Gather(at, v.dim() - pair, size * (1 + pair), size, v.dim())
+        w = resolved(w)
+        at += 3 + 2 * w.dim() if isinstance(w, torch.Tensor) else 1
+    raise AssertionError("no scattered weight")
+
+
 def _moves(step, words: list[int], slot: int) -> list[int] | None:
     """What one place more along the first axis of the image changes in the
     arguments of a kernel, where each place is a problem of its own: no factor
@@ -230,7 +262,8 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
     array(0, rank, 0, 8)
     array(slot, rank, 0, 8)
     at = 3 + 2 * rank
-    for w in map(resolved, step.weights):
+    for w in step.weights:
+        w = w.view if isinstance(w, Scattered) else resolved(w)
         if not isinstance(w, torch.Tensor):
             at += 1
             continue
@@ -346,7 +379,8 @@ class Program:
 
     def _kernel(self, step, x: int, y: int) -> None:
         op = step.op
-        words, slot = step.words(self.device)
+        scattered = _scattered(step)
+        words, slot = scattered or step.words(self.device)
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
             return
@@ -355,11 +389,15 @@ class Program:
             fn, plain = (ctypes.cast(f, ctypes.c_void_p) for f in (step.fn.line, plain))
             self.call(fn, words, slot, x, y, keep=step, plain=plain)
             moves = _moves(step, words, slot)
+            if scattered and moves is None:
+                raise AssertionError("a scattered weight without places apart")
             if moves is not None:
                 last = self.steps[-1]
                 last.moves = (ctypes.c_int64 * len(moves))(*moves)
                 last.shape = (ctypes.c_int64 * len(op.ishape))(*op.ishape)
                 last.rank = len(op.ishape)
+                if scattered:
+                    last.gather = ctypes.pointer(_gather(step))
             return
         if not isinstance(step.fn, ctypes._CFuncPtr):
             # A kernel behind a Python wrapper (the line kernels set their

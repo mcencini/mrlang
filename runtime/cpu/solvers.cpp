@@ -9,6 +9,7 @@
 #include "sweep.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -119,6 +120,111 @@ struct Cpu : Passes<Cpu> {
 
   bool failed = false; // a kernel that was put off
 
+  // --- a product one place at a time ------------------------------------------------------
+
+  /// Places whose weights are gathered at once: a cache line of each row where
+  /// the places are what lies side by side in memory.
+  static int64_t together_of(const Step &s) {
+    return s.gather ? std::max<int64_t>(1, 64 / s.gather->bytes) : 1;
+  }
+
+  /// Copies n[0] x n[1] x ... entries, by steps in bytes; the last loop is the
+  /// innermost.
+  template <class T>
+  static void copied(const char *from, char *to, int rank, const int64_t *n, const int64_t *step,
+                     const int64_t *into) {
+    if (rank == 1) {
+      const int64_t a = step[0], b = into[0];
+      for (int64_t i = 0; i < n[0]; ++i)
+        std::memcpy(to + i * b, from + i * a, sizeof(T));
+      return;
+    }
+    for (int64_t i = 0; i < n[0]; ++i)
+      copied<T>(from + i * step[0], to + i * into[0], rank - 1, n + 1, step + 1, into + 1);
+  }
+
+  /// The weights of the places around `p`, in the kernel's order: this
+  /// thread's own, kept until it asks for others.
+  const char *gathered(const Step &s, int64_t p) const {
+    static thread_local struct {
+      uint64_t solve = 0;
+      const Step *step = nullptr;
+      int64_t from = -1;
+      std::vector<char> data;
+    } own;
+    const Gather &g = *s.gather;
+    const int64_t *a = s.args + g.at, *size = a + 3, *lies = size + g.dims;
+    const int64_t few = together_of(s), from = p / few * few;
+    int64_t rest = size[0] * g.bytes;
+    for (int64_t k = 2; k < g.rank; ++k)
+      rest *= size[k];
+    if (own.solve != number || own.step != &s || own.from != from) {
+      own.data.resize(few * rest);
+      // (coils, places, ...) becomes (places, coils, ...), read with the places
+      // innermost: a line of memory once.
+      int64_t n[MAX_RANK + 2], step[MAX_RANK + 2], into[MAX_RANK + 2], inner = rest;
+      int r = 0;
+      for (int64_t k = 0; k < g.rank; ++k) {
+        if (k == 1)
+          continue;
+        inner /= size[k];
+        n[r] = size[k], step[r] = lies[k] * g.unit, into[r++] = inner;
+      }
+      n[r] = std::min(few, size[1] - from), step[r] = lies[1] * g.unit, into[r++] = rest;
+      const char *at = reinterpret_cast<const char *>(a[1]) + a[2] * g.unit + from * step[r - 1];
+      if (g.bytes == 8)
+        copied<int64_t>(at, own.data.data(), r, n, step, into);
+      else
+        copied<int32_t>(at, own.data.data(), r, n, step, into);
+      own.solve = number, own.step = &s, own.from = from;
+    }
+    return own.data.data() + (p - from) * rest;
+  }
+
+  /// Which solve this is, for what threads keep from one place to the next.
+  const uint64_t number = next();
+  static uint64_t next() {
+    static std::atomic<uint64_t> last{0};
+    return ++last;
+  }
+
+  /// Place p of y = A x for a kernel with the places apart, on this thread.
+  bool place(const Step &s, int64_t p, const cx *in, cx *out) const {
+    int64_t args[MAX_ARGS];
+    for (int k = 0; k < s.count; ++k)
+      args[k] = s.moves[k] == PLACES ? 1 : s.args[k] + p * s.moves[k];
+    args[0] = args[1] = reinterpret_cast<int64_t>(in);
+    args[s.output_slot] = args[s.output_slot + 1] = reinterpret_cast<int64_t>(out);
+    if (s.gather) {
+      const Gather &g = *s.gather;
+      int64_t *a = args + g.at, *size = a + 3, *lies = size + g.dims;
+      a[0] = a[1] = reinterpret_cast<int64_t>(gathered(s, p));
+      a[2] = 0;
+      int64_t inner = g.bytes / g.unit;
+      for (int64_t k = g.rank - 1; k > 1; --k) {
+        lies[k] = inner;
+        inner *= size[k];
+      }
+      lies[0] = lies[1] = inner; // one place of each coil after the other
+    }
+    return launch(s, args) == 0;
+  }
+
+  /// y = A x, every place of it.
+  int spread(const Step &s, const void *in, void *out) {
+    const int64_t places = s.shape[0], few = together_of(s);
+    int64_t each = 1;
+    for (int64_t k = 1; k < s.rank; ++k)
+      each *= s.shape[k];
+    int bad = 0;
+#pragma omp parallel for num_threads(threads) schedule(static) reduction(| : bad)
+    for (int64_t t = 0; t < (places + few - 1) / few; ++t)
+      for (int64_t p = t * few; p < std::min(places, (t + 1) * few); ++p)
+        bad |= !place(s, p, static_cast<const cx *>(in) + p * each,
+                      static_cast<cx *>(out) + p * each);
+    return bad;
+  }
+
   /// `pass` with `y` = A x of buffer x as its input `take`, where A is a kernel
   /// that has the places along the image's first axis apart.  Every thread
   /// takes one after the other from the product through the pass, and y is
@@ -136,19 +242,14 @@ struct Cpu : Passes<Cpu> {
     std::copy_n(s.shape, s.rank, q.shape.begin());
     q.apart = 1;
     const int64_t places = s.shape[0], each = n / places;
-    q.bytes = places << 20; // a place is a trip of its own
-    const auto given = reinterpret_cast<int64_t>(A.buffers[x]);
+    // A place is a trip of its own, or as many as are gathered at once.
+    q.bytes = (places << 18) / together_of(s);
+    const cx *given = static_cast<const cx *>(A.buffers[x]);
     q.part = [=, &s](const mrlang_sweep::Piece &, int, int64_t lo, int64_t hi, double *) {
       static thread_local std::vector<cx> own;
       own.resize(each);
-      const auto made = reinterpret_cast<int64_t>(own.data());
-      int64_t args[MAX_ARGS];
       for (int64_t p = lo; p < hi; ++p) {
-        for (int k = 0; k < s.count; ++k)
-          args[k] = s.moves[k] == PLACES ? 1 : s.args[k] + p * s.moves[k];
-        args[0] = args[1] = given + p * each * int64_t(sizeof(cx));
-        args[s.output_slot] = args[s.output_slot + 1] = made;
-        if (launch(s, args)) {
+        if (!place(s, p, given + p * each, own.data())) {
 #pragma omp atomic write
           failed = true;
           return;
