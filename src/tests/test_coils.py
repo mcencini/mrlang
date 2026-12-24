@@ -1,6 +1,7 @@
 """Coil maps kept as k-space kernels (_coils.py)."""
 
 import contextlib
+import math
 
 import mrlang as mr
 import pytest
@@ -326,3 +327,20 @@ def test_many_maps_are_made_a_few_at_a_time(monkeypatch):
     assert (y - want).norm() <= 1e-5 * want.norm()
     small = mr.Sense(k[:, 0], (32, 32), kernels=True, mask=torch.ones(32, 32))
     assert "whole" in small.N.plan("cpu")
+
+
+@pytest.mark.parametrize("n", [(8, 16, 16), (16, 16)])
+@pytest.mark.parametrize("coils", [1, 2])
+@pytest.mark.parametrize("kernels", [False, True])
+def test_several_images_along_one_trajectory(n, coils, kernels):
+    """Volumes too: one function for all of them, stored once."""
+    k, maps, g = _smooth(coils, 5, n)
+    traj = (torch.rand(40, 32, len(n), generator=g) - 0.5) * 8
+    A = mr.Sense(k if kernels else maps, (3, *n), traj=traj, kernels=kernels)
+    x = torch.randn(3, *n, dtype=torch.complex64, generator=g)
+    want = A.H(A(x))
+    for slab in (None, 1):
+        with mr.memory(slab=slab):
+            assert (A.N(x) - want).norm() <= 2e-3 * want.norm()
+    K = next(f for f in A.N._factors() if type(f) is mr.Diagonal)
+    assert K.weights.untyped_storage().nbytes() == 4 * math.prod(K.oshape[2:])
