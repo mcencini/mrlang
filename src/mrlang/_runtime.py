@@ -151,6 +151,9 @@ def runtime(kind: str) -> ctypes.CDLL:
             _attach_thread_pool(lib)
             lib.mrlang_cpu_fft_builtin_count.restype = ctypes.c_uint64
             _fft.use(lib)
+            lib.mrlang_give_back.restype = ctypes.c_uint64
+            lib.mrlang_keep_at_most.restype = ctypes.c_uint64
+            lib.mrlang_keep_at_most.argtypes = [ctypes.c_uint64]
         if kind == "cuda":
             lib.mrlang_cuda_last_error.restype = ctypes.c_char_p
             lib.mrlang_cuda_fft_held_bytes.restype = ctypes.c_uint64
@@ -890,13 +893,17 @@ def _release_volumes(device=None) -> int:
 
 
 def release_scratch(device=None) -> int:
-    """Hand back the card memory kept between calls: the line kernels' two
-    volumes of the largest size they ran at, the cuFFT plans' work areas and
-    the generated kernels' temporaries.  All of it is taken again when next
+    """Hand back the memory kept between calls.  On a card: the line kernels'
+    two volumes of the largest size they ran at, the cuFFT plans' work areas
+    and the generated kernels' temporaries; on the CPU the last alone, up to
+    256 MiB (runtime/cpu/scratch.cpp).  All of it is taken again when next
     needed.  Answers the bytes freed.  The planner calls this before it calls
     memory short."""
     import torch
 
+    if device is not None and torch.device(device).type == "cpu":
+        lib = _RUNTIMES.get("cpu")
+        return lib.mrlang_give_back() if lib is not None else 0
     freed = _release_volumes(device)
     lib = _RUNTIMES.get("cuda")
     if lib is not None:

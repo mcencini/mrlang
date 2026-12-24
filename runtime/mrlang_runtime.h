@@ -79,6 +79,14 @@ int mrlang_max_threads(void);
 /* Run body(context, begin, end) over [0, count) split across the team. */
 void mrlang_parallel_for(void (*body)(void *, int64_t, int64_t), void *context, int64_t count);
 
+/* Working memory of compiled CPU code: malloc and free that keep a few blocks
+ * between calls, 256 MiB unless told otherwise.  `give_back` frees those and
+ * says how many bytes they were; `keep_at_most` returns the bound before. */
+void *mrlang_take(uint64_t bytes);
+void mrlang_give(void *data);
+uint64_t mrlang_give_back(void);
+uint64_t mrlang_keep_at_most(uint64_t bytes);
+
 #ifdef __cplusplus
 }
 #endif

@@ -668,8 +668,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # rank 4, 6 coils as kernels, 8 GB free: 106 ms once, 150 mostly).
         by_hand = s.budget is not None and s.budget <= int(free * (1.0 - s.headroom))
         freed = 0 if by_hand else gc.collect()
-        if device.type == "cuda" and not by_hand:
-            # And the scratch volumes the line kernels keep between calls.
+        if device.type in ("cpu", "cuda") and not by_hand:
+            # And the scratch volumes the kernels keep between calls.
             from . import _runtime
 
             freed += _runtime.release_scratch(device)
