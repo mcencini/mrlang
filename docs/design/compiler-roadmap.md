@@ -308,8 +308,25 @@ matrix applied there, one volume for all coils and coefficients. Images
 side by side (frames, or the lines of an axis the pattern does not vary
 along) are one batch of transforms. `tools/build_lines.py --callbacks` builds
 178 forms, 5.6 MiB. The host runs the same callbacks around its own
-transform, which is how they are tested. Speeds on a card: to be measured;
-the formula says 115 ms for the case above.
+transform, which is how they are tested.
+
+A40, normal operator, full coil maps, whole-card peak:
+
+| | cuFFT between our loops | callbacks |
+| --- | --- | --- |
+| gridded samples 256^3, 6 coils, rank 4 | 164.5 ms, 4764 MiB | 103.0 ms, 3560 MiB |
+| Cartesian 256^3, 8 coils | 47.8 ms, 2052 MiB | 32.7 ms, 1926 MiB |
+| Cartesian subspace 192^3, 8 coils, rank 4 | 94.6 ms, 3348 MiB | 64.3 ms, 3134 MiB |
+
+Two layouts for whole readouts, planes one behind the other and planes point
+beside point, were slower on that card and are off (`MRLANG_PLANES`): it
+fetches 64 bytes at a time, and either layout jumps from line to line in the
+image.
+
+With the coils as k-space kernels (`mr.Sense(kernels, shape, kernels=True)`,
+bartorch's `kernels=True`, or a number to make them from full maps) the map of
+one coil at a time is made in one buffer, the transforms add into the
+solver's own vector, and nothing the size of all coils exists.
 
 ## Thresholds that should be a cost model
 

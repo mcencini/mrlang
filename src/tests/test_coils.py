@@ -238,3 +238,26 @@ def test_kernels_on_a_finer_spectrum_and_with_a_scale():
     _same(A, B, g)
     with pytest.raises(ValueError, match="real image"):
         mr.CoilKernels(k, n, scale=maps[0])
+
+
+def test_only_kernels_that_can_add_are_asked_to(monkeypatch):
+    """The generated kernel of an adjoint alone, and those of a wave encoding,
+    clear their output: slabs of theirs add up outside."""
+    from mrlang import _apply, _stream
+
+    def fused(*_):
+        raise AssertionError
+
+    fused.fused = True
+    plan = type("Plan", (), {"steps": [type("Step", (), {"fn": fused})]})
+    monkeypatch.setattr(_apply, "_plan", lambda *_: plan)
+    card = torch.device("cuda")
+    maps = torch.ones(3, 8, 8, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(8, 8))
+    T = mr.Sense(maps, traj=torch.zeros(5, 2))
+    W = mr.Wave(maps, 16, torch.ones(8, 16))
+    basis = mr.Sense(maps, mask=torch.ones(4, 8, 8), basis=torch.ones(2, 4))
+    can = [_stream._adds(N, card) for N in (A.N, T.N, basis.N)]
+    cannot = [_stream._adds(E, card) for E in (A, A.H, W, W.H, W.N, basis.H)]
+    assert all(can) and not any(cannot)
+    assert not _stream._adds(A.N, torch.device("cpu"))
