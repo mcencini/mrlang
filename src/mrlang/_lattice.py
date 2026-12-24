@@ -396,6 +396,8 @@ def _pattern(f: LinearOperator) -> tuple[torch.Tensor, tuple[int, ...]] | None:
     f = f.op if isinstance(f, _Adjoint) else f
     if not isinstance(f, Multiply) or f.ishape != f.oshape or f.pairs:
         return None
+    if getattr(f, "_rewritten", False):  # what is read now does not last
+        return None
     w = f.weights
     if w.is_complex():
         return None
