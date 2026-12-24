@@ -302,3 +302,38 @@ def test_an_encoding_alone_picks_its_samples(factors):
 
 def test_a_pattern_without_its_transform_stays():
     assert "mri.regular" in short(["R", "R"], "together")
+
+
+@pytest.mark.parametrize("states, side", [("normal", 0), ("conormal", 1), ("", 0)])
+def test_an_operator_brings_a_normal_of_its_own(states, side):
+    """Samples on the grid: a matrix a place in the stead of gather and scatter."""
+    order = ["%h, %o", "%o, %h"][side]
+    out = simplified(
+        f"""  %o = mri.opaque 1 {{{states}}} as !image
+  %h = mri.adjoint %o : !image
+  %a = mri.compose {order} : !image, !image
+{END}"""
+    )
+    assert ("mri.normal" in out) == bool(states)
+
+
+@pytest.mark.parametrize(
+    "sizes, axes", [("?x1", "0"), ("1x?", "0, 1"), ("?x?", "0, 1"), ("1", "0")]
+)
+def test_no_transform_along_an_axis_the_pattern_is_alike_along(sizes, axes):
+    """The readout of a Cartesian scan; not where the first axis would go, which
+    no kernel does."""
+    mask = f"tensor<{sizes}xf32>"
+    more = sizes == "1"  # one that varies, beside one that does not
+    factors = ["%h", "%d", *["%e"] * more, "%f"]
+    types = ", ".join(["!image"] * len(factors))
+    out = simplified(
+        f"""  %f = mri.fft {{axes = array<i64: 0, 1>, centered}} : !image
+  %d = mri.multiply %m : {mask} as !image
+  %e = mri.multiply %v : {MASK.replace("?x?", "?x1")} as !image
+  %h = mri.adjoint %f : !image
+  %a = mri.compose {', '.join(factors)} : {types}
+{END}""",
+        f", %m: {mask}, %v: {MASK.replace('?x?', '?x1')}",
+    )
+    assert f"axes = array<i64: {axes}>" in out and out.count("= mri.fft") == 1

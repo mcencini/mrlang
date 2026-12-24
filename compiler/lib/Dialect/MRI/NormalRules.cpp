@@ -459,6 +459,75 @@ struct IntoUnits : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// `A^H A -> N` for an operator that has a normal of its own.
+struct OwnNormal : RunRule {
+  OwnNormal(MLIRContext *context) : RunRule(context, 2) {}
+
+  static bool has(Value a, bool turned) {
+    auto op = a.getDefiningOp<OpaqueOp>();
+    return op && (turned ? op.getConormal() : op.getNormal());
+  }
+  LogicalResult replace(OpBuilder &b, ValueRange run,
+                        SmallVectorImpl<Value> &out) const override {
+    if (!(isAdjointOf(run[0], run[1]) && has(run[1], false)) &&
+        !(isAdjointOf(run[1], run[0]) && has(run[0], true)))
+      return failure();
+    RankedTensorType space = cast<LinopType>(run[1].getType()).getDomain();
+    out.push_back(b.create<NormalOp>(
+        run[1].getLoc(), LinopType::get(b.getContext(), space, space), run[1]));
+    return success();
+  }
+};
+
+/// `F^H D F -> G^H D G` for pointwise `D`, `G` without the axes of `F` that no
+/// `D` varies along: there the two transforms cancel.  bartorch's Cartesian
+/// normal does this for the readout (`varying` in src/csrc/ops/grid.c).  The
+/// weights say it by a size of one.  Only where 1 to 3 neighbouring axes are
+/// left, the first of `F` among them: those have kernels.
+struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> all(op.getFactors());
+    for (size_t j = 2; j < all.size(); ++j) {
+      auto transform = all[j].getDefiningOp<FFTOp>();
+      if (!transform)
+        continue;
+      SmallVector<int64_t> keep(transform.getAxes());
+      llvm::SmallDenseSet<int64_t> varies;
+      size_t i = j;
+      while (i > 0) {
+        Value f = all[i - 1];
+        if (auto adjoint = f.getDefiningOp<AdjointOp>())
+          f = adjoint.getInput();
+        auto weights = f.getDefiningOp<MultiplyOp>();
+        if (!weights || rankIn(f) != rankOut(f))
+          break;
+        auto type = cast<RankedTensorType>(weights.getWeights().getType());
+        const int64_t lead = rankOut(f) - type.getRank();
+        for (int64_t axis : transform.getAxes())
+          if (axis >= lead && type.getDimSize(axis - lead) != 1)
+            varies.insert(axis);
+        --i;
+      }
+      llvm::erase_if(keep, [&](int64_t axis) { return !varies.contains(axis); });
+      if (i == j || i == 0 || !isAdjointOf(all[i - 1], all[j]) ||
+          keep.size() == transform.getAxes().size() || keep.empty() ||
+          keep.front() != transform.getAxes().front() ||
+          keep.back() - keep.front() + 1 != static_cast<int64_t>(keep.size()))
+        continue;
+      Value some = rewriter.create<FFTOp>(all[j].getLoc(), all[j].getType(),
+                                          keep, transform.getCentered(), false);
+      all[i - 1] = rewriter.create<AdjointOp>(all[i - 1].getLoc(), some);
+      all[j] = some;
+      rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
+      return success();
+    }
+    return failure();
+  }
+};
+
 /// `C^H F^H [M] G -> merged(C, G)`, and the same read from the other end: GRAPPA
 /// between the samples and the coil maps is a convolution, so a product in the
 /// image, and the maps take it in.  `M` is the lattice of kernels that went in
@@ -808,8 +877,8 @@ void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   ComposeOp::getCanonicalizationPatterns(patterns, context);
   AdjointOp::getCanonicalizationPatterns(patterns, context);
-  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits,
-               KernelsIntoMaps, ShortTransforms, SideBySide,
+  patterns.add<AlikeAlongAxes, CancelInverses, CoilEnergy, GatherNumbers, IntoUnits,
+               KernelsIntoMaps, OwnNormal, ShortTransforms, SideBySide,
                SumIntoSamples, ZeroProduct>(context);
   populateSumRules(patterns);
 }

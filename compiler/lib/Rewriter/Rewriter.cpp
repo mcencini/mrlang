@@ -26,7 +26,8 @@
 // kernels in k-space (GRAPPA) the number of theirs, and in place of `axis` the
 // name of the weights that are their lattice.
 //
-// Weights on a lattice have the axis of the lines in place of `axis` and the
+// Pointwise weights have a bit in place of `axis` for each axis of the output
+// they are alike along, where that is of interest.  Weights on a lattice have the axis of the lines in place of `axis` and the
 // other one, or a negative number, as an integer after it.
 //
 // Terms side by side come one after the other, a factor of kind Term before
@@ -59,6 +60,7 @@
 // adjoint (1) and has the weights in it (2); 15, the weights on the lattice of the
 // pattern at this place, and whether they are one number.  A transform that was
 // made has its axes in the bits above the one for the adjoint.
+// 16: the normal operator of the factor at this place, as it has one of its own.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -119,6 +121,8 @@ enum Flag : int64_t {
   Apart = 4096,     // Open: blocks, not added to each other
   Wrap = 8192,      // Kernels: they run over the edges of k-space
   Slices = 16384,   // Kernels: they take slices apart
+  Normed = 32768,   // Opaque: A^H A has a form of its own
+  Conormed = 65536, // Opaque: A A^H has
   Shifted = 1,      // Regular: as in the dialect
   Together = 2,
   OtherVaries = 4,
@@ -141,6 +145,7 @@ enum Made : int64_t {
   Merged = 13,
   Folded = 14,
   Held = 15,
+  Own = 16,
 };
 
 struct Rewriter {
@@ -210,6 +215,8 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     say(Merged, place(merged.getMaps()), place(merged.getKernels()));
     return say(Given, place(merged.getTransform()), 0);
   }
+  if (isa<NormalOp>(plain))
+    return say(Own, placeOf(plain->getLoc()), 0);
   if (isa<ZeroOp>(plain))
     return say(Nothing, 0, 0);
   if (auto sum = dyn_cast<SumOp>(plain)) {
@@ -278,10 +285,13 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   say(Given, placeOf(op->getLoc()), 0);
 }
 
-/// A tensor of `rank` unknown sizes.
-RankedTensorType tensor(int64_t rank, Type element) {
-  return RankedTensorType::get(SmallVector<int64_t>(rank, ShapedType::kDynamic),
-                               element);
+/// A tensor of `rank` unknown sizes, but one along the axes of `ones`.
+RankedTensorType tensor(int64_t rank, Type element, int64_t ones = 0) {
+  SmallVector<int64_t> sizes(rank, ShapedType::kDynamic);
+  for (int64_t axis : bitsOf(ones))
+    if (axis < rank)
+      sizes[axis] = 1;
+  return RankedTensorType::get(sizes, element);
 }
 } // namespace
 
@@ -370,10 +380,12 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
         opened = place;
       continue;
     }
+    // The axes pointwise weights are alike along.
+    const int64_t ones = kind == Multiply ? in[7] >> std::max<int64_t>(in[5] - in[6], 0) : 0;
     auto weight = [&]() {
       Value &w = named[name];
       if (!w)
-        w = weights.addArgument(tensor(in[6], real32), loc);
+        w = weights.addArgument(tensor(in[6], real32, ones), loc);
       return w;
     };
     auto flag = [&](int64_t which) {
@@ -430,7 +442,8 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                               bool(flags & LinesVary));
       break;
     case Units: {
-      Value body = b.create<OpaqueOp>(loc, type, name, false, false, false);
+      Value body = b.create<OpaqueOp>(loc, type, name, false, false, false,
+                                        false, false);
       f = b.create<UnitsOp>(loc, type, body, ArrayRef<int64_t>(),
                             bool(flags & Maps), bool(flags & Matrix),
                             bool(flags & Filled));
@@ -452,7 +465,8 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     default:
       f = b.create<OpaqueOp>(loc, type, name, bool(flags & Isometry),
                              bool(flags & Coisometry),
-                             bool(flags & Hermitian));
+                             bool(flags & Hermitian), bool(flags & Normed),
+                             bool(flags & Conormed));
     }
     factors.push_back(in[1] ? b.create<AdjointOp>(loc, f).getResult() : f);
   }

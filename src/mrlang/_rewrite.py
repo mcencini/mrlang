@@ -17,6 +17,7 @@ from collections.abc import Sequence
 
 import torch
 
+from . import _linop
 from ._linop import (
     FFT,
     LinearOperator,
@@ -41,7 +42,9 @@ EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
-FOLDED, HELD = 14, 15
+FOLDED, HELD, OWN_NORMAL = 14, 15, 16
+#: Of an operator: A^H A, or A A^H, has a form of its own.
+NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
 FOLDS = "both", "lines", "other", "samples"
 #: Of a factor of terms side by side: each term has its own, it reads what all
@@ -55,6 +58,10 @@ def _bits(value: float) -> int:
 
 def _number(bits: int) -> float:
     return struct.unpack("<d", struct.pack("<q", bits))[0]
+
+
+def _is_fft(f: LinearOperator) -> bool:
+    return type(_plain(f)[0]) is FFT
 
 
 def _plain(f: LinearOperator) -> tuple[LinearOperator, bool]:
@@ -112,7 +119,11 @@ def _described(
     from ._algebra import Zero, _Scale
 
     names = list(map(_Names(), factors))
-    if not any(a[0] == b[0] for a, b in itertools.pairwise(names)):
+    if not any(a[0] == b[0] for a, b in itertools.pairwise(names)) and not (
+        _linop.SKIP_CONSTANT_AXES
+        and len({n[0] for n, f in zip(names, factors, strict=True) if _is_fft(f)})
+        < sum(map(_is_fft, factors))
+    ):
         rules = (
             isinstance(f, _Scale | Zero)
             or getattr(f, "_sets", False)
@@ -121,9 +132,18 @@ def _described(
         )
         if not any(rules):
             return None
+    own: dict[int, int] = {}
+    for f, (name, adjoint, _) in zip(factors, names, strict=True):
+        if getattr(f, "_native", False) and getattr(f, "toeplitz", False):
+            if not f.adjoint:
+                own[name] = own.get(name, 0) | (CONORMED if adjoint else NORMED)
     out = [len(factors), NORMAL * normal]
     for i, (f, name) in enumerate(zip(factors, names, strict=True)):
         words = _factor(f, name, closed)
+        if words[0] == OPAQUE:
+            words[3] |= own.get(name[0], 0)
+        if words[0] == MULTIPLY and _linop.SKIP_CONSTANT_AXES:
+            words[7] = sum(1 << a for a in getattr(_plain(f)[0], "_constant", ()))
         if words[0] == KERNELS:
             # The name of the mask between them and the coil maps, where that is
             # their lattice, else one nobody has.
@@ -205,7 +225,8 @@ def rewritten(
 ) -> list[LinearOperator]:
     """The same product with fewer factors.  ``normal``: the product is
     ``A^H A``, where weights may be made to avoid an axis (a mask and a basis
-    along the frames)."""
+    along the frames).  ``closed``: kernels of GRAPPA that stay in k-space, and
+    sums over units that take no more in."""
     from ._algebra import Identity, Zero, _Scale
     from ._algebra import _plain as plain
 
@@ -214,11 +235,10 @@ def rewritten(
         return list(factors)
     room = _answer(tuple(words))
     out: list[LinearOperator] = []
+    transforms: dict = {}
     merged = False
-    for i in range(room[0]):
-        what, a, b = room[1 + ANSWER * i : 4 + ANSWER * i]
-        if i and room[ANSWER * i - 2] == MERGED:
-            continue  # the transform that belongs to it
+    rows = zip(*[iter(room[1:])] * ANSWER, strict=True)
+    for what, a, b in rows:
         if what == GIVEN:
             out.append(factors[a])
         elif what == NUMBER:
@@ -228,19 +248,70 @@ def rewritten(
         elif what == ENERGY:
             out.append(_coil_energy(_plain(factors[a])[0]))
         elif what == MERGED:
-            F = factors[room[5 + ANSWER * i]]
+            F = factors[next(rows)[1]]
             made = _maps_with(factors[a], F, factors[b])
             if made is None:  # these maps cannot take them
                 return rewritten(factors, normal, (*closed, factors[b]))
             out, merged = out + made, True
+        elif what == SUM:  # its neighbours go into every term
+            inside = [factors[next(rows)[1]] for _ in range(a)]
+            units = inside[a // 2]
+            inner = _with_inside(units, inside[: a // 2], inside[a // 2 + 1 :])
+            if inner is None:  # it does not take these
+                return rewritten(factors, normal, (*closed, units))
+            _keep_costs(inner, units)
+            out, merged = [*out, inner], True
+        elif what == OWN_NORMAL:
+            out, merged = out + factors[a].N._factors(), True
+        elif what == FOURIER:
+            axes = tuple(k for k in range(64) if b >> k + 1 & 1)
+            shape = out[-1].ishape if out else factors[0].oshape
+            key = shape, axes, False, bool(a)
+            if key not in transforms:
+                transforms[key] = FFT(*key)
+                transforms[key]._why = (
+                    f"the pattern varies along {len(axes)} of the transformed axes: "
+                    "along the others the normal has no transform"
+                )
+            out.append(transforms[key].H if b & 1 else transforms[key])
         elif what == NOTHING:
             out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:
             out.append(_gram(_plain(factors[a])[0], _plain(factors[b])[0]))
     if len(out) == 1 and isinstance(out[0], _Scale) and out[0].value == 1:
         return [Identity(factors[-1].ishape)]
-    # The maps may take the next kernels now.
+    # What came in may go with its neighbours, as maps with the next kernels.
     return rewritten(out, normal, closed) if merged else out
+
+
+def _with_inside(units, left: list, right: list) -> LinearOperator | None:
+    """A sum over units with factors of both sides in every term; None where
+    its kernels do not take them."""
+    from ._algebra import total
+
+    if hasattr(units, "_around"):  # streamed: one operator, not a sum
+        # Nearest first: maps, then what a unit takes once they are inside.
+        while units is not None and left:
+            near = 2 if len(left) > 1 and isinstance(right[1], RealPart) else 1
+            a, b = left[-near:], right[:near]
+            units = units._around(_linop._product(a), _linop._product(b))
+            left, right = left[:-near], right[near:]
+        return units
+    a, b = _linop._product(left), _linop._product(right)
+    inner = total([(c, a @ t @ b) for c, t in units.terms])
+    inner._sets = True
+    return inner
+
+
+def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:
+    """The estimates that came with a normal operator (``_schedules.py``) stay
+    with what it becomes once coil maps are inside it."""
+    costs = getattr(sets, "_costs", None)
+    if costs is not None and getattr(inner, "_costs", None) is None:
+        try:
+            inner._costs = costs
+        except AttributeError:
+            pass
 
 
 def _maps_with(maps, transform, kernels) -> list[LinearOperator] | None:
@@ -268,21 +339,6 @@ def convolution(
     words = [tuple(room[i : i + ANSWER]) for i in range(1, len(room), ANSWER)]
     middle = next(i for i, w in enumerate(words) if w[0] == WEIGHTS)
     return [(what, a - lead * (what == PHASE)) for what, a, _ in words[middle + 1 :]]
-
-
-def into_units(
-    factors: list[LinearOperator], closed: tuple = ()
-) -> tuple[int, int, int] | None:
-    """Where a sum over units in the product takes its neighbours into every
-    term: its place, the first of them, and how many on each side; or None.
-    ``closed``: sums that said they do not take the coil maps there are."""
-    words = _described(factors, False, closed)
-    room = [0] if words is None else _answer(tuple(words))
-    for i in range(1, len(room), ANSWER):
-        if room[i] == SUM:
-            inside = [room[k + 1] for k in range(i + 3, i + 3 + 3 * room[i + 1], 3)]
-            return inside[len(inside) // 2], len(inside) // 2
-    return None
 
 
 def beside(

@@ -1888,7 +1888,7 @@ def test_cartesian_normal_transforms_only_the_axes_the_pattern_varies_along(
     assert "1 fused kernel" in plan
     transforms = [f for f in A.N._factors() if type(f).__name__ == "FFT"]
     assert [len(f.axes) for f in transforms] == [kept]
-    assert ("the normal transforms the other" in plan) == (0 < kept < len(spatial))
+    assert ("the normal has no transform" in plan) == (0 < kept < len(spatial))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1904,7 +1904,7 @@ def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch)
     want = E.H(E(x))
     assert (E.N(x) - want).norm() <= 1e-5 * want.norm()
     plan = E.N.plan()
-    assert "1 fused kernel" in plan and "the other 2 only" in plan
+    assert "1 fused kernel" in plan and "varies along 2 of" in plan
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")

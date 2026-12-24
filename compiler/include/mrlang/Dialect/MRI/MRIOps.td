@@ -312,12 +312,23 @@ def MRI_OpaqueOp : MRI_Op<"opaque", [Pure]> {
     which.  Rules may use what is stated and nothing else: with `isometry`
     the adjoint after it is the identity, with `coisometry` the adjoint
     before it is, and a rearrangement or a unitary transform has both.  With
-    `hermitian` it is its own adjoint, as half a turn of an axis is.
+    `hermitian` it is its own adjoint, as half a turn of an axis is.  With
+    `normal` there is something cheaper than the adjoint after it, a matrix a
+    place for samples on the grid, and with `conormal` than the adjoint before
+    it: `mri.normal`.
   }];
   let arguments = (ins I64Attr:$id, UnitAttr:$isometry, UnitAttr:$coisometry,
-                       UnitAttr:$hermitian);
+                       UnitAttr:$hermitian, UnitAttr:$normal,
+                       UnitAttr:$conormal);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$id attr-dict `as` type($result)";
+}
+
+def MRI_NormalOp : MRI_Op<"normal", [Pure]> {
+  let summary = "`A^H A` as whoever made `A` writes it.";
+  let arguments = (ins MRI_LinopType:$of);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
 }
 
 def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {
