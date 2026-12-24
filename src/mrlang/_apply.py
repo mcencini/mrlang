@@ -444,6 +444,32 @@ def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
     return len(plan.steps) == 1
 
 
+def _adding_plan(op: LinearOperator, x: torch.Tensor) -> Plan | None:
+    """The plan of ``op`` if its last step is a library's that adds to what is
+    there by itself (cuFINUFFT with coil maps)."""
+    if x.dtype != torch.complex64:
+        return None
+    op = _lattice.stand_in(op, x.device, torch.complex64)
+    plan = _plan(op, x.device, torch.complex64)
+    return plan if getattr(plan.steps[-1].op, "_adds", False) else None
+
+
+def last_adds(op: LinearOperator, x: torch.Tensor) -> bool:
+    """Whether ``add_last(op, x, acc)`` can be asked for."""
+    return _adding_plan(op, x) is not None
+
+
+def add_last(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor) -> None:
+    """``acc += op(x)`` without an array for ``op(x)``.  Only the last step is
+    told to add: those before it write arrays of their own, which nobody has
+    cleared."""
+    plan = _adding_plan(op, x)
+    x = x.resolve_conj().resolve_neg()
+    for step in plan.steps[:-1]:
+        x = x.reshape(step.op.oshape) if _view(step.op) else _run(step.op, x)
+    plan.steps[-1].op._apply_native(x, acc, add=True)
+
+
 def _launch(plan: Plan, device: torch.device, dtype: torch.dtype):
     """The kernels of a plan with their arguments: the weights of a step do not
     change."""
