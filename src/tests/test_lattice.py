@@ -249,3 +249,15 @@ def test_a_card_folds_only_where_both_axes_fold_at_once(monkeypatch):
     card, host = torch.device("cuda"), torch.device("cpu")
     asked = [_cost.shortened(d, t) for d in (card, host) for t in (True, False)]
     assert asked == [True, False, True, True]
+
+
+def test_dense_weights_are_not_read_as_a_pattern(monkeypatch):
+    """A series has an encoding per image: a search through each one's
+    function took longer than making it."""
+    seen = []
+    monkeypatch.setattr(_lattice, "read", lambda w: seen.append(w))
+    F = mr.FFT((3, 32, 32), (1, 2))
+    K = mr.Diagonal(1 + torch.rand(32, 32), F.oshape)
+    N = F.H @ K @ F
+    assert _lattice.stand_in(N, torch.device("cpu")) is N
+    assert not seen
