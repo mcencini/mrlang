@@ -182,3 +182,30 @@ bartorch 0.0.63):
 
 The two differ by 8e-5 on samples that are pure noise and by 3e-6 on those of an
 object; mrlang is the nearer of the two to the kernels in double precision.
+
+The same on an A40, from samples in host memory (556ed67, bartorch 0.0.55;
+2026-12-24):
+
+| coils | | time | card memory | host memory added |
+|---|---|---|---|---|
+| 6 | bartorch | 1.97 s | 727 MiB | 1879 MiB |
+| 6 | mrlang | 1.09 s | 240 MiB | 445 MiB |
+| 16 | bartorch | 11.1 s | 1432 MiB | 4125 MiB |
+| 16 | mrlang | 8.4 s | 876 MiB | 1166 MiB |
+| 32 | mrlang | 88 s | 3083 MiB | 3169 MiB |
+
+The samples differ by 7e-5 on noise. The systems grow with the coils, so 32
+are possible and slow: compress them first.
+
+A subspace solve on the gridded samples, `bench/gridded_normal.py` (rank 4,
+coils as kernels of 24, 34 steps), on the A40:
+
+| gridding, solve | preparation | normal | 34 steps |
+|---|---|---|---|
+| bartorch, bartorch | 6.15 s, 2950 MiB | 112.7 ms | 5.31 s, 6057 MiB |
+| bartorch, mrlang | 7.76 s, 3874 MiB | 99.2 ms | 4.66 s, 7134 MiB |
+| mrlang, mrlang | 2.56 s, 3662 MiB | 99.3 ms | 4.67 s, 5864 MiB |
+| the same with 8 GB free | 1.77 s, 3662 MiB | 99.3 ms | 4.67 s, 6131 MiB |
+
+The images of the first and the third differ by 1.2e-4. Of the preparation's
+memory the gridding takes 482 MiB; the adjoint is the highest step.

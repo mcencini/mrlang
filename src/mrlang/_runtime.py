@@ -540,6 +540,22 @@ def rules_library() -> ctypes.CDLL | None:
     return _module("rules", "cpu", [ctypes.c_void_p, ctypes.c_void_p])
 
 
+def rewrite_library() -> ctypes.CDLL | None:
+    """The compiler's rules for products (compiler/lib/Rewriter): one library
+    for all instruction levels."""
+    if ("rewrite", "cpu") not in _SMALL:
+        path = kernel_path(f"rewrite_cpu{_SUFFIX}")
+        try:
+            lib = ctypes.CDLL(str(path)) if path.is_file() else None
+        except OSError:  # built for a newer system: Python has the same rules
+            lib = None
+        if lib is not None:
+            lib.mrlang_cpu_rewrite.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.mrlang_cpu_rewrite.restype = ctypes.c_int64
+        _SMALL["rewrite", "cpu"] = lib
+    return _SMALL["rewrite", "cpu"]
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool, so one pool serves both
     and torch.set_num_threads governs it: through GNU's entry point on Linux,
@@ -633,7 +649,7 @@ def kernel(
             raise
     if fn is not None:
         fn.restype = None
-    if double or "mri.fft" not in text:
+    if double or not ("mri.fft" in text or "mri.fold" in text):
         return fn
     # A form with a centred transform has a line kernel in its even
     # spelling only; one without is the same for either parity.
@@ -695,6 +711,17 @@ def line_kernel(op, device) -> bool:
         return False
     _, op = _unscaled(op)  # a step of its own
     return hasattr(lib, symbol(form(op, device=device)[0], True))
+
+
+def folds(sets: int, places: int, length: int, transformed: bool) -> bool:
+    """Whether the card's one-pass kernels for regular patterns
+    (runtime/cuda/lines/fold.cu) take one with this many places falling on each
+    other and short lines of this length."""
+    ask = getattr(lines(), "mrlang_lines_folds", None)
+    if ask is None:
+        return False
+    ask.argtypes, ask.restype = [ctypes.c_int64] * 4, ctypes.c_int
+    return bool(ask(sets, places, length, int(transformed)))
 
 
 def _panel_kernel(text: str, plain):

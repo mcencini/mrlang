@@ -428,6 +428,71 @@ steps kept. BART keeps the input of a part and evaluates it again
 
 Not done yet: several different denoisers in one network, where time per byte decides.
 
+## Encoding and denoiser in one memory plan
+
+At rank 4 the image is what counts: 512 MiB at 256^3. `python src/tests/bench_whole.py cpu`
+takes one training step apart: ADMM with 4 iterations of 10 CG steps, 6 coils as kernels
+of 24, a UNet on all coefficients together. In images, above what the operator and the
+data hold (about 1.5 of them belong to the loss of the benchmark):
+
+| | 96^3, radial, before | now | 96^3, Cartesian, before | now | 32x216x248, before | now |
+|---|---|---|---|---|---|---|
+| solve, forward: held | 10.5 | 8.5 | 10.5 | 8.5 | 10.3 | 8.3 |
+| its peak | 11.7 | 9.6 | 19.5 | 17.5 | 19.3 | 17.3 |
+| denoiser, forward: held | 9.5 | 7.0 | 9.5 | 7.0 | 9.3 | 7.0 |
+| its peak | 11.7 | 9.6 | 11.7 | 9.6 | 10.9 | 8.8 |
+| solve, backward: peak | 9.6 | 9.7 | 17.6 | 17.5 | 16.3 | 16.3 |
+| denoiser, backward: peak | 12.6 | 12.6 | 12.6 | 12.6 | 9.3 | 9.3 |
+
+- **A step takes over the arrays of the last one.** The image, its residual, `z` and `u`
+  of the iteration before stayed until the new ones were made. `mr.Unrolled` now tells a
+  step that nobody else reads them, and the step's list (`_tape.py`) places its own
+  vectors there. It does so only for an array to which PyTorch counts no other view,
+  graph or tensor, and only where all code between the steps is mrlang's and has no hook.
+- **What a solve does not need waits in host memory** where a card is short of it: `z`
+  and `u`, by the rule of `mr.cg` and `mr.admm` (`_stream.apart`).
+- **Lending the denoiser's memory to the CG vectors** gains nothing: the two never run
+  together, and each gives its memory back. The other way round, the denoiser's
+  activations are a few hundred MiB, less than one image at 256^3.
+- **One order of axes and patches for both** has little to gain (calculated): copying the
+  patches of a 512 MiB image out and back is 1 GiB read and 1 GiB written, about 4 ms at
+  600 GB/s, against 470 ms in the network. A transform needs its whole axis, so patches
+  cannot follow it slab by slab without waiting for the last one.
+
+On an A40, "before" (ce0cb5a) and "now" (4d5e8fd; 69352cb for 256^3 Cartesian), one run
+each. The peak is that of the whole card: operator, `b`, image, network and step.
+
+| rank 4, 6 coils | a step, s | peak, MiB |
+|---|---|---|
+| 192^3, Cartesian | 6.6, 6.6 | 4078, 3414 |
+| 192^3, radial | 14.2, 13.7 | 5047, 4786 |
+| 32x432x496, Cartesian | 6.6, 6.6 | 4016, 3386 |
+| the same with 8 GB | 6.6, 6.6 | 3388, 3397 |
+| 256^3, Cartesian | 14.0, 15.4 | 9398, 7168 |
+| the same with 8 GB | out of memory, 15.4 | -, 7168 |
+| 256^3, radial | 26.8, 27.3 | 11080, 10770 |
+| the same with 8 GB | 44.0, 44.3 | 6975, 6463 |
+
+- What a step takes from the last one is worth one image in the solves, two for 192^3
+  radial. On a card the images kept for the gradient wait in host memory already, which
+  is why less is left to save than on the CPU, and in some cases the denoiser's own
+  memory is the peak. The larger gains of the Cartesian cases come from how the
+  operator is built, whose temporary arrays left the card's pool in pieces.
+- After these runs, not yet on a card: the first step writes into the arrays that
+  `start` made (three images of zeros stayed beside the new ones), the last iterate is
+  not read where its factor is a fixed zero (`alpha=1`), and what a learned setting
+  keeps of every step waits in host memory (`_stream.aside`). On the CPU, 96^3 radial:
+  8.5 to 7.5 images held in the forward solves. `PRIDUBlock` takes over arrays too.
+- At 256^3 Cartesian the subspace normal was made from the mask written out for every
+  sample, 3 GiB with 48 frames; now from one sample a readout, so it fits in 8 GB.
+- That step takes 15.4 s in place of 14.0, all of it in the denoiser. "auto" batches
+  use memory only up to the peak the program has had already, and that peak is
+  gone (the likely reason; not traced). Fixed batches of 1, 2, 4 and 8 patches: 42.7,
+  28.7, 19.2 and 15.2 s.
+
+The Cartesian solve's peak is that of its normal operator, which holds several coils at
+once; there the operator's own plan decides.
+
 ## Inside `torch.compile`
 
 It is never needed: it wants a C++ compiler on the user's machine for a CPU. Where it is

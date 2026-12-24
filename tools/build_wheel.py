@@ -152,6 +152,9 @@ def main() -> None:
             stem = f"{stem}_cpu_"
             if not any(name.startswith(stem) for name in found):
                 sys.exit(f"no {stem}*{suffix} in {', '.join(map(str, args.libdirs))}")
+        # tools/build_rewriter.py: one for all levels.
+        if f"rewrite_cpu{suffix}" not in found:
+            sys.exit(f"no rewrite_cpu{suffix} in {', '.join(map(str, args.libdirs))}")
 
         build(stage, args.target, args.out)
         if with_cards:

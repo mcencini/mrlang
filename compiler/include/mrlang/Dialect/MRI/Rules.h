@@ -1,0 +1,19 @@
+#ifndef MRLANG_DIALECT_MRI_RULES_H
+#define MRLANG_DIALECT_MRI_RULES_H
+
+#include "mlir/IR/PatternMatch.h"
+
+namespace mrlang::mri {
+
+/// What cancels in a product of operators: a unitary transform against its
+/// adjoint, coil maps against theirs, numbers.  True of any product.
+void populateProductRules(mlir::RewritePatternSet &patterns);
+
+/// What a normal operator may become beside: a mask and a basis along the
+/// frames as one matrix a sample.  For `A^H A` only, as it trades the frames
+/// for weights that have to be made.
+void populateNormalRules(mlir::RewritePatternSet &patterns);
+
+} // namespace mrlang::mri
+
+#endif

@@ -183,7 +183,14 @@ def test_against_bartorch(coil_frame, device):
     more = {"coil_frame": coil_frame}
     if coil_frame == "scanner":
         more["moving_phase"] = S[0]
-    B = bt.linop.ShotSense(S, M, VOXEL, **more).posed(*poses(), phase=S[1])
+    theirs = getattr(bt.linop, "ShotSense", None)
+    if theirs is None:  # to 0.0.55 or later: coils that stay
+        if coil_frame == "object":
+            pytest.skip("this bartorch has no ShotSense for coils that move")
+        from bartorch.tools._motion import ShotSense as theirs
+
+        more.pop("coil_frame")
+    B = theirs(S, M, VOXEL, **more).posed(*poses(), phase=S[1])
     if "moving_phase" in more:
         more["moving_phase"] = S[0].to(device)
     A = mr.ShotSense(S.to(device), M, VOXEL, **more).posed(*poses(), phase=S[1])

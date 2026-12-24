@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _layout, _native, _precond, _stream
+from . import _layout, _native, _places, _precond, _stream
 from ._autograd import (
     Linearized,
     ProximalSolution,
@@ -175,6 +175,14 @@ def _cg(
 ) -> torch.Tensor:
     device = b.device if device is None else _stream._device(torch.device(device))
     if precond is None:
+        at = _where(b) if device == b.device else device
+        parts = _places.plan(normal, [], b, at, iters, 4)
+        if parts is not None:
+
+            def part(N, b, _, x0, tol):
+                return _cg(N, b, lam, x0, iters, tol, check)
+
+            return parts.solve(part, x0, tol)
         laid = _layout.plan(normal, [], b, device, iters)
         if laid is not None:
             order = laid[0]
@@ -194,6 +202,12 @@ def _cg(
     with _stream.reserve(b, vectors - apart, device):
         x = _native.cg(*args, device=device, apart=apart)
     return _native.home(x, b.device)
+
+
+def _where(b: torch.Tensor) -> torch.device:
+    """Where the operators run: ``mr.memory(device=...)``, or where ``b`` is."""
+    asked = _stream._SETTINGS.get().device
+    return b.device if asked is None else torch.device(asked)
 
 
 def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
@@ -396,10 +410,14 @@ def fista(
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
     recording = torch.is_grad_enabled()
+    times, parts = iters + (0 if step is not None else EIG_ITERS), None
+    if monitor is None:
+        parts = _places.plan(normal, [prior], b, _where(b), times, 4)
     # x, z, the gradient and the prox's temporary
-    with _stream.reserve(b, 4), torch.no_grad():
-        times = iters + (0 if step is not None else EIG_ITERS)
-        laid = _layout.plan(normal, [prior], b, None, times)
+    with _stream.reserve(parts.like if parts else b, 4), torch.no_grad():
+        laid = None
+        if parts is None:
+            laid = _layout.plan(normal, [prior], b, None, times)
         if laid is None:
             order, given = None, (normal, b, prior, x0, monitor)
         else:
@@ -408,11 +426,18 @@ def fista(
             given = *given, order.watch(monitor)
         N, c, p, start, watch = given
         if step is None:
-            step = 0.95 / max_eig(N, c)
+            step = 0.95 / (parts.largest(max_eig) if parts else max_eig(N, c))
         steps = _steps(step, iters, continuation, hogwild)
-        how = {"tol": tol, "check": check, "pqr": pqr, "monitor": watch}
-        x = _run_fista(N, c, _counted(p), start, steps, **how)
-        x = x if order is None else order.back(x)
+        how = {"check": check, "pqr": pqr, "monitor": watch}
+
+        def run(N, c, priors, start, tol):
+            return _run_fista(N, c, _counted(priors[0]), start, steps, tol, **how)
+
+        if parts is not None:
+            x = parts.solve(run, x0, tol)
+        else:
+            x = run(N, c, [p], start, tol)
+            x = x if order is None else order.back(x)
     if not recording or not steps:
         return x
     last = steps[-1][1] / steps[-1][0]  # what continuation made of the weight
@@ -691,6 +716,18 @@ def admm(
     balance = _Balance(
         abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
     )
+    if not (recording or balance.wanted or precond or monitor):
+        times = iters * _inner(cg_iters, None)
+        at = _where(b) if device == b.device else device
+        parts = _places.plan(normal, priors, b, at, times, 4 + 2 * len(priors))
+        if parts is not None:
+            how = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
+            how |= dict(alpha=alpha, hogwild=hogwild)
+
+            def part(N, b, priors, x0, _):
+                return admm(N, b, priors, x0=x0, **how)
+
+            return parts.solve(part, x0)
     G = [p.transform(tuple(b.shape)) for p in priors]
     # x, the residual of the linear system, and z and u of every prior or their
     # sum; then what the linear solve and the priors take turns to use.

@@ -21,6 +21,9 @@ std::unique_ptr<mlir::Pass> createReuseBuffersPass();
 /// in CUDA C++, written to a file (EmitLines.cpp).
 std::unique_ptr<mlir::Pass> createEmitLinesPass();
 
+/// The rules of NormalRules.cpp, as a pass for tests.
+std::unique_ptr<mlir::Pass> createSimplifyProductsPass();
+
 /// Bufferized mri kernels -> calls into the mrlang runtime library.
 std::unique_ptr<mlir::Pass> createLowerToRuntimePass();
 

@@ -196,7 +196,9 @@ class _Bound:
             op = op if c.items else each[0]
         else:
             F = _centred(self.weights.shape, c.ndim)
-            op = F.H @ Diagonal(self.weights, F.ishape) @ F
+            D = Diagonal(self.weights, F.ishape)
+            D._rewritten = True  # by ``set``: now they are whatever memory held
+            op = F.H @ D @ F
         self.op = op if c.layout is None else c.layout.H @ op @ c.layout
         self.now = None
 

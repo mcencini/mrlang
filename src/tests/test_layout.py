@@ -10,6 +10,12 @@ P = mr.priors
 CPU = torch.device("cpu")
 
 
+@pytest.fixture(autouse=True)
+def _all_places(monkeypatch):
+    """Solves of the whole volume; a few places at a time: test_places.py."""
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+
+
 def _problem(rank=0, axis=2, storage=None, whole=False, shape=(16, 18, 20)):
     """A volume with a pattern alike along ``axis`` (given in full if
     ``whole``), and with ``rank`` a basis over 5 frames."""
@@ -57,11 +63,12 @@ def _close(a, b, limit=2e-5):
 @pytest.mark.parametrize("whole", [False, True])
 def test_the_normal_operator_is_the_same_in_the_other_order(axis, rank, storage, whole):
     E, b = _problem(rank, axis, storage, whole)
-    order, (coils, count), make = _layout._flat(E.N)
-    assert coils == 3 and count == max(rank, 1)
+    flat = _layout._flat(E.N)
+    order = flat.order
+    assert flat.coils == 3 and flat.count == max(rank, 1)
     lead = int(rank > 0)
     assert order[0] == lead + axis
-    laid = _layout.Order(order, make())
+    laid = _layout.Order(order, flat.normal())
     if not _runtime.line_kernel(laid.normal, CPU):
         pytest.skip("no CPU line kernels")
     x = laid.there(b)
@@ -230,7 +237,7 @@ def test_what_a_kernel_says_of_its_places(rank):
         (step,) = Program(normal, Pool([x, x.clone()])).steps
         return [step.moves[i] for i in range(step.count)] if step.moves else None
 
-    flat = _layout._flat(E.N)[2]()
+    flat = _layout._flat(E.N).normal()
     if not _runtime.line_kernel(flat, CPU):
         pytest.skip("not built")
     found = moves(flat)

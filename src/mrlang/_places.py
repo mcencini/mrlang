@@ -1,0 +1,172 @@
+"""A solve taken apart into places that have nothing to do with one another.
+
+Where a pattern is alike along the readout (``_layout.py``) and no prior looks
+across it, every place along the readout is a problem of its own: the encoding,
+the coil maps, the prior and the solver's vectors.  So all iterations run on a
+few places before the next ones are looked at, and the solver's vectors, the
+operator's working memory and the maps in the solve's order are those of a few
+places, whatever the size of the volume.  On a card these are as many as fill a
+kernel; the maps, the data and the image may stay in host memory and cross once
+in a solve, not once in an iteration.  On a processor the passes inside still
+follow one another a place at a time (``runtime/cpu/sweep.h``).
+
+FISTA goes through the same iterates as on the whole volume.  Conjugate
+gradients choose their steps for the places at hand, so that after as many
+iterations the residual functional is at most that of the whole: the best
+polynomial for every part is no worse than one for all.  A tolerance is shared
+out so that the parts together meet it.
+
+The same idea along one axis by hand: Anderson, Tamir et al., arXiv 1809.04195,
+section IV; BART's users, who transform the readout and loop over it.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Callable, Sequence
+
+import torch
+
+from . import _cost, _layout, _stream
+from ._linop import LinearOperator
+
+#: Points of a card's kernel that keep it busy (MRLANG_LINES_BATCH).
+FULL = 1 << 22
+
+#: Places for each thread of a processor.  With 4 threads, whole volume against
+#: 16 places, seconds for 30 products and MiB added at the peak:
+#: conjugate gradients 256^3, 4 coils: 3.4, 516 to 2.6, 196; 128^3, 8 coils,
+#: rank 4: 3.8 to 5.1, 407 to 3.8 to 4.0, 215; FISTA with wavelets in the plane,
+#: 256^3: 5.1, 404 to 5.0 to 5.3, 184; 128^3, rank 4: 5.4, 369 to 5.0, 205.
+#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.
+AT_ONCE = 4
+
+#: A solver's vectors that are left whole on a processor: total variation at
+#: 96^3 holds 24 MiB in place of 42 and takes 50 ms an iteration for 41.
+SMALL = 64 << 20
+
+#: Applications from which one more pass over the maps is nothing.
+ENOUGH = 4
+
+
+def _asked() -> int | None:
+    """``MRLANG_PLACES``: 0 never, 1 by the rule on a card too, more: so many
+    at a time."""
+    asked = os.environ.get("MRLANG_PLACES", "")
+    return int(asked) if asked.isdigit() else None
+
+
+def _apart(prior, rank: int) -> bool:
+    """Whether a prior, moved, leaves the places along the first axis of an
+    image of ``rank`` axes apart."""
+    from . import priors  # made on top of the solvers
+
+    known = (
+        *(priors.L1, priors.L2, priors.NonNegative, priors.Wavelet),
+        *(priors.TotalVariation, priors.TotalGeneralizedVariation),
+    )
+    if type(prior) not in known:
+        return False
+    given = [v for v in vars(prior).values() if torch.is_tensor(v)]
+    if any(v.numel() != 1 for v in given):  # a weight for every voxel
+        return False
+    axes = (*getattr(prior, "axes", ()), *getattr(prior, "joint_axes", ()))
+    return all(a % rank for a in axes)
+
+
+def plan(
+    normal, priors: Sequence, b: torch.Tensor, device, applications: int, vectors: float
+) -> Places | None:
+    """How to solve for a few places at a time on ``device``, with ``vectors``
+    arrays like the image held by the solver; None to solve for all at once."""
+    asked = _asked()
+    if asked == 0 or applications < ENOUGH or b.dtype != torch.complex64:
+        return None
+    if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
+        return None
+    device = _stream._device(device)
+    if device.type == "cuda" and asked is None:
+        return None  # not by itself before it was timed there
+    inner, real = _layout._constrained(normal)
+    flat = None if real is not None else _layout._flat(inner)
+    if flat is None:
+        return None
+    priors = [_layout.moved(p, flat.order) for p in priors]
+    if not all(p is not None and _apart(p, b.dim()) for p in priors):
+        return None
+    count, plane = flat.image[0], flat.image[-2:]
+    if (asked or 0) > 1:
+        size = asked
+    elif device.type == "cuda":
+        arrays = flat.coils + flat.count * (vectors + 2)
+        one = b.element_size() * math.prod(plane) * arrays
+        size = min(-(-FULL // math.prod(plane)), _stream.budget(device) // one)
+    else:
+        size = AT_ONCE * torch.get_num_threads()
+        worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
+        small = vectors * b.numel() * b.element_size() < SMALL
+        if size >= count or small or not worth:
+            return None
+    return Places(flat, priors, b, device, max(1, min(size, count)))
+
+
+class Places:
+    """The operator and the priors for ``size`` places, and what fills them."""
+
+    def __init__(self, flat, priors, b, device, size: int) -> None:
+        self.flat, self.priors, self.b, self.device = flat, priors, b, device
+        self.size, self.count = size, flat.image[0]
+        self.maps = flat.room(size, device)
+        self.normal = flat.around(self.maps, flat.between.to(device))
+        #: Stands for one array of the solver.
+        self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
+        self._at = -1
+        # The random shifts of a prior are those of one run, for every part.
+        made = [getattr(p, "_generator", None) for p in priors]
+        self._drawn = [(g, g.get_state()) for g in made if g is not None]
+
+    def _starts(self) -> list[int]:
+        """The last part begins earlier and not all of it is new, so that one
+        operator, with its plans, serves them all."""
+        last = self.count - self.size
+        return [*range(0, last, self.size), last]
+
+    def _bring(self, x: torch.Tensor | None, at: int) -> torch.Tensor | None:
+        if x is None:
+            return None
+        part = x.permute(self.flat.order).narrow(0, at, self.size)
+        return part.contiguous().to(self.device)
+
+    def _open(self, at: int) -> None:
+        if at != self._at:
+            self.flat.fill(self.maps, at)
+            self._at = at
+
+    def largest(self, value: Callable) -> float:
+        """The largest of ``value(normal, b)`` over the parts."""
+        found = 0.0
+        for at in self._starts():
+            self._open(at)
+            found = max(found, value(self.normal, self._bring(self.b, at)))
+        return found
+
+    def solve(self, run: Callable, x0=None, tol: float = 0.0) -> torch.Tensor:
+        """The image, from ``run(normal, b, priors, x0, tol)`` of every part."""
+        out = torch.empty_like(self.b, memory_format=torch.contiguous_format)
+        into = out.permute(self.flat.order)
+        size = float(torch.linalg.vector_norm(self.b)) if tol > 0 else 0.0
+        share = math.sqrt(self.size / self.count)
+        for at in self._starts():
+            self._open(at)
+            for g, state in self._drawn:
+                g.set_state(state)
+            b = self._bring(self.b, at)
+            own, limit = 1.0, tol
+            if tol > 0:
+                own = float(torch.linalg.vector_norm(b))
+            if own > 0 and tol > 0:
+                limit = tol * share * size / own
+            x = run(self.normal, b, self.priors, self._bring(x0, at), limit)
+            into.narrow(0, at, self.size).copy_(x)
+        return out
