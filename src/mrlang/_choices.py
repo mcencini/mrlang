@@ -75,14 +75,14 @@ class Machine:
 #: Raw speeds by name, for a start without measuring (``measured`` on each).
 MACHINES: dict[str, Machine] = {
     "NVIDIA A40": Machine(
-        memory=4.24e11,
-        cache=2e12,
+        memory=5.53e11,
+        cache=6.1e11,
         holds=6 * 2**20,
-        library=1e13,
-        apart=4.21e10,
+        library=3.0e11,
+        apart=2.22e11,
         lines=4.49e11,
-        launch=7e-06,
-        crossing=2.4e10,
+        launch=6.3e-06,
+        crossing=2.449e10,
     ),
     "Intel(R) Xeon(R) Processor @ 2.30GHz": Machine(
         memory=2.74e10,
@@ -100,14 +100,15 @@ MACHINES: dict[str, Machine] = {
 #: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
-        "memory": 1.06,
-        "cache": 1.45,
-        "library": 1.04,
-        "apart": 0.818,
-        "lines": 0.882,
-        "launch": 1.07,
-        "products": 25.0,
-        "fast": 2.0,
+        "memory": 0.876,
+        "cache": 2.32,
+        "library": 4.4,
+        "apart": 0.153,
+        "lines": 0.942,
+        "launch": 0.453,
+        "products": 138.0,
+        "fast": 13.6,
+        "crossing": 0.988,
     },
     "cpu": {
         "memory": 1.04,
