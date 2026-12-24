@@ -122,6 +122,17 @@ def card_hint(kind: str) -> str:
     return "; mrlang's CUDA libraries are built for Linux x86-64 only"
 
 
+@ctypes.CFUNCTYPE(None)
+def _GIVE_BACK() -> None:  # noqa: N802
+    """What the runtime calls when the driver has no memory left: blocks that
+    PyTorch keeps idle, which the planner counts as free, go back to it, and
+    so do the line kernels' volumes (none of which run at that moment)."""
+    import torch
+
+    torch.cuda.empty_cache()
+    _release_volumes()
+
+
 def runtime(kind: str) -> ctypes.CDLL:
     if kind not in _RUNTIMES:
         if kind not in ("cpu", "cuda"):
@@ -145,6 +156,7 @@ def runtime(kind: str) -> ctypes.CDLL:
             lib.mrlang_cuda_fft_held_bytes.restype = ctypes.c_uint64
             for fn in ("launch_count", "allocation_count", "cached_bytes"):
                 getattr(lib, f"mrlang_cuda_{fn}").restype = ctypes.c_uint64
+            lib.mrlang_cuda_on_shortage(_GIVE_BACK)
         _RUNTIMES[kind] = lib
     return _RUNTIMES[kind]
 
@@ -747,12 +759,7 @@ def lines_marked(stream=None) -> bool:
     return any([lib.mrlang_lines_marked_wait(handle) for lib in line_libraries()])
 
 
-def release_scratch(device=None) -> int:
-    """Hand back the card memory kept between calls: the line kernels' two
-    volumes of the largest size they ran at, the cuFFT plans' work areas and
-    the generated kernels' temporaries.  All of it is taken again when next
-    needed.  Answers the bytes freed.  The planner calls this before it calls
-    memory short."""
+def _release_volumes(device=None) -> int:
     import torch
 
     freed = 0
@@ -763,6 +770,18 @@ def release_scratch(device=None) -> int:
                 torch.cuda.synchronize()
                 lib.mrlang_lines_release()
             freed += held
+    return freed
+
+
+def release_scratch(device=None) -> int:
+    """Hand back the card memory kept between calls: the line kernels' two
+    volumes of the largest size they ran at, the cuFFT plans' work areas and
+    the generated kernels' temporaries.  All of it is taken again when next
+    needed.  Answers the bytes freed.  The planner calls this before it calls
+    memory short."""
+    import torch
+
+    freed = _release_volumes(device)
     lib = _RUNTIMES.get("cuda")
     if lib is not None:
 
@@ -876,6 +895,14 @@ def _line_kernel(text: str, plain):
             if _ENDS_ASKED is not None:
                 lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
             code = fused(*args)
+            if code == 2:
+                # No room for the scratch volumes, and nothing written yet:
+                # again with what is held idle given back (``_GIVE_BACK``).
+                release_scratch()
+                torch.cuda.empty_cache()
+                if _ENDS_ASKED is not None:
+                    lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
+                code = fused(*args)
             if code not in (1, 4):
                 break
             lib.mrlang_lines_forget()

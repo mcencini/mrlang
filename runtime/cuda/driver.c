@@ -148,9 +148,30 @@ void mrlang_cuda_synchronize(void) {
     cu_CtxSynchronize();
 }
 
+/* Called when the card is short of memory, for whoever else holds some idle
+ * (PyTorch's allocator) to hand it back.  Without a lock held. */
+static void (*on_shortage)(void);
+void mrlang_cuda_on_shortage(void (*give_back)(void)) { on_shortage = give_back; }
+
+void mrlang_cuda_release_cache(void);
+
+/* Memory from the driver.  What is idle in our own cache or in PyTorch's was
+ * counted as free by whoever planned this, so both go back to the driver
+ * before the card is called full.  No lock may be held: the host's part runs
+ * Python. */
+static CUresult device_memory(CUdeviceptr *ptr, uint64_t size) {
+  CUresult rc = cu_MemAlloc(ptr, size);
+  if (!rc)
+    return rc;
+  mrlang_cuda_release_cache();
+  if (on_shortage)
+    on_shortage();
+  return cu_MemAlloc(ptr, size);
+}
+
 CUdeviceptr mrlang_cuda_take(uint64_t size) {
   CUdeviceptr ptr = 0;
-  return cu_MemAlloc && cu_MemAlloc(&ptr, size) == 0 ? ptr : 0;
+  return cu_MemAlloc && device_memory(&ptr, size) == 0 ? ptr : 0;
 }
 
 void mrlang_cuda_give(CUdeviceptr ptr) {
@@ -204,33 +225,32 @@ void *mgpuMemAlloc(uint64_t size, void *stream, int host_shared) {
   if (size == 0)
     size = 1;
   CUdeviceptr ptr = 0;
-  int slot = -1;
   pthread_mutex_lock(&lock);
-  for (int i = 0; i < MAX_BLOCKS; i++) {
+  for (int i = 0; i < MAX_BLOCKS; i++)
     if (blocks[i].ptr && !blocks[i].in_use && blocks[i].ctx == ctx &&
         blocks[i].size == size) {
       blocks[i].in_use = 1;
       ptr = blocks[i].ptr;
       break;
     }
-    if (!blocks[i].ptr && slot < 0)
-      slot = i;
+  pthread_mutex_unlock(&lock);
+  if (ptr)
+    return (void *)(uintptr_t)ptr;
+  CUresult rc = device_memory(&ptr, size);
+  if (rc) {
+    mrlang_cuda_set_error("device memory for a temporary (cuMemAlloc)", rc);
+    return NULL;
   }
-  if (!ptr) {
-    CUresult rc = cu_MemAlloc(&ptr, size);
-    if (rc) {
-      mrlang_cuda_set_error("device memory for a temporary (cuMemAlloc)", rc);
-      ptr = 0;
-    } else {
-      device_allocations++;
-      if (slot >= 0) {
-        blocks[slot].ctx = ctx;
-        blocks[slot].ptr = ptr;
-        blocks[slot].size = size;
-        blocks[slot].in_use = 1;
-      }
+  pthread_mutex_lock(&lock);
+  device_allocations++;
+  for (int i = 0; i < MAX_BLOCKS; i++)
+    if (!blocks[i].ptr) {
+      blocks[i].ctx = ctx;
+      blocks[i].ptr = ptr;
+      blocks[i].size = size;
+      blocks[i].in_use = 1;
+      break;
     }
-  }
   pthread_mutex_unlock(&lock);
   return (void *)(uintptr_t)ptr;
 }
