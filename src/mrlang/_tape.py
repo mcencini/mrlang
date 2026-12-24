@@ -909,7 +909,7 @@ def transpose(plan: Plan, needs, given, spent=(), fresh=False):
             to.setdefault(v, []).extend(terms)
 
     # Results of ``Strained`` or ``Gradient``, many images each, that are not formed:
-    # the operator and what goes in, the image or the field.  A sum of them is one such result.
+    # the operator and what goes in, the image or the field.  A sum is one such result.
     lifts: dict[int, tuple] = {}
     joined: dict = {}
 
