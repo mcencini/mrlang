@@ -81,6 +81,13 @@ on Windows by `modules-windows`, and for
 macOS by the cross build. The Linux and Windows jobs compile the sources the
 `kernels` job wrote.
 
+`rewrite_cpu.so` (tools/build_rewriter.py) holds the compiler's rules for
+products: MLIR's rewriter without code generation, one library for all
+instruction levels, 3.1 MB. It is linked from conda-forge's static MLIR 18 with
+conda-forge's compiler and sysroot, needs glibc 2.17 and nothing else, and
+exports one function. `rewriter-linux` builds it, `rewriter-macos` with Apple's compiler and
+`rewriter-windows` with Visual Studio's, each from the same packages.
+
 ## How cross-building works
 
 `mrlang-opt` produces LLVM IR that does not depend on the platform; `clang-18`

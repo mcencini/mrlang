@@ -175,7 +175,8 @@ def _cg(
 ) -> torch.Tensor:
     device = b.device if device is None else _stream._device(torch.device(device))
     if precond is None:
-        parts = _places.plan(normal, [], b, device, iters, 4)
+        at = _where(b) if device == b.device else device
+        parts = _places.plan(normal, [], b, at, iters, 4)
         if parts is not None:
 
             def part(N, b, _, x0, tol):
@@ -717,7 +718,8 @@ def admm(
     )
     if not (recording or balance.wanted or precond or monitor):
         times = iters * _inner(cg_iters, None)
-        parts = _places.plan(normal, priors, b, device, times, 4 + 2 * len(priors))
+        at = _where(b) if device == b.device else device
+        parts = _places.plan(normal, priors, b, at, times, 4 + 2 * len(priors))
         if parts is not None:
             how = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
             how |= dict(alpha=alpha, hogwild=hogwild)

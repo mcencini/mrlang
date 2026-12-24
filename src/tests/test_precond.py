@@ -7,7 +7,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _solvers
+from mrlang import _lattice, _precond, _solvers
 
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 
@@ -144,6 +144,18 @@ def test_cg_stops_at_the_tolerance_of_the_residual(device):
     for tol in (1e-2, 1e-4):
         x = mr.cg(A.N, b, lam=lam, iters=500, tol=tol, check=1, precond=M)
         assert 0.02 * tol < rel(A.N(x) + lam * x, b) < 1.5 * tol
+
+
+def test_weights_that_are_set_later_are_not_read_as_a_pattern():
+    """Before the first ``set`` they are what the memory held, which may be regular."""
+    W, F = torch.zeros(16, 16), mr.FFT((16, 16), axes=(0, 1), centred=True)
+    W[::2] = 1.0
+    D = mr.Diagonal(W, F.ishape)
+    assert _lattice._pattern(D) is not None
+    A, b, top = problem("radial", "cpu")
+    used = _precond.bind(mr.Circulant(A), (), b)
+    seen = [f for f in used.op._factors() if isinstance(f, mr.Diagonal)]
+    assert seen and all(_lattice._pattern(f) is None for f in seen)
 
 
 @pytest.mark.parametrize("name", ["radial", "basis"])

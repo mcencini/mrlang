@@ -1,10 +1,12 @@
 """A solve for a few places along the readout after the other
 (mrlang/_places.py): the answer of the whole volume at once."""
 
+import copy
+
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _places
+from mrlang import _coils, _linop, _places
 
 P = mr.priors
 
@@ -136,3 +138,59 @@ def test_a_gradient_through_the_parts(both):
         return y.grad
 
     _close(*both(run, 4), 1e-4)
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_a_mask_alike_along_the_readout_is_not_written_out(monkeypatch, rank):
+    E, b, *_ = _problem(rank)
+    g = torch.Generator().manual_seed(5)
+    maps = torch.randn(3, *b.shape[-3:], dtype=torch.complex64, generator=g)
+    mask = (torch.rand(*((5,) if rank else ()), 1, 16, 20, generator=g) < 0.5).float()
+    basis = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T if rank else None
+
+    def encoding(full):
+        given = mask.expand(*mask.shape[:-3], *b.shape[-3:]).contiguous()
+        return mr.Sense(maps, mask=given if full else mask, basis=basis)
+
+    shapes, whole = [], _linop.Spread.whole
+
+    def seen(self):
+        shapes.append(self.shape)
+        return whole(self)
+
+    monkeypatch.setattr(_linop.Spread, "whole", seen)
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    E = encoding(False)
+    x = mr.cg(E.N, b, lam=0.1, iters=9)
+    assert not shapes
+    _close(mr.cg(encoding(True).N, b, lam=0.1, iters=9), x, 1e-6)
+    assert not shapes
+    # A kernel for the whole volume reads all of it, written out once.
+    y = E.N(b)
+    assert len(shapes) == (rank > 0)  # else it is a plane for the kernel too
+    _close(encoding(True).N(b), y, 1e-6)
+    assert E.N(b).equal(y) and len(shapes) == (rank > 0)
+    _close(copy.deepcopy(E)(b), encoding(True)(b), 1e-6)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("wide", [False, True])
+def test_maps_kept_as_kernels(monkeypatch, axis, rank, wide):
+    """Those of the places at hand are made from the kernels."""
+    E, b, *_ = _problem(rank, axis)
+    shape, g = b.shape[-3:], torch.Generator().manual_seed(7)
+    kernels = torch.randn(3, 5, 6, 7, dtype=torch.complex64, generator=g)
+    scale = torch.rand(shape, generator=g) if wide else None
+    over = 2.0 if wide else 1.0
+    C = mr.CoilKernels(kernels, shape, oversampling=over, scale=scale)
+    full = _coils.kernels_to_maps(kernels, shape, None, over, scale)
+    given = {"image_shape": b.shape}
+    given["mask"] = _linop.as_given(E._factors()[0])[(0,) * (not rank)]
+    if rank:
+        given["basis"] = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T
+        given["mask"] = _linop.as_given(E._factors()[0])
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    monkeypatch.setattr(_coils._Bank, "make", None)  # the whole bank never exists
+    x = mr.cg(mr.Sense(C, **given).N, b, lam=0.1, iters=8)
+    _close(mr.cg(mr.Sense(full, **given).N, b, lam=0.1, iters=8), x, 2e-6)

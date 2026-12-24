@@ -53,7 +53,8 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
         # transform is taken in its even spelling (the lengths the kernels
         # transform are even); one without is the same for either parity.
         # Every kernel goes under the even form's symbol.
-        if not even or text in seen or "mri.fft" not in text or only not in text:
+        lines = "mri.fft" in text or "mri.fold" in text
+        if not even or text in seen or not lines or only not in text:
             continue
         seen.add(text)
         name = symbol(text, True)
@@ -308,6 +309,8 @@ def main() -> None:
         if not units:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
+        if not args.dx:  # its passes are of our own transform
+            units.append(lines / "fold.cu")
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-I", str(lines)]
         if args.dx:
@@ -350,7 +353,8 @@ def main() -> None:
         subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
         os.replace(tmp, dst)
         size = dst.stat().st_size / 2**20
-        print(f"{dst.name}: {len(units) - 1} kernels, {size:.1f} MiB")
+        shared = 1 if args.dx else 2  # support.cu, fold.cu
+        print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
 
 
 if __name__ == "__main__":

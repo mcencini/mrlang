@@ -165,7 +165,9 @@ is a constraint on the image, and there are three ways to give it.
 - **In the encoding.** `mr.Sense(..., phase=p)`, or any encoding `@ mr.RealImage(p)`,
   has a real image as its unknown, and `p` as the known phase. Every solver and prior
   works on it. In a whole solve the phase goes into the solver's copy of the maps
-  (`_layout.py`), so a CG step at the EPI sizes costs 7 to 11 % more than without it.
+  (`_layout.py`).
+  A CG step at the EPI sizes costs 7 to 11 % more than without it on four cores, and
+  3 % more on an A40.
 - **As projections.** `mr.pocs(A.N, b, projections)` goes round the projections and
   the data, as BART's `pocs` does. `P @ P.H` with `P = mr.RealImage(p)` is the
   projection for a known phase, and a prior is one through its proximal step.
