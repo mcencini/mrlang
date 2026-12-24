@@ -19,14 +19,17 @@ EXPORTS
     PyLong_AsLong
     PyLong_AsLongLong
     PyLong_AsVoidPtr
+    PyLong_FromLong
     PyModule_AddObject
     PyModule_Create2
     PyObject_Call
     PyObject_CallMethodObjArgs
     PyObject_CallNoArgs
     PyObject_GetAttr
+    PyObject_GetItem
     PyObject_IsTrue
     PyObject_RichCompareBool
+    PyObject_SetItem
     PyTuple_GetItem
     PyTuple_Pack
     PyTuple_Size

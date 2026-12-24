@@ -596,6 +596,18 @@ def catalog() -> list[mr.LinearOperator]:
             for storage in (None, torch.bfloat16):
                 C = mr.Coils(c(2, 1, *small), (2, *small), storage=storage)
                 ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
+                if ndim == 2:
+                    # Every slice of a stack: the slices in front, each with maps
+                    # of its own (mrlang._layout).
+                    m = c(2, 2, 1, *small)
+                    m = m if storage is None else torch.view_as_real(m).to(storage)
+                    C = _layout._Placed(m, (2, 2, *small), storage is not None)
+                    full = (2, 2, 2, *big)
+                    Zs = Pad((2, 2, 2, *small), full, corner=True)
+                    Fs = mr.FFT(full, axes=(3, 4), centred=False)
+                    Ks = mr.Mix(T, full, axis=2, storage=kept, packed=True)
+                    ops.append(C.H @ Zs.H @ Fs.H @ Ks @ Fs @ Zs @ C)
+                    full = (2, 2, *big)
             # Maps with a value for every coefficient, which is also what a
             # slab of one coil is (Coils shares its maps only when no other
             # size is one).

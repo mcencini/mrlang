@@ -198,6 +198,11 @@ def cg(A, b, precond=False):
     return mr.cg(A.N, b, lam=0.1, iters=5, **with_one)
 
 
+def unrolled(A, b, block, prior):
+    net = mr.Unrolled(block(prior), 3)
+    return net(A.N, b) + net(A.N, b)  # the second with the plans of the first
+
+
 SOLVES = {
     "cg": cg,
     "preconditioned cg": lambda A, b: cg(A, b, True),
@@ -212,6 +217,13 @@ SOLVES = {
         if b.dim() > 2
         else b
     ),
+    "admm as layers": lambda A, b: unrolled(
+        A, b, mr.ADMMBlock, mr.priors.TotalVariation((-2, -1), 0.01)
+    ),
+    "admm as layers, a field": lambda A, b: unrolled(
+        A, b, mr.ADMMBlock, mr.priors.TotalGeneralizedVariation((-2, -1), 0.01)
+    ),
+    "ist as layers": lambda A, b: unrolled(A, b, mr.ISTBlock, mr.priors.L1(0.01)),
     "largest eigenvalue": lambda A, b: b * mr.max_eig(A.N, b, iters=3),
 }
 

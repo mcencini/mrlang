@@ -117,6 +117,7 @@ _DERIVED = (
     "_written",
     "_pair",
     "_make_normal",
+    "_apart",
     "_with_kernels",
 )
 
@@ -1188,27 +1189,11 @@ class _Compose(LinearOperator):
         a sampling pattern) the frames never appear: mask and basis collapse
         into one matrix per k-space sample, ``W = B^H |mask|^2 B``, computed
         once, and ``A^H A = rest^H W rest`` works on coefficients only."""
-        from ._algebra import _unscaled, scaled
         from ._rewrite import rewritten
 
         # ``self.H`` is ``self`` for a normal operator, factor by factor.
         found = rewritten([*self.H._factors(), *self._factors()], normal=True)
-        if found is not None:
-            out = _simplest(_kernels_taken_in(found), simple=True)
-            return remember(out, "product", [bare(self.H), bare(self)])
-        kernel = _subspace_kernel(self.factors)
-        number, rest = _unscaled(self)
-        if rest is not self:
-            out = scaled(abs(number) ** 2, rest.N)
-        elif kernel is None:
-            out = self._squared()
-        else:
-            rest = (
-                self.factors[2]
-                if len(self.factors) == 3
-                else _Compose(self.factors[2:])
-            )
-            out = _Compose([rest.H, kernel, rest])
+        out = _simplest(_kernels_taken_in(found), simple=True)
         return remember(out, "product", [bare(self.H), bare(self)])
 
     def _even(self) -> bool:
@@ -1302,50 +1287,45 @@ def _simplest(factors: list[LinearOperator], simple: bool = False) -> LinearOper
     """The product as an operator, which is the factor itself when only one
     is left, or zero when one is."""
     from ._algebra import Zero
+    from ._rewrite import into_units
 
     out = _Compose(factors, simple)
     for f in out.factors:
         if isinstance(f, Zero):
             return Zero(out.oshape, out.ishape)
-    # Coil maps on both sides of a sum over frequency sets (the NUFFT's
-    # Toeplitz form) go into every term, so that each set is one fused kernel
-    # from image to image and no bank of coil images is kept between them:
-    # bartorch's fused set (fused_coset, src/csrc/substitute/nufft_finufft.c).
-    fs = out.factors
-    for i in range(1, len(fs) - 1):
-        if (
-            getattr(fs[i], "_sets", False)
-            and _fans_out(fs[i + 1])
-            and adjoint_pair(fs[i - 1], fs[i + 1])
-        ):
-            from ._algebra import total
-
-            if hasattr(fs[i], "_around"):  # streamed: one operator, not a sum
-                inner = fs[i]._around(fs[i - 1], fs[i + 1])
-                if inner is None:  # it does not take these maps inside
-                    continue
-                _keep_costs(inner, fs[i])
-                return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
-            inner = total([(a, fs[i - 1] @ t @ fs[i + 1]) for a, t in fs[i].terms])
-            inner._sets = True
+    # What stands on both sides of a sum over units (the NUFFT's Toeplitz form)
+    # goes into every term where the rules say so: IntoUnits in NormalRules.cpp.
+    fs, closed = out.factors, ()
+    while any(getattr(f, "_sets", False) for f in fs):
+        found = into_units(fs, closed)
+        if found is None:
+            break
+        i, sides = found
+        inner = _with_inside(fs[i], fs[i - sides : i], fs[i + 1 : i + 1 + sides])
+        if inner is not None:
             _keep_costs(inner, fs[i])
-            return _product([*fs[: i - 1], inner, *fs[i + 2 :]])
-        # A signal model's Jacobian and its adjoint around units that are
-        # line kernels go into every unit too: its first pass loads through
-        # the matrix and its last one stores through the adjoint.
-        if (
-            getattr(fs[i], "state", {}).get("matrix")
-            and fs[i].around is not None
-            and _through(fs[i - 1], fs[i + 1])
-        ):
-            reals = 1 < i < len(fs) - 2 and _real_parts(fs[i - 2], fs[i + 2])
-            left, right = fs[i - 1], fs[i + 1]
-            if reals:
-                left, right = fs[i - 2] @ left, right @ fs[i + 2]
-            inner = fs[i]._around(left, right)
-            _keep_costs(inner, fs[i])
-            return _product([*fs[: i - 1 - reals], inner, *fs[i + 2 + reals :]])
+            return _product([*fs[: i - sides], inner, *fs[i + 1 + sides :]])
+        closed = (*closed, fs[i])  # it does not take these maps
     return out.factors[0] if len(out.factors) == 1 else out
+
+
+def _with_inside(units, left: list, right: list) -> LinearOperator | None:
+    """A sum over units with factors of both sides in every term; None where
+    its kernels do not take them."""
+    from ._algebra import total
+
+    if hasattr(units, "_around"):  # streamed: one operator, not a sum
+        # Nearest first: maps, then what a unit takes once they are inside.
+        while units is not None and left:
+            near = 2 if len(left) > 1 and isinstance(right[1], RealPart) else 1
+            a, b = left[-near:], right[:near]
+            units = units._around(_product(a), _product(b))
+            left, right = left[:-near], right[near:]
+        return units
+    a, b = _product(left), _product(right)
+    inner = total([(c, a @ t @ b) for c, t in units.terms])
+    inner._sets = True
+    return inner
 
 
 def _real_parts(left: LinearOperator, right: LinearOperator) -> bool:
@@ -1379,13 +1359,6 @@ def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:
             pass
 
 
-def _inverts(a: LinearOperator, b: LinearOperator) -> bool:
-    """Whether ``a @ b`` is known to be the identity: a unitary transform next
-    to its adjoint, or a rearrangement and its reverse."""
-    this, other = a._unitary(), b._unitary()
-    return bool(this and other and this[3] and this[1] == other[0])
-
-
 def _fans_out(op: LinearOperator) -> bool:
     return isinstance(op, Multiply) and len(op.ishape) < len(op.oshape)
 
@@ -1415,9 +1388,8 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
     unless it meets its conjugate: a Jacobian for real parameters does not
     commute with it.)
 
-    The compiler's rules, where their library is (``_rewrite``); below, the same
-    in Python for platforms whose wheel does not have it yet."""
-    from ._algebra import Identity, _plain, _Scale
+    The compiler's rules: ``NormalRules.cpp``."""
+    from ._algebra import Identity, _Scale
     from ._rewrite import rewritten
 
     left = [f for f in flat if not isinstance(f, Identity)]
@@ -1425,39 +1397,12 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
         return [Identity(flat[-1].ishape)]
     if len(left) == 1 and not isinstance(left[0], _Scale):
         return left
-    found = rewritten(left)
-    if found is not None:
-        return _kernels_taken_in(found)
-
-    number: float | complex = 1.0
-    kept: list[LinearOperator] = []
-    for f in flat:
-        if isinstance(f, Identity):
-            continue
-        if isinstance(f, _Scale):
-            value = f.value
-            if kept and isinstance(kept[-1], _Scale):
-                value = _plain(value * kept.pop().value)
-            if isinstance(value, float):
-                number *= value
-            else:
-                kept.append(_Scale(value, f.ishape))
-        elif kept and _inverts(kept[-1], f):
-            kept.pop()
-        elif kept and _fans_out(f) and adjoint_pair(kept[-1], f):
-            kept[-1] = _coil_energy(f)
-        else:
-            kept.append(f)
-    if kept and isinstance(kept[0], _Scale):
-        number = _plain(number * kept.pop(0).value)
-    if number != 1:
-        kept.insert(0, _Scale(number, flat[0].oshape))
-    return _kernels_taken_in(kept) or [Identity(flat[-1].ishape)]
+    return _kernels_taken_in(rewritten(left))
 
 
 def _kernels_taken_in(factors: list[LinearOperator]) -> list[LinearOperator]:
     """The product with every GRAPPA that can go into the coil maps in them.  In
-    Python, with or without the compiler's rules: whether it can is a fact about
+    Python and not among the compiler's rules: whether it can is a fact about
     the kernels and the maps."""
     if not any(hasattr(f, "_merged") for f in factors):
         return factors
@@ -1494,21 +1439,6 @@ def _kernels_at_the_end(kept: list[LinearOperator]) -> bool:
             kept[-width:] = [f.H for f in reversed(made)] if turned else made
             return True
     return False
-
-
-def _subspace_kernel(factors: list[LinearOperator]) -> Mix | None:
-    """``_gram`` of the factors applied last, when those are a diagonal mask
-    over (frames, samples) and a basis along the frame axis; None otherwise."""
-    if len(factors) < 3:
-        return None
-    mask, basis = factors[0], factors[1]
-    if not (isinstance(mask, Multiply) and isinstance(basis, Mix)) or mask.pairs:
-        return None
-    if mask.ishape != mask.oshape or as_given(basis).dim() != 2:
-        return None
-    if as_given(mask).dim() > len(basis.oshape) - basis.axis:
-        return None  # it varies along the axes before the frames
-    return _gram(mask, basis)
 
 
 def _gram(mask: Multiply, basis: Mix) -> Mix:

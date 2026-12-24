@@ -13,8 +13,7 @@ do, with the compiler and the old glibc from the same place:
 (linux-aarch64 in place of linux-64 on ARM.)  On macOS and Windows without the
 compiler and the sysroot: Apple's and Visual Studio's are taken.
 
-One library serves all instruction levels.  Without it Python has the same rules
-(src/mrlang/_linop.py).
+One library serves all instruction levels.
 """
 
 from __future__ import annotations
