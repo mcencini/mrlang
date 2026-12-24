@@ -131,6 +131,7 @@ struct Tune {
 	unsigned upto;	/* timing only: the kernel stops after this pass (0: all) */
 	unsigned slabs;	/* of the first axis, for the passes along the inner ones (0: the default) */
 	unsigned keep;	/* the output is added to, not cleared and written */
+	unsigned heard;	/* a kernel that can do so has asked for `keep` */
 };
 
 Tune& tune(void);
@@ -144,7 +145,11 @@ inline bool until(unsigned k) { return (0 != tune().upto) && (tune().upto < k); 
 inline unsigned slabs(void) { return (0 != tune().slabs) ? tune().slabs : 4; }
 
 /* Whether a kernel adds its answer to what the output holds. */
-inline bool keeps(void) { return 0 != tune().keep; }
+inline bool keeps(void)
+{
+	tune().heard = 1;
+	return 0 != tune().keep;
+}
 
 /* What a solver has the next kernel do as it writes its answer for the last
  * time: q = answer + lam p and the parts of <p, q>, conjugate gradients'
@@ -1857,7 +1862,7 @@ inline void after_middle(cudaStream_t) {}
 
 inline Tune& tune(void)
 {
-	static Tune t = { 1, 0, 0, 0, 0, 0, 0 };
+	static thread_local Tune t = { 1, 0, 0, 0, 0, 0, 0, 0 };
 	return t;
 }
 
