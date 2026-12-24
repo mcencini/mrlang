@@ -69,12 +69,20 @@ inline float widen(__nv_bfloat16 w)
 }
 #endif
 
-/* A complex weight kept as a pair of bfloat16, the i-th. */
+/* A complex weight kept as a pair of bfloat16, the i-th.  On a card the pair
+ * is one 32-bit word: a bfloat16 is the upper half of a float. */
 MRLANG_DEVICE cplx pair_of(const __nv_bfloat16* w, size_t i)
 {
 	cplx v;
+#ifdef __CUDA_ARCH__
+	const unsigned both = reinterpret_cast<const unsigned*>(w)[i];
+
+	v.x = __uint_as_float(both << 16);
+	v.y = __uint_as_float(both & 0xffff0000u);
+#else
 	v.x = widen(w[2 * i]);
 	v.y = widen(w[2 * i + 1]);
+#endif
 	return v;
 }
 
@@ -256,6 +264,18 @@ inline unsigned row_tile_for(unsigned P, unsigned asked)
 {
 	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : row_tile_of(P);
 }
+
+/* What the blocks of a pass hold: threads, and lines side by side. */
+struct Blocks {
+
+	unsigned threads;
+	unsigned lines;
+};
+
+/* The kinds of pass whose blocks are chosen: along an outer axis, along the
+ * innermost, and along the innermost with a matrix across coefficients, a
+ * block to a row (its lines are the coefficients: only threads to choose). */
+enum { PASS_STRIDED = 0, PASS_INNER = 1, PASS_MIXED = 2 };
 
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
  * nx; a line's elements are S apart and a block's row (by) is O from the
@@ -595,6 +615,49 @@ MRLANG_DEVICE void whole_block(size_t n, Length l, unsigned centred, const cplx*
 		op.store(j, tile[(size_t)j * Q]);
 }
 
+/* The matrix at a thread's share of the frequencies of a tile, `count`
+ * coefficients side by side.  R is their number where it is known (0 where
+ * not): the choice is made once, outside the loop, so that the values at a
+ * frequency are in registers.  With the count read at run time inside it
+ * they are an array indexed by a variable, which a card keeps in its
+ * memory (268 loads and stores of it in the compiled pass). */
+template <unsigned R, class Op>
+MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, unsigned Q, unsigned many, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
+{
+	const unsigned count = (0 != R) ? R : many;
+
+	for (unsigned f = tid; f < l.P; f += nthreads) {
+
+		cplx* at = tile + (size_t)spot_of(l, f, centred) * Q;
+		cplx v[(0 != R) ? R : MRLANG_LINES_MOST];
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < count; c++)
+			v[c] = at[c];
+
+		op.template mixed<R>(g0 + f, v);
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < count; c++)
+			at[c] = v[c];
+	}
+}
+
+template <class Op>
+MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, unsigned Q, unsigned count, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
+{
+	switch (count) {
+	case 2: middle_tile<2>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
+	case 3: middle_tile<3>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
+	case 4: middle_tile<4>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
+	case 5: middle_tile<5>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
+	case 6: middle_tile<6>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
+	case 7: middle_tile<7>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
+	case 8: middle_tile<8>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
+	default: middle_tile<0>(op, tile, Q, count, l, g0, centred, tid, nthreads);
+	}
+}
+
 /* The innermost pass with a matrix across `count` coefficients, `apart`
  * from one another: a block holds the coefficients' lines of one row side
  * by side, transforms them, applies `op.mix(g, v)` to the `count` values at
@@ -619,22 +682,7 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	MRLANG_SYNC();
 	forward(tile, Q, T, l, smem, filled, tid, nthreads);
 
-	const size_t g0 = natural(outer, row) * P;
-
-	for (unsigned f = tid; f < P; f += nthreads) {
-
-		const unsigned e = spot_of(l, f, outer.centred);
-
-		cplx v[MRLANG_LINES_MOST];
-
-		for (unsigned c = 0; c < T; c++)
-			v[c] = tile[(size_t)e * Q + c];
-
-		op.mix(g0 + f, v);
-
-		for (unsigned c = 0; c < T; c++)
-			tile[(size_t)e * Q + c] = v[c];
-	}
+	middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
 
 	MRLANG_SYNC();
 	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
@@ -702,6 +750,83 @@ __global__ void each_kernel(size_t count, Op op)
 
 /* No transform: every place loaded and stored, as a transform along one
  * axis has its line brought in and taken out. */
+#ifndef MRLANG_LINES_DX
+
+/* Processors of the current card (support.cu). */
+unsigned processors(void);
+
+/* Lines to a block for `lines` of them in a launch.  Of a small image a wide
+ * tile makes fewer blocks than the card runs at once, two to a processor, and
+ * the pass is done no sooner than one of them: it is narrowed, to four, until
+ * there are five for every two processors.  A40 (84 of them), 64 coils, rank
+ * 4, 2-D, ns a point with 16, 8 and 4 lines: 256^2 0.89, 0.59, 0.47; 320^2
+ * 0.66, 0.48, 0.41; 384^2 -, 0.40, 0.36; from 448^2 on four gain nothing
+ * (bench/line_lengths.py). */
+inline unsigned spread(unsigned T, size_t lines, unsigned asked)
+{
+	while ((0 == asked) && (T > 4) && (2 * lines < (size_t)5 * processors() * T))
+		T /= 2;
+
+	return T;
+}
+
+/* What was found best on this card for lines of length P in a launch of
+ * `lines` of them, or zeros for the rule (support.cu).  A launch nobody has
+ * asked about yet is noted, for the caller to try the ways there are
+ * (mrlang_lines_wants, src/mrlang/_choices.py). */
+Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines);
+
+/* The filling (log2 of the lines a processor has) from which on launches
+ * count as the same. */
+#define MRLANG_LINES_FULL 6
+
+/* While `on`, every launch is taken for this one (trial.cu). */
+void trial(unsigned kind, unsigned P, unsigned count, unsigned fill, bool on);
+
+/* The most threads a block of a kernel may have: a large one may take more
+ * registers than the threads of a full block have. */
+template <class Kernel>
+unsigned most_threads(Kernel kernel)
+{
+	cudaFuncAttributes can;
+
+	if (cudaSuccess != cudaFuncGetAttributes(&can, kernel)) {
+
+		cudaGetLastError();
+		return 256;
+	}
+
+	return (unsigned)can.maxThreadsPerBlock;
+}
+
+/* The blocks of a launch: what mrlang_lines_tune asks for, else what was
+ * found on this card, else the rule. */
+inline Blocks blocks_for(unsigned kind, unsigned P, unsigned count, size_t lines, unsigned most)
+{
+	const Tune& t = tune();
+	const unsigned asked = (PASS_STRIDED == kind) ? t.strided : t.inner;
+	const Blocks best = found(kind, P, count, lines);
+	Blocks b;
+
+	b.threads = (0 != t.threads) ? t.threads : ((0 != best.threads) ? best.threads : threads_for(P));
+
+	if (b.threads > most)
+		b.threads = most / 32 * 32;
+
+	if (PASS_MIXED == kind)
+		b.lines = count;
+	else if ((0 == asked) && (0 != best.lines))
+		b.lines = best.lines;
+	else if (PASS_INNER == kind)
+		b.lines = row_tile_for(P, asked);
+	else
+		b.lines = spread(tile_for(P, asked), lines, asked);
+
+	return b;
+}
+
+#endif
+
 template <class Op>
 bool pass_each(size_t count, Op op, cudaStream_t stream)
 {
@@ -722,14 +847,16 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsig
 #ifdef MRLANG_LINES_DX
 	return dx_row(rows, l, op, stream, fwd, centred);
 #else
-	const unsigned T = row_tile_for(l.P, tune().inner);
+	static const unsigned most = most_threads(row_kernel<Op>);
+	const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows, most);
+	const unsigned T = b.lines;
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
 		return false;
 
 	l.bare = tune().bare;
-	row_kernel<Op><<<(unsigned)((rows + T - 1) / T), threads_for(l.P), shared_of(l.P, T), stream>>>(rows, l, table, op, fwd ? 1 : 0, centred, T);
+	row_kernel<Op><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(rows, l, table, op, fwd ? 1 : 0, centred, T);
 	return true;
 #endif
 }
@@ -1186,32 +1313,12 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 
 #else /* mrlang's own transform */
 
-/* Lines to a block for `lines` of them in a launch.  Of a small image a wide
- * tile makes fewer blocks than the card runs at once, two to a processor, and
- * the pass is done no sooner than one of them: it is narrowed, to four, until
- * there are five for every two processors.  A40 (84 of them), 64 coils, rank
- * 4, 2-D, ns a point with 16, 8 and 4 lines: 256^2 0.89, 0.59, 0.47; 320^2
- * 0.66, 0.48, 0.41; 384^2 -, 0.40, 0.36; from 448^2 on four gain nothing
- * (bench/line_lengths.py). */
-inline unsigned spread(unsigned T, size_t lines, unsigned asked)
-{
-	static const int processors = [] {
-		int device = 0, n = 0;
-		if ((cudaSuccess != cudaGetDevice(&device)) || (cudaSuccess != cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device)))
-			return 0;
-		return n;
-	}();
-
-	while ((0 == asked) && (T > 4) && (2 * lines < (size_t)5 * processors * T))
-		T /= 2;
-
-	return T;
-}
-
 template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
 {
-	const unsigned T = spread(tile_for(l.P, tune().strided), m.nx * rows, tune().strided);
+	static const unsigned most = most_threads(strided_kernel<Op>);
+	const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, m.nx * rows, most);
+	const unsigned T = b.lines;
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
@@ -1220,21 +1327,23 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-	strided_kernel<Op><<<grid, threads_for(l.P), shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
+	strided_kernel<Op><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
 	return true;
 }
 
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	const unsigned T = row_tile_for(l.P, tune().inner);
+	static const unsigned most = most_threads(inner_kernel<Op>);
+	const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows, most);
+	const unsigned T = b.lines;
 	const cplx* table = twiddles(l.P);
 
 	if ((0 == T) || (nullptr == table))
 		return false;
 
 	l.bare = tune().bare;
-	inner_kernel<Op><<<(unsigned)((rows + T - 1) / T), threads_for(l.P), shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
+	inner_kernel<Op><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
 	return true;
 }
 
@@ -1246,8 +1355,10 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	if ((nullptr == table) || (count > MRLANG_LINES_MOST) || (shared_of(l.P, count) > MRLANG_LINES_SHARED))
 		return false;
 
+	static const unsigned most = most_threads(mixed_kernel<Op>);
+
 	l.bare = tune().bare;
-	mixed_kernel<Op><<<(unsigned)rows, threads_for(l.P), shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+	mixed_kernel<Op><<<(unsigned)rows, blocks_for(PASS_MIXED, l.P, count, rows * count, most).threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
 	return true;
 }
 

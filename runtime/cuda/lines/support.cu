@@ -18,6 +18,8 @@ struct Card {
 	size_t sizes[4] = {};
 	std::map<unsigned, cplx*> tables;
 	cudaEvent_t marked = nullptr;
+	unsigned processors = 0;
+	std::map<unsigned long long, Blocks> best;	/* by `launch_of`; zeros: the rule, for now or for good */
 };
 
 static std::map<int, Card> cards;
@@ -34,6 +36,73 @@ static Card& card(void)
 }
 
 cudaStream_t stream(void) { return current; }
+
+unsigned processors(void)
+{
+	Card& c = card();
+	int device = 0, n = 0;
+
+	if (0 != c.processors)
+		return c.processors;
+
+	if ((cudaSuccess != cudaGetDevice(&device)) || (cudaSuccess != cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device))) {
+
+		cudaGetLastError();
+		return 1;
+	}
+
+	return c.processors = (unsigned)n;
+}
+
+/* Launches alike: a kind of pass, a length, a number of coefficients, and
+ * the lines there are for each processor as a power of two.  From 64 on (four
+ * blocks of sixteen, MRLANG_LINES_FULL) there is work for all and they count
+ * as the same. */
+static unsigned long long launch_of(unsigned kind, unsigned P, unsigned count, unsigned fill)
+{
+	return ((unsigned long long)kind << 48) | ((unsigned long long)count << 40) | ((unsigned long long)fill << 32) | P;
+}
+
+/* Those nobody has asked about, the oldest first. */
+static std::vector<unsigned long long> wanted;
+
+/* The launch a trial is for, whatever its number of lines rounds to. */
+static unsigned long long trying = 0;
+static bool tries = false;
+
+void trial(unsigned kind, unsigned P, unsigned count, unsigned fill, bool on)
+{
+	trying = launch_of(kind, P, count, fill);
+	tries = on;
+}
+
+Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines)
+{
+	const Tune& t = tune();
+
+	if (tries)
+		return card().best[trying];
+
+	/* Set by hand, or passes that are not whole: nothing to learn. */
+	if ((0 != t.threads) || (0 != t.strided) || (0 != t.inner) || (0 != t.bare) || (0 != t.upto))
+		return Blocks{ 0, 0 };
+
+	const size_t each = lines / processors();
+	unsigned fill = 0;
+
+	while ((fill < MRLANG_LINES_FULL) && ((each >> (fill + 1)) > 0))
+		fill++;
+
+	const unsigned long long launch = launch_of(kind, P, count, fill);
+	Card& c = card();
+	const auto known = c.best.find(launch);
+
+	if (c.best.end() != known)
+		return known->second;
+
+	wanted.push_back(launch);
+	return c.best[launch] = Blocks{ 0, 0 };
+}
 
 static Tune tuned = { 0, 0, 0, 0, 0, 0, 0 };
 
@@ -78,7 +147,9 @@ void after_middle(cudaStream_t s)
 
 void* scratch(int slot, size_t bytes)
 {
-	auto& [held, sizes, tables, marked] = card();
+	Card& c = card();
+	auto& held = c.held;
+	auto& sizes = c.sizes;
 
 	if (sizes[slot] < bytes) {
 
@@ -147,6 +218,16 @@ const cplx* twiddles(unsigned P)
 extern "C" void mrlang_lines_ends(void* ends) { mrlang_lines::asked() = (mrlang_lines::Ends*)ends; }
 
 #ifdef __CUDACC__
+
+#ifdef MRLANG_LINES_DX
+
+/* The architectures these kernels are compiled for, as in "_86_89"
+ * (tools/build_lines.py). */
+#define MRLANG_WORD(x) #x
+#define MRLANG_TEXT(x) MRLANG_WORD(x)
+extern "C" const char* mrlang_lines_archs(void) { return MRLANG_TEXT(MRLANG_LINES_ARCHS); }
+
+#endif
 
 extern "C" void mrlang_lines_stream(void* s) { mrlang_lines::current = (cudaStream_t)s; }
 
@@ -236,6 +317,53 @@ extern "C" int mrlang_lines_tune(int what, int value)
 
 	*field[what] = (unsigned)value;
 	return was;
+}
+
+/* A launch that ran by the rule and could be tried other ways: its kind, the
+ * length, the coefficients and the filling, into `what`.  0: none. */
+extern "C" int mrlang_lines_wants(int* what)
+{
+	using mrlang_lines::wanted;
+
+	if (wanted.empty())
+		return 0;
+
+	const unsigned long long launch = wanted.front();
+
+	wanted.erase(wanted.begin());
+	what[0] = (int)(launch >> 48);
+	what[1] = (int)(launch & 0xffffffffull);
+	what[2] = (int)((launch >> 40) & 0xff);
+	what[3] = (int)((launch >> 32) & 0xff);
+	return 1;
+}
+
+/* From now on such launches on the current card have these blocks (threads 0,
+ * lines 0: the rule).  Returns 0, or 1 for blocks no card takes. */
+extern "C" int mrlang_lines_blocks(int kind, int P, int count, int fill, int threads, int lines)
+{
+	using namespace mrlang_lines;
+
+	if ((threads < 0) || (threads > 1024) || (0 != threads % 32) || (lines < 0) || (lines > 16) || (0 != (lines & (lines - 1))))
+		return 1;
+
+	if ((PASS_MIXED != kind) && (0 != lines) && (shared_of((unsigned)P, (unsigned)lines) > MRLANG_LINES_SHARED))
+		return 1;
+
+	card().best[launch_of((unsigned)kind, (unsigned)P, (unsigned)count, (unsigned)fill)] = Blocks{ (unsigned)threads, (unsigned)lines };
+	return 0;
+}
+
+/* Forget them all, and what was noted. */
+extern "C" void mrlang_lines_blocks_forget(void)
+{
+	for (auto& c : mrlang_lines::cards) {
+
+		c.second.best.clear();
+		c.second.processors = 0;
+	}
+
+	mrlang_lines::wanted.clear();
 }
 
 extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }
