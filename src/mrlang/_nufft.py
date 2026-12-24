@@ -217,10 +217,7 @@ def _folds(nufft, lengths, whole=None) -> int:
     if FOLDS is not None:
         return min(FOLDS, len(lengths))
     device = nufft.traj.device
-    s = _stream._SETTINGS.get()
-    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
-    if s.budget is not None:
-        budget = min(budget, s.budget)
+    budget = _stream.available(device)
     up = 2.0 * _psf_settings(nufft)[1]
     fine = 8 * math.prod(int(up * n) for n in lengths)
     for n, w in zip(nufft.spatial, whole or (), strict=False):
@@ -590,10 +587,7 @@ def _slots(slot: int, device: torch.device) -> int:
         return SLOTS
     from . import _stream
 
-    s = _stream._SETTINGS.get()
-    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
-    if s.budget is not None:
-        budget = min(budget, s.budget)
+    budget = _stream.available(device)
     return 2 if slot <= budget // 8 else 1
 
 
@@ -606,10 +600,7 @@ def _pairs_fit(pair: int, on_host: bool, device: torch.device) -> bool:
     the pairs in one slot)."""
     from . import _stream
 
-    s = _stream._SETTINGS.get()
-    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
-    if s.budget is not None:
-        budget = min(budget, s.budget)
+    budget = _stream.available(device)
     return pair * (_slots(pair, device) if on_host else 4) <= budget // 2
 
 
@@ -1226,10 +1217,7 @@ class NUFFT(LinearOperator):
                 # The function, and what one coil's passes hold in transit.
                 need = 4 * math.prod(grid)
                 need += 8 * grid[0] * self.spatial[2] * (self.spatial[1] + grid[1])
-                settings = _stream._SETTINGS.get()
-                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
-                if settings.budget is not None:
-                    budget = min(budget, settings.budget)
+                budget = _stream.available(device)
                 octet = need <= budget // 2
             if octet:
                 streamed = paired = False
@@ -1586,10 +1574,7 @@ class NUFFT(LinearOperator):
         from . import _stream
 
         coil = 2 * 8 * 2**ndim * math.prod(self.ishape[1:] or self.ishape)
-        settings = _stream._SETTINGS.get()
-        budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
-        if settings.budget is not None:
-            budget = min(budget, settings.budget)
+        budget = _stream.available(device)
         return coil > budget // 10
 
     def _units_for(self, device: torch.device) -> int:
@@ -1604,10 +1589,7 @@ class NUFFT(LinearOperator):
             return 0
         from . import _cost, _stream
 
-        s = _stream._SETTINGS.get()
-        budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
-        if s.budget is not None:
-            budget = min(budget, s.budget)
+        budget = _stream.available(device)
         ndim = len(self.spatial)
         rank = 1 if self.basis is None else self.basis.shape[0]
         real = self.basis is None or _basis_is_real(self.basis)
@@ -1995,10 +1977,7 @@ class NUFFT(LinearOperator):
         narrow = self._narrow(math.prod(2 * m for m in n))
         each = 2 if narrow == torch.bfloat16 else _cost.REAL if real else _cost.COMPLEX
         function = each * rank * (rank + 1) // 2 * math.prod(2 * m for m in n)
-        s = _stream._SETTINGS.get()
-        budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
-        if s.budget is not None:
-            budget = min(budget, s.budget)
+        budget = _stream.available(device)
 
         def fits(splits: int) -> bool:
             unit = 2 ** (3 - splits)
@@ -2295,10 +2274,7 @@ def share_the_card(transforms: list, device: torch.device) -> str | None:
     first = transforms[0]
     grid = 8 * math.prod(math.ceil(first.upsampling * n) for n in first.spatial)
     grid *= max(1, math.prod(first.batch))
-    settings = _stream._SETTINGS.get()
-    budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
-    if settings.budget is not None:
-        budget = min(budget, settings.budget)
+    budget = _stream.available(device)
     resident = 2 * grid * len(transforms) <= budget // 4
     group = {"resident": resident, "last": None}
     for t in transforms:

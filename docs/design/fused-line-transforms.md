@@ -131,8 +131,9 @@ does not serves them all (coil maps).
 | lengths other than 2^k, 3*2^k, or above 768 | plain kernel | plain kernel |
 
 Selection: a `{corner}` form (asked for with `toeplitz="lines"`) always takes
-its line kernel on a card; the others only with `MRLANG_LINES=1` until they
-are measured there.  The scratch volumes (two, of the largest size run) are
+its line kernel on a card; the others by the shape of the product
+(`_runtime._better_in_lines`, which has the A40's times and memory), or as
+`MRLANG_LINES=1` (every one) or `0` (none) says.  The scratch volumes (two, of the largest size run) are
 kept between calls and handed back by the planner before it calls memory
 short (`_runtime.release_scratch`); `counters("cuda")["line_bytes"]` shows
 them.
@@ -145,8 +146,8 @@ such weights (`Pointwise::along`): the first and last pass read them at the
 coordinate along their axis, so a set with its coil maps, ramps, function
 (or packed matrix) is one line kernel.  With these the library holds 107
 kernels (4.1 MiB).  On a card they are what would replace the set kernels
-for sizes and ranks the cuFFTDx pair and octet kernels do not cover; still
-opt-in (`MRLANG_LINES=1`) until measured there.
+for sizes and ranks the cuFFTDx pair and octet kernels do not cover; with a
+basis in 3-D they do by default, otherwise with `MRLANG_LINES=1`.
 
 ## One transformed axis, and a matrix kept at places
 
@@ -243,8 +244,8 @@ by side along the innermost axis), the pass along the innermost axis
 (`gather`). A centred transform is a sign by the parity of the place on
 either side of each axis's pass, applied where the tile is loaded and
 stored. 36 catalog forms, 16 host cases in 1-D, 2-D and 3-D, centred and
-not, at lengths with odd factors too. Opt-in on a card (`MRLANG_LINES=1`)
-like every line kernel at the image's own size; not yet taken: an axis of
+not, at lengths with odd factors too. Opt-in on a card (`MRLANG_LINES=1`):
+slower than cuFFT there with one image; not yet taken: an axis of
 items, a matrix (`Mix`), a zero-fill or crop beside the transform.
 
 ## Rules in place of a matched shape

@@ -298,7 +298,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | whole or in slabs; slab size | `_stream.WHOLE_UP_TO` 32 MiB, `SLAB_TARGET` 16 MiB |
 | doubled grid or frequency sets | `NUFFT._by_sets`: card and 1-D or 2-D and a tenth of the budget |
 | pairs, octet | function fits a quarter or half of the budget; fixed lengths |
-| line kernels or cuFFT kernels | `MRLANG_LINES=1`, off by default |
+| line kernels or cuFFT kernels | `_runtime._better_in_lines`: by the shape of the product; `MRLANG_LINES=1` or `0` by hand |
 | segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
 | items in one coil loop | `_ITEMS_TOGETHER`: 2-D only |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
@@ -594,6 +594,29 @@ Rules 4 and 5 on top of that (this machine varies by about 20 % between runs):
 | FISTA, wavelets, 128^3, rank 4, 8 coils | 310, 411 | 288, 412 | 313, 290 (default) |
 
 The last column leaves out 64 MiB of gathered maps that the four threads keep.
+
+### On a card: which way each encoding runs (A40, 2026-12-24, 26253bd)
+
+Normal operator, 8 coils unless said; ms and the whole card's peak in MiB.
+An 8 GB budget changes none of these by more than 1 % or 6 MiB.
+
+| encoding | cuFFT kernel | generated line kernel | default |
+|---|---|---|---|
+| Cartesian 192^3 | 20.2, 1052 | 23.8, 1046 | cuFFT |
+| Cartesian 64 x 256 x 384 | 17.7, 970 | 16.4, 964 | cuFFT |
+| 4 coefficients, 64 x 256 x 256 | 56.3, 1924 | 40.6, 1790 | lines |
+| after iGROG, 4 coefficients, 192^3 | 91.5, 2270 | 84.0, 2048 | lines |
+| wave, 192^3 | 267.9, 1376 | 67.2, 1370 | lines |
+| wave, 64 x 256 x 256 | 111.1, 946 | 34.1, 940 | lines |
+| wave with a basis, 64 x 192 x 192 | 213.1, 2106 | 90.8, 1884 | lines |
+| 6 segments, Cartesian 192^3, 4 coils | 61.2, 4510 | 59.3, 2020 | lines |
+| cine, 20 x 384^2 | 5.6, 436 (a kernel per frame) | 13.9, 468 | cuFFT |
+| stack of stars, 192^3 | 81.7, 1322 | 95.8, 1324 | cuFFT |
+
+The rule is `_runtime._better_in_lines`.  A signal model around a Toeplitz
+normal goes into its kernel only where its images do not fit an eighth of the
+budget (`_apply._model_apart`): 135 ms and 3074 MiB inside; outside 113 and
+3344 with the same transform, 77 and 3992 with cuFFTDx.
 
 ### Labels beyond Liberman and Poser
 

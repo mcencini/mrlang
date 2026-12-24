@@ -85,6 +85,34 @@ def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
         )
 
 
+def _model_apart(factors: list, device: torch.device) -> list | None:
+    """The parts a signal model's Jacobian, a zero-filled convolution and the
+    Jacobian's adjoint run as on a card, in order of application; None where
+    one kernel is better, which is where memory is short.
+
+    The one kernel holds no images, but every coil loads them through the
+    matrix again and adds its answer to every map.  A40, 192^3, 4 coils, 4
+    coefficients of 3 maps: 135 ms and 3074 MiB in one kernel; apart 113 ms and
+    3344 MiB with the same transform, 77 ms and 3992 MiB with cuFFTDx, which
+    the one kernel does not have.  So the images are kept where both are within an eighth of the
+    memory there is."""
+    from ._linop import _Adjoint, _real_parts, _through
+
+    if device.type != "cuda":
+        return None
+    plain = (f.op if isinstance(f, _Adjoint) else f for f in factors)
+    if not any(getattr(f, "corner", False) for f in plain):
+        return None
+    a = int(len(factors) > 6 and _real_parts(factors[0], factors[-1]))
+    if len(factors) < 2 * a + 5 or not _through(factors[a], factors[-1 - a]):
+        return None
+    J = factors[-1 - a]
+    if 2 * 8 * math.prod(J.oshape) > _stream.available(device) // 8:
+        return None
+    runs = factors[-1 - a :], factors[a + 1 : -1 - a], factors[: a + 1]
+    return [r[0] if len(r) == 1 else _compose(r) for r in runs]
+
+
 def _plan(
     op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
@@ -129,7 +157,16 @@ def _plan(
         cache[device] = Plan(steps, fused=False)
     if device not in cache:
         whole = _step(bare(op), device, dtype)
-        if whole is not None:
+        parts = None if whole is None or double else _model_apart(factors, device)
+        if parts is not None:
+            steps = [s for part in parts for s in _plan(part, device, dtype).steps]
+            cache[device] = Plan(
+                steps,
+                fused=False,
+                note="the signal model before and after the encoding, not inside "
+                "its kernel: the images between them fit",
+            )
+        elif whole is not None:
             cache[device] = Plan([whole], fused=True)
         else:
             order = list(reversed(factors))  # order of application

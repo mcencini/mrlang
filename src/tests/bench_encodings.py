@@ -1,9 +1,10 @@
 """One representative normal operator of each kind of encoding on a card:
 time and the card's peak, once with the plain fused kernel (cuFFT between
-generated loops) and once with the generated line kernel (MRLANG_LINES=1 in
-the environment).  One case a process.
+generated loops, MRLANG_LINES=0 in the environment) and once with the
+generated line kernel (MRLANG_LINES=1); without either, what is the default.
+One case a process.
 
-    python tests/bench_encodings.py --case cartesian --only 192 --coils 8
+    MRLANG_LINES=0 python tests/bench_encodings.py --case cartesian --only 192 --coils 8
     MRLANG_LINES=1 python tests/bench_encodings.py --case wave
 """
 
@@ -152,7 +153,7 @@ y = apply(x)
 if dev == "cuda":
     torch.cuda.synchronize()
 out = {"case": args.case, "n": n, "coils": coils}
-out["lines"] = os.environ.get("MRLANG_LINES") == "1"
+out["lines"] = os.environ.get("MRLANG_LINES", "default")
 out["solve"], out["ends"] = args.solve, os.environ.get("MRLANG_ENDS") == "1"
 out["setup_s"] = round(time.perf_counter() - t0, 2)
 out["setup_MiB"] = round(card())

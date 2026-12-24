@@ -10,6 +10,7 @@ import importlib.util
 import os
 import pathlib
 import platform
+import re
 import sys
 
 from . import _fft
@@ -29,6 +30,8 @@ _RUNTIMES: dict[str, ctypes.CDLL] = {}
 _CATALOGS: dict[tuple[str, bool], list[ctypes.CDLL]] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
+#: The axes of the transforms in a form's text.
+_FFT_AXES = re.compile(r"mri\.fft \{axes = array<i64: ([0-9, ]+)>")
 _LEVEL: str | None = None
 _SUFFIX = host_target().suffix
 # Load now, symbols visible to libraries loaded later (Windows has no flags).
@@ -586,10 +589,7 @@ def kernel(text: str, even: bool, kind: str, double: bool = False):
         fn.restype = None
     # A form with a centred transform has a line kernel in its even
     # spelling only; one without is the same for either parity.
-    # Until they are measured on a card, the line kernels replace the plain
-    # kernel only where they were asked for: the zero-filled convolution
-    # (`toeplitz="lines"`), or everything they take with MRLANG_LINES=1.
-    wanted = "{corner}" in text or os.environ.get("MRLANG_LINES") == "1"
+    wanted = fn is None or _better_in_lines(text)
     if kind == "cuda" and not double and wanted and (even or "centered" not in text):
         fused = _line_kernel(text, fn)
         if fused is not None:
@@ -613,6 +613,34 @@ def cpu_lines():
         return None
     runtime("cpu")  # its transform and its threads
     return ctypes.CDLL(str(path))
+
+
+def _better_in_lines(text: str) -> bool:
+    """Whether a card runs a form as the generated line kernel rather than as
+    passes of cuFFT with launches between.  ``MRLANG_LINES=1`` takes every one
+    there is, ``0`` only the zero-filled convolution, which has no other.
+
+    A line kernel gains where a pass can leave lines out or where several
+    volumes meet in the middle, which are then in registers there.  A40,
+    cuFFT against lines, ms and whole-card MiB:
+
+    - transforms that do not cancel in between (wave, 192^3, 8 coils) 268
+      against 67, 1376 and 1370; 64 x 256 x 256, 111 against 34; with a basis
+      (64 x 192 x 192) 213 against 91, 2106 and 1884;
+    - a matrix between 3-D transforms: a basis over 64 x 256 x 256, 56 against
+      41, 1924 and 1790; 192^3 after iGROG, 92 against 84, 2270 and 2048;
+      segments, 61 against 59, 4510 and 2020.
+
+    With one volume and one pair of transforms cuFFT stays: Cartesian 192^3
+    20 against 24 ms, 20 frames of 384^2 7 against 14, a stack of stars 82
+    against 96, with the same memory."""
+    asked = os.environ.get("MRLANG_LINES", "")
+    if "{corner}" in text or asked == "1":
+        return True
+    if asked == "0":
+        return False
+    axes = [a.count(",") + 1 for a in _FFT_AXES.findall(text)]
+    return len(axes) > 2 or ("mri.mix" in text and 3 in axes)
 
 
 def line_kernel(op, device) -> bool:

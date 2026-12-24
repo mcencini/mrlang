@@ -260,6 +260,14 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     return t.pin_memory()
 
 
+def available(device: torch.device) -> int:
+    """Bytes a schedule may plan with: what is free less the headroom, or the
+    budget set by hand where that is less."""
+    s = _SETTINGS.get()
+    budget = int(free_memory(device) * (1.0 - s.headroom))
+    return budget if s.budget is None else min(budget, s.budget)
+
+
 def free_memory(device: torch.device) -> int:
     """Bytes an operator could take on ``device`` now."""
     if device.type == "cuda":

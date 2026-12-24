@@ -2125,6 +2125,63 @@ def test_line_transform_against_numpy(lines, tmp_path):
 _LONG = {(8, 10, 12): (16, 24, 32), (10, 12): (24, 32)}
 
 
+def test_which_products_a_card_runs_as_line_kernels(monkeypatch):
+    """By the shape of the product: lines left out between transforms, or
+    several volumes that meet in the middle of a 3-D one."""
+    from mrlang import _runtime
+    from mrlang._linop import form
+
+    monkeypatch.delenv("MRLANG_LINES", raising=False)
+    g = torch.Generator().manual_seed(3)
+
+    def better(op):
+        text, _ = form(op, device=torch.device("cuda"))
+        return _runtime._better_in_lines(text)
+
+    def maps(*shape):
+        return torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+
+    cube, basis = (8, 10, 12), torch.randn(2, 5, generator=g)
+    assert not better(mr.Sense(maps(*cube), mask=torch.ones(cube)).N)
+    frames = torch.ones(5, *cube)
+    assert better(mr.Sense(maps(*cube), mask=frames, basis=basis).N)
+    flat = torch.ones(5, 10, 12)
+    assert not better(mr.Sense(maps(10, 12), mask=flat, basis=basis).N)
+    psf = torch.ones(8, 10, 24, dtype=torch.complex64)
+    wave = mr.Wave(maps(*cube), 24, psf, mask=torch.ones(8, 10, 24)).N
+    assert better(wave)
+    monkeypatch.setenv("MRLANG_LINES", "0")
+    assert not better(wave)
+
+
+def test_a_signal_model_stays_outside_the_kernel_while_its_images_fit(monkeypatch):
+    """On a card: the rule alone, with the free memory stood in for."""
+    from mrlang import _apply, _stream
+    from mrlang._linop import Pad
+
+    g = torch.Generator().manual_seed(5)
+    cube, big = (8, 8, 8), (16, 16, 16)
+    Z = Pad((2, 4, *cube), (2, 4, *big), corner=True)
+    F = mr.FFT(Z.oshape, axes=(2, 3, 4), centred=False)
+    K = mr.Mix(torch.rand(10, *big, generator=g), Z.oshape, axis=1, packed=True)
+    C = mr.Coils(torch.rand(2, *cube, generator=g) + 0j, (4, *cube))
+    J = mr.Mix(torch.rand(4, 3, *cube, generator=g), (3, *cube), axis=0)
+    R = mr.RealPart((3, *cube), 2)
+    N = C.H @ Z.H @ F.H @ K @ F @ Z @ C
+    images = 2 * 8 * 4 * 8**3
+    cuda, cpu = torch.device("cuda"), torch.device("cpu")
+    for op, lead in ((J.H @ N @ J, 1), (R.H @ J.H @ N @ J @ R, 2)):
+        factors = op._factors()
+        monkeypatch.setattr(_stream, "available", lambda device: 8 * images)
+        parts = _apply._model_apart(factors, cuda)
+        assert [len(p._factors()) for p in parts] == [lead, 7, lead]
+        assert parts[0].ishape == op.ishape and parts[2].oshape == op.oshape
+        assert _apply._model_apart(factors, cpu) is None
+        assert _apply._model_apart(N._factors(), cuda) is None
+        monkeypatch.setattr(_stream, "available", lambda device: 8 * images - 1)
+        assert _apply._model_apart(factors, cuda) is None
+
+
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
