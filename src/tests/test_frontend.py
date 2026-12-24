@@ -4193,3 +4193,34 @@ def test_the_function_of_gridded_samples_is_summed_where_they_lie(real, monkeypa
     plain = make()
     torch.testing.assert_close(plain.H(plain(x)), want)
     torch.testing.assert_close(plain.N(x), want)
+
+
+@pytest.mark.parametrize("basis", [False, True])
+def test_samples_given_by_their_flat_places(basis):
+    """As a gridding kernel writes them: 32 bits, any number of sample axes,
+    kept without a copy, and coils as kernels."""
+    g = torch.Generator().manual_seed(6)
+    spatial, lead = (12, 10, 8), (5,) if basis else ()
+    pos = torch.stack(
+        [torch.randint(0, n, (*lead, 6, 7), generator=g) for n in spatial], -1
+    )
+    pos[..., -1, :] = -1
+    z, y, x = pos.unbind(-1)
+    places = torch.where(z < 0, -1, (z * 10 + y) * 8 + x).to(torch.int32)
+    w = torch.rand(places.shape, generator=g)
+    k = torch.randn(3, 5, 5, 5, dtype=torch.complex64, generator=g)
+    B = torch.randn(2, 5, generator=g).to(torch.complex64) if basis else None
+    image = (2, *spatial) if basis else spatial
+    A = mr.Sense(k, image, places=places, weights=w, basis=B, kernels=True)
+    flat = {"weights": w.flatten(-2), "basis": B, "kernels": True}
+    C = mr.Sense(k, image, positions=pos.flatten(-3, -2), **flat)
+    S = next(f for f in A._factors() if isinstance(f, mr.Sampled))
+    assert S._table[0].data_ptr() == places.data_ptr()
+    assert torch.equal(S.positions, pos)
+    v = torch.randn(image, dtype=torch.complex64, generator=g)
+    assert A.oshape == (3, *lead, 6, 7)
+    torch.testing.assert_close(A(v).flatten(-2), C(v))
+    torch.testing.assert_close(A.H(A(v)), C.H(C(v)))
+    torch.testing.assert_close(A.N(v), C.N(v))
+    with pytest.raises(ValueError, match="outside the grid"):
+        mr.Sense(k, image, places=places + 960, basis=B, kernels=True)
