@@ -1,0 +1,148 @@
+"""One training step of an unrolled network at rank 4, stage by stage: how long the
+encodings' solves and the denoiser take forward and backward, and what is held then.
+
+    python src/tests/bench_whole.py [cpu|cuda] [shape=96x96x96] [enc=cartesian|radial]
+        [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
+        [card=8G] [repeats=2]
+
+``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
+(``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
+cube.  ``maps=24`` gives the coils as k-space kernels of that size, ``maps=0`` whole
+maps.  The network is ``mr.nets.UNet`` on all coefficients together, in bfloat16.
+
+Memory is above what was in use before the step, so without the operator, ``b`` and
+the network; what these take is printed.  An image is all coefficients.
+"""
+
+import math
+import sys
+import time
+
+if "shape" in (given := dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)):
+    SHAPE = tuple(int(v) for v in given["shape"].split("x"))
+else:
+    SHAPE = (96, 96, 96)
+sys.argv.append(f"n={SHAPE[-1]}")
+
+import mrlang as mr  # noqa: E402
+import torch  # noqa: E402
+from bench_iteration import CARD, MIB, Meter  # noqa: E402
+from bench_tolerance import problem  # noqa: E402
+from mrlang import _denoiser, _native  # noqa: E402
+from mrlang._stream import _bytes  # noqa: E402
+
+device = "cuda" if CARD else "cpu"
+coils, rank, size, iters, cg, patch = (
+    int(given.get(name, value))
+    for name, value in dict(coils=6, rank=4, maps=24, iters=4, cg=10, patch=32).items()
+)
+
+
+def encoding():
+    """The normal operator, a right side for it, and the image."""
+    if given.get("enc") == "radial":
+        maps, traj, basis, weights, x = problem()
+        how = {"traj": traj.to(device), "basis": basis.to(device)}
+        if weights is not None:
+            how["weights"] = weights.to(device)
+    else:
+        g = torch.Generator().manual_seed(0)
+        axes = [torch.linspace(-1, 1, m) for m in SHAPE]
+        z, y, r = torch.meshgrid(*axes, indexing="ij")
+        maps = torch.empty(coils, *SHAPE, dtype=torch.complex64)
+        for c in range(coils):
+            a = 2 * math.pi * c / coils
+            far = z**2 / 2 + (y - math.sin(a)) ** 2 + (r - math.cos(a)) ** 2
+            maps[c] = torch.polar((-far / 1.5).exp(), y * math.cos(a) + r)
+        maps /= maps.abs().square().sum(0).sqrt()
+        t = torch.arange(1, 49) / 32
+        decays = torch.stack([(-t / s).exp() for s in torch.linspace(0.05, 1.5, 32)])
+        basis = torch.linalg.svd(decays, full_matrices=False)[2][:rank].contiguous()
+        x = torch.zeros(rank, *SHAPE, dtype=torch.complex64)
+        for c in range(rank):
+            x[c] += (z**2 + y**2 + r**2 < (0.9 - 0.2 * c) ** 2) * (1 - 0.2 * c)
+        keep = torch.rand(48, *SHAPE[:2], 1, generator=g) < 0.15
+        how = {"mask": keep.float().to(device), "basis": basis.to(device)}
+    if size:
+        most = tuple(min(size, m) for m in x.shape[1:])
+        A = mr.Sense(maps.to(device), kernels=most, **how)
+    else:
+        A = mr.Sense(maps.to(device), **how)
+    x = x.to(device)
+    N = A.N
+    b = N(x)
+    return N, b, x
+
+
+class Stages:
+    """The time, the highest use and what is held at the start of every stage."""
+
+    def __init__(self, meter) -> None:
+        self.meter, self.rows, self.inside = meter, {}, False
+
+    def around(self, run, name):
+        def timed(*given, **more):
+            if self.inside:
+                return run(*given, **more)
+            stage = name(*given)
+            _, held = self.meter.cut()
+            start, self.inside = time.perf_counter(), True
+            try:
+                return run(*given, **more)
+            finally:
+                if CARD:
+                    torch.cuda.synchronize()
+                took, self.inside = time.perf_counter() - start, False
+                high, _ = self.meter.cut()
+                self.rows.setdefault(stage, []).append((took, held, high))
+
+        return timed
+
+
+def main() -> None:
+    rest = None
+    if "card" in given:
+        whole = torch.cuda.mem_get_info()[1]
+        room = whole - _bytes(given["card"])
+        rest = torch.empty(room, dtype=torch.uint8, device=device)
+    meter = Meter()
+    N, b, x = encoding()
+    torch.manual_seed(0)
+    net = mr.nets.UNet(2 * rank).to(device)
+    how = {"batch": int(given["batch"])} if "batch" in given else {}
+    D = mr.Denoiser(net, patch, channels=1, device=device, dtype=torch.bfloat16, randshift=False, scale=None, **how)  # fmt: skip # noqa: E501
+    prior = mr.priors.ImplicitPrior(D)
+    block = mr.ADMMBlock(prior, rho=0.5, alpha=1.0, cg_iters=cg, cg_tol=0.0)
+    model = mr.Unrolled(block, iters, memory=given.get("memory"))
+    image = b.numel() * 8 / MIB
+    stages = Stages(meter)
+    _native._launch = stages.around(_native._launch, lambda name, *_: f"{name} {way[0]}")  # fmt: skip # noqa: E501
+    for name in ("forward", "backward"):
+        run = getattr(_denoiser._Patched, name)
+        run = stages.around(run, lambda *_: f"denoiser {way[0]}")
+        setattr(_denoiser._Patched, name, staticmethod(run))
+    _, ready = meter.cut()
+    way = [""]
+    for _ in range(int(given.get("repeats", 2))):
+        stages.rows.clear()
+        net.zero_grad(set_to_none=True)
+        start = time.perf_counter()
+        way[0] = "forward"
+        loss = (model(N, b) - x).abs().square().sum()
+        way[0] = "backward"
+        loss.backward()
+        took = time.perf_counter() - start
+        del loss
+    meter.stop()
+    del rest
+    print(f"{given}: an image {image:.0f} MiB; before the step {ready:.0f} MiB; a step {took:.1f} s")  # fmt: skip # noqa: E501
+    print("passes of the denoiser:", *(pace.now for pace in D._pace.values()))
+    print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
+    print("|---|---|---|---|---|")
+    for stage, rows in stages.rows.items():
+        held, high = (max(r[k] for r in rows) - ready for k in (1, 2))
+        print(f"| {stage} | {len(rows)} | {sum(r[0] for r in rows):.2f} | {held:.0f} ({held / image:.1f}) | {high:.0f} ({high / image:.1f}) |")  # fmt: skip # noqa: E501
+
+
+if __name__ == "__main__":
+    main()

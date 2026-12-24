@@ -119,7 +119,8 @@ Free memory is a limit, not a target.
   (4 threads, AVX-512).
 - **`"auto"`** in the denoiser weighs speed against memory. A choice that takes less memory
   is kept if it is at most 5 % slower; one that takes more must be 1.1 times as fast, and
-  is not tried beyond 256 MiB. Four patches of 64^3 per pass (744 MiB) are out. `batch=`,
+  is not tried beyond 256 MiB, or a tenth of what the program holds on the card
+  (`_room`; not yet timed). Alone, four patches of 64^3 per pass (744 MiB) are out. `batch=`,
   `graphs=` and `channels_last=` overrule it.
 - **`nmapg`** keeps 11 arrays of the image's size, `b` not counted.
 

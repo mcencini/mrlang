@@ -83,6 +83,8 @@ class PRIDUBlock(ProximalBlock):
             *(fields, more),
         )
 
+    _lasting = "b", "x"
+
     def iterate(self, t, s: State) -> dict:
         sigma = self.value(self.sigma) / s.divisor
         tau = self.value(self.tau) / s.divisor
@@ -90,15 +92,20 @@ class PRIDUBlock(ProximalBlock):
         first = len(self.priors) - len(s.duals)  # one that has no dual
         ahead = t.normal(s.ahead)
         data = t.sum((sigma * keep, ahead), (keep, s.data), (-sigma * keep, s.b))
-        down, duals = [(1.0, s.x), (-tau, data)], []
+        down, duals, given = [(1.0, s.x), (-tau, data)], [], []
         fields, further = [], []
-        for j, (g, u) in enumerate(zip(s.transforms, s.duals, strict=True)):
+        # To all the priors first: then nobody reads the old duals.
+        ahead_of = iter(s.fields_ahead)
+        for g, u in zip(s.transforms, s.duals, strict=True):
             if _strained(g):
-                image = t.lift(g, s.ahead, s.fields_ahead[len(fields)])
+                image = t.lift(g, s.ahead, next(ahead_of))
             else:
                 image = s.ahead if g is None else t.apply(g, s.ahead)
-            w = t.sum((1.0, image), (1.0, u))
+            given.append(t.sum((1.0, image), (1.0, u)))
+        for j, g in enumerate(s.transforms):
+            w, given[j] = given[j], None
             u = t.split(self.prior_at(first + j, s.k), w, 1.0 / sigma)[1]
+            del w
             duals.append(u)
             if _strained(g):
                 v = s.fields[len(fields)]

@@ -34,13 +34,14 @@ enum OpKind : int32_t {
   LIFT = 8,   // out = c_0 (G in_0, 0) + c_1 (in_1, E in_1) + the other terms
   DROP = 9,   // out = G^H in, or with `part` the field in + E^H in
   SWEEP = 10, // out = a sweep from zero for out, from the last with `part`
+  NORM = 11,  // |sum_i c_i in_i|, for the tolerance of the solve that follows
 };
 
 /// Mirrors _tape.Op.
 struct Op {
   int32_t kind, terms; // SOLVE: how it starts, as for `cg`.  LIFT: past two
   // TANGENT and MASK: in[0] is what the step returned.  SOLVE from READY: the
-  // right-hand side is the residual less in[0] plus in[1].
+  // right-hand side is the residual less in[0] plus in[1], or NORM has seen it: -1.
   int32_t in[TERMS];
   int32_t out, dual; // dual: or -1
   double c[TERMS];
@@ -178,12 +179,15 @@ template <class V> int64_t layer(V &v, Layer &f) {
     case DOT:
       v.overlap(buffers[o.in[0]], buffers[o.in[1]], slot(o.result), o.size);
       break;
+    case NORM:
+      summed(o, buffers, [&](auto s) { v.norm_of(s, SIZE, o.size); });
+      break;
     case SOLVE:
       flush(); // it has scalars of its own in the same places
       v.clear(S0, ROOM);
       o.system->rho = o.c[0];
       o.system->lam = o.c[1];
-      if (o.terms == READY && f.tol > 0) {
+      if (o.terms == READY && f.tol > 0 && o.in[0] >= 0) {
         const cx *r = static_cast<const cx *>(buffers[CG_R]);
         const cx *e = static_cast<const cx *>(buffers[o.in[0]]);
         const cx *b = static_cast<const cx *>(buffers[o.in[1]]);

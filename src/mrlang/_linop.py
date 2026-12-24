@@ -1527,7 +1527,9 @@ def _gram(mask: Multiply, basis: Mix) -> Mix:
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).
     count = B.shape[1]
     W = torch.empty(
-        (count * (count + 1) // 2, *energy.shape[1:]), dtype=B.dtype, device=m.device
+        (count * (count + 1) // 2, *energy.shape[1:]),
+        dtype=B.dtype,
+        device=m.device,
     )
     lift = (-1, *(1,) * (energy.dim() - 1))
     for hi in range(count):

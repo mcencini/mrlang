@@ -39,6 +39,7 @@ from torch import nn
 from . import _tape
 from ._autograd import apart
 from ._field import Strained
+from ._linop import LinearOperator
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
 from ._tape import LinearSolve
@@ -191,11 +192,53 @@ class ProximalBlock(nn.Module):
     def forward(self, state, normal, last: bool = False):
         """The state after one more iteration; after the ``last``, only ``output``
         may read it."""
+        return self._advance(state, normal, last)
+
+    #: What of a state a step may read after it has called a prior: these arrays
+    #: are not written into by the next step.
+    _lasting = ("b",)
+
+    def _spends(self) -> bool:
+        """Whether nobody sees the arrays between two steps: only mrlang's own code
+        runs there, and no hook."""
+        own = "mrlang._blocks", "mrlang._pridu"
+        seen = [self, *self.priors, *(getattr(p, "denoiser", p) for p in self.priors)]
+        hooks = nn.modules.module
+        return (
+            type(self).__module__ in own
+            and not hooks._global_forward_hooks
+            and not hooks._global_forward_pre_hooks
+            and all(_silent(p) for p in seen)
+        )
+
+    def _advance(self, state, normal, last: bool, theirs=None):
+        """``theirs``: given by who has all the steps and shows nobody a state
+        between them, so its memory is the next step's, but for these arrays: what
+        the caller gave to ``start``."""
         t = self._tape(state, normal)
+        inner = theirs is not None and isinstance(t, _tape.Native)
+        inner = inner and isinstance(normal, LinearOperator) and self._spends()
+        t.inner = inner and not last
+        if inner:
+            fields = [getattr(state, f.name) for f in dataclasses.fields(state)]
+            fields += [v for a in fields if isinstance(a, tuple) for v in a]
+            arrays = [v for v in fields if isinstance(v, torch.Tensor) and v.dim()]
+            lasting = [getattr(state, name) for name in self._lasting]
+            kept = {id(v) for v in (*lasting, *theirs)}
+            t.spent = {id(v) for v in arrays} - kept
         made = t.finish((self.finish if last else self.iterate)(t, state))
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
         return dataclasses.replace(state, **made)
+
+
+def _silent(module) -> bool:
+    """A part of mrlang's without a hook, which keeps no array it was given."""
+    if not type(module).__module__.startswith("mrlang."):
+        return False
+    return not isinstance(module, nn.Module) or not (
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
+    )
 
 
 class ISTBlock(ProximalBlock):
@@ -390,9 +433,8 @@ class ADMMBlock(ProximalBlock):
         alpha, moved = self.value(self.alpha), iter(fields)
         made = {"x": x, "e": e, "rho": rho}
         w, z, u, after, behind = [], [], [], [], []
-        for j, (g, (old, dual)) in enumerate(
-            zip(s.linear.transforms, duals, strict=True)
-        ):
+        given = []  # to all the priors first: then nobody reads the old duals
+        for g, (old, dual) in zip(s.linear.transforms, duals, strict=True):
             if type(g) is Strained:
                 # The field again, now behind the image and the other way.
                 v = self._move(t, g, x, next(moved), (old, dual), True)
@@ -404,13 +446,17 @@ class ADMMBlock(ProximalBlock):
                 rest = _gathered((1.0 - alpha, old), *dual)
             else:  # the gradient of alpha is one array then, image - z
                 rest = [*_gathered((1.0, old), *dual), ((-1.0, alpha), old)]
-            new, prior = t.sum((alpha, image), *rest), self.prior_at(j, s.k)
+            given.append(t.sum((alpha, image), *rest))
+        for j in range(len(given)):
+            new, given[j] = given[j], None
+            prior = self.prior_at(j, s.k)
             if self._one(prior, new.shape):
                 w.append(new)
                 after.append((j, prior, rho))
             else:
                 for to, v in zip((z, u), t.split(prior, new, 1.0 / rho), strict=True):
                     to.append(v)
+            del new
         made |= {"w": tuple(w), "z": tuple(z), "u": tuple(u), "after": tuple(after)}
         return made | {"fields": tuple(behind)} if behind else made
 
