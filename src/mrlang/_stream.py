@@ -642,7 +642,14 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         f = f.op if isinstance(f, _Adjoint) else f
         made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
     each += sum(made.values())
-    if solve is None and each * split.count > budget:
+    walks = s.slab is None and _walks(split, device, host, input_on_host)
+    # What the plan takes with all the memory there could be: a card runs in
+    # slabs that stay small whatever is free.
+    most = split.count
+    if device.type == "cuda" and per * most > WHOLE_UP_TO:
+        most = max(1, min(most, SLAB_TARGET // per))
+    wanted = _line_volumes(split, device) if walks else each * most
+    if solve is None and wanted > budget:
         # Before memory is called short: an operator goes when it is dropped,
         # but one in a reference cycle of the user's own (a module, a closure)
         # keeps its weights until Python's collector runs.  Run it now, so
@@ -651,6 +658,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # neither the collector nor the kernels' volumes give anything back
         # to it, and the two cost every plan made over the budget about
         # 45 ms (A40, 192^3, rank 4, budget 8 GB: 109, 155, 109, 155 ms).
+        # Nor where a coil at a time fits and more would not be taken (256^3,
+        # rank 4, 6 coils as kernels, 8 GB free: 106 ms once, 150 mostly).
         by_hand = s.budget is not None and s.budget <= int(free * (1.0 - s.headroom))
         freed = 0 if by_hand else gc.collect()
         if device.type == "cuda" and not by_hand:
@@ -663,7 +672,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             budget = _allowed(free, s)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
-    elif _walks(split, device, host, input_on_host):
+    elif walks:
         # bartorch's pair kernels take every coil in one call for the same
         # reason (paired.cu): the volumes held are those of one entry
         # however many there are, and a unit of the function that is one
