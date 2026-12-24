@@ -44,6 +44,7 @@ def encodings():
     traj = radial()
     even = torch.arange(0, N, 2)
     positions = torch.cartesian_prod(even, even)
+    reached = torch.stack([positions.roll(i, 0)[:40] for i in range(6)])
     shots = traj.reshape(6, 4, 32, 2)
     balls = radial(48, ndim=3).reshape(6, 8, 32, 3) * torch.tensor([1.0, 1.0, 0.5])
     kernels = mr.coil_kernels(flat, 6)
@@ -61,7 +62,38 @@ def encodings():
     def narrow(c):
         return mr.Sense(c, storage=torch.bfloat16, **tight)
 
+    small, volume = rand(COILS, 4, 6, 6, seed=6), (8, N, N)
+    lines = (rand(8, N, 1, seed=3).real > 0).float()
+    grids = (rand(6, *volume, seed=5).real > 0).float()
+    psf = rand(8, N, 40, seed=9)
+    psf = psf / psf.abs()
+
+    def kept(c, *lead, **more):
+        """Maps that are never made whole: ``c`` are their k-space kernels."""
+        return mr.Sense(c, (*lead, *volume), kernels=True, **more)
+
+    def wave(c, **more):
+        return mr.Wave(c, 40, psf, mask=lines, **more)
+
     return {
+        "cartesian, kernels": (small, lambda c: kept(c, mask=grids[0])),
+        "series, kernels": (small, lambda c: kept(c, 6, mask=grids)),
+        "cartesian subspace, kernels": (
+            small,
+            lambda c: kept(c, 3, mask=grids, basis=basis),
+        ),
+        "3-D radial, kernels": (small, lambda c: kept(c, **{**tight, "basis": None})),
+        "3-D subspace, kernels": (small, lambda c: kept(c, 3, **tight)),
+        "wave": (deep, wave),
+        "wave, kernels": (small, lambda c: wave(c, image_shape=volume, kernels=True)),
+        "frames, a trajectory each": (
+            flat,
+            lambda c: mr.Sense(c, traj=shots, basis=(None,)),
+        ),
+        "gridded subspace": (
+            flat,
+            lambda c: mr.Sense(c, positions=reached, basis=basis),
+        ),
         "cartesian": (flat, lambda c: mr.Sense(c, mask=mask)),
         "cartesian subspace": (flat, lambda c: mr.Sense(c, mask=frames, basis=basis)),
         "radial": (flat, lambda c: mr.Sense(c, traj=traj)),
@@ -76,6 +108,8 @@ def encodings():
 
 
 KINDS = list(encodings())
+#: An operator for each frame: its parts are built, not cut out of the whole.
+BUILT = ("frames, a trajectory each",)
 
 
 def close(a, b, tol=2e-6):
@@ -107,7 +141,11 @@ def test_parts_on_devices_agree_with_the_whole(kind):
     maps, make = encodings()[kind]
     A = make(maps)
     three = ["cpu"] * 3
-    agrees(A, mr.distribute(A, devices=three))
+    if kind in BUILT:
+        with pytest.raises(ValueError, match="Give a function that builds a part"):
+            mr.distribute(A, devices=three)
+    else:
+        agrees(A, mr.distribute(A, devices=three))
     agrees(A, mr.distribute(lambda part: make(part(maps)), devices=three))
 
 
@@ -128,6 +166,18 @@ def test_the_function_of_the_normal_is_divided(parts, low_memory, splits):
             f.weights.numel() for f in normal._factors() if type(f).__name__ == "Mix"
         ]
         assert held == [whole // 2**splits]
+
+
+@pytest.mark.parametrize("parts", [2, 4])
+def test_kernels_stay_kernels_when_the_function_is_divided(parts):
+    """No map of all the coils is made to share the function out, and the
+    neighbours' coils are kernels as well."""
+    kernels, make = encodings()["3-D subspace, kernels"]
+    D = mr.distribute(make(kernels), devices=["cpu"] * parts)
+    assert len(D._makers) == parts
+    for op in (*D._makers, *(op for op, _ in D.parts)):
+        C = op._factors()[1]
+        assert type(C) is mr.CoilKernels and C._bank.made is None
 
 
 def test_the_function_is_divided_when_it_does_not_fit():
@@ -265,12 +315,13 @@ def work_all_kinds(rank, size):
     for kind, (maps, make) in encodings().items():
         try:
             A = make(maps)
-            D = mr.distribute(A)
+            built = mr.distribute(lambda part, m=make, c=maps: m(part(c)))
+            D = built if kind in BUILT else mr.distribute(A)
             assert D.oshape[0] < COILS
-            if kind.startswith("3-D subspace"):  # its function in two halves
+            if kind.startswith("3-D"):  # its function in two halves
                 assert (D._makers is not None) == (size == 2)
             agrees(A, D)
-            agrees(A, mr.distribute(lambda part, m=make, c=maps: m(part(c))))
+            agrees(A, built)
             same_everywhere(D.N(rand(*A.ishape)))
         except Exception as error:
             raise AssertionError(kind) from error
