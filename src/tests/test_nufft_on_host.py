@@ -60,7 +60,7 @@ def filled(kind, **values):
     for name, v in values.items():
         if isinstance(v, np.ndarray):
             v = v.ctypes.data
-        elif isinstance(v, (list, tuple)):
+        elif isinstance(v, list | tuple):
             v = [pointer(u) if isinstance(u, np.ndarray) else u for u in v]
             v = (Arrays if name in ("at", "kernel") else Three)(*v)
         setattr(s, name, v)
