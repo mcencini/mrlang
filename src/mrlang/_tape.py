@@ -22,6 +22,7 @@ import contextlib
 import ctypes
 import dataclasses
 import math
+import threading
 import weakref
 from collections.abc import Sequence
 
@@ -32,12 +33,15 @@ from torch.autograd.function import once_differentiable
 from . import _native, _stream
 from ._autograd import live, recorded
 from ._field import Strained
-from ._linop import LinearOperator
+from ._linop import Gradient, LinearOperator, bare
 from ._solvers import _penalised
 
 RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE, LIFT, DROP, SWEEP = range(11)
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 TERMS = 4
+SMALL = 1 << 18  # entries of an image whose plans its operator keeps
+PLANS = 64  # of one operator, or one run
+ALONE: dict = {}  # the plans of lists without an operator, which hold no arrays
 READY = 3  # a solve whose residual at the start is known
 
 
@@ -125,6 +129,11 @@ class LinearSolve:
         self.iters, self.tol, self.precond = iters, tol, precond
         self.terms = [g.N for g in self.G if g is not None]
         self.identities = sum(g is None for g in self.G)
+
+    def key(self) -> tuple:
+        """The same for systems that are, as long as their operators live."""
+        parts = tuple(map(id, (*self.transforms, self.precond)))
+        return parts, self.iters, self.tol
 
     def __repr__(self) -> str:
         return f"LinearSolve(iters={self.iters}, tol={self.tol:g})"
@@ -262,6 +271,7 @@ class Native:
 
     def __init__(self, normal, like: torch.Tensor, plans: dict) -> None:
         self._normal, self.like, self.plans = normal, like, plans
+        self.shared = _shared(normal, like)
         self._begin()
 
     def _begin(self) -> None:
@@ -447,8 +457,13 @@ class Native:
             given = _stacked([s for s, on in pairs if on])
         values = _numbers(self.scalars)
         constant = self.known.get(id(self.like))
+        normal, plans = self._normal, self.plans
+        if self.shared is not None and all(_lasting(n, normal) for n in self.nodes):
+            normal, plans = self.shared
+            for n in self.nodes:
+                n.what = normal if n.what is self._normal else n.what
         key = (
-            id(self._normal),
+            (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
             constant,
             tuple(self.shapes),
             tuple(unique),
@@ -461,7 +476,7 @@ class Native:
                         n.t,
                         n.start,
                         n.known,
-                        id(n.what),
+                        n.what.key() if n.kind == SOLVE else id(n.what),
                         n.dual,
                         n.part,
                     )
@@ -471,14 +486,16 @@ class Native:
                 for n in self.nodes
             ),
         )
-        plan = self.plans.get(key)
+        plan = plans.get(key)
         if plan is None:
             plan = Plan(
-                *(self._normal, self.nodes, self.shapes),
+                *(normal, self.nodes, self.shapes),
                 *(len(self.inputs), unique, learned, self.like),
                 constant,
             )
-            self.plans[key] = plan
+            while len(plans) >= PLANS:
+                plans.pop(next(iter(plans)))
+            plans[key] = plan
         needs = tuple(torch.is_grad_enabled() and t.requires_grad for t in self.inputs)
         if any(needs) or given is not None:
             made = _Step.apply(plan, needs, values, given, *self.inputs)
@@ -488,6 +505,33 @@ class Native:
         for v in wanted:
             v.tensor = found[v.at]
         self._begin()
+
+
+def _shared(normal, like):
+    """A handle on ``normal`` and the plans it keeps from one run to the next, for
+    small images: there to make them again takes longer than a step.  None for large
+    ones, whose plans depend on the memory that is free."""
+    if normal is None:
+        return None, ALONE
+    small = like.numel() <= SMALL and isinstance(normal, LinearOperator)
+    if not small or live(normal):
+        return None
+    kept = normal._kept
+    if "tape" not in kept:
+        kept["tape"] = bare(normal), {}
+    return kept["tape"]
+
+
+def _lasting(n: Node, normal) -> bool:
+    """Whether what an operation refers to may be kept with ``normal``: that itself,
+    or something small that the prior keeps."""
+    if n.kind == SOLVE:
+        return n.what.precond is None and all(
+            g is None or type(g) in (Gradient, Strained) for g in n.what.transforms
+        )
+    if n.kind != RUN or n.what is normal:
+        return True
+    return type(getattr(n.what, "op", n.what)) is Gradient
 
 
 # Functions of the module: one inside another that calls itself is a cycle, and
@@ -514,6 +558,13 @@ def _less(c):
     """``-c`` for a coefficient of ``sum``, without its gradient."""
     factor, c = c if isinstance(c, tuple) else (1.0, c)
     return -factor * (c.detach() if isinstance(c, torch.Tensor) else c)
+
+
+def _plain(t: torch.Tensor) -> torch.Tensor:
+    """The entries of ``t`` one after another, without its history."""
+    t = t.detach() if t.requires_grad else t
+    t = t.resolve_conj() if t.is_conj() else t
+    return t if t.is_contiguous() else t.contiguous()
 
 
 def _number(c, values) -> float:
@@ -775,6 +826,15 @@ def transpose(plan: Plan, needs, given):
     lifts: dict[int, tuple] = {}
     joined: dict = {}
 
+    def total(terms, shape) -> int:
+        """A sum of arrays that are formed: maybe one there is already."""
+        if len(terms) == 1 and terms[0][0] == ONE:
+            return terms[0][1]
+        out = new(shape)
+        nodes.append(Node(SUM, out, terms))
+        return out
+
+    # Neither of the next two may call the other: they would be a cycle.
     def joint(terms) -> list:
         """The terms, with those of ``lifts`` as one array, formed now."""
         found = [(c, *lifts[v]) for c, v in terms if v in lifts]
@@ -786,7 +846,7 @@ def transpose(plan: Plan, needs, given):
                 both = [[(c, v) for c, f, v in own if f == on] for on in (False, True)]
                 shapes_ = op.ishape, (len(op.axes), *op.ishape)
                 joined[id(op), own] = [
-                    formed(some, shape) if some else None
+                    total(some, shape) if some else None
                     for some, shape in zip(both, shapes_, strict=True)
                 ]
             given = joined[id(op), own]
@@ -798,13 +858,7 @@ def transpose(plan: Plan, needs, given):
         return terms
 
     def formed(terms, shape) -> int:
-        """The sum as an array, maybe one there is already."""
-        terms = joint(terms)
-        if len(terms) == 1 and terms[0][0] == ONE:
-            return terms[0][1]
-        out = new(shape)
-        nodes.append(Node(SUM, out, terms))
-        return out
+        return total(joint(terms), shape)
 
     incoming = []
     for v, on in zip(plan.outputs, given, strict=True):
@@ -1054,6 +1108,7 @@ class Compiled:
         entries = sum(math.prod(self.cells[k]) for k in own)
         self.vectors = entries / max(math.prod(shapes[0]), 1)
         self._programs, self._views = {}, {}
+        self._one = threading.Lock()  # a run at a time: the arrays' places are its own
         like = torch.empty((), dtype=dtype, device=device)
         self.like = like.expand(shapes[0])
         solves = [s for s in steps if s.kind == SOLVE]
@@ -1243,6 +1298,10 @@ class Compiled:
     def run(self, values, inputs):
         """The outputs' arrays, and the numbers of the operations that have
         one."""
+        with self._one:
+            return self._run(values, inputs)
+
+    def _run(self, values, inputs):
         for o, s in zip(self.ops, self.steps, strict=False):
             for i, (c, _) in zip(_places(s), s.source, strict=False):
                 o.c[i] = _number(c, values)
@@ -1258,12 +1317,14 @@ class Compiled:
         empty = pool.buffers
         given = {self.cell[v]: t for v, t in zip(self.inputs, inputs, strict=True)}
         # Only an operator that Python starts asks what memory there is.
-        alone = all(p.native for p in self._programs.values())
-        room = _stream.reserve(self.like, self.vectors)
-        with contextlib.nullcontext() if alone else room:
+        if all(p.native for p in self._programs.values()):
+            room = contextlib.nullcontext()
+        else:
+            room = _stream.reserve(self.like, self.vectors)
+        with room:
             pool.buffers = [
                 (
-                    given[i].detach().resolve_conj().contiguous()
+                    _plain(given[i])
                     if i in given
                     else torch.empty(b.shape, dtype=b.dtype, device=self.device)
                 )
