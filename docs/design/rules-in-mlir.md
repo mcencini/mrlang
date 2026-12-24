@@ -76,6 +76,9 @@ What it still takes, not measured here:
 | slices, sets of maps, phases of slices | `_encodings._with_sets`, `_slices` | the same pattern |
 | stack of stars as a plane's function | `_encodings._stack`, `_stack_plane` | pattern; "is a stack" is a fact |
 | blocks that do not meet: normal of each | `_algebra._Block._normal`, `_total` | patterns on `mri.sum`, `mri.block` |
+| sums: nested ones opened, equal terms gathered, zeros dropped; a product with a zero in it | `_algebra._total`, `_linop._simplest` | patterns on `mri.sum` |
+| normal of ramp resampling as one matrix, of motion by shots as one pass | `RampResampling._normal`, `_ShotLines._normal` | patterns, small |
+| normal of an operator over several cards: a sum of the parts' normals | `_distributed._normal` | the pattern of `mri.sum`, once parts are terms |
 | axis order of a solve | `_layout._flat` | rewrite; whether it pays stays with the planner |
 | circulant preconditioner from a normal operator | `_precond._of_encoding`, `_within`, `_one_coil` | pattern, last |
 | a run of factors a kernel exists for | `_apply._plan` | split by the passes `rules.h` finds, then the catalog |
@@ -131,8 +134,12 @@ gap marked "?" has never been measured.
    rules are deleted: without `rewrite_cpu.so` no product can be made.
 3. Sums and blocks that share both ends: items, segments, slices, sets of maps.
    This is where new combinations start to work without a case of their own.
-4. Labels: slabs, readout, fold, axis order. Then the planner in C++.
-5. Handmade kernels one by one, pairs first.
+4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
+   short transform, stack of stars, samples on the grid.
+5. Labels: slabs, readout, axis order, where a product is split into kernels.
+   Then the planner in C++.
+6. The small ones: ramp, motion, several cards, the circulant preconditioner.
+7. Handmade kernels one by one, pairs first.
 
 A step is done when the text of every form in the catalog is unchanged
 (`tools/build_lines.py --emit`, `both_parities(catalog())`), the tests of the
