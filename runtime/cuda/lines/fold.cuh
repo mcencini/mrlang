@@ -25,6 +25,8 @@
 #include "lines.cuh"
 
 #ifndef __CUDACC__
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vector>
 #endif

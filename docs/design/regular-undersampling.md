@@ -123,6 +123,9 @@ solve's order; 10 for the others), ms and MiB at the peak:
 | 32 x 432 x 496 | 139 / 314 | 115 / 261 | **72 / 104** |
 | 40 x 270 x 310 | 59 / 153 | 55 / 153 | **30 / 32** |
 
+With a known phase and real images (partial Fourier) the phase goes into the maps of the places at hand:
+40 x 270 x 310, 10 iterations, 94 / 181 to 53 / 31.
+
 So such a solve goes through a few places at a time (`_places.plan`), where it held the whole volume before.
 With 4 iterations it takes 63 ms for 59, or 164 for 116, and the same small memory. Timings on this machine
 vary by a fifth between runs.

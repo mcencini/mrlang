@@ -97,8 +97,9 @@ def plan(
         return None
     device = _stream._device(device)
     inner, real = _layout._constrained(normal)
-    flat = None if real is not None else _layout._flat(inner)
-    if flat is None:
+    flat = _layout._flat(inner)
+    # Real images on a card: a pass more on either side, not timed yet.
+    if flat is None or (real is not None and device.type != "cpu"):
         return None
     priors = [_layout.moved(p, flat.order) for p in priors]
     if not all(p is not None and _apart(p, b.dim()) for p in priors):
@@ -116,17 +117,22 @@ def plan(
         small = vectors * b.numel() * b.element_size() < SMALL
         if size >= count or small or not worth:
             return None
-    return Places(flat, priors, b, device, max(1, min(size, count)))
+    return Places(flat, priors, b, device, max(1, min(size, count)), real)
 
 
 class Places:
-    """The operator and the priors for ``size`` places, and what fills them."""
+    """The operator and the priors for ``size`` places, and what fills them.
+    ``real``: the ``RealPart`` on either side of the operator, whose phase goes
+    into the maps of the places at hand."""
 
-    def __init__(self, flat, priors, b, device, size: int) -> None:
+    def __init__(self, flat, priors, b, device, size: int, real=None) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
         self.maps = flat.room(size, device)
         self.normal = flat.around(self.maps, flat.between.to(device))
+        self.phase = None if real is None else real.scale
+        if real is not None:
+            self.normal = _layout.real_around(self.normal, device)
         #: Stands for one array of the solver.
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
         self._at = -1
@@ -148,7 +154,7 @@ class Places:
 
     def _open(self, at: int) -> None:
         if at != self._at:
-            self.flat.fill(self.maps, at)
+            self.flat.fill(self.maps, at, self.phase)
             for p in self.priors:
                 if hasattr(p, "fill"):
                     p.fill(at, self.size, self.device)
