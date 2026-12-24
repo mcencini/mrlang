@@ -194,3 +194,22 @@ def test_maps_kept_as_kernels(monkeypatch, axis, rank, wide):
     monkeypatch.setattr(_coils._Bank, "make", None)  # the whole bank never exists
     x = mr.cg(mr.Sense(C, **given).N, b, lam=0.1, iters=8)
     _close(mr.cg(mr.Sense(full, **given).N, b, lam=0.1, iters=8), x, 2e-6)
+
+
+@pytest.mark.parametrize("kernels", [False, 6])
+def test_a_stack_of_stars(both, kernels):
+    """The same spokes at every kz: every slice is a problem of its own."""
+    g = torch.Generator().manual_seed(9)
+    turn = torch.arange(15) * 2.4
+    r = torch.linspace(-10, 9, 40)
+    plane = r[None, :, None] * torch.stack([turn.cos(), turn.sin()], -1)[:, None]
+    kz = (torch.arange(11.0) - 5).repeat_interleave(15)
+    traj = torch.cat([plane.repeat(11, 1, 1), kz[:, None, None].expand(-1, 40, 1)], -1)
+    maps = torch.randn(3, 11, 20, 20, dtype=torch.complex64, generator=g)
+    E = mr.Sense(maps, traj=traj, kernels=kernels)
+    b = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+
+    def run():
+        return mr.fista(E.N, b, P.Wavelet((1, 2), 0.05), step=0.02, iters=7)
+
+    _close(*both(run, 4), 2e-6)
