@@ -632,13 +632,36 @@ inline void ask_for(const void* from, size_t bytes)
 		__builtin_prefetch((const void*)at, 0, 3);
 }
 
+/* An entry by its two numbers: copied as a whole, clang takes it for one of
+ * eight bytes and does not vectorize the loop around it. */
+inline cplx at(const cplx* p, size_t i)
+{
+	const float* const f = (const float*)p;
+	cplx v;
+
+	v.x = f[2 * i];
+	v.y = f[2 * i + 1];
+	return v;
+}
+
+inline void put(cplx* p, size_t i, cplx v)
+{
+	float* const f = (float*)p;
+
+	f[2 * i] = v.x;
+	f[2 * i + 1] = v.y;
+}
+
+inline cplx at(const Maps& m, size_t c, size_t g) { return at(m.w + c * m.apart, g); }
+inline cplx at(const PairMaps& m, size_t c, size_t g) { return m(c, g); }
+
 /* sum += a map, and back; loops the compiler vectorizes. */
 template <class Map>
 void onto(cplx* __restrict sum, const cplx* __restrict in, const Map map, size_t coil, size_t g, size_t n)
 {
 	MRLANG_APART
 	for (size_t x = 0; x < n; x++)
-		sum[x] = cadd(sum[x], cmul(in[x], map(coil, g + x)));
+		put(sum, x, cadd(at(sum, x), cmul(at(in, x), at(map, coil, g + x))));
 }
 
 template <class Map>
@@ -646,14 +669,34 @@ void back_from(cplx* __restrict out, const cplx* __restrict sum, const Map map, 
 {
 	MRLANG_APART
 	for (size_t x = 0; x < n; x++)
-		out[x] = cadd(out[x], cmulc(sum[x], map(coil, g + x)));
+		put(out, x, cadd(at(out, x), cmulc(at(sum, x), at(map, coil, g + x))));
 }
 
 inline void turned(cplx* __restrict v, const cplx* __restrict from, cplx by, size_t n)
 {
 	MRLANG_APART
 	for (size_t x = 0; x < n; x++)
-		v[x] = cmul(from[x], by);
+		put(v, x, cmul(at(from, x), by));
+}
+
+/* By the weights of neighbours, `step` apart: one for all, or one for each. */
+inline void weighted(cplx* __restrict v, const float* __restrict w, size_t step, size_t n)
+{
+	const float all = w[0];
+
+	if (0 == step)
+		MRLANG_APART
+		for (size_t x = 0; x < n; x++)
+			put(v, x, cscale(at(v, x), all));
+
+	else if (1 == step)
+		MRLANG_APART
+		for (size_t x = 0; x < n; x++)
+			put(v, x, cscale(at(v, x), w[x]));
+
+	else
+		for (size_t x = 0; x < n; x++)
+			put(v, x, cscale(at(v, x), w[x * step]));
 }
 
 /* `sets` times P short lines of n places side by side, along the lines. */
@@ -721,7 +764,7 @@ void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size
 
 					MRLANG_APART
 					for (size_t x = 0; x < n; x++)
-						joined[x] = cadd(joined[x], cmul(from[x], by));
+						put(joined, x, cadd(at(joined, x), cmul(at(from, x), by)));
 				}
 
 				line = joined;
@@ -730,11 +773,8 @@ void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size
 			if (nullptr != f.weights) {
 
 				const float* const w = f.weights + (L ? row : e) * f.apart[0] + (L ? e : row) * f.apart[1] + x0 * f.apart[2];
-				const size_t step = f.apart[2];
 
-				MRLANG_APART
-				for (size_t x = 0; x < n; x++)
-					line[x] = cscale(line[x], w[x * step]);
+				weighted(line, w, f.apart[2], n);
 			}
 
 			for (size_t b = 0; (B > 1) && (b < B); b++) {
@@ -758,13 +798,16 @@ void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size
 	for (size_t k = 0; k < B * M * P; k++) {
 
 		cplx* const __restrict to = f.dst + place[k];
+		const cplx* const __restrict from = out + k * n;
+		const cplx by = phases[k];
+		const float scale = f.scale;
 		const bool adds = f.adds;
 
 		MRLANG_APART
 		for (size_t x = 0; x < n; x++) {
 
-			const cplx v = cscale(cmulc(out[k * n + x], phases[k]), f.scale);
-			to[x] = adds ? cadd(v, to[x]) : v;
+			const cplx v = cscale(cmulc(at(from, x), by), scale);
+			put(to, x, adds ? cadd(v, at(to, x)) : v);
 		}
 	}
 }
@@ -867,7 +910,7 @@ void folded_plane(const Folded& f, const Falls& falls, const Map& map, cplx* roo
 
 	MRLANG_APART
 	for (size_t g = 0; g < plane; g++)
-		in[g] = cmul(src[g], phases[g]);
+		put(in, g, cmul(at(src, g), at(phases, g)));
 
 	memset((void*)out, 0, sizeof(cplx) * plane);
 
@@ -900,15 +943,8 @@ void folded_plane(const Folded& f, const Falls& falls, const Map& map, cplx* roo
 
 			const size_t inner = f.along ? f.P : f.rows, step = f.apart[1];
 
-			for (size_t t = 0; t < S; t += inner) {
-
-				const float* const __restrict w = f.weights + t / inner * f.apart[0];
-				cplx* const __restrict v = line + t;
-
-				MRLANG_APART
-				for (size_t k = 0; k < inner; k++)
-					v[k] = cscale(v[k], w[k * step]);
-			}
+			for (size_t t = 0; t < S; t += inner)
+				weighted(line + t, f.weights + t / inner * f.apart[0], step, inner);
 		}
 
 		for (size_t b = 0; (B > 1) && (b < B); b++) {
@@ -918,7 +954,7 @@ void folded_plane(const Folded& f, const Falls& falls, const Map& map, cplx* roo
 
 			MRLANG_APART
 			for (size_t t = 0; t < S; t++)
-				to[t] = cmulc(joined[t], turn[t]);
+				put(to, t, cmulc(at(joined, t), at(turn, t)));
 		}
 
 		if (f.transformed)
@@ -929,13 +965,14 @@ void folded_plane(const Folded& f, const Falls& falls, const Map& map, cplx* roo
 	}
 
 	cplx* const __restrict to = f.dst;
+	const float scale = f.scale;
 	const bool adds = f.adds;
 
 	MRLANG_APART
 	for (size_t g = 0; g < plane; g++) {
 
-		const cplx v = cscale(cmulc(out[g], phases[g]), f.scale);
-		to[g] = adds ? cadd(v, to[g]) : v;
+		const cplx v = cscale(cmulc(at(out, g), at(phases, g)), scale);
+		put(to, g, adds ? cadd(v, at(to, g)) : v);
 	}
 }
 
