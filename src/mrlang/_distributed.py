@@ -36,6 +36,7 @@ import torch.distributed as dist
 
 from . import _stream
 from ._autograd import live, recorded, remember
+from ._coils import CoilKernels
 from ._linop import LinearOperator, _product, bare
 
 # --- between processes ------------------------------------------------------------
@@ -135,11 +136,15 @@ class Part:
 def _cut(op: LinearOperator, part: Part) -> LinearOperator:
     """The share of ``op`` along the axis its factors never mix, the coils: how
     the memory planner takes a slab of it (``_stream._restrict``)."""
+    from ._nufft import NUFFT
+
     order = list(reversed(op._factors()))
     first = next((k for k, _ in _stream._starts(order)), None)
     builders, present = [], False
     for f in order[first:] if first is not None else []:
         got = _stream._restrict(f, present)
+        if got is None and present and isinstance(f, NUFFT):
+            got = True, f._slab  # a series' transforms, coils first
         if got is None:
             builders = []
             break
@@ -198,6 +203,19 @@ def _toeplitz_parts(op: LinearOperator):
     return None
 
 
+def _held(C) -> torch.Tensor:
+    """What the maps are kept as, coils first: themselves, or their k-space
+    kernels.  Asking kernels for ``weights`` would make every map."""
+    return C.kernels if isinstance(C, CoilKernels) else C.weights
+
+
+def _with_maps(C, held: torch.Tensor) -> LinearOperator:
+    """``C`` with the maps, or the kernels, of other coils."""
+    if isinstance(C, CoilKernels):
+        return CoilKernels(held, C.ishape, C.oversampling, C.scale)
+    return _stream._restrict(C, False)[1](held.shape[0], lambda _: held)
+
+
 def _wish(ops, count: int, low_memory: bool | None) -> tuple | None:
     """What this process would do about the function of ``A^H A``, and what
     must be the same in all of them for it to be divided."""
@@ -205,12 +223,16 @@ def _wish(ops, count: int, low_memory: bool | None) -> tuple | None:
     if any(f is None for f in found):
         return None
     keys = {T._samples_key()[:3] for T, _ in found}
-    kinds = {(C.weights.dtype, C.weights.shape[1:], C.pairs) for _, C in found}
+    kinds = {
+        (type(C).__name__, _held(C).dtype, _held(C).shape[1:], C.pairs)
+        for _, C in found
+    }
     if len(keys) > 1 or len(kinds) > 1:
         return None
     T, C = found[0]
-    maps = C.weights.numel() * C.weights.element_size() // C.weights.shape[0] * count
-    maps *= max(c.weights.shape[0] for _, c in found)
+    one = _held(C)[0]
+    maps = one.numel() * one.element_size() * count
+    maps *= max(_held(c).shape[0] for _, c in found)
     return T._divides(count, maps, low_memory), (keys.pop(), str(kinds.pop()))
 
 
@@ -265,19 +287,17 @@ def _divided(ops, first: int, count: int, coils: list, splits: int, group):
     teams = [range(k // team * team, k // team * team + team) for k in range(count)]
     found = {first + i: _toeplitz_parts(op) for i, op in enumerate(ops)}
     maps = _neighbours_maps(
-        {k: C.weights for k, (_, C) in found.items()}, coils, teams, len(ops), group
+        {k: _held(C) for k, (_, C) in found.items()}, coils, teams, len(ops), group
     )
     parts, makers = [], []
     for k, (T, C) in found.items():
         w, n = maps[k], maps[k].shape[0]
         at = sum(coils[j] for j in teams[k] if j < k)
-        make = _stream._restrict(C, False)[1]
-        own = make(coils[k], lambda _, w=w, at=at, k=k: w.narrow(0, at, coils[k]))
-        parts.append(T @ own)
+        parts.append(T @ _with_maps(C, w.narrow(0, at, coils[k])))
         unit = T._slab(n, None)
         bits = k % team
         unit._part = tuple(bits >> (splits - 1 - a) & 1 for a in range(splits))
-        makers.append(unit @ make(n, lambda _, w=w: w))
+        makers.append(unit @ _with_maps(C, w))
     return parts, makers
 
 
