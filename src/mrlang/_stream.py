@@ -62,8 +62,10 @@ HEADROOM = 0.2  # the share of free memory that is never planned for
 #: two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
-#: On the CPU, maps kept as k-space kernels are all made, once, up to this many
-#: bytes: what a cache holds.
+#: Maps kept as k-space kernels are all made, once, up to this many bytes: what
+#: a cache holds.  Beyond it a coil at a time, which takes a card little longer
+#: (A40, 32 coils of 128^3, rank 4: 150 ms against 146 a normal product, and
+#: 512 MiB of maps less).
 _ALL_MADE = 32 << 20
 #: What an operator is taken to need beside its input and output, in arrays of
 #: a solver: the Toeplitz pairs work in one, with a coil map's slots or the
@@ -678,9 +680,9 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             budget = _allowed(free, s)
     if s.slab is not None:
         slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
-    elif walks and made_later * split.count > _ALL_MADE and device.type == "cpu":
+    elif walks and made_later * split.count > _ALL_MADE:
         # Making a map takes a write of a volume, little beside its transforms,
-        # and a line kernel has all threads at work on one coil.
+        # and a line kernel has all threads, or the card, at work on one coil.
         slab, why = 1, "coil maps made from their kernels a coil at a time"
     elif walks:
         # bartorch's pair kernels take every coil in one call for the same
