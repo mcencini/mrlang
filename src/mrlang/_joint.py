@@ -156,14 +156,23 @@ def SmoothMaps(  # noqa: N802
         squares = squares + ((k / w) ** 2).reshape(-1, *(1,) * (len(spatial) - 1 - i))
     weights = ((1 + a * squares) ** (-b / 2)).to(device, torch.float32)
     inside = (slice(None), *block)
+    held = {weights.device: (weights, matrices)}
+
+    def on(device: torch.device):
+        """The weights and matrices where the coefficients are."""
+        if device not in held:
+            held[device] = weights.to(device), [t.to(device) for t in matrices]
+        return held[device]
 
     def forward(c: torch.Tensor) -> torch.Tensor:
+        weights, matrices = on(c.device)
         m = c[inside] * weights
         for turns in matrices:  # the first axis goes last each time
             m = torch.tensordot(m, turns, dims=([1], [1]))
         return m.contiguous()
 
     def adjoint(m: torch.Tensor) -> torch.Tensor:
+        weights, matrices = on(m.device)
         for turns in matrices:
             m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
         c = torch.zeros(narrow, dtype=m.dtype, device=m.device)

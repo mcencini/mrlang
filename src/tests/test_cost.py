@@ -227,3 +227,23 @@ def test_frequency_sets_or_zero_filling_is_a_matter_of_time_and_memory():
 
     assert gain((96, 96, 96), (False,) * 3) > gain((384, 384), (False,) * 2) > 1
     assert gain((386, 386), (False,) * 2) > 3  # the sets are at a slow length
+
+
+def test_pair_kernels_are_counted_with_the_slots_they_take(monkeypatch):
+    import mrlang as mr
+    from mrlang import _nufft, _stream
+
+    monkeypatch.setattr(_stream, "free_memory", lambda device: 40 << 30)
+    card = torch.device("cuda")
+    # A pair of sets at rank 4 in bfloat16, 256^3 and 192^3.
+    large, small = (2 * 2 * 10 * n**3 for n in (256, 192))
+    with mr.memory(budget=2 << 30):
+        assert _nufft._slots(large, card) == 1
+        assert _nufft._pairs_fit(large, True, card)
+        assert _nufft._pairs_fit(small, True, card)
+        assert not _nufft._pairs_fit(large, False, card)
+    with mr.memory(budget=1 << 30):
+        assert not _nufft._pairs_fit(large, True, card)
+    with mr.memory(budget=8 << 30):
+        assert _nufft._slots(large, card) == 2
+        assert _nufft._pairs_fit(large, True, card)

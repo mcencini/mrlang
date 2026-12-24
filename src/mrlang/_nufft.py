@@ -299,7 +299,11 @@ class _Crossing:
             two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(_slots(host, device) if two and len(host) > 1 else 1)
+                for _ in range(
+                    _slots(host[0].numel() * host.element_size(), device)
+                    if two and len(host) > 1
+                    else 1
+                )
             ]
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
@@ -579,7 +583,9 @@ def _around(middle) -> LinearOperator:
     return N
 
 
-def _slots(host: torch.Tensor, device: torch.device) -> int:
+def _slots(slot: int, device: torch.device) -> int:
+    """How many units of a function kept on the host, `slot` bytes each, a
+    card holds at a time: two, one of them on its way, where that is cheap."""
     if SLOTS is not None:
         return SLOTS
     from . import _stream
@@ -588,8 +594,23 @@ def _slots(host: torch.Tensor, device: torch.device) -> int:
     budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
     if s.budget is not None:
         budget = min(budget, s.budget)
-    slot = host[0].numel() * host.element_size()
     return 2 if slot <= budget // 8 else 1
+
+
+def _pairs_fit(pair: int, on_host: bool, device: torch.device) -> bool:
+    """Whether the pair kernels are a default: what they hold on the card, the
+    slots of a pair (`pair` bytes each) or all four pairs of a small function,
+    takes at most half of the budget.  The slots are those the walk will take:
+    counted as two where it takes one, 256^3 at rank 4 under 2 GB went to the
+    sets (A40, 2 coils: 648 ms and 4900 MiB, against 166 ms and 3360 MiB for
+    the pairs in one slot)."""
+    from . import _stream
+
+    s = _stream._SETTINGS.get()
+    budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+    if s.budget is not None:
+        budget = min(budget, s.budget)
+    return pair * (_slots(pair, device) if on_host else 4) <= budget // 2
 
 
 #: The number of axes folded while a function is made; None: from memory.
@@ -1169,20 +1190,12 @@ class NUFFT(LinearOperator):
                     torch.bfloat16 if pairs_on_host else None
                 )
             if paired and self.toeplitz is True:
-                # By default only while what these kernels hold on the card
-                # (two slots of a pair, or all eight sets of a small
-                # function) takes at most half of the budget.
                 # RTX 4060, 192^3, everything resident: 4 coils 72 ms
                 # against 247 ms for the generated set kernels, same result
                 # to 5e-7; 4 coefficients 62 ms against 234 ms.
                 size = 2 if self._pairs_kept is torch.bfloat16 else 4
-                sets_held = 4 if pairs_on_host else 8
-                need = size * sets_held * entries * math.prod(self.spatial)
-                settings = _stream._SETTINGS.get()
-                budget = int(_stream.free_memory(device) * (1.0 - settings.headroom))
-                if settings.budget is not None:
-                    budget = min(budget, settings.budget)
-                paired = need <= budget // 2
+                pair = 2 * size * entries * math.prod(self.spatial)
+                paired = _pairs_fit(pair, pairs_on_host, device)
             if paired:
                 streamed = False
         # bartorch's octet kernels, by hand for now: all eight sets at once

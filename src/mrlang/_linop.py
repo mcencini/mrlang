@@ -206,6 +206,8 @@ class LinearOperator:
 
     @property
     def H(self) -> LinearOperator:
+        if "_hermitian" in self.__dict__:
+            return self
         # Kept: the compiled kernel hangs on the operator object.
         kept = self._kept
         if "H" in kept:
@@ -227,6 +229,9 @@ class LinearOperator:
             with contextlib.nullcontext() if live(self) else outside_transforms():
                 made = make() if make is not None else None
                 kept["N"] = self._normal() if made is None else made
+            # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
+            # run the kernels it has.
+            kept["N"].__dict__["_hermitian"] = True
         return kept["N"]
 
     def _reversed(self) -> LinearOperator:

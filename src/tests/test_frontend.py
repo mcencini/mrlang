@@ -2045,6 +2045,10 @@ def _host_line_kernel(op, tmp_path, define=()):
         [cxx, *flags, str(unit), str(lines / "support.cu"), "-o", str(lib)],
         check=True,
     )
+    if "MRLANG_LINES_LIBRARY" in define:  # which calls the runtime library
+        from mrlang import _runtime
+
+        _runtime.cpu_lines()
     lib = ctypes.CDLL(str(lib))
     lib.k.library = lib
     return lib.k, weights
@@ -2333,6 +2337,12 @@ def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
     y = (maps.conj() * y).sum(0) if coils else y
     want = real(torch.einsum("bk...,b...->k...", W.conj(), y))
     _against_the_plain_way(lambda _: want, made, x, g)
+    if coils and len(shape) == 2:
+        # The CPU library's own way: the model once an image for all coils.
+        library = tmp_path / "library"
+        library.mkdir()
+        made = _host_line_kernel(J.H @ op @ J, library, ("MRLANG_LINES_LIBRARY",))
+        _against_the_plain_way(lambda _: want, made, x, g)
 
 
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
@@ -2400,6 +2410,12 @@ def test_generated_line_kernels_load_through_a_joint_derivative_on_the_host(
         ]
     )
     _against_the_plain_way(lambda _: want, made, x, g)
+    if len(shape) == 2:
+        # The CPU library's own way: the model once an image for all coils.
+        library = tmp_path / "library"
+        library.mkdir()
+        made = _host_line_kernel(J.H @ op @ J, library, ("MRLANG_LINES_LIBRARY",))
+        _against_the_plain_way(lambda _: want, made, x, g)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -3195,6 +3211,7 @@ def test_function_shared_by_operators_over_the_same_samples():
     traj = (torch.rand(500, 2, generator=g) - 0.5) * 24
     w = torch.rand(500, generator=g) + 0.5
     maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g)
+    gc.collect()  # what earlier tests left would go halfway through this one
     before = len(_nufft._FUNCTIONS)
     A = mr.Sense(maps, traj=traj, weights=w)
     B = mr.Sense(2 * maps, traj=traj.clone(), weights=w.clone())
@@ -3899,7 +3916,7 @@ def test_units_add_into_one_answer_on_a_card(splits):
     assert _runtime.LINE_CALLS["plain"] == was["plain"]
     if splits:
         # Every coil in one call, so that a unit is one kernel and adds.
-        assert E.N.state.get("adds") is True
+        assert any(k.startswith("adds") and v for k, v in E.N.state.items())
 
 
 @pytest.mark.parametrize("spatial", [(12, 16), (8, 10, 12)])
