@@ -501,19 +501,38 @@ def find_split(op: LinearOperator) -> Split | None:
         count = core[0].ishape[0] if present else core[0].oshape[0]
         if count > 1:
             pre, post = order[:start], order[stop:]
-            if found is not None and not state:
+            if found is not None:
                 # Maps in front of the coils' (segments): they go into every
                 # coil, as in the kernel of the whole operator.
+                into = pre if state else (*pre, *post)
                 if any(_transforms(f) for f in post) or not all(
                     isinstance(f.op if isinstance(f, _Adjoint) else f, Multiply)
-                    for f in (*pre, *post)
+                    for f in into
                 ):
                     continue
-                same = [lambda n, take, f=f: f for f in (*pre, *post)]
+                # The samples of the coils are laid out one behind the other;
+                # that is only better than slabs with a transform in them if
+                # the first one has none.
+                if state and any(_transforms(f) for f in found.core):
+                    continue
+                same = [lambda n, take, f=f: f for f in into]
                 builders = [*same[: len(pre)], *builders, *same[len(pre) :]]
-                core, pre, post = [*pre, *core, *post], [], []
-            elif found is not None:
-                continue
+                core, pre = [*pre, *core], []
+                if not state:
+                    core, post = [*core, *post], []
+            elif (
+                not state
+                and len(post) == 1
+                and isinstance(post[0], _Adjoint)
+                and isinstance(post[0].op, Multiply)
+                and len(post[0].op.ishape) < len(post[0].op.oshape)
+            ):
+                # The segments' maps after the coils', on the way back: into
+                # every coil too, and the slabs add up one image, not one a
+                # segment.
+                last = post[0]
+                builders = [*builders, lambda n, take, f=last: f]
+                core, post = [*core, last], []
             found = Split(pre, core, builders, post, count, present, not state)
             if not any(_transforms(f) for f in post):
                 break
@@ -814,6 +833,15 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
     ]
     if where:
         lines.append("  " + "; ".join(where))
+    if any(type(getattr(f, "op", f)).__name__ == "Coils" for f in split.core):
+        maps = sum(w.numel() * w.element_size() for w in split.weights)
+        if 8 * maps > c.budget:
+            lines.insert(
+                0,
+                f"  the coil maps and what is sliced with them take {_mib(maps)}: "
+                "kernels=24 in mr.Sense keeps the maps in less than 1 MiB a coil "
+                "and smooths them slightly",
+            )
     if c.host and c.streams == 1 and c.device.type == "cuda":
         lines.append(
             "  transfers do not overlap the arithmetic: page-lock the host arrays with mr.pin(...)"  # noqa: E501

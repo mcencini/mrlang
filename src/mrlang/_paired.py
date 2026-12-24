@@ -168,7 +168,7 @@ class Pairs(LinearOperator):
         if isinstance(right, CoilKernels):
             if right.oshape[1:] != self.ishape[1:]:
                 return None
-            made = OneByOne(right.kernels, right.spatial, self.device)
+            made = OneByOne(right, self.device)
             return Pairs(right.ishape, self.sets, made, self.state, self.device)
         maps = getattr(right, "weights", None)
         if isinstance(right, Coils) and maps is not None and maps.dim() == 5:
@@ -349,7 +349,7 @@ class Octet(LinearOperator):
         from ._linop import Coils
 
         if isinstance(right, CoilKernels):
-            made = OneByOne(right.kernels, right.spatial, self.state["device"])
+            made = OneByOne(right, self.state["device"])
             return Octet(right.ishape, maps=made, state=self.state)
         maps = getattr(right, "weights", None)
         ok = (

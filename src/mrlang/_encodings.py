@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 import torch
 
+from . import _coils
 from ._linop import (
     FFT,
     Coils,
@@ -40,6 +41,7 @@ def Sense(  # noqa: N802
     positions: torch.Tensor | None = None,
     sets: bool = False,
     slice_phase: torch.Tensor | None = None,
+    kernels: bool | int | Sequence[int] = False,
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
@@ -102,11 +104,25 @@ def Sense(  # noqa: N802
         bartorch's phase-per-set form.  With a trajectory it is
         ``(sets, *samples)``, or over the leading sample axes alone (a
         phase per shot).
+    kernels : bool, int or a size per axis
+        ``True``: ``maps`` are k-space kernels ``(coils, *size)``, as NLINV
+        finds them, and ``image_shape`` gives the image's size.  Full maps are
+        never made: a coil's map is made on the device when its turn comes, and
+        the next one takes its place.  A number, such as 24: the kernels are
+        made from full ``maps``, the centre of each map's spectrum, which
+        smooths the maps slightly.  A ``CoilKernels`` as ``maps`` is taken as it
+        is, with its oversampling and scale.  Not with ``sets`` or ``storage``.
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
         ``stack=False`` keeps a stack of stars or spirals as the 3-D
         transform it was given as.
     """
+    if kernels is not False or isinstance(maps, _coils.CoilKernels):
+        if sets or slice_phase is not None or storage is not None:
+            raise ValueError("kernels go with one set of maps and no storage")
+        if image_shape is None and mask is not None and kernels is True:
+            image_shape = _covered(maps.dim() - 1, mask, basis)
+        maps = _coils.read_maps(maps, kernels, image_shape)
     if sets or slice_phase is not None:
         if positions is not None or isinstance(basis, tuple | list):
             raise ValueError(
@@ -151,7 +167,7 @@ def Sense(  # noqa: N802
             f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)}, "  # noqa: E501
             f"not {image_shape}"
         )
-    C = Coils(maps, image_shape, storage=storage)
+    C = _coils.coils_of(maps, image_shape, storage)
     if traj is not None:
         if mask is not None:
             raise ValueError("a trajectory takes weights, not a mask")
@@ -200,6 +216,20 @@ def Sense(  # noqa: N802
     if basis is not None:
         A = Mix(basis.T, (coils, *image_shape), axis=1) @ A
     return A if mask is None else Sampling(mask, A.oshape) @ A
+
+
+def _covered(ndim: int, mask: torch.Tensor, basis) -> tuple[int, ...]:
+    """The image under a mask that has all of its sizes."""
+    spatial = tuple(mask.shape[-ndim:])
+    if isinstance(basis, tuple | list):
+        return (
+            *(
+                n if B is None else B.shape[0]
+                for n, B in zip(mask.shape, basis, strict=False)
+            ),
+            *spatial,
+        )
+    return spatial if basis is None else (basis.shape[0], *spatial)
 
 
 def DynamicNUFFT(  # noqa: N802
@@ -310,7 +340,7 @@ def items_normal(normals, coils, spatial, maps=None, storage=None):
         terms.append((scale, op))
     if maps is None:
         return total(terms)
-    C = Coils(maps, (count, *spatial), storage=storage)
+    C = _coils.coils_of(maps, (count, *spatial), storage=storage)
     return total([(a, C.H @ op @ C) for a, op in terms])
 
 
@@ -338,7 +368,7 @@ def _side_by_side(normals, lead, maps, storage) -> LinearOperator | None:
     N = Z.H @ F.H @ middle @ F @ Z
     if maps is None:
         return N
-    C = Coils(maps, N.ishape[1:], storage=storage)
+    C = _coils.coils_of(maps, N.ishape[1:], storage=storage)
     return C.H @ N @ C
 
 
@@ -457,6 +487,7 @@ def _over_axes(
         mask is not None
         and kept
         and items
+        and not isinstance(maps, _coils.KernelMaps)  # one axis before the grid
         and _items_together(maps, count, B.shape[0], spatial, False)
     ):
         # A mask over items and frames: one operator for all the items, the
@@ -501,7 +532,7 @@ def _over_axes(
         # item by item; 6 items of 48^3: 9.4 against 9.4 ms.
         together = (count, *spatial)
         lay = Reshape(together, shape)
-        C = Coils(maps.unsqueeze(1), together, storage=storage)
+        C = _coils.coils_of(maps.unsqueeze(1), together, storage=storage)
         axes = range(2, 2 + len(spatial))
         inner = Sampling(per_item(mask), C.oshape) @ FFT(C.oshape, axes=axes) @ C
         E = inner @ lay
@@ -682,7 +713,7 @@ def Segmented(  # noqa: N802
     if (
         len(factors) == 2
         and isinstance(factors[0], NUFFT)
-        and type(factors[1]) is Coils
+        and isinstance(factors[1], Coils)
     ):
         T, C = factors
         spatial = T.spatial
@@ -702,8 +733,8 @@ def Segmented(  # noqa: N802
                 >= (SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * count) * math.prod(spatial)
             )
         ):
-            kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
-            maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
+            kept = torch.bfloat16 if C.pairs else None
+            maps = _coils.maps_of(C)
             weights = (
                 None if T.weights is None else T.weights * math.sqrt(math.prod(spatial))
             )
@@ -719,14 +750,15 @@ def Segmented(  # noqa: N802
                 max_batch=T.max_batch,
                 basis=b.to(T.traj.device),
                 storage=T.storage,
-            ) @ Coils(maps.unsqueeze(1), (count, *spatial), storage=kept)
+            ) @ _coils.coils_of(maps.unsqueeze(1), (count, *spatial), storage=kept)
             return E @ Multiply(c.to(T.traj.device), spatial)
     # Cartesian: ``Sense(maps, mask=...)`` without a basis.  The image times
     # each segment's ``c`` is a stack of images through one coil loop and
     # one transform, and ``b`` adds the segments at every sample: a matrix
     # of one row there, as the phases of simultaneous slices are added
     # (``_slices``; bartorch ``_SegmentedSense`` over a Cartesian encoding).
-    cartesian = [type(f) for f in factors] in ([FFT, Coils], [Sampling, FFT, Coils])
+    kinds = [Coils if isinstance(f, _coils.CoilKernels) else type(f) for f in factors]
+    cartesian = kinds in ([FFT, Coils], [Sampling, FFT, Coils])
     if cartesian and form != "chains":
         from ._shape import Reshape
 
@@ -737,7 +769,7 @@ def Segmented(  # noqa: N802
             tuple(F.axes) == axes
             and F.centered
             and not getattr(F, "inverse", False)
-            and C.weights.dim() - int(C.pairs) == len(spatial) + 1
+            and _coils.maps_of(C).dim() == len(spatial) + 1
             and tuple(c.shape[1:]) == spatial
             and b.dim() <= len(spatial) + 1
             and (
@@ -745,9 +777,9 @@ def Segmented(  # noqa: N802
                 or 8 * C.oshape[0] * count * math.prod(spatial) <= SEGMENTS_TOGETHER
             )
         ):
-            device = C.weights.device
-            kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
-            maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
+            kept = torch.bfloat16 if C.pairs else None
+            maps = _coils.maps_of(C)
+            device = maps.device
             mask = factors[0].weights if len(factors) == 3 else None
             # ``b`` broadcasts over the samples from their last axes.
             lift = (1,) * (len(spatial) + 1 - b.dim())
@@ -757,7 +789,7 @@ def Segmented(  # noqa: N802
             )
             out = Reshape(encoding.oshape, inner.oshape)
             return out @ inner @ Multiply(c.to(device), spatial)
-    kinds = [type(f).__name__ for f in factors]
+    kinds = [kind.__name__ for kind in kinds]
     wave = ["FFT", "Diagonal", "FFT", "Pad", "Coils"]
     if form != "chains" and kinds in (wave, ["Sampling", *wave]):
         # A wave encoding (``mr.Wave`` without a basis): the same stack of
@@ -769,8 +801,8 @@ def Segmented(  # noqa: N802
         spatial = tuple(C.ishape)
         over = tuple(Z.oshape[1:])
         rank = len(over) + 1
-        kept = torch.bfloat16 if C.weights.dtype == torch.bfloat16 else None
-        maps = torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
+        kept = torch.bfloat16 if C.pairs else None
+        maps = _coils.maps_of(C)
         if (
             tuple(R.axes) == (rank - 1,)
             and tuple(P.axes) == tuple(range(1, rank - 1))
@@ -787,7 +819,7 @@ def Segmented(  # noqa: N802
         ):
             device = maps.device
             coils = int(C.oshape[0])
-            Cs = Coils(maps.unsqueeze(1), (count, *spatial), storage=kept)
+            Cs = _coils.coils_of(maps.unsqueeze(1), (count, *spatial), storage=kept)
             full = (coils, count, *over)
             lift = (1,) * (len(over) + 1 - b.dim())
             row = _row(b.reshape(count, *lift, *b.shape[1:]).to(device), (count, *over))
@@ -986,7 +1018,7 @@ def _slices(by_coil, image, mask, phase, storage=None) -> LinearOperator:
     """``Sampling @ Mix(phases) @ FFT @ Coils``: ``(sets, *spatial)`` to
     ``(coils, 1, *spatial)``."""
     spatial = tuple(image[1:])
-    C = Coils(by_coil, image, storage=storage)
+    C = _coils.coils_of(by_coil, image, storage)
     each = C.oshape  # (coils, sets, *spatial)
     row = _row(torch.as_tensor(phase).to(by_coil.device), image)
     A = Mix(row, each, axis=1) @ FFT(each, axes=range(2, 2 + len(spatial))) @ C
