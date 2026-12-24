@@ -715,6 +715,10 @@ def _lines_entries(lib):
     return lib
 
 
+#: The lengths its kernels have (tools/build_lines.py ``--fast``).
+FAST_LENGTHS = {192, 256, 384, 512}
+
+
 @functools.cache
 def fast_lines():
     """lines_fast_cuda.so: a few of the line kernels a second time, with

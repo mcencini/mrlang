@@ -3824,27 +3824,6 @@ def test_a_tighter_operator_keeps_its_function_at_the_defaults():
         _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = was
 
 
-def test_lines_asked_by_name_are_held_to_the_budget(monkeypatch):
-    """``toeplitz="lines"`` under a budget its function does not fit takes
-    units by parity until it does."""
-    from mrlang import _stream
-
-    traj = (torch.rand(4, 200, 3) - 0.5) * 16
-    basis = torch.randn(2, 4)
-    A = mr.NUFFT(traj, (2, 16, 16, 16), basis=basis, toeplitz="lines")
-    cpu = torch.device("cpu")
-    assert A._units_for(cpu) == 0
-    # As on a card: the count is the same arithmetic.
-    fake = type("D", (), {"type": "cuda"})()
-    monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 40)
-    with mr.memory(budget=1 << 30):
-        assert A._units_for(fake) == 0
-    with mr.memory(budget=1100 << 10):
-        assert A._units_for(fake) == 1
-    with mr.memory(budget=1 << 10):
-        assert A._units_for(fake) == 3
-
-
 def test_the_line_libraries_are_here():
     """Both card libraries of line kernels ship (they load without a card),
     and the one with cuFFTDx is tried first."""

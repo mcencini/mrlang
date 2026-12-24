@@ -90,7 +90,10 @@ def _read_beside(op, points: int) -> float:
         return again * (_bytes(places) + _bytes(weights))
     held = weights.numel()
     if type(op).__name__ == "Mix":
-        entries = weights.shape[0] * (weights.shape[1] if weights.dim() == 3 else 1)
+        # A triangle packed in the first axis, or a matrix in the first two.
+        entries = weights.shape[0]
+        if not op.packed and weights.dim() > 1:
+            entries *= weights.shape[1]
         wanted = entries * points / channels
     else:
         wanted = points

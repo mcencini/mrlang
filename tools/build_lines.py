@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import build_kernels
 import build_modules
+from mrlang import _runtime
 from mrlang._compile import symbol, tool
 
 
@@ -170,7 +171,7 @@ def host(
 #: images.  Other forms, lengths and ranks run the same kernel with our own
 #: transform from lines_cuda.so.
 FAST = ("mrlang_k_7106e002d483dff470c4", "mrlang_k_e643141d6dcc8293c438")
-FAST_LENGTHS = [192, 256, 384, 512]
+FAST_LENGTHS = sorted(_runtime.FAST_LENGTHS)
 
 
 def main() -> None:

@@ -332,18 +332,10 @@ def describe(op: LinearOperator, device: torch.device) -> str:
     for why in _reasons(op, []):
         lines.append(f"  {'items' if ' items' in why else 'normal'}: {why}")
     for costs in _costs(op, []):
-        from . import _cost
+        from . import _schedules
 
-        model = _cost.DEVICES.get(costs["device"])
-        if model is None:
-            continue
-        found = _cost.candidates(costs["spatial"], has=costs["has"])
-        lines.append(
-            "  estimated per coil, cheapest first (reported only, thresholds "
-            f"decide; device numbers: {model.name}):"
-        )
-        text = _cost.table(found, model, costs["chosen"])
-        lines += ["    " + row for row in text.splitlines()]
+        lines.append("  predicted for all coils, and held on the card for one:")
+        lines += ["    " + r for r in _schedules.table(costs["found"], costs["chosen"])]
     from . import _stream
 
     lines += _stream.explain(op, device)

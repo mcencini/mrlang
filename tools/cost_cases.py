@@ -11,6 +11,7 @@ import pathlib
 
 import torch
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
+from mrlang._schedules import convolution
 
 FILE = pathlib.Path(__file__).resolve().parents[1] / "bench" / "timings.jsonl"
 
@@ -73,27 +74,14 @@ def made(r: dict):
         ]
         return _around(first, middle)
     if case in ("stack", "radial", "radial-subspace"):
-        lead = (c,) if case != "radial-subspace" else (c, rank)
-        # A stack of stars is zero-filled in its plane, others along all axes.
+        # A stack of stars is zero-filled in its plane, others along all axes,
+        # but for those of a unit's parity (2^splits units).
         whole = [2] * d if case != "stack" else [2, 2, 1]
-        for a in range(r.get("splits", 0)):
-            whole[a] = 1  # a unit of the function at a time, 2^splits of them
-        big = tuple(k * m for k, m in zip(whole, n, strict=True))
-        shape = (*lead, *big)
-        maps = _of((c, *n)) if len(lead) == 1 else _of((c, 1, *n))
-        if len(lead) == 1:
-            M = Diagonal(_of(big, small), shape)
-        else:
-            M = Mix(_of((entries, *big), small), shape, axis=1, packed=True)
-        first = [
-            Coils(maps, (*lead[1:], *n)),
-            Pad((*lead, *n), shape, corner=True),
-            transform(shape, axes),
-        ]
-        if r.get("splits"):  # half a frequency further along the split axes
-            first.insert(
-                2, Diagonal(_of((n[-2], n[-1]) if d > 2 else n[-1:]), first[1].ishape)
-            )
-            first[1], first[2] = first[2], first[1]
-        return _around(first, [M])
+        splits = r.get("splits", 0)
+        long = tuple(
+            k * m if a >= splits else m
+            for a, (k, m) in enumerate(zip(whole, n, strict=True))
+        )
+        rank = rank if case == "radial-subspace" else 1
+        return convolution(c, rank, n, long, splits, small)
     raise ValueError(case)

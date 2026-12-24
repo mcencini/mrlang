@@ -696,12 +696,16 @@ def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the generated line kernel of a zero-filled convolution keeps
     between its passes, whatever the number of entries: the volume after
     the pass along the first axis and, in 3-D, a quarter of the one after
-    the second (lines.cuh, ``slabs()``), as ``_cost.shared`` counts them.
+    the second (lines.cuh, ``slabs()``), as ``_cost.between`` counts them.
     On the CPU the inner axes go a plane at a time, one a thread
     (``pass_planes``)."""
     ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
     fill = next(f for f in ops if getattr(f, "corner", False))
     small, big = fill.ishape, fill.oshape
+    if device.type == "cuda":
+        from ._cost import between
+
+        return between(small[1:], big[1:])
     ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
     lead = math.prod(big[1 : len(big) - ndim])
     n, long = small[len(small) - ndim :], big[len(big) - ndim :]
@@ -710,16 +714,13 @@ def _line_volumes(split: Split, device: torch.device) -> int:
         # zero-filled, and the passes run in place in one volume.
         return 8 * math.prod(big[1:])
     held = long[0] * math.prod(n[1:])
-    if device.type == "cpu":
-        threads, held_each = torch.get_num_threads(), held
-        held += threads * math.prod(long[1:])
-        if ndim == len(n) == 2:
-            # Each thread has whole images, and a sum of its own, while
-            # they fit its cache (lines.cuh, ``planes_apart``).
-            if 8 * lead * held_each <= _OWN:
-                held += (threads - 1) * (held_each + math.prod(n))
-    elif ndim == 3:
-        held += long[0] * long[1] * n[2] // 4
+    threads, held_each = torch.get_num_threads(), held
+    held += threads * math.prod(long[1:])
+    if ndim == len(n) == 2:
+        # Each thread has whole images, and a sum of its own, while they fit
+        # its cache (lines.cuh, ``planes_apart``).
+        if 8 * lead * held_each <= _OWN:
+            held += (threads - 1) * (held_each + math.prod(n))
     return 8 * lead * held
 
 

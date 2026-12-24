@@ -28,7 +28,7 @@ import functools
 import math
 import os
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 
 import torch
 
@@ -60,8 +60,12 @@ class Machine:
     launch: float  # seconds a call costs
     workers: float = 0.0  # threads that take an image each; 0 on a card
     products: float = 0.0  # products between transforms; 0: as the cache gives them
+    fast: float = 0.0  # as ``lines``, with cuFFTDx inside; 0: no better
+    crossing: float = 6e9  # bytes from page-locked host memory, PCIe 3.0 x8
 
     def __post_init__(self):
+        if not self.fast:
+            object.__setattr__(self, "fast", self.lines)
         if not self.products:
             object.__setattr__(self, "products", self.cache / 24)
 
@@ -76,6 +80,7 @@ MACHINES: dict[str, Machine] = {
         apart=4.21e10,
         lines=4.49e11,
         launch=7e-06,
+        crossing=2.4e10,
     ),
     "Intel(R) Xeon(R) Processor @ 2.30GHz": Machine(
         memory=2.74e10,
@@ -100,6 +105,7 @@ REACHED: dict[str, dict[str, float]] = {
         "lines": 0.882,
         "launch": 1.07,
         "products": 25.0,
+        "fast": 2.0,
     },
     "cpu": {
         "memory": 1.04,
@@ -235,6 +241,11 @@ def measured(device: torch.device) -> Machine:
 
     library, apart = transform((0, 1, 2)), transform((0, 1))
     m = Machine(memory, cache, holds, library, apart, library, launch, workers)
+    if card:
+        waiting = torch.ones(1 << 24).pin_memory()
+        there = torch.empty_like(waiting, device=device)
+        took = _best(lambda: there.copy_(waiting), device)
+        m = replace(m, crossing=4 * waiting.numel() / took)
     try:
         from ._apply import _run
 
@@ -242,7 +253,7 @@ def measured(device: torch.device) -> Machine:
         v = torch.ones(op.ishape, dtype=torch.complex64, device=device)
         took = _best(lambda: _run(op, v), device)
         lines = sum(p.work for p in _counts.lines(op)) / took
-        m = Machine(memory, cache, holds, library, apart, lines, launch, workers)
+        m = replace(m, lines=lines, fast=lines)
     except Exception:  # no such library here: nothing to choose either
         pass
     return m
