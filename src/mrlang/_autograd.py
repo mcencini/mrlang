@@ -57,20 +57,27 @@ def constant(v: torch.Tensor) -> torch.Tensor:
 
 
 def apart(forward):
-    """For the ``forward`` of a module that runs kernels of ours: ``torch.compile``
-    around it leaves it, and what it calls, as it is.  The compiler would look into
-    the network while its steps are being fused.  It costs a look-up until
-    ``torch.compile`` has been used, which is what loads its part of PyTorch."""
+    """For a solver, or the ``forward`` of a module that runs kernels of ours:
+    ``torch.compile`` around it leaves it, and what it calls, as it is.  The
+    compiler would look into the network while its steps are being fused.  It costs
+    a look-up until ``torch.compile`` has been used, which is what loads its part of PyTorch.
+    """
     outside = None
 
+    def alone(*args, **keywords):
+        from ._traced import plain
+
+        args = map(plain, args)
+        return forward(*args, **{k: plain(v) for k, v in keywords.items()})
+
     @functools.wraps(forward)
-    def run(self, *args, **keywords):
+    def run(*args, **keywords):
         nonlocal outside
         if "torch._dynamo" not in sys.modules:
-            return forward(self, *args, **keywords)
+            return forward(*args, **keywords)
         if outside is None:
-            outside = torch.compiler.disable(forward)
-        return outside(self, *args, **keywords)
+            outside = torch.compiler.disable(alone)
+        return outside(*args, **keywords)
 
     return run
 

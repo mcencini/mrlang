@@ -44,8 +44,7 @@ Tested: `parameters`, `state_dict`, `torch.save`, `copy.deepcopy`, pickling (ope
 too, so data loader workers may build them), `.to` of operators, `functional_call`,
 `AveragedModel`, autocast and half-precision weights, `DistributedDataParallel`,
 Lightning's `Trainer`, TorchIO's `SubjectsLoader` (its operators are a list, for
-`mr.Batch`), `torch.compile` (which leaves these parts as they are, since they
-are compiled already), `torch.func` on operators.
+`mr.Batch`), `torch.compile` (see "Inside `torch.compile`"), `torch.func` on operators.
 
 Not possible:
 
@@ -357,3 +356,35 @@ steps kept. BART keeps the input of a part and evaluates it again
 Not done yet: several different denoisers in one network, where time per byte decides;
 images between iterations in host memory while a card is short; both need the transfer
 rates and times of the cost model.
+
+## Inside `torch.compile`
+
+It is never needed: it wants a C++ compiler on the user's machine for a CPU. Where it is
+used, this is what it does with mrlang.
+
+**A network of one's own around an encoding** stays one graph:
+
+    def forward(self, A, y):
+        x = b = A.H(y)
+        for _ in range(3):
+            x = x - self.step * (A.N(x) - b)
+            x = x + self.net(x)
+        return x
+
+`A(x)`, `A.H(y)` and `A.N(x)` are each one operation of PyTorch's, `mrlang::apply`
+(`_traced.py`), with a rule for the shape of the result and one for the gradient. Our
+kernels run as they are; `torch.compile` plans and compiles what is around them. The
+operator is an input of the graph, so the next scan of the same size runs what is
+compiled. Another size is compiled again, and coil maps that are being learned end the
+graph, since their gradient needs the operator's own code. Before, it
+looked into our own code and stopped in it, 3 graphs for this network.
+
+**Solvers and `mr.Unrolled`, `mr.Denoiser`** are left out: the graph ends before them and
+goes on after. They plan their own memory, and a solver that stops at a tolerance has no
+fixed list of operations. A denoiser that is itself the result of `torch.compile` works
+inside them.
+
+The way is PyTorch's for custom operators (`torch.library.custom_op`, `register_fake`,
+`register_autograd`). That an operator takes a Python object uses
+`torch._library.opaque_object`, which is new and may change; without it
+`torch.compile` stops at an encoding and goes on after it.
