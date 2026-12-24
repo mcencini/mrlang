@@ -36,7 +36,22 @@ A transform next to its adjoint disappears where the pattern does not vary betwe
 
 The product the user wrote stays as it is. When it is planned, `_lattice.stand_in` reads the pattern
 and gives the product that runs in its place; `plan()` says so. `MRLANG_SHORT=0` turns it off,
-`1` on. On a card it is on where both axes fold at once, and off where they fold one after the other.
+`1` on. On a card it is on where both axes fold at once, and where the one pass below takes the
+pattern; where the axes fold one after the other and it does not, the whole transforms stay.
+
+## One pass on a card
+
+Between the coil maps and their adjoint nothing but short lines is left, so a block of a card can hold
+all of it: `runtime/cuda/lines/fold.cuh`, called by the code `EmitLines.cpp` writes (`emitFolded`).
+A block takes a few short lines side by side. Each of its threads keeps the places of the image that
+fall on one short place, and goes over the coils: maps, sum, short transform, weights, back, adjoint
+maps. The image is read and written once, every map read once, and no coil image is ever written.
+
+It takes the normal operator where the weights vary along at most the one axis that is still
+transformed, with up to 256 places on the short line and the numbers of places listed in `fold.cu`
+(`MRLANG_FOLDS`). For anything else it answers 1 before writing, and the plain kernel runs. The
+planner asks `mrlang_lines_folds` first. `src/tests/test_fold_on_host.py` runs the same code on the CPU,
+also with a real thread for every place of a block. Not timed on a card yet.
 
 ## Measured
 

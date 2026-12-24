@@ -221,8 +221,28 @@ def _places(op, chain: list) -> int:
 SLABS = 4
 
 
+def _folded(op) -> list[Pass] | None:
+    """The one pass of the normal operator of a regular pattern
+    (runtime/cuda/lines/fold.cuh): the image read and written once, the maps
+    read once, and there and back a short transform for every coil; or None."""
+    factors = [_inner(f)[0] for f in op._factors()]
+    folds = [f for f in factors if type(f).__name__ == "Fold"]
+    if len(folds) < 2 or type(factors[0]).__name__ not in ("Coils", "Multiply"):
+        return None
+    image, held = math.prod(op.ishape), math.prod(factors[0].oshape)
+    maps = _read_beside(factors[0], held)
+    # After the first fold the data is as short as it gets before a transform.
+    ffts = [f for f in factors if type(f).__name__ == "FFT"]
+    work = sum(math.prod(f.oshape) * _steps(f.oshape[a]) for f in ffts for a in f.axes)
+    moved = 2 * COMPLEX * image + maps
+    return [Pass(moved, work, moved, 1, False, points=2.0 * held, each=moved)]
+
+
 def lines(op) -> list[Pass]:
     """The passes of the generated line kernel, a volume at a time."""
+    folded = _folded(op)
+    if folded is not None:
+        return folded
     chain = _chain(op)
     found: list[list[float]] = []  # points in and out, work, bytes beside, products
     waiting = [0.0, 0.0]  # the last two, for the pass that comes next
