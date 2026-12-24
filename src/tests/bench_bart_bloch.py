@@ -165,6 +165,8 @@ def compare(size: int) -> None:
     found = {"mrlang": (1 / ours[0].real, 1 / (T2_SCALE * ours[1].real))}
     if os.path.exists("bart_maps.cfl"):
         maps = read("bart_maps").squeeze()
+        if float(maps[0].abs().std()) < 1e-6:
+            raise SystemExit("BART's maps are flat: it did not finish")
         found["BART"] = (1 / maps[0].real, 1 / maps[2].real)
     print("tube  T1 [ms]  T2 [ms] | mean and deviation of T1 and T2, in %")
     for i in range(1, len(T1)):  # the water is not of interest
