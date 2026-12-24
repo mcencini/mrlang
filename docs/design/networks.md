@@ -388,3 +388,21 @@ The way is PyTorch's for custom operators (`torch.library.custom_op`, `register_
 `register_autograd`). That an operator takes a Python object uses
 `torch._library.opaque_object`, which is new and may change; without it
 `torch.compile` stops at an encoding and goes on after it.
+
+**A backend of our own** (`torch.compile(net, backend="mrlang")`) was considered: it
+would get the whole graph, run the MRI parts, plan the memory and hand the rest to
+PyTorch's own compiler. On the CPU that compiler has nothing to add for these networks,
+since convolutions take most of the time and are the same library calls in all three.
+One patch of 32^3, forward / forward and gradient in ms, 4 cores with AMX
+(`src/tests/bench_compiled.py`; two runs differed by up to a third, so only the lack of
+a clear gain counts):
+
+| network | type | plain | mrlang | torch.compile |
+|---|---|---|---|---|
+| UNet | float32 | 101 / 293 | 57 / 282 | 80 / 275 |
+| UNet | bfloat16 | 20 / 87 | 21 / 77 | 33 / 85 |
+| DRUNet | float32 | 677 / 1541 | 445 / 2138 | 652 / 2085 |
+| DRUNet | bfloat16 | 219 / 575 | 146 / 594 | 233 / 556 |
+
+The planning that such a backend would do is there without it. So there is none, until
+the same comparison on a card says otherwise.

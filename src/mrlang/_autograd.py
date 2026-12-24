@@ -60,8 +60,7 @@ def apart(forward):
     """For a solver, or the ``forward`` of a module that runs kernels of ours:
     ``torch.compile`` around it leaves it, and what it calls, as it is.  The
     compiler would look into the network while its steps are being fused.  It costs
-    a look-up until ``torch.compile`` has been used, which is what loads its part of PyTorch.
-    """
+    a look-up until something loads that part of PyTorch, as the first use does."""
     outside = None
 
     def alone(*args, **keywords):
