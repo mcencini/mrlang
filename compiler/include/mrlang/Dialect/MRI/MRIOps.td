@@ -266,6 +266,56 @@ def MRI_ApplyOp : MRI_Op<"apply",
 }
 
 //===----------------------------------------------------------------------===//
+// What rewriting a product needs beside its operators (NormalRules.cpp).  No
+// kernel is made of these.
+//===----------------------------------------------------------------------===//
+
+def MRI_ScaleOp : MRI_Op<"scale", [Pure]> {
+  let summary = "Multiplication by a number.";
+  let arguments = (ins F64Attr:$re, F64Attr:$im);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$re `,` $im attr-dict `as` type($result)";
+}
+
+def MRI_OpaqueOp : MRI_Op<"opaque", [Pure]> {
+  let summary = "A linear operator this dialect does not know.";
+  let description = [{
+    A library's transform, a rearrangement, a PyTorch function: `id` says
+    which.  Rules may use what is stated and nothing else: with `isometry`
+    the adjoint after it is the identity, with `coisometry` the adjoint
+    before it is, and a rearrangement or a unitary transform has both.  With
+    `hermitian` it is its own adjoint, as half a turn of an axis is.
+  }];
+  let arguments = (ins I64Attr:$id, UnitAttr:$isometry, UnitAttr:$coisometry,
+                       UnitAttr:$hermitian);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$id attr-dict `as` type($result)";
+}
+
+def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {
+  let summary = "Weights made once: |w|^2 summed over the leading axes.";
+  let description = [{
+    The weights of `C^H C` for `C` an `mri.multiply` that makes leading axes
+    (coil maps): real, over the domain of `C`.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
+}
+
+def MRI_GramOp : MRI_Op<"gram", [Pure]> {
+  let summary = "Weights made once: B^H |m|^2 B at every sample.";
+  let description = [{
+    The weights of a packed `mri.mix`: `sum_t conj(B[t, a]) |m[t, i..]|^2
+    B[t, b]` for `a <= b`, bartorch's `upper_triag` for a basis `B` of
+    (frames, coefficients) under a sampling mask `m` of (frames, samples).
+  }];
+  let arguments = (ins AnyRankedTensor:$mask, AnyRankedTensor:$basis);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
+}
+
+//===----------------------------------------------------------------------===//
 // Signal models
 //===----------------------------------------------------------------------===//
 

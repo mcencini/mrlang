@@ -535,6 +535,22 @@ def rules_library() -> ctypes.CDLL | None:
     return _module("rules", "cpu", [ctypes.c_void_p, ctypes.c_void_p])
 
 
+def rewrite_library() -> ctypes.CDLL | None:
+    """The compiler's rules for products (compiler/lib/Rewriter): one library
+    for all instruction levels."""
+    if ("rewrite", "cpu") not in _SMALL:
+        path = kernel_path("rewrite_cpu.so")
+        try:
+            lib = ctypes.CDLL(str(path)) if path.is_file() else None
+        except OSError:  # built for a newer system: Python has the same rules
+            lib = None
+        if lib is not None:
+            lib.mrlang_cpu_rewrite.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.mrlang_cpu_rewrite.restype = ctypes.c_int64
+        _SMALL["rewrite", "cpu"] = lib
+    return _SMALL["rewrite", "cpu"]
+
+
 def _attach_thread_pool(lib: ctypes.CDLL) -> None:
     """Hand the runtime PyTorch's OpenMP thread pool, so one pool serves both
     and torch.set_num_threads governs it: through GNU's entry point on Linux,

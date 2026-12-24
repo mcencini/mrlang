@@ -251,8 +251,10 @@ def igrog(
         raise ValueError(f"no table of {reach} cells, {upsample} nodes each")
     if spacing is not None and spacing < 0:
         raise ValueError(f"sources {spacing} cells apart")
-    if out is not None and (out.shape != y.shape or out.dtype != torch.complex64):
-        raise ValueError("out is complex64 and as large as the samples")
+    if out is not None and (
+        (out.shape, out.dtype, out.device) != (y.shape, torch.complex64, y.device)
+    ):
+        raise ValueError("out is complex64, as large as the samples and beside them")
     if calib is None:
         if y.dim() != len(lead) + 2:
             raise ValueError("samples with repeats need a calibration")
@@ -346,4 +348,5 @@ def _through(some, table, k, source, into, places, noise, where, fixed) -> None:
             **dict(table=table, traj=traj, arc=arc, samples=x, out=out),
             **dict(places=at, noise=gain, count=count, readouts=count, **fixed),
         )
-    into[:, :, here], places[here], noise[here] = out, at, gain
+    into[:, :, here] = out.to(into.device)  # picked ones do not cross by themselves
+    places[here], noise[here] = at.to(places.device), gain.to(noise.device)
