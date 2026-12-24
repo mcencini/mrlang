@@ -664,6 +664,8 @@ class Denoiser(nn.Module):
                 kinds.append("graph")
             if self.batch == "auto":
                 kinds.append("batch")
+            if self.graphs == "auto":  # which more patches may have made pointless
+                kinds.append("plain")
             pace = self._pace[shape] = _Pace(kinds, self.channels_last is True)
 
         def possible(way: _Way) -> bool:
@@ -1354,10 +1356,12 @@ class _Pace:
                 "last": {"last": True},
                 "graph": {"graph": True},
                 "batch": {"batch": 2 * self.best.batch},
+                "plain": {"graph": False},
             }[self.kinds[0]]
             self.now = dataclasses.replace(self.best, **change)
             most = max(self.comfortable(), self.takes(self.best))
-            if self.takes(self.now) <= most and self.possible(self.now):
+            fits = self.takes(self.now) <= most and self.possible(self.now)
+            if fits and self.now != self.best:
                 break
             self.kinds.pop(0)
         else:

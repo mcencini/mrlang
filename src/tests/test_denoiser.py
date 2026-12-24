@@ -753,6 +753,11 @@ def test_low_memory_comes_first():
     assert tuned(lambda w: 1.05**w.last, takes=takes(100, 1.3))[0] == Way()
     # A large network, 502 MiB a patch: alone it stays at one at a time; after an
     # encoding with a higher peak it may use what was needed there.
+    # mri2qmap's teacher on an A40: a graph helps one patch alone, not two together.
+    kinds, ms = ("graph", "batch", "plain"), {1: (55.8, 45.9), 2: (40.3, 41.5)}
+    speed = lambda w: 1 / ms.get(w.batch, (38.5, 41.2))[w.graph]  # noqa: E731
+    way, _ = tuned(speed, kinds, takes=takes(502), room=3000)
+    assert way == Way(2)
     large = {"takes": takes(502), "kinds": ("batch",)}
     assert tuned(lambda w: w.batch**0.35, **large)[0] == Way()
     assert tuned(lambda w: w.batch**0.35, room=3000, **large)[0] == Way(batch=4)
@@ -797,7 +802,9 @@ def test_graphs_by_themselves(home, recordable, monkeypatch):
     monkeypatch.setattr(
         _denoiser._Pace,
         "_judge",
-        lambda self, rate: judge(self, rate and 2.0 * (self.rate or 1.0)),
+        lambda self, rate: judge(
+            self, rate and (self.kinds[0] != "plain") * 2.0 * (self.rate or 1.0)
+        ),
     )
     whole = seeded(Host)
     net = whole if not recordable else whole.net
