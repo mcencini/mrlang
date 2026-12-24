@@ -344,6 +344,12 @@ fit and with the formula frozen before: right in 9 by formula alone (within 3 %
 of the fastest; 0.6 % lost on average, 6 % at worst), in 10 with trials (which
 ran in 6), at no more memory.
 
+On a 4-core Xeon, over 30 choices in 60 newly drawn encodings, judged once
+with the formula as it shipped: right in 28 by formula alone (1.5 % lost on
+average, 32 % at worst), in all 30 with trials (which ran in 10), 1 MiB more at
+most. Single times are less certain than the order: off by 27 % in the median,
+and by up to a factor 2 for one in ten.
+
 What the formula cannot explain is worth a look for itself: on the A40 the
 line kernels for frames in 2-D and for stacks of stars take about twice what
 their bytes and arithmetic need.
