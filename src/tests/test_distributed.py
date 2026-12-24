@@ -51,15 +51,22 @@ def encodings():
     def from_kernels(c):
         return mr.FFT((len(c), N, N), (1, 2)) @ mr.CoilKernels(c, (N, N))
 
+    # Gridded tightly: with several threads, coils one at a time and together
+    # differ by 2e-6 at the default tolerance, whose own error is 6e-4.
+    tight = {"traj": balls, "basis": basis, "tolerance": 1e-6, "upsampling": 2.0}
+
+    def whole_maps(c):
+        return mr.Sense(c, **tight)
+
     def narrow(c):
-        return mr.Sense(c, traj=balls, basis=basis, storage=torch.bfloat16)
+        return mr.Sense(c, storage=torch.bfloat16, **tight)
 
     return {
         "cartesian": (flat, lambda c: mr.Sense(c, mask=mask)),
         "cartesian subspace": (flat, lambda c: mr.Sense(c, mask=frames, basis=basis)),
         "radial": (flat, lambda c: mr.Sense(c, traj=traj)),
         "radial subspace": (flat, lambda c: mr.Sense(c, traj=shots, basis=basis)),
-        "3-D subspace": (deep, lambda c: mr.Sense(c, traj=balls, basis=basis)),
+        "3-D subspace": (deep, whole_maps),
         "3-D subspace, narrow maps": (deep, narrow),
         "stack": (deep, lambda c: mr.Sense(c, traj=stack())),
         "positions": (flat, lambda c: mr.Sense(c, positions=positions)),
