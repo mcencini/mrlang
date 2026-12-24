@@ -103,6 +103,9 @@ def measured(f, device, repeats):
 
 def one(args):
     device = args.device
+    if args.free:  # the card is as full as one with so much memory
+        free = torch.cuda.mem_get_info()[0] - args.free * 2**20
+        ballast = torch.empty(free, dtype=torch.uint8, device=device)  # noqa: F841
     maps, image = scene(SHAPE, args.coils)
     maps, image = maps.to(device), image.to(device)
     held = maps.numel() * maps.element_size()
@@ -152,7 +155,7 @@ def one(args):
         ]
     if device == "cuda":  # with cuFFT's work areas and PyTorch's cache
         free, total = torch.cuda.mem_get_info()
-        out["whole card MiB"] = round((total - free) / 2**20)
+        out["whole card MiB"] = round((total - free) / 2**20)  # ballast included
     print(json.dumps(out), flush=True)
 
 
@@ -163,6 +166,7 @@ def main():
     parser.add_argument("--coils", type=int, default=12)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--budget", type=int, default=0, help="MiB")
+    parser.add_argument("--free", type=int, default=0, help="MiB left on the card")
     parser.add_argument("--rest", action="store_true", help="no motion")
     parser.add_argument("--oblique", action="store_true", help="about all three axes")
     parser.add_argument("--kernels", type=int, default=0, help="coil maps as kernels")
