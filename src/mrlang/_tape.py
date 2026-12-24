@@ -1224,7 +1224,8 @@ class Compiled:
                 for v in (s.out, *s.room):
                     occupy(v, len(self.cells), (first[v], last[v]))
         for v in self.inputs:
-            first[v], end = -1, last.get(v, -1)
+            # One that nobody reads has a place too, not that of another input.
+            first[v], end = -1, last.get(v, 0)
             # One that is spent lends its memory to a vector of the solve, whose
             # first value may be a sum with it.
             free = [
