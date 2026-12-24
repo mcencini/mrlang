@@ -230,7 +230,9 @@ the system what the solver does not need while the network runs.
 | FISTA, UNet | 1.27 | 1070 | 1.59 | 1198 | 1198 |
 | the same, `lend=1` (*) | 1.28 | 1068 | 1.41 | 1134 | 1134 |
 | ADMM, DRUNet | 14.0 | 1631 | 38.9 | 1942 | 1942 |
-| FISTA, WCRR's proximal step | 1.40 | 1028 | 75.9 | 1774 | 1774 |
+| FISTA, WCRR's proximal step, before | 1.40 | 1028 | 75.9 | 1774 | 1774 |
+| the same, now (lends the gradient) | 1.32 | 1019 | 3.52 | 1133 | 1133 |
+| ADMM, the same | 13.0 | 1213 | 21.3 | 1326 | 1326 |
 
 (*) with FISTA's loop reading the gradient's address again after the proximal step; as
 it is, lending makes it crash.
@@ -241,8 +243,39 @@ it is, lending makes it crash.
 - The other way round, the network holds its weights while the encoding runs: 370 MiB
   for DRUNet, in single precision. On a card short of memory they wait in host memory.
 - The time is the encoding's with a UNet and ADMM, and the network's otherwise.
-- WCRR in `fista` or `admm` pays for an inner minimization: at the weight above two
-  steps, five gradients and as many energies. `mr.nmapg` takes one gradient a step. The
-  inner one no longer keeps products beside its images: 8.6 images in place of 11.7
-  (96^3, rank 4), the same numbers. The table was measured before that.
+- WCRR in `fista` or `admm` pays for an inner minimization, next section. `mr.nmapg`
+  takes one gradient a step of its own.
 - Not measured on a card.
+
+### WCRR's proximal step
+
+It was `nmapg` on `g(z) + |z - v|^2 / (2 step)`: at a small weight 2 gradients with
+their energies and 3 energies, for which gradients were made too and thrown away. Now:
+
+- The filters run along lines with one channel after the other, a full register at any
+  number of channels, and prefetch: 7.9 to 3.5 ms for four planes of 128^2 through all
+  six (AVX-512), 17.3 to 8.8 (AVX2), 33.9 to 23.0 (SSE). Energy and gradient of a 128^3
+  volume: 1.54 to 0.55 s; the energy alone 0.23.
+- Where the network knows bounds of its curvature (`WCRR.curvature`) and the sum is
+  convex, steps along the gradient replace the line search (`_smooth._descend`): no
+  energies, 4.6 arrays in place of 8.6. It ends when the gradient proves the error to
+  be below 1e-4, or as `nmapg` does, after five short steps.
+
+Gradients of the new, gradients + energies of the old, and errors (40^3, step 1; the
+new one was counted with the first of its two endings only):
+
+| sigma, weight | old | error | new | error |
+|---|---|---|---|---|
+| 0.05, 0.001 | 2 + 3 | 2e-7 | 2 | below 1e-6 |
+| 0.05, 0.01 | 2 + 3 | 3e-6 | 2 | 2e-5 |
+| 0.05, 0.05 | 4 + 5 | 3e-5 | 4 | 5e-5 |
+| 0.02, 0.05 | 16 + 22 | 3e-4 | 12 | 7e-5 |
+| 0.05, 0.2 | 10 + 11 | 1e-4 | 16 | 7e-5 |
+
+Tried in ADMM (32^3, 20 iterations) and left out:
+
+- A start from the gradient of the previous iteration: 21 gradients in place of 38 at
+  weight 0.001, 37 for 48 at 0.01, 194 for 228 at 0.05, for one more array.
+- One gradient step in place of the minimization: 19 gradients. The image is as far
+  from the converged one after 20 iterations at weights up to 0.01 (9.7e-2); at 0.2 it
+  is 7.3e-2 away in place of 4.6e-2, and plain steps end at another image.

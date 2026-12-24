@@ -697,6 +697,13 @@ class ImplicitPrior(Prior):
         other.denoiser = inner()
         return other
 
+    def moved(self, order):
+        if not isinstance(self.denoiser, Denoiser) or self._transform is not None:
+            return None
+        other = copy.copy(self)
+        other.denoiser = self.denoiser.moved(order)
+        return other
+
     def transform(self, shape):
         if self._transform is not None and self._transform.ishape != tuple(shape):
             raise ValueError(
@@ -771,6 +778,17 @@ class SmoothPrior(Prior):
         self.scale, self.spatial = float(scale), int(spatial)
         self.device = None if device is None else torch.device(device)
 
+    def moved(self, order):
+        """Of the axes of space among themselves, and of the images' in front."""
+        stack = len(order) - self.spatial
+        inside = [a - stack for a in order[stack:]]
+        many = isinstance(self.sigma, torch.Tensor) and self.sigma.numel() > 1
+        if min(inside) < 0 or many or not hasattr(self.net, "moved"):
+            return None
+        other = copy.copy(self)
+        other.net = self.net.moved(inside)
+        return other
+
     def _on(self, x) -> torch.device:
         device = x.device if self.device is None else self.device
         for t in itertools.chain(self.net.parameters(), self.net.buffers()):
@@ -842,7 +860,8 @@ class SmoothPrior(Prior):
 
     def __call__(self, x):
         if not recorded(x, self.weight, self.sigma, *self.net.parameters()):
-            return self._both(x)[0]
+            if not hasattr(self.net, "by_planes"):
+                return self._both(x)[0]
         device = self._on(x)
         flat = x.reshape(-1, *x.shape[-self.spatial :])
         if hasattr(self.net, "by_planes"):

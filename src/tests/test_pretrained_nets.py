@@ -7,7 +7,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _wcrr
+from mrlang import _smooth, _wcrr
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 DEVICES = [
@@ -509,3 +509,72 @@ def test_reach_of_wcrr_is_what_its_gradient_reads():
     (back,) = torch.autograd.grad(g[0, 10, 10, 10].abs(), x)
     far = (back[0].abs() > 0).nonzero() - 10
     assert far.abs().max() == 6
+
+
+# --- the proximal step ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weight, sigma", [(1e-3, 0.05), (0.05, 0.02), (0.3, 0.1)])
+def test_the_proximal_step_minimizes(device, weight, sigma):
+    """With the curvature known: near the minimizer, by few gradients and no energy."""
+    x = image(2, 14, 11, 16, device=device)
+    prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), weight, sigma=sigma)
+    calls, both = [], prior._both
+    prior._both = lambda z: calls.append(1) or both(z)
+    kept, step = x.clone(), 0.8
+    with torch.no_grad():
+        z = prior.prox(x, step)
+        count = len(calls)
+        best = _smooth._descend(prior, x, 1 / step, [weight * b for b in prior.net.curvature()], 2000, 1e-6)  # fmt: skip # noqa: E501
+        slope = both(best)[1] + (best - x) / step
+        by_nmapg = _smooth._nmapg(1 / step, x, prior, None, 100, 1e-4, None, None)
+    assert torch.equal(x, kept)
+    assert rel(z, best) < 1e-3 and rel(by_nmapg, best) < 3e-3
+    assert float(slope.norm() / best.norm()) < 1e-5
+    assert count <= (3 if weight < 0.01 else 100)
+
+
+def test_the_curvature_of_wcrr_bounds_its_gradient():
+    net = mr.nets.WCRR.pretrained()
+    low, high = net.curvature()
+    x = image(1, 12, 12, 12)
+    for size in (1e-4, 1e-2, 1.0):
+        y = x + size * torch.randn_like(x)
+        g, h = (net.by_planes(v, 0.05, energy=False)[1] for v in (x, y))
+        along = torch.vdot((y - x).ravel(), (h - g).ravel()).real / (y - x).norm() ** 2
+        assert low <= along and (h - g).norm() <= 1.001 * high * (y - x).norm()
+
+
+def test_a_proximal_step_that_is_not_convex_falls_back():
+    prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 2.0, sigma=0.05)
+    x = image(1, 8, 8, 8)
+    with torch.no_grad():
+        z = prior.prox(x, 1.0)
+    assert torch.isfinite(z.abs()).all() and prior(z) < prior(x)
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 1), (2, 3, 5), (3, 5, 31), (5, 4, 33)])
+def test_filters_of_lines_of_any_length(shape, monkeypatch):
+    net, x = mr.nets.WCRR.pretrained(), image(1, *shape)
+    e, g = net.by_planes(x, 0.05)
+    only = net.by_planes(x, 0.05, gradient=False)[0]
+    monkeypatch.setattr(mr.nets.WCRR, "_compiled", lambda self, x: False)
+    f, h = net.by_planes(x, 0.05)
+    assert rel(e, f) < 1e-5 and rel(only, f) < 1e-5 and rel(g, h) < 1e-4
+
+
+def test_network_priors_for_axes_in_another_order():
+    x, order = image(2, 12, 11, 16), (0, 3, 1, 2)
+    net = mr.nets.WCRR.pretrained()
+    smooth = mr.priors.SmoothPrior(net, 0.02, sigma=0.05)
+    D = mr.Denoiser(torch.nn.Conv3d(2, 2, 3, padding=1), 8, device="cpu", dtype=None)
+    learned = mr.priors.ImplicitPrior(D)
+    with torch.no_grad():
+        for prior in (smooth, learned):
+            z = prior._steady().prox(x.clone(), 0.7).permute(order)
+            y = x.permute(order).contiguous()
+            assert rel(prior._steady().moved(order).prox(y, 0.7), z) < 1e-4
+        assert rel(smooth(x), smooth._both(x)[0]) < 1e-6
+    assert smooth.moved((1, 0, 2, 3)) is None
+    assert mr.priors.ImplicitPrior(lambda v: v).moved(order) is None
