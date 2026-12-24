@@ -41,7 +41,7 @@
 // nufft_callbacks.cu as LTO-IR (tools/build_nufft.py).
 #include MRLANG_FINE_IMAGE
 
-int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES] = {0, 1, 0, 0, 0};
+int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES] = {0, 1, 0, 0, 0, 0};
 double mrlang_nufft_stages[3] = {0., 0., 0.};
 
 namespace {
@@ -361,7 +361,9 @@ struct mrlang_sense {
 
       checkCudaErrors(cudaMemsetAsync(grid, 0, p.nf * (size_t)items * sizeof(cx), s));
       if (w.ours) {
-        mrlang_points::spread(at, weights, c, grid, items, s);
+        const int threads = mrlang_nufft_tuned[MRLANG_NUFFT_THREADS];
+        mrlang_points::spread(at, weights, c, grid, items, s,
+                              threads ? threads : mrlang_points::kThreads);
       } else if (p.M > 0) {
         if (w.kept)
           weigh_conj<<<blocks(p.M), 256, 0, s>>>(p.M, items, weights, c, between);

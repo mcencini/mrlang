@@ -18,6 +18,8 @@ Ways, all at the same tolerance:
     before     method 2 (its own choice) and passes
     bin8, bin10, bin14, bin16    other edges of the blocks spread at once
     per512, per2048    other numbers of samples for a block of threads
+    threads512, threads1024    other numbers of threads in a block
+    bin8+per4096+threads512    several of these at once
 ``stages`` are measured apart from ``whole``, with a wait after each.  The error
 is against a tolerance of 1e-6 with an upsampling of 2.  With libraries from
 before this file was added only ``whole`` and the peaks are printed.
@@ -40,7 +42,7 @@ from card_memory import peak
 from mrlang import _stream
 from mrlang._runtime import nufft_library
 
-SPREADER, CALLBACKS, BIN, PER, TIMED = range(5)
+SPREADER, CALLBACKS, BIN, PER, TIMED, THREADS = range(6)
 WAYS = {
     "default": {},
     "passes": {CALLBACKS: 0},
@@ -50,6 +52,7 @@ WAYS = {
     "before": {SPREADER: 2, CALLBACKS: 0},
     **{f"bin{b}": {BIN: b} for b in (6, 8, 10, 14, 16)},
     **{f"per{k}": {PER: k} for k in (256, 512, 2048, 4096)},
+    **{f"threads{k}": {THREADS: k} for k in (128, 512, 1024)},
 }
 
 
@@ -122,9 +125,11 @@ def table(tolerance, exact, first):
     print("| way | direction | whole ms | image | FFT | samples | peak MiB | error |")
     ways = given.get("ways", ",".join(WAYS)).split(",") if tune else ["library"]
     for way in ways:
-        for which, value in enumerate((0, 1, 0, 0, 0)):
+        for which, value in enumerate((0, 1, 0, 0, 0, 0)):
+            for part in way.split("+") if tune else ():
+                value = WAYS[part].get(which, value)
             if tune:
-                tune(which, WAYS[way].get(which, value))
+                tune(which, value)
         A.release()  # the order of the samples depends on the way
         for name, f in (("forward", lambda: E(x)), ("adjoint", lambda: E.H(y))):
             whole = timed(f, reps)
@@ -138,6 +143,8 @@ def table(tolerance, exact, first):
                 lib.mrlang_cuda_nufft_stages(ms)
                 tune(TIMED, 0)
                 stages = " | ".join(f"{t / 3:.1f}" for t in ms)
+            # From nothing: with the plan, its sorting and what it holds.
+            A.release()
             top = peak(f)[1]
             off = B.off(f().cpu(), exact[name]) if exact else float("nan")
             print(
@@ -145,8 +152,11 @@ def table(tolerance, exact, first):
                 flush=True,
             )
     A.release()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
     held = torch.cuda.mem_get_info()[0]
     E(x)
+    E.H(y)
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
     held -= torch.cuda.mem_get_info()[0]

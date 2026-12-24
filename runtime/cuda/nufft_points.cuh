@@ -8,10 +8,10 @@
 //
 // Spreading adds up a block of the grid in the memory a block of threads
 // shares.  cuFINUFFT adds two floats a point of the kernel there, and cards
-// have no instruction for that: each is a loop that locks, reads, adds and
-// writes.  They do add 64-bit integers.  So a value is held as two 32-bit
-// fixed-point numbers in one integer, and a point of the kernel is one
-// addition.  The scale is the block's own: no sum can exceed that of its
+// have no instruction for that: each is a loop that reads, adds and writes if
+// nobody else did (ATOMS.CAST.SPIN in the code for an A40, for 64-bit integers
+// as well).  They do have one for 32-bit integers, so a value is held as two
+// fixed-point numbers.  The scale is the block's own: no sum can exceed that of its
 // samples' magnitudes, which is taken as 2^30.  An addition is then rounded to
 // 1e-9 of that sum, where single precision has 6e-8 of the number itself; for
 // tolerances below `kFixedFrom` cuFINUFFT's own kernels are used (nufft_sense.cu).
@@ -25,6 +25,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -39,7 +40,7 @@ using cx = float2;
 
 constexpr int kWidest = 8;          // kernel widths compiled here: 2 to this
 constexpr float kFixedFrom = 1e-5f; // the finest tolerance spread in fixed point
-constexpr int kThreads = 256;
+constexpr int kThreads = 256;       // of a block
 
 // What cuFINUFFT's plan knows of the samples (`cufinufft_gpu_data`).
 struct Points {
@@ -122,21 +123,10 @@ __device__ __forceinline__ void around(const Points &p, int j, float (&ker)[3][w
 
 // --- onto the grid -----------------------------------------------------------
 
-// Two sums in one integer: the low half's sign borrows from the high half, and
-// taking the low half off again gives it back.
-__device__ __forceinline__ unsigned long long packed(int re, int im) {
-  return ((unsigned long long)(long long)im << 32) + (unsigned long long)(long long)re;
-}
-
-__device__ __forceinline__ void unpacked(unsigned long long both, int &re, int &im) {
-  re = (int)(unsigned)both;
-  im = (int)(unsigned)((both - (unsigned long long)(long long)re) >> 32);
-}
-
 template <int dim, int w>
 __global__ void k_spread(Points p, const cx *weights, const cx *samples,
                          cx *grid) {
-  extern __shared__ unsigned long long block[];
+  extern __shared__ int block[]; // real and imaginary parts in turn
   __shared__ float whole; // the magnitudes of the block's samples, added up
 
   constexpr int half = (w + 1) / 2; // the bin's margin, as cuFINUFFT rounds it
@@ -157,7 +147,7 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
   const int cells = wide[0] * wide[1] * wide[2];
 
   for (int i = threadIdx.x; i < cells; i += blockDim.x)
-    block[i] = 0;
+    block[2 * i] = block[2 * i + 1] = 0;
   if (threadIdx.x == 0)
     whole = 0.f;
   __syncthreads();
@@ -201,16 +191,19 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
       for (int y = 0; y < (dim > 1 ? w : 1); ++y) {
         const float f = to * (dim > 2 ? ker[2][z] : 1.f) * (dim > 1 ? ker[1][y] : 1.f);
         const float re = v.x * f, im = v.y * f;
-        unsigned long long *line = block + base + (z * wide[1] + y) * wide[0];
-        for (int x = 0; x < w; ++x)
-          atomicAdd(line + x, packed(rounded(re * ker[0][x]), rounded(im * ker[0][x])));
+        int *line = block + 2 * (base + (z * wide[1] + y) * wide[0]);
+        for (int x = 0; x < w; ++x) {
+          atomicAdd(line + 2 * x, rounded(re * ker[0][x]));
+          atomicAdd(line + 2 * x + 1, rounded(im * ker[0][x]));
+        }
       }
   }
   __syncthreads();
 
   const bool lost = !(whole < INFINITY); // infinite, or not a number
   for (int i = threadIdx.x; i < cells; i += blockDim.x) {
-    if (block[i] == 0 && !lost)
+    const int re = block[2 * i], im = block[2 * i + 1];
+    if (re == 0 && im == 0 && !lost)
       continue; // no sample came here
     int rest = i, stride = 1, at = 0;
     for (int d = 0; d < dim; ++d) {
@@ -222,8 +215,6 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
     }
     if (at >= p.grid) // the last bin may reach beyond the grid's end
       continue;
-    int re, im;
-    unpacked(block[i], re, im);
     atomicAdd(&grid[at].x, lost ? whole - whole : re * back);
     atomicAdd(&grid[at].y, lost ? whole - whole : im * back);
   }
@@ -283,17 +274,20 @@ inline size_t shared_bytes(const Points &p) {
   size_t cells = 1;
   for (int d = 0; d < p.dim; ++d)
     cells *= p.bin[d] + (p.width + 1) / 2 * 2;
-  return cells * sizeof(unsigned long long);
+  return cells * 2 * sizeof(int);
 }
 
 template <int dim, int w>
 void spread_launched(const Points &p, const cx *weights, const cx *samples,
-                     cx *grid, int transforms, cudaStream_t s) {
+                     cx *grid, int transforms, int threads, cudaStream_t s) {
   const int room = (int)shared_bytes(p);
 #ifndef MRLANG_CARD_ON_HOST
   cudaFuncSetAttribute(k_spread<dim, w>, cudaFuncAttributeMaxDynamicSharedMemorySize, room);
+  cudaFuncAttributes most; // threads that its registers leave room for
+  if (cudaFuncGetAttributes(&most, k_spread<dim, w>) == cudaSuccess)
+    threads = std::min(threads, most.maxThreadsPerBlock);
 #endif
-  k_spread<dim, w><<<p.blocks * transforms, kThreads, room, s>>>(p, weights, samples, grid);
+  k_spread<dim, w><<<p.blocks * transforms, threads, room, s>>>(p, weights, samples, grid);
 }
 
 template <int dim, int w>
@@ -322,11 +316,12 @@ template <class F> bool by_shape(const Points &p, F f) {
 
 // grid += the samples times the conjugate weights (null: none), spread.
 inline bool spread(const Points &p, const cx *weights, const cx *samples,
-                   cx *grid, int transforms, cudaStream_t s) {
+                   cx *grid, int transforms, cudaStream_t s,
+                   int threads = kThreads) {
   if (p.blocks == 0)
     return true; // no samples
   return by_shape(p, [&](auto dim, auto w) {
-    spread_launched<dim(), w()>(p, weights, samples, grid, transforms, s);
+    spread_launched<dim(), w()>(p, weights, samples, grid, transforms, threads, s);
   });
 }
 
