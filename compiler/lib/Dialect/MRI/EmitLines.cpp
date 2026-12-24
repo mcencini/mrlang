@@ -104,6 +104,8 @@ int argumentOf(Value v) {
 ///  - the Jacobian of a signal model before everything else, a full matrix
 ///    for every voxel, is part of what the first pass loads, and its adjoint
 ///    after a transform and its adjoint part of what the last one stores;
+///    so is the derivative by the parameters and the coil maps together
+///    (mri.joint), which makes the coil axis itself;
 ///  - a full matrix onto the samples, weights there and its adjoint are the
 ///    middle between a transform and its adjoint, as a packed matrix is.
 struct Stage {
@@ -126,6 +128,7 @@ struct Plan {
   MixOp mix;
   MixOp down, up;   // a matrix onto the samples, and its adjoint
   MixOp into, from; // the matrix loaded through, and its adjoint
+  JointOp joint;    // or a derivative by parameters and coil maps
   RealPartOp real, realBack;
   Lines lines = None;
   bool cropped = false;
@@ -154,6 +157,8 @@ struct Plan {
         r.kind = rules::Kind::Multiply;
       } else if (isa<RealPartOp>(f.op)) {
         r.kind = rules::Kind::RealPart;
+      } else if (isa<JointOp>(f.op)) {
+        r.kind = rules::Kind::Joint;
       }
       all.push_back(std::move(r));
     }
@@ -193,7 +198,13 @@ struct Plan {
       down = cast<MixOp>(factors[found.down].op);
       up = cast<MixOp>(factors[found.up].op);
     }
-    if (found.into >= 0) {
+    if (found.into >= 0 && isa<JointOp>(factors[found.into].op)) {
+      joint = cast<JointOp>(factors[found.into].op);
+      auto back = cast<JointOp>(factors[found.from].op);
+      for (auto [a, b] : llvm::zip(joint->getOperands(), back->getOperands()))
+        if (argumentOf(a) < 0 || argumentOf(a) != argumentOf(b))
+          return false;
+    } else if (found.into >= 0) {
       into = cast<MixOp>(factors[found.into].op);
       from = cast<MixOp>(factors[found.from].op);
     }
@@ -990,8 +1001,40 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // through: (images, maps, *grid), the same one on both sides.  What the
     // kernel is given and gives are then maps, and the images are nowhere.
     Pointwise J;
-    const bool model = static_cast<bool>(plan.into);
-    if (model) {
+    const bool joint = static_cast<bool>(plan.joint);
+    const bool model = joint || static_cast<bool>(plan.into);
+    int frames = -1, coilMaps = -1; // the arguments of a joint derivative
+    if (joint) {
+      // (images, parameters, *grid), (images, *grid), (coils, *grid): the
+      // derivative makes both the coils and the images.
+      frames = argumentOf(plan.joint.getImages());
+      coilMaps = argumentOf(plan.joint.getMaps());
+      auto wtype = cast<RankedTensorType>(plan.joint.getJac().getType());
+      if (image != d + 1 || !coils || lead != 2 || wtype.getRank() != d + 2)
+        return;
+      for (Value w : {plan.joint.getImages(), plan.joint.getMaps()}) {
+        auto c = dyn_cast<ComplexType>(cast<RankedTensorType>(w.getType()).getElementType());
+        if (!c || !c.getElementType().isF32())
+          return;
+      }
+      J.arg = argumentOf(plan.joint.getJac());
+      J.rank = wtype.getRank();
+      Type elem = wtype.getElementType();
+      if (auto c = dyn_cast<ComplexType>(elem)) {
+        J.complex = true;
+        if (!c.getElementType().isF32())
+          return;
+      } else if (elem.isBF16()) {
+        J.bf16 = true;
+      } else if (!elem.isF32()) {
+        return;
+      }
+      for (unsigned i = 0; i < d; ++i) {
+        if (!wtype.isDynamicDim(2 + i))
+          return;
+        J.along[i] = 2 + i;
+      }
+    } else if (model) {
       MixOp j = plan.into;
       auto wtype = cast<RankedTensorType>(j.getWeights().getType());
       int arg = argumentOf(j.getWeights());
@@ -1027,7 +1070,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       }
       return false;
     };
-    if (changes(right) != coils || changes(left) != coils || changes(middle))
+    const bool made = coils && !joint;
+    if (changes(right) != made || changes(left) != made || changes(middle))
       return;
 
     // The sizes: from the pad's operands (index arguments of the function)
@@ -1042,6 +1086,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
           return;
         small[k] = "a" + std::to_string(a);
         large[k] = "a" + std::to_string(b);
+      } else if (joint && k == 0) {
+        small[k] = large[k] = "z" + std::to_string(coilMaps) + "_0";
       } else if (coils && k == 0) {
         for (const Pointwise &p : R)
           if (p.rank == rank)
@@ -1101,7 +1147,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (model)
       os << "\tconst " << ctype(J) << "* jac; /* of this image, a map after the other */\n"
          << "\tsize_t step, V;\n\tunsigned maps, reals;\n"
-         << (plan.scale >= 0 ? "\tconst cplx* amp;\n" : "");
+         << (plan.scale >= 0 ? "\tconst cplx* amp;\n" : "")
+         << (joint ? "\tconst cplx *coil, *frame; /* this coil's map, this image */\n"
+                     "\tsize_t own; /* where the unknown map of this coil lies */\n"
+                   : "");
     if (at >= 0)
       os << "\tconst int* at;\n\tsize_t kept;\n";
     if (inside || pair)
@@ -1179,13 +1228,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\t\tx = " << times("") << "(x, " << value << ");\n\n"
          << (scaled ? "\t\tif (k < r.reals)\n\t\t\tu = cadd(u, x);\n\t\telse\n\t\t\tv = cadd(v, x);\n\t}\n\n"
                       "\treturn cadd(v, cmul(u, r.amp[g]));\n}\n\n"
+             : joint ? "\t\tv = cadd(v, x);\n\t}\n\n"
+                       "\treturn cadd(cmul(v, r.coil[g]), cmul(r.src[r.own + g], r.frame[g]));\n}\n\n"
                     : "\t\tv = cadd(v, x);\n\t}\n\n\treturn v;\n}\n\n")
          << "MRLANG_DEVICE cplx image_at(const Run& r, size_t g)\n{\n\tswitch (r.maps) {\n";
       choose("image_of", "g");
       os << "\t}\n}\n\n"
          << "template <unsigned K>\nMRLANG_DEVICE void add_to(const Run& r, size_t g, cplx v)\n{\n"
          << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n"
-         << (scaled ? "\tconst cplx u = cmulc(v, r.amp[g]);\n\n" : "\n")
+         << (scaled ? "\tconst cplx u = cmulc(v, r.amp[g]);\n\n"
+             : joint ? "\n\tr.dst[r.own + g] = cadd(r.dst[r.own + g], cmulc(v, r.frame[g]));\n"
+                       "\tv = cmulc(v, r.coil[g]);\n\n"
+                     : "\n")
          << "\tMRLANG_UNROLL\n\tfor (unsigned k = 0; k < maps; k++) {\n\n"
          << "\t\tcplx x = " << times(J.complex ? "c" : "")
          << (scaled ? "((k < r.reals) ? u : v, " : "(v, ") << value << ");\n\n"
@@ -1516,7 +1570,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
              << "])\n\t\treturn 1;\n";
       }
       os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n"
-         << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * r.maps, s)))\n\t\treturn 3;\n\n";
+         << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * "
+         << (joint ? "(r.maps + coils)" : "r.maps") << ", s)))\n\t\treturn 3;\n\n";
     } else if (coils)
       os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * " << (spread ? "1" : "count * items") << ", s)))\n\t\treturn 3;\n\n";
 
@@ -1541,12 +1596,26 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     const std::string a = std::to_string(J.arg);
     const std::string jacAt = std::string("(const ") + ctype(J) + "*)a" + a + " + o" + a +
                               " + (f * count + b) * t" + a + "_0";
+    // What a joint derivative reads besides: this coil's map and this image.
+    std::string jointAt;
+    if (joint) {
+      const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
+      for (unsigned k = 0; k < d; ++k)
+        os << "\tif (((size_t)z" << i << "_" << k + 1 << " != r.n[" << k << "]) || ((size_t)z" << m << "_"
+           << k + 1 << " != r.n[" << k << "]))\n\t\treturn 1;\n";
+      os << "\tif (((size_t)z" << i << "_0 != items * count) || ((size_t)z" << a
+         << "_0 != items * count) || ((size_t)z" << m << "_0 != coils) || ((size_t)z" << in
+         << "_0 != r.maps + coils))\n\t\treturn 1;\n\n";
+      jointAt = "\t\t\tr.frame = (const cplx*)a" + i + " + o" + i + " + (f * count + b) * t" + i +
+                "_0;\n\t\t\tr.coil = (const cplx*)a" + m + " + o" + m + " + c * t" + m +
+                "_0;\n\t\t\tr.own = (r.maps + c) * V;\n";
+    }
     os << "\tbool ok = true;\n\n\tfor (size_t f = 0; ok && (f < items); f++)\n"
        << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.src = src"
        << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
-       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string())
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(R, [&](const Pointwise &p) {
@@ -1616,7 +1685,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.dst = dst"
        << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
-       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string())
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
     each(L, [&](const Pointwise &p) {

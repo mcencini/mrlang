@@ -165,6 +165,25 @@ LogicalResult MixOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.joint
+//===----------------------------------------------------------------------===//
+
+LogicalResult JointOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  int64_t space = domain.getRank() - 1;
+  if (space < 1 || codomain.getRank() != space + 2 ||
+      domain.getElementType() != codomain.getElementType())
+    return emitOpError("goes from (parameters + coils, grid) to (coils, images, grid)");
+  if (cast<RankedTensorType>(getJac().getType()).getRank() != space + 2 ||
+      cast<RankedTensorType>(getImages().getType()).getRank() != space + 1 ||
+      cast<RankedTensorType>(getMaps().getType()).getRank() != space + 1)
+    return emitOpError("needs a derivative of (images, parameters, grid), images of "
+                       "(images, grid) and maps of (coils, grid)");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.dwt
 //===----------------------------------------------------------------------===//
 

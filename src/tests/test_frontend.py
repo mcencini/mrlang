@@ -2235,7 +2235,7 @@ def test_generated_line_kernels_with_a_basis_on_the_host(shape, coils, basis, tm
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("coils", [0, 2])
 @pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16", "scaled"])
-@pytest.mark.parametrize("middle", ["basis", "mask"])
+@pytest.mark.parametrize("middle", ["basis", "mask", "own"])
 @pytest.mark.parametrize("params, reals", [(3, 2), (7, 0)])
 def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
     shape, coils, jacobian, middle, params, reals, tmp_path
@@ -2256,7 +2256,9 @@ def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
         T = torch.randn(count * (count + 1) // 2, *big, generator=g)
         K = mr.Mix(T, full, axis=len(lead), packed=True)
     else:
-        K = mr.Diagonal(torch.rand(big, generator=g), full)
+        # One function for every image, or an encoding of its own for each.
+        own = (count,) if middle == "own" else ()
+        K = mr.Diagonal(torch.rand(*own, *big, generator=g), full)
     op = Z.H @ F.H @ K @ F @ Z
     if coils:
         maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
@@ -2301,6 +2303,95 @@ def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
     y = (maps.conj() * y).sum(0) if coils else y
     want = real(torch.einsum("bk...,b...->k...", W.conj(), y))
     _against_the_plain_way(lambda _: want, made, x, g)
+
+
+@pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
+@pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16"])
+@pytest.mark.parametrize("middle", ["own", "basis", "cartesian"])
+@pytest.mark.parametrize("params", [3, 7])
+def test_generated_line_kernels_load_through_a_joint_derivative_on_the_host(
+    shape, jacobian, middle, params, tmp_path
+):
+    """The coil maps are unknown too: the first pass loads one image of one
+    coil through both derivatives, the last one adds to both."""
+    from mrlang._linop import Pad
+
+    g = torch.Generator().manual_seed(9)
+    count, coils = 4, 3
+    small = (coils, count, *shape)
+    big = shape if middle == "cartesian" else _LONG[shape]
+    full = (coils, count, *big)
+    axes = tuple(range(2, len(full)))
+    F = mr.FFT(full, axes=axes, centred=middle == "cartesian")
+    if middle == "basis":
+        T = torch.randn(count * (count + 1) // 2, *big, generator=g)
+        K = mr.Mix(T, full, axis=1, packed=True)
+    else:
+        K = mr.Diagonal(torch.rand(count, *big, generator=g), full)
+    op = F.H @ K @ F
+    if middle != "cartesian":
+        Z = Pad(small, full, corner=True)
+        op = Z.H @ op @ Z
+    dtype = torch.complex64 if jacobian == "complex" else torch.float32
+    kept = torch.bfloat16 if jacobian == "bfloat16" else None
+    W = torch.randn(count, params, *shape, dtype=dtype, generator=g)
+    m = torch.randn(count, *shape, dtype=torch.complex64, generator=g)
+    maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+    J = mr.Joint(W, m, maps, storage=kept)
+    made = _host_line_kernel(J.H @ op @ J, tmp_path)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+
+    # The plain way, in PyTorch.
+    W = W.to(kept or dtype).to(torch.complex64)
+    x = torch.randn(J.ishape, dtype=torch.complex64, generator=g)
+    dims = tuple(range(-len(shape), 0))
+    images = torch.einsum("tp...,p...->t...", W, x[:params])
+    y = maps[:, None] * images + m * x[params:, None]
+    if middle == "cartesian":
+        y = torch.fft.ifftshift(y, dims)
+        y = torch.fft.fftshift(torch.fft.fftn(y, dim=dims), dims)
+        y = torch.fft.ifftshift(y * K.weights, dims)
+        y = torch.fft.fftshift(torch.fft.ifftn(y, dim=dims), dims)
+    else:
+        y = torch.fft.fftn(y, big, dims)
+        if middle == "basis":
+            i, j = torch.triu_indices(count, count)
+            M = torch.zeros(count, count, *big)
+            M[i, j] = M[j, i] = T[i + j * (j + 1) // 2]
+            y = torch.einsum("bk...,ck...->cb...", M.to(y.dtype), y)
+        else:
+            y = y * K.weights
+        y = torch.fft.ifftn(y, dim=dims)[(..., *(slice(n) for n in shape))]
+    images = (maps[:, None].conj() * y).sum(0)
+    want = torch.cat(
+        [
+            torch.einsum("tp...,t...->p...", W.conj(), images),
+            (m.conj() * y).sum(1),
+        ]
+    )
+    _against_the_plain_way(lambda _: want, made, x, g)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(6, 5, 4), (6, 8)])
+@pytest.mark.parametrize("jacobian", ["complex", "real", "bfloat16"])
+def test_joint_derivative_and_its_adjoint(device, shape, jacobian):
+    g = torch.Generator().manual_seed(10)
+    dtype = torch.complex64 if jacobian == "complex" else torch.float32
+    kept = torch.bfloat16 if jacobian == "bfloat16" else None
+    W = torch.randn(5, 3, *shape, dtype=dtype, generator=g).to(device)
+    m = torch.randn(5, *shape, dtype=torch.complex64, generator=g).to(device)
+    maps = torch.randn(2, *shape, dtype=torch.complex64, generator=g).to(device)
+    J = mr.Joint(W, m, maps, storage=kept)
+    x = torch.randn(J.ishape, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(J.oshape, dtype=torch.complex64, generator=g).to(device)
+    images = torch.einsum("tp...,p...->t...", W.to(kept or dtype).to(x.dtype), x[:3])
+    assert rel(J(x), maps[:, None] * images + m * x[3:, None]) < 1e-6
+    lhs, rhs = torch.vdot(y.flatten(), J(x).flatten()), torch.vdot(
+        J.H(y).flatten(), x.flatten()
+    )
+    assert abs(lhs - rhs) / abs(lhs) < 1e-5
 
 
 def ctypes_int(value):

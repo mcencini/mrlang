@@ -165,6 +165,28 @@ def MRI_RealPartOp : MRI_Op<"real_part", [Pure]> {
   let assemblyFormat = "$count (`scale` $scale^ `:` type($scale))? attr-dict `as` type($result)";
 }
 
+def MRI_JointOp : MRI_Op<"joint", [Pure]> {
+  let summary = "The derivative of coil images whose coil maps are unknown too.";
+  let description = [{
+    The images of a series are `maps[c] * images[t]`, where the images come
+    from a signal model of `P` parameters and the `C` coil maps are unknowns
+    of the same solve (BART's `moba`, `nlinv`).  By the product rule, a step
+    `x` of `(P + C, i..)`, the parameters first and then the maps, moves
+    them by
+
+    `out[c, t, i..] = maps[c, i..] sum_p jac[t, p, i..] x[p, i..]
+                      + images[t, i..] x[P + c, i..]`
+
+    The adjoint gives `sum_t conj(jac[t, p]) sum_c conj(maps[c]) y[c, t]`
+    and, for the maps, `sum_t conj(images[t]) y[c, t]`.
+  }];
+  let arguments = (ins AnyRankedTensor:$jac, AnyRankedTensor:$images,
+                       AnyRankedTensor:$maps);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$jac `,` $images `,` $maps attr-dict `:` type($jac) `,` type($images) `,` type($maps) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_DwtOp : MRI_Op<"dwt", [Pure]> {
   let summary = "One periodic two-channel wavelet step along an axis, on a block.";
   let description = [{

@@ -22,7 +22,7 @@
 namespace mrlang {
 namespace rules {
 
-enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4, RealPart = 5 };
+enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4, RealPart = 5, Joint = 6 };
 
 /* What a factor does along one axis of its output.  The three first are
  * the terms of Liberman and Poser (Sci Rep 2019), who describe every
@@ -104,7 +104,9 @@ struct Stage {
  *    from its parameters to the images) is part of what the first pass
  *    loads, with the real part taken before it, and its adjoint after a
  *    transform and its adjoint is part of what the last one stores: the
- *    images themselves are in no volume.
+ *    images themselves are in no volume;
+ *  - so is the derivative of coil images by a model's parameters and by the
+ *    coil maps together, which makes the coil axis itself.
  */
 struct Lines {
 	enum State : int32_t { None = 0, Forward = 1, Inverse = 2, Both = 3 };
@@ -126,7 +128,7 @@ struct Lines {
 	{
 		const Factor& f = all[at];
 
-		if ((from >= 0) && (Kind::RealPart != f.kind))
+		if ((from >= 0) && ((Kind::RealPart != f.kind) || (Kind::Joint == all[from].kind)))
 			return false; /* stored through the matrix: the end */
 
 		if ((real_in >= 0) && (into < 0) && (Kind::Mix != f.kind))
@@ -256,6 +258,21 @@ struct Lines {
 			real_out = at;
 			return true;
 
+		case Kind::Joint:
+			if (!f.adjoint && (lines == None) && (into < 0) && (real_in < 0) && load.empty() && (fill < 0) && (resize < 0)) {
+
+				into = at;
+				return true;
+			}
+
+			if (f.adjoint && (lines == Both) && (into >= 0) && (Kind::Joint == all[into].kind) && ((fill < 0) || cropped)) {
+
+				from = at;
+				return true;
+			}
+
+			return false;
+
 		case Kind::Mix:
 			if (!f.packed && !f.adjoint && (lines == None) && (into < 0) && load.empty() && (fill < 0) && (resize < 0)) {
 
@@ -263,7 +280,7 @@ struct Lines {
 				return true;
 			}
 
-			if (!f.packed && f.adjoint && (lines == Both) && (into >= 0) && ((fill < 0) || cropped)) {
+			if (!f.packed && f.adjoint && (lines == Both) && (into >= 0) && (Kind::Mix == all[into].kind) && ((fill < 0) || cropped)) {
 
 				from = at;
 				return true;

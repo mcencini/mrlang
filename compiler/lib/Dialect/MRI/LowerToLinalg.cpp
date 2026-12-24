@@ -510,6 +510,122 @@ Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x, bool adjoin
   return Data(generic.getResult(0), x.sizes);
 }
 
+/// mri.joint, in both directions.  The unknowns are two blocks of one tensor,
+/// parameters and coil maps, read and written as slices of it.
+Data emitJoint(OpBuilder &b, Location loc, JointOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  RankedTensorType target = adjoint ? op.getType().getDomain() : op.getType().getCodomain();
+  Type elem = target.getElementType();
+  const unsigned space = op.getType().getDomain().getRank() - 1;
+  Value jac = op.getJac(), images = op.getImages(), maps = op.getMaps();
+  OpFoldResult T = tensor::getMixedSize(b, loc, jac, 0), P = tensor::getMixedSize(b, loc, jac, 1),
+               C = tensor::getMixedSize(b, loc, maps, 0);
+  OpFoldResult zero = b.getIndexAttr(0), one = b.getIndexAttr(1);
+
+  // One block of the unknowns: `count` entries from `from` on.
+  SmallVector<OpFoldResult> grid;
+  for (unsigned i = 0; i < space; ++i)
+    grid.push_back(tensor::getMixedSize(b, loc, images, i + 1));
+  auto block = [&](OpFoldResult count) {
+    SmallVector<OpFoldResult> sizes{count};
+    sizes.append(grid.begin(), grid.end());
+    return sizes;
+  };
+  auto start = [&](OpFoldResult from) {
+    SmallVector<OpFoldResult> offsets(space + 1, zero);
+    offsets[0] = from;
+    return offsets;
+  };
+  SmallVector<OpFoldResult> strides(space + 1, one);
+
+  // A map that reads the loops `lead` and then the grid's.
+  auto map = [&](unsigned loops, ArrayRef<unsigned> lead, unsigned first) {
+    SmallVector<AffineExpr> at;
+    for (unsigned l : lead)
+      at.push_back(b.getAffineDimExpr(l));
+    for (unsigned i = 0; i < space; ++i)
+      at.push_back(b.getAffineDimExpr(first + i));
+    return AffineMap::get(loops, 0, at, b.getContext());
+  };
+  auto parallel = utils::IteratorType::parallel, reduction = utils::IteratorType::reduction;
+
+  if (!adjoint) {
+    Value params = b.create<tensor::ExtractSliceOp>(loc, x.value, start(zero), block(P), strides);
+    Value coils = b.create<tensor::ExtractSliceOp>(loc, x.value, start(P), block(C), strides);
+    SmallVector<OpFoldResult> sizes{C, T};
+    sizes.append(grid.begin(), grid.end());
+    refine(b, sizes, target);
+    Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+    // Loops: coil, image, grid, parameter.
+    const unsigned n = space + 3, p = space + 2;
+    SmallVector<utils::IteratorType> iterators(n, parallel);
+    iterators[p] = reduction;
+    auto generic = b.create<linalg::GenericOp>(
+        loc, TypeRange{init.getType()}, ValueRange{params, jac, coils, images, maps},
+        ValueRange{init},
+        ArrayRef<AffineMap>{map(n, {p}, 2), map(n, {1, p}, 2), map(n, {0}, 2), map(n, {1}, 2),
+                            map(n, {0}, 2), map(n, {0, 1}, 2)},
+        iterators, [&](OpBuilder &nb, Location l, ValueRange a) {
+          Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                                 nb.create<linalg::IndexOp>(l, p),
+                                                 nb.create<arith::ConstantIndexOp>(l, 0));
+          Value coil = emitProduct(nb, l, a[3], a[2], elem, false);
+          Value sum = nb.create<arith::SelectOp>(l, first, coil, a[5]);
+          Value term = emitProduct(nb, l, a[1], a[0], elem, false);
+          term = emitProduct(nb, l, a[4], term, elem, false);
+          nb.create<linalg::YieldOp>(l, emitSum(nb, l, sum, term, elem));
+        });
+    return Data(generic.getResult(0), sizes);
+  }
+
+  // Loops: unknown, grid, image, coil (the sum of the first two is a sum
+  // over both, of the maps over the images only).
+  const unsigned t = space + 1, c = space + 2;
+  SmallVector<utils::IteratorType> iterators(space + 3, parallel);
+  iterators[0] = sequentialAxis();
+  iterators[t] = iterators[c] = reduction;
+  Value init = b.create<tensor::EmptyOp>(loc, block(P), elem);
+  Value params =
+      b.create<linalg::GenericOp>(
+           loc, TypeRange{init.getType()}, ValueRange{x.value, jac, maps}, ValueRange{init},
+           ArrayRef<AffineMap>{map(space + 3, {c, t}, 1), map(space + 3, {t, 0}, 1),
+                               map(space + 3, {c}, 1), map(space + 3, {0}, 1)},
+           iterators,
+           [&](OpBuilder &nb, Location l, ValueRange a) {
+             Value term = emitProduct(nb, l, a[2], a[0], elem, true);
+             term = emitProduct(nb, l, a[1], term, elem, true);
+             Value at = nb.create<arith::AddIOp>(l, nb.create<linalg::IndexOp>(l, t),
+                                                 nb.create<linalg::IndexOp>(l, c));
+             nb.create<linalg::YieldOp>(
+                 l, emitSum(nb, l, firstOrSum(nb, l, at, a[3], elem), term, elem));
+           })
+          .getResult(0);
+  iterators.pop_back();
+  init = b.create<tensor::EmptyOp>(loc, block(C), elem);
+  Value coils =
+      b.create<linalg::GenericOp>(
+           loc, TypeRange{init.getType()}, ValueRange{x.value, images}, ValueRange{init},
+           ArrayRef<AffineMap>{map(space + 2, {0, t}, 1), map(space + 2, {t}, 1),
+                               map(space + 2, {0}, 1)},
+           iterators,
+           [&](OpBuilder &nb, Location l, ValueRange a) {
+             Value term = emitProduct(nb, l, a[1], a[0], elem, true);
+             Value at = nb.create<linalg::IndexOp>(l, t);
+             nb.create<linalg::YieldOp>(
+                 l, emitSum(nb, l, firstOrSum(nb, l, at, a[2], elem), term, elem));
+           })
+          .getResult(0);
+
+  Value all = b.create<arith::AddIOp>(loc, getValueOrCreateConstantIndexOp(b, loc, P),
+                                      getValueOrCreateConstantIndexOp(b, loc, C));
+  SmallVector<OpFoldResult> sizes = block(all);
+  refine(b, sizes, target);
+  Value out = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  out = b.create<tensor::InsertSliceOp>(loc, params, out, start(zero), block(P), strides);
+  out = b.create<tensor::InsertSliceOp>(loc, coils, out, start(P), block(C), strides);
+  return Data(out, sizes);
+}
+
 /// mri.mix with a packed Hermitian matrix.  The place of an entry in the
 /// upper triangle is not affine in the two indices, so the weight is fetched
 /// inside the pass; the lower triangle reads the mirrored entry, conjugated.
@@ -876,6 +992,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitMix(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<RealPartOp>(def))
     return emitRealPart(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<JointOp>(def))
+    return emitJoint(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<DwtOp>(def))
     return emitDwt(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FFTOp>(def))

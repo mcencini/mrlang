@@ -632,6 +632,10 @@ def model_catalog() -> list[mr.LinearOperator]:
         scaled = mr.RealPart((3, *space), 2, c(*space))
         w = r(2, 3, *space).to(torch.bfloat16)
         ops += _around_a_model(mr.Mix(w, (3, *space), axis=0) @ scaled, ndim)
+        # The coil maps unknown too (BART's moba): the derivative by both.
+        for w in (r(2, 3, *space).to(torch.bfloat16), c(2, 3, *space)):
+            J = mr.Joint(w, c(2, *space), c(2, *space))
+            ops += [J, J.H, *_an_encoding_each(J, ndim)]
     # The same for a list of voxels.
     J = mr.Mix(r(2, 3, 2).to(torch.bfloat16), (3, 2), axis=0)
     J = J @ mr.RealPart((3, 2), 2, c(2))
@@ -672,6 +676,9 @@ def _around_a_model(J: mr.LinearOperator, ndim: int) -> list[mr.LinearOperator]:
         for maps in (c(2, 1, *space), c(2, 2, *space)):
             C = mr.Coils(maps, images)
             ops.append(J.H @ C.H @ Zc.H @ Fc.H @ K @ Fc @ Zc @ C @ J)
+    # An encoding of its own for every image, the coil maps known.
+    C = mr.Coils(c(2, 1, *space), images)
+    ops += _an_encoding_each(C @ J, ndim)
     # And a unit at a time (NUFFT._units), the first axes by parity.
     for splits in (1, 2, 3) if ndim == 3 else ():
         half = tuple(2 if a < splits else 4 for a in range(3))
@@ -689,6 +696,31 @@ def _around_a_model(J: mr.LinearOperator, ndim: int) -> list[mr.LinearOperator]:
             for maps in (c(2, 1, *space), c(2, 2, *space)):
                 C = mr.Coils(maps, images)
                 ops.append(J.H @ C.H @ core @ C @ J)
+    return ops
+
+
+def _an_encoding_each(J: mr.LinearOperator, ndim: int) -> list[mr.LinearOperator]:
+    """``J^H N J`` for coil images (2, 2, *space) with an encoding of its own
+    for every image: Cartesian patterns, and Toeplitz functions whole and a
+    unit at a time (NUFFT._zero_filled, NUFFT._units)."""
+    from mrlang._linop import Pad
+    from mrlang._nufft import _Ramp
+
+    small = (2, 2, *(2,) * ndim)
+    axes = tuple(range(2, ndim + 2))
+    F = mr.FFT(small, axes=axes, centred=True)
+    ops = [J.H @ F.H @ mr.Diagonal(r(*small[1:]), small) @ F @ J]
+    for splits in range(4 if ndim == 3 else 1):
+        half = tuple(2 if a < splits else 4 for a in range(ndim))
+        full = (2, 2, *half)
+        Z = Pad(small, full, corner=True)
+        F = mr.FFT(full, axes=axes, centred=False)
+        R = mr.Identity(small)
+        for axis in range(splits):
+            R = R @ _Ramp(c(2, *(1,) * (ndim - 1 - axis)), small)
+        for kept in (None, torch.bfloat16):
+            K = mr.Diagonal(r(2, *half), full, storage=kept)
+            ops.append(J.H @ R.H @ Z.H @ F.H @ K @ F @ Z @ R @ J)
     return ops
 
 
