@@ -22,6 +22,10 @@
 // of the Term before each; a sum inside it stands between Open, which has its
 // number, and Close.
 //
+// A transform has a bit for each of its axes in place of the rank of weights;
+// kernels in k-space (GRAPPA) the number of theirs, and in place of `axis` the
+// name of the weights that are their lattice.
+//
 // Terms side by side come one after the other, a factor of kind Term before
 // each.
 //
@@ -45,6 +49,8 @@
 // an axis, then for each term 1 with its number and 0 with the place of the
 // product it is among all that were given, which without a number of its own is
 // what the number belongs to.
+// 13: the coil maps and the kernels at these places as new maps; the
+// next line has the place of the transform between them.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -77,6 +83,7 @@ enum Kind : int64_t {
   Zero = 11,
   Open = 12, // a sum inside the sum: its terms follow, up to
   Close = 13,
+  Kernels = 14, // GRAPPA
 };
 enum Asked : int64_t {
   Normal = 1,
@@ -99,6 +106,8 @@ enum Flag : int64_t {
   Scaled = 1024,  // Real
   Unplanned = 2048, // Nufft: no grid was chosen for its normal
   Apart = 4096,     // Open: blocks, not added to each other
+  Wrap = 8192,      // Kernels: they run over the edges of k-space
+  Slices = 16384,   // Kernels: they take slices apart
 };
 enum Made : int64_t {
   Given = 0,
@@ -114,6 +123,7 @@ enum Made : int64_t {
   Along = 10,
   Nothing = 11,
   Terms = 12,
+  Merged = 13,
 };
 
 struct Rewriter {
@@ -178,6 +188,11 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   };
   // A weight's place is that of the first factor that has it.
   auto from = [](Value w) { return placeOf(cast<BlockArgument>(w).getLoc()); };
+  if (auto merged = dyn_cast<MergedOp>(plain)) {
+    auto place = [](Value v) { return placeOf(v.getDefiningOp()->getLoc()); };
+    say(Merged, place(merged.getMaps()), place(merged.getKernels()));
+    return say(Given, place(merged.getTransform()), 0);
+  }
   if (isa<ZeroOp>(plain))
     return say(Nothing, 0, 0);
   if (auto sum = dyn_cast<SumOp>(plain)) {
@@ -213,7 +228,7 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   } else if (auto phase = dyn_cast<PhaseOp>(plain)) {
     return say(Phase, phase.getAxis(), adjoint);
   } else if (auto fft = dyn_cast<FFTOp>(plain)) {
-    if (fft.getAxes().front() >= 0) // one that was given has its name there
+    if (!fft->hasAttr("id"))
       return say(Fourier, fft.getCentered(), adjoint);
   } else if (auto scale = dyn_cast<ScaleOp>(plain)) {
     return say(Number, bits(scale.getRe()), bits(scale.getIm()));
@@ -289,7 +304,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   for (int64_t place = 0; place < count; ++place, in += WORDS) {
     const int64_t kind = in[0], name = in[2], flags = in[3];
     for (int k : {4, 5, 6})
-      if (in[k] < 0 || in[k] > 64)
+      if (in[k] < 0 || (in[k] > 64 && (k < 6 || kind != Fft)))
         return -1;
     Location loc = placed(context, place);
     if (kind == Term && !total) {
@@ -342,10 +357,10 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                           b.getI64IntegerAttr(in[7]),
                           b.getBoolAttr(flags & Packed));
       break;
-    case Fft: // `name` stands for the axes: the rules only compare them
-      f = b.create<FFTOp>(loc, type, b.getDenseI64ArrayAttr({-1 - name}),
-                          UnitAttr(),
-                          UnitAttr());
+    case Fft: // two of other sizes are not one operator: hence the name
+      f = b.create<FFTOp>(loc, type, b.getDenseI64ArrayAttr(bitsOf(in[6])),
+                          flag(Centered), UnitAttr());
+      f.getDefiningOp()->setAttr("id", b.getI64IntegerAttr(name));
       break;
     case Scale:
       f = b.create<ScaleOp>(loc, type, llvm::APFloat(real(in[8])),
@@ -366,6 +381,14 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                             axes,
                             bitsOf(in[7]), bitsOf(in[8]), bool(flags & Basis),
                             bool(flags & Centered));
+      break;
+    }
+    case Kernels: {
+      Value &lattice = named[in[7]]; // a mask with these values, or its own
+      if (!lattice)
+        lattice = weights.addArgument(tensor(in[6], real32), loc);
+      f = b.create<KernelsOp>(loc, type, name, lattice, in[6],
+                              bool(flags & Wrap), bool(flags & Slices));
       break;
     }
     case Units: {

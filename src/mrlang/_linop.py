@@ -1193,7 +1193,7 @@ class _Compose(LinearOperator):
 
         # ``self.H`` is ``self`` for a normal operator, factor by factor.
         found = rewritten([*self.H._factors(), *self._factors()], normal=True)
-        out = _simplest(_kernels_taken_in(found), simple=True)
+        out = _simplest(found, simple=True)
         return remember(out, "product", [bare(self.H), bare(self)])
 
     def _even(self) -> bool:
@@ -1393,48 +1393,7 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
         return [Identity(flat[-1].ishape)]
     if len(left) == 1 and not isinstance(left[0], _Scale):
         return left
-    return _kernels_taken_in(rewritten(left))
-
-
-def _kernels_taken_in(factors: list[LinearOperator]) -> list[LinearOperator]:
-    """The product with every GRAPPA that can go into the coil maps in them.  In
-    Python and not among the compiler's rules: whether it can is a fact about
-    the kernels and the maps."""
-    if not any(hasattr(f, "_merged") for f in factors):
-        return factors
-    kept: list[LinearOperator] = []
-    for f in factors:
-        kept.append(f)
-        if len(kept) > 2 and (hasattr(f, "_merged") or _fans_out(f)):
-            while _kernels_at_the_end(kept):
-                pass
-    return kept
-
-
-def _kernels_at_the_end(kept: list[LinearOperator]) -> bool:
-    """GRAPPA between the samples and ``Coils.H @ FFT.H`` goes into the maps
-    (``_grappa.into_maps``): done to the end of ``kept``, or, for the product
-    read the other way round, to ``GRAPPA.H @ FFT @ Coils`` there."""
-    from ._grappa import into_maps
-
-    last = kept[-1]
-    turned = not hasattr(last, "_merged")
-    for width in (3, 4):  # 4: the lattice of a GRAPPA that went in before
-        some = kept[-width:]
-        if len(some) < width:
-            return False
-        if turned:
-            some = [f.H for f in reversed(some)]
-        combine, inverse, *mask, G = some
-        if not hasattr(G, "_merged") or not all(
-            isinstance(m, _Adjoint) and isinstance(m.op, Sampling) for m in mask
-        ):
-            continue
-        made = into_maps(combine, inverse, G, *mask)
-        if made is not None:
-            kept[-width:] = [f.H for f in reversed(made)] if turned else made
-            return True
-    return False
+    return rewritten(left)
 
 
 def _gram(mask: Multiply, basis: Mix) -> Mix:

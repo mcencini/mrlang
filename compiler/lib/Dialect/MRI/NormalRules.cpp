@@ -459,6 +459,74 @@ struct IntoUnits : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// `C^H F^H [M] G -> merged(C, G)`, and the same read from the other end: GRAPPA
+/// between the samples and the coil maps is a convolution, so a product in the
+/// image, and the maps take it in.  `M` is the lattice of kernels that went in
+/// before; it changes nothing where slices were taken apart on its samples.
+struct KernelsIntoMaps : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  /// `f` where it is not the adjoint of one of these, or with `turned` where it
+  /// is.
+  template <typename Op> static Op as(Value f, bool turned) {
+    if (auto adjoint = f.getDefiningOp<AdjointOp>())
+      return turned ? adjoint.getInput().template getDefiningOp<Op>() : Op();
+    return turned ? Op() : f.getDefiningOp<Op>();
+  }
+  /// The factors in the order of `C^H F^H [M] G`.
+  static bool matches(ArrayRef<Value> f, bool turned) {
+    auto maps = as<MultiplyOp>(f.front(), !turned);
+    auto transform = as<FFTOp>(f[1], !turned);
+    auto kernels = as<KernelsOp>(f.back(), turned);
+    if (!maps || !transform || !kernels || !kernels.getWrap() ||
+        !transform.getCentered() || rankOut(maps) != rankIn(maps) + 1)
+      return false;
+    ArrayRef<int64_t> axes = transform.getAxes();
+    const int64_t count = kernels.getAxes(), rank = rankOut(maps);
+    if (static_cast<int64_t>(axes.size()) != count)
+      return false;
+    for (int64_t axis = 0; axis < count; ++axis)
+      if (!llvm::is_contained(axes, rank - count + axis))
+        return false;
+    if (f.size() == 3)
+      return true;
+    auto mask = as<MultiplyOp>(f[2], false);
+    if (!mask)
+      mask = as<MultiplyOp>(f[2], true);
+    return mask && kernels.getSlices() &&
+           mask.getWeights() == kernels.getLattice();
+  }
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> all(op.getFactors());
+    for (size_t end = 3; end <= all.size(); ++end)
+      for (size_t width : {3, 4})
+        for (bool turned : {false, true}) {
+          if (width > end)
+            continue;
+          SmallVector<Value> some(all.begin() + (end - width),
+                                  all.begin() + end);
+          if (turned)
+            std::reverse(some.begin(), some.end());
+          if (!matches(some, turned))
+            continue;
+          Value maps = some.front(), kernels = some.back();
+          auto type = LinopType::get(
+              op.getContext(),
+              cast<LinopType>(all[end - 1].getType()).getDomain(),
+              cast<LinopType>(all[end - width].getType()).getCodomain());
+          Value made = rewriter.create<MergedOp>(kernels.getLoc(), type, maps,
+                                                 some[1], kernels);
+          all.erase(all.begin() + (end - width), all.begin() + end);
+          all.insert(all.begin() + (end - width), made);
+          rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
+          return success();
+        }
+    return failure();
+  }
+};
+
 /// Terms that are the same product but for some weights: one product with an
 /// axis for the terms, so that coils are looped and grids are held once for
 /// all.  Frames and contrasts are this (bartorch keeps a kernel for each under
@@ -574,7 +642,8 @@ void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   ComposeOp::getCanonicalizationPatterns(patterns, context);
   AdjointOp::getCanonicalizationPatterns(patterns, context);
-  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits, SideBySide,
+  patterns.add<CancelInverses, CoilEnergy, GatherNumbers, IntoUnits,
+               KernelsIntoMaps, SideBySide,
                SumIntoSamples, ZeroProduct>(context);
   populateSumRules(patterns);
 }

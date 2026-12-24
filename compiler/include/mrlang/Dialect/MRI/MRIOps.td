@@ -436,6 +436,38 @@ def MRI_EachOp : MRI_Op<"each", [Pure]> {
 // Signal models
 //===----------------------------------------------------------------------===//
 
+def MRI_KernelsOp : MRI_Op<"kernels", [Pure]> {
+  let summary = "Missing samples of every coil from those of all coils (GRAPPA).";
+  let description = [{
+    Convolution kernels on the last `axes` axes of k-space, for samples on
+    `lattice`; `wrap`: they run over the edges, as a transform does.  With
+    `slices` the axis behind the coils becomes one: slice GRAPPA, which takes
+    slices apart that were excited together.
+  }];
+  let arguments = (ins I64Attr:$id, AnyRankedTensor:$lattice, I64Attr:$axes,
+                       UnitAttr:$wrap, UnitAttr:$slices);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $id `,` $lattice `axes` $axes attr-dict `:` type($lattice) `as`
+    type($result)
+  }];
+}
+
+def MRI_MergedOp : MRI_Op<"merged", [Pure]> {
+  let summary = "Kernels in k-space as part of the coil maps.";
+  let description = [{
+    `C^H F^H G` without a convolution: `G` is a product in the image, which the
+    maps `C` take in.  With the factors the other way round, its adjoint.
+  }];
+  let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
+                       MRI_LinopType:$kernels);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $maps `,` $transform `,` $kernels attr-dict `:` type($maps) `,`
+    type($transform) `,` type($kernels) `as` type($result)
+  }];
+}
+
 def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                                MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Extended-phase-graph simulation of a pulse train per voxel.";

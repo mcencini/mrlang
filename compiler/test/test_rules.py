@@ -221,3 +221,43 @@ def test_a_product_with_zero_is_zero():
 {END}"""
     )
     assert "mri.zero" in out and "mri.compose" not in out
+
+
+MASK = "tensor<?x?xf32>"
+
+
+def grappa(factors, kernels="wrap", axes=2):
+    """A product of coil maps, a transform, GRAPPA and masks: ``C`` and ``Ch``,
+    ``F`` and ``Fh``, ``G`` and ``Gh``, its lattice ``M`` and another mask ``O``."""
+    types = {"C": "!maps", "Ch": f"!mri.linop<{COILS} -> {IMAGE}>"}
+    names = ", ".join(f"%{f}" for f in factors)
+    kinds = ", ".join(types.get(f, "!coils") for f in factors)
+    return simplified(
+        f"""  %C = mri.multiply %w : {COILS} as !maps
+  %F = mri.fft {{axes = array<i64: 1, 2>, centered}} : !coils
+  %G = mri.kernels 1, %m axes {axes} {{{kernels}}} : {MASK} as !coils
+  %M = mri.multiply %m : {MASK} as !coils
+  %O = mri.multiply %o : {MASK} as !coils
+  %Ch = mri.adjoint %C : !maps
+  %Fh = mri.adjoint %F : !coils
+  %Gh = mri.adjoint %G : !coils
+  %a = mri.compose {names} : {kinds}
+{END}""",
+        f", %w: {COILS}, %m: {MASK}, %o: {MASK}",
+    )
+
+
+@pytest.mark.parametrize("factors", [["Ch", "Fh", "G", "C"], ["Ch", "Gh", "F", "C"]])
+def test_grappa_goes_into_the_coil_maps_from_either_end(factors):
+    out = grappa(factors)
+    assert out.count("mri.merged") == 1
+    assert "mri.merged" not in grappa(factors, kernels="")  # zeros at the edges
+    assert "mri.merged" not in grappa(factors, axes=1)
+
+
+def test_only_kernels_that_take_slices_apart_pass_their_own_mask():
+    behind = "wrap, slices"
+    assert "mri.merged" in grappa(["Ch", "Fh", "M", "G", "C"], behind)
+    assert "mri.merged" in grappa(["Ch", "Gh", "M", "F", "C"], behind)
+    assert "mri.merged" not in grappa(["Ch", "Fh", "O", "G", "C"], behind)
+    assert "mri.merged" not in grappa(["Ch", "Fh", "M", "G", "C"])

@@ -39,6 +39,7 @@ UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
 GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
 EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
+KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 #: Of a factor of terms side by side: each term has its own, it reads what all
 #: terms read, it adds them up.
 OWN, REPEATS, ADDS = 1, 2, 4
@@ -102,20 +103,30 @@ def _described(
 ) -> list[int] | None:
     """The product as numbers, or None where no rule can apply: each is about
     an operator beside its adjoint, a sum over units, or a number.  Most
-    products that are put together have none.  ``closed``: sums over units that
-    take no coil maps inside."""
+    products that are put together have none.  ``closed``: sums over units and
+    kernels that do not go with the coil maps there are."""
     from ._algebra import Zero, _Scale
 
     names = list(map(_Names(), factors))
     if not any(a[0] == b[0] for a, b in itertools.pairwise(names)):
         rules = (
-            isinstance(f, _Scale | Zero) or getattr(f, "_sets", False) for f in factors
+            isinstance(f, (_Scale, Zero))
+            or getattr(f, "_sets", False)
+            or hasattr(f, "_merged")
+            for f in factors
         )
         if not any(rules):
             return None
     out = [len(factors), NORMAL * normal]
-    for f, name in zip(factors, names, strict=True):
-        out += _factor(f, name, closed)
+    for i, (f, name) in enumerate(zip(factors, names, strict=True)):
+        words = _factor(f, name, closed)
+        if words[0] == KERNELS:
+            # The name of the mask between them and the coil maps, where that is
+            # their lattice, else one nobody has.
+            k = i + 1 if f.adjoint else i - 1
+            on = 0 <= k < len(factors) and f._on_lattice(_plain(factors[k])[0])
+            words[7] = names[k][0] if on else len(factors) + i
+        out += words
     return out
 
 
@@ -145,7 +156,8 @@ def _factor(
     elif not known:
         pass
     elif isinstance(g, FFT):
-        kind = TRANSFORM
+        kind, flags = TRANSFORM, CENTERED * g.centered
+        rank = sum(1 << axis for axis in g.axes)
     elif isinstance(g, Multiply):
         kind, flags = MULTIPLY, PAIRS * g.pairs
         # Maps may still have to be made (CoilKernels): not asked for.
@@ -161,6 +173,11 @@ def _factor(
         kind, flags = UNITS, MAPS * all(g is not c for c in closed)
         if state.get("matrix"):
             flags |= MATRIX | FILLED * (g.around is not None)
+    elif hasattr(g, "_merged"):
+        kind, adjoint, rank = KERNELS, g.adjoint, g.sampled.dim()
+        into, onto = (len(shape) for shape in (g.ishape, g.oshape)[:: 1 - 2 * adjoint])
+        free = g.edges == "wrap" and all(g is not c for c in closed)
+        flags = WRAP * free | SLICES * g.slices_apart
     elif samples and isinstance(g, _nufft.NUFFT):
         kind, rank = NUFFT, len(g.spatial)
         flags = UNPLANNED | BASIS * (g.basis is not None)
@@ -180,7 +197,7 @@ def _answer(words: tuple[int, ...]) -> list[int]:
 
 
 def rewritten(
-    factors: Sequence[LinearOperator], normal: bool = False
+    factors: Sequence[LinearOperator], normal: bool = False, closed: tuple = ()
 ) -> list[LinearOperator]:
     """The same product with fewer factors.  ``normal``: the product is
     ``A^H A``, where weights may be made to avoid an axis (a mask and a basis
@@ -188,13 +205,16 @@ def rewritten(
     from ._algebra import Identity, Zero, _Scale
     from ._algebra import _plain as plain
 
-    words = _described(factors, normal)
+    words = _described(factors, normal, closed)
     if words is None:
         return list(factors)
     room = _answer(tuple(words))
     out: list[LinearOperator] = []
+    merged = False
     for i in range(room[0]):
         what, a, b = room[1 + ANSWER * i : 4 + ANSWER * i]
+        if i and room[ANSWER * i - 2] == MERGED:
+            continue  # the transform that belongs to it
         if what == GIVEN:
             out.append(factors[a])
         elif what == NUMBER:
@@ -203,13 +223,28 @@ def rewritten(
             out.append(_Scale(z, shape))
         elif what == ENERGY:
             out.append(_coil_energy(_plain(factors[a])[0]))
+        elif what == MERGED:
+            F = factors[room[5 + ANSWER * i]]
+            made = _maps_with(factors[a], F, factors[b])
+            if made is None:  # these maps cannot take them
+                return rewritten(factors, normal, (*closed, factors[b]))
+            out, merged = out + made, True
         elif what == NOTHING:
             out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:
             out.append(_gram(_plain(factors[a])[0], _plain(factors[b])[0]))
     if len(out) == 1 and isinstance(out[0], _Scale) and out[0].value == 1:
         return [Identity(factors[-1].ishape)]
-    return out
+    # The maps may take the next kernels now.
+    return rewritten(out, normal, closed) if merged else out
+
+
+def _maps_with(maps, transform, kernels) -> list[LinearOperator] | None:
+    """``C^H F^H G`` as factors without ``G``, or the adjoint of that."""
+    C, turned = _plain(maps)
+    G = kernels.H if kernels.adjoint else kernels
+    made = G._merged(C, _plain(transform)[0])
+    return made if turned or made is None else [f.H for f in reversed(made)]
 
 
 def convolution(
