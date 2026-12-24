@@ -551,7 +551,7 @@ _FUNCTIONS: dict = {}
 #: False makes the doubled grid and cuts it, for tests.
 BY_SET = True
 #: Slots a streamed function crosses through; None: two while a slot is
-#: within an eighth of the budget (a sixteenth left the pairs at 256^3 with
+#: within a sixth of the budget (a sixteenth left the pairs at 256^3 with
 #: one under 8 GB: 166 against 119 ms for 0.6 GiB), else one.
 #: bartorch has one (its second
 #: cost 6 % of the memory for 6 % of the time there, d44b5d3c5); on the A40
@@ -573,13 +573,17 @@ def _around(middle) -> LinearOperator:
 
 def _slots(slot: int, device: torch.device) -> int:
     """How many units of a function kept on the host, `slot` bytes each, a
-    card holds at a time: two, one of them on its way, where that is cheap."""
+    card holds at a time: two, one of them on its way, where a solve still
+    fits beside them.  With a basis of rank 4 its four vectors and the working
+    volume take what four slots of the pairs do.  Asked for an eighth, the
+    pairs at 256^3 went without in a solve with 8 GB free, whose first arrays
+    were there already: 404 against 357 ms on the A40, for 640 MiB."""
     if SLOTS is not None:
         return SLOTS
     from . import _stream
 
     budget = _stream.available(device)
-    return 2 if slot <= budget // 8 else 1
+    return 2 if slot <= budget // 6 else 1
 
 
 #: The number of axes folded while a function is made; None: from memory.
