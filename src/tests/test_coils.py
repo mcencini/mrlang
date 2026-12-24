@@ -1,5 +1,7 @@
 """Coil maps kept as k-space kernels (_coils.py)."""
 
+import contextlib
+
 import mrlang as mr
 import pytest
 import torch
@@ -56,8 +58,11 @@ def test_slabs_add_into_one_answer(coils, monkeypatch):
     want, calls = N(x), {"fused": 0, "plain": 0}
     keep, taken = [0], []
 
-    def tuned(**settings):
-        keep[0] = settings["keep"]
+    @contextlib.contextmanager
+    def adding(device):
+        keep[0] = 1
+        yield
+        keep[0] = 0
 
     def kernel(op, v, out=None):
         calls["fused"] += 1
@@ -67,8 +72,8 @@ def test_slabs_add_into_one_answer(coils, monkeypatch):
             return y
         return out.add_(y) if keep[0] else out.copy_(y)
 
-    monkeypatch.setattr(_stream, "_adds", lambda op, device: True)
-    monkeypatch.setattr(_runtime, "tune_lines", tuned)
+    monkeypatch.setattr(_runtime, "can_add", lambda device: True)
+    monkeypatch.setattr(_runtime, "adding", adding)
     monkeypatch.setattr(_runtime, "LINE_CALLS", calls)
     into = torch.full(n, float("nan"), dtype=torch.complex64)
     with mr.memory(slab=2):
@@ -240,24 +245,57 @@ def test_kernels_on_a_finer_spectrum_and_with_a_scale():
         mr.CoilKernels(k, n, scale=maps[0])
 
 
-def test_only_kernels_that_can_add_are_asked_to(monkeypatch):
-    """The generated kernel of an adjoint alone, and those of a wave encoding,
-    clear their output: slabs of theirs add up outside."""
-    from mrlang import _apply, _stream
+@pytest.mark.parametrize("n", [(12, 14), (10, 12, 14)])
+@pytest.mark.parametrize("case", ["mask", "basis", "traj", "traj basis", "wave"])
+def test_a_kernel_says_whether_it_can_add(case, n):
+    """Coil by coil, forward, adjoint and normal, into what the kernels before
+    have left: with a line kernel or with a library's."""
+    from mrlang import _runtime
 
-    def fused(*_):
-        raise AssertionError
+    g = torch.Generator().manual_seed(11)
+    k, maps, _ = _smooth(5, 6, n)
+    d = len(n)
+    given = {}
+    if case in ("mask", "wave"):
+        given["mask"] = (torch.rand(*n[:-1], 1, generator=g) < 0.5).float()
+    if case == "basis":
+        given["mask"] = (torch.rand(4, *n, generator=g) < 0.5).float()
+    if "traj" in case:
+        given["traj"] = (torch.rand(4, 60, d, generator=g) - 0.5) * 9
+    if "basis" in case:
+        given["basis"] = torch.randn(2, 4, generator=g)
+    if case == "wave":
+        psf = torch.polar(
+            torch.ones(*n[:-1], 28), torch.randn(*n[:-1], 28, generator=g)
+        )
+        A, B = (
+            mr.Wave(m, 28, psf, image_shape=n, kernels=by, **given)
+            for m, by in ((k, True), (maps, False))
+        )
+    else:
+        shape = (*((2,) if "basis" in case else ()), *n)
+        A = mr.Sense(k, shape, kernels=True, **given)
+        B = mr.Sense(maps, shape, **given)
+    before = dict(_runtime.LINE_CALLS)
+    _same(A, B, g)
+    if case == "traj basis" and _runtime.cpu_lines() is not None:
+        assert _runtime.LINE_CALLS["fused"] > before["fused"]
 
-    fused.fused = True
-    plan = type("Plan", (), {"steps": [type("Step", (), {"fn": fused})]})
-    monkeypatch.setattr(_apply, "_plan", lambda *_: plan)
-    card = torch.device("cuda")
-    maps = torch.ones(3, 8, 8, dtype=torch.complex64)
-    A = mr.Sense(maps, mask=torch.ones(8, 8))
-    T = mr.Sense(maps, traj=torch.zeros(5, 2))
-    W = mr.Wave(maps, 16, torch.ones(8, 16))
-    basis = mr.Sense(maps, mask=torch.ones(4, 8, 8), basis=torch.ones(2, 4))
-    can = [_stream._adds(N, card) for N in (A.N, T.N, basis.N)]
-    cannot = [_stream._adds(E, card) for E in (A, A.H, W, W.H, W.N, basis.H)]
-    assert all(can) and not any(cannot)
-    assert not _stream._adds(A.N, torch.device("cpu"))
+
+def test_many_maps_are_made_a_few_at_a_time():
+    """On the CPU too the maps that kernels stand for are never all there, but
+    for images so small that they fit a cache."""
+    g = torch.Generator().manual_seed(12)
+    n, coils = (64, 64, 64), 20
+    k = torch.randn(coils, 6, 6, 6, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, generator=g) < 0.3).float()
+    N = mr.Sense(k, n, kernels=True, mask=mask).N
+    plan = N.plan("cpu")
+    assert "a slab at a time" in plan and "whole" not in plan.splitlines()[-1]
+    x = torch.randn(n, dtype=torch.complex64, generator=g)
+    y = N(x)
+    assert all(f._bank.made is None for f in N._factors() if hasattr(f, "_bank"))
+    want = mr.Sense(mr.kernels_to_maps(k, n), mask=mask).N(x)
+    assert (y - want).norm() <= 1e-5 * want.norm()
+    small = mr.Sense(k[:, 0], (32, 32), kernels=True, mask=torch.ones(32, 32))
+    assert "whole" in small.N.plan("cpu")

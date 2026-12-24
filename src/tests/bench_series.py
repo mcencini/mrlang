@@ -48,8 +48,10 @@ def main() -> None:
     E = mr.DynamicNUFFT(k, G.oshape, toeplitz=args.toeplitz or True)
 
     g = torch.Generator().manual_seed(0)
-    x = torch.randn(G.ishape, dtype=torch.complex64, generator=g).to(device)
-    x[:3] = 1 + 0.1 * x[:3]
+    z = torch.randn((3 + args.coils, *shape), dtype=torch.complex64, generator=g)
+    x, z = torch.zeros(G.ishape, dtype=z.dtype, device=device), z.to(device)
+    x[:3] = z[:3] = 1 + 0.1 * z[:3]
+    G.coefficients(x)[:] = z.view(-1)[: G.coefficients(x).numel()].view(G._block)
     p, S = G.split(x)
     s, J = M._approximate(p, None)
     w = J._factors()[0].weights
@@ -62,11 +64,11 @@ def main() -> None:
 
     def run() -> torch.Tensor:
         if normal.fused is not None:
-            return normal.fused(x)
-        out = torch.zeros_like(x)
+            return normal.fused(z)
+        out = torch.zeros_like(z)
         for t, count, scale, N in normal.groups:
             u = torch.empty((args.coils, count, *shape), dtype=x.dtype, device=device)
-            normal.pass_(t, count, 1.0, False, x, u)
+            normal.pass_(t, count, 1.0, False, z, u)
             normal.pass_(t, count, scale, True, N(u.reshape(N.ishape)), out)
         return out
 

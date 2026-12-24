@@ -817,6 +817,33 @@ def line_libraries() -> list:
     return _passes_libraries() + ([inside] if inside is not None else [])
 
 
+def _adders(device) -> list:
+    """The libraries whose kernels can add to what the output holds."""
+    if device.type == "cuda":
+        return line_libraries()
+    lib = cpu_lines() if device.type == "cpu" else None
+    return [lib] if hasattr(lib, "mrlang_lines_tune") else []
+
+
+@contextlib.contextmanager
+def adding(device):
+    """Kernels in here that can add their answer to what the output holds."""
+    libs = _adders(device)
+    for lib in libs:
+        lib.mrlang_lines_tune(6, 1)
+    try:
+        yield
+    finally:
+        for lib in libs:
+            lib.mrlang_lines_tune(6, 0)
+
+
+def can_add(device) -> bool:
+    """Whether a kernel that ran since the last question can: it says so
+    itself, as it asks whether it should (``keeps``, runtime/cuda/lines/lines.cuh)."""
+    return any([lib.mrlang_lines_tune(7, 0) > 0 for lib in _adders(device)])
+
+
 def lines_wait(event) -> None:
     """The next line kernel waits for this event (a torch.cuda.Event) just
     before its first middle pass."""

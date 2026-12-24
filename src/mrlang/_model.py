@@ -561,6 +561,7 @@ class IRGNMBlock(torch.nn.Module):
             rhs = gradient - scale * (x - xref)
             M = around(self.precond, J, float(alpha.detach()))
             settings = {"iters": self.cg_iters, "tol": self.cg_tol, "precond": M}
+            settings["check"] = 1  # as BART: where it stops is part of the answer
             d = cg(normal, rhs, lam=scale, **settings)
             new = x + d.to(x.dtype)
         else:
@@ -645,11 +646,13 @@ def irgnm(
     )
     state = block.start(F, y, x0, xref)
     recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref))
+    # A series taken some images at a time has its steps made here.
     plain = inner is None and prior is None and relax[0] < 1
+    plain = plain and state.problem.framed is None
     if iters > 0 and plain and _native_solver(state.problem, y, x0):
         # A derivative is that of the last step, which then runs apart.
         steps = iters - 1 if recorded else iters
-        settings = {"iters": block.cg_iters, "tol": block.cg_tol}
+        settings = {"iters": block.cg_iters, "tol": block.cg_tol, "check": 1}
         with torch.no_grad(), _room(state.problem.b, x0, 7 + (precond is not None)):
             x = _native.gauss_newton(
                 *(state.problem, x0, xref, 0.0),

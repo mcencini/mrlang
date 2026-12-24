@@ -221,9 +221,9 @@ extern "C" unsigned long long mrlang_lines_held_bytes(void)
 extern "C" int mrlang_lines_tune(int what, int value)
 {
 	mrlang_lines::Tune& t = mrlang_lines::tune();
-	unsigned* field[7] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep };
+	unsigned* field[8] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep, &t.heard };
 
-	if ((what < 0) || (what > 6) || (value < 0))
+	if ((what < 0) || (what > 7) || (value < 0))
 		return -1;
 
 	if ((0 == what) && (0 != value) && ((value < 32) || (value > 1024) || (0 != value % 32)))
@@ -239,5 +239,23 @@ extern "C" int mrlang_lines_tune(int what, int value)
 }
 
 extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }
+
+#else
+
+/* The host's kernels have two of those: 6, add to what the output holds, and
+ * 7, whether a kernel asked for that. */
+extern "C" int mrlang_lines_tune(int what, int value)
+{
+	mrlang_lines::Tune& t = mrlang_lines::tune();
+
+	if (((6 != what) && (7 != what)) || (value < 0))
+		return -1;
+
+	unsigned& field = (6 == what) ? t.keep : t.heard;
+	const int was = (int)field;
+
+	field = (unsigned)value;
+	return was;
+}
 
 #endif

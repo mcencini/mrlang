@@ -79,13 +79,17 @@ def test_t1_of_look_locker():
 def test_smooth_maps_follow_bart():
     """The weights of ``noir/utils.c`` written out in double precision."""
     W = mr.SmoothMaps(2, SPATIAL, 220.0, 16.0)
-    c = cplx(2, *SPATIAL)
+    c = cplx(*W.ishape)
     ny, nx = (2 * n for n in SPATIAL)
     wide = torch.zeros(2, ny, nx, dtype=torch.complex128)
     ky, kx = torch.arange(ny) - ny // 2, torch.arange(nx) - nx // 2
     k = (ky[:, None] / ny) ** 2 + (kx / nx) ** 2
     part = (..., slice(20, 60), slice(18, 54))
-    wide[part] = c.to(torch.complex128)
+    m = W.ishape[1:]
+    places = [
+        slice(n - w // 2, n - w // 2 + w) for n, w in zip(SPATIAL, m, strict=True)
+    ]
+    wide[(..., *places)] = c.to(torch.complex128)
     wide = wide * (1 + 220 * k.double()) ** -8.0
     axes = (-2, -1)
     wide = torch.fft.ifftn(torch.fft.ifftshift(wide, axes), dim=axes, norm="ortho")
@@ -95,7 +99,7 @@ def test_smooth_maps_follow_bart():
 @pytest.mark.parametrize("device", DEVICES)
 def test_joint_coils(device):
     F = mr.JointCoils(mr.LookLocker(TIMES.to(device), SPATIAL), COILS)
-    x = cplx(3 + COILS, *SPATIAL, device=device)
+    x = cplx(*F.ishape, device=device)
     x[0] = x[0].abs() + 0.2
     maps, S = F.split(x)
     assert rel(F(x), S[:, None] * F.model(maps)) < 1e-6
@@ -148,7 +152,7 @@ def test_maps_and_coils_from_radial_data(size, device):
     P = mr.priors
     sparse = P.Wavelet((-2, -1), 1.0, joint_axes=0)
     maps = P.Successive(sparse, P.Parts((1, P.RealAbove()), (2, None)))
-    ridge = torch.tensor([0.0] * 3 + [1.0] * COILS).reshape(-1, 1, 1)
+    ridge = torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1)
     if B is None:  # every image an unknown: nothing makes a basis
         E = mr.DynamicNUFFT(traj, G.oshape)
     else:
@@ -160,7 +164,7 @@ def test_maps_and_coils_from_radial_data(size, device):
         alpha_min=1e-3,
         cg_iters=100,
         cg_tol=1e-3,
-        prior=P.Parts((3, maps), (COILS, None)),
+        prior=P.Parts((3, maps), (G.pages, None)),
         ridge=ridge,
     )
     inside = truth[1].abs() > 0
@@ -260,8 +264,10 @@ def test_an_encoding_per_image(device):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("together", [1, 5])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
-@pytest.mark.parametrize("fused", [False, True])
-def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
+@pytest.mark.parametrize(
+    "fused, grouped", [(False, False), (False, True), (True, False)]
+)
+def test_some_images_at_a_time(together, storage, device, fused, grouped, monkeypatch):
     """The step that never holds the series of every coil is the same step."""
     from mrlang._joint import FrameByFrame
     from mrlang._model import _Problem
@@ -272,6 +278,8 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
     monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
     monkeypatch.setattr(FrameByFrame, "FUSED", (device,) if fused else ())
+    grouped = grouped or device == "cuda"  # as it is by itself there
+    monkeypatch.setattr(FrameByFrame, "GROUPED", (device,) if grouped else ())
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
@@ -285,15 +293,13 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     gradient, normal, J = problem.step(x)
     assert J is None  # some images at a time
     assert (normal.fused is not None) == fused  # all of them in one kernel
-    # The doubled grid of a card's transforms goes one image after the other.
-    alone = together == 1 or device == "cuda"
     assert [n for _, n, _, _ in problem.framed.groups()] == (
-        [1] * 16 if alone else [5, 5, 5, 1]
+        [1] * 16 if together == 1 else [5, 5, 5, 1]
     )
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
     # In bfloat16 the functions of the two grids are rounded each on its own.
-    close = 2e-3 if fused and storage is not None else 1e-4
+    close = 2e-3 if (fused or grouped) and storage is not None else 1e-4
     assert rel(gradient, expected) < close
     d = cplx(*G.ishape, seed=6, device=device)
     assert rel(normal(d), whole(d)) < close

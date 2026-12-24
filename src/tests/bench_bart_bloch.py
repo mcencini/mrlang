@@ -158,8 +158,8 @@ def run_mrlang(device: str, size: int | None, budget: str | None) -> None:
         x = mr.irgnm(
             *(F, y, G.initial(1.0, 1 / T2_SCALE, 1.0, device=y.device)),
             cg_tol=1e-3,
-            prior=P.Parts((3, maps), (COILS, None)),
-            ridge=torch.tensor([0.0] * 3 + [1.0] * COILS).reshape(-1, 1, 1),
+            prior=P.Parts((3, maps), (G.pages, None)),
+            ridge=torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1),
             **SETTINGS,
         )
         if device == "cuda":
