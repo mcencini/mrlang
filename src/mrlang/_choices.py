@@ -80,7 +80,7 @@ MACHINES: dict[str, Machine] = {
         holds=6 * 2**20,
         library=3.0e11,
         apart=2.22e11,
-        lines=4.49e11,
+        lines=1.37e11,
         launch=6.3e-06,
         crossing=2.449e10,
     ),
@@ -100,15 +100,15 @@ MACHINES: dict[str, Machine] = {
 #: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.
 REACHED: dict[str, dict[str, float]] = {
     "cuda": {
-        "memory": 0.871,
-        "cache": 2.32,
-        "library": 5.59,
+        "memory": 0.866,
+        "cache": 2.34,
+        "library": 5.86,
         "apart": 0.153,
-        "lines": 0.951,
-        "launch": 0.449,
-        "products": 134.0,
-        "fast": 14.2,
-        "crossing": 0.997,
+        "lines": 3.11,
+        "launch": 0.452,
+        "products": 140.0,
+        "fast": 47.7,
+        "crossing": 0.998,
     },
     "cpu": {
         "memory": 1.04,
@@ -387,9 +387,10 @@ def _level(t: torch.Tensor) -> bool:
 #: How planes of whole readouts lie in the library's plan (callbacks.cuh): 1,
 #: one behind the other, so that the callbacks jump about in the image, or 2,
 #: point beside point as in the image.  And whether to run by planes where the
-#: whole transform would do as well.  Off: with 1 the subspace normal of 192^3
-#: and 8 coils took 211 ms on the A40, 76 with the transform along the readout.
-PLANES = int(os.environ.get("MRLANG_PLANES", "2"))
+#: whole transform would do as well.  Off: on the A40 the transforms along the
+#: readout cost less than either.  Subspace normal, 192^3, 8 coils: 64 ms with
+#: them, 214 with 1, 356 with 2; Cartesian, 256^3, 8 coils: 33, 128, 304.
+PLANES = int(os.environ.get("MRLANG_PLANES", "1"))
 ALWAYS_PLANES = "MRLANG_PLANES" in os.environ
 
 
