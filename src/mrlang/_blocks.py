@@ -164,6 +164,11 @@ class ProximalBlock(nn.Module):
         """One iteration on the tape ``t``: the fields of ``state`` it changes."""
         raise NotImplementedError
 
+    def finish(self, t, state) -> dict:
+        """The last iteration, after which only ``output`` is asked for: what
+        ``iterate`` does, or less."""
+        return self.iterate(t, state)
+
     def output(self, state) -> torch.Tensor:
         """The image of a state."""
         return state.x
@@ -182,10 +187,11 @@ class ProximalBlock(nn.Module):
         return t.operations(state, self.iterate(t, state))
 
     @apart
-    def forward(self, state, normal):
-        """The state after one more iteration."""
+    def forward(self, state, normal, last: bool = False):
+        """The state after one more iteration; after the ``last``, only ``output``
+        may read it."""
         t = self._tape(state, normal)
-        made = t.finish(self.iterate(t, state))
+        made = t.finish((self.finish if last else self.iterate)(t, state))
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
         return dataclasses.replace(state, **made)
@@ -355,8 +361,25 @@ class ADMMBlock(ProximalBlock):
         at = self.rho[min(k, len(self.rho) - 1)]
         return at if self.rho.requires_grad else float(at)
 
+    def finish(self, t, s: State) -> dict:
+        # The priors' step after the last solve does not change the image.
+        return {"x": self._solve(t, s)[0]}
+
     def iterate(self, t, s: State) -> dict:
-        G, rho, alpha = s.linear.G, self._rho(s.k), self.value(self.alpha)
+        x, e, rho, scale = self._solve(t, s)
+        G, alpha = s.linear.G, self.value(self.alpha)
+        made = []
+        for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
+            image = x if g is None else t.apply(g, x)
+            w = t.sum((alpha, image), (1.0 - alpha, z), (scale, u))
+            made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
+        z, u = zip(*made, strict=True) if made else ((), ())
+        return {"x": x, "z": z, "u": u, "e": e, "rho": rho}
+
+    def _solve(self, t, s: State):
+        """The image, what is left of its equation, ``rho``, and what the duals
+        are multiplied by."""
+        G, rho = s.linear.G, self._rho(s.k)
         # The duals carry 1 / rho.
         same = not self.rho.dim() or s.rho is None
         scale = 1.0 if same else s.rho / rho
@@ -370,10 +393,4 @@ class ADMMBlock(ProximalBlock):
             x, e = t.solve(t.sum((1.0, s.b), *rhs), rho, s.linear, s.x), None
         else:
             x, e = t.resume(s.b, rhs, rho, s.linear, s.x, s.e)
-        made = []
-        for j, (g, z, u) in enumerate(zip(G, s.z, s.u, strict=True)):
-            image = x if g is None else t.apply(g, x)
-            w = t.sum((alpha, image), (1.0 - alpha, z), (scale, u))
-            made.append(t.split(self.prior_at(j, s.k), w, 1.0 / rho))
-        z, u = zip(*made, strict=True) if made else ((), ())
-        return {"x": x, "z": z, "u": u, "e": e, "rho": rho}
+        return x, e, rho, scale

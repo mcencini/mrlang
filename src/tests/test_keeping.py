@@ -1,0 +1,160 @@
+"""What the training of an unrolled network keeps, and what it computes again."""
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _keeping, _networks, _reading
+from test_algebra import DEVICES, cplx, rel
+from torch import nn
+
+N = 12
+
+
+class Net(nn.Module):
+    """Norms with an activation behind them, one that changes an array in place, and a
+    residual; ``calls`` counts the passes."""
+
+    def __init__(self, drop=0.0):
+        super().__init__()
+        self.enter, self.leave = nn.Conv3d(2, 8, 3, padding=1), nn.Conv3d(8, 2, 1)
+        self.one, self.two = nn.GroupNorm(2, 8), nn.GroupNorm(4, 8)
+        self.inside, self.also = (nn.Conv3d(8, 8, 3, padding=1) for _ in range(2))
+        self.drop = nn.Dropout(drop) if drop else nn.Identity()
+        self.calls = 0
+
+    def forward(self, x):
+        self.calls += 1
+        x = self.enter(x)
+        x = x + self.inside(nn.functional.silu(self.one(x)))
+        y = self.two(x).relu_()
+        return self.leave(self.drop(self.also(y)) + y)
+
+
+def encoding(device):
+    maps = cplx(3, N, N, N, seed=1)
+    maps = (maps / maps.abs().square().sum(0).sqrt()).to(device)
+    mask = (torch.rand(N, N, N, generator=torch.Generator().manual_seed(2)) < 0.5).to(device)  # fmt: skip # noqa: E501
+    C = mr.Coils(maps, (N, N, N))
+    return mr.Sampling(mask.float(), C.oshape) @ mr.FFT(C.oshape, axes=(-3, -2, -1)) @ C
+
+
+def trained(block, device, patch=6, drop=0.0, scans=1, **how):
+    """The loss's gradients, how often the network ran, and the denoiser."""
+    torch.manual_seed(0)
+    net = Net(drop).to(device)
+    D = mr.Denoiser(net, patch, device=device, dtype=None, seed=3)
+    A = encoding(device)
+    model = mr.Unrolled(block(mr.priors.ImplicitPrior(D)), 3, **how)
+    b = A.N(cplx(N, N, N, seed=4).to(device))
+    b = b if scans == 1 else torch.stack([b * (1 + i) for i in range(scans)])
+    b.requires_grad_()
+    torch.manual_seed(5)
+    model(A.N, b).abs().square().sum().backward()
+    return [b.grad, *(p.grad for p in net.parameters())], net.calls, D
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("block", [mr.ADMMBlock, mr.ISTBlock, mr.FISTABlock])
+@pytest.mark.parametrize("patch", [6, 5, None])
+def test_what_is_kept_changes_no_gradient(device, block, patch):
+    want = trained(block, device, patch, checkpoint=True)[0]
+    everything = trained(block, device, patch, memory="2G")
+    ((cost, inside),) = everything[2]._keeps.values()
+    assert cost > 0 and inside > 0
+    seen = []
+    for memory in (None, 40 * N**3 * 8 + 5 * cost + inside, "2G"):
+        grads, ran, _ = trained(block, device, patch, memory=memory)
+        seen.append(ran)
+        for a, b in zip(grads, want, strict=True):
+            assert rel(a, b) < 1e-5
+    if device == "cpu":  # one patch a pass there
+        # ADMM's network after the last solve is not run; FISTA's first image is zero.
+        places = (N // patch + (N % patch > 0)) ** 3 if patch else 1
+        calls = (2 if block is mr.ADMMBlock else 3) * places
+        assert seen[0] == (2 * calls if patch else calls)  # whole images are recorded
+        # And once without values, to read what a patch keeps.
+        assert seen[1] <= 2 * calls - min(calls, 5) + 1
+        assert seen[2] == calls + 1
+
+
+def test_random_numbers_are_the_same_the_second_time():
+    want = trained(mr.ADMMBlock, "cpu", drop=0.3, checkpoint=True)[0]
+    assert all(torch.isfinite(g).all() for g in want)
+    for memory in (None, "2G"):
+        got = trained(mr.ADMMBlock, "cpu", drop=0.3, memory=memory)[0]
+        again = trained(mr.ADMMBlock, "cpu", drop=0.3, memory=memory)[0]
+        assert all(torch.equal(a, b) for a, b in zip(got, again, strict=True))
+
+
+def test_the_scans_of_a_batch_share_the_memory():
+    plan = _keeping.Keeping(calls=2 * 4, memory=100 * 1000)
+    # 100 patches of 1000 bytes, less half of one; 60 a call, the last ones.
+    kept = []
+    for plan.done in range(1, 9):
+        kept.append(plan.grant(60, 1000, 500, image=0, weights=0))
+    assert kept == [0] * 6 + [39, 60]
+    one = trained(mr.ADMMBlock, "cpu", scans=3, memory="2G")
+    want = trained(mr.ADMMBlock, "cpu", scans=3, checkpoint=True)
+    for a, b in zip(one[0], want[0], strict=True):
+        assert rel(a, b) < 1e-5
+
+
+class Peeks(Net):
+    """Looks at a value, which cannot be followed without running it."""
+
+    def forward(self, x):
+        return super().forward(x) if float(x.abs().max()) >= 0 else x
+
+
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16])
+@pytest.mark.parametrize("make", [Net, lambda: mr.nets.UNet(2, widths=(8, 16))])
+def test_what_a_patch_keeps_is_read_without_running_it(dtype, make, monkeypatch):
+    A, found = encoding("cpu"), []
+    b = A.N(cplx(N, N, N, seed=4))
+    net = make()
+    for reads in (True, False):
+        if not reads:  # as for a network that cannot be read
+            monkeypatch.setattr(_reading, "read", lambda *given: None)
+        D = mr.Denoiser(net, 8, device="cpu", dtype=dtype)
+        model = mr.Unrolled(mr.ADMMBlock(mr.priors.ImplicitPrior(D)), 2, memory="1G")
+        model(A.N, b).abs().square().sum().backward()
+        found += D._keeps.values()
+    (read, inside), (measured, _) = found
+    # The norms' weights, a few numbers, are not told apart there.
+    assert measured <= read < 1.01 * measured
+    assert inside > 0
+
+
+def test_a_network_that_looks_at_values_is_measured():
+    net = Peeks()
+    x = torch.randn(1, 2, 8, 8, 8, requires_grad=True)
+    assert _reading.read(net, (x,), list(net.parameters())) is None
+    D = mr.Denoiser(net, 6, device="cpu", dtype=None)
+    model = mr.Unrolled(mr.ADMMBlock(mr.priors.ImplicitPrior(D)), 2, memory="1G")
+    A = encoding("cpu")
+    model(A.N, A.N(cplx(N, N, N, seed=4))).abs().square().sum().backward()
+    ((cost, inside),) = D._keeps.values()
+    assert cost > 0 and inside > 0
+
+
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16])
+def test_a_network_is_recorded_with_fewer_arrays(dtype):
+    def grads(lean):
+        torch.manual_seed(0)
+        net = mr.nets.UNet(2, widths=(8, 16))
+        D = mr.Denoiser(net, None, device="cpu", dtype=dtype, randshift=False)
+        x, sizes = cplx(8, 8, 8, seed=1), []
+        pack = lambda t: sizes.append(t.numel() * t.element_size()) or t  # noqa: E731
+        if lean:
+            with _networks.lean() as kept:
+                y = D(x)
+            size = kept.kept(net.parameters())
+        else:
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                y = D(x)
+            size = sum(sizes)
+        return size, torch.autograd.grad(y.abs().square().sum(), list(net.parameters()))
+
+    (more, want), (less, got) = grads(False), grads(True)
+    assert less < 0.7 * more
+    assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
