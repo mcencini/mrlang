@@ -14,6 +14,15 @@ in 2, 4 or 8 units. ``--slabs`` runs Cartesian ones with 1, 2, 4, ... coils in a
 call. ``--protocols`` runs matrices as they are scanned (3D-EPI, fMRI,
 multiband) and draws only coils and the encoding. ``--split held`` marks lines
 that are never fitted, only predicted.
+
+``--taken-in-turns`` is for processors, whose speed drifts by half again within
+minutes on shared machines: one process has all ways of an encoding there at
+once and runs them in turns, for each number of threads in ``--threads``, and
+keeps the least time of each.  The memory is then what a call adds, not the
+process's peak.  Its encodings are the choices a processor has: flat images side
+by side or one by one, by plain or line kernels (``items``); how many coils a
+call takes (``cartesian``, ``subspace``, ``wave``); frequency sets or a zero-filled
+grid (``off-grid``).
 """
 
 import argparse
@@ -298,6 +307,217 @@ def timed(spec: dict, device: str) -> dict:
     return out
 
 
+#: Lengths of matrices as they are scanned, few of them powers of two.
+LENGTHS = (64, 72, 80, 90, 96, 100, 108, 112, 120, 128, 136, 144, 156, 160, 176, 180)
+LENGTHS += (192, 208, 216, 224, 240, 256, 270, 288, 300, 310, 320, 352, 384, 400, 432)
+LENGTHS += (448, 496, 512)
+#: Points of a volume, times coils and coefficients, that still take seconds; and
+#: how many times that for the scanned matrices, on all threads only.
+PATIENCE, LARGE = 12e6, 5
+
+
+def drawn_for_turns(rng: random.Random, i: int, kinds: list[str]) -> dict:
+    kind = kinds[i % len(kinds)]
+    rank = rng.choice((1, 1, 3, 4))
+    if kind == "items":
+        while True:
+            n = [rng.choice(LENGTHS) for _ in range(2)]
+            if rng.random() < 0.25:
+                n = list(rng.choice(((156, 136), (270, 310), (432, 496), (128, 128))))
+            coils, items = rng.choice((1, 2, 4, 6, 8, 12, 16, 20, 32)), rng.choice(
+                (1, 2, 3, 5, 10, 20, 50)
+            )
+            traj = rank == 1 and rng.random() < 0.3
+            if math.prod(n) * coils * items * rank * (4 if traj else 1) < PATIENCE:
+                break
+        return {"case": "items", "shape": n, "coils": coils, "items": items} | (
+            {"rank": rank} if rank > 1 else {"traj": traj}
+        )
+    grown = 8 if kind == "off-grid" else 3 if kind == "wave" else 1
+    rank = 1 if kind == "wave" else rank
+    while True:
+        few = LENGTHS if kind != "off-grid" else LENGTHS[:22]
+        n = [rng.choice(few) for _ in range(3)]
+        if rng.random() < 0.5:
+            n[0] = rng.choice((16, 24, 32, 40, 48, 60))
+        if kind != "off-grid" and rng.random() < 0.3:
+            n = list(rng.choice([p for p in PROTOCOLS if len(p) == 3]))
+        if kind == "off-grid" and rng.random() < 0.4:
+            n, grown = n[1:], 4
+        coils = rng.choice((1, 2, 4, 6, 8, 12, 16, 20, 32))
+        most = PATIENCE * (LARGE if tuple(n) in PROTOCOLS else 1)
+        if math.prod(n) * coils * rank * grown < most:
+            break
+    out = {"case": kind, "shape": n, "coils": coils}
+    if kind != "off-grid" and rank > 1:
+        out["case"] = "subspace"
+    return out | ({"rank": rank} if rank > 1 else {})
+
+
+def in_turns(spec: dict, threads: int) -> list[dict]:
+    """The ways a processor can run an encoding, each with its coils a call and
+    how often that runs."""
+    from mrlang import _cost, _host, _runtime
+
+    coils, n, rank = spec["coils"], spec["shape"], spec.get("rank", 1)
+    points = math.prod(n) * rank * (3 if spec["case"] == "wave" else 1)
+
+    def some(per: int) -> int:
+        return _host.coils_at_once(8 * per, coils)
+
+    if spec["case"] == "items":
+        found = []
+        for each in ("", "-each") if spec["items"] > 1 else ("",):
+            slab = some(points * (1 if each else spec["items"]))
+            if spec.get("traj"):  # the line kernel walks the coils itself
+                slab = coils
+            for kernel in ("lines",) if spec.get("traj") else ("plain", "lines"):
+                found.append({"variant": kernel + each, "slab": slab})
+        return found
+    if spec["case"] == "off-grid":
+        long = [_cost.zero_filled(k, _runtime.fft_library()) for k in n]
+        found = [{"variant": "sets", "slab": some(points)}]
+        found.append({"variant": "lines", "slab": coils, "long": long})
+        if long != (twice := [2 * k for k in n]):
+            found.append({"variant": "lines", "slab": coils, "long": twice})
+        return found
+    slabs = {1, 2, threads, 2 * threads, some(points), coils}
+    found = [{"variant": "plain", "slab": k} for k in sorted(slabs) if k <= coils]
+    if spec["case"] != "wave":  # the line kernel walks the coils itself
+        found.append({"variant": "lines", "slab": coils})
+    return found
+
+
+def takes_turns(specs, threads: list[int], minutes: float):
+    """The lines of ``specs``, as many as the minutes allow."""
+    import ctypes
+    import resource
+
+    import cost_cases
+    import mrlang as mr
+    import torch
+    from mrlang import _apply, _runtime
+
+    status = pathlib.Path("/proc/self/status")
+    trim = (
+        getattr(ctypes.CDLL(None), "malloc_trim", lambda _: 0)
+        if os.name != "nt"
+        else abs
+    )
+
+    def field(name: str) -> float:
+        return float(status.read_text().split(name)[1].split()[0]) / 1024
+
+    def applied(one: dict):
+        with cost_cases.there():
+            op = cost_cases.made(one)
+        x = torch.ones(op.ishape, dtype=torch.complex64)
+        times = one["items"] if one["variant"].endswith("-each") else 1
+        times *= 2 ** len(one["shape"]) if one["variant"] == "sets" else 1
+
+        def run():
+            os.environ["MRLANG_LINES"] = str(int(one["variant"].startswith("lines")))
+            with mr.memory(slab=one["slab"]):
+                for _ in range(times):
+                    _apply._run(op, x)
+
+        return run
+
+    def small(one: dict) -> dict:
+        n = [16] * len(one["shape"])
+        long = {"long": [2 * k for k in n]} if "long" in one else {}
+        few = {"items": 1} if "items" in one else {}
+        return {**one, "shape": n, "coils": 1, "slab": 1, **long, **few}
+
+    start = time.perf_counter()
+    for name, spec in specs:
+        if time.perf_counter() - start > 60 * minutes:
+            return
+        size = math.prod(spec["shape"]) * spec["coils"] * spec.get("rank", 1)
+        for count in threads if size < PATIENCE else [max(threads)]:
+            torch.set_num_threads(count)
+            ways = [{**spec, **way} for way in in_turns(spec, count)]
+            runs, took = [applied(w) for w in ways], [[] for _ in ways]
+            # Line kernels keep a volume as large as their last one: small ones
+            # in between, so that each way's memory is seen.
+            least = [
+                applied(small(w)) if w["variant"].startswith("lines") else None
+                for w in ways
+            ]
+            extra, faults = [0.0] * len(ways), [0] * len(ways)
+            fell = [False] * len(ways)
+            for run in runs:
+                run()
+            begun = time.perf_counter()
+            while len(took[0]) < 3 or (
+                time.perf_counter() - begun < 0.3 * len(ways) and len(took[0]) < 25
+            ):
+                for i, run in enumerate(runs):
+                    for little in filter(None, least):
+                        little()
+                    _runtime.release_scratch("cpu")
+                    trim(0)
+                    if status.exists():
+                        pathlib.Path("/proc/self/clear_refs").write_text("5")
+                        before = field("VmRSS:")
+                    run()  # the caches are this way's own again
+                    asked = _runtime.LINE_CALLS["plain"]
+                    was = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+                    t0 = time.perf_counter()
+                    run()
+                    took[i].append(1e3 * (time.perf_counter() - t0))
+                    now = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+                    faults[i] = now - was
+                    fell[i] = _runtime.LINE_CALLS["plain"] > asked
+                    if status.exists():
+                        extra[i] = max(extra[i], field("VmHWM:") - before)
+            for way, ms, more, new, plain in zip(
+                ways, took, extra, faults, fell, strict=True
+            ):
+                yield {
+                    **way,
+                    "ms": round(min(ms), 4),
+                    "median_ms": round(statistics.median(ms), 4),
+                    "working_MiB": round(more, 1),
+                    "faults": new,
+                    # A line kernel that handed the images to the plain one.
+                    **({"ran": "plain"} if plain else {}),
+                    "threads": count,
+                    "draw": name,
+                    "library": _runtime.fft_library(),
+                }
+            del runs
+
+
+def probed(threads: int) -> dict:
+    """What a processor does by itself: what ``_host.measured`` asks, as it was
+    timed, and transforms of every length drawn for ``_cost.line``."""
+    import torch
+    from mrlang import _choices, _cost, _host, _runtime
+
+    torch.set_num_threads(threads)
+    library = _runtime.fft_library()
+    lengths = {*LENGTHS, *_host.LENGTHS}
+    lengths |= {_cost.zero_filled(n, library) for n in lengths}
+    small = torch.ones(8)
+
+    def table(f, most=2048) -> dict:
+        return {n: round(f(n, threads), 4) for n in sorted(lengths) if n <= most}
+
+    return {
+        "case": "machine",
+        "moving": {k: _host.moved_in_a_second(k * 2**20) for k in _host.SIZES},
+        "line": table(_host._along),
+        "across": table(_host._across),
+        "flat": table(_host._within, 1024),
+        "fresh": _host.cleared_in_a_second(),
+        "small": _choices._best(
+            lambda: small.add_(1.0), torch.device("cpu"), least=5e-4
+        ),
+        "library": library,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=0)
@@ -312,7 +532,34 @@ def main() -> None:
     parser.add_argument("--protocols", action="store_true")
     parser.add_argument("--budget", type=int, default=0, help="MiB, for --schedules")
     parser.add_argument("--child", default=None)
+    parser.add_argument("--taken-in-turns", action="store_true")
+    parser.add_argument("--threads", default="4")
+    parser.add_argument("--minutes", type=float, default=5.0)
     args = parser.parse_args()
+    if args.taken_in_turns:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
+        kinds = ["items", "cartesian", "off-grid", "items", "wave", "off-grid"]
+        rng = random.Random(args.seed)
+        specs = (
+            (f"{args.seed}.{i}", drawn_for_turns(rng, i, kinds))
+            for i in range(args.count)
+        )
+        threads = [int(t) for t in args.threads.split(",")]
+        for count in threads:
+            line = {**probed(count), "threads": count, "device": args.name or "cpu"}
+            line |= {"draw": f"{args.seed}.machine", "split": args.split}
+            if args.out:
+                with args.out.open("a") as f:
+                    f.write(json.dumps(line) + "\n")
+        for got in takes_turns(specs, threads, args.minutes):
+            line = json.dumps(
+                {**got, "device": args.name or "cpu", "split": args.split}
+            )
+            print(line, flush=True)
+            if args.out:
+                with args.out.open("a") as f:
+                    f.write(line + "\n")
+        return
     if args.child:
         print(json.dumps(timed(json.loads(args.child), args.device)))
         return

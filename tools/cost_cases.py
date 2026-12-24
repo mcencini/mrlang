@@ -6,27 +6,53 @@ matter to the counts (``src/mrlang/_counts.py``), so the maps and functions here
 are single numbers spread over their shapes and hold no memory.
 """
 
+import contextlib
+import gzip
 import json
 import math
 import pathlib
 
 import torch
+from mrlang import _choices
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
 from mrlang._schedules import convolution
 
 #: Of the grid, the part with samples in ``bench_encodings.py``'s igrog case:
 #: half as many as grid points, thrown at random.
 KEPT = 1 - math.exp(-0.5)
+HOST = torch.device("cpu")
 FILE = pathlib.Path(__file__).resolve().parents[1] / "bench" / "timings.jsonl"
+#: Those of processors, thousands of them; ``gzip -c new.jsonl >>`` adds more.
+PROCESSORS = FILE.with_name("timings-cpu.jsonl.gz")
 
 
 def records(path=FILE) -> list[dict]:
-    lines = pathlib.Path(path).read_text().splitlines()
+    text = pathlib.Path(path).read_bytes()
+    if text[:2] == b"\x1f\x8b":
+        text = gzip.decompress(text)
+    lines = text.decode().splitlines()
     return [json.loads(line) for line in lines if line.strip()]
 
 
+#: Whether the arrays of an encoding are there, to run it, and not only counted.
+_THERE = False
+
+
 def _of(shape, dtype=torch.complex64):
+    if _THERE:
+        return torch.ones(tuple(shape), dtype=dtype)
     return torch.zeros((), dtype=dtype).expand(tuple(shape))
+
+
+@contextlib.contextmanager
+def there():
+    """Inside, ``made`` gives operators that can run."""
+    global _THERE
+    _THERE = True
+    try:
+        yield
+    finally:
+        _THERE = False
 
 
 def _around(first: list, middle: list):
@@ -46,6 +72,17 @@ def made(r: dict):
     def transform(shape, axes):
         return FFT(shape, axes=tuple(a % len(shape) for a in axes))
 
+    if case == "items":  # flat images side by side, or one of them
+        some = 1 if r["variant"].endswith("each") else r["items"]
+        rank = r.get("rank", 1)
+        full = _choices._filled if _THERE else _choices._spread
+        return _choices._items(c, some, rank, n, r.get("traj", False), HOST, full)
+    if case == "off-grid":
+        # One frequency set at the image's size, or all on a zero-filled grid.
+        rank, whole = r.get("rank", 1), r["variant"] == "lines"
+        full = _choices._filled if _THERE else _choices._spread
+        long, splits = (r["long"], 0) if whole else (n, d)
+        return convolution(c, rank, n, tuple(long), splits, real, full)
     if case == "cartesian":
         shape = (c, *n)
         S = Sampling(_of(n, real), shape)
