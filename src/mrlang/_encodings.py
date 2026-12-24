@@ -406,12 +406,12 @@ def series_normal(terms, coils: int) -> LinearOperator | None:
 _ITEMS_TOGETHER: bool | None = None
 
 
-def _items_together(spatial, device: torch.device) -> bool:
+def _items_together(maps, count: int, rank: int, spatial, traj: bool) -> bool:
     if _ITEMS_TOGETHER is not None:
         return _ITEMS_TOGETHER
-    return len(spatial) < 3 and (
-        device.type != "cuda" or math.prod(spatial) <= 160 * 160
-    )
+    from ._choices import together
+
+    return together(maps.shape[0], count, rank, spatial, traj, maps.device)
 
 
 def _over_axes(
@@ -461,7 +461,12 @@ def _over_axes(
         a = a.permute(*items, *kept, *rest)
         return a.reshape(count, *((frames,) if kept else ()), *a.shape[n:])
 
-    if mask is not None and kept and items and _items_together(spatial, maps.device):
+    if (
+        mask is not None
+        and kept
+        and items
+        and _items_together(maps, count, B.shape[0], spatial, False)
+    ):
         # A mask over items and frames: one operator for all the items, the
         # image laid (coefficients, items, *spatial), so the coils are
         # looped once and the normal is one kernel whose matrix is per item
@@ -494,7 +499,7 @@ def _over_axes(
         and not kept
         and weights is None
         and maps.dim() == len(spatial) + 1
-        and _items_together(spatial, maps.device)
+        and _items_together(maps, count, 1, spatial, False)
     ):
         # A mask per item and nothing else along the axes (cine, phases,
         # contrasts): the items are an axis of one operator, so the coils
@@ -541,7 +546,7 @@ def _over_axes(
         from ._nufft import share_the_card
 
         E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
-        if B is None and _items_together(spatial, maps.device):
+        if B is None and _items_together(maps, count, 1, spatial, True):
             # 4 CPU cores, 8 coils, 6 items: 128^2 9.1 ms item by item, 6.5
             # together (4 kernels for 24); 48^3 179 against 185 ms.
             transforms = [b._factors()[0] for b in blocks]
