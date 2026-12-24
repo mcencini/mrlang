@@ -34,9 +34,7 @@ from mrlang._stream import _bytes  # noqa: E402
 device = "cuda" if CARD else "cpu"
 coils, rank, size, iters, cg, patch = (
     int(given.get(name, value))
-    for name, value in dict(
-        coils=6, rank=4, maps=24, iters=4, cg=10, patch=32
-    ).items()
+    for name, value in dict(coils=6, rank=4, maps=24, iters=4, cg=10, patch=32).items()
 )
 
 
