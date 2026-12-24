@@ -33,7 +33,9 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassRegistry.h"
+#include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
 
 #include <numeric>
 
@@ -231,6 +233,33 @@ struct CopiesToLinalgPass
   }
 };
 
+/// Move what is the same all along the loops of `inner` and around it out of
+/// them, up to `outer`, with reads of arrays given to the kernel that the
+/// loops do not write.  A table's entries (mri.fold) are then read once a
+/// line: left inside, the line could not become vector instructions, since
+/// what it writes might be the table for all LLVM can tell.
+void hoistReads(scf::ForOp inner, Operation *outer) {
+  for (Operation *loop = inner; loop != outer; loop = loop->getParentOp()) {
+    if (!isa<scf::ForOp>(loop))
+      continue;
+    llvm::SmallDenseSet<Value> written;
+    loop->walk([&](memref::StoreOp op) { written.insert(op.getMemRef()); });
+    auto reads = [&](Operation *op) {
+      auto load = dyn_cast<memref::LoadOp>(op);
+      auto from = load ? dyn_cast<BlockArgument>(load.getMemRef()) : BlockArgument();
+      return from && isa<func::FuncOp>(from.getOwner()->getParentOp()) &&
+             !written.contains(from);
+    };
+    moveLoopInvariantCode(
+        {&loop->getRegion(0)},
+        [](Value v, Region *r) { return !r->isAncestor(v.getParentRegion()); },
+        [&](Operation *op, Region *) {
+          return (isMemoryEffectFree(op) && isSpeculatable(op)) || reads(op);
+        },
+        [&](Operation *op, Region *) { op->moveBefore(loop); });
+  }
+}
+
 struct ParallelizeOuterLoopsPass
     : PassWrapper<ParallelizeOuterLoopsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ParallelizeOuterLoopsPass)
@@ -241,12 +270,29 @@ struct ParallelizeOuterLoopsPass
   }
 
   void runOnOperation() override {
-    SmallVector<scf::ParallelOp> loops;
+    SmallVector<scf::ParallelOp> loops, inside;
     getOperation().walk([&](scf::ParallelOp op) {
-      if (!op->getParentOfType<scf::ParallelOp>() && op.getNumLoops() > 1 &&
-          op.getNumResults() == 0)
+      if (op.getNumResults() != 0)
+        return;
+      if (op->getParentOfType<scf::ParallelOp>())
+        inside.push_back(op);
+      else if (op.getNumLoops() > 1)
         loops.push_back(op);
     });
+    // A parallel loop inside one runs on the thread it is met by: a plain
+    // loop, without a call to the threads' runtime each time.
+    for (scf::ParallelOp op : inside) {
+      OpBuilder b(op);
+      scf::LoopNest nest = scf::buildLoopNest(b, op.getLoc(), op.getLowerBound(),
+                                              op.getUpperBound(), op.getStep());
+      Block *from = op.getBody(), *to = nest.loops.back().getBody();
+      to->getOperations().splice(Block::iterator(to->getTerminator()),
+                                 from->getOperations(), from->begin(),
+                                 Block::iterator(from->getTerminator()));
+      for (auto [oldIv, loop] : llvm::zip(op.getInductionVars(), nest.loops))
+        oldIv.replaceAllUsesWith(loop.getInductionVar());
+      op.erase();
+    }
     for (scf::ParallelOp op : loops) {
       OpBuilder b(op);
       Location loc = op.getLoc();
@@ -277,6 +323,15 @@ struct ParallelizeOuterLoopsPass
         oldIv.replaceAllUsesWith(newIv);
       op.erase();
     }
+    SmallVector<scf::ForOp> lines;
+    getOperation().walk([&](memref::LoadOp op) {
+      auto line = op->getParentOfType<scf::ForOp>();
+      if (op.getType().isInteger(32) && line && !llvm::is_contained(lines, line))
+        lines.push_back(line);
+    });
+    for (scf::ForOp line : lines)
+      if (auto parallel = line->getParentOfType<scf::ParallelOp>())
+        hoistReads(line, parallel);
   }
 };
 

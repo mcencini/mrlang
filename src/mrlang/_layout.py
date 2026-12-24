@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _runtime, _stream
+from . import _cost, _lattice, _runtime, _stream
 from ._linop import (
     FFT,
     Coils,
@@ -107,6 +107,8 @@ def plan(
         return None  # a card's kernels take flat images one launch each: not yet
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
+    if _lattice.stand_in(normal, device) is not normal:
+        return None  # short transforms: the maps are read as they lie
     found = _flat(normal)
     if found is None:
         return None
