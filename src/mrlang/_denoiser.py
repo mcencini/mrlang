@@ -1172,7 +1172,7 @@ class _Job:
         """The gradients for ``g``: every patch runs again, and back."""
         owner = self.owner
         self.flat = flat
-        net, device = owner._on_device(training=True), owner.device
+        net = owner._on_device(training=True)
         dx = torch.zeros_like(flat) if needs[0] else None
         dsigma = torch.zeros_like(sigma) if needs[1] else None
         totals: list = [None] * len(weights)
