@@ -52,41 +52,59 @@ class Strained:
         return self.H(self(x))
 
     def _ahead(self, x: torch.Tensor, k: int) -> torch.Tensor:
-        return torch.roll(x, -1, self.axes[k]).sub_(x)
+        return torch.roll(x, -1, self.axes[k]) - x
 
     def _behind(self, x: torch.Tensor, k: int) -> torch.Tensor:
-        return torch.roll(x, 1, self.axes[k]).sub_(x)
+        return torch.roll(x, 1, self.axes[k]) - x
 
-    def add(self, v: torch.Tensor, out: torch.Tensor, factor=1.0) -> torch.Tensor:
-        """``out + factor (v, E v)``, in place."""
-        D = len(self.axes)
-        out[:D].add_(v, alpha=factor)
-        for e, (k, m) in zip(out[D:], self.pairs, strict=True):
-            e.add_(
-                self._ahead(v[m], k), alpha=factor * (1 if k == m else math.sqrt(0.5))
-            )
+    def add(self, v: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """``out + (v, E v)``, in place."""
+        D, half = len(self.axes), math.sqrt(0.5)
+        out[:D] += v
+        for i, (k, m) in enumerate(self.pairs):
+            f = 1.0 if k == m else half
+            out[D + i] += f * self._ahead(v[m], k)
             if k != m:
-                e.add_(self._ahead(v[k], m), alpha=factor * math.sqrt(0.5))
+                out[D + i] += f * self._ahead(v[k], m)
         return out
+
+    def full(self, x: torch.Tensor | None, v: torch.Tensor | None) -> torch.Tensor:
+        """The map from both, or from one of them."""
+        some = v[0] if x is None else x
+        out = some.new_zeros(self.oshape) if x is None else self(x)
+        return out if v is None else self.add(v, out)
+
+    def pull(self, w: torch.Tensor) -> torch.Tensor:
+        """The adjoint of ``full`` for the field."""
+        D, out = len(self.axes), []
+        for m in range(D):
+            s = w[m]
+            for e, (k, j) in zip(w[D:], self.pairs, strict=True):
+                if m in (k, j):
+                    f = 1.0 if k == j else math.sqrt(0.5)
+                    s = s + f * self._behind(e, k + j - m)
+            out.append(s)
+        return torch.stack(out)
+
+    def sweep(self, r: torch.Tensor, back: bool) -> torch.Tensor:
+        """Each direction once towards ``p`` with ``(1 + E^H E) p = r``, from
+        zero; ``back`` begins with the last.  Its adjoint is that the other way."""
+        D = len(self.axes)
+        p: dict[int, torch.Tensor] = {}
+        for m in reversed(range(D)) if back else range(D):
+            s = r[m]
+            for k, q in p.items():
+                s = s - 0.5 * self._behind(self._ahead(q, m), k)
+            p[m] = s / (2 * D + 3)
+        return torch.stack([p[m] for m in range(D)])
 
     def move(self, v: torch.Tensor, x, target, back: bool) -> None:
         """One step for each direction of ``v``, in place, down the slope of
         ``|(grad x + v, E v) - target|^2 / 2``."""
-        D = len(self.axes)
-        rest = self.add(v, self(x), 1.0).neg_().add_(target)
-        for m in reversed(range(D)) if back else range(D):
-            slope = rest[m].clone()
-            for e, (k, j) in zip(rest[D:], self.pairs, strict=True):
-                if m in (k, j):
-                    other, f = k + j - m, 1 if k == j else math.sqrt(0.5)
-                    slope.add_(self._behind(e, other), alpha=f)
-            slope.mul_(1.0 / (2 * D + 3))
-            v[m] += slope
-            rest[m] -= slope
-            for e, (k, j) in zip(rest[D:], self.pairs, strict=True):
-                if m in (k, j):
-                    other, f = k + j - m, 1 if k == j else math.sqrt(0.5)
-                    e.sub_(self._ahead(slope, other), alpha=f)
+        v += self.sweep(self.pull(target - self.full(x, v)), back)
+
+    def __repr__(self) -> str:
+        return f"Strained({self.ishape} -> {self.oshape})"
 
     def order(self, there: Strained, axes: Sequence[int]) -> list[int]:
         """Where each image of a split is in one of ``there``, whose image has

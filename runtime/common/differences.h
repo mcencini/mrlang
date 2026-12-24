@@ -237,6 +237,84 @@ template <int D, class Z> struct AdvanceField {
   }
 };
 
+// The same map (x, v) -> (G x + v, E v) and its parts for layers, which take a
+// step apart into operations that each have a transpose.
+
+/// out = a (G x, 0) + b (v, E v) + sum_m c_m in_m, with N of these
+template <int D, bool X, bool V, int N> struct Lift {
+  static constexpr int Rank = D, Out = 0;
+  const cx *x, *v, *in[N ? N : 1];
+  real a, b, c[N ? N : 1];
+  cx *out;
+  int64_t n;
+  MRLANG_HD void put(int64_t j, cx s) const {
+    for (int m = 0; m < N; ++m)
+      s = s + c[m] * in[m][j];
+    out[j] = s;
+  }
+  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    for (int k = 0; k < D; ++k) {
+      cx s = {0, 0};
+      if constexpr (X)
+        s = s + a * (x[i + near.ahead[k]] - x[i]);
+      if constexpr (V)
+        s = s + b * v[i + k * n];
+      put(i + k * n, s);
+    }
+    for (int k = 0; k < D; ++k)
+      for (int l = k; l < D; ++l) {
+        cx s = {0, 0};
+        if constexpr (V)
+          s = b * strain(v, n, i, near, k, l);
+        put(i + (D + pair_at(D, k, l)) * n, s);
+      }
+  }
+};
+
+/// The transposes: out = G^H w, or a field w + E^H w
+template <int D, bool Field> struct Drop {
+  static constexpr int Rank = D, Out = 0;
+  const cx *w;
+  cx *out;
+  int64_t n;
+  MRLANG_HD cx back(int64_t i, const Near<D> &near, int at, int k) const {
+    const cx *a = w + at * n;
+    return a[i + near.behind[k]] - a[i];
+  }
+  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    if constexpr (Field) {
+      for (int l = 0; l < D; ++l) {
+        cx s = w[i + l * n];
+        for (int k = 0; k < D; ++k)
+          s = s + (k == l ? real(1) : HALF_ROOT) * back(i, near, D + pair_at(D, k, l), k);
+        out[i + l * n] = s;
+      }
+    } else {
+      cx s = {0, 0};
+      for (int k = 0; k < D; ++k)
+        s = s + back(i, near, k, k);
+      out[i] = s;
+    }
+  }
+};
+
+/// The direction L of a sweep p from zero with (1 + E^H E) p = r, where r was:
+/// that of `Slope`, after those before L or, with `Back`, behind it.
+template <int D, int L, bool Back> struct Sweep {
+  static constexpr int Rank = D, Out = 0;
+  cx *p;
+  int64_t n;
+  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    cx s = p[i + L * n];
+    for (int k = Back ? L + 1 : 0; k < (Back ? D : L); ++k) {
+      const cx *b = p + k * n;
+      const int64_t j = i + near.behind[k];
+      s = s - real(0.5) * (b[j + near.ahead[L]] - b[j] - (b[i + near.ahead[L]] - b[i]));
+    }
+    p[i + L * n] = real(1) / real(2 * D + 3) * s;
+  }
+};
+
 /// out = of_g g + of_z z + of_w w for a split's w = z + u, where z, its proximal
 /// step, is (1 - c) w.  g may be null; out may be w or g.
 struct Blend {
@@ -368,6 +446,57 @@ template <class Backend> struct Differences {
         v.near(Slope<D, L, Z>{z1, z2, c(x), c(field), c(q)}, grid, n, -1);
         // By the largest eigenvalue that its own part of the system can have.
         v.combine(true, 1.0 / (2 * D + 3), q, c(field) + L * n, n);
+      });
+    });
+  }
+  /// See `Lift`.  Without x or v these are null; `terms` is 0 to 2.
+  void lift(void *x, void *field, double a, double b, int terms, void *const *in, const double *by,
+            void *out) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      auto run = [&](auto has_x, auto has_v, auto count) {
+        constexpr bool X = has_x, V = has_v;
+        constexpr int N = count;
+        Lift<D, X, V, N> f{};
+        f.x = c(x), f.v = c(field), f.a = real(a), f.b = real(b), f.out = c(out), f.n = n;
+        for (int m = 0; m < N; ++m) { // one alone counts twice, half of it each time
+          f.in[m] = c(in[terms == 1 ? 0 : m]);
+          f.c[m] = real(terms == 1 ? by[0] / 2 : by[m]);
+        }
+        v.near(f, grid, n, -1);
+      };
+      auto parts = [&](auto count) {
+        if (x && field)
+          run(std::true_type{}, std::true_type{}, count);
+        else if (x)
+          run(std::true_type{}, std::false_type{}, count);
+        else
+          run(std::false_type{}, std::true_type{}, count);
+      };
+      if (terms)
+        parts(std::integral_constant<int, 2>{});
+      else
+        parts(std::integral_constant<int, 0>{});
+    });
+  }
+  void drop(void *w, void *out, bool field) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      if (field)
+        v.near(Drop<D, true>{c(w), c(out), n}, grid, n, -1);
+      else
+        v.near(Drop<D, false>{c(w), c(out), n}, grid, n, -1);
+    });
+  }
+  void sweep(void *p, bool back) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      each<D>(back, [&](auto l) {
+        constexpr int L = l;
+        if (back)
+          v.near(Sweep<D, L, true>{c(p), n}, grid, n, -1);
+        else
+          v.near(Sweep<D, L, false>{c(p), n}, grid, n, -1);
       });
     });
   }
