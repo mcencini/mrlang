@@ -52,15 +52,17 @@ def close(pair, within=1e-6):
         assert rel(b, a) < within
 
 
-def test_a_volume_moved(both):
+# The second and third have an axis whose length the kernels leave to the runtime.
+@pytest.mark.parametrize("shape", [SHAPE, (6, 9, 10), (6, 12, 7)], ids=str)
+def test_a_volume_moved(shape, both):
     turns, shifts = poses()
 
     def moved():
-        x = cplx(*SHAPE, seed=1).requires_grad_()
+        x = cplx(*shape, seed=1).requires_grad_()
         d = shifts[1].clone().requires_grad_()
-        T = mr.RigidTransform(SHAPE, VOXEL, turns[1], d)
+        T = mr.RigidTransform(shape, VOXEL, turns[1], d)
         y, z = T(x), T.H(x)
-        g = cplx(*SHAPE, seed=2)
+        g = cplx(*shape, seed=2)
         found = [
             t
             for of in (y, z)
@@ -68,7 +70,7 @@ def test_a_volume_moved(both):
         ]
         still = x.detach(), d.detach()
         along = _rigid._jvp(
-            lambda x, d: mr.RigidTransform(SHAPE, VOXEL, turns[1], d)(x), still, still
+            lambda x, d: mr.RigidTransform(shape, VOXEL, turns[1], d)(x), still, still
         )
         return [y.detach(), z.detach(), *found, along]
 
