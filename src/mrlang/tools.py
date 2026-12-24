@@ -5,6 +5,9 @@
     fit = tools.nlinv(y, (256, 256), traj)
     A = mr.Sense(fit.coils(), traj=traj)
 
+    phase = tools.partial_fourier_phase(image, mask)
+    whole = tools.homodyne(image, mask)
+
 Nothing in mrlang imports this module.
 
 ``nlinv`` finds coil maps and an image from the same data, as BART's does.
@@ -14,10 +17,18 @@ an operator needs them, a coil at a time (``CoilKernels``).  By default the
 fit sees the centre of k-space alone, on a grid of its size, as bartorch's
 ``nlinv_maps`` has it (src/bartorch/apps/_calibration.py); the blocks then
 stand for maps of any size.
+
+``igrog`` moves non-Cartesian samples to the nearest grid points, so that the
+scan can be solved as a Cartesian one: faster, approximate, and only where the
+caller asks for it.
+
+``partial_fourier_phase`` and ``homodyne`` are for scans that left out one end
+of k-space (bartorch's src/bartorch/_partial_fourier.py, BART's src/homodyne.c).
 """
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import math
 from collections.abc import Sequence
@@ -27,12 +38,23 @@ import torch
 from ._algebra import Identity
 from ._coils import CoilKernels, _resize_centre, kernels_to_maps
 from ._encodings import DynamicNUFFT
+from ._igrog import Gridded, calibration, igrog
 from ._joint import JointCoils, SmoothMaps
-from ._linop import FFT, LinearOperator, Mix, RealPart, Sampling
+from ._linop import FFT, Diagonal, LinearOperator, Mix, RealPart, Sampling
 from ._model import irgnm
 from ._nlop import NonlinearOperator
+from ._partial_fourier import RealImage
 
-__all__ = ["CoilFit", "nlinv"]
+__all__ = [
+    "CoilFit",
+    "Gridded",
+    "calibration",
+    "homodyne",
+    "igrog",
+    "nlinv",
+    "partial_fourier_phase",
+    "partial_fourier_range",
+]
 
 
 class _Image(NonlinearOperator):
@@ -168,7 +190,10 @@ def nlinv(
         E: LinearOperator = Sampling(mask, G.oshape) @ F
         size_of_data = float(torch.view_as_real(y).square().sum().sqrt())
     else:
-        E = DynamicNUFFT(traj[None], G.oshape)
+        # The last steps look for what is left of the data once the image is
+        # taken off, with little to hold them: a transform good to 1e-3 left the
+        # image 2 % off on a CPU and 20 % on a card.  This one is no slower.
+        E = DynamicNUFFT(traj[None], G.oshape, tolerance=1e-5, upsampling=2.0)
         # Off the grid BART's data are the gridded images.
         size_of_data = float(torch.view_as_real(E.H(y)).square().sum().sqrt())
     if size_of_data == 0:
@@ -183,3 +208,134 @@ def nlinv(
     found = CoilFit(x[:0], G.kernels(x), oversampling, grid)
     image = G.model(x[:1])[0] * found.rss() * (size_of_data / 100.0)
     return CoilFit(image, grown * found.kernels, oversampling, spatial)
+
+
+def partial_fourier_range(mask: torch.Tensor, axis: int) -> tuple[int, int] | None:
+    """First and last acquired line along ``axis`` of a sampling mask, or None
+    where neither end is left out: where the lines missing there are no more
+    than the widest gap between acquired ones.  Index 0 of an even axis, which
+    has no mirror image, does not count.  (bartorch's function of that name.)
+    """
+    axis = axis % mask.dim()
+    lines = (mask != 0).movedim(axis, 0).flatten(1).any(1).nonzero().flatten()
+    if len(lines) < 2:
+        return None
+    n, gap = mask.shape[axis], int(lines.diff().max()) - 1
+    first, last = int(lines[0]), int(lines[-1])
+    low, high = first, n - 1 - last
+    if max(low, high) - int(n % 2 == 0 and low == high + 1) <= gap:
+        return None
+    return first, last
+
+
+def _left_out(image: torch.Tensor, mask: torch.Tensor):
+    """The axes of ``image``, from the last, with an end left out, and the range
+    acquired along each."""
+    if tuple(mask.shape) != tuple(image.shape[-mask.dim() :]):
+        raise ValueError(
+            f"a mask over {tuple(mask.shape)} for an image of {tuple(image.shape)}"
+        )
+    found = ((a, partial_fourier_range(mask, a)) for a in range(-mask.dim(), 0))
+    return [(a, r) for a, r in found if r is not None]
+
+
+def _filtered(image: torch.Tensor, axis: int, weights: torch.Tensor):
+    """``image`` with its k-space lines along ``axis`` multiplied by ``weights``:
+    transforms along that axis alone, as they cancel along the others."""
+    shape = image.shape[axis:] if image.dim() + axis < 2 else image.shape[axis - 1 :]
+    lines = weights.to(image.device, torch.float32).reshape(-1, *(1,) * (-axis - 1))
+    F = FFT(shape, axes=(axis,))
+    return (F.H @ Diagonal(lines, shape) @ F)(image)
+
+
+def partial_fourier_phase(image: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """The phase of ``image`` at the resolution that both halves of k-space have,
+    with unit magnitude: what ``mr.RealImage`` and ``mr.Sense(phase=)`` take.
+
+    ``image`` is reconstructed from partial Fourier data, with leading axes
+    (frames, slices) or without; ``mask``, over its last axes, is one where
+    k-space was sampled.  Only lines whose mirror image lies in the acquired
+    range too are kept, along every axis that has an end left out.
+    """
+    for axis, (first, last) in _left_out(image, mask):
+        n = mask.shape[axis]
+        kept = torch.zeros(n)
+        kept[first : last + 1] = 1
+        image = _filtered(image, axis, kept * _mirrored(kept))
+    return _unit(image)
+
+
+def _mirrored(lines: torch.Tensor) -> torch.Tensor:
+    """The lines of a centred axis at the opposite frequencies: line ``i`` mirrors
+    line ``2 (n // 2) - i``."""
+    return lines.flip(0).roll(1 - len(lines) % 2)
+
+
+def _unit(x: torch.Tensor) -> torch.Tensor:
+    size = x.abs()
+    return torch.where(size > 0, x / size.clamp(min=1e-38), 1.0)
+
+
+def _homodyne_lines(n: int, fraction: float, ramp: float):
+    """BART's ``homodyne_filter`` for data that end at ``fraction * n``, with
+    nothing taken from beyond, and the centre lines of its ``estimate_phase``."""
+    fraction = ctypes.c_float(fraction).value  # as BART rounds it
+    begin, end = n * (1 - fraction), n * fraction
+    p = torch.arange(n, dtype=torch.float64)
+    slope = 2 * (ramp - 1) / (end - begin) * (p - end) + ramp
+    weights = torch.where(p < begin, 2.0, torch.where(p < end, slope, 0.0))
+    count = int((fraction - 0.5) * n)
+    centre = torch.zeros(n)
+    centre[n // 2 - count // 2 :][:count] = 1
+    return weights, centre
+
+
+def homodyne(
+    image: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    ramp: float = 0.0,
+    phase: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Homodyne reconstruction of partial Fourier data, BART's ``homodyne -I -C``.
+
+    The lines without a mirror image count twice, those around the centre
+    along a ramp, and the real part is taken once the phase of the centre is
+    removed: one pass, where ``mr.pocs`` and ``mr.Sense(phase=)`` iterate and
+    keep the samples as measured.  The answer is real, in a complex tensor.
+
+    Parameters
+    ----------
+    image : complex tensor ``(.., *shape)``
+        The coils combined, what was not sampled left at zero or unfolded by
+        parallel imaging.  Leading axes (frames, slices) are done one by one.
+    mask : tensor ``shape``
+        One where k-space was sampled.  The axes with an end left out, at
+        either side, are found from it; an image without any is returned as
+        it is.
+    ramp : float
+        BART's ``-r``: 0 a ramp over the centre, 1 a constant.
+    phase : tensor ``shape``, optional
+        The phase to remove, of unit magnitude, for a mask with one end left out;
+        by default that of the centre lines.
+    """
+    axes = _left_out(image, mask)
+    if phase is not None and len(axes) > 1:
+        raise ValueError("a phase goes with one axis that has an end left out")
+    for axis, (first, last) in axes:
+        n = mask.shape[axis]
+        missing = max(first, n - 1 - last)
+        if 2 * missing >= n:
+            raise ValueError(f"less than half of the {n} lines of axis {axis}")
+        weights, centre = _homodyne_lines(n, (n - missing) / n, ramp)
+        if first > n - 1 - last:
+            weights, centre = _mirrored(weights), _mirrored(centre)
+        if phase is None:
+            if not bool(centre.any()):
+                raise ValueError(f"no lines around the centre of axis {axis}")
+            seen = _unit(_filtered(image, axis, centre))
+        else:
+            seen = phase
+        whole = _filtered(image, axis, weights)
+        image = RealImage(seen, whole.shape).H(whole)
+    return image

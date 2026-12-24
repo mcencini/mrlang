@@ -145,7 +145,7 @@ def _backward(x, g, dx, affine, groups, silu, stats, sums, last) -> None:
         size = lib.mrlang_cuda_group_norm_workspace(shape)
         room = torch.empty(size, device=x.device)
         with _stream(x.device) as s:
-            _check(lib.mrlang_cuda_group_norm_vjp(*call, _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
+            _check(lib.mrlang_cuda_group_norm_vjp(*call, int(last), _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
     else:
         lib.mrlang_cpu_group_norm_vjp(*call, int(last), _ELEMENTS[x.dtype], torch.get_num_threads())  # fmt: skip # noqa: E501
 
@@ -250,8 +250,7 @@ class _GroupNormSilu(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, bias, scale, shift, groups, eps, silu):
-        if x.is_cuda or not _channels_last(x):  # the card's gradient wants them so
-            x = x.contiguous()
+        x = x if _channels_last(x) else x.contiguous()
         affine = _settings(x, weight, bias, scale, shift)
         out, stats = _forward(network_library(x.device.type), x, groups, affine, eps, silu)  # fmt: skip # noqa: E501
         if _Lean.now is not None:

@@ -1,0 +1,244 @@
+"""Readouts sampled on the gradient's ramps, as a linear operator.
+
+``ramp_matrix`` is bartorch's ``epi_ramp_operator``
+(src/bartorch/tools/_correct/_epi.py) and ``RampResampling`` its operator
+(src/bartorch/linop/_ramp.py).  Different here: the matrix is real but for a
+phase per sample and per target, so it is kept and applied as a real one.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+
+import torch
+
+from ._linop import _DERIVED, LinearOperator
+
+__all__ = ["RampResampling", "ramp_matrix"]
+
+#: Readouts taken at a time on the host, which bounds the working memory.
+#: 7776 readouts of 992 samples onto 496, 4 cores: 36 ms from 256 on, 56 ms for
+#: 128, and 59 ms with the complex matrix.
+LINES_AT_ONCE = 512
+
+#: Entries of the matrix from which the real one is the faster, although parts
+#: have to be taken apart and put together.  4 cores, 4000 readouts, real against
+#: complex: 272 x 136 3.2 and 2.2 ms, 992 x 496 21 and 30 ms.
+REAL_FROM = 1 << 17
+
+
+def _delayed(k: torch.Tensor, samples: float) -> torch.Tensor:
+    """The trajectory at ``i - samples``, linear between its points."""
+    if samples == 0.0:
+        return k
+    index = torch.arange(k.shape[0], dtype=torch.float64) - samples
+    below = torch.clamp(torch.floor(index), 0, k.shape[0] - 2).to(torch.long)
+    return k[below] + (k[below + 1] - k[below]) * (index - below)
+
+
+def ramp_matrix(
+    sample_positions: torch.Tensor,
+    target_positions: torch.Tensor,
+    support: int,
+    *,
+    delay: float = 0.0,
+    regularization: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(W, left, right)`` for the matrix ``left[:, None] * W * right.conj()``
+    of :class:`RampResampling`: ``W`` real, ``(targets, samples)``, and a phase
+    per target and per sample, all in double precision on the host.
+
+    For an even ``support`` the pixels ``-S/2 .. S/2 - 1`` lie half a pixel off
+    a symmetric set; that is a phase of ``pi k`` at the position ``k``.  On a
+    symmetric set the matrix equals its conjugate, wherever the samples are.
+    """
+    taken, wanted = (
+        torch.as_tensor(p).detach().cpu().reshape(-1).to(torch.float64)
+        for p in (sample_positions, target_positions)
+    )
+    support = int(support)
+    if taken.shape[0] < 2 or wanted.shape[0] < 2:
+        raise ValueError("both position sets must describe a readout")
+    if support < 1:
+        raise ValueError(f"support must be positive, got {support}")
+    taken = _delayed(taken, float(delay))
+    grid = torch.arange(support, dtype=torch.float64) - (support - 1) / 2
+
+    def seen(k):
+        angle = -2 * math.pi * torch.outer(k, grid)
+        return torch.polar(torch.ones_like(angle), angle)
+
+    E = seen(taken)
+    ridge = regularization * taken.shape[0]
+    normal = E.mH @ E + ridge * torch.eye(support, dtype=E.dtype)
+    W = (seen(wanted) @ torch.linalg.solve(normal, E.mH)).real
+    offset = 0.5 * (1 - support % 2)
+    left, right = (
+        torch.polar(torch.ones_like(k), 2 * math.pi * offset * k)
+        for k in (wanted, taken)
+    )
+    return W, left, right
+
+
+class RampResampling(LinearOperator):
+    """Resample readouts from where they were taken to other positions.
+
+    An echo-planar readout is sampled while its gradient ramps up and down, so
+    its samples are not evenly spaced.  This maps them, along the last axis, to
+    ``target_positions``: ``E_t (E_s^H E_s + r n)^-1 E_s^H`` for the Fourier
+    transform ``E`` of an object ``support`` pixels wide, ``n`` samples and the
+    ``regularization`` ``r``.
+
+    Parameters
+    ----------
+    sample_positions : tensor ``(samples,)``
+        Where each sample was taken, in cycles per pixel of the image, within
+        -1/2 and 1/2.
+    target_positions : tensor ``(targets,)``
+        Where they are wanted: ``(torch.arange(n) - n // 2) / n`` is the grid of
+        a centred ``FFT`` of ``n`` points.
+    support : int
+        Pixels the object spans along the readout: the image's size.
+    shape : tuple, optional
+        The data's shape, ``(.., samples)``; one readout by default.
+    delay : float
+        Delay of the gradient in samples: sample ``i`` was taken where the
+        trajectory is at ``i - delay``.
+    regularization : float
+        Relative to the number of samples.
+
+    It prepares data for a Cartesian encoding.  With the two sets of positions
+    exchanged it is the other way round, the samples a Cartesian k-space ``(..,
+    n)`` has on the ramps, and so the last step of an encoding of the samples as
+    they were measured::
+
+        grid = (torch.arange(n) - n // 2) / n
+        R = mr.RampResampling(taken, grid, n, y.shape)
+        x = mr.cg(A.N, A.H(R(y)))                 # resampled first
+
+        S = mr.RampResampling(grid, taken, n, A.oshape, regularization=0)
+        E = S @ A
+        x = mr.cg(E.N, E.H(y))                    # least squares on the samples
+
+    It is a step of its own beside the compiled kernels, a product with one
+    matrix, and splits along the coils with them.
+    """
+
+    _native = True
+    _into = True
+    toeplitz = False
+
+    def __init__(
+        self,
+        sample_positions: torch.Tensor,
+        target_positions: torch.Tensor,
+        support: int,
+        shape: Sequence[int] | None = None,
+        *,
+        delay: float = 0.0,
+        regularization: float = 1e-6,
+    ) -> None:
+        W, left, right = ramp_matrix(
+            sample_positions,
+            target_positions,
+            support,
+            delay=delay,
+            regularization=regularization,
+        )
+        shape = (W.shape[1],) if shape is None else tuple(int(n) for n in shape)
+        if not shape or shape[-1] != W.shape[1]:
+            raise ValueError(
+                f"{W.shape[1]} sample positions do not go with data of shape {shape}"
+            )
+        device = torch.as_tensor(sample_positions).device
+        phases = [left, right] if int(support) % 2 == 0 else []
+        phases = [p.to(device, torch.complex64) for p in phases] or [None, None]
+        self._set(shape, W.to(device, torch.float32), *phases)
+
+    def _set(self, shape, W, left, right) -> None:
+        self._matrix, self._left, self._right = W, left, right
+        self.ishape, self.oshape = shape, (*shape[:-1], W.shape[0])
+        self.adjoint = False
+        self._complex = None
+
+    @property
+    def matrix(self) -> torch.Tensor:
+        """The matrix as it is applied, ``(outputs, inputs)``, complex."""
+        W = self._matrix.to(torch.complex64)
+        if self._left is not None:
+            W = self._left[:, None] * W * self._right.conj()
+        return W.mH.resolve_conj() if self.adjoint else W
+
+    def _reversed(self) -> LinearOperator:
+        new = self._turned()
+        new._complex = None  # transposed, for this direction
+        return new
+
+    def _split(self, present: bool):
+        if not present or len(self.ishape) < 2:
+            return None
+
+        def build(n, take):
+            other = object.__new__(RampResampling)
+            other.__dict__.update(
+                {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+            )
+            other.ishape = (n, *self.ishape[1:])
+            other.oshape = (n, *self.oshape[1:])
+            return other
+
+        return True, build
+
+    def _normal(self) -> LinearOperator:
+        """One matrix where that costs no more than the two."""
+        targets, samples = self._matrix.shape
+        if self.adjoint or samples > 2 * targets:
+            return self._squared()
+        new = object.__new__(RampResampling)
+        W = self._matrix.to(torch.float64)
+        new._set(self.ishape, (W.mT @ W).float(), self._right, self._right)
+        return new
+
+    def _parts(self, device: torch.device):
+        """The real matrix, transposed as ``x @ M`` takes it, and the phases of
+        the inputs and of the outputs.  They stay on the device of the data."""
+        if self._matrix.device != device:
+            on = (self._matrix, self._left, self._right)
+            on = (None if t is None else t.to(device) for t in on)
+            self._matrix, self._left, self._right = on
+        W, left, right = self._matrix, self._left, self._right
+        return (W, left, right) if self.adjoint else (W.T, right, left)
+
+    def _apply_native(
+        self, x: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if out is None:
+            out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        lines = x.reshape(-1, self.ishape[-1])
+        into = out.view(-1, self.oshape[-1])
+        if self._matrix.numel() < REAL_FROM:
+            if self._complex is None or self._complex.device != x.device:
+                self._complex = self.matrix.to(x.device).T.contiguous()
+            torch.matmul(lines, self._complex, out=into)
+            return out
+        M, before, after = self._parts(x.device)
+        some = LINES_AT_ONCE
+        if x.device.type != "cpu":  # 64 MiB of readouts
+            some = max(1, (64 << 20) // (8 * max(M.shape)))
+        for y, v in zip(into.split(some), lines.split(some), strict=True):
+            if before is not None:
+                v = v * before.conj()
+            # Real and imaginary parts are readouts of their own.
+            v = torch.view_as_real(v).transpose(1, 2).reshape(-1, M.shape[0]) @ M
+            torch.view_as_real(y).copy_(v.view(len(y), 2, -1).transpose(1, 2))
+            if after is not None:
+                y.mul_(after)
+        return out
+
+    @property
+    def _label(self) -> str:
+        return "one matrix along the readout"
+
+    def _name(self) -> str:
+        return f"RampResampling{'.H' if self.adjoint else ''}"

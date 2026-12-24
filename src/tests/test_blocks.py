@@ -60,6 +60,20 @@ def blocks(A, learned, device):
         "fista": lambda: mr.FISTABlock(P.L1(w(0.3)), step=0.2),
         "admm": lambda: mr.ADMMBlock(P.L1(w(0.1)), **solve),
         "admm, tv": lambda: mr.ADMMBlock(P.TotalVariation(tv, w(0.1)), **solve),
+        "admm, tgv": lambda: mr.ADMMBlock(
+            P.TotalGeneralizedVariation(tv, w(0.1)), **solve
+        ),
+        "admm, tgv, 1-D": lambda: mr.ADMMBlock(
+            [P.TotalGeneralizedVariation(-1, w(0.1)), P.L1(w(0.1))], **solve
+        ),
+        "admm, tgv, tv": lambda: mr.ADMMBlock(
+            [
+                P.TotalVariation(tv, w(0.1)),
+                P.TotalGeneralizedVariation(tv, w(0.1), alpha=(0.5, 1.0)),
+            ],
+            rho=[0.5, 0.7, 0.9],
+            **solve,
+        ),
         "admm, several": lambda: mr.ADMMBlock(several, rho=[0.5, 0.7, 0.9], **solve),
         "ist, low rank": lambda: mr.ISTBlock(low_rank(w(0.05)), step=0.2),
         "admm, low rank": lambda: mr.ADMMBlock(low_rank(w(0.05)), **solve),
@@ -555,7 +569,11 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
     if wide:
         A, b = types.SimpleNamespace(N=Dense(A).N), b.to(torch.complex128)
     names = ["ist", "ist, joint", "ist, positive", "fista"]
-    names += [] if wide else ["admm", "admm, several", "pridu, several"]
+    names += (
+        []
+        if wide
+        else ["admm, tgv", "admm, tgv, tv", "admm", "admm, several", "pridu, several"]
+    )
     for name in names:
         block = blocks(None, True, "cpu")[name]().requires_grad_()
         want = unrolled(block, A, b, native=False)

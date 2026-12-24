@@ -97,6 +97,18 @@ def main() -> None:
         f"{math.prod(normal.S.shape)} coil voxels"
     )
 
+    # A solver launches the same kernels from C++: without Python's part, which
+    # for a thousand images was most of the time above.
+    normal = _FramedNormal(step, S, s, w, J._factors()[1])
+    spent = {}
+    for steps in (5, 5, 45):
+        start = time.perf_counter()
+        mr.cg(normal, x, lam=1.0, iters=steps)
+        if card:
+            torch.cuda.synchronize()
+        spent[steps] = 1e3 * (time.perf_counter() - start)
+    print(f"a step of cg: {(spent[45] - spent[5]) / 40:.1f} ms")
+
 
 if __name__ == "__main__":
     main()

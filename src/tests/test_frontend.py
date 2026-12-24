@@ -1854,6 +1854,7 @@ def test_cartesian_normal_transforms_only_the_axes_the_pattern_varies_along(
     from mrlang import _linop
 
     monkeypatch.setattr(_linop, "SKIP_CONSTANT_AXES", True)
+    monkeypatch.setenv("MRLANG_SHORT", "0")  # one of the patterns is regular
     g = torch.Generator().manual_seed(10)
     maps = torch.randn(3, *spatial, dtype=torch.complex64, generator=g).to(device)
     mask = (torch.rand(pattern, generator=g) < 0.5).float().to(device)

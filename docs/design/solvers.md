@@ -143,6 +143,33 @@ A prior's random shifts are left out, as there is no fixed point with them.
 
 A `mr.Batch` of scans is solved one scan after another, each to its own fixed point.
 
+## Partial Fourier
+
+The mask of the encoding says which lines were taken. What stands in for the others
+is a constraint on the image, and there are three ways to give it.
+
+- **In the encoding.** `mr.Sense(..., phase=p)`, or any encoding `@ mr.RealImage(p)`,
+  has a real image as its unknown, and `p` as the known phase. Every solver and prior
+  works on it. In a whole solve the phase goes into the solver's copy of the maps
+  (`_layout.py`), so a CG step at the EPI sizes costs 7 to 11 % more than without it.
+- **As projections.** `mr.pocs(A.N, b, projections)` goes round the projections and
+  the data, as BART's `pocs` does. `P @ P.H` with `P = mr.RealImage(p)` is the
+  projection for a known phase, and a prior is one through its proximal step.
+  `mr.POCSBlock` is one sweep, for networks. With maps of unit root sum of squares
+  this is POCSENSE, without ever holding the coils' k-space: consistency with the
+  data is `x - A^H A x + b` in the image.
+- **As a filter.** `mrlang.tools.homodyne` weights k-space once, on images that are
+  already unfolded. `mrlang.tools.partial_fourier_phase` gives the phase that the
+  other two need, from the lines acquired on both sides of the centre.
+
+BART's robust consistency, which lets noisy samples move, is left out.
+
+Samples taken on the gradient's ramps are not a constraint. `mr.RampResampling` is a
+linear operator along the readout, from bartorch's `RampResampling`: applied to the
+data it gives samples on the grid, and with the two sets of positions exchanged it is
+the encoding of the samples as they were taken. Lines read in opposite directions
+have their own positions, hence an operator each.
+
 ## The native module
 
 `runtime/solvers.h` has the loops, and `runtime/common/passes.h` the vector passes
@@ -173,6 +200,52 @@ Wavelets, low rank, networks and runs that compute residuals keep `z` and `u`.
 The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` at a
 point `p`, in the same form. Forward and backward through total variation at 96^3
 with 8 coils the peak fell from 204 to 151 MiB.
+
+### Total generalized variation
+
+`priors.TotalGeneralizedVariation` is BART's `tgv_reg` (`src/iter/tgv.c`):
+`a1 |G x + v| + a0 |E v|` for the best field `v`, one number a direction, with `E` the
+symmetrized differences. BART makes `v` part of the unknown, so all four vectors of its
+linear solve carry it: four images each in 3-D, and `E v` has nine. Here:
+
+- `v` is held once. It moves a direction at a time, before the linear solve for the
+  image and after it in the opposite order (symmetric Gauss-Seidel; Li, Sun and Toh,
+  Math. Program. 155, 2016). Each move is one step down the slope, divided by the
+  largest eigenvalue its part of the system can have, and is worked out in memory that
+  the linear solve leaves idle.
+- The linear solve is that of total variation, preconditioner included.
+- `E v` keeps the upper triangle, off its diagonal times root 2: six images in 3-D.
+- `w = z + u` is one array, as above.
+
+That is 16 images in 3-D. After the same number of iterations the image is as near to
+the solution as with a joint linear solve, or needs up to a third more of them (an
+image of pure noise); the solution is bartorch's to 1e-6. On four CPU cores, 128^3
+with 8 coils and a random half of the lines:
+
+| | time | peak beside the data |
+|---|---|---|
+| total variation, an iteration of up to 10 linear steps | 354 ms | 180 MiB |
+| total generalized variation, the same | 446 ms | 242 MiB |
+| bartorch, total generalized variation, a linear step | 1090 ms | 2161 MiB |
+| bartorch, total variation, a linear step | 409 ms | 704 MiB |
+
+Its gradient is that of total variation: the same loop with the derivative of both
+shrinkages. It has no residuals and no primal-dual form yet, and says so.
+
+`mr.ADMMBlock` takes it too. There the field's step is `v + S K^H (z - u - K (x, v))`,
+with `K` the map from image and field to the split and `S` a sweep over the
+directions, which has a one-pass form in place. `K`, `K^H` and `S` are operations of
+the list (`LIFT`, `DROP`, `SWEEP` in `runtime/layers.h`); the transpose of each is
+one of them, that of `S` the sweep in the opposite order, so the backward pass follows
+by itself. Eight steps on four CPU cores, 96^3 with 4 coils, 5 linear steps each:
+
+| | forward | training step |
+|---|---|---|
+| total variation | 596 ms, 168 MiB | 1209 ms, 350 MiB |
+| total generalized variation | 1320 ms, 397 MiB | 2667 ms, 917 MiB |
+| the same, every operation in PyTorch | 5344 ms, 519 MiB | 19046 ms, 1335 MiB |
+
+A step keeps the split for its gradient, nine images in 3-D against three.
 
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory

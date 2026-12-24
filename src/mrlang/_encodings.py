@@ -26,6 +26,7 @@ from ._linop import (
     bare,
 )
 from ._nufft import NUFFT
+from ._partial_fourier import RealImage
 from ._sampled import Sampled
 
 
@@ -43,6 +44,7 @@ def Sense(  # noqa: N802
     sets: bool = False,
     slice_phase: torch.Tensor | None = None,
     kernels: bool | int | Sequence[int] = False,
+    phase: torch.Tensor | None = None,
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
@@ -117,11 +119,31 @@ def Sense(  # noqa: N802
         made from full ``maps``, the centre of each map's spectrum, which
         smooths the maps slightly.  A ``CoilKernels`` as ``maps`` is taken as it
         is, with its oversampling and scale.  Not with ``sets`` or ``storage``.
+    phase : tensor over the image or its last axes, optional
+        The image's phase, of unit magnitude, where it is known: the unknown is
+        then the real image under it, for partial Fourier data.  The encoding
+        followed by ``mr.RealImage(phase)``; see there.
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
         ``stack=False`` keeps a stack of stars or spirals as the 3-D
         transform it was given as.
     """
+    if phase is not None:
+        E = Sense(
+            *(maps, image_shape),
+            mask=mask,
+            traj=traj,
+            weights=weights,
+            basis=basis,
+            storage=storage,
+            positions=positions,
+            places=places,
+            sets=sets,
+            slice_phase=slice_phase,
+            kernels=kernels,
+            **nufft,
+        )
+        return E @ RealImage(phase, E.ishape)
     if places is not None:
         if positions is not None or traj is not None:
             raise ValueError("samples are given by one of traj, positions, places")
@@ -420,14 +442,12 @@ def _zero_filled_items(terms, coils: int):
     return made(), transforms[0].storage
 
 
-def series_normal(terms, coils: int, together: int | None = None):
+def series_normal(terms, coils: int):
     """The normal operator of a number times an encoding for every image
     (``terms``: the pairs of them), ``(coils, images, *spatial)``, as one
     convolution on the zero-filled grid with the images' functions side by
     side: what ``Joint.H @ N @ Joint`` turns into one line kernel.  None where
     the transforms are not alike or have a basis.
-
-    With ``together`` a list of such operators, for that many images each.
 
     The functions are made one after the other into their places, in bfloat16
     once they are large (bartorch's ``to_bf16``)."""
@@ -452,13 +472,10 @@ def series_normal(terms, coils: int, together: int | None = None):
         del weights, one
     grid, axes = F.ishape[1:], tuple(range(2, 2 + len(F.ishape[1:])))
     half = torch.bfloat16 if functions.dtype == torch.bfloat16 else None
-    spatial, normals = bare(terms[0][1]).spatial, []
-    for part in functions.split(together or count):
-        full = (coils, len(part), *grid)
-        Z = Pad((coils, len(part), *spatial), full, corner=True)
-        G = FFT(full, axes=axes, centred=F.centered)
-        normals.append(Z.H @ G.H @ Diagonal(part, full, storage=half) @ G @ Z)
-    return normals[0] if together is None else normals
+    spatial, full = bare(terms[0][1]).spatial, (coils, count, *grid)
+    Z = Pad((coils, count, *spatial), full, corner=True)
+    G = FFT(full, axes=axes, centred=F.centered)
+    return Z.H @ G.H @ Diagonal(functions, full, storage=half) @ G @ Z
 
 
 #: Whether items (frames, contrasts) make one operator, with one coil loop and

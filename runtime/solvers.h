@@ -46,13 +46,13 @@ struct Gather {
 
 /// One step.  Mirrors _native.Step in Python.
 struct Step {
-  void *fn;       // KERNEL: the function
-  int64_t *args;  // KERNEL: its arguments; the buffers' slots are filled in
-  double factor;  // SCALE: out = factor in;  ADD: out += factor in
-  int64_t size;   // SCALE, ADD: complex entries
+  void *fn;      // KERNEL: the function
+  int64_t *args; // KERNEL: its arguments; the buffers' slots are filled in
+  double factor; // SCALE: out = factor in;  ADD: out += factor in
+  int64_t size;  // SCALE, ADD: complex entries
   int32_t kind, count, output_slot, in, out, padding;
-  void *plain;    // KERNEL: null, or fn is a line kernel, which answers 1 or
-                  // 4 to what it does not take, and this one runs instead
+  void *plain; // KERNEL: null, or fn is a line kernel, which answers 1 or
+               // 4 to what it does not take, and this one runs instead
   // KERNEL: null, or every place along the first axis of the image, `shape`,
   // is a problem of its own.  What a place more changes in each argument: 0,
   // PLACES (it is how many there are), or how far a pointer moves, in bytes.
@@ -158,8 +158,8 @@ struct System {
   const Program *terms; // G_j^H G_j, of the priors that have a transform
   int64_t count;
   double rho, lam;
-  int32_t t; // the buffer for a term's image
-  int32_t z; // with a preconditioner, the buffer for its image of the residual
+  int32_t t;              // the buffer for a term's image
+  int32_t z;              // with a preconditioner, the buffer for its image of the residual
   const Program *inverse; // the preconditioner, near K^-1, or null
   const Grid *grid;       // the differences G of terms rho G^H G, or null
 };
@@ -184,8 +184,7 @@ int apply(V &v, const System &K, int32_t p, int32_t q, int64_t n, int32_t &rest)
 }
 
 /// y += f sum_j terms[j] x
-template <class V>
-int add_terms(V &v, const System &K, int32_t x, int32_t y, double f, int64_t n) {
+template <class V> int add_terms(V &v, const System &K, int32_t x, int32_t y, double f, int64_t n) {
   void **buffers = K.normal->buffers;
   if (K.grid)
     Differences<V>{v, *K.grid, n}.add(buffers[x], buffers[y], f);
@@ -206,7 +205,8 @@ constexpr int APART = 2, READY = 3;
 /// passes reach it but an operator does not.  (r may be there without a
 /// preconditioner, which would read it: only the passes here touch it.)
 /// As READY, r is the residual at x already, and SIZE is set for a `tol`.
-/// Stops when the residual falls below `tol` times b, for a positive `tol`.  Returns the iterations done, or -1 when a host step failed.
+/// Stops when the residual falls below `tol` times b, for a positive `tol`.  Returns the iterations
+/// done, or -1 when a host step failed.
 ///
 /// With a preconditioner M the search directions start from z = M r, and the
 /// scalars are <r, z>; the residual that is tested is still r.
@@ -256,7 +256,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
       v.curvature(p, q, other(), K.rho, K.lam, n);
     if (ends)
       ends->parts = nullptr; // asked for this product alone
-    v.reduce(r, q, n);                           // a = rs / pq;  r -= a q;  rs' = |r|^2
+    v.reduce(r, q, n);       // a = rs / pq;  r -= a q;  rs' = |r|^2
     // After the step, as in BART: a warm start always moves at least once.
     const bool done = tol > 0 && (i + 1) % check == 0 && v.converged(tol);
     const bool last = done || i + 1 == iters;
@@ -348,10 +348,10 @@ struct Layout {
 };
 
 enum ProxKind : int32_t {
-  PROX_HOST = 0,    // a function of the host
-  PROX_SOFT = 1,    // soft thresholding of joint magnitudes
-  PROX_SCALE = 2,   // z / (1 + weight step)
-  PROX_CLAMP = 3,   // the parts of z are at least zero
+  PROX_HOST = 0,  // a function of the host
+  PROX_SOFT = 1,  // soft thresholding of joint magnitudes
+  PROX_SCALE = 2, // z / (1 + weight step)
+  PROX_CLAMP = 3, // the parts of z are at least zero
   PROX_LOW_RANK = 4,
   PROX_WAVELET = 5, // soft thresholding of a transform, on a shifted grid
   PROX_TANGENT = 6, // the derivative of PROX_SOFT, at a point
@@ -366,8 +366,8 @@ struct Prox {
   double weight; // the threshold is weight times the step
   int64_t size;  // complex entries
   Layout layout;
-  // PROX_LOW_RANK: mrlang_*_low_rank, its table of axes (low_rank.h).  PROX_WAVELET: mrlang_*_wavelet,
-  // the image's shape, that of the coefficients, their steps there and back
+  // PROX_LOW_RANK: mrlang_*_low_rank, its table of axes (low_rank.h).  PROX_WAVELET:
+  // mrlang_*_wavelet, the image's shape, that of the coefficients, their steps there and back
   // (wavelet.h), and the filters and the mode of both.
   void *function;
   int64_t *table;
@@ -378,12 +378,12 @@ struct Prox {
   int32_t taps, modes[2];
   const int64_t *shifts; // rank numbers per application, or null
   int64_t shift_count;   // applications there are shifts for
-  int64_t coefficients;        // the buffer for those of PROX_WAVELET; for
-                               // PROX_LOW_RANK its working memory, else -1
-  void *point;                 // PROX_TANGENT: where the derivative is taken
-  Prox *each;                  // PROX_LIST: none of them PROX_HOST
-  int64_t from;                // in such a list, the first entry of its part
-  void *levels;                // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
+  int64_t coefficients;  // the buffer for those of PROX_WAVELET; for
+                         // PROX_LOW_RANK its working memory, else -1
+  void *point;           // PROX_TANGENT: where the derivative is taken
+  Prox *each;            // PROX_LIST: none of them PROX_HOST
+  int64_t from;          // in such a list, the first entry of its part
+  void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -498,12 +498,12 @@ struct Fista {
   Prox *prior;
   Hooks hooks;
   int64_t n, iters, check;
-  const double *steps;    // of every iteration
-  const double *shrinks;  // the prox's, which continuation makes smaller
-  double p, q, r;         // the momentum: t <- (p + sqrt(q + r t^2)) / 2
+  const double *steps;   // of every iteration
+  const double *shrinks; // the prox's, which continuation makes smaller
+  double p, q, r;        // the momentum: t <- (p + sqrt(q + r t^2)) / 2
   double tol;
-  int32_t started;        // x is not zero: it gets the first prox
-  int32_t result;         // on return, the buffer that holds the image
+  int32_t started; // x is not zero: it gets the first prox
+  int32_t result;  // on return, the buffer that holds the image
 };
 
 /// BART's loop is prox, momentum, gradient, and one more prox at the end.
@@ -530,11 +530,10 @@ template <class V> int64_t fista(V &v, Fista &f) {
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool look = f.tol > 0 && i % f.check == 0;
     // z -= step (N z - b), where N z need not be an array.
-    const bool through =
-        !look && v.through(*f.normal, z,
-                           Descend{static_cast<cx *>(buffers[z]), nullptr,
-                                   static_cast<cx *>(b), real(f.steps[i])},
-                           &Descend::g, f.n);
+    const bool through = !look && v.through(*f.normal, z,
+                                            Descend{static_cast<cx *>(buffers[z]), nullptr,
+                                                    static_cast<cx *>(b), real(f.steps[i])},
+                                            &Descend::g, f.n);
     if (!through) {
       if (apply(v, *f.normal, z, FISTA_G))
         return -1;
@@ -588,7 +587,8 @@ template <class V> int64_t fista(V &v, Fista &f) {
 /// prox(w) and u = w - z are formed where they are read.  Every step of ADMM
 /// is then of_g g + of_z z + of_w w, and u is -1 here.  With a transform that
 /// is for finite differences alone (`grid`), and neither G x nor G^H z has an
-/// array.
+/// array.  Total generalized variation is such a split of two parts, each with
+/// its step, and a field that belongs to the unknowns: see differences.h.
 struct Split {
   const Program *forward, *adjoint; // null with a grid too
   Prox *prox;
@@ -596,13 +596,13 @@ struct Split {
   int32_t z, u, v; // z: or w;  v: room for G x, or -1
   int32_t behind;  // z holds z - u, which the next right-hand side needs
   const Grid *grid;
-  int32_t kept, padding; // with a grid: room for the factors of Shorter or
-  int64_t each;          // Leaning, and how far apart those of the directions are
+  int32_t kept, field; // with a grid: room for the factors of Shorter or
+  int64_t each;        // Leaning, and how far apart those of the directions are
+  Prox *second;        // null without a field, in buffer `field`
 };
 
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
-template <class V>
-void blend(V &v, const Prox &g, double t, const Blend &b) {
+template <class V> void blend(V &v, const Prox &g, double t, const Blend &b) {
   if (g.rank <= MAX_RANK && g.shape[0] > 0)
     v.shaped(g.rank, g.shape);
   if (g.kind == PROX_CLAMP)
@@ -610,8 +610,7 @@ void blend(V &v, const Prox &g, double t, const Blend &b) {
   else if (g.kind == PROX_SCALE || t <= 0)
     v.run(Blended<false>{b, real(g.kind == PROX_SCALE ? 1 / (1 + t) : 1)}, g.size, {}, {}, false);
   else if (g.kind == PROX_TANGENT)
-    v.leaning(b.w, static_cast<cx *>(g.point), t, g.layout,
-              Leaned{b, static_cast<cx *>(g.point)});
+    v.leaning(b.w, static_cast<cx *>(g.point), t, g.layout, Leaned{b, static_cast<cx *>(g.point)});
   else
     v.shrunk(b.w, t, g.layout, Shrunk{b});
 }
@@ -626,8 +625,8 @@ struct Admm {
   double alpha, cg_tol;
   int64_t cg_iters;
   double abstol, reltol, mu, tau_max;
-  int32_t b, t;                // buffers: the right-hand side; room for one image
-  int32_t hz, hu, fresh;       // sums of G^H z, of G^H u, and room for one more
+  int32_t b, t;          // buffers: the right-hand side; room for one image
+  int32_t hz, hu, fresh; // sums of G^H z, of G^H u, and room for one more
   int32_t started, residuals, dynamic_rho, dynamic_tau, relative_norm, hogwild;
   int32_t image_only; // nobody reads z and u afterwards
   int32_t apart;      // x is in host memory: see `cg`.  No prior has a transform
@@ -666,33 +665,53 @@ template <class V> int64_t admm(V &v, Admm &f) {
           Blend{static_cast<cx *>(buffers[s.z]), static_cast<cx *>(g), static_cast<cx *>(out),
                 real(of_g), real(of_z), real(of_w)});
   };
+  auto strained = [&](Split &s) { // its part of w for E v
+    return static_cast<cx *>(buffers[s.z]) + s.grid->rank * f.n;
+  };
+  // w = of_z z + of_w w, all of it
+  auto within = [&](Split &s, double of_z, double of_w) {
+    single(s, nullptr, 0, of_z, of_w, buffers[s.z]);
+    if (s.second)
+      blend(v, *s.second, s.second->weight / rho,
+            Blend{strained(s), nullptr, strained(s), 0, real(of_z), real(of_w)});
+  };
   const Split *known = nullptr; // whose factors are there already
-  // act(z), from the factors of w as it is
+  // act(z1, z2) from the factors of w as it is: z2 is that of `second`, if any
   auto shrinkage = [&](Split &s, auto act) {
-    const double t = s.prox->weight / rho;
-    auto *w = static_cast<cx *>(buffers[s.z]), *p = static_cast<cx *>(s.prox->point);
+    auto *w = static_cast<cx *>(buffers[s.z]);
     void *room = buffers[s.kept];
     const int64_t shared = s.each ? 0 : f.n;
     const bool there = known == &s;
     known = &s;
-    if (s.prox->kind == PROX_TANGENT && t > 0) {
-      auto *c = static_cast<cx *>(room);
+    auto leaning = [&](const Prox &g, cx *w, cx *c) {
+      auto *p = static_cast<cx *>(g.point);
       if (!there)
-        v.leaning(w, p, t, s.prox->layout, Keep<cx>{c, shared});
-      return act(Leaning{w, c, f.n, s.each, p});
-    }
-    auto *c = static_cast<real *>(room);
-    if (!there && t > 0)
-      v.shrunk(w, t, s.prox->layout, Keep<real>{c, shared});
-    else if (!there)
-      v.zero(c, (f.n + 1) / 2 * (s.each ? s.grid->rank : 1));
-    act(Shorter{w, c, f.n, s.each});
+        v.leaning(w, p, g.weight / rho, g.layout, Keep<cx>{c, shared});
+      return Leaning{w, c, f.n, s.each, p};
+    };
+    auto shorter = [&](const Prox &g, cx *w, real *c) {
+      const double t = g.weight / rho;
+      if (!there && t > 0)
+        v.shrunk(w, t, g.layout, Keep<real>{c, shared});
+      else if (!there)
+        v.zero(c, (f.n + 1) / 2 * (s.each ? s.grid->rank : 1));
+      return Shorter{w, c, f.n, s.each};
+    };
+    auto both = [&](auto make, auto *c, int64_t apart) {
+      const auto z = make(*s.prox, w, c);
+      act(z, s.second ? make(*s.second, strained(s), c + apart) : z);
+    };
+    if (s.prox->kind == PROX_TANGENT && s.prox->weight > 0)
+      both(leaning, static_cast<cx *>(room), f.n);
+    else
+      both(shorter, static_cast<real *>(room), (f.n + 1) / 2 * 2);
   };
+  auto field = [&](Split &s) { return s.second ? buffers[s.field] : nullptr; };
   // out = base + factor G^H (z - u)
   auto diverge = [&](Split &s, void *base, double factor, void *out) {
     if (s.grid)
-      shrinkage(s, [&](auto z) {
-        Differences<V>{v, *s.grid, f.n}.diverge(z, base, factor, out);
+      shrinkage(s, [&](auto z, auto) {
+        Differences<V>{v, *s.grid, f.n}.diverge(z, base, field(s), factor, out);
       });
     else
       single(s, base, 1.0, 2 * factor, -factor, out);
@@ -700,12 +719,27 @@ template <class V> int64_t admm(V &v, Admm &f) {
   // w += a (G x - z)
   auto advance = [&](Split &s, double a) {
     if (s.grid)
-      shrinkage(s, [&](auto z) {
-        Differences<V>{v, *s.grid, f.n}.advance(x, z, buffers[s.z], a);
+      shrinkage(s, [&](auto z1, auto z2) {
+        const Differences<V> d{v, *s.grid, f.n};
+        if (s.second)
+          d.advance(x, z1, z2, field(s), buffers[s.z], a);
+        else
+          d.advance(x, z1, buffers[s.z], a);
       });
     else
       single(s, x, a, -a, 1.0, buffers[s.z]);
     known = nullptr;
+  };
+  // The fields, for x as it is: before a linear solve and, `back`, after it.
+  // In memory of that solve, as the factors are.
+  auto fields = [&](bool back) {
+    for (int64_t j = 0; j < f.count; ++j) {
+      Split &s = f.splits[j];
+      if (s.second)
+        shrinkage(s, [&](auto z1, auto z2) {
+          Differences<V>{v, *s.grid, f.n}.settle(z1, z2, x, field(s), buffers[CG_Q], back);
+        });
+    }
   };
 
   for (int64_t j = 0; j < f.count; ++j) {
@@ -714,6 +748,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
     splits += s.size;
     if (s.u < 0) { // w = G x
       v.combine(false, f.started && !s.grid ? 1.0 : 0.0, x, buffers[s.z], s.size);
+      if (s.second)
+        v.zero(buffers[s.field], s.grid->rank * f.n);
       if (f.started && s.grid)
         advance(s, 1.0);
       continue;
@@ -757,7 +793,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
     for (int64_t j = 0; j < f.count; ++j) {
       Split &s = f.splits[j];
       if (s.u < 0) {
-        single(s, nullptr, 0, 1 - factor, factor, buffers[s.z]);
+        within(s, 1 - factor, factor);
         continue;
       }
       void *z = buffers[s.z], *u = buffers[s.u];
@@ -817,6 +853,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
 
     if (held != 0 && held != rho && shift(held - rho))
       return -1;
+    fields(false);
     // r = b + rho sum_j G_j^H (z_j - u_j), or that added to what is kept: at once,
     // or, for a stopping test, which needs its size, in q first
     const bool sized = held != 0 && f.cg_tol > 0;
@@ -876,6 +913,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
         return -1;
       held = rho;
     }
+
+    fields(true);
 
     if (f.residuals)
       v.clear(S0, 3);
@@ -976,7 +1015,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
   if (!f.image_only) // the duals are asked for
     for (int64_t j = 0; j < f.count; ++j)
       if (f.splits[j].u < 0)
-        single(f.splits[j], nullptr, 0, -1, 1, buffers[f.splits[j].z]);
+        within(f.splits[j], -1, 1);
   f.rho = rho;
   return i;
 }
@@ -1006,12 +1045,12 @@ struct Newton {
   int64_t n, m, iters, cg_iters, cg_check; // n unknowns, m entries of images
   const double *weights;                   // lam of every step
   double cg_tol, damping, energy;          // |y|^2
-  int32_t x, centre;    // centre: x0 of lam |x - x0|^2, or -1 for zero
-  int32_t held;         // damped: the right-hand side while a step is tried
-  int32_t images, normal_images; // the same buffer without an encoding
-  int32_t data;         // E^H y
-  int32_t z;            // see System
-  int32_t taken;        // on return, how many steps were
+  int32_t x, centre;                       // centre: x0 of lam |x - x0|^2, or -1 for zero
+  int32_t held;                            // damped: the right-hand side while a step is tried
+  int32_t images, normal_images;           // the same buffer without an encoding
+  int32_t data;                            // E^H y
+  int32_t z;                               // see System
+  int32_t taken;                           // on return, how many steps were
   // Damped, with one derivative held for two: a refused step makes that of the
   // point before it once more.
   int32_t single;
