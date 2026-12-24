@@ -46,7 +46,12 @@ def iterate(self, t, s):
     return {"x": t.sum((1.0, z), (-tau, t.normal(z)), (tau, s.b))}
 ```
 
-The tape collects them, and C++ runs them as one list (`runtime/layers.h`):
+The tape hands them to C++ one by one. `runtime/common/list.h` keeps them as a plain
+list of operations on numbered arrays, makes its transpose, joins passes and gives the
+arrays their memory; `runtime/layers.h` runs the result. An operator is only a number
+in the list: what is inside it is the business of the compiler's rules. Each operation
+also says along which axes of the image it looks at neighbours (`across`), which the
+planning of a whole solve needs. In short:
 
 - A combination that only one other operation reads becomes part of that one, so
   `(-tau, N z) + (tau, b) + z` is one pass over the arrays. In ADMM the
@@ -133,6 +138,12 @@ kernels, on the CPU (16^2, one coil, one thread, one linear step in ADMM):
 | FISTA, L1 | 337 | 172 to 177 | 170 to 249 |
 | ADMM, total variation | 882 | 274 to 362 | 960 to 1253 |
 | ADMM, total generalized variation | 1039 | 486 to 618 | 2901 to 3263 |
+
+Making the lists of a new operator, in C++ since December 25 and in Python before, with
+the gradient's (16 x 12 x 10, CPU): FISTA 3.5 to 2.5 ms, ADMM with total variation 4.6 to
+3.0, with total generalized variation 6.4 to 3.6. What is left is the description of the
+operators themselves, still in Python. The lists are the same ones, operation by
+operation and array by array, so time and memory of a step are too.
 
 Not done, as it saves nothing measurable: keeping the gradient step of IST and FISTA
 unformed between iterations, to fuse it with the next shrinkage. On the CPU that
@@ -279,7 +290,7 @@ by itself. Eight steps on four CPU cores, 96^3 with 4 coils, 5 linear steps each
 
 A step keeps the split for its gradient, nine images in 3-D against three. With `w`
 alone between steps, and the terms `K (q, p)` of the backward pass added up as an image
-and a field and formed only where they are read (`joint` in `_tape.py`), a backward
+and a field and formed only where they are read (`joint` in `runtime/common/list.h`), a backward
 step works on 56 images where it had 92 (the nine kept and the gradients given and
 returned included), and that training step takes 2300 to 2400 ms and 546 to 633 MiB
 (before, on the same day, 2533 to 2743 ms and 890 to 937 MiB). The A40 numbers below
