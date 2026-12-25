@@ -111,7 +111,7 @@ def test_derivative(card, shape, axes, joint, options):
     want, slope = torch.autograd.grad(out, (leaf, t), g)
     size = card.mrlang_cuda_low_rank_room(len(shape), table, 1)
     room = torch.full((size,), float("nan"), dtype=torch.complex64)
-    kept, total = x.clone(), ctypes.c_double(0.0)
+    kept, again, total = x.clone(), g.clone(), ctypes.c_double(0.0)
     at = [ctypes.c_void_p(v.data_ptr()) for v in (x, g, room)]
     error = card.mrlang_cuda_low_rank_derivative(
         *(at[0], len(shape), table, ctypes.c_float(1.5), at[1]),
@@ -120,3 +120,10 @@ def test_derivative(card, shape, axes, joint, options):
     assert error is None and torch.equal(x, kept)
     assert float((g - want).norm() / want.norm()) < 1e-6
     assert abs(total.value - float(slope)) < 1e-5 * abs(float(slope))
+    # A weight that is not learned: nobody asks for the slope.
+    at[1] = ctypes.c_void_p(again.data_ptr())
+    error = card.mrlang_cuda_low_rank_derivative(
+        *(at[0], len(shape), table, ctypes.c_float(1.5), at[1]),
+        *(None, at[2], None),
+    )
+    assert error is None and torch.equal(again, g)
