@@ -436,8 +436,12 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("halve", None, [ptr, ptr, i64]),
                 ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
+                ("varpro", i64, [ptr]),
+                ("varpro_along", i64, [ptr, ctypes.c_int]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
+                if wide and name.startswith("varpro"):
+                    continue
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where
             if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
