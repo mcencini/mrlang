@@ -19,6 +19,7 @@ the sum of the normal operators of its rows, each in its own fused form.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Sequence
 from numbers import Number
 
@@ -186,9 +187,9 @@ class _Block(LinearOperator):
         terms' own normal operators, in their own fused forms."""
         if self.oaxis is None:
             return self._squared()
-        terms = [(abs(a) ** 2, t.N) for a, t in self.terms]
         if self.iaxis is None:
-            return total(terms)
+            return _normals(self.terms)
+        terms = [(abs(a) ** 2, t.N) for a, t in self.terms]
         return _Block(terms, self.iaxis, self.iaxis, self.inew, self.inew)
 
     def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
@@ -328,6 +329,27 @@ class _Block(LinearOperator):
         if len(names) > 4:
             names = [*names[:2], f"... {len(names)} operators"]
         return f"{kind}({', '.join(names)})"
+
+
+def _normals(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperator:
+    """The sum of ``|a_i|^2 A_i^H A_i``.  Where encodings of one image have the coils
+    in common it is one encoding whose weights are the sum of theirs (ShareEnds in
+    NormalRules.cpp): they are added up one by one, and what was made for one of
+    them alone, a convolution's function, does not stay."""
+    parts = [(t, *t._factors()) for _, t in terms]
+    new = [[p for p in each if "N" not in p._kept] for each in parts]
+    out, rest = None, [(abs(a) ** 2, t) for a, t in terms]
+    while rest:
+        a, t = rest.pop(0)
+        one = scaled(a, t.N)
+        both = one if out is None else total([(1.0, out), (1.0, one)])
+        if out is not None and isinstance(both, _Block):  # nothing in common
+            return total([(1.0, out), (1.0, one), *((b, s.N) for b, s in rest)])
+        out = both
+        done = len(terms) - len(rest)
+        for part in itertools.chain(*new[: done if done > 1 else 0]):
+            part._kept.pop("N", None)
+    return out
 
 
 def _laid_out(shapes, axis: int | None, new: bool):
