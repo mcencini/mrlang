@@ -1062,11 +1062,13 @@ class NUFFT(LinearOperator):
             pass
 
     def _narrow(self, places: int):
-        """The type a real function across coefficients is kept in on a card:
-        bfloat16 unless asked, once it is large enough to matter."""
-        if self.storage is not None or self.basis is None:
+        """The type a real function is kept in on a card: bfloat16 unless asked, once
+        it is large enough to matter.  A function asked for tighter than the defaults
+        is not rounded: that alone moves A^H A by 1e-3."""
+        asked = self.psf_tolerance
+        if self.storage is not None or (asked is not None and asked < TOLERANCE):
             return self.storage
-        large = extension().narrow(places, self.basis.shape[0])
+        large = extension().narrow(places, 1 if self.basis is None else len(self.basis))
         return torch.bfloat16 if large and self.traj.device.type == "cuda" else None
 
     def _samples_key(self):
@@ -1655,43 +1657,31 @@ class NUFFT(LinearOperator):
         doubled = all(p == 2 * n for n, p in zip(self.spatial, long, strict=True))
         folds = _folds(self, self.spatial) if doubled else 0
         one_set = self._alone(folds, long) if folds else None
-        if one_set is not None:
-
-            def function(e: torch.Tensor) -> torch.Tensor:  # noqa: F811
-                out = torch.empty(long, dtype=torch.complex64, device=device)
-                for bits in itertools.product((0, 1), repeat=folds):
-                    places = tuple(slice(bit, None, 2) for bit in bits)
-                    out[places] = one_set(e, bits) * 2**folds
-                return out
-
         full = (*self.ishape[:lead], *long)
-        if self.basis is None:
-            ((w, _),) = _entries(None, energy)
-            T = function(w).real.contiguous()
-            middle = Diagonal(T, full, storage=self.storage)
+        # With a basis the function of every pair of coefficients, upper triangle
+        # only; real when the basis is (as in _on_the_doubled_grid).
+        B = self.basis
+        count = 1 if B is None else B.shape[0]
+        real = B is None or _basis_is_real(B)
+        kept = self._narrow(math.prod(long)) if real else None
+        # Made in the type it is kept in, a set at a time into its places
+        # (bartorch ``to_bf16``): a whole function in float32 beside its bfloat16
+        # copy was the peak of the setup (A40, 192^3, rank 4: 5202 MiB).
+        T = torch.empty(
+            (count * (count + 1) // 2, *long),
+            dtype=kept or (torch.float32 if real else torch.complex64),
+            device=device,
+        )
+        for w, entries in _entries(B, energy):
+            for bits in itertools.product((0, 1), repeat=folds if one_set else 0):
+                places = tuple(slice(bit, None, 2) for bit in bits)
+                t = one_set(w, bits) * 2 ** folds if one_set else function(w)
+                for e, read in entries:
+                    T[e][places] = read(t)
+                del t
+        if B is None:
+            middle = Diagonal(T[0], full, storage=kept)
         else:
-            # The function of every pair of coefficients, upper triangle
-            # only, real when the basis is (as in _on_the_doubled_grid).
-            B = self.basis
-            count = B.shape[0]
-            real = _basis_is_real(B)
-            kept = self._narrow(math.prod(full[lead:])) if real else None
-            # Made in the type it is kept in, a set at a time into its
-            # places (bartorch ``to_bf16``): a whole function in float32
-            # beside its bfloat16 copy was the peak of the setup (A40,
-            # 192^3, rank 4: 5202 MiB).
-            T = torch.empty(
-                (count * (count + 1) // 2, *long),
-                dtype=kept or (torch.float32 if real else torch.complex64),
-                device=device,
-            )
-            for w, entries in _entries(B, energy):
-                for bits in itertools.product((0, 1), repeat=folds if one_set else 0):
-                    places = tuple(slice(bit, None, 2) for bit in bits)
-                    t = one_set(w, bits) * 2 ** folds if one_set else function(w)
-                    for e, read in entries:
-                        T[e][places] = read(t)
-                    del t
             middle = Mix(T, full, axis=lead - 1, storage=kept, packed=True)
         middle._why = (
             f"one convolution on the grid zero-filled to {long}: the passes "
