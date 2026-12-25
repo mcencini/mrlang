@@ -193,14 +193,15 @@ formula takes by itself, asked without a card in the cloud with the A40's number
 | 32 x 432 x 496, 4 x 2 | 26.62 / 1144 | **4.26 / 1102** |
 | 40 x 270 x 310, 3 x 2 | 18.20 / 726 | **2.73 / 712** |
 | 90 x 128 x 128, 2 x 3 | 4.30 / 506 | **0.74 / 486** |
-| 5 x 136 x 156, 2 x 5 | **0.40 / 358** | 0.88 / 338 |
+| 5 x 136 x 156, 2 x 5 | **0.40 / 358** | 0.81 / 338 |
 | 4 x 240 x 240, 3 x 4 | 0.75 / 368 | **0.22 / 368** |
 
 Before, 32 x 432 x 496 took 12.26 because the planner gave the kernel one coil at a time, and 90 x 128 x 128 took
 3.12 with 167 registers a thread for 123 now. 5 x 136 x 156 by the short way had got slower, 0.48 (plain kernel)
 and 0.53 (one pass) to 0.88: its lines of 68 = 4 x 17 take the kernel for all factors, which kept 592 bytes a thread
-in memory to stay at 128 registers. That kernel has 255 now and keeps 96, and a small image gets narrower tiles: 78
-blocks for 39 on 84 processors. Not timed; the formula takes whole transforms there.
+in memory to stay at 128 registers. With 255 registers, 96 bytes and narrower tiles for small images (78 blocks for 39
+on 84 processors) it takes 0.81 at e304bf58, so that was not the main reason; the formula takes whole transforms
+there. The two largest cases took 4.33 and 0.80 in that run, 2 to 8 % more than in the table.
 
 With a field map, ten iterations of CG by the exact matrices: 14.5 / 606 at 4 x 240 x 240, 77.5 / 1054 at
 90 x 128 x 128, 374.5 / 2308 at 32 x 432 x 496 (375.7 with 8 GiB free). By 15 time segments one single `A.N` at
@@ -208,22 +209,30 @@ With a field map, ten iterations of CG by the exact matrices: 14.5 / 606 at 4 x 
 
 A matrix along an axis (ramps, coil compression, a basis), ms / MiB added:
 
-| | loops, before | compiled, 4 sums x 2 coils | PyTorch's product |
+| | loops, before | compiled | PyTorch's product |
 |---|---|---|---|
 | ramps, 156 | 5.70 / 0 | 0.11 / 0 | 0.09 / 3 |
 | ramps, 310 | 57.24 / 0 | 0.76 / 0 | 0.71 / 46 |
 | ramps, 496 | 459.27 / 0 | 3.55 / 0 | 1.53 / 88 |
-| field map, 270 | 7.49 / 0 | 0.66 / 0 | 0.35 / 16 |
+| field map, 136 | 3.43 / 0 | 0.18 / 0 | 0.18 / 10 |
+| field map, 270 | 7.47 / 0 | 0.31 / 0 | 0.35 / 16 |
+| field map, 432 | 13.71 / 0 | 0.28 / 0 | 0.25 / 10 |
 | basis | 1.80 / 0 | 0.50 / 0 | 0.51 / 0 |
 | coil compression | 3.28 / 0 | 0.50 / 0 | 0.50 / 0 |
 
-These are of 3307da73, where a thread keeps four sums of each of four lines (`along=4` of `mri-lower-matrix`), 9
-reads for 32 products. With one sum of each, 6 for 8, they took 0.10, 1.43 and 4.82; with two 0.10, 0.99 and 3.36.
-What was left at 496, by count: a block of 256 threads was a strip along the sums and read the whole matrix, 2 MB,
-for 8 lines, 2.0 GB in all; from 310 to 496 the time grew 4.7 times, these reads 4.5 and the products 3.0. Since
-then (not timed) a block is a square of 64 sums and 64 lines, 0.74 GB, and the four entries of a thread lie together
-in the packed matrix, one read for four: 5 for 32 products, at the same 80 registers, in the adjoint too. The field map's
-matrices are larger than the card's cache, so each pass over them counts; `4x4` halves the passes, not timed.
+A field map's matrices, one for every place, are larger than the card's cache, so each pass over them counts: a thread
+keeps 4 sums of 4 coils (`coils=4` of `mri-lower-matrix`, 121 registers). With 2 coils, 72 registers, it took 0.27,
+0.49 and 0.48. For ramps it keeps four sums of each of four lines (`along=4`), 9 reads for 32 products. With one sum of
+each, 6 for 8, they took 0.10, 1.43 and 4.82; with two 0.10, 0.99 and 3.36.
+
+At 496 a block of 256 threads is a strip along the sums and reads the whole matrix, 2 MB, for 8 lines, 2.0 GB in all.
+Two changes were meant to repair that: a block as a square of 64 sums and 64 lines (`squares`), 0.74 GB, and the four
+entries of a thread together in a packed matrix (`together`), one read for four. Both at once took 0.18, 4.07 and
+13.24. The kernel got the places of the entries in their vector as arguments, not as constants, so it wrote each vector
+to its stack four times a term to read one entry from it, 16 writes and 4 reads beside the 5 reads of data. The stack is
+gone now (`compiler/test/test_device_access.py` looks for one), which is not timed. With one sum a line, where nothing
+went through the stack, the two changes took 1.73 for 1.43 and 5.50 for 4.82: fewer bytes read by count did not make it
+faster. Both are off until they are timed; `bench/card_matrices.py` has them as `together` and `squares`.
 
 ## Every EPI protocol, one by one
 

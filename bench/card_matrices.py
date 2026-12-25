@@ -28,6 +28,8 @@ WAYS = {
     "before": None,
     "4x2": "sums=4 coils=2 along=1",
     "4x4": "sums=4 coils=4",
+    "together": "together=true",
+    "squares": "together=true squares=true",
     "8x2": "sums=8 coils=2",
     "2x2": "sums=2 coils=2",
     "along2": "along=2",
