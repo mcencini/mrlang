@@ -172,7 +172,7 @@ class Prior:
         other.randshift = False
         return other
 
-    def _at(self, x: torch.Tensor) -> Prior:
+    def _near(self, x: torch.Tensor) -> Prior:
         """This prior near ``x``: with what it takes from its argument, such as a
         norm, taken from ``x``, for solvers that give ``prox`` other things than
         images."""
@@ -1017,8 +1017,8 @@ class Successive(Prior):
     def _steady(self) -> Prior:
         return Successive(*(p._steady() for p in self.priors))
 
-    def _at(self, x):
-        return Successive(*(p._at(x) for p in self.priors))
+    def _near(self, x):
+        return Successive(*(p._near(x) for p in self.priors))
 
     def moved(self, order):
         other = [p.moved(order) for p in self.priors]
@@ -1081,8 +1081,8 @@ class Average(Prior):
     def _steady(self) -> Prior:
         return Average(*(p._steady() for p in self.priors))
 
-    def _at(self, x):
-        return Average(*(p._at(x) for p in self.priors))
+    def _near(self, x):
+        return Average(*(p._near(x) for p in self.priors))
 
     def _counted(self) -> Prior:
         each = (getattr(p, "_counted", lambda p=p: p)() for p in self.priors)
@@ -1140,7 +1140,7 @@ class Normalized(Prior):
     def _steady(self) -> Prior:
         return Normalized(self.prior._steady(), self.axes)
 
-    def _at(self, x):
+    def _near(self, x):
         other = Normalized(self.prior, self.axes)
         # Of a map that is zero yet, it is that of what comes in as before.
         norm = self._norm(x.detach())
@@ -1186,8 +1186,8 @@ class Parts(Prior):
     def _steady(self) -> Prior:
         return Parts(*((n, p and p._steady()) for n, p in self.parts))
 
-    def _at(self, x):
-        return Parts(*((len(a), p and p._at(a)) for a, p in self._each(x)))
+    def _near(self, x):
+        return Parts(*((len(a), p and p._near(a)) for a, p in self._each(x)))
 
     def _self_adjoint(self, shape):
         return all(p is None or p._self_adjoint((n, *shape[1:])) for n, p in self.parts)

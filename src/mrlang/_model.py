@@ -799,7 +799,7 @@ class IRGNMBlock(torch.nn.Module):
             how |= turns | {"cg_tol": 1e-7}
             system = (1 / alpha) * normal + self._ridge(x)
             # A norm of the maps is not that of the images and duals of ``admm``.
-            prior = self.prior._at(x) if hasattr(self.prior, "_at") else self.prior
+            prior = self.prior._near(x) if hasattr(self.prior, "_near") else self.prior
             new = admm(system, b.div_(alpha), prior, **how)
             # Its image has not been through the prior: within the bounds here.
             return self.prior.prox(new, 0.0)
