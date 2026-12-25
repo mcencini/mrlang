@@ -305,6 +305,10 @@ struct Roots {
 	MRLANG_BOTH_MEMBER cplx operator[](size_t k) const { return at[place(k)]; }
 };
 
+/* Where a table starts, laid out as above or one value after the other. */
+MRLANG_BOTH const cplx* start_of(Roots t) { return t.at; }
+MRLANG_BOTH const cplx* start_of(const cplx* t) { return t; }
+
 /* v exp(SIGN 2 pi i k / 16), k < 8: the turns inside a butterfly of up to
  * sixteen.  They are numbers in the code; k is known once the loops around
  * it are unrolled. */
@@ -643,10 +647,10 @@ struct odd {
 	}
 };
 
-template <int M>
+template <int M, class W>
 MRLANG_ONCE void odd_forward_once(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, const cplx* table, unsigned filled, unsigned tid, unsigned nthreads)
 {
-	const Roots tw{ table };
+	const W tw{ table };
 	const unsigned m = M ? M : factor, N = L / m, step = P / L;
 
 	for (unsigned k = tid; k < (P / m) * T; k += nthreads) {
@@ -667,16 +671,16 @@ MRLANG_ONCE void odd_forward_once(cplx* tile, Row Q, unsigned T, unsigned P, uns
 	}
 }
 
-template <int M>
-MRLANG_DEVICE void odd_forward(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, Roots tw, unsigned filled, unsigned tid, unsigned nthreads)
+template <int M, class W>
+MRLANG_DEVICE void odd_forward(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, W tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
-	odd_forward_once<M>(tile, Q, T, P, L, factor, tw.at, filled, tid, nthreads);
+	odd_forward_once<M, W>(tile, Q, T, P, L, factor, start_of(tw), filled, tid, nthreads);
 }
 
-template <int M>
+template <int M, class W>
 MRLANG_ONCE void odd_inverse_once(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, const cplx* table, unsigned wanted, unsigned tid, unsigned nthreads)
 {
-	const Roots tw{ table };
+	const W tw{ table };
 	const unsigned m = M ? M : factor, N = L / m, step = P / L;
 
 	for (unsigned k = tid; k < (P / m) * T; k += nthreads) {
@@ -700,10 +704,10 @@ MRLANG_ONCE void odd_inverse_once(cplx* tile, Row Q, unsigned T, unsigned P, uns
 	}
 }
 
-template <int M>
-MRLANG_DEVICE void odd_inverse(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, Roots tw, unsigned wanted, unsigned tid, unsigned nthreads)
+template <int M, class W>
+MRLANG_DEVICE void odd_inverse(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
 {
-	odd_inverse_once<M>(tile, Q, T, P, L, factor, tw.at, wanted, tid, nthreads);
+	odd_inverse_once<M, W>(tile, Q, T, P, L, factor, start_of(tw), wanted, tid, nthreads);
 }
 
 /* The factors that come up most have code of their own; more of them would
@@ -997,26 +1001,30 @@ struct twelve {
 	}
 };
 
+template <class W>
 MRLANG_ONCE void twelve_forward_once(cplx* tile, Row Q, unsigned T, unsigned P, const cplx* table, unsigned filled, unsigned tid, unsigned nthreads)
 {
-	const Roots tw{ table };
+	const W tw{ table };
 	twelve::forward(tile, Q, T, P, tw, filled, tid, nthreads);
 }
 
-MRLANG_DEVICE void twelve_forward(cplx* tile, Row Q, unsigned T, unsigned P, Roots tw, unsigned filled, unsigned tid, unsigned nthreads)
+template <class W>
+MRLANG_DEVICE void twelve_forward(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
-	twelve_forward_once(tile, Q, T, P, tw.at, filled, tid, nthreads);
+	twelve_forward_once<W>(tile, Q, T, P, start_of(tw), filled, tid, nthreads);
 }
 
+template <class W>
 MRLANG_ONCE void twelve_inverse_once(cplx* tile, Row Q, unsigned T, unsigned P, const cplx* table, unsigned wanted, unsigned tid, unsigned nthreads)
 {
-	const Roots tw{ table };
+	const W tw{ table };
 	twelve::inverse(tile, Q, T, P, tw, wanted, tid, nthreads);
 }
 
-MRLANG_DEVICE void twelve_inverse(cplx* tile, Row Q, unsigned T, unsigned P, Roots tw, unsigned wanted, unsigned tid, unsigned nthreads)
+template <class W>
+MRLANG_DEVICE void twelve_inverse(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
 {
-	twelve_inverse_once(tile, Q, T, P, tw.at, wanted, tid, nthreads);
+	twelve_inverse_once<W>(tile, Q, T, P, start_of(tw), wanted, tid, nthreads);
 }
 
 /* Steps of two that a pass before the others takes. */
@@ -1036,10 +1044,10 @@ MRLANG_DEVICE unsigned before(L l, unsigned filled)
  * Forward: only the first `filled` elements of a line need be in the tile,
  * the rest count as zero.  Inverse: only the first `wanted` are sure to be
  * right afterwards.  `but`: as above. */
-template <class L>
+template <class L, class W>
 MRLANG_ONCE void forward_once(cplx* tile, Row Q, unsigned T, L l, const cplx* table, unsigned filled, unsigned tid, unsigned nthreads, unsigned but)
 {
-	const Roots tw{ table };
+	const W tw{ table };
 	const unsigned P = l.P;
 
 	if (l.bare) {	/* timing only: the traffic of a pass without its transform */
@@ -1079,16 +1087,16 @@ MRLANG_ONCE void forward_once(cplx* tile, Row Q, unsigned T, L l, const cplx* ta
 	power_forward(tile, Q, T, P, l.log2 - two, tw, filled, tid, nthreads, but);
 }
 
-template <class L>
-MRLANG_DEVICE void forward(cplx* tile, Row Q, unsigned T, L l, Roots tw, unsigned filled, unsigned tid, unsigned nthreads, unsigned but = 0)
+template <class L, class W>
+MRLANG_DEVICE void forward(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned filled, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
-	forward_once<L>(tile, Q, T, l, tw.at, filled, tid, nthreads, but);
+	forward_once<L, W>(tile, Q, T, l, start_of(tw), filled, tid, nthreads, but);
 }
 
-template <class L>
+template <class L, class W>
 MRLANG_ONCE void inverse_once(cplx* tile, Row Q, unsigned T, L l, const cplx* table, unsigned wanted, unsigned tid, unsigned nthreads, unsigned but)
 {
-	const Roots tw{ table };
+	const W tw{ table };
 	const unsigned P = l.P;
 
 	if (l.bare)
@@ -1121,10 +1129,10 @@ MRLANG_ONCE void inverse_once(cplx* tile, Row Q, unsigned T, L l, const cplx* ta
 	}
 }
 
-template <class L>
-MRLANG_DEVICE void inverse(cplx* tile, Row Q, unsigned T, L l, Roots tw, unsigned wanted, unsigned tid, unsigned nthreads, unsigned but = 0)
+template <class L, class W>
+MRLANG_DEVICE void inverse(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned wanted, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
-	inverse_once<L>(tile, Q, T, l, tw.at, wanted, tid, nthreads, but);
+	inverse_once<L, W>(tile, Q, T, l, start_of(tw), wanted, tid, nthreads, but);
 }
 
 /* `forward`, `op.mid` at every frequency as in `turned_round`, `inverse`, and a

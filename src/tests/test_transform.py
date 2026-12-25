@@ -34,21 +34,17 @@ int check(unsigned fewest)
 
 		const L l{ any };
 
-		std::vector<cplx> table(Roots::place(P - 1) + 1), x(P);
-		const Roots turns{ table.data() };
+		std::vector<cplx> tw(P), x(P);
 
 		for (unsigned k = 0; k < P; k++) {
 
-			table[Roots::place(k)] = {
-				(float)cos(-2 * M_PI * k / P),
-				(float)sin(-2 * M_PI * k / P)
-			};
+			tw[k] = { (float)cos(-2 * M_PI * k / P), (float)sin(-2 * M_PI * k / P) };
 			x[k] = { (float)sin(k * 1.3 + .2), (float)cos(k * k * .7) };
 		}
 
 		std::vector<cplx> t(x);
 		std::vector<char> once(P, 0);
-		forward(t.data(), 1, 1, l, turns, P, 0, 1);
+		forward(t.data(), 1, 1, l, tw.data(), P, 0, 1);
 
 		double off = 0, all = 0;
 
@@ -71,7 +67,7 @@ int check(unsigned fewest)
 		if (off > 1e-13 * all)
 			return printf("forward %u: %g\n", P, sqrt(off / all)), 1;
 
-		inverse(t.data(), 1, 1, l, turns, P, 0, 1);
+		inverse(t.data(), 1, 1, l, tw.data(), P, 0, 1);
 		off = all = 0;
 
 		for (unsigned k = 0; k < P; k++) {
@@ -94,7 +90,11 @@ int check(unsigned fewest)
 		const auto weight = [=](unsigned c, unsigned k) {
 			return 1.f + .5f * cosf(c + k * .37f);
 		};
-		std::vector<cplx> tile((P - 1) * row + 3), want(P);
+		std::vector<cplx> table(P + P / 16 + 1), tile((P - 1) * row + 3), want(P);
+		const Roots turns{ table.data() };
+
+		for (unsigned k = 0; k < P; k++)
+			table[turns.place(k)] = tw[k];
 
 		for (unsigned k = 0; k < filled; k++)
 			for (unsigned c = 0; c < 3; c++)
@@ -116,12 +116,12 @@ int check(unsigned fewest)
 			for (unsigned k = 0; k < P; k++)
 				want[k] = (k < filled) ? x[(k + c) % P] : czero();
 
-			forward(want.data(), 1, 1, l, turns, P, 0, 1);
+			forward(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 
 			for (unsigned j = 0; j < P; j++)
 				want[j] = cscale(want[j], weight(c, period(order(l, j))));
 
-			inverse(want.data(), 1, 1, l, turns, P, 0, 1);
+			inverse(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 			off = all = 0;
 
 			for (unsigned k = 0; k < filled; k++) {
