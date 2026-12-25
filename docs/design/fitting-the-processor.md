@@ -141,7 +141,7 @@ How many threads a block has and how many lines lie side by side in it depends o
 the card's registers and shared memory, on the length, and on how many lines
 there are for each processor. The rule in `lines.cuh` (`threads_for`, `tile_of`,
 `spread`) was read off an RTX 4060 and an A40. With `MRLANG_FIND_BLOCKS=1` it is where
-a search starts (off until a card has shown that it never loses):
+a search starts (off by default, see the table):
 
 1. A pass that is about to launch makes a `Launch` (`lines.cuh`), which asks
    `found()` (`support.cu`) for its blocks. The launch is known by its kernel, its
@@ -165,19 +165,21 @@ it tries, and nothing is run or held besides it. With `MRLANG_WISDOM=0`, in a
 process group without wisdom, and while `tune_lines` has set something by hand,
 the rule holds.
 
-On an A40, before that last comparison, ms by the rule and as found, with the same memory and bits:
+On an A40, median ms by the rule and as found, with the same memory and bits:
 
 | normal operator | rule | found | whole card, MiB |
 |---|---|---|---|
-| Cartesian 192^3, 8 coils, rank 4 | 57.88 | 54.90 | 1912 |
-| Toeplitz 192^3, 4 coils | 16.18 | 15.93 | 990 |
-| the same, rank 4, our transform | 66.84 | 66.17 | 2936 |
+| Cartesian 192^3, 8 coils, rank 4 | 56.80 | 55.16 | 1912 |
+| Cartesian 192^3, 8 coils, two runs | 9.56, 10.10 | 9.40, 9.79 | 966 |
+| Toeplitz 192^3, 4 coils, two runs | 16.16, 16.24 | 15.97, 16.01 | 990 |
+| the same, rank 4, our transform | 66.90 | 66.22 | 2936 |
 | Toeplitz 128^3 and 256^3, rank 1 and 4; 32 x 432 x 496, rank 4; 512^2, 64 coils, rank 4 | | within 0.1 % | |
-| Cartesian 192^3, 8 coils | 8.96 | 8.97 | 966 |
-| Cartesian 32 x 432 x 496, 8 coils | 9.45 | 9.50 | 954 |
+| Cartesian 32 x 432 x 496, 8 coils, two runs | 8.77, 8.78 | 8.84, 8.84 | 954 |
 
-The last two had left the rule for one lucky time. The search takes some 10 to 300
-applications, which are up to 9 % slower meanwhile.
+The last row loses 0.7 %, both times: a pass of length 32 is faster by itself with the
+blocks found (0.38 to 0.30 ms) and the whole is not. Why is not known. One to three
+percent in some cases does not pay for a loss in another, so the search stays off
+unless it is asked for. It takes some 10 to 300 applications, which are slower meanwhile.
 
 Trials on a likeness came first: one pass on zeros in the scratch memory. They
 chose worse than the rule on an A40: 256^3 went from 35.5 to 40.7 ms, 128^3 from 4.28 to
