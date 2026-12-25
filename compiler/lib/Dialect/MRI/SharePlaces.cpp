@@ -25,7 +25,8 @@
 // This is what the passes of runtime/series.h (`Voxel`) do by hand for one operator.
 //
 // The arrays are (.., grid..) with the grid in the same order at the end, or have
-// no axis of the grid at all.
+// no axis of the grid at all.  They may be parts of others (memref.subview), whose
+// axes before the grid's then lie further apart.
 //
 //===----------------------------------------------------------------------===//
 
@@ -66,6 +67,7 @@ struct Number {
 
 struct Places {
   func::FuncOp func;
+  OpBuilder before;       // all loops
   OpBuilder outer, inner; // before the loop over the images, and in it
   Location loc;
   unsigned grid; // axes of it
@@ -79,7 +81,7 @@ struct Places {
   std::string wrong;
 
   Places(func::FuncOp func, unsigned grid)
-      : func(func), outer(func), inner(func), loc(func.getLoc()), grid(grid) {}
+      : func(func), before(func), outer(func), inner(func), loc(func.getLoc()), grid(grid) {}
 
   Number fail(const char *why) {
     if (wrong.empty())
@@ -88,18 +90,44 @@ struct Places {
   }
 
   /// An array with the axes of the grid in one.
-  Value flattened(OpBuilder &b, Value given) {
+  Value flattened(Value given) {
+    if (Value known = flat.lookup(given))
+      return known;
     auto type = cast<MemRefType>(given.getType());
     const int64_t rank = type.getRank(), lead = rank - grid;
     if (lead < 0 || grid < 2)
-      return given;
+      return flat[given] = given;
     SmallVector<ReassociationIndices> groups;
     for (int64_t d = 0; d < lead; ++d)
       groups.push_back({d});
     groups.emplace_back();
     for (int64_t d = lead; d < rank; ++d)
       groups.back().push_back(d);
-    return b.create<memref::CollapseShapeOp>(loc, given, groups);
+    OpBuilder b(func.getContext());
+    b.setInsertionPointAfterValue(given);
+    return flat[given] = b.create<memref::CollapseShapeOp>(loc, given, groups);
+  }
+
+  /// How long an axis is, as an array given to the kernel tells; before all loops.
+  Value length(OpBuilder &b, Value array, int64_t axis) {
+    Operation *def = array.getDefiningOp();
+    if (auto given = dyn_cast_or_null<bufferization::ToTensorOp>(def))
+      return b.create<memref::DimOp>(loc, given.getMemref(), axis);
+    if (isa_and_nonnull<tensor::CastOp, tensor::InsertSliceOp, tensor::ExtractSliceOp>(def))
+      return length(b, def->getOperand(0), axis);
+    auto op = dyn_cast_or_null<linalg::GenericOp>(def);
+    if (!op)
+      return {};
+    AffineMap out = op.getMatchingIndexingMap(op.getDpsInitOperand(0));
+    return length(b, op, out.getDimPosition(axis));
+  }
+  Value length(OpBuilder &b, linalg::GenericOp op, unsigned loop) {
+    for (OpOperand *input : op.getDpsInputOperands())
+      for (auto [i, e] : llvm::enumerate(op.getMatchingIndexingMap(input).getResults()))
+        if (auto d = dyn_cast<AffineDimExpr>(e); d && d.getPosition() == loop)
+          if (Value n = length(b, input->get(), i))
+            return n;
+    return {};
   }
 
   static bool varies(ArrayRef<int64_t> at) { return llvm::is_contained(at, IMAGE); }
@@ -129,13 +157,13 @@ struct Places {
     return lanes > 1 && !type.isIndex() ? VectorType::get({lanes}, type) : type;
   }
 
-  /// Where the entry of an array that lies without gaps begins.
+  /// Where an entry of an array begins.
   Value address(OpBuilder &b, Value array, ValueRange at) {
     auto type = cast<MemRefType>(array.getType());
-    Value i = at.empty() ? index(b, 0) : at[0];
-    for (unsigned d = 1; d < at.size(); ++d)
-      i = b.create<arith::AddIOp>(
-          loc, b.create<arith::MulIOp>(loc, i, b.create<memref::DimOp>(loc, array, d)), at[d]);
+    auto lies = b.create<memref::ExtractStridedMetadataOp>(loc, array);
+    Value i = lies.getOffset();
+    for (auto [step, k] : llvm::zip(lies.getStrides(), at))
+      i = b.create<arith::AddIOp>(loc, i, b.create<arith::MulIOp>(loc, k, step));
     Value p = b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, array);
     auto pointer = LLVM::LLVMPointerType::get(b.getContext());
     p = b.create<LLVM::IntToPtrOp>(loc, pointer,
@@ -217,11 +245,10 @@ struct Places {
     Operation *def = array.getDefiningOp();
     if (auto given = dyn_cast_or_null<bufferization::ToTensorOp>(def)) {
       auto where = indices(b, at);
-      auto it = flat.find(given.getMemref());
-      if (failed(where) || it == flat.end())
+      if (failed(where))
         return fail("an array does not have the grid's axes last and in order");
       const bool whole = llvm::any_of(at, [](int64_t i) { return i <= GRID; });
-      return load(b, whole ? it->second : given.getMemref(), *where, whole);
+      return load(b, whole ? flattened(given.getMemref()) : given.getMemref(), *where, whole);
     }
     if (auto cast = dyn_cast_or_null<tensor::CastOp>(def))
       return number(cast.getSource(), at);
@@ -350,9 +377,9 @@ struct Places {
         return {};
       map[arg] = v;
     }
-    BlockArgument before = body->getArgument(op.getNumDpsInputs());
+    BlockArgument already = body->getArgument(op.getNumDpsInputs());
     if (sum)
-      map[before] = sum;
+      map[already] = sum;
     auto known = [&](Value v) -> Number {
       if (auto it = map.find(v); it != map.end())
         return it->second;
@@ -368,7 +395,7 @@ struct Places {
       }
       if (auto choice = dyn_cast<arith::SelectOp>(o)) {
         // "The first term, or what there is and this one": sums begin at zero here.
-        if (sum && choice.getFalseValue() == before && isZero(choice.getTrueValue())) {
+        if (sum && choice.getFalseValue() == already && isZero(choice.getTrueValue())) {
           map[choice.getResult()] = sum;
           continue;
         }
@@ -470,6 +497,16 @@ struct Places {
     for (auto &w : now)
       if (llvm::none_of(each, [&](auto &e) { return e.first == w.first && e.second == w.second; }))
         each.push_back(w);
+    if (!images) {
+      linalg::GenericOp op = each[0].first;
+      SmallVector<int64_t> sizes = op.getStaticLoopRanges();
+      for (unsigned d = 0; d < sizes.size() && !images; ++d)
+        if (ShapedType::isDynamic(sizes[d]) &&
+            op.getIteratorTypesArray()[d] == utils::IteratorType::reduction)
+          images = length(before, op, d);
+      if (!images)
+        return fail("a sum over nobody knows how many images"), failure();
+    }
     SmallVector<Number> first, last;
     for (auto &[op, at] : each)
       first.push_back(zero(outer, op));
@@ -512,69 +549,66 @@ struct Places {
   LogicalResult run() {
     SmallVector<bufferization::MaterializeInDestinationOp> ends;
     func.walk([&](bufferization::MaterializeInDestinationOp op) { ends.push_back(op); });
-    if (ends.size() != 1 || !isa<MemRefType>(ends[0].getDest().getType()))
-      return fail("not one output"), failure();
-    Value result = ends[0].getSource(), into = ends[0].getDest();
-    auto type = cast<MemRefType>(into.getType());
-    const int64_t lead = type.getRank() - grid;
-    if (lead < 0)
-      return fail("an output without the grid"), failure();
-
-    OpBuilder top(ends[0]);
-    for (Value arg : func.getArguments())
-      if (isa<MemRefType>(arg.getType()))
-        flat[arg] = flattened(top, arg);
+    if (ends.empty())
+      return fail("no output"), failure();
+    before.setInsertionPoint(ends.back());
+    OpBuilder &top = before;
     Value zero = top.create<arith::ConstantIndexOp>(loc, 0);
     Value one = top.create<arith::ConstantIndexOp>(loc, 1);
-    Value count = top.create<memref::DimOp>(loc, flat[into], lead);
 
-    // The entries of the output that a place has: known ones, times the images.
-    int64_t at = -1;
-    entries = {At{}};
-    for (int64_t d = 0; d < lead; ++d) {
-      SmallVector<At> more;
-      const int64_t n = type.getDimSize(d);
-      if (ShapedType::isDynamic(n)) {
-        if (at >= 0)
+    // The entries of the outputs that a place has: known ones, times the images.
+    std::optional<bool> every; // an output for every image, not sums over them
+    Value count;
+    for (auto end : ends) {
+      auto type = dyn_cast<MemRefType>(end.getDest().getType());
+      const int64_t lead = type ? type.getRank() - int64_t(grid) : -1;
+      if (lead < 0)
+        return fail("an output without the grid"), failure();
+      bool each = false;
+      SmallVector<At> entries{At{}};
+      for (int64_t d = 0; d < lead; ++d) {
+        SmallVector<At> more;
+        const bool open = type.isDynamicDim(d);
+        if (open && each)
           return fail("two axes of unknown size"), failure();
-        at = d;
+        each |= open;
+        if (open && !images)
+          images = top.create<memref::DimOp>(loc, end.getDest(), d);
+        for (const At &e : entries)
+          for (int64_t i = 0; i < (open ? 1 : type.getDimSize(d)); ++i) {
+            more.push_back(e);
+            more.back().push_back(open ? IMAGE : i);
+          }
+        entries = std::move(more);
       }
-      for (const At &e : entries)
-        for (int64_t i = 0; i < (ShapedType::isDynamic(n) ? 1 : n); ++i) {
-          more.push_back(e);
-          more.back().push_back(ShapedType::isDynamic(n) ? IMAGE : i);
-        }
-      entries = std::move(more);
+      if (every.value_or(each) != each)
+        return fail("outputs with and without the images"), failure();
+      every = each;
+      for (At &e : entries) {
+        for (unsigned d = 0; d < grid; ++d)
+          e.push_back(GRID - int64_t(d));
+        outputs.push_back({end.getSource(), end.getDest(), e});
+      }
+      if (!count)
+        count = top.create<memref::DimOp>(loc, flattened(end.getDest()), lead);
     }
-    if (at >= 0)
-      images = top.create<memref::DimOp>(loc, into, at);
-    // Otherwise the images are summed: their number is that of an array given.
-    for (Value arg : func.getArguments())
-      if (auto t = dyn_cast<MemRefType>(arg.getType()); t && !images)
-        for (int64_t d = 0; d < t.getRank() - int64_t(grid) && !images; ++d)
-          if (t.isDynamicDim(d))
-            images = top.create<memref::DimOp>(loc, arg, d);
-
-    for (At &e : entries)
-      for (unsigned d = 0; d < grid; ++d)
-        e.push_back(GRID - int64_t(d));
     // The numbers at `place`, from where `b` is on.
     auto here = [&](OpBuilder &b, Value i, int64_t registers) -> LogicalResult {
       place = i, lanes = registers;
       same.clear();
       outer.restoreInsertionPoint(b.saveInsertionPoint());
-      if (at >= 0) {
+      if (*every) {
         SmallVector<Number> none;
         auto body = [&](ArrayRef<Number>, SmallVector<Number> &) {
-          return all(result, into, inner);
+          return all(inner);
         };
         if (failed(overImages({}, body, none)))
           return fail("a sum over images for each image"), failure();
         return success();
       }
-      while (failed(all(result, into, outer)))
-        if (!wrong.empty() || !images || failed(makeSums()))
-          return fail("no images to sum over"), failure();
+      while (failed(all(outer)))
+        if (!wrong.empty() || failed(makeSums()))
+          return failure();
       return success();
     };
 
@@ -583,6 +617,7 @@ struct Places {
     auto loop = top.create<scf::ParallelOp>(loc, ValueRange{zero}, ValueRange{count},
                                             ValueRange{step});
     OpBuilder b(loop.getBody()->getTerminator());
+    before.setInsertionPoint(loop);
     Value from = loop.getInductionVars()[0];
     if (registers == 1) {
       if (failed(here(b, from, 1)))
@@ -602,20 +637,27 @@ struct Places {
           return failure();
       }
     }
-    ends[0].erase();
+    for (auto end : ends)
+      end.erase();
     return success();
   }
 
-  SmallVector<At> entries; // of the output, that every place has
+  /// An entry of an output, that every place has.
+  struct Output {
+    Value result, into;
+    At at;
+  };
+  SmallVector<Output> outputs;
 
-  LogicalResult all(Value result, Value into, OpBuilder &b) {
+  /// Makes all outputs, and only then writes them: they may be inputs too.
+  LogicalResult all(OpBuilder &b) {
     SmallVector<Number> made;
-    for (const At &e : entries)
-      made.push_back(number(result, e));
+    for (const Output &o : outputs)
+      made.push_back(number(o.result, o.at));
     if (!wrong.empty() || !wanted.empty())
       return failure();
-    for (auto [e, v] : llvm::zip(entries, made))
-      store(b, v, flat[into], *indices(b, e));
+    for (auto [o, v] : llvm::zip(outputs, made))
+      store(b, v, flattened(o.into), *indices(b, o.at));
     return success();
   }
 };

@@ -989,9 +989,10 @@ def main() -> None:
     for kind in kinds:
         build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
     if not args.kernels:
-        linear = both_parities(model_catalog()) + between_catalog()
+        linear = both_parities(model_catalog())
         for kind in kinds:
-            build("models", kind, linear + epg_forms(kind), out, target)
+            forms = linear + between_catalog(kind) + epg_forms(kind)
+            build("models", kind, forms, out, target)
     if args.models:
         return
     forms = both_parities(catalog())

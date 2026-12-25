@@ -1,4 +1,4 @@
-"""The passes between unknown maps and the images of one coil, as the compiler writes
+"""The passes between unknown maps and the images of some coils, as the compiler writes
 them, against those of runtime/series.h."""
 
 import ctypes
@@ -6,7 +6,7 @@ import math
 
 import pytest
 import torch
-from mrlang import _between
+from mrlang._between import KINDS, Between
 from mrlang._joint import _series_at, _series_pass
 from mrlang._runtime import series_library
 from mrlang._samples import Factors, Seen
@@ -31,26 +31,30 @@ def derivative(kind, maps, images):
     return w if kind == "complex" else w.real.to(torch.bfloat16)
 
 
+@pytest.mark.parametrize("apart", [False, True])
 @pytest.mark.parametrize("gather", [False, True])
 @pytest.mark.parametrize(
-    "kind, maps",
-    [(k, m) for k in _between.KINDS[:3] for m in (1, 3, 6)] + [("decay", 3)],
+    "kind, maps, coils",
+    [(k, *n) for k in KINDS[:3] for n in ((1, 1), (3, 7), (6, 13))]
+    + [("decay", 3, 1), ("decay", 3, 7)],
 )
-def test_same_as_by_hand(kind, maps, gather):
-    w, t, count, factor = derivative(kind, maps, 9), 2, 4, 0.7
-    s = None
+def test_same_as_by_hand(kind, maps, coils, gather, apart):
+    images, t, count, factor = 9, 2, 4, 0.7
+    w, s = derivative(kind, maps, images), None
     if not hasattr(series_library("cpu"), "mrlang_cpu_series_together"):
         pytest.skip("series_cpu from before the amplitude")
     if kind != "decay":
-        s = cplx(*GRID, seed=5) if kind == "amplitude" else cplx(count, *GRID, seed=5)
-    S, x, u = cplx(1, *GRID, seed=6), cplx(maps + 1, *GRID), cplx(count, *GRID, seed=7)
+        s = cplx(*GRID, seed=5) if kind == "amplitude" else cplx(images, *GRID, seed=5)
+    S, x = cplx(coils, *GRID, seed=6), cplx(maps + coils, *GRID)
+    u = cplx(*((count, coils) if apart else (coils, count)), *GRID, seed=7)
     ours = x.clone(), u.clone()
-    if not _between.between(s, w, t, S, gather, *ours, factor):
+    scale = factor if gather else 1.0
+    if not Between(s, w, S)(t, gather, *ours, scale, apart):
         pytest.skip("models_cpu without these kernels")
     run, _ = _series_pass(S.device)
-    at, real = _series_at(s, w, t)
-    way = gather | 4 * (kind == "amplitude")
-    sizes = maps, 1, count, math.prod(GRID)
+    at, real = _series_at(s if s is None or kind == "amplitude" else s[t:], w, t)
+    way = gather | 2 * apart | 4 * (kind == "amplitude")
+    sizes = maps, coils, count, math.prod(GRID)
     seen = Seen(S.data_ptr(), *at, factor, *sizes, real, way)
     ends = (u, x) if gather else (x, u)
     pointers = ends[0].data_ptr(), None, ends[1].data_ptr(), None

@@ -25,7 +25,7 @@ import torch
 
 from ._algebra import _Block, hstack
 from ._apply import _run
-from ._between import between
+from ._between import Between
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._precond import Voxelwise, WithinVoxels
@@ -770,6 +770,7 @@ class _FramedNormal(LinearOperator):
         self.images = step.G.oshape[1]
         if s is not None:
             self.s, self.w = (v.resolve_conj().contiguous() for v in (s, w))
+        self.between = Between(self.s, self.w, self.S)
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
         self.few, self.density = step.few, step.density
@@ -796,8 +797,12 @@ class _FramedNormal(LinearOperator):
         return self._seen(0, self.images, 1.0, False)
 
     def pass_(self, t, count, factor: float, gather: bool, x, y, apart=False) -> None:
-        """Between the unknowns and the images of all coils, ``(coils, images,
-        *spatial)`` or, ``apart``, ``(images, coils, *spatial)``."""
+        """From ``x`` to ``y``: the unknowns to the images of all coils, ``(coils,
+        images, *spatial)`` or, ``apart``, ``(images, coils, *spatial)``, or to
+        ``gather`` from these."""
+        ends = (y, x) if gather else (x, y)
+        if Between.GENERATED and self.between(t, gather, *ends, factor, apart):
+            return
         run, stream = _series_pass(self.S.device)
         seen = self._seen(t, count, factor, gather, apart)
         at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen))
@@ -861,7 +866,13 @@ class _FramedNormal(LinearOperator):
         there = types.SimpleNamespace(ishape=self.ishape, oshape=self.wide)
         back = types.SimpleNamespace(ishape=self.wide, oshape=self.ishape)
 
-        def seen(at: int, to: int, *what) -> None:
+        def seen(at: int, to: int, t, count, factor, gather, apart=False) -> None:
+            ends = (to, at) if gather else (at, to)
+            what = t, count, factor, gather, apart
+            if Between.GENERATED and self.between.add_steps(
+                program, *ends, t, count, gather, factor, apart
+            ):
+                return
             problem = self._seen(*what)
             words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
             program.call(fn, words, 2, at, to, keep=problem)
@@ -914,8 +925,6 @@ class _CoilByCoil(LinearOperator):
     #: as the memory, and most of what it reads is the same for all images; each
     #: holds one more.
     TOGETHER = {"cpu": 1, "cuda": 4}
-    #: Whether the compiler's kernels make the passes, where they are installed.
-    GENERATED = True
 
     def __init__(self, step: FrameByFrame, x, s, w, real: LinearOperator) -> None:
         G = step.G
@@ -940,7 +949,9 @@ class _CoilByCoil(LinearOperator):
     def _pass(self, t: int, s, S, gather: bool, x, u, scale=1.0) -> None:
         """Between the maps ``x`` and the images ``u`` from ``t`` on.  ``s``: their
         signals, or the amplitude of `Halves`."""
-        if self.GENERATED and between(s, self.w, t, S, gather, x, u, scale):
+        # Of a derivative held, the images from `t` on, as `s` has them.
+        w, at = (self.w, t) if s is None else (self.w[t:], 0)
+        if Between.GENERATED and Between(s, w, S)(at, gather, x, u[None], scale):
             return
         run, stream = _series_pass(S.device)
         at, real = _series_at(s, self.w, t)

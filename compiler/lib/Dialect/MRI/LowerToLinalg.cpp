@@ -521,7 +521,9 @@ Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x, bool adjoin
 }
 
 /// mri.joint, in both directions.  The unknowns are two blocks of one tensor,
-/// parameters and coil maps, read and written as slices of it.
+/// parameters and coil maps, read and written as slices of it.  Where nothing made
+/// on the way is held (SharePlaces.cpp), the images of all coils go through one image
+/// without coils, for fewer products.
 Data emitJoint(OpBuilder &b, Location loc, JointOp op, Data x, bool adjoint) {
   x = settle(b, loc, x);
   RankedTensorType target = adjoint ? op.getType().getDomain() : op.getType().getCodomain();
@@ -558,6 +560,48 @@ Data emitJoint(OpBuilder &b, Location loc, JointOp op, Data x, bool adjoint) {
     return AffineMap::get(loops, 0, at, b.getContext());
   };
   auto parallel = utils::IteratorType::parallel, reduction = utils::IteratorType::reduction;
+  const bool bare = op->getParentOfType<func::FuncOp>()->hasAttr("mri.places");
+  // An image: the sum over the last loop of products of two.
+  auto summed = [&](Value of, AffineMap at, Value by, AffineMap from, bool conjugate) {
+    SmallVector<OpFoldResult> sizes{T};
+    sizes.append(grid.begin(), grid.end());
+    SmallVector<utils::IteratorType> iterators(space + 2, parallel);
+    iterators.back() = reduction;
+    SmallVector<unsigned> lead{0};
+    Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+    return b
+        .create<linalg::GenericOp>(
+            loc, TypeRange{init.getType()}, ValueRange{of, by}, ValueRange{init},
+            ArrayRef<AffineMap>{at, from, map(space + 2, lead, 1)}, iterators,
+            [&](OpBuilder &nb, Location l, ValueRange a) {
+              Value i = nb.create<linalg::IndexOp>(l, space + 1);
+              Value term = emitProduct(nb, l, a[1], a[0], elem, conjugate);
+              nb.create<linalg::YieldOp>(
+                  l, emitSum(nb, l, firstOrSum(nb, l, i, a[2], elem), term, elem));
+            })
+        .getResult(0);
+  };
+  const unsigned last = space + 1;
+
+  if (!adjoint && bare) {
+    Value params = b.create<tensor::ExtractSliceOp>(loc, x.value, start(zero), block(P), strides);
+    Value coils = b.create<tensor::ExtractSliceOp>(loc, x.value, start(P), block(C), strides);
+    Value image = summed(params, map(space + 2, {last}, 1), jac, map(space + 2, {0, last}, 1), false);
+    SmallVector<OpFoldResult> sizes{C, T};
+    sizes.append(grid.begin(), grid.end());
+    refine(b, sizes, target);
+    Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+    const unsigned n = space + 2;
+    auto generic = b.create<linalg::GenericOp>(
+        loc, TypeRange{init.getType()}, ValueRange{image, maps, images, coils}, ValueRange{init},
+        ArrayRef<AffineMap>{map(n, {1}, 2), map(n, {0}, 2), map(n, {1}, 2), map(n, {0}, 2),
+                            map(n, {0, 1}, 2)},
+        SmallVector<utils::IteratorType>(n, parallel), [&](OpBuilder &nb, Location l, ValueRange a) {
+          nb.create<linalg::YieldOp>(l, emitSum(nb, l, emitProduct(nb, l, a[1], a[0], elem, false),
+                                                emitProduct(nb, l, a[2], a[3], elem, false), elem));
+        });
+    return Data(generic.getResult(0), sizes);
+  }
 
   if (!adjoint) {
     Value params = b.create<tensor::ExtractSliceOp>(loc, x.value, start(zero), block(P), strides);
@@ -595,7 +639,26 @@ Data emitJoint(OpBuilder &b, Location loc, JointOp op, Data x, bool adjoint) {
   iterators[0] = sequentialAxis();
   iterators[t] = iterators[c] = reduction;
   Value init = b.create<tensor::EmptyOp>(loc, block(P), elem);
-  Value params =
+  Value params;
+  if (bare) { // loops: parameter, grid, image
+    Value image =
+        summed(x.value, map(space + 2, {last, 0}, 1), maps, map(space + 2, {last}, 1), true);
+    SmallVector<utils::IteratorType> kinds(space + 2, parallel);
+    kinds.back() = reduction;
+    params = b.create<linalg::GenericOp>(
+                  loc, TypeRange{init.getType()}, ValueRange{image, jac}, ValueRange{init},
+                  ArrayRef<AffineMap>{map(last + 1, {last}, 1), map(last + 1, {last, 0}, 1),
+                                      map(last + 1, {0}, 1)},
+                  kinds,
+                  [&](OpBuilder &nb, Location l, ValueRange a) {
+                    Value i = nb.create<linalg::IndexOp>(l, last);
+                    Value term = emitProduct(nb, l, a[1], a[0], elem, true);
+                    nb.create<linalg::YieldOp>(
+                        l, emitSum(nb, l, firstOrSum(nb, l, i, a[2], elem), term, elem));
+                  })
+                 .getResult(0);
+  } else
+    params =
       b.create<linalg::GenericOp>(
            loc, TypeRange{init.getType()}, ValueRange{x.value, jac, maps}, ValueRange{init},
            ArrayRef<AffineMap>{map(space + 3, {c, t}, 1), map(space + 3, {t, 0}, 1),
