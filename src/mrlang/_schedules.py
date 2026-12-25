@@ -27,13 +27,10 @@ class Schedule:
     held: int  # bytes on the card for one coil
     splits: int = 0  # axes taken by parity: 2^splits units
     slots: int = 0  # units on the card at a time; 0: the whole function is
-    parts: int = 0  # of the first axis instead, more than two: as many units
 
     @property
     def label(self) -> str:
         name = f"{self.name}/{2**self.splits}" if self.splits else self.name
-        if self.parts:
-            name = f"{self.name}/z{self.parts}"
         return f"{name}, one slot" if self.slots == 1 else name
 
 
@@ -59,8 +56,7 @@ def found(
     storage: int = 4,
     real: bool = True,
     has=("sets", "grid", "lines"),
-    fast=lambda splits, parts=0: False,
-    parts: tuple[int, ...] = (),
+    fast=lambda splits: False,
     slots: tuple[int, ...] = (2, 1),
     octet_grid=None,
     on_host_from: int = 16 << 20,
@@ -68,11 +64,9 @@ def found(
 ) -> list[Schedule]:
     """The schedules in ``has`` with their time and memory on a machine ``m``.
 
-    ``long``: the lengths the axes are zero-filled to.  ``fast(splits, parts)``:
-    whether the kernels with the vendor's transform inside take that form.
-    ``parts``: the numbers of units more than two that the frequencies along the
-    first axis may be dealt out to, in turn.  ``slots``: of how many units of a
-    function in host memory the card may hold at a time."""
+    ``long``: the lengths the axes are zero-filled to.  ``fast(splits)``: whether
+    the kernels with the vendor's transform inside take that form.  ``slots``: of
+    how many units of a function in host memory the card may hold at a time."""
     d = len(spatial)
     lines = "lines" in has
     made = extension().schedules(
@@ -86,7 +80,6 @@ def found(
         real,
         sum(_WAYS[name] for name in {*has}),
         tuple(int(fast(k)) for k in range(d + 1)) if lines else (),
-        tuple((k, fast(1, k)) for k in parts) if lines else (),
         tuple(slots),
         tuple(octet_grid or ()),
         on_host_from,

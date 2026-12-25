@@ -52,7 +52,6 @@ struct Schedule {
   int64_t held = 0;   // bytes on the card for one coil
   int splits = 0;     // axes taken by parity: 2^splits units
   int slots = 0;      // units on the card at a time; 0: the whole function is
-  int parts = 0;      // of the first axis instead, more than two: as many units
 };
 
 /// What is convolved, and what there is to do it with.
@@ -65,13 +64,6 @@ struct Case {
   int has = SETS | GRID | LINES;
   std::vector<int> fast;    // by the number of axes taken by parity: whether kernels
                             // with the vendor's transform inside take that form
-  std::vector<std::pair<int, bool>> parts; // numbers of units more than two that the
-                            // frequencies along the first axis may be dealt out to, in
-                            // turn, and whether those kernels take that form.  A unit
-                            // is a grid shorter than the image there, which the image
-                            // wraps around, and what it holds shares the passes along
-                            // the other two axes.  Four units by the parity of two
-                            // axes transform twice along the first instead.
   std::vector<int> slots{2, 1}; // units of a function in host memory that the card may
                                 // hold at a time
   Shape octet;              // the grid of that kernel, or none
@@ -242,13 +234,6 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
         streamed({LINES, 0, 0, splits}, each, unit, int64_t(1) << splits, volumes(shape));
       else
         out.push_back({LINES, each, unit + volumes(shape)});
-    }
-    for (const auto &[parts, fast] : c.parts) {
-      Shape shape = c.longer;
-      shape[0] = 2 * n[0] / parts;
-      const int64_t unit = c.storage * triangle * entries(shape);
-      const double each = lines(shape, true, fast ? quick : m, c.storage);
-      streamed({LINES, 0, 0, 1, 0, parts}, each, unit, parts, volumes(shape));
     }
   }
   return out;

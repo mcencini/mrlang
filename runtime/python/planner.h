@@ -325,16 +325,15 @@ namespace schedules = mrlang::schedules;
 PyObject *schedules_found(card::Machine m, int64_t coils, int64_t rank,
                           mrlang::cost::Shape spatial, mrlang::cost::Shape longer,
                           std::vector<bool> whole, int64_t storage, bool real, int has,
-                          std::vector<int> fast, std::vector<std::pair<int, bool>> parts,
-                          std::vector<int> slots, mrlang::cost::Shape octet,
-                          int64_t on_host_from, int64_t together) {
+                          std::vector<int> fast, std::vector<int> slots,
+                          mrlang::cost::Shape octet, int64_t on_host_from, int64_t together) {
   if (PyErr_Occurred())
     return nullptr;
   const auto all = schedules::found({coils, rank, spatial, longer, whole, storage, real, has, fast,
-                                     parts, slots, octet, on_host_from, together},
+                                     slots, octet, on_host_from, together},
                                     m);
   return mapped(all, [](const schedules::Schedule &s) {
-           return tuple(int(s.way), s.seconds, s.held, s.splits, s.slots, s.parts);
+           return tuple(int(s.way), s.seconds, s.held, s.splits, s.slots);
          }).release();
 }
 
