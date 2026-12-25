@@ -188,7 +188,17 @@ def test_a_form_without_any_kernel_is_an_error_that_says_what_to_do(monkeypatch)
     monkeypatch.delenv("MRLANG_JIT", raising=False)
     w = torch.zeros((2,) * 6, dtype=torch.complex64)
     with pytest.raises(mr.MissingKernel, match="tools/build_kernels.py"):
-        mr.Diagonal(w)(w)
+        mr.Diagonal(w, storage=torch.bfloat16)(w)
+
+
+def test_a_diagonal_over_many_axes_runs_with_those_in_front_as_one():
+    g = torch.Generator().manual_seed(2)
+    for shape in ((2, 3, 4, 5, 6, 7), (3, 4, 5, 6, 7), (5, 6, 7), (3, 1, 1, 1, 1)):
+        w = torch.randn(shape, dtype=torch.complex64, generator=g)
+        x = torch.randn((2, 3, 4, 5, 6, 7), dtype=torch.complex64, generator=g)
+        D = mr.Diagonal(w, x.shape)
+        assert rel(D(x), w * x) < 2e-6
+        assert rel(D.H(x), w.conj() * x) < 2e-6
 
 
 def test_jit_is_an_explicit_opt_in(monkeypatch, tmp_path):

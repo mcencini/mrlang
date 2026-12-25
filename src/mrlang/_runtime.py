@@ -746,8 +746,10 @@ def cpu_lines():
 def has_kernel(op, device) -> tuple[bool, bool]:
     """Whether the plain and the generated line kernel of ``op`` as a whole
     are installed."""
+    from ._algebra import _unscaled
     from ._linop import form
 
+    _, op = _unscaled(op)  # a step of its own
     text = form(op, device=device)[0]
     kernel(text, op._even(), device.type)  # opens the libraries
     name = symbol(text, op._even())

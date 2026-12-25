@@ -349,19 +349,32 @@ class Items:
         pattern, or the matrices) is copied in when an item's turn comes."""
         from . import _places
 
-        one = self.at(0)
-        if self.size > 1 or _layout._flat(one) is None:
+        if self.size > 1:
             return None
-        one = _product(one._factors())  # not the one that others may use
-        flat = one.__dict__["_apart"] = copy.copy(_layout._flat(one))
+        # Along an axis that every item is alike along: a frame without samples is
+        # alike along all, and the first frame's need not be the next one's.
+        for axis in (2, 1, 0):
+            flat = _layout._flat(self.at(0), (axis,))
+            rest = range(1, self.count)
+            if flat and all(_layout._flat(self.at(i), (axis,)) for i in rest):
+                break
+        else:
+            return None
+        self._axis = axis
+        one = _product(self.at(0)._factors())  # not the one that others may use
+        flat = one.__dict__["_apart"] = copy.copy(flat)
         flat.between = flat.between.clone()
         times = self.applications * self.count
         given = self.like, self.device, times, self.held, self.terms
-        return _places.plan(one, self.priors, *given, items=False)
+        few = _places.plan(one, self.priors, *given, items=False)
+        if few is not None:
+            own = (_layout._flat(self.at(i), (axis,)).between for i in rest)
+            few.normal._refilled = not all(torch.equal(w, flat.between) for w in own)
+        return few
 
     def turn(self, first: int) -> None:
         """``places`` for the item ``first``."""
-        between = _layout._flat(self.at(first)).between
+        between = _layout._flat(self.at(first), (self._axis,)).between
         self.places.between.copy_(between)
 
     def at(self, first: int) -> LinearOperator:
