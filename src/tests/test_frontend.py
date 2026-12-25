@@ -3058,7 +3058,8 @@ def test_a_packed_matrix_kept_at_some_places(kind):
     x = torch.randn(shape, dtype=torch.complex64)
     F = mr.FFT(shape, axes=(1, 2))
     N = F.H @ K @ F  # as the normal of samples on the grid has it
-    assert torch.equal(N(x), (F.H @ whole @ F)(x)) and K.H is K
+    # Not to the last bit: a processor takes the whole matrix neighbours at a time.
+    assert rel(N(x), (F.H @ whole @ F)(x)) < 1e-6 and K.H is K
     assert "1 fused kernel" in N.plan()
     if kind != "bfloat16":  # alone, the catalog has it in single precision
         assert torch.equal(K(x), whole(x))
