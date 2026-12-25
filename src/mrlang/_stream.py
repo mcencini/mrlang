@@ -827,7 +827,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
 
             freed += _runtime.release_scratch(device)
         if freed:
-            free = free_memory(device)
+            free, own = free_memory(device), _own(device)
             budget = _allowed(free, own, s)
             slab, slabs, streams, working, wanted, why = planned()
     c = Choice(

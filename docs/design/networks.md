@@ -346,6 +346,9 @@ at 256^3, rank 4):
 - `u` itself, which a step of conjugate gradients only adds to, waits on the host where
   the card is short of memory (`_stream.apart`, as in the solvers).
 
+A fourth is gone from the forward pass: the minimizer in C++ adds the energy's gradient
+to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
+
 ## Training an unrolled network in a given memory
 
 `mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
@@ -623,6 +626,18 @@ and the gradient's sum waits in host memory, so it fits (last row).  A gradient 
 takes 8.7 s against 4.7 s forward, because its linear solve starts from zero and has to
 converge.  `mr.Circulant` does not shorten that solve (this case at 48^3 on the CPU, `rho`
 0.5, largest eigenvalue 44: 1.3e-3 off after 25 steps without it, 1.9e-3 with it).
+
+The other two networks on the same card, Cartesian, 256^3 with 8 GB, one run each. The memory is our peak beside what blocks the card:
+
+| 8 GB | a111cdd, s | MiB | b5dd381, s | MiB |
+|---|---|---|---|---|
+| unrolled, WCRR | 89.9 | 7752 | 59.8 | 7266 |
+| unrolled, DRUNet | out of memory | | 222.3 | 7266 |
+| deep equilibrium, WCRR | out of memory | | 67.9 | 7710 |
+
+DRUNet spends 178 s of its 222 in the denoiser's gradient, 29 ms a patch against 4.2 ms
+forward: one patch goes at a time there. Several go together since e0089a8, not timed on
+the card yet.
 
 On the CPU, what a network frees stays with the C library, which cannot return a piece
 while others above it are in use, and large arrays never come from there: 0.8 GB after
