@@ -15,7 +15,7 @@ from collections.abc import Sequence
 import torch
 
 from ._autograd import constant, recorded
-from ._linop import Coils, Later, LinearOperator, Multiply
+from ._linop import Coils, Later, LinearOperator, Multiply, _tensor_type
 
 
 def _resize_centre(x: torch.Tensor, dim: int, size: int) -> torch.Tensor:
@@ -334,6 +334,33 @@ class _Slab(Coils):
         kernels_to_maps(
             self._kernels, self._spatial, self._hold[0], self._oversampling, self._scale
         )
+
+
+class Made(LinearOperator):
+    """:class:`CoilKernels` of a volume for a kernel that makes the maps itself,
+    where it uses them, from the k-space kernels and a matrix along each axis
+    (``mri.expand``, runtime/cuda/lines/made.cuh).  ``scale`` is not in it."""
+
+    def __init__(self, C: CoilKernels) -> None:
+        self.ishape, self.oshape = C.ishape, C.oshape
+        self.kernels = C.kernels
+        # Views, so that axes of one length do not share an argument, which would be
+        # a kernel of its own.
+        given = self.kernels.dtype, self.kernels.device, C.oversampling
+        self.by = [
+            _synthesis(m, n, *given).view(n, m)
+            for m, n in zip(self.kernels.shape[1:], C.spatial, strict=True)
+        ]
+
+    def _emit(self, e) -> str:
+        core, maps = _tensor_type(4, torch.complex64), _tensor_type(4, torch.complex64)
+        matrix = _tensor_type(2, torch.complex64)
+        by = [e.weight(m, matrix) for m in self.by]
+        w = e.emit(
+            f"mri.expand {e.weight(self.kernels, core)} by {', '.join(by)} : "
+            f"{core}, {', '.join([matrix] * len(by))} -> {maps}"
+        )
+        return e.emit(f"mri.multiply {w} : {maps} as {self.type}")
 
 
 class OneByOne:

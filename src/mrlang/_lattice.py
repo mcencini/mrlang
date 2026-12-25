@@ -472,6 +472,7 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
                 _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
                 or _shortened(op, device)
+                or _layout.columns(op, device)
             )
             some = _on_lines(made or op)
             if some is not None and made is not None:

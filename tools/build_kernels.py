@@ -697,7 +697,24 @@ def catalog() -> list[mr.LinearOperator]:
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
     ops.append(_turned((2, 2, 2)))
+    ops += [_columned((2, 2, 2), storage) for storage in (None, torch.bfloat16)]
+    ops += [_columned((2, 2, 2), kernels=True, scaled=s) for s in (False, True)]
     return ops
+
+
+def _columned(shape, storage=None, kernels=False, scaled=False) -> mr.LinearOperator:
+    """A normal operator whose pattern is alike along the readout, without its
+    transform there (runtime/cuda/lines/columns.cuh)."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._layout import _Lines
+
+    C = mr.Coils(c(2, *shape), shape, storage=storage)
+    if kernels:
+        C = Made(CoilKernels(c(2, *shape), shape))
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    N = C.H @ F.H @ _Lines(r(*shape[:2], 1), C.oshape) @ F @ C
+    S = mr.Diagonal(r(*shape))
+    return S @ N @ S if scaled else N
 
 
 def _turned(shape) -> mr.LinearOperator:
