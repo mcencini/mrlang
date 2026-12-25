@@ -25,6 +25,7 @@ import torch
 
 from . import _coils, _layout, _native, _rewrite, _stream
 from ._algebra import _Block, scaled
+from ._call import extension
 from ._linop import (
     FFT,
     Coils,
@@ -417,23 +418,14 @@ def plan(
         return None
     if any(a in found.axes for g in terms for a in g.axes):
         return None
-    asked, device = _places._asked(), _stream._device(device)
-    small = vectors * b.numel() * b.element_size() < _places.SMALL
-    if device.type == "cpu" and small and not (asked or 0) > 1:
+    device = _stream._device(device)
+    size = extension().items_at_once(
+        *(device.type == "cuda", found.count, math.prod(found.inner)),
+        *(found.whole, found.beside, float(vectors), torch.get_num_threads()),
+        _places._many(_places._asked()),
+    )
+    if not size:
         return None
-    size = 1
-    if found.whole:
-        # Small planes fill a kernel, or a processor's threads, together.
-        each = math.prod(found.inner)
-        full = _places.FULL if device.type == "cuda" else torch.get_num_threads() << 18
-        size = asked if (asked or 0) > 1 else -(-full // each)
-        if not found.beside:  # coefficients lie in front of the items
-            if size > 1 and not asked:
-                return None
-            size = 1
-        size = -(-found.count // -(-found.count // max(1, min(size, found.count))))
-        if size >= found.count:
-            return None
     if size > 1:
         priors = [_beside(p) for p in priors]
     ahead = 0 if size == 1 else 1

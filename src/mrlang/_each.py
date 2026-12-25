@@ -10,6 +10,7 @@ C++ do not take, and for data that is not on the solver's device.
 from __future__ import annotations
 
 import ctypes
+import functools
 from collections.abc import Callable
 
 import torch
@@ -56,6 +57,36 @@ def _fits(parts, solver: str) -> bool:
     return parts.device.type == "cuda" and solver != "admm"
 
 
+def largest(parts, iters: int, noise: Callable) -> float | None:
+    """The largest eigenvalue over the parts (``_solvers.max_eig``), each from
+    ``noise(like)``; None where only Python can."""
+    if parts.b.device != parts.device or _native.library(parts.b) is None:
+        return None
+    items = isinstance(parts, _items.Items)
+    if items and parts.places is not None:
+        found = []
+        for first in parts.starts():
+            parts.turn(first)
+            found.append(largest(parts.places, iters, noise))
+        return max(found)
+    if len(parts.flat.order) > 4 or not _fits(parts, "fista"):
+        return None
+    normal = _Turning(parts) if items else parts.normal
+
+    def launch(pool: _native.Pool, system, r: torch.Tensor, iters: int) -> float:
+        turn = None
+        if items:
+            turn = functools.partial(normal.turns.turn, system)
+        c = _native.Each(_native.parts_of(parts, pool, turn), ctypes.addressof(system))
+        c.kind, c.iters, c.b = _native.EACH_LARGEST, iters, r.data_ptr()
+        _native._run("each", pool, c)
+        return c.tol
+
+    with _stream.reserve(parts.like, 5), torch.no_grad():
+        r = noise(parts.like).contiguous()
+        return _native.lanczos(normal, r, iters, launch)
+
+
 def solve(
     parts, solver: str, run: Callable, b: torch.Tensor, x0, tol: float = 0.0
 ) -> torch.Tensor | None:
@@ -78,10 +109,7 @@ def solve(
     def launch(name: str, pool: _native.Pool, struct, *args):
         turn = None
         if isinstance(normal, _Turning):
-            turns, at = normal.turns, _target(name, struct)
-
-            def turn(first: int) -> None:
-                turns.turn(at, first)
+            turn = functools.partial(normal.turns.turn, _target(name, struct))
 
         c = _native.Each(_native.parts_of(few, pool, turn), ctypes.addressof(struct))
         c.kind, c.started = _KINDS[name], int(x0 is not None)
