@@ -189,6 +189,33 @@ factor's transform in a thread's local memory (`Odd` has them in registers); one
 map at a time, so that every thread waited for each; and blocks whose threads did not share
 the rows they had read.
 
+## Inside a whole reconstruction
+
+`src/tests/bench_motion_solves.py`, seconds and memory added at the peak, four cores, 12
+coils, 16 x 216 x 248 (an image is 6.5 MiB), three fifths of the lines at random, 4 iterations
+(ADMM: of 5 conjugate-gradient steps). "At rest" is the same `ShotSense` without motion:
+
+| | at rest | known poses | poses learned too |
+|---|---|---|---|
+| conjugate gradients | 0.75 s, 34 MiB | 0.97 s, 36 MiB | |
+| FISTA, l1 | 0.68 s, 28 MiB | 0.85 s, 30 MiB | |
+| FISTA, wavelets | 0.70 s, 30 MiB | 0.81 s, 31 MiB | |
+| FISTA, low rank | 0.70 s, 28 MiB | 0.92 s, 28 MiB | |
+| ADMM, total variation | 3.19 s, 54 MiB | 4.29 s, 55 MiB | |
+| ADMM, low rank | 2.06 s, 47 MiB | 3.16 s, 48 MiB | |
+| unrolled proximal gradient and its gradient | 1.10 s, 79 MiB | 1.62 s, 88 MiB | 3.24 s, 131 MiB |
+| unrolled ADMM, total variation | 6.92 s, 224 MiB | 8.79 s, 188 MiB | 14.34 s, 344 MiB |
+| unrolled ADMM, a small network | 9.83 s, 205 MiB | 10.67 s, 212 MiB | 13.82 s, 234 MiB |
+
+Motion costs its passes in every normal operator and next to no memory. What it does take
+away: with poses, no axis is alike for all lines, so that a solve cannot be taken apart into
+places along the readout as in `_places.py`.
+
+The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M T` with only
+`T` posed, so `Re <dN x, g> = Re <dT x, M T g> + Re <dT g, M T x>`, each with two volumes.
+Before, a normal operator with poses to learn went through all lines and kept them for the
+gradient: 8 steps of proximal gradient with 8 coils took 7.1 s and 739 MiB, now 5.5 s and 144.
+
 ## Not done
 
 - Poses from navigators.

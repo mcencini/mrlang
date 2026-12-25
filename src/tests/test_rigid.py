@@ -258,21 +258,24 @@ def test_simultaneous_slices(device):
     assert len(A.N.shots[0]["group"]) == nz // 2 + 1
 
 
-@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
 @pytest.mark.parametrize("coil_frame", ["scanner", "object"])
-def test_derivatives_by_the_poses_of_shots(coil_frame, adjoint, device):
+def test_derivatives_by_the_poses_of_shots(coil_frame, way, device):
     E = mr.ShotSense(smooth_maps(device), masks(), VOXEL, coil_frame=coil_frame)
     turns, d = poses()
     x = smooth().to(device)
-    if adjoint:
+
+    def turned(A):
+        return {"forward": A, "adjoint": A.H, "normal": A.N}[way]
+
+    if way == "adjoint":
         x = E.posed()(x)
     dw = 0.1 * torch.randn(SHOTS, 3, dtype=torch.float64)
     de = torch.randn(SHOTS, 3, dtype=torch.float64)
     dx = 0.1 * cplx(*x.shape, seed=6).to(device)
 
     def seen(x, w, d):
-        A = E.posed(turns @ _turning(w), d)
-        return (A.H if adjoint else A)(x)
+        return turned(E.posed(turns @ _turning(w), d))(x)
 
     at = x, torch.zeros(SHOTS, 3, dtype=torch.float64), d
     leaves = [t.clone().requires_grad_() for t in at]
@@ -299,7 +302,7 @@ def test_derivatives_by_the_poses_of_shots(coil_frame, adjoint, device):
 
     def sheared(s):
         A = E._from_lines() @ E._still._posed(shears + s * rates, None)
-        return (A.H if adjoint else A)(x + s * dx)
+        return turned(A)(x + s * dx)
 
     numeric = (sheared(h) - sheared(-h)) / (2 * h)
     assert rel(_jvp(seen, at, (dx, dw, de)), numeric) < 1e-3
@@ -341,10 +344,37 @@ def test_priors_go_with_poses(device):
     A = mr.ShotSense(S, masks("lattice"), VOXEL).posed(*poses())
     x = smooth().to(device)
     b = A.H(A(x))
-    prior = mr.priors.TotalVariation(SHAPE, 1e-4)
+    prior = mr.priors.TotalVariation((0, 1, 2), 1e-4)
     out = mr.admm(A.N, b, [prior], iters=5)
     N = mr.TorchOp(lambda v: A.H(A(v)), SHAPE, SHAPE)
     assert rel(out, mr.admm(N, b, [prior], iters=5)) < 1e-4
+
+
+@pytest.mark.parametrize(
+    "solve",
+    [
+        lambda N, b: mr.Unrolled(mr.ISTBlock(mr.priors.L1(1e-3), step=0.5), 3)(N, b),
+        lambda N, b: mr.cg(N, b, lam=0.1, iters=40),
+        lambda N, b: mr.fista(N, b, mr.priors.L1(1e-3), step=0.5, iters=10),
+    ],
+    ids=["unrolled", "cg", "fista"],
+)
+def test_solves_learn_the_poses(solve, device):
+    """Image and gradients of a solve, by the normal operator that holds no
+    lines, against lines there and back in PyTorch's graph."""
+    E = mr.ShotSense(smooth_maps(device), masks(), VOXEL)
+    turns, shifts = poses()
+    b = E.posed(turns, shifts).H(E.posed(turns, shifts)(smooth().to(device)))
+    got = []
+    for lines in (False, True):
+        at = [t.clone().requires_grad_() for t in (turns, shifts)]
+        A = E.posed(*at)
+        N = (lambda v, A=A: A.H(A(v))) if lines else A.N
+        x = solve(N, b)
+        got.append((x.detach(), *torch.autograd.grad(x.abs().square().sum(), at)))
+    assert float(got[0][1].norm()) > 0 < float(got[0][2].norm())
+    for one, other in zip(*got, strict=True):
+        assert rel(one, other) < 1e-4
 
 
 def test_what_does_not_fit_is_refused(device):

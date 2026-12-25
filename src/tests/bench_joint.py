@@ -14,6 +14,8 @@ regular lattice of the scan leaves the poses open (docs/design/motion.md).
 """
 
 import argparse
+import ctypes
+import gc
 import json
 import subprocess
 import sys
@@ -25,6 +27,8 @@ from bench_motion import SHAPE, VOXEL, measured, memory, poses, scene, shots
 
 def once(f, device):
     """Time and added peak memory of one run."""
+    from mrlang import _runtime
+
     cuda = device == "cuda"
     if cuda:
         torch.cuda.synchronize()
@@ -32,6 +36,10 @@ def once(f, device):
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated() / 2**20
     else:
+        # What earlier runs left to the next one counts for this one.
+        gc.collect()
+        _runtime.release_scratch()
+        ctypes.CDLL(None).malloc_trim(0)
         with open("/proc/self/clear_refs", "w") as clear:
             clear.write("5")
         base = memory("VmRSS")

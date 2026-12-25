@@ -673,7 +673,7 @@ class _ShotLines(LinearOperator):
             return self._squared()
         new = object.__new__(type(self))
         new.__dict__.update(
-            {k: v for k, v in self.__dict__.items() if k not in (*_DERIVED, "_live")}
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
         )
         new.normal, new.oshape = True, self.ishape
         return new
@@ -834,18 +834,41 @@ class _ShotLines(LinearOperator):
                 found[s] = torch.tensor(got)
         return found
 
+    def _normal_by_poses(self, x, g, out) -> torch.Tensor:
+        """``Re <dN x, g>`` by the numbers of every pass; ``N g`` is added to
+        ``out``.  A shot is ``T^H M T`` with only ``T`` posed, so that this is
+        ``Re <dT x, M T g> + Re <dT g, M T x>``: two volumes and no lines."""
+        found = torch.zeros(len(self.shots), 5, 3, dtype=torch.float64)
+        moved, back = self._volume(x), self._volume(x)
+        for s, t in enumerate(self.shots):
+            if t["row"].numel():
+                for one, other, into in ((x, g, out), (g, x, None)):
+                    self._pass(s, FORWARD, [back], load=[other])
+                    self._through(s, NORMAL, back)
+                    self._pass(s, FORWARD, [moved], load=[one])
+                    more = {} if into is None else {"add": [None, into]}
+                    got = self._pass(s, GRADIENT, [moved, back], **more)
+                    found[s] += torch.tensor(got)
+        return found
+
     def _along_poses(self, x, dx, rates) -> torch.Tensor:
-        """``A dx + dA x``, or for the adjoint ``A^H dx + dA^H x``."""
+        """``A dx + dA x``, or for the adjoint ``A^H dx + dA^H x``, or for the
+        normal ``N dx + dN x``."""
         out = torch.zeros(self.oshape, dtype=torch.complex64, device=x.device)
         a, b = self._volume(x), self._volume(x)
         for s, t in enumerate(self.shots):
             if not t["row"].numel():
                 continue
-            if self.adjoint:
-                self._through(s, SPREAD, a, self._mine(s, x))
+            if self.adjoint or self.normal:
                 b.zero_()
-                if dx is not None:
-                    self._through(s, SPREAD, b, self._mine(s, dx))
+                if self.normal:
+                    self._pass(s, TANGENT, [a, b], load=[x, dx], rates=rates[s])
+                    self._through(s, NORMAL, a)
+                    self._through(s, NORMAL, b)
+                else:
+                    self._through(s, SPREAD, a, self._mine(s, x))
+                    if dx is not None:
+                        self._through(s, SPREAD, b, self._mine(s, dx))
                 turned = _backwards(self._passes[s]), _backwards(rates[s])
                 self._pass(s, TANGENT, [a, b], passes=turned[0], rates=turned[1])
                 self._pass(s, ADJOINT, [b], passes=[[0.0] * 3] * 5, add=[out])
@@ -912,6 +935,10 @@ class _Posed(torch.autograd.Function):
             return None, None, None
         op, (x,) = ctx.op, ctx.saved_tensors
         x, g = (t.resolve_conj().contiguous() for t in (x, g))
+        if op.normal:
+            out = torch.zeros(op.ishape, dtype=torch.complex64, device=x.device)
+            found = op._normal_by_poses(x, g, out)
+            return out, found.to(ctx.device), None
         # Of y = A^H v: Re <dA^H v, g> = Re <dA g, v>, and the gradient of v is A g.
         if op.adjoint:
             out = op._turned()._apply_native(g)
@@ -1196,7 +1223,14 @@ class ShotSense:
 
     def _to_samples(self, A: LinearOperator) -> LinearOperator:
         """What ends with the shots' lines, up to the samples."""
-        return A if self.traj is not None else self._from_lines() @ A
+        if self.traj is not None:
+            return A
+        whole = self._from_lines() @ A
+        # The steps after the lines are unitary.  Said here, because a product with
+        # poses to differentiate would go back to them for its normal operator, and
+        # hold all lines.
+        whole._make_normal = A._normal
+        return whole
 
     def _from_lines(self) -> LinearOperator:
         """Lines still positions along ``x`` to the samples."""
