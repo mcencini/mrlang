@@ -284,7 +284,7 @@ def main() -> None:
         with showing(held):
             step()
         took, solves = time.perf_counter() - start, _native.solves(b)
-    rows, stages.rows = stages.rows, {}
+    stage_rows, stages.rows = stages.rows, {}
     meter.stop()
     if "profile" in given:
         stages.inside = True  # no more stops between stages
@@ -298,7 +298,7 @@ def main() -> None:
     print("passes of the denoiser:", *(pace.now for pace in paces(prior)))
     print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
     print("|---|---|---|---|---|")
-    for stage, rows in rows.items():
+    for stage, rows in stage_rows.items():
         held, high = (max(r[k] for r in rows) - ready for k in (1, 2))
         print(f"| {stage} | {len(rows)} | {sum(r[0] for r in rows):.2f} | {held:.0f} ({held / image:.1f}) | {high:.0f} ({high / image:.1f}) |")  # fmt: skip # noqa: E501
 
