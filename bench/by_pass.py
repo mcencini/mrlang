@@ -103,13 +103,12 @@ if a.sweep:
         for strided, inner in ((4, 1), (8, 2), (16, 4), (16, 8)):
             _runtime.tune_lines(threads=threads, strided=strided, inner=inner)
             out, busy, span = kernels(3)
-            passes = [
-                statistics.median(sum(o[2][k] for o in out[i::5]) for k in range(3))
-                / 1e3
-                for i in range(5)
-            ]
+            passes = collections.OrderedDict()
+            for name, args, us in out:
+                kind = (name, str(args.get("grid"))) if "strided" in name else name
+                passes[kind] = passes.get(kind, 0.0) + statistics.median(us) / 1e3
+            took = " ".join(f"{t:6.2f}" for t in passes.values())
             print(
-                f"  threads {threads} lines {strided:2d} rows {inner}: {busy / 1e3:7.2f} ms  "
-                + " ".join(f"{t:6.2f}" for t in passes),
+                f"  threads {threads} lines {strided:2d} rows {inner}: {busy / 1e3:7.2f} ms  {took}",
                 flush=True,
             )
