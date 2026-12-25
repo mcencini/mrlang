@@ -724,7 +724,6 @@ struct CardMatrix {
   bool adjoint, complexWeights, varies;
   Value w, out, sums, terms;
   int64_t kept, sharing, along; // see the pass's options
-  int64_t deep, ahead;          // the same for `tiled`
 
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(n); }
 
@@ -873,13 +872,13 @@ struct CardMatrix {
   }
 
   /// Along the last axis, for a matrix larger than a processor's own cache: a block of 256
-  /// threads, `down` by `across`, makes 64 sums of 64 lines, `rows` of `kept` a thread.  It copies the
-  /// data and the entries of some terms into shared memory, all with the factors, and
+  /// threads, `down` by `across`, makes 16 `rows` sums of 64 lines, `rows` of `kept` a
+  /// thread.  It copies the data and the entries of some terms into shared memory, and
   /// multiplies there, as Goto's matrix product does with a processor's caches.  Read as
   /// they are needed, each term has the threads wait for the card's memory once; here
   /// they wait once for 32 terms.
-  void tiled() {
-    const int64_t rows = deep, across = 16, down = BLOCK / across;
+  void tiled(int64_t rows) {
+    const int64_t across = 16, down = BLOCK / across;
     const int64_t parts = complexWeights ? 2 : 1;
     const int64_t some = 32, lines = kept * across;
     // Neighbouring terms lie a pair, and an entry, further than a power of two, so that
@@ -909,8 +908,8 @@ struct CardMatrix {
     for (int64_t d = 0; d < axis - 1; ++d)
       blocks = b.create<arith::MulIOp>(blocks, to[d]);
     auto launch = b.create<gpu::LaunchOp>(
-        blocks, tiles(b, sums, down * rows), one, index(across), index(down), one, Value(), Type(),
-        ValueRange(), TypeRange{shared(some * next, pair), shared(some * nextEntry, wide)});
+        blocks, tiles(b, sums, down * rows), one, index(across), index(down), one, Value(),
+        Type(), ValueRange(), TypeRange{shared(some * next, pair), shared(some * nextEntry, wide)});
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPointToStart(&launch.getBody().front());
     Value data = launch.getWorkgroupAttributions()[0];
@@ -929,25 +928,19 @@ struct CardMatrix {
     Value thread = add(mul(ofSums, across), ofLines);
     Value nothing = b.create<arith::ConstantOp>(b.getFloatAttr(real, 0.0));
 
-    // Steps of `ahead` elements a thread, whose reads are under way together: `made` gives
-    // an element and where it goes.  Written out whole, the loop would take twice the
-    // registers of the sums, so its count comes from the launch, not as a constant.
+    // `made` gives an element and where it goes.  Written out whole, the loop would take
+    // twice the registers of the sums, so its count comes from the launch, not as a
+    // constant.  Two or four elements read at once were slower on an A40.
     using Element = std::pair<Value, Value>;
     auto each = [&](int64_t n, Value to, function_ref<Element(Value)> made) {
-      const int64_t together = std::min(ahead, n);
       Value steps = b.create<gpu::BlockDimOp>(gpu::Dimension::x);
-      if (n / together < across)
-        steps = b.create<arith::ShRUIOp>(steps,
-                                         index(llvm::Log2_64(across / (n / together))));
+      if (n < across)
+        steps = b.create<arith::ShRUIOp>(steps, index(llvm::Log2_64(across / n)));
       auto loop = b.create<scf::ForOp>(zero, steps, one);
       OpBuilder::InsertionGuard guard(b);
       b.setInsertionPointToStart(loop.getBody());
-      Value first = add(mul(loop.getInductionVar(), BLOCK * together), thread);
-      SmallVector<Element> some;
-      for (int64_t i = 0; i < together; ++i)
-        some.push_back(made(add(first, index(i * BLOCK))));
-      for (auto [v, at] : some)
-        b.create<memref::StoreOp>(v, to, ValueRange{at});
+      auto [v, at] = made(add(mul(loop.getInductionVar(), BLOCK), thread));
+      b.create<memref::StoreOp>(v, to, ValueRange{at});
     };
     // Beyond the end the last place is read again, and zeros taken: no branch, which
     // would wait for the element.
@@ -1184,20 +1177,21 @@ struct LowerMatrixPass
                         llvm::cl::desc("Sums a card's thread keeps of each of its "
                                        "lines where the axis is the last one"),
                         llvm::cl::init(4)};
-  // An A40, ms by strips and by tiles: 0.112 and 0.076 at 156 sums of 312 terms, 0.76
-  // and 0.61 at 310 of 620, 2.09 and 1.23 at 400 of 800, 3.55 and 2.08 at 496 of 992.
+  // An A40, ms by strips and by tiles: 0.112 and 0.069 at 156 sums of 312 terms, 0.76
+  // and 0.56 at 310 of 620, 2.09 and 1.15 at 400 of 800, 3.55 and 1.81 at 496 of 992.
   // Nothing smaller is timed.
   Option<int64_t> tiles{*this, "tiles",
                         llvm::cl::desc("Numbers of a matrix along the last axis from "
                                        "which a block of threads copies tiles of it into "
                                        "shared memory; 0: never"),
                         llvm::cl::init(40000)};
+  // By 8 sums, ms: 0.101, 0.56, 1.04 and 1.62.  The adjoint, whose entries of a thread
+  // lie side by side, gains nothing.
   Option<int64_t> deep{*this, "deep",
-                       llvm::cl::desc("Sums a thread keeps of each line in a tile"),
-                       llvm::cl::init(4)};
-  Option<int64_t> ahead{*this, "ahead",
-                        llvm::cl::desc("Elements of a tile a thread reads at once"),
-                        llvm::cl::init(1)};
+                       llvm::cl::desc("Numbers of a real matrix, forward, from which a "
+                                      "thread keeps 8 sums of each line in a tile, not "
+                                      "4; 0: never"),
+                       llvm::cl::init(250000)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1265,8 +1259,7 @@ struct LowerMatrixPass
                         bool(weights)))
         return;
       CardMatrix made{b,     factors, axis, rank, adjoint, bool(weights), trail > 0,
-                      w,     out,     {},   {},   sums, coils, along,
-                      deep,  ahead};
+                      w,     out,     {},   {},   sums, coils, along};
       if (!made.possible())
         return;
       made.sums = b.create<memref::DimOp>(out, axis);
@@ -1282,7 +1275,13 @@ struct LowerMatrixPass
         auto either = b.create<scf::IfOp>(
             b.create<arith::AndIOp>(least(numbers, tiles), least(lines, 32)), true);
         made.b.setInsertionPointToStart(either.thenBlock());
-        made.tiled();
+        if (deep && !adjoint && !made.complexWeights) {
+          auto large = b.create<scf::IfOp>(least(numbers, deep), true);
+          made.b.setInsertionPointToStart(large.thenBlock());
+          made.tiled(8);
+          made.b.setInsertionPointToStart(large.elseBlock());
+        }
+        made.tiled(4);
         made.b.setInsertionPointToStart(either.elseBlock());
       }
       made.run();

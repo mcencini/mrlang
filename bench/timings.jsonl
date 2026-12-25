@@ -613,3 +613,27 @@
 {"device": "A40", "case": "matrix-ramp-310", "variant": "PyTorch", "ms": 0.7068, "added_MiB": 46.3, "commit": "d779f494"}
 {"device": "A40", "case": "matrix-ramp-400", "variant": "PyTorch", "ms": 1.0752, "added_MiB": 64.1, "commit": "d779f494"}
 {"device": "A40", "case": "matrix-ramp-496", "variant": "PyTorch", "ms": 1.5258, "added_MiB": 88.3, "commit": "d779f494"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "tiles, no branch", "ms": 0.0688, "ms_adjoint": 0.0522, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "tiles, no branch", "ms": 0.5631, "ms_adjoint": 0.6226, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "tiles, no branch", "ms": 1.152, "ms_adjoint": 1.154, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "tiles, no branch", "ms": 1.8074, "ms_adjoint": 1.761, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "tiles, no branch, ahead=2", "ms": 0.0748, "ms_adjoint": 0.0545, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "tiles, no branch, ahead=2", "ms": 0.6184, "ms_adjoint": 0.7034, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "tiles, no branch, ahead=2", "ms": 1.2708, "ms_adjoint": 1.2082, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "tiles, no branch, ahead=2", "ms": 2.1852, "ms_adjoint": 2.0426, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "tiles, no branch, ahead=4", "ms": 0.0737, "ms_adjoint": 0.055, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "tiles, no branch, ahead=4", "ms": 0.6656, "ms_adjoint": 0.7188, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "tiles, no branch, ahead=4", "ms": 1.282, "ms_adjoint": 1.3729, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "tiles, no branch, ahead=4", "ms": 1.9415, "ms_adjoint": 2.1144, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "tiles, no branch, deep=8", "ms": 0.1014, "ms_adjoint": 0.0686, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "tiles, no branch, deep=8", "ms": 0.5642, "ms_adjoint": 0.6325, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "tiles, no branch, deep=8", "ms": 1.0435, "ms_adjoint": 1.1848, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "tiles, no branch, deep=8", "ms": 1.6178, "ms_adjoint": 1.8063, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "tiles, no branch, deep=8 ahead=2", "ms": 0.0991, "ms_adjoint": 0.0696, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "tiles, no branch, deep=8 ahead=2", "ms": 0.5676, "ms_adjoint": 0.7729, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "tiles, no branch, deep=8 ahead=2", "ms": 1.0609, "ms_adjoint": 1.4572, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "tiles, no branch, deep=8 ahead=2", "ms": 1.6374, "ms_adjoint": 2.2289, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "tiles, no branch, deep=8 ahead=4", "ms": 0.1014, "ms_adjoint": 0.0717, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "tiles, no branch, deep=8 ahead=4", "ms": 0.7363, "ms_adjoint": 0.8878, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "tiles, no branch, deep=8 ahead=4", "ms": 1.3301, "ms_adjoint": 1.664, "added_MiB": 0, "commit": "34d11c1f"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "tiles, no branch, deep=8 ahead=4", "ms": 2.0315, "ms_adjoint": 2.5189, "added_MiB": 0, "commit": "34d11c1f"}
