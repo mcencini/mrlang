@@ -173,3 +173,18 @@ def test_unrolled_steps_and_their_gradient(kind, device, monkeypatch):
 
     for got, want in zip(run(), whole(run, monkeypatch), strict=True):
         close(got.detach(), want.detach(), 2e-3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_largest_eigenvalue_over_the_items(kind, device):
+    """The loop over the parts in C++ and that in Python find the same."""
+    from mrlang import _each, _native, _places
+
+    A = problem(kind, device)
+    b = A.N(cplx(*A.ishape).to(device))
+    parts = _places.plan(A.N, [], b, b.device, 12, 4)
+    assert type(parts) is _items.Items
+    found = _each.largest(parts, 12, _native.noise)
+    want = parts.largest(mr.max_eig)
+    assert found is not None and abs(found - want) < 1e-2 * want

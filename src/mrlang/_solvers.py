@@ -382,6 +382,12 @@ def max_eig(
     return float(torch.linalg.eigvalsh(T)[-1])
 
 
+def _largest(parts) -> float:
+    """``max_eig`` of a solve taken apart: the largest over its parts."""
+    found = _each.largest(parts, EIG_ITERS, _native.noise)
+    return parts.largest(max_eig) if found is None else found
+
+
 def soft_threshold(
     x: torch.Tensor, t: float, joint_axes: tuple[int, ...] = ()
 ) -> torch.Tensor:
@@ -506,7 +512,7 @@ def fista(
             given = order.normal, order.there(one), p, order.watch(monitor)
         N, c, p, watch = given
         if step is None:
-            step = 0.95 / (parts.largest(max_eig) if parts else max_eig(N, c))
+            step = 0.95 / (_largest(parts) if parts else max_eig(N, c))
         steps = _steps(step, iters, continuation, hogwild)
         how = {"check": check, "pqr": pqr, "monitor": watch}
 
