@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _layout, _native, _places, _precond, _stream
+from . import _items, _layout, _native, _places, _precond, _stream
 from ._apply import _leading
 from ._autograd import (
     Linearized,
@@ -488,6 +488,10 @@ def fista(
         how = {"check": check, "pqr": pqr, "monitor": watch}
 
         def run(N, c, priors, start, tol):
+            if type(parts) is _items.Items:  # may be taken apart further
+                more = dict(step=step, tol=tol, continuation=continuation)
+                more |= dict(hogwild=hogwild, x0=start, check=check, pqr=pqr)
+                return fista(N, c, priors[0], iters=iters, **more)
             return _run_fista(N, c, _counted(priors[0]), start, steps, tol, **how)
 
         if parts is not None:

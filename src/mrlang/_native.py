@@ -884,14 +884,25 @@ class Apart:
     """The linear solve of ``pool``'s arrays x and r for a few places of the
     image at a time, as ``_places.Places`` has found them (runtime/parts.h)."""
 
+    @property
+    def native(self) -> bool:
+        return self.program.native
+
     def __init__(self, places, pool: Pool) -> None:
         flat, room = places.flat, places.maps
         self.places = places
         own = places.vectors()
         self.pool = Pool(own)
         self.pool.guard = pool.guard  # who runs the loop hears of an error
-        self.program = Program(places.normal, self.pool)
-        self._normal = self.program.struct()
+        self._each = None
+        if hasattr(places, "at"):  # every part has an operator of its own
+            from ._items import Turns  # which makes them of ``Program``
+
+            self._each = Turns(places, self.pool)
+            self.program, self._normal = self._each.program, self._each.first
+        else:
+            self.program = Program(places.normal, self.pool)
+            self._normal = self.program.struct()
         self._system = System(ctypes.pointer(self._normal))
         self._system.t = self._system.z = -1
         if places.terms:
@@ -906,7 +917,15 @@ class Apart:
         far = [stride[a] for a in flat.order]
         c.stride[:] = (far[0], *(0,) * ones, *far[1:])
 
+        # Neither refers to this object, which would be a cycle.
+        each, system = self._each, self._system
+
+        if each is not None:
+            each.start(system)
+
         def fill(_context, first: int) -> int:
+            if each is not None:
+                return pool.guard(lambda: each.turn(system, first))
             return pool.guard(lambda: flat.fill(room, first, places.phase))
 
         plain = room is not None and places.phase is None and flat.kernels is None
