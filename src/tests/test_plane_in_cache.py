@@ -123,7 +123,7 @@ def test_left_alone(tmp_path, monkeypatch):
 
 
 def test_left_alone_where_blocks_would_wait(tmp_path):
-    """Some twenty blocks for five slices on a card that holds eighty: passes over all
+    """Ten blocks for five slices on a card that holds eighty: passes over all
     of them keep every processor at work."""
     op, x = at_its_own_size(5, 3, 16, 16)
     y, together = ran(op, x, tmp_path, processors=40)

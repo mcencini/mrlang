@@ -9,9 +9,8 @@
  * of it and keeps their sum over the coils in shared memory; between the blocks goes
  * nothing but the half-done transform of one coil, 512 KiB at 256 x 256, which stays in
  * the cache.  The coils follow one another, and the blocks of a slice wait for each other
- * at a counter, twice for as many coils as leave their half-done transforms in the cache.
- * That needs all of them on the card at once: a cooperative launch promises it, or is
- * refused.
+ * twice a coil, at a counter.  That needs all of them on the card at once: a
+ * cooperative launch promises it, or is refused.
  *
  * A40, 8 coils, by hand (bench/plane_in_cache): 256 x 256^2 9.7 ms for 32.8 in passes,
  * 192 x 192^2 3.4 for 14.0.
@@ -37,8 +36,7 @@ struct Planes {
 	unsigned K, T0, T1;	/* blocks to a slice; columns, and rows of k-space, to a block */
 	unsigned turns;		/* its rows one part after the other */
 	unsigned centred;
-	unsigned some;		/* coils that the blocks take between two meetings */
-	cplx* work;		/* P0 x n1 for each of those and each coefficient of a slice under way */
+	cplx* work;		/* P0 x n1 for each coefficient of a slice under way */
 	unsigned* met;		/* a counter for each, 32 apart */
 	const cplx *t0, *t1;	/* the tables */
 	unsigned room;		/* values of shared memory for the lines of either axis */
@@ -148,8 +146,8 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 		for (unsigned k = tid; k < l1.P; k += n)
 			second[Roots::place(k)] = a.t1[k];
 
-	const size_t apart = (size_t)l0.P * a.n1, coil = apart * a.count;
-	cplx* const W = a.work + slice * coil * a.some;
+	const size_t apart = (size_t)l0.P * a.n1;
+	cplx* const W = a.work + slice * apart * a.count;
 	cplx* const mine = W + own * apart;
 	unsigned* const met = a.met + 32 * slice;
 	const Geom fwd = { a.n1, a.n1, a.n1, a.n1, a.n1, a.n0, l0.P };
@@ -162,49 +160,36 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 		for (unsigned k = tid; k < a.n0 * T0; k += n)
 			sum[k] = czero();
 
-		for (unsigned first = 0; first < a.coils; first += a.some) {
+		for (unsigned c = 0; c < a.coils; c++) {
 
-			const unsigned some = (a.coils - first < a.some) ? a.coils - first : a.some;
+			const unsigned image = (c * a.items + f) * a.count;
 
-			for (unsigned c = 0; c < some; c++) {
+			MRLANG_SYNC();
 
-				MRLANG_SYNC();
+			if (x0 < a.n1) {
 
-				if (x0 < a.n1) {
-
-					const auto in = m.in(m.at(anew(((first + c) * a.items + f) * a.count + own)));
-					strided_tile(fwd, l0, ToPlane<decltype(in)>{ in, mine + c * coil }, true, T0, tile, r0, bx, 0, tid, n);
-				}
+				const auto in = m.in(m.at(anew(image + own)));
+				strided_tile(fwd, l0, ToPlane<decltype(in)>{ in, mine }, true, T0, tile, r0, bx, 0, tid, n);
 			}
 
 			meet(met, a.K);
 
-			for (unsigned c = 0; c < some; c++) {
+			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
 
-				const unsigned image = ((first + c) * a.items + f) * a.count;
+				if constexpr (Many::rows)
+					mixed_tile(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
+				else
+					inner_tile(W, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 
-				for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
-
-					if constexpr (Many::rows)
-						mixed_tile(W + c * coil, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
-					else
-						inner_tile(W + c * coil, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
-
-					MRLANG_SYNC();
-				}
+				MRLANG_SYNC();
 			}
 
 			meet(met, a.K);
 
-			for (unsigned c = 0; c < some; c++) {
+			if (x0 < a.n1) {
 
-				if (x0 < a.n1) {
-
-					const auto out = m.out(m.at(anew(((first + c) * a.items + f) * a.count + own)));
-					strided_tile(back, l0, FromPlane<decltype(out)>{ out, mine + c * coil, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
-				}
-
-				MRLANG_SYNC();
+				const auto out = m.out(m.at(anew(image + own)));
+				strided_tile(back, l0, FromPlane<decltype(out)>{ out, mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
 			}
 		}
 
@@ -255,64 +240,53 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 
 	l0.bare = l1.bare = tune().bare;
 
-	const mrlang::planes::Slices slices{ n0, n1, l0.P, l1.P, count, items, coils };
+	const mrlang::planes::Slices slices{ n0, n1, l0.P, l1.P, count, items };
 
 	auto launch = [&](auto one, auto two) {
 
 		using L = decltype(one);
 		const auto kernel = plane_kernel<Many, L>;
 
-		/* A layout that is refused at the launch is not looked at again. */
-		size_t most = ~(size_t)0;
+		const auto way = mrlang::planes::best(slices, processors(), [&](size_t room) {
 
-		for (int tries = 0; tries < 2; tries++) {
+			int each = 0;
 
-			const auto way = mrlang::planes::best(slices, processors(), [&](size_t room) {
+			/* More than 48 KiB a block has to be asked for. */
+			if (   (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room))
+			    || (cudaSuccess != cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, MRLANG_PLANE_THREADS, room))) {
 
-				int each = 0;
+				cudaGetLastError();
+				return 0;
+			}
 
-				/* More than 48 KiB a block has to be asked for. */
-				if (   (room >= most)
-				    || (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room))
-				    || (cudaSuccess != cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, MRLANG_PLANE_THREADS, room))) {
+			return each;
+		});
 
-					cudaGetLastError();
-					return 0;
-				}
+		if (!way)
+			return false;
 
-				return each;
-			});
+		a.K = way.K;
+		a.T0 = way.T0;
+		a.T1 = way.T1;
+		a.turns = way.turns;
+		a.room = (unsigned)way.tile;
 
-			if (!way)
-				return false;
+		const size_t held = sizeof(cplx) * l0.P * n1 * count * way.slices;
+		unsigned char* work = (unsigned char*)scratch(0, held + 128 * way.slices);
 
-			a.K = way.K;
-			a.T0 = way.T0;
-			a.T1 = way.T1;
-			a.turns = way.turns;
-			a.room = (unsigned)way.tile;
-			a.some = (unsigned)way.some;
+		if (nullptr == work)
+			return false;
 
-			const size_t held = sizeof(cplx) * l0.P * n1 * count * way.some * way.slices;
-			unsigned char* work = (unsigned char*)scratch(0, held + 128 * way.slices);
+		a.work = (cplx*)work;
+		a.met = (unsigned*)(work + held);
 
-			if (nullptr == work)
-				return false;
+		if (cudaSuccess != cudaMemsetAsync(a.met, 0, 128 * way.slices, stream))
+			return false;
 
-			a.work = (cplx*)work;
-			a.met = (unsigned*)(work + held);
+		if (cudaSuccess == launched_together(kernel, (unsigned)way.slices * a.K, way.room, stream, a, one, two, m, ends))
+			return true;
 
-			if (   (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)way.room))
-			    || (cudaSuccess != cudaMemsetAsync(a.met, 0, 128 * way.slices, stream)))
-				return false;
-
-			if (cudaSuccess == launched_together(kernel, (unsigned)way.slices * a.K, way.room, stream, a, one, two, m, ends))
-				return true;
-
-			cudaGetLastError();
-			most = way.room;
-		}
-
+		cudaGetLastError();
 		return false;
 	};
 

@@ -405,6 +405,13 @@ constexpr size_t SHARED = 100 << 10;
 /// The one pass of a flat normal operator whose slices stay in the cache of a card with so
 /// many processors (runtime/cuda/lines/plane.cuh), if that is how it runs: `lines` are its
 /// passes otherwise.
+///
+/// A coil of the slices under way takes as long as two launches, 11 us on an A40, beside the
+/// transforms of a block.  A fit to eight cases, 192^2 to 512^2 with 1 and 4 coefficients,
+/// within 20 %, ms: 256 x 256^2, 8 coils 10.9 for 10.0, zero-filled 128 x 192^2 6.5 and 6.4.  It
+/// does not say what the 11 us are.  Not the two meetings of the blocks: with two or three
+/// coils between them 192 x 192^2 took 7 and 16 % more, as their half-done planes, 3.4 MiB,
+/// no longer stay in the cache beside the maps that are read meanwhile.
 inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &lines,
                                  int64_t processors) {
   if (processors <= 0 || op.spatial != 2 || lines.size() != 3)
@@ -430,14 +437,14 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
   const int64_t coils = entries(wide) / (P0 * P1 * count * items);
   if (items * coils < 2)
     return {};
-  const planes::Slices s{size_t(n0), size_t(n1), size_t(P0), size_t(P1), size_t(count), size_t(items), size_t(coils)};
+  const planes::Slices s{size_t(n0), size_t(n1), size_t(P0), size_t(P1), size_t(count), size_t(items)};
   const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
   if (!a)
     return {};
   Pass p;
   p.meanwhile = true;
   p.moved = 2 * COMPLEX * double(entries(image)) + beside;
-  p.calls = 2 * int64_t(a.meetings); // a meeting takes as long as a launch
+  p.calls = 2 * int64_t(a.rounds) * coils;
   p.work = double(a.rounds * coils) * a.each * double(processors) / IN_PLANES * (a.pairs ? 2 : 1);
   return p;
 }

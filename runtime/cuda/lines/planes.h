@@ -25,10 +25,6 @@ constexpr size_t together(size_t held, size_t count, size_t places = LAUNCH) {
   return fit < 1 ? 1 : fit < count ? fit : count;
 }
 
-/// Bytes of half-done planes that a card keeps in its cache (6 MiB on an A40), where a
-/// slice's blocks take some coils before they meet.
-constexpr size_t KEPT = size_t(11) << 19;
-
 /// What two blocks of 256 threads leave of a processor's registers: no third one.
 constexpr int TOGETHER = 2;
 
@@ -61,9 +57,9 @@ inline double steps(int64_t n) {
 }
 
 /// Slices of `items` images of n0 x n1, zero-filled to P0 x P1, with `count`
-/// coefficients that a matrix mixes, of so many coils.
+/// coefficients that a matrix mixes.
 struct Slices {
-  size_t n0, n1, P0, P1, count, items, coils;
+  size_t n0, n1, P0, P1, count, items;
 };
 
 /// The blocks of a slice.
@@ -76,11 +72,8 @@ struct Laid {
   size_t room = 0;     // bytes of shared memory
   size_t slices = 0;   // on the card at a time
   size_t rounds = 0;   // until all slices had their turn
-  size_t some = 1;     // coils between two meetings
-  size_t meetings = 0; // pairs of them, all in all
   bool pairs = false;  // two blocks share a processor
   double each = 0;     // a block's steps x points for one coil
-  double cost = 0;     // of everything, in such steps of a block
 
   explicit operator bool() const { return K != 0; }
 };
@@ -88,16 +81,15 @@ struct Laid {
 /// A table's values, spread (transform.h, `Roots::place`).
 constexpr size_t table(size_t P) { return P - 1 + (P - 1) / 16 + 1; }
 
-/// Two meetings of a slice's blocks, in the steps x points that one of two blocks on a
-/// processor does meanwhile: 11 us, and 0.21 us for a thousand of these on an A40.  Alone
-/// on its processor a block is twice as fast.  This gives the times of eight cases, 192^2 to
-/// 512^2 with 1 and 4 coefficients, within 20 %, ms: 256 x 256^2, 8 coils 10.9 for 10.0,
-/// zero-filled 128 x 192^2 6.5 and 6.4, 192 x 256^2 25.3 and 25.9.
-constexpr double MEETING = 53e3;
+/// Columns of a block: a line of the cache, 64 bytes.  With 7 or 5, where these fill the
+/// card's processors better, planes are slower (A40, 8 coils: 192 x 192^2 4.6 to 5.4 ms, zero-filled
+/// 192 x 256^2 25.4 to 28.7).
+constexpr unsigned COLUMNS = 8;
 
-inline Laid laid(const Slices &s, unsigned T) {
+inline Laid laid(const Slices &s) {
+  const size_t T = COLUMNS;
   Laid a;
-  a.T0 = T;
+  a.T0 = COLUMNS;
   const size_t K = (s.n1 + T - 1) / T * s.count;
   size_t rows = (s.P0 + K - 1) / K;
   a.turns = 1;
@@ -118,38 +110,29 @@ inline Laid laid(const Slices &s, unsigned T) {
   return a;
 }
 
-/// The layout that takes the least time on a card of so many processors, or none.
-/// `held(room)`: the blocks with so many bytes of shared memory that a processor holds.
+/// The layout on a card of so many processors, or none.  `held(room)`: the blocks with so
+/// many bytes of shared memory that a processor holds.
 ///
 /// All blocks of a slice wait for each other, so what counts is how evenly the
 /// processors are filled.  None where they stand idle for more than a fifth of what they
 /// could do: passes over all slices are faster then (A40, ms, planes and passes: rank 4, 128 x
-/// 128^2, 128 of 168 blocks 16.4 and 14.8; 64 x 192^2, 96 of them 27.5 and 22.0).
+/// 128^2, 128 of 168 blocks 16.4 and 15.1; 64 x 192^2, 96 of them 27.5 and 22.2; zero-filled
+/// 192 x 256^2, 64 of 84 25.4 and 24.4).
 template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
-  Laid found;
   if (s.count * s.n0 * s.n1 > MOST)
-    return found;
-  for (unsigned T = 8; T >= 4; T--) {
-    Laid a = laid(s, T);
-    if (!a)
-      continue;
-    const size_t most = size_t(std::min(held(a.room), TOGETHER)) * processors;
-    a.slices = std::min(most / a.K, s.items);
-    if (a.slices == 0)
-      continue;
-    a.rounds = (s.items + a.slices - 1) / a.slices;
-    if (5 * s.items * a.K < 4 * a.rounds * most)
-      continue;
-    a.pairs = a.slices * a.K > processors;
-    const size_t half = 8 * s.P0 * s.n1 * s.count * a.slices;
-    a.some = std::clamp<size_t>(KEPT / half, 1, s.coils);
-    a.meetings = a.rounds * ((s.coils + a.some - 1) / a.some);
-    a.cost = double(a.meetings) * MEETING +
-             double(a.rounds * s.coils) * a.each * (a.pairs ? 1.0 : 0.5);
-    if (!found || a.cost < found.cost)
-      found = a;
-  }
-  return found;
+    return {};
+  Laid a = laid(s);
+  if (!a)
+    return {};
+  const size_t most = size_t(std::min(held(a.room), TOGETHER)) * processors;
+  a.slices = std::min(most / a.K, s.items);
+  if (a.slices == 0)
+    return {};
+  a.rounds = (s.items + a.slices - 1) / a.slices;
+  if (5 * s.items * a.K < 4 * a.rounds * most)
+    return {};
+  a.pairs = a.slices * a.K > processors;
+  return a;
 }
 
 } // namespace mrlang::planes
