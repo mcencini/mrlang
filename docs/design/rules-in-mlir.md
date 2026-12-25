@@ -248,10 +248,17 @@ A40, 4 coils, the kernels one by one, ms, before these three / with the first tw
 | 256^3, function on the host | 12.4 / 11.9 / 10.6 | 57.5 / 57.2 / **55.8** | 1054 | 59.0 / 1054 |
 
 (The peaks hold one answer more than those of the table above.) So octet is behind
-everywhere. The pairs keep some 3 % at 192^3 with the function on the host, where the
-passes along z vary by a tenth from run to run. A basis gains from the queues' repair:
+everywhere. At 192^3 with the function on the host the pairs' 28.2 ms lie within the spread
+of ours, 27.9 to 29.4 in three rounds: the passes along z vary by a tenth from run to run. A basis gains from the queues' repair:
 192^3 with four coefficients 73.0 to 67.6 ms (70.9 with cuFFTDx inside), 256^3 with 2 coils
 79.7 to 72.5 (70.3).
+
+Lines of 96 and 192 (`twelve` in `transform.h`) take the factor 3 and two steps of two in one
+pass, as 12 x 8 and 12 x 16 for 3 x 4 x 8 and 3 x 8 x 8. The function in bfloat16, before and after:
+48^3 0.44 to 0.39 ms (8 MiB), 96^3 2.19 to 1.95 (66), with four coefficients 9.64 to 8.93
+(252); 192^3 and 256^3 as they were. 384 has three passes either way, and as 6 x 8 x 8 its
+innermost pass was 14 % slower. The choice belongs on the host (`length_of`): asked for in
+the kernel it cost 192^3 1.5 %.
 
 With several coefficients the pairs had lost before that: 111.5 ms / 2044 MiB against
 110.4 / 2042 at 192^3, 233.5 / 4354 against 225.6 / 4352 at 256^3 (whole card).
