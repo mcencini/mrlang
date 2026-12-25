@@ -363,6 +363,10 @@ potential was computed a channel at a time, since a compiler does not reorder a 
 floats unasked; 16 at once (`MRLANG_CHANNELS` in runtime/potential.h) it takes 0.2 s: the
 weights' gradient 6.1 to 5.0 s, energy and gradient of the same images 1.6 to 1.25.
 
+A40, 32x432x496, rank 4, a training step: 22.2 to 19.7 s.  The first version held 48 images
+there in place of 7: what waits referred to the filters that hold it, a cycle that keeps
+every array until Python looks for one (`test_a_gradient_of_wcrr_leaves_nothing_behind`).
+
 On a card more planes a pass have less to do at their ends. A40, 256^3, 6985dee, before
 the change above, ms / MiB beside what was there:
 

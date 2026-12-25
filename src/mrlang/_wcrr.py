@@ -558,29 +558,31 @@ class _Planes:
     """Planes of a volume that wait for others: ``a`` begins with plane ``start``.
     Those before the volume and behind it are zeros."""
 
+    # Not the filters themselves, which hold these: a cycle would keep every array
+    # until Python looks for cycles.
     def __init__(self, filters: _Filters, step: int) -> None:
-        self.filters, self.step, self.pad = filters, step, filters.net._pad
+        self.pad, self.axis = filters.net._pad, 0 if filters.compiled else 1
         self.a, self.start = filters._empty(step, self.pad).zero_(), -self.pad
 
     @property
     def stop(self) -> int:
-        return self.start + self.filters._count(self.a)
+        return self.start + self.a.shape[self.axis]
 
     def of(self, start: int, stop: int):
-        return self.filters._planes(self.a, start - self.start, stop - start)
+        return self.a.narrow(self.axis, start - self.start, stop - start)
 
     def more(self, count: int, last: bool, first: int):
         """Room for ``count`` new planes, returned to be written into; those before
         ``first`` are not needed any more."""
         first = min(max(first, self.start), self.stop)
-        held = self.of(first, self.stop)
-        kept = self.stop - first
-        a = self.filters._empty(self.step, kept + count + self.pad * last)
-        self.filters._planes(a, 0, kept).copy_(held)
+        held, kept, shape = self.of(first, self.stop), self.stop - first, [*self.a.shape]  # fmt: skip # noqa: E501
+        shape[self.axis] = kept + count + self.pad * last
+        a = self.a.new_empty(shape)
+        a.narrow(self.axis, 0, kept).copy_(held)
         if last:
-            self.filters._planes(a, kept + count, self.pad).zero_()
+            a.narrow(self.axis, kept + count, self.pad).zero_()
         self.a, self.start = a, first
-        return self.filters._planes(a, kept, count)
+        return a.narrow(self.axis, kept, count)
 
 
 class _Pull(_Filters):
