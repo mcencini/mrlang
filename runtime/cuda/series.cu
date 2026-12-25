@@ -246,7 +246,7 @@ static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
 
 // Few samples an image, there or back.
 extern "C" __attribute__((visibility("default"))) int64_t
-mrlang_cuda_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q, void *queue) {
+mrlang_cuda_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q, void *queue) {
   const cudaStream_t stream = static_cast<cudaStream_t>(queue);
   if (q->p.real ? run<Half>(*q, in, out, stream) : run<cx>(*q, in, out, stream))
     return 1;

@@ -357,7 +357,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     from mrlang._runtime import series_library
     from mrlang._samples import FewSamples
 
-    if not hasattr(series_library(device), f"mrlang_{device}_samples"):
+    if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
         pytest.skip("the module is not built here")
     G = mr.JointCoils(mr.LookLocker(TIMES.to(device), SPATIAL), COILS)
     k = spokes(len(TIMES), 1, device)
@@ -399,9 +399,9 @@ def test_few_samples_against_the_sum(where, real, shape, tmp_path):
 
     stream = () if where == "cpu" else (None,)
     if where == "cpu":
-        run = getattr(series_library("cpu"), "mrlang_cpu_samples", None)
+        run = getattr(series_library("cpu"), "mrlang_cpu_few_samples", None)
     elif card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
-        run = card_on_host.library("series", tmp_path).mrlang_cuda_samples
+        run = card_on_host.library("series", tmp_path).mrlang_cuda_few_samples
     else:
         run = None
     if run is None:
@@ -455,7 +455,7 @@ def test_few_samples_seen_by_known_coils(device, monkeypatch):
     from mrlang._runtime import series_library
     from mrlang._samples import FewSamples, FewSamplesNormal
 
-    if not hasattr(series_library(device), f"mrlang_{device}_samples"):
+    if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
         pytest.skip("the module is not built here")
     maps, shape = cplx(COILS, *SPATIAL, seed=1, device=device), (7, *SPATIAL)
     k = spokes(7, 1, device)

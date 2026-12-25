@@ -298,7 +298,7 @@ template <class W, int WIDTH = 5> int run(const Samples &q, const cx *in, cx *ou
 
 // Few samples an image, there, back or both, which then hold no samples outside.
 extern "C" __attribute__((visibility("default"))) int64_t
-mrlang_cpu_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q) {
+mrlang_cpu_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q) {
   return q->p.real ? run<Half>(*q, in, out) : run<cx>(*q, in, out);
 }
 

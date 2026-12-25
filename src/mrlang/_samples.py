@@ -128,7 +128,7 @@ class FewSamples:
         way the user left open, and the module for it is there.  ``known``:
         so are the coil maps, whose convolution takes the images together."""
         first, kind = terms[0][1], device.type
-        if not hasattr(series_library(kind), f"mrlang_{kind}_samples"):
+        if not hasattr(series_library(kind), f"mrlang_{kind}_few_samples"):
             return False
         if len(spatial) != 2 or min(spatial) < 16 or max(spatial) > 1024:
             return False
@@ -158,7 +158,7 @@ class FewSamples:
     def _call(self) -> tuple:
         """The module's entry, and what follows its arguments."""
         device = self.weights.device
-        run = getattr(series_library(device.type), f"mrlang_{device.type}_samples")
+        run = getattr(series_library(device.type), f"mrlang_{device.type}_few_samples")
         if device.type != "cuda":
             return run, ()
         return run, (torch.cuda.current_stream(device).cuda_stream,)
