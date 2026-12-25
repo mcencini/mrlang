@@ -447,8 +447,16 @@ The same runs with 4f2d67aa, there / back in ms and MiB above the input:
 Card against processor differs by 1.4e-7 at most. The two columns agree because both run the same
 passes: the compiler finds the levels and calls the template, whose loops are written by hand,
 as those of the line kernels are. In the plane 0.06 of the 0.15 ms are kernels, the rest is
-launches and Python. The prior's whole step with the coarser bands in the image's memory
-is not timed yet.
+launches and Python.
+
+The prior's whole step inside FISTA, without an encoding, dau2, ms an iteration (two runs agree
+within 3 %); its peak is unchanged, whether the card is free or has 8 GB left:
+
+| | before (31c2ca0) | one template (4f2d67aa) | coarser bands in the image's memory (ed06cd5b) | MiB |
+|---|---|---|---|---|
+| 256 x 256 x 256, rank 4 | 17.9 | 17.3 | 16.0 | 1604 |
+| 32 x 432 x 496, rank 4 | 7.1 to 7.3 | 6.9 | 6.3 | 676 |
+| 192 x 192 x 192 | 2.2 | 2.1 | 2.0 | 170 |
 
 ## Order
 
