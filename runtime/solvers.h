@@ -287,6 +287,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   }
   const bool plain = K.inverse == nullptr;
   void *z = plain ? r : buffers[K.z];
+  v.solving(plain);
   if (plain) {
     v.start(r, p, started, n); // p = r;  rs = |r|^2;  size = rs unless started
   } else {
@@ -324,6 +325,10 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     }
     // x waits for the pass that reads p anyway.
     v.turn(x, z, p, last, n); // x += a p;  unless last: p = z + (rs' / rs) p
+    // Only a system that nothing regularizes can be singular.  As READY without a
+    // tolerance nobody has written SIZE.
+    if (i == 0 && K.rho == 0 && K.lam == 0 && (started != READY || tol > 0))
+      v.guarded();
     if (done)
       return linear.add(i + 1, true);
   }
@@ -370,6 +375,7 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
   if (apply(v, A, CG_R, CG_Q))
     return -1;
   v.combine(false, 1, q, r, n);
+  v.solving(true);
   v.start(r, p, false, n);
   for (int64_t i = 1; i < std::max<int64_t>(iters, 2); ++i) {
     if (apply(v, A, CG_P, CG_Q))

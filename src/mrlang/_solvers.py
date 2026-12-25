@@ -46,10 +46,16 @@ from ._runtime import solver_library
 Operator = Callable[[torch.Tensor], torch.Tensor]
 
 
-def _above_rounding(tol: float, b: torch.Tensor) -> float:
-    """The tolerance of a linear solve, at least one unit in the last place of ``b``."""
+def _above_rounding(tol: float, b: torch.Tensor, units: float = 1.0) -> float:
+    """The tolerance of a linear solve, at least so many units in the last place of
+    ``b``."""
     kept = b.dtype if b.dtype.is_floating_point or b.dtype.is_complex else torch.float32
-    return max(float(tol), torch.finfo(kept).eps)
+    return max(float(tol), units * torch.finfo(kept).eps)
+
+
+#: What rounding leaves of the residual where nothing regularizes a system, in units in
+#: the last place: ``ROUNDING`` in runtime/common/passes.h.  Going on may be harmful.
+_NOISE = 4.0
 
 
 def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -129,9 +135,9 @@ def cg(
     ``x0`` gets no gradient, and there are
     no second derivatives.
     """
-    tol = _above_rounding(tol, b)
-    moves = torch.is_grad_enabled() and _moves(normal)
     given = plain(lam)
+    tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
+    moves = torch.is_grad_enabled() and _moves(normal)
     # Bound for where it is applied: the shape alone, no copy of b.
     like = b if device is None else b.new_empty(1, device=device).expand(b.shape)
     if isinstance(normal, LinearOperator) and _leading(normal, b) is not None:
@@ -331,6 +337,8 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0)
     z = r if precond is None else precond.op(r)
     p = z.clone()
     rs = _dot(r, z)
+    # Nothing regularizes it: further steps are rounding, and may be long.
+    noise = 0.0 if lam else (_above_rounding(0, b, _NOISE) ** 2) * _dot(b, b)
     stop = (tol * torch.linalg.vector_norm(b)) ** 2 if tol > 0 else None
     if drop:
         left = drop**2 * _dot(r, r)
@@ -347,6 +355,8 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0)
         # After the step, as in BART: a warm start always moves at least once,
         # which ADMM needs to keep going.
         if stop is not None and (i + 1) % check == 0 and bool(size <= stop):
+            break
+        if bool(size <= noise):
             break
         z = r if precond is None else precond.op(r)
         rs_new = size if precond is None else _dot(r, z)
@@ -1231,20 +1241,18 @@ def _fitting_rho(normal, b, priors, device) -> float:
 def _rhos(normal, b, priors, device) -> list[float | None]:
     """The ``rho`` that fits each prior, or None.  With twice the image and twice the
     weight the iterations are the same ones, and so it follows their ratio.  The size
-    is that after a conjugate-gradient step, or up to five while the residual is more
-    than half of ``b``: with a basis and data off the grid the first one is ten times
-    too small.  It is taken there where there is something:
+    is that after five conjugate-gradient steps: with a basis and data off the grid
+    the first one is ten times too small.  It is taken there where there is something:
     ``sqrt(sum |x|^4 / sum |x|^2)`` does not depend on how much of the image is
-    empty.  Images that the prior looks at
-    one by one, such as the coefficients of a basis, may be of very different sizes:
-    their mean counts."""
+    empty.  Images that the prior looks at one by one, such as the coefficients of a
+    basis, may be of very different sizes: their mean counts."""
     shape = tuple(b.shape)
     found = [getattr(p, "_strength", lambda _: None)(shape) for p in priors]
     made: list[float | None] = [None] * len(priors)
     if not any(found):
         return made
     b = b.detach()
-    v = cg(normal, b, iters=5, tol=0.5, device=device)
+    v = cg(normal, b, iters=5, device=device)
     most = v.abs().max()
     if not most > 0:
         return made

@@ -1020,6 +1020,17 @@ beside the data; a gradient by the images is as large as they are (200 and 32 Mi
 
 What is left is the model: a PyTorch model's own arrays are most of its memory.
 
+## Steps after the solution
+
+Where nothing regularizes a system, as in `mr.cg(A.N, b)` for undersampled data, it is
+singular, and what rounding leaves of the residual lies in part where the operator is
+zero. A step along that is as long as the operator is small there. Cartesian data of one
+coil are solved in one step; a third, fourth and fifth made the image 2e5, 1e7 and 3e7
+times too large, since the tolerance is only read every `check` steps. So with `lam=0` the
+passes themselves make no step once the residual is below four units in the last place of
+`b` (`stride` in `runtime/common/passes.h`), on a card without a word to the host. With
+`lam` or ADMM's `rho` the longest step is bounded, and the last digits still help.
+
 ## Preconditioners
 
 `M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:
@@ -1298,9 +1309,8 @@ geometric mean:
 | iterations / best | 4.1 | 2.1 | 1.36 | 1.16 | 1.41 | 2.3 |
 
 So `rho=None`, the default of `mr.admm`, makes it a fifth (`_fitting_rho`). The image's
-size is that after a few steps of conjugate gradients, there where the image is not
-empty: one on Cartesian data, for one product with `A.N`, and up to five while the
-residual is more than half of the right-hand side. For data off the grid with a basis the
+size is that after five steps of conjugate gradients, there where the image is not
+empty. For data off the grid with a basis the
 first step alone gave an image five to ten times too small, and so a `rho` as much too
 large. Distance to the solution after 20 iterations, 16 x 24 x 24, 6 coils, 4
 coefficients, with that and with now: spiral, total variation 12.8 to 3.3 % (23 and 37

@@ -947,6 +947,30 @@ def test_a_solve_ends_where_rounding_begins():
         assert rel(many, few) < 1e-2
 
 
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("way", ["cold", "warm", "preconditioned", "python"])
+def test_steps_after_the_solution_leave_it(way, wide):
+    """Cartesian data of one coil are solved in one step.  What rounding leaves of the
+    residual lies in part where nothing was measured, and steps along that are long."""
+    g = torch.Generator().manual_seed(3)
+    mask = (torch.rand(24, 1, generator=g) < 0.6).expand(3, 24, 20)
+    dtype = torch.complex128 if wide else torch.complex64
+    b = torch.fft.fft2(torch.randn(3, 24, 20, dtype=dtype, generator=g)) * mask
+    want = torch.fft.ifft2(b)
+
+    def normal(x):
+        return torch.fft.ifft2(torch.fft.fft2(x) * mask)
+
+    how = {"cold": {}, "warm": {"x0": 0.9 * want}, "python": {}}
+    how["preconditioned"] = {"precond": mr.Identity(want.shape)}
+    for n in range(1, 12):
+        if way == "python":
+            x = _solvers._cg_in_python(normal, want, 0.0, None, n, 0.0, 5)
+        else:
+            x = mr.cg(normal, want, iters=n, tol=0.0, **how[way])
+        assert rel(x, want) < (1e-12 if wide else 2e-6)
+
+
 @pytest.mark.parametrize("name", ["TV", "TGV", "wavelet", "low rank"])
 def test_a_rho_that_fits(name):
     """No unit counts, and one that is thirty times too small or too large is later."""
