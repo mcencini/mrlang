@@ -1,6 +1,7 @@
 """DRUNet, WCRR and the solver for smooth regularizers."""
 
 import ctypes
+import gc
 
 import card_on_host
 import mrlang as mr
@@ -420,6 +421,28 @@ def test_memory_of_training_does_not_grow_with_the_volume():
         prior.gradient(x).abs().square().sum().backward()
         peaks.append(torch.cuda.max_memory_allocated() - before)
     assert peaks[2] <= 1.02 * peaks[1] and peaks[2] < 400 << 20
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_a_gradient_of_wcrr_leaves_nothing_behind(compiled, monkeypatch):
+    """Arrays in a cycle of references stay until Python looks for one."""
+    net = mr.nets.WCRR.pretrained().requires_grad_()
+    if not compiled:
+        monkeypatch.setattr(net, "_compiled", lambda x: False)
+    x = torch.randn(1, 9, 11, 10, dtype=torch.complex64)
+    kinds = tuple(k for k in vars(_wcrr).values() if isinstance(k, type) and k.__module__ == _wcrr.__name__ and not issubclass(k, torch.nn.Module))  # fmt: skip # noqa: E501
+    gc.collect()
+    gc.disable()
+    try:
+        net.along(x, 0.05, x).backward()
+        y = x.clone().requires_grad_()
+        energy, slope = net.by_planes(y, 0.05)
+        (energy.sum() + slope.abs().square().sum()).backward()
+        del y, energy, slope
+        left = [type(o).__name__ for o in gc.get_objects() if type(o) in kinds]
+    finally:
+        gc.enable()
+    assert not left
 
 
 def test_few_planes_even_with_much_memory():
