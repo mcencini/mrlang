@@ -23,9 +23,9 @@ from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
-from ._precond import around
+from ._precond import Voxelwise, around
 from ._sequences import SequenceModel, jacobian_room
-from ._solvers import _dot, _fista_solution, _reaches, _run_fista, cg, max_eig
+from ._solvers import _dot, _fista_solution, _reaches, _run_fista, admm, cg, max_eig
 from ._torchop import TorchOp
 
 
@@ -590,7 +590,10 @@ class IRGNMBlock(torch.nn.Module):
     same direction, an evaluation of the model each.  Without ``inner`` or ``prior``.
     A step that is differentiated is taken in full.
 
-    ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.
+    ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.  With
+    a ``prior``, ``mr.Voxelwise()``: the steps are then solved by ``admm`` as it
+    says, in the place of ``fista``, and ``cg_iters``,
+    ``cg_tol`` and ``step`` have no part in them.
 
     ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
     A step is differentiable by the data, ``xref`` and the parameters, forward
@@ -630,8 +633,11 @@ class IRGNMBlock(torch.nn.Module):
         self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
         if inner is not None and precond is not None:
             raise ValueError("a preconditioner goes to the solver in inner")
-        if prior is not None and (inner is not None or precond is not None):
-            raise ValueError("a prior is solved for by fista: no inner, no precond")
+        voxelwise = isinstance(precond, Voxelwise)
+        if voxelwise and prior is None:
+            raise ValueError("mr.Voxelwise goes with a prior")
+        if prior is not None and (inner is not None or precond and not voxelwise):
+            raise ValueError("with a prior: no inner, and mr.Voxelwise as precond")
         if ridge is not None and prior is None:
             raise ValueError("ridge goes with a prior")
         if search and (inner is not None or prior is not None):
@@ -674,12 +680,17 @@ class IRGNMBlock(torch.nn.Module):
                 raise ValueError("search= takes complex data in one precision")
             return self._run(state, 1)
         alpha = self.weight(state.k)
-        gradient, normal, J = problem.step(x, self.precond is not None)
+        voxelwise = isinstance(self.precond, Voxelwise)
+        whole = self.precond is not None and not voxelwise
+        gradient, normal, J = problem.step(x, whole)
         # On the device only for a derivative: a number costs no transfer.
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
         if self.prior is not None:
             b = gradient.add_(normal(x))
-            new = self._with_prior(b, normal, x, state.k, recorded)
+            if voxelwise:
+                new = self._split(b, normal, x, state.k, recorded)
+            else:
+                new = self._with_prior(b, normal, x, state.k, recorded)
         elif self.inner is None:
             rhs = gradient - scale * (x - xref)
             M = around(self.precond, J, float(alpha.detach()))
@@ -717,7 +728,9 @@ class IRGNMBlock(torch.nn.Module):
         """Whether C++ runs the steps.  Those with a solver of one's own are made
         here."""
         problem = state.problem
-        return self.inner is None and _native_solver(problem, problem.y, state.x)
+        if self.inner is not None or isinstance(self.precond, Voxelwise):
+            return False
+        return _native_solver(problem, problem.y, state.x)
 
     def _run(self, state: IRGNMBlock.State, steps: int) -> IRGNMBlock.State:
         """The next ``steps`` in C++, without a derivative."""
@@ -750,6 +763,25 @@ class IRGNMBlock(torch.nn.Module):
             return Identity(x.shape)
         weights = self.ridge.to(x.device, torch.float32).expand(x.shape)
         return Diagonal(weights.contiguous())
+
+    def _split(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
+        """The step with a prior by ``admm``, each of whose linear solves is
+        preconditioned within the voxels.  The system over ``alpha``, as
+        solvers take the prior with a weight of one."""
+        if not hasattr(normal, "within"):
+            raise NotImplementedError(
+                "mr.Voxelwise is for unknown coils under an encoding per image"
+            )
+        alpha = float(self.weight(k))
+        with torch.set_grad_enabled(recorded):
+            M, rho = normal.within(self.precond.rho, alpha)
+            how = dict(rho=rho / alpha, precond=M, x0=x, alpha=1.0)
+            turns = dict(iters=self.precond.iters, cg_iters=self.precond.cg_iters)
+            how |= turns | {"cg_tol": 1e-7}
+            system = (1 / alpha) * normal + self._ridge(x)
+            new = admm(system, b.div_(alpha), self.prior, **how)
+            # Its image has not been through the prior: within the bounds here.
+            return self.prior.prox(new, 0.0)
 
     def _with_prior(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
         alpha, momentum = float(self.weight(k)), (1.0, 1.0, 4.0)
@@ -802,8 +834,9 @@ def irgnm(
     ``prior``, ``ridge`` and ``step`` (sparse maps, as BART's ``moba``),
     ``relax``, and ``inner``, a solver of one's own.
     ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
-    ``gauss_newton``.  ``search=True`` shortens steps that go too far, for starts or
-    settings that make the full ones diverge.
+    ``gauss_newton``; ``mr.Voxelwise()`` those with a ``prior``.  ``search=True``
+    shortens steps that go too far, for starts or settings that make the full ones
+    diverge.
 
     A series, the same axes in front of ``y`` and ``x0``, is one fit after another.
 
