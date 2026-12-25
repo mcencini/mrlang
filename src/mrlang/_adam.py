@@ -72,37 +72,19 @@ def adam(
     ``x`` is updated in place between calls; ``x0`` is not changed.  The result
     is not differentiable.
     """
-    several = not isinstance(x0, torch.Tensor)
-    starts = list(x0) if several else [x0]
-    for x in starts:
-        if x.dtype not in _DTYPES:
-            raise TypeError(f"adam works on real or complex numbers, not {x.dtype}")
-    if len({x.device for x in starts}) > 1:
-        raise ValueError("adam takes unknowns on one device")
+    starts, several = unknowns(x0, "adam")
     steps = _each(step, len(starts), several, "step")
     priors = _each(prior, len(starts), several, "prior")
     iters = int(iters)
-    if isinstance(loss, Misfit) and not several and starts[0].is_complex():
+    if not several and in_the_image(loss, starts[0]):
         x = starts[0]
-        same = x.dtype == loss.y.dtype and x.device == loss.y.device
-        if same and isinstance(loss.F, LinearOperator) and _native.library(x):
-            return _fitted(loss, x, iters, steps[0], betas, eps, priors[0], monitor)
+        return _fitted(loss, x, iters, steps[0], betas, eps, priors[0], monitor)
     xs = [_own(x).requires_grad_() for x in starts]
     given = xs if several else xs[0]
 
     def slope(i: int):
         """The gradients at ``x``, or None once the monitor has seen enough."""
-        if isinstance(loss, Misfit) and not several:
-            with torch.no_grad():
-                value, g = loss._slope(xs[0].detach(), monitor is not None)
-            value, gradients = torch.tensor(value, dtype=torch.float64), [g]
-        else:
-            with torch.enable_grad():
-                value = loss(given)
-                if value.dim() or value.is_complex():
-                    raise ValueError("the loss is one real number")
-                # Outside of the update, which must not be recorded.
-                gradients = torch.autograd.grad(value, xs, allow_unused=True)
+        value, gradients = both(loss, given, xs, monitor is not None)
         if monitor is not None and monitor(i, given, value.detach()) is True:
             return None
         return gradients
@@ -114,6 +96,41 @@ def adam(
         _in_cpp(slope, xs, iters, steps, betas, eps, priors)
     out = [x.detach() for x in xs]
     return out if several else out[0]
+
+
+def unknowns(x0, solver: str) -> tuple[list[torch.Tensor], bool]:
+    """The tensors to start from, and whether they came as a list."""
+    several = not isinstance(x0, torch.Tensor)
+    starts = list(x0) if several else [x0]
+    for x in starts:
+        if x.dtype not in _DTYPES:
+            raise TypeError(f"{solver} works on real or complex numbers, not {x.dtype}")
+    if len({x.device for x in starts}) > 1:
+        raise ValueError(f"{solver} takes unknowns on one device")
+    return starts, several
+
+
+def in_the_image(loss, x: torch.Tensor) -> bool:
+    """Whether all of the objective can be formed in C++ from ``A.N`` and ``A.H y``."""
+    if not (isinstance(loss, Misfit) and x.is_complex()):
+        return False
+    same = x.dtype == loss.y.dtype and x.device == loss.y.device
+    return same and isinstance(loss.F, LinearOperator) and bool(_native.library(x))
+
+
+def both(loss, given, xs: list[torch.Tensor], valued: bool):
+    """The value of ``loss(given)``, a tensor, and the gradients for ``xs``, None where
+    it does not depend on one."""
+    if isinstance(loss, Misfit) and isinstance(given, torch.Tensor):
+        with torch.no_grad():
+            value, g = loss._slope(xs[0].detach(), valued)
+        return torch.tensor(value, dtype=torch.float64), [g]
+    with torch.enable_grad():
+        value = loss(given)
+        if value.dim() or value.is_complex():
+            raise ValueError("the loss is one real number")
+        # Outside of the update, which must not be recorded.
+        return value, torch.autograd.grad(value, xs, allow_unused=True)
 
 
 def _own(x: torch.Tensor) -> torch.Tensor:

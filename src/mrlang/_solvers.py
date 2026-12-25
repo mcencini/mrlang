@@ -46,10 +46,16 @@ from ._runtime import solver_library
 Operator = Callable[[torch.Tensor], torch.Tensor]
 
 
-def _above_rounding(tol: float, b: torch.Tensor) -> float:
-    """The tolerance of a linear solve, at least one unit in the last place of ``b``."""
+def _above_rounding(tol: float, b: torch.Tensor, units: float = 1.0) -> float:
+    """The tolerance of a linear solve, at least so many units in the last place of
+    ``b``."""
     kept = b.dtype if b.dtype.is_floating_point or b.dtype.is_complex else torch.float32
-    return max(float(tol), torch.finfo(kept).eps)
+    return max(float(tol), units * torch.finfo(kept).eps)
+
+
+#: What rounding leaves of the residual where nothing regularizes a system, in units in
+#: the last place: ``ROUNDING`` in runtime/common/passes.h.  Going on may be harmful.
+_NOISE = 4.0
 
 
 def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -129,9 +135,9 @@ def cg(
     ``x0`` gets no gradient, and there are
     no second derivatives.
     """
-    tol = _above_rounding(tol, b)
-    moves = torch.is_grad_enabled() and _moves(normal)
     given = plain(lam)
+    tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
+    moves = torch.is_grad_enabled() and _moves(normal)
     # Bound for where it is applied: the shape alone, no copy of b.
     like = b if device is None else b.new_empty(1, device=device).expand(b.shape)
     if isinstance(normal, LinearOperator) and _leading(normal, b) is not None:
@@ -331,6 +337,8 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0)
     z = r if precond is None else precond.op(r)
     p = z.clone()
     rs = _dot(r, z)
+    # Nothing regularizes it: further steps are rounding, and may be long.
+    noise = 0.0 if lam else (_above_rounding(0, b, _NOISE) ** 2) * _dot(b, b)
     stop = (tol * torch.linalg.vector_norm(b)) ** 2 if tol > 0 else None
     if drop:
         left = drop**2 * _dot(r, r)
@@ -347,6 +355,8 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0)
         # After the step, as in BART: a warm start always moves at least once,
         # which ADMM needs to keep going.
         if stop is not None and (i + 1) % check == 0 and bool(size <= stop):
+            break
+        if bool(size <= noise):
             break
         z = r if precond is None else precond.op(r)
         rs_new = size if precond is None else _dot(r, z)
@@ -386,7 +396,7 @@ def max_eig(
         like = like + 0j  # what it makes of a real image may be complex
     r = _native.noise(like, seed)
     normal = _fitted(normal, like)
-    with _stream.reserve(like, 4), torch.no_grad():
+    with _stream.reserve(like, 3), torch.no_grad():
         if is_real(like):
             pairs = Pairs(like)
             few = pairs.join(r)
@@ -465,6 +475,11 @@ def _counted(prior):
     return prior._counted() if hasattr(prior, "_counted") else prior
 
 
+def _one_prior(prior, who: str, several: str) -> None:
+    if isinstance(prior, list | tuple):
+        raise TypeError(f"{who} takes one prior: for several use {several}")
+
+
 def _check_untransformed(prior, shape) -> None:
     """Proximal gradient steps take a prior on the image itself."""
     if hasattr(prior, "prox") and prior.transform(shape) is not None:
@@ -534,6 +549,7 @@ def fista(
     """
     if not 0.0 < continuation <= 1.0:
         raise ValueError("continuation is a fraction, above 0 and at most 1")
+    _one_prior(prior, "mr.fista", "mr.admm or mr.pridu")
     _check_untransformed(prior, tuple(b.shape))
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
@@ -636,7 +652,7 @@ def _proximal(prior) -> bool:
 
     if type(prior) is P.Parts:
         return all(p is None or _proximal(p) for _, p in prior.parts)
-    if type(prior) is P.LocallyLowRank:
+    if type(prior) in (P.LocallyLowRank, P.LocallySparse):
         return prior.window is None
     known = (P.L1, P.L2, P.Wavelet, P.NonNegative, P.RealAbove, P.Box, P.Ball)
     return type(prior) in known
@@ -648,7 +664,10 @@ def _library_prior(prior) -> bool:
     from .priors import Prior
 
     known = type(prior).__module__ == Prior.__module__
-    return known and not hasattr(prior, "denoiser")
+    several = getattr(prior, "priors", ())
+    return (
+        known and not hasattr(prior, "denoiser") and all(map(_library_prior, several))
+    )
 
 
 def _fixed(prior) -> bool:
@@ -867,7 +886,7 @@ def admm(
     Each iteration solves ``(A^H A + rho sum_j G_j^H G_j) x = b + rho sum_j
     G_j^H (z_j - u_j)`` by at most ``cg_iters`` (10) warm-started
     conjugate-gradient steps, which end once the residual has fallen to
-    ``cg_drop`` (0.1) times what the warm start left: a few iterations more than
+    ``cg_drop`` (0.3) times what the warm start left: a few iterations more than
     with exact solves reach the same distance from the solution, for a third to
     two thirds of the products with ``A.N``.  They also end once it is below ``cg_tol``
     times the right-hand side.  That is 1e-7 here, for rounding alone: a warm
@@ -895,7 +914,9 @@ def admm(
       thresholds of the priors are made a fifth of the image's size, for one more
       product with ``A.N``: over total variation, wavelets and low rank, weights
       a hundredfold apart and four encodings this took 16 to 60 % more iterations than
-      the best value.  It is 0.5, as in BART, for priors without a threshold.
+      the best value.  Of several priors each behind finite differences has its own,
+      and those on the image share theirs.  It is 0.5, as in BART, for priors without a
+      threshold.
     - ``alpha``: over-relaxation; 1 is plain ADMM.
     - ``abstol``, ``reltol``: stop when the primal and the dual residual are
       both below their tolerance.  Both zero: never.
@@ -952,7 +973,7 @@ def admm(
     if dynamic_tau and not dynamic_rho:
         raise ValueError("dynamic_tau sets the factor of dynamic_rho: ask for both")
     if cg_drop is None:
-        cg_drop = 0.1 if cg_iters is None and cg_tol is None else 0.0
+        cg_drop = 0.3 if cg_iters is None and cg_tol is None else 0.0
     if not 0 <= cg_drop < 1:
         raise ValueError("cg_drop is a fraction, or 0 for none")
     # A given number of steps means those of plain conjugate gradients.
@@ -966,7 +987,7 @@ def admm(
     recording = torch.is_grad_enabled() and _reaches(normal, b, priors)
     device = _stream._device(b.device if device is None else torch.device(device))
     if rho is None:
-        rho = _fitting_rho(_fitted(normal, b), b, priors, device)
+        rho, priors = _fit(_fitted(normal, b), b, priors, device)
         rhos = [rho]
     balance = _Balance(
         abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
@@ -1193,34 +1214,61 @@ def _run_admm(
 THRESHOLD = 0.2
 
 
-@torch.no_grad()
+def _fit(normal, b, priors, device):
+    """ADMM's ``rho`` where nobody gives one, and the ``priors``, of which those behind
+    finite differences come with others: ``s G`` with a weight that is ``s`` times
+    smaller is the same prior, with a ``rho`` that is ``s^2`` times larger.  So every
+    prior has nearly the one that fits it; those on the image share theirs."""
+    found = _rhos(normal, b, priors, device)
+    several = sum(r is not None for r in found) > 1
+    free = [several and hasattr(p, "_rescaled") for p in priors]
+    fixed = [r for r, f in zip(found, free, strict=True) if not f]
+    rho = _mean(fixed if any(r is not None for r in fixed) else found)
+    return rho, [
+        p._rescaled(math.sqrt(r / rho)) if f and r is not None else p
+        for p, r, f in zip(priors, found, free, strict=True)
+    ]
+
+
+def _mean(rhos) -> float:
+    logs = [math.log(r) for r in rhos if r is not None]
+    return math.exp(math.fsum(logs) / len(logs)) if logs else 0.5
+
+
 def _fitting_rho(normal, b, priors, device) -> float:
-    """ADMM's ``rho`` where nobody gives one.  With twice the image and twice the
+    """One ``rho`` for all ``priors``."""
+    return _mean(_rhos(normal, b, priors, device))
+
+
+@torch.no_grad()
+def _rhos(normal, b, priors, device) -> list[float | None]:
+    """The ``rho`` that fits each prior, or None.  With twice the image and twice the
     weight the iterations are the same ones, and so it follows their ratio.  The size
-    is that of the first steepest-descent step, ``b |b|^2 / <b, N b>``, there where
-    there is something: ``sqrt(sum |x|^4 / sum |x|^2)`` does not depend on how much of
-    the image is empty.  Images that the prior looks at one by one, such as the
-    coefficients of a basis, may be of very different sizes: their mean counts."""
+    is that after five conjugate-gradient steps: with a basis and data off the grid
+    the first one is ten times too small.  It is taken there where there is something:
+    ``sqrt(sum |x|^4 / sum |x|^2)`` does not depend on how much of the image is
+    empty.  Images that the prior looks at one by one, such as the coefficients of a
+    basis, may be of very different sizes: their mean counts."""
     shape = tuple(b.shape)
     found = [getattr(p, "_strength", lambda _: None)(shape) for p in priors]
-    found = [(s, p) for s, p in zip(found, priors, strict=True) if s]
-    if not found:
-        return 0.5
+    made: list[float | None] = [None] * len(priors)
+    if not any(found):
+        return made
     b = b.detach()
-    with _stream.reserve(b, 2, device):
-        v = b.to(device)
-        step = _ratio(_dot(v, v), _dot(v, normal(v)))
-        most = v.abs().max()
-        square = (v / most).abs().square_()
-        logs = 0.0
-        for strength, prior in found:
-            seen = prior._looks_along(shape)
-            sizes = _ratio(square.square().sum(seen), square.sum(seen)).sqrt_()
-            image = float(most) * float(step) * float(sizes.mean())
-            if not image > 0:
-                return 0.5
-            logs += math.log(strength / (THRESHOLD * image)) / len(found)
-    return math.exp(logs)
+    v = cg(normal, b, iters=5, device=device)
+    most = v.abs().max()
+    if not most > 0:
+        return made
+    square = (v / most).abs().square_()
+    for i, (strength, prior) in enumerate(zip(found, priors, strict=True)):
+        if not strength:
+            continue
+        seen = prior._looks_along(shape)
+        sizes = _ratio(square.square().sum(seen), square.sum(seen)).sqrt_()
+        image = float(most) * float(sizes.mean())
+        if image > 0:
+            made[i] = strength / (THRESHOLD * image)
+    return made
 
 
 def _inner(cg_iters: int | None, cg_tol: float | None, cg_drop: float, precond):

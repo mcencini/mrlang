@@ -970,7 +970,7 @@ target too) plus a penalty on power (`pen_l2`).  From mrlang: the simulator
 is `mr.spinors` with its own gradient, the descent is `mr.adam`, and a peak
 limit is the projection `mr.priors.Ball` after each step, where
 AutoDiffPulses maps the amplitude through a tangent and descends with
-L-BFGS (which mrlang's solver module does not have yet) and also moves the
+L-BFGS (`mr.lbfgs`, built later and not tried here) and also moves the
 gradient waveform (not done here).  The best pulse seen is returned, so the
 result is never worse than its start.
 

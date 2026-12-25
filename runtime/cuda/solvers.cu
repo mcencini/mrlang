@@ -16,6 +16,7 @@
 #include <numeric>
 
 #include "../adam.h"
+#include "../lbfgs.h"
 #include "../layers.h"
 #include "../smooth.h"
 #include "../varpro.h"
@@ -539,6 +540,11 @@ EXPORT int64_t mrlang_cuda_descent(Descent *f, void *scalars, void *stream) {
   return checked(descent(v, *f));
 }
 
+EXPORT int64_t mrlang_cuda_lbfgs(Lbfgs *f, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(lbfgs(v, *f));
+}
+
 /// See Stored: a block of threads takes one run after the other.
 __global__ void k_halve(const Complex<float> *x, Stored to, int64_t n) {
   __shared__ int32_t shared[WIDTH];
@@ -631,3 +637,6 @@ EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol,
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }
+
+/// Whether they know PROX_AVERAGE.
+EXPORT int mrlang_cuda_averages(void) { return 1; }

@@ -26,10 +26,13 @@ import torch  # noqa: E402
 #: The pass's options; ``None`` leaves it out.
 WAYS = {
     "before": None,
-    "4x2": "sums=4 coils=2",
+    "4x2": "sums=4 coils=2 along=1",
     "4x4": "sums=4 coils=4",
     "8x2": "sums=8 coils=2",
     "2x2": "sums=2 coils=2",
+    "along2": "along=2",
+    "along4": "along=4",
+    "along2x8": "sums=8 along=2",
 }
 #: Name: lines or coils, sums, terms, places.
 CASES = {

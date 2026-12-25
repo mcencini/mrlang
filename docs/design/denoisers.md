@@ -57,6 +57,9 @@ arrays of that size.
 - `batch`, `graphs` and `channels_last` are `"auto"`: the first passes over patches of a
   shape are timed, one change is tried at a time, and one that needs more memory is kept
   only if it is a tenth faster. A pass that does not fit the memory is split.
+  More patches are tried again in a later call if the program was seen to take more than
+  the first one knew of. A graph that is not kept between calls is charged three times
+  its recording (A40, 8 patches of 32^3, 224 a call: recorded in 13 ms, a call 42 longer).
 - In training, only the image is kept, and each patch runs again for its gradient, so a
   volume takes the memory of one pass.
 

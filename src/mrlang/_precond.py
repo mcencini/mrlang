@@ -99,6 +99,7 @@ class Circulant:
 
     #: Whether it serves one linear system and may spend its spectrum on it.
     once = False
+    taken = False  # its spectrum has become an inverse
 
     def __init__(self, A: LinearOperator, *, floor: float = 1e-4) -> None:
         if not 0.0 < floor < 1.0:
@@ -247,6 +248,9 @@ class _Bound:
                 s = _symbol(g, c.ishape, c.ndim, device)
                 self.symbol = s if self.symbol is None else self.symbol.add_(s)
         # Where only this system needs the spectrum, its inverse takes its place.
+        if c.once and c.taken:
+            raise RuntimeError("this preconditioner is for one linear system")
+        c.taken = c.once
         self.weights = self.spectrum if c.once else torch.empty_like(self.spectrum)
         if c.coupled:
             F = _centred(c.shape, c.ndim)
@@ -340,6 +344,18 @@ class Voxelwise:
     ``cg_iters`` products each. ``rho`` is the weight that couples its two halves, in
     units of the images' energy per voxel; any gives the same solution. Holds the
     matrices' factors in bfloat16, 12 bytes a voxel for three parameters.
+
+    Its maps are not those of BART's ``moba``.  That, as ``irgnm`` without this,
+    stops ``fista`` while T2, and T1 where it is short, still move; this gets
+    closer to the solution of the same problem.  Where the model fits the data
+    that is closer to the truth.  Where it does not, stopping early hides it: in
+    BART's scan of the NIST phantom the tube with a T1 of 196 ms reads 220 ms by
+    ``fista`` and 159 ms by this.  3000 more steps of ``fista`` make the objective
+    0.5 % smaller and lead it to 156 ms, too; on data simulated from known maps
+    of the same phantom this finds them.  Leave it out to compare with BART.
+
+    More ``iters`` are not always better: from a start far away they can follow
+    the first, wrong linear steps too far and end at a T1 without bounds.
     """
 
     def __init__(self, rho: float = 0.02, iters: int = 5, cg_iters: int = 3) -> None:
@@ -394,8 +410,8 @@ class WithinVoxels(LinearOperator):
         out = torch.empty_like(x)
         torch.div(x[P:], self.other, out=out[P:])
         order = [*range(self.reals, P), *range(self.reals)]
-        for at in range(0, self.factor[0].numel(), 1 << 22):
-            v = slice(at, at + (1 << 22))
+        for at in range(0, self.factor[0].numel(), 1 << 20):
+            v = slice(at, at + (1 << 20))
             M = self.factor.flatten(1)[:, v].float()
             turn = self.phase.reshape(-1)[v]
             r = [x[i].reshape(-1)[v] for i in order]
@@ -468,7 +484,7 @@ def chosen(
         return normal._kept[device, "circulant"]
     # What stays, and what it is made with before the solver has any arrays.
     free = _stream.budget(device)
-    if size > free // 8 or size + 4 * b.nbytes > free // 2:
+    if size > _stream.spare(device) // 8 or size + 4 * b.nbytes > free // 2:
         return None
     if _device(normal, None).type != device.type:
         return None  # weights that are streamed to the card

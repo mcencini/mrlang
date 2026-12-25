@@ -56,7 +56,7 @@ enum OpKind : int32_t {
   // A shrinkage z of w that no array holds.  size: an image, of `terms` directions
   FACTORS = 12, // out = what is taken off each entry of w = in_0, as a factor
   SETTLE = 13,  // out, a field, takes the sweep for LIFT(-in_0, -out, c_0 z + c_1 w)
-  DIVERGE = 14, // out = G^H (c_0 z + c_1 w - the field in_0, if any)
+  DIVERGE = 14, // out = G^H (c_0 z + c_1 w - the field in_0, if any);  or with `part`, G^H's field
   CURVE = 15,   // out = c_0 G^H G in_0
   STEP = 16,    // out = the proximal step `prox` with the length t, applied to out
   BACK = 17,    // out = the transpose of its derivative at in_0, applied to out

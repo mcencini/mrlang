@@ -64,7 +64,8 @@ def test_steps_in_one_loop(name, warm, monkeypatch):
     net = mr.Unrolled(BLOCKS[name](A, (-3, -2, -1)), 9)
     loops = Loops(monkeypatch)
     got = net(A.N, b, x0)
-    less = "admm" in name  # which ends with the last solve
+    # Which end with the last solve, or the last image.
+    less = name.startswith(("admm", "pridu"))
     assert loops.found == [(9 - less, False)]
     assert torch.equal(b, given) and (x0 is None or torch.equal(x0, 0.1 * given))
     loops.on = False
@@ -222,7 +223,30 @@ def test_a_network_is_called_from_the_loop(name, monkeypatch):
         want = mr.Unrolled(block, 5)(A.N, b)
     assert count == net.seen
     assert all(done >= 4 for done, _ in loops.found) and loops.found
-    assert float((x - want).norm()) <= 1e-6 * float(want.norm())
+    # Alone, a primal-dual step forms the dual before the network, not where it is read.
+    exact = 3e-6 if name == "pridu" else 1e-6
+    assert float((x - want).norm()) <= exact * float(want.norm())
+
+
+@pytest.mark.parametrize("prior, most", [("tv", 6), ("tgv", 17)])
+def test_what_primal_dual_steps_hold(prior, most, monkeypatch):
+    """In images, with ``b``: four, the factors, a half for each entry of a dual,
+    and for the field and what it is extrapolated to three each."""
+    A, b = problem("cpu", (16, 16, 12))
+    of = P.TotalVariation if prior == "tv" else P.TotalGeneralizedVariation
+    held, repeat = [], _tape.Compiled.repeat
+
+    def seen(self, *args, **kwargs):
+        sizes = [torch.Size(s).numel() for s in self.cells]
+        held.append(sum(sizes) / b.numel())
+        return repeat(self, *args, **kwargs)
+
+    monkeypatch.setattr(_tape.Compiled, "repeat", seen)
+    got = mr.pridu(A.N, b, of((0, 1, 2), 0.05), iters=20)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    want = mr.pridu(A.N, b, of((0, 1, 2), 0.05), iters=20)
+    assert held[0] <= most + 1 and held[0] < held[1]
+    assert float((got - want).norm()) < 1e-4 * float(want.norm())
 
 
 @pytest.mark.parametrize("anderson", [0, 3])

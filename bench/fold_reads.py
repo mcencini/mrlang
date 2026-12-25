@@ -6,9 +6,10 @@
 Interleaved shots of an undersampled scan fold many places of the image onto one:
 ``in_three_any`` (runtime/cuda/lines/fold.cuh) sums over them, transforms the short
 lines and takes them back to the image.  Its two outer passes read all coil maps
-once each and do little else, so they should take what the memory takes.  On the A40
-they take twice that, and the kernels by hand (runtime/cuda/rigid.cu) 1.6 times less.
-This times the two passes alone in several forms, to see which difference it is:
+once each and do little else, so they should take what the memory takes.  The whole
+normal takes 7.2 ms on an A40 with 12 coils, 19.2 with 32, where the kernels by hand
+(runtime/cuda/rigid.cu) take about 4.5 and 11.  This times the two passes alone in
+several forms, to see whether the reading is to blame:
 
 - ``coils``: how many coils a thread has in registers at a time, and ``places``: of
   how many places it asks for the maps before it uses the first;
@@ -17,6 +18,12 @@ This times the two passes alone in several forms, to see which difference it is:
 - ``staged``: on the way back a thread keeps some places and goes over the coils, with
   the sums of its warp in shared memory (``k_spread`` of rigid.cu), and does not go
   over the places with the sums of all coils in registers.
+
+It is not.  A40, 12 and 32 coils: the form that `in_three_any` has takes 1.25 and
+3.19 ms there, 1.27 and 3.42 back, 87 to 93 % of the speed of reading the maps in a
+row, and none of the others is more than 4 % faster.  So 4.7 of the 7.2 ms
+are spent elsewhere:
+``--whole`` lists the time of every kernel in the real normal operator.
 
 An experiment; not part of the package.  The kernels are compiled here by NVRTC, which
 comes with PyTorch.  One JSON line a form: ms, GB/s, registers a thread.
@@ -316,12 +323,45 @@ FORMS = [
 ]
 
 
+def whole(shape, coils, times=10):
+    """Every kernel that ``A.N`` of the library runs for a shot of three, regular
+    lines, by PyTorch's profiler, a line each: how often a call and ms a call."""
+    import mrlang as mr
+    from bench_motion import shots
+    from torch.profiler import ProfilerActivity, profile
+
+    mask = shots(shape)[0][:, :, None].float().cuda()
+    maps = torch.randn(coils, *shape, dtype=torch.complex64, device="cuda")
+    N = mr.Sense(maps, mask=mask).N
+    x = torch.randn(*shape, dtype=torch.complex64, device="cuda")
+    for _ in range(3):
+        N(x)
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(times):
+        N(x)
+    torch.cuda.synchronize()
+    print(json.dumps({"A.N ms": 1e3 * (time.perf_counter() - start) / times}))
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+        for _ in range(times):
+            N(x)
+        torch.cuda.synchronize()
+    for e in p.key_averages():
+        if e.self_device_time_total:
+            ms = e.self_device_time_total / 1e3 / times
+            row = {"kernel": e.key, "a call": e.count / times, "ms": round(ms, 3)}
+            print(json.dumps(row))
+
+
 def main():
     parse = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parse.add_argument("--shape", type=int, nargs=3, default=(32, 432, 496))
     parse.add_argument("--fold", type=int, nargs=2, default=(2, 12))
     parse.add_argument("--coils", type=int, default=12)
+    parse.add_argument("--whole", action="store_true", help="the real operator")
     args = parse.parse_args()
+    if args.whole:
+        return whole(tuple(args.shape), args.coils)
     (nz, ny, nx), (fz, fy), coils = args.shape, args.fold, args.coils
     many, short = fz * fy, nz // fz * (ny // fy)
 

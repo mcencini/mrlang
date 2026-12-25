@@ -10,6 +10,7 @@
 
 #include "../adam.h"
 #include "../layers.h"
+#include "../lbfgs.h"
 #include "../smooth.h"
 #include "../varpro.h"
 #include "../wavelet.h"
@@ -47,11 +48,23 @@ constexpr int64_t RUN = 512; // groups shrunk at a time
 /// overlap for all it knows.
 template <int Out, class F>
 inline __attribute__((always_inline)) void entries(int64_t from, int64_t to, double *sums, F f) {
-  static_assert(Out <= 3);
+  static_assert(Out <= 3 || Out == 4 || Out == 8);
   if constexpr (Out == 0) {
 #pragma omp simd
     for (int64_t i = from; i < to; ++i)
       f(i, nullptr);
+  } else if constexpr (Out > 3) {
+    real a = 0, b = 0, c = 0, d = 0, e = 0, g = 0, h = 0, k = 0;
+#pragma omp simd reduction(+ : a, b, c, d, e, g, h, k)
+    for (int64_t i = from; i < to; ++i) {
+      real s[8] = {};
+      f(i, s);
+      a += s[0], b += s[1], c += s[2], d += s[3];
+      e += s[4], g += s[5], h += s[6], k += s[7];
+    }
+    const double all[8] = {a, b, c, d, e, g, h, k};
+    for (int o = 0; o < Out; ++o)
+      sums[o] += all[o];
   } else {
     real a = 0, b = 0, c = 0;
 #pragma omp simd reduction(+ : a, b, c)
@@ -1045,6 +1058,9 @@ struct Cpu : Passes<Cpu> {
 /// Whether the loops tell a kernel what it may do with its arrays (`Step::how`).
 EXPORT int mrlang_cpu_tells() { return 1; }
 
+/// Whether they know PROX_AVERAGE.
+EXPORT int mrlang_cpu_averages() { return 1; }
+
 EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                              int64_t check, int threads) {
   Cpu v{threads};
@@ -1102,6 +1118,11 @@ EXPORT int64_t mrlang_cpu_downhill(Smooth *f, void **buffers, int threads) {
 EXPORT int64_t mrlang_cpu_descent(Descent *f, int threads) {
   Cpu v{threads};
   return v.done(descent(v, *f));
+}
+
+EXPORT int64_t mrlang_cpu_lbfgs(Lbfgs *f, int threads) {
+  Cpu v{threads};
+  return v.done(lbfgs(v, *f));
 }
 
 /// See Stored; arrays of single precision, in either library.

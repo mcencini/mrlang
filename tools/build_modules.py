@@ -1,5 +1,6 @@
 """Build the hand-written modules: the locally-low-rank prior
-(runtime/low_rank.h), wavelets of any size (runtime/wavelet.h), the solvers
+(runtime/low_rank.h) and thresholds of transformed blocks
+(runtime/block_transform.h), wavelets of any size (runtime/wavelet.h), the solvers
 (runtime/solvers.h), steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
@@ -43,6 +44,7 @@ MODULES = (
     "call",
     "design",
     "low_rank",
+    "block_transform",
     "networks",
     "solvers",
     "solvers64",

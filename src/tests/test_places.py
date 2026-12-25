@@ -65,6 +65,35 @@ def _close(a, b, limit):
     assert (a - b).norm() / a.norm() < limit
 
 
+@pytest.mark.parametrize("size", [2, 30])
+@pytest.mark.parametrize("axis", [0, 2])
+@pytest.mark.parametrize("scaled", [True, False])
+@pytest.mark.parametrize(
+    "how", [{}, {"overlapping": True}, {"window": 2}, {"average": True}]
+)
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+def test_low_rank_blocks_within_the_slices(both, size, axis, scaled, how, solver):
+    """The coefficients of a block of a slice across the readout: as many blocks as in
+    the whole image give the weight, and all parts have the same random shifts."""
+    E, b, flat, _ = _problem(3, axis)
+
+    def run():
+        weight = 0.3 if scaled else 2.0
+        given = {k: v for k, v in how.items() if k != "average"}
+        p = P.LocallyLowRank(flat, weight, (0,), block=4, scaled=scaled, **given)
+        if "average" in how:
+            other = P.LocallySparse(flat, 0.5, (0,), block=4, seed=2)
+            p = P.Average(p, other, P.Wavelet(flat, 0.1, seed=3))
+        if solver == "fista":
+            return mr.fista(E.N, b, p, step=0.02, iters=6)
+        return mr.admm(E.N, b, p, rho=0.5, iters=4, cg_iters=30, cg_tol=0)
+
+    whole, parts = both(run, size)
+    _close(whole, parts, 2e-5 if solver == "fista" else 2e-3)
+    free = mr.fista(E.N, b, P.L1(0.0), step=0.02, iters=6)
+    assert solver == "admm" or (free - whole).norm() > 0.05 * whole.norm()
+
+
 @pytest.mark.parametrize("size", [2, 4, 30])
 @pytest.mark.parametrize("rank, axis", [(0, 0), (0, 2), (3, 1), (3, 2)])
 @pytest.mark.parametrize("prior", ["l1", "wavelet", "bound"])
