@@ -61,10 +61,8 @@ def main():
             run(back)
             times.append(time.perf_counter() - start)
         what = "with the gradient" if back else "forward"
-        ms = 1e3 * min(times)
-        print(
-            f"{a.prior} {n} places={a.places}: {what} {ms:.0f} ms, {peak.most():.0f} MiB"
-        )
+        took = f"{1e3 * min(times):.0f} ms, {peak.most():.0f} MiB"
+        print(f"{a.prior} {n} places={a.places}: {what} {took}")
 
 
 if __name__ == "__main__":
