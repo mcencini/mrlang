@@ -631,7 +631,9 @@ def test_detached_steps():
 def test_copies_and_pickles():
     import io
 
-    D = mr.Denoiser(nn.Conv2d(2, 2, 3, padding=1), 4, spatial=2, device="cpu", seed=3)
+    D = mr.Denoiser(
+        nn.Conv2d(2, 2, 3, padding=1), 4, spatial=2, device="cpu", seed=3, batch=1
+    )
     x = cplx(8, 8, seed=12)
     with torch.no_grad():
         D(x)
