@@ -1230,3 +1230,17 @@ def test_patches_together_in_a_gradient(monkeypatch, best, spare, count):
     monkeypatch.setattr(_stream, "spare", lambda _: spare * mib)
     monkeypatch.setattr(_stream, "budget", lambda _: 6000 * mib)
     assert job._recorded_at_once(500 * mib, 100 * mib) == count
+
+
+def test_a_batch_of_ones_own_leaves_the_rest_to_be_found(monkeypatch):
+    """Passes of that many patches are the ones that are timed."""
+    now = [0.0]
+    monkeypatch.setattr(_denoiser._Pace, "_clock", staticmethod(lambda _: now[0]))
+    D = mr.Denoiser(nn.Identity(), 8, batch=4)
+    D._cost[(8, 8, 8), False] = 1 << 20
+    pace = D._open((8, 8, 8), 100)
+    pace.kinds = ["graph"]  # as on a card
+    for _ in range(20):
+        now[0] += 1.0 if pace.now.graph else 6.0
+        pace.stop(torch.device("cpu"), 4)
+    assert not pace.kinds and pace.now == _denoiser._Way(4, graph=True)

@@ -6,6 +6,7 @@ encodings' solves and the denoiser take forward and backward, and what is held t
         [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
         [how=unrolled|deq|pnp] [anderson=0] [net=unet|drunet|wcrr] [held=1]
         [rule=each|all] [profile=1] [tol=auto|1e-3] [precond=none]
+        [graphs=0|1] [trace=1]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
@@ -178,6 +179,7 @@ def network():
         net = mr.nets.WCRR.pretrained().to(device).requires_grad_(True)
         return net, mr.priors.SmoothPrior(net, 1e-3, sigma=0.05)
     how = {"batch": int(given["batch"])} if "batch" in given else {}
+    how |= {"graphs": given["graphs"] == "1"} if "graphs" in given else {}
     how |= {"device": device, "dtype": torch.bfloat16, "randshift": False}
     if kind == "drunet":  # each coefficient by itself
         net, how["channels"], level = mr.nets.DRUNet(2).to(device), 0, 0.05
@@ -185,6 +187,27 @@ def network():
         net, how["channels"], level = mr.nets.UNet(2 * rank).to(device), 1, None
     D = mr.Denoiser(net, patch, scale=None, **how)
     return net, mr.priors.ImplicitPrior(D, sigma=level)
+
+
+def traced() -> None:
+    """Prints what the denoiser times and what it decides by that, and every call."""
+    judge, run = _denoiser._Pace._judge, _denoiser._Job.run
+
+    def judged(pace, rate):
+        was, load = pace.now, pace.load()
+        changed = judge(pace, rate)
+        recording, best = f"{1e3 * pace.recording:.0f} ms", pace.best
+        print(f"  {was}: {rate:.0f} patches/s, recording {recording}; best {best}")
+        print(f"    {load}; next {pace.now}, left {pace.kinds}", flush=True)
+        return changed
+
+    def called(job, out):
+        start = time.perf_counter()
+        run(job, out)
+        took, now = time.perf_counter() - start, job.pace and job.pace.now
+        print(f"  {len(job.units)} patches in {1e3 * took:.0f} ms, {now}", flush=True)
+
+    _denoiser._Pace._judge, _denoiser._Job.run = judged, called
 
 
 def paces(prior):
@@ -229,6 +252,8 @@ def main() -> None:
         print(f"CUDA's own memory: {ours:.0f} MiB")
     N, b, x = encoding()
     net, prior = network()
+    if "trace" in given:
+        traced()
     kind = given.get("how", "unrolled")
     tol = {"deq": 1e-5}.get(kind, 0.0)
     if "tol" in given:  # "auto": what a user gets who asks for nothing

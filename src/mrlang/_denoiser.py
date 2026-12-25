@@ -672,7 +672,9 @@ class Denoiser(nn.Module):
                 kinds.append("batch")
             if graphs:  # which more patches may have made pointless
                 kinds.append("plain")
-            pace = self._pace[shape] = _Pace(kinds, self.channels_last is True)
+            batch = 1 if self.batch == "auto" else self.batch
+            pace = _Pace(kinds, self.channels_last is True, batch)
+            self._pace[shape] = pace
 
         def load() -> _Load:
             limit = self._limit.get(shape, _UNLIMITED)
@@ -1332,9 +1334,9 @@ class _Pace:
     LONG = 6  # passes in a call from which they are timed together, as they overlap
     SETTLE = 2  # passes before a clock starts: kernels load, libraries set up
 
-    def __init__(self, kinds: Sequence[str], last: bool = False) -> None:
+    def __init__(self, kinds: Sequence[str], last=False, batch: int = 1) -> None:
         self.kinds = list(kinds)
-        self.now = self.best = _Way(last=last)
+        self.now = self.best = _Way(batch, last=last)
         self.rate = None  # patches per second, the best way
         self.long, self.load, self.recording = False, _Load, 0.0
         self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
