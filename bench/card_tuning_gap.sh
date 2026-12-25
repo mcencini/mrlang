@@ -4,6 +4,8 @@
 #   one96/lines_cuda.so  one kernel for all lengths, 96 registers (as before)
 #   one64/lines_cuda.so  the same held to 64: long odd factors spill
 #   split/lines_cuda.so  common lengths with kernels of their own at 64
+#   straight/lines_cuda.so  split, and passes from the card's memory straight into
+#                        registers and back; the three rank 4 forms alone
 # One variant a process; every line gives time and whole-card peak together.
 prlimit --core=1:1 --pid $$; export PYTHONFAULTHANDLER=1 MRLANG_WISDOM=0
 . ~/mrlang-a40/env.sh; R=$HOME/mrlang-a40/tuning-gap; export PYTHONPATH=$R/src; cd $R
@@ -34,6 +36,10 @@ for S in "192 192 192 --coils 4" "256 256 256 --coils 2"; do
   done
   unset MRLANG_LINES_LIBRARY; W=cufftdx; gap --only $S
 done
+# Passes that load straight into registers: 512 has them (8 8 8), 384 not yet.
+lib straight; for T in "" "--tune threads=256" "--tune threads=320" "--tune threads=512"; do
+  gap --only 256 256 256 --coils 2 $T; done
+gap --only 256 256 256 --coils 2 --budget 8G
 # 3. Lengths with a long odd factor and flat images: what the one kernel at 64 costs there.
 export MRLANG_LINES=1
 for V in one96 one64 split; do lib $V; bench flat python bench/line_lengths.py cuda
