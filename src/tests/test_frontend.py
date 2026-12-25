@@ -1,6 +1,8 @@
 """The Python frontend: operators described in Python, run by kernels that
 were compiled ahead of time per operator form (tools/build_kernels.py)."""
 
+import math
+
 import mrlang as mr
 import pytest
 import torch
@@ -4390,3 +4392,67 @@ def test_samples_given_by_their_flat_places(basis):
     torch.testing.assert_close(A.N(v), C.N(v))
     with pytest.raises(ValueError, match="outside the grid"):
         mr.Sense(k, image, places=places + 960, basis=B, kernels=True)
+
+
+@pytest.mark.parametrize("shots", (32, 20))
+@pytest.mark.parametrize("form", ("basis", "auto"))
+def test_segments_of_a_readout_go_along_its_samples(shots, form):
+    """Weights of one readout, of 32 samples: with 32 shots they fit the shots
+    as well, and were applied to these; with 20 the basis was not taken."""
+    g = torch.Generator().manual_seed(0)
+    rand = lambda *s: torch.randn(*s, dtype=torch.complex64, generator=g)  # noqa: E731
+    traj = (torch.rand(shots, 32, 2, generator=g) - 0.5) * 14
+    A = mr.Sense(rand(4, 16, 16), traj=traj)
+    b, c, x = rand(3, 32), rand(3, 16, 16), rand(16, 16)
+    wanted = sum(b[s] * A(c[s] * x) for s in range(3))
+    S = mr.Segmented(A, b, c, form=form)
+    assert form == "auto" or any(
+        getattr(f, "basis", None) is not None for f in S._factors()
+    )
+    torch.testing.assert_close(S(x), wanted, rtol=1e-4, atol=1e-3)
+
+
+@pytest.mark.parametrize("form", ("basis", "auto", "chains"))
+@pytest.mark.parametrize("along", ("mask", "traj"))
+def test_one_segment_is_weighted_as_several_are(along, form):
+    """The weights of a lone segment were applied twice and the mask left out."""
+    g = torch.Generator().manual_seed(0)
+    rand = lambda *s: torch.randn(*s, dtype=torch.complex64, generator=g)  # noqa: E731
+    n = 8, 10
+    where = {
+        "mask": (torch.rand(n, generator=g) < 0.6).float(),
+        "traj": (torch.rand(6, 10, 2, generator=g) - 0.5) * 6,
+    }
+    A = mr.Sense(rand(3, *n), **{along: where[along]})
+    for count in (1, 2):
+        b, c, x = rand(count, 10), rand(count, *n), rand(*n)
+        wanted = sum(b[s] * A(c[s] * x) for s in range(count))
+        S = mr.Segmented(A, b, c, form=form)
+        torch.testing.assert_close(S(x), wanted, rtol=1e-4, atol=1e-4)
+        both = S.H(S(x))
+        assert (S.N(x) - both).norm() < 5e-3 * both.norm()
+
+
+@pytest.mark.parametrize("shots", (32, 20))
+def test_off_resonance_goes_along_the_readout(shots):
+    """Against the exact matrix, with as many shots as samples in one and not."""
+    n = 16
+    g = torch.Generator().manual_seed(0)
+    rand = lambda *s: torch.randn(*s, dtype=torch.complex64, generator=g)  # noqa: E731
+    traj, field = (torch.rand(shots, 32, 2, generator=g) - 0.5) * 14, rand(
+        n, n
+    ).real * 30
+    time, maps, x = torch.linspace(0, 8e-3, 32), rand(4, n, n), rand(n, n)
+    turns = 2j * math.pi * time.double()[:, None] * field.reshape(-1).double()
+    U, s, V = torch.linalg.svd(torch.exp(turns), full_matrices=False)
+    b = (U[:, :8] * s[:8]).T.to(torch.complex64).contiguous()
+    c = V[:8].reshape(8, n, n).to(torch.complex64)
+    A = mr.FieldCorrected(mr.Sense(maps, traj=traj), field, time, coefficients=(b, c))
+    r = torch.arange(n) - n // 2
+    at = torch.stack(torch.meshgrid(r, r, indexing="ij"), -1).reshape(-1, 2).flip(-1)
+    phase = -2j * math.pi * (traj.reshape(-1, 2).double() @ at.T.double()) / n
+    exact = torch.exp(phase + turns.repeat(shots, 1)) / n
+    y = (exact @ (maps * x).reshape(4, -1).T.to(torch.complex128)).T.reshape(
+        4, shots, 32
+    )
+    assert (A(x) - y).norm() < 5e-3 * y.norm()

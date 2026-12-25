@@ -756,6 +756,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     from ._shape import Reshape
 
     count, ndim, chain = int(b.shape[0]), len(encoding.ishape), encoding._factors()
+    if count == 1:  # nothing to put together: every factor counts as shared
+        return None
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
@@ -768,6 +770,16 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
                 return None
     device = (samples.traj if samples is not None else as_given(chain[-1])).device
     b, c = b.to(device), c.to(device)
+    if samples is not None and b.dim() - 1 <= len(samples.samples):
+        # Against the last axes, as ``Diagonal`` has it: a basis is read from the
+        # first, and where there are as many shots as samples in one both fit.
+        try:
+            b = b.reshape(
+                count, *(1,) * (len(samples.samples) + 1 - b.dim()), *b.shape[1:]
+            )
+            b = b.expand(count, *samples.samples)
+        except RuntimeError:
+            return None  # the chains say what does not fit
     try:
         ends = Diagonal(b[0], encoding.oshape), Diagonal(c[0], encoding.ishape)
     except ValueError:
