@@ -1232,8 +1232,8 @@ def _rhos(normal, b, priors, device) -> list[float | None]:
     """The ``rho`` that fits each prior, or None.  With twice the image and twice the
     weight the iterations are the same ones, and so it follows their ratio.  The size
     is that after a conjugate-gradient step, or up to five while the residual is more
-    than half of ``b``: with a basis and data off the grid the first one is ten times too
-    small.  It is taken there where there is something: ``sqrt(sum |x|^4 / sum |x|^2)``
+    than half of ``b``: with a basis and data off the grid the first one is ten times
+    too small.  It is taken there where there is something: ``sqrt(sum |x|^4 / sum |x|^2)``
     does not depend on how much of the image is empty.  Images that the prior looks at
     one by one, such as the coefficients of a basis, may be of very different sizes:
     their mean counts."""

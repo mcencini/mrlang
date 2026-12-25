@@ -1013,7 +1013,7 @@ def test_each_prior_has_a_rho_that_fits_it():
 
 
 def test_the_size_of_an_image_that_one_step_does_not_find():
-    """Eigenvalues far apart, as with a basis off the grid: ``rho`` follows the image."""
+    """Eigenvalues far apart, as with a basis off the grid: rho follows the image."""
     x = torch.ones(16, 16, dtype=torch.complex64)
     d = torch.full((16, 16), 0.01)
     d[:4] = 1.0
