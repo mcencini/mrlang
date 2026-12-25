@@ -1669,6 +1669,7 @@ bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Lengt
 /* The scratch volumes of the kernels of this library, kept between calls
  * and grown as needed; mrlang_lines_release frees them. */
 void* scratch(int slot, size_t bytes);
+size_t scratch_held(int slot);
 
 /* The stream the kernels run on: PyTorch's current one, set by the caller. */
 cudaStream_t stream(void);

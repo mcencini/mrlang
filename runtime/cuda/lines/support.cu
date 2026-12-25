@@ -191,6 +191,8 @@ void* scratch(int slot, size_t bytes)
 	return held[slot];
 }
 
+size_t scratch_held(int slot) { return card().sizes[slot]; }
+
 const cplx* twiddles(unsigned P)
 {
 	auto& tables = card().tables;

@@ -48,6 +48,12 @@ struct Tried {
 	}
 };
 
+/* A volume passes through the card's memory: a trial that its second-level
+ * cache holds (6 MiB of an A40, 50 of an H100) found 256 threads 5 % faster,
+ * and the operator was 2 % slower with them.  So a trial has this much of
+ * lines, if the scratch has. */
+static const size_t PAST_CACHES = (size_t)96 << 20;
+
 } // namespace mrlang_lines
 
 /* One launch of this kind, on zeros, with the blocks now set for it.  Its
@@ -65,20 +71,46 @@ extern "C" int mrlang_lines_try(int kind, int P, int count, int few)
 
 	/* As many lines as the launch, or as the smallest that is full. */
 	const size_t lines = (0 != few) ? (size_t)few : (size_t)MRLANG_LINES_FULL * processors();
-	const size_t rows = (0 != few) ? (lines / count) : ((lines / count + 15) / 16 * 16);
+	size_t rows = (0 != few) ? (lines / count) : ((lines / count + 15) / 16 * 16);
 
 	if (0 == rows)
 		return 1;
+
+	/* What the middle multiplies by lies behind the lines, as it does not
+	 * share their memory in a kernel, unless there is no room for it. */
+	const size_t entries = (size_t)count * (count + 1) / 2, room = scratch_held(0);
+	const size_t line = sizeof(cplx) * count * P;
+	const size_t more = (PASS_MIXED == kind) ? (sizeof(__nv_bfloat16) * entries * P) : ((PASS_INNER == kind) ? (sizeof(float) * P) : 0);
+
+	if (0 == few) {
+
+		const size_t wanted = PAST_CACHES / line, fits = room / (line + more);
+		const size_t taken = ((wanted < fits) ? wanted : fits) / 16 * 16;
+
+		rows = (taken > rows) ? taken : rows;
+	}
 
 	const size_t size = rows * count * P;
 	cplx* const v = (cplx*)scratch(0, sizeof(cplx) * size);
 	cudaStream_t s = stream();
 
-	if ((nullptr == v) || (cudaSuccess != cudaMemsetAsync(v, 0, sizeof(cplx) * size, s))) {
+	if (nullptr == v)
+		return 1;
+
+	const bool apart = rows * (line + more) <= room;
+	const void* const behind = apart ? (const void*)(v + size) : (const void*)v;
+
+	/* Once for the ways of a launch, not in the time of each. */
+	static unsigned long long zeroed = 0;
+	const unsigned long long now = ((unsigned long long)kind << 56) ^ ((unsigned long long)count << 48) ^ ((unsigned long long)few << 16) ^ (unsigned)P;
+
+	if ((zeroed != now) && (cudaSuccess != cudaMemsetAsync(v, 0, apart ? rows * (line + more) : rows * line, s))) {
 
 		cudaGetLastError();
 		return 1;
 	}
+
+	zeroed = now;
 
 	bool ok = false;
 
@@ -100,12 +132,12 @@ extern "C" int mrlang_lines_try(int kind, int P, int count, int few)
 		outer.centred = 0;
 		outer.first = 0;
 
-		/* The entries of the matrix share the scratch, over one another from
-		 * eight coefficients on. */
-		const size_t entry = rows * P, held = 4 * size, entries = (size_t)count * (count + 1) / 2;
-		const size_t apart = (1 < entries) ? ((held - entry) / (entries - 1)) : 0;
-		const size_t step = (apart < entry) ? apart : entry;
-		const Tried op = { reinterpret_cast<const float*>(v), reinterpret_cast<const __nv_bfloat16*>(v), (unsigned)count, step };
+		/* The entries of a matrix that shares the scratch lie over one another
+		 * from eight coefficients on. */
+		const size_t entry = rows * P, held = 4 * size;
+		const size_t between = (1 < entries) ? ((held - entry) / (entries - 1)) : 0;
+		const size_t step = (apart || (between >= entry)) ? entry : between;
+		const Tried op = { reinterpret_cast<const float*>(behind), reinterpret_cast<const __nv_bfloat16*>(behind), (unsigned)count, step };
 
 		ok = (PASS_INNER == kind) ? pass_inner(v, rows, (size_t)P, l, outer, op, s)
 			: pass_mixed(v, rows, (size_t)P, (unsigned)count, rows * P, l, outer, op, s);

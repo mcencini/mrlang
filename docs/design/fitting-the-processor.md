@@ -140,7 +140,10 @@ there are for each processor. The rule in `lines.cuh` (`threads_for`, `tile_of`,
    lost up to 18 %. An unknown launch runs by the rule and is noted.
 2. After the kernel, `_choices.blocks` takes the notes. `mrlang_lines_try`
    (`trial.cu`) runs one such pass on zeros in the scratch memory the kernel has
-   just used, so nothing is added to the peak. First the lines are chosen, then
+   just used, so nothing is added to the peak. It is as large as that memory
+   allows, up to 96 MiB, and has the matrix between coefficients behind the lines:
+   smaller trials ran in the card's cache and chose blocks that were 2 % slower in
+   the operator (192^3, rank 4). First the lines are chosen, then
    the threads, among 12 ways or fewer.
 3. `_choices.pick` times them and keeps the winner as wisdom, as it does for every
    other choice. The rule stays unless another is 3 % faster.
