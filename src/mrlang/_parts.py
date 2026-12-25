@@ -8,6 +8,7 @@ The module (``mr.Unrolled``, ``mr.FixedPoint``) has
 - ``_with(priors, divisor, tol)``: itself for a part of the image;
 - ``_run(normal, b, x0)``: the image, recorded where a gradient is wanted;
 - ``_keeps(parts, few)``: whether what all parts record waits for the gradient;
+- ``_rather_whole(parts)``: whether a gradient is better taken of the whole image;
 - ``_seen(few)``, called when ``_with``'s has run, for what it counted.
 """
 
@@ -50,6 +51,8 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     times = iterations * max(getattr(p, "cg_iters", 1) for p in blocks)
     vectors = 4 + len(blocks[0].priors)
     parts, laid = _places.plan(normal, priors, b, b.device, times, vectors), None
+    if learns and parts is not None and module._rather_whole(parts):
+        return None
     if parts is None:
         laid = None if learns else _layout.plan(normal, priors, b, None, times, True)
         if laid is None:
