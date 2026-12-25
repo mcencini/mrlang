@@ -75,8 +75,11 @@ class Lines:
     a mask over the partitions, or, for slices excited together (``added``), what
     each is multiplied by in their sum."""
 
-    def __init__(self, maps, field, times, lines, weights, added: bool) -> None:
+    def __init__(
+        self, maps, field, times, lines, weights, added: bool, live=None
+    ) -> None:
         self.maps, self.field, self.times = maps, field, times
+        self.live = live  # the maps as they were given, where they are learned
         self.lines, self.weights, self.added = lines, weights, added
         self.coils, self.nz, self.ny, self.nx = maps.shape
         self.device = maps.device
@@ -85,6 +88,14 @@ class Lines:
         one = 8 * self.nz * self.ny * (len(lines) + 2 * self.coils)
         some = TOGETHER.get(self.device.type, 1 << 28) // one
         self.at_once = min(self.nx, max(LEAST, some))
+
+    def one_coil(self) -> LineTimes:
+        """The encoding of one coil whose map is one everywhere."""
+        ones = torch.ones_like(self.maps[:1])
+        given = self.field, self.times, self.lines, self.weights, self.added
+        parts = 1 if self.added else self.nz
+        image, samples = (self.nz, self.ny, self.nx), (1, parts, self.ny, self.nx)
+        return LineTimes(Lines(ones, *given), image, samples)
 
     def _regular(self):
         """The partitions that fall on each other, where the mask is a lattice alike
@@ -169,9 +180,100 @@ def _to_lines(maps, G, x):
 
 def _from_lines(maps, G, v):
     """The adjoint of ``_to_lines``; ``v`` is written over."""
+    return _coil_images(G, v).mul_(maps).sum(2).conj_physical_()
+
+
+def _coil_images(G, v):
+    """The conjugate of what the lines ``v`` give for every coil, ``(places, z, coils,
+    y)``; ``v`` is written over."""
     # conj(conj(v) G^T) is v G^H without a conjugate copy of G.
     seen = torch.bmm(v.conj_physical_().flatten(0, 1), G.flatten(0, 1).mT)
-    return (seen.view(maps.shape).mul_(maps)).sum(2).conj_physical_()
+    return seen.view(*v.shape[:3], -1)
+
+
+def _put(images, x, out, at) -> None:
+    """``conj(x) images`` for the conjugates of coil images, added to what the maps
+    ``out`` ``(coils, z, y, x)`` get at the places from ``at`` on."""
+    some = images.mul_(x[:, :, None]).conj_physical_()
+    for c, to in enumerate(out.narrow(-1, at, len(some))):
+        to.add_(some[:, :, c].permute(1, 2, 0))
+
+
+class _Live(torch.autograd.Function):
+    """``op(x)``, an encoding with learned maps, its adjoint or its normal operator,
+    with a gradient to the maps.
+
+    What is recorded for a second derivative is the encoding of one coil with a map of
+    ones, ``E``, and the maps as factors before it: slower, and holds the coil images.
+    """
+
+    @staticmethod
+    def forward(ctx, x, maps, op):
+        ctx.op = op
+        ctx.save_for_backward(x, maps)
+        ctx.save_for_forward(x, maps)
+        return op._apply_native(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        if g is None:
+            return None, None, None
+        op, (x, maps) = ctx.op, ctx.saved_tensors
+        dx = dm = None
+        if ctx.needs_input_grad[0]:
+            dx = _Live.apply(g, maps, op.H)
+        if ctx.needs_input_grad[1]:
+            if torch.is_grad_enabled():
+                dm = _to_maps_recorded(op, x, g, maps)
+            else:
+                dm = op._to_maps(x, g).view(maps.shape)
+        return dx, dm, None
+
+    @staticmethod
+    def jvp(ctx, dx, dm, _):
+        op, (x, maps) = ctx.op, ctx.saved_tensors
+        out = op._apply_native(dx) if dx is not None else 0
+        return out if dm is None else out + _by_maps(op, x, dm, maps)
+
+
+def _applied(op, x: torch.Tensor) -> torch.Tensor:
+    maps = op.own.live
+    if not torch._C._are_functorch_transforms_active():
+        return _Live.apply(x, maps, op)
+    # torch.func's transforms follow the steps one by one.
+    E = op.own.one_coil()
+    if isinstance(op, LineTimesNormal):
+        return (maps.conj() * _for_each(E.N, maps * x).view(maps.shape)).sum(0)
+    if op.adjoint:
+        return (maps.conj() * _for_each(E.H, x).view(maps.shape)).sum(0)
+    return _for_each(E, maps * x).view(op.oshape)
+
+
+def _for_each(E, images) -> torch.Tensor:
+    return torch.stack([E(v.reshape(E.ishape)).reshape(E.oshape) for v in images])
+
+
+def _to_maps_recorded(op, x, g, maps) -> torch.Tensor:
+    E = op.own.one_coil()
+    if isinstance(op, LineTimesNormal):
+        one, two = (_for_each(E.N, maps * v) for v in (g, x))
+        dm = x.conj() * one + g.conj() * two
+    else:
+        image, samples = (g, x) if op.adjoint else (x, g)
+        dm = image.conj() * _for_each(E.H, samples)
+    return dm.view(maps.shape)
+
+
+def _by_maps(op, x, dm, maps) -> torch.Tensor:
+    """The change of ``op(x)`` with the maps' change ``dm``."""
+    E = op.own.one_coil()
+    if isinstance(op, LineTimesNormal):
+        one = maps.conj() * _for_each(E.N, dm * x).view(maps.shape)
+        two = dm.conj() * _for_each(E.N, maps * x).view(maps.shape)
+        return (one + two).sum(0)
+    if op.adjoint:
+        return (dm.conj() * _for_each(E.H, x).view(maps.shape)).sum(0)
+    return _for_each(E, dm * x).view(op.oshape)
 
 
 class LineTimes(LinearOperator):
@@ -183,6 +285,20 @@ class LineTimes(LinearOperator):
     def __init__(self, own: Lines, ishape, oshape) -> None:
         self.own, self.adjoint = own, False
         self.ishape, self.oshape = tuple(ishape), tuple(oshape)
+        if own.live is not None:
+            self._live = own.live
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        return _applied(self, x)
+
+    def _to_maps(self, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        """What the maps get: the coil images of the samples, times the conjugate of
+        the image, whichever of the two came in."""
+        image, samples = (g, x) if self.adjoint else (x, g)
+        back = self if self.adjoint else self.H
+        out = torch.zeros_like(self.own.maps)
+        back._apply_native(samples, maps_of=(image, out))
+        return out
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
@@ -192,7 +308,7 @@ class LineTimes(LinearOperator):
             return self._squared()
         return LineTimesNormal(self.own, self.ishape)
 
-    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, out=None, maps_of=None) -> torch.Tensor:
         own = self.own
         there = x.device
         x = x.to(own.device)
@@ -222,7 +338,13 @@ class LineTimes(LinearOperator):
             if self.adjoint:
                 v = here.clone(memory_format=torch.contiguous_format)
                 v = v * phases.conj() if own.added else v
-                some.copy_(_from_lines(maps, G, v))
+                if maps_of is None:
+                    some.copy_(_from_lines(maps, G, v))
+                    continue
+                v = v.expand(-1, own.nz, -1, -1).contiguous()
+                by = maps_of[0].to(own.device).view(image.shape)
+                by = by.narrow(-1, at, count).permute(2, 0, 1)
+                _put(_coil_images(G, v), by, maps_of[1], at)
             else:
                 v = _to_lines(maps, G, some.contiguous())
                 here.copy_((v * phases).sum(1, keepdim=True) if own.added else v)
@@ -248,11 +370,32 @@ class LineTimesNormal(LinearOperator):
 
     def __init__(self, own: Lines, ishape) -> None:
         self.own, self.ishape, self.oshape = own, tuple(ishape), tuple(ishape)
+        if own.live is not None:
+            self._live = own.live
         if len(self.ishape) == 3:
             self._apart = Apart(own, self.ishape)
 
     def _reversed(self) -> LinearOperator:
         return self
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        return _applied(self, x)
+
+    def _to_maps(self, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        """``conj(x) K (g m) + conj(g) K (x m)`` for the maps ``m``, with ``K`` what is
+        between them."""
+        own = self.own
+        both = [t.to(own.device).view(own.nz, own.ny, own.nx) for t in (x, g)]
+        out = torch.zeros_like(own.maps)
+        room = own.room(own.at_once, own.device)
+        for at, count in own.places():
+            maps, G = own.bring(at, room[0][:count]), room[1][:count]
+            own.matrices(at, count, G)
+            some = [t.narrow(-1, at, count).permute(2, 0, 1).contiguous() for t in both]
+            for one, other in (some, some[::-1]):
+                v = own.there_and_back(_to_lines(maps, G, other))
+                _put(_coil_images(G, v), one, out, at)
+        return out
 
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         own = self.own
@@ -342,7 +485,7 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
     *before, F, C = factors
     if type(F) is not FFT or not F.centered or F._forward is not None or C.pairs:
         return None
-    if any(getattr(f, "_live", None) is not None for f in (*before, C)):
+    if any(getattr(f, "_live", None) is not None for f in before):
         return None
     shape, rank = C.ishape, len(C.ishape)
     maps = C.weights
@@ -393,6 +536,7 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
         lines,
         weights[:, lines],
         bool(row),
+        getattr(C, "_live", None),
     )
     return LineTimes(own, shape, encoding.oshape)
 

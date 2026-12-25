@@ -821,7 +821,8 @@ def test_wavelet_is_orthogonal(device, wavelet):
     assert rel(W.H(c), x) < 1e-5
     from mrlang._priors import TorchWavelet
 
-    assert "1 fused kernel" in W.plan(device)
+    plan = W.plan(device)
+    assert "1 fused kernel" in plan or "axes of a level in one pass" in plan
     assert rel(c, TorchWavelet(shape, axes=(1, 2), levels=3, wavelet=wavelet)(x)) < 1e-5
     smooth = torch.ones(shape, dtype=torch.complex64, device=device)
     cs = W(smooth)
@@ -1035,7 +1036,8 @@ def test_slabs_give_the_result_of_the_whole_operator(device, slab):
     assert torch.isfinite(xg.grad).all()
 
 
-def test_a_small_budget_makes_slabs_by_itself():
+def test_a_small_budget_makes_slabs_by_itself(monkeypatch):
+    monkeypatch.setenv("MRLANG_LINES", "0")  # holds an image of every coil
     nc, n = 8, 32
     P, F, C = _sense(nc, n, "cpu")
     A = P @ F @ C
@@ -1047,6 +1049,29 @@ def test_a_small_budget_makes_slabs_by_itself():
         assert "3 slab(s) of 3" in B.N.plan()
         assert "headroom" in B.N.plan()
         assert rel(B.N(x), want) < 1e-5
+
+
+def test_flat_images_of_a_thread_each_stay_in_the_budget():
+    """The line kernel walks the coils of flat images with an image a thread;
+    where not even those fit, it is given slabs of the coils."""
+    from mrlang import _runtime
+
+    P, F, C = _sense(8, 32, "cpu")
+    if not _runtime.line_kernel((P @ F @ C).N, torch.device("cpu")):
+        pytest.skip("lines_cpu_*.so is not built")
+    x, threads = torch.randn(32, 32, dtype=torch.complex64), torch.get_num_threads()
+    try:
+        torch.set_num_threads(4)
+        with mr.memory(budget=1 << 20):
+            A = P @ F @ C
+            assert "walks the entries itself" in A.N.plan()
+            want = A.N(x)
+        with mr.memory(budget=3 * 8 * 32 * 32):
+            B = P @ F @ C
+            assert "3 slab(s) of 3" in B.N.plan()
+            assert rel(B.N(x), want) < 1e-6
+    finally:
+        torch.set_num_threads(threads)
 
 
 def test_coil_maps_in_host_memory_are_streamed_to_the_card():
@@ -1175,9 +1200,10 @@ def test_old_names_still_resolve_with_a_warning():
         assert mr.Pad((4,), (8,)).oshape == (8,)
 
 
-def test_solver_vectors_come_out_of_the_operator_budget():
+def test_solver_vectors_come_out_of_the_operator_budget(monkeypatch):
     """One budget for the operator and the solver: inside cg the operator is
     planned once, with what the four vectors of the solver leave."""
+    monkeypatch.setenv("MRLANG_LINES", "0")  # holds an image of every coil
     g = torch.Generator().manual_seed(105)
     nc, n = 8, 32
     maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
@@ -1677,6 +1703,7 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
     """An operator in a reference cycle of the user's own outlives its last
     use until Python's collector runs.  The planner runs the collector before
     it concludes that an operator does not fit whole."""
+    monkeypatch.setenv("MRLANG_LINES", "0")  # holds an image of every coil
     import gc
     import weakref
 
@@ -1988,6 +2015,27 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
         got = E.N(x)
         bound = 5e-3  # streamed, the function is bfloat16 (bartorch's to_bf16)
         assert (got - results["sets"]).norm() <= bound * scale
+
+
+@pytest.mark.parametrize("how", ["sets", "grid", "lines"])
+@pytest.mark.parametrize("every", ["frame", "sample"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_a_basis_of_one_row_is_a_weight(how, every, weighted):
+    """On a card the normal of one coefficient is that of the transform without
+    a basis, its samples weighted by the row: a number at each frequency."""
+    g = torch.Generator().manual_seed(5)
+    n, frames, samples = (12, 14, 16), 6, 500
+    traj = (torch.rand(frames, samples, 3, generator=g) - 0.5) * torch.tensor(n[::-1])
+    row = (1, frames) if every == "frame" else (1, frames, samples)
+    B = torch.randn(row, dtype=torch.complex64, generator=g)
+    w = torch.rand(frames, samples, generator=g) if weighted else None
+    x = torch.randn(2, 1, *n, dtype=torch.complex64, generator=g)
+    A = mr.NUFFT(traj, x.shape, basis=B, weights=w, toeplitz=how)
+    one = A._of_one_coefficient()
+    assert one.basis is None and one.ishape == A.ishape
+    want, got = A.N(x), one.N(x)
+    assert (got - want).norm() <= 1e-3 * want.norm()
+    assert not any(type(f).__name__ == "Mix" for f in one.N._factors())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
@@ -4043,6 +4091,47 @@ def test_a_matrix_in_cpu_panels_takes_neighbours_together(
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     _against_the_plain_way(op, made, image, g)
+
+
+@pytest.mark.parametrize("coils,items,rank", [(8, 1, 3), (3, 1, 1), (4, 3, 1)])
+def test_flat_images_of_all_threads_end_in_one_sum(coils, items, rank, tmp_path):
+    """Images at their own size, a coil a thread, add into one sum in the order
+    of the coils (lines.cuh, `planes_in_turn`): the same bits whatever the number
+    of threads, also more than there are cores, and those of the plain kernel up
+    to rounding."""
+    from mrlang import _choices, _runtime
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    _runtime.runtime("cpu")
+    g = torch.Generator().manual_seed(35)
+    shape = (70, 48)  # rows in three groups, the last one shorter
+
+    def real(shape, dtype, device):
+        return torch.randn(shape, dtype=dtype, generator=g)
+
+    op = _choices._items(coils, items, rank, shape, False, torch.device("cpu"), real)
+    made = _host_line_kernel(op, tmp_path, define=("MRLANG_LINES_LIBRARY",))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, operands = made
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    args = []
+    for v in map(resolved, operands):
+        args += _memref(v) if isinstance(v, torch.Tensor) else [ctypes_int(v)]
+    before, seen = torch.get_num_threads(), []
+    try:
+        for threads in (1, 2, 3, 4, 8, 4, 4):
+            torch.set_num_threads(threads)
+            y = torch.empty(op.oshape, dtype=torch.complex64)
+            if fn(*_memref(x), *args, *_memref(y)) == 0:
+                seen.append(y)
+    finally:
+        torch.set_num_threads(before)
+    assert len(seen) >= 4
+    assert all(torch.equal(seen[0], y) for y in seen)
+    want = op(x)
+    assert (seen[0] - want).norm() < 1e-6 * want.norm()
 
 
 def test_the_cpu_default_in_3d_is_the_convolution_in_panels():

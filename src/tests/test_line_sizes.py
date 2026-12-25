@@ -1,0 +1,48 @@
+"""Which lengths and matrices a library of line kernels takes
+(runtime/cuda/lines/fits.h): one it refuses must be refused before the kernel takes
+its scratch volumes, which stay on the card beside those of the next library."""
+
+import os
+import pathlib
+import shutil
+import subprocess
+
+import pytest
+
+LINES = pathlib.Path(__file__).resolve().parents[2] / "runtime" / "cuda" / "lines"
+ASK = """
+#include <cstdio>
+#include <initializer_list>
+#include "fits.h"
+int main() {
+  using namespace mrlang_lines;
+  for (unsigned P : {192u, 320u, 384u, 1536u})
+    printf("%d%d ", 0 != tile_of(P), 0 != row_tile_of(P));
+  for (size_t count : {1, 3, 4, 8, 17})
+    printf("%d", rows_fit(192, count));
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "flags, takes",
+    [
+        ([], "11 11 11 01 11110"),
+        # cuFFTDx: these lengths alone, and a matrix of four.
+        (
+            ["-DMRLANG_LINES_DX=1536"]
+            + ["-DMRLANG_LINES_DX_SIZES(X)=X(192) X(384) X(1536)"],
+            "11 00 11 01 00100",
+        ),
+    ],
+    ids=["own transform", "cuFFTDx"],
+)
+def test_what_is_not_compiled_is_refused_at_once(tmp_path, flags, takes):
+    cxx = shutil.which(os.environ.get("CXX", "g++"))
+    if cxx is None or not LINES.is_dir():
+        pytest.skip("needs a compiler and the sources")
+    (tmp_path / "ask.cpp").write_text(ASK)
+    built = [cxx, "-std=c++17", "-I", str(LINES), *flags, "ask.cpp", "-o", "ask"]
+    subprocess.run(built, check=True, cwd=tmp_path)
+    out = subprocess.run([str(tmp_path / "ask")], capture_output=True, text=True)
+    assert out.stdout == takes

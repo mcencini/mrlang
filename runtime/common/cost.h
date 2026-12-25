@@ -95,6 +95,15 @@ inline bool columned(int64_t coils, const Shape &image) {
   return COMPLEX * coils * entries(image) >= 256 << 20;
 }
 
+/// Whether maps kept as k-space kernels are made inside the kernel of a regular pattern on
+/// a processor (cuda/lines/made.cuh) and not once, in full, beside it.  4 cores, kernels of
+/// 24, ms of one normal, in full to inside: 8 coils of 16 x 216 x 248 12.5 to 7.0 at an
+/// acceleration of 4 and 9.8 to 14.9 at 2, 32 of them 48 to 15 and 47 to 54, 12 of 96^3
+/// 25.4 to 9.8 and 19.8 to 22.0; and the maps in full are as large as the coil images.
+inline bool made_inside(int64_t coils, const Shape &image) {
+  return COMPLEX * coils * entries(image) >= 32 << 20;
+}
+
 /// Whether a function, a normal's weights, is large: it is then kept as bfloat16 and may
 /// stay in host memory.  One of a few MiB (a stack's plane: 0.1 MiB) gains nothing
 /// from either.
@@ -209,20 +218,21 @@ inline bool segments_in_cache(int64_t segments, int64_t points) {
 constexpr int64_t OWN = 5 * 512 * 1024;
 
 /// Whether a solve gains from having `places` flat problems in front of a volume
-/// (_layout.py): the planes of all its coefficients fit the cache of a core, there
-/// is work for every core, and the applications make up for turning the maps over
-/// once and the image there and back.
+/// (_layout.py): there is work for every core, and the applications make up for
+/// turning the maps over once and the image there and back.
 ///
 /// Measured on 4 cores, for a voxel of a coil: one application takes 6 ns as a
 /// volume and 2 as planes (192^3 with 8 coils; 7 and 2.2 at 256^3 with 4), and
-/// turning a volume over 4 to 5.
+/// turning a volume over 4 to 5.  Planes of all coefficients that no core's cache
+/// holds gain less, 5.0 against 2.6 at 320^2 and rank 4; CG with 8 iterations and 8
+/// coils: 16 x 320^2 3.0 to 1.4 s, 12 x 432 x 496 5.4 to 3.4 s, 386 and 320 MiB.
 inline bool turned(int64_t places, const Shape &plane, int64_t coils, int64_t count,
                    int64_t applications, int64_t threads) {
-  if (*std::min_element(plane.begin(), plane.end()) < 2 || COMPLEX * entries(plane) * count > OWN)
+  if (*std::min_element(plane.begin(), plane.end()) < 2)
     return false;
   if (threads > 1 && 3 * places < 2 * threads * ((places + threads - 1) / threads))
     return false;
-  const double each = 5.0, gain = 4.0;
+  const double each = 5.0, gain = COMPLEX * entries(plane) * count > OWN ? 2.0 : 4.0;
   return applications * gain * coils * count > each * (coils + 3 * count);
 }
 
@@ -338,8 +348,12 @@ struct Prime {
 /// Nanoseconds a point of a line transform takes on one core inside a kernel's
 /// panel, beside the passes' own work: a base and a price for each prime factor.
 /// Fitted to oneMKL at 250 even lengths up to 2304 (Xeon, AVX-512), 9 % off on
-/// average.  A prime above 13 makes it several times as long.
+/// average.  A prime above 13 makes it several times as long.  Up to 127 the runtime
+/// has passes of its own for those (runtime/cpu/fft.cpp, `PrimePlan`), priced by the size
+/// of the factor: 136, 248, 496, 620 and 708 on such a Xeon, 5 to 25 % off.
 constexpr double LINE_BASE = 0.78, LINE_FEW_TWOS = 0.06, LINE_LARGE = 6.0;
+constexpr double PRIME_BASE = 2.0, PRIME_MORE = 0.04;
+constexpr int64_t PRIME_MOST = 127;
 constexpr Prime LINE[] = {{3, 0.07}, {5, 0.10}, {7, 0.07}, {11, 0.16}, {13, 0.17}};
 /// The passes' own work for a point.
 constexpr double LINE_OTHER = 0.8;
@@ -378,7 +392,13 @@ inline double line(int64_t n, Library library) {
   for (; n % 2 == 0; n /= 2)
     ++twos;
   const double cost = factored(LINE_BASE + LINE_FEW_TWOS * std::max(0, 4 - twos), LINE);
-  return n == 1 ? cost : LINE_LARGE;
+  if (n == 1)
+    return cost;
+  int64_t largest = 1;
+  for (int64_t p = 17; n > 1 && p <= PRIME_MOST; p += 2)
+    for (; n % p == 0; n /= p)
+      largest = p;
+  return n == 1 ? std::min(LINE_LARGE, PRIME_BASE + PRIME_MORE * largest) : LINE_LARGE;
 }
 
 /// The length an axis of `n` is zero-filled to on the CPU for a convolution, at

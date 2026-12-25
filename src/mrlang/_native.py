@@ -1064,7 +1064,9 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     far = [stride[a] for a in flat.order]
     c.stride[:] = (far[0], *(0,) * ones, *far[1:])
     plain = room is not None and places.phase is None and flat.kernels is None
-    if plain and not flat.pairs and flat.maps.device == room.device:
+    # C++ copies single precision, and leaves maps in another to PyTorch.
+    single = plain and not flat.pairs and flat.maps.dtype == torch.complex64
+    if single and flat.maps.device == room.device:
         maps = flat.maps
         maps = maps if maps.dim() == 4 else maps.select(2, 0)
         c.maps, c.room = maps.data_ptr(), room.data_ptr()
@@ -1916,28 +1918,13 @@ def smooth(
     pool.buffers[0].copy_(b if x0 is None else x0)
     at_b, program = pool.add(b), None if alone else Program(normal, pool)
 
-    def energy(_context, at: int, into: int, out) -> int:
-        def call() -> None:
-            x = pool.buffers[at]
-            if into < 0:
-                out[0] = float(prior(x))
-                return
-            if hasattr(prior, "_climb"):
-                out[0] = prior._climb(x, pool.buffers[into], bounds is None)
-                return
-            value, g = prior._both(x)
-            pool.buffers[into].add_(g)
-            out[0] = float(value)
-
-        return pool.guard(call)
-
     def watch(_context, i: int, at: int) -> int:
         return pool.guard(lambda: monitor(i, pool.buffers[at]))
 
     c = None if alone else program.struct()
     run = Smooth(
         None if alone else ctypes.pointer(c),
-        _ENERGY(energy),
+        _energy(prior, pool, bounds is None),
         _MONITOR(watch) if monitor else _MONITOR(),
         None,
         *(b.numel(), iters),
@@ -1948,6 +1935,195 @@ def smooth(
     name = "nmapg" if bounds is None else "downhill"
     _launch(name, pool, ctypes.byref(run), pool.pointers())
     return pool.buffers[run.result]
+
+
+def _energy(prior, pool: Pool, valued: bool):
+    """The energy of ``prior`` at a buffer of ``pool``, and its gradient, added to
+    another; its value then only if ``valued``."""
+
+    def energy(_context, at: int, into: int, out) -> int:
+        def call() -> None:
+            x = pool.buffers[at]
+            if into < 0:
+                out[0] = float(prior(x))
+                return
+            if hasattr(prior, "_climb"):
+                out[0] = prior._climb(x, pool.buffers[into], valued)
+                return
+            value, g = prior._both(x)
+            pool.buffers[into].add_(g)
+            out[0] = float(value)
+
+        return pool.guard(call)
+
+    return _ENERGY(energy)
+
+
+BETWEEN, BALL, HOST_SIDE = range(3)
+
+
+class Unknown(ctypes.Structure):
+    _fields_ = [
+        *[(n, ctypes.c_void_p) for n in ("x", "m", "v", "g", "w")],
+        ("steps", ctypes.POINTER(ctypes.c_double)),
+        *[(n, ctypes.c_int64) for n in ("n", "t")],
+        ("at", Layout),
+        *[(n, ctypes.c_double) for n in ("low", "high")],
+        *[(n, ctypes.c_int32) for n in ("constraint", "wide", "pairs", "halves")],
+    ]
+
+
+_SLOPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int64)
+_PROJECT = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
+)
+_VALUE = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_double
+)
+
+
+class Descent(ctypes.Structure):
+    _fields_ = [
+        ("of", ctypes.POINTER(Unknown)),
+        *[(n, ctypes.c_int64) for n in ("count", "iters")],
+        *[(n, ctypes.c_double) for n in ("beta1", "beta2", "eps")],
+        ("slope", _SLOPE),
+        ("project", _PROJECT),
+        ("monitor", _VALUE),
+        ("energy", _ENERGY),
+        ("context", ctypes.c_void_p),
+        ("normal", ctypes.POINTER(_Program)),
+        ("b", ctypes.c_void_p),
+        ("lam", ctypes.c_double),
+        ("taken", ctypes.c_int64),
+    ]
+
+
+class Moving:
+    """One unknown of ``adam``, its moments, and its constraint as C++ takes it:
+    bounds, a ball, or on the host's side whatever else has a ``prox``."""
+
+    LARGE = 32 << 20  # bytes, from which on the moments are in halves
+
+    def __init__(self, x: torch.Tensor, prior, steps) -> None:
+        self.x, self.prior, self.steps = x, prior, steps
+        own = self.struct = Unknown(steps=steps, n=x.numel(), high=math.inf)
+        own.low, own.pairs = -math.inf, int(x.is_complex())
+        own.wide = int(x.dtype in (torch.float64, torch.complex128))
+        own.n *= 1 + own.pairs
+        groups = None if prior is None else self._constrain(prior)
+        own.halves = int(
+            halves()
+            and x.dtype == torch.complex64
+            and own.constraint == BETWEEN
+            and x.numel() * 8 >= self.LARGE
+        )
+        if own.halves:  # as `halve` lays them out: all zero is zero
+            count = x.numel() + -(-x.numel() // RUN)
+            self.m = x.new_zeros(count, dtype=torch.float32)
+            self.v = torch.zeros_like(self.m)
+        else:
+            self.m = torch.zeros_like(x)
+            real = x.real.dtype if own.pairs else x.dtype
+            self.v = (
+                torch.zeros_like(x)
+                if groups is None
+                else x.new_zeros(groups, dtype=real)
+            )
+        own.x, own.m, own.v = (a.data_ptr() for a in (x, self.m, self.v))
+
+    def _constrain(self, prior) -> int | None:
+        """Sets the constraint; the second moments it needs, None for one a number."""
+        from .priors import Ball, Box, NonNegative
+
+        own, of = self.struct, type(prior)
+        if of is NonNegative:
+            own.low = 0.0
+        elif of is Box and all(_number(v) for v in (prior.low, prior.high)):
+            own.low, own.high = float(prior.low), float(prior.high)
+        else:
+            axes = getattr(prior, "joint_axes", ())
+            at = None
+            if of is Ball and _number(prior.radius):
+                at = layout(self.x.shape, axes)
+            if at is None:
+                own.constraint = HOST_SIDE
+                return None
+            own.constraint, own.at, own.high = BALL, at, float(prior.radius)
+            return at.kept[0] * at.kept[1]
+        return None
+
+    def along(self, g: torch.Tensor | None) -> list[torch.Tensor]:
+        """Takes the gradient; what has to live until the update."""
+        self.struct.g = self.struct.w = None
+        if g is None:
+            return []
+        held = [g.resolve_conj().resolve_neg().contiguous()]
+        self.struct.g = held[0].data_ptr()
+        together = getattr(self.prior, "together", None)
+        if self.struct.constraint == HOST_SIDE and together is not None:
+            size = together(held[0])  # the same number for all that are tied
+            size = torch.complex(size, size) if g.is_complex() else size
+            held.append(size.contiguous())
+            self.struct.w = held[1].data_ptr()
+        return held
+
+    def project(self, step: float) -> None:
+        prox = getattr(self.prior, "prox", self.prior)
+        new = prox(self.x.detach(), step)
+        if new.data_ptr() != self.x.data_ptr():
+            self.x.copy_(new)
+
+
+def _number(v) -> bool:
+    return isinstance(v, int | float) or (isinstance(v, torch.Tensor) and not v.dim())
+
+
+def descent(
+    unknowns: Sequence[Moving],
+    slope: Callable[[int], bool] | None,
+    iters: int,
+    betas,
+    eps: float,
+    *,
+    fit=None,
+    monitor: Callable[[int, float], bool] | None = None,
+) -> int:
+    """The loop of runtime/adam.h; returns the updates.  ``slope(i)`` gives every
+    unknown its gradient and says whether that is enough.  Or it is None and ``fit =
+    (normal, b, lam, prior)`` has all of the objective: only the prior's energy and
+    ``monitor(i, value)`` are called from C++ then."""
+    of = (Unknown * len(unknowns))(*(u.struct for u in unknowns))
+    for u, own in zip(unknowns, of, strict=True):
+        u.struct = own  # where C++ looks
+    pool = Pool([unknowns[0].x.detach()])
+
+    def told(call: Callable[[], bool]) -> int:
+        said = []
+        if pool.guard(lambda: said.append(call())):
+            return -1
+        return int(said[0])
+
+    def project(_context, i: int, k: int) -> int:
+        return pool.guard(lambda: unknowns[k].project(unknowns[k].steps[i]))
+
+    run = Descent(of, len(unknowns), iters, *betas, eps)
+    if slope is not None:
+        run.slope = _SLOPE(lambda _context, i: told(lambda: slope(i)))
+    if any(u.struct.constraint == HOST_SIDE for u in unknowns):
+        run.project = _PROJECT(project)
+    if monitor is not None:
+        run.monitor = _VALUE(lambda _context, i, value: told(lambda: monitor(i, value)))
+    if fit is not None:
+        normal, b, lam, prior = fit
+        pool.new(b.shape)
+        program = Program(normal, pool)
+        c = program.struct()
+        run.normal, run.b, run.lam = ctypes.pointer(c), b.data_ptr(), lam
+        if prior is not None:
+            run.energy = _energy(prior, pool, monitor is not None)
+    _run("descent", pool, run)
+    return run.taken
 
 
 RUN = 256  # entries of an array in halves that share a unit

@@ -2,7 +2,7 @@
  * other (fold.cuh). */
 #include "fold.cuh"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* What there is a kernel for.  Places that fall at once: */
 #define MRLANG_FOLDS_AT_ONCE(X) X(2) X(3) X(4) X(5) X(6) X(8) X(9) X(10) X(12) X(16)

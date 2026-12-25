@@ -564,6 +564,9 @@ def test_few_samples_seen_by_known_coils(device, monkeypatch):
     x = cplx(*shape, seed=2, device=device)
     normal = E.N
     assert any(isinstance(f, FewSamplesNormal) for f in normal._factors())
+    # The transforms there and back would be solved for an image at a time, with
+    # step lengths of its own, which are other iterates of the same solution.
+    monkeypatch.setenv("MRLANG_PLACES", "0")
     solved = mr.cg(E.N, x, iters=4, lam=0.1)
     monkeypatch.setattr(FewSamples, "MOST", {device: 0})
     fine = {"tolerance": 1e-6, "upsampling": 2.0, "toeplitz": False}

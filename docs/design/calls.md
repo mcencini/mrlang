@@ -33,7 +33,7 @@ gives:
   `foreign<void(Address, ..., int64_t, double, int)>("cpu_adam")`. In Python,
   `_call.function("cpu_adam", library.mrlang_cpu_adam)` makes it callable. An `Address`
   takes a tensor, an integer or `None`. If any argument can't be read, the function does
-  not run. `mr.adam` calls its update this way.
+  not run.
 
 - A kernel whose arguments differ from call to call, as the simulation's do, goes
   through `_call.call(fn, *tensors_and_integers, kind="cpu")`.
@@ -65,6 +65,7 @@ arithmetic. Best of three runs of each version, in turn, in microseconds.
 | `admm` with total variation, 1 iteration | 446.3 | 195.2 |
 
 One update of `mr.adam` went from 4.4 to 2.0 for 8 numbers, and from 5.4 to 2.6 for 1000.
+Since then its whole loop is in C++ ([solvers](solvers.md), "Objectives of any other kind").
 
 The solvers gained from planning less: the packed arguments, what the memory planner
 asks about an operator, and the transform of a prior are kept between solves.

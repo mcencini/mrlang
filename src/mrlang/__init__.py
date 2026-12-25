@@ -61,6 +61,7 @@ from ._linop import (
     Resize,
     Sampling,
 )
+from ._misfit import Misfit
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm, varpro
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
@@ -146,6 +147,7 @@ __all__ = [
     "NUFFT",
     "cpu_level",
     "fft_library",
+    "Misfit",
     "MissingKernel",
     "CompileError",
     "counters",

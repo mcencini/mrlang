@@ -407,7 +407,10 @@ speeds do not describe one. It counts, for each parallel loop:
   two threads on one core do less than two cores;
 - the FFT library's price of a length. In oneMKL a length with a factor 17 or
   31 (136, 272, 310, 496) costs 4 to 5 times its neighbours, which matters for
-  EPI matrices; in DUCC0, used on AMD and Arm, much less;
+  EPI matrices, so the runtime has passes of its own for factors from 17 to 127
+  (`PrimePlan` in `runtime/cpu/fft.cpp`), 1.5 to 2 times a neighbour's price down the
+  columns and 2 to 4 along the rows;
+  in DUCC0, used on AMD and Arm, much less;
 - memory the system has to clear: answers above 32 MiB (or more than 64 MiB of
   them together), which are given back after every call;
 - products between coefficients by the core's clock and registers. In a line
@@ -760,6 +763,24 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
 
    Small planes lost 17 to 19 % with all three solvers for 100 MiB and less, so a card
    takes them together until the solver's vectors are 256 MiB (`MODEST` in `cost.h`).
+
+11. **Every flat image at its own size, a coil a thread, into one sum**
+   (`planes_in_turn` in lines.cuh, 2026-12-25).  A thread took whole images only
+   while they fit a core's cache, and kept a sum of its own.  Now all add into one
+   sum, 32 rows at a time in the order of the coils, so that the answer is that of
+   one thread to the last bit and no sum is copied.  The other way for these, the
+   plain kernel, holds an image for every coil it takes and goes over the memory
+   between its steps.  So the size no longer matters, uneven numbers of coils go
+   this way too, and 32 coils are no longer cut into slabs of five.  Four cores
+   (AVX-512), 4 coefficients, ms before / now: 320^2, 8 coils 21 / 10; 512^2, 8
+   coils 108 / 38, 5 coils 72 / 31, 2 coils 18.5 / 16.5; 320^2, 32 coils 73 / 30;
+   one image of 640^2, 8 coils 22 / 12.  Between the passes 512^2 with 8 coils holds
+   33 MiB; with a sum for each thread it was 58.  One coil alone stays with the plain
+   kernel.
+   `_cost.turned` puts the readout in front for large planes as well: CG, 8
+   iterations, 8 coils, 4 coefficients, 16 x 320^2 2220 to 1130 ms, 246 / 250 MiB;
+   12 x 432 x 496 5.4 to 3.4 s, 386 / 320 MiB; ADMM with TV, 16 x 320^2, 4 coils,
+   3 iterations 4.8 to 2.7 s, 322 / 325 MiB.
 
 30 products, 4 cores, two runs each; a wavelet or differences in the plane:
 

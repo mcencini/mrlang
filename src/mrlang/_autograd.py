@@ -356,7 +356,9 @@ def apply_live(op, x: torch.Tensor) -> torch.Tensor:
         if kind == "sum":
             out = [a * t(x) for a, t in parts]
             return sum(out[1:], start=out[0])
-        return _in_turn(parts, x)
+        from ._live_maps import normals
+
+        return _in_turn(normals(op, parts), x)
     if hasattr(op, "_apply_live"):
         return op._apply_live(x, False)
     inner = op.__dict__.get("op")

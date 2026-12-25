@@ -31,7 +31,7 @@ def directions(count):
 
 
 def trajectory(kind, shape, samples):
-    """About ``samples`` for each voxel, (shots, readout, 3), in cycles a field of view."""
+    """(shots, readout, 3) cycles a field of view, about ``samples`` for each voxel."""
     n = max(shape)
     half = torch.tensor(shape, dtype=torch.float64) / 2
     if kind == "radial":

@@ -6,9 +6,10 @@ import ctypes
 import types
 
 import card_on_host
+import mrlang as mr
 import pytest
 import torch
-from mrlang import _wavelet
+from mrlang import _apply, _wavelet
 from mrlang._solvers import soft_threshold
 from mrlang._wavelet import AnyWavelet
 
@@ -24,9 +25,23 @@ pytestmark = [
 
 
 @pytest.fixture(scope="module")
-def step(tmp_path_factory):
-    lib = card_on_host.library("wavelet", tmp_path_factory.mktemp("wavelet"))
-    return lib.mrlang_cuda_wavelet_levels
+def library(tmp_path_factory):
+    return card_on_host.library("wavelet", tmp_path_factory.mktemp("wavelet"))
+
+
+@pytest.fixture(scope="module")
+def step(library):
+    return library.mrlang_cuda_wavelet_levels
+
+
+def on_a_card(m, **entries):
+    """What ``AnyWavelet`` asks a card for, answered by ``entries``."""
+    module = types.SimpleNamespace(**entries)
+    m.setattr(_wavelet, "wavelet_library", lambda kind: module)
+    m.setattr(_wavelet, "_card", lambda t: True)
+    m.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
+    stream = types.SimpleNamespace(cuda_stream=0)
+    m.setattr(torch.cuda, "current_stream", lambda: stream)
 
 
 @pytest.mark.parametrize("joint", [False, True])
@@ -112,18 +127,11 @@ def test_single_transforms(step, shape, axes, edges, monkeypatch):
             ran.append(step(*given[:-1], None))
             return ran[-1]
 
-        library = types.SimpleNamespace(mrlang_cuda_wavelet_levels=call)
         room = (
             None if op.adjoint else torch.empty(2 * W(x).numel(), dtype=torch.complex64)
         )
         with monkeypatch.context() as m:
-            m.setattr(_wavelet, "wavelet_library", lambda kind: library)
-            m.setattr(_wavelet, "_card", lambda t: True)
-            m.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
-            m.setattr(
-                *(torch.cuda, "current_stream"),
-                lambda: types.SimpleNamespace(cuda_stream=0),
-            )
+            on_a_card(m, mrlang_cuda_wavelet_levels=call)
             done = op._levels(image, bands, op.adjoint, room)
         if done:
             assert rel(image if op.adjoint else bands, want) < 1e-6
@@ -134,3 +142,32 @@ def test_single_transforms(step, shape, axes, edges, monkeypatch):
     assert through(W.H, c) == (edges == "periodic")
     assert not any(ran)
     assert torch.equal(x, kept[0]) and torch.equal(c, kept[1])
+
+
+@pytest.mark.parametrize("wavelet", ["haar", "db2", "db4"])
+@pytest.mark.parametrize(
+    "shape, axes, levels",
+    [((3, 64, 48), (1, 2), 3), ((40, 32, 48), (0, 1, 2), 2), ((48, 2, 64), (0, 2), 1)],
+)
+def test_the_compilers_transform(library, shape, axes, levels, wavelet, monkeypatch):
+    """``mr.Wavelet`` in the passes of the card's module, there and back."""
+    W = mr.Wavelet(shape, axes, levels, wavelet)
+    g = torch.Generator().manual_seed(4)
+    x, c = (torch.randn(shape, dtype=torch.complex64, generator=g) for _ in range(2))
+    want, back, kept = W(x), W.H(c), c.clone()
+    entry = library.mrlang_cuda_wavelet_aligned
+    calls = {"mrlang_cuda_wavelet_aligned": lambda *given: entry(*given[:-1], None)}
+    on_a_card(monkeypatch, **calls)
+    D = mr.Diagonal(torch.rand(shape), shape)
+    for op, count in ((W, 1), (W.H, 1), (W.H @ D @ W, 2)):
+        steps = _apply._wavelets(op._factors())
+        assert sum(isinstance(f, _wavelet.Levels) for f in steps) == count
+        assert len(steps) == 2 * count - 1
+    (there,), (home,) = (_apply._wavelets(op._factors()) for op in (W, W.H))
+    assert rel(there._apply_native(x), want) < 1e-6
+    assert rel(home._apply_native(c), back) < 1e-6 and torch.equal(c, kept)
+
+
+def test_an_older_module_leaves_the_compilers_transform_alone(monkeypatch):
+    on_a_card(monkeypatch, mrlang_cuda_wavelet_levels=None)
+    assert mr.Wavelet.at_once(mr.Wavelet((64, 64))._factors()[0]) is None
