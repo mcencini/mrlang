@@ -203,6 +203,9 @@ enum { PASS_STRIDED, PASS_INNER, PASS_MIXED };
 #define MRLANG_LINES_SHARED 49152
 Tune& tune(void);
 inline size_t shared_of(unsigned P, unsigned T) { return 8 * P * (T + 2); }
+struct Length { unsigned P; };
+inline bool length_of(unsigned P, Length* l) { l->P = P; return true; }
+inline unsigned tile_of(unsigned) { return 4; }
 struct Ends;
 inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
 void* scratch(int, size_t); const cplx* twiddles(unsigned);

@@ -134,7 +134,7 @@ gap marked "?" has never been measured.
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
-| `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
+| `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
@@ -154,6 +154,14 @@ Memory is what a call holds beside its result.
 | GRAPPA and slice GRAPPA (`_grappa.py`) | on a lattice the kernels become coil maps, and the normal operator is generated | equal | equal | kernels applied to k-space by themselves gather samples in PyTorch: a sum over neighbours at fixed steps, `mri.gather` or a convolution. Only a user who asks for unfolded k-space needs it |
 | `RampResampling` (`_ramp.py`, sgemm) | real `mri.mix` between two phases, used where it is installed | with the phases, 708 x 312 to 156: 0.51 / **0.37** ms (before 6.9). 6528 x 620 to 310: 12.8 / **10.2** (251). 7776 x 992 to 496: 32.8 / **31.4** (835). The matrix alone with AVX2 on both sides: 0.85 / 0.58, 32.8 / 33.4, 88 / 98 | 3e-7 to 5e-7; 64 kB a thread and a copy of the matrix | on the host nothing but AVX2's last 12 %; on a card the library stays |
 | field map in EPI, a matrix per place (`_line_times.py`, batched cgemm) | `mri.mix` with a matrix per place, coil maps fused, image in its own order | A at 5x136x16, 59 lines: **0.26** / 0.32 ms (before 3.2). 40x270x4, 68 lines: **0.96** / 1.22 (24). 32x432x2, 81 lines: **0.80** / 1.25. A.N: 0.50 / 0.61, 1.88 / 2.31, 1.56 / 2.30 | 2e-7 to 4e-7; 0.12 MB a thread, the library up to 1 MiB in all | 20 to 55 % of the time: the matrices lie with the readout last, so that a register reads a step of a whole plane from term to term. The library's order (place first) needs `mri.mix` with leading places. The matrices themselves (`exp` of a field times a time) are made in PyTorch: an operation for a phase that is a product of two small factors |
+
+A kernel with a matrix is lowered once for each level of the processor
+(`lanes=4`, 8 or 16, `_LANES` in `_compile.py`), as its sums have to fit the level's
+registers. One width for all, 16, was as fast on AVX2 and up to twice as slow without it,
+and its spills and its masks taken apart made that level's library 2.5 times as large. Without
+masks a part of a register is read and written by one function for the whole library.
+Beside the library without these loops: 18.5 to 23.3 MiB, 20.5 to 25.0 with AVX2 and 21.4 to 26.4
+with AVX-512.
 
 On a card (`card=true`) a thread keeps 4 sums in registers, for 2 coils where every
 place has a matrix of its own and for 4 lines where the axis is the last one, so that
@@ -188,8 +196,8 @@ vary by 15 % from run to run:
 | rotation | 115 / 59 | 114 / 59 |
 | rotation and 8 coil maps | 164 / 477 | 168 / 425 |
 | its adjoint | 158 / 163 | 146 / 111 |
-| normal of 3 shots, 12 coils, regular pattern | 670 to 910 / 106 | 650 to 815 / 107 |
-| the same, random lines | 1800 to 1980 / 116 | 1780 to 2190 / 211 |
+| normal of 3 shots, 12 coils, regular pattern | 680 to 690 / 106 | 490 to 530 / 107 |
+| the same, random lines | 1790 to 1950 / 116 | 1040 to 1100 / 107 |
 
 The answers agree to 4e-7. Before, the compiler made 20 kernels of a rotation, 3.5 to
 5 times slower. With maps the generated one needs a volume less, because the
@@ -208,11 +216,26 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    160 MiB until 1 is done. One form in the catalog serves every pose, there and back,
    because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
    for it yet.
-3. **Irregular lines.** By hand a shot's few rows are read by a small matrix along y,
-   a tile at a time, and no coil image exists. The compiler transforms whole
-   lines and holds a coil's volume: the 95 MiB above.
-4. **Maps as kernels along y** (`ShotSense(kernels=)`): the spectrum made once and moved for
-   each coil. No operator of the dialect says that.
+3. **Irregular lines.** Done on a processor. By hand a shot's few rows are read by a small
+   matrix along y, a tile at a time, and no coil image exists. The compiler needs less
+   for that: where the pattern is alike along the readout, the transform there cancels
+   (`_layout.columns`), and what is left mixes nothing along the innermost axis. So
+   `emitColumns` takes 8 to 32 places of it through all coils before the next ones
+   (`runtime/cuda/lines/columns.cuh`), with whole transforms along y and z in a core's
+   cache. This is every Cartesian normal of that kind, not only motion: 12 coils at
+   32 x 432 x 496 with random lines take 249 ms and 62 MiB instead of 597 and 104. Small
+   volumes keep whole transforms (`_cost.columned`). On a card the same product is three
+   passes over one coil's volume where a transform along all axes is five. Right on a
+   processor and compiled by nvcc; off (`MRLANG_COLUMNS=1` turns it on) until it is timed
+   on a card (`src/tests/bench_motion_generated.py`).
+4. **Maps kept as kernels.** Done on a processor for irregular lines. `mri.expand` says that
+   an array is made of a small one by a matrix along each axis, and `emitColumns` makes a
+   coil's maps for the places of its piece where it uses them
+   (`runtime/cuda/lines/made.cuh`): 12 coils as kernels of 24 with random lines take 260 ms
+   and 67 MiB, as with full maps, instead of 691 and 55. Short transforms of regular lines
+   still make a coil's maps in full, and so does a card. By hand (`ShotSense(kernels=)`)
+   the image's spectrum is made once and moved for each coil, which pays where a shot has
+   few rows.
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
 6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
@@ -221,7 +244,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    launches a batch volume by volume, where many small ones should go together
    (`MRLANG_LINES_MANY`).
 
-Until 1 and 3 are done and 6 is measured, `ShotSense` keeps its handmade kernels.
+On a processor the generated way is now as lean as the handmade one and 1.3 to 1.8 times
+as fast. Until 1 is done and 3 and 6 are measured on a card, `ShotSense` keeps
+its handmade kernels.
 
 ### Wavelets on a processor
 

@@ -6,12 +6,17 @@ beside the image, against `eigh` on groups of blocks and against bartorch.
 """
 
 import argparse
+import pathlib
 import statistics
+import sys
 import time
 
-import mrlang as mr
-import torch
-from mrlang import _priors, _stream
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "src" / "tests"))
+
+import mrlang as mr  # noqa: E402
+import torch  # noqa: E402
+from card_memory import Taken  # noqa: E402
+from mrlang import _priors, _stream  # noqa: E402
 
 CASES = [  # contrasts or coefficients, space, block, overlapping
     (4, (256, 256, 256), 8, False),  # BART's block
@@ -68,7 +73,7 @@ def main():
         torch.zeros(1, device="cuda")
     if a.card:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(a.card)
-        ballast = torch.empty(left, dtype=torch.uint8, device="cuda")  # noqa: F841
+        ballast = Taken(left)  # noqa: F841
     print("matrices; for each: ms, peak beside the image in MiB, difference")
     for k, space, block, overlapping in CASES:
         name = f"{k}x{'x'.join(map(str, space))} b{block}" + " all" * overlapping

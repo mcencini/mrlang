@@ -36,5 +36,20 @@ extern double mrlang_nufft_stages[3];
 // Lets go of what a plan of cuFINUFFT's holds that these transforms do not use:
 // its cuFFT plan with its work area, and what only the sorting read.
 void mrlang_sense_trim(void *plan);
+
+// The trajectory, borrowed: count x dim on the card, kx first, and what turns it
+// into radians per pixel.
+struct MrlangPlaces {
+  const float *at;
+  float turn[3];
+};
+
+// The coordinates in radians per pixel, an array an axis after the other in `out`.
+int mrlang_sense_radians(const MrlangPlaces &at, int dim, int64_t count, float *out, void *stream,
+                         std::string &error);
+// Whether a plan goes on reading those arrays: where cuFINUFFT's own kernels run.
+bool mrlang_sense_keeps(void *plan);
+
 size_t mrlang_sense_room(void *plan, const MrlangTransform &how);
-int mrlang_sense_execute(void *plan, const MrlangTransform &how, std::string &error);
+int mrlang_sense_execute(void *plan, const MrlangPlaces &at, const MrlangTransform &how,
+                         std::string &error);
