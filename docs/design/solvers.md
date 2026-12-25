@@ -1005,8 +1005,8 @@ largest eigenvalue:
 | 64 spokes, `admm`, wavelet, the same | 517 (9) | 144 (9) |
 | 16 spiral arms, the same | 424 (8) | 94 (7) |
 
-`mr.ADMMBlock` takes 2 inner steps by default with a preconditioner instead of 10, for
-the same image in every iteration; `mr.admm` ends them by the rule below. It holds 4 bytes
+`mr.ADMMBlock` takes 2 inner steps by default with a preconditioner that is given to it
+instead of 10, for the same image in every iteration; `mr.admm` ends them by the rule below. It holds 4 bytes
 per voxel (`4 K (K + 1) / 2` with `K` coefficients and a real basis, 8 for a complex
 one), and as much again during a solve where `rho` may change. The preconditioned
 residual takes the place of the product `K p`, which nobody reads by then.
@@ -1043,6 +1043,31 @@ all the same (64³, 4 coils, 20 iterations on four CPU cores: 6.9 to 2.7 s). On 
 
 Inner solves that stop at a tenth, same card, 192³ and 8 coils, an iteration: total
 variation 155 to 109 ms (312 MiB), generalized 162 to 118 ms (636 MiB).
+
+`mr.ADMMBlock` makes the circulant itself too (`precond="auto"`), by the same rule, so
+unrolled networks off the grid have it in training as well. Its `rho` is learned and may
+differ between the layers. So the part that knows no `rho` is made once and stays with
+`A.N`, and the inverse has storage of its own, one for the whole network, which is written
+anew wherever `rho` changes, on the way back too. That is twice the memory of `mr.admm`'s:
+8 bytes per voxel without a basis, `4 K (K + 1)` with a real one. `held` in
+`src/mrlang/_precond.py` tells the size beforehand. Such a solve ends at a residual of
+3e-4 of `b`, or after ten steps. At that the distance to layers with exact solves is that
+of ten plain steps where these do well (`rho` 0.05) and 2 to 50 times smaller where they
+do not (0.5 and 2). There is none in a network whose memory is planned
+(`mr.Unrolled(memory=)` with a denoiser), nor in `mr.FixedPoint`, whose gradient solves
+to the end. Four CPU cores, 4 coils (6 in 2-D), radial, total variation, `rho` 0.5, a run
+and a training step with `rho` learned (`bench/preconditioned.py --layers`); off: from
+exact solves:
+
+| Layers | run, plain | circulant | training, plain | circulant | off, plain | circulant |
+|---|---|---|---|---|---|---|
+| 8, 256², in 2-D | 317 ms | 86 | 662 ms | 342 | 0.52 % | 0.22 % |
+| 8, 256², 3 coefficients | 1186 ms | 370 | 2364 ms | 1427 | 0.81 % | 0.19 % |
+| 8, 80³ | 3.9 s, 30 MiB | 1.4 s, 41 MiB | 7.7 s, 298 MiB | 4.0 s, 293 MiB | 1.01 % | 0.06 % |
+| 4, 48³, 4 coefficients | 1.9 s, 27 MiB | 2.0 s, 38 MiB | 3.9 s, 149 MiB | 3.5 s, 146 MiB | 1.89 % | 0.12 % |
+
+The 3-D runs include making it. With four coefficients the gain is
+in the error; `cg_tol=1e-3` trades it for time.
 
 Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
 more applications of `A.N` than FISTA without, and changed the weighting of the data;

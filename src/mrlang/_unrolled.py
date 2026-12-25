@@ -107,6 +107,7 @@ def _describe(block: nn.Module, b: torch.Tensor) -> list[str]:
     """What one iteration of a block runs besides the normal operator."""
     if hasattr(block, "cg_iters"):
         how = ", preconditioned" if block.precond is not None else ""
+        how = ", preconditioned off the grid" if block._auto else how
         lines = [f"  linear solve: at most {block.cg_iters} steps of CG{how}"]
     else:
         lines = ["  gradient step: one product with the normal operator"]

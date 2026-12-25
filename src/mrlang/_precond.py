@@ -20,7 +20,7 @@ import torch
 from . import _stream
 from ._algebra import _Block, _Scale
 from ._algebra import total as added
-from ._autograd import live
+from ._autograd import live, outside_transforms
 from ._coils import CoilKernels, kernels_to_maps
 from ._linop import (
     FFT,
@@ -337,39 +337,55 @@ _LEAST = 10
 _SMALL = 1 << 12
 
 
-def chosen(normal, b: torch.Tensor, device, iters: int) -> Circulant | None:
-    """The preconditioner for ADMM's linear solves where nobody asks for one: data
-    off the grid, or the coefficients of a basis, whose systems take several steps
-    each.  Cartesian data without a basis are solved in one or two either way.  Not
-    where its memory counts: it is half an image without a basis, next to a Toeplitz
-    function of several."""
+def held(normal, b: torch.Tensor, once: bool = True) -> int:
+    """Bytes that ``chosen`` keeps for ``normal`` at most (half of it if its basis is
+    real), from the shapes alone, and 0 where it makes nothing."""
     from ._nufft import NUFFT
 
-    if iters < _LEAST or not isinstance(normal, LinearOperator) or live(normal):
-        return None
+    if not isinstance(normal, LinearOperator) or live(normal):
+        return 0
     if not b.is_complex() or b.numel() < _SMALL:
-        return None
+        return 0
     _, each = _items(normal)
     terms = _terms(each[0][1])
     factors = [getattr(f, "op", f) for f in terms[0][1]._factors()]
     basis = _couples(factors)
-    off_the_grid = any(isinstance(f, Pad | NUFFT) for f in factors)
-    if not basis and len(terms) == 1 and not off_the_grid:
+    if not basis and len(terms) == 1:
+        if not any(isinstance(f, Pad | NUFFT) for f in factors):
+            return 0
+    wide = each[0][1].ishape[0] + 1 if basis else 1
+    return wide * b.nbytes // (2 if once else 1)
+
+
+def chosen(
+    normal, b: torch.Tensor, device, iters: int = _LEAST, once: bool = True
+) -> Circulant | None:
+    """The preconditioner for ADMM's linear solves where nobody asks for one: data
+    off the grid, or the coefficients of a basis, whose systems take several steps
+    each.  Cartesian data without a basis are solved in one or two either way.  Not
+    where its memory counts: it is half an image without a basis, next to a Toeplitz
+    function of several.  Unless it is for ``once``, for one rho, that comes twice,
+    and the part that knows no rho stays with ``normal``."""
+    size = held(normal, b, once) if iters >= _LEAST else 0
+    if not size:
         return None
+    device = torch.device(device)
+    if not once and (device, "circulant") in normal._kept:
+        return normal._kept[device, "circulant"]
     # What stays, and what it is made with before the solver has any arrays.
-    k = each[0][1].ishape[0] if basis else 1
-    free = _stream.budget(torch.device(device))
-    held = (k + 1) * b.nbytes // 2
-    making = held + 4 * b.nbytes
-    if held > free // 8 or making > free // 2:
+    free = _stream.budget(device)
+    if size > free // 8 or size + 4 * b.nbytes > free // 2:
         return None
-    if _device(normal, None).type != torch.device(device).type:
+    if _device(normal, None).type != device.type:
         return None  # weights that are streamed to the card
     try:
-        made = Circulant._of_normal(normal)
+        with outside_transforms():
+            made = Circulant._of_normal(normal)
     except (ValueError, NotImplementedError):
-        return None
-    if made is not None:
+        made = None
+    if not once:
+        normal._kept[device, "circulant"] = made
+    elif made is not None:
         made.once = True
     return made
 

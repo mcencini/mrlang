@@ -261,6 +261,68 @@ def test_unrolled_admm_block(device):
     assert rel(state.x, mr.admm(A.N, b, prior, iters=6, cg_drop=0, **how)) < 1e-3
 
 
+def layers(blocks, normal, b):
+    state = blocks[0].start(normal, b)
+    for block in blocks:
+        state = block(state, normal)
+    return state
+
+
+@pytest.mark.parametrize("kind", ["radial", "basis"])
+def test_admm_blocks_make_it_themselves(device, kind):
+    """Layers with a learned rho each: the images and gradients of exact solves,
+    which ten plain steps do not reach."""
+    A, b, top = problem(kind, device, 72)
+    N, b = (1 / top) * A.N, b / top
+    prior = mr.priors.TotalVariation((-2, -1), 1e-3 * float(b.abs().max()))
+
+    def run(**how):
+        blocks = [mr.ADMMBlock(prior, rho=r, **how) for r in (0.5, 0.2, 1.0, 0.5)]
+        for block in blocks:
+            block.rho.requires_grad_()
+        state = layers(blocks, N, b)
+        state.x.abs().square().sum().backward()
+        return state, torch.stack([block.rho.grad for block in blocks])
+
+    state, by_rho = run()
+    assert isinstance(state.linear.precond, _precond._Bound)
+    exact, want = run(precond=None, cg_iters=200, cg_tol=1e-7)
+    assert exact.linear.precond is None
+    assert rel(state.x.detach(), exact.x.detach()) < 5e-3
+    assert rel(by_rho, want) < 2e-2
+    # The part without rho is made once, and the inverse is the state's own.
+    again = run()[0].linear.precond
+    assert again.c is state.linear.precond.c
+    assert again.weights is not state.linear.precond.weights
+    assert not again.c.once
+    taken = again.weights.nbytes + again.spectrum.nbytes
+    assert taken <= _precond.held(N, b, once=False) <= 2 * taken
+
+
+def test_blocks_without_one(device):
+    """Where it does not pay, or its memory is given away."""
+    from mrlang._keeping import Keeping
+
+    prior = mr.priors.L2(0.1)
+
+    def made(normal, b, block=None):
+        return (block or mr.ADMMBlock(prior)).start(normal, b).linear.precond
+
+    A, b, _ = problem("radial", device, 72)
+    assert made(A.N, b) is not None
+    assert made(A.N, b, mr.ADMMBlock(prior, precond=None)) is None
+    assert made(A.N, b, mr.ADMMBlock(prior).settled()) is None
+    with Keeping(1, 1 << 30).active():
+        assert made(A.N, b) is None
+    grid = mr.Coils(smooth_maps(4, 96, 96).to(device), (96, 96))
+    grid = mr.FFT((4, 96, 96), axes=(-2, -1)) @ grid
+    assert made(grid.N, random(96, 96).to(device)) is None
+    small = ENCODINGS["radial"]()
+    assert made(small.N, random(6, 5)) is None
+    with pytest.raises(ValueError, match="auto"):
+        mr.ADMMBlock(prior, precond="none")
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("real", [False, True])
 def test_every_frequency_of_a_large_image_is_inverted(device, real):

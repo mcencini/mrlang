@@ -9,12 +9,10 @@ may be used.
 
 import argparse
 import math
-import time
-from pathlib import Path
 
 import mrlang as mr
 import torch
-from infimal import resident
+from infimal import measured
 
 SPATIAL = (-3, -2, -1)
 
@@ -52,6 +50,55 @@ def scene(n: int, coils: int, rank: int, device: str):
     return N, N(image)
 
 
+def solves(N, b, a) -> None:
+    prior = mr.priors.TotalVariation(SPATIAL, 2e-3)
+    with torch.no_grad():
+        best = mr.admm(N, b, prior, iters=a.reference)
+        for precond in ("auto", None, "auto", None):
+            for iters in a.iters:
+
+                def run(iters=iters, precond=precond):
+                    return mr.admm(N, b, prior, iters=iters, precond=precond)
+
+                x, t, peak = measured(run, a.device)
+                shown(precond, f"{iters:3d} iterations", x, best, t, peak)
+
+
+def layers(N, b, a) -> None:
+    """Steps of ADMM as the layers of a network with a learned ``rho``."""
+    prior = mr.priors.TotalVariation(SPATIAL, 2e-3)
+
+    def network(**how):
+        return mr.Unrolled(mr.ADMMBlock(prior, **how), a.layers)
+
+    with torch.no_grad():
+        best = network(cg_iters=100, cg_tol=1e-7)(N, b)
+    N._kept.pop((torch.device(b.device), "circulant"), None)  # counted below
+    for precond in (None, "auto") * a.repeats:
+        model = network(precond=precond).requires_grad_()
+        for train in (False, True):
+
+            def run(model=model, train=train):
+                with torch.set_grad_enabled(train):
+                    x = model(N, b)
+                if train:
+                    x.abs().square().sum().backward()
+                return x.detach()
+
+            x, t, peak = measured(run, a.device)
+            what = f"{a.layers:3d} layers, {'training' if train else 'forward '}"
+            shown(precond, what, x, best, t, peak)
+
+
+def shown(precond, what: str, x, best, t: float, peak: float) -> None:
+    who = "circulant" if precond else "plain"
+    far = float((x - best).norm() / best.norm())
+    print(
+        f"{who:9s} {what} {1e3 * t:8.0f} ms {100 * far:7.3f} % {peak:6.0f} MiB",
+        flush=True,
+    )
+
+
 def main() -> None:
     q = argparse.ArgumentParser()
     q.add_argument("n", type=int)
@@ -60,9 +107,10 @@ def main() -> None:
     q.add_argument("--device", default="cpu")
     q.add_argument("--card", type=float, default=0.0)
     q.add_argument("--iters", type=int, nargs="*", default=[10, 30])
+    q.add_argument("--layers", type=int, default=0, help="of a network, instead")
+    q.add_argument("--repeats", type=int, default=2)
     q.add_argument("--reference", type=int, default=150)
     a = q.parse_args()
-    card = a.device != "cpu"
     if a.card:
         total = torch.cuda.mem_get_info()[0]
         kept = torch.empty(
@@ -70,32 +118,8 @@ def main() -> None:
         )
     with torch.no_grad():
         N, b = scene(a.n, a.coils, a.rank, a.device)
-        prior = mr.priors.TotalVariation(SPATIAL, 2e-3)
         N(b)
-        best = mr.admm(N, b, prior, iters=a.reference)
-        for precond in ("auto", None, "auto", None):
-            for iters in a.iters:
-                if card:
-                    torch.cuda.synchronize()
-                    torch.cuda.reset_peak_memory_stats()
-                    held = torch.cuda.memory_allocated() / 2**20
-                else:
-                    Path("/proc/self/clear_refs").write_text("5")
-                    held = resident("VmRSS")
-                t = time.perf_counter()
-                x = mr.admm(N, b, prior, iters=iters, precond=precond)
-                if card:
-                    torch.cuda.synchronize()
-                t = time.perf_counter() - t
-                peak = torch.cuda.max_memory_allocated() / 2**20 if card else 0
-                peak = (peak if card else resident("VmHWM")) - held
-                far = float((x - best).norm() / best.norm())
-                who = "circulant" if precond else "plain"
-                print(
-                    f"{who:9s} {iters:3d} iterations {1e3 * t:8.0f} ms "
-                    f"{100 * far:7.3f} % {peak:6.0f} MiB",
-                    flush=True,
-                )
+    (layers if a.layers else solves)(N, b, a)
     if a.card:
         del kept
 
