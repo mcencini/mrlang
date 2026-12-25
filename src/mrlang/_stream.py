@@ -1011,7 +1011,12 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
                 0,
                 f"  the coil maps and what is sliced with them take {_mib(maps)}: "
                 "kernels=24 in mr.Sense keeps the maps in less than 1 MiB a coil "
-                "and smooths them slightly",
+                "and smooths them slightly"
+                + (
+                    ""
+                    if c.host
+                    else "; maps given in host memory cross a part at a time"
+                ),
             )
     if c.host and c.streams == 1 and c.device.type == "cuda":
         lines.append(
