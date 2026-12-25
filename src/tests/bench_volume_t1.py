@@ -8,7 +8,7 @@ times fewer than a volume of its own would need.  Each program runs by itself an
 prints its time and the peak memory beyond what it started with::
 
     python bench_volume_t1.py FOLDER data [N]
-    python bench_volume_t1.py FOLDER fit [cpu|cuda] [8G]
+    python bench_volume_t1.py FOLDER fit [cpu|cuda] [8G] [Newton x inner steps]
     python bench_volume_t1.py FOLDER steps [cpu|cuda] [8G]
     python bench_volume_t1.py FOLDER compare
 """
@@ -21,11 +21,12 @@ import mrlang as mr
 import torch
 from bench_bart_t1 import limited
 from bench_nlinv import Watch, scene
+from mrlang.tools import nlinv
 
 IMAGES, COILS, GAP = 40, 8, 0.1  # s between images
 #: T1 (s), what the readout leaves of it (R1* / R1), and the amplitude.
 TISSUES = ((0.4, 1.3, 0.9), (0.9, 1.5, 0.7), (1.6, 1.8, 1.0))
-SETTINGS = {"iters": 8, "alpha": 1.0, "alpha_min": 1e-3, "redu": 3.0}
+SETTINGS = {"iters": 4, "alpha": 0.1, "alpha_min": 1e-3, "redu": 3.0}
 SETTINGS |= {"cg_iters": 60, "cg_tol": 0.01, "step": 0.95}
 
 DENSITY, MEAN = 0.015, 1.0
@@ -89,6 +90,39 @@ def scaled(y: torch.Tensor, traj: torch.Tensor, spatial) -> tuple[float, float]:
     return psf * MEAN * math.prod(spatial) ** 0.5 / float(centre), psf
 
 
+def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
+    """Coils and image of the last images together, by ``nlinv`` on their centre of
+    k-space: where a fit that begins without coils only gets after many steps.
+    Maps and coils share the ``unit`` of the images, and are as large as each
+    other."""
+    spatial, late = G.ishape[1:], 10
+    found = nlinv(
+        y[:, -late:].flatten(1), spatial, traj[-late:].flatten(0, 1), iters=14
+    )
+    # The unknowns behind these coils, from maps on the small grid.
+    small = tuple(found.image.shape)
+    maps = mr.kernels_to_maps(found.kernels, small, oversampling=found.oversampling)
+    maps /= maps.abs().square().sum(0).sqrt()
+    a = [880 * (m / n) ** 2 for m, n in zip(small, spatial, strict=True)]
+    W = mr.SmoothMaps(COILS, small, a, device=y.device)
+    grown = math.prod(spatial) / math.prod(small)
+    coils = mr.cg(W.N, W.H(maps), iters=100, lam=1e-6) * grown**0.5
+    # The image between the points of the small grid.
+    small, wide = (mr.FFT(n, axes=(0, 1, 2)) for n in (small, spatial))
+    image = wide.H(mr.Resize(spatial, small.oshape)(small(found.image)))
+    A, there, back = mr.NUFFT(traj[-1], (1, *spatial)), 0.0, 0.0
+    for c, d in zip(coils, y[:, -1], strict=True):
+        seen = A(G.smooth.each[0](c[None]) * image)[0]
+        there += float(seen.abs().square().sum())
+        back = back + torch.vdot(seen, d)
+    image *= unit * back / there
+    size = float(image.abs().square().sum() / image.abs().sum()) ** 0.5
+    x = torch.zeros(G.ishape, dtype=torch.complex64, device=y.device)
+    x[0], x[1], x[2] = 1.5, image / size, 1.5 * image / size
+    G.coefficients(x).copy_(coils * size)
+    return x
+
+
 def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None:
     y, traj, spatial, G = problem(device)
     P = mr.priors
@@ -96,12 +130,25 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
     maps = P.Successive(P.Wavelet((-3, -2, -1), 1.0, joint_axes=0), maps)
     prior = P.Parts((3, maps), (G.pages, None))
     ridge = torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1, 1)
-    short = {"iters": int(steps), "cg_iters": 10} if steps else {}
+    short = dict(
+        zip(
+            ("iters", "cg_iters"),
+            map(int, filter(None, steps.split("x"))),
+            strict=False,
+        )
+    )
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
+        x0 = start(y, traj, G, data / psf)
         F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
-        x0 = G.initial(2.0, 1.0, 1.0, device=y.device)
-        x = mr.irgnm(F, data * y, x0, prior=prior, ridge=ridge, **(SETTINGS | short))
+        x = mr.irgnm(
+            F, y.mul_(data), x0, prior=prior, ridge=ridge, **(SETTINGS | short)
+        )
+        (
+            print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
+            if spatial[0] <= 48
+            else None
+        )
     p, _ = G.split(x)
     torch.save(G.model.T1(p).cpu(), "T1.pt")
 

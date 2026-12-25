@@ -304,6 +304,7 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
     monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
     monkeypatch.setattr(FrameByFrame, "FUSED", (device,) if fused else ())
+    monkeypatch.setattr(FrameByFrame, "by_formula", lambda _: False)
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
@@ -421,7 +422,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     they take by convolutions."""
     from mrlang._model import _Problem
     from mrlang._runtime import series_library
-    from mrlang._samples import FewSamples
+    from mrlang._samples import Factors, FewSamples
 
     if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
         pytest.skip("the module is not built here")
@@ -436,6 +437,9 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     x[3:] *= 1000
     y = cplx(*F.oshape, seed=5, device=device)
     d = cplx(*G.ishape, seed=6, device=device)
+    # The kernels make the derivative themselves, not in bfloat16.
+    if Factors.serves(device):
+        G.model._approximate = lambda x, _: G.model._evaluate_and_linearize(x)
     found = []
     for most in (16, 0):
         monkeypatch.setattr(FewSamples, "MOST", {device: most})
