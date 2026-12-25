@@ -138,7 +138,7 @@ gap marked "?" has never been measured.
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default and 1.2 to 3.4 times faster, [below](#wavelets-on-a-card) | on a card all axes of a level in one pass |
-| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
+| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | on a processor none, and up to twice as fast for random lines. A40: a rotation 0.4 ms behind, random lines ahead in time and memory, regular lines 1.3 to 1.5 times slower | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
 ### Large EPI, GRAPPA and slice GRAPPA
@@ -278,13 +278,15 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    | rotation and maps, 12 and 32 coils | 6.3 / 680, 12.1 / 1726 | 6.7 / 680, 12.5 / 1726 |
    | its adjoint | 10.6 / 105, 24.0 / 105 | 11.0 / 105, 24.4 / 105 |
    | three shots, random lines | 67.9 / 243, 152.1 / 243 | **61.4 / 157, 131.9 / 157** |
-   | three shots, regular lines | **30.4 / 131, 51.0 / 131** | 50.9 / 209, 104.9 / 209 |
+   | three shots, regular lines | **30.4 / 131, 51.0 / 131** | 40.6 / 157, 76.5 / 157 |
 
    The answers agree to 8e-7. So what is left on a card is the encoding of regular lines:
-   without the rotations a shot takes about 4.5 ms by hand and 10.6 by `fold_normal` with
-   12 coils, 11 and 28.6 with 32: a card had short transforms for at most 16 places that
-   fall on one another, and three shots of acceleration 8 have 24. `in_three_any`
-   (`fold.cuh`) takes any number now, right on a processor, not timed on a card yet. (The
+   without the rotations a shot takes about 4.5 ms by hand and 7.2 by `fold_normal` with
+   12 coils, 11 and 19 with 32. (It was 10.6 and 28.6, with twice the memory, while a card
+   had short transforms for at most 16 places that fall on one another: three shots of
+   acceleration 8 have 24, and `in_three_any` in `fold.cuh` takes any number.) Both read
+   every coil map twice, 1.3 GB with 12 coils, which the A40 reads in 2.7 ms by the cost
+   model's bandwidth; `bench/fold_reads.py` times the ways to read them. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a
    shear on the host and ended the process; corrected, `emitRamp` in `LowerToLinalg.cpp`.)
    The kernel of rotations leaves
