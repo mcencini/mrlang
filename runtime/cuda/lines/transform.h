@@ -25,6 +25,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Each library keeps what its kernels share to itself: gcc makes a variable that is
+ * static in an inline function one for all libraries of a process otherwise. */
+#if defined(_WIN32) || defined(MRLANG_LINES_LTO)
+#define MRLANG_LOCAL
+#define MRLANG_SHARED
+#else
+#define MRLANG_LOCAL __attribute__((visibility("hidden")))
+#define MRLANG_SHARED __attribute__((visibility("default")))	/* found in the runtime */
+#endif
+
 #ifdef __CUDACC__
 #define MRLANG_DEVICE __device__ inline
 #define MRLANG_BOTH __host__ __device__ inline
@@ -41,7 +51,7 @@
 #endif
 #endif
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* On a card a complex number is one 64-bit word of memory, as CUDA's float2:
  * without the alignment the compiler moves its halves by two instructions,

@@ -8,7 +8,7 @@
 #include <map>
 #include <tuple>
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 using namespace mrlang_cufft;
 

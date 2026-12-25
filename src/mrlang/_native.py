@@ -1073,7 +1073,9 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     far = [stride[a] for a in flat.order]
     c.stride[:] = (far[0], *(0,) * ones, *far[1:])
     plain = room is not None and places.phase is None and flat.kernels is None
-    if plain and not flat.pairs and flat.maps.device == room.device:
+    # C++ copies single precision, and leaves maps in another to PyTorch.
+    single = plain and not flat.pairs and flat.maps.dtype == torch.complex64
+    if single and flat.maps.device == room.device:
         maps = flat.maps
         maps = maps if maps.dim() == 4 else maps.select(2, 0)
         c.maps, c.room = maps.data_ptr(), room.data_ptr()

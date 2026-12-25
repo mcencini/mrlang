@@ -9,7 +9,9 @@ conventions.  The compiled passes are runtime/rigid.h, which says what differs.
 from __future__ import annotations
 
 import ctypes
+import itertools
 import math
+import os
 import time
 import weakref
 from collections.abc import Sequence
@@ -17,10 +19,12 @@ from collections.abc import Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
+from . import _apply, _lattice, _runtime
 from ._autograd import constant, recorded, tracked
 from ._coils import (
     CoilKernels,
     KernelMaps,
+    Made,
     _resize_centre,
     _synthesis,
     coils_of,
@@ -590,11 +594,12 @@ def _spectrum(k: torch.Tensor, ny: int, my: int, wide: int) -> dict:
     }
 
 
-def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
+def _shot_tables(lines, across, ny, weights, kernel=None, plain=False) -> dict:
     """What reading the lines ``(count, 2)``, partition and phase encode, takes.
 
     ``across`` is ``(partitions, z)``; ``weights`` ``(count)`` or None; ``kernel``
-    the frequencies along y of maps kept as kernels and the grid they are of."""
+    the frequencies along y of maps kept as kernels and the grid they are of;
+    ``plain`` where ``across`` is the transform along z."""
     partition, y = lines[:, 0], lines[:, 1]
     rows, row = torch.unique(y, return_inverse=True)
     k = rows - ny // 2
@@ -610,6 +615,11 @@ def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
     power = torch.ones(len(lines), dtype=torch.float64)
     if weights is not None:
         power = weights.abs().to(torch.float64) ** 2
+    pattern = None
+    if plain:  # as a mask, whose square weighs the lines
+        pattern = torch.zeros(nz * ny, dtype=torch.float64)
+        pattern.index_add_(0, partition * ny + y, power)
+        pattern = pattern.sqrt().float().reshape(nz, ny, 1)
     # Rows that read the same partitions share the matrix of the normal.
     kinds: dict = {}
     kind = []
@@ -630,6 +640,7 @@ def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
     first = _starts(row, len(k))
     near = torch.arange(ny // g) - ny // 2
     return {
+        "pattern": pattern,
         "fold": _phases(residues, pieces, g).to(torch.complex64),
         "small": (_phases(k, near, ny) / math.sqrt(ny)).to(torch.complex64),
         **{
@@ -768,8 +779,22 @@ class _ShotLines(LinearOperator):
 
     def _room(self, t: dict, way: int) -> int:
         """What a card's kernels hold between them: half a volume, or what one
-        coil takes at least."""
-        return max(self._least(t, way), math.prod(self.grid) // 2)
+        coil takes at least.
+
+        There or back, coils or partitions wait for one another with that where a
+        pass has a half way: with maps as kernels, or more rows than one pass makes.
+        An A40, 32 x 432 x 496, 32 coils, from half a volume to one and a half
+        (bench_motion_room.py): adjoint with kernels 53.2 ms and 340 MiB to 33.2 and
+        392, random lines 188 and 1507 to 146 and 1531; the encoding, whose answer is
+        larger than that, 35 ms to 21 and 195 to 154.  With both, 800 ms to 179 with
+        four volumes.  Not where that is more than an eighth of what is free."""
+        size, many = math.prod(self.grid), t["residue"].numel() > 32  # ROWS, rigid.cu
+        halves = 1
+        if way != NORMAL and (many or self.kernels[0] is not None):
+            halves = 8 if many and self.kernels[0] is not None else 3
+            if 8 * halves * size // 2 > available(self.maps.device) // 8:
+                halves = 1
+        return max(self._least(t, way), halves * size // 2)
 
     def _least(self, t: dict, way: int) -> int:
         nz, ny, nx = self.grid
@@ -789,9 +814,47 @@ class _ShotLines(LinearOperator):
             return many * (2 * places + max(rows + my, half)) * nx
         return (nz * rows + places + max(my, half)) * nx
 
+    def _by_compiler(self, s: int) -> LinearOperator | None:
+        """The normal operator of shot ``s`` at rest as the kernel that the compiler
+        writes for it, where there is one: on a processor, and with maps as k-space
+        kernels where it makes them itself.  It makes no coil's image either and writes
+        over the volume it reads (docs/design/rules-in-mlir.md, "Motion by shots")."""
+        t, device = self.shots[s], self.maps.device
+        # On a card its own kernels are the default until these are timed there in
+        # their place: MRLANG_SHOTS_BY_HAND=0 asks for them, for irregular lines.
+        asked, card = os.environ.get("MRLANG_SHOTS_BY_HAND"), device.type == "cuda"
+        if asked == "1" or (card and asked != "0"):
+            return None
+        if "normal" not in t:
+            t["normal"] = None
+            if t["pattern"] is not None:
+                from ._encodings import Sense
+                from ._layout import _Lines
+
+                kept = isinstance(self.maps, KernelMaps)
+                maps = coils_of(self.maps, self.grid) if kept else self.maps
+                N = Sense(maps, mask=t["pattern"].to(device)).N
+                found = _lattice.stand_in(N, device)
+                parts = found._factors()
+                inside = not kept or any(type(f) is Made for f in parts)
+                if card:
+                    inside = any(type(f) is _Lines for f in parts)
+                if found is not N and inside and _runtime.line_kernel(found, device):
+                    t["normal"] = N
+        return t["normal"]
+
     def _through(self, s: int, way: int, image, lines=None) -> None:
         """The coils and the transform onto the lines of shot ``s``, or back."""
         t = self.shots[s]
+        if way == NORMAL and (N := self._by_compiler(s)) is not None:
+            if self.still is not None:
+                image.mul_(self.still.conj())
+            made = _apply._run(N, image, spend=True)
+            if made.data_ptr() != image.data_ptr():
+                image.copy_(made)
+            if self.still is not None:
+                image.mul_(self.still)
+            return
         if lines is not None:
             # Every coil's lines of a shot in one piece, as the kernel has them.
             whole = lines.is_contiguous()
@@ -1324,12 +1387,12 @@ class ShotSense:
                     if isinstance(v, tuple)
                     else (
                         v.to(device)
-                        if isinstance(v, torch.Tensor) and k != "group"
+                        if isinstance(v, torch.Tensor) and k not in ("group", "pattern")
                         else v
                     )
                 )
                 for k, v in _shot_tables(
-                    p, across, ny, w, _kernel_along_y(maps)
+                    p, across, ny, w, _kernel_along_y(maps), slice_phase is None
                 ).items()
             }
             for p, w in zip(shots, parts, strict=True)
@@ -1641,7 +1704,7 @@ class _TurnedNormal(LinearOperator):
         """The gradient of ``Re <N x, g>`` by positions and weights: that of the
         sum over the coils of ``Re <A x, A g>``, a coil at a time."""
         if self.scan._basis is None:
-            room = 8 * 24 * math.prod(self.scan.grid)
+            room = 8 * 18 * math.prod(self.scan.grid)
             if room <= available(x.device) // 8:
                 return self._by_correlation(x, g)
         leaves = [constant(v).requires_grad_() for v in self._live]
@@ -1658,26 +1721,79 @@ class _TurnedNormal(LinearOperator):
                     total += part
         return tuple(found)
 
+    def _by_recorded(self, x, g, live) -> list[torch.Tensor | None]:
+        """The same made of steps that are recorded, for a second derivative.  By
+        positions and weights that go into this product alone: ``g`` may have been
+        made from ``live`` too, through this very step."""
+        to = [t.view_as(t) for t in live]
+        with torch.enable_grad():
+            F = self.scan._of_a_coil(*to)
+            value = 0.0
+            for c in range(self.scan.maps.shape[0]):
+                sens = self.scan._map(c)
+                one, other = (F((sens * v).reshape(F.ishape)) for v in (x, g))
+                value = value + (one.conj() * other).real.sum()
+            asked = [t for t in to if t.requires_grad]
+            found = iter(torch.autograd.grad(value, asked, create_graph=True))
+        return [next(found) if t.requires_grad else None for t in to]
+
     def _by_correlation(self, x, g) -> tuple[torch.Tensor, torch.Tensor]:
-        """The same from ``sum_c conj((A x)_c) (A g)_c`` as one function of k: that of
-        the images' correlation, on a grid of twice the size, summed over the coils.
-        Three transforms onto the samples, however many coils."""
+        """The same from ``Re sum_c conj((A x)_c) (A g)_c`` as one function of k: that
+        of the images' correlation, summed over the coils.  Three transforms onto the
+        samples, however many coils.
+
+        The function is real, so its spectrum on a grid of twice the size is held as
+        real numbers, made in eight shifted grids of the image's size one after the
+        other, and of the correlation only the lags from 0 up along x are needed."""
         scan, (traj, weights) = self.scan, (constant(v) for v in self._live)
-        grid = tuple(2 * n for n in scan.grid)
-        total = torch.zeros(grid, dtype=torch.complex64, device=x.device)
+        grid, device = scan.grid, x.device
+        nz, ny, nx = grid
+        total = torch.zeros([2 * n for n in grid], device=device)
+        # exp(-i pi r / n): half a step of an axis.
+        half = [
+            torch.polar(torch.ones(n, device=device), -math.pi / n * _count(n, device))
+            for n in grid
+        ]
+        one, other = torch.empty((2, *grid), dtype=torch.complex64, device=device)
         for c in range(scan.maps.shape[0]):
             sens = scan._map(c)
-            one = torch.fft.fftn(sens * x, s=grid).conj_physical_()
-            total += one.mul_(torch.fft.fftn(sens * g, s=grid))
-            del one
-        total = torch.fft.fftshift(torch.fft.ifftn(total))
-        F = NUFFT(2 * traj, (1, *grid))
-        # Twice by the positions' own unit; the scale of A, squared, and not F's.
-        scale = 2 * math.sqrt(math.prod(grid)) / math.prod(scan.grid)
-        size = scale * (weights.real**2 + weights.imag**2)
-        found = [F((total * F._ramp(d))[None])[0].real * size for d in range(3)]
+            for shift in itertools.product((0, 1), repeat=3):
+                for v, into in ((x, one), (g, other)):
+                    torch.mul(sens, v, out=into)
+                    for d, moved in enumerate(shift):
+                        if moved:
+                            into *= half[d].reshape(-1, *[1] * (2 - d))
+                    torch.fft.fftn(into, out=into)
+                at = tuple(slice(moved, None, 2) for moved in shift)
+                # Re conj(a) b, as real products.
+                a, b = torch.view_as_real(one), torch.view_as_real(other)
+                total[at] += a.mul_(b).sum(-1)
+        del one, other, a, b
+        # Lag n is empty: the images are n wide.
+        lags = torch.fft.rfftn(total)[..., :nx].conj().resolve_conj()
+        del total
+        lags = torch.fft.fftshift(lags, (0, 1)).contiguous()
+        lags[..., 1:] *= 2
+        # The grid of the lags in the units of a position, and its place 0 along x.
+        F = NUFFT(traj * traj.new_tensor([1, 2, 2]), (1, *lags.shape))
+        turn = -2 * math.pi / nx * (nx // 2) * traj[..., 0]
+        size = weights.real**2 + weights.imag**2
+        scale = (
+            math.sqrt(math.prod(lags.shape)) / math.prod(grid) / (8 * math.prod(grid))
+        )
+        turned = torch.polar((scale * size).float(), turn)
+        found = []
+        for d, n in enumerate((nx, ny, nz)):
+            lag = _count(n, device) if d == 0 else _count(2 * n, device) - n
+            # d/dk exp(-2 pi i k l / n)
+            ramp = (-2j * math.pi / n * lag).reshape(-1, *[1] * d).to(torch.complex64)
+            found.append((F((lags * ramp)[None])[0] * turned).real)
         # The size of a weight does not depend on the poses, and its phase cancels.
         return torch.stack(found, -1), torch.zeros_like(weights)
+
+
+def _count(n: int, device) -> torch.Tensor:
+    return torch.arange(n, device=device, dtype=torch.float32)
 
 
 class _Turned(torch.autograd.Function):
@@ -1696,12 +1812,7 @@ class _Turned(torch.autograd.Function):
             return None, None, None, None
         x, *live = ctx.saved_tensors
         if recorded(x, g, *live):
-            # By samples of all coils, which NUFFT records.
-            A = ctx.op.written
-            with torch.enable_grad():
-                there = A(x), A(g)
-                value = (there[0].conj() * there[1]).real.sum()
-                by = torch.autograd.grad(value, live, create_graph=True)
+            by = ctx.op._by_recorded(x, g, live)
             return ctx.op._apply_live(g, False), *by, None
         x, g = (t.resolve_conj().contiguous() for t in (x, g))
         back = ctx.op._apply_native(g) if ctx.needs_input_grad[0] else None

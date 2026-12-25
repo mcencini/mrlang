@@ -353,6 +353,34 @@ of 510, 4 iterations 21 in place of 22, both as far from an exact solution as be
 (2.3e-4 and 2.6e-4). Where the sum is not convex `nmapg` still starts from `v`: it ends
 when its steps are short, and from nearby that was too early (6.5e-3 off for 2.1e-3).
 
+The weights' gradient went through the filters part by part, each part with the planes that
+the filters reach on both sides: at 256^2 and four planes a part twice the work, at
+432x496 and two planes three times. Now what entered a filter waits a few planes until its
+derivative comes back (`_wcrr._Pull`), and no plane is filtered twice. The numbers are the
+same to 1e-5. On the CPU, 2 x 64 x 192^2, eight planes a part, it is within 10 % of
+before: 2.7 of 6.8 s are the filters, 1.9 the weights' sums, 1.3 the potential.  The
+potential was computed a channel at a time, since a compiler does not reorder a sum of
+floats unasked; 16 at once (`MRLANG_CHANNELS` in runtime/potential.h) it takes 0.2 s: the
+weights' gradient 6.1 to 5.0 s, energy and gradient of the same images 1.6 to 1.25.
+
+A40, 32x432x496, rank 4, a training step: 22.2 to 19.7 s.  The first version held 48 images
+there in place of 7: what waits referred to the filters that hold it, a cycle that keeps
+every array until Python looks for one (`test_a_gradient_of_wcrr_leaves_nothing_behind`).
+
+On a card more planes a pass have less to do at their ends. A40, 256^3, 6985dee, before
+the change above, ms / MiB beside what was there:
+
+| planes | gradient | curvature times an image | gradient of the weights |
+|---|---|---|---|
+| 4 | 270 / 143 | 414 / 211 | 1154 / 142 |
+| 8 | 217 / 171 | 345 / 270 | 965 / 230 |
+| 16 | 194 / 235 | 312 / 388 | 866 / 408 |
+| 32 | 182 / 361 | 291 / 618 | 805 / 760 |
+
+So a card takes as many as fit the 256 MiB that need no asking (`planes` in
+runtime/common/patches.h): 23 for a gradient at 256^2, 10 for a curvature, and as before 2
+at 432x496, where what waits between the parts is as much already.
+
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
@@ -573,9 +601,10 @@ network and step.
   Fixed batches of 1, 2, 4, 8 and 16 patches: 42.7, 28.7, 19.2, 15.2 and 14.1 s.
 - 32x432x496 takes 7.2 s and 3086 MiB where it took 6.6 s and 3390 (three pairs of
   runs, the same each time). The difference is the denoiser's forward pass, 0.65 to
-  1.05 s. The likely cause is that `_room` lets the denoiser take less now that the
-  program holds less, so it runs 8 patches at a time in place of 16. We kept the
-  memory.
+  1.05 s. The cause: `_room` lets the denoiser take less now that the
+  program holds less, so it runs 8 patches at a time in place of 16, and from a graph
+  that is recorded anew in every call ("Where the time of a step goes on a card"). At
+  6985dee: 5.7 s, with 8 patches asked for 5.6 s, with 16 5.1 s.
 - **256^3 radial on 8 GB** trains, at 33 s a step in place of 26: the Toeplitz function
   then waits on the host. With a free card 5866 MiB are held before the step: 2560 the
   function, 1024 `b` and the image, about 1020 the scratch of the line kernels, 513 free
@@ -618,8 +647,15 @@ network and step.
   time. They may be given in host memory (`mr.Sense(maps, mask=mask.cuda())`): a solve
   that is taken apart along the readout needs those of a few places, 88 MiB for 16
   places with 4 coils, and each crosses once in a solve. The next places are gathered
-  into page-locked memory while the card computes (`_layout._Crossing`). By this count
-  the step takes the memory of the one with kernels; not run on a card yet.
+  into page-locked memory while the card computes (`_layout._Crossing`). It fits (6985dee with 1f987d8's `_layout.py`, one run each; our
+  peak in a card of 8192 MiB):
+
+  | 8 iterations, bfloat16 | a step, s | peak, MiB |
+  |---|---|---|
+  | 416^3, 8 GB, whole maps in host memory | 75.4 | 7524 |
+  | 416^3, 8 GB, maps as kernels of 24 | 70.3 | 6478 |
+  | 256^3, free card, whole maps in host memory | 17.6 | 3036 |
+  | 256^3, free card, whole maps on the card | 17.3 | 3284 |
 
 Whole runs of the other two kinds, 256^3, rank 4, 6 or 8 coils, 4 iterations, a123ff4
 (`bench_whole.py how=deq`, `how=pnp`; the memory is the whole card's peak):
@@ -647,17 +683,18 @@ takes 8.7 s against 4.7 s forward, because its linear solve starts from zero and
 converge.  `mr.Circulant` does not shorten that solve (this case at 48^3 on the CPU, `rho`
 0.5, largest eigenvalue 44: 1.3e-3 off after 25 steps without it, 1.9e-3 with it).
 
-The other two networks on the same card, Cartesian, 256^3 with 8 GB, one run each. The memory is our peak beside what blocks the card:
+The other two networks on the same card, Cartesian, 256^3 with 8 GB, one run each. The memory is our peak beside what blocks the card (b5dd381: one step
+only, with what is set up once):
 
-| 8 GB | a111cdd, s | MiB | b5dd381, s | MiB |
-|---|---|---|---|---|
-| unrolled, WCRR | 89.9 | 7752 | 59.8 | 7266 |
-| unrolled, DRUNet | out of memory | | 222.3 | 7266 |
-| deep equilibrium, WCRR | out of memory | | 67.9 | 7710 |
+| 8 GB | a111cdd, s | MiB | b5dd381, s | MiB | 6985dee, s | MiB |
+|---|---|---|---|---|---|---|
+| unrolled, WCRR | 89.9 | 7752 | 59.8 | 7266 | 46.2 | 6624 |
+| unrolled, DRUNet | out of memory | | 222.3 | 7266 | 98.7 | 7830 |
+| deep equilibrium, WCRR | out of memory | | 67.9 | 7710 | 38.9 | 6624 |
 
-DRUNet spends 178 s of its 222 in the denoiser's gradient, 29 ms a patch against 4.2 ms
-forward: one patch goes at a time there. Several go together since e0089a8, not timed on
-the card yet.
+DRUNet spent 178 s of its 222 in the denoiser's gradient, one patch at a time; several go
+together since e0089a8, 69 s. Of WCRR's 46 s, 19 are the linear solves of its gradient and
+14 the gradient of its weights.
 
 The rule for the headroom, which was a share of what each plan finds free and is one of
 the whole card now (`runtime/common/budget.h`), was compared at a0db4e4, 8 GB, one run
@@ -681,7 +718,8 @@ Deep equilibrium took 14.7 s in the Cartesian case before. The recorded step goe
 the residual that the last one left, to a tolerance. Since 1b5b1ae its solve, which takes
 a few places of the readout at a time, was not told how large that residual is, so it
 always did all 200 steps it may take (`solve_apart` in runtime/parts.h; layer forward 19.2
-s in place of 4.0). On the CPU, 48^3: 6.8 s, repaired 0.5.
+s in place of 4.0). On the CPU, 48^3: 6.8 s, repaired 0.5. On the card, 6985dee: 14.4 s, of
+which 3.6 are the solves forward; radial 75.5 s / 7322 MiB.
 
 On the CPU, what a network frees stays with the C library, which cannot return a piece
 while others above it are in use, and large arrays never come from there: 0.8 GB after
@@ -692,6 +730,34 @@ their gradients are most, UNet unrolled 174 and 108, UNet as deep equilibrium 99
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.
+
+### Where the time of a step goes on a card
+
+`bench_whole.py profile=1`, A40, 6985dee, rank 4, 6 coils, coil kernels of 24, 4
+iterations, one run each; the share of the time, by the kernels PyTorch's profiler sees:
+
+| | a step, s | encodings, solves, patches | convolutions | rest of the network, norms | card idle |
+|---|---|---|---|---|---|
+| UNet, 32x432x496 | 5.7 | 50 % | 22 % | 14 % | 13 % |
+| the same with 8 GB | 5.8 | 48 % | 21 % | 13 % | 16 % |
+| UNet, 256^3 | 12.7 | 50 % | 22 % | 13 % | 14 % |
+| the same with 8 GB | 12.7 | 49 % | 21 % | 13 % | 15 % |
+| DRUNet, 32x432x496 | 45.2 | 6 % | 78 % | 12 % | 3 % |
+| plug-and-play, UNet, 32x432x496, any memory | 2.2 | 80 % | 12 % | 2 % | 5 % |
+| plug-and-play, UNet, 256^3, 8 GB | 4.8 | 73 % | 12 % | 10 % | 5 % |
+
+8 GB cost no time that can be told from one run to the next. Two things came out of it:
+
+- **DRUNet changed the order of the axes back and forth**, 8.9 of 44 s (`nchwToNhwc` and
+  back, inside cuDNN). Its first layer joins the image and a map of the noise level,
+  PyTorch gives up channels last where one part is not, and no convolution after it had
+  it. Parts that are joined are now brought into one order (`_networks._alike`, for any
+  network). On the CPU, 64^3 in patches of 32, four together, bfloat16: a gradient 6.2
+  to about 4.6 s. To be timed on the card.
+- **CUDA graphs too large to stay were recorded anew in every call**, and the choice did
+  not count that. At 32x432x496 eight patches from a graph took 1.04 s forward in three
+  calls, eight without one 0.78 s, with 560 MiB less at the peak; sixteen 0.66 s, 0.5 GB
+  more. The time to record counts now (`over_a_call` in runtime/common/patches.h).
 
 ## Inside `torch.compile`
 

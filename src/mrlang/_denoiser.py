@@ -70,7 +70,7 @@ def _count_afresh(device: torch.device) -> None:
 def _room(device: torch.device) -> int:
     """Bytes that a pass may take for speed alone (``room`` in patches.h)."""
     if device.type != "cuda":
-        return extension().room(0, 0)
+        return extension().room(*_stream.resident())
     highest = max(_HIGHEST.get(device, 0), torch.cuda.max_memory_allocated(device))
     return extension().room(torch.cuda.memory_allocated(device), highest)
 
@@ -163,8 +163,8 @@ class Denoiser(nn.Module):
     batch : int or "auto"
         Patches in one pass.  ``"auto"`` begins with one and takes more where that is
         a tenth faster and the free memory, less the headroom of ``mr.memory``,
-        allows it.  For a gradient, what fits 256 MiB on a card, or in memory the
-        encoding has used already.
+        allows it, on a card and on a processor.  For a gradient, what fits 256 MiB, or
+        memory that the encoding has used already.
     randshift : bool
         Move the grid of patches by a random offset at every call, so that seams
         do not stay in one place over the iterations of a solver.
@@ -313,7 +313,7 @@ class Denoiser(nn.Module):
         if not half or isinstance(self.net, torch.jit.ScriptModule):
             return self.net
         convolutions = [m for m in self.net.modules() if isinstance(m, nn.modules.conv._ConvNd)]  # fmt: skip # noqa: E501
-        if 2 * sum(m.weight.numel() for m in convolutions) > extension().room(0, 0):
+        if 2 * sum(m.weight.numel() for m in convolutions) > _room(self.device):
             return self.net
         last, weights = self._lays_last(self.net), {}
         for name, m in self.net.named_modules():
@@ -607,7 +607,7 @@ class Denoiser(nn.Module):
         if self.batch != "auto":
             return extension().together(self.batch, 1, limit, 0, 0)
         pace, each = self._pace.get(shape), self._each(shape)
-        if self.device.type != "cuda" or pace is None or not each:
+        if pace is None or not each:
             return 1
         budget = _stream.budget(self.device)
         return extension().together(0, pace.now.batch, limit, each, budget)
@@ -659,11 +659,12 @@ class Denoiser(nn.Module):
             kinds = []
             if self.channels_last == "auto" and self._copy is not None:
                 kinds.append("last")
-            if self.graphs == "auto":
+            graphs = self.graphs == "auto" and self.device.type == "cuda"
+            if graphs:
                 kinds.append("graph")
             if self.batch == "auto":
                 kinds.append("batch")
-            if self.graphs == "auto":  # which more patches may have made pointless
+            if graphs:  # which more patches may have made pointless
                 kinds.append("plain")
             pace = self._pace[shape] = _Pace(kinds, self.channels_last is True)
 
@@ -671,7 +672,7 @@ class Denoiser(nn.Module):
             limit = self._limit.get(shape, _UNLIMITED)
             budget, room = _stream.budget(self.device), _room(self.device)
             each = self._each(shape, False), self._each(shape, True)
-            return _Load(*each, patches, pace.long, limit, budget, room)
+            return _Load(*each, patches, pace.long, limit, budget, room, pace.recording)
 
         # What a pass takes now is there already, in this count.
         pace.load = load
@@ -720,9 +721,10 @@ class Denoiser(nn.Module):
         pace = self._pace.get(shape)
         if self.graphs is True or (pace and pace.now.graph):
             text += ", launched from a CUDA graph"
-        if pace.now.last if pace else self._lays_last(self.net):
+        cuda = self.device.type == "cuda"
+        if pace.now.last if pace and cuda else self._lays_last(self.net):
             text += ", channels last"
-        if self.batch == "auto" and self.device.type == "cuda":
+        if self.batch == "auto":
             text += (
                 " until the first passes are measured"
                 if not cost
@@ -897,7 +899,7 @@ class _Job:
         self.pace = None
         cuda = owner.device.type == "cuda"
         start = time.perf_counter()
-        if cuda and not self.random():
+        if not self.random():
             owner._on_device(training=False)
             self.pace = owner._open(self.shape, len(self.units))
         net = self._net(len(self.units))
@@ -921,6 +923,20 @@ class _Job:
                 owner._park(time.perf_counter() - start)
             torch.cuda.empty_cache()
 
+    def _read_cost(self) -> None:
+        """What a patch takes in a pass on a processor, which has no count of its
+        peak: read from the network, once per shape."""
+        owner = self.owner
+        if owner.device.type == "cuda" or (self.shape, False) in owner._cost:
+            return
+        found = _reading.read(
+            lambda x, level: self._through(owner.net, x, [self.units[0][0]], level),
+            self._inputs(self.units[:1], self.sigma, (False, False)),
+            [*owner.net.parameters(), *owner.net.buffers()],
+            gradient=False,
+        )
+        owner._cost[self.shape, False] = 0 if found is None else max(found.peak, 1)
+
     def _in_place(self, net, out: torch.Tensor) -> None:
         """Images where the network is."""
         owner = self.owner
@@ -933,7 +949,10 @@ class _Job:
             for unit, part in self._attempt(net, units):
                 self._put(unit, part, out)
             at += len(units)
-            if self.pace and self.pace.stop(owner.device, len(units), net):
+            if self.pace and self.pace.kinds and self.pace.passes >= _Pace.SETTLE:
+                self._read_cost()  # before anything is decided by it
+            changed = self.pace and self.pace.stop(owner.device, len(units), net)
+            if changed and owner.device.type == "cuda":
                 net = self._net(len(todo) - at)
 
     def _full(self, out=None) -> list:
@@ -1074,16 +1093,15 @@ class _Job:
         self.wanted, self.graphs, self.together = [], [], 1
         if self.random():  # the patches meet the same numbers one by one
             return
-        several = self.owner.device.type == "cuda" or self.owner.batch != "auto"
         if plan is not None:
             plan.done += 1
-        if plan is None and not several:
+        elif self.owner.batch == 1:
             return
         self.needs, units = needs, self._full()
         if not units:
             return
-        kept, inside, more = self._kept(units[0], several)
-        self.together = self._recorded_at_once(inside + kept, more) if several else 1
+        kept, inside, more = self._kept(units[0])
+        self.together = self._recorded_at_once(inside + kept, more)
         if plan is not None:
             size = sum(w.numel() * w.element_size() for w in weights)
             image = self.flat.numel() * self.flat.element_size()
@@ -1096,12 +1114,16 @@ class _Job:
         fill: one takes ``first`` bytes, and each of the others ``more``."""
         owner = self.owner
         limit = owner._limit.get(("recorded", self.shape), _UNLIMITED)
+        pace = owner._pace.get(self.shape)
+        if owner.device.type != "cuda" and owner.batch == "auto":
+            # Of a processor's caches and threads the passes without a gradient know.
+            limit = min(limit, pace.best.batch if pace else 1)
         asked = 0 if owner.batch == "auto" else owner.batch
         room = 0 if asked else _room(owner.device)
         budget = 0 if asked else _stream.budget(owner.device)
         return extension().recorded(asked, limit, first, more, room, budget)
 
-    def _kept(self, unit, several: bool) -> tuple[int, int, int]:
+    def _kept(self, unit) -> tuple[int, int, int]:
         """The bytes a recorded patch keeps, those its gradient takes besides, and
         what one more patch in the same pass adds to both."""
         owner, key = self.owner, (self.shape, self.type, *self.needs)
@@ -1121,7 +1143,7 @@ class _Job:
                 self._record(net, [unit], self.sigma, self.needs)
                 owner._keeps[key] = self.cost, self.cost // 2, 2 * self.cost
             else:
-                two = read(2) if several else None
+                two = read(2) if owner.batch == "auto" or owner.batch > 1 else None
                 more = 2 * one.kept if two is None else two.peak - one.peak
                 ends = 2 * _bytes_of(self.shape, self.type)
                 inside = max(one.peak - one.kept, 0)
@@ -1264,6 +1286,7 @@ class _Load(NamedTuple):
     limit: int = _UNLIMITED  # patches a pass, after one that did not fit
     budget: int = 1 << 62  # bytes that may be planned with
     room: int = 256 << 20  # bytes that need no asking
+    recording: float = 0.0  # seconds that the graph just timed took to record
 
 
 #: Changes of a way by their numbers in patches.h (``Change``).
@@ -1282,13 +1305,14 @@ class _Pace:
         self.kinds = list(kinds)
         self.now = self.best = _Way(last=last)
         self.rate = None  # patches per second, the best way
-        self.long, self.load = False, _Load
+        self.long, self.load, self.recording = False, _Load, 0.0
         self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
 
     # Only the clock touches the card, and only until the best way is known.
     @staticmethod
     def _clock(device) -> float:
-        torch.cuda.current_stream(device).synchronize()
+        if device.type == "cuda":
+            torch.cuda.current_stream(device).synchronize()
         return time.perf_counter()
 
     def start(self, device) -> None:
@@ -1299,8 +1323,10 @@ class _Pace:
         """After a pass: true if the next is to be run in another way."""
         if not self.kinds:
             return False
-        if isinstance(net, _Graphed) and net.failed:
-            return self._judge(0.0)
+        if isinstance(net, _Graphed):
+            self.recording = net.took
+            if net.failed:
+                return self._judge(0.0)
         if patches != self.now.batch:
             # The last ones of a call, or too little memory.
             self.passes = 0 if self.long else self.passes
@@ -1341,6 +1367,7 @@ class _Graphed:
         None: any, the second time."""
         self.net, self.seen = net, {}
         self.size, self.failed = size, False
+        self.took = 0.0  # seconds to record one, in which the card waits
 
     def __call__(self, *inputs, **keywords):
         given = [*inputs, *keywords.values()]
@@ -1367,6 +1394,7 @@ class _Graphed:
     def _record(self, given, count: int, keywords):
         """Some networks cannot be: those that copy from the host, or whose next step
         depends on a value."""
+        start = time.perf_counter()
         held = [t.clone() for t in given]
         stream = torch.cuda.current_stream(held[0].device)
         try:
@@ -1380,6 +1408,7 @@ class _Graphed:
                 raise
             self.failed = True
             return None
+        self.took = time.perf_counter() - start
         return graph, held, out
 
 

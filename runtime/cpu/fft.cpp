@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // DUCC0's own thread pool stays out: every call here is one thread's share of
@@ -344,6 +345,204 @@ template <typename R> struct BuiltinPlan : Plan {
   }
 };
 
+// Lengths with a prime factor that no library has a transform of its own for.
+
+/// The largest factor that goes this way.
+constexpr size_t PRIME_MOST = 127;
+
+/// The largest prime factor of a length.
+inline size_t largest_factor(size_t n) {
+  size_t p = 1;
+  for (size_t f = 2; f * f <= n; ++f)
+    for (; n % f == 0; n /= f)
+      p = f;
+  return n > 1 ? n : p;
+}
+
+/// Whether a length goes by its prime factors here: 13 is the last one that the libraries
+/// have a good kernel for.  EPI has such readouts: 248, 310, 496 and 620 hold 31, 708 holds
+/// 59.
+inline bool by_prime(ptrdiff_t n) {
+  const size_t p = n > 0 ? largest_factor(size_t(n)) : 1;
+  return p >= 17 && p <= PRIME_MOST;
+}
+
+/// As many lines as a register holds numbers for, side by side, through one pass for every
+/// factor of their length (Stockham's order, which leaves the frequencies sorted).  An odd
+/// factor r takes the cosines and sines themselves: with the sums and differences of the
+/// places j and r - j both are real matrices of half the size, and X[k] and X[r - k] differ
+/// by a sign, so that an entry costs (r - 1) / 2 products (as in the generic pass of
+/// FFTPACK and DUCC0, `pass_all`).
+template <typename R> struct PrimePlan : Plan {
+  using C = std::complex<R>;
+#if defined(__AVX512F__)
+  static constexpr size_t BYTES = 64;
+#elif defined(__AVX__)
+  static constexpr size_t BYTES = 32;
+#else
+  static constexpr size_t BYTES = 16;
+#endif
+  typedef R V __attribute__((vector_size(BYTES)));
+  static constexpr size_t LANES = BYTES / sizeof(R), WIDE = LANES / 2, SIDE = 4;
+
+  /// One factor: r places, n / r apart, of a transform of n that `apart` others share.
+  struct Pass {
+    size_t r, n, apart;
+    std::vector<R> cosines, sines; // (r / 2, r / 2), of an odd one
+    std::vector<R> turns;          // (n / r, r, 2)
+  };
+
+  size_t n;
+  Loop line, batch;
+  R scale;
+  V sign; // of -i, or of i on the way back
+  std::vector<Pass> passes;
+
+  explicit PrimePlan(const Leaf &leaf)
+      : n(size_t(leaf.dims[0].n)), line(leaf.dims[0]), batch(leaf.batch), scale(R(leaf.scale)) {
+    for (size_t i = 0; i < LANES; ++i)
+      sign[i] = (i % 2 == 0) == leaf.forward ? R(1) : R(-1);
+    std::vector<size_t> factors;
+    size_t left = n;
+    for (; left % 4 == 0; left /= 4)
+      factors.push_back(4);
+    for (size_t f = 2; left > 1; ++f)
+      for (; left % f == 0; left /= f)
+        factors.push_back(f);
+    size_t whole = n, apart = 1;
+    for (size_t r : factors) { // the largest one last, where nothing is left to turn
+      Pass pass{r, whole, apart, {}, {}, {}};
+      const size_t half = r / 2;
+      for (size_t k = 1; r % 2 && k <= half; ++k)
+        for (size_t j = 1; j <= half; ++j) {
+          const double a = 2. * M_PI * double(j * k % r) / double(r);
+          pass.cosines.push_back(R(std::cos(a)));
+          pass.sines.push_back(R(std::sin(a)));
+        }
+      for (size_t q = 0; q < whole / r; ++q)
+        for (size_t k = 0; k < r; ++k) {
+          const double a = 2. * M_PI * double(q * k) / double(whole);
+          pass.turns.push_back(R(std::cos(a)));
+          pass.turns.push_back(R(std::sin(a)));
+        }
+      passes.push_back(std::move(pass));
+      whole /= r;
+      apart *= r;
+    }
+  }
+
+  /// The numbers of every pair the other way round.
+  template <size_t... I> static V swapped(V a, std::index_sequence<I...>) {
+    return __builtin_shufflevector(a, a, (I ^ 1)...);
+  }
+  /// a times -i, or i on the way back.
+  V quarter(V a) const { return swapped(a, std::make_index_sequence<LANES>()) * sign; }
+
+  /// K frequencies of an odd factor and their mirrors, from the sums x and differences y.
+  template <size_t K>
+  static void some(const Pass &pass, V first, const V *x, const V *y, size_t from, V *out) {
+    const size_t half = pass.r / 2;
+    const R *c = pass.cosines.data() + from * half, *s = pass.sines.data() + from * half;
+    V a[K], b[K];
+    for (size_t k = 0; k < K; ++k)
+      a[k] = first, b[k] = V{};
+    for (size_t j = 0; j < half; ++j)
+      for (size_t k = 0; k < K; ++k) {
+        a[k] += c[k * half + j] * x[j];
+        b[k] += s[k * half + j] * y[j];
+      }
+    for (size_t k = 0; k < K; ++k) {
+      out[from + k + 1] = a[k] + b[k];
+      out[pass.r - 1 - from - k] = a[k] - b[k];
+    }
+  }
+
+  void transform(const Pass &pass, const V *in, size_t step, V *out) const {
+    const size_t r = pass.r, half = r / 2;
+    if (r == 2) {
+      out[0] = in[0] + in[step];
+      out[1] = in[0] - in[step];
+    } else if (r == 4) {
+      const V a = in[0] + in[2 * step], b = in[0] - in[2 * step];
+      const V c = in[step] + in[3 * step], d = quarter(in[step] - in[3 * step]);
+      out[0] = a + c;
+      out[1] = b + d;
+      out[2] = a - c;
+      out[3] = b - d;
+    } else {
+      V x[PRIME_MOST / 2], y[PRIME_MOST / 2], sum = in[0];
+      for (size_t j = 0; j < half; ++j) {
+        const V a = in[(j + 1) * step], b = in[(r - 1 - j) * step];
+        x[j] = a + b;
+        y[j] = quarter(a - b);
+        sum += x[j];
+      }
+      out[0] = sum;
+      size_t k = 0;
+      for (; k + SIDE <= half; k += SIDE)
+        some<SIDE>(pass, in[0], x, y, k, out);
+      for (; k < half; ++k)
+        some<1>(pass, in[0], x, y, k, out);
+    }
+  }
+
+  void step(const Pass &pass, const V *in, V *out) const {
+    const size_t r = pass.r, others = pass.n / r;
+    V made[PRIME_MOST];
+    for (size_t q = 0; q < others; ++q)
+      for (size_t i = 0; i < pass.apart; ++i) {
+        transform(pass, in + pass.apart * q + i, pass.apart * others, made);
+        const R *turn = pass.turns.data() + q * r * 2;
+        V *const to = out + pass.apart * r * q + i;
+        to[0] = made[0];
+        for (size_t k = 1; k < r; ++k)
+          to[k * pass.apart] = q ? made[k] * turn[2 * k] + quarter(made[k]) * turn[2 * k + 1] : made[k];
+      }
+  }
+
+  /// `lines` lines, WIDE at most.
+  void tile(C *data, size_t lines, V *room) const {
+    const ptrdiff_t S = line.stride, L = batch.stride;
+    V *in = room, *out = room + n;
+    if (lines < WIDE)
+      std::memset(static_cast<void *>(in), 0, n * sizeof(V));
+    const bool beside = L == 1 && lines == WIDE;
+    for (size_t k = 0; k < n; ++k) {
+      C *const to = reinterpret_cast<C *>(in + k), *const from = data + ptrdiff_t(k) * S;
+      if (beside)
+        std::memcpy(static_cast<void *>(to), from, sizeof(V));
+      else
+        for (size_t l = 0; l < lines; ++l)
+          to[l] = from[ptrdiff_t(l) * L];
+    }
+    for (const Pass &pass : passes) {
+      step(pass, in, out);
+      std::swap(in, out);
+    }
+    for (size_t k = 0; k < n; ++k) {
+      const V v = in[k] * scale;
+      const C *const from = reinterpret_cast<const C *>(&v);
+      C *const to = data + ptrdiff_t(k) * S;
+      if (beside)
+        std::memcpy(static_cast<void *>(to), from, sizeof(V));
+      else
+        for (size_t l = 0; l < lines; ++l)
+          to[ptrdiff_t(l) * L] = from[l];
+    }
+  }
+
+  void run(void *data) const override {
+    struct alignas(64) Cache {
+      char c[64];
+    };
+    static thread_local std::vector<Cache> held;
+    held.resize(std::max(held.size(), 2 * n * sizeof(V) / 64 + 1));
+    for (size_t l = 0; l < size_t(batch.n); l += WIDE)
+      tile(static_cast<C *>(data) + ptrdiff_t(l) * batch.stride, std::min(WIDE, size_t(batch.n) - l),
+           reinterpret_cast<V *>(held.data()));
+  }
+};
+
 /// The plan of a leaf, from the last few made for this precision.
 template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
   struct Entry {
@@ -365,7 +564,10 @@ template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
       return e.plan;
     }
   std::shared_ptr<Plan> plan;
-  if (library == DFTI)
+  // One line alone would leave the registers empty.
+  if (leaf.dims.size() == 1 && 2 * size_t(leaf.batch.n) >= PrimePlan<R>::WIDE && by_prime(leaf.dims[0].n))
+    plan = std::make_shared<PrimePlan<R>>(leaf);
+  else if (library == DFTI)
     plan = DftiPlan<R>::make(leaf);
   else if (library == FFTW)
     plan = FftwPlan<R>::make(leaf);
@@ -431,7 +633,10 @@ void transform(std::complex<R> *data, const std::vector<Loop> &dims, std::vector
   // Too few transforms to occupy every thread: one axis at a time instead,
   // each pass split over the lines of the others.
   int64_t rounds = (count + threads - 1) / threads;
-  const Way way = across<R>(dims, loops);
+  Way way = across<R>(dims, loops);
+  for (const Loop &l : dims)
+    if (dims.size() > 1 && by_prime(l.n))
+      way = APART;
   if (way == APART || (dims.size() > 1 && threads > 1 && 4 * rounds * threads > 5 * count)) {
     std::vector<Loop> inner(dims.begin() + 1, dims.end()), around(loops);
     around.push_back(dims[0]);
