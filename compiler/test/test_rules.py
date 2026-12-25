@@ -165,3 +165,59 @@ def test_terms_with_factors_of_their_own_stay_apart():
 {END}"""
     )
     assert "mri.batch" in out and "mri.each" not in out
+
+
+def added(terms, numbers, more=""):
+    """A sum over two transforms, two that are equal and the identity."""
+    of = ", ".join(terms)
+    types = ", ".join(["!image"] * len(terms))
+    re = ", ".join(str(float(n)) for n in numbers)
+    im = ", ".join("0.0" for _ in numbers)
+    return f"""  %f = mri.fft {{axes = array<i64: 0, 1>}} : !image
+  %g = mri.fft {{axes = array<i64: 0, 1>}} : !image
+  %d = mri.multiply %v : {PLANE} as !image
+  %p = mri.compose %f, %d : !image, !image
+  %q = mri.compose %g, %d : !image, !image
+  %two = mri.scale 2.0, 0.0 as !image
+  %t = mri.compose %two, %q : !image, !image
+  %none = mri.zero as !image
+{more}  %a = mri.sum {of} times [{re}] [{im}] : {types} as !image
+{END}"""
+
+
+def the_sum(out):
+    lines = [line for line in out.splitlines() if "mri.sum" in line]
+    assert len(lines) == 1
+    return lines[0]
+
+
+def test_equal_products_in_a_sum_are_one_term():
+    out = simplified(
+        added(["%p", "%two", "%t", "%none"], [1, 1, 3, 1]), f", %v: {PLANE}"
+    )
+    # F D + 2 I + 3 (2 F D) + 0
+    assert "[7.000000e+00, 2.000000e+00]" in the_sum(out)
+
+
+def test_what_cancels_in_a_sum_leaves_zero():
+    out = simplified(added(["%p", "%t"], [-2, 1]), f", %v: {PLANE}")
+    assert "mri.sum" not in out and "mri.zero" in out
+
+
+@pytest.mark.parametrize("apart", [False, True])
+def test_a_sum_in_a_sum_is_opened_and_blocks_take_its_number(apart):
+    inner = f"""  %s = mri.sum %f, %p times [1.0, 2.0] [0.0, 0.0]
+    {"{apart}" if apart else ""} : !image, !image as !image
+"""
+    out = the_sum(simplified(added(["%s"], [3], inner), f", %v: {PLANE}"))
+    assert "[3.000000e+00, 6.000000e+00]" in out and ("apart" in out) == apart
+
+
+def test_a_product_with_zero_is_zero():
+    out = simplified(
+        f"""  %f = mri.fft {{axes = array<i64: 0, 1>}} : !image
+  %n = mri.zero as !image
+  %a = mri.compose %f, %n : !image, !image
+{END}"""
+    )
+    assert "mri.zero" in out and "mri.compose" not in out

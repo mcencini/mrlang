@@ -25,7 +25,7 @@ from numbers import Number
 import torch
 
 from ._autograd import remember, remember_adjoint
-from ._linop import LinearOperator, _Compose, _product, same
+from ._linop import LinearOperator, _Compose, _product
 
 
 def _plain(value) -> float | complex:
@@ -130,23 +130,7 @@ def _unscaled(op: LinearOperator) -> tuple[float | complex, LinearOperator]:
 
 def scaled(value, op: LinearOperator) -> LinearOperator:
     """``value * op``, with the number merged into what ``op`` already has."""
-    return remember(_scaled(value, op), "sum", [(value, op)])
-
-
-def _scaled(value, op: LinearOperator) -> LinearOperator:
-    value = _plain(value)
-    if value == 1 or isinstance(op, Zero):
-        return op
-    if value == 0:
-        return Zero(op.oshape, op.ishape)
-    if isinstance(op, _Block):
-        return op._like([(value * a, t) for a, t in op.terms])
-    a, op = _unscaled(op)
-    value = _plain(value * a)
-    if value == 1:
-        return op
-    number = _Scale(value, op.oshape)
-    return remember(_Compose([number, op]), "product", [number, op])
+    return remember(_total([(value, op)]), "sum", [(value, op)])
 
 
 class _Block(LinearOperator):
@@ -304,44 +288,35 @@ def _owns_result(op: LinearOperator) -> bool:
 
 def total(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperator:
     """The sum of ``a_i A_i``, with nested sums opened, equal terms gathered
-    and zeros dropped."""
+    and zeros dropped: OpenSums and GatherTerms in NormalRules.cpp."""
     return remember(_total(terms), "sum", list(terms))
 
 
 def _total(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperator:
+    from ._rewrite import added
+
     shapes = {(t.ishape, t.oshape) for _, t in terms}
     if len(shapes) > 1:
         raise ValueError(
             "operators that are added must have the same shapes, not "
             + " and ".join(f"{i} -> {o}" for i, o in sorted(shapes))
         )
-    flat: list[tuple[float | complex, LinearOperator]] = []
-
-    # A list of what is left to add, not a function that calls itself: that one
-    # would keep the operators until the garbage collector runs.
-    left = list(reversed(terms))
-    while left:
-        a, op = left.pop()
-        if isinstance(op, Zero):
-            continue
-        if isinstance(op, _Block) and op.iaxis is None and op.oaxis is None:
-            left += [(a * b, t) for b, t in reversed(op.terms)]
-            continue
-        b, op = _unscaled(op)
-        for i, (c, known) in enumerate(flat):
-            if same(known, op) or (
-                isinstance(known, Identity) and isinstance(op, Identity)
-            ):
-                flat[i] = (_plain(c + a * b), known)
-                break
-        else:
-            flat.append((_plain(a * b), op))
-    flat = [(a, op) for a, op in flat if a != 0]
-    if not flat:
+    found, blocks = added(terms)
+    if not found:
         return Zero(terms[0][1].oshape, terms[0][1].ishape)
-    if len(flat) == 1:
-        return scaled(*flat[0])
-    return _Block(flat)
+    parts = [(_plain(a), op) for a, op in found]
+    if blocks is not None:
+        return blocks._like(parts)
+    parts = [(a, _unscaled(op)[1]) for a, op in parts]
+    if len(parts) > 1:
+        return _Block(parts)
+    value, op = parts[0]
+    if value == 1:
+        return op
+    if isinstance(op, _Block):  # what was left of several: the number goes in
+        return _total(parts)
+    number = _Scale(value, op.oshape)
+    return remember(_Compose([number, op]), "product", [number, op])
 
 
 def _operators(ops, what: str) -> list[LinearOperator]:

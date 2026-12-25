@@ -22,18 +22,33 @@ constexpr int MAX_DIFFERENCES = 4;
 struct Grid {
   int64_t rank;
   int64_t size[MAX_DIFFERENCES], stride[MAX_DIFFERENCES];
-  double times[MAX_DIFFERENCES]; // of G^H G: how many of the transforms have it
+  double times[MAX_DIFFERENCES]; // of G^H G: the sum of its transforms' scales squared
+  double scale[MAX_DIFFERENCES]; // of the differences along each axis (BART's --tvscales)
 };
 
-/// Where the neighbours of an entry are, along each axis.
+/// Where the neighbours of an entry are, along each axis, and that one's scale.
 template <int D> struct Near {
   int64_t ahead[D], behind[D];
+  real scale[D];
 
-  MRLANG_HD void set(int k, int64_t at, int64_t size, int64_t stride) {
+  MRLANG_HD void set(int k, int64_t at, const Grid &grid) {
+    const int64_t size = grid.size[k], stride = grid.stride[k];
     ahead[k] = at + 1 < size ? stride : -at * stride;
     behind[k] = at ? -stride : (size - 1) * stride;
+    scale[k] = real(grid.scale[k]);
   }
+  /// The difference along axis k at entry i, without and with the scale
+  MRLANG_HD cx raw(const cx *x, int64_t i, int k) const { return x[i + ahead[k]] - x[i]; }
+  MRLANG_HD cx step(const cx *x, int64_t i, int k) const { return scale[k] * raw(x, i, k); }
 };
+
+/// The largest eigenvalue that the direction L of a field can have in 1 + E^H E.
+inline double steepest(const Grid &grid, int L) {
+  double sum = 1 + 2 * grid.scale[L] * grid.scale[L];
+  for (int64_t k = 0; k < grid.rank; ++k)
+    sum += 2 * grid.scale[k] * grid.scale[k];
+  return sum;
+}
 
 /// G^H G x, each axis as many times as Grid::times says
 template <int D> struct Laplacian {
@@ -136,7 +151,7 @@ template <int D, class Z, bool Field> struct Diverge {
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     cx sum = {0, 0};
     for (int k = 0; k < D; ++k)
-      sum = sum + (at(i + near.behind[k], k) - at(i, k));
+      sum = sum + near.scale[k] * (at(i + near.behind[k], k) - at(i, k));
     out[i] = b[i] + f * sum;
   }
 };
@@ -149,10 +164,9 @@ template <int D, class Z> struct Advance {
   cx *w;
   real a;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
-    const cx here = x[i];
     for (int k = 0; k < D; ++k) {
       const int64_t j = i + k * z.n;
-      w[j] = w[j] + a * ((x[i + near.ahead[k]] - here) - z(i, k));
+      w[j] = w[j] + a * (near.step(x, i, k) - z(i, k));
     }
   }
 };
@@ -181,8 +195,10 @@ constexpr real HALF_ROOT = real(0.70710678118654752440);
 template <int D>
 MRLANG_HD cx strain(const cx *v, int64_t n, int64_t i, const Near<D> &near, int k, int l) {
   const cx *a = v + k * n, *b = v + l * n;
-  const cx d = b[i + near.ahead[k]] - b[i];
-  return k == l ? d : HALF_ROOT * (d + (a[i + near.ahead[l]] - a[i]));
+  if (k == l)
+    return near.step(b, i, k);
+  const real first = HALF_ROOT * near.scale[k], second = HALF_ROOT * near.scale[l];
+  return first * near.raw(b, i, k) + second * near.raw(a, i, l);
 }
 
 /// q = the direction L of (z1 - u1) - G x - v + E^H (z2 - u2 - E v), the slope
@@ -196,19 +212,20 @@ template <int D, int L, class Z> struct Slope {
     const int64_t n = z1.n;
     const cx *a = v + L * n;
     const cx here = a[i];
-    cx sum = apart(z1, i, L) - (x[i + near.ahead[L]] - x[i]) - here;
+    cx sum = apart(z1, i, L) - near.step(x, i, L) - here;
     for (int k = 0; k < D; ++k) {
       const int at = pair_at(D, k, L);
       const int64_t j = i + near.behind[k];
+      const real s = near.scale[k], half = k == L ? real(1) : real(0.5);
+      const real one = (k == L ? real(1) : HALF_ROOT) * s, two = half * s * s;
       const cx second = real(2) * here - (a[i + near.ahead[k]] + a[j]);
-      cx part = apart(z2, j, at) - apart(z2, i, at);
-      if (k == L) {
-        sum = sum + (part - second);
+      const cx part = apart(z2, j, at) - apart(z2, i, at);
+      sum = sum + (one * part - two * second);
+      if (k == L)
         continue;
-      }
       const cx *b = v + k * n;
-      const cx mixed = b[j + near.ahead[L]] - b[j] - (b[i + near.ahead[L]] - b[i]);
-      sum = sum + (HALF_ROOT * part - real(0.5) * (second + mixed));
+      const real both = half * s * near.scale[L];
+      sum = sum - both * (near.raw(b, j, L) - near.raw(b, i, L));
     }
     q[i] = sum;
   }
@@ -223,10 +240,9 @@ template <int D, class Z> struct AdvanceField {
   real a;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     const int64_t n = z1.n;
-    const cx here = x[i];
     for (int k = 0; k < D; ++k) {
       const int64_t j = i + k * n;
-      w[j] = w[j] + a * ((x[i + near.ahead[k]] - here) + v[j] - z1(i, k));
+      w[j] = w[j] + a * (near.step(x, i, k) + v[j] - z1(i, k));
     }
     for (int k = 0; k < D; ++k)
       for (int l = k; l < D; ++l) {
@@ -240,8 +256,9 @@ template <int D, class Z> struct AdvanceField {
 // The same map (x, v) -> (G x + v, E v) and its parts for layers, which take a
 // step apart into operations that each have a transpose.
 
-/// out = a (G x, 0) + b (v, E v) + sum_m c_m in_m, with N of these
-template <int D, bool X, bool V, int N> struct Lift {
+/// out = a (G x, 0) + b (v, E v) + sum_m c_m in_m, with N of these; or, not
+/// `Second`, only the D directions of G x.
+template <int D, bool X, bool V, int N, bool Second = true> struct Lift {
   static constexpr int Rank = D, Out = 0;
   const cx *x, *v, *in[N ? N : 1];
   real a, b, c[N ? N : 1];
@@ -256,12 +273,12 @@ template <int D, bool X, bool V, int N> struct Lift {
     for (int k = 0; k < D; ++k) {
       cx s = {0, 0};
       if constexpr (X)
-        s = s + a * (x[i + near.ahead[k]] - x[i]);
+        s = s + a * near.step(x, i, k);
       if constexpr (V)
         s = s + b * v[i + k * n];
       put(i + k * n, s);
     }
-    for (int k = 0; k < D; ++k)
+    for (int k = 0; Second && k < D; ++k)
       for (int l = k; l < D; ++l) {
         cx s = {0, 0};
         if constexpr (V)
@@ -279,7 +296,7 @@ template <int D, bool Field> struct Drop {
   int64_t n;
   MRLANG_HD cx back(int64_t i, const Near<D> &near, int at, int k) const {
     const cx *a = w + at * n;
-    return a[i + near.behind[k]] - a[i];
+    return near.scale[k] * (a[i + near.behind[k]] - a[i]);
   }
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     if constexpr (Field) {
@@ -304,14 +321,16 @@ template <int D, int L, bool Back> struct Sweep {
   static constexpr int Rank = D, Out = 0;
   cx *p;
   int64_t n;
+  real step;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     cx s = p[i + L * n];
     for (int k = Back ? L + 1 : 0; k < (Back ? D : L); ++k) {
       const cx *b = p + k * n;
       const int64_t j = i + near.behind[k];
-      s = s - real(0.5) * (b[j + near.ahead[L]] - b[j] - (b[i + near.ahead[L]] - b[i]));
+      const real both = real(0.5) * near.scale[k] * near.scale[L];
+      s = s - both * (near.raw(b, j, L) - near.raw(b, i, L));
     }
-    p[i + L * n] = real(1) / real(2 * D + 3) * s;
+    p[i + L * n] = step * s;
   }
 };
 
@@ -444,20 +463,19 @@ template <class Backend> struct Differences {
       each<D>(back, [&](auto l) {
         constexpr int L = l;
         v.near(Slope<D, L, Z>{z1, z2, c(x), c(field), c(q)}, grid, n, -1);
-        // By the largest eigenvalue that its own part of the system can have.
-        v.combine(true, 1.0 / (2 * D + 3), q, c(field) + L * n, n);
+        v.combine(true, 1.0 / steepest(grid, L), q, c(field) + L * n, n);
       });
     });
   }
   /// See `Lift`.  Without x or v these are null; `terms` is 0 to 2.
   void lift(void *x, void *field, double a, double b, int terms, void *const *in, const double *by,
-            void *out) const {
+            void *out, bool gradient = false) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      auto run = [&](auto has_x, auto has_v, auto count) {
-        constexpr bool X = has_x, V = has_v;
+      auto run = [&](auto has_x, auto has_v, auto count, auto second) {
+        constexpr bool X = has_x, V = has_v, E = second;
         constexpr int N = count;
-        Lift<D, X, V, N> f{};
+        Lift<D, X, V, N, E> f{};
         f.x = c(x), f.v = c(field), f.a = real(a), f.b = real(b), f.out = c(out), f.n = n;
         for (int m = 0; m < N; ++m) { // one alone counts twice, half of it each time
           f.in[m] = c(in[terms == 1 ? 0 : m]);
@@ -466,12 +484,16 @@ template <class Backend> struct Differences {
         v.near(f, grid, n, -1);
       };
       auto parts = [&](auto count) {
-        if (x && field)
-          run(std::true_type{}, std::true_type{}, count);
+        const std::true_type yes;
+        const std::false_type no;
+        if (gradient)
+          run(yes, no, count, no);
+        else if (x && field)
+          run(yes, yes, count, yes);
         else if (x)
-          run(std::true_type{}, std::false_type{}, count);
+          run(yes, no, count, yes);
         else
-          run(std::false_type{}, std::true_type{}, count);
+          run(no, yes, count, yes);
       };
       if (terms)
         parts(std::integral_constant<int, 2>{});
@@ -493,10 +515,11 @@ template <class Backend> struct Differences {
       constexpr int D = d;
       each<D>(back, [&](auto l) {
         constexpr int L = l;
+        const real step = real(1.0 / steepest(grid, L));
         if (back)
-          v.near(Sweep<D, L, true>{c(p), n}, grid, n, -1);
+          v.near(Sweep<D, L, true>{c(p), n, step}, grid, n, -1);
         else
-          v.near(Sweep<D, L, false>{c(p), n}, grid, n, -1);
+          v.near(Sweep<D, L, false>{c(p), n, step}, grid, n, -1);
       });
     });
   }

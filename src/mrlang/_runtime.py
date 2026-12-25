@@ -790,6 +790,8 @@ def _lines_entries(lib):
     lib.mrlang_lines_ends.restype = None
     lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_marked_wait.restype = ctypes.c_int
+    # Blocks are chosen for the passes with our own transform (trial.cu).
+    lib.chooses = hasattr(lib, "mrlang_lines_try")
     return lib
 
 
@@ -797,8 +799,42 @@ def _lines_entries(lib):
 FAST_LENGTHS = {192, 256, 384, 512}
 
 
-@functools.cache
+def runs_on_card(archs: str, device=None) -> bool:
+    """Whether machine code for the architectures ``archs`` ("86 89") runs on a
+    card: that of its own generation (the 8 of 86) up to its own number.  Our
+    other card libraries are PTX, which the driver compiles for the card it
+    finds, Pascal (sm_60) or any later one; cuFFTDx's kernels are compiled here
+    for the cards named, and launching one on another card is an error.  Without a card
+    nothing is launched, and a schedule can still be planned: True."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return True
+    major, minor = torch.cuda.get_device_capability(device)
+    return any(int(a) // 10 == major and int(a) % 10 <= minor for a in archs.split())
+
+
+def compiled_for(lib, name: str) -> str:
+    """The architectures a library says it was compiled for.  One from before
+    it said so has these two."""
+    entry = getattr(lib, name, None)
+    if entry is None:
+        return "86 89"
+    entry.restype = ctypes.c_char_p
+    return entry().decode().replace("_", " ")
+
+
 def fast_lines():
+    """The line kernels compiled with cuFFTDx (``_fast_lines``), or None where
+    they are not for the current card."""
+    lib = _fast_lines()
+    if lib is None or not runs_on_card(compiled_for(lib, "mrlang_lines_archs")):
+        return None
+    return lib
+
+
+@functools.cache
+def _fast_lines():
     """lines_fast_cuda.so: a few of the line kernels a second time, with
     cuFFTDx as the transform of a line (tools/build_lines.py --fast: the
     Toeplitz normal with a real subspace function at common lengths), or
@@ -1082,6 +1118,12 @@ def _line_kernel(text: str, plain, libraries=None):
         LINE_CALLS["fused"] += 1
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
+        # Launches it met for the first time on this card: which blocks suit
+        # them is tried once and kept (``_choices.blocks``).
+        if lib.chooses:
+            from . import _choices
+
+            _choices.blocks(lib, torch.device("cuda", torch.cuda.current_device()))
 
     run.fused = True
     return run
