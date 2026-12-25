@@ -5,7 +5,9 @@ inversion, by BART and by mrlang: values against known ones, times, peak memory.
 with tubes that differ in T1 and R2*: 27 inversion times of 7 echoes, 189
 images, each with spokes of its own, coil maps unknown, the field smooth,
 wavelets on the other seven maps together.  All data are simulated by BART's
-commands.  One program per run::
+commands.  The settings are those of BART's test, but for the smoothness of the
+field (``-b222:32``) and without its filter of k-space.  One program per run
+(``SIDE=64`` in the environment for a smaller one)::
 
     python bench_bart_inversion_echoes.py FOLDER prepare
     python bench_bart_inversion_echoes.py FOLDER bart [cpu|cuda]
@@ -21,7 +23,8 @@ import time
 import torch
 from bench_bart_t1 import bart, card, read, said, scales, write
 
-SIDE, COILS, ECHOES, SPACING = 128, 6, 7, 1.6e-3  # s
+SIDE = int(os.environ.get("SIDE", 128))
+COILS, ECHOES, SPACING = 6, 7, 1.6e-3  # s
 TIMES, SPOKES, TR = 27, 10, 0.0127
 SHOTS = TIMES * SPOKES
 #: Seconds, tube by tube, the water around them first; fat has 0.3 everywhere.
@@ -32,9 +35,11 @@ T1_FAT, FAT, FIELD = 0.3, 0.2, 30.0
 #: Of R1* of water and fat, R2* and the field.
 SCALE = {"R1s": 1.0, "R1s_fat": 1.0, "R2": 50.0, "field": 50.0}
 SCALE |= {"Mss_fat": 0.5, "M0_fat": 0.5}
-#: ``moba -i12 -C100 -R3 -o1 -j0.001 -s0.95``
-SETTINGS = {"iters": 12, "alpha": 1.0, "alpha_min": 0.001, "redu": 3.0}
-SETTINGS |= {"cg_iters": 100, "step": 0.95}
+#: ``moba -o1.25``: the maps are fitted on a field of view this much larger.
+WIDER = 1.25
+GRID = int(SIDE * WIDER)
+#: ``moba -i12 -C300 -R3 -s0.95``, as BART's own test
+SETTINGS = {"iters": 12, "alpha": 1.0, "redu": 3.0, "cg_iters": 300, "step": 0.95}
 
 
 def prepare() -> None:
@@ -85,10 +90,10 @@ def times() -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def run_bart(device: str) -> None:
-    options = ["-D", "-m7", "--img_dims", f"{SIDE}:{SIDE}:1", "--other"]
+    options = ["-D", "-m7", "--img_dims", f"{GRID}:{GRID}:1", "--other"]
     options.append("pinit=1:1:1:0.5:0.5:1:50:0,pscale=1:1:1:0.5:0.5:1:50:50,echo=TE")
-    options += "--scale_data=5000. --scale_psf=1000. --normalize_scaling".split()
-    options += "-i12 -C100 -s0.95 -B0. -d4 -o1 -R3 -j0.001 -N -b222:32".split()
+    options += "--scale_data=750. --scale_psf=500. --normalize_scaling".split()
+    options += f"-i12 -C300 -s0.95 -B0. -d4 -o{WIDER} -R3 -b222:32".split()
     options += ["-g"] * (device == "cuda")
     start = time.time()
     with card(device) as held:
@@ -107,11 +112,12 @@ def run_mrlang(device: str) -> None:
     y = read("data").reshape(ECHOES, TIMES, COILS, -1).permute(2, 1, 0, 3)
     y = y.reshape(COILS, images, -1).contiguous().to(device)
     k = read("traj").real.reshape(ECHOES, TIMES, -1, 3)[..., :2].transpose(0, 1)
-    k = k.reshape(images, -1, 2).contiguous().to(device)
-    data, psf = scales(y, k, (SIDE, SIDE))
+    k = WIDER * k.reshape(images, -1, 2).contiguous().to(device)
+    data, psf = scales(y, k, (GRID, GRID))
+    data, psf = data * 750 / 5000, psf * 500 / 1000  # its scales are of 5000, 1000
     after, echoes = times()
     M = mr.InversionMultiEcho(
-        *(after, echoes, (SIDE, SIDE)),
+        *(after, echoes, (GRID, GRID)),
         fat=mr.fat_signal(echoes, 3.0),
         scale=SCALE,
         smooth=(222.0, 32.0),
@@ -119,7 +125,7 @@ def run_mrlang(device: str) -> None:
     G = mr.JointCoils(M, COILS)
     F = psf**0.5 * (mr.DynamicNUFFT(k, G.oshape) @ G)
     y = data / psf**0.5 * y
-    wavelets = P.Normalized(P.Wavelet((-2, -1), 1.0, joint_axes=0))
+    wavelets = P.Wavelet((-2, -1), 1.0, joint_axes=0)
     above = P.Parts((3, P.RealAbove(0.0)), (4, None))  # R2* and both R1*
     x0 = G.initial(0.0, *[1.0] * 7, device=y.device)
     if device == "cuda":
@@ -147,11 +153,16 @@ def run_mrlang(device: str) -> None:
     torch.save({n: v.cpu().clone() for n, v in maps.items()}, "mrlang.pt")
 
 
+def cut(maps: torch.Tensor) -> torch.Tensor:
+    first = (GRID - SIDE) // 2
+    return maps[..., first : first + SIDE, first : first + SIDE]
+
+
 def compare() -> None:
     rois = read("rois").real.reshape(len(T1), SIDE, SIDE) > 0
-    found = {"mrlang": torch.load("mrlang.pt")}
+    found = {"mrlang": {n: cut(m) for n, m in torch.load("mrlang.pt").items()}}
     if os.path.exists("bart_maps.cfl"):
-        b = read("bart_maps").squeeze()
+        b = cut(read("bart_maps").squeeze())
         t1 = [(b[i + 1].abs() / (b[i].abs() * b[i + 2].abs())) for i in (0, 3)]
         maps = {"T1": t1[0], "T1_fat": t1[1], "R2": b[6].real, "field": b[7].real}
         found["BART"] = maps
