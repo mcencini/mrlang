@@ -27,6 +27,7 @@ struct Machine {
   double fast = 0;     // as `lines`, with cuFFTDx inside; 0: no better
   double folds = 0;    // products of a fold's kernel; 0: as the lines give them
   double crossing = 6e9; // bytes from page-locked host memory, PCIe 3.0 x8
+  double processors = 0; // that run blocks; 0: not known
 
   Machine complete() const {
     Machine m = *this;
@@ -41,6 +42,10 @@ struct Machine {
 inline double seconds(const std::vector<counts::Pass> &passes, const Machine &m) {
   double total = 0;
   for (const counts::Pass &p : passes) {
+    if (p.meanwhile) {
+      total += std::max(p.moved / m.memory, p.work / m.lines) + p.calls * m.launch;
+      continue;
+    }
     // The part of the data that is still in the cache when it is needed again: all of
     // it up to the cache's size, none from twice that on.
     double kept = std::clamp(2.0 - p.flight / m.holds, 0.0, 1.0);

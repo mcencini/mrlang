@@ -26,6 +26,7 @@ import ctypes
 import dataclasses
 import math
 import threading
+import time
 import weakref
 from collections.abc import Sequence
 
@@ -51,7 +52,7 @@ LIFT, DROP, SWEEP, NORM = range(8, 12)
 STEP = 16
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 IMAGE, FIELD = 1, 2  # what a LIFT starts from
-SMALL = 1 << 18  # entries of an image whose plans its operator keeps
+SMALL = 1 << 21  # entries of an image whose plans its operator keeps
 PLANS = 64  # of one operator, or one run
 ALONE: dict = {}  # the plans of lists without an operator, which hold no arrays
 NORMAL = "normal"  # the mark of ``A^H A``: another handle on it is the same
@@ -709,8 +710,8 @@ class Turn(Native):
 
 def _shared(normal, like):
     """A handle on ``normal`` and the plans it keeps from one run to the next, for
-    small images: there to make them again takes longer than a step.  None for large
-    ones, whose plans depend on the memory that is free."""
+    small images: made again, they took 3 ms of a backward pass of 25 ms (96^3, A40).
+    None for large ones, whose plans depend on the memory that is free."""
     if normal is None:
         return None, ALONE
     small = like.numel() <= SMALL and isinstance(normal, LinearOperator)
@@ -1236,7 +1237,7 @@ class Compiled:
         #: whose memory is this list's.
         self.cells, self.inputs, self.outputs, self.idle, self.spent = made.places()
         self.halves = made.halves()
-        self._vectors = made.vectors()
+        self._vectors, self._to_come, self._asked = made.vectors(), 0.0, -math.inf
         self._programs, self._views = {}, {}
         #: The places that its solve has at a time, if not all.
         self.few = plan.few if made.system() >= 0 else None
@@ -1283,8 +1284,12 @@ class Compiled:
     @property
     def vectors(self) -> float:
         """The arrays like ``like`` that a run takes, with what its operators will."""
-        with _stream.sharing():
-            return self._vectors + _stream.to_come(self.like, *self._takes)
+        now = time.monotonic()
+        if now - self._asked >= _stream.RECHECK:
+            with _stream.sharing():
+                self._to_come = _stream.to_come(self.like, *self._takes)
+            self._asked = now
+        return self._vectors + self._to_come
 
     def _program(self, op) -> _native.Program:
         if id(op) not in self._programs:

@@ -887,8 +887,10 @@ def _lines_entries(lib):
     return lib
 
 
-#: The lengths its kernels have (tools/build_lines.py ``--fast``).
-FAST_LENGTHS = {192, 256, 384, 512}
+#: The lengths its kernels have (tools/build_lines.py ``--fast``).  Not 384: there our
+#: own transform is faster (A40, 192^3, rank 4, 4 coils: 66.8 ms against 70.2, both in
+#: 2936 MiB).
+FAST_LENGTHS = {192, 256, 512}
 
 
 def runs_on_card(archs: str, device=None) -> bool:

@@ -112,6 +112,30 @@ def test_answers_do_not_depend_on_what_ran_before(device, fast):
     assert torch.allclose(g.grad, want)  # it is its own adjoint
 
 
+@pytest.mark.parametrize("summed", [False, True])
+def test_terms_run_again_without_being_looked_at(device, summed, monkeypatch):
+    """Those of a sum and of a series, each time into the same array."""
+    maps = cplx(3, 12, 10, seed=1).to(device)
+    masks = [(cplx(12, 10, seed=s).real > -0.3).to(device) for s in range(4)]
+    terms = [mr.Sense(maps, mask=m).N for m in masks]
+    op = sum(terms[1:], terms[0]) if summed else mr.stack(terms)
+    x, other = (cplx(12, 10, seed=s).to(device) for s in (7, 8))
+    each = [torch.stack([t(v) for t in terms]) for v in (x, other)]
+    want = [e.sum(0) if summed else e for e in each]
+    first = op(x)
+    asked = []
+    look = _apply._lattice.stand_in
+    monkeypatch.setattr(
+        _apply._lattice, "stand_in", lambda *a, **k: asked.append(1) or look(*a, **k)
+    )
+    again = [op(v) for v in (x, other, x)]
+    assert len(asked) <= 3 * len(again)  # of the whole, not of its terms
+    for got, wanted in zip((first, *again), (want[0], *want, want[0]), strict=True):
+        assert torch.allclose(got, wanted, rtol=1e-5, atol=1e-5)
+    with mr.memory(slab=1):  # a term in slabs is no longer run whole
+        assert torch.allclose(op(x), want[0], rtol=1e-5, atol=1e-5)
+
+
 def test_streaming_is_still_asked_for():
     op = operators("cpu")["normal"]
     x = cplx(*op.ishape, seed=3)
