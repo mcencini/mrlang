@@ -65,8 +65,8 @@ def _note(library: pathlib.Path, packed: str, own: str) -> None:
 
 
 def _state(library: pathlib.Path, packed: str) -> str:
-    """Either "fits"; or "old": it came with another packed file; or "unknown": nobody wrote where
-    it is from, or it was changed since."""
+    """Either "fits"; or "old", it came with another packed file; or "unknown", nobody
+    wrote where it is from, or it was changed since."""
     try:
         said = json.loads(_beside(library, ".from").read_text())
         now = library.stat()
@@ -91,8 +91,8 @@ def _unpack(packed: pathlib.Path, library: pathlib.Path, of: str) -> None:
             os.replace(library, aside)
             warnings.warn(
                 f"{library} was not made from {packed.name} beside it and is not used: "
-                f"it is now {aside.name}. For a library you have built yourself, put it "
-                "back and run tools/pack_library.py on it, or name its folder in "
+                f"it is now {aside.name}. For a library of your own, put it back "
+                "and run tools/pack_library.py on it, or name its folder in "
                 "MRLANG_KERNELS.",
                 RuntimeWarning,
                 stacklevel=2,
