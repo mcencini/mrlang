@@ -806,6 +806,11 @@ def _ahead(node) -> None:
             node.early[i] = coming
 
 
+def _source(begin):
+    """The node that the gradient edges ``begin`` leave."""
+    return next(at.node for at in begin if at is not None)
+
+
 def one_list(made, begin):
     """The node of the one list that made an array of ``begin`` ones, all these but
     for what has no gradient (None); ``made`` and ``begin`` are gradient edges.  None
@@ -815,7 +820,7 @@ def one_list(made, begin):
     if not isinstance(getattr(node, "plan", None), Plan):
         return None
     reads = {f for f, _ in node.next_functions[-len(node.needs) :]}
-    return node if begin[0].node in reads else None
+    return node if _source(begin) in reads else None
 
 
 def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=None):
@@ -831,7 +836,7 @@ def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=No
     node = one_list(made, begin)
     if node is None or not moving or any(made[i] is None for i in moving):
         return None
-    first, plan = begin[0].node, node.plan
+    first, plan = _source(begin), node.plan
     # By input of the list: which of ``begin`` it is.
     inputs = [
         at if f is first and at in moving else None
