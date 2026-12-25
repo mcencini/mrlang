@@ -74,9 +74,10 @@ What a solve holds and does, in `mr.gauss_newton`:
   with two volumes and no samples, at a bit more than twice the time of the one with known
   poses.
 - Its part by the poses is six columns, volumes, for every shot but the first. Held, they
-  leave the normal of known poses and two products with a small matrix: about half the time
-  an iteration. Making them costs about six iterations. So they are made where solves take
-  12 iterations or more and the volumes fit an eighth of the free memory (or budget);
+  leave the normal of known poses and two products with a small matrix: that saves half of
+  the passes that move the image. The coils' part is the same either way, and making the
+  columns costs about six normals. So whether they pay is timed once on a shot, and they are
+  held where they do and fit an eighth of the free memory (or budget);
   `E.joint(hold=True)` and `hold=False` decide by hand. The normal is the same to 1e-6.
 
 Tried and left out: the derivative by the poses through the gradient of the image, which
@@ -162,6 +163,11 @@ NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
 - Full maps, not counted above, are 628 MiB for 12 coils and 1674 MiB for 32. Kernels of 24
   are 1.3 and 3.4 MiB, but take longer on a card, unlike on the CPU.
 - With 8 GB free on the card times and memory are the same.
+- These times are for lines on a lattice, 27 rows a shot. Up to 32 rows come from one pass
+  over the maps. Lines without order can need every row, and then the transform goes in two
+  halves, with the coils' folded lines in memory between them. Before that a normal operator
+  took 834 ms with three fifths of all lines at random (12 coils): the maps were read once for
+  every 32 rows.
 - The answers differ from bartorch's by at most 7e-7.
 
 What made the first version twice as slow as bartorch, for whoever writes such a kernel:

@@ -90,7 +90,8 @@ def one(args):
                 fixed_coils=True,
                 device=device,
             )
-            kept["fit"] = fit.image, fit.rotations, fit.shifts
+            R, d, x, _ = fit  # a plain tuple before bartorch named its parts
+            kept["fit"] = x, R, d
 
     else:
         F = E.joint(hold={"auto": None, "yes": True, "no": False}[args.hold])

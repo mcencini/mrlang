@@ -115,6 +115,7 @@ struct Read {
   const int32_t *meet;         // (rows, my)
   const int32_t *meets, *pair; // what meets at a place, as j << 16 | ky
   int64_t places, deep_residues, deep_g;
+  const int32_t *small_first; // (residues + 1): the stretches of `residue`, for the card
 };
 
 /// What `Read` ends with, for a caller newer than the library: 3 has spectra.

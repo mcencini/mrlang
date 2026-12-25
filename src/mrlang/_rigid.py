@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import time
 import weakref
 from collections.abc import Sequence
 
@@ -224,6 +225,7 @@ class _Read(ctypes.Structure):
         *[(n, _PTR) for n in ("deep_fold", "deep_small", "deep_residue")],
         *[(n, _PTR) for n in ("deep_first", "meet", "meets", "pair")],
         *[(n, _INT) for n in ("places", "deep_residues", "deep_g")],
+        ("small_first", _PTR),
     ]
 
 
@@ -492,6 +494,13 @@ def _coupled(along: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return start.to(torch.int32), member.to(torch.int32)
 
 
+def _starts(of: torch.Tensor, n: int) -> torch.Tensor:
+    """Where each of ``n`` stretches starts, and the last ends, once sorted."""
+    start = torch.zeros(n + 1, dtype=torch.int64)
+    start[1:] = torch.bincount(of, minlength=n).cumsum(0)
+    return start
+
+
 def _spectrum(k: torch.Tensor, ny: int, my: int, wide: int) -> dict:
     """Where rows ``k`` meet the image's spectrum along y, for coils as ``my``
     frequencies of a grid of ``wide``: a coil's row is the sum over its
@@ -507,10 +516,7 @@ def _spectrum(k: torch.Tensor, ny: int, my: int, wide: int) -> dict:
     back = torch.empty_like(order)
     back[order] = torch.arange(len(order))
     q, residue, meet = q[order], residue[order], back[meet]
-    first = torch.zeros(len(residues) + 1, dtype=torch.int64)
-    first[1:] = torch.bincount(residue, minlength=len(residues)).cumsum(0)
-    meets = torch.zeros(len(q) + 1, dtype=torch.int64)
-    meets[1:] = torch.bincount(meet.reshape(-1), minlength=len(q)).cumsum(0)
+    meets = _starts(meet.reshape(-1), len(q))
     pair = torch.argsort(meet.reshape(-1), stable=True)
     near = torch.arange(ny // g) - ny // 2
     small = _phases(q, near, finest) / math.sqrt(ny * wide)
@@ -518,7 +524,7 @@ def _spectrum(k: torch.Tensor, ny: int, my: int, wide: int) -> dict:
         "deep_fold": _phases(residues, torch.arange(g), g * finer).to(torch.complex64),
         "deep_small": small.to(torch.complex64),
         "deep_residue": residue.to(torch.int32),
-        "deep_first": first.to(torch.int32),
+        "deep_first": _starts(residue, len(residues)).to(torch.int32),
         "meet": meet.to(torch.int32).contiguous(),
         "meets": meets.to(torch.int32),
         "pair": ((pair // my) * 65536 + pair % my).to(torch.int32),
@@ -563,8 +569,7 @@ def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
     along[along.abs() <= 1e-9 * along.abs().max()] = 0
     group, member = _coupled(along)
     by_row = torch.argsort(row, stable=True)
-    first = torch.zeros(len(k) + 1, dtype=torch.int64)
-    first[1:] = torch.bincount(row, minlength=len(k)).cumsum(0)
+    first = _starts(row, len(k))
     near = torch.arange(ny // g) - ny // 2
     return {
         "fold": _phases(residues, pieces, g).to(torch.complex64),
@@ -575,6 +580,7 @@ def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
                 *(("residue", residue), ("row", row), ("partition", partition)),
                 *(("kind", torch.tensor(kind)), ("first", first), ("line", by_row)),
                 ("place", torch.argsort(member)),
+                ("small_first", _starts(residue, len(residues))),
             )
         },
         "along": _sparse(along.reshape(-1, nz)),
@@ -697,7 +703,12 @@ class _ShotLines(LinearOperator):
         rows, sets = t["residue"].numel(), t["group"][1:] - t["group"][:-1]
         many = int(sets.max()) if way == NORMAL else nz
         if self.kernels[0] is None:
-            return many * (ny + rows) * nx if way == NORMAL else nz * rows * nx
+            # More rows than a pass of the card makes go half the way first (ROWS of
+            # rigid.cu, 4 in the tests on the CPU).
+            half = t["fold"].shape[0] * t["small"].shape[1] if rows > 4 else 0
+            if way == NORMAL:
+                return many * (ny + rows + half) * nx
+            return (nz * rows + half) * nx
         # The image's spectrum, a coil's kernels, the transform's half way.
         places, my = t["deep_residue"].numel(), self.kernels[0].shape[2]
         half = t["deep_fold"].shape[0] * t["deep_small"].shape[1]
@@ -748,6 +759,7 @@ class _ShotLines(LinearOperator):
                 setattr(problem, name, _at(t[name]))
             problem.places = t["deep_residue"].numel()
             problem.deep_residues, problem.deep_g = len(t["deep_fold"]), t["deep_g"]
+        problem.small_first = _at(t["small_first"])
         problem.space = room = self._room(t, way)
         _call(image.device, read=problem, room=room)
         if way == READ:
@@ -1280,20 +1292,20 @@ class _Columns:
     real numbers ``(numbers, 2 voxels)``, and ``poses``, the small matrix between
     them.  Of a fit's derivatives one has them at a time."""
 
-    #: Making them costs about six normals and at least halves those that follow.
+    #: For fewer normals they are never made.
     WORTH = 12
     #: The part of the memory free that they may take unasked.
     SHARE = 8
 
     def __init__(self, hold: bool | None) -> None:
-        self.hold = hold
+        self.hold, self.pays = hold, None
         self.image = self.poses = self.owner = None
         self.calls = self.before = 0
 
     def wanted(self, owner, size: int, device, cost: int = 0) -> bool:
         """Counts a normal of ``owner``: whether it is to go by the columns.  A
         derivative does once it was used often enough, or the one before was.
-        ``cost``: of making them, in normals, where it is more than usual."""
+        ``cost``: how many normals make up for making them."""
         if self.owner is None or self.owner() is not owner:
             self.before, self.calls = self.calls, 0
             self.owner, self.poses = weakref.ref(owner, self._drop), None
@@ -1392,8 +1404,8 @@ class _PoseJacobian(LinearOperator):
     shot's shears by its six numbers, ``(shots - 1, 5, 3, 6)``.
 
     The normal is ``[[A^H A, B], [B^H, C]]``, with a column of ``B`` for every
-    number of a pose.  By passes it takes two volumes a shot and a bit more than
-    twice the time of ``A^H A``; with ``B`` held (:class:`_Columns`), ``A^H A`` and
+    number of a pose.  By passes it takes two volumes a shot and twice the passes
+    of ``A^H A``; with ``B`` held (:class:`_Columns`), ``A^H A`` and
     two products with a small matrix."""
 
     _native = True
@@ -1428,7 +1440,7 @@ class _PoseJacobian(LinearOperator):
         size, x = self.image.numel(), x.contiguous()
         if self.normal and self.by.shape[0]:
             room = 8 * size * 6 * self.by.shape[0]
-            if self.columns.wanted(self, room, x.device):
+            if self.columns.wanted(self, room, x.device, self._pays()):
                 return self._by_columns(x)
         if not self.adjoint:
             dimage = x[:size].reshape(self.image.shape)
@@ -1448,6 +1460,39 @@ class _PoseJacobian(LinearOperator):
         found = (self.by * found[1:, ..., None]).sum((1, 2))
         out[size:] = found.reshape(-1).to(out)
         return out
+
+    def _pays(self) -> int:
+        """After how many normals the columns have paid for themselves.  They save
+        the second volume's passes, half of ``T``, and take six times ``T`` and the
+        lines' ``L`` to make: with many coils or lines, ``L`` is nearly all there
+        is and they never do.  Timed once, on a shot."""
+        held = self.columns
+        if held.pays is None and held.hold is None:
+            lines, still = self.lines, [[0.0] * 3] * 5
+            s = max(
+                range(1, len(lines.shots)),
+                key=lambda s: any(map(any, lines._passes[s])),
+            )
+            work = [lines._volume(self.image).zero_() for _ in range(2)]
+
+            def seconds(call) -> float:
+                if self.image.device.type == "cuda":
+                    torch.cuda.synchronize()
+                start = time.perf_counter()
+                call()
+                if self.image.device.type == "cuda":
+                    torch.cuda.synchronize()
+                return time.perf_counter() - start
+
+            def both() -> None:
+                lines._pass(s, TANGENT, work, rates=still)
+                lines._pass(s, GRADIENT, work)
+
+            both()
+            passes = seconds(both)
+            read = seconds(lambda: lines._through(s, NORMAL, work[1]))
+            held.pays = min(math.ceil(12 * (1 + read / max(passes, 1e-9))), 1 << 30)
+        return held.pays or 0
 
     def _by_columns(self, x: torch.Tensor) -> torch.Tensor:
         size, held = self.image.numel(), self.columns
@@ -1481,8 +1526,8 @@ class JointPoses(NonlinearOperator):
     ``mr.gauss_newton(E.joint(), y, x0)`` fits both.
 
     ``hold``: whether the normal of the derivative keeps six volumes for every
-    shot but the first, which halves its time.  By default where the solves are
-    long enough and the volumes fit an eighth of the memory free, or of the
+    shot but the first, which saves half of the passes that move the image.  By
+    default where that makes the solves shorter and the volumes fit an eighth of the memory free, or of the
     budget.  The result is the same.
     """
 
