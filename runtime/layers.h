@@ -138,7 +138,7 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
   void **buffers = f.buffers;
   // Scalars wait on the device, so that one read serves several.
   constexpr int ROOM = S4 - S0 + 1;
-  double *wanted[ROOM];
+  double *wanted[ROOM], most = 0; // of the thresholds
   int waiting = 0;
   auto flush = [&] {
     double s[ROOM];
@@ -158,14 +158,37 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
     wanted[waiting] = result;
     return int(S0) + waiting++;
   };
+  // act(w, the one array of a split)
+  auto held_in = [&](const Op &o, void *w, auto act) {
+    if constexpr (sizeof(real) == 4)
+      if (o.half) {
+        const double u = f.unit > 0 ? f.unit : 1;
+        return act(Halved{static_cast<Half *>(w), float(u), float(1 / u)});
+      }
+    act(Whole{static_cast<cx *>(w)});
+  };
   // act(the directions, the strains) of c_0 z + c_1 w
   auto shared = [&](const Op &o, const double *by, void *w, auto act) {
     const auto *c = static_cast<const real *>(buffers[o.factors]);
-    const Whole all{static_cast<cx *>(w)};
     const real both = real(by[0] + by[1]), less = real(by[0]);
-    act(Shared<Whole>{all, c, o.size, o.split, both, less},
-        Shared<Whole>{all + o.grid->rank * o.size, c + (o.size + 1) / 2 * 2, o.size, o.split, both,
-                      less});
+    held_in(o, w, [&](auto all) {
+      using W = decltype(all);
+      act(Shared<W>{all, c, o.size, o.split, both, less},
+          Shared<W>{all + o.grid->rank * o.size, c + (o.size + 1) / 2 * 2, o.size, o.split, both,
+                    less});
+    });
+  };
+  // The first image says what a half is a multiple of, as in `admm`.
+  auto measure = [&](const Op &o) {
+    if (!o.half || f.unit > 0)
+      return;
+    flush();
+    double size = 0;
+    v.norm(buffers[CG_X], S0, o.size);
+    v.read(S0, 1, &size);
+    v.clear(S0, 1);
+    const double u = std::max(std::sqrt(size / double(o.size)) / 8, most / 4096);
+    f.unit = u > 1e-30 && u < 1e30 ? u : 1;
   };
   for (int64_t i = 0; i < f.count; ++i) {
     Op &o = f.ops[i];
@@ -251,19 +274,18 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
       break;
     case FACTORS: {
       auto *c = static_cast<real *>(out);
-      const cx *w = static_cast<const cx *>(buffers[o.in[0]]);
-      const int64_t each = (o.size + 1) / 2 * 2, all = o.part     ? o.terms * o.size
-                                                       : o.second ? 2 * each
-                                                                  : o.size;
+      const int64_t each = (o.size + 1) / 2 * 2;
+      const int64_t all = o.part ? o.terms * o.size : o.second ? 2 * each : o.size;
       if (o.t <= 0) {
         v.zero(c, (all + 1) / 2);
         break;
       }
-      const Keep<real> keep{c, o.part ? 0 : o.size};
-      v.shrunk(Whole{const_cast<cx *>(w)}, o.t, *o.layout, keep);
-      if (o.second)
-        v.shrunk(Whole{const_cast<cx *>(w) + o.split}, o.ratio * o.t, *o.second,
-                 Keep<real>{c + each, o.size});
+      most = std::max(most, o.t);
+      held_in(o, buffers[o.in[0]], [&](auto w) {
+        v.shrunk(w, o.t, *o.layout, Keep<real>{c, o.part ? 0 : o.size});
+        if (o.second)
+          v.shrunk(w + o.split, o.ratio * o.t, *o.second, Keep<real>{c + each, o.size});
+      });
       break;
     }
     case SETTLE:
@@ -284,9 +306,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
       auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
       void *in[] = {at(2), at(3)};
       if (o.factors >= 0) {
+        measure(o);
         shared(o, o.c + 2, in[0], [&](auto z1, auto z2) {
-          Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], z1, z2, out,
-                                                  o.part);
+          auto to = z1.w;
+          to.p = static_cast<decltype(to.p)>(out);
+          Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], z1, z2, to, o.part);
         });
         break;
       }

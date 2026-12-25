@@ -85,6 +85,7 @@ struct Op {
   // LIFT, SETTLE, DIVERGE: the array of FACTORS, and those of the directions are
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
+  int32_t half;         // with FACTORS: w, and what LIFT makes of it, are in halves
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP, which has the array `dual` to work in, or -1
@@ -124,6 +125,7 @@ struct Layer {
   const Moved *moved;
   int64_t moved_count;
   int64_t done; // on return, the turns
+  double unit;  // of the arrays in halves, or 0 as long as they are zero
   // Or null: then it is the arrays `moved` of the last turns that are mixed.
   Mixing *mixing;
 };

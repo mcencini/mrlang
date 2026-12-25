@@ -1,10 +1,12 @@
 """The splits of total variation in half precision (runtime/common/halves.h): less
 memory for ADMM, and the same image to a ten thousandth."""
 
+import math
+
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _stream
+from mrlang import _native, _stream, _tape
 from test_generalized_variation import problem
 from test_one_array import cards  # noqa: F401
 
@@ -171,3 +173,40 @@ def test_a_card_makes_the_same_halves(cards, monkeypatch):  # noqa: F811
     monkeypatch.setattr(_native, "solver_library", lambda _, wide=False: cards[wide])
     assert torch.equal(_native.halve(x), half)
     assert torch.equal(_native.unhalve(half, x.shape), back)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-6, 1e6])
+@pytest.mark.parametrize("name", ["tv", "each", "tgv", "infimal", "infimal tgv"])
+def test_unrolled_steps_hold_their_splits_in_halves(name, scale, monkeypatch):
+    A, b = problem((9, 10, 12))
+    b, axes, P = scale * b, (0, 1, 2), mr.priors
+    kind = P.TotalGeneralizedVariation if "tgv" in name else P.TotalVariation
+    how = {"isotropic": False} if name == "each" else {}
+    prior = kind(axes, 0.02 * scale, **how)
+    if "infimal" in name:
+        other = kind(axes, 0.03 * scale, scales=(1.0, 0.2, 0.2))
+        prior = P.InfimalConvolution(prior, other)
+    net = mr.Unrolled(mr.ADMMBlock(prior, cg_iters=5, cg_tol=0.0), 12)
+    made, repeat = [], _tape.Compiled.repeat
+
+    def spy(self, *args, **more):
+        made.append(sum(math.prod(c) for c in self.cells))
+        return repeat(self, *args, **more)
+
+    monkeypatch.setattr(_tape.Compiled, "repeat", spy)
+    with torch.no_grad():
+        got = net(A.N, b)
+        monkeypatch.setenv("MRLANG_HALVES", "0")
+        want = net(A.N, b)
+    split = (9 if "tgv" in name else 3) * b.numel()
+    assert made[1] - made[0] == split // 2 * (1 + ("infimal" in name))
+    assert 0 < rel(got, want) < LITTLE
+
+
+def test_long_loops_hold_no_halves(monkeypatch):
+    A, b = problem((4, 6, 5))
+    net = mr.Unrolled(mr.ADMMBlock(mr.priors.TotalVariation((0, 1, 2), 0.02)), 201)
+    with torch.no_grad():
+        got = net(A.N, b)
+        monkeypatch.setenv("MRLANG_HALVES", "0")
+        assert torch.equal(got, net(A.N, b))

@@ -507,10 +507,12 @@ public:
   int solve = NONE;             // the step that is one
   std::vector<Op> ops;
   Layer layer{};
-  bool series = false; // each turn adds a term, see `Step::adjoint`
+  std::vector<char> halves; // by array: whether it is in half precision, see `rough`
+  bool series = false;      // each turn adds a term, see `Step::adjoint`
 
   Compiled(Nodes nodes, std::vector<Shape> sizes, std::vector<int> given, std::vector<int> made,
-           const std::vector<char> &lent, const std::vector<What> &whats, int learned)
+           const std::vector<char> &lent, const std::vector<What> &whats, int learned,
+           const std::vector<int> &state = {})
       : shapes(std::move(sizes)), inputs(std::move(given)), outputs(std::move(made)),
         gradient(learned) {
     nodes = thinned(std::move(nodes), outputs, shapes, whats);
@@ -529,6 +531,9 @@ public:
           throw std::invalid_argument("a step has at most one linear solve");
         solve = i;
       }
+    whole = shapes;
+    halves.assign(shapes.size(), 0);
+    rough(state);
     place();
     wait();
     write(whats);
@@ -629,6 +634,7 @@ public:
   }
 
 private:
+  std::vector<Shape> whole; // the arrays' shapes, also of those in halves
   std::vector<double> numbers, gradient;
   int identities = 0;    // of the linear system, and
   double tolerance = 0;  // when it stops
@@ -664,6 +670,33 @@ private:
   /// smaller as they should.
   static double enough(double tol, double term, double whole) {
     return term > 0 ? std::min(0.1 * tol * std::sqrt(whole / term), 0.01) : 0;
+  }
+
+  /// The one array of a split goes from turn to turn in half precision where only
+  /// passes with its factors read it (common/halves.h): output i is the input
+  /// `state[i]`.
+  void rough(const std::vector<int> &state) {
+    for (std::size_t i = 0; i < state.size(); ++i) {
+      const int from = state[i], to = outputs[i];
+      bool made = false, fits = spent[from] && from != to;
+      for (const Node &n : steps) {
+        const bool own = n.kind == FACTORS || n.factors != NONE;
+        for (const Term &t : n.source)
+          fits = fits && (t.v != to && (t.v != from || own));
+        for (int v : {n.point, n.start, n.e, n.b, n.beside})
+          fits = fits && v != from && v != to;
+        if (n.out == to) {
+          made = n.kind == LIFT && n.factors != NONE && n.source.back().v == from;
+          fits = fits && made;
+        }
+      }
+      if (!fits || !made)
+        continue;
+      for (int v : {from, to}) {
+        halves[v] = 1;
+        shapes[v] = {(entries(shapes[v]) + 1) / 2};
+      }
+    }
   }
 
   int extra(int like) {
@@ -879,6 +912,7 @@ private:
       if (s.learned != NONE)
         o.result = &numbers[i];
       o.factors = at(s.factors);
+      o.half = (s.kind == FACTORS || s.factors != NONE) && halves[s.source.back().v];
       if (s.kind == SETTLE || s.kind == DIVERGE) {
         o.in[0] = at(s.beside);
         o.in[1] = cell[s.source[0].v];
@@ -902,13 +936,13 @@ private:
         o.dual = at(s.room[0]);
       } else if (s.kind == FACTORS) {
         const What &w = whats[s.what];
-        const Shape &whole = shapes[s.source[0].v];
+        const Shape &all = whole[s.source[0].v];
         o.layout = w.first;
         o.second = w.second;
         o.split = w.split;
         o.ratio = w.ratio;
-        o.terms = int32_t(whole[0]);
-        o.size = entries(whole) / whole[0];
+        o.terms = int32_t(all[0]);
+        o.size = entries(all) / all[0];
         o.part = s.each != 0;
       } else if (s.kind == LIFT || s.kind == DROP || s.kind == SWEEP || s.kind == SETTLE ||
                  s.kind == CURVE || s.kind == DIVERGE) {
@@ -1030,14 +1064,17 @@ public:
   /// It writes into the memory of these, but not if it is `tested` whether they
   /// still move, unless the step measures that itself.  `mixed`: none, or which are
   /// mixed with those of the last turns.
-  Compiled *repeated(const std::vector<int> &state, bool tested, const Flags &mixed) const {
+  /// `rough`: nobody looks at the splits in the end, and there are few turns.
+  Compiled *repeated(const std::vector<int> &state, bool tested, const Flags &mixed,
+                     bool rough) const {
     const Flags all(state.size(), tested && !measured);
     return repeated(nodes, shapes, inputs, outputs, state, mixed.empty() ? all : mixed, whats,
-                    measured);
+                    measured, rough);
   }
   static Compiled *repeated(Nodes all, std::vector<Shape> sizes, std::vector<int> inputs,
                             std::vector<int> made, const std::vector<int> &state,
-                            const Flags &compared, const std::vector<What> &whats, int measured) {
+                            const Flags &compared, const std::vector<What> &whats, int measured,
+                            bool rough = false) {
     Flags lent(inputs.size());
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto at = std::find(state.begin(), state.end(), inputs[i]);
@@ -1056,7 +1093,7 @@ public:
       all.push_back(sum(made[i], {{{}, v}}));
     }
     auto *list = new Compiled(std::move(all), std::move(sizes), std::move(inputs), std::move(made),
-                              lent, whats, measured);
+                              lent, whats, measured, rough ? state : std::vector<int>{});
     try {
       list->repeat(state, compared);
     } catch (...) {

@@ -267,11 +267,12 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
 }
 
 /// The step repeated: output i is input `state[i]` of the next one.
-PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags mixed) {
+PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags mixed,
+                        bool rough) {
   if (!known(step, state) || !sized("outputs", state.size(), step.outputs.size()) ||
       (!mixed.empty() && !sized("outputs", mixed.size(), step.outputs.size())))
     return nullptr;
-  return holder(compiled_type, step.repeated(state, tested, mixed)).release();
+  return holder(compiled_type, step.repeated(state, tested, mixed, rough)).release();
 }
 
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
@@ -337,7 +338,7 @@ PyMethodDef step_methods[] = {
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
-    python<step_repeated>("repeated", "repeated(state, tested, mixed): the step again and again, "
+    python<step_repeated>("repeated", "repeated(state, tested, mixed, rough): the step again and again, "
                                       "whose outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
@@ -395,6 +396,14 @@ PyObject *compiled_steps(const Compiled &list) {
 PyObject *compiled_system(const Compiled &list) {
   return object(list.solve == NONE ? NONE : list.steps[list.solve].what);
 }
+/// The inputs in half precision, by place among them
+PyObject *compiled_halves(const Compiled &list) {
+  std::vector<int> found;
+  for (int i = 0; i < int(list.inputs.size()); ++i)
+    if (list.halves[list.inputs[i]])
+      found.push_back(i);
+  return object(found);
+}
 PyObject *compiled_shape(const Compiled &list) { return object(list.shapes[0]); }
 PyObject *compiled_vectors(const Compiled &list) { return object(list.vectors()); }
 
@@ -428,6 +437,7 @@ PyObject *compiled_turns(Compiled &list, std::vector<std::vector<double>> values
                          double still, double loose, double beside, Address mixing) {
   if (PyErr_Occurred())
     return nullptr;
+  list.layer.unit = 0; // arrays in halves start as zero
   list.turns(std::move(values), count, still, loose, beside,
              static_cast<mrlang_solvers::Mixing *>(mixing.at));
   return none();
@@ -440,6 +450,7 @@ PyMethodDef compiled_methods[] = {
     python<compiled_programs>("programs", "programs(): the operators it applies"),
     python<compiled_steps>("steps", "steps(): the proximal steps it takes"),
     python<compiled_system>("system", "system(): the linear system it solves, or -1"),
+    python<compiled_halves>("halves", "halves(): its inputs in half precision"),
     python<compiled_shape>("shape", "shape(): of an image"),
     python<compiled_vectors>("vectors", "vectors(): the memory it needs, in images"),
     python<compiled_bind>("bind", "bind(programs, system, buffers, steps): what it runs with, by address; "

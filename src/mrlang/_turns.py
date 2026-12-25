@@ -137,13 +137,24 @@ def learns(block, normal, *arrays) -> bool:
 
 
 def run(
-    block, state, normal, count: int, *, theirs=(), still: float = 0.0, mixing=None
+    block,
+    state,
+    normal,
+    count: int,
+    *,
+    theirs=(),
+    still: float = 0.0,
+    mixing=None,
+    less: bool | None = None,
 ):
     """``count`` steps from ``state``, or until one moves it by less than ``still``
     of its norm: the state, how many were done, and whether it was still.  Fewer
     are where PyTorch has to run a part of them.  ``block(k)`` is that of step
     ``k``, and the arrays ``theirs`` are not written into.  ``mixing(arrays)`` gives a
-    ``_native.Mixing`` for those that all others of the state follow from."""
+    ``_native.Mixing`` for those that all others of the state follow from.  With
+    ``less`` given, ``state`` is that of ``start`` and nobody wants more than the
+    image: all steps are done here if that takes less memory, and else, where it is
+    true, all but the last, of which a part is enough."""
     nothing = state, 0, False
     kinds = {id(b): b for b in map(block, range(count))}.values()
     if count < 2 or not isinstance(normal, LinearOperator) or live(normal):
@@ -161,6 +172,14 @@ def run(
             return nothing
         if mixing is not None and len(steps) != 1:
             return nothing
+        held = len(arrays.of(state))
+        rough = less is not None and len(steps) == 1
+        rough = rough and steps[0].plan.roughly(held, count)
+        if less and not rough:
+            last = steps[-1]
+            last.count -= 1
+            last.values = last.values[: max(last.count, 1)]
+            steps = steps if last.count else steps[:-1]
         given = (state.b, *theirs)
         seen = {_memory(t) for t in given if isinstance(t, torch.Tensor)}
         own = []
@@ -177,7 +196,7 @@ def run(
         while steps:
             some = steps.pop(0)
             made = some.plan.repeat(
-                own, some.constants, some.values, some.count, still, mixed
+                own, some.constants, some.values, some.count, still, mixed, rough
             )
             if made is None:
                 break
