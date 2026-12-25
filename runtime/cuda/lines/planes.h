@@ -16,8 +16,10 @@ namespace mrlang::planes {
 constexpr size_t MOST = size_t(1) << 19;
 
 /// The places of the working memory that a launch of a pass over flat images fills: some
-/// 10 us have to be little beside it.
-constexpr size_t LAUNCH = size_t(1) << 22;
+/// 10 us have to be little beside it, and the more images the oftener the function of the
+/// middle comes from the cache.  A40, with 2^22, 2^23 and 2^24 places, ms: an iteration of CG,
+/// 128 x 256^2, 6 coils, rank 4 58.7, 56.7, 56.3; 20 x 384^2, 8 coils 3.51, 3.37, 3.29.
+constexpr size_t LAUNCH = size_t(1) << 23;
 
 /// How many of `count` images that hold so many places each go together.
 constexpr size_t together(size_t held, size_t count, size_t places = LAUNCH) {
