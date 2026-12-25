@@ -23,19 +23,20 @@ sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "src")]
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 
-#: The pass's options; ``None`` leaves it out.
+#: The pass's options; ``None`` leaves it out, and "library" times PyTorch's alone.
 WAYS = {
     "before": None,
-    "4x2": "sums=4 coils=2 along=1",
+    "library": None,
+    "4x2": "sums=4 coils=2 along=1 tiles=0",
     "4x4": "sums=4 coils=4",
-    "apart": "together=1000000000",
-    "together": "together=0",
-    "tiles": "tiles=1",
     "8x2": "sums=8 coils=2",
     "2x2": "sums=2 coils=2",
-    "along2": "along=2",
-    "along4": "along=4",
-    "along2x8": "sums=8 along=2",
+    "along2": "along=2 tiles=0",
+    "along4": "along=4 tiles=0",
+    "tiles": "",
+    "deep": "deep=8",
+    "broad": "broad=32",
+    "deep-broad": "deep=8 broad=32",
 }
 #: Name: lines or coils, sums, terms, places.
 CASES = {
@@ -115,7 +116,7 @@ def build(out):
     first = list(_compile._CUDA[0])
     at = next(i for i, p in enumerate(first) if p.startswith("--mri-lower-matrix"))
     for name, how in WAYS.items():
-        some = [f"--mri-lower-matrix=card=true {how}"] if how else []
+        some = [f"--mri-lower-matrix=card=true {how}"] if how is not None else []
         _compile._CUDA[0][:] = first[:at] + some + first[at + 1 :]
         folder = out / name
         folder.mkdir(parents=True, exist_ok=True)
@@ -144,7 +145,9 @@ def run(name, way, device, small):
     if device != "cpu":
         row["whole"] = _runtime.has_kernel(A, x.device)[0]
     calls = {"ms": lambda: A(x), "ms_adjoint": lambda: A.H(y)}
-    if way == "before":
+    if way == "library":
+        calls = {}
+    if way in ("before", "library"):
         calls["ms_library"] = lambda: library(x)
     for key, call in calls.items():
         row[key], row[key.replace("ms", "mib")] = timed(call, device)

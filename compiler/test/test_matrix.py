@@ -157,21 +157,23 @@ def test_a_matrix_along_the_last_axis_is_turned_once_for_a_card():
     card = "--mri-lower-matrix=card=true"
     ahead = lowered(2, "tensor<?x?xf32>", factor=True, step=card)
     back = lowered(2, "tensor<?x?xf32>", step=card)
-    # A large matrix with a thread's entries together, a small one with them apart.
-    for out, apart in ((ahead, 1), (back, 0)):  # the adjoint's lies that way already
-        assert out.count("memref.alloc(") == out.count("memref.dealloc") == 1 + apart
-        assert out.count("scf.parallel") == 3 + apart and "300000" in out
+    # A large matrix goes by tiles, which copy no more than they need.
+    for out, turned in ((ahead, 1), (back, 0)):  # the adjoint's lies that way already
+        assert out.count("memref.alloc(") == out.count("memref.dealloc") == turned
+        assert out.count("scf.parallel") == 1 + turned and out.count("gpu.launch ") == 1
 
 
-@pytest.mark.parametrize("how, reads", [("", [5, 8]), ("together=0", [5])])
-def test_a_thread_of_a_card_may_keep_several_sums_of_each_line(how, reads):
-    card = f"--mri-lower-matrix=card=true sums=4 along=4 {how}"
+@pytest.mark.parametrize("deep, products", [(4, 32), (8, 64)])
+def test_a_thread_of_a_card_multiplies_in_shared_memory(deep, products):
+    card = f"--mri-lower-matrix=card=true deep={deep}"
     out = lowered(2, "tensor<?x?xf32>", step=card)
-    # Four lines' data and four real entries a term, for 32 products.
-    loops = [loop[: loop.index("scf.yield")] for loop in out.split("scf.for")[1:]]
-    assert [loop.count("memref.load") for loop in loops] == reads
-    assert all(loop.count("arith.mulf") == 32 for loop in loops)
+    loops = [loop.split("scf.yield")[0] for loop in out.split("scf.for")[1:]]
+    tile = next(loop for loop in loops if loop.count("arith.mulf") == products)
+    # Four lines' data, and the entries in one read.
+    assert tile.count("memref.load") == tile.count("workgroup") == 5
+    assert tile.count("vector.extract") == 4 * (2 + deep)
+    strip = loops[-1]  # small matrices: four lines' data and four entries
+    assert strip.count("memref.load") == 8 and strip.count("arith.mulf") == 32
     # The place in a vector is no value: the kernel would get it as an argument, and
-    # take each entry through its stack (13.2 ms for 3.6 on an A40).
-    assert loops[0].count("vector.extract") == 4
+    # take each entry through its stack.
     assert "llvm.extractelement" not in out and "llvm.insertelement" not in out
