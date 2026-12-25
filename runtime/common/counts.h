@@ -182,9 +182,6 @@ struct Pass {
 /// Voxels below which the one pass of a fold does not fill a card: at 5 x 136 x 156
 /// it is 39 blocks for the 84 processors of an A40 (src/tests/bench_epi.py).
 constexpr double FOLD_FILLS = 6e5;
-/// Pieces of the first axis the inner passes of a volume go in
-/// (runtime/cuda/lines/lines.cuh, `slabs()`).
-constexpr int64_t SLABS = 4;
 /// Points that go through a transform at once where images are many
 /// (runtime/cuda/lines/callbacks.cuh, MRLANG_LINES_BATCH).
 constexpr int64_t BATCH = 1 << 22;
@@ -388,7 +385,8 @@ inline std::vector<Pass> lines(const Operator &op) {
   for (std::size_t i = 0; i < found.size(); ++i) {
     const Row &r = found[i];
     Pass p;
-    p.calls = all * (i > 0 && i < outer ? SLABS : 1);
+    const auto inside = int64_t(COMPLEX * std::max(r.in, r.out)) / all;
+    p.calls = all * (i > 0 && i < outer ? cost::inner_slabs(inside) : 1);
     p.moved = COMPLEX * (r.in + r.out) + r.beside;
     p.work = r.work;
     p.flight = (COMPLEX * std::max(r.in, r.out) + r.beside) / p.calls;

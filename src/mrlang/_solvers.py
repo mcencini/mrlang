@@ -440,6 +440,8 @@ def soft_threshold(
         if joint_axes:
             size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
         return x * (1.0 - t / torch.maximum(size, t))
+    if _native.shrink(x, t, joint_axes):
+        return x
     if joint_axes:
         size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
     else:

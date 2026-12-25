@@ -178,7 +178,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
   auto at_once = [&](int64_t points) {
     return std::min(c.coils, std::max<int64_t>(1, TOGETHER / (COMPLEX * c.rank * points)));
   };
-  auto volumes = [&](const Shape &shape) { return c.rank * cost::between(n, shape, false); };
+  auto volumes = [&](const Shape &shape) { return c.rank * cost::between(n, shape, false, c.rank); };
   auto streamed = [&](Schedule s, double each, int64_t unit, int64_t units, int64_t beside) {
     for (int slots : c.slots) {
       s.seconds = crossed(each, unit, units, slots, m.crossing);

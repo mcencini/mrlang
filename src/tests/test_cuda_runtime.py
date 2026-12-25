@@ -26,7 +26,17 @@ int loaded;
 int cuModuleLoadData(void **m, const void *i) {
   modules[loaded].card = card; *m = &modules[loaded++]; return 0; }
 int cuModuleGetFunction(void **f, void *m, const char *n) { *f = m; return 0; }
-int cuLaunchKernel(struct module *f) { return f->card == card ? 0 : 400; }
+int grid, block;  /* of the last launch */
+int cuLaunchKernel(struct module *f, unsigned g, unsigned gy, unsigned gz, unsigned b) {
+  grid = g; block = b; return f->card == card ? 0 : 400; }
+int registers = 32, processors = 84;
+int cuFuncGetAttribute(int *v, int what, void *f) {
+  *v = what == 4 ? registers : 1024; return 0; }
+int cuCtxGetDevice(int *d) { *d = card; return 0; }
+int cuDeviceGetAttribute(int *v, int what, int d) {
+  /* processors, and compute capability 8.6 */
+  *v = what == 16 ? processors : what == 75 ? 8 : 6;
+  return what != 16 && what != 75 && what != 76; }
 int limit = 1000;  /* blocks the card has room for */
 int cuMemAlloc_v2(void **p, size_t n) {
   if (memory >= limit) return 2;
@@ -145,6 +155,65 @@ for card.value in (0, 1, 0, 1):
     rt.mgpuLaunchKernel(kernel, *[1] * 6, 0, None, None, None, 0)
     assert rt.mrlang_cuda_last_error() == b""
 assert ctypes.c_int.in_dll(driver, "loaded").value == 2
+
+# A generated kernel's blocks follow the registers it takes on this card, and
+# together they hold every thread there was.
+rt.mrlang_cuda_launch_tiled.argtypes = rt.mgpuLaunchKernel.argtypes
+grid, block, registers = (
+    ctypes.c_int.in_dll(driver, n) for n in ("grid", "block", "registers")
+)
+module = rt.mgpuModuleLoadJIT(image, 0)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 128)
+registers.value = 170  # known for that kernel already: another one is asked
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 128)
+module = rt.mgpuModuleLoadJIT(b"another", 0)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (2 * 9999, 64)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 48, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 48)  # not whole warps: left alone
+rt.mgpuLaunchKernel(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 128)
+rt.mrlang_cuda_force_block(32)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (4 * 9999, 32)
+rt.mrlang_cuda_force_block(0)
+assert rt.mrlang_cuda_last_error() == b""
+
+rt.mrlang_cuda_block.restype = ctypes.c_int64
+rt.mrlang_cuda_block.argtypes = [ctypes.c_int64] * 2 + [ctypes.c_int] * 5
+
+
+CARDS = {  # warps and blocks a processor holds, from the CUDA programming guide
+    (7, 5): (32, 16), (8, 0): (64, 32), (8, 6): (48, 16), (8, 9): (48, 24),
+    (9, 0): (64, 32), (12, 0): (48, 24),
+}
+
+
+def held(registers, threads, most_warps, most_blocks):
+    warps = min(most_warps, 65536 // (32 * (-(-registers // 8) * 8)))
+    return min(most_blocks, warps // (threads // 32)) * (threads // 32)
+
+
+for card_of, limits in CARDS.items():
+    for given in (128, 256):
+        for count in range(1, 256):
+            size = rt.mrlang_cuda_block(10**8, given, count, 1024, 84, *card_of)
+            sizes = [t for t in (32, 64, 128, 256) if t <= given]
+            assert size in sizes
+            best = max(held(count, t, *limits) for t in sizes)
+            assert 10 * held(count, size, *limits) >= 9 * best, (given, count, size)
+            # and no larger block would have done as well
+            assert all(
+                10 * held(count, t, *limits) < 9 * best for t in sizes if t > size
+            )
+        # the most it can
+        assert rt.mrlang_cuda_block(10**8, given, 16, 64, 84, *card_of) == 64
+# A small image over many processors: at least two and a half blocks for each.
+assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 84, 8, 6) == 128
+assert rt.mrlang_cuda_block(64 * 64, 256, 16, 1024, 84, 8, 6) == 32
+assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 10, 8, 6) == 256
 blocks = []
 for card.value in (0, 1):
     blocks.append(rt.mgpuMemAlloc(64, None, 0))
@@ -194,6 +263,9 @@ CARDS = r"""
 #include <cstdlib>
 #include <cstring>
 #pragma once
+#undef __CUDACC__  /* the limits alone, without NVIDIA's header */
+#include "fitted.h"
+#define __CUDACC__
 #define MRLANG_LOCAL
 #define MRLANG_SHARED
 namespace mrlang_lines {
@@ -201,7 +273,7 @@ struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
 struct Blocks { unsigned threads, lines; };
 enum { PASS_STRIDED, PASS_INNER, PASS_MIXED };
-#define MRLANG_LINES_FULL 6
+#define MRLANG_LINES_FULL 64
 #define MRLANG_LINES_SHARED 49152
 Tune& tune(void);
 inline size_t shared_of(unsigned P, unsigned T) { return 8 * P * (T + 2); }
@@ -215,7 +287,8 @@ void* scratch(int, size_t); const cplx* twiddles(unsigned);
 using cudaStream_t = int*;  /* a stream or an event is the card it is of */
 using cudaEvent_t = int*;
 enum cudaError_t { cudaSuccess = 0, wrong = 1 };
-enum { cudaMemcpyHostToDevice, cudaEventDisableTiming, cudaDevAttrMultiProcessorCount };
+enum { cudaMemcpyHostToDevice, cudaEventDisableTiming, cudaDevAttrMultiProcessorCount,
+  cudaDevAttrComputeCapabilityMajor, cudaDevAttrComputeCapabilityMinor };
 extern "C" { inline int device = 0; inline int strays = 0; }
 inline std::map<void*, int> where;
 inline cudaError_t cudaGetDevice(int* d) { *d = device; return cudaSuccess; }
@@ -269,7 +342,7 @@ int main() {
       /* What suits one card is not taken for the other. */
       if (processors() != 10u * (device + 1)) return 8;
       if (found(0, 64, 1, 1000).threads != (round ? 64u * (device + 1) : 0u)) return 9;
-      mrlang_lines_blocks(0, 64, 1, device ? 5 : 6, 64 * (device + 1), 4);
+      mrlang_lines_blocks(0, 64, 1, device ? 1000 : 0, 64 * (device + 1), 4);
     }
   if (mrlang_lines_held_bytes() != 300) return 5;
   device = 0;
@@ -288,6 +361,7 @@ def test_line_kernels_keep_their_volumes_by_card(tmp_path):
         pytest.skip("no C++ sources")
     (tmp_path / "support.cpp").write_text((lines / "support.cu").read_text())
     (tmp_path / "twiddles.h").write_text((lines / "twiddles.h").read_text())
+    (tmp_path / "fitted.h").write_text((lines.parent / "fitted.h").read_text())
     (tmp_path / "lines.cuh").write_text(CARDS)
     (tmp_path / "transform.h").write_text('#include "lines.cuh"')
     (tmp_path / "drive.cpp").write_text(DRIVE)

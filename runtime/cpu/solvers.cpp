@@ -1137,6 +1137,12 @@ EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   return layers(v, *f);
 }
 
+/// z = z shrunk by t in place, for a step that Python code takes.
+EXPORT void mrlang_cpu_shrink(void *z, const Layout *l, double t, int threads) {
+  Cpu v{threads};
+  v.shrink(z, t, *l);
+}
+
 /// See `mix`.  1: they moved by less than `tol`.
 EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
   Cpu v{threads};

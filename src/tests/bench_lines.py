@@ -60,6 +60,9 @@ parser.add_argument(
     default="",
     help="only these (commas); one a process gives a high-water mark that is its own",
 )
+parser.add_argument(
+    "--tune", default="", help="as _runtime.tune_lines: threads=256,bare=1"
+)
 parser.add_argument("--coils", type=int, default=None)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
@@ -69,6 +72,9 @@ if args.budget:
     # Kept for the whole run: every plan is made as on a card of this size.
     _budget = mr.memory(budget=args.budget)
     _budget.__enter__()
+if args.tune:
+    asked = (way.split("=") for way in args.tune.split(","))
+    _runtime.tune_lines(**{name: int(value) for name, value in asked})
 if args.coils is None:
     args.coils = 2 if args.large else 4
 

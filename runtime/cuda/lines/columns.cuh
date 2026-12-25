@@ -282,7 +282,7 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 {
 	const unsigned P = l.P, Q = T + 1;
 	const size_t nx = f.n[2], x0 = bx * T;
-	cplx* tile = staged(smem, table, P, tid, nthreads);
+	cplx* tile = staged(smem, table, l, tid, nthreads);
 	cplx* lines = work + by * P * nx + x0;
 
 	for (unsigned k = tid; k < P * T; k += nthreads) {
@@ -330,8 +330,8 @@ static __global__ void columned_kernel(Columned f, cplx* work, Length first, Len
 
 inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
 {
-	static const unsigned most = most_threads(columned_kernel);
-	const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], most);
+	static const Room room = room_of(columned_kernel);
+	const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room);
 
 	if (0 != b.lines)
 		T = b.lines;

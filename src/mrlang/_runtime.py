@@ -440,6 +440,9 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             ):
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where
+            if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
+                lib.mrlang_cpu_shrink.restype = None
+                lib.mrlang_cpu_shrink.argtypes = [ptr, ptr, f64, *where]
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64
@@ -1156,7 +1159,8 @@ def tune_lines(**settings: int) -> dict[str, int]:
     of 32), ``strided`` and ``inner``, the lines to a block along outer axes
     and along the innermost one (0 for the default, else 1 to 16), and
     ``bare``, the passes without their transforms (wrong answers; for timing
-    the loads and stores alone), and ``upto``, the pass after which a
+    the loads and stores alone; 2: without the table of the transforms
+    too), and ``upto``, the pass after which a
     kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass),
     and ``slabs``, how many slabs of the first axis the passes along the
     inner axes are taken in (0: the default of 4; 1: the whole volume), and

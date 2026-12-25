@@ -76,8 +76,11 @@ int mrlang_has_thread_backend(void);
  * runtime, handed over by the host; 1 without a backend. */
 void mrlang_set_max_threads(void *max_threads);
 int mrlang_max_threads(void);
-/* Run body(context, begin, end) over [0, count) split across the team. */
+/* Run body(context, begin, end) over [0, count), one part for each thread. */
 void mrlang_parallel_for(void (*body)(void *, int64_t, int64_t), void *context, int64_t count);
+/* The same, a few items at a time, where the parts do not depend on each other:
+ * a thread that is through with its own takes from the others. */
+void mrlang_parallel_items(void (*body)(void *, int64_t, int64_t), void *context, int64_t count);
 
 /* Working memory of compiled CPU code: malloc and free that keep a few blocks
  * between calls, 256 MiB unless told otherwise.  `give_back` frees those and

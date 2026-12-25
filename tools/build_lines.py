@@ -93,7 +93,11 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
 
 
 #: What the CPU line kernels call in the runtime library.
-RUNTIME_CALLS = ("mrlang_cpu_fft_strided_f32", "mrlang_parallel_for")
+RUNTIME_CALLS = (
+    "mrlang_cpu_fft_strided_f32",
+    "mrlang_parallel_for",
+    "mrlang_parallel_items",
+)
 
 
 def runtime_implib(work: pathlib.Path, level: str) -> pathlib.Path:

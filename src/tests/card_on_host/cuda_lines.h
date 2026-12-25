@@ -41,10 +41,13 @@ __attribute__((used, visibility("default"))) inline int card_ran(int *what) {
 }
 
 using cudaEvent_t = void *;
-enum { cudaDevAttrMultiProcessorCount, cudaEventDisableTiming, cudaMemcpyHostToDevice };
+enum { cudaDevAttrMultiProcessorCount, cudaDevAttrComputeCapabilityMajor,
+       cudaDevAttrComputeCapabilityMinor, cudaEventDisableTiming, cudaMemcpyHostToDevice };
 inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
-inline cudaError_t cudaDeviceGetAttribute(int *value, int, int) {
-  return *value = card_processors, cudaSuccess;
+inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {  // 8.6, as an A40
+  *value = what == cudaDevAttrMultiProcessorCount ? card_processors
+           : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
+  return cudaSuccess;
 }
 inline cudaError_t cudaMalloc(void **at, size_t n) { return *at = std::malloc(n), cudaSuccess; }
 inline cudaError_t cudaFree(void *at) { return std::free(at), cudaSuccess; }
@@ -59,10 +62,10 @@ inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { re
 inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t *, unsigned) { return cudaErrorInvalidValue; }
 inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
 struct cudaFuncAttributes {
-  int maxThreadsPerBlock;
+  int maxThreadsPerBlock, numRegs;
 };
 template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *can, F) {
-  return can->maxThreadsPerBlock = 384, cudaSuccess;
+  return can->maxThreadsPerBlock = 384, can->numRegs = 96, cudaSuccess;
 }
 
 // A grid of blocks in two dimensions, with shared memory of a size.

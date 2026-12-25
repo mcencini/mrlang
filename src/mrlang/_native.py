@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _apply, _call, _lattice, _priors, _stream
+from . import _apply, _call, _lattice, _priors, _runtime, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._field import Strained
@@ -633,6 +633,25 @@ def layout(shape: Sequence[int], joint: Sequence[int]) -> Layout | None:
             getattr(out, name)[i] = size
             getattr(out, name + "_stride")[i] = step
     return out
+
+
+def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
+    """Shrink ``x`` in place as the solvers do, on a processor: PyTorch takes
+    the norm along an outer axis one entry at a time.  False: not done."""
+    wide = x.dtype is torch.complex128
+    if x.device.type != "cpu" or not (wide or x.dtype is torch.complex64):
+        return False
+    wrapped = torch._C._functorch.is_functorch_wrapped_tensor(x)
+    if wrapped or x.is_conj() or not x.is_contiguous():
+        return False
+    lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
+    if not hasattr(lib, "mrlang_cpu_shrink") or how is None:
+        return False
+    if x.numel():
+        at, threads = x.data_ptr(), torch.get_num_threads()
+        lib.mrlang_cpu_shrink(at, ctypes.byref(how), float(t), threads)
+        torch.autograd.graph.increment_version(x)
+    return True
 
 
 class Prox(ctypes.Structure):
