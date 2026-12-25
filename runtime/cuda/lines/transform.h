@@ -782,44 +782,45 @@ MRLANG_DEVICE void power_inverse(cplx* tile, Row Q, unsigned T, unsigned P, unsi
 }
 
 /* A line of which no more than a half is filled, or wanted, has its outermost
- * step of two with zeros: nothing to add, a turn for each value.  Taken where the
- * line is loaded or stored (`put`, `get`), it leaves 16 x 16 of 512 and not
- * 8 x 8 x 8: a trip through shared memory less each way.  bartorch's octet kernel
- * (octet.cu) saved the same trip by loading into registers. */
-struct Half {
-
-	unsigned at;	/* P / 2, or 0 where the step is left to the transform */
-
-	template <class W>
-	MRLANG_DEVICE void put(cplx* tile, Row Q, W tw, unsigned j, unsigned c, cplx v) const
-	{
-		tile[(size_t)j * Q + c] = v;
-
-		if (0 != at)
-			tile[(size_t)(at + j) * Q + c] = cmul(v, tw[j]);
-	}
-
-	template <class W>
-	MRLANG_DEVICE cplx get(const cplx* tile, Row Q, W tw, unsigned j, unsigned c) const
-	{
-		const cplx v = tile[(size_t)j * Q + c];
-
-		return (0 != at) ? cadd(v, cmulc(tile[(size_t)(at + j) * Q + c], tw[j])) : v;
-	}
-
-	/* How many values of a line to load, those past the last being zeros. */
-	MRLANG_DEVICE unsigned held(unsigned filled) const { return (0 != at) ? at : filled; }
-};
-
-/* Only where it makes the passes fewer, and without an odd factor, whose stage
- * comes first. */
-MRLANG_DEVICE Half half_of(Length l, unsigned filled)
+ * step of two with zeros: nothing to add, a turn for each value.  Taken by itself
+ * it leaves 16 x 16 of 512 and not 8 x 8 x 8, a trip through shared memory less
+ * for half of the values.  bartorch's octet kernel (octet.cu) saved one by loading
+ * into registers.  Only where it makes the passes fewer, and without an odd
+ * factor, whose stage comes first. */
+MRLANG_DEVICE unsigned halved(Length l, unsigned filled)
 {
-#if defined(MRLANG_LINES_DX) || defined(MRLANG_LINES_LIBRARY)
-	return { 0 };
-#else
-	return { ((1 == l.odd) && (2 * filled <= l.P) && (l.log2 > 4) && (1 == l.log2 % 4) && !l.bare) ? l.P / 2 : 0 };
-#endif
+	return ((1 == l.odd) && (2 * filled <= l.P) && (l.log2 > 4) && (1 == l.log2 % 4)) ? 1 : 0;
+}
+
+template <class W>
+MRLANG_DEVICE void half_forward(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned filled, unsigned tid, unsigned nthreads)
+{
+	for (unsigned k = tid; k < P / 2 * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+
+		cplx* const low = tile + (size_t)j * Q + c;
+		const cplx v = (j < filled) ? *low : czero();
+
+		if (j >= filled)
+			*low = v;
+
+		tile[(size_t)(P / 2 + j) * Q + c] = cmul(v, tw[j]);
+	}
+}
+
+template <class W>
+MRLANG_DEVICE void half_inverse(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
+{
+	for (unsigned k = tid; k < wanted * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+
+		cplx* const low = tile + (size_t)j * Q + c;
+		*low = cadd(*low, cmulc(tile[(size_t)(P / 2 + j) * Q + c], tw[j]));
+	}
 }
 
 /* The tile: element j of line c at tile[j * Q + c], T lines; `tw` holds
@@ -828,10 +829,9 @@ MRLANG_DEVICE Half half_of(Length l, unsigned filled)
  *
  * Forward: only the first `filled` elements of a line need be in the tile,
  * the rest count as zero.  Inverse: only the first `wanted` are sure to be
- * right afterwards.  `but`: as above; `half`: its step is done already, or
- * left to do. */
+ * right afterwards.  `but`: as above. */
 template <class L, class W>
-MRLANG_ONCE void forward(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned filled, unsigned tid, unsigned nthreads, Half half = { 0 }, unsigned but = 0)
+MRLANG_ONCE void forward(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned filled, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
 	const unsigned P = l.P;
 
@@ -858,11 +858,20 @@ MRLANG_ONCE void forward(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned fill
 		filled = P;
 	}
 
-	power_forward(tile, Q, T, P, l.log2 - (half.at ? 1 : 0), tw, half.at ? P : filled, tid, nthreads, but);
+	const unsigned two = halved(l, filled);
+
+	if (two) {
+
+		half_forward(tile, Q, T, P, tw, filled, tid, nthreads);
+		MRLANG_SYNC();
+		filled = P;
+	}
+
+	power_forward(tile, Q, T, P, l.log2 - two, tw, filled, tid, nthreads, but);
 }
 
 template <class L, class W>
-MRLANG_ONCE void inverse(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned wanted, unsigned tid, unsigned nthreads, Half half = { 0 }, unsigned but = 0)
+MRLANG_ONCE void inverse(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned wanted, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
 	const unsigned P = l.P;
 
@@ -870,7 +879,15 @@ MRLANG_ONCE void inverse(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned want
 		return;
 
 	/* The forward passes undone in reverse. */
-	power_inverse(tile, Q, T, P, l.log2 - (half.at ? 1 : 0), tw, ((1 == l.odd) && !half.at) ? wanted : P, tid, nthreads, but);
+	const unsigned two = halved(l, wanted);
+
+	power_inverse(tile, Q, T, P, l.log2 - two, tw, ((1 == l.odd) && !two) ? wanted : P, tid, nthreads, but);
+
+	if (two) {
+
+		half_inverse(tile, Q, T, P, tw, wanted, tid, nthreads);
+		MRLANG_SYNC();
+	}
 
 	if (l.odd > 1) {
 
@@ -890,14 +907,14 @@ MRLANG_ONCE void inverse(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned want
  * values, once for each: not for the few lengths with a last pass of two or four,
  * nor where that pass is all and its line is not full. */
 template <class L, class W, class Start, class Op>
-MRLANG_DEVICE void there_and_back(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned filled, Half half, unsigned centred, unsigned live,
+MRLANG_DEVICE void there_and_back(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned filled, unsigned centred, unsigned live,
 		unsigned tid, unsigned nthreads, const Start& start, const Op& op)
 {
-	const Passes passes = passes_of(l.log2 - (half.at ? 1 : 0));
+	const Passes passes = passes_of(l.log2 - halved(l, filled));
 	const unsigned last = passes.steps(passes.count - 1);
 	const bool round = !l.bare && (last >= 3) && (l.P > (1u << last));
 
-	forward(tile, Q, T, l, tw, filled, tid, nthreads, half, round ? 1 : 0);
+	forward(tile, Q, T, l, tw, filled, tid, nthreads, round ? 1 : 0);
 
 	if (!round) {
 
@@ -927,7 +944,7 @@ MRLANG_DEVICE void there_and_back(cplx* tile, Row Q, unsigned T, L l, W tw, unsi
 	}
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, tw, filled, tid, nthreads, half, round ? 1 : 0);
+	inverse(tile, Q, T, l, tw, filled, tid, nthreads, round ? 1 : 0);
 }
 
 } // namespace mrlang_lines

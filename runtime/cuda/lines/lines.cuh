@@ -528,24 +528,23 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 	/* Only as far as the line is filled: the transform does not read the
 	 * rest (octet.cu loads `n_in` too, and zeroes in registers). */
 	const unsigned filled = (m.n_in < l.P) ? m.n_in : l.P;
-	const Half half = half_of(l, fwd ? filled : m.n_out), there = { fwd ? half.at : 0 }, back = { fwd ? 0 : half.at };
 
 	double sum = 0.;
 	const size_t block = before + bx + by * ((m.nx + T - 1) / T);
 
-	ahead(there.held(filled), T, tid, nthreads, [&](unsigned j, unsigned c) {
+	ahead(filled, T, tid, nthreads, [&](unsigned j, unsigned c) {
 
 		const unsigned from = m.gather ? order(l, j) : j;
 
-		return ((x0 + c < m.nx) && (j < filled)) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
+		return (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
 
-	}, [&](unsigned j, unsigned c, cplx v) { there.put(tile, Q, turns, j, c, v); });
+	}, [&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
 
 	if (fwd) {
 
-		forward(tile, Q, T, l, turns, filled, tid, nthreads, half);
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	} else {
 
@@ -557,7 +556,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 		}
 
 		MRLANG_SYNC();
-		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads, half);
+		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
 	}
 
 	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
@@ -565,7 +564,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 		const unsigned c = w.col, j = w.row, to = m.scatter ? order(l, j) : j;
 
 		if (x0 + c < m.nx)
-			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(back.get(tile, Q, turns, j, c), to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
 
 	total_at(op, sum, smem, block, tid, nthreads, 0);
@@ -625,7 +624,6 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
-	const Half half = half_of(l, filled);
 
 	/* Where each line's row of the function starts, behind the tile or in the column
 	 * that pads it (T <= P: row_tile_of): found once a line, and not once a value. */
@@ -639,17 +637,17 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 		starts[c * apart] = natural(outer, bx * T + c) * P;
 
 	/* A line at a time, its neighbours in memory to neighbouring threads. */
-	ahead(T, half.held(filled), tid, nthreads,
-		[&](unsigned c, unsigned j) { return ((bx * T + c < rows) && (j < filled)) ? B[(bx * T + c) * nx + j] : czero(); },
-		[&](unsigned c, unsigned j, cplx v) { half.put(tile, Q, turns, j, c, v); });
+	ahead(T, filled, tid, nthreads,
+		[&](unsigned c, unsigned j) { return (bx * T + c < rows) ? B[(bx * T + c) * nx + j] : czero(); },
+		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
-	there_and_back(tile, Q, T, l, turns, filled, half, outer.centred, live, tid, nthreads,
+	there_and_back(tile, Q, T, l, turns, filled, outer.centred, live, tid, nthreads,
 		[&](unsigned c) { return starts[c * apart]; }, op);
 
 	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
 		if (bx * T + w.row < rows)
-			B[(bx * T + w.row) * nx + w.col] = half.get(tile, Q, turns, w.col, w.row);
+			B[(bx * T + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
 }
 
 /* One line that is the whole of the data (a transform along one axis):
@@ -664,16 +662,15 @@ MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* tabl
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 	const unsigned filled = (n < P) ? (unsigned)n : P;
-	const Half half = half_of(l, filled);
-
-	for (unsigned j = tid; j < half.held(filled); j += nthreads)
-		half.put(tile, Q, turns, j, 0, (j < filled) ? op.load(j) : czero());
-
-	MRLANG_SYNC();
-	there_and_back(tile, Q, 1, l, turns, filled, half, centred, 1, tid, nthreads, [](unsigned) { return (size_t)0; }, op);
 
 	for (unsigned j = tid; j < filled; j += nthreads)
-		op.store(j, half.get(tile, Q, turns, j, 0));
+		tile[(size_t)j * Q] = op.load(j);
+
+	MRLANG_SYNC();
+	there_and_back(tile, Q, 1, l, turns, filled, centred, 1, tid, nthreads, [](unsigned) { return (size_t)0; }, op);
+
+	for (unsigned j = tid; j < filled; j += nthreads)
+		op.store(j, tile[(size_t)j * Q]);
 }
 
 /* The matrix at a thread's share of the frequencies of a tile, `count`
@@ -737,23 +734,22 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
-	const Half half = half_of(l, filled);
 
 	for (unsigned c = 0; c < T; c++)
-		for (unsigned j = tid; j < half.held(filled); j += nthreads)
-			half.put(tile, Q, turns, j, c, (j < filled) ? B[c * apart + row * nx + j] : czero());
+		for (unsigned j = tid; j < filled; j += nthreads)
+			tile[(size_t)j * Q + c] = B[c * apart + row * nx + j];
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, turns, filled, tid, nthreads, half);
+	forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, turns, filled, tid, nthreads, half);
+	inverse(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
-			B[c * apart + row * nx + j] = half.get(tile, Q, turns, j, c);
+			B[c * apart + row * nx + j] = tile[(size_t)j * Q + c];
 }
 
 /* A pointer of image k where those of image 0 and 1 are `a` and `b`. */
@@ -2036,7 +2032,6 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 	const unsigned P = l.P;
 	const size_t T = panel_of(P, rows);
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
-	const Half half = half_of(l, filled);
 
 	over_threads((rows + T - 1) / T, [&](size_t begin, size_t end) {
 
@@ -2219,7 +2214,6 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	const size_t T = panel_of(P * count, rows);
 	const size_t S = T * P;
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
-	const Half half = half_of(l, filled);
 	const unsigned half = outer.centred ? P / 2 : 0;
 
 	if (count > MRLANG_LINES_MOST)
