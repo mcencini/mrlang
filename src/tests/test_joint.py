@@ -481,9 +481,8 @@ def test_irgnm_preconditioned_within_voxels(monkeypatch):
         return float(data + a * rest)
 
     monkeypatch.setattr(mr.IRGNMBlock, "_turns", lambda self, k: self.cg_iters)
-    monkeypatch.setattr(mr.IRGNMBlock, "ADMM", (30, 10))
     found = []
-    for more in (dict(precond=mr.Voxelwise(0.01)), dict(cg_iters=300)):
+    for more in (dict(precond=mr.Voxelwise(0.01, 30, 10)), dict(cg_iters=300)):
         weight = torch.tensor(1.0, requires_grad=True)
         prior = P.Parts((3, P.L1(weight)), (G.pages, None))
         how = dict(iters=1, alpha=a, alpha_min=a, ridge=ridge, prior=prior)

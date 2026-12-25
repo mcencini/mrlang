@@ -574,8 +574,8 @@ class IRGNMBlock(torch.nn.Module):
     ``--pusteps`` and ``--ratio``.)
 
     ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.  With
-    a ``prior``, ``mr.Voxelwise()``: the steps are then solved by ``admm``, 5
-    iterations of 3 products each, in the place of ``fista``, and ``cg_iters``,
+    a ``prior``, ``mr.Voxelwise()``: the steps are then solved by ``admm`` as it
+    says, in the place of ``fista``, and ``cg_iters``,
     ``cg_tol`` and ``step`` have no part in them.
 
     ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
@@ -658,8 +658,6 @@ class IRGNMBlock(torch.nn.Module):
         alpha = self.weight(state.k)
         voxelwise = isinstance(self.precond, Voxelwise)
         whole = self.precond is not None and not voxelwise
-        if voxelwise and problem.framed is not None:
-            problem.framed.voxelwise = True
         gradient, normal, J = problem.step(x, whole)
         # On the device only for a derivative: a number costs no transfer.
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
@@ -742,19 +740,18 @@ class IRGNMBlock(torch.nn.Module):
         solvers take the prior with a weight of one."""
         if not hasattr(normal, "within"):
             raise NotImplementedError(
-                "mr.Voxelwise is for volumes with unknown coils and an encoding "
-                "per image"
+                "mr.Voxelwise is for unknown coils under an encoding per image"
             )
         alpha = float(self.weight(k))
         with torch.set_grad_enabled(recorded):
             M, rho = normal.within(self.precond.rho, alpha)
             how = dict(rho=rho / alpha, precond=M, x0=x, alpha=1.0)
-            how |= dict(iters=self.ADMM[0], cg_iters=self.ADMM[1], cg_tol=1e-7)
+            turns = dict(iters=self.precond.iters, cg_iters=self.precond.cg_iters)
+            how |= turns | {"cg_tol": 1e-7}
             system = (1 / alpha) * normal + self._ridge(x)
-            return admm(system, b.div_(alpha), self.prior, **how)
-
-    #: Iterations of ``admm`` in a step, and of ``cg`` in each.
-    ADMM = 5, 3
+            new = admm(system, b.div_(alpha), self.prior, **how)
+            # Its image has not been through the prior: within the bounds here.
+            return self.prior.prox(new, 0.0)
 
     def _with_prior(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
         alpha, momentum = float(self.weight(k)), (1.0, 1.0, 4.0)

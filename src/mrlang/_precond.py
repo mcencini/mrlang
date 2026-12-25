@@ -334,17 +334,16 @@ class Voxelwise:
     each voxel's parameters, ``J^H J`` times the squares of the coil maps and the
     samples per voxel, is made in every Newton step and solved exactly.
 
-    For volumes with coils unknown (``mr.JointCoils``) under an encoding per
-    image, whose signal is an amplitude times a real function of the tissue; the
-    normal operator then takes a coil at a time.
-    ``rho`` is the weight that couples the two halves of ``mr.admm``, by which
-    the steps with a prior are then solved, in units of the images' energy per
-    voxel; any gives the same solution.  Holds the matrices' factors in bfloat16, 12
+    For unknown coils (``mr.JointCoils``) under an encoding per image, and a
+    signal that is an amplitude times a real function of the tissue.
+    A step with a prior is then solved by ``iters`` iterations of ``mr.admm`` with
+    ``cg_iters`` products each.  ``rho`` is the weight that couples its two halves,
+    in units of the images' energy per voxel; any gives the same solution.  Holds the matrices' factors in bfloat16, 12
     bytes a voxel for three parameters.
     """
 
-    def __init__(self, rho: float = 0.1) -> None:
-        self.rho = float(rho)
+    def __init__(self, rho: float = 0.02, iters: int = 5, cg_iters: int = 3) -> None:
+        self.rho, self.iters, self.cg_iters = float(rho), int(iters), int(cg_iters)
 
 
 class WithinVoxels(LinearOperator):
