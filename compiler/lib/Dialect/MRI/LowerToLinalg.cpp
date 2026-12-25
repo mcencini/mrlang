@@ -1217,6 +1217,46 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
   return {};
 }
 
+/// mri.expand: a product with one matrix after the other, first axis first.
+Value emitExpand(OpBuilder &b, ExpandOp op) {
+  Location loc = op.getLoc();
+  Value cur = op.getCore();
+  auto type = cast<RankedTensorType>(cur.getType());
+  Type elem = type.getElementType();
+  const unsigned rank = type.getRank(), lead = rank - op.getBy().size();
+  for (auto [i, matrix] : llvm::enumerate(op.getBy())) {
+    const unsigned axis = lead + i;
+    SmallVector<AffineExpr> from, to;
+    for (unsigned d = 0; d < rank; ++d) {
+      to.push_back(b.getAffineDimExpr(d));
+      from.push_back(b.getAffineDimExpr(d == axis ? rank : d));
+    }
+    SmallVector<AffineMap> maps{
+        AffineMap::get(rank + 1, 0, from, b.getContext()),
+        AffineMap::get(rank + 1, 0, {b.getAffineDimExpr(axis), b.getAffineDimExpr(rank)},
+                       b.getContext()),
+        AffineMap::get(rank + 1, 0, to, b.getContext())};
+    SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(b, loc, cur);
+    sizes[axis] = tensor::getMixedSize(b, loc, matrix, 0);
+    Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+    SmallVector<utils::IteratorType> iterators(rank + 1, utils::IteratorType::parallel);
+    iterators[rank] = utils::IteratorType::reduction;
+    cur = b.create<linalg::GenericOp>(
+               loc, TypeRange{init.getType()}, ValueRange{cur, matrix}, ValueRange{init}, maps,
+               iterators,
+               [&](OpBuilder &nb, Location l, ValueRange args) {
+                 Value term = emitProduct(nb, l, args[1], args[0], elem, false);
+                 Value j = nb.create<linalg::IndexOp>(l, rank);
+                 nb.create<linalg::YieldOp>(
+                     l, emitSum(nb, l, firstOrSum(nb, l, j, args[2], elem), term, elem));
+               })
+              .getResult(0);
+  }
+  if (cur.getType() != op.getType())
+    cur = b.create<tensor::CastOp>(loc, op.getType(), cur);
+  return cur;
+}
+
 struct LowerToLinalgPass
     : PassWrapper<LowerToLinalgPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerToLinalgPass)
@@ -1258,6 +1298,25 @@ struct LowerToLinalgPass
         value = b.create<tensor::CastOp>(loc, apply.getType(), value);
       apply.getResult().replaceAllUsesWith(value);
       apply.erase();
+    }
+
+    // Weights that are made of smaller arrays, all of them at once here; one
+    // array for the product and its adjoint.
+    SmallVector<ExpandOp> expands;
+    getOperation().walk([&](ExpandOp op) { expands.push_back(op); });
+    SmallVector<std::pair<ExpandOp, Value>> made;
+    for (ExpandOp op : expands) {
+      Value known;
+      for (auto &[other, value] : made)
+        if (other->getBlock() == op->getBlock() &&
+            llvm::equal(other->getOperands(), op->getOperands()))
+          known = value;
+      if (!known) {
+        OpBuilder b(op);
+        known = emitExpand(b, op);
+        made.emplace_back(op, known);
+      }
+      op.getResult().replaceAllUsesWith(known);
     }
 
     // The operator description has served its purpose; drop what is unused.

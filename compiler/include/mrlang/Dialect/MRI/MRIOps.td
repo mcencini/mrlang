@@ -66,6 +66,24 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_ExpandOp : MRI_Op<"expand", [Pure]> {
+  let summary = "An array made of a small one by a matrix along each of its last axes.";
+  let description = [{
+    `out[.., i, j, k] = sum_{a, b, c} by_0[i, a] by_1[j, b] by_2[k, c] core[.., a, b, c]`
+
+    Not an operator but its weights: `mri.multiply` by the result.  Coil maps
+    kept as k-space kernels are that, with the transform of a few samples
+    about the centre as the matrices.  A kernel that takes the product a
+    piece at a time makes the weights a piece at a time
+    (runtime/cuda/lines/made.cuh); a plain one makes all of them.
+  }];
+  let arguments = (ins AnyRankedTensor:$core, Variadic<AnyRankedTensor>:$by);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat =
+      "$core `by` $by attr-dict `:` type($core) `,` type($by) `->` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_FFTOp : MRI_Op<"fft", [Pure]> {
   let summary = "Unitary discrete Fourier transform over the given axes.";
   let description = [{

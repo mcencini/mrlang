@@ -115,6 +115,22 @@ LogicalResult FFTOp::verify() {
 // mri.ramp
 //===----------------------------------------------------------------------===//
 
+LogicalResult ExpandOp::verify() {
+  auto core = cast<RankedTensorType>(getCore().getType());
+  auto result = cast<RankedTensorType>(getResult().getType());
+  const int64_t rank = core.getRank(), count = getBy().size();
+  if (count == 0 || count > rank || result.getRank() != rank ||
+      result.getElementType() != core.getElementType())
+    return emitOpError("needs a matrix for one or more of the last axes of ")
+           << core << ", and a result of its rank and element type, not " << result;
+  for (Value v : getBy()) {
+    auto type = cast<RankedTensorType>(v.getType());
+    if (type.getRank() != 2 || type.getElementType() != core.getElementType())
+      return emitOpError("a matrix is of rank two and of the core's element type, not ") << type;
+  }
+  return success();
+}
+
 LogicalResult RampOp::verify() {
   RankedTensorType domain = getType().getDomain();
   if (domain != getType().getCodomain())

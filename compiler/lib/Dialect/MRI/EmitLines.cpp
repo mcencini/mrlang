@@ -853,10 +853,38 @@ bool undone(ArrayRef<Factor> factors, size_t i) {
   if (f.op->getName() != g.op->getName() || f.op->getAttrDictionary() != g.op->getAttrDictionary() ||
       f.adjoint || !g.adjoint)
     return false;
-  for (auto [x, y] : llvm::zip(f.op->getOperands(), g.op->getOperands()))
-    if (argumentOf(x) < 0 || argumentOf(x) != argumentOf(y))
+  auto given = [](Value x, Value y) { return argumentOf(x) >= 0 && argumentOf(x) == argumentOf(y); };
+  for (auto [x, y] : llvm::zip(f.op->getOperands(), g.op->getOperands())) {
+    // Weights made of the same smaller arrays (mri.expand).
+    auto a = x.getDefiningOp<ExpandOp>(), b = y.getDefiningOp<ExpandOp>();
+    if (!a || !b) {
+      if (!given(x, y))
+        return false;
+      continue;
+    }
+    if (a->getNumOperands() != b->getNumOperands())
       return false;
+    for (auto [v, w] : llvm::zip(a->getOperands(), b->getOperands()))
+      if (!given(v, w))
+        return false;
+  }
   return true;
+}
+
+/// Coil maps made of a small array by a matrix along each axis of the volume:
+/// the arguments, the array's first.
+bool madeOf(const Factor &f, unsigned d, SmallVectorImpl<int> &args) {
+  auto m = dyn_cast<MultiplyOp>(f.op);
+  auto made = m ? m.getWeights().getDefiningOp<ExpandOp>() : ExpandOp();
+  if (!made || m.getPairs() || made.getBy().size() != d)
+    return false;
+  auto type = cast<RankedTensorType>(made.getType());
+  auto elem = dyn_cast<ComplexType>(type.getElementType());
+  if (!elem || !elem.getElementType().isF32() || type.getRank() != d + 1)
+    return false;
+  for (Value v : made->getOperands())
+    args.push_back(argumentOf(v));
+  return !llvm::is_contained(args, -1);
 }
 
 /// Maps, a plain transform along the two outer axes of a volume, real weights of
@@ -867,14 +895,29 @@ bool undone(ArrayRef<Factor> factors, size_t i) {
 /// Returns false, having written nothing, for a product that is not that.
 bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
   const unsigned d = 3;
-  if (factors.size() != 5 || cast<RankedTensorType>(apply.getInput().getType()).getRank() != d ||
-      argumentOf(apply.getInput()) != 0 || !undone(factors, 0) || !undone(factors, 1))
+  if (cast<RankedTensorType>(apply.getInput().getType()).getRank() != d ||
+      argumentOf(apply.getInput()) != 0)
+    return false;
+  // A real image that the maps are multiplied by, at either end.
+  Pointwise scale;
+  const bool scaled = factors.size() == 7;
+  if (scaled) {
+    Pointwise after;
+    if (!pointwiseOf(factors.front(), d, d, scale) || !pointwiseOf(factors.back(), d, d, after) ||
+        scale.arg != after.arg || scale.rank != d || scale.complex || scale.bf16 || scale.partial)
+      return false;
+    factors = factors.drop_front().drop_back();
+  }
+  if (factors.size() != 5 || !undone(factors, 0) || !undone(factors, 1))
     return false;
   Pointwise maps, weights;
+  SmallVector<int> made; // the maps' arrays, where they are not arrays themselves
   auto fft = dyn_cast<FFTOp>(factors[1].op);
   if (!fft || fft.getCentered() || fft.getInverse() || fft.getAxes() != ArrayRef<int64_t>{1, 2} ||
-      !pointwiseOf(factors[0], d, d + 1, maps) || maps.rank != d + 1 || maps.partial || !maps.complex ||
       !pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16)
+    return false;
+  if (!madeOf(factors[0], d, made) &&
+      (scaled || !pointwiseOf(factors[0], d, d + 1, maps) || maps.rank != d + 1 || maps.partial || !maps.complex))
     return false;
 
   std::error_code error;
@@ -888,19 +931,53 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
      << "using namespace mrlang_lines;\n\n";
   emitSignature(os, fn);
   os << "{\n\tColumned f = {};\n\n";
+  auto same = [&](int arg, unsigned axis, unsigned a) {
+    os << "\tif (z" << arg << "_" << axis << " != z0_" << a << ")\n\t\treturn 1;\n";
+  };
   for (unsigned a = 0; a < d; ++a) {
-    os << "\tf.n[" << a << "] = (size_t)z0_" << a << ";\n"
-       << "\tif (z" << maps.arg << "_" << a + 1 << " != z0_" << a << ")\n\t\treturn 1;\n";
-    if (weights.along[a] >= 0)
-      os << "\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << a << ";\n"
-         << "\tif (z" << weights.arg << "_" << a << " != z0_" << a << ")\n\t\treturn 1;\n";
+    os << "\tf.n[" << a << "] = (size_t)z0_" << a << ";\n";
+    if (made.empty())
+      same(maps.arg, a + 1, a);
+    else
+      same(made[a + 1], 0, a);
+    if (weights.along[a] >= 0) {
+      os << "\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << a << ";\n";
+      same(weights.arg, a, a);
+    }
+    if (scaled)
+      same(scale.arg, a, a);
   }
-  os << "\tf.coils = (size_t)z" << maps.arg << "_0;\n"
-     << "\tf.src = (const cplx*)a0 + o0;\n\tf.dst = (cplx*)a" << out << " + o" << out << ";\n"
-     << "\tf.weights = (const float*)a" << weights.arg << " + o" << weights.arg << ";\n"
-     << "\tf.adds = keeps();\n\n\treturn columned(f, "
-     << (maps.pairs ? "PairMaps{ (const __nv_bfloat16*)a" : "Maps{ (const cplx*)a") << maps.arg << " + o" << maps.arg
-     << ", (size_t)t" << maps.arg << "_0 });\n}\n";
+  auto start = [&](int arg, const char *type = "const cplx*") {
+    os << "(" << type << ")a" << arg << " + o" << arg;
+  };
+  os << "\tf.coils = (size_t)z" << (made.empty() ? maps.arg : made[0]) << "_0;\n\tf.src = ";
+  start(0);
+  os << ";\n\tf.dst = ";
+  start(out, "cplx*");
+  os << ";\n\tf.weights = ";
+  start(weights.arg, "const float*");
+  if (scaled) {
+    os << ";\n\tf.scale = ";
+    start(scale.arg, "const float*");
+  }
+  os << ";\n\tf.adds = keeps();\n\n";
+  if (made.empty()) {
+    os << "\treturn columned(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
+    start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
+    os << ", (size_t)t" << maps.arg << "_0 });\n}\n";
+    return true;
+  }
+  // Each array without gaps, as the operator hands them over.
+  os << "\tMade maps = {};\n\n\tmaps.core = ";
+  start(made[0]);
+  os << ";\n";
+  for (unsigned a = 0; a < d; ++a) {
+    os << "\tmaps.by[" << a << "] = ";
+    start(made[a + 1]);
+    os << ";\n\tmaps.m[" << a << "] = (size_t)z" << made[a + 1] << "_1;\n"
+       << "\tif (z" << made[0] << "_" << a + 1 << " != z" << made[a + 1] << "_1)\n\t\treturn 1;\n";
+  }
+  os << "\n\treturn columned(f, maps);\n}\n";
   return true;
 }
 

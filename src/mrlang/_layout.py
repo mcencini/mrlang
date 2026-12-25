@@ -229,13 +229,14 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     transform there (runtime/cuda/lines/columns.cuh): a processor's kernel then
     takes a few places of the readout through all coils, and no coil's image is an
     array; a card's holds one coil's volume.  None where it is not one, or that
-    kernel is missing.  Whole transforms
-    are a circulant whether they are centred or not: the weights move, no sign."""
+    kernel is missing.  Maps kept as k-space kernels are made in the kernel, a
+    piece at a time.  Whole transforms are a circulant whether they are centred or
+    not: the weights move, no sign."""
     card = device.type == "cuda"
     if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
         return None
     found = _flat(normal)
-    if found is None or found.lead or found.kernels is not None:
+    if found is None or found.lead or (card and found.kernels is not None):
         return None
     if found.order[0] != 2 or found.corner is not None:
         return None
@@ -246,7 +247,13 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         return None
     w = torch.fft.ifftshift(w) if found.centred else w
     F = FFT(C.oshape, axes=(1, 2), centred=False)
+    scale = None
+    if found.kernels is not None:
+        C, scale = _coils.Made(C), C.scale
     made = C.H @ F.H @ _Lines(w[..., None].contiguous(), C.oshape) @ F @ C
+    if scale is not None:
+        S = Diagonal(scale)
+        made = S @ made @ S
     if not _runtime.line_kernel(made, device):
         return None
     made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
