@@ -30,6 +30,7 @@ import ctypes
 import dataclasses
 import functools
 import gc
+import math
 import os
 import subprocess
 import sys
@@ -917,6 +918,12 @@ def _line_volumes(split: Split, device: torch.device) -> int:
             planes = tuple(shape[a:b] for shape, a, b in spans)
             inside = any(b == len(shape) for shape, _, b in spans)
             return extension().fold_volumes(planes, inside, torch.get_num_threads())
+        if folds:  # ``in_three`` of fold.cuh: the sums of a few coils, else nothing
+            first = folds[0]  # and its adjoint, or two and theirs
+            if len(folds) > 2 or not any(isinstance(f, FFT) for f in plain):
+                return 0
+            some = first.many // 2 if first.many >= 4 else 1
+            return 8 * math.prod(first.oshape) // split.count * min(some, split.count)
         from ._counts import callback_volumes
 
         one = callback_volumes(_product(split.core))
@@ -934,7 +941,7 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
     from . import _runtime
 
     if device.type == "cuda" and not split.zero_filled:
-        return _inside(split, device)
+        return _inside(split, device) or _folds(split, device)
     if not split.zero_filled:
         return device.type == "cpu" and _in_lines(split, device)
     if device.type == "cuda":
@@ -1011,6 +1018,27 @@ def _inside(split: Split, device: torch.device) -> bool:
         step = _step(op, device, torch.complex64)
         split.cache["inside", device] = getattr(step and step.fn, "inside", False)
     return split.cache["inside", device]
+
+
+def _folds(split: Split, device: torch.device) -> bool:
+    """Whether the core is a regular pattern that a card's own kernel takes
+    (runtime/cuda/lines/fold.cuh).  It walks the coils itself and reads the image
+    once for a few of them; given them one by one it reads and writes the image for
+    each, and the formula, asked about one coil, takes the plain kernel instead:
+    32 x 432 x 496, 12 coils, A40, 12.3 ms for 8.1."""
+    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    if not any(type(f).__name__ == "Fold" for f in plain):
+        return False
+    if any(_is_native(f) or hasattr(f, "_inflated_bytes") for f in plain):
+        return False
+    if ("folds", device) not in split.cache:
+        from ._apply import _step
+
+        op = _product(split.core)
+        split.cache["folds", device] = False  # what is asked while a trial runs
+        step = _step(op, device, torch.complex64)
+        split.cache["folds", device] = getattr(step and step.fn, "fused", False)
+    return split.cache["folds", device]
 
 
 def _mib(n: int) -> str:

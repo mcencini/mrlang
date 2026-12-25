@@ -483,8 +483,12 @@ inline size_t at_a_time(const Folded& f, unsigned M) { return (M >= 4) ? M / 2 :
 
 #ifdef __CUDACC__
 
+/* Bounded to the 512 threads `folded` asks for, which leaves each 128 registers.
+ * Unbounded the compiler takes what it likes, 167 since complex numbers are one
+ * 64-bit word: 384 threads, half the lines side by side, and 90 x 128 x 128 took
+ * 3.1 ms on an A40 for 1.9. */
 template <unsigned B, unsigned M, class Map>
-__global__ void folded_kernel(Folded f, Length l, const cplx* table, Map map, unsigned T)
+__global__ void __launch_bounds__(512) folded_kernel(Folded f, Length l, const cplx* table, Map map, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	folded_block<B, M>(f, l, table, map, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
