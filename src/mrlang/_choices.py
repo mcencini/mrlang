@@ -44,7 +44,7 @@ from ._call import extension
 TRIALS = 5
 #: Counts with every change that makes kernels of the same form faster or
 #: slower: what was timed before it is not looked at again.
-KERNELS = 8
+KERNELS = 9
 
 
 @dataclass(frozen=True)
@@ -619,76 +619,51 @@ def together(coils, items, rank, spatial, traj, device: torch.device) -> bool:
 
 # --- the blocks of a line kernel --------------------------------------------
 
-#: The kinds of pass (runtime/cuda/lines/lines.cuh, ``PASS_STRIDED`` ...): along
-#: an outer axis, along the innermost, and that with a matrix in the middle.
-_STRIDED, _INNER, _MIXED = range(3)
-#: The threads a block may have and the lines side by side in it.
-_THREADS = (64, 128, 192, 256, 320, 384, 512)
-_LINES = {_STRIDED: (4, 8, 16), _INNER: (1, 2, 4, 8, 16), _MIXED: (0,)}
-#: What a block may hold in shared memory on every card (MRLANG_LINES_SHARED).
-_SHARED = 48 * 1024
-#: Blocks are left as they are unless others are faster by this part.
-_STAY = 0.03
+#: Whether blocks are looked for.  Off until a card has shown that they are never
+#: slower than the rule's (bench/found_blocks.py).
+FIND_BLOCKS = os.environ.get("MRLANG_FIND_BLOCKS", "0") == "1"
 
 
 def blocks(lib, device: torch.device) -> None:
-    """Choose the threads and the lines of a block for the launches a library
-    of line kernels has met for the first time on this card.
+    """Hear what a library of line kernels has to say of the blocks of its launches
+    (``mrlang_lines_news``, runtime/cuda/lines/support.cu).
 
-    The best depends on the card -- its registers, its shared memory, how many
-    blocks it has at work at once -- on the length of the lines and on how many
-    there are for each processor, and hardly on what else the pass does: so it
-    is found once for every such launch, on zeros in the kernel's own scratch
-    memory, in some hundredths of a second, and remembered as the other choices
-    are.  FFTW times its codelets for a length in the same way.  The arithmetic
-    is the same whatever the blocks, and so are the results."""
-    wanted = (ctypes.c_int * 4)()
-    while lib.mrlang_lines_wants(wanted):
-        launch = tuple(wanted)
-        threads, lines = _blocks(lib, launch, device)
-        lib.mrlang_lines_blocks(*launch, threads, lines)
+    The best threads and lines of a block depend on the card -- its registers, its
+    shared memory, how many blocks it has at work at once -- and on the launch.  The
+    results are the same to the last bit whatever the blocks.  So the library tries
+    some while the kernel does its work, and times those launches on the card: some
+    dozens of them, and nothing is run besides.
+    What it finds is remembered here as the other choices are, and given to it when
+    it meets the launch in another process."""
+    from ._compile import PIPELINE_VERSION
 
-
-def _blocks(lib, launch: tuple, device: torch.device) -> tuple[int, int]:
-    """Threads and lines, zeros for the rule: the lines first, by the rule's
-    threads, then the threads."""
-    kind, length, *_ = launch
-    fits = [n for n in _LINES[kind] if 8 * length * (n + 2) <= _SHARED]
-    taken = 0, 0
-
-    def tried(ways):
-        def one(threads, lines):
-            # What a trial finds missing (the scratch, a launch) ends it.
-            def run():
-                if lib.mrlang_lines_try(*launch):
-                    raise RuntimeError("no trial")
-
-            def set_and_run():
-                if lib.mrlang_lines_blocks(*launch, threads, lines):
-                    raise RuntimeError("no such blocks")
-                run()
-
-            return set_and_run
-
-        lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
-        return {name: one(*way) for name, way in ways.items()}
-
-    for stage in ("lines", "threads"):
-        if stage == "lines":
-            ways = [(0, n) for n in fits if n]
-        else:
-            ways = [(n, taken[1]) for n in _THREADS]
-        ways = {"{}x{}".format(*way): way for way in [taken, *ways]}
-        if len(ways) < 2:
+    launch = ctypes.c_ulonglong()
+    what, us = (ctypes.c_int * 8)(), (ctypes.c_double * 2)()
+    while said := lib.mrlang_lines_news(ctypes.byref(launch), what, us):
+        kind, length, count, lines, *found = what
+        machine_name = name(device)
+        version = f"{PIPELINE_VERSION}.{KERNELS}"
+        key = _wisdom.key(machine_name, version, "blocks", launch.value)
+        if said == 2:
+            pick, rule = ("{}x{}".format(*w) for w in (found[:2], found[2:]))
+            pick = pick if found[0] else rule
+            axis = ("an outer axis", "the inner axis", "the inner axis, coupled")[kind]
+            entry = {
+                "what": f"blocks, {length} along {axis}, {lines} lines",
+                "machine": machine_name,
+                "pick": pick,
+                "blocks": found[:2],
+                "ms": {rule: round(1e-3 * us[0], 4), pick: round(1e-3 * us[1], 4)},
+            }
+            _wisdom.put("winners", key, entry)
             continue
-        # Equal but for the rule's: all are tried.
-        first = "{}x{}".format(*taken)
-        costs = {name: 1e-4 if name == first else 1.01e-4 for name in ways}
-        case = (*launch, *taken)
-        what = f"{stage} of a block"
-        try:
-            chosen = pick(what, case, costs, lambda w=ways: tried(w), device, _STAY)
-        except RuntimeError:
-            break
-        taken = ways[chosen]
-    return taken
+        known = _wisdom.get("winners", key) if FIND_BLOCKS else None
+        given = known.get("blocks") if known else None
+        if not (isinstance(given, list) and len(given) == 2):
+            # Processes of a group would each take their own time.
+            if FIND_BLOCKS and _wisdom.on() and not _several():
+                lib.mrlang_lines_watch(launch)
+                continue
+            given = 0, 0
+        if lib.mrlang_lines_blocks(launch, *given):
+            lib.mrlang_lines_blocks(launch, 0, 0)

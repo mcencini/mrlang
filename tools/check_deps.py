@@ -11,6 +11,7 @@ lists them.
 from __future__ import annotations
 
 import fnmatch
+import lzma
 import pathlib
 import shutil
 import subprocess
@@ -78,6 +79,8 @@ def check(wheel: pathlib.Path) -> bool:
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(wheel) as archive:
             archive.extractall(tmp)
+        for packed in pathlib.Path(tmp).rglob("*.so.xz"):  # mrlang/_packed.py
+            packed.with_suffix("").write_bytes(lzma.decompress(packed.read_bytes()))
         libraries = [
             p
             for p in pathlib.Path(tmp).rglob("*")

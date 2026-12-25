@@ -412,18 +412,41 @@ def test_image_and_poses_fitted_together(device):
     assert rel(image, truth) < 0.1 * before
 
 
+def test_the_compilers_rotation(device, monkeypatch):
+    """A turn runs as the kernel the compiler makes, alone and between the shots."""
+    from mrlang import _rigid, _runtime
+
+    shape = SHAPE if device == "cpu" else (12, 24, 36)
+    turns, shifts = poses()
+    if _rigid._written([[0.1] * 3] * 5, shape, torch.device(device)) is None:
+        pytest.skip("a library without a rotation's kernel (tools/build_lines.py)")
+    x, coils = cplx(*shape, seed=3).to(device), maps(device, shape)
+    made = {}
+    for way in ("1", ""):
+        monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", way)
+        T = mr.RigidTransform(shape, VOXEL, turns[1], shifts[1])
+        before = _runtime.LINE_CALLS["fused"]
+        made[way] = [T(x), T.H(x)]
+        assert _runtime.LINE_CALLS["fused"] - before == (0 if way else 2)
+        E = mr.ShotSense(coils, masks(shape=shape).to(device), VOXEL)
+        made[way].append(E.posed(turns, shifts).N(x))
+    for by_hand, written in zip(made["1"], made[""], strict=True):
+        assert rel(written, by_hand) < 1e-6
+
+
 @pytest.mark.parametrize("more", ["masks", "basis", "weights", "phase", "kernels"])
 @pytest.mark.parametrize("kind", ["lattice", "random"])
 def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
-    """What a processor runs for a shot at rest is the kernel the compiler makes."""
-    if device != "cpu":
-        pytest.skip("a card has its kernels by hand")
+    """What runs for a shot at rest is the kernel the compiler makes."""
     from mrlang import _cost
 
+    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "0")  # a card asks with kernels
     monkeypatch.setattr(_cost, "columned", lambda *a: True)  # small as it is
     monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     g = torch.Generator().manual_seed(5)
-    lines, given = masks(kind), {}
+    # A card's kernels transform no line of odd length.
+    shape = SHAPE if device == "cpu" else (12, 24, 36)
+    lines, given = masks(kind, shape), {}
     if more == "weights":
         at = [m.nonzero() for m in lines]
         n = min(len(p) for p in at)
@@ -434,17 +457,18 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     if more == "basis":
         given["basis"] = torch.linalg.qr(cplx(SHOTS, 2, seed=8))[0].T
     elif more == "phase":
-        given["moving_phase"] = torch.polar(torch.ones(SHAPE), torch.rand(SHAPE))
-    coils = maps(device)
+        given["moving_phase"] = torch.polar(torch.ones(shape), torch.rand(shape))
+    coils = maps(device, shape)
     if more == "kernels":
-        coils = cplx(COILS, 4, 5, 6, seed=1)
-        given.update(kernels=True, image_shape=SHAPE)
+        coils = cplx(COILS, 4, 5, 6, seed=1).to(device)
+        given.update(kernels=True, image_shape=shape)
+    given = {k: v.to(device) if torch.is_tensor(v) else v for k, v in given.items()}
     E = mr.ShotSense(coils, voxel_size=VOXEL, **given)
     A = E.posed(*poses())
-    x = cplx(*A.ishape, seed=6)
+    x = cplx(*A.ishape, seed=6).to(device)
     got = A.N(x)
     if not any(t["normal"] for t in E._still.shots):
-        pytest.skip("lines_cpu without these forms (tools/build_lines.py)")
+        pytest.skip("a library without these forms (tools/build_lines.py)")
     assert rel(got, A.H(A(x))) < 1e-5
     monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
     assert rel(got, A.N(x)) < 1e-5

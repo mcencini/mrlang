@@ -337,7 +337,7 @@ inline bool columned_middle(const Columned& f, cplx* work, Length first, Length 
 	return by_length(l, [&] (auto l) {
 
 		static const Room room = room_of(columned_kernel<decltype(l)>);
-		const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room);
+		const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room, stream());
 		const unsigned lines = (0 != b.lines) ? b.lines : T;
 
 		dim3 grid((unsigned)((f.n[2] + lines - 1) / lines), (unsigned)f.n[0]);

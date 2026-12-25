@@ -232,7 +232,7 @@ def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) 
         )
         return obj
 
-    units = [*units, lines / "support.cu", lines / "callbacks.cu"]
+    units = [*units, *(lines / f"{n}.cu" for n in ("support", "blocks", "callbacks"))]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         objs = list(pool.map(compile_, units))
     dst = out / "callbacks_cuda.so"
@@ -327,7 +327,7 @@ def main() -> None:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
-            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "trial")]
+            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "blocks")]
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-I", str(lines)]
         if args.dx:
@@ -373,7 +373,7 @@ def main() -> None:
         os.replace(tmp, dst)
         _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
-        shared = 1 if args.dx else 4  # support, fold, wavelet, trial
+        shared = 1 if args.dx else 4  # support, fold, wavelet, blocks
         print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
 
 

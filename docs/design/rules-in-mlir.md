@@ -137,8 +137,23 @@ gap marked "?" has never been measured.
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |
-| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | on a processor none, and up to twice as fast for random lines. A40: a rotation 0.4 ms behind, random lines ahead in time and memory, regular lines 1.3 to 1.5 times slower | [below](#motion-by-shots) |
+| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | on a processor none, and up to twice as fast for random lines. A40: ahead everywhere since 2026-12-25; what turns with a basis or a phase, and derivatives by the pose, are still by hand | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+
+### What still runs by hand
+
+State of 2026-12-25, by how often a reconstruction runs it. "Where the compiler has one too"
+means that a rule can be broken; the others have no counterpart to be compared with.
+
+| Kernel | Runs | The compiler's | Time and memory, by hand / compiler |
+| --- | --- | --- | --- |
+| short matrices along an axis on a card (PyTorch's product: ramps, field maps in EPI) | every iteration of EPI with ramps or field maps | `LowerMatrix.cpp`, `card=true` | 310 points 0.71 ms, 46 MiB / 0.76, 0 on an A40; 496 points 1.5, 88 / 3.5, 0, repaired since and not timed (PR 123) |
+| rotations with a basis or a phase, and derivatives by the pose (`k_shear`) | fits of poses, motion with a subspace | none: the plain rotation of `ShotSense` and `RigidTransform` is the compiler's (`turns.cuh`, `_rigid._written`) | on an A40, 32 x 432 x 496, by hand / compiler: about three axes 2.82 ms / 2.12, about one 1.78 / 1.58, 192^3 2.91 / 1.41, the same memory; a processor, the normal of three shots 692 / 639 ms, 104 MiB both |
+| `sampled.*`: samples in and out of the grid | `A` and `A.H`, once a solve | the normal's mask, inside the transform | on four cores, 160^3, 8 coils, a quarter of the lines: `A` 141 ms and 62 MiB, `A.H` 184 and 94, `A.N` 116 and 62. All of `A` and `A.H` is some three iterations a solve, and the samples one pass of five in them: at most 2 % of 30 iterations, so not worth a kernel of its own |
+| steps of the solvers (`solvers.h`) | every iteration | sums inside a kernel's last store | level where both exist |
+| low rank, networks, iGROG, sweeps of Bloch and extended phase graphs, gridding (cuFINUFFT, FINUFFT) | as asked | none | eigenvalues of small matrices, convolutions by cuDNN, table look-ups and recursions in time: building blocks, not products of operators |
+
+Next, then: the matrices on a card (with PR 123).
 
 ### Large EPI, GRAPPA and slice GRAPPA
 
@@ -248,10 +263,17 @@ A40, 4 coils, the kernels one by one, ms, before these three / with the first tw
 | 256^3, function on the host | 12.4 / 11.9 / 10.6 | 57.5 / 57.2 / **55.8** | 1054 | 59.0 / 1054 |
 
 (The peaks hold one answer more than those of the table above.) So octet is behind
-everywhere. The pairs keep some 3 % at 192^3 with the function on the host, where the
-passes along z vary by a tenth from run to run. A basis gains from the queues' repair:
+everywhere. At 192^3 with the function on the host the pairs' 28.2 ms lie within the spread
+of ours, 27.9 to 29.4 in three rounds: the passes along z vary by a tenth from run to run. A basis gains from the queues' repair:
 192^3 with four coefficients 73.0 to 67.6 ms (70.9 with cuFFTDx inside), 256^3 with 2 coils
 79.7 to 72.5 (70.3).
+
+Lines of 96 and 192 (`twelve` in `transform.h`) take the factor 3 and two steps of two in one
+pass, as 12 x 8 and 12 x 16 for 3 x 4 x 8 and 3 x 8 x 8. The function in bfloat16, before and after:
+48^3 0.44 to 0.39 ms (8 MiB), 96^3 2.19 to 1.95 (66), with four coefficients 9.64 to 8.93
+(252); 192^3 and 256^3 as they were. 384 has three passes either way, and as 6 x 8 x 8 its
+innermost pass was 14 % slower. The choice belongs on the host (`length_of`): asked for in
+the kernel it cost 192^3 1.5 %.
 
 With several coefficients the pairs had lost before that: 111.5 ms / 2044 MiB against
 110.4 / 2042 at 192^3, 233.5 / 4354 against 225.6 / 4352 at 256^3 (whole card).
@@ -327,28 +349,31 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    below 32 MiB of coil images these are made once and kept (`_cost.made_inside`).
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
-6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
-   when its blocks run on a processor, and on an A40 within 0.4 ms of the handmade one:
+6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`; since
+   2026-12-25 every case is ahead of the handmade one on an A40:
 
-   | 32 x 432 x 496, ms / MiB | By hand | Generated |
+   | 32 x 432 x 496, ms / MiB beside the operands | By hand | Generated |
    | --- | --- | --- |
-   | rotation | 2.8 / 52 | 3.2 / 52 |
-   | rotation and maps, 12 and 32 coils | 6.3 / 680, 12.1 / 1726 | 6.7 / 680, 12.5 / 1726 |
-   | its adjoint | 10.6 / 105, 24.0 / 105 | 11.0 / 105, 24.4 / 105 |
+   | rotation | 2.8 / 52 | **2.1 / 52** |
+   | one shot, regular lines, 12 and 32 coils | 5.2 / 131, 12.0 / 131 | **2.8 / 52, 7.7 / 52** |
+   | three shots, regular lines | 30.7 / **131**, 51.3 / **131** | **23.7** / 157, **38.2** / 157 |
    | three shots, random lines | 67.9 / 243, 152.1 / 243 | **61.4 / 157, 131.9 / 157** |
-   | three shots, regular lines | **30.4 / 131, 51.0 / 131** | 40.6 / 157, 76.5 / 157 |
 
-   The answers agree to 8e-7. `ShotSense` takes the generated kernels there for random lines
-   with maps in full: 53.0 ms and 157 MiB for 74.8 and 262 by hand, turned about one axis,
-   12 coils. So what is left on a card is the encoding of regular lines:
-   without the rotations a shot takes about 4.5 ms by hand and 7.2 by `fold_normal` with
-   12 coils, 11 and 19 with 32. (It was 10.6 and 28.6, with twice the memory, while a card
-   had short transforms for at most 16 places that fall on one another: three shots of
-   acceleration 8 have 24, and `in_three_any` in `fold.cuh` takes any number.) The passes
-   that read the maps are not why: alone, in the form they have, they take 2.5 of the 7.2 ms
-   and 6.6 of the 19, 90 % of what the A40's memory gives, and 16 other forms are no better
-   (`bench/fold_reads.py`). The rest is between or around them, not found yet;
-   `bench/fold_reads.py --whole` lists every kernel of the real operator with its time. (The
+   What made the difference: the two places of a point lay in an array asked for by an axis
+   known at run time, so on the thread's stack in the card's memory, in every kernel of
+   `fold.cuh` (3.2 to 2.8 ms a shot, 8.6 to 7.7 with 32 coils); and a rotation turns its
+   frequencies inside the transform's last pass (`there_and_back`; 2.7 to 2.5 ms). Reading the
+   maps was not it (`bench/fold_reads.py`). Earlier runs had 40.6 and 76.5 ms for three shots of
+   regular lines; the library of that day is not the one timed now (26.6 and 42.8 before these
+   two repairs), and what it did differently was not traced.
+
+   `ShotSense` takes the generated normal of a shot at rest on a card for all lines with maps in
+   full: with random lines 53.0 ms and 157 MiB for 74.8 and 262 by hand, turned about one axis,
+   12 coils; with regular ones 25.9 and 157 for 30.7 and 131, 32 coils 40.4 for 51.3. The 26 MiB
+   more are a second volume: a normal of many coils reads the image again for each batch of
+   them, so cannot write over it. With the generated rotations as well, which leave out shears
+   that move nothing too and have 128 registers a thread for lengths such as 432 and 496, not 96:
+   21.6 ms with 12 coils and 35.9 with 32, 157 MiB; the first call with new poses 7 ms more. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a
    shear on the host and ended the process; corrected, `emitRamp` in `LowerToLinalg.cpp`.)
    The kernel of rotations leaves

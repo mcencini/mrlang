@@ -257,6 +257,7 @@ def test_transform_plans_are_replaced_not_piled_up(tmp_path):
 
 
 CARDS = r"""
+#include <functional>
 #include <map>
 #include <set>
 #include <vector>
@@ -271,9 +272,8 @@ CARDS = r"""
 namespace mrlang_lines {
 struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
-struct Blocks { unsigned threads, lines; };
 enum { PASS_STRIDED, PASS_INNER, PASS_MIXED };
-#define MRLANG_LINES_FULL 64
+#define MRLANG_LINES_MOST 16
 #define MRLANG_LINES_SHARED 49152
 Tune& tune(void);
 inline size_t shared_of(unsigned P, unsigned T) { return 8 * P * (T + 2); }
@@ -284,6 +284,7 @@ struct Ends;
 inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
 void* scratch(int, size_t); const cplx* twiddles(unsigned);
 }
+#include "climb.h"
 using cudaStream_t = int*;  /* a stream or an event is the card it is of */
 using cudaEvent_t = int*;
 enum cudaError_t { cudaSuccess = 0, wrong = 1 };
@@ -309,6 +310,17 @@ inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
   strays += *e != *s; return *e == *s ? cudaSuccess : wrong; }
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t e, int) {
   return e ? cudaSuccess : wrong; }
+enum { cudaErrorNotReady = 600 };
+inline cudaError_t cudaEventCreate(cudaEvent_t* e) {
+  return cudaEventCreateWithFlags(e, 0); }
+inline cudaError_t cudaEventDestroy(cudaEvent_t e) { delete e; return cudaSuccess; }
+inline cudaError_t cudaEventQuery(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) {
+  *ms = 1; return cudaSuccess; }
+namespace mrlang_lines {
+struct Asked { unsigned long long launch; int what[4]; cudaStream_t stream; };
+bool found(const Asked&, Blocks*, const std::function<Climb(void)>&);
+}
 """
 
 DRIVE = r"""
@@ -317,9 +329,8 @@ namespace mrlang_lines {
 void after_middle(cudaStream_t);
 void before_middle(cudaStream_t);
 unsigned processors(void);
-Blocks found(unsigned, unsigned, unsigned, size_t);
 }
-extern "C" int mrlang_lines_blocks(int, int, int, int, int, int);
+extern "C" int mrlang_lines_blocks(unsigned long long, int, int);
 extern "C" void mrlang_lines_middle_marks(void);
 extern "C" int mrlang_lines_marked_wait(void*);
 extern "C" void mrlang_lines_release(void);
@@ -341,8 +352,10 @@ int main() {
       if (mrlang_lines_marked_wait(&streams[device])) return 4;  /* once */
       /* What suits one card is not taken for the other. */
       if (processors() != 10u * (device + 1)) return 8;
-      if (found(0, 64, 1, 1000).threads != (round ? 64u * (device + 1) : 0u)) return 9;
-      mrlang_lines_blocks(0, 64, 1, device ? 1000 : 0, 64 * (device + 1), 4);
+      Blocks b = {0, 0};
+      found(Asked{7, {}, 0}, &b, nullptr);
+      if (b.threads != (round ? 64u * (device + 1) : 0u)) return 9;
+      mrlang_lines_blocks(7, 64 * (device + 1), 4);
     }
   if (mrlang_lines_held_bytes() != 300) return 5;
   device = 0;
@@ -361,6 +374,7 @@ def test_line_kernels_keep_their_volumes_by_card(tmp_path):
         pytest.skip("no C++ sources")
     (tmp_path / "support.cpp").write_text((lines / "support.cu").read_text())
     (tmp_path / "twiddles.h").write_text((lines / "twiddles.h").read_text())
+    (tmp_path / "climb.h").write_text((lines / "climb.h").read_text())
     (tmp_path / "fitted.h").write_text((lines.parent / "fitted.h").read_text())
     (tmp_path / "lines.cuh").write_text(CARDS)
     (tmp_path / "transform.h").write_text('#include "lines.cuh"')

@@ -79,11 +79,11 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
   const float nothing = 1e-30f;
   // Column j keeps the reflection's vector under the diagonal; tau is where its first
   // entry, a one, would be.
-  for (int j = 0; j < k - 1; ++j) {
+  MRLANG_EACH for (int j = 0; j < k - 1; ++j) {
     if (team.first()) {
       const C a = G[(j + 1) * n + j];
       T rest = zero;
-      for (int i = j + 2; i < k; ++i)
+      MRLANG_EACH for (int i = j + 2; i < k; ++i)
         rest += square<T>(G[i * n + j]);
       const T length = root(rest + square<T>(a));
       const T beta = select(a.x > 0.f, zero - length, length);
@@ -94,7 +94,7 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
       const C u{a.x - beta, a.y};
       const T size = one / select(turn, square<T>(u), one);
       const C scale{select(turn, u.x * size, zero), select(turn, zero - u.y * size, zero)};
-      for (int i = j + 2; i < k; ++i)
+      MRLANG_EACH for (int i = j + 2; i < k; ++i)
         G[i * n + j] = scale * G[i * n + j];
       G[(j + 1) * n + j] = tau;
       c[0] = tau.x, c[1] = tau.y;
@@ -105,17 +105,17 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
     team.each(m, [&](int r) {
       const int i = j + 1 + r;
       C sum{zero, zero};
-      for (int q = j + 1; q < k; ++q)
+      MRLANG_EACH for (int q = j + 1; q < k; ++q)
         sum = sum + G[i * n + q] * v(q);
       p[i] = C{c[0], c[1]} * sum;
     });
     team.sync();
     if (team.first()) {
       C sum{zero, zero};
-      for (int i = j + 1; i < k; ++i)
+      MRLANG_EACH for (int i = j + 1; i < k; ++i)
         sum = sum + conj(p[i]) * v(i);
       const C half = all<T>(-0.5f) * (C{c[0], c[1]} * sum);
-      for (int i = j + 1; i < k; ++i)
+      MRLANG_EACH for (int i = j + 1; i < k; ++i)
         p[i] = p[i] + half * v(i);
     }
     team.sync();
@@ -126,7 +126,7 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
     team.sync();
   }
   if (team.first())
-    for (int i = 0; i < n; ++i) {
+    MRLANG_EACH for (int i = 0; i < n; ++i) {
       d[i] = i < k ? G[i * n + i].x : zero;
       if (i >= k - 1)
         e[i] = zero;
@@ -136,7 +136,7 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
     if (team.first()) {
       // The last stretch [low, high] without a zero in e, and the shift from its end.
       T low = zero, high = zero, end = zero, before = zero, beside = zero;
-      for (int i = k - 2; i >= 0; --i) {
+      MRLANG_EACH for (int i = k - 2; i >= 0; --i) {
         const T least = small + 6e-8f * (size(d[i]) + size(d[i + 1]));
         e[i] = select(size(e[i]) > least, e[i], zero);
         const auto there = size(e[i]) > 0.f;
@@ -157,7 +157,7 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
         const T under = half + select(half < 0.f, zero - root_, root_);
         const T shift = end - beside * beside / select(size(under) > 0.f, under, one);
         T x = zero, z = zero;
-        for (int i = 0; i < k - 1; ++i) {
+        MRLANG_EACH for (int i = 0; i < k - 1; ++i) {
           const T at = all<T>(i * 1.f);
           const T on = select(at < low, zero, select(at < high, one, zero));
           const auto start = select(at == low, on, zero) > 0.f;
@@ -192,7 +192,7 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
     team.each(k, [&](int row) {
       C *const Z = V + row * n;
       T x = Z[0].x;
-      for (int i = 0; i < k - 1; ++i) {
+      MRLANG_EACH for (int i = 0; i < k - 1; ++i) {
         const T y = Z[i + 1].x;
         Z[i].x = c[i] * x - s[i] * y;
         x = s[i] * x + c[i] * y;
@@ -203,13 +203,13 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
   }
   // Each column by itself through all reflections.
   team.each(k, [&](int column) {
-    for (int j = k - 2; j >= 0; --j) {
+    MRLANG_EACH for (int j = k - 2; j >= 0; --j) {
       C sum = V[(j + 1) * n + column];
-      for (int i = j + 2; i < k; ++i)
+      MRLANG_EACH for (int i = j + 2; i < k; ++i)
         sum = sum + conj(G[i * n + j]) * V[i * n + column];
       sum = G[(j + 1) * n + j] * sum;
       V[(j + 1) * n + column] = V[(j + 1) * n + column] - sum;
-      for (int i = j + 2; i < k; ++i)
+      MRLANG_EACH for (int i = j + 2; i < k; ++i)
         V[i * n + column] = V[i * n + column] - G[i * n + j] * sum;
     }
   });
@@ -229,7 +229,7 @@ MRLANG_TEAM void decompose(const Team &team, const int k, const float t, const W
   // taken below, which images of 1e-10 or 1e10 would not survive in single precision.
   if (team.first()) {
     T trace = zero;
-    for (int i = 0; i < k; ++i)
+    MRLANG_EACH for (int i = 0; i < k; ++i)
       trace += G[i * n + i].x;
     w.bound[0] = trace;
     w.bound[1] = one / select(trace > 0.f, trace, one);
@@ -243,14 +243,14 @@ MRLANG_TEAM void decompose(const Team &team, const int k, const float t, const W
   // No eigenvalue exceeds the largest row sum of |G|, nor the trace.
   team.each(k, [&](int i) {
     T sum = zero;
-    for (int j = 0; j < k; ++j)
+    MRLANG_EACH for (int j = 0; j < k; ++j)
       sum += root(square<T>(G[i * n + j]));
     sums[i] = sum;
   });
   team.sync();
   if (team.first()) {
     T most = zero;
-    for (int i = 0; i < k; ++i)
+    MRLANG_EACH for (int i = 0; i < k; ++i)
       most = select(sums[i] > most, sums[i], most);
     w.bound[1] = select(most < 1.f, most, one) * w.bound[0];
     *w.more = 1;
@@ -267,11 +267,11 @@ MRLANG_TEAM void decompose(const Team &team, const int k, const float t, const W
   // accuracy of LAPACK.
   team.each(n, [&](int i) {
     T length = zero;
-    for (int m = 0; m < n; ++m)
+    MRLANG_EACH for (int m = 0; m < n; ++m)
       length += square<T>(V[m * n + i]);
     sums[i] = select(some, root(trace * select(sums[i] > 0.f, sums[i], zero)), zero);
     const T by = one / root(length);
-    for (int m = 0; m < n; ++m)
+    MRLANG_EACH for (int m = 0; m < n; ++m)
       V[m * n + i] = by * V[m * n + i];
   });
   team.sync();
@@ -289,7 +289,7 @@ MRLANG_TEAM void compose(const Team &team, const int k, const float t, const Wor
   const int n = (k + 1) & ~1;
   team.each(k, k, [&](int i, int j) {
     Complex<T> sum{all<T>(0), all<T>(0)};
-    for (int m = 0; m < n; ++m)
+    MRLANG_EACH for (int m = 0; m < n; ++m)
       sum = sum + w.V[i * n + m] * conj(kept(w.sums[m], t) * w.V[j * n + m]);
     w.G[i * n + j] = sum;
   });

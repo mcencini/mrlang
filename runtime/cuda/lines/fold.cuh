@@ -96,31 +96,35 @@ struct Held {
  * the first fold's phase there. */
 MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned row, unsigned j, cplx* phase)
 {
-	const unsigned L = f.along;
-	size_t at[2];
+	const bool L = 0 != f.along;
+	size_t outer, inner;	/* no array: asked for by L it would lie in the card's memory */
 
 	if (2 == f.first.axes) {
 
 		const size_t q = L ? (size_t)row * f.P + j : (size_t)j * f.rows + row;
 		const int32_t* to = f.first.to + 2 * (m * (size_t)f.rows * f.P + q);
 
-		at[0] = (size_t)to[0];
-		at[1] = (size_t)to[1];
-		*phase = f.first.phases[at[0] * f.N[1] + at[1]];
+		outer = (size_t)to[0];
+		inner = (size_t)to[1];
+		*phase = f.first.phases[outer * f.N[1] + inner];
 
 	} else {
 
-		at[L] = (size_t)f.first.to[(size_t)m * f.P + j];
-		at[1 - L] = row;
-		*phase = f.first.phases[at[L]];
+		const size_t on = (size_t)f.first.to[(size_t)m * f.P + j];
+		size_t beside = row;
+
+		*phase = f.first.phases[on];
 
 		/* The place along the other axis is the same for the whole line
 		 * (FoldOp: with two axes, a table that only changes one of them). */
 		if (f.second.many > 1)
-			at[1 - L] = (size_t)f.second.to[2 * (b * (size_t)f.rows * f.P + (L ? (size_t)row * f.P : (size_t)row)) + (1 - L)];
+			beside = (size_t)f.second.to[2 * (b * (size_t)f.rows * f.P + (L ? (size_t)row * f.P : (size_t)row)) + (L ? 0 : 1)];
+
+		outer = L ? beside : on;
+		inner = L ? on : beside;
 	}
 
-	return (unsigned)(at[0] * f.N[1] + at[1]);
+	return (unsigned)(outer * f.N[1] + inner);
 }
 
 template <unsigned B, unsigned M, class Map, class Kind>
@@ -153,6 +157,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 
 		const size_t x = x0 + c;
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_UNROLL
@@ -174,6 +179,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 		else
 			h.weight = 1.f;
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * f.P + (L ? (size_t)row * f.P : (size_t)row)) + (1 - L)];
@@ -184,6 +190,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_FOLD_EACH {
@@ -220,15 +227,18 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 			Held<B, M>& h = held[i];
 			cplx sum = czero();
 
+			MRLANG_UNROLL
 			for (unsigned b = 0; b < B; b++)
 				sum = cadd(sum, cmul(h.seen[b], h.turn[b]));
 
 			sum = cscale(sum, h.weight);
 
+			MRLANG_UNROLL
 			for (unsigned b = 0; b < B; b++)
 				h.seen[b] = cmulc(sum, h.turn[b]);
 		}
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_FOLD_EACH {
@@ -267,6 +277,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 		if (x0 + c >= f.nx)
 			continue;
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_UNROLL
