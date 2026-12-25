@@ -1310,6 +1310,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     each(L, once);
     if (rows)
       once(K);
+    const SmallVector<unsigned> used = seen;
     if (model)
       os << "\tconst " << ctype(J) << "* jac; /* of this image, a map after the other */\n"
          << "\tsize_t step, V;\n\tunsigned maps, reals;\n"
@@ -1701,6 +1702,48 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     else
       os << "\treturn pass_inner(r.buf[" << inner << "], lines, " << nx << ", "
          << last << ", outer, Mid{ r }, s);\n}\n\n";
+    // Flat images, of every item, coil and coefficient, one pass in one launch:
+    // what differs from one to the next are pointers, each as far on as from the
+    // first to the second.
+    const bool many = d == 2 && !model && !spread;
+    if (many) {
+      auto pointers = [&](auto each) {
+        for (const char *name : {"src", "dst", "buf[0]", "last.p"})
+          each(std::string(name));
+        for (unsigned arg : used)
+          each("w" + std::to_string(arg));
+      };
+      auto steps = [&](const char *run, const char *k) {
+        pointers([&](const std::string &p) {
+          os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << ");\n";
+        });
+      };
+      os << "#ifdef MRLANG_LINES_MANY\nstruct Many {\n\n"
+         << "\tRun a, b, f, c; /* the first image, and one coefficient, item and coil on */\n"
+         << "\tunsigned count, items;\n\n"
+         << "\tMRLANG_DEVICE Run at(size_t i) const\n\t{\n"
+         << "\t\tconst unsigned whole = (unsigned)i / count, kb = (unsigned)i - whole * count;\n"
+         << "\t\tconst unsigned kc = whole / items, kf = whole - kc * items;\n\t\tRun q = a;\n\n";
+      steps("b", "kb");
+      steps("f", "kf");
+      steps("c", "kc");
+      os << "\t\treturn q;\n\t}\n};\n\n"
+         << "struct Ins {\n\tMany m;\n\tMRLANG_DEVICE In item(size_t i) const { const Run q = m.at(i); return In{ q, q.buf[0] }; }\n};\n\n"
+         << "struct Outs {\n\tMany m;\n\tMRLANG_DEVICE Out item(size_t i) const { const Run q = m.at(i); return Out{ q, q.buf[0] }; }\n};\n\n"
+         << "struct Mids {\n\tMany m;\n\tMRLANG_DEVICE Mid item(size_t i) const { const Run r = m.at(i * m.count); return Mid{ r"
+         << (!rows ? "" : at >= 0 ? ", r.kept" : (inside || pair) ? ", r.entry" : ", (size_t)r.P[0] * r.P[1]")
+         << " }; }\n};\n\n"
+         << "bool ins(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
+         << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", (unsigned)r.n[0], r.P[0] };\n"
+         << "\treturn pass_many(g, r.len[0], Ins{ m }, s, n * m.count, true);\n}\n\n"
+         << "bool outs(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
+         << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", r.P[0], (unsigned)r.n[0] };\n"
+         << "\treturn pass_many(g, r.len[0], Outs{ m }, s, n * m.count, false);\n}\n\n"
+         << "bool mids(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
+         << "\tOuter outer = { { r.len[0], r.len[1] }, 1, " << (centred ? 1 : 0) << ", 0 };\n"
+         << "\treturn pass_" << (rows ? "mixed" : "inner") << "_many((size_t)r.P[0], " << nx
+         << (rows ? ", r.count, r.apart, " : ", ") << last << ", outer, Mids{ m }, s, n);\n}\n#endif\n\n";
+    }
     os << (called ? "#endif\n" : "") << "} // namespace\n\n";
     if (called)
       os << "#ifdef MRLANG_LINES_LTO\nMRLANG_LINES_CALLED(" << name << "_ns::Calls)\n#else\n\n";
@@ -1776,8 +1819,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // Where the weights of one coil and one coefficient start: a weight's
     // axes before the transformed ones are the last of the data's, and one
     // of size one serves every entry.
-    auto point = [&](const Pointwise &p, bool perRow) {
-      os << "\t\t\tr.w" << p.arg << " = (const " << ctype(p) << "*)a" << p.arg
+    auto point = [&](const Pointwise &p, bool perRow, const char *run = "\t\t\tr") {
+      os << run << ".w" << p.arg << " = (const " << ctype(p) << "*)a" << p.arg
          << " + o" << p.arg;
       unsigned before = p.rank > d ? p.rank - d : 0;
       for (unsigned k = 0; k < before; ++k) {
@@ -1835,8 +1878,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\tconst size_t Bs = (size_t)zs * r.P[1] * r.n[2];\n";
     else
       os << "\tconst unsigned zs = r.P[0];\n\tconst size_t Bs = B;\n";
-    os << "\tr.z0 = 0;\n\tr.zs = zs;\n"
-       << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * A * count);\n"
+    os << "\tr.z0 = 0;\n\tr.zs = zs;\n";
+    if (many)
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tconst size_t G = together(A * count, items), C = together(A * count * G, coils);\n"
+         << "\tconst size_t held = A * count * G * C;\n#else\n\tconst size_t held = A * count;\n#endif\n";
+    os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * " << (many ? "held" : "A * count") << ");\n"
        << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
        << "\tcplx* second = " << (d == 3 ? "(B == A) ? first : (cplx*)scratch(1, sizeof(cplx) * Bs * count) /* in place where the second axis keeps its length, as bartorch's pass along y (paired.cu, run_in) */" : "first") << ";\n"
        << (d == 3 ? "#endif\n\n" : "\n")
@@ -1894,6 +1941,42 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // One coil of one item, from the first pass to the last.  A flat image
     // that is not zero-filled is one call of the host's library each way.
     const bool flats = d == 2;
+    if (many) {
+      // Item f0 + f and coil c0 + c of a launch.
+      const char *image = inside ? "(b * items + f0 + f) * V" : "((f0 + f) * count + b) * V";
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tauto image = [&](size_t f0, size_t c0, size_t f, size_t c, size_t b) {\n\n\t\tRun q = r;\n\n"
+         << "\t\tq.src = src + " << image << ";\n\t\tq.dst = dst + " << image << ";\n"
+         << "\t\tq.buf[0] = q.buf[1] = first + ((c * G + f) * count + b) * A;\n"
+         << "\t\tf += f0;\n\t\tc += c0;\n";
+      seen.clear();
+      for (ArrayRef<Pointwise> ps : {ArrayRef<Pointwise>(R), ArrayRef<Pointwise>(M), ArrayRef<Pointwise>(L)})
+        each(ps, [&](const Pointwise &p) {
+          if (!llvm::is_contained(seen, p.arg)) {
+            seen.push_back(p.arg);
+            point(p, true, "\t\tq");
+          }
+        });
+      if (rows)
+        os << "\t\tq.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg << " + o" << K.arg
+           << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string()) << ";\n";
+      if (inside || pair)
+        os << "\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
+      os << "\t\tq.last = last_of(ends, c + 1 == coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
+         << "\tbool well = true;\n\n"
+         << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += G)\n"
+         << "\t\tfor (size_t c0 = 0; well && (c0 < coils); c0 += C) {\n\n"
+         << "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
+         << "\t\t\tauto from = [&](size_t c) {\n\n"
+         << "\t\t\t\treturn Many{ image(f0, c0, 0, c, 0), image(f0, c0, 0, c, 1), image(f0, c0, 1, c, 0), "
+            "image(f0, c0, 0, c + 1, 0), (unsigned)count, (unsigned)g };\n\t\t\t};\n\n"
+         << "\t\t\twell = ins(from(0), s, g * k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
+         << "\t\t\twell = well && mids(from(0), s, g * k);\n\n"
+         << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"
+         << "\t\t\t/* The coils of an image add up in one place, one after the other. */\n"
+         << "\t\t\tfor (size_t c = 0; well && (c < k); c++)\n\t\t\t\twell = outs(from(c), s, g);\n\t\t}\n\n"
+         << "\tif (well && (nullptr != ends))\n\t\tends->done = 1;\n\n\treturn well ? 0 : 4;\n#else\n\n";
+    }
     if (flats)
       os << "\tbool flat = false; /* a thread has the plane to itself */\n\n\t(void)flat;\n\n";
     const char *imageAt =
@@ -2062,7 +2145,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
        << "\t\t\tok = one(r, dst, first, second, f, c);\n\n"
        << (ends ? "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n" : "")
-       << "\treturn ok ? 0 : 4;\n" << (called ? "#endif\n" : "") << "}\n"
+       << "\treturn ok ? 0 : 4;\n" << (many ? "#endif\n" : "") << (called ? "#endif\n" : "") << "}\n"
        << (called ? "#endif\n" : "");
   }
 };
