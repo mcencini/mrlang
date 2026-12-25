@@ -139,6 +139,44 @@ loop inside another became a plain one. That helps matrices along an axis too: a
 128^3 with 4 coils and rank 4, 328 to 241 ms; a packed matrix alone 1.5 to 1.1 ms; a Cartesian
 normal stays as it was.
 
+## Slices excited together
+
+A multiband sample is the sum of the slices' samples, each with a phase that depends on the line:
+`Mix @ FFT @ Coils`, or the slices taken apart by `mr.SliceGrappa`, whose adjoint of `Mix` is the same
+row. `_lattice._Bands` reads the row off the weights. The slices are an axis of the grid along which every
+line has one sample, so the tables and the kernels are those above, with nothing new to compile:
+
+- the readout is transformed once a coil. It was once a coil and slice, although the phase of a slice is
+  the same all along a line;
+- only the lines of the lattice are transformed along the phase encoding, so with an acceleration of 3 a
+  slice has transforms a third as long;
+- in `A.N` the readout's transforms go. A phase that moves a slice by whole places of the short array
+  (a quarter of the field of view at 80 lines) makes slices and lines fold at once. Any other phase, also one
+  that is not even from line to line, is a weight between two folds.
+
+A phase counts as such a move up to 3e-5, the rounding of single precision after some hundred turns. On a card
+only `A.N` may change, where the cost formula says so; it is not timed there yet.
+
+## The rest of the multiband chain
+
+- **Ramp resampling** (`mr.RampResampling`) is a matrix on every line. Where the factor beside it is a mask
+  or the row above, `_lattice._on_lines` reads which lines have a weight, and the others are left at zero.
+- **Homodyne** (`mrlang.tools.homodyne`) keeps its filters between calls, takes the real part without the
+  phase written out, and works on a few slices at a time (`AT_ONCE`).
+
+4 cores, 12 coils, samples on ramps to a real image, median ms / most MiB added, before and after
+(`bench/multiband.py`, `.jsonl`):
+
+| | 4 x 240 x 240, 3 x 4, 7/8 | 5 x 136 x 156, 2 x 5, 7/8 |
+|---|---|---|
+| ramps and unfolding | 13.9 / 7 to 6.2 / 8 | 7.5 / 3 to 4.5 / 3 |
+| homodyne | 4.1 / 11 to 2.9 / 8 | 3.7 / 4 to 2.5 / 6 |
+| all of it | 18.7 / 13 to 9.6 / 17 | 11.5 / 6 to 7.4 / 7 |
+| `A.N` of multiband SENSE | 8.8 / 14 to 1.4 / 3 | 8.2 / 2 to 3.3 / 1 |
+
+What still makes a full array: the resampled lines (coils x lines x readout, 5 MiB), and the image between
+unfolding and homodyne.
+
 ## GRAPPA and exact SENSE
 
 Both are one more product of the same kind, `Coils.H @ FFT.H @ Sampling.H` with other maps, so they

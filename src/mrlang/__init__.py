@@ -42,6 +42,7 @@ from ._distributed import distribute
 from ._echoes import MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
+from ._files import series
 from ._fixed_point import FixedPoint
 from ._grappa import Grappa, SliceGrappa
 from ._joint import JointCoils, LookLocker, SmoothMaps
@@ -92,6 +93,7 @@ from ._wave import Wave, wave_psf
 __all__ = [
     "LinearOperator",
     "Batch",
+    "series",
     "Sampled",
     "DynamicNUFFT",
     "Segmented",

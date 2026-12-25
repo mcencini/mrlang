@@ -21,6 +21,8 @@
 // which costs (columns x samples) and not (columns x rows), but holds nothing
 // between the way there and the way back other than the samples.  The kernel's
 // values and the correction for them (FINUFFT's kernel) are tables of the caller.
+// Without maps and `s`, the unknowns are the images themselves, one after the
+// other in z, seen by known coils.
 
 #pragma once
 
@@ -54,6 +56,7 @@ struct Samples {
   const cx *turns;     // (grid): exp(-2 pi i k / grid)
   int64_t samples, width, rows, columns, grid;
   int32_t there, back; // which halves; the samples are (frames, coils, samples)
+  int32_t tile, threads; // of a card's block: at most how many columns, and threads; 0 is by itself
 };
 
 struct Half { // bfloat16
