@@ -15,6 +15,7 @@ import weakref
 from collections.abc import Sequence
 
 import torch
+import torch.autograd.forward_ad as fwAD
 from torch.autograd.function import once_differentiable
 
 from ._autograd import constant, recorded, tracked
@@ -28,6 +29,7 @@ from ._coils import (
 )
 from ._linop import _DERIVED, FFT, Diagonal, LinearOperator
 from ._nlop import NonlinearOperator
+from ._nufft import NUFFT
 from ._sampled import Sampled
 from ._stream import available
 from ._torchop import TorchOp
@@ -1214,7 +1216,10 @@ class ShotSense:
             phase = phase.expand(self.grid).contiguous()
         if self.coil_frame == "object":
             if self.traj is None:
-                A = self._place() @ self._turned_samples(turn, move)
+                inner = self._turned_samples(turn, move)
+                A = self._place() @ inner
+                if "_make_normal" in inner.__dict__:
+                    A._make_normal = inner._make_normal
             else:
                 A = self._turned_traj(turn, move)
             return A if phase is None else A @ Diagonal(phase, self.ishape)
@@ -1272,7 +1277,9 @@ class ShotSense:
         maps = self.maps
         if isinstance(maps, KernelMaps):
             maps = coils_of(maps, self.grid)
-        return Sense(maps, traj=traj, weights=weights, stack=False)
+        return self._recorded(
+            Sense(maps, traj=traj, weights=weights, stack=False), traj, weights
+        )
 
     def _extent(self) -> torch.Tensor:
         sizes = [n * v for n, v in zip(self.grid, self.voxel_size, strict=True)]
@@ -1295,7 +1302,18 @@ class ShotSense:
         if isinstance(maps, KernelMaps):
             maps = coils_of(maps, self.grid)
         more = {"stack": False} if self._basis is None else {"basis": self._basis}
-        return Sense(maps, self.ishape, traj=traj, weights=weights, **more)
+        return self._recorded(
+            Sense(maps, self.ishape, traj=traj, weights=weights, **more), traj, weights
+        )
+
+    def _recorded(self, A, traj, weights) -> LinearOperator:
+        """``A``, with a normal operator that has its derivative by the positions
+        a coil at a time."""
+        if recorded(traj, weights):
+            same = object.__new__(type(A))  # or it would keep itself
+            same.__dict__.update({k: v for k, v in A.__dict__.items() if k != "_kept"})
+            A._make_normal = lambda: _TurnedNormal(self, same, traj, weights)
+        return A
 
     def joint(
         self, rotations=None, shifts=None, unit=None, hold=None, like=None
@@ -1386,6 +1404,83 @@ class _Columns:
         back = self.image @ torch.view_as_real(x[:size]).reshape(-1)
         out[size:] = back.addmv_(self.poses, step).to(out)
         return out
+
+
+class _TurnedNormal(LinearOperator):
+    """The normal operator of coils that move, with poses to differentiate: in the
+    positions and weights of a NUFFT, ``traj`` and ``weights``."""
+
+    _native = True
+
+    def __init__(self, scan: ShotSense, encoding, traj, weights) -> None:
+        self.maps, self.basis = scan.maps, scan._basis
+        self.ishape = self.oshape = encoding.ishape
+        self._live = traj, weights
+        with torch.no_grad():
+            self.still = encoding._normal()
+        self.written = encoding
+
+    def _reversed(self) -> LinearOperator:
+        return self
+
+    def _normal(self) -> LinearOperator:
+        return self._squared()
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            return self.still(x)
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        if any(fwAD.unpack_dual(v).tangent is not None for v in (x, *self._live)):
+            return self.written.H(self.written(x))
+        return _Turned.apply(x, *self._live, self)
+
+    def _map(self, c: int) -> torch.Tensor:
+        """The map of one coil, made for the occasion where it is a kernel."""
+        maps = self.maps
+        if not isinstance(maps, KernelMaps):
+            return maps[c]
+        kernel, grid = maps.kernels[c : c + 1], maps.shape[1:]
+        return CoilKernels(kernel, grid, maps.oversampling, maps.scale).weights
+
+    def _by_samples(self, x, g) -> tuple[torch.Tensor, torch.Tensor]:
+        """The gradient of ``Re <N x, g>`` by positions and weights: that of the
+        sum over the coils of ``Re <A x, A g>``, a coil at a time."""
+        leaves = [constant(v).requires_grad_() for v in self._live]
+        found = [torch.zeros_like(v) for v in leaves]
+        lead = (1,) if self.basis is None else (1, len(self.basis))
+        shape = *lead, *self.maps.shape[1:]
+        with torch.enable_grad():
+            F = NUFFT(leaves[0], shape, weights=leaves[1], basis=self.basis)
+            for c in range(self.maps.shape[0]):
+                sens = self._map(c)
+                one, other = (F((sens * v).reshape(shape)) for v in (x, g))
+                value = (one.conj() * other).real.sum()
+                for total, part in zip(
+                    found, torch.autograd.grad(value, leaves), strict=True
+                ):
+                    total += part
+        return tuple(found)
+
+
+class _Turned(torch.autograd.Function):
+    """``_TurnedNormal``, keeping its input alone."""
+
+    @staticmethod
+    def forward(ctx, x, traj, weights, op):
+        ctx.op = op
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x)
+        return op._apply_native(x.resolve_conj().contiguous())
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        if g is None:
+            return None, None, None, None
+        x, g = (t.resolve_conj().contiguous() for t in (*ctx.saved_tensors, g))
+        back = ctx.op._apply_native(g) if ctx.needs_input_grad[0] else None
+        return back, *ctx.op._by_samples(x, g), None
 
 
 class _RecordedJacobian(TorchOp):

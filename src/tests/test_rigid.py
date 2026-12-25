@@ -377,6 +377,37 @@ def test_solves_learn_the_poses(solve, device):
         assert rel(one, other) < 1e-4
 
 
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+@pytest.mark.parametrize("more", ["lines", "traj", "basis", "kernels"])
+def test_the_normal_operator_has_the_derivative_of_its_parts(more, coil_frame, device):
+    """Of shots with any positions, a basis over them and maps kept as kernels."""
+    g = torch.Generator().manual_seed(4)
+    traj = torch.rand(SHOTS, 40, 3, generator=g) - 0.5
+    given = {"traj": traj * torch.tensor(SHAPE[::-1])}
+    if more == "basis":
+        given["basis"] = torch.linalg.qr(cplx(SHOTS, 2, seed=8))[0].T
+    elif more == "kernels":
+        given["kernels"] = 4
+    elif more == "lines":
+        given = {"masks": masks()}
+    E = mr.ShotSense(
+        smooth_maps(device), voxel_size=VOXEL, coil_frame=coil_frame, **given
+    )
+    x, g = cplx(*E.ishape, seed=6).to(device), cplx(*E.ishape, seed=7).to(device)
+    got = []
+    for whole in (True, False):
+        turns, shifts = (t.clone().requires_grad_() for t in poses())
+        at, A = x.clone().requires_grad_(), E.posed(turns, shifts)
+        y = A.N(at) if whole else A.H(A(at))
+        got.append((y.detach(), *torch.autograd.grad(y, (at, turns, shifts), g)))
+    for one, other in zip(got[0][:3], got[1][:3], strict=True):
+        assert rel(one, other) < 3e-3  # the accuracy of a NUFFT
+    if coil_frame == "scanner":
+        assert rel(got[0][3], got[1][3]) < 3e-3
+    else:  # a shift is a phase of the samples then, which the normal has not
+        assert float(got[0][3].norm()) < 1e-3 * float(got[0][2].norm())
+
+
 def test_what_does_not_fit_is_refused(device):
     S, M = maps(device), masks()
     with pytest.raises(ValueError, match="more than one shot"):

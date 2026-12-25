@@ -216,6 +216,10 @@ The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M 
 Before, a normal operator with poses to learn went through all lines and kept them for the
 gradient: 8 steps of proximal gradient with 8 coils took 7.1 s and 739 MiB, now 5.5 s and 144.
 
+With coils that move, the poses are in the positions of a NUFFT. There `Re <N x, g>` is the sum
+over the coils of `Re <A x, A g>`, and its gradient is taken a coil at a time: 473 to 202 MiB for
+one normal operator and its gradient by the poses with 8 coils, in 1.9 s for 1.7.
+
 ## Not done
 
 - Poses from navigators.
