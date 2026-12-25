@@ -56,7 +56,7 @@ def schedules(r: dict, m) -> list:
         long,
         storage=2 if narrow else 4,
         has=SCHEDULES[:3] + (("octet",) if rank == 1 else ()) + ("lines",),
-        fast=lambda k: rank == 4
+        fast=lambda k, parts=0: rank == 4
         and narrow
         and len(n) == 3
         and k in (0, 2)

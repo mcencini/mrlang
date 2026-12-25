@@ -788,6 +788,8 @@ def _lines_entries(lib):
 
 #: The lengths its kernels have (tools/build_lines.py ``--fast``).
 FAST_LENGTHS = {192, 256, 384, 512}
+#: And of grids that the image wraps around, a quarter of the frequencies.
+FAST_WRAPPED = {96, 128}
 
 
 def runs_on_card(archs: str, device=None) -> bool:

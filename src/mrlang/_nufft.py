@@ -41,6 +41,7 @@ from ._linop import (
     _Adjoint,
     _product,
     bare,
+    form,
 )
 from ._runtime import nufft_library
 
@@ -1564,15 +1565,15 @@ class NUFFT(LinearOperator):
             if grid is not None:
                 has.append("octet")
 
-        def fast(splits: int) -> bool:
-            return (
-                rank == 4
-                and narrow
-                and len(n) == 3
-                and splits in (0, 2)
-                and _runtime.fast_lines() is not None
-                and {*n[:splits], *long[splits:]} <= _runtime.FAST_LENGTHS
-            )
+        def fast(splits: int, parts: int = 0) -> bool:
+            if not (rank == 4 and narrow and len(n) == 3 and splits < 3):
+                return False
+            first, others = {*n[:splits], *long[splits:]}, _runtime.FAST_LENGTHS
+            if parts:
+                first, others = {2 * n[0] // parts}, _runtime.FAST_WRAPPED
+                if not {*long[1:]} <= _runtime.FAST_LENGTHS:
+                    return False
+            return first <= others and _shipped(device.type, splits, parts)[1]
 
         # The kernels are there for a real function in half precision.
         parts = tuple(
@@ -1582,7 +1583,7 @@ class NUFFT(LinearOperator):
             and len(n) == 3
             and 2 * n[0] % k == 0
             and _runtime.line_length(2 * n[0] // k) == 2 * n[0] // k
-            and _wraps(device)
+            and _shipped(device.type, 1, k)[0]
         )
         return _schedules.found(
             _choices.machine(device),
@@ -2298,20 +2299,28 @@ class _SenseNUFFT(LinearOperator):
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"
 
 
-@functools.lru_cache(maxsize=8)
-def _wraps(device: torch.device) -> bool:
-    """Whether the libraries there have the kernels of a grid that the image
-    wraps around (``_schedules.Schedule.parts``)."""
+@functools.lru_cache(maxsize=16)
+def _shipped(kind: str, splits: int, parts: int) -> tuple[bool, bool]:
+    """Whether the libraries there have the convolution of a subspace in that
+    many units (``_schedules.Schedule``) as a line kernel; and as one with the
+    vendor's transform inside.  A card's libraries are built apart from the
+    sources (tools/build_lines.py)."""
     from . import _runtime
 
-    image, full = (1, 2, 4, 2, 2), (1, 2, 2, 4, 4)
-    R = _Ramp(torch.ones(4, 1, 1, dtype=torch.complex64), image)
-    F = FFT(full, axes=(2, 3, 4), centred=False)
-    K = Mix(torch.ones(3, 2, 4, 4), full, axis=1, storage=torch.bfloat16, packed=True)
-    A = F @ Pad(image, full, corner=True) @ R
-    C = Coils(torch.ones(1, 1, 4, 2, 2, dtype=torch.complex64), image[1:])
-    A = A @ C
-    return all(_runtime.has_kernel(A.H @ K @ A, device))
+    grid = (2, 4, 4) if parts else tuple(2 if a < splits else 4 for a in range(3))
+    small = (4, 2, 2) if parts else (2, 2, 2)
+    image, full = (2, 2, *small), (2, 2, *grid)
+    maps = torch.ones(2, 1, *small, dtype=torch.complex64)
+    A = Pad(image, full, corner=True)
+    for axis in range(splits):
+        ramp = torch.ones(small[axis], *(1,) * (2 - axis), dtype=torch.complex64)
+        A = A @ _Ramp(ramp, image)
+    A = FFT(full, axes=(2, 3, 4), centred=False) @ A @ Coils(maps, image[1:])
+    K = Mix(torch.ones(3, *grid), full, axis=1, storage=torch.bfloat16, packed=True)
+    N, fast = A.H @ K @ A, _runtime.fast_lines()
+    device = torch.device(kind)
+    name = _runtime.symbol(form(N, device=device)[0], True)
+    return all(_runtime.has_kernel(N, device)), hasattr(fast, name)
 
 
 def _line_lengths(spatial, device: torch.device, whole=()) -> tuple[int, ...]:

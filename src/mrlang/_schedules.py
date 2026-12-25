@@ -126,7 +126,7 @@ def found(
     storage: int = 4,
     real: bool = True,
     has=("sets", "grid", "lines"),
-    fast=lambda splits: False,
+    fast=lambda splits, parts=0: False,
     parts: tuple[int, ...] = (),
     slots=lambda unit: (2, 1),
     octet_grid=None,
@@ -135,14 +135,14 @@ def found(
 ) -> list[Schedule]:
     """The schedules in ``has`` with their time and memory on a machine ``m``.
 
-    ``long``: the lengths the axes are zero-filled to.  ``fast(splits)``: whether
-    the kernels with the vendor's transform inside take that form.  ``parts``: the
-    numbers of units more than two that the frequencies along the first axis may be
-    dealt out to, in turn: a unit is a grid shorter than the image there, which the
-    image wraps around, and the passes along the other two axes are still shared by
-    all it holds.  In four units each frequency is gone through once, where four
-    units by the parity of two axes transform twice along the first.  ``slots``: of
-    how many units of a function in host memory the card may hold at a time."""
+    ``long``: the lengths the axes are zero-filled to.  ``fast(splits, parts)``:
+    whether the kernels with the vendor's transform inside take that form.
+    ``parts``: the numbers of units more than two that the frequencies along the
+    first axis may be dealt out to, in turn: a unit is a grid shorter than the
+    image there, which the image wraps around, and the passes along the other two
+    axes are shared by all it holds.  Four units by the parity of two axes
+    transform twice along the first instead.  ``slots``: of how many units of a
+    function in host memory the card may hold at a time."""
     d, v = len(spatial), math.prod(spatial)
     whole = tuple(whole) or (False,) * d
     entries = rank * (rank + 1) // 2
@@ -213,7 +213,7 @@ def found(
         for k in parts:
             shape = (2 * spatial[0] // k, *long[1:])
             unit = storage * entries * math.prod(shape)
-            each = lines(shape, 1, m)
+            each = lines(shape, 1, quick if fast(1, k) else m)
             streamed("lines", each, unit, k, volumes(shape), 1, k)
     return out
 
