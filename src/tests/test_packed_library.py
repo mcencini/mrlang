@@ -58,6 +58,11 @@ def test_an_old_library_with_a_newer_time_is_not_used(folder, monkeypatch):
     monkeypatch.setattr(_runtime, "_KERNEL_DIR", again)
     made = (again / NAME).stat().st_ino
     assert read() == b"other" and (again / NAME).stat().st_ino == made
+    # Its bytes are read once for that, not by every process.
+    _packed._FOUND.clear()
+    hashed, real = [], _packed._hash
+    monkeypatch.setattr(_packed, "_hash", lambda p: hashed.append(p.name) or real(p))
+    assert read() == b"other" and set(hashed) == {f"{NAME}.xz"}
 
 
 def test_a_process_that_has_it_loaded_keeps_it(folder):

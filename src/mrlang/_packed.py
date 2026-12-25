@@ -8,6 +8,7 @@ PyTorch, for the tools too.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import lzma
@@ -72,6 +73,8 @@ def _state(library: pathlib.Path, packed: str) -> str:
         if (now.st_size, now.st_mtime_ns) != (said["size"], said["time"]):
             if now.st_size != said["size"] or _hash(library) != said["library"]:
                 return "unknown"
+            with contextlib.suppress(OSError):  # a copy: not hashed the next time
+                _note(library, said["packed"], said["library"])
         return "fits" if said["packed"] == packed else "old"
     except (OSError, ValueError, KeyError, TypeError):
         return "unknown"
