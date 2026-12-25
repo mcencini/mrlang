@@ -43,6 +43,13 @@ __global__ void k_gather_product(Product f, Problem p, const cx *in, cx *out) {
       gather(f, p, in, out, t, v, One{}, [](cx *to, cx a) { add(*to, a); });
 }
 
+// A thread per voxel and one coil, whose images take turns in its registers.
+template <class W, int M> __global__ void k_together(Product f, Problem p, const cx *in, cx *out) {
+  for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < p.voxels;
+       v += int64_t(gridDim.x) * blockDim.x)
+    p.gather & GATHER ? gather_together<W, M>(f, p, in, out, v) : images_together<W, M>(f, p, in, out, v);
+}
+
 /// What a kernel is given of the derivative, by value: the host's `w` of a
 /// Product is a pointer that a card cannot follow.
 template <class W> constexpr bool PRODUCTS = false;
@@ -51,7 +58,22 @@ static Product product(const Problem &p) {
   return p.real == PRODUCT ? *static_cast<const Product *>(p.w) : Product{};
 }
 
+template <class W, int M> static bool together(const Problem &p, const cx *in, cx *out, cudaStream_t stream) {
+  if (p.coils != 1 || p.maps != M)
+    return false;
+  if constexpr (PRODUCTS<W>)
+    if (!Voxel<W, M>::serves(*static_cast<const Product *>(p.w)))
+      return false;
+  const int threads = 256;
+  const int64_t want = (p.voxels + threads - 1) / threads;
+  const unsigned blocks = unsigned(want < 65535 * 16 ? want : 65535 * 16);
+  k_together<W, M><<<blocks, threads, 0, stream>>>(product(p), p, in, out);
+  return true;
+}
+
 template <class W> static void run(const Problem &p, const cx *in, cx *out, cudaStream_t stream) {
+  if (together<W, 3>(p, in, out, stream) || together<W, 4>(p, in, out, stream))
+    return;
   const int threads = 256;
   const int64_t count = p.gather & GATHER ? p.voxels : p.frames * p.voxels;
   const int64_t want = (count + threads - 1) / threads;
@@ -334,3 +356,6 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_dec
 
 /// And that `APART` is.
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_apart() { return 1; }
+
+/// And that `AMPLITUDE` is, for several images of one coil.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_together() { return 1; }

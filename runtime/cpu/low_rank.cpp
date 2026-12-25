@@ -46,16 +46,16 @@ struct Group {
   Group(const Problem &p, Z *A)
       : p(p), k(p.k), n((k + 1) & ~1), l(p.by_joint ? p.voxels : p.joint), near_(k), far_(l),
         edge(LANES * (k + l)), middle(p.voxels), mine_(p.extended ? LANES * p.voxels : 0), A(A) {
-    offsets(nullptr, near_.data(), far_.data());
+    offsets(Corner{}, near_.data(), far_.data());
     for (int v = 0; v < p.voxels; ++v)
-      middle[v] = inside(p, nullptr, v);
+      middle[v] = inside(p, Corner{}, v);
   }
 
-  void offsets(const int64_t *start, int64_t *rows, int64_t *columns) const {
+  void offsets(const Corner &c, int64_t *rows, int64_t *columns) const {
     for (int i = 0; i < k; ++i)
-      rows[i] = near(p, start, i);
+      rows[i] = near(p, c, i);
     for (int64_t v = 0; v < l; ++v)
-      columns[v] = far(p, start, v);
+      columns[v] = far(p, c, v);
   }
 
   Z *along() const { return A + k * COLUMNS; }
@@ -65,21 +65,20 @@ struct Group {
     all = p.whole;
     over = false;
     for (int w = 0; w < lanes; ++w) {
-      int64_t start[MAX_AXES], at;
-      const bool around = corner(p, from + w, at, start);
-      base[w] = p.data + at;
+      const Corner c = corner(p, from + w);
+      base[w] = p.data + c.at;
       rows[w] = near_.data();
       columns[w] = far_.data();
       mine[w] = middle.data();
-      if (around) {
+      if (c.around) {
         int64_t *own = edge.data() + w * (k + l);
-        offsets(start, own, own + k);
+        offsets(c, own, own + k);
         rows[w] = own;
         columns[w] = own + k;
         if (p.extended) {
           char *to = mine_.data() + w * p.voxels;
           for (int v = 0; v < p.voxels; ++v)
-            to[v] = inside(p, start, v);
+            to[v] = inside(p, c, v);
           mine[w] = to;
           over = true;
           all = false;

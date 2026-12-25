@@ -12,8 +12,10 @@ prints its time and the peak memory beyond what it started with::
     python bench_volume_t1.py FOLDER steps [cpu|cuda] [8G]
     python bench_volume_t1.py FOLDER compare
 
-The steps are solved with ``mr.Voxelwise``; ``SOLVER=fista`` leaves it out.  64^3
-on two threads: 145 s and 213 MiB with it, 342 s and 186 MiB without.
+``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``LAST=40`` the last one by so
+many of ``fista``'s iterations.  192^3 on an A40, and the medians of T1 for 0.4, 0.9
+and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %; ``voxelwise`` in 4 steps
+108 s, 3473 MiB, +5.7, +0.9, -5.8 %, in 6 (``6x60``) 144 s, +2.0, +0.9, -3.7 %.
 """
 
 import math
@@ -145,8 +147,8 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
         x0 = start(y, traj, G, data / psf)
         F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
         how = {"prior": prior, "ridge": ridge} | SETTINGS | short
-        if os.environ.get("SOLVER") != "fista":
-            how["precond"] = mr.Voxelwise()
+        if os.environ.get("SOLVER") == "voxelwise":
+            how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
         x = mr.irgnm(F, y.mul_(data), x0, **how)
     if spatial[0] <= 48:  # holds the images of all coils
         print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")

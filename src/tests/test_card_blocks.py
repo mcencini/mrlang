@@ -235,6 +235,22 @@ def test_what_changes_beside_the_blocks_does_not_choose(solve):
         assert made[-1] == made[0]
 
 
+def test_a_lucky_time_does_not_replace_the_rule(solve):
+    """One comparison of many goes to blocks that are no faster."""
+    lucky = {}
+
+    def us(threads, lines, n):
+        rule = lucky.setdefault("rule", (threads, lines))
+        if (threads, lines) != rule and "once" not in lucky:
+            lucky["once"] = threads, lines
+            return 90.0
+        return 100.0
+
+    made = solve(us)
+    assert made[-1] == made[0]
+    assert made.count(lucky["once"]) > 4  # the best for a while
+
+
 def test_launches_too_short_to_time_keep_the_rule(solve):
     made = solve(lambda threads, *_: 5.0 if threads < 200 else 2.0)
     assert made[-1] == made[0] and len(set(made[12:])) == 1

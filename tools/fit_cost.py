@@ -34,6 +34,7 @@ import statistics
 import cost_cases
 import numpy as np
 from mrlang import _choices, _counts, _host, _runtime, _schedules
+from mrlang._call import extension
 from scipy.optimize import least_squares
 
 MACHINES = pathlib.Path(__file__).parents[1] / "runtime/common/machines.h"
@@ -45,14 +46,16 @@ SCHEDULES = ("sets", "grid", "units")
 #: On record, and no choice of the formula: cuFFTDx has a transform rate of its own,
 #: and bartorch's pair and octet kernels went on 2026-12-25.
 GONE = ("lines-dx", "pairs", "octet", "default")
+#: The ways that are predicted.  Matrices, short transforms and whole solves are on
+#: record in the same file, with names of their own.
+TOLD = (*SCHEDULES, "plain", "plain-each", "lines", "callbacks")
 
 
 def schedules(r: dict, m) -> list:
     """The schedules of a record's operator, as ``NUFFT._schedules`` lists them."""
     n, rank = tuple(r["shape"]), r.get("rank", 1)
     long = tuple(_runtime.line_length(2 * k - 1) for k in n)
-    entries = rank * (rank + 1) // 2
-    narrow = rank > 1 and 4 * entries * math.prod(long) > 16 << 20
+    narrow = extension().narrow(math.prod(long), rank)  # NUFFT._narrow
     return _schedules.found(
         m,
         r["coils"],
@@ -300,7 +303,7 @@ def fitted(rows: list, raw) -> dict:
     def off(p):
         m = scaled(raw, dict(zip(NAMES, np.exp(p), strict=True)))
         predicted = np.array([told(r, m) for r in rows])
-        # A weak pull towards 1: a number no timing speaks about stays there.
+        # A weak pull towards 1, for numbers that few timings speak about.
         return np.concatenate([np.log(predicted / took), 0.1 * p])
 
     best = None
@@ -309,7 +312,14 @@ def fitted(rows: list, raw) -> dict:
         got = least_squares(off, start, loss="soft_l1", f_scale=0.1)
         if best is None or got.cost < best.cost:
             best = got
-    return dict(zip(NAMES, (float(v) for v in np.exp(best.x)), strict=True))
+    found = dict(zip(NAMES, (float(v) for v in np.exp(best.x)), strict=True))
+    # A number no timing speaks about, such as that of the folds, stays as it is.
+    said = [told(r, scaled(raw, found)) for r in rows]
+    for name in NAMES:
+        other = scaled(raw, {**found, name: 2 * found[name]})
+        if said == [told(r, other) for r in rows]:
+            found[name] = _choices.REACHED["cuda"][name]
+    return found
 
 
 def scaled(raw, reached: dict):
@@ -384,6 +394,7 @@ def main() -> None:
     rows = [r for file in files for r in cost_cases.records(file)]
     rows = [r for r in rows if "failed" not in r]
     rows = [r for r in rows if r.get("variant") not in GONE]
+    rows = [r for r in rows if "threads" in r or r.get("variant") in TOLD]
     turns = [r for r in rows if "threads" in r]
     if turns and args.only != "cards":
         processors(turns, args.rows, args.held, args.write)

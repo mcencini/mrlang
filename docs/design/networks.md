@@ -369,9 +369,9 @@ every array until Python looks for one (`test_a_gradient_of_wcrr_leaves_nothing_
 Planes of all four orientations waited side by side, 2.9 GB in the weights' gradient there
 (98a9dd54).  Now one orientation goes through the volume after another.  Counted on the
 CPU, with as many planes together as a card takes: 2270 to 750 MiB with planes of 432x496,
-1343 to 321 with 192x192, in about the same time.  On the A40 (b411d580): 19.5 s and
-3562 MiB in all, before 19.6 s and 5182; 256^3 with 8 GB 36.7 s and 6312 MiB, before 36.3
-and 6808.
+1343 to 321 with 192x192, in about the same time.  On the A40 (e304bf58,
+two runs alike): 19.6 s and 3754 MiB in all, before 19.6 s and 5182.  256^3 with 8 GB is
+as before, 37.1 s and 6808 MiB, in six of seven runs; one had an image less, unexplained.
 
 On a card more planes a pass have less to do at their ends. A40, 256^3, 6985dee, before
 the change above, ms / MiB beside what was there:
@@ -777,7 +777,10 @@ iterations, one run each; the share of the time, by the kernels PyTorch's profil
 8 GB cost no time that can be told from one run to the next. Two things came out of it:
 (At 98a9dd54, one run each, a step in s and the process's peak in MiB: UNet, 32x432x496,
 5.7 / 3148; UNet, 256^3 with 8 GB, 11.7 / 6096; DRUNet, 32x432x496, 38.8 / 4340; deep
-equilibrium, 256^3 with 8 GB and nothing timed before, 13.0 / 5986.)
+equilibrium, 256^3 with 8 GB and nothing timed before, 13.0 / 5986.  At e304bf58, after
+enough steps for the denoiser to have settled: UNet, 32x432x496, 5.0 / 3328 to 3538; with
+8 GB, 256^3, 11.6 / 5602, radial 33.5 / 7128, deep equilibrium 13.0 / 6560, DRUNet
+80.7 / 6946; radial on the whole card 26.2 / 9684.)
 
 - **DRUNet changed the order of the axes back and forth**, 8.9 of 44 s (`nchwToNhwc` and
   back, inside cuDNN). Its first layer joins the image and a map of the noise level,

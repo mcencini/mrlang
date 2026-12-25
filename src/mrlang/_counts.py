@@ -28,6 +28,7 @@ class Pass(NamedTuple):
     apart: bool = False  # its lines do not lie along the innermost axis at all
     points: float = 0.0  # products between the transforms: maps, function, matrix
     folds: float = 0.0  # points a fold's kernel takes the time of at the least
+    meanwhile: bool = False  # read and written while the transforms are at work
 
 
 def _inner(f):
@@ -122,18 +123,20 @@ def way(op, name: str) -> int:
 
 def plain(op) -> list[Pass]:
     """The passes of the plain kernel, each one call for all there is."""
-    return [Pass(*p) for p in counted(op).passes(0)]
+    return [Pass(*p) for p in counted(op).passes(0, 0)]
 
 
-def lines(op) -> list[Pass]:
-    """The passes of the generated line kernel, a volume at a time."""
-    return [Pass(*p) for p in counted(op).passes(1)]
+def lines(op, processors: int = 0) -> list[Pass]:
+    """The passes of the generated line kernel, a volume at a time.  On a card with so
+    many ``processors`` flat images may stay in its cache: one pass then
+    (runtime/cuda/lines/planes.h)."""
+    return [Pass(*p) for p in counted(op).passes(1, processors)]
 
 
 def callbacks(op) -> list[Pass]:
     """The passes of the library's transform with everything else inside it
     (runtime/cuda/lines/callbacks.cuh)."""
-    return [Pass(*p) for p in counted(op).passes(way(op, "callbacks"))]
+    return [Pass(*p) for p in counted(op).passes(way(op, "callbacks"), 0)]
 
 
 def callback_volumes(op) -> int:

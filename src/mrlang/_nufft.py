@@ -384,7 +384,9 @@ class _Crossing:
         cuda = device.type == "cuda"
         two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
         solve = _stream.alone(device) if two else None
-        count = _opened(host, device, st, solve is not None) if two else 1
+        # Settled once: how much is free is a question to the driver, on every pass.
+        ask = two and ("slots" not in st or st.get("lent"))
+        count = _opened(host, device, st, solve is not None) if ask else 1
         if "slots" not in st or (st.get("lent") and len(st["slots"]) < count):
             # Another beside the one there is: the kernels that read that one keep it.
             slots = st.get("slots", [])
@@ -1991,13 +1993,15 @@ class NUFFT(LinearOperator):
         """Free the plan cuFINUFFT keeps on the card (it is remade on the next use)."""
         self._points.release()
 
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+    _into = True  # writes where it is told to, but for a basis
+
+    def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
         if x.device != self.traj.device:
             raise ValueError(
                 f"the input is on {x.device} but the trajectory of {self!r} is on {self.traj.device}"  # noqa: E501
             )
         self._take_turn()
-        return self._transform(x) if self.basis is None else self._expand(x)
+        return self._transform(x, into) if self.basis is None else self._expand(x)
 
     #: The transforms of the items of one encoding (frames of a series, each
     #: with its trajectory), when they take turns on the card: see _take_turn.
@@ -2096,10 +2100,14 @@ class NUFFT(LinearOperator):
                 out = y if out is None else out.add_(y)
         return out
 
-    def _transform(self, x: torch.Tensor) -> torch.Tensor:
+    def _transform(self, x: torch.Tensor, into=None) -> torch.Tensor:
         batch = math.prod(self.batch)
         shape = (*self.batch, *(self.spatial if self.adjoint else self.samples))
-        out = torch.empty(shape, dtype=torch.complex64, device=x.device)
+        fits = into is not None and into.device == x.device and into.is_contiguous()
+        if fits and into.dtype == torch.complex64:
+            out = into.view(shape)
+        else:
+            out = torch.empty(shape, dtype=torch.complex64, device=x.device)
         if self._points.kind == "cuda":
             x = x.contiguous()
             self._points.transform(

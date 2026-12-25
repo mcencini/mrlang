@@ -445,6 +445,19 @@ def test_nufft_forward_and_adjoint_match_the_direct_sum(device, spatial):
         assert "[cuFINUFFT]" in A.plan(device)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_nufft_writes_where_it_is_told_to(device):
+    from mrlang._apply import _run
+
+    k = 20 * (torch.rand(300, 2, generator=torch.manual_seed(0)) - 0.5)
+    A = mr.NUFFT(k.to(device), (2, 20, 24), toeplitz=False)
+    x = torch.randn(2, 20, 24, dtype=torch.complex64, device=device)
+    for op, given in ((A, x), (A.H, A(x)), (A.N, x)):
+        out = torch.empty(op.oshape, dtype=torch.complex64, device=device)
+        assert _run(op, given, out=out).data_ptr() == out.data_ptr()
+        assert torch.allclose(out, op(given), rtol=1e-4, atol=1e-5)
+
+
 def test_nufft_adjoint_passes_the_dot_test_and_gives_gradients():
     g = torch.Generator().manual_seed(6)
     spatial = (14, 16)
