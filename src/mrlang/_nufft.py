@@ -260,8 +260,8 @@ def _folds(nufft, lengths, whole=None) -> int:
     """The number of axes (the first of ``lengths``) whose two parities are
     gridded apart when a Toeplitz function is made: the fewest for which
     the plan's fine grid, twice the grid per axis at the function's
-    stays within a sixteenth of the memory budget, and all of them
-    where the samples are no more than the voxels.  A fold doubles the
+    stays within a sixteenth of the memory budget, and more
+    where the samples are few enough.  A fold doubles the
     griddings, which is what the time goes into where samples are many
     (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three
     folds), so none is taken that memory does not ask for.  ``FOLDS``
@@ -276,15 +276,18 @@ def _folds(nufft, lengths, whole=None) -> int:
     fine = 8 * math.prod(int(up * n) for n in lengths)
     for n, w in zip(nufft.spatial, whole or (), strict=False):
         fine *= 2 * n if w else 1
-    # With no more samples than voxels the griddings are the smaller part
-    # and folding is free: A40, 192^3, rank 4, 0.2 samples a voxel: 1.87 s
-    # and a peak of 3464 MiB unfolded, 2.01 s and 1285 MiB with three
-    # folds.  bartorch always makes its sets at the image's size.
+    # With few samples the griddings are the smaller part and folding is
+    # next to free: A40, 192^3, rank 4, 0.2 samples a voxel: 1.87 s and a peak
+    # of 3464 MiB unfolded, 2.01 s and 1285 MiB with three folds.  bartorch
+    # always makes its sets at the image's size.  CPU, 128^3, rank 4, one
+    # sample a voxel: 2.6, 3.0 and 4.6 s, 1338, 1113 and 1071 MiB with 0, 1 and
+    # 3 folds; with 0.3, 2.2 to 2.3 s for any.
     samples = nufft.traj.numel() // nufft.traj.shape[-1]
-    if samples <= math.prod(nufft.spatial):
-        return len(lengths)
+    free = 2.5 * math.prod(nufft.spatial)
     folds = 0
-    while folds < len(lengths) and fine > budget // 16:
+    while folds < len(lengths) and (
+        fine > budget // 16 or samples * 2 ** (folds + 1) <= free
+    ):
         fine //= 2
         folds += 1
     return folds
