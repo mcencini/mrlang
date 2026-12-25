@@ -250,8 +250,9 @@ def gap(seed):
         rho = rhos if how["falling"] else rho
     exact = {"cg_iters": 60, "cg_tol": 1e-7, "alpha": how["alpha"]}
     with around(at, b):
-        # Some take their arrays in double precision, as a user may give them.
-        A = made(at, in_single(a) if seed % 4 else a)
+        # Some take their arrays in double precision, whose kernels are not shipped.
+        double = seed % 4 == 0 and os.environ.get("MRLANG_JIT") == "1"
+        A = made(at, a if double else in_single(a))
         given = b.to(torch.complex64).requires_grad_(network)
         if network:
             if fast:
