@@ -1527,7 +1527,8 @@ class JointPoses(NonlinearOperator):
 
     ``hold``: whether the normal of the derivative keeps six volumes for every
     shot but the first, which saves half of the passes that move the image.  By
-    default where that makes the solves shorter and the volumes fit an eighth of the memory free, or of the
+    moved = [any(map(any, passes)) for passes in lines._passes]
+    s = max(range(1, len(moved)), key=moved.__getitem__)
     budget.  The result is the same.
     """
 
