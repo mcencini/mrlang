@@ -793,14 +793,22 @@ class Pad(LinearOperator):
         # corner: the input stays at the start of every axis and the zeros
         # follow it (the zero-fill of a convolution on a longer grid).
         self.corner = bool(corner)
-        if len(self.ishape) != len(self.oshape) or any(
+        # wrap: an axis of the output is shorter, and the input's places a
+        # length of it apart are added up there; ``.H`` repeats.
+        self.wrap = self.corner and any(
             o < i for i, o in zip(self.ishape, self.oshape, strict=False)
+        )
+        if len(self.ishape) != len(self.oshape) or any(
+            o < i and not self.corner or o < 1 <= i
+            for i, o in zip(self.ishape, self.oshape, strict=False)
         ):
             raise ValueError(f"cannot pad {self.ishape} to {self.oshape}")
 
     def _emit(self, e: Emitter) -> str:
         names = [e.size(n) for n in (*self.ishape, *self.oshape)]
         attrs = " {corner}" if self.corner else ""
+        if self.wrap:
+            attrs = " {corner, wrap}"
         return e.emit(f"mri.pad {', '.join(names)}{attrs} : {self.type}")
 
     def _name(self) -> str:

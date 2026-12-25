@@ -81,7 +81,7 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     thread took 1.23 s and 1474 MiB)."""
     units = []
     for unit in emitted(work):
-        corner = "{corner}" in unit.with_suffix(".mlir").read_text()
+        corner = "{corner" in unit.with_suffix(".mlir").read_text()
         text = unit.read_text()
         if corner or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)

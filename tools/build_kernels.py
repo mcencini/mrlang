@@ -660,6 +660,35 @@ def catalog() -> list[mr.LinearOperator]:
                 mr.Coils(c(2, 2, *small), (2, *small)),
             ):
                 ops.append(C.H @ core @ C)
+    # A unit that is less than half of the grid along the first axis, for cards
+    # with little memory: the image under a ramp wraps around a grid shorter
+    # than itself there (NUFFT._units, `parts`).
+    small, big = (4, 2, 2), (2, 4, 4)
+
+    def folded(shape, middle):
+        full = middle.ishape
+        R = _Ramp(c(4, 1, 1), shape)
+        Z = Pad(shape, full, corner=True)
+        axes = tuple(range(len(full) - 3, len(full)))
+        F = mr.FFT(full, axes=axes, centred=False)
+        return R.H @ Z.H @ F.H @ middle @ F @ Z @ R
+
+    half = torch.bfloat16
+    ops.append(folded(small, mr.Diagonal(r(*big), big, storage=half)))
+    K = mr.Diagonal(r(*big), (2, *big), storage=half)
+    for storage in (None, half):
+        C = mr.Coils(c(2, *small), small, storage=storage)
+        ops.append(C.H @ folded((2, *small), K) @ C)
+    T = r(3, *big)
+    K = mr.Mix(T, (2, *big), axis=0, storage=half, packed=True)
+    ops.append(folded((2, *small), K))
+    K = mr.Mix(T, (2, 2, *big), axis=1, storage=half, packed=True)
+    for C in (
+        mr.Coils(c(2, 1, *small), (2, *small)),
+        mr.Coils(c(2, 1, *small), (2, *small), storage=half),
+        mr.Coils(c(2, 2, *small), (2, *small)),
+    ):
+        ops.append(C.H @ folded((2, 2, *small), K) @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
     # kernel's transform, the inverse FFT; and the normal operator.
     for ndim in (1, 2, 3):

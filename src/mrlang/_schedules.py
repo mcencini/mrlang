@@ -46,10 +46,13 @@ class Schedule:
     held: int  # bytes on the card for one coil
     splits: int = 0  # axes taken by parity: 2^splits units
     slots: int = 0  # units on the card at a time; 0: the whole function is
+    parts: int = 0  # of the first axis instead, more than two: as many units
 
     @property
     def label(self) -> str:
         name = f"{self.name}/{2**self.splits}" if self.splits else self.name
+        if self.parts:
+            name = f"{self.name}/z{self.parts}"
         return f"{name}, one slot" if self.slots == 1 else name
 
 
@@ -124,6 +127,7 @@ def found(
     real: bool = True,
     has=("sets", "grid", "lines"),
     fast=lambda splits: False,
+    parts: tuple[int, ...] = (),
     slots=lambda unit: (2, 1),
     octet_grid=None,
     on_host_from: int = 16 << 20,
@@ -132,7 +136,12 @@ def found(
     """The schedules in ``has`` with their time and memory on a machine ``m``.
 
     ``long``: the lengths the axes are zero-filled to.  ``fast(splits)``: whether
-    the kernels with the vendor's transform inside take that form.  ``slots``: of
+    the kernels with the vendor's transform inside take that form.  ``parts``: the
+    numbers of units more than two that the frequencies along the first axis may be
+    dealt out to, in turn: a unit is a grid shorter than the image there, which the
+    image wraps around, and the passes along the other two axes are still shared by
+    all it holds.  In four units each frequency is gone through once, where four
+    units by the parity of two axes transform twice along the first.  ``slots``: of
     how many units of a function in host memory the card may hold at a time."""
     d, v = len(spatial), math.prod(spatial)
     whole = tuple(whole) or (False,) * d
@@ -148,10 +157,10 @@ def found(
         of = one, rank, spatial, shape, splits, storage
         return coils // one * _seconds("lines", machine, *of)
 
-    def streamed(name, each, unit, units, beside, splits=0):
+    def streamed(name, each, unit, units, beside, splits=0, parts=0):
         for n in slots(unit):
             took = crossed(each, unit, units, n, m)
-            out.append(Schedule(name, took, n * unit + beside, splits, n))
+            out.append(Schedule(name, took, n * unit + beside, splits, n, parts))
 
     def volumes(shape):
         return rank * _cost.between(spatial, shape)
@@ -201,6 +210,11 @@ def found(
                 streamed("lines", each, unit, 2**splits, volumes(shape), splits)
             else:
                 out.append(Schedule("lines", each, unit + volumes(shape)))
+        for k in parts:
+            shape = (2 * spatial[0] // k, *long[1:])
+            unit = storage * entries * math.prod(shape)
+            each = lines(shape, 1, m)
+            streamed("lines", each, unit, k, volumes(shape), 1, k)
     return out
 
 

@@ -670,7 +670,7 @@ def kernel(
     if len(ways) < 2:
         return fused or fn
     # A zero-filled convolution has its lengths chosen for the line kernel.
-    if "{corner}" in text or better is None:
+    if "{corner" in text or better is None:
         return fused or fn
     asked = os.environ.get("MRLANG_LINES", "")
     asked = {"0": "plain", "1": "lines"}.get(asked, asked)

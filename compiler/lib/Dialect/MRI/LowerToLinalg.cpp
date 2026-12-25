@@ -16,6 +16,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -913,11 +914,102 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), small);
 }
 
+/// The entry of `value` at `at`.  Where `value` is made by a pointwise pass,
+/// that pass is written out here for the one entry, and so are the ones before
+/// it: linalg fuses producers that are read in place, and these are not.
+Value entryOf(OpBuilder &b, Location loc, Value value, ArrayRef<Value> at) {
+  auto pass = value.getDefiningOp<linalg::GenericOp>();
+  if (!pass || pass.getNumResults() != 1 ||
+      pass.getNumParallelLoops() != pass.getNumLoops() ||
+      !pass.getMatchingIndexingMap(pass.getDpsInitOperand(0)).isIdentity() ||
+      pass.payloadUsesValueFromOperand(pass.getDpsInitOperand(0)))
+    return b.create<tensor::ExtractOp>(loc, value, at);
+  IRMapping seen;
+  Block &body = pass.getRegion().front();
+  for (OpOperand *input : pass.getDpsInputOperands()) {
+    BlockArgument arg = body.getArgument(input->getOperandNumber());
+    if (arg.use_empty())
+      continue;
+    if (!isa<RankedTensorType>(input->get().getType())) {
+      seen.map(arg, input->get());
+      continue;
+    }
+    SmallVector<Value> where;
+    for (AffineExpr e : pass.getMatchingIndexingMap(input).getResults()) {
+      if (auto d = dyn_cast<AffineDimExpr>(e))
+        where.push_back(at[d.getPosition()]);
+      else
+        where.push_back(b.create<arith::ConstantIndexOp>(
+            loc, cast<AffineConstantExpr>(e).getValue()));
+    }
+    seen.map(arg, entryOf(b, loc, input->get(), where));
+  }
+  for (Operation &op : body.without_terminator()) {
+    if (auto index = dyn_cast<linalg::IndexOp>(op))
+      seen.map(index.getResult(), at[index.getDim()]);
+    else
+      b.clone(op, seen);
+  }
+  return seen.lookupOrDefault(body.getTerminator()->getOperand(0));
+}
+
+/// mri.pad with `wrap`.  Forward: an output adds up the input's places that
+/// are a whole number of its own lengths apart, none beyond the input's end;
+/// adjoint: every place reads the one it fell on.
+Data emitWrap(OpBuilder &b, Location loc, PadOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  RankedTensorType target =
+      adjoint ? op.getType().getDomain() : op.getType().getCodomain();
+  Type elem = target.getElementType();
+  const unsigned rank = target.getRank();
+  SmallVector<OpFoldResult> small, large;
+  for (unsigned d = 0; d < rank; ++d) {
+    small.push_back(getAsOpFoldResult(op.getSizes()[d]));
+    large.push_back(getAsOpFoldResult(op.getSizes()[rank + d]));
+  }
+  refine(b, small, op.getType().getDomain());
+  refine(b, large, op.getType().getCodomain());
+  SmallVector<Value> n, N;
+  for (unsigned d = 0; d < rank; ++d) {
+    n.push_back(getValueOrCreateConstantIndexOp(b, loc, small[d]));
+    N.push_back(getValueOrCreateConstantIndexOp(b, loc, large[d]));
+  }
+  SmallVector<OpFoldResult> sizes = adjoint ? small : large;
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  Value source = x.value;
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(rank)}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        SmallVector<Value> at;
+        for (unsigned d = 0; d < rank; ++d)
+          at.push_back(nb.create<linalg::IndexOp>(l, d));
+        if (adjoint) {
+          for (unsigned d = 0; d < rank; ++d)
+            at[d] = nb.create<arith::RemUIOp>(l, at[d], N[d]);
+          nb.create<linalg::YieldOp>(l, entryOf(nb, l, source, at));
+          return;
+        }
+        auto add = [&](OpBuilder &ib, Location il, ValueRange places, ValueRange sum) {
+          SmallVector<Value> from(places.begin(), places.end());
+          Value term = entryOf(ib, il, source, from);
+          return scf::ValueVector{emitSum(ib, il, sum[0], term, elem)};
+        };
+        auto nest = scf::buildLoopNest(nb, l, at, n, N,
+                                       ValueRange{emitZero(nb, l, elem)}, add);
+        nb.create<linalg::YieldOp>(l, nest.results[0]);
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
 /// mri.pad.  Forward: the input is inserted in the middle of a zero tensor;
 /// adjoint: the middle is sliced out.  Bufferization turns both into views,
 /// so the pass before a pad writes straight into the padded buffer and the
 /// pass after a crop reads straight from the larger one.
 Data emitPad(OpBuilder &b, Location loc, PadOp op, Data x, bool adjoint) {
+  if (op.getWrap())
+    return emitWrap(b, loc, op, x, adjoint);
   auto type = cast<RankedTensorType>(x.value.getType());
   Type elem = type.getElementType();
   unsigned rank = type.getRank();
@@ -959,45 +1051,6 @@ Data emitPad(OpBuilder &b, Location loc, PadOp op, Data x, bool adjoint) {
   // that bufferization can see the producer writes exactly this window).
   Value padded = b.create<tensor::InsertSliceOp>(loc, x.value, zeros, offsets, x.sizes, strides);
   return Data(padded, large);
-}
-
-/// The entry of `value` at `at`.  Where `value` is made by a pointwise pass,
-/// that pass is written out here for the one entry, and so are the ones before
-/// it: linalg fuses producers that are read in place, and these are not.
-Value entryOf(OpBuilder &b, Location loc, Value value, ArrayRef<Value> at) {
-  auto pass = value.getDefiningOp<linalg::GenericOp>();
-  if (!pass || pass.getNumResults() != 1 ||
-      pass.getNumParallelLoops() != pass.getNumLoops() ||
-      !pass.getMatchingIndexingMap(pass.getDpsInitOperand(0)).isIdentity() ||
-      pass.payloadUsesValueFromOperand(pass.getDpsInitOperand(0)))
-    return b.create<tensor::ExtractOp>(loc, value, at);
-  IRMapping seen;
-  Block &body = pass.getRegion().front();
-  for (OpOperand *input : pass.getDpsInputOperands()) {
-    BlockArgument arg = body.getArgument(input->getOperandNumber());
-    if (arg.use_empty())
-      continue;
-    if (!isa<RankedTensorType>(input->get().getType())) {
-      seen.map(arg, input->get());
-      continue;
-    }
-    SmallVector<Value> where;
-    for (AffineExpr e : pass.getMatchingIndexingMap(input).getResults()) {
-      if (auto d = dyn_cast<AffineDimExpr>(e))
-        where.push_back(at[d.getPosition()]);
-      else
-        where.push_back(b.create<arith::ConstantIndexOp>(
-            loc, cast<AffineConstantExpr>(e).getValue()));
-    }
-    seen.map(arg, entryOf(b, loc, input->get(), where));
-  }
-  for (Operation &op : body.without_terminator()) {
-    if (auto index = dyn_cast<linalg::IndexOp>(op))
-      seen.map(index.getResult(), at[index.getDim()]);
-    else
-      b.clone(op, seen);
-  }
-  return seen.lookupOrDefault(body.getTerminator()->getOperand(0));
 }
 
 /// mri.fold.  Both directions fetch what they read through a table, the

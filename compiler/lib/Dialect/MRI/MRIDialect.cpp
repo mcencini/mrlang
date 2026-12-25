@@ -125,6 +125,8 @@ LogicalResult PadOp::verify() {
     return emitOpError("needs the ")
            << domain.getRank() << " domain sizes followed by the "
            << domain.getRank() << " codomain sizes";
+  if (getWrap() && !getCorner())
+    return emitOpError("wraps around only from the corner");
   return success();
 }
 

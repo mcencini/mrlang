@@ -132,7 +132,7 @@ def _chain(op) -> list:
     """The chain in order of application, a tuple for each factor that moves
     data: ``("fft", axes, shape)`` with axes counted from the last, and
     ``("loop", shape in, shape out, bytes beside, whether it only fills or
-    crops, products)``."""
+    crops, products)``, 2 for one that wraps around a shorter axis."""
     out: list = []
     before = None  # the weights read last
     for f in reversed(op._factors()):
@@ -150,7 +150,8 @@ def _chain(op) -> list:
             weights = _weights(g)
             beside = 0.0 if weights is before else _read_beside(g, points)
             before = weights
-            out.append(("loop", ins, outs, beside, name == "Pad", _products(g, points)))
+            pad = 0 if name != "Pad" else 2 if g.wrap else 1
+            out.append(("loop", ins, outs, beside, pad, _products(g, points)))
     return out
 
 
@@ -255,7 +256,7 @@ def lines(op) -> list[Pass]:
             _, ins, outs, beside, pad, products = s
             if pad:
                 for a in range(-len(ins), 0):
-                    if outs[a] > ins[a]:
+                    if outs[a] > ins[a] or (pad == 2 and outs[a] < ins[a]):
                         short[a] = ins[a]
             where = found[-1] if found else waiting
             where[-2] += beside
@@ -266,7 +267,11 @@ def lines(op) -> list[Pass]:
         for _, ins, outs, _, pad, _ in _loops(chain, i + 1):
             if pad:
                 crop.update(
-                    {a: outs[a] for a in range(-len(ins), 0) if outs[a] < ins[a]}
+                    {
+                        a: outs[a]
+                        for a in range(-len(ins), 0)
+                        if outs[a] < ins[a] or (pad == 2 and outs[a] > ins[a])
+                    }
                 )
         done: dict[int, int] = {}
 

@@ -383,6 +383,30 @@ MRLANG_DEVICE double store_at(const Op& op, size_t g, cplx v, unsigned, unsigned
 	}
 }
 
+/* Whether a line longer than its transform wraps around it: places a
+ * transform's length apart are added up as they are loaded, and what comes
+ * back is stored at each of them (mri.pad with `wrap`). */
+template <class Op, class = void>
+struct wraps_of { static constexpr bool value = false; };
+
+template <class Op>
+struct wraps_of<Op, std::enable_if_t<Op::wraps>> { static constexpr bool value = true; };
+
+/* Element `j` of a line as the transform takes it: place `from`, `from` + P,
+ * ... of the data, `in` + place * S + c in memory. */
+template <class Op>
+MRLANG_DEVICE cplx line_at(const Op& op, const Geom& m, unsigned P, size_t in, unsigned from, unsigned c, unsigned by, unsigned col)
+{
+	cplx v = signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, by, col, 0), from, m.centred);
+
+	if constexpr (wraps_of<Op>::value)
+		for (unsigned k = from + P; k < m.n_in; k += P)
+			v = cadd(v, load_at(op, in + (size_t)k * m.S_in + c, k, by, col, 0));
+
+	(void)P;
+	return v;
+}
+
 /* What the stores of a thread returned, where the operation wants it. */
 template <class Op>
 MRLANG_DEVICE auto total_at(const Op& op, double sum, void* room, size_t block, unsigned tid, unsigned nthreads, int) -> decltype(op.last(), void())
@@ -419,7 +443,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 
 		const unsigned from = m.gather ? order(l, j) : j;
 
-		tile[(size_t)j * Q + c] = (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
+		tile[(size_t)j * Q + c] = (x0 + c < m.nx) ? line_at(op, m, l.P, in, from, c, (unsigned)by, (unsigned)(x0 + c)) : czero();
 	}
 
 	MRLANG_SYNC();
@@ -438,7 +462,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 		}
 
 		MRLANG_SYNC();
-		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
+		inverse(tile, Q, T, l, smem, (m.n_out < l.P) ? m.n_out : l.P, tid, nthreads);
 	}
 
 	double sum = 0.;
@@ -449,9 +473,10 @@ MRLANG_DEVICE void strided_block(const Geom& m, Length l, const cplx* table, con
 		split(k, T, &c, &j);
 
 		const unsigned to = m.scatter ? order(l, j) : j;
+		const unsigned at = wraps_of<Op>::value ? j % l.P : j;
 
 		if (x0 + c < m.nx)
-			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)at * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
 
 	total_at(op, sum, smem, bx + by * ((m.nx + T - 1) / T), tid, nthreads, 0);
@@ -822,10 +847,13 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 	const unsigned tid = threadIdx.x + threadIdx.y * FFT::block_dim.x;
 	const unsigned nthreads = FFT::block_dim.x * FFT::block_dim.y;
 
-	for (unsigned k = tid; k < m.n_in * T; k += nthreads) {
+	const unsigned filled = (m.n_in < P) ? m.n_in : P;
+	const unsigned wanted = (m.n_out < P) ? m.n_out : P;
+
+	for (unsigned k = tid; k < filled * T; k += nthreads) {
 
 		unsigned c = k % T, j = k / T;
-		cplx v = (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)j * m.S_in + c, j, blockIdx.y, (unsigned)(x0 + c), 0), j, m.centred) : czero();
+		cplx v = (x0 + c < m.nx) ? line_at(op, m, P, in, j, c, blockIdx.y, (unsigned)(x0 + c)) : czero();
 		held[j * Q + c].x = v.x;
 		held[j * Q + c].y = v.y;
 	}
@@ -838,7 +866,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 	for (unsigned i = 0; i < FFT::storage_size; i++) {
 
 		unsigned e = threadIdx.x + i * FFT::stride;
-		r[i] = ((i < FFT::elements_per_thread) && (e < m.n_in)) ? held[e * Q + threadIdx.y] : zero();
+		r[i] = ((i < FFT::elements_per_thread) && (e < filled)) ? held[e * Q + threadIdx.y] : zero();
 	}
 
 	__syncthreads();
@@ -850,7 +878,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 
 		unsigned e = threadIdx.x + i * FFT::stride;
 
-		if (e < m.n_out)
+		if (e < wanted)
 			held[e * Q + threadIdx.y] = r[i];
 	}
 
@@ -864,9 +892,10 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 
 		if (x0 + c < m.nx) {
 
+			const unsigned at = wraps_of<Op>::value ? j % P : j;
 			cplx v;
-			v.x = held[j * Q + c].x;
-			v.y = held[j * Q + c].y;
+			v.x = held[at * Q + c].x;
+			v.y = held[at * Q + c].y;
 			sum += store_at(op, out + (size_t)j * m.S_out + c, signed_at(v, j, m.centred), j, blockIdx.y, (unsigned)(x0 + c), 0);
 		}
 	}
@@ -1419,6 +1448,14 @@ void load_run(const Op op, size_t g, size_t n, cplx* __restrict v)
 }
 
 template <class Op>
+void add_run(const Op op, size_t g, size_t n, cplx* __restrict v)
+{
+	MRLANG_APART
+	for (size_t c = 0; c < n; c++)
+		v[c] = cadd(v[c], op.load(g + c));
+}
+
+template <class Op>
 void store_run(const Op op, size_t g, size_t n, const cplx* __restrict v)
 {
 	MRLANG_APART
@@ -1477,6 +1514,10 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 
 					load_run(op, in + (j0 + j) * m.S_in, wide, row);
 
+					if constexpr (wraps_of<Op>::value)
+						for (size_t k = j0 + j + P; k < m.n_in; k += P)
+							add_run(op, in + k * m.S_in, wide, row);
+
 					if (m.centred && (0 != ((j0 + j) & 1)))
 						for (size_t c = 0; c < wide; c++)
 							row[c] = signed_at(row[c], 1, m.centred);
@@ -1490,9 +1531,11 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 
 			transformed(buf.data(), wide, P, fwd);
 
-			for (size_t j0 = 0; j0 < m.n_out; j0 += few) {
+			const unsigned wanted = (m.n_out < P) ? m.n_out : P;
 
-				const size_t high = (m.n_out - j0 < few) ? (m.n_out - j0) : few;
+			for (size_t j0 = 0; j0 < wanted; j0 += few) {
+
+				const size_t high = (wanted - j0 < few) ? (wanted - j0) : few;
 
 				turned(buf.data() + j0, P, rows8.data(), T, wide, high);
 
@@ -1505,6 +1548,10 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 							row[c] = signed_at(row[c], 1, m.centred);
 
 					store_run(op, out + (j0 + j) * m.S_out, wide, row);
+
+					if constexpr (wraps_of<Op>::value)
+						for (size_t k = j0 + j + P; k < m.n_out; k += P)
+							store_run(op, out + k * m.S_out, wide, row);
 				}
 			}
 		}
