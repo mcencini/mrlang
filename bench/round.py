@@ -98,11 +98,10 @@ class Card:
 def measure(name: str, device: str, small: bool, seconds: float) -> dict:
     import contextlib
 
+    import mrlang as mr
     import torch
     from card_memory import host_peak, peak
     from cases import CASES
-
-    import mrlang as mr
 
     case = CASES[name].small() if small else CASES[name]
     card = device == "cuda"
