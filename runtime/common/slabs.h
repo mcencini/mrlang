@@ -28,8 +28,9 @@ using cost::Shape;
 constexpr int64_t ALL_MADE = 32 << 20;
 
 /// What a factor is, or is the adjoint of.  `Corner`: zeros behind an image, as a
-/// convolution wants them.
-enum class Kind { Other, Multiply, Transform, Corner };
+/// convolution wants them.  `Mixes`: a matrix across the leading axis (the maps of
+/// slices excited together, which take the slices to the coils).
+enum class Kind { Other, Multiply, Transform, Corner, Mixes };
 
 /// The leading axis after a factor: it does not go slab by slab, or the axis is
 /// gone, or it is there.
@@ -46,7 +47,8 @@ struct Factor {
   bool transforms() const { return kind == Kind::Transform; }
   /// Maps that give every image a leading axis, and those that sum it away.
   bool makes() const {
-    return kind == Kind::Multiply && !adjoint && in.size() < out.size();
+    return (kind == Kind::Multiply && !adjoint && in.size() < out.size()) ||
+           (kind == Kind::Mixes && absent == THERE);
   }
   bool sums() const { return kind == Kind::Multiply && adjoint && out.size() < in.size(); }
 };
@@ -295,6 +297,12 @@ inline std::unique_ptr<Cut> find(const std::vector<Factor> &order) {
     // nothing, the transform holds the volume whole.
     if (stop < all && std::all_of(order.begin() + start, order.begin() + stop,
                                   [](const Factor &f) { return f.in == f.out; }))
+      continue;
+    // A matrix across the axis alone (a signal model's before its encoding) holds
+    // nothing beside what it reads and writes.
+    if (!any(start, stop) &&
+        std::any_of(order.begin() + start, order.begin() + stop,
+                    [](const Factor &f) { return f.kind == Kind::Mixes; }))
       continue;
     const int64_t count = present ? order[start].in.at(0) : order[start].out.at(0);
     int begin = start, end = stop;

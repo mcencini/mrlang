@@ -618,3 +618,40 @@ def test_segments_of_a_wave_go_a_coil_at_a_time(tmp_path):
     with mr.memory(slab=1):
         parts = E.N(x)
     assert (parts - whole).norm() < 1e-6 * whole.norm()
+
+
+@pytest.mark.parametrize("what", ["sets", "basis", "trajectory", "frames", "model"])
+def test_a_matrix_across_the_coils_goes_a_coil_at_a_time(what):
+    """Slices excited together have (coils, slices) maps, a matrix that makes
+    the coils' axis: a slab of coils is some of its rows, so that this fits
+    where all coils at once do not."""
+    from mrlang import _stream
+
+    torch.manual_seed(0)
+    slices, coils, frames, n = 3, 6, 5, (8, 10)
+    maps = cplx(slices, coils, *n)
+    if what == "sets":
+        A, count = mr.Sense(maps, mask=torch.rand(*n).round(), sets=True), coils
+    elif what == "basis":
+        given = {"mask": torch.rand(frames, *n).round(), "basis": cplx(2, frames)}
+        A, count = mr.Sense(maps, sets=True, **given), coils
+    elif what == "trajectory":
+        traj = 8 * torch.rand(200, 2) - 4
+        A, count = mr.Sense(maps, traj=traj, sets=True), coils
+    elif what == "frames":  # a signal model before a transform of each frame
+        F = mr.FFT((frames, *n), axes=(1, 2))
+        S = mr.Sampling(torch.rand(frames, *n).round())
+        A, count = S @ F @ mr.Mix(cplx(frames, 2, *n), (2, *n), axis=0), frames
+    else:  # and before the coils, whose slabs it stays out of
+        E = mr.Sense(maps[0], (frames, *n), mask=torch.rand(frames, *n).round())
+        A, count = E @ mr.Mix(cplx(frames, 2, *n), (2, *n), axis=0), coils
+    split = _stream.find_split(A.N)
+    assert (split.count, split.summed) == (count, True)
+    assert len(split.pre) == len(split.post) == int(what == "model")
+    for op in (A, A.H, A.N):
+        x = cplx(*op.ishape)
+        whole = op(x)
+        for slab in (1, 4):
+            with mr.memory(slab=slab):
+                parts = op(x)
+            assert (parts - whole).norm() < 2e-6 * whole.norm()

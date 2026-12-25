@@ -489,6 +489,11 @@ def _here(take, w: torch.Tensor) -> torch.Tensor:
     return getattr(take, "whole", lambda t: t)(w)
 
 
+def _across(f: LinearOperator) -> bool:
+    """Whether ``f`` is a matrix across the leading axis."""
+    return isinstance(f, Mix) and f.axis == 0 and not f.packed
+
+
 def _restrict(f: LinearOperator, present: bool):
     """How ``f`` acts on a slab of the leading axis.
 
@@ -502,6 +507,9 @@ def _restrict(f: LinearOperator, present: bool):
         return custom(present)
     if isinstance(f, _Adjoint):
         inner = f.op
+        if _across(inner):  # sums the axis away
+            got = _restrict(inner, False) if present else None
+            return None if got is None else (False, lambda n, take: got[1](n, take).H)
         if isinstance(inner, Multiply) and len(inner.ishape) < len(inner.oshape):
             got = _restrict(inner, False) if present else None  # sums the axis away
             return None if got is None else (False, lambda n, take: got[1](n, take).H)
@@ -523,6 +531,12 @@ def _restrict(f: LinearOperator, present: bool):
             )
 
         return True, build
+    if _across(f) and not present:
+        # A row of the matrix for each entry: the maps of slices excited together,
+        # (coils, slices, ...), a coil at a time.
+        return True, lambda n, take, f=f: _clone(
+            f, weights=take(f.weights), oshape=(n, *f.oshape[1:])
+        )
     if not present:
         return None
     if isinstance(f, FFT) and 0 not in f.axes:
@@ -608,7 +622,7 @@ def _described(f: LinearOperator, ways: tuple) -> tuple:
     elif isinstance(g, FFT):
         kind = 2
     else:
-        kind = 3 if getattr(g, "corner", False) else 0
+        kind = 3 if getattr(g, "corner", False) else 4 if _across(g) else 0
     after = (-1 if way is None else int(way[0]) for way in ways)
     axes = len(g.axes) if kind == 2 else 0
     return kind, adjoint, tuple(f.ishape), tuple(f.oshape), *after, axes
