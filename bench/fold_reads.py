@@ -7,7 +7,7 @@ Interleaved shots of an undersampled scan fold many places of the image onto one
 ``in_three_any`` (runtime/cuda/lines/fold.cuh) sums over them, transforms the short
 lines and takes them back to the image.  Its two outer passes read all coil maps
 once each and do little else, so they should take what the memory takes.  The whole
-normal takes 7.2 ms on an A40 with 12 coils, 19.2 with 32, where the kernels by hand
+normal took 7.2 ms on an A40 with 12 coils, 19.2 with 32, where the kernels by hand
 (runtime/cuda/rigid.cu) take about 4.5 and 11.  This times the two passes alone in
 several forms, to see whether the reading is to blame:
 
@@ -21,9 +21,10 @@ several forms, to see whether the reading is to blame:
 
 It is not.  A40, 12 and 32 coils: the form that `in_three_any` has takes 1.25 and
 3.19 ms there, 1.27 and 3.42 back, 87 to 93 % of the speed of reading the maps in a
-row, and none of the others is more than 4 % faster.  So 4.7 of the 7.2 ms
-are spent elsewhere:
-``--whole`` lists the time of every kernel in the real normal operator.
+row, and none of the others is more than 4 % faster.  A later
+library took 3.2 ms, and 2.8 without an array on the thread's stack; what else had cost
+time was not traced (docs/design/rules-in-mlir.md, "Motion by shots").  ``--whole``
+lists the time of every kernel in the real normal operator.
 
 An experiment; not part of the package.  The kernels are compiled here by NVRTC, which
 comes with PyTorch.  One JSON line a form: ms, GB/s, registers a thread.
