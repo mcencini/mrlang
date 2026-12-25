@@ -23,7 +23,12 @@ LEGS = {
     "outer ones together": [0, 1],
     "innermost between": [1, 2, 1],
     "a rotation": [2, 1, 0, 1, 2],
+    "still at both ends": [2, 1, 0, 1, 2],
+    "still in between": [2, 1, 0, 1, 2],
+    "still": [2, 1, 0],
 }
+#: Those that move nothing, which a kernel leaves out.
+STILL = {"still at both ends": [0, 4], "still in between": [1, 2], "still": [0, 1, 2]}
 
 
 def cplx(*shape, seed=0):
@@ -87,7 +92,9 @@ def test_legs_are_one_kernel(name, beside, adjoint, way, tmp_path):
     axes, items = LEGS[name], beside == "items"
     image = ODD if way == "processor" else SHAPE
     shape = (ITEMS, *image) if items else image
-    T, steps = product(shape, numbers(items, len(axes)), axes)
+    p = numbers(items, len(axes))
+    p[..., STILL.get(name, []), :] = 0
+    T, steps = product(shape, p, axes)
     A, before, after = T, None, None
     if beside == "phase":
         before = cplx(*image, seed=3)
