@@ -77,23 +77,32 @@ template <class W> struct Store {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out.put(i, x[i]); }
 };
 
-/// x = in
-struct Load {
-  static constexpr int In = 0, Out = 0;
-  Halved in;
-  cx *x;
-  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { x[i] = in[i]; }
+/// An array put away in halves, every RUN entries with a unit of their own, so
+/// that the largest of them fits exactly: neither a pass over all of it before,
+/// nor a number that the host has to read.  The units follow the entries.
+struct Stored {
+  static constexpr int64_t RUN = 256;
+  static constexpr float MOST = 65504;
+  Half *p;
+  float *units;
+  Stored(void *at, int64_t n)
+      : p(static_cast<Half *>(at)), units(reinterpret_cast<float *>(p + n)) {}
+  static constexpr int64_t runs(int64_t n) { return (n + RUN - 1) / RUN; }
 };
 
-/// The n entries of x in halves, in units of a quarter of their mean size: the
-/// largest of 2^27 still fits if all others are zero.  Returns the unit.
-template <class V> double halve(V &v, const cx *x, Half *out, int64_t n) {
-  double size = 0;
-  v.norm(const_cast<cx *>(x), S0, n);
-  v.read(S0, 1, &size);
-  const double unit = size > 0 ? std::sqrt(size / double(n)) / 4 : 1.0;
-  v.run(Store<Halved>{x, {out, float(unit), float(1 / unit)}}, n, {}, {}, false);
-  return unit;
+/// The size of the larger part as an integer in the same order: a maximum of
+/// integers is vector code without leave to reorder those of floats.
+MRLANG_HD int32_t size_of(Complex<float> a) {
+  int32_t x, y;
+  memcpy(&x, &a.x, 4);
+  memcpy(&y, &a.y, 4);
+  x &= 0x7fffffff, y &= 0x7fffffff;
+  return x > y ? x : y;
+}
+MRLANG_HD float unit_of(int32_t size) {
+  float f;
+  memcpy(&f, &size, 4);
+  return size > 0x00ffffff ? f / Stored::MOST : 1.0f; // tiny ones are zero
 }
 
 } // namespace mrlang_solvers

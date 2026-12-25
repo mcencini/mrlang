@@ -944,15 +944,37 @@ EXPORT int64_t mrlang_cpu_downhill(Smooth *f, void **buffers, int threads) {
   return downhill(v, *f, buffers);
 }
 
-EXPORT double mrlang_cpu_halve(const void *x, void *out, int64_t n, int threads) {
-  Cpu v{threads};
-  return halve(v, static_cast<const cx *>(x), static_cast<Half *>(out), n);
+/// See Stored; arrays of single precision, in either library.
+EXPORT void mrlang_cpu_halve(const void *in, void *out, int64_t n, int threads) {
+  using Entry = Complex<float>;
+  const Stored to(out, n);
+  const Entry *x = static_cast<const Entry *>(in);
+#pragma omp parallel for num_threads(threads) schedule(static)
+  for (int64_t k = 0; k < Stored::runs(n); ++k) {
+    const int64_t first = k * Stored::RUN, last = std::min(n, first + Stored::RUN);
+    int32_t most = 0;
+#pragma omp simd reduction(max : most)
+    for (int64_t i = first; i < last; ++i)
+      most = std::max(most, size_of(x[i]));
+    const float unit = to.units[k] = unit_of(most), per = 1 / unit;
+#pragma omp simd
+    for (int64_t i = first; i < last; ++i)
+      to.p[i] = {narrow(per * x[i].x), narrow(per * x[i].y)};
+  }
 }
 
-EXPORT int64_t mrlang_cpu_unhalve(void *in, void *x, int64_t n, double unit, int threads) {
-  Cpu v{threads};
-  v.run(Load{{static_cast<Half *>(in), float(unit), 0}, static_cast<cx *>(x)}, n, {}, {}, false);
-  return int64_t(0);
+EXPORT void mrlang_cpu_unhalve(void *in, void *out, int64_t n, int threads) {
+  using Entry = Complex<float>;
+  const Stored from(in, n);
+  Entry *x = static_cast<Entry *>(out);
+#pragma omp parallel for num_threads(threads) schedule(static)
+  for (int64_t k = 0; k < Stored::runs(n); ++k) {
+    const int64_t first = k * Stored::RUN, last = std::min(n, first + Stored::RUN);
+    const float unit = from.units[k];
+#pragma omp simd
+    for (int64_t i = first; i < last; ++i)
+      x[i] = {unit * widen(from.p[i].x), unit * widen(from.p[i].y)};
+  }
 }
 
 EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {

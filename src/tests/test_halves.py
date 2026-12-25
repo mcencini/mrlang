@@ -160,14 +160,14 @@ def test_a_step_keeps_halves_for_its_gradient(name, learns, device, monkeypatch)
 def test_a_card_makes_the_same_halves(cards, monkeypatch):  # noqa: F811
     if cards is None:
         pytest.skip("no g++ or no C++ sources")
-    x = problem((5, 4, 6))[1]
-    half, unit = _native.halve(x)
-    assert rel(_native.unhalve(half, unit), x) < 3e-4
-    zero = _native.halve(torch.zeros_like(x))
-    assert not _native.unhalve(*zero).any()
+    x = problem((5, 11, 14))[1]
+    x[0, 0, :9] *= 1e6
+    x[1:3] = 0
+    half = _native.halve(x)
+    back = _native.unhalve(half, x.shape)
+    assert not back[x == 0].any()
+    assert ((back - x).abs() <= 7e-4 * x.abs().max()).all()
+    assert rel(back[3:], x[3:]) < 3e-4  # beside large ones too
     monkeypatch.setattr(_native, "solver_library", lambda _, wide=False: cards[wide])
-    other, by = _native.halve(x)
-    assert (
-        by == pytest.approx(unit, rel=1e-6) and rel(other.float(), half.float()) < 1e-3
-    )
-    assert rel(_native.unhalve(other, by), x) < 3e-4
+    assert torch.equal(_native.halve(x), half)
+    assert torch.equal(_native.unhalve(half, x.shape), back)

@@ -413,15 +413,44 @@ EXPORT int64_t mrlang_cuda_downhill(Smooth *f, void **buffers, void *scalars, vo
   return checked(downhill(v, *f, buffers));
 }
 
-EXPORT double mrlang_cuda_halve(const void *x, void *out, int64_t n, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  return checked(halve(v, static_cast<const cx *>(x), static_cast<Half *>(out), n));
+/// See Stored: a block of threads takes one run after the other.
+__global__ void k_halve(const Complex<float> *x, Stored to, int64_t n) {
+  __shared__ int32_t shared[WIDTH];
+  for (int64_t k = blockIdx.x; k < Stored::runs(n); k += gridDim.x) {
+    const int64_t i = k * WIDTH + threadIdx.x;
+    const Complex<float> a = i < n ? x[i] : Complex<float>{0, 0};
+    shared[threadIdx.x] = size_of(a);
+    for (int half = WIDTH / 2; half > 0; half /= 2) {
+      __syncthreads();
+      if (threadIdx.x < half && shared[threadIdx.x + half] > shared[threadIdx.x])
+        shared[threadIdx.x] = shared[threadIdx.x + half];
+    }
+    __syncthreads();
+    const float unit = unit_of(shared[0]), per = 1 / unit;
+    __syncthreads();
+    if (threadIdx.x == 0)
+      to.units[k] = unit;
+    if (i < n)
+      to.p[i] = {narrow(per * a.x), narrow(per * a.y)};
+  }
 }
 
-EXPORT int64_t mrlang_cuda_unhalve(void *in, void *x, int64_t n, double unit, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  v.run(Load{{static_cast<Half *>(in), float(unit), 0}, static_cast<cx *>(x)}, n, {}, {}, false);
-  return checked(int64_t(0));
+__global__ void k_unhalve(Stored from, Complex<float> *x, int64_t n) {
+  EACH(i, n) {
+    const float unit = from.units[i / Stored::RUN];
+    x[i] = {unit * widen(from.p[i].x), unit * widen(from.p[i].y)};
+  }
+}
+
+EXPORT void mrlang_cuda_halve(const void *in, void *out, int64_t n, void *, void *stream) {
+  static_assert(Stored::RUN == WIDTH);
+  k_halve<<<dim3(unsigned(grid(n))), WIDTH, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const Complex<float> *>(in), Stored(out, n), n);
+}
+
+EXPORT void mrlang_cuda_unhalve(void *in, void *out, int64_t n, void *, void *stream) {
+  k_unhalve<<<dim3(unsigned(grid(n))), WIDTH, 0, static_cast<cudaStream_t>(stream)>>>(
+      Stored(in, n), static_cast<Complex<float> *>(out), n);
 }
 
 EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {

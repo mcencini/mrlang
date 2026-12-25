@@ -1673,18 +1673,33 @@ def smooth(
     return pool.buffers[run.result]
 
 
-def halve(x: torch.Tensor) -> tuple[torch.Tensor, float]:
-    """``x`` in half precision, and the unit of that (runtime/common/halves.h)."""
-    x = x.contiguous()
-    out = torch.empty((*x.shape, 2), dtype=torch.float16, device=x.device)
-    given = x.data_ptr(), out.data_ptr(), x.numel()
-    return out, _launch("halve", Pool([x]), *given)
+RUN = 256  # entries of an array in halves that share a unit
 
 
-def unhalve(half: torch.Tensor, unit: float) -> torch.Tensor:
-    x = torch.empty(half.shape[:-1], dtype=torch.complex64, device=half.device)
-    _launch("unhalve", Pool([x]), half.data_ptr(), x.data_ptr(), x.numel(), unit)
+def halve(x: torch.Tensor) -> torch.Tensor:
+    """The entries of ``x`` in half precision and then the units of every ``RUN`` of
+    them (``Stored`` in runtime/common/halves.h)."""
+    x, n = x.contiguous(), x.numel()
+    out = x.new_empty(n + -(-n // RUN), dtype=torch.float32)
+    _converted("halve", x, out, n)
+    return out
+
+
+def unhalve(half: torch.Tensor, shape) -> torch.Tensor:
+    x = torch.empty(shape, dtype=torch.complex64, device=half.device)
+    _converted("unhalve", half, x, x.numel())
     return x
+
+
+def _converted(name: str, given: torch.Tensor, out: torch.Tensor, n: int) -> None:
+    kind = given.device.type
+    fn = getattr(solver_library(kind), f"mrlang_{kind}_{name}")
+    at = given.data_ptr(), out.data_ptr(), n
+    if kind == "cpu":
+        fn(*at, torch.get_num_threads())
+        return
+    with torch.cuda.device(given.device):
+        fn(*at, None, torch.cuda.current_stream().cuda_stream)
 
 
 def describe(normal, priors, like: torch.Tensor) -> str:
