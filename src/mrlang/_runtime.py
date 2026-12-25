@@ -258,7 +258,7 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             ctypes.c_int,
         ]
         if kind == "cuda":  # the trajectory as it is, and a bound for a batch
-            create.argtypes = create.argtypes[:4] + create.argtypes[6:] + [ctypes.c_int]
+            create.argtypes = create.argtypes[:5] + create.argtypes[6:] + [ctypes.c_int]
             lib.mrlang_cuda_nufft_plan.argtypes = [ctypes.c_void_p] * 3
             lib.mrlang_cuda_nufft_planned.argtypes = [ctypes.c_void_p]
             room = lib.mrlang_cuda_nufft_room

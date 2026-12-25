@@ -49,7 +49,8 @@ const char *mrlang_cuda_nufft_last_error() { return last_error.c_str(); }
 
 __attribute__((visibility("default")))
 void *mrlang_cuda_nufft_create(int dim, const int64_t *modes, int64_t count, const float *places,
-                               double tolerance, double upsampling, int device, int max_batch) {
+                               const float *turn, double tolerance, double upsampling, int device,
+                               int max_batch) {
   if (dim < 1 || dim > 3) {
     last_error = "a non-uniform FFT has one to three dimensions";
     return nullptr;
@@ -65,7 +66,7 @@ void *mrlang_cuda_nufft_create(int dim, const int64_t *modes, int64_t count, con
   h->max_batch = max_batch;
   h->places.at = places;
   for (int i = 0; i < 3; ++i)
-    h->places.turn[i] = (float)(2 * 3.14159265358979323846 / (double)h->modes[i]);
+    h->places.turn[i] = i < dim ? turn[i] : 0.0f;
   return h;
 }
 

@@ -2260,6 +2260,32 @@ def _against_the_plain_way(op, made, shape, g, ends=False):
     assert (y - (want - lam * x)).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("complex_basis", [False, True])
+@pytest.mark.parametrize("rank", [0, 1, 3, 4])
+def test_real_functions_are_made_two_at_a_time(rank, complex_basis):
+    from mrlang._nufft import _entries
+
+    g = torch.Generator().manual_seed(4)
+    kind = torch.complex64 if complex_basis else torch.float32
+    B = torch.randn(rank, 5, dtype=kind, generator=g) if rank else None
+    energy = torch.rand(5 * 7, generator=g)
+    count = max(rank, 1)
+    found, made = {}, 0
+    for w, entries in _entries(B, energy):
+        assert w.dtype == torch.complex64
+        made += 1
+        found.update({place: read(w) for place, read in entries})
+    every = [(a, b) for b in range(count) for a in range(b + 1)]
+    assert sorted(found) == list(range(len(every)))
+    for e, (a, b) in enumerate(every):
+        want = energy.reshape(5, 7)
+        if rank:
+            want = want * (B[a].conj() * B[b])[:, None]
+        assert rel(found[e].reshape(5, 7) + 0j, want + 0j) < 1e-6
+    apart = len(every) - count if complex_basis else 0  # complex, one at a time
+    assert made == apart + (len(every) - apart + 1) // 2
+
+
 @pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (36, 40), (24,)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("centred", [True, False])
