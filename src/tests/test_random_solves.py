@@ -278,6 +278,17 @@ def test_random_solves_are_the_written_out_iterations(some):
         assert max(off.values()) < close, (off, told(seed))
 
 
+@pytest.mark.parametrize("shape, axes", [((8, 6), 0), ((3, 2, 4, 5, 6), (0, 3))])
+def test_differences_along_any_axes(shape, axes):
+    """Also where there is no kernel: along the first axis of a slice, or of a frame."""
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    p = mr.priors.TotalVariation(axes, 0.1)
+    G = p.transform(shape)
+    d = differences_of(p, x)
+    assert torch.allclose(G(x), d) and torch.allclose(G.H(d), back_of(p, d))
+
+
 def main():
     given = [int(v) for v in sys.argv[1:]]
     if len(given) == 1:
