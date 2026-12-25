@@ -128,6 +128,9 @@ template <class Kernel, class... Args>
 cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaStream_t, Args... given) {
   std::vector<std::thread> at_once;
   ++card_together;
+#ifdef MRLANG_COUNTED
+  ++card_launches;
+#endif
   for (unsigned block = 0; block < blocks; ++block)
     at_once.emplace_back([=] {
       std::vector<char> own(room + 16);
