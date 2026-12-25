@@ -269,6 +269,17 @@ def aside(t: torch.Tensor) -> torch.Tensor | None:
     return held
 
 
+def beside(t: torch.Tensor) -> torch.Tensor:
+    """Room for a copy of ``t`` where ``aside`` would put it, or else beside it: the
+    passes of a card read page-locked host memory where it is."""
+    if t.is_cuda and t.numel() * t.element_size() >= _LARGE:
+        try:
+            return torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        except RuntimeError:  # the host is short of memory too
+            pass
+    return torch.empty(t.shape, dtype=t.dtype, device=t.device)
+
+
 def fetched(held: torch.Tensor, device) -> torch.Tensor:
     """``held``, from ``aside``, on ``device`` again."""
     device = _device(torch.device(device))

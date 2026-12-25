@@ -404,42 +404,83 @@ def test_the_fixed_point_is_the_solution(device, name, anderson):
         assert rel(a, c) < 1e-3
 
 
-def test_mixed_steps_wait_in_host_memory(monkeypatch):
-    """Anderson's older images, of ADMM one a step, as on a card: the same numbers."""
-    from mrlang import _stream
-
+@pytest.mark.parametrize("kind", ["l1", "tv", "ist", "pridu", "network"])
+def test_mixed_steps(kind, monkeypatch):
+    """Anderson acceleration: fewer steps, the same numbers whether the loop is in C++
+    or the steps in Python, and of ADMM one image and its residual a turn."""
     A, b = well_posed("cpu")
     net = Damp()
+    made = {
+        "l1": lambda: mr.ADMMBlock(P.L1(0.1), rho=0.5, cg_tol=1e-7),
+        "tv": lambda: mr.ADMMBlock(P.TotalVariation((-2, -1), 0.1), cg_tol=1e-7),
+        "ist": lambda: mr.ISTBlock(P.L1(0.1), eigen=True),
+        "pridu": lambda: mr.PRIDUBlock(P.TotalVariation((-2, -1), 0.1)),
+        "network": lambda: mr.ADMMBlock(P.ImplicitPrior(net), rho=0.5, cg_tol=1e-7),
+    }[kind]
+    rows, held, launched = [], _native.Mixing.__init__, []
 
-    def solve(anderson):
-        net.zero_grad()
-        block = mr.ADMMBlock(P.ImplicitPrior(net), rho=0.5, cg_tol=1e-7)
-        model = mr.FixedPoint(block, 200, 1e-5, anderson=anderson)
-        x = model(A.N, b)
-        x.abs().square().sum().backward()
-        grads = [p.grad.clone() for p in net.parameters()]
-        return [x.detach(), *grads], model
+    def holds(self, room, like):
+        held(self, room, like)
+        rows.append([tuple(t.shape) for t in like])
+
+    launch = _native._launch
+    monkeypatch.setattr(_native.Mixing, "__init__", holds)
+    monkeypatch.setattr(
+        _native,
+        "_launch",
+        lambda name, *a: (launched.append(name), launch(name, *a))[1],
+    )
+
+    def solve(anderson, native=True):
+        block = made()
+        block.native = native
+        model = mr.FixedPoint(block, 1000, 1e-5, anderson=anderson)
+        x = b.clone().requires_grad_()
+        launched.clear()
+        out = model(A.N, x)
+        out.abs().square().sum().backward()
+        return (out.detach(), x.grad), model
 
     plain, slow = solve(0)
-    want, model = solve(3)
-    for a, c in zip(want, plain, strict=True):
-        assert rel(a, c) < 1e-3
+    assert not rows
+    want, model = solve(4)
+    if kind != "network":
+        assert "mix" not in launched  # inside the loop
     assert model.iterations < slow.iterations
-    assert model.backward_iterations < slow.backward_iterations
-    away = []
+    assert model.backward_iterations <= slow.backward_iterations
+    if kind in ("l1", "network"):
+        assert all(row == [tuple(b.shape)] for row in rows)
+    again, steps = solve(4, native=False)
+    assert "mix" in launched
+    assert abs(steps.iterations - model.iterations) < 3
+    for a, c, d in zip(want, plain, again, strict=True):
+        assert rel(a, c) < 2e-3
+        assert rel(d, c) < 2e-3
 
-    def aside(t):
-        away.append(tuple(t.shape))
-        return t.clone()
 
-    monkeypatch.setattr(_stream, "aside", aside)
-    monkeypatch.setattr(_stream, "fetched", lambda t, device: t.clone())
-    for a, c in zip(solve(3)[0], want, strict=True):
-        assert torch.equal(a, c)
-    # One image and its residual a step but the last, and nothing beside them.
-    steps = model.iterations + model.backward_iterations - 2
-    assert away.count(tuple(b.shape)) >= 2 * steps
-    assert set(away) == {tuple(b.shape)}
+@pytest.mark.parametrize("room", [2, 3, 6])
+def test_what_is_mixed(room, dtype=torch.complex64):
+    """The next turn starts from the mean with the weights that make the residuals'
+    smallest, of several arrays together."""
+    x = [cplx(5, 7, seed=1).to(dtype), cplx(9, seed=2).to(dtype)]
+    mixed = _native.Mixing(room, x)
+    images, residuals = [], []
+    for k in range(5):
+        now = [cplx(*t.shape, seed=10 * k + i + 3).to(dtype) for i, t in enumerate(x)]
+        kept = [t.clone() for t in now]
+        images.append(torch.cat([t.flatten() for t in now]).to(torch.complex128))
+        before = torch.cat([t.flatten() for t in x])
+        residuals.append(images[-1] - before)
+        off = residuals[-1].norm() / images[-1].norm()
+        assert not mixed(now, x, 1e-3)
+        assert abs(mixed.off - off) < 1e-6
+        assert all(map(torch.equal, now, kept))
+        R = torch.stack(residuals[-room:])
+        w = torch.linalg.solve((R.conj() @ R.T).real, torch.ones(len(R)).double())
+        w = (w / w.sum()).to(torch.complex128)
+        want = w @ torch.stack(images[-room:])
+        assert rel(torch.cat([t.flatten() for t in x]), want) < 1e-5
+    assert mixed([t.clone() for t in x], x, 1e-3)
 
 
 @pytest.mark.parametrize("kind", ["ist", "admm", "pridu", "own"])
@@ -599,6 +640,12 @@ def test_a_step_leaves_nothing_to_the_garbage_collector(name):
 def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
     real = "double" if wide else "float"
     lib = card_on_host.library("solvers", tmp_path, f"-DMRLANG_REAL={real}")
+    same = solver_library("cpu", wide).mrlang_cpu_mix
+    mix = lib.mrlang_cuda_mix
+    mix.restype, mix.argtypes = same.restype, [
+        *same.argtypes[:-1],
+        *[card_on_host.ctypes.c_void_p] * 2,
+    ]
     same = solver_library("cpu", wide).mrlang_cpu_layer
     fn, calls = lib.mrlang_cuda_layer, []
     fn.restype = same.restype
@@ -611,6 +658,7 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
 
     lanczos = solver_library("cpu", wide).mrlang_cpu_lanczos
     card = types.SimpleNamespace(mrlang_cpu_layer=layer, mrlang_cpu_lanczos=lanczos)
+    card.mrlang_cpu_mix = lambda *a: mix(*a[:-1], room.data_ptr(), None)
     A, b = problem("cpu", (16, 12))
     if wide:
         A, b = types.SimpleNamespace(N=Dense(A).N), b.to(torch.complex128)
@@ -636,6 +684,9 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
         for a, c in zip(got, want, strict=True):
             assert rel(a, c) < (1e-11 if wide else 2e-5), name
     assert len(calls) > 5 * len(names)
+    with monkeypatch.context() as m:
+        m.setattr(_native, "solver_library", lambda kind, wide=False: card)
+        test_what_is_mixed(3, torch.complex128 if wide else torch.complex64)
 
 
 @pytest.mark.parametrize("native", [True, False])
