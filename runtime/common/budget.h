@@ -56,11 +56,11 @@ inline int64_t waiting(double vectors, const std::vector<double> &parts, int64_t
 /// same to keep and to run again, so only their number matters.
 ///
 /// `calls` in all; in bytes `cost` of a patch kept, `inside` what the gradient of one
-/// takes besides, `image` what a call keeps anyway, `weights` of the network, twice there
-/// as their gradients of a call and of all calls.
+/// takes besides, `image` what a call keeps anyway, `weights` of the network, there
+/// again as the sum of their gradients.
 inline int64_t kept(int64_t memory, int64_t calls, int64_t later, int64_t patches, int64_t cost,
                     int64_t inside, int64_t image, int64_t weights) {
-  const int64_t fixed = (calls + STEP) * image + 2 * weights + inside;
+  const int64_t fixed = (calls + STEP) * image + weights + inside;
   cost += cost / 64; // what the allocator adds, 1 % on the CPU
   const int64_t most = std::max<int64_t>(memory - fixed, 0) / std::max<int64_t>(cost, 1);
   return std::clamp<int64_t>(most - later, 0, patches);

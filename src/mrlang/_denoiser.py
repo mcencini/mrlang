@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import functools
 import itertools
 import math
 import time
@@ -1183,14 +1184,18 @@ class _Job:
                 parts.append(made[patch].to(home, self.type))
         return _Assembled.apply(whole, places, self.type, home, *parts).to(self.flat.dtype)  # fmt: skip # noqa: E501
 
-    def pull(self, g: torch.Tensor, flat, sigma, weights, needs):
-        """The gradients for ``g``: every patch runs again, and back."""
+    def pull(self, g: torch.Tensor, flat, sigma, weights, needs, totals=None):
+        """The gradients for ``g``: every patch runs again, and back.  Those of the
+        weights are added to ``totals``, of the calls behind this one."""
         owner = self.owner
         self.flat = flat
         net = owner._on_device(training=True)
         dx = torch.zeros_like(flat) if needs[0] else None
         dsigma = torch.zeros_like(sigma) if needs[1] else None
-        totals: list = [None] * len(weights)
+        totals = totals or [None] * len(weights)
+        own = self.weights[
+            : len(weights)
+        ]  # not as unpacked, which may be other objects
         # What is kept goes first, and its memory with it.
         there = {id(unit) for units, _ in self.graphs for unit in units}
         todo = [unit for unit in self._full() if id(unit) not in there]
@@ -1199,7 +1204,10 @@ class _Job:
         while passes:
             units, kept = passes.pop(0)
             try:
-                parts = self._back(net, units, kept, g, sigma, weights, needs)
+                alone = len(units) == 1
+                with _adding(own, totals) if alone else contextlib.nullcontext():
+                    parts = self._back(net, units, kept, g, sigma, weights, needs)
+                parts = parts[: len(parts) - len(weights) * alone]
             except torch.OutOfMemoryError as error:
                 if len(units) == 1:
                     raise torch.OutOfMemoryError(self._advice()) from error
@@ -1225,8 +1233,7 @@ class _Job:
                 if part is not None:
                     dsigma += part.to(dsigma.device)
             for i, part in enumerate(parts):
-                if part is not None:
-                    totals[i] = part if totals[i] is None else totals[i].add_(part)
+                _add(totals, i, part)
         return dx, dsigma, totals
 
     def _back(self, net, units, kept, g, sigma, weights, needs) -> list:
@@ -1243,6 +1250,32 @@ class _Job:
         with self.owner._as_run():
             back = back.to(self.owner.device)
             return list(torch.autograd.grad(made, wrt, back, allow_unused=True))
+
+
+def _add(totals: list, i: int, part) -> None:
+    if part is not None:
+        totals[i] = part if totals[i] is None else totals[i].add_(part)
+
+
+@contextlib.contextmanager
+def _adding(weights, totals: list):
+    """Adds the gradient of each of the ``weights`` to ``totals`` as soon as there is
+    one, and hands PyTorch zeros without memory in its place.  It would keep those of
+    all weights until the pass is over: as much as the network again (368 MiB for a 3-D
+    DRUNet).  Not for a pass that may be run again, which would add twice."""
+
+    def add(g, i):
+        _add(totals, i, g)
+        return g.new_zeros(()).expand_as(g)
+
+    hooks = [
+        w.register_hook(functools.partial(add, i=i)) for i, w in enumerate(weights)
+    ]
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
 
 
 def _groups(units: list, size: int) -> list[list]:
@@ -1466,7 +1499,7 @@ class _Patched(torch.autograd.Function):
         cuda = job.owner.device.type == "cuda"
         ctx.cuda = torch.cuda.get_rng_state(job.owner.device) if cuda else None
         ctx.job = job
-        job.flat, job.sigma = flat, sigma
+        job.flat, job.sigma, job.weights = flat, sigma, weights
         batch = job.owner.batch
         if job.random():  # then the patches must meet the same numbers again
             job.owner.batch = 1
@@ -1479,6 +1512,10 @@ class _Patched(torch.autograd.Function):
         finally:
             job.owner.batch = batch
         job.flat = job.sigma = None
+        ctx.weights, ctx.done = [id(w) for w in weights], False
+        ctx.before = ctx.behind = None
+        if (plan := _keeping.current()) is not None:
+            ctx.before, plan.last = plan.last, ctx
         ctx.aside = _stream.aside(flat)
         ctx.save_for_backward(None if ctx.aside is not None else flat, sigma, *weights)
         return out
@@ -1499,7 +1536,16 @@ class _Patched(torch.autograd.Function):
             learns = _autograd.learning()
             wanted = weights if learns else []
             needs[1] &= learns
+            behind, ctx.behind, ctx.done = ctx.behind, None, True
             with contextlib.nullcontext() if cuda else _runtime.heap_returned():
-                dx, dsigma, totals = ctx.job.pull(g, flat, sigma, wanted, needs)
+                made = ctx.job.pull(g, flat, sigma, wanted, needs, behind)
         ctx.job.flat = None
+        dx, dsigma, totals = made
+        # The iterations of a network share its weights: one sum for all of them goes
+        # from call to call, where PyTorch would hold a sum and a term.
+        before, ctx.before = ctx.before, None
+        same = before is not None and before.weights == ctx.weights
+        if learns and same and not before.done:
+            if torch._C._will_engine_execute_node(before):
+                before.behind, totals = totals, [None] * len(weights)
         return None, dx, dsigma, *(totals if learns else [None] * len(weights))

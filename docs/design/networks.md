@@ -362,6 +362,12 @@ What is decided for the whole network, before it runs:
   image (`ProximalBlock.finish`). One of 8 runs of the network goes. Weights that only
   the last iteration has get no gradient, as before.
 
+- **One sum of the weights' gradients.** A 3-D DRUNet has 368 MiB of weights. PyTorch would hold their gradients three
+  times: those of a patch until its backward pass is over, the sum over the patches, and
+  the sum over the iterations. Each is added to the sum as soon as it is there
+  (`_denoiser._adding`), and the sum goes on from an iteration to the one before it
+  (`_Patched.backward`).
+
 The numbers for the plan come from the network itself. `_reading.py` runs a patch on
 PyTorch's fake tensors, which have sizes and no values, and reads its arithmetic, what
 it keeps and its peak: 0.2 to 1.3 s once, with nothing allocated. A UNet patch of 32^3

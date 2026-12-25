@@ -951,9 +951,9 @@ def test_only_the_last_pass_makes_the_gradients_of_weights(monkeypatch):
     asked = []
     pull = _denoiser._Job.pull
 
-    def counted(self, g, flat, sigma, weights, needs):
+    def counted(self, g, flat, sigma, weights, needs, *more):
         asked.append(len(weights))
-        return pull(self, g, flat, sigma, weights, needs)
+        return pull(self, g, flat, sigma, weights, needs, *more)
 
     monkeypatch.setattr(_denoiser._Job, "pull", counted)
     A, b = well_posed("cpu")
