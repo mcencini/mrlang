@@ -79,11 +79,13 @@ int check(unsigned fewest)
 		if (off > 2e-13 * all)
 			return printf("inverse %u: %g\n", P, sqrt(off / all)), 1;
 
-		/* Three lines filled to about a half, weighted at every frequency on the way,
-		 * against the two transforms and a weighting apart. */
+		// Three lines filled to about a half, weighted at every frequency on the
+		// way, against the two transforms and a weighting apart.
 		const Row row(3, 3);
 		const unsigned filled = P / 2 + 1;
-		const auto weight = [=](unsigned c, unsigned k) { return 1.f + .5f * cosf(c + k * .37f); };
+		const auto weight = [=](unsigned c, unsigned k) {
+			return 1.f + .5f * cosf(c + k * .37f);
+		};
 		std::vector<cplx> table(P + P / 16 + 1), tile((P - 1) * row + 3), want(P);
 		const Roots turns{ table.data() };
 
