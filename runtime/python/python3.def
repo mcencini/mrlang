@@ -44,6 +44,7 @@ EXPORTS
     PyType_GetFlags
     PyType_GetSlot
     PyUnicode_CompareWithASCIIString
+    PyUnicode_FromString
     PyUnicode_InternFromString
     _Py_Dealloc
     _Py_NoneStruct DATA

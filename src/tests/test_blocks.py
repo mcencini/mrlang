@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import gc
 import pickle
+import sys
 import types
 import weakref
 
@@ -13,7 +14,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native
+from mrlang import _native, _stream, _tape
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -404,42 +405,164 @@ def test_the_fixed_point_is_the_solution(device, name, anderson):
         assert rel(a, c) < 1e-3
 
 
-def test_mixed_steps_wait_in_host_memory(monkeypatch):
-    """Anderson's older images, of ADMM one a step, as on a card: the same numbers."""
-    from mrlang import _stream
+@pytest.mark.parametrize("kind", ["l1", "tv", "ist", "pridu", "network"])
+def test_mixed_steps(kind, monkeypatch):
+    """Anderson acceleration: fewer steps, the same numbers whether the loop is in C++
+    or the steps in Python, and of ADMM one image and its residual a turn."""
+    A, b = well_posed("cpu")
+    net = Damp()
+    made = {
+        "l1": lambda: mr.ADMMBlock(P.L1(0.1), rho=0.5, cg_tol=1e-7),
+        "tv": lambda: mr.ADMMBlock(P.TotalVariation((-2, -1), 0.1), cg_tol=1e-7),
+        "ist": lambda: mr.ISTBlock(P.L1(0.1), eigen=True),
+        "pridu": lambda: mr.PRIDUBlock(P.TotalVariation((-2, -1), 0.1)),
+        "network": lambda: mr.ADMMBlock(P.ImplicitPrior(net), rho=0.5, cg_tol=1e-7),
+    }[kind]
+    rows, held, launched = [], _native.Mixing.__init__, []
 
+    def holds(self, room, like):
+        held(self, room, like)
+        rows.append([tuple(t.shape) for t in like])
+
+    launch = _native._launch
+    monkeypatch.setattr(_native.Mixing, "__init__", holds)
+    monkeypatch.setattr(
+        _native,
+        "_launch",
+        lambda name, *a: (launched.append(name), launch(name, *a))[1],
+    )
+
+    def solve(anderson, native=True):
+        block = made()
+        block.native = native
+        model = mr.FixedPoint(block, 1000, 1e-5, anderson=anderson)
+        x = b.clone().requires_grad_()
+        launched.clear()
+        out = model(A.N, x)
+        out.abs().square().sum().backward()
+        return (out.detach(), x.grad), model
+
+    plain, slow = solve(0)
+    assert not rows
+    want, model = solve(4)
+    if kind != "network":
+        assert "mix" not in launched  # inside the loop
+    assert model.iterations < slow.iterations
+    assert model.backward_iterations <= slow.backward_iterations
+    if kind in ("l1", "network"):
+        assert all(row == [tuple(b.shape)] for row in rows)
+    again, steps = solve(4, native=False)
+    assert "mix" in launched
+    assert abs(steps.iterations - model.iterations) < 3
+    for a, c, d in zip(want, plain, again, strict=True):
+        assert rel(a, c) < 2e-3
+        assert rel(d, c) < 2e-3
+
+
+def test_the_steps_to_a_fixed_point_use_the_last_ones_arrays(monkeypatch):
+    """Of the four that a solve needs beside its input, two are taken over."""
+    A, b = well_posed("cpu", (8, 16, 12))
+    net = torch.nn.Conv3d(2, 2, 3, padding=1)
+    D = mr.Denoiser(net, 8, channels=0, randshift=False, scale=None)
+    made, run = [], _tape.Compiled._run
+
+    def noted(self, values, inputs):
+        made.append(self.vectors)
+        return run(self, values, inputs)
+
+    monkeypatch.setattr(_tape.Compiled, "_run", noted)
+    block = mr.ADMMBlock(P.ImplicitPrior(D), rho=0.5)
+    for anderson in (0, 3):
+        made.clear()
+        x = mr.FixedPoint(block, 4, 0.0, anderson=anderson)(A.N, b)
+        assert x.requires_grad
+        assert len(made) == 5  # the last is recorded
+        assert made[1:] == [2.0] * 4 or _tape._ALONE is None
+
+
+@pytest.mark.parametrize("anderson", [0, 3])
+def test_a_gradient_waits_in_host_memory(anderson, monkeypatch):
+    """As on a card: what the solves of a gradient do not need is away meanwhile, the
+    numbers are the same, and a gradient that somebody else has stays as it is."""
     A, b = well_posed("cpu")
     net = Damp()
 
-    def solve(anderson):
+    def solve(keep=None):
         net.zero_grad()
         block = mr.ADMMBlock(P.ImplicitPrior(net), rho=0.5, cg_tol=1e-7)
-        model = mr.FixedPoint(block, 200, 1e-5, anderson=anderson)
-        x = model(A.N, b)
+        x = mr.FixedPoint(block, 200, 1e-5, anderson=anderson)(A.N, b)
+        if keep is not None:
+            x.register_hook(lambda g: keep.append(g))
         x.abs().square().sum().backward()
-        grads = [p.grad.clone() for p in net.parameters()]
-        return [x.detach(), *grads], model
+        return [x.detach(), *(p.grad.clone() for p in net.parameters())]
 
-    plain, slow = solve(0)
-    want, model = solve(3)
-    for a, c in zip(want, plain, strict=True):
-        assert rel(a, c) < 1e-3
-    assert model.iterations < slow.iterations
-    assert model.backward_iterations < slow.backward_iterations
-    away = []
-
-    def aside(t):
-        away.append(tuple(t.shape))
-        return t.clone()
-
-    monkeypatch.setattr(_stream, "aside", aside)
+    want = solve()
+    away, freed, kept = [], [], []
+    monkeypatch.setattr(_stream, "aside", lambda t: away.append(1) or t.clone())
     monkeypatch.setattr(_stream, "fetched", lambda t, device: t.clone())
-    for a, c in zip(solve(3)[0], want, strict=True):
-        assert torch.equal(a, c)
-    # One image and its residual a step but the last, and nothing beside them.
-    steps = model.iterations + model.backward_iterations - 2
-    assert away.count(tuple(b.shape)) >= 2 * steps
-    assert set(away) == {tuple(b.shape)}
+    resize = torch.UntypedStorage.resize_
+
+    def noted(self, size):
+        freed.append(sys._getframe(1).f_code.co_name)
+        return resize(self, size)
+
+    monkeypatch.setattr(torch.UntypedStorage, "resize_", noted)
+    for keep in (None, kept):
+        freed.clear()
+        for a, c in zip(solve(keep), want, strict=True):
+            assert torch.equal(a, c)
+        assert ("_summed" in freed) == (keep is None and _tape._ALONE is not None)
+    assert away
+    assert rel(kept[0], 2 * want[0]) < 1e-6
+
+
+@pytest.mark.parametrize("room", [2, 3, 6])
+def test_what_is_mixed(room, dtype=torch.complex64):
+    """The next turn starts from the mean with the weights that make the residuals'
+    smallest, of several arrays together."""
+    x = [cplx(5, 7, seed=1).to(dtype), cplx(9, seed=2).to(dtype)]
+    mixed = _native.Mixing(room, x)
+    images, residuals = [], []
+    for k in range(5):
+        now = [cplx(*t.shape, seed=10 * k + i + 3).to(dtype) for i, t in enumerate(x)]
+        kept = [t.clone() for t in now]
+        images.append(torch.cat([t.flatten() for t in now]).to(torch.complex128))
+        before = torch.cat([t.flatten() for t in x])
+        residuals.append(images[-1] - before)
+        off = residuals[-1].norm() / images[-1].norm()
+        assert not mixed(now, x, 1e-3)
+        assert abs(mixed.off - off) < 1e-6
+        assert all(map(torch.equal, now, kept))
+        R = torch.stack(residuals[-room:])
+        w = torch.linalg.solve((R.conj() @ R.T).real, torch.ones(len(R)).double())
+        w = (w / w.sum()).to(torch.complex128)
+        want = w @ torch.stack(images[-room:])
+        assert rel(torch.cat([t.flatten() for t in x]), want) < 1e-5
+    assert mixed([t.clone() for t in x], x, 1e-3)
+
+
+@pytest.mark.parametrize("deep", [True, False])
+def test_an_energy_of_a_network_learns(deep):
+    """``mr.priors.SmoothPrior`` in a block: its weights are the model's, and the fixed
+    point's gradient is that of many steps."""
+    A, b = well_posed("cpu", (6, 8, 9))
+    net = mr.nets.WCRR.pretrained().requires_grad_(True)
+    prior = P.SmoothPrior(net, 0.1, sigma=0.05)
+    block = mr.ADMMBlock(prior, rho=0.5, cg_tol=1e-7)
+    model = mr.FixedPoint(block, 200, 1e-5) if deep else mr.Unrolled(block, 4)
+    ours = {id(p) for p in net.parameters()}
+    assert ours <= {id(p) for p in model.parameters()}
+    x = model(A.N, b)
+    x.abs().square().sum().backward()
+    got = [p.grad.clone() for p in net.parameters()]
+    assert all(g.norm() > 0 for g in got)
+    if deep:
+        net.zero_grad()
+        y = mr.Unrolled(block, 60)(A.N, b)
+        y.abs().square().sum().backward()
+        assert rel(x.detach(), y.detach()) < 1e-3
+        want = [p.grad.flatten() for p in net.parameters()]
+        assert rel(torch.cat([g.flatten() for g in got]), torch.cat(want)) < 1e-2
 
 
 @pytest.mark.parametrize("kind", ["ist", "admm", "pridu", "own"])
@@ -599,6 +722,12 @@ def test_a_step_leaves_nothing_to_the_garbage_collector(name):
 def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
     real = "double" if wide else "float"
     lib = card_on_host.library("solvers", tmp_path, f"-DMRLANG_REAL={real}")
+    same = solver_library("cpu", wide).mrlang_cpu_mix
+    mix = lib.mrlang_cuda_mix
+    mix.restype, mix.argtypes = same.restype, [
+        *same.argtypes[:-1],
+        *[card_on_host.ctypes.c_void_p] * 2,
+    ]
     same = solver_library("cpu", wide).mrlang_cpu_layer
     fn, calls = lib.mrlang_cuda_layer, []
     fn.restype = same.restype
@@ -611,6 +740,7 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
 
     lanczos = solver_library("cpu", wide).mrlang_cpu_lanczos
     card = types.SimpleNamespace(mrlang_cpu_layer=layer, mrlang_cpu_lanczos=lanczos)
+    card.mrlang_cpu_mix = lambda *a: mix(*a[:-1], room.data_ptr(), None)
     A, b = problem("cpu", (16, 12))
     if wide:
         A, b = types.SimpleNamespace(N=Dense(A).N), b.to(torch.complex128)
@@ -636,6 +766,9 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
         for a, c in zip(got, want, strict=True):
             assert rel(a, c) < (1e-11 if wide else 2e-5), name
     assert len(calls) > 5 * len(names)
+    with monkeypatch.context() as m:
+        m.setattr(_native, "solver_library", lambda kind, wide=False: card)
+        test_what_is_mixed(3, torch.complex128 if wide else torch.complex64)
 
 
 @pytest.mark.parametrize("native", [True, False])

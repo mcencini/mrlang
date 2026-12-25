@@ -315,6 +315,11 @@ Tried in ADMM (32^3, 20 iterations) and left out:
   from the converged one after 20 iterations at weights up to 0.01 (9.7e-2); at 0.2 it
   is 7.3e-2 away in place of 4.6e-2, and plain steps end at another image.
 
+For its gradient a proximal step keeps its result alone, on a card in host memory, and
+takes the gradient of the energy there once more in the backward pass. Before, it kept
+the residual of its equation with all that went into it: in a training step of six
+iterations (48^3, rank 4, CPU) 25 images are held now where 38 were, in the same time.
+
 ## Training an unrolled network in a given memory
 
 `mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
@@ -541,10 +546,19 @@ Whole runs of the other two kinds, 256^3, rank 4, 6 or 8 coils, 4 iterations, a1
 | plug-and-play, `mr.admm` | 6.3 | 6201 | 13.1 | 9295 | 22.8 | 5943 |
 | deep equilibrium, a training step | 14.6 | 8152 | 58.2 | 11353 | 100.9 | 7799 |
 
-Cartesian plug-and-play is the same with 8 GB. The deep equilibrium step did not fit
-there: its gradient held 13 images while it solved. It holds 10 since ADMM's state there
-is `z + u` alone (solvers.md, "Deep equilibrium"); not run on a card yet. The radial
-times are from before the two units by parity had cuFFTDx.
+Again at 59da742, with the two units by parity and ADMM's state in the gradient as `z + u`
+alone (solvers.md, "Deep equilibrium"), all with 8 GB:
+
+| 8 GB | Cartesian, s | MiB | radial, s | MiB |
+|---|---|---|---|---|
+| unrolled, a training step | 13.1 | 6815 | 32.9 | 7540 |
+| plug-and-play, `mr.admm` | 6.3 | 6201 | 17.5 | 7276 |
+| deep equilibrium, a training step | 14.3 | 7817 | out of memory | |
+
+The radial deep equilibrium step was 90 MiB short in the step that is recorded: the
+function's schedule holds 2 GB more than the slow one did (3846 MiB against 1890 before
+the step). Since then that step works in the arrays of the one before, as the others do,
+and the gradient's sum waits in host memory; not run on a card yet.
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.

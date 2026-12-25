@@ -236,6 +236,12 @@ A pulse acts at one moment. Where it is long against T2 or TR, as in balanced
 trains, `train.pulse(flip, phase, shape, parts=6)` plays it in pieces that the
 tissue relaxes and precesses between; the train then needs no waits for it.
 
+Where the pulses of a train with one order repeat (balanced, or spoiled in every
+TR), a whole period acts through one matrix (`runtime/repeats.h`, as BART's
+`--sim STM`), found by itself: for T1, T2, B1, B0 and the inversion's efficiency,
+known or fitted. The signal and its derivatives for a thousand pulses of six
+parts at 21 slice positions take about a thirtieth of the time on a CPU.
+
 The operator of a sampled pulse is also there on its own, for pulse design:
 
 ```python

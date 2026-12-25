@@ -184,6 +184,7 @@ def plan(
         if size >= count or small or not worth:
             return None
     few = Places(flat, priors, b, device, max(1, min(size, count)), real)
+    few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
 
@@ -229,6 +230,8 @@ class _Solve:
     #: What it has beside the normal operator: finite differences.
     terms: Sequence[Gradient] = ()
     phase, _own = None, None
+    #: How many arrays like the image the solver holds.
+    held: float = 4
 
     def vectors(self) -> list[torch.Tensor]:
         """The vectors x, r, p and q, the same for all solves."""

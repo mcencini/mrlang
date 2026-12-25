@@ -397,6 +397,11 @@ EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
   return checked(admm(v, *f));
 }
 
+EXPORT int64_t mrlang_cuda_each(Each *f, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(each(v, *f));
+}
+
 EXPORT int64_t mrlang_cuda_gauss_newton(Newton *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(gauss_newton(v, *f));
@@ -405,6 +410,13 @@ EXPORT int64_t mrlang_cuda_gauss_newton(Newton *f, void *scalars, void *stream) 
 EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(layers(v, *f));
+}
+
+/// See `mix`.  1: they moved by less than `tol`.
+EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol, void *scalars,
+                               void *stream) {
+  Cuda v(scalars, stream);
+  return checked(int64_t(mix(v, *m, now, before, tol)));
 }
 
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }

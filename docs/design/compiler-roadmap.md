@@ -338,7 +338,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | whole or in slabs; slab size | `_stream.WHOLE_UP_TO` 32 MiB, `SLAB_TARGET` 16 MiB |
 | doubled grid, frequency sets, pairs, octet, the generated kernel whole or in units | none any more: `_schedules.py` (seconds and bytes of each; speeds on a card provisional until fitted) |
 | line kernels, library transforms, or callbacks inside those | none any more: `_choices.kernel_of`; `MRLANG_LINES=1`, `0` or `callbacks` by hand |
-| segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
+| segments in one coil loop | `segments_in_cache` 1 MiB, `segments_stacked` (0.9, 0.2) |
 | items in one coil loop | none any more in 2-D: `_choices.together`; volumes one by one |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
 | lines to a tile where a launch has few blocks | `spread` in lines.cuh: at least 2.5 blocks a processor |
@@ -781,17 +781,18 @@ A stack of stars with a basis, 64 x 192^2, rank 4, 6 coils, 4 cores
 
 The same on an A40, CG iteration in ms and MiB:
 
-| | 64 x 192^2 | 128 x 256^2 |
-|---|---|---|
-| one 3-D function | 29.3, 288 | 96.0, 1024 |
-| one 2-D function for all slices | 50.1, 504 | 140.0, 1792 |
-| 16 slices at a time | 49.2, 208 | 135.7, 496 |
-| 4 slices at a time | 49.6, 106 | 136.9, 316 |
+| | 64 x 192^2, a launch each | many in one | 128 x 256^2, a launch each | many in one |
+|---|---|---|---|---|
+| one 3-D function | 29.3, 288 | 24.0, 288 | 96.0, 1024 | 81.4, 1024 |
+| one 2-D function for all slices | 50.1, 504 | 20.1, 504 | 140.0, 1792 | 73.0, 1792 |
+| as many slices at a time as fill a kernel (default) | 87.6 | 19.3, 342 | | 69.6, 736 |
+| 16 slices at a time | 49.2, 208 | 19.8, 208 | 135.7, 496 | 69.8, 496 |
+| 4 slices at a time | 49.6, 106 | 20.4, 106 | 136.9, 316 | 72.6, 316 |
 
-The slices need less arithmetic and lost all the same: every slice, coil and
-coefficient was a launch of its own, 3456 a product.  Since then the generated
+The slices need less arithmetic and lost all the same at first: every slice, coil
+and coefficient was a launch of its own, 3456 a product.  Since then the generated
 kernels take many flat images in one launch (`MRLANG_LINES_MANY` in lines.cuh),
-some 70 a product here; not timed yet.
+some 70 a product here, and slices are faster than the volume in less memory.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|

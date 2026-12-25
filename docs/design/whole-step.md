@@ -13,9 +13,9 @@ as calculated.
 | products: what fuses into which kernel | rules (`rules-in-mlir.md`) | MLIR, C++ |
 | solver operations of a block and their transposes | `_tape.py` | Python, runs in C++ |
 | cg, fista, admm | `_native.py`, `solvers.h` | Python and C++ |
-| axis order, solves taken apart | `_layout.py`, `_places.py` | Python |
-| slabs, what waits in host memory | `_stream.py` | Python |
-| the Toeplitz function's schedule | `_schedules.py` | Python |
+| axis order, solves taken apart | `_layout.py`, `_places.py`, `_items.py`; the loop over the parts: `each` in `solvers.h` | asked in Python, runs in C++ |
+| slabs, what waits in host memory | `_stream.py`, `slabs.h` | C++, asked by Python |
+| the Toeplitz function's schedule | `_schedules.py`, `schedules.h` | C++, asked by Python |
 | which patches of a network stay recorded | `_keeping.py` | Python |
 
 Each decides by itself, with a share of the memory it assumes for the others. Two losses
@@ -79,6 +79,7 @@ is part of the plan of the list that runs it.
 | FISTA steps between networks | nothing: one product a step | nothing |
 | frames with samplings of their own, one after another (built, `_items.py`) | Cartesian on four cores: half; radial: the same | the solver's vectors of one frame, not of all |
 | one non-Cartesian volume | nothing from taking apart: every axis is coupled | nothing |
+| the loop over places and frames in C++ (built, `_each.py`) | 0.5 to 1 ms a part, of 1.7 to 2.7 | nothing |
 | planner in C++ | fractions of a millisecond a call | nothing; it is structure |
 
 A network remains PyTorch's: its convolutions cannot be beaten by fusing

@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _items, _layout, _native, _places, _precond, _stream
+from . import _each, _items, _layout, _native, _places, _precond, _stream
 from ._apply import _leading
 from ._autograd import (
     Linearized,
@@ -214,6 +214,14 @@ def _cg(
         parts = _places.plan(normal, [], one, at, iters * count, 4)
         if parts is not None:
 
+            def run(N, b, _, x0, launch):
+                _native.cg(N, b, lam, x0, iters, tol, check, launch=launch)
+
+            given = b[None] if stack is None else stack
+            x = _each.solve(parts, "cg", run, given, x0, tol)
+            if x is not None:
+                return x.view(b.shape)
+
             def part(N, b, _, x0, tol):
                 return _cg(N, b, lam, x0, iters, tol, check)
 
@@ -325,12 +333,7 @@ def max_eig(
     ``estimate_maxeigenval``) it stays below, but 12 products come closer
     than 30 of that (at most 1.4 % below against 3.7 % over Cartesian, radial
     and subspace encodings)."""
-    g = torch.Generator().manual_seed(seed)
-    r = (
-        torch.randn(like.shape, dtype=torch.float32, generator=g)
-        .to(like.device)
-        .to(like.dtype)
-    )
+    r = _native.noise(like, seed)
     normal = _fitted(normal, like)
     with _stream.reserve(like, 4), torch.no_grad():
         if _native.library(like) is not None:
@@ -492,7 +495,18 @@ def fista(
                 return fista(N, c, priors[0], iters=iters, **more)
             return _run_fista(N, c, _counted(priors[0]), start, steps, tol, **how)
 
+        x = None
         if parts is not None:
+
+            def made(N, b, priors, x0, launch):
+                p = _counted(priors[0])
+                _native.fista(N, b, p, x0, steps, tol, check, pqr, None, launch)
+
+            given = b[None] if stack is None else stack
+            x = _each.solve(parts, "fista", made, given, start, tol)
+        if x is not None:
+            x = x if stack is not None else x[0]
+        elif parts is not None:
             x = parts.solve(run, start, tol, stack)
         else:
 
@@ -816,6 +830,20 @@ def admm(
             held = 4 + 2 * len(priors)
             parts = _places.plan(normal, priors, one, at, times, held)
         if parts is not None:
+
+            def run(N, b, priors, x0, launch):
+                G = [p.transform(tuple(b.shape)) for p in priors]
+                inner = {"iters": _inner(cg_iters, None), "tol": cg_tol, "check": 1}
+                given = N, b, [_counted(p) for p in priors], G, rhos, iters, inner, x0
+                more = {"image_only": True, "launch": launch}
+                _native.admm(*given, alpha, balance, hogwild, None, **more)
+
+            shape = tuple(parts.like.shape)
+            fields = any(type(p.transform(shape)) is Strained for p in parts.priors)
+            given = b[None] if stack is None else stack
+            x = None if fields else _each.solve(parts, "admm", run, given, start)
+            if x is not None:
+                return x.view(b.shape)
 
             def part(N, b, priors, x0, _):
                 return admm(N, b, priors, x0=x0, **how)

@@ -5,6 +5,7 @@
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
 pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), rigid
 motion (runtime/rigid.h), series seen by unknown coils (runtime/series.h),
+trains that repeat (runtime/repeats.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
 NVIDIA's compiler, one for CUDA; gradient design and the calls run on the host
@@ -53,6 +54,7 @@ MODULES = (
     "rigid",
     "sampled",
     "series",
+    "repeats",
     "trains",
     "rules",
 )
@@ -62,8 +64,9 @@ VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 HOST_ONLY = ("call", "design", "trains", "rules")
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
 # gradient design decides by comparisons, and gives the same waveform at every
-# instruction level, and as pypulseqpp, only if its arithmetic is the same.
-EXACT = ("design", "trains")
+# instruction level, and as pypulseqpp, only if its arithmetic is the same.  The
+# planner, which is in ``call``, is to choose the same everywhere too.
+EXACT = ("design", "trains", "call")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",

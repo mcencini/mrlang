@@ -928,6 +928,11 @@ EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
   return v.done(admm(v, *f));
 }
 
+EXPORT int64_t mrlang_cpu_each(Each *f, int threads) {
+  Cpu v{threads};
+  return v.done(each(v, *f));
+}
+
 EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
   Cpu v{threads};
   return gauss_newton(v, *f);
@@ -936,4 +941,10 @@ EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
 EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   Cpu v{threads};
   return layers(v, *f);
+}
+
+/// See `mix`.  1: they moved by less than `tol`.
+EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
+  Cpu v{threads};
+  return mix(v, *m, now, before, tol);
 }

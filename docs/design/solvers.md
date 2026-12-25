@@ -182,8 +182,15 @@ states, which took a third of the steps on small problems with IST and
 half as many with ADMM and total variation. Around a small network that does not expand
 (32^3, 4 coils, `tol` 1e-4) 33 steps forward and 42 of the gradient became 17 and 21 with
 `anderson=3`, and 15 and 15 with 5. It keeps ten arrays, of ADMM only `z + u` and what
-that was off by: the image and the residual are those of the last step. On a card they
-wait in host memory where they are large, and come back one at a time.
+that was off by: the image and the residual are those of the last step. The mixing is a
+part of the loop in C++ (`mix` in `runtime/layers.h`), which Python calls by itself where
+the step has a network in it. On a card large arrays of older steps stay in page-locked
+host memory, where the passes read them, so the card holds one array more than without.
+
+While a step of the gradient solves its linear system, three large images wait in host
+memory on a card: the sum so far, the gradient of the loss, and what the network saw. The
+last term is handed to the step, which uses its memory. What is left on the card is what
+the solve itself needs and the caller's own arrays.
 
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
@@ -205,7 +212,7 @@ What makes a whole run lean and fast:
   from `z + u`, which moves by `alpha (image - z)`, and both are at hand within the
   step. So no state is kept to compare with, and a step works in the arrays of the
   last one, as in `mr.Unrolled`. It stops when `z + u` moves by less than `tol` of its
-  norm; other blocks and `anderson` compare all arrays of two states. In C++ the two
+  norm; other blocks compare all arrays of two states, `anderson` those that it mixes. In C++ the two
   norms are numbers of the list (`Step::measure`).
 - **ADMM's state is `w = z + u` alone, also of a network** (`ADMMBlock.settled`). A step
   then begins with the network, `z = D(w)` and `u = w - z`, and ends with the new `w`:
@@ -705,6 +712,14 @@ a step that would raise the cost and shortens the next one; without it every ste
 taken, with a `lam` that falls from step to step (BART). The model and its derivative
 are a callback, once per step. The products with the derivative are programs of compiled
 kernels, as for cg.
+
+With a prior (`irgnm(..., prior=)`, BART's `moba`) the loop is the same one, with fista
+for the linear problems: the largest eigenvalue from ten products, then up to 10, 20,
+40, ... iterations from where the last step ended. It holds no more than fista does
+beside the model. The model with its derivative and the damped operator are made in two
+callbacks a step. T1 maps and four coils from radial data at 192 x 192 in eight steps, on
+four CPU cores: 9.8 s, as with the outer loop in Python, of which the C++ loops were
+97 % already.
 
 The trial point uses the search direction's array, which is free between two linear
 solves, and a derivative is written over the one before it. Against the loop in Python

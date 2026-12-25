@@ -174,9 +174,9 @@ def test_a_mask_alike_along_the_readout_is_not_written_out(monkeypatch, rank):
     assert not shapes
     # A kernel for the whole volume reads all of it, written out once.
     y = E.N(b)
-    assert len(shapes) == (rank > 0)  # else it is a plane for the kernel too
+    assert len(shapes) == 1
     _close(encoding(True).N(b), y, 1e-6)
-    assert E.N(b).equal(y) and len(shapes) == (rank > 0)
+    assert E.N(b).equal(y) and len(shapes) == 1
     _close(copy.deepcopy(E)(b), encoding(True)(b), 1e-6)
 
 

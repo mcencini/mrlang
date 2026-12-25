@@ -26,3 +26,4 @@ runs:
         # The catalog of kernels is written with the rules of this very commit,
         # not with those of the library in the repository.
         cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
+        python tools/build_modules.py src/mrlang/_kernels --only call

@@ -13,6 +13,7 @@ from collections.abc import Sequence
 import torch
 
 from . import _coils, _line_times
+from ._call import extension
 from ._linop import (
     FFT,
     Coils,
@@ -203,6 +204,9 @@ def Sense(  # noqa: N802
             f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)}, "  # noqa: E501
             f"not {image_shape}"
         )
+    several = len(image_shape) > len(spatial) + 1 and basis is None
+    if several and traj is None and positions is None and weights is None and not nufft:
+        return _flattened(maps, image_shape, mask, storage)
     C = _coils.coils_of(maps, image_shape, storage)
     if traj is not None:
         if mask is not None:
@@ -256,6 +260,24 @@ def Sense(  # noqa: N802
     if basis is not None:
         A = Mix(basis.T, (coils, *image_shape), axis=1) @ A
     return A if mask is None else Sampling(mask, A.oshape) @ A
+
+
+def _flattened(maps, image_shape, mask, storage) -> LinearOperator:
+    """``Sense`` on images with several axes in front that share maps (frames of
+    echoes), as one axis: there are kernels for one.  The images are not moved."""
+    from ._shape import Reshape
+
+    ndim = maps.dim() - 1
+    lead, spatial = image_shape[:-ndim], image_shape[-ndim:]
+    together = (math.prod(lead), *spatial)
+    if mask is not None and mask.dim() > ndim:
+        own = tuple(mask.shape[-ndim:])  # sizes of one stay
+        mask = mask.expand(*lead, *own).reshape(-1, *own)
+    inner = Sense(maps, together, mask=mask, storage=storage)
+    lay = Reshape(together, image_shape)
+    E = Reshape((maps.shape[0], *image_shape), inner.oshape) @ inner @ lay
+    E._make_normal = lambda: lay.H @ inner.N @ lay
+    return E
 
 
 def _covered(ndim: int, mask: torch.Tensor, basis) -> tuple[int, ...]:
@@ -580,9 +602,16 @@ def _over_axes(
     together = None
     if traj is not None and count > 1:
         from ._nufft import share_the_card
+        from ._samples import FewSamples, FewSamplesNormal
 
         E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
-        if B is None and _items_together(maps, count, 1, spatial, True):
+        few = None
+        if B is None and maps.dim() == len(spatial) + 1:
+            terms = [(1.0, b._factors()[0]) for b in blocks]
+            few = FewSamples.serves(terms, spatial, traj.device, known=True)
+        if few:
+            together = lambda: FewSamplesNormal(FewSamples(terms), maps)  # noqa: E731
+        elif B is None and _items_together(maps, count, 1, spatial, True):
             # 4 CPU cores, 8 coils, 6 items: 128^2 9.1 ms item by item, 6.5
             # together (4 kernels for 24); 48^3 179 against 185 ms.
             transforms = [b._factors()[0] for b in blocks]
@@ -717,26 +746,6 @@ def _stack(traj, weights, spatial):
     return plane[0].contiguous(), w
 
 
-#: The one-operator form of segments along the readout is taken when the
-#: samples of one coil are at least this many times the voxels, for L
-#: segments: ``SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * L``.  Its normal costs
-#: transforms per segment and a matrix per pair, whatever the samples; the
-#: chains cost two NUFFTs per segment.  Measured on 4 CPU cores, 8 coils,
-#: 64^3: 1,024k samples, L = 2, 4, 8: 269, 675, 2103 ms against 743, 1553,
-#: 2738 ms; 102k samples, L = 4: 658 against 221 ms.  Not yet measured on a
-#: card.
-SEGMENTS_FROM = (0.9, 0.2)
-
-
-#: Cartesian segments go through one coil loop while the stack of images,
-#: coils x segments x voxels, is at most this many bytes.  4 CPU cores, the
-#: normal: 4 coils, 32^2, 8 segments (0.25 MiB) 0.2 ms against 0.8 ms for the
-#: chains; 8 coils, 192^2, 2 segments (4.5 MiB) 4.7 against 1.7 ms, and 8
-#: segments 12.6 against 5.3; 48x64x64, 8 segments, 105 against 29 ms.  The
-#: larger stack leaves the cache.  Not measured on a card.
-SEGMENTS_TOGETHER = 1 << 20
-
-
 def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     """``Segmented`` as one operator: the images times ``c`` are a stack
     through one coil loop and one transform (or two, with a wave), and ``b``
@@ -750,12 +759,12 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
-            least = SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * count
-            if math.prod(samples.samples) < least * math.prod(encoding.ishape):
+            sizes = math.prod(samples.samples), math.prod(encoding.ishape)
+            if not extension().segments_stacked(count, *sizes):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
-            if 8 * count * largest > SEGMENTS_TOGETHER:
+            if not extension().segments_in_cache(count, largest):
                 return None
     device = (samples.traj if samples is not None else as_given(chain[-1])).device
     b, c = b.to(device), c.to(device)
@@ -822,10 +831,10 @@ def Segmented(  # noqa: N802
     Over ``Sense(maps, mask=...)`` without a basis the segments likewise go
     through one coil loop and one transform, ``b`` adding them at every
     sample; by default only while that stack of images is small
-    (``SEGMENTS_TOGETHER``).
+    (``cost::segments_in_cache``).
 
     ``form`` is "auto" (the one operator where it fits and the samples are
-    many enough for it to be the faster normal, see ``SEGMENTS_FROM``),
+    many enough for it to be the faster normal, see ``cost::segments_stacked``),
     "basis" (the one operator wherever it fits) or "chains".
     """
     if form not in ("auto", "basis", "chains"):
