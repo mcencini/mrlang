@@ -4018,6 +4018,32 @@ def test_compiled_solver_over_the_cpu_line_kernels():
     assert rel(got, want) < 1e-4
 
 
+def test_a_mask_beside_the_phases_of_slices_is_seen_as_regular_lines():
+    """Slices excited together under a mask of every third line: the mask goes
+    into the phases, so that slices and lines fold; one that wants a gradient
+    stays, and gets it."""
+    from mrlang import _encodings, _lattice
+
+    g = torch.Generator().manual_seed(5)
+    y = torch.arange(24)
+    maps = torch.randn(3, 4, 24, 20, dtype=torch.complex64, generator=g)
+    mask = (y % 3 == 1).float()[:, None].expand(24, 20).contiguous()
+    phase = torch.exp(2j * torch.pi * torch.arange(3)[:, None, None] * y[:, None] / 3)
+    x = torch.randn(3, 24, 20, dtype=torch.complex64, generator=g)
+    A = mr.Sense(maps, mask=mask, slice_phase=phase)
+    live = mask.clone().requires_grad_()
+    B = mr.Sense(maps, mask=live, slice_phase=phase)
+    runs = _lattice._with_bands(A.N._factors())
+    assert sum(isinstance(f, tuple) for f, _ in runs) == 2
+    assert _encodings._asks_gradient(live) and not _encodings._asks_gradient(mask)
+    want = B(x)
+    assert rel(A(x), want.detach()) < 1e-6
+    assert rel(A.N(x), B.H(want).detach()) < 1e-5
+    want.abs().square().sum().backward()
+    assert live.grad is not None and live.grad[0].abs().max() == 0
+    assert live.grad[1].abs().max() > 0
+
+
 @pytest.mark.parametrize("splits", [1, 2, 3])
 @pytest.mark.parametrize("rank", [0, 3])
 def test_zero_filled_normal_a_unit_at_a_time(splits, rank):
