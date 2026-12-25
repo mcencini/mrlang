@@ -779,6 +779,15 @@ def folds(sets: int, places: int, length: int, transformed: bool) -> bool:
     return bool(ask(sets, places, length, int(transformed)))
 
 
+def transforms(length: int) -> bool:
+    """Whether the card's line kernels transform lines of this length themselves."""
+    ask = getattr(lines(), "mrlang_lines_takes", None)
+    if ask is None:
+        return False
+    ask.argtypes, ask.restype = [ctypes.c_int64], ctypes.c_int
+    return bool(ask(length))
+
+
 def _panel_kernel(text: str, plain):
     """The line kernel of a form with the host as its target, where one was
     built: the plain kernel's arguments, and 1 or 4 where it does not take

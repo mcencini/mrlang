@@ -181,7 +181,10 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    (`runtime/cuda/lines/columns.cuh`), with whole transforms along y and z in a core's
    cache. This is every Cartesian normal of that kind, not only motion: 12 coils at
    32 x 432 x 496 with random lines take 249 ms and 62 MiB instead of 597 and 104. Small
-   volumes keep whole transforms (`_cost.columned`). A card still transforms whole lines.
+   volumes keep whole transforms (`_cost.columned`). On a card the same product is three
+   passes over one coil's volume where a transform along all axes is five. Right on a
+   processor and compiled by nvcc; off (`MRLANG_COLUMNS=1` turns it on) until it is timed
+   on a card (`src/tests/bench_motion_generated.py`).
 4. **Maps as kernels along y** (`ShotSense(kernels=)`): the spectrum made once and moved for
    each coil. No operator of the dialect says that.
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
@@ -193,7 +196,7 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    (`MRLANG_LINES_MANY`).
 
 On a processor the generated way is now as lean as the handmade one and 1.3 to 1.8 times
-as fast. Until 6 is measured and a card has 3 as well, `ShotSense` keeps
+as fast. Until 1 is done and 3 and 6 are measured on a card, `ShotSense` keeps
 its handmade kernels.
 
 ### Wavelets on a processor

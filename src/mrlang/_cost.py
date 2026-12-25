@@ -85,17 +85,18 @@ def shortened(device, together: bool = True) -> bool | None:
     return True if device.type == "cpu" or together else None
 
 
-def columned(coils: int, image) -> bool:
-    """Whether a pattern alike along the readout goes a few places of it at a time
-    through all coils on a processor, without the transform there
-    (``_layout.columns``).
+def columned(coils: int, image, card: bool = False) -> bool:
+    """Whether a pattern alike along the readout goes without the transform there:
+    on a processor a few places at a time through all coils, on a card a coil at a
+    time in three passes for five (``_layout.columns``).
 
+    Not timed on a card yet, which keeps whole transforms so far.
     ``MRLANG_COLUMNS`` = 0 or 1 decides for all.
     """
     asked = os.environ.get("MRLANG_COLUMNS")
     if asked in ("0", "1"):
         return asked == "1"
-    return extension().columned(coils, tuple(image))
+    return not card and extension().columned(coils, tuple(image))
 
 
 def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:
