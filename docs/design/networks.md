@@ -358,7 +358,10 @@ the filters reach on both sides: at 256^2 and four planes a part twice the work,
 432x496 and two planes three times. Now what entered a filter waits a few planes until its
 derivative comes back (`_wcrr._Pull`), and no plane is filtered twice. The numbers are the
 same to 1e-5. On the CPU, 2 x 64 x 192^2, eight planes a part, it is within 10 % of
-before: 2.7 of 6.8 s are the filters, 1.9 the weights' sums, 1.3 the potential.
+before: 2.7 of 6.8 s are the filters, 1.9 the weights' sums, 1.3 the potential.  The
+potential was computed a channel at a time, since a compiler does not reorder a sum of
+floats unasked; 16 at once (`MRLANG_CHANNELS` in runtime/potential.h) it takes 0.2 s: the
+weights' gradient 6.1 to 5.0 s, energy and gradient of the same images 1.6 to 1.25.
 
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
