@@ -44,7 +44,7 @@ from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._fixed_point import FixedPoint
 from ._grappa import Grappa, SliceGrappa
-from ._joint import JointCoils, LookLocker, SmoothMaps
+from ._joint import JointCoils, LookLocker, SmoothMaps, SmoothUnknown
 from ._linop import (
     FFT,
     Coils,
@@ -188,6 +188,7 @@ __all__ = [
     "fat_signal",
     "JointCoils",
     "SmoothMaps",
+    "SmoothUnknown",
     "gauss_newton",
     "irgnm",
     "IRGNMBlock",

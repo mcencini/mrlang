@@ -358,6 +358,18 @@ fit maps of any unit, and `relax=(4, 0.5)` goes half way in the first four
 steps. `tests/bench_bart_bloch.py` maps T1 and T2 from 1000 pulses of
 inversion-recovery bSSFP, one spoke each, with 21 slice positions.
 
+Fits with the flip angle as a smooth map, as `moba --bloch` does for FLASH, put
+the map's few frequencies in front of the model. Images whose spokes come from
+several pulses are the means of theirs (`av-spokes`), which costs nothing more
+than the train:
+
+    M = seq.operator((n, n), "B1", "T1", known={"T2": 1000.0}, rates=("T1",),
+                     scale={"B1": 0.1}, around={"B1": 1.0}, basis=means)
+    G = mr.JointCoils(M @ mr.SmoothUnknown(M.ishape, 0, 44.0, 22.0), coils)
+
+`tests/bench_bart_flash.py` has it whole, on the data of BART's example with
+both programs.
+
 Echoes that decay and turn are `mr.MultiEcho`, BART's `moba -G` and `moba -T`:
 water, or water and fat, R2* (one, or one of fat's own) and the field in Hz, or
 spin echoes without a field. `smooth=(222.0, 32.0)` keeps the field map smooth as
