@@ -1008,8 +1008,8 @@ every set at once holds 5 GiB of function and 3 GiB of volumes.
 | --- | --- |
 | sets, triangle, real, bfloat16 (`low_memory`), reach, coil kernels | ported |
 | function streamed a set at a time, two slots (`_SetWalk`) | ported, with the plain set kernels (cuFFT between passes) |
-| pair kernels (`_paired.Pairs`) | ported, but the port keeps all eight sets on the card: bartorch's slots and bfloat16-by-default were left out. A regression against bartorch, to be closed first. |
-| generated line kernels | every set at once only; never the default on a card |
+| pair kernels | were ported, and left again on 2026-12-25 for generated line kernels in units (`rules-in-mlir.md`, "Pairs and octet") |
+| generated line kernels | every set at once or in units, chosen by the predicted time and memory |
 
 ### What follows
 
