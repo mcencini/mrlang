@@ -61,6 +61,26 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
   stay in the cache beside the maps read meanwhile, 3.4 MiB and more do not.
 - **Without the transforms** 192^2 takes 4.0 of 4.6 ms and 256^2 10.2 of 10.9. The time is moving
   data. Making the arithmetic faster gains nothing here.
+- **Lines straight between the cache and a thread's registers** (`straight.h`), without the trip
+  through shared memory at either end, are slower by themselves: 256^2 17.3 ms for 10.8. With the
+  **length known to the compiler** alone 0.5 to 4 % are gained. Both together, 8 coils, ms:
+
+  | slices | before | both |
+  |---|---|---|
+  | 256 x 128^2 | 2.64 | 2.06 |
+  | 192 x 192^2 | 4.41 | 4.16 |
+  | 256 x 256^2 | 10.80 | 11.20 |
+  | 128 x 320^2 | 9.86 | 8.02 |
+  | 96 x 384^2 | 14.65 | 12.61 |
+  | 128 x 192^2, zero-filled, 384 points | 6.36 | 5.27 |
+
+  The memory is the same. So 128, 320 and 384 have kernels of their own. More lengths cost more than
+  they gain: with 192 and with a matrix across coefficients the library grew by 5 MB, packed.
+- **The y and x axes of a 3-D volume** in one trip, plane after plane between the passes along z:
+  by hand, one coil, ms, for today's three passes: rank 4 192^3 16.0 for 11.4 and 256^3 39.8 for 25.4,
+  rank 1 192^3 2.13 for 2.62 and 256^3 6.37 for 5.67. At rank 4 it is slower even without the
+  transforms, as only one plane fits the card at a time. The traffic alone had promised a gain of
+  1.8 to 2. Not built.
 - **`__builtin_assume(__isShared(p))`** made the compiler delete half of the arithmetic, and the
   kernel never ended. Tables go to functions as plain pointers instead.
 
