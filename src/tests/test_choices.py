@@ -9,7 +9,16 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _counts, _host, _runtime, _wisdom
+from mrlang import (
+    _choices,
+    _cost,
+    _counts,
+    _host,
+    _lattice,
+    _runtime,
+    _stream,
+    _wisdom,
+)
 from mrlang._linop import FFT, Coils, Diagonal, Pad, Sampling, _Compose
 
 HOST = torch.device("cpu")
@@ -462,3 +471,23 @@ def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
         monkeypatch.setattr(_stream, "available", lambda _, r=room: r * volume)
         assert _choices.kernel_of(op, "form", runs, device, ways) == "callbacks"
     assert not trials or _wisdom.on()
+
+
+@pytest.mark.parametrize("places, one_pass", [(3, True), (7, False)])
+def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_pass):
+    """Where the library has one, without a trial and whatever the formula says."""
+    lines, n = 2 * places, 6
+    mask = torch.zeros(1, lines, 1)
+    mask[:, ::places] = 1
+    N = mr.Sense(torch.ones(4, 1, lines, n, dtype=torch.complex64), mask=mask).N
+    monkeypatch.setattr(_cost, "shortened", lambda *a: True)
+    op = _lattice.stand_in(N, HOST)
+    assert op is not N and _choices._folds(op)
+    monkeypatch.setattr(_runtime, "folds", lambda *of: one_pass)
+    monkeypatch.setattr(
+        _choices, "predicted", lambda op, way, _: {"plain": 1}.get(way, 2)
+    )
+    monkeypatch.setattr(_stream, "available", lambda _: 1 << 30)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    way = _choices.kernel_of(op, "form", None, torch.device("cuda"))
+    assert way == ("lines" if one_pass else "plain")
