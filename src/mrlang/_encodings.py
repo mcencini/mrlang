@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _coils
+from . import _coils, _line_times
 from ._linop import (
     FFT,
     Coils,
@@ -20,6 +20,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Pad,
+    RealPart,
     Sampling,
     _Adjoint,
     _product,
@@ -785,6 +786,18 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     return out
 
 
+def _without_real_part(encoding: LinearOperator):
+    """``encoding`` as what follows an image of known phase (``RealImage``), and that
+    image; or ``encoding`` and None."""
+    factors = encoding._factors()
+    at = next((i for i, f in enumerate(factors) if isinstance(f, RealPart)), 0)
+    if at == 0:
+        return encoding, None
+    while at > 1 and getattr(factors[at - 1], "_view", False):
+        at -= 1
+    return _product(factors[:at]), _product(factors[at:])
+
+
 def Segmented(  # noqa: N802
     encoding: LinearOperator,
     b: torch.Tensor,
@@ -823,6 +836,9 @@ def Segmented(  # noqa: N802
             f"segments are b (L, *samples) and c (L, *image) with one L, not "
             f"{tuple(b.shape)} and {tuple(c.shape)}"
         )
+    encoding, real = _without_real_part(encoding)
+    if real is not None:  # the segments are phases: before the imaginary part goes
+        return Segmented(encoding, b, c, form) @ real
     count = int(b.shape[0])
     if form != "chains":
         together = _segments_together(encoding, b, c, form)
@@ -848,25 +864,53 @@ def FieldCorrected(  # noqa: N802
     segments: int = -1,
     method: str = "svd",
     coefficients: tuple[torch.Tensor, torch.Tensor] | None = None,
+    tolerance: float = 1e-4,
 ) -> LinearOperator:
-    r"""Off-resonance-corrected encoding, by time segmentation.
+    r"""Off-resonance-corrected encoding.
 
     A voxel off resonance by ``f`` Hz accrues the phase ``exp(2 pi i f t)``
-    at sample time ``t``; the exact operator is approximated by
-    ``sum_l diag(b_l) E diag(c_l)`` (see ``Segmented``).  As bartorch's
-    ``FieldCorrected`` (src/bartorch/linop/_mri.py): the factors are fitted
-    by ``mri-nufft`` (``pip install mri-nufft``) over 1024 bins of the field
-    map, or given as ``coefficients=(b, c)``.
+    at sample time ``t``.  ``field_map`` broadcasts over the image,
+    ``readout_time`` (seconds) over one coil's samples; ``mask`` is the field
+    map's support.
 
-    ``field_map`` broadcasts over the image, ``readout_time`` (seconds) over
-    one coil's samples; ``mask`` is the field map's support; ``segments=-1``
-    lets the fit choose; ``method`` is "svd", "mti" or "mfi".
+    Where the time depends on the phase-encode line alone, as in echo-planar
+    imaging (``readout_time`` of shape ``(lines, 1)``), and the encoding is
+    Cartesian, the operator is exact: a small matrix for every place along the
+    readout (``_line_times.py``).
+
+    Else it is approximated by time segments, ``sum_l diag(b_l) E diag(c_l)``
+    (see ``Segmented``): as few as keep the phase of every voxel and sample
+    within ``tolerance``.  With ``segments`` given, or ``method`` "mti" or "mfi",
+    the factors are fitted by ``mri-nufft`` (``pip install mri-nufft``) over 1024
+    bins of the field map, as in bartorch's ``FieldCorrected``
+    (src/bartorch/linop/_mri.py).  Or they are given as ``coefficients=(b, c)``.
     """
     if coefficients is not None:
         b, c = coefficients
         return Segmented(encoding, b, c)
     if field_map is None or readout_time is None:
         raise ValueError("give a field map and readout times, or coefficients")
+    encoding, real = _without_real_part(encoding)
+    if real is not None:  # off resonance has a phase: before the imaginary part goes
+        given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)
+        return FieldCorrected(encoding, field_map, readout_time, **given) @ real
+    if segments == -1 and method == "svd":
+        field = torch.broadcast_to(torch.as_tensor(field_map), encoding.ishape)
+        support = None
+        if mask is not None:
+            support = torch.as_tensor(mask).to(field.device) != 0
+            support = torch.broadcast_to(support, field.shape)
+            field = torch.where(support, field, 0.0)
+        inside = field if support is None else field[support]
+        if inside.numel() and bool(inside.min() == inside.max()):
+            raise ValueError(ONE_VALUE)
+        made = _line_times.with_line_times(encoding, field, readout_time)
+        if made is not None:
+            return made
+        b, c = _line_times.fitted(
+            field, torch.as_tensor(readout_time), inside, tolerance
+        )
+        return Segmented(encoding, b, c)
     try:
         import numpy as np
         from mrinufft.extras import get_orc_factorization
@@ -893,10 +937,7 @@ def FieldCorrected(  # noqa: N802
         .astype(bool)
     )
     if flat_map[support].size and 0.0 == float(np.ptp(flat_map[support])):
-        raise ValueError(
-            "a field map with one value has nothing to segment: demodulate the "
-            "samples or chain one Diagonal instead"
-        )
+        raise ValueError(ONE_VALUE)
     b, c, _ = get_orc_factorization(method)(
         flat_map, flat_times, support, L=segments, n_bins=FIELD_MAP_BINS
     )
@@ -909,6 +950,11 @@ def FieldCorrected(  # noqa: N802
 #: (bartorch's FIELD_MAP_BINS: mri-nufft's own choice bins coarsely enough to
 #: change exp(i w t) by up to 5 %).
 FIELD_MAP_BINS = 1024
+
+ONE_VALUE = (
+    "a field map with one value has nothing to segment: demodulate the "
+    "samples or chain one Diagonal instead"
+)
 
 
 def _with_sets(

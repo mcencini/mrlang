@@ -168,6 +168,8 @@ def plan(
     count, plane = flat.image[0], flat.image[-2:]
     if (asked or 0) > 1:
         size = asked
+    elif getattr(flat, "always", False):
+        size = flat.at_once
     elif device.type == "cuda":
         arrays = flat.coils + flat.count * (vectors + 2)
         one = b.element_size() * math.prod(plane) * arrays
