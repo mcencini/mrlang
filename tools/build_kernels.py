@@ -453,14 +453,12 @@ def catalog() -> list[mr.LinearOperator]:
         for mask, storage in itertools.product(
             (None, r(*small)), (None, torch.bfloat16)
         ):
-            A = _encodings._slices(
-                c(2, 1, *small), (2, *small), mask, c(2, *small), storage
-            )
+            image, row = (2, *small), c(1, 2, *small)
+            A = _encodings._slices(c(2, 1, *small), image, mask, None, storage, row)
             ops.extend([A @ X, X.H @ A.H, X.H @ A.N @ X])
             # The same with weights along the readout alone, also for one coil.
             line = c(2, *(1,) * (ndim - 1), 2)
             for count in (2, 1) if storage is None else (2,):
-                image = (2, *small)
                 row = _encodings._row(line, image)
                 A = _encodings._slices(
                     c(count, 1, *small), image, mask, None, storage, row
