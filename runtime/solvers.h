@@ -434,6 +434,7 @@ struct Prox {
   Prox *each;            // PROX_LIST: none of them PROX_HOST
   int64_t from;          // in such a list, the first entry of its part
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
+  void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -537,6 +538,68 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   }
   }
   return 1;
+}
+
+/// z <- the transpose of the derivative of prox(point), applied to z; `point` is kept.
+/// For PROX_WAVELET, whose buffer has room for two arrays of coefficients, and
+/// PROX_LOW_RANK.  To `slot`, unless negative, the derivative by the threshold of
+/// Re <z, prox(point)>.
+template <class V>
+int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, int64_t turn,
+              int slot) {
+  const double t = g.weight * step;
+  int64_t none[MAX_RANK] = {};
+  const int64_t *shift =
+      g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : none;
+  void *const room = g.coefficients < 0 ? nullptr : buffers[g.coefficients];
+  if (t <= 0)
+    return 0;
+  if (g.kind == PROX_LOW_RANK && g.derivative) {
+    if (g.shifts)
+      for (int k = 0; k < g.rank; ++k)
+        g.table[6 * k + 3] = shift[k];
+    return v.low_rank_back(g.derivative, point, g.rank, g.table, t, z, room, slot);
+  }
+  if (g.kind != PROX_WAVELET)
+    return 1;
+  int64_t dense[MAX_RANK], inside[MAX_RANK], whole = 1;
+  for (int64_t k = g.rank - 1, a = 1; k >= 0; --k) {
+    dense[k] = a;
+    inside[k] = whole;
+    a *= g.shape[k];
+    whole *= g.whole[k];
+  }
+  cx *const p = static_cast<cx *>(room), *const q = p + whole;
+  // The step is S T W, with the synthesis S.  Its transpose is W^H T S^H, where S^H is an
+  // analysis with the second pair of filters, and W^H a synthesis with the first.
+  auto analysis = [&](void *image, cx *c, const float *filters, int mode) {
+    if (g.levels) { // what lies between the bands stays as it is
+      v.zero(c, whole);
+      Prox h = g;
+      h.filters = filters;
+      h.modes[0] = h.modes[1] = mode;
+      if (int done = v.levels(h, image, c, shift, 0.0, true, false); done != 2)
+        return done;
+    }
+    v.roll(image, dense, c, inside, g.rank, g.shape, shift, 1);
+    return v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, filters, g.taps, mode);
+  };
+  if (analysis(point, p, g.filters, g.modes[0]) ||
+      analysis(z, q, g.filters + 2 * g.taps, g.modes[0] & g.modes[1]))
+    return 1;
+  v.tangent(q, p, t, 0, g.layout, slot);
+  const int mode = g.modes[0] | g.modes[1];
+  if (g.levels && g.modes[0] == (g.modes[0] & g.modes[1])) { // no mirror
+    Prox h = g;
+    h.filters = g.filters - 2 * g.taps; // those of the way back come second there
+    h.modes[1] = mode;
+    if (int done = v.levels(h, z, q, shift, 0.0, false, true); done != 2)
+      return done;
+  }
+  if (v.wavelet(g.function, q, g.rank, inside, g.back, g.count, g.filters, g.taps, mode))
+    return 1;
+  v.roll(q, inside, z, dense, g.rank, g.shape, shift, -1);
+  return 0;
 }
 
 // --- FISTA ------------------------------------------------------------------------

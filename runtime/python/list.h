@@ -231,10 +231,13 @@ PyObject *step_real(Step &step, int what, int real) {
   return none();
 }
 
-PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room) {
+PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room,
+                        mrlang::list::Shape behind) {
   if (PyErr_Occurred())
     return nullptr;
-  described(step, what).room = std::move(room);
+  auto &w = described(step, what);
+  w.room = std::move(room);
+  w.behind = std::move(behind);
   return none();
 }
 
@@ -333,7 +336,8 @@ PyMethodDef step_methods[] = {
                             "array it makes; a dual has the next one"),
     python<step_start>("start", "start(x0): of the solve that was added last"),
     python<step_resume>("resume", "resume(e, b): the same solve's; its last residual's number"),
-    python<step_measure>("measure", "measure(v, k): adds the square of an array's norm to number k"),
+    python<step_measure>("measure",
+                         "measure(v, k): adds the square of an array's norm to number k"),
     python<step_key>("key", "key(): what was added, as bytes"),
     python<step_near>("near", "near(what, image, result, axes, plain, back, grid): a pass over "
                               "neighbours"),
@@ -342,13 +346,15 @@ PyMethodDef step_methods[] = {
     python<step_system>("system", "system(what, identities, terms, tol, iters, apart): of a solve"),
     python<step_real>("real", "real(what, real): of a solve whose solutions are real images, "
                               "what drops an imaginary part"),
-    python<step_proximal>("proximal", "proximal(what, room): of a proximal step, the shape of the "
-                                      "array it works in"),
+    python<step_proximal>("proximal", "proximal(what, room, behind): of a proximal step, the "
+                                      "shape of the array it works in, and that of its "
+                                      "derivative's"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
-    python<step_repeated>("repeated", "repeated(state, tested, mixed, rough): the step again and again, "
-                                      "whose outputs are these inputs of the next"),
+    python<step_repeated>("repeated",
+                          "repeated(state, tested, mixed, rough): the step again and again, "
+                          "whose outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
     python<step_adjoint>("adjoint",
@@ -393,12 +399,14 @@ PyObject *compiled_programs(const Compiled &list) {
       all.push_back({n.what, n.adjoint});
   return object(all);
 }
-/// Its proximal steps, one after another: (what, the place it works in or -1)
+/// Its proximal steps, one after another: (what, the place it works in or -1), and
+/// for the derivative of one (-1 - what, place).
 PyObject *compiled_steps(const Compiled &list) {
   std::vector<std::pair<int, int>> all;
   for (const Node &n : list.steps)
-    if (n.kind == mrlang_solvers::STEP)
-      all.push_back({n.what, n.room[0] == NONE ? NONE : list.cell[n.room[0]]});
+    if (mrlang::list::proximal(n))
+      all.push_back({n.kind == mrlang_solvers::STEP ? n.what : -1 - n.what,
+                     n.room[0] == NONE ? NONE : list.cell[n.room[0]]});
   return object(all);
 }
 /// The linear system it solves, or -1
@@ -422,7 +430,7 @@ PyObject *compiled_bind(Compiled &list, std::vector<Address> programs, Address s
   for (std::size_t k = 0; !PyErr_Occurred() && k < list.steps.size(); ++k) {
     if (list.steps[k].kind == mrlang_solvers::SOLVE)
       list.ops[k].system = static_cast<mrlang_solvers::System *>(system.at);
-    if (list.steps[k].kind == mrlang_solvers::STEP) {
+    if (mrlang::list::proximal(list.steps[k])) {
       if (j == steps.size())
         PyErr_SetString(PyExc_ValueError, "fewer proximal steps than the list has");
       else

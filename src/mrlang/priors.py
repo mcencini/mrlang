@@ -33,6 +33,7 @@ from ._field import Strained
 from ._infimal import Pair
 from ._linop import Gradient, LinearOperator
 from ._priors import (
+    _low_rank_room,
     _low_rank_table,
     _LowRankStep,
     _shrink_in_place,
@@ -277,6 +278,10 @@ class Wavelet(Prior):
         if shifts is not None:
             out = torch.roll(out, [-s for s in shifts], self.axes)
         return out
+
+    def _strengths(self, shape):
+        """The threshold of ``prox(v, 1)``."""
+        return self.weight
 
     def _strength(self, shape):
         return self._thresholds(shape, self.joint_axes)
@@ -540,6 +545,22 @@ class LocallyLowRank(Prior):
             count = math.prod(rest) * math.prod(places)
         width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
         return block, sizes, self.weight * width
+
+    def _strengths(self, shape):
+        """The threshold of ``prox(v, 1)``."""
+        return self._grid(shape)[2]
+
+    def _derived(self, shape, device) -> tuple[int, ...] | None:
+        """The shape of the array that the compiled derivative works in, or None
+        where there is none."""
+        block = self._grid(shape)[0]
+        how = shape, device.type, block, self.axes, self.joint_axes
+        table = _low_rank_table(*how, window=self._window())
+        if not _LowRankStep.covers(device.type, table, self._window()):
+            return None
+        if self._window() is None:
+            return ()
+        return (_low_rank_room(device.type, table, True),)
 
     def _strength(self, shape):
         block, _, weight = self._grid(shape)

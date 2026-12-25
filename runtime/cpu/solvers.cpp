@@ -877,6 +877,18 @@ struct Cpu : Passes<Cpu> {
     return reinterpret_cast<Fn>(f)(z, rank, table, static_cast<float>(t), room, threads) != nullptr;
   }
 
+  int low_rank_back(void *f, void *point, int rank, const int64_t *table, double t, void *z,
+                    void *room, int slot) {
+    flush();
+    using Fn = const char *(*)(void *, int, const int64_t *, float, void *, double *, void *, int);
+    double slope = 0;
+    const bool bad =
+        reinterpret_cast<Fn>(f)(point, rank, table, float(t), z, &slope, room, threads);
+    if (slot >= 0)
+      slots[slot] = slope;
+    return bad;
+  }
+
   /// A card's way to do a level (cuda/wavelet.cu).  Here the steps join the trips.
   int levels(const Prox &, void *, void *, const int64_t *, double, bool, bool) { return 2; }
   int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,

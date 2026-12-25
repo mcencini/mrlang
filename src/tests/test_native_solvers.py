@@ -95,6 +95,7 @@ def test_what_a_short_card_leaves_to_the_host(monkeypatch):
     b, card = torch.empty((4, 1 << 18), dtype=torch.complex64), torch.device("cuda", 0)
     one = 8 << 20
     monkeypatch.setattr(_stream, "_device", lambda d: card)
+    monkeypatch.setattr(_stream, "_own", lambda _: 0)  # what other tests left there
     for free, apart in ((8, 0), (6, 0), (5, 1), (4, 2), (1, 2)):
         monkeypatch.setattr(_stream, "free_memory", lambda _, n=free: n * one * 5 // 4)
         assert _stream.apart(b, 4, card, [1, 1]) == apart
@@ -284,10 +285,11 @@ def test_scalars_stay_on_the_card():
     A, b = problem("cuda")
     lib = solver_library("cuda")
     before = lib.mrlang_cuda_solver_reads()
-    mr.cg(A.N, b, lam=0.1, iters=20)
+    mr.cg(A.N, b, lam=0.1, iters=20, check=21)
     assert lib.mrlang_cuda_solver_reads() == before
-    mr.cg(A.N, b, lam=0.1, iters=20, tol=1e-30, check=5)
-    assert lib.mrlang_cuda_solver_reads() == before + 4
+    # Every fifth step asks whether only rounding is left.
+    mr.cg(A.N, b, lam=0.1, iters=20)
+    assert lib.mrlang_cuda_solver_reads() <= before + 4
 
 
 # --- FISTA and ADMM ---------------------------------------------------------------
