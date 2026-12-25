@@ -292,6 +292,26 @@ The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` 
 point `p`, in the same form. Forward and backward through total variation at 96^3
 with 8 coils the peak fell from 204 to 151 MiB.
 
+### A stack of images
+
+The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior
+looks from one image to the next, every image is a problem of its own (`_places.images`): one after the
+other, in the working memory of one, and if the solve goes a few places at a time, the coil maps of these
+places are brought once for all images. A prior along the stack (`joint_axes=(0,)`, differences over
+time) keeps it one problem, as do a monitor, residuals and, in ADMM, a derivative.
+
+12 coils, 40 x 270 x 310, 3 x 2 with partial Fourier 6/8, 4 frames, 4 cores, ms a frame and MiB beside the
+answer, as one problem and one by one:
+
+| | as one | one by one |
+|---|---|---|
+| `cg`, 10 iterations (one by one before too, maps brought for every frame) | 468, 53 | 387, 27 |
+| `fista`, L1, 10 iterations | 678, 359 | 427, 24 |
+| `admm`, total variation, 4 x 5 iterations | 1456, 665 | 688, 29 |
+
+FISTA and ADMM keep what a derivative needs only if one can be asked for (`_reaches`), and not whenever
+PyTorch records, which is its default.
+
 ### Total generalized variation
 
 `priors.TotalGeneralizedVariation` is BART's `tgv_reg` (`src/iter/tgv.c`):
