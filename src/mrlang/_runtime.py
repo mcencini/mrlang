@@ -438,6 +438,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("downhill", i64, [ptr, ptr]),
                 ("layer", i64, [ptr]),
                 ("descent", i64, [ptr]),
+                ("lbfgs", i64, [ptr]),
                 ("halve", None, [ptr, ptr, i64]),
                 ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
@@ -447,7 +448,9 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             ):
                 if wide and name.startswith("varpro"):
                     continue
-                fn = getattr(lib, f"mrlang_{kind}_{name}")
+                fn = getattr(lib, f"mrlang_{kind}_{name}", None)
+                if fn is None and name == "lbfgs":  # of a library built before it
+                    continue
                 fn.restype, fn.argtypes = result, args + where
             if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
                 lib.mrlang_cpu_shrink.restype = None

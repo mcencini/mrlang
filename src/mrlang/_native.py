@@ -2095,12 +2095,7 @@ class Moving:
         own.wide = int(x.dtype in (torch.float64, torch.complex128))
         own.n *= 1 + own.pairs
         groups = None if prior is None else self._constrain(prior)
-        own.halves = int(
-            halves()
-            and x.dtype == torch.complex64
-            and own.constraint == BETWEEN
-            and x.numel() * 8 >= self.LARGE
-        )
+        own.halves = int(own.constraint == BETWEEN and halved_history(x))
         if own.halves:  # as `halve` lays them out: all zero is zero
             count = x.numel() + -(-x.numel() // RUN)
             self.m = x.new_zeros(count, dtype=torch.float32)
@@ -2207,6 +2202,109 @@ def descent(
             run.energy = _energy(prior, pool, monitor is not None)
     _run("descent", pool, run)
     return run.taken
+
+
+class Curved(ctypes.Structure):
+    _fields_ = [
+        *[(n, ctypes.c_void_p) for n in ("x", "d", "pairs", "g")],
+        ("n", ctypes.c_int64),
+        *[(n, ctypes.c_int32) for n in ("wide", "halves")],
+    ]
+
+
+_BOTH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double))
+
+
+class Lbfgs(ctypes.Structure):
+    _fields_ = [
+        ("of", ctypes.POINTER(Curved)),
+        *[(n, ctypes.c_int64) for n in ("count", "iters", "memory")],
+        *[(n, ctypes.c_double) for n in ("step", "ftol", "gtol")],
+        ("slope", _BOTH),
+        ("monitor", _VALUE),
+        ("energy", _ENERGY),
+        ("context", ctypes.c_void_p),
+        ("normal", ctypes.POINTER(_Program)),
+        ("b", ctypes.c_void_p),
+        *[(n, ctypes.c_double) for n in ("lam", "base")],
+        ("taken", ctypes.c_int64),
+        ("value", ctypes.c_double),
+    ]
+
+
+def lbfgs(
+    xs: Sequence[torch.Tensor],
+    slope: Callable[[], tuple[float, list[torch.Tensor]]] | None,
+    iters: int,
+    memory: int,
+    step: float,
+    ftol: float,
+    gtol: float,
+    *,
+    fit=None,
+    monitor: Callable[[int, float], bool] | None = None,
+) -> int:
+    """The loop of runtime/lbfgs.h on ``xs`` in place; returns the iterations.
+    ``slope()`` gives the value and a gradient for every array, that of its shape and
+    precision.  Or it is None and ``fit = (normal, b, lam, prior, base)`` has all of the
+    objective; what ``b`` held is lost then."""
+    memory = max(1, min(memory, iters))
+    of, arrays = (Curved * len(xs))(), []
+    for x, own in zip(xs, of, strict=True):
+        own.n, own.wide = x.numel(), int(x.dtype in (torch.float64, torch.complex128))
+        own.n *= 1 + x.is_complex()
+        own.halves = halved_history(x)
+        d = torch.empty_like(x)
+        kind = (
+            torch.int16 if own.halves else torch.float64 if own.wide else torch.float32
+        )
+        pairs = torch.empty(2 * memory * own.n, dtype=kind, device=x.device)
+        arrays.append((d, pairs))
+        own.x, own.d, own.pairs = x.data_ptr(), d.data_ptr(), pairs.data_ptr()
+    pool = Pool([xs[0].detach()])
+    if any(own.wide for own in of):  # the module whose sums are in double
+        pool.dtype = torch.complex128
+    held: list[torch.Tensor] = []
+
+    def slopes(_context, out) -> int:
+        def call() -> None:
+            held.clear()  # those of the last trial, before the loss needs memory
+            out[0], gradients = slope()
+            for own, g in zip(of, gradients, strict=True):
+                held.append(g.resolve_conj().resolve_neg().contiguous())
+                own.g = held[-1].data_ptr()
+
+        return pool.guard(call)
+
+    def watch(_context, i: int, value: float) -> int:
+        said = []
+        if pool.guard(lambda: said.append(monitor(i, value))):
+            return -1
+        return int(said[0])
+
+    run = Lbfgs(of, len(xs), iters, memory, step, ftol, gtol)
+    if slope is not None:
+        run.slope = _BOTH(slopes)
+    if monitor is not None:
+        run.monitor = _VALUE(watch)
+    if fit is not None:
+        normal, b, lam, prior, base = fit
+        pool.new(b.shape)
+        pool.add(arrays[0][0])
+        program = Program(normal, pool)
+        c = program.struct()
+        run.normal, run.b, run.lam = ctypes.pointer(c), b.data_ptr(), lam
+        run.base = base
+        if prior is not None:
+            run.energy = _energy(prior, pool, True)
+    _run("lbfgs", pool, run)
+    return run.taken
+
+
+def halved_history(x: torch.Tensor) -> bool:
+    """Whether what ``adam`` or ``lbfgs`` remembers of ``x`` is in half precision."""
+    large = x.numel() * x.element_size() >= Moving.LARGE
+    return halves() and x.dtype == torch.complex64 and large
 
 
 RUN = 256  # entries of an array in halves that share a unit

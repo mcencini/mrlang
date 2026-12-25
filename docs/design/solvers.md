@@ -901,8 +901,8 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 
 | 256 x 256 | in slabs of 64 MiB | summed in the kernel |
 |---|---|---|
-| `gauss_newton` | 514 ms, 184 MiB | 53 ms, 49 MiB |
-| `varpro` | 574 ms, 236 MiB | 48 ms, 27 MiB |
+| `gauss_newton` | 509 ms, 184 MiB | 47 ms, 49 MiB |
+| `varpro` | 156 ms, 66 MiB | 36 ms, 13 MiB |
 
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
@@ -1149,14 +1149,73 @@ iteration and MiB at the peak; the objective reached is the same in all rows:
 | `mr.adam(mr.Misfit(A, y))` | 19 | 65 | 79 | 164 |
 
 The update alone, for a gradient that is given, in us: 1000 numbers 57 in PyTorch, 164
-fused, 13 here (with the call for the loss); 10 million 29700, 12800 and 6700. Not run on
-a card yet; the card's kernels were checked by running them on the CPU.
+fused, 13 here (with the call for the loss); 10 million 29700, 12800 and 6700.
+
+On an A40 (at 9329805), the same rows, ms and MiB; its update alone takes 1000 numbers
+298, 241 and 40 us, 10 million 1403, 632 and 485:
+
+| | 128^3 | | 192^3 | | 256^3 | |
+|---|---|---|---|---|---|---|
+| `torch.optim.Adam` | 4.6 | 304 | 16.2 | 1026 | 37.3 | 2432 |
+| `fused=True` | 4.2 | 304 | 14.9 | 1026 | 34.4 | 2432 |
+| fused, `N x - b` by hand | 4.4 | 64 | 11.5 | 216 | 22.5 | 512 |
+| `mr.adam`, called back | 4.3 | 304 | 15.0 | 972 | 33.9 | 2305 |
+| `mr.adam(mr.Misfit(A, y))` | 3.2 | 80 | 9.6 | 217 | 21.7 | 513 |
+
+At 256^3 `Misfit` holds what the plain normal equations hold: moments in halves pay for
+the product, which a card does not take apart into places.
 
 Constraints are projections after every update (`mr.priors.Ball` for a peak limit,
 `Box`, or a function). Adam scales each real number by itself, and a projection onto a
 disc is not the right one in that metric: with separate scales for the real and the
 imaginary part, the descent settles away from the constrained minimum. So numbers a `Ball`
 ties together share one scale.
+
+### With a model of the curvature
+
+`mr.lbfgs(loss, x0, memory=6)` takes the same losses where they are smooth and free of
+noise, and has no step to choose. It is BART's `lbfgs` (`runtime/lbfgs.h`) with three
+changes:
+
+- **The two loops run over numbers.** BART goes through the history a pair at a time,
+  a product and an update each. Here one pass makes the products of the gradient with
+  all pairs and one sums the direction (Chen, Wang and Zhou 2014); the products of the
+  pairs with one another follow from those of the gradients. Every pair is read twice
+  an iteration instead of four times, and a card is waited for a few times instead of
+  twice a pair.
+- **BART's `xprev`, `gprev`, `r` and `q` are gone.** The last gradient waits where the
+  `y` made of it will be, the last point where `s` will be. Those places are free: the
+  pair in them is the oldest, and the direction has been formed.
+- **The search** (`Wolfe` in `runtime/common/search.h`) has BART's conditions, and goes
+  to where the slope would be zero instead of by factors of 0.5 and 2.1. The first
+  steps may be a thousand times longer or shorter than the one before, so the scale of
+  the unknowns does not matter: the same iterations from `1e-6 x` to `1e5 x`.
+
+For `mr.Misfit(A, y)` with a linear `A` everything but an energy is a parabola along the
+direction, known from one `N d`. A trial is then a value of the energy, and without one
+the step is exact: conjugate gradients, by a longer way. `mr.cg` is the solver for that.
+
+The pairs of an image of 32 MiB or more are in half precision, each array in a unit of
+its own. The model is built from what is stored, not from what was meant.
+
+Values of the loss until the gradient is 1e-8 of the first (PyTorch's own rule for its
+own), `mr.lbfgs` and `torch.optim.LBFGS` with the strong Wolfe search, 8 starts each:
+Rosenbrock with 20 unknowns 137 to 157 and 150 to 181, a quartic with 100 unknowns 34 to
+39 and 43 to 53, a logistic fit 28 to 31 and 36 to 44, to the same minimum.
+
+`bench/descent.py lbfgs`, six pairs, the case of the table above on the CPU, ms an
+iteration and MiB:
+
+| | 128^3 | | 192^3 | |
+|---|---|---|---|---|
+| `torch.optim.LBFGS` | 300 | 560 | 1430 | 1998 |
+| `mr.lbfgs`, the loss called back | 242 | 480 | 863 | 1296 |
+| `mr.lbfgs(mr.Misfit(A, y))` | 92 | 240 | 363 | 487 |
+
+With 1000 unknowns a value of the loss and all around it take 150 to 170 us, against 370
+to 430 in PyTorch.  At 128^3 the history costs about 18 ms of an iteration. No constraints: BART has none
+either, and a projection after the step would make the model wrong. Not run on a card
+yet; its kernels were checked by running them on the CPU.
 
 `runtime/common/admm.h` is ADMM for small real problems in C++ without PyTorch, a
 template that the caller gives its least-squares step and projections. Gradient lobes
@@ -1345,6 +1404,7 @@ What makes the difference:
 | `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
 | `pogm` | Kim and Fessler, J. Optim. Theory Appl. 178 (2018), algorithm 3; the limit, one array for two and the damping: none |
 | `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch; moments in half precision and the joined gradient: none |
+| `lbfgs` | BART `src/iter/italgos.c` (`lbfgs`, `line_search_backtracking`), its history of six; loops over numbers: Chen, Wang and Zhou, NIPS 2014; the places of the last point and gradient, pairs in half precision: none |
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
 | blocks and their states | bartorch `optim/_blocks.py` |
