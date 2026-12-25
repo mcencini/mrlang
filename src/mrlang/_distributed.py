@@ -37,7 +37,7 @@ import torch.distributed as dist
 from . import _stream
 from ._autograd import live, recorded, remember
 from ._coils import CoilKernels
-from ._linop import LinearOperator, _product, bare
+from ._linop import LinearOperator, Multiply, _product, bare
 
 # --- between processes ------------------------------------------------------------
 
@@ -139,7 +139,13 @@ def _cut(op: LinearOperator, part: Part) -> LinearOperator:
     from ._nufft import NUFFT
 
     order = list(reversed(op._factors()))
-    first = next((k for k, _ in _stream._starts(order)), None)
+    # At the maps that give the image a leading axis, or at an input with one.
+    makes = (
+        k
+        for k, f in enumerate(order)
+        if isinstance(f, Multiply) and len(f.ishape) < len(f.oshape)
+    )
+    first = next(makes, 0 if order and order[0].ishape else None)
     builders, present = [], False
     for f in order[first:] if first is not None else []:
         got = _stream._restrict(f, present)

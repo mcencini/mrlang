@@ -1090,12 +1090,14 @@ template <class V> int64_t admm(V &v, Admm &f) {
 struct Point {
   Program normal, adjoint;
   const Program *inverse;
+  const Program *damped; // with a prior: the first, plus lam times the ridge
 };
 
 /// The model at the unknowns in buffer x, its images to buffer `images`; with
 /// `derivative`, points[point] too.
 using Evaluate = int (*)(void *context, int32_t point, int32_t x, int32_t derivative);
-/// points[point].inverse for a damping of lam.
+/// points[point].inverse for a damping of lam.  With a prior: points[point].damped,
+/// and in CG_R the vector that `lanczos` starts from.
 using Prepare = int (*)(void *context, int32_t point, double lam);
 
 struct Newton {
@@ -1110,14 +1112,82 @@ struct Newton {
   double cg_tol, damping, energy;          // |y|^2
   int32_t x, centre;                       // centre: x0 of lam |x - x0|^2, or -1 for zero
   int32_t held;                            // damped: the right-hand side while a step is tried
-  int32_t images, normal_images;           // the same buffer without an encoding
-  int32_t data;                            // E^H y
-  int32_t z;                               // see System
-  int32_t taken;                           // on return, how many steps were
+  // The same buffer without an encoding.  Or -1, undamped: `evaluate` holds no
+  // images of its own and leaves J^H (y - F(x)) in `held`, which without a prior
+  // is CG_R.
+  int32_t images, normal_images;
+  int32_t data;  // E^H y
+  int32_t z;     // see System
+  int32_t taken; // on return, how many steps were
   // Damped, with one derivative held for two: a refused step makes that of the
   // point before it once more.
   int32_t single;
+  // Or a prior, and no damping: every linear problem is solved by `inner`, whose
+  // normal operator, turns and steps are filled in here.  It takes turns[i]
+  // iterations in step i, `step` of the longest safe step long, from where the
+  // last one ended.  The largest eigenvalue comes from `products` products.
+  Fista *inner;
+  const int64_t *turns;
+  int64_t products;
+  double step;
+  int64_t relaxed; // the first steps, which go `ratio` of the way
+  double ratio;
 };
+
+/// The shifts of the first `turns` applications are used up.
+inline void drawn(Prox &g, int64_t turns) {
+  if (g.shifts && g.shift_count > turns)
+    g.shifts += turns * g.rank, g.shift_count -= turns;
+  for (int64_t j = 0; g.kind == PROX_LIST && j < g.count; ++j)
+    drawn(g.each[j], turns);
+}
+
+/// The steps with a prior g: BART's moba (src/moba/iter_l1.c), u minimizes
+/// 1/2 |J u - r|^2 + lam (g(u) + 1/2 <u, ridge u>) for r = y - F(x) + J x.
+template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
+  auto at = [&](int32_t k) { return f.points[0].normal.buffers[k]; };
+  const Point &here = f.points[0];
+  Fista &g = *f.inner;
+  std::vector<double> steps, shrinks;
+  for (int64_t i = 0; i < f.iters; ++i) {
+    const double lam = f.weights[i];
+    if (f.evaluate(f.context, 0, f.x, true) || f.prepare(f.context, 0, lam))
+      return -1;
+    // First, while the images wait: no vector has to.
+    v.combine(false, 0, at(CG_X), at(CG_X), f.n);
+    const double largest = lanczos(v, here.normal, f.n, f.products);
+    if (largest < 0 || v.failed)
+      return -1;
+    if (f.encoding && apply(v, *f.encoding, f.images, f.normal_images))
+      return -1;
+    const int32_t gradient = f.images >= 0 ? int32_t(CG_R) : f.held;
+    if (f.images >= 0) {
+      v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
+      if (apply(v, here.adjoint, f.normal_images, CG_R))
+        return -1;
+    }
+    if (apply(v, here.normal, f.x, FISTA_B))
+      return -1;
+    v.combine(true, 1, at(gradient), at(FISTA_B), f.n);
+    v.combine(false, 1, at(f.x), at(FISTA_X), f.n);
+    v.clear(S0, 2); // sums over the images
+    const double step = f.step / (lam + largest);
+    steps.assign(f.turns[i], step), shrinks.assign(f.turns[i], step * lam);
+    g.normal = here.damped, g.iters = f.turns[i], g.tol = f.cg_tol * lam;
+    g.steps = steps.data(), g.shrinks = shrinks.data();
+    if (fista(v, g) < 0)
+      return -1;
+    drawn(*g.prior, g.iters + 1);
+    if (i < f.relaxed)
+      v.mix(at(f.x), at(g.result), 1.0 - f.ratio, f.ratio, f.n);
+    else
+      v.combine(false, 1, at(g.result), at(f.x), f.n);
+    ++f.taken;
+    if (f.monitor && f.monitor(f.context, i, f.x))
+      return -1;
+  }
+  return v.failed ? -1 : f.iters;
+}
 
 /// min_x |E M(x) - y|^2 + lam |x - x0|^2 in the image domain.  With no damping
 /// every step is taken: BART's irgnm (src/iter/italgos.c), whose lam falls from
@@ -1133,8 +1203,9 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
       return 1;
     if (f.encoding && apply(v, *f.encoding, f.images, f.normal_images))
       return 1;
-    v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
-    if (derivative && apply(v, f.points[point].adjoint, f.normal_images, CG_R))
+    if (f.images >= 0)
+      v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
+    if (derivative && f.images >= 0 && apply(v, f.points[point].adjoint, f.normal_images, CG_R))
       return 1;
     if (lam != 0) // without a derivative CG_R is of no more use
       v.pull(at(x), at(f.centre), at(CG_R), lam, S1, f.n);
@@ -1150,6 +1221,8 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
   f.taken = 0;
   if (f.iters < 1)
     return 0;
+  if (f.inner)
+    return gauss_newton_with_prior(v, f);
   if (look(point, f.x, f.weights[0], true, cost))
     return -1;
   if (damped) { // relative to the size of the operator
@@ -1174,7 +1247,7 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
     if (cg(v, K, f.n, false, f.cg_tol, f.cg_iters, f.cg_check) < 0 || v.failed)
       return -1;
     if (!damped) {
-      v.combine(true, 1, at(CG_X), at(f.x), f.n);
+      v.combine(true, i < f.relaxed ? f.ratio : 1.0, at(CG_X), at(f.x), f.n);
       ++f.taken;
       if (!last && look(point, f.x, f.weights[i + 1], true, cost))
         return -1;

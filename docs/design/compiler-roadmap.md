@@ -338,7 +338,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | whole or in slabs; slab size | `_stream.WHOLE_UP_TO` 32 MiB, `SLAB_TARGET` 16 MiB |
 | doubled grid, frequency sets, pairs, octet, the generated kernel whole or in units | none any more: `_schedules.py` (seconds and bytes of each; speeds on a card provisional until fitted) |
 | line kernels, library transforms, or callbacks inside those | none any more: `_choices.kernel_of`; `MRLANG_LINES=1`, `0` or `callbacks` by hand |
-| segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
+| segments in one coil loop | `segments_in_cache` 1 MiB, `segments_stacked` (0.9, 0.2) |
 | items in one coil loop | none any more in 2-D: `_choices.together`; volumes one by one |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
 | lines to a tile where a launch has few blocks | `spread` in lines.cuh: at least 2.5 blocks a processor |
