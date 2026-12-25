@@ -701,7 +701,9 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
         plans = [_plan(part, device) for part in parts]
         steps = [s for p in plans for s in p.steps]
         if all(s.fn is not None for s in steps):
-            plan.launch = _launch(Plan(steps, False), device, torch.complex64)
+            held: list = []
+            launch = _launch(Plan(steps, False), device, torch.complex64, held)
+            plan.launch = None if held else launch  # weights for one call alone
     if plan.launch is not None:
         found = [
             None if part.__dict__.get("_whole") else _stream.find_split(part)
