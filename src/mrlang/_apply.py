@@ -337,7 +337,7 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         else f"{_kernel_count(plan, device)} kernels in sequence"
     )
     lines = [head]
-    if op is not written:
+    if getattr(op, "_short_why", None):
         lines.append(f"  short transforms: {op._short_why}")
     for i, s in enumerate(plan.steps):
         if _native(s.op):

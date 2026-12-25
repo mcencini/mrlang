@@ -214,7 +214,7 @@ def shortened(normal: LinearOperator, device) -> LinearOperator | None:
     ends = (len(factors) - len(inner._factors())) // 2
     left, right = _product(factors[:ends]), _product(factors[-ends:])
     made = _in_steps(left, short, right, device)
-    made._short_why = short._short_why
+    made._short_why = getattr(short, "_short_why", None)
     return made
 
 
