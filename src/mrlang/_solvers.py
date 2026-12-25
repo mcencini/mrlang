@@ -648,7 +648,10 @@ def _library_prior(prior) -> bool:
     from .priors import Prior
 
     known = type(prior).__module__ == Prior.__module__
-    return known and not hasattr(prior, "denoiser")
+    several = getattr(prior, "priors", ())
+    return (
+        known and not hasattr(prior, "denoiser") and all(map(_library_prior, several))
+    )
 
 
 def _fixed(prior) -> bool:

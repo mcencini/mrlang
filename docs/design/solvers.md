@@ -707,6 +707,35 @@ ADMM, two random patterns: error of the image in percent.
 A second penalty beside low rank helps, as CLEAR's authors found; whether it is in blocks
 matters little. Blocks save the memory of the coefficients and most of the time.
 
+`priors.Average` makes one prior of several, for the solvers and blocks that take one: the
+mean of their proximal steps, each as many times longer as there are priors. This is the
+proximal average (Bauschke et al. 2008; Yu, NIPS 2013), and CLEAR's step. It is a kind of
+step of the C++ solvers (`average` in `runtime/solvers.h`); in the lists of layers its
+steps are operations of their own, with a gradient for every weight. FISTA keeps its plain
+momentum with it, since the average is the step of another function for every length.
+`mr.admm` with a list of priors solves the sum exactly. On the slice above, with low rank
+and a joint `dau2` or `LocallySparse` on fixed grids, the image of FISTA is this far from
+ADMM's, in percent, and in proportion to the step from there on:
+
+| step | 1 | 0.5 | 0.25 | 0.1 |
+|---|---|---|---|---|
+| 8 coils without maps, 3-fold | 1.4 | 0.8 | 0.5 | 0.2 |
+| 8 echoes, 4-fold | 1.1 | 0.6 | 0.4 | 0.2 |
+
+At step 1 the error of the image is 0.3 points above ADMM's (4.1 for 3.8, 5.8 for 5.5).
+
+The sum so far takes one more image, two from three priors on. In FISTA the first is the
+memory of the gradient. Milliseconds an iteration on four CPU cores, with an operator that
+is one multiplication; all peak at 5.0 to 5.2 images:
+
+| | low rank | `LocallySparse` | both | both, called back in Python |
+|---|---|---|---|---|
+| 4 x 128^3 | 22.5 | 26.4 | 35.6 | 42.1 |
+| 8 x 256^2 | 1.5 | 0.9 | 2.2 | 2.2 |
+
+One kernel for low rank and a transform on the same blocks, gathered and scattered once,
+could save a copy and a sum of these, at most 5 of the 35.6 ms, and no memory. There is none.
+
 The wavelet step (`runtime/wavelet.h`) is built the same way, a line of the image
 at a time: in shared memory on a card, several lines per vector register on the CPU.
 It takes any size, with BART's edges, and works in the array of the coefficients.

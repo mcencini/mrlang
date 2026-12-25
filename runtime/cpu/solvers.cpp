@@ -1045,6 +1045,9 @@ struct Cpu : Passes<Cpu> {
 /// Whether the loops tell a kernel what it may do with its arrays (`Step::how`).
 EXPORT int mrlang_cpu_tells() { return 1; }
 
+/// Whether they know PROX_AVERAGE.
+EXPORT int mrlang_cpu_averages() { return 1; }
+
 EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                              int64_t check, int threads) {
   Cpu v{threads};

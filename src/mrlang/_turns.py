@@ -96,11 +96,15 @@ class _Same:
 
 
 def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list[_Same]:
+    from ._blocks import each_of
+
     shapes = [t.shape for t in arrays.of(state)]
     found: list[_Same] = []
     # A step that is the same map as the last, of a state with the same settings.
     settled = all(block(0) is block(k) for k in range(1, count)) and block(0).stationary
-    settled = settled and not any(hasattr(p, "_at") for p in block(0).priors)
+    settled = settled and not any(
+        hasattr(p, "_at") for prior in block(0).priors for p in each_of(prior)
+    )
     tuned = getattr(getattr(state, "linear", None), "precond", None) is not None
     for k in range(count):
         t = _tape.Turn(normal, state.b, state.plans, shapes)

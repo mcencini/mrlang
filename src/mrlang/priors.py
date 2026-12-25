@@ -63,6 +63,7 @@ __all__ = [
     "NonNegative",
     "RealAbove",
     "Successive",
+    "Average",
     "Parts",
     "ImplicitPrior",
     "SmoothPrior",
@@ -994,6 +995,90 @@ class Successive(Prior):
         for p in self.priors:
             v = p.prox(v, step)
         return v
+
+    def __call__(self, x):
+        return sum(p(x) for p in self.priors)
+
+
+class Average(Prior):
+    """Several priors as one, for solvers that take one: the mean of their proximal
+    steps, all from the same image::
+
+        low, sparse = mr.priors.LocallyLowRank((-2, -1), 2e-3, 0), ...
+        x = mr.fista(A.N, A.H(y), mr.priors.Average(low, sparse))
+
+    This is the proximal average (Bauschke et al., SIAM J Optim 2008; 19:766-785), which
+    Yu (NIPS 2013) puts in the place of the step of a sum, and what CLEAR does with a
+    low-rank and a sparsity penalty (Trzasko and Manduca, ISMRM 2012, abstract 517).
+    Every step is as many times longer as there are priors, so that a weight means the
+    same as in ``mr.admm(..., [low, sparse])``.
+
+    That one minimizes the sum itself.  The average is the step of a function a little
+    below the sum, and closer to it the shorter the step: for low rank and joint
+    wavelets on a brain slice, at weights that suit it, the image is 1 % from ADMM's
+    with ``fista``'s step of 1, and 0.2 % with 0.1 (docs/design/solvers.md).  ``admm`` or
+    ``pridu`` are for who needs the sum, or has a prior with a transform, such as total
+    variation.
+
+    The solvers hold one more image for two priors, which in ``fista`` is the memory of
+    its gradient, and two more from three priors on.  Any prior without a transform can
+    be among them, a network too.
+    """
+
+    def __init__(self, *priors: Prior) -> None:
+        if not priors:
+            raise ValueError("the average of no priors")
+        self.priors = priors
+
+    def transform(self, shape):
+        for p in self.priors:
+            if p.transform(shape) is not None:
+                raise ValueError(
+                    f"{p!r} acts on a transform of the image, which an average cannot "
+                    "use: solve with mr.admm and a list of priors"
+                )
+        return None
+
+    def _self_adjoint(self, shape):
+        return all(p._self_adjoint(shape) for p in self.priors)
+
+    def _steady(self) -> Prior:
+        return Average(*(p._steady() for p in self.priors))
+
+    def _counted(self) -> Prior:
+        each = (getattr(p, "_counted", lambda p=p: p)() for p in self.priors)
+        return Average(*each)
+
+    def moved(self, order):
+        other = [p.moved(order) for p in self.priors]
+        return None if any(p is None for p in other) else Average(*other)
+
+    def mean(self, one: Callable, step, add: Callable):
+        """The mean of ``one(prior, length)``, with the sum by ``add``, which takes
+        pairs of a factor and an array, and never of more than two."""
+        n = len(self.priors)
+        total = one(self.priors[0], n * step)
+        for k, p in enumerate(self.priors[1:], 2):
+            part = 1.0 / n if k == n else 1.0
+            total = add((part, total), (part, one(p, n * step)))
+        return total
+
+    def prox(self, v, step):
+        left = len(self.priors)
+
+        def one(p, length):
+            nonlocal left
+            left -= 1  # the last one may have v itself
+            return p.prox(v.clone() if left else v, length)
+
+        def add(a, b):
+            (f, x), (_, y) = a, b
+            if recorded(x, y):
+                return f * (x + y)
+            x.add_(y)
+            return x if f == 1.0 else x.mul_(f)
+
+        return self.mean(one, step, add)
 
     def __call__(self, x):
         return sum(p(x) for p in self.priors)

@@ -694,7 +694,8 @@ class Prox(ctypes.Structure):
     PROX_TANGENT,
     PROX_ABOVE,
     PROX_LIST,
-) = range(9)
+    PROX_AVERAGE,
+) = range(10)
 
 
 def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
@@ -705,7 +706,8 @@ def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
     shape = tuple(shape)
     if type(prior) is P.TotalGeneralizedVariation:  # of a split
         prior = prior._parts(shape)
-    if type(prior) is P.Successive:
+    alone = type(prior) is P.Average and len(prior.priors) == 1
+    if type(prior) is P.Successive or alone:
         found = [(0, shape, p) for p in prior.priors]
     elif type(prior) is P.Parts and sum(n for n, _ in prior.parts) == shape[0]:
         found, at, each = [], 0, math.prod(shape[1:])
@@ -766,6 +768,14 @@ class ProxStep:
         elif found := pieces(prior, self.shape):
             self._list(found, pool, turns, skip, coefficients)
             return
+        elif kind is P.Average:
+            lib = solver_library(self.kind, pool.dtype == torch.complex128)
+            if not hasattr(lib, f"mrlang_{self.kind}_averages"):
+                self.why = "the solvers were built before they had averages"
+                return
+            each = [(0, self.shape, p) for p in prior.priors]
+            self._list(each, pool, turns, skip, coefficients, PROX_AVERAGE)
+            return
         elif kind in P.STEPS and pool.dtype != torch.complex64:
             self.why = "its module computes in single precision"
         elif kind in (P.LocallyLowRank, P.LocallySparse):
@@ -781,7 +791,7 @@ class ProxStep:
     def native(self) -> bool:
         return self.c.kind != PROX_HOST
 
-    def _list(self, found, pool, turns, skip, room) -> None:
+    def _list(self, found, pool, turns, skip, room, kind=PROX_LIST) -> None:
         """Steps of their own, all in C++ or none of them."""
         steps = [
             ProxStep(
@@ -796,7 +806,7 @@ class ProxStep:
         self.each = (Prox * len(steps))(*(s.c for s in steps))
         for c, (at, _, _) in zip(self.each, found, strict=True):
             c.begin = at
-        self.c.kind, self.c.count = PROX_LIST, len(steps)
+        self.c.kind, self.c.count = kind, len(steps)
         self.c.each = ctypes.addressof(self.each)
         self.c.coefficients = room
 
@@ -1433,7 +1443,7 @@ def _shares(prior, pool: Pool, like: torch.Tensor) -> int:
 def coefficients(prior, shape) -> tuple[int, ...] | None:
     """The shape of the array a prior works in beside its argument: that of a
     wavelet prior's coefficients, or the working memory of low-rank blocks that
-    overlap.  None for other priors."""
+    overlap or of an average.  None for other priors."""
     from . import priors as P
 
     if type(prior) is P.LocallyLowRank:
@@ -1444,9 +1454,17 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
     if type(prior) is P.LocallySparse:
         room = prior._room(shape)
         return room and (room,)
-    found = [coefficients(p, s) for _, s, p in pieces(prior, shape) or ()]
-    if any(found):  # one after the other in the same memory
-        return (max(math.prod(f) for f in found if f),)
+    several = pieces(prior, shape)
+    average = several is None and type(prior) is P.Average
+    if average:
+        several = [(0, shape, p) for p in prior.priors]
+    found = [coefficients(p, s) for _, s, p in several or ()]
+    # One after the other in the same memory; see `average` in runtime/solvers.h.
+    most = max((math.prod(f) for f in found if f), default=0)
+    if average:
+        return (min(len(several) - 1, 2) * math.prod(shape) + most,)
+    if most:
+        return (most,)
     return prior.wavelet(shape).oshape if type(prior) is P.Wavelet else None
 
 
@@ -1687,7 +1705,7 @@ def movable(
     ]
     for j, (g, p) in each:
         inside = pieces(p, like.shape) or [(0, None, p)]
-        called = any(isinstance(q, P.STEPS) for *_, q in inside)
+        called = any(isinstance(q, (*P.STEPS, P.Average)) for *_, q in inside)
         if j in single or (g is None and not called):
             found.append(("z", j))
     if all(g is None or j in single for j, g in enumerate(G)):
