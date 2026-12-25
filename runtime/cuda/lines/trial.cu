@@ -5,19 +5,46 @@
 
 namespace mrlang_lines {
 
-/* The middle of a trial: about what a weight costs. */
+/* The middle of a trial.  By itself, about what a weight costs.  Between
+ * coefficients, the symmetric matrix as the kernels apply it (EmitLines.cpp,
+ * `Mid`): an entry is read a volume's part away from the next, `step` values,
+ * and all are in registers with the lines.  A lighter one chose 320 threads
+ * where the kernel with its matrix is 6 % slower with them. */
 struct Tried {
 
 	const float* w;
+	const __nv_bfloat16* m;
+	unsigned count;
+	size_t step;
 
 	MRLANG_DEVICE cplx mid(size_t g, cplx v) const { return cscale(v, w[g]); }
 
 	template <unsigned R>
 	MRLANG_DEVICE void mixed(size_t g, cplx* v) const
 	{
+		const unsigned many = (0 != R) ? R : count;
+		cplx o[(0 != R) ? R : MRLANG_LINES_MOST];
+
 		MRLANG_UNROLL
-		for (unsigned c = 0; c < ((0 != R) ? R : 9u); c++)	/* 0: nine at least */
-			v[c] = cscale(v[c], w[g + c]);
+		for (unsigned c = 0; c < many; c++)
+			o[c] = czero();
+
+		MRLANG_UNROLL
+		for (unsigned hi = 0; hi < many; hi++)
+			MRLANG_UNROLL
+			for (unsigned lo = 0; lo <= hi; lo++) {
+
+				const float x = widen(m[(size_t)(lo + hi * (hi + 1) / 2) * step + g]);
+
+				o[lo] = cadd(o[lo], cscale(v[hi], x));
+
+				if (lo != hi)
+					o[hi] = cadd(o[hi], cscale(v[lo], x));
+			}
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < many; c++)
+			v[c] = o[c];
 	}
 };
 
@@ -73,7 +100,12 @@ extern "C" int mrlang_lines_try(int kind, int P, int count, int few)
 		outer.centred = 0;
 		outer.first = 0;
 
-		const Tried op = { reinterpret_cast<const float*>(v) };
+		/* The entries of the matrix share the scratch, over one another from
+		 * eight coefficients on. */
+		const size_t entry = rows * P, held = 4 * size, entries = (size_t)count * (count + 1) / 2;
+		const size_t apart = (1 < entries) ? ((held - entry) / (entries - 1)) : 0;
+		const size_t step = (apart < entry) ? apart : entry;
+		const Tried op = { reinterpret_cast<const float*>(v), reinterpret_cast<const __nv_bfloat16*>(v), (unsigned)count, step };
 
 		ok = (PASS_INNER == kind) ? pass_inner(v, rows, (size_t)P, l, outer, op, s)
 			: pass_mixed(v, rows, (size_t)P, (unsigned)count, rows * P, l, outer, op, s);
