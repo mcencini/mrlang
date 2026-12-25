@@ -53,6 +53,7 @@ from ._pools import (
     properties,
     uniform_t2,
 )
+from ._repeats import simulated
 from ._runtime import kernel
 from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
@@ -908,6 +909,9 @@ def simulate(
     device = signal.device
     voxels = signal.shape[-1]
     if voxels == 0:
+        return
+    given = (basis, wrt, amplitude, chain, jacobian)
+    if tables.profile is not None and simulated(tables, tissue, signal, *given):
         return
     several = tables.profile is not None and tables.profile.shape[0] > 1
     # A card's kernels without pools take the mean themselves.
