@@ -84,7 +84,7 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     for unit in emitted(work):
         corner = "{corner}" in unit.with_suffix(".mlir").read_text()
         text = unit.read_text()
-        fold = '#include "fold.cuh"' in text or '#include "turns.cuh"' in text
+        fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns"))
         if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)
         else:
@@ -309,8 +309,10 @@ def main() -> None:
             units = [u for u in units if u.stem in args.symbols.split(",")]
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
-        # The planes of places along the readout are a processor's (fold.cuh).
-        units = [u for u in units if "fold_planes(" not in u.read_text()]
+        # The planes of places along the readout are a processor's (fold.cuh), and
+        # so are pieces of it (columns.cuh).
+        theirs = ("fold_planes(", '"columns.cuh"')
+        units = [u for u in units if not any(t in u.read_text() for t in theirs)]
         if args.callbacks or args.dx:  # of our own transform as well
             units = [u for u in units if '"turns.cuh"' not in u.read_text()]
         if args.callbacks:

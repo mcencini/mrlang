@@ -218,6 +218,37 @@ def shortened(normal: LinearOperator, device) -> LinearOperator | None:
     return made
 
 
+class _Lines(Diagonal):
+    """Weights of a volume's frequencies that are one along the readout."""
+
+    _shared = (2,)
+
+
+def columns(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator whose pattern is alike along the readout, without its
+    transform there: a processor's kernel then takes a few places of the readout
+    through all coils (runtime/cuda/lines/columns.cuh), and no coil's image is an
+    array.  None where it is not one, or that kernel is missing.  Whole transforms
+    are a circulant whether they are centred or not: the weights move, no sign."""
+    if device.type != "cpu" or _runtime.cpu_lines() is None:
+        return None
+    found = _flat(normal)
+    if found is None or found.lead or found.kernels is not None:
+        return None
+    if found.order[0] != 2 or found.corner is not None:
+        return None
+    C, w = normal._factors()[-1], found.between
+    if not _cost.columned(C.oshape[0], C.ishape):
+        return None
+    w = torch.fft.ifftshift(w) if found.centred else w
+    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    made = C.H @ F.H @ _Lines(w[..., None].contiguous(), C.oshape) @ F @ C
+    if not _runtime.line_kernel(made, device):
+        return None
+    made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
+    return made
+
+
 def _same(weights: torch.Tensor, axis: int) -> bool:
     """Whether weights given in full are alike all along ``axis``."""
     if weights.stride(axis) == 0:
