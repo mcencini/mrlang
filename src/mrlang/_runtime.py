@@ -471,6 +471,14 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             pull.restype = bend.restype = fn.restype
             pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
             bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]
+            turn = getattr(lib, f"mrlang_{kind}_turn_on")
+            turn.argtypes, turn.restype = [
+                ptr,
+                ptr,
+                ctypes.c_int64,
+                ptr,
+                last,
+            ], fn.restype
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 

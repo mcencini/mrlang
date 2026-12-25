@@ -18,7 +18,7 @@ from torch.autograd import forward_ad as fwAD
 from torch.autograd.function import once_differentiable
 
 from . import _stream
-from ._autograd import apart, learning, plain, recorded
+from ._autograd import apart, images_only, learning, plain, recorded
 
 __all__ = ["nmapg"]
 
@@ -203,8 +203,8 @@ def _implicit(x, normal, b, prior, iters: int) -> torch.Tensor:
 def _inverse(slope, point, normal, w, iters: int, tol: float = 1e-5):
     """``(N + d2g)^-1 w`` by conjugate gradients, for the gradient ``slope`` of ``g`` at
     ``point``.  Its derivative is linear over real numbers only, so the dot products
-    are real."""
-    with torch.no_grad():
+    are real.  A network leaves its weights' gradients out here."""
+    with torch.no_grad(), images_only():
 
         def apply(p):
             (h,) = torch.autograd.grad(slope, point, p, retain_graph=True)
