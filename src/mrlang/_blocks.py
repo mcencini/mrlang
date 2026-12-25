@@ -40,7 +40,7 @@ from . import _keeping, _places, _tape
 from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
-from ._precond import bind, chosen
+from ._precond import bind, chosen, held
 from ._solvers import _check_untransformed, _inner, _one_prior, _steps, max_eig
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
@@ -476,7 +476,10 @@ class ADMMBlock(ProximalBlock):
         precond, tol = self.precond, self.cg_tol
         if self._auto and self._tuned(normal, b, G):
             precond = chosen(normal, b, b.device, once=False)
-            tol = tol if precond is None else self._enough
+            if precond is not None:
+                tol, plan = self._enough, _keeping.current()
+                if plan is not None:  # the rest is for the network
+                    plan.memory -= held(normal, b, once=False)
         precond = bind(precond, LinearSolve(given).G, b)
         linear = LinearSolve(given, self.cg_iters, tol, precond)
         second = tuple(torch.zeros_like(b) for g in linear.pairs.values() if _field(g))
@@ -488,9 +491,13 @@ class ADMMBlock(ProximalBlock):
         return self.State(x, b, w, z, u, linear, e, after, fields=v, second=second)
 
     def _tuned(self, normal, b, G) -> bool:
-        """Whether a preconditioner may help: not where the memory is given away, nor
-        where the solve is one of its own for every place along an axis."""
-        if _keeping.current() is not None or not isinstance(normal, LinearOperator):
+        """Whether a preconditioner may help: not where the solve is one of its own
+        for every place along an axis, nor where it would take much of the memory a
+        training step is given."""
+        if not isinstance(normal, LinearOperator):
+            return False
+        plan = _keeping.current()
+        if plan is not None and held(normal, b, once=False) > plan.memory // 8:
             return False
         return _places.within(normal, G, b, b.device, self.cg_iters) is None
 
