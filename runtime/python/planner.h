@@ -1,6 +1,6 @@
 // What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
-// _stream.py (slabs.h), and _counts.py, _choices.py and _host.py (counts.h, card.h
-// and host.h).
+// _stream.py (slabs.h), _counts.py, _choices.py and _host.py (counts.h, card.h and
+// host.h), and _schedules.py (schedules.h).
 
 #ifndef MRLANG_PYTHON_PLANNER_H
 #define MRLANG_PYTHON_PLANNER_H
@@ -8,6 +8,7 @@
 #include "../common/card.h"
 #include "../common/cost.h"
 #include "../common/host.h"
+#include "../common/schedules.h"
 #include "../common/slabs.h"
 #include "arguments.h"
 #include "list.h" // object()
@@ -39,7 +40,7 @@ template <auto F> PyMethodDef answers(const char *name, const char *doc) {
 using mrlang::slabs::Cut;
 
 /// (kind, whether it is an adjoint, the shapes in and out, `After` without and with
-/// the leading axis)
+/// the leading axis, axes of a transform)
 template <> struct From<mrlang::slabs::Factor> {
   static mrlang::slabs::Factor get(PyObject *o) {
     using mrlang::cost::Shape;
@@ -47,7 +48,7 @@ template <> struct From<mrlang::slabs::Factor> {
     if (PyErr_Occurred())
       return {};
     return {mrlang::slabs::Kind(f.at<int>(0)), f.at<bool>(1), f.at<Shape>(2),
-            f.at<Shape>(3),                    f.at<int>(4),  f.at<int>(5)};
+            f.at<Shape>(3),                    f.at<int>(4),  f.at<int>(5), f.at<int>(6)};
   }
 };
 
@@ -163,10 +164,12 @@ template <> struct From<host::Lines> {
     return {t.at<double>(0), t.at<int64_t>(1), t.at<int>(2) % 3};
   }
 };
-template <> struct From<std::pair<double, double>> {
-  static std::pair<double, double> get(PyObject *o) {
-    const auto t = From<host::Moved>::get(o);
-    return {t.bytes, t.far};
+template <class A, class B> struct From<std::pair<A, B>> {
+  static std::pair<A, B> get(PyObject *o) {
+    const Tuple p = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {p.at<A>(0), p.at<B>(1)};
   }
 };
 
@@ -231,7 +234,9 @@ PyObject *counted_new(std::vector<counts::Factor> factors) {
 /// 0: plain kernels, 1: line kernels, 2: inside the library's transform, 3: the same
 /// where the transforms along the last axis cancel
 std::vector<counts::Pass> passes(const counts::Operator &op, int way) {
-  return way == 0 ? counts::plain(op) : way == 1 ? counts::lines(op) : counts::callbacks(op, way == 3);
+  return way == 0   ? counts::plain(op)
+         : way == 1 ? counts::lines(op)
+                    : counts::callbacks(op, way == 3);
 }
 std::vector<host::Trip> trips(const counts::Operator &op, int way, int64_t threads) {
   return way == 0 ? host::plain(op, threads) : host::lines(op, threads);
@@ -281,6 +286,26 @@ PyType_Slot counted_slots[] = {
 
 PyType_Spec counted_spec = {"mrlang_call.Counted", sizeof(Holder<counts::Operator>), 0,
                             Py_TPFLAGS_DEFAULT, counted_slots};
+
+// --- schedules ----------------------------------------------------------------------
+
+namespace schedules = mrlang::schedules;
+
+PyObject *schedules_found(card::Machine m, int64_t coils, int64_t rank,
+                          mrlang::cost::Shape spatial, mrlang::cost::Shape longer,
+                          std::vector<bool> whole, int64_t storage, bool real, int has,
+                          std::vector<int> fast, std::vector<std::pair<int, bool>> parts,
+                          std::vector<int> slots, mrlang::cost::Shape octet,
+                          int64_t on_host_from, int64_t together) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto all = schedules::found({coils, rank, spatial, longer, whole, storage, real, has, fast,
+                                     parts, slots, octet, on_host_from, together},
+                                    m);
+  return mapped(all, [](const schedules::Schedule &s) {
+           return tuple(int(s.way), s.seconds, s.held, s.splits, s.slots, s.parts);
+         }).release();
+}
 
 } // namespace
 

@@ -1581,7 +1581,7 @@ class NUFFT(LinearOperator):
             real=real,
             has=tuple(has),
             fast=fast,
-            slots=lambda unit: (2, 1) if SLOTS is None else (SLOTS,),
+            slots=(2, 1) if SLOTS is None else (SLOTS,),
             octet_grid=grid,
         )
 

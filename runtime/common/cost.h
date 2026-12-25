@@ -38,22 +38,16 @@ inline void alike(std::size_t a, std::size_t b) {
 
 // --- memory -------------------------------------------------------------------------
 
-/// Bytes a line kernel keeps between its passes for one volume: the volume after
-/// the pass along the first axis that is zero-filled and, with three of them, a
-/// quarter of the one after the second (the inner passes go a slab of the first
-/// axis at a time: lines.cuh, `slabs()`, four).  On the host only the first of
-/// them is a volume; the inner axes go a plane at a time.
+/// Bytes a line kernel keeps between its passes for one volume: the volume after the
+/// pass along the first axis and, of three where the second one gets longer, a quarter
+/// of the one after that (the inner passes go a slab of the first axis at a time:
+/// lines.cuh, `slabs()`, four).  On the host only the first of them is a volume; the
+/// inner axes go a plane at a time.
 inline int64_t between(const Shape &spatial, const Shape &lengths, bool host) {
   alike(spatial.size(), lengths.size());
-  std::vector<std::size_t> longer;
-  for (std::size_t a = 0; a < spatial.size(); ++a)
-    if (lengths[a] > spatial[a])
-      longer.push_back(a);
-  int64_t held = entries(spatial);
-  if (!longer.empty())
-    held = held / spatial[longer[0]] * lengths[longer[0]];
-  if (longer.size() == 3 && !host)
-    held += held / spatial[longer[1]] * lengths[longer[1]] / 4;
+  int64_t held = lengths.at(0) * (entries(spatial) / spatial[0]);
+  if (spatial.size() == 3 && lengths[1] != spatial[1] && !host)
+    held += held / spatial[1] * lengths[1] / 4;
   return COMPLEX * held;
 }
 

@@ -76,7 +76,8 @@ struct Link {
   Shape in, out;
   std::vector<int> axes;
   double beside = 0; // bytes of maps and functions
-  bool pads = false; // it only fills or crops
+  bool pads = false;  // it only fills or crops
+  bool wraps = false; // and folds an axis that is shorter on the filled side
   double products = 0;
 
   int64_t length(int axis) const { return in.at(in.size() + axis); }
@@ -160,6 +161,8 @@ inline Operator::Operator(std::vector<Factor> of) : factors(std::move(of)) {
       s.beside = f.weights && f.weights == before ? 0.0 : read_beside(f, points);
       before = f.weights;
       s.pads = f.kind == Kind::Pad;
+      for (std::size_t a = 0; s.pads && a < f.in.size(); ++a)
+        s.wraps |= f.out[a] < f.in[a];
       s.products = products(f, points);
     }
     chain.push_back(std::move(s));
@@ -320,7 +323,8 @@ inline std::vector<Pass> lines(const Operator &op) {
   };
   std::vector<Row> found;
   Row waiting;                  // what goes into the pass that comes next
-  std::map<int, int64_t> filled; // axes zero-filled but not transformed yet
+  std::map<int, int64_t> filled; // what is read of the axes that a transform to come
+                                 // finds longer, or shorter where the data wraps
   int last = 0;                 // the axis of the pass before; none is 0
   const auto &chain = op.chain;
   for (std::size_t i = 0; i < chain.size(); ++i) {
@@ -329,7 +333,7 @@ inline std::vector<Pass> lines(const Operator &op) {
       const int rank = int(s.in.size());
       if (s.pads)
         for (int a = -rank; a < 0; ++a)
-          if (s.out[rank + a] > s.in[rank + a])
+          if (s.out[rank + a] > s.in[rank + a] || (s.wraps && s.out[rank + a] != s.in[rank + a]))
             filled[a] = s.in[rank + a];
       Row &where = found.empty() ? waiting : found.back();
       where.beside += s.beside;
@@ -342,7 +346,7 @@ inline std::vector<Pass> lines(const Operator &op) {
         const Link &c = chain[j];
         const int rank = int(c.in.size());
         for (int a = -rank; a < 0; ++a)
-          if (c.out[rank + a] < c.in[rank + a])
+          if (c.out[rank + a] < c.in[rank + a] || (c.wraps && c.out[rank + a] != c.in[rank + a]))
             crop[a] = c.out[rank + a];
       }
     auto points = [&] {

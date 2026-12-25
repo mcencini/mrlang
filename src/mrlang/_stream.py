@@ -497,7 +497,8 @@ def _described(f: LinearOperator, ways: tuple) -> tuple:
     else:
         kind = 3 if getattr(g, "corner", False) else 0
     after = (-1 if way is None else int(way[0]) for way in ways)
-    return kind, adjoint, tuple(f.ishape), tuple(f.oshape), *after
+    axes = len(g.axes) if kind == 2 else 0
+    return kind, adjoint, tuple(f.ishape), tuple(f.oshape), *after, axes
 
 
 def find_split(op: LinearOperator) -> Split | None:

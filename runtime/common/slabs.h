@@ -41,6 +41,7 @@ struct Factor {
   Shape in, out;       // of the factor as it stands in the product
   int absent = NEVER;  // `After` where its input does not carry the axis
   int present = NEVER; // and where it does
+  int axes = 0;        // how many of the last a transform goes over
 
   bool transforms() const { return kind == Kind::Transform; }
   /// Maps that give every image a leading axis, and those that sum it away.
@@ -127,8 +128,14 @@ struct Cut {
     const Shape &small = fill.adjoint ? fill.out : fill.in;
     const Shape &big = fill.adjoint ? fill.in : fill.out;
     const Shape n(small.begin() + 1, small.end()), longer(big.begin() + 1, big.end());
-    if (card)
-      return cost::between(n, longer, false);
+    if (card) { // of the axes that are transformed, for each of the images in front
+      const std::size_t d = std::find_if(core.begin(), core.end(), [](const Factor &f) {
+                              return f.transforms();
+                            })->axes;
+      const Shape images(longer.begin(), longer.end() - d);
+      return entries(images) *
+             cost::between({n.end() - d, n.end()}, {longer.end() - d, longer.end()}, false);
+    }
     std::size_t filled = 0;
     for (std::size_t a = 0; a < n.size(); ++a)
       filled += n[a] != longer[a];

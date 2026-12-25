@@ -456,6 +456,12 @@ PyMethodDef functions[] = {
                                                 "nanoseconds"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
+    python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "
+                                         "storage, real, has, fast, parts, slots, octet, "
+                                         "on_host_from, together): (way, seconds, bytes, "
+                                         "splits, slots, parts) of each"),
+    answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
+    answers<schedules::best>("best_schedule", "best_schedule([(seconds, bytes)], room): which"),
     python<card_seconds>("card_seconds", "card_seconds(passes, machine)"),
     python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
     python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),
