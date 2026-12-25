@@ -90,6 +90,7 @@ struct Op {
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1
+                        // STEP by a function of the caller's: in[0], or -1, is near its result
 };
 
 /// An array of a turn, and the same one of the turn before.
@@ -110,6 +111,11 @@ struct Mixing {
   double gram[MOST * MOST];   // of the residuals
 };
 
+/// A proximal step that is not C++: that of operation `op` in turn `turn`, of length t,
+/// applied to buffer z.  `near`: a buffer that the result is close to, or -1.  The other
+/// buffers may have moved when it returns.  Non-zero: it failed.
+using Called = int (*)(int64_t turn, int64_t op, int32_t near, int32_t z, double t);
+
 struct Layer {
   Op *ops;
   void **buffers;
@@ -129,6 +135,7 @@ struct Layer {
   double unit;  // of the arrays in halves, or 0 as long as they are zero
   // Or null: then it is the arrays `moved` of the last turns that are mixed.
   Mixing *mixing;
+  Called called; // or null: every step is C++
 };
 
 } // namespace mrlang_solvers

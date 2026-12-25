@@ -103,7 +103,7 @@ struct Node {
   bool lifted = false;  // whether that is the shrinkage's result
   int learned = NONE;   // DOT, TANGENT, BACK: the scalar whose gradient has
   double by = 0;        // the operation's number times this
-  int start = NONE;     // SOLVE
+  int start = NONE;     // SOLVE.  STEP: an array near the result, for who can use one
   bool started = false; // the same once its start is copied
   Known known = Known::Nothing;
   int e = NONE, b = NONE;
@@ -627,6 +627,16 @@ public:
     layer.moved_count = int64_t(moved.size());
   }
 
+  /// The places that hold nothing while operation `i` runs.
+  std::vector<int> unused(int i) const {
+    std::vector<int> found;
+    for (int k = 0; k < int(cells.size()); ++k)
+      if (std::all_of(busy[k].begin(), busy[k].end(),
+                      [&](const Span &s) { return i < s.from || s.to < i; }))
+        found.push_back(k);
+    return found;
+  }
+
   /// The gradients of the learned scalars, after a run.
   const std::vector<double> &gradients() {
     std::fill(gradient.begin(), gradient.end(), 0.0);
@@ -645,6 +655,10 @@ private:
   std::vector<int> from; // of a repeated list, by place: whose memory it has next
   std::vector<Moved> moved;
   std::vector<std::vector<double>> values;
+  struct Span {
+    int from, to;
+  };
+  std::vector<std::vector<Span>> busy; // by place: from which operation to which
 
   /// Whether the turns are over: where the list says itself how far one went, by
   /// the squares of two norms, of what moved and of the whole.
@@ -805,10 +819,6 @@ private:
         if (!spent[v])
           last[v] = end;
 
-    struct Span {
-      int from, to;
-    };
-    std::vector<std::vector<Span>> busy;
     cell.assign(count, NONE);
     auto occupy = [&](int v, int k, Span span) {
       if (k == int(cells.size())) {
@@ -940,6 +950,8 @@ private:
         o.part = passing(i);
       } else if (proximal(s)) {
         o.dual = at(s.room[0]);
+        if (s.kind == STEP)
+          o.in[0] = at(s.start);
       } else if (s.kind == FACTORS) {
         const What &w = whats[s.what];
         const Shape &all = whole[s.source[0].v];

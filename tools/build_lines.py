@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import build_kernels
 import build_modules
-from mrlang import _runtime
+from mrlang import _packed, _runtime
 from mrlang._compile import symbol, tool
 from objects import compiled
 
@@ -371,6 +371,7 @@ def main() -> None:
         )
         subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
         os.replace(tmp, dst)
+        _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
         shared = 1 if args.dx else 3  # support.cu, fold.cu, trial.cu
         print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")

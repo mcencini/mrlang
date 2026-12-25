@@ -321,6 +321,12 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
     case STEP:
     case BACK: {
       Prox &g = *o.prox;
+      if (g.kind == PROX_HOST) {
+        v.flush();
+        if (o.kind != STEP || !f.called || f.called(f.turns ? f.done : 0, i, o.in[0], o.out, o.t))
+          return -1;
+        break;
+      }
       if (g.coefficients >= 0)
         g.coefficients = o.dual;
       for (int64_t k = 0; g.kind == PROX_LIST && k < g.count; ++k)
