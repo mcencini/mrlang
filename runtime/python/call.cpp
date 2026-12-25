@@ -486,6 +486,7 @@ PyMethodDef functions[] = {
     python<machines_shipped>("shipped", "shipped(threads, library, wide): the processor taken "
                                         "where none may be measured"),
     answers<machines::near>("near", "near(seconds, runs): the ways worth a trial"),
+    answers<machines::taken>("taken", "taken(seconds, held): the way that runs"),
     python<card_seconds>("card_seconds", "card_seconds(passes, machine)"),
     python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
     python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),
