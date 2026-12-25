@@ -6,11 +6,12 @@
 // is the card's own arithmetic, memory order and speed.
 #pragma once
 #define MRLANG_CARD_ON_HOST
-#include <cstdlib>
+#include <algorithm>
 #include <barrier>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -23,6 +24,7 @@
 #define __forceinline__ inline
 #define __shared__ static
 
+using std::min;
 struct dim3 {
   unsigned x, y, z;
   dim3(unsigned x = 1, unsigned y = 1, unsigned z = 1) : x(x), y(y), z(z) {}
@@ -126,6 +128,23 @@ template <class T> T atomicAdd(T *to, T x) {
   *to += x;
   return before;
 }
+
+inline unsigned __brev(unsigned x) {
+  unsigned y = 0;
+  for (int bit = 0; bit < 32; ++bit)
+    y |= (x >> bit & 1u) << (31 - bit);
+  return y;
+}
+
+inline void sincospif(float x, float *sine, float *cosine) {
+  *sine = std::sin(3.14159265358979 * x), *cosine = std::cos(3.14159265358979 * x);
+}
+
+// numbers.h has these for a card only as NVIDIA's compiler reads it.
+namespace mrlang {
+inline float exp_(float x) { return std::exp(x); }
+inline void sincos_(float x, float &s, float &c) { s = std::sin(x), c = std::cos(x); }
+} // namespace mrlang
 
 inline void __syncwarp() { warp->arrive_and_wait(); }
 

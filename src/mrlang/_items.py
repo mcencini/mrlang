@@ -294,13 +294,13 @@ class Items:
     maps, phase = None, None
 
     def __init__(
-        self, found, priors, b, device, size: int, applications: int, terms=()
+        self, found, priors, b, device, size: int, applications: int, held=4, terms=()
     ) -> None:
         from ._places import replay
 
         self.found, self.priors, self.b, self.device = found, priors, b, device
         self.count, self.size, self.terms = found.count, size, terms
-        self.applications = applications
+        self.applications, self.held = applications, held
         inner = found.inner
         #: One item goes without its axis.
         self.part = inner if size == 1 else (size, *inner)
@@ -331,7 +331,7 @@ class Items:
 
     @functools.cached_property
     def places(self):
-        """How the linear solve of an item goes a few places at a time, in the
+        """How the solve of an item goes a few places at a time, in the
         memory of one for all items: they share their maps, and ``between`` (the
         pattern, or the matrices) is copied in when an item's turn comes."""
         from . import _places
@@ -343,9 +343,8 @@ class Items:
         flat = one.__dict__["_apart"] = copy.copy(_layout._flat(one))
         flat.between = flat.between.clone()
         times = self.applications * self.count
-        return _places.plan(
-            one, [], self.like, self.device, times, 4, self.terms, items=False
-        )
+        given = self.like, self.device, times, self.held, self.terms
+        return _places.plan(one, self.priors, *given, items=False)
 
     def turn(self, first: int) -> None:
         """``places`` for the item ``first``."""
@@ -443,7 +442,7 @@ def plan(
     terms = [
         Gradient(part, [ahead + kept.index(a) for a in g.axes], g.scales) for g in terms
     ]
-    return Items(found, priors, b, device, size, applications, terms)
+    return Items(found, priors, b, device, size, applications, vectors, terms)
 
 
 class Turns:
@@ -455,20 +454,25 @@ class Turns:
     def __init__(self, items: Items, pool) -> None:
         self.items, self.pool = items, pool
         self._made: dict = {}
+        self._structs: dict = {}
+        self._room: list[int] | None = None  # the intermediate arrays
         if items.places is not None:
             self.program = _native.Apart(items.places, pool)
             self.first = _native._Program(None, pool.pointers())
-        else:  # the arrays of the first are those that C++ asks for
-            self.program, self.first = self._at(0)
+        else:
+            self.program = self._at(0)
+            self.first = self.program.struct()
 
     def _at(self, first: int):
         if first not in self._made:
             if self.items.found.copies:  # of one part at a time
                 self._made.clear()
-            pool = self.pool
+                self._structs.clear()
+            pool, before = self.pool, len(self.pool.buffers)
+            pool.free = list(self._room or ())
             program = _native.Program(self.items.at(first), pool)
-            pool.free = list(range(4, len(pool.buffers)))  # after x, r, p and q
-            self._made[first] = program, program.struct()
+            self._room = [*(self._room or ()), *range(before, len(pool.buffers))]
+            self._made[first] = program
         return self._made[first]
 
     def start(self, system) -> None:
@@ -479,5 +483,8 @@ class Turns:
         """``system`` is that of the items from ``first`` on."""
         if self.items.places is not None:
             self.items.turn(first)
-        else:
-            system.normal = ctypes.pointer(self._at(first)[1])
+            return
+        program = self._at(first)
+        if first not in self._structs:  # the solver's arrays are all there now
+            self._structs[first] = program.struct()
+        system.normal = ctypes.pointer(self._structs[first])
