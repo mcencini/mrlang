@@ -926,3 +926,9 @@ EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   Cpu v{threads};
   return layers(v, *f);
 }
+
+/// See `mix`.  1: they moved by less than `tol`.
+EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
+  Cpu v{threads};
+  return mix(v, *m, now, before, tol);
+}

@@ -258,10 +258,11 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
 }
 
 /// The step repeated: output i is input `state[i]` of the next one.
-PyObject *step_repeated(Step &step, std::vector<int> state, bool tested) {
-  if (!known(step, state) || !sized("outputs", state.size(), step.outputs.size()))
+PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags mixed) {
+  if (!known(step, state) || !sized("outputs", state.size(), step.outputs.size()) ||
+      (!mixed.empty() && !sized("outputs", mixed.size(), step.outputs.size())))
     return nullptr;
-  return holder(compiled_type, step.repeated(state, tested)).release();
+  return holder(compiled_type, step.repeated(state, tested, mixed)).release();
 }
 
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
@@ -276,11 +277,12 @@ PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool f
 }
 
 /// (the list that iterates the transpose, which of `saved(needs)` it reads)
-PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after) {
+PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after,
+                       bool mixed) {
   if (!sized("inputs", needs.size(), step.inputs.size()) ||
       !sized("inputs", some.size(), step.inputs.size()))
     return nullptr;
-  auto made = step.adjoint(needs, some, after);
+  auto made = step.adjoint(needs, some, after, mixed);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants).release() : nullptr;
 }
@@ -324,12 +326,12 @@ PyMethodDef step_methods[] = {
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
-    python<step_repeated>("repeated", "repeated(state, tested): the step again and again, whose "
-                                      "outputs are these inputs of the next"),
+    python<step_repeated>("repeated", "repeated(state, tested, mixed): the step again and again, "
+                                      "whose outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
     python<step_adjoint>("adjoint",
-                         "adjoint(needs, some, after): the transpose again and again, "
+                         "adjoint(needs, some, after, mixed): the transpose again and again, "
                          "and what that reads"),
     python<step_passes>("passes", "passes(keep, values): the operations, to look at"),
     {nullptr, nullptr, 0, nullptr}};
@@ -398,10 +400,11 @@ PyObject *compiled_set(Compiled &list, std::vector<double> values, double loose)
   return PyErr_Occurred() ? nullptr : object(list.set(values, loose));
 }
 PyObject *compiled_turns(Compiled &list, std::vector<std::vector<double>> values, int64_t count,
-                         double still, double loose, double beside) {
+                         double still, double loose, double beside, Address mixing) {
   if (PyErr_Occurred())
     return nullptr;
-  list.turns(std::move(values), count, still, loose, beside);
+  list.turns(std::move(values), count, still, loose, beside,
+             static_cast<mrlang_solvers::Mixing *>(mixing.at));
   return none();
 }
 PyObject *compiled_done(const Compiled &list) { return object(list.layer.done); }
@@ -416,7 +419,7 @@ PyMethodDef compiled_methods[] = {
     python<compiled_bind>("bind", "bind(programs, system, buffers): what it runs with, by address; "
                                   "the address of the list (runtime/layers.h)"),
     python<compiled_set>("set", "set(values, loose): the scalars, and a tolerance that is enough; the solve's rho"),
-    python<compiled_turns>("turns", "turns(values, count, still, loose, beside): how often it runs, and with "
+    python<compiled_turns>("turns", "turns(values, count, still, loose, beside, mixing): how often it runs, and with "
                                     "which scalars, the last of them again and again"),
     python<compiled_done>("done", "done(): how often it ran"),
     python<compiled_gradients>("gradients", "gradients(): the learned scalars', after a run"),
