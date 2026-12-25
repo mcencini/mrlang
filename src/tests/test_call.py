@@ -276,6 +276,7 @@ def test_windows_knows_every_python_function_the_calls_use():
     if not (listed.is_file() and library.is_file()):
         pytest.skip("needs the sources and the library for Linux")
     names = {line.split()[0] for line in listed.read_text().splitlines() if line}
-    used = re.findall(rb"\0(_?Py[A-Z]?\w*)(?=\0)", library.read_bytes())
+    # Not the two letters alone, which stand in the machine's code by chance.
+    used = re.findall(rb"\0(_?Py[A-Z_]\w+)(?=\0)", library.read_bytes())
     used = {name.decode() for name in used} - {"PyInit_mrlang_call"}
     assert "PyObject_Call" in used and used <= names
