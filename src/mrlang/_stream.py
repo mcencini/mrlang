@@ -279,14 +279,21 @@ def leaving(t: torch.Tensor) -> bool:
     return t.data_ptr() in _LEAVING
 
 
-def aside(t: torch.Tensor) -> torch.Tensor | None:
+def large(t: torch.Tensor) -> bool:
+    """Whether an image that waits for its gradient is worth some work to hold less."""
+    return t.numel() * t.element_size() >= _LARGE
+
+
+def aside(t: torch.Tensor, size: int | None = None) -> torch.Tensor | None:
     """A copy in host memory of an image that waits on a card for its gradient, where
     it is large: there is one of every iteration, and crossing takes a hundredth of
     the time of what is done with it.  None if it stays.  ``fetched`` brings it back.
+    ``size``: the bytes of the image, where ``t`` is a smaller form of it.
 
     Where the card has room the copy is made beside the computing; PyTorch then gives
     the memory on once it is done, and ``leaving`` says if it still is not."""
-    if not t.is_cuda or t.numel() * t.element_size() < _LARGE:
+    size = t.numel() * t.element_size() if size is None else size
+    if not t.is_cuda or size < _LARGE:
         return None
     try:
         held = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)

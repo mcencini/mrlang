@@ -105,13 +105,18 @@ def cards(tmp_path_factory):
     for wide, real in ((False, "float"), (True, "double")):
         out = tmp_path_factory.mktemp(real)
         lib = card_on_host.library("solvers", out, f"-DMRLANG_REAL={real}")
-        fn, same = lib.mrlang_cuda_admm, solver_library("cpu", wide).mrlang_cpu_admm
-        fn.restype = same.restype
-        fn.argtypes = [*same.argtypes[:-1], *[card_on_host.ctypes.c_void_p] * 2]
         room = torch.empty(lib.mrlang_cuda_solver_scalars(), dtype=torch.float64)
-        made[wide] = types.SimpleNamespace(
-            mrlang_cpu_admm=lambda f, _, fn=fn, room=room: fn(f, room.data_ptr(), None)
-        )
+        made[wide] = types.SimpleNamespace()
+        for name in ("admm", "halve", "unhalve"):
+            fn = getattr(lib, f"mrlang_cuda_{name}")
+            same = getattr(solver_library("cpu", wide), f"mrlang_cpu_{name}")
+            fn.restype = same.restype
+            fn.argtypes = [*same.argtypes[:-1], *[card_on_host.ctypes.c_void_p] * 2]
+
+            def call(*args, fn=fn, room=room):  # the last one is the threads
+                return fn(*args[:-1], room.data_ptr(), None)
+
+            setattr(made[wide], f"mrlang_cpu_{name}", call)
     return made
 
 
