@@ -2006,6 +2006,27 @@ def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage
         assert (got - results["sets"]).norm() <= bound * scale
 
 
+@pytest.mark.parametrize("how", ["sets", "grid", "lines"])
+@pytest.mark.parametrize("every", ["frame", "sample"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_a_basis_of_one_row_is_a_weight(how, every, weighted):
+    """On a card the normal of one coefficient is that of the transform without
+    a basis, its samples weighted by the row: a number at each frequency."""
+    g = torch.Generator().manual_seed(5)
+    n, frames, samples = (12, 14, 16), 6, 500
+    traj = (torch.rand(frames, samples, 3, generator=g) - 0.5) * torch.tensor(n[::-1])
+    row = (1, frames) if every == "frame" else (1, frames, samples)
+    B = torch.randn(row, dtype=torch.complex64, generator=g)
+    w = torch.rand(frames, samples, generator=g) if weighted else None
+    x = torch.randn(2, 1, *n, dtype=torch.complex64, generator=g)
+    A = mr.NUFFT(traj, x.shape, basis=B, weights=w, toeplitz=how)
+    one = A._of_one_coefficient()
+    assert one.basis is None and one.ishape == A.ishape
+    want, got = A.N(x), one.N(x)
+    assert (got - want).norm() <= 1e-3 * want.norm()
+    assert not any(type(f).__name__ == "Mix" for f in one.N._factors())
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
 def test_octet_kernels_agree_with_the_generated_sets():
     """bartorch's octet kernels (ops/octet.cu) against the set kernels, on a

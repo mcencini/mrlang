@@ -129,7 +129,7 @@ gap marked "?" has never been measured.
 
 | Handmade | Generated counterpart | Gap | What closes it |
 | --- | --- | --- | --- |
-| `paired.cu`, `paired_rank.cu` (function streamed, rank 1 to 8) | convolution in four units, cuFFTDx inside | A40, 192^3, 4 coils, rank 4: 110.7 against 108.8 ms, 2006 against 2010 MiB. In 2 GB: 136 / 1736 against 129 / 1740. Where memory is free the whole convolution wins, 73 ms / 2954 MiB | the first and last pass along z (31.5 against part of 45 ms on the way back); cuFFTDx builds for more sizes and ranks. **First to go** |
+| `paired.cu`, `paired_rank.cu` (function streamed, rank 1 to 8) | convolution in four units, cuFFTDx inside | four coefficients: none, [below](#pairs-of-frequency-sets-on-a-card). One: 1.4 to 1.8 times slower in the runs so far, which took the kernels of a matrix for one number | one coefficient is a weight now (`_of_one_coefficient`), to be timed. **First to go** |
 | `octet.cu` (one coefficient) | whole convolution | A40, 4 coils, by hand / generated, ms and MiB: 0.71 / 1.13 and 14 / 8 at 64^3, 4.44 / 9.32 and 112 / 64 at 128^3, 21.6 / 22.8 and 378 / 216 at 192^3; the same with 8 GB. The generated one is leaner everywhere and slower below 192^3. With its transforms left out it still takes 0.97, 8.10 and 19.4: the loss is in the loads and stores around them | fewer threads under way for each register the kernel takes (docs/design/fitting-the-processor.md). Stays until then |
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
@@ -139,6 +139,24 @@ gap marked "?" has never been measured.
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+
+### Pairs of frequency sets on a card
+
+A40, 4 coils, ms / peak MiB of the card, commit be7d988; "lean" keeps the function in host
+memory with a unit of it on the card (the four pairs, or the generated convolution in four units):
+
+| | | pairs | pairs, lean | generated | generated, lean |
+| --- | --- | --- | --- | --- | --- |
+| 192^3 | 1 coefficient | 29.8 / 1014 | 30.1 / 874 | 35.0 / 1174 | 50.5 / 926 |
+| | 4 | 111.7 / 3640 | 111.5 / 2044 | 70.8 / 2990 | 110.4 / 2042 |
+| 256^3 | 1 | 58.8 / 1924 | 58.9 / 1560 | 73.0 / 2306 | 105.8 / 1686 |
+| | 4 | 247.9 / 8166 | 233.5 / 4354 | 139.8 / 6628 | 225.6 / 4352 |
+
+The same with a budget of 8 GB, and the same errors against gridding (3e-3). With four
+coefficients the generated ones match the pairs lean and beat them where memory is free.
+With one the comparison was not fair: a basis of one row went through the kernels of a
+matrix, whose innermost pass takes a line a block, and a second library held a set of
+scratch volumes for nothing. The transform without a basis takes 22.8 ms and 1120 MiB at 192^3.
 
 ### Motion by shots
 

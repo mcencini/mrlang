@@ -874,6 +874,13 @@ class NUFFT(LinearOperator):
         memory does (docs/design/ownership.md)."""
         if "_stack_plane" in self.__dict__:  # a full stack: mr.Sense
             return self._stack_plane._toeplitz()
+        if (
+            self.basis is not None
+            and len(self.basis) == 1
+            and len(self.spatial) == 3
+            and self.traj.device.type == "cuda"
+        ):
+            return self._of_one_coefficient()._toeplitz()
         key = self._samples_key()
         if key is not None:
             found = _FUNCTIONS.get(key)
@@ -949,6 +956,28 @@ class NUFFT(LinearOperator):
             self._scale,
             repr(_stream._SETTINGS.get()),
         )
+
+    def _of_one_coefficient(self) -> NUFFT:
+        """With a basis of one row: the transform without a basis that has the
+        same A^H A, the samples weighted by the row's magnitudes.  Its function
+        is a real number at each frequency, not a matrix of one entry, whose
+        kernels hold as many scratch volumes and lines a block as any matrix's
+        (A40, 192^3, 4 coils: 35.0 ms and 1174 MiB, 22.8 and 1120 without).
+        On a processor both take the same time."""
+        row = self.basis[0].abs()
+        row = row.reshape(*row.shape, *(1,) * (len(self.samples) - row.dim()))
+        other = object.__new__(NUFFT)
+        other.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        other.basis = None
+        other.batch = (*self.batch, 1)
+        other.oshape = (*other.batch, *self.samples)
+        kept = self._scale if self.weights is None else self.weights
+        other.weights = (kept * row).expand(self.samples).to(torch.complex64)
+        other.weights = other.weights.contiguous()
+        other._scale = None
+        return other
 
     def _toeplitz_made(self) -> LinearOperator:
         ndim = len(self.spatial)
