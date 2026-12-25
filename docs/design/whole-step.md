@@ -153,18 +153,23 @@ With a gradient the order alone gained nothing (1034 against 846 ms and 143 agai
 for eight steps with L1), so it keeps the image as it is.
 
 Where the readout is left apart (2-D networks, wavelets or differences in planes, one
-frame after another), training goes by parts too (`_InParts` in `_unrolled.py`): all
-iterations of a few places run for the image without a record, and again, recorded, when
-their gradient is asked for, so that nothing waits in between. Where the records of all
-parts fit into an eighth of the budget, or into `memory=`, they stay and nothing runs
-twice; a network goes patch by patch and runs again in any case. 128^3, 8 coils, 5
-iterations, two cores beside other work, forward and backward, all memory added:
+frame after another), training goes by parts too (`_parts.py`): all iterations of a few
+places run for the image without a record, and again, recorded, when their gradient is
+asked for, so that nothing waits in between. Where the records of all parts fit into an
+eighth of the budget, or into `memory=`, they stay and nothing runs twice. 128^3, 8 coils,
+5 iterations, forward and backward, all memory added; the network on four cores, the others
+on three:
 
-| | whole image | parts, run again | parts, kept |
+| | whole image | parts, kept | parts, run again |
 |---|---|---|---|
-| FISTA, L1 | 1.22 s, 248 MiB | 1.29 to 1.89 s, 80 MiB | 1.44 s, 256 MiB |
-| FISTA, wavelets in planes | 1.86 s, 444 MiB | 2.01 to 2.66 s, 72 to 80 MiB | 2.37 s, 204 MiB |
-| ADMM, total variation in planes | 4.01 s, 456 MiB | 3.94 to 5.81 s, 80 MiB | 2.52 s, 529 MiB |
+| ADMM, a network of three layers over planes | 6.6 s, 328 MiB | 6.7 to 7.0 s, 296 MiB | 8.5 to 8.7 s, 88 MiB |
+| ADMM, total variation in planes | 1.63 s, 468 MiB | 1.64 s, 546 MiB | 2.30 s, 99 MiB |
+| FISTA, wavelets in planes | 1.16 s, 444 MiB | 1.00 s, 374 MiB | 1.51 s, 107 MiB |
+
+`mr.FixedPoint` does the same, each part to a fixed point of its own, with a tolerance that
+makes all of them together as far off as one. Only one step is recorded, so the parts are
+always kept, and the states that Anderson acceleration mixes are those of one part. ADMM with
+one layer, about 10 iterations either way, four cores: 5.6 s and 115 MiB.
 
 ## Order
 
