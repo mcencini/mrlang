@@ -82,7 +82,8 @@ def largest(parts, iters: int, noise: Callable) -> float | None:
         _native._run("each", pool, c)
         return c.tol
 
-    with _stream.reserve(parts.like, 5), torch.no_grad():
+    held = 5 + _stream.to_come(parts.like, parts.at(0) if items else normal)
+    with _stream.reserve(parts.like, held), torch.no_grad():
         r = noise(parts.like).contiguous()
         return _native.lanczos(normal, r, iters, launch)
 
@@ -132,7 +133,9 @@ def solve(
         return _native._run("each", pool, c)
 
     like = few.like
-    with _stream.reserve(like, few.held), torch.no_grad():
+    N = parts.at(0) if isinstance(normal, _Turning) else normal
+    held = few.held + _stream.to_come(like, N)
+    with _stream.reserve(like, held), torch.no_grad():
         # Whatever is in ``like`` goes into arrays that are filled for every part.
         run(normal, like, few.priors, None if x0 is None else like, launch)
     return x
