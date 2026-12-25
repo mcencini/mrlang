@@ -247,17 +247,23 @@ def lean():
 
 
 @contextlib.contextmanager
-def adding(weights, totals: list | None, summed: set):
+def adding(weights, totals: list | None, summed: set, homes: list | None = None):
     """Adds the gradient of each of the ``weights`` to ``totals`` as soon as there is
     one, and hands PyTorch zeros without memory in its place.  It would keep those of
     all weights until the pass is over: as much as the network again (368 MiB for a 3-D
     DRUNet).  The numbers of those added go into ``summed``, and those that are there
     already are left out: a pass that ran out of memory may come again in parts.
-    Without ``totals`` they are dropped."""
+    Without ``totals`` they are dropped.  ``homes``: arrays for the first ones, None
+    where a gradient may stay where it was made."""
 
     def add(g, i):
         if totals is not None and i not in summed:
-            totals[i] = g if totals[i] is None else totals[i].add_(g)
+            if totals[i] is not None:
+                totals[i].add_(g)
+            elif homes is not None and homes[i] is not None:
+                totals[i], homes[i] = homes[i].copy_(g), None
+            else:
+                totals[i] = g
             summed.add(i)
         return g.new_zeros(()).expand_as(g)
 

@@ -181,6 +181,29 @@ unformed between iterations, to fuse it with the next shrinkage. On the CPU that
 is 0.3 % of a step at 128^3 with 8 coils and nothing at 256^2; all vector passes
 together are about 6 % of a step there.
 
+### Wavelets and low rank
+
+The step of `priors.Wavelet` and `priors.LocallyLowRank` is one operation of the list
+(`STEP`), and so is the transpose of its derivative (`BACK`, `prox_back` in
+`runtime/solvers.h`). For a wavelet that is the analysis with the filters of the inverse,
+the derivative of the shrinkage at the coefficients, and the adjoint of the transform: with
+mirrored edges the inverse is not the adjoint. For low rank it is the derivative that was
+compiled before (`runtime/low_rank.h`). The layer keeps the step's argument, one image, and
+the random shift that was drawn. A window smaller than its block stays with PyTorch.
+
+Before, PyTorch ran the step and its gradient, and cut every layer into several lists.
+Training eight steps with a learned weight, 32 x 192 x 192, 4 coils, 4 CPU cores, forward and
+backward; memory is the peak beside the operator and the data:
+
+| | before | now |
+|---|---|---|
+| IST, wavelet | 445 + 654 ms, 275 MiB | 221 + 284 ms, 137 MiB |
+| ADMM, wavelet | 752 + 926 ms, 320 MiB | 558 + 607 ms, 218 MiB |
+| IST, low rank | 286 + 386 ms, 131 MiB | 298 + 369 ms, 130 MiB |
+| ADMM, low rank | 608 + 707 ms, 191 MiB | 599 + 661 ms, 199 MiB |
+
+The same operation serves the gradient of `mr.FixedPoint`, whose loop then stays in C++.
+
 ### Many steps
 
 Steps whose arrays nobody sees in between are one loop in C++ (`src/mrlang/_turns.py`):
@@ -873,6 +896,34 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
+### Voxel by voxel
+
+`mr.varpro` fits every voxel on its own, with the amplitude in closed form and a damping
+of its own. The model is called for all voxels, whether it is a compiled sequence or
+your own PyTorch code; everything between two calls is one pass over the voxels in C++
+(`runtime/varpro.h`): the best amplitude, the misfit, its gradient and Gauss-Newton
+matrix, whether the step is taken, and the next step from a small linear system. A CPU
+does as many voxels at once as a register has lanes, a card one per thread, from the same
+code. The number of unknowns is fixed at compile time up to three and read at run time up
+to 16.
+
+The gradient needs no loop: at the solution the same normal equations, solved once per
+voxel, give the derivatives by the images and by the start, backward and forward.
+
+Compiled sequences go in parts that hold 8 MiB with their data on a CPU, so that the data
+stay in its cache from one step to the next and the memory does not grow with the volume.
+64³ voxels, 10 steps, four CPU cores, before (the same steps in PyTorch) and now, memory
+beside the data; a gradient by the images is as large as they are (200 and 32 MiB):
+
+| Model | Fit before | Fit now | Gradient before | Gradient now |
+|---|---|---|---|---|
+| Fingerprinting, 100 samples, T1, T2 | 3.7 s, 82 MiB | 2.3 s, 9 MiB | 3.5 s, 290 MiB | 0.6 s, 200 MiB |
+| the same with B1 | 5.1 s, 127 MiB | 3.4 s, under 10 MiB | 4.0 s, 267 MiB | 0.8 s, 203 MiB |
+| PyTorch model, 16 samples, 2 unknowns | 5.0 s, 322 MiB | 1.8 s, 160 MiB | 0.51 s, 376 MiB | 0.16 s, 160 MiB |
+| the same, 3 unknowns | 6.2 s, 508 MiB | 2.3 s, 224 MiB | 1.29 s, 530 MiB | 0.19 s, 224 MiB |
+
+What is left is the model: a PyTorch model's own arrays are most of its memory.
+
 ## Preconditioners
 
 `M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:
@@ -1062,6 +1113,48 @@ the square root of their entries. Several priors take the geometric mean. A deno
 constraint has no threshold, and gets 0.5. `mr.ADMMBlock` keeps 0.5, since `rho` is a
 parameter of a network there.
 
+## FISTA's momentum
+
+In a reconstruction of radial or spiral data in 3-D the normal operator is 85 to 95 % of
+an iteration (`bench/noncartesian.py`), so that fewer iterations are what is left to gain.
+`mr.fista` takes the proximal optimized gradient method of Kim and Fessler: the same
+problem, one product and one proximal step an iteration.  Iterations to 3, 1, 0.3 and
+0.1 % of the converged image, six coils, 5 % noise (`bench/momentum.py`); these cases were
+not used to choose anything below:
+
+| data | prior | FISTA | optimized |
+|---|---|---|---|
+| radial 36x28x32, rank 4 | low rank | 63, 107, >150, >150 | 36, 53, 72, 91 |
+| spiral 32x28x36, rank 4 | low rank | 61, 102, >150, >150 | 34, 52, 71, 93 |
+| spiral 32x32x32 | wavelets | 31, 66, 116, >150 | 25, 58, 120, >150 |
+| spiral 28x36x32, rank 4 | wavelets, strong | 102, >150 | 93, >150 |
+| Cartesian 24x32x40, rank 4 | low rank | 14, 24, 48, 83 | 11, 18, 32, 45 |
+| Cartesian 24x40x32, rank 4 | wavelets | 9, 15, 27, 40 | 7, 12, 22, 31 |
+| Cartesian 96x80 | wavelets | 22, 39, 63, 110 | 17, 30, 49, 68 |
+| Cartesian 96x96, rank 4 | low rank | 10, 22, 37, 74 | 8, 18, 29, 40 |
+
+Three things differ from the paper.
+
+- **A limit instead of a restart.**  Its momentum grows until the image swings around the
+  solution, and the paper then starts again.  A limit on `t` of 10, growing by 1 every 8
+  iterations after the 20th, took as many iterations as the restart, a quarter more or fewer.
+  It is the same for every image, so that places and frames solved apart take the steps
+  of the whole, and it needs no scalar from the card.
+- **FISTA's memory.**  The method keeps the gradient step and the proximal step's argument
+  of the iteration before.  With weights known ahead, both are only read as one sum, which
+  takes the place of FISTA's `z`.  128^3, 6 coils, rank 4, wavelets on a processor: 215 MiB
+  either way, at the same time an iteration.
+- **A longer step does not end in infinity.**  The method diverges once the step is above
+  one over the largest eigenvalue, which is estimated from below.  0.65 of the way it goes
+  beyond FISTA moves that bound to 1.096, for up to 13 % more iterations.  FISTA bears 4/3,
+  and keeps the cases where the step is given by hand.
+
+Its proximal steps are up to 2.6 times as long as FISTA's.  A denoiser that does not look
+at the step would have another solution, so FISTA stays there too, and for gradients, whose
+linear problem knows the proximal step at one length.  A problem with next to no
+regularisation has no single solution, and neither method reaches one.  Greedy FISTA (Liang
+2022) needed more iterations to 0.3 % in nine of eleven other cases.
+
 ## Time to the same accuracy
 
 `bench/accuracy.py`: the same problem in mrlang and in bartorch (BART's solvers), 128 x
@@ -1122,6 +1215,7 @@ What makes the difference:
 | `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
 | `admm` | BART `src/iter/admm.c`; inner solves that end by the residual of their warm start: none of the references (BART's `cg_eps` and riesling's `aTol` are relative to the right-hand side) |
 | `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
+| `pogm` | Kim and Fessler, J. Optim. Theory Appl. 178 (2018), algorithm 3; the limit, one array for two and the damping: none |
 | `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch; moments in half precision and the joined gradient: none |
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |

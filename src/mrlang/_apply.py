@@ -148,6 +148,15 @@ def _view(op: LinearOperator) -> bool:
     return getattr(op, "_view", False)
 
 
+def _in_double(op: LinearOperator) -> bool:
+    """Whether a factor keeps its weights in double precision."""
+    from ._linop import _Adjoint
+
+    w = getattr(op.op if isinstance(op, _Adjoint) else op, "weights", None)
+    kinds = torch.complex128, torch.float64
+    return isinstance(w, torch.Tensor) and w.dtype in kinds
+
+
 def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
     if (
         dtype != torch.complex64
@@ -332,6 +341,12 @@ def _plan(
                         f"no double-precision {kind} kernel for {missing!r}. mrlang computes in single precision "  # noqa: E501
                         "by default and ships no double kernels: build them with `tools/build_kernels.py "  # noqa: E501
                         "--double`, set MRLANG_JIT=1, or pass complex64 data."
+                    )
+                if _in_double(missing):
+                    raise MissingKernel(
+                        f"{missing!r} has arrays in double precision, and the image is in single. "  # noqa: E501
+                        "Make the operator of single ones, such as maps.to(torch.complex64); an "  # noqa: E501
+                        "image in complex128 asks for a computation in double."
                     )
                 raise MissingKernel(
                     f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "  # noqa: E501

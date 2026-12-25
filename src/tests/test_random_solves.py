@@ -140,6 +140,24 @@ def fista(N, b, prior, steps, x0=None):
     return x
 
 
+def pogm(N, b, prior, step, shrinks, x0=None):
+    """Kim and Fessler 2018, algorithm 3 without its restart, but with a limit on
+    t and 0.65 of the way along the gradient; ``mr.fista`` begins with a
+    proximal step on what it is given, as FISTA."""
+    x = torch.zeros_like(b) if x0 is None else step_of(prior, x0, step)
+    w, z, t, gamma = x, x, 1.0, 1.0
+    for i in range(len(shrinks)):
+        new = x - step * (N(x) - b)
+        after = (1 + (1 + 4 * t * t) ** 0.5) / 2
+        m, far = (t - 1) / after, 0.65 * t / after
+        z = new + m * (new - w) + far * (new - x) + m * step / gamma * (z - x)
+        gamma = step * (1 + m + far)
+        after = min(after, max(10.0, 10 + (i - 19) / 8))
+        shrink = shrinks[min(i + 1, len(shrinks) - 1)]  # the next one's, as FISTA
+        x, w, t = step_of(prior, z, gamma * shrink), new, after
+    return x
+
+
 def solved(M, b):
     """``M x = b`` for a positive definite ``M``."""
     x, r = torch.zeros_like(b), b
@@ -206,8 +224,16 @@ def case(seed):
     how["tol"] = r.random() < 0.3
     how["network"] = r.random() < 0.5
     how["start"] = r.random() < 0.3
-    how["falling"] = r.random() < 0.3  # the step, or rho, from one to the next
+    how["falling"] = r.random() < 0.3  # the weight, or rho, from one to the next
     priors = priors_of(r, image, solver, most if solver == "admm" else 1.0)
+    how["pqr"] = r.choice(["optimized", "optimized", (1.0, 1.0, 4.0)])
+    if (
+        solver == "fista"
+        and how["pqr"] == "optimized"
+        and not how["network"]
+        and r.random() < 0.3
+    ):
+        how["iters"] = 30  # beyond the limit on t
     return at, a, normal, b, priors, how
 
 
@@ -241,8 +267,12 @@ def gap(seed):
     y, c = b.clone().requires_grad_(network), torch.sin(b * 5 / b.abs().max())
     x0 = b / most * torch.exp(1j * b.abs()) if how["start"] else None
     first = None if x0 is None else x0.to(torch.complex64)
-    if fast:
+    less = 0.2 if how["falling"] and how["pqr"] == "optimized" else 1.0
+    if fast and (network or how["pqr"] != "optimized"):
         want = fista(N, y, own[0], [step] * iters, x0)
+    elif fast:
+        weights = [less ** (i / iters) for i in range(iters)]
+        want = pogm(N, b, own[0], step, weights, x0)
     else:
         rhos = [rho * (0.8 if how["falling"] else 1.0) ** i for i in range(iters)]
         # A block's start is where its first solve begins, and no more.
@@ -266,6 +296,7 @@ def gap(seed):
         elif fast:
             more = {"tol": 1e-9} if how["tol"] else {}
             more |= {"step": step, "iters": iters, "x0": first}
+            more |= {"pqr": how["pqr"], "continuation": less}
             got = mr.fista(A.N, given, priors[0], **more)
         else:
             exact |= {"rho": rho, "iters": iters, "x0": first}

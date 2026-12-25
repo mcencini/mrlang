@@ -8,7 +8,9 @@
 //   out[o, k, m, t] = sum_j w[k, j(, t)] x[o, j, m, t]
 //
 // with every axis before the matrix's in `o` and those after it in `m` and `t`,
-// where `t` are the axes that the matrix varies over, or all of them.  `x` may be a
+// where `t` are the axes that the matrix varies over, or all of them.  It may vary
+// over the last axes in `o` too: those loops are outermost then, so that what shares
+// a matrix (all coils) finds it in the cache.  `x` may be a
 // product itself, of factors that were fused into the sum (coil maps before a basis,
 // a phase for every sample).
 //
@@ -143,6 +145,7 @@ struct Matrix {
   bool adjoint, varies, complexWeights;
   Value w, out;                // addresses
   Value outer, mid, tail;      // extents
+  Value overs;                 // of the axes in `outer` that the matrix varies over
   Value terms, sums, wStride;  // of j, of k, and entries from a row of w to the next
 
   /// Sums in registers side by side, each with a real and an imaginary part.
@@ -300,7 +303,10 @@ struct Matrix {
       Value place = index(0);
       bool varies = false;
       for (AffineExpr e : map.getResults()) {
-        int64_t d = cast<AffineDimExpr>(e).getPosition();
+        auto dim = dyn_cast<AffineDimExpr>(e);
+        if (!dim)
+          continue; // an axis of one place
+        int64_t d = dim.getPosition();
         d = d == rank ? axis : d;
         varies |= d >= along;
         if (d < along)
@@ -371,9 +377,11 @@ struct Matrix {
           factors.op.getDpsInputOperand(i));
       int64_t next = along;
       for (AffineExpr e : map.getResults()) {
+        if (auto one = dyn_cast<AffineConstantExpr>(e); one && one.getValue() == 0)
+          continue; // an axis of one place
         auto dim = dyn_cast<AffineDimExpr>(e);
         if (!dim || int64_t(dim.getPosition()) == axis)
-          return false; // one number, or another for every sum
+          return false; // another number for every sum
         int64_t d = dim.getPosition() == rank ? axis : dim.getPosition();
         if (d >= along ? d != next++ : next != along)
           return false;
@@ -385,17 +393,19 @@ struct Matrix {
   }
 
   int64_t parts() { return complexWeights ? 2 : 1; }
-  /// The entry of the matrix from j to k.
-  Value entry(Value k, Value j) {
+  /// The entry of the matrix from j to k, of the `h`-th one before its axis.
+  Value entry(Value h, Value k, Value j) {
     Value i = adjoint ? add(mul(j, sums), k) : add(mul(k, terms), j);
+    if (h)
+      i = add(mul(h, mul(sums, terms)), i);
     if (varies)
       i = mul(i, tail);
     return at(w, mul(i, parts()));
   }
 
   /// `rows` sums from `k` on, for one register of neighbours.
-  void across(int64_t rows, Value k, ArrayRef<Value> place, Value to, Value s,
-              Pair masks, Value half) {
+  void across(int64_t rows, Value h, Value k, ArrayRef<Value> place, Value to,
+              Value s, Pair masks, Value half) {
     Value step = mul(mid, tail);
     SmallVector<Value> start(2 * rows, zero());
     auto got = sum(index(0), terms, start, [&](Value j, ValueRange so) {
@@ -404,7 +414,7 @@ struct Matrix {
       Pair v = product(where, last, s, masks, half);
       SmallVector<Value> next;
       for (int64_t r = 0; r < rows; ++r) {
-        Value p = entry(add(k, index(r)), j);
+        Value p = entry(h, add(k, index(r)), j);
         Pair f;
         if (varies)
           f = load(at(p, mul(s, 2)), masks);
@@ -468,8 +478,20 @@ struct Matrix {
   /// there; the factors' product serves `GROUP` sums.
   void runVarying() {
     Value strips = up(tail, width), groups = up(sums, GROUP);
-    Value sharing = mul(outer, mid), inner = mul(strips, groups);
-    threads(mul(up(sharing, COILS), inner), [&](Value n) {
+    Value alike = overs ? b.create<arith::DivUIOp>(outer, overs) : outer;
+    Value sharing = mul(alike, mid), inner = mul(strips, groups);
+    Value each = mul(up(sharing, COILS), inner);
+    threads(overs ? mul(overs, each) : each, [&](Value n) {
+      Value h;
+      if (overs) {
+        h = b.create<arith::DivUIOp>(n, each);
+        n = b.create<arith::RemUIOp>(n, each);
+      }
+      // Of the axes before the matrix's, those that share it and then the others.
+      auto before = [&](Value o) -> Value {
+        o = b.create<arith::DivUIOp>(o, mid);
+        return h ? add(mul(o, overs), h) : o;
+      };
       Value top = mul(b.create<arith::DivUIOp>(n, inner), COILS);
       Value bottom = least(add(top, index(COILS)), sharing);
       n = b.create<arith::RemUIOp>(n, inner);
@@ -496,7 +518,7 @@ struct Matrix {
         };
         loop(top, bottom, 1, [&](Value o) {
           SmallVector<Value> place(extents.size());
-          unravel(b.create<arith::DivUIOp>(o, mid), 0, axis, place);
+          unravel(before(o), 0, axis, place);
           unravel(b.create<arith::RemUIOp>(o, mid), axis + 1, this->last, place);
           loop(first, last, 1, [&](Value j) {
             place[axis] = j;
@@ -507,11 +529,11 @@ struct Matrix {
         auto every = [&](int64_t rows, Value k) {
           loop(first, last, 1, [&](Value j) {
             for (int64_t r = 0; r < rows; ++r)
-              put(load(at(entry(add(k, index(r)), j), mul(s, 2)), masks), kept,
+              put(load(at(entry(h, add(k, index(r)), j), mul(s, 2)), masks), kept,
                   add(mul(sub(j, first), rows), index(r)));
           });
           loop(top, bottom, 1, [&](Value o) {
-            Value line = add(mul(b.create<arith::DivUIOp>(o, mid), sums), k);
+            Value line = add(mul(before(o), sums), k);
             line = add(mul(line, mid), b.create<arith::RemUIOp>(o, mid));
             Value to = at(out, mul(add(mul(line, tail), s), 2));
             turn(rows, sub(last, first), kept, start(o), to, masks, go);
@@ -546,15 +568,16 @@ struct Matrix {
       SmallVector<Value> place(extents.size());
       unravel(o, 0, axis, place);
       unravel(m, axis + 1, last, place);
+      Value h = overs ? b.create<arith::RemUIOp>(o, overs).getResult() : Value();
       Value line = mul(add(mul(mul(o, sums), mid), m), tail);
       auto all = [&](Value s, Pair masks, Value half) {
         Value to = at(out, mul(add(line, s), 2));
         Value whole = down(sums, side);
         loop(index(0), whole, side, [&](Value k) {
-          across(side, k, place, to, s, masks, half);
+          across(side, h, k, place, to, s, masks, half);
         });
         loop(whole, sums, 1,
-             [&](Value k) { across(1, k, place, to, s, masks, half); });
+             [&](Value k) { across(1, h, k, place, to, s, masks, half); });
       };
       Value end = least(add(from, index(NEAR)), tail);
       Value full = add(from, down(sub(end, from), width));
@@ -582,7 +605,7 @@ struct Matrix {
           store(zero(), at(there, index(part * width)));
         loop(index(0), least(index(width), sub(sums, mul(p, width))), 1,
              [&](Value i) {
-               Value from = entry(add(mul(p, width), i), j);
+               Value from = entry({}, add(mul(p, width), i), j);
                for (int64_t part = 0; part < parts(); ++part) {
                  Value v = b.create<LLVM::LoadOp>(
                      real, at(from, index(part)), bytes());
@@ -1005,7 +1028,9 @@ struct LowerMatrixPass
     if ((weights ? weights.getElementType() : given) != real)
       return;
     const int64_t axis = cast<IntegerAttr>(mark->getAttr("mri.matrix")).getInt();
-    const int64_t rank = ot.getRank(), trail = wt.getRank() - 2;
+    auto before = mark->getAttrOfType<IntegerAttr>("mri.over");
+    const int64_t over = before ? before.getInt() : 0;
+    const int64_t rank = ot.getRank(), trail = wt.getRank() - 2 - over;
     // One sum for every place of the output, and nothing else that is summed.
     auto reads = [&](OpOperand *operand, ArrayRef<int64_t> dims) {
       AffineMap map = op.getMatchingIndexingMap(operand);
@@ -1018,12 +1043,13 @@ struct LowerMatrixPass
     };
     const bool adjoint = mark->hasAttr("mri.adjoint");
     SmallVector<int64_t> places = llvm::to_vector(llvm::seq<int64_t>(0, rank));
-    SmallVector<int64_t> entries{adjoint ? rank : axis, adjoint ? axis : rank};
+    SmallVector<int64_t> entries(places.begin() + axis - over, places.begin() + axis);
+    entries.append({adjoint ? rank : axis, adjoint ? axis : rank});
     entries.append(places.end() - trail, places.end());
     if (op.getNumLoops() != rank + 1 || int64_t(mark.getDim()) != rank ||
         !reads(op.getDpsInitOperand(0), places) ||
         !reads(op.getDpsInputOperand(op.getNumDpsInputs() - 1), entries) ||
-        (trail && (axis == rank - 1 || !weights)))
+        (trail && (axis == rank - 1 || !weights)) || (over && (card || axis == rank - 1)))
       return;
 
     if (card) {
@@ -1064,7 +1090,7 @@ struct LowerMatrixPass
       made.extents[d] = made.b.create<memref::DimOp>(out, d);
     made.sums = made.extents[axis];
     made.terms = made.extents[axis] =
-        made.b.create<memref::DimOp>(w, made.adjoint ? 0 : 1);
+        made.b.create<memref::DimOp>(w, over + (made.adjoint ? 0 : 1));
     auto extent = [&](int64_t from, int64_t to) {
       Value n = made.index(1);
       for (int64_t d = from; d < to; ++d)
@@ -1072,6 +1098,8 @@ struct LowerMatrixPass
       return n;
     };
     made.outer = extent(0, axis);
+    if (over)
+      made.overs = extent(axis - over, axis);
     made.w = made.pointer(w);
     made.out = made.pointer(out);
     Value along; // the places a register runs over
@@ -1091,8 +1119,9 @@ struct LowerMatrixPass
             return made.runAlong();
           if (!made.varies)
             return made.runAcross();
+          Value alike = over ? extent(0, axis - over) : made.outer;
           made.when(made.b.create<arith::CmpIOp>(arith::CmpIPredicate::ult,
-                                                 made.mul(made.outer, made.mid),
+                                                 made.mul(alike, made.mid),
                                                  made.index(SHARED)),
                     [&] { made.runAcross(); }, [&] { made.runVarying(); });
         });

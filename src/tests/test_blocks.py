@@ -468,9 +468,9 @@ def test_the_steps_to_a_fixed_point_use_the_last_ones_arrays(monkeypatch):
     D = mr.Denoiser(net, 8, channels=0, randshift=False, scale=None)
     made, run = [], _tape.Compiled._run
 
-    def noted(self, values, inputs):
+    def noted(self, values, inputs, drawn):
         made.append(self.vectors)
-        return run(self, values, inputs)
+        return run(self, values, inputs, drawn)
 
     monkeypatch.setattr(_tape.Compiled, "_run", noted)
     block = mr.ADMMBlock(P.ImplicitPrior(D), rho=0.5)
@@ -1218,6 +1218,24 @@ def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeyp
     ]
     for g, w in zip(*states, strict=True):  # the next random shift is the same
         assert g is None or torch.equal(g.get_state(), w.get_state())
+
+
+def test_a_network_is_on_its_device_before_its_weights_are_recorded(monkeypatch):
+    """It moves there in place at its first run, and for weights recorded as a
+    processor's no card's gradients are taken: on a card backward() stopped."""
+    monkeypatch.setenv("MRLANG_PLACES", "7")
+    A, b = large()
+    how = {"patch": None, "spatial": 2, "dtype": None, "device": "cpu"}
+    learned = mr.Denoiser(torch.nn.Conv2d(2, 2, 3, padding=1), **how)
+    seen, make, move = [], _parts.InParts.apply, learned._on_device
+    monkeypatch.setattr(
+        _parts.InParts, "apply", lambda *how: seen.append("recorded") or make(*how)
+    )
+    monkeypatch.setattr(
+        learned, "_on_device", lambda training: seen.append(training) or move(training)
+    )
+    mr.Unrolled(mr.ISTBlock(P.ImplicitPrior(learned), step=0.5), 4)(A.N, b)
+    assert seen[:2] == [True, "recorded"]
 
 
 @pytest.mark.parametrize("anderson", [0, 4])

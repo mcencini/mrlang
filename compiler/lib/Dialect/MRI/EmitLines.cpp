@@ -94,7 +94,7 @@ std::vector<rules::Factor> described(ArrayRef<Factor> factors) {
       r.inverse = t.getInverse();
       r.axes.assign(t.getAxes().begin(), t.getAxes().end());
     } else if (auto m = dyn_cast<MixOp>(f.op)) {
-      r.kind = rules::Kind::Mix;
+      r.kind = m.getOver() ? rules::Kind::Other : rules::Kind::Mix;
       r.packed = m.getPacked();
     } else if (isa<MultiplyOp>(f.op)) {
       r.kind = rules::Kind::Multiply;

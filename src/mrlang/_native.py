@@ -678,6 +678,7 @@ class Prox(ctypes.Structure):
         ("each", ctypes.c_void_p),
         ("begin", ctypes.c_int64),
         ("levels", ctypes.c_void_p),
+        ("derivative", ctypes.c_void_p),
     ]
 
 
@@ -740,6 +741,7 @@ class ProxStep:
         #: Whether it is called with what is in host memory as it is.
         self.from_host = bool(getattr(prior, "from_host", False))
         self.steps, self.each, self._draw = [], (), None
+        self.shifts = None
         self.c = c = Prox()
         c.size = math.prod(self.shape)
         c.rank = len(self.shape)
@@ -811,9 +813,14 @@ class ProxStep:
             for a, s in zip(axes, draw(), strict=True):
                 table[i * self.c.rank + a] = s
         self.c.shifts, self.c.shift_count, self._draw = table, turns, draw
+        self.shifts = table  # who keeps it past the next draw needs the array itself
 
-    def shuffle(self, turns: int) -> None:
-        """Draws the random shifts of the next ``turns`` applications."""
+    def shuffle(self, turns: int, given=None) -> None:
+        """Draws the random shifts of the next ``turns`` applications, or takes those
+        that another step had."""
+        if given is not None:
+            self.c.shifts, self.c.shift_count = given, turns
+            return
         if self._draw is not None:
             self._draws(turns, False, self._draw)
         for step, c in zip(self.steps, self.each, strict=True):
@@ -832,6 +839,8 @@ class ProxStep:
         fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
         c.kind = PROX_LOW_RANK
         c.function = ctypes.cast(fn, ctypes.c_void_p)
+        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank_derivative")
+        c.derivative = ctypes.cast(fn, ctypes.c_void_p)
         c.table = table
         c.weight = plain(weight / prior.weight) if prior.weight else 1.0
         c.coefficients = -1 if prior._window() is None else room
@@ -1107,8 +1116,7 @@ class Fista(ctypes.Structure):
         ("steps", ctypes.POINTER(ctypes.c_double)),
         ("shrinks", ctypes.POINTER(ctypes.c_double)),
         *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
-        ("started", ctypes.c_int32),
-        ("result", ctypes.c_int32),
+        *[(n, ctypes.c_int32) for n in ("started", "result", "optimized", "padding")],
     ]
 
 
@@ -1381,7 +1389,7 @@ def fista(
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
     in turn, the coefficients of a wavelet prior.  A prior that is called back
-    has that block's memory meanwhile."""
+    has that block's memory meanwhile.  With "optimized" as ``pqr`` it is ``pogm``."""
     x = _start(b, x0)
     b = b.contiguous()
     pool = Pool([x, torch.empty_like(x), x, b])
@@ -1397,10 +1405,9 @@ def fista(
         hooks,
         *(x.numel(), len(steps), max(check, 1)),
         *(_doubles([s[k] for s in steps]) for k in (0, 1)),
-        *pqr,
+        *((0.0, 0.0, 0.0) if pqr == "optimized" else pqr),
         tol,
-        int(started),
-        0,
+        *(int(started), 0, int(pqr == "optimized")),
     )
     done = launch("fista", pool, run)
     return pool.buffers[run.result], done
@@ -1810,8 +1817,13 @@ def gauss_newton(
             v, k = pool.buffers[at], kept[i]
             if real:  # what the products leave beside it is no unknown
                 v.imag.zero_()
-            # A derivative holds its point, which here is a buffer of the solver.
-            v = v.real.clone() if real else v.clone() if derivative else v
+            # A derivative holds its point, which here is a buffer of the solver: one
+            # that stays as it is until the next derivative, where images are framed.
+            v = (
+                v.real.clone()
+                if real
+                else v.clone() if derivative and not framed else v
+            )
             if framed:
                 # The last derivative goes before there is another.  (A structure
                 # of ctypes holds on to what a pointer had before a None.)

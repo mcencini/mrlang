@@ -9,7 +9,17 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _counts, _host, _runtime, _wisdom
+from mrlang import (
+    _choices,
+    _cost,
+    _counts,
+    _host,
+    _lattice,
+    _layout,
+    _runtime,
+    _stream,
+    _wisdom,
+)
 from mrlang._linop import FFT, Coils, Diagonal, Pad, Sampling, _Compose
 
 HOST = torch.device("cpu")
@@ -64,6 +74,24 @@ def test_the_passes_of_a_line_kernel():
     assert sum(p.calls for p in _counts.lines(zero_filled(3, *n))) == 3 * 5
     large = _counts.lines(zero_filled(1, 128, 128, 160))
     assert [p.calls for p in large] == [1, 4, 4, 4, 1]
+
+
+def test_a_pattern_folded_whole_counts_the_same_in_a_solver(monkeypatch):
+    """There the maps lie with the places in front, in a class of their own, and no
+    transform is left to count instead: a card's solve stopped with an error."""
+    known = next(iter(_choices._known()["MACHINES"].values()))
+    monkeypatch.setattr(_choices, "raw", lambda device: known)
+    mask = (torch.arange(6) % 2 == 0).float()[:, None, None].expand(6, 8, 10)
+    maps = torch.ones(3, 6, 8, 10, dtype=torch.complex64)
+    normal = _lattice.stand_in(mr.Sense(maps, mask=mask).N, HOST, torch.complex64)
+    _, *folds, C = normal._factors()
+    assert [type(f).__name__ for f in (folds[-1], C)] == ["Fold", "Coils"]
+    P = _layout._Placed(maps, C.ishape, False)
+    placed = _Compose([P.H, *folds, P])
+    for way in ("plain", "lines"):
+        card = torch.device("cuda")
+        want = _choices.predicted(normal, way, card)
+        assert _choices.predicted(placed, way, card) == want > 0
 
 
 def test_a_wave_leaves_lines_out_between_its_transforms():
@@ -462,3 +490,23 @@ def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
         monkeypatch.setattr(_stream, "available", lambda _, r=room: r * volume)
         assert _choices.kernel_of(op, "form", runs, device, ways) == "callbacks"
     assert not trials or _wisdom.on()
+
+
+@pytest.mark.parametrize("places, one_pass", [(3, True), (7, False)])
+def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_pass):
+    """Where the library has one, without a trial and whatever the formula says."""
+    lines, n = 2 * places, 6
+    mask = torch.zeros(1, lines, 1)
+    mask[:, ::places] = 1
+    N = mr.Sense(torch.ones(4, 1, lines, n, dtype=torch.complex64), mask=mask).N
+    monkeypatch.setattr(_cost, "shortened", lambda *a: True)
+    op = _lattice.stand_in(N, HOST)
+    assert op is not N and _choices._folds(op)
+    monkeypatch.setattr(_runtime, "folds", lambda *of: one_pass)
+    monkeypatch.setattr(
+        _choices, "predicted", lambda op, way, _: {"plain": 1}.get(way, 2)
+    )
+    monkeypatch.setattr(_stream, "available", lambda _: 1 << 30)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    way = _choices.kernel_of(op, "form", None, torch.device("cuda"))
+    assert way == ("lines" if one_pass else "plain")

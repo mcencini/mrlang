@@ -1737,6 +1737,11 @@ class _TurnedNormal(LinearOperator):
             found = iter(torch.autograd.grad(value, asked, create_graph=True))
         return [next(found) if t.requires_grad else None for t in to]
 
+    #: Where the lags go through the NUFFT in four pieces of the image's size: a
+    #: quarter of the memory, and as many points to read off again.  On four cores that
+    #: took a quarter longer, with the peak elsewhere.
+    HALVES = ("cuda",)
+
     def _by_correlation(self, x, g) -> tuple[torch.Tensor, torch.Tensor]:
         """The same from ``Re sum_c conj((A x)_c) (A g)_c`` as one function of k: that
         of the images' correlation, summed over the coils.  Three transforms onto the
@@ -1754,40 +1759,60 @@ class _TurnedNormal(LinearOperator):
             torch.polar(torch.ones(n, device=device), -math.pi / n * _count(n, device))
             for n in grid
         ]
+        moved = torch.empty((2, *grid), dtype=torch.complex64, device=device)
         one, other = torch.empty((2, *grid), dtype=torch.complex64, device=device)
-        for c in range(scan.maps.shape[0]):
-            sens = scan._map(c)
-            for shift in itertools.product((0, 1), repeat=3):
-                for v, into in ((x, one), (g, other)):
+        part = torch.empty(grid, device=device)
+        for shift in itertools.product((0, 1), repeat=3):
+            # On the image and not on every coil's.
+            for v, into in zip((x, g), moved, strict=True):
+                into.copy_(v)
+                for d, by in enumerate(shift):
+                    if by:
+                        into *= half[d].reshape(-1, *[1] * (2 - d))
+            part.zero_()
+            for c in range(scan.maps.shape[0]):
+                sens = scan._map(c)
+                for v, into in zip(moved, (one, other), strict=True):
                     torch.mul(sens, v, out=into)
-                    for d, moved in enumerate(shift):
-                        if moved:
-                            into *= half[d].reshape(-1, *[1] * (2 - d))
                     torch.fft.fftn(into, out=into)
-                at = tuple(slice(moved, None, 2) for moved in shift)
                 # Re conj(a) b, as real products.
                 a, b = torch.view_as_real(one), torch.view_as_real(other)
-                total[at] += a.mul_(b).sum(-1)
-        del one, other, a, b
+                part.addcmul_(a[..., 0], b[..., 0]).addcmul_(a[..., 1], b[..., 1])
+            total[tuple(slice(by, None, 2) for by in shift)] = part
+        del one, other, a, b, moved, part
         # Lag n is empty: the images are n wide.
-        lags = torch.fft.rfftn(total)[..., :nx].conj().resolve_conj()
+        lags = torch.fft.rfftn(total)
         del total
-        lags = torch.fft.fftshift(lags, (0, 1)).contiguous()
-        lags[..., 1:] *= 2
-        # The grid of the lags in the units of a position, and its place 0 along x.
-        F = NUFFT(traj * traj.new_tensor([1, 2, 2]), (1, *lags.shape))
-        turn = -2 * math.pi / nx * (nx // 2) * traj[..., 0]
+        # The lags along y and z, in the order of an FFT: those from 0 up and those
+        # below, or all at once.
+        halves = 2 if device.type in self.HALVES else 1
+        if halves == 1:
+            lags = torch.fft.fftshift(lags, (0, 1)).contiguous()
+        box = [2 // halves * nz, 2 // halves * ny, nx]
+        F = NUFFT(traj * traj.new_tensor([1, box[1] / ny, box[0] / nz]), (1, *box))
         size = weights.real**2 + weights.imag**2
-        scale = (
-            math.sqrt(math.prod(lags.shape)) / math.prod(grid) / (8 * math.prod(grid))
-        )
-        turned = torch.polar((scale * size).float(), turn)
-        found = []
-        for d, n in enumerate((nx, ny, nz)):
-            lag = _count(n, device) if d == 0 else _count(2 * n, device) - n
-            # d/dk exp(-2 pi i k l / n)
-            ramp = (-2j * math.pi / n * lag).reshape(-1, *[1] * d).to(torch.complex64)
-            found.append((F((lags * ramp)[None])[0] * turned).real)
+        size = size * (math.sqrt(math.prod(box)) / math.prod(grid) ** 2 / 8)
+        found = [torch.zeros_like(size) for _ in grid]
+        for piece in itertools.product(range(halves), repeat=2):
+            pairs = list(zip(box, piece, strict=False))
+            below = zip(grid, piece, strict=False)
+            # from 0 up, or from -n: one piece begins there, or the second of two
+            first = [-n if p or halves == 1 else 0 for n, p in below] + [0]
+            at = [slice(n * p, n * (p + 1)) for n, p in pairs]
+            # A transform counts from the middle of its grid.
+            places = zip(first, box, grid, strict=True)
+            middle = [(f + b // 2) / n for f, b, n in places]
+            turn = -2 * math.pi * (traj @ traj.new_tensor(middle[::-1]))
+            turned = torch.polar(size.float(), turn.float())
+            for d in range(3):  # x, y, z
+                axis = 2 - d
+                lag = _count(box[axis], device) + first[axis]
+                # d/dk exp(-2 pi i k l / n), and the lags below 0 along x once more
+                ramp = (-2j * math.pi / grid[axis] * lag).reshape(-1, *[1] * d)
+                some = lags[(*at, slice(nx))].conj() * ramp.to(torch.complex64)
+                some[..., 1:] *= 2
+                found[d] += (F(some[None])[0] * turned).real
+                del some
         # The size of a weight does not depend on the poses, and its phase cancels.
         return torch.stack(found, -1), torch.zeros_like(weights)
 

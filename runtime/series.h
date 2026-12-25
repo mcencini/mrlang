@@ -44,8 +44,16 @@ struct Problem {
   const void *w; // (frames, maps, voxels)
   double factor; // of what is gathered
   int64_t maps, coils, frames, voxels;
-  int32_t real, gather; // whether w is bfloat16, and the direction
+  int32_t real, gather; // whether w is bfloat16, and GATHER | APART
+
+  /// Where coil c of image t begins in u.
+  MRLANG_HD int64_t at(int64_t c, int64_t t) const {
+    return (gather & 2 ? t * coils + c : c * frames + t) * voxels;
+  }
 };
+/// The direction, and whether the coils of an image lie together, for encodings
+/// that take an image each.
+enum : int32_t { GATHER = 1, APART = 2 };
 
 struct Samples {
   Problem p;           // `factor`, `gather` are not read
@@ -198,7 +206,7 @@ MRLANG_HD void images(const Problem &p, const cx *z, cx *u, int64_t t, int64_t v
       add(image[i], value(w[i]) * z[m * p.voxels + v + i]);
   for (int64_t c = 0; c < p.coils; ++c) {
     const cx *S = p.S + c * p.voxels + v, *k = z + (p.maps + c) * p.voxels + v;
-    cx *to = u + (c * p.frames + t) * p.voxels + v;
+    cx *to = u + p.at(c, t) + v;
     for (int i = 0; i < n; ++i)
       to[i] = S[i] * image[i] + s[i] * k[i];
   }
@@ -211,7 +219,7 @@ MRLANG_HD void gather(const Problem &p, const cx *u, cx *z, int64_t t, int64_t v
   const float factor = float(p.factor);
   cx image[N] = {};
   for (int64_t c = 0; c < p.coils; ++c) {
-    const cx *S = p.S + c * p.voxels + v, *from = u + (c * p.frames + t) * p.voxels + v;
+    const cx *S = p.S + c * p.voxels + v, *from = u + p.at(c, t) + v;
     cx *k = z + (p.maps + c) * p.voxels + v;
     for (int i = 0; i < n; ++i) {
       const cx r = factor * from[i];
@@ -231,7 +239,7 @@ MRLANG_HD void images(const Product &f, const Problem &p, const cx *z, cx *u, in
   typename Load::Many image, s;
   Factors(f, p, t).both(z, v, load, s, image);
   for (int64_t c = 0; c < p.coils; ++c)
-    store(u + (c * p.frames + t) * p.voxels + v,
+    store(u + p.at(c, t) + v,
           load(p.S + c * p.voxels + v) * image + s * load(z + (p.maps + c) * p.voxels + v));
 }
 
@@ -243,7 +251,7 @@ MRLANG_HD void gather(const Product &f, const Problem &p, const cx *u, cx *z, in
   const typename Load::Many s = w.signal(v, d, load);
   typename Load::Many image{};
   for (int64_t c = 0; c < p.coils; ++c) {
-    const typename Load::Many r = load.all({factor, 0.f}) * load(u + (c * p.frames + t) * p.voxels + v);
+    const typename Load::Many r = load.all({factor, 0.f}) * load(u + p.at(c, t) + v);
     image = image + conj(load(p.S + c * p.voxels + v)) * r;
     add(z + (p.maps + c) * p.voxels + v, conj(s) * r);
   }

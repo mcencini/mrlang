@@ -2328,9 +2328,13 @@ def test_gradients_of_maps_and_weights_keep_the_merged_step(
                     out, [t for t in v if t.requires_grad], some(*out.shape)
                 )
                 found.append([out.detach(), *back])
-            # The transform's own error in 2-D is 2.2e-3 here, by coil images too.
+            # The transform's own error, by coil images too: 2.2e-3 in 2-D, 3e-4 in
+            # 3-D on a processor.  A card's kernel is one point narrower than
+            # FINUFFT's in 3-D: A.N is 3.1e-3 off, and as much with the card's code
+            # run on a processor (test_nufft_on_host.py) for any other samples.
+            limit = 4e-3 if len(spatial) == 3 and device == "cuda" else 3e-3
             for a, b in zip(*found, strict=True):
-                assert a.dtype == b.dtype and rel(b, a) < 3e-3, (name, asked)
+                assert a.dtype == b.dtype and rel(b, a) < limit, (name, asked)
 
 
 @pytest.mark.parametrize("rank", [0, 2])
@@ -2413,6 +2417,42 @@ def test_frames_of_their_own_pass_gradients_through_the_normal(of):
         given = maps if of == "maps" else weights
         found += torch.autograd.grad((y.conj() * x.flip(0)).sum().real, given)
     assert rel(*found) < 1e-3
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_a_processor_convolves_at_once_within_half_of_the_budget(rank):
+    """Frequency sets one after another hold as much on a processor and take four
+    times as long; beyond half of the budget the samples are gridded."""
+    from mrlang import _runtime
+    from mrlang._call import extension
+
+    if _runtime.cpu_lines() is None or not hasattr(extension(), "gridded_on_host"):
+        pytest.skip("the libraries are not there")
+    g = torch.Generator().manual_seed(8)
+    n, frames = 64, 8
+    maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g)
+    basis = torch.randn(rank, frames, generator=g) if rank else None
+    x = torch.randn(*((rank,) if rank else ()), n, n, n, dtype=torch.complex64)
+    traj = (torch.rand(frames, n**3 // 2, 3, generator=g) - 0.5) * n
+    entries = rank * (rank + 1) // 2 or 1
+    stored = entries * 8 * n**3 * (2 if rank else 4)  # bfloat16 across coefficients
+
+    def normal(budget, **how):
+        with mr.memory(budget=budget):
+            return mr.Sense(maps, traj=traj, basis=basis, **how).N
+
+    def held(N):
+        kept = [getattr(f, "weights", None) for f in N._factors()]
+        return [k.numel() * k.element_size() for k in kept if k is not None]
+
+    N = normal(4 * stored)
+    assert stored in held(N)
+    assert stored in held(normal(stored, toeplitz=True))
+    if rank:  # an accuracy that bfloat16 does not have
+        assert 2 * stored in held(normal(None, toeplitz=True, psf_tolerance=1e-4))
+    tight = normal(stored)
+    assert any(isinstance(f, mr.NUFFT) for f in tight._factors())
+    assert rel(N(x), tight(x)) < 3e-3
 
 
 @pytest.mark.parametrize("rank", [0, 3])
@@ -4745,3 +4785,12 @@ def test_off_resonance_goes_along_the_readout(shots):
         4, shots, 32
     )
     assert (A(x) - y).norm() < 5e-3 * y.norm()
+
+
+def test_maps_in_double_and_an_image_in_single_are_told_apart(monkeypatch):
+    monkeypatch.setenv("MRLANG_JIT", "0")
+    maps = torch.randn(3, 8, 8, dtype=torch.complex128)
+    A = mr.Sense(maps, mask=torch.ones(8, 8))
+    for op in (A, A.H, A.N):
+        with pytest.raises(mr.MissingKernel, match="maps.to"):
+            op(torch.ones(op.ishape, dtype=torch.complex64))
