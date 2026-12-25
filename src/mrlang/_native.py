@@ -1832,8 +1832,8 @@ def gauss_newton(
             v, k = pool.buffers[at], kept[i]
             if real:  # what the products leave beside it is no unknown
                 v.imag.zero_()
-            # A derivative holds its point, which here is a buffer of the solver.  That of
-            # a step stays as it is until the next derivative, not that of a search.
+            # A derivative holds its point, which here is a buffer of the solver.  It
+            # stays as it is until the next derivative, but not in a search.
             holds = search if framed else derivative
             v = v.real.clone() if real else v.clone() if holds else v
             if framed:
