@@ -252,6 +252,28 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     assert pick({"a": 0.1, "b": 0.11}, never) == "a"
 
 
+def test_a_leaner_way_is_worth_a_little_time(monkeypatch):
+    held = {"plain": 384 << 20, "lines": 64 << 20}
+
+    def pick(plain, lines, held=held):
+        costs = {"plain": plain, "lines": lines}
+        return _choices.pick("test", (), costs, None, HOST, held=held)
+
+    assert pick(1.0, 1.04) == "lines"
+    assert pick(1.0, 1.06) == "plain"
+    assert pick(1.0, 1.04, None) == "plain"
+    # Not for the few bytes a small one takes; and never the other way round.
+    assert pick(1.0, 1.04, {"plain": 24 << 20, "lines": 0}) == "plain"
+    assert pick(1.04, 1.0) == "lines"
+    # Volumes go by what each way holds, flat images by their time alone.
+    seen = []
+    monkeypatch.setattr(_choices, "pick", lambda *a, held=None: seen.append(held))
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    for op in (cartesian(8, 32, 32, 32), cartesian(8, 256, 256)):
+        _choices.kernel_of(op, "form", None, HOST)
+    assert seen == [{"lines": 8 * 32**3, "plain": 8 * 8 * 32**3}, None]
+
+
 def test_wisdom_by_hand(tmp_path, monkeypatch):
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "mine.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)

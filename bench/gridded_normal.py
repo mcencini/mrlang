@@ -39,7 +39,7 @@ import bench_tolerance as B
 import mrlang as mr
 import torch
 from card_memory import Taken, host_peak, peak
-from mrlang import _nufft, _schedules, _stream
+from mrlang import _nufft, _stream
 
 ours = given.get("grid", "mrlang") == "mrlang"
 form, who = given.get("form", "gridded"), given.get("who", "mrlang")
@@ -48,8 +48,6 @@ normal = given.get("normal", True)  # "lines", "pairs": the kernels of mrlang's
 B.n = int(given.get("n", 256))
 if "slots" in given:  # how much of a function in host memory is on the card
     _nufft.SLOTS = int(given["slots"])
-if "share" in given:  # of the budget, what a schedule may hold for one coil
-    _schedules.SHARE = float(given["share"])
 cuda = device == "cuda"
 if cuda:
     torch.zeros(1, device=device)

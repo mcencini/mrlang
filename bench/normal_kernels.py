@@ -12,11 +12,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "src" / "tests"))
 import bench_tolerance as B
 import mrlang as mr
 import torch
-from card_memory import peak
+from card_memory import Taken, peak
 
 if small:
     left = torch.cuda.mem_get_info()[0] - 8 * 2**30
-    ballast = torch.empty(left, dtype=torch.uint8, device="cuda")
+    ballast = Taken(left)
 maps, traj, basis, weights, x = B.problem()
 maps, traj, basis, weights = (
     a.cuda().contiguous() for a in (maps, traj, basis, weights)

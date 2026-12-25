@@ -287,22 +287,20 @@ class _Crossing:
 
     def __init__(self, host: torch.Tensor, device: torch.device, state: dict) -> None:
         self.host, self.device, self.state = host, device, state
-        st = state
-        if "slots" not in st:  # ``wanted``: what the schedule counted on
-            from . import _stream
+        from . import _stream
 
-            cuda = device.type == "cuda"
-            two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
+        st = state
+        cuda = device.type == "cuda"
+        two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
+        solve = _stream.alone(device) if two else None
+        count = _opened(host, device, st, solve is not None) if two else 1
+        if "slots" not in st or (st.get("lent") and len(st["slots"]) < count):
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(
-                    SLOTS
-                    or st.get("wanted")
-                    or _slots(host[0].numel() * host.element_size(), device)
-                    if two and len(host) > 1
-                    else 1
-                )
+                for _ in range(count)
             ]
+            if count > 1 and st.get("lent"):
+                solve.lent.append(lambda: (st.pop("slots", None), st.pop("terms", 0)))
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
             st["holds"] = [-1, -1]
@@ -449,22 +447,29 @@ class _SetWalk(LinearOperator):
         a kernel's own: with other factors around it is another kernel."""
         return f"adds {len(self.around[1]._factors()) if self.around else 0}"
 
+    def _to_come(self, alone: bool) -> int:
+        return _to_come(self.host, self.device, self.state, alone)
+
     def _slots(self) -> list[torch.Tensor]:
         return _Crossing(self.host, self.device, self.state).slots
 
     @property
     def terms(self):
         """The sets, each reading the slot it is brought into."""
-        if "_terms" not in self.__dict__:
-            slots = self._slots()
+        slots = self._slots()
+        # With the slots they read, so that nothing keeps those alive.
+        kept = self.state.get("terms")
+        if kept is None or kept[0] is not slots:
+            kept = self.state["terms"] = slots, weakref.WeakKeyDictionary()
+        if self not in kept[1]:
             terms = []
             for i, make in enumerate(self.makers):
                 term = make(slots[i % len(slots)])
                 if self.around is not None:
                     term = self.around[0] @ term @ self.around[1]
                 terms.append((1.0, term))
-            self._terms = terms
-        return self._terms
+            kept[1][self] = terms
+        return kept[1][self]
 
     def _name(self) -> str:
         return f"{len(self.makers)} sets streamed: {self.terms[0][1]._name()}"
@@ -615,6 +620,24 @@ def _around(middle) -> LinearOperator:
     N = _product([*(f.H for f in reversed(right)), middle, *right])
     N._middle = middle
     return N
+
+
+def _opened(host: torch.Tensor, device: torch.device, state: dict, alone: bool) -> int:
+    """How many slots the units in ``host`` get.  ``wanted``: what the schedule counted
+    on.  ``lent``: more than one is for a solver that has the card for itself, and goes
+    back when it ends."""
+    if len(host) < 2 or (state.get("lent") and not alone and SLOTS is None):
+        return 1
+    one = host[0].numel() * host.element_size()
+    return SLOTS or state.get("wanted") or _slots(one, device)
+
+
+def _to_come(host: torch.Tensor, device: torch.device, state: dict, alone: bool) -> int:
+    """The bytes on a card that the units in ``host`` will take when first used."""
+    if device.type != "cuda":
+        return 0
+    more = _opened(host, device, state, alone) - len(state.get("slots", ()))
+    return max(more, 0) * host[0].numel() * host.element_size()
 
 
 def _slots(slot: int, device: torch.device) -> int:
@@ -869,7 +892,7 @@ class NUFFT(LinearOperator):
             if self._taken.slots and isinstance(getattr(f, "state", None), dict):
                 own = f.state if isinstance(f, _SetWalk) else None
                 own = f.state.setdefault("slots_", {}) if own is None else own
-                own["wanted"] = self._taken.slots
+                own["wanted"], own["lent"] = self._taken.slots, self._taken.lent
         self._count_costs(out)
         if key is not None:
             try:
@@ -1469,10 +1492,7 @@ class NUFFT(LinearOperator):
         # budget (which leaves the headroom alone).
         rank = 1 if self.basis is None else int(self.basis.shape[0])
         real = self.basis is None or _basis_is_real(self.basis)
-        s = _stream._SETTINGS.get()
-        budget = s.budget
-        if budget is None:
-            budget = _stream.available(device)
+        budget = _stream.available(device)
         held = _cost.shared(self.spatial, rank, real, host=True, lengths=long)
         return _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget)
 
@@ -1495,10 +1515,9 @@ class NUFFT(LinearOperator):
         budget = _stream.available(device)
         if how == "lines":
             lines = [s for s in found if s.name == "lines"]
-            lines = lines or [_schedules.Schedule("lines", 0.0, 0)]
-            fits = [s for s in lines if s.held <= _schedules.SHARE * budget]
-            return fits[0] if fits else lines[-1]
-        return _schedules.best(found, budget)
+            found = lines or [_schedules.Schedule("lines", 0.0, 0)]
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        return _schedules.best(found, budget, rank, self.spatial)
 
     def _schedules(self) -> list:
         """Every way this normal operator can run on its card."""

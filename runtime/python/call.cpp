@@ -458,12 +458,23 @@ PyMethodDef functions[] = {
                                                                   "points)"),
     answers<mrlang::cost::turned>("turned", "turned(places, plane, coils, count, applications, "
                                             "threads)"),
+    answers<mrlang::cost::places_at_once>(
+        "places_at_once", "places_at_once(card, places, plane, coils, count, vectors, "
+                          "applications, threads, budget, asked): of a solve; 0 for all"),
+    answers<mrlang::cost::items_at_once>(
+        "items_at_once", "items_at_once(card, items, each, whole, beside, vectors, threads, "
+                         "asked): of a solve; 0 for all"),
     answers<mrlang::cost::scattered>("scattered", "scattered(count, copy, budget, inside)"),
     answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
     answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
                                                 "nanoseconds"),
+    answers<mrlang::budget::allowed>("allowed", "allowed(free, own, headroom, asked or -1): bytes"),
+    answers<mrlang::budget::waiting>("waiting", "waiting(vectors, parts, one, room): how many "
+                                                "of a solver's arrays wait on the host"),
+    answers<mrlang::budget::kept>("kept", "kept(memory, calls, later, patches, cost, inside, "
+                                          "image, weights): patches that stay recorded"),
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
                                                          "threads): bytes"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
@@ -473,13 +484,15 @@ PyMethodDef functions[] = {
                                          "on_host_from, together): (way, seconds, bytes, "
                                          "splits, slots, parts) of each"),
     answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
-    answers<schedules::best>("best_schedule", "best_schedule([(seconds, bytes)], room): which"),
+    answers<schedules_best>("best_schedule", "best_schedule(ways, seconds, bytes, splits, slots, "
+                                             "budget, rank, image): which"),
     python<machines_known>("machines", "machines(): cards by name with their raw speeds, what "
                                        "operators reach of a card's, and of a processor's"),
     python<machines_scaled>("scaled", "scaled(machine, reached): what operators do in a second"),
     python<machines_shipped>("shipped", "shipped(threads, library, wide): the processor taken "
                                         "where none may be measured"),
     answers<machines::near>("near", "near(seconds, runs): the ways worth a trial"),
+    answers<machines::taken>("taken", "taken(seconds, held): the way that runs"),
     python<card_seconds>("card_seconds", "card_seconds(passes, machine)"),
     python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
     python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),

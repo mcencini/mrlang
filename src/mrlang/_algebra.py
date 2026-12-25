@@ -232,6 +232,47 @@ class _Block(LinearOperator):
             out = torch.zeros(self.oshape, dtype=x.dtype, device=x.device)
         return out
 
+    def _split(self, present: bool):
+        """A sum whose terms all make the leading axis (segments over the coils),
+        or all sum it away, does so an entry at a time: a slab of the sum is the
+        sum of the terms' slabs.  Of other sums the terms go in slabs."""
+        from ._stream import _product, _restrict, _unsliced
+
+        if self.iaxis is not None or self.oaxis is not None:
+            return None
+        count = (self.ishape if present else self.oshape)[0]
+        sums = []
+        for a, term in self.terms:
+            there, parts = present, []
+            for f in reversed(term._factors()):
+                # A sum over the axis is one over the slabs too, but only what is
+                # linear in it may follow: it is not made a second time.
+                got = _restrict(f, there) if there or not present else None
+                if got is None:
+                    if there:
+                        return None
+                    parts.append(lambda n, take, f=f: _unsliced(f, take))
+                    continue
+                if not (got[0] or present):
+                    return None
+                if got[0] and not there and f.oshape[0] != count:
+                    return None
+                there = got[0]
+                parts.append(got[1])
+            if there == present:
+                return None
+            sums.append((a, parts))
+
+        def build(n, take):
+            if getattr(take, "probe", False):  # asked which weights are sliced
+                for part in (part for _, parts in sums for part in parts):
+                    part(n, take)
+                return self
+            slabs = [(a, [part(n, take) for part in parts]) for a, parts in sums]
+            return _Block([(a, _product(factors)) for a, factors in slabs])
+
+        return not present, build
+
     def _name(self) -> str:
         if self.iaxis is None and self.oaxis is None:
             text = ""

@@ -416,7 +416,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("admm", i64, [ptr]),
                 ("each", i64, [ptr]),
                 ("gauss_newton", i64, [ptr]),
+                ("nmapg", i64, [ptr, ptr]),
+                ("downhill", i64, [ptr, ptr]),
                 ("layer", i64, [ptr]),
+                ("halve", None, [ptr, ptr, i64]),
+                ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):

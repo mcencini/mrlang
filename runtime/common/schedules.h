@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -239,23 +240,61 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
   return out;
 }
 
-/// The rule: what holds more than `room` is out, the fastest of the others is taken,
-/// and among those within a twentieth of it the leanest.  Where nothing fits, the
-/// leanest.  The place in `of`, a pair of seconds and bytes for each.
-inline int64_t best(const std::vector<std::pair<double, int64_t>> &of, double room) {
+/// Of the budget, what a function that is on the card whole may take with the volumes of
+/// one coil: it stays there while networks and priors run.
+constexpr double WHOLE = 0.5;
+/// The same for a function in host memory, with one unit of it on the card, and with two.
+/// It can do with fewer later.
+constexpr double ONE_SLOT = 0.65, TWO_SLOTS = 0.8;
+
+/// Whether two units are more than others can spare: a network ran out of memory beside
+/// them (256^3, rank 4, 8 GB, docs/design/networks.md).  A solver that has the card for
+/// itself then gets them, and gives them back when it ends.
+inline bool lent(const Schedule &s, double budget) {
+  return s.slots > 1 && s.held > WHOLE * budget;
+}
+
+/// What a solve needs on the card beside a schedule: two of its vectors (the operator's
+/// input and output; the others can wait in host memory at a crossing an iteration, see
+/// `movable` in _native.py) and two coil maps, one in use and one on its way.
+inline int64_t beside(int64_t rank, const Shape &image) {
+  return 2 * COMPLEX * (rank + 1) * entries(image);
+}
+
+/// The rule: of the schedules that leave a solve what it needs the fastest is taken, and
+/// among those within a twentieth of it the leanest.  Where none does, the leanest.
+///
+/// For conjugate gradients this is all but the best choice of schedule and vectors in
+/// host memory together (by the cost model, 1872 cases of 160^3 to 320^3, 1 to 8
+/// coefficients, 4 to 24 GB, an A40's speeds): 1 % slower on average with the generated
+/// kernels alone, more than 10 % in 38.  Half of the budget for every schedule, the rule
+/// before, was 5 % slower, and more than 10 % in 270.
+inline int64_t best(const std::vector<Schedule> &of, double budget, int64_t beside) {
   if (of.empty())
     throw std::invalid_argument("no schedule to choose from");
+  auto lean = [&](const Schedule &s) { // the same with one unit at a time
+    int64_t held = s.held;
+    for (const Schedule &o : of)
+      if (o.way == s.way && o.splits == s.splits && o.slots == 1)
+        held = std::min(held, o.held);
+    return held;
+  };
+  auto fits = [&](const Schedule &s) {
+    if (s.slots == 0)
+      return s.held <= WHOLE * budget;
+    return s.held <= std::min(TWO_SLOTS * budget, budget - beside) &&
+           lean(s) <= ONE_SLOT * budget;
+  };
   double least = std::numeric_limits<double>::infinity();
-  for (const auto &[seconds, held] : of)
-    if (double(held) <= room)
-      least = std::min(least, seconds);
+  for (const Schedule &s : of)
+    if (fits(s))
+      least = std::min(least, s.seconds);
   const bool any = least < std::numeric_limits<double>::infinity();
   std::size_t taken = of.size();
   for (std::size_t i = 0; i < of.size(); ++i) {
-    const auto &[seconds, held] = of[i];
-    if (any && !(double(held) <= room && seconds <= SLOWER * least))
+    if (any && !(fits(of[i]) && of[i].seconds <= SLOWER * least))
       continue;
-    if (taken == of.size() || held < of[taken].second)
+    if (taken == of.size() || of[i].held < of[taken].held)
       taken = i;
   }
   return int64_t(taken);
