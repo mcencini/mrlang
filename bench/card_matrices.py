@@ -30,6 +30,8 @@ WAYS = {
     "4x4": "sums=4 coils=4",
     "8x2": "sums=8 coils=2",
     "2x2": "sums=2 coils=2",
+    "along2": "along=2",
+    "along4": "along=4",
 }
 #: Name: lines or coils, sums, terms, places.
 CASES = {
