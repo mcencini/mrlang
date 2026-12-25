@@ -309,12 +309,11 @@ def main() -> None:
             units = [u for u in units if u.stem in args.symbols.split(",")]
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
-        # The planes of places along the readout are a processor's (fold.cuh), and
-        # so are pieces of it (columns.cuh).
-        theirs = ("fold_planes(", '"columns.cuh"')
-        units = [u for u in units if not any(t in u.read_text() for t in theirs)]
+        # The planes of places along the readout are a processor's (fold.cuh).
+        units = [u for u in units if "fold_planes(" not in u.read_text()]
         if args.callbacks or args.dx:  # of our own transform as well
-            units = [u for u in units if '"turns.cuh"' not in u.read_text()]
+            own = '"turns.cuh"', '"columns.cuh"'
+            units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)
             return

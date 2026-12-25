@@ -3,7 +3,7 @@
  * `mri-emit-lines` writes for maps, a transform along the two outer axes, weights,
  * and the way back (compiler/lib/Dialect/MRI/EmitLines.cpp, `emitColumns`).
  *
- * No coil's image is an array anywhere: the image is read once and written once,
+ * On a processor no coil's image is an array anywhere: the image is read once and written once,
  * and the rest is in a core's cache.  `folded_piece` (fold.cuh) does this for
  * regular patterns; here the transforms are whole ones.
  */
@@ -113,9 +113,186 @@ int columned(const Columned& f, const Map& map)
 
 #else
 
-/* A processor's kernel only: a card has the whole transforms. */
+/* On a card a coil at a time in three passes, for the five of a transform along
+ * all axes: along the first axis what the maps make of the image, along the
+ * second there, weights and back, and along the first again onto the image.  One
+ * coil's volume lies between them. */
 template <class Map>
-int columned(const Columned&, const Map&) { return 1; }
+struct ColumnsIn {
+
+	const cplx* src;
+	cplx* work;
+	Map map;
+	size_t coil;
+	MRLANG_DEVICE cplx load(size_t g) const { return cmul(map(coil, g), src[g]); }
+	MRLANG_DEVICE void store(size_t g, cplx v) const { work[g] = v; }
+};
+
+template <class Map>
+struct ColumnsOut {
+
+	const cplx* work;
+	cplx* dst;
+	Map map;
+	size_t coil;
+	bool adds;
+	MRLANG_DEVICE cplx load(size_t g) const { return work[g]; }
+	MRLANG_DEVICE void store(size_t g, cplx v) const
+	{
+		v = cmulc(v, map(coil, g));
+		dst[g] = adds ? cadd(dst[g], v) : v;
+	}
+};
+
+/* T lines along the second axis side by side: block b of row `by` of the first,
+ * which its transform has left in its own order (`first`). */
+MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, Length l, const cplx* table, unsigned T, cplx* smem,
+		size_t bx, size_t by, unsigned tid, unsigned nthreads)
+{
+	const unsigned P = l.P, Q = T + 1;
+	const size_t nx = f.n[2], x0 = bx * T;
+	cplx* tile = staged(smem, table, P, tid, nthreads);
+	cplx* lines = work + by * P * nx + x0;
+
+	for (unsigned k = tid; k < P * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+		tile[(size_t)j * Q + c] = (x0 + c < nx) ? lines[j * nx + c] : czero();
+	}
+
+	MRLANG_SYNC();
+	forward(tile, Q, T, l, smem, P, tid, nthreads);
+
+	const float* row = f.weights + order(first, (unsigned)by) * f.apart[0] + x0 * f.apart[2];
+	const float scale = 1.f / ((float)P * (float)first.P);
+
+	for (unsigned k = tid; k < P * T; k += nthreads) {
+
+		unsigned c, e;
+		split(k, T, &c, &e);
+
+		if (x0 + c < nx)
+			tile[(size_t)e * Q + c] = cscale(tile[(size_t)e * Q + c], scale * row[order(l, e) * f.apart[1] + c * f.apart[2]]);
+	}
+
+	MRLANG_SYNC();
+	inverse(tile, Q, T, l, smem, P, tid, nthreads);
+
+	for (unsigned k = tid; k < P * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+
+		if (x0 + c < nx)
+			lines[j * nx + c] = tile[(size_t)j * Q + c];
+	}
+}
+
+#ifdef __CUDACC__
+
+static __global__ void columned_kernel(Columned f, cplx* work, Length first, Length l, const cplx* table, unsigned T)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	columned_block(f, work, first, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+}
+
+inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
+{
+	static const unsigned most = most_threads(columned_kernel);
+	const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], most);
+
+	if (0 != b.lines)
+		T = b.lines;
+
+	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0]);
+	columned_kernel<<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
+	return cudaSuccess == cudaGetLastError();
+}
+
+template <class Op>
+bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned)
+{
+	return pass(m, l, op, stream(), 1, fwd) && (cudaSuccess == cudaGetLastError());
+}
+
+#else
+
+/* A block as one thread that has every place, or as many as a card has
+ * (tests/lanes_on_host.h). */
+#ifndef MRLANG_FOLD_BLOCK
+#define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
+#endif
+
+inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
+{
+	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
+
+	for (size_t by = 0; by < f.n[0]; by++)
+		for (size_t bx = 0; bx < (f.n[2] + T - 1) / T; bx++) {
+
+			const auto run = [&](unsigned tid, unsigned nthreads) {
+
+				columned_block(f, work, first, l, twiddles(l.P), T, smem.data(), bx, by, tid, nthreads);
+			};
+
+			MRLANG_FOLD_BLOCK(l.P * T, run);
+		}
+
+	return true;
+}
+
+template <class Op>
+bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned T)
+{
+	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
+
+	for (size_t bx = 0; bx < (m.nx + T - 1) / T; bx++) {
+
+		const auto run = [&](unsigned tid, unsigned nthreads) {
+
+			strided_block(m, l, twiddles(l.P), op, fwd, T, smem.data(), bx, 0, tid, nthreads);
+		};
+
+		MRLANG_FOLD_BLOCK(l.P * T, run);
+	}
+
+	return true;
+}
+
+#endif
+
+/* 1: a length whose transform is not one of these, or the image is to be
+ * written over, which the next coil still reads; nothing is written then. */
+template <class Map>
+int columned(const Columned& f, const Map& map)
+{
+	const size_t rows = f.n[1] * f.n[2];
+	Length z, y;
+
+	if ((f.src == f.dst) || !length_of((unsigned)f.n[0], &z) || !length_of((unsigned)f.n[1], &y))
+		return 1;
+
+	const unsigned over_z = tile_for(z.P, tune().strided), over_y = tile_for(y.P, tune().strided);
+
+	if ((0 == over_z) || (0 == over_y) || (nullptr == twiddles(z.P)) || (nullptr == twiddles(y.P)))
+		return 1;
+
+	cplx* work = (cplx*)scratch(0, f.n[0] * rows * sizeof(cplx));
+
+	if (nullptr == work)
+		return 1;
+
+	const Geom m = { rows, rows, 0, rows, 0, z.P, z.P, 0, 0, 0 };
+
+	for (size_t coil = 0; coil < f.coils; coil++)
+		if (!columned_outer(m, z, ColumnsIn<Map>{ f.src, work, map, coil }, true, over_z)
+				|| !columned_middle(f, work, z, y, over_y)
+				|| !columned_outer(m, z, ColumnsOut<Map>{ work, f.dst, map, coil, f.adds || (0 < coil) }, false, over_z))
+			return 4;
+
+	return 0;
+}
 
 #endif
 

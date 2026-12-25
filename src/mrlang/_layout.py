@@ -226,11 +226,13 @@ class _Lines(Diagonal):
 
 def columns(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along the readout, without its
-    transform there: a processor's kernel then takes a few places of the readout
-    through all coils (runtime/cuda/lines/columns.cuh), and no coil's image is an
-    array.  None where it is not one, or that kernel is missing.  Whole transforms
+    transform there (runtime/cuda/lines/columns.cuh): a processor's kernel then
+    takes a few places of the readout through all coils, and no coil's image is an
+    array; a card's holds one coil's volume.  None where it is not one, or that
+    kernel is missing.  Whole transforms
     are a circulant whether they are centred or not: the weights move, no sign."""
-    if device.type != "cpu" or _runtime.cpu_lines() is None:
+    card = device.type == "cuda"
+    if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
         return None
     found = _flat(normal)
     if found is None or found.lead or found.kernels is not None:
@@ -238,7 +240,9 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     if found.order[0] != 2 or found.corner is not None:
         return None
     C, w = normal._factors()[-1], found.between
-    if not _cost.columned(C.oshape[0], C.ishape):
+    if not _cost.columned(C.oshape[0], C.ishape, card):
+        return None
+    if card and not all(_runtime.transforms(n) for n in C.ishape[:2]):
         return None
     w = torch.fft.ifftshift(w) if found.centred else w
     F = FFT(C.oshape, axes=(1, 2), centred=False)
