@@ -204,10 +204,10 @@ and the peak in MiB:
 | FISTA, wavelets in 3-D | 37.2 / 401 | 37.9 / 529 | 38.0 / 529 | | | |
 | ADMM, L1 | 130 / 352 | 136 / 897 | 133 / 368 | | | |
 | ADMM, total variation in planes | 144 / 352 | 151 / 768 | 145 / 376 | 336 / 2499 | 331 / 2145 | 480 / 816 |
-| ADMM, a network over planes | 204 / 368 | 188 / 897 | 256 / 368 | 474 / 1527 | | |
+| ADMM, a network over planes (ca4b9fe) | 203 / 368 | 189 / 897 | 206 / 372 | 472 / 1578 | 540 / 5276 | 733 / 1145 |
 
-So a card trains FISTA on the whole image where the records may stay
-(`Unrolled._rather_whole`). Why the network's list is slower than the solver is open.
+So a card trains FISTA, and ADMM with a network, on the whole image where the records may
+stay (`Unrolled._rather_whole`).
 
 Locally low rank with blocks within the slices across the readout and `joint_axes` given,
 block sparsity (`LocallySparse`) and averages of such priors leave the readout apart as well.

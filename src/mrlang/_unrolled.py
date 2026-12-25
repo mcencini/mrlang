@@ -271,12 +271,15 @@ class Unrolled(nn.Module):
 
     def _rather_whole(self, parts) -> bool:
         """Whether a gradient is better taken of the whole image: on a card, where
-        there is no linear solve whose arrays the parts would save and all graphs may
-        wait.  A40, 256^3, 8 coils, 6 steps of FISTA with wavelets in plane, an
+        there is no linear solve whose arrays the parts would save, or a network whose
+        records are more than those, and all graphs may wait.  A40, 256^3, 8 coils, 6 steps of FISTA with wavelets in plane, an
         iteration: whole 123 ms and 3155 MiB, parts whose graphs wait 142 and 3755,
         parts run twice 177 and 874.  ADMM with total variation: 336 and 2499, 331
-        and 2145, 480 and 816."""
+        and 2145, 480 and 816.  ADMM with a network over planes: 472 and 1578, 540 and
+        5276, 733 and 1145."""
+        priors = [p for block in self.blocks for p in getattr(block, "priors", ())]
         solves = any(isinstance(block, ADMMBlock) for block in self.blocks)
+        solves = solves and not any(hasattr(p, "denoiser") for p in priors)
         card = parts.like.device.type == "cuda"
         frames = type(parts) is _items.Items  # whose products need more for all
         return card and not solves and not frames and self._waiting(parts)[1]
