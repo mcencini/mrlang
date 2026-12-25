@@ -473,7 +473,8 @@ PyMethodDef functions[] = {
                                          "on_host_from, together): (way, seconds, bytes, "
                                          "splits, slots, parts) of each"),
     answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
-    answers<schedules::best>("best_schedule", "best_schedule([(seconds, bytes)], room): which"),
+    answers<schedules_best>("best_schedule", "best_schedule(ways, seconds, bytes, splits, slots, "
+                                             "budget, rank, image): which"),
     python<machines_known>("machines", "machines(): cards by name with their raw speeds, what "
                                        "operators reach of a card's, and of a processor's"),
     python<machines_scaled>("scaled", "scaled(machine, reached): what operators do in a second"),

@@ -54,13 +54,17 @@ def test_twice_the_coils_twice_the_time_and_no_more_memory(a40):
 
 def test_the_fastest_that_fits_and_the_leanest_of_equals():
     of = _schedules.Schedule
+
+    def best(each, budget):
+        return _schedules.best(each, budget, 1, (8, 8, 8))
+
     fast, equal = of("lines", 1.00, 4 * GiB), of("pairs", 1.04, 1 * GiB)
     lean = of("sets", 3.0, GiB // 4)
-    assert _schedules.best([fast, equal, lean], 40 * GiB) == equal
+    assert best([fast, equal, lean], 40 * GiB) == equal
     slower = dataclasses.replace(equal, seconds=1.4)
-    assert _schedules.best([fast, slower, lean], 40 * GiB) == fast
-    assert _schedules.best([fast, slower, lean], 4 * GiB) == slower
-    assert _schedules.best([fast, slower, lean], GiB // 4) == lean  # nothing fits
+    assert best([fast, slower, lean], 40 * GiB) == fast
+    assert best([fast, slower, lean], 4 * GiB) == slower
+    assert best([fast, slower, lean], GiB // 4) == lean  # nothing fits
 
 
 def test_with_little_memory_a_schedule_gives_up_a_slot_and_not_its_kernel(a40):
@@ -73,11 +77,29 @@ def test_with_little_memory_a_schedule_gives_up_a_slot_and_not_its_kernel(a40):
     assert [s.slots for s in pairs] == [2, 1]
     assert pairs[0].held - pairs[1].held == 2 * 2 * entries * 256**3
     assert 1.05 < pairs[1].seconds / pairs[0].seconds < 1.3
-    roomy = _schedules.best(found, 2 * pairs[0].held)
-    assert roomy.slots == 2 and roomy.held == pairs[0].held
-    tight = _schedules.best(found, 2 * pairs[0].held - 1)
-    assert tight.slots == 1 and tight.seconds <= pairs[1].seconds
+    # A solve keeps two vectors on the card, and two coil maps.
+    needs = pairs[0].held + 2 * 8 * (4 + 1) * 256**3
+    assert _schedules.best(found, needs, 4, n) == pairs[0]
+    tight = _schedules.best(found, needs - 1, 4, n)
+    assert tight == pairs[1]
     assert "one slot" in "\n".join(_schedules.table(found, tight))
+
+
+def test_most_of_the_budget_goes_only_to_what_can_shrink(a40):
+    """A function that is on the card leaves half of the budget to others.  One in units
+    from the host leaves a fifth, and a third with one unit at a time."""
+    of = _schedules.Schedule
+    whole = of("lines", 1.0, 60)
+    two, one = of("lines", 1.2, 75, 1, 2), of("lines", 1.5, 60, 1, 1)
+    least = of("lines", 9.0, 10, 3, 1)
+
+    def best(*each):
+        return _schedules.best(list(each), 100, 0, ())
+
+    assert best(whole, two, one, least) == two
+    assert best(whole, one, least) == one
+    assert best(whole, least) == least
+    assert best(two, dataclasses.replace(one, held=66), least) == least
 
 
 def test_a_function_on_the_host_crosses_behind_the_work(a40):

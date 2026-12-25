@@ -239,7 +239,7 @@ def _cg(
 
         return _places.each(alone, [], stack, x0).view(b.shape)
     # x, r, p and q, and z.
-    vectors = 4 if precond is None else 5
+    vectors = (4 if precond is None else 5) + _stream.to_come(b, normal)
     args = (normal, b, lam, x0, iters, tol, check, precond)
     if _native.library(b, device) is None:
         with _stream.reserve(b, vectors, device):
@@ -472,7 +472,9 @@ def fista(
     if monitor is None:
         parts = _places.plan(normal, [prior], one, _where(b), times, 4)
     # x, z, the gradient and the prox's temporary
-    with _stream.reserve(parts.like if parts else one, 4), torch.no_grad():
+    like = parts.like if parts else one
+    vectors = 4 + _stream.to_come(like, normal)
+    with _stream.reserve(like, vectors), torch.no_grad():
         laid = None
         if parts is None:
             laid = _layout.plan(normal, [prior], one, None, times)
@@ -851,6 +853,7 @@ def admm(
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
+    vectors += _stream.to_come(b, normal)
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None

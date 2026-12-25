@@ -295,13 +295,7 @@ class _Crossing:
             two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(
-                    SLOTS
-                    or st.get("wanted")
-                    or _slots(host[0].numel() * host.element_size(), device)
-                    if two and len(host) > 1
-                    else 1
-                )
+                for _ in range(_opened(host, device, st) if two else 1)
             ]
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
@@ -448,6 +442,9 @@ class _SetWalk(LinearOperator):
         """Where it is kept whether the units add into one answer, which is
         a kernel's own: with other factors around it is another kernel."""
         return f"adds {len(self.around[1]._factors()) if self.around else 0}"
+
+    def _to_come(self) -> int:
+        return _to_come(self.host, self.device, self.state)
 
     def _slots(self) -> list[torch.Tensor]:
         return _Crossing(self.host, self.device, self.state).slots
@@ -615,6 +612,22 @@ def _around(middle) -> LinearOperator:
     N = _product([*(f.H for f in reversed(right)), middle, *right])
     N._middle = middle
     return N
+
+
+def _opened(host: torch.Tensor, device: torch.device, state: dict) -> int:
+    """How many slots the units in ``host`` get: what the schedule counted on."""
+    if len(host) < 2:
+        return 1
+    one = host[0].numel() * host.element_size()
+    return SLOTS or state.get("wanted") or _slots(one, device)
+
+
+def _to_come(host: torch.Tensor, device: torch.device, state: dict) -> int:
+    """The bytes on a card that the units in ``host`` will take when first used."""
+    if device.type != "cuda" or "slots" in state:
+        return 0
+    one = host[0].numel() * host.element_size()
+    return one * _opened(host, device, state)
 
 
 def _slots(slot: int, device: torch.device) -> int:
@@ -1495,10 +1508,9 @@ class NUFFT(LinearOperator):
         budget = _stream.available(device)
         if how == "lines":
             lines = [s for s in found if s.name == "lines"]
-            lines = lines or [_schedules.Schedule("lines", 0.0, 0)]
-            fits = [s for s in lines if s.held <= _schedules.SHARE * budget]
-            return fits[0] if fits else lines[-1]
-        return _schedules.best(found, budget)
+            found = lines or [_schedules.Schedule("lines", 0.0, 0)]
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        return _schedules.best(found, budget, rank, self.spatial)
 
     def _schedules(self) -> list:
         """Every way this normal operator can run on its card."""

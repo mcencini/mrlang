@@ -69,6 +69,29 @@ Functions from list to list, in one processor library:
 Free memory is asked for at run time, not when the list is made. An operator's schedule
 is part of the plan of the list that runs it.
 
+### Function and vectors under one budget
+
+What a search over the schedules of the function and the solver's vectors together would
+gain was calculated first, with the cost model: conjugate gradients at the speeds of an
+A40, 1872 cases of 160^3 to 384 x 384 x 192, 1 to 8 coefficients, 6 to 32 coils, 4 to
+24 GB, the generated kernels alone. Time of an iteration against the best combination:
+
+| rule | on average | above 1.1 | worst |
+|---|---|---|---|
+| function up to half of the budget, then the vectors (before) | 1.047 | 270 | 1.63 |
+| function up to the budget less two vectors and two coil maps | 1.007 | 22 | 1.22 |
+| the same, with room left for others (built) | 1.012 | 38 | 1.56 |
+
+So a rule with the right number in it does what the search would, and there is no
+search (`schedules::best`). The third row is for networks and priors, which nobody knows
+of when the function is made: only a function in host memory, which can do with one unit
+on the card, gets more than half, and must leave a third even so. Two units are taken up
+to four fifths. Where the connection is half as fast the averages are 1.053, 1.012 and
+1.014. A card has not confirmed them yet.
+
+Since the units come to the card in the first product, a solver counts them as taken
+before it decides which vectors wait on the host (`_stream.to_come`).
+
 ## What it gains
 
 | part | time | memory |

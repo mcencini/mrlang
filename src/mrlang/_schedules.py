@@ -1,9 +1,9 @@
 """Which schedule the normal operator of samples off the grid takes on a card.
 
 The interface of runtime/common/schedules.h, which lists the ways a convolution
-can run, predicts the time and the memory of each, and holds the rule: what needs
-more than half of the memory budget is out, the fastest of the others is taken, and
-among those within a twentieth of it the leanest.  Where nothing fits, the leanest.
+can run, predicts the time and the memory of each, and holds the rule: of those that
+leave a solver what it needs the fastest is taken, and among those within a twentieth
+of it the leanest.  Where nothing fits, the leanest.
 On the CPU the choice is ``_cost.convolved``'s, which knows the transform library's
 slow lengths.
 """
@@ -14,10 +14,6 @@ import dataclasses
 
 from ._call import extension
 from ._choices import _numbers
-
-#: Of the budget, what a schedule may hold for one coil: maps, images and a
-#: solver's vectors need room too.
-SHARE = 0.5
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,10 +84,20 @@ def found(
     return [Schedule(_NAMES[way], *of) for way, *of in made]
 
 
-def best(schedules: list[Schedule], budget: int) -> Schedule:
-    """The one the rule takes with so many bytes to plan with."""
-    each = tuple((s.seconds, s.held) for s in schedules)
-    return schedules[extension().best_schedule(each, SHARE * budget)]
+def best(schedules: list[Schedule], budget: int, rank: int, spatial) -> Schedule:
+    """The one the rule takes with so many bytes to plan with, for images of ``rank``
+    coefficients."""
+    taken = extension().best_schedule(
+        tuple(_WAYS[s.name] for s in schedules),
+        tuple(s.seconds for s in schedules),
+        tuple(s.held for s in schedules),
+        tuple(s.splits for s in schedules),
+        tuple(s.slots for s in schedules),
+        budget,
+        rank,
+        tuple(spatial),
+    )
+    return schedules[taken]
 
 
 def table(schedules: list[Schedule], taken: Schedule) -> list[str]:

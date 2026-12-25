@@ -185,6 +185,24 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
                 torch.cuda.empty_cache()
 
 
+def to_come(like: torch.Tensor, *ops) -> float:
+    """What the operators ``ops`` take on a card when they first run and keep, in arrays
+    like ``like``: the parts of a function that waits in host memory.  A schedule counts
+    on them (runtime/common/schedules.h), and until then they look free."""
+
+    def of(op) -> int:
+        own = getattr(op, "_to_come", None)
+        if own is not None:
+            return own()
+        inside = [term for _, term in getattr(op, "terms", ())]
+        if not inside and hasattr(op, "_factors"):
+            inside = op._factors()
+            inside = inside if len(inside) > 1 else []
+        return sum(map(of, inside))
+
+    return sum(map(of, ops)) / max(like.numel() * like.element_size(), 1)
+
+
 def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> int:
     """How many of a solver's arrays stay in host memory while it runs on the
     card ``device``: none where its ``vectors`` arrays like ``like`` fit beside

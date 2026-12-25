@@ -98,6 +98,24 @@ def test_what_a_short_card_leaves_to_the_host(monkeypatch):
         assert _stream.apart(b, 5, card, [1]) == 1
 
 
+def test_a_function_that_waits_on_the_host_is_counted_until_it_is_there(monkeypatch):
+    """Its parts come to the card in the first product: a solver that asked before what
+    is free would have kept its vectors there, in memory that is promised."""
+    from mrlang._nufft import _SetWalk
+
+    shape, card = (4, 16, 16), torch.device("cuda", 0)
+    host = torch.zeros(4, 10, 16, 16)
+    walk = _SetWalk(shape, host, [None] * 4, card, state={"wanted": 2})
+    b = torch.empty(shape, dtype=torch.complex64)
+    takes = 2 * host[0].numel() * 4 / (b.numel() * 8)
+    assert _stream.to_come(b, walk) == takes
+    assert _stream.to_come(b, walk, mr.Identity(shape)) == takes
+    walk.state["slots"] = []
+    assert _stream.to_come(b, walk) == 0
+    here = _SetWalk(shape, host, [None] * 4, torch.device("cpu"), state={})
+    assert _stream.to_come(b, here) == 0
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("precond", [False, True])
 def test_cg_from_host_memory(precond):
