@@ -295,9 +295,11 @@ class _Crossing:
         solve = _stream.alone(device) if two else None
         count = _opened(host, device, st, solve is not None) if two else 1
         if "slots" not in st or (st.get("lent") and len(st["slots"]) < count):
-            st["slots"] = [
+            # Another beside the one there is: the kernels that read that one keep it.
+            slots = st.get("slots", [])
+            st["slots"] = slots + [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(count)
+                for _ in range(count - len(slots))
             ]
             if count > 1 and st.get("lent"):
                 solve.lent.append(lambda: (st.pop("slots", None), st.pop("terms", 0)))
@@ -633,10 +635,16 @@ def _opened(host: torch.Tensor, device: torch.device, state: dict, alone: bool) 
 
 
 def _to_come(host: torch.Tensor, device: torch.device, state: dict, alone: bool) -> int:
-    """The bytes on a card that the units in ``host`` will take when first used."""
+    """The bytes on a card that the units in ``host`` will take when first used.  Of a
+    budget set by hand they take those of the slots that are there already too: only
+    what is free is less by them."""
+    from . import _stream
+
     if device.type != "cuda":
         return 0
-    more = _opened(host, device, state, alone) - len(state.get("slots", ()))
+    more = _opened(host, device, state, alone)
+    if not _stream.by_hand(device):
+        more -= len(state.get("slots", ()))
     return max(more, 0) * host[0].numel() * host.element_size()
 
 

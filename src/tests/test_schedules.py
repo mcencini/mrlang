@@ -151,6 +151,24 @@ def test_a_schedule_asked_for_by_name_is_held_to_the_budget(card):
     assert A._scheduled().name == "pairs"
 
 
+def test_slots_that_are_there_count_in_a_budget_set_by_hand(monkeypatch):
+    """What is free is less by them already, and a budget set by hand is not (A40,
+    256^3, rank 4, 4.8 GiB: a solver's vectors stayed on the card for want of it)."""
+    from mrlang import _nufft, _stream
+
+    monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 30)
+    fake = type("D", (), {"type": "cuda", "index": 0})()
+    host = torch.empty(4, 256)
+    unit = host[0].numel() * host.element_size()
+    asks = [({"wanted": 2}, 2), ({"wanted": 2, "slots": [host[0]]}, 1)]
+    for state, more in asks:
+        assert _nufft._to_come(host, fake, state, True) == more * unit
+        with mr.memory(budget=1 << 20):
+            assert _nufft._to_come(host, fake, state, True) == 2 * unit
+        with mr.memory(budget=1 << 34):  # more than there is
+            assert _nufft._to_come(host, fake, state, True) == more * unit
+
+
 def test_the_default_follows_the_budget(card):
     n = (128, 128, 128)
     A = card(mr.NUFFT(_samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6)))

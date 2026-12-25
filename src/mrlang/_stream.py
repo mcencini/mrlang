@@ -445,6 +445,13 @@ def _allowed(free: int, settings) -> int:
     return extension().allowed(free, settings.headroom, asked)
 
 
+def by_hand(device: torch.device) -> bool:
+    """Whether the budget is the one set by hand, not what is free on ``device``."""
+    s = _SETTINGS.get()
+    free = free_memory(device) if s.budget is not None else 0
+    return s.budget is not None and _allowed(free, s) == s.budget
+
+
 def budget(device: torch.device) -> int:
     """Bytes a step that is no operator (a denoiser, a learned prior) may take on
     ``device`` now, inside a solver less what its vectors will."""
