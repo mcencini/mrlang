@@ -407,6 +407,13 @@ EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
   return checked(layers(v, *f));
 }
 
+/// See `mix`.  1: they moved by less than `tol`.
+EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol, void *scalars,
+                               void *stream) {
+  Cuda v(scalars, stream);
+  return checked(int64_t(mix(v, *m, now, before, tol)));
+}
+
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }

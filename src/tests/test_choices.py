@@ -152,7 +152,6 @@ def test_the_price_of_a_length():
 def test_products_that_do_not_fill_a_register():
     """In a line kernel three coefficients cost nearly what four do; where
     registers are narrow, they fill them as well."""
-    from dataclasses import replace
 
     def by(rank, m=FOUR, panels=True):
         trip = _host.Trip(mixed=1e6 * rank**2, rank=rank, panels=panels)
@@ -160,7 +159,7 @@ def test_products_that_do_not_fill_a_register():
 
     assert by(3) == pytest.approx(by(4), rel=0.05)
     assert by(3, panels=False) == pytest.approx(9 / 16 * by(4, panels=False))
-    narrow = replace(FOUR, wide=False)
+    narrow = FOUR._replace(wide=False)
     assert by(3, narrow) == pytest.approx(9 / 16 * by(4, narrow))
 
 
@@ -175,8 +174,9 @@ def test_pages_are_new_where_malloc_gives_them_back():
     assert cleared(24 * mib, 24 * mib, 24 * mib) == pytest.approx(72 * mib)
     # Compiled code keeps 256 MiB of its own, in blocks.
     for sizes, new in (((100, 100), 0), ((100, 100, 100), 100), ((300,), 300)):
-        trip = _host.Trip(held=tuple(n * mib for n in sizes))
-        assert _host._cleared([trip]) == (0.0, new * mib)
+        trip = _host.Trip(regions=0, held=tuple(n * mib for n in sizes))
+        assert took(trip, fresh=1.0) == 0
+        assert took(trip, huge=1.0) * FOUR.fresh == pytest.approx(new * mib)
 
 
 def test_coils_in_uneven_groups():

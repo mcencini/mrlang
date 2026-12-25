@@ -1014,6 +1014,62 @@ def _launch(name: str, pool: Pool, *args):
         return pool.finish(fn(*args, scalars.data_ptr(), stream))
 
 
+class _Mixing(ctypes.Structure):
+    """``Mixing`` in runtime/common/ops.h."""
+
+    MOST = 32
+    _fields_ = [
+        ("room", ctypes.c_int32),
+        ("count", ctypes.c_int32),
+        ("size", ctypes.c_void_p),
+        ("images", ctypes.c_void_p),
+        ("residuals", ctypes.c_void_p),
+        ("turn", ctypes.c_int64),
+        ("far", ctypes.c_double),
+        ("whole", ctypes.c_double),
+        ("gram", ctypes.c_double * MOST**2),
+    ]
+
+
+class Mixing:
+    """Anderson acceleration of arrays like ``like`` (``mix`` in runtime/layers.h): the
+    last ``room`` images and what they were off by, in page-locked host memory where
+    they are large and the arrays on a card."""
+
+    def __init__(self, room: int, like: Sequence[torch.Tensor]) -> None:
+        self.device, self.dtype = like[0].device, like[0].dtype
+        self.held = [
+            [_stream.beside(t) for _ in range(room) for t in like] for _ in range(2)
+        ]
+        self._sizes = (ctypes.c_int64 * len(like))(*(t.numel() for t in like))
+        self._rows = [_addresses(row) for row in self.held]
+        self.struct = _Mixing(
+            room, len(like), *map(ctypes.addressof, (self._sizes, *self._rows))
+        )
+        self.address = ctypes.addressof(self.struct)
+
+    def __call__(self, now, before, tol: float) -> bool:
+        """Whether they moved by less than ``tol`` of their norm; if not, the next turn
+        starts from ``before``."""
+        pool = Pool([*now, *before], self.device)
+        there = _addresses(now), _addresses(before)
+        return _launch("mix", pool, self.address, *there, tol) == 1
+
+    @property
+    def off(self) -> float:
+        """What the last turn was off by, of the arrays' norm."""
+        far, whole = self.struct.far, self.struct.whole
+        return math.sqrt(far / whole) if whole > 0 else 0.0
+
+    def close(self) -> None:
+        """The card has read all of it."""
+        _settle(self.device)
+
+
+def _addresses(arrays: Sequence[torch.Tensor]):
+    return (ctypes.c_void_p * len(arrays))(*(t.data_ptr() for t in arrays))
+
+
 def _doubles(values: Sequence[float]):
     return (ctypes.c_double * len(values))(*values)
 
