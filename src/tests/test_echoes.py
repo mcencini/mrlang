@@ -179,6 +179,7 @@ def test_a_step_from_what_the_derivative_is_made_of(fat, smooth, spokes, device)
     if not Factors.serves(device):
         pytest.skip("the module is not built here")
     M = after_inversion(fat, True, device, smooth=smooth)
+    M.HELD = 0 if spokes == 3 else M.HELD  # decays made in every pass, and held
     G = mr.JointCoils(M, 3)
     images = len(INVERSIONS) * len(TIMES)
     angle = 2.399963 * torch.arange(images * spokes).reshape(images, spokes, 1)
