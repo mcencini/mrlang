@@ -39,8 +39,11 @@ using cost::COMPLEX;
 using cost::entries;
 using cost::Shape;
 
-/// A leaner schedule is worth this much time.
-constexpr double SLOWER = 1.05;
+/// A leaner schedule is worth this much time, by the formula.  A40, 41 encodings, real
+/// matrix sizes among them: with 1.05 the choices took 1.5 % more time than the fastest
+/// and 1 % less memory in all, since a formula that is off by a few per cent
+/// halves volumes that run a tenth faster whole; with 1.02 it is 0.4 % and 0.
+constexpr double SLOWER = 1.02;
 /// The part of a turn in which the function is not read (the passes along the outer
 /// axes), and may cross into the only slot there is.  A40, pairs, 256^3, rank 4: 404 ms
 /// with one slot, 357 with two, 12 ms a crossing of 27.
@@ -327,7 +330,7 @@ inline int64_t beside(int64_t rank, const Shape &image) {
 }
 
 /// The rule: of the schedules that leave a solve what it needs the fastest is taken, and
-/// among those within a twentieth of it the leanest.  Where none does, the leanest.
+/// among those within a fiftieth of it the leanest.  Where none does, the leanest.
 ///
 /// For conjugate gradients this is all but the best choice of schedule and vectors in
 /// host memory together (by the cost model, 1872 cases of 160^3 to 320^3, 1 to 8

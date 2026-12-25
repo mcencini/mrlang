@@ -810,7 +810,13 @@ MRLANG_DEVICE void stepped(const T*& to, const T* a, const T* b, size_t k)
 /* Flat images of many slices, frames, coils and coefficients go through a pass
  * in one launch, `ops.item(i)` the operation of image i.  With a launch for each
  * a stack of 64 slices of 192^2, 6 coils, rank 4, took 3456 a product: 50 ms on
- * the A40, against 29 as one volume. */
+ * the A40, against 29 as one volume.
+ *
+ * In the middle, blocks that follow one another are at the same rows of every image:
+ * all share the function, which comes from the card's memory once and then from its
+ * cache.  The first and the last pass go through the tiles of an image first; there
+ * the other order was slower on the A40, and so was a block that adds up all coils:
+ * its loop spills registers. */
 #if !defined(MRLANG_LINES_LIBRARY) && !defined(MRLANG_LINES_DX)
 #define MRLANG_LINES_MANY
 
@@ -878,16 +884,16 @@ template <class Ops, class L>
 __global__ MRLANG_REGISTERS(L) void inner_many_kernel(size_t rows, size_t nx, L l, Outer outer, const cplx* table, Ops ops, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const auto op = ops.item(blockIdx.y);
-	inner_block(op.r.buf[0], rows, nx, l, outer, table, op, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	const auto op = ops.item(blockIdx.x);
+	inner_block(op.r.buf[0], rows, nx, l, outer, table, op, T, reinterpret_cast<cplx*>(smem), blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 template <class Ops, class L>
 __global__ MRLANG_REGISTERS(L) void mixed_many_kernel(size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Ops ops)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const auto op = ops.item(blockIdx.y);
-	mixed_block(op.r.buf[0], nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	const auto op = ops.item(blockIdx.x);
+	mixed_block(op.r.buf[0], nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 template <class Op, class L>
@@ -1661,7 +1667,7 @@ bool pass_inner_many(size_t rows, size_t nx, Length l, const Outer& outer, Ops o
 
 		l.bare = tune().bare;
 
-		dim3 grid((unsigned)((rows + T - 1) / T), (unsigned)many);
+		dim3 grid((unsigned)many, (unsigned)((rows + T - 1) / T));
 		inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, nx, l, outer, table, ops, T);
 		return true;
 	});
@@ -1682,7 +1688,7 @@ bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Lengt
 
 		l.bare = tune().bare;
 
-		dim3 grid((unsigned)rows, (unsigned)many);
+		dim3 grid((unsigned)many, (unsigned)rows);
 		const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
 		mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
 		return true;

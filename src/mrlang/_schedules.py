@@ -2,7 +2,7 @@
 
 The interface of runtime/common/schedules.h, which lists the ways a convolution
 can run, predicts the time and the memory of each, and holds the rule: of those that
-leave a solver what it needs the fastest is taken, and among those within a twentieth
+leave a solver what it needs the fastest is taken, and among those within a fiftieth
 of it the leanest.  Where nothing fits, the leanest.
 On the CPU the choice is ``_cost.convolved``'s, which knows the transform library's
 slow lengths.
