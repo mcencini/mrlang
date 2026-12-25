@@ -41,6 +41,10 @@
 #include <mutex>
 #include <vector>
 
+#ifdef MRLANG_LINES_LIBRARY
+#include "../../common/caches.h"
+#endif
+
 typedef void* cudaStream_t;
 #define cudaSuccess 0
 struct __nv_bfloat16 { uint16_t bits; };
@@ -1681,6 +1685,7 @@ void after_middle(cudaStream_t s);
 extern "C" void mrlang_cpu_fft_strided_f32(void* data, int64_t rank, const int64_t* shape, const int64_t* strides,
 		int64_t axes_mask, int64_t forward, double scale, int64_t threads);
 extern "C" void mrlang_parallel_for(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
+extern "C" void mrlang_parallel_items(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
 
 /* What a panel may take of the cache. */
 #ifndef MRLANG_LINES_PANEL
@@ -1706,10 +1711,12 @@ inline void transformed(cplx* lines, size_t count, unsigned P, bool fwd)
 	mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
 }
 
+/* f(begin, end) for parts of the items, which threads take as they get
+ * through them; `once`: one part for each thread. */
 template <class F>
-void over_threads(size_t count, F f)
+void over_threads(size_t count, F f, bool once = false)
 {
-	mrlang_parallel_for([](void* context, int64_t begin, int64_t end) {
+	(once ? mrlang_parallel_for : mrlang_parallel_items)([](void* context, int64_t begin, int64_t end) {
 
 		(*static_cast<F*>(context))((size_t)begin, (size_t)end);
 
@@ -1718,22 +1725,14 @@ void over_threads(size_t count, F f)
 
 extern "C" int mrlang_max_threads(void);
 
-/* The largest volume between passes that a thread keeps for itself: beyond
- * the cache of a core the threads do better inside one volume (4 cores, 8
- * coils: 256^2, 1 MiB each, 2.5 ms against 3.6; 512^2, 4 MiB each, 17.6
- * against 13.3). */
-#ifndef MRLANG_LINES_OWN
-#define MRLANG_LINES_OWN (5 * 512 * 1024)
-#endif
-
-/* Whether `count` planes, each with a volume of `held` entries, are worth a
- * thread each: they fit its cache, and none waits for the others longer than
+/* Whether `count` planes, each with `many` volumes of `held` entries, are worth
+ * a thread each: they fit its cache, and none waits for the others longer than
  * a third of the time. */
-inline bool side_by_side(size_t count, size_t held, bool flat = false)
+inline bool side_by_side(size_t count, size_t held, size_t many, bool flat)
 {
 	const size_t threads = (size_t)mrlang_max_threads();
 
-	if (sizeof(cplx) * held > MRLANG_LINES_OWN)
+	if ((int64_t)(sizeof(cplx) * held * many) > mrlang::own_volume((int64_t)threads, (int64_t)many))
 		return false;
 
 	if (1 >= threads) /* nobody to share with: a plane at once is still faster */
@@ -1777,7 +1776,7 @@ bool planes_apart(size_t count, size_t held, cplx* dst, size_t out, bool sum, F 
 		for (size_t i = begin; ok && (i < end); i++)
 			if (!f(i, to, first.data()))
 				ok = false;
-	});
+	}, sum);
 
 	if (!parts.empty())
 		over_threads(out, [&](size_t begin, size_t end) {

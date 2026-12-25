@@ -11,7 +11,7 @@
 // Adapted from bartorch, src/csrc/substitute/fft.cpp: the DFTI table, one
 // loop axis given to DFTI and the others walked here, committed descriptors
 // kept, and every library held to one thread.  The difference is that the
-// work is split over the host's thread pool here (mrlang_parallel_for), and
+// work is split over the host's thread pool here (mrlang_parallel_items), and
 // that DUCC0 answers what a library will not take.
 
 #include "ducc0/fft/fftnd_impl.h"
@@ -457,7 +457,7 @@ void transform(std::complex<R> *data, const std::vector<Loop> &dims, std::vector
     }
   };
   if (threads > 1)
-    mrlang_parallel_for(body, &job, outer * chunks);
+    mrlang_parallel_items(body, &job, outer * chunks);
   else
     body(&job, 0, outer * chunks);
 }

@@ -36,13 +36,13 @@
 #include <utility>
 #include <vector>
 
+#include "caches.h"
 #include "counts.h"
 
 namespace mrlang::host {
 
 using cost::COMPLEX;
 using cost::entries;
-using cost::OWN;
 using cost::Shape;
 using counts::Kind;
 using counts::Link;
@@ -474,7 +474,7 @@ inline std::vector<Trip> lines(const Operator &op, int64_t threads) {
     const std::pair<int64_t, bool> ways[] = {
         {c.items > 1 || c.coils == 1 ? c.items : 0, false}, {c.items * c.coils, true}};
     for (const auto &[pieces, summed] : ways) {
-      if (!pieces || own > double(OWN))
+      if (!pieces || own > double(own_volume(threads, c.count)))
         continue;
       bool good = threads == 1
                       ? c.same

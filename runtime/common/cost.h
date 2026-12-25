@@ -187,7 +187,7 @@ inline bool segments_in_cache(int64_t segments, int64_t points) {
 // --- the order of an image ----------------------------------------------------------
 
 /// The most a volume between the passes of a flat image may hold for a thread to
-/// keep it to itself (MRLANG_LINES_OWN in lines.cuh).
+/// keep it to itself, whatever the processor (`own_volume` of caches.h).
 constexpr int64_t OWN = 5 * 512 * 1024;
 
 /// Whether a solve gains from having `places` flat problems in front of a volume

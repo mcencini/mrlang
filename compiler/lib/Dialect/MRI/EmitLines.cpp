@@ -2099,7 +2099,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "#ifdef MRLANG_LINES_LIBRARY\n"
          << "\tconst bool same = (r.n[0] == r.P[0]) && (r.n[1] == r.P[1]);\n\n";
       if (apart)
-        os << "\tif (side_by_side(items, A * count, same)) {\n\n\t\tflat = same;\n"
+        os << "\tif (side_by_side(items, A, count, same)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items, A * count, dst, 0, false, [&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\tbool ok = true;\n\n\t\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
            << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\t}\n\n";
@@ -2119,11 +2119,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\tfor (size_t c = c0; ok && (c < c1); c++)\n\t\t\tok = one(q, to, at, then, f, c);\n\n"
            << "\t\teach(image_to_maps);\n\n\t\treturn ok;\n\t};\n\n"
            << "\tconst size_t held = (A + 2 * V) * count;\n\n"
-           << "\tif (side_by_side(items, A * count, true) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+           << "\tif (side_by_side(items, A, count, true) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items, held, dst, " << out << ", true, "
            << "[&](size_t f, cplx* to, cplx* at) {\n\n"
            << "\t\t\treturn seen(to, at, at, at + A * count, f, 0, coils);\n\t\t}) ? 0 : 4;\n\t}\n\n"
-           << "\tif (side_by_side(items * coils, A * count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+           << "\tif (side_by_side(items * coils, A, count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items * coils, held, dst, " << out << ", true, "
            << "[&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\treturn seen(to, at, at, at + A * count, i / coils, i % coils, i % coils + 1);\n\t\t}) ? 0 : 4;\n\t}\n\n"
@@ -2132,7 +2132,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\tok = seen(dst, first, second, images.data(), f, 0, coils);\n\n"
            << "\treturn ok ? 0 : 4;\n";
       else if (coils || !apart)
-        os << "\tif (side_by_side(items * coils, A * count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+        os << "\tif (side_by_side(items * coils, A, count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items * coils, A * count, dst, " << out << ", true, "
            << "[&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\treturn one(r, to, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n\t}\n";

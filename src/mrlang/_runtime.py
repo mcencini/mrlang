@@ -421,6 +421,9 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             ):
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where
+            if kind == "cpu":
+                lib.mrlang_cpu_shrink.restype = None
+                lib.mrlang_cpu_shrink.argtypes = [ptr, ptr, f64, *where]
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64

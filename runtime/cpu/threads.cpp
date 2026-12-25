@@ -13,8 +13,11 @@
 
 #include "mrlang_runtime.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
+#include <vector>
 
 namespace {
 
@@ -27,10 +30,63 @@ int (*g_max_threads)() = nullptr;
 int threadNum() { return g_thread_num ? g_thread_num() : 0; }
 int numThreads() { return g_num_threads ? g_num_threads() : 1; }
 
+/// The items of a loop.  Each thread has a contiguous share, as with a static
+/// schedule, so consecutive passes find a place on the same thread; it takes
+/// that share an eighth at a time, and once through, eighths of the others'.
+/// The cores of one processor differ (fast and efficient ones in laptops), and
+/// other programs take some of them: with whole shares every loop waits for the
+/// slowest.
+class Shares {
+  struct alignas(64) Next {
+    std::atomic<uint64_t> item{0};
+  };
+  static constexpr uint64_t PIECES = 8;
+  std::vector<Next> next;
+
+public:
+  explicit Shares(int threads) : next(std::max(threads, 1)) {}
+  uint64_t threads() const { return next.size(); }
+
+  /// Where thread t of a loop of `count` items is: `ahead` other shares are
+  /// done.
+  struct Place {
+    uint64_t ahead = 0;
+  };
+
+  /// The next [begin, end) for thread t; false: nothing is left.
+  bool take(uint64_t t, uint64_t count, Place &place, uint64_t &begin, uint64_t &end) {
+    const uint64_t n = next.size(), small = count / n, extra = count % n;
+    for (; place.ahead < n; ++place.ahead) {
+      const uint64_t k = (t + place.ahead) % n;
+      const uint64_t from = k * small + std::min(k, extra), size = small + (k < extra);
+      const uint64_t step = (size + PIECES - 1) / PIECES;
+      // Read first: most shares are found empty, and reading is shared.
+      if (next[k].item.load(std::memory_order_relaxed) >= size)
+        continue;
+      const uint64_t at = next[k].item.fetch_add(step, std::memory_order_relaxed);
+      if (at < size) {
+        begin = from + at;
+        end = from + std::min(at + step, size);
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+/// What the loop inside a running microtask gets, on this thread.
+struct Turn {
+  Shares *shares;
+  Shares::Place place;
+  bool more = false;
+};
+thread_local Turn *t_turn = nullptr;
+
 struct Fork {
   void (*microtask)(int32_t *, int32_t *, ...);
   int argc;
   void *args[8];
+  Shares *shares;
 };
 
 // The LLVM and Intel OpenMP runtimes (PyTorch's on macOS and Windows) have
@@ -64,8 +120,7 @@ template <typename... Args> void invoke(Fork *f, Args... args) {
   reinterpret_cast<void (*)(int32_t *, int32_t *, Args...)>(f->microtask)(&gtid, &btid, args...);
 }
 
-void runMicrotask(void *data) {
-  auto *f = static_cast<Fork *>(data);
+void callMicrotask(Fork *f) {
   void **a = f->args;
   switch (f->argc) {
   case 0: invoke(f); break;
@@ -77,15 +132,37 @@ void runMicrotask(void *data) {
   }
 }
 
+/// A microtask holds one loop over independent items and asks for its bounds
+/// once: run again, it gets the next piece.
+void runMicrotask(void *data) {
+  auto *f = static_cast<Fork *>(data);
+  Turn turn{f->shares, {}, false}, *before = t_turn;
+  const uint64_t n = uint64_t(numThreads());
+  const bool shared = f->shares && n > 1 && n == f->shares->threads();
+  t_turn = shared ? &turn : nullptr;
+  do {
+    turn.more = false;
+    callMicrotask(f);
+  } while (turn.more);
+  t_turn = before;
+}
+
 struct Slabs {
   void (*body)(void *, int64_t, int64_t);
   void *context;
   int64_t count;
+  Shares *shares;
 };
 
 void runSlab(void *data) {
   auto *s = static_cast<Slabs *>(data);
   int64_t n = numThreads(), t = threadNum();
+  if (s->shares && uint64_t(n) == s->shares->threads()) {
+    Shares::Place place;
+    for (uint64_t begin, end; s->shares->take(t, s->count, place, begin, end);)
+      s->body(s->context, int64_t(begin), int64_t(end));
+    return;
+  }
   int64_t small = s->count / n, extra = s->count % n;
   int64_t begin = t * small + (t < extra ? t : extra);
   int64_t end = begin + small + (t < extra ? 1 : 0);
@@ -131,30 +208,59 @@ void mrlang_parallel_for(void (*body)(void *, int64_t, int64_t), void *context, 
     body(context, 0, count);
     return;
   }
-  Slabs slabs{body, context, count};
+  Slabs slabs{body, context, count, nullptr};
+  g_parallel(runSlab, &slabs, 0, 0);
+}
+
+void mrlang_parallel_items(void (*body)(void *, int64_t, int64_t), void *context, int64_t count) {
+  const int threads = mrlang_max_threads();
+  if (threads == 1 || count <= threads) {
+    mrlang_parallel_for(body, context, count);
+    return;
+  }
+  Shares shares(threads);
+  Slabs slabs{body, context, count, &shares};
   g_parallel(runSlab, &slabs, 0, 0);
 }
 
 void mrlang_kmpc_fork_call(void *, int32_t argc, void *microtask, ...) {
-  Fork f{reinterpret_cast<void (*)(int32_t *, int32_t *, ...)>(microtask), argc, {}};
+  Fork f{reinterpret_cast<void (*)(int32_t *, int32_t *, ...)>(microtask), argc, {}, nullptr};
   va_list list;
   va_start(list, microtask);
   for (int i = 0; i < argc && i < 8; ++i)
     f.args[i] = va_arg(list, void *);
   va_end(list);
-  if (g_parallel)
-    g_parallel(runMicrotask, &f, 0, 0);
-  else
+  if (!g_parallel) {
     runMicrotask(&f);
+    return;
+  }
+  const int threads = mrlang_max_threads();
+  if (threads == 1) {
+    g_parallel(runMicrotask, &f, 0, 0);
+    return;
+  }
+  Shares shares(threads);
+  f.shares = &shares;
+  g_parallel(runMicrotask, &f, 0, 0);
 }
 
-// Static schedule, one contiguous chunk per thread (schedule kind 34).
+// Asked for a static schedule (kind 34): the next piece of `Shares`, or one
+// contiguous part for each thread.
 void mrlang_kmpc_for_static_init_8u(void *, int32_t, int32_t, int32_t *last, uint64_t *lower,
                                     uint64_t *upper, int64_t *stride, int64_t, int64_t) {
   uint64_t lo = *lower, hi = *upper;
   if (hi < lo)
     return; // empty loop: leave as is
   uint64_t trip = hi - lo + 1, n = uint64_t(numThreads()), t = uint64_t(threadNum());
+  if (Turn *turn = t_turn) {
+    uint64_t begin = 0, end = 0;
+    turn->more = turn->shares->take(t, trip, turn->place, begin, end);
+    *stride = int64_t(trip);
+    *lower = lo + begin;
+    *upper = lo + end - 1; // before `lower` where nothing is left
+    *last = turn->more && *upper == hi;
+    return;
+  }
   uint64_t small = trip / n, extra = trip % n;
   uint64_t begin = lo + t * small + (t < extra ? t : extra);
   uint64_t count = small + (t < extra ? 1 : 0);

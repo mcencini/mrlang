@@ -192,3 +192,59 @@ These are counts too, not times. The first and the third sum over warps, so the
 answers stay; blocks of 128 along a row also read fewer entries twice. The
 solvers sum over blocks and stay at 256 threads, and cuFINUFFT's blocks were
 compared by hand on the A40. cuFFTDx has its own.
+
+## On a processor
+
+**The instruction set.** Every CPU library, generated or written by hand, is built
+three times on x86-64: for any processor, for AVX2 with FMA and F16C
+(`x86-64-v3`), and for AVX-512 (`x86-64-v4`). `_runtime.cpu_level` picks once for
+all of them, from what PyTorch reads of the processor (`MRLANG_CPU_LEVEL`
+overrides). The one exception is the runtime library with DUCC0's transform, whose
+AVX-512 file is the AVX2 one, as it is written for eight numbers at a time. ARM
+Linux (`armv8-a`) and Apple have one level each, which includes NEON. The hot loops
+were sampled while they ran (`perf`, Xeon with AVX-512). Signal models, exchanging
+pools and motion spend 57 to 95 % of their samples in 512-bit instructions, the rest
+in addresses and loops; locally low rank mostly waits for memory, as a block's
+voxels are far apart. Wider
+registers for the plain kernels, which LLVM keeps mostly at 256 bits, gave nothing.
+
+**What was not vector code**, 4 threads, before and after:
+
+| | ms | peak, MiB |
+| --- | --- | --- |
+| soft threshold by itself, 4 x 128 x 128 x 96 | 31 to 6 | 74 to 0 beside the image |
+| the same with the 4 contrasts shrunk together | 412 to 3 | 0, 0 |
+| wavelet transform, 4 x 96^3 (median) | 19.8 to 12.6 | 292, 292 |
+| its inverse | 20.3 to 14.7 | 325, 325 |
+
+PyTorch takes a norm along an outer axis one number at a time; a prior called by
+itself now takes the solvers' own loop (`mrlang_cpu_shrink`). The wavelet collected
+the lines of the last axis number by number; it now reads whole registers and turns
+them over. Pulses in double precision still run a point at a time.
+
+**Threads.** A loop of a generated kernel gave each thread one equal part, and every
+loop waited for the slowest core: an efficient core of a laptop, or one that another
+program uses. Each part is now taken in eighths, and a thread that is through takes
+from the others (`Shares` in `runtime/cpu/threads.cpp`). On a quiet machine the times
+are the same. With one of 4 cores kept busy, the normal at 96^3 with 4 coefficients
+took 161 ms instead of 314 (median), flat images with 4 coefficients 47 instead of
+102, other forms 0 to 25 % less. The memory is the same. The parts do not depend on
+each other, so the answers have the same bits.
+
+**Caches.** A tile of lines may hold 64 KiB to 1.5 MiB without a difference, so its
+256 KiB are fixed. What does depend on the machine is how large an image a thread
+may keep for itself, in place of all threads sharing each pass: with several
+coefficients that pays up to its share of the last cache, which is now asked of the
+system (`runtime/common/caches.h`; the planner asks the same function). It was
+2.5 MiB, which is still the least. 8 coils, 4 coefficients, 4 threads, 266 MiB of last
+cache, median ms and peak MiB of the process:
+
+| | before | after |
+| --- | --- | --- |
+| 320 x 320 | 25.8, 348 | 16.7, 323 |
+| 512 x 512 | 119, 424 | 65, 400 |
+| 1024 x 1024 | 554, 782 | 388, 719 |
+
+With one coefficient the shared passes are as fast or faster beyond 9 MiB, so nothing
+changes there. None of this was timed on ARM, AMD or a processor with fast and
+efficient cores.

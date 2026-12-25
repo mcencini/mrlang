@@ -169,7 +169,7 @@ struct Cut {
     int64_t held = one + threads * plane;
     // Each thread has whole images, and a sum of its own, while they fit its cache
     // (lines.cuh, `planes_apart`).
-    if (filled == 2 && COMPLEX * images * one <= cost::OWN)
+    if (filled == 2 && COMPLEX * images * one <= own_volume(threads, images))
       held += (threads - 1) * (one + n[lead] * image);
     return COMPLEX * images * held;
   }
