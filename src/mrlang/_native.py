@@ -843,6 +843,13 @@ def differences(shape, G) -> tuple[Grid | None, list]:
     return near_grid, rest
 
 
+_FILL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int64)
+
+
+class Parts(ctypes.Structure):
+    """Mirrors ``Parts`` in runtime/parts.h."""
+
+
 class System(ctypes.Structure):
     _fields_ = [
         ("normal", ctypes.POINTER(_Program)),
@@ -854,7 +861,56 @@ class System(ctypes.Structure):
         ("z", ctypes.c_int32),
         ("inverse", ctypes.POINTER(_Program)),
         ("grid", ctypes.POINTER(Grid)),
+        ("parts", ctypes.POINTER(Parts)),
     ]
+
+
+Parts._fields_ = [
+    ("system", ctypes.POINTER(System)),
+    *[(n, ctypes.c_int64) for n in ("count", "size")],
+    *[(n, ctypes.c_int64 * 4) for n in ("shape", "stride")],
+    *[(n, ctypes.c_void_p) for n in ("maps", "room")],
+    *[(n, ctypes.c_int64 * 4) for n in ("maps_shape", "maps_stride")],
+    ("fill", _FILL),
+    ("context", ctypes.c_void_p),
+]
+
+
+class Apart:
+    """The linear solve of ``pool``'s arrays x and r for a few places of the
+    image at a time, as ``_places.Places`` has found them (runtime/parts.h)."""
+
+    def __init__(self, places, pool: Pool) -> None:
+        flat, room = places.flat, places.maps
+        like = places.like
+        self.places = places
+        own = [torch.empty_like(like, memory_format=torch.contiguous_format)]
+        own += [torch.empty_like(own[0]) for _ in range(3)]  # x, r, p and q
+        self.pool = Pool(own)
+        self.program = Program(places.normal, self.pool)
+        self._normal = self.program.struct()
+        self._system = System(ctypes.pointer(self._normal))
+        self._system.t = self._system.z = -1
+        stride = torch.empty(flat.shape, device="meta").stride()
+        c = self.parts = Parts(ctypes.pointer(self._system), places.count, places.size)
+        ones = 4 - len(flat.order)
+        size = (places.size, *flat.image[1:])
+        # The places first, then ones, then what is left of the image.
+        c.shape[:] = (size[0], *(1,) * ones, *size[1:])
+        far = [stride[a] for a in flat.order]
+        c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+
+        def fill(_context, first: int) -> int:
+            return pool.guard(lambda: flat.fill(room, first))
+
+        maps = flat.maps
+        if flat.kernels is None and not flat.pairs and maps.device == room.device:
+            maps = maps if maps.dim() == 4 else maps.select(2, 0)
+            c.maps, c.room = maps.data_ptr(), room.data_ptr()
+            c.maps_shape[:] = (maps.shape[0], places.size, *maps.shape[2:])
+            c.maps_stride[:] = maps.stride()
+        else:
+            self._fill = c.fill = _FILL(fill)
 
 
 class Fista(ctypes.Structure):
@@ -1076,6 +1132,7 @@ def admm(
     image_only=False,
     device=None,
     apart=0,
+    places=None,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
     With ``image_only`` the priors are not applied after the last solve.
@@ -1120,8 +1177,9 @@ def admm(
             real = type(parts[0]) is not P.Tangent
             size = (n + 1) // 2 if real else n
             factors.append(size * (len(parts) if together else len(g.axes)))
-    # The right-hand side in q is formed with them.
-    at = max([n, *factors])  # of q
+    # The right-hand side in q is formed with them.  A solve for a few ``places`` at
+    # a time (``Apart``) has a p of its own, and q serves the stopping test alone.
+    at = 0 if places is not None else max([n, *factors])  # of q
     linear = bool(terms) or any(programs)
     ends = at + n + (n if linear else 0)
     room = max([ends + (n if precond is not None else 0), *beside])
@@ -1140,7 +1198,7 @@ def admm(
     hz = hu = fresh = -1
     if balance.wanted:
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
-    N = Program(normal, pool)
+    N = Program(normal, pool) if places is None else None
     splits, steps, pairs, duals = [], [], [], []
     if not (balance.wanted and linear):  # or G x waits there for its residual
         pool.spare = room
@@ -1179,7 +1237,7 @@ def admm(
         if pair is not None:
             kept += [q.struct() for q in pair]
             s.forward, s.adjoint = map(ctypes.pointer, kept[-2:])
-    c = N.struct()
+    c = _Program(None, pool.pointers()) if N is None else N.struct()
     images = (_Program * len(terms))(*[t.struct() for t in terms])
     if inverse is not None:
         inverse = ctypes.pointer(inverse.struct())
@@ -1188,6 +1246,9 @@ def admm(
     )
     if near is not None:
         system.grid = ctypes.pointer(near)
+    if places is not None:
+        few = Apart(places, pool)
+        system.parts = ctypes.pointer(few.parts)
     run = Admm(
         system,
         (Split * len(splits))(*splits),

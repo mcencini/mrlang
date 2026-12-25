@@ -254,3 +254,63 @@ def test_a_stack_with_a_basis_takes_one_function_for_all_slices(both, storage, r
     given["traj"] = traj.clone()
     given["traj"][2, 20, :, 0] += 0.3
     assert "a stack" not in mr.Sense(maps, **given).N.plan()
+
+
+@pytest.mark.parametrize("kind", ["readout z", "readout x", "half", "kernels", "stack"])
+@pytest.mark.parametrize("tol", [0.0, 1e-5])
+def test_admm_solves_apart_beside_a_prior_that_looks_along_the_readout(both, kind, tol):
+    """The priors see the whole image, the linear solves a few places of it
+    (runtime/parts.h): converged ones agree with those of the whole."""
+    g = torch.Generator().manual_seed(4)
+    shape = (14, 20, 18)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(20, 18, generator=g) < 0.5).float()[None]
+    if kind == "readout x":
+        mask = (torch.rand(14, 20, generator=g) < 0.5).float()[..., None]
+    if kind == "kernels":
+        small = torch.randn(4, 5, 5, 5, dtype=torch.complex64, generator=g)
+        E = mr.Sense(small, shape, mask=mask, kernels=True)
+    elif kind == "stack":
+        traj = _turning_stack(6, 11, 20, 15)
+        basis = torch.linalg.qr(torch.randn(6, 3, generator=g))[0].T
+        maps = torch.randn(3, 11, 20, 20, dtype=torch.complex64, generator=g)
+        E = mr.Sense(maps, traj=traj, basis=basis)
+    else:
+        storage = torch.bfloat16 if kind == "half" else None
+        E = mr.Sense(maps, mask=mask, storage=storage)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    size = mr.max_eig(E.N, x)
+    b = E.N(x) / size
+    seen = []
+
+    def shrunk(v, sigma):
+        seen.append(tuple(v.shape))
+        return v * 0.8 + 0.1 * v.roll(1, 1 if kind == "readout z" else -1)
+
+    axes = (-3, -2, -1)
+    for made in (lambda: P.Wavelet(axes, 0.02), lambda: P.ImplicitPrior(shrunk, 0.1)):
+
+        def run(made=made):
+            how = {"rho": 0.3 * size, "iters": 13, "cg_iters": 40, "cg_tol": tol}
+            with torch.no_grad():
+                return mr.admm(E.N, b * size, made(), **how)
+
+        whole, apart = both(run, 4)
+        _close(apart, whole, 2e-4 if tol else 3e-5)
+    assert set(seen) == {tuple(b.shape)}
+
+
+def test_admm_apart_starts_where_it_is_told(both):
+    g = torch.Generator().manual_seed(5)
+    maps = torch.randn(4, 14, 20, 18, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(1, 20, 18, generator=g) < 0.5).float()
+    E = mr.Sense(maps, mask=mask)
+    b = E.N(torch.randn(E.ishape, dtype=torch.complex64, generator=g))
+    x0 = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+
+    def run():
+        prior = [P.Wavelet((-3, -2, -1), 0.5), P.NonNegative()]
+        with torch.no_grad():
+            return mr.admm(E.N, b, prior, x0=x0, rho=[4, 2, 1], iters=4, cg_iters=60)
+
+    _close(*both(run, 5), 1e-3)

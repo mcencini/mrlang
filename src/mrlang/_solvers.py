@@ -766,6 +766,13 @@ def admm(
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
+    # A prior looks across the readout, or the duals are asked for: the linear
+    # solves are still a problem of its own for every place (runtime/parts.h).
+    few = None
+    if native and precond is None and all(g is None for g in G):
+        few = _places.plan(normal, [], b, device, iters * _inner(cg_iters, None), 4)
+    if few is not None:
+        vectors += 4 * few.size / few.count - 1
     like = b.new_empty(1, device=device).expand(b.shape)
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)
@@ -780,7 +787,7 @@ def admm(
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
     vectors -= sum(parts[:apart])
-    where = {"device": device, "apart": apart}
+    where = {"device": device, "apart": apart, "places": few}
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
@@ -830,12 +837,13 @@ def _run_admm(
     image_only=False,
     device=None,
     apart=0,
+    places=None,
 ):
     """The image, the scaled duals and the last ``rho``; with ``image_only``
     the duals are those before the last step of the priors, which is left out."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
-    if precond is None and not apart:
+    if precond is None and not apart and places is None:
         laid = _layout.plan(normal, priors, b, device, iters * inner["iters"])
         if laid is not None:
             order, moved = laid
@@ -850,7 +858,8 @@ def _run_admm(
                 pairs = zip(u, G, there, strict=True)
                 u = [order.back_split(v, g, h) for v, g, h in pairs]
             return order.back(x), u, rho
-    run, more = _native.admm, {"device": device, "apart": apart}
+    run = _native.admm
+    more = {"device": device, "apart": apart, "places": places}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)
     if not native or _native.library(b, device) is None:
