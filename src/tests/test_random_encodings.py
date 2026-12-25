@@ -409,6 +409,12 @@ def said(seed):
     return f"case {seed}: {at} {shapes}"
 
 
+@pytest.mark.parametrize("seed", [210491])  # frames of a line, kernels, slabs of coils
+def test_encodings_that_were_wrong_once(seed):
+    off, close = differences(seed)
+    assert max(off.values()) < close, (off, said(seed))
+
+
 @pytest.mark.parametrize("some", range(8))
 def test_random_encodings_are_the_written_out_sum(some):
     for seed in range(40 * some, 40 * (some + 1)):
@@ -538,7 +544,10 @@ def test_maps_read_as_they_lie_are_each_slabs_own(
 
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("which", ["regular", "axes"])
-def test_a_few_places_of_every_frame_go_by_its_own_pattern(which, threads, monkeypatch):
+@pytest.mark.parametrize("volumes", [None, 0.5, 2])
+def test_a_few_places_of_every_frame_go_by_its_own_pattern(
+    volumes, which, threads, monkeypatch
+):
     """Frames undersampled regularly, each shifted against the last; and frames whose
     patterns are alike along other axes."""
     monkeypatch.setenv("MRLANG_PLACES", "2")
@@ -558,7 +567,12 @@ def test_a_few_places_of_every_frame_go_by_its_own_pattern(which, threads, monke
     before = torch.get_num_threads()
     try:
         torch.set_num_threads(threads)
-        assert _off(*_frames(patterns, (n, n, n))) < 1e-5
+        budget = None if volumes is None else int(8 * volumes * n**3)
+        memory = (
+            contextlib.nullcontext() if budget is None else mr.memory(budget=budget)
+        )
+        with memory:
+            assert _off(*_frames(patterns, (n, n, n), coils=5)) < 1e-5
     finally:
         torch.set_num_threads(before)
 
