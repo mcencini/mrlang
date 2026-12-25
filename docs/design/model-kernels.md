@@ -34,7 +34,12 @@ at a time: it would read those 480 MB for every image to save 230.
 Checked against the kernels by hand: the same numbers to 1.2e-7, for 1 to 6 maps, 1 to 7
 coils and four kinds of derivative.  Registers of a card's thread for one coil and three
 maps 34 to 40, by hand 40 to 56; for four coils 40 to 56, with six maps 48 to 63.  On a
-processor, 96^3, one thread, one image: 2.2 to 2.9 ms against 2.1 to 2.8, and with the
-decay made in the pass 2.9 to 3.1 against 3.2 to 3.5.  In 2-D, 256^2, 8 coils, four
-threads: four images together 0.51 to 0.69 ms against 0.56 to 0.90, one image 0.23 to
-0.29 against 0.20 to 0.33, mostly 10 to 25 % slower, which is small beside its transforms.  Times on a card are to come.
+processor, against those by hand (`tests/bench_between.py`, four threads, three maps):
+
+| | one image | four images | 16 images |
+| --- | --- | --- | --- |
+| 96^3, one coil | 0.86 to 1.17 of the time, mostly 1.02 | 0.49 to 0.77 | |
+| 256^2, 8 coils | 1.05 to 1.23 | 0.78 to 0.96 | 0.69 to 0.92 |
+
+One small image is up to 0.05 ms slower, which is little beside its transforms.  Times on
+a card are to come.
