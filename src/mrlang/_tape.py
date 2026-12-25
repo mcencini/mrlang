@@ -34,6 +34,7 @@ from torch.autograd.function import once_differentiable
 from . import _native, _stream
 from ._autograd import live, recorded
 from ._field import Strained
+from ._infimal import Pair, _Symbol
 from ._linop import Gradient, LinearOperator, bare
 from ._solvers import _penalised
 
@@ -154,16 +155,25 @@ class LinearSolve:
     it is solved: ``iters`` conjugate gradient steps, or fewer to ``tol``."""
 
     def __init__(self, G, iters: int = 10, tol: float = 1e-5, precond=None) -> None:
-        #: Those of the priors; of one with a field, G has what the image sees.
-        self.transforms = tuple(G)
+        self.given = tuple(G)
+        #: Those of the priors, of an infimal convolution both; G has what the
+        #: image sees: of one with a field, or of the two of a ``Pair``.
+        flat = [(g.first, g.second) if type(g) is Pair else (g,) for g in G]
+        self.transforms = tuple(g for some in flat for g in some)
+        #: By the number of the first of them.
+        self.pairs = {
+            sum(map(len, flat[:i])): g for i, g in enumerate(G) if type(g) is Pair
+        }
         self.G = tuple(g.gradient if type(g) is Strained else g for g in G)
         self.iters, self.tol, self.precond = iters, tol, precond
         self.terms = [g.N for g in self.G if g is not None]
         self.identities = sum(g is None for g in self.G)
+        some = [g for g in self.G if g is not None]
+        self.operators = [g.N if type(g) is Pair else g for g in some]
 
     def key(self) -> tuple:
         """The same for systems that are, as long as their operators live."""
-        parts = tuple(map(id, (*self.transforms, self.precond)))
+        parts = tuple(map(id, (*self.given, self.precond)))
         return parts, self.iters, self.tol
 
     def __repr__(self) -> str:
@@ -407,14 +417,18 @@ class Native:
     def _apply(self, op, v):
         if self._apart(op, v.shape):
             return op(self.materialize(v))
+        if type(op) is Gradient and op.scaled:  # in one pass, where it can
+            made = self._near(LIFT, op, op.oshape, [v], (True, False))
+            if made is not None:
+                return made
         at = self._in(v)
         out = self._new(getattr(op, "oshape", self.shapes[at]))
         self.nodes.append(Node(RUN, out, [(ONE, at)], what=op))
         return self._made(out)
 
-    def _near(self, kind, op: Strained, shape, given, part):
-        """An operation of a field; None where the passes do not know its axes."""
-        if _native.grid(op.ishape, op.axes) is None:
+    def _near(self, kind, op: Strained | Gradient, shape, given, part):
+        """A pass over neighbours; None where the passes do not know its axes."""
+        if _native.grid(op.ishape, op) is None:
             return None
         out = self._new(shape)
         source = [(ONE, self._in(v)) for v in given]
@@ -472,7 +486,7 @@ class Native:
         return self._made(z), self._made(u) if dual else None
 
     def solve(self, b, rho, linear: LinearSolve, start=None):
-        ops = self._normal, *(g for g in linear.G if g is not None)
+        ops = self._normal, *linear.operators
         if any(self._apart(op, b.shape) for op in ops):
             b = self.materialize(b)
             start = None if start is None else self.materialize(start)
@@ -485,7 +499,7 @@ class Native:
         return self._made(out)
 
     def resume(self, b, terms, rho, linear: LinearSolve, start, e):
-        ops = self._normal, *(g for g in linear.G if g is not None)
+        ops = self._normal, *linear.operators
         if any(self._apart(op, b.shape) for op in ops):
             terms = [(c, self.materialize(v)) for c, v in terms]
             start = self.materialize(start)
@@ -613,11 +627,11 @@ def _lasting(n: Node, normal) -> bool:
     or something small that the prior keeps."""
     if n.kind == SOLVE:
         return n.what.precond is None and all(
-            g is None or type(g) in (Gradient, Strained) for g in n.what.transforms
+            g is None or type(g) in (Gradient, Strained, Pair) for g in n.what.given
         )
     if n.kind != RUN or n.what is normal:
         return True
-    return type(getattr(n.what, "op", n.what)) is Gradient
+    return type(getattr(n.what, "op", n.what)) in (Gradient, _Symbol)
 
 
 # Functions of the module: one inside another that calls itself is a cycle, and
@@ -929,8 +943,8 @@ def transpose(plan: Plan, needs, given, spent=(), fresh=False):
         if v in moving and terms:
             to.setdefault(v, []).extend(terms)
 
-    # Results of ``Strained``, many images each, that are not formed: the operator
-    # and what goes in, the image or the field.  A sum of them is one such result.
+    # Results of ``Strained`` or ``Gradient``, many images each, that are not formed:
+    # the operator and what goes in, the image or the field.  A sum is one such result.
     lifts: dict[int, tuple] = {}
     joined: dict = {}
 
@@ -1262,9 +1276,10 @@ class Compiled:
                     o.second = ctypes.pointer(s.what.second)
                     o.split, o.ratio = s.what.split, s.what.ratio
             elif s.kind in (LIFT, DROP, SWEEP):
-                s.grid = _native.grid(s.what.ishape, s.what.axes)
+                s.grid = _native.grid(s.what.ishape, s.what)
                 o.grid, o.size = ctypes.pointer(s.grid), math.prod(s.what.ishape)
-                o.part = int(s.kind != LIFT and s.part)
+                first = s.kind == LIFT and type(s.what) is Gradient
+                o.part = int(first if s.kind == LIFT else s.part)
             if s.grad is not None:
                 where = ctypes.addressof(self.numbers) + 8 * at
                 o.result = ctypes.cast(where, ctypes.POINTER(ctypes.c_double))

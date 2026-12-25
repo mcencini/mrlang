@@ -367,6 +367,8 @@ class ADMMBlock(ProximalBlock):
         rho: float | torch.Tensor | None = None
         #: of total generalized variation, one a prior that has it
         fields: tuple[torch.Tensor, ...] = ()
+        #: of infimal convolutions with a field, their second image
+        second: tuple[torch.Tensor, ...] = ()
         k: int = 0
         plans: dict = _plans()
 
@@ -382,7 +384,14 @@ class ADMMBlock(ProximalBlock):
         cg_tol: float = 1e-5,
         precond=None,
     ) -> None:
-        super().__init__([priors] if hasattr(priors, "prox") else priors)
+        given = [priors] if hasattr(priors, "prox") else list(priors)
+        inside = [getattr(p, "convolved", (p,)) for p in given]
+        super().__init__([p for some in inside for p in some])
+        #: The infimal convolutions, and how many of ``priors`` each of these is.
+        self.given = [
+            (None if len(some) == 1 else p, len(some))
+            for p, some in zip(given, inside, strict=True)
+        ]
         self.rho, self.alpha = self.setting(rho), self.setting(alpha)
         if self.rho.dim() > 1 or not self.rho.numel() or bool((self.rho <= 0).any()):
             raise ValueError("rho is a positive value, or a sequence of them")
@@ -394,7 +403,12 @@ class ADMMBlock(ProximalBlock):
         return self.rho.numel() == 1 and super().stationary
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
-        G = tuple(p.transform(tuple(b.shape)) for p in self.priors)
+        given, own = [], iter(self.priors)
+        for convolved, count in self.given:
+            some = [next(own) for _ in range(count)]
+            one = some[0] if convolved is None else convolved
+            given.append(one.transform(tuple(b.shape)))
+        G = LinearSolve(given).transforms
         shapes = [tuple(b.shape if g is None else g.oshape) for g in G]
         one = [self._one(p, s) for p, s in zip(self.priors, shapes, strict=True)]
         w, z, u = (
@@ -409,20 +423,21 @@ class ADMMBlock(ProximalBlock):
             b.new_zeros((len(g.axes), *b.shape)) for g in G if type(g) is Strained
         )
         x = torch.zeros_like(b) if x0 is None else x0
-        precond = bind(self.precond, LinearSolve(G).G, b)
-        linear = LinearSolve(G, self.cg_iters, self.cg_tol, precond)
+        precond = bind(self.precond, LinearSolve(given).G, b)
+        linear = LinearSolve(given, self.cg_iters, self.cg_tol, precond)
+        second = tuple(torch.zeros_like(b) for g in linear.pairs.values() if _field(g))
         with torch.no_grad():
             e = b.detach()
             if x0 is not None:
                 rho = float(self.rho.reshape(-1)[0])
                 e = _tape.Plain(normal).left(e, x0.detach(), rho, linear)
-        return self.State(x, b, w, z, u, linear, e, after, fields=v)
+        return self.State(x, b, w, z, u, linear, e, after, fields=v, second=second)
 
     def recorded(self, state: State, tol: float) -> State:
         # A step of the gradient starts its solve from zero, and has to finish it.
         a = state.linear
         tol = min(a.tol, 0.1 * tol) if a.tol > 0 else 0.1 * tol  # 0: so many steps
-        linear = LinearSolve(a.transforms, max(a.iters, 200), tol, a.precond)
+        linear = LinearSolve(a.given, max(a.iters, 200), tol, a.precond)
         return dataclasses.replace(state, linear=linear)
 
     def _rho(self, k: int):
@@ -441,19 +456,19 @@ class ADMMBlock(ProximalBlock):
         return {"x": self._solve(t, s)[0]}
 
     def iterate(self, t, s: State) -> dict:
-        x, e, rho, duals, fields = self._solve(t, s)
+        x, e, rho, duals, fields, images = self._solve(t, s)
         alpha, moved = self.value(self.alpha), iter(fields)
         made = {"x": x, "e": e, "rho": rho}
         w, z, u, after, behind = [], [], [], [], []
         given = []  # to all the priors first: then nobody reads the old duals
-        for g, (old, dual) in zip(s.linear.transforms, duals, strict=True):
+        for g, (old, dual), at in zip(s.linear.transforms, duals, images, strict=True):
             if type(g) is Strained:
                 # The field again, now behind the image and the other way.
-                v = self._move(t, g, x, next(moved), (old, dual), True)
+                v = self._move(t, g, at, next(moved), (old, dual), True)
                 behind.append(v)
-                image = t.lift(g, x, v)
+                image = t.lift(g, at, v)
             else:
-                image = x if g is None else t.apply(g, x)
+                image = at if g is None else t.apply(g, at)
             if isinstance(alpha, float):
                 rest = _gathered((1.0 - alpha, old), *dual)
             else:  # the gradient of alpha is one array then, image - z
@@ -473,6 +488,9 @@ class ADMMBlock(ProximalBlock):
                     to.append(v)
             del new
         made |= {"w": tuple(w), "z": tuple(z), "u": tuple(u), "after": tuple(after)}
+        if s.second:
+            pairs = s.linear.pairs.items()
+            made["second"] = tuple(images[j + 1] for j, g in pairs if _field(g))
         return made | {"fields": tuple(behind)} if behind else made
 
     def _duals(self, t, s: State, scale) -> list:
@@ -492,7 +510,8 @@ class ADMMBlock(ProximalBlock):
 
     def _solve(self, t, s: State):
         """The image, what is left of its equation, ``rho``, the duals as
-        ``_duals`` has them, and the fields."""
+        ``_duals`` has them, the fields, and what the transform of each prior
+        applies to: the image, or a part of it (see ``_infimal.Pair``)."""
         G, rho = s.linear.transforms, self._rho(s.k)
         # The duals carry 1 / rho of the step before: one of several here, or that
         # of another block.
@@ -503,13 +522,27 @@ class ADMMBlock(ProximalBlock):
                 for g in s.linear.G:
                     e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
         rhs, fields, duals = [], [], self._duals(t, s, scale)
-        for g, (z, dual) in zip(G, duals, strict=True):
+        pairs, second, before = s.linear.pairs, iter(s.second), {}
+        for j, g in pairs.items():
+            if _field(g):
+                z = next(second)
+                before |= {j: t.sum((1.0, s.x), (-1.0, z)), j + 1: z}
+        inside, pulled = {*pairs, *(j + 1 for j in pairs)}, {}
+        for j, (g, (z, dual)) in enumerate(zip(G, duals, strict=True)):
             if type(g) is Strained:
-                v = self._move(t, g, s.x, s.fields[len(fields)], (z, dual), False)
+                at = before.get(j, s.x)
+                v = self._move(t, g, at, s.fields[len(fields)], (z, dual), False)
                 fields.append(v)
                 rest = t.sum(*_below(z, dual), (-1.0, t.lift(g, None, v)))
-                rhs.append((rho, t.drop(g, rest)))
-            elif g is None:
+                pull = t.drop(g, rest)
+            elif g is not None or j in inside:
+                pull = t.sum(*_below(z, dual))
+                pull = pull if g is None else t.apply(g.H, pull)
+            if j in inside:
+                pulled[j] = pull
+            elif g is not None:
+                rhs.append((rho, pull))
+            else:
                 # By numbers times one scalar, whose gradient is one array then.
                 if isinstance(scale, float):
                     rhs += [((c, rho), v) for c, v in _below(z, dual)]
@@ -518,19 +551,32 @@ class ADMMBlock(ProximalBlock):
                     for c, v in dual:
                         factor = c[0] if isinstance(c, tuple) else 1.0
                         rhs.append(((-factor, s.rho), v))
-            else:
-                rhs.append((rho, t.apply(g.H, t.sum(*_below(z, dual)))))
+        for j, pair in pairs.items():
+            first = pulled.pop(j)
+            pulled[j] = t.sum((1.0, pulled.pop(j + 1)), (-1.0, first))
+            rhs += [(rho, first), (rho, t.apply(pair.share, pulled[j]))]
         if e is None:
             x = t.solve(t.sum((1.0, s.b), *rhs), rho, s.linear, s.x)
         else:
             x, e = t.resume(s.b, rhs, rho, s.linear, s.x, e)
-        return x, e, rho, duals, fields
+        images = [x] * len(G)
+        for j, pair in pairs.items():  # the second image, from its own equation
+            g = pair.first
+            g = g.gradient if type(g) is Strained else g
+            own = x if g is None else t.apply(g.H, t.apply(g, x))
+            z = t.apply(pair.rest, t.sum((1.0, pulled[j]), (1.0, own)))
+            images[j], images[j + 1] = t.sum((1.0, x), (-1.0, z)), z
+        return x, e, rho, duals, fields, images
 
     @staticmethod
     def _move(t, g: Strained, x, v, split, back: bool):
         """``Strained.move``: a field nearer to its best place for an image."""
         rest = t.sum(*_below(*split), (-1.0, t.lift(g, x, v)))
         return t.sum((1.0, v), (1.0, t.sweep(g, t.drop(g, rest, True), back)))
+
+
+def _field(pair) -> bool:
+    return Strained in (type(pair.first), type(pair.second))
 
 
 def _fixed(*values) -> bool:

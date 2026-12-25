@@ -9,6 +9,10 @@ namespace mrlang::mri {
 /// adjoint, coil maps against theirs, numbers.  True of any product.
 void populateProductRules(mlir::RewritePatternSet &patterns);
 
+/// Sums inside sums, equal terms, numbers and zeros.  The products that are the
+/// terms stay as they are.
+void populateSumRules(mlir::RewritePatternSet &patterns);
+
 /// What a normal operator may become beside: a mask and a basis along the
 /// frames as one matrix a sample.  For `A^H A` only, as it trades the frames
 /// for weights that have to be made.

@@ -8,7 +8,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _nufft
-from mrlang._algebra import _plain, _Scale
+from mrlang._algebra import Zero, _plain, _Scale
 from mrlang._linop import (
     FFT,
     Coils,
@@ -271,3 +271,38 @@ def test_only_terms_that_are_alike_lie_side_by_side():
     assert d.weights.shape == (2, *n)
     assert factors_beside([[F.H, a, F], [G.H, b, G]], 2) is None
     assert factors_beside([[F.H, a, F], [b, F]], 2) is None
+
+
+def test_equal_products_are_one_term_of_a_sum():
+    F = mr.FFT((6, 5), (0, 1))
+    D = mr.Diagonal(torch.randn(6, 5, dtype=torch.complex64))
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    both = F @ D + 2 * (mr.FFT((6, 5), (0, 1)) @ D)  # put together twice
+    assert len(both._factors()) == 3
+    assert torch.allclose(both(x), 3 * F(D(x)), atol=1e-5)
+    assert isinstance(both - 3 * (F @ D), Zero)
+
+
+def test_a_sum_of_a_number_and_operators_has_one_identity():
+    D = mr.Diagonal(torch.randn(6, 5))
+    I = mr.Identity((6, 5))  # noqa: E741
+    A = 0.5 * I + (D + 1j * I) - D
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    assert torch.allclose(A(x), (0.5 + 1j) * x)
+    assert len(A._factors()) == 1
+
+
+def test_the_number_of_a_stack_goes_to_its_blocks():
+    D, E = (mr.Diagonal(torch.randn(6, 5)) for _ in range(2))
+    S = mr.stack([D, 2 * E])
+    assert len((2 * S).terms) == 2
+    assert isinstance(0 * S, Zero) and (0 * S).oshape == S.oshape
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    assert torch.allclose((3 * S - S)(x), 2 * S(x), atol=1e-5)
+    assert (3 * S - S).iaxis is None and len((3 * S - S).terms) == 2
+
+
+def test_zero_in_a_product_is_zero():
+    Z = Zero((4,), (6, 5))
+    made = Z @ mr.FFT((6, 5), (0, 1))
+    assert isinstance(made, Zero) and made.oshape == (4,)

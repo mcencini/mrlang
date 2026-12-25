@@ -46,6 +46,12 @@ class Pass:
     apart: bool = False  # its lines do not lie along the innermost axis at all
     points: float = 0.0  # products between the transforms: maps, function, matrix
     each: float = math.inf  # bytes of one image or volume of them
+    folds: float = 0.0  # points a fold's kernel takes the time of at the least
+
+
+#: Voxels below which the one pass of a fold does not fill a card: at 5 x 136 x
+#: 156 it is 39 blocks for the 84 processors of an A40 (src/tests/bench_epi.py).
+FOLD_FILLS = 6e5
 
 
 def _log2(n: int) -> float:
@@ -225,9 +231,13 @@ SLABS = 4
 
 
 def _folded(op) -> list[Pass] | None:
-    """The one pass of the normal operator of a regular pattern
-    (runtime/cuda/lines/fold.cuh): the image read and written once, the maps
-    read once, and there and back a short transform for every coil; or None."""
+    """The normal operator of a regular pattern (runtime/cuda/lines/fold.cuh);
+    or None.  Where the axes fold one after the other it is one pass: the image
+    read and written once, the maps read once, and there and back a short
+    transform for every coil.  Where all places fall at once and a transform is
+    left, there are three for every few coils: the image and their maps read and
+    the sums written, the sums transformed there and back, and the image added
+    to."""
     factors = [_inner(f)[0] for f in op._factors()]
     folds = [f for f in factors if type(f).__name__ == "Fold"]
     if len(folds) < 2 or type(factors[0]).__name__ not in ("Coils", "Multiply"):
@@ -237,8 +247,18 @@ def _folded(op) -> list[Pass] | None:
     # After the first fold the data is as short as it gets before a transform.
     ffts = [f for f in factors if type(f).__name__ == "FFT"]
     work = sum(math.prod(f.oshape) * _steps(f.oshape[a]) for f in ffts for a in f.axes)
-    moved = 2 * COMPLEX * image + maps
-    return [Pass(moved, work, moved, 1, False, points=2.0 * held, each=moved)]
+    points = 2.0 * held
+    if len(folds) > 2 or not ffts:
+        if len(folds) > 2:  # the phases of the second fold, on the short lines
+            points += 2.0 * math.prod(ffts[0].oshape)
+        moved = 2 * COMPLEX * image + maps
+        least = points * max(1.0, FOLD_FILLS / image)
+        return [Pass(moved, work, moved, 1, False, points=points, folds=least)]
+    places, coils = folds[0].many, held // image
+    some = min(coils, places // 2 if places >= 4 else 1)  # at_a_time in fold.cuh
+    times, sums = -(-coils // some), COMPLEX * held // places
+    moved = 3 * COMPLEX * image * times + 2 * maps + 4 * sums
+    return [Pass(moved, work, moved, 3 * times, False, points=points, folds=points)]
 
 
 def lines(op) -> list[Pass]:

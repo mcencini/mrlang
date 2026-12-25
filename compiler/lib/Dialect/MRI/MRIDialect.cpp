@@ -406,6 +406,13 @@ struct AdjointOfCompose : OpRewritePattern<AdjointOp> {
 };
 } // namespace
 
+LogicalResult SumOp::verify() {
+  if (getTerms().empty() || getRe().size() != getTerms().size() ||
+      getIm().size() != getTerms().size())
+    return emitOpError("has a number for each of its terms");
+  return success();
+}
+
 void ComposeOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
   results.add<FlattenCompose>(context);

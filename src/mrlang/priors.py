@@ -30,6 +30,7 @@ from . import _stream
 from ._autograd import LINEAR, plain, recorded
 from ._denoiser import Denoiser
 from ._field import Strained
+from ._infimal import Pair
 from ._linop import Gradient, LinearOperator
 from ._priors import (
     _low_rank_table,
@@ -61,6 +62,15 @@ __all__ = [
 
 def _axes(axes: int | Sequence[int] | None) -> tuple[int, ...]:
     return () if axes is None else (axes,) if isinstance(axes, int) else tuple(axes)
+
+
+def _scales(scales, axes) -> tuple[float, ...] | None:
+    if scales is None:
+        return None
+    scales = tuple(float(s) for s in scales)
+    if len(scales) != len(axes) or min(scales, default=1.0) <= 0:
+        raise ValueError(f"scales: a positive number for each of the axes {axes}")
+    return scales
 
 
 def _weight(w: float | torch.Tensor) -> float | torch.Tensor:
@@ -258,6 +268,9 @@ class TotalVariation(Prior):
 
     Differences along ``joint_axes`` of the image (contrasts, say) are shrunk
     together.  ``isotropic=False`` shrinks each direction on its own.
+
+    ``scales`` multiplies the differences along each of ``axes``, as BART's
+    ``--tvscales``: a large one for time makes changes in time dear.
     """
 
     _named = ("axes", "joint_axes")
@@ -269,8 +282,10 @@ class TotalVariation(Prior):
         joint_axes: int | Sequence[int] = (),
         *,
         isotropic: bool = True,
+        scales: Sequence[float] | None = None,
     ) -> None:
         self.axes = _axes(axes)
+        self.scales = _scales(scales, self.axes)
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
         self.isotropic = bool(isotropic)
@@ -279,7 +294,7 @@ class TotalVariation(Prior):
         # Kept, with its plans, for the next solve.
         made = self.__dict__.get("_gradient")
         if made is None or made.ishape != tuple(shape):
-            made = self._gradient = Gradient(shape, self.axes)
+            made = self._gradient = Gradient(shape, self.axes, self.scales)
         return made
 
     def _joint(self, ndim: int) -> tuple[int, ...]:
@@ -304,7 +319,9 @@ class TotalGeneralizedVariation(Prior):
     differences of ``v``, and ``alpha`` is ``(a1, a0)``.
 
     For ``admm``, which solves for the field beside the image, holding it
-    once.  Entries along ``joint_axes`` are shrunk together.
+    once.  Entries along ``joint_axes`` are shrunk together.  ``scales``
+    multiplies the differences along each of ``axes``, those of the image and those
+    of the field, as BART's ``--tvscales``.
 
     Knoll et al., Magn Reson Med 2010; 65:480-491.
     """
@@ -318,8 +335,10 @@ class TotalGeneralizedVariation(Prior):
         joint_axes: int | Sequence[int] = (),
         *,
         alpha: tuple[float, float] = (1.0, 3.0**0.5),
+        scales: Sequence[float] | None = None,
     ) -> None:
         self.axes = _axes(axes)
+        self.scales = _scales(scales, self.axes)
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
         self.alpha = tuple(float(a) for a in alpha)
@@ -329,7 +348,7 @@ class TotalGeneralizedVariation(Prior):
     def transform(self, shape):
         made = self.__dict__.get("_gradient")
         if made is None or made.ishape != tuple(shape):
-            made = self._gradient = Strained(shape, self.axes)
+            made = self._gradient = Strained(shape, self.axes, self.scales)
         return made
 
     def _parts(self, shape: Sequence[int]) -> Parts:
@@ -348,6 +367,54 @@ class TotalGeneralizedVariation(Prior):
         G = self.transform(x.shape)
         w = G.add(field, G(x))
         return self._parts(w.shape)(w)
+
+
+class InfimalConvolution(Prior):
+    """``min_z first(x - z) + second(z)``: the image is taken for a sum of two, each
+    with a prior of its own.
+
+    With ``TotalVariation`` or ``TotalGeneralizedVariation`` over time and space for
+    both, and other ``scales``, a dynamic series is split into a part that hardly
+    changes in time, with fine detail, and one that is smooth in space and free to
+    move: BART's ``ictv_reg`` and ``ictgv_reg`` (src/iter/tgv.c), its ``--tvscales``
+    and ``--tvscales2``, with the weights of the two priors for its ``gamma``::
+
+        P = mr.priors
+        prior = P.InfimalConvolution(
+            P.TotalVariation((0, 2, 3), 0.01, scales=(5, 1, 1)),
+            P.TotalVariation((0, 2, 3), 0.02, scales=(0.5, 1, 1)),
+        )
+        image = mr.admm(A.N, A.H(y), prior)
+
+    With the same scales in both it is the prior of smaller weight alone.  Either
+    may also be a prior without a transform, such as ``L1`` or ``LocallyLowRank``.
+
+    For ``admm`` and ``ADMMBlock``, where the second image is no unknown of the
+    linear solves: it follows from the first by a Fourier transform, and they have
+    one there and one back a step for it.
+
+    Holler and Kunisch, SIAM J Imaging Sci 2014; 7:2258-2300.  Schloegl et al., Magn
+    Reson Med 2017; 78:142-155.
+    """
+
+    def __init__(self, first: Prior, second: Prior) -> None:
+        self.convolved = first, second
+
+    def transform(self, shape):
+        G = [p.transform(shape) for p in self.convolved]
+        made = self.__dict__.get("_pair")
+        new = made is None or made.N.ishape != tuple(shape)
+        if new or any(a is not b for a, b in zip(made.parts, G, strict=True)):
+            made = self._pair = Pair(shape, *G)
+        return made
+
+    def prox(self, v, step):
+        raise TypeError("an infimal convolution has no proximal step: use mr.admm")
+
+    def __call__(self, x, second):
+        """The value for one second image, which is at least that of the prior."""
+        a, b = self.convolved
+        return a(x - second) + b(second)
 
 
 class LocallyLowRank(Prior):

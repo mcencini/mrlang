@@ -16,15 +16,17 @@ class Strained:
     differentiated axis, with ``E`` the symmetrized differences, half of
     ``d_k v_l + d_l v_k`` at ``(k, l)``.  Of its two equal halves one is kept,
     times root 2: the norm of ``D + D (D + 1) / 2`` images is that of BART's.
+    ``scales`` multiplies ``d_k`` in both, as BART's ``--tvscales``.
 
     A solver sees the map from ``x`` alone, ``(grad x, 0)``.  ``move`` brings
     the field nearer to its best place for an image, as the C++ loop does
     (runtime/common/differences.h).
     """
 
-    def __init__(self, shape: Sequence[int], axes: Sequence[int]) -> None:
-        self.gradient = Gradient(shape, axes)
+    def __init__(self, shape: Sequence[int], axes: Sequence[int], scales=None) -> None:
+        self.gradient = Gradient(shape, axes, scales)
         self.axes, self.ishape = self.gradient.axes, self.gradient.ishape
+        self.scales = self.gradient.scales
         D = len(self.axes)
         self.pairs = [(k, k) for k in range(D)]
         self.pairs += [(k, m) for k in range(D) for m in range(k + 1, D)]
@@ -43,10 +45,10 @@ class Strained:
         return self.H(self(x))
 
     def _ahead(self, x: torch.Tensor, k: int) -> torch.Tensor:
-        return torch.roll(x, -1, self.axes[k]) - x
+        return self.scales[k] * (torch.roll(x, -1, self.axes[k]) - x)
 
     def _behind(self, x: torch.Tensor, k: int) -> torch.Tensor:
-        return torch.roll(x, 1, self.axes[k]) - x
+        return self.scales[k] * (torch.roll(x, 1, self.axes[k]) - x)
 
     def add(self, v: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """``out + (v, E v)``, in place."""
@@ -86,7 +88,9 @@ class Strained:
             s = r[m]
             for k, q in p.items():
                 s = s - 0.5 * self._behind(self._ahead(q, m), k)
-            p[m] = s / (2 * D + 3)
+            # By the largest eigenvalue that its own part of the system can have.
+            squares = [a * a for a in self.scales]
+            p[m] = s / (1 + 2 * squares[m] + 2 * sum(squares))
         return torch.stack([p[m] for m in range(D)])
 
     def move(self, v: torch.Tensor, x, target, back: bool) -> None:

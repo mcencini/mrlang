@@ -291,6 +291,28 @@ def MRI_ScaleOp : MRI_Op<"scale", [Pure]> {
   let assemblyFormat = "$re `,` $im attr-dict `as` type($result)";
 }
 
+def MRI_ZeroOp : MRI_Op<"zero", [Pure]> {
+  let summary = "The operator whose output is zero.";
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "attr-dict `as` type($result)";
+}
+
+def MRI_SumOp : MRI_Op<"sum", [Pure]> {
+  let summary = "Operators times numbers, added up.";
+  let description = [{
+    `y = sum_i (re_i + i im_i) term_i x`.  With `apart` the terms are blocks,
+    each between its own parts of the input and the output: they have numbers
+    as well, but are not added to each other.
+  }];
+  let arguments = (ins Variadic<MRI_LinopType>:$terms, DenseF64ArrayAttr:$re,
+                       DenseF64ArrayAttr:$im, UnitAttr:$apart);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $terms `times` $re $im attr-dict `:` type($terms) `as` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 def MRI_OpaqueOp : MRI_Op<"opaque", [Pure]> {
   let summary = "A linear operator this dialect does not know.";
   let description = [{

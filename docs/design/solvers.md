@@ -558,6 +558,40 @@ On CUDA, scalars stay on the card as partial sums. A read makes the card wait
 (about 0.07 ms on an RTX 4060), and happens only for a stopping test or for ADMM's
 residuals, all of them in one read.
 
+### A scale for each direction, and infimal convolution
+
+`scales=` of `TotalVariation` and `TotalGeneralizedVariation` multiplies the
+differences along each axis, those of the field too: BART's `--tvscales`
+(`src/iter/tgv.c`). The passes of `runtime/common/differences.h` take one number an
+axis in `Grid`; without scales they are as fast as before for total variation and at
+most 8 % slower for its generalization, normal operator not counted.
+
+`priors.InfimalConvolution(p1, p2)` is `min_z p1(x - z) + p2(z)`: BART's `ictv_reg`
+and `ictgv_reg` with `--tvscales2` for the second. BART's conjugate gradients look for
+`x` and `z` together. Here `z` leaves the system first (`src/mrlang/_infimal.py`): the
+differences are periodic, so a Fourier transform makes `a = G1^H G1` and `b = G2^H G2`
+numbers, `z` follows from its own equation, and the image keeps
+
+    (N + rho a b / (a + b)) x = b' ,   z = (a x + G2^H c2 - G1^H c1) / (a + b)
+
+which costs a transform there and back a linear step. The spectra are made from one
+table an axis as they are applied and never held. The other way, `z` and `x` in turn
+as for the field of TGV, needs no transform inside the solve but three times the
+iterations (a 2-D series of 16 x 48^2: 1e-3 after 30 against 100).
+
+It runs as the steps of `ADMMBlock`, also in `mr.admm`, whose gradient then is that of
+their fixed point. The solution is that of BART's own `pics` with both options, to
+3e-6 for either kind (`test_against_bartorch.py`). 24 frames of 192^2 with 8 coils and
+a quarter of the lines on four CPU cores, `bench/infimal.py`; the distance is to the
+converged image, a step is one of conjugate gradients, and the memory beside the data:
+
+| | mrlang | BART |
+|---|---|---|
+| total variation | 3.0 s, 50 MiB, 0.93 % | 6.9 s, 291 MiB, 2.4 % |
+| total generalized variation | 4.3 s, 111 MiB, 0.95 % | 28.2 s, 623 MiB, 2.5 % |
+| infimal convolution, total variation | 3.1 s, 200 MiB, 0.26 % | 26.4 s, 393 MiB, 1.3 % |
+| infimal convolution, generalized | 4.5 s, 457 MiB, 0.72 % | 64.1 s, 987 MiB, 3.0 % |
+
 ## Gauss-Newton
 
 `gauss_newton` and `irgnm` are one loop in `runtime/solvers.h`. With damping it refuses
