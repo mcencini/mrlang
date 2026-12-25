@@ -186,9 +186,11 @@ def descriptor(x):
 
 
 WAYS = {
-    "tiles": ("tiles=1", 1),
-    "together": ("together=0", 2),
-    "apart": ("", 2),
+    "tiles": "tiles=1",
+    "deep": "tiles=1 deep=8",
+    "broad": "tiles=1 broad=32",
+    "deep and broad": "tiles=1 deep=8 broad=32",
+    "strips": "tiles=0",
 }
 
 
@@ -212,12 +214,12 @@ def test_every_way_gives_the_product(way, weights, adjoint, tmp_path):
         A, given = M @ Diagonal(over, (lead, lines, terms)), [W, over]
         x = torch.randn(lead, lines, terms, dtype=torch.complex64, generator=g)
         want = (x * over) @ W.T.to(torch.complex64)
-    how, count = WAYS[way]
-    lib, name = compiled(A, how, tmp_path)
+    lib, name = compiled(A, WAYS[way], tmp_path)
     y = torch.full_like(want, float("nan"))
     call = getattr(lib, name)
     call.restype = None
     call(*(v for t in (x, *given, y) for v in descriptor(t)))
     assert float((y - want).abs().max()) < 1e-4
     launches = (ctypes.c_int * 8).in_dll(lib, "launches")
-    assert sum(launches) == (count if way != "apart" else 1 + (not adjoint))
+    # Strips have the matrix turned first, where it does not lie that way.
+    assert sum(launches) == (2 if way == "strips" and not adjoint else 1)

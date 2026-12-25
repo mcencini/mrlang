@@ -724,7 +724,7 @@ struct CardMatrix {
   bool adjoint, complexWeights, varies;
   Value w, out, sums, terms;
   int64_t kept, sharing, along; // see the pass's options
-  bool together;                // a thread's entries lie side by side, packed first
+  int64_t deep, broad;          // the same for `tiled`
 
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(n); }
 
@@ -790,56 +790,12 @@ struct CardMatrix {
     return table;
   }
 
-  /// The matrix with the entries of a thread's sums together, term after term: one
-  /// read and one address for all of them.  Beyond the last sum it repeats it.
-  Value packed(int64_t rows) {
-    auto type = cast<MemRefType>(w.getType());
-    Type real = complexWeights ? cast<ComplexType>(type.getElementType()).getElementType()
-                               : type.getElementType();
-    const int64_t parts = complexWeights ? 2 : 1;
-    auto wide = VectorType::get({rows * parts}, real);
-    Value groups = tiles(b, sums, rows);
-    Value table = b.create<memref::AllocOp>(
-        MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, wide),
-        ValueRange{terms, groups});
-    b.create<scf::ParallelOp>(
-        ValueRange{index(0), index(0)}, ValueRange{terms, groups},
-        ValueRange{index(1), index(1)},
-        [&](OpBuilder &in, Location l, ValueRange at) {
-          OpBuilder::InsertionGuard guard(b);
-          b.setInsertionPoint(in.getInsertionBlock(), in.getInsertionPoint());
-          Value first = at[1];
-          Value all = b.create<arith::ConstantOp>(b.getZeroAttr(wide));
-          Value end = b.create<arith::SubIOp>(sums, index(1));
-          if (rows > 1)
-            first = b.create<arith::MulIOp>(first, index(rows));
-          auto put = [&](Value v, int64_t i) {
-            all = b.create<vector::InsertOp>(v, all, i);
-          };
-          for (int64_t i = 0; i < rows; ++i) {
-            Value k = first;
-            if (i > 0)
-              k = b.create<arith::MinUIOp>(b.create<arith::AddIOp>(k, index(i)), end);
-            Value v = b.create<memref::LoadOp>(
-                w, adjoint ? ValueRange{at[0], k} : ValueRange{k, at[0]});
-            if (!complexWeights) {
-              put(v, i);
-              continue;
-            }
-            put(b.create<complex::ReOp>(v), 2 * i);
-            put(b.create<complex::ImOp>(v), 2 * i + 1);
-          }
-          b.create<memref::StoreOp>(all, table, at);
-        });
-    return table;
-  }
-
   void run() {
     const bool last = axis == rank - 1;
     // Along the axis itself neighbouring threads have neighbouring k, so many each;
     // elsewhere they have neighbouring places behind it, and a thread several k.
     const int64_t rows = last ? along : kept;
-    Value table = !last ? w : together ? packed(rows) : adjoint ? w : turned();
+    Value table = last && !adjoint ? turned() : w;
     const int64_t front = axis == 0 ? 1 : last ? kept : varies ? sharing : 1;
     SmallVector<Value> to;
     for (int64_t d = 0; d < rank; ++d)
@@ -887,7 +843,7 @@ struct CardMatrix {
           OpBuilder::InsertionGuard guard(b);
           b.setInsertionPoint(in.getInsertionBlock(), in.getInsertionPoint());
           SmallVector<Value> at(rank);
-          Value place = index(0), group;
+          Value place = index(0);
           for (auto [i, d] : llvm::enumerate(loops)) {
             if (d == CHUNK)
               place = b.create<arith::AddIOp>(
@@ -898,11 +854,9 @@ struct CardMatrix {
               at[d] = size(d) == 1
                           ? n[i]
                           : b.create<arith::MulIOp>(n[i], index(size(d)));
-            if (d == axis && together)
-              group = n[i];
           }
           if (last)
-            return tile(at, to, rows, front, table, group);
+            return tile(at, to, rows, front, table);
           auto only = b.create<scf::IfOp>(
               b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, place, places),
               false);
@@ -912,24 +866,25 @@ struct CardMatrix {
             place = b.create<arith::DivUIOp>(place, to[d]);
           }
           at[behind] = place;
-          tile(at, to, rows, front, table, Value());
+          tile(at, to, rows, front, table);
         });
     if (table != w)
       b.create<memref::DeallocOp>(table);
   }
 
-  /// Along the last axis, for a matrix larger than a processor's own cache: a block of 16
-  /// x 16 threads makes 64 sums of 64 lines, `rows` of `kept` a thread.  It copies the
+  /// Along the last axis, for a matrix larger than a processor's own cache: a block of 256
+  /// threads, `down` by `across`, makes 64 sums of 64 lines, `rows` of `kept` a thread.  It copies the
   /// data and the entries of some terms into shared memory, all with the factors, and
   /// multiplies there, as Goto's matrix product does with a processor's caches.  Read as
   /// they are needed, each term has the threads wait for the card's memory once; here
   /// they wait once for 32 terms.
   void tiled() {
-    const int64_t rows = along, side = 16, parts = complexWeights ? 2 : 1;
-    const int64_t some = 32 / parts, lines = kept * side;
+    const int64_t rows = deep, across = broad, down = BLOCK / across;
+    const int64_t parts = complexWeights ? 2 : 1;
+    const int64_t some = 32, lines = kept * across;
     // Neighbouring terms lie a pair, and an entry, further than a power of two, so that
     // the 32 threads that write a line's terms at once meet different banks.
-    const int64_t next = lines + 1, nextEntry = side + 1;
+    const int64_t next = lines + 1, nextEntry = down + 1;
     Type real = cast<ComplexType>(cast<MemRefType>(out.getType()).getElementType())
                     .getElementType();
     auto pair = VectorType::get({2}, real), wide = VectorType::get({rows * parts}, real);
@@ -953,15 +908,14 @@ struct CardMatrix {
     Value lineBlocks = tiles(b, to[axis - 1], lines), blocks = lineBlocks;
     for (int64_t d = 0; d < axis - 1; ++d)
       blocks = b.create<arith::MulIOp>(blocks, to[d]);
-    Value full = index(side);
     auto launch = b.create<gpu::LaunchOp>(
-        blocks, tiles(b, sums, side * rows), one, full, full, one, Value(), Type(),
+        blocks, tiles(b, sums, down * rows), one, index(across), index(down), one, Value(), Type(),
         ValueRange(), TypeRange{shared(some * next, pair), shared(some * nextEntry, wide)});
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPointToStart(&launch.getBody().front());
     Value data = launch.getWorkgroupAttributions()[0];
     Value entries = launch.getWorkgroupAttributions()[1];
-    Value across = launch.getThreadIds().x, down = launch.getThreadIds().y;
+    Value ofLines = launch.getThreadIds().x, ofSums = launch.getThreadIds().y;
     Value place = launch.getBlockIds().x;
     SmallVector<Value> at(rank);
     Value firstLine = mul(rem(place, lineBlocks), lines);
@@ -971,20 +925,20 @@ struct CardMatrix {
       if (d)
         place = div(place, to[d]);
     }
-    Value firstSum = mul(launch.getBlockIds().y, side * rows);
-    Value thread = add(mul(down, side), across);
+    Value firstSum = mul(launch.getBlockIds().y, down * rows);
+    Value thread = add(mul(ofSums, across), ofLines);
     Value nothing = b.create<arith::ConstantOp>(b.getFloatAttr(real, 0.0));
 
     auto each = [&](int64_t n, function_ref<void(Value)> body) {
       // Written out, the reads of all steps would be under way together, and take twice
       // the registers of the sums: the count comes from the launch, not as a constant.
       Value steps = b.create<gpu::BlockDimOp>(gpu::Dimension::x);
-      if (n < side)
-        steps = b.create<arith::ShRUIOp>(steps, index(llvm::Log2_64(side / n)));
+      if (n < across)
+        steps = b.create<arith::ShRUIOp>(steps, index(llvm::Log2_64(across / n)));
       auto loop = b.create<scf::ForOp>(zero, steps, one);
       OpBuilder::InsertionGuard guard(b);
       b.setInsertionPointToStart(loop.getBody());
-      body(add(mul(loop.getInductionVar(), side * side), thread));
+      body(add(mul(loop.getInductionVar(), BLOCK), thread));
     };
     // `made` where `inside`, zeros elsewhere.
     auto orZero = [&](Value inside, VectorType type, function_ref<Value()> made) -> Value {
@@ -1006,7 +960,7 @@ struct CardMatrix {
       b.setInsertionPointToStart(sum.getBody());
       Value first = sum.getInductionVar();
       // The data, 32 terms of a line at once.
-      each(some * lines / (side * side), [&](Value n) {
+      each(some * lines / BLOCK, [&](Value n) {
         Value t = rem(n, index(some)), l = div(n, index(some));
         Value line = add(firstLine, l), j = add(first, t);
         Value v = orZero(both(below(line, to[axis - 1]), below(j, terms)), pair, [&] {
@@ -1018,13 +972,13 @@ struct CardMatrix {
           two = b.create<vector::InsertOp>(p.re, two, 0);
           return b.create<vector::InsertOp>(p.im, two, 1).getResult();
         });
-        // The lines of a thread are neighbours, and those of 16 threads side by side.
-        Value lies = add(mul(rem(l, index(kept)), side), div(l, index(kept)));
+        // The lines of a thread are neighbours, and those of neighbouring threads side by side.
+        Value lies = add(mul(rem(l, index(kept)), across), div(l, index(kept)));
         b.create<memref::StoreOp>(v, data, ValueRange{add(mul(t, next), lies)});
       });
       // The entries, along the matrix's own rows.
-      each(some / side, [&](Value n) {
-        Value by = index(adjoint ? side : some), a = rem(n, by), c = div(n, by);
+      each(some * down / BLOCK, [&](Value n) {
+        Value by = index(adjoint ? down : some), a = rem(n, by), c = div(n, by);
         Value t = adjoint ? c : a, g = adjoint ? a : c;
         Value j = add(first, t), k = add(firstSum, mul(g, rows));
         Value v = orZero(both(below(k, sums), below(j, terms)), wide, [&] {
@@ -1055,10 +1009,10 @@ struct CardMatrix {
           return b.create<vector::ExtractOp>(v, i);
         };
         Value all = b.create<memref::LoadOp>(entries,
-                                             ValueRange{add(mul(t, nextEntry), down)});
+                                             ValueRange{add(mul(t, nextEntry), ofSums)});
         SmallVector<Value> made;
         for (int64_t o = 0; o < kept; ++o) {
-          Value lies = add(mul(t, next), add(index(o * side), across));
+          Value lies = add(mul(t, next), add(index(o * across), ofLines));
           Value two = b.create<memref::LoadOp>(data, ValueRange{lies});
           Pair v{part(two, 0), part(two, 1)};
           for (int64_t k = 0; k < rows; ++k) {
@@ -1076,7 +1030,7 @@ struct CardMatrix {
       b.create<scf::YieldOp>(inner.getResults());
     }
     Type elem = cast<MemRefType>(out.getType()).getElementType();
-    Value line = add(firstLine, mul(across, kept)), k = add(firstSum, mul(down, rows));
+    Value line = add(firstLine, mul(ofLines, kept)), k = add(firstSum, mul(ofSums, rows));
     for (int64_t o = 0; o < kept; ++o)
       for (int64_t i = 0; i < rows; ++i) {
         SmallVector<Value> place(at);
@@ -1093,9 +1047,9 @@ struct CardMatrix {
   }
 
   /// The sums of one thread.  Beyond the end it repeats the last ones, which are
-  /// not written.  `group`: where the thread's entries lie in the packed matrix.
+  /// not written.
   void tile(SmallVector<Value> at, ArrayRef<Value> to, int64_t rows,
-            int64_t front, Value table, Value group) {
+            int64_t front, Value table) {
     auto along = [&](int64_t d, int64_t n) {
       SmallVector<Value> places{at[d]}, inside{Value()};
       Value end = b.create<arith::SubIOp>(to[d], index(1));
@@ -1107,9 +1061,7 @@ struct CardMatrix {
       }
       return std::make_pair(places, inside);
     };
-    SmallVector<Value> ks(rows), goodk(rows);
-    if (!group)
-      std::tie(ks, goodk) = along(axis, rows);
+    auto [ks, goodk] = along(axis, rows);
     SmallVector<Value> fronts{Value()}, goodf{Value()};
     if (front > 1)
       std::tie(fronts, goodf) = along(axis - 1, front);
@@ -1123,18 +1075,7 @@ struct CardMatrix {
       b.setInsertionPointToStart(sum.getBody());
       Value j = sum.getInductionVar();
       SmallVector<Pair> f, v;
-      Value all = group ? b.create<memref::LoadOp>(table, ValueRange{j, group}) : Value();
-      // The place in the vector belongs to the operation.  As a constant of its own it
-      // would become an argument of the kernel, and every entry go through the stack.
-      auto part = [&](int64_t i) -> Value {
-        return b.create<vector::ExtractOp>(all, i);
-      };
-      for (auto [i, k] : llvm::enumerate(ks)) {
-        if (group) {
-          f.push_back(complexWeights ? Pair{part(2 * i), part(2 * i + 1)}
-                                     : Pair{part(i), Value()});
-          continue;
-        }
+      for (Value k : ks) {
         SmallVector<Value> entry{k, j};
         if (adjoint || table != w)
           entry = {j, k};
@@ -1164,14 +1105,6 @@ struct CardMatrix {
           next.append({a.re, a.im});
         }
       b.create<scf::YieldOp>(next);
-    }
-    if (group) {
-      ks[0] = at[axis];
-      Value left = b.create<arith::SubIOp>(to[axis], at[axis]);
-      for (int64_t i = 1; i < rows; ++i) {
-        ks[i] = b.create<arith::AddIOp>(at[axis], index(i));
-        goodk[i] = b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, index(i), left);
-      }
     }
     Type elem = cast<MemRefType>(out.getType()).getElementType();
     for (int64_t o = 0; o < front; ++o)
@@ -1248,20 +1181,21 @@ struct LowerMatrixPass
                         llvm::cl::desc("Sums a card's thread keeps of each of its "
                                        "lines where the axis is the last one"),
                         llvm::cl::init(4)};
-  // An A40, ms with the entries apart and together: 0.112 and 0.139 at 156 sums of 312
-  // terms, 0.76 and 0.92 at 310 of 620, 3.55 and 2.56 at 496 of 992.  The turn is taken
-  // halfway between the last two.
-  Option<int64_t> together{*this, "together",
-                           llvm::cl::desc("Numbers of a matrix along the last axis from "
-                                          "which a thread's entries are packed into one "
-                                          "read"),
-                           llvm::cl::init(300000)};
-  // Not timed yet.
+  // An A40, ms by strips and by tiles: 0.112 and 0.076 at 156 sums of 312 terms, 0.76
+  // and 0.61 at 310 of 620, 2.09 and 1.23 at 400 of 800, 3.55 and 2.08 at 496 of 992.
+  // Nothing smaller is timed.
   Option<int64_t> tiles{*this, "tiles",
                         llvm::cl::desc("Numbers of a matrix along the last axis from "
                                        "which a block of threads copies tiles of it into "
                                        "shared memory; 0: never"),
-                        llvm::cl::init(0)};
+                        llvm::cl::init(40000)};
+  Option<int64_t> deep{*this, "deep",
+                       llvm::cl::desc("Sums a thread keeps of each line in a tile"),
+                       llvm::cl::init(4)};
+  Option<int64_t> broad{*this, "broad",
+                        llvm::cl::desc("Threads of a block with lines of their own in a "
+                                       "tile, of 256"),
+                        llvm::cl::init(16)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1330,38 +1264,26 @@ struct LowerMatrixPass
         return;
       CardMatrix made{b,     factors, axis, rank, adjoint, bool(weights), trail > 0,
                       w,     out,     {},   {},   sums, coils, along,
-                      axis == rank - 1};
+                      deep,  broad};
       if (!made.possible())
         return;
       made.sums = b.create<memref::DimOp>(out, axis);
       made.terms = b.create<memref::DimOp>(w, adjoint ? 0 : 1);
-      if (axis < rank - 1 || together == 0) {
-        made.run();
-        op.erase();
-        return;
-      }
-      Value numbers = b.create<arith::MulIOp>(made.sums, made.terms);
-      auto from = [&](Value n, int64_t least) -> Value {
-        return b.create<arith::CmpIOp>(arith::CmpIPredicate::uge, n,
-                                       b.create<arith::ConstantIndexOp>(least));
-      };
-      if (tiles && axis > 0) {
-        // With fewer lines a block's threads would have none.
+      if (axis == rank - 1 && axis > 0 && tiles) {
+        // With fewer lines most of a block's threads would have none.
+        auto least = [&](Value n, int64_t of) -> Value {
+          return b.create<arith::CmpIOp>(arith::CmpIPredicate::uge, n,
+                                         b.create<arith::ConstantIndexOp>(of));
+        };
+        Value numbers = b.create<arith::MulIOp>(made.sums, made.terms);
         Value lines = b.create<memref::DimOp>(out, axis - 1);
         auto either = b.create<scf::IfOp>(
-            b.create<arith::AndIOp>(from(numbers, tiles), from(lines, 32)), true);
+            b.create<arith::AndIOp>(least(numbers, tiles), least(lines, 32)), true);
         made.b.setInsertionPointToStart(either.thenBlock());
         made.tiled();
-        b.setInsertionPointToStart(either.elseBlock());
+        made.b.setInsertionPointToStart(either.elseBlock());
       }
-      Value many = from(numbers, together);
-      auto either = b.create<scf::IfOp>(many, true);
-      for (bool packs : {true, false}) {
-        made.together = packs;
-        made.b.setInsertionPointToStart(packs ? either.thenBlock()
-                                              : either.elseBlock());
-        made.run();
-      }
+      made.run();
       op.erase();
       return;
     }

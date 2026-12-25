@@ -863,3 +863,17 @@
 {"device": "A40", "case": "matrix-ramp-496", "variant": "along=4", "ms": 3.5533, "ms_adjoint": 3.0935, "added_MiB": 0, "commit": "0a874a61"}
 {"device": "A40", "case": "matrix-ramp-496", "variant": "along=4, entries together", "ms": 2.563, "ms_adjoint": 2.6624, "added_MiB": 0, "commit": "0a874a61"}
 {"device": "A40", "case": "matrix-ramp-496", "variant": "along=4, entries together, squares", "ms": 4.1421, "ms_adjoint": 3.4936, "added_MiB": 0, "commit": "0a874a61"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "strips", "ms": 0.1119, "ms_adjoint": 0.0696, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "strips, entries packed", "ms": 0.1385, "ms_adjoint": 0.085, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "tiles", "ms": 0.0758, "ms_adjoint": 0.0563, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "strips", "ms": 0.7578, "ms_adjoint": 0.8528, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "strips, entries packed", "ms": 0.9216, "ms_adjoint": 0.9152, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "tiles", "ms": 0.6052, "ms_adjoint": 0.6513, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "strips", "ms": 2.091, "ms_adjoint": 1.922, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "strips, entries packed", "ms": 1.5329, "ms_adjoint": 1.6617, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "tiles", "ms": 1.2308, "ms_adjoint": 1.2677, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "strips", "ms": 3.5471, "ms_adjoint": 3.0843, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "strips, entries packed", "ms": 2.5661, "ms_adjoint": 2.6604, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "tiles", "ms": 2.0808, "ms_adjoint": 1.9159, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "loops", "ms": 240.2, "ms_adjoint": 299.2, "added_MiB": 0, "commit": "20018405"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "PyTorch", "ms": 1.078, "added_MiB": 64.1, "commit": "20018405"}
