@@ -213,7 +213,7 @@ A matrix along an axis (ramps, coil compression, a basis), ms / MiB added:
 |---|---|---|---|
 | ramps, 156 | 5.70 / 0 | 0.11 / 0 | 0.09 / 3 |
 | ramps, 310 | 57.24 / 0 | 0.76 / 0 | 0.71 / 46 |
-| ramps, 496 | 459.27 / 0 | 3.55 / 0 | 1.53 / 88 |
+| ramps, 496 | 459.27 / 0 | 2.56 / 2 | 1.53 / 88 |
 | field map, 136 | 3.43 / 0 | 0.18 / 0 | 0.18 / 10 |
 | field map, 270 | 7.47 / 0 | 0.31 / 0 | 0.35 / 16 |
 | field map, 432 | 13.71 / 0 | 0.28 / 0 | 0.25 / 10 |
@@ -225,14 +225,23 @@ keeps 4 sums of 4 coils (`coils=4` of `mri-lower-matrix`, 121 registers). With 2
 0.49 and 0.48. For ramps it keeps four sums of each of four lines (`along=4`), 9 reads for 32 products. With one sum of
 each, 6 for 8, they took 0.10, 1.43 and 4.82; with two 0.10, 0.99 and 3.36.
 
-At 496 a block of 256 threads is a strip along the sums and reads the whole matrix, 2 MB, for 8 lines, 2.0 GB in all.
-Two changes were meant to repair that: a block as a square of 64 sums and 64 lines (`squares`), 0.74 GB, and the four
-entries of a thread together in a packed matrix (`together`), one read for four. Both at once took 0.18, 4.07 and
-13.24. The kernel got the places of the entries in their vector as arguments, not as constants, so it wrote each vector
-to its stack four times a term to read one entry from it, 16 writes and 4 reads beside the 5 reads of data. The stack is
-gone now (`compiler/test/test_device_access.py` looks for one), which is not timed. With one sum a line, where nothing
-went through the stack, the two changes took 1.73 for 1.43 and 5.50 for 4.82: fewer bytes read by count did not make it
-faster. Both are off until they are timed; `bench/card_matrices.py` has them as `together` and `squares`.
+At 496 a block of 256 threads, a strip along the sums, reads the whole matrix, 2 MB, for 8 lines. There the four
+entries of a thread lie together in a packed copy of the matrix, one read for four: 5 reads for 32 products. A square of
+threads, 64 sums by 64 lines, was to read less, 0.74 GB for 2.0. At 0a874a61, forward and adjoint:
+
+| ramps, ms | entries apart | together | together, in squares |
+|---|---|---|---|
+| 156 | 0.112 / 0.070 | 0.139 / 0.086 | 0.141 / 0.087 |
+| 310 | 0.76 / 0.85 | 0.92 / 0.91 | 1.32 / 1.08 |
+| 496 | 3.55 / 3.09 | 2.56 / 2.66 | 4.14 / 3.49 |
+
+So entries go together from 300,000 numbers of the matrix on (`together`), halfway between the last two sizes; where the
+turn really lies is not measured. The squares are gone. The temporary, a copy of the matrix, 2 MB at 496, is the
+runtime's own and not in PyTorch's count; with the entries apart only the forward direction needs it.
+
+At first both took four times as long, 4.07 at 310 and 13.24 at 496: the kernel got the places of the entries in their
+vector as arguments, not as constants, so it wrote each vector to its stack four times a term to read one entry from it.
+`compiler/test/test_device_access.py` looks for a stack.
 
 ## Every EPI protocol, one by one
 

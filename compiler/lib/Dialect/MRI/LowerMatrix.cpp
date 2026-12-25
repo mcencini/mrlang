@@ -714,9 +714,8 @@ struct Matrix {
 /// Neighbouring threads take neighbouring places, which one access to the card's
 /// memory serves.
 struct CardMatrix {
-  /// Threads of a block (_CUDA in _compile.py), and the side of its square of them
-  /// where the matrix is along the last axis.
-  static constexpr int64_t BLOCK = 256, SIDE = 16;
+  /// Threads of a block (_CUDA in _compile.py).
+  static constexpr int64_t BLOCK = 256;
 
   ImplicitLocOpBuilder b;
   Factors &factors;
@@ -724,7 +723,7 @@ struct CardMatrix {
   bool adjoint, complexWeights, varies;
   Value w, out, sums, terms;
   int64_t kept, sharing, along; // see the pass's options
-  bool together, squares;
+  bool together;                // a thread's entries lie side by side, packed first
 
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(n); }
 
@@ -858,35 +857,18 @@ struct CardMatrix {
         b.create<arith::AddIOp>(places,
                                 b.create<arith::SubIOp>(chunks, index(1))),
         chunks);
-    enum { CHUNK = -1, THREAD = -2, LINES = -3, SUMS = -4, LINE = -5, SUM = -6 };
+    enum { CHUNK = -1, THREAD = -2 };
     SmallVector<int64_t> loops;
-    // Along the last axis a block is a strip along the sums, or a square: 16 threads
-    // with sums of their own, times 16 with lines of their own.
-    const bool square = last && axis > 0 && squares;
-    auto cut = [&](Value n) {
-      Value parts = tiles(n, SIDE);
-      Value each = b.create<arith::DivUIOp>(
-          b.create<arith::AddIOp>(n, b.create<arith::SubIOp>(parts, index(1))), parts);
-      return std::make_pair(parts, each);
-    };
-    Value lineTiles, sumTiles;
-    std::pair<Value, Value> ofLines, ofSums;
-    if (square) {
-      lineTiles = tiles(to[axis - 1], front), sumTiles = tiles(to[axis], rows);
-      ofLines = cut(lineTiles), ofSums = cut(sumTiles);
-    }
     if (varies)
       loops.append({CHUNK, axis});
-    for (int64_t d = 0; d < axis - square; ++d)
+    for (int64_t d = 0; d < axis; ++d)
       loops.push_back(d);
-    if (square)
-      loops.append({LINES, SUMS, LINE, SUM});
     if (varies)
       for (int64_t d = axis + 1; d < behind; ++d)
         loops.push_back(d);
-    else if (last && !square)
+    else if (last)
       loops.push_back(axis);
-    else if (!last)
+    else
       loops.append({CHUNK, axis});
     if (!last)
       loops.push_back(THREAD);
@@ -897,10 +879,6 @@ struct CardMatrix {
     for (int64_t d : loops)
       counts.push_back(d == CHUNK    ? chunks
                        : d == THREAD ? chunk
-                       : d == LINES  ? ofLines.first
-                       : d == SUMS   ? ofSums.first
-                       : d == LINE   ? ofLines.second
-                       : d == SUM    ? ofSums.second
                                      : tiles(to[d], size(d)));
     SmallVector<Value> from(loops.size(), index(0)), step(loops.size(), index(1));
     b.create<scf::ParallelOp>(
@@ -908,20 +886,9 @@ struct CardMatrix {
           OpBuilder::InsertionGuard guard(b);
           b.setInsertionPoint(in.getInsertionBlock(), in.getInsertionPoint());
           SmallVector<Value> at(rank);
-          Value place = index(0), line = place, sum = place;
-          auto plus = [&](Value v, Value n) -> Value {
-            return b.create<arith::AddIOp>(v, n);
-          };
+          Value place = index(0), group;
           for (auto [i, d] : llvm::enumerate(loops)) {
-            if (d == LINES)
-              line = b.create<arith::MulIOp>(n[i], ofLines.second);
-            else if (d == SUMS)
-              sum = b.create<arith::MulIOp>(n[i], ofSums.second);
-            else if (d == LINE)
-              line = plus(line, n[i]);
-            else if (d == SUM)
-              sum = plus(sum, n[i]);
-            else if (d == CHUNK)
+            if (d == CHUNK)
               place = b.create<arith::AddIOp>(
                   place, b.create<arith::MulIOp>(n[i], chunk));
             else if (d == THREAD)
@@ -930,22 +897,11 @@ struct CardMatrix {
               at[d] = size(d) == 1
                           ? n[i]
                           : b.create<arith::MulIOp>(n[i], index(size(d)));
-            if (d == axis)
-              sum = n[i];
-          }
-          if (square) {
-            auto below = [&](Value v, Value n) -> Value {
-              return b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, v, n);
-            };
-            auto only = b.create<scf::IfOp>(
-                b.create<arith::AndIOp>(below(line, lineTiles), below(sum, sumTiles)),
-                false);
-            b.setInsertionPointToStart(only.thenBlock());
-            at[axis - 1] = b.create<arith::MulIOp>(line, index(front));
-            at[axis] = b.create<arith::MulIOp>(sum, index(rows));
+            if (d == axis && together)
+              group = n[i];
           }
           if (last)
-            return tile(at, to, rows, front, table, together ? sum : Value());
+            return tile(at, to, rows, front, table, group);
           auto only = b.create<scf::IfOp>(
               b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, place, places),
               false);
@@ -1117,16 +1073,14 @@ struct LowerMatrixPass
                         llvm::cl::desc("Sums a card's thread keeps of each of its "
                                        "lines where the axis is the last one"),
                         llvm::cl::init(4)};
-  // Neither is faster as far as measured: with one sum a line both together took 1.73 ms
-  // at 310 sums for 1.43, though a square block reads a third as much.
-  Option<bool> together{*this, "together",
-                        llvm::cl::desc("Along the last axis, pack a thread's entries "
-                                       "into one read"),
-                        llvm::cl::init(false)};
-  Option<bool> squares{*this, "squares",
-                       llvm::cl::desc("Along the last axis, a block of threads is 16 "
-                                      "groups of sums by 16 of lines"),
-                       llvm::cl::init(false)};
+  // An A40, ms with the entries apart and together: 0.112 and 0.139 at 156 sums of 312
+  // terms, 0.76 and 0.92 at 310 of 620, 3.55 and 2.56 at 496 of 992.  The turn is taken
+  // halfway between the last two.
+  Option<int64_t> together{*this, "together",
+                           llvm::cl::desc("Numbers of a matrix along the last axis from "
+                                          "which a thread's entries are packed into one "
+                                          "read"),
+                           llvm::cl::init(300000)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1194,12 +1148,26 @@ struct LowerMatrixPass
         return;
       CardMatrix made{b,     factors, axis, rank, adjoint, bool(weights), trail > 0,
                       w,     out,     {},   {},   sums, coils, along,
-                      together, squares};
+                      axis == rank - 1};
       if (!made.possible())
         return;
       made.sums = b.create<memref::DimOp>(out, axis);
       made.terms = b.create<memref::DimOp>(w, adjoint ? 0 : 1);
-      made.run();
+      if (axis < rank - 1 || together == 0) {
+        made.run();
+        op.erase();
+        return;
+      }
+      Value many = b.create<arith::CmpIOp>(
+          arith::CmpIPredicate::uge, b.create<arith::MulIOp>(made.sums, made.terms),
+          b.create<arith::ConstantIndexOp>(together));
+      auto either = b.create<scf::IfOp>(many, true);
+      for (bool packs : {true, false}) {
+        made.together = packs;
+        made.b.setInsertionPointToStart(packs ? either.thenBlock()
+                                              : either.elseBlock());
+        made.run();
+      }
       op.erase();
       return;
     }
