@@ -146,9 +146,12 @@ def test_a_prior_in_python_keeps_its_steps_apart(monkeypatch):
             assert isinstance(s.x, torch.Tensor)
             return super().iterate(t, s)
 
+    class Slow(P.L1):
+        def prox(self, v, step):
+            return super().prox(v, step)
+
     loops = Loops(monkeypatch)
-    slow = mr.ISTBlock(P.LocallyLowRank((-1,), 0.1, block=4, randshift=False))
-    for block in (slow, Own(P.L1(0.1))):
+    for block in (mr.ISTBlock(Slow(0.1)), Own(P.L1(0.1))):
         assert mr.Unrolled(block, 4)(A.N, b).isfinite().all()
     assert loops.found == [(0, False)] * 2
 
