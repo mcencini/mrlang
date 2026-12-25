@@ -95,6 +95,12 @@ class Reshape(_Moves):
         this = (Reshape, self.ishape, self.oshape)
         return this, (Reshape, self.oshape, self.ishape), True, True
 
+    def _split(self, present: bool):
+        if not present or self.ishape[:1] != self.oshape[:1] or not self.ishape:
+            return None
+        shapes = self.oshape[1:], self.ishape[1:]
+        return True, lambda n, take: Reshape(*((n, *shape) for shape in shapes))
+
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         return x.clone().reshape(self.oshape)
 

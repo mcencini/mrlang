@@ -147,16 +147,6 @@ template <int R> __global__ void k_read(Read p, Batch b, cx *rows, Shape by) {
       residue[j] = p.residue[j0 + j];
     for (int t0 = 0; t0 < m; t0 += span) {
       const int some = m - t0 < span ? m - t0 : span;
-      // The map's values are asked for one step before they are used, so that
-      // waiting for them and working on the last ones go on together.
-      const auto ask = [&](int t, int s0, cx(&v)[EACH]) {
-#pragma unroll
-        for (int e = 0; e < EACH; ++e)
-          v[e] =
-              live && t < some && s0 + e < g ? map[int64_t((s0 + e) * m + t0 + t) * nx] : cx{0, 0};
-      };
-      cx next[EACH];
-      ask(0, 0, next);
       __syncthreads();
       for (int k = tid; k < ROWS * span; k += threads) {
         const int j = k / span, t = k % span;
@@ -178,12 +168,11 @@ template <int R> __global__ void k_read(Read p, Batch b, cx *rows, Shape by) {
           for (int r = 0; r < residues; ++r)
             folded[r * threads] = cx{0, 0};
         for (int s0 = 0; s0 < g; s0 += EACH) {
+          // All of the memory first, so that nothing waits for one value of it.
           cx v[EACH];
 #pragma unroll
           for (int e = 0; e < EACH; ++e)
-            v[e] = next[e];
-          const bool more = s0 + EACH < g;
-          ask(more ? t : t + 1, more ? s0 + EACH : 0, next);
+            v[e] = s0 + e < g ? map[int64_t((s0 + e) * m + t0 + t) * nx] : cx{0, 0};
 #pragma unroll
           for (int e = 0; e < EACH; ++e) {
             const int s = s0 + e;
@@ -270,12 +259,6 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
     fold[k] = p.fold[k];
   for (int64_t c = 0; c < b.coils; ++c) {
     const cx *row = rows + (c * b.held + b.first - b.base + i) * p.rows * nx + at.x;
-    // Asked for here, used at the end: the wait for the map is that for the rows.
-    const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x;
-    cx v[EACH];
-#pragma unroll
-    for (int e = 0; e < EACH; ++e)
-      v[e] = has[e] ? map[int64_t(s[e] * m + t0 + t[e]) * nx] : cx{0, 0};
     for (int64_t j0 = 0; j0 < p.rows; j0 += ROWS) {
       const int left = int(p.rows - j0 < ROWS ? p.rows - j0 : ROWS);
       __syncthreads();
@@ -300,6 +283,11 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
     __syncthreads();
     if (!live)
       continue;
+    cx v[EACH];
+    const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x;
+#pragma unroll
+    for (int e = 0; e < EACH; ++e)
+      v[e] = has[e] ? map[int64_t(s[e] * m + t0 + t[e]) * nx] : cx{0, 0};
 #pragma unroll
     for (int e = 0; e < EACH; ++e)
       if (has[e]) {
@@ -365,10 +353,7 @@ __global__ void k_half(Read p, Batch b, Halves h, const cx *from, cx *to, int wi
   const uint32_t each = SMALL ? uint32_t(residues) : uint32_t(m);
   const int64_t unit = at.unit / each, i = unit % b.many, c = unit / b.many, nx = p.nx;
   const int own = int(at.unit % each), lane = at.lane;
-  if (at.x >= nx) {
-    __syncthreads();
-    return;
-  }
+  const bool live = at.x < nx; // all lanes come to the one meeting below
   const int64_t image = (int64_t(p.member[b.first + i]) * p.ny + own) * nx + at.x, step = m * nx;
   const int q0 = SMALL ? h.first[own] : 0;
   const int outer = SMALL ? h.first[own + 1] - q0 : residues, inner = SMALL ? m : g;
@@ -376,11 +361,11 @@ __global__ void k_half(Read p, Batch b, Halves h, const cx *from, cx *to, int wi
   // The half way, and the other end.
   const int64_t half = ((unit * residues + (SMALL ? own : 0)) * m + (SMALL ? 0 : own)) * nx + at.x;
   const int64_t end = ((c * h.held + h.before + i) * h.places + q0) * nx + at.x;
-  if (SMALL) {
+  if (live && SMALL) {
     const cx *in = from + (BACK ? end : half);
     for (int k = lane; k < inputs; k += lanes)
       staged[k * wide + at.tx] = in[k * nx];
-  } else {
+  } else if (live) {
     const cx *map = h.maps ? p.maps + (b.coil + c) * p.nz * p.ny * nx + image : nullptr;
     const float *scale = !h.maps && p.scale ? p.scale + image : nullptr;
     for (int k = lane; k < inputs; k += lanes) {
@@ -389,6 +374,8 @@ __global__ void k_half(Read p, Batch b, Halves h, const cx *from, cx *to, int wi
     }
   }
   __syncthreads();
+  if (!live)
+    return;
   const cx *matrix = SMALL ? h.small + int64_t(q0) * m : h.fold;
   cx *out = to + (SMALL && !BACK ? end : half);
   for (int o = lane; o < outputs; o += lanes) {
@@ -464,17 +451,16 @@ __global__ void k_meet(Read p, Batch b, const cx *spectrum, cx *rows, int lanes,
   const uint32_t many = uint32_t(b.many);
   const int64_t i = at.unit % many, c0 = int64_t(at.unit / many) * SIDE, nx = p.nx;
   const int my = int(p.my);
-  if (at.x >= nx) {
-    __syncthreads();
-    return;
-  }
+  const bool live = at.x < nx;
   const auto line = [&](int c, int k) {
     return b.lines + (((c0 + c) * b.many + i) * my + k) * nx + at.x;
   };
-  if (kept)
+  if (live && kept)
     for (int k = at.lane; k < SIDE * my; k += lanes)
       staged[k * WIDE + at.tx] = c0 + k / my < b.coils ? *line(k / my, k % my) : cx{0, 0};
   __syncthreads();
+  if (!live)
+    return;
   const cx *of = spectrum + i * p.places * nx + at.x;
   for (int j = at.lane; j < p.rows; j += lanes) {
     const int32_t *meet = p.meet + int64_t(j) * my;
@@ -1104,9 +1090,10 @@ void move(const Move &m) {
       SHEAR(1, 1)
       SHEAR(2, 1)
       SHEAR(0, 2)
-      SHEAR(1, 2) SHEAR(2, 2)
+      SHEAR(1, 2)
+      SHEAR(2, 2)
 #undef SHEAR
-          taken = true;
+      taken = true;
       continue;
     }
     if (!taken)

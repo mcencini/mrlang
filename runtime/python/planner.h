@@ -1,10 +1,11 @@
 // What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
-// _stream.py (slabs.h), _counts.py, _choices.py and _host.py (counts.h, card.h and
+// _stream.py (slabs.h, budget.h), _keeping.py (budget.h), _counts.py, _choices.py and _host.py (counts.h, card.h and
 // host.h, both with machines.h), and _schedules.py (schedules.h).
 
 #ifndef MRLANG_PYTHON_PLANNER_H
 #define MRLANG_PYTHON_PLANNER_H
 
+#include "../common/budget.h"
 #include "../common/card.h"
 #include "../common/cost.h"
 #include "../common/host.h"
@@ -71,12 +72,12 @@ PyObject *cut_volumes(const Cut &c, bool card, int64_t threads) {
 }
 PyObject *cut_plan(const Cut &c, bool card, int64_t threads, bool gridding, bool divides,
                    bool walks, int64_t volumes, int64_t made, int64_t weights, bool given,
-                   bool locked, int64_t slab, int64_t streams, int64_t whole, int64_t target,
-                   int64_t budget) {
+                   bool locked, bool fused, int64_t slab, int64_t streams, int64_t whole,
+                   int64_t target, int64_t budget) {
   if (PyErr_Occurred())
     return nullptr;
   const auto s = c.plan({card, threads, gridding, divides, walks, volumes, made, weights, given,
-                         locked, slab, streams, whole, target},
+                         locked, fused, slab, streams, whole, target},
                         budget);
   return tuple(s.slab, s.count, s.streams, s.working, s.wanted, s.why).release();
 }
@@ -90,7 +91,7 @@ PyMethodDef cut_methods[] = {
     python<cut_zero_filled>("zero_filled", "zero_filled(): whether it is such a convolution"),
     python<cut_volumes>("volumes", "volumes(card, threads): bytes its line kernel holds"),
     python<cut_plan>("plan", "plan(card, threads, gridding, divides, walks, volumes, made, "
-                             "weights, given, locked, slab, streams, whole, target, budget): "
+                             "weights, given, locked, fused, slab, streams, whole, target, budget): "
                              "entries of a slab, slabs, streams, bytes, bytes wanted, why"),
     {nullptr, nullptr, 0, nullptr}};
 
@@ -335,6 +336,19 @@ PyObject *schedules_found(card::Machine m, int64_t coils, int64_t rank,
   return mapped(all, [](const schedules::Schedule &s) {
            return tuple(int(s.way), s.seconds, s.held, s.splits, s.slots);
          }).release();
+}
+
+/// The place of the one the rule takes, from each one's columns, and whether it has more
+/// than one unit on the card only while a solver has that for itself.
+std::pair<int64_t, bool> schedules_best(std::vector<int> way, std::vector<double> seconds,
+                       std::vector<int64_t> held, std::vector<int> splits,
+                       std::vector<int> slots, double budget, int64_t rank,
+                       mrlang::cost::Shape image) {
+  std::vector<schedules::Schedule> of;
+  for (std::size_t i = 0; i < way.size(); ++i)
+    of.push_back({schedules::Way(way[i]), seconds.at(i), held.at(i), splits.at(i), slots.at(i)});
+  const int64_t taken = schedules::best(of, budget, schedules::beside(rank, image));
+  return {taken, schedules::lent(of[taken], budget)};
 }
 
 } // namespace

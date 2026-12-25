@@ -110,9 +110,10 @@ def asked_for(label: str) -> None:
     the memory rule says, so that schedules can be timed under one budget."""
     ours = _schedules.best
 
-    def best(found, budget):
-        print(f"budget {budget / MIB:.0f} MiB, own choice: {ours(found, budget).label}")
-        return next((s for s in found if s.label == label), None) or ours(found, budget)
+    def best(found, budget, *image):
+        own = ours(found, budget, *image)
+        print(f"budget {budget / MIB:.0f} MiB, own choice: {own.label}")
+        return next((s for s in found if s.label == label), None) or own
 
     _schedules.best = best
 
