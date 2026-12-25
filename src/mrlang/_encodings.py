@@ -203,6 +203,9 @@ def Sense(  # noqa: N802
             f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)}, "  # noqa: E501
             f"not {image_shape}"
         )
+    several = len(image_shape) > len(spatial) + 1 and basis is None
+    if several and traj is None and positions is None and weights is None and not nufft:
+        return _flattened(maps, image_shape, mask, storage)
     C = _coils.coils_of(maps, image_shape, storage)
     if traj is not None:
         if mask is not None:
@@ -256,6 +259,24 @@ def Sense(  # noqa: N802
     if basis is not None:
         A = Mix(basis.T, (coils, *image_shape), axis=1) @ A
     return A if mask is None else Sampling(mask, A.oshape) @ A
+
+
+def _flattened(maps, image_shape, mask, storage) -> LinearOperator:
+    """``Sense`` on images with several axes in front that share maps (frames of
+    echoes), as one axis: there are kernels for one.  The images are not moved."""
+    from ._shape import Reshape
+
+    ndim = maps.dim() - 1
+    lead, spatial = image_shape[:-ndim], image_shape[-ndim:]
+    together = (math.prod(lead), *spatial)
+    if mask is not None and mask.dim() > ndim:
+        own = tuple(mask.shape[-ndim:])  # sizes of one stay
+        mask = mask.expand(*lead, *own).reshape(-1, *own)
+    inner = Sense(maps, together, mask=mask, storage=storage)
+    lay = Reshape(together, image_shape)
+    E = Reshape((maps.shape[0], *image_shape), inner.oshape) @ inner @ lay
+    E._make_normal = lambda: lay.H @ inner.N @ lay
+    return E
 
 
 def _covered(ndim: int, mask: torch.Tensor, basis) -> tuple[int, ...]:
