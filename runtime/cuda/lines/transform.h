@@ -40,6 +40,7 @@
 #ifdef __CUDACC__
 #define MRLANG_DEVICE __device__ inline
 #define MRLANG_BOTH __host__ __device__ inline
+#define MRLANG_BOTH_MEMBER __host__ __device__
 #define MRLANG_SYNC() __syncthreads()
 /* One copy to a unit and not one to every kernel in it: the transform is
  * most of a kernel's code. */
@@ -48,6 +49,7 @@
 #define MRLANG_ONCE inline
 #define MRLANG_DEVICE inline
 #define MRLANG_BOTH inline
+#define MRLANG_BOTH_MEMBER
 #ifndef MRLANG_SYNC	/* the tests may run a block's threads as threads */
 #define MRLANG_SYNC() ((void)0)
 #endif
@@ -95,6 +97,7 @@ struct Length {
 	unsigned log2;
 	unsigned odd;
 	unsigned outer;	/* the odd part's first stage; odd / outer is the second, 1 if none */
+	unsigned joined;	/* steps of two taken in one pass with the factor 3 (`twelve`), 0 if none */
 	unsigned bare;	/* timing only: the passes without their transforms */
 };
 
@@ -107,6 +110,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	l->log2 = 0;
 	l->odd = P;
 	l->outer = P;
+	l->joined = 0;
 	l->bare = 0;
 	return P >= 1;
 #endif
@@ -135,6 +139,10 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	l->log2 = log2;
 	l->odd = rest;
 	l->outer = outer;
+
+	/* 96 is 12 x 8 and not 3 x 4 x 8, 192 is 12 x 16 and not 3 x 8 x 8, as are
+	 * their multiples by 16.  384 has three passes either way. */
+	l->joined = ((3 == rest) && (log2 > 4) && ((1 == log2 % 4) || (2 == log2 % 4))) ? 2 : 0;
 	l->bare = 0;
 	return true;
 }
@@ -225,6 +233,75 @@ MRLANG_DEVICE void split(unsigned k, unsigned T, unsigned* c, unsigned* m)
 	}
 }
 
+/* Where the values of a tile lie in shared memory: element e of line c at
+ * e * pitch + (e >> 3) * jump + c, written `e * row + c`.
+ *
+ * Shared memory has 32 banks of four bytes and serves the threads of a warp one
+ * after the other where they ask one bank.  The threads of a transform's last
+ * pass start their runs 8 or 16 places apart, those of the other passes one, and
+ * loads and stores go along a line: with a pitch alone, one of these always finds
+ * its threads at a few banks.  A few values left free every eight places spread
+ * all of them.  Turns at shared memory a value, counted from the addresses, four
+ * rows of the innermost pass (128, 256, 512): 30, 30, 34 with a pitch of T + 1,
+ * 14, 14, 24 so; eight lines along another axis at 384 43 and 26. */
+struct Row {
+
+	unsigned pitch, jump;
+
+	MRLANG_BOTH_MEMBER Row(unsigned p, unsigned j = 0) : pitch(p), jump(j) {}
+};
+
+MRLANG_DEVICE size_t operator*(size_t e, Row row)
+{
+	return (unsigned)e * row.pitch + ((unsigned)e >> 3) * row.jump;
+}
+
+/* The values of a run, 2^lq places apart from place `base` on.  A run begins at a
+ * multiple of its length or goes in steps of eight and more, so its addresses are
+ * an even row, but for the free values between the halves of sixteen neighbours
+ * (`Halves`): two numbers in registers and not one for every value. */
+template <bool Halves>
+struct Spots {
+
+	size_t first;
+	unsigned by, half;
+
+	MRLANG_BOTH_MEMBER unsigned operator[](unsigned i) const { return i * by + (Halves ? (i >> 3) * half : 0); }
+};
+
+/* The same places for the way back.  The compiler does not see that they are the
+ * same, and so does not hold sixteen addresses beside the sixteen values of a run
+ * where the registers are few. */
+template <bool Halves>
+MRLANG_DEVICE Spots<Halves> again(Spots<Halves> p)
+{
+#if defined(__NVCC__) && defined(__CUDA_ARCH__)
+	asm volatile("mov.u32 %0, %1;" : "=r"(p.by) : "r"(p.by));
+#endif
+	return p;
+}
+
+template <bool Halves>
+MRLANG_DEVICE Spots<Halves> spots_of(Row row, unsigned base, unsigned lq, unsigned c)
+{
+	Spots<Halves> p;
+
+	p.first = (size_t)base * row + c;
+	p.by = (unsigned)((size_t)(1u << lq) * row);
+	p.half = Halves ? row.jump : 0;
+	return p;
+}
+
+/* The table exp(-2 pi i k / P), with a value left free every sixteen: the steps of
+ * a pass read it P / 2, P / 4, .. apart, and asked for one bank as well. */
+struct Roots {
+
+	const cplx* at;
+
+	MRLANG_BOTH_MEMBER static size_t place(size_t k) { return k + (k >> 4); }
+	MRLANG_BOTH_MEMBER cplx operator[](size_t k) const { return at[place(k)]; }
+};
+
 /* v exp(SIGN 2 pi i k / 16), k < 8: the turns inside a butterfly of up to
  * sixteen.  They are numbers in the code; k is known once the loops around
  * it are unrolled. */
@@ -292,7 +369,8 @@ struct butterfly {
 
 	/* w^k for the frequency k that place i of the run holds: w, w^2, w^4 and
 	 * w^8 are read, the others are products of at most four of them. */
-	MRLANG_DEVICE static void powers(cplx (&w)[run], const cplx* tw, unsigned step)
+	template <class W>
+	MRLANG_DEVICE static void powers(cplx (&w)[run], W tw, unsigned step)
 	{
 		w[0].x = 1.f;
 		w[0].y = 0.f;
@@ -320,13 +398,17 @@ struct butterfly {
  *
  * `filled`: elements of a line from there on are zero and are not read (a
  * zero-filled line is loaded only as far as it is filled).  `wanted`: only
- * elements before it are written (a line cropped afterwards). */
-template <unsigned S>
+ * elements before it are written (a line cropped afterwards).
+ *
+ * `Halves`: the last pass of sixteen values.  All others share their code, as a
+ * library holds it once for every kernel. */
+template <unsigned S, bool Halves = false>
 struct steps {
 
 	static constexpr unsigned run = 1u << S;
 
-	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned lq, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+	template <class W>
+	MRLANG_DEVICE static void forward(cplx* tile, Row Q, unsigned T, unsigned P, unsigned lq, W tw, unsigned filled, unsigned tid, unsigned nthreads)
 	{
 		const unsigned items = (P >> S) * T, q = 1u << lq;
 
@@ -337,11 +419,13 @@ struct steps {
 
 			const unsigned pos = m & (q - 1);
 			const unsigned base = ((m >> lq) << (S + lq)) + pos;
+			const auto p = spots_of<Halves>(Q, base, lq, c);
+			cplx* const at = tile + p.first;
 			cplx r[run];
 
 			MRLANG_UNROLL
 			for (unsigned i = 0; i < run; i++)
-				r[i] = (base + (i << lq) < filled) ? tile[(size_t)(base + (i << lq)) * Q + c] : czero();
+				r[i] = (base + (i << lq) < filled) ? at[p[i]] : czero();
 
 			butterfly<S>::forward(r);
 
@@ -355,13 +439,16 @@ struct steps {
 					r[i] = cmul(r[i], w[i]);
 			}
 
+			const auto back = again(p);
+
 			MRLANG_UNROLL
 			for (unsigned i = 0; i < run; i++)
-				tile[(size_t)(base + (i << lq)) * Q + c] = r[i];
+				at[back[i]] = r[i];
 		}
 	}
 
-	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned lq, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+	template <class W>
+	MRLANG_DEVICE static void inverse(cplx* tile, Row Q, unsigned T, unsigned P, unsigned lq, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
 	{
 		const unsigned items = (P >> S) * T, q = 1u << lq;
 
@@ -376,11 +463,13 @@ struct steps {
 			if (base >= wanted)
 				continue;
 
+			const auto p = spots_of<Halves>(Q, base, lq, c);
+			cplx* const at = tile + p.first;
 			cplx r[run];
 
 			MRLANG_UNROLL
 			for (unsigned i = 0; i < run; i++)
-				r[i] = tile[(size_t)(base + (i << lq)) * Q + c];
+				r[i] = at[p[i]];
 
 			if (0 != pos) {
 
@@ -394,13 +483,65 @@ struct steps {
 
 			butterfly<S>::inverse(r);
 
+			const auto back = again(p);
+
 			MRLANG_UNROLL
 			for (unsigned i = 0; i < run; i++)
 				if (base + (i << lq) < wanted)
-					tile[(size_t)(base + (i << lq)) * Q + c] = r[i];
+					at[back[i]] = r[i];
 		}
 	}
 };
+
+/* The forward transform's last pass, `op.mid(g, v)` at every frequency and the
+ * inverse's first, in a thread's registers: a trip there and back through shared
+ * memory less for each of the three.  Frequency k of line c, of the first `live`,
+ * is at g = start(c) + k, a number or what stands for one, or half a period on (`centred`, as in `period`). */
+template <unsigned S, class L, class Start, class Op>
+MRLANG_DEVICE void turned_round(cplx* tile, Row Q, unsigned T, L l, unsigned centred, unsigned live, unsigned tid, unsigned nthreads,
+		const Start& start, const Op& op)
+{
+	constexpr unsigned run = 1u << S;
+	const unsigned items = (l.P >> S) * T;
+	const unsigned apart = l.P >> S;	/* of a run's frequencies, bit-reversed */
+	const unsigned half = centred ? l.P / 2 : 0;
+
+	for (unsigned k = tid; k < items; k += nthreads) {
+
+		unsigned c, m;
+		split(k, T, &c, &m);
+
+		if (c >= live)
+			continue;
+
+		const unsigned base = m << S;
+		const auto p = spots_of<(S > 3)>(Q, base, 0, c);
+		cplx* const at = tile + p.first;
+		cplx r[run];
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++)
+			r[i] = at[p[i]];
+
+		butterfly<S>::forward(r);
+
+		/* the odd places hold the upper half of the frequencies */
+		const auto row = start(c);
+		const unsigned low = order(l, base) + half, high = low - 2 * half;
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++)
+			r[i] = op.mid(row + (((i & 1) ? high : low) + reversed(i, S) * apart), r[i]);
+
+		butterfly<S>::inverse(r);
+
+		const auto back = again(p);
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++)
+			at[back[i]] = r[i];
+	}
+}
 
 /* The passes a power of two is taken in: as few as there are with sixteen
  * values to a thread at most, the shorter ones first (8 8 for 64, 8 16 for
@@ -441,8 +582,8 @@ struct odd {
 
 	/* `take(t)` gives value t, `put(r, v)` takes frequency r; `tw[k * step]`
 	 * is exp(-2 pi i k / m).  SIGN -1 is the forward transform. */
-	template <class Take, class Put>
-	MRLANG_DEVICE static void run(unsigned factor, const cplx* tw, unsigned step, Take take, Put put)
+	template <class W, class Take, class Put>
+	MRLANG_DEVICE static void run(unsigned factor, W tw, unsigned step, Take take, Put put)
 	{
 		const unsigned m = M ? M : factor, h = m / 2;
 		const cplx first = take(0);
@@ -499,8 +640,8 @@ struct odd {
 	}
 };
 
-template <int M>
-MRLANG_ONCE void odd_forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned L, unsigned factor, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+template <int M, class W>
+MRLANG_ONCE void odd_forward(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, W tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
 	const unsigned m = M ? M : factor, N = L / m, step = P / L;
 
@@ -522,8 +663,8 @@ MRLANG_ONCE void odd_forward(cplx* tile, unsigned Q, unsigned T, unsigned P, uns
 	}
 }
 
-template <int M>
-MRLANG_ONCE void odd_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned L, unsigned factor, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+template <int M, class W>
+MRLANG_ONCE void odd_inverse(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
 {
 	const unsigned m = M ? M : factor, N = L / m, step = P / L;
 
@@ -556,7 +697,7 @@ struct direct {
 	static constexpr bool light = std::is_same<L, Light>::value, heavy = std::is_same<L, Heavy>::value;
 
 	template <class... Args>
-	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned len, unsigned m, Args... args)
+	MRLANG_DEVICE static void forward(cplx* tile, Row Q, unsigned T, unsigned P, unsigned len, unsigned m, Args... args)
 	{
 		if constexpr (!heavy) {
 
@@ -571,7 +712,7 @@ struct direct {
 	}
 
 	template <class... Args>
-	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned len, unsigned m, Args... args)
+	MRLANG_DEVICE static void inverse(cplx* tile, Row Q, unsigned T, unsigned P, unsigned len, unsigned m, Args... args)
 	{
 		if constexpr (!heavy) {
 
@@ -587,13 +728,15 @@ struct direct {
 };
 
 /* The part of a transform that a power of two is: every run of 2^log2 values
- * by itself, each pass with a synchronisation after it. */
-MRLANG_DEVICE void power_forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned log2, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+ * by itself, each pass with a synchronisation after it.  `but`: 1 leaves out the
+ * pass at the frequencies, which `there_and_back` does with what is between. */
+template <class W>
+MRLANG_DEVICE void power_forward(cplx* tile, Row Q, unsigned T, unsigned P, unsigned log2, W tw, unsigned filled, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
 	const Passes passes = passes_of(log2);
 	unsigned left = log2;	/* steps still to take */
 
-	for (unsigned i = 0; i < passes.count; i++) {
+	for (unsigned i = 0; i + but < passes.count; i++) {
 
 		const unsigned S = passes.steps(i);
 
@@ -604,7 +747,11 @@ MRLANG_DEVICE void power_forward(cplx* tile, unsigned Q, unsigned T, unsigned P,
 		case 1: steps<1>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
 		case 2: steps<2>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
 		case 3: steps<3>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
-		default: steps<4>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads); break;
+		default:
+			if (0 == left)
+				steps<4, true>::forward(tile, Q, T, P, 0, tw, filled, tid, nthreads);
+			else
+				steps<4>::forward(tile, Q, T, P, left, tw, filled, tid, nthreads);
 		}
 
 		MRLANG_SYNC();
@@ -612,12 +759,13 @@ MRLANG_DEVICE void power_forward(cplx* tile, unsigned Q, unsigned T, unsigned P,
 	}
 }
 
-MRLANG_DEVICE void power_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned log2, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+template <class W>
+MRLANG_DEVICE void power_inverse(cplx* tile, Row Q, unsigned T, unsigned P, unsigned log2, W tw, unsigned wanted, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
 	const Passes passes = passes_of(log2);
-	unsigned done = 0;	/* steps undone */
+	unsigned done = but ? passes.steps(passes.count - 1) : 0;	/* steps undone */
 
-	for (unsigned i = passes.count; i-- > 0; ) {
+	for (unsigned i = passes.count - but; i-- > 0; ) {
 
 		const unsigned S = passes.steps(i);
 		const unsigned written = (0 == i) ? wanted : P;
@@ -627,12 +775,231 @@ MRLANG_DEVICE void power_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P,
 		case 1: steps<1>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
 		case 2: steps<2>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
 		case 3: steps<3>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
-		default: steps<4>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads); break;
+		default:
+			if (0 == done)
+				steps<4, true>::inverse(tile, Q, T, P, 0, tw, written, tid, nthreads);
+			else
+				steps<4>::inverse(tile, Q, T, P, done, tw, written, tid, nthreads);
 		}
 
 		MRLANG_SYNC();
 		done += S;
 	}
+}
+
+/* A line of which no more than a half is filled, or wanted, has its outermost
+ * step of two with zeros: nothing to add, a turn for each value.  Taken by itself
+ * it leaves 16 x 16 of 512 and not 8 x 8 x 8, a trip through shared memory less
+ * for half of the values.  bartorch's octet kernel (octet.cu) saved one by loading
+ * into registers.  Only where it makes the passes fewer, and without an odd
+ * factor, whose stage comes first. */
+MRLANG_DEVICE unsigned halved(Length l, unsigned filled)
+{
+	return ((1 == l.odd) && (2 * filled <= l.P) && (l.log2 > 4) && (1 == l.log2 % 4)) ? 1 : 0;
+}
+
+template <class W>
+MRLANG_DEVICE void half_forward(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned filled, unsigned tid, unsigned nthreads)
+{
+	for (unsigned k = tid; k < P / 2 * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+
+		cplx* const low = tile + (size_t)j * Q + c;
+		const cplx v = (j < filled) ? *low : czero();
+
+		if (j >= filled)
+			*low = v;
+
+		tile[(size_t)(P / 2 + j) * Q + c] = cmul(v, tw[j]);
+	}
+}
+
+template <class W>
+MRLANG_DEVICE void half_inverse(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
+{
+	for (unsigned k = tid; k < wanted * T; k += nthreads) {
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+
+		cplx* const low = tile + (size_t)j * Q + c;
+		*low = cadd(*low, cmulc(tile[(size_t)(P / 2 + j) * Q + c], tw[j]));
+	}
+}
+
+/* The factor 3 and the first two steps of two in one pass, twelve values to
+ * a thread, where the passes after it are fewer for that (`joined`).
+ *
+ * No turn between the two factors (the prime factor algorithm, Good 1958): value
+ * i = (4 a + 3 b) mod 12, frequency k is k mod 3 of the one and k mod 4 of the
+ * other.  They come out in the places of the two stages one by one: part k mod 3,
+ * k / 3 bit-reversed in it. */
+struct twelve {
+
+	MRLANG_DEVICE static constexpr unsigned value(unsigned a, unsigned b) { return (4 * a + 3 * b) % 12; }
+
+	/* The frequency that is p mod 3 and f mod 4, less p, by 3. */
+	MRLANG_DEVICE static constexpr unsigned within(unsigned p, unsigned f) { return ((f + 4 - p) * 3) % 4; }
+
+	/* `reversed` without its loop, or the compiler sees too late that the places are
+	 * known and puts the turns on the thread's stack. */
+	MRLANG_DEVICE static constexpr unsigned mirrored(unsigned b) { return ((b & 1) << 1) | (b >> 1); }
+
+	/* SIGN -1: one of the threes; the same back with 1. */
+	template <int SIGN>
+	MRLANG_DEVICE static void three(cplx& a, cplx& b, cplx& c)
+	{
+		const float half = .5f, s = SIGN * 0.86602540378443864676f;
+		const cplx sum = cadd(b, c), less = csub(b, c);
+		const cplx e = { a.x - half * sum.x, a.y - half * sum.y };
+
+		a = cadd(a, sum);
+		b = { e.x - s * less.y, e.y + s * less.x };
+		c = { e.x + s * less.y, e.y - s * less.x };
+	}
+
+	/* The turns of a value at place j of its N: w^(j p), and w^(3 j q) for q < 4. */
+	template <class W>
+	MRLANG_DEVICE static void turns(cplx (&part)[3], cplx (&step)[4], W tw, unsigned j)
+	{
+		part[1] = tw[j];
+		part[2] = tw[2 * j];
+		step[1] = tw[3 * j];
+		step[2] = tw[6 * j];
+		step[3] = cmul(step[1], step[2]);
+	}
+
+	template <class W>
+	MRLANG_DEVICE static void forward(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned filled, unsigned tid, unsigned nthreads)
+	{
+		const unsigned N = P / 12, by = (unsigned)((size_t)N * Q);
+
+		for (unsigned k = tid; k < N * T; k += nthreads) {
+
+			unsigned c, j;
+			split(k, T, &c, &j);
+
+			cplx* const at = tile + (size_t)j * Q + c;
+			cplx r[12], part[3], step[4];
+
+			MRLANG_UNROLL
+			for (unsigned i = 0; i < 12; i++)
+				r[i] = (j + i * N < filled) ? at[i * by] : czero();
+
+			MRLANG_UNROLL
+			for (unsigned b = 0; b < 4; b++)
+				three<-1>(r[value(0, b)], r[value(1, b)], r[value(2, b)]);
+
+			turns(part, step, tw, j);
+
+			MRLANG_UNROLL
+			for (unsigned p = 0; p < 3; p++) {
+
+				cplx v[4];
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++)
+					v[b] = r[value(p, b)];
+
+				butterfly<2>::forward(v);
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++) {
+
+					const unsigned q = within(p, mirrored(b));
+					cplx o = v[b];
+
+					if (0 != q)
+						o = cmul(o, step[q]);
+
+					if (0 != p)
+						o = cmul(o, part[p]);
+
+					at[(p * 4 + mirrored(q)) * by] = o;
+				}
+			}
+		}
+	}
+
+	template <class W>
+	MRLANG_DEVICE static void inverse(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
+	{
+		const unsigned N = P / 12, by = (unsigned)((size_t)N * Q);
+
+		for (unsigned k = tid; k < N * T; k += nthreads) {
+
+			unsigned c, j;
+			split(k, T, &c, &j);
+
+			if (j >= wanted)
+				continue;
+
+			cplx* const at = tile + (size_t)j * Q + c;
+			cplx r[12], part[3], step[4];
+
+			turns(part, step, tw, j);
+
+			MRLANG_UNROLL
+			for (unsigned p = 0; p < 3; p++) {
+
+				cplx v[4];
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++) {
+
+					const unsigned q = within(p, mirrored(b));
+					cplx o = at[(p * 4 + mirrored(q)) * by];
+
+					if (0 != q)
+						o = cmulc(o, step[q]);
+
+					if (0 != p)
+						o = cmulc(o, part[p]);
+
+					v[b] = o;
+				}
+
+				butterfly<2>::inverse(v);
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++)
+					r[value(p, b)] = v[b];
+			}
+
+			MRLANG_UNROLL
+			for (unsigned b = 0; b < 4; b++)
+				three<1>(r[value(0, b)], r[value(1, b)], r[value(2, b)]);
+
+			MRLANG_UNROLL
+			for (unsigned i = 0; i < 12; i++)
+				if (j + i * N < wanted)
+					at[i * by] = r[i];
+		}
+	}
+};
+
+template <class W>
+MRLANG_ONCE void twelve_forward(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned filled, unsigned tid, unsigned nthreads)
+{
+	twelve::forward(tile, Q, T, P, tw, filled, tid, nthreads);
+}
+
+template <class W>
+MRLANG_ONCE void twelve_inverse(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
+{
+	twelve::inverse(tile, Q, T, P, tw, wanted, tid, nthreads);
+}
+
+/* Steps of two that a pass before the others takes. */
+template <class L>
+MRLANG_DEVICE unsigned before(L l, unsigned filled)
+{
+	if constexpr (std::is_same<L, Heavy>::value)
+		return halved(l, filled);
+
+	return halved(l, filled) + l.joined;
 }
 
 /* The tile: element j of line c at tile[j * Q + c], T lines; `tw` holds
@@ -641,9 +1008,9 @@ MRLANG_DEVICE void power_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P,
  *
  * Forward: only the first `filled` elements of a line need be in the tile,
  * the rest count as zero.  Inverse: only the first `wanted` are sure to be
- * right afterwards. */
-template <class L>
-MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+ * right afterwards.  `but`: as above. */
+template <class L, class W>
+MRLANG_ONCE void forward(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned filled, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
 	const unsigned P = l.P;
 
@@ -656,9 +1023,14 @@ MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw
 		return;
 	}
 
+	const unsigned two = before(l, filled);
+
 	if (l.odd > 1) {
 
-		direct<L>::forward(tile, Q, T, P, P, l.outer, tw, filled, tid, nthreads);
+		if (0 == two)
+			direct<L>::forward(tile, Q, T, P, P, l.outer, tw, filled, tid, nthreads);
+		else if constexpr (!std::is_same<L, Heavy>::value)
+			twelve_forward(tile, Q, T, P, tw, filled, tid, nthreads);
 
 		if (l.outer != l.odd) {
 
@@ -668,13 +1040,19 @@ MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw
 
 		MRLANG_SYNC();
 		filled = P;
+
+	} else if (0 != two) {
+
+		half_forward(tile, Q, T, P, tw, filled, tid, nthreads);
+		MRLANG_SYNC();
+		filled = P;
 	}
 
-	power_forward(tile, Q, T, P, l.log2, tw, filled, tid, nthreads);
+	power_forward(tile, Q, T, P, l.log2 - two, tw, filled, tid, nthreads, but);
 }
 
-template <class L>
-MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+template <class L, class W>
+MRLANG_ONCE void inverse(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned wanted, unsigned tid, unsigned nthreads, unsigned but = 0)
 {
 	const unsigned P = l.P;
 
@@ -682,7 +1060,9 @@ MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw
 		return;
 
 	/* The forward passes undone in reverse. */
-	power_inverse(tile, Q, T, P, l.log2, tw, (1 == l.odd) ? wanted : P, tid, nthreads);
+	const unsigned two = before(l, wanted);
+
+	power_inverse(tile, Q, T, P, l.log2 - two, tw, ((1 == l.odd) && !two) ? wanted : P, tid, nthreads, but);
 
 	if (l.odd > 1) {
 
@@ -692,9 +1072,63 @@ MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw
 			MRLANG_SYNC();
 		}
 
-		direct<L>::inverse(tile, Q, T, P, P, l.outer, tw, wanted, tid, nthreads);
+		if (0 == two)
+			direct<L>::inverse(tile, Q, T, P, P, l.outer, tw, wanted, tid, nthreads);
+		else if constexpr (!std::is_same<L, Heavy>::value)
+			twelve_inverse(tile, Q, T, P, tw, wanted, tid, nthreads);
+
+		MRLANG_SYNC();
+
+	} else if (0 != two) {
+
+		half_inverse(tile, Q, T, P, tw, wanted, tid, nthreads);
 		MRLANG_SYNC();
 	}
+}
+
+/* `forward`, `op.mid` at every frequency as in `turned_round`, `inverse`, and a
+ * synchronisation.  The function is written into a run of eight or sixteen
+ * values, once for each: not for the few lengths with a last pass of two or four,
+ * nor where that pass is all and its line is not full. */
+template <class L, class W, class Start, class Op>
+MRLANG_DEVICE void there_and_back(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned filled, unsigned centred, unsigned live,
+		unsigned tid, unsigned nthreads, const Start& start, const Op& op)
+{
+	const Passes passes = passes_of(l.log2 - before(l, filled));
+	const unsigned last = passes.steps(passes.count - 1);
+	const bool round = !l.bare && (last >= 3) && (l.P > (1u << last));
+
+	forward(tile, Q, T, l, tw, filled, tid, nthreads, round ? 1 : 0);
+
+	if (!round) {
+
+		const unsigned up = centred ? l.P / 2 : 0;
+
+		for (unsigned k = tid; k < l.P * T; k += nthreads) {
+
+			unsigned c, e;
+			split(k, T, &c, &e);
+
+			if (c >= live)
+				continue;
+
+			cplx* const at = tile + (size_t)e * Q + c;
+			const unsigned f = order(l, e) + up;
+
+			*at = op.mid(start(c) + ((f < l.P) ? f : f - l.P), *at);
+		}
+
+	} else if (3 == last) {
+
+		turned_round<3>(tile, Q, T, l, centred, live, tid, nthreads, start, op);
+
+	} else {
+
+		turned_round<4>(tile, Q, T, l, centred, live, tid, nthreads, start, op);
+	}
+
+	MRLANG_SYNC();
+	inverse(tile, Q, T, l, tw, filled, tid, nthreads, round ? 1 : 0);
 }
 
 } // namespace mrlang_lines

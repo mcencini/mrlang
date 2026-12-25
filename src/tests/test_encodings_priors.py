@@ -310,7 +310,7 @@ def test_low_rank_blocks_that_do_not_divide_the_image(device, shape, axes, block
     assert (prior._table(shape, device) is None) == meets_itself
     for shift in range(0, max(block)):
         shifts = [(shift + d) % b for d, b in enumerate(block)]
-        prior._shifts = lambda _, shifts=shifts: shifts
+        prior._shifts = lambda *_, shifts=shifts: shifts
         leaf = x.to(torch.complex128).requires_grad_()
         moved = torch.roll(prior._extended(leaf, sizes), shifts, axes)
         want = _priors.low_rank_threshold(moved, t, block, axes)

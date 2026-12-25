@@ -412,18 +412,41 @@ def test_image_and_poses_fitted_together(device):
     assert rel(image, truth) < 0.1 * before
 
 
+def test_the_compilers_rotation(device, monkeypatch):
+    """A turn runs as the kernel the compiler makes, alone and between the shots."""
+    from mrlang import _rigid, _runtime
+
+    shape = SHAPE if device == "cpu" else (12, 24, 36)
+    turns, shifts = poses()
+    if _rigid._written([[0.1] * 3] * 5, shape, torch.device(device)) is None:
+        pytest.skip("a library without a rotation's kernel (tools/build_lines.py)")
+    x, coils = cplx(*shape, seed=3).to(device), maps(device, shape)
+    made = {}
+    for way in ("1", ""):
+        monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", way)
+        T = mr.RigidTransform(shape, VOXEL, turns[1], shifts[1])
+        before = _runtime.LINE_CALLS["fused"]
+        made[way] = [T(x), T.H(x)]
+        assert _runtime.LINE_CALLS["fused"] - before == (0 if way else 2)
+        E = mr.ShotSense(coils, masks(shape=shape).to(device), VOXEL)
+        made[way].append(E.posed(turns, shifts).N(x))
+    for by_hand, written in zip(made["1"], made[""], strict=True):
+        assert rel(written, by_hand) < 1e-6
+
+
 @pytest.mark.parametrize("more", ["masks", "basis", "weights", "phase", "kernels"])
 @pytest.mark.parametrize("kind", ["lattice", "random"])
 def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
-    """What a processor runs for a shot at rest is the kernel the compiler makes."""
-    if device != "cpu":
-        pytest.skip("a card has its kernels by hand")
+    """What runs for a shot at rest is the kernel the compiler makes."""
     from mrlang import _cost
 
+    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "0")  # a card asks with kernels
     monkeypatch.setattr(_cost, "columned", lambda *a: True)  # small as it is
     monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     g = torch.Generator().manual_seed(5)
-    lines, given = masks(kind), {}
+    # A card's kernels transform no line of odd length.
+    shape = SHAPE if device == "cpu" else (12, 24, 36)
+    lines, given = masks(kind, shape), {}
     if more == "weights":
         at = [m.nonzero() for m in lines]
         n = min(len(p) for p in at)
@@ -434,17 +457,18 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     if more == "basis":
         given["basis"] = torch.linalg.qr(cplx(SHOTS, 2, seed=8))[0].T
     elif more == "phase":
-        given["moving_phase"] = torch.polar(torch.ones(SHAPE), torch.rand(SHAPE))
-    coils = maps(device)
+        given["moving_phase"] = torch.polar(torch.ones(shape), torch.rand(shape))
+    coils = maps(device, shape)
     if more == "kernels":
-        coils = cplx(COILS, 4, 5, 6, seed=1)
-        given.update(kernels=True, image_shape=SHAPE)
+        coils = cplx(COILS, 4, 5, 6, seed=1).to(device)
+        given.update(kernels=True, image_shape=shape)
+    given = {k: v.to(device) if torch.is_tensor(v) else v for k, v in given.items()}
     E = mr.ShotSense(coils, voxel_size=VOXEL, **given)
     A = E.posed(*poses())
-    x = cplx(*A.ishape, seed=6)
+    x = cplx(*A.ishape, seed=6).to(device)
     got = A.N(x)
     if not any(t["normal"] for t in E._still.shots):
-        pytest.skip("lines_cpu without these forms (tools/build_lines.py)")
+        pytest.skip("a library without these forms (tools/build_lines.py)")
     assert rel(got, A.H(A(x))) < 1e-5
     monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
     assert rel(got, A.N(x)) < 1e-5
@@ -489,24 +513,40 @@ def test_solves_learn_the_poses(solve, device):
 
 
 def by_sums(E, x, turns, shifts):
-    """The normal operator of shots with any positions, summed over all voxels."""
+    """The normal operator of shots with any positions, summed over all voxels.
+    There and back by a NUFFT is no judge: on an A40 its gradient by the poses is up to
+    7e-3 off."""
     S = torch.stack([E._map(c) for c in range(COILS)])
     n = [torch.arange(m, device=x.device).double() - m // 2 for m in SHAPE]
     basis = torch.ones(1, SHOTS) if E._basis is None else E._basis
+    still, extent = E.coil_frame == "object", E._extent().to(x.device)
+    k, owner = E._positions()
     y = torch.zeros_like(x)
-    for s, k in enumerate(E.traj.to(x.device).double()):
+    for s in range(SHOTS):
+        at = k[owner == s].reshape(-1, 3)
         T = mr.RigidTransform(SHAPE, VOXEL, turns[s], shifts[s])
-        turned = torch.stack([T(v) for v in x.reshape(-1, *SHAPE)])
+        if still:  # the coils go along: the samples turn, their phase cancels
+            at, turned = at @ turns[s].to(at), x.reshape(-1, *SHAPE)
+        else:
+            turned = torch.stack([T(v) for v in x.reshape(-1, *SHAPE)])
+        at = at * extent
         b = basis[:, s].to(turned)
         e = [
-            torch.exp(-2j * torch.pi * k[:, 2 - a, None] * n[a] / SHAPE[a])
+            torch.exp(-2j * torch.pi * at[:, 2 - a, None] * n[a] / SHAPE[a])
             for a in range(3)
         ]
-        image = S * torch.einsum("r,rzyx->zyx", b, turned)
-        there = torch.einsum("sz,sy,sx,czyx->cs", *e, image.to(torch.complex128))
-        back = torch.einsum("sz,sy,sx,cs->czyx", *(f.conj() for f in e), there)
+        image = (S * torch.einsum("r,rzyx->zyx", b, turned)).to(torch.complex128)
+        there = torch.einsum("czyx,sx->czys", image, e[2])
+        there = torch.einsum("czys,sy->czs", there, e[1])
+        there = torch.einsum("czs,sz->cs", there, e[0])
+        back = torch.einsum("cs,sz->czs", there, e[0].conj())
+        back = torch.einsum("czs,sy->czys", back, e[1].conj())
+        back = torch.einsum("czys,sx->czyx", back, e[2].conj())
         back = (S.conj() * back).sum(0).to(turned) / math.prod(SHAPE)
-        y = y + torch.stack([T.H(v.conj() * back) for v in b]).reshape(x.shape)
+        parts = [v.conj() * back for v in b]
+        y = y + torch.stack(parts if still else [T.H(v) for v in parts]).reshape(
+            x.shape
+        )
     return y
 
 
@@ -533,13 +573,12 @@ def test_the_normal_operator_has_the_derivative_of_its_parts(more, coil_frame, d
         at, A = x.clone().requires_grad_(), E.posed(turns, shifts)
         if whole:
             y = A.N(at)
-        elif more != "lines" and coil_frame == "scanner":
-            # There and back by a NUFFT is no judge: on an A40 its gradient by the
-            # poses is up to 7e-3 off, that of the normal operator 5e-4.
+        elif more != "lines" or coil_frame == "object":
             y = by_sums(E, at, turns, shifts)
         else:
             y = A.H(A(at))
-        got.append((y.detach(), *torch.autograd.grad(y, (at, turns, shifts), g)))
+        given = torch.autograd.grad(y, (at, turns, shifts), g, materialize_grads=True)
+        got.append((y.detach(), *given))
     for one, other in zip(got[0][:3], got[1][:3], strict=True):
         assert rel(one, other) < 3e-3  # the accuracy of a NUFFT
     if coil_frame == "scanner":
@@ -594,7 +633,7 @@ def test_coils_that_move_learn_without_the_samples_of_all_coils(
     device, halves, monkeypatch
 ):
     """The gradient by the poses through the normal operator keeps the image alone,
-    also in an unrolled network, and is that of the samples written out."""
+    also in an unrolled network, and is that of sums over all voxels."""
     g = torch.Generator().manual_seed(4)
     monkeypatch.setattr(mr._rigid._TurnedNormal, "HALVES", halves)
     many = 2000  # samples of a shot
@@ -604,7 +643,8 @@ def test_coils_that_move_learn_without_the_samples_of_all_coils(
     x = cplx(*SHAPE, seed=6).to(device)
     leaves = [t.clone().requires_grad_() for t in poses()]
     A, sizes = E.posed(*leaves), []
-    want = torch.autograd.grad(A(x).abs().square().sum(), leaves, retain_graph=True)
+    want = (x.conj() * by_sums(E, x, *leaves)).real.sum()
+    want = torch.autograd.grad(want, leaves[:1])
 
     def keep(t):
         sizes.append(t.numel())

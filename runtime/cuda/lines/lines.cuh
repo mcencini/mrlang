@@ -25,10 +25,13 @@
  */
 #pragma once
 
+#include "climb.h"
 #include "fits.h"
 #include "transform.h"
 #include "../fitted.h"
 
+#include <functional>
+#include <initializer_list>
 #include <type_traits>
 
 #ifdef __CUDACC__
@@ -255,21 +258,10 @@ inline unsigned row_tile_for(unsigned P, unsigned asked)
 	return (row_tile_of(P) < 4) ? row_tile_of(P) : 4;
 }
 
-/* What the blocks of a pass hold: threads, and lines side by side. */
-struct Blocks {
-
-	unsigned threads;
-	unsigned lines;
-};
-
 /* The kinds of pass whose blocks are chosen: along an outer axis, along the
  * innermost, and along the innermost with a matrix across coefficients, a
  * block to a row (its lines are the coefficients: only threads to choose). */
 enum { PASS_STRIDED = 0, PASS_INNER = 1, PASS_MIXED = 2 };
-
-/* The lines for each processor from which on launches count as the same: four
- * blocks of sixteen. */
-#define MRLANG_LINES_FULL 64
 
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
  * nx; a line's elements are S apart and a block's row (by) is O from the
@@ -312,16 +304,21 @@ struct Outer {
 	size_t first;	/* the row the pass starts at, of all the rows */
 };
 
-/* The place, in the function the middle reads, of the frequency the
- * transform leaves at `e`.  Between a centred transform and its adjoint the
+/* The place, in the function the middle reads, of the frequency `k` (`period`), and
+ * of the one the transform leaves at `e`.  Between a centred transform and its adjoint the
  * modulations of the two cancel, for the even lengths taken here, and what
  * is left is the function read half a period on: F_c^H D F_c = F^H D' F
  * with D'[k] = D[(k + P / 2) mod P]. */
+MRLANG_DEVICE unsigned period(unsigned P, unsigned k, unsigned centred)
+{
+	const unsigned up = P - P / 2;
+
+	return !centred ? k : (k < up) ? k + P / 2 : k - up;
+}
+
 MRLANG_DEVICE unsigned place(Length l, unsigned e, unsigned centred)
 {
-	const unsigned k = order(l, e);
-
-	return centred ? (k + l.P / 2) % l.P : k;
+	return period(l.P, order(l, e), centred);
 }
 
 /* The other way about: where the transform leaves the frequency that the
@@ -370,9 +367,27 @@ MRLANG_DEVICE cplx* staged(cplx* smem, const cplx* table, Length l, unsigned tid
 	const unsigned P = l.P;
 
 	for (unsigned k = tid; (k < P) && (2 != l.bare); k += nthreads)
-		smem[k] = table[k];
+		smem[Roots::place(k)] = table[k];
 
-	return smem + P;
+	return smem + Roots::place(P - 1) + 1;
+}
+
+/* How a tile of T lines lies in the shared memory of `shared_of` (`Row`).  Lines
+ * along an outer axis are visited across, all T at one place and then the next;
+ * sixteen of them are spread as they are. */
+MRLANG_DEVICE Row row_across(unsigned T)
+{
+	return Row(T, (T < 16) ? ((T > 1) ? T / 2 : 1) : 0);
+}
+
+/* Those along the innermost axis are visited along, by all threads of a warp in one
+ * line.  Behind them T values more have room (`inner_block`). */
+MRLANG_DEVICE Row row_along(unsigned P, unsigned T)
+{
+	if (T >= 16)
+		return Row(T + 1);
+
+	return Row(T, ((P - 1) / 16 + (P - 1) / 8 * 3 + T <= P) ? 3 : 0);
 }
 
 /* A load or a store that is handed where the pass is -- the place along
@@ -494,7 +509,8 @@ template <class Op, class L>
 MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op& op, bool fwd, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads, size_t before = 0)
 {
-	const unsigned Q = T + 1;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const size_t x0 = bx * T;
@@ -520,7 +536,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 
 	if (fwd) {
 
-		forward(tile, Q, T, l, smem, filled, tid, nthreads);
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	} else {
 
@@ -532,7 +548,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 		}
 
 		MRLANG_SYNC();
-		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
+		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
 	}
 
 	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
@@ -553,7 +569,8 @@ template <class Op, class L>
 MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, bool fwd, unsigned centred, unsigned T, cplx* smem,
 		size_t bx, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1;
+	const Row Q = row_along(l.P, T);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
@@ -571,9 +588,9 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
 	MRLANG_SYNC();
 
 	if (fwd)
-		forward(tile, Q, T, l, smem, P, tid, nthreads);
+		forward(tile, Q, T, l, turns, P, tid, nthreads);
 	else
-		inverse(tile, Q, T, l, smem, P, tid, nthreads);
+		inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
 	for (unsigned k = tid; k < P; k += nthreads) {
 
@@ -593,19 +610,23 @@ template <class Op, class L>
 MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, const cplx* table, const Op& op,
 		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1;
+	const Row Q = row_along(l.P, T);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
-	/* Where each line's row of the function starts, in the column that pads the
-	 * tile (T <= P: row_tile_of): found once a line, and not once a value. */
-	size_t* const starts = reinterpret_cast<size_t*>(tile + T);
+	/* Where each line's row of the function starts, behind the tile or in the column
+	 * that pads it (T <= P: row_tile_of): found once a line, and not once a value. */
+	const bool padded = Q.pitch > T;
+	size_t* const starts = reinterpret_cast<size_t*>(tile + (padded ? 0 : (size_t)(P - 1) * Q) + T);
+	const unsigned apart = padded ? Q.pitch : 1;
 
-	for (unsigned c = tid; c < T; c += nthreads)
-		if (bx * T + c < rows)
-			starts[(size_t)c * Q] = natural(outer, bx * T + c) * P;
+	const unsigned live = (rows - bx * T < T) ? (unsigned)(rows - bx * T) : T;	/* lines */
+
+	for (unsigned c = tid; c < live; c += nthreads)
+		starts[c * apart] = natural(outer, bx * T + c) * P;
 
 	/* A line at a time, its neighbours in memory to neighbouring threads. */
 	ahead(T, filled, tid, nthreads,
@@ -613,20 +634,8 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, filled, tid, nthreads);
-
-	/* Where the transform leaves a frequency is the same in every line. */
-	for (unsigned k = tid; k < P; k += nthreads) {
-
-		const unsigned f = visited(k, P);
-		cplx* at = tile + (size_t)spot_of(l, f, outer.centred) * Q;
-
-		for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++)
-			at[c] = op.mid(starts[(size_t)c * Q] + f, at[c]);
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
+	there_and_back(tile, Q, T, l, turns, filled, outer.centred, live, tid, nthreads,
+		[&](unsigned c) { return starts[c * apart]; }, op);
 
 	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
 		if (bx * T + w.row < rows)
@@ -640,7 +649,8 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 template <class Op, class L>
 MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* table, const Op& op, cplx* smem, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = 2;
+	const Row Q = row_along(l.P, 1);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 	const unsigned filled = (n < P) ? (unsigned)n : P;
@@ -649,17 +659,7 @@ MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* tabl
 		tile[(size_t)j * Q] = op.load(j);
 
 	MRLANG_SYNC();
-	forward(tile, Q, 1, l, smem, filled, tid, nthreads);
-
-	for (unsigned f = tid; f < P; f += nthreads) {
-
-		const unsigned e = spot_of(l, f, centred);
-
-		tile[(size_t)e * Q] = op.mid(f, tile[(size_t)e * Q]);
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, 1, l, smem, filled, tid, nthreads);
+	there_and_back(tile, Q, 1, l, turns, filled, centred, 1, tid, nthreads, [](unsigned) { return (size_t)0; }, op);
 
 	for (unsigned j = tid; j < filled; j += nthreads)
 		op.store(j, tile[(size_t)j * Q]);
@@ -672,7 +672,7 @@ MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* tabl
  * they are an array indexed by a variable, which a card keeps in its
  * memory (268 loads and stores of it in the compiled pass). */
 template <unsigned R, class Op>
-MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, unsigned Q, unsigned many, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
+MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, Row Q, unsigned many, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
 {
 	const unsigned count = (0 != R) ? R : many;
 
@@ -695,7 +695,7 @@ MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, unsigned Q, unsigned ma
 }
 
 template <class Op>
-MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, unsigned Q, unsigned count, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
+MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, Row Q, unsigned count, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
 {
 	switch (count) {
 	case 2: middle_tile<2>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
@@ -720,7 +720,8 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads)
 {
 	const unsigned T = count;
-	const unsigned Q = T + 1;
+	const Row Q = row_along(l.P, T);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
@@ -731,12 +732,12 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 			tile[(size_t)j * Q + c] = B[c * apart + row * nx + j];
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, filled, tid, nthreads);
+	forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
+	inverse(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
@@ -792,12 +793,13 @@ struct Plain {
 
 /* The registers a kernel with a transform may take, for each of its threads: a
  * kernel has as many as its hungriest stage, whichever length it is given.
- * The stage of a factor of 31 would like 127; at 96 five blocks of 128 threads
- * fit a processor, not four, and that stage alone keeps five numbers in memory.
- * Without it 64 are enough for everything (ptxas -v, sm_86), and half as many
- * threads again fit.  cuFFTDx's kernels take 40 to 72. */
+ * The stage of a factor of 31 would like 127.  At 96 one more block of 128 threads
+ * fits a processor, but that stage keeps numbers on the stack: on an A40 a rotation of
+ * 32 x 432 x 496 took 2.48 ms so and takes 2.12, the short transform of a fold 0.243
+ * and 0.222, with the same memory.  Without it 64 are enough for everything
+ * (ptxas -v, sm_86).  cuFFTDx's kernels take 40 to 72. */
 #ifdef __maxnreg__
-#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 96))
+#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 128))
 #else
 #define MRLANG_REGISTERS(L)
 #endif
@@ -870,6 +872,21 @@ __global__ void each_kernel(size_t count, Op op)
 		op.store(g, op.load(g));
 }
 
+/* What is asked of the card's memory of launches (support.cu). */
+struct Asked {
+
+	unsigned long long launch;
+	int what[4];	/* kind, length, coefficients, lines: for people */
+	cudaStream_t stream;
+};
+
+/* The blocks of a launch where they were found on this card; `b`, by the rule, is left
+ * as it is otherwise.  A launch nobody has asked about yet is noted for the caller
+ * (mrlang_lines_news).  One that is being watched gets the blocks to try, from the
+ * climb that `start` makes; true: `timed` is to follow behind the launch. */
+bool found(const Asked& a, Blocks* b, const std::function<Climb(void)>& start);
+void timed(const Asked& a);
+
 /* No transform: every place loaded and stored, as a transform along one
  * axis has its line brought in and taken out. */
 #ifndef MRLANG_LINES_DX
@@ -891,15 +908,6 @@ inline unsigned spread(unsigned T, size_t lines, unsigned asked)
 
 	return T;
 }
-
-/* What was found best on this card for lines of length P in a launch of
- * `lines` of them, or zeros for the rule (support.cu).  A launch nobody has
- * asked about yet is noted, for the caller to try the ways there are
- * (mrlang_lines_wants, src/mrlang/_choices.py). */
-Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines);
-
-/* While `on`, every launch is taken for this one (trial.cu). */
-void trial(unsigned kind, unsigned P, unsigned count, unsigned few, bool on);
 
 /* What the driver's compiler made of a kernel: the most threads a block may
  * have (a large kernel may take more registers than a full block has), and
@@ -949,36 +957,31 @@ inline unsigned filling(int registers, size_t shared)
 	return MRLANG_WARP * (unsigned)((each < 4) ? 4 : ((each > 16) ? 16 : each));
 }
 
-/* The blocks of a launch: what mrlang_lines_tune asks for, else what was
- * found on this card, else the rule. */
-inline Blocks blocks_for(unsigned kind, unsigned P, unsigned count, size_t lines, Room room)
-{
-	const Tune& t = tune();
-	const unsigned asked = (PASS_STRIDED == kind) ? t.strided : t.inner;
-	const Blocks best = found(kind, P, count, lines);
-	Blocks b;
+#ifdef _MSC_VER
+#define MRLANG_WHO __FUNCSIG__
+#else
+#define MRLANG_WHO __PRETTY_FUNCTION__
+#endif
 
-	if (PASS_MIXED == kind)
-		b.lines = count;
-	else if ((0 == asked) && (0 != best.lines))
-		b.lines = (PASS_INNER == kind) ? row_tile_for(P, best.lines) : best.lines;
-	else if (PASS_INNER == kind)
-		b.lines = row_tile_for(P, asked);
-	else
-		b.lines = spread(tile_for(P, asked), lines, asked);
+/* The blocks of the launch that follows, by the rule or as found on this card.
+ * While they are being found the launch is timed, until this goes out of scope.
+ * `who` and the sizes tell it from others.  In one place for all kernels (blocks.cu):
+ * written into each of them it was 3 % of the library. */
+class Launch {
 
-	if ((0 != t.threads) || (0 != best.threads))
-		b.threads = (0 != t.threads) ? t.threads : best.threads;
-	else if ((0 == room.registers) || (0 == b.lines))
-		b.threads = threads_for(P);
-	else
-		b.threads = filling(room.registers, shared_of(P, b.lines));
+public:
 
-	if (b.threads > room.most)
-		b.threads = room.most / 32 * 32;
+	unsigned threads, lines;
 
-	return b;
-}
+	Launch(const char* who, std::initializer_list<unsigned long long> sizes, unsigned kind, unsigned P, unsigned count, size_t all, Room room, cudaStream_t s);
+	~Launch();
+	Launch(const Launch&) = delete;
+
+private:
+
+	Asked asked;
+	bool times = false;
+};
 
 /* `launch` with the length as the kind that has kernels of its own.  One kernel
  * for all lengths at 64 registers makes the library half as large, and was 6 to
@@ -1018,7 +1021,7 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsig
 
 		using L = decltype(l);
 		static const Room room = room_of(row_kernel<Op, L>);
-		const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows, room);
+		const Launch b(MRLANG_WHO, { l.P, rows, fwd }, PASS_INNER, l.P, 1, rows, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1484,7 +1487,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 
 		using L = decltype(l);
 		static const Room room = room_of(strided_kernel<Op, L>);
-		const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, m.nx * rows, room);
+		const Launch b(MRLANG_WHO, { l.P, m.nx, rows, m.S_in, m.n_in, m.n_out, fwd }, PASS_STRIDED, l.P, 1, m.nx * rows, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1506,7 +1509,7 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 
 		using L = decltype(l);
 		static const Room room = room_of(inner_kernel<Op, L>);
-		const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows, room);
+		const Launch b(MRLANG_WHO, { l.P, rows, nx }, PASS_INNER, l.P, 1, rows, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1532,8 +1535,10 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 		using L = decltype(l);
 		static const Room room = room_of(mixed_kernel<Op, L>);
 
+		const Launch b(MRLANG_WHO, { l.P, rows, nx, count }, PASS_MIXED, l.P, count, rows * count, room, stream);
+
 		l.bare = tune().bare;
-		mixed_kernel<Op, L><<<(unsigned)rows, blocks_for(PASS_MIXED, l.P, count, rows * count, room).threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+		mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
 		return true;
 	});
 }
@@ -1545,7 +1550,7 @@ bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t stream, size_t man
 
 		using L = decltype(l);
 		static const Room room = room_of(strided_many_kernel<Ops, L>);
-		const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, m.nx * many, room);
+		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1567,7 +1572,7 @@ bool pass_inner_many(size_t rows, size_t nx, Length l, const Outer& outer, Ops o
 
 		using L = decltype(l);
 		static const Room room = room_of(inner_many_kernel<Ops, L>);
-		const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows * many, room);
+		const Launch b(MRLANG_WHO, { l.P, rows, many, nx }, PASS_INNER, l.P, 1, rows * many, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1598,8 +1603,8 @@ bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Lengt
 		l.bare = tune().bare;
 
 		dim3 grid((unsigned)rows, (unsigned)many);
-		const unsigned threads = blocks_for(PASS_MIXED, l.P, count, rows * many * count, room).threads;
-		mixed_many_kernel<Ops, L><<<grid, threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
+		const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
+		mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
 		return true;
 	});
 }
@@ -1609,7 +1614,6 @@ bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Lengt
 /* The scratch volumes of the kernels of this library, kept between calls
  * and grown as needed; mrlang_lines_release frees them. */
 void* scratch(int slot, size_t bytes);
-size_t scratch_held(int slot);
 
 /* The stream the kernels run on: PyTorch's current one, set by the caller. */
 cudaStream_t stream(void);

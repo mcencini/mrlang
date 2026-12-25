@@ -1,13 +1,16 @@
-"""Adam: ``mr.adam`` against ``torch.optim.Adam``, also its fused update.
+"""``mr.adam`` against ``torch.optim.Adam``, also its fused update, and ``mr.lbfgs``
+against ``torch.optim.LBFGS``.
 
     python bench/descent.py update            # the update alone, by size
     python bench/descent.py image 128 4       # 1/2 ||A x - y||^2, 3-D Cartesian SENSE
     python bench/descent.py image 128 4 --device cuda --who misfit
+    python bench/descent.py lbfgs 128 4       # the same objective, six steps remembered
 
 ``image`` runs one of: ``torch`` and ``fused``, PyTorch's optimizers on a loss that
 applies mrlang's operator; ``normal``, the fused one on ``1/2 <x, N x> - <x, b>``, whose
 gradient takes no data; ``loss``, the first loss in ``mr.adam``; ``misfit``,
-``mr.Misfit``.  One case per process.  The memory is what the run adds at its peak to
+``mr.Misfit``.  ``lbfgs`` has ``torch``, ``loss`` and
+``misfit``.  One case per process.  The memory is what the run adds at its peak to
 what was held before, in MiB.
 """
 
@@ -35,6 +38,26 @@ def torch_adam(loss, x0, iters, step, fused):
         optimizer.step()
     x = x.detach()
     return x if x.is_complex() or not x0.is_complex() else torch.view_as_complex(x)
+
+
+def torch_lbfgs(loss, x0, iters):
+    x = x0.clone().requires_grad_()
+    optimizer = torch.optim.LBFGS(
+        *([x], 1, iters, 10 * iters),
+        tolerance_grad=0,
+        tolerance_change=0,
+        history_size=6,
+        line_search_fn="strong_wolfe",
+    )
+
+    def closure():
+        optimizer.zero_grad()
+        value = loss(x)
+        value.backward()
+        return value
+
+    optimizer.step(closure)
+    return x.detach()
 
 
 WHO = "torch", "fused", "normal", "loss", "misfit"
@@ -104,7 +127,7 @@ def update(n, device):
     print(f"{n:>9}", *(f"{r - call:10.1f}" for r in rows), flush=True)
 
 
-def image(n, coils, device, who, iters):
+def image(n, coils, device, who, iters, solver):
     from solves import problem
 
     A, b = problem(n, coils, device)
@@ -134,10 +157,18 @@ def image(n, coils, device, who, iters):
         "fused": lambda i: torch_adam(loss, x0, i, 0.02, True),
         "loss": lambda i: mr.adam(lambda x: loss(x), x0, iters=i, step=0.02),
         "misfit": lambda i: mr.adam(loss, x0, iters=i, step=0.02),
-    }[who]
+    }
+    if solver == "lbfgs":
+        fixed = {"ftol": -1.0, "gtol": 0.0}
+        run = {
+            "torch": lambda i: torch_lbfgs(loss, x0, i),
+            "loss": lambda i: mr.lbfgs(lambda x: loss(x), x0, iters=i, **fixed),
+            "misfit": lambda i: mr.lbfgs(loss, x0, iters=i, **fixed),
+        }
+    run = run[who]
     run(2)  # plans
     with Peak(device) as peak:
-        run(3)
+        run(8 if solver == "lbfgs" else 3)  # with a full history
     start = time.perf_counter()
     x = run(iters)
     value = float(loss(x))  # waits for a card
@@ -151,7 +182,7 @@ def image(n, coils, device, who, iters):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("case", choices=["update", "image"])
+    p.add_argument("case", choices=["update", "image", "lbfgs"])
     p.add_argument("n", type=int, nargs="?", default=128)
     p.add_argument("coils", type=int, nargs="?", default=4)
     p.add_argument("--device", default="cpu")
@@ -163,11 +194,11 @@ if __name__ == "__main__":
         for n in (8, 1000, 100_000, 10_000_000):
             update(n, torch.device(a.device))
     elif a.who:
-        image(a.n, a.coils, torch.device(a.device), a.who, a.iters)
+        image(a.n, a.coils, torch.device(a.device), a.who, a.iters, a.case)
     else:
         # So that glibc gives blocks back, and the peak is that of the arrays.
         env = {**os.environ, "MALLOC_MMAP_THRESHOLD_": "1048576"}
-        for who in WHO:
+        for who in WHO if a.case == "image" else ("torch", "loss", "misfit"):
             subprocess.run(
                 [sys.executable, *sys.argv, "--who", who], check=True, env=env
             )

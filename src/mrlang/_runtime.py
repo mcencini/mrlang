@@ -106,7 +106,7 @@ def kernel_path(name: str) -> pathlib.Path:
     # A folder named by MRLANG_KERNELS is used alone.
     if path.is_file() or "MRLANG_KERNELS" in os.environ or "_cuda." not in name:
         return path
-    theirs = (folder / name for folder in _cuda_packages())
+    theirs = (_packed.unpacked(folder / name) for folder in _cuda_packages())
     return next((p for p in theirs if p.is_file()), path)
 
 
@@ -116,7 +116,7 @@ def card_libraries() -> list[pathlib.Path]:
     if "MRLANG_KERNELS" not in os.environ:
         folders += _cuda_packages()
     found = {p for folder in folders for p in folder.glob("*_cuda.so")}
-    for packed in _KERNEL_DIR.glob("*_cuda.so.xz"):
+    for packed in (p for folder in folders for p in folder.glob("*_cuda.so.xz")):
         library = packed.with_suffix("")
         found.discard(library)  # an old one, where a new one cannot be written
         found |= {p for p in [_packed.unpacked(library)] if p.is_file()}
@@ -296,44 +296,44 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
     return _NUFFT[kind]
 
 
-_LOW_RANK: dict[str, ctypes.CDLL | None] = {}
+_ON_BLOCKS: dict[tuple[str, str], ctypes.CDLL | None] = {}
+
+
+def _on_blocks(name: str, kind: str) -> ctypes.CDLL | None:
+    """A module that does something to every block of an image in place, as cut by
+    the table of runtime/blocks.h, or None where it is not built."""
+    if (name, kind) not in _ON_BLOCKS:
+        lib = None
+        path = _file(name, kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
+            last = ctypes.c_int if kind == "cpu" else ctypes.c_void_p
+            head = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_float]
+            fn = getattr(lib, f"mrlang_{kind}_{name}")
+            fn.restype = ctypes.c_char_p  # null, or what went wrong
+            fn.argtypes = [*head, ctypes.c_void_p, last]
+            fn = getattr(lib, f"mrlang_{kind}_{name}_room")
+            fn.restype = ctypes.c_int64
+            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            fn = getattr(lib, f"mrlang_{kind}_{name}_derivative")
+            fn.restype = ctypes.c_char_p
+            fn.argtypes = [*head, *(ctypes.c_void_p,) * 3, last]
+        _ON_BLOCKS[name, kind] = lib
+    return _ON_BLOCKS[name, kind]
 
 
 def low_rank_library(kind: str) -> ctypes.CDLL | None:
     """The module that shrinks the singular values of image blocks in place
     (runtime/low_rank.h), or None where it is not built."""
-    if kind not in _LOW_RANK:
-        lib = None
-        path = _file("low_rank", kind) if kind in ("cpu", "cuda") else None
-        if path is not None and path.is_file():
-            if kind == "cpu":
-                _preload_openmp()
-            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
-            fn = getattr(lib, f"mrlang_{kind}_low_rank")
-            fn.restype = ctypes.c_char_p  # null, or what went wrong
-            fn.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_float,
-                ctypes.c_void_p,
-                ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
-            ]
-            fn = getattr(lib, f"mrlang_{kind}_low_rank_room")
-            fn.restype = ctypes.c_int64
-            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
-            fn = getattr(lib, f"mrlang_{kind}_low_rank_derivative")
-            fn.restype = ctypes.c_char_p
-            fn.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_float,
-                *(ctypes.c_void_p,) * 3,
-                ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
-            ]
-        _LOW_RANK[kind] = lib
-    return _LOW_RANK[kind]
+    return _on_blocks("low_rank", kind)
+
+
+def block_transform_library(kind: str) -> ctypes.CDLL | None:
+    """The module that shrinks a transform of image blocks in place
+    (runtime/block_transform.h), or None where it is not built."""
+    return _on_blocks("block_transform", kind)
 
 
 _WAVELET: dict[str, ctypes.CDLL | None] = {}
@@ -438,6 +438,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("downhill", i64, [ptr, ptr]),
                 ("layer", i64, [ptr]),
                 ("descent", i64, [ptr]),
+                ("lbfgs", i64, [ptr]),
                 ("halve", None, [ptr, ptr, i64]),
                 ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
@@ -447,7 +448,9 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             ):
                 if wide and name.startswith("varpro"):
                     continue
-                fn = getattr(lib, f"mrlang_{kind}_{name}")
+                fn = getattr(lib, f"mrlang_{kind}_{name}", None)
+                if fn is None and name == "lbfgs":  # of a library built before it
+                    continue
                 fn.restype, fn.argtypes = result, args + where
             if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
                 lib.mrlang_cpu_shrink.restype = None
@@ -502,13 +505,16 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
             bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]
             turn = getattr(lib, f"mrlang_{kind}_turn_on")
-            turn.argtypes, turn.restype = [
-                ptr,
-                ptr,
-                ctypes.c_int64,
-                ptr,
-                last,
-            ], fn.restype
+            turn.argtypes, turn.restype = (
+                [
+                    ptr,
+                    ptr,
+                    ctypes.c_int64,
+                    ptr,
+                    last,
+                ],
+                fn.restype,
+            )
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 
@@ -719,6 +725,9 @@ def kernel(
             raise
     if fn is not None:
         fn.restype = None
+    if not double and kind == "cuda" and "mri.dwt" in text and "mri.fft" not in text:
+        # Whole levels at once (runtime/cuda/lines/wavelet.cuh), always the faster way.
+        return _line_kernel(text, fn) or fn
     if double or not ("mri.fft" in text or "mri.fold" in text):
         return fn
     # A form with a centred transform has a line kernel in its even
@@ -867,8 +876,14 @@ def _lines_entries(lib):
     lib.mrlang_lines_ends.restype = None
     lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_marked_wait.restype = ctypes.c_int
-    # Blocks are chosen for the passes with our own transform (trial.cu).
-    lib.chooses = hasattr(lib, "mrlang_lines_try")
+    # Blocks are found for the passes with our own transform (climb.h).
+    lib.chooses = hasattr(lib, "mrlang_lines_news")
+    if lib.chooses:
+        lib.mrlang_lines_watch.argtypes = [ctypes.c_ulonglong]
+        lib.mrlang_lines_watch.restype = None
+        both = [ctypes.c_int, ctypes.c_int]
+        lib.mrlang_lines_blocks.argtypes = [ctypes.c_ulonglong, *both]
+        lib.mrlang_lines_blocks_forget.restype = None
     return lib
 
 
@@ -1264,8 +1279,8 @@ def _line_kernel(text: str, plain, libraries=None):
         LINE_CALLS["fused"] += 1
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
-        # Launches it met for the first time on this card: which blocks suit
-        # them is tried once and kept (``_choices.blocks``).
+        # Launches it met for the first time on this card, and blocks it found
+        # to suit them (``_choices.blocks``).
         if lib.chooses:
             from . import _choices
 

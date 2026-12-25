@@ -185,6 +185,9 @@ struct System {
   const Program *inverse; // the preconditioner, near K^-1, or null
   const Grid *grid;       // the differences G of terms rho G^H G, or null
   const Parts *parts;     // to solve for a few places at a time (parts.h), or null
+  // What rounding leaves of the residual, as a share of the tolerance, or zero: a part
+  // of an image, whose tolerance follows from the whole, has the rounding of the whole.
+  double noise;
 };
 
 inline void **buffers_of(const System &K) { return K.normal->buffers; }
@@ -263,7 +266,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     return solve_apart(v, *K.parts, static_cast<cx *>(buffers[CG_X]),
                        static_cast<cx *>(buffers[CG_R]), n, started != 0, started == READY, tol,
                        [&](System few, int64_t m, double limit) {
-                         few.rho = K.rho, few.lam = K.lam;
+                         few.rho = K.rho, few.lam = K.lam, few.noise = K.noise;
                          return cg(v, few, m, from, limit, iters, check, drop);
                        });
   }
@@ -287,6 +290,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   }
   const bool plain = K.inverse == nullptr;
   void *z = plain ? r : buffers[K.z];
+  v.solving(plain);
   if (plain) {
     v.start(r, p, started, n); // p = r;  rs = |r|^2;  size = rs unless started
   } else {
@@ -297,6 +301,11 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     v.lead(r, z, p, started, n); // p = z;  rs = <r, z>;  size = |r|^2 unless started
   }
   double first = -1;
+  // Only a system that nothing regularizes can be singular.  As READY without a
+  // tolerance nobody has written SIZE.
+  const bool guarded = K.rho == 0 && K.lam == 0 && (started != READY || tol > 0);
+  if (guarded && !started && plain) // else |r|^2 is not known yet; a warm start moves
+    v.guarded(K.noise * tol);
   for (int64_t i = 0; i < iters; ++i) {
     // q = K p;  pq = <p, q>: in the operator's own last store where it can.
     Ends *const ends = K.count || differences ? nullptr : K.normal->ends;
@@ -324,6 +333,8 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     }
     // x waits for the pass that reads p anyway.
     v.turn(x, z, p, last, n); // x += a p;  unless last: p = z + (rs' / rs) p
+    if (guarded && i == 0)
+      v.guarded(K.noise * tol);
     if (done)
       return linear.add(i + 1, true);
   }
@@ -356,11 +367,11 @@ inline double largest(const std::vector<double> &d, const std::vector<double> &e
 /// gradients from a random right-hand side, whose scalars are the tridiagonal
 /// matrix.  12 products come closer to it than 30 of BART's `power`, which
 /// looks at the last vector alone (at most 1.4 % below against 3.7 over six
-/// encodings).  The buffers are those of `cg`: x is zero and r the start.
+/// encodings).  The buffers are those of `cg`, but x is not used; r is the start.
 /// Negative: a host step failed.
 template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t iters) {
   void **buffers = A.buffers;
-  void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
+  void *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   const auto trips = v.trips(A);
   std::vector<double> d, e;
   double kept = 0, first = 0; // beta / alpha of the step before; |r|^2 at the start
@@ -370,13 +381,14 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
   if (apply(v, A, CG_R, CG_Q))
     return -1;
   v.combine(false, 1, q, r, n);
+  v.solving(true);
   v.start(r, p, false, n);
   for (int64_t i = 1; i < std::max<int64_t>(iters, 2); ++i) {
     if (apply(v, A, CG_P, CG_Q))
       return -1;
     v.curvature(p, q, nullptr, 0, 0, n);
     v.reduce(r, q, n);
-    v.turn(x, r, p, false, n);
+    v.turn(nullptr, r, p, false, n);
     double s[3];
     v.moved(s);
     const double pq = s[0], old = s[1], fresh = s[2];
@@ -408,6 +420,7 @@ enum ProxKind : int32_t {
   PROX_TANGENT = 6, // the derivative of PROX_SOFT, at a point
   PROX_ABOVE = 7,   // z is real, and at least `weight`
   PROX_LIST = 8,    // `count` steps one after the other, each on a part of z
+  PROX_AVERAGE = 9, // the mean of `count` steps, each `count` times as long, on one z
 };
 
 constexpr int MAX_RANK = 8;
@@ -430,9 +443,10 @@ struct Prox {
   const int64_t *shifts; // rank numbers per application, or null
   int64_t shift_count;   // applications there are shifts for
   int64_t coefficients;  // the buffer for those of PROX_WAVELET; for
-                         // PROX_LOW_RANK its working memory, else -1
+                         // PROX_LOW_RANK its working memory, for PROX_AVERAGE see
+                         // `average`, else -1
   void *point;           // PROX_TANGENT: where the derivative is taken
-  Prox *each;            // PROX_LIST: none of them PROX_HOST
+  Prox *each;            // PROX_LIST, PROX_AVERAGE: none of them PROX_HOST
   int64_t from;          // in such a list, the first entry of its part
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
   void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
@@ -450,23 +464,78 @@ struct Hooks {
   Tune tune;
 };
 
+template <class V>
+int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, int64_t turn,
+         const Hooks &hooks);
+
+/// Steps work in the same memory, each with a layout of its own: one that does so
+/// begins when those before it have ended.
+template <class V> struct InTurn {
+  V &v;
+  int64_t used = 0;
+  InTurn(V &v, const Prox &g) : v(v) {
+    for (int64_t j = 0; j < g.count; ++j)
+      used += g.each[j].coefficients >= 0;
+  }
+  void next(const Prox &g) {
+    if (used > 1 && g.coefficients >= 0)
+      v.flush();
+  }
+};
+
+/// The proximal average (Bauschke et al., SIAM J Optim 2008; 19:766-785; Yu, NIPS 2013):
+/// every step from the same z.  The working memory holds the sum so far; from three
+/// steps on, the copy of z that the next one is for; then what the steps work in.
+template <class V>
+int average(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, int64_t turn,
+            const Hooks &hooks) {
+  void *const given = buffers[z], *const work = buffers[g.coefficients];
+  cx *const image = static_cast<cx *>(given) + g.from;
+  cx *const sum = static_cast<cx *>(work), *const copy = g.count > 2 ? sum + g.size : sum;
+  buffers[g.coefficients] = copy + g.size;
+  InTurn<V> turns(v, g);
+  int bad = 0;
+  for (int64_t j = 0; j < g.count && !bad; ++j) {
+    cx *const here = j == g.count - 1 ? image : j ? copy : sum;
+    if (here != image)
+      v.combine(false, 1, image, here, g.size);
+    buffers[z] = here;
+    turns.next(g.each[j]);
+    bad = prox(v, buffers, g.each[j], index, z, step * double(g.count), turn, hooks);
+    if (here == copy && here != sum)
+      v.combine(true, 1, copy, sum, g.size);
+  }
+  buffers[z] = given;
+  buffers[g.coefficients] = work;
+  const real part = real(1) / real(g.count);
+  if (!bad)
+    v.assign(Sum<2>{{image, sum}, {part, part}}, image, g.size);
+  return bad;
+}
+
+/// What `g` works in is this buffer.
+inline void works_in(Prox &g, int64_t buffer) {
+  if (g.coefficients >= 0)
+    g.coefficients = buffer;
+  for (int64_t j = 0; g.each && j < g.count; ++j)
+    works_in(g.each[j], buffer);
+}
+
 /// The buffer z becomes prox(z).
 template <class V>
 int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, int64_t turn,
          const Hooks &hooks) {
   if (g.kind == PROX_LIST) {
-    int used = 0;
-    for (int64_t j = 0; j < g.count; ++j)
-      used += g.each[j].coefficients >= 0;
+    InTurn<V> turns(v, g);
     for (int64_t j = 0; j < g.count; ++j) {
-      const bool shares = used > 1 && g.each[j].coefficients >= 0;
-      if (shares) // they lie otherwise there than those of the step before
-        v.flush();
+      turns.next(g.each[j]);
       if (int bad = prox(v, buffers, g.each[j], index, z, step, turn, hooks))
         return bad;
     }
     return 0;
   }
+  if (g.kind == PROX_AVERAGE)
+    return average(v, buffers, g, index, z, step, turn, hooks);
   const double t = g.weight * step;
   const int64_t *shift =
       g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : nullptr;
@@ -1452,7 +1521,7 @@ struct Newton {
 inline void drawn(Prox &g, int64_t turns) {
   if (g.shifts && g.shift_count > turns)
     g.shifts += turns * g.rank, g.shift_count -= turns;
-  for (int64_t j = 0; g.kind == PROX_LIST && j < g.count; ++j)
+  for (int64_t j = 0; g.each && j < g.count; ++j)
     drawn(g.each[j], turns);
 }
 

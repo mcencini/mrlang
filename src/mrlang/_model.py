@@ -25,7 +25,16 @@ from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
 from ._precond import Voxelwise, around
 from ._sequences import SequenceModel, jacobian_room
-from ._solvers import _dot, _fista_solution, _reaches, _run_fista, admm, cg, max_eig
+from ._solvers import (
+    _dot,
+    _fista_solution,
+    _one_prior,
+    _reaches,
+    _run_fista,
+    admm,
+    cg,
+    max_eig,
+)
 from ._torchop import TorchOp
 
 
@@ -632,6 +641,7 @@ class IRGNMBlock(torch.nn.Module):
         self.redu = torch.nn.Parameter(torch.tensor(float(redu)), False)
         self.alpha_min = float(alpha_min)
         self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
+        _one_prior(prior, "irgnm", "inner= with mr.admm")
         if inner is not None and precond is not None:
             raise ValueError("a preconditioner goes to the solver in inner")
         voxelwise = isinstance(precond, Voxelwise)
@@ -780,7 +790,9 @@ class IRGNMBlock(torch.nn.Module):
             )
         alpha = float(self.weight(k))
         with torch.set_grad_enabled(recorded):
-            M, rho = normal.within(self.precond.rho, alpha)
+            M, rho, hold = normal.within(self.precond, alpha, recorded)
+            if hold:  # back to where the step begins
+                normal, b = normal + hold * Identity(x.shape), b.add_(x, alpha=hold)
             how = dict(rho=rho / alpha, precond=M, x0=x, alpha=1.0)
             turns = dict(iters=self.precond.iters, cg_iters=self.precond.cg_iters)
             how |= turns | {"cg_tol": 1e-7}

@@ -312,7 +312,7 @@ def test_blocks_without_one(device):
     assert made(A.N, b) is not None
     assert made(A.N, b, mr.ADMMBlock(prior, precond=None)) is None
     assert made(A.N, b, mr.ADMMBlock(prior).settled()) is None
-    with Keeping(1, 1 << 30).active():
+    with Keeping(1, b.nbytes).active():
         assert made(A.N, b) is None
     grid = mr.Coils(smooth_maps(4, 96, 96).to(device), (96, 96))
     grid = mr.FFT((4, 96, 96), axes=(-2, -1)) @ grid
@@ -587,3 +587,45 @@ def test_the_one_admm_makes_leaves_the_solution(name, device):
         assert rel(got, want) < 5e-3
     made = _precond.chosen(A, b, device, 30)
     assert made is not None and made.once
+
+
+def test_a_training_step_counts_what_its_blocks_make(monkeypatch):
+    """Of the memory that is given to an unrolled network."""
+    from mrlang._keeping import Keeping
+
+    monkeypatch.setattr(_precond, "_SMALL", 0)
+    A = ENCODINGS[CHOSEN[0]]()
+    b = torch.zeros(A.ishape, dtype=torch.complex64)
+    block = mr.ADMMBlock(mr.priors.L1(0.1))
+    size = _precond.held(A.N, b, once=False)
+    assert size > 0
+    for memory, made in ((8 * size, True), (8 * size - 8, False)):
+        plan = Keeping(4, memory)
+        with plan.active():
+            state = block.start(A.N, b)
+        assert (state.linear.precond is not None) == made
+        assert plan.memory == memory - made * size
+
+
+def test_a_spent_spectrum_is_not_read_again(monkeypatch):
+    monkeypatch.setattr(_precond, "_SMALL", 0)
+    A, b, top = problem("radial", torch.device("cpu"))
+    M = _precond.chosen(A.N, b, b.device)
+    assert M.once
+    mr.cg(A.N, b, lam=0.01 * top, iters=3, precond=M)
+    with pytest.raises(RuntimeError, match="one linear system"):
+        mr.cg(A.N, b, lam=0.01 * top, iters=3, precond=M)
+
+
+@pytest.mark.parametrize(
+    "how, made",
+    [({}, True), ({"cg_iters": 5}, True), ({"cg_iters": 5, "cg_tol": 0.0}, False)],
+)
+def test_layers_with_a_fixed_number_of_steps_make_no_preconditioner(
+    how, made, monkeypatch
+):
+    monkeypatch.setattr(_precond, "_SMALL", 0)
+    A, b, _ = problem("radial", torch.device("cpu"))
+    N = A.N
+    mr.Unrolled(mr.ADMMBlock(mr.priors.L1(0.01), rho=0.5, **how), 2)(N, b)
+    assert any("circulant" in k for k in N._kept if isinstance(k, tuple)) == made

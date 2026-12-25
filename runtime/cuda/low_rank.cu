@@ -27,8 +27,18 @@ size_t scratch_bytes(int k, int matrices) {
 
 unsigned blocks(int64_t n) { return unsigned(std::min<int64_t>(n, 65535)); }
 
+/// A loop up to a number known here is written out: an array that a loop's count asks
+/// for lies on the thread's stack, in the card's memory.
+#define EVERY(i, from, to) _Pragma("unroll") for (int i = from; i < to; ++i)
+
 /// Few joint entries: every thread sums the products of its own voxels.
 constexpr int FEW = 8;
+
+/// Up to this many a thread takes a whole matrix by itself (`k_shrink`), and holds its
+/// arrays on the stack from 5 on; more are shared out in a block (`k_shrink_together`).
+#ifndef MRLANG_ALONE
+#define MRLANG_ALONE 8
+#endif
 
 } // namespace
 
@@ -174,13 +184,13 @@ gram_by_voxels(const Threads &team, const Problem &p, const int64_t *start, cons
     const int64_t o = far(p, start, v);
     cx x[K], d[K];
     const bool given = !ALONG || inside(p, start, v);
-    for (int i = 0; i < K; ++i) {
+    EVERY(i, 0, K) {
       x[i] = base[o + rows[i]];
       if (ALONG)
         d[i] = given ? along[o + rows[i]] : cx{0.f, 0.f};
     }
-    for (int i = 0; i < K; ++i)
-      for (int j = i; j < K; ++j) {
+    EVERY(i, 0, K)
+      EVERY(j, i, K) {
         count(0, i, j, x[i] * conj(x[j]));
         if (ALONG)
           count(1, i, j, d[i] * conj(x[j]) + x[i] * conj(d[j]));
@@ -188,16 +198,17 @@ gram_by_voxels(const Threads &team, const Problem &p, const int64_t *start, cons
   });
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   for (int apart = 16; apart; apart /= 2)
-    for (int e = 0; e < ENTRIES; ++e)
+    EVERY(e, 0, ENTRIES)
       sums[e] += __shfl_xor_sync(~0u, sums[e], apart);
   // Until G and V are there, the warps' sums lie in their place.
   float *const all = reinterpret_cast<float *>(w.G);
   static_assert(WARPS * ENTRIES <= 4 * N * N, "two matrices hold the sums of all warps");
-  for (int e = lane; e < ENTRIES; e += 32)
-    all[warp * ENTRIES + e] = sums[e];
+  EVERY(e, 0, ENTRIES)
+    if (e % 32 == lane)
+      all[warp * ENTRIES + e] = sums[e];
   team.sync();
   if (team.first()) {
-    for (int e = 0; e < ENTRIES; ++e) {
+    EVERY(e, 0, ENTRIES) {
       float sum = 0.f;
       for (int q = 0; q < WARPS; ++q)
         sum += all[q * ENTRIES + e];
@@ -206,8 +217,8 @@ gram_by_voxels(const Threads &team, const Problem &p, const int64_t *start, cons
     for (int field = 0; field < FIELDS; ++field) {
       const auto at = [&](int e) { return sums[field * K * K + e]; };
       cx *const to = field ? third(w) : w.G;
-      for (int i = 0; i < K; ++i)
-        for (int j = 0; j < K; ++j)
+      EVERY(i, 0, K)
+        EVERY(j, 0, K)
           to[i * N + j] = hermitian<float>(at, K, i, j);
     }
   }
@@ -241,13 +252,13 @@ __device__ __forceinline__ double derive_block(const Problem &p, int64_t b, int6
     if (!inside(p, start, v))
       return;
     cx x[K + 1], d[K + 1];
-    for (int i = 0; i < k; ++i) {
+    EVERY(i, 0, K) {
       x[i] = base[o + rows[i]];
       d[i] = along[o + rows[i]];
     }
-    for (int i = 0; i < k; ++i) {
+    EVERY(i, 0, K) {
       cx sum{0.f, 0.f};
-      for (int j = 0; j < k; ++j)
+      EVERY(j, 0, K)
         sum = sum + w.G[i * n + j] * d[j] + Q[i * n + j] * x[j];
       deliver(p, base + o + rows[i], sum);
     }
@@ -258,9 +269,9 @@ __device__ __forceinline__ double derive_block(const Problem &p, int64_t b, int6
       if (inside(p, start, v))
         return;
       const int64_t o = far(p, start, v);
-      for (int i = 0; i < k; ++i) {
+      EVERY(i, 0, K) {
         cx sum{0.f, 0.f};
-        for (int j = 0; j < k; ++j)
+        EVERY(j, 0, K)
           sum = sum + Q[i * n + j] * base[o + rows[j]];
         atomicAdd(&along[o + rows[i]].x, sum.x);
         atomicAdd(&along[o + rows[i]].y, sum.y);
@@ -305,11 +316,11 @@ __device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_
       return;
     cx *const column = base + far(p, start, v);
     cx x[K + 1];
-    for (int i = 0; i < k; ++i)
+    EVERY(i, 0, K)
       x[i] = column[rows[i]];
-    for (int i = 0; i < k; ++i) {
+    EVERY(i, 0, K) {
       cx sum{0.f, 0.f};
-      for (int j = 0; j < k; ++j)
+      EVERY(j, 0, K)
         sum = sum + w.G[i * n + j] * x[j];
       deliver(p, column + rows[i], sum);
     }
@@ -406,27 +417,35 @@ __global__ void k_grams(Everywhere s, int64_t first, float *F, const cx *saved, 
 __global__ void k_sums(float *F, int64_t n, int64_t inner, int side, bool around, int64_t count) {
   const int more = side - 1;
   const int64_t spans = (inner + blockDim.x - 1) / blockDim.x;
-  float ring[MAX_SIDE], head[MAX_SIDE];
+  // Asked for by a number known at run time: in shared memory, not on the stack.
+  const int me = threadIdx.x, threads = blockDim.x;
+  float *const held = reinterpret_cast<float *>(scratch);
+  const auto ring = [&](int j) -> float & { return held[j * threads + me]; };
+  const auto head = [&](int j) -> float & { return held[(side + j) * threads + me]; };
   for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
     const int64_t x = b % spans * blockDim.x + threadIdx.x;
     if (x >= inner)
       continue;
     float *const f = F + b / spans * (around ? n : n + more) * inner + x;
-    for (int j = 0; j < side; ++j)
-      head[j] = ring[j] = f[j * inner];
+    for (int j = 0; j < side; ++j) {
+      ring(j) = f[j * inner];
+      if (around)
+        head(j) = ring(j);
+    }
     float before = 0.f;
     int j = 0;
     for (int64_t i = 0; i < n; ++i) {
       if (j == 0) { // ring: the stretch from i on; make each the sum to its end
         for (int r = more - 1; r >= 0; --r)
-          ring[r] += ring[r + 1];
+          ring(r) += ring(r + 1);
         before = 0.f;
       }
-      f[i * inner] = ring[j] + before;
+      f[i * inner] = ring(j) + before;
       if (i + side < n + more) {
         const int64_t next = i + side;
-        ring[j] = around && next >= n ? head[next - n] : f[next * inner];
-        before += ring[j];
+        const float value = around && next >= n ? head(int(next - n)) : f[next * inner];
+        ring(j) = value;
+        before += value;
       }
       j = j == more ? 0 : j + 1;
     }
@@ -530,14 +549,18 @@ __global__ void k_write(Everywhere s, int64_t first, const float *F, int64_t cou
     const int64_t offset =
         (first + at.plane) * s.stride[0] + at.y * s.stride[1] + (at.x + me) * s.stride[2];
     cx *const out = (s.along ? s.along : s.data) + offset;
-    cx x[K ? K : MAX_K], sums[K ? K : MAX_K];
-    for (int i = 0; i < k; ++i)
-      sums[i] = cx{0.f, 0.f};
+    // The column in registers where K is known; what it becomes is put down a row of
+    // the matrices at a time, and not held in an array asked for by that row.
+    cx x[K ? K : MAX_K];
     for (int q = 0; q < fields; ++q) { // S g and B x, or S x
       const cx *const in = (fields - 1 - q ? s.along : s.data) + offset;
-      if (me < here)
-        for (int i = 0; i < k; ++i)
-          x[i] = s.part * in[place(s.joints, i)];
+      if (me < here) {
+        if constexpr (K > 0)
+          EVERY(i, 0, K) x[i] = s.part * in[place(s.joints, i)];
+        else
+          for (int i = 0; i < k; ++i)
+            x[i] = s.part * in[place(s.joints, i)];
+      }
       for (int i = 0; i < k; ++i) { // a row of the matrices at a time
         team.each(k, here + more, [&](int j, int e) {
           int64_t from = at.x + e - more;
@@ -549,22 +572,27 @@ __global__ void k_write(Everywhere s, int64_t first, const float *F, int64_t cou
           im[j * wide + e] = a.y;
         });
         team.sync();
-        if (me < here)
-          for (int j = 0; j < k; ++j) {
+        if (me < here) {
+          cx sum{0.f, 0.f};
+          const auto add = [&](int j) {
             cx a{0.f, 0.f};
             for (int e = 0; e <= more; ++e) {
               a.x += re[j * wide + me + e];
               a.y += im[j * wide + me + e];
             }
-            sums[i] = sums[i] + a * x[j];
-          }
+            sum = sum + a * x[j];
+          };
+          if constexpr (K > 0)
+            EVERY(j, 0, K) add(j);
+          else
+            for (int j = 0; j < k; ++j)
+              add(j);
+          cx &to = out[place(s.joints, i)];
+          to = q ? to + sum : sum;
+        }
         team.sync();
       }
     }
-    if (me < here)
-      for (int i = 0; i < k; ++i)
-        out[place(s.joints, i)] = sums[i];
-    team.sync();
   }
 }
 
@@ -611,7 +639,8 @@ struct Card {
   }
   void sums(float *F, int64_t outer, int64_t n, int64_t inner, int side, bool around) const {
     const int64_t count = outer * ((inner + 127) / 128);
-    k_sums<<<blocks(count), 128, 0, stream>>>(F, n, inner, side, around, count);
+    const size_t bytes = (around ? 2 : 1) * side * 128 * sizeof(float);
+    k_sums<<<blocks(count), 128, bytes, stream>>>(F, n, inner, side, around, count);
   }
   void shrink(float *F, int64_t planes, bool again) const {
     const int64_t row = s.n[1] * s.n[2];
@@ -619,7 +648,7 @@ struct Card {
     const bool two = s.along;
     with_joint(s.k, [&](auto K) {
       constexpr int k = decltype(K)::value;
-      if constexpr (k > 0) {
+      if constexpr (k > 0 && k <= MRLANG_ALONE) {
         const int threads = mrlang::Fitted(k_shrink<k>).block(planes * row, 128);
         const int64_t count = planes * ((row + threads - 1) / threads);
         k_shrink<k><<<blocks(count), threads, 0, stream>>>(F, row, s.t, count, two, total, s.part);

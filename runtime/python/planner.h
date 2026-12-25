@@ -396,15 +396,24 @@ template <> struct From<patches::Load> { // the fields of _denoiser._Load, in or
   }
 };
 
-PyObject *patches_judged(std::vector<patches::Change> left, patches::Way now, patches::Way best,
-                        double known, double rate, patches::Load load) {
-  if (PyErr_Occurred())
-    return nullptr;
-  const auto s = patches::judged({std::move(left), now, best, known}, rate, load);
+PyObject *searched(const patches::Search &s) {
   auto way = [](const patches::Way &w) { return tuple(w.batch, w.graph, w.last); };
   return tuple(mapped(s.left, [](patches::Change c) { return int(c); }), way(s.now),
                way(s.best), s.rate)
       .release();
+}
+
+PyObject *patches_judged(std::vector<patches::Change> left, patches::Way now, patches::Way best,
+                        double known, double rate, patches::Load load) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return searched(patches::judged({std::move(left), now, best, known}, rate, load));
+}
+
+PyObject *patches_resumed(patches::Way best, double known, int64_t tried, patches::Load load) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return searched(patches::resumed({{}, best, best, known}, tried, load));
 }
 
 } // namespace

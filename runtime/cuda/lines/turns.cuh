@@ -410,18 +410,54 @@ struct Leg {
 	}
 };
 
+/* What a pass does at a frequency of a line that moves `by` places: `there_and_back`
+ * asks for it at `line + frequency`, with the line's move found once for a run. */
+struct Turned {
+
+	struct At {
+
+		float by;
+		unsigned f;
+		MRLANG_DEVICE At operator+(unsigned k) const { return At{ by, f + k }; }
+	};
+
+	unsigned P;
+
+	MRLANG_DEVICE cplx mid(At at, cplx v) const
+	{
+		const int f = (at.f < (P + 1) / 2) ? (int)at.f : (int)at.f - (int)P;
+
+		return cmul(v, turn_of(-2.f * ((float)f / (float)P) * at.by));
+	}
+};
+
 /* A pass of one leg: a block has T lines side by side, transforms them, turns
  * every frequency, transforms them back and puts them down (`k_shear` in
  * runtime/cuda/rigid.cu).  The first pass takes what the kernel loads, summed over
  * the coils, and the last gives what it stores. */
-template <bool In, bool Out, class Op>
-MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool first, bool last, Length l, const cplx* table,
+template <bool In, bool Out, class Op, class L>
+MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool first, bool last, L l, const cplx* table,
 		unsigned T, cplx* smem, size_t block, unsigned tid, unsigned nthreads)
 {
-	const unsigned P = l.P, Q = T + 1;
+	const unsigned P = l.P;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const unsigned nx = (unsigned)op.n[2], ny = (unsigned)op.n[1], nz = (unsigned)op.n[0];
 	const bool inner = (2 == leg.axis);
-	cplx* tile = staged(smem, table, l, tid, nthreads);
+
+	float lo = 0.f, hi = 0.f, moved = 0.f;
+
+	/* All of them named: an array indexed at run time is the card's memory. */
+	MRLANG_UNROLL
+	for (unsigned i = 0; i < Leg::MOST; i++) {
+
+		if (i >= leg.many)
+			continue;
+
+		lo += leg.signs[i] * (float)leg.rows[i][0];
+		hi += leg.signs[i] * (float)leg.rows[i][1];
+		moved += leg.signs[i] * (float)leg.rows[i][2];
+	}
 
 	/* Line c starts at `start` + c `next` and goes on by `step`. */
 	const unsigned tiles = (nx + T - 1) / T, b = (unsigned)block;
@@ -445,6 +481,51 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 		}
 	};
 
+	const auto fetched = [&](size_t g) {
+
+		cplx v = first ? op.load(0, g) : work[g];
+
+		for (size_t i = 1; In && first && (i < op.coils); i++)
+			v = cadd(v, op.load(i, g));
+
+		return v;
+	};
+
+	const auto given = [&](size_t g, cplx v) {
+
+		if (!last)
+			work[g] = v;
+		else
+			for (size_t i = Out ? op.coils : 1; 0 < i--;)
+				op.store(i, g, v);
+	};
+
+	/* A leg that moves nothing, as two of a rotation's five about one axis: only
+	 * what comes from elsewhere or goes there has to be touched. */
+	if (fabsf(lo) * (float)(inner ? ny : nx) + fabsf(hi) * (float)((0 == leg.axis) ? ny : nz) + fabsf(moved) <= 1.e-9f) {
+
+		if (!first && (!last || (!Out && Op::Plain && !op.adds)))
+			return;
+
+		for (unsigned k = tid; k < P * T; k += nthreads) {
+
+			unsigned j, c;
+
+			place(k, j, c);
+
+			if (from + c < lines) {
+
+				const size_t g = start + c * next + j * step;
+
+				given(g, fetched(g));
+			}
+		}
+
+		return;
+	}
+
+	cplx* tile = staged(smem, table, l, tid, nthreads);
+
 	for (unsigned k = tid; k < P * T; k += nthreads) {
 
 		unsigned j, c;
@@ -453,57 +534,25 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 
 		cplx v = czero();
 
-		if (from + c < lines) {
-
-			const size_t g = start + c * next + j * step;
-
-			if (first) {
-
-				v = op.load(0, g);
-
-				for (size_t i = 1; In && (i < op.coils); i++)
-					v = cadd(v, op.load(i, g));
-
-			} else {
-
-				v = work[g];
-			}
-		}
+		if (from + c < lines)
+			v = fetched(start + c * next + j * step);
 
 		tile[(size_t)j * Q + c] = v;
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, P, tid, nthreads);
 
-	float lo = 0.f, hi = 0.f, moved = 0.f;
+	const int mid_lo = (int)((inner ? ny : nx) / 2), mid_hi = (int)(((0 == leg.axis) ? ny : nz) / 2);
+	const unsigned live = (from >= lines) ? 0 : ((lines - from < T) ? (unsigned)(lines - from) : T);
 
-	/* All of them named: an array indexed at run time is the card's memory. */
-	MRLANG_UNROLL
-	for (unsigned i = 0; i < Leg::MOST; i++) {
+	there_and_back(tile, Q, T, l, turns, P, 0, live, tid, nthreads, [&](unsigned c) {
 
-		if (i >= leg.many)
-			continue;
-
-		lo += leg.signs[i] * (float)leg.rows[i][0];
-		hi += leg.signs[i] * (float)leg.rows[i][1];
-		moved += leg.signs[i] * (float)leg.rows[i][2];
-	}
-
-	for (unsigned k = tid; k < P * T; k += nthreads) {
-
-		const unsigned e = k / T, c = k - e * T;
 		const unsigned row = inner ? b * T + c : 0;
 		const int at_lo = inner ? (int)(row % ny) : (int)(across + c), at_hi = inner ? (int)(row / ny) : (int)other;
-		const int mid_lo = (int)((inner ? ny : nx) / 2), mid_hi = (int)(((0 == leg.axis) ? ny : nz) / 2);
-		const float by = moved + lo * (float)(at_lo - mid_lo) + hi * (float)(at_hi - mid_hi);
-		const int f = (int)order(l, e);
 
-		tile[(size_t)e * Q + c] = cmul(tile[(size_t)e * Q + c], turn_of(-2.f * ((float)((f < (int)(P + 1) / 2) ? f : f - (int)P) / (float)P) * by));
-	}
+		return Turned::At{ moved + lo * (float)(at_lo - mid_lo) + hi * (float)(at_hi - mid_hi), 0 };
 
-	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, P, tid, nthreads);
+	}, Turned{ P });
 
 	const float scale = 1.f / (float)P;
 
@@ -516,21 +565,14 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 		if (from + c >= lines)
 			continue;
 
-		const size_t g = start + c * next + j * step;
-		const cplx v = cscale(tile[(size_t)j * Q + c], scale);
-
-		if (!last)
-			work[g] = v;
-		else
-			for (size_t i = Out ? op.coils : 1; 0 < i--;)
-				op.store(i, g, v);
+		given(start + c * next + j * step, cscale(tile[(size_t)j * Q + c], scale));
 	}
 }
 
 #ifdef __CUDACC__
 
-template <bool In, bool Out, class Op>
-__global__ void turned_kernel(Op op, Leg leg, cplx* work, bool first, bool last, Length l, const cplx* table, unsigned T)
+template <bool In, bool Out, class Op, class L>
+__global__ MRLANG_REGISTERS(L) void turned_kernel(Op op, Leg leg, cplx* work, bool first, bool last, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	turned_block<In, Out>(op, leg, work, first, last, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
@@ -539,8 +581,17 @@ __global__ void turned_kernel(Op op, Leg leg, cplx* work, bool first, bool last,
 template <bool In, bool Out, class Op>
 bool turned_pass(const Op& op, const Leg& leg, cplx* work, bool first, bool last, Length l, const cplx* table, unsigned T, size_t blocks)
 {
-	turned_kernel<In, Out, Op><<<(unsigned)blocks, threads_for(l.P), shared_of(l.P, T), stream()>>>(op, leg, work, first, last, l, table, T);
-	return cudaSuccess == cudaGetLastError();
+	return by_length(l, [&] (auto l) {
+
+		using L = decltype(l);
+		static const Room room = room_of(turned_kernel<In, Out, Op, L>);
+		const size_t shared = shared_of(l.P, T);
+		unsigned threads = ((0 != tune().threads) || (0 == room.registers)) ? threads_for(l.P) : filling(room.registers, shared);
+
+		threads = (threads > room.most) ? room.most / 32 * 32 : threads;
+		turned_kernel<In, Out, Op, L><<<(unsigned)blocks, threads, shared, stream()>>>(op, leg, work, first, last, l, table, T);
+		return cudaSuccess == cudaGetLastError();
+	});
 }
 
 #else

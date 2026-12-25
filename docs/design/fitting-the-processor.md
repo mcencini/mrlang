@@ -140,29 +140,35 @@ coefficients.
 How many threads a block has and how many lines lie side by side in it depends on
 the card's registers and shared memory, on the length, and on how many lines
 there are for each processor. The rule in `lines.cuh` (`threads_for`, `tile_of`,
-`spread`) was read off an RTX 4060 and an A40. Now it is where the search starts:
+`spread`) was read off an RTX 4060 and an A40. With `MRLANG_FIND_BLOCKS=1` it is where
+a search starts (off until a card has shown that it never loses):
 
-1. A pass asks `found()` (`support.cu`) for the blocks of its launch: its kind,
-   length, coefficients and lines. From 64 lines a processor on they count as the
-   same; below that the number itself counts. Taken by powers of two, as at first,
-   the trials ran 84 blocks where the image had 100 and found 512 threads best, of
-   which a processor of the A40 cannot hold two blocks: flat images of 352 to 640
-   lost up to 18 %. An unknown launch runs by the rule and is noted.
-2. After the kernel, `_choices.blocks` takes the notes. `mrlang_lines_try`
-   (`trial.cu`) runs one such pass on zeros in the scratch memory the kernel has
-   just used, so nothing is added to the peak. It is as large as that memory
-   allows, up to 96 MiB, and has the matrix between coefficients behind the lines:
-   smaller trials ran in the card's cache and chose blocks that were 2 % slower in
-   the operator (192^3, rank 4). First the lines are chosen, then
-   the threads, among 12 ways or fewer.
-3. `_choices.pick` times them and keeps the winner as wisdom, as it does for every
-   other choice. The rule stays unless another is 3 % faster.
+1. A pass that is about to launch makes a `Launch` (`lines.cuh`), which asks
+   `found()` (`support.cu`) for its blocks. The launch is known by its kernel, its
+   direction and its sizes. A new one runs by the rule and is noted, and
+   `_choices.blocks` looks it up in the wisdom.
+2. If nothing is known, the next launches of the solve are the trials. Two marks
+   (`cudaEvent`) around each give its time on the card. They are read when they
+   have arrived; nothing waits for them, and while the card is behind the best
+   blocks so far run, untimed.
+3. `climb.h` picks what to try: twice and half the lines, then 64 threads more and
+   fewer, each way for as long as it gets faster. A way runs in turns with the best
+   so far, four launches each, the least time counts, and it has to be 3 % faster.
+   Launches under 20 us keep the rule.
+4. What was found goes into the wisdom, as every other choice does.
 
 The answer does not change with the blocks, to the last bit: the arithmetic is the
 same and only shared out differently (`tests/test_card_blocks.py`, which runs the
-card's code with a CPU thread for each of its threads). With `MRLANG_WISDOM=0`, in a
+card's code with a CPU thread for each of its threads). So the solve is right while
+it tries, and nothing is run or held besides it. With `MRLANG_WISDOM=0`, in a
 process group without wisdom, and while `tune_lines` has set something by hand,
 the rule holds.
+
+Trials on a likeness came first: one pass on zeros in the scratch memory. They
+chose worse than the rule on an A40: 256^3 went from 35.5 to 40.7 ms, 128^3 from 4.28 to
+4.69, 128^3 with rank 4 from 18.7 to 20.8. The time of the first way held the clearing
+of the scratch memory, so the rule could not win, and the lines were full, where
+those of a Toeplitz pass are half empty. A pass is its own best likeness.
 
 FFTW times its codelets for each length in the same way. Nothing is compiled on
 the user's machine.

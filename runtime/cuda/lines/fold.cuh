@@ -96,38 +96,44 @@ struct Held {
  * the first fold's phase there. */
 MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned row, unsigned j, cplx* phase)
 {
-	const unsigned L = f.along;
-	size_t at[2];
+	const bool L = 0 != f.along;
+	size_t outer, inner;	/* no array: asked for by L it would lie in the card's memory */
 
 	if (2 == f.first.axes) {
 
 		const size_t q = L ? (size_t)row * f.P + j : (size_t)j * f.rows + row;
 		const int32_t* to = f.first.to + 2 * (m * (size_t)f.rows * f.P + q);
 
-		at[0] = (size_t)to[0];
-		at[1] = (size_t)to[1];
-		*phase = f.first.phases[at[0] * f.N[1] + at[1]];
+		outer = (size_t)to[0];
+		inner = (size_t)to[1];
+		*phase = f.first.phases[outer * f.N[1] + inner];
 
 	} else {
 
-		at[L] = (size_t)f.first.to[(size_t)m * f.P + j];
-		at[1 - L] = row;
-		*phase = f.first.phases[at[L]];
+		const size_t on = (size_t)f.first.to[(size_t)m * f.P + j];
+		size_t beside = row;
+
+		*phase = f.first.phases[on];
 
 		/* The place along the other axis is the same for the whole line
 		 * (FoldOp: with two axes, a table that only changes one of them). */
 		if (f.second.many > 1)
-			at[1 - L] = (size_t)f.second.to[2 * (b * (size_t)f.rows * f.P + (L ? (size_t)row * f.P : (size_t)row)) + (1 - L)];
+			beside = (size_t)f.second.to[2 * (b * (size_t)f.rows * f.P + (L ? (size_t)row * f.P : (size_t)row)) + (L ? 0 : 1)];
+
+		outer = L ? beside : on;
+		inner = L ? on : beside;
 	}
 
-	return (unsigned)(at[0] * f.N[1] + at[1]);
+	return (unsigned)(outer * f.N[1] + inner);
 }
 
 template <unsigned B, unsigned M, class Map, class Kind>
 MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, const Map& map, unsigned T, cplx* smem,
 		size_t bx, unsigned row, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1, L = f.along;
+	const unsigned L = f.along;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const size_t x0 = bx * T;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
@@ -151,6 +157,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 
 		const size_t x = x0 + c;
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_UNROLL
@@ -172,6 +179,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 		else
 			h.weight = 1.f;
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * f.P + (L ? (size_t)row * f.P : (size_t)row)) + (1 - L)];
@@ -182,6 +190,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_FOLD_EACH {
@@ -203,7 +212,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 			}
 
 			MRLANG_SYNC();
-			forward(tile, Q, T, l, smem, f.P, tid, nthreads);
+			forward(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 			MRLANG_FOLD_EACH {
 
@@ -218,15 +227,18 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 			Held<B, M>& h = held[i];
 			cplx sum = czero();
 
+			MRLANG_UNROLL
 			for (unsigned b = 0; b < B; b++)
 				sum = cadd(sum, cmul(h.seen[b], h.turn[b]));
 
 			sum = cscale(sum, h.weight);
 
+			MRLANG_UNROLL
 			for (unsigned b = 0; b < B; b++)
 				h.seen[b] = cmulc(sum, h.turn[b]);
 		}
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_FOLD_EACH {
@@ -237,7 +249,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 			}
 
 			MRLANG_SYNC();
-			inverse(tile, Q, T, l, smem, f.P, tid, nthreads);
+			inverse(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 			MRLANG_FOLD_EACH {
 
@@ -265,6 +277,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 		if (x0 + c >= f.nx)
 			continue;
 
+		MRLANG_UNROLL
 		for (unsigned b = 0; b < B; b++) {
 
 			MRLANG_UNROLL
@@ -519,7 +532,9 @@ template <class Kind>
 MRLANG_DEVICE void short_block(const Folded& f, Kind l, const cplx* table, cplx* sums, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1, L = f.along;
+	const unsigned L = f.along;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const size_t S = L ? f.nx : f.rows * f.nx, x0 = bx * T;
 	const size_t coil = by / f.rows, row = by % f.rows;
 	cplx* const line = sums + coil * f.rows * f.P * f.nx + row * (L ? f.P * f.nx : f.nx) + x0;
@@ -533,7 +548,7 @@ MRLANG_DEVICE void short_block(const Folded& f, Kind l, const cplx* table, cplx*
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, f.P, tid, nthreads);
+	forward(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 	if (nullptr != f.weights) {
 
@@ -552,7 +567,7 @@ MRLANG_DEVICE void short_block(const Folded& f, Kind l, const cplx* table, cplx*
 		MRLANG_SYNC();
 	}
 
-	inverse(tile, Q, T, l, smem, f.P, tid, nthreads);
+	inverse(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 	for (unsigned k = tid; k < f.P * T; k += nthreads) {
 
@@ -571,11 +586,16 @@ inline size_t at_a_time_any(const Folded& f) { return (f.first.many / 2 < MANY) 
 
 #ifdef __CUDACC__
 
-/* 128 registers, for the 512 threads `folded` asks for.  Unbounded the compiler
- * takes up to 255, for half the lines side by side: with 167 90 x 128 x 128 took
- * 3.1 ms on an A40 for 1.9. */
+/* The threads to a block at most, which leaves each its registers.  128 of them for
+ * 512 threads: unbounded the compiler takes up to 255, for half the lines side by
+ * side, and with 167 90 x 128 x 128 took 3.1 ms on an A40 for 0.74.  The transform
+ * for all factors gets 255: with 128 it kept 450 to 1000 bytes a thread in memory for
+ * 16 to 500, and 5 x 136 x 156 (lines of 68 = 4 x 17) took 0.88 for 0.53. */
+template <class Kind>
+constexpr int most_threads() { return std::is_same<Kind, Light>::value ? 512 : 256; }
+
 template <unsigned B, unsigned M, class Map, class Kind>
-__global__ void __launch_bounds__(512) folded_kernel(Folded f, Kind l, const cplx* table, Map map, unsigned T)
+__global__ void __launch_bounds__(most_threads<Kind>()) folded_kernel(Folded f, Kind l, const cplx* table, Map map, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	folded_block<B, M>(f, l, table, map, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -599,6 +619,11 @@ int folded_as(const Folded& f, Kind l, const cplx* table, Map map, cudaStream_t 
 	unsigned T = (0 != tune().strided) ? tune().strided : 16;
 
 	while ((T > 1) && ((f.P * T > most) || ((T > 4) && (f.P * T > 512))))
+		T /= 2;
+
+	/* `spread`, down to pairs: a small image has fewer blocks than the card
+	 * runs at once (39 for the 84 processors of an A40 at 5 x 136 x 156). */
+	while ((0 == tune().strided) && (T > 2) && (2 * f.nx * f.rows < (size_t)5 * processors() * T))
 		T /= 2;
 
 	if ((f.P * T > most) || (shared_of(f.P, T) > MRLANG_LINES_SHARED))
