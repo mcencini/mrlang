@@ -489,7 +489,11 @@ network and step.
   to the peak the program had had already, and with that peak gone they stayed at 8
   patches. With a tenth of what the program holds as the limit (`_room`) they take 16.
   Fixed batches of 1, 2, 4, 8 and 16 patches: 42.7, 28.7, 19.2, 15.2 and 14.1 s.
-- 32x432x496 took 7.2 s in its one run, 0.6 s more than before. Not explained yet.
+- 32x432x496 takes 7.2 s and 3086 MiB where it took 6.6 s and 3390 (three pairs of
+  runs, the same each time). The difference is the denoiser's forward pass, 0.65 to
+  1.05 s. The likely cause is that `_room` lets the denoiser take less now that the
+  program holds less, so it runs 8 patches at a time in place of 16. We kept the
+  memory.
 - **256^3 radial on 8 GB** trains, at 43 s a step in place of 26: the Toeplitz function
   then waits on the host. With a free card 5866 MiB are held before the step: 2560 the
   function, 1024 `b` and the image, about 1020 the scratch of the line kernels, 513 free
@@ -497,6 +501,22 @@ network and step.
   seven images of the solve. Two units at a time in place of all would save about 1 GiB
   and cost about 17 % (estimated), and still need 8.5 GB: no schedule keeps the function
   on such a card with any headroom.
+- The other 17 s are transforms done twice, not transfers. The schedules within such a
+  step, 08000c4, one run each, 8 coils (the memory is what the normal adds):
+
+  | schedule | a normal, ms | adds, MiB | a step, s |
+  |---|---|---|---|
+  | the function on the card (free card) | 283 | 2315 | 26.2 |
+  | pairs, one slot (chosen) | 520 | 1152 | 43.0 |
+  | pairs, two slots | 474 | | 39.8 |
+  | four units by parity, two slots | 467 | | 39.6 |
+  | four units by parity, one slot | 547 | | 45.0 |
+  | two units by parity, one slot | 558 | 2059 | 46.2 |
+  | two units by parity, two slots | 503 | | out of memory |
+  | eight units by parity | 1187 | | 89.6 |
+
+  A unit is 640 MiB and crosses in about 27 ms, behind the work where there are two
+  slots. Splitting y by parity takes the passes along z once more for each half.
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.

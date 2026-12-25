@@ -1039,6 +1039,25 @@ next: the cost model's choice of the number of units from memory and the
 transfer term, and the same schedule as the default where the acceptance
 rule allows.
 
+### Interleaved parts of one axis (2026-12-25)
+
+Four units by the parity of two axes transform along the first axis twice as often as
+they need to. The frequencies of the first axis alone can be dealt out to K units
+instead: unit r takes k = K q + r of the 2 n frequencies. Then
+
+    X[K q + r] = sum_j (x[j] exp(-2 pi i j r / 2n)) exp(-2 pi i j q / (2n / K)),
+
+a transform of 2n/K places of the image under a ramp. For K = 4 that grid is shorter
+than the image, so places 2n/K apart fall on each other: `mri.pad {corner, wrap}` (in
+Python `Pad(corner=True)` to a shorter axis, `Pad.wrap`), whose adjoint repeats. This is
+the first step of a transform decimated in frequency. K = 2 is the split by parity.
+
+The line kernels add up as they load and store what comes back at every place
+(lines.cuh, `line_at`), so the passes stay as they are, on fewer lines: for 256^3 the
+grid is 128 x 512 x 512. The function of a unit is every (K/2)-th place of the unit by
+parity, which is made at the image's length (`NUFFT._alone`). The schedules are
+`lines/z4` and `lines/z8` in `_schedules.py`.
+
 ### RTX 4060, 2026-12-23: our transform against cuFFTDx
 
 Same generated kernel, 4 coils, rank 1, idle card (commit 2a8bbcd):
