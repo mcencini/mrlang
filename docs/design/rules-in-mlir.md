@@ -220,24 +220,38 @@ memory:
 | 192^3 | 21.6 / 664 | **28.2** / 450 | 23.1 | **17.2 / 448** | 34.8 | 30.3 / **396** |
 | 256^3 | **33.7** / 1566 | 59.0 / 1054 | 50.4 | 35.2 / **1054** | 71.0 | **57.4 / 926** |
 
-At 256^3 octet keeps 4 % in time for half as much memory again: its pass along x takes
-11.3 ms and the generated one 12.5; the others are level. That is within what a leaner
-schedule may cost (`SLOWER`, 5 %), so octet went as well. In units at 192^3 the pairs keep
-7 %, in the passes along z and y. Both have one cause, found by counting the banks that
-the threads of a warp ask (each value goes through shared memory twice a pass):
+Octet still led at 256^3 there, and the pairs at 192^3 with the function on the host. Three
+causes more, all in how often and how the values of a block go through its shared memory:
 
 - **Few lines a block, few banks.** A transform's last pass starts its runs 8 or 16 places
   apart, and the table of turns is read in steps of P / 2, P / 4, ..: with four lines at
   512 a warp asked 4 of 32 banks. A few values are left free every eight places of a line
-  and one every sixteen of the table (`Row`, `Roots` in transform.h).
-- **A trip too many.** With one coefficient the last forward pass, the function and the
-  first pass back stay in a thread's registers (`there_and_back`), as in octet.
+  and one every sixteen of the table (`Row`, `Roots` in transform.h). Places mixed by an
+  exclusive or instead were 13 to 55 % slower.
+- **A trip too many between the transforms.** With one coefficient the last forward pass,
+  the function and the first pass back stay in a thread's registers (`there_and_back`), as
+  in octet.
+- **Three passes for a line that is half empty.** 512 is 8 x 8 x 8, but the step of two of a
+  half-filled line adds nothing: taken by itself (`half_forward`, `half_inverse`) it leaves
+  16 x 16. The turns need the table, which is there only after the block's first wait: a
+  version that turned the values as they were loaded read it too early and was wrong by
+  5 % on the card, never on a processor.
 
-Turns at shared memory a value, from the addresses: the innermost pass with four rows 46 to
-24 at 512 and 50 to 14 at 256, eight lines along another axis at 384 43 to 26. The times
-on a card follow. A basis gains by the same
-repair: 192^3 with four coefficients 73.0 to 67.7 ms (70.9 with cuFFTDx inside), 256^3 with
-2 coils 79.7 to 72.5 (70.3).
+A40, 4 coils, the kernels one by one, ms, before these three / with the first two / all:
+
+| | innermost pass | whole normal | MiB | octet or pairs |
+| --- | --- | --- | --- | --- |
+| 128^3 | | 4.35 / 4.23 / 4.23 | 151 | 4.46 / 199 |
+| 192^3 | 5.95 / 4.80 / 4.80 | 17.3 / 16.0 / 16.0 | 502 | 21.6 / 664 |
+| 256^3 | 12.4 / 11.9 / 10.6 | 35.3 / 34.7 / **33.4** | **1182** | 33.7 / 1566 |
+| 192^3, function on the host | 5.0 / 4.8 / 4.8 | 29.6 to 30.2 / 29.2 / | 450 | 28.2 / 450 |
+| 256^3, function on the host | 12.4 / 11.9 / 10.6 | 57.5 / 57.2 / **55.8** | 1054 | 59.0 / 1054 |
+
+(The peaks hold one answer more than those of the table above.) So octet is behind
+everywhere. The pairs keep some 3 % at 192^3 with the function on the host, where the
+passes along z vary by a tenth from run to run. A basis gains from the queues' repair:
+192^3 with four coefficients 73.0 to 67.6 ms (70.9 with cuFFTDx inside), 256^3 with 2 coils
+79.7 to 72.5 (70.3).
 
 With several coefficients the pairs had lost before that: 111.5 ms / 2044 MiB against
 110.4 / 2042 at 192^3, 233.5 / 4354 against 225.6 / 4352 at 256^3 (whole card).
