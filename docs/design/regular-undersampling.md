@@ -214,6 +214,41 @@ as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an err
 Times that change along the readout, or a trajectory, still go by segments:
 `segments=-1` takes as few as stay within `tolerance` (1e-4) of the exact phase.
 
+### Training on them
+
+An unrolled network takes the gradient to the image and the network through the same
+kernels, since `A.N` is its own adjoint. Learned coil maps were the exception: every
+step ran and was kept by itself, and with a field map the maps got no gradient,
+without a word. Both now have a rule of their own.
+
+- `_live_maps.py`: with `N x = sum_c conj(m_c) K (m_c x)` the maps get
+  `conj(x) K (m_c g) + conj(g) K (m_c x)`. That is `N` for one "coil", twice: with
+  `a = x + s g` and `b = x - s g` it is `(conj(a) K (a m_c) - conj(b) K (b m_c)) / 2s`,
+  so the short transforms serve it too. Only the image is kept on the way forward.
+- `_line_times.py`: with a field map the maps' gradient is read off the same matrices, a
+  few places along the readout at a time.
+- Several frames go one by one through both. Second derivatives are recorded
+  step by step, slower and with the coil images.
+
+Four cores, twelve coils, three iterations with three convolutions of 8 channels, loss
+and its gradients (`bench/training_epi.py`, `.jsonl`), ms / MiB. PyTorch is the same
+written with `torch.fft`, its field map as 15 segments. Repeats vary by up to 30 %.
+
+| | mrlang | PyTorch |
+| --- | --- | --- |
+| 5x136x156, multiband 5 | 79 / 63 | 160 / 98 |
+| the same, learned maps | 96 / 75 | 136 / 132 |
+| with a field map | 207 / 59 | 1595 / 165 |
+| with a field map, learned maps | 332 / 82 | 1760 / 804 |
+| four frames, field map, learned maps | 1388 / 194 | 9712 / 2297 |
+| 90x128x128 | 1581 / 665 | 3152 / 1068 |
+| the same, learned maps | 2100 / 785 | 4142 / 1372 |
+| with a field map | 3449 / 666 | 27369 / 1339 |
+| with a field map, learned maps | 5091 / 736 | 38887 / 8035 |
+
+What is left in the memory is the network's own arrays. New maps mean a new `mr.Sense`
+every step, about 10 ms of looking at the pattern, which only small frames notice.
+
 ## GRAPPA and exact SENSE
 
 Both are one more product of the same kind, `Coils.H @ FFT.H @ Sampling.H` with other maps, so they
