@@ -1108,7 +1108,9 @@ anew wherever `rho` changes, on the way back too. That is twice the memory of `m
 `src/mrlang/_precond.py` tells the size beforehand. Such a solve ends at a residual of
 3e-4 of `b`, or after ten steps. At that the distance to layers with exact solves is that
 of ten plain steps where these do well (`rho` 0.05) and 2 to 50 times smaller where they
-do not (0.5 and 2). There is none in a network whose memory is planned
+do not (0.5 and 2). Layers with a fixed number of steps (`cg_iters` with `cg_tol=0`) get
+none: it would bring them nearer to the solution, but save no time, and cost its memory.
+There is none in a network whose memory is planned
 (`mr.Unrolled(memory=)` with a denoiser), nor in `mr.FixedPoint`, whose gradient solves
 to the end. Four CPU cores, 4 coils (6 in 2-D), radial, total variation, `rho` 0.5, a run
 and a training step with `rho` learned (`bench/preconditioned.py --layers`); off: from

@@ -587,3 +587,27 @@ def test_the_one_admm_makes_leaves_the_solution(name, device):
         assert rel(got, want) < 5e-3
     made = _precond.chosen(A, b, device, 30)
     assert made is not None and made.once
+
+
+def test_a_spent_spectrum_is_not_read_again(monkeypatch):
+    monkeypatch.setattr(_precond, "_SMALL", 0)
+    A, b, top = problem("radial", torch.device("cpu"))
+    M = _precond.chosen(A.N, b, b.device)
+    assert M.once
+    mr.cg(A.N, b, lam=0.01 * top, iters=3, precond=M)
+    with pytest.raises(RuntimeError, match="one linear system"):
+        mr.cg(A.N, b, lam=0.01 * top, iters=3, precond=M)
+
+
+@pytest.mark.parametrize(
+    "how, made",
+    [({}, True), ({"cg_iters": 5}, True), ({"cg_iters": 5, "cg_tol": 0.0}, False)],
+)
+def test_layers_with_a_fixed_number_of_steps_make_no_preconditioner(
+    how, made, monkeypatch
+):
+    monkeypatch.setattr(_precond, "_SMALL", 0)
+    A, b, _ = problem("radial", torch.device("cpu"))
+    N = A.N
+    mr.Unrolled(mr.ADMMBlock(mr.priors.L1(0.01), rho=0.5, **how), 2)(N, b)
+    assert any("circulant" in k for k in N._kept if isinstance(k, tuple)) == made
