@@ -717,6 +717,7 @@ def test_what_the_denoiser_may_take_grows_with_the_program(monkeypatch):
     assert _denoiser._room(card) >> 20 == 2048
     left = 100 << 20  # beside the headroom, on a smaller card
     assert _denoiser._room(card) >> 20 == 100
+    monkeypatch.setattr(_denoiser._stream, "resident", lambda: (0, 0))
     assert _denoiser._room(torch.device("cpu")) >> 20 == 256
 
 
