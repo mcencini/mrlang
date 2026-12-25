@@ -188,8 +188,8 @@ def descriptor(x):
 WAYS = {
     "tiles": "tiles=1",
     "deep": "tiles=1 deep=8",
-    "broad": "tiles=1 broad=32",
-    "deep and broad": "tiles=1 deep=8 broad=32",
+    "two at once": "tiles=1 ahead=2",
+    "deep, four at once": "tiles=1 deep=8 ahead=4",
     "strips": "tiles=0",
 }
 

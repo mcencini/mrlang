@@ -241,9 +241,11 @@ Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, s
 matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count. Packed entries
 are gone, and so are strips made into squares, which were slower still (0.141, 1.32 and 4.14).
 
-What is left at 400 and 496, by count and not timed: a thread reads 12 numbers from shared memory for 32 products. With
-8 sums of 4 lines (`deep=8`) it reads 16 for 64; `broad=32` gives a block 128 lines, so that it does not grow along the
-sums. `bench/card_matrices.py` has both.
+What is left at 400 and 496: a thread reads 12 numbers from shared memory for 32 products. With 8 sums of 4 lines
+(`deep=8`) it reads 16 for 64 and takes 0.107, 0.58, 1.07 and 1.69 forward, level with PyTorch at 400, and 0.073, 0.67,
+1.28 and 1.91 in the adjoint, no gain. Blocks of 128 lines by half the sums were slower at every size (2.64 at 496) and
+are gone: they take 97 registers, so two blocks a processor for three. While a tile is copied a thread waits for each
+of its elements in turn; `ahead` has it read several at once, not timed.
 
 An early packed kernel took 13.24 ms at 496: it got the places of the entries in their vector as arguments, not as
 constants, and sent every entry through its stack. `compiler/test/test_device_access.py` looks for a stack, and
