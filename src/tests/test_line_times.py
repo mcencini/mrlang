@@ -169,3 +169,21 @@ def test_segments_are_chosen_for_other_trajectories():
     assert off(A(x), want) < 1e-3
     with pytest.raises(ValueError, match="one value"):
         mr.FieldCorrected(E, torch.full((20, 20), 5.0), times)
+
+
+@pytest.mark.parametrize("shots", [1, 3, 5, None])
+def test_the_matrix_of_a_period_gives_all_of_them(shots):
+    ny, nx = 64, 6
+    lines = torch.arange(ny)
+    if shots is None:
+        times = 1e-3 * torch.rand(ny)
+    else:  # one shot's lines between those of another, each a little later
+        times = 1e-3 * (lines // shots) + 1e-4 * (lines % shots)
+    E = mr.Sense(cplx(COILS, 2, ny, nx), mask=torch.ones(2, ny, 1))
+    A = mr.FieldCorrected(E, field(2, ny, nx), times[:, None])
+    assert A.own.period == {1: 8, 3: 9, 5: 10, None: None}[shots]
+    f = A.own.field.permute(2, 0, 1)
+    want = _line_times._matrices(f, A.own.times, A.own.lines)
+    # Either is off by 3e-6 at most from the matrix in double precision, relative to
+    # the size of an entry, as the angles are single.
+    assert (A.own.matrices(0, nx) - want).abs().max() < 1e-5 * ny**-0.5
