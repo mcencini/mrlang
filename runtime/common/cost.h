@@ -85,6 +85,16 @@ inline bool accepted(int64_t held, int64_t reference, int64_t budget) {
 
 // --- the function of a normal operator ----------------------------------------------
 
+/// Whether a pattern alike along the readout goes a few places of it at a time through
+/// all coils on a processor (cuda/lines/columns.cuh).  4 cores, random lines, against
+/// whole transforms, ms and MiB added: 12 coils of 32 x 432 x 496 597 and 104 to 249 and
+/// 62, 8 of 192^3 235 and 55 to 189 and 74, 6 of 24 x 250 x 1024 209 and 49 to 146 and
+/// 49; with smaller coil images there is nothing to gain: 12 of 90 x 128 x 128 52 and 22
+/// to 56 and 13, 8 of 40 x 64 x 64 2.7 and 1 to 3.9 and 2.
+inline bool columned(int64_t coils, const Shape &image) {
+  return COMPLEX * coils * entries(image) >= 256 << 20;
+}
+
 /// Whether a function, a normal's weights, is large: it is then kept as bfloat16 and may
 /// stay in host memory.  One of a few MiB (a stack's plane: 0.1 MiB) gains nothing
 /// from either.

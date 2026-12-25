@@ -185,6 +185,21 @@ __global__ void k_bend(float *__restrict__ u, float *__restrict__ v, int64_t cou
     partial[row * (O + 1) + i] = sums[i];
 }
 
+template <int O>
+__global__ void k_turn_on(float4 *__restrict__ u, const float4 *__restrict__ v, int64_t count,
+                          const float *__restrict__ settings) {
+  constexpr int Q = O / 4;
+  const int64_t here = (int64_t)blockIdx.x * VOXELS + threadIdx.x;
+  if (here >= count)
+    return;
+  float4 a[Q], b[Q];
+  for (int q = 0; q < Q; q++)
+    a[q] = u[here * Q + q], b[q] = v[here * Q + q];
+  mrlang_networks::turn_on<O>(&a[0].x, &b[0].x, settings);
+  for (int q = 0; q < Q; q++)
+    u[here * Q + q] = a[q];
+}
+
 const char *launched() {
   const cudaError_t error = cudaGetLastError();
   return error == cudaSuccess ? nullptr : cudaGetErrorString(error);
@@ -249,6 +264,16 @@ extern "C" MRLANG_API const char *mrlang_cuda_bend(float *u, float *v, int64_t c
   if (rows % VOXELS)
     return cudaGetErrorString(cudaErrorInvalidValue);
   k_bend<16><<<rows / VOXELS, VOXELS, 0, stream>>>(u, v, count, settings, energy, share, partial);
+  return launched();
+}
+
+/// `turn_on` for `count` voxels of 16 channels.
+extern "C" MRLANG_API const char *mrlang_cuda_turn_on(float *u, const float *v, int64_t count,
+                                                      const float *settings,
+                                                      cudaStream_t stream) {
+  const int blocks = (count + VOXELS - 1) / VOXELS;
+  k_turn_on<16><<<blocks, VOXELS, 0, stream>>>(
+      reinterpret_cast<float4 *>(u), reinterpret_cast<const float4 *>(v), count, settings);
   return launched();
 }
 

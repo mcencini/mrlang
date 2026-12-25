@@ -158,8 +158,8 @@ vary by 15 % from run to run:
 | rotation | 115 / 59 | 114 / 59 |
 | rotation and 8 coil maps | 164 / 477 | 168 / 425 |
 | its adjoint | 158 / 163 | 146 / 111 |
-| normal of 3 shots, 12 coils, regular pattern | 670 to 910 / 106 | 650 to 815 / 107 |
-| the same, random lines | 1800 to 1980 / 116 | 1780 to 2190 / 211 (before 1 below) |
+| normal of 3 shots, 12 coils, regular pattern | 680 to 690 / 106 | 490 to 530 / 107 |
+| the same, random lines | 1790 to 1950 / 116 | 1040 to 1100 / 107 |
 
 The answers agree to 4e-7. Before, the compiler made 20 kernels of a rotation, 3.5 to
 5 times slower. With maps the generated one needs a volume less, because the
@@ -173,9 +173,15 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    handmade kernel. One form in the catalog serves every pose, there and back,
    because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
    for it yet.
-3. **Irregular lines.** By hand a shot's few rows are read by a small matrix along y,
-   a tile at a time, and no coil image exists. The compiler transforms whole
-   lines and holds a coil's volume: the 95 MiB above.
+3. **Irregular lines.** Done on a processor. By hand a shot's few rows are read by a small
+   matrix along y, a tile at a time, and no coil image exists. The compiler needs less
+   for that: where the pattern is alike along the readout, the transform there cancels
+   (`_layout.columns`), and what is left mixes nothing along the innermost axis. So
+   `emitColumns` takes 8 to 32 places of it through all coils before the next ones
+   (`runtime/cuda/lines/columns.cuh`), with whole transforms along y and z in a core's
+   cache. This is every Cartesian normal of that kind, not only motion: 12 coils at
+   32 x 432 x 496 with random lines take 249 ms and 62 MiB instead of 597 and 104. Small
+   volumes keep whole transforms (`_cost.columned`). A card still transforms whole lines.
 4. **Maps as kernels along y** (`ShotSense(kernels=)`): the spectrum made once and moved for
    each coil. No operator of the dialect says that.
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
@@ -186,7 +192,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    launches a batch volume by volume, where many small ones should go together
    (`MRLANG_LINES_MANY`).
 
-Until 3 is done and 6 is measured, `ShotSense` keeps its handmade kernels.
+On a processor the generated way is now as lean as the handmade one and 1.3 to 1.8 times
+as fast. Until 6 is measured and a card has 3 as well, `ShotSense` keeps
+its handmade kernels.
 
 ### Wavelets on a processor
 

@@ -524,6 +524,8 @@ PyMethodDef functions[] = {
     answers<mrlang::pieces::cuts>("cuts", "cuts(between, kernels): where a product is cut into "
                                           "pieces that have a kernel"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
+    answers<mrlang::cost::columned>("columned", "columned(coils, image): whether a few places of the "
+                                                "readout go through all coils"),
     answers<mrlang::cost::large>("large", "large(bytes): whether a function is kept as bfloat16 "
                                           "and may stay on the host"),
     answers<mrlang::cost::narrow>("narrow", "narrow(places, rank)"),

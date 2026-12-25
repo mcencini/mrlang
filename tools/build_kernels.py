@@ -697,7 +697,18 @@ def catalog() -> list[mr.LinearOperator]:
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
     ops.append(_turned((2, 2, 2)))
+    ops += [_columned((2, 2, 2), storage) for storage in (None, torch.bfloat16)]
     return ops
+
+
+def _columned(shape, storage) -> mr.LinearOperator:
+    """A normal operator whose pattern is alike along the readout, as a processor
+    runs it (runtime/cuda/lines/columns.cuh)."""
+    from mrlang._layout import _Lines
+
+    C = mr.Coils(c(2, *shape), shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    return C.H @ F.H @ _Lines(r(*shape[:2], 1), C.oshape) @ F @ C
 
 
 def _turned(shape) -> mr.LinearOperator:

@@ -1537,6 +1537,11 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
 ROUGH = 200
 
 
+def halves() -> bool:
+    """MRLANG_HALVES=0: nothing in half precision, to compare."""
+    return os.environ.get("MRLANG_HALVES", "") != "0"
+
+
 def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
     """Whether that one array is in half precision (runtime/common/halves.h): that of
     total variation, plain or generalized, with one or more images a direction, for a
@@ -1545,8 +1550,7 @@ def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
     is one image, whose errors are the result's: there it stays as it is."""
     if g is None or not rough or like.dtype != torch.complex64:
         return False
-    wanted = os.environ.get("MRLANG_HALVES", "") != "0"
-    return wanted and one_array(prior, g, balance, like)
+    return halves() and one_array(prior, g, balance, like)
 
 
 def movable(
@@ -1805,6 +1809,99 @@ def gauss_newton(
     )
     _launch("gauss_newton", pool, ctypes.byref(run))
     return x.real.to(x0.dtype).contiguous() if real else x
+
+
+_ENERGY = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    *(ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_double),
+)
+
+
+class Smooth(ctypes.Structure):
+    _fields_ = [
+        ("normal", ctypes.POINTER(_Program)),
+        ("energy", _ENERGY),
+        ("monitor", _MONITOR),
+        ("context", ctypes.c_void_p),
+        *[(n, ctypes.c_int64) for n in ("n", "iters")],
+        *[(n, ctypes.c_double) for n in ("c", "tol", "step", "low", "high")],
+        *[(n, ctypes.c_int32) for n in ("b", "result", "rooms")],
+    ]
+
+
+def smooth(
+    normal, b, prior, x0, iters, tol, step=None, monitor=None, bounds=None
+) -> torch.Tensor:
+    """The minimizer of an energy with a gradient beside the data's term, by the
+    loops of runtime/smooth.h: ``nmapg``, or ``downhill`` within ``bounds`` of the
+    sum's curvature.  ``normal`` may be a number c: the data's term is then
+    ``c/2 |x - b|^2``, and no products are held.  Arrays: 10, 7 or 3, and b."""
+    b = b.contiguous()
+    alone = isinstance(normal, float)
+    rooms = 3 if bounds is not None else 7 if alone else 10
+    pool = Pool([torch.empty_like(b) for _ in range(rooms)])
+    pool.buffers[0].copy_(b if x0 is None else x0)
+    at_b, program = pool.add(b), None if alone else Program(normal, pool)
+
+    def energy(_context, at: int, into: int, out) -> int:
+        def call() -> None:
+            x = pool.buffers[at]
+            if into < 0:
+                out[0] = float(prior(x))
+                return
+            value, g = prior._both(x)
+            pool.buffers[into].add_(g)
+            out[0] = float(value) if bounds is None else 0.0
+
+        return pool.guard(call)
+
+    def watch(_context, i: int, at: int) -> int:
+        return pool.guard(lambda: monitor(i, pool.buffers[at]))
+
+    c = None if alone else program.struct()
+    run = Smooth(
+        None if alone else ctypes.pointer(c),
+        _ENERGY(energy),
+        _MONITOR(watch) if monitor else _MONITOR(),
+        None,
+        *(b.numel(), iters),
+        *(normal if alone else 0.0, tol, step or 0.0),
+        *((0.0, 0.0) if bounds is None else bounds),
+        *(at_b, 0, rooms),
+    )
+    name = "nmapg" if bounds is None else "downhill"
+    _launch(name, pool, ctypes.byref(run), pool.pointers())
+    return pool.buffers[run.result]
+
+
+RUN = 256  # entries of an array in halves that share a unit
+
+
+def halve(x: torch.Tensor) -> torch.Tensor:
+    """The entries of ``x`` in half precision and then the units of every ``RUN`` of
+    them (``Stored`` in runtime/common/halves.h)."""
+    x, n = x.contiguous(), x.numel()
+    out = x.new_empty(n + -(-n // RUN), dtype=torch.float32)
+    _converted("halve", x, out, n)
+    return out
+
+
+def unhalve(half: torch.Tensor, shape) -> torch.Tensor:
+    x = torch.empty(shape, dtype=torch.complex64, device=half.device)
+    _converted("unhalve", half, x, x.numel())
+    return x
+
+
+def _converted(name: str, given: torch.Tensor, out: torch.Tensor, n: int) -> None:
+    kind = given.device.type
+    fn = getattr(solver_library(kind), f"mrlang_{kind}_{name}")
+    at = given.data_ptr(), out.data_ptr(), n
+    if kind == "cpu":
+        fn(*at, torch.get_num_threads())
+        return
+    with torch.cuda.device(given.device):
+        fn(*at, None, torch.cuda.current_stream().cuda_stream)
 
 
 def describe(normal, priors, like: torch.Tensor) -> str:

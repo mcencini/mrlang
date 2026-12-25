@@ -320,6 +320,16 @@ takes the gradient of the energy there once more in the backward pass. Before, i
 the residual of its equation with all that went into it: in a training step of six
 iterations (48^3, rank 4, CPU) 25 images are held now where 38 were, in the same time.
 
+The linear solve of that gradient asks for the energy's second derivative at the result,
+times an image, three times or more. PyTorch tells a function what its inputs need in
+general, not what is asked for, so each time the gradients of all weights were made too.
+Now none are (`images_only`), both images go through the filters side by side with no
+plane filtered twice (`_wcrr._Bent`), and what is between the filters and their adjoints
+is a pass of its own (`turn_on` in runtime/potential.h). One such product for 4 x 48^3
+takes 217 ms where a gradient of the energy takes 130 (four cores, AVX-512); the three
+solves of a training step 2.0 s in place of 5.3, its whole backward pass 5.0 in place of
+8.1.
+
 ## Training an unrolled network in a given memory
 
 `mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
