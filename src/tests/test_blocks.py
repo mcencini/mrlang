@@ -468,9 +468,9 @@ def test_the_steps_to_a_fixed_point_use_the_last_ones_arrays(monkeypatch):
     D = mr.Denoiser(net, 8, channels=0, randshift=False, scale=None)
     made, run = [], _tape.Compiled._run
 
-    def noted(self, values, inputs):
+    def noted(self, values, inputs, drawn):
         made.append(self.vectors)
-        return run(self, values, inputs)
+        return run(self, values, inputs, drawn)
 
     monkeypatch.setattr(_tape.Compiled, "_run", noted)
     block = mr.ADMMBlock(P.ImplicitPrior(D), rho=0.5)

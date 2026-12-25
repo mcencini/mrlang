@@ -181,6 +181,29 @@ unformed between iterations, to fuse it with the next shrinkage. On the CPU that
 is 0.3 % of a step at 128^3 with 8 coils and nothing at 256^2; all vector passes
 together are about 6 % of a step there.
 
+### Wavelets and low rank
+
+The step of `priors.Wavelet` and `priors.LocallyLowRank` is one operation of the list
+(`STEP`), and so is the transpose of its derivative (`BACK`, `prox_back` in
+`runtime/solvers.h`). For a wavelet that is the analysis with the filters of the inverse,
+the derivative of the shrinkage at the coefficients, and the adjoint of the transform: with
+mirrored edges the inverse is not the adjoint. For low rank it is the derivative that was
+compiled before (`runtime/low_rank.h`). The layer keeps the step's argument, one image, and
+the random shift that was drawn. A window smaller than its block stays with PyTorch.
+
+Before, PyTorch ran the step and its gradient, and cut every layer into several lists.
+Training eight steps with a learned weight, 32 x 192 x 192, 4 coils, 4 CPU cores, forward and
+backward; memory is the peak beside the operator and the data:
+
+| | before | now |
+|---|---|---|
+| IST, wavelet | 445 + 654 ms, 275 MiB | 221 + 284 ms, 137 MiB |
+| ADMM, wavelet | 752 + 926 ms, 320 MiB | 558 + 607 ms, 218 MiB |
+| IST, low rank | 286 + 386 ms, 131 MiB | 298 + 369 ms, 130 MiB |
+| ADMM, low rank | 608 + 707 ms, 191 MiB | 599 + 661 ms, 199 MiB |
+
+The same operation serves the gradient of `mr.FixedPoint`, whose loop then stays in C++.
+
 ### Many steps
 
 Steps whose arrays nobody sees in between are one loop in C++ (`src/mrlang/_turns.py`):

@@ -431,10 +431,15 @@ class _LowRankStep(Once):
 
     @staticmethod
     def applies(x: torch.Tensor, table: ctypes.Array | None, window: int | None):
-        """Whether it does for a table of ``_low_rank_table``.  A window is not taken
-        from a block by a map that is its own adjoint."""
-        kind = x.device.type
-        if table is None or window or x.dtype != torch.complex64:
+        """Whether it does for a table of ``_low_rank_table``."""
+        covers = _LowRankStep.covers(x.device.type, table, window)
+        return covers and x.dtype == torch.complex64
+
+    @staticmethod
+    def covers(kind: str, table: ctypes.Array | None, window: int | None) -> bool:
+        """The same for arrays of complex64.  A window is not taken from a block by a
+        map that is its own adjoint."""
+        if table is None or window:
             return False
         rows = [table[i : i + 6] for i in range(0, len(table), 6)]
         joint = math.prod(r[1] for r in rows if r[0] == 1)

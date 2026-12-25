@@ -409,6 +409,13 @@ struct Cuda : Passes<Cuda> {
     using Fn = const char *(*)(void *, int, const int64_t *, float, void *, void *);
     return reinterpret_cast<Fn>(f)(z, rank, table, float(t), room, stream) != nullptr;
   }
+  int low_rank_back(void *f, void *point, int rank, const int64_t *table, double t, void *z,
+                    void *room, int slot) {
+    using Fn = const char *(*)(void *, int, const int64_t *, float, void *, double *, void *,
+                               void *);
+    return reinterpret_cast<Fn>(f)(point, rank, table, float(t), z, slot < 0 ? nullptr : at(slot),
+                                   room, stream) != nullptr;
+  }
   int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,
               const float *filters, int taps, int mode) {
     using Fn = const char *(*)(void *, int, const int64_t *, const void *, int64_t, const float *,
