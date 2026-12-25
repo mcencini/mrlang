@@ -303,6 +303,30 @@ with the matrices, as it makes them once for all its iterations.
 so the ways took turns.) ADMM keeps more than ten images of its own and does not fit four:
 the budget holds for the products, not for the solver's vectors.
 
+#### An echo train in one launch on a card
+
+One image of 32 x 432 x 496 with 12 coils, step by step (`bench/epi_whole.py`, A40, ms / MiB on the card):
+
+| | without a field map | with one |
+|---|---|---|
+| ramps onto the grid | 3.25 / 1226 | the same |
+| right-hand side | 11.4 / 1920 | 72.1 / 2272 |
+| `A^H A` | 4.64 / 1272 | 81.5 / 1572 |
+| ten iterations of CG | 58.5 / 1542 | 824 / 1932 |
+| TV, 5 of ADMM with 2 of CG | 101 / 1728 | 1253 / 2130 |
+
+With 8 GB left on the card the times are the same within 0.6 %. Of the 81.5 ms the matrices take 41.5, the maps 5.6, the
+product to the lines 13.2, the fold 1.7 and the way back 18.3: the matrices of a volume are 4.4 GB, and every number of
+them is made, written and read. The arithmetic alone, with the phases turned as a thread sums, is about 3 ms.
+
+`mri.echoes` (`LowerEchoes.cpp`) does that. In echo-planar imaging the phase of a voxel goes on evenly from line to line
+of a shot, so a thread needs one sine and cosine for the middle of a run of 8 lines and one for the step. Lines as far
+before the middle as after it share their products. The sums of a thread's coils stay in registers from the image to the
+lines and back, so nothing is kept in the card's memory but the image. `A` and `A^H` are the same kernel, ended at the
+samples or started from them; a transform along the readout and the partitions does the rest. `mr.FieldCorrected` finds
+the trains: one shot or up to 16, a lattice along the partitions, slices excited together. Other masks keep the matrices.
+It is not in the catalog of kernels until it was timed (`bench/card_echoes.py`).
+
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
 went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
