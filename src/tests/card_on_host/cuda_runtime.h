@@ -106,6 +106,22 @@ template <class T> T atomicAdd(T *to, T x) {
   return before;
 }
 
+inline unsigned __brev(unsigned x) {
+  unsigned y = 0;
+  for (int bit = 0; bit < 32; ++bit)
+    y |= (x >> bit & 1u) << (31 - bit);
+  return y;
+}
+
+inline void sincospif(float x, float *sine, float *cosine) {
+  *sine = std::sin(3.14159265358979 * x), *cosine = std::cos(3.14159265358979 * x);
+}
+
+// numbers.h has these for a card only as NVIDIA's compiler reads it.
+namespace mrlang {
+inline float exp_(float x) { return std::exp(x); }
+} // namespace mrlang
+
 inline void __syncwarp() { warp->arrive_and_wait(); }
 
 inline int atomicMax(int *to, int value) {

@@ -174,6 +174,8 @@ template <class W, int WIDTH> struct Columns {
       Lane sum{};
       for (int64_t m = 0; m < p.maps; ++m)
         sum = sum + load(w(m) + y * nx) * load(z + m * p.voxels + y * nx + x);
+      if (!p.s)
+        sum = load(z + t * p.voxels + y * nx + x);
       image[y] = (q.roll[y] * on) * sum;
     }
     for (int64_t c = 0; c < p.coils; ++c, d += q.samples) {
@@ -181,7 +183,9 @@ template <class W, int WIDTH> struct Columns {
       const cx *s = p.s + t * p.voxels + x;
       std::fill(a + q.rows / 2, a + L - q.rows / 2, Lane{});
       for (int64_t y = 0; y < q.rows; ++y)
-        a[place(y)] = load(S + y * nx) * image[y] + (q.roll[y] * on) * (load(s + y * nx) * load(k + y * nx));
+        a[place(y)] = load(S + y * nx) * image[y];
+      for (int64_t y = 0; p.s && y < q.rows; ++y)
+        a[place(y)] = a[place(y)] + (q.roll[y] * on) * (load(s + y * nx) * load(k + y * nx));
       const Lane *done = transform(a, b, L, q.turns);
       std::copy(done, done + L, grid);
       std::copy(done, done + q.width, grid + L);
@@ -220,9 +224,12 @@ template <class W, int WIDTH> struct Columns {
       for (int64_t y = 0; y < q.rows; ++y) {
         const Lane v = done[place(y)], u = (q.roll[y] * on) * Lane{v.y, v.x};
         image[y] = image[y] + conj(load(S + y * nx)) * u;
-        onto(k + y * nx, conj(load(s + y * nx)) * u, skip);
+        if (p.s)
+          onto(k + y * nx, conj(load(s + y * nx)) * u, skip);
       }
     }
+    for (int64_t y = 0; !p.s && y < q.rows; ++y)
+      onto(z + t * p.voxels + y * nx + x, image[y], skip);
     for (int64_t m = 0; m < p.maps; ++m)
       for (int64_t y = 0; y < q.rows; ++y)
         onto(z + m * p.voxels + y * nx + x, conj(load(w(m) + y * nx)) * image[y], skip);

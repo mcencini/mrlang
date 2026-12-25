@@ -16,6 +16,7 @@ import torch
 
 from ._linop import LinearOperator
 from ._nufft import NUFFT, _psf_settings
+from ._runtime import series_library
 
 
 class Seen(ctypes.Structure):
@@ -36,7 +37,7 @@ class _Problem(ctypes.Structure):
         ("seen", Seen),
         *[(n, ctypes.c_void_p) for n in "taps first across energy roll turns".split()],
         *[(n, ctypes.c_int64) for n in "samples width rows columns grid".split()],
-        *[(n, ctypes.c_int32) for n in ("there", "back")],
+        *[(n, ctypes.c_int32) for n in "there back tile threads".split()],
     ]
 
 
@@ -74,8 +75,11 @@ class FewSamples:
 
     #: Up to how many samples a row.  4 CPU cores, 4 coils, 128 to 384 squared:
     #: half the time of a convolution at 2 and 4 samples a row, the same at 16,
-    #: always without a function per image.  The card's is a guess.
-    MOST = {"cpu": 16, "cuda": 8}
+    #: always without a function per image.  A40, 8 coils: 0.6 of the time at 2, the
+    #: same at 4 to 6.
+    MOST = {"cpu": 16, "cuda": 4}
+    #: Of a card's block: at most how many columns, and threads (0: by itself).
+    BLOCK = (0, 0)
 
     def __init__(self, terms: list[tuple[complex, LinearOperator]]) -> None:
         first = terms[0][1]
@@ -119,10 +123,13 @@ class FewSamples:
         }
 
     @classmethod
-    def serves(cls, terms, spatial, device: torch.device) -> bool:
+    def serves(cls, terms, spatial, device: torch.device, known=False) -> bool:
         """Whether all encodings are plain transforms along few samples, whose
-        way the user left open."""
+        way the user left open, and the module for it is there.  ``known``:
+        so are the coil maps, whose convolution takes the images together."""
         first, kind = terms[0][1], device.type
+        if not hasattr(series_library(kind), f"mrlang_{kind}_samples"):
+            return False
         if len(spatial) != 2 or min(spatial) < 16 or max(spatial) > 1024:
             return False
         for _, A in terms:
@@ -139,11 +146,86 @@ class FewSamples:
                 == (first.tolerance, first.psf_tolerance)
             ):
                 return False
-        return math.prod(first.samples) <= cls.MOST[kind] * spatial[0]
+        return math.prod(first.samples) <= cls.MOST[kind] / (1 + known) * spatial[0]
 
     def problem(self, seen: Seen, there: bool, back: bool, energy: bool) -> _Problem:
         at = {k: v.data_ptr() for k, v in self.tables.items()}
         if not energy:
             at["energy"] = None
         sizes = (self.samples, self.width, self.rows, self.columns, self.grid)
-        return _Problem(seen, *at.values(), *sizes, there, back)
+        return _Problem(seen, *at.values(), *sizes, there, back, *self.BLOCK)
+
+    def _call(self) -> tuple:
+        """The module's entry, and what follows its arguments."""
+        device = self.weights.device
+        run = getattr(series_library(device.type), f"mrlang_{device.type}_samples")
+        if device.type != "cuda":
+            return run, ()
+        return run, (torch.cuda.current_stream(device).cuda_stream,)
+
+    def encode(self, seen, x, y, there: bool, back: bool, energy=False) -> None:
+        """From images to samples, which it sets, or from either to images, to
+        which it adds."""
+        (run, stream), problem = self._call(), self.problem(seen, there, back, energy)
+        at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(problem))
+        if run(*at, *stream):
+            raise RuntimeError("the samples of a series could not be computed")
+
+    def _halves(self) -> list[tuple[bool, bool]]:
+        """There and back: at once on the host, where a few images at a time
+        stay in the cache."""
+        at_once = self.weights.device.type == "cpu"
+        return [(True, True)] if at_once else [(True, False), (False, True)]
+
+    def normal(self, seen: Seen, x: torch.Tensor, y: torch.Tensor) -> None:
+        """The encodings and their adjoints, added to ``y``."""
+        d = None
+        for there, back in self._halves():
+            if not back:
+                d = x.new_empty((self.frames, seen.coils, self.samples))
+            self.encode(seen, x if there else d, y if back else d, there, back, True)
+
+    def add_normal(self, program, seen: Seen, x: int, y: int) -> None:
+        """The same as steps of a solver."""
+        (run, stream), d, halves = self._call(), None, self._halves()
+        if len(halves) > 1:
+            d = program.pool.temporary((self.frames, seen.coils, self.samples))
+            program.pool.free.append(d)
+        for there, back in halves:
+            problem = self.problem(seen, there, back, True)
+            words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
+            at, to = x if there else d, y if back else d
+            keep = problem, self
+            program.call(ctypes.cast(run, ctypes.c_void_p), words, 2, at, to, keep=keep)
+
+
+class FewSamplesNormal(LinearOperator):
+    """``C.H @ E.H @ E @ C`` for ``(images, *spatial)`` seen by known coils."""
+
+    _native = True
+    _label = "columns transformed, samples summed along the rows, no grid held"
+
+    def __init__(self, few: FewSamples, maps: torch.Tensor) -> None:
+        self.few, self.maps = few, maps.resolve_conj().to(torch.complex64).contiguous()
+        self.ishape = self.oshape = (few.frames, *maps.shape[1:])
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _seen(self) -> Seen:
+        coils, voxels = self.maps.shape[0], self.maps[0].numel()
+        at = self.maps.data_ptr(), None, None
+        return Seen(*at, 1.0, 0, coils, self.few.frames, voxels, True, False)
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        y = torch.zeros_like(x)
+        self.few.normal(self._seen(), x, y)
+        return y
+
+    def _as_steps(self, program, x: int, y: int) -> None:
+        program.clear(x, y, self.ishape)
+        self.few.add_normal(program, self._seen(), x, y)
+
+    def _name(self) -> str:
+        return "A.N"

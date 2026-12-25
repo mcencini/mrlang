@@ -447,3 +447,26 @@ def test_few_samples_against_the_sum(where, real, shape, tmp_path):
     if where == "cpu":
         both = ran(z, z.clone(), True, True, True)
         assert rel(both - z, back(energy * there) - z) < 1e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_few_samples_seen_by_known_coils(device, monkeypatch):
+    """A dynamic series with a spoke an image, through ``mr.Sense``."""
+    from mrlang._runtime import series_library
+    from mrlang._samples import FewSamples, FewSamplesNormal
+
+    if not hasattr(series_library(device), f"mrlang_{device}_samples"):
+        pytest.skip("the module is not built here")
+    maps, shape = cplx(COILS, *SPATIAL, seed=1, device=device), (7, *SPATIAL)
+    k = spokes(7, 1, device)
+    w = cplx(*k.shape[:-1], seed=9, device=device).abs()
+    E = mr.Sense(maps, traj=k, weights=w, basis=(None,))
+    x = cplx(*shape, seed=2, device=device)
+    normal = E.N
+    assert any(isinstance(f, FewSamplesNormal) for f in normal._factors())
+    solved = mr.cg(E.N, x, iters=4, lam=0.1)
+    monkeypatch.setattr(FewSamples, "MOST", {device: 0})
+    fine = {"tolerance": 1e-6, "upsampling": 2.0, "toeplitz": False}
+    exact = mr.Sense(maps, traj=k, weights=w, basis=(None,), **fine)
+    assert rel(normal(x), exact.H(exact(x))) < 1e-3
+    assert rel(solved, mr.cg(exact.N, x, iters=4, lam=0.1)) < 1e-3

@@ -46,16 +46,16 @@ template <class W> static void run(const Problem &p, const cx *in, cx *out, cuda
 using mrlang_lines::cplx;
 extern __shared__ cplx tile[];
 
-struct Block {
-  const Samples q;
-  const int T, tid = threadIdx.x, threads = blockDim.x;
+template <int T> struct Block {
+  const Samples &q;
+  const int tid = threadIdx.x, threads = blockDim.x;
   const int64_t tiles = (q.columns + T - 1) / T, t = blockIdx.x / tiles;
   const int64_t x = blockIdx.x % tiles * T;
   const int L = int(q.grid), M = int(q.samples), items = int(q.rows) * T;
   cplx *const image = tile, *const grid = tile + items;
   mrlang_lines::Length length;
 
-  __device__ Block(const Samples &q, int T) : q(q), T(T) { mrlang_lines::length_of(L, &length); }
+  __device__ Block(const Samples &q) : q(q) { mrlang_lines::length_of(L, &length); }
 
   __device__ bool inside(int c) const { return x + c < q.columns; }
   __device__ int64_t voxel(int k) const { return k / T * q.columns + x + k % T; }
@@ -71,8 +71,9 @@ struct Block {
   /// transform left in an order of its own (transform.h, `spot`).
   template <class F> __device__ __forceinline__ void around(int first, F f) const {
     int part = first % int(length.odd), k = first / int(length.odd);
+#pragma unroll 1 // the steps of a sample are long already
     for (int i = 0; i < q.width; ++i) {
-      f(((part << length.log2) + mrlang_lines::reversed(k, length.log2)) * T, i);
+      f(((part << length.log2) + int(__brev(unsigned(k)) >> (32 - length.log2))) * T, i);
       if (++part == int(length.odd))
         part = 0, k = (k + 1) & ((1 << length.log2) - 1);
     }
@@ -84,12 +85,13 @@ struct Block {
     cx phase, step;
     turn(-across * float(x - q.columns / 2), phase);
     turn(-across, step);
-    for (int c = 0; c < T && inside(c); ++c, phase = phase * step)
-      f(c, phase);
+#pragma unroll
+    for (int c = 0; c < T; ++c, phase = phase * step)
+      f(c, phase); // the columns past the last are zeros
   }
   __device__ static void turn(float r, cx &to) {
     r -= rintf(r);
-    sincosf(6.283185307179586f * r, &to.y, &to.x);
+    sincospif(2.f * r, &to.y, &to.x);
   }
 };
 
@@ -98,8 +100,8 @@ template <class T> __device__ __forceinline__ void add_atomic(cx *to, T a) {
   atomicAdd(&to->y, a.y);
 }
 
-template <class W> __global__ void k_there(Samples q, const cx *in, cx *out, int T) {
-  const Block b(q, T);
+template <class W, int T> __global__ void k_there(Samples q, const cx *in, cx *out) {
+  const Block<T> b(q);
   const Problem &p = q.p;
   const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
   for (int k = b.tid; k < b.items; k += b.threads) {
@@ -107,6 +109,8 @@ template <class W> __global__ void k_there(Samples q, const cx *in, cx *out, int
     if (b.inside(k % T))
       for (int64_t m = 0, v = b.voxel(k); m < p.maps; ++m, v += p.voxels)
         add(sum, value(w[v]) * in[v]);
+    if (!p.s && b.inside(k % T))
+      sum = in[b.t * p.voxels + b.voxel(k)];
     b.image[k] = {q.roll[k / T] * sum.x, q.roll[k / T] * sum.y};
   }
   for (int64_t c = 0; c < p.coils; ++c) {
@@ -118,7 +122,9 @@ template <class W> __global__ void k_there(Samples q, const cx *in, cx *out, int
         const int k = y * T + e % T;
         const int64_t v = b.voxel(k);
         const cx image = {b.image[k].x, b.image[k].y};
-        a = p.S[c * p.voxels + v] * image + q.roll[y] * (p.s[b.t * p.voxels + v] * in[(p.maps + c) * p.voxels + v]);
+        a = p.S[c * p.voxels + v] * image;
+        if (p.s)
+          add(a, q.roll[y] * (p.s[b.t * p.voxels + v] * in[(p.maps + c) * p.voxels + v]));
       }
       b.grid[e] = {a.x, a.y};
     }
@@ -126,8 +132,9 @@ template <class W> __global__ void k_there(Samples q, const cx *in, cx *out, int
     mrlang_lines::forward(b.grid, T, T, b.length, reinterpret_cast<const cplx *>(q.turns), b.L, b.tid, b.threads);
     for (int j = b.tid; j < b.M; j += b.threads) {
       const float *taps = q.taps + (b.t * b.M + j) * q.width;
-      cx line[16] = {}, sum = {};
+      cx line[T] = {}, sum = {};
       b.around(q.first[b.t * b.M + j], [&](int at, int i) {
+#pragma unroll
         for (int k = 0; k < T; ++k)
           line[k].x += taps[i] * b.grid[at + k].x, line[k].y += taps[i] * b.grid[at + k].y;
       });
@@ -139,9 +146,9 @@ template <class W> __global__ void k_there(Samples q, const cx *in, cx *out, int
 
 /// The samples are spread in whole numbers, which shared memory adds in one
 /// instruction (nufft_points.cuh), on a scale that no sum of them exceeds.
-template <class W> __global__ void k_back(Samples q, const cx *in, cx *out, int T) {
+template <class W, int T> __global__ void k_back(Samples q, const cx *in, cx *out) {
   __shared__ int peak;
-  const Block b(q, T);
+  const Block<T> b(q);
   const Problem &p = q.p;
   const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
   for (int k = b.tid; k < b.items; k += b.threads)
@@ -173,9 +180,10 @@ template <class W> __global__ void k_back(Samples q, const cx *in, cx *out, int 
     for (int j = b.tid; j < b.M; j += b.threads) {
       const float *taps = q.taps + (b.t * b.M + j) * q.width;
       const cx d = scale * sample(j);
-      cx line[16] = {};
+      cx line[T] = {};
       b.along(j, [&](int k, cx phase) { line[k] = d * conj(phase); });
       b.around(q.first[b.t * b.M + j], [&](int at, int i) {
+#pragma unroll
         for (int k = 0; k < T; ++k) {
           int *to = reinterpret_cast<int *>(b.grid + at + k);
           atomicAdd(to, int(rintf(taps[i] * line[k].x)));
@@ -199,30 +207,41 @@ template <class W> __global__ void k_back(Samples q, const cx *in, cx *out, int 
       const cx u = {q.roll[k / T] * g.x, q.roll[k / T] * g.y};
       const cx a = conj(p.S[c * p.voxels + v]) * u;
       b.image[k].x += a.x, b.image[k].y += a.y;
-      add_atomic(out + (p.maps + c) * p.voxels + v, conj(p.s[b.t * p.voxels + v]) * u);
+      if (p.s)
+        add_atomic(out + (p.maps + c) * p.voxels + v, conj(p.s[b.t * p.voxels + v]) * u);
     }
   }
   for (int k = b.tid; k < b.items; k += b.threads)
     if (b.inside(k % T))
       for (int64_t m = 0, v = b.voxel(k); m < p.maps; ++m, v += p.voxels)
         add_atomic(out + v, conj(value(w[v])) * cx{b.image[k].x, b.image[k].y});
+  for (int k = b.tid; !p.s && k < b.items; k += b.threads) // no other block's
+    if (b.inside(k % T))
+      add(out[b.t * p.voxels + b.voxel(k)], cx{b.image[k].x, b.image[k].y});
 }
 
-template <class W> static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
-  int T = 16;
-  const auto held = [&] { return size_t(T) * size_t(q.rows + q.grid) * sizeof(cx); };
-  while (held() > 47 * 1024)
-    T /= 2;
-  if (T == 0 || q.there == q.back)
+/// The columns of a block are a constant of its kernel, so that what a sample
+/// holds of them is in registers.
+template <class W, int T = 16>
+static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
+  if constexpr (T == 0) {
     return 1;
-  const unsigned blocks = unsigned(q.p.frames * ((q.columns + T - 1) / T));
-  if (q.there) {
-    cudaMemsetAsync(out, 0, size_t(q.p.frames * q.p.coils * q.samples) * sizeof(cx), stream);
-    k_there<W><<<blocks, 256, held(), stream>>>(q, in, out, T);
   } else {
-    k_back<W><<<blocks, 256, held(), stream>>>(q, in, out, T);
+    const size_t held = size_t(T) * size_t(q.rows + q.grid) * sizeof(cx);
+    if (held > 47 * 1024 || (q.tile && T > q.tile))
+      return run<W, T / 2>(q, in, out, stream);
+    const int threads = q.threads ? q.threads : 256;
+    const unsigned blocks = unsigned(q.p.frames * ((q.columns + T - 1) / T));
+    if (q.there == q.back)
+      return 1;
+    if (q.there) {
+      cudaMemsetAsync(out, 0, size_t(q.p.frames * q.p.coils * q.samples) * sizeof(cx), stream);
+      k_there<W, T><<<blocks, threads, held, stream>>>(q, in, out);
+    } else {
+      k_back<W, T><<<blocks, threads, held, stream>>>(q, in, out);
+    }
+    return 0;
   }
-  return 0;
 }
 
 // Few samples an image, there or back.
