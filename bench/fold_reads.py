@@ -114,7 +114,7 @@ extern "C" __global__ void gather(Fold f)
 			in[e] = float2{ 0.f, 0.f };
 			add(in[e], v, phase);
 			UNROLL for (int c = 0; c < COILS; c++)
-				w[e][c] = (c0 + c < f.coils) ? f.maps[(c0 + c) * all + g] : float2{ 0.f, 0.f };
+				w[e][c] = (c0 + c < f.coils) ? f.maps[(c0 + c) * all + g] : NIL;
 		}
 
 		UNROLL for (int e = 0; e < PLACES; e++)
@@ -153,7 +153,7 @@ extern "C" __global__ void scatter(Fold f)
 
 				g[e] = place(f, m0 + e, h.q, &phase[e]) + h.x;
 				UNROLL for (int c = 0; c < COILS; c++)
-					w[e][c] = (c0 + c < f.coils) ? f.maps[(c0 + c) * all + g[e]] : float2{ 0.f, 0.f };
+					w[e][c] = (c0 + c < f.coils) ? f.maps[(c0 + c) * all + g[e]] : NIL;
 			}
 
 			UNROLL for (int e = 0; e < PLACES; e++) {
@@ -184,14 +184,16 @@ extern "C" __global__ void scatter(Fold f)
 	UNROLL for (int e = 0; e < PLACES; e++) {
 
 		v[e] = phase[e] = float2{ 0.f, 0.f };
-		g[e] = (lane * PLACES + e < M) ? place(f, lane * PLACES + e, q, &phase[e]) + x : 0;
+		g[e] = (lane * PLACES + e < M)
+			? place(f, lane * PLACES + e, q, &phase[e]) + x : 0;
 	}
 
 	for (int c0 = 0; c0 < f.coils; c0 += COILS) {
 
 		__syncthreads();
 		for (int c = lane; c < COILS; c += warps)
-			staged[c][tx] = (live && c0 + c < f.coils) ? f.sums[(c0 + c) * each + own] : NIL;
+			staged[c][tx] = (live && c0 + c < f.coils)
+				? f.sums[(c0 + c) * each + own] : NIL;
 		__syncthreads();
 
 		float2 w[PLACES][COILS];
