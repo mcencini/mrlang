@@ -659,6 +659,24 @@ image, against `torch.linalg.eigh` on groups of blocks:
 | 48 contrasts, 256^2, blocks of 8 | 13.1, 0 | 9.2, 247 |
 | rank 4, 256^3, blocks of 8, and its gradient | 16.2, 1024 | 173, 2056 |
 
+A small matrix asked for by a number known only at run time lies on the thread's stack,
+which is the card's memory. With those loops written out (`EVERY`, `MRLANG_EACH`), on the
+A40, blocks of 8, ms; the room beside the image (MiB) did not change:
+
+| | e610d846 | 1fd4790b | 2a9af933 | MiB |
+|---|---|---|---|---|
+| one grid, rank 4, 256^3 | 7.2 | 5.1 | 5.1 | 0 |
+| one grid, 8 images, 256^3 | 15.2 | 10.4 | 9.6 | 0 |
+| together, rank 4, 256^3 | 56.7 | 36.0 | 36.1 | 154 |
+| together, 5 images, 192^3 | | 47.7 | 25.3 | 134 |
+| together, 6 images, 192^3 | 82.6 | 64.9 | 36.4 | 190 |
+| together, 7 images, 192^3 | | 128.3 | 55.7 | 256 |
+| together, 8 images, 192^3 | 166.3 | 133.0 | 90.8 | 331 |
+
+The matrices of 7 and 8 images are more than a thread's 255 registers, so a part still
+spills: 1360 and 2096 bytes. Writing the shrinkage matrix down entry by entry, without
+keeping it, made that worse (1624 and 2520) and is not used.
+
 With more joint entries than voxels in a block, or on a card with matrices beyond
 its shared memory, one grid follows another as before.
 
