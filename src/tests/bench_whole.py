@@ -5,7 +5,7 @@ encodings' solves and the denoiser take forward and backward, and what is held t
         [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
         [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
         [how=unrolled|deq|pnp] [anderson=0] [net=unet|drunet|wcrr] [held=1]
-        [rule=each|all] [profile=1]
+        [rule=each|all] [profile=1] [tol=auto|1e-3] [precond=none]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
@@ -230,8 +230,12 @@ def main() -> None:
     N, b, x = encoding()
     net, prior = network()
     kind = given.get("how", "unrolled")
-    tol = 1e-5 if kind == "deq" else 0.0
+    tol = {"deq": 1e-5}.get(kind, 0.0)
+    if "tol" in given:  # "auto": what a user gets who asks for nothing
+        tol = None if given["tol"] == "auto" else float(given["tol"])
     block = mr.ADMMBlock(prior, rho=0.5, alpha=1.0, cg_iters=cg, cg_tol=tol)
+    if given.get("precond") == "none":
+        block._auto = False
     if kind == "deq":
         mix = int(given.get("anderson", 0))
         model = mr.FixedPoint(block, iters, tol=0.0, backward_tol=1e-3, anderson=mix)
