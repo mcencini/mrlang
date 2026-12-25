@@ -73,6 +73,10 @@ template <class W> static void run(const Problem &p, const cx *in, cx *out, cuda
 using mrlang_lines::cplx;
 extern __shared__ cplx tile[];
 
+/// Threads of a block at most.  The kernels are compiled for four blocks at a time,
+/// 64 registers a thread, with nothing to speak of moved to memory for it.
+constexpr int THREADS = 256;
+
 template <class W, int T> struct Block {
   const Samples &q;
   const int tid = threadIdx.x, threads = blockDim.x;
@@ -81,7 +85,10 @@ template <class W, int T> struct Block {
   const int L = int(q.grid), M = int(q.samples), items = int(q.rows) * T;
   cplx *const image = tile, *const grid = tile + (1 + PRODUCTS<W>)*items;
   cplx *const signal = tile + items; // of a Product: made once for all coils
-  mrlang_lines::Length length;
+  // `_grid` in _samples.py takes powers of two times 1, 3 or 5.  `Length`, which
+  // takes any factor, has every thread hold twice the registers, and a card half
+  // the blocks.
+  mrlang_lines::Light length;
 
   __device__ Block(const Samples &q) : q(q) { mrlang_lines::length_of(L, &length); }
 
@@ -132,22 +139,13 @@ template <class W, int T> struct Block {
   }
 };
 
-/// Two blocks of 256 threads fit a processor at 128 registers a thread, one above.
-/// Unlimited the kernels took 149 to 194; at 128 nothing goes to the stack, at 96 some does.
-/// A40, a spoke of 2 n samples an image, 100 images, 8 coils, there and back, ms: n = 128 3.85 to
-/// 3.25, 192 8.43 to 6.95, 256 15.07 to 12.57, 384 38.7 to 29.6; the same memory (14 to 117 MiB).
-#ifdef __maxnreg__
-#define TWO_BLOCKS __maxnreg__(128)
-#else
-#define TWO_BLOCKS
-#endif
-
 template <class T> __device__ __forceinline__ void add_atomic(cx *to, T a) {
   atomicAdd(&to->x, a.x);
   atomicAdd(&to->y, a.y);
 }
 
-template <class W, int T> __global__ TWO_BLOCKS void k_there(Samples q, Product f, const cx *in, cx *out) {
+template <class W, int T>
+__global__ void __launch_bounds__(THREADS, 4) k_there(Samples q, Product f, const cx *in, cx *out) {
   const Block<W, T> b(q);
   const Problem &p = q.p;
   for (int k = b.tid; k < b.items; k += b.threads) {
@@ -199,7 +197,8 @@ template <class W, int T> __global__ TWO_BLOCKS void k_there(Samples q, Product 
 
 /// The samples are spread in whole numbers, which shared memory adds in one
 /// instruction (nufft_points.cuh), on a scale that no sum of them exceeds.
-template <class W, int T> __global__ TWO_BLOCKS void k_back(Samples q, Product f, const cx *in, cx *out) {
+template <class W, int T>
+__global__ void __launch_bounds__(THREADS, 4) k_back(Samples q, Product f, const cx *in, cx *out) {
   __shared__ int peak;
   const Block<W, T> b(q);
   const Problem &p = q.p;
@@ -296,7 +295,7 @@ static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
     const size_t held = size_t(T) * size_t((1 + PRODUCTS<W>)*q.rows + q.grid) * sizeof(cx);
     if (held > 47 * 1024 || (q.tile && T > q.tile))
       return run<W, T / 2>(q, in, out, stream);
-    const int threads = q.threads ? q.threads : 256;
+    const int threads = q.threads && q.threads < THREADS ? q.threads : THREADS;
     const unsigned blocks = unsigned(q.p.frames * ((q.columns + T - 1) / T));
     if (q.there == q.back)
       return 1;
